@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" color="#4E9A2A" role="img" aria-labelledby="title desc">
+  <title id="title">Sprocket（小链轮）</title>
+  <desc id="desc">九颗尖齿的草绿链轮挑起眼角，轮心亮着一枚四角星芒。</desc>
+  <defs>
+    <filter id="light" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="1.25 0 0 0 0.03  0 1.25 0 0 0.03  0 0 1.25 0 0.03  0 0 0 1 0"/>
+    </filter>
+    <filter id="outline" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="0.45 0 0 0 0  0 0.45 0 0 0  0 0 0.45 0 0  0 0 0 1 0"/>
+    </filter>
+    <path id="wheel" d="M47.6 24.3 54.1 25 54.8 27.8 49.4 31.5 48.9 36.1 53.8 41 52.5 43.6 45.6 42.8 42.3 46 42.5 52.1 39.9 53.3 35.5 49 30.9 49.4 27 54.9 24.1 54.1 23.7 47.3 20 44.6 13.5 46.2 11.9 43.8 15.8 38.4 14.7 33.9 9.3 31 9.6 28.2 15.5 26.5 17.5 22.4 14.5 16 16.7 14 22.9 17.2 27.1 15.3 29 9.2 31.8 9 34.5 14.8 39 16.1 44.3 12.6 46.6 14.3 45 20.4Z"/>
+    <clipPath id="wheel-clip"><use href="#wheel"/></clipPath>
+    <path id="eyes" d="M0 .1 7.4 1.8C7 5.5 5.6 7.6 3.4 7.1 1.5 6.8.4 4.2 0 .1ZM10.5 1.4 20.4-1c-.2 4.8-2.6 7.8-5.5 7.7-2.6 0-4-2.2-4.4-5.3Z"/>
+  </defs>
+  <circle cx="32" cy="32" r="32" fill="#FFFFFF"/>
+  <circle cx="32" cy="32" r="32" fill="currentColor" filter="url(#light)" opacity="0.26"/>
+  <circle cx="32" cy="32" r="31.5" fill="none" stroke="currentColor" stroke-opacity=".22"/>
+  <g fill="currentColor" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" filter="url(#outline)">
+    <use href="#wheel"/>
+  </g>
+  <g fill="currentColor" filter="url(#light)">
+    <use href="#wheel"/>
+  </g>
+  <path d="M8.3 36c10.2 4.9 30.9 3.9 46.5-13.4L63 52 26 62 9 48Z" clip-path="url(#wheel-clip)" fill="currentColor" filter="url(#outline)" opacity="0.53"/>
+  <path d="m39.5 40.9 6.7-5.3-5.6 6Zm2.8 1.1 4-4.2-2.9 4.4Z" fill="currentColor" filter="url(#outline)" opacity="0.71"/>
+  <path d="m24.6 12.6 7.6-1.1-5.8 2.5-.9 2.6Z" fill="#FFFFFF" opacity="0.9"/>
+  <path d="m13.6 24.6 3-3.9 3.7.4-3.1 1.4-2.8 4.7Z" fill="#FFFFFF" opacity="0.82"/>
+  <path d="M33.4 34Q33.4 41.2 39 41.2Q33.4 41.2 33.4 48.4Q33.4 41.2 27.8 41.2Q33.4 41.2 33.4 34Z" fill="currentColor" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" filter="url(#outline)"/>
+  <path d="M33.4 34Q33.4 41.2 39 41.2Q33.4 41.2 33.4 48.4Q33.4 41.2 27.8 41.2Q33.4 41.2 33.4 34Z" fill="#FFFFFF"/>
+  <g transform="translate(21.3 25.9) rotate(-6)">
+    <use href="#eyes" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" filter="url(#outline)"/>
+    <use href="#eyes" fill="#FFFFFF"/>
+  </g>
+</svg>

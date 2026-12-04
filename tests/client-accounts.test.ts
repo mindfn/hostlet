@@ -1,0 +1,570 @@
+import assert from 'node:assert/strict';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { test } from 'node:test';
+import type { ConfigField } from '../src/core/config-schema.ts';
+import type { Member, QuotaWindow } from '../src/core/types.ts';
+import { openLoginLink } from '../src/plugins/keys/login-link.ts';
+import { mention, plainFetch, testHost, until } from './helpers.ts';
+import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
+
+test('an account login opens one complete authorization URL from plain text or OSC 8 terminal output', async () => {
+  const endpoint = 'https://auth.example.test/authorize';
+  const login = endpoint + '?challenge=abc%2Bdef&state=north%2Fsouth';
+  for (const output of [login + '\r\n', '\x1b]8;;' + login + '\x1b\\Sign in\x1b]8;;\x1b\\']) {
+    const opened: string[] = [];
+    const observe = openLoginLink(endpoint, async (url) => opened.push(url));
+    let transcript = 'Help https://elsewhere.test/authorize?q=1 and https://auth.example.test/help?q=1\r\n';
+    transcript += 'https://auth.example.test@elsewhere.test/authorize?q=1 https://name@auth.example.test/authorize?q=1\n';
+    const end = output.indexOf(login) + login.length;
+    for (const char of output.slice(0, end)) {
+      transcript += char;
+      await observe(transcript);
+    }
+    assert.deepEqual(opened, []);
+    await observe(transcript + output.slice(end));
+    await observe(transcript + output.slice(end) + login + '\n');
+    assert.deepEqual(opened, [login]);
+  }
+});
+
+test('new accounts own their default or selected empty directory until removal', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const external = realpathSync(mkdtempSync(join(tmpdir(), 'hostlet-account-folder-')));
+  t.after(() => rmSync(external, { recursive: true, force: true }));
+  const post = (path: string, body: object) => fetch(h.host.url + path, { method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const create = (profile: object) => post('/api/keys/accounts', { adapter: 'kimi', name: 'Work', ...profile });
+  const remove = (id: string) => fetch(h.host.url + '/api/keys/' + id, { method: 'DELETE' });
+  const draft = await (await post('/api/keys/accounts/draft', {})).json();
+  assert.equal(draft.dir, join(h.home, 'secrets', 'accounts', draft.id));
+  assert.equal(existsSync(draft.dir), false);
+  const account = await (await create(draft)).json();
+  assert.equal(account.dir, draft.dir);
+  assert.equal(account.managedDir, true);
+  assert.equal((await create(draft)).status, 409);
+  assert.equal((await create({ dir: join(account.dir, 'nested') })).status, 409);
+  assert.equal(existsSync(join(account.dir, 'nested')), false);
+  const renamed = await (await create({ dir: join(h.home, 'secrets', 'accounts', 'Second profile') })).json();
+  assert.equal(renamed.managedDir, true);
+  const metadata = JSON.parse(readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8'));
+  assert.equal(metadata.find((item: { id: string }) => item.id === account.id).dir, undefined);
+  assert.equal(metadata.find((item: { id: string }) => item.id === renamed.id).dir, join('secrets', 'accounts', 'Second profile'));
+  writeFileSync(join(external, 'existing.txt'), 'pre-existing');
+  assert.equal((await create({ dir: external })).status, 409);
+  assert.equal(readFileSync(join(external, 'existing.txt'), 'utf8'), 'pre-existing');
+  rmSync(join(external, 'existing.txt'));
+  const custom = await (await create({ dir: external })).json();
+  assert.equal(custom.dir, external);
+  assert.equal(custom.managedDir, false);
+  assert.equal((await create({ dir: external })).status, 409);
+  assert.equal((await create({ dir: join(h.home, 'secrets', 'accounts') })).status, 409);
+  assert.equal((await create({ dir: 'relative' })).status, 400);
+  writeFileSync(join(custom.dir, 'history'), 'account data');
+  mkdirSync(join(custom.dir, '.kimi-code', 'credentials'), { recursive: true });
+  writeFileSync(join(custom.dir, '.kimi-code', 'credentials', 'kimi-code.json'), 'fixture');
+  const listed = await (await fetch(h.host.url + '/api/keys')).json();
+  assert.equal(listed.find((item: { id: string }) => item.id === custom.id).loggedIn, true);
+  assert.equal((await remove(custom.id)).status, 200);
+  assert.equal(existsSync(external), false);
+  assert.equal(existsSync(renamed.dir), true);
+  assert.equal((await remove(account.id)).status, 200);
+  assert.equal(existsSync(account.dir), false);
+});
+
+test('removal refuses overlapping or redirected account directories before touching either profile', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const account = await entry.invoke('keys.account_add', { adapter: 'kimi', name: 'Owner' }) as { id: string; dir: string };
+  const remove = () => entry.invoke('keys.remove', { id: account.id });
+  const metadata = join(h.home, 'plugins', 'keys', 'keys.json');
+  const records = JSON.parse(readFileSync(metadata, 'utf8'));
+  const history = join(account.dir, 'history');
+  writeFileSync(history, 'own data');
+  const alias = join(h.home, 'alias');
+  symlinkSync(account.dir, alias, 'junction');
+  const otherPaths = [account.dir, join(account.dir, 'child'), join(h.home, 'secrets', 'accounts'), alias];
+  const alternateCase = join(h.home, 'secrets', 'accounts', account.id.toUpperCase());
+  if (existsSync(alternateCase)) otherPaths.push(alternateCase);
+  for (const dir of otherPaths) {
+    writeFileSync(metadata, JSON.stringify([...records, { id: 'account_other', adapter: 'kimi', name: 'Other', dir }]));
+    await assert.rejects(remove, /重合、嵌套/);
+    assert.equal(readFileSync(history, 'utf8'), 'own data');
+  }
+  writeFileSync(metadata, JSON.stringify(records));
+  const moved = join(h.home, 'moved');
+  renameSync(account.dir, moved);
+  symlinkSync(moved, account.dir, 'junction');
+  await assert.rejects(remove, /路径已改变/);
+  assert.equal(readFileSync(join(moved, 'history'), 'utf8'), 'own data');
+});
+
+test('account removal runs scoped logout before erasing data, keeps failed attempts retryable and rechecks member use', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const control = join(h.home, 'logout-control');
+  const trace = join(h.home, 'logout-trace');
+  const metadata = join(h.home, 'plugins', 'keys', 'keys.json');
+  const program = `
+    const fs = require('node:fs');
+    const [control, trace, metadata] = process.argv.slice(1);
+    if (process.cwd() !== process.env.PROFILE || !JSON.parse(fs.readFileSync(metadata)).some(k => k.name === 'Removal')) process.exit(2);
+    fs.appendFileSync(trace, JSON.stringify([fs.existsSync('history'), process.env.PROFILE_TOKEN === 'fixture']) + '\\n');
+    if (fs.existsSync(control) && fs.readFileSync(control, 'utf8') === 'fail') process.exit(3);
+    if (fs.existsSync(control)) {
+      const wait = setInterval(() => { if (!fs.existsSync(control)) clearInterval(wait); }, 10);
+    }
+  `;
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('removal-test', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }), login: [process.execPath],
+      token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) },
+      logout: [process.execPath, '-e', program, control, trace, metadata],
+    },
+  }));
+  const account = await entry.invoke('keys.account_add', {
+    adapter: 'removal-test', name: 'Removal', authMode: 'token', token: 'fixture',
+  }) as { id: string; dir: string };
+  const remove = () => entry.invoke('keys.remove', { id: account.id });
+  const secret = () => JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[account.id];
+  const history = join(account.dir, 'history');
+  writeFileSync(history, 'session');
+  const bind = () => h.members.save({ name: 'Bound', adapter: 'removal-test', key: account.id, enabled: false });
+  const first = bind();
+  await assert.rejects(remove, /Bound/);
+  assert.equal(existsSync(trace), false);
+  h.members.remove(first.id);
+
+  writeFileSync(control, 'fail');
+  await assert.rejects(remove, /注销失败/);
+  assert.equal(readFileSync(history, 'utf8'), 'session');
+  assert.equal(secret(), 'fixture');
+  assert.equal(readFileSync(trace, 'utf8'), '[true,true]\n');
+
+  writeFileSync(control, 'wait');
+  const pending = remove();
+  await until(() => readFileSync(trace, 'utf8').trim().split('\n').length === 2, 'logout started');
+  const late = bind();
+  rmSync(control);
+  await assert.rejects(pending, /Bound/);
+  assert.equal(readFileSync(history, 'utf8'), 'session');
+  assert.equal(secret(), 'fixture');
+  h.members.remove(late.id);
+  await remove();
+  assert.equal(existsSync(account.dir), false);
+  assert.equal(secret(), undefined);
+  assert.equal(JSON.parse(readFileSync(metadata, 'utf8')).length, 0);
+
+  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal' }) as { id: string; dir: string };
+  rmSync(empty.dir, { recursive: true });
+  await entry.invoke('keys.remove', { id: empty.id });
+  assert.equal(existsSync(empty.dir), false);
+  assert.ok(readFileSync(trace, 'utf8').endsWith('[false,false]\n'), 'logout also runs for an already signed-out profile');
+});
+
+test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
+  const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const invoke = entry.invoke.bind(entry);
+  const opened: string[] = [];
+  t.mock.method(entry, 'invoke', ((name, args, caller) => {
+    if (name !== 'console.open_browser') return invoke(name, args, caller);
+    opened.push((args as { url: string }).url);
+    return Promise.resolve();
+  }) satisfies typeof entry.invoke);
+  const bin = join(h.home, 'bin');
+  mkdirSync(bin);
+  for (const name of ['agy', 'devin']) {
+    const command = join(bin, name);
+    copyFileSync(new URL('./fixtures/client-account.mjs', import.meta.url), command);
+    chmodSync(command, 0o755);
+  }
+  const developerHome = join(h.home, 'Developer Home');
+  mkdirSync(developerHome);
+  const developerEnv = {
+    HOME: developerHome,
+    USERPROFILE: developerHome,
+    XDG_CONFIG_HOME: join(developerHome, 'Settings'),
+    XDG_STATE_HOME: join(developerHome, 'State'),
+    CHISEL_SESSION_DB: join(developerHome, 'sessions.db'),
+    PATH: bin + delimiter + process.env.PATH,
+    HOSTLET_ACCOUNT_TEST_ROOT: h.home,
+  };
+  const priorEnv = Object.entries(developerEnv).map(([name]) => [name, process.env[name]] as const);
+  Object.assign(process.env, developerEnv);
+  t.after(() => {
+    for (const [name, value] of priorEnv) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+  const request = (url: string, method = 'GET', body?: object) => fetch(h.host.url + url, { method,
+    headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+  async function json<T>(url: string, body?: object): Promise<T> {
+    const response = await request(url, body ? 'POST' : 'GET', body);
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result as T;
+  }
+  type Account = { id: string; dir: string; name: string; adapter: string; loggedIn: boolean };
+  async function login(account: Account) {
+    const endpoint = account.adapter === 'agy' ? 'https://accounts.google.com/o/oauth2/auth' : 'https://app.devin.ai/auth/cli/continue';
+    const url = endpoint + '?state=' + account.id + '&code_challenge=a%2Bb%2Fc';
+    const prior = opened.filter((link) => link === url).length;
+    const { path } = await json<{ path: string }>(`/api/keys/${account.id}/login`, {});
+    assert.equal((await plainFetch(h.host.url + path + '/stream', { method: 'POST' })).status, 403);
+    assert.equal((await json<{ path: string }>(`/api/keys/${account.id}/login`, {})).path, path);
+    const stream = await request(path + '/stream', 'POST', {});
+    assert.equal(stream.status, 200);
+    let buffer = '', attachment = '', written = false, exit;
+    for await (const chunk of stream.body!.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      let end;
+      while ((end = buffer.indexOf('\n')) !== -1) {
+        const frame = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (frame.type === 'ready') attachment = frame.attachment;
+        if (!written && (frame.data || frame.output || '').includes('Fixture account name')) {
+          written = true;
+          await json(path + '/input', { attachment, data: account.name + '\r' });
+        }
+        if (frame.type === 'exit') exit = frame.code;
+      }
+    }
+    assert.equal(exit, 0);
+    assert.equal(opened.filter((link) => link === url).length, prior + 1);
+  }
+  const topic = h.topics.create({ title: 'Account isolation' });
+  async function ask(member: Member, state: 'completed' | 'failed') {
+    const before = new Set(h.a2a.turns(topic.id).map((turn) => turn.id));
+    h.say(topic.id, mention(member.handle) + '\nhello');
+    const record = () => h.a2a.turns(topic.id).find((turn) => turn.memberId === member.id && !before.has(turn.id));
+    await until(() => record()?.status === state, member.name + ' ' + state, 9000);
+    return record()!;
+  }
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Wrong', adapter: 'echo' })).status, 409);
+  for (const adapter of ['agy', 'devin']) {
+    const accounts = await Promise.all(['North', 'South'].map((name) =>
+      json<Account>('/api/keys/accounts', { name: adapter + '-' + name, adapter })));
+    for (const account of accounts) {
+      assert.deepEqual(Object.keys(account).sort(), ['adapter', 'dir', 'id', 'loggedIn', 'managedDir', 'name']);
+      assert.equal(account.loggedIn, false);
+      assert.equal(statSync(join(h.home, 'secrets', 'accounts', account.id)).mode & 0o777, 0o700);
+      if (adapter === 'devin') {
+        const nativeStore = join(account.dir, 'data', 'devin', 'cli');
+        mkdirSync(nativeStore, { recursive: true });
+        writeFileSync(join(nativeStore, 'sessions.db'), 'old-' + account.id);
+      }
+    }
+    await Promise.all(accounts.map(login));
+    const [one, two] = accounts;
+    const list = await json<Account[]>('/api/keys');
+    assert.ok(accounts.every((a) => list.find((b) => a.id === b.id)?.loggedIn));
+    const members = accounts.map((a) => h.members.save({
+      name: a.name, adapter, key: a.id,
+      options: a === one ? { command: `${adapter} acp --` } : {},
+    }));
+    for (const account of accounts) {
+      const options = await json<ConfigField[]>(`/api/adapters/${adapter}/options?key=${account.id}`);
+      assert.deepEqual(options.find((o) => o.key === 'model')!.suggestions!.map((c) => c.value), ['', account.name]);
+      const other = adapter === 'agy' ? 'devin' : 'agy';
+      assert.notEqual((await request(`/api/adapters/${other}/options?key=${account.id}`)).status, 200);
+    }
+    if (adapter === 'devin') {
+      await assert.rejects(h.instances.adopt(topic.id, members[0].id, 'old-' + two.id), /客户端里没有这个会话/);
+    }
+    for (const [index, member] of members.entries()) {
+      if (adapter === 'devin') {
+        const [session] = await h.instances.sessions(member.id, topic.dir);
+        assert.equal(session.title, member.name);
+        assert.equal(session.id, 'old-' + accounts[index].id);
+        await h.instances.adopt(topic.id, member.id, session.id);
+      }
+      const turn = await ask(member, 'completed');
+      assert.equal(h.messages.get(turn.replyId)!.content, member.name);
+    }
+    const quota = (query: string) => json<QuotaWindow[]>('/api/adapters/agy/quota?' + query);
+    if (adapter === 'agy') {
+      const [a, b] = await Promise.all([quota('key=' + one.id), quota('member=' + members[1].id)]);
+      assert.deepEqual(a, [{ label: one.name + ' · 5 小时', usedPercent: 1 }]);
+      assert.deepEqual(b, [{ label: two.name + ' · 5 小时', usedPercent: 1 }]);
+    }
+    assert.notEqual((await request('/api/keys/' + one.id, 'DELETE')).status, 200);
+    assert.equal((await json<Account>(`/api/keys/${one.id}/logout`, {})).loggedIn, false);
+    assert.equal(h.members.get(members[0].id)?.key, one.id);
+    const failed = await ask(members[0], 'failed');
+    assert.equal(failed.failure, 'account');
+    assert.match(failed.error!, /未登录或登录已失效/);
+    const survivor = await ask(members[1], 'completed');
+    assert.equal(h.messages.get(survivor.replyId)!.content, two.name);
+    if (adapter === 'agy') assert.equal((await quota('key=' + two.id))[0].usedPercent, 2);
+    await login(one);
+    assert.equal((await ask(members[0], 'completed')).memberId, members[0].id);
+    if (adapter === 'devin') assert.equal(h.instances.session(topic.id, members[0].id), 'old-' + one.id);
+  }
+});
+
+test('claude, codex and kimi isolate managed accounts, support claude long-lived tokens, clean conflicting child env only, and leave local defaults untouched', { skip: process.platform === 'win32' }, async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const invoke = entry.invoke.bind(entry);
+  const opened: string[] = [];
+  t.mock.method(entry, 'invoke', ((name, args, caller) => {
+    if (name !== 'console.open_browser') return invoke(name, args, caller);
+    opened.push((args as { url: string }).url);
+    return Promise.resolve();
+  }) satisfies typeof entry.invoke);
+
+  const bin = join(h.home, 'bin');
+  mkdirSync(bin);
+  for (const name of ['claude', 'codex', 'kimi']) {
+    const command = join(bin, name);
+    copyFileSync(new URL('./fixtures/multi-client-account.mjs', import.meta.url), command);
+    chmodSync(command, 0o755);
+  }
+  const developerHome = join(h.home, 'Developer Home');
+  mkdirSync(developerHome);
+  const hostKimiHome = join(h.home, 'host-kimi-home');
+  const polluted: Record<string, string> = {
+    HOME: developerHome,
+    USERPROFILE: developerHome,
+    HOSTLET_MULTI_ACCOUNT_HOME: developerHome,
+    KIMI_CODE_HOME: hostKimiHome,
+    CLAUDE_CODE_OAUTH_TOKEN: 'host-polluted-oauth',
+    ANTHROPIC_API_KEY: 'host-polluted-anthropic',
+    ANTHROPIC_AUTH_TOKEN: 'host-polluted-auth',
+    CLAUDE_ACCOUNT: 'host-polluted-account',
+    OPENAI_API_KEY: 'host-polluted-openai',
+    CODEX_API_KEY: 'host-polluted-codex',
+    KIMI_API_KEY: 'host-polluted-kimi',
+    MOONSHOT_API_KEY: 'host-polluted-moonshot',
+  };
+  const savedEnv = new Map<string, string | undefined>();
+  for (const [k, v] of Object.entries(polluted)) {
+    savedEnv.set(k, process.env[k]);
+    process.env[k] = v;
+  }
+  const savedPath = process.env.PATH;
+  process.env.PATH = bin + delimiter + savedPath;
+  t.after(() => {
+    process.env.PATH = savedPath;
+    for (const [k, v] of savedEnv) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  });
+
+  const request = (url: string, method = 'GET', body?: object) => fetch(h.host.url + url, { method,
+    headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+  async function json<T>(url: string, body?: object): Promise<T> {
+    const response = await request(url, body ? 'POST' : 'GET', body);
+    const result = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result as T;
+  }
+  const topic = h.topics.create({ title: 'Multi-client accounts' });
+  async function ask(member: Member, state: 'completed' | 'failed') {
+    const before = new Set(h.a2a.turns(topic.id).map((turn) => turn.id));
+    h.say(topic.id, mention(member.handle) + '\nhello');
+    const record = () => h.a2a.turns(topic.id).find((turn) => turn.memberId === member.id && !before.has(turn.id));
+    await until(() => record()?.status === state, member.name + ' ' + state, 9000);
+    return record()!;
+  }
+  async function terminalLogin(id: string, label: string) {
+    const { path } = await json<{ path: string }>(`/api/keys/${id}/login`, {});
+    const stream = await request(path + '/stream', 'POST', {});
+    assert.equal(stream.status, 200);
+    let buffer = '', attachment = '', written = false, exit;
+    for await (const chunk of stream.body!.pipeThrough(new TextDecoderStream())) {
+      buffer += chunk;
+      let end;
+      while ((end = buffer.indexOf('\n')) !== -1) {
+        const frame = JSON.parse(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (frame.type === 'ready') attachment = frame.attachment;
+        if (!written && (frame.data || frame.output || '').includes('Fixture account name')) {
+          written = true;
+          await json(path + '/input', { attachment, data: label + '\r' });
+        }
+        if (frame.type === 'exit') exit = frame.code;
+      }
+    }
+    assert.equal(exit, 0);
+  }
+
+  // Adapter capabilities: claude, codex, kimi all declare account; only claude declares accountToken.
+  const adapters = await json<{ name: string; capabilities: { account: boolean; accountToken?: { label: string } } }[]>('/api/adapters');
+  for (const name of ['claude', 'codex', 'kimi']) {
+    assert.equal(adapters.find((a) => a.name === name)?.capabilities.account, true);
+  }
+  assert.ok(adapters.find((a) => a.name === 'claude')?.capabilities.accountToken?.label);
+  assert.equal(adapters.find((a) => a.name === 'codex')?.capabilities.accountToken, undefined);
+  assert.equal(adapters.find((a) => a.name === 'kimi')?.capabilities.accountToken, undefined);
+
+  // Token mode validation: rejected on non-token adapters and rejected when empty.
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Bad', adapter: 'codex', authMode: 'token', token: 'tok' })).status, 409);
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Empty', adapter: 'claude', authMode: 'token', token: '   ' })).status, 400);
+
+  // 1. Claude: two long-lived token accounts + one interactive login account + one API key + one local default.
+  const claudeTokA = await json<{ id: string; authMode: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
+    name: 'Claude-A', adapter: 'claude', authMode: 'token', token: 'sk-ant-oat01-token-A',
+  });
+  const claudeTokB = await json<{ id: string; authMode: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
+    name: 'Claude-B', adapter: 'claude', authMode: 'token', token: 'sk-ant-oat01-token-B',
+  });
+  assert.equal(claudeTokA.authMode, 'token');
+  assert.equal(claudeTokA.loggedIn, true);
+  assert.equal((await request(`/api/keys/${claudeTokA.id}/login`, 'POST', {})).status, 409);
+
+  // Secret stays only in 0600 secrets/keys.json and never leaks into keys.json or GET /api/keys.
+  assert.equal(statSync(join(h.home, 'secrets', 'keys.json')).mode & 0o777, 0o600);
+  assert.ok(!readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
+  assert.ok(!(await (await request('/api/keys')).text()).includes('sk-ant-oat01-token-A'));
+
+  const claudeLogin = await json<{ id: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', { name: 'Claude-OAuth', adapter: 'claude' });
+  assert.equal(claudeLogin.loggedIn, false);
+  await terminalLogin(claudeLogin.id, 'Claude-OAuth');
+  assert.ok(opened.some((u) => u.startsWith(`https://claude.com/cai/oauth/authorize?state=${claudeLogin.id}`)));
+  const claudeKey = await json<{ id: string }>('/api/keys', { name: 'Anthropic API', protocol: 'anthropic', apiKey: 'sk-ant-api-clean' });
+
+  const mTokA = h.members.save({ name: 'ClayA', adapter: 'claude', key: claudeTokA.id });
+  const mTokB = h.members.save({ name: 'ClayB', adapter: 'claude', key: claudeTokB.id });
+  const mLogin = h.members.save({ name: 'ClayLogin', adapter: 'claude', key: claudeLogin.id });
+  const mApiKey = h.members.save({ name: 'ClayKey', adapter: 'claude', key: claudeKey.id, options: { model: 'claude-sonnet' } });
+  const mLocal = h.members.save({ name: 'ClayLocal', adapter: 'claude' });
+
+  const resA = JSON.parse(h.messages.get((await ask(mTokA, 'completed')).replyId)!.content);
+  assert.deepEqual(resA, { configDir: claudeTokA.dir, session: null, oauthToken: 'sk-ant-oat01-token-A', apiKey: null, authToken: null, accountVar: null });
+  const resB = JSON.parse(h.messages.get((await ask(mTokB, 'completed')).replyId)!.content);
+  assert.deepEqual(resB, { configDir: claudeTokB.dir, session: null, oauthToken: 'sk-ant-oat01-token-B', apiKey: null, authToken: null, accountVar: null });
+  const resLogin = JSON.parse(h.messages.get((await ask(mLogin, 'completed')).replyId)!.content);
+  assert.deepEqual(resLogin, { configDir: claudeLogin.dir, session: 'Claude-OAuth', oauthToken: null, apiKey: null, authToken: null, accountVar: null });
+  const resApiKey = JSON.parse(h.messages.get((await ask(mApiKey, 'completed')).replyId)!.content);
+  assert.deepEqual(resApiKey, { configDir: null, session: null, oauthToken: null, apiKey: 'sk-ant-api-clean', authToken: null, accountVar: null });
+  const resLocal = JSON.parse(h.messages.get((await ask(mLocal, 'completed')).replyId)!.content);
+  assert.equal(resLocal.oauthToken, 'host-polluted-oauth', 'local default member inherits host env untouched');
+  assert.equal(resLocal.apiKey, 'host-polluted-anthropic');
+
+  // Update, clear (logout), fail turn, restore, and delete token account (secret cleaned on delete).
+  await json(`/api/keys/${claudeTokA.id}/token`, { token: 'sk-ant-oat01-token-A2' });
+  const resA2 = JSON.parse(h.messages.get((await ask(mTokA, 'completed')).replyId)!.content);
+  assert.equal(resA2.oauthToken, 'sk-ant-oat01-token-A2');
+
+  const cleared = await json<{ loggedIn: boolean }>(`/api/keys/${claudeTokA.id}/logout`, {});
+  assert.equal(cleared.loggedIn, false);
+  const failedTok = await ask(mTokA, 'failed');
+  assert.equal(failedTok.failure, 'account');
+  assert.match(failedTok.error!, /订阅 Token/);
+
+  await json(`/api/keys/${claudeTokA.id}/token`, { token: 'sk-ant-oat01-token-A3' });
+  assert.equal(JSON.parse(h.messages.get((await ask(mTokA, 'completed')).replyId)!.content).oauthToken, 'sk-ant-oat01-token-A3');
+
+  // Claude interactive logout clears login status via claude auth logout + checkLogin.
+  assert.equal((await json<{ loggedIn: boolean }>(`/api/keys/${claudeLogin.id}/logout`, {})).loggedIn, false);
+  assert.equal((await ask(mLogin, 'failed')).failure, 'account');
+
+  // Remove unused token account cleans secret entry from secrets/keys.json.
+  const tempTok = await json<{ id: string }>('/api/keys/accounts', { name: 'TempTok', adapter: 'claude', authMode: 'token', token: 'sk-ant-temp-delete' });
+  assert.equal(JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[tempTok.id], 'sk-ant-temp-delete');
+  assert.equal((await request(`/api/keys/${tempTok.id}`, 'DELETE')).status, 200);
+  assert.equal(JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[tempTok.id], undefined);
+
+  // 2. Codex: two isolated accounts + options + quota + local default untouched.
+  const [codexN, codexS] = await Promise.all(['North', 'South'].map((n) =>
+    json<{ id: string; name: string; dir: string }>('/api/keys/accounts', { name: 'codex-' + n, adapter: 'codex' })));
+  await terminalLogin(codexN.id, 'codex-North');
+  await terminalLogin(codexS.id, 'codex-South');
+  assert.ok(opened.some((u) => u.startsWith(`https://auth.openai.com/oauth/authorize?state=${codexN.id}`)));
+
+  const mCodexN = h.members.save({ name: 'DexN', adapter: 'codex', key: codexN.id });
+  const mCodexS = h.members.save({ name: 'DexS', adapter: 'codex', key: codexS.id });
+  const mCodexLocal = h.members.save({ name: 'DexLocal', adapter: 'codex' });
+
+  const codexOptsN = await json<ConfigField[]>(`/api/adapters/codex/options?key=${codexN.id}`);
+  assert.ok(codexOptsN.find((o) => o.key === 'model')!.suggestions!.some((c) => c.value === 'codex-North'));
+  const [qCodexN, qCodexS] = await Promise.all([
+    json<QuotaWindow[]>(`/api/adapters/codex/quota?key=${codexN.id}`),
+    json<QuotaWindow[]>(`/api/adapters/codex/quota?member=${mCodexS.id}`),
+  ]);
+  assert.equal(qCodexN[0]?.usedPercent, 11);
+  assert.equal(qCodexS[0]?.usedPercent, 22);
+
+  const codexOutN = JSON.parse(h.messages.get((await ask(mCodexN, 'completed')).replyId)!.content);
+  assert.deepEqual(codexOutN, { label: 'codex-North', codexHome: codexN.dir, hasFileStore: true, openaiKey: null, codexKey: null });
+  const codexOutLocal = JSON.parse(h.messages.get((await ask(mCodexLocal, 'completed')).replyId)!.content);
+  assert.equal(codexOutLocal.openaiKey, 'host-polluted-openai');
+  assert.equal(codexOutLocal.hasFileStore, false);
+  assert.equal((await json<{ loggedIn: boolean }>(`/api/keys/${codexN.id}/logout`, {})).loggedIn, false);
+
+  // 3. Kimi: two isolated accounts + options + quota + API key env cleanup + preserved HOME/USERPROFILE.
+  const kimiAdapter = h.instances.adapters().find((a) => a.name === 'kimi')!.adapter;
+  const kimiSampleEnv = await kimiAdapter.account!.env(join(h.home, 'sample-kimi'));
+  assert.equal(Object.hasOwn(kimiSampleEnv, 'HOME'), false);
+  assert.equal(Object.hasOwn(kimiSampleEnv, 'USERPROFILE'), false);
+  assert.equal(kimiSampleEnv.KIMI_CODE_HOME, join(h.home, 'sample-kimi', '.kimi-code'));
+
+  const [kimiN, kimiS] = await Promise.all(['North', 'South'].map((n) =>
+    json<{ id: string; name: string; dir: string }>('/api/keys/accounts', { name: 'kimi-' + n, adapter: 'kimi' })));
+  await terminalLogin(kimiN.id, 'kimi-North');
+  await terminalLogin(kimiS.id, 'kimi-South');
+
+  // Pre-existing bound layout (<dir>/.kimi-code/credentials/kimi-code.json) stays recognized without re-login.
+  const kimiLegacy = await json<{ id: string; name: string; dir: string; loggedIn: boolean }>('/api/keys/accounts', { name: 'kimi-Legacy', adapter: 'kimi' });
+  mkdirSync(join(kimiLegacy.dir, '.kimi-code', 'credentials'), { recursive: true });
+  writeFileSync(join(kimiLegacy.dir, '.kimi-code', 'credentials', 'kimi-code.json'), JSON.stringify({ label: 'kimi-Legacy' }), { mode: 0o600 });
+  const keysAfterLegacy = await json<{ id: string; loggedIn?: boolean }[]>('/api/keys');
+  assert.equal(keysAfterLegacy.find((k) => k.id === kimiLegacy.id)?.loggedIn, true);
+
+  const mKimiN = h.members.save({ name: 'UmbraN', adapter: 'kimi', key: kimiN.id });
+  const mKimiS = h.members.save({ name: 'UmbraS', adapter: 'kimi', key: kimiS.id });
+  const mKimiLegacy = h.members.save({ name: 'UmbraLegacy', adapter: 'kimi', key: kimiLegacy.id });
+  const kimiKey = await json<{ id: string }>('/api/keys', { name: 'Kimi API', protocol: 'openai', apiKey: 'sk-kimi-clean' });
+  const mKimiKey = h.members.save({ name: 'UmbraKey', adapter: 'kimi', key: kimiKey.id, options: { model: 'kimi-k2' } });
+  const mKimiLocal = h.members.save({ name: 'UmbraLocal', adapter: 'kimi' });
+
+  const kimiOptsN = await json<ConfigField[]>(`/api/adapters/kimi/options?key=${kimiN.id}`);
+  assert.ok(kimiOptsN.find((o) => o.key === 'model')!.suggestions!.some((c) => c.value === 'kimi-North'));
+  const kimiOptsS = await json<ConfigField[]>(`/api/adapters/kimi/options?key=${kimiS.id}`);
+  assert.ok(kimiOptsS.find((o) => o.key === 'model')!.suggestions!.some((c) => c.value === 'kimi-South'));
+  const [qKimiN, qKimiS] = await Promise.all([
+    json<QuotaWindow[]>(`/api/adapters/kimi/quota?key=${kimiN.id}`),
+    json<QuotaWindow[]>(`/api/adapters/kimi/quota?member=${mKimiS.id}`),
+  ]);
+  assert.equal(qKimiN[0]?.usedPercent, 15);
+  assert.equal(qKimiS[0]?.usedPercent, 35);
+
+  const kimiOutN = JSON.parse(h.messages.get((await ask(mKimiN, 'completed')).replyId)!.content);
+  assert.deepEqual(kimiOutN, {
+    label: 'kimi-North', kimiHome: join(kimiN.dir, '.kimi-code'), home: developerHome, userProfile: developerHome,
+    kimiApiKey: null, kimiModelKey: null, moonshotKey: null,
+  });
+  const kimiOutS = JSON.parse(h.messages.get((await ask(mKimiS, 'completed')).replyId)!.content);
+  assert.deepEqual(kimiOutS, {
+    label: 'kimi-South', kimiHome: join(kimiS.dir, '.kimi-code'), home: developerHome, userProfile: developerHome,
+    kimiApiKey: null, kimiModelKey: null, moonshotKey: null,
+  });
+  const kimiOutLegacy = JSON.parse(h.messages.get((await ask(mKimiLegacy, 'completed')).replyId)!.content);
+  assert.equal(kimiOutLegacy.label, 'kimi-Legacy');
+  assert.equal(kimiOutLegacy.kimiHome, join(kimiLegacy.dir, '.kimi-code'));
+  assert.equal(kimiOutLegacy.home, developerHome);
+  const kimiOutKey = JSON.parse(h.messages.get((await ask(mKimiKey, 'completed')).replyId)!.content);
+  assert.equal(kimiOutKey.kimiModelKey, 'sk-kimi-clean');
+  assert.equal(kimiOutKey.kimiApiKey, null);
+  assert.equal(kimiOutKey.moonshotKey, null);
+  assert.equal(kimiOutKey.home, developerHome);
+  const kimiOutLocal = JSON.parse(h.messages.get((await ask(mKimiLocal, 'completed')).replyId)!.content);
+  assert.equal(kimiOutLocal.kimiHome, hostKimiHome);
+  assert.equal(kimiOutLocal.home, developerHome);
+  assert.equal(kimiOutLocal.kimiApiKey, 'host-polluted-kimi');
+  assert.equal((await json<{ loggedIn: boolean }>(`/api/keys/${kimiN.id}/logout`, {})).loggedIn, false);
+
+  // Host process.env itself was never modified.
+  for (const [k, v] of Object.entries(polluted)) assert.equal(process.env[k], v);
+});

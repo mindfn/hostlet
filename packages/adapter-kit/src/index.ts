@@ -1,0 +1,11 @@
+export { acpAdapter, acpClientPlugin } from './acp.ts';
+export type { AcpClient, WatchFailure, WatchedFailure } from './acp.ts';
+export { commandLine, commandText, detectCommand } from './command.ts';
+export { quotaEnvironment } from './quota.ts';
+export {
+  catalogOutput, configuredContextWindow, contextWindowOption, keyedModel, keyedOptions, listModels,
+  modelWindowFill, windowTokens,
+} from './models.ts';
+export { RpcFailure, startRpc, stopRpc } from './rpc.ts';
+export type { RpcError, RpcPeer } from './rpc.ts';
+export { classifiedError, upstreamCode, upstreamStatus } from './upstream-failure.ts';

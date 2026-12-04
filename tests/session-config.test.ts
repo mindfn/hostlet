@@ -1,0 +1,559 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { Plugin } from '../src/runtime/runtime.ts';
+import type { Adapter, ApplyMode, StartInput } from '../src/core/types.ts';
+import { echoAdapter } from './fixtures/echo-adapter.ts';
+import { mention, testDirectory, testHost, until } from './helpers.ts';
+
+async function fixture(skillsDir?: string) {
+  const starts: StartInput[] = [];
+  const recording: Adapter = {
+    ...echoAdapter,
+    skillsDir,
+    open(ctx) {
+      const instance = echoAdapter.open(ctx);
+      return {
+        ...instance,
+        start(input) {
+          starts.push(input);
+          return instance.start(input);
+        },
+      };
+    },
+  };
+  const t = await testHost(undefined, [{
+    name: 'adapter-recording', needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('recording', recording)); },
+  }]);
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recording' });
+  const parent = t.topics.create({ title: 'project' });
+  const other = t.topics.create({ title: 'other project' });
+  const child = t.topics.create({ title: 'feature', parentId: parent.id });
+  const instance = () => t.instances.list().find((i) => i.topicId === child.id && i.memberId === member.id);
+  const turns = () => t.a2a.turns(child.id, { memberId: member.id });
+  const turn = async (startExpected: boolean) => {
+    const before = instance();
+    const count = starts.length;
+    const previousTurn = turns()[0]?.id;
+    t.say(child.id, `${mention('ann')} continue\n!say done`);
+    await until(() => turns()[0]?.id !== previousTurn && turns()[0]?.status !== 'running', 'the next reply to finish');
+    assert.equal(turns()[0]?.status, 'completed', turns()[0]?.error ?? undefined);
+    assert.equal(starts.length, count + Number(startExpected), 'how many instances started');
+    const now = instance();
+    assert.ok(now?.sessionId);
+    const input = starts.at(-1)!;
+    if (before) {
+      assert.equal(now.sessionId, before.sessionId, 'the same client session goes on');
+      if (startExpected) {
+        assert.equal(input.sessionId, before.sessionId, 'the adapter was asked to continue it');
+        assert.equal(input.opening, false);
+      } else {
+        assert.equal(now.startedAt, before.startedAt, 'the same idle instance took the turn');
+      }
+    }
+    return input;
+  };
+  const post = async (path: string, body?: object) => {
+    const res = await fetch(t.host.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+    assert.equal(res.status, 200, await res.text());
+  };
+  const cards = t.host.runtime.get('cards');
+  const waitForPermission = async () => {
+    t.config.set('settings', 'a2a.autoAllow', false);
+    t.say(child.id, `${mention('ann')} wait here\n!ask\n!say done`);
+    await until(() => cards.pending({ topicId: child.id }).length === 1, 'the running turn to wait for permission');
+    const pending = cards.pending({ topicId: child.id })[0]!;
+    const card = pending.parts[0];
+    assert.ok(card?.type === 'card');
+    return { ...pending, card };
+  };
+  return { ...t, member, parent, other, child, instance, turns, turn, post, cards, waitForPermission };
+}
+
+test('external MCP follows local and inherited switches, moving the topic, and default changes during a turn', async () => {
+  const t = await fixture();
+  const { child, parent, other } = t;
+  const docs = (input: StartInput) => input.mcpServers.find((server) => server.name === 'docs');
+  const url = 'https://example.test/mcp';
+  await t.post('/api/mcp', { name: 'docs', target: url });
+  assert.equal(docs(await t.turn(true))?.url, url);
+
+  const first = t.instance();
+  t.topics.update(child.id, { caps: { 'mcp:docs': false } });
+  assert.deepEqual(t.instance(), first, 'editing the topic leaves the idle instance until its next turn');
+  assert.equal(docs(await t.turn(true)), undefined);
+
+  t.topics.update(parent.id, { caps: { 'mcp:docs': true } });
+  assert.equal(docs(await t.turn(false)), undefined, 'the local switch still wins');
+  t.topics.update(child.id, { caps: {} });
+  assert.equal(docs(await t.turn(true))?.url, url);
+
+  t.topics.update(parent.id, { caps: { 'mcp:docs': false } });
+  assert.equal(docs(await t.turn(true)), undefined, 'the parent change reaches the child');
+  t.topics.update(child.id, { parentId: other.id });
+  assert.equal(docs(await t.turn(true))?.url, url, 'the child now follows its new ancestry');
+
+  const pending = await t.waitForPermission();
+  const busy = t.instance();
+  await t.post('/api/mcp', { name: 'docs', toggle: false });
+  assert.deepEqual(t.instance(), busy, 'the edit leaves the running instance alone');
+  t.cards.answer(pending.id, 'owner', { ask: pending.card.ask, rev: pending.card.rev, picked: ['yes'] });
+  await until(() => t.turns()[0]?.status === 'completed', 'the original turn to complete');
+  assert.equal(t.instance()?.startedAt, busy?.startedAt, 'it stays idle after the turn ends');
+  assert.equal(docs(await t.turn(true)), undefined, 'the new default is applied just before the next turn');
+  await t.close();
+});
+
+test('only effective external MCP connection changes restart an instance', async () => {
+  const t = await fixture();
+  const http = { name: 'docs', target: 'https://example.test/mcp', env: 'X=one\nY=two' };
+  const stdio = { name: 'local', target: 'sample-mcp --mode read', env: 'A=one\nB=two' };
+  const handed = (input: StartInput, name: string) => input.mcpServers.find((server) => server.name === name);
+  await t.post('/api/mcp', http);
+  await t.post('/api/mcp', stdio);
+  const first = await t.turn(true);
+  assert.deepEqual(handed(first, 'docs')?.headers, { X: 'one', Y: 'two' });
+  assert.deepEqual(handed(first, 'local'), { name: 'local', external: true, command: 'sample-mcp', args: ['--mode', 'read'], env: { A: 'one', B: 'two' } });
+
+  await t.post('/api/mcp', { ...http, description: 'updated description', env: 'Y=two\nX=one' });
+  await t.post('/api/mcp', { ...stdio, env: 'B=two\nA=one' });
+  await t.turn(false);
+
+  await t.post('/api/mcp', { ...http, env: 'X=changed\nY=two' });
+  assert.deepEqual(handed(await t.turn(true), 'docs')?.headers, { X: 'changed', Y: 'two' });
+  await t.post('/api/mcp', { ...stdio, env: 'A=changed\nB=two' });
+  assert.deepEqual(handed(await t.turn(true), 'local')?.env, { A: 'changed', B: 'two' });
+  await t.post('/api/mcp', { ...stdio, target: 'sample-mcp read --mode', env: 'A=changed\nB=two' });
+  assert.deepEqual(handed(await t.turn(true), 'local')?.args, ['read', '--mode']);
+  await t.post('/api/mcp', { ...http, target: 'https://example.test/new-mcp', env: 'X=changed\nY=two' });
+  assert.equal(handed(await t.turn(true), 'docs')?.url, 'https://example.test/new-mcp');
+
+  const removed = await fetch(t.host.url + '/api/mcp/docs', { method: 'DELETE' });
+  assert.equal(removed.status, 200, await removed.text());
+  assert.equal(handed(await t.turn(true), 'docs'), undefined);
+  await t.host.runtime.disable('mcp');
+  assert.equal(handed(await t.turn(true), 'local'), undefined, 'the saved provider is detected even after its hook is gone');
+  await t.turn(false);
+  await t.close();
+});
+
+test('built-in MCP refreshes for effective group switches and changes to the tools in a shared group', async () => {
+  const t = await fixture();
+  const { child, parent, other } = t;
+  const servers = (input: StartInput) => input.mcpServers.map((server) => server.name);
+  const original = await t.turn(true);
+  assert.deepEqual(servers(original), ['hostlet', 'plans']);
+
+  t.topics.update(child.id, { caps: { 'tools:plans': false } });
+  assert.deepEqual(servers(await t.turn(true)), ['hostlet']);
+  t.topics.update(child.id, { caps: {} });
+  assert.deepEqual(servers(await t.turn(true)), ['hostlet', 'plans']);
+
+  t.topics.update(parent.id, { caps: { 'tools:plans': false } });
+  assert.deepEqual(servers(await t.turn(true)), ['hostlet']);
+  t.topics.update(child.id, { parentId: other.id });
+  assert.deepEqual(servers(await t.turn(true)), ['hostlet', 'plans']);
+
+  const hostletTools = () => t.host.runtime.get('tools').servers().find((server) => server.server === 'hostlet')!.tools.map((tool) => tool.name);
+  await t.host.runtime.disable('background');
+  const fewer = await t.turn(true);
+  assert.deepEqual(fewer.mcpServers, original.mcpServers, 'the same endpoints and token are handed over');
+  assert.doesNotMatch(fewer.systemPrompt ?? '', /平台通过 MCP 提供了这些工具/);
+  assert.doesNotMatch(fewer.systemPrompt ?? '', /^- hostlet：/m);
+  assert.ok(!hostletTools().includes('job_start'));
+  await t.host.runtime.enable('background');
+  await t.turn(true);
+  assert.ok(hostletTools().includes('job_start'));
+  await t.host.runtime.disable('background');
+  await t.host.runtime.enable('background');
+  await t.turn(false);
+
+  await t.host.runtime.disable('plans');
+  assert.deepEqual(servers(await t.turn(true)), ['hostlet']);
+  await t.host.runtime.disable('tools');
+  assert.deepEqual(servers(await t.turn(true)), [], 'a stopped MCP provider loses its endpoint');
+  await t.host.runtime.enable('tools');
+  const enabled = await t.turn(true);
+  assert.deepEqual(servers(enabled), ['hostlet']);
+  assert.notDeepEqual(enabled.mcpServers[0]?.headers, original.mcpServers[0]?.headers, 'the new provider issues a fresh token');
+  await t.close();
+});
+
+test('a mounted MCP follows inherited switches and ignores discovery cache updates when resuming', async () => {
+  const t = await fixture();
+  const tools = t.host.runtime.get('tools');
+  let known: ReturnType<NonNullable<Parameters<typeof tools.mount>[1]['tools']>> = [];
+  const unmount = tools.mount('images', { tools: () => known, async handle() {} });
+  const images = (input: StartInput) => input.mcpServers.find(({ name }) => name === 'images');
+  const start = await t.turn(true);
+  assert.ok(images(start));
+  assert.doesNotMatch(start.systemPrompt!, /^- images$/m);
+  known = [{ name: 'take_image', description: 'Take an image' }];
+  await t.turn(false);
+
+  t.topics.update(t.parent.id, { caps: { 'tools:images': false } });
+  const disabled = await fetch(images(start)!.url!, { method: 'POST',
+    headers: { ...images(start)!.headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+  });
+  assert.equal(disabled.status, 403);
+  assert.equal(images(await t.turn(true)), undefined);
+  t.topics.update(t.child.id, { caps: { 'tools:images': true } });
+  assert.ok(images(await t.turn(true)));
+  unmount();
+  assert.equal(images(await t.turn(true)), undefined);
+  await t.close();
+});
+
+for (const skillsDir of [undefined, '.recording/skills']) {
+  test(`skills follow local files, inherited switches, moves and global defaults via ${skillsDir ? 'links' : 'opening context and skill_read'}`, async () => {
+    const t = await fixture(skillsDir);
+    const { child, parent, other } = t;
+    const write = (dir: string, name: string, description = `how to use ${name}`) => {
+      const skill = join(dir, 'skills', name);
+      mkdirSync(skill, { recursive: true });
+      writeFileSync(join(skill, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n\nExample\n`);
+      return skill;
+    };
+    const openingContext = async () => (await t.host.runtime.serial('topic.context', { topicId: child.id, member: t.member, opening: true })).join('\n');
+    const skillText = async (name: string) => {
+      const servers = (await t.host.runtime.serial('session.mcp', { topicId: child.id, member: t.member })).flat();
+      const hostlet = servers.find((server) => server.name === 'hostlet')!;
+      const response = await fetch(hostlet.url!, {
+        method: 'POST', headers: { 'content-type': 'application/json', ...hostlet.headers },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'skill_read', arguments: { name } } }),
+      });
+      const { result } = await response.json() as { result: { content: { text: string }[]; isError?: boolean } };
+      return result;
+    };
+    const assertSkill = async (name: string, path?: string) => {
+      if (skillsDir) {
+        const link = join(child.dir, skillsDir, name);
+        if (path) assert.equal(readlinkSync(link), path);
+        else assert.equal(existsSync(link), false);
+      } else {
+        const listed = (await openingContext()).split('\n').some((line) => line.startsWith(`- ${name}：`));
+        assert.equal(listed, !!path, name);
+      }
+    };
+
+    const above = write(parent.dir, 'project-guide');
+    const global = write(t.home, 'global-guide');
+    const elsewhere = write(other.dir, 'other-guide');
+    const first = await t.turn(true);
+    assert.doesNotMatch(first.systemPrompt ?? '', /^- (project|global|other)-guide：/m);
+    if (!skillsDir) {
+      const openingTurn = t.turns()[0]!;
+      assert.match(openingTurn.inputText, /- project-guide：how to use project-guide/);
+      assert.match(openingTurn.inputText, /- global-guide：how to use global-guide/);
+      assert.doesNotMatch(openingTurn.inputText, /- other-guide：/);
+      assert.doesNotMatch((await t.host.runtime.serial('topic.context', { topicId: child.id, member: t.member })).join('\n'), /project-guide/, 'the skill list is opening context only');
+    }
+    await assertSkill('project-guide', above);
+    await assertSkill('global-guide', global);
+    await assertSkill('other-guide');
+    await t.turn(false);
+
+    const restart = () => Boolean(skillsDir);
+    const before = t.instance();
+    const own = write(child.dir, 'own-guide');
+    assert.deepEqual(t.instance(), before);
+    await t.turn(restart());
+    await assertSkill('own-guide', own);
+    t.topics.update(child.id, { caps: { 'skill:own-guide': false } });
+    await t.turn(restart());
+    await assertSkill('own-guide');
+
+    t.topics.update(parent.id, { caps: { 'skill:project-guide': false } });
+    await t.turn(restart());
+    await assertSkill('project-guide');
+    t.topics.update(child.id, { parentId: other.id });
+    await t.turn(restart());
+    await assertSkill('other-guide', elsewhere);
+
+    if (!skillsDir) {
+      write(other.dir, 'other-guide', 'new description');
+      const idle = t.instance();
+      await t.turn(false);
+      assert.equal(t.instance()?.startedAt, idle?.startedAt);
+      assert.match(await openingContext(), /- other-guide：new description/);
+      assert.equal((await skillText('other-guide')).isError ?? false, false);
+    }
+    await t.post('/api/skills/global-guide/disable');
+    await t.turn(restart());
+    await assertSkill('global-guide');
+    if (!skillsDir) assert.equal((await skillText('global-guide')).isError, true);
+    await t.close();
+  });
+}
+
+test('deleting a topic and disabling a member stop running instances immediately', async (suite) => {
+  for (const action of ['delete topic', 'disable member'] as const) {
+    await suite.test(action, async () => {
+      const t = await fixture();
+      await t.waitForPermission();
+      assert.equal(t.instance()?.busy, true);
+      switch (action) {
+        case 'delete topic': t.topics.remove(t.child.id); break;
+        case 'disable member': t.members.save({ ...t.member, enabled: false }); break;
+      }
+      assert.equal(t.instance(), undefined);
+      assert.equal(t.turns()[0]?.status, 'canceled');
+      await t.close();
+    });
+  }
+});
+
+test('unloading an adapter lets the running turn finish, then ends the instance', async () => {
+  const t = await fixture();
+  const pending = await t.waitForPermission();
+  assert.equal(t.instance()?.busy, true);
+  await t.host.runtime.unload('adapter-recording');
+  assert.equal(t.instance()?.busy, true, 'the running turn is left to finish');
+  t.cards.answer(pending.id, 'owner', { ask: pending.card.ask, rev: pending.card.rev, picked: ['yes'] });
+  await until(() => t.turns()[0]?.status === 'completed', 'the running turn to complete');
+  await until(() => t.instance() === undefined, 'the retired instance to stop once the turn ends');
+  await t.close();
+});
+
+test('four-dimension StartInput fingerprints follow adapter.applies across idle reclaim and host restart', async () => {
+  const home = testDirectory('hostlet-start-fp-');
+  const makeAdapter = (name: string, applies: Adapter['applies']) => {
+    const starts: StartInput[] = [];
+    let seq = 0;
+    const adapter: Adapter = {
+      ...echoAdapter,
+      applies,
+      open(ctx) {
+        const inner = echoAdapter.open(ctx);
+        return {
+          ...inner,
+          async start(input) {
+            starts.push(input);
+            const id = input.sessionId ?? `${name}-s${++seq}`;
+            await inner.start({ ...input, sessionId: id });
+            return id;
+          },
+        };
+      },
+    };
+    const plugin: Plugin = {
+      name: `adapter-test-${name}`, needs: ['instances'],
+      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter(name, adapter)); },
+    };
+    return { starts, plugin };
+  };
+
+  let acp = makeAdapter('acp-sim', { tools: 'restart', prompt: 'new-session', model: 'restart', options: 'restart' });
+  let liveModel = makeAdapter('live-model', { tools: 'restart', prompt: 'restart', model: 'live', options: 'restart' });
+  let prepareRuns = 0;
+  const prepareCounter = (): Plugin => ({
+    name: 'test-prepare-counter',
+    start(ctx) { ctx.hook('session.prepare', () => { prepareRuns++; }); },
+  });
+
+  let t = await testHost(home, [acp.plugin, liveModel.plugin, prepareCounter()]);
+  const aMember = t.members.save({ name: 'AcpSim', handle: 'acpsim', adapter: 'acp-sim', options: { model: 'm1', effort: 'low' } });
+  const rMember = t.members.save({ name: 'LiveModel', handle: 'livemodel', adapter: 'live-model', options: { model: 'm1', effort: 'low' } });
+  const topic = t.topics.create({ title: 'StartInput refresh' });
+  const sleeping = t.topics.create({ title: 'Sleeping topic' });
+  t.topics.setSummary(topic.id, 'Initial summary v1.');
+
+  const runTurn = async (member: typeof aMember, text: string) => {
+    const prev = t.a2a.turns(topic.id, { memberId: member.id })[0]?.id;
+    t.say(topic.id, `${mention(member.handle)} ${text}\n!say ok`);
+    await until(() => {
+      const top = t.a2a.turns(topic.id, { memberId: member.id })[0];
+      return top !== undefined && top.id !== prev && top.status !== 'running';
+    }, `turn for ${member.handle}`);
+    const latest = t.a2a.turns(topic.id, { memberId: member.id })[0]!;
+    assert.equal(latest.status, 'completed', latest.error ?? undefined);
+    return latest;
+  };
+
+  await runTurn(aMember, 'hello 1');
+  await runTurn(rMember, 'hello 1');
+  const acpS1 = t.instances.session(topic.id, aMember.id)!;
+  const liveS1 = t.instances.session(topic.id, rMember.id)!;
+  assert.equal(acp.starts.length, 1);
+  assert.equal(acp.starts[0]!.opening, true);
+  assert.equal(prepareRuns, 2);
+
+  // Non-StartInput changes (touch, summary) do not restart or call session.prepare.
+  t.topics.touch(topic.id);
+  t.topics.setSummary(topic.id, 'Updated summary v2 for handoff.');
+  await runTurn(aMember, 'hello 2');
+  await runTurn(rMember, 'hello 2');
+  assert.equal(acp.starts.length, 1, 'summary edit does not restart idle instance');
+  assert.equal(liveModel.starts.length, 1);
+  assert.equal(prepareRuns, 2, 'unchanged check does not run session.prepare');
+  assert.equal(t.instances.session(sleeping.id, aMember.id), undefined, 'sleeping topic is never woken');
+
+  // Model change respects adapter.applies.model: restart vs live.
+  t.members.save({ ...aMember, options: { model: 'm2', effort: 'low' } });
+  t.members.save({ ...rMember, options: { model: 'm2', effort: 'low' } });
+  await runTurn(aMember, 'after model change');
+  await runTurn(rMember, 'after model change');
+  assert.equal(acp.starts.length, 2, 'model: restart restarts idle instance');
+  assert.equal(acp.starts.at(-1)!.sessionId, acpS1, 'model restart keeps sessionId');
+  assert.equal(acp.starts.at(-1)!.opening, false);
+  assert.equal(liveModel.starts.length, 1, 'model: live keeps running instance');
+
+  // Options change restarts live-model while preserving sessionId.
+  t.members.save({ ...rMember, options: { model: 'm2', effort: 'high' } });
+  await runTurn(rMember, 'after option change');
+  assert.equal(liveModel.starts.length, 2, 'options: restart restarts idle instance');
+  assert.equal(liveModel.starts.at(-1)!.sessionId, liveS1);
+
+  // Prompt change: rules.md edit triggers new-session for ACP (with fresh summary + handoff notes) and restart for restart-adapter.
+  mkdirSync(join(topic.dir, 'handoff'), { recursive: true });
+  writeFileSync(join(topic.dir, 'handoff', 'acpsim.md'), 'Carry forward: finish B6 verification.\n');
+  writeFileSync(join(home, 'prompts', 'rules.md'), '# Rules\n\n- Rule alpha.\n');
+
+  const acpNewTurn = await runTurn(aMember, 'after rules change');
+  const acpS2 = t.instances.session(topic.id, aMember.id)!;
+  assert.notEqual(acpS2, acpS1, 'prompt: new-session seals old session and starts a new one');
+  assert.equal(acp.starts.at(-1)!.opening, true);
+  assert.equal(acp.starts.at(-1)!.sessionId, undefined);
+  assert.match(acp.starts.at(-1)!.systemPrompt ?? '', /Rule alpha\./);
+  assert.match(acpNewTurn.inputText, /Updated summary v2 for handoff\./, 'new session receives latest summary.md');
+  assert.match(acpNewTurn.inputText, /\[本主题上次记录的进度和下一步\]\nCarry forward: finish B6 verification\.[\s\S]*\n---\n\n/, 'new session receives handoff notes before separator');
+
+  await runTurn(rMember, 'after rules change');
+  assert.equal(t.instances.session(topic.id, rMember.id), liveS1, 'prompt: restart keeps sessionId');
+  assert.equal(liveModel.starts.at(-1)!.opening, false);
+  assert.match(liveModel.starts.at(-1)!.systemPrompt ?? '', /Rule alpha\./);
+
+  // Persisted fingerprints survive idle reclamation and full host restart.
+  await t.close(true);
+  writeFileSync(join(home, 'prompts', 'rules.md'), '# Rules\n\n- Rule beta after restart.\n');
+  acp = makeAdapter('acp-sim', { tools: 'restart', prompt: 'new-session', model: 'restart', options: 'restart' });
+  liveModel = makeAdapter('live-model', { tools: 'restart', prompt: 'restart', model: 'live', options: 'restart' });
+  t = await testHost(home, [acp.plugin, liveModel.plugin]);
+  const reloadedAcp = t.members.get(aMember.id)!;
+  const reloadedLive = t.members.get(rMember.id)!;
+  const postRestartTurn = await runTurn(reloadedAcp, 'after host restart');
+  const acpS3 = t.instances.session(topic.id, aMember.id)!;
+  assert.notEqual(acpS3, acpS2, 'persisted fingerprint detects prompt change after host restart and opens a new session');
+  assert.equal(acp.starts[0]!.opening, true);
+  assert.equal(acp.starts[0]!.sessionId, undefined);
+  assert.match(postRestartTurn.inputText, /Updated summary v2 for handoff\./);
+
+  await runTurn(reloadedLive, 'after host restart');
+  assert.equal(t.instances.session(topic.id, reloadedLive.id), liveS1, 'prompt: restart still resumes saved session after host restart');
+  await t.close();
+});
+
+test('StartInput measures per-plugin sizes via instances.start_input without dropping segments or mutating host.hooks', async () => {
+  const largePayload = 'L'.repeat(20_000);
+  const plugins: Plugin[] = [
+    {
+      name: 'test-large-prompt',
+      start(ctx) {
+        ctx.note('session.init', { title: 'large test segment' });
+        ctx.hook('session.init', () => largePayload);
+      },
+    },
+  ];
+  const starts: StartInput[] = [];
+  const recorder: Plugin = {
+    name: 'adapter-metrics-rec', needs: ['instances'],
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('metrics-rec', {
+        ...echoAdapter,
+        open(channel) {
+          const inner = echoAdapter.open(channel);
+          return { ...inner, start(input) { starts.push(input); return inner.start(input); } };
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [recorder, ...plugins]);
+  const member = t.members.save({ name: 'Meter', handle: 'meter', adapter: 'metrics-rec' });
+  const topic = t.topics.create({ title: 'Metrics topic' });
+  t.say(topic.id, `${mention('meter')} ping\n!say pong`);
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'metrics turn');
+
+  const prompt = starts[0]!.systemPrompt ?? '';
+  assert.ok(prompt.includes(largePayload), 'all session.init segments are preserved without silent skipping or truncation');
+  assert.match(prompt, /环境锚点：/, 'normal core prompt segments remain intact');
+
+  const metrics = t.instances.startMetrics(topic.id, member.id)!;
+  assert.equal(metrics.totalChars, prompt.length);
+  assert.equal(metrics.totalBytes, Buffer.byteLength(prompt, 'utf8'));
+  const measuredLarge = metrics.byPlugin.find((p) => p.plugin === 'test-large-prompt');
+  assert.deepEqual(measuredLarge, { plugin: 'test-large-prompt', chars: largePayload.length, bytes: Buffer.byteLength(largePayload, 'utf8') });
+
+  // host.hooks stays pure without injecting instances metrics.
+  const hooks = await (await fetch(`${t.host.url}/api/hooks`)).json() as {
+    name: string;
+    budget?: unknown;
+    latest?: unknown;
+    by: { plugin: string; metrics?: unknown }[];
+  }[];
+  const initHook = hooks.find((h) => h.name === 'session.init')!;
+  assert.equal(initHook.budget, undefined);
+  assert.equal(initHook.latest, undefined);
+  assert.equal(initHook.by.find((b) => b.plugin === 'test-large-prompt')?.metrics, undefined);
+
+  // instances.start_input exposes the observed StartInput volume directly.
+  const observed = await (await fetch(`${t.host.url}/api/instances/start-input`)).json() as {
+    latest: { totalChars: number; totalBytes: number; byPlugin: { plugin: string; chars: number; bytes: number }[] } | null;
+    byPlugin: Record<string, { plugin: string; chars: number; bytes: number; at: number }>;
+  };
+  assert.equal(observed.latest?.totalChars, prompt.length);
+  assert.equal(observed.byPlugin['test-large-prompt']?.chars, largePayload.length);
+  assert.equal(observed.byPlugin['test-large-prompt']?.bytes, Buffer.byteLength(largePayload, 'utf8'));
+  await t.close();
+});
+
+test('opening topic context omits full lists of older and shared materials while keeping current works', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const parent = t.topics.create({ title: 'Parent' });
+  const child = t.topics.create({ title: 'Child', parentId: parent.id });
+  writeFileSync(join(parent.dir, 'artifacts', 'shared-doc.md'), 'shared');
+  for (let i = 1; i <= 7; i++) {
+    writeFileSync(join(child.dir, 'artifacts', `doc-${i}.md`), `content ${i}`);
+  }
+  const about = String(await t.host.runtime.get('entry').say('topics.about', { id: child.id }, {}));
+  assert.match(about, /产物：/);
+  assert.match(about, /素材：另有 \d+ 份更早的素材/);
+  assert.match(about, /共享素材：1 份/);
+  assert.doesNotMatch(about, /shared-doc\.md/, 'shared materials are not dumped line-by-line into opening context');
+  // Slim default session.init stays compact (under 4 KB chars).
+  const initLen = (await t.host.runtime.serial('session.init', { topicId: child.id, member: ann })).join('\n\n').length;
+  assert.ok(initLen < 4_000, `expected slim session.init < 4000 chars, got ${initLen}`);
+  await t.close();
+});
+
+test('the background plugin tells every member that client background tasks do not report back to the topic', async () => {
+  // Another tool group may carry a tool of the same name; only the host's own job_start counts.
+  const t = await testHost(undefined, [{
+    name: 'same-name-tool', needs: ['tools'],
+    start(ctx) { ctx.effect(ctx.get('tools').register('other-jobs', { name: 'job_start', description: 'Not the host one', input: { type: 'object' }, run: () => null })); },
+  }]);
+  try {
+    const topic = t.topics.create({ title: 'Background line' });
+    for (const adapter of ['echo', 'plain']) {
+      const member = t.members.save({ name: `Bg ${adapter}`, handle: `bg-${adapter}`, adapter });
+      const parts = await t.host.runtime.serialBy('session.init', { topicId: topic.id, member });
+      const line = String(parts.find((p) => p.plugin === 'background')?.value ?? '');
+      assert.equal(line, '- 耗时命令用 job_start，结束后会通知主题。客户端自带的后台任务重启可能中断，结果也不会回到主题。');
+      assert.doesNotMatch(String(parts.find((p) => p.plugin === 'prompt')!.value), /后台任务/);
+    }
+    // Without the tool group that carries job_start, here or inherited from a parent, the line is not given.
+    const member = t.members.save({ name: 'Bg off', handle: 'bg-off', adapter: 'echo' });
+    const lineIn = async (topicId: string) => (await t.host.runtime.serialBy('session.init', { topicId, member })).some((p) => p.plugin === 'background');
+    const child = t.topics.create({ title: 'Background child', parentId: topic.id });
+    assert.equal(await lineIn(child.id), true);
+    t.topics.update(topic.id, { caps: { 'tools:hostlet': false } });
+    assert.equal(await lineIn(topic.id), false, 'switched off in this topic');
+    assert.equal(await lineIn(child.id), false, 'switched off above');
+    assert.ok(t.host.runtime.get('tools').servers(topic.id).some((s) => s.server === 'other-jobs' && s.tools.some((x) => x.name === 'job_start')), 'a same-name tool stays visible elsewhere');
+  } finally {
+    await t.close();
+  }
+});

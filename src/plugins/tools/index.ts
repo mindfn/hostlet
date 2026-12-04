@@ -1,0 +1,444 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { basename, join } from 'node:path';
+import {
+  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, referenceMark,
+  findMentions, messageGist, requireTopic, withExcerpts, withFiles,
+} from 'hostlet/sdk';
+import type {
+  Home, McpServer, Member, Message, MountedServer, Op, Plugin, Schema, Tool, Tools, ToolSource,
+} from 'hostlet/sdk';
+import { createMcpTokenAuthority, type IssuedMcpToken } from './token.ts';
+
+const KEY_ROTATION_CHECK_MS = 6 * 3_600_000;
+
+type RegisteredTool = { tool: Tool; owner?: string; local?: true; coreOp?: boolean };
+type MountedGroup = { handler: MountedServer; owner?: string };
+
+export function toolsPlugin(home: Home): Plugin {
+  return {
+    name: 'tools',
+    title: '成员工具',
+    about: '通过 MCP 给成员的工具：读和发消息、查平台现状和发生过什么。每个插件的工具是它自己的一组。',
+    group: '给成员的工具',
+    needs: ['entry', 'store', 'members', 'topics', 'messages', 'instances', 'a2a'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      const { db } = ctx.get('store');
+      const members = ctx.get('members');
+      const topics = ctx.get('topics');
+      const messages = ctx.get('messages');
+      const a2a = ctx.get('a2a');
+      const registry = new Map<string, Map<string, RegisteredTool>>();
+      const mounted = new Map<string, MountedGroup>();
+      const authority = createMcpTokenAuthority(home);
+      const cachedTokens = new Map<string, IssuedMcpToken>();
+      const probeTokens = new Set<string>();
+      const rotationTimer = setInterval(() => {
+        try {
+          authority.ensureFresh();
+        } catch (error) {
+          ctx.runtime.onError('tools mcp key rotation', error);
+        }
+      }, KEY_ROTATION_CHECK_MS);
+      rotationTimer.unref();
+      ctx.effect(() => clearInterval(rotationTimer));
+
+      const declared = () => entry.ops().ops.filter((op) => op.agent === true && op.tool);
+      const rejectMounted = (server: string) => {
+        if (mounted.has(server)) throw new Error(`MCP server already mounted: ${server}`);
+      };
+      // Check both registration orders at the declaration boundary without coupling entry to MCP.
+      const declare = entry.op;
+      entry.op = (op) => {
+        if (op.agent === true && op.tool) rejectMounted(op.tool.server);
+        return declare(op);
+      };
+      ctx.effect(() => { entry.op = declare; });
+      const sourceOf = (server: string, plugin?: string, isCoreOp = false): ToolSource => {
+        const name = plugin ?? (isCoreOp ? undefined : ctx.runtime.list().find((p) => p.name === server)?.name);
+        if (name) {
+          const info = ctx.runtime.list().find((p) => p.name === name);
+          return { plugin: name, title: info?.title ?? name };
+        }
+        return isCoreOp ? { core: true, title: '宿主核心' } : { title: server };
+      };
+      /** The tools of a group: the operations declared as its tools, then what plugins registered. */
+      const groupOf = (server: string, ops = declared()) => new Map<string, RegisteredTool>([
+        ...ops.filter((op) => op.tool!.server === server).map((op): RegisteredTool => ({
+          owner: op.plugin,
+          coreOp: !op.plugin && !op.tool!.plugin,
+          tool: {
+            name: op.tool!.name,
+            description: op.about,
+            input: memberInput(op.input, op),
+            plugin: op.plugin ?? op.tool!.plugin,
+            run: (args, caller) => entry.say(op.name, args, caller),
+          },
+        })),
+        ...(registry.get(server)?.values() ?? []),
+      ].map((registered) => [registered.tool.name, registered]));
+      const names = (ops = declared()) => [...new Set([...registry.keys(), ...ops.map((op) => op.tool!.server), ...mounted.keys()])];
+      const allowed = (topicId: string | undefined, registration: RegisteredTool | MountedGroup) =>
+        topics.pluginEnabled(topicId, registration.owner);
+      const visible = (group: Map<string, RegisteredTool>, topicId?: string) =>
+        [...group.values()].filter((registered) => allowed(topicId, registered));
+      const hasVisibleTools = (server: string, topicId?: string, ops = declared()) => {
+        const mount = mounted.get(server);
+        return mount ? allowed(topicId, mount) : visible(groupOf(server, ops), topicId).length > 0;
+      };
+      const register = (server: string, tool: Tool, owner = tool.plugin) => {
+        rejectMounted(server);
+        const group = registry.get(server) ?? new Map<string, RegisteredTool>();
+        registry.set(server, group);
+        const { name } = tool;
+        if (group.has(name)) throw new Error(`tool already registered: ${server}.${name}`);
+        group.set(name, { tool, owner, local: true });
+        return () => {
+          group.delete(name);
+          if (!group.size) registry.delete(server);
+        };
+      };
+      const mount = (server: string, handler: MountedServer, owner = handler.plugin) => {
+        if (names().includes(server)) throw new Error(`MCP server already registered: ${server}`);
+        mounted.set(server, { handler, owner });
+        return () => { mounted.delete(server); };
+      };
+      // What happened on the platform, kept so a member can ask afterwards.
+      db.exec('CREATE TABLE IF NOT EXISTS journal (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, type TEXT NOT NULL, summary TEXT NOT NULL)');
+      const note = (type: string, summary: string) => db.prepare('INSERT INTO journal (at, type, summary) VALUES (?, ?, ?)').run(Date.now(), type, summary);
+      const tools: Tools = {
+        register,
+        mount,
+        servers(topicId) {
+          const ops = declared();
+          return names(ops).flatMap((server) => {
+            const mountedGroup = mounted.get(server);
+            const group = mountedGroup ? [] : visible(groupOf(server, ops), topicId);
+            if (mountedGroup ? !allowed(topicId, mountedGroup) : !group.length) return [];
+            const list = mountedGroup
+              ? (mountedGroup.handler.tools?.() ?? []).map(({ name, description, inputSchema }) => ({
+                name, description, inputSchema: inputSchema ?? {}, source: sourceOf(server, mountedGroup.owner),
+              }))
+              : group.map(({ tool: { name, description, input, plugin }, owner, coreOp }) => ({
+                name, description, inputSchema: input, source: sourceOf(server, owner ?? plugin, coreOp),
+              }));
+            return [{ server, url: `${entry.url}/mcp/${server}`, tools: list }];
+          });
+        },
+        async probe(server) {
+          if (!names().includes(server)) throw new HttpError(404, '没有这个服务');
+          const token = randomBytes(18).toString('base64url');
+          probeTokens.add(token);
+          const url = `${entry.url}/mcp/${server}`;
+          const call = async (method: string, params: unknown, id?: number) => {
+            const res = await fetch(url, {
+              method: 'POST', signal: AbortSignal.timeout(10_000),
+              headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+              body: JSON.stringify({ jsonrpc: '2.0', ...(id ? { id } : {}), method, params }),
+            });
+            if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+            if (!id) return undefined;
+            const message = await res.json() as { error?: { message?: string }; result?: any };
+            if (message.error) throw new Error(message.error.message ?? '服务报错');
+            return message.result;
+          };
+          try {
+            await call('initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'hostlet-probe', version: '0.1.0' } }, 1);
+            await call('notifications/initialized', {});
+            const result = await call('tools/list', {}, 2);
+            return (Array.isArray(result?.tools) ? result.tools : []).map((t: any) => ({
+              name: String(t.name),
+              description: String(t.description ?? ''),
+              ...(t.inputSchema && typeof t.inputSchema === 'object' ? { inputSchema: t.inputSchema as Record<string, unknown> } : {}),
+            }));
+          } finally {
+            probeTokens.delete(token);
+          }
+        },
+        recordEvent: note,
+      };
+      ctx.provide('tools', tools, ({ name }) => ({
+        ...tools,
+        register: (server: string, tool: Tool) => register(server, tool, name),
+        mount: (server: string, handler: MountedServer) => mount(server, handler, name),
+      }));
+
+      const enabledServers = (topicId: string, ops = declared()) => names(ops)
+        .filter((server) => topics.uses(topicId, `tools:${server}`, true) && hasVisibleTools(server, topicId, ops)).sort();
+      // One cached signed token per (topic, member) while backed by the current key version.
+      const serversFor = (topicId: string, member: Member): McpServer[] => {
+        const servers = enabledServers(topicId);
+        if (!servers.length) return [];
+        const pair = `${topicId}:${member.id}`;
+        let issued = cachedTokens.get(pair);
+        if (!issued || !authority.isCurrent(issued)) {
+          issued = authority.issue(topicId, member.id);
+          cachedTokens.set(pair, issued);
+        }
+        return servers.map((server) => ({
+          name: server, url: `${entry.url}/mcp/${server}`,
+          headers: { Authorization: `Bearer ${issued.token}` },
+        }));
+      };
+      ctx.note('session.mcp', { title: '平台自己的工具组，每组一个 MCP 地址', when: '这个主题启用的工具组。每次调用带着一个持久签名 token（HTTP header），说明是哪个主题、哪个成员，调用按它归属。' });
+      ctx.hook('session.mcp', ({ topicId, member }) => serversFor(topicId, member));
+      // A stable endpoint can gain or lose local tools without changing its URL.
+      // Remote handlers manage their own catalogue; probing them is never part of session startup.
+      ctx.note('session.input', { title: '已启用工具组中的本地工具声明和主题插件开关', when: '在工具、参数或有效插件开关变化后按客户端策略刷新' });
+      ctx.hook('session.input', ({ topicId }) => {
+        const ops = declared();
+        const catalogue = enabledServers(topicId, ops).filter((server) => !mounted.has(server)).map((server) => [
+          server, visible(groupOf(server, ops), topicId).map(({ tool }) => tool).sort((a, b) => a.name.localeCompare(b.name))
+            .map(({ name, description, input }) => [name, description, input]),
+        ]);
+        const switches = new Set(topics.path(topicId).flatMap(({ caps }) => Object.keys(caps)));
+        const disabled = [...switches].filter((key) => key.startsWith('plugin:') && !topics.pluginEnabled(topicId, key.slice('plugin:'.length))).sort();
+        return { tools: createHash('sha256').update(JSON.stringify(disabled.length ? { catalogue, disabled } : catalogue)).digest('hex') };
+      });
+      ctx.hook('topic.caps', ({ topicId }) => {
+        const ops = declared();
+        return tools.servers().map(({ server, tools: list }) => ({
+          id: `tools:${server}`, title: server, about: list.map((t) => t.name).join('、'), group: '平台工具', default: true,
+          ...(!hasVisibleTools(server, topicId, ops) ? { blockedByPlugin: true } : {}),
+        }));
+      });
+
+      // Streamable HTTP without a stream: answers are plain JSON, so a client asking to open one is told no.
+      ctx.effect(entry.route('GET', '/mcp/:server', ({ res }) => {
+        res.writeHead(405, { allow: 'POST' }).end();
+        return HANDLED;
+      }));
+      ctx.effect(entry.route('POST', '/mcp/:server', async ({ params, body, raw, res }) => {
+        const bearer = /^Bearer (.+)$/i.exec(raw.headers.authorization ?? '')?.[1] ?? '';
+        const probing = probeTokens.has(bearer);
+        const verified = probing || !bearer ? undefined : authority.verify(bearer);
+        const who = verified?.ok ? verified.payload : undefined;
+        const member = who ? members.get(who.memberId) : undefined;
+        const topic = who ? topics.get(who.topicId) : undefined;
+        // (Not 401: a client that is told so goes looking for a login, and there is none.)
+        if (!probing && !who) {
+          const reason = !raw.headers.authorization ? 'no token'
+            : verified && !verified.ok && verified.reason === 'expired' ? 'expired token' : 'invalid token';
+          log('mcp', `${params.server} ${body?.method ?? ''} refused: ${reason}`);
+          throw new HttpError(403, '宿主的工具要带着宿主给这个实例的 token 调（Authorization: Bearer …）');
+        }
+        if (who && (!member || member.kind !== 'agent' || !member.enabled)) {
+          log('mcp', `${params.server} ${body?.method ?? ''} refused: ${member ? `disabled member ${member.handle}` : `unknown member ${who.memberId}`}`);
+          throw new HttpError(403, '这个成员已停用或不存在');
+        }
+        if (who && !topic) {
+          log('mcp', `${params.server} ${body?.method ?? ''} refused: unknown topic ${who.topicId}`);
+          throw new HttpError(403, '这个主题不存在');
+        }
+        const server = params.server!;
+        const ops = declared();
+        if (!names(ops).includes(server)) throw new HttpError(404, 'unknown MCP address');
+        if (who && !topics.uses(who.topicId, `tools:${server}`, true)) throw new HttpError(403, '这个主题已停用此工具组');
+        if (who && !hasVisibleTools(server, who.topicId, ops)) throw new HttpError(403, '此工具组所属插件已在本主题关闭');
+        if (probing && (Array.isArray(body) ? body : [body]).some((message) => message?.method === 'tools/call')) {
+          throw new HttpError(403, '探测令牌只能读取工具清单，不能调用工具');
+        }
+        log('mcp', `${server} ${body?.method ?? 'batch'}${body?.params?.name ? ` ${body.params.name}` : ''} from ${probing ? 'probe' : member!.handle}`);
+        const handler = mounted.get(server)?.handler;
+        const accept = () => {
+          res.writeHead(202).end();
+          return HANDLED;
+        };
+        if (handler) {
+          const version = raw.headers['mcp-protocol-version'];
+          const response = await handler.handle(body, who && { topicId: who.topicId, member: member! },
+            typeof version === 'string' ? { protocolVersion: version } : {});
+          const notification = typeof body?.method === 'string' && body.id === undefined;
+          return notification || response === undefined ? accept() : response;
+        }
+        const group = groupOf(server, ops);
+        if (body.id === undefined) {
+          return accept();
+        }
+        const reply = (result: unknown) => ({ jsonrpc: '2.0', id: body.id, result });
+        switch (body.method) {
+          case 'initialize':
+            return reply({ protocolVersion: body.params?.protocolVersion ?? '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: `hostlet-${params.server}`, version: '0.1.0' } });
+          case 'tools/list':
+            return reply({ tools: visible(group, who?.topicId).map(({ tool }) => ({ name: tool.name, description: tool.description, inputSchema: tool.input })) });
+          case 'tools/call': {
+            const name = body.params?.name;
+            const registered = group.get(name);
+            if (!registered) return reply({ isError: true, content: [{ type: 'text', text: `no such tool: ${name}` }] });
+            if (!allowed(who?.topicId, registered)) throw new HttpError(403, '此工具所属插件已在本主题关闭');
+            const { tool, local } = registered;
+            try {
+              const args = body.params?.arguments === undefined ? {} : body.params.arguments;
+              if (local) {
+                const problem = check(tool.input as Schema, args, '', true);
+                if (problem) throw new ArgsError(tool.description ? `${problem}\n${tool.description}` : problem);
+              }
+              const result = await tool.run(args, { topicId: who!.topicId, member: member! });
+              return reply({ content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }] });
+            } catch (error) {
+              return reply({ isError: true, content: [{ type: 'text', text: operationErrorText(error) }] });
+            }
+          }
+          case 'ping':
+            return reply({});
+          default:
+            return { jsonrpc: '2.0', id: body.id, error: { code: -32601, message: `method not found: ${body.method}` } };
+        }
+      }));
+
+      ctx.on('config.changed', ({ scope, key }) => note('config', key ? `${scope} 的 ${key} 被修改` : `${scope} 被手动修改`));
+      ctx.on('members.changed', ({ id, removed }) => note('members', removed ? `成员 ${id} 被移除` : `成员 ${members.get(id)?.name ?? id} 被添加或修改`));
+      note('host', '宿主启动');
+
+      const nameOf = (from: { kind: string; id: string }) =>
+        from.kind === 'member' ? (members.get(from.id)?.name ?? from.id) : from.kind === 'system' ? '系统' : from.id;
+      const terminalNote = (m: Message) => {
+        if (!m.terminal) return '';
+        const reason = m.terminal.reason?.slice(0, 300);
+        if (m.terminal.status === 'failed') return `（这一轮失败了，没有做完${reason ? `：${reason}` : ''}）`;
+        return `（这一轮已取消${reason ? `：${reason}` : ''}）`;
+      };
+      const line = (m: Message) =>
+        `#${m.seq}（${m.id}${m.thread ? `，在 ${m.thread} 那一楼里` : ''}${m.replyTo ? `，回复 ${m.replyTo}` : ''}）[${new Date(m.createdAt).toLocaleString()}] ${nameOf(m.from)}${referenceMark(m)}: ${withExcerpts(m, withFiles(m, topics.get(m.topicId)?.dir ?? '') + terminalNote(m))}`;
+      const floorOf = (m: Message) => m.thread ?? ((m.threadable ?? m.from.kind === 'member') ? m.id : undefined);
+      const core = (tool: Tool) => ctx.effect(tools.register('hostlet', { ...tool, plugin: 'tools' }));
+
+      core({
+        name: 'topic_read',
+        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里是它的编号，以及它在哪一楼里、回复的是哪条（有的话）。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼。读到的消息里发给你的，只有属于当前楼（或当前没有回合）才算你读过。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
+        input: object({
+          limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
+          thread: { type: 'string', description: '只读指定楼（楼主消息编号 msg_…）' },
+        }),
+        run({ limit = 20, after, before, thread }: { limit?: number; after?: number; before?: number; thread?: string }, { topicId, member }) {
+          const page = messages.forMember(member.id).page(topicId, {
+            limit: Math.min(limit, 100),
+            ...(thread !== undefined ? { thread } : {}),
+            ...(after !== undefined ? { after } : before !== undefined ? { before } : {}),
+          });
+          const live = a2a.live(topicId).find((turn) => turn.memberId === member.id);
+          for (const message of page) if (message.to.includes(member.id) && (!live || floorOf(message) === live.thread)) a2a.markRead(topicId, member.id, message.id);
+          if (thread !== undefined) a2a.markCovered(topicId, member.id, thread, page);
+          return page.map(line).join('\n\n') || '（没有消息）';
+        },
+      });
+      core({
+        name: 'message_get',
+        description: '按编号读消息的全文，一次可以读几条（任何主题的都行）。其他主题的消息只读、不消耗待读；当前主题里读了的每一条，只有属于当前楼（或当前没有回合）才算你读过。',
+        input: object({ ids: { type: 'array', items: { type: 'string' } } }, ['ids']),
+        run({ ids }: { ids: string[] }, { topicId, member }) {
+          const history = messages.forMember(member.id);
+          return ids.map((id) => {
+            const message = history.get(id, { includeDeleted: true });
+            if (!message || message.seq === null) return `${id}：没有这条消息`;
+            if (message.deletedAt !== undefined) return `${message.id}：这条消息已删除`;
+            const live = message.topicId === topicId ? a2a.live(topicId).find((turn) => turn.memberId === member.id) : undefined;
+            if (message.topicId === topicId && (!live || floorOf(message) === live.thread)) a2a.markRead(topicId, member.id, message.id);
+            return line(message);
+          }).join('\n\n');
+        },
+      });
+      const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? id).join('、')}` : '');
+      core({
+        name: 'post_message',
+        description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。单纯知会可直接写在本轮正文。本轮应给出的答复都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，超出深度上限时返回错误。要发到别的主题，用 post_to_topic。',
+        input: object({
+          content: { type: 'string' },
+          replyTo: { type: 'string', description: '要回复的消息编号（当前主题里的 msg_…）。省略时在主线平级发新话题' },
+          targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或 @名字。填空数组时只发知会，省略时按正文行首 @ 投递' },
+        }, ['content']),
+        run({ content, replyTo, targets }: { content: string; replyTo?: string; targets?: string[] }, { topicId: here, member }) {
+          const byHandle = targets?.length
+            ? new Map([...members.list(), ...members.people()].map(({ id, handle }) => [`@${handle}`, id]))
+            : undefined;
+          const sent = a2a.send({ topicId: here, from: { kind: 'member', id: member.id }, content, replyTo,
+            targets: targets?.map((target) => byHandle?.get(target.toLowerCase()) ?? target) });
+          const { id, thread, read } = sent.message;
+          if (!thread) return `已在主线平级发出（${id}）${calls(sent)}。不影响本轮原楼回复。`;
+          const head = messages.forMember(member.id).get(thread);
+          const excerpt = head && messageGist(head).replace(/\s+/g, ' ').trim().slice(0, 60);
+          const floor = excerpt ? `「${excerpt}」那一楼（${thread}）` : `${thread} 那一楼`;
+          const remaining = a2a.live(here).find((turn) => turn.memberId === member.id)?.read.length;
+          return `已发到${floor}，消息 ${id}${calls(sent)}。` +
+            (read.length ? `已认领 ${read[0]}。` : '') +
+            (remaining === undefined ? '' : `本轮剩余未认领消息 ${remaining} 条。`) +
+            (remaining === 0 ? '如无补充请直接输出 NO_REPLY。' : '');
+        },
+      });
+      ctx.effect(entry.op({
+        name: 'channel.relay',
+        about: '把工作发到对应主题，正文直接写任务和必要背景。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度，发给人的消息不受此限制。',
+        http: ['POST', '/api/topics/:topicId/relay'], agent: true, topic: 'fromTopic',
+        tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools' },
+        input: object({
+          topicId: { type: 'string', description: '发到哪个主题（主题编号 top_…，topic_tree 里有）' },
+          fromTopic: { type: 'string', description: '投递的来源主题' },
+          fromThread: { type: 'string', description: '回执落在来源主题的哪栋楼（楼主消息编号）。成员在回合里投递不用填，回执随本轮回复' },
+          content: { type: 'string', description: '交接正文。转发原消息时可填写说明，行首 @ 可选收件人。说明留空或未点名时按跨主题默认规则投递。' },
+          messageIds: { type: 'array', items: { type: 'string' }, minItems: 1, description: '转发来源主题里的消息。宿主按时间整理摘录和原地址' },
+          summary: { type: 'string', description: '目标主题要处理的事，留在当前主题的回执中，最多保留 120 字，省略时取正文首句摘录' },
+          outsideSource: { type: 'boolean', description: '要求目标在来源主题的子树以外。交接后会归档来源时填 true' },
+        }, ['topicId', 'fromTopic', 'content']),
+        run({ topicId, fromTopic, fromThread, content, messageIds, summary, outsideSource }, caller) {
+          if (!topicId) throw new Error('要说发到哪个主题（topicId）');
+          if (topicId === fromTopic) throw new Error('这就是你所在的主题：在这里发用 post_message，或直接写在回复里。');
+          requireTopic(topics, fromTopic);
+          if (outsideSource && topics.path(topicId).some((topic) => topic.id === fromTopic)) {
+            throw new HttpError(409, '目标仍在来源主题的子树内');
+          }
+          const memberId = caller.member?.id ?? OWNER_ID;
+          let targets: string[] | undefined;
+          if (messageIds) {
+            if (!messageIds.length) throw new ArgsError('至少选择一条消息');
+            const history = messages.forMember(memberId);
+            const selected = [...new Set(messageIds)].map((id) => {
+              const message = history.get(id);
+              if (!message || message.topicId !== fromTopic || message.seq === null || message.status === 'processing') {
+                throw new HttpError(404, `来源主题里找不到这条已发出的消息：${id}`);
+              }
+              return message;
+            }).sort((a, b) => a.createdAt - b.createdAt || a.seq! - b.seq!);
+            const floor = selected[0]!.thread ?? selected[0]!.id;
+            if (fromThread === undefined && selected.every((m) => (m.thread ?? m.id) === floor) && history.get(floor)) fromThread = floor;
+            const handles = [...members.list(), ...members.people()].map((member) => ({ memberId: member.id, handle: member.handle }));
+            targets = findMentions(content, handles);
+            a2a.checkTargets(topicId, targets);
+            const forwarded = selected.map((message) => {
+              const gist = messageGist(message) || message.attachments.map((file) => basename(file)).join('、') || '（无正文）';
+              const excerpt = gist.replace(/\s+/gu, ' ').trim().replace(/[\\`*_<>[\]]/g, '\\$&');
+              return `[${message.id}](#${address.message(fromTopic, message.id)})\n> ${excerpt}`;
+            });
+            content = [content.trim(), ...forwarded].filter(Boolean).join('\n\n');
+            summary ??= `转发 ${selected.length} 条消息`;
+          }
+          const sent = a2a.send({ topicId, from: { kind: 'member', id: memberId }, content, targets, fromTopic, fromThread, summary, sourceIds: messageIds });
+          return { ...sent, open: address.message(topicId, sent.message.id) };
+        },
+        approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),
+        text: (sent: { message: Message; targets: string[] }) => `已发到主题「${topics.get(sent.message.topicId)?.title ?? sent.message.topicId}」${calls(sent)}。`,
+      }));
+      core({
+        name: 'defer_message',
+        description: '把本轮附带或中途追加进来、但与当前话题无关的消息标为「已读，等本轮结束后再处理」。宿主会把它们从本轮回复的已读列表中移出，当前回合结束后再按正常流程为你开新回合、在各自的原楼里处理。本轮的触发消息本身不能延后。',
+        input: object({
+          ids: { type: 'array', items: { type: 'string' }, description: '要延后到本轮结束后处理的消息编号（msg_…）' },
+        }, ['ids']),
+        run({ ids }: { ids: string[] }, { topicId, member }) {
+          if (!ids.length) throw new Error('至少传一条要延后的消息编号（ids）');
+          const { deferred, remaining } = a2a.defer(topicId, member.id, ids);
+          return `已将 ${deferred.join('、')} 标为「本轮结束后再处理」（本轮仍需处理 ${remaining} 条消息）。继续完成当前回合，结束后宿主会自动唤醒你处理延后的消息。`;
+        },
+      });
+      const op = (decl: Op) => ctx.effect(entry.op(decl));
+      op({
+        name: 'host.events', about: '宿主上发生过什么：配置修改、成员增减、宿主启动等，最近的在前。',
+        input: object({ limit: { type: 'number' } }), http: ['GET', '/api/host/events'], agent: true,
+        run: ({ limit = 30 }: { limit?: number }) => db.prepare('SELECT at, type, summary FROM journal ORDER BY id DESC LIMIT ?').all(Math.min(limit, 200)) as { at: number; type: string; summary: string }[],
+        text: (events: { at: number; type: string; summary: string }[]) => events.map((e) => `[${new Date(e.at).toLocaleString()}] ${e.type}: ${e.summary}`).join('\n') || '（还没有）',
+      });
+      op({ name: 'host.tools', about: '宿主给成员的工具：每个工具组和组里每个工具的说明。', http: ['GET', '/api/tools'], agent: true, run: (_args, caller) => tools.servers(caller.member ? caller.topicId : undefined) });
+    },
+  };
+}
+
+export default toolsPlugin;

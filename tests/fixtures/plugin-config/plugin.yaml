@@ -1,0 +1,32 @@
+pluginId: config-fixture
+name: Configuration Fixture
+description: A plugin with editable and read-only settings
+version: 1.0.0
+steps: [Configure the fixture]
+configuration:
+  - { key: fixedText, kind: string, default: Fixed, readonly: true }
+  - { key: fixedSize, kind: number, default: 12, readonly: true }
+  - { key: fixedUrl, kind: url, default: 'https://example.test/fixed', readonly: true }
+  - { key: fixedActive, kind: boolean, default: true, readonly: true }
+  - { key: fixedMode, kind: select, default: local, options: [{ value: local, label: Local }], readonly: true }
+  - { key: fixedTags, kind: list, default: [first, second], readonly: true }
+  - key: fixedRows
+    kind: records
+    readonly: true
+    recordFields: [{ key: name, kind: string }, { key: flags, kind: list }]
+    default: [{ name: Fixed row, flags: [locked] }]
+    recordPresets: [{ id: sample, label: Fixed preset, value: { name: Preset row } }]
+  - key: fixedEmptyRows
+    kind: records
+    readonly: true
+    recordFields: [{ key: name, kind: string }]
+    default: []
+  - key: targets
+    kind: records
+    recordFields:
+      - { key: name, kind: string, required: true }
+      - { key: policy, kind: string, default: standard }
+    default: [{ name: Initial, policy: static }]
+    recordPresets: [{ id: preset, label: Preset target, value: { name: Preset, policy: supplied } }]
+  - { key: endpoint, kind: url, default: 'https://example.test/default' }
+  - { key: token, kind: secret }

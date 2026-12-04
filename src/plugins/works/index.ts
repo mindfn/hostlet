@@ -1,0 +1,993 @@
+import { execFileSync } from 'node:child_process';
+import { hash } from 'node:crypto';
+import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
+  object, packageRoot, parseResource, refResource, replaceFile, resourceField, resourceWithin, sandboxUserContent,
+  sendUserFile, topicResource, validateLocator, workResource, writeExclusiveFile,
+} from 'hostlet/sdk';
+import type {
+  Caller, ExternalPluginContext, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
+  ResourceRef, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
+} from 'hostlet/sdk';
+import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
+import { fileVersion, localFile, localFiles, sameVersion } from './files.ts';
+import type { FileAttribution, FileAuthor, FileVersion, LocalFile } from './files.ts';
+import { registerProjectFiles } from './project.ts';
+import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
+import { viewers } from './viewers.ts';
+import { documentWords } from './document-words.ts';
+import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceRetention, storageZone } from './retention.ts';
+
+type Stored = Omit<Work, 'resource' | 'pinned' | 'current' | 'from'>;
+
+const sourceLine = (from: WorkSource) => (from.via === 'ancestor' ? '继承自' : '引用自') + '「' + from.title + '」';
+
+/** Resolve existing links before creating directories or writing a file. */
+function topicFile(root: string, path: string): string {
+  const parts = path.split(/[\\/]+/).filter((part) => part && part !== '.');
+  if (win32.parse(path).root || parts.includes('..') || !parts.length || path.includes('\0')) {
+    throw new Error('文件路径须为相对路径，不能含 ..');
+  }
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  let target = root;
+  for (const [i, part] of parts.entries()) {
+    target = join(target, part);
+    let info = lstatSync(target, { throwIfNoEntry: false });
+    if (!info) return join(target, ...parts.slice(i + 1));
+    if (info.isSymbolicLink()) {
+      if (!existsSync(target)) throw new Error(`路径里的符号链接不可用：${target}`);
+      target = realpathSync.native(target);
+      if (target !== root && !target.startsWith(prefix)) throw new Error('路径里的符号链接超出主题 artifacts/');
+      info = statSync(target);
+    }
+    const last = i === parts.length - 1;
+    if (last && !info.isFile()) throw new Error(`写入目标须为文件：${target}`);
+    if (!last && !info.isDirectory()) throw new Error(`路径的上级须为目录：${target}`);
+  }
+  return target;
+}
+
+/**
+ * The works of a topic: what it made, shown first when the topic is opened; a viewer for them; and one small
+ * language for what is done with a work (open, go to a place, select, play, pause) that a person's actions in the
+ * viewer are recorded in and a member's tool calls are written in. Files under the topic's `artifacts/` are works
+ * without anyone registering them; commits made during a topic's turns in the repositories it references are
+ * claimed for it, each commit by one topic only.
+ */
+export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plugin {
+  return {
+    name: 'works',
+    title: '文件与产物',
+    about: '浏览主题文件和引用目录，管理文件、链接、结论和代码提交，并查看原件与操作记录。',
+    group: '主题页',
+    needs: ['topics', 'members', 'entry', 'push', 'i18n', 'a2a', 'messages'],
+    start(ctx) {
+      ctx.effect(ext.config.declare([
+        {
+          key: 'keep', kind: 'number',
+          label: { default: '默认展示产物数',
+            translations: { en: 'Works shown by default' } },
+          description: { default: '打开主题时先显示最新的几份产物；更早的归到素材（置顶的不算在内）。',
+            translations: { en: 'How many recent works to show when opening a topic; earlier ones become materials, excluding pinned works.' } },
+          default: 3, minimum: 0, unit: 'items', integer: true, presets: [0, 3, 5, 10, 20],
+        },
+      ]));
+      const topics = ctx.get('topics');
+      const messages = ctx.get('messages');
+      const members = ctx.get('members');
+      const a2a = ctx.get('a2a');
+      ctx.effect(ctx.get('i18n').register('works', {
+        zh: { document: documentWords.zh }, en: { document: documentWords.en },
+      }));
+      const actorOf = (caller: Caller) => caller.member?.id ?? members.people()[0]!.id;
+      const entry = ctx.get('entry');
+      type FileTurns = { files: Map<ResourceRef, LocalFile>; active: Map<string, string> };
+      const fileTurns = new Map<string, FileTurns>();
+      const changed = (change: ResourceChange) => queueMicrotask(() => ctx.runtime.emit('resource.changed', change));
+      ctx.effect(ctx.get('push').forward('resource.changed'));
+      const registry = viewers();
+      let linkIndex: Map<string, string[]> | undefined;
+      const linksIn = (book: Book) => book.items.flatMap((item) => item.kind === 'link' && item.url ? [item.url] : []);
+      const ensureLinkIndex = () => linkIndex ??= new Map(topics.list().map((topic) => [topic.id, linksIn(bookOf(topic))]));
+      ctx.on('topic.updated', ({ topic, refsBefore }) => {
+        if (linkIndex) {
+          if (topic.deletedAt) linkIndex.delete(topic.id);
+          else if (!linkIndex.has(topic.id)) linkIndex.set(topic.id, linksIn(bookOf(topic)));
+        }
+        if (!refsBefore) return;
+        const before = new Map(refsBefore.map((ref) => [ref.refId, ref.path]));
+        for (const ref of topic.refs.filter(isDirRef)) {
+          const prior = before.get(ref.refId);
+          before.delete(ref.refId);
+          if (prior !== ref.path) changed({ topicId: topic.id, kind: prior === undefined ? 'created' : 'updated', resource: refResource(ref.refId, '') });
+        }
+        for (const refId of before.keys()) changed({ topicId: topic.id, kind: 'deleted', resource: refResource(refId, '') });
+      });
+      ctx.on('topic.purged', ({ topicIds }) => {
+        if (!linkIndex) return;
+        for (const id of topicIds) linkIndex.delete(id);
+      });
+      ctx.effect(entry.group('works', '一个主题的产物、工作台观测和查看器操作'));
+
+      const need = (id: string): Topic => {
+        const topic = topics.get(id);
+        if (!topic || topic.deletedAt) throw new HttpError(400, `没有这个主题：${id}`);
+        return topic;
+      };
+      const writable = (id: string) => {
+        const topic = need(id);
+        if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+        return topic;
+      };
+      const rootsOf = (topic: Topic) => topicFileRoots(topic, topics.refsOf(topic.id));
+      /** `hidden`: works the owner took off the topic's page that are not the book's to remove (a file under `artifacts/`, a commit): they stay where they are and are not listed. */
+      type Book = {
+        items: Stored[];
+        pinned: string[];
+        hidden?: string[];
+        retained?: string[];
+        heads: Record<string, string>;
+        files?: Record<string, FileAttribution>;
+      };
+      const bookOf = (topic: Topic): Book => ({ items: [], pinned: [], heads: {}, ...(existsSync(join(topic.dir, 'works.json')) ? JSON.parse(readFileSync(join(topic.dir, 'works.json'), 'utf8')) as Partial<Book> : {}) });
+      const save = (topic: Topic, book: Book) => {
+        writeFileSync(join(topic.dir, 'works.json'), `${JSON.stringify(book, null, 2)}\n`);
+        if (linkIndex && !topic.deletedAt) linkIndex.set(topic.id, linksIn(book));
+        topics.touch(topic.id);
+      };
+      const rewriteFileRecords = (book: Book, rewrite: (id: string) => string | undefined) => {
+        let dirty = false;
+        const replace = (id: string) => {
+          const next = rewrite(id);
+          if (next !== id) dirty = true;
+          return next;
+        };
+        const addresses = (ids: string[]) => ids.flatMap((id) => replace(id) ?? []);
+        book.pinned = addresses(book.pinned);
+        if (book.hidden) book.hidden = addresses(book.hidden);
+        if (book.retained) book.retained = addresses(book.retained);
+        book.items = book.items.flatMap((item) => {
+          const id = replace(item.id) as ResourceRef | undefined;
+          return id ? [{ ...item, id }] : [];
+        });
+        if (book.files) book.files = Object.fromEntries(Object.entries(book.files).flatMap(([id, authors]) => {
+          const key = replace(id);
+          return key ? [[key, authors]] : [];
+        }));
+        return dirty;
+      };
+      const updateFileRecords = (book: Book, resource: ResourceRef, next?: ResourceRef) =>
+        rewriteFileRecords(book, (id) => resourceWithin(id, resource) ? next && next + id.slice(resource.length) : id);
+      const retentionFor = (topic: Topic) => {
+        const marks = bookOf(topic);
+        return (resource: ResourceRef) => managedResource(topic.id, resource) ? resourceRetention(resource, marks) : undefined;
+      };
+      const projectChanged = (change: ResourceChange) => {
+        try {
+          if (change.kind !== 'moved' && change.kind !== 'deleted') return;
+          const { resource, topicId } = change;
+          const next = change.kind === 'moved' ? change.nextResource : undefined;
+          // The same reference resource can be registered by multiple topics through inheritance.
+          const affected = resource.startsWith('res:ref/') ? topics.all() : [need(topicId)];
+          for (const topic of affected) {
+            const book = bookOf(topic);
+            if (updateFileRecords(book, resource, next)) save(topic, book);
+          }
+          const snapshot = fileTurns.get(topicId)?.files;
+          if (!snapshot) return;
+          for (const [key, file] of [...snapshot]) {
+            if (!resourceWithin(key, resource)) continue;
+            snapshot.delete(key);
+            if (next) {
+              const address = (next + key.slice(resource.length)) as ResourceRef;
+              const location = parseResource(address);
+              if (location?.kind === 'topic') snapshot.set(address, { ...file, path: join(need(topicId).dir, location.path) });
+            }
+          }
+        } finally {
+          changed(change);
+        }
+      };
+      const madeFile = (id: ResourceRef, { path, version }: LocalFile): Stored => ({
+        id, kind: 'file', title: basename(path), path, by: '', at: version[0],
+      });
+      const present = (item: Stored) => ({ ...item, resource: item.id });
+      const attributed = (work: Stored, attribution?: FileAttribution, version?: FileVersion): Stored => {
+        const created = attribution?.created;
+        const updated = version && sameVersion(attribution?.version, version) ? attribution?.updated : undefined;
+        return {
+          ...work, by: created?.by ?? '', updatedBy: updated?.by ?? '',
+          ...(created ? { byBasis: created.basis } : {}), ...(updated ? { updatedByBasis: updated.basis } : {}),
+        };
+      };
+      const ownList = (topic: Topic): Work[] => {
+        const book = bookOf(topic);
+        const local = localFiles(topic, true);
+        const rows = new Map([...local].map(([id, file]) => [id, madeFile(id, file)]));
+        const pinned = new Set(book.pinned);
+        let roots: ReturnType<typeof rootsOf> | undefined;
+        for (const item of book.items) {
+          if (item.kind !== 'file') {
+            rows.set(item.id, item);
+            continue;
+          }
+          const file = local.get(item.id);
+          if (file) {
+            rows.set(item.id, { ...madeFile(item.id, file), title: item.title, registeredBy: item.registeredBy });
+            continue;
+          }
+          let path = item.path;
+          if (!path) {
+            const at = resourceFile(topic.id, roots ??= rootsOf(topic), item.id);
+            const candidate = at && join(at.root.dir, at.path);
+            if (candidate && existsSync(candidate)) {
+              const real = realpathSync.native(candidate);
+              if (relativeFile(at.boundary, real) !== undefined) path = real;
+            }
+          }
+          if (!path && inTopicArtifacts(topic.id, item.id)) continue;
+          const stat = path ? statSync(path, { throwIfNoEntry: false }) : undefined;
+          rows.set(item.id, attributed({ ...item, path }, book.files?.[item.id], stat && fileVersion(stat)));
+        }
+        for (const [id, file] of local) rows.set(id, attributed(rows.get(id)!, book.files?.[id], file.version));
+        const all = [...rows.values()].filter((w) => !book.hidden?.includes(w.id)).sort((a, b) => b.at - a.at);
+        const newest = new Set(all.filter((w) => !pinned.has(w.id)).slice(0, Number(ext.config.get('keep') ?? 3)).map((w) => w.id));
+        return all.map((w) => ({ ...present(w), pinned: pinned.has(w.id), current: pinned.has(w.id) || newest.has(w.id) }));
+      };
+      const sharedList = (topic: Topic, own = ownList(topic)): Work[] => {
+        const ancestors = topics.scopeIds(topic.id, 'lineage').filter((id) => id !== topic.id).reverse();
+        const inherited = new Set(ancestors);
+        const seen = new Set(own.map((work) => work.resource));
+        const share = (source: Topic, via: WorkSource['via'], note?: string) => {
+          const from = { topicId: source.id, title: source.title, via, ...(note ? { note } : {}) };
+          return ownList(source).filter((w) => w.kind !== 'commit' && !seen.has(w.resource) && seen.add(w.resource)).map((w) => ({
+            ...w, pinned: false, current: false, from,
+          }));
+        };
+        return [
+          ...ancestors.flatMap((id) => share(topics.get(id)!, 'ancestor')),
+          ...topics.topicRefsOf(topic.id).filter((ref) => !inherited.has(ref.topicId))
+            .flatMap((ref) => share(topics.get(ref.topicId)!, 'ref', ref.note)),
+        ];
+      };
+      const list = (topic: Topic) => {
+        const own = ownList(topic);
+        return [...own, ...sharedList(topic, own)];
+      };
+      const sourceOf = (topic: Topic, work: Work) => work.from ? topics.get(work.from.topicId)! : topic;
+      const requireOwn = (topic: Topic, resource: string, action: string) => {
+        const work = findWork(topic, resource);
+        if (work.from) throw new Error(`共享素材来自「${work.from.title}」，请在来源主题${action}`);
+        return work;
+      };
+      const add = (topic: Topic, input: { title: string; path?: string; url?: string; text?: string }, by: string) => {
+        const title = input.title.trim();
+        if (!title) throw new Error('产物要有一个标题');
+        if (input.path) {
+          const path = isAbsolute(input.path) ? input.path : resolve(topic.dir, input.path);
+          if (!existsSync(path)) throw new Error(`没有这个文件：${path}`);
+          const book = bookOf(topic);
+          const real = realpathSync.native(path);
+          const stat = statSync(real);
+          if (!stat.isFile()) throw new Error('产物登记需要文件路径');
+          const zone = storageZone(relativeFile(realpathSync.native(topic.dir), real) ?? '');
+          if (zone === 'attachments' || zone === 'tmp') {
+            throw new HttpError(400, '正式产物请放入 artifacts/。聊天附件和临时文件可直接引用原路径。');
+          }
+          const at = locateFile(rootsOf(topic), real);
+          const resource = at && fileResource(topic.id, at.root, at.path);
+          const index = book.items.findIndex((item) => item.kind === 'file' && (resource ? item.id === resource :
+            item.path === path || (!!item.path && existsSync(item.path) && realpathSync.native(item.path) === real)));
+          const prior = book.items[index];
+          const work: Stored = {
+            id: resource ?? prior?.id ?? workResource(topic.id, newId('wrk')), kind: 'file', title,
+            ...(resource ? {} : { path: prior?.path ?? path }), by: '', registeredBy: by, at: Date.now(),
+          };
+          if (prior) book.items[index] = work;
+          else book.items.push(work);
+          save(topic, book);
+          changed({ topicId: topic.id, resource: work.id, kind: prior || resource && inTopicArtifacts(topic.id, resource) ? 'updated' : 'created' });
+          return present(attributed({ ...work, path }, book.files?.[work.id], fileVersion(stat)));
+        }
+        const book = bookOf(topic);
+        const work: Stored = { id: workResource(topic.id, newId('wrk')), kind: 'note', title, by, at: Date.now() };
+        if (input.url) Object.assign(work, { kind: 'link', url: input.url });
+        else if (input.text) work.text = input.text;
+        else throw new Error('产物是一个文件（path）、一个链接（url）或一段结论（text）。主题目录 artifacts/ 下的文件不用登记，本来就是产物');
+        save(topic, { ...book, items: [...book.items, work] });
+        changed({ topicId: topic.id, resource: work.id, kind: 'created' });
+        return present(work);
+      };
+      const authoredWrite = (topic: Topic, book: Book, resource: ResourceRef, path: string, file: string, existed: boolean, by: string) => {
+        try {
+          const snapshot = localFile(path, statSync(file));
+          const op = fileChanged(book, resource, snapshot.version, !existed, { by, basis: 'write' });
+          save(topic, book);
+          record(topic, op);
+          if (inTopicArtifacts(topic.id, resource) && relativeFile(join(topic.dir, 'artifacts'), path)?.split('/').every((part) => !part.startsWith('.'))) {
+            fileTurns.get(topic.id)?.files.set(resource, snapshot);
+          }
+          changed({ topicId: topic.id, resource, kind: existed ? 'updated' : 'created' });
+          return present(attributed(madeFile(resource, snapshot), book.files?.[resource], snapshot.version));
+        } catch (error) {
+          throw new Error(`已写入 ${path}。更新产物记录时出错：${errorText(error)}`);
+        }
+      };
+      const write = (topic: Topic, input: { path: string; content: string }, by: string) => {
+        const base = join(topic.dir, 'artifacts');
+        const root = join(realpathSync.native(topic.dir), 'artifacts');
+        const folder = lstatSync(root, { throwIfNoEntry: false });
+        if (folder && !folder.isDirectory()) throw new Error(`主题目录 artifacts/ 须为实际目录：${base}`);
+        const file = topicFile(root, input.path);
+        const rel = relativeFile(root, file)!;
+        const existed = existsSync(file);
+        const book = bookOf(topic);
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, input.content);
+        return authoredWrite(topic, book, topicResource(topic.id, rel), join(base, rel), file, existed, by);
+      };
+      const contentUrl = (id: string, resource: ResourceRef) => `/api/topics/${id}/works/content?` + new URLSearchParams({ resource });
+      const fileView = (id: string, resource: ResourceRef, path: string, url?: string, title = basename(path)): ResolvedResource =>
+        ({ resource, kind: 'file', path, title, url, content: contentUrl(id, resource) });
+      type Openable = ResolvedResource & { repo?: string; hash?: string };
+      const workView = (topic: Topic, work: Work): Openable | undefined => {
+        const { resource, title, kind, path, url, text, repo, hash } = work;
+        if (kind !== 'file') return { resource, title, kind, url, text, repo, hash, content: contentUrl(topic.id, resource) };
+        if (!path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return;
+        const source = sourceOf(topic, work), at = resourceFile(source.id, rootsOf(source), resource);
+        return fileView(topic.id, resource, path, at && previewFile(source.id, at.root, at.path), title);
+      };
+      const resolveResource = (topic: Topic, address: string): Openable | undefined => {
+        const work = list(topic).find((work) => work.resource === address);
+        if (work) return workView(topic, work);
+        const at = resourceFile(topic.id, rootsOf(topic), address);
+        if (!at) return;
+        const attachment = at.root.root === TOPIC_ROOT && messages.attachment(topic.id, at.path);
+        if (attachment) {
+          if (attachment.file) return fileView(topic.id, address as ResourceRef, attachment.file, attachment.url, basename(at.path));
+          return;
+        }
+        const candidate = join(at.root.dir, at.path);
+        if (!statSync(candidate, { throwIfNoEntry: false })?.isFile()) return;
+        const path = realpathSync.native(candidate);
+        if (relativeFile(at.boundary, path) === undefined) return;
+        return fileView(topic.id, address as ResourceRef, path, previewFile(topic.id, at.root, at.path));
+      };
+      const dataRoot = realpathSync.native(home.root);
+      const editablePath = (topic: Topic, resource: ResolvedResource) => {
+        if (topic.archivedAt !== null || !resource.path) return;
+        const roots = rootsOf(topic);
+        const at = resourceFile(topic.id, roots, resource.resource);
+        if (!at || (!at.path.startsWith('artifacts/') && at.root === roots[0])) return;
+        const file = realpathSync.native(resource.path);
+        const canonical = locateFile(roots, file);
+        if (!canonical || fileResource(topic.id, canonical.root, canonical.path) !== resource.resource ||
+            !projectWriteAccess(roots, dataRoot, file, false).canEdit) return;
+        // Only the current topic's real artifacts/ or the exact mounted reference can supply the writable original.
+        if (file !== join(at.root.dir, at.path)) return;
+        if (at.root === roots[0] && !lstatSync(at.boundary, { throwIfNoEntry: false })?.isDirectory()) return;
+        return { file, path: at.root === roots[0] ? join(topic.dir, at.path) : file };
+      };
+      const viewOf = (topic: Topic, resource: ResolvedResource, locator?: Locator) =>
+        registry.open(resource, { topicId: topic.id, locator, canEdit: !!editablePath(topic, resource) });
+      const open = (topic: Topic, address: string, locator?: Locator) => {
+        const resource = resolveResource(topic, address);
+        return resource && viewOf(topic, resource, locator);
+      };
+      registerProjectFiles(ctx, dataRoot,
+        (topicId, resource, file, url) => viewOf(need(topicId), fileView(topicId, resource, file, url)),
+        (path) => registry.match('file', path)?.capabilities, projectChanged,
+        (topicId, resource) => resolveResource(need(topicId), resource)?.path,
+        (topicId) => retentionFor(need(topicId)));
+      ctx.effect(entry.op({
+        name: 'files.retain', about: '保留或取消保留主题 artifacts/、attachments/、tmp/ 内的原件。保留目录会保护里面的文件。',
+        input: object({ id: { type: 'string' }, resource: resourceField, on: { type: 'boolean' } }, ['id', 'resource', 'on']),
+        http: ['PUT', '/api/topics/:id/files/retention'], topic: 'id', agent: true,
+        run({ id, resource, on }) {
+          const topic = writable(id);
+          const target = managedResource(id, resource);
+          if (!target) throw new HttpError(403, '只能保留本主题管理的文件或目录');
+          const file = join(realpathSync.native(topic.dir), target.path);
+          const stat = lstatSync(file, { throwIfNoEntry: false });
+          if (!stat) throw new HttpError(404, '文件或目录不存在');
+          if (!(stat.isDirectory() || stat.isFile()) || realpathSync.native(file) !== file) {
+            throw new HttpError(403, '请选择文件树里的原始位置');
+          }
+          const book = bookOf(topic);
+          const retained = new Set(book.retained);
+          if (retained.has(resource) !== on) {
+            if (on) retained.add(resource);
+            else retained.delete(resource);
+            book.retained = [...retained];
+            save(topic, book);
+            changed({ topicId: id, resource: resource as ResourceRef, kind: 'retention', entry: { path: file } });
+          }
+          return resourceRetention(resource, book);
+        },
+      }));
+      const editTarget = (id: string, address: string) => {
+        const topic = writable(id);
+        const resource = resolveResource(topic, address);
+        if (!resource) throw new HttpError(404, '找不到这份文件');
+        const path = editablePath(topic, resource);
+        if (!path) throw new HttpError(403, '这个原件不在当前主题的可写范围中');
+        const editor = registry.editor(resource);
+        if (!editor) throw new HttpError(415, '这个格式只支持阅读');
+        return { topic, ...path, editor };
+      };
+      const revisionOf = (bytes: Buffer) => hash('sha256', bytes);
+      const saveLock = createFileLock();
+      ctx.effect(entry.op({
+        name: 'files.edit', about: '读取完整的可编辑正文及原件版本。',
+        input: object({ id: { type: 'string' }, resource: resourceField }, ['id', 'resource']),
+        http: ['GET', '/api/topics/:id/files/edit'],
+        async run({ id, resource }) {
+          const { file, editor } = editTarget(id, resource);
+          const bytes = readFileSync(file);
+          return { ...(await editor.read(bytes)), revision: revisionOf(bytes) };
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'files.save', about: '按读取时的版本将正文改动写回原件。',
+        input: object({
+          id: { type: 'string' }, resource: resourceField, revision: { type: 'string' },
+          text: { type: 'string' }, runs: array(object({ index: { type: 'integer' }, text: { type: 'string' } }, ['index', 'text'])),
+        }, ['id', 'resource', 'revision']),
+        http: ['PUT', '/api/topics/:id/files/edit'],
+        async run({ id, resource, revision, text, runs }, caller) {
+          const initial = editTarget(id, resource);
+          const bytes = readFileSync(initial.file);
+          const conflict = () => new HttpError(409, '原件已更新，草稿仍保留');
+          if (revisionOf(bytes) !== revision) throw conflict();
+          const updated = await initial.editor.apply(bytes, { text, runs });
+          const verify = () => {
+            const current = editTarget(id, resource);
+            if (current.file !== initial.file || current.editor !== initial.editor ||
+                revisionOf(readFileSync(current.file)) !== revision) throw conflict();
+            return current;
+          };
+          return saveLock(initial.file, async () => {
+            let current = verify();
+            if (bytes.equals(updated)) return { revision };
+            const temp = join(dirname(current.file), '.' + newId('edit'));
+            let book: Book;
+            let moved = false;
+            try {
+              const mode = statSync(current.file).mode & 0o777;
+              writeExclusiveFile(temp, updated, mode);
+              book = await replaceFile(temp, current.file, () => {
+                current = verify();
+                return bookOf(current.topic);
+              });
+              moved = true;
+            } finally {
+              if (!moved) {
+                try { rmSync(temp, { force: true, maxRetries: 5, retryDelay: 20 }); }
+                catch { /* best-effort cleanup of the staged edit file */ }
+              }
+            }
+            authoredWrite(current.topic, book, resource as ResourceRef, current.path, current.file, true, actorOf(caller));
+            return { revision: revisionOf(updated) };
+          });
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'works.resource', about: '读取一个资源由哪种查看器打开、查看器能力及原件内容地址。',
+        input: object({ id: { type: 'string' }, resource: resourceField, locator: { type: 'string', description: 'JSON 编码的定位信息' } }, ['id', 'resource']),
+        http: ['GET', '/api/topics/:id/works/resource'],
+        run({ id, resource, locator }) {
+          let location: Locator | undefined;
+          if (locator) {
+            try { location = JSON.parse(locator) as Locator; }
+            catch { throw new HttpError(400, 'locator 须为 JSON 对象'); }
+            const problem = check(locatorField, location, 'locator');
+            if (problem) throw new HttpError(400, problem);
+            validateLocator(location);
+          }
+          const view = open(need(id), resource, location);
+          if (!view) throw new HttpError(404, '找不到这份产物或文件');
+          return view;
+        },
+      }));
+      const nameOf = (id: string) => (id ? members.get(id)?.name ?? id : '');
+      const fileAuthors = (w: Work) => {
+        const label = (id: string | undefined, basis?: FileBasis) =>
+          (nameOf(id ?? '') || '未确认') + (basis === 'turn' ? '（回合推定）' : '');
+        return [
+          '创建者 ' + label(w.by, w.byBasis),
+          '最近修改者 ' + label(w.updatedBy, w.updatedByBasis),
+          ...(w.registeredBy ? ['登记者 ' + nameOf(w.registeredBy)] : []),
+        ];
+      };
+
+      const mountedRoots = () => [...new Set(topics.list().filter((topic) => topic.archivedAt === null)
+        .flatMap((topic) => topic.refs.filter(isDirRef).map(({ path }) => path)))]
+        .filter((path) => existsSync(path)).map((path) => realpathSync.native(path));
+      /** What sits at a topic's root and belongs to someone: the host's records and what plugins declare. */
+      const records = async () => new Set([...coreRecords, ...(await ctx.runtime.serial('topic.records', {})).flat()]);
+      const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
+        (ctx.runtime.has('background') && !!ctx.get('background').running(topicId).length);
+      ctx.provide('storage.topicResources', {
+        async candidates(topicIds) {
+          const mounted = mountedRoots(), kept = await records();
+          const active: Topic[] = [];
+          for (const id of topicIds) {
+            const topic = topics.get(id);
+            if (topic && topic.deletedAt === null && topic.archivedAt === null) active.push(topic);
+          }
+          const buckets: TopicCleanupEntry[][] = new Array(active.length);
+          let cursor = 0;
+          const worker = async () => {
+            while (cursor < active.length) {
+              const index = cursor++;
+              const topic = active[index]!;
+              const list = await cleanupCandidates(topic, {
+                marks: bookOf(topic), mounted, zones: ['attachments', 'tmp', 'other'], records: kept,
+                activeTmp: activeTmp(topic.id),
+              });
+              buckets[index] = list.map(inventoryEntry);
+            }
+          };
+          const workers = Math.min(4, active.length);
+          await Promise.all(Array.from({ length: workers }, worker));
+          return buckets.flat();
+        },
+        async clean(id, entries): Promise<TopicCleanupEntry[]> {
+          const kept = await records();
+          const topic = writable(id);
+          const book = bookOf(topic), mounted = mountedRoots();
+          const policy = { marks: book, mounted, records: kept, activeTmp: activeTmp(topic.id) };
+          const removed: TopicCleanupEntry[] = [];
+          for (const target of entries) {
+            try {
+              const done = await removeVerifiedTarget(topic, target, policy);
+              if (done) removed.push(done);
+            } catch (error) {
+              ctx.runtime.onError(`works: removing ${target.resource}`, error);
+            }
+          }
+          if (!removed.length) return removed;
+          const gone = removed.map(({ resource }) => resource);
+          try {
+            if (rewriteFileRecords(book, (res) => gone.some((root) => resourceWithin(res, root)) ? undefined : res)) save(topic, book);
+            else topics.touch(topic.id);
+          } finally {
+            const base = existsSync(topic.dir) ? realpathSync.native(topic.dir) : topic.dir;
+            const turns = fileTurns.get(topic.id)?.files;
+            for (const { resource, path } of removed) {
+              if (turns) {
+                for (const key of [...turns.keys()]) if (resourceWithin(key, resource)) turns.delete(key);
+              }
+              changed({ topicId: topic.id, resource, kind: 'deleted', entry: { path: join(base, path) } });
+            }
+          }
+          return removed;
+        },
+      });
+
+      // ── observations and command delivery ─────────────────────────────────
+      const opsFile = (topic: Topic) => join(topic.dir, 'works.jsonl');
+      const journal = (topic: Topic, limit: number, matches: (op: WorkOp) => boolean) => recentEvents(opsFile(topic), limit, matches);
+      const record = (topic: Topic, op: WorkOp): WorkOp => {
+        appendFileSync(opsFile(topic), `${JSON.stringify(op)}\n`);
+        return op;
+      };
+      const findWork = (topic: Topic, target: string) => {
+        const work = list(topic).find((w) => w.resource === target);
+        if (!work) throw new HttpError(400, `没有这个产物：${target}（用 works.list 看有哪些）`);
+        return work;
+      };
+      const observe = (topic: Topic, input: WorkEvent, by: string): WorkOp => {
+        if (input.event === 'annotate') {
+          if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+          const body = input.payload?.body;
+          if (typeof body !== 'string' || !body.trim()) throw new HttpError(400, '请填写批注正文');
+          if (input.resource && !resolveResource(topic, input.resource)) throw new HttpError(404, '找不到这份产物或文件');
+          input.payload = { ...input.payload, body: body.trim(), annotationId: newId('ann') };
+        }
+        return record(topic, { ...input, by, at: Date.now() });
+      };
+      const receivers = new Map<string, WorkReceiver>();
+      const receiverKey = (surface: string, target: string) => JSON.stringify([surface, target]);
+      ctx.provide('works', {
+        list, open, parseResource, resourceWithin,
+        links(prefix) {
+          const hits: { topicId: string; url: string }[] = [];
+          for (const [topicId, urls] of ensureLinkIndex()) {
+            for (const url of urls) if (url.startsWith(prefix)) hits.push({ topicId, url });
+          }
+          return hits;
+        },
+        link(topic, input, by) {
+          const target = writable(topic.id);
+          if (bookOf(target).items.some((item) => item.kind === 'link' && item.url === input.url)) return;
+          add(target, input, by);
+        },
+        registerViewer(viewer) {
+          const dispose = registry.register(viewer);
+          const push = ctx.get('push');
+          push.send('works.viewers', {});
+          return () => { dispose(); push.send('works.viewers', {}); };
+        },
+        register(receiver) {
+          const key = receiverKey(receiver.surface, receiver.target);
+          if (receivers.has(key)) throw new Error(`已有操作接收者：${receiver.surface} ${receiver.target}`);
+          receivers.set(key, receiver);
+          return () => void receivers.delete(key);
+        },
+      });
+      const dispatch = async (topic: Topic, input: WorkEvent, by: string): Promise<WorkOp> => {
+        const op: WorkOp = { ...input, by, at: Date.now() };
+        if (op.resource === undefined) {
+          const receiver = receivers.get(receiverKey(op.surface, op.target));
+          if (!receiver?.events.includes(op.event)) throw new HttpError(400, `未声明此动作：${op.surface} ${op.target} ${op.event}`);
+          await receiver.receive(topic.id, op);
+          return record(topic, op);
+        }
+        const view = open(topic, op.resource, op.locator);
+        if (!view) throw new HttpError(404, '找不到这份产物或文件');
+        if (!view.capabilities.actions?.includes(op.event)) throw new HttpError(400, `查看器不支持此动作：${op.event}`);
+        const { url, frame, initialUrl, renderer } = view.open;
+        const written = record(topic, op);
+        if (frame) ctx.get('push').send('works.op', { topicId: topic.id, op: written });
+        if (op.event === 'open') {
+          ctx.get('push').send('console.open', {
+            topicId: topic.id, url, ...(frame ? {
+              frame, title: view.title, initialUrl: renderer ? (initialUrl ?? url) + '#dispatched-open' : initialUrl,
+            } : {}),
+          });
+        }
+        return written;
+      };
+      const opLine = (op: WorkOp, works: Map<string, Work>) => {
+        const { page, time, text, ...position } = op.locator ?? {};
+        const details = [
+          page !== undefined && `第 ${page} 页`, time !== undefined && `${time} 秒处`, text && `「${text}」`,
+          Object.keys(position).length && JSON.stringify(position), op.payload && JSON.stringify(op.payload),
+        ].filter(Boolean);
+        const target = op.resource ? works.get(op.resource)?.title ?? op.resource : `${op.surface} ${op.target}`;
+        return [`[${new Date(op.at).toLocaleTimeString()}]`, nameOf(op.by) || '归属未确认', op.event, target, ...details].join(' ');
+      };
+
+      // ── file authorship: compare at each turn boundary ─────────────────────────
+      const fileChanged = (book: Book, id: ResourceRef, version: FileVersion, created: boolean, author?: FileAuthor): WorkOp => {
+        book.files ??= {};
+        const original = created ? author : book.files[id]?.created;
+        book.files[id] = { version, ...(original ? { created: original } : {}), ...(author ? { updated: author } : {}) };
+        return {
+          resource: id, event: created ? 'create' : 'update', by: author?.by ?? '',
+          at: Date.now(), payload: { basis: author?.basis ?? 'unknown' },
+        };
+      };
+      const captureFiles = (topic: Topic, state: FileTurns, files: Map<ResourceRef, LocalFile>) => {
+        const book = bookOf(topic);
+        const changedFile = (kind: 'created' | 'updated' | 'deleted', resource: ResourceRef): ResourceChange => ({ topicId: topic.id, resource, kind });
+        const appeared = new Map([...files].filter(([id, file]) => file.identity && !state.files.has(id)).map(([id, file]) => [file.identity!, id]));
+        const moved = new Map<ResourceRef, LocalFile>();
+        const pending: ResourceChange[] = [];
+        let metadataChanged = false;
+        for (const [resource, prior] of state.files) {
+          if (files.has(resource)) continue;
+          const nextResource = prior.identity && appeared.get(prior.identity);
+          if (nextResource) {
+            updateFileRecords(book, resource, nextResource);
+            metadataChanged = true;
+            moved.set(nextResource, prior);
+            pending.push({ topicId: topic.id, resource, kind: 'moved', nextResource });
+          } else {
+            if (book.files?.[resource]) {
+              delete book.files[resource];
+              metadataChanged = true;
+            }
+            pending.push(changedFile('deleted', resource));
+          }
+        }
+        const by = state.active.size === 1 ? state.active.values().next().value : undefined;
+        const author: FileAuthor | undefined = by ? { by, basis: 'turn' } : undefined;
+        const observations: WorkOp[] = [];
+        for (const [resource, file] of files) {
+          const prior = state.files.get(resource) ?? moved.get(resource);
+          if (sameVersion(prior?.version, file.version) || sameVersion(book.files?.[resource]?.version, file.version)) continue;
+          observations.push(fileChanged(book, resource, file.version, !prior, author));
+          if (!moved.has(resource)) pending.push(changedFile(prior ? 'updated' : 'created', resource));
+        }
+        if (observations.length || metadataChanged) {
+          save(topic, book);
+          for (const observation of observations) record(topic, observation);
+        }
+        state.files = files;
+        for (const change of pending) changed(change);
+      };
+      ctx.on('turn.started', ({ turn }) => {
+        const topic = topics.get(turn.topicId);
+        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
+        const state = fileTurns.get(topic.id);
+        if (state) {
+          try { captureFiles(topic, state, localFiles(topic)); }
+          finally { state.active.set(turn.turnId, turn.memberId); }
+        } else fileTurns.set(topic.id, { files: localFiles(topic), active: new Map([[turn.turnId, turn.memberId]]) });
+      });
+      ctx.on('turn.ended', ({ turn }) => {
+        const state = fileTurns.get(turn.topicId);
+        if (!state?.active.has(turn.id)) return;
+        try {
+          const topic = topics.get(turn.topicId);
+          if (topic && topic.deletedAt === null && topic.archivedAt === null) captureFiles(topic, state, localFiles(topic));
+        } finally {
+          state.active.delete(turn.id);
+          if (!state.active.size) fileTurns.delete(turn.topicId);
+        }
+      });
+
+      // ── commits: what was committed during this topic's turns, in the repositories it references ──
+      mkdirSync(home.path('plugins', 'works'), { recursive: true });
+      const claimedFile = home.path('plugins', 'works', 'claimed.json');
+      const git = (repo: string, args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const reposOf = (topicId: string) => topics.refsOf(topicId).filter(({ path }) => existsSync(join(path, '.git')));
+      const repoPath = (topicId: string, refId: string) => topics.refsOf(topicId).find((ref) => ref.refId === refId)?.path;
+      const headOf = (repo: string) => { try { return git(repo, ['rev-parse', 'HEAD']); } catch { return ''; } };
+      ctx.on('turn.started', ({ turn }) => {
+        const topic = topics.get(turn.topicId);
+        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
+        const book = bookOf(topic);
+        const unseen = reposOf(topic.id).filter(({ refId }) => !(refId in book.heads));
+        if (unseen.length) writeFileSync(join(topic.dir, 'works.json'), `${JSON.stringify({ ...book, heads: { ...book.heads, ...Object.fromEntries(unseen.map(({ refId, path }) => [refId, headOf(path)])) } }, null, 2)}\n`);
+      });
+      ctx.on('turn.ended', ({ turn }) => {
+        const topic = topics.get(turn.topicId);
+        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
+        const book = bookOf(topic);
+        const claimed = new Set<string>(existsSync(claimedFile) ? JSON.parse(readFileSync(claimedFile, 'utf8')) as string[] : []);
+        const hashes = new Set([...claimed].map((claim) => claim.slice(claim.indexOf(':') + 1)));
+        const found: Stored[] = [];
+        let advanced = false;
+        for (const { refId, path } of reposOf(topic.id)) {
+          const head = headOf(path);
+          const old = book.heads[refId];
+          if (old === undefined || head === old) continue;
+          try {
+            for (const line of git(path, ['log', '--format=%H%x09%ct%x09%s', '-n', '100', old ? `${old}..HEAD` : 'HEAD']).split('\n').filter(Boolean)) {
+              const [hash, at, title] = line.split('\t');
+              if (hashes.has(hash!)) continue; // one topic claims a commit, even through another reference to the same repository
+              hashes.add(hash!);
+              claimed.add(`${refId}:${hash}`);
+              found.push({ id: workResource(topic.id, `commit:${hash!.slice(0, 12)}`), kind: 'commit', title: title ?? hash!, repo: refId, hash: hash!, by: turn.memberId, at: Number(at) * 1000 });
+            }
+            book.heads[refId] = head;
+            advanced = true;
+          } catch (problem) {
+            ctx.runtime.onError('works: reading commits', problem);
+          }
+        }
+        if (!advanced) return;
+        if (found.length) writeFileSync(claimedFile, JSON.stringify([...claimed]));
+        save(topic, { ...book, items: [...book.items, ...found] });
+        for (const work of found) changed({ topicId: topic.id, resource: work.id, kind: 'created' });
+      });
+
+      const workLine = (topic: Topic, w: Work) => {
+        const detail = w.kind === 'file' ? `文件 ${w.path ?? w.resource}` : w.kind === 'link' ? `链接 ${w.url}` :
+          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} @ ${repoPath(topic.id, w.repo!) ?? w.repo}` : `结论：${w.text}`;
+        return [
+          `- ${w.title}（${w.id}）${detail}`,
+          ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]),
+          w.from ? sourceLine(w.from) : w.pinned ? '置顶' : w.current ? '' : '素材',
+        ].filter(Boolean).join(' · ');
+      };
+      const describeWork = (topic: Topic, w: Work) => {
+        const path = w.kind === 'file' && w.path ? relativeFile(sourceOf(topic, w).dir, w.path) ?? w.path : w.resource;
+        const detail = w.kind === 'file' ? `文件 ${path}` : w.kind === 'link' ? `链接 ${w.url}` :
+          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(topic.id, w.repo!) ?? w.repo!)}` : w.text;
+        const target = workView(topic, w);
+        const address = target && registry.open(target, { topicId: topic.id }).open;
+        return {
+          sub: [detail, w.from && sourceLine(w.from), w.from?.note,
+            ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]), new Date(w.at).toLocaleString()].filter(Boolean).join('　· '),
+          ...(address ? { open: { url: address.url, ...(address.frame ? { frame: true } : {}) } } : {}),
+        };
+      };
+      ctx.effect(entry.op({
+        name: 'works.list', about: '列出当前主题产物与来自祖先和引用主题的共享素材。',
+        input: object({
+          id: { type: 'string' },
+          scope: { type: 'string', enum: ['all', 'own', 'shared'], description: '默认 all，own 只列本主题产物，shared 只列共享素材' },
+          target: { type: 'string', description: '按资源地址查一项' },
+        }, ['id']),
+        http: ['GET', '/api/topics/:id/works'], topic: 'id', agent: true,
+        run({ id, scope, target }) {
+          const topic = need(id);
+          const available = scope === 'own' ? ownList(topic) : scope === 'shared' ? sharedList(topic) : list(topic);
+          const selected = target ? available.filter((work) => work.resource === target) : available;
+          const retentionOf = retentionFor(topic);
+          return selected.map((work) => ({ ...work, ...describeWork(topic, work),
+            retention: work.from ? undefined : retentionOf(work.resource) }));
+        },
+        text: (works: Work[], { id }) => {
+          const topic = need(id);
+          return works.map((work) => workLine(topic, work)).join('\n') || '（还没有产物）';
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'works.add', about: '登记一件正式产物。填 title 和 path（文件）、url（链接）或 text（结论）之一。主题 artifacts/ 的文件自动列出，外部原件用 path 登记。主题自己的临时文件和聊天附件可直接按路径引用。',
+        input: object({
+          id: { type: 'string' }, title: { type: 'string' },
+          path: { type: 'string' }, url: { type: 'string' }, text: { type: 'string' },
+          kind: { type: 'string', enum: ['path', 'url', 'text'] }, value: { type: 'string' },
+        }, ['id', 'title']),
+        http: ['POST', '/api/topics/:id/works'], topic: 'id', agent: true,
+        run: ({ id, title, kind, value, path, url, text }, caller) =>
+          add(writable(id), kind ? { title, [kind]: value } : { title, path, url, text }, actorOf(caller)),
+        text: (work: Stored) => `已登记「${work.title}」。`,
+      }));
+      ctx.effect(entry.op({
+        name: 'works.write', about: '在主题 artifacts/ 写入当前主题的正式产物（RFC、标准文档、资料包）。临时脚本、补丁和验收过程文件直接写入 tmp/。',
+        input: object({
+          id: { type: 'string' },
+          path: { type: 'string', description: '相对于主题 artifacts/ 的文件路径，如 reports/plan.md' },
+          content: { type: 'string', description: '要写入的 UTF-8 文本内容' },
+        }, ['id', 'path', 'content']),
+        http: ['POST', '/api/topics/:id/works/write'], topic: 'id', agent: true,
+        run: ({ id, path, content }, caller) => write(writable(id), { path, content }, actorOf(caller)),
+        text: (work: Stored) => `已写入 ${work.path}（${work.id}）。`,
+      }));
+      ctx.effect(entry.op({
+        name: 'works.remove', about: '按资源地址从主题页移除一件产物。文件仍留在原处。',
+        input: object({ id: { type: 'string' }, work: { type: 'string' } }, ['id', 'work']),
+        http: ['DELETE', '/api/topics/:id/works/:work'], topic: 'id', agent: true,
+        run({ id, work }) {
+          const topic = writable(id);
+          const { resource } = requireOwn(topic, work, '移除');
+          const book = bookOf(topic);
+          // A file under artifacts/ is only hidden. Registered and claimed works are removed from the book.
+          const derived = inTopicArtifacts(topic.id, resource);
+          if (!derived && book.files) delete book.files[resource];
+          save(topic, { ...book, items: derived ? book.items : book.items.filter((w) => w.id !== resource),
+            pinned: book.pinned.filter((id) => id !== resource), ...(derived ? { hidden: [...(book.hidden ?? []), resource] } : {}) });
+          changed({ topicId: id, resource, kind: 'deleted' });
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'works.pin', about: '按编号置顶一件产物。on 为 true 时置顶，为 false 或省略时取消置顶。',
+        input: object({ id: { type: 'string' }, work: { type: 'string' }, on: { type: 'boolean' } }, ['id', 'work']),
+        http: ['POST', '/api/topics/:id/works/pin'], topic: 'id', agent: true,
+        run({ id, work, on }) {
+          const topic = writable(id);
+          requireOwn(topic, work, on ? '置顶' : '取消置顶');
+          const book = bookOf(topic);
+          const rest = book.pinned.filter((id) => id !== work);
+          save(topic, { ...book, pinned: on ? [...rest, work] : rest });
+          const target = managedResource(id, work);
+          if (target) changed({ topicId: id, resource: work as ResourceRef, kind: 'retention',
+            entry: { path: join(realpathSync.native(topic.dir), target.path) } });
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'works.log', about: '按需查看当前主题的观测、批注和已投递动作。可按资源地址、界面、对象、事件或批注编号筛选。',
+        input: object({
+          id: { type: 'string' }, resource: resourceField, surface: eventFields.surface, target: eventFields.target, event: eventFields.event,
+          annotationId: { type: 'string' }, limit: { type: 'number', description: '筛选后最多返回几条' },
+        }, ['id']),
+        http: ['GET', '/api/topics/:id/works/ops'], topic: 'id', agent: true,
+        run({ id, limit, resource, surface, target, event, annotationId }, { member }) {
+          const topic = need(id);
+          const size = Math.trunc(Math.max(1, Math.min(limit || (member ? 30 : 50), member ? 200 : 500)));
+          return journal(topic, size, (op) =>
+            (resource === undefined || op.resource === resource) &&
+            (surface === undefined || op.surface === surface) && (target === undefined || op.target === target) &&
+            (event === undefined || op.event === event) &&
+            (annotationId === undefined || (op.event === 'annotate' && op.payload?.annotationId === annotationId)));
+        },
+        text(ops: WorkOp[], { id }) {
+          if (!ops.length) return '（没有匹配的工作台事件）';
+          const works = ops.some((op) => op.resource) ? new Map<string, Work>(list(need(id)).map((w) => [w.resource, w])) : new Map<string, Work>();
+          return ops.map((op) => opLine(op, works)).join('\n');
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'works.observe', about: '记下工作台观测。批注填 event: annotate 与 payload.body，返回批注编号。',
+        input: object({ id: { type: 'string' }, ...eventFields }, ['id', 'event']),
+        http: ['POST', '/api/topics/:id/works/events'], topic: 'id', agent: true, maxBody: 2 * EVENT_SIZE,
+        run: ({ id, ...input }, caller) => observe(need(id), publicEvent(input), actorOf(caller)),
+        text: (op: WorkOp) => op.payload?.annotationId ? `已保存批注 ${op.payload.annotationId}` : `已记录 ${op.event}`,
+      }));
+      ctx.effect(entry.op({
+        name: 'works.act', about: '向查看器投递 resource、event 与可选 locator。非文件工作台动作使用 surface 和 target 指定接收者。',
+        input: object({ id: { type: 'string' }, ...eventFields }, ['id', 'event']),
+        http: ['POST', '/api/topics/:id/works/ops'], topic: 'id', agent: true, maxBody: 2 * EVENT_SIZE,
+        run: ({ id, ...input }, caller) => dispatch(need(id), publicEvent(input), actorOf(caller)),
+        text(op: WorkOp, { id }) {
+          const works = op.resource ? new Map<string, Work>(list(need(id)).map((w) => [w.resource, w])) : new Map<string, Work>();
+          return `好：${opLine(op, works)}`;
+        },
+      }));
+      ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
+      ctx.hook('topic.records', () => ['works.json', 'works.jsonl']);
+
+      // ── for the overview, topic context and memory ────────────────────────
+      const groupsFor = (topicId: string) => {
+        const topic = topics.get(topicId);
+        if (!topic) return undefined;
+        const all = ownList(topic);
+        const entry = (w: Work) => ({ id: w.id, title: w.title, sub: describeWork(topic, w).sub });
+        return {
+          current: all.filter((w) => w.current).map(entry),
+          older: all.filter((w) => !w.current).map(entry),
+          shared: sharedList(topic, all).map(entry),
+        };
+      };
+      ctx.note('topic.context', { title: '当前产物清单，及历史素材与共享素材的数量提示', when: '成员查看主题说明或进入主题首轮时（历史与共享素材明细按需用 works.list 查）' });
+      ctx.hook('topic.context', ({ topicId }) => {
+        const groups = groupsFor(topicId);
+        if (!groups) return undefined;
+        const format = (title: string, rows: typeof groups.current) =>
+          `${title}：${rows.length ? `\n${rows.map((r) => `- ${r.title}（${r.id}）：${r.sub}`).join('\n')}` : '（还没有）'}`;
+        return [
+          format('产物', groups.current),
+          ...(groups.older.length ? [`素材：另有 ${groups.older.length} 份更早的素材（需要时用 host_invoke 调 works.list 查看）`] : []),
+          ...(groups.shared.length ? [`共享素材：${groups.shared.length} 份（需要时用 host_invoke 调 works.list(scope: "shared") 查看）`] : []),
+        ].join('\n');
+      });
+      ctx.hook('memory.sources', () => ({
+        event: 'resource.changed' as const,
+        topics(sourceId?: string) {
+          const sources = sourceId ? [sourceId] : topics.list().filter((topic) => ownList(topic).length).map((topic) => topic.id);
+          const affected = new Set(sources);
+          for (const id of affected) for (const child of topics.children(id)) affected.add(child.id);
+          for (const id of sources) for (const ref of topics.referencedBy(id)) affected.add(ref.topicId);
+          return affected;
+        },
+        docs(topicId: string) {
+          const groups = groupsFor(topicId);
+          if (!groups) return [];
+          const toDoc = (id: string, title: string, rows: typeof groups.current) => ({
+            id, title,
+            text: rows.map((row) => [row.title, row.sub].filter(Boolean).join('：')).join('\n'),
+            rowIds: rows.map((row) => row.id),
+          });
+          return [
+            ...(groups.current.length ? [toDoc('works', '产物', groups.current)] : []),
+            ...(groups.older.length ? [toDoc('materials', `素材（更早的 ${groups.older.length} 份）`, groups.older)] : []),
+            ...(groups.shared.length ? [toDoc('shared-works', `共享素材（${groups.shared.length} 份）`, groups.shared)] : []),
+          ];
+        },
+      }));
+      // What the viewer shows: the file of a work as it is (with ranges, for video), or what a commit changed.
+      ctx.effect(entry.route('GET', '/api/topics/:id/works/content', ({ params, query, raw, res }) => {
+        const topic = need(params.id!);
+        const address = query.get('resource');
+        const work = address && resolveResource(topic, address);
+        if (!work) throw new HttpError(404, '没有这个资源');
+        if (work.kind === 'commit') {
+          const repo = repoPath(topic.id, work.repo!);
+          if (!repo) throw new HttpError(404, '没有这个仓库引用');
+          try {
+            return { text: git(repo, ['show', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', work.hash!]).slice(0, 400_000) };
+          } catch (error) {
+            throw new HttpError(400, errorText(error));
+          }
+        }
+        if (work.kind !== 'file') throw new HttpError(404, '这个产物的文件不在了');
+        const file = work.path!;
+        if (!fileMime(file).startsWith('text/html')) return sendUserFile(res, file, raw);
+        sandboxUserContent(res);
+        res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache', 'content-length': statSync(file).size });
+        const stream = createReadStream(file);
+        res.once('close', () => stream.destroy());
+        stream.on('error', (error) => res.destroy(error)).pipe(res);
+        return HANDLED;
+      }));
+      // The viewer page and its document libraries, straight from where npm put them.
+      const mount = (prefix: string, dir: string) => { if (existsSync(dir)) ctx.effect(entry.files(prefix, dir)); };
+      const here = fileURLToPath(new URL('.', import.meta.url));
+      mount('/works/lib/docx-preview', join(packageRoot('docx-preview', import.meta.url), 'dist'));
+      mount('/works/lib/jszip', join(packageRoot('jszip', import.meta.url), 'dist'));
+      mount('/works/lib/pdfjs', packageRoot('pdfjs-dist', import.meta.url));
+      mount('/works/lib/pptx-wasm', join(packageRoot('pptx-wasm', import.meta.url), 'dist'));
+      mount('/works/lib/read-excel-file', join(packageRoot('read-excel-file/package.json', import.meta.url), 'bundle'));
+      mount('/works', join(here, 'web'));
+    },
+  };
+}

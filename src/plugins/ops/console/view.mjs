@@ -1,0 +1,700 @@
+/* dashboard-view.mjs */
+const dashboardView = (() => {
+return function (ui) {
+  const activeTopic = () => ui.shown('ops.topic') ? plugTopicId() : '';
+  const selectedTab = { global: 'usage', topic: 'usage' };
+
+  return {
+    models: {
+      dashboard() {
+        const global = ui.shown('ops');
+        const topicId = activeTopic();
+        if (!global && !topicId) return null;
+        const tab = selectedTab[global ? 'global' : 'topic'];
+        return {
+          topicId, tab, key: topicId || 'global',
+          panels: { [tab]: true },
+        };
+      },
+    },
+    actions: {
+      tab({ v }) {
+        selectedTab[ui.shown('ops') ? 'global' : 'topic'] = v;
+        render(true);
+      },
+    },
+  };
+}
+
+})();
+/* end dashboard-view.mjs */
+
+/* usage-view.mjs */
+const usageView = (() => {
+return function (ui) {
+  const globalSearch = ui.key('filters'), topicSearch = ui.key('topicFilters');
+  const drillDimensions = ['client', 'model', 'member', 'topic'];
+  const dimensions = [...drillDimensions, 'day'];
+  const params = { client: 'client', model: 'model', member: 'memberId', topic: 'topicId', day: 'day' };
+  const relativeTopic = ({ type, id }) => type === 'topic' && (id === 'topic' || id === 'subtree');
+  const periods = ['today', 'last7', 'last30', 'custom'];
+  const fields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'cacheHitRate'];
+  const chartLimit = 7;
+  const dashboard = () => vmRead('plugin:ops/dashboard');
+  const searchKey = context => context?.topicId ? topicSearch : globalSearch;
+  const state = key => labelSearchValue(key, { defaultScope: false });
+  let groupBy = 'client', period = 'last7', range = { period }, draft = { from: '', to: '' };
+  let active, result, error = '', loading = true, request = 0, lastQuery = '', filterTopic = '';
+
+  const label = (dimension, option) => option.label || (dimension === 'member'
+    ? hlIdentity(option.id)?.name || ui.t('deletedMember') : ui.t(dimension === 'client' ? 'unknownClient' : 'unknownModel'));
+  const validDates = () => Boolean(draft.from && draft.to && draft.from <= draft.to);
+  function read(force = false) {
+    if (!active) return;
+    const query = new URLSearchParams({ groupBy, ...range });
+    for (const cond of state(searchKey(active)).conds) {
+      if (relativeTopic(cond)) {
+        query.set('scopeTopicId', active.topicId);
+        query.set('scope', cond.id);
+      } else query.set(params[cond.type], cond.id);
+    }
+    const queryString = query.toString();
+    if (!force && queryString === lastQuery) { render(true); return; }
+    lastQuery = queryString;
+    const reading = ++request;
+    loading = true;
+    error = '';
+    render(true);
+    void ui.request('GET', '/api/ops/usage?' + queryString).then(data => {
+      if (reading !== request) return;
+      result = data;
+    }, failure => {
+      if (reading !== request || ui.signal.aborted) return;
+      error = failure.message;
+    }).finally(() => {
+      if (reading !== request || ui.signal.aborted) return;
+      loading = false;
+      render(true);
+    });
+  }
+
+  return {
+    update() {
+      const context = dashboard();
+      if (context?.topicId && context.topicId !== filterTopic) {
+        filterTopic = context.topicId;
+        const relative = state(topicSearch).conds.find(relativeTopic);
+        labelSearchClear(topicSearch);
+        if (relative) state(topicSearch).conds.push(relative);
+      }
+      const next = context?.tab === 'usage' ? context : null;
+      if (next?.key === active?.key) return;
+      active = next;
+      result = undefined;
+      if (active) read(true);
+      else request++;
+    },
+    events: {
+      'turn.ended'() { read(true); },
+    },
+    changes: {
+      group(event) {
+        groupBy = event.target.value;
+        read();
+      },
+      period(event) {
+        period = event.target.value;
+        if (period === 'custom') {
+          const selected = result?.range;
+          draft = { from: selected?.from ?? '', to: selected?.to ?? '' };
+          render(true);
+          return;
+        }
+        range = { period };
+        read();
+      },
+      from(event) { draft.from = event.target.value; render(true); },
+      to(event) { draft.to = event.target.value; render(true); },
+    },
+    actions: {
+      reload() { read(true); },
+      filters() { read(); },
+      apply() {
+        if (!validDates()) return;
+        range = { ...draft };
+        read();
+      },
+      drill({ dimension, id }) {
+        const next = drillDimensions[drillDimensions.indexOf(dimension) + 1];
+        if (dimension !== 'day' && next) groupBy = next;
+        A.labelSearchPick({ key: searchKey(active), type: dimension, id });
+      },
+      back({ level }) {
+        groupBy = drillDimensions[level + 1];
+        const filters = state(searchKey(active));
+        filters.conds = filters.conds.filter(({ type }) => type === 'day' || drillDimensions.indexOf(type) <= level);
+        read();
+      },
+    },
+    models: {
+      summary() {
+        const context = dashboard(), key = searchKey(context);
+        const current = context?.key === active?.key;
+        const data = current ? result : undefined;
+        const busy = loading || !current, failure = current ? error : '';
+        const { conds, q } = state(key);
+        const term = q.trim().toLocaleLowerCase();
+        const relativeTopics = context?.topicId ? [
+          { id: 'topic', label: ui.t('currentTopic') }, { id: 'subtree', label: ui.t('currentSubtree') },
+        ] : [];
+        const options = { ...data?.choices, topic: relativeTopics.concat(data?.choices.topic ?? []) };
+        const optionFor = (dimension, id) => options[dimension]?.find(option => option.id === id)
+          ?? { id, label: dimension === 'member' ? '' : id };
+        const opts = values => values.map(value => ({ v: value, label: ui.t(value) }));
+        const choices = dimensions.map(dimension => {
+          const selected = conds.find(cond => cond.type === dimension);
+          const choice = option => ({ id: option.id, label: label(dimension, option),
+            ...(dimension === 'member' && { who: option.id }),
+          });
+          const values = (options[dimension] ?? []).map(choice)
+            .filter(option => option.id === selected?.id || option.label.toLocaleLowerCase().includes(term));
+          if (selected && !values.some(value => value.id === selected.id)) values.unshift(choice(optionFor(dimension, selected.id)));
+          return { id: dimension, label: ui.t(dimension), ...(dimension === 'member' && { icon: 'users' }), values };
+        });
+        const path = [{ label: ui.t('all'), act: ui.key('back'), args: { level: -1 } }];
+        drillDimensions.forEach((dimension, level) => {
+          const selected = conds.find(cond => cond.type === dimension);
+          if (selected) path.push({ label: label(dimension, optionFor(dimension, selected.id)), act: ui.key('back'), args: { level } });
+        });
+        const selected = data?.range;
+        const rangeLabel = selected ? ui.t('range', selected.from, selected.to, selected.timeZone) : '';
+        const rows = busy || failure ? [] : data?.groups ?? [];
+        const format = new Intl.NumberFormat(ui.lang());
+        const percentage = new Intl.NumberFormat(ui.lang(), { style: 'percent', maximumFractionDigits: 2 });
+        const cellText = value => value == null ? '—' : format.format(value);
+        const row = (data, name, open) => ({
+          label: name, open,
+          cells: [{ text: cellText(data.turns) }, { text: cellText(data.coverage.any) }, ...fields.map(field => ({
+            text: field === 'cacheHitRate' && data[field] != null ? percentage.format(data[field]) : cellText(data[field]),
+            tip: ui.t('reported', format.format(data.coverage[field]), format.format(data.turns)),
+          }))],
+        });
+        const table = rows.length ? {
+          label: ui.t('title'),
+          columns: [{ label: ui.t(groupBy) }, ...['attempts', 'reportedAny', ...fields].map(field => ({ label: ui.t(field), numeric: true }))],
+          rows: [
+            row(data.total, ui.t('total')),
+            ...rows.map(data => row(data, label(groupBy, data), {
+              act: ui.key('drill'), args: { dimension: groupBy, id: data.id },
+            })),
+          ],
+        } : null;
+        const withInput = rows.filter(data => data.inputTokens != null);
+        const bars = withInput.sort((a, b) => b.inputTokens - a.inputTokens).slice(0, chartLimit);
+        if (groupBy === 'day') bars.sort((a, b) => a.id.localeCompare(b.id));
+        const chartLabel = withInput.length > chartLimit ? ui.t('chartTop', chartLimit) : ui.t('chart');
+        const chart = bars.length ? { label: chartLabel, items: bars.map(data => {
+          const name = label(groupBy, data);
+          return {
+            label: groupBy === 'day' ? name.slice(5) : name,
+            value: data.inputTokens, tip: ui.t('inputTip', name, cellText(data.inputTokens)),
+          };
+        }) } : null;
+        return {
+          groupBy, period, periods: opts(periods), dimensions: opts(dimensions), custom: period === 'custom', ...draft,
+          cannotApply: !validDates(), invalid: period === 'custom' && Boolean(draft.from && draft.to && draft.from > draft.to),
+          search: { key, scope: false, defaultScope: false, types: choices, change: ui.key('filters'), placeholder: ui.t('search') },
+          path, filteredPath: path.length > 1, rangeLabel, loading: busy, error: failure,
+          empty: Boolean(data && !busy && !failure && !rows.length),
+          table, chart, chartLabel,
+        };
+      },
+    },
+    dispose() { labelSearchClear(globalSearch); labelSearchClear(topicSearch); },
+  };
+}
+
+})();
+/* end usage-view.mjs */
+
+/* metrics-view.mjs */
+const metricsView = (() => {
+const windows = ['100', '1000', '1h', '2d'];
+const kinds = ['http', 'topic', 'page', 'container', 'frame'];
+
+async function get(path, signal) {
+  const res = await fetch('/api/ops/' + path, { signal });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+function capture(ui) {
+  let queue = [], lost = 0, sending = false, recording = true;
+  let timer, frameObserver;
+  function schedule() {
+    if (!timer && !sending && !ui.signal.aborted) timer = setTimeout(upload, queue.length >= 256 ? 0 : 1000);
+  }
+  function add(kind, key, at, ms, redrawn) {
+    if (queue.length < 2048) queue.push({ kind, key, at, ms, redrawn });
+    else lost++;
+    schedule();
+  }
+  async function upload() {
+    timer = undefined;
+    if (sending || !queue.length || ui.signal.aborted) return;
+    sending = true;
+    const samples = queue.splice(0, 256), dropped = lost;
+    lost = 0;
+    try {
+      const res = await fetch('/api/ops/metrics', { method: 'POST', signal: ui.signal,
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ samples, dropped }) });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+    } catch (error) {
+      if (!ui.signal.aborted) { lost += dropped + samples.length; console.warn('metrics upload', error); }
+    } finally {
+      sending = false;
+      if (queue.length) schedule();
+    }
+  }
+  const measure = kind => (attrs, run) => {
+    const start = performance.now();
+    try { return run(); } finally {
+      const key = kind === 'page' ? attrs.route : attrs.route + ' / ' + attrs.container;
+      add(kind, key || 'home', Date.now(), performance.now() - start, kind === 'container' || attrs.redrawn);
+    }
+  };
+  const releaseMeasurements = ui.registerMeasurements({
+    'pdl.render': measure('page'),
+    'pdl.container': measure('container'),
+    'topic.open'(attrs, run) {
+      const started = performance.now() - (attrs.inputWaitMs ?? 0);
+      return run().then(value => {
+        if (recording && !attrs.initial && attrs.paint === 'frame') {
+          const end = performance.now();
+          add('topic', 'topic.open', performance.timeOrigin + end, end - started, false);
+        }
+        return value;
+      });
+    },
+  });
+  const types = globalThis.PerformanceObserver?.supportedEntryTypes ?? [];
+  const frameType = ['long-animation-frame', 'longtask'].find(type => types.includes(type));
+  if (frameType) {
+    frameObserver = new PerformanceObserver(list => {
+      for (const e of list.getEntries()) add('frame', e.entryType, performance.timeOrigin + e.startTime + e.duration, e.duration, false);
+    });
+    frameObserver.observe({ type: frameType });
+  }
+  return () => { recording = false; releaseMeasurements(); clearTimeout(timer); frameObserver?.disconnect(); queue = []; };
+}
+
+return function (ui, collection) {
+  const t = ui.t;
+  let dispose, active = false, kind = 'http', window = '100', data, failure = '', request = 0, selected = '', presentation;
+  function applyCapture() {
+    const on = Boolean(collection?.current.metrics);
+    if (on && !dispose) dispose = capture(ui);
+    if (!on && dispose) { dispose(); dispose = undefined; }
+  }
+  const unsubscribe = collection?.subscribe(applyCapture) ?? (() => {});
+  applyCapture();
+  const shown = () => vmRead('plugin:ops/dashboard')?.tab === 'performance';
+  async function read() {
+    const revision = ++request;
+    data = presentation = undefined; failure = ''; selected = '';
+    render(true);
+    try {
+      const result = await get('metrics?' + new URLSearchParams({ kind, window }), ui.signal);
+      if (revision === request && !ui.signal.aborted) data = result;
+    } catch (error) {
+      if (revision === request && !ui.signal.aborted) failure = error.message;
+    } finally { if (revision === request && !ui.signal.aborted) render(true); }
+  }
+
+  function model() {
+    const lang = ui.lang(), canInspect = typeof A['plugin:ops/traceInspect'] === 'function';
+    if (presentation && presentation.data === data && presentation.selected === selected &&
+      presentation.lang === lang && presentation.canInspect === canInspect) return presentation.vm;
+    const options = values => values.map(v => ({ v, label: t('metrics.' + v) }));
+    const vm = { kind, window, kinds: options(kinds), windows: options(windows), loading: !data && !failure, failure };
+    if (!active || !data) return vm;
+    const fmt = new Intl.NumberFormat(lang, { maximumFractionDigits: 2 });
+    const ms = value => fmt.format(value) + ' ms';
+    const clock = new Intl.DateTimeFormat(lang, { month: 'numeric', day: 'numeric', hour: '2-digit',
+      minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hourCycle: 'h23' });
+    const interval = (a, b) => clock.formatRange(a, b);
+    const draws = kind === 'page' || kind === 'container';
+    const columns = [kind + 'Column', 'n', ...(draws ? ['draws'] : []), 'P95', 'P99', 'reference', 'coverage'];
+    const name = g => kind === 'topic' && g.key === 'topic.open' ? t('metrics.topicOpen')
+      : kind === 'http' ? g.key + ' · ' + t('metrics.' + g.workload) : g.key;
+    const groupId = g => g.key + '|' + g.workload;
+    const pick = data.groups.find(g => groupId(g) === selected) ?? data.groups[0];
+    const p = (value, n, min) => ({ text: ms(value) + (n < min ? ' *' : ''), tip: n < min ? t('metrics.small') : '' });
+    const comparison = r => r.high == null ? t('metrics.fewRef', r.count) : t('metrics.band', ms(r.low), ms(r.high), r.count);
+    vm.status = data.collecting ? '' : t('metrics.off');
+    vm.empty = !data.count ? t(data.collecting ? 'metrics.noData' : 'metrics.noHistory') : '';
+    vm.limit = data.capped ? t('metrics.capped') : '';
+    vm.lost = data.dropped ? t('metrics.lost', data.dropped) : '';
+    if (!pick) return vm;
+    vm.table = { label: t('metrics.' + kind), columns: columns.map(label => ({ label: label[0] === 'P' ? label : t('metrics.' + label),
+      numeric: ['n', 'draws', 'P95', 'P99'].includes(label) })),
+      rows: data.groups.map(g => ({ label: name(g), open: { act: ui.key('choose'), args: { id: groupId(g) } },
+        cells: [{ text: String(g.count) }, ...(draws ? [{ text: String(g.redraws) }] : []),
+          p(g.p95, g.count, 20), p(g.p99, g.count, 100), { text: comparison(g.reference) },
+          { text: g.last - g.first < 1000 ? ms(g.last - g.first) : durText((g.last - g.first) / 1000),
+            tip: interval(g.first, g.last) }] })) };
+    vm.slowTitle = t('metrics.slowTitle', name(pick));
+    vm.samples = { label: vm.slowTitle,
+      columns: ['sample', 'at', 'duration', ...(kind === 'http' ? ['status'] : [])].map(k => ({ label: t('metrics.' + k), numeric: k === 'duration' })),
+      rows: pick.slow.map(s => ({ label: '#' + s.id, cells: [{ text: clock.format(s.at) }, { text: ms(s.ms) },
+        ...(kind === 'http' ? [{ text: String(s.status) }] : [])],
+        ...(s.trace && canInspect ? { open: { act: 'plugin:ops/traceInspect', args: { trace: s.trace } } } : {}) })) };
+    presentation = { data, selected, lang, canInspect, vm };
+    return vm;
+  }
+  return {
+    models: { recent: model },
+    actions: { refresh: read, choose({ id }) { selected = id; render(true); } },
+    changes: {
+      kind(e) { kind = e.target.value; return read(); },
+      window(e) { window = e.target.value; return read(); },
+    },
+    update() {
+      const next = shown();
+      if (active === next) return;
+      active = next;
+      if (active) void read();
+      else { request++; data = presentation = undefined; }
+    },
+    dispose() { unsubscribe(); dispose?.(); },
+  };
+}
+
+})();
+/* end metrics-view.mjs */
+
+/* trace-view.mjs */
+const traceView = (() => {
+const now = () => performance.timeOrigin + performance.now();
+function randomId(length) {
+  return Array.from(crypto.getRandomValues(new Uint8Array(length)), n => n.toString(16).padStart(2, '0')).join('');
+}
+function makeSpan(name, attributes, parent, start = now()) {
+  return { name, attributes, start, duration: 0, traceId: parent?.traceId ?? randomId(16), spanId: randomId(8),
+    ...(parent && { parentSpanId: parent.spanId }) };
+}
+
+function capture(ui) {
+  let active, sending = false;
+  const queue = [], seconds = new Map(), openings = [], observers = [];
+  function enqueue(s) {
+    if (ui.signal.aborted) return;
+    if (queue.length === 1024) queue.shift();
+    queue.push(s);
+  }
+  function bucket(at) {
+    const sec = Math.floor(at / 1000) * 1000;
+    if (!seconds.has(sec)) seconds.set(sec, { pushes: 0, redraws: 0, longFrames: 0, longestFrameMs: 0 });
+    return seconds.get(sec);
+  }
+  function finish(s, end = now()) {
+    s.duration = Math.max(0, end - s.start);
+    if (s.name === 'pdl.render' && s.attributes.redrawn) bucket(s.start).redraws++;
+    if (s.name === 'sse.receive' && !['open', 'error'].includes(s.attributes.event)) bucket(s.start).pushes++;
+    enqueue(s);
+  }
+  function scope(parent, run) {
+    const before = active;
+    active = parent;
+    try { return run(); } finally { active = before; }
+  }
+  const releaseSpans = ui.registerSpans({
+    bind(fn) {
+      const parent = active;
+      return parent ? function (...args) { return scope(parent, () => fn.apply(this, args)); } : fn;
+    },
+    span(name, attributes, run) {
+      if (active === null) return run();
+      const open = name === 'topic.open';
+      const s = makeSpan(name, attributes, active, open ? now() - (attributes.inputWaitMs ?? 0) : undefined);
+      if (open) {
+        if (openings.length === 32) openings.shift();
+        openings.push(s);
+      }
+      const header = '00-' + s.traceId + '-' + s.spanId + '-01';
+      function ended(value) { finish(s); return value; }
+      function failed(error) { s.failed = true; finish(s); throw error; }
+      try {
+        const value = scope(s, () => run(header));
+        return value && typeof value.then === 'function' ? value.then(ended, failed) : ended(value);
+      } catch (error) { return failed(error); }
+    },
+  });
+
+  function observe(type, buffered, handle) {
+    if (!globalThis.PerformanceObserver?.supportedEntryTypes.includes(type)) return;
+    const observer = new PerformanceObserver(list => { for (const e of list.getEntries()) handle(e); });
+    observer.observe({ type, buffered });
+    observers.push(observer);
+  }
+  if (!START_BOOT) {
+    observe('navigation', true, e => {
+      const s = makeSpan('browser.navigation', { responseStartMs: e.responseStart, domInteractiveMs: e.domInteractive }, undefined, performance.timeOrigin + e.startTime);
+      finish(s, s.start + e.duration);
+    });
+  }
+  const frameType = globalThis.PerformanceObserver?.supportedEntryTypes.includes('long-animation-frame') ? 'long-animation-frame' : 'longtask';
+  observe(frameType, false, e => {
+    const start = performance.timeOrigin + e.startTime;
+    const parent = openings.findLast(s => s.start <= start + e.duration && (!s.duration || s.start + s.duration >= start));
+    const slowest = e.scripts?.reduce((a, b) => a.duration >= b.duration ? a : b, { duration: 0 });
+    const attrs = { observer: frameType };
+    if (slowest?.sourceFunctionName) attrs.function = slowest.sourceFunctionName.slice(0, 200);
+    const s = makeSpan('browser.long_frame', attrs, parent, start);
+    finish(s, start + e.duration);
+    const sec = bucket(start);
+    sec.longFrames++;
+    sec.longestFrameMs = Math.max(sec.longestFrameMs, e.duration);
+  });
+  async function upload() {
+    for (const [start, attrs] of seconds) {
+      if (start + 1000 > now()) continue;
+      seconds.delete(start);
+      const s = makeSpan('browser.activity', attrs, undefined, start);
+      finish(s, start + 1000);
+    }
+    if (sending || !queue.length) return;
+    sending = true;
+    try {
+      while (queue.length && !ui.signal.aborted) {
+        const spans = queue.splice(0, 64);
+        const res = await fetch('/api/ops/traces', { method: 'POST', signal: ui.signal,
+          headers: { 'content-type': 'application/json' }, body: JSON.stringify({ spans }) });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+      }
+    } catch (error) {
+      if (!ui.signal.aborted) console.warn('trace upload', error);
+    } finally { sending = false; }
+  }
+  const timer = setInterval(upload, 500);
+  return {
+    // Reading or drawing the diagnostic page should not start another trace of its read.
+    read: path => scope(null, () => ui.request('GET', path)),
+    dispose() {
+      releaseSpans();
+      clearInterval(timer);
+      observers.forEach(o => o.disconnect());
+      queue.length = 0;
+    },
+  };
+}
+
+const ms = n => (n < 10 ? n.toFixed(1) : Math.round(n)) + ' ms';
+function spanLabel(s, t) {
+  const a = s.attributes;
+  switch (s.name) {
+    case 'http.server': return a.method + ' ' + a.route;
+    case 'http.client': return a.method + ' · ' + t('trace.fetch');
+    case 'entry.invoke': return a.operation;
+    case 'event.dispatch': case 'hook.dispatch': return (a.event || a.hook) + ' · ' + a.plugin;
+    case 'sse.receive': return 'SSE · ' + a.event;
+    case 'topic.open': return t('trace.topic') + ' · ' + a.topicId;
+    case 'sqlite.transaction': case 'sqlite.read': return 'SQLite · ' + (a.query || a.database);
+    case 'browser.activity': return t('trace.perSecond', a.pushes, a.redraws, a.longFrames);
+    case 'browser.long_frame': return t('trace.longFrame') + (a.function ? ' · ' + a.function : '');
+    case 'route.change': return t('trace.route') + ' · ' + a.route;
+    case 'pdl.container': return a.route + ' · ' + a.container;
+    case 'pdl.render': case 'browser.paint': case 'browser.navigation': case 'turn.run': case 'turn.first_text':
+      return t('trace.' + s.name.replace('.', '_'));
+    default: return s.name;
+  }
+}
+
+function waterfall(spans, t) {
+  if (!spans.length) return [];
+  const start = spans[0].start, byId = new Map(spans.map(s => [s.spanId, s]));
+  const end = Math.max(start + 0.01, ...spans.map(s => s.start + s.duration));
+  const children = Map.groupBy(spans, s => s.parentSpanId);
+  const roots = spans.filter(s => !byId.has(s.parentSpanId));
+  // Roots first, then any incomplete or cyclic group supplied at the ingest boundary.
+  const stack = [...roots, ...spans].reverse().map(s => ({ s, depth: 0 }));
+  const seen = new Set(), rows = [];
+  while (stack.length) {
+    const { s, depth } = stack.pop();
+    if (seen.has(s.spanId)) continue;
+    seen.add(s.spanId);
+    const nested = children.get(s.spanId) || [];
+    for (let i = nested.length - 1; i >= 0; i--) stack.push({ s: nested[i], depth: depth + 1 });
+    const server = s.name === 'http.client' && nested.find(child => child.name === 'http.server');
+    const offset = s.start - start;
+    rows.push({
+      label: server ? t('trace.fetch') + ' · ' + server.attributes.method + ' ' + server.attributes.route : spanLabel(s, t),
+      depth, offset: offset / (end - start), width: s.duration / (end - start), value: ms(s.duration),
+      failed: s.failed || Number(s.attributes.status) >= 500,
+      detail: [s.source + ' · +' + ms(offset), s.name, ...Object.entries(s.attributes).map(([k, v]) => k + '=' + v)].join(' · '),
+    });
+  }
+  return rows;
+}
+
+const recordKey = s => s.root ? s.traceId + '/' + s.root : s.traceId;
+
+return function (ui, collection) {
+  const inactive = { read: path => ui.request('GET', path), dispose() {} };
+  let sampler = inactive, capturing = false;
+  function applyCapture() {
+    const on = Boolean(collection?.current.trace);
+    if (on && !capturing) { capturing = true; sampler = capture(ui); }
+    if (!on && capturing) { sampler.dispose(); sampler = inactive; capturing = false; }
+  }
+  const unsubscribe = collection?.subscribe(applyCapture) ?? (() => {});
+  applyCapture();
+  const t = ui.t;
+  const shown = () => vmRead('plugin:ops/dashboard')?.tab === 'performance';
+  let active = false, kind = 'request', list, selected = '', rows = [], revision = 0, missingSample = false;
+  const current = n => n === revision && !ui.signal.aborted;
+  async function show(pick, n) {
+    const spans = pick ? await sampler.read('/api/ops/traces/' + pick.traceId + (pick.root ? '?root=' + pick.root : '')) : [];
+    if (!current(n)) return;
+    selected = pick ? recordKey(pick) : '';
+    rows = waterfall(spans, t);
+    render(true);
+  }
+  async function read(id, n) {
+    missingSample = false;
+    const query = new URLSearchParams({ kind });
+    const next = await sampler.read('/api/ops/traces?' + query);
+    if (!current(n)) return;
+    list = next;
+    return show(next.find(s => recordKey(s) === id) ?? next[0], n);
+  }
+  function load(run) {
+    const n = ++revision;
+    void run(n).catch(error => {
+      if (!current(n)) return;
+      list ??= [];
+      ui.fail(error);
+    });
+  }
+  const refresh = id => load(n => read(id, n));
+  return {
+    models: { page() {
+      const records = active && shown() ? list : undefined;
+      return {
+        kind, kinds: ['topic', 'request', 'browser', 'all'].map(v => ({ v, label: t('trace.' + v) })),
+        selected: records ? selected : '', traces: (records ?? []).map(s => ({ v: recordKey(s), label: new Date(s.start).toLocaleTimeString() + ' · ' + spanLabel(s, t) + ' · ' + ms(s.duration) })),
+        loading: !records, hasTraces: Boolean(records?.length), emptyText: t(missingSample ? 'trace.expiredSample' : 'trace.empty'),
+        traceVisible: Boolean(collection?.current.trace || records?.length),
+        chart: { items: records ? rows : [], label: t('trace.title') },
+      };
+    } },
+    changes: {
+      kind(event) { kind = event.target.value; refresh(''); },
+      trace(event) { load(n => show(list.find(s => recordKey(s) === event.target.value), n)); },
+    },
+    actions: {
+      refresh() { refresh(selected); },
+      inspect({ trace }) {
+        const [traceId, root] = trace.split('/');
+        kind = 'request';
+        load(async n => {
+          const spans = await sampler.read('/api/ops/traces/' + traceId + '?root=' + root);
+          if (!current(n)) return;
+          const server = spans.find(s => s.name === 'http.server');
+          missingSample = !server;
+          const first = spans.find(s => s.spanId === root) ?? server;
+          list = server ? [{ ...server, root, start: first.start, duration: first.duration }] : [];
+          selected = server ? trace : '';
+          rows = waterfall(spans, t);
+          render(true);
+          requestAnimationFrame(() => Array.from(document.querySelectorAll('[data-view="trace.waterfall"] .section-head'))
+            .find(el => !el.closest('.layer-covered') && el.getClientRects().length)?.scrollIntoView({ block: 'start' }));
+        });
+      },
+    },
+    update() {
+      const next = shown();
+      if (next === active) return;
+      active = next;
+      list = undefined;
+      selected = '';
+      rows = [];
+      if (active) refresh('');
+      else revision++;
+    },
+    dispose() { unsubscribe(); sampler.dispose(); },
+  };
+}
+
+})();
+/* end trace-view.mjs */
+
+
+function collectionBus() {
+  const listeners = new Set();
+  return {
+    current: { metrics: false, trace: false, otlpEndpoint: '' },
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    set(next) {
+      this.current = { metrics: next.metrics === true, trace: next.trace === true, otlpEndpoint: next.otlpEndpoint || '' };
+      for (const fn of listeners) fn();
+    },
+  };
+}
+
+export default function (ui) {
+  const collection = collectionBus();
+  const dashboard = dashboardView(ui), usage = usageView(ui), metrics = metricsView(ui, collection), trace = traceView(ui, collection);
+  let loaded = false;
+  function readCollection() {
+    return ui.request('GET', '/api/config?scope=plugin:ops').then(projection => {
+      if (ui.signal.aborted) return;
+      loaded = true;
+      const fields = Object.fromEntries((projection.groups[0]?.fields || []).map(field => [field.key, field.value]));
+      collection.set(fields);
+      render(true);
+    }, error => { if (!ui.signal.aborted) ui.fail(error); });
+  }
+  readCollection();
+
+  const actions = {
+    ...dashboard.actions,
+    ...usage.actions,
+    choose: metrics.actions.choose,
+    metricsRefresh: metrics.actions.refresh,
+    traceRefresh: trace.actions.refresh,
+    traceInspect: trace.actions.inspect,
+  };
+  return {
+    models: {
+      dashboard: dashboard.models.dashboard,
+      summary: usage.models.summary,
+      recent: metrics.models.recent,
+      page: trace.models.page,
+    },
+    actions,
+    changes: {
+      ...usage.changes,
+      metricsKind: metrics.changes.kind,
+      metricsWindow: metrics.changes.window,
+      traceKind: trace.changes.kind,
+      tracePick: trace.changes.trace,
+    },
+    events: Object.assign({}, usage.events, {
+      'config.changed'(event) { if (!event?.scope || event.scope === 'plugin:ops') readCollection().then(function () { actions.metricsRefresh(); actions.traceRefresh(); }); },
+      'plugin.changed'(event) { if (!event?.name || event.name === 'ops') readCollection().then(function () { actions.metricsRefresh(); actions.traceRefresh(); }); },
+    }),
+    update() {
+      dashboard.update?.();
+      usage.update?.();
+      metrics.update?.();
+      trace.update?.();
+    },
+    dispose() {
+      dashboard.dispose?.();
+      usage.dispose?.();
+      metrics.dispose?.();
+      trace.dispose?.();
+    },
+  };
+}

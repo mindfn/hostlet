@@ -1,0 +1,30 @@
+.floating-window {
+  box-sizing: border-box;
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  max-width: calc(100vw - 16px);
+  flex-direction: column;
+  overflow: visible;
+}
+.floating-window:popover-open { display: flex; }
+/* A dialog shell is a programmatic focus target. Its controls retain their own focus styles. */
+.floating-window:focus:not(:focus-visible), .floating-window[tabindex="-1"]:focus { outline: none; }
+.floating-window-handle {
+  flex: none;
+  cursor: move;
+  touch-action: none;
+  user-select: none;
+}
+.floating-window-scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.floating-window-grip {
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  z-index: 1;
+  touch-action: none;
+}
+.floating-window-grip[data-corner="nw"] { left: -3px; top: -3px; cursor: nwse-resize; }
+.floating-window-grip[data-corner="ne"] { right: -3px; top: -3px; cursor: nesw-resize; }
+.floating-window-grip[data-corner="sw"] { left: -3px; bottom: -3px; cursor: nesw-resize; }
+.floating-window-grip[data-corner="se"] { right: -3px; bottom: -3px; cursor: nwse-resize; }

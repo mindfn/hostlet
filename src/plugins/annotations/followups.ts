@@ -1,0 +1,115 @@
+import { errorText, HttpError } from 'hostlet/sdk';
+import type { Ctx, LiveTurn, Member, Topic } from 'hostlet/sdk';
+
+type Comment = { id: string; by: string; role: Member['kind']; body: string };
+type Discussion = { id: string; title: string; resource: string; excerpt: string; entries: Comment[] };
+type State = 'pending' | 'running' | 'failed' | 'unwritten';
+type Attempt = {
+  status: State; messageId?: string; turnId?: string; error?: string;
+};
+type Delivery = { topicId: string; attempts: Map<string, Attempt> };
+const statusOrder: State[] = ['running', 'pending', 'failed', 'unwritten'];
+const active = (attempt: Attempt | undefined) => attempt?.status === 'pending' || attempt?.status === 'running';
+
+export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => void) {
+  const a2a = ctx.get('a2a'), members = ctx.get('members'), config = ctx.get('config');
+  const deliveries = new Map<string, Delivery>();
+  const name = (id: string) => members.get(id)?.name || id;
+
+  function candidates(topic: Topic) {
+    const options = topic.archivedAt === null
+      ? members.list().filter((member) => members.canReceive(member.id) && a2a.worksIn(topic.id, member.id))
+        .map(({ id, name, handle, avatarPath }) => ({ id, name, handle, ...(avatarPath && { avatarPath }) }))
+      : [];
+    const eligible = new Set(options.map(({ id }) => id));
+    if (options.length <= 1) return { options, eligible, fallback: options[0]?.id };
+    for (const id of a2a.recentContacts(topic.id)) {
+      if (eligible.has(id)) return { options, eligible, fallback: id };
+    }
+    const fallback = [topic.defaultMember, config.get<string>('settings', 'a2a.defaultMember')]
+      .find((id): id is string => !!id && eligible.has(id));
+    return { options, eligible, fallback };
+  }
+  const defaultTarget = (entries: Comment[], { eligible, fallback }: ReturnType<typeof candidates>) =>
+    entries.findLast(({ by, role }) => role === 'agent' && eligible.has(by))?.by ?? fallback;
+
+  function forInputs(topicId: string, memberId: string, read: string[], update: (attempt: Attempt) => Attempt) {
+    let changed = false;
+    for (const { topicId: owner, attempts } of deliveries.values()) {
+      if (owner !== topicId) continue;
+      const attempt = attempts.get(memberId);
+      if (!attempt?.messageId || !read.includes(attempt.messageId)) continue;
+      attempts.set(memberId, update(attempt));
+      changed = true;
+    }
+    if (changed) publish(topicId);
+  }
+  const running = (attempt: Attempt, turn: LiveTurn): Attempt =>
+    ({ status: 'running', messageId: attempt.messageId, turnId: turn.turnId });
+
+  ctx.on('turn.started', ({ turn }) => {
+    forInputs(turn.topicId, turn.memberId, turn.read, (attempt) => running(attempt, turn));
+  });
+  ctx.on('turn.ended', ({ turn, message }) => {
+    const read = turn.trace?.read ?? turn.silent?.read ?? message?.read ?? [];
+    forInputs(turn.topicId, turn.memberId, read, (attempt) => ({
+      status: turn.status === 'completed' ? 'unwritten' : 'failed',
+      messageId: attempt.messageId, turnId: turn.id,
+      ...(turn.error ? { error: turn.error } : {}),
+    }));
+  });
+  ctx.on('topic.purged', ({ topicIds }) => {
+    for (const [id, delivery] of deliveries) if (topicIds.includes(delivery.topicId)) deliveries.delete(id);
+  });
+
+  function present(topicId: string, id: string) {
+    const delivery = deliveries.get(id);
+    if (!delivery) return;
+    const live = [...delivery.attempts.values()].some(({ status }) => status === 'pending') ? a2a.live(topicId) : [];
+    const targets = [...delivery.attempts].map(([memberId, attempt]) => {
+      // An appendable client can take this input in an already running shadow turn.
+      const input = attempt.messageId;
+      const turn = attempt.status === 'pending' && input && live.find((one) => one.memberId === memberId && one.read.includes(input));
+      const { messageId: _input, ...state } = turn ? running(attempt, turn) : attempt;
+      return { memberId, name: name(memberId), ...state };
+    });
+    return { status: statusOrder.find((status) => targets.some((target) => target.status === status)), targets };
+  }
+
+  function ask(topic: Topic, card: Discussion, actor: Member, to?: string[]) {
+    const available = candidates(topic);
+    const chosen = to === undefined ? defaultTarget(card.entries, available) : undefined;
+    const targets = to === undefined ? (chosen ? [chosen] : []) : [...new Set(to)];
+    if (!targets.length) throw new HttpError(400, '没有可追问的成员');
+    const unavailable = targets.filter((id) => !available.eligible.has(id));
+    if (unavailable.length) throw new HttpError(400, '当前主题无法追问：' + unavailable.map(name).join('、'));
+    const delivery = deliveries.get(card.id) ?? { topicId: topic.id, attempts: new Map<string, Attempt>() };
+    if (targets.some((id) => active(delivery.attempts.get(id)))) throw new HttpError(409, '这张批注已有发给该成员的追问');
+    const content = [
+      `批注追问 · ${card.title}`,
+      `资源 ${card.resource}\n批注编号 ${card.id}\n原文摘录：${card.excerpt}`,
+      ...card.entries.map(({ id, by, body }) => `[${id}] ${name(by)}\n${body}`),
+      '请在本主题用 annotations.append 写回这张批注卡，或调用 annotations.edit_entry 订正指定编号的条目。写回后以 NO_REPLY 结束。',
+    ].join('\n\n');
+    try {
+      const { message } = a2a.send({
+        topicId: topic.id, from: { kind: 'member', id: actor.id }, targets, visibility: 'shadow', content,
+      });
+      const live = a2a.live(topic.id);
+      for (const id of targets) {
+        const turn = live.find((one) => one.memberId === id && one.read.includes(message.id));
+        const attempt: Attempt = { status: 'pending', messageId: message.id };
+        delivery.attempts.set(id, turn ? running(attempt, turn) : attempt);
+      }
+    } catch (error) {
+      for (const id of targets) delivery.attempts.set(id, { status: 'failed', error: errorText(error) });
+    }
+    deliveries.set(card.id, delivery);
+    publish(topic.id);
+  }
+  function wrote(id: string, actor: Member) {
+    const delivery = deliveries.get(id);
+    if (delivery?.attempts.delete(actor.id) && !delivery.attempts.size) deliveries.delete(id);
+  }
+  return { ask, candidates, defaultTarget, present, wrote, remove: (id: string) => deliveries.delete(id) };
+}

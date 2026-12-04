@@ -1,0 +1,1865 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, parseIsoTime, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
+import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
+import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
+import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
+
+const stepKinds = ['noted', 'started', 'done', 'dropped', 'reopened', 'retitled', 'moved', 'mentioned', 'suspended', 'resumed', 'waiting', 'continued', 'reminded', 'checked', 'acceptanceAsked', 'sourceCorrected'] as const;
+/** One thing that happened to a plan: who, when, where it was said (the address of a message) and, in words, why. */
+export interface Step {
+  at: number;
+  by: string;
+  what: typeof stepKinds[number];
+  assignee?: string;
+  waitingOn?: string;
+  where?: string;
+  why?: string;
+}
+
+interface Dispatch {
+  mode: 'new' | 'existing';
+  topic?: string;
+  parent?: string;
+  member?: string;
+}
+interface QuotaBurnWindow {
+  resetsAt: number | null;
+  currentPercent: number | null;
+  predictionStatus: string;
+  rateBasis: 'h1' | 'h24' | null;
+  h1: { ratePerHour: number | null };
+  h24: { ratePerHour: number | null };
+}
+interface QuotaBurnReport {
+  accounts: { adapter: string; members: string[]; windows: Record<string, QuotaBurnWindow> }[];
+}
+type ReadQuotaBurn = () => Promise<QuotaBurnReport | undefined>;
+
+/** Use the measured rate for the current window and the provider's live remaining balance. */
+function runsOutBeforeReset(used: number, resetAt: number, burn: QuotaBurnWindow, now: number): boolean | undefined {
+  // Providers may round a reported reset time. A lower live percentage means the history is no longer comparable.
+  if (burn.resetsAt == null || Math.abs(burn.resetsAt - resetAt) > 60_000 || (burn.currentPercent ?? 0) > used) return;
+  if (burn.predictionStatus === 'no_consumption') return burn.currentPercent === used ? false : undefined;
+  if (burn.predictionStatus !== 'predicted' || !burn.rateBasis) return;
+  const rate = burn[burn.rateBasis].ratePerHour;
+  if (rate == null || rate <= 0) return;
+  return (100 - used) * 3_600_000 / rate < resetAt - now;
+}
+type StartOptions = { topic?: string; title?: string; member?: string };
+type DocumentSource = { resource: string; section?: string };
+type Waiting = { on: string; why: string; since: number; after: number; requestAfter?: number; until?: number };
+
+/**
+ * A deferred task or an accepted change. The original request, handoff and receipt stay in their
+ * conversations. The plan records its state and links back to those messages.
+ */
+export interface Plan {
+  id: string;
+  title: string;
+  from: { message?: string; doc?: DocumentSource };
+  state: 'later' | 'doing' | 'done' | 'dropped';
+  /** The topic it is done in, or was. */
+  at?: string;
+  dispatch?: Dispatch;
+  pinned?: boolean;
+  description?: string;
+  trigger?: string;
+  when?: string;
+  dependencies?: string;
+  suspended?: boolean;
+  /** ISO date-time at which a hold lifts automatically. */
+  resumeAt?: string;
+  waiting?: Waiting;
+  /** Receipt for the current reminder, or null when delivery failed and the inbox takes over. */
+  reminder?: string | null;
+  /** What has to be seen to call it done, and who looks; all passed before it can be done. */
+  acceptance?: Acceptance[];
+  /** The temporary acceptance statement for the owner (a topic file under tmp/): what to expect, the steps, what each shows. */
+  statement?: string;
+  /** Oldest first; the first is its being noted. */
+  trail: Step[];
+}
+
+const LABEL: Record<Plan['state'], string> = { later: '记着', doing: '在做', done: '做完', dropped: '不做了' };
+const stringValue = { type: 'string' } as const;
+const numberValue = { type: 'number' } as const;
+const textDetails = ['description', 'trigger', 'when', 'dependencies'] as const;
+const detailFields = {
+  description: { type: 'string', description: '整理后的目标、交付内容和已知条件' },
+  trigger: { type: 'string', description: '触发条件' },
+  when: { type: 'string', description: '计划什么时候做（ISO 日期时间），空字符串清空' },
+  dependencies: { type: 'string', description: '依赖事项或规划地址' },
+  prerequisites: { ...array(stringValue), description: '前置规划编号列表。保存时替换依赖说明中的规划引用，保留其他文字。空列表清除规划引用' },
+  suspended: { type: 'boolean', description: '是否暂时挂起' },
+  resumeAt: { type: 'string', description: '暂挂后的预定恢复时间（ISO 日期时间），到点自动解除暂挂并按规则接续；空字符串清空' },
+} satisfies Record<string, Schema>;
+const dispatchField = {
+  ...object({
+    mode: { type: 'string', enum: ['new', 'existing'], description: '执行时新建子主题，或在已有主题继续' },
+    topic: { type: 'string', description: 'existing 时的承接主题编号' },
+    parent: { type: 'string', description: 'new 时的父主题编号，省略沿用规划归属' },
+    member: { type: 'string', member: true, description: '承接成员，省略沿用主题的分派规则' },
+  }, ['mode']),
+  description: '预设的执行安排。保存整份安排，执行时才创建主题和交办。',
+};
+const docField = {
+  ...object({
+    resource: { type: 'string', description: '主题文档的规范资源地址，如 res:topic/top_…/summary.md 或 res:topic/top_…/artifacts/rfc.md' },
+    section: { type: 'string', description: '可选的章节标题或定位文字' },
+  }, ['resource']),
+  description: '文档出处',
+};
+const waitingInput = {
+  ...object({
+    on: { type: 'string', member: true, description: '正在等的成员或机主（允许登记已停用或额度受限的成员）' },
+    why: { type: 'string', description: '一句话说明在等什么，例如待复核合入、等额度恢复或待机主验收' },
+    until: { type: 'string', description: '可选：预期恢复或到期时间（ISO 日期时间）；省略且对方额度受限时，自动读取其额度重置时间' },
+  }, ['on', 'why']),
+  type: ['object', 'null'],
+  description: '声明当前承接的卡点。填 null 清除，等待起点由宿主记录。',
+} satisfies Schema;
+type Details = Pick<Plan, typeof textDetails[number] | 'suspended' | 'resumeAt'> & { prerequisites?: string[] };
+function editDetails(plan: Plan, input: Details) {
+  for (const key of textDetails) {
+    if (input[key] === undefined) continue;
+    const value = input[key].trim();
+    if (value) plan[key] = value;
+    else delete plan[key];
+  }
+  if (input.suspended) plan.suspended = true;
+  else if (input.suspended === false) delete plan.suspended;
+  if (input.resumeAt !== undefined) {
+    const value = input.resumeAt.trim();
+    if (!value) delete plan.resumeAt;
+    else {
+      if (parseIsoTime(value) === undefined) throw new HttpError(400, '恢复时间请填写有效的 ISO 日期时间');
+      plan.resumeAt = value;
+    }
+  }
+  if (!plan.suspended) delete plan.resumeAt;
+}
+const planFields = {
+  ...detailFields, dispatch: dispatchField, sourceDeleted: { type: 'boolean' },
+  jump: object({ kind: { type: 'string', enum: ['acceptance', 'current', 'handoff', 'receipt', 'source', 'document', 'work', 'home'] }, url: stringValue }, ['kind', 'url']),
+  responsible: stringValue,
+  id: stringValue, title: stringValue, from: object({ message: stringValue, doc: docField }),
+  messageSource: object({ label: stringValue, url: stringValue }, ['label']),
+  documentSource: object({ label: stringValue, url: stringValue }, ['label']),
+  state: { type: 'string', enum: Object.keys(LABEL) },
+  at: stringValue, pinned: { type: 'boolean' },
+  trail: array(object({
+    at: numberValue, by: stringValue, where: stringValue, why: stringValue, assignee: stringValue, waitingOn: stringValue,
+    what: { type: 'string', enum: stepKinds },
+  }, ['at', 'by', 'what'])),
+  topicId: stringValue, topic: stringValue, source: stringValue,
+  waiting: object({ on: stringValue, why: stringValue, since: numberValue, until: numberValue }, ['on', 'why', 'since']),
+  reminder: { type: ['string', 'null'] },
+  acceptance: acceptanceOutput, statement: stringValue,
+  statementSource: object({ label: stringValue, url: stringValue }, ['label']),
+  assignee: stringValue, ready: { type: 'boolean' }, due: { type: 'boolean' }, lastWorkAt: numberValue, waitingOn: stringValue,
+  activity: object({
+    kind: { type: 'string', enum: activityKinds }, reason: { type: 'string', enum: activityReasons }, detail: stringValue,
+  }, ['kind', 'reason']),
+  place: object({ topicId: stringValue, title: stringValue, busy: { type: 'boolean' }, lastActiveAt: numberValue },
+    ['topicId', 'title', 'busy', 'lastActiveAt']),
+} satisfies Record<string, Schema>;
+const requiredPlan = ['id', 'title', 'from', 'state', 'trail', 'topicId', 'topic', 'source', 'jump', 'prerequisites'] as const;
+const planOutput = object(planFields, requiredPlan);
+
+const OPEN: Plan['state'][] = ['later', 'doing'];
+const link = (label: string, to: string) => `[${label.replace(/\[/g, '［').replace(/\]/g, '］').replace(/\s+/g, ' ')}](#${to})`;
+const planAddress = (plan: Plan) => address.item('plans', plan.id);
+const planLink = (plan: Plan) => link(`「${plan.title}」`, planAddress(plan));
+const ACCEPTANCE_CARD = 'approval.plan-acceptance';
+const acceptancePlace = (plan: Plan) => plan.trail.findLast(({ what }) => what === 'acceptanceAsked')?.where;
+type AcceptancePart = Extract<Message['parts'][number], { type: 'card' }>;
+const acceptancePart = (message?: Message) => message?.parts.find((part): part is AcceptancePart => part.type === 'card' && part.kind === ACCEPTANCE_CARD);
+const WHEN = '延后要做的事，以及机主在对话里提出、当轮接下的代码、界面、配置或文档改动，接手时用 plan_note 带原消息出处登记；当轮开工可传 state: "doing"。纯问答、闲聊、临时排查、已知限制、明说不做的和等人回答的问题不记。';
+
+/**
+ * Plans: what the topics put off. A plan is kept in the folder of the topic that raised it (`plans.json`), noted
+ * by the members themselves; every topic's are listed together for whoever arranges the work. Starting one hands
+ * it to a topic (a new one under its own, or one there is); the topic that does it marks it done when it wraps
+ * up. Nothing is deleted: what was dropped stays, with where that was decided.
+ */
+export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin => ({
+  name: 'plans',
+  title: '规划',
+  about: '记录待做和当轮接下的改动，保留出处、承接主题与交付回执。各主题的规划可一起查看和安排。',
+  group: '给成员的工具',
+  needs: ['topics', 'members', 'messages', 'a2a', 'entry', 'i18n', 'notices', 'push', 'works'],
+  start(ctx) {
+    ctx.hook('topic.records', () => 'plans.json');
+    const { sender } = ctx.get('members').register(ctx, { name: '规划', handle: 'plans', icon: 'bookmark', color: { primary: '#3b7caf' } });
+    const topics = ctx.get('topics');
+    const members = ctx.get('members');
+    const messages = ctx.get('messages');
+    const a2a = ctx.get('a2a');
+    const entry = ctx.get('entry');
+    const works = ctx.get('works');
+    const i18n = ctx.get('i18n');
+    const attentionMs = Number(ext.config.get('stallMinutes')) * 60_000;
+    ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:plans' && key === 'stallMinutes') ext.reload(); });
+    /** Where an acceptance check is made: this host, the code it started with, and this plugin's version. */
+    /**
+     * What runs on this host now, for acceptance targets: its address, its code's commit, and each started plugin's
+     * version. Read again whenever a plugin is installed, updated, reloaded or switched.
+     */
+    // The host's code is what the process started from, not what is checked out on disk now. A built-in plugin is the
+    // host's code; an external one has its own version. The console plugin serves static files directly from disk, so
+    // its version tracks the served console assets plus its loaded server plugin digest, independent of hostHome.codeCommit.
+    const repoDir = fileURLToPath(new URL('../../..', import.meta.url));
+    const hasGitRepo = existsSync(join(repoDir, '.git'));
+    const ancestryCache = new Map<string, boolean>();
+    const isAncestor = (older: string, newer: string): boolean => {
+      if (older === newer) return true;
+      if (!hasGitRepo) return false;
+      const key = `${older}..${newer}`;
+      const cached = ancestryCache.get(key);
+      if (cached !== undefined) return cached;
+      let ancestor = false;
+      try {
+        execFileSync('git', ['--no-optional-locks', 'merge-base', '--is-ancestor', older, newer], { cwd: repoDir, stdio: 'ignore', timeout: 2_000 });
+        ancestor = true;
+      } catch {
+        ancestor = false;
+      }
+      if (ancestryCache.size >= 512) ancestryCache.clear();
+      ancestryCache.set(key, ancestor);
+      return ancestor;
+    };
+    const running: Running = { host: entry.url, ...(hostHome.codeCommit ? { commit: hostHome.codeCommit } : {}), plugins: {}, isAncestor };
+    const localConsoleAssetsDir = fileURLToPath(new URL('../../../console', import.meta.url));
+    const localConsoleServerDir = fileURLToPath(new URL('../console', import.meta.url));
+    let consoleStarted = false;
+    let consoleServerHash: string | undefined;
+    const readLocalConsoleVersion = (): string | undefined =>
+      consoleVersion(directoryDigest(localConsoleAssetsDir, 12), consoleServerHash);
+    const readRunning = async (consoleReloaded = false) => {
+      if (cardsStopped) return;
+      try {
+        const list = await entry.invoke('host.plugins', {}) as { name: string; state: string; version?: string | null; external?: boolean; code?: string }[];
+        // While plans itself is starting during a hot reload, runtime still reports its state as 'waiting' until start() settles.
+        const started = list.filter((one) => one.state === 'started' || (one.name === 'plans' && one.state === 'waiting'));
+        const consoleInfo = started.find((one) => one.name === CONSOLE_PLUGIN);
+        const becameStarted = !!consoleInfo && !consoleStarted;
+        consoleStarted = !!consoleInfo;
+        if (!consoleStarted) consoleServerHash = undefined;
+        else if (becameStarted || consoleReloaded) consoleServerHash = directoryDigest(localConsoleServerDir, 8);
+        // A built-in plugin is the host's code as it was last read (the start commit until it is reloaded); an external
+        // one has its own version; console tracks its live served assets independently of hostHome.codeCommit.
+        const plugins: Record<string, string | undefined> = {};
+        for (const one of started) {
+          if (one.name === CONSOLE_PLUGIN) {
+            const live = readLocalConsoleVersion() ?? consoleVersion(await fetchConsoleAssetsDigest(entry.url));
+            plugins[one.name] = live ?? (one.code ? `host@${one.code}` : undefined);
+            continue;
+          }
+          plugins[one.name] = one.external ? one.version ?? undefined : one.code ? `host@${one.code}` : undefined;
+        }
+        running.plugins = plugins;
+      } catch (error) {
+        ctx.runtime.onError('plans running versions', error);
+      }
+    };
+    const hasConsoleTarget = (items?: readonly { target?: { plugin?: string } }[]) =>
+      !!items?.some((item) => item.target?.plugin === CONSOLE_PLUGIN);
+    const syncConsoleVersion = (): boolean => {
+      if (!consoleStarted) return false;
+      const live = readLocalConsoleVersion();
+      if (!live || live === running.plugins[CONSOLE_PLUGIN]) return false;
+      running.plugins[CONSOLE_PLUGIN] = live;
+      resetStale();
+      queueAcceptanceCards((placesByBook ?? locateBooks()).keys());
+      return true;
+    };
+
+    const need = (id: unknown): Topic => {
+      const topic = topics.get(String(id ?? ''));
+      if (!topic || topic.deletedAt) throw new Error(`没有这个主题：${String(id ?? '')}`);
+      return topic;
+    };
+    const active = (topic: Topic) => {
+      if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+      return topic;
+    };
+    const checkAssignee = (id?: string, topic?: Topic) => {
+      if (!id) return;
+      const member = members.get(id);
+      if (!member || member.kind === 'person' || !member.enabled) throw new Error(`没有可承接的成员：${id}`);
+      if (topic && !a2a.worksIn(topic.id, id)) throw new Error(`成员 ${member.name} 不在主题「${topic.title}」的成员里`);
+    };
+    const checkedDispatch = (dispatch: Dispatch) => {
+      if (dispatch.mode === 'existing') {
+        if (dispatch.parent || !dispatch.topic) throw new Error('请选择执行时要继续的主题');
+        checkAssignee(dispatch.member, active(need(dispatch.topic)));
+      } else {
+        if (dispatch.topic) throw new Error('新开子主题时请填写父主题');
+        if (dispatch.parent) active(need(dispatch.parent));
+        checkAssignee(dispatch.member);
+      }
+      return dispatch;
+    };
+    const file = (topic: Topic) => join(topic.dir, 'plans.json');
+    const bookOf = (topic: Topic): Plan[] => (existsSync(file(topic)) ? (JSON.parse(readFileSync(file(topic), 'utf8')) as { items: Plan[] }).items : []);
+    // Only the locations are cached. Section text is always read from the contributing books.
+    let placesByBook: Map<string, Set<string>> | undefined;
+    function locateBook(id: string, items: Plan[]): void {
+      if (!placesByBook) return;
+      if (items.length) placesByBook.set(id, new Set([id, ...items.flatMap((plan) => plan.at ? [plan.at] : [])]));
+      else placesByBook.delete(id);
+    }
+    function locateBooks(): Map<string, Set<string>> {
+      placesByBook = new Map();
+      for (const topic of topics.list()) locateBook(topic.id, bookOf(topic));
+      return placesByBook;
+    }
+    ctx.on('topic.updated', ({ trashChanged }) => {
+      if (!placesByBook || !trashChanged) return;
+      for (const id of trashChanged) {
+        const topic = topics.get(id)!;
+        locateBook(id, topic.deletedAt === null ? bookOf(topic) : []);
+      }
+    });
+    ctx.effect(ctx.get('push').forward('plans.changed'));
+    ctx.effect(ctx.get('push').forward('address.changed'));
+    /**
+     * Start receipts, kept apart from the books. An intent ({ plan, since }) is written before anything is created or sent;
+     * if that write fails, nothing goes out. After the handoff, its record (topic and step) is added; once the plan's book
+     * holds the step, the receipt goes. Every way of starting a plan reads it first: a recorded handoff is recorded in the
+     * plan; an intent without a record is resolved from the messages since — the handoff found there is recorded, and when
+     * there is none the intent is dropped. So a handoff that went out is recorded, never sent again.
+     */
+    type Receipt = { plan: string; since: number; topic?: string; parent?: string; stamp?: Pick<Step, 'by' | 'why'>; at?: string; step?: Step };
+    const receiptsFile = hostHome.path('plugins', 'plans', 'starts.json');
+    const receipts = (): Receipt[] => existsSync(receiptsFile) ? (JSON.parse(readFileSync(receiptsFile, 'utf8')) as Receipt[]) : [];
+    const writeReceipts = (items: Receipt[]) => {
+      if (!items.length && !existsSync(receiptsFile)) return;
+      mkdirSync(dirname(receiptsFile), { recursive: true });
+      writeFileSync(receiptsFile, `${JSON.stringify(items, null, 2)}\n`);
+    };
+    const receiptOf = (plan: Plan) => receipts().find((item) => item.plan === plan.id);
+    const dropReceipt = (id: string) => {
+      try { writeReceipts(receipts().filter((item) => item.plan !== id)); } catch (error) { ctx.runtime.onError('plans start receipt ' + id, error); }
+    };
+    /**
+     * The handoff an intent left: the start message for this plan in the topic it went to (or, for a new topic, in a topic
+     * created under the parent since), sent since the intent. Read from those topics only, so other talk about the plan
+     * cannot hide it.
+     */
+    const handoffSince = (plan: Plan, receipt: Receipt) => {
+      const history = messages.forMember(OWNER_ID);
+      const places = receipt.topic ? [receipt.topic]
+        : receipt.parent ? topics.children(receipt.parent).filter((topic) => topic.createdAt >= receipt.since).map((topic) => topic.id) : [];
+      for (const place of places) {
+        for (const head of history.heads(place, receipt.since).toReversed()) {
+          if (!head.content.startsWith('开始做一条规划：「') || !head.content.includes(`（${plan.id}）`)) continue;
+          const assignee = head.to.find((id) => members.get(id)?.kind === 'agent');
+          const step: Step = { at: head.createdAt, by: head.from.id, what: 'started', where: address.message(place, head.id),
+            ...(assignee ? { assignee } : {}), ...receipt.stamp };
+          return { at: place, step };
+        }
+      }
+      return undefined;
+    };
+    /** A handoff that went out for this plan and is not in its record yet, from its receipt or found from its intent. */
+    const pendingStart = (plan: Plan) => {
+      const receipt = receiptOf(plan);
+      if (!receipt) return undefined;
+      if (plan.trail.some((step) => step.what === 'started' && (receipt.step ? step.at === receipt.step.at && step.where === receipt.step.where : step.at >= receipt.since))) {
+        dropReceipt(plan.id);
+        return undefined;
+      }
+      const sent = receipt.step && receipt.at ? { at: receipt.at, step: receipt.step } : handoffSince(plan, receipt);
+      if (!sent) dropReceipt(plan.id);   // the intent was written, the handoff never went out
+      return sent;
+    };
+    /**
+     * Writes a handoff that went out into the plan. A decision taken after it (done, dropped, a later start or return to
+     * noted) stands: the handoff then only joins the record at its time.
+     */
+    const recordStart = (plan: Plan, sent: { at: string; step: Step }) => {
+      const later = plan.trail.some((step) => step.at > sent.step.at && ['done', 'dropped', 'reopened', 'started', 'suspended'].includes(step.what));
+      if (later || plan.state === 'done' || plan.state === 'dropped') {
+        const index = plan.trail.findIndex((step) => step.at > sent.step.at);
+        plan.trail.splice(index < 0 ? plan.trail.length : index, 0, sent.step);
+        return false;
+      }
+      plan.state = 'doing';
+      plan.at = sent.at;
+      delete plan.waiting;
+      delete plan.reminder;
+      plan.trail.push(sent.step);
+      return true;
+    };
+    const save = (books: [Topic, Plan[]][], workTopics: (string | undefined)[] = []) => {
+      const affected = new Set(workTopics.filter((id): id is string => !!id));
+      for (const [topic, items] of books) {
+        writeFileSync(file(topic), `${JSON.stringify({ items }, null, 2)}\n`);
+        locateBook(topic.id, items);
+        affected.add(topic.id);
+      }
+      const pending = receipts();
+      if (pending.length) {
+        const kept = pending.filter((item) => !item.step || !books.some(([, items]) => items.some((plan) => plan.id === item.plan
+          && plan.trail.some((step) => step.what === 'started' && step.at === item.step!.at && step.where === item.step!.where))));
+        if (kept.length !== pending.length) writeReceipts(kept);
+      }
+      ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
+    };
+    const replace = (home: Topic, before: Plan, next: Plan, target = home) => {
+      const items = bookOf(home);
+      const books: [Topic, Plan[]][] = target.id === home.id
+        ? [[home, items.map((p) => p.id === next.id ? next : p)]]
+        : [[target, [...bookOf(target), next]], [home, items.filter((p) => p.id !== next.id)]];
+      save(books, [before.at, next.at]);
+      if (before.title !== next.title || before.at !== next.at) {
+        ctx.runtime.emit('address.changed', { addresses: [address.item('plans', next.id)] });
+      }
+    };
+    const everywhere = () => topics.list().flatMap((topic) => bookOf(topic).map((plan) => ({ topic, plan })));
+    function editPrerequisites(plan: Plan, args: Details, before?: Plan) {
+      if (args.dependencies === undefined && args.prerequisites === undefined) return;
+      const text = plan.dependencies ?? '';
+      const refs = args.prerequisites ?? planRefs(text);
+      const current = new Set(planRefs(before?.dependencies ?? ''));
+      const added = [...new Set(refs)].filter((id) => !current.has(id));
+      if (added.length) {
+        const plans = new Map(everywhere().map(({ plan }) => [plan.id, plan]));
+        for (const id of added) {
+          const path = prerequisitePath(plans, id, plan.id);
+          if (path) {
+            const cycle = [plan.id, ...path].map((key) => key === plan.id ? plan.title : plans.get(key)?.title ?? key);
+            throw new HttpError(409, `规划不能互相等待：${cycle.join(' → ')}`);
+          }
+          if (args.prerequisites && !plans.has(id)) throw new HttpError(400, `没有这条前置规划：${id}`);
+        }
+      }
+      if (args.prerequisites === undefined) return;
+      const dependencies = withPrerequisites(text, refs);
+      if (dependencies) plan.dependencies = dependencies;
+      else delete plan.dependencies;
+    }
+    ctx.provide('plans', {
+      source(id) {
+        const found = everywhere().find(({ plan }) => plan.id === id);
+        if (!found) return;
+        const { plan } = found;
+        const assignment = plan.trail.findLast((step) => step.what === 'started' && step.where)?.where;
+        return { ...plan.from, ...(assignment ? { assignment } : {}) };
+      },
+      affectedWork(turn, reply) {
+        const history = messages.forMember(OWNER_ID);
+        const getMessage = (id: string) => history.get(id, { includeDeleted: true });
+        return [...(placesByBook ?? locateBooks())].flatMap(([id, places]) => {
+          const home = topics.get(id);
+          if (!places.has(turn.topicId) || !home || home.archivedAt !== null) return [];
+          return bookOf(home).flatMap((plan) => {
+            if (plan.suspended || plan.at !== turn.topicId || assigneeOf(ctx.runtime, plan) !== turn.memberId) return [];
+            const { since, related, unanchored } = assignmentContext(plan, turn.memberId, getMessage);
+            if (turn.endedAt === null || turn.endedAt < since || (!related(reply.id) && !related(reply.thread) && !related(reply.replyTo)
+              && !(turn.trace?.read ?? reply.read).some(related) && !unanchored(turn.startedAt, turn.memberId))) return [];
+            const sourceMessageId = sourceId(plan.from);
+            return [{ id: plan.id, title: plan.title, ...(sourceMessageId ? { sourceMessageId } : {}) }];
+          });
+        });
+      },
+    });
+    ctx.hook('address.labels', ({ addresses }) => {
+      const prefix = address.page('plans') + '/';
+      if (![...addresses].some((href) => href.startsWith(prefix))) return;
+      const labels: Record<string, string> = {};
+      for (const { plan } of everywhere()) {
+        const href = address.item('plans', plan.id);
+        if (addresses.has(href)) labels[href] = plan.title;
+      }
+      return labels;
+    });
+    const find = (id: unknown) => {
+      const found = everywhere().find(({ plan }) => plan.id === id);
+      if (!found) throw new HttpError(404, `没有这条规划：${String(id)}`);
+      return found;
+    };
+    const who = (caller: Caller) => caller.member?.id ?? OWNER_ID;
+    const nameOf = (id: string) => members.get(id)?.name ?? id;
+    const pathText = (id: string) => topics.path(id).map((t) => t.title).join(' › ');
+    const messageAt = (id: unknown, memberId?: string) => {
+      const message = (memberId ? messages.forMember(memberId) : messages).get(String(id));
+      if (!message) throw new Error(`没有这条消息：${String(id)}`);
+      return address.message(message.topicId, message.id);
+    };
+    const liveOf = (caller: Caller) => (caller.member && caller.topicId ? a2a.live(caller.topicId).find((turn) => turn.memberId === caller.member!.id) : undefined);
+    /** Where a plan comes from: what was given; else, for a member, the message its turn answers. */
+    const checkedDoc = ({ resource, section }: DocumentSource): DocumentSource => {
+      if (works.parseResource(resource)?.kind !== 'topic') throw new HttpError(400, '文档出处要填写规范的主题资源地址');
+      const text = section?.trim();
+      return { resource, ...(text ? { section: text } : {}) };
+    };
+    const checkedStatement = (resource: string) => {
+      let value = resource.trim();
+      // A path written as it reads (with spaces or Chinese) is taken in its canonical, encoded form.
+      if (!works.parseResource(value)) {
+        const [prefix, owner, ...rest] = value.split('/');
+        value = [prefix, owner, ...rest.map((part) => encodeURIComponent(part))].join('/');
+      }
+      if (works.parseResource(value)?.kind !== 'topic') throw new HttpError(400, '验收声明要填写主题文件的资源地址，如 res:topic/top_…/tmp/验收声明.md');
+      return value;
+    };
+    const sourceOf = (args: { message?: string; doc?: DocumentSource }, caller: Caller): Plan['from'] => {
+      const live = liveOf(caller);
+      const answered = args.message ?? (args.doc ? undefined : live?.replyTo ?? live?.read.at(-1));
+      if (!answered && !args.doc) throw new Error('要说出处：message 填消息编号，或 doc 填文档资源地址和可选章节');
+      return { ...(answered ? { message: messageAt(answered) } : {}), ...(args.doc ? { doc: checkedDoc(args.doc) } : {}) };
+    };
+    /** Where something about a plan was decided: the message named; else the reply the member is writing. */
+    const decidedAt = (where: string | undefined, caller: Caller) => {
+      const live = liveOf(caller);
+      return where ? messageAt(where, who(caller)) : live ? address.message(live.topicId, live.messageId) : undefined;
+    };
+    const sourceId = (from: Plan['from']) => from.message?.split('/')[1];
+    const sourceMessage = (from: Plan['from']) => {
+      const id = sourceId(from);
+      return id ? messages.get(id, { includeDeleted: true }) : undefined;
+    };
+    const messageLabel = (message: ReturnType<typeof sourceMessage>) => {
+      if (!message || message.deletedAt !== undefined) return '（原消息已删除）';
+      const words = message.content.replace(/\s+/g, ' ').trim();
+      return `${message.from.kind === 'member' ? nameOf(message.from.id) : message.from.id}：「${words.length > 40 ? `${words.slice(0, 40)}…` : words}」`;
+    };
+    const documentSource = ({ resource, section }: DocumentSource) => {
+      const ref = works.parseResource(resource);
+      const topic = ref?.kind === 'topic' ? topics.get(ref.topicId) : undefined;
+      const place = ref?.kind === 'topic' ? `${topic?.title ?? ref.topicId} › ${ref.path}` : resource;
+      const label = place + (section ? `「${section}」` : '');
+      const locator = section ? { text: section } : undefined;
+      if (topic?.deletedAt !== null || !works.open(topic, resource, locator)) return { label: `${label}（原件不可用）` };
+      const source = encodeURIComponent(JSON.stringify({ resource, locator })).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
+      return { label, url: `${address.topic(topic.id)}?source=${source}` };
+    };
+    const readerFor = (viewer?: string) => viewer ? messages.forMember(viewer) : messages;
+    const admitted = (topicId: string, viewer?: string) => viewer ? a2a.worksIn(topicId, viewer) : !topics.get(topicId)?.members?.length;
+    const availableMessage = (url?: string, viewer?: string) => {
+      if (!url) return false;
+      const [chat, id] = url.split('/');
+      return topics.get(chat!.slice(5))?.deletedAt === null && admitted(chat!.slice(5), viewer) && !!readerFor(viewer).get(id!);
+    };
+    /**
+     * Where the plan stands now: the latest message on it by whoever holds it (the assignee, or the one it waits for),
+     * the wait it declared, or the reminder about it; failing those, the handoff. The source stays in the source.
+     */
+    const currentPlace = (plan: Plan, working: Topic, assignee: string | undefined, viewer?: string) => {
+      const since = plan.trail.findLast((s) => s.what === 'started')?.at ?? 0;
+      const waited = plan.waiting ? plan.trail.findLast((s) => s.what === 'waiting') : undefined;
+      // A declared wait points where it was asked, even in another topic; nothing said later in passing moves it.
+      if (waited?.where && availableMessage(waited.where, viewer)) return waited;
+      // Whoever declared the wait asked the question there: their word on it counts too.
+      const holders = new Set([assignee, plan.waiting?.on, waited?.by].filter(Boolean));
+      const here = address.topic(working.id) + '/';
+      const steps = plan.trail.filter((s) => s.at >= since && s.where?.startsWith(here) && (
+        s.what === 'started' || s.what === 'continued' || s.what === 'reminded' || (s.what === 'mentioned' && holders.has(s.by))));
+      return steps.findLast((s) => availableMessage(s.where, viewer));
+    };
+    const jumpTo = (home: Topic, plan: Plan, working: Topic | undefined, source?: string, document?: string, assignee?: string, viewer?: string) => {
+      const floor = plan.trail.findLast((s) => s.what === 'started')?.where;
+      const card = acceptancePlace(plan);
+      const receipt = plan.state === 'done' && plan.trail.findLast((s) => s.what === 'done')?.where;
+      if (receipt && receipt === card && availableMessage(receipt, viewer)) return { kind: 'acceptance', url: receipt };
+      if (plan.state === 'doing' && working?.deletedAt === null) {
+        if (!plan.suspended && plan.waiting?.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
+          && availableMessage(card, viewer) && acceptancePart(readerFor(viewer).get(card.split('/')[1]!))?.state === 'pending') return { kind: 'acceptance', url: card };
+        const now = currentPlace(plan, working, assignee, viewer);
+        if (now && now.what !== 'started') return { kind: now.where === card ? 'acceptance' : 'current', url: now.where! };
+      }
+      if (working?.deletedAt === null && floor?.startsWith(address.topic(working.id) + '/') && availableMessage(floor, viewer)) return { kind: 'handoff', url: floor };
+      if (receipt && availableMessage(receipt, viewer)) return { kind: 'receipt', url: receipt };
+      if (source) return { kind: 'source', url: source };
+      if (document) return { kind: 'document', url: document };
+      return working?.deletedAt === null ? { kind: 'work', url: address.topic(working.id) } : { kind: 'home', url: address.topic(home.id) };
+    };
+    const noted = (plan: Plan) => plan.trail[0]!;
+    /** A plan as it is listed: with the topic it is kept in, its source in a few words, and how the topic that does it stands. */
+    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string) => {
+      // A shared plan may point at a smaller review audience. Its history and jump use that same audience.
+      const scopes = new Map<string, boolean>();
+      const permits = (where: string) => {
+        if (!scopes.has(where)) {
+          const [chat, id] = where.split('/');
+          const routing = id ? messages.storedRouting(id) : undefined;
+          scopes.set(where, !!routing && admitted(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
+        }
+        return scopes.get(where)!;
+      };
+      const plan: Plan = { ...stored, trail: stored.trail.map((step) => {
+        if (!step.where || permits(step.where)) return step;
+        const { where, why, waitingOn, ...publicStep } = step;
+        return publicStep;
+      }) };
+      if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
+      if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
+      if (plan.from.message && !permits(plan.from.message)) plan.from = { doc: plan.from.doc };
+      const place = plan.at ? topics.get(plan.at) : undefined;
+      const source = sourceId(plan.from);
+      const message = source ? readerFor(viewer).get(source, { includeDeleted: true }) : undefined;
+      const label = plan.from.message && messageLabel(message);
+      const url = message && message.deletedAt === undefined && topics.get(message.topicId)?.deletedAt === null ? plan.from.message : undefined;
+      const doc = plan.from.doc && documentSource(plan.from.doc);
+      const assignee = signals ? signals.assignee : assigneeOf(ctx.runtime, plan);
+      const { waiting, acceptance, ...saved } = plan;
+      return {
+        ...saved, prerequisites: planRefs(plan.dependencies ?? ''),
+        // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
+        ...(acceptance ? { acceptance: acceptance.map((item) => ({ ...item, effective: effective(item, running) })) } : {}),
+        ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
+        topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump: jumpTo(topic, plan, place, url, doc?.url, assignee, viewer),
+        ...signals, ...(assignee ? { assignee } : {}),
+        // Who holds the plan now: the one it waits for, else whoever works on it.
+        ...(plan.state === 'doing' && !plan.suspended && (plan.waiting?.on ?? assignee) ? { responsible: plan.waiting?.on ?? assignee } : {}),
+        ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
+        ...(plan.from.message && (!message || message.deletedAt !== undefined) ? { sourceDeleted: true } : {}),
+        ...(doc ? { documentSource: doc } : {}),
+        ...(plan.statement ? { statementSource: documentSource({ resource: plan.statement }) } : {}),
+        ...(place ? { place: { topicId: place.id, title: place.title, busy: a2a.live(place.id).length > 0, lastActiveAt: place.lastActiveAt } } : {}),
+      };
+    };
+    type View = ReturnType<typeof view>;
+    const order = (a: Plan, b: Plan) => Number(!!b.pinned) - Number(!!a.pinned) || noted(a).at - noted(b).at;
+
+    // What this plugin says itself is not a mention of the plans it names.
+    let own = false;
+    const quietly = <T>(fn: () => T): T => {
+      const was = own;
+      own = true;
+      try {
+        return fn();
+      } finally {
+        own = was;
+      }
+    };
+    // The channel card is the handoff and receipt. The plan only keeps its address and the results of its checks.
+    const acceptanceCard = (home: Topic, plan: Plan): NewCard | undefined => {
+      if (plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== OWNER_ID || !plan.at) return;
+      const work = topics.get(plan.at);
+      if (home.archivedAt !== null || home.deletedAt !== null || work?.archivedAt !== null || work.deletedAt !== null) return;
+      const pending = unmet(plan.acceptance, running);
+      if (!pending.length || pending.some((item) => item.by !== 'owner')) return;
+      const versions = pending.map(({ target }) => target?.plugin ? running.plugins[target.plugin] : target ? running.commit : null);
+      if (versions.includes(undefined)) return;
+      const statement = plan.statement && documentSource({ resource: plan.statement }).url;
+      return {
+        kind: ACCEPTANCE_CARD, title: `结项验收 · ${plan.title}`, by: assigneeOf(ctx.runtime, plan),
+        body: [planLink(plan), plan.waiting.why, statement && link('打开验收声明', statement)].filter(Boolean).join('\n\n'),
+        items: pending.map((item, index) => ({
+          id: item.id, title: item.result,
+          fields: [{ label: '入口', value: item.entry }, { label: '操作', value: item.action },
+            ...(item.target ? [{ label: '验收环境', value: `${targetText(item.target)} · ${versions[index]}` }] : [])],
+        })),
+        data: { plan: plan.id, since: plan.waiting.since, versions },
+        approve: '验收通过并结项', reject: '退回继续处理',
+      };
+    };
+    const fromPlans = (message: Message) => message.from.kind === sender.kind && message.from.id === sender.id;
+    const sameAcceptanceCard = (card: AcceptancePart, next: NewCard) =>
+      card.title === next.title && card.body === next.body && card.by === next.by
+      && isDeepStrictEqual(card.data, next.data) && isDeepStrictEqual(card.items, next.items);
+    const cardPlan = (card: AcceptancePart) => everywhere().find(({ plan }) => plan.id === card.data?.plan);
+    const acceptanceResult = (approved?: boolean) => ({ ok: true, text: approved ? '验收通过，规划已结项' : '已退回，规划继续进行' });
+    const useAcceptanceAnswer = ({ message, answer }: Answered) => {
+      syncConsoleVersion();
+      const card = acceptancePart(message)!;
+      const located = cardPlan(card);
+      const where = address.message(message.topicId, message.id);
+      const applied = located?.plan.trail.some((step) => step.where === where && step.at === answer.at && step.by === answer.by
+        && step.what === (answer.approved ? 'done' : 'continued'));
+      if (applied) return acceptanceResult(answer.approved);
+      const asked = located && acceptanceCard(located.topic, located.plan);
+      if (answer.by !== OWNER_ID || !located || !asked || acceptancePlace(located.plan) !== where || !sameAcceptanceCard(card, asked)) {
+        return { ok: false, text: '规划或验收环境已更新，请查看当前的结项验收' };
+      }
+      const { topic, plan } = located;
+      const next: Plan = { ...plan, trail: [...plan.trail] };
+      const step = { at: answer.at, by: answer.by, where };
+      for (const { id } of asked.items!) {
+        const { items, item } = checkAcceptance(next.acceptance!, { id: id!, state: answer.approved ? 'passed' : 'failed', note: answer.text },
+          { id: answer.by, owner: true }, running, answer.at);
+        next.acceptance = items;
+        next.trail.push({ ...step, what: 'checked', why: acceptanceLine(item) });
+      }
+      if (answer.approved && unmet(next.acceptance, running).length) return { ok: false, text: '还有待验收项，请查看当前的结项验收' };
+      delete next.waiting;
+      delete next.reminder;
+      if (answer.approved) next.state = 'done';
+      next.trail.push({ ...step, what: answer.approved ? 'done' : 'continued', why: answer.approved ? '机主验收通过' : '机主退回验收' });
+      replace(topic, plan, next);
+      return acceptanceResult(answer.approved);
+    };
+    const syncAcceptanceCard = (home: Topic, plan: Plan) => {
+      if (!ctx.runtime.has('cards')) return;
+      const cards = ctx.get('cards');
+      const wanted = acceptanceCard(home, plan);
+      const previous = cards.get(acceptancePlace(plan)?.split('/')[1] ?? '');
+      const card = previous && fromPlans(previous) ? acceptancePart(previous) : undefined;
+      // Finish an answer saved just before a reload interrupted delivery to the plan.
+      if (previous && card?.state === 'answered' && card.answer && !card.outcome && wanted && sameAcceptanceCard(card, wanted)) {
+        const outcome = useAcceptanceAnswer({ message: previous, card, answer: card.answer });
+        if (outcome.ok) {
+          cards.report(previous.id, { outcome, ...(card.by ? { tell: [card.by] } : {}) });
+          return;
+        }
+      }
+      if (card?.state === 'pending') {
+        if (wanted && previous!.topicId === plan.at) {
+          if (!sameAcceptanceCard(card, wanted)) cards.update(previous!.id, wanted);
+          return;
+        }
+        cards.close(previous!.id, '规划已更新，当前无需在这张卡上验收');
+      }
+      if (!wanted) return;
+      const work = plan.at!;
+      const reply = plan.trail.findLast((step) => (step.what === 'waiting' || step.what === 'started')
+        && step.where?.startsWith(address.topic(work) + '/') && availableMessage(step.where))?.where?.split('/')[1];
+      const sent = cards.pending({ topicId: work, from: sender }).find((one) => acceptancePart(one)?.data?.plan === plan.id)
+        ?? quietly(() => cards.send({ topicId: work, from: sender, to: [OWNER_ID], card: wanted, ...(reply ? { replyTo: reply } : {}) }));
+      const where = address.message(work, sent.id);
+      replace(home, plan, { ...plan, trail: [...plan.trail, { what: 'acceptanceAsked', by: sender.id, at: sent.createdAt, where }] });
+    };
+    let reading = Promise.resolve();
+    ctx.hook('cards.refresh', async (message) => {
+      const card = acceptancePart(message);
+      if (!fromPlans(message) || !card) return;
+      await reading;
+      syncConsoleVersion();
+      const cards = ctx.get('cards');
+      if (acceptancePart(cards.get(message.id))?.state !== 'pending') return;
+      const located = cardPlan(card);
+      if (located && acceptancePlace(located.plan) === address.message(message.topicId, message.id)) syncAcceptanceCard(located.topic, located.plan);
+      else cards.close(message.id, '这张卡已经不再对应当前验收');
+    });
+    ctx.on('card.answering', ({ message, accept }) => {
+      if (fromPlans(message) && acceptancePart(message)) accept(useAcceptanceAnswer);
+    });
+    const cardBooks = new Set<string>();
+    let cardsQueued = false, cardsStopped = false, versionsRead = false;
+    const queueAcceptanceCards = (ids: Iterable<string>) => {
+      if (!versionsRead || cardsStopped || !ctx.runtime.has('cards')) return;
+      for (const id of ids) cardBooks.add(id);
+      if (cardsQueued) return;
+      cardsQueued = true;
+      queueMicrotask(() => {
+        cardsQueued = false;
+        if (cardsStopped) return;
+        const books = [...cardBooks];
+        cardBooks.clear();
+        for (const id of books) {
+          const home = topics.get(id);
+          if (!home) continue;
+          for (const plan of bookOf(home)) {
+            if (!acceptancePlace(plan) && plan.waiting?.on !== OWNER_ID) continue;
+            try { syncAcceptanceCard(home, plan); } catch (error) { ctx.runtime.onError('plans acceptance card ' + plan.id, error); }
+          }
+        }
+      });
+    };
+    ctx.effect(() => { cardsStopped = true; });
+    ctx.on('plans.changed', ({ topicIds }) => queueAcceptanceCards(topicIds));
+    ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
+      if (!tree?.archiveDelta && !trashChanged?.length) return;
+      const changed = trashChanged ?? [topic.id];
+      const related = [...(placesByBook ?? locateBooks())].filter(([, places]) => changed.some((id) => places.has(id))).map(([id]) => id);
+      queueAcceptanceCards([...changed, ...related]);
+    });
+    /** The topic that raised a plan knows what became of it: a change made from elsewhere leaves a line in its channel, which wakes nobody. */
+    const tell = (home: Topic, caller: Caller, text: string, where?: string) => {
+      if (caller.member && caller.topicId === home.id) return;
+      const history = readerFor(who(caller));
+      const id = where?.split('/')[1] ?? liveOf(caller)?.messageId;
+      const source = id ? history.get(id) : undefined;
+      if (id && !source) return;
+      const floor = source?.thread ? history.get(source.thread) : source;
+      if (source && !floor) return;
+      const visibility = sharedVisibility([source?.visibility, floor?.visibility,
+        source && source.topicId !== home.id ? topicAudience(ctx.runtime, source.topicId) : undefined]);
+      quietly(() => messages.publish({ topicId: home.id, from: sender, content: text, threadable: false, visibility }));
+    };
+    // A message that names a plan (its id) is part of what happened to it, unless the trail points at that message already.
+    ctx.on('message.appended', ({ message }) => {
+      if (own) return;
+      const named = new Set(message.content.match(/plan_[a-z0-9]+/g) ?? []);
+      if (!named.size) return;
+      const where = address.message(message.topicId, message.id);
+      const books: [Topic, Plan[]][] = [];
+      const workTopics: (string | undefined)[] = [];
+      for (const topic of topics.list()) {
+        const items = bookOf(topic);
+        const hit = items.filter((plan) => named.has(plan.id) && !plan.trail.some((step) => step.where === where));
+        if (!hit.length) continue;
+        for (const plan of hit) plan.trail.push({ at: Date.now(), by: message.from.id, what: 'mentioned', where });   // now: a reply is made before it is written
+        books.push([topic, items]);
+        workTopics.push(...hit.map((plan) => plan.at));
+      }
+      if (books.length) save(books, workTopics);
+    });
+
+    ctx.on('resource.changed', (change) => {
+      if (change.kind === 'updated') return;
+      const books: [Topic, Plan[]][] = [];
+      const affected = new Set<string>();
+      for (const topic of topics.all()) {
+        const items = bookOf(topic);
+        let moved = false;
+        for (const plan of items) {
+          const doc = plan.from.doc;
+          if (!doc || !works.resourceWithin(doc.resource, change.resource)) continue;
+          affected.add(topic.id);
+          if (plan.at) affected.add(plan.at);
+          if (change.kind === 'moved') {
+            doc.resource = change.nextResource + doc.resource.slice(change.resource.length);
+            moved = true;
+          }
+        }
+        if (moved) books.push([topic, items]);
+      }
+      if (books.length) save(books, [...affected]);
+      else if (affected.size) ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
+    });
+
+    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }) {
+      const sources: string[] = [];
+      if (plan.from.message) {
+        const url = plan.from.message;
+        sources.push(`${link(messageLabel(sourceMessage(plan.from)), url)}，消息编号 ${url.split('/')[1]}，用 message_get 读全文`);
+      }
+      if (plan.from.doc) {
+        const doc = documentSource(plan.from.doc);
+        sources.push(`${doc.url ? link(doc.label, doc.url) : doc.label}，资源地址 ${plan.from.doc.resource}`);
+      }
+      return {
+        from,
+        ...(memberId ? { targets: [memberId], requireRecipient: true } : {}),
+        ...(caller.member ? { fromTopic: caller.topicId! } : {}),
+        content: [
+          `开始做一条规划：「${plan.title}」（${plan.id}）`,
+          `- 它记在主题「${pathText(home.id)}」（${home.id}）里。`,
+          ...(plan.description ? [`- 任务：${plan.description}`] : []),
+          ...(plan.trigger ? [`- 触发条件：${plan.trigger}`] : []),
+          ...(plan.dependencies ? [`- 依赖：${plan.dependencies}`] : []),
+          `- 出处：${sources.join('；')}`,
+          ...(plan.statement ? [`- 临时验收声明：${plan.statement}`] : []),
+          ...(unmet(plan.acceptance, running).length ? [`- 验收项（全部通过才能标 done，结果用 plan_set 的 check 记录）：`, ...unmet(plan.acceptance, running).map((item) => `  - ${acceptanceLine(item, running)}`)] : []),
+          `- 交给别人等待复核、验收或答复时，用 plan_set 的 waiting: { on, why } 声明，恢复推进时填 waiting: null。`,
+          `- 合入或上线验收后，用 plan_set 回写同一条 ${plan.id} 为 done，where 填验收回执消息编号。暂缓就挂起或改回 later 并写原因；放弃用 dropped 写原因。`,
+        ].join('\n'),
+      };
+    }
+
+    function assign(plan: Plan, target: Topic, caller: Caller, delivery?: ReturnType<typeof handoff>, stamp?: Pick<Step, 'by' | 'why'>) {
+      active(target);
+      // A member can take it on in its current topic, or explicitly hand it to another member there.
+      const self = !!caller.member && target.id === caller.topicId && !delivery?.targets;
+      let sent: ReturnType<typeof a2a.send> | undefined;
+      try {
+        sent = delivery && !self ? quietly(() => a2a.send({ topicId: target.id, ...delivery })) : undefined;
+      } catch (error) {
+        dropReceipt(plan.id);
+        throw error;
+      }
+      const where = sent ? address.message(target.id, sent.message.id) : self ? decidedAt(undefined, caller) : undefined;
+      const assignee = sent?.targets.find((id) => members.get(id)?.kind === 'agent') ?? (self ? caller.member!.id : undefined);
+      plan.state = 'doing';
+      plan.at = target.id;
+      delete plan.waiting;
+      delete plan.reminder;
+      const step: Step = { at: Date.now(), by: who(caller), what: 'started', ...(where ? { where } : {}), ...(assignee ? { assignee } : {}), ...stamp };
+      plan.trail.push(step);
+      if (sent) {
+        try {
+          writeReceipts([...receipts().filter((item) => item.plan !== plan.id), { plan: plan.id, since: step.at, at: target.id, step }]);
+        } catch (error) {
+          ctx.runtime.onError('plans start receipt ' + plan.id, error);   // the intent stays: the handoff is found from it
+        }
+      } else dropReceipt(plan.id);
+      return { where, woke: (sent?.targets ?? []).map(nameOf) };
+    }
+
+    function launch(home: Topic, plan: Plan, caller: Caller, options: StartOptions, from?: Sender, stamp?: Pick<Step, 'by' | 'why'>) {
+      // Already handed off, not yet recorded: record that handoff instead of sending another.
+      const sent = pendingStart(plan);
+      const recorded = sent && topics.get(sent.at);
+      if (sent && recorded) {
+        if (recordStart(plan, sent)) return { target: recorded, where: sent.step.where, woke: [] as string[] };
+        // A later decision outranks the old handoff: it joins the record, and this start goes ahead.
+      }
+      const preset = options.topic || options.title ? undefined : plan.dispatch;
+      const existing = options.topic || preset?.topic;
+      const memberId = options.member || preset?.member;
+      // The intent goes down before anything is created or sent: where it goes and why. If it cannot be written, nothing goes out.
+      writeReceipts([...receipts().filter((item) => item.plan !== plan.id), {
+        plan: plan.id, since: Date.now(), ...(existing ? { topic: existing } : { parent: preset?.parent ?? home.id }), ...(stamp ? { stamp } : {}),
+      }]);
+      if (existing) {
+        const target = need(existing);
+        checkAssignee(memberId, target);
+        return { target, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from), stamp) };
+      }
+      const parent = preset?.parent ? need(preset.parent) : home;
+      checkAssignee(memberId);
+      const lead = memberId || caller.member?.id || parent.defaultMember;
+      const delivery = handoff(home, plan, caller, memberId, from);
+      a2a.checkNewTopicSend(delivery, lead);
+      const target = topics.create({
+        title: options.title?.trim() || plan.title,
+        parentId: parent.id,
+        summary: `承接规划 ${planLink(plan)}。`,
+        ...(lead ? { defaultMember: lead } : {}),
+      }, caller.member?.id);
+      return { target, ...assign(plan, target, caller, delivery, stamp) };
+    }
+
+    // ── what can be asked ─────────────────────────────────────────────────
+    ctx.effect(entry.group('plans', '规划：各主题延后要做的事和当轮接下的明确改动，每条带出处、状态和承接主题'));
+    const op = (decl: Op) => ctx.effect(entry.op(decl));
+    op({
+      name: 'plans.note',
+      about: `记一条规划，默认记在当前主题，出处取本轮所回消息。${WHEN}`,
+      input: object({
+        ...detailFields, dispatch: dispatchField,
+        state: { type: 'string', enum: ['later', 'doing'], description: '默认 later，当轮开工传 doing' },
+        at: { type: 'string', description: '直接开工时显式指定的承接主题，省略按执行安排或当前主题' },
+        topic: { type: 'string', description: '记在哪个主题里' },
+        title: { type: 'string', description: '一句话：要做的是什么' },
+        message: { type: 'string', description: '出处：提到这件事的那条消息的编号（msg_…）。成员不填就是这一轮在回的那条' },
+        doc: docField,
+        acceptance: { ...acceptanceInput, type: 'array' },
+        statement: { type: 'string', description: '临时验收声明的主题资源地址（如 res:topic/top_…/tmp/验收声明-xxx.md），写预期、步骤、每步应看到什么和验收环境；空字符串清除' },
+      }, ['topic', 'title']),
+      output: planOutput, sdk: true,
+      http: ['POST', '/api/topics/:topic/plans'], agent: true, topic: 'topic', tool: { server: 'plans', name: 'plan_note', plugin: 'plans' },
+      run(args: Details & { topic: string; title: string; message?: string; doc?: DocumentSource; state?: 'later' | 'doing'; at?: string; dispatch?: Dispatch;
+        acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[]; statement?: string }, caller) {
+        const topic = need(args.topic);
+        const title = args.title.trim();
+        if (!title) throw new Error('要有一句话的标题');
+        const plan: Plan = { id: newId('plan'), title, from: sourceOf(args, caller), state: 'later', trail: [{ at: Date.now(), by: who(caller), what: 'noted' }] };
+        if (hasConsoleTarget(args.acceptance)) syncConsoleVersion();
+        if (args.acceptance?.length) plan.acceptance = withAcceptance([], args.acceptance, () => newId('acc'), running).items;
+        if (args.statement?.trim()) plan.statement = checkedStatement(args.statement);
+        editDetails(plan, args);
+        if (args.resumeAt?.trim() && !plan.suspended) throw new HttpError(400, '恢复时间只能配合暂挂的未了结规划使用');
+        editPrerequisites(plan, args);
+        if (args.dispatch) plan.dispatch = checkedDispatch(args.dispatch);
+        if (args.at && args.state !== 'doing') throw new Error('只有在做的规划可以交办');
+        if (args.state === 'doing' && plan.dispatch) {
+          launch(topic, plan, caller, { topic: args.at, member: plan.dispatch.member });
+        } else if (args.state === 'doing') {
+          const target = need(args.at ?? caller.topicId ?? topic.id);
+          assign(plan, target, caller, target.id !== topic.id ? handoff(topic, plan, caller) : undefined);
+        }
+        if (plan.suspended) plan.trail.push({ at: Date.now(), by: who(caller), what: 'suspended' });
+        save([[topic, [...bookOf(topic), plan]]], [plan.at]);
+        return view(topic, plan, undefined, who(caller));
+      },
+      text: (plan: View) => `记下了：「${plan.title}」，编号 ${plan.id}，在主题「${plan.topic}」里。`,
+    });
+    op({
+      name: 'plans.list',
+      about: '所有主题的规划：每条的标题、状态、记在哪个主题、出处、在哪做。不带参数是还没了结的（记着的和在做的）。',
+      input: object({
+        topic: { type: 'string', description: '只要这个主题提的和在这个主题里做的' },
+        state: { type: 'string', enum: Object.keys(LABEL), description: 'later 记着 / doing 在做 / done 做完 / dropped 不做了' },
+        closed: { type: 'boolean', description: 'true：做完的和不做了的也要' },
+      }),
+      output: array(planOutput), sdk: true,
+      http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans' },
+      run({ topic, state, closed }: { topic?: string; state?: Plan['state']; closed?: boolean }, caller) {
+        let all = everywhere();
+        if (all.some(({ plan }) => OPEN.includes(plan.state) && hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) {
+          all = everywhere();
+        }
+        const read = planProgress(ctx.runtime, all.map(({ plan }) => plan), attentionMs, Date.now(), who(caller));
+        return all.filter(({ topic: home, plan }) => (!topic || home.id === topic || plan.at === topic) && (state ? plan.state === state : closed || OPEN.includes(plan.state)))
+          .sort((a, b) => order(a.plan, b.plan))
+          .map(({ topic: home, plan }) => view(home, plan, home.archivedAt === null ? read(plan).signals : undefined, who(caller)));
+      },
+      text(list: View[]) {
+        const groups = new Map<string, View[]>();
+        for (const plan of list) groups.set(plan.topicId, [...(groups.get(plan.topicId) ?? []), plan]);
+        const activity = { advancing: '推进中', recovering: '等待恢复', waiting: '等回应', stalled: '停滞', blocked: '受阻' };
+        const describe = (plan: View) => {
+          const status = plan.activity;
+          return [
+            `- [${LABEL[plan.state]}] ${plan.title}（${plan.id}）`,
+            plan.pinned ? '置顶' : '',
+            plan.place ? `在「${plan.place.title}」（${plan.place.topicId}）` : '',
+            plan.assignee ? `${nameOf(plan.assignee)} 跟进` : '',
+            plan.ready ? '依赖就绪' : '', plan.due ? '已到期' : '',
+            plan.prerequisites.length ? '前置：' + plan.prerequisites.map((id) => '#plans/' + id).join('、') : '',
+            status && status.kind !== 'waiting' && status.reason !== 'declared' ? activity[status.kind] + (status.detail ? `（${status.detail}）` : '') : '',
+            plan.waiting && !plan.suspended ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}` : '',
+            plan.suspended && plan.resumeAt ? `暂挂至 ${new Date(Date.parse(plan.resumeAt)).toLocaleString()}` : '',
+            status?.kind === 'stalled' && ['idle', 'unstarted', 'reply'].includes(status.reason) ? '无人推进' : '',
+            plan.waitingOn ? `推断：等 ${nameOf(plan.waitingOn)} 回应` : '',
+            status?.reason === 'unstarted' ? '登记在做后没有新的工作' : '',
+            `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${plan.source}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
+          ].filter(Boolean).join(' · ');
+        };
+        return [...groups].map(([topicId, plans]) => [
+          `「${plans[0]!.topic}」（${topicId}）`,
+          ...plans.map(describe),
+        ].join('\n')).join('\n\n') || '（没有）';
+      },
+    });
+    op({
+      name: 'plans.set',
+      about: '改规划状态或元信息。交给别人等结果时，跟进成员或在承接主题里工作的成员用 waiting 声明等谁和为什么，继续推进时填 waiting: null。改为 doing 时按显式 at 或执行安排开工。已在做可用 member 转派。合入或上线验收后用原编号标 done，where 指向验收回执。暂缓可挂起或回到 later，写明条件或原因。放弃标 dropped 并写原因。',
+      input: object({
+        id: { type: 'string', description: '规划的编号（plan_…）' },
+        ...detailFields, dispatch: dispatchField, waiting: waitingInput, acceptance: acceptanceInput, check: checkInput,
+        statement: { type: 'string', description: '临时验收声明的主题资源地址（如 res:topic/top_…/tmp/验收声明-xxx.md），写预期、步骤、每步应看到什么和验收环境；空字符串清除' },
+        message: { type: 'string', description: '订正出处用现有消息编号，保留登记人、登记时间和原记录' },
+        doc: { ...docField, type: ['object', 'null'], description: '订正文档出处；有消息出处时可传 null 清除文档' },
+        state: { type: 'string', enum: Object.keys(LABEL) },
+        at: { type: 'string', description: '显式指定承接主题；改为 doing 时可省略并采用执行安排' },
+        member: { type: 'string', member: true, description: '给已在做且未挂起的规划换跟进成员，在承接主题按原编号重新交办' },
+        why: { type: 'string', description: '为什么：标不做了时写原因' },
+        where: { type: 'string', description: '在哪定的：那条消息的编号。成员不填就是这一轮的回复' },
+        title: { type: 'string' },
+        pinned: { type: 'boolean' },
+        topic: { type: 'string', description: '挪到这个主题里记着' },
+      }, ['id']),
+      output: planOutput, sdk: true,
+      http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans' },
+      run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch; waiting?: { on: string; why: string; until?: string } | null;
+        acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
+        let found = find(args.id);
+        if ((hasConsoleTarget(args.acceptance ?? undefined) || hasConsoleTarget(found.plan.acceptance)) && syncConsoleVersion()) {
+          found = find(args.id);
+        }
+        const { topic: home, plan } = found;
+        const step = { at: Date.now(), by: who(caller) };
+        const next: Plan = { ...plan, trail: [...plan.trail] };
+        const said: string[] = [];
+        if (args.acceptance !== undefined) {
+          if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要改验收清单，先改回记着或在做');
+          const { items, changed } = args.acceptance ? withAcceptance(plan.acceptance, args.acceptance, () => newId('acc'), running) : { items: [], changed: [] };
+          guardOwnerItems(plan.acceptance, items, step.by === OWNER_ID);
+          if (items.length) next.acceptance = items;
+          else delete next.acceptance;
+          // A changed criterion is checked again: the trail says which and that it went back to pending.
+          for (const item of changed) next.trail.push({ ...step, what: 'checked', why: `改了标准，退回待验：${acceptanceLine(item)}` });
+        }
+        if (args.statement !== undefined) {
+          if (args.statement.trim()) next.statement = checkedStatement(args.statement);
+          else delete next.statement;
+        }
+        if (args.check) {
+          if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要重新验收，先改回记着或在做');
+          const { items, item } = checkAcceptance(next.acceptance ?? [], args.check,
+            { id: step.by, owner: step.by === OWNER_ID, assignee: assigneeOf(ctx.runtime, plan) }, running);
+          next.acceptance = items;
+          const where = decidedAt(args.where, caller);
+          next.trail.push({ ...step, what: 'checked', why: acceptanceLine(item) + (item.checked?.note ? `：${item.checked.note}` : ''), ...(where ? { where } : {}) });
+        }
+        editDetails(next, args);
+        editPrerequisites(next, args, plan);
+        if (args.dispatch) next.dispatch = checkedDispatch(args.dispatch);
+        if (args.message !== undefined) {
+          const message = messageAt(args.message);
+          if (message !== plan.from.message) {
+            if (plan.from.message && !noted(plan).where && !plan.trail.some((step) => step.what === 'sourceCorrected')) {
+              next.trail[0] = { ...noted(plan), where: plan.from.message };
+            }
+            next.from = { ...plan.from, message };
+            next.trail.push({ ...step, what: 'sourceCorrected', where: message });
+          }
+        }
+        if (args.doc !== undefined) {
+          next.from = { ...next.from };
+          if (args.doc) next.from.doc = checkedDoc(args.doc);
+          else delete next.from.doc;
+          if (!next.from.message && !next.from.doc) throw new HttpError(400, '规划需要有消息或文档出处');
+        }
+        const title = args.title?.trim();
+        if (title === '') throw new Error('要有一句话的标题');
+        if (title && title !== plan.title) {
+          next.title = title;
+          said.push(`改名为「${title}」`);
+        }
+        if (args.pinned !== undefined) {
+          if (args.pinned) next.pinned = true;
+          else delete next.pinned;
+        }
+        const why = args.why?.trim();
+        const target = args.topic && args.topic !== home.id ? need(args.topic) : home;
+        const state = args.state ?? plan.state;
+        if (!OPEN.includes(state)) {
+          delete next.suspended;
+          delete next.resumeAt;
+        }
+        if (args.resumeAt?.trim() && (!next.suspended || !OPEN.includes(state))) {
+          throw new HttpError(400, '恢复时间只能配合暂挂的未了结规划使用');
+        }
+        if (args.at && state !== 'doing') throw new Error('只有在做的规划可以交办');
+        if (args.member && (plan.state !== 'doing' || state !== 'doing' || next.suspended)) {
+          throw new HttpError(409, '只有未挂起且在做的规划可以转派成员');
+        }
+        if (state === 'dropped' && state !== plan.state && !why) throw new Error('请写下不做这条规划的原因');
+        const open = state === 'done' && state !== plan.state ? unmet(next.acceptance, running) : [];
+        if (open.length && step.by !== OWNER_ID) {
+          throw new HttpError(409, `还有验收项没在目标当前运行的版本上通过，不能标做完：\n${open.map((item) => acceptanceLine(item, running)).join('\n')}`);
+        }
+        const decision = decidedAt(args.where, caller);
+        let where: string | undefined;
+        let checkWaitQuota: { id: string; on: string; since: number } | undefined;
+        const previousAssignee = assigneeOf(ctx.runtime, plan);
+        const reassigned = (args.at && (args.at !== plan.at || next.dispatch?.member !== plan.dispatch?.member))
+          || (args.member && args.member !== previousAssignee);
+        if (args.waiting !== undefined) {
+          const assignee = assigneeOf(ctx.runtime, plan);
+          // The owner, the assignee, or a member working in the plan's topic (who sees where it stands) may say whom it waits for.
+          if (step.by !== OWNER_ID && step.by !== assignee && !(caller.member && caller.topicId === plan.at)) {
+            throw new HttpError(403, '由跟进成员或在承接主题里工作的成员声明或清除卡点');
+          }
+          if (args.waiting) {
+            if (plan.state !== 'doing' || state !== 'doing' || reassigned) throw new HttpError(409, '请在承接规划后声明卡点');
+            const { on } = args.waiting, why = args.waiting.why.trim();
+            if (!why || on === assignee) throw new HttpError(400, '请填写正在等的其他成员与原因');
+            const rawUntil = args.waiting.until?.trim();
+            const until = rawUntil ? parseIsoTime(rawUntil) : undefined;
+            if (rawUntil && until === undefined) throw new HttpError(400, '等待到期时间请填写有效的 ISO 日期时间');
+            const work = active(need(plan.at));
+            if (on !== OWNER_ID) {
+              const targetMember = members.get(on);
+              if (!targetMember) throw new Error(`成员已经不在了：${on}`);
+              if (!members.acceptsDelivery(on)) throw new Error(`成员 ${targetMember.name} 未声明接收消息`);
+              if (!a2a.worksIn(work.id, on)) throw new Error(`成员 ${targetMember.name} 不在这个主题的成员里`);
+            }
+            const sameWait = plan.waiting?.on === on && plan.waiting.why === why;
+            if (!sameWait) {
+              const askedIn = requestTopic(decision);
+              next.waiting = { on, why, since: step.at, after: messages.lastSeq(work.id),
+                ...(askedIn && askedIn !== work.id ? { requestAfter: messages.lastSeq(askedIn) } : {}),
+                ...(until !== undefined ? { until } : {}) };
+              next.trail.push({ ...step, what: 'waiting', waitingOn: on, why, ...(decision ? { where: decision } : {}) });
+              delete next.reminder;
+            } else if (until !== undefined && plan.waiting!.until !== until) {
+              next.waiting = { ...plan.waiting!, until };
+              delete next.reminder;
+            } else if (args.waiting.until !== undefined && !rawUntil && plan.waiting!.until !== undefined) {
+              const { until: _cleared, ...rest } = plan.waiting!;
+              next.waiting = rest;
+              delete next.reminder;
+            }
+            if (next.waiting && next.waiting.until === undefined && on !== OWNER_ID) {
+              checkWaitQuota = { id: next.id, on, since: next.waiting.since };
+            }
+          } else if (plan.waiting) {
+            delete next.waiting;
+            delete next.reminder;
+            next.trail.push({ ...step, what: 'continued', ...(decision ? { where: decision } : {}) });
+          }
+        }
+        let closeWhy = why;
+        if (state === 'doing' && (state !== plan.state || reassigned)) {
+          const destination = args.at ?? (args.member ? plan.at : undefined);
+          if (!destination && !next.dispatch) throw new Error('在做的规划要选择承接主题或执行安排');
+          const assignment = launch(target, next, caller, { topic: destination, member: args.member ?? next.dispatch?.member });
+          const work = assignment.target;
+          where = assignment.where;
+          said.push(`交给主题 ${link(work.title, where ?? address.topic(work.id))}`);
+        } else if (state !== plan.state && state !== 'doing') {
+          where = decision;
+          next.state = state;
+          delete next.waiting;
+          delete next.reminder;
+          if (state === 'later') delete next.at;
+          else if (state === 'done' && !next.at && caller.member) next.at = caller.topicId!;
+          if (state === 'done' && step.by === OWNER_ID && open.length) {
+            const note = `机主直接确认结项（放行 ${open.length} 项未通过验收项）`;
+            closeWhy = why ? `${why}；${note}` : note;
+          }
+          next.trail.push({ ...step, what: state === 'later' ? 'reopened' : state, ...(where ? { where } : {}), ...(closeWhy ? { why: closeWhy } : {}) });
+          said.push(state === 'later' ? '改回了记着' : `标成了${LABEL[state]}`);
+        }
+        if (OPEN.includes(state) && !!next.suspended !== !!plan.suspended) {
+          next.trail.push({ ...step, what: next.suspended ? 'suspended' : 'resumed', ...(decision || where ? { where: decision ?? where } : {}), ...(why ? { why } : {}) });
+        } else if (args.state === plan.state && (next.suspended || state === 'done' || state === 'dropped') && (args.where || why)) {
+          const index = next.trail.findLastIndex((record) => record.what === (next.suspended ? 'suspended' : state));
+          next.trail[index] = { ...next.trail[index]!, ...(args.where ? { where: decision } : {}), ...(why ? { why } : {}) };
+        }
+        if (home.id === target.id && isDeepStrictEqual(next, plan)) {
+          if (checkWaitQuota) syncWaitingReset(checkWaitQuota.id, checkWaitQuota.on, checkWaitQuota.since);
+          return view(home, plan, undefined, who(caller));
+        }
+        replace(home, plan, next, target);
+        if (reassigned && previousAssignee && plan.at && previousAssignee !== assigneeOf(ctx.runtime, next)
+          && a2a.worksIn(plan.at, previousAssignee) && members.canReceive(previousAssignee)) {
+          try {
+            quietly(() => a2a.send({ topicId: plan.at!, from: sender, targets: [previousAssignee], requireRecipient: true,
+              content: `规划${planLink(next)}已转派。请交接这条规划的未完成工作，由${nameOf(assigneeOf(ctx.runtime, next) ?? OWNER_ID)}继续跟进。${where ? link('新的交办', where) : ''}` }));
+          } catch (error) {
+            ctx.runtime.onError('plans reassignment notice ' + plan.id, error);
+          }
+        }
+        if (checkWaitQuota) syncWaitingReset(checkWaitQuota.id, checkWaitQuota.on, checkWaitQuota.since);
+        const line = (actions: string[]) => `${nameOf(step.by)} 把规划${planLink(plan)}${actions.join('，')}${closeWhy ? `：${closeWhy}` : ''}。${where ? link('在这里定的', where) : ''}`;
+        if (target.id !== home.id) {
+          tell(home, caller, line([...said, `挪到了主题 ${link(target.title, address.topic(target.id))}`]), where ?? decision);
+          tell(target, caller, line([...said, `从主题 ${link(home.title, address.topic(home.id))} 挪到了这里`]), where ?? decision);
+        } else if (said.length) {
+          tell(home, caller, line(said), where ?? decision);
+        }
+        return view(target, next, undefined, who(caller));
+      },
+      text: (plan: View) => `好：「${plan.title}」（${plan.id}）现在是${LABEL[plan.state]}，记在主题「${plan.topic}」里。${plan.waiting ? `等 ${nameOf(plan.waiting.on)}：${plan.waiting.why}${plan.waiting.until ? `（预计 ${new Date(plan.waiting.until).toLocaleString()}）` : ''}。` : ''}${plan.suspended && plan.resumeAt ? `暂挂至 ${new Date(Date.parse(plan.resumeAt)).toLocaleString()}。` : ''}`,
+    });
+    op({
+      name: 'plans.start',
+      about: '开始做一条记着且未挂起的规划。默认按已存安排交办，没有安排则在归属主题下开子主题。可显式指定已有主题或新主题标题；只传 member 则在已选去向换接收成员。交办消息带任务、出处和收尾要求。',
+      input: object({
+        id: { type: 'string', description: '规划的编号（plan_…）' },
+        topic: { type: 'string', description: '交给哪个已有的主题（主题编号）' },
+        title: { type: 'string', description: '新开子主题时它的标题；不填用规划的标题' },
+        member: { type: 'string', member: true, description: '叫谁来做；可覆盖安排中的成员' },
+      }, ['id']),
+      output: object({ ...planFields, woke: array(stringValue) }, [...requiredPlan, 'at', 'place', 'woke']), sdk: true,
+      http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans' },
+      run(args: { id: string } & StartOptions, caller) {
+        let found = find(args.id);
+        if (hasConsoleTarget(found.plan.acceptance) && syncConsoleVersion()) found = find(args.id);
+        const { topic: home, plan } = found;
+        if (plan.state === 'doing') throw new Error(`已经在做了：在主题「${pathText(plan.at!)}」（${plan.at}）`);
+        if (plan.state !== 'later') throw new Error(`这条已经${LABEL[plan.state]}。要重新做，先用 plans.set 把 state 改回 later`);
+        if (plan.suspended) throw new Error('这条规划已暂挂，请先解除暂挂');
+        const next = { ...plan, trail: [...plan.trail] };
+        const { target, where, woke } = launch(home, next, caller, args);
+        replace(home, plan, next);
+        if (target.id !== home.id) tell(home, caller, `${nameOf(who(caller))} 开始做规划${planLink(plan)}：在主题 ${link(target.title, where ?? address.topic(target.id))}。`, where);
+        return { ...view(home, next, undefined, who(caller)), woke };
+      },
+      text: (plan: View & { woke: string[] }) => `开始了：「${plan.title}」（${plan.id}）在主题「${plan.place!.title}」（${plan.place!.topicId}）里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`,
+    });
+
+    ctx.note('session.init', { title: '规划的基本原则：什么事要记、怎么流转和收口', when: '每段会话开头' });
+    ctx.hook('session.init', () => [
+      '延后要做的事，以及机主在对话里提出、当轮接下的代码、界面、配置或文档改动，接手时用规划工具带原消息出处登记；纯问答、闲聊、临时排查、已知限制、明说不做的和等人回答的问题不记。',
+      '跨主题交办、等待复核或验收、暂缓、放弃与合入验收结项始终沿用原规划编号，具体参数与验收卡用法见各规划工具说明。',
+    ].join('\n'));
+    // Each turn of a member on a plan it follows here lists the acceptance items not passed yet.
+    ctx.hook('turn.init', ({ topicId, member, append }) => {
+      if (append) return undefined;
+      const activePlans = () => [...(placesByBook ?? locateBooks())].flatMap(([id, places]) => {
+        const home = places.has(topicId) ? topics.get(id) : undefined;
+        if (!home || home.archivedAt !== null) return [];
+        return bookOf(home).filter((plan) => plan.state === 'doing' && plan.at === topicId && !plan.suspended && assigneeOf(ctx.runtime, plan) === member.id);
+      });
+      let mine = activePlans();
+      if (mine.some((plan) => hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) mine = activePlans();
+      const lines = mine.flatMap((plan) => {
+        const open = unmet(plan.acceptance, running);
+        return open.length ? [`「${plan.title}」（${plan.id}）还有验收项没通过：`, ...open.map((item) => `- ${acceptanceLine(item, running)}`)] : [];
+      });
+      return lines.length ? lines.join('\n') : undefined;
+    });
+
+    // ── for topic context and memory ───────────────────────────────────────
+    const entriesFor = (topicId: string, viewer?: string, includeClosed = true) => {
+      const topic = topics.get(topicId);
+      if (!topic) return undefined;
+      const entry = ({ topic: home, plan }: { topic: Topic; plan: Plan }) => {
+        const seen = view(home, plan, undefined, viewer);
+        const why = OPEN.includes(plan.state) ? undefined : seen.trail.findLast((step) => step.what === plan.state)?.why;
+        return {
+          id: plan.id, title: plan.title, address: planAddress(plan), sourceMessageId: sourceId(seen.from),
+          sub: [
+            `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.place && seen.place.topicId !== topicId ? `在「${seen.place.title}」做` : '',
+            `出处：${seen.source}`, `${nameOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
+          ].filter(Boolean).join('　· '),
+          fallbackText: seen.messageSource?.url || seen.documentSource?.url ? '' : (seen.documentSource?.label ?? ''),
+        };
+      };
+      const mine = [...(placesByBook ?? locateBooks())].flatMap(([id, places]) => {
+        if (!places.has(topicId)) return [];
+        const home = topics.get(id)!;
+        return bookOf(home).filter((plan) => id === topicId || plan.at === topicId).map((plan) => ({ topic: home, plan }));
+      }).sort((a, b) => order(a.plan, b.plan));
+      const open = mine.filter(({ plan }) => OPEN.includes(plan.state));
+      const closed = mine.filter(({ plan }) => !OPEN.includes(plan.state));
+      return {
+        open: open.map(entry),
+        closed: includeClosed ? closed.map(entry) : [],
+        closedCount: closed.length,
+      };
+    };
+    ctx.note('topic.context', { title: '当前未了结的规划清单，及已了结规划的数量提示', when: '成员查看主题说明或进入主题首轮时（已了结规划明细按需用 plan_list(closed: true) 查）' });
+    ctx.hook('topic.context', ({ topicId, member }) => {
+      const entries = entriesFor(topicId, member?.id, false);
+      if (!entries) return undefined;
+      const format = (title: string, rows: typeof entries.open) =>
+        `${title}：${rows.length ? `\n${rows.map((r) => `- ${r.title}（${r.id}）：${r.sub}`).join('\n')}` : '（还没有）'}`;
+      return [
+        format('规划', entries.open),
+        ...(entries.closedCount ? [`已了结的规划：${entries.closedCount} 条（需要时用 plan_list(topic: "${topicId}", closed: true) 查看）`] : []),
+      ].join('\n');
+    });
+    ctx.hook('memory.sources', () => ({
+      event: 'plans.changed' as const,
+      topics: () => new Set([...locateBooks().values()].flatMap((ids) => [...ids])),
+      docs(topicId: string) {
+        const entries = entriesFor(topicId);
+        if (!entries) return [];
+        const toDoc = (id: string, title: string, rows: typeof entries.open) => ({
+          id, title,
+          text: rows.map((row) => [row.title, row.sub, row.fallbackText].filter(Boolean).join('：')).join('\n'),
+          rowIds: rows.map((row) => row.id),
+          rowAddresses: Object.fromEntries(rows.map((row) => [row.id, row.address])),
+          rowMessages: rows.flatMap((row) => row.sourceMessageId ? [row.sourceMessageId] : []),
+        });
+        return [
+          ...(entries.open.length ? [toDoc('plans', '规划', entries.open)] : []),
+          ...(entries.closed.length ? [toDoc('plans-closed', `了结的规划（${entries.closed.length} 条）`, entries.closed)] : []),
+        ];
+      },
+    }));
+    /**
+     * A plan whose turn has come starts by itself, the way its arrangement says: noted, not held, every prerequisite done
+     * and its time reached (at least one of the two given). It goes to the member its arrangement names, else the default
+     * member of the topic it goes to; it waits for a free slot and enough quota to reach the reset. Everything is
+     * checked again right before the handoff, against what is current then.
+     */
+    const autoStart = () => ({
+      on: ext.config.get('autoStart') !== false,
+      perMember: Number(ext.config.get('autoStartPerMember') ?? 3),
+      quotaPercent: Number(ext.config.get('autoStartQuotaPercent') ?? 90),
+    });
+    const autoRules = { ready: '自动开工：前置规划都已完成', due: '自动开工：到了约定时间' } as const;
+    const autoBackoffMs = 60 * 60_000;
+    const autoFailed = new Map<string, number>();   // a start that failed waits an hour before it is tried again
+    const autoQuotaWait = new Map<string, { until: number; memberId: string }>();   // plans deferred to a quota recheck
+    /** Wake for the earliest retry or quota reset, or soon while a receipt waits to be recorded. */
+    const autoWake = () => {
+      clearTimeout(autoClock);
+      // Only plans still waiting for their turn keep a retry: a plan held, started, closed or gone leaves the queue.
+      const waiting = new Set(everywhere().filter(({ topic, plan }) => topic.archivedAt === null && plan.state === 'later' && !plan.suspended && plan.dispatch).map(({ plan }) => plan.id));
+      for (const id of autoFailed.keys()) if (!waiting.has(id)) autoFailed.delete(id);
+      for (const id of autoQuotaWait.keys()) if (!waiting.has(id)) autoQuotaWait.delete(id);
+      const due = [...autoFailed.values()].map((at) => at + autoBackoffMs).concat([...autoQuotaWait.values()].map((w) => w.until));
+      if (receipts().length) due.push(Date.now() + 60_000);
+      if (due.length) autoClock = setTimeout(() => void startReady(), Math.min(2 ** 31 - 1, Math.max(0, Math.min(...due) - Date.now()) + 1000)).unref();
+    };
+    /** Any change to a member or a credential since a quota read makes that read stale for the handoff. */
+    let credentials = 0;
+    const enabledAgents = new Set(members.list().filter((member) => member.kind === 'agent' && member.enabled).map((member) => member.id));
+    ctx.on('members.changed', ({ id, removed }) => {
+      credentials++;
+      autoQuotaWait.clear();
+      const member = removed ? undefined : members.get(id);
+      const nowEnabled = !!member && member.kind === 'agent' && member.enabled;
+      const reenabled = nowEnabled && !enabledAgents.has(id);
+      if (nowEnabled) enabledAgents.add(id);
+      else enabledAgents.delete(id);
+      if (!hostHome.checkOnly && reenabled) {
+        for (const { topic, plan } of everywhere()) {
+          if (topic.archivedAt !== null || plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
+          void handleWaitingWake(plan.id, 'enabled');
+        }
+        void startReady();
+      }
+    });
+    ctx.on('key.changed', () => {
+      credentials++;
+      autoQuotaWait.clear();
+      if (!hostHome.checkOnly) void startReady();
+    });
+    let autoRunning = false, autoAgain = false, autoStopped = false, autoClock: NodeJS.Timeout | undefined;
+    ctx.effect(() => { autoStopped = true; clearTimeout(autoClock); });
+    const autoMember = (home: Topic, dispatch: Dispatch) => dispatch.member
+      ?? (dispatch.mode === 'existing' ? topics.get(dispatch.topic ?? '')?.defaultMember : topics.get(dispatch.parent ?? home.id)?.defaultMember)
+      ?? undefined;
+    /** The plan's turn, judged on what is current now: undefined when it should not start (yet). */
+    const autoTurn = (id: string) => {
+      const rules = autoStart();
+      if (autoStopped || !rules.on) return undefined;
+      const all = everywhere();
+      const found = all.find(({ plan }) => plan.id === id);
+      if (!found) return undefined;
+      const { topic: home, plan } = found;
+      if (home.archivedAt !== null || plan.state !== 'later' || plan.suspended || !plan.dispatch) return undefined;
+      const failed = autoFailed.get(plan.id);
+      if (failed !== undefined) {
+        if (failed > Date.now() - autoBackoffMs) return undefined;
+        autoFailed.delete(plan.id);   // its hour is up and the scheduler has looked at it
+      }
+      if (receiptOf(plan)) return undefined;
+      const refs = planRefs(plan.dependencies ?? '');
+      const done = new Set(all.filter((item) => item.plan.state === 'done').map((item) => item.plan.id));
+      if (refs.some((ref) => !done.has(ref))) return undefined;
+      const at = parseIsoTime(plan.when);
+      if (at !== undefined && at > Date.now()) return undefined;
+      if (!refs.length && at === undefined) return undefined;
+      const memberId = autoMember(home, plan.dispatch);
+      const member = memberId ? members.get(memberId) : undefined;
+      if (!member || member.kind !== 'agent' || !member.enabled) return undefined;
+      if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').memberIssue(member.id, OWNER_ID)) return undefined;
+      // Work already handed to the member counts, recorded or still in a receipt.
+      const working = all.filter((item) => item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
+        + receipts().filter((item) => item.step?.assignee === member.id && all.some(({ plan: p }) => p.id === item.plan && p.state !== 'doing')).length;
+      if (working >= rules.perMember) return undefined;
+      return { home, plan, memberId: member.id, rule: refs.length ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent };
+    };
+    /** An automatic start supplies measured burn history. A declared wait uses the provider's reset directly. */
+    async function quotaStatus(memberId: string, percent: number, readBurn?: ReadQuotaBurn): Promise<{ limited: boolean; retryAt?: number; unknown?: true }> {
+      const member = members.get(memberId);
+      if (!member || member.kind !== 'agent') return { limited: false };
+      try {
+        const windows = await Promise.race([
+          entry.invoke('members.adapter_quota', { name: member.adapter, member: member.id }) as Promise<QuotaWindow[]>,
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('quota timeout')), 15_000).unref()),
+        ]);
+        if (!Array.isArray(windows)) return { limited: false };
+        const burn = readBurn && windows.some((w) => w.label && w.resetsAt && w.usedPercent !== undefined && w.usedPercent < 100)
+          ? (await readBurn())?.accounts.find((account) => account.adapter === member.adapter && account.members.includes(member.id))?.windows
+          : undefined;
+        const now = Date.now();
+        let limited = false;
+        let retryAt: number | undefined;
+        for (const window of windows) {
+          const used = window.usedPercent;
+          if (used === undefined) continue;
+          const resetAt = window.resetsAt && Number.isFinite(window.resetsAt) && window.resetsAt > now ? window.resetsAt : undefined;
+          const history = burn?.[window.label];
+          const forecast = used < 100 && resetAt && history ? runsOutBeforeReset(used, resetAt, history, now) : undefined;
+          if (!(forecast ?? (used >= (readBurn ? Math.min(100, percent) : percent)))) continue;
+          limited = true;
+          if (resetAt) {
+            const recheck = forecast === true ? Math.min(resetAt, now + autoBackoffMs) : resetAt;
+            retryAt = Math.max(retryAt ?? 0, recheck);
+          }
+        }
+        return { limited, retryAt };
+      } catch (error) {
+        // An adapter with no quota feature can still receive work. A failed provider probe is inconclusive.
+        if (error instanceof HttpError && error.status === 404 && members.get(memberId)?.enabled) return { limited: false };
+        return { limited: false, unknown: true };
+      }
+    }
+    const pendingWaitQuota = new Set<string>();
+    function syncWaitingReset(planId: string, memberId: string, since: number): void {
+      if (hostHome.checkOnly || memberId === OWNER_ID) return;
+      const member = members.get(memberId);
+      if (!member || member.kind !== 'agent') return;
+      const token = `${planId}:${since}`;
+      if (pendingWaitQuota.has(token)) return;
+      pendingWaitQuota.add(token);
+      void quotaStatus(memberId, autoStart().quotaPercent).then((status) => {
+        if (autoStopped || !status.limited || !status.retryAt) return;
+        const found = everywhere().find(({ plan }) => plan.id === planId);
+        if (!found) return;
+        const { topic: home, plan } = found;
+        if (plan.state !== 'doing' || plan.suspended || !plan.waiting) return;
+        if (plan.waiting.on !== memberId || plan.waiting.since !== since || plan.waiting.until !== undefined) return;
+        replace(home, plan, { ...plan, waiting: { ...plan.waiting, until: status.retryAt } });
+      }).catch((error) => {
+        ctx.runtime.onError('plans waiting quota ' + planId, error);
+      }).finally(() => {
+        pendingWaitQuota.delete(token);
+      });
+    }
+    const deliveryPlace = (plan: Plan, memberId: string) => {
+      if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
+      const health = ctx.runtime.has('memberHealth') ? ctx.runtime.get('memberHealth') : undefined;
+      if (!health?.memberIssue(memberId, OWNER_ID)) return reminderPlace(ctx.runtime, plan, memberId);
+    };
+    const blockedWaits = blockedPlanWaits(ctx, everywhere);
+    function returnUndelivered(planId: string, { fact, step }: BlockedWait) {
+      const receipt = a2a.returnBlockedHandoff(fact.id, step.by);
+      if (!receipt) return;
+      const current = everywhere().find(({ plan }) => plan.id === planId);
+      if (!current || current.plan.suspended || current.plan.waiting?.since !== step.at || current.plan.waiting.on !== step.waitingOn) return;
+      const assignee = assigneeOf(ctx.runtime, current.plan);
+      const returned = assignee && messages.forMember(assignee).get(receipt.messageId);
+      if (!assignee || !returned || returned.topicId !== receipt.topicId || !returned.to.includes(assignee)) return;
+      const { waiting, reminder, ...next } = current.plan;
+      replace(current.topic, current.plan, { ...next, trail: [...next.trail, {
+        what: 'continued', by: sender.id, at: Date.now(), where: address.message(returned.topicId, returned.id),
+        why: '原交办尚未确认送达，已交还原跟进成员处理',
+      }] });
+    }
+    function sendReminder(home: Topic, plan: Plan, input: Reminder) {
+      const step: Step = { what: 'reminded', at: Date.now(), by: sender.id };
+      const blocked = blockedWaits.forWait(plan);
+      if (blocked) {
+        const { fact, step: declared } = blocked, recipient = declared.waitingOn!;
+        let where = !fact.remaining.includes(recipient) ? receivedHandoff(ctx, fact, recipient) : undefined;
+        if (!where) {
+          if (fact.state !== 'pending' || !fact.remaining.includes(recipient) || blockedWaits.forEvent(fact)?.plan.id !== plan.id) return;
+          if (!fact.canResume || fact.contacts?.[recipient]) {
+            returnUndelivered(plan.id, blocked);
+            return;
+          }
+          const request = { from: sender, viewerId: declared.by, memberId: recipient, content: input.content, visibility: input.visibility };
+          const receipt = quietly(() => a2a.claimBlockedHandoff(fact.id, request));
+          where = receipt && receivedHandoff(ctx, fact, recipient, receipt);
+          if (!where) {
+            returnUndelivered(plan.id, blocked);
+            return;
+          }
+        }
+        if (plan.reminder === where) return;
+        step.where = where;
+        const delivered = messages.forMember(recipient).get(where.split('/')[1]!)!;
+        step.by = delivered.from.id;
+        step.at = delivered.createdAt;
+      } else {
+        try {
+          const { message } = quietly(() => a2a.send({ ...input, from: sender, requireRecipient: true }));
+          step.where = address.message(message.topicId, message.id);
+        } catch (error) {
+          step.why = errorText(error);
+          ctx.runtime.onError('plans reminder ' + plan.id, error);
+        }
+      }
+      const recorded = step.where && plan.trail.some((s) => s.what === 'reminded' && s.where === step.where);
+      const trail = recorded ? plan.trail : [...plan.trail, step];
+      if (!recorded && step.at < plan.trail.at(-1)!.at) trail.sort((a, b) => a.at - b.at);
+      replace(home, plan, { ...plan, trail, reminder: step.where ?? null });
+    }
+    const handlingWait = new Set<string>();
+    async function handleWaitingWake(planId: string, mode: 'due' | 'enabled' | 'blocked'): Promise<void> {
+      if (autoStopped || handlingWait.has(planId)) return;
+      handlingWait.add(planId);
+      try {
+        const initial = everywhere().find(({ plan }) => plan.id === planId);
+        if (!initial) return;
+        const { plan: snap } = initial;
+        if (snap.state !== 'doing' || snap.suspended || !snap.waiting || !snap.at) return;
+        const { on, since, until } = snap.waiting;
+        if (on === OWNER_ID || mode === 'blocked' && until !== undefined && until > Date.now()) return;
+        if (deliveryPlace(snap, on)) {
+          const status = await quotaStatus(on, autoStart().quotaPercent);
+          if (autoStopped) return;
+          const fresh = everywhere().find(({ plan }) => plan.id === planId);
+          if (!fresh) return;
+          const { topic: home, plan } = fresh;
+          if (plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+          const evidence = blockedWaits.forWait(plan);
+          if (mode === 'blocked' && !evidence) return;
+          if (evidence && status.unknown) {
+            returnUndelivered(plan.id, evidence);
+            return;
+          }
+          const lastReminder = plan.reminder !== undefined ? plan.trail.findLast(({ what }) => what === 'reminded') : undefined;
+          if (mode === 'due' && until !== undefined && lastReminder && lastReminder.at >= until) return;
+          if (mode === 'enabled' && plan.reminder !== undefined) return;
+          if (status.limited) {
+            if (status.retryAt && status.retryAt > Date.now() + 5_000) {
+              replace(home, plan, { ...plan, waiting: { ...plan.waiting, until: status.retryAt } });
+              return;
+            }
+            if (mode === 'enabled') return;
+          } else {
+            const place = deliveryPlace(plan, on);
+            if (place) {
+              if (evidence && planProgress(ctx.runtime, [plan], attentionMs, Date.now(), on)(plan).answered) {
+                blockedWaits.resolve(evidence);
+                return;
+              }
+              const recipient = members.get(on)!;
+              sendReminder(home, plan, planNudge(ctx.runtime, plan, recipient, plan.waiting.why, place));
+              return;
+            }
+          }
+        }
+        if (mode === 'enabled') return;
+        const fresh = everywhere().find(({ plan }) => plan.id === planId);
+        if (!fresh) return;
+        const { topic: home, plan } = fresh;
+        if (plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+        const blocked = blockedWaits.forWait(plan);
+        if (blocked) {
+          returnUndelivered(plan.id, blocked);
+          return;
+        }
+        if (mode === 'blocked') return;
+        const lastReminder = plan.reminder !== undefined ? plan.trail.findLast(({ what }) => what === 'reminded') : undefined;
+        if (until !== undefined && lastReminder && lastReminder.at >= until) return;
+        const assignee = assigneeOf(ctx.runtime, plan);
+        const place = assignee && assignee !== on ? deliveryPlace(plan, assignee) : undefined;
+        if (assignee && place) {
+          const assigneeMember = members.get(assignee)!;
+          const waitWhy = plan.waiting.why;
+          const reason = `等 ${nameOf(on)} 已到期，对方当前仍不可用，交还 ${assigneeMember.name} 接续`;
+          try {
+            const { message } = quietly(() => a2a.send({
+              ...place, from: sender, targets: [assignee], requireRecipient: true,
+              content: i18n.render(ltext('plansAttention.waitReturn', {
+                handle: assigneeMember.handle, name: nameOf(on), plan: '#' + planAddress(plan), why: waitWhy,
+              })),
+            }));
+            const next: Plan = {
+              ...plan,
+              trail: [...plan.trail, { what: 'continued', at: Date.now(), by: sender.id, where: address.message(message.topicId, message.id), why: reason }],
+            };
+            delete next.waiting;
+            delete next.reminder;
+            replace(home, plan, next);
+            return;
+          } catch (error) {
+            ctx.runtime.onError('plans waiting return ' + plan.id, error);
+          }
+        }
+        const step: Step = { what: 'reminded', at: Date.now(), by: sender.id, why: `等 ${nameOf(on)} 已到期，但对方与原跟进人均不可投递` };
+        replace(home, plan, { ...plan, trail: [...plan.trail, step], reminder: null });
+      } finally {
+        handlingWait.delete(planId);
+      }
+    }
+    const resumeHeld = (planId: string) => {
+      const fresh = everywhere().find(({ plan }) => plan.id === planId);
+      if (!fresh) return;
+      const { topic: home, plan } = fresh;
+      if (!plan.suspended || !plan.resumeAt) return;
+      const at = parseIsoTime(plan.resumeAt);
+      if (at === undefined || at > Date.now()) return;
+      const next: Plan = { ...plan, trail: [...plan.trail] };
+      delete next.suspended;
+      delete next.resumeAt;
+      if (next.state === 'later' && parseIsoTime(next.when) === undefined) next.when = plan.resumeAt;
+      const step: Step = { what: 'resumed', at: Date.now(), by: sender.id, why: '到达预定恢复时间，自动解除暂挂' };
+      if (next.state === 'doing' && !next.waiting && next.at) {
+        const work = topics.get(next.at);
+        const assignee = assigneeOf(ctx.runtime, next);
+        const place = assignee ? deliveryPlace(next, assignee) : undefined;
+        if (work && assignee && place) {
+          try {
+            const recipient = members.get(assignee)!;
+            const { message } = quietly(() => a2a.send({
+              ...place, from: sender, targets: [assignee], requireRecipient: true,
+              content: i18n.render(ltext('plansAttention.resumeDue', { handle: recipient.handle, plan: '#' + planAddress(next) })),
+            }));
+            step.where = address.message(message.topicId, message.id);
+          } catch (error) {
+            ctx.runtime.onError('plans auto resume ' + next.id, error);
+          }
+        }
+      }
+      next.trail.push(step);
+      replace(home, plan, next);
+    };
+    /** One pass over the noted plans with an arrangement. A change that comes during a pass is read in one more pass after it. */
+    async function startReady() {
+      if (autoRunning) { autoAgain = true; return; }
+      autoRunning = true;
+      try {
+        do {
+          autoAgain = false;
+          let burn: { atCredentials: number; result: Promise<QuotaBurnReport | undefined> } | undefined;
+          const readBurn: ReadQuotaBurn = () => {
+            if (burn?.atCredentials !== credentials) {
+              const result = (entry.invoke('keys.quota_burn', { includeUsage: false }) as Promise<QuotaBurnReport>).catch(() => undefined);
+              burn = { atCredentials: credentials, result };
+            }
+            return burn.result;
+          };
+          const ids = everywhere().filter(({ plan }) => plan.state === 'later' && plan.dispatch && !plan.suspended)
+            .sort((a, b) => a.plan.trail[0]!.at - b.plan.trail[0]!.at).map(({ plan }) => plan.id);
+          // Handoffs that went out but were not recorded: record them first, whoever started them.
+          for (const receipt of receipts()) {
+            const current = everywhere().find(({ plan }) => plan.id === receipt.plan);
+            if (!current) { dropReceipt(receipt.plan); continue; }
+            try {
+              const sent = pendingStart(current.plan);
+              if (!sent || !topics.get(sent.at)) continue;
+              const next = { ...current.plan, trail: [...current.plan.trail] };
+              recordStart(next, sent);
+              replace(current.topic, current.plan, next);
+            } catch (error) {
+              ctx.runtime.onError('plans auto start record ' + receipt.plan, error);
+            }
+          }
+          for (const id of ids) {
+            const turn = autoTurn(id);
+            if (!turn) continue;
+            const quotaWait = autoQuotaWait.get(id);
+            if (quotaWait && quotaWait.memberId === turn.memberId && quotaWait.until > Date.now()) continue;
+            const read = credentials;
+            // A credential that does not resolve now (a client account signed out) keeps this plan queued; others go on.
+            const key = members.get(turn.memberId)?.key;
+            if (key) {
+              try {
+                await ctx.runtime.serial('key.resolve', { id: key });
+              } catch {
+                continue;
+              }
+            }
+            const quota = await quotaStatus(turn.memberId, turn.quotaPercent, readBurn);
+            // A changed credential invalidates a queue decision as well as permission to hand off.
+            if (credentials !== read) { autoAgain = true; continue; }
+            if (quota.limited) {
+              autoQuotaWait.set(id, { until: quota.retryAt ?? Date.now() + autoBackoffMs, memberId: turn.memberId });
+              autoWake();
+              continue;
+            }
+            autoQuotaWait.delete(id);
+            // Nothing is awaited from here to the handoff: judge on what is current now, and hand off that version.
+            const now = autoTurn(id);
+            if (!now || now.memberId !== turn.memberId) continue;
+            let next: Plan;
+            let handed: ReturnType<typeof launch>;
+            try {
+              next = { ...now.plan, trail: [...now.plan.trail] };
+              handed = launch(now.home, next, {}, { member: now.memberId }, sender, { by: sender.id, why: autoRules[now.rule] });
+            } catch (error) {
+              autoFailed.set(id, Date.now());
+              autoWake();
+              ctx.runtime.onError('plans auto start ' + id, error);
+              continue;
+            }
+            try {
+              replace(now.home, now.plan, next);
+            } catch (error) {
+              // Sent, not recorded: the receipt stays, and the next pass (or any start) records it.
+              autoWake();
+              ctx.runtime.onError('plans auto start record ' + id, error);
+              continue;
+            }
+            const { target, where } = handed;
+            if (target.id !== now.home.id) {
+              quietly(() => messages.publish({ topicId: now.home.id, from: sender, threadable: false,
+                content: `${autoRules[now.rule]}，规划${planLink(now.plan)}交给主题 ${link(target.title, where ?? address.topic(target.id))}。` }));
+            }
+          }
+        } while (autoAgain && !autoStopped);
+      } finally {
+        autoRunning = false;
+        if (!autoStopped) autoWake();
+      }
+    }
+    // A deployment item passed on another version than its target runs now does not hold for a plan still open: it goes
+    // back to pending. Checked once the running versions are read, and again whenever a plugin changes.
+    function resetStale() {
+      const books: [Topic, Plan[]][] = [];
+      for (const topic of topics.list()) {
+        let changed = false;
+        const items = bookOf(topic).map((plan) => {
+          if (plan.state === 'done' || plan.state === 'dropped') return plan;
+          const stale = staleChecks(plan.acceptance, running);
+          if (!stale.length) return plan;
+          changed = true;
+          const ids = new Set(stale.map((item) => item.id));
+          return {
+            ...plan,
+            acceptance: plan.acceptance!.map((item) => ids.has(item.id) ? { ...item, state: 'pending' as const } : item),
+            trail: [...plan.trail, ...stale.map((item) => ({ at: Date.now(), by: sender.id, what: 'checked' as const,
+              why: `${targetText(item.target!)} 现在运行的版本是 ${(item.target!.plugin ? running.plugins[item.target!.plugin] : running.commit) ?? '未知'}，与验收时（${item.checked?.plugin ?? item.checked?.commit ?? '未知'}）不同，退回待验：${acceptanceLine({ ...item, state: 'pending' })}` }))],
+          };
+        });
+        if (changed) books.push([topic, items]);
+      }
+      if (books.length) {
+        try { save(books); } catch (error) { ctx.runtime.onError('plans acceptance reset', error); }
+      }
+    }
+    if (!hostHome.checkOnly) {
+      const refresh = (event?: { name?: string; kind?: string }) => {
+        const consoleReloaded = event?.name === CONSOLE_PLUGIN && event.kind !== 'configured';
+        reading = reading.then(() => readRunning(consoleReloaded)).then(() => {
+          if (cardsStopped) return;
+          resetStale();
+          versionsRead = true;
+          queueAcceptanceCards((placesByBook ?? locateBooks()).keys());
+        });
+        return reading;
+      };
+      if (ctx.runtime.ready) refresh();
+      else ctx.hook('host.ready', () => refresh());
+      ctx.on('plugin.changed', (event) => refresh(event));
+    }
+    if (!hostHome.checkOnly && receipts().length) setTimeout(() => void startReady(), 0).unref();
+    // Holds belong to the durable transport record. Only the active observations are kept here for changes to a plan.
+    const heldHandoffs = new Map<string, { id: string; sourceTopicId: string; viewer: string }>();
+    const observeBlocked = (event: { id: string; sourceTopicId: string }) => {
+      const match = blockedWaits.forEvent(event);
+      if (!match) return false;
+      const { plan, step, fact } = match, on = step.waitingOn!;
+      if (fact.state !== 'pending' || !fact.remaining.includes(on)) return false;
+      const active = plan.state === 'doing' && plan.waiting?.since === step.at && plan.waiting.on === on;
+      if (!active) {
+        // An old approval, assignment or completed job cannot be revived by replaying its event.
+        blockedWaits.resolve(match);
+        return false;
+      }
+      heldHandoffs.set(fact.id, { id: fact.id, sourceTopicId: fact.sourceTopicId, viewer: step.by });
+      if (plan.suspended || on === OWNER_ID || plan.waiting!.until !== undefined && plan.waiting!.until > Date.now()) {
+        return true;
+      }
+      if (!fact.canResume || fact.contacts?.[on] || !deliveryPlace(plan, on)) {
+        returnUndelivered(plan.id, match);
+        return false;
+      }
+      const prior = plan.reminder && receivedHandoff(ctx, fact, on, {
+        topicId: requestTopic(plan.reminder)!, messageId: plan.reminder.split('/')[1]!,
+      });
+      if (prior) {
+        const original = messages.forMember(on).get(prior.split('/')[1]!);
+        if (original?.from.id === sender.id && original.content.includes('#' + step.where)) {
+          blockedWaits.resolve(match);
+          return false;
+        }
+      }
+      if (planProgress(ctx.runtime, [plan], attentionMs, Date.now(), on)(plan).answered) {
+        blockedWaits.resolve(match);
+        return false;
+      }
+      void handleWaitingWake(plan.id, 'blocked').catch((error) => {
+        ctx.runtime.onError('plans blocked handoff ' + plan.id, error);
+        returnUndelivered(plan.id, match);
+      });
+      return true;
+    };
+    if (!hostHome.checkOnly) {
+      ctx.on('a2a.handoffBlocked', (event) => {
+        if (observeBlocked(event)) event.hold();
+        else heldHandoffs.delete(event.id);
+      });
+      ctx.on('plans.changed', () => {
+        for (const held of heldHandoffs.values()) {
+          if (observeBlocked(held)) continue;
+          heldHandoffs.delete(held.id);
+          const pending = a2a.blockedHandoffs(held.sourceTopicId, held.viewer).some((h) => h.id === held.id && h.state === 'pending');
+          if (pending) a2a.returnBlockedHandoff(held.id, held.viewer);
+        }
+      });
+    }
+    if (!hostHome.checkOnly) watchPlanProgress(ctx, sender, everywhere, planLink, attentionMs, {
+      ready() { void startReady(); },
+      resume(_home, plan) { resumeHeld(plan.id); },
+      waitDue(_home, plan) { void handleWaitingWake(plan.id, 'due'); },
+      hasSeparateNotice(plan) {
+        if (acceptancePart(messages.get(acceptancePlace(plan)?.split('/')[1] ?? ''))?.state === 'pending') return true;
+        const state = blockedWaits.forWait(plan)?.fact.state;
+        return state === 'escalated' || state === 'returned';
+      },
+      remind(home, plan, input) {
+        if (blockedWaits.forWait(plan)) void handleWaitingWake(plan.id, 'blocked');
+        else sendReminder(home, plan, input);
+      },
+      answered(home, plan, reply) {
+        const blocked = blockedWaits.forWait(plan);
+        if (blocked) blockedWaits.resolve(blocked);
+        const next = { ...plan, trail: [...plan.trail, {
+          what: 'continued' as const, at: reply.createdAt, by: reply.from.id, where: address.message(reply.topicId, reply.id),
+        }] };
+        delete next.waiting;
+        delete next.reminder;
+        replace(home, plan, next);
+      },
+    });
+  },
+});
+
+export default plansPlugin;

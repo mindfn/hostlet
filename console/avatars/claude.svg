@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" color="#C96A4B" role="img" aria-labelledby="title desc">
+  <title id="title">Clay（小陶）</title>
+  <desc id="desc">陶橙色书页微微倾斜，抬眼从浅色折角下望出来。</desc>
+  <defs>
+    <filter id="light" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="1.08 0 0 0 0.045  0 1.08 0 0 0.045  0 0 1.08 0 0.045  0 0 0 1 0"/>
+    </filter>
+    <filter id="outline" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="0.55 0 0 0 0  0 0.55 0 0 0  0 0 0.55 0 0  0 0 0 1 0"/>
+    </filter>
+    <path id="page" d="M12.9 16.3 36.4 9.6 48.6 18 53.5 46.9 23 54.7 16.2 48.5Z"/>
+    <clipPath id="page-clip"><use href="#page"/></clipPath>
+    <path id="eyes" d="M0 1.4 6.5-.2C6.9 4.1 5.9 7.4 3.5 7.5 1.4 7.5.3 4.9 0 1.4ZM10.1-.2l9.7-2.2c.4 5.7-1.8 10-5.1 10.1-2.9.2-4.4-3.4-4.6-7.9Z"/>
+  </defs>
+  <circle cx="32" cy="32" r="32" fill="#FFFFFF"/>
+  <circle cx="32" cy="32" r="32" fill="currentColor" filter="url(#light)" opacity="0.23"/>
+  <circle cx="32" cy="32" r="31.5" fill="none" stroke="currentColor" stroke-opacity=".22"/>
+  <g fill="currentColor" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" filter="url(#outline)">
+    <use href="#page"/>
+  </g>
+  <g fill="currentColor" filter="url(#light)">
+    <use href="#page"/>
+  </g>
+  <path d="M12 15.2 18.8 19.5 24.4 47.8 53.8 40.5 56 49 22.4 58 14 48Z" clip-path="url(#page-clip)" fill="currentColor" filter="url(#outline)" opacity="0.49"/>
+  <path d="M36.4 9.6 48.6 18 38.2 21.7Z" fill="#FFFFFF" opacity="0.82"/>
+  <path d="M35.8 10.8 39.3 20.3 48.1 18.1 37.3 23.5Z" fill="currentColor" filter="url(#outline)" opacity="0.91"/>
+  <path d="M16.8 18.1 33.3 13.2 21 18.3 18.1 20.9Z" fill="#FFFFFF" opacity="0.82"/>
+  <path d="m25 49.5 19-4.3-18.5 5.8Z" fill="#FFFFFF" opacity="0.85"/>
+  <path d="m34.7 39.4 9.6-3.1-2.9 2.1-6.4 1.6Zm2.1 2 6.4-2.1-1.7 1.5Z" fill="currentColor" filter="url(#outline)" opacity="0.71"/>
+  <g transform="translate(22.3 29.4) rotate(-8)">
+    <use href="#eyes" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" filter="url(#outline)"/>
+    <use href="#eyes" fill="#FFFFFF"/>
+  </g>
+</svg>

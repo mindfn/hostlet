@@ -1,0 +1,58 @@
+/* 边界：一个含义一个组件、不为接口定制、不按位置推导样式 */
+/* 消息流：按单元逐步画出、刻度与刻度的键盘 */
+'use strict';
+/* 消息导航的键盘（组件库）：焦点在一格刻度上时，上下、Home / End、翻页在刻度之间移动焦点（同一个 keyStep） */
+KEY_FNS.push(function (e) {
+  const t = e.target; if (!t || !t.classList || !t.classList.contains('stream-tick')) return false;
+  const ticks = Array.from(document.querySelectorAll('button.stream-tick')), k = keyStep(e, ticks.indexOf(t), ticks.length, { page: true });
+  if (k == null) return false; e.preventDefault(); ticks[k].focus(); return true;
+});
+/* 消息导航的当前位置（组件库）：消息在消息流的视口里时，导航里对应的那一格带 data-vis（高亮）。由视口观察驱动，不在滚动事件里逐帧量；
+   观察器跟着消息流走：消息流、消息、刻度进了文档时由引擎的进树通知（treeMatch）接上。只改刻度上的一个属性，不重画 */
+const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set() };
+function tickVisMark(mid) {
+  const on = Array.from(TICK_IO.inter).some(function (m) { return m.isConnected && m.dataset.mid === mid; });
+  if (on) TICK_VIS.add(mid); else TICK_VIS.delete(mid);
+  document.querySelectorAll('.stream-tick[data-mid="' + CSS.escape(mid) + '"]').forEach(function (t) { t.toggleAttribute('data-vis', on); });
+}
+function tickVisRoot(s) {
+  if (!s || TICK_IO.root === s) return;
+  if (TICK_IO.io) TICK_IO.io.disconnect();
+  TICK_IO.root = s; TICK_IO.inter.clear(); TICK_VIS.clear();
+  TICK_IO.io = new IntersectionObserver(function (es) {
+    const mids = {};
+    es.forEach(function (e) { if (e.isIntersecting && e.target.isConnected) TICK_IO.inter.add(e.target); else TICK_IO.inter.delete(e.target); mids[e.target.dataset.mid] = 1; });
+    Object.keys(mids).forEach(tickVisMark);
+  }, { root: s });
+  s.querySelectorAll('[data-stream] > .stream-message[data-mid]').forEach(function (m) { TICK_IO.io.observe(m); });
+}
+/* 重画之后按记下的可见消息重新标刻度：可见性只改这一个属性、不写进 HTML——写进去的话，切一个工作台标签让消息流变窄一格，
+   视口里的消息就换了，下一次画出来的刻度 HTML 和上一次不同，整块主区跟着重画，滚一下就冒滚动条 */
+PAINT_SYNC.push(function () { document.querySelectorAll('.stream-tick[data-mid]').forEach(function (t) { t.toggleAttribute('data-vis', TICK_VIS.has(t.dataset.mid)); }); });
+treeMatch('#stream', tickVisRoot);
+treeMatch('#stream [data-stream] > .stream-message[data-mid]', function (m) { const s = m.closest('#stream'); if (s !== TICK_IO.root) tickVisRoot(s); else TICK_IO.io.observe(m); });
+/* 视图引擎经组件库画的入口（PV_DRAW，见 engine/pdl-view.js） */
+/* 同一条回复在流式输出和落定时沿用消息编号，保持 DOM 位置。 */
+function streamUnitKey(it) { return it && it.mid != null ? String(it.mid) : null; }
+function streamNodeKey(n) { return n.nodeType === 1 ? n.dataset.run || n.dataset.mid || null : null; }
+OWN.stream = pdlUnitsOwn(streamNodeKey, {
+  start: function (live, next, old) {
+    return { hadTyping: old.has('typing') || Array.prototype.some.call(live.children, function (c) { return c.dataset.mid === 'typing'; }),
+      had: Array.prototype.some.call(next.children, function (n) { const k = streamNodeKey(n); return k && n.dataset.mid !== 'typing' && old.has(k); }) };
+  },
+  kept: function (o) { o.classList.remove('arrive'); },
+  added: function (n, o, c) { if (!o && c.had && !pdlUnitsFilling() && (n.dataset.mid === 'typing' || !c.hadTyping)) n.classList.add('arrive'); }
+});
+/* 消息导航：一格一个单元，按消息 id */
+OWN.ticks = pdlUnitsOwn(function (n) { return n.nodeType === 1 ? n.dataset.mid || null : null; });
+Object.assign(PV.units, { stream: 1, ticks: 1 });
+
+PDL_COMPONENTS.hlEarlier = function (p) {
+  if (!p) return '';
+  const loadLabel = p.label;
+  return '<div class="hl-earlier"' + (p.loading || p.manual ? '' : ' data-auto="1"') + '>' +
+    (p.loading
+      ? '<span class="hl-earlier-loading" role="status">' + loadingGlyph('wait') + '<span>' + h(p.loadingLabel) + '</span></span>'
+      : '<button type="button" class="hl-earlier-btn"' + actAttrs(p.act) + ' aria-label="' + h(loadLabel) + '" data-tip="' + h(loadLabel) + '">' + loadingGlyph('wait') + '</button>') +
+    '</div>';
+};

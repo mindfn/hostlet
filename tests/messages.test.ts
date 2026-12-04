@@ -1,0 +1,1498 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { address } from '../src/core/address.ts';
+import type { LiveTurn, TurnRecord } from '../src/core/a2a.ts';
+import { messageGist, withFiles, withoutLeadingAttachments } from '../src/core/messages.ts';
+import type { MessageLocation, Messages } from '../src/core/messages.ts';
+import type { Member, Message, Part } from '../src/core/types.ts';
+import type { MemoryHit } from 'hostlet/sdk';
+import type { Events } from '../src/runtime/runtime.ts';
+import { topicPathResource } from '../src/core/resource.ts';
+import { consumeCards, mention, pauseTurnInput, testHost, until } from './helpers.ts';
+
+type Host = Awaited<ReturnType<typeof testHost>>;
+type WithRefs<T> = T & { replyToDeleted?: true; threadDeleted?: true };
+const owner = { kind: 'member', id: 'owner' } as const;
+
+async function json<T>(t: Host, path: string, options?: RequestInit): Promise<T> {
+  const response = await fetch(`${t.host.url}${path}`, options);
+  assert.equal(response.status, 200);
+  return await response.json() as T;
+}
+
+function remove(t: Host, id: string) {
+  return json<ReturnType<Messages['remove']>>(t, `/api/messages/${id}`, { method: 'DELETE' });
+}
+
+test('thread pages paginate with clamped limits and floor progress survives deletion but not failure', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'thread pages' });
+  const head = t.messages.publish({ topicId: topic.id, from: owner, content: 'head' });
+  const one = t.messages.publish({ topicId: topic.id, from: owner, content: 'one', replyTo: head.id, thread: head.id });
+  const two = t.messages.publish({ topicId: topic.id, from: owner, content: 'two', replyTo: one.id, thread: head.id });
+  const three = t.messages.publish({ topicId: topic.id, from: owner, content: 'three', replyTo: two.id, thread: head.id });
+  const ids = (page: Message[]) => page.map((m) => m.id);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id })), [head.id, one.id, two.id, three.id]);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, limit: 2 })), [two.id, three.id]);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, after: one.seq!, limit: 2 })), [two.id, three.id]);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, before: three.seq!, limit: 1 })), [two.id]);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, from: one.seq!, limit: 2 })), [one.id, two.id]);
+  assert.deepEqual(t.messages.page(topic.id, { thread: head.id, limit: 0 }), []);
+  assert.deepEqual(t.messages.page(topic.id, { thread: head.id, limit: -2 }), []);
+
+  let tail = three;
+  for (let i = 4; i <= 55; i++) {
+    tail = t.messages.publish({ topicId: topic.id, from: owner, content: `reply ${i}`, replyTo: tail.id, thread: head.id });
+  }
+  const unpaginated = t.messages.page(topic.id, { thread: head.id });
+  assert.equal(unpaginated.length, 56, 'an unpaginated floor page returns the head and all 55 replies');
+  assert.equal(unpaginated[0]!.id, head.id);
+  assert.equal(unpaginated.at(-1)!.id, tail.id);
+  assert.equal(unpaginated.at(-1)!.content, 'reply 55');
+
+  await t.close();
+});
+
+test('a batch move validates every selected message before revising the channel', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: '批量移动' });
+  const publish = (content: string, thread?: string) => t.messages.publish({ topicId: topic.id, from: owner, content, thread });
+  const source = publish('Source'), destination = publish('Destination');
+  const first = publish('First reply', source.id), second = publish('Second reply', source.id);
+  const path = `/api/messages/${first.id}/move`;
+  const move = (ids: string[]) => fetch(t.host.url + path, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ thread: destination.id, ids }),
+  });
+  const channel = join(topic.dir, 'channel.jsonl');
+  const before = readFileSync(channel, 'utf8');
+  assert.equal((await move([second.id, source.id])).status, 400);
+  assert.equal(readFileSync(channel, 'utf8'), before);
+  assert.equal(t.messages.get(first.id)?.thread, source.id);
+  const response = await move([second.id]);
+  assert.equal(response.status, 200);
+  const moved = await response.json() as Message[];
+  assert.deepEqual(moved.map((m) => [m.id, m.seq, m.thread]), [first, second].map((m) => [m.id, m.seq, destination.id]));
+  assert.deepEqual(t.messages.page(topic.id, { thread: destination.id }).map((m) => m.id), [destination.id, first.id, second.id]);
+  await t.close();
+});
+
+test('a forward uses the destination default or names in the new note and keeps one receipt for the originals', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  t.config.set('settings', 'a2a.defaultMember', ann.id);
+  const source = t.topics.create({ title: '来源' });
+  const target = t.topics.create({ title: '去向', defaultMember: bob.id });
+  const first = t.messages.publish({ topicId: source.id, from: owner, content: '@ann original first' });
+  const second = t.messages.publish({ topicId: source.id, from: owner, content: 'original second', thread: first.id });
+  const hidden = t.messages.publish({ topicId: source.id, from: owner, content: 'hidden', visibility: [ann.id] });
+  t.a2a.hold(true);
+  const path = `/api/topics/${target.id}/relay`;
+  const forward = (content: string, messageIds = [second.id, first.id]) => ({ method: 'POST',
+    headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fromTopic: source.id, messageIds, content }),
+  });
+  assert.equal((await fetch(t.host.url + path, forward('', [first.id, hidden.id]))).status, 404);
+  assert.equal((await fetch(t.host.url + path, forward('', []))).status, 400);
+  assert.equal(t.messages.page(target.id).length, 0);
+  const automatic = await json<{ targets: string[]; message: Message }>(t, path, forward(''));
+  const firstLink = `#${address.message(source.id, first.id)}`, secondLink = `#${address.message(source.id, second.id)}`;
+  assert.ok(automatic.message.content.indexOf(firstLink) < automatic.message.content.indexOf(secondLink));
+  assert.ok(automatic.message.content.includes('@ann original first'));
+  assert.deepEqual(automatic.targets, [bob.id]);
+  const receipt = t.messages.page(source.id).find((m) => m.parts.some((part) => part.type === 'reference' && part.dir === 'out'))!;
+  assert.equal(receipt.thread, first.id);
+  assert.deepEqual(automatic.message.parts.find((part) => part.type === 'reference'),
+    { type: 'reference', dir: 'in', address: address.message(source.id, receipt.id), title: source.title });
+
+  const called = await json<typeof automatic>(t, path, forward('@ann 请看转发'));
+  assert.deepEqual(called.targets, [ann.id]);
+  assert.deepEqual(t.a2a.unread(target.id).map(({ messageId, memberId }) => [messageId, memberId]).sort(),
+    [[automatic.message.id, bob.id], [called.message.id, ann.id]].sort());
+  assert.equal(t.messages.page(target.id).length, 2);
+  const onMain = t.messages.publish({ topicId: source.id, from: owner, content: 'another floor' });
+  await json(t, path, forward('', [onMain.id, second.id]));
+  assert.equal(t.messages.page(source.id).at(-1)?.thread, null);
+  await t.close();
+});
+
+test('cross-topic hand-offs and forwards select an eligible default or sender and reject an empty delivery', async () => {
+  const t = await testHost();
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const cat = t.members.save({ name: 'Cat', handle: 'cat', adapter: 'echo' });
+  t.config.set('settings', 'a2a.defaultMember', bob.id);
+  const source = t.topics.create({ title: 'Source' });
+  const target = t.topics.create({});
+  const original = t.messages.publish({ topicId: source.id, from: owner, content: '@cat in the original' });
+  const tool = await memberTool(t, source.id, ann);
+  const relay = (content: string, messageIds?: string[]) => tool('post_to_topic', { topicId: target.id, content, messageIds });
+  const last = () => t.messages.page(target.id).at(-1)!;
+
+  for (const ids of [undefined, [original.id]]) {
+    assert.equal((await relay('请评估', ids)).isError, false);
+    assert.deepEqual(last().to, [bob.id]);
+  }
+  t.topics.update(target.id, { members: [ann.id, cat.id] });
+  assert.equal((await relay('', [original.id])).isError, false);
+  assert.deepEqual(last().to, [ann.id]);
+  for (const ids of [undefined, [original.id]]) {
+    assert.equal((await relay('@bob 请评估', ids)).isError, true, 'a named but excluded member is not an invitation to reroute');
+  }
+
+  t.topics.update(target.id, { defaultMember: cat.id });
+  const restricted = { topicId: target.id, fromTopic: source.id, from: { kind: 'member', id: ann.id } as const, content: 'private' };
+  const privateTurn = t.a2a.send({ ...restricted, visibility: [ann.id] });
+  assert.deepEqual(privateTurn.targets, [ann.id], 'check visibility before choosing a default');
+  assert.throws(() => t.a2a.send({ ...restricted, visibility: 'shadow' }), /没有可见且能接收/);
+  assert.deepEqual(t.a2a.send({ ...restricted, visibility: 'shadow', targets: [cat.id] }).targets, [cat.id]);
+
+  t.topics.update(target.id, { members: [cat.id], defaultMember: '' });
+  const counts = () => [t.messages.lastSeq(source.id), t.messages.lastSeq(target.id), t.a2a.unread(target.id).length];
+  const before = counts();
+  for (const ids of [undefined, [original.id]]) {
+    const refused = await relay('请评估', ids);
+    assert.equal(refused.isError, true);
+    assert.match(refused.text, /没有可见且能接收/);
+  }
+  const human = await fetch(`${t.host.url}/api/topics/${target.id}/relay`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ fromTopic: source.id, content: '请处理', messageIds: [original.id] }) });
+  assert.equal(human.status, 409);
+  assert.equal(t.topics.get(target.id)!.title, '新主题');
+  assert.deepEqual(counts(), before, 'a rejected delivery writes neither message, receipt nor pending work');
+  await t.close();
+});
+
+async function memberTool(t: Host, topicId: string, member: Member) {
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const { url, headers } = servers.find((server) => server.name === 'hostlet')!;
+  return async (name: string, args: unknown) => {
+    const response = await fetch(url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { result } = await response.json() as { result: { isError?: boolean; content: { text: string }[] } };
+    return { text: result.content[0]!.text, isError: result.isError === true };
+  };
+}
+
+const search = (t: Host, q: string) => json<{ hits: MemoryHit[] }>(t, `/api/memory/search?q=${encodeURIComponent(q)}`);
+const topicList = (t: Host) => json<{ id: string; unreadCount: number; lastActiveAt: number }[]>(t, '/api/topics');
+
+test('member input expands exact attachment names and lists only unreferenced paths afterwards', () => {
+  const dir = '/local/topic';
+  const names = ['image (95).png', '架构 [v2] (2) + $&.png', 'image (97).png'];
+  const attachments = names.map((name) => 'attachments/' + name);
+  const [first, middle, last] = names;
+  const paths = attachments.map((path) => join(dir, path));
+  const text = `[${last}] 对照 [${first}] 和 [${last}]，保留 [${middle!.replace('+', ' ')}]`;
+  assert.equal(withFiles({ content: text, attachments }, dir),
+    `[${last}：${paths[2]}] 对照 [${first}：${paths[0]}] 和 [${last}：${paths[2]}]，保留 [${middle!.replace('+', ' ')}]\n（附件：${paths[1]}）`);
+  assert.equal(withFiles({ content: `[${middle}]`, attachments: [attachments[1]!] }, dir), `[${middle}：${paths[1]}]`);
+  const lead = `[${middle}] [${first}]\n对照两张图`;
+  assert.equal(withoutLeadingAttachments({ content: lead, attachments }), '对照两张图');
+  assert.equal(withoutLeadingAttachments({ content: `[${middle}]`, attachments }), `[${middle}]`);
+});
+
+test('chat keeps local attachment references scoped to their topic and reads the current original', async (tc) => {
+  const t = await testHost();
+  tc.after(() => t.close());
+  const topic = t.topics.create({ title: 'Original files' });
+  const other = t.topics.create({ title: 'Other topic' });
+  const base = '/api/topics/' + topic.id;
+  const origin = t.host.url;
+  const dir = realpathSync.native(t.host.home.root);
+  const left = join(dir, 'left'), right = join(dir, 'right');
+  mkdirSync(left); mkdirSync(right);
+  const name = 'notes [1] #.txt', first = join(left, name), second = join(right, name);
+  writeFileSync(first, 'first original');
+  writeFileSync(second, 'second original');
+  writeFileSync(join(left, 'sibling.txt'), 'unselected sibling');
+  const post = (path: string, body: object, from = origin) => fetch(origin + path, {
+    method: 'POST', headers: { origin: from, 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const reference = (path: string) => json<ReturnType<Messages['saveAttachment']>>(t, base + '/attachments/reference', {
+    method: 'POST', headers: { origin, 'content-type': 'application/json' }, body: JSON.stringify({ source: pathToFileURL(path).href }),
+  });
+  assert.equal((await post(base + '/attachments/reference', { source: first }, 'https://not-the-host.invalid')).status, 403);
+  assert.equal((await post(base + '/attachments/reference', { source: left })).status, 404);
+  assert.equal((await post(base + '/attachments/reference', { source: 'https://not-a-file.invalid/file' })).status, 400);
+  const uploaded = t.messages.saveAttachment(topic.id, name, Buffer.from('earlier upload'));
+  const one = await reference(first), two = await reference(second);
+  const later = t.messages.saveAttachment(topic.id, name, Buffer.from('later upload'));
+  assert.deepEqual([uploaded.name, one.name, two.name, later.name], [name, 'notes [1] # (2).txt', 'notes [1] # (3).txt', 'notes [1] # (4).txt']);
+  assert.deepEqual(readdirSync(join(topic.dir, 'attachments')).sort(), [later.name, uploaded.name].sort());
+  const load = (file: typeof one) => fetch(origin + base + '/attachments/' + encodeURIComponent(file.name));
+  assert.equal(await (await load(uploaded)).text(), 'earlier upload');
+  assert.equal(await (await load(one)).text(), 'first original');
+  assert.equal(await (await load(two)).text(), 'second original');
+  assert.equal((await fetch(origin + base + '/attachments/sibling.txt')).status, 404);
+  assert.equal((await fetch(origin + base + '/attachments/' + encodeURIComponent('left/' + one.name))).status, 404);
+  const attachments = [one.path, two.path, uploaded.path];
+  assert.equal((await post('/api/topics/' + other.id + '/messages', { content: 'foreign attachment', attachments: [one.path] })).status, 400);
+  const response = await post(base + '/messages', { content: '[' + one.name + '] [' + two.name + ']', attachments });
+  assert.equal(response.status, 200);
+  const { message } = await response.json() as { message: Message };
+  assert.deepEqual(message.attachments, attachments);
+  assert.equal(withFiles(message, topic.dir), '[' + one.name + '：' + first + '] [' + two.name + '：' + second + ']\n（附件：' + join(topic.dir, uploaded.path) + '）');
+
+  writeFileSync(first, 'changed original');
+  assert.equal(await (await load(one)).text(), 'changed original');
+  const fileQuery = new URLSearchParams({ root: '0', path: one.path });
+  const file = await json<{ text: string; resource: string }>(t, base + '/file?' + fileQuery);
+  assert.equal(file.text, 'changed original');
+  assert.equal(file.resource, topicPathResource(topic.id, one.path));
+  const resource = new URLSearchParams({ resource: file.resource });
+  assert.equal((await fetch(origin + base + '/files/edit?' + resource)).status, 403);
+  renameSync(first, join(left, 'moved.txt'));
+  assert.equal((await load(one)).status, 404);
+  symlinkSync(second, first);
+  assert.equal((await load(one)).status, 404);
+  assert.equal((await fetch(origin + base + '/file?' + fileQuery)).status, 404);
+  assert.match(withFiles(message, topic.dir), /原件不可用/);
+  assert.equal(await (await load(two)).text(), 'second original');
+});
+
+/** A message as the host sends it out: with the words that stand for it. */
+const out = <T extends Message>(message: T) => ({ ...message, gist: messageGist(message) });
+
+test('a message is named by its last piece of text when it said several, skipping a trailing NO_REPLY', () => {
+  const text = (value: string): Part => ({ type: 'text', text: value });
+  const tool = { type: 'tool', id: 't', name: 'Read', input: '', status: 'done' } as Part;
+  const worked = { content: '先读 RFC\n\n结论：改好了\n\nNO_REPLY', attachments: [],
+    parts: [text('先读 RFC'), tool, text('结论：改好了'), text('NO_REPLY')] };
+  assert.equal(messageGist(worked), '结论：改好了');
+  assert.equal(messageGist({ content: '一段话', attachments: [], parts: [text('一段话'), tool] }), '一段话');
+  const lead = '[a.png] 看这张图';
+  assert.equal(messageGist({ content: lead, attachments: ['attachments/a.png'], parts: [] }), '看这张图');
+  assert.equal([...messageGist({ content: '长'.repeat(500), attachments: [], parts: [] })].length, 200, 'the gist stays a few lines long');
+});
+
+test('numbered prose stays literal in member input and excerpts', () => {
+  const dir = '/local/topic';
+  const attachments = ['attachments/image (95).png'];
+  const path = join(dir, attachments[0]!);
+  const content = '[图片1] [附件02] [Image 1] [File 2] [图片9] 是正文';
+  const plain = { content, attachments: [] };
+  assert.equal(withoutLeadingAttachments(plain), content);
+  assert.equal(withoutLeadingAttachments({ content: '[图片9] 继续讨论', attachments }), '[图片9] 继续讨论');
+  assert.equal(withoutLeadingAttachments({ content, attachments }), content);
+  assert.equal(withFiles(plain, dir), content);
+  assert.equal(withFiles({ content, attachments }, dir), `${content}\n（附件：${path}）`);
+  assert.equal(withFiles({ content: `${content} [image (95).png]`, attachments }, dir), `${content} [image (95).png：${path}]`);
+});
+
+test('a fixed message address reports its position, floor and visibility even after the topic is archived', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Message addresses' });
+  const other = t.topics.create({ title: 'Another topic' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const head = t.messages.publish({ topicId: topic.id, from: owner, content: 'Open a floor' });
+  const child = t.messages.publish({ topicId: topic.id, from: owner, content: 'Inside the floor', thread: head.id });
+  const live = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_locate', thread: head.id });
+  const locate = (mid: string, id = topic.id) => json<MessageLocation>(t, `/api/topics/${id}/messages/${mid}/locate`);
+
+  assert.deepEqual(await locate(head.id), { status: 'ok', id: head.id, seq: head.seq, thread: null, threadSeq: null, floorSeq: child.seq });
+  assert.deepEqual(await locate(child.id), { status: 'ok', id: child.id, seq: child.seq, thread: head.id, threadSeq: head.seq, floorSeq: child.seq });
+  assert.deepEqual(await locate(live.id), { status: 'live', id: live.id, thread: head.id, threadSeq: head.seq, floorSeq: child.seq });
+  assert.deepEqual(await locate('msg_absent'), { status: 'missing' });
+  assert.deepEqual(await locate(child.id, other.id), { status: 'missing' });
+
+  await remove(t, head.id);
+  assert.deepEqual(await locate(head.id), { status: 'deleted' });
+  assert.deepEqual(await locate(head.id, other.id), { status: 'missing' });
+  const finished = t.messages.closeReply(live.id, { content: 'Done', parts: [], status: 'completed' });
+  t.topics.archive(topic.id);
+  assert.deepEqual(await locate(finished.id), { status: 'ok', id: finished.id, seq: finished.seq, thread: head.id, threadSeq: null, floorSeq: finished.seq });
+  assert.deepEqual(await locate(head.id), { status: 'deleted' });
+  await t.close();
+});
+
+test('a person moves a message that went to the wrong place: out to the main line or under another main-line message, keeping its address', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Moving' });
+  const other = t.topics.create({ title: 'Elsewhere' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const a = t.messages.publish({ topicId: topic.id, from: owner, content: 'Floor A' });
+  const b = t.messages.publish({ topicId: topic.id, from: owner, content: 'Floor B' });
+  const stray = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, to: [owner.id],
+    content: 'About B, posted in A', parts: [{ type: 'text', text: 'About B, posted in A' }], replyTo: a.id, thread: a.id, read: [a.id] });
+  const kept = t.messages.publish({ topicId: topic.id, from: owner, content: 'Really about A', thread: a.id });
+  const elsewhere = t.messages.publish({ topicId: other.id, from: owner, content: 'Another topic' });
+  const live = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_move', thread: a.id });
+  const unpositioned = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_main' });
+  const hidden = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, visibility: [ann.id], content: 'Private' });
+  const move = (id: string, thread: string | null) => fetch(`${t.host.url}/api/messages/${id}/move`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ thread }),
+  });
+  const locate = (id: string) => json<MessageLocation>(t, `/api/topics/${topic.id}/messages/${id}/locate`);
+  const changed: Events['message.changed'][] = [];
+  t.watchPush('message.changed', (event) => changed.push(event as Events['message.changed']));
+  const waiting = t.a2a.unread(topic.id);
+
+  const into = await move(stray.id, b.id);
+  assert.equal(into.status, 200);
+  assert.equal((await into.json() as Message).thread, b.id);
+  assert.deepEqual(t.messages.get(stray.id), { ...stray, thread: b.id });
+  assert.deepEqual(await locate(stray.id), { status: 'ok', id: stray.id, seq: stray.seq, thread: b.id, threadSeq: b.seq, floorSeq: stray.seq });
+  assert.deepEqual(t.messages.page(topic.id, { thread: a.id }).map(({ id }) => id), [a.id, kept.id]);
+  assert.deepEqual(t.messages.page(topic.id, { thread: b.id }).map(({ id }) => id), [b.id, stray.id]);
+  assert.equal((await move(stray.id, b.id)).status, 200);
+  assert.equal((await move(stray.id, null)).status, 200);
+  assert.deepEqual(await locate(stray.id), { status: 'ok', id: stray.id, seq: stray.seq, thread: null, threadSeq: null, floorSeq: stray.seq });
+  assert.deepEqual(changed.map(({ message, tell }) => [message.id, message.thread, tell]), [[stray.id, b.id, []], [stray.id, null, []]]);
+  assert.deepEqual(t.a2a.unread(topic.id), waiting, 'a move does not redeliver the message');
+  const lines = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(lines.filter((line) => line.id === stray.id).map((line) => line.thread), [a.id, b.id, null], 'each move is one more line under the same id');
+
+  const refused = async (id: string, thread: string | null, pattern: RegExp) => {
+    const response = await move(id, thread);
+    assert.equal(response.status, 400);
+    assert.match(((await response.json()) as { error: string }).error, pattern);
+  };
+  await refused(a.id, b.id, /楼中楼/);
+  await refused(stray.id, kept.id, /主线上没有这条消息/);
+  await refused(stray.id, elsewhere.id, /主线上没有这条消息/);
+  await refused(stray.id, unpositioned.id, /主线上没有这条消息/);
+  await refused(stray.id, hidden.id, /主线上没有这条消息/);
+  await refused(stray.id, stray.id, /主线上没有这条消息/);
+  await refused(live.id, null, /还在进行中/);
+  const tool = await memberTool(t, topic.id, ann);
+  assert.deepEqual(await tool('host_invoke', { name: 'messages.move', args: { id: stray.id, thread: b.id } }), {
+    text: 'messages.move 不给成员：请人在控制台里做', isError: true,
+  });
+  t.topics.archive(topic.id);
+  assert.equal((await move(stray.id, b.id)).status, 409);
+  assert.equal(changed.length, 2);
+  await t.close(true);
+
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.exec('DROP TABLE messages');
+  db.close();
+  const restored = await testHost(t.home);
+  assert.deepEqual(restored.messages.get(stray.id), { ...stray, thread: null });
+  await restored.close();
+});
+
+test('floor view paginates by latest floor activity without missing heads, duplicates, or visibility leaks', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'Floor activity view' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const pub = (content: string, extra: Partial<Parameters<Messages['publish']>[0]> = {}) =>
+    t.messages.publish({ topicId: topic.id, from: owner, content, ...extra });
+
+  const headA = pub('Floor A head'); // seq 1
+  const s2 = pub('Main 2');
+  const s3 = pub('Main 3');
+  const s4 = pub('Main 4');
+  const s5 = pub('Main 5');
+  const s6 = pub('Main 6');
+  const s7 = pub('Main 7');
+  const replyA2 = pub('Floor A reply 1', { thread: headA.id, replyTo: headA.id }); // seq 8
+  const s9 = pub('Main 9');
+  const s10 = pub('Main 10');
+  const s11 = pub('Main 11');
+  const s12 = pub('Main 12');
+  const s13 = pub('Main 13');
+  const replyA3 = pub('Floor A reply 2', { thread: headA.id, replyTo: replyA2.id }); // seq 14
+
+  const get = (query: string) => json<Message[]>(t, `/api/topics/${topic.id}/messages?${query}`);
+  const locate = (mid: string) => json<MessageLocation>(t, `/api/topics/${topic.id}/messages/${mid}/locate`);
+
+  // Default timeline view stays strictly chronological.
+  assert.deepEqual((await get('limit=5')).map((m) => m.seq), [10, 11, 12, 13, 14]);
+  assert.deepEqual((await get('view=timeline&limit=5')).map((m) => m.seq), [10, 11, 12, 13, 14]);
+
+  // Floor view returns complete floors ordered by latest activity seq.
+  const page1 = await get('view=floors&limit=5');
+  assert.deepEqual(page1.map((m) => m.seq), [1, 8, 12, 13, 14]);
+  // Next page cursor is min(maxSeq per floor in page1) = min(14, 13, 12) = 12.
+  const page2 = await get('view=floors&before=12&limit=5');
+  assert.deepEqual(page2.map((m) => m.seq), [6, 7, 9, 10, 11]);
+  const page3 = await get('view=floors&before=6&limit=5');
+  assert.deepEqual(page3.map((m) => m.seq), [2, 3, 4, 5]);
+  // Every message appears exactly once across all pages, with no head missing and no duplicate.
+  const allSeqs = [...page1, ...page2, ...page3].map((m) => m.seq).sort((a, b) => a! - b!);
+  assert.deepEqual(allSeqs, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
+
+  // Single-floor query returns head and all visible replies.
+  assert.deepEqual((await get(`thread=${headA.id}`)).map((m) => m.seq), [1, 8, 14]);
+
+  // Reconnect state snapshot with view=floors includes active floor heads even before `from`.
+  const state = await json<{ messages: Message[]; through: number }>(t, `/api/topics/${topic.id}/state?from=12&view=floors&summary=true`);
+  assert.deepEqual(state.messages.map((m) => m.seq), [1, 8, 12, 13, 14]);
+  assert.equal(state.through, 14);
+
+  // Deleting the latest reply automatically falls back floorSeq to the previous reply.
+  assert.deepEqual(await locate(headA.id), { status: 'ok', id: headA.id, seq: 1, thread: null, threadSeq: null, floorSeq: 14 });
+  await remove(t, replyA3.id);
+  assert.deepEqual(await locate(headA.id), { status: 'ok', id: headA.id, seq: 1, thread: null, threadSeq: null, floorSeq: 8 });
+  assert.deepEqual((await get('view=floors&limit=5')).map((m) => m.seq), [9, 10, 11, 12, 13]);
+  assert.deepEqual((await get('view=floors&before=9&limit=5')).map((m) => m.seq), [1, 5, 6, 7, 8]);
+
+  // Visibility-scoped reply only bumps the floor for readers who can see it.
+  const privateReply = pub('Only Ann sees this', { thread: headA.id, replyTo: replyA2.id, visibility: [ann.id] }); // seq 15
+  assert.equal(t.messages.forMember(ann.id).locate(topic.id, headA.id).status, 'ok');
+  assert.equal((t.messages.forMember(ann.id).locate(topic.id, headA.id) as { floorSeq: number }).floorSeq, privateReply.seq);
+  assert.equal((t.messages.forMember(bob.id).locate(topic.id, headA.id) as { floorSeq: number }).floorSeq, 8);
+  assert.deepEqual(t.messages.forMember(ann.id).page(topic.id, { view: 'floors', limit: 4 }).map((m) => m.seq), [1, 8, 13, 15]);
+  assert.deepEqual(t.messages.forMember(bob.id).page(topic.id, { view: 'floors', limit: 4 }).map((m) => m.seq), [10, 11, 12, 13]);
+  void [s2, s3, s4, s5, s6, s7, s9, s10, s11, s12, s13];
+});
+
+test('a batch of reference labels follows message visibility and includes closed plans', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const first = t.topics.create({ title: 'Original review' });
+  const second = t.topics.create({ title: 'Follow-up topic' });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const from = { kind: 'member', id: member.id } as const;
+  const publish = (content: string, visibility?: Message['visibility']) =>
+    t.messages.publish({ topicId: first.id, from, content, visibility });
+  const original = publish('### Review [the design](#details) and `dispatch`\nMore detail');
+  const sourceOnly = publish('');
+  const onlyForAnn = publish('Only Ann sees this', [member.id]);
+  const onlyForOwner = publish('Only the owner sees this', [owner.id]);
+  const deleted = publish('Removed content');
+  await remove(t, deleted.id);
+  const entry = t.host.runtime.get('entry');
+  const plan = await entry.invoke('plans.note', {
+    topic: second.id, title: 'Approve <new> design', doc: { resource: `res:topic/${second.id}/summary.md` },
+  }) as { id: string };
+  await entry.invoke('plans.set', { id: plan.id, state: 'done' });
+  const ref = (message: Message) => address.message(message.topicId, message.id);
+  const planRef = address.item('plans', plan.id);
+  const other = address.message(second.id, original.id);
+  const addresses = [ref(original), ref(sourceOnly), ref(onlyForAnn), ref(onlyForOwner), ref(deleted), planRef, other, 'plans/plan_missing', ref(original)];
+  const labels = () => json<Record<string, string>>(t, '/api/console/reference-labels', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ addresses }),
+  });
+
+  assert.deepEqual(await labels(), {
+    [ref(original)]: 'Review the design and dispatch',
+    [ref(sourceOnly)]: 'Ann · Original review',
+    [ref(onlyForOwner)]: 'Only the owner sees this',
+    [planRef]: 'Approve <new> design',
+  });
+  const memberLabels = await t.host.runtime.serial('address.labels', { addresses: new Set(addresses), memberId: member.id });
+  assert.deepEqual(Object.assign({}, ...memberLabels), {
+    [ref(original)]: 'Review the design and dispatch',
+    [ref(sourceOnly)]: 'Ann · Original review',
+    [ref(onlyForAnn)]: 'Only Ann sees this',
+    [planRef]: 'Approve <new> design',
+  });
+  t.topics.archive(first.id);
+  assert.equal((await labels())[ref(original)], 'Review the design and dispatch');
+  t.topics.remove(first.id);
+  assert.deepEqual(await labels(), { [planRef]: 'Approve <new> design' });
+  await entry.invoke('plans.set', { id: plan.id, state: 'dropped', title: 'Review archived', why: 'superseded' });
+  assert.deepEqual(await labels(), { [planRef]: 'Review archived' });
+});
+
+test('forward range pagination fills consecutive visible history within the requested bounds', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Long history' });
+  const items = Array.from({ length: 210 }, (_, i) => t.messages.publish({
+    topicId: topic.id, from: owner, content: 'History ' + i,
+  }));
+  await remove(t, items[3]!.id);
+  const page = (query: string) => json<Message[]>(t, `/api/topics/${topic.id}/messages?${query}`);
+  const first = await page('from=2&before=209&limit=1000');
+  assert.equal(first.length, 200);
+  const rest = await page(`from=${first.at(-1)!.seq! + 1}&before=209&limit=200`);
+  assert.deepEqual(first.concat(rest).map((m) => m.seq),
+    items.slice(1, 208).map((m) => m.seq).filter((seq) => seq !== 4));
+  assert.deepEqual((await page('from=209&before=209')).map((m) => m.seq), []);
+  assert.deepEqual((await page('before=209&limit=2')).map((m) => m.seq), [207, 208]);
+  await t.close();
+});
+
+test('conversation search pages full visible history and uses authors and persisted delivery', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const first = t.topics.create({ title: 'Long conversation' });
+  const second = t.topics.create({ title: 'Another conversation' });
+  const trash = t.topics.create({ title: 'Deleted conversation' });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const ann = { kind: 'member', id: member.id } as const;
+  const publish = (content: string, extra: Partial<Parameters<Messages['publish']>[0]> = {}) =>
+    t.messages.publish({ topicId: first.id, from: ann, content, ...extra });
+  const root = publish('Floor root', { from: owner });
+  const ping = publish('Before Needle+[x] after', { thread: root.id, to: ['owner'] });
+  t.a2a.markRead(first.id, owner.id, ping.id);
+  assert.equal(t.a2a.unread(first.id).some((row) => row.messageId === ping.id), false);
+  const mentionText = publish('@me needle+[x] without delivery');
+  const own = publish('needle+[x] written by owner', { from: owner });
+  const lookalike = publish('needle+[x] from a plugin', { from: { kind: 'system', id: 'owner' } });
+  const privateToOwner = publish('needle+[x] visible to owner', { to: ['owner'], visibility: ['owner'] });
+  publish('needle+[x] hidden from owner', { to: ['owner'], visibility: [ann.id] });
+  publish('needle+[x] shadow', { visibility: 'shadow' });
+  const deleted = publish('needle+[x] deleted message');
+  await remove(t, deleted.id);
+  const deletedTopic = publish('needle+[x] deleted topic', { topicId: trash.id });
+  t.topics.remove(trash.id);
+  const archived = publish('', { topicId: second.id, parts: [{ type: 'text', text: 'Needle+[x] in an archived topic' }] });
+  t.topics.archive(second.id);
+  for (let i = 0; i < 55; i++) publish('Later message ' + i);
+  t.messages.openReply({ topicId: first.id, memberId: ann.id, turnId: 'turn_not_positioned' });
+
+  type Search = ReturnType<Messages['search']>;
+  const find = (params: Record<string, string>) => json<Search>(t, '/api/messages/search?' + new URLSearchParams({ q: 'needle+[x]', ...params }));
+  const scoped = await find({ topicId: first.id });
+  assert.deepEqual(new Set(scoped.hits.map((m) => m.id)), new Set([ping.id, mentionText.id, own.id, lookalike.id, privateToOwner.id]));
+  assert.deepEqual(scoped.hits.find((m) => m.id === ping.id)?.excerpt, { before: 'Before ', match: 'Needle+[x]', after: ' after' });
+  assert(scoped.hits.some((m) => m.id === ping.id && m.from.id === ann.id && m.createdAt === ping.createdAt));
+  assert.deepEqual((await find({ author: owner.id })).hits.map((m) => m.id), [own.id]);
+  assert.deepEqual(new Set((await find({ toMe: 'true' })).hits.map((m) => m.id)), new Set([privateToOwner.id, ping.id]));
+  assert.deepEqual((await find({ topicId: second.id })).hits.map((m) => m.id), [archived.id]);
+  assert.equal(t.messages.forMember(ann.id).search({ toMe: true }).hits.length, 0);
+
+  const all = await find({});
+  const page = await find({ limit: '3' }), last = page.hits.at(-1)!;
+  const rest = await find({ limit: '3', beforeAt: String(last.createdAt), beforeId: last.id });
+  assert.equal(page.more, true);
+  assert.equal(rest.more, false);
+  assert.deepEqual(page.hits.concat(rest.hits), all.hits);
+  assert.deepEqual(new Set(all.hits.map((m) => m.id)), new Set([...scoped.hits.map((m) => m.id), archived.id]));
+  assert(!all.hits.some((m) => m.id === deletedTopic.id));
+  assert.equal((await fetch(t.host.url + '/api/messages/search?q=needle&beforeAt=1')).status, 400);
+});
+
+test('conversation search finds author names and handles before paging visible messages', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.members.setOwner({ name: 'Harbor Owner', handle: 'harbor-owner' });
+  const bluejay = t.members.save({ name: 'Harbor Verifier', handle: 'bluejay', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Author names' });
+  const from = { kind: 'member', id: bluejay.id } as const;
+  const publish = (extra: Partial<Parameters<Messages['publish']>[0]> = {}) =>
+    t.messages.publish({ topicId: topic.id, from, content: 'Ready for review', ...extra });
+  const original = publish({ to: [owner.id] });
+  t.a2a.markRead(topic.id, owner.id, original.id);
+  for (let i = 0; i < 55; i++) publish({ from: { kind: 'system', id: bluejay.id } });
+  const bodyAndAuthor = publish({ content: 'Check @bluejay now' });
+  const mine = publish({ from: owner });
+  publish({ visibility: [bluejay.id] });
+  await remove(t, publish().id);
+
+  type Search = ReturnType<Messages['search']>;
+  const find = (q: string, extra: Record<string, string> = {}) =>
+    json<Search>(t, '/api/messages/search?' + new URLSearchParams({ topicId: topic.id, q, ...extra }));
+  const first = await find('harbor  verifier', { author: bluejay.id, limit: '1' });
+  assert.equal(first.more, true);
+  const last = first.hits[0]!;
+  const older = await find('@BLueJay', { limit: '1', beforeAt: String(last.createdAt), beforeId: last.id });
+  assert.equal(older.more, false);
+  const paged = first.hits.concat(older.hits);
+  assert.deepEqual(new Set(paged.map((hit) => hit.id)), new Set([original.id, bodyAndAuthor.id]));
+  assert.deepEqual(paged.find((hit) => hit.id === original.id)?.excerpt, { before: '', match: '', after: 'Ready for review' });
+  assert.deepEqual((await find('@bluejay')).hits.find((hit) => hit.id === bodyAndAuthor.id)?.excerpt,
+    { before: 'Check ', match: '@bluejay', after: ' now' });
+  assert.deepEqual((await find('@bluejay', { author: bluejay.id, toMe: 'true' })).hits.map((hit) => hit.id), [original.id]);
+  assert.deepEqual((await find('@bluejay', { author: owner.id })).hits, []);
+  for (const q of ['Harbor Owner', '@harbor-owner']) {
+    assert.deepEqual((await find(q)).hits.map((hit) => hit.id), [mine.id]);
+  }
+});
+
+test('history applies the caller’s visibility before paging and finding messages by id', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Channel audience' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const publish = (content: string, visibility?: Message['visibility']) =>
+    t.messages.publish({ topicId: topic.id, from: owner, content, visibility, to: [owner.id] });
+  const old = publish('old-public');
+  const listed = publish('ann-only', [ann.id]);
+  const nobody = publish('empty-list', []);
+  const shadow = publish('shadow-input', 'shadow');
+  const publicMessage = publish('explicit-public', 'all');
+  const ownerMessage = publish('owner-only', [owner.id]);
+  const url = `/api/topics/${topic.id}/messages`;
+  assert.deepEqual(await json<Message[]>(t, `${url}?from=1&limit=2`), [old, publicMessage].map(out));
+  assert.deepEqual(await json<Message[]>(t, `${url}?limit=2`), [publicMessage, ownerMessage].map(out));
+  assert.deepEqual(await json(t, `${url}/${listed.id}/locate`), { status: 'missing' });
+  const a = await memberTool(t, topic.id, ann), b = await memberTool(t, topic.id, bob);
+  const ids = [listed.id, nobody.id, shadow.id, ownerMessage.id];
+  assert.match((await a('topic_read', { after: old.seq, limit: 2 })).text, /ann-only[\s\S]+explicit-public/);
+  assert.doesNotMatch((await b('topic_read', {})).text, /ann-only|empty-list|shadow-input|owner-only/);
+  assert.match((await a('message_get', { ids })).text, /ann-only/);
+  assert.doesNotMatch((await b('message_get', { ids })).text, /ann-only|empty-list|shadow-input|owner-only/);
+  const inbox = await json<{ messageId: string }[]>(t, '/api/inbox');
+  assert.deepEqual(inbox.map((item) => item.messageId), [old.id, publicMessage.id, ownerMessage.id]);
+  const shared = await a('host_invoke', { name: 'channel.inbox', args: {} });
+  assert.match(shared.text, /explicit-public/);
+  assert.doesNotMatch(shared.text, /ann-only|owner-only|empty-list|shadow-input/);
+  await t.close(true);
+  const restored = await testHost(t.home);
+  assert.deepEqual(await json<Message[]>(restored, `${url}?from=1`), [old, publicMessage, ownerMessage].map(out));
+  assert.deepEqual(restored.messages.forMember(ann.id).get(listed.id), listed);
+  await restored.close();
+});
+
+test('shadow is handed only to its target and its full turn is read through explicit console review', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Execution review' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const pushed: unknown[] = [];
+  for (const name of ['message.appended', 'turn.started', 'turn.stream', 'turn.ended']) {
+    t.watchPush(name, (event) => pushed.push(event));
+  }
+  const send = (content: string, targets: string[], visibility?: Message['visibility']) =>
+    t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content, targets, visibility });
+  t.a2a.hold(true);
+  const hidden = send('shadow-private\n!tool\n!say shadow-output', [ann.id, owner.id], 'shadow');
+  const publicMessage = send('public-request\n!say public-output', [ann.id, bob.id]);
+  assert.deepEqual(hidden.targets, [ann.id]);
+  t.a2a.hold(false);
+  await until(() => t.a2a.turns(topic.id).filter((turn) => turn.status === 'completed').length === 3, 'the shadow and public turns to settle');
+  const url = `/api/topics/${topic.id}`;
+  const ordinary = await json<TurnRecord[]>(t, `${url}/turns`);
+  const ordinaryPreviews = await json<Record<string, unknown>[]>(t, `${url}/turns?summary=true`);
+  assert.deepEqual(new Set(ordinary.map(({ memberId }) => memberId)), new Set([ann.id, bob.id]));
+  assert.doesNotMatch(JSON.stringify(ordinary), /shadow-private|shadow-output/);
+  assert.doesNotMatch(JSON.stringify(ordinaryPreviews), /shadow-private|shadow-output/);
+  assert.deepEqual((await json<Message[]>(t, `${url}/messages`)).map((message) => message.content).sort(),
+    [publicMessage.message.content, 'public-output', 'public-output'].sort());
+  const review = await json<(TurnRecord & { reply?: Message })[]>(t, `${url}/turns?detail=true`);
+  const turn = review.find((item) => item.reply?.replyTo === hidden.message.id)!;
+  assert.deepEqual([turn.memberId, turn.status, turn.reply?.content], [ann.id, 'completed', 'shadow-output']);
+  assert.match(turn.inputText, /shadow-private/);
+  assert.equal(turn.reply?.parts.some(({ type }) => type === 'tool'), true);
+  const narrowed = await json<(Omit<TurnRecord, 'inputText'> & { inputPreview: string })[]>(t, `${url}/turns?summary=true&detail=true&turnId=${turn.id}`);
+  assert.equal(narrowed.length, 1);
+  assert.equal('inputText' in narrowed[0]!, false);
+  assert.equal(narrowed[0]!.inputPreview, turn.inputText.slice(0, 240));
+  assert.deepEqual(narrowed[0]!.trace, turn.trace);
+  assert.deepEqual(await json(t, `${url}/turns/${turn.id}/input`), { inputText: turn.inputText });
+  const updates = JSON.stringify(pushed);
+  assert.ok(updates.includes(publicMessage.message.id), 'the ordinary console received public updates');
+  for (const id of [hidden.message.id, turn.id, turn.replyId]) {
+    assert.ok(!updates.includes(id), 'no shadow message or turn was sent to the ordinary console');
+  }
+  const tool = await memberTool(t, topic.id, ann);
+  assert.doesNotMatch((await tool('host_invoke', { name: 'channel.turns', args: { detail: true } })).text, /shadow-private|shadow-output/);
+  await t.close();
+});
+
+test('the console history omits tool payloads and the full input until a detail is opened', async () => {
+  const t = await testHost();
+  try {
+    const topic = t.topics.create({ title: 'History projections' });
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+    const original = t.a2a.send({ topicId: topic.id, from: owner, targets: [member.id], content: 'Context '.repeat(1000) + '\n!tool\n!say The visible reply' });
+    await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the history turn to end');
+    const turn = t.a2a.turns(topic.id)[0]!;
+    const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
+    assert.equal(projected.inputText, turn.inputText.slice(0, 240));
+    assert.deepEqual(projected.trace?.parts.map((part) => part.type), turn.trace?.parts.map((part) => part.type));
+    assert.ok(projected.trace?.parts.every((part) => !('input' in part) && !('output' in part)));
+    const reply = t.messages.get(turn.replyId)!;
+    const url = `/api/topics/${topic.id}`;
+    type PreviewMessage = Message & { steps?: { count: number; tools: number; failed: number } };
+    const [compact, turns, reconnect] = await Promise.all([
+      json<PreviewMessage[]>(t, `${url}/messages?summary=true`),
+      json<Record<string, unknown>[]>(t, `${url}/turns?summary=true`),
+      json<{ messages: PreviewMessage[]; turns: Record<string, unknown>[] }>(t, `${url}/state?from=1&summary=true`),
+    ]);
+    assert.equal(compact[0]?.id, original.message.id);
+    assert.equal(compact[1]?.content, reply.content);
+    assert.deepEqual(compact[1]?.parts, [{ type: 'text', text: 'The visible reply' }]);
+    assert.deepEqual(compact[1]?.steps, { count: 1, tools: 1, failed: 0 });
+    assert.deepEqual(turns[0]?.preview, { content: 'The visible reply', steps: compact[1]?.steps, silent: false });
+    assert.equal('inputText' in turns[0]!, false);
+    assert.ok(String(turns[0]?.inputPreview).length <= 240);
+    assert.deepEqual(reconnect.messages, compact);
+    assert.deepEqual(reconnect.turns, turns);
+
+    assert.deepEqual(await json(t, `${url}/messages/${reply.id}`), out(reply));
+    assert.deepEqual(await json(t, `${url}/turns/${turn.id}/input`), { inputText: turn.inputText });
+    assert.equal((await json<Message[]>(t, `${url}/messages`))[1]?.parts.some((part) => part.type === 'tool'), true);
+    assert.equal((await json<TurnRecord[]>(t, `${url}/turns`))[0]?.inputText, turn.inputText);
+
+    const other = t.topics.create({ title: 'Other history' });
+    const missing = await fetch(`${t.host.url}/api/topics/${other.id}/messages/${reply.id}`);
+    const wrongTurn = await fetch(`${t.host.url}/api/topics/${other.id}/turns/${turn.id}/input`);
+    assert.deepEqual([missing.status, wrongTurn.status], [404, 404]);
+  } finally {
+    await t.close();
+  }
+});
+
+test('the owner sees all unread channel messages and advances the position only for a whole-topic read or a send', async () => {
+  const t = await testHost();
+  t.a2a.hold(true);
+  const topic = t.topics.create({ title: 'Unread' });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const events: number[] = [];
+  t.watchPush('channel.updated', (event) => {
+    const { topicId, ownerUnread } = event as { topicId: string; ownerUnread: number };
+    if (topicId === topic.id) events.push(ownerUnread);
+  });
+  const count = async () => (await topicList(t)).find((row) => row.id === topic.id)!.unreadCount;
+  const from = { kind: 'member', id: member.id } as const;
+  const sent = (content: string, targets: string[] = []) => t.a2a.send({ topicId: topic.id, from, content, targets }).message;
+
+  assert.equal(await count(), 0);
+  const earlier = topic.lastActiveAt - 60_000;
+  topic.lastActiveAt = earlier;
+  const ordinary = sent('A reply for everyone');
+  assert.ok((await topicList(t)).find((row) => row.id === topic.id)!.lastActiveAt > earlier);
+  const asked = sent('@me Look here', [owner.id]);
+  const live = t.messages.openReply({ topicId: topic.id, memberId: member.id, turnId: 'turn_unread' });
+  assert.equal(await count(), 2, 'a reply still being written is not counted');
+  t.a2a.markRead(topic.id, owner.id, asked.id);
+  assert.equal(t.inbox(owner.id).length, 0);
+  assert.equal(await count(), 2, 'reading one addressed message leaves the channel position alone');
+
+  t.messages.closeReply(live.id, { content: 'Finished reply', parts: [], status: 'completed' });
+  assert.equal(await count(), 3);
+  await remove(t, ordinary.id);
+  assert.equal(await count(), 2);
+  assert.equal(events.at(-1), 2);
+  await json(t, `/api/topics/${topic.id}/read`, { method: 'POST' });
+  assert.equal(await count(), 0);
+  assert.equal(events.at(-1), 0);
+
+  sent('Said after the owner looked');
+  assert.equal(await count(), 1);
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'I have seen it', targets: [] });
+  assert.equal(await count(), 0, 'sending advances through previous messages without counting the owner post');
+  assert.equal(events.at(-1), 0);
+  assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(topic.dir, 'topic.json'), 'utf8')), 'unreadCount'), false);
+  await t.close();
+});
+
+test('upgrading old topics keeps existing mentions unread and a restart keeps new unread history', async () => {
+  const t = await testHost();
+  const quiet = t.topics.create({ title: 'Old conversation' });
+  const mentioned = t.topics.create({ title: 'Old conversation with a mention' });
+  const fresh = t.topics.create({ title: 'New unvisited conversation' });
+  const publish = (topicId: string, content: string, to: string[] = []) =>
+    t.messages.publish({ topicId, from: { kind: 'system', id: 'updates' }, content, to });
+  publish(quiet.id, 'Old message');
+  publish(quiet.id, 'Another old message');
+  publish(mentioned.id, 'Before the mention');
+  const waiting = publish(mentioned.id, '@me Something to read', [owner.id]);
+  publish(mentioned.id, 'After the mention');
+  publish(fresh.id, 'First message in a new topic');
+  await t.close(true);
+
+  // These two topics were created before the owner position was introduced.
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.prepare('DELETE FROM a2a_cursors WHERE member_id = ? AND topic_id IN (?, ?)').run(owner.id, quiet.id, mentioned.id);
+  db.close();
+
+  const restored = await testHost(t.home);
+  const counts = new Map((await topicList(restored)).map((row) => [row.id, row.unreadCount]));
+  assert.equal(counts.get(quiet.id), 0);
+  assert.equal(counts.get(mentioned.id), 2);
+  assert.equal(counts.get(fresh.id), 1);
+  assert.deepEqual(restored.inbox(owner.id).map((notice) => notice.messageId), [waiting.id]);
+  restored.messages.publish({ topicId: quiet.id, from: { kind: 'system', id: 'hostlet' }, content: 'After the upgrade' });
+  assert.equal(restored.a2a.unreadCount(quiet.id, owner.id), 1);
+  await restored.close();
+});
+
+test('deleting twice appends one tombstone and preserves the last sequence through an index rebuild', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'History' });
+  const first = t.messages.publish({ topicId: topic.id, from: owner, content: 'keep' });
+  const saved = t.messages.publish({ topicId: topic.id, from: owner, content: 'outdated draft' });
+  t.messages.revise(saved.id, { content: 'outdated revision', parts: [] });
+  assert.deepEqual((await search(t, 'outdated')).hits.map((hit) => hit.id), [saved.id]);
+  await t.host.runtime.disable('memory');
+
+  const file = join(topic.dir, 'channel.jsonl');
+  const before = readFileSync(file, 'utf8');
+  const events: unknown[] = [];
+  const unlisten = t.host.runtime._listen('message.deleted', (event) => events.push(event));
+  const [deleted, again] = await Promise.all([remove(t, saved.id), remove(t, saved.id)]);
+  unlisten();
+  assert.deepEqual(deleted, { id: saved.id, topicId: topic.id, deletedAt: deleted.deletedAt, deletedBy: 'owner' });
+  assert.ok(deleted.deletedAt >= saved.createdAt);
+  assert.deepEqual(again, deleted);
+  assert.deepEqual(events, [{ topicId: topic.id, id: saved.id, by: 'owner', at: deleted.deletedAt }]);
+  assert.equal(readFileSync(file, 'utf8'), before + JSON.stringify({ op: 'delete', id: saved.id, by: 'owner', at: deleted.deletedAt }) + '\n');
+  assert.ok(readFileSync(join(t.home, 'logs', 'host.log'), 'utf8').includes(`[messages] deleted ${saved.id} in ${topic.id} by owner`));
+  assert.equal(t.messages.get(saved.id), undefined);
+  assert.deepEqual(t.messages.deletedIds([saved.id, first.id, 'msg_missing']), new Set([saved.id]));
+  assert.deepEqual(t.messages.page(topic.id), [first]);
+  assert.deepEqual(t.messages.page(topic.id, { after: first.seq! }), []);
+  assert.deepEqual(t.messages.after(topic.id, first.seq!, 'someone'), []);
+  assert.equal(t.messages.lastSeq(topic.id), saved.seq);
+  await t.close(true);
+
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.exec('DROP TRIGGER IF EXISTS messages_parts_ai; DROP TRIGGER IF EXISTS messages_parts_au; DROP TRIGGER IF EXISTS messages_parts_ad; ALTER TABLE messages DROP COLUMN deleted_at; ALTER TABLE messages DROP COLUMN deleted_by');
+  db.close();
+  const restored = await testHost(t.home);
+  assert.deepEqual(restored.messages.page(topic.id), [first]);
+  const stored = restored.messages.get(saved.id, { includeDeleted: true })!;
+  assert.deepEqual([stored.deletedAt, stored.deletedBy, stored.content], [deleted.deletedAt, 'owner', 'outdated revision']);
+  assert.deepEqual(await remove(restored, saved.id), deleted);
+  assert.deepEqual((await search(restored, 'outdated')).hits, [], 'the index also forgets messages deleted while memory was off');
+  assert.equal(restored.messages.publish({ topicId: topic.id, from: owner, content: 'more' }).seq, saved.seq! + 1);
+  await restored.close();
+});
+
+test('a standalone NO_REPLY quietly records the completed turn and read receipts', async () => {
+  const t = await testHost();
+  const sender = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const reader = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
+  const topic = t.topics.create({ title: 'FYI' });
+  const streamed: string[] = [];
+  const ended: Events['turn.ended'][] = [];
+  const unlisten = t.watchPush('turn.stream', (event) => {
+    const { part, delta, index } = event as { part?: Part; delta?: string; index: number };
+    if (part?.type === 'text') {
+      streamed.push(part.text);
+      const pending = t.a2a.live(topic.id)[0]?.parts[index];
+      if (pending?.type === 'text') streamed.push(pending.text);
+    }
+    if (delta !== undefined) streamed.push(delta);
+  });
+  const unlistenEnd = t.host.runtime._listen('turn.ended', (event) => ended.push(event as Events['turn.ended']));
+  const input = t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: sender.id }, targets: [reader.id],
+    content: 'FYI，已完成。\n!tool\n!say NO_REPLY',
+  }).message;
+  const channel = join(topic.dir, 'channel.jsonl');
+  const before = readFileSync(channel, 'utf8');
+  await until(() => ended.length > 0, 'the quiet turn to complete');
+  unlisten();
+  unlistenEnd();
+
+  const { turn, message, discardedReplyId } = ended[0]!;
+  assert.deepEqual(streamed, ['', ''], 'neither the streamed event nor the live snapshot exposes the control text');
+  assert.equal(message, undefined);
+  assert.equal(discardedReplyId, turn.replyId);
+  assert.deepEqual([turn.memberId, turn.status, turn.usage?.outputTokens], [reader.id, 'completed', 8]);
+  assert.match(turn.inputText, /仅有知会或已全部答复时，只输出一行 NO_REPLY/);
+  assert.deepEqual(turn.silent?.read, [input.id]);
+  assert.deepEqual(turn.silent?.parts.map((part) => part.type), ['tool']);
+  assert.deepEqual(t.a2a.live(topic.id), []);
+  assert.deepEqual(t.a2a.unread(topic.id), []);
+  assert.equal(t.messages.get(turn.replyId), undefined);
+  assert.deepEqual(t.messages.page(topic.id).map((m) => m.id), [input.id]);
+  assert.equal(readFileSync(channel, 'utf8'), before);
+  assert.deepEqual(await json<TurnRecord[]>(t, `/api/topics/${topic.id}/turns`), [turn]);
+  const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
+  assert.deepEqual(projected.silent?.read, [input.id]);
+  assert.deepEqual(projected.silent?.parts.map((part) => part.type), ['tool']);
+  const previews = await json<Record<string, unknown>[]>(t, `/api/topics/${topic.id}/turns?summary=true`);
+  assert.deepEqual(previews[0]?.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 }, silent: true });
+  await t.close(true);
+
+  const restored = await testHost(t.home);
+  assert.deepEqual(restored.a2a.turns(topic.id), [turn]);
+  assert.deepEqual(restored.a2a.unread(topic.id), []);
+  assert.equal(restored.messages.get(turn.replyId), undefined);
+  await restored.close();
+});
+
+test('NO_REPLY in ordinary text or a failed turn is preserved', async () => {
+  const t = await testHost();
+  const reader = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
+  for (const { text, status } of [
+    { text: 'NO_REPLY 还有内容', status: 'completed' },
+    { text: '`NO_REPLY`', status: 'completed' },
+    { text: 'NO_REPLY', status: 'failed' },
+  ]) {
+    const topic = t.topics.create({ title: 'Visible reply' });
+    t.a2a.send({
+      topicId: topic.id, from: owner, targets: [reader.id],
+      content: `!say ${text}${status === 'failed' ? '\n!fail' : ''}`,
+    });
+    await until(() => t.a2a.turns(topic.id)[0]?.status === status, 'the visible reply to settle');
+    const turn = t.a2a.turns(topic.id)[0]!;
+    assert.equal(turn.silent, undefined);
+    assert.equal(t.messages.get(turn.replyId)?.content, text);
+  }
+  await t.close();
+});
+
+test('a durable permission card keeps its source with an empty or NO_REPLY tail and survives rebuilding the index', { timeout: 30_000 }, async (ctx) => {
+  const t = await testHost();
+  const member = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
+  const cards = t.host.runtime.get('cards');
+  t.config.set('settings', 'a2a.autoAllow', false);
+  const after = <K extends 'message.changed' | 'turn.ended'>(name: K, matches: (event: Events[K]) => boolean) => {
+    const event = Promise.withResolvers<Events[K]>();
+    const off = t.host.runtime._listen(name, (value) => {
+      const payload = value as Events[K];
+      if (!matches(payload)) return;
+      off();
+      event.resolve(payload);
+    });
+    ctx.after(off);
+    return event.promise;
+  };
+  const completed: { topicId: string; posted: Message; reply: Message; inputId: string; turnId: string }[] = [];
+  for (const tail of ['', 'NO_REPLY']) {
+    const topic = t.topics.create({ title: tail || '空正文' });
+    const topicId = topic.id;
+    const tool = await memberTool(t, topicId, member);
+    const permissionReady = after('message.changed', ({ message }) => message.topicId === topicId
+      && message.from.id === member.id && message.parts.some((part) => part.type === 'card' && part.ask !== undefined));
+    const original = t.say(topicId, `${mention('pat')} 有个问题\n!ask\n!tool\n!say ${tail}`).message;
+    const { message: asking } = await permissionReady;
+    const live = t.a2a.live(topicId).find(({ messageId }) => messageId === asking.id)!;
+    const pending = cards.pending({ topicId });
+    assert.deepEqual(pending.map(({ id }) => id), [asking.id]);
+    const [permission] = pending[0]!.parts;
+    assert.ok(permission?.type === 'card');
+    const sent = tail ? await tool('ask_choice', { title: '要哪一个？', options: [{ label: '甲' }, { label: '乙' }], replyTo: original.id })
+      : await tool('post_message', { content: '已单独回复', replyTo: original.id });
+    assert.equal(sent.isError, false, sent.text);
+    const posted = t.messages.page(topicId).find(({ from, replyTo }) => from.id === member.id && replyTo === original.id)!;
+    assert.equal(posted.status, null);
+    assert.deepEqual(posted.to, tail ? ['owner'] : []);
+    assert.deepEqual(posted.read, [original.id]);
+    const later = t.a2a.send({ topicId, from: { kind: 'member', id: 'owner' }, content: '@pat 再读一条', targets: [member.id], replyTo: original.id }).message;
+    assert.equal((await tool('message_get', { ids: [later.id] })).isError, false);
+    const channel = join(topic.dir, 'channel.jsonl');
+    const before = readFileSync(channel, 'utf8');
+    const ended: unknown[] = [];
+    const settled = after('turn.ended', ({ turn, message, discardedReplyId }) => {
+      if (turn.topicId !== topicId) return false;
+      ended.push([turn.replyId, message?.id, discardedReplyId]);
+      return turn.id === live.turnId;
+    });
+    cards.answer(live.messageId, 'owner', { ask: permission.ask, rev: permission.rev, picked: ['yes'] });
+    const { turn } = await settled;
+
+    const reply = t.messages.get(live.messageId)!;
+    assert.deepEqual(t.messages.get(posted.id), posted, 'the independent post keeps its own content and read receipt');
+    assert.deepEqual([reply.content, reply.status, reply.turnId, reply.read], ['', 'completed', turn.id, [later.id]]);
+    assert.deepEqual(reply.parts.map((part) => part.type), ['card', 'tool']);
+    const [saved] = reply.parts;
+    assert.ok(saved?.type === 'card');
+    assert.deepEqual([saved.ask, saved.rev, saved.answer?.picked], [permission.ask, 1, ['yes']]);
+    assert.deepEqual(ended, [[reply.id, reply.id, undefined]]);
+    assert.deepEqual([turn.replyId, turn.status, turn.usage?.outputTokens], [reply.id, 'completed', tail.length]);
+    assert.ok(turn.endedAt && turn.sessionId);
+    assert.equal(t.messages.readBy(later.id)?.id, reply.id);
+    const revised = readFileSync(channel, 'utf8').slice(before.length).trim().split('\n').map((line) => JSON.parse(line) as Message);
+    assert.deepEqual(revised.map((m) => [m.id, m.seq]), [[reply.id, null], [reply.id, reply.seq]]);
+    assert.ok(before.includes(reply.id));
+
+    if (tail) {
+      const [choice] = posted.parts;
+      assert.ok(choice?.type === 'card' && choice.ask === undefined);
+      const followup = after('turn.ended', ({ turn }) => turn.topicId === topicId && turn.id !== live.turnId);
+      const answered = cards.answer(posted.id, 'owner', { rev: choice.rev, picked: ['1'] });
+      const [first, ...steps] = answered.parts;
+      assert.ok(first?.type === 'card' && first.state === 'answered');
+      assert.deepEqual(steps, posted.parts.slice(1));
+      const { turn: followupTurn } = await followup;
+      assert.equal(followupTurn.status, 'completed');
+      assert.ok(followupTurn.trace?.read.includes(posted.id));
+      assert.equal(t.a2a.turns(topicId).length, 2);
+    }
+    completed.push({ topicId, posted: t.messages.get(posted.id)!, reply, inputId: later.id, turnId: turn.id });
+  }
+  await t.close(true);
+
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.exec('DROP TABLE messages');
+  db.close();
+  const restored = await testHost(t.home);
+  for (const { topicId, posted, reply, inputId, turnId } of completed) {
+    assert.deepEqual(restored.messages.get(posted.id), posted);
+    assert.deepEqual(restored.messages.get(reply.id), reply);
+    assert.equal(restored.messages.readBy(inputId)?.id, reply.id);
+    assert.equal(restored.a2a.turns(topicId).find((turn) => turn.id === turnId)?.replyId, reply.id);
+  }
+  await restored.close();
+});
+
+test('a permission snapshot is recovered and closed after a host stops mid-turn and its index is rebuilt', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Interrupted permission' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const open = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_interrupted' });
+  const card: Part = {
+    type: 'card', kind: 'choice.ask', ask: 'before-stop', title: '仍在等待', to: [owner.id], other: false,
+    state: 'pending', rev: 0, options: [{ id: '1', label: '同意' }],
+  };
+  t.messages.revise(open.id, { content: '', parts: [card] });
+  await t.close(true);
+
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.exec('DROP TABLE messages');
+  db.close();
+  const restored = await testHost(t.home);
+  const reply = restored.messages.get(open.id)!;
+  assert.equal(reply.status, 'failed');
+  assert.deepEqual(reply.parts, [{ ...card, state: 'closed', rev: 1, note: '这一轮结束了' }]);
+  assert.deepEqual(restored.host.runtime.get('cards').pending({ topicId: topic.id }), []);
+  await restored.close();
+});
+
+test('a deleted last independent reply leaves the turn to settle at its original address', async (test) => {
+  const t = await testHost();
+  const member = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
+  const topic = t.topics.create({ title: '已删除的独立回复' });
+  const topicId = topic.id;
+  const resume = pauseTurnInput(t);
+  test.after(resume);
+  t.say(topicId, `${mention('pat')} 问题\n!say`);
+  const live = t.a2a.live(topicId)[0]!;
+  const tool = await memberTool(t, topicId, member);
+  await tool('post_message', { content: '先保留这条' });
+  await tool('post_message', { content: '最后一条要删掉' });
+  const [first, last] = t.messages.page(topicId).slice(-2);
+  await remove(t, last!.id);
+  resume();
+  await until(() => t.a2a.live(topicId).length === 0, 'the original reply to settle');
+  assert.deepEqual([t.a2a.turns(topicId)[0]!.replyId, t.messages.get(live.messageId)?.status], [live.messageId, 'completed']);
+  assert.equal(t.messages.get(first!.id)?.turnId, null);
+  await t.close();
+});
+
+test('only the owner can delete history; deletion clears delivery and is pushed to the console', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
+  const topic = t.topics.create({ title: 'Delivery' });
+  const from = { kind: 'member', id: pat.id } as const;
+  t.a2a.hold(true);
+  const queued = t.a2a.send({ topicId: topic.id, from, content: 'discard this input', targets: [ann.id, owner.id] }).message;
+  const open = t.messages.openReply({ topicId: topic.id, memberId: pat.id, turnId: 'turn_open' });
+  const tool = await memberTool(t, topic.id, pat);
+  assert.deepEqual(await tool('host_invoke', { name: 'messages.delete', args: { id: queued.id } }), { text: 'messages.delete 不给成员：请人在控制台里做', isError: true });
+  const del = (id: string) => fetch(`${t.host.url}/api/messages/${id}`, { method: 'DELETE' });
+  const missing = await del('msg_missing');
+  assert.deepEqual([missing.status, await missing.json()], [404, { error: '没有这条消息' }]);
+  const processing = await del(open.id);
+  assert.deepEqual([processing.status, await processing.json()], [400, { error: '这条回复还在进行中，请先停止再删除' }]);
+
+  const db = t.host.runtime.get('store').db;
+  const depth = db.prepare('SELECT depth FROM a2a_sent WHERE message_id = ?');
+  const addressed = db.prepare('SELECT member_id FROM a2a_addressed WHERE message_id = ?');
+  assert.equal(depth.get(queued.id)?.depth, 1);
+  assert.equal(addressed.all(queued.id).length, 2);
+  assert.equal(t.a2a.unread(topic.id).length, 2);
+  assert.deepEqual(t.inbox(owner.id).map((m) => m.messageId), [queued.id]);
+
+  const stream = await fetch(`${t.host.url}/api/events`, { signal: AbortSignal.timeout(4000) });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    const deleted = await remove(t, queued.id);
+    const frame = `event: message.deleted\ndata: ${JSON.stringify({ topicId: topic.id, id: queued.id, by: owner.id, at: deleted.deletedAt })}\n\n`;
+    let events = '';
+    while (!events.includes(frame)) {
+      const next = await reader.read();
+      assert.equal(next.done, false);
+      events += next.value;
+    }
+    assert.match(events, /event: channel\.updated/);
+  } finally {
+    await reader.cancel();
+  }
+  assert.equal(depth.get(queued.id), undefined);
+  assert.deepEqual(addressed.all(queued.id), []);
+  assert.deepEqual(t.a2a.unread(topic.id), []);
+  assert.deepEqual(await json(t, '/api/inbox'), []);
+  assert.throws(() => t.a2a.send({ topicId: topic.id, from: owner, replyTo: queued.id, content: 'reply to deleted' }), /没有这条消息/);
+
+  const answer = t.messages.closeReply(open.id, { content: 'answer', parts: [], status: 'completed' });
+  const visible = t.messages.publish({ topicId: topic.id, from: owner, content: 'still visible' });
+  const later = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_finished', replyTo: visible.id });
+  t.messages.closeReply(later.id, { content: 'newest answer', parts: [], status: 'completed', read: [visible.id] });
+  assert.equal(t.messages.readBy(visible.id)?.id, later.id);
+  assert.equal(t.messages.lastReplier(topic.id), ann.id);
+  await remove(t, later.id);
+  assert.equal(t.messages.readBy(visible.id), undefined);
+  assert.equal(t.messages.lastReplier(topic.id), answer.from.id);
+  t.a2a.hold(false);
+  assert.equal(t.a2a.live(topic.id).length, 0, 'a deleted unread message cannot start a turn');
+  await t.close();
+});
+
+test('history pages and live replies identify deleted references without returning the deleted message', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Floors' });
+  const publish = (content: string, refs?: { replyTo?: string; thread?: string }) => t.messages.publish({ topicId: topic.id, from: owner, content, ...refs });
+  const head = publish('removed floor title');
+  const inside = publish('floor reply', { replyTo: head.id, thread: head.id });
+  const quote = publish('main line quote', { replyTo: head.id });
+  const plain = publish('another subject');
+  await remove(t, head.id);
+
+  const path = `/api/topics/${topic.id}/messages`;
+  assert.deepEqual(await json<WithRefs<Message>[]>(t, `${path}?limit=2`), [{ ...out(quote), replyToDeleted: true }, out(plain)]);
+  assert.deepEqual(await json<WithRefs<Message>[]>(t, `${path}?before=${quote.seq}`), [{ ...out(inside), replyToDeleted: true, threadDeleted: true }]);
+
+  const wake = t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'read the floor\n!slow 500\n!say done', replyTo: inside.id }).message;
+  const { live } = await json<{ live: WithRefs<LiveTurn>[] }>(t, `/api/topics/${topic.id}/state`);
+  assert.equal(live[0]?.thread, head.id);
+  assert.equal(live[0]?.threadDeleted, true);
+  assert.equal(live[0]?.replyToDeleted, undefined);
+  await until(() => t.a2a.live(topic.id).length === 0, 'the floor reply to end');
+  const recent = await json<WithRefs<Message>[]>(t, `${path}?limit=2`);
+  assert.deepEqual(recent[0], { ...out(wake), threadDeleted: true });
+  assert.equal(recent[1]?.threadDeleted, true);
+  assert.doesNotMatch(t.a2a.turns(topic.id)[0]!.inputText, /removed floor title/);
+  await t.close();
+});
+
+test('deleting input while an instance starts keeps it out of the turn it is about to receive', async (test) => {
+  const starting = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  test.after(() => release.resolve());
+  const t = await testHost(undefined, [{
+    name: 'test-delayed-session',
+    start(ctx) {
+      ctx.hook('session.init', async () => {
+        starting.resolve();
+        await release.promise;
+        return undefined;
+      });
+    },
+  }]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Preparing a session' });
+  t.a2a.hold(true);
+  const removed = t.messages.publish({ topicId: topic.id, from: owner, content: 'withdrawn before delivery', to: [ann.id] });
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'continue with this', to: [ann.id], replyTo: removed.id });
+  t.a2a.hold(false);
+  await starting.promise;
+  await remove(t, removed.id);
+  release.resolve();
+  await until(() => t.a2a.live(topic.id).length === 0, 'the turn to finish');
+  const input = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.match(input, /continue with this/);
+  assert.ok(input.includes(`${removed.id}（已删除）`));
+  assert.doesNotMatch(input, /withdrawn before delivery/);
+  await t.close();
+});
+
+test('a deleted card stops waiting, refuses updates and stays deleted when the answer handler finishes', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Cards' });
+  const cards = t.host.runtime.get('cards');
+  const from = { kind: 'system', id: 'tester' } as const;
+  writeFileSync(join(topic.dir, 'artifacts', 'option.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  const make = () => cards.send({ topicId: topic.id, from, card: { kind: 'choice', title: 'Choose', options: [{ label: 'A', image: 'artifacts/option.svg' }] } });
+  const pending = make();
+  const url = `${t.host.url}/api/cards/${pending.id}`;
+  assert.deepEqual(cards.pending().map((m) => m.id), [pending.id]);
+  assert.equal((await fetch(`${url}/image/1`)).status, 200);
+  await remove(t, pending.id);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending' }), []);
+  assert.deepEqual(await json(t, '/api/cards'), []);
+  const answer = await fetch(`${url}/answer`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ rev: 0, picked: ['1'] }) });
+  assert.equal(answer.status, 404);
+  assert.equal((await fetch(`${url}/image/1`)).status, 404);
+  const notFound = { status: 404, message: '没有这张卡' };
+  assert.throws(() => cards.update(pending.id, { title: 'Update' }), notFound);
+  assert.throws(() => cards.close(pending.id), notFound);
+  assert.throws(() => cards.report(pending.id, {}), notFound);
+
+  const result = Promise.withResolvers<{ ok: boolean }>();
+  consumeCards(t, from.id, () => result.promise);
+  const answered = make();
+  cards.answer(answered.id, owner.id, { rev: 0, picked: ['1'] });
+  await remove(t, answered.id);
+  assert.throws(() => t.messages.revise(answered.id, { content: 'do not restore', parts: [] }), /no such message/);
+  result.resolve({ ok: true });
+  const log = join(t.home, 'logs', 'host.log');
+  await until(() => readFileSync(log, 'utf8').includes(`the outcome of ${answered.id} could not be written`), 'the deleted card to refuse the late report');
+  assert.deepEqual(t.messages.withPart({ type: 'card' }), []);
+  assert.deepEqual(t.messages.page(topic.id), []);
+  await t.close();
+});
+
+test('message tools, prompt references, plans and memory hide the body and attachment paths of a deleted message', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Distinct Author', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Sources' });
+  const planHome = t.topics.create({ title: 'Plans' });
+  const attachment = 'attachments/hidden-file.txt';
+  mkdirSync(join(topic.dir, 'attachments'));
+  writeFileSync(join(topic.dir, attachment), 'kept file');
+  const hidden = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, content: 'obsolete clue [附件1]', attachments: [attachment], to: [ann.id] });
+  const survivor = t.messages.publish({ topicId: topic.id, from: owner, content: 'visible reply', replyTo: hidden.id, thread: hidden.id });
+  const tool = await memberTool(t, topic.id, ann);
+  const entry = t.host.runtime.get('entry');
+  await entry.invoke('plans.note', { topic: planHome.id, title: 'A future task', message: hidden.id });
+  await t.host.runtime.get('memory').rebuild();
+  const before = await search(t, 'obsolete clue');
+  assert.ok(before.hits.some((hit) => hit.id === hidden.id));
+  assert.ok(before.hits.some((hit) => hit.id === `page:${planHome.id}:plans`), 'memory indexed the source preview too');
+  await remove(t, hidden.id);
+  assert.deepEqual((await search(t, 'obsolete clue')).hits, [], 'the plan page index no longer carries the deleted excerpt');
+
+  assert.deepEqual(await tool('message_get', { ids: [hidden.id] }), { text: `${hidden.id}：这条消息已删除`, isError: false });
+  const history = await tool('topic_read', { after: 0 });
+  assert.match(history.text, /visible reply/);
+  assert.doesNotMatch(history.text, /obsolete clue|hidden-file\.txt|Distinct Author/);
+  const prompt = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, messages: [survivor], addressed: [survivor.id], append: false })).join('\n');
+  assert.ok(prompt.includes(`${hidden.id}（已删除）`));
+  assert.doesNotMatch(prompt, /obsolete clue|hidden-file\.txt|Distinct Author/);
+  const plans = await json<{ source: string }[]>(t, '/api/plans');
+  assert.equal(plans[0]?.source, '（原消息已删除）');
+  assert.match(String(await entry.say('topics.about', { id: planHome.id }, {})), /原消息已删除/);
+  assert.equal(readFileSync(join(topic.dir, attachment), 'utf8'), 'kept file');
+  await t.close();
+});
+
+test('conversation search can include the topic and its ancestors', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const existing = t.topics.list().map(({ id }) => id);
+  const parent = t.topics.create({ title: 'Parent' });
+  const child = t.topics.create({ title: 'Child', parentId: parent.id });
+  const other = t.topics.create({ title: 'Other' });
+  t.messages.publish({ topicId: parent.id, from: owner, content: 'ancestor needle' });
+  t.messages.publish({ topicId: child.id, from: owner, content: 'child needle' });
+  t.messages.publish({ topicId: other.id, from: owner, content: 'other needle' });
+  const find = (params: Record<string, string>) =>
+    json<ReturnType<Messages['search']>>(t, '/api/messages/search?' + new URLSearchParams({ q: 'needle', ...params }));
+  const own = await find({ topicId: child.id });
+  assert.deepEqual(new Set(own.hits.map((hit) => hit.topicId)), new Set([child.id]));
+  const chain = await find({ topicId: child.id, scope: 'lineage' });
+  assert.deepEqual(new Set(chain.hits.map((hit) => hit.topicId)), new Set([parent.id, child.id]));
+  const all = await find({});
+  assert.deepEqual(new Set(all.hits.map((hit) => hit.topicId)), new Set([parent.id, child.id, other.id]));
+  assert.deepEqual(t.topics.scopeIds(child.id, 'topic'), [child.id]);
+  assert.deepEqual(new Set(t.topics.scopeIds(child.id, 'lineage')), new Set([parent.id, child.id]));
+  assert.deepEqual(new Set(t.topics.scopeIds(child.id, 'all')), new Set([...existing, parent.id, child.id, other.id]));
+});
+
+test('closeReply advances createdAt to publish time and search indexes relay parts', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'Order' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const open = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_order' });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const mid = t.messages.publish({ topicId: topic.id, from: owner, content: 'middle message' });
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const closed = t.messages.closeReply(open.id, {
+    content: 'wrapped up',
+    parts: [{ type: 'reference', dir: 'out', address: 'chat-top_dest/msg_dest', title: 'DestinationAlpha', recipients: ['Dex'], summary: 'handover beta' }],
+    status: 'completed',
+  });
+  assert.ok(closed.seq! > mid.seq!, 'reply gets seq after middle message');
+  assert.ok(closed.createdAt > open.createdAt && closed.createdAt >= mid.createdAt, 'reply createdAt advances to publish time');
+  const found = t.messages.search({ topicId: topic.id, q: 'handover beta' });
+  assert.deepEqual(found.hits.map((hit) => hit.id), [closed.id]);
+});
+
+test('withPart maintains message_parts via SQLite triggers, uses the covering index and rebuilds from channel files when shape is missing', async (ctx) => {
+  const t = await testHost();
+  let reopened: Awaited<ReturnType<typeof testHost>> | undefined;
+  ctx.after(async () => {
+    await reopened?.close();
+    await t.close();
+  });
+  const topicA = t.topics.create({ title: 'Parts A' });
+  const topicB = t.topics.create({ title: 'Parts B' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+
+  const pendingCard = t.messages.publish({
+    topicId: topicA.id,
+    from: { kind: 'system', id: 'tester' },
+    content: 'Choose A',
+    parts: [{ type: 'card', kind: 'choice', title: 'Choose A', options: [{ id: '1', label: 'A' }], rev: 0, state: 'pending' }],
+  });
+  const otherCard = t.messages.publish({
+    topicId: topicB.id,
+    from: { kind: 'system', id: 'tester' },
+    content: 'Choose B',
+    parts: [{ type: 'card', kind: 'choice', title: 'Choose B', options: [{ id: '1', label: 'B' }], rev: 0, state: 'pending' }],
+  });
+
+  // Processing reply with two card parts in different states must not duplicate rows when state is omitted.
+  const open = t.messages.openReply({ topicId: topicA.id, memberId: ann.id, turnId: 'turn_parts' });
+  t.messages.checkpointReply(open.id, [
+    { type: 'card', kind: 'choice.ask', ask: 'a1', title: 'Done ask', options: [{ id: '1', label: 'Allow' }], rev: 1, state: 'answered' },
+    { type: 'card', kind: 'choice.ask', ask: 'a2', title: 'Pending ask', options: [{ id: '1', label: 'Allow' }], rev: 0, state: 'pending' },
+  ]);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending' }).map((m) => m.id), [pendingCard.id, otherCard.id, open.id]);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [pendingCard.id, open.id]);
+  assert.deepEqual(t.messages.withPart({ type: 'card', topicId: topicA.id }).map((m) => m.id), [pendingCard.id, open.id]);
+
+  // Closing the reply clears pending state in the index; discarding drops the entry completely.
+  t.messages.closeReply(open.id, {
+    content: 'done',
+    parts: [{ type: 'card', kind: 'choice.ask', ask: 'a2', title: 'Closed ask', options: [{ id: '1', label: 'Allow' }], rev: 1, state: 'closed' }],
+    status: 'completed',
+  });
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending' }).map((m) => m.id), [pendingCard.id, otherCard.id]);
+
+  const discarded = t.messages.openReply({ topicId: topicA.id, memberId: ann.id, turnId: 'turn_discard' });
+  t.messages.checkpointReply(discarded.id, [
+    { type: 'card', kind: 'choice.ask', ask: 'a3', title: 'Temp ask', options: [{ id: '1', label: 'Allow' }], rev: 0, state: 'pending' },
+  ]);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [pendingCard.id, discarded.id]);
+  t.messages.discardReply(discarded.id);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [pendingCard.id]);
+
+  // Revising a card from pending to answered updates the index; deleting removes it.
+  t.messages.revise(pendingCard.id, {
+    content: 'Answered A',
+    parts: [{ type: 'card', kind: 'choice', title: 'Choose A', options: [{ id: '1', label: 'A' }], rev: 1, state: 'answered' }],
+  });
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending' }).map((m) => m.id), [otherCard.id]);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'answered', topicId: topicA.id }).map((m) => m.id), [pendingCard.id]);
+  t.messages.remove(pendingCard.id, owner.id);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'answered', topicId: topicA.id }), []);
+
+  const { db } = t.host.runtime.get('store');
+  const plan = db.prepare(`
+    EXPLAIN QUERY PLAN
+    SELECT * FROM messages
+    WHERE id IN (SELECT message_id FROM message_parts WHERE type = ? AND state = ? AND (? IS NULL OR topic_id = ?))
+      AND deleted_at IS NULL
+    ORDER BY created_at, rowid
+  `).all('card', 'pending', null, null) as { detail: string }[];
+  assert.ok(plan.some((row) => row.detail.includes('USING COVERING INDEX message_parts_lookup')), JSON.stringify(plan));
+
+  const planAny = db.prepare(`
+    EXPLAIN QUERY PLAN
+    SELECT * FROM messages
+    WHERE id IN (SELECT message_id FROM message_parts WHERE type = ? AND (? IS NULL OR topic_id = ?))
+      AND deleted_at IS NULL
+    ORDER BY created_at, rowid
+  `).all('card', null, null) as { detail: string }[];
+  assert.ok(planAny.some((row) => row.detail.includes('USING COVERING INDEX message_parts_lookup')), JSON.stringify(planAny));
+  const planDelete = db.prepare('EXPLAIN QUERY PLAN DELETE FROM message_parts WHERE message_id = ?').all(otherCard.id) as { detail: string }[];
+  assert.ok(planDelete.some((row) => row.detail.includes('USING INDEX message_parts_message')), JSON.stringify(planDelete));
+
+  // Missing state stays distinct from empty string, and null/omitted match any state.
+  const stateless = t.messages.publish({
+    topicId: topicA.id,
+    from: owner,
+    content: 'stateless text',
+    parts: [{ type: 'text', text: 'first' }, { type: 'text', text: 'second' }],
+  });
+  const emptyState = t.messages.publish({
+    topicId: topicA.id,
+    from: owner,
+    content: 'empty state card',
+    parts: [{ type: 'card', kind: 'choice', title: 'Empty', options: [{ id: '1', label: 'A' }], rev: 0, state: '' as never }],
+  });
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM message_parts WHERE message_id = ?').get(stateless.id) as { n: number }).n, 1);
+  assert.deepEqual(t.messages.withPart({ type: 'text', topicId: topicA.id }).map((m) => m.id), [stateless.id]);
+  assert.deepEqual(t.messages.withPart({ type: 'text', state: null as unknown as string, topicId: topicA.id }).map((m) => m.id), [stateless.id]);
+  assert.deepEqual(t.messages.withPart({ type: 'text', state: '', topicId: topicA.id }), []);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: '', topicId: topicA.id }).map((m) => m.id), [emptyState.id]);
+
+  // Direct SQL updates on messages.parts keep message_parts in sync via triggers without caller cooperation.
+  const direct = t.messages.publish({ topicId: topicA.id, from: owner, content: 'plain' });
+  db.prepare('UPDATE messages SET parts = ? WHERE id = ?').run(
+    JSON.stringify([{ type: 'card', kind: 'choice', title: 'Direct', options: [{ id: '1', label: 'A' }], rev: 0, state: 'pending' }]),
+    direct.id,
+  );
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [direct.id]);
+  db.prepare('UPDATE messages SET parts = ? WHERE id = ?').run('[]', direct.id);
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }), []);
+
+  // Missing message_parts triggers the unified rebuild from channel files on startup.
+  await t.close(true);
+  const offlineDb = new DatabaseSync(join(t.home, 'hostlet.db'));
+  offlineDb.exec('DROP TABLE message_parts');
+  offlineDb.close();
+  reopened = await testHost(t.home);
+  assert.deepEqual(reopened.messages.withPart({ type: 'card', state: 'pending' }).map((m) => m.id), [otherCard.id]);
+  assert.deepEqual(reopened.messages.withPart({ type: 'card', state: 'closed', topicId: topicA.id }).map((m) => m.id), [open.id]);
+  assert.deepEqual(reopened.messages.withPart({ type: 'card', state: 'answered' }), []);
+  assert.deepEqual(reopened.messages.withPart({ type: 'text', state: '', topicId: topicA.id }), []);
+  assert.deepEqual(reopened.messages.withPart({ type: 'text', state: null as unknown as string, topicId: topicA.id }).map((m) => m.id), [stateless.id]);
+  assert.deepEqual(reopened.messages.withPart({ type: 'card', state: '', topicId: topicA.id }).map((m) => m.id), [emptyState.id]);
+});
+
+test('first rebuild on an older database preserves in-progress replies and checkpoints for turn recovery', async (ctx) => {
+  const first = await testHost();
+  let reopened: Awaited<ReturnType<typeof testHost>> | undefined;
+  ctx.after(async () => {
+    await reopened?.close();
+    await first.close();
+  });
+  const topic = first.topics.create({ title: 'Upgrade recovery' });
+  const reopenTopic = first.topics.create({ title: 'Reopened checkpoint' });
+  const ann = first.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+
+  // Running turn that checkpoints a tool part before stopping, while the reply is not yet in channel.jsonl.
+  first.say(topic.id, `${mention('ann')} slow\n!tool\n!slow 500`);
+  await until(() => {
+    const live = first.a2a.live(topic.id)[0];
+    return !!live?.dispatchedAt && (first.messages.stored(live.messageId)?.parts.some((p) => p.type === 'tool') ?? false);
+  }, 'running turn to checkpoint before stop');
+  const live = first.a2a.live(topic.id)[0]!;
+  const priorReplyId = live.messageId;
+  const priorTurnId = live.turnId;
+
+  // Positioned failed reply reopened for a new attempt with a SQLite-only checkpoint.
+  const positioned = first.messages.openReply({ topicId: reopenTopic.id, memberId: ann.id, turnId: 'turn_old' });
+  first.messages.closeReply(positioned.id, { content: 'first try', parts: [{ type: 'text', text: 'first try' }], status: 'failed', reason: 'boom' });
+  first.messages.reopenReply(positioned.id, 'turn_reopened');
+  const reopenedParts: Part[] = [
+    { type: 'text', text: 'first try' },
+    { type: 'text', text: 'second attempt checkpoint' },
+  ];
+  first.messages.checkpointReply(positioned.id, reopenedParts);
+  await first.close(true);
+
+  const channelRaw = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8');
+  assert.ok(!channelRaw.includes(priorReplyId), 'in-progress reply is not yet in channel.jsonl');
+
+  // Simulate an older hostlet.db without message_parts or triggers.
+  const offlineDb = new DatabaseSync(join(first.home, 'hostlet.db'));
+  offlineDb.exec('DROP TRIGGER IF EXISTS messages_parts_ai; DROP TRIGGER IF EXISTS messages_parts_au; DROP TRIGGER IF EXISTS messages_parts_ad; DROP TABLE IF EXISTS message_parts');
+  offlineDb.close();
+
+  reopened = await testHost(first.home);
+  const recovered = reopened.messages.get(priorReplyId);
+  assert.ok(recovered, 'first rebuild keeps the in-progress reply');
+  assert.equal(recovered.id, priorReplyId);
+  assert.equal(recovered.seq, 2);
+  assert.ok(recovered.parts.some((p) => p.type === 'tool'), 'checkpointed tool part survives rebuild');
+
+  const priorTurnRow = reopened.host.runtime.get('store').db
+    .prepare('SELECT status, reply_id FROM a2a_turns WHERE id = ?')
+    .get(priorTurnId) as { status: string; reply_id: string } | undefined;
+  assert.deepEqual({ ...priorTurnRow }, { status: 'interrupted', reply_id: priorReplyId });
+
+  await until(() => reopened!.messages.get(priorReplyId)?.status === 'completed', 'the interrupted reply to resume with the same id', 6000);
+  const finished = reopened.messages.get(priorReplyId)!;
+  assert.equal(finished.seq, 2);
+  assert.ok(finished.parts.some((p) => p.type === 'tool'));
+
+  // Reopened positioned reply also kept its SQLite-only checkpoint and new turn id instead of reverting to channel.jsonl.
+  const reopenedAfter = reopened.messages.get(positioned.id)!;
+  assert.equal(reopenedAfter.seq, 1);
+  assert.equal(reopenedAfter.turnId, 'turn_reopened');
+  assert.equal(reopenedAfter.status, 'failed');
+  assert.deepEqual(reopenedAfter.parts, reopenedParts);
+});
+
+test('withPart and cards.pending keep insertion order for same-millisecond writes with reverse-sorted ids', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'Same-ms card order' });
+  const { db } = t.host.runtime.get('store');
+  const sameMs = 1_700_000_000_000;
+  const parts = JSON.stringify([{ type: 'card', kind: 'choice', title: 'Tie', options: [{ id: '1', label: 'A' }], rev: 0, state: 'pending' }]);
+  const insert = db.prepare(`
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, attachments, content, parts, read_ids, created_at)
+    VALUES (?, ?, ?, 'system', 'tester', '[]', '[]', 'Tie', ?, '[]', ?)
+  `);
+  insert.run('msg_z_first', topic.id, 1, parts, sameMs);
+  insert.run('msg_a_second', topic.id, 2, parts, sameMs);
+
+  assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topic.id }).map((m) => m.id), ['msg_z_first', 'msg_a_second']);
+  assert.deepEqual(t.messages.withPart({ type: 'card', topicId: topic.id }).map((m) => m.id), ['msg_z_first', 'msg_a_second']);
+  assert.deepEqual(t.host.runtime.get('cards').pending({ topicId: topic.id }).map((m) => m.id), ['msg_z_first', 'msg_a_second']);
+});

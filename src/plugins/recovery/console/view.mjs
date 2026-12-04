@@ -1,0 +1,46 @@
+export default function (ui) {
+  let shown = false, status, error = '', request = 0;
+  function read() {
+    const reading = ++request;
+    void ui.request('GET', '/api/recovery').then(result => {
+      if (reading !== request) return;
+      status = result;
+      error = '';
+      render(true);
+    }, failure => {
+      if (reading !== request || ui.signal.aborted) return;
+      error = failure.message;
+      render(true);
+    });
+  }
+  return {
+    update() {
+      const active = vmRead('plugin:ops/dashboard')?.tab === 'performance';
+      if (active === shown) return;
+      shown = active;
+      if (active) read();
+    },
+    events: { 'recovery.changed'() { if (shown) read(); } },
+    actions: { reload: read },
+    models: {
+      status() {
+        if (!status || error) return { error, loading: !error };
+        const time = at => at == null ? '—' : new Date(at).toLocaleString(ui.lang());
+        return {
+          status: [
+            { k: ui.t('network'), v: ui.t(status.outage ? 'outage' : 'ready'), tone: status.outage ? 'warn' : '' },
+            { k: ui.t('pending'), v: String(status.items.length) },
+            { k: ui.t('last'), v: time(status.lastProbeAt) },
+            { k: ui.t('next'), v: time(status.nextProbeAt) },
+          ],
+          hasItems: status.items.length > 0,
+          items: status.items.map(item => ({
+            id: item.replyId, topic: hlTopic(item.topicId)?.title ?? item.topicId,
+            sub: [hlMember(item.memberId)?.name ?? item.memberId, time(item.failedAt), item.reason].filter(Boolean).join(' · '),
+            address: 'chat-' + item.topicId + '/' + item.replyId,
+          })),
+        };
+      },
+    },
+  };
+}

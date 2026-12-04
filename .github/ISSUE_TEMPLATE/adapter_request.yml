@@ -1,0 +1,29 @@
+name: CLI Adapter Request
+description: Propose support for another agent CLI or ACP client
+labels: ["adapter", "enhancement"]
+body:
+  - type: input
+    id: cli
+    attributes:
+      label: Agent CLI name & homepage
+      placeholder: "e.g., GitHub Copilot CLI — https://..."
+    validations:
+      required: true
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: Wire protocol / integration mode
+      options:
+        - ACP (Agent Client Protocol)
+        - Official SDK (Node/TS)
+        - JSON-RPC / stdio stream
+        - Not sure yet
+    validations:
+      required: true
+  - type: textarea
+    id: capabilities
+    attributes:
+      label: Key capabilities & quirks
+      description: Auth method, session resume, mid-turn append/steer, quota API, or platform caveats.
+    validations:
+      required: true

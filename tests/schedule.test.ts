@@ -1,0 +1,1327 @@
+import type { When } from 'hostlet/sdk';
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { address } from '../src/core/address.ts';
+import { object } from '../src/core/ops.ts';
+import type { CalendarEvent, Run, Task } from '../src/plugins/schedule/index.ts';
+import { combineDaySpan, describeEventSpan, eventCoversDay, readEventReminder, readEventSpan } from '../src/plugins/schedule/events.ts';
+import { between, describe, lastDue, nextAfter, readWhen } from '../src/plugins/schedule/when.ts';
+import type { Plugin } from '../src/runtime/runtime.ts';
+import { mention, pauseTurnInput, testHost, until } from './helpers.ts';
+
+type Host = Awaited<ReturnType<typeof testHost>>;
+type RunView = Run & { outcome: string; late: boolean };
+
+async function api(t: Host, method: string, path: string, body?: unknown) {
+  const response = await fetch(t.host.url + path, { method, headers: body === undefined ? undefined : { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+  return { status: response.status, body: await response.json() };
+}
+const taskURL = '/api/schedule/tasks';
+const at = (text: string) => new Date(text).getTime();
+const ymd = (day: Date) => [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
+const dayURL = () => '/api/schedule/day?date=' + ymd(new Date());
+const scheduleDir = (home: string) => join(home, 'plugins', 'schedule');
+const tasksFile = (home: string) => join(scheduleDir(home), 'tasks.json');
+const readTasks = (home: string): Task[] => JSON.parse(readFileSync(tasksFile(home), 'utf8'));
+const runsFile = (home: string) => join(scheduleDir(home), 'runs.jsonl');
+const runRows = (home: string): Run[] => existsSync(runsFile(home)) ? readFileSync(runsFile(home), 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : [];
+const message = (id: string, content: string, target = 'owner') => ({ topicId: id, op: 'schedule.remind',
+  args: { id, content, targets: [target] } });
+const nextHour = (): When => ({ kind: 'once', at: Date.now() + 3_600_000 });
+
+async function create(t: Host, fields: object, when = nextHour()): Promise<Task> {
+  const result = await api(t, 'POST', taskURL, { when, ...fields });
+  assert.equal(result.status, 200, JSON.stringify(result.body));
+  return result.body;
+}
+
+async function wake(t: Host, topicId: string, memberId: string, minutes: number) {
+  const [server] = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat().filter((one) => one.name === 'hostlet');
+  const { body } = await apiWithToken(server!.url!, server!.headers!, { minutes, note: 'check again' });
+  const text = body.result.content[0].text;
+  assert.match(text, /已约定/);
+  return /task_\w+/.exec(text)![0];
+}
+
+async function apiWithToken(url: string, headers: Record<string, string>, args: object) {
+  const response = await fetch(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'wake_later', arguments: args } }) });
+  return { body: await response.json() };
+}
+
+test('a reminder with no explicit recipient uses the topic default', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const member = t.members.save({ name: 'Default', handle: 'default', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Reminder conversation', defaultMember: member.id });
+  t.a2a.hold(true);
+  const { status } = await api(t, 'POST', '/api/schedule/remind', { id: topic.id, content: 'Take a look when ready' });
+  assert.equal(status, 200);
+  const [reminder] = t.messages.page(topic.id, { limit: 1 });
+  assert.deepEqual([reminder?.from.id, reminder?.to], ['schedule:reminder', [member.id]]);
+  const explicitEmpty = await api(t, 'POST', '/api/schedule/remind', { id: topic.id, content: 'Another reminder', targets: [] });
+  assert.equal(explicitEmpty.status, 200);
+  assert.deepEqual(t.messages.page(topic.id, { limit: 1 })[0]?.to, [member.id]);
+});
+
+test('when a task is due next follows from its rule: once, every so many minutes, a time of day on every day or on some days of the week', () => {
+  assert.equal(nextAfter({ kind: 'once', at: 1000 }, 999), 1000);
+  assert.equal(nextAfter({ kind: 'once', at: 1000 }, 1000), null, 'a single time that has passed is not due again');
+
+  const every: When = { kind: 'every', minutes: 30, from: at('2026-11-23T10:00') };
+  assert.equal(nextAfter(every, at('2026-11-23T10:00')), at('2026-11-23T10:30'));
+  assert.equal(nextAfter(every, at('2026-11-23T10:29:59')), at('2026-11-23T10:30'));
+  assert.equal(nextAfter(every, at('2026-11-23T10:30')), at('2026-11-23T11:00'));
+  assert.equal(nextAfter(every, at('2026-11-23T08:00')), at('2026-11-23T10:30'), 'not before one step after where it starts');
+  assert.equal(between(every, at('2026-11-23T00:00'), at('2026-11-24T00:00')).length, 27, '10:30 … 23:30');
+  assert.deepEqual(lastDue(every, at('2026-11-23T10:30'), at('2026-11-23T12:10')), { due: at('2026-11-23T12:00'), missed: 3 });
+  assert.deepEqual(lastDue(every, at('2026-11-23T10:30'), at('2026-11-23T10:30:20')), { due: at('2026-11-23T10:30'), missed: 0 });
+
+  const daily: When = { kind: 'daily', time: '09:00' };
+  assert.equal(nextAfter(daily, at('2026-11-23T08:00')), at('2026-11-23T09:00'));
+  assert.equal(nextAfter(daily, at('2026-11-23T09:00')), at('2026-11-24T09:00'));
+  assert.deepEqual(lastDue(daily, at('2026-11-20T09:00'), at('2026-11-23T08:00')), { due: at('2026-11-22T09:00'), missed: 2 });
+
+  const weekly: When = { kind: 'daily', time: '09:00', days: [1, 3] };   // 2026-11-23 is a Monday
+  assert.equal(nextAfter(weekly, at('2026-11-23T09:00')), at('2026-11-25T09:00'));
+  assert.equal(nextAfter(weekly, at('2026-11-25T09:00')), at('2026-11-30T09:00'));
+  assert.equal(between(weekly, at('2026-11-01T00:00'), at('2026-12-01T00:00')).length, 9, 'five Mondays and four Wednesdays');
+
+  const now = at('2026-11-23T12:00');
+  assert.deepEqual(readWhen({ kind: 'once', at: '2026-11-23T18:00' }, now), { kind: 'once', at: at('2026-11-23T18:00') });
+  assert.deepEqual(readWhen({ kind: 'every', minutes: 5 }, now), { kind: 'every', minutes: 5, from: now });
+  assert.deepEqual(readWhen({ kind: 'daily', time: '09:00', days: [3, 1, 1] }, now), { kind: 'daily', time: '09:00', days: [1, 3] });
+  assert.deepEqual(readWhen({ kind: 'daily', time: '09:00', days: [0, 1, 2, 3, 4, 5, 6] }, now), { kind: 'daily', time: '09:00' });
+  for (const bad of [{ kind: 'once', at: now - 1 }, { kind: 'once' }, { kind: 'every', minutes: 0 }, { kind: 'daily', time: '9:00' }, { kind: 'daily', time: '09:00', days: [7] }, { kind: 'daily', time: '09:00', days: [] }, { kind: 'cron', expression: '* * * * *' }, undefined]) {
+    assert.throws(() => readWhen(bad, now), `refused: ${JSON.stringify(bad)}`);
+  }
+  assert.equal(describe({ kind: 'every', minutes: 120, from: 0 }), '每隔 2 小时');
+  assert.equal(describe({ kind: 'every', minutes: 45, from: 0 }), '每隔 45 分钟');
+  assert.equal(describe(daily), '每天 09:00');
+  assert.equal(describe(weekly), '每周一、三 09:00');
+});
+
+test('scheduled operations may be global and both the task and calendar searches use operation metadata', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Reports' });
+  const global = await create(t, { op: 'host.status', about: 'Host health', ref: 'system' });
+  const local = await create(t, { ...message(topic.id, 'check the reports'), about: 'Report reminder' });
+  assert.equal(global.topicId, undefined);
+  assert.deepEqual(global.args, {});
+  assert.deepEqual((await api(t, 'GET', taskURL + '?q=host%20health')).body.map((task: Task) => task.id), [global.id]);
+  assert.deepEqual((await api(t, 'GET', taskURL + '?topic=' + topic.id)).body.map((task: Task) => task.id), [local.id]);
+  const date = ymd(new Date(local.next));
+  assert.deepEqual((await api(t, 'GET', '/api/schedule/day?date=' + date + '&q=check%20the%20reports')).body.due.map((run: Run) => run.taskId), [local.id]);
+  assert.deepEqual((await api(t, 'GET', '/api/schedule/days?from=' + date + '&to=' + date + '&topic=' + topic.id)).body, [{ date, tasks: 1 }]);
+  assert.equal((await api(t, 'POST', taskURL, { when: nextHour(), op: 'unknown.op' })).status, 400);
+  assert.equal((await api(t, 'POST', taskURL, { when: nextHour(), op: 'host.status', args: [] })).status, 400);
+  assert.equal((await api(t, 'POST', taskURL, { when: nextHour(), topicId: topic.id, memberId: 'owner', text: 'old action' })).status, 400);
+  await t.close();
+});
+
+test('calendar day counts are enabled distinct tasks still due that day', async () => {
+  const t = await testHost();
+  await create(t, { op: 'host.status', about: 'count-fixture every ten minutes' }, { kind: 'every', minutes: 10, from: Date.now() });
+  const daily = await create(t, { op: 'host.status', about: 'count-fixture daily' }, { kind: 'daily', time: '09:00' });
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  const daysURL = (day: Date) => '/api/schedule/days?from=' + ymd(day) + '&to=' + ymd(day) + '&q=count-fixture';
+  assert.deepEqual((await api(t, 'GET', daysURL(tomorrow))).body, [{ date: ymd(tomorrow), tasks: 2 }]);
+  assert.deepEqual((await api(t, 'GET', daysURL(yesterday))).body, [{ date: ymd(yesterday), tasks: 0 }]);
+  const update = await api(t, 'PATCH', taskURL + '/' + daily.id, { enabled: false });
+  assert.equal(update.status, 200, JSON.stringify(update.body));
+  assert.deepEqual((await api(t, 'GET', daysURL(tomorrow))).body, [{ date: ymd(tomorrow), tasks: 1 }]);
+  await t.close();
+});
+
+test('wake_later uses a built-in message operation and reaches the requesting member', async () => {
+  const t = await testHost();
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Reminder' });
+  const id = await wake(t, topic.id, member.id, 0);
+  await until(() => runRows(t.home).some(({ taskId, ok }) => taskId === id && ok), 'the reminder to dispatch');
+  const run = (await api(t, 'GET', dayURL())).body.ran.find((row: Run) => row.taskId === id) as RunView;
+  assert.deepEqual([run.by, run.op, run.args.targets, run.outcome], [member.id, 'schedule.remind', [member.id], 'completed']);
+  assert.equal(run.args.from, undefined);
+  assert.match(run.open!, new RegExp('^chat-' + topic.id + '/msg_'));
+  assert.match(t.history(topic.id)[0]!, /^reminder: 到你约定的时间了。.*check again/);
+  await t.close();
+});
+
+test('wake_later keeps the floor of its originating turn across a host restart', async (test) => {
+  const t = await testHost();
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Floor reminder' });
+  const resume = pauseTurnInput(t);
+  test.after(resume);
+  const root = t.say(topic.id, `${mention('ann')} 之后继续\n!say NO_REPLY`).message;
+  const id = await wake(t, topic.id, member.id, 60);
+  assert.equal(readTasks(t.home).find((task) => task.id === id)?.args.thread, root.id);
+  resume();
+  await until(() => t.a2a.live(topic.id).length === 0, 'the originating turn to finish');
+  await t.close(true);
+
+  const restarted = await testHost(t.home);
+  const run = await api(restarted, 'POST', taskURL + '/' + id + '/run');
+  assert.equal(run.status, 200, JSON.stringify(run.body));
+  const reminder = restarted.messages.page(topic.id).find((m) => m.from.id === 'schedule:reminder');
+  assert.deepEqual([reminder?.thread, reminder?.to], [root.id, [member.id]]);
+  await until(() => restarted.a2a.live(topic.id).length === 0, 'the reminder turn to finish');
+  const reply = restarted.messages.page(topic.id).at(-1)!;
+  assert.deepEqual([reply.thread, reply.replyTo], [root.id, reminder!.id]);
+  await restarted.close();
+});
+
+test('a member-owned task uses the member operation permissions when an owner edits its binding', async () => {
+  const calls: unknown[] = [];
+  const fixture: Plugin = {
+    name: 'scheduled-member-identity', needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('identity_fixture', 'schedule test'));
+      ctx.effect(entry.op({
+        name: 'identity_fixture.capture', about: 'Capture the caller', agent: true, topic: 'id',
+        input: object({ id: { type: 'string' } }, ['id']),
+        http: ['POST', '/api/plugins/identity_fixture/capture'],
+        run({ id }, caller) { calls.push([id, caller.member?.id, caller.topicId]); },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [fixture]);
+  const topic = t.topics.create({ title: 'Here' });
+  const other = t.topics.create({ title: 'Elsewhere' });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const id = await wake(t, topic.id, member.id, 60);
+  const path = taskURL + '/' + id;
+  assert.equal((await api(t, 'PATCH', path, { op: 'identity_fixture.capture', args: {} })).status, 200);
+  assert.equal((await api(t, 'POST', path + '/run')).status, 200);
+  assert.deepEqual(calls, [[topic.id, member.id, topic.id]]);
+  assert.equal((await api(t, 'PATCH', path, { args: { id: other.id } })).status, 200);
+  assert.match((await api(t, 'POST', path + '/run')).body.error, /不带 id/);
+  assert.equal(calls.length, 1);
+  await t.close();
+});
+
+test('an asynchronous operation records its start and completion, keeps its next time, and refuses overlap', async () => {
+  let finish!: (result: { open: string }) => void;
+  const work = new Promise<{ open: string }>((resolve) => { finish = resolve; });
+  const fixture: Plugin = {
+    name: 'scheduled-async-operation', needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('async_fixture', 'schedule test'));
+      ctx.effect(entry.op({ name: 'async_fixture.run', about: 'Run async work', http: ['POST', '/api/plugins/async_fixture/run'], run: () => work }));
+    },
+  };
+  const t = await testHost(undefined, [fixture]);
+  const task = await create(t, { op: 'async_fixture.run' }, { kind: 'every', minutes: 20, from: Date.now() });
+  const path = taskURL + '/' + task.id;
+  assert.equal((await api(t, 'PATCH', path, { enabled: false })).status, 200);
+  const running = api(t, 'POST', path + '/run');
+  await until(() => runRows(t.home).some(({ taskId }) => taskId === task.id), 'start record');
+  const startedId = runRows(t.home).find(({ taskId }) => taskId === task.id)!.id;
+  // Running state appears on the task row above; the day's run history lists only finished records.
+  const activeTask = (await api(t, 'GET', taskURL)).body.find((one: Task & { running?: boolean }) => one.id === task.id);
+  assert.equal(activeTask.running, true);
+  assert.deepEqual((await api(t, 'GET', dayURL())).body.ran, []);
+  assert.equal((await api(t, 'DELETE', '/api/schedule/runs/' + startedId)).status, 409);
+  assert.equal((await api(t, 'POST', path + '/run')).status, 409);
+  finish({ open: 'schedule' });
+  const result = await running;
+  assert.deepEqual([result.status, result.body.id, result.body.outcome, result.body.open], [200, startedId, 'completed', 'schedule']);
+  const [finished] = (await api(t, 'GET', dayURL())).body.ran as RunView[];
+  assert.deepEqual([finished!.id, finished!.manual, finished!.outcome, finished!.open], [startedId, true, 'completed', 'schedule']);
+  assert.deepEqual(runRows(t.home).map(({ id, ok }) => [id, ok]), [[startedId, undefined], [startedId, true]]);
+  const taskAfter = readTasks(t.home).find(({ id }) => id === task.id)!;
+  assert.deepEqual([taskAfter.enabled, taskAfter.next], [false, task.next]);
+  const taskViewAfter = (await api(t, 'GET', taskURL)).body.find((one: Task & { running?: boolean; last?: RunView }) => one.id === task.id);
+  assert.equal(taskViewAfter.running, false);
+  assert.equal(taskViewAfter.last?.id, startedId);
+  await t.close();
+});
+
+test('scheduled background commands record dispatch and keep their process result in the background history', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Command output' });
+  const command = `node -e "console.log(['hello', 'from', 'the', 'topic'].join(' '))"`;
+  const task = await create(t, { op: 'instances.job_start', args: { topicId: topic.id, command }, topicId: topic.id });
+  const dispatched = await api(t, 'POST', taskURL + '/' + task.id + '/run');
+  assert.deepEqual([dispatched.status, dispatched.body.ok, dispatched.body.open], [200, true, address.topic(topic.id)]);
+  await until(() => t.history(topic.id).some((line) => line.includes('hello from the topic')), 'background completion');
+  const { body: [job] } = await api(t, 'GET', '/api/jobs?topic=' + topic.id + '&history=true');
+  assert.deepEqual([job.status, job.code, job.memberId], ['completed', 0, 'owner']);
+  assert.equal(runRows(t.home).filter(({ taskId }) => taskId === task.id).length, 2);
+  await t.close();
+});
+
+test('automatic failure disables the task and notifies the owner, while manual failure is recorded quietly', async ({ mock }) => {
+  const t = await testHost();
+  const now = Date.now();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const topic = t.topics.create({ title: 'Removed recipient' });
+  const task = await create(t, { ...message(topic.id, 'test failure', 'removed-member'), about: 'Notification setup' }, { kind: 'every', minutes: 1, from: now });
+  const path = taskURL + '/' + task.id;
+  assert.equal((await api(t, 'POST', path + '/run')).status, 400);
+  const notices = t.host.runtime.get('notices');
+  assert.equal(notices.list().some((n) => n.key === 'schedule:' + task.id), false);
+  mock.timers.tick(60_000);
+  const tasks = (await api(t, 'GET', taskURL)).body;
+  assert.equal(tasks.find(({ id }: Task) => id === task.id).enabled, false);
+  assert.match(notices.list().find((n) => n.key === 'schedule:' + task.id)!.text, /执行失败.*成员已经不在了.*已停用.*Notification setup/);
+  assert.equal(t.history(topic.id).length, 0);
+  mock.timers.reset();
+  await t.close();
+});
+
+test('an archived topic skips due invocations and a recurring task advances, while manual attempts report the archive', async ({ mock }) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Archived topic' });
+  const now = Date.now();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const input = message(topic.id, 'archived');
+  const task = await create(t, input, { kind: 'every', minutes: 1, from: now });
+  const once = await create(t, input, { kind: 'once', at: now + 10_000 });
+  t.topics.archive(topic.id);
+  mock.timers.tick(60_000);
+  const tasks = readTasks(t.home);
+  assert.equal(tasks.some(({ id }) => id === once.id), false);
+  assert.equal(tasks.find(({ id }) => id === task.id)!.next, now + 120_000);
+  assert.deepEqual(runRows(t.home), []);
+  const path = taskURL + '/' + task.id;
+  for (const [method, url, body] of [['POST', path + '/run', undefined], ['PATCH', path, { enabled: false }], ['POST', taskURL, { ...input, when: nextHour() }]] as const) {
+    const result = await api(t, method, url, body);
+    assert.deepEqual([result.status, result.body.error], [400, '主题已归档']);
+  }
+  mock.timers.reset();
+  await t.close();
+});
+
+test('restart reports unfinished operations and makes up the most recent overdue occurrence', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Make up a reminder' });
+  const now = Date.now();
+  const task = await create(t, message(topic.id, 'scheduled reminder'), { kind: 'every', minutes: 1, from: now - 5 * 60_000 });
+  const stored = readTasks(t.home);
+  stored.find(({ id }) => id === task.id)!.next = now - 4 * 60_000;
+  const interrupted: Run = { ...message(topic.id, 'previous run'), by: 'owner', id: 'run_unfinished', taskId: task.id, at: now, due: now };
+  await t.close(true);
+  writeFileSync(tasksFile(t.home), JSON.stringify(stored));
+  writeFileSync(runsFile(t.home), JSON.stringify(interrupted) + '\n');
+
+  const reopened = await testHost(t.home);
+  const { body } = await api(reopened, 'GET', dayURL());
+  assert.deepEqual([body.ran[0].outcome, body.ran[0].error], ['failed', '宿主重启，操作中断']);
+  await until(() => runRows(t.home).some(({ ok }) => ok), 'one overdue invocation', 6000);
+  const sent = runRows(t.home).filter(({ ok }) => ok);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0]!.missed, 4);
+  assert.equal(reopened.history(topic.id).length, 1);
+  await reopened.close();
+});
+
+test('a registered operation hangs off its plugin and keeps the saved schedule through both plugins restarting', async () => {
+  const t = await testHost();
+  const registered = async (host: Host) => (await api(host, 'GET', taskURL)).body.find((task: Task) => task.key === 'plugin:signals:refresh') as Task | undefined;
+  const task = (await registered(t))!;
+  assert.deepEqual(task.when, { kind: 'daily', time: '09:00' });
+  const [system] = t.topics.children(null);
+  assert.equal(system?.title, '系统');
+  assert.equal(system?.system, true);
+  const inbox = t.topics.children(system.id).find(({ plugin }) => plugin === 'signals')!;
+  assert.equal(inbox?.title, '信号');
+  assert.equal(inbox.pinned, true);
+  assert.deepEqual(inbox.view, { main: 'signals.inbox', panel: 'chat', args: { defaultScope: 'all' } });
+  assert.deepEqual([task.op, task.about, task.ref, task.topicId, task.args], ['signals.refresh', '定时刷新信号源', `chat-${inbox.id}`, undefined, {}]);
+  t.topics.update(inbox.id, { title: '订阅' });
+  const patch = await api(t, 'PATCH', taskURL + '/' + task.id, { when: { kind: 'every', minutes: 120 }, enabled: false });
+  assert.equal(patch.status, 200);
+  const verify = async (host: Host) => {
+    const row = (await registered(host))!;
+    assert.deepEqual([row.id, row.when, row.next, row.enabled], [task.id, patch.body.when, patch.body.next, false]);
+    assert.equal(row.ref, task.ref);
+    assert.equal(readTasks(host.home).filter(({ key }) => key === task.key).length, 1);
+    assert.deepEqual(host.topics.children(system.id).filter(({ plugin }) => plugin === 'signals').map(({ id, title }) => ({ id, title })), [{ id: inbox.id, title: '订阅' }]);
+  };
+  await t.host.runtime.disable('signals');
+  assert.equal(await registered(t), undefined);
+  await t.host.runtime.enable('signals');
+  await verify(t);
+  const { runtime } = t.host;
+  await runtime.disable('schedule');
+  const signals = runtime.list().find(({ name }) => name === 'signals')!;
+  assert.equal(signals.state, 'waiting');
+  assert.deepEqual(signals.waitingFor, ['schedule']);
+  assert.equal(runtime.get('entry').ops().ops.some(({ name }) => name === 'signals.refresh'), false);
+  await runtime.enable('schedule');
+  assert.equal(runtime.list().find(({ name }) => name === 'signals')!.state, 'started');
+  assert.equal(runtime.get('entry').ops().ops.some(({ name }) => name === 'signals.refresh'), true);
+  await verify(t);
+  await t.close(true);
+  const reopened = await testHost(t.home);
+  await verify(reopened);
+  await reopened.close();
+});
+
+test('the schedule uses shared search and a mode select, with tasks above the selected day', () => {
+  const fragment = JSON.parse(readFileSync(new URL('../src/plugins/schedule/console/pdl.json', import.meta.url), 'utf8'));
+  const blocks = fragment.views['hl.schedule'].blocks;
+  const bar = blocks[0];
+  assert.equal(bar.type, 'toolbar');
+  assert.deepEqual([bar.items[0].type, bar.items[0].use, bar.items[0].props], ['component', 'labelSearch', '$.search']);
+  const modes = blocks[1].items.find((item: { id?: string }) => item.id === 'hl-sched-mode');
+  assert.equal(modes.type, 'select');
+  assert.equal(modes.options, '$.modes');
+  assert.equal(modes.value, '$.mode');
+  const [tasks, day] = blocks.filter((block: { type: string }) => block.type === 'section');
+  assert.deepEqual([tasks.blocks[0].id, day.title], ['hl-sched-tasks', '$.dayTitle']);
+  // The unified section keeps selected-day events and tasks in one list with aligned status and conditional switch.
+  const taskRow = tasks.blocks[0].row;
+  assert.equal(taskRow.inline, undefined);
+  assert.equal(taskRow.swap, undefined);
+  assert.ok(taskRow.aside[0].some((p: { text?: string }) => p.text === '@state'));
+  assert.deepEqual(taskRow.cols.map((c: { w?: string; when?: string }) => [c.w, c.when]), [['ctl', '@isTask']]);
+  assert.deepEqual(
+    taskRow.acts.map((a: { icon: string; when?: string }) => [a.icon, a.when]),
+    [['jump', '@go'], ['play', '@isTask'], ['edit', '@isEvent'], ['edit', '@isTask'], ['delete', '@isEvent'], ['delete', '@isTask']],
+  );
+  // Day history uses the same aside and keeps only the twisty inline.
+  const dayRow = day.blocks[1].row;
+  assert.equal(dayRow.cols, undefined);
+  assert.equal(dayRow.swap, undefined);
+  assert.deepEqual(dayRow.inline.map((p: { variant?: string }) => p.variant), ['twisty']);
+  assert.ok(dayRow.aside[0].some((p: { text?: string }) => p.text === '@state'));
+  assert.deepEqual(dayRow.acts.map((a: { icon: string }) => a.icon), ['jump', 'delete']);
+  assert.ok(Array.isArray(dayRow.expand) && dayRow.expand.some((b: { type: string }) => b.type === 'kv'));
+  // Run panel upcoming schedule row puts its openTab action in hover acts too
+  const runRow = fragment.views['hl.schedule.run'].blocks[1].row;
+  assert.equal(runRow.cols, undefined);
+  assert.deepEqual(runRow.acts.map((a: { act: string }) => a.act), ['openTab']);
+  // Plans expanded trail/mentions rows and Trash rows also keep icon actions in hover acts
+  const plans = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
+  const planRow = plans.rows[plans.views['hl.plans'].blocks.find((block: { id?: string }) => block.id === 'hl-plans')?.row];
+  assert.ok(planRow);
+  assert.ok(planRow.aside[0].some((p: { text?: string }) => p.text === '@state'));
+  const planExpand = planRow.expand;
+  const trail = planExpand.find((block: { from?: string }) => block.from === '@trail');
+  const mentions = planExpand.find((block: { key?: string }) => block.key === '@mentionKey');
+  assert.ok(trail && mentions);
+  assert.equal(trail.row.cols, undefined);
+  assert.deepEqual(trail.row.acts.map((a: { icon: string }) => a.icon), ['jump']);
+  assert.equal(mentions.blocks[0].row.cols, undefined);
+  assert.deepEqual(mentions.blocks[0].row.acts.map((a: { icon: string }) => a.icon), ['jump']);
+  const theme = JSON.parse(readFileSync(new URL('../console/theme/theme.json', import.meta.url), 'utf8'));
+  const trashRow = theme.pdl.views['page.trash'].blocks.find((block: { id?: string }) => block.id === 'hl-trash')?.row;
+  assert.ok(trashRow);
+  assert.equal(trashRow.cols, undefined);
+  assert.deepEqual(trashRow.acts.map((a: { icon: string }) => a.icon), ['undo', 'delete']);
+});
+
+test('the selected day shows finished runs while the task list shows the next execution', async () => {
+  const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
+  const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
+    store: { get: (_key: string, value: string) => value },
+    labelSearchValue: () => ({}),
+    document: { addEventListener() {} },
+    hm: () => '09:00',
+    render() {},
+  });
+  const now = Date.now(), date = ymd(new Date(now));
+  const operation = { op: 'channel.send', at: now, due: now };
+  const schedule = install({
+    t: (key: string) => key,
+    key: (action: string) => action,
+    fail: assert.fail,
+    async request(_method: string, path: string) {
+      if (path.startsWith('/api/schedule/tasks?')) {
+        return [{ ...operation, id: 'task_1', enabled: true, next: now + 3_600_000, when: { kind: 'once' } }];
+      }
+      if (path.startsWith('/api/schedule/day?')) {
+        return {
+          date,
+          events: [{ id: 'evt_1', title: '华山行程', allDay: true, startDate: date, endDate: date, spanText: date, remindState: 'none' }],
+          ran: ['completed', 'failed'].map((outcome) => ({ ...operation, id: outcome, outcome })),
+          due: [{ ...operation, taskId: 'task_1' }],
+          more: 4,
+        };
+      }
+      return [];
+    },
+  });
+  schedule.actions.hlSchedDay({ v: now });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const view = schedule.models.hlSchedule();
+  assert.deepEqual(Array.from(view.items, (row: { id: string; state: string }) => [row.id, row.state]), [
+    ['completed', 'outcompleted'], ['failed', 'outfailed'],
+  ]);
+  assert.deepEqual(
+    Array.from(view.tasks, (row: { id: string; isEvent: boolean; isTask: boolean; state: string }) => [row.id, row.isEvent, row.isTask, row.state]),
+    [['evt_1', true, false, 'evtNoRemind'], ['task_1', false, true, 'waitingNext']],
+  );
+});
+
+test('finished schedule runs can be deleted, follow updated plugin task refs, and expire via schedule.runKeepDays', async () => {
+  const t = await testHost();
+  const signalTask = (await api(t, 'GET', taskURL)).body.find((task: Task) => task.key === 'plugin:signals:refresh') as Task;
+  const now = Date.now();
+  const dayMs = 24 * 60 * 60_000;
+  // Seed one stale-ref historical run from today, one 40-day-old run, and one run with its own open link
+  const staleToday: Run = { id: 'run_stale_today', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', by: 'plugin:signals', due: now - 60_000, at: now - 60_000, ok: true };
+  const expiredOld: Run = { id: 'run_expired_old', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', by: 'plugin:signals', due: now - 40 * dayMs, at: now - 40 * dayMs, ok: true };
+  const recentManual: Run = { id: 'run_recent_del', taskId: signalTask.id, op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: 'plugins/signals', open: 'chat-custom/msg_1', by: 'plugin:signals', due: now - 10 * dayMs, at: now - 10 * dayMs, ok: true };
+  await t.close(true);
+  writeFileSync(runsFile(t.home), [staleToday, expiredOld, recentManual].map((r) => JSON.stringify(r)).join('\n') + '\n');
+
+  // Reopen with default schedule.runKeepDays = 30: 40-day-old run is purged automatically on startup
+  const reopened = await testHost(t.home);
+  assert.deepEqual(runRows(reopened.home).map((r) => r.id).sort(), ['run_recent_del', 'run_stale_today']);
+
+  // Historical plugin run without its own open link inherits the plugin's live task ref (signals topic, not stale plugins/signals)
+  const todayRan = (await api(reopened, 'GET', dayURL())).body.ran as RunView[];
+  const inherited = todayRan.find((r) => r.id === 'run_stale_today')!;
+  assert.equal(inherited.ref, signalTask.ref);
+  assert.notEqual(inherited.ref, 'plugins/signals');
+
+  // A run with its own open link keeps its ref/open intact; lowering runKeepDays to 7 purges the 10-day-old run immediately
+  const tenDayDate = ymd(new Date(recentManual.at));
+  const tenDayRan = (await api(reopened, 'GET', '/api/schedule/day?date=' + tenDayDate)).body.ran as RunView[];
+  assert.equal(tenDayRan.find((r) => r.id === 'run_recent_del')?.open, 'chat-custom/msg_1');
+  const badRes = await api(reopened, 'PUT', '/api/config', { scope: 'plugin:schedule', updates: { runKeepDays: '-1' } });
+  assert.equal(badRes.status, 400);
+  const cfgRes = await api(reopened, 'PUT', '/api/config', { scope: 'plugin:schedule', updates: { runKeepDays: '7' } });
+  assert.equal(cfgRes.status, 200);
+  assert.deepEqual(runRows(reopened.home).map((r) => r.id), ['run_stale_today']);
+
+  // Deleting a finished run removes it from memory and disk; deleting missing returns 404
+  assert.equal((await api(reopened, 'DELETE', '/api/schedule/runs/run_stale_today')).status, 200);
+  assert.deepEqual((await api(reopened, 'GET', dayURL())).body.ran, []);
+  assert.deepEqual(runRows(reopened.home), []);
+  assert.equal((await api(reopened, 'DELETE', '/api/schedule/runs/run_stale_today')).status, 404);
+  await reopened.close();
+});
+
+test('members can request schedule.create, update, run and run_remove for owner approval while preserving G1 boundaries', async (suite) => {
+  let t = await testHost();
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '托业备考' });
+  const other = t.topics.create({ title: '其他主题' });
+  const restricted = t.topics.create({ title: '限定主题' });
+  t.topics.update(restricted.id, { members: [bob.id] });
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ask = (op: string, args: object, topicId = topic.id) =>
+    entry.say(op, args, { member: ann, topicId, why: '按机主要求设置日程' }) as Promise<string>;
+  const approveLatest = async () => {
+    const pending = cards.pending({ topicId: topic.id }).at(-1)!;
+    const card = pending.parts[0] as { rev: number; quorum?: unknown; title: string; items?: { fields?: { label: string; value: string }[] }[] };
+    assert.equal(card.quorum, undefined, 'schedule approval is owner-only (never co-signed)');
+    cards.answer(pending.id, 'owner', { rev: card.rev, approved: true });
+    await until(() => !!(cards.get(pending.id)!.parts[0] as { outcome?: { ok: boolean } }).outcome, 'approval outcome');
+    return cards.get(pending.id)!.parts[0] as { outcome: { ok: boolean; text?: string }; title: string; items?: { fields?: { label: string; value: string }[] }[] };
+  };
+
+  // Upfront validation blocks disallowed ops, global tasks, mismatched topic, restricted topic, and bad targets before sending a card.
+  await assert.rejects(ask('schedule.create', { when: { kind: 'daily', time: '05:00' }, op: 'channel.send', args: { id: topic.id, content: 'spoof' } }), /只能由人在控制台执行/);
+  await assert.rejects(ask('schedule.create', { when: { kind: 'daily', time: '05:00' }, op: 'schedule.remind', topicId: null, args: { id: topic.id, content: '打卡' } }), /必须归属一个主题/);
+  await assert.rejects(ask('schedule.create', { when: { kind: 'daily', time: '05:00' }, op: 'schedule.remind', args: { id: other.id, content: '打卡' } }), /必须与任务归属主题 topicId 一致/);
+  await assert.rejects(ask('schedule.create', { when: { kind: 'daily', time: '05:00' }, op: 'schedule.remind', topicId: restricted.id, args: { id: restricted.id, content: '打卡' } }), /不在该主题的成员里/);
+  await assert.rejects(ask('schedule.create', { when: { kind: 'daily', time: '05:00' }, op: 'schedule.remind', args: { id: topic.id, content: '打卡', targets: ['@nobody'] } }), /没有 @nobody/);
+  await assert.rejects(ask('schedule.create', { when: { kind: 'daily', time: '5:00' }, op: 'schedule.remind', args: { id: topic.id, content: '打卡' } }), /HH:MM/);
+  assert.equal(cards.pending({ topicId: topic.id }).length, 0, 'invalid requests never emit approval cards');
+
+  // Valid daily reminder request omits topicId (defaults to caller topic) and uses @handle target; owner approves.
+  const ownerHandle = `@${t.members.people()[0]!.handle}`;
+  const receipt = await ask('schedule.create', {
+    when: { kind: 'daily', time: '05:00' },
+    op: 'schedule.remind',
+    args: { id: topic.id, content: '早上 05:00 托业阅读打卡', targets: [ownerHandle] },
+    about: '每日 05:00 托业打卡',
+  });
+  assert.match(receipt, /已提请审批/);
+  const createdOutcome = await approveLatest();
+  assert.equal(createdOutcome.outcome.ok, true);
+  assert.match(createdOutcome.title, /新建定时任务/);
+  const fields = createdOutcome.items?.[0]?.fields ?? [];
+  assert.ok(fields.some((f) => f.label === '目标' && /每天 05:00.*每日 05:00 托业打卡/.test(f.value)));
+  assert.ok(fields.some((f) => f.label === '影响' && /早上 05:00 托业阅读打卡/.test(f.value)));
+
+  const created = readTasks(t.home).find((task) => task.about === '每日 05:00 托业打卡')!;
+  assert.deepEqual([created.by, created.topicId, created.args.targets], [ann.id, topic.id, ['owner']]);
+
+  // Member proposes schedule.update -> owner approves -> schedule updated.
+  await ask('schedule.update', { id: created.id, when: { kind: 'daily', time: '05:30' } });
+  assert.equal((await approveLatest()).outcome.ok, true);
+  assert.deepEqual(readTasks(t.home).find((task) => task.id === created.id)!.when, { kind: 'daily', time: '05:30' });
+
+  // Member proposes schedule.run -> owner approves -> reminder message is delivered in the topic.
+  await ask('schedule.run', { id: created.id });
+  assert.equal((await approveLatest()).outcome.ok, true);
+  assert.ok(t.messages.page(topic.id).some((m) => m.from.id === 'schedule:reminder' && m.content.includes('早上 05:00 托业阅读打卡') && m.to.includes('owner')));
+
+  // Member proposes schedule.run_remove -> owner approves -> finished run record deleted.
+  const finishedRun = runRows(t.home).find((r) => r.taskId === created.id && r.ok)!;
+  await ask('schedule.run_remove', { id: finishedRun.id });
+  assert.equal((await approveLatest()).outcome.ok, true);
+  assert.equal(runRows(t.home).some((r) => r.id === finishedRun.id), false);
+
+  // Member cannot rebind op, args or topicId of an owner-created task (preserves G1), but can propose toggling enabled/when.
+  const ownerTask = await create(t, { topicId: topic.id, op: 'channel.send', args: { id: topic.id, content: 'owner msg' }, about: '机主发消息' });
+  await assert.rejects(ask('schedule.update', { id: ownerTask.id, args: { id: topic.id, content: 'tampered' } }), /不能修改他人或机主任务的执行操作/);
+  const ownerJobTask = await create(t, { topicId: topic.id, op: 'instances.job_start', args: { topicId: topic.id, command: 'echo ok' }, about: '定时命令' });
+  await assert.rejects(ask('schedule.update', { id: ownerJobTask.id, op: 'schedule.remind', args: { id: topic.id, content: 'hijack' } }), /不能修改他人或机主任务的执行操作/);
+  await assert.rejects(ask('schedule.update', { id: ownerJobTask.id, topicId: other.id }), /不能修改他人或机主任务的执行操作/);
+  await ask('schedule.update', { id: ownerTask.id, enabled: false });
+  assert.equal((await approveLatest()).outcome.ok, true);
+  assert.equal(readTasks(t.home).find((task) => task.id === ownerTask.id)!.enabled, false);
+
+  // Defense-in-depth in invoke(): even if an agent-owned task is tampered to call a human-only op or wrong topic, running fails.
+  const tampered: Task[] = readTasks(t.home).map((task) => task.id === created.id ? { ...task, args: { id: other.id, content: 'cross' } } : task);
+  await t.close(true);
+  writeFileSync(tasksFile(t.home), JSON.stringify(tampered, null, 2));
+  t = await testHost(t.home);
+  const badRun = await api(t, 'POST', taskURL + '/' + created.id + '/run');
+  assert.equal(badRun.status, 400);
+  assert.match(badRun.body.error, /只能发到任务所属主题/);
+});
+
+test('schedule approval cards bind task meaning and resolved recipients via bind snapshot, allow next advancement, align with downstream approval tier, and support free override', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '绑定核验' });
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ask = (op: string, args: object) => entry.say(op, args, { member: ann, topicId: topic.id, why: '定时任务操作' }) as Promise<string>;
+  const approveCard = async (cardId: string) => {
+    const msg = cards.get(cardId)!;
+    const card = msg.parts[0] as { rev: number; remember?: string };
+    assert.match(card.remember ?? '', /^以后都允许：所有 schedule\./, 'bind-only schedule ops offer operation-wide allow from now on');
+    cards.answer(cardId, 'owner', { rev: card.rev, approved: true });
+    await until(() => !!(cards.get(cardId)!.parts[0] as { outcome?: { ok: boolean } }).outcome, 'card outcome');
+    return (cards.get(cardId)!.parts[0] as { outcome: { ok: boolean; text?: string } }).outcome;
+  };
+  const setRules = async (rules: unknown[]) => {
+    const res = await fetch(`${t.host.url}/api/config`, {
+      method: 'PUT', headers: { 'content-type': 'application/json', origin: t.host.url },
+      body: JSON.stringify({ scope: 'settings', updates: { 'approval.rules': rules } }),
+    });
+    assert.equal(res.status, 200, await res.text());
+  };
+
+  // 1. Downstream approval tier check: an op currently requiring approval cannot be scheduled by a member until loosened to free;
+  //    conversely, a normally free op tightened to owner is refused upfront.
+  await assert.rejects(
+    ask('schedule.create', { when: { kind: 'daily', time: '06:00' }, op: 'topics.restore', args: { id: topic.id } }),
+    /当前需要审批/,
+  );
+  await setRules([{ op: 'topics.restore', tier: 'free' }, { op: 'instances.job_start', tier: 'owner' }]);
+  await assert.rejects(
+    ask('schedule.create', { when: { kind: 'daily', time: '06:00' }, op: 'instances.job_start', args: { command: 'echo hi' } }),
+    /当前需要审批/,
+  );
+  await ask('schedule.create', { when: { kind: 'daily', time: '06:00' }, op: 'topics.restore', args: { id: topic.id }, about: '恢复主题' });
+  const restoreCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  // Revoking the standing free override while the approval card is pending causes execution validation to refuse cleanly.
+  await setRules([]);
+  const revokedOutcome = await approveCard(restoreCard.id);
+  assert.equal(revokedOutcome.ok, false);
+  assert.match(revokedOutcome.text!, /当前需要审批/);
+
+  // 2. Reassigning a reminder @handle while schedule.create is pending invalidates the card via once grant.
+  await ask('schedule.create', {
+    when: { kind: 'daily', time: '07:00' }, op: 'schedule.remind',
+    args: { id: topic.id, content: '给 Bob 的提醒', targets: ['@bob'] }, about: 'Bob 提醒',
+  });
+  const createCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  t.members.save({ ...bob, handle: 'bob_old' });
+  t.members.save({ name: 'Bob2', handle: 'bob', adapter: 'echo' });
+  const handleChanged = await approveCard(createCard.id);
+  assert.equal(handleChanged.ok, false);
+  assert.match(handleChanged.text!, /批准的对象已经变了/);
+  assert.equal(readTasks(t.home).some((one) => one.about === 'Bob 提醒'), false);
+
+  // 3. Modifying a task while schedule.run or schedule.update is pending invalidates the old card.
+  const task = await create(t, { ...message(topic.id, '原始提醒'), about: '测试任务' });
+  await ask('schedule.run', { id: task.id });
+  const staleRunCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  await ask('schedule.update', { id: task.id, enabled: false });
+  const staleUpdateCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  assert.equal((await api(t, 'PATCH', `${taskURL}/${task.id}`, { args: { id: topic.id, content: '已改成别的内容', targets: ['owner'] } })).status, 200);
+  const runOutcome = await approveCard(staleRunCard.id);
+  assert.equal(runOutcome.ok, false);
+  assert.match(runOutcome.text!, /批准的对象已经变了/);
+  assert.equal(t.messages.page(topic.id).some((m) => m.content.includes('已改成别的内容')), false, 'modified task did not run under old card');
+  const updateOutcome = await approveCard(staleUpdateCard.id);
+  assert.equal(updateOutcome.ok, false);
+  assert.match(updateOutcome.text!, /批准的对象已经变了/);
+  assert.equal(readTasks(t.home).find((one) => one.id === task.id)!.enabled, true);
+
+  // 4. Normal advancement of task.next by the scheduler does NOT invalidate a pending schedule.run or schedule.update card.
+  const now = Date.now();
+  suite.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const recurring = await create(t, { ...message(topic.id, '周期提醒'), about: '周期任务' }, { kind: 'every', minutes: 1, from: now });
+  const nextBefore = readTasks(t.home).find((one) => one.id === recurring.id)!.next;
+  await ask('schedule.run', { id: recurring.id });
+  const runAfterTickCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  await ask('schedule.update', { id: recurring.id, about: '周期任务（改名）' });
+  const updateAfterTickCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  suite.mock.timers.tick(60_000);
+  assert.equal(readTasks(t.home).find((one) => one.id === recurring.id)!.next, nextBefore + 60_000);
+  suite.mock.timers.reset();
+  await until(() => runRows(t.home).some((run) => run.taskId === recurring.id && run.ok), 'the scheduled reminder to finish');
+  assert.equal((await approveCard(runAfterTickCard.id)).ok, true);
+  assert.equal((await approveCard(updateAfterTickCard.id)).ok, true);
+  assert.equal(readTasks(t.home).find((one) => one.id === recurring.id)!.about, '周期任务（改名）');
+
+  // 5. Setting schedule.create to free runs in-reach valid tasks directly while still enforcing reach and downstream approval checks.
+  await setRules([{ op: 'schedule.create', tier: 'free' }]);
+  const direct = await ask('schedule.create', {
+    when: { kind: 'daily', time: '09:30' }, op: 'schedule.remind',
+    args: { id: topic.id, content: '免审批创建的提醒', targets: ['@bob'] }, about: '免审批提醒',
+  });
+  assert.doesNotMatch(direct, /已提请审批/);
+  assert.equal(readTasks(t.home).some((one) => one.about === '免审批提醒'), true);
+  const other = t.topics.create({ title: '别的主题' });
+  const outside = await ask('schedule.create', {
+    when: { kind: 'daily', time: '09:30' }, topicId: other.id, op: 'schedule.remind',
+    args: { id: other.id, content: '越界提醒', targets: ['@bob'] }, about: '越界提醒',
+  });
+  assert.match(outside, /已提请审批/);
+  await assert.rejects(
+    ask('schedule.create', { when: { kind: 'daily', time: '09:30' }, op: 'topics.restore', args: { id: topic.id } }),
+    /当前需要审批/,
+  );
+});
+
+test('ordinary downstream ops with member: true fields bind resolved member IDs in grant, stored args, and execution while keeping live permission checks', async (suite) => {
+  const calls: { id: string; target: string; cc?: string[]; note?: string; by?: string; topicId?: string }[] = [];
+  const fixture: Plugin = {
+    name: 'scheduled-member-arg', needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('member_op_fixture', 'schedule member arg test'));
+      ctx.effect(entry.op({
+        name: 'member_op_fixture.ping', about: 'Ping resolved members', agent: true, topic: 'id', reach: 'own',
+        input: object({
+          id: { type: 'string' },
+          target: { type: 'string', member: true },
+          cc: { type: 'array', items: { type: 'string', member: true } },
+          note: { type: 'string' },
+        }, ['id', 'target']),
+        http: ['POST', '/api/plugins/member_op_fixture/ping'],
+        run({ id, target, cc, note }, caller) {
+          calls.push({ id, target, cc, note, by: caller.member?.id, topicId: caller.topicId });
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [fixture]);
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const carol = t.members.save({ name: 'Carol', handle: 'carol', adapter: 'echo' });
+  const topic = t.topics.create({ title: '成员参数绑定' });
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ask = (op: string, args: object) => entry.say(op, args, { member: ann, topicId: topic.id, why: '普通操作定时任务' }) as Promise<string>;
+  const approveLatest = async () => {
+    const pending = cards.pending({ topicId: topic.id }).at(-1)!;
+    const card = pending.parts[0] as { rev: number; remember?: string };
+    assert.match(card.remember ?? '', /^以后都允许：所有 schedule\./, 'bind-only schedule ops offer operation-wide allow from now on');
+    cards.answer(pending.id, 'owner', { rev: card.rev, approved: true });
+    await until(() => !!(cards.get(pending.id)!.parts[0] as { outcome?: { ok: boolean } }).outcome, 'card outcome');
+    return (cards.get(pending.id)!.parts[0] as { outcome: { ok: boolean; text?: string } }).outcome;
+  };
+  const setRules = async (rules: unknown[]) => {
+    const res = await fetch(`${t.host.url}/api/config`, {
+      method: 'PUT', headers: { 'content-type': 'application/json', origin: t.host.url },
+      body: JSON.stringify({ scope: 'settings', updates: { 'approval.rules': rules } }),
+    });
+    assert.equal(res.status, 200, await res.text());
+  };
+
+  // 1. Reassigning @bob while schedule.create is pending invalidates the approval card via once grant.
+  await ask('schedule.create', {
+    when: { kind: 'daily', time: '08:00' }, op: 'member_op_fixture.ping',
+    args: { target: '@bob', cc: ['@carol'], note: 'pending-check' }, about: '普通操作成员绑定',
+  });
+  t.members.save({ ...bob, handle: 'bob_old' });
+  const bob2 = t.members.save({ name: 'Bob2', handle: 'bob', adapter: 'echo' });
+  const pendingChanged = await approveLatest();
+  assert.equal(pendingChanged.ok, false);
+  assert.match(pendingChanged.text!, /批准的对象已经变了/);
+  assert.equal(readTasks(t.home).some((one) => one.about === '普通操作成员绑定'), false);
+
+  // 2. Approved schedule.create stores resolved member IDs; reassigning @bob/@carol after save still runs against bob2/carol.
+  await ask('schedule.create', {
+    when: { kind: 'daily', time: '08:00' }, op: 'member_op_fixture.ping',
+    args: { target: '@bob', cc: ['@carol'], note: 'saved' }, about: '普通操作成员绑定',
+  });
+  assert.equal((await approveLatest()).ok, true);
+  const saved = readTasks(t.home).find((one) => one.about === '普通操作成员绑定')!;
+  assert.deepEqual(saved.args, { target: bob2.id, cc: [carol.id], note: 'saved' });
+
+  t.members.save({ ...bob2, handle: 'bob2_old' });
+  const bob3 = t.members.save({ name: 'Bob3', handle: 'bob', adapter: 'echo' });
+  t.members.save({ ...carol, handle: 'carol_old' });
+  t.members.save({ name: 'Carol2', handle: 'carol', adapter: 'echo' });
+  const firstRun = await api(t, 'POST', `${taskURL}/${saved.id}/run`);
+  assert.equal(firstRun.status, 200, JSON.stringify(firstRun.body));
+  assert.deepEqual(calls, [{ id: topic.id, target: bob2.id, cc: [carol.id], note: 'saved', by: ann.id, topicId: topic.id }]);
+
+  // 3. schedule.update without args preserves already-resolved member IDs; schedule.update with args rejects pending handle reassignment.
+  await ask('schedule.update', { id: saved.id, when: { kind: 'daily', time: '08:30' } });
+  assert.equal((await approveLatest()).ok, true);
+  assert.deepEqual(readTasks(t.home).find((one) => one.id === saved.id)!.args, { target: bob2.id, cc: [carol.id], note: 'saved' });
+
+  await ask('schedule.update', { id: saved.id, args: { target: '@bob', note: 'rebound' } });
+  t.members.save({ ...bob3, handle: 'bob3_old' });
+  const bob4 = t.members.save({ name: 'Bob4', handle: 'bob', adapter: 'echo' });
+  const updateChanged = await approveLatest();
+  assert.equal(updateChanged.ok, false);
+  assert.match(updateChanged.text!, /批准的对象已经变了/);
+  assert.deepEqual(readTasks(t.home).find((one) => one.id === saved.id)!.args, { target: bob2.id, cc: [carol.id], note: 'saved' });
+
+  await ask('schedule.update', { id: saved.id, args: { target: '@bob', note: 'rebound' } });
+  assert.equal((await approveLatest()).ok, true);
+  assert.deepEqual(readTasks(t.home).find((one) => one.id === saved.id)!.args, { target: bob4.id, note: 'rebound' });
+
+  // 4. Live permission checks and member existence checks stay active at execution time.
+  await setRules([{ op: 'member_op_fixture.ping', tier: 'owner' }]);
+  const tightenedRun = await api(t, 'POST', `${taskURL}/${saved.id}/run`);
+  assert.equal(tightenedRun.status, 400);
+  assert.match(tightenedRun.body.error, /要人批准/);
+  assert.equal(calls.length, 1);
+
+  await setRules([]);
+  t.members.remove(bob4.id);
+  const removedTargetRun = await api(t, 'POST', `${taskURL}/${saved.id}/run`);
+  assert.equal(removedTargetRun.status, 400);
+  assert.match(removedTargetRun.body.error, /成员已经不在了/);
+  assert.equal(calls.length, 1);
+});
+
+test('owner edits normalize new member args to stable IDs while stored args, stale aliases and deleted targets never rebind across restarts', async (suite) => {
+  const calls: { id: string; target: string; cc?: string[]; note?: string; by?: string; topicId?: string }[] = [];
+  const makeFixture = (): Plugin => ({
+    name: 'scheduled-member-arg-no-rebind', needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('member_op_fixture', 'schedule member arg test'));
+      ctx.effect(entry.op({
+        name: 'member_op_fixture.ping', about: 'Ping resolved members', agent: true, topic: 'id', reach: 'own',
+        input: object({
+          id: { type: 'string' },
+          target: { type: 'string', member: true },
+          cc: { type: 'array', items: { type: 'string', member: true } },
+          note: { type: 'string' },
+        }, ['id', 'target']),
+        http: ['POST', '/api/plugins/member_op_fixture/ping'],
+        run({ id, target, cc, note }, caller) {
+          calls.push({ id, target, cc, note, by: caller.member?.id, topicId: caller.topicId });
+        },
+      }));
+    },
+  });
+  const t = await testHost(undefined, [makeFixture()]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const carol = t.members.save({ name: 'Carol', handle: 'carol', adapter: 'echo' });
+  const dave = t.members.save({ name: 'Dave', handle: 'dave', adapter: 'echo' });
+  const topic = t.topics.create({ title: '机主编辑成员任务' });
+
+  // 1. Owner edits a member-owned task via PATCH using @handle and member ID: stored args normalize to stable IDs and run as Ann.
+  const taskId = await wake(t, topic.id, ann.id, 60);
+  const badPatch = await api(t, 'PATCH', `${taskURL}/${taskId}`, {
+    op: 'member_op_fixture.ping', args: { target: '@nobody', note: 'bad' },
+  });
+  assert.equal(badPatch.status, 400);
+  assert.match(badPatch.body.error, /没有 @nobody/);
+
+  const patch = await api(t, 'PATCH', `${taskURL}/${taskId}`, {
+    op: 'member_op_fixture.ping', args: { target: '@bob', cc: [carol.id, '@dave'], note: 'owner-edited' },
+  });
+  assert.equal(patch.status, 200, JSON.stringify(patch.body));
+  assert.deepEqual(readTasks(t.home).find((one) => one.id === taskId)!.args, {
+    target: bob.id, cc: [carol.id, dave.id], note: 'owner-edited',
+  });
+
+  // Reassigning @bob after the owner edit still runs against the original bob.id under Ann's identity.
+  t.members.save({ ...bob, handle: 'bob_old' });
+  t.members.save({ name: 'Bob2', handle: 'bob', adapter: 'echo' });
+  const ownerEditedRun = await api(t, 'POST', `${taskURL}/${taskId}/run`);
+  assert.equal(ownerEditedRun.status, 200, JSON.stringify(ownerEditedRun.body));
+  assert.deepEqual(calls, [{
+    id: topic.id, target: bob.id, cc: [carol.id, dave.id], note: 'owner-edited', by: ann.id, topicId: topic.id,
+  }]);
+
+  // 2. Stale legacy alias (@ghost) is NOT rewritten at startup and stays unavailable even after a new @ghost is created and host restarts.
+  //    Deleted member ID (dave.id) stays rejected across restarts even if a new member takes dave.id as its handle.
+  const future = Date.now() + 3_600_000;
+  const withStaleAlias: Task[] = [
+    ...readTasks(t.home),
+    {
+      id: 'task_stale_alias', by: ann.id, topicId: topic.id, op: 'member_op_fixture.ping',
+      args: { target: '@ghost', note: 'stale-alias' },
+      when: { kind: 'once', at: future }, enabled: true, next: future, createdAt: Date.now(),
+    },
+  ];
+  t.members.remove(dave.id);
+  await t.close(true);
+  writeFileSync(tasksFile(t.home), JSON.stringify(withStaleAlias, null, 2));
+
+  const reopened1 = await testHost(t.home, [makeFixture()]);
+  // First restart: both stale alias and deleted member ID fail cleanly.
+  const staleRun1 = await api(reopened1, 'POST', `${taskURL}/task_stale_alias/run`);
+  assert.equal(staleRun1.status, 400);
+  assert.match(staleRun1.body.error, /成员已经不在了：@ghost/);
+  const deletedRun1 = await api(reopened1, 'POST', `${taskURL}/${taskId}/run`);
+  assert.equal(deletedRun1.status, 400);
+  assert.match(deletedRun1.body.error, new RegExp(`成员已经不在了：${dave.id}`));
+
+  // Create new members claiming the stale handle (@ghost) and the deleted member ID string as handle, then restart again.
+  reopened1.members.save({ name: 'GhostNew', handle: 'ghost', adapter: 'echo' });
+  reopened1.members.save({ name: 'DaveSpoof', handle: dave.id, adapter: 'echo' });
+  await reopened1.close(true);
+
+  const reopened2 = await testHost(t.home, [makeFixture()]);
+  suite.after(() => reopened2.close());
+  // Neither task was rewritten at startup and both still refuse execution.
+  assert.equal(readTasks(reopened2.home).find((one) => one.id === 'task_stale_alias')!.args.target, '@ghost');
+  const staleRun2 = await api(reopened2, 'POST', `${taskURL}/task_stale_alias/run`);
+  assert.equal(staleRun2.status, 400);
+  assert.match(staleRun2.body.error, /成员已经不在了：@ghost/);
+
+  const deletedRun2 = await api(reopened2, 'POST', `${taskURL}/${taskId}/run`);
+  assert.equal(deletedRun2.status, 400);
+  assert.match(deletedRun2.body.error, new RegExp(`成员已经不在了：${dave.id}`));
+  assert.equal(calls.length, 1);
+
+  // 3. Reusing stored args on owner PATCH checks by ID only (never resolves @ghost or spoofed handle); disabling still works.
+  const reuseStale = await api(reopened2, 'PATCH', `${taskURL}/task_stale_alias`, { about: '改说明但沿用旧参数' });
+  assert.equal(reuseStale.status, 400);
+  assert.match(reuseStale.body.error, /成员已经不在了：@ghost/);
+
+  const reuseDeleted = await api(reopened2, 'PATCH', `${taskURL}/${taskId}`, { about: '沿用已删成员 ID' });
+  assert.equal(reuseDeleted.status, 400);
+  assert.match(reuseDeleted.body.error, new RegExp(`成员已经不在了：${dave.id}`));
+
+  const passDeletedId = await api(reopened2, 'PATCH', `${taskURL}/${taskId}`, {
+    args: { target: bob.id, cc: [dave.id], note: 'deleted-id-as-new-arg' },
+  });
+  assert.equal(passDeletedId.status, 400);
+  assert.match(passDeletedId.body.error, new RegExp(`成员已经不在了：${dave.id}`));
+
+  const disableBroken = await api(reopened2, 'PATCH', `${taskURL}/${taskId}`, { enabled: false });
+  assert.equal(disableBroken.status, 200, JSON.stringify(disableBroken.body));
+  assert.equal(readTasks(reopened2.home).find((one) => one.id === taskId)!.enabled, false);
+});
+
+test('calendar event span parsing, day coverage, and relative reminder calculation handle all-day and timed ranges', () => {
+  const trip = readEventSpan({ startDate: '2027-01-01', endDate: '2027-01-03' });
+  assert.deepEqual(trip, { allDay: true, startDate: '2027-01-01', endDate: '2027-01-03' });
+  assert.throws(() => readEventSpan({ startDate: '2027-01-03', endDate: '2027-01-01' }), /结束日期不能早于开始日期/);
+  assert.throws(() => readEventSpan({ startDate: '2027-02-30' }), /无效的日期/);
+  assert.throws(() => readEventSpan({ allDay: true, startDate: '2027-01-01', start: at('2027-01-01T09:00') }), /不要同时传/);
+
+  const timed = readEventSpan({ allDay: false, start: '2027-01-05T14:00', end: '2027-01-05T16:30' });
+  assert.equal(timed.allDay, false);
+  const ev: CalendarEvent = {
+    id: 'evt_1', title: 'Review', allDay: false, start: timed.start, end: timed.end,
+    by: 'owner', createdAt: 0, updatedAt: 0,
+  };
+  assert.equal(eventCoversDay(ev, '2027-01-05', at('2027-01-05T00:00'), at('2027-01-06T00:00')), true);
+  assert.equal(eventCoversDay(ev, '2027-01-06', at('2027-01-06T00:00'), at('2027-01-07T00:00')), false);
+  assert.equal(describeEventSpan(ev), '2027-01-05 14:00 ~ 16:30');
+
+  const now = at('2026-12-20T10:00');
+  const rem = readEventReminder({ beforeMinutes: 1440 }, trip, now)!;
+  assert.equal(rem.at, at('2026-12-31T09:00'));
+  assert.equal(rem.beforeMinutes, 1440);
+  assert.throws(() => readEventReminder({ beforeMinutes: 0 }, { allDay: true, startDate: '2026-12-01', endDate: '2026-12-01' }, now), /提醒时间已经过了/);
+  assert.equal(combineDaySpan(['single']), 'single');
+  assert.equal(combineDaySpan(['start', 'end']), 'mid');
+});
+
+test('calendar events support multi-day spans, keyed plugin upsert, day/days queries, optional reminders, and topic purge', async ({ mock }) => {
+  const t = await testHost();
+  const now = Date.now();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const topic = t.topics.create({ title: '元旦四岳行程' });
+  const eventURL = '/api/schedule/events';
+
+  // 1. Multi-day all-day event without reminder (pure calendar block) + keyed plugin upsert
+  const created = await api(t, 'POST', eventURL, {
+    title: '元旦四岳行程',
+    note: '华山 3 日',
+    startDate: '2027-01-01',
+    endDate: '2027-01-03',
+    topicId: topic.id,
+    ref: `chat-${topic.id}?tab=travel`,
+    key: `travel:${topic.id}`,
+    source: 'travel',
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  assert.equal(created.body.allDay, true);
+  assert.equal(created.body.remindState, 'none');
+  assert.equal(created.body.spanText, '2027-01-01 ~ 2027-01-03');
+  assert.equal(created.body.by, 'plugin:travel');
+
+  // Re-sync with same key updates in place without creating duplicates.
+  const upserted = await api(t, 'POST', eventURL, {
+    title: '元旦华山 3 日游',
+    startDate: '2027-01-01',
+    endDate: '2027-01-03',
+    topicId: topic.id,
+    ref: `chat-${topic.id}?tab=travel`,
+    key: `travel:${topic.id}`,
+    source: 'travel',
+  });
+  assert.equal(upserted.status, 200);
+  assert.equal(upserted.body.id, created.body.id);
+  assert.equal((await api(t, 'GET', eventURL + '?key=' + encodeURIComponent(`travel:${topic.id}`))).body.length, 1);
+
+  // schedule.days marks multi-day span start/mid/end and omits events when 0.
+  const daysRes = await api(t, 'GET', '/api/schedule/days?from=2026-12-31&to=2027-01-04&topic=' + topic.id);
+  assert.deepEqual(daysRes.body, [
+    { date: '2026-12-31', tasks: 0 },
+    { date: '2027-01-01', tasks: 0, events: 1, span: 'start' },
+    { date: '2027-01-02', tasks: 0, events: 1, span: 'mid' },
+    { date: '2027-01-03', tasks: 0, events: 1, span: 'end' },
+    { date: '2027-01-04', tasks: 0 },
+  ]);
+
+  // schedule.day includes the multi-day event on each covered day.
+  const midDay = await api(t, 'GET', '/api/schedule/day?date=2027-01-02&topic=' + topic.id);
+  assert.deepEqual(midDay.body.events.map((e: CalendarEvent) => e.id), [created.body.id]);
+
+  // 2. Topic event with optional reminder dispatches via schedule.remind and persists sentAt (no double-send).
+  const topicEv = await api(t, 'POST', eventURL, {
+    title: '订车票',
+    allDay: false,
+    start: now + 120_000,
+    end: now + 180_000,
+    topicId: topic.id,
+    remind: { beforeMinutes: 1 },
+  });
+  assert.equal(topicEv.status, 200, JSON.stringify(topicEv.body));
+  assert.equal(topicEv.body.remindState, 'pending');
+
+  // 3. Global event with optional reminder dispatches via host notices with ref as open address.
+  const globalEv = await api(t, 'POST', eventURL, {
+    title: '牙医复查',
+    allDay: false,
+    start: now + 60_000,
+    end: now + 120_000,
+    ref: 'schedule',
+    remind: { beforeMinutes: 0 },
+  });
+  assert.equal(globalEv.status, 200, JSON.stringify(globalEv.body));
+
+  mock.timers.tick(65_000);
+  await Promise.resolve();
+  await Promise.resolve();
+
+  assert.ok(t.history(topic.id).some((line) => line.includes('日程提醒：订车票')), 'topic reminder delivered via schedule.remind');
+  const notices = t.host.runtime.get('notices');
+  const globalNotice = notices.list().find((n) => n.key === 'schedule:event:' + globalEv.body.id);
+  assert.ok(globalNotice, 'global event reminder delivered as host notice');
+  assert.match(globalNotice!.text, /日程提醒：牙医复查/);
+  assert.equal(globalNotice!.open, 'schedule');
+
+  // Idempotent re-upsert with same already-sent reminder timestamp preserves sentAt without error.
+  const keyedRem = await api(t, 'POST', eventURL, {
+    title: '已提醒的行程',
+    allDay: false,
+    start: now + 120_000,
+    end: now + 180_000,
+    topicId: topic.id,
+    key: 'travel:reminded',
+    source: 'travel',
+    remind: { at: now + 120_000 },
+  });
+  assert.equal(keyedRem.status, 200);
+  mock.timers.tick(60_000);
+  await Promise.resolve();
+  await Promise.resolve();
+  const resync = await api(t, 'POST', eventURL, {
+    title: '已提醒的行程（更新备注）',
+    note: '带身份证',
+    allDay: false,
+    start: now + 120_000,
+    end: now + 180_000,
+    topicId: topic.id,
+    key: 'travel:reminded',
+    source: 'travel',
+    remind: { at: now + 120_000 },
+  });
+  assert.equal(resync.status, 200, JSON.stringify(resync.body));
+  assert.equal(resync.body.remindState, 'sent');
+
+  // Disabling reminder via PATCH remind: null works cleanly.
+  const clearRem = await api(t, 'PATCH', `${eventURL}/${globalEv.body.id}`, { remind: null });
+  assert.equal(clearRem.status, 200);
+  assert.equal(clearRem.body.remindState, 'none');
+  assert.equal(notices.list().some((n) => n.key === 'schedule:event:' + globalEv.body.id), false);
+
+  // Removing by key works via entry.invoke.
+  await t.host.runtime.get('entry').invoke('schedule.event_remove', { key: `travel:${topic.id}` });
+  assert.equal((await api(t, 'GET', eventURL + '?key=' + encodeURIComponent(`travel:${topic.id}`))).body.length, 0);
+
+  // Purging the topic removes its remaining events.
+  t.topics.remove(topic.id);
+  t.topics.purge(topic.id);
+  assert.equal((await api(t, 'GET', eventURL + '?topic=' + topic.id)).body.length, 0);
+
+  mock.timers.reset();
+  await t.close();
+});
+
+test('member calendar event permissions allow same-topic direct writes while protecting global, cross-topic, and others events', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topicA = t.topics.create({ title: 'Topic A' });
+  const topicB = t.topics.create({ title: 'Topic B' });
+  const entry = t.host.runtime.get('entry');
+
+  // 1. Ann creates and updates her own event directly in Topic A without approval.
+  const created = await entry.invoke('schedule.event_create', {
+    title: '团队评审',
+    startDate: '2027-02-10',
+    endDate: '2027-02-11',
+    key: 'review:a',
+  }, { member: ann, topicId: topicA.id }) as CalendarEvent;
+  assert.equal(created.topicId, topicA.id);
+  assert.equal(created.by, ann.id);
+
+  // Upsert own key in same topic succeeds directly.
+  const updated = await entry.invoke('schedule.event_create', {
+    title: '团队评审（改期）',
+    startDate: '2027-02-12',
+    endDate: '2027-02-13',
+    key: 'review:a',
+  }, { member: ann, topicId: topicA.id }) as CalendarEvent;
+  assert.equal(updated.id, created.id);
+  assert.equal(updated.startDate, '2027-02-12');
+
+  // 2. Owner creates a global event and an event in Topic A.
+  const globalEv = (await api(t, 'POST', '/api/schedule/events', {
+    title: '私人安排', startDate: '2027-02-12',
+  })).body as CalendarEvent;
+  const ownerTopicEv = (await api(t, 'POST', '/api/schedule/events', {
+    title: '机主行程', startDate: '2027-02-12', topicId: topicA.id, key: 'owner:a',
+  })).body as CalendarEvent;
+
+  // Ann sees all events in Topic A, never global or Topic B events.
+  const visible = await entry.invoke('schedule.events', {}, { member: ann, topicId: topicA.id }) as CalendarEvent[];
+  assert.deepEqual(visible.map((e) => e.id).sort(), [created.id, ownerTopicEv.id].sort());
+  assert.equal(visible.some((e) => e.id === globalEv.id), false);
+
+  // 3. Ann cannot create a global event (topicId: null).
+  await assert.rejects(
+    () => entry.invoke('schedule.event_create', { title: '越界全局', startDate: '2027-02-12', topicId: null }, { member: ann, topicId: topicA.id }),
+    /必须归属一个主题/,
+  );
+
+  // 4. Bob cannot overwrite Ann's keyed event or edit/delete Ann's or owner's events.
+  await assert.rejects(
+    () => entry.invoke('schedule.event_create', { title: '覆盖', startDate: '2027-02-12', key: 'review:a' }, { member: bob, topicId: topicA.id }),
+    /不是你创建的/,
+  );
+  await assert.rejects(
+    () => entry.invoke('schedule.event_update', { id: created.id, title: '偷改' }, { member: bob, topicId: topicA.id }),
+    /不是你创建的/,
+  );
+  await assert.rejects(
+    () => entry.invoke('schedule.event_remove', { id: created.id }, { member: bob, topicId: topicA.id }),
+    /不是你创建的/,
+  );
+
+  // 5. Ann targeting Topic B triggers out-of-reach approval instead of direct execution.
+  const crossPrepared = entry.prepare('schedule.event_create', {
+    title: '跨主题事项', startDate: '2027-02-15', topicId: topicB.id,
+  }, { member: ann, topicId: topicA.id });
+  assert.equal(crossPrepared.outside?.id, topicB.id);
+  assert.equal(crossPrepared.needsApproval, true);
+
+  // 6. Ann can delete her own event in Topic A.
+  await entry.invoke('schedule.event_remove', { id: created.id }, { member: ann, topicId: topicA.id });
+  const remaining = await entry.invoke('schedule.events', {}, { member: ann, topicId: topicA.id }) as CalendarEvent[];
+  assert.deepEqual(remaining.map((e) => e.id), [ownerTopicEv.id]);
+});
+
+test('keyed upsert and edit paths reschedule relative reminders uniformly, re-arm after firing, and deduplicate same-time syncs', async ({ mock }) => {
+  const t = await testHost();
+  const base = at('2027-03-10T08:00');
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: base });
+  const topic = t.topics.create({ title: '改期提醒验证' });
+  const eventURL = '/api/schedule/events';
+  const HOUR = 60 * 60_000;
+  const DAY = 24 * HOUR;
+
+  // 1. Keyed upsert pushing start +1 day while omitting remind shifts beforeMinutes reminder to the new day.
+  const firstStart = at('2027-03-11T10:00');
+  const keyed = await api(t, 'POST', eventURL, {
+    title: '华山行程',
+    allDay: false,
+    start: firstStart,
+    end: firstStart + 2 * HOUR,
+    topicId: topic.id,
+    key: 'travel:reschedule',
+    source: 'travel',
+    remind: { beforeMinutes: 60 },
+  });
+  assert.equal(keyed.status, 200, JSON.stringify(keyed.body));
+  assert.equal(keyed.body.remind.at, firstStart - HOUR);
+
+  const secondStart = firstStart + DAY;
+  const pushedByKey = await api(t, 'POST', eventURL, {
+    title: '华山行程（推后一天）',
+    allDay: false,
+    start: secondStart,
+    end: secondStart + 2 * HOUR,
+    topicId: topic.id,
+    key: 'travel:reschedule',
+    source: 'travel',
+  });
+  assert.equal(pushedByKey.status, 200, JSON.stringify(pushedByKey.body));
+  assert.equal(pushedByKey.body.id, keyed.body.id);
+  assert.equal(pushedByKey.body.remindState, 'pending');
+  assert.equal(pushedByKey.body.remind.at, secondStart - HOUR);
+
+  // Same-time repeat sync before firing keeps a single pending reminder and fires once at the new time.
+  const repeatPending = await api(t, 'POST', eventURL, {
+    title: '华山行程（推后一天 · 更新说明）',
+    note: '带雨衣',
+    allDay: false,
+    start: secondStart,
+    end: secondStart + 2 * HOUR,
+    topicId: topic.id,
+    key: 'travel:reschedule',
+    source: 'travel',
+    remind: { beforeMinutes: 60 },
+  });
+  assert.equal(repeatPending.status, 200, JSON.stringify(repeatPending.body));
+  assert.equal(repeatPending.body.remind.at, secondStart - HOUR);
+
+  // Advance past the OLD reminder time (2027-03-11 09:00): must NOT fire early.
+  mock.timers.tick(firstStart - base);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(t.history(topic.id).length, 0, 'old reminder time must not fire after keyed reschedule');
+
+  // Advance to the NEW reminder time (2027-03-12 09:00): fires exactly once.
+  mock.timers.tick(DAY);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(t.history(topic.id).filter((line) => line.includes('日程提醒：华山行程')).length, 1);
+
+  // 2. Repeat sync at the same start time after firing (both omitted remind and explicit beforeMinutes) deduplicates without re-firing.
+  const dedupOmit = await api(t, 'POST', eventURL, {
+    title: '华山行程（同时间重同步）',
+    allDay: false,
+    start: secondStart,
+    end: secondStart + 3 * HOUR,
+    topicId: topic.id,
+    key: 'travel:reschedule',
+    source: 'travel',
+  });
+  assert.equal(dedupOmit.status, 200, JSON.stringify(dedupOmit.body));
+  assert.equal(dedupOmit.body.remindState, 'sent');
+
+  const dedupExplicit = await api(t, 'POST', eventURL, {
+    title: '华山行程（同时间显式提醒重同步）',
+    allDay: false,
+    start: secondStart,
+    end: secondStart + 3 * HOUR,
+    topicId: topic.id,
+    key: 'travel:reschedule',
+    source: 'travel',
+    remind: { beforeMinutes: 60 },
+  });
+  assert.equal(dedupExplicit.status, 200, JSON.stringify(dedupExplicit.body));
+  assert.equal(dedupExplicit.body.remindState, 'sent');
+
+  // Extending end via PATCH without moving start also keeps sent state and does not re-fire.
+  const extendEnd = await api(t, 'PATCH', `${eventURL}/${keyed.body.id}`, { end: secondStart + 4 * HOUR });
+  assert.equal(extendEnd.status, 200, JSON.stringify(extendEnd.body));
+  assert.equal(extendEnd.body.remindState, 'sent');
+
+  mock.timers.tick(60_000);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(t.history(topic.id).filter((line) => line.includes('日程提醒：华山行程')).length, 1);
+
+  // 3. After firing, rescheduling via PATCH while keeping existing relative reminder re-arms and fires at the new time.
+  const thirdStart = secondStart + DAY;
+  const rescheduledByPatch = await api(t, 'PATCH', `${eventURL}/${keyed.body.id}`, {
+    start: thirdStart,
+    end: thirdStart + 2 * HOUR,
+  });
+  assert.equal(rescheduledByPatch.status, 200, JSON.stringify(rescheduledByPatch.body));
+  assert.equal(rescheduledByPatch.body.remindState, 'pending');
+  assert.equal(rescheduledByPatch.body.remind.at, thirdStart - HOUR);
+  assert.equal(rescheduledByPatch.body.remind.sentAt, undefined);
+
+  mock.timers.tick(DAY);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(t.history(topic.id).filter((line) => line.includes('日程提醒：华山行程')).length, 2);
+
+  // 4. After firing again, rescheduling via keyed upsert (omitting remind) also re-arms and fires at the 4th time.
+  const fourthStart = thirdStart + DAY;
+  const rescheduledByKeyAfterSent = await api(t, 'POST', eventURL, {
+    title: '华山行程（四次改期）',
+    allDay: false,
+    start: fourthStart,
+    end: fourthStart + 2 * HOUR,
+    topicId: topic.id,
+    key: 'travel:reschedule',
+    source: 'travel',
+  });
+  assert.equal(rescheduledByKeyAfterSent.status, 200, JSON.stringify(rescheduledByKeyAfterSent.body));
+  assert.equal(rescheduledByKeyAfterSent.body.remindState, 'pending');
+  assert.equal(rescheduledByKeyAfterSent.body.remind.at, fourthStart - HOUR);
+
+  mock.timers.tick(DAY);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(t.history(topic.id).filter((line) => line.includes('日程提醒：华山行程')).length, 3);
+
+  // 5. All-day keyed upsert reschedules relative reminder cleanly too (09:00 on startDate - beforeMinutes).
+  const allDay = await api(t, 'POST', eventURL, {
+    title: '跨日出游',
+    startDate: '2027-03-20',
+    endDate: '2027-03-22',
+    topicId: topic.id,
+    key: 'travel:allday',
+    source: 'travel',
+    remind: { beforeMinutes: 60 },
+  });
+  assert.equal(allDay.status, 200, JSON.stringify(allDay.body));
+  assert.equal(allDay.body.remind.at, at('2027-03-20T08:00'));
+
+  const allDayMoved = await api(t, 'POST', eventURL, {
+    title: '跨日出游',
+    startDate: '2027-03-21',
+    endDate: '2027-03-23',
+    topicId: topic.id,
+    key: 'travel:allday',
+    source: 'travel',
+  });
+  assert.equal(allDayMoved.status, 200, JSON.stringify(allDayMoved.body));
+  assert.equal(allDayMoved.body.remind.at, at('2027-03-21T08:00'));
+
+  mock.timers.reset();
+  await t.close();
+});

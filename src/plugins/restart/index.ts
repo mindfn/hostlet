@@ -1,0 +1,659 @@
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  errorText, firstLineSync, HttpError, ljoin, log, ltext, object, startChild, topicLink,
+} from 'hostlet/sdk';
+import type {
+  ExternalPluginContext, Home, LiveTurn, LText, NoticeAction, Plugin, RestartAsker as Asker,
+  RestartPhase as Phase, RestartStatus, TempDirectory,
+} from 'hostlet/sdk';
+import { restartAlternatives } from './scope.ts';
+
+/** A member whose turn ended for the restart: it was asked to end it, or it was cut off. It goes on afterwards. */
+interface Stopped {
+  topicId: string;
+  memberId: string;
+  cut?: boolean;
+  turnId?: string;
+}
+
+/** What is kept across the restart, so that everyone it concerned can be told how it went. */
+interface Saved {
+  askers: Asker[];
+  stopped: Stopped[];
+  /** When the previous host started stopping for this restart. */
+  stoppedAt: number;
+  /** The code that was running when it was first asked for. */
+  was?: string;
+}
+
+/** Something that would be lost if the host stopped now. */
+interface Busy {
+  text: string;
+  turn?: LiveTurn;
+}
+
+/** One request to start again, from when it is first asked for until the host goes. Whoever asks meanwhile joins it. */
+interface Queue {
+  askers: Asker[];
+  was?: string;
+  timer: NodeJS.Timeout;
+  /** Since when turns start as usual: it was asked for, or a hold was lifted. */
+  openSince: number;
+  /** While no turn is started: since when, and whose running turn was asked to end (by which message). */
+  closing?: { since: number; asked: (Stopped & { messageId: string })[]; overdue?: true };
+  /** The code that did not come up when it was time to go, and what was wrong: nothing is done until it changes. */
+  refused?: { code: string; problem: string };
+  /** The phase last shown in the inbox, even if the owner cleared it. */
+  noticed?: Phase;
+  /** Last observed busy-item signature, so plugin jobs/schedules refresh the wait list when they change. */
+  busyKey?: string;
+  going?: boolean;
+}
+
+const waitingNotice = 'restart.waiting';
+const root = fileURLToPath(new URL('../../../', import.meta.url));
+const codeDir = fileURLToPath(new URL('../../', import.meta.url));
+const extension = extname(fileURLToPath(import.meta.url));
+/** A checkout identifies its revision; a distributed host identifies the installed package. */
+const version = (): string => {
+  if (existsSync(join(root, '.git'))) {
+    const head = firstLineSync('git', ['-C', root, 'log', '-1', '--format=%h %s']);
+    if (head) return `${head}${firstLineSync('git', ['-C', root, 'status', '--porcelain']) ? '（另有没提交的改动）' : ''}`;
+  }
+  return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+};
+
+/** Every file's path, size and time of writing under the running code's directory. */
+const stamp = (): string =>
+  readdirSync(codeDir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => {
+      const path = join(entry.parentPath, entry.name);
+      const at = statSync(path, { throwIfNoEntry: false });
+      return `${path} ${at?.size} ${at?.mtimeMs}`;
+    })
+    .sort().join('\n');
+
+/**
+ * Try the code as it is now, before the host that works is given up for it: its types, then a start on a spare
+ * port with an empty data directory (`--check`: it says what did not come up and leaves). Gives what went wrong,
+ * or nothing. What only goes wrong with the real data is not found here.
+ */
+async function trial(home: Home): Promise<string | undefined> {
+  const run = async (args: string[], env: Record<string, string | undefined> = {}, temp?: TempDirectory) => {
+    const lines: string[] = [];
+    const child = startChild(process.execPath, args, { cwd: root, env, onLine: (line) => lines.push(line) });
+    const limit = setTimeout(() => child.kill(true), 60_000);
+    try {
+      temp?.track(child.pid);
+      const ended = await child.exited;
+      return ended.code === 0 ? undefined : [...lines, ...ended.stderr.trim().split('\n'), ended.code === null ? '（一分钟没有结束，停掉了）' : ''].filter(Boolean).slice(-15).join('\n');
+    } finally {
+      clearTimeout(limit);
+      await child.stop();
+    }
+  };
+  const tsc = join(root, 'node_modules', 'typescript', 'bin', 'tsc');
+  const types = extension === '.ts' && existsSync(tsc) ? await run([tsc, '--noEmit']) : undefined;
+  if (types !== undefined) return `类型检查没过：\n${types}`;
+  const temp = home.storage.temporary('restart-trial');
+  try {
+    const nodeOptions = extension === '.ts' ? ['--conditions=source'] : [];
+    const start = await run([...nodeOptions, join(codeDir, `main${extension}`), '--home', temp.path, '--check'], {
+      HOSTLET_HOST: '127.0.0.1', HOSTLET_PORT: '0', HOSTLET_TOPICS_DIR: undefined, HOSTLET_LOG: 'silent', HOSTLET_SUPERVISED: undefined,
+    }, temp);
+    return start === undefined ? undefined : `新代码起不来：\n${start}`;
+  } finally {
+    temp.release();
+  }
+}
+
+/**
+ * Starting the host again with the code as it is now, asked for from inside. The process that started the host
+ * (`bin/hostlet.js`) is what brings it back; this plugin decides when it is safe to go and says afterwards how it
+ * went. A request stays until the host has gone, and whoever asks meanwhile joins it. Nothing running is cut off
+ * unless a person says so: the host goes when no turn and no job runs. When that does not come by itself, no new
+ * turn is started and the running ones are asked to end where they can stop; they go on afterwards.
+ */
+export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
+  return {
+    name: 'restart',
+    title: '重启宿主',
+    about: '宿主自己的代码改了之后重新起一次：先试新代码起不起得来，等到没有回合在跑再退出（等不到就请在跑的回合收尾），起来后叫发起的成员验收、叫收了尾的接着做。',
+    group: '宿主',
+    needs: ['entry', 'topics', 'members', 'instances', 'a2a', 'notices', 'push', 'i18n'],
+    start(ctx) {
+      ctx.effect(ext.config.declare([
+        {
+          key: 'waitMinutes', kind: 'number',
+          label: { default: '等待空档',
+            translations: { en: 'Idle wait' } },
+          description: { default: '先照常开回合，等多少分钟的空档。等不到就暂停开新回合，并请在跑的回合收尾。再过这么久还有工作在跑，会在等待清单里标出，暂停继续。',
+            translations: { en: 'First wait this many minutes for an idle gap. If none comes, pause new turns and ask active turns to wrap up; work still running after another interval is listed while the pause continues.' } },
+          default: 10, minimum: 0, unit: 'minutes', integer: true, presets: [0, 5, 10, 15, 30],
+        },
+      ]));
+      const entry = ctx.get('entry');
+      const topics = ctx.get('topics');
+      const members = ctx.get('members');
+      const instances = ctx.get('instances');
+      const a2a = ctx.get('a2a');
+      const notices = ctx.get('notices');
+      const language = ctx.get('i18n');
+      ctx.effect(language.register('restart', {
+        zh: {
+          unnecessary: '当前改动无需整机重启，重启请求未入队。',
+          reload: '用 host.plugin_reload 分别重载 {plugins}。',
+          refresh: '刷新控制台页面以应用前端改动。',
+          testsOrDocs: '本次差异只涉及测试和文档。',
+          unchanged: '当前工作区与启动提交一致。',
+        },
+        en: {
+          unnecessary: 'These changes can take effect without restarting the host. The request was not queued.',
+          reload: 'Use host.plugin_reload to reload each of {plugins}.',
+          refresh: 'Refresh the console to load the frontend changes.',
+          testsOrDocs: 'The changes are limited to tests and documentation.',
+          unchanged: 'The working tree matches the startup commit.',
+        },
+      }));
+      const zh = (text: LText) => language.render(text, undefined, 'zh');
+      const push = ctx.get('push');
+      const waitMinutes = () => Number(ext.config.get('waitMinutes') ?? 10);
+      const file = home.path('plugins', 'restart', 'pending.json');
+      const supervised = !!process.env.HOSTLET_SUPERVISED;
+      const notifier = members.register(ctx, { name: '重启', handle: 'restart', icon: 'power', color: { primary: '#ae6448' } });
+      const from = notifier.sender;
+      let queue: Queue | undefined;
+      let active = true;
+      // A busy hook may still be running when a newer status is published.
+      let revision = 0;
+      let finishPreviousRestart: (() => void) | undefined;
+      /** The code that last came up when it was tried. */
+      let passed: string | undefined;
+      let trying: Promise<unknown> | undefined;
+
+      const limit = () => waitMinutes() * 60_000;
+      const phaseOf = (q: Queue): Phase => q.refused ? 'refused' : q.going ? 'checking' : q.closing?.overdue ? 'stalled' : q.closing ? 'holding' : 'waiting';
+      const nextDeadline = (q: Queue) => {
+        const deadline = (q.closing?.since ?? q.openSince) + limit();
+        return !q.refused && !q.going && !q.closing?.overdue && deadline > Date.now() ? deadline : null;
+      };
+      const nameOf = (memberId: string) => members.get(memberId)?.name ?? memberId;
+      const titleOf = (topicId: string) => topics.get(topicId)?.title ?? topicId;
+      const pair = (topicId: string, memberId: string) => `${nameOf(memberId)} 在「${titleOf(topicId)}」里`;
+      const by = (asker: Asker) => (asker.topicId && asker.memberId ? pair(asker.topicId, asker.memberId) : '人');
+      const busy = async (): Promise<Busy[]> => {
+        const jobs = await ctx.runtime.serial('restart.busy', {});
+        return [
+          ...topics.list().flatMap((topic) => a2a.live(topic.id).map((turn) => ({ text: `${pair(topic.id, turn.memberId)}的回合`, turn }))),
+          ...jobs.flat().filter((what): what is string => !!what).map((text) => ({ text })),
+        ];
+      };
+      /** Send to members in a topic, or append to one running turn while delivery is held. */
+      const say = (topicId: string, targets: string[], text: string, turn?: LiveTurn): string | undefined => {
+        try {
+          if (turn) return a2a.appendDuringHold(turn, { from, content: text })?.id;
+          return notifier.send({ topicId, targets, content: text }).message.id;
+        } catch (problem) {
+          log('restart', `could not tell ${targets.map((memberId) => pair(topicId, memberId)).join(', ')}`, errorText(problem));
+          return undefined;
+        }
+      };
+      /** Merge main-line notices that share a topic and body into one multi-target message. */
+      const sayGrouped = (entries: Iterable<{ topicId: string; memberId: string; text: string }>) => {
+        const groups = new Map<string, { topicId: string; text: string; targets: string[] }>();
+        for (const { topicId, memberId, text } of entries) {
+          const key = `${topicId}\0${text}`;
+          const group = groups.get(key);
+          if (group) {
+            if (!group.targets.includes(memberId)) group.targets.push(memberId);
+          } else {
+            groups.set(key, { topicId, text, targets: [memberId] });
+          }
+        }
+        for (const { topicId, targets, text } of groups.values()) say(topicId, targets, text);
+      };
+      const receipt = (text: string, i18n?: LText) => void notices.add({ from, text, ...(i18n ? { i18n } : {}) });
+      const queueNotice = () => notices.list().find((notice) => notice.key === waitingNotice);
+      const ref = (topicId: string, memberId: string) => `${nameOf(memberId)} · ${topicLink(topicId, titleOf(topicId))}`;
+      const queueDetail = (q: Queue, still: Busy[], phase: Phase, next: number | null) => {
+        const at = next === null ? '' : new Date(next).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
+        const heading = phase === 'waiting' ? (at ? ltext('host.notice.restart.waitingCanHold', { at }) : ltext('host.notice.restart.waiting'))
+          : phase === 'holding' ? (at ? ltext('host.notice.restart.holding', { at }) : ltext('host.notice.restart.held'))
+            : ltext(`host.notice.restart.${phase}`);
+        const askers = q.askers.map(({ topicId, memberId, note }) => {
+          if (topicId && memberId) return '- ' + ref(topicId, memberId);
+          return note ? ljoin(['- ', ltext('host.notice.restart.askerPersonNote', { note: note.replace(/\s+/g, ' ') })]) : ljoin(['- ', ltext('host.notice.restart.askerPerson')]);
+        });
+        const now = Date.now();
+        const appendable = new Set(instances.adapters().filter(({ adapter }) => adapter.append).map(({ name }) => name));
+        const on = still.map(({ turn, text }) => {
+          if (!turn) return '- ' + text;
+          const age = now - turn.startedAt;
+          const minutes = Math.floor(age / 60_000);
+          return ljoin([
+            '- ' + ref(turn.topicId, turn.memberId),
+            minutes > 0 ? ltext('host.notice.restart.turnAge', { minutes }) : ltext('host.notice.restart.turnShort'),
+            age >= limit() && ltext('host.notice.restart.turnLong'),
+            !appendable.has(members.get(turn.memberId)?.adapter ?? '') && ltext('host.notice.restart.turnNoAppend'),
+            phase === 'stalled' && ltext('host.notice.restart.turnOverdue'),
+          ], ' · ');
+        });
+        const i18n = ljoin([
+          heading,
+          ltext('host.notice.restart.sectionAsk', { items: ljoin(askers, '\n') }),
+          on.length ? ltext('host.notice.restart.sectionWait', { count: on.length, items: ljoin(on, '\n') }) : '',
+          q.closing?.asked.length ? ltext('host.notice.restart.sectionAsked', { items: q.closing.asked.map(({ topicId, memberId }) => '- ' + ref(topicId, memberId)).join('\n') }) : '',
+          q.refused ? '```\n' + q.refused.problem + '\n```' : '',
+        ], '\n\n');
+        const actions: NoticeAction[] = [{ label: '取消', labelI18n: ltext('host.notice.restart.cancel'), method: 'DELETE', path: '/api/host/restart' }];
+        if (!q.refused && !q.going) actions.push({
+          label: '不等，现在重启', labelI18n: ltext('host.notice.restart.force'), method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
+          confirm: {
+            title: '不等，现在重启？', titleI18n: ltext('host.notice.restart.forceTitle'),
+            ok: '现在重启', okI18n: ltext('host.notice.restart.forceOk'),
+            text: still.length
+              ? ['将打断以下正在运行的工作。被打断的回合会在重启后自动接着做。', ...still.map(({ text }) => '- ' + text)].join('\n')
+              : '宿主将立即重启。',
+            textI18n: still.length
+              ? ltext('host.notice.restart.forceTextBusy', { items: still.map(({ text }) => '- ' + text).join('\n') })
+              : ltext('host.notice.restart.forceTextIdle'),
+          },
+        });
+        if (phase === 'stalled') for (const { turn } of still) {
+          if (!turn) continue;
+          const name = `${nameOf(turn.memberId)} · ${titleOf(turn.topicId)}`;
+          const label = ltext('host.notice.restart.stopTurn', { name });
+          const title = ltext('host.notice.restart.stopTitle');
+          const text = ltext('host.notice.restart.stopText', { name });
+          const ok = ltext('host.notice.restart.stopOk');
+          actions.push({
+            label: zh(label), labelI18n: label, method: 'POST', path: `/api/topics/${turn.topicId}/stop`, danger: true,
+            body: { memberId: turn.memberId, turnId: turn.turnId, force: true },
+            confirm: { title: zh(title), titleI18n: title, text: zh(text), textI18n: text, ok: zh(ok), okI18n: ok },
+          });
+        }
+        return { from, key: waitingNotice, text: zh(i18n), i18n, actions };
+      };
+      const snapshot = (q: Queue | undefined, still: Busy[]): RestartStatus => {
+        const checking = active && !!trying;
+        if (!q) return { supervised, checking, waiting: null };
+        const phase = phaseOf(q);
+        const next = nextDeadline(q);
+        return {
+          supervised, checking,
+          waiting: {
+            askers: q.askers.map((asker) => ({ ...asker, by: by(asker) })),
+            phase, holding: !!(q.closing || q.going), next,
+            for: still.map((b) => b.text),
+            asked: (q.closing?.asked ?? []).map((one) => pair(one.topicId, one.memberId)),
+            detail: { ...queueDetail(q, still, phase, next), at: q.openSince },
+            ...(q.refused ? { problem: q.refused.problem } : {}),
+          },
+        };
+      };
+      const status = async (): Promise<RestartStatus> => {
+        const q = queue;
+        const still = q ? await busy() : [];
+        return snapshot(queue === q ? q : undefined, still);
+      };
+      const changed = (still?: Busy[]) => {
+        if (!active) return;
+        const reading = ++revision;
+        const announce = (current: RestartStatus) => {
+          if (active && revision === reading) ctx.runtime.emit('restart.changed', current);
+        };
+        if (still || !queue) announce(snapshot(queue, still ?? []));
+        else void status().then(announce, (error) => ctx.runtime.onError('restart: publishing status', error));
+      };
+      ctx.effect(push.forward('restart.changed'));
+      ctx.on('push.connected', async ({ id }) => {
+        const reading = revision;
+        const current = await status();
+        if (active && revision === reading) push.send('restart.changed', current, id);
+      });
+      const busyKey = (still: Busy[]) => still.map((b) => (b.turn ? `t:${b.turn.turnId}` : `j:${b.text}`)).join('\n');
+      const showQueue = (q: Queue, still: Busy[]) => {
+        q.busyKey = busyKey(still);
+        const phase = phaseOf(q);
+        const current = queueNotice();
+        if (q.noticed === phase && !current) return; // The owner dismissed this phase.
+        const detail = queueDetail(q, still, phase, nextDeadline(q));
+        if (current?.text !== detail.text || JSON.stringify(current.actions) !== JSON.stringify(detail.actions)) notices.add(detail);
+        q.noticed = phase;
+      };
+      const refreshTurns = async () => {
+        const q = queue;
+        if (!q || q.going) return;
+        const still = await busy();
+        if (queue !== q || q.going) return;
+        showQueue(q, still);
+        changed(still);
+      };
+      ctx.on('turn.started', refreshTurns);
+      ctx.on('turn.ended', refreshTurns);
+      const unread = (one: { topicId: string; memberId: string; messageId: string }) => a2a.unread(one.topicId).some((u) => u.messageId === one.messageId && u.memberId === one.memberId);
+
+      /** The code as it is now is tried, unless it is what came up last time. One trial at a time. */
+      const tried = async (): Promise<{ code: string; problem?: string }> => {
+        while (trying) await trying;
+        const code = stamp();
+        if (code === passed) return { code };
+        const run = trial(home);
+        trying = run.catch(() => undefined).finally(() => {
+          trying = undefined;
+          changed();
+        });
+        changed();
+        const problem = await run;
+        if (problem) return { code, problem };
+        passed = code;
+        return { code };
+      };
+
+      /** No new turn from now, and every running turn that can be told is asked to end where it can stop. */
+      const close = (q: Queue, still: Busy[]) => {
+        const minutes = waitMinutes();
+        const waited = Math.round((Date.now() - q.askers[0]!.askedAt) / 60_000);
+        a2a.hold(true);
+        const asked = still.flatMap(({ turn }) => {
+          if (!turn) return [];
+          const messageId = say(turn.topicId, [turn.memberId], [
+            `宿主要重启（${q.askers.map(by).join('、')}发起的：宿主的代码改了，重启后才生效），${waited ? `等了 ${waited} 分钟，一直` : '现在'}有回合在跑。`,
+            '请在下一个可以停的地方结束这一轮：做完手上这一步，不要开始新的一步，说一句做到哪、接下来做什么。你在这一轮里起的命令和进程会随重启停掉，要留的结果先存下来。重启只要几秒，好了会在这里叫你接着做。',
+            `宿主暂停开新回合，新消息仍会保存。${minutes} 分钟后还有工作没结束，控制台会标出在等的项目，由机主决定是否停止回合、立即重启或取消。`,
+          ].join('\n'), turn);
+          return messageId ? [{ topicId: turn.topicId, memberId: turn.memberId, messageId }] : [];
+        });
+        q.closing = { since: Date.now(), asked };
+        showQueue(q, still);
+        changed(still);
+      };
+      /** Turns start again. Whoever was asked to end its turn and read that is told to go on; what nobody read is taken back. */
+      const lift = (q: Queue, why: string) => {
+        const text = `${why}\n刚才请你为重启结束那一轮，现在不用了：没做完的接着做。`;
+        const notify: { topicId: string; memberId: string; text: string }[] = [];
+        for (const one of q.closing?.asked ?? []) {
+          if (unread(one)) a2a.markRead(one.topicId, one.memberId, one.messageId);
+          else notify.push({ topicId: one.topicId, memberId: one.memberId, text });
+        }
+        sayGrouped(notify);
+        q.closing = undefined;
+        q.openSince = Date.now();
+        a2a.hold(false);
+      };
+      /** The host goes, unless the code changed since it was tried and no longer comes up, or something started meanwhile. */
+      const go = async (q: Queue, force = false) => {
+        if (q.going) return;
+        q.going = true;
+        a2a.hold(true);
+        changed();
+        const { code, problem } = await tried();
+        const still = await busy();
+        if (queue !== q) return;
+        if (problem) {
+          q.going = false;
+          q.refused = { code, problem };
+          lift(q, '还不能重启：现在的代码起不来。');
+          showQueue(q, still);
+          changed(still);
+          const failedText = `还没有重启：你发起之后代码又变了，现在的代码起不来，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，不用重新发起。`;
+          sayGrouped(q.askers
+            .filter((asker): asker is Asker & { topicId: string; memberId: string } => !!(asker.topicId && asker.memberId))
+            .map(({ topicId, memberId }) => ({ topicId, memberId, text: failedText })));
+          return;
+        }
+        if (still.length && !force) {
+          q.going = false;
+          if (!q.closing) a2a.hold(false);
+          showQueue(q, still);
+          changed(still);
+          return;
+        }
+        const stopped = new Map<string, Stopped>();
+        for (const { messageId, ...one } of q.closing?.asked ?? []) {
+          if (unread({ ...one, messageId })) a2a.markRead(one.topicId, one.memberId, messageId);
+          else stopped.set(`${one.topicId}:${one.memberId}`, one);
+        }
+        for (const { turn } of still) if (turn) stopped.set(`${turn.topicId}:${turn.memberId}`, {
+          topicId: turn.topicId, memberId: turn.memberId, turnId: turn.turnId, cut: true,
+        });
+        // A second restart may be requested before this startup's delayed receipts have gone out.
+        finishPreviousRestart?.();
+        clearInterval(q.timer);
+        queue = undefined;
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileSync(file, JSON.stringify({ askers: q.askers, stopped: [...stopped.values()], stoppedAt: Date.now(), ...(q.was ? { was: q.was } : {}) } satisfies Saved));
+        notices.removeKey(waitingNotice);
+        log('restart', `stopping to start again, asked for by ${q.askers.map(by).join(', ')}`);
+        changed();
+        ctx.runtime.emit('host.restart', {});
+      };
+      let looking = false;
+      const look = async () => {
+        const q = queue;
+        if (!q || q.going || looking) return;
+        looking = true;
+        try {
+          const refused = q.refused;
+          if (refused) {
+            if (stamp() === refused.code) return;
+            delete q.refused;
+          }
+          const still = await busy();
+          if (queue !== q || q.going) return;
+          if (!still.length) return await go(q);
+          const currentBusy = busyKey(still);
+          const busyChanged = q.busyKey !== undefined && q.busyKey !== currentBusy;
+          if (q.closing) {
+            if (!q.closing.overdue && Date.now() - q.closing.since >= limit()) {
+              q.closing.overdue = true;
+              showQueue(q, still);
+              changed(still);
+            } else if (busyChanged) {
+              showQueue(q, still);
+              changed(still);
+            } else q.busyKey = currentBusy;
+          } else if (Date.now() - q.openSince >= limit()) close(q, still);
+          else if (refused || busyChanged) {
+            showQueue(q, still);
+            changed(still);
+          } else q.busyKey = currentBusy;
+        } finally {
+          looking = false;
+        }
+      };
+
+      const request = async (input: { by?: { topicId: string; memberId: string }; note?: string; force?: boolean; check?: boolean }): Promise<{ now: boolean; waitingFor: string[]; with: string[] }> => {
+        if (!supervised) throw new Error('这个宿主不是用 bin/hostlet.js（npm start）起的，退出后没有人把它拉起来。先在终端里用它重新起一次，之后才能从里面重启。');
+        if (input.check === false) passed = stamp();
+        else {
+          const { problem } = await tried();
+          if (problem) throw new Error(`没有重启，现在跑着的宿主没动。${problem}`);
+        }
+        if (!active) throw new Error('重启插件已停用');
+        if (!queue) {
+          const was = version();
+          const timer = setInterval(() => void look().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
+          timer.unref();
+          queue = { askers: [], timer, openSince: Date.now(), ...(was ? { was } : {}) };
+        }
+        const q = queue;
+        const others = q.askers.filter((a) => a.topicId !== input.by?.topicId || a.memberId !== input.by?.memberId);
+        q.askers = [...others, { ...input.by, note: input.note ?? '', askedAt: Date.now() }];
+        changed();
+        if (input.force) await go(q, true);
+        else await look();
+        const still = queue === q ? await busy() : [];
+        if (queue === q && !q.going) showQueue(q, still);
+        const waitingFor = queue === q ? still.map((b) => b.text) : [];
+        return { now: !waitingFor.length, waitingFor, with: others.map(by) };
+      };
+      const requireRestart = () => {
+        if (extension !== '.ts' || !home.codeCommit || !home.codeCommitClean) return;
+        const locations = home.locations();
+        if (locations.configured.home !== locations.home || locations.configured.topics !== locations.topics) return;
+        const reloadable = new Set(ctx.runtime.list()
+          .filter(({ state, core }) => state === 'started' && !core)
+          .map(({ name }) => name));
+        const advice = restartAlternatives(root, home.codeCommit, reloadable);
+        if (!advice) return;
+        const message = ljoin([
+          ltext('restart.unnecessary'),
+          advice.plugins.length > 0 && ltext('restart.reload', { plugins: advice.plugins.join(', ') }),
+          advice.refreshConsole && ltext('restart.refresh'),
+          !advice.plugins.length && !advice.refreshConsole && ltext(advice.changed ? 'restart.testsOrDocs' : 'restart.unchanged'),
+        ], '\n');
+        throw new HttpError(409, zh(message), undefined, message);
+      };
+      ctx.effect(() => {
+        active = false;
+        const q = queue;
+        if (!q && !trying) return;
+        queue = undefined;
+        if (q) {
+          clearInterval(q.timer);
+          if (q.closing || q.going) a2a.hold(false);
+          notices.removeKey(waitingNotice);
+        }
+        // Clear already-connected consoles before removing the push forwarder.
+        ctx.runtime.emit('restart.changed', snapshot(undefined, []));
+      });
+
+      if (!home.checkOnly) {
+        notices.removeKey(waitingNotice);
+        // Older hosts used the same key for queue status and receipts. Keep their receipts in the inbox.
+        if (notices.list().some((notice) => notice.key === 'restart' && /^(宿主要重启（|还没有重启：)/.test(notice.text))) notices.removeKey('restart');
+      }
+
+      // The restart that was asked for has happened: this is the host that came back.
+      if (!home.checkOnly && existsSync(file)) {
+        const startedAt = Date.now();
+        // Read as the host comes up, not when the receipts go out: the code may move on in between.
+        const running = version();
+        const saved = JSON.parse(readFileSync(file, 'utf8')) as Saved;
+        const durationText = (ms: number, decimal = false): LText => {
+          const safe = Math.max(0, ms);
+          if (decimal ? safe < 59_950 : Math.round(safe / 1000) < 60) {
+            const seconds = decimal ? Number((safe / 1000).toFixed(1)) : Math.round(safe / 1000);
+            return ltext('host.notice.restart.durationSec', { seconds });
+          }
+          const total = Math.round(safe / 1000);
+          const minutes = Math.floor(total / 60);
+          const seconds = total % 60;
+          return seconds
+            ? ltext('host.notice.restart.durationMinSec', { minutes, seconds })
+            : ltext('host.notice.restart.durationMin', { minutes });
+        };
+        const stateOfRestart = () => {
+          const down = ctx.runtime.list().filter((p) => p.state === 'failed' || p.state === 'waiting');
+          return [
+            running ? `现在跑的代码：${running}${saved.was && saved.was !== running ? `；重启前是：${saved.was}` : ''}。` : '',
+            down.length ? `没起来的插件：${down.map((p) => `${p.name}（${p.error ?? `等 ${p.waitingFor.join('、')}`}）`).join('；')}` : '插件都起来了。',
+          ];
+        };
+        const tookI18n = (asker: Asker) => ltext('host.notice.restart.doneTook', {
+          wait: durationText(saved.stoppedAt - asker.askedAt),
+          restart: durationText(startedAt - saved.stoppedAt, true),
+        });
+        const took = (asker: Asker) => zh(tookI18n(asker));
+        const restartText = (state: string[], asker?: Asker, continuation?: string) => [
+          asker ? took(asker) : '宿主重启好了。',
+          ...state,
+          continuation,
+          asker?.note ? `发起时的备注：${asker.note}` : '',
+        ].filter(Boolean).join('\n');
+        const resumed = a2a.claimInterrupted(saved.stopped.filter((turn) => turn.cut), ({ topicId, memberId }) => ({
+          from, content: restartText(stateOfRestart(), saved.askers.find((asker) => asker.topicId === topicId && asker.memberId === memberId),
+            '重启时你有一轮正在跑，被打断了。请在原回复接着做。'),
+        }));
+        const resuming = new Set(resumed.map((turn) => `${turn.topicId}:${turn.memberId}`));
+        // Said once the other plugins have had time to load, so that the members it wakes have their clients.
+        finishPreviousRestart = () => {
+          clearTimeout(later);
+          const state = stateOfRestart();
+          // One message to each member in each topic: about what it asked for, and about the turn it gave up.
+          const pairs = new Map<string, { topicId: string; memberId: string; asker?: Asker; stopped?: Stopped }>();
+          for (const asker of saved.askers) if (asker.topicId && asker.memberId) pairs.set(`${asker.topicId}:${asker.memberId}`, { topicId: asker.topicId, memberId: asker.memberId, asker });
+          for (const stopped of saved.stopped) pairs.set(`${stopped.topicId}:${stopped.memberId}`, { ...pairs.get(`${stopped.topicId}:${stopped.memberId}`), ...stopped, stopped });
+          const notify: { topicId: string; memberId: string; text: string }[] = [];
+          for (const [key, { topicId, memberId, asker, stopped }] of pairs) {
+            if (resuming.has(key) || (stopped?.cut && !asker)) continue;
+            notify.push({
+              topicId, memberId,
+              text: restartText(state, asker, stopped && !stopped.cut ? '你上一轮是为这次重启停下的：没做完的现在接着做。' : undefined),
+            });
+          }
+          sayGrouped(notify);
+          const people = saved.askers.filter((asker) => !asker.memberId);
+          if (people.length) {
+            const doneI18n = ljoin([
+              tookI18n(people[0]!),
+              ...state,
+              ...people.map((asker) => (asker.note ? ltext('host.notice.restart.noteLine', { note: asker.note }) : '')),
+            ], '\n');
+            receipt([took(people[0]!), ...state, ...people.map((asker) => (asker.note ? `发起时的备注：${asker.note}` : ''))].filter(Boolean).join('\n'), doneI18n);
+          }
+          rmSync(file, { force: true });
+          finishPreviousRestart = undefined;
+        };
+        const later = setTimeout(finishPreviousRestart, 2000);
+        later.unref();
+        ctx.effect(() => clearTimeout(later));
+      }
+
+      ctx.effect(entry.op({
+        name: 'host.restart_status', about: '有没有重启在等：谁发起的、在等什么、现在是不是不开新回合、请了谁收尾；现在的代码起不来时是什么原因（problem）。',
+        http: ['GET', '/api/host/restart'], agent: true,
+        run: status,
+      }));
+      // A member asks in its topic and is woken there afterwards; a person is told by a notice.
+      ctx.effect(entry.op({
+        name: 'host.restart',
+        about: '让宿主重新加载核心与共用代码。成员发起时先按改动范围判断是否需要整机重启，可热重载或刷新生效时直接返回相应操作。需要重启时先试启，成功后入队等在跑回合结束。已有请求时会并入同一次，重启后在发起主题通知各成员。入队后把话说完并结束当前回合。',
+        input: object({
+          note: { type: 'string', description: '重启后你要接着做什么，会原样带回给你' },
+          force: { type: 'boolean', description: '只有人能用：不等在跑的回合，现在就重启' },
+          check: { type: 'boolean', description: '只有人能用：false 是不先试新代码' },
+        }),
+        http: ['POST', '/api/host/restart'], agent: true,
+        run({ note = '', force, check }: { note?: string; force?: boolean; check?: boolean }, { member, topicId }) {
+          if (member && (force !== undefined || check !== undefined)) throw new Error('force 和 check 只有人能用：不带它们再调一次');
+          if (member && supervised) requireRestart();
+          return request({ ...(member && topicId ? { by: { topicId, memberId: member.id } } : {}), note, force: force === true, check: check !== false });
+        },
+        text: (answer: Awaited<ReturnType<typeof request>>) => (answer.now ? '新代码试过了，能起来。现在重启。' : [
+          `新代码试过了，能起来。${answer.with.length ? `已经有一次重启在等（${answer.with.join('、')}发起的），你的并进去了。` : ''}等到没有回合和后台任务在跑就重启，现在在跑的：`,
+          ...answer.waitingFor.map((s) => `- ${s}`),
+          `这期间照常开回合；${waitMinutes()} 分钟还没等到空档，就停开新回合、请在跑的回合收尾。`,
+          '现在把话说完、结束这一轮。这次请求不会作废：起来后会在这个主题里叫你，不用再发起，也不用定时回来查。',
+        ].join('\n')),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.restart_cancel', about: '取消在等的重启：照常开回合，每个发起的都被告知。', http: ['DELETE', '/api/host/restart'],
+        run() {
+          const q = queue;
+          if (!q) throw new HttpError(409, '没有在等的重启', undefined, ltext('host.err.noWaitingRestart'));
+          clearInterval(q.timer);
+          queue = undefined;
+          notices.removeKey(waitingNotice);
+          lift(q, '重启被取消了。');
+          changed();
+          const canceledText = '重启被取消了，宿主没有重启。还要重启就再发起一次。';
+          const canceledMembers: { topicId: string; memberId: string; text: string }[] = [];
+          let notifyOwner = false;
+          for (const asker of q.askers) {
+            if (asker.topicId && asker.memberId) canceledMembers.push({ topicId: asker.topicId, memberId: asker.memberId, text: canceledText });
+            else notifyOwner = true;
+          }
+          sayGrouped(canceledMembers);
+          if (notifyOwner) receipt(canceledText, ltext('host.notice.restart.canceled'));
+        },
+      }));
+    },
+  };
+}
+
+export default restartPlugin;

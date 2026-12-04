@@ -1,0 +1,459 @@
+{
+ "topicViews": [
+  {
+   "id": "memory",
+   "view": "ws.memory",
+   "title": "t:wsMemory.s01",
+   "icon": "memory",
+   "group": "code",
+   "about": "t:wsMemory.s02",
+   "places": [
+    "main",
+    "panel"
+   ]
+  }
+ ],
+ "views": {
+  "page.memory": {
+   "vm": "plugin:memory/hlMemory",
+   "page": true,
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:wsMemory.s01"
+    },
+    {
+     "type": "view",
+     "id": "hl.memory",
+     "data": "@"
+    }
+   ],
+   "route": "memory",
+   "space": "workspace"
+  },
+  "ws.memory": {
+   "vm": "plugin:memory/hlMemory",
+   "blocks": [
+    {
+     "type": "view",
+     "id": "hl.memory",
+     "data": "@"
+    }
+   ]
+  },
+  "hl.memory": {
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:wsMemory.s03",
+     "actions": [
+      {
+       "type": "button",
+       "label": "t:wsMemory.s04",
+       "act": "plugin:memory/hlMemoryRebuild",
+       "args": { "engine": "$.activeEngine" },
+       "when": "$.loaded",
+       "disabled": "$.busy"
+      }
+     ],
+     "blocks": [
+      {
+       "type": "component",
+       "use": "configForm",
+       "props": "$.engineForm",
+       "when": "$.engineForm"
+      },
+      {
+       "type": "settings",
+       "rows": [
+        {
+         "label": "t:wsMemory.s05",
+         "when": "$.singleEngine",
+         "control": { "type": "status", "text": "$.engineTitle" }
+        },
+        {
+         "label": "t:wsMemory.s07",
+         "control": {
+          "type": "status",
+          "text": "$.sync",
+          "tone": "$.syncTone"
+         }
+        },
+        {
+         "label": "t:wsMemory.corpus",
+         "when": "$.counts",
+         "value": "$.counts"
+        },
+        {
+         "label": "t:wsMemory.lastSynced",
+         "when": "$.loaded",
+         "value": "$.syncedAt"
+        },
+        {
+         "label": "t:wsMemory.lastRebuilt",
+         "when": "$.loaded",
+         "value": "$.rebuiltAt"
+        }
+       ]
+      },
+      {
+       "type": "notice",
+       "tone": "warn",
+       "text": "$.fallback",
+       "when": "$.fallback"
+      },
+      {
+       "type": "button", "label": "t:wsMemory.saveFallback", "when": "$.saveFallback",
+       "act": "plugin:memory/hlMemorySaveEngine", "args": { "engine": "$.activeEngine" }, "disabled": "$.busy"
+      },
+      {
+       "type": "notice", "text": "$.bookmarkNotice", "when": "$.bookmarkNotice"
+      },
+      {
+       "type": "notice",
+       "tone": "danger",
+       "text": "$.syncError",
+       "when": "$.syncError"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "id": "memory.engine.slot",
+     "title": "$.engineTitle",
+     "help": "$.engineAbout",
+     "when": "$.engineTitle",
+     "keep": true,
+     "actions": [
+      {
+       "type": "status",
+       "text": "$.state",
+       "tone": "$.tone",
+       "when": "$.state"
+      },
+      {
+       "type": "button",
+       "label": "t:wsMemory.s08",
+       "act": "plugin:memory/hlMemoryManage",
+       "when": "$.manageUrl"
+      }
+     ],
+     "blocks": [
+      {
+       "type": "settings",
+       "from": "$.engineRows",
+       "when": "$.engineRows"
+      },
+      {
+       "type": "toolbar",
+       "items": "$.actions",
+       "when": "$.actions"
+      },
+      {
+       "type": "notice",
+       "tone": "danger",
+       "text": "$.error",
+       "when": "$.error"
+      },
+      {
+       "type": "disclosure",
+       "key": "$.logKey",
+       "title": "t:wsMemory.s09",
+       "count": "$.logCount",
+       "sub": "$.logLast",
+       "when": "$.logCount",
+       "blocks": [
+        {
+         "type": "pre",
+         "text": "$.log"
+        }
+       ]
+      }
+     ]
+    },
+    { "type": "view", "id": "$.enginePanel", "when": "$.enginePanel" },
+    {
+     "type": "section",
+     "title": "t:wsMemory.s10",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "component",
+         "use": "labelSearch",
+         "props": "$.search"
+        },
+        {
+         "type": "select",
+         "id": "hl-mem-mode",
+         "label": "t:wsMemory.s14",
+         "options": "$.modes",
+         "value": "$.mode",
+         "change": "plugin:memory/hlMemoryMode",
+         "disabled": "$.busy",
+         "when": "$.hasModes"
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.by",
+       "when": "$.searched"
+      },
+      {
+       "type": "list",
+       "id": "hl-mem-hits",
+       "expand": "many",
+       "when": "$.searched",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cols": [
+         {
+          "v": "@score",
+          "w": "num",
+          "when": "@score"
+         }
+        ],
+        "acts": [
+         {
+          "label": "t:wsMemory.s18",
+          "icon": "jump",
+          "act": "plugin:memory/hlMemoryGo",
+          "args": {
+           "url": "@url",
+           "file": "@file"
+          },
+          "when": "@url"
+         }
+        ],
+        "expand": [
+         {
+          "type": "markdown",
+          "text": "@text"
+         }
+        ]
+       },
+       "from": "$.hits",
+       "empty": "t:wsMemory.s17"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "title": "t:wsMemory.s19",
+     "actions": [
+      {
+       "type": "button",
+       "icon": "plus",
+       "label": "t:wsMemory.s20",
+       "act": "plugin:memory/hlMemoryNote"
+      }
+     ],
+     "blocks": [
+      {
+       "type": "list",
+       "id": "hl-mem-notes",
+       "expand": "many",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "acts": [
+         {
+          "label": "t:wsMemory.s21",
+          "icon": "edit",
+          "act": "plugin:memory/hlMemoryNote",
+          "args": {
+           "id": "@key"
+          },
+          "when": "@editable"
+         },
+         {
+          "label": "t:wsMemory.s22",
+          "icon": "delete",
+          "act": "plugin:memory/hlMemoryForget",
+          "args": {
+           "id": "@key"
+          },
+          "when": "@editable"
+         }
+        ],
+        "expand": [
+         {
+          "type": "markdown",
+          "text": "@text"
+         }
+        ]
+       },
+       "from": "$.notes",
+       "empty": "t:wsMemory.s23"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "ns": "wsMemory",
+ "i18n": {
+  "zh": {
+   "s01": "记忆",
+   "s02": "跨主题检索、管理记忆索引和笔记",
+   "s03": "索引",
+   "s04": "重建索引",
+   "s05": "引擎",
+   "s06": "记忆引擎",
+   "s07": "状态",
+   "s08": "打开管理页",
+   "s09": "操作日志",
+   "s10": "找一找",
+   "s11": "找什么",
+   "s12": "消息、文件或笔记",
+   "s13": "筛选",
+   "s14": "检索模式",
+   "s15": "起始时间",
+   "s16": "查找",
+   "s17": "没有找到。",
+   "s18": "打开出处",
+   "s19": "笔记",
+   "s20": "记一条",
+   "s21": "编辑笔记",
+   "s22": "彻底删除",
+   "s23": "还没有笔记。",
+   "s24": "类型",
+   "kindTopic": "主题",
+   "kindMessage": "消息",
+   "kindNote": "笔记",
+   "kindPage": "页面小节",
+   "kindFile": "文件",
+   "syncSyncing": "正在同步索引…",
+   "syncReady": "索引已同步",
+   "syncError": "同步失败",
+   "loading": "正在读取…",
+   "cntTopic": "{0} 个主题",
+   "cntMessage": "{0} 条消息",
+   "cntNote": "{0} 条笔记",
+   "cntPage": "{0} 个页面小节",
+   "cntFile": "{0} 份文件",
+   "corpus": "语料",
+   "lastSynced": "上次同步",
+   "lastRebuilt": "上次重建",
+   "global": "全局",
+   "retired": "已退役",
+   "unavailable": "{0}（不可用）",
+   "fallback": "已配置的引擎「{0}」不可用，当前使用{1}。",
+   "saveFallback": "保存当前引擎",
+   "bookmarkSelect": "此书签属于「{0}」。请在上方选择该引擎以打开对应面板。",
+   "bookmarkUnavailable": "此书签对应的引擎「{0}」当前不可用。",
+   "searchStats": "{0} · 共 {1} 条，显示 {2} 条",
+   "confirmSuffix": "{0}？",
+   "recommended": " · 推荐",
+   "current": " · 当前",
+   "modelSpec": "{0} GB · {1} 维 · {2} tokens",
+   "modelReq": "建议内存 {0} GB、磁盘 {1} GB",
+   "customModel": "自定义模型",
+   "customPlaceholder": "组织名/模型名",
+   "envRam": "{0} GB 内存",
+   "envDisk": "可用磁盘 {0} GB",
+   "needPython": "需要 uv 或 python3",
+   "save": "保存",
+   "errModelId": "请填写模型 ID",
+   "noteTitle": "标题",
+   "noteContent": "内容",
+   "noteTags": "标签",
+   "noteTagsPh": "以逗号分隔",
+   "noteState": "状态",
+   "noteActive": "有效",
+   "noteScope": "范围",
+   "noteEdit": "编辑笔记",
+   "noteNew": "记一条笔记",
+   "noteSaveNew": "记下",
+   "noteConflict": "笔记已更新到 v{0}。请重新打开笔记后编辑。",
+   "noteDeleteTitle": "彻底删除笔记？",
+   "noteDeleteText": "会同时删除这条笔记的所有历史版本。",
+   "delete": "删除"
+  },
+  "en": {
+   "s01": "Memory",
+   "s02": "Search across topics and manage memory index and notes",
+   "s03": "Index",
+   "s04": "Rebuild index",
+   "s05": "Engine",
+   "s06": "Memory engine",
+   "s07": "Status",
+   "s08": "Open manager",
+   "s09": "Logs",
+   "s10": "Search",
+   "s11": "Search query",
+   "s12": "Messages, files, or notes",
+   "s13": "Filter",
+   "s14": "Search mode",
+   "s15": "Since",
+   "s16": "Search",
+   "s17": "No matches found.",
+   "s18": "Open source",
+   "s19": "Notes",
+   "s20": "Add note",
+   "s21": "Edit note",
+   "s22": "Delete permanently",
+   "s23": "No notes yet.",
+   "s24": "Type",
+   "kindTopic": "Topic",
+   "kindMessage": "Message",
+   "kindNote": "Note",
+   "kindPage": "Page section",
+   "kindFile": "File",
+   "syncSyncing": "Syncing index…",
+   "syncReady": "Index synced",
+   "syncError": "Sync failed",
+   "loading": "Loading…",
+   "cntTopic": "{0} topics",
+   "cntMessage": "{0} messages",
+   "cntNote": "{0} notes",
+   "cntPage": "{0} page sections",
+   "cntFile": "{0} files",
+   "corpus": "Corpus",
+   "lastSynced": "Last synced",
+   "lastRebuilt": "Last rebuilt",
+   "global": "Global",
+   "retired": "Retired",
+   "unavailable": "{0} (unavailable)",
+   "fallback": "Configured engine \"{0}\" is unavailable. Currently using {1}.",
+   "saveFallback": "Save current engine",
+   "bookmarkSelect": "This bookmark belongs to {0}. Select that engine above to open its panel.",
+   "bookmarkUnavailable": "The engine for this bookmark ({0}) is unavailable.",
+   "searchStats": "{0} · {1} total, showing {2}",
+   "confirmSuffix": "{0}?",
+   "recommended": " · Recommended",
+   "current": " · Current",
+   "modelSpec": "{0} GB · {1}d · {2} tokens",
+   "modelReq": "Recommended: {0} GB RAM, {1} GB disk",
+   "customModel": "Custom model",
+   "customPlaceholder": "org/model-name",
+   "envRam": "{0} GB RAM",
+   "envDisk": "{0} GB free disk",
+   "needPython": "Requires uv or python3",
+   "save": "Save",
+   "errModelId": "Please enter a model ID",
+   "noteTitle": "Title",
+   "noteContent": "Content",
+   "noteTags": "Tags",
+   "noteTagsPh": "Comma-separated",
+   "noteState": "State",
+   "noteActive": "Active",
+   "noteScope": "Scope",
+   "noteEdit": "Edit note",
+   "noteNew": "Add note",
+   "noteSaveNew": "Save",
+   "noteConflict": "This note was updated to v{0}. Reopen it before editing.",
+   "noteDeleteTitle": "Delete note permanently?",
+   "noteDeleteText": "This will also delete all version history of this note.",
+   "delete": "Delete"
+  }
+ }
+}

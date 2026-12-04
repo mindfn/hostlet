@@ -1,0 +1,72 @@
+/* 边界：一个含义一个组件、不为接口定制、不按位置推导样式 */
+/* 对话消息：作者行、气泡、过程记录 */
+/* ── 对话消息：作者行 · 气泡 · 过程记录（按 issue4 视觉稿） ── */
+.msg.peer-msg { display: flex; flex-direction: column; align-items: stretch; width: fit-content; max-width: min(var(--span-10), 100%); }
+.msg.peer-msg:not([data-surface="none"]) { width: var(--span-10); }
+.peer-bubble .msg-body code.cmd { background: var(--bg-code); padding: var(--sp-hairline) var(--sp-xs); border-radius: var(--r-xs); color: var(--fg-strong); }
+/* 过程记录贴近正文；组内连续发言之间留小一点的间隔 */
+.msg.peer-msg > .msg-meta { grid-column: auto; justify-content: flex-start; margin-top: 0; padding-top: var(--sp-hair); }
+.peer-bubble .msg-body p:last-child { margin-bottom: 0; }
+.msg-excerpt { margin: var(--sp-s) 0; padding: var(--sp-s) var(--sp-m); border-radius: var(--r-s); background: var(--bg-field); }
+.msg-excerpt figcaption { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 var(--sp-s); font-size: var(--fs-s); color: var(--fg-muted); }
+.msg-excerpt blockquote { margin: var(--sp-xs) 0 0; padding: 0; box-shadow: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* 执行记录里的工具列表：最多露出 10.5 条，提示还能往下滚 */
+/* 同一组连续发言：竖线连成一条，像同一条消息的不同段落 */
+/* 中间折叠（第二版）：没有横线、不占正文；开头和结尾几乎贴在一起，靠上下渐变暗示中间收起了；开关在消息右侧 */
+.peer-bubble { background: none; border-left: 3px solid var(--c, var(--identity-fallback)); border-radius: 0; padding: var(--sp-hair) 0 var(--sp-hair) var(--sp-l); overflow-wrap: anywhere; min-width: 0; max-width: none; position: relative; }
+/* 折叠开关：小、无底色 */
+/* 图标按钮的统一悬停（按钮组件的在上面“只有图标”）：不加底色，线条从灰色变成主题色 */
+.nav-pin:hover,
+.stream-message-actions .btn:not(.danger):hover,
+.msg-meta button:hover, .meta-btn:hover { background: none; color: var(--accent-fg); }
+.menu button.danger:hover { color: var(--danger); }
+
+.hl-part { margin: var(--sp-xs) 0; color: var(--fg-muted); }
+.hl-part summary { cursor: pointer; font-size: var(--fs-s); }
+.hl-part pre, .hl-pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; font-family: var(--font-mono); font-size: var(--fs-s); }
+
+.mention.hl-mention-pass {
+  color: color-mix(in srgb, var(--mention-c, var(--fg-muted)) 40%, var(--fg-muted));
+  font-weight: 400;
+}
+
+/* Notices share the message layout and have a quiet surface behind their text. */
+.msg:has(> .author-row > .avatar:is([data-kind="plugin"], [data-kind="system"])) > .peer-bubble {
+  background: color-mix(in srgb, var(--bg-raised) 75%, transparent);
+  border-radius: var(--r-m);
+  padding-block: var(--sp-xs);
+  padding-inline-end: var(--sp-l);
+}
+.msg:has(> .author-row > .avatar:is([data-kind="plugin"], [data-kind="system"])) > .peer-bubble pre {
+  max-height: 40vh;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.msg:has(> .author-row > .avatar:is([data-kind="plugin"], [data-kind="system"])) > .peer-bubble pre:last-child {
+  margin-bottom: 0;
+}
+
+/* A message kept on a floor is set in from the main line and sits closer to the one before it; a rule down the side joins the floor together. */
+.stream-message[data-nested] { margin-inline-start: var(--sp-xl); padding-inline-start: var(--sp-m); margin-block-start: calc(var(--sp-xl) - var(--msg-gap)); }
+.stream-message[data-nested]::before { content: ""; position: absolute; inset-block: calc(-1 * var(--sp-xl)) 0; inset-inline-start: 0; inline-size: 2px; border-radius: 1px; background: var(--line); }
+.hl-deleted-floor { display: flex; align-items: center; gap: var(--sp-s); color: var(--fg-faint); font-size: var(--fs-s); }
+.hl-floor-summary { display: flex; align-items: center; gap: var(--sp-s); max-inline-size: 100%; padding: var(--sp-xs) var(--sp-s); border: 0; border-radius: var(--r-s); background: var(--bg-raised); color: var(--fg-muted); font-size: var(--fs-s); text-align: start; white-space: nowrap; cursor: pointer; }
+.hl-floor-summary:hover { color: var(--fg-strong); }
+.hl-floor-summary > .ic { flex: none; }
+.hl-floor-excerpt, .hl-floor-activity { overflow: hidden; text-overflow: ellipsis; }
+.hl-floor-activity { flex: 0 0 auto; max-inline-size: 50%; color: var(--fg-strong); }
+.msg-via[data-dir="floor"] > .ic { color: var(--accent-fg); opacity: .95; }
+.msg.user-msg > .author-row > .msg-via[data-dir="floor"] { order: -1; }
+.toolbar:has(> [data-act="hlRetryToggle"][aria-expanded="false"])::before { height: auto; }
+.meta-btn[data-act="hlRetryToggle"][aria-expanded="false"] { min-inline-size: 0; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
+/* The capsule of who a message was for follows the turn that read it: one that failed or was canceled is marked. */
+.msg-deliv .scap.failed .avatar { box-shadow: 0 0 0 1.5px var(--danger); }
+.msg-deliv .scap.canceled .avatar { opacity: .5; }
+.msg-deliv .cap[data-act] { cursor: pointer; }
+
+/* The pictures given with a message: a row of small ones after what it says, each a button that shows it large. */
+.hl-thumbs { display: flex; flex-wrap: wrap; gap: var(--sp-s); margin-block-start: var(--sp-s); }
+.hl-thumb { border: 0; padding: 0; background: var(--bg-field); border-radius: var(--r-m); cursor: zoom-in; line-height: 0; overflow: hidden; }
+.hl-thumb > img { display: block; height: calc(3 * var(--ctl-m)); max-width: calc(6 * var(--ctl-m)); object-fit: cover; }
+.hl-thumb:hover { box-shadow: 0 0 0 1.5px var(--accent); }

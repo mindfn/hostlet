@@ -1,0 +1,406 @@
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { promisify } from 'node:util';
+import {
+  commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens,
+  upstreamCode, upstreamStatus,
+} from '@hostlet/adapter-kit';
+import { firstLine, onPath, startChild } from 'hostlet/sdk';
+import type {
+  Adapter, Child, Instance, InstanceContext, InstanceEvent, McpServer, Plugin, StartInput, TurnFailure,
+  Usage,
+} from 'hostlet/sdk';
+import { claudeQuota } from './quota.ts';
+
+const runClaude = promisify(execFile);
+
+/** Clears inherited Claude auth variables for spawned child processes without touching host or system config. */
+const CLAUDE_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
+  ANTHROPIC_API_KEY: undefined,
+  ANTHROPIC_AUTH_TOKEN: undefined,
+  CLAUDE_CODE_OAUTH_TOKEN: undefined,
+  CLAUDE_ACCOUNT: undefined,
+};
+
+/**
+ * Each turn starts a `claude -p --output-format stream-json` process. Subsequent turns pass the saved
+ * session id with `--resume`. Each process receives its input when it starts.
+ */
+
+function reportedModel(value: unknown): string | undefined {
+  const model = typeof value === 'string' ? value.trim() : '';
+  return model && model !== '<synthetic>' ? model : undefined;
+}
+
+type ClaudeText = 'text' | 'thinking';
+interface ClaudeMessage {
+  id?: string;
+  streamed: Map<number, { type: ClaudeText; length: number; echoed?: true }>;
+  tools: Map<number, { id: string; name: string; json: string }>;
+}
+
+interface ClaudeOutput {
+  message?: ClaudeMessage;
+  reportedModel?: string;
+  failure?: TurnFailure;
+}
+
+function claudeFailure(frame: { api_error?: unknown; api_error_status?: unknown; error?: unknown; startup_failure_reason?: unknown }): TurnFailure | undefined {
+  if (frame.api_error === 'connection_failed' || frame.api_error === 'connection_timeout') return 'network';
+  switch (frame.startup_failure_reason) {
+    case 'gateway_signin_required': case 'org_config_refused': case 'org_pin_mismatch':
+      return 'account';
+    case 'provider_not_allowed':
+      return 'provider';
+  }
+  switch (frame.error) {
+    case 'authentication_failed': case 'oauth_org_not_allowed': case 'account_on_hold': case 'rate_limit':
+      return 'account';
+    case 'overloaded':
+      return 'provider';
+  }
+  return upstreamCode(frame.api_error) ?? upstreamCode(frame.error) ?? upstreamStatus(frame.api_error_status);
+}
+
+/** Turn one line of Claude's stream-json output into instance events. Kept apart from the process so it can be tested. */
+export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): InstanceEvent[] {
+  const out: InstanceEvent[] = [];
+  const reportModel = (model: string | undefined) => {
+    if (line.parent_tool_use_id != null || !model || model === state.reportedModel) return;
+    state.reportedModel = model;
+    out.push({ type: 'model', turn, model });
+  };
+  const startMessage = (id?: string): ClaudeMessage => {
+    const message = state.message = { id, streamed: new Map(), tools: new Map() };
+    // A top-level message can finish without any content blocks.
+    if (id !== undefined) out.push({ type: 'text', turn, delta: '', message: id });
+    return message;
+  };
+  const write = (message: ClaudeMessage, type: ClaudeText, delta: string) => {
+    if (!delta) return;
+    if (type === 'text') {
+      out.push({ type, turn, delta, ...(message.id === undefined ? {} : { message: message.id }) });
+    } else {
+      out.push({ type, turn, delta });
+    }
+  };
+  const writeStream = (message: ClaudeMessage, index: number, type: ClaudeText, delta: string) => {
+    const block = message.streamed.get(index) ?? { type, length: 0 };
+    block.length += delta.length;
+    message.streamed.set(index, block);
+    write(message, type, delta);
+  };
+  if (line.type === 'system' && line.subtype === 'init') {
+    if (typeof line.session_id === 'string') out.push({ type: 'session', id: line.session_id });
+    reportModel(reportedModel(line.model));
+  } else if (line.type === 'stream_event' && line.parent_tool_use_id == null) {
+    const event = line.event ?? {};
+    if (event.type === 'message_start') {
+      state.failure = undefined;
+      reportModel(reportedModel(event.message?.model));
+      startMessage(event.message?.id);
+      return out;
+    }
+    const message = state.message ?? startMessage();
+    if (event.type === 'content_block_start') {
+      const block = event.content_block;
+      if (block?.type === 'tool_use') {
+        message.tools.set(event.index, { id: block.id, name: block.name, json: '' });
+        out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name });
+      } else if (block?.type === 'text' || block?.type === 'thinking') {
+        writeStream(message, event.index, block.type, block[block.type] ?? '');
+      }
+    } else if (event.type === 'content_block_delta') {
+      const delta = event.delta ?? {};
+      if (delta.type === 'text_delta' && delta.text) {
+        writeStream(message, event.index, 'text', delta.text);
+      } else if (delta.type === 'thinking_delta' && delta.thinking) {
+        writeStream(message, event.index, 'thinking', delta.thinking);
+      } else if (delta.type === 'input_json_delta') {
+        const tool = message.tools.get(event.index);
+        if (tool) tool.json += delta.partial_json ?? '';
+      }
+    } else if (event.type === 'content_block_stop') {
+      const tool = message.tools.get(event.index);
+      if (tool) {
+        out.push({ type: 'tool', turn, id: tool.id, phase: 'start', name: tool.name, input: toolInput(tool.json) });
+      }
+    }
+  } else if (line.type === 'assistant') {
+    if (line.parent_tool_use_id == null) state.failure = claudeFailure(line);
+    reportModel(reportedModel(line.message?.model));
+    const id = line.message?.id;
+    const message = line.parent_tool_use_id != null ? undefined
+      : state.message && state.message.id === id ? state.message : startMessage(id);
+    const blocks = line.message?.content ?? [];
+    for (const [i, block] of blocks.entries()) {
+      // With partial messages, Claude can echo a single completed block alongside the stream.
+      if ((block.type === 'text' || block.type === 'thinking') && message) {
+        const streamed = blocks.length === 1
+          ? [...message.streamed.values()].find((part) => part.type === block.type && !part.echoed)
+          : message.streamed.get(i);
+        const full = block[block.type] ?? '';
+        write(message, block.type, full.slice(streamed?.length ?? 0));
+        if (streamed) {
+          streamed.echoed = true;
+          streamed.length = Math.max(streamed.length, full.length);
+        }
+      } else if (block.type === 'tool_use') {
+        const tool = message && [...message.tools.values()].find(({ id }) => id === block.id);
+        if (tool) tool.json ||= JSON.stringify(block.input);
+        else out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, input: toolInput(JSON.stringify(block.input)) });
+      }
+    }
+  } else if (line.type === 'user') {
+    for (const block of Array.isArray(line.message?.content) ? line.message.content : []) {
+      if (block.type !== 'tool_result') continue;
+      const content = typeof block.content === 'string' ? block.content : (block.content ?? []).map((c: any) => c.text ?? '').join('\n');
+      out.push({ type: 'tool', turn, id: block.tool_use_id, phase: 'end', output: String(content).slice(-4000), ...(block.is_error ? { failed: true } : {}) });
+    }
+  } else if (line.type === 'result' && line.parent_tool_use_id == null) {
+    if (!state.reportedModel) {
+      const models = Object.keys(line.modelUsage ?? {}).map(reportedModel).filter(Boolean);
+      if (models.length === 1) reportModel(models[0]);
+    }
+    const u = line.usage ?? {};
+    const contextSize = state.reportedModel ? windowTokens(line.modelUsage?.[state.reportedModel]?.contextWindow) : undefined;
+    const usage: Usage = {
+      inputTokens: u.input_tokens == null ? undefined : u.input_tokens + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
+      outputTokens: u.output_tokens, cachedReadTokens: u.cache_read_input_tokens, cachedWriteTokens: u.cache_creation_input_tokens,
+      ...(contextSize === undefined ? {} : { contextSize }),
+    };
+    out.push({ type: 'usage', turn, usage });
+    const failed = line.is_error === true || line.subtype !== 'success';
+    // The CLI emits this fixed terminal diagnostic for a client timeout before an HTTP response.
+    const timedOut = line.terminal_reason === 'api_error' && line.api_error_status === null && line.result === 'Request timed out';
+    const failure = failed ? (timedOut ? 'network' : claudeFailure(line) ?? state.failure) : undefined;
+    const reason = line.result ?? (Array.isArray(line.errors) ? line.errors.join('\n') : line.subtype);
+    out.push({ type: 'turn_end', turn, outcome: failed ? 'failed' : 'completed',
+      ...(failed ? { error: String(reason) } : {}), ...(failure ? { failure } : {}) });
+  }
+  return out;
+}
+
+function toolInput(json: string): string {
+  try {
+    const parsed = JSON.parse(json || '{}');
+    return typeof parsed.command === 'string' ? parsed.command : typeof parsed.file_path === 'string' ? parsed.file_path : JSON.stringify(parsed).slice(0, 2000);
+  } catch {
+    return json.slice(0, 2000);
+  }
+}
+
+function configuredModel(options: Record<string, unknown>): string {
+  return typeof options.model === 'string' ? options.model.trim() : '';
+}
+
+/**
+ * Whether the Claude Code a member starts takes `--system-prompt-snapshot`. A version that has it records the system
+ * prompt of a session started with `--append-system-prompt` on its first request and reuses it on resume; an
+ * earlier one renders it on every request already and stops at the unknown option. The CLI's own `--help` answers,
+ * run like its turns (same program, environment and identity) each time an instance starts, so another program on
+ * the member's PATH or an upgrade in place is asked again. One that cannot answer is started as before.
+ */
+async function takesFreshPrompt([command, ...before]: string[], cwd: string, member: InstanceContext['member'], env: NodeJS.ProcessEnv): Promise<boolean> {
+  let help = '';
+  try {
+    const child = startChild(command, [...before, '--help'], { cwd, env, member, onLine(line) { help += line + '\n'; } });
+    child.proc.stdin!.end();
+    const timer = setTimeout(() => child.kill(true), 10_000);
+    await child.exited.finally(() => clearTimeout(timer));
+  } catch {
+    return false;
+  }
+  return help.includes('--system-prompt-snapshot');
+}
+
+/** The environment a member's Claude Code runs in: its own variables, then the selected key or login. */
+function claudeEnv({ key, env, memberEnv }: StartInput): NodeJS.ProcessEnv {
+  // Claude Code takes an Anthropic key and, for another address, a base URL from its environment.
+  const authEnv: NodeJS.ProcessEnv = key
+    ? { ...CLAUDE_CLEAN_AUTH_ENV, ANTHROPIC_API_KEY: key.apiKey, ...(key.endpoint ? { ANTHROPIC_BASE_URL: key.endpoint } : {}) }
+    : env ?? {};
+  return { ...memberEnv, CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1', ...authEnv };
+}
+
+/**
+ * What one `claude` process is started with. The topic's referenced directories are handed over with `--add-dir`,
+ * since Claude Code otherwise only looks in its working directory. The host's own MCP servers are pre-approved, so
+ * that a tool call is not a permission prompt nobody can answer; servers the owner added are left to the mode.
+ *
+ * The host's opening is handed over on every turn. A CLI that records it once (`freshPrompt`, see
+ * `takesFreshPrompt`) is told to render the one it is given; the session's exchanges are still read back by
+ * `--resume`. Any other CLI is started as before.
+ */
+export function claudeArgs(input: { cwd: string; sessionId: string; options: Record<string, unknown>; systemPrompt?: string; mcpServers: McpServer[]; dirs?: string[]; freshPrompt?: boolean }): string[] {
+  const { cwd, options, systemPrompt, mcpServers, dirs, sessionId, freshPrompt } = input;
+  const model = configuredModel(options);
+  const permissionMode = typeof options.permissionMode === 'string' && options.permissionMode ? options.permissionMode : 'auto';
+  const servers = Object.fromEntries(mcpServers.map((s) => [s.name, s.url ? { type: 'http', url: s.url, headers: s.headers ?? {} } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }]));
+  const allowed = [...new Set(dirs ?? [])].filter((dir) => dir !== cwd && existsSync(dir));
+  const mayUse = mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`);
+  return [
+    '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
+    '--permission-mode', permissionMode,
+    ...(sessionId ? ['--resume', sessionId] : []),
+    ...(model ? ['--model', model] : []),
+    ...allowed.flatMap((dir) => ['--add-dir', dir]),
+    ...(mayUse.length ? ['--allowedTools', ...mayUse] : []),
+    ...(systemPrompt && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
+    ...(systemPrompt ? ['--append-system-prompt', systemPrompt] : []),
+    ...(Object.keys(servers).length ? ['--mcp-config', JSON.stringify({ mcpServers: servers })] : []),
+  ];
+}
+
+function open(ctx: InstanceContext): Instance {
+  let setup: StartInput | undefined;
+  let fresh = false;
+  let sessionId = '';
+  let child: Child | undefined;
+  let turn: string | undefined;
+  let stopped = false;
+
+  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
+    if (!turn) return;
+    const id = turn;
+    turn = undefined;
+    ctx.emit({ type: 'turn_end', turn: id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}) });
+  };
+
+  return {
+    get pid() {
+      return child?.pid;
+    },
+    async start(input) {
+      if (input.key) keyedModel(input.options, ctx.member.name);
+      setup = input;
+      sessionId = input.sessionId ?? '';
+      fresh = !!input.systemPrompt
+        && await takesFreshPrompt(commandLine(input.options.command, claudeAdapter.command!), input.cwd, ctx.member, claudeEnv(input));
+      return sessionId;
+    },
+    send(input) {
+      const { cwd, options } = setup!;
+      const id = input.turnId;
+      turn = id;
+      stopped = false;
+      const state: ClaudeOutput = {};
+      const model = configuredModel(options);
+      let alias: string | undefined;
+      const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
+      const [command, ...before] = commandLine(options.command, claudeAdapter.command!);
+      const started = startChild(command, [...before, ...args], {
+        cwd,
+        member: ctx.member,
+        env: claudeEnv(setup!),
+        onLine(text) {
+          let line: any;
+          try {
+            line = JSON.parse(text);
+          } catch {
+            return;
+          }
+          if (line.type === 'system' && line.subtype === 'init' && ['sonnet', 'opus', 'haiku'].includes(model)) {
+            const startupModel = reportedModel(line.model);
+            if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
+          }
+          for (const event of readClaudeLine(line, id, state)) {
+            if (event.type === 'session') sessionId = event.id;
+            if (event.type === 'turn_end') {
+              if (turn === id) {
+                if (stopped) end('canceled');
+                else end(event.outcome, event.error, event.failure);
+              }
+            } else if (turn === id || event.type === 'session') {
+              ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);
+            }
+          }
+        },
+      });
+      child = started;
+      if (model) ctx.emit({ type: 'model', turn: id, model });
+      started.proc.stdin!.end(input.text);
+      void started.exited.then(({ code, stderr }) => {
+        if (child === started) child = undefined;
+        if (turn !== id) return;
+        end(stopped ? 'canceled' : 'failed', stopped ? undefined : `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
+      });
+    },
+    async interrupt() {
+      stopped = true;
+      child?.kill();
+    },
+    answer() {},
+    async stop({ force }) {
+      stopped = true;
+      child?.kill(force);
+      end('canceled', '实例被停止');
+    },
+  };
+}
+
+export const claudeAdapter: Adapter = {
+  title: 'Claude Code',
+  memberTemplate: { name: 'Clay', color: { primary: '#C96A4B' }, avatarPath: '/avatars/claude.svg', options: { handoffAt: 0.85 } },
+  icon: '/clients/claude.svg',
+  detect: () => detectCommand('claude', { firstLine, onPath }),
+  command: 'claude',
+  quotaAccountEnv: ['CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE', 'ANTHROPIC_BASE_URL', ...Object.keys(CLAUDE_CLEAN_AUTH_ENV)],
+  skillsDir: '.claude/skills',
+  protocols: ['anthropic'],
+  account: {
+    env: (dir) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir }),
+    async checkLogin(dir, env) {
+      let stdout = '';
+      try {
+        ({ stdout } = await runClaude('claude', ['auth', 'status', '--json'], {
+          cwd: dir, env: { ...process.env, ...env }, timeout: 10_000,
+        }));
+      } catch (error: any) {
+        if (typeof error?.stdout === 'string' && error.stdout.trim()) stdout = error.stdout;
+        else throw error;
+      }
+      return (JSON.parse(stdout) as { loggedIn?: unknown }).loggedIn === true;
+    },
+    login: ['claude', 'auth', 'login'],
+    logout: ['claude', 'auth', 'logout'],
+    loginBrowser: { endpoint: 'https://claude.com/cai/oauth/authorize', env: { BROWSER: 'none' } },
+    token: {
+      label: '长效订阅 Token（claude setup-token）',
+      placeholder: 'sk-ant-oat01-…',
+      help: '在终端运行 claude setup-token 获取一年期订阅 Token，明文仅存在数据目录的 secrets/ 里，界面不再回显。',
+      env: (dir, token) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: token }),
+    },
+  },
+  async options(_fresh, key) {
+    const window = contextWindowOption(false);
+    return [
+      ...(key ? await keyedOptions(key, window) : [{
+        key: 'model', label: '模型', kind: 'string' as const, default: '',
+        suggestions: ['', 'sonnet', 'opus', 'haiku'].map((v) => ({ value: v, label: v || '跟随 Claude Code 的默认', fill: modelWindowFill() })),
+      }, window]),
+      { key: 'permissionMode', label: '权限模式', kind: 'select' as const, default: 'auto', options: [
+        { value: 'auto', label: '自动：不打断，由 Claude Code 的安全检查把关（默认）' },
+        { value: 'acceptEdits', label: '自动接受文件修改，其他需要确认的会被拒绝' }, { value: 'bypassPermissions', label: '全部放行' },
+        { value: 'plan', label: '只做计划' }, { value: 'default', label: 'Claude Code 的默认' },
+      ] },
+    ];
+  },
+  quota: claudeQuota,
+  applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
+  open,
+};
+
+export const claudeAdapterPlugin: Plugin = {
+  name: 'adapter-claude',
+  title: 'Claude Code',
+  about: '通过 claude -p 的流式 JSON 接 Claude Code，每轮一个进程。',
+  group: '客户端',
+  caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
+  needs: ['instances'],
+  start(ctx) {
+    ctx.effect(ctx.get('instances').registerAdapter('claude', claudeAdapter));
+  },
+};
+
+export default claudeAdapterPlugin;

@@ -1,0 +1,37 @@
+/* 通用标签搜索：输入框里是条件标签，下面是可以加的 condition 类型和值。 */
+.label-search { min-width: 0; }
+.toolbar > .label-search { flex: 1 1 160px; }
+.label-search-box { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-xs) var(--sp-s); min-height: var(--ctl-m); padding: var(--sp-xs) var(--sp-m); border-radius: var(--r-m); background: var(--bg-field); color: var(--fg-faint); }
+.label-search-box:focus-within { box-shadow: 0 0 0 2px var(--focus); }
+.label-search-chip { max-width: 60%; }
+.label-search-chip > span { overflow: clip; text-overflow: ellipsis; white-space: nowrap; }
+.label-search-chip > span:not([class]) { min-width: 0; }   /* 名称可收缩出省略号，删除按钮留在标签内可点 */
+.label-search-chip > .chip-x { flex: none; }
+.label-search-in { flex: 1 1 80px; min-width: 0; height: var(--ctl-s); border: 0; padding: 0; background: none; outline: none; font: var(--fs-m)/1 var(--font-text); color: var(--fg-strong); }
+.label-search-in::placeholder { color: var(--fg-faint); }
+.label-search-in::-webkit-search-cancel-button { display: none; }
+
+/* 带标题和结果区的搜索浮窗。 */
+.pop.float-search {
+  --u-w: min(34rem, 100%);
+  position: static;
+  margin: 0;
+  max-height: min(70dvh, 100%);
+}
+.float-search > :is(.float-head, .float-body) { padding-inline: var(--sp-l); }
+.float-search > .float-head { padding-block: var(--sp-m) var(--sp-s); }
+.float-search > .float-body {
+  padding-block: var(--sp-xs) var(--sp-l);
+  gap: var(--sp-m);
+  overscroll-behavior: contain;
+}
+.float-search .label-search-box { padding-block: var(--sp-s); }
+
+.pop.label-search-menu { --u-w: min(anchor-size(width), var(--span-4)); }
+.label-search-empty { padding: var(--sp-s); color: var(--fg-faint); font-size: var(--fs-s); }
+.label-search-menu .float-foot > .date-field { display: block; }
+
+#hl-find-results { border: 1px solid var(--line); border-radius: var(--r-m); }
+#hl-find-results .lr-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; overflow-wrap: anywhere; }
+#hl-find-results mark { color: var(--fg-on-accent); background: var(--accent); border-radius: var(--r-xs); }
+.hl-find-status { padding: var(--sp-s); color: var(--fg-faint); font-size: var(--fs-s); }

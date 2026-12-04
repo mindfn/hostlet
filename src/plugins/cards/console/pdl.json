@@ -1,0 +1,516 @@
+{
+ "i18n": {
+  "zh": {
+   "answer": "确认",
+   "confirm": "自己写"
+  },
+  "en": {
+   "answer": "Confirm",
+   "confirm": "Custom"
+  }
+ },
+ "templates": [
+  {
+   "id": "choice",
+   "key": "choice",
+   "slot": "chat.card",
+   "node": {
+    "blocks": [
+     {
+      "type": "box",
+      "variant": "card",
+      "blocks": [
+       {
+        "type": "text",
+        "variant": "title",
+        "text": "@title"
+       },
+       {
+        "type": "content",
+        "html": "@body",
+        "when": "@body"
+       },
+       {
+        "type": "each",
+        "from": "@options",
+        "when": "@pending",
+        "blocks": [
+         {
+          "type": "choices",
+          "from": "@one",
+          "value": "$.cur",
+          "group": "$.group",
+          "act": "plugin:cards/pick",
+          "ro": "!$.mine",
+          "args": {
+           "card": "$.mid"
+          },
+          "when": "!$.multi"
+         },
+         {
+          "type": "choices",
+          "variant": "multi",
+          "from": "@one",
+          "act": "plugin:cards/pick",
+          "ro": "!$.mine",
+          "args": {
+           "card": "$.mid"
+          },
+          "when": "$.multi"
+         },
+         {
+          "type": "content",
+          "html": "@detail",
+          "when": "@detail"
+         },
+         {
+          "type": "component",
+          "use": "messageThumbs",
+          "props": "@pic",
+          "when": "@pic"
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "@canWrite",
+        "items": [
+         {
+          "type": "input",
+          "rows": true,
+          "grow": true,
+          "id": "@inputId",
+          "label": "t:cards.confirm",
+          "placeholder": "@ph",
+          "value": "@text",
+          "input": "plugin:cards/type",
+          "args": {
+           "card": "@mid"
+          },
+          "disabled": "@busy",
+          "on": {
+           "enter": "plugin:cards/send"
+          }
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "@canSend",
+        "items": [
+         {
+          "type": "grow"
+         },
+         {
+          "type": "button",
+          "primary": true,
+          "label": "t:cards.answer",
+          "act": "plugin:cards/send",
+          "args": {
+           "card": "@mid"
+          },
+          "disabled": "@busy"
+         }
+        ]
+       },
+       {
+        "type": "text",
+        "variant": "meta",
+        "text": "@waiting",
+        "when": "@waiting"
+       },
+       {
+        "type": "result",
+        "status": "@status",
+        "label": "@said",
+        "key": "@group",
+        "when": "@status",
+        "blocks": [
+         {
+          "type": "each",
+          "from": "@options",
+          "blocks": [
+           {
+            "type": "choices",
+            "from": "@one",
+            "value": "$.cur",
+            "group": "$.group",
+            "ro": true,
+            "when": "!$.multi"
+           },
+           {
+            "type": "choices",
+            "variant": "multi",
+            "from": "@one",
+            "ro": true,
+            "when": "$.multi"
+           },
+           { "type": "content", "html": "@detail", "when": "@detail" },
+           { "type": "component", "use": "messageThumbs", "props": "@pic", "when": "@pic" }
+          ]
+         },
+         {
+          "type": "toolbar",
+          "when": "@responseText",
+          "items": [
+           {
+            "type": "input",
+            "rows": true,
+            "grow": true,
+            "id": "@inputId",
+            "label": "t:cards.confirm",
+            "value": "@responseText",
+            "ro": true
+           }
+          ]
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   }
+  },
+  {
+   "id": "approval",
+   "key": "approval",
+   "slot": "chat.card",
+   "node": {
+    "blocks": [
+     {
+      "type": "box",
+      "variant": "card",
+      "blocks": [
+       {
+        "type": "text",
+        "variant": "title",
+        "text": "@title"
+       },
+       {
+        "type": "content",
+        "html": "@body",
+        "when": "@body"
+       },
+       {
+        "type": "each",
+        "from": "@options",
+        "when": ["@pending", "!@ask"],
+        "blocks": [
+         {
+          "type": "choices",
+          "from": "@one",
+          "value": "$.cur",
+          "group": "$.group",
+          "act": "plugin:cards/pick",
+          "ro": "!$.mine",
+          "args": { "card": "$.mid" }
+         },
+         { "type": "content", "html": "@detail", "when": "@detail" }
+        ]
+       },
+       {
+        "type": "each",
+        "from": "@items",
+        "blocks": [
+         {
+          "type": "text",
+          "text": "@title",
+          "when": "@title"
+         },
+         {
+          "type": "content",
+          "html": "@detail",
+          "when": "@detail"
+         },
+         {
+          "type": "kv",
+          "from": "@fields"
+         },
+         {
+          "type": "disclosure",
+          "when": "@code",
+          "key": "@code.key",
+          "title": "@code.label",
+          "blocks": [
+           {
+            "type": "pre",
+            "text": "@code.text"
+           }
+          ]
+         },
+         { "type": "component", "use": "configForm", "props": "@form", "when": "@form" }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "@canWrite",
+        "items": [
+         {
+          "type": "input",
+          "rows": true,
+          "grow": true,
+          "id": "@inputId",
+          "label": "t:cards.confirm",
+          "placeholder": "@ph",
+          "value": "@text",
+          "input": "plugin:cards/type",
+          "args": {
+           "card": "@mid"
+          },
+          "disabled": "@busy",
+          "on": {
+           "enter": "plugin:cards/send"
+          }
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "@approval",
+        "parts": [
+         {
+          "when": "@quorumWaitSingle",
+          "variant": "meta",
+          "parts": [
+           {
+            "t": "hl.card.waitSigners",
+            "args": [
+             {
+              "parts": "@quorumWaiters",
+              "each": {
+               "who": "@",
+               "form": "line",
+               "size": "s",
+               "handle": false
+              },
+              "sep": " "
+             }
+            ]
+           }
+          ]
+         },
+         {
+          "when": "@quorumWaitMulti",
+          "variant": "meta",
+          "parts": [
+           {
+            "t": "hl.card.waitSignersProgress",
+            "args": [
+             {
+              "parts": "@quorumWaiters",
+              "each": {
+               "who": "@",
+               "form": "line",
+               "size": "s",
+               "handle": false
+              },
+              "sep": " "
+             },
+             "@quorumSigned",
+             "@quorumNeed"
+            ]
+           }
+          ]
+         }
+        ],
+        "right": [
+         {
+          "type": "button",
+          "label": "@reject",
+          "act": "plugin:cards/approve",
+          "args": {
+           "card": "@mid",
+           "rev": "@rev",
+           "yes": false
+          },
+          "disabled": "@busy"
+         },
+         {
+          "type": "button",
+          "label": "@remember",
+          "danger": true,
+          "act": "plugin:cards/approve",
+          "args": {
+           "card": "@mid",
+           "rev": "@rev",
+           "yes": true,
+           "remember": true
+          },
+          "when": "@remember",
+          "disabled": "@approveDisabled"
+         },
+         {
+          "type": "button",
+          "primary": "@approvePrimary",
+          "label": "@approve",
+          "act": "plugin:cards/approve",
+          "args": {
+           "card": "@mid",
+           "rev": "@rev",
+           "yes": true
+          },
+          "disabled": "@approveDisabled"
+         }
+        ]
+       },
+       {
+        "type": "toolbar",
+        "when": "@permission",
+        "items": [
+         {
+          "type": "grow"
+         },
+         {
+          "type": "each",
+          "from": "@options",
+          "control": {
+           "type": "button",
+           "label": "@label",
+           "primary": "@primary",
+           "disabled": "$.busy",
+           "act": "plugin:cards/permission",
+           "args": {
+            "card": "$.mid",
+            "ask": "$.ask",
+            "rev": "$.rev",
+            "option": "@id"
+           }
+          }
+         }
+        ]
+       },
+       {
+        "type": "text",
+        "variant": "meta",
+        "when": ["@quorumWaitSingle", "!@approval"],
+        "parts": [
+         {
+          "t": "hl.card.waitSigners",
+          "args": [
+           {
+            "parts": "@quorumWaiters",
+            "each": {
+             "who": "@",
+             "form": "line",
+             "size": "s",
+             "handle": false
+            },
+            "sep": " "
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "text",
+        "variant": "meta",
+        "when": ["@quorumWaitMulti", "!@approval"],
+        "parts": [
+         {
+          "t": "hl.card.waitSignersProgress",
+          "args": [
+           {
+            "parts": "@quorumWaiters",
+            "each": {
+             "who": "@",
+             "form": "line",
+             "size": "s",
+             "handle": false
+            },
+            "sep": " "
+           },
+           "@quorumSigned",
+           "@quorumNeed"
+          ]
+         }
+        ]
+       },
+       {
+        "type": "text",
+        "variant": "meta",
+        "text": "@quorumNote",
+        "when": "@quorumNote"
+       },
+       {
+        "type": "each",
+        "from": "@signs",
+        "blocks": [
+         {
+          "type": "status",
+          "text": "@text",
+          "tone": "@tone"
+         }
+        ]
+       },
+       {
+        "type": "text",
+        "variant": "meta",
+        "text": "@waiting",
+        "when": "@waiting"
+       },
+       {
+        "type": "result",
+        "status": "@status",
+        "label": "@said",
+        "key": "@group",
+        "when": "@status",
+        "blocks": [
+         {
+          "type": "each",
+          "from": "@options",
+          "when": "!@ask",
+          "blocks": [
+           {
+            "type": "choices",
+            "from": "@one",
+            "value": "$.cur",
+            "group": "$.group",
+            "ro": true
+           },
+           { "type": "content", "html": "@detail", "when": "@detail" }
+          ]
+         },
+         {
+          "type": "toolbar",
+          "when": "@responseText",
+          "items": [
+           {
+            "type": "input",
+            "rows": true,
+            "grow": true,
+            "id": "@inputId",
+            "label": "t:cards.confirm",
+            "value": "@responseText",
+            "ro": true
+           }
+          ]
+         }
+        ]
+       },
+       {
+        "type": "notice",
+        "tone": "@outcomeTone",
+        "text": "@outcome",
+        "when": "@outcome"
+       },
+       {
+        "type": "each",
+        "from": "@results",
+        "blocks": [
+         {
+          "type": "status",
+          "text": "@text",
+          "tone": "@tone"
+         }
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "keys": [
+    "choice.ask"
+   ]
+  }
+ ]
+}

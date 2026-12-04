@@ -1,0 +1,13 @@
+pluginId: model-profiles
+name: 模型画像
+description:
+  default: 基于实测数据与跨系列判断维护模型和客户端画像，辅助成员派活与挑选复核人。
+  translations:
+    zh: 基于实测数据与跨系列判断维护模型和客户端画像，辅助成员派活与挑选复核人。
+    en: Maintain evidence-backed model and client profiles from measured data and cross-family judgments to guide routing and reviewer selection.
+topic:
+  title: 模型画像
+  summary: 收集回合、规划与跨系列判断观察，维护模型和客户端画像，并在证据累积或结论过期时叫醒跨系列成员修订。
+  view:
+    main: topic:local
+    panel: chat

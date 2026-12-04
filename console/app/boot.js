@@ -1,0 +1,165 @@
+/* Start: the theme pack comes from two JSON files, the data from the host, then the first screen opens. */
+'use strict';
+referenceLabelFallback = () => tc('host.reference.open');
+MD_REF.label = function (href, text) {
+  const address = referenceLabelTarget(href, text);
+  return address ? { address, text: referenceLabelFallback() } : null;
+};
+OWN['reference-label'] = referenceLabelMount;
+treeMatch(REFERENCE_LABEL_SELECTOR, referenceLabelMount);
+THEME_PACKS = {
+  read: function () {
+    return Promise.all([fetch('/theme/tokens.json').then(function (r) { return r.json(); }), fetch('/theme/theme.json').then(function (r) { return r.json(); })])
+      .then(function (r) { return { id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true, uses: [], components: {}, assets: {}, i18n: r[1].i18n, pdl: Object.assign({}, r[0], r[1].pdl) }; });
+  },
+  list: function () { return Promise.resolve([{ id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true }]); }
+};
+let hlMentionSyntax;
+onStart('data', hlLoadShared);
+onStart('data', function () {
+  return import('/sdk-browser/mentions.mjs').then(function (syntax) { hlMentionSyntax = syntax; });
+});
+onStart('boot', function () {
+  applyThemeVals();
+  applyAssets();
+  hlListen();
+  openAddress(location.hash.slice(1), hlTakeViewerQuote());
+});
+/* Everything that can be referred to has an address, and it is what the address bar shows after `#`:
+     chat-<topic>              a topic
+     chat-<topic>/<message>    a message in it
+     chat-<topic>?turn=<id>    an execution trace in it
+     chat-<topic>?preview=<url>  a topic webpage or loopback service in its workbench
+     member-<id>               a member's details
+     <route>/<item>            an item in a plugin page that declares one
+     plugins/<name>            one extension
+     trash                    the trash page
+   Going to one never opens another browser page. A notice, an inbox entry and a row of a section all
+   carry an address and nothing else; typing or pasting one in the address bar goes to the same place. */
+function hlOpen(address, after) {
+  const t = String(address || '').replace(/^[^#]*#/, '');
+  const chat = /^chat-([^/?]+)(?:\/([^?]+))?(?:\?(source|turn|preview|job|tab)=([\w.%~-]+))?$/.exec(t);
+  if (chat) {
+    if (chat[3] === 'source') {
+      const source = hlSelectionFromAddress(chat[4]);
+      if (!source) { toast(tc('hl.boot.linkCannotOpen')); return false; }
+      hlOpenSelectionSource(chat[1], source, { after: after });
+      return true;
+    }
+    let opened = after;
+    if (chat[3] === 'turn') opened = function () { hlOpenTurnAddress(HL.topic, chat[4], after); };
+    if (chat[3] === 'job') opened = function () { hlOpenJobAddress(HL.topic, chat[4], after); };
+    if (chat[3] === 'tab') {
+      let tabId;
+      try { tabId = decodeURIComponent(chat[4]); } catch (e) { return false; }
+      opened = function () {
+        if (HL.topic && hlPanelViewAllowed(tabId) && tabId !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', tabId);
+        after?.();
+      };
+    }
+    if (chat[3] === 'preview') {
+      const url = URL.parse(new URLSearchParams('preview=' + chat[4]).get('preview'));
+      if (!url || !/^https?:$/.test(url.protocol) || webLinkTarget(url) !== 'preview') return false;
+      opened = function () { hlPreviewShow(url.href); after?.(); };
+    }
+    A.hlTopic({ id: chat[1], mid: chat[2], after: opened });
+    return true;
+  }
+  const member = /^member-([^/?]+)(\?edit)?$/.exec(t);
+  if (member) {
+    const finish = function () {
+      after?.();
+      if (member[2] && hlMember(member[1])) A.hlMemberEdit({ id: member[1] });
+    };
+    go('member-' + member[1], { address: true, after: (after || member[2]) && hlIdentity(member[1]) ? finish : undefined });
+    return true;
+  }
+  const item = /^(plugins)\/(.+)$/.exec(t);
+  const detail = /^([^/]+)\/([^/]+)$/.exec(t), pluginRoute = detail && PLUG_ROUTES.get(detail[1]);
+  if (pluginRoute?.item) {
+    let id;
+    try { id = decodeURIComponent(detail[2]); } catch (e) { return false; }
+    /* Beside a conversation, an item address opens the workbench panel that owns it and locates it there. */
+    if (pluginRoute.panel && S.route === 'chat' && HL.topic) {
+      if (pluginRoute.panel !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', pluginRoute.panel);
+      hlPluginSelect(pluginRoute.panel, { item: id, after: after });
+      return true;
+    }
+    /* From a conversation, a global page in the same space keeps a way back to where it was opened. */
+    pagesOpen(detail[1], { p: id }, ACT_FROM, { address: true, exit: S.route === 'chat' && HL.topic && pluginRoute.space === space() ? 'back' : undefined, after: function () {
+      if (pluginRoute.panel) hlPluginSelect(pluginRoute.panel, { item: id, after: after });
+      else hlPluginRouteSelect(detail[1], { item: id, after: after });
+    } });
+    return true;
+  }
+  /* An item address whose route is not registered names the plugin only when that plugin is known. */
+  if (detail && !PAGES[detail[1]]) {
+    const name = detail[1], known = (HLP.plugins || []).some(function (p) { return p.name === name; });
+    if (known) toast(tc('hl.boot.pluginForLink', name), { label: tc('hl.boot.openPlugin'), act: 'hlGo', data: { a: 'plugins/' + name } });
+    else toast(tc('hl.boot.linkCannotOpen'));
+    return true;
+  }
+  const viewItem = detail && PDL_PAGES[detail[1]]?.routeItem;
+  const route = item ? item[1] : viewItem ? detail[1] : t || startRoute();
+  if (!PAGES[route]) {
+    if ((HLP.plugins || []).some(function (p) { return p.name === route; })) { go(startRoute(), { address: true, after: after }); return true; }
+    toast(tc('hl.boot.pageMissing')); return false;
+  }
+  let name;
+  if (item || viewItem) {
+    try { name = decodeURIComponent(item ? item[2] : detail[2]); } catch (e) { toast(tc('hl.boot.linkCannotOpen')); return false; }
+  }
+  go(viewItem ? route + '-' + name : route, { address: true, after: function () {
+    if (viewItem) return after?.();
+    if (!item) return after?.();
+    const key = 'p:' + name;
+    if (!after) return A.hlExtPick({ k: key });
+    const nav = NAV.seq;
+    hlReload('settings').then(function () {
+      if (NAV.seq !== nav || S.route !== route) return;
+      const target = hlExtItems('plugins').find(function (row) { return row.key === key || row.name === name; });
+      if (target) A.hlExtPick({ k: target.key, after: after });
+      else toast(tc('hl.boot.linkCannotOpen'));
+    }, hlFail);
+  } });
+  return true;
+}
+
+async function hlOpenTurnAddress(topic, encoded, after) {
+  try {
+    const turnId = decodeURIComponent(encoded);
+    const [turn] = await hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&summary=true&turnId=' + encodeURIComponent(turnId));
+    if (HL.topic !== topic) return;
+    if (!turn) { toast(tc('hl.run.sessNoneShown')); return; }
+    (topic.runTurns ??= {})[turn.id] = turn;
+    A.hlRunTurnOpen({ mid: turn.replyId, turnId: turn.id, m: turn.memberId, s: hlRunSessionKey(turn.sessionId) });
+    after?.();
+  } catch (error) { if (HL.topic === topic) hlFail(error); }
+}
+
+async function hlOpenJobAddress(topic, encoded, after) {
+  let jobId;
+  try { jobId = decodeURIComponent(encoded); } catch (e) { return; }
+  if (HL.topic !== topic) return;
+  if (HU.runSessionKey) { HU.runSessionKey = ''; HU.runSessionTopic = ''; }
+  hlRunShow();
+  await hlRunReadJobs();
+  if (HL.topic !== topic) return;
+  const row = document.querySelector('#hl-run-jobs [data-k="' + CSS.escape(jobId) + '"]');
+  if (row) {
+    row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    row.classList.remove('is-hi');
+    void row.offsetWidth;
+    row.classList.add('is-hi');
+  }
+  after?.();
+}
+
+function openAddress(t, after) { if (!hlOpen(t, after)) go(startRoute(), { address: true }); }
+window.addEventListener('hashchange', function (e) {
+  const t = location.hash.slice(1);
+  if (!t) return;
+  /* Commit the address with the page, after any leave check. */
+  history.replaceState(null, '', e.oldURL);
+  openAddress(t);
+});

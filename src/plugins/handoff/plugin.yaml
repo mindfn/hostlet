@@ -1,0 +1,8 @@
+pluginId: handoff
+foundation: true
+name: 会话续接
+description:
+  default: 记录主题进度并封存当前客户端会话。下次在该主题继续时带上记录。上下文快满时，宿主会请成员记录。
+  translations:
+    zh: 记录主题进度并封存当前客户端会话。下次在该主题继续时带上记录。上下文快满时，宿主会请成员记录。
+    en: Record topic progress and seal the current client session, carrying the record into the next session when the context is nearly full.

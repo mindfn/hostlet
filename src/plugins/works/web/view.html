@@ -1,0 +1,1118 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产物</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg-page: #f6f1ea; --bg-raised: #fff; --bg-code: #eee7dd;
+    --fg: #2b2622; --fg-muted: #75695d; --line: #e3dbcf; --line-strong: #cfc5b6;
+    --accent: #175e8a; --accent-soft: #ece3d6;
+    --font-text: system-ui, sans-serif; --font-mono: ui-monospace, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --bg-page: #1c1914; --bg-raised: #24211c; --bg-code: #2d2821;
+      --fg: #d6d4d1; --fg-muted: #a3a19e; --line: #3a342c; --line-strong: #564c40;
+      --accent: #7fb0d0; --accent-soft: #303b44;
+    }
+  }
+  html, body { margin: 0; height: 100%; font: 14px/1.6 var(--font-text); color: var(--fg); background: var(--bg-page); }
+  body { display: flex; flex-direction: column; }
+  header { flex: none; display: flex; gap: 8px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+  header b { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  header :is(button, select) { font: inherit; color: inherit; padding: 2px 10px; border: 1px solid var(--line-strong); border-radius: 6px; background: var(--bg-raised); cursor: pointer; }
+  header button:hover { background: var(--accent-soft); }
+  #document-modes:not([hidden]) { display: flex; border: 1px solid var(--line-strong); border-radius: 6px; overflow: hidden; }
+  #document-modes button { border: 0; border-radius: 0; white-space: nowrap; }
+  #document-modes button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+  #file-actions { position: relative; flex: none; }
+  #file-actions summary { display: grid; place-items: center; list-style: none; box-sizing: border-box; width: 30px; height: 28px; border-radius: 5px; color: var(--fg-muted); cursor: pointer; }
+  #file-actions[open] summary, #file-actions summary:hover { background: var(--accent-soft); color: var(--fg); }
+  #file-actions summary::-webkit-details-marker { display: none; }
+  #file-actions > div { position: absolute; inset: calc(100% + 5px) 0 auto auto; z-index: 6; min-inline-size: 9rem; padding: 4px; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 7px; box-shadow: 0 8px 20px #0002; }
+  #file-actions button:not([hidden]) { display: block; width: 100%; padding: 5px 8px; text-align: start; border: 0; white-space: nowrap; }
+  #file-actions button:disabled { opacity: .5; cursor: default; }
+  #file-status { flex: none; padding: 5px 12px; color: var(--fg-muted); overflow-wrap: anywhere; }
+  #file-editor { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+  #file-editor textarea { box-sizing: border-box; width: 100%; height: 100%; resize: none; padding: 9px; color: var(--fg); background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 6px; font: 13px/1.65 var(--font-mono); }
+  .word-edit-hint { color: var(--fg-muted); font-size: 12px; }
+  #file-editor p { margin: 10px 0; }
+  .word-table-text { border-inline-start: 2px solid var(--line-strong); padding-inline-start: 8px; }
+  #file-editor [contenteditable] { display: inline-block; min-inline-size: 2ch; max-inline-size: 100%; padding: 1px 3px; vertical-align: top; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--bg-raised); border-block-end: 1px solid var(--line-strong); }
+  #file-editor [contenteditable]:focus { outline: 1px solid var(--accent); outline-offset: 1px; }
+  #sheet-picker { max-inline-size: 8rem; }
+  #pos, #sheet-rows { white-space: nowrap; }
+  #stage { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
+  #stage.pdf { position: relative; padding: 0; overflow: hidden; }
+  .pdf-scroll { position: absolute; inset: 0; overflow: auto; }
+  #stage .docx-wrapper { background: transparent; }
+  #stage .docx-wrapper > section.docx { color-scheme: light; color: #222; background: #fff; }
+  #stage img, #stage video, #stage canvas { max-width: 100%; display: block; margin: 0 auto; }
+  .image-size { display: block; width: max-content; max-width: 100%; margin: 0 auto; padding: 0; border: 0; background: none; cursor: zoom-in; }
+  .image-size[aria-pressed="true"] { max-width: none; cursor: zoom-out; }
+  #stage .image-size[aria-pressed="true"] img { max-width: none; }
+  #stage pre { white-space: pre-wrap; word-break: break-word; margin: 0; font: 13px/1.5 var(--font-mono); }
+  .markdown { max-width: 72ch; margin-inline: auto; padding: 4px clamp(0px, 2vw, 12px) 12px; overflow-wrap: anywhere; line-height: 1.7; }
+  .markdown :is(h1, h2, h3, h4, h5, h6) { line-height: 1.3; margin: 1.2em 0 .5em; }
+  .markdown > :first-child { margin-top: 0; }
+  .markdown p { margin: .75em 0; }
+  .markdown li > p { margin: .2em 0; }
+  .markdown :is(ol, ul) { padding-inline-start: 1.65em; }
+  .markdown blockquote { margin: 1em 0; padding-inline-start: 1em; border-inline-start: 3px solid var(--line-strong); }
+  .markdown table { border-collapse: collapse; }
+  .markdown :is(th, td) { padding: .35em .6em; border: 1px solid var(--line); vertical-align: top; }
+  .markdown th { background: var(--bg-code); }
+  .markdown a { color: var(--accent); }
+  .markdown img { max-width: 100%; height: auto; }
+  .markdown code { font-family: var(--font-mono); background: var(--bg-code); border-radius: 3px; padding: .1em .25em; }
+  #stage .markdown pre { padding: .75em; margin-block: 1em; background: var(--bg-code); border-radius: 5px; }
+  .markdown pre code { padding: 0; background: transparent; }
+  .markdown hr { border: 0; border-top: 1px solid var(--line); margin-block: 1.5em; }
+  .sheet { border-collapse: separate; border-spacing: 0; border-inline-start: 1px solid var(--line); }
+  .sheet :is(th, td) { padding: .25em .55em; border-inline-end: 1px solid var(--line); border-block-end: 1px solid var(--line); vertical-align: top; }
+  .sheet th { background: var(--bg-code); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+  .sheet thead th { position: sticky; top: 0; z-index: 2; border-block-start: 1px solid var(--line); }
+  .sheet th[scope="row"] { position: sticky; inset-inline-start: 0; z-index: 1; text-align: end; }
+  .sheet thead th:first-child { inset-inline-start: 0; z-index: 3; }
+  .sheet td { min-inline-size: 3em; max-inline-size: 28ch; background: var(--bg-raised); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .sheet td.number { text-align: end; font-variant-numeric: tabular-nums; }
+  #note { display: flex; gap: 6px; min-width: 0; color: var(--fg-muted); font-size: 12px; }
+  #note span:empty { display: none; }
+  #notice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #selection-actions { position: fixed; z-index: 3; display: flex; gap: 8px; padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg-raised); }
+  #selection-actions[hidden] { display: none; }
+  #selection-actions button:not([hidden]) { display: grid; place-items: center; inline-size: 28px; block-size: 28px; padding: 0; border: 0; border-radius: 5px; background: transparent; color: var(--fg-muted); cursor: pointer; }
+  #selection-actions button:is(:hover, :focus-visible) { color: var(--accent); }
+  #reference-status { overflow-wrap: anywhere; white-space: pre-wrap; }
+  #reference-status { flex: none; padding: 5px 12px; max-height: 6rem; overflow: auto; color: var(--fg-muted); background: var(--bg-raised); }
+  ::highlight(work-location) { background: #e4b950aa; }
+</style>
+</head>
+<body>
+<header>
+  <b id="title">…</b><span id="note"><span id="sheet-rows"></span><span id="notice"></span></span>
+  <button id="md-mode" hidden>源文件</button><select id="sheet-picker" aria-label="工作表" hidden></select>
+  <button id="prev" hidden>上一页</button><span id="pos" hidden></span><button id="next" hidden>下一页</button>
+  <div id="document-modes" role="group" hidden>
+    <button id="file-read-mode" type="button"></button><button id="file-edit-mode" type="button"></button>
+  </div>
+  <details id="file-actions" hidden>
+    <summary id="file-more"></summary>
+    <div>
+      <button type="button" id="file-reload"></button>
+      <button type="button" id="file-reveal"></button>
+      <button type="button" id="file-save" hidden></button>
+      <button type="button" id="file-discard" hidden></button>
+    </div>
+  </details>
+</header>
+<div id="document-tools"></div>
+<div id="file-status" role="status" hidden></div>
+<div id="stage"></div>
+<div id="file-editor" hidden></div>
+<div id="reference-status" role="status" hidden></div>
+<div id="selection-actions" hidden>
+  <button id="annotate-selection" type="button" aria-label="加批注" title="加批注" hidden></button>
+  <button id="quote-selection" type="button" aria-label="问成员" title="问成员" hidden></button>
+</div>
+<script src="/pdl/library/icons.js"></script>
+<script src="/pdl/library/markdown-text.js"></script>
+<script src="/pdl/platform/web-links.js"></script>
+<script src="/app/document-drafts.js"></script>
+<script src="/app/reference-labels.js"></script>
+<script src="/app/text-anchor.js"></script>
+<script type="module">
+import { renderRichMarkdown } from '/pdl/platform/rich-markdown.mjs';
+import { captureRange, locatorFromParam, rangeFor } from './anchors.js';
+import { documentEdit } from './document-edit.js';
+import { keepReadingPosition } from './reading-position.js';
+
+const q = new URLSearchParams(location.search), topic = q.get('topic');
+const annotationId = q.get('annotation'), linkedLocator = locatorFromParam(q.get('locator'));
+let resource = q.get('resource'), linkedReference, capabilities = {};
+const api = '/api/topics/' + encodeURIComponent(topic) + '/works';
+const stage = document.getElementById('stage'), $ = (id) => document.getElementById(id);
+let documentTools, viewerEvents, fileEditor, documentReadOnly = true, toolsRevision = 0;
+const dispatchedOpen = location.hash === '#dispatched-open';
+if (dispatchedOpen) {
+  q.delete('locator');
+  history.replaceState(history.state, '', location.pathname + '?' + q);
+}
+async function observe(event, locator, payload) {
+  const response = await fetch(api + '/events', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ resource, event, locator, payload }),
+  });
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+const say = (event, locator) => resource && observe(event, locator).catch((error) => console.debug('Work observation rejected:', error.message));
+async function workLog(filter) {
+  const response = await fetch(api + '/ops?' + new URLSearchParams(filter));
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+async function readDocumentIndex() {
+  const response = await fetch('/api/console/pdl');
+  return response.ok ? response.json() : {};
+}
+async function documentLanguage() {
+  const { lang, packs } = await (await fetch('/api/i18n')).json();
+  document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
+  referenceLabelFallback = () => packs[lang].host.reference.open;
+  void referenceLabelsIn(stage);
+  return packs[lang].works.document;
+}
+async function readResource(address, locator) {
+  const params = new URLSearchParams({ resource: address, ...(locator ? { locator: JSON.stringify(locator) } : {}) });
+  const response = await fetch(api + '/resource?' + params);
+  const view = await response.json();
+  if (!response.ok) throw new Error(view.error);
+  return view;
+}
+async function annotationReference(id) {
+  const index = await readDocumentIndex();
+  if (Object.values(index).some(({ documentTools }) => documentTools?.references?.includes('annotation'))) {
+    const { resolveDocumentReference } = await import('/app/document-tools.mjs');
+    const resolved = await resolveDocumentReference(index, { kind: 'annotation', topicId: topic, id });
+    if (resolved) return resolved;
+  }
+  const [observation] = await workLog({ annotationId: id, limit: 1 });
+  if (observation?.resource) return { resource: observation.resource, locator: observation.locator };
+}
+const script = (src) => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('读不到 ' + src)); document.head.append(s); });
+let goPage, shownPage, media, showSource, mode, anchorRoot = stage, pdfLayer, waitForPdfLayer;
+const mediaCommands = new Set();
+const standalone = window.parent === window;
+let canQuote = standalone;
+
+if (!standalone) {
+  let parentRoot;
+  try { parentRoot = window.parent.document.documentElement; }
+  catch { /* A cross-origin embed uses the system palette. */ }
+  if (parentRoot) {
+    canQuote = true;
+    const tokens = ['--bg-page', '--bg-raised', '--bg-code', '--fg', '--fg-muted', '--line', '--line-strong', '--accent', '--accent-soft', '--font-text', '--font-mono'];
+    const rootStyle = document.documentElement.style;
+    const sync = () => {
+      const parentStyle = window.parent.getComputedStyle(parentRoot);
+      for (const token of tokens) rootStyle.setProperty(token, parentStyle.getPropertyValue(token));
+      rootStyle.colorScheme = parentStyle.colorScheme;
+    };
+    const observer = new MutationObserver(sync);
+    const scheme = window.parent.matchMedia('(prefers-color-scheme: dark)');
+    observer.observe(parentRoot, { attributes: true, attributeFilter: ['data-theme', 'data-skin', 'style'] });
+    scheme.addEventListener('change', sync);
+    window.addEventListener('pagehide', () => {
+      observer.disconnect();
+      scheme.removeEventListener('change', sync);
+    }, { once: true });
+    sync();
+  }
+}
+
+const draftOwner = canQuote ? window.parent : window;
+
+/* Render Markdown as text nodes and known elements. Local navigation uses the console bridge. */
+const mdTokens = /\\(?<escaped>[\\`*_[\]<>|$])|(?<ticks>`+)(?<code>[^`]+)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]+)\]\((?<href><[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+)\)|(?<![\w$])\$(?<formula>[^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])|(?<lineBreak><br[ \t]*\/?>)|(?<marker>\*{1,3}|(?<!\w)_{1,3})(?=\S)(?<emphasis>.+?)(?<=\S)\k<marker>/g;
+const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
+const mdQuote = /^ {0,3}> ?/;
+const mdRule = /^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
+const mdCells = (line) => line.trim().replace(/^\||(?<!\\)\|$/g, '').split(/(?<!\\)\|/).map((cell) => cell.trim());
+
+function element(parent, tag, text = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  parent.append(node);
+  return node;
+}
+
+function mdRich(parent, kind, source, original = source, inline = false) {
+  const host = element(parent, inline ? 'span' : 'div');
+  host.className = 'md-rich';
+  if (inline) host.textContent = original;
+  else element(element(host, 'pre'), 'code', original);
+  void renderRichMarkdown(kind, source, inline).then((html) => {
+    // Keep the source in the document's text so drawing cannot shift saved selection offsets.
+    host.attachShadow({ mode: 'open' }).innerHTML = html;
+  }, () => { /* Keep the source visible if drawing fails. */ });
+}
+
+function mdRelativeImage(address, previewUrl) {
+  const base = previewUrl && URL.parse(previewUrl, location.origin);
+  const mount = base && /^\/p\/[\w-]+\/[\w-]+\//.exec(base.pathname)?.[0];
+  const url = mount && URL.parse(address, base);
+  if (!url || url.origin !== location.origin || !url.pathname.startsWith(mount)) return;
+  try {
+    const parts = url.pathname.slice(mount.length).split('/').map(decodeURIComponent);
+    if (parts.some((part) => !part || part === '.' || part === '..' || /[/\\\0]/.test(part))) return;
+  } catch { return; } // Malformed URL escaping in the Markdown source.
+  return url;
+}
+
+function mdRelativeFile(address, resource) {
+  const [kind, id, ...parts] = resource.split('/');
+  if (kind !== 'res:topic' && kind !== 'res:ref') return;
+  parts.pop();
+  const segments = address.split(/[?#]/, 1)[0].split('/');
+  try {
+    for (const [index, segment] of segments.entries()) {
+      const part = decodeURIComponent(segment);
+      if (!part || /[/\\\0]/.test(part)) return;
+      if (part === '.' || part === '..') {
+        if (index === segments.length - 1 || (part === '..' && parts.pop() === undefined)) return;
+      } else {
+        parts.push(encodeURIComponent(part));
+      }
+    }
+  } catch { return; } // Malformed path escaping in the Markdown source.
+  return { topicId: kind === 'res:topic' ? id : topic, resource: [kind, id, ...parts].join('/') };
+}
+
+function mdResourceLink(address) {
+  const raw = /^res:(?:topic|ref)\//.test(address) ? address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : address;
+  const [kind, id, ...rest] = raw.split('/');
+  if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return;
+  if (!id || !/^[\w-]+$/.test(id) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return;
+  let parts;
+  try {
+    parts = rest.map(decodeURIComponent);
+    if (parts.some((part) => !part || /[/\\\0]/.test(part) || part === '.' || part === '..')) return;
+  } catch { return; } // Malformed path escaping in the Markdown source.
+  const topicId = kind === 'res:ref' ? topic : id;
+  if (!topicId) return;
+  return { topicId, resource: [kind, id, ...parts.map(encodeURIComponent)].join('/') };
+}
+
+function mdLink(parent, token, view) {
+  const { image, label, href } = token.groups;
+  const address = href.replace(/^<|>$/g, '');
+  const path = image ? address : address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
+  const relative = path && !/^(?:[a-z][a-z\d+.-]*:|[/\\#~])/i.test(path);
+  let url, file;
+  if (!image && /^res:(?:topic|ref|work)\//.test(address)) file = mdResourceLink(address);
+  else if (!relative) url = URL.parse(address, location.href);
+  else if (image) url = mdRelativeImage(address, view.url);
+  else file = mdRelativeFile(path, view.resource);
+  if (!url && !file) return parent.append(token[0]);
+  const web = url && !address.startsWith('#') && /^https?:$/.test(url.protocol);
+  if (image) {
+    if (!web || url.origin === location.origin && !url.pathname.startsWith('/p/')) return parent.append(token[0]);
+    const picture = element(parent, 'img');
+    picture.alt = label;
+    picture.src = url.href;
+    return;
+  }
+  const embedded = !standalone && canQuote;
+  const localFile = !relative && embedded && /^(file:|\/(?!\/)|~\/)/i.test(address);
+  if (url && !localFile && !/^(https?|mailto):$/.test(url.protocol)) return parent.append(token[0]);
+  const reference = referenceLabelTarget(address, label);
+  const link = element(parent, 'a');
+  if (reference) element(link, 'span', referenceLabelFallback()).dataset.referenceLabel = reference;
+  else mdInline(link, label, view);
+  if (file) {
+    if (!embedded) {
+      link.href = '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
+      return;
+    }
+    const source = encodeURIComponent(JSON.stringify({ resource: file.resource }))
+      .replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
+    const href = '#chat-' + file.topicId + '?source=' + source;
+    link.href = '/' + href;
+    link.onclick = (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      window.parent.postMessage({ channel: 'hostlet-frame/v1', type: 'nav.open', topicId: topic, href }, location.origin);
+    };
+    return;
+  }
+  link.href = localFile ? '#' : address.startsWith('#') ? '/' + address : url.href;
+  const target = web && webLinkTarget(url);
+  const navigation = localFile ? { file: address }
+    : embedded && (address.startsWith('#') || (target && target !== 'host')) ? { href: web ? url.href : address } : null;
+  if (!localFile && web) {
+    if (standalone && target === 'preview') link.href = '/#chat-' + topic + '?' + new URLSearchParams({ preview: url.href });
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+  }
+  const opensBrowser = standalone && target === 'browser';
+  if (navigation || opensBrowser) link.onclick = (event) => {
+    if (web && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey)) return;
+    event.preventDefault();
+    if (navigation) window.parent.postMessage({
+      channel: 'hostlet-frame/v1', type: web && navigation.href ? 'nav.link' : 'nav.open', topicId: topic, ...navigation,
+    }, location.origin);
+    else webOpenExternal(url).catch((error) => { $('notice').textContent = error.message; });
+  };
+}
+
+function mdInline(parent, text, view) {
+  let at = 0;
+  for (const token of text.matchAll(mdTokens)) {
+    parent.append(text.slice(at, token.index));
+    const { escaped, code, href, formula, lineBreak, marker, emphasis } = token.groups;
+    if (escaped) parent.append(escaped);
+    else if (code) element(parent, 'code', code);
+    else if (formula) mdRich(parent, 'math', formula, token[0], true);
+    else if (lineBreak) element(parent, 'br');
+    else if (href) mdLink(parent, token, view);
+    else {
+      const node = element(parent, marker.length === 1 ? 'em' : 'strong');
+      mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view);
+    }
+    at = token.index + token[0].length;
+  }
+  parent.append(text.slice(at));
+}
+
+function mdBlocks(parent, lines, view) {
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length) mdInline(element(parent, 'p'), paragraph.join(' '), view);
+    paragraph = [];
+  };
+  for (let i = 0; i < lines.length;) {
+    const line = lines[i++];
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    const formula = /^ {0,3}\$\$(?:(.+?)\$\$)?[ \t]*$/.exec(line);
+    let mathEnd = i - 1;
+    if (formula && formula[1] === undefined) {
+      mathEnd = i;
+      while (mathEnd < lines.length && lines[mathEnd].trim() !== '$$') mathEnd++;
+    }
+    const mathBlock = formula && mathEnd < lines.length;
+    const heading = /^ {0,3}(#{1,6})(?:[ \t]+|$)(.*)$/.exec(line);
+    const item = mdItem.exec(line);
+    const quote = mdQuote.test(line);
+    const rule = mdRule.test(line);
+    const header = line.includes('|') ? mdCells(line) : [];
+    const separator = header.length ? mdCells(lines[i] ?? '') : [];
+    const table = header.length > 0 && separator.length === header.length && separator.every((cell) => /^:?-{3,}:?$/.test(cell));
+    if (line.trim() && !fence && !mathBlock && !heading && !rule && !quote && !item && !table) {
+      paragraph.push(line.trim());
+      continue;
+    }
+    flush();
+    if (fence) {
+      const end = new RegExp('^ {0,3}' + fence[1][0] + '{' + fence[1].length + ',}\\s*$');
+      const start = i;
+      while (i < lines.length && !end.test(lines[i])) i++;
+      const source = lines.slice(start, i).join('\n');
+      if (i < lines.length && fence[2].trim() === 'mermaid') mdRich(parent, 'mermaid', source);
+      else element(element(parent, 'pre'), 'code', source);
+      if (i < lines.length) i++;
+    } else if (mathBlock) {
+      const source = formula[1]?.trim() ?? lines.slice(i, mathEnd).join('\n');
+      mdRich(parent, 'math', source, lines.slice(i - 1, mathEnd + 1).join('\n'));
+      i = mathEnd + 1;
+    } else if (heading) {
+      mdInline(element(parent, 'h' + heading[1].length), heading[2].replace(/[ \t]+#+[ \t]*$/, ''), view);
+    } else if (rule) {
+      element(parent, 'hr');
+    } else if (quote) {
+      const quoted = [line.replace(mdQuote, '')];
+      while (mdQuote.test(lines[i] ?? '')) quoted.push(lines[i++].replace(mdQuote, ''));
+      mdBlocks(element(parent, 'blockquote'), quoted, view);
+    } else if (item) {
+      const ordered = /^\d/.test(item[2]);
+      const list = element(parent, ordered ? 'ol' : 'ul');
+      if (ordered) list.start = parseInt(item[2], 10);
+      let next = item;
+      do {
+        const indent = ' '.repeat(next[1].length + next[2].length + next[3].length);
+        const body = [next[4]];
+        while (lines[i]?.startsWith(indent) || (lines[i] === '' && lines[i + 1]?.startsWith(indent))) {
+          body.push(lines[i++].slice(indent.length));
+        }
+        mdBlocks(element(list, 'li'), body, view);
+        next = mdItem.exec(lines[i] ?? '');
+        if (!next || next[2].at(-1) !== item[2].at(-1) || mdRule.test(lines[i])) break;
+        i++;
+      } while (next);
+    } else if (table) {
+      const grid = element(parent, 'table');
+      const head = element(element(grid, 'thead'), 'tr');
+      for (const cell of header) mdInline(element(head, 'th'), cell, view);
+      const body = element(grid, 'tbody');
+      i++;
+      while (lines[i]?.includes('|')) {
+        const cells = mdCells(lines[i++]), row = element(body, 'tr');
+        for (let col = 0; col < header.length; col++) mdInline(element(row, 'td'), cells[col] ?? '', view);
+      }
+    }
+  }
+  flush();
+}
+
+const pageControls = (count, move) => {
+  for (const id of ['prev', 'next', 'pos']) $(id).hidden = false;
+  $('prev').onclick = () => move(-1); $('next').onclick = () => move(1);
+  return (at) => { shownPage = at; $('pos').textContent = at + ' / ' + count; };
+};
+const pager = (count, show) => {
+  let at = 1;
+  const label = pageControls(count, (step) => goPage(at + step));
+  goPage = async (n, told) => {
+    const page = at = Math.max(1, Math.min(count, Math.trunc(n)));
+    label(page);
+    await show(page);
+    documentTools?.update();
+    if (!told) say('goto', { page });
+  };
+  return goPage(1, true);
+};
+
+function sourceMode(rendered, text, renderedLabel, toggleVisible = true) {
+  const source = element(stage, 'pre', text), toggle = $('md-mode');
+  toggle.hidden = !toggleVisible;
+  showSource = (on) => {
+    mode = on ? 'source' : 'rendered';
+    source.hidden = !on;
+    rendered.hidden = on;
+    anchorRoot = on ? source : rendered;
+    toggle.textContent = on ? renderedLabel : '源文件';
+    CSS.highlights?.delete('work-location');
+    documentTools?.update();
+  };
+  toggle.onclick = () => showSource(source.hidden);
+  showSource(false);
+}
+
+function delimitedRows(text, separator) {
+  const rows = [];
+  let row = [], field = '', quoted = false, rowStart = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch !== '"') field += ch;
+      else if (text[i + 1] === '"') { field += '"'; i++; }
+      else quoted = false;
+    } else if (ch === '"' && !field) quoted = true;
+    else if (ch === separator) {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r' || ch === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      rowStart = i + 1;
+    } else field += ch;
+  }
+  if (quoted) throw new Error('表格字段的引号未闭合');
+  if (rowStart < text.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+function columnName(index) {
+  let name = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + (n - 1) % 26) + name;
+  return name;
+}
+
+function cellText(value) {
+  if (value == null) return '';
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (value instanceof Date) {
+    const iso = value.toISOString();
+    return iso.endsWith('T00:00:00.000Z') ? iso.slice(0, 10) : iso.replace('T', ' ').replace(/(?:\.000)?Z$/, '');
+  }
+  return String(value);
+}
+
+const SHEET_ROW_LIMIT = 2000;
+function showSheet(view, rows) {
+  view.replaceChildren();
+  const count = rows.length;
+  $('sheet-rows').textContent = count + ' 行' + (count > SHEET_ROW_LIMIT ? ' · 显示前 ' + SHEET_ROW_LIMIT + ' 行' : '');
+  if (!count) {
+    element(view, 'p', '这张工作表没有数据');
+    return;
+  }
+  const preview = rows.slice(0, SHEET_ROW_LIMIT);
+  const columns = Math.max(...preview.map((row) => row.length));
+  const table = element(view, 'table');
+  table.className = 'sheet';
+  const head = element(element(table, 'thead'), 'tr');
+  element(head, 'th').setAttribute('aria-label', '行号');
+  for (let col = 0; col < columns; col++) element(head, 'th', columnName(col)).scope = 'col';
+  const body = element(table, 'tbody');
+  for (const [index, row] of preview.entries()) {
+    const line = element(body, 'tr');
+    element(line, 'th', index + 1).scope = 'row';
+    for (let col = 0; col < columns; col++) {
+      const value = row[col];
+      const cell = element(line, 'td', cellText(value));
+      if (typeof value === 'number') cell.className = 'number';
+    }
+  }
+}
+
+async function showSpreadsheet(content, ext) {
+  const response = await fetch(content);
+  if (!response.ok) throw new Error('读不到表格文件（HTTP ' + response.status + '）');
+  let sheets, source;
+  if (ext === 'xlsx') {
+    await script('/works/lib/read-excel-file/read-excel-file.min.js');
+    sheets = await window.readXlsxFile(await response.blob());
+  } else {
+    source = await response.text();
+    sheets = [{ data: delimitedRows(source, ext === 'tsv' ? '\t' : ',') }];
+  }
+  const view = element(stage, 'div');
+  if (source !== undefined) sourceMode(view, source, '表格');
+  if (sheets.length < 2) {
+    showSheet(view, sheets[0]?.data ?? []);
+    return;
+  }
+  const picker = $('sheet-picker');
+  for (const [index, sheet] of sheets.entries()) {
+    const page = index + 1;
+    element(picker, 'option', sheet.sheet).value = page;
+  }
+  picker.hidden = false;
+  picker.onchange = () => goPage(Number(picker.value));
+  await pager(sheets.length, (page) => {
+    picker.value = page;
+    showSheet(view, sheets[page - 1].data);
+    stage.scrollTo(0, 0);
+  });
+}
+
+async function showPdf(content) {
+  const base = '/works/lib/pdfjs/';
+  const stylesheet = document.createElement('link');
+  stylesheet.rel = 'stylesheet';
+  stylesheet.href = base + 'web/pdf_viewer.css';
+  const styled = new Promise((resolve, reject) => {
+    stylesheet.onload = resolve;
+    stylesheet.onerror = () => reject(new Error('读不到 PDF 查看器样式'));
+  });
+  document.head.append(stylesheet);
+  const [{ getDocument, GlobalWorkerOptions, AnnotationMode, AnnotationEditorType }] = await Promise.all([
+    import(base + 'build/pdf.mjs'), styled,
+  ]);
+  const { EventBus, PDFLinkService, PDFViewer } = await import(base + 'web/pdf_viewer.mjs');
+  GlobalWorkerOptions.workerSrc = base + 'build/pdf.worker.mjs';
+
+  stage.classList.add('pdf');
+  const container = element(stage, 'div');
+  container.className = 'pdf-scroll';
+  container.tabIndex = 0;
+  container.setAttribute('aria-label', 'PDF 正文');
+  const pages = element(container, 'div');
+  pages.className = 'pdfViewer';
+  const eventBus = new EventBus();
+  const linkService = new PDFLinkService({ eventBus });
+  linkService.externalLinkEnabled = false;
+  const lifetime = new AbortController();
+  const viewer = new PDFViewer({
+    container, viewer: pages, eventBus, linkService, abortSignal: lifetime.signal,
+    annotationMode: AnnotationMode.ENABLE, annotationEditorMode: AnnotationEditorType.DISABLE,
+    imageResourcesPath: base + 'web/images/',
+  });
+  linkService.setViewer(viewer);
+  const loading = getDocument({
+    url: content, cMapUrl: base + 'cmaps/', iccUrl: base + 'iccs/',
+    standardFontDataUrl: base + 'standard_fonts/', wasmUrl: base + 'wasm/',
+  });
+  const fit = () => { if (container.clientWidth) viewer.currentScaleValue = 'page-width'; };
+  const resize = new ResizeObserver(fit);
+  window.addEventListener('pagehide', (event) => {
+    if (event.persisted) return;
+    resize.disconnect();
+    viewer.setDocument(null);
+    lifetime.abort();
+    void loading.destroy();
+  });
+  const pdf = await loading.promise;
+  const initialized = new Promise((resolve) => eventBus.on('pagesinit', resolve, { once: true }));
+  linkService.setDocument(pdf);
+  viewer.setDocument(pdf);
+  await Promise.race([initialized, viewer.pagesPromise]);
+  fit();
+  resize.observe(container);
+  let commandedPage;
+  goPage = (page, told) => {
+    const next = Math.max(1, Math.min(pdf.numPages, Math.trunc(page)));
+    if (told && viewer.currentPageNumber !== next) commandedPage = next;
+    viewer.currentPageNumber = next;
+  };
+  const label = pageControls(pdf.numPages, (step) => goPage(viewer.currentPageNumber + step));
+  label(viewer.currentPageNumber);
+  pdfLayer = (page) => viewer.getPageView(page - 1)?.textLayer?.div;
+  waitForPdfLayer = (page) => {
+    if (pdfLayer(page)?.childElementCount) return Promise.resolve();
+    return new Promise((resolve) => {
+      const displayed = ({ pageNumber }) => {
+        if (pageNumber !== page) return;
+        clearTimeout(timer);
+        eventBus.off('textlayerrendered', displayed);
+        resolve();
+      };
+      const timer = setTimeout(() => displayed({ pageNumber: page }), 3000);
+      eventBus.on('textlayerrendered', displayed);
+    });
+  };
+  eventBus.on('pagechanging', ({ pageNumber }) => {
+    label(pageNumber);
+    if (pageNumber !== commandedPage) say('goto', { page: pageNumber });
+    commandedPage = undefined;
+    documentTools?.update();
+  });
+  eventBus.on('textlayerrendered', () => documentTools?.update());
+}
+
+let mediaReady, sourceReady = false;
+async function renderViewer({ content, open: { renderer }, ...view }) {
+  $('title').textContent = view.title;
+  if (renderer === 'commit') element(stage, 'pre', (await (await fetch(content)).json()).text);
+  else if (renderer === 'note') element(stage, 'pre', view.text);
+  else if (renderer === 'markdown') {
+    const text = await (await fetch(content)).text();
+    const article = element(stage, 'article');
+    article.className = 'markdown';
+    mdBlocks(article, text.split(/\r\n?|\n/), view);
+    sourceMode(article, text, '渲染', false);
+    await referenceLabelsIn(article);
+  } else if (renderer === 'xlsx' || renderer === 'csv' || renderer === 'tsv') {
+    await showSpreadsheet(content, renderer);
+  } else if (renderer === 'image') {
+    const button = element(stage, 'button');
+    button.className = 'image-size';
+    button.setAttribute('aria-label', '原尺寸');
+    button.setAttribute('aria-pressed', 'false');
+    const image = element(button, 'img');
+    image.src = content;
+    image.alt = $('title').textContent;
+    button.onclick = () => button.setAttribute('aria-pressed', String(button.getAttribute('aria-pressed') === 'false'));
+    await image.decode();
+    // A ratio-only SVG needs a definite size inside the shrink-to-fit button.
+    // Its natural width can round to zero for a very tall viewBox.
+    if (image.naturalWidth) image.width = image.naturalWidth;
+    else image.height = image.naturalHeight;
+  } else if (renderer === 'audio' || renderer === 'video') {
+    media = document.createElement(renderer);
+    media.controls = true;
+    media.preload = 'metadata';
+    mediaReady = new Promise((resolve) => {
+      media.addEventListener('loadedmetadata', () => resolve(true), { once: true });
+      media.addEventListener('error', () => resolve(false), { once: true });
+    });
+    media.src = content;
+    stage.append(media);
+    for (const [name, action] of [['play', 'play'], ['pause', 'pause'], ['seeked', 'goto']]) {
+      media.addEventListener(name, () => {
+        if (!mediaCommands.delete(action)) say(action, { time: media.currentTime });
+      });
+    }
+  } else if (renderer === 'pdf') {
+    await showPdf(content);
+  } else if (renderer === 'docx') {
+    await script('/works/lib/jszip/jszip.min.js'); await script('/works/lib/docx-preview/docx-preview.min.js');
+    await window.docx.renderAsync(await (await fetch(content)).arrayBuffer(), stage);
+  } else if (renderer === 'pptx') {
+    const { Presentation } = await import('/works/lib/pptx-wasm/index.js');
+    const deck = await Presentation.open(await (await fetch(content)).arrayBuffer());
+    const canvas = document.createElement('canvas'); stage.append(canvas);
+    const notes = document.createElement('pre'); notes.style.marginTop = '8px'; stage.append(notes);
+    const size = deck.slideSize;
+    let page = 1, renderedPage = 0, renderedWidth = 0, drawing = Promise.resolve();
+    canvas.style.width = '100%';
+    const draw = async () => {
+      const width = Math.min(1600, Math.round(stage.clientWidth * devicePixelRatio)), at = page;
+      if (!width || (width === renderedWidth && at === renderedPage)) return;
+      canvas.width = width;
+      canvas.height = Math.round(width * size.height / size.width);
+      await deck.render(at - 1, canvas, { fit: 'contain' });
+      renderedPage = at;
+      renderedWidth = width;
+      notes.textContent = deck.text(at - 1);
+      $('notice').textContent = '画面下面是这一页的文字，可以选中';
+    };
+    const show = (n) => {
+      page = n;
+      drawing = drawing.then(draw, draw);
+      return drawing;
+    };
+    await pager(deck.slideCount, show);
+    const resize = new ResizeObserver(() => { void show(page).catch((error) => { $('notice').textContent = '打不开：' + error.message; }); });
+    resize.observe(stage);
+    window.addEventListener('pagehide', () => resize.disconnect(), { once: true });
+  } else if (renderer === 'binary') {
+    const download = element(stage, 'a', '下载原件');
+    download.href = content;
+    download.download = view.title;
+  } else {
+    const response = await fetch(content);
+    if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
+    mode = 'source';
+    element(stage, 'pre', await response.text());
+  }
+}
+
+try {
+  if (annotationId) {
+    linkedReference = await annotationReference(annotationId);
+    if (!linkedReference) {
+      if (!resource) throw new Error('这个批注不在了');
+      $('reference-status').textContent = '这个批注不在了';
+      $('reference-status').hidden = false;
+    }
+  }
+  resource = linkedReference?.resource ?? resource;
+  if (linkedReference?.available === false) throw new Error('这份原文不在了');
+  if (!resource) throw new Error('需要资源地址');
+  const locator = linkedReference?.locator ?? linkedLocator;
+  const view = await readResource(resource, locator ?? (linkedReference ? {} : undefined));
+  capabilities = view.capabilities;
+  if (view.open.renderer) {
+    const [words] = await Promise.all([documentLanguage(), renderViewer(view)]);
+    sourceReady = true;
+    if (view.reveal) {
+      $('file-more').innerHTML = icon('more', 16);
+      fileEditor = documentEdit({
+        topic, resource, view, words, windowWithDrafts: draftOwner,
+        onMode: () => { documentTools?.update(); positionQuote(); },
+        async refreshReading() {
+          const current = await readResource(resource, locator);
+          stage.replaceChildren();
+          await renderViewer(current);
+          if (locator) await restoreLocator(locator);
+          documentTools?.update();
+        },
+      });
+    }
+  } else {
+    location.replace(view.open.initialUrl ?? view.open.url);
+  }
+} catch (e) {
+  stage.classList.remove('pdf');
+  stage.replaceChildren();
+  element(stage, 'pre', '打不开：' + (e && e.message || e));
+}
+
+function currentLocator() {
+  return {
+    ...(shownPage !== undefined ? { page: shownPage } : {}),
+    ...(media ? { time: media.currentTime } : {}),
+  };
+}
+function selectedLocator({ text, range }) {
+  const start = range.startContainer;
+  const layer = pdfLayer && (start.nodeType === Node.ELEMENT_NODE ? start : start.parentElement)?.closest('.textLayer');
+  const page = layer ? Number(layer.closest('.page').dataset.pageNumber) : shownPage;
+  const exact = captureRange(pdfLayer ? layer : anchorRoot, range);
+  return { ...currentLocator(), ...(page ? { page } : {}), text: text.slice(0, 500), ...(mode ? { view: mode } : {}), ...(exact ? { range: exact } : {}) };
+}
+const matchesPage = (locator) => !Number.isInteger(locator.page) || shownPage === locator.page;
+function highlight(name, ranges) {
+  if (!CSS.highlights) return;
+  if (ranges.length) CSS.highlights.set(name, new Highlight(...ranges));
+  else CSS.highlights.delete(name);
+}
+function documentRange(locator) {
+  if (locator.view && locator.view !== mode) return null;
+  if (!pdfLayer && !matchesPage(locator)) return null;
+  return rangeFor(pdfLayer ? pdfLayer(locator.page ?? shownPage) : anchorRoot, locator);
+}
+async function seek(time) {
+  if (!media || !Number.isFinite(time) || time < 0 || !await mediaReady) return false;
+  if (media.currentTime !== time) {
+    mediaCommands.add('goto');
+    media.currentTime = time;
+  }
+  return time <= media.duration;
+}
+function locationLabel(locator) {
+  return [
+    Number.isInteger(locator?.page) && locator.page > 0 && '第 ' + locator.page + ' 页',
+    Number.isFinite(locator?.time) && locator.time >= 0 && Math.round(locator.time * 10) / 10 + ' 秒',
+    typeof locator?.text === 'string' && locator.text && '「' + locator.text + '」',
+  ].filter(Boolean).join(' · ');
+}
+async function restoreLocator(locator, status = $('reference-status')) {
+  fileEditor?.read();
+  const page = Number.isInteger(locator.page) && locator.page > 0 ? locator.page : undefined;
+  const time = Number.isFinite(locator.time) && locator.time >= 0 ? locator.time : undefined;
+  const hasText = typeof locator.text === 'string' && !!locator.text;
+  if (showSource && (locator.view === 'source' || locator.view === 'rendered')) showSource(locator.view === 'source');
+  if (page !== undefined && goPage) await goPage(page, true);
+  const timeFound = time === undefined || await seek(time);
+  const pageFound = page === undefined || matchesPage(locator);
+  if (hasText && pageFound && waitForPdfLayer) await waitForPdfLayer(page ?? shownPage);
+  const range = pageFound && rangeFor(pdfLayer ? pdfLayer(page ?? shownPage) : anchorRoot, locator);
+  highlight('work-location', range ? [range] : []);
+  if (range) {
+    const rect = range.getBoundingClientRect();
+    const scroll = range.startContainer.parentElement.closest('.pdf-scroll') ?? stage;
+    const box = scroll.getBoundingClientRect();
+    scroll.scrollBy({ top: rect.top - box.top - scroll.clientHeight / 3, left: rect.left < box.left || rect.right > box.right ? rect.left - box.left : 0 });
+  }
+  const valid = pageFound && timeFound && (!hasText || !!range);
+  if (status) {
+    status.textContent = valid ? '' : '无法确认原位置' + (locationLabel(locator) ? ' · ' + locationLabel(locator) : '');
+    status.hidden = !status.textContent;
+  }
+  return valid;
+}
+
+/* A selection is recorded once using the same anchor that is passed to either action. */
+const actions = $('selection-actions'), quoteButton = $('quote-selection'), annotateButton = $('annotate-selection');
+annotateButton.innerHTML = icon('stickyNote');
+quoteButton.innerHTML = icon('chat');
+let resting, lastLogged = '', commandRange;
+function selectedText() {
+  if (!sourceReady || !capabilities.annotatable || fileEditor?.active) return null;
+  const selection = getSelection();
+  if (!selection?.rangeCount || selection.isCollapsed || !stage.contains(selection.anchorNode) || !stage.contains(selection.focusNode)) return null;
+  const range = selection.getRangeAt(0);
+  if (commandRange && range.compareBoundaryPoints(Range.START_TO_START, commandRange) === 0 &&
+      range.compareBoundaryPoints(Range.END_TO_END, commandRange) === 0) return null;
+  commandRange = undefined;
+  const text = String(selection).trim();
+  return text ? { text, range } : null;
+}
+function logSelection(locator) {
+  const key = JSON.stringify(locator);
+  if (lastLogged !== key) { lastLogged = key; say('select', locator); }
+}
+function positionQuote() {
+  annotateButton.hidden = !sourceReady || documentReadOnly || !documentTools?.has('annotate');
+  const rect = selectedText()?.range.getBoundingClientRect();
+  const stageBox = stage.getBoundingClientRect();
+  actions.hidden = (annotateButton.hidden && quoteButton.hidden) || !rect || rect.bottom < stageBox.top || rect.top >= stageBox.bottom;
+  if (actions.hidden) return;
+  actions.style.left = Math.max(4, Math.min(rect.left, innerWidth - actions.offsetWidth - 4)) + 'px';
+  const below = rect.bottom + 5;
+  actions.style.top = (below + actions.offsetHeight < stageBox.bottom ? below : Math.max(stageBox.top, rect.top - actions.offsetHeight - 5)) + 'px';
+}
+document.addEventListener('selectionchange', () => {
+  positionQuote();
+  clearTimeout(resting);
+  if (!selectedText()) {
+    if (getSelection().isCollapsed) commandRange = undefined;
+    lastLogged = '';
+    return;
+  }
+  resting = setTimeout(() => {
+    const selected = selectedText();
+    if (selected) logSelection(selectedLocator(selected));
+  }, 700);
+});
+document.addEventListener('scroll', positionQuote, true);
+quoteButton.hidden = !canQuote;
+actions.onpointerdown = (event) => event.preventDefault();
+quoteButton.onclick = () => {
+  const selected = selectedText();
+  if (!selected) return;
+  clearTimeout(resting);
+  const locator = selectedLocator(selected);
+  logSelection(locator);
+  const ref = { topicId: topic, kind: 'selection', label: $('title').textContent,
+    excerpt: selected.text.slice(0, 600), source: { resource, locator } };
+  if (standalone) {
+    sessionStorage.setItem('hostlet.viewerQuote', JSON.stringify(ref));
+    location.assign('/#chat-' + topic);
+    return;
+  }
+  window.parent.postMessage({
+    channel: 'hostlet-frame/v1', type: 'compose.quote', topicId: topic, ref,
+  }, location.origin);
+  getSelection().removeAllRanges();
+  actions.hidden = true;
+};
+
+annotateButton.onclick = () => {
+  const selected = selectedText();
+  if (!selected || !documentTools?.has('annotate')) return;
+  const locator = selectedLocator(selected);
+  clearTimeout(resting);
+  logSelection(locator);
+  if (documentTools.run('annotate', { locator, excerpt: locator.text })) {
+    getSelection().removeAllRanges();
+    actions.hidden = true;
+  }
+};
+
+let receiveCommand;
+
+if (sourceReady) {
+  /* Only the host's command stream can drive the viewer. */
+  const find = (text) => {
+    const selection = getSelection();
+    selection.removeAllRanges();
+    if (window.find?.(text, false, false, true) && selection.rangeCount) {
+      commandRange = selection.getRangeAt(0).cloneRange();
+      selection.anchorNode?.parentElement?.scrollIntoView({ block: 'nearest' });
+    }
+  };
+  const perform = async (op) => {
+    const locator = op.locator ?? {};
+    if (locator.range || locator.view || locator.prefix || locator.suffix) await restoreLocator(locator);
+    else {
+      if (locator.page !== undefined && goPage) await goPage(locator.page, true);
+      if (locator.time !== undefined && media) await seek(locator.time);
+      if (locator.text) {
+        if (waitForPdfLayer) await waitForPdfLayer(shownPage);
+        find(locator.text);
+      }
+    }
+    if (op.event === 'play' && media?.paused) {
+      mediaCommands.add('play');
+      try { await media.play(); }
+      catch (error) { mediaCommands.delete('play'); throw error; }
+    }
+    if (op.event === 'pause' && media && !media.paused) {
+      mediaCommands.add('pause');
+      media.pause();
+    }
+    $('notice').textContent = '执行 ' + op.event + (locationLabel(locator) ? ' · ' + locationLabel(locator) : '');
+  };
+  let commands = Promise.resolve();
+  receiveCommand = (e) => {
+    const { topicId, op } = JSON.parse(e.data);
+    if (topicId !== topic || op.resource !== resource) return;
+    commands = commands.then(() => perform(op)).catch((error) => { $('notice').textContent = error.message; });
+  };
+}
+
+function updateTopicState(state) {
+  documentReadOnly = !sourceReady || state.archivedAt != null || state.deletedAt != null;
+  fileEditor?.updateAvailability(documentReadOnly);
+  documentTools?.update();
+  positionQuote();
+}
+async function syncDocumentTools(stream) {
+  const request = ++toolsRevision;
+  const index = await readDocumentIndex();
+  if (stream !== viewerEvents || request !== toolsRevision) return;
+  if (!documentTools && (sourceReady || annotationId) && Object.values(index).some((entry) => entry.documentTools)) {
+    const { mountDocumentTools, documentRunAddress } = await import('/app/document-tools.mjs');
+    if (stream !== viewerEvents || request !== toolsRevision) return;
+    documentTools = mountDocumentTools($('document-tools'), {
+      topicId: topic, resource, reference: annotationId,
+      language: () => document.documentElement.lang,
+      readOnly: () => documentReadOnly || fileEditor?.active,
+      root: () => fileEditor?.active ? null : pdfLayer ? stage : anchorRoot,
+      openRun: (standalone || canQuote) ? (turn) => {
+        const href = documentRunAddress(topic, turn);
+        if (standalone) window.open('/' + href, '_blank', 'noopener');
+        else window.parent.postMessage({ channel: 'hostlet-frame/v1', type: 'nav.open', href }, location.origin);
+      } : undefined,
+      range: documentRange,
+      go: (locator) => restoreLocator(locator, null),
+      position: () => capabilities.annotatable && (shownPage !== undefined || media) ? currentLocator() : undefined,
+      location: (locator) => locationLabel({ ...locator, text: undefined }),
+      changed: positionQuote,
+      listen: (event, handler, signal) => stream.addEventListener(event, (e) => handler(e.data ? JSON.parse(e.data) : {}), { signal }),
+      link(card) {
+        const params = new URLSearchParams({ topic, resource: card.resource });
+        params.set('annotation', card.id);
+        return location.pathname + '?' + params;
+      },
+    });
+  }
+  documentTools?.sync(index);
+  positionQuote();
+}
+function connectViewer() {
+  if (viewerEvents) return;
+  const stream = viewerEvents = new EventSource('/api/events');
+  referenceLabelsListen(stream);
+  if (receiveCommand) stream.addEventListener('works.op', receiveCommand);
+  const readTools = () => syncDocumentTools(stream).catch((error) => { $('notice').textContent = error.message; });
+  stream.addEventListener('open', () => {
+    readTools();
+    fetch('/api/topics/' + encodeURIComponent(topic)).then(async (response) => {
+      if (!response.ok) return;
+      const state = await response.json();
+      if (viewerEvents === stream) updateTopicState(state);
+    }).catch((error) => { $('notice').textContent = error.message; });
+  });
+  stream.addEventListener('console.pdl.changed', readTools);
+  stream.addEventListener('config.changed', (event) => {
+    const { scope, key } = JSON.parse(event.data);
+    if (scope === 'settings' && (!key || key === 'host.lang')) documentLanguage()
+      .then((words) => { if (stream === viewerEvents) fileEditor?.translate(words); })
+      .catch((error) => { $('notice').textContent = error.message; });
+  });
+  stream.addEventListener('topic.updated', (event) => {
+    const { topic: state } = JSON.parse(event.data);
+    if (state.id === topic) updateTopicState(state);
+  });
+  stream.addEventListener('resource.changed', (event) => {
+    const change = JSON.parse(event.data);
+    if (change.kind === 'updated' && change.resource === resource) fileEditor?.changed();
+    if (change.kind === 'moved') {
+      // Embedded viewers share the console's store, which already handles this event.
+      if (draftOwner === window) documentDraftStore(draftOwner).move(change);
+      const next = documentResourceAfterMove(resource, change);
+      if (!next || next === resource) return;
+      q.set('resource', next);
+      if (!q.has('locator') && !annotationId) q.set('locator', JSON.stringify(currentLocator()));
+      const url = location.pathname + '?' + q;
+      if (draftOwner !== window || !fileEditor?.followInMemory(next)) {
+        location.replace(url);
+        return;
+      }
+      // A new page would lose a draft that exceeds session storage.
+      resource = next;
+      history.replaceState(history.state, '', url);
+      documentTools?.dispose();
+      documentTools = undefined;
+      ++toolsRevision;
+      readResource(next).then((view) => {
+        if (resource !== next || stream !== viewerEvents) return;
+        $('title').textContent = view.title;
+        capabilities = view.capabilities;
+        fileEditor.updateAvailability(documentReadOnly, view);
+        readTools();
+      }).catch((error) => { $('notice').textContent = error.message; });
+    } else if (change.kind === 'deleted' && change.entry &&
+        (resource === change.resource || resource?.startsWith(change.resource + '/'))) location.reload();
+  });
+}
+if (sourceReady || (resource && annotationId)) {
+  if (sourceReady && !dispatchedOpen) say('open');
+  if (!standalone && canQuote && capabilities.annotatable) window.parent.postMessage({
+    channel: 'hostlet-frame/v1', type: 'document.source', topicId: topic, resource,
+  }, location.origin);
+  if (!standalone && canQuote) window.addEventListener('message', (event) => {
+    const command = event.data;
+    if (event.source !== window.parent || event.origin !== location.origin ||
+        command?.channel !== 'hostlet-frame/v1' || command.type !== 'document.goto' || command.resource !== resource) return;
+    restoreLocator(command.locator ?? {}).catch((error) => { $('notice').textContent = error.message; });
+  });
+  window.addEventListener('pagehide', () => {
+    documentTools?.dispose();
+    documentTools = undefined;
+    viewerEvents?.close();
+    viewerEvents = undefined;
+  });
+  window.addEventListener('pageshow', connectViewer);
+  connectViewer();
+}
+const initialLocator = linkedReference?.locator ?? linkedLocator;
+if (sourceReady) {
+  keepReadingPosition(stage, () => ({ resource, mode, root: anchorRoot }), !initialLocator && !annotationId);
+  if (initialLocator) {
+    await restoreLocator(initialLocator).catch((error) => {
+      $('reference-status').textContent = error.message;
+      $('reference-status').hidden = false;
+    });
+  }
+}
+</script>
+</body>
+</html>

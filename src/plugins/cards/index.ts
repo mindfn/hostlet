@@ -1,0 +1,562 @@
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+import {
+  address, errorText, HttpError, log, object, OWNER_ID, sendUserFile, visibleTo, messageGist,
+} from 'hostlet/sdk';
+import type {
+  Answered, Card, CardAnswer, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
+} from 'hostlet/sdk';
+
+/** How a card is answered: what its kind says before the first dot. */
+const base = (kind: string) => kind.split('.')[0]!;
+type CardPart = Extract<Part, { type: 'card' }>;
+const cardOf = (message: Message | undefined, ask?: string): CardPart | undefined =>
+  ask === undefined
+    ? (message?.parts[0]?.type === 'card' && message.parts[0].ask === undefined ? message.parts[0] : undefined)
+    : message?.parts.findLast((part): part is CardPart => part.type === 'card' && part.ask === ask);
+const pendingAsk = (part: Part): part is CardPart => part.type === 'card' && part.ask !== undefined && part.state === 'pending';
+const closedAsk = (part: Part): Part => pendingAsk(part)
+  ? { ...part, state: 'closed', rev: part.rev + 1, note: '这一轮结束了' }
+  : part;
+const done = (result: CardResult) => `${result.unconfirmed ? '执行结果待确认' : result.ok ? '已完成' : '失败'}${result.text ? `：${result.text}` : ''}`;
+const whenWords: Record<SignField['when'], string> = { approve: '赞成时', reject: '反对时', always: '每票' };
+const under = (text: string) => text.split('\n').map((line) => `   ${line}`).join('\n');
+
+/** What was answered, in words. */
+function answerText(card: Card): string {
+  const { picked = [], text, approved } = card.answer!;
+  const labels = picked.map((id) => `「${card.options?.find((o) => o.id === id)?.label ?? id}」`).join('');
+  if (base(card.kind) === 'approval') return `${approved ? '已同意' : '已拒绝'}${labels}${card.answer!.remember ? `（${card.remember}）` : ''}${text ? `。${text}` : ''}`;
+  return labels ? `选了${labels}${text ? `。补充：${text}` : ''}` : text ?? '';
+}
+
+/**
+ * A card in words: what a message's `content` is when the message is a card. Whatever reads text (a member handed
+ * the channel, a search, someone looking through the channel file) reads the card as it is now.
+ */
+export function cardText(card: Card, name: (memberId: string) => string): string {
+  const approval = base(card.kind) === 'approval';
+  const state = card.state === 'closed' ? '已撤回' : card.state === 'pending' ? (approval ? '等批准' : '等答复') : !approval ? '已答' : card.answer?.approved ? '已同意' : '已拒绝';
+  const choice = card.answer?.picked?.[0];
+  const items = (card.items ?? []).filter((item) => item.option === undefined || card.state === 'pending' || item.option === choice);
+  const lines = [`［${[approval ? '审批卡' : '选项卡', ...(approval ? [] : [card.multi ? '多选' : '单选']), state].join(' · ')}］${card.by ? `${name(card.by)} 提请：` : ''}${card.title}`];
+  if (card.body) lines.push(card.body);
+  for (const [i, option] of (card.options ?? []).entries()) lines.push(`${i + 1}. ${option.label}${option.image ? `（图：${option.image}）` : ''}${option.detail ? `\n${under(option.detail)}` : ''}`);
+  if (!approval && card.other !== false && card.state === 'pending') lines.push('（也可以自己写）');
+  for (const [i, item] of items.entries()) {
+    const option = card.state === 'pending' && card.options?.find((one) => one.id === item.option);
+    const heading = item.title ? `${i + 1}. ${option ? `「${option.label}」` : ''}${item.title}` : option ? `${i + 1}. 「${option.label}」` : '';
+    const line = (text: string) => (heading ? under(text) : text);
+    if (heading) lines.push(heading);
+    if (item.detail) lines.push(line(item.detail));
+    for (const field of item.inputs ?? []) {
+      const filled = card.answer?.filled?.[item.id]?.includes(field.path);
+      lines.push(line(`- ${field.label}：${filled ? '已填写' : card.state === 'pending' ? (field.required ? '待机主填写（必填）' : '机主可选填') : '未填写'}`));
+    }
+    for (const { label, value } of item.fields ?? []) lines.push(line(`- ${label}：${value}`));
+    if (item.code) lines.push(line([item.code.label, '```', item.code.text, '```'].join('\n')));
+  }
+  const signs = card.signs ?? [];
+  if (card.quorum && signs.length) {
+    lines.push(`成员签名 ${signs.filter((one) => one.approved).length}/${card.quorum.need}：`);
+    for (const one of signs) {
+      const values = Object.entries(one.values ?? {}).map(([key, value]) => `${key}=${value}`).join('，');
+      lines.push(under(`- ${name(one.by)} ${one.approved ? '赞成' : '反对'}：${one.text}${values ? `（${values}）` : ''}`));
+    }
+  }
+  if (card.state === 'pending' && card.quorum?.blocked) lines.push(`成员会签已停止：${card.quorum.blocked}。等机主裁决`);
+  else if (card.state === 'pending' && card.quorum?.openedAt !== undefined && card.quorum.who.length) {
+    const fields = card.quorum.fields ?? [];
+    lines.push(`可签名：${card.quorum.who.map(name).join('、')}。用 host_invoke 调 cards.answer（id、rev、approved、text${fields.length ? '，按下列字段填 values' : ''}），每人一票，必须写理由`);
+    for (const field of fields) {
+      lines.push(under(`- values.${field.key}：${field.label}${field.options ? `（${field.options.join(' / ')}）` : ''}，${whenWords[field.when]}${field.required ? '必填' : '可填'}`));
+    }
+  }
+  if (card.answer) lines.push(card.answer.via === 'quorum' ? `成员会签：${card.answer.approved ? '通过' : '未通过'}` : `${name(card.answer.by)}：${answerText(card)}`);
+  const outcome = card.outcome ?? (items.length === 1 ? items[0]?.result : undefined);
+  if (outcome) lines.push(`执行：${done(outcome)}`);
+  if (items.length > 1) {
+    for (const [i, item] of items.entries()) {
+      if (item.result) lines.push(`   ${i + 1}. ${item.title} → ${done(item.result)}`);
+      else if (outcome && choice !== undefined) lines.push(`   ${i + 1}. ${item.title} → 未执行`);
+    }
+  }
+  if (card.state === 'closed' && card.note) lines.push(`已撤回：${card.note}`);
+  return lines.join('\n');
+}
+
+/** What is asked, as it is kept: checked, and with every option and item under an id of its own. */
+function asked(input: NewCard): Omit<Card, 'rev' | 'state'> {
+  const { kind, title, body, by, data } = input;
+  if (typeof kind !== 'string' || !/^(choice|approval)(\.[\w-]+)*$/.test(kind)) throw new Error(`卡的类型要是 choice 或 approval，或它们下面的一种（approval.名字）：${String(kind)}`);
+  if (typeof title !== 'string' || !title.trim()) throw new Error('卡要有一句话说问的是什么（title）');
+  const numbered = <T extends { id?: string }>(list: T[] | undefined, what: string, says?: (one: T) => unknown): (T & { id: string })[] => {
+    if (!Array.isArray(list) || !list.length) throw new Error(`${what}不能是空的`);
+    const made = list.map((one, i) => ({ ...one, id: one.id ? String(one.id) : String(i + 1) }));
+    if (says && made.some((one) => typeof says(one) !== 'string' || !String(says(one)).trim())) throw new Error(`${what}里每一项都要有一句话`);
+    if (new Set(made.map((one) => one.id)).size !== made.length) throw new Error(`${what}里有两项的 id 一样`);
+    return made;
+  };
+  const choice = base(kind) === 'choice';
+  const options = choice || input.options ? numbered(input.options, '选项', (o) => o.label) : undefined;
+  if (input.expiresAt !== undefined && (typeof input.expiresAt !== 'number' || !Number.isFinite(input.expiresAt))) {
+    throw new Error('expiresAt 要是时间戳');
+  }
+  const common = {
+    kind, title: title.trim(), ...(body ? { body } : {}), ...(input.i18n ? { i18n: input.i18n } : {}),
+    ...(by ? { by } : {}), ...(data ? { data } : {}), ...(options ? { options } : {}),
+    ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
+  };
+  if (choice) {
+    if (input.quorum) throw new Error('选项卡不能让成员签名，只有不带方案的审批卡可以');
+    return { ...common, ...(input.multi ? { multi: true } : {}), ...(input.other === false ? { other: false } : {}) };
+  }
+  const items = numbered(input.items, '要批的事').map(({ title: itemTitle, fields, code, ...item }, _, list) => {
+    const trimmed = typeof itemTitle === 'string' ? itemTitle.trim() : '';
+    const validFields = Array.isArray(fields) ? fields.flatMap((field) => {
+      if (typeof field?.label !== 'string' || !field.label.trim() || typeof field.value !== 'string' || !field.value.trim()) return [];
+      return [{ label: field.label, value: field.value, ...(field.tone === 'warn' ? { tone: field.tone } : {}) }];
+    }) : [];
+    const validCode = typeof code?.label === 'string' && code.label.trim() && typeof code.text === 'string' && code.text.trim()
+      ? { label: code.label, text: code.text } : undefined;
+    if (list.length > 1 && !trimmed) throw new Error('要批的事里每一项都要有一句话');
+    if (!trimmed && !item.detail?.trim() && !validFields.length && !validCode && !item.inputs?.length) {
+      throw new Error('要批的事里每一项都要有内容');
+    }
+    return {
+      ...item,
+      ...(trimmed ? { title: trimmed } : {}),
+      ...(validFields.length ? { fields: validFields } : {}),
+      ...(validCode ? { code: validCode } : {}),
+    };
+  });
+  const quorum = input.quorum && quorumOf(input.quorum, !!options);
+  if (items.some((item) => item.inputs?.length) && (quorum || input.remember)) throw new Error('带机主补填项的卡须由机主逐次批准');
+  return {
+    ...common, items, ...(input.approve ? { approve: input.approve } : {}), ...(input.reject ? { reject: input.reject } : {}),
+    ...(input.remember?.trim() && !input.options ? { remember: input.remember.trim() } : {}),
+    ...(quorum ? { quorum } : {}),
+  };
+}
+
+/** Who besides the people asked may sign: checked as it is kept. */
+function quorumOf(quorum: Quorum, withOptions: boolean): Quorum {
+  const { need, who, openedAt, onReject = 'block', fields, blocked } = quorum;
+  if (withOptions) throw new Error('带方案的审批卡不能让成员签名');
+  if (!Number.isInteger(need) || need < 1) throw new Error('quorum.need 要是正整数');
+  if (!Array.isArray(who) || who.some((id) => typeof id !== 'string') || new Set(who).size !== who.length) throw new Error('quorum.who 是不重复的成员编号');
+  if (fields && new Set(fields.map((field) => field.key)).size !== fields.length) throw new Error('quorum.fields 里有两项的 key 一样');
+  return { need, who, ...(openedAt !== undefined ? { openedAt } : {}), onReject, ...(fields?.length ? { fields } : {}), ...(blocked ? { blocked } : {}) };
+}
+
+/** What a member gives with its vote, as the card declares it. */
+function fieldValues(fields: SignField[], approved: boolean, values: Record<string, string> = {}): Record<string, string> | undefined {
+  const stage = approved ? 'approve' : 'reject';
+  const unknown = Object.keys(values).find((key) => !fields.some((field) => field.key === key));
+  if (unknown !== undefined) throw new Error(`这张卡没有 values.${unknown} 这一项`);
+  const kept: Record<string, string> = {};
+  for (const field of fields) {
+    const value = values[field.key]?.trim();
+    if (field.when !== 'always' && field.when !== stage) {
+      if (value) throw new Error(`values.${field.key}（${field.label}）只在${whenWords[field.when]}填`);
+      continue;
+    }
+    if (!value) {
+      if (field.required) throw new Error(`要填 values.${field.key}（${field.label}）`);
+      continue;
+    }
+    if (field.options && !field.options.includes(value)) throw new Error(`values.${field.key}（${field.label}）只能是：${field.options.join('、')}`);
+    kept[field.key] = value;
+  }
+  return Object.keys(kept).length ? kept : undefined;
+}
+
+/** What a person gave as an answer, checked against the card it answers. */
+function given(card: Card, { picked, text, approved, remember }: { picked?: string[]; text?: string; approved?: boolean; remember?: boolean }): Omit<CardAnswer, 'by' | 'at'> {
+  const words = text?.trim();
+  const chosen = [...new Set(picked ?? [])];
+  if (base(card.kind) === 'approval') {
+    if (typeof approved !== 'boolean' || (picked && (!approved || !card.options))) throw new Error('审批卡的答复是批准或不批准（approved）');
+    if (approved && card.options && (chosen.length !== 1 || !card.options.some((option) => option.id === chosen[0]))) {
+      throw new Error('批准前请选择一个方案');
+    }
+    if (remember && (!approved || !card.remember)) throw new Error('这张卡没有「以后都允许」，或没有批准');
+    return { approved, ...(remember ? { remember } : {}), ...(chosen.length ? { picked: chosen } : {}), ...(words ? { text: words } : {}) };
+  }
+  if (approved !== undefined || remember !== undefined) throw new Error('选项卡的答复是选了哪几个（picked）和自己写的话（text）');
+  const unknown = chosen.find((id) => !card.options?.some((o) => o.id === id));
+  if (unknown !== undefined) throw new Error(`这张卡没有这个选项：${unknown}`);
+  if (!card.multi && chosen.length > 1) throw new Error('这张卡只能选一个');
+  if (words && card.other === false) throw new Error('这张卡只能在选项里选');
+  if (!chosen.length && !words) throw new Error('还没有选，也没有写');
+  return { picked: chosen, ...(words ? { text: words } : {}) };
+}
+
+const cardsPlugin: Plugin = {
+  name: 'cards',
+  title: '卡片',
+  about: '选项、审批和回合权限确认。每张卡在原消息上作答，收件箱引用同一条消息。',
+  group: '沟通',
+  needs: ['entry', 'members', 'topics', 'messages', 'a2a', 'instances', 'push'],
+  start(ctx) {
+    const entry = ctx.get('entry');
+    const members = ctx.get('members');
+    const topics = ctx.get('topics');
+    const messages = ctx.get('messages');
+    const a2a = ctx.get('a2a');
+    const instances = ctx.get('instances');
+    const push = ctx.get('push');
+    const name = (memberId: string) => members.get(memberId)?.name ?? memberId;
+    const isPerson = (id: string) => members.get(id)?.kind === 'person';
+    const askerOf = (from: Sender, by?: string) => from.kind === 'member' && members.get(from.id)?.adapter ? from.id : by;
+    const need = (id: string, ask?: string) => {
+      const message = messages.stored(id);
+      const card = cardOf(message, ask);
+      if (!message || !card) throw new HttpError(404, '没有这张卡');
+      return { message, card };
+    };
+    /** The original message is one revision further on. */
+    const put = (message: Message, card: Card, tell: string[] = []) => {
+      const now: CardPart = { ...card, type: 'card', rev: card.rev + 1 };
+      if (now.ask !== undefined) {
+        const reply = a2a.reviseReply(message.topicId, message.from.id, message.turnId!, (parts) =>
+          parts.map((part) => part.type === 'card' && part.ask === now.ask ? now : part),
+        );
+        if (!reply) throw new HttpError(409, '这一轮已经结束了');
+        return reply;
+      }
+      return messages.revise(message.id, {
+        content: cardText(now, name), parts: [now, ...message.parts.slice(1)],
+        tell: tell.filter((id) => members.canReceive(id)),
+      });
+    };
+    const recordAnswer = (message: Message, card: Card, answer: CardAnswer, tell?: string[]) => {
+      const now = put(message, { ...card, state: 'answered', answer }, tell);
+      const answered = { message: now, card: cardOf(now, card.ask)!, answer };
+      ctx.runtime.emit('card.answered', answered);
+      return answered;
+    };
+    const consumeAnswer = async (consume: Consumer, answered: Answered) => {
+      const { message: { id, from }, card } = answered;
+      let outcome: CardResult | void;
+      try {
+        outcome = await consume(answered);
+      } catch (error) {
+        const reason = card.answer?.filled ? '审批执行失败，请核对目标和补填参数' : errorText(error);
+        log('cards', `what ${from.id} does with the answer to ${id} failed`, card.answer?.filled ? reason : error);
+        outcome = { ok: false, text: reason };
+      }
+      const latest = messages.get(id);
+      const requester = card.by && members.get(card.by)?.enabled && latest && !latest.to.includes(card.by) ? card.by : undefined;
+      if (outcome || requester) cards.report(id, { ...(outcome ? { outcome } : {}), ...(requester ? { tell: [requester] } : {}) });
+    };
+
+    /** Invited members who have not voted no longer need to read a card that does not wait for them. */
+    const release = (message: Message) => {
+      const card = cardOf(message);
+      const voted = new Set(card?.signs?.map((one) => one.by));
+      for (const id of card?.quorum?.who ?? []) if (!voted.has(id)) a2a.markRead(message.topicId, id, message.id);
+    };
+    const changed = (card: Card) => {
+      const signs = (card.signs ?? []).map((one) => `${name(one.by)}${one.approved ? '赞成' : '反对'}「${one.text}」`).join('、');
+      return `这张卡刚变了（现在是 rev ${card.rev}${signs ? `；已签：${signs}` : ''}），再看一眼`;
+    };
+    /**
+     * Keep the answer that settles a card and hand it to whoever consumes it. Members' votes are offered to the sender
+     * first: it may refuse them, and then nothing is settled.
+     */
+    const settle = (message: Message, card: Card, answer: CardAnswer, ask?: string, inputs?: InputValues): Message | { refused: string } => {
+      let consumer: Consumer | undefined;
+      let prepare: InputConsumer | undefined;
+      let refused: string | undefined;
+      const items = answer.approved ? (card.items ?? []).filter((item) => item.option === answer.picked?.[0] && item.inputs?.length) : [];
+      const form = items.length > 0;
+      if (inputs && (!form || Object.keys(inputs).some((id) => !items.some((item) => item.id === id)))) {
+        throw new HttpError(400, '只可提交所批准步骤的补填字段');
+      }
+      if (form) {
+        if (answer.by !== OWNER_ID || answer.via === 'quorum') throw new HttpError(403, '补填须由机主本人提交');
+        const filled: Record<string, string[]> = {};
+        for (const item of items) {
+          const values = inputs?.[item.id] ?? {};
+          if (Object.keys(values).some((path) => !item.inputs!.some((field) => field.path === path))) throw new HttpError(400, '提交含有卡上未声明的字段');
+          const provided = item.inputs!.filter((field) => values[field.path]?.trim());
+          const missing = item.inputs!.find((field) => field.required && !provided.includes(field));
+          if (missing) throw new HttpError(400, `请填写「${missing.label}」`);
+          filled[item.id] = provided.map((field) => field.path);
+        }
+        answer.filled = filled;
+      }
+      const deliversAnswer = message.from.kind === 'member' && members.acceptsDelivery(message.from.id);
+      if (!deliversAnswer || form) {
+        ctx.runtime.emit('card.answering', {
+          message, answer, accept: (consume) => { consumer ??= consume; },
+          ...(form && { acceptInputs(owner, bind) {
+            if (members.ownsSender(owner, message.from.id)) prepare = bind;
+          } }),
+          ...(answer.via === 'quorum' ? { refuse: (reason: string) => { refused ??= reason; } } : {}),
+        });
+        if (refused !== undefined) return { refused };
+        if (form) {
+          if (!prepare) throw new HttpError(409, '负责这张卡的插件现在不能接收补填');
+          try {
+            consumer = prepare(inputs ?? {});
+          } catch (error) {
+            if (!Object.values(answer.filled!).some((paths) => paths.length)) throw error;
+            throw new HttpError(error instanceof HttpError ? error.status : 400, '目标或补填参数未通过校验，请核对所选步骤');
+          }
+        }
+        if (!consumer) throw new HttpError(409, '发这张卡的插件现在没在运行，答了也没有人接');
+      }
+      const answered = recordAnswer(message, card, answer, ask === undefined && deliversAnswer ? [message.from.id] : []);
+      if (ask === undefined) {
+        a2a.markRead(message.topicId, answer.by, message.id);
+        release(answered.message);
+      }
+      if (consumer) {
+        const consume = consumer;
+        void Promise.resolve().then(() => consumeAnswer(consume, answered))
+          .catch((error) => log('cards', `the outcome of ${message.id} could not be written`, error));
+      }
+      return answered.message;
+    };
+    const signed = (message: Message, signature: Signature) => {
+      a2a.markRead(message.topicId, signature.by, message.id);
+      ctx.runtime.emit('card.signed', { message, card: cardOf(message)!, signature });
+      return message;
+    };
+    /** Members' votes stop counting: the card waits for the people it asks. */
+    const block = (message: Message, card: Card, reason: string, signature?: Signature) => {
+      const now = put(message, { ...card, quorum: { ...card.quorum!, blocked: reason } });
+      release(now);
+      return signature ? signed(now, signature) : now;
+    };
+    const sign = (message: Message, card: Card, by: string, said: { picked?: string[]; text?: string; approved?: boolean; remember?: boolean }, values?: Record<string, string>, turnId?: string) => {
+      const quorum = card.quorum!;
+      if (quorum.blocked) throw new HttpError(409, `成员会签已停止：${quorum.blocked}`);
+      if (card.signs?.some((one) => one.by === by)) throw new HttpError(409, '你已经签过这张卡了');
+      const { approved, picked, remember } = said;
+      if (typeof approved !== 'boolean' || picked || remember) throw new Error('签名的答复是批准或不批准（approved）');
+      const text = said.text?.trim();
+      if (!text) throw new Error('签名要写理由（text）');
+      const kept = fieldValues(quorum.fields ?? [], approved, values);
+      const signature: Signature = { by, at: Date.now(), ...(turnId ? { turnId } : {}), approved, text, ...(kept ? { values: kept } : {}) };
+      const signs = [...(card.signs ?? []), signature];
+      const settles = approved ? signs.filter((one) => one.approved).length >= quorum.need : quorum.onReject === 'reject';
+      if (settles) {
+        const result = settle(message, { ...card, signs }, { by, at: signature.at, approved, via: 'quorum', signs });
+        if (!('refused' in result)) return signed(result, signature);
+        return block(message, { ...card, signs }, result.refused, signature);
+      }
+      if (!approved) return block(message, { ...card, signs }, `${name(by)} 反对：${text}`, signature);
+      return signed(put(message, { ...card, signs }), signature);
+    };
+
+    const floorExcerpt = (message?: Message) => {
+      const clean = message ? messageGist(message).replace(/\s+/g, ' ') : '';
+      const chars = [...clean];
+      return chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : clean || '原楼';
+    };
+    const cards: Cards = {
+      send({ topicId, from, card, to = [OWNER_ID], replyTo, inbox }) {
+        if (!to.length || !to.every(isPerson)) throw new Error('卡是发给人的');
+        const asker = askerOf(from, card.by);
+        const sourceThread = replyTo === undefined && asker ? a2a.live(topicId).find((turn) => turn.memberId === asker)?.thread : undefined;
+        const made: Card = { ...asked(card), rev: 0, state: 'pending' };
+        // Who may answer as a person is fixed here: members told about the card later never become one.
+        if (made.quorum) made.to = to;
+        else if (inbox === false) throw new Error('不进收件箱的卡要有能签名的成员（quorum）');
+        const invited = made.quorum?.openedAt !== undefined ? made.quorum.who : [];
+        if (invited.some(isPerson)) throw new Error('quorum.who 是成员，不是人');
+        const parts: Part[] = [{ type: 'card', ...made }];
+        if (sourceThread) {
+          parts.push({ type: 'reference', dir: 'in', address: address.message(topicId, sourceThread), title: floorExcerpt(messages.stored(sourceThread)) });
+        }
+        return a2a.send({ topicId, from, content: cardText(made, name), targets: [...(inbox === false ? [] : to), ...invited], parts, replyTo, threadable: true }).message;
+      },
+      update(id, patch) {
+        const { message, card } = need(id);
+        if (card.state !== 'pending') throw new Error('这张卡已经不在等答复了，改不了');
+        if (card.expiresAt !== undefined && card.expiresAt <= Date.now()) {
+          cards.close(id, '这张卡已过期');
+          throw new HttpError(409, '这张卡已过期');
+        }
+        if (card.quorum?.openedAt !== undefined) throw new Error('这张卡已经开放给成员签名，改不了');
+        const { rev, state, to, answer: _answer, outcome: _outcome, note: _note, signs: _signs, ...was } = card;
+        const next: Card = { ...asked({ ...was, ...patch, kind: card.kind }), rev, state, ...(to ? { to } : {}) };
+        if (next.quorum && !next.to) next.to = message.to.filter(isPerson);
+        const invited = next.quorum?.openedAt !== undefined ? next.quorum.who : [];
+        if (invited.some(isPerson)) throw new Error('quorum.who 是成员，不是人');
+        return put(message, next, invited);
+      },
+      report(id, { results = {}, outcome, tell }) {
+        const { message, card } = need(id);
+        if (card.state !== 'answered') throw new Error('这张卡还没有答，没有结果可写');
+        const unknown = Object.keys(results).find((key) => !card.items?.some((item) => item.id === key));
+        if (unknown !== undefined) throw new Error(`这张卡里没有这一项：${unknown}`);
+        const items = card.items?.map((item) => (results[item.id] ? { ...item, result: results[item.id]! } : item));
+        return put(message, { ...card, ...(items ? { items } : {}), ...(outcome ? { outcome } : {}) }, tell);
+      },
+      close(id, note) {
+        const { message, card } = need(id);
+        if (card.state !== 'pending') throw new HttpError(409, '这张卡已经不在等答复了');
+        for (const recipient of message.to) a2a.markRead(message.topicId, recipient, message.id);
+        const now = put(message, { ...card, state: 'closed', ...(note ? { note } : {}) });
+        ctx.runtime.emit('card.closed', { message: now, card: cardOf(now)!, ...(note ? { note } : {}) });
+        return now;
+      },
+      answer(id, by, { rev, ask, values, turnId, inputs, ...said }) {
+        const { message, card } = need(id, ask);
+        const person = isPerson(by) && (card.to ?? message.to).includes(by);
+        const signer = !isPerson(by) && card.quorum?.openedAt !== undefined && card.quorum.who.includes(by);
+        if ((!person && !signer) || !visibleTo(message.visibility, by)) throw new HttpError(403, '这张卡问的不是你');
+        if (card.state !== 'pending') throw new HttpError(409, card.state === 'answered' ? '这张卡已经答过了' : '这张卡已经关了');
+        if (card.expiresAt !== undefined && card.expiresAt <= Date.now()) {
+          cards.close(id, '这张卡已过期');
+          throw new HttpError(409, '这张卡已过期');
+        }
+        if (rev !== card.rev) throw new HttpError(409, changed(card));
+        if (signer) {
+          if (inputs) throw new HttpError(403, '补填须由机主本人提交');
+          return sign(message, card, by, said, values, turnId);
+        }
+        if (values !== undefined) throw new Error('values 是成员签名时填的');
+        const answer: CardAnswer = { by, at: Date.now(), ...given(card, said), ...(card.quorum ? { via: 'owner' as const } : {}) };
+        const result = settle(message, card, answer, ask, inputs);
+        if ('refused' in result) throw new Error('人的答复不能被拒收');
+        return result;
+      },
+      awaitingOutcome: ({ from } = {}) => messages.withPart({ type: 'card', state: 'answered' }).filter((message) => {
+        const card = cardOf(message);
+        return !!card?.answer?.approved && !card.outcome && (!from || (message.from.kind === from.kind && message.from.id === from.id));
+      }),
+      get: (id) => {
+        const message = messages.get(id);
+        return cardOf(message) ? message : undefined;
+      },
+      pending: ({ topicId, from } = {}) => messages.withPart({ type: 'card', state: 'pending', topicId }).flatMap((message) => {
+        if (from && (message.from.kind !== from.kind || message.from.id !== from.id)) return [];
+        if (message.status === 'processing') return message.parts.filter(pendingAsk).map((part) => ({ ...message, to: part.to!, parts: [part] }));
+        return cardOf(message)?.state === 'pending' ? [message] : [];
+      }),
+    };
+    ctx.provide('cards', cards);
+
+    // A person who replies in words to a member's choice card that still waits has answered it with words of their
+    // own. The reply is theirs and already goes to the member that asked, so the card only takes the answer down.
+    ctx.on('message.appended', ({ message }) => {
+      const asking = message.replyTo ? messages.get(message.replyTo) : undefined;
+      const card = cardOf(asking);
+      if (!asking || !card || card.state !== 'pending' || base(card.kind) !== 'choice' || card.other === false || !message.content.trim()) return;
+      if (asking.from.kind !== 'member' || !message.to.includes(asking.from.id) || message.from.kind !== 'member' || !isPerson(message.from.id) || !asking.to.includes(message.from.id)) return;
+      recordAnswer(asking, card, { by: message.from.id, at: message.createdAt, picked: [], text: message.content.trim() });
+    });
+
+    const withdrawPermissionPrompt = instances.registerPermissionPrompt((topicId, memberId, event) => {
+      const replyId = a2a.live(topicId).find((turn) => turn.turnId === event.turn)?.messageId;
+      const previous = replyId ? cardOf(messages.stored(replyId), event.askId) : undefined;
+      const card: CardPart = {
+        type: 'card', kind: 'choice.ask', ask: event.askId, title: event.title, to: [OWNER_ID],
+        options: event.options.map(({ id, label }) => ({ id, label })), other: false, rev: previous ? previous.rev + 1 : 0, state: 'pending',
+        data: { kinds: Object.fromEntries(event.options.map(({ id, kind }) => [id, kind])) },
+        ...(event.details ? { items: [{ id: event.askId, ...event.details }] } : {}),
+      };
+      return !!a2a.reviseReply(topicId, memberId, event.turn, (parts) => [...parts, card]);
+    });
+    ctx.on('turn.closing', ({ turn }) => {
+      if (turn.parts.some(pendingAsk)) {
+        a2a.reviseReply(turn.topicId, turn.memberId, turn.turnId, (parts) => parts.map(closedAsk));
+      }
+    });
+    ctx.effect(async () => {
+      withdrawPermissionPrompt();
+      const waiting = cards.pending().filter((message) => message.status === 'processing');
+      const turns = new Map(waiting.map((message) => [message.turnId, message]));
+      await Promise.all([...turns.values()].map((message) => a2a.stop(message.topicId, message.from.id, { force: true })));
+    });
+    // A previous process may have stopped between saving a question and settling its reply.
+    for (const message of messages.withPart({ type: 'card', state: 'pending' })) {
+      if (message.seq !== null && message.parts.some(pendingAsk)) {
+        messages.revise(message.id, { content: message.content, parts: message.parts.map(closedAsk) });
+      }
+    }
+
+    const pendingForOwner = (topicId?: string) => cards.pending(topicId ? { topicId } : {})
+      .filter((m) => m.to.includes(OWNER_ID) && visibleTo(m.visibility, OWNER_ID));
+    ctx.on('push.connected', ({ id }) => push.send('cards.changed', pendingForOwner(), id));
+    ctx.effect(() => push.send('cards.changed', []));
+    if (ctx.runtime.ready) push.send('cards.changed', pendingForOwner());
+    ctx.effect(topics.status.source('cards', (ids) => {
+      const hits = pendingForOwner(ids?.size === 1 ? ids.values().next().value : undefined);
+      const grouped = new Map<string, number>();
+      for (const { topicId } of hits) if (!ids || ids.has(topicId)) grouped.set(topicId, (grouped.get(topicId) ?? 0) + 1);
+      return grouped;
+    }));
+    const refreshCards = ({ message }: { message: Message }) => {
+      if (message.parts.some((part) => part.type === 'card')) topics.status.refresh('cards', message.topicId);
+    };
+    ctx.on('message.appended', refreshCards);
+    ctx.on('message.changed', refreshCards);
+    ctx.on('message.deleted', ({ topicId }) => topics.status.refresh('cards', topicId));
+    ctx.on('turn.ended', ({ turn }) => topics.status.refresh('cards', turn.topicId));
+    ctx.effect(entry.group('cards', '等人答复的选项卡、审批卡和回合里的权限确认'));
+    ctx.effect(entry.op({
+      name: 'cards.pending',
+      about: '还在等你答复的卡，各主题的一起；带 topicId 只要那个主题的。每张是一条消息，卡在它的 parts 里。',
+      input: object({ topicId: { type: 'string' } }),
+      http: ['GET', '/api/cards'],
+      run: ({ topicId }) => pendingForOwner(topicId),
+    }));
+    ctx.effect(entry.op({
+      name: 'cards.withdraw',
+      about: '撤回自己仍在等答复的选项卡或审批卡。卡留在原位置，收件箱移除待答项。',
+      input: object({
+        id: { type: 'string', description: '卡片消息编号（msg_…）' },
+        note: { type: 'string', description: '可选的一句撤回说明' },
+      }, ['id']),
+      http: ['POST', '/api/cards/:id/withdraw'], agent: true,
+      run({ id, note }, { member }) {
+        const { card, message } = need(id);
+        if (!member || member.id !== askerOf(message.from, card.by)) {
+          throw new HttpError(403, '只有发起这张卡的成员才能撤回');
+        }
+        return cards.close(id, note);
+      },
+      text: (message: Message) => `已撤回（消息 ${message.id}）。`,
+    }));
+    // The picture of an option: a file in the card's topic folder, sent as it is. Not an operation: it answers with a file.
+    ctx.effect(entry.route('GET', '/api/cards/:id/image/:option', ({ params, res }) => {
+      const { message, card } = need(params.id!);
+      if (!visibleTo(message.visibility, OWNER_ID)) throw new HttpError(404, '没有这张卡');
+      const image = card.options?.find((o) => o.id === params.option)?.image;
+      const dir = topics.get(message.topicId)?.dir;
+      const file = image && dir ? resolve(dir, image) : undefined;
+      if (!file || !dir || !existsSync(file) || !statSync(file).isFile() || !realpathSync(file).startsWith(realpathSync(dir) + sep)) throw new HttpError(404, '没有这张图');
+      return sendUserFile(res, file);
+    }));
+    ctx.effect(entry.op({
+      name: 'cards.answer',
+      about: '答一张卡；被邀请签名的成员用它签名，每人一票并写理由。rev 是卡上的版本。选项卡用 picked 传选项 id，text 传自己写的话。审批卡用 approved 传是否批准，批准有多个方案的卡须用 picked 传一个方案 id；卡上有 remember 时，机主批准可带 remember: true，表示以后都允许。权限确认还要带上卡上的 ask，id 是进行中的回复编号。答过的不能再答。',
+      input: object({
+        id: { type: 'string' }, rev: { type: 'integer' }, picked: { type: 'array', items: { type: 'string' } }, text: { type: 'string' },
+        approved: { type: 'boolean' }, remember: { type: 'boolean' }, ask: { type: 'string' },
+        values: { type: 'object', additionalProperties: { type: 'string' }, description: '成员签名时按卡上列出的字段填写' },
+        inputs: { type: 'object', secret: true, additionalProperties: { type: 'object', additionalProperties: { type: 'string' } }, description: '机主补填，按卡上步骤 id 与字段路径提交' },
+      }, ['id', 'rev']),
+      http: ['POST', '/api/cards/:id/answer'], agent: true,
+      async run({ id, ...answer }, { member, topicId }) {
+        if (member) {
+          const turnId = topicId ? a2a.live(topicId).find((turn) => turn.memberId === member.id)?.turnId : undefined;
+          return cards.answer(id, member.id, { ...answer, ...(turnId ? { turnId } : {}) });
+        }
+        const message = answer.ask === undefined ? cards.get(id) : undefined;
+        const card = cardOf(message);
+        if (message && (card?.to ?? message.to).includes(OWNER_ID) && card?.state === 'pending') await ctx.runtime.serial('cards.refresh', message);
+        return cards.answer(id, OWNER_ID, answer);
+      },
+      text: (message: Message) => `已记下（消息 ${message.id}，rev ${cardOf(message)?.rev}）。`,
+    }));
+  },
+};
+
+export default cardsPlugin;

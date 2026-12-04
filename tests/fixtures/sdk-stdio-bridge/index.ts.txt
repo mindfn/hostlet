@@ -1,0 +1,195 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import { OWNER_ID, check, createClient, errorText, newId, startChild } from 'hostlet/sdk';
+import type { Child, ConsoleFragment, Plugin, Schema } from 'hostlet/sdk';
+
+type Tool = { type: 'tool'; name: string; description: string; inputSchema: Schema; action: { method: string } };
+type Skill = { type: 'skill'; path: string };
+type Manifest = {
+  name: string;
+  pluginId: string;
+  contractVersion: string;
+  runtime: { transport: string; entrypoint: string };
+  contributions: (Tool | Skill)[];
+};
+type Rpc = { jsonrpc: '2.0'; id: string };
+type Request = Rpc & { method: string; params: { meta: { deadlineUnixMs: number }; input: unknown } };
+type Reply = Rpc & ({ result: unknown } | { error: { message: string } });
+type TextDraft = {
+  address: { kind: string; handle: string };
+  draftAudience?: { kind: string };
+  payload: { elements: { kind: string; payload: { text: string } }[] };
+};
+
+// The child and broker use v0.1.0 handshake and message frames over stdio.
+const wireVersion = '0.1.0';
+const deadlineMs = 5_000;
+
+export default {
+  name: 'external-stdio-bridge',
+  title: 'stdio 桥接样本',
+  needs: ['entry', 'tools'],
+  async start(ctx) {
+    const directory = new URL('./child/', import.meta.url);
+    const manifestText = readFileSync(new URL('manifest.json', directory), 'utf8');
+    const manifest = JSON.parse(manifestText) as Manifest;
+    if (manifest.runtime.transport !== 'stdio') throw new Error('Expected a stdio plugin');
+    const entry = new URL(manifest.runtime.entrypoint, directory);
+    const digest = createHash('sha512').update(manifestText).update(readFileSync(entry)).digest('base64');
+    const fragment = JSON.parse(readFileSync(new URL('console/pdl.json', directory), 'utf8')) as ConsoleFragment;
+
+    const client = createClient(ctx.get('entry'));
+    const topics = new Set<string>();
+    const ready = Promise.withResolvers<void>();
+    const pending = new Map<string, PromiseWithResolvers<unknown>>();
+    let bindingNonce: string | undefined;
+    let active = false;
+    let exitError: Error | undefined;
+
+    const child: Child = startChild(process.execPath, [fileURLToPath(entry)], {
+      cwd: fileURLToPath(directory),
+      onLine(line) {
+        try {
+          const frame = JSON.parse(line) as Request | Reply;
+          if (frame.jsonrpc !== '2.0' || typeof frame.id !== 'string') throw new Error('Invalid JSON-RPC frame');
+          if ('method' in frame) {
+            void respond(frame);
+          } else {
+            const call = pending.get(frame.id);
+            if ('error' in frame) call?.reject(new Error(frame.error.message));
+            else call?.resolve(frame.result);
+          }
+        } catch (error) {
+          ready.reject(error);
+          ctx.runtime.onError('Bridge stdio', error);
+        }
+      },
+    });
+    ctx.effect(async () => {
+      child.proc.stdin!.end();
+      await Promise.race([child.exited, delay(1_000, undefined, { ref: false })]);
+      await child.stop();
+    });
+    void child.exited.then(({ code, signal, stderr }) => {
+      exitError = new Error(`Bridge child exited (${code ?? signal ?? 'spawn error'}) ${stderr.trim()}`.trim());
+      ready.reject(exitError);
+      for (const call of pending.values()) call.reject(exitError);
+    });
+
+    function write(frame: object) {
+      child.write(JSON.stringify({ jsonrpc: '2.0', ...frame }));
+    }
+
+    function request(method: string, input: unknown): Promise<unknown> {
+      if (exitError) return Promise.reject(exitError);
+      const id = newId('rpc');
+      const reply = Promise.withResolvers<unknown>();
+      const timer = setTimeout(() => reply.reject(new Error(`Bridge request timed out: ${method}`)), deadlineMs).unref();
+      pending.set(id, reply);
+      write({ id, method, params: { meta: { deadlineUnixMs: Date.now() + deadlineMs }, input } });
+      return reply.promise.finally(() => {
+        clearTimeout(timer);
+        pending.delete(id);
+      });
+    }
+
+    async function dispatch(method: string, input: unknown) {
+      if (method === 'broker.hello') {
+        const claim = {
+          pluginId: manifest.pluginId, contractVersion: manifest.contractVersion,
+          packageDigest: 'sha512-' + digest, wireVersion,
+        };
+        if (bindingNonce || !isDeepStrictEqual(input, claim)) throw new Error('Child hello does not match the package');
+        bindingNonce = newId('binding');
+        return { ...claim, bindingNonce, pluginInstanceId: newId('plugin'), brokerSessionId: newId('broker') };
+      }
+      if (method === 'broker.ready') {
+        if (!bindingNonce || active || !isDeepStrictEqual(input, { bindingNonce })) throw new Error('Invalid child binding');
+        active = true;
+        return null;
+      }
+      if (!active) throw new Error('Bridge handshake is unfinished');
+      if (method === 'topics.list') {
+        return (await client.topics.list()).filter(({ id }) => topics.has(id)).map(({ id, title }) => ({ id, title }));
+      }
+      if (method === 'messaging.send') {
+        const { address, draftAudience, payload } = input as TextDraft;
+        if (address.kind !== 'thread_handle' || !topics.has(address.handle)) throw new Error('Unknown thread handle');
+        if (draftAudience && draftAudience.kind !== 'public') throw new Error('Expected a public draft');
+        if (payload.elements.some(({ kind, payload }) => kind !== 'text' || typeof payload.text !== 'string')) {
+          throw new Error('Expected text elements');
+        }
+        const content = payload.elements.map((element) => element.payload.text).join('\n');
+        const { message } = await client.channel.send({ id: address.handle, content });
+        return {
+          messageId: message.id, threadId: message.topicId, revision: 1,
+          messageHandle: { kind: 'message', token: message.id }, publishSequence: message.seq ?? undefined,
+        };
+      }
+      throw new Error(`Unknown bridge method: ${method}`);
+    }
+
+    async function respond({ id, method, params }: Request) {
+      try {
+        write({ id, result: await dispatch(method, params.input) });
+        if (method === 'broker.ready') ready.resolve();
+      } catch (error) {
+        write({ id, error: { code: -32603, message: errorText(error) } });
+        if (!active) ready.reject(error);
+      }
+    }
+
+    await Promise.race([
+      ready.promise,
+      delay(deadlineMs, undefined, { ref: false }).then(() => { throw new Error('Bridge handshake timed out'); }),
+    ]);
+
+    let unregister: (() => void) | undefined;
+    const show = () => { unregister = ctx.get('console').register(ctx.name, fragment); };
+    ctx.on('console.ready', show);
+    ctx.effect(() => unregister?.());
+    if (ctx.runtime.has('console')) show();
+    for (const contribution of manifest.contributions) {
+      if (contribution.type === 'skill') {
+        const skills = dirname(fileURLToPath(new URL(contribution.path, directory)));
+        ctx.hook('skills.dirs', () => skills);
+      } else {
+        const { name, description, inputSchema, action } = contribution;
+        ctx.effect(ctx.get('tools').register(ctx.name, {
+          name, description, input: inputSchema, plugin: ctx.name,
+          run(args, { topicId }) {
+            const problem = check(inputSchema, args);
+            if (problem) throw new Error(problem);
+            topics.add(topicId);
+            return request(action.method, { name, arguments: args, topicId });
+          },
+        }));
+      }
+    }
+
+    ctx.on('message.appended', ({ message }) => {
+      if (!topics.has(message.topicId) || !message.content) return;
+      const deliveryId = newId('delivery');
+      const actor = message.from.kind === 'member'
+        ? { kind: message.from.id === OWNER_ID ? 'user' : 'cat', id: message.from.id }
+        : message.from;
+      void request('host.messaging.deliver', {
+        kind: 'message', reason: 'subscription', deliveryId, threadId: message.topicId,
+        envelope: {
+          messageId: message.id, revision: 1, threadId: message.topicId, actor, audience: { kind: 'public' },
+          occurredAt: new Date(message.createdAt).toISOString(),
+          payload: {
+            provenance: { origin: { kind: 'host' }, epistemicStatus: 'observation' },
+            elements: [{ elementId: message.id, kind: 'text', payload: { text: message.content } }],
+          },
+        },
+      }).then((receipt) => {
+        if (!isDeepStrictEqual(receipt, { deliveryId })) throw new Error('Child did not acknowledge the delivery');
+      }).catch((error) => ctx.runtime.onError('Bridge message delivery', error));
+    });
+  },
+} satisfies Plugin;

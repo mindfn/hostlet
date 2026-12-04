@@ -1,0 +1,9 @@
+pluginId: recovery
+foundation: true
+console: console/
+name: 异常恢复
+description:
+  default: 提醒未分类的回复失败，并在网络失败时探测汇总、恢复后原位重试。
+  translations:
+    zh: 提醒未分类的回复失败，并在网络失败时探测汇总、恢复后原位重试。
+    en: Alert on unclassified reply failures, and probe connectivity to retry network failures in place when it returns.

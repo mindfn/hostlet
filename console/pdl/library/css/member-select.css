@@ -1,0 +1,34 @@
+.identity-choice { display: inline-flex; gap: .35em; align-items: center; min-width: 0; }
+.identity-choice-avatar {
+  width: 1.4em;
+  height: 1.4em;
+  flex: none;
+  object-fit: cover;
+  border-radius: 50%;
+  background: var(--bg-code, #eee);
+  display: grid;
+  place-items: center;
+  color: var(--fg-muted, #666);
+}
+.identity-choice-handle { color: var(--fg-muted, #666); }
+.identity-select {
+  max-width: 100%;
+  border: 1px solid var(--line, #ddd);
+  border-radius: 6px;
+  padding: 4px 6px;
+  background: var(--bg-raised, #fff);
+  color: inherit;
+  font: inherit;
+}
+@supports (appearance: base-select) {
+  .identity-select, .identity-select::picker(select) { appearance: base-select; }
+  .identity-select::picker(select) {
+    background: var(--bg-raised, #fff);
+    color: var(--fg, #222);
+    border: 1px solid var(--line, #ddd);
+    border-radius: 8px;
+    padding: 4px;
+  }
+  .identity-select option { gap: .5em; padding: 5px 8px; border-radius: 4px; }
+  .identity-select option:is(:hover, :focus-visible) { background: var(--bg-selected, #aaa3); }
+}

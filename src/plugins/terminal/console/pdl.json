@@ -1,0 +1,115 @@
+{
+ "topicViews": [
+  {
+   "id": "terminal",
+   "view": "ws.terminal",
+   "title": "t:wsTerminal.s01",
+   "icon": "terminal",
+   "group": "code",
+   "about": "t:wsTerminal.s02",
+   "places": [
+    "main",
+    "panel"
+   ],
+   "localPage": true,
+   "activeTopic": true
+  }
+ ],
+ "views": {
+  "ws.terminal": {
+   "vm": "plugin:terminal/hlTerminal",
+   "blocks": [
+    {
+     "type": "toolbar",
+     "items": [
+      {
+       "type": "status",
+       "text": "$.message",
+       "tone": "$.tone"
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "button",
+       "variant": "terminalOpen",
+       "iconOnly": true,
+       "icon": "power",
+       "label": "t:wsTerminal.open",
+       "tip": "t:wsTerminal.open",
+       "act": "plugin:terminal/hlTerminalOpen",
+       "when": "$.canOpen"
+      },
+      {
+       "type": "button",
+       "variant": "terminalOpen",
+       "iconOnly": true,
+       "icon": "power",
+       "label": "t:wsTerminal.attach",
+       "tip": "t:wsTerminal.attach",
+       "act": "plugin:terminal/hlTerminalAttach",
+       "when": "$.canAttach"
+      },
+      {
+       "type": "button",
+       "variant": "terminalClose",
+       "iconOnly": true,
+       "icon": "power",
+       "label": "t:wsTerminal.close",
+       "tip": "t:wsTerminal.close",
+       "act": "plugin:terminal/hlTerminalClose",
+       "when": "$.canClose"
+      }
+     ]
+    },
+    {
+     "type": "component",
+     "use": "terminal",
+     "props": "$.screen",
+     "when": "$.screen"
+    }
+   ]
+  }
+ },
+ "ns": "wsTerminal",
+ "i18n": {
+  "zh": {
+   "mine": "我的终端",
+   "checking": "正在连接终端…",
+   "opening": "正在启动终端…",
+   "connected": "已连接",
+   "empty": "已断开",
+   "closing": "正在结束终端…",
+   "ended": "已断开",
+   "exitCode": "已断开（退出码 {0}）",
+   "signal": "已断开（信号 {0}）",
+   "disconnected": "已断开",
+   "unavailable": "终端仅在本机控制台的活跃主题中启用",
+   "open": "打开终端",
+   "close": "结束终端",
+   "attach": "重新连接",
+   "assetsError": "终端样式加载失败",
+   "s01": "终端",
+   "s02": "在主题目录中打开本机终端"
+  },
+  "en": {
+   "mine": "My terminal",
+   "checking": "Connecting to terminal…",
+   "opening": "Starting terminal…",
+   "connected": "Connected",
+   "empty": "Disconnected",
+   "closing": "Closing terminal…",
+   "ended": "Disconnected",
+   "exitCode": "Disconnected (exit code {0})",
+   "signal": "Disconnected (signal {0})",
+   "disconnected": "Disconnected",
+   "unavailable": "Terminal is only enabled for active topics on localhost",
+   "open": "Open terminal",
+   "close": "Close terminal",
+   "attach": "Reconnect",
+   "assetsError": "Failed to load terminal assets",
+   "s01": "Terminal",
+   "s02": "Open a local terminal in the topic directory"
+  }
+ }
+}

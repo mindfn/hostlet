@@ -1,0 +1,90 @@
+import { closeSync, openSync, readSync } from 'node:fs';
+import { extname } from 'node:path';
+import { fileMime } from 'hostlet/sdk';
+import type {
+  Locator, OpenTarget, ResolvedResource, ResourceRef, ResourceView, ViewerRegistration,
+} from 'hostlet/sdk';
+import { textEditor, wordEditor } from './editors.ts';
+
+export const TEXT_LIMIT = 400_000;
+export function readText(file: string): Buffer {
+  const fd = openSync(file, 'r');
+  const buffer = Buffer.allocUnsafe(TEXT_LIMIT);
+  try { return buffer.subarray(0, readSync(fd, buffer)); }
+  finally { closeSync(fd); }
+}
+
+const viewerUrl = (topicId: string, resource: ResourceRef, locator?: Locator) =>
+  '/works/view.html?' + new URLSearchParams({ topic: topicId, resource, ...(locator ? { locator: JSON.stringify(locator) } : {}) });
+
+function builtin(renderer: string, inline?: OpenTarget['inline']): ViewerRegistration['open'] {
+  return ({ resource }, { topicId, locator }) => ({
+    url: viewerUrl(topicId, resource), frame: true, renderer, inline,
+    ...(locator ? { initialUrl: viewerUrl(topicId, resource, locator) } : {}),
+  });
+}
+
+const opening = { actions: ['open'] };
+const selecting = { annotatable: true, actions: ['open', 'goto', 'select'] };
+const media = { actions: ['open', 'goto', 'play', 'pause'] };
+const text = builtin('text', 'text');
+const formats: ViewerRegistration[] = [
+  { id: 'image', match: { mime: ['image/*'] }, capabilities: opening, open: builtin('image', 'image') },
+  { id: 'markdown', match: { exts: ['md', 'markdown'] }, capabilities: selecting, editor: textEditor, open: builtin('markdown', 'text') },
+  { id: 'html', match: { exts: ['html', 'htm'] }, capabilities: selecting, open: (r, ctx) =>
+    r.url && (!ctx.locator || ctx.locator.view === 'preview') ? { url: r.url, inline: 'web' } : text(r, ctx) },
+  { id: 'text', match: { exts: ['txt', 'json'] }, capabilities: selecting, editor: textEditor, open: text },
+  { id: 'pdf', match: { exts: ['pdf'] }, capabilities: selecting, open: builtin('pdf') },
+  { id: 'audio', match: { exts: ['mp3', 'wav', 'm4a', 'ogg'] }, capabilities: media, open: builtin('audio') },
+  { id: 'video', match: { exts: ['mp4', 'webm', 'mov'] }, capabilities: media, open: builtin('video') },
+  { id: 'word', match: { exts: ['docx'] }, capabilities: selecting, editor: wordEditor, open: builtin('docx') },
+  { id: 'presentation', match: { exts: ['pptx'] }, capabilities: selecting, open: builtin('pptx') },
+  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: selecting, open: builtin('xlsx') },
+  { id: 'csv', match: { exts: ['csv'] }, capabilities: selecting, open: builtin('csv') },
+  { id: 'tsv', match: { exts: ['tsv'] }, capabilities: selecting, open: builtin('tsv') },
+  { id: 'commit', match: { kinds: ['commit'] }, capabilities: selecting, open: builtin('commit') },
+  { id: 'note', match: { kinds: ['note'] }, capabilities: selecting, open: builtin('note') },
+  { id: 'link', match: { kinds: ['link'] }, capabilities: opening, open: (r) => ({ url: r.url! }) },
+];
+const binary = builtin('binary', 'binary');
+const fallbackText: ViewerRegistration = { id: 'text', match: {}, capabilities: selecting, editor: textEditor, open: text };
+const fallbackBinary: ViewerRegistration = { id: 'binary', match: {}, capabilities: opening, open: binary };
+
+export function viewers() {
+  const registrations = new Map(formats.map((viewer) => [viewer.id, viewer]));
+
+  const match = (kind: ResolvedResource['kind'], path?: string) => {
+    const ext = path && extname(path).slice(1).toLowerCase();
+    const mime = path && fileMime(path).split(';', 1)[0];
+    let best: ViewerRegistration | undefined;
+    for (const candidate of registrations.values()) {
+      const { kinds, exts, mime: types } = candidate.match;
+      if (kinds && !kinds.includes(kind)) continue;
+      if (exts && (!ext || !exts.includes(ext))) continue;
+      if (types && (!mime || !types.some((type) => mime === type || (type.endsWith('/*') && mime.startsWith(type.slice(0, -1)))))) continue;
+      if (!best || (candidate.priority ?? 0) > (best.priority ?? 0)) best = candidate;
+    }
+    return best;
+  };
+  const choose = (r: ResolvedResource) => match(r.kind, r.path) ??
+    (readText(r.path!).includes(0) ? fallbackBinary : fallbackText);
+
+  return {
+    match,
+    editor: (r: ResolvedResource) => choose(r).editor,
+    register(viewer: ViewerRegistration) {
+      if (registrations.has(viewer.id)) throw new Error('已有查看器：' + viewer.id);
+      registrations.set(viewer.id, viewer);
+      return () => void registrations.delete(viewer.id);
+    },
+    open(r: ResolvedResource, ctx: { topicId: string; locator?: Locator; canEdit?: boolean }): ResourceView {
+      const viewer = choose(r);
+      return {
+        resource: r.resource, title: r.title, content: r.content, url: r.url, text: r.text,
+        reveal: r.kind === 'file',
+        capabilities: { ...viewer.capabilities, editable: !!(ctx.canEdit && (viewer.editor || viewer.capabilities.editable)) },
+        open: viewer.open(r, ctx),
+      };
+    },
+  };
+}

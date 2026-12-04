@@ -1,0 +1,27 @@
+export const documentWords = {
+  zh: {
+    mode: '文件模式', read: '阅读', edit: '编辑', more: '更多', reload: '重新读取',
+    revealMac: '在 Finder 中显示', revealOther: '在文件管理器中显示', save: '保存',
+    discard: '放弃草稿', confirmDiscard: '放弃这份未保存的草稿？',
+    sourceText: '源文本', wordHint: '逐段编辑正文和表格中的文字',
+    bodyParagraph: '正文第 {0} 段', tableParagraph: '表格第 {0} 段',
+    unsaved: '有未保存的修改',
+    inMemory: '草稿已保留在此控制台。请保存后再关闭页面。',
+    updated: '原件有更新。保存前会核对版本，草稿仍保留。',
+    conflict: '原件已更新，草稿仍保留。可先复制草稿，再放弃旧草稿并重新编辑。',
+    editError: '无法打开编辑器。{0}', saveError: '保存失败。{0}', revealError: '无法定位原件。{0}', reloadError: '重新读取失败。{0}',
+  },
+  en: {
+    mode: 'File mode', read: 'Read', edit: 'Edit', more: 'More', reload: 'Reload',
+    revealMac: 'Reveal in Finder', revealOther: 'Open in file manager', save: 'Save',
+    discard: 'Discard draft', confirmDiscard: 'Discard this unsaved draft?',
+    sourceText: 'Source text', wordHint: 'Edit text in body paragraphs and table cells.',
+    bodyParagraph: 'Body paragraph {0}', tableParagraph: 'Table paragraph {0}',
+    unsaved: 'Unsaved changes',
+    inMemory: 'This console is holding your draft. Save it before closing the page.',
+    updated: 'The original changed. Your draft is intact. Saving will check the version.',
+    conflict: 'The original changed. Your draft is intact. Copy your changes before discarding the draft and starting again.',
+    editError: 'Could not open the editor. {0}', saveError: 'Could not save the file. {0}',
+    revealError: 'Could not reveal the file. {0}', reloadError: 'Could not reload the file. {0}',
+  },
+};

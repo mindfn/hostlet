@@ -1,0 +1,2599 @@
+import assert from 'node:assert/strict';
+import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { configPlugin } from '../src/core/config.ts';
+import { entryPlugin } from '../src/core/entry.ts';
+import { openHome } from '../src/core/home.ts';
+import { pushPlugin } from '../src/core/push.ts';
+import { PLUGIN_ARCHIVE_LIMIT } from '../src/core/archive.ts';
+import { pluginPackages } from '../src/core/plugins/external.ts';
+import type { Adapter } from '../src/core/types.ts';
+import { echoAdapter } from './fixtures/echo-adapter.ts';
+import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
+import { topicOwnership } from '../src/core/topics.ts';
+import { Runtime, type Events, type Plugin } from '../src/runtime/runtime.ts';
+import { assertPrivateFile } from './file-permissions.ts';
+import { mention, plainFetch, tarArchive, testDirectory, testHost, until } from './helpers.ts';
+
+function nextReload(runtime: { _listen(key: string, fn: (payload: unknown) => unknown): () => void }, id: string): Promise<void> {
+  return new Promise((resolve) => {
+    const off = runtime._listen('plugin.changed', (event) => {
+      const change = event as { name: string; kind: string };
+      if (change.name === id && change.kind === 'reloaded') { off(); resolve(); }
+    });
+  });
+}
+
+declare module '../src/runtime/runtime.ts' {
+  interface Services {
+    greeter: { hello(): string };
+  }
+  interface Events {
+    ping: { n: number };
+  }
+}
+
+test('runtime: needs decide the order; unloading undoes registrations and parks dependents until the service returns', async () => {
+  const runtime = new Runtime();
+  const seen: string[] = [];
+  const greeter = (word: string): Plugin => ({ name: 'greeter', start: (ctx) => ctx.provide('greeter', { hello: () => word }) });
+  const user: Plugin = {
+    name: 'user',
+    needs: ['greeter'],
+    start(ctx) {
+      seen.push(`start:${ctx.get('greeter').hello()}`);
+      ctx.on('ping', ({ n }) => seen.push(`ping:${n}`));
+      ctx.effect(() => void seen.push('undone'));
+    },
+  };
+  await runtime.load(user);
+  assert.equal(runtime.list()[0]!.state, 'waiting');
+  await runtime.load(greeter('hi'));
+  runtime.emit('ping', { n: 1 });
+  await runtime.unload('greeter');
+  runtime.emit('ping', { n: 2 });
+  assert.equal(runtime.has('greeter'), false);
+  await runtime.load(greeter('hey'));
+  runtime.emit('ping', { n: 3 });
+  assert.deepEqual(seen, ['start:hi', 'ping:1', 'undone', 'start:hey', 'ping:3']);
+});
+
+test('runtime reports async listener rejections without waiting or skipping synchronous listeners', async () => {
+  const runtime = new Runtime();
+  const release = Promise.withResolvers<void>();
+  const syncError = new Error('sync listener error'), asyncError = new Error('async listener error');
+  const errors: [string, unknown][] = [], seen: string[] = [];
+  runtime.onError = (where, error) => { errors.push([where, error]); };
+  const payloads = {
+    'plugin.changed': { name: 'fixture', kind: 'enabled' },
+    'skills.changed': { name: 'fixture', kind: 'switched', on: true },
+    'mcp.changed': { name: 'fixture', kind: 'switched', on: true },
+  } satisfies Pick<Events, 'plugin.changed' | 'skills.changed' | 'mcp.changed'>;
+  const events = Object.keys(payloads) as (keyof typeof payloads)[];
+  await runtime.load({
+    name: 'observer',
+    start(ctx) {
+      for (const event of events) {
+        ctx.on(event, async () => { await release.promise; throw asyncError; });
+        ctx.on(event, () => { throw syncError; });
+        ctx.on(event, () => seen.push(event));
+      }
+    },
+  });
+  for (const event of events) runtime.emit(event, payloads[event]);
+  assert.deepEqual(seen, events);
+  assert.deepEqual(errors, events.map((event) => [`listener of ${event}`, syncError]));
+  await runtime.unload('observer');
+  release.resolve();
+  await until(() => errors.length === events.length * 2, 'the running listeners to reject');
+  for (const event of events) runtime.emit(event, payloads[event]);
+  assert.deepEqual(seen, events);
+  assert.deepEqual(errors.slice(events.length), events.map((event) => [`listener of ${event}`, asyncError]));
+});
+
+test('a plugin switched off at run time takes its tools with it, stays off after a restart, and comes back when switched on', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  const servers = async () => (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat().map((s) => s.name).sort();
+  const hostletTools = () => t.host.runtime.get('tools').servers().find((s) => s.server === 'hostlet')?.tools.map((x) => x.name) ?? [];
+  const post = (path: string, body: object) => fetch(`${t.host.url}${path}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.deepEqual(await servers(), ['hostlet', 'plans']);
+  assert.ok(hostletTools().includes('job_start'));
+  assert.equal((await post('/api/plugins/background/switch', { action: 'disable' })).status, 200);
+  assert.deepEqual(await servers(), ['hostlet', 'plans']);
+  assert.ok(!hostletTools().includes('job_start'), 'disabling a plugin withdraws its tools from hostlet');
+  assert.equal((await post('/api/plugins/plans/switch', { action: 'disable' })).status, 200);
+  assert.deepEqual(await servers(), ['hostlet'], 'disabling a standalone plugin removes its MCP server');
+  assert.equal((await post('/api/plugins/plans/switch', { action: 'enable' })).status, 200);
+  assert.equal((await post('/api/plugins/a2a/switch', { action: 'disable' })).status, 400, 'the core cannot be switched off');
+  await t.close(true);
+
+  const again = await testHost(t.home);
+  assert.equal(again.host.runtime.list().find((p) => p.name === 'background')!.state, 'stopped');
+  await fetch(`${again.host.url}/api/plugins/background/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable' }),
+  });
+  assert.equal(again.host.runtime.list().find((p) => p.name === 'background')!.state, 'started');
+  await again.close();
+});
+
+test('switching off an adapter stops its instances; its members cannot be reached until it is back', async () => {
+  const t = await testHost();
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  t.say(topic.id, `${mention('ann')} hi`);
+  await until(() => t.history(topic.id).length === 2, 'reply');
+  assert.equal(t.instances.list().length, 1);
+  await t.host.runtime.disable('adapter-echo');
+  assert.equal(t.instances.list().length, 0);
+  t.say(topic.id, `${mention('ann')} again`);
+  await until(() => t.messages.page(topic.id).at(-1)!.status === 'failed', 'the turn to fail');
+  assert.match(t.messages.page(topic.id).at(-1)!.terminal!.reason!, /适配器 echo 没有加载/);
+  await t.host.runtime.enable('adapter-echo');
+  t.say(topic.id, `${mention('ann')} once more`);
+  await until(() => t.history(topic.id).at(-1)!.startsWith('ann: Ann 收到'), 'reply after the adapter is back');
+  await t.close();
+});
+
+test('the console static root serves the mention parser before any plugin reload', async (t) => {
+  const home = openHome(['--home', testDirectory('console-static-')]);
+  const runtime = new Runtime();
+  t.after(() => runtime.shutdown(true));
+  await runtime.load(pushPlugin);
+  await runtime.load(entryPlugin(home));
+  const entry = runtime.get('entry');
+  entry.files('/', fileURLToPath(new URL('../console/', import.meta.url)));
+
+  const response = await fetch(entry.url + '/sdk-browser/mentions.mjs');
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /javascript/);
+  const { leadingMentionEnd } = await import('data:text/javascript,' + encodeURIComponent(await response.text()));
+  assert.equal(leadingMentionEnd('@helper hello', [{ memberId: 'member-1', handle: 'helper' }]), 7);
+});
+
+test('the console publishes PDL indexes and lazy subtrees for the lifetime of a plugin', async () => {
+  const t = await testHost();
+  const { url, runtime } = t.host;
+  const path = '/api/console/pdl', pk = 'pdl-demo';
+  const module = 'export default function () { return {}; }';
+  const get = async (suffix = '') => (await fetch(url + path + suffix)).json();
+  const post = (route: string, body?: object) => fetch(url + route, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const stream = await fetch(url + '/api/events', { signal: AbortSignal.timeout(10_000) });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let events = '';
+  const changed = async (count: number) => {
+    const message = `event: console.pdl.changed\ndata: {"plugin":"${pk}"}\n\n`;
+    while (events.split(message).length <= count) {
+      const next = await reader.read();
+      assert.equal(next.done, false);
+      events += next.value;
+    }
+  };
+  let starts = 0;
+  try {
+    await runtime.load({
+      name: pk, needs: ['console', 'entry'],
+      start(ctx) {
+        starts++;
+        ctx.effect(ctx.get('console').register(ctx.name, {
+          topicViews: [{ id: 'demo.list', title: 'Demo', places: ['main'] }],
+          views: { 'demo.list': { title: 'Demo', blocks: [{ type: 'text', text: `start ${starts}` }] } },
+          rows: { 'demo.row': { title: '@title' } },
+          requests: { list: { path: 'list' } },
+          components: { js: [], css: [], module },
+        }));
+        ctx.effect(ctx.get('entry').route('POST', '/api/plugins/pdl-demo/change', () => ({ starts })));
+      },
+    });
+    await changed(1);
+    const first = (await get())[pk];
+    assert.deepEqual(first.views, { 'demo.list': { title: 'Demo' } });
+    assert.deepEqual(first.rows, { 'demo.row': { title: '@title' } });
+    assert.equal(first.topicViews[0].id, 'demo.list');
+    assert.equal(first.requests, undefined);
+    assert.equal(first.components, undefined);
+    assert.deepEqual((await get('/' + pk)).components, { js: [], css: [], module });
+    assert.equal((await get('/' + pk)).views['demo.list'].blocks[0].text, 'start 1');
+    assert.deepEqual(await (await post('/api/plugins/pdl-demo/change')).json(), { starts: 1 });
+
+    assert.equal((await post('/api/plugins/pdl-demo/reload')).status, 200);
+    await changed(3);
+    assert.notEqual((await get())[pk].revision, first.revision);
+    assert.equal((await get('/' + pk)).views['demo.list'].blocks[0].text, 'start 2');
+
+    assert.equal((await post('/api/plugins/pdl-demo/switch', { action: 'disable' })).status, 200);
+    await changed(4);
+    assert.equal((await get())[pk], undefined);
+    assert.equal((await fetch(url + path + '/' + pk)).status, 404);
+    assert.equal((await post('/api/plugins/pdl-demo/change')).status, 404);
+
+    const topic = t.topics.create({ title: 'headless' });
+    assert.equal((await post('/api/plugins/console/switch', { action: 'disable' })).status, 200);
+    assert.equal((await fetch(`${url}/api/topics/${topic.id}/signals`)).status, 200, 'data and member operations survive turning off the website');
+    assert.equal((await post('/api/plugins/console/switch', { action: 'enable' })).status, 200);
+    assert.equal((await get()).signals.topicViews[0].id, 'signals.inbox');
+  } finally {
+    await reader.cancel();
+    await t.close();
+  }
+});
+
+test('the restart console fragment is published only while the restart plugin runs', async () => {
+  const t = await testHost();
+  const { url, runtime } = t.host;
+  const index = async () => (await (await fetch(url + '/api/console/pdl')).json()) as Record<string, { inserts?: { id: string }[] }>;
+  assert.deepEqual((await index()).restart?.inserts?.map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
+  assert.equal((await fetch(url + '/api/host/restart')).status, 200);
+
+  await runtime.disable('restart');
+  assert.equal((await index()).restart, undefined);
+  assert.equal((await fetch(url + '/api/console/pdl/restart')).status, 404);
+  assert.equal((await fetch(url + '/api/host/restart')).status, 404);
+
+  await runtime.enable('restart');
+  assert.deepEqual((await index()).restart?.inserts?.map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
+  assert.equal((await fetch(url + '/api/host/restart')).status, 200);
+  await t.close();
+});
+
+test('a package declares its console views independently of the console plugin', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { url, runtime } = t.host;
+  const id = 'declared-console';
+  const source = testDirectory('hostlet-declared-console-');
+  const dir = join(source, 'console');
+  const install = () => fetch(url + '/api/plugins/install', directoryInstall(source));
+  const fragment = async () => (await fetch(`${url}/api/console/pdl/${id}`)).json();
+  const revision = async () => (await (await fetch(url + '/api/console/pdl')).json())[id].revision;
+  const pdl = (text: string) => JSON.stringify({ views: { settings: { blocks: [{ type: 'text', text }] } } });
+  const view = 'export default function () { return {}; }';
+
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'pdl.json'), pdl('first'));
+  writeFileSync(join(dir, 'view.mjs'), view);
+  writeFileSync(join(source, 'index.mjs'), `export default { name: '${id}', needs: ['entry'], start(ctx) {
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${id}/live', () => ({ live: true })));
+  } };`);
+  await runtime.disable('console');
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: ${id}\nconsole: ../console\n`);
+  assert.equal((await install()).status, 400);
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: ${id}\nconsole: console/\n`);
+  assert.equal((await install()).status, 200);
+  assert.equal((await fetch(`${url}/api/plugins/${id}/live`)).status, 200);
+  assert.equal((await fetch(url + '/api/console/pdl')).status, 404);
+
+  await runtime.enable('console');
+  const firstRevision = await revision();
+  const first = await fragment();
+  assert.equal(first.components.module, view);
+  assert.equal(first.views.settings.blocks[0].text, 'first');
+
+  const installed = join(t.home, 'plugins', id, 'console');
+  writeFileSync(join(installed, 'pdl.json'), pdl('second'));
+  assert.equal((await fetch(`${url}/api/plugins/${id}/reload`, { method: 'POST' })).status, 200);
+  const second = await fragment();
+  assert.notEqual(await revision(), firstRevision);
+  assert.equal(second.views.settings.blocks[0].text, 'second');
+
+  await runtime.disable(id);
+  assert.equal((await fetch(`${url}/api/console/pdl/${id}`)).status, 404);
+  await runtime.disable('console');
+  await runtime.enable('console');
+  assert.equal((await fetch(`${url}/api/console/pdl/${id}`)).status, 404);
+});
+
+test('ACP clients stay registered when the custom ACP plugin is switched off', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const runtime = t.host.runtime;
+  const clients = ['adapter-agy', 'adapter-kimi', 'adapter-opencode'];
+  const states = () => new Map(runtime.list().map(({ name, state }) => [name, state]));
+  assert.ok(clients.every((name) => states().get(name) === 'started'));
+  await runtime.disable('adapter-acp');
+  assert.equal(states().get('adapter-acp'), 'stopped');
+  assert.ok(clients.every((name) => states().get(name) === 'started'));
+  const adapters = new Set(t.instances.adapters().map(({ name }) => name));
+  assert.ok(clients.every((name) => adapters.has(name.slice('adapter-'.length))));
+});
+
+test('the last registration of an adapter takes over, and unloading it restores the previous implementation', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Adapter replacement' });
+  const active = () => t.instances.adapters().filter(({ name }) => name === 'echo').map(({ adapter }) => adapter);
+  const [builtin] = active();
+  assert.ok(builtin);
+  const stopped: string[] = [];
+  const replacement = (name: string, words: string): Plugin => ({
+    name, needs: ['instances'],
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('echo', {
+        ...builtin, title: words,
+        open(context) {
+          const instance = builtin.open(context);
+          return {
+            ...instance,
+            send: (input) => instance.send({ ...input, text: `${input.text}\n!say ${words}` }),
+            stop(options) {
+              stopped.push(words);
+              return instance.stop(options);
+            },
+          };
+        },
+      }));
+    },
+  });
+  const ask = async (words: string, reply: RegExp) => {
+    t.say(topic.id, `@ann ${words}`);
+    await until(() => t.messages.page(topic.id).at(-1)?.status === 'completed', 'the current adapter to reply');
+    assert.match(t.messages.page(topic.id).at(-1)!.content, reply);
+  };
+
+  t.say(topic.id, '@ann busy\n!slow 200');
+  await until(() => t.instances.list().some((one) => one.busy), 'the built-in adapter to start');
+  await t.host.runtime.load(replacement('echo-overlay', 'first replacement'));
+  assert.equal(t.instances.list().length, 1, 'a running turn is left to finish when its adapter is replaced');
+  await until(() => t.messages.page(topic.id).at(-1)?.status === 'completed', 'the running turn to finish under the old adapter');
+  assert.match(t.messages.page(topic.id).at(-1)!.content, /^Ann 收到/, 'the reply came from the instance the turn started with');
+  await until(() => t.instances.list().length === 0, 'the retired instance to stop once the turn ends');
+  assert.deepEqual(active().map((adapter) => adapter.title), ['first replacement']);
+  await ask('one', /^first replacement$/);
+
+  const extra = replacement('echo-top', 'latest replacement');
+  await t.host.runtime.load(extra);
+  assert.equal(t.instances.list().length, 0, 'an idle instance stops at once when its adapter is replaced');
+  await ask('two', /^latest replacement$/);
+  // The instance that answered 'one' was opened by the first replacement and sat idle, so it ended at once.
+  assert.deepEqual(stopped, ['first replacement']);
+  await t.host.runtime.unload('echo-top');
+  assert.deepEqual(stopped, ['first replacement', 'latest replacement']);
+  assert.equal(t.instances.list().length, 0);
+  await ask('fallback', /^first replacement$/);
+
+  await t.host.runtime.load(extra);
+  await ask('three', /^latest replacement$/);
+  const old = t.instances.list()[0];
+  await t.host.runtime.unload('echo-overlay');
+  assert.deepEqual(t.instances.list()[0], old, 'removing a shadowed registration leaves the active instance alone');
+  assert.deepEqual(active().map((adapter) => adapter.title), ['latest replacement']);
+  await t.host.runtime.unload('echo-top');
+  assert.deepEqual(active(), [builtin]);
+  assert.equal(t.instances.list().length, 0);
+  await ask('back to the built-in', /^Ann 收到：/);
+  assert.equal(t.instances.list()[0]?.memberId, ann.id);
+  await t.close();
+});
+
+test('reloading an adapter lets a running turn finish, then retires the instance once it settles', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Adapter reload' });
+  t.say(topic.id, '@ann slow work\n!slow 100');
+  await until(() => t.instances.list().some((one) => one.busy), 'the turn to start');
+  const before = t.instances.list()[0]!;
+  await t.host.runtime.reload('adapter-echo');
+  assert.equal(t.instances.list().length, 1, 'the running instance is left alone while the adapter reloads');
+  await until(() => t.messages.page(topic.id).at(-1)?.status === 'completed', 'the running turn to finish');
+  assert.match(t.messages.page(topic.id).at(-1)!.content, /Ann 收到：@ann slow work$/, 'the reply is complete, nothing of it lost');
+  await until(() => t.instances.list().length === 0, 'the retired instance to stop once the turn ends');
+  t.say(topic.id, '@ann again');
+  await until(() => t.messages.page(topic.id).at(-1)!.content.startsWith('Ann 收到'), 'the reloaded adapter to answer');
+  assert.equal(t.instances.list()[0]?.memberId, ann.id);
+  assert.notEqual(t.instances.list()[0]?.startedAt, before.startedAt, 'a new instance answers, not the retired one');
+  await t.close();
+});
+
+test('reloading an adapter stops idle instances at once', async () => {
+  const t = await testHost();
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Idle reload' });
+  t.say(topic.id, '@ann hi');
+  await until(() => t.history(topic.id).length === 2, 'reply');
+  assert.equal(t.instances.list().length, 1);
+  await t.host.runtime.reload('adapter-echo');
+  assert.equal(t.instances.list().length, 0, 'an idle instance is stopped as part of the reload');
+  t.say(topic.id, '@ann again');
+  await until(() => t.messages.page(topic.id).at(-1)!.content.startsWith('Ann 收到'), 'the reloaded adapter answers');
+  await t.close();
+});
+
+/** A reload whose new code waits behind a gate in its start, plus a spy that proves a dispatch is waiting for the reload. */
+function gatedReload(runtime: Runtime, plugin: Plugin) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  const original = runtime.reloaded.bind(runtime);
+  runtime.reloaded = async () => {
+    waiting.resolve();
+    await original();
+  };
+  return {
+    entered, release, waiting,
+    source: async (): Promise<Plugin> => ({
+      ...plugin,
+      async start(ctx) {
+        entered.resolve();
+        await release.promise;
+        await plugin.start(ctx);
+      },
+    }),
+    restore() { runtime.reloaded = original; },
+  };
+}
+
+test('a dispatch in the window of an adapter reload waits for it and is answered by the new registration', async () => {
+  const t = await testHost();
+  const { runtime } = t.host;
+  const provider: Plugin = {
+    name: 'gated-provider', needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('gated', echoAdapter)); },
+  };
+  const gate = gatedReload(runtime, provider);
+  try {
+    await runtime.load(provider, { source: gate.source });
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'gated' });
+    const topic = t.topics.create({ title: 'Dispatch during reload' });
+    const reloading = runtime.reload(provider.name);
+    await gate.entered.promise;
+    t.say(topic.id, '@ann dispatch while replacement registers');
+    await gate.waiting.promise;
+    gate.release.resolve();
+    await reloading;
+    await until(() => t.messages.page(topic.id).some((m) => m.from.id === member.id && !!m.status), 'the reply to settle');
+    const result = t.messages.page(topic.id).find((m) => m.from.id === member.id);
+    assert.equal(result?.status, 'completed', result?.terminal?.reason ?? undefined);
+    assert.match(result?.content ?? '', /Ann 收到/, 'the new registration answered');
+  } finally {
+    gate.release.resolve();
+    gate.restore();
+    await t.close();
+  }
+});
+
+test('a dispatch that looked up the adapter before the reload still waits for it when the instance opens', async () => {
+  const t = await testHost();
+  const { runtime } = t.host;
+  const provider: Plugin = {
+    name: 'prepared-provider', needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('prepared', echoAdapter)); },
+  };
+  const gate = gatedReload(runtime, provider);
+  const preparing = Promise.withResolvers<void>();
+  const allowPreparation = Promise.withResolvers<void>();
+  try {
+    await runtime.load(provider, { source: gate.source });
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'prepared' });
+    const topic = t.topics.create({ title: 'Reload after initial lookup' });
+    t.say(topic.id, '@ann establish the session');
+    await until(() => t.messages.page(topic.id).some((m) => m.from.id === member.id && m.status === 'completed'), 'the first turn to complete');
+    await t.instances.stop({ topicId: topic.id }, { force: false });
+    await runtime.load({
+      name: 'prepared-input-barrier',
+      start(ctx) {
+        ctx.hook('session.init', async ({ member: inputMember }) => {
+          if (inputMember.id !== member.id) return;
+          preparing.resolve();
+          await allowPreparation.promise;
+          return undefined;
+        });
+      },
+    });
+    t.say(topic.id, '@ann dispatch after the initial adapter lookup');
+    await preparing.promise;
+    const reloading = runtime.reload(provider.name);
+    await gate.entered.promise;
+    allowPreparation.resolve();
+    await gate.waiting.promise;
+    gate.release.resolve();
+    await reloading;
+    await until(() => t.messages.page(topic.id).filter((m) => m.from.id === member.id && !!m.status).length === 2, 'the second reply to settle');
+    const result = t.messages.page(topic.id).filter((m) => m.from.id === member.id).at(-1);
+    assert.equal(result?.status, 'completed', result?.terminal?.reason ?? undefined);
+  } finally {
+    allowPreparation.resolve();
+    gate.release.resolve();
+    gate.restore();
+    await t.close();
+  }
+});
+
+test('a turn waiting out a reload applies the new registration\'s session policy to changed options', async () => {
+  const t = await testHost();
+  const { runtime } = t.host;
+  const provider: Plugin = {
+    name: 'policy-provider', needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('policy', echoAdapter)); },
+  };
+  const gate = gatedReload(runtime, provider);
+  try {
+    await runtime.load(provider, {
+      source: async () => ({
+        ...provider,
+        async start(ctx) {
+          gate.entered.resolve();
+          await gate.release.promise;
+          ctx.effect(ctx.get('instances').registerAdapter('policy', {
+            ...echoAdapter,
+            applies: { ...echoAdapter.applies, model: 'new-session' },
+          }));
+        },
+      }),
+    });
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'policy', options: { model: 'old-model' } });
+    const topic = t.topics.create({ title: 'Apply options after reload' });
+    t.say(topic.id, '@ann establish the prior session');
+    await until(() => t.messages.page(topic.id).some((m) => m.from.id === member.id && m.status === 'completed'), 'the first reply establishes the session');
+    const beforeReload = t.instances.session(topic.id, member.id);
+    assert.ok(beforeReload);
+    const reloading = runtime.reload(provider.name);
+    await gate.entered.promise;
+    t.members.save({ ...member, options: { model: 'new-model' } });
+    t.say(topic.id, '@ann dispatch with the new model');
+    await gate.waiting.promise;
+    gate.release.resolve();
+    await reloading;
+    await until(() => t.messages.page(topic.id).filter((m) => m.from.id === member.id && m.status === 'completed').length === 2, 'the updated model to reply');
+    assert.notEqual(t.instances.session(topic.id, member.id), beforeReload, 'the new registration declares a fresh session for a model change');
+  } finally {
+    gate.release.resolve();
+    gate.restore();
+    await t.close();
+  }
+});
+
+test('a registration withdrawn while it judged a change does not end the session the new one would continue', async () => {
+  const t = await testHost();
+  const { runtime } = t.host;
+  const provider: Plugin = {
+    name: 'polarity-provider', needs: ['instances'],
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('polarity', { ...echoAdapter, applies: { ...echoAdapter.applies, model: 'new-session' } }));
+    },
+  };
+  const gate = gatedReload(runtime, provider);
+  const preparing = Promise.withResolvers<void>();
+  const allowPreparation = Promise.withResolvers<void>();
+  try {
+    await runtime.load(provider, {
+      source: async () => ({
+        ...provider,
+        async start(ctx) {
+          gate.entered.resolve();
+          await gate.release.promise;
+          ctx.effect(ctx.get('instances').registerAdapter('polarity', echoAdapter));
+        },
+      }),
+    });
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'polarity', options: { model: 'old-model' } });
+    const topic = t.topics.create({ title: 'Old registration judged the change' });
+    t.say(topic.id, '@ann establish the session');
+    await until(() => t.messages.page(topic.id).some((m) => m.from.id === member.id && m.status === 'completed'), 'the first turn to complete');
+    const beforeReload = t.instances.session(topic.id, member.id);
+    assert.ok(beforeReload);
+    await t.instances.stop({ topicId: topic.id }, { force: false });
+    await runtime.load({
+      name: 'polarity-input-barrier',
+      start(ctx) {
+        ctx.hook('session.init', async ({ member: inputMember }) => {
+          if (inputMember.id !== member.id) return;
+          preparing.resolve();
+          await allowPreparation.promise;
+          return undefined;
+        });
+      },
+    });
+    t.members.save({ ...member, options: { model: 'new-model' } });
+    t.say(topic.id, '@ann dispatch with the new model');
+    await preparing.promise;
+    const reloading = runtime.reload(provider.name);
+    await gate.entered.promise;
+    allowPreparation.resolve();
+    await gate.waiting.promise;
+    gate.release.resolve();
+    await reloading;
+    await until(() => t.messages.page(topic.id).filter((m) => m.from.id === member.id && !!m.status).length === 2, 'the second reply to settle');
+    assert.equal(t.messages.page(topic.id).filter((m) => m.from.id === member.id).at(-1)?.status, 'completed');
+    assert.equal(t.instances.session(topic.id, member.id), beforeReload, 'the registration in place continues the session');
+  } finally {
+    allowPreparation.resolve();
+    gate.release.resolve();
+    gate.restore();
+    await t.close();
+  }
+});
+
+test('a delivery withdrawn while waiting out a reload does not open an instance when the adapter returns', async () => {
+  const t = await testHost();
+  const { runtime } = t.host;
+  const provider: Plugin = {
+    name: 'withdrawn-provider', needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('withdrawn', echoAdapter)); },
+  };
+  const gate = gatedReload(runtime, provider);
+  let openedCount = 0;
+  const counting: Plugin = {
+    ...provider,
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('withdrawn', {
+        ...echoAdapter,
+        open(adapterCtx) {
+          openedCount++;
+          return echoAdapter.open(adapterCtx);
+        },
+      }));
+    },
+  };
+  try {
+    await runtime.load(counting, {
+      source: async () => ({
+        ...counting,
+        async start(ctx) {
+          gate.entered.resolve();
+          await gate.release.promise;
+          await counting.start(ctx);
+        },
+      }),
+    });
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'withdrawn' });
+    const topic = t.topics.create({ title: 'Withdrawing a turn during reload' });
+    const reloading = runtime.reload(counting.name);
+    await gate.entered.promise;
+    let current = true;
+    const sending = Promise.allSettled([t.instances.send(topic.id, member.id, { turnId: 'withdrawn-turn', text: 'hello' }, () => current)]);
+    await gate.waiting.promise;
+    current = false;
+    t.topics.remove(topic.id);
+    gate.release.resolve();
+    await Promise.all([reloading, sending]);
+    assert.equal(openedCount, 0, 'a canceled delivery must not allocate a process and a session after the reload');
+    assert.equal(t.instances.list().length, 0);
+  } finally {
+    gate.release.resolve();
+    gate.restore();
+    await t.close();
+  }
+});
+
+for (const completes of [true, false]) {
+  test(`a retired instance stops after a pending delivery ${completes ? 'ends synchronously' : 'is withdrawn'}`, async () => {
+    const t = await testHost();
+    let stopped = 0;
+    const provider = (name: string, adapter: Adapter): Plugin => ({
+      name, needs: ['instances'],
+      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('sync-end', adapter)); },
+    });
+    await t.host.runtime.load(provider('sync-end-old', {
+      ...echoAdapter,
+      open(ctx) {
+        const instance = echoAdapter.open(ctx);
+        return {
+          ...instance,
+          send(input) {
+            ctx.emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+          },
+          async stop(opts) {
+            stopped++;
+            await instance.stop(opts);
+          },
+        };
+      },
+    }));
+    const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'sync-end' });
+    const topic = t.topics.create({ title: 'Retire after delivery' });
+    const prepared = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const input = { turnId: 'sync-end-turn', text: 'hello' };
+    const sending = t.instances.send(topic.id, member.id, input, () => true, async () => {
+      prepared.resolve();
+      await release.promise;
+      return completes ? input : undefined;
+    });
+    try {
+      await prepared.promise;
+      await t.host.runtime.load(provider('sync-end-new', echoAdapter));
+      assert.equal(t.instances.list().length, 1, 'the reserved instance remains available during delivery');
+    } finally {
+      release.resolve();
+      await sending;
+    }
+    assert.equal(stopped, 1, 'the old instance stops as soon as no work is left');
+    assert.equal(t.instances.list().length, 0);
+    if (completes) {
+      const next = { turnId: 'sync-end-next', text: 'next' };
+      await t.instances.send(topic.id, member.id, next, () => true);
+      assert.equal(t.instances.list().length, 1, 'the next turn opens a new instance instead of reusing the retired one');
+    }
+    await t.close();
+  });
+}
+
+test('a draining instance keeps the append capability of the registration it started with', async () => {
+  const t = await testHost();
+  const provider = (name: string, adapter: Adapter): Plugin => ({
+    name, needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('capped', adapter)); },
+  });
+  await t.host.runtime.load(provider('capped-append', echoAdapter));
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'capped' });
+  const topic = t.topics.create({ title: 'Running append capability' });
+  t.say(topic.id, '@ann work slowly\n!slow 300');
+  await until(() => t.instances.list().some((row) => row.busy), 'the old adapter to start');
+  assert.equal(t.instances.canAppend(topic.id, member.id), true);
+  await t.host.runtime.load(provider('capped-no-append', { ...echoAdapter, append: false }));
+  assert.equal(t.instances.list()[0]?.busy, true, 'the running turn is left to finish');
+  assert.equal(t.instances.canAppend(topic.id, member.id), true, 'the draining instance still takes appends');
+  assert.equal(t.instances.list()[0]?.canAppend, true);
+  await t.close();
+});
+
+test('a forced stop keeps the host\'s reason over the adapter\'s own cancel', async () => {
+  const t = await testHost();
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Stop reason' });
+  t.say(topic.id, '@ann slow\n!slow 100');
+  await until(() => t.instances.list().some((one) => one.busy), 'the turn to start');
+  await t.instances.stop({ topicId: topic.id }, { force: true, reason: '测试原因' });
+  await until(() => t.messages.page(topic.id).at(-1)?.status === 'canceled', 'the turn to be canceled');
+  assert.equal(t.messages.page(topic.id).at(-1)!.terminal!.reason, '测试原因');
+  await t.close();
+});
+
+test('the host loads an installed plugin at start', async () => {
+  const home = testDirectory('installed-plugin-');
+  mkdirSync(join(home, 'plugins', 'hello'), { recursive: true });
+  writeFileSync(join(home, 'plugins', 'hello', 'index.js'),
+    "export default { name: 'hello', needs: ['entry'], start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/hello', () => ({ hello: 'world' }))); } };\n");
+  writeFileSync(join(home, 'plugins.json'), JSON.stringify({
+    installed: [{ id: 'hello', version: null, source: { kind: 'local-archive', filename: 'hello.tgz' }, installedAt: 1, updatedAt: 1 }],
+  }));
+  const t = await testHost(home);
+  assert.deepEqual(await (await fetch(`${t.host.url}/api/hello`)).json(), { hello: 'world' });
+  await t.host.runtime.disable('hello');
+  assert.equal((await fetch(`${t.host.url}/api/hello`)).status, 404, 'its route is gone with it');
+  await t.close();
+});
+
+test('handing off when asked: what the member writes is kept in the topic\'s folder, its session is closed, the next one opens with it', async () => {
+  const t = await testHost();
+  const { readFileSync } = await import('node:fs');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  t.say(topic.id, `${mention('ann')} hi`);
+  await until(() => t.history(topic.id).length === 2, 'reply');
+  const before = t.instances.session(topic.id, ann.id);
+  await fetch(`${t.host.url}/api/topics/${topic.id}/seal`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: ann.id }) });
+  await until(() => t.history(topic.id).some((line) => line.startsWith('system: Ann 已记录本主题的进度并封存客户端会话')), 'handed off');
+  assert.equal(t.instances.session(topic.id, ann.id), undefined);
+  assert.equal(t.instances.list().length, 0);
+  assert.match(readFileSync(join(topic.dir, 'handoff', 'ann.md'), 'utf8'), /Ann 收到/, 'what it wrote is a file in the topic');
+  const told = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
+  assert.match(told, /各主题中使用同一个成员身份/, 'the member works under one identity across topics');
+  assert.doesNotMatch(told, /post_to_topic 写成交办/, 'self-handoff details belong in the tool description');
+  assert.doesNotMatch(told, /\[本主题上次记录的进度和下一步\]/, 'handoff progress moves out of static session.init');
+  t.say(topic.id, `${mention('ann')} continue`);
+  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).at(-1)!.startsWith('ann: Ann 收到'), 'reply in the new session');
+  const nextInput = t.a2a.turns(topic.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
+  assert.match(nextInput, /\[本主题上次记录的进度和下一步\]\nAnn 收到[\s\S]*\n---\n\n\[本批 1 条给你\][\s\S]*@ann continue[\s\S]*\[旁观背景：只需知道，不用回\][\s\S]*hi/, 'the new session opens with topic progress, then the new message, with recent context as background');
+  assert.doesNotMatch(nextInput, /最近聊了什么/);
+  assert.notEqual(t.instances.session(topic.id, ann.id), before);
+  await t.close();
+});
+
+test('the points of a session\'s life are listed with what each plugin adds there; a plugin switched off is no longer listed', async () => {
+  const t = await testHost();
+  const points = async () => (await (await fetch(`${t.host.url}/api/hooks`)).json()) as { name: string; title: string; group: string; by: { plugin: string; title?: string; when?: string }[] }[];
+  const at = async (name: string) => (await points()).find((p) => p.name === name)!;
+  const opening = await at('session.init');
+  assert.equal(opening.title, '会话开始');
+  assert.ok(opening.by.some((x) => x.plugin === 'prompt' && /共同规则/.test(x.title ?? '') && x.when), 'who adds what, and on what condition');
+  assert.ok(opening.by.some((x) => x.plugin === 'topic-tools'));
+  assert.ok(opening.by.some((x) => x.plugin === 'background'), 'one background line stays in session.init: deferred tool descriptions are not seen when choosing how to run a command');
+  assert.ok((await at('session.prepare')).by.some((x) => x.plugin === 'skills'));
+  assert.ok((await at('session.input')).by.some((x) => x.plugin === 'skills'));
+  assert.equal(await at('session.changed'), undefined, 'session.changed is removed');
+  assert.ok((await at('turn.ended')).by.some((x) => x.plugin === 'handoff'), 'events that plugins act on are points too');
+  await t.host.runtime.disable('topic-tools');
+  assert.ok(!(await at('session.init')).by.some((x) => x.plugin === 'topic-tools'));
+  await t.close();
+});
+
+test('the shared rules editor reads the file verbatim and session prompts keep their text formatting', async () => {
+  const t = await testHost();
+  const file = join(t.home, 'prompts', 'rules.md');
+  const text = '# Rules editor fixture\n\nKeep the original text.';
+  const padded = '\n \t\n' + text + ' \t\n\n';
+  const topic = t.topics.create({ title: 'Rules editor' });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const opening = async () => (await t.host.runtime.serial('session.init', { topicId: topic.id, member }))
+    .find((part) => part?.includes(text));
+  writeFileSync(file, text);
+  const expectedPrompt = await opening();
+  assert.ok(expectedPrompt?.endsWith(text));
+  writeFileSync(file, padded);
+  const response = await fetch(`${t.host.url}/api/hooks`);
+  assert.equal(response.status, 200);
+  const points = await response.json() as ReturnType<Runtime['injections']>;
+  const prompt = points.find((p) => p.name === 'session.init')?.by.find((note) => note.plugin === 'prompt');
+  assert.equal(prompt?.actions?.[0]?.ask?.[0]?.value, padded);
+  assert.equal(await opening(), expectedPrompt);
+  await t.close();
+});
+
+const jsonInit = (method: string, body: unknown) => ({ method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+const directoryInstall = (path: string, replace = false) => jsonInit('POST', { source: { kind: 'local-directory', path }, replace });
+
+test('plugin configuration steps use declared operations and can save only their target fields', async () => {
+  const source = testDirectory('plugin-operation-');
+  const yaml = join(source, 'plugin.yaml');
+  const manifest = `pluginId: step-fixture
+configuration:
+  - { key: token, kind: secret, hidden: true }
+  - { key: other, kind: string }
+  - key: login
+    kind: operation
+    target: [token]
+    status: { method: step_fixture.state }
+    actions:
+      - id: start
+        label: Start
+        render: button
+        action: { method: step_fixture.start }
+        next: wait
+      - id: wait
+        label: Wait
+        render: polling
+        action: { method: step_fixture.wait }
+        timeout: 60
+        rollback: start
+        next: off
+      - id: off
+        label: Remove
+        render: button
+        action: { method: step_fixture.off }
+        next: start
+  - key: unavailable
+    kind: operation
+    target: []
+    actions: [{ id: start, label: Other, render: button, action: { method: host.plugin_config_set } }]
+`;
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+    const entry = ctx.get('entry'), ready = ext.secrets.get('token') === 'fixture-secret';
+    ctx.effect(entry.group('step_fixture', 'Fixture'));
+    const op = (name, run) => ctx.effect(entry.op({ name: 'step_fixture.' + name, about: name, http: ['POST', '/api/plugins/' + ext.id + '/' + name], run }));
+    op('start', () => ({ state: 'done', render: 'text', data: 'Scan the fixture' }));
+    op('state', () => ({ state: 'done', step: ready ? 'off' : 'start' }));
+    const save = async (token) => {
+      await ext.config.applyOperation('login', { token });
+      return { state: 'done', saved: true };
+    };
+    op('wait', () => save('fixture-secret'));
+    op('off', () => save(null));
+    ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:' + ext.id && key === 'token') ext.reload(); });
+  } });`);
+  const t = await testHost();
+  const plugins = t.host.url + '/api/plugins';
+  for (const invalid of [
+    manifest.replace('target: [token]', 'target: [missing]'),
+    manifest.replace('id: wait', 'id: start'),
+    manifest.replace('rollback: start', 'rollback: missing'),
+    manifest.replace('next: wait', 'next: missing'),
+    manifest.replace('timeout: 60', 'timeout: 0'),
+  ]) {
+    writeFileSync(yaml, invalid);
+    const response = await fetch(plugins + '/install', directoryInstall(source));
+    assert.equal(response.status, 400);
+    assert.match((await response.json()).error, /plugin\.yaml/);
+  }
+  writeFileSync(yaml, manifest);
+  const installed = await fetch(plugins + '/install', directoryInstall(source));
+  assert.equal(installed.status, 200);
+  await installed.json();
+  const projected = async () => (await (await fetch(t.host.url + '/api/config?scope=plugin:step-fixture')).json()).groups[0];
+  const login = (await projected()).fields.find((field: { key: string }) => field.key === 'login');
+  assert.equal(login.available, true);
+  assert.equal(login.actions[1].call.path, '/api/plugins/step-fixture/wait');
+  assert.equal((await projected()).fields.find((field: { key: string }) => field.key === 'unavailable').available, false);
+  const path = plugins + '/step-fixture';
+  const call = async (name: string, args = {}) => {
+    const res = await fetch(path + '/' + name, jsonInit('POST', args));
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  assert.equal((await fetch(t.host.url + '/api/config', jsonInit('PUT', { scope: 'plugin:step-fixture', updates: { token: 'ordinary write' } }))).status, 403);
+  assert.equal((await fetch(t.host.url + '/api/config', jsonInit('PUT', { scope: 'plugin:step-fixture', updates: { missing: 'x' } }))).status, 400);
+  const secretFile = join(t.home, 'secrets/step-fixture.json');
+  assert.equal(existsSync(secretFile), false);
+  assert.equal((await call('start')).render, 'text');
+  const waiting = nextReload(t.host.runtime, 'step-fixture');
+  assert.equal((await call('wait')).saved, true);
+  await waiting;
+  assertPrivateFile(secretFile);
+  const after = await projected();
+  const tokenField = after.fields.find((field: { key: string }) => field.key === 'token');
+  assert.equal(tokenField.value, null);
+  assert.equal(tokenField.hasValue, true);
+  assert.ok(!JSON.stringify(after).includes('fixture-secret'));
+  assert.equal((await call('state')).step, 'off');
+  const removing = nextReload(t.host.runtime, 'step-fixture');
+  assert.equal((await call('off')).saved, true);
+  await removing;
+  assert.equal((await call('state')).step, 'start');
+  await t.close();
+});
+
+test('configuration actions project optional topics and named choices from the operation schema', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const source = testDirectory('config-arguments-');
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: config-args
+configuration:
+  - kind: operation
+    key: route
+    target: []
+    status: { method: config_args.state }
+    actions:
+      - { id: start, label: Start, render: button, action: { method: config_args.start }, next: wait }
+      - { id: wait, label: Wait, render: polling, timeout: 60, action: { method: config_args.wait }, next: move }
+      - { id: move, label: Move, render: button, action: { method: config_args.move } }
+`);
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
+    name: ext.id, needs: ['entry'], start(ctx) {
+      const entry = ctx.get('entry');
+      const topicId = { type: 'string', description: 'Topic' };
+      const register = (name, properties, required = []) => ctx.effect(entry.op({
+        name: 'config_args.' + name, about: name, topic: 'topicId',
+        input: { type: 'object', properties, required, additionalProperties: false },
+        http: ['POST', '/api/plugins/' + ext.id + '/' + name], run: (args) => args,
+      }));
+      register('start', { topicId, extra: { type: 'number' } });
+      register('wait', { topicId });
+      register('state', { topicId });
+      register('move', {
+        topicId,
+        room: { description: 'Conversation', oneOf: [{ const: 'dm:1', title: 'Personal chat' }, { const: 'group:2' }] },
+        mode: { description: 'Mode', type: 'string', enum: ['now', 'later'] },
+      }, ['room', 'mode', 'topicId']);
+    },
+  });`);
+  const plugins = t.host.url + '/api/plugins';
+  const installed = await fetch(plugins + '/install', directoryInstall(source));
+  assert.equal(installed.status, 200);
+  const [field] = (await (await fetch(t.host.url + '/api/config?scope=plugin:config-args')).json()).groups[0].fields;
+  assert.equal(field.available, true);
+  assert.deepEqual(field.actions.map((step: { call: { ask: unknown[] } }) => step.call.ask), [
+    [{ key: 'topicId', label: 'Topic', topic: true, required: false }],
+    [],
+    [
+      { key: 'room', label: 'Conversation', topic: false, required: true, options: [
+        { value: 'dm:1', label: 'Personal chat' }, { value: 'group:2', label: 'group:2' },
+      ] },
+      { key: 'mode', label: 'Mode', topic: false, required: true, options: [
+        { value: 'now', label: 'now' }, { value: 'later', label: 'later' },
+      ] },
+      { key: 'topicId', label: 'Topic', topic: true, required: true },
+    ],
+  ]);
+  assert.deepEqual(field.statusCall.ask, []);
+  const call = (action: string, args: object) => fetch(plugins + '/config-args/' + action, jsonInit('POST', args));
+  assert.deepEqual(await (await call('start', {})).json(), {});
+  assert.equal((await call('move', { room: 'dm:1', mode: 'now' })).status, 400);
+  assert.equal((await call('move', { room: 'dm:1', mode: 'missing', topicId: 'top_other' })).status, 400);
+  const args = { room: 'dm:1', mode: 'now', topicId: 'top_other' };
+  assert.deepEqual(await (await call('move', args)).json(), args);
+});
+
+test('an installed manifest-free plugin rereads its entry when switched back on; a bare directory stays invisible', async () => {
+  const source = testDirectory('hello-source-');
+  const write = (dir: string, word: string) => writeFileSync(join(dir, 'index.js'),
+    `export default (home, { id }) => ({ name: 'hello', needs: ['entry'], start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/hello', () => ({ hello: '${word}', id }))); } });\n`);
+  write(source, 'world');
+  const t = await testHost();
+  const installed = join(t.home, 'plugins', 'hello');
+  const hello = async () => (await (await fetch(`${t.host.url}/api/hello`)).json()) as { hello: string };
+  const turn = (name: string, action: 'enable' | 'disable') =>
+    fetch(`${t.host.url}/api/plugins/${name}/switch`, jsonInit('POST', { action }));
+  assert.equal((await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(source))).status, 200);
+  assert.deepEqual(await hello(), { hello: 'world', id: 'hello' });
+  write(installed, 'again');
+  await turn('hello', 'disable');
+  assert.equal((await fetch(`${t.host.url}/api/hello`)).status, 404);
+  assert.equal((await turn('hello', 'enable')).status, 200);
+  assert.deepEqual(await hello(), { hello: 'again', id: 'hello' }, 'the file as it is now, with the host still running');
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  const servers = async () => (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat().map((s) => s.name);
+  await turn('tools', 'disable');
+  assert.deepEqual(await servers(), [], 'the plugins that need it stopped with it');
+  await turn('tools', 'enable');
+  assert.deepEqual((await servers()).sort(), ['hostlet', 'plans'], 'and came back with it');
+  assert.ok(t.host.runtime.get('tools').servers().find((s) => s.server === 'hostlet')!.tools.some((x) => x.name === 'job_start'));
+
+  mkdirSync(join(t.home, 'plugins', 'later'));
+  writeFileSync(join(t.home, 'plugins', 'later', 'index.js'), "export default { name: 'later', needs: ['entry'], start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/later', () => ({ added: 'while running' }))); } };\n");
+  assert.equal((await fetch(`${t.host.url}/api/later`)).status, 404);
+  assert.equal((await fetch(`${t.host.url}/api/plugins/scan`, { method: 'POST' })).status, 404);
+  await t.close(true);
+  const again = await testHost(t.home);
+  assert.equal((await fetch(`${again.host.url}/api/plugins/hello`)).status, 200);
+  assert.equal((await fetch(`${again.host.url}/api/plugins/later`)).status, 404, 'restart only loads registered plugins');
+  assert.deepEqual(await (await fetch(`${again.host.url}/api/hello`)).json(), { hello: 'again', id: 'hello' });
+  await again.close();
+});
+
+test('bundled packages share configuration, persistence and reloading with installed plugins', async (t) => {
+  const id = 'config-fixture', root = testDirectory('built-in-source-'), dir = join(root, 'fixture-package');
+  cpSync(new URL('./fixtures/plugin-config/', import.meta.url), dir, { recursive: true });
+  writeFileSync(join(root, 'builtin.json'), JSON.stringify({ installed: [
+    { id, version: null, source: { kind: 'builtin', path: './fixture-package' }, installedAt: 0, updatedAt: 0 },
+  ] }));
+  const unlisted = join(root, 'unlisted');
+  mkdirSync(unlisted);
+  writeFileSync(join(unlisted, 'index.mjs'), "export default { name: 'unlisted', start() {} };\n");
+  const home = openHome(['--home', testDirectory('built-in-home-')]);
+  const runtime = new Runtime(), packages = pluginPackages(home, runtime);
+  t.after(() => runtime.shutdown(true));
+  for (const plugin of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(plugin);
+  assert.deepEqual(await packages.load([], root), []);
+  await runtime.finishStart();
+  assert.ok(!runtime.list().some(({ name }) => name === 'unlisted'), 'only the shipped index registers packages');
+
+  const path = runtime.get('entry').url + '/api/plugins';
+  const get = async (subpath: string) => (await fetch(path + subpath)).json();
+  const save = (updates: Record<string, unknown>) => fetch(runtime.get('entry').url + '/api/config', jsonInit('PUT', { scope: 'plugin:' + id, updates }));
+  const projection = async () => (await (await fetch(runtime.get('entry').url + '/api/config?scope=plugin:' + id)).json()).groups[0];
+  const state = () => get('/' + id + '/state');
+  const detail = await get('/' + id);
+  const [info] = (await get('')).filter((plugin: { name: string }) => plugin.name === id);
+  assert.deepEqual(info, Object.fromEntries(Object.keys(info).map((key) => [key, detail[key]])));
+  assert.equal(info.state, 'started');
+  assert.equal(info.external, undefined);
+  assert.equal(info.hasConfig, true);
+  assert.equal(info.version, '1.0.0');
+  assert.equal(info.title, 'Configuration Fixture');
+  assert.deepEqual((await projection()).steps, [{ text: 'Configure the fixture' }]);
+  assert.equal((await projection()).fields.find((field: { key: string }) => field.key === 'endpoint').readonly, undefined);
+  const initially = await state();
+  assert.deepEqual([initially.dir, initially.endpoint, initially.settings.fixedTags, initially.configured, initially.revision],
+    [dir, 'https://example.test/default', ['first', 'second'], false, 1]);
+
+  const endpoint = 'https://example.test/edited', token = 'test-plugin-token';
+  const settings = home.path('plugins', id, 'settings.json'), secret = home.path('secrets', id + '.json');
+  const locked = {
+    fixedText: 'edited', fixedSize: '5', fixedUrl: endpoint, fixedActive: 'false', fixedMode: 'local',
+    fixedTags: '[]', fixedRows: '[]', fixedEmptyRows: '[]',
+  };
+  for (const [key, value] of Object.entries(locked)) {
+    assert.equal((await projection()).fields.find((field: { key: string }) => field.key === key).readonly, true);
+    for (const attempted of [value, null, '']) {
+      const response = await save({ endpoint, token, [key]: attempted });
+      assert.equal(response.status, 400, key);
+      assert.match((await response.json()).error, /只读/, key);
+    }
+  }
+  assert.equal(existsSync(home.path('plugins', id)), false);
+  assert.equal(existsSync(secret), false);
+  assert.deepEqual(await state(), initially);
+
+  const targets = [{ name: 'Edited', policy: 'custom' }, { name: 'Preset', policy: 'supplied' }];
+  writeFileSync(join(dir, 'revision.mjs'), 'export const revision = 2;');
+  const reloaded = nextReload(runtime, id);
+  const saved = await save({ endpoint, token, targets: JSON.stringify(targets) });
+  assert.equal(saved.status, 200);
+  const response = await saved.json();
+  assert.equal(response.saved, true);
+  const projectedAfterSave = await projection();
+  const projectedToken = projectedAfterSave.fields.find((field: { key: string }) => field.key === 'token');
+  assert.equal(projectedToken.value, null);
+  assert.equal(projectedToken.hasValue, true);
+  assert.ok(!JSON.stringify(projectedAfterSave).includes(token));
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), { endpoint, targets });
+  assert.deepEqual(JSON.parse(readFileSync(secret, 'utf8')), { token });
+  assertPrivateFile(secret);
+  await reloaded;
+  const running = await state();
+  assert.deepEqual([running.dir, running.endpoint, running.settings.targets, running.configured, running.revision],
+    [dir, endpoint, targets, true, 2]);
+
+  assert.equal((await save({ endpoint: 'https://example.test/ignored', fixedText: null })).status, 400);
+  assert.equal(JSON.parse(readFileSync(settings, 'utf8')).endpoint, endpoint);
+
+  writeFileSync(join(dir, 'revision.mjs'), 'export const revision = 3;');
+  assert.equal((await state()).revision, 2);
+  assert.equal((await fetch(path + '/' + id + '/reload', { method: 'POST' })).status, 200);
+  assert.equal((await state()).revision, 3);
+
+  const manifest = join(dir, 'plugin.yaml');
+  writeFileSync(manifest, readFileSync(manifest, 'utf8').replace('1.0.0', '1.1.0').replace('default: Fixed,', 'default: Revised,'));
+  const switchPlugin = (action: string) => fetch(path + '/' + id + '/switch', jsonInit('POST', { action }));
+  assert.equal((await switchPlugin('disable')).status, 200);
+  assert.equal((await switchPlugin('enable')).status, 200);
+  assert.equal((await get('/' + id)).version, '1.1.0');
+  assert.equal((await state()).settings.fixedText, 'Revised');
+  assert.equal((await state()).configured, true);
+
+  assert.equal((await fetch(path + '/' + id, { method: 'DELETE' })).status, 400);
+  assert.equal((await fetch(path + '/' + id + '/update', { method: 'POST' })).status, 400);
+  assert.equal((await fetch(path + '/install', directoryInstall(dir))).status, 409);
+  assert.equal((await fetch(runtime.get('entry').url + '/api/config', jsonInit('PUT', { scope: 'plugin:not-found', updates: { x: 'y' } }))).status, 404);
+  assert.equal((await fetch(runtime.get('entry').url + '/api/config', jsonInit('PUT', { scope: 'plugin:entry', updates: { x: 'y' } }))).status, 404);
+
+  // Manifest validation rejects invalid readonly declarations at the single boundary.
+  const bad = testDirectory('bad-manifest-');
+  writeFileSync(join(bad, 'index.mjs'), 'export default { name: "bad", start() {} };\n');
+  for (const [yaml, pattern] of [
+    ['pluginId: bad\nconfiguration:\n  - { key: a, kind: string, readonly: true }\n', /需要声明默认值/],
+    ['pluginId: bad\nconfiguration:\n  - { key: s, kind: secret, readonly: true }\n', /不能设为只读/],
+    ['pluginId: bad\nconfiguration:\n  - { key: r, kind: records, recordFields: [{ key: x, kind: string, readonly: true }] }\n', /只读/],
+  ] as const) {
+    writeFileSync(join(bad, 'plugin.yaml'), yaml);
+    assert.throws(() => readPluginPackage(bad), pattern);
+  }
+});
+
+test('a foundation plugin can be overridden, hot-reloaded and switched back without losing its data', async () => {
+  const id = 'topic-tools';
+  const source = testDirectory('builtin-override-source-');
+  const manifest = `pluginId: ${id}
+version: 2.0.0
+topic: { title: Fixture, summary: Override topic }
+configuration:
+  - { key: greeting, kind: string }
+  - { key: token, kind: secret }
+`;
+  const code = (revision: number) => `import assert from 'node:assert/strict';
+  import { isNativeFileName } from 'hostlet/sdk';
+  export default (home, ext) => ({ name: '${id}', needs: ['entry', 'topics'], start(ctx) {
+    assert.equal(isNativeFileName('override-fixture'), true);
+    const topic = ext.topic();
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${id}/override-fixture', () => ({
+      revision: ${revision}, topic: topic.id, greeting: ext.config.get('greeting'), hasToken: !!ext.secrets.get('token'),
+    })));
+  } });`;
+  writeFileSync(join(source, 'plugin.yaml'), manifest);
+  writeFileSync(join(source, 'index.mjs'), code(1));
+
+  let t = await testHost();
+  const topic = topicOwnership(t.topics).create({ title: 'Already bound', summary: 'Keep this topic' }, id);
+  const data = join(t.home, 'plugins', id);
+  const saved = [
+    [join(data, 'settings.json'), '{ "greeting": "from the bundled plugin" }\n'],
+    [join(t.home, 'secrets', id + '.json'), '{ "token": "test-only-token" }\n'],
+    [join(data, 'runtime-state.json'), '{ "saved": 7 }\n'],
+  ] as const;
+  for (const [file, bytes] of saved) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, bytes, { mode: 0o600 });
+  }
+  const assertData = () => {
+    for (const [file, bytes] of saved) assert.equal(readFileSync(file, 'utf8'), bytes);
+    assert.equal(t.topics.get(topic.id)?.plugin, id);
+    assert.equal(t.topics.get(topic.id)?.archivedAt, null);
+  };
+  const request = (path: string, init?: RequestInit) => fetch(`${t.host.url}/api/plugins${path}`, init);
+  const detail = async () => (await request('/' + id)).json();
+  const state = async () => (await request('/' + id + '/override-fixture')).json();
+  const index = join(t.home, 'plugins.json');
+  const override = join(data, '.override');
+  const restore = () => request('/' + id + '?purgeData=true', { method: 'DELETE' });
+  assert.equal((await request('/install', directoryInstall(source))).status, 409);
+  assert.equal(existsSync(override), false);
+  const installed = await request('/install', directoryInstall(source, true));
+  assert.equal(installed.status, 200, await installed.clone().text());
+  assert.deepEqual((await installed.json()).source, { kind: 'local-directory', path: source });
+  assert.deepEqual(await state(), { revision: 1, topic: topic.id, greeting: 'from the bundled plugin', hasToken: true });
+  assert.equal((await detail()).overrides, 'builtin');
+  assert.equal((await detail()).foundation, true, 'a local manifest without the foundation flag inherits bundled UI protection');
+  assert.equal((await detail()).topicSwitch, undefined, 'the installed path does not change the built-in default');
+  assert.equal((await (await request('')).json()).find((row: { name: string }) => row.name === id).overrides, 'builtin');
+  assertData();
+
+  writeFileSync(join(source, 'index.mjs'), code(2));
+  assert.equal((await request('/' + id + '/update', { method: 'POST' })).status, 200);
+  assert.equal((await state()).revision, 2);
+  writeFileSync(join(override, 'index.mjs'), code(3));
+  assert.equal((await request('/' + id + '/reload', { method: 'POST' })).status, 200);
+  assert.equal((await state()).revision, 3);
+
+  await t.close(true);
+  t = await testHost(t.home);
+  assert.deepEqual(t.host.problems, []);
+  assert.equal((await detail()).overrides, 'builtin');
+  assert.equal((await detail()).foundation, true);
+  assert.equal((await state()).revision, 3);
+  assert.match(readFileSync(join(t.home, 'logs', 'host.log'), 'utf8'), /插件 topic-tools 使用本地覆盖版本/);
+  assertData();
+
+  renameSync(index, index + '.saved');
+  mkdirSync(index);
+  const failed = await restore();
+  assert.equal(failed.status, 400, await failed.clone().text());
+  assert.equal((await state()).revision, 3, 'an index write failure restores the active override');
+  assert.equal((await detail()).overrides, 'builtin');
+  assertData();
+  rmSync(index, { recursive: true });
+  renameSync(index + '.saved', index);
+
+  assert.equal((await restore()).status, 200);
+  assert.equal((await detail()).overrides, undefined);
+  assert.equal((await detail()).external, undefined);
+  assert.equal((await detail()).state, 'started');
+  assert.equal((await request('/' + id + '/override-fixture')).status, 404);
+  assert.deepEqual(JSON.parse(readFileSync(index, 'utf8')), { installed: [] });
+  assert.equal(existsSync(override), false);
+  assertData();
+  assert.equal((await restore()).status, 400, 'the shipped plugin cannot be removed');
+
+  const archive = tarArchive([['package/plugin.yaml', manifest], ['package/index.mjs', code(4)]]);
+  const uploaded = await request('/install/archive?filename=override.tgz&replace=1', {
+    method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(archive),
+  });
+  assert.equal(uploaded.status, 200, await uploaded.clone().text());
+  assert.deepEqual((await uploaded.json()).source, { kind: 'local-archive', filename: 'override.tgz' });
+  assert.equal((await state()).revision, 4);
+  assert.equal((await restore()).status, 200);
+  assertData();
+  await t.close();
+});
+
+test('a previously installed root package takes precedence if its ID is now bundled', async () => {
+  const home = testDirectory('builtin-existing-install-');
+  const id = 'topic-tools';
+  const dir = join(home, 'plugins', id);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'index.mjs'), `export default { name: '${id}', title: 'Previously installed', start() {} };`);
+  writeFileSync(join(dir, 'settings.json'), '{"saved":"from the external package"}\n');
+  writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed: [
+    { id, version: null, source: { kind: 'local-archive', filename: 'old.tgz' }, installedAt: 1, updatedAt: 1 },
+  ] }));
+  const t = await testHost(home);
+  assert.deepEqual(t.host.problems, []);
+  const url = `${t.host.url}/api/plugins/${id}`;
+  const get = async () => (await fetch(url)).json();
+  const active = await get();
+  assert.equal(active.title, 'Previously installed');
+  assert.equal(active.overrides, 'builtin');
+  assert.equal(active.foundation, true);
+  assert.equal((await fetch(url, { method: 'DELETE' })).status, 200);
+  assert.equal((await get()).title, '主题工具');
+  assert.equal(existsSync(join(dir, 'index.mjs')), false);
+  assert.equal(readFileSync(join(dir, 'settings.json'), 'utf8'), '{"saved":"from the external package"}\n');
+  await t.close();
+});
+
+const PLUGIN_FIXTURE = `pluginId: fixture
+version: 1.2.0
+name: Fixture plugin
+description:
+  default: The manifest description
+  translations: { zh: 测试插件 }
+steps:
+  - Set up the plugin
+  - { text: Configure remote mode, mode: remote }
+configuration:
+  - { key: token, kind: secret, label: API token, required: true }
+  - { key: fixed, kind: string, default: Locked, readonly: true }
+  - { key: mode, kind: select, default: local, options: [{ value: local, label: Local }, { value: remote, label: Remote }] }
+  - key: endpoint
+    kind: url
+    requiredWhen: { key: mode, value: remote }
+  - { key: size, kind: number, default: 2 }
+  - { key: active, kind: boolean, default: false }
+  - { key: tags, kind: list, default: [first] }
+  - key: rows
+    kind: records
+    recordFields: [{ key: name, kind: string, required: true }, { key: flags, kind: list }]
+    recordPresets: [{ id: sample, label: Sample, value: { name: example } }]
+configurationVariants:
+  discriminator: mode
+  branches:
+    - { id: local, when: { properties: { mode: { const: local } } }, fields: [] }
+    - { id: remote, when: { properties: { mode: { const: remote } } }, fields: [endpoint] }
+runtime: { entrypoint: src/index.mjs }
+`;
+const PLUGIN_CODE = `import { version } from './version.mjs';
+export default function (home, ext) {
+  return { name: 'fixture', needs: ['entry', 'tools'], start(ctx) {
+    const settings = ext.config.all(), configured = !!ext.secrets.get('token');
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/fixture/state', () => ({ id: ext.id, dir: ext.dir, version, settings, configured })));
+    ctx.effect(ctx.get('tools').register('fixture', { name: 'fixture_read', description: 'A fixture tool', input: { type: 'object' }, run: () => ({ version }) }));
+    ctx.on('config.changed', ({ scope }) => { if (scope === 'plugin:fixture') ext.reload(); });
+  } };
+}`;
+
+test('directory installs are serialized, configure and reload, update imported code, and uninstall the registered tool and route', async () => {
+  const source = testDirectory('plugin-source-');
+  const entry = join(source, 'src', 'index.mjs');
+  mkdirSync(join(source, 'src'));
+  writeFileSync(join(source, 'plugin.yaml'), PLUGIN_FIXTURE);
+  writeFileSync(entry, PLUGIN_CODE);
+  writeFileSync(join(source, 'src', 'version.mjs'), 'export const version = 1;');
+  writeFileSync(join(source, 'settings.json'), JSON.stringify({ size: 900 }));
+  const lifecycle: { kind: Events['plugin.changed']['kind']; version?: string; state?: string; off: boolean }[] = [];
+  const t = await testHost(undefined, [{
+    name: 'inventory-observer',
+    start(ctx) {
+      const config = ctx.get('config');
+      ctx.on('plugin.changed', ({ name, kind }) => {
+        const installed = existsSync(join(t.home, 'plugins.json'))
+          ? (JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8')) as { installed: { id: string; version: string }[] }).installed
+          : [];
+        lifecycle.push({
+          kind, version: installed.find((row) => row.id === name)?.version,
+          state: ctx.runtime.list().find((plugin) => plugin.name === name)?.state,
+          off: config.get<string[]>('settings', 'plugins.disabled').includes(name),
+        });
+      });
+    },
+  }]);
+  const request = (path: string, init?: RequestInit) => fetch(t.host.url + '/api/plugins' + path, init);
+  const projection = async () => (await (await fetch(t.host.url + '/api/config?scope=plugin:fixture')).json()).groups[0];
+  const state = async () => (await request('/fixture/state')).json();
+  const get = async () => (await request('/fixture')).json();
+  const inventory = () => JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8')).installed;
+  const installed = join(t.home, 'plugins', 'fixture');
+  const secrets = join(t.home, 'secrets', 'fixture.json');
+  const settings = join(installed, 'settings.json');
+  const mcp = () => t.host.runtime.get('tools').probe('fixture');
+  const results = await Promise.all([request('/install', directoryInstall(source)), request('/install', directoryInstall(source))]);
+  assert.deepEqual(results.map((result) => result.status).sort(), [200, 409]);
+  const first = (await get());
+  assert.deepEqual([first.external, first.version, first.title, first.about, first.hasConfig], [true, '1.2.0', 'Fixture plugin', 'The manifest description', true]);
+  assert.deepEqual((await projection()).steps, [{ text: 'Set up the plugin' }, { text: 'Configure remote mode', mode: 'remote' }]);
+  assert.equal((await projection()).fields.find((field: { key: string }) => field.key === 'token').value, null);
+  assert.equal((await projection()).variants.discriminator, 'mode');
+  assert.deepEqual(inventory(), [{
+    id: 'fixture', version: '1.2.0', source: { kind: 'local-directory', path: source },
+    installedAt: first.installedAt, updatedAt: first.updatedAt,
+  }]);
+  assert.deepEqual(await state(), { id: 'fixture', dir: installed, version: 1, settings: { fixed: 'Locked', mode: 'local', size: 2, active: false, tags: ['first'] }, configured: false });
+  assert.deepEqual((await mcp()).map(({ name }) => name), ['fixture_read']);
+
+  const secret = 'test-fixture-secret';
+  const rows = [{ name: 'Example', flags: ['on'] }];
+  const save = (updates: Record<string, unknown>) => fetch(t.host.url + '/api/config', jsonInit('PUT', { scope: 'plugin:fixture', updates }));
+  assert.equal((await projection()).fields.find((field: { key: string }) => field.key === 'fixed').readonly, true);
+  const readonly = await save({ token: secret, fixed: 'edited' });
+  assert.equal(readonly.status, 400);
+  assert.match((await readonly.json()).error, /只读/);
+  assert.equal((await save({ token: secret, mode: 'unexpected' })).status, 400);
+  assert.equal((await save({ token: false })).status, 400);
+  assert.equal((await save({ rows: '[{}]' })).status, 400);
+  assert.equal(existsSync(secrets), false, 'a failed patch writes neither document');
+  const firstReload = nextReload(t.host.runtime, 'fixture');
+  assert.equal((await save({ token: secret, mode: 'remote', endpoint: 'https://example.test', size: '0', active: 'true', tags: '["next"]', rows: JSON.stringify(rows) })).status, 200);
+  await firstReload;
+  assertPrivateFile(secrets);
+  assert.deepEqual(JSON.parse(readFileSync(secrets, 'utf8')), { token: secret });
+  const configured = { mode: 'remote', endpoint: 'https://example.test', size: 0, active: true, tags: ['next'], rows };
+  assert.deepEqual(JSON.parse(readFileSync(settings, 'utf8')), configured);
+  assert.deepEqual(await state(), { id: 'fixture', dir: installed, version: 1, settings: { fixed: 'Locked', ...configured }, configured: true }, 'the running plugin read the new configuration during start');
+  const detail = await projection();
+  const detailToken = detail.fields.find((field: { key: string }) => field.key === 'token');
+  assert.equal(detailToken.value, null);
+  assert.equal(detailToken.hasValue, true);
+  assert.equal(detail.fields.find((field: { key: string }) => field.key === 'endpoint').requiredNow, true);
+  assert.ok(!JSON.stringify(detail).includes(secret));
+  const secondReload = nextReload(t.host.runtime, 'fixture');
+  assert.equal((await save({ size: null, tags: null })).status, 200);
+  await secondReload;
+  assert.deepEqual((await state()).settings, { fixed: 'Locked', ...configured, size: 2, tags: ['first'] });
+
+  writeFileSync(join(source, 'src', 'version.mjs'), 'export const version = 2;');
+  writeFileSync(join(source, 'plugin.yaml'), PLUGIN_FIXTURE.replace('1.2.0', '1.3.0'));
+  const savedSettings = readFileSync(settings, 'utf8');
+  const savedSecrets = readFileSync(secrets, 'utf8');
+  assert.equal((await request('/fixture/update', { method: 'POST' })).status, 200);
+  assert.equal((await state()).version, 2, 'the imported package module was also reloaded');
+  assert.equal(inventory()[0].version, '1.3.0');
+  assert.equal(inventory()[0].installedAt, first.installedAt);
+  assert.equal(readFileSync(settings, 'utf8'), savedSettings);
+  assert.equal(readFileSync(secrets, 'utf8'), savedSecrets);
+  writeFileSync(entry, 'export default { name: "fixture" };');
+  assert.equal((await request('/install', directoryInstall(source, true))).status, 400);
+  assert.equal((await state()).version, 2, 'an unreadable replacement leaves the previous package running');
+  assert.equal(readFileSync(settings, 'utf8'), savedSettings);
+  writeFileSync(entry, PLUGIN_CODE);
+  assert.equal((await request('/install', directoryInstall(source, true))).status, 200);
+  assert.equal(readFileSync(secrets, 'utf8'), savedSecrets);
+
+  assert.equal((await request('/tools', { method: 'DELETE' })).status, 400);
+  assert.equal((await request('/fixture', { method: 'DELETE' })).status, 200);
+  assert.equal((await request('/fixture/state')).status, 404);
+  await assert.rejects(mcp(), /没有这个服务/);
+  assert.deepEqual(inventory(), []);
+  assert.equal(existsSync(installed), false);
+  assert.equal(existsSync(secrets), true, 'the default uninstall retains only the secret file');
+  assert.equal((await request('/install', directoryInstall(source))).status, 200);
+  assert.equal((await state()).configured, true);
+  assert.equal((await request('/fixture/switch', jsonInit('POST', { action: 'disable' }))).status, 200);
+  assert.deepEqual(t.config.get('settings', 'plugins.disabled'), ['fixture']);
+  assert.equal((await request('/fixture/switch', jsonInit('POST', { action: 'disable' }))).status, 200);
+  assert.equal((await request('/fixture/switch', jsonInit('POST', { action: 'enable' }))).status, 200);
+  assert.equal((await request('/fixture/reload', { method: 'POST' })).status, 200);
+  assert.equal((await request('/fixture/switch', jsonInit('POST', { action: 'disable' }))).status, 200);
+  assert.equal((await request('/fixture?purgeData=true', { method: 'DELETE' })).status, 200);
+  assert.deepEqual(t.config.get('settings', 'plugins.disabled'), []);
+  assert.equal(existsSync(secrets), false);
+  assert.deepEqual(lifecycle.map(({ kind }) => kind), [
+    'installed', 'configured', 'reloaded', 'configured', 'reloaded', 'updated', 'updated', 'uninstalled', 'installed',
+    'disabled', 'enabled', 'reloaded', 'disabled', 'uninstalled',
+  ]);
+  assert.deepEqual(lifecycle[5], { kind: 'updated', version: '1.3.0', state: 'started', off: false });
+  assert.deepEqual(lifecycle[9], { kind: 'disabled', version: '1.3.0', state: 'stopped', off: true });
+  assert.deepEqual(lifecycle[10], { kind: 'enabled', version: '1.3.0', state: 'started', off: false });
+  assert.deepEqual(lifecycle.at(-1), { kind: 'uninstalled', version: undefined, state: undefined, off: false });
+  await t.close();
+});
+
+
+test('plugin.yaml validates a declared plugin topic', () => {
+  const dir = testDirectory('topic-manifest-');
+  writeFileSync(join(dir, 'index.mjs'), 'export default { name: "topicfix", start() {} };\n');
+  writeFileSync(join(dir, 'plugin.yaml'), `pluginId: topicfix
+topic:
+  title: Fixture Hub
+  summary: Owned by the fixture.
+  pinned: true
+  view: { main: fixture.board, panel: chat, args: { defaultScope: all } }
+`);
+  assert.deepEqual(readPluginPackage(dir).manifest?.topic, {
+    title: 'Fixture Hub', summary: 'Owned by the fixture.', pinned: true,
+    view: { main: 'fixture.board', panel: 'chat', args: { defaultScope: 'all' } },
+  });
+  for (const [yaml, pattern] of [
+    ['pluginId: topicfix\ntopic: { title: x }\n', /topic\.summary/],
+    ['pluginId: topicfix\ntopic: { title: "", summary: x }\n', /topic/],
+    ['pluginId: topicfix\ntopic: { title: x, summary: y, view: { panel: chat } }\n', /topic\.view\.main/],
+  ] as const) {
+    writeFileSync(join(dir, 'plugin.yaml'), yaml);
+    assert.throws(() => readPluginPackage(dir), pattern);
+  }
+});
+
+test('a plugin topic is created once, survives edits, follows trash rules, and is not editable as a topic field', async () => {
+  const source = testDirectory('topic-plugin-source-');
+  mkdirSync(join(source, 'src'));
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: topicfix
+topic:
+  title: Fixture Hub
+  summary: Owned by the fixture.
+  pinned: true
+  view:
+    main: fixture.board
+    panel: chat
+    args: { defaultScope: all }
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
+  name: 'topicfix', needs: ['entry', 'topics'], start(ctx) {
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/topicfix/topic', () => ext.topic()));
+  }
+});
+`);
+  const t = await testHost();
+  const install = () => fetch(`${t.host.url}/api/plugins/install`, directoryInstall(source));
+  assert.equal((await install()).status, 200);
+  assert.equal(t.topics.all().some((topic) => topic.plugin === 'topicfix'), false, 'installing alone does not create the topic');
+  assert.equal('bindPlugin' in t.topics, false, 'the public topics service has no ownership write entry');
+  assert.equal('bind' in t.topics, false);
+
+  const read = async () => {
+    const response = await fetch(`${t.host.url}/api/plugins/topicfix/topic`);
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text);
+  };
+  const first = await read();
+  const system = t.topics.all().find((topic) => topic.system === true && topic.deletedAt === null);
+  assert.ok(system, 'the host creates the system parent topic on demand');
+  assert.equal(system.title, '系统');
+  assert.equal(system.parentId, null);
+  assert.equal(system.pinned, false);
+  assert.equal(system.plugin, undefined);
+  assert.equal(first.title, 'Fixture Hub');
+  assert.equal(first.plugin, 'topicfix');
+  assert.equal(first.parentId, system.id);
+  assert.equal(first.pinned, true);
+  assert.deepEqual(first.view, { main: 'fixture.board', panel: 'chat', args: { defaultScope: 'all' } });
+  assert.equal(t.topics.summary(first.id), 'Owned by the fixture.');
+  assert.equal(JSON.parse(readFileSync(join(t.home, 'topics', first.id, 'topic.json'), 'utf8')).plugin, 'topicfix');
+  const about = await fetch(`${t.host.url}/api/topics/${first.id}/about`).then((response) => response.json());
+  assert.equal(about.topic.plugin, 'topicfix', 'topic_about exposes the read-only maintainer field');
+  const create = await fetch(`${t.host.url}/api/topics`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'not owned', plugin: 'topicfix' }),
+  });
+  assert.equal(create.status, 400, 'topic_create does not expose the host-only plugin field');
+
+  const parent = t.topics.create({ title: 'parent' });
+  t.topics.update(first.id, { title: 'Renamed fixture', parentId: parent.id });
+  assert.equal((await read()).id, first.id, 'an already bound topic is returned as-is');
+  assert.equal((await read()).title, 'Renamed fixture', 'rename and move do not change the binding');
+
+  t.topics.archive(first.id);
+  const archived = await read();
+  assert.equal(archived.id, first.id);
+  assert.notEqual(archived.archivedAt, null, 'an archived bound topic is returned as-is');
+  t.topics.unarchive(first.id);
+
+  const patch = await fetch(`${t.host.url}/api/topics/${first.id}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ plugin: 'other' }),
+  });
+  assert.equal(patch.status, 400, 'topic_update does not expose the host-only plugin field');
+  assert.equal(t.topics.get(first.id)!.plugin, 'topicfix');
+
+  t.topics.remove(first.id);
+  const recreated = await read();
+  assert.notEqual(recreated.id, first.id);
+  assert.equal(t.topics.get(first.id)!.plugin, undefined, 'the trashed binding is cleared');
+  assert.equal(t.topics.get(recreated.id)!.plugin, 'topicfix');
+
+  const plainDir = testDirectory('plain-topic-');
+  writeFileSync(join(plainDir, 'plugin.yaml'), 'pluginId: plaintopic\nruntime: { entrypoint: index.mjs }\n');
+  writeFileSync(join(plainDir, 'index.mjs'), 'export default (_h, ext) => ({ name: "plaintopic", start() { ext.topic(); } });\n');
+  const plainInstall = await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(plainDir)).then((r) => r.json());
+  assert.equal(plainInstall.state, 'failed');
+  assert.match(plainInstall.error, /没有.*声明 topic/);
+
+  const ownership = topicOwnership(t.topics);
+  assert.equal(typeof ownership.bind, 'function');
+  assert.throws(() => topicOwnership({} as never), /归属入口/);
+
+  const current = t.topics.get(recreated.id)!;
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix?purgeData=true`, { method: 'DELETE' })).status, 200);
+  assert.notEqual(t.topics.get(current.id)!.archivedAt, null, 'uninstall archives the bound topic even with purgeData');
+  assert.equal(t.topics.get(current.id)!.plugin, 'topicfix', 'the binding is retained through uninstall');
+  assert.equal((await install()).status, 200);
+  assert.equal(t.topics.get(current.id)!.archivedAt, null, 'reinstall unarchives the same bound topic');
+  assert.equal(t.topics.get(current.id)!.plugin, 'topicfix');
+  await t.close();
+});
+
+test('the public topics service ignores ownership fields passed by an external plugin', async () => {
+  const source = testDirectory('ownership-probe-');
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: ownershipprobe
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(source, 'index.mjs'), `export default () => ({
+  name: 'ownershipprobe', needs: ['topics'], start(ctx) {
+    const topics = ctx.get('topics');
+    const topic = topics.create({ title: 'public service probe', plugin: 'ownershipprobe', system: true });
+    topics.update(topic.id, { plugin: 'ownershipprobe', system: true });
+  }
+});
+`);
+  const t = await testHost();
+  assert.equal((await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(source))).status, 200);
+  const topic = t.topics.all().find((one) => one.title === 'public service probe');
+  assert.ok(topic);
+  assert.equal(topic.plugin, undefined, 'an extra create field does not become ownership');
+  assert.equal(topic.system, undefined, 'an extra create field does not become system container ownership');
+  const stored = JSON.parse(readFileSync(join(t.home, 'topics', topic.id, 'topic.json'), 'utf8'));
+  assert.equal('plugin' in stored, false, 'topic.json does not gain a plugin field from create or update');
+  assert.equal('system' in stored, false, 'topic.json does not gain a system field from create or update');
+  await t.close();
+});
+
+test('topic objects expose plugin ownership as read-only through the public service', async () => {
+  const source = testDirectory('ownership-readonly-');
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: ownerreturn
+topic: { title: Readonly Hub, summary: Owned by the fixture. }
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
+  name: 'ownerreturn', needs: ['entry', 'topics'], start(ctx) {
+    const topics = ctx.get('topics');
+    const boundId = ext.topic().id;
+    const plainId = topics.create({ title: 'unowned readonly probe' }).id;
+    const outcome = { boundId, plainId };
+    for (const [key, id] of [['bound', boundId], ['plain', plainId]]) {
+      try {
+        topics.get(id).plugin = 'fixture-return';
+        outcome[key] = 'assigned';
+      } catch (error) {
+        outcome[key] = error instanceof TypeError ? 'TypeError' : String(error);
+      }
+    }
+    topics.update(boundId, { title: 'Readonly renamed' });
+    topics.update(plainId, { title: 'Unowned renamed' });
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/ownerreturn/probe', () => outcome));
+  }
+});
+`);
+  const t = await testHost();
+  assert.equal((await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(source))).status, 200);
+  const probe = await fetch(`${t.host.url}/api/plugins/ownerreturn/probe`).then((response) => response.json());
+  assert.equal(probe.bound, 'TypeError');
+  assert.equal(probe.plain, 'TypeError');
+  assert.equal(t.topics.get(probe.boundId)!.plugin, 'ownerreturn');
+  assert.equal(t.topics.get(probe.plainId)!.plugin, undefined);
+  const ownedDisk = JSON.parse(readFileSync(join(t.home, 'topics', probe.boundId, 'topic.json'), 'utf8'));
+  const plainDisk = JSON.parse(readFileSync(join(t.home, 'topics', probe.plainId, 'topic.json'), 'utf8'));
+  assert.equal(ownedDisk.title, 'Readonly renamed');
+  assert.equal(ownedDisk.plugin, 'ownerreturn');
+  assert.equal(plainDisk.title, 'Unowned renamed');
+  assert.equal('plugin' in plainDisk, false);
+
+  await t.close(true);
+  const reopened = await testHost(t.home);
+  assert.equal(reopened.topics.get(probe.boundId)!.plugin, 'ownerreturn', 'the binding survives a restart without becoming a writable field');
+  assert.equal(reopened.topics.get(probe.plainId)!.plugin, undefined);
+  assert.throws(() => Object.defineProperty(reopened.topics.get(probe.boundId)!, 'plugin', { value: 'fixture-return' }), TypeError);
+  reopened.topics.update(probe.boundId, { title: 'Readonly after restart' });
+  assert.equal(JSON.parse(readFileSync(join(t.home, 'topics', probe.boundId, 'topic.json'), 'utf8')).plugin, 'ownerreturn');
+  await reopened.close();
+});
+
+async function withBlockedTopicCreation(home: string, run: () => Promise<void>) {
+  const root = join(home, 'topics');
+  const saved = join(home, 'saved-topics');
+  renameSync(root, saved);
+  try {
+    writeFileSync(root, '', { flag: 'wx' });
+    await run();
+  } finally {
+    rmSync(root, { force: true });
+    renameSync(saved, root);
+  }
+}
+
+test('a failed replacement keeps the trashed binding, and the next success clears it', async () => {
+  const source = testDirectory('trash-retry-source-');
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: trashretry
+topic: { title: Retry Hub, summary: Owned by the fixture. }
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
+  name: 'trashretry', needs: ['entry'], start(ctx) {
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/trashretry/topic', () => ext.topic()));
+  }
+});
+`);
+  const t = await testHost();
+  assert.equal((await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(source))).status, 200);
+  const read = async () => {
+    const response = await fetch(`${t.host.url}/api/plugins/trashretry/topic`);
+    return { status: response.status, body: await response.text() };
+  };
+  const first = JSON.parse((await read()).body);
+  t.topics.remove(first.id);
+  await withBlockedTopicCreation(t.home, async () => {
+    const failed = await read();
+    assert.notEqual(failed.status, 200, 'the replacement topic cannot be created while the topics directory is unavailable');
+    assert.equal(t.topics.get(first.id)!.plugin, 'trashretry', 'a failed creation leaves the old trashed binding in place');
+  });
+  const retry = await read();
+  assert.equal(retry.status, 200, retry.body);
+  const replacement = JSON.parse(retry.body);
+  assert.notEqual(replacement.id, first.id);
+  assert.equal(t.topics.get(first.id)!.plugin, undefined, 'the successful replacement clears the old trashed binding');
+  assert.equal(t.topics.get(replacement.id)!.plugin, 'trashretry');
+  await t.close();
+});
+
+test('plugin topics group under the host-maintained system topic, respect user edits, recreate from trash, and fall back to root when archived or at maxDepth', async () => {
+  const makePlugin = (id: string, title: string, pinned = false) => {
+    const source = testDirectory(`${id}-source-`);
+    writeFileSync(join(source, 'plugin.yaml'), `pluginId: ${id}
+topic:
+  title: ${title}
+  summary: Owned by ${id}.
+  pinned: ${pinned}
+runtime: { entrypoint: index.mjs }
+`);
+    writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
+  name: '${id}', needs: ['entry', 'topics'], start(ctx) {
+    ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${id}/topic', () => ext.topic()));
+  }
+});
+`);
+    return source;
+  };
+
+  const t = await testHost();
+  const readTopic = async (id: string) => {
+    const response = await fetch(`${t.host.url}/api/plugins/${id}/topic`);
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    return JSON.parse(text) as { id: string; parentId: string | null; title: string; plugin?: string; pinned: boolean; archivedAt: number | null };
+  };
+
+  // Built-in plugins that call ext.topic() at startup share one host-maintained system parent topic.
+  const system = t.topics.all().find((topic) => topic.system === true && topic.deletedAt === null)!;
+  assert.ok(system);
+  assert.equal(system.title, '系统');
+  assert.equal(system.parentId, null);
+  assert.equal(system.pinned, false);
+  assert.equal(system.plugin, undefined);
+  assert.equal(JSON.parse(readFileSync(join(t.home, 'topics', system.id, 'topic.json'), 'utf8')).system, true);
+  assert.equal(t.topics.all().filter((topic) => topic.system === true).length, 1);
+  assert.equal(t.topics.all().find((topic) => topic.plugin === 'signals')?.parentId, system.id);
+  assert.equal(t.topics.all().find((topic) => topic.plugin === 'model-profiles')?.parentId, system.id);
+
+  // The system marker is host-only: rejected by HTTP create/update and read-only on topic objects.
+  const createSystem = await fetch(`${t.host.url}/api/topics`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title: 'spoof', system: true }),
+  });
+  assert.equal(createSystem.status, 400, 'topic_create does not expose the host-only system field');
+  const patchSystem = await fetch(`${t.host.url}/api/topics/${system.id}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ system: false }),
+  });
+  assert.equal(patchSystem.status, 400, 'topic_update does not expose the host-only system field');
+  assert.throws(() => { (t.topics.get(system.id) as unknown as { system: boolean }).system = false; }, TypeError);
+  assert.equal(t.topics.get(system.id)!.system, true);
+
+  // Renaming, moving, and pinning the system topic keeps its system marker; newly created plugin topics land under it.
+  const container = t.topics.create({ title: 'Workspace' });
+  t.topics.update(system.id, { title: 'System', parentId: container.id, pinned: true });
+  await installFixture(t, makePlugin('alpha', 'Alpha Hub', true));
+  const alpha = await readTopic('alpha');
+  assert.equal(alpha.parentId, system.id);
+  assert.equal(alpha.pinned, true);
+
+  // Moving a plugin topic out to root is preserved across subsequent ext.topic() calls.
+  t.topics.update(alpha.id, { parentId: null });
+  assert.equal((await readTopic('alpha')).parentId, null);
+
+  // Archiving the system topic causes newly created plugin topics to fall back to root and write a host log line.
+  t.topics.archive(system.id, 'owner');
+  await installFixture(t, makePlugin('beta', 'Beta Hub'));
+  const beta = await readTopic('beta');
+  assert.equal(beta.parentId, null, 'an archived system topic falls back to top-level creation');
+  const archivedLog = readFileSync(join(t.home, 'logs', 'host.log'), 'utf8');
+  assert.match(archivedLog, new RegExp(`系统主题 ${system.id} 已归档，插件 beta 的主题改建在顶层`));
+  t.topics.unarchive(system.id, 'owner');
+
+  // When the system topic sits at topics.maxDepth, newly created plugin topics fall back to root and log it.
+  // System is currently at depth 2 (Workspace -> System). Lowering maxDepth to 2 leaves no room for children.
+  t.config.set('settings', 'topics.maxDepth', 2);
+  await installFixture(t, makePlugin('gamma', 'Gamma Hub'));
+  const gamma = await readTopic('gamma');
+  assert.equal(gamma.parentId, null, 'a system topic at maxDepth falls back to top-level creation');
+  const depthLog = readFileSync(join(t.home, 'logs', 'host.log'), 'utf8');
+  assert.match(depthLog, new RegExp(`系统主题 ${system.id} 位于第 2 层，已达最大层级 2，插件 gamma 的主题改建在顶层`));
+  t.config.set('settings', 'topics.maxDepth', 5);
+
+  // Trashing the system topic: calling ext.topic() on an already-bound live topic elsewhere does NOT recreate it.
+  t.topics.remove(system.id, 'owner');
+  assert.equal((await readTopic('alpha')).id, alpha.id);
+  assert.equal(t.topics.all().some((topic) => topic.system === true && topic.deletedAt === null), false);
+
+  // If recreating the system topic fails, the trashed marker is kept until recreation succeeds.
+  await installFixture(t, makePlugin('delta', 'Delta Hub'));
+  await withBlockedTopicCreation(t.home, async () => {
+    const failed = await fetch(`${t.host.url}/api/plugins/delta/topic`);
+    assert.notEqual(failed.status, 200);
+    assert.equal(t.topics.get(system.id)!.system, true, 'a failed system recreation preserves the trashed marker');
+  });
+  const delta = await readTopic('delta');
+  const recreatedSystem = t.topics.all().find((topic) => topic.system === true && topic.deletedAt === null)!;
+  assert.ok(recreatedSystem);
+  assert.notEqual(recreatedSystem.id, system.id);
+  assert.equal(recreatedSystem.title, '系统');
+  assert.equal(recreatedSystem.parentId, null);
+  assert.equal(t.topics.get(system.id)!.system, undefined, 'the trashed system topic loses its marker once replaced');
+  assert.equal(delta.parentId, recreatedSystem.id);
+
+  // The system marker survives a restart and stays read-only on reload.
+  await t.close(true);
+  const reopened = await testHost(t.home);
+  assert.equal(reopened.topics.get(recreatedSystem.id)!.system, true);
+  assert.throws(() => Object.defineProperty(reopened.topics.get(recreatedSystem.id)!, 'system', { value: false }), TypeError);
+  await reopened.close();
+});
+
+test('signals creates a fresh declared topic instead of adopting a legacy file, which stays in place', async () => {
+  const t = await testHost();
+  const original = t.topics.all().find((topic) => topic.plugin === 'signals');
+  assert.ok(original, 'signals declares and binds its topic at startup');
+  topicOwnership(t.topics).bind(original.id, null);
+  const legacy = t.topics.create({ title: 'Legacy signals' });
+  mkdirSync(join(t.home, 'plugins', 'signals'), { recursive: true });
+  const legacyFile = join(t.home, 'plugins', 'signals', 'topic.json');
+  writeFileSync(legacyFile, JSON.stringify({ id: legacy.id }));
+  const response = await fetch(`${t.host.url}/api/plugins/signals/reload`, { method: 'POST' });
+  assert.equal(response.status, 200, await response.text());
+  assert.equal(t.topics.get(legacy.id)!.plugin, undefined, 'the legacy topic is not adopted');
+  assert.equal(existsSync(legacyFile), true, 'the legacy pointer file is left for the offline cutover');
+  const rebound = t.topics.all().find((topic) => topic.plugin === 'signals' && topic.deletedAt === null);
+  assert.ok(rebound);
+  assert.notEqual(rebound.id, legacy.id);
+  assert.notEqual(rebound.id, original.id);
+  await t.close();
+});
+
+const topicFixtureSource = (version: string) => {
+  const source = testDirectory(`topicfix-v${version}-`);
+  writeFileSync(join(source, 'plugin.yaml'), `pluginId: topicfix
+version: ${version}
+topic:
+  title: Fixture Hub
+  summary: Owned by the fixture.
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
+  name: 'topicfix', needs: ['entry', 'topics'], version: '${version}', start(ctx) { ext.topic(); }
+});
+`);
+  return source;
+};
+
+const installFixture = async (t: Awaited<ReturnType<typeof testHost>>, source: string, replace = false) => {
+  const response = await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(source, replace));
+  assert.equal(response.status, 200, await response.text());
+};
+
+test('an overwrite update never touches topics: an owner-archived bound topic stays archived', async () => {
+  const t = await testHost();
+  await installFixture(t, topicFixtureSource('0.1.0'));
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  assert.ok(bound);
+  t.topics.archive(bound.id, 'owner');
+  await installFixture(t, topicFixtureSource('0.2.0'), true);
+  const after = t.topics.get(bound.id)!;
+  assert.notEqual(after.archivedAt, null, 'the owner archive is not lifted by an overwrite update');
+  assert.equal(t.topics.all().filter((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null).length, 1);
+  const detail = await fetch(`${t.host.url}/api/plugins/topicfix`).then((response) => response.json());
+  assert.equal(detail.version, '0.2.0');
+  await t.close();
+});
+
+test('an overwrite update below an archived parent keeps versions, files and the bound topic consistent', async () => {
+  const t = await testHost();
+  const v1 = topicFixtureSource('0.1.0');
+  await installFixture(t, v1);
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  const parent = t.topics.create({ title: 'Archived parent' });
+  t.topics.update(bound.id, { parentId: parent.id });
+  t.topics.archive(parent.id, 'owner');
+  assert.notEqual(t.topics.get(bound.id)!.archivedAt, null);
+
+  const v2 = topicFixtureSource('0.2.0');
+  await installFixture(t, v2, true);
+  assert.equal(t.topics.all().filter((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null).length, 1, 'no second bound topic is created');
+  const topic = t.topics.get(bound.id)!;
+  assert.notEqual(topic.archivedAt, null);
+  const detail = await fetch(`${t.host.url}/api/plugins/topicfix`).then((response) => response.json());
+  assert.equal(detail.version, '0.2.0', 'the in-memory registration reports the new version');
+  assert.equal(detail.state, 'started');
+  const index = JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8'));
+  assert.equal(index.installed.find((row: { id: string }) => row.id === 'topicfix').version, '0.2.0', 'plugins.json persists the new version');
+  assert.match(readFileSync(join(t.home, 'plugins', 'topicfix', 'index.mjs'), 'utf8'), /version: '0\.2\.0'/, 'the installed files are the new package');
+  await t.close();
+});
+
+test('reinstall unarchives the topic that its own uninstall archived, keeping the id', async () => {
+  const t = await testHost();
+  const source = topicFixtureSource('0.1.0');
+  await installFixture(t, source);
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix`, { method: 'DELETE' })).status, 200);
+  assert.notEqual(t.topics.get(bound.id)!.archivedAt, null);
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'plugin:topicfix');
+  await installFixture(t, source);
+  assert.equal(t.topics.get(bound.id)!.archivedAt, null, 'the uninstall archive is lifted symmetrically');
+  assert.equal(t.topics.get(bound.id)!.plugin, 'topicfix');
+  await t.close();
+});
+
+test('reinstall keeps the topic archived when the new plugin start fails', async () => {
+  const t = await testHost();
+  await installFixture(t, topicFixtureSource('0.1.0'));
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix`, { method: 'DELETE' })).status, 200);
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'plugin:topicfix');
+
+  const failing = testDirectory('topicfix-start-fails-');
+  writeFileSync(join(failing, 'plugin.yaml'), `pluginId: topicfix
+version: 0.2.0
+topic:
+  title: Fixture Hub
+  summary: Owned by the fixture.
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(failing, 'index.mjs'), `export default () => ({
+  name: 'topicfix', version: '0.2.0', start() { throw new Error('fixture start failed'); }
+});
+`);
+  const response = await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(failing));
+  assert.equal(response.status, 200, await response.text());
+  assert.equal(t.host.runtime.list().find((plugin) => plugin.name === 'topicfix')?.state, 'failed');
+  assert.notEqual(t.topics.get(bound.id)!.archivedAt, null, 'a failed start does not restore the archived topic');
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'plugin:topicfix');
+  assert.equal(t.topics.get(bound.id)!.plugin, 'topicfix');
+  await t.close();
+});
+
+test('reinstall commits the package even when topic recovery cannot inspect archive history', async () => {
+  const t = await testHost();
+  await installFixture(t, topicFixtureSource('0.1.0'));
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix`, { method: 'DELETE' })).status, 200);
+  assert.notEqual(t.topics.get(bound.id)!.archivedAt, null);
+  appendFileSync(join(t.home, 'topics', 'tree-log.jsonl'), '{truncated\n');
+
+  const response = await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(topicFixtureSource('0.2.0')));
+  assert.equal(response.status, 200, await response.text());
+  const detail = await fetch(`${t.host.url}/api/plugins/topicfix`).then((one) => one.json());
+  assert.equal(detail.version, '0.2.0');
+  assert.equal(detail.state, 'started');
+  const index = JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8'));
+  assert.equal(index.installed.find((row: { id: string }) => row.id === 'topicfix').version, '0.2.0');
+  assert.match(readFileSync(join(t.home, 'plugins', 'topicfix', 'index.mjs'), 'utf8'), /version: '0\.2\.0'/);
+  assert.notEqual(t.topics.get(bound.id)!.archivedAt, null, 'the unreadable archive history only stops topic recovery');
+  assert.equal(t.topics.get(bound.id)!.plugin, 'topicfix');
+  await t.close();
+});
+
+test('reinstall does not unarchive a topic the owner archived before uninstalling', async () => {
+  const t = await testHost();
+  const source = topicFixtureSource('0.1.0');
+  await installFixture(t, source);
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  t.topics.archive(bound.id, 'owner');
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix`, { method: 'DELETE' })).status, 200);
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'owner', 'the uninstall does not archive an already archived topic');
+  await installFixture(t, source);
+  assert.notEqual(t.topics.get(bound.id)!.archivedAt, null, 'an owner archive survives reinstall');
+  assert.equal(t.topics.get(bound.id)!.plugin, 'topicfix');
+  await t.close();
+});
+
+test('a failed reinstall re-archives the topic it had unarchived, symmetric with the rollback', async () => {
+  const t = await testHost();
+  const source = topicFixtureSource('0.1.0');
+  await installFixture(t, source);
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix`, { method: 'DELETE' })).status, 200);
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'plugin:topicfix');
+
+  const broken = testDirectory('topicfix-broken-');
+  writeFileSync(join(broken, 'plugin.yaml'), `pluginId: topicfix
+version: 0.2.0
+topic:
+  title: Fixture Hub
+  summary: Owned by the fixture.
+runtime: { entrypoint: index.mjs }
+`);
+  writeFileSync(join(broken, 'index.mjs'), `export default () => { throw new Error('broken on purpose'); };
+`);
+  const response = await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(broken));
+  assert.notEqual(response.status, 200, 'the reinstall of a broken package fails');
+  const topic = t.topics.get(bound.id)!;
+  assert.notEqual(topic.archivedAt, null, 'the topic is archived again after the rollback');
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'plugin:topicfix', 'the re-archive is signed by the plugin');
+  assert.equal(topic.plugin, 'topicfix');
+  const index = JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8'));
+  assert.equal(index.installed.some((row: { id: string }) => row.id === 'topicfix'), false, 'plugins.json has no record of the failed install');
+  await t.close();
+});
+
+test('reinstall below an archived parent logs the unarchive failure and still finishes the install', async () => {
+  const t = await testHost();
+  const v1 = topicFixtureSource('0.1.0');
+  await installFixture(t, v1);
+  const bound = t.topics.all().find((topic) => topic.plugin === 'topicfix' && topic.deletedAt === null)!;
+  const parent = t.topics.create({ title: 'Archived parent' });
+  t.topics.update(bound.id, { parentId: parent.id });
+  assert.equal((await fetch(`${t.host.url}/api/plugins/topicfix`, { method: 'DELETE' })).status, 200);
+  assert.equal(topicOwnership(t.topics).archivedBy(bound.id), 'plugin:topicfix');
+  t.topics.archive(parent.id, 'owner');
+
+  const v2 = topicFixtureSource('0.2.0');
+  await installFixture(t, v2);
+  const topic = t.topics.get(bound.id)!;
+  assert.notEqual(topic.archivedAt, null, 'the topic stays archived when unarchiving is impossible');
+  assert.equal(topic.plugin, 'topicfix');
+  assert.equal(t.topics.all().filter((one) => one.plugin === 'topicfix' && one.deletedAt === null).length, 1, 'no second bound topic is created');
+  const detail = await fetch(`${t.host.url}/api/plugins/topicfix`).then((response) => response.json());
+  assert.equal(detail.version, '0.2.0');
+  assert.equal(detail.state, 'started');
+  const index = JSON.parse(readFileSync(join(t.home, 'plugins.json'), 'utf8'));
+  assert.equal(index.installed.find((row: { id: string }) => row.id === 'topicfix').version, '0.2.0');
+  assert.match(readFileSync(join(t.home, 'plugins', 'topicfix', 'index.mjs'), 'utf8'), /version: '0\.2\.0'/);
+  await t.close();
+});
+
+test('an offline archive on this machine installs by path and keeps working after the file is gone', async () => {
+  const t = await testHost();
+  const dir = testDirectory('hostlet-archive-');
+  const file = join(dir, 'bypath.tar.gz');
+  writeFileSync(file, tarArchive([['package/index.mjs', 'export default { name: "bypath", start() {} };']]));
+  const install = (source: { kind: string; path: string }, replace?: boolean) =>
+    fetch(`${t.host.url}/api/plugins/install`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ source, ...(replace ? { replace } : {}) }) });
+  assert.equal((await install({ kind: 'local-archive', path: 'bypath.tgz' })).status, 400);
+  assert.equal((await install({ kind: 'local-archive', path: join(dir, 'missing.tgz') })).status, 400);
+  const done = await install({ kind: 'local-archive', path: file });
+  assert.equal(done.status, 200, JSON.stringify(await done.clone().json()));
+  assert.deepEqual((await done.json()).source, { kind: 'local-archive', filename: 'bypath.tar.gz' });
+  assert.equal((await install({ kind: 'local-archive', path: file })).status, 409);
+  // A valid package that grew past the limit after it was picked is refused, and its plugin is not registered.
+  const big = join(dir, 'grown.tgz');
+  writeFileSync(big, tarArchive([['package/index.mjs', 'export default { name: "grown", start() {} };']]));
+  appendFileSync(big, Buffer.alloc(PLUGIN_ARCHIVE_LIMIT));
+  assert.equal((await install({ kind: 'local-archive', path: big })).status, 413);
+  // A picked path that became a directory is a bad source, not a server error.
+  const swapped = join(dir, 'swapped.tgz');
+  mkdirSync(swapped);
+  assert.equal((await install({ kind: 'local-archive', path: swapped })).status, 400);
+  const listed = await fetch(`${t.host.url}/api/plugins`).then((response) => response.json()) as { name: string }[];
+  assert.equal(listed.some((plugin) => plugin.name === 'grown'), false);
+  assert.equal(existsSync(join(t.home, 'plugins', 'grown')), false);
+  rmSync(dir, { recursive: true, force: true });
+  const reload = await fetch(`${t.host.url}/api/plugins/bypath/reload`, { method: 'POST' });
+  assert.equal(reload.status, 200, JSON.stringify(await reload.clone().json()));
+  assert.equal((await fetch(`${t.host.url}/api/plugins/bypath/update`, { method: 'POST' })).status, 400);
+  await t.close();
+});
+
+test('offline archives strip the package prefix and reject out-of-directory paths and links before installing', async () => {
+  const t = await testHost();
+  const { url } = t.host;
+  const path = '/api/plugins/install/archive?filename=offline.tgz';
+  const headers = { 'content-type': 'application/octet-stream' };
+  const send = (entries: Parameters<typeof tarArchive>[0], suffix = '') =>
+    fetch(url + path + suffix, { method: 'POST', headers, body: tarArchive(entries) });
+  const prefix: Parameters<typeof tarArchive>[0] = [['package/index.mjs', 'export default { name: "offline", start() {} };']];
+  assert.equal((await plainFetch(url + path, { method: 'POST', headers, body: tarArchive(prefix) })).status, 403);
+  for (const entry of [['package/../out', 'no'], ['/outside', 'no'], ['package/link', '', '2']] as const) {
+    assert.equal((await send([...prefix, [...entry]])).status, 400);
+  }
+  assert.equal(existsSync(join(t.home, 'plugins', 'offline')), false);
+  const install = await send(prefix);
+  assert.equal(install.status, 200, JSON.stringify(await install.clone().json()));
+  assert.deepEqual((await install.json()).source, { kind: 'local-archive', filename: 'offline.tgz' });
+  assert.equal(existsSync(join(t.home, 'plugins', 'offline', 'index.mjs')), true);
+  assert.equal((await send(prefix)).status, 409);
+  assert.equal((await send(prefix, '&replace=1')).status, 200);
+  assert.equal((await fetch(url + '/api/plugins/offline/update', { method: 'POST' })).status, 400);
+  assert.equal((await send([['package/plugin.yaml', 'pluginId: offline\nruntime: { entrypoint: ../index.mjs }'], ...prefix], '&replace=1')).status, 400);
+  // PAX extended headers (e.g. macOS bsdtar metadata / long paths) and AppleDouble files are accepted safely; PAX path traversal is rejected.
+  const paxLine = (record: string) => {
+    const body = `${record}\n`;
+    const len = Buffer.byteLength(body) + String(Buffer.byteLength(body) + 4).length + 1;
+    return `${len} ${body}`;
+  };
+  assert.equal((await send([
+    ['PaxHeader/ignored', paxLine('mtime=1700000000.123456') + paxLine('path=package/index.mjs'), 'x'],
+    ['package/truncated', 'export default { name: "offline", start() {} };'],
+    ['._package', 'appledouble'],
+  ], '&replace=1')).status, 200);
+  assert.equal((await send([
+    ['PaxHeader/evil', paxLine('path=package/../evil.mjs'), 'x'],
+    ['package/ok.mjs', 'no'],
+    ...prefix,
+  ], '&replace=1')).status, 400);
+  assert.equal((await fetch(url + '/api/plugins/offline')).status, 200);
+  await t.close();
+});
+
+test('an API key is a protocol, an endpoint and the key, kept once; a member names it, its adapter is handed it and lists the models it can use', async () => {
+  const t = await testHost();
+  const { readFileSync } = await import('node:fs');
+  const { createServer } = await import('node:http');
+  // Stands for a vendor: answers the models question of the OpenAI protocol, for the right key only.
+  const vendor = createServer((req, res) => {
+    const ok = req.url === '/v1/models' && req.headers.authorization === 'Bearer sk-secret';
+    res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(ok ? { data: [{ id: 'model-b', context_length: 262144 }, { id: 'model-a' }] } : { error: 'bad key' }));
+  });
+  vendor.unref();
+  await new Promise<void>((resolve) => vendor.listen(0, '127.0.0.1', resolve));
+  const endpoint = `http://127.0.0.1:${(vendor.address() as { port: number }).port}/v1`;
+  const json = (method: string, path: string, body?: unknown) => fetch(`${t.host.url}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+
+  assert.equal((await json('POST', '/api/keys', { name: 'x', protocol: 'smoke', apiKey: 'k' })).status, 400, 'a protocol is one of the few the host knows');
+  const made = (await (await json('POST', '/api/keys', { name: '自建网关', protocol: 'openai', endpoint, apiKey: 'sk-secret' })).json()) as { id: string };
+  const listed = await (await fetch(`${t.host.url}/api/keys`)).text();
+  assert.match(listed, /自建网关[\s\S]*openai/);
+  assert.doesNotMatch(listed, /sk-secret/, 'the key itself is not sent back');
+  assert.match(readFileSync(join(t.home, 'secrets', 'keys.json'), 'utf8'), /sk-secret/);
+  assertPrivateFile(join(t.home, 'secrets', 'keys.json'));
+
+  const adapters = (await (await fetch(`${t.host.url}/api/adapters`)).json()) as { name: string; icon?: string; capabilities: { append: boolean; keys: string[] } }[];
+  assert.equal(adapters.find((a) => a.name === 'claude')?.icon, '/clients/claude.svg', 'an adapter product mark is part of the adapter listing');
+  assert.equal(adapters.find((a) => a.name === 'echo')?.icon, undefined);
+  const can = (name: string) => adapters.find((a) => a.name === name)!.capabilities;
+  assert.ok(can('echo').keys.includes('openai'), 'an adapter says which protocols its client can run with');
+  assert.deepEqual([can('echo').append, can('plain').append, can('plain').keys], [true, false, []], 'and whether a running turn takes more input: capabilities are the adapter\'s to declare');
+  assert.deepEqual(can('codex').keys, ['openai-responses'], 'OpenAI\'s chat and responses APIs are two protocols: a client may take only one');
+  assert.deepEqual(((await (await fetch(`${t.host.url}/api/keys/${made.id}/models`)).json()) as { models: unknown[] }).models, [{ id: 'model-a' }, { id: 'model-b', contextWindow: 262144 }], 'one question for the models of a key: what its endpoint lists, with what it tells about each');
+  const options = (await (await fetch(`${t.host.url}/api/adapters/echo/options?key=${made.id}`)).json()) as { key: string; kind: string; suggestions?: { value: string; label: string; fill?: Record<string, string> }[] }[];
+  assert.match(options.find((o) => o.key === 'model')!.suggestions![2]!.label, /model-b · 256K 上下文/);
+  assert.deepEqual(options.find((o) => o.key === 'model')!.suggestions!.slice(1).map((c) => c.fill), [{ contextWindow: '' }, { contextWindow: '262144' }], 'choosing a model fills its window in when the endpoint tells it, and empties it when it does not');
+  assert.equal(options.find((o) => o.key === 'contextWindow')!.kind, 'string', 'the window is the member\'s to state: by hand when nothing filled it');
+  assert.deepEqual(options.find((o) => o.key === 'model')!.suggestions!.map((c) => c.value), ['', 'model-a', 'model-b'], 'with a key, the models are the ones its endpoint lists');
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo', key: made.id, options: { model: 'model-a', contextWindow: '128000' } });
+  t.members.save({ name: 'Cat', handle: 'cat', adapter: 'echo', key: made.id, options: { model: 'model-a' } });
+  t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  const answer = async (handle: string) => {
+    t.say(topic.id, `${mention(handle)} 看看\n!key`);
+    await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).at(-1)!.startsWith(`${handle}:`), `${handle} to answer`);
+    return t.history(topic.id).at(-1)!;
+  };
+  assert.ok((await answer('ann')).includes(`openai ${endpoint} model-a 128000`), 'the client of the member that names the key is started with it, the model and the window');
+  assert.equal(await answer('cat'), `cat: openai ${endpoint} model-a 默认`, 'a keyed member can leave the window on the client default');
+  t.members.remove(t.members.list().find((m) => m.handle === 'cat')!.id);
+  assert.match(await answer('bob'), /没有密钥/, 'a member that names none uses its client\'s own login');
+  // What a client can take is what its adapter declares, and the host holds to it whoever asks.
+  assert.equal((await fetch(`${t.host.url}/api/adapters/codex/options?key=${made.id}`)).status, 400, 'a key of a protocol the adapter does not declare is refused');
+  assert.match(await (await fetch(`${t.host.url}/api/adapters/plain/options?key=${made.id}`)).text(), /不支持用密钥/);
+  t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain', key: made.id });
+  t.say(topic.id, `${mention('pat')} 看看`);
+  await until(() => t.messages.page(topic.id).at(-1)!.status === 'failed', 'a member whose adapter takes no key not to be started with one');
+  assert.match(t.messages.page(topic.id).at(-1)!.terminal!.reason!, /不支持用密钥/);
+  t.members.save({ ...t.members.list().find((m) => m.handle === 'pat')!, key: '' });
+  assert.equal((await json('DELETE', `/api/keys/${made.id}`)).status, 400, 'a key a member still uses is not deleted');
+  t.members.save({ ...ann, key: '' });
+  assert.equal((await json('DELETE', `/api/keys/${made.id}`)).status, 200);
+  assert.doesNotMatch(readFileSync(join(t.home, 'secrets', 'keys.json'), 'utf8'), /sk-secret/);
+  vendor.closeAllConnections();
+  vendor.close();
+  await t.close();
+});
+
+test('a member\'s form: how its client is started when it is a command, what plugins add; its own handoff threshold; another client means another session', async () => {
+  const t = await testHost();
+  const { commandLine } = await import('@hostlet/adapter-kit');
+  assert.deepEqual(commandLine('', 'kimi acp'), ['kimi', 'acp'], 'the usual command when the member states none');
+  assert.deepEqual(commandLine('"/opt/my tools/kimi" acp --x', 'kimi acp'), ['/opt/my tools/kimi', 'acp', '--x']);
+  const form = async (adapter: string) => (await (await fetch(`${t.host.url}/api/adapters/${adapter}/options`)).json()) as { key: string; default?: string }[];
+  assert.deepEqual((await form('plain')).map((o) => [o.key, o.default]), [['command', 'plain-client --serve'], ['handoffAt', undefined], ['env', undefined]], 'a client that is a command can be started another way; a plugin adds an option of its own');
+  assert.ok(!(await form('echo')).some((o) => o.key === 'command'), 'a client that is not a command has none to state');
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo', options: { handoffAt: '0.5' } });
+  t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  const asked = () => t.history(topic.id).filter((l) => l.includes('当前客户端会话即将封存')).length;
+  t.say(topic.id, `${mention('bob')} 干活\n!context 60 100`);
+  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).some((l) => l.startsWith('bob:')), 'bob to answer');
+  assert.equal(asked(), 0, '60% is under the threshold for everyone');
+  t.say(topic.id, `${mention('ann')} 干活\n!context 60 100`);
+  await until(() => asked() === 1, 'ann, whose own threshold is lower, to be asked to hand off');
+  await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) === undefined, 'the handoff to finish');
+
+  t.say(topic.id, `${mention('ann')} 再来`);
+  await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) !== undefined, 'a session under echo');
+  const before = t.instances.session(topic.id, ann.id);
+  t.members.save({ ...ann, adapter: 'plain', options: {} });
+  await until(() => !t.instances.list().some((i) => i.memberId === ann.id), 'what ran under the old client to be stopped');
+  assert.equal(t.instances.session(topic.id, ann.id), undefined, 'a session opened by another client is not this member\'s to continue');
+  t.say(topic.id, `${mention('ann')} 换了客户端之后`);
+  await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) !== undefined, 'a turn under the new client');
+  assert.notEqual(t.instances.session(topic.id, ann.id), before);
+  await t.close();
+});
+
+test('an MCP server is kept once with what it is; probing it lists its tools; which topics set it for themselves is shown with it', async (testing) => {
+  const t = await testHost();
+  testing.after(() => t.close());
+  const bin = join(t.home, 'Node With Spaces');
+  symlinkSync(dirname(process.execPath), bin, process.platform === 'win32' ? 'junction' : 'dir');
+  const executable = join(bin, basename(process.execPath));
+  const server = join(t.home, 'fixture server.mjs');
+  writeFileSync(server, `import { createInterface } from 'node:readline';
+import assert from 'node:assert/strict';
+assert.deepEqual(process.argv.slice(2), ['two words', '']);
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const m = JSON.parse(line); if (m.id === undefined) return;
+  const result = m.method === 'initialize' ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '1' } }
+    : m.method === 'tools/list' ? { tools: [{ name: 'lookup', description: 'looks ' + (process.env.WHAT || 'nothing') + ' up', inputSchema: { type: 'object', properties: { q: { type: 'string', description: 'query' } }, required: ['q'] } }] } : {};
+  process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result }) + '\\n');
+});
+`);
+  const json = (method: string, path: string, body?: unknown) => fetch(`${t.host.url}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const target = `"${executable}" "${server}" "two words" ""`;
+  assert.equal((await json('POST', '/api/mcp', { name: 'docs', target, env: 'WHAT=things', description: '查文档' })).status, 200);
+  const topic = t.topics.create({ title: '只有这里不用' });
+  await json('PUT', `/api/topics/${topic.id}/caps`, { id: 'mcp:docs', on: false });
+  await json('PUT', `/api/topics/${topic.id}/caps`, { id: 'tools:plans', on: false });
+  const mcpData = async () => (await (await fetch(`${t.host.url}/api/mcp`)).json()) as {
+    host: { server: string; url: string; sources: { core?: true; plugin?: string; title: string }[]; topics: { id: string; title: string; on: boolean }[]; tools: { name: string; description: string; inputSchema: Record<string, unknown>; source: { core?: true; plugin?: string; title: string } }[] }[];
+    external: { name: string; target: string; command: string; args: string[]; description?: string; tools?: { name: string; description: string; inputSchema?: Record<string, unknown> }[]; topics: { id: string; title: string; on: boolean }[] }[];
+  };
+  const listed = async () => (await mcpData()).external[0]!;
+  const edit = await listed();
+  assert.equal(edit.command, executable);
+  assert.deepEqual(edit.args, [server, 'two words', '']);
+  assert.equal(edit.target, target);
+  assert.equal((await json('POST', '/api/mcp', { name: 'docs', target: '"" --stdio' })).status, 400);
+  assert.equal((await json('POST', '/api/mcp', { name: 'docs', target: edit.target })).status, 200);
+  assert.deepEqual([(await listed()).description, (await listed()).tools, (await listed()).topics], ['查文档', undefined, [{ id: topic.id, title: '只有这里不用', on: false }]]);
+  const expectedSchema = { type: 'object', properties: { q: { type: 'string', description: 'query' } }, required: ['q'] };
+  assert.deepEqual(await (await json('POST', '/api/mcp/docs/probe')).json(), { tools: [{ name: 'lookup', description: 'looks things up', inputSchema: expectedSchema }] }, 'started as a member\'s client would start it, with its stored environment and inputSchema');
+  assert.equal((await listed()).tools?.length, 1, 'what the last probe found is kept with it');
+  assert.deepEqual((await listed()).tools?.[0]?.inputSchema, expectedSchema);
+
+  // Built-in MCP servers expose their HTTP URL, source attribution, topic overrides, inputSchema, and support HTTP probing.
+  const data = await mcpData();
+  const hostlet = data.host.find((s) => s.server === 'hostlet')!;
+  const plans = data.host.find((s) => s.server === 'plans')!;
+  assert.equal(hostlet.url, `${t.host.url}/mcp/hostlet`);
+  assert.ok(hostlet.sources.some((s) => s.core === true));
+  assert.ok(hostlet.sources.some((s) => s.plugin === 'background'));
+  assert.equal(hostlet.tools.find((x) => x.name === 'topic_tree')?.source.core, true);
+  assert.equal(hostlet.tools.find((x) => x.name === 'job_start')?.source.plugin, 'background');
+  assert.ok(hostlet.tools.find((x) => x.name === 'job_start')?.inputSchema?.properties);
+  assert.deepEqual(plans.topics, [{ id: topic.id, title: '只有这里不用', on: false }]);
+  assert.deepEqual(plans.sources, [{ plugin: 'plans', title: '规划' }]);
+  const probedHostlet = await (await json('POST', '/api/mcp/hostlet/probe')).json() as { tools: { name: string; inputSchema?: Record<string, unknown> }[] };
+  assert.ok(probedHostlet.tools.some((x) => x.name === 'topic_tree' && x.inputSchema));
+  const probedPlans = await (await json('POST', '/api/mcp/plans/probe')).json() as { tools: { name: string; inputSchema?: Record<string, unknown> }[] };
+  assert.deepEqual(probedPlans.tools.map((x) => x.name), ['plan_note', 'plan_list', 'plan_set', 'plan_start']);
+  assert.equal((await json('POST', '/api/mcp/nope/probe')).status, 404);
+
+  await json('POST', '/api/mcp', { name: 'broken', target: `"${executable}" "${join(t.home, 'nope.mjs')}"` });
+  assert.equal((await json('POST', '/api/mcp/broken/probe')).status, 400, 'a server that does not answer is said to have failed');
+});
+
+test('config owns only declared settings; plugin and module documents persist in their own storage across restarts', async () => {
+  let t = await testHost();
+  const configObj = t.config as unknown as Record<string, unknown>;
+  assert.equal('readDoc' in configObj, false);
+  assert.equal('writeDoc' in configObj, false);
+
+  const info = (name: string) => t.host.runtime.list().find((p) => p.name === name)!;
+  assert.equal(info('keys').needs.includes('config'), false);
+  assert.equal(info('mcp').needs.includes('config'), false);
+  assert.equal(info('notices').needs.includes('config'), false);
+
+  const changedScopes: string[] = [];
+  t.host.runtime._listen('config.changed', (event) => {
+    changedScopes.push((event as Events['config.changed']).scope);
+  });
+
+  const json = (method: string, path: string, body?: unknown) =>
+    fetch(`${t.host.url}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+
+  const key = (await (await json('POST', '/api/keys', { name: '网关', protocol: 'openai', apiKey: 'sk-b6' })).json()) as { id: string };
+  assert.equal((await json('POST', '/api/mcp', { name: 'demo', target: 'https://example.test/mcp', description: '演示' })).status, 200);
+  const notice = t.host.runtime.get('notices').add({ from: { kind: 'system', id: 'test' }, text: '保留通知' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+
+  // Wait briefly to confirm writing undeclared root JSON (members.json) does not emit config.changed.
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.deepEqual(changedScopes, []);
+
+  assert.equal(existsSync(join(t.home, 'plugins', 'keys', 'keys.json')), true);
+  assert.equal(existsSync(join(t.home, 'plugins', 'mcp', 'mcp.json')), true);
+  assert.equal(existsSync(join(t.home, 'plugins', 'notices', 'notices.json')), true);
+  assert.equal(existsSync(join(t.home, 'keys.json')), false);
+  assert.equal(existsSync(join(t.home, 'mcp.json')), false);
+  assert.equal(existsSync(join(t.home, 'notices.json')), false);
+
+  await t.close(true);
+  t = await testHost(t.home);
+  const keys = (await (await fetch(`${t.host.url}/api/keys`)).json()) as { id: string; name: string }[];
+  const mcp = (await (await fetch(`${t.host.url}/api/mcp`)).json()) as { external: { name: string; description?: string }[] };
+  assert.deepEqual(keys.map(({ id, name }) => ({ id, name })), [{ id: key.id, name: '网关' }]);
+  assert.deepEqual(mcp.external.map(({ name, description }) => ({ name, description })), [{ name: 'demo', description: '演示' }]);
+  assert.deepEqual(t.host.runtime.get('notices').list().map((n) => n.id), [notice.id]);
+  assert.equal(t.members.get(ann.id)?.name, 'Ann');
+  await t.close();
+});
+
+test('core settings and installed plugin settings keep separate scopes and validate their declared ranges', async () => {
+  const t = await testHost();
+  try {
+    const configRes = (await (await fetch(`${t.host.url}/api/config`)).json()) as { groups: { scope: string; fields: { key: string }[] }[] };
+    const coreKeys = new Set([
+      'plugins.disabled', 'plugins.registries',
+      'a2a.recent', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
+      'a2a.autoAllow', 'instances.keepAlive', 'instances.idleMinutes', 'instances.max',
+      'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars',
+      'owner.name', 'owner.handle',
+      'storage.cacheIdleDays', 'storage.logKeepDays',
+      'host.lang',
+      'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire',
+    ]);
+    const settingsKeys = configRes.groups.find((group) => group.scope === 'settings')!.fields.map((field) => field.key);
+    assert.ok(settingsKeys.every((key) => coreKeys.has(key)),
+      `unexpected non-core config entries: ${settingsKeys.filter((key) => !coreKeys.has(key)).join(', ')}`);
+
+    const migrated = ['restart', 'schedule', 'works', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
+    const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean; needs: string[] }[];
+    for (const id of migrated) {
+      const info = allPlugins.find((p) => p.name === id)!;
+      assert.equal(info.hasConfig, true, `${id} has configuration visible to the user`);
+      assert.equal(info.needs.includes('config'), false, `${id} no longer depends on core config`);
+      const detail = (await (await fetch(`${t.host.url}/api/config?scope=plugin:${id}`)).json()) as { groups: { fields: { key: string }[] }[] };
+      assert.ok((detail.groups[0]?.fields.length ?? 0) > 0, `${id} config projection includes fields`);
+    }
+
+    const postConfig = (id: string, updates: Record<string, string | null>) =>
+      fetch(`${t.host.url}/api/config`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'plugin:' + id, updates }),
+      });
+    assert.equal((await postConfig('handoff', { autoAt: '0.5' })).status, 400, 'handoff thresholds belong to members');
+    assert.equal((await postConfig('works', { keep: '-2' })).status, 400);
+    assert.equal((await postConfig('works', { keep: '5' })).status, 200);
+    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'plugins', 'works', 'settings.json'), 'utf8')), { keep: 5 });
+  } finally {
+    await t.close();
+  }
+});
+
+test('push.forward automatically withdraws when its plugin is disabled and resumes when re-enabled', async (ctx) => {
+  const t = await testHost();
+  const controller = new AbortController();
+  ctx.after(() => controller.abort());
+  ctx.after(() => t.close());
+  const { url, runtime } = t.host;
+  const push = runtime.get('push');
+  await runtime.load({
+    name: 'forward-fixture',
+    needs: ['push'],
+    start(pluginCtx) {
+      pluginCtx.effect(pluginCtx.get('push').forward('ping'));
+    },
+  });
+
+  const response = await fetch(url + '/api/events', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
+  assert.ok(response.ok);
+  const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+  let received = '';
+  const next = async (): Promise<{ event: string; data: unknown }> => {
+    for (;;) {
+      const match = /event: (ping|test\.barrier)\ndata: (.+)\n\n/.exec(received);
+      if (match) {
+        received = received.slice(match.index + match[0].length);
+        return { event: match[1]!, data: JSON.parse(match[2]!) };
+      }
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      received += chunk.value;
+    }
+  };
+
+  runtime.emit('ping', { n: 1 });
+  assert.deepEqual(await next(), { event: 'ping', data: { n: 1 } });
+
+  await runtime.disable('forward-fixture');
+  runtime.emit('ping', { n: 2 });
+  push.send('test.barrier', null);
+  assert.deepEqual(await next(), { event: 'test.barrier', data: null }, 'disabled plugin no longer forwards runtime events');
+
+  await runtime.enable('forward-fixture');
+  runtime.emit('ping', { n: 3 });
+  assert.deepEqual(await next(), { event: 'ping', data: { n: 3 } });
+});
+
+test('inbox pushes per-connection snapshots on push.connected, broadcasts changes, clears on disable, and restores on enable', async (ctx) => {
+  const t = await testHost();
+  const controller = new AbortController();
+  ctx.after(() => controller.abort());
+  ctx.after(() => t.close());
+  const { url, runtime } = t.host;
+  const push = runtime.get('push');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Inbox SSE' });
+  const sendToOwner = (content: string) => t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, content, targets: ['owner'],
+  }).message;
+
+  const firstMsg = sendToOwner('@me first ping');
+
+  const connect = async () => {
+    const response = await fetch(url + '/api/events', { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) });
+    assert.ok(response.ok);
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let received = '';
+    return async (): Promise<{ messageId: string }[] | null> => {
+      for (;;) {
+        const match = /event: (inbox\.changed|test\.barrier)\ndata: (.+)\n\n/.exec(received);
+        if (match) {
+          received = received.slice(match.index + match[0].length);
+          return JSON.parse(match[2]!);
+        }
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        received += chunk.value;
+      }
+    };
+  };
+
+  const first = await connect();
+  assert.deepEqual((await first())?.map((item) => item.messageId), [firstMsg.id]);
+
+  const second = await connect();
+  assert.deepEqual((await second())?.map((item) => item.messageId), [firstMsg.id]);
+  push.send('test.barrier', null);
+  assert.equal(await first(), null, 'a new connection does not broadcast its inbox snapshot to existing consoles');
+  assert.equal(await second(), null);
+
+  assert.equal((await fetch(url + '/api/inbox/read', { method: 'POST' })).status, 200);
+  assert.deepEqual(await first(), []);
+  assert.deepEqual(await second(), []);
+
+  const secondMsg = sendToOwner('@me second ping');
+  assert.deepEqual((await first())?.map((item) => item.messageId), [secondMsg.id]);
+  assert.deepEqual((await second())?.map((item) => item.messageId), [secondMsg.id]);
+
+  t.topics.archive(topic.id);
+  assert.deepEqual(await first(), []);
+  assert.deepEqual(await second(), []);
+  t.topics.unarchive(topic.id);
+  assert.deepEqual((await first())?.map((item) => item.messageId), [secondMsg.id]);
+  assert.deepEqual((await second())?.map((item) => item.messageId), [secondMsg.id]);
+
+  await runtime.disable('inbox');
+  assert.deepEqual(await first(), []);
+  assert.deepEqual(await second(), []);
+
+  const whileDisabled = await connect();
+  push.send('test.barrier', null);
+  assert.equal(await whileDisabled(), null, 'a console connecting while inbox is disabled receives no inbox.changed');
+  assert.equal(await first(), null);
+  assert.equal(await second(), null);
+
+  await runtime.enable('inbox');
+  assert.deepEqual((await first())?.map((item) => item.messageId), [secondMsg.id]);
+  assert.deepEqual((await second())?.map((item) => item.messageId), [secondMsg.id]);
+  assert.deepEqual((await whileDisabled())?.map((item) => item.messageId), [secondMsg.id]);
+});
+
+async function saveAcpClients(t: Awaited<ReturnType<typeof testHost>>, clients: Record<string, unknown>[]): Promise<void> {
+  const reloaded = nextReload(t.host.runtime, 'adapter-acp');
+  const saved = await fetch(t.host.url + '/api/config', jsonInit('PUT', {
+    scope: 'plugin:adapter-acp', updates: { clients: JSON.stringify(clients) },
+  }));
+  assert.equal(saved.status, 200);
+  await reloaded;
+}
+
+test('adapter-acp always exposes generic acp alongside configured custom clients and supports per-member options', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const url = t.host.url;
+
+  const initial = await (await fetch(`${url}/api/adapters`)).json() as {
+    name: string; title: string;
+    memberTemplate?: { name: string; options?: Record<string, unknown> };
+    capabilities: { detect: boolean; options: boolean; command: string; requiresCommand: boolean };
+    detected: { installed: boolean };
+  }[];
+  const generic = initial.find((one) => one.name === 'acp-generic');
+  assert.ok(generic, 'generic acp client should always be registered when adapter-acp is enabled');
+  assert.equal(generic.title, '通用 ACP');
+  assert.deepEqual(generic.memberTemplate, { name: 'ACP' });
+  assert.equal(generic.capabilities.detect, false);
+  assert.equal(generic.capabilities.options, true);
+  assert.equal(generic.capabilities.command, '');
+  assert.equal(generic.capabilities.requiresCommand, true);
+  assert.equal(generic.detected.installed, true);
+
+  // /api/adapters/acp-generic/options returns static member fields immediately without launching any client or accepting draft command.
+  const emptyOptsRes = await fetch(`${url}/api/adapters/acp-generic/options`);
+  assert.equal(emptyOptsRes.status, 200);
+  const emptyOpts = await emptyOptsRes.json() as { key: string; required?: boolean }[];
+  assert.equal(emptyOpts.find((f) => f.key === 'command')?.required, true);
+  assert.ok(emptyOpts.some((f) => f.key === 'model'));
+  assert.ok(emptyOpts.some((f) => f.key === 'append'));
+  assert.ok(emptyOpts.some((f) => f.key === 'inputExcludesCache'));
+  assert.ok(emptyOpts.some((f) => f.key === 'handoffAt'));
+  assert.ok(emptyOpts.some((f) => f.key === 'env'));
+
+  const rejectedCmdRes = await fetch(`${url}/api/adapters/acp-generic/options?command=echo`);
+  assert.equal(rejectedCmdRes.status, 400, 'draft command query parameter must not be accepted on adapter options');
+
+  // Existing custom ACP clients — even one already using id "acp" — keep their id and coexist with stable "acp-generic".
+  const usageScript = fileURLToPath(new URL('./fake-usage.ts', import.meta.url));
+  await saveAcpClients(t, [
+    { id: 'acp', title: 'Existing workspace client', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+    { id: 'custom-acp', title: 'Custom ACP', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+  ]);
+  const withLegacyAcp = await (await fetch(`${url}/api/adapters`)).json() as { name: string; title: string; capabilities: { requiresCommand: boolean } }[];
+  assert.ok(withLegacyAcp.some((one) => one.name === 'acp' && one.title === 'Existing workspace client' && one.capabilities.requiresCommand === false));
+  assert.ok(withLegacyAcp.some((one) => one.name === 'acp-generic' && one.title === '通用 ACP' && one.capabilities.requiresCommand === true));
+  assert.ok(withLegacyAcp.some((one) => one.name === 'custom-acp' && one.title === 'Custom ACP'));
+
+  // A generic acp member runs with per-member command, append, and inputExcludesCache options; a named client ignores member-level append/cache overrides.
+  const genericMember = t.members.save({
+    name: 'Generic ACP Member',
+    handle: 'genacp',
+    adapter: 'acp-generic',
+    options: { command: `"${process.execPath}" "${usageScript}" custom`, append: true, inputExcludesCache: true },
+  });
+  const namedMember = t.members.save({
+    name: 'Named ACP Member',
+    handle: 'namedacp',
+    adapter: 'custom-acp',
+    options: { append: true, inputExcludesCache: true },
+  });
+  const topic = t.topics.create({ title: 'Generic vs Named ACP run' });
+  t.say(topic.id, `${mention(genericMember.handle)} hello`);
+  await until(() => t.a2a.turns(topic.id, { memberId: genericMember.id }).some((turn) => turn.status !== 'running'), 'generic acp turn to settle');
+  const genericTurn = t.a2a.turns(topic.id, { memberId: genericMember.id })[0]!;
+  assert.equal(genericTurn.status, 'completed', genericTurn.error ?? undefined);
+  assert.deepEqual(genericTurn.usage, { inputTokens: 3, cachedReadTokens: 0, cachedWriteTokens: 3, outputTokens: 0 });
+  assert.equal(t.instances.canAppend(topic.id, genericMember.id), true);
+
+  t.say(topic.id, `${mention(namedMember.handle)} hello`);
+  await until(() => t.a2a.turns(topic.id, { memberId: namedMember.id }).some((turn) => turn.status !== 'running'), 'named acp turn to settle');
+  const namedTurn = t.a2a.turns(topic.id, { memberId: namedMember.id })[0]!;
+  assert.equal(namedTurn.status, 'completed', namedTurn.error ?? undefined);
+  assert.deepEqual(namedTurn.usage, { cachedReadTokens: 300, cachedWriteTokens: 0, outputTokens: 20 });
+  assert.equal(t.instances.canAppend(topic.id, namedMember.id), false, 'named ACP client keeps its declared append=false');
+
+  // Removing the legacy "acp" client keeps "acp-generic" registered for existing generic members.
+  await saveAcpClients(t, [
+    { id: 'custom-acp', title: 'Custom ACP', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+  ]);
+  const afterLegacyRemoval = await (await fetch(`${url}/api/adapters`)).json() as { name: string; title: string; capabilities: { requiresCommand: boolean } }[];
+  assert.ok(afterLegacyRemoval.some((one) => one.name === 'acp-generic' && one.title === '通用 ACP' && one.capabilities.requiresCommand === true));
+
+  // Adding a new custom client whose id collides with an active generic binding preserves the generic binding and keeps non-colliding clients working.
+  await saveAcpClients(t, [
+    { id: 'acp-generic', title: 'Colliding Custom', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+    { id: 'custom-acp', title: 'Custom ACP', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+  ]);
+  const collided = await (await fetch(`${url}/api/adapters`)).json() as { name: string; title: string; capabilities: { requiresCommand: boolean } }[];
+  assert.deepEqual(
+    collided.filter((one) => one.title === '通用 ACP').map((one) => one.name),
+    ['acp-generic'],
+  );
+  assert.ok(collided.some((one) => one.name === 'acp-generic' && one.title === '通用 ACP' && one.capabilities.requiresCommand === true));
+  assert.ok(collided.some((one) => one.name === 'custom-acp' && one.title === 'Custom ACP'));
+});
+
+test('adapter-acp owns one persistent generic id across legacy acp-generic removal, restart, and colliding config', async (ctx) => {
+  const t = await testHost();
+  let current = t;
+  ctx.after(() => current.close());
+  const usageScript = fileURLToPath(new URL('./fake-usage.ts', import.meta.url));
+  const listAdapters = async (hostUrl: string) =>
+    await (await fetch(`${hostUrl}/api/adapters`)).json() as { name: string; title: string; capabilities: { requiresCommand: boolean } }[];
+
+  // 1. Before any generic member exists, configure a named client literally id:"acp-generic" -> generic ACP claims "acp-generic-2".
+  await saveAcpClients(t, [
+    { id: 'acp-generic', title: 'Prior Named Generic', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+  ]);
+  const before = await listAdapters(t.host.url);
+  assert.deepEqual(before.filter((one) => one.title === '通用 ACP').map((one) => one.name), ['acp-generic-2']);
+  assert.ok(before.some((one) => one.name === 'acp-generic' && one.title === 'Prior Named Generic' && one.capabilities.requiresCommand === false));
+
+  // 2. Save one member on the named client and a second member on the generic entry.
+  const priorNamed = t.members.save({ name: 'Prior Named Member', handle: 'prior-named', adapter: 'acp-generic', options: {} });
+  const genericMember = t.members.save({
+    name: 'Generic Member',
+    handle: 'gen-member',
+    adapter: 'acp-generic-2',
+    options: { command: `"${process.execPath}" "${usageScript}" custom` },
+  });
+
+  // 3. Remove the named client -> only ONE generic entry ("acp-generic-2") remains, priorNamed becomes unavailable, genericMember stays bound.
+  await saveAcpClients(t, []);
+  const afterReload = await listAdapters(t.host.url);
+  assert.deepEqual(afterReload.filter((one) => one.title === '通用 ACP').map((one) => one.name), ['acp-generic-2']);
+  assert.equal(afterReload.find((one) => one.name === priorNamed.adapter), undefined, 'removed named client must stay unavailable');
+  assert.equal(afterReload.find((one) => one.name === genericMember.adapter)?.title, '通用 ACP');
+
+  // 4. Full host restart on the same home keeps the exact same single generic id and member bindings.
+  const home = t.home;
+  await t.close(true);
+  current = await testHost(home);
+  const afterRestart = await listAdapters(current.host.url);
+  assert.deepEqual(afterRestart.filter((one) => one.title === '通用 ACP').map((one) => one.name), ['acp-generic-2']);
+  assert.equal(afterRestart.find((one) => one.name === priorNamed.adapter), undefined);
+  assert.equal(afterRestart.find((one) => one.name === genericMember.adapter)?.title, '通用 ACP');
+
+  // 5. Adding a new custom client that collides with the owned generic id ("acp-generic-2") preserves the existing generic binding.
+  await saveAcpClients(current, [
+    { id: 'acp-generic-2', title: 'Hijacker', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+    { id: 'side-client', title: 'Side ACP', command: process.execPath, args: [usageScript, 'existing'], append: false, inputExcludesCache: false },
+  ]);
+  const afterCollide = await listAdapters(current.host.url);
+  assert.deepEqual(afterCollide.filter((one) => one.title === '通用 ACP').map((one) => one.name), ['acp-generic-2']);
+  assert.equal(afterCollide.find((one) => one.name === genericMember.adapter)?.title, '通用 ACP');
+  assert.equal(afterCollide.find((one) => one.name === 'side-client')?.title, 'Side ACP');
+});

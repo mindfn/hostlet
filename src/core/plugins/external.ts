@@ -1,0 +1,874 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync } from 'node:fs';
+import { cp } from 'node:fs/promises';
+import { basename, isAbsolute, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { extractPluginArchive, PLUGIN_ARCHIVE_LIMIT } from '../archive.ts';
+import { writeDocuments } from '../documents.ts';
+import { HttpError, type Caller } from '../entry.ts';
+import type { Home } from '../home.ts';
+import { object } from '../ops.ts';
+import { errorText, log, readJson } from '../util.ts';
+import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtime.ts';
+import { readPlugin } from './index.ts';
+import { isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmRelease, sha512Integrity } from './npm.ts';
+import { pluginCatalog } from './catalog.ts';
+import type { ExternalPluginContext, PluginManifest } from 'hostlet/sdk';
+import { PLUGIN_ID, readPluginPackage, validateConfigFields } from './plugin-manifest.ts';
+import type { PluginPackage } from './plugin-manifest.ts';
+import type { ConfigField, Setting } from 'hostlet/sdk';
+import { configOwnership } from '../config.ts';
+import { topicOwnership, type TopicOwnership, type Topics } from '../topics.ts';
+
+const stringValue = { type: 'string' } as const;
+const booleanValue = { type: 'boolean' } as const;
+const nullableString = { type: ['string', 'null'] } as const;
+const overrideSubdir = '.override';
+
+type Source = { kind: 'local-directory'; path: string } | { kind: 'local-archive'; filename: string } | { kind: 'npm'; package: string };
+interface InstalledPlugin {
+  id: string;
+  version: string | null;
+  source: Source | { kind: 'builtin'; path: string };
+  /** A package installed beside an existing built-in's data lives in this subdirectory. */
+  codeDir?: typeof overrideSubdir;
+  installedAt: number;
+  updatedAt: number;
+}
+interface PluginIndex {
+  installed: InstalledPlugin[];
+}
+interface Installation {
+  record: InstalledPlugin;
+  dir: string;
+  package?: PluginPackage;
+  readError?: string;
+  configDisposer?: Disposer;
+}
+
+type PluginSummary = PluginInfo & Partial<Omit<InstalledPlugin, 'id' | 'codeDir'>> & { external?: true; overrides?: 'builtin'; hasConfig?: boolean; foundation?: true;
+  /** For a built-in plugin: the commit of the code it was last read from. */
+  code?: string };
+
+function applyManifest(info: PluginSummary, manifest?: PluginManifest): PluginSummary {
+  if (!manifest) return info;
+  const { name, version, description } = manifest;
+  return {
+    ...info,
+    ...(manifest.foundation ? { foundation: true } : {}),
+    ...(version === undefined ? {} : { version }),
+    title: name ?? info.title,
+    about: (typeof description === 'object' ? description.default : description) ?? info.about,
+  };
+}
+
+const builtinRoot = fileURLToPath(new URL('../../plugins/', import.meta.url));
+
+/**
+ * The code a package directory would load, as one digest: every file's path and bytes, following links the way the
+ * loader does (a link is digested as what it points to), without its saved settings.
+ */
+function contentDigest(dir: string): string {
+  const hash = createHash('sha256');
+  const seen = new Set<string>();
+  const walk = (at: string, rel: string) => {
+    const real = realpathSync(at);
+    if (seen.has(real)) return;
+    seen.add(real);
+    for (const entry of readdirSync(at, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(at, entry.name), name = rel ? `${rel}/${entry.name}` : entry.name;
+      if (name === 'settings.json') continue;
+      let stat;
+      try { stat = statSync(path); } catch { hash.update(name).update('\0broken\0'); continue; }
+      if (stat.isDirectory()) walk(path, name);
+      else if (stat.isFile()) hash.update(name).update('\0').update(readFileSync(path)).update('\0');
+    }
+  };
+  walk(dir, '');
+  return hash.digest('hex').slice(0, 16);
+}
+
+/** Owns the registry of shipped and installed packages. Mutations use the host's plugin change queue. */
+export function pluginPackages(home: Home, runtime: Runtime) {
+  const bundled = new Map<string, Installation>();
+  const registered = new Map<string, Installation>();
+  const config = () => configOwnership(runtime.get('config'));
+  const off = () => config().get<string[]>('settings', 'plugins.disabled');
+  const stoppedByDefault = (item: Installation) => config().get<string[]>('settings', 'plugins.disabled').includes(item.record.id);
+  const dirOf = (id: string) => home.path('plugins', id);
+  const recordList = () => Array.from(registered.values(), (item) => item.record).filter(({ source }) => source.kind !== 'builtin');
+  const saveIndex = (records: InstalledPlugin[]) => writeDocuments(home, [{ path: home.path('plugins.json'), value: { installed: records } }]);
+  const manifestOf = (name: string) => registered.get(name)?.package?.manifest;
+  const pluginSecretsFile = (id: string) => `secrets/${id}.json`;
+  const boundTopic = (id: string) => runtime.has('topics')
+    ? runtime.get('topics').all().find((topic) => topic.plugin === id && topic.deletedAt === null)
+    : undefined;
+  const clearTrashedBindings = (topics: Topics, ownership: TopicOwnership, owner: string, keepId: string) => {
+    for (const old of topics.all().filter((topic) => topic.plugin === owner && topic.deletedAt !== null && topic.id !== keepId)) {
+      ownership.bind(old.id, null);
+    }
+  };
+
+  function declareStaticConfig(item: Installation, pkg?: PluginPackage): void {
+    item.configDisposer?.();
+    delete item.configDisposer;
+    const manifest = pkg?.manifest;
+    if (!manifest) return;
+    item.configDisposer = config().declare({
+      scope: `plugin:${item.record.id}`,
+      owner: item.record.id,
+      source: item.record.source.kind === 'builtin' ? 'builtin' : 'external',
+      ...(manifest.name !== undefined ? { title: manifest.name } : {}),
+      ...(manifest.description !== undefined ? { description: manifest.description } : {}),
+      ...(manifest.steps !== undefined ? { steps: manifest.steps } : {}),
+      ...(manifest.configurationVariants !== undefined ? { variants: manifest.configurationVariants } : {}),
+      ...(manifest.visibility !== undefined ? { visibility: manifest.visibility } : {}),
+      ...(manifest.approvalRisk !== undefined ? { approvalRisk: manifest.approvalRisk } : {}),
+      fields: manifest.configuration ?? [],
+    }, 'manifest');
+  }
+
+  // A plugin asking for its own reload once per batch of configuration keys: one is enough, it re-reads everything.
+  const reloadPending = new Set<string>();
+
+  // Each change can stop plugins and remove registrations. Finish it before another can change them.
+  let pluginChange = Promise.resolve();
+  const changePlugin = async <T>(change: () => Promise<T>): Promise<T> => {
+    const before = pluginChange;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    pluginChange = promise;
+    await before;
+    try {
+      return await change();
+    } finally {
+      resolve();
+    }
+  };
+
+  // Dynamic declarations are valid only while the plugin is running; the wrapper in loadPackage owns their disposal.
+  const dynamicConfig = new Map<string, Disposer[]>();
+  function pluginContext(id: string, manifest: PluginManifest | undefined, dir: string): ExternalPluginContext {
+    const scope = `plugin:${id}`;
+    const dynamicFields: ConfigField[] = [];
+    let schemaRefresh = false;
+    const refreshRunningSchema = (active: Disposer[]) => {
+      if (schemaRefresh || dynamicConfig.get(id) !== active || !runtime.list().some((p) => p.name === id && p.state === 'started')) return;
+      schemaRefresh = true;
+      queueMicrotask(() => {
+        schemaRefresh = false;
+        if (dynamicConfig.get(id) === active) runtime.emit('plugin.changed', { name: id, kind: 'configured' });
+      });
+    };
+    return {
+      id, dir, manifest,
+      config: {
+        get: (key) => config().get<Setting | undefined>(scope, key, { owner: id, includeSecret: false }),
+        all: () => config().all(scope, { owner: id }) as Record<string, Setting>,
+        set: (key, value) => config().set(scope, key, value, { owner: id }),
+        declare: (fields: ConfigField[]) => {
+          const active = dynamicConfig.get(id);
+          if (!active) throw new Error(`插件 ${id} 只能在运行中声明动态配置`);
+          validateConfigFields(fields, [...manifest?.configuration ?? [], ...dynamicFields, ...fields]);
+          const dispose = config().declare({ scope, owner: id, fields });
+          dynamicFields.push(...fields);
+          refreshRunningSchema(active);
+          let activeUndo = true;
+          const undo = () => {
+            if (!activeUndo) return;
+            activeUndo = false;
+            dispose();
+            for (const field of fields) {
+              const at = dynamicFields.indexOf(field);
+              if (at >= 0) dynamicFields.splice(at, 1);
+            }
+            const idx = active.indexOf(undo);
+            if (idx >= 0) active.splice(idx, 1);
+            refreshRunningSchema(active);
+          };
+          active.push(undo);
+          return undo;
+        },
+        applyOperation: async (operationKey, updates) => {
+          const field = manifest?.configuration?.find((one) => one.key === operationKey) ??
+            dynamicFields.find((one) => one.key === operationKey);
+          if (field?.kind !== 'operation') throw new Error(`插件 ${id} 没有配置操作 ${operationKey}`);
+          const outside = Object.keys(updates).filter((key) => !field.target?.includes(key));
+          if (outside.length) throw new Error(`配置操作 ${operationKey} 不能写：${outside.join(', ')}`);
+          return config().patch(scope, updates, { owner: id, operation: operationKey });
+        },
+      },
+      secrets: { get: (key) => config().get<string | undefined>(scope, key, { owner: id, includeSecret: true }) },
+      topic() {
+        const declared = manifest?.topic;
+        if (!declared) throw new Error(`插件 ${id} 没有在 plugin.yaml 声明 topic`);
+        if (!runtime.has('topics')) throw new Error('主题服务还没有准备好');
+        const topics = runtime.get('topics');
+        const ownership = topicOwnership(topics);
+        const bound = topics.all().find((topic) => topic.plugin === id && topic.deletedAt === null);
+        if (bound) {
+          clearTrashedBindings(topics, ownership, id, bound.id);
+          return bound;
+        }
+        const system = ownership.ensureSystem();
+        let parentId: string | null = system.id;
+        if (system.archivedAt !== null) {
+          parentId = null;
+          log('host', `系统主题 ${system.id} 已归档，插件 ${id} 的主题改建在顶层`);
+        } else {
+          const depth = topics.path(system.id).length;
+          const maxDepth = config().get<number>('settings', 'topics.maxDepth');
+          if (depth >= maxDepth) {
+            parentId = null;
+            log('host', `系统主题 ${system.id} 位于第 ${depth} 层，已达最大层级 ${maxDepth}，插件 ${id} 的主题改建在顶层`);
+          }
+        }
+        const result = ownership.create({
+          title: declared.title, summary: declared.summary, parentId, pinned: declared.pinned, view: declared.view ?? null,
+        }, id);
+        clearTrashedBindings(topics, ownership, id, result.id);
+        return result;
+      },
+      reload() {
+        if (reloadPending.has(id)) return;
+        reloadPending.add(id);
+        setImmediate(() => {
+          changePlugin(async () => {
+            try {
+              await reload(id);
+            } finally {
+              reloadPending.delete(id);
+            }
+          }).catch((error: unknown) => log('host', `插件 ${id} 自行重启失败`, errorText(error)));
+        });
+      },
+    };
+  }
+
+  /**
+   * The code of the built-in plugin instance that runs now: set when an instance read from that code starts. The first
+   * read is the code the process started from; a later read takes the commit on disk at that moment (marked when the
+   * working tree had other changes too), and is unknown (null) when it cannot be told.
+   */
+  const loadedCode = new Map<string, string | null>();
+  const codeNow = () => {
+    try {
+      const git = (...args: string[]) => execFileSync('git', ['-C', builtinRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const head = git('rev-parse', '--short', 'HEAD');
+      return head && (git('status', '--porcelain') ? `${head}+changes@${Date.now()}` : head);
+    } catch {
+      return undefined;
+    }
+  };
+
+  function summary(name: string, running?: PluginInfo): PluginSummary {
+    const item = registered.get(name);
+    if (!item && !running) throw new HttpError(404, `没有这个插件：${name}`);
+    const info: PluginInfo = running ?? {
+      name, core: false, state: item && stoppedByDefault(item) ? 'stopped' : 'failed',
+      needs: [], provides: [], waitingFor: [], error: item?.readError,
+    };
+    const manifest = manifestOf(name);
+    if (!item || item.record.source.kind === 'builtin') {
+      const code = loadedCode.has(name) ? loadedCode.get(name) : home.codeCommit;
+      return { ...applyManifest({ ...info, ...(code ? { code } : {}) }, manifest), hasConfig: config().hasVisibleConfig(`plugin:${name}`) };
+    }
+    const { version, source, installedAt, updatedAt } = item.record;
+    const fallback = bundled.get(name);
+    return {
+      ...applyManifest({ ...info, version, source, installedAt, updatedAt, external: true }, manifest),
+      ...(source.kind === 'npm' ? { version } : {}),
+      ...(fallback ? { overrides: 'builtin' as const } : {}),
+      ...(fallback?.package?.manifest?.foundation ? { foundation: true as const } : {}),
+      hasConfig: config().hasVisibleConfig(`plugin:${name}`),
+    };
+  }
+
+  function list() {
+    const entries = new Map(runtime.list().map((info) => [info.name, info]));
+    return Array.from(new Set([...entries.keys(), ...registered.keys()]), (name) => summary(name, entries.get(name)));
+  }
+
+  function detail(name: string) {
+    return summary(name, runtime.list().find((plugin) => plugin.name === name));
+  }
+
+  function external(name: string): Installation {
+    const item = registered.get(name);
+    if (item && item.record.source.kind !== 'builtin') return item;
+    if (item || runtime.list().some((info) => info.name === name)) throw new HttpError(400, `插件 ${name} 没有本地安装记录`);
+    throw new HttpError(404, `没有这个插件：${name}`);
+  }
+
+  async function loadPackage(item: Installation, { pkg: initial, stopped = stoppedByDefault(item), boot = false }:
+    { pkg?: PluginPackage; stopped?: boolean; boot?: boolean } = {}): Promise<void> {
+    const { dir, record: { id, source } } = item;
+    let reads = 0;
+    const read = async (pkg = readPluginPackage(dir)): Promise<Plugin> => {
+      // The code this read takes (told before reading), recorded for the instance that starts from it, and only then.
+      const code = source.kind !== 'builtin' ? null : reads++ === 0 && boot ? home.codeCommit ?? null : codeNow() ?? null;
+      const plugin = await readOnce(pkg);
+      if (source.kind !== 'builtin') return plugin;
+      return { ...plugin, stop: plugin.stop?.bind(plugin), async start(ctx) {
+        await plugin.start.call(plugin, ctx);
+        loadedCode.set(id, code);
+      } };
+    };
+    const readOnce = async (pkg: PluginPackage): Promise<Plugin> => {
+      const { fragment, manifest } = pkg;
+      if (manifest && manifest.pluginId !== id) throw new Error(`plugin.yaml 的 pluginId 应为 ${id}`);
+      item.package = pkg;
+      declareStaticConfig(item, pkg);
+      const ext = pluginContext(id, manifest, dir);
+      const plugin = await readPlugin(join(dir, pkg.entrypoint), home, ext);
+      if (plugin.name !== id) throw new Error(`插件必须以 ${id} 为名`);
+      if (source.kind !== 'builtin' && plugin.core) throw new Error(`外部插件必须可卸载：${id}`);
+      const icon = manifest?.icon;
+      return {
+        ...plugin,
+        topicSwitch: manifest?.topicSwitch ?? !bundled.has(id),
+        icon: icon === undefined ? plugin.icon : join(dir, icon),
+        stop: plugin.stop?.bind(plugin),
+        async start(ctx) {
+          const disposers: Disposer[] = [];
+          dynamicConfig.set(id, disposers);
+          try {
+            await plugin.start(ctx);
+          } catch (error) {
+            dynamicConfig.delete(id);
+            while (disposers.length) disposers.pop()!();
+            throw error;
+          }
+          ctx.effect(() => {
+            dynamicConfig.delete(id);
+            while (disposers.length) disposers.pop()!();
+          });
+          if (!fragment) return;
+          let unregister: Disposer | undefined;
+          const register = () => { unregister = ctx.get('console').register(ctx.name, fragment); };
+          ctx.on('console.ready', register);
+          ctx.effect(() => unregister?.());
+          if (ctx.runtime.has('console')) register();
+        },
+      };
+    };
+    await runtime.load(await read(initial), { stopped, source: read });
+    delete item.readError;
+  }
+
+  async function restoreItem(item: Installation, boot = false): Promise<string | undefined> {
+    const { id } = item.record;
+    try {
+      await loadPackage(item, { boot });
+    } catch (error) {
+      item.readError = errorText(error);
+      const problem = `插件 ${id} 读不进来：${item.readError}`;
+      log('host', problem);
+      return problem;
+    }
+  }
+
+  function readIndex({ installed }: PluginIndex, root: string, builtin: boolean, reserved: ReadonlySet<string>, problems: string[]) {
+    const entries = new Map<string, Installation>();
+    const prefix = resolve(root) + sep;
+    for (const record of installed) {
+      const { id, source, codeDir } = record;
+      const validSource = builtin ? source?.kind === 'builtin' :
+        source?.kind === 'local-directory' || source?.kind === 'local-archive' ||
+        (source?.kind === 'npm' && isNpmPackage(source.package) && isNpmVersion(record.version));
+      if (typeof id !== 'string' || !PLUGIN_ID.test(id) || reserved.has(id) || entries.has(id) || !validSource ||
+        (codeDir !== undefined && (builtin || codeDir !== overrideSubdir))) {
+        problems.push(`插件登记清单中有无效或重复的记录：${id}`);
+        continue;
+      }
+      const path = source.kind === 'builtin' ? source.path : id;
+      const dir = typeof path === 'string' && !isAbsolute(path) ? resolve(root, path) : '';
+      if (!dir.startsWith(prefix)) {
+        problems.push(`插件 ${id} 的目录必须在清单所在的插件目录内`);
+        continue;
+      }
+      entries.set(id, { record, dir: codeDir ? join(dir, codeDir) : dir });
+    }
+    return entries;
+  }
+
+  async function load(extra: readonly Plugin[] = [], root = builtinRoot): Promise<string[]> {
+    const problems: string[] = [];
+    const disabled = new Set(off());
+    const reserved = new Set(runtime.list().map(({ name }) => name));
+    const shipped: PluginIndex = JSON.parse(readFileSync(join(root, 'builtin.json'), 'utf8'));
+    for (const [id, item] of readIndex(shipped, root, true, reserved, problems)) bundled.set(id, item);
+    const index = readJson<PluginIndex>(home.path('plugins.json'), { installed: [] });
+    const installed = readIndex(index, home.path('plugins'), false, new Set([...reserved, ...extra.map(({ name }) => name)]), problems);
+    const activate = async (item: Installation) => {
+      registered.set(item.record.id, item);
+      const problem = await restoreItem(item, true);
+      if (problem) problems.push(problem);
+    };
+    for (const [id, fallback] of bundled) {
+      const override = installed.get(id);
+      if (override) {
+        // Keep the bundled policy even when its code is not started.
+        try {
+          fallback.package = readPluginPackage(fallback.dir);
+        } catch (error) {
+          const problem = `插件 ${id} 的随包版本读不进来：${errorText(error)}`;
+          log('host', problem);
+          problems.push(problem);
+        }
+        log('host', `插件 ${id} 使用本地覆盖版本`, override.record.source);
+      }
+      await activate(override ?? fallback);
+    }
+    for (const plugin of extra) await runtime.load(plugin, { stopped: disabled.has(plugin.name) });
+    for (const [id, item] of installed) if (!bundled.has(id)) await activate(item);
+    return problems;
+  }
+
+  async function discoverId(pkg: PluginPackage, dir: string, source: Source): Promise<string> {
+    // A manifest-free factory can use its source name during discovery. Activation uses the exported ID.
+    const id = source.kind === 'local-directory' ? basename(source.path) :
+      source.kind === 'local-archive' ? source.filename.replace(/\.(?:tgz|tar\.gz)$/i, '') : source.package.split('/').at(-1)!;
+    const unset = () => undefined;
+    const ext: ExternalPluginContext = { id, dir, config: { get: unset, all: () => ({}), set: () => {}, declare: () => () => {}, applyOperation: async () => ({ saved: true, scope: `plugin:${id}` }) }, secrets: { get: unset }, topic: () => { throw new Error('主题服务还没有准备好'); }, reload: () => {} };
+    return (await readPlugin(join(dir, pkg.entrypoint), home, ext)).name;
+  }
+
+  function keepSettings(from: string, to: string): void {
+    const file = join(from, 'settings.json');
+    if (existsSync(file)) {
+      mkdirSync(to, { recursive: true });
+      copyFileSync(file, join(to, 'settings.json'));
+    }
+  }
+
+  async function install(source: Source, populate: (dir: string) => Promise<void>, replace: boolean,
+    { expectedId, version }: { expectedId?: string; version?: string } = {}) {
+    const stage = home.storage.temporary('plugin-install');
+    try {
+      const candidate = join(stage.path, 'package'), backup = join(stage.path, 'before');
+      mkdirSync(candidate);
+      await populate(candidate);
+
+      let pkg: PluginPackage, id: string;
+      try {
+        pkg = readPluginPackage(candidate);
+        if (source.kind === 'npm') {
+          const identity = readJson<{ name?: string; version?: string }>(join(candidate, 'package.json'), {});
+          if (identity.name !== source.package || identity.version !== version ||
+              (pkg.manifest?.version !== undefined && pkg.manifest.version !== version)) {
+            throw new Error('npm 包的名称或版本与包内声明不匹配');
+          }
+        }
+        id = pkg.manifest?.pluginId ?? expectedId ?? await discoverId(pkg, candidate, source);
+        if (!PLUGIN_ID.test(id)) throw new Error(`插件 ID 无效：${id}`);
+        if (expectedId && id !== expectedId) throw new Error(`更新来源声明了 ${id}，应为 ${expectedId}`);
+      } catch (error) {
+        throw new HttpError(400, errorText(error));
+      }
+      const before = registered.get(id);
+      const running = runtime.list().find((info) => info.name === id);
+      let attempted: Installation | undefined;
+      if (running && (!before || running.core)) {
+        throw new HttpError(400, `插件 ID 已被宿主使用：${id}`);
+      }
+      const previous = before?.record.source.kind === 'builtin' ? undefined : before;
+      const codeDir = previous ? previous.record.codeDir : bundled.has(id) ? overrideSubdir : undefined;
+      const dataDir = dirOf(id);
+      const dest = codeDir ? join(dataDir, codeDir) : dataDir;
+      const parent = codeDir && lstatSync(dataDir, { throwIfNoEntry: false });
+      if (parent && !parent.isDirectory()) throw new HttpError(400, `安装位置需要是目录：${dataDir}`);
+      const occupied = lstatSync(dest, { throwIfNoEntry: false });
+      if ((before || occupied) && !replace) throw new HttpError(409, `插件 ${id} 已有安装记录或目录，确认后可以覆盖更新`);
+      if (occupied && !occupied.isDirectory()) throw new HttpError(400, `安装位置需要是目录：${dest}`);
+
+      await runtime.unload(id);
+      before?.configDisposer?.();
+      if (before) delete before.configDisposer;
+      try {
+        if (occupied) {
+          if (!codeDir) keepSettings(dest, candidate);
+          renameSync(dest, backup);
+        }
+        if (codeDir) mkdirSync(dataDir, { recursive: true });
+        renameSync(candidate, dest);
+        const now = Date.now();
+        const record = { id, version: version ?? pkg.manifest?.version ?? null, source, ...(codeDir ? { codeDir } : {}),
+          installedAt: previous?.record.installedAt ?? now, updatedAt: now };
+        const item = { record, dir: dest };
+        attempted = item;
+        await loadPackage(item, { pkg }).catch((error: unknown) => { throw new HttpError(400, errorText(error)); });
+        if (source.kind === 'npm' && running?.state === 'started') {
+          const active = runtime.list().find((row) => row.name === id);
+          if (active?.state !== 'started') throw new HttpError(400, active?.error ?? '新版插件未能启动');
+        }
+        saveIndex([...recordList().filter((row) => row.id !== id), record]);
+        registered.set(id, item);
+      } catch (error) {
+        attempted?.configDisposer?.();
+        await runtime.unload(id);
+        if (!existsSync(candidate)) renameSync(dest, candidate);
+        if (existsSync(backup)) renameSync(backup, dest);
+        if (before) await restoreItem(before);
+        throw error;
+      }
+      try {
+        // Only a fresh reinstall unarchives the bound topic, and only when the plugin's own uninstall archived it.
+        // An overwrite update never touches topics; recovery happens after the install is committed.
+        if (!before) {
+          const owned = boundTopic(id);
+          if (owned && owned.archivedAt !== null && topicOwnership(runtime.get('topics')).archivedBy(owned.id) === `plugin:${id}`) {
+            const state = runtime.list().find((plugin) => plugin.name === id)?.state;
+            if (state === 'started') runtime.get('topics').unarchive(owned.id, `plugin:${id}`);
+            else log('host', `插件 ${id} 启动后状态为 ${state ?? 'missing'}，主题 ${owned.id} 保持归档`);
+          }
+        }
+      } catch (recoveryError) {
+        log('host', `插件 ${id} 的主题恢复失败，安装已完成`, recoveryError);
+      }
+      runtime.emit('plugin.changed', { name: id, kind: before ? 'updated' : 'installed' });
+      return detail(id);
+    } finally {
+      stage.release();
+    }
+  }
+
+  function installDirectory(path: string, replace = false, expectedId?: string) {
+    if (!isAbsolute(path) || !existsSync(path) || !statSync(path).isDirectory()) throw new HttpError(400, '请选择实际存在的本地插件目录（绝对路径）');
+    const root = realpathSync(path);
+    return install({ kind: 'local-directory', path: resolve(path) }, (dir) => cp(root, dir, {
+      recursive: true,
+      filter(file) {
+        if (join(root, basename(file)) === file && basename(file).toLowerCase() === 'settings.json') return false;
+        const info = lstatSync(file);
+        if (!info.isFile() && !info.isDirectory()) throw new HttpError(400, `插件目录只支持普通文件和目录：${file}`);
+        return true;
+      },
+    }), replace, { expectedId });
+  }
+
+  async function reload(name: string) {
+    const before = runtime.list().find((plugin) => plugin.name === name);
+    if (!before) throw new HttpError(404, `没有这个插件：${name}`);
+    if (before.state !== 'started') throw new Error(`${name} 现在没在运行（${before.state}），重新读不了：要启用它用 host.plugin_switch`);
+    await runtime.reload(name);
+    runtime.emit('plugin.changed', { name, kind: 'reloaded' });
+    return runtime.list().filter((plugin) => plugin.name === name);
+  }
+
+  function installArchive(filename: string, buffer: Buffer, replace: boolean) {
+    return install({ kind: 'local-archive', filename }, (dir) => extractPluginArchive(buffer, dir), replace);
+  }
+
+  /**
+   * A package on this machine is read once from the file descriptor that was opened: its type and size are what
+   * that descriptor shows, so a path that changes after it was picked is refused like a bad upload. Opening does
+   * not wait on a pipe or device. The installed copy does not depend on the file afterwards.
+   */
+  function installArchiveFile(path: string, replace = false) {
+    const filename = basename(path);
+    const missing = () => new HttpError(400, '请选择实际存在的 .tgz 或 .tar.gz 插件离线包（绝对路径）');
+    if (!isAbsolute(path) || !/\.(?:tgz|tar\.gz)$/i.test(filename)) throw missing();
+    let fd: number;
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    } catch {
+      throw missing();
+    }
+    try {
+      if (!fstatSync(fd).isFile()) throw missing();
+      const buffer = Buffer.alloc(PLUGIN_ARCHIVE_LIMIT + 1);
+      let size = 0, read: number;
+      while (size < buffer.length && (read = readSync(fd, buffer, size, buffer.length - size, null)) > 0) size += read;
+      if (size > PLUGIN_ARCHIVE_LIMIT) throw new HttpError(413, '插件离线包太大');
+      return installArchive(filename, buffer.subarray(0, size), replace);
+    } finally {
+      closeSync(fd);
+    }
+  }
+
+  async function installNpm(pkg: string, replace: boolean, expected?: { id: string; version: string; integrity: string }) {
+    const release = await npmRelease(pkg, expected?.version);
+    if (expected && release.integrity !== expected.integrity) throw new HttpError(409, 'npm 版本的完整性记录已变，请重新检查更新');
+    const stage = home.storage.temporary('plugin-npm');
+    try {
+      const downloads = join(stage.path, 'download');
+      mkdirSync(downloads);
+      const archive = await npmArchive(release, downloads);
+      return await install({ kind: 'npm', package: pkg }, (dir) => extractPluginArchive(archive, dir), replace,
+        { expectedId: expected?.id, version: release.version });
+    } finally {
+      stage.release();
+    }
+  }
+
+  async function checkUpdate(name: string) {
+    const { source, version } = external(name).record;
+    if (source.kind !== 'npm' || !isNpmVersion(version)) throw new HttpError(400, '只有 npm 安装的插件可检查 Registry 更新');
+    const release = await npmRelease(source.package);
+    return { installed: version, available: newerNpmVersion(release.version, version) ? release : null };
+  }
+
+  function update(name: string, version?: string, integrity?: string) {
+    const { source, version: installed } = external(name).record;
+    if (source.kind === 'npm') {
+      if (!isNpmVersion(version) || !integrity || sha512Integrity(integrity) !== integrity) {
+        throw new HttpError(400, '请先检查 npm 更新，确认具体版本和 SHA-512 后升级');
+      }
+      if (!isNpmVersion(installed) || !newerNpmVersion(version, installed)) throw new HttpError(409, '所选版本没有比已安装的版本新');
+      return installNpm(source.package, true, { id: name, version, integrity });
+    }
+    if (version !== undefined || integrity !== undefined) throw new HttpError(409, '插件的安装来源已变，请重新确认');
+    if (source.kind === 'local-directory') return installDirectory(source.path, true, name);
+    throw new HttpError(400, '离线包插件需要上传新版安装包来更新');
+  }
+
+  async function switchPlugin(name: string, action: 'enable' | 'disable') {
+    const item = registered.get(name);
+    const overrides = new Set(config().get<string[]>('settings', 'plugins.disabled'));
+    const before = runtime.list().find((info) => info.name === name);
+    const disabling = action === 'disable';
+    if (disabling) {
+      if (!item || before) await runtime.disable(name);
+    } else if (item && !before) {
+      await loadPackage(item, { stopped: false });
+    } else {
+      await runtime.enable(name);
+    }
+    const changed = overrides.has(name) !== disabling;
+    if (changed) {
+      if (disabling) overrides.add(name);
+      else overrides.delete(name);
+      config().set('settings', 'plugins.disabled', [...overrides]);
+    }
+    const plugins = list();
+    if (changed || before?.state !== plugins.find((info) => info.name === name)?.state) {
+      runtime.emit('plugin.changed', { name, kind: disabling ? 'disabled' : 'enabled' });
+    }
+    return plugins;
+  }
+
+  async function restoreBundled(item: Installation, fallback: Installation) {
+    const name = item.record.id;
+    let pkg: PluginPackage;
+    try {
+      pkg = readPluginPackage(fallback.dir);
+    } catch (error) {
+      throw new HttpError(400, `插件 ${name} 的随包版本读不进来：${errorText(error)}`);
+    }
+    const stage = home.storage.temporary('plugin-restore-builtin');
+    const backup = join(stage.path, 'package');
+    let committed = false;
+    try {
+      await runtime.unload(name);
+      item.configDisposer?.();
+      delete item.configDisposer;
+      try {
+        if (existsSync(item.dir)) {
+          renameSync(item.dir, backup);
+          if (!item.record.codeDir) keepSettings(backup, item.dir);
+        }
+        await loadPackage(fallback, { pkg });
+        const running = runtime.list().find((info) => info.name === name);
+        if (running?.state === 'failed') throw new Error(running.error ?? '随包版本启动失败');
+        saveIndex(recordList().filter((record) => record.id !== name));
+        registered.set(name, fallback);
+        committed = true;
+      } catch (error) {
+        await runtime.unload(name);
+        fallback.configDisposer?.();
+        delete fallback.configDisposer;
+        if (existsSync(backup)) {
+          if (existsSync(item.dir)) renameSync(item.dir, join(stage.path, 'discarded'));
+          renameSync(backup, item.dir);
+        }
+        await restoreItem(item);
+        throw new HttpError(400, `插件 ${name} 切回随包版失败：${errorText(error)}`);
+      }
+    } finally {
+      if (committed || !existsSync(backup)) stage.release();
+    }
+    runtime.emit('plugin.changed', { name, kind: 'updated' });
+    return { name };
+  }
+
+  async function uninstall(name: string, purgeData: boolean) {
+    const item = external(name);
+    const fallback = bundled.get(name);
+    if (fallback) return restoreBundled(item, fallback);
+    const previousOff = off();
+    const stage = home.storage.temporary('plugin-uninstall');
+    const files = [dirOf(name), ...(purgeData ? [home.path(pluginSecretsFile(name))] : [])];
+    const moved: { from: string; to: string }[] = [];
+    let changedOff = false;
+    const owned = boundTopic(name);
+    const archiveIt = !!owned && owned.archivedAt === null;
+    try {
+      if (archiveIt) runtime.get('topics').archive(owned.id, `plugin:${name}`);
+      await runtime.unload(name);
+      item.configDisposer?.();
+      for (const [i, from] of files.entries()) {
+        if (!existsSync(from)) continue;
+        const to = join(stage.path, String(i));
+        renameSync(from, to);
+        moved.push({ from, to });
+      }
+      if (previousOff.includes(name)) {
+        changedOff = true;
+        config().set('settings', 'plugins.disabled', previousOff.filter((id) => id !== name));
+      }
+      saveIndex(recordList().filter((record) => record.id !== name));
+      registered.delete(name);
+    } catch (error) {
+      if (archiveIt && owned) {
+        try { runtime.get('topics').unarchive(owned.id, `plugin:${name}`); } catch (rollbackError) { log('host', `插件 ${name} 的主题归档回滚失败`, rollbackError); }
+      }
+      for (const { from, to } of moved.reverse()) renameSync(to, from);
+      if (changedOff) config().set('settings', 'plugins.disabled', previousOff);
+      await restoreItem(item);
+      throw error;
+    } finally {
+      stage.release();
+    }
+    runtime.emit('plugin.changed', { name, kind: 'uninstalled' });
+    return { name };
+  }
+
+  const plugin: Plugin = {
+    name: 'plugins',
+    core: true,
+    needs: ['entry', 'config'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(config().declare({ scope: 'settings', owner: 'core', fields: [
+        { key: 'plugins.disabled', kind: 'list', default: [], managedBy: 'host.plugin_switch', description: { default: '被停用的插件。', translations: { zh: '被停用的插件。', en: 'Plugins switched off.' } } },
+        { key: 'plugins.registries', kind: 'list', default: ['https://hostlet.dev/plugins.json'],
+          label: { default: '插件目录源', translations: { en: 'Plugin catalogs' } },
+          description: { default: '能力扩展中浏览的 JSON 目录地址。清空后关闭目录发现。', translations: { en: 'JSON catalog URLs browsed under Extensions. Clear the list to disable discovery.' } } },
+      ] }));
+      config().setPluginLifecycle({
+        isOperationAvailable: (pluginId) => runtime.list().some((plugin) => plugin.name === pluginId && plugin.state === 'started'),
+      });
+      const pluginName = object({ name: { type: 'string', description: '插件的名字（host.plugins 里列的）' } }, ['name']);
+      // A standing or one-time permission for one package: this installation, this action and, to enable, this code.
+      const installation = (item: Installation) => `${item.record.source.kind}:${item.record.installedAt}:${item.record.updatedAt}`;
+      const switchGrant = (name: string, action: string) => {
+        const item = registered.get(name);
+        if (!item) return undefined;
+        // Enabling loads code from a directory that can change under the loader: bound to what was shown, but asked every
+        // time until the loader can take a checked snapshot of the package.
+        if (action === 'enable') return { key: [name, installation(item), action, contentDigest(item.dir)].join('|'), label: `启用插件 ${name}（当前安装和代码）`, once: true as const };
+        return { key: [name, installation(item), action].join('|'), label: `停用插件 ${name}（当前安装）` };
+      };
+      const uninstallGrant = (name: string, purgeData?: boolean) => {
+        const item = registered.get(name);
+        if (!item || item.record.source.kind === 'builtin') return undefined;
+        if (bundled.has(name)) return { key: `${name}|${installation(item)}|builtin`, label: `将插件 ${name} 切回随包版` };
+        // Removing the secrets as well binds the same installation, but is asked for every time.
+        if (purgeData) return { key: `${name}|${installation(item)}|purge`, label: `卸载插件 ${name} 并清除密钥`, once: true as const };
+        return { key: `${name}|${installation(item)}`, label: `卸载插件 ${name}（当前安装，不清除密钥）` };
+      };
+      /** Checked where the change happens, in the queue: what was allowed has to be what is there now. */
+      const heldTo = (caller: Caller, current: { key: string } | undefined) => {
+        if (caller.grant !== undefined && (current?.key ?? null) !== caller.grant) {
+          throw new HttpError(409, '批准的对象已经变了（插件重装、代码或状态变化），这次没有执行。请重新提请，让机主按现在的对象确认');
+        }
+      };
+      ctx.effect(entry.op({ name: 'host.plugins', about: '列出核心、内置和已安装的外部插件，以及它们的状态、来源、需要和提供的服务。', http: ['GET', '/api/plugins'], agent: true, run: list }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_catalog', about: '读取配置的插件目录源。各源分别返回包名清单或读取错误。',
+        http: ['GET', '/api/plugin-catalog'], run: () => pluginCatalog(config().get<string[]>('settings', 'plugins.registries')),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_detail', about: '查看插件详情及声明的版本、来源、状态与错误。',
+        input: pluginName, http: ['GET', '/api/plugins/:name'], agent: true,
+        run: ({ name }) => detail(name),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_reload', about: '重新读取在运行的插件代码并重启该插件，给出它现在的状态。此操作适用于内置和外部插件。',
+        input: pluginName,
+        http: ['POST', '/api/plugins/:name/reload'], agent: true,
+        run: ({ name }) => changePlugin(() => reload(name)),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_switch', about: '停用或启用一个插件：立刻生效，下次启动也照这样。启用时重新读它自己的代码。核心的停不了。',
+        input: object({ name: { type: 'string' }, action: { type: 'string', enum: ['enable', 'disable'] } }, ['name', 'action']),
+        http: ['POST', '/api/plugins/:name/switch'], agent: 'approve',
+        // The same package doing the same thing; enabling also reads its code again, so the code is part of it.
+        grant: ({ name, action }) => switchGrant(name, action),
+        grantKey: /^[^|]+\|[\w-]+:\d+:\d+\|disable$/,
+        approval: ({ name, action }) => ({
+          title: action === 'disable' ? '停用插件' : '启用插件', target: name,
+          impact: '立即生效，宿主下次启动时沿用',
+          ...(action === 'disable' ? { risk: '插件提供的能力将撤下，依赖这些能力的插件可能停止' } : {}),
+        }),
+        run: ({ name, action }, caller) => changePlugin(() => {
+          heldTo(caller, switchGrant(name, action));
+          return switchPlugin(name, action);
+        }),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_install', about: '按 npm 包名、本地目录或本机离线包安装插件。传 replace: true 可覆盖，保留现有配置和密钥。',
+        input: object({ source: object({
+          kind: { type: 'string', enum: ['local-directory', 'local-archive', 'npm'] },
+          package: { type: 'string', description: 'kind 为 npm 时提供的 npm 包名' },
+          path: { type: 'string', description: '插件源目录或离线包的绝对路径' },
+        }, ['kind']), replace: booleanValue }, ['source']),
+        http: ['POST', '/api/plugins/install'], agent: 'approve',
+        approval: ({ source, replace }) => ({
+          title: replace ? '覆盖安装插件' : '安装插件',
+          target: source.kind === 'npm' ? `${source.package ?? ''}@latest` : source.path ?? '',
+          impact: source.kind === 'npm' ? '从本机 npm Registry 下载并校验 SHA-512，保留配置和密钥' :
+            source.kind === 'local-archive' ? '将离线包解到宿主的插件目录，按插件的启用状态加载' : '将本地代码复制到宿主的插件目录，按插件的启用状态加载',
+          ...(replace ? { risk: '已有同名插件时会替换其代码，保留现有配置和密钥' } : {}),
+        }),
+        run: ({ source, replace = false }) => changePlugin(() => {
+          if (source.kind === 'npm') return installNpm(source.package ?? '', replace);
+          return source.kind === 'local-archive' ? installArchiveFile(source.path ?? '', replace) : installDirectory(source.path ?? '', replace);
+        }),
+      }));
+      ctx.effect(entry.route('POST', '/api/plugins/install/archive', ({ query, body }) => {
+        const filename = query.get('filename'), replace = query.get('replace');
+        if (!Buffer.isBuffer(body)) throw new HttpError(400, '插件离线包要原样传（application/octet-stream）');
+        if (!filename || !/^[^/\\]+\.(?:tgz|tar\.gz)$/i.test(filename)) throw new HttpError(400, '请选择 .tgz 或 .tar.gz 插件离线包');
+        if (replace !== null && replace !== '1') throw new HttpError(400, '覆盖安装请传 replace=1');
+        return changePlugin(() => installArchive(filename, body, replace === '1'));
+      }, { maxBody: PLUGIN_ARCHIVE_LIMIT }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_check_update', about: '用本机 npm Registry 检查已安装插件的可用版本和 SHA-512 完整性记录。',
+        input: pluginName, http: ['GET', '/api/plugins/:name/update'], agent: true, run: ({ name }) => checkUpdate(name),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_update', about: '从登记的本地目录更新插件，或按检查结果指定 version 和 integrity 升级 npm 插件。保留配置与密钥。',
+        input: object({ name: stringValue, version: stringValue, integrity: stringValue }, ['name']),
+        http: ['POST', '/api/plugins/:name/update'], agent: 'approve',
+        approval: ({ name, version }) => registered.get(name)?.record.source.kind === 'npm' ? {
+          title: '升级 npm 插件', target: `${name} → ${version ?? ''}`, impact: '按指定版本校验 SHA-512 并热重载，保留配置和密钥',
+        } : {
+          title: '更新插件', target: name, impact: '重新同步原本地目录的代码，保留配置和密钥',
+        },
+        run: ({ name, version, integrity }) => changePlugin(() => update(name, version, integrity)),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.plugin_uninstall', about: '卸载外部插件，或将覆盖过的内置插件切回随包版。卸载时 purgeData: true 会同时清除密钥，切回时保留配置与密钥。',
+        input: object({ name: stringValue, purgeData: booleanValue }, ['name']),
+        http: ['DELETE', '/api/plugins/:name'], agent: 'approve',
+        // An ordinary uninstall of this installation. Removing the secrets as well is asked every time.
+        grant: ({ name, purgeData }) => uninstallGrant(name, purgeData),
+        grantKey: /^[^|]+\|[\w-]+:\d+:\d+(?:\|builtin)?$/,
+        approval: ({ name, purgeData }) => bundled.has(name) ? {
+          title: '切回随包版', target: name, impact: '移除覆盖代码并加载随包版本，保留配置、密钥和主题',
+        } : ({
+          title: '卸载外部插件', target: name,
+          impact: '卸载插件并删除安装目录和配置',
+          ...(purgeData ? { risk: '同时清除该插件的密钥，重新安装后需要重新填写' } : {}),
+        }),
+        run: ({ name, purgeData = false }, caller) => changePlugin(() => {
+          heldTo(caller, uninstallGrant(name, purgeData));
+          return uninstall(name, purgeData);
+        }),
+      }));
+    },
+  };
+  return { plugin, load };
+}

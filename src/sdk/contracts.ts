@@ -1,0 +1,1104 @@
+import type { TurnRecord } from '../core/a2a.ts';
+import type { Op } from '../core/entry.ts';
+import type { Notice } from '../core/notices.ts';
+import type { Locator, ResourceChange, ResourceRef, parseResource, resourceWithin } from '../core/resource.ts';
+import type { Child } from '../core/spawn.ts';
+import type { Card, CardAnswer, CardItem, CardResult, ClientAccountStorage, InputValues, Member, Message, Sender, Signature, Topic, TopicView as PluginTopicView } from '../core/types.ts';
+import type { Action, Ctx, Disposer, Events } from '../runtime/runtime.ts';
+import type {
+  ConfigDeclaration, ConfigField, ConfigSaveResult, ConfigurationStep, ConfigurationVariants, LocalizedText,
+  OperationRef, Scalar, FieldValue, ConfigRecord, Setting, RequiredWhen, VariantTest,
+} from '../core/config-schema.ts';
+
+export type {
+  ConfigDeclaration, ConfigField, ConfigKind, ConfigOption, ConfigSaveResult, ConfigUnit, ConfigurationStep,
+  ConfigurationVariants, LocalizedText, OperationRef, Scalar, FieldValue, ConfigRecord, Setting, RequiredWhen, VariantTest,
+} from '../core/config-schema.ts';
+
+// Compatibility aliases for the package configuration vocabulary already used by plugins.
+export type ValueKind = 'string' | 'number' | 'url' | 'boolean' | 'select' | 'list' | 'member' | 'map';
+export type ValueField = ConfigField;
+export type ConfigurationValue = ConfigField;
+export type ConfigurationOperation = ConfigField & { kind: 'operation'; target: string[]; actions: ConfigurationStep[] };
+export type ConfigurationField = ConfigField;
+
+/** Display and navigation only. Operations save credentials on the server. */
+export interface ConfigurationOperationResult {
+  state: 'pending' | 'done' | 'error';
+  label?: string;
+  step?: string;
+  saved?: true;
+  expiresAt?: number;
+  pollAfter?: number;
+  render?: ConfigurationStep['resultRender'];
+  data?: string | { url: string };
+}
+
+export interface PluginManifest {
+  pluginId: string;
+  version?: string;
+  name?: string;
+  /** Keep this core capability out of the console's default plugin list and its enable/disable controls. */
+  foundation?: boolean;
+  /** Offer a switch per topic. Built-in packages default to false, external packages to true. */
+  topicSwitch?: boolean;
+  /** Image path inside the package. Used for member identities without their own image. */
+  icon?: string;
+  /** Directory inside the package containing the console PDL and optional view module. */
+  console?: string;
+  description?: LocalizedText;
+  steps?: (string | { text: LocalizedText; mode?: string })[];
+  configuration?: ConfigField[];
+  configurationVariants?: ConfigurationVariants;
+  /** Group-level configuration metadata registered with the unified host config registry. */
+  visibility?: 'system' | 'private';
+  approvalRisk?: LocalizedText;
+  /** The one topic this plugin owns, created only when the plugin asks for it. */
+  topic?: { title: string; summary: string; pinned?: boolean; view?: PluginTopicView };
+  runtime?: { entrypoint?: string };
+}
+
+export interface ExternalPluginContext {
+  id: string;
+  /** Directory that contains the plugin package, which can be separate from its data directory. */
+  dir: string;
+  manifest?: PluginManifest;
+  config: {
+    get(key: string): Setting | undefined;
+    all(): Record<string, Setting>;
+    set(key: string, value: Setting | null): void;
+    /** Register host-managed settings while running. Saved values are available on the next read. */
+    declare(fields: ConfigField[]): Disposer;
+    applyOperation(operationKey: string, updates: Record<string, unknown>): Promise<ConfigSaveResult>;
+  };
+  secrets: { get(key: string): string | undefined };
+  /** The topic declared by this plugin: the bound one if there is one, else created from the manifest declaration. */
+  topic(): Topic;
+  /** Ask the host to restart this plugin (read its code again and start it) once the current call returns: for configuration read only at start. */
+  reload(): void;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    'plugin.changed': { name: string; kind: 'installed' | 'updated' | 'uninstalled' | 'enabled' | 'disabled' | 'reloaded' | 'configured' };
+  }
+}
+
+// Console extensions.
+export interface TopicView {
+  id: string;
+  view?: string;
+  title: string;
+  icon?: string;
+  about?: string;
+  places: ('main' | 'panel')[];
+  defaultPanel?: string;
+  /** Include this view in the default workbench tabs. */
+  defaultPanelTab?: true;
+  cap?: string;
+  group?: string;
+  localPage?: true;
+  activeTopic?: true;
+}
+
+export interface ConsoleFragment {
+  /** Load the companion module when enabled, before opening the initial route. */
+  eager?: true;
+  ns?: string;
+  topicViews?: TopicView[];
+  icons?: Record<string, unknown>;
+  i18n?: Record<string, unknown>;
+  rows?: Record<string, unknown>;
+  inserts?: object[];
+  templates?: object[];
+  views?: Record<string, Record<string, unknown>>;
+  popups?: Record<string, unknown>;
+  requests?: Record<string, { path: string; method?: string; query?: object; body?: object; invalidateOn?: string[] }>;
+  components?: { js?: string[]; css?: string[]; module?: string };
+  documentTools?: { module: string; actions: string[]; references?: string[] };
+  replaces?: Record<string, { use: string; props: string[] }>;
+}
+export interface ConsoleRegistry {
+  register(plugin: string, fragment: ConsoleFragment): Disposer;
+}
+
+/** A plugin-selected command that an owner can open in the local console. */
+export interface CommandTerminal {
+  path: string;
+  exited: Promise<void>;
+  close(): Promise<void>;
+}
+
+/** Receives the command's current replay buffer, including records split across PTY reads. */
+export type CommandOutput = (output: string) => Promise<unknown> | void;
+
+declare module '../core/types.ts' {
+  interface ClientAccount {
+    /** The authorization page printed by this CLI and any environment needed to suppress its own browser launch. */
+    loginBrowser?: { endpoint: string; env?: NodeJS.ProcessEnv };
+  }
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    console: ConsoleRegistry;
+    terminal: { command(command: [string, ...string[]], cwd: string, env: NodeJS.ProcessEnv, onOutput?: CommandOutput): CommandTerminal };
+  }
+  interface Events {
+    /** The console registry is available; optional contributors can register again on enable. */
+    'console.ready': Record<string, never>;
+    'console.pdl.changed': { plugin: string };
+    'topic.view.changed': { topicId: string; kind: 'view' | 'data'; revision: string };
+  }
+}
+
+// Background jobs.
+export interface JobStart {
+  id: string;
+  topicId: string;
+  memberId: string;
+  thread?: string;
+  startedMessageId?: string;
+  command: string;
+  note: string;
+  startedAt: number;
+}
+
+/**
+ * Long commands a member wants to wait for. The host runs them, not the member's CLI, so the result reaches the
+ * topic whatever happens to the member's instance meanwhile: when a job ends, a message in the topic tells
+ * the member, which wakes it.
+ */
+export interface Job extends JobStart {
+  child: Child;
+  output: string;
+  stopped?: boolean;
+}
+
+export interface Background {
+  start(input: { topicId: string; memberId: string; command: string; note?: string; thread?: string; startedMessageId?: string }): string;
+  get(id: string): Job | undefined;
+  running(topicId: string): Pick<JobStart, 'memberId' | 'thread' | 'startedAt'>[];
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    background: Background;
+  }
+  interface Events {
+    'background.started': { topicId: string };
+    'background.finished': {
+      jobId: string;
+      topicId: string;
+      memberId: string;
+      code: number | null;
+      signal: string | null;
+      stopped: boolean;
+      messageId?: string;
+      error?: string;
+    };
+  }
+}
+
+// Card producers and consumers.
+/** A card as its sender gives it: what is asked. Options and items given without an id are numbered. */
+export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'signs' | 'options' | 'items'> & {
+  options?: (Omit<NonNullable<Card['options']>[number], 'id'> & { id?: string })[];
+  items?: (Omit<CardItem, 'id' | 'result'> & { id?: string })[];
+};
+
+/** What a card's sender is handed once a person has answered it. */
+export interface Answered {
+  message: Message;
+  card: Card;
+  answer: CardAnswer;
+}
+
+/**
+ * Cards: a member or a plugin asks a person for an answer with something the person answers on the thing itself.
+ * Two kinds are answered here, a choice and an approval; a plugin may draw a kind of its own under one of them.
+ * A card is a message in the channel or part of a live reply. What becomes of it is kept on it.
+ */
+export interface Cards {
+  /** Put a card in a topic's channel, for the people it asks (the owner, when nobody is named). */
+  send(input: { topicId: string; from: Sender; card: NewCard; to?: string[]; replyTo?: string; inbox?: false }): Message;
+  /** Change what is asked (one more thing to approve, other words). Only while it waits for its answer. */
+  update(id: string, patch: Partial<NewCard>): Message;
+  /** Once it is answered: write on the card what was done about it. `tell`: hand the card to these members to read. */
+  report(id: string, report: { results?: Record<string, CardResult>; outcome?: CardResult; tell?: string[] }): Message;
+  /** Withdraw a standalone card that still waits, leaving it in the channel and clearing its inbox receipts. */
+  close(id: string, note?: string): Message;
+  /**
+   * A person answers, or an invited member signs. Only one who was asked, only once, and only the card as it is now
+   * (`rev`). A person's answer settles it; members' votes settle it once `quorum.need` approve, and a dissent blocks
+   * them or rejects it. The settled answer goes back to the member, the plugin's handler, or the adapter waiting.
+   */
+  answer(id: string, by: string, answer: {
+    rev: number; picked?: string[]; text?: string; approved?: boolean; remember?: boolean; ask?: string;
+    values?: Record<string, string>; turnId?: string; inputs?: InputValues;
+  }): Message;
+  /** Approved cards that have no outcome written yet: what was approved may not have been done. */
+  awaitingOutcome(filter?: { from?: Sender }): Message[];
+  get(id: string): Message | undefined;
+  /** The cards that wait for their answer. */
+  pending(filter?: { topicId?: string; from?: Sender }): Message[];
+}
+
+export type Consumer = (answered: Answered) => CardResult | void | Promise<CardResult | void>;
+/** The source plugin validates the private submission before the public answer is committed. */
+export type InputConsumer = (inputs: InputValues) => Consumer;
+
+/** Structured lifecycle events emitted by the approval provider (`host-api`) for every approval card. */
+export interface ApprovalRequestedEvent {
+  card: string;
+  topicId: string;
+  op: string;
+  args: unknown;
+  by: string;
+  turnId?: string;
+}
+
+export interface ApprovalSettledEvent extends ApprovalRequestedEvent {
+  resolution: 'approved' | 'rejected' | 'withdrawn' | 'expired';
+  via?: 'owner' | 'quorum';
+  answer?: CardAnswer;
+  note?: string;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    cards: Cards;
+  }
+  interface Events {
+    /** The accepted answer, published only after the source message has been revised. */
+    'card.answered': Answered;
+    /** A sender may claim a request before its answer is recorded. The consumer receives the persisted answer. */
+    'card.answering': {
+      message: Message;
+      /** The answer about to be kept. */
+      answer: CardAnswer;
+      accept(consume: Consumer): void;
+      /** Only the context that registered the sending identity can bind a private preflight and execution. */
+      acceptInputs?(owner: Ctx, prepare: InputConsumer): void;
+      /** Members' votes are about to settle it: the sender may refuse, and the card waits for the people it asks. */
+      refuse?(reason: string): void;
+    };
+    /** A member's vote was kept on a card that still waits (or now waits for the people it asks). */
+    'card.signed': { message: Message; card: Card; signature: Signature };
+    /** A pending standalone card was closed (withdrawn, expired or stale). */
+    'card.closed': { message: Message; card: Card; note?: string };
+    'approval.requested': ApprovalRequestedEvent;
+    'approval.settled': ApprovalSettledEvent;
+  }
+  interface Hooks {
+    /** A sender may refresh a waiting card against current data before its answer is recorded. */
+    'cards.refresh': [Message, void];
+  }
+}
+
+/** A local Git update observed by the review hook. The actor and turn are present only for a pre-bound member intent. */
+export interface ReviewMergedEvent {
+  dir: string;
+  old: string;
+  new: string;
+  card: string;
+  at: number;
+  commit: string;
+  plan: string;
+  intent?: string;
+  by?: string;
+  turnId?: string;
+}
+
+export interface ReviewRecord {
+  dir: string;
+  repo: string;
+  branch: string;
+  commit: string;
+  plan: string;
+  reviewer: string;
+  fixes?: { commit: string; stage: '实现' | '转述' | '需求' | '未知'; source?: string; missed?: boolean };
+  supersedes?: string;
+  card: string;
+  author: string;
+  topicId: string;
+  turnId?: string;
+  at: number;
+  source: PlanSource;
+  decision?: Pick<ApprovalSettledEvent, 'resolution' | 'via' | 'answer' | 'note'>;
+  revoked?: { by: string; at: number; text: string };
+  status: ApprovalSettledEvent['resolution'] | 'pending' | 'revoked' | 'merged';
+  signatures: Signature[];
+  updates: ReviewMergedEvent[];
+}
+
+/** Emitted when a signer or the owner revokes a previously approved, unmerged review. */
+export interface ReviewRevokedEvent {
+  card: string;
+  dir: string;
+  commit: string;
+  plan: string;
+  by: string;
+  at: number;
+  text: string;
+}
+
+export interface ReviewService {
+  list(opts?: { after?: string; limit?: number }): { items: ReviewRecord[]; next: string | null };
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    review: ReviewService;
+  }
+  interface Events {
+    'review.merged': ReviewMergedEvent;
+    'review.revoked': ReviewRevokedEvent;
+  }
+}
+
+// Plan progress.
+export interface AffectedPlan {
+  id: string;
+  title: string;
+  sourceMessageId?: string;
+}
+
+export interface PlanSource {
+  message?: string;
+  doc?: { resource: string; section?: string };
+  assignment?: string;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    plans: {
+      source(id: string): PlanSource | undefined;
+      affectedWork(turn: TurnRecord, reply: Message): AffectedPlan[];
+    };
+  }
+  interface Events {
+    'plans.changed': { topicIds: string[] };
+  }
+}
+
+// Member health.
+export interface MemberHealthAttempt {
+  replyId: string;
+  turnId: string;
+}
+export interface MemberHealthReference extends MemberHealthAttempt {
+  topicId: string;
+  memberId: string;
+  planned?: true;
+}
+export interface MemberHealthIssue extends MemberHealthReference {
+  failure: 'account' | 'provider';
+  reason: string | null;
+  failedAt: number;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    memberHealth: {
+      issue(topicId: string, replyId: string, turnId: string, viewerId: string): MemberHealthIssue | undefined;
+      memberIssue(memberId: string, viewerId: string): MemberHealthIssue | undefined;
+    };
+  }
+  interface Events {
+    'memberHealth.changed': { memberId: string };
+  }
+}
+
+// Recovery progress.
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    recovery: { waiting(replyId: string, turnId: string): boolean };
+  }
+  interface Events {
+    'recovery.changed': Record<string, never>;
+  }
+}
+
+// External MCP sources.
+export type McpChange =
+  | { name: string; topicId?: string; kind: 'added' | 'updated' | 'removed' }
+  | { name: string; topicId?: string; kind: 'switched'; on: boolean }
+  | { name: string; topicId: string; kind: 'overridden'; on: boolean | null }
+  | { name: string; topicId: string; kind: 'selected'; choice: SourceChoice | null };
+
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    'mcp.changed': McpChange;
+  }
+}
+
+// Skill sources.
+export type SourceChoice = 'keep-local' | 'use-upstream';
+export type SkillChange =
+  | { kind: 'sources'; name?: never; topicId?: never }
+  | { name: string; topicId?: string; kind: 'installed' }
+  | { name: string; topicId?: never; kind: 'switched'; on: boolean }
+  | { name: string; topicId: string; kind: 'overridden'; on: boolean | null }
+  | { name: string; topicId: string; kind: 'selected'; place: string; choice: SourceChoice | null };
+
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    'skills.changed': SkillChange;
+  }
+  interface Hooks {
+    /** A plugin's own skills: the directory they are in (by convention `skills/` in the plugin's folder), one folder a skill. */
+    'skills.dirs': [Record<string, never>, string];
+    /** Names at a topic's root that a plugin writes and keeps (`works.json`, `.claude`): storage cleanup never treats them as `other`. */
+    'topic.records': [Record<string, never>, string | string[]];
+  }
+}
+
+// Host and restart progress.
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    'restart.changed': RestartStatus;
+  }
+  interface Hooks {
+    /** One line per piece of work a plugin would lose if the host stopped now. */
+    'restart.busy': [Record<string, never>, string | string[] | undefined];
+  }
+}
+
+/** Who asked for the restart: a member in a topic, or a person (neither). */
+export interface RestartAsker {
+  topicId?: string;
+  memberId?: string;
+  note: string;
+  askedAt: number;
+}
+
+export type RestartPhase = 'waiting' | 'holding' | 'stalled' | 'checking' | 'refused';
+
+export interface RestartStatus {
+  supervised: boolean;
+  checking: boolean;
+  waiting: {
+    askers: (RestartAsker & { by: string })[];
+    phase: RestartPhase;
+    holding: boolean;
+    next: number | null;
+    for: string[];
+    asked: string[];
+    detail: Omit<Notice, 'id'>;
+    problem?: string;
+  } | null;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    /** The host is to stop and be started again with the code as it is now. Whoever owns the process does it. */
+    'host.restart': Record<string, never>;
+  }
+}
+
+// Schedule registration.
+/**
+ * When a task is due. There are three kinds and no more: one time, every so many minutes, and a time of day on
+ * every day or on some days of the week. Times of day are in the machine's own time zone.
+ */
+export type When =
+  | { kind: 'once'; at: number }
+  /** Due at `from` + n × `minutes`, n ≥ 1. */
+  | { kind: 'every'; minutes: number; from: number }
+  /** `time` is HH:MM. `days`: 0 is Sunday … 6 is Saturday; absent means every day. */
+  | { kind: 'daily'; time: string; days?: number[] };
+
+export interface ScheduledOp {
+  op: string;
+  args: Record<string, unknown>;
+  about?: string;
+  ref?: string;
+  key: string;
+  when: When | { kind: 'every'; minutes: number };
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    schedule: { register(input: ScheduledOp, by: string): Disposer };
+  }
+}
+
+// Member context.
+export interface ContextMark {
+  /** Percentage mark (0..100) shown on the execution panel context gauge. */
+  at: number;
+  /** Localized suffix appended to context summaries and tooltips. */
+  note: string;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Hooks {
+    /** Optional threshold mark shown on a member's execution context gauge. */
+    'member.contextMark': [{ member: Member }, ContextMark | undefined];
+  }
+}
+
+// Tool providers and callers.
+/** Who is calling: every MCP server handed to a member's CLI comes with a token that names its topic and member. */
+export interface ToolCaller {
+  topicId: string;
+  member: Member;
+}
+
+export interface ToolSource {
+  core?: true;
+  plugin?: string;
+  title: string;
+}
+
+export interface Tool {
+  name: string;
+  description: string;
+  /** JSON Schema of the arguments. */
+  input: Record<string, unknown>;
+  /** Which plugin registered this tool; omitted for host core operations. */
+  plugin?: string;
+  run(args: any, caller: ToolCaller): unknown | Promise<unknown>;
+}
+
+export interface ToolSummary {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  source: ToolSource;
+}
+
+export interface ToolServerSummary {
+  server: string;
+  url: string;
+  tools: ToolSummary[];
+}
+
+export interface ProbedTool {
+  name: string;
+  description: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export interface MountedServer {
+  /** The plugin shown as the source of this service's tools. */
+  plugin?: string;
+  /** Known tools for the console. Reading this must not wake the service. */
+  tools?(): ProbedTool[];
+  /** Handle JSON-RPC after host authentication. A missing caller is a read-only probe. */
+  handle(body: unknown, caller: ToolCaller | undefined, meta: { protocolVersion?: string }): Promise<unknown>;
+}
+
+/**
+ * Tools for members, grouped into MCP servers. Core and stable high-frequency tools share the `hostlet` server;
+ * optional domain plugins register tools or mount a JSON-RPC handler. All share the host's one port and caller
+ * authentication. An operation declared as a tool uses its group here and runs through `entry`.
+ */
+export interface Tools {
+  register(server: string, tool: Tool): Disposer;
+  mount(server: string, mounted: MountedServer): Disposer;
+  /** An unscoped lookup includes all registrations. A topic sees only contributions from its enabled plugins. */
+  servers(topicId?: string): ToolServerSummary[];
+  /** Connect to one of the host's own MCP endpoints over HTTP and list its tools. */
+  probe(server: string): Promise<ProbedTool[]>;
+  /** Record something that happened on the host for host.events. */
+  recordEvent(type: string, summary: string): void;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    tools: Tools;
+  }
+}
+
+// Works and resource views.
+export interface WorkSource {
+  topicId: string;
+  title: string;
+  via: 'ancestor' | 'ref';
+  note?: string;
+}
+
+/**
+ * A work is anything a topic made. Four kinds, and no more: a file (a document, a picture, sound, video), a link
+ * (a page, a pull request, an issue), a note (a conclusion in words), a commit (in a repository the topic uses).
+ */
+export interface Work {
+  id: ResourceRef;
+  resource: ResourceRef;
+  kind: 'file' | 'link' | 'note' | 'commit';
+  title: string;
+  path?: string;
+  url?: string;
+  text?: string;
+  repo?: string;
+  hash?: string;
+  by: string;
+  byBasis?: FileBasis;
+  updatedBy?: string;
+  updatedByBasis?: FileBasis;
+  registeredBy?: string;
+  at: number;
+  pinned: boolean;
+  /** Shown first on the topic's page: pinned, or among the newest few. The rest is material. */
+  current: boolean;
+  from?: WorkSource;
+}
+
+export interface WorkReceiver {
+  surface: string;
+  target: string;
+  events: readonly string[];
+  receive(topicId: string, op: WorkOp): void | Promise<void>;
+}
+
+export type EventBody = {
+  event: string;
+  locator?: Locator;
+  payload?: Record<string, unknown>;
+};
+export type WorkEvent = EventBody & (
+  { resource: ResourceRef; surface?: never; target?: never } |
+  { resource?: never; surface: string; target: string }
+);
+export type WorkOp = WorkEvent & { by: string; at: number };
+
+export interface ResolvedResource {
+  resource: ResourceRef;
+  kind: 'file' | 'link' | 'note' | 'commit';
+  title: string;
+  path?: string;
+  content?: string;
+  url?: string;
+  text?: string;
+}
+
+export interface ViewerCapabilities {
+  editable?: boolean;
+  annotatable?: boolean;
+  actions?: readonly string[];
+}
+export interface OpenTarget {
+  url: string;
+  frame?: true;
+  initialUrl?: string;
+  inline?: 'image' | 'text' | 'binary' | 'web';
+  renderer?: string;
+}
+export interface ViewerRegistration {
+  id: string;
+  match: { exts?: readonly string[]; mime?: readonly string[]; kinds?: readonly ResolvedResource['kind'][] };
+  priority?: number;
+  capabilities: ViewerCapabilities;
+  editor?: FileEditor;
+  open(resource: ResolvedResource, ctx: { topicId: string; locator?: Locator }): OpenTarget;
+}
+export interface ResourceView {
+  resource: ResourceRef;
+  title: string;
+  content?: string;
+  url?: string;
+  text?: string;
+  reveal?: boolean;
+  capabilities: ViewerCapabilities;
+  open: OpenTarget;
+}
+
+export type WordParagraph = { table: boolean; runs: { index: number; text: string }[] };
+type RunChange = { index: number; text: string };
+export type DocumentChange = { text?: string; runs?: RunChange[] };
+type EditModel = { format: 'text'; text: string } | { format: 'docx'; paragraphs: WordParagraph[] };
+export interface FileEditor {
+  read(bytes: Buffer): EditModel | Promise<EditModel>;
+  apply(bytes: Buffer, change: DocumentChange): Buffer | Promise<Buffer>;
+}
+
+export type FileBasis = 'write' | 'turn';
+
+export interface ResourceRetention {
+  retained: boolean;
+  protected: boolean;
+}
+
+/** `artifacts/` formal outputs, `attachments/` chat files, `tmp/` scratch, `other`: anything at the topic root no one declared. */
+export type TopicResourceZone = 'artifacts' | 'attachments' | 'tmp' | 'other';
+/** Content category exposed in Storage: image, rich media (audio/video), or file (including whole scratch directories). */
+export type StorageCategory = 'image' | 'media' | 'file';
+export interface TopicCleanupEntry {
+  topicId: string;
+  resource: ResourceRef;
+  path: string;
+  zone: TopicResourceZone;
+  category: StorageCategory;
+  /** True when this entry is a whole unprotected directory removed asynchronously as one unit. */
+  isDir: boolean;
+  /** Regular file count inside this unit (1 for a file, >= 0 for a directory). */
+  files: number;
+  /** Logical bytes, using regular files' stat.size. */
+  bytes: number;
+  /** Last modification time in ms (newest change for a directory unit). */
+  modifiedAt: number;
+  /** Identity fingerprint for change detection. */
+  version: string;
+}
+
+/** One cleanable path inside a client account directory, measured whole. */
+export interface AccountStorageItem {
+  /** Relative to the account directory. */
+  path: string;
+  kind: ClientAccountStorage['kind'];
+  isDir: boolean;
+  files: number;
+  bytes: number;
+  modifiedAt: number;
+  version: string;
+}
+/** A client account directory as Storage shows it. */
+export interface AccountStorageEntry {
+  accountId: string;
+  name: string;
+  adapter: string;
+  adapterTitle: string;
+  /** The whole directory. */
+  files: number;
+  bytes: number;
+  /** A member using the account has a live instance (or the account is being changed): nothing is offered. */
+  busy: boolean;
+  /** A member using the account holds a session taken in from outside: its session history is not offered. */
+  sessionsKept: boolean;
+  items: AccountStorageItem[];
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    /** Client account directories, from the plugin that owns the accounts. */
+    'storage.accounts': {
+      inventory(): Promise<AccountStorageEntry[]>;
+      /**
+       * Measure the listed items again and remove them all if every one is still offered at the same version;
+       * undefined (nothing removed) when the account is busy or any item changed.
+       */
+      clean(accountId: string, items: readonly { path: string; version: string }[]):
+        Promise<{ removed: AccountStorageItem[]; failed: number } | undefined>;
+    };
+    'storage.topicResources': {
+      /** Unprotected cleanup units in `tmp/`, `attachments/` and undeclared `other`. Never scans `artifacts/`. */
+      candidates(topicIds: readonly string[]): Promise<TopicCleanupEntry[]>;
+      /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */
+      clean(topicId: string, entries: readonly { resource: string; version: string }[]): Promise<TopicCleanupEntry[]>;
+    };
+    works: {
+      list(topic: Topic): Work[];
+      links(prefix: string): { topicId: string; url: string }[];
+      link(topic: Topic, input: { title: string; url: string }, by: string): void;
+      register(receiver: WorkReceiver): () => void;
+      registerViewer(viewer: ViewerRegistration): () => void;
+      parseResource: typeof parseResource;
+      resourceWithin: typeof resourceWithin;
+      open(topic: Topic, resource: string, locator?: Locator): ResourceView | undefined;
+    };
+  }
+  interface Events {
+    'resource.changed': ResourceChange;
+  }
+}
+
+// Memory contributors, engines, and clients.
+export type MemoryKind = 'topic' | 'message' | 'note' | 'page' | 'file';
+export type MemoryScope = 'all' | 'topic' | 'subtree';
+export type NoteState = 'active' | 'retired';
+
+export interface NoteSource {
+  topicId: string | null;
+  messageId?: string;
+  doc?: string;
+}
+
+export interface MemoryDoc {
+  id: string;
+  kind: MemoryKind;
+  topicId: string | null;
+  topicPath: string[];
+  tags: string[];
+  title: string;
+  who: string;
+  text: string;
+  state: NoteState;
+  version?: number;
+  fingerprint: string;
+  createdAt: number;
+  updatedAt: number;
+  meta?: {
+    parentId?: string | null;
+    dirRefs?: string[];
+    topicRefs?: string[];
+    archivedAt?: number | null;
+    thread?: string | null;
+    replyTo?: string | null;
+    read?: string[];
+    source?: NoteSource;
+    relPath?: string;
+    mtimeMs?: number;
+    size?: number;
+    sectionPlugin?: string;
+    rowIds?: string[];
+    rowAddresses?: Record<string, string>;
+    rowMessages?: string[];
+  };
+}
+
+export interface MemoryWhere {
+  url: string;
+  label: string;
+  topicId?: string;
+  messageId?: string;
+  file?: string;
+  heading?: string;
+  line?: number;
+  endLine?: number;
+}
+
+export interface MemorySearchOpts {
+  mode?: string;
+  scope?: MemoryScope;
+  topicId?: string;
+  kinds?: MemoryKind[];
+  since?: string;
+  until?: string;
+  includeRetired?: boolean;
+  limit?: number;
+}
+
+/** The shell resolves scope and dates once so all engines search the same set of documents. */
+export interface MemorySearchFilters {
+  mode?: string;
+  topicIds?: string[];
+  kinds?: MemoryKind[];
+  since?: number;
+  until?: number;
+  includeRetired?: boolean;
+  limit: number;
+}
+
+export type RankedDoc = MemoryDoc & {
+  score?: number;
+  match?: { text?: string; heading?: string; line?: number; endLine?: number };
+};
+
+export interface MemoryHit {
+  id: string;
+  kind: MemoryKind;
+  topicId: string | null;
+  path: string;
+  who: string;
+  title: string;
+  text: string;
+  createdAt: number;
+  where: MemoryWhere;
+  score?: number;
+}
+
+export interface MemorySearchResult<Hit = MemoryHit> {
+  by: string;
+  total: number;
+  hits: Hit[];
+}
+
+export interface MemoryEngineContext {
+  dir: string;
+  changed(): void;
+}
+
+/** Registrations owned by one activation. Operations run in order with engine switches. */
+export interface MemoryEngineScope {
+  group(name: string, about: string): void;
+  op(declaration: Op): void;
+  effect(dispose: Disposer): void;
+}
+
+export interface MemoryEngineCapabilities {
+  /** A native PDL view contributed by this engine. */
+  panel?: string;
+  /** Absolute directory containing the engine's bundled Skill folders. */
+  skillsDir?: string;
+  register?(scope: MemoryEngineScope): void;
+}
+
+export interface MemorySearchMode {
+  id: string;
+  label: string;
+  about?: string;
+}
+
+export interface MemoryEngineToggle {
+  on: boolean;
+  busy?: boolean;
+  label: string;
+  enable: Action | 'configure';
+  disable: Action;
+}
+
+export interface MemoryEngineConfigure {
+  label: string;
+  title?: string;
+  submitLabel?: string;
+  previewPath: string;
+  applyPath: string;
+}
+
+export interface MemoryEngineStatus {
+  state: string;
+  label: string;
+  tone?: 'ok' | 'warn' | 'danger';
+  rows?: { label: string; value: string }[];
+  toggle?: MemoryEngineToggle;
+  configure?: MemoryEngineConfigure;
+  whenDisabled?: Action[];
+  actions?: Action[];
+  log?: string[];
+  error?: string;
+}
+
+export interface MemoryEngine {
+  readonly id: string;
+  readonly title: string;
+  readonly about: string;
+  readonly manageUrl?: string;
+  open(ctx: MemoryEngineContext): Promise<void> | void;
+  close?(): Promise<void> | void;
+  needsRebuild(): boolean;
+  fingerprints(): Promise<Map<string, string>> | Map<string, string>;
+  rebuild(docs: AsyncIterable<MemoryDoc>): Promise<void>;
+  upsert(docs: MemoryDoc[]): Promise<void> | void;
+  remove(ids: string[]): Promise<void> | void;
+  removeTopic(topicId: string): Promise<void> | void;
+  /** The first available mode is the default. */
+  modes(): MemorySearchMode[];
+  search(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<RankedDoc>>;
+  status(): MemoryEngineStatus;
+  onTurnEnded?(payload: { turn: TurnRecord; message?: Message }): Promise<void> | void;
+}
+
+export interface NoteInput {
+  text: string;
+  title?: string;
+  tags?: string[];
+}
+
+export interface MemoryNote extends NoteInput {
+  id: string;
+  tags: string[];
+  topicId: string | null;
+  who: string;
+  at: number;
+  updatedAt: number;
+  version: number;
+  state: NoteState;
+  source?: NoteSource;
+  reason?: string;
+  replacedBy?: string;
+}
+
+export type NotePatch = Partial<NoteInput & Pick<MemoryNote, 'state' | 'reason' | 'replacedBy'>> & { baseVersion?: number };
+export interface NoteQuery {
+  scope?: MemoryScope;
+  topicId?: string;
+  state?: NoteState;
+  limit?: number;
+}
+
+export type MemoryRead = MemoryDoc & {
+  where: MemoryWhere;
+  context?: { before?: MemoryDoc; after?: MemoryDoc };
+  history?: MemoryNote[];
+  note?: MemoryNote;
+};
+
+export interface MemoryStatus {
+  engineId: string;
+  /** Only published while the active engine's capabilities are mounted. */
+  panel?: string;
+  unavailableEngineId?: string;
+  engines: Pick<MemoryEngine, 'id' | 'title' | 'about' | 'manageUrl'>[];
+  modes: MemorySearchMode[];
+  engine?: MemoryEngineStatus;
+  counts: Record<MemoryKind, number>;
+  sync: { state: 'syncing' | 'ready' | 'error'; error?: string; syncedAt?: number; rebuiltAt?: number };
+  notes: (MemoryNote & { where: MemoryWhere; path: string; archived: boolean })[];
+}
+
+export interface MemoryService {
+  /** Advertise a candidate for the lifetime of its provider. Mount its capabilities only while selected. */
+  registerEngine(owner: Ctx, engine: MemoryEngine, capabilities?: MemoryEngineCapabilities): void;
+  search(query: string, opts?: MemorySearchOpts): Promise<MemorySearchResult>;
+  get(id: string, opts?: { context?: boolean; history?: boolean }): Promise<MemoryRead | undefined>;
+  listNotes(opts?: NoteQuery): MemoryStatus['notes'];
+  saveNote(input: NoteInput & { topicId: string | null; who: string; source?: NoteSource }): Promise<MemoryNote>;
+  updateNote(id: string, patch: NotePatch): Promise<{ conflict: boolean; note: MemoryNote }>;
+  forgetNote(id: string): Promise<void>;
+  rebuild(engineId?: string): Promise<void>;
+  status(): Promise<MemoryStatus>;
+}
+
+export interface MemorySourceDoc {
+  id: string;
+  title: string;
+  text: string;
+  rowIds?: string[];
+  rowAddresses?: Record<string, string>;
+  rowMessages?: string[];
+}
+
+export interface MemorySource {
+  /** The provider's existing domain event that signals a change to its indexed documents. */
+  event?: { [K in keyof Events]: Events[K] extends { topicIds: string[] } | { topicId: string } ? K : never }[keyof Events];
+  /** Topics affected by a change on `sourceTopicId`, or all topics with content when omitted. */
+  topics?(sourceTopicId?: string): Iterable<string>;
+  /** Documents contributed by this provider for one topic. */
+  docs(topicId: string): MemorySourceDoc[] | Promise<MemorySourceDoc[]>;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Hooks {
+    'memory.engines': [Record<string, never>, MemoryEngine];
+    'memory.sources': [Record<string, never>, MemorySource];
+  }
+  interface Services {
+    memory: MemoryService;
+  }
+}
+
+// Model families and reported turn models.
+export type ModelFamilyResolver = (model: string) => readonly string[] | null | undefined;
+
+export interface MemberModelInfo {
+  model: string;
+  turnId: string;
+  at: number;
+}
+
+export interface ModelsService {
+  familiesOf(model: string | null | undefined): string[];
+  memberModel(memberId: string): MemberModelInfo | null;
+  turnModel(turnId: string): string | null;
+  /** Resolve the model to check for co-signing/review: reported turn model > configured member model > latest reported turn model. */
+  effectiveModel(memberId: string, turnId?: string): string | null;
+  registerFamilyResolver(resolver: ModelFamilyResolver): Disposer;
+}
+
+export interface ModelProfilesService {
+  rebuild(since?: number): Promise<{ count: number; sources: Record<string, boolean> }>;
+  checkExpiry(now?: number): Promise<{ demoted: { key: string; kind: 'model' | 'client'; count: number }[] }>;
+  checkWakeup(now?: number): Promise<{ woke: { model: string; memberId: string; reason: string; messageId: string }[]; deferred: string[] }>;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    models: ModelsService;
+    modelProfiles: ModelProfilesService;
+  }
+  interface Events {
+    'profiles.changed': { topicId: string; key?: string; kind?: 'model' | 'client' };
+  }
+}

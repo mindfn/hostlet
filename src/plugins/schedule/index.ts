@@ -1,0 +1,1193 @@
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { address, addressLink, ArgsError, check, errorText, HttpError, ltext, memberArgs, newId, object, OWNER_ID } from 'hostlet/sdk';
+import type { Caller, ExternalPluginContext, Home, Plugin, Schema, Services, When } from 'hostlet/sdk';
+import {
+  combineDaySpan, describeEventSpan, eventCoversDay, eventOverlapsRange, eventSortKey, eventSpanPosition,
+  formatYmd, parseYmd, readEventReminder, readEventSpan,
+  type CalendarEvent, type EventReminder, type EventReminderInput, type EventSpan,
+} from './events.ts';
+import { between, describe, lastDue, nextAfter, readWhen } from './when.ts';
+
+export type { CalendarEvent, EventReminder };
+
+interface Operation {
+  op: string;
+  args: Record<string, unknown>;
+  about?: string;
+  ref?: string;
+  topicId?: string;
+  by: string;
+}
+
+export interface Task extends Operation {
+  id: string;
+  when: When;
+  key?: string;
+  enabled: boolean;
+  next: number;
+  createdAt: number;
+}
+
+export interface Run extends Operation {
+  id: string;
+  taskId: string;
+  due: number;
+  at: number;
+  missed?: number;
+  manual?: true;
+  ok?: true;
+  open?: string;
+  error?: string;
+}
+
+const LATE = 60_000;
+/** A machine that slept does not count the time it slept. */
+const LOOK = 30_000;
+/** Give the plugins and clients time to come up before making up overdue runs. */
+const SETTLE = 2000;
+const MOST_DUE = 200;
+const DAY_MS = 24 * 60 * 60_000;
+const DAY = /^(\d{4})-(\d\d)-(\d\d)$/;
+const RESTARTED = '宿主重启，操作中断';
+
+function readRuns(file: string): Map<string, Run> {
+  const latest = new Map<string, Run>();
+  if (existsSync(file)) for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
+    const run = JSON.parse(line) as Run;
+    latest.set(run.id, run);
+  }
+  return latest;
+}
+
+function operation({ op, args, about, ref, topicId, by }: Operation): Operation {
+  return { op, args, about, ref, topicId, by };
+}
+
+export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
+  return {
+    name: 'schedule',
+    title: '定时任务',
+    about: '到点调用宿主操作。人在「日程」页定任务，成员也能给自己约叫醒。',
+    group: '给成员的工具',
+    needs: ['tools', 'members', 'topics', 'a2a', 'entry', 'push', 'notices'],
+    start(ctx) {
+      const members = ctx.get('members');
+      const { sender } = members.register(ctx, { name: '日程', handle: 'schedule', icon: 'clock', color: { primary: '#b58242' } });
+      const reminder = members.register(ctx, {
+        namespace: 'reminder', name: '定时提醒', handle: 'reminder', icon: 'bell', color: { primary: '#b06e54' }, needsHandling: true,
+      });
+      const topics = ctx.get('topics');
+      const a2a = ctx.get('a2a');
+      const entry = ctx.get('entry');
+      const notices = ctx.get('notices');
+      const push = ctx.get('push');
+
+      mkdirSync(home.path('plugins', 'schedule'), { recursive: true });
+      const tasksFile = home.path('plugins', 'schedule', 'tasks.json');
+      const runsFile = home.path('plugins', 'schedule', 'runs.jsonl');
+      const eventsFile = home.path('plugins', 'schedule', 'events.json');
+      let tasks: Task[] = existsSync(tasksFile) ? JSON.parse(readFileSync(tasksFile, 'utf8')) : [];
+      let events: CalendarEvent[] = existsSync(eventsFile) ? JSON.parse(readFileSync(eventsFile, 'utf8')) : [];
+      const runs = readRuns(runsFile);
+      if ([...tasks, ...runs.values()].some((row) => !row.op || !row.args)) throw new Error('日程任务和运行记录须包含 op 和 args');
+      const running = new Map<string, string>(); // run id -> task id
+      const reminding = new Set<string>(); // event ids currently sending a reminder
+      const activeKeys = new Set<string>();
+      const visible = (task: Task) => task.key === undefined || activeKeys.has(task.key);
+      const busy = (id: string) => [...running.values()].includes(id);
+      const publish = () => push.send('schedule.changed', {});
+      const record = (run: Run) => {
+        appendFileSync(runsFile, JSON.stringify(run) + '\n');
+        runs.set(run.id, run);
+      };
+      const rewriteRuns = () => {
+        const lines = [...runs.values()].map((run) => JSON.stringify(run));
+        writeFileSync(runsFile, lines.length ? lines.join('\n') + '\n' : '');
+      };
+      const purgeExpiredRuns = (now = Date.now()) => {
+        const days = Number(ext.config.get('runKeepDays') ?? 30);
+        if (!(days > 0)) return 0;
+        const cutoff = now - days * DAY_MS;
+        let removed = 0;
+        for (const [id, run] of runs) {
+          if (running.has(id) || run.at > cutoff) continue;
+          runs.delete(id);
+          removed++;
+        }
+        if (removed) {
+          rewriteRuns();
+          publish();
+        }
+        return removed;
+      };
+      const liveRef = (run: Run) => {
+        if (run.open) return run.ref;
+        const task = tasks.find((one) => one.id === run.taskId && visible(one));
+        return task?.key !== undefined && task.ref !== undefined ? task.ref : run.ref;
+      };
+      const runView = (run: Run) => {
+        const error = run.error ?? (run.ok || running.has(run.id) ? undefined : RESTARTED);
+        return { ...run, ref: liveRef(run), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
+      };
+      const taskView = (task: Task) => {
+        const last = [...runs.values()].findLast((run) => run.taskId === task.id && !running.has(run.id));
+        return { ...task, running: busy(task.id), rule: describe(task.when), ...(last ? { last: runView(last) } : {}) };
+      };
+      const eventView = (event: CalendarEvent) => ({
+        ...event,
+        spanText: describeEventSpan(event),
+        remindState: !event.remind ? 'none'
+          : event.remind.error !== undefined ? 'failed'
+          : event.remind.sentAt !== undefined ? 'sent'
+          : 'pending',
+      });
+
+      const topicFor = (id: string) => {
+        const topic = topics.get(id);
+        if (!topic || topic.deletedAt !== null) throw new Error('主题已经删掉了');
+        if (topic.archivedAt !== null) throw new Error('主题已归档');
+        return topic;
+      };
+      const declared = (name: string) => entry.ops().ops.find((op) => op.name === name);
+      const needOp = (name: string) => {
+        if (!declared(name)) throw new Error('没有 ' + name + ' 这个接口');
+      };
+      const invoke = (task: Task) => {
+        const topic = task.topicId === undefined ? undefined : topicFor(task.topicId);
+        const caller: Caller = topic ? { topicId: topic.id } : {};
+        if (task.by !== OWNER_ID && !task.by.startsWith('plugin:')) {
+          const author = members.get(task.by);
+          if (!author?.enabled) throw new Error('创建任务的成员已经移除或停用了');
+          if (author.kind === 'agent') {
+            if (!topic || !a2a.worksIn(topic.id, author.id)) throw new Error('创建任务的成员不在这个主题的成员里');
+            // Only `schedule.remind` targeting the task's own topic runs as the reminder sender; every other operation
+            // runs with the author's own member permissions so scheduling never grants extra authority (G1).
+            if (task.op === 'schedule.remind') {
+              if (task.args.id !== topic.id) throw new Error('成员创建的提醒任务只能发到任务所属主题');
+            } else {
+              caller.member = author;
+            }
+          }
+        }
+        return caller.member
+          ? entry.invoke(task.op, task.args, caller, { resolvedMembers: true })
+          : entry.invoke(task.op, task.args, caller);
+      };
+
+      let timer: NodeJS.Timeout | undefined;
+      const held = new Set(tasks.filter((task) => task.next <= Date.now()).map((task) => task.id));
+      const heldEvents = new Set(
+        events.filter((event) => event.remind && !event.remind.sentAt && !event.remind.error && event.remind.at <= Date.now())
+          .map((event) => event.id),
+      );
+      const pendingEventReminder = (event: CalendarEvent) =>
+        event.remind && !event.remind.sentAt && !event.remind.error && !heldEvents.has(event.id) && !reminding.has(event.id);
+      const arm = () => {
+        clearTimeout(timer);
+        const nextTask = Math.min(...tasks.filter((task) => visible(task) && task.enabled && !held.has(task.id) && !busy(task.id)).map((task) => task.next));
+        const nextEvent = Math.min(...events.filter((event) => pendingEventReminder(event)).map((event) => event.remind!.at));
+        const first = Math.min(nextTask, nextEvent);
+        if (first === Infinity) return;
+        timer = setTimeout(look, Math.max(0, Math.min(first - Date.now(), LOOK)));
+        timer.unref();
+      };
+      const changed = () => {
+        writeFileSync(tasksFile, JSON.stringify(tasks, null, 2) + '\n');
+        arm();
+        publish();
+      };
+      const eventsChanged = () => {
+        writeFileSync(eventsFile, JSON.stringify(events, null, 2) + '\n');
+        arm();
+        publish();
+      };
+
+      async function fireEventReminder(event: CalendarEvent, now: number) {
+        const remind = event.remind;
+        if (!remind) return;
+        reminding.add(event.id);
+        const span = describeEventSpan(event);
+        const detail = remind.content ? `：${remind.content}` : event.note ? `：${event.note}` : '';
+        const text = `日程提醒：${event.title}（${span}）${detail}`;
+        try {
+          if (event.topicId !== undefined) {
+            if (topics.isArchived(event.topicId)) {
+              remind.sentAt = now;
+            } else {
+              const result = await entry.invoke('schedule.remind', {
+                id: event.topicId,
+                content: text,
+                ...(remind.targets?.length ? { targets: remind.targets } : {}),
+              }, { topicId: event.topicId }) as { open?: unknown } | undefined;
+              remind.sentAt = now;
+              if (typeof result?.open === 'string') remind.open = result.open;
+            }
+          } else {
+            const open = event.ref || address.page('schedule');
+            notices.add({
+              from: reminder.sender,
+              key: 'schedule:event:' + event.id,
+              text,
+              i18n: ltext('host.notice.schedule.eventReminder', { title: event.title, span, detail }),
+              open,
+            });
+            remind.sentAt = now;
+            remind.open = open;
+          }
+          delete remind.error;
+        } catch (error) {
+          remind.error = errorText(error);
+          notices.add({
+            from: sender,
+            key: 'schedule:event:' + event.id,
+            text: `日程提醒发送失败（${remind.error}）：${event.title}`,
+            i18n: ltext('host.notice.schedule.failedEventReminder', { error: remind.error, title: event.title }),
+            open: event.ref || address.page('schedule'),
+          });
+        } finally {
+          reminding.delete(event.id);
+        }
+        if (events.includes(event)) eventsChanged();
+        else arm();
+      }
+
+      async function run(task: Task, now: number, manual = false, next?: Task) {
+        const { due, missed } = manual ? { due: now, missed: 0 } : lastDue(task.when, task.next, now);
+        const ran: Run = {
+          ...operation(task), id: newId('run'), taskId: task.id, due, at: now,
+          ...(missed ? { missed } : {}), ...(manual ? { manual: true } : {}),
+        };
+        record(ran);
+        running.set(ran.id, task.id);
+        publish();
+
+        const finished: Run = { ...ran };
+        try {
+          const result = await invoke(task) as { open?: unknown } | undefined;
+          if (typeof result?.open === 'string') finished.open = result.open;
+          finished.ok = true;
+        } catch (error) {
+          finished.error = errorText(error);
+        }
+        if (!running.delete(ran.id)) return finished;
+        record(finished);
+        if (!manual && finished.error !== undefined) {
+          const disable = next !== undefined && tasks.includes(next);
+          if (disable) next.enabled = false;
+          const summary = task.about || task.op;
+          notices.add({
+            from: sender, key: 'schedule:' + task.id,
+            text: '定时任务执行失败（' + finished.error + '）' + (disable ? '，已停用' : '') + '：' + summary,
+            i18n: ltext(disable ? 'host.notice.schedule.failedOpDisabled' : 'host.notice.schedule.failedOp', { error: finished.error, summary }),
+            open: address.page('schedule'),
+          });
+          if (disable) { changed(); return finished; }
+        }
+        arm();
+        publish();
+        return finished;
+      }
+
+      function look() {
+        const now = Date.now();
+        const due = tasks.filter((task) => visible(task) && task.enabled && !held.has(task.id) && !busy(task.id) && task.next <= now);
+        const dueEvents = events.filter((event) => pendingEventReminder(event) && event.remind!.at <= now);
+        if (!due.length && !dueEvents.length) { arm(); return; }
+        if (due.length) {
+          const pending = due.map((task) => {
+            const time = nextAfter(task.when, now);
+            const next = time === null ? undefined : { ...task, next: time };
+            const index = tasks.indexOf(task);
+            if (next) tasks[index] = next; else tasks.splice(index, 1);
+            return { task, next };
+          });
+          changed();
+          for (const { task, next } of pending) {
+            if (task.topicId === undefined || !topics.isArchived(task.topicId)) {
+              void run(task, now, false, next).catch((error) => ctx.runtime.onError('schedule.run', error));
+            }
+          }
+        }
+        for (const event of dueEvents) {
+          void fireEventReminder(event, now).catch((error) => ctx.runtime.onError('schedule.eventReminder', error));
+        }
+        if (!due.length) arm();
+      }
+
+      const settle = (held.size || heldEvents.size) ? setTimeout(() => { held.clear(); heldEvents.clear(); look(); }, SETTLE) : undefined;
+      settle?.unref();
+      ctx.effect(() => { clearTimeout(settle); clearTimeout(timer); running.clear(); reminding.clear(); });
+      ctx.hook('restart.busy', () => [...running.keys()].map((id) => {
+        const { topicId, about, op, args } = runs.get(id)!;
+        const label = about?.replace(/\s+/g, ' ').trim() || op;
+        if (topicId === undefined) return `${addressLink(address.page('schedule'), '日程')} · ${label}`;
+        const thread = typeof args?.thread === 'string' && args.thread ? args.thread : undefined;
+        const target = thread ? address.message(topicId, thread) : address.topic(topicId);
+        return `日程 · ${addressLink(target, topics.get(topicId)?.title ?? topicId)} · ${label}`;
+      }));
+
+      ctx.on('topic.purged', ({ topicIds }) => {
+        const gone = new Set<string | undefined>(topicIds), removed = new Set<string>();
+        tasks = tasks.filter((task) => {
+          if (!gone.has(task.topicId)) return true;
+          held.delete(task.id);
+          removed.add(task.id);
+          return false;
+        });
+        let rewrite = false;
+        for (const [id, run] of runs) {
+          if (!gone.has(run.topicId)) continue;
+          runs.delete(id);
+          running.delete(id);
+          removed.add(run.taskId);
+          rewrite = true;
+        }
+        if (rewrite) {
+          const rows = readFileSync(runsFile, 'utf8').split('\n');
+          writeFileSync(runsFile, rows.filter((row) => !row || !gone.has((JSON.parse(row) as Run).topicId)).join('\n'));
+        }
+        const removedEvents = new Set<string>();
+        events = events.filter((event) => {
+          if (!gone.has(event.topicId)) return true;
+          heldEvents.delete(event.id);
+          removedEvents.add(event.id);
+          return false;
+        });
+        for (const id of removed) notices.removeKey('schedule:' + id);
+        for (const id of removedEvents) notices.removeKey('schedule:event:' + id);
+        if (removed.size) changed();
+        if (removedEvents.size) eventsChanged();
+      });
+
+      const add = (input: Operation & { when: When; key?: string }, now: number): Task => {
+        const task: Task = { ...input, id: newId('task'), enabled: true, next: nextAfter(input.when, now - 1)!, createdAt: now };
+        tasks.push(task);
+        changed();
+        return task;
+      };
+      const found = (id: string) => {
+        const task = tasks.find((one) => one.id === id && visible(one));
+        if (!task) throw new HttpError(404, '没有这个定时任务');
+        return task;
+      };
+
+      ctx.effect(entry.group('schedule', '定时任务、日历和执行记录'));
+
+      ctx.effect(entry.op({
+        name: 'schedule.remind', about: '在指定主题和楼里发提醒，未指定收件人时按主题接话规则投递。',
+        http: ['POST', '/api/schedule/remind'],
+        input: object({
+          id: { type: 'string' }, content: { type: 'string', minLength: 1 },
+          targets: { type: 'array', items: { type: 'string' } }, thread: { type: 'string' },
+        }, ['id', 'content']),
+        run({ id, content, targets, thread }) {
+          topicFor(id);
+          if (targets) a2a.checkTargets(id, targets);
+          const { message } = reminder.send({ topicId: id, content, targets, thread });
+          return { open: address.message(id, message.id) };
+        },
+      }));
+
+      ctx.effect(ctx.get('tools').register('hostlet', {
+        name: 'wake_later',
+        plugin: 'schedule',
+        description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。',
+        input: { type: 'object', properties: { minutes: { type: 'number' }, note: { type: 'string', description: '到时候要做什么，会原样带回给你' } }, required: ['minutes'], additionalProperties: false },
+        run({ minutes, note = '' }, { topicId, member }) {
+          if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
+          const now = Date.now();
+          const thread = a2a.live(topicId).find((turn) => turn.memberId === member.id)?.thread;
+          const task = add({
+            when: { kind: 'once', at: now + Math.max(0, Number(minutes)) * 60_000 }, op: 'schedule.remind',
+            args: {
+              id: topicId, content: '到你约定的时间了。' + (note ? '当时的备注：' + note : ''),
+              targets: [member.id], ...(thread ? { thread } : {}),
+            },
+            about: String(note).trim().split('\n')[0]?.slice(0, 60) || '定时提醒', ref: address.topic(topicId), topicId, by: member.id,
+          }, now);
+          return '已约定在 ' + new Date(task.next).toLocaleString() + ' 叫你，编号 ' + task.id + '。';
+        },
+      }));
+
+      const wanted = ({ topic, scope, q }: { topic?: string; scope?: 'topic' | 'lineage' | 'all'; q?: string }, { member, topicId }: Caller) => {
+        const term = q?.trim().toLowerCase();
+        const ids = topic ? new Set(scope ? topics.scopeIds(topic, scope) : [topic]) : undefined;
+        return (one: Operation) =>
+          (!member || (one.topicId === topicId && one.by === member.id)) &&
+          (!ids || (one.topicId !== undefined && ids.has(one.topicId))) &&
+          (!term || [one.op, one.about, one.ref, JSON.stringify(one.args), one.topicId && topics.get(one.topicId)?.title]
+            .some((word) => word && word.toLowerCase().includes(term)));
+      };
+      const search = {
+        topic: { type: 'string', description: '只看指定主题的任务' },
+        scope: { type: 'string', enum: ['topic', 'lineage', 'all'] as const, description: 'topic：当前主题；lineage：当前主题及父主题；all：全部主题。' },
+        q: { type: 'string', description: '在操作名、参数、任务说明、链接和主题标题中查找' },
+      } satisfies Record<string, Schema>;
+      const rule = object({
+        kind: { type: 'string', enum: ['once', 'every', 'daily'] },
+        at: { type: ['number', 'string'], description: '一次性任务的时间，毫秒时间戳或日期时间字符串' },
+        minutes: { type: 'number', description: '每隔多少分钟执行一次' },
+        from: { type: 'number', description: '间隔从这个毫秒时间戳开始算，省略时从现在算' },
+        time: { type: 'string', description: '几点几分，格式为 HH:MM，使用宿主所在时区' },
+        days: { type: 'array', items: { type: 'integer' }, description: '每周哪几天，0 是周日，省略时每天执行' },
+      }, ['kind']);
+      const taskFields = {
+        when: rule,
+        op: { type: 'string', description: '宿主声明的操作名（发定时提醒用 schedule.remind）' },
+        args: { type: 'object', description: '调用操作的参数，缺省为空对象。调用 schedule.remind 时需带 id（主题编号）和 content（提醒内容），可选 targets（成员 @ 名或编号）和 thread' },
+        about: { type: 'string', description: '任务说明' },
+        ref: { type: 'string', description: '平台地址或网页链接' },
+        topicId: { type: ['string', 'null'], description: '归属主题，null 表示全局' },
+      } satisfies Record<string, Schema>;
+
+      const isAgentTask = (by: string) =>
+        by !== OWNER_ID && !by.startsWith('plugin:') && members.get(by)?.kind === 'agent';
+      const knownMemberId = (id: string): string => {
+        if (!members.get(id)) throw new ArgsError(`成员已经不在了：${id}`);
+        return id;
+      };
+      const resolveMemberId = (raw: string, allowId: boolean): string => {
+        if (allowId && !raw.startsWith('@')) {
+          if (members.get(raw)) return raw;
+          if (/^mem_[a-z0-9]+$/.test(raw) || raw.includes(':')) throw new ArgsError(`成员已经不在了：${raw}`);
+        }
+        const handle = raw.startsWith('@') ? raw.slice(1) : raw;
+        const all = [...members.list(), ...members.people()];
+        const hit = all.find((one) => one.handle === handle);
+        if (!hit) {
+          const handles = all.filter((one) => members.acceptsDelivery(one.id)).map((one) => `@${one.handle}`);
+          throw new ArgsError(`没有 ${raw} 这个${allowId ? '成员或 ' : ''}@ 名。可以用 ${handles.join('、')}`);
+        }
+        return hit.id;
+      };
+      const resolveRemindTargets = (targets: string[], resolvedOnly = false): string[] =>
+        targets.map((raw) => resolvedOnly ? knownMemberId(raw) : resolveMemberId(raw, true));
+      const normalizeRemindArgs = (raw: Record<string, unknown>, resolvedOnly = false): Record<string, unknown> => (
+        Array.isArray(raw.targets) && raw.targets.every((one) => typeof one === 'string')
+          ? { ...raw, targets: resolveRemindTargets(raw.targets, resolvedOnly) }
+          : raw
+      );
+      const normalizeOpArgs = (opName: string, raw: Record<string, unknown>, allowId = false): Record<string, unknown> => {
+        if (opName === 'schedule.remind') return normalizeRemindArgs(raw);
+        const targetOp = declared(opName);
+        if (!targetOp) return raw;
+        return memberArgs(targetOp.input, raw, (handle) => resolveMemberId(handle, allowId)) as Record<string, unknown>;
+      };
+      const verifyStoredOpArgs = (opName: string, raw: Record<string, unknown>): Record<string, unknown> => {
+        if (opName === 'schedule.remind') return normalizeRemindArgs(raw, true);
+        const targetOp = declared(opName);
+        if (!targetOp) return raw;
+        return memberArgs(targetOp.input, raw, knownMemberId) as Record<string, unknown>;
+      };
+      const validateRemindArgs = (rawArgs: Record<string, unknown>, topicId: string | undefined, alreadyResolved = false) => {
+        const remindOp = declared('schedule.remind');
+        if (!remindOp) throw new ArgsError('没有 schedule.remind 这个接口');
+        const problem = check(remindOp.input, rawArgs, 'args', true);
+        if (problem) throw new ArgsError(problem);
+        if (topicId !== undefined && rawArgs.id !== topicId) {
+          throw new ArgsError('schedule.remind 的 args.id 必须与任务归属主题 topicId 一致');
+        }
+        const targetTopic = String(rawArgs.id);
+        topicFor(targetTopic);
+        const normalized = normalizeRemindArgs(rawArgs, alreadyResolved);
+        if (Array.isArray(normalized.targets)) a2a.checkTargets(targetTopic, normalized.targets as string[]);
+      };
+      const canonical = (value: unknown): string => JSON.stringify(value, (_key, item: unknown) => (
+        item && typeof item === 'object' && !Array.isArray(item)
+          ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+          : item
+      ));
+      const digest = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex').slice(0, 16);
+      const taskMeaning = (task: Task) => ({
+        op: task.op, args: task.args, by: task.by, topicId: task.topicId ?? null,
+      });
+      const taskSnapshot = (task: Task) => ({
+        ...taskMeaning(task), when: task.when, enabled: task.enabled, about: task.about ?? null, ref: task.ref ?? null,
+      });
+      const validateMemberBinding = (
+        opName: string,
+        rawArgs: Record<string, unknown>,
+        topicId: string | undefined,
+        member: NonNullable<Caller['member']>,
+        alreadyResolved = false,
+      ) => {
+        const targetOp = declared(opName);
+        if (!targetOp) throw new ArgsError('没有 ' + opName + ' 这个接口');
+        if (!topicId) throw new ArgsError('成员创建的定时任务必须归属一个主题（不能为全局任务）');
+        topicFor(topicId);
+        if (!a2a.worksIn(topicId, member.id)) throw new ArgsError('你不在该主题的成员里，不能为该主题创建定时任务');
+        if (opName === 'schedule.remind') {
+          validateRemindArgs(rawArgs, topicId, alreadyResolved);
+          return;
+        }
+        if (!targetOp.agent) throw new ArgsError('成员不能创建调用 ' + opName + ' 的定时任务（该操作只能由人在控制台执行）');
+        const normalized = alreadyResolved ? rawArgs : normalizeOpArgs(opName, rawArgs);
+        const prepared = entry.prepare(opName, normalized, { member, topicId }, { resolvedMembers: true });
+        if (prepared.outside) throw new ArgsError('定时任务调用的目标超出该主题的直接操作范围');
+        if (prepared.needsApproval) {
+          throw new ArgsError(
+            `操作 ${opName} 当前需要审批，定时任务到点以你的身份调用时无法通过审批。请改用免审批操作或 schedule.remind，或先由机主在审批例外中放行该操作`,
+          );
+        }
+      };
+      const remindSummary = (raw: Record<string, unknown>) => {
+        const content = typeof raw.content === 'string' ? raw.content.replace(/\s+/g, ' ').trim() : '';
+        let targets = '';
+        if (Array.isArray(raw.targets) && raw.targets.length && raw.targets.every((one) => typeof one === 'string')) {
+          try {
+            targets = resolveRemindTargets(raw.targets).map((id) => members.get(id)?.name ?? id).join('、');
+          } catch {
+            targets = raw.targets.join('、');
+          }
+        }
+        const preview = content.length > 60 ? `${content.slice(0, 60)}…` : content;
+        return `到点发提醒${targets ? `（给 ${targets}）` : ''}${preview ? `：「${preview}」` : ''}`;
+      };
+      const topicLabel = (topicId?: string | null) => {
+        if (!topicId) return '';
+        const title = topics.get(topicId)?.title;
+        return title ? `（主题「${title}」）` : `（主题 ${topicId}）`;
+      };
+
+      ctx.effect(entry.op({
+        name: 'schedule.tasks', about: '列出定时任务。成员可查看自己在当前主题约的启用任务。',
+        input: object(search),
+        http: ['GET', '/api/schedule/tasks'], topic: 'topic', agent: true,
+        run(args, caller) {
+          const keep = wanted(args, caller);
+          return tasks.filter((task) => visible(task) && keep(task) && (!caller.member || task.enabled))
+            .sort((a, b) => a.next - b.next).map(taskView);
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.create', about: '新建定时任务，指定何时调用哪个宿主操作。',
+        input: object(taskFields, ['when', 'op']),
+        http: ['POST', '/api/schedule/tasks'], agent: 'approve', topic: 'topicId', reach: 'own',
+        validate({ when, topicId, op, args = {} }, { member }) {
+          if (!member) return;
+          readWhen(when, Date.now());
+          validateMemberBinding(op, args, topicId ?? undefined, member);
+        },
+        bind({ when, topicId, op, args = {}, about, ref }) {
+          const resolvedArgs = normalizeOpArgs(op, args);
+          return `create:${digest({ when, topicId: topicId ?? null, op, args: resolvedArgs, about: about ?? null, ref: ref ?? null })}`;
+        },
+        approval({ when, topicId, op, args = {}, about }) {
+          const ruleText = describe(readWhen(when, Date.now()));
+          return {
+            title: '新建定时任务',
+            target: `${ruleText} · ${about?.trim() || op}${topicLabel(topicId)}`,
+            impact: op === 'schedule.remind' ? remindSummary(args) : `到点以发起成员身份调用 ${op}`,
+          };
+        },
+        run({ when, topicId, op, args = {}, about, ref }, { member }) {
+          needOp(op);
+          if (topicId != null) topicFor(topicId);
+          const now = Date.now();
+          const by = member?.id ?? OWNER_ID;
+          const storedArgs = isAgentTask(by) ? normalizeOpArgs(op, args, !member) : args;
+          return taskView(add({ when: readWhen(when, now), op, args: storedArgs, about, ref, topicId: topicId ?? undefined, by }, now));
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.update', about: '修改一项定时任务的规则、开关或调用参数。',
+        input: object({ id: { type: 'string' }, ...taskFields, enabled: { type: 'boolean' } }, ['id']),
+        http: ['PATCH', '/api/schedule/tasks/:id'], agent: 'approve',
+        targets: ({ id, topicId }) => {
+          const previous = tasks.find((one) => one.id === id && visible(one));
+          const ids = new Set<string>();
+          if (previous?.topicId) ids.add(previous.topicId);
+          if (typeof topicId === 'string') ids.add(topicId);
+          return [...ids];
+        },
+        validate({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref }, { member }) {
+          if (!member) return;
+          const previous = found(id);
+          if (previous.key !== undefined && [destination, op, args, about, ref].some((value) => value !== undefined)) {
+            throw new ArgsError('插件登记的任务只能改执行时间和开关');
+          }
+          const bindingChanged = destination !== undefined || op !== undefined || args !== undefined;
+          if (previous.by !== member.id && bindingChanged) {
+            throw new ArgsError('成员不能修改他人或机主任务的执行操作、参数或归属主题，请改为调整时间/开关或新建自己的定时任务');
+          }
+          const nextTopicId = destination === undefined ? previous.topicId : destination ?? undefined;
+          const nextOp = op ?? previous.op;
+          const nextArgs = args ?? previous.args;
+          const now = Date.now();
+          const nextWhen = newRule === undefined ? previous.when : readWhen(newRule, now);
+          const nextEnabled = on ?? previous.enabled;
+          if ((newRule !== undefined || (nextEnabled && !previous.enabled)) && nextAfter(nextWhen, now) === null) {
+            throw new ArgsError('这个时间已经过了，换一个时间');
+          }
+          if (nextTopicId !== undefined) topicFor(nextTopicId);
+          if (previous.by === member.id && (bindingChanged || nextEnabled)) {
+            validateMemberBinding(nextOp, nextArgs, nextTopicId, member, args === undefined);
+          }
+        },
+        bind({ id, when, enabled, topicId, op, args, about, ref }) {
+          const previous = tasks.find((one) => one.id === id && visible(one));
+          if (!previous) return undefined;
+          const nextOp = op ?? previous.op;
+          const resolvedArgs = args !== undefined ? normalizeOpArgs(nextOp, args) : undefined;
+          return `update:${id}:${digest({
+            current: taskSnapshot(previous),
+            patch: {
+              when: when ?? null, enabled: enabled ?? null,
+              topicId: topicId === undefined ? '__keep__' : topicId,
+              op: op ?? null, args: resolvedArgs ?? null, about: about ?? null, ref: ref ?? null,
+            },
+          })}`;
+        },
+        approval({ id, when: newRule, enabled: on, op, args, about, topicId: destination }) {
+          const previous = tasks.find((one) => one.id === id && visible(one));
+          const label = about?.trim() || previous?.about || op || previous?.op || id;
+          const nextTopicId = destination === undefined ? previous?.topicId : destination ?? undefined;
+          const nextOp = op ?? previous?.op;
+          const changes: string[] = [];
+          if (newRule !== undefined) changes.push(`时间改为 ${describe(readWhen(newRule, Date.now()))}`);
+          if (on !== undefined) changes.push(on ? '启用任务' : '停用任务');
+          if (op !== undefined && op !== previous?.op) changes.push(`操作改为 ${op}`);
+          if (args !== undefined) changes.push(nextOp === 'schedule.remind' ? remindSummary(args) : '更新调用参数');
+          const actor = previous ? `（执行身份：${members.get(previous.by)?.name ?? previous.by}）` : '';
+          return {
+            title: '修改定时任务',
+            target: `${label}（${id}）${topicLabel(nextTopicId)}${actor}`,
+            impact: changes.length ? changes.join('；') : '更新定时任务配置',
+          };
+        },
+        run({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref }, { member }) {
+          const previous = found(id);
+          const topicId = destination === undefined ? previous.topicId : destination ?? undefined;
+          if (topicId !== undefined) topicFor(topicId);
+          if (op !== undefined) needOp(op);
+          if (previous.key !== undefined && [destination, op, args, about, ref].some((value) => value !== undefined)) {
+            throw new Error('插件登记的任务可以改执行时间和开关');
+          }
+          const now = Date.now();
+          const when = newRule === undefined ? previous.when : readWhen(newRule, now);
+          const enabled = on ?? previous.enabled;
+          const next = newRule !== undefined || (enabled && !previous.enabled) ? nextAfter(when, now) : previous.next;
+          if (next === null) throw new Error('这个时间已经过了，换一个时间');
+          const nextOp = op ?? previous.op;
+          const nextArgs = !isAgentTask(previous.by)
+            ? (args ?? previous.args)
+            : args !== undefined
+              ? normalizeOpArgs(nextOp, args, !member)
+              : (op !== undefined || enabled)
+                ? verifyStoredOpArgs(nextOp, previous.args)
+                : previous.args;
+          const task = { ...previous, topicId, op: nextOp, args: nextArgs, about: about ?? previous.about,
+            ref: ref ?? previous.ref, when, enabled, next };
+          tasks[tasks.indexOf(previous)] = task;
+          if (enabled) notices.removeKey('schedule:' + id);
+          changed();
+          return taskView(task);
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.run', about: '立即执行一次定时任务，保留原来的下次执行时间。',
+        input: object({ id: { type: 'string' } }, ['id']),
+        http: ['POST', '/api/schedule/tasks/:id/run'], agent: 'approve',
+        targets: ({ id }) => {
+          const task = tasks.find((one) => one.id === id && visible(one));
+          return task?.topicId ? [task.topicId] : [];
+        },
+        validate({ id }, { member }) {
+          if (!member) return;
+          const task = found(id);
+          if (busy(id)) throw new HttpError(409, '这项定时任务正在运行');
+          if (task.topicId !== undefined) topicFor(task.topicId);
+        },
+        bind({ id }) {
+          const task = tasks.find((one) => one.id === id && visible(one));
+          return task ? `run:${id}:${digest(taskMeaning(task))}` : undefined;
+        },
+        approval({ id }) {
+          const task = tasks.find((one) => one.id === id && visible(one));
+          const actor = task ? `（执行身份：${members.get(task.by)?.name ?? task.by}）` : '';
+          return {
+            title: '立即执行定时任务',
+            target: `${task?.about || task?.op || id}（${id}）${topicLabel(task?.topicId)}${actor}`,
+            impact: task
+              ? (task.op === 'schedule.remind' ? `${remindSummary(task.args)}；保留原下次执行时间` : `立即调用 ${task.op}，保留原下次执行时间`)
+              : '立即执行一次定时任务',
+          };
+        },
+        async run({ id }) {
+          const task = found(id);
+          if (busy(id)) throw new HttpError(409, '这项定时任务正在运行');
+          const ran = await run(task, Date.now(), true);
+          if (ran.error !== undefined) throw new HttpError(400, ran.error);
+          return runView(ran);
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.remove', about: '按编号取消定时任务。成员只能取消自己约的任务。',
+        input: object({ id: { type: 'string' } }, ['id']),
+        http: ['DELETE', '/api/schedule/tasks/:id'], agent: true,
+        run({ id }, { member }) {
+          const task = found(id);
+          if (member && task.by !== member.id) throw new HttpError(403, '这个定时任务不是你约的');
+          tasks = tasks.filter((other) => other !== task);
+          notices.removeKey('schedule:' + id);
+          changed();
+        },
+        text: () => '已取消。',
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.run_remove', about: '删除一条已结束的日程执行记录。',
+        input: object({ id: { type: 'string' } }, ['id']),
+        http: ['DELETE', '/api/schedule/runs/:id'], agent: 'approve',
+        targets: ({ id }) => {
+          const record = runs.get(id);
+          return record?.topicId ? [record.topicId] : [];
+        },
+        validate({ id }, { member }) {
+          if (!member) return;
+          if (!runs.has(id)) throw new HttpError(404, '没有这条执行记录');
+          if (running.has(id)) throw new HttpError(409, '这条记录还在执行中');
+        },
+        bind({ id }) {
+          const record = runs.get(id);
+          return record ? `run_remove:${id}:${record.taskId}:${record.at}` : undefined;
+        },
+        approval({ id }) {
+          const record = runs.get(id);
+          return {
+            title: '删除日程执行记录',
+            target: `${record?.about || record?.op || id}（${id}）${topicLabel(record?.topicId)}`,
+          };
+        },
+        run({ id }) {
+          if (!runs.has(id)) throw new HttpError(404, '没有这条执行记录');
+          if (running.has(id)) throw new HttpError(409, '这条记录还在执行中');
+          runs.delete(id);
+          rewriteRuns();
+          publish();
+        },
+        text: () => '已删除。',
+      }));
+
+      const dayOf = (text: string) => {
+        const parts = DAY.exec(text);
+        if (!parts) throw new HttpError(400, '日期要写成 YYYY-MM-DD');
+        return new Date(Number(parts[1]), Number(parts[2]) - 1, Number(parts[3]));
+      };
+      const after = (day: Date, days = 1) => new Date(day.getFullYear(), day.getMonth(), day.getDate() + days);
+      const name = (day: Date) => formatYmd(day);
+
+      const wantedEvent = ({ topic, scope, q, key }: { topic?: string; scope?: 'topic' | 'lineage' | 'all'; q?: string; key?: string }, { member, topicId }: Caller) => {
+        const term = q?.trim().toLowerCase();
+        const ids = topic ? new Set(scope ? topics.scopeIds(topic, scope) : [topic]) : undefined;
+        return (one: CalendarEvent) =>
+          (!member || one.topicId === topicId) &&
+          (!ids || (one.topicId !== undefined && ids.has(one.topicId))) &&
+          (!key || one.key === key) &&
+          (!term || [one.title, one.note, one.ref, one.source, one.key, one.topicId && topics.get(one.topicId)?.title]
+            .some((word) => word && word.toLowerCase().includes(term)));
+      };
+
+      const remindSchema = {
+        type: ['object', 'null'] as const,
+        description: '提醒设置；省略或传 null 表示不提醒（纯日程占位）',
+        properties: {
+          at: { type: ['number', 'string'] as const, description: '提醒时间，毫秒时间戳或日期时间字符串' },
+          beforeMinutes: { type: 'number' as const, description: '提前多少分钟提醒（0 为开始时；全天事项按开始日 09:00 算）' },
+          targets: { type: 'array' as const, items: { type: 'string' as const }, description: '主题提醒的收件人（@ 名或成员编号，仅归属主题的事项可用）' },
+          content: { type: 'string' as const, description: '自定义提醒文案（选填）' },
+        },
+        additionalProperties: false,
+      } satisfies Schema;
+      const eventFields = {
+        title: { type: 'string', minLength: 1, description: '日程事项标题' },
+        note: { type: 'string', description: '备注说明（选填）' },
+        allDay: { type: 'boolean', description: '是否为全天/按日期范围的事项（传入 startDate 时默认为 true）' },
+        startDate: { type: 'string', description: '全天事项开始日期，格式 YYYY-MM-DD' },
+        endDate: { type: 'string', description: '全天事项结束日期（含当日），格式 YYYY-MM-DD，省略时与 startDate 相同' },
+        start: { type: ['number', 'string'], description: '精确时间段开始时刻，毫秒时间戳或日期时间字符串' },
+        end: { type: ['number', 'string'], description: '精确时间段结束时刻，省略时与 start 相同' },
+        topicId: { type: ['string', 'null'], description: '归属主题，null 表示全局事项' },
+        ref: { type: 'string', description: '点击直达的平台地址（如 chat-<topicId>?tab=<viewId>）或网页链接' },
+        key: { type: 'string', minLength: 1, description: '可选幂等键（插件/应用按 key 同步同一事项，重复创建时自动覆盖更新）' },
+        source: { type: 'string', description: '可选来源标识（如插件名 travel）' },
+        remind: remindSchema,
+      } satisfies Record<string, Schema>;
+
+      const foundEvent = (id: string) => {
+        const event = events.find((one) => one.id === id);
+        if (!event) throw new HttpError(404, '没有这项日程事项');
+        return event;
+      };
+      const eventSpanOf = (event: CalendarEvent): EventSpan => event.allDay
+        ? { allDay: true, startDate: event.startDate!, endDate: event.endDate! }
+        : { allDay: false, start: event.start!, end: event.end! };
+      const eventSpanChanged = (previous: CalendarEvent | undefined, next: EventSpan): boolean =>
+        previous !== undefined && JSON.stringify(next) !== JSON.stringify(eventSpanOf(previous));
+      const stripGlobalTargets = (remind: EventReminder, topicId: string | undefined): EventReminder => {
+        if (topicId === undefined && remind.targets?.length) {
+          const { targets: _drop, ...rest } = remind;
+          return rest;
+        }
+        return remind;
+      };
+      const normalizeEventRemind = (
+        raw: EventReminderInput | null | undefined,
+        span: EventSpan,
+        topicId: string | undefined,
+        now: number,
+        existing?: EventReminder,
+        spanChanged = false,
+      ): EventReminder | undefined => {
+        if (raw === null) return undefined;
+        if (raw === undefined) {
+          if (!existing) return undefined;
+          if (spanChanged && existing.beforeMinutes !== undefined) {
+            const shifted = readEventReminder({
+              beforeMinutes: existing.beforeMinutes,
+              targets: topicId !== undefined ? existing.targets : undefined,
+              content: existing.content,
+            }, span, now, { allowPast: true })!;
+            if (shifted.at === existing.at) return stripGlobalTargets(existing, topicId);
+            if (shifted.at <= now) throw new ArgsError('提醒时间已经过了，请调整提醒时间或关闭提醒');
+            return shifted;
+          }
+          return stripGlobalTargets(existing, topicId);
+        }
+        const parsed = readEventReminder(raw, span, now, { allowPast: true });
+        if (!parsed) return undefined;
+        if (parsed.targets?.length) {
+          if (topicId === undefined) throw new ArgsError('全局日程提醒不支持指定主题收件人');
+          parsed.targets = resolveRemindTargets(parsed.targets);
+          a2a.checkTargets(topicId, parsed.targets);
+        }
+        if (existing?.sentAt !== undefined && parsed.at === existing.at) {
+          return { ...parsed, sentAt: existing.sentAt, ...(existing.open ? { open: existing.open } : {}) };
+        }
+        if (parsed.at <= now) throw new ArgsError('提醒时间已经过了，请调整提醒时间或关闭提醒');
+        return parsed;
+      };
+      const mergeEventSpan = (
+        previous: CalendarEvent,
+        patch: { allDay?: boolean; startDate?: string; endDate?: string; start?: number | string; end?: number | string },
+      ): { span: EventSpan; changed: boolean } => {
+        const touched = patch.allDay !== undefined || patch.startDate !== undefined || patch.endDate !== undefined
+          || patch.start !== undefined || patch.end !== undefined;
+        const prevSpan = eventSpanOf(previous);
+        if (!touched) return { span: prevSpan, changed: false };
+        const nextAllDay = patch.allDay ?? (patch.startDate !== undefined || patch.endDate !== undefined ? true
+          : patch.start !== undefined || patch.end !== undefined ? false : previous.allDay);
+        const span = nextAllDay === previous.allDay
+          ? (nextAllDay
+            ? readEventSpan({ allDay: true, startDate: patch.startDate ?? previous.startDate, endDate: patch.endDate ?? previous.endDate, start: patch.start, end: patch.end })
+            : readEventSpan({ allDay: false, start: patch.start ?? previous.start, end: patch.end ?? previous.end, startDate: patch.startDate, endDate: patch.endDate }))
+          : readEventSpan({ allDay: nextAllDay, startDate: patch.startDate, endDate: patch.endDate, start: patch.start, end: patch.end });
+        return { span, changed: eventSpanChanged(previous, span) };
+      };
+      const eventSpanFields = (span: EventSpan) => span.allDay
+        ? { allDay: true as const, startDate: span.startDate, endDate: span.endDate }
+        : { allDay: false as const, start: span.start, end: span.end };
+
+      ctx.effect(entry.op({
+        name: 'schedule.events', about: '列出通用日程事项，支持按日期范围、主题范围、关键词或幂等键筛选。',
+        input: object({
+          from: { type: 'string', description: '起始日期 YYYY-MM-DD（含）' },
+          to: { type: 'string', description: '结束日期 YYYY-MM-DD（含）' },
+          key: { type: 'string', description: '按幂等键精确查找' },
+          ...search,
+        }),
+        http: ['GET', '/api/schedule/events'], topic: 'topic', agent: true,
+        run({ from, to, key, topic, scope, q }, caller) {
+          const keep = wantedEvent({ topic, scope, q, key }, caller);
+          let range: { fromYmd: string; toYmd: string; start: number; end: number } | undefined;
+          if (from !== undefined || to !== undefined) {
+            const first = parseYmd(from ?? to!);
+            const last = parseYmd(to ?? from!);
+            if (last < first) throw new ArgsError('结束日期不能早于开始日期');
+            range = { fromYmd: formatYmd(first), toYmd: formatYmd(last), start: first.getTime(), end: after(last).getTime() };
+          }
+          return events
+            .filter((event) => keep(event) && (!range || eventOverlapsRange(event, range.fromYmd, range.toYmd, range.start, range.end)))
+            .sort((a, b) => eventSortKey(a) - eventSortKey(b))
+            .map(eventView);
+        },
+      }));
+
+      ctx.effect(entry.op({
+        name: 'schedule.event_create', about: '新建通用日程事项（单日/跨多日或时间段），可选提醒；传入 key 时按 key 幂等更新。成员可在当前主题直接写入。',
+        input: object(eventFields, ['title']),
+        http: ['POST', '/api/schedule/events'], agent: true, topic: 'topicId', reach: 'own',
+        targets: ({ key, topicId }) => {
+          const existing = key ? events.find((one) => one.key === key) : undefined;
+          const ids = new Set<string>();
+          if (existing?.topicId) ids.add(existing.topicId);
+          if (typeof topicId === 'string') ids.add(topicId);
+          return [...ids];
+        },
+        validate(args, { member, approved }) {
+          const title = args.title.trim();
+          if (!title) throw new ArgsError('请填写日程事项标题');
+          const span = readEventSpan(args);
+          const topicId = args.topicId ?? undefined;
+          if (topicId !== undefined) topicFor(topicId);
+          const existing = args.key ? events.find((one) => one.key === args.key) : undefined;
+          if (member) {
+            if (!topicId) throw new ArgsError('成员创建的日程事项必须归属一个主题（不能为全局事项）');
+            if (!a2a.worksIn(topicId, member.id)) throw new ArgsError('你不在该主题的成员里，不能为该主题创建日程事项');
+            if (existing && !approved && existing.by !== member.id) {
+              throw new HttpError(403, '该 key 对应的日程事项不是你创建的，不能直接覆盖');
+            }
+          }
+          normalizeEventRemind(
+            args.remind as EventReminderInput | null | undefined,
+            span,
+            topicId,
+            Date.now(),
+            existing?.remind,
+            eventSpanChanged(existing, span),
+          );
+        },
+        approval(args) {
+          const span = readEventSpan(args);
+          return {
+            title: '写入日程事项',
+            target: `${args.title.trim()}（${describeEventSpan({ ...eventSpanFields(span), id: '', title: '', by: '', createdAt: 0, updatedAt: 0 })}）${topicLabel(args.topicId)}`,
+            impact: args.remind ? '写入日程事项并开启到期提醒' : '写入日程占位事项（不提醒）',
+          };
+        },
+        run(args, { member }) {
+          const now = Date.now();
+          const title = args.title.trim();
+          const span = readEventSpan(args);
+          const topicId = args.topicId ?? undefined;
+          if (topicId !== undefined) topicFor(topicId);
+          const existing = args.key ? events.find((one) => one.key === args.key) : undefined;
+          const remind = normalizeEventRemind(
+            args.remind as EventReminderInput | null | undefined,
+            span,
+            topicId,
+            now,
+            existing?.remind,
+            eventSpanChanged(existing, span),
+          );
+          const note = args.note?.trim() || undefined;
+          const ref = args.ref?.trim() || undefined;
+          const source = args.source?.trim() || undefined;
+          if (existing) {
+            const updated: CalendarEvent = {
+              id: existing.id,
+              title,
+              ...(note ? { note } : {}),
+              ...eventSpanFields(span),
+              ...(topicId !== undefined ? { topicId } : {}),
+              ...(ref ? { ref } : {}),
+              ...(existing.key ? { key: existing.key } : {}),
+              ...(source ?? existing.source ? { source: source ?? existing.source } : {}),
+              by: existing.by,
+              ...(remind ? { remind } : {}),
+              createdAt: existing.createdAt,
+              updatedAt: now,
+            };
+            events[events.indexOf(existing)] = updated;
+            heldEvents.delete(updated.id);
+            if (!remind || remind.sentAt === undefined) notices.removeKey('schedule:event:' + updated.id);
+            eventsChanged();
+            return eventView(updated);
+          }
+          const by = member?.id ?? (source ? `plugin:${source}` : OWNER_ID);
+          const created: CalendarEvent = {
+            id: newId('evt'),
+            title,
+            ...(note ? { note } : {}),
+            ...eventSpanFields(span),
+            ...(topicId !== undefined ? { topicId } : {}),
+            ...(ref ? { ref } : {}),
+            ...(args.key ? { key: args.key } : {}),
+            ...(source ? { source } : {}),
+            by,
+            ...(remind ? { remind } : {}),
+            createdAt: now,
+            updatedAt: now,
+          };
+          events.push(created);
+          eventsChanged();
+          return eventView(created);
+        },
+      }));
+
+      ctx.effect(entry.op({
+        name: 'schedule.event_update', about: '修改一项通用日程事项的标题、时间范围、提醒或关联地址。',
+        input: object({ id: { type: 'string' }, ...eventFields }, ['id']),
+        http: ['PATCH', '/api/schedule/events/:id'], agent: true, reach: 'own',
+        targets: ({ id, topicId }) => {
+          const previous = events.find((one) => one.id === id);
+          const ids = new Set<string>();
+          if (previous?.topicId) ids.add(previous.topicId);
+          if (typeof topicId === 'string') ids.add(topicId);
+          return [...ids];
+        },
+        validate(args, { member, approved }) {
+          const previous = foundEvent(args.id);
+          if (args.title !== undefined && !args.title.trim()) throw new ArgsError('日程事项标题不能为空');
+          if (member) {
+            if (!approved && previous.by !== member.id) {
+              throw new HttpError(403, '这个日程事项不是你创建的，不能修改');
+            }
+            if (args.topicId === null) throw new ArgsError('成员不能将日程事项改为全局事项');
+          }
+          const nextTopicId = args.topicId === undefined ? previous.topicId : args.topicId ?? undefined;
+          if (nextTopicId !== undefined) {
+            topicFor(nextTopicId);
+            if (member && !a2a.worksIn(nextTopicId, member.id)) throw new ArgsError('你不在该主题的成员里，不能把日程事项放到该主题');
+          }
+          if (args.key !== undefined && args.key !== previous.key && events.some((one) => one.key === args.key)) {
+            throw new HttpError(409, `幂等键 ${args.key} 已被其他日程事项使用`);
+          }
+          const { span, changed: spanChanged } = mergeEventSpan(previous, args);
+          normalizeEventRemind(args.remind as EventReminderInput | null | undefined, span, nextTopicId, Date.now(), previous.remind, spanChanged);
+        },
+        approval(args) {
+          const previous = events.find((one) => one.id === args.id);
+          const label = args.title?.trim() || previous?.title || args.id;
+          const nextTopicId = args.topicId === undefined ? previous?.topicId : args.topicId ?? undefined;
+          return {
+            title: '修改日程事项',
+            target: `${label}（${args.id}）${topicLabel(nextTopicId)}`,
+            impact: '更新跨主题日程事项',
+          };
+        },
+        run(args) {
+          const now = Date.now();
+          const previous = foundEvent(args.id);
+          const title = args.title !== undefined ? args.title.trim() : previous.title;
+          const nextTopicId = args.topicId === undefined ? previous.topicId : args.topicId ?? undefined;
+          if (nextTopicId !== undefined) topicFor(nextTopicId);
+          const { span, changed: spanChanged } = mergeEventSpan(previous, args);
+          const remind = normalizeEventRemind(args.remind as EventReminderInput | null | undefined, span, nextTopicId, now, previous.remind, spanChanged);
+          const note = args.note === undefined ? previous.note : (args.note.trim() || undefined);
+          const ref = args.ref === undefined ? previous.ref : (args.ref.trim() || undefined);
+          const source = args.source === undefined ? previous.source : (args.source.trim() || undefined);
+          const key = args.key === undefined ? previous.key : args.key;
+          const updated: CalendarEvent = {
+            id: previous.id,
+            title,
+            ...(note ? { note } : {}),
+            ...eventSpanFields(span),
+            ...(nextTopicId !== undefined ? { topicId: nextTopicId } : {}),
+            ...(ref ? { ref } : {}),
+            ...(key ? { key } : {}),
+            ...(source ? { source } : {}),
+            by: previous.by,
+            ...(remind ? { remind } : {}),
+            createdAt: previous.createdAt,
+            updatedAt: now,
+          };
+          events[events.indexOf(previous)] = updated;
+          heldEvents.delete(updated.id);
+          if (!remind || remind.sentAt === undefined) notices.removeKey('schedule:event:' + updated.id);
+          eventsChanged();
+          return eventView(updated);
+        },
+      }));
+
+      ctx.effect(entry.op({
+        name: 'schedule.event_remove', about: '按编号或幂等键删除日程事项。成员只能删除自己在当前主题创建的事项。',
+        input: object({ id: { type: 'string', description: '日程事项编号' }, key: { type: 'string', description: '按幂等键删除（用于插件/成员同步撤销）' } }),
+        http: ['DELETE', '/api/schedule/events/:id'], agent: true,
+        run({ id, key }, { member, topicId }) {
+          if (!id && !key) throw new ArgsError('请提供日程事项 id 或 key');
+          const event = id ? events.find((one) => one.id === id) : events.find((one) => one.key === key);
+          if (!event) throw new HttpError(404, '没有这项日程事项');
+          if (member) {
+            if (event.topicId !== topicId) throw new HttpError(403, '只能删除当前主题的日程事项');
+            if (event.by !== member.id) throw new HttpError(403, '这个日程事项不是你创建的');
+          }
+          events = events.filter((one) => one !== event);
+          heldEvents.delete(event.id);
+          notices.removeKey('schedule:event:' + event.id);
+          eventsChanged();
+        },
+        text: () => '已删除。',
+      }));
+
+      const due = (start: number, end: number, keep: (task: Task) => boolean) =>
+        tasks.filter((task) => visible(task) && task.enabled && keep(task)).flatMap((task) =>
+          between(task.when, Math.max(start, task.next), end).map((at) => ({ ...operation(task), at, taskId: task.id, rule: describe(task.when) })))
+          .sort((a, b) => a.at - b.at);
+      const ranIn = (start: number, end: number, keep: (run: Run) => boolean) =>
+        [...runs.values()].filter((run) => !running.has(run.id) && run.at >= start && run.at < end && keep(run));
+      const eventsIn = (ymd: string, start: number, end: number, keep: (event: CalendarEvent) => boolean) =>
+        events.filter((event) => keep(event) && eventCoversDay(event, ymd, start, end))
+          .sort((a, b) => Number(b.allDay) - Number(a.allDay) || eventSortKey(a) - eventSortKey(b));
+      ctx.effect(entry.op({
+        name: 'schedule.day', about: '查看某一天的日程事项、已执行和等待执行的任务。date 用 YYYY-MM-DD。',
+        input: object({ date: { type: 'string' }, ...search }, ['date']),
+        http: ['GET', '/api/schedule/day'], agent: true,
+        run({ date, topic, scope, q }, caller) {
+          const day = dayOf(date);
+          const ymd = name(day);
+          const [start, end] = [day.getTime(), after(day).getTime()];
+          const keep = wanted({ topic, scope, q }, caller);
+          const keepEvent = wantedEvent({ topic, scope, q }, caller);
+          const todo = due(start, end, keep);
+          return {
+            date: ymd,
+            events: eventsIn(ymd, start, end, keepEvent).map(eventView),
+            ran: ranIn(start, end, keep).map(runView),
+            due: todo.slice(0, MOST_DUE),
+            more: Math.max(0, todo.length - MOST_DUE),
+          };
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.days', about: '查看一段日期内每天还会执行的已启用任务数（同一任务一天只算一次）与覆盖的日程事项数。从 from 到 to，两端都包含，日期用 YYYY-MM-DD。',
+        input: object({ from: { type: 'string' }, to: { type: 'string' }, ...search }, ['from', 'to']),
+        http: ['GET', '/api/schedule/days'], agent: true,
+        run({ from, to, topic, scope, q }, caller) {
+          const first = dayOf(from);
+          const last = dayOf(to);
+          if (last < first || after(first, 62) < last) throw new HttpError(400, '一次最多看 62 天');
+          const keep = wanted({ topic, scope, q }, caller);
+          const keepEvent = wantedEvent({ topic, scope, q }, caller);
+          const out = [];
+          for (let day = first; day <= last; day = after(day)) {
+            const ymd = name(day);
+            const [start, end] = [day.getTime(), after(day).getTime()];
+            const dayEvents = eventsIn(ymd, start, end, keepEvent);
+            const span = combineDaySpan(dayEvents.map((event) => eventSpanPosition(event, ymd)));
+            out.push({
+              date: ymd,
+              tasks: new Set(due(start, end, keep).map((d) => d.taskId)).size,
+              ...(dayEvents.length ? { events: dayEvents.length, ...(span ? { span } : {}) } : {}),
+            });
+          }
+          return out;
+        },
+      }));
+
+      const schedule: Services['schedule'] = {
+        register({ key, when, op, args, about, ref }, by) {
+          const binding = { op, args, about, ref };
+          const previous = tasks.find((task) => task.key === key);
+          activeKeys.add(key);
+          if (previous) {
+            Object.assign(previous, binding);
+            changed();
+          } else {
+            const now = Date.now();
+            add({ ...binding, key, when: readWhen(when, now), by }, now);
+          }
+          return () => { activeKeys.delete(key); arm(); publish(); };
+        },
+      };
+      ctx.provide('schedule', schedule);
+      purgeExpiredRuns();
+      ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:schedule' && key === 'runKeepDays') purgeExpiredRuns(); });
+      const sweep = setInterval(() => purgeExpiredRuns(), 15 * 60_000).unref();
+      ctx.effect(() => clearInterval(sweep));
+      arm();
+    },
+  };
+}
+
+export default schedulePlugin;

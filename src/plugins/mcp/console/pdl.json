@@ -1,0 +1,412 @@
+{
+ "views": {
+  "hl.mcp.sources": {
+   "vm": "plugin:mcp/hlMcpSources",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "component",
+     "use": "sourceChoices",
+     "props": "$.panel",
+     "when": "$.panel"
+    }
+   ]
+  },
+  "page.mcp": {
+   "vm": "plugin:mcp/page",
+   "page": true,
+   "route": "mcp",
+   "space": "settings",
+   "item": true,
+   "blocks": [
+    {
+     "type": "view",
+     "id": "ext.kinds",
+     "data": {}
+    },
+    {
+     "type": "split",
+     "picked": "$.picked",
+     "left": [
+      {
+       "type": "head",
+       "title": "$.title",
+       "help": "$.help",
+       "actions": [
+        {
+         "type": "button",
+         "primary": true,
+         "icon": "plus",
+         "label": "t:hl.pdl.s159",
+         "act": "plugin:mcp/hlMcpEdit",
+         "when": "$.canAdd"
+        }
+       ]
+      },
+      {
+       "type": "search",
+       "id": "hl-ext-q",
+       "placeholder": "t:hl.pdl.s112",
+       "value": "$.q",
+       "input": "plugin:mcp/hlMcpQ"
+      },
+      {
+       "type": "list",
+       "id": "hl-ext",
+       "scroll": true,
+       "groups": "$.groups",
+       "group": {
+        "title": "@title",
+        "act": ""
+       },
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cur": "@cur",
+        "aside": [
+         [
+          {
+           "dot": "@tone",
+           "when": "@tone"
+          },
+          {
+           "text": "@state",
+           "variant": "meta",
+           "when": "@state"
+          }
+         ]
+        ],
+        "act": "plugin:mcp/hlMcpPagePick",
+        "args": {
+         "k": "@key"
+        },
+        "cols": [
+         {
+          "control": {
+           "type": "switch",
+           "value": "@on",
+           "act": "plugin:mcp/hlMcpRowToggle",
+           "args": {
+            "k": "@key"
+           },
+           "label": "@title"
+          },
+          "w": "ctl",
+          "when": "@canToggle"
+         }
+        ]
+       }
+      },
+      {
+       "type": "empty",
+       "text": "t:hl.pdl.s218",
+       "when": "$.none"
+      }
+     ],
+     "right": [
+      {
+       "type": "empty",
+       "text": "t:hl.pdl.s020",
+       "when": "!$.sel"
+      },
+      {
+       "type": "head",
+       "when": "$.sel",
+       "title": "$.sel.title",
+       "actions": [
+        {
+         "type": "button",
+         "label": "t:hl.pdl.s186",
+         "act": "plugin:mcp/hlMcpEdit",
+         "args": {
+          "name": "$.sel.name"
+         },
+         "when": "$.sel.editable"
+        },
+        {
+         "type": "button",
+         "danger": true,
+         "label": "t:hl.pdl.s037",
+         "act": "plugin:mcp/hlMcpRemove",
+         "args": {
+          "name": "$.sel.name"
+         },
+         "when": "$.sel.editable"
+        },
+        {
+         "type": "switch",
+         "value": "$.sel.on",
+         "act": "plugin:mcp/hlMcpRowToggle",
+         "args": {
+          "k": "$.sel.key"
+         },
+         "label": "$.sel.switchLabel",
+         "when": "$.sel.canToggle"
+        }
+       ]
+      },
+      {
+       "type": "each",
+       "from": "$.sel.parts",
+       "when": "$.sel",
+       "blocks": [
+        {
+         "type": "section",
+         "title": "@title",
+         "actions": [
+          {
+           "type": "button",
+           "iconOnly": true,
+           "icon": "refresh",
+           "label": "@actLabel",
+           "tip": "@actLabel",
+           "busy": "@actBusy",
+           "act": "plugin:mcp/hlMcpProbe",
+           "args": {
+            "name": "@actName"
+           },
+           "when": "@actLabel"
+          }
+         ],
+         "blocks": [
+          {
+           "type": "list",
+           "id": "@listId",
+           "from": "@rows",
+           "when": "@hasRows",
+           "row": {
+            "layout": "two",
+            "key": "@key",
+            "title": "@title",
+            "sub": "@sub",
+            "act": "plugin:mcp/hlMcpRow",
+            "args": {
+             "a": "@go",
+             "k": "@mcp",
+             "t": "@tool"
+            },
+            "cols": [
+             {
+              "v": "@state",
+              "when": "@state"
+             }
+            ]
+           }
+          },
+          {
+           "type": "empty",
+           "text": "@empty",
+           "when": "@empty"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "dlg.hlMcpTool": {
+   "blocks": [
+    {
+     "type": "text",
+     "variant": "para",
+     "text": "$.description",
+     "when": "$.description"
+    },
+    {
+     "type": "text",
+     "variant": "meta",
+     "text": "$.meta",
+     "when": "$.meta"
+    },
+    {
+     "type": "section",
+     "title": "t:hl.pdl.s046",
+     "blocks": [
+      {
+       "type": "list",
+       "from": "$.params",
+       "when": "$.hasParams",
+       "row": {
+        "layout": "two",
+        "key": "@name",
+        "title": "@title",
+        "sub": "@sub",
+        "cols": [
+         {
+          "v": "@state",
+          "when": "@state"
+         }
+        ]
+       }
+      },
+      {
+       "type": "empty",
+       "text": "t:hl.pdl.s216",
+       "when": "$.noParams"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "title": "JSON Schema",
+     "blocks": [
+      {
+       "type": "pre",
+       "text": "$.schemaText"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "sources",
+   "anchor": "topic.config.sections",
+   "at": "inside",
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "hl.mcp.sources"
+     }
+    ]
+   }
+  },
+  {
+   "id": "ext-kind",
+   "anchor": "ext.kinds",
+   "at": "inside",
+   "part": "kids",
+   "after": "plugins",
+   "priority": 10,
+   "node": {
+    "title": "t:mcp.extKind",
+    "open": {
+     "page": "mcp",
+     "replace": true
+    }
+   }
+  }
+ ],
+ "ns": "mcp",
+ "i18n": {
+  "zh": {
+   "title": "外部 MCP 来源",
+   "mcpTitle": "MCP",
+   "mcpHelp": "成员能用的工具都通过 MCP 给：平台核心与插件提供的工具组，加上你在这里添加的外部服务。点具体工具可查看完整说明和参数 Schema。这里的开关是“新主题默认启用不启用”；每个主题在自己的「配置」里单独开关。",
+   "paramReq": "必填",
+   "paramOpt": "可选",
+   "paramCount": "{0} 个参数",
+   "paramNone": "无参数",
+   "defaultNewTopic": "新主题默认启用",
+   "mcpGroupUser": "你添加的",
+   "mcpGroupHost": "平台提供的",
+   "secConn": "连接",
+   "fldName": "名称",
+   "fldTransport": "传输方式",
+   "fldUrl": "地址",
+   "fldCmd": "启动命令",
+   "fldHeaders": "请求头",
+   "fldEnv": "环境变量",
+   "fldAbout": "说明",
+   "secTools": "工具",
+   "probing": "正在探测…",
+   "probe": "探测",
+   "probeEmptyBusy": "正在探测工具…",
+   "probeEmptyNone": "未列出工具。",
+   "probeEmptyIdle": "尚未探测，点右上角刷新获取工具列表。",
+   "secWho": "谁能用",
+   "whoDefault": "新主题和没有单独设的主题",
+   "whoTopicSub": "主题单独设置",
+   "fldSource": "来源",
+   "srcSinglePlugin": "插件「{0}」（{1}）",
+   "srcPluginItem": "{0}（{1}）",
+   "srcBuiltIn": "平台内置",
+   "transportBuiltIn": "HTTP（宿主内置）",
+   "fldAuth": "鉴权",
+   "authBuiltIn": "Authorization: Bearer <实例令牌>",
+   "extKind": "MCP",
+   "editTitle": "编辑 {0}",
+   "addTitle": "添加 MCP 服务",
+   "nameHelp": "成员看到的服务名：字母、数字、- 和 _。",
+   "targetLabel": "地址或启动命令",
+   "targetPh": "https://example.com/mcp 或 npx -y some-mcp-server",
+   "targetHelp": "填写 HTTP(S) 地址或本机启动命令。含空格的程序路径或参数各自用引号括起。",
+   "aboutPh": "它是干什么的（给人和成员看）",
+   "envLabel": "环境变量或请求头",
+   "envKeepPh": "已经存了：{0}。留空就不改；要改就全部重写一遍。",
+   "envNewPh": "API_KEY=…（一行一个）",
+   "envHelp": "一行一个，写成 名字=值。命令用它们当环境变量，地址用它们当请求头。值存在数据目录的 secrets/ 里，界面上不再显示。",
+   "probeOk": "连上了，{0} 个工具",
+   "metaHost": "平台内置 MCP：{0}",
+   "metaSource": "来源：{0}",
+   "metaSourcePlugin": "插件「{0}」（{1}）",
+   "metaExt": "外部 MCP：{0}",
+   "noSchema": "（这个服务没有返回 inputSchema）",
+   "delTitle": "删除 {0}？",
+   "delText": "存着的环境变量或请求头也一起删掉。"
+  },
+  "en": {
+   "title": "External MCP sources",
+   "mcpTitle": "MCP",
+   "mcpHelp": "Member tools are exposed via MCP: built-in platform/plugin servers plus external servers added here. Click a tool to inspect its description and input schema. Toggles set the default for new topics.",
+   "paramReq": "Required",
+   "paramOpt": "Optional",
+   "paramCount": "{0} params",
+   "paramNone": "No params",
+   "defaultNewTopic": "Enabled by default for new topics",
+   "mcpGroupUser": "Added by you",
+   "mcpGroupHost": "Built-in platform",
+   "secConn": "Connection",
+   "fldName": "Name",
+   "fldTransport": "Transport",
+   "fldUrl": "URL",
+   "fldCmd": "Command",
+   "fldHeaders": "Headers",
+   "fldEnv": "Environment",
+   "fldAbout": "Description",
+   "secTools": "Tools",
+   "probing": "Probing…",
+   "probe": "Probe",
+   "probeEmptyBusy": "Probing tools…",
+   "probeEmptyNone": "No tools listed.",
+   "probeEmptyIdle": "Not probed yet. Click refresh to load tools.",
+   "secWho": "Access",
+   "whoDefault": "New topics and topics without overrides",
+   "whoTopicSub": "Topic override",
+   "fldSource": "Source",
+   "srcSinglePlugin": "Plugin \"{0}\" ({1})",
+   "srcPluginItem": "{0} ({1})",
+   "srcBuiltIn": "Built-in",
+   "transportBuiltIn": "HTTP (host built-in)",
+   "fldAuth": "Auth",
+   "authBuiltIn": "Authorization: Bearer <instance token>",
+   "extKind": "MCP",
+   "editTitle": "Edit {0}",
+   "addTitle": "Add MCP server",
+   "nameHelp": "Server name seen by members: letters, digits, - and _.",
+   "targetLabel": "URL or launch command",
+   "targetPh": "https://example.com/mcp or npx -y some-mcp-server",
+   "targetHelp": "Enter an HTTP(S) URL or a local command. Quote each program path or argument that contains spaces.",
+   "aboutPh": "What it does (shown to you and members)",
+   "envLabel": "Environment variables or headers",
+   "envKeepPh": "Saved: {0}. Leave blank to keep; enter all entries to replace.",
+   "envNewPh": "API_KEY=… (one per line)",
+   "envHelp": "One KEY=VALUE per line. Used as env vars for commands or headers for URLs. Stored in secrets/ and never shown again.",
+   "probeOk": "Connected, {0} tools",
+   "metaHost": "Built-in MCP: {0}",
+   "metaSource": "Source: {0}",
+   "metaSourcePlugin": "Plugin \"{0}\" ({1})",
+   "metaExt": "External MCP: {0}",
+   "noSchema": "(this server did not return an inputSchema)",
+   "delTitle": "Delete {0}?",
+   "delText": "Stored environment variables or headers will also be deleted."
+  }
+ }
+}

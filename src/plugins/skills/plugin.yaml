@@ -1,0 +1,24 @@
+pluginId: skills
+foundation: true
+console: console/
+name: Skill
+description:
+  default: 每个带 SKILL.md 的文件夹是一个 skill：数据目录 skills/ 下的和插件自带的每个主题都有，某个主题目录 skills/ 下的只有它和它下面的主题有。成员的客户端自己会找的，链接进主题目录；不会找的，会话开头给一份清单，需要时用工具读全文。
+  translations:
+    zh: 每个带 SKILL.md 的文件夹是一个 skill：数据目录 skills/ 下的和插件自带的每个主题都有，某个主题目录 skills/ 下的只有它和它下面的主题有。成员的客户端自己会找的，链接进主题目录；不会找的，会话开头给一份清单，需要时用工具读全文。
+    en: "Every directory with SKILL.md is a skill: global and plugin skills are available everywhere, while topic skills apply to that topic and its descendants. Clients that discover skills receive links; others receive a list and read them with tools."
+configuration:
+  - key: disabled
+    kind: list
+    label:
+      default: 新主题默认停用的 Skill
+      translations:
+        zh: 新主题默认停用的 Skill
+        en: Skills disabled by default in new topics
+    description:
+      default: 新主题默认不启用的 skill 的名字。每个主题可以在自己的「配置」里单独开关。
+      translations:
+        zh: 新主题默认不启用的 skill 的名字。每个主题可以在自己的「配置」里单独开关。
+        en: Names of skills disabled by default in new topics. Each topic can override them in its own configuration.
+    default: []
+    managedBy: skills.defaults_set

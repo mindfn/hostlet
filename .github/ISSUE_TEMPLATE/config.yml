@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation & Quick Start (hostlet.dev)
+    url: https://hostlet.dev
+    about: Guides, architecture overview, and 5-minute plugin authoring
+  - name: Official External Plugins
+    url: https://github.com/mindfn/hostlet-plugins
+    about: Browse official plugins, starter template, and AI plugin-authoring skill
+  - name: Report a Security Vulnerability
+    url: https://github.com/mindfn/hostlet/security/advisories/new
+    about: Please report security issues privately rather than in a public issue

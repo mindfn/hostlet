@@ -1,0 +1,62 @@
+{
+  "name": "hostlet",
+  "version": "0.1.0-alpha.1",
+  "description": "No more stray chats. Just Topics. A local multi-agent CLI host around topics, artifacts, and pluggable workbenches.",
+  "license": "MIT",
+  "author": "mindfn",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mindfn/hostlet.git"
+  },
+  "homepage": "https://hostlet.dev",
+  "bugs": { "url": "https://github.com/mindfn/hostlet/issues" },
+  "keywords": ["ai-agents", "agent-cli", "multi-agent", "local-first", "claude-code", "codex", "gemini", "mcp", "topics"],
+  "type": "module",
+  "bin": {
+    "hostlet": "bin/hostlet.js"
+  },
+  "exports": {
+    ".": { "types": "./dist/main.d.ts", "import": "./dist/main.js" },
+    "./sdk": { "source": "./src/sdk/index.ts", "types": "./dist/sdk/index.d.ts", "default": "./dist/sdk/index.js" },
+    "./adapter-kit": { "source": "./src/sdk/adapter-kit.ts", "types": "./dist/sdk/adapter-kit.d.ts", "default": "./dist/sdk/adapter-kit.js" }
+  },
+  "imports": {
+    "#platform": { "source": "./packages/platform/src/index.ts", "default": "@hostlet/platform" }
+  },
+  "files": ["bin/hostlet.js", "dist", "console", "README.md", "LICENSE"],
+  "bundleDependencies": ["@hostlet/adapter-kit", "@hostlet/platform"],
+  "scripts": {
+    "start": "node bin/hostlet.js",
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
+    "test": "npm run test:host && npm run test:sdk --",
+    "test:host": "node --conditions=source --test --test-concurrency=2 --test-timeout=30000 \"tests/**/!(sdk).test.ts\"",
+    "test:sdk": "node --test --test-timeout=30000 tests/sdk.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "@types/semver": "^7.8.0",
+    "typescript": "^5.9.2"
+  },
+  "dependencies": {
+    "@hostlet/adapter-kit": "file:packages/adapter-kit",
+    "@hostlet/platform": "file:packages/platform",
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/xterm": "6.0.0",
+    "docx-preview": "0.4.1",
+    "jszip": "3.10.2",
+    "pdfjs-dist": "6.5.438",
+    "pptx-wasm": "0.3.0",
+    "read-excel-file": "9.3.20",
+    "saxen": "11.2.0",
+    "semver": "7.8.6",
+    "yaml": "2.9.1"
+  },
+  "optionalDependencies": {
+    "node-pty": "1.2.0-beta.18"
+  }
+}

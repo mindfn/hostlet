@@ -1,0 +1,99 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { array, HttpError, log, newId, object, OWNER_ID } from 'hostlet/sdk';
+import type { ConsoleFragment, ConsoleRegistry, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
+import { registerBrowserOpening } from './browser.ts';
+import { registerPathPickers } from './picker.ts';
+import { registerTopicViews } from './topic-view.ts';
+
+const { version } = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as { version: string };
+
+function indexOf(fragment: ConsoleFragment, pluginCap?: string) {
+  const { views, topicViews, popups: _popups, requests: _requests, components, ...index } = fragment;
+  const { js, css } = components ?? {};
+  return {
+    ...index,
+    ...(topicViews ? { topicViews: topicViews.map((view) => ({ ...view, pluginCap })) } : {}),
+    views: Object.fromEntries(Object.entries(views ?? {}).map(([id, { blocks, sources, html, src, ...shell }]) => [id, shell])),
+    ...(fragment.replaces && (js || css) ? { components: { js, css } } : {}),
+  };
+}
+
+/** The console's static files and the PDL registry of the plugins that are running. */
+const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
+  name: 'console',
+  title: '控制台',
+  about: '这个网页界面。关掉后只剩接口。',
+  group: '界面',
+  caution: '关掉后这个界面就打不开了。要再打开，把数据目录 settings.json 的 plugins.disabled 里的 console 删掉，然后重启。',
+  needs: ['entry', 'push', 'topics', 'i18n'],
+  start(ctx) {
+    const entry = ctx.get('entry');
+    const topics = ctx.get('topics');
+
+    ctx.effect(entry.op({
+      name: 'host.console_about', about: '读取宿主的发行版本和启动时的源码提交。',
+      http: ['GET', '/api/console/about'],
+      run: () => ({ version, commit: home.codeCommit }),
+    }));
+
+    ctx.effect(entry.op({
+      name: 'host.reference_labels', about: '批量读取站内地址的简短链接名称，沿用目标的可见范围。',
+      input: object({ addresses: array({ type: 'string' }) }, ['addresses']),
+      http: ['POST', '/api/console/reference-labels'],
+      maxBody: 64 * 1024,
+      async run({ addresses }, caller) {
+        const labels = await ctx.runtime.serial('address.labels', { addresses: new Set(addresses), memberId: caller.member?.id ?? OWNER_ID });
+        return Object.assign(Object.create(null), ...labels);
+      },
+    }));
+
+    ctx.effect(entry.op({
+      name: 'host.console_report', about: '控制台把人看到的失败（接口被拒、脚本报错）写进宿主日志。',
+      input: object({ kind: { type: 'string' }, message: { type: 'string' }, where: { type: 'string' } }),
+      http: ['POST', '/api/console/report'],
+      run(said) {
+        const line = [said.kind, said.message, said.where].map((x) => (x ?? '').replace(/\s+/g, ' ').slice(0, 600)).filter(Boolean).join(' ');
+        log('console', line);
+      },
+    }));
+    const dir = fileURLToPath(new URL('../../../console', import.meta.url));
+    if (existsSync(dir)) ctx.effect(entry.files('/', dir));
+    registerTopicViews(ctx);
+
+    const fragments = new Map<string, { revision: string; fragment: ConsoleFragment }>();
+    const changed = (plugin: string) => ctx.runtime.emit('console.pdl.changed', { plugin });
+    ctx.effect(ctx.get('push').forward('console.pdl.changed'));
+    const console: ConsoleRegistry = {
+      register(plugin, fragment) {
+        if (fragments.has(plugin)) throw new Error(`console PDL already registered: ${plugin}`);
+        fragments.set(plugin, { revision: newId('pdl'), fragment });
+        changed(plugin);
+        return () => {
+          if (fragments.delete(plugin)) changed(plugin);
+        };
+      },
+    };
+    ctx.provide('console', console);
+    ctx.effect(entry.route('GET', '/api/console/pdl', () => {
+      const switches = new Set(topics.pluginCaps().map(({ id }) => id));
+      return Object.fromEntries([...fragments].map(([plugin, { revision, fragment }]) => {
+        const cap = `plugin:${plugin}`;
+        return [plugin, { revision, ...indexOf(fragment, switches.has(cap) ? cap : undefined) }];
+      }));
+    }));
+    ctx.effect(entry.route('GET', '/api/console/pdl/:plugin', ({ params }) => {
+      const registered = fragments.get(params.plugin!);
+      if (!registered) throw new HttpError(404, '这个插件没有控制台片段');
+      const { views, popups, requests, components, replaces } = registered.fragment;
+      const lazy = replaces ? (components?.module ? { module: components.module } : undefined) : components;
+      return { views, popups, requests, components: lazy };
+    }));
+    ctx.effect(() => fragments.clear());
+    registerBrowserOpening(ctx, ext.config);
+    registerPathPickers(ctx);
+    ctx.runtime.emit('console.ready', {});
+  },
+});
+
+export default consolePlugin;

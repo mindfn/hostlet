@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" fill="none">
+  <title>Hostlet</title>
+  <rect x="4" y="4" width="56" height="56" rx="15" fill="#F5F1EA" stroke="#DFD8CD" stroke-width="1.5"/>
+  <rect x="14.5" y="14.5" width="13.5" height="35" rx="4.5" fill="#252421"/>
+  <rect x="32" y="32.5" width="17.5" height="17" rx="4.5" fill="#252421"/>
+  <rect x="35" y="13.5" width="15.5" height="15.5" rx="4.5" fill="#A9624A"/>
+</svg>

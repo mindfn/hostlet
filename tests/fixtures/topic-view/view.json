@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "title": "布展工作台",
+  "panel": "chat",
+  "data": { "board": { "file": "data/board.json" } },
+  "state": { "selected": "" },
+  "rows": {
+    "task": {
+      "layout": "two",
+      "key": "@id",
+      "title": "@title",
+      "sub": "@assignee",
+      "act": "topicSet",
+      "args": { "k": "selected", "v": "@id" }
+    }
+  },
+  "blocks": [
+    {
+      "type": "split",
+      "picked": "$.state.selected",
+      "back": { "act": "topicSet", "args": { "k": "selected", "v": "" } },
+      "left": [
+        { "type": "head", "title": "布展清单", "sub": "$.data.board.summary" },
+        { "type": "list", "id": "board", "from": "$.data.board.items", "row": "task", "empty": "暂无安排" }
+      ],
+      "right": [
+        { "type": "head", "title": "条目详情" },
+        {
+          "type": "component",
+          "use": "plugin:topic-view-sample/badge",
+          "props": "$.data.board.badge"
+        },
+        {
+          "type": "markdown",
+          "text": { "of": "$.state.selected", "map": { "sign": "$.data.board.items.0.detail", "light": "$.data.board.items.1.detail", "_": "请选择一项安排" } }
+        },
+        {
+          "type": "toolbar",
+          "when": "$.state.selected",
+          "items": [
+            {
+              "type": "button",
+              "label": "引用到对话",
+              "act": "composeQuote",
+              "args": {
+                "kind": "item",
+                "label": { "of": "$.state.selected", "map": { "sign": "$.data.board.items.0.title", "light": "$.data.board.items.1.title" } },
+                "excerpt": { "of": "$.state.selected", "map": { "sign": "$.data.board.items.0.detail", "light": "$.data.board.items.1.detail" } }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

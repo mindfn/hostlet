@@ -1,0 +1,42 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: hostlet-package
+          path: artifacts
+      - name: Publish the verified tarball and installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(node -p "require('./package.json').version")"
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Release tag must match the package version ($tag)." >&2
+            exit 1
+          fi
+          if git show-ref --verify --quiet "refs/tags/$tag" && [[ "$(git rev-parse "$tag^{commit}")" != "$commit" ]]; then
+            echo "$tag already refers to another commit." >&2
+            exit 1
+          fi
+          gh release create "$tag" --target "$commit" --title "Hostlet $tag" --generate-notes \
+            artifacts/hostlet.tgz scripts/install.sh scripts/install.ps1

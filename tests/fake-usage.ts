@@ -1,0 +1,94 @@
+import { createInterface } from 'node:readline';
+
+const client = process.argv[2]!;
+const sessionId = `fixture-${client}`;
+let resumed = false;
+let firstPrompt: number | undefined;
+
+const send = (message: object) => process.stdout.write(`${JSON.stringify(message)}\n`);
+const reply = (id: number, result: object) => send({ id, result });
+const notify = (method: string, params: object) => send({ method, params });
+const update = (sessionUpdate: string, fields: object) =>
+  notify('session/update', { sessionId, update: { sessionUpdate, ...fields } });
+const usage = (fields: object) => update('usage_update', fields);
+const said = () => update('agent_message_chunk', { content: { type: 'text', text: 'Fixture reply' } });
+const end = (id: number, fields?: object) => reply(id, { stopReason: 'end_turn', ...(fields ? { usage: fields } : {}) });
+
+createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  switch (method) {
+    case 'initialize':
+      reply(id, { protocolVersion: 1, agentCapabilities: { loadSession: true } });
+      return;
+    case 'session/new':
+      reply(id, { sessionId });
+      return;
+    case 'session/load':
+      resumed = true;
+      usage({ inputTokens: 3, cachedReadTokens: 7, cachedWriteTokens: 5, used: 42, size: 2000 });
+      reply(id, {});
+      return;
+    case 'session/prompt':
+      if (client === 'devin' && firstPrompt === undefined) {
+        firstPrompt = id;
+        usage({ _meta: { 'cognition.ai/inputTokens': 100, 'cognition.ai/cachedReadTokens': 80 } });
+        return;
+      }
+      said();
+      if (resumed || client === 'kimi') {
+        usage({ used: 0, size: 2000 });
+        end(id, {});
+      } else if (client === 'agy') {
+        usage({ cachedReadTokens: 6612742 });
+        usage({ inputTokens: 358157, used: 1200 });
+        usage({ inputTokens: 358157, cachedReadTokens: 6612742 });
+        usage({ size: 2000 });
+        end(id, { inputTokens: 358157, outputTokens: 20, cachedWriteTokens: 0, totalTokens: 6970919 });
+      } else if (client === 'opencode') {
+        end(id, { inputTokens: 21301, cachedReadTokens: 1792, outputTokens: 50, totalTokens: 23169 });
+      } else if (client === 'devin') {
+        const snapshot = { inputTokens: 100, cachedReadTokens: 80, cachedWriteTokens: 5, outputTokens: 20, totalTokens: 120 };
+        end(id, snapshot);
+        end(firstPrompt!, snapshot);
+        firstPrompt = undefined;
+      } else if (client === 'metadata') {
+        const batch = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0];
+        const zero = batch.trimEnd().endsWith('!standard-zero');
+        usage({
+          used: 42, size: 2000, ...(zero ? { inputTokens: 0, cachedReadTokens: 0 } : {}),
+          _meta: { 'cognition.ai/inputTokens': 100, 'cognition.ai/cachedReadTokens': 80 },
+        });
+        end(id, {
+          totalTokens: zero ? 0 : 120, ...(zero ? { outputTokens: 0, cachedWriteTokens: 0 } : {}),
+          _meta: { 'cognition.ai/outputTokens': 20, 'cognition.ai/cachedWriteTokens': 5 },
+        });
+      } else if (client === 'custom') {
+        usage({ inputTokens: 0, cachedReadTokens: 5, cachedWriteTokens: 2 });
+        usage({ cachedReadTokens: 0, _meta: { 'cognition.ai/cachedReadTokens': 5 } });
+        end(id, { cachedWriteTokens: 3, outputTokens: 0 });
+      } else if (client === 'existing') {
+        usage({ inputTokens: 100, cachedReadTokens: 30 });
+        usage({ cachedReadTokens: 150 });
+        usage({ inputTokens: 200 });
+        usage({ cachedWriteTokens: 250 });
+        usage({ cachedWriteTokens: 0 });
+        end(id, { cachedReadTokens: 300, outputTokens: 20 });
+      }
+      return;
+    case 'thread/start':
+      reply(id, { thread: { id: sessionId } });
+      return;
+    case 'turn/start':
+      reply(id, { turn: { id: 'codex-turn' } });
+      notify('thread/tokenUsage/updated', { tokenUsage: {
+        last: { inputTokens: 100, cachedInputTokens: 80, outputTokens: 20, totalTokens: 123 },
+        total: { totalTokens: 200 },
+      } });
+      notify('item/agentMessage/delta', { itemId: 'answer', delta: 'Fixture reply' });
+      notify('turn/completed', { turn: { status: 'completed' } });
+      return;
+    default:
+      send({ id, error: { code: -32601, message: `no ${method}` } });
+  }
+});

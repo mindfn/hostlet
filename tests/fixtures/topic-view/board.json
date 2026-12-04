@@ -1,0 +1,8 @@
+{
+  "summary": "展前两项安排",
+  "badge": { "label": "布展进度汇总" },
+  "items": [
+    { "id": "sign", "title": "入口导视", "assignee": "现场组", "detail": "核对入口处的导视标牌。" },
+    { "id": "light", "title": "展区灯光", "assignee": "灯光组", "detail": "复核展区灯光清单。" }
+  ]
+}

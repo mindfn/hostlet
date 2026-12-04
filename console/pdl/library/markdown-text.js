@@ -1,0 +1,115 @@
+/* The console and document tools share the Markdown grammar. Console link and identity decorations are supplied by the caller. */
+'use strict';
+function mdEscape(text) {
+  return text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+}
+function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
+function mdTextInline(t, options, tokens) {
+  const keep = [], ph = function (x) { keep.push(x); return '\u0000' + (keep.length - 1) + '\u0000'; };
+  let s = mdEscape(t.replace(tokens?.pattern || /`([^`]+)`/g, function (mark, code) {
+    if (code !== undefined) {
+      const literal = mdEscape(code);
+      return ph(options.code?.(literal) || '<code>' + literal + '</code>');
+    }
+    return ph(tokens.render(mark));
+  }));
+  if (options.rich) s = s.replace(/(^|[^\w$])\$([^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])/g, function (m, p, c) { return p + ph(options.rich('math', mdUnesc(c), true)); });   /* 行内公式 $…$（不跨行；$5 这类价格不是公式：结尾不能紧跟空格或字母） */
+  s = mdTextLinks(s, ph, keep, options.link || mdWebLink);
+  s = s.replace(/\*\*([^*]+?)\*\*/g, '<b>$1</b>').replace(/(^|[^\w])__([^_]+?)__(?!\w)/g, '$1<b>$2</b>')
+    .replace(/(^|[^\w*])\*(?![\s*])([^*]+?)\*(?![\w*])/g, '$1<i>$2</i>').replace(/(^|[^\w])_(?![\s_])([^_]+?)_(?!\w)/g, '$1<i>$2</i>');
+  if (options.decorate) s = options.decorate(s);
+  return s.replace(/\u0000(\d+)\u0000/g, function (m, i) { return keep[+i]; });
+}
+function mdTextLinks(s, ph, keep, render) {
+  let out = '', i = 0;
+  while (i < s.length) {
+    const a = s.indexOf('[', i); if (a < 0) break;
+    const b = s.indexOf('](', a); if (b < 0) break;
+    const tx = s.slice(a + 1, b);
+    if (tx.indexOf('[') >= 0 || tx.indexOf('\n') >= 0 || !tx) { out += s.slice(i, a + 1); i = a + 1; continue; }
+    let d = 1, j = b + 2, url = null;
+    if (s.startsWith('&lt;', b + 2)) {
+      /* CommonMark 的尖括号目标：路径里可以有空格和括号，还可以带 :行号（正文已经过 h()，尖括号是 &lt;…&gt;） */
+      const end = s.indexOf('&gt;', b + 2);
+      if (end > b + 2 && s[end + 4] === ')') { url = s.slice(b + 6, end); j = end + 5; }
+    } else {
+      for (; j < s.length && d; j++) { const c = s[j]; if (c === '(') d++; else if (c === ')') d--; else if (c === ' ' || c === '\n') break; }
+      url = d ? null : s.slice(b + 2, j - 1);
+    }
+    const link = url && render(url, tx, ph, keep);
+    if (!link) { out += s.slice(i, a + 1); i = a + 1; continue; }
+    out += s.slice(i, a) + link;
+    i = j;
+  }
+  return out + s.slice(i);
+}
+function mdWebLink(url, label, protect) {
+  if (!/^https?:\/\//i.test(url) || !URL.parse(mdUnesc(url))) return '';
+  return protect('<a href="' + url + '" target="_blank" rel="noopener noreferrer">') + label + protect('</a>');
+}
+
+function renderMarkdownText(src, options = {}) {
+  let fm = '', body = String(src ?? '').replace(/\r\n?/g, '\n').replace(/\u0000/g, '\ufffd');
+  if (!body.trim()) return '';   /* 没有正文就什么都不画（调用方据此不画空的正文块） */
+  /* Literal links share the inline code pass so the earlier token wins. Link labels can contain Markdown punctuation. */
+  const links = options.tokens;
+  const tokens = links && { pattern: new RegExp('`([^`]+)`|' + links.pattern, 'g'), render: links.render };
+  const inline = (text) => mdTextInline(text, options, tokens);
+  const m = /^---\n([\s\S]*?)\n---\n?/.exec(body);
+  if (m) { fm = '<pre class="cap-fm mono">' + mdEscape(m[1]) + '</pre>'; body = body.slice(m[0].length); }
+  const out = []; let list = null, ord = false, code = null, table = null, math = null;
+  const flush = function () {
+    if (list) { out.push((ord ? '<ol>' : '<ul>') + list.join('') + (ord ? '</ol>' : '</ul>')); list = null; }
+    if (!table) return;
+    const rows = table.filter((row) => !/^\s*\|?\s*:?-{2,}/.test(row));
+    const cells = (row, tag) => row.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|')
+      .map((cell) => '<' + tag + '>' + inline(cell.trim()) + '</' + tag + '>').join('');
+    if (rows.length) out.push('<div class="md-table"><table><thead><tr>' + cells(rows[0], 'th') + '</tr></thead><tbody>' +
+      rows.slice(1).map((row) => '<tr>' + cells(row, 'td') + '</tr>').join('') + '</tbody></table></div>');
+    else out.push(...table.map((line) => '<p>' + inline(line) + '</p>'));
+    table = null;
+  };
+  body.split('\n').forEach(function (line) {
+    if (math) { if (/^\s*\$\$\s*$/.test(line)) { out.push(options.rich('math', math.join('\n'))); math = null; } else math.push(line); return; }
+    if (code) {
+      const close = /^\s*(`{3,})\s*$/.exec(line);
+      if (close && close[1].length >= code.fence) {
+        const source = code.join('\n');
+        out.push(code.lang === 'mermaid' && options.rich ? options.rich('mermaid', source) : '<pre><code>' + mdCode(source, code.lang) + '</code></pre>');
+        code = null;
+      } else code.push(line);
+      return;
+    }
+    const open = /^\s*(`{3,})([^`]*)$/.exec(line);
+    if (open) { flush(); code = []; code.fence = open[1].length; code.lang = open[2].trim(); return; }
+    const formula = options.rich && /^\s*\$\$(?:(.+?)\$\$)?\s*$/.exec(line);
+    if (formula) {
+      flush();
+      if (formula[1] === undefined) math = [];
+      else out.push(options.rich('math', formula[1].trim()));
+      return;
+    }
+    if (/^\s*\|.*\|\s*$/.test(line)) { if (list) { const t = table; table = null; flush(); table = t; } table = table || []; table.push(line); return; }
+    const li = /^\s*(-|\*|\d+\.) (.*)$/.exec(line);
+    if (li) { if (table) flush(); const o = /\d/.test(li[1]); if (list && o !== ord) flush(); ord = o; list = list || []; list.push('<li>' + inline(li[2]) + '</li>'); return; }
+    flush();
+    if (/^#{1,6} /.test(line)) out.push('<h4>' + inline(line.replace(/^#+ /, '')) + '</h4>');
+    else if (/^\s*> ?/.test(line)) out.push('<blockquote>' + inline(line.replace(/^\s*> ?/, '')) + '</blockquote>');
+    else if (/^\s*(-{3,}|\*{3,})\s*$/.test(line)) out.push('<div class="divider" role="separator"></div>');
+    else if (line.trim()) out.push('<p>' + inline(line) + '</p>');
+  });
+  if (code) out.push('<pre><code>' + mdEscape(code.join('\n')) + '</code></pre>');
+  if (math) out.push(options.rich('math', math.join('\n')));
+  flush();
+  return fm + '<div class="md">' + out.join('') + '</div>';
+}
+
+/* 代码块的轻量高亮（只认注释、字符串、关键字；CSS 认属性名），只在写了语言的代码块里用 */
+const MD_KW = /\b(export|function|const|let|var|return|import|from|if|else|for|while|class|new|async|await|type|interface)\b/g;
+function mdCode(src, lang) {
+  if (!lang) return mdEscape(src);
+  const keep = [], ph = function (cls, x) { keep.push('<span class="' + cls + '">' + x + '</span>'); return '\u0000' + (keep.length - 1) + '\u0000'; };
+  let s = mdEscape(src).replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, function (m) { return ph('c', m); }).replace(/&#39;[^\n]*?&#39;|&quot;[^\n]*?&quot;|'[^'\n]*'/g, function (m) { return ph('s', m); });
+  s = lang === 'css' ? s.replace(/(^|\n)(\s+)([\w-]+)(?=:)/g, function (m, a, b, c) { return a + b + ph('k', c); }) : s.replace(MD_KW, function (m) { return ph('k', m); });
+  return s.replace(/\u0000(\d+)\u0000/g, function (m, i) { return keep[+i]; });
+}

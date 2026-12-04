@@ -1,0 +1,449 @@
+import {
+  address, array, errorText, HttpError, ljoin, ltext, object, OWNER_ID, readJson,
+  writeDocuments,
+} from 'hostlet/sdk';
+import type {
+  Home, Member, MemberHealthAttempt as Attempt, MemberHealthIssue as Issue,
+  MemberHealthReference as Reference, Message, Notice, NoticeAction, NoticeField, Plugin, Services, TurnRecord,
+} from 'hostlet/sdk';
+
+const id = 'member-health';
+const api = '/api/' + id;
+const noticePrefix = id + ':';
+const string = { type: 'string' } as const;
+const boolean = { type: 'boolean' } as const;
+const attemptFields = { replyId: string, turnId: string };
+const attemptInput = object(attemptFields, ['replyId', 'turnId']);
+const batchInput = object({ memberId: string, attempts: array(attemptInput) }, ['memberId', 'attempts']);
+const handoffInput = object({ memberId: string, attempts: array(attemptInput), to: string, pause: boolean }, ['memberId', 'attempts', 'to']);
+
+const packs = {
+  zh: {
+    title: '{member} 有 {count} 条回复需要处理',
+    account: '账号或额度',
+    provider: '服务商或模型',
+    modelMismatch: '配置模型：{configured} · 实际模型：{actual}',
+    pause: '暂停这个成员',
+    pauseTitle: '暂停 {member}？',
+    pauseText: '将停用该成员，停止其所有主题进行中的回合，并在受影响的原楼发不点名的交接消息，由默认接话成员接手。可在成员设置重新启用。',
+    paused: '已暂停 {member}',
+    pauseTopic: '{topic} 交给 {member}',
+    pauseNobody: '{topic} 没有成员接手：{note}',
+    handoff: '换成员接手',
+    handoffTitle: '把 {member} 的工作交给谁？',
+    handoffText: '会一次交接卡上全部待处置工作；接手成员无法接手的条目会跳过。',
+    handoffOk: '确认交接',
+    handoffTo: '接手成员',
+    handoffPause: '同时暂停 {member}',
+    handoffResult: '已交给 {member} {handed} 项，跳过 {skipped} 项。',
+    restart: '再试一次',
+    retryResult: '已开始 {started} 条，已排队 {queued} 条，跳过 {skipped} 条。',
+    original: '原楼的任务',
+    stale: '这次失败已处理或已有新的尝试。请刷新后再操作。',
+    ineligible: '这个成员无法接手该任务，或无法查看原任务出处。',
+  },
+  en: {
+    title: '{member} has {count} replies that need attention',
+    account: 'Account or quota',
+    provider: 'Provider or model',
+    modelMismatch: 'Configured model: {configured} · Actual model: {actual}',
+    pause: 'Pause member',
+    pauseTitle: 'Pause {member}?',
+    pauseText: 'This disables the member, stops their active turns in every topic, and sends an unaddressed handoff message on each affected floor so the default conversation member can take over. You can enable the member again in member settings.',
+    paused: 'Paused {member}',
+    pauseTopic: '{topic} went to {member}',
+    pauseNobody: 'Nobody took over in {topic}: {note}',
+    handoff: 'Reassign',
+    handoffTitle: 'Who should take over {member}’s work?',
+    handoffText: 'This hands over all pending work on the card at once. Entries the member cannot take are skipped.',
+    handoffOk: 'Confirm handoff',
+    handoffTo: 'Replacement member',
+    handoffPause: 'Also pause {member}',
+    handoffResult: 'Handed {handed} items to {member}; skipped {skipped}.',
+    restart: 'Try again',
+    retryResult: 'Started {started}, queued {queued}, skipped {skipped}.',
+    original: 'Original work',
+    stale: 'This failure was handled or has a newer attempt. Refresh before continuing.',
+    ineligible: 'This member cannot take the work or cannot see the original request.',
+  },
+};
+const msg = (key: keyof typeof packs.zh, params?: Record<string, string | number>) => ltext(id + '.' + key, params);
+const md = (s: string) => s.replace(/\s+/g, ' ').replace(/[\\[\]<>\x60*_|]/g, '\\$&');
+const link = (text: string, href: string) => '[' + md(text) + '](#' + href + ')';
+type RelatedPlan = ReturnType<Services['plans']['affectedWork']>[number];
+type PendingRef = Reference & { dismissed?: true };
+type Active = { ref: PendingRef; turn: TurnRecord; reply: Message; member: Member; issue: Issue };
+type Selection = { active: Active; plan?: RelatedPlan };
+type Snapshot = { active: Active; plans: RelatedPlan[]; sources: Message[]; visibility: Message['visibility'] };
+
+export default function memberHealthPlugin(home: Home): Plugin {
+  return {
+    name: id,
+    title: '成员异常',
+    about: '按成员汇总账号、服务商与模型偏差，提示机主处理。',
+    group: '成员',
+    needs: ['a2a', 'entry', 'i18n', 'members', 'messages', 'notices', 'push', 'topics'],
+    start(ctx) {
+      const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
+      const ownerHistory = messages.forMember(OWNER_ID);
+      const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n');
+      ctx.effect(i18n.register(id, packs));
+      ctx.effect(ctx.get('push').forward('memberHealth.changed'));
+      const text = (key: keyof typeof packs.zh, params?: Record<string, string | number>) => i18n.render(msg(key, params));
+      const stale = () => new HttpError(409, text('stale'));
+      const file = home.path('plugins', id, 'pending.json');
+      const saved = home.checkOnly ? [] : readJson<PendingRef[]>(file, []);
+      const pending = new Map<string, PendingRef>(saved.map((ref) => [ref.replyId, ref]));
+      const assigning = new Set<string>();
+
+      function resolve(ref: PendingRef, viewerId = OWNER_ID): Active | undefined {
+        const reply = messages.forMember(viewerId).get(ref.replyId);
+        if (!reply || reply.turnId !== ref.turnId) return;
+        const topic = topics.get(ref.topicId), member = members.get(ref.memberId);
+        if (!topic || topic.deletedAt !== null || topic.archivedAt !== null || !member?.enabled
+          || !a2a.worksIn(ref.topicId, ref.memberId) || !a2a.worksIn(ref.topicId, viewerId)) return;
+        const turn = a2a.turns(ref.topicId, { turnId: ref.turnId })[0];
+        if (!turn) return;
+        const failure = reply.terminal?.status === 'failed' && (turn.failure === 'account' || turn.failure === 'provider') ? turn.failure : undefined;
+        if (!failure) return;
+        const { dismissed: _dismissed, ...baseRef } = ref;
+        return { ref, issue: { ...baseRef, failure, reason: turn.error, failedAt: turn.endedAt ?? turn.startedAt }, turn, reply, member };
+      }
+      const hasQueuedRetry = ({ topicId, replyId, turnId }: PendingRef) =>
+        a2a.queuedRetries(topicId, OWNER_ID).some((retry) => retry.replyId === replyId && retry.turnId === turnId);
+      const actionable = (ref: PendingRef, viewerId = OWNER_ID) => {
+        const attempt = resolve(ref, viewerId);
+        if (attempt && !hasQueuedRetry(ref)) return attempt;
+      };
+      const refsOf = (memberId: string) => [...pending.values()].filter((ref) => ref.memberId === memberId);
+      const related = ({ turn, reply }: Active) => ctx.runtime.has('plans') ? ctx.get('plans').affectedWork(turn, reply) : undefined;
+      const forAttempt = (memberId: string, attempt: Attempt) => {
+        const ref = pending.get(attempt.replyId);
+        if (ref?.memberId === memberId && ref.turnId === attempt.turnId) return actionable(ref);
+      };
+      const label = (key: keyof typeof packs.zh) => ({ label: text(key), labelI18n: msg(key) });
+      const save = () => writeDocuments(home, [{ path: file, value: [...pending.values()] }]);
+
+      function sourceFor(active: Active, replacement: string) {
+        const seen = messages.forMember(replacement);
+        if (active.reply.thread && !seen.get(active.reply.thread)) return [];
+        const ids = new Set(active.turn.trace?.read ?? active.reply.read);
+        if (active.reply.replyTo) ids.add(active.reply.replyTo);
+        return [...ids].flatMap((id) => {
+          const message = seen.get(id);
+          return message?.topicId === active.ref.topicId && ownerHistory.get(id) ? [message] : [];
+        });
+      }
+      function canTake({ active, plan }: Selection, to: string) {
+        const member = members.get(to);
+        if (to === active.ref.memberId || member?.kind !== 'agent' || !members.canReceive(to) || !a2a.worksIn(active.ref.topicId, to)) return false;
+        if (plan) return !plan.sourceMessageId || !!messages.forMember(to).get(plan.sourceMessageId);
+        return sourceFor(active, to).length > 0;
+      }
+      function selectionsFor(refs: PendingRef[]): Selection[] {
+        const selections = new Map<string, Selection>();
+        for (const ref of refs) {
+          const active = actionable(ref);
+          if (!active) continue;
+          const plans = related(active);
+          if (plans?.length) {
+            for (const plan of plans) if (!selections.has(plan.id)) selections.set(plan.id, { active, plan });
+          } else if (!ref.planned) selections.set(ref.replyId, { active });
+        }
+        return [...selections.values()];
+      }
+      const choices = (memberId: string) => selectionsFor(refsOf(memberId).filter((ref) => !ref.dismissed));
+      const snapshotsOf = (memberId: string, attempts?: Attempt[]): Snapshot[] => {
+        const wanted = attempts ? new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId])) : undefined;
+        return refsOf(memberId).flatMap((ref) => {
+          if (wanted && wanted.get(ref.replyId) !== ref.turnId) return [];
+          const active = actionable(ref);
+          if (!active) return [];
+          const plans = related(active) ?? [];
+          const sources = sourceFor(active, OWNER_ID);
+          const planSources = plans.flatMap((plan) => {
+            const source = plan.sourceMessageId ? ownerHistory.get(plan.sourceMessageId) : undefined;
+            return source ? [source] : [];
+          });
+          const allVisible = (message: Message) => message.visibility === undefined || message.visibility === 'all';
+          const visibility = [active.reply, ...sources, ...planSources].every(allVisible) ? 'all' as const : active.reply.visibility;
+          return [{ active, plans, sources, visibility }];
+        });
+      };
+
+      function requireCurrentAttempts(memberId: string, attempts: Attempt[]) {
+        const refs = refsOf(memberId).filter((ref) => !ref.dismissed && actionable(ref));
+        const member = members.get(memberId);
+        const versions = new Map(attempts.map((attempt) => [attempt.replyId, attempt.turnId]));
+        if (!member?.adapter || !refs.length || versions.size !== refs.length || versions.size !== attempts.length
+          || refs.some((ref) => versions.get(ref.replyId) !== ref.turnId)) throw stale();
+      }
+
+      function publish(memberId: string, changed = false) {
+        const active: { one: Active; plans: RelatedPlan[] }[] = [];
+        for (const ref of refsOf(memberId)) {
+          const one = resolve(ref);
+          const plans = one && related(one);
+          if (!one || (ref.planned && plans?.length === 0)) {
+            pending.delete(ref.replyId);
+            changed = true;
+            continue;
+          }
+          if (plans?.length && !ref.planned) {
+            ref.planned = true;
+            changed = true;
+          }
+          // The queue is in memory. Preserve the failed attempt so a restart can show it again if still current.
+          if (!hasQueuedRetry(ref)) active.push({ one, plans: plans ?? [] });
+        }
+        if (changed) save();
+        const key = noticePrefix + memberId;
+        const shown = active.filter(({ one: { ref } }) => !ref.dismissed);
+        if (!shown.length) notices.removeKey(key);
+        else {
+          const { member } = shown[0]!.one;
+          const attempts = shown.map(({ one: { ref } }) => ({ replyId: ref.replyId, turnId: ref.turnId }));
+          const body = { attempts };
+          const lines = shown.map(({ one: { ref, issue, turn }, plans }) => ljoin([
+            '- ' + link(topics.get(ref.topicId)!.title, address.message(ref.topicId, ref.replyId)),
+            msg(issue.failure),
+            ...(issue.reason ? [md(issue.reason)] : []),
+            ...(turn.modelMismatch && turn.model ? [msg('modelMismatch', { configured: md(turn.modelMismatch), actual: md(turn.model) })] : []),
+            ...plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
+          ], ' · '));
+          const i18nText = ljoin([msg('title', { member: member.name, count: shown.length }), ljoin(lines, '\n')], '\n\n');
+          const base = api + '/' + encodeURIComponent(memberId);
+          const selections = choices(memberId);
+          const candidates = members.list().filter((candidate) => selections.some((selection) => canTake(selection, candidate.id)))
+            .map(({ id: value, name: label }) => ({ value, label }));
+          const handoffFields: NoticeField[] = [
+            { name: 'to', label: text('handoffTo'), labelI18n: msg('handoffTo'), options: candidates },
+            { name: 'pause', label: text('handoffPause', { member: member.name }), labelI18n: msg('handoffPause', { member: member.name }), check: true },
+          ];
+          const actions: NoticeAction[] = [
+            { ...label('pause'), method: 'POST', path: base + '/pause', body, danger: true, confirm: {
+              title: text('pauseTitle', { member: member.name }), titleI18n: msg('pauseTitle', { member: member.name }),
+              text: text('pauseText'), textI18n: msg('pauseText'),
+            } },
+            ...(candidates.length ? [{ ...label('handoff'), method: 'POST', path: base + '/handoff', body, confirm: {
+              title: text('handoffTitle', { member: member.name }), titleI18n: msg('handoffTitle', { member: member.name }),
+              text: text('handoffText'), textI18n: msg('handoffText'),
+              ok: text('handoffOk'), okI18n: msg('handoffOk'),
+              fields: handoffFields,
+            } } satisfies NoticeAction] : []),
+            { ...label('restart'), method: 'POST', path: base + '/retry', body },
+          ];
+          const rendered = i18n.render(i18nText);
+          const existing = notices.list().find((notice) => notice.key === key);
+          if (existing?.text !== rendered || JSON.stringify(existing.actions ?? []) !== JSON.stringify(actions) || changed) {
+            notices.add({ key, from: { kind: 'member', id: memberId }, text: rendered, i18n: i18nText, actions });
+          }
+        }
+        ctx.runtime.emit('memberHealth.changed', { memberId });
+      }
+
+      function pauseMember(memberId: string, attempts?: Attempt[]) {
+        const items = snapshotsOf(memberId, attempts);
+        const member = members.get(memberId);
+        if (!member?.adapter) throw stale();
+        members.save({ id: member.id, name: member.name, handle: member.handle, adapter: member.adapter, enabled: false });
+        if (!items.length) return { feedback: text('paused', { member: member.name }) };
+
+        const groups = new Map<string, { topicId: string; thread?: string; visibility: Message['visibility']; items: Snapshot[] }>();
+        for (const item of items) {
+          const topicId = item.active.ref.topicId, thread = item.active.reply.thread ?? '';
+          const visibilityKey = Array.isArray(item.visibility) ? JSON.stringify([...item.visibility].sort()) : String(item.visibility ?? '');
+          const key = topicId + '\n' + thread + '\n' + visibilityKey;
+          let group = groups.get(key);
+          if (!group) groups.set(key, group = { topicId, ...(thread ? { thread } : {}), visibility: item.visibility, items: [] });
+          group.items.push(item);
+        }
+        const feedback = [text('paused', { member: member.name })];
+        for (const group of groups.values()) {
+          const lines = [member.name + ' 已暂停，请从原楼接手这些未完成的工作。'];
+          for (const item of group.items) {
+            const links = [
+              ...item.sources.map((source) => link(text('original'), address.message(source.topicId, source.id))),
+              ...item.plans.map((plan) => link(plan.title, address.item('plans', plan.id))),
+            ];
+            if (links.length) lines.push('- ' + links.join(' · '));
+          }
+          lines.push('接手后请用 `plan_set` 把关联规划的承接成员改成自己。');
+          const { message } = a2a.send({
+            topicId: group.topicId, from: { kind: 'member', id: OWNER_ID },
+            ...(group.thread ? { thread: group.thread } : {}),
+            ...(group.visibility !== undefined ? { visibility: group.visibility } : {}),
+            content: lines.join('\n'),
+          });
+          for (const item of group.items) pending.delete(item.active.ref.replyId);
+          const topic = topics.get(group.topicId)!.title;
+          const names = message.to.map((memberId) => members.get(memberId)?.name ?? memberId).join('、');
+          feedback.push(message.to.length
+            ? text('pauseTopic', { topic, member: names })
+            : text('pauseNobody', { topic, note: message.note ?? '' }));
+        }
+        save();
+        return { feedback: feedback.join(' ') };
+      }
+
+      ctx.provide('memberHealth', {
+        issue(topicId, replyId, turnId, viewerId) {
+          const ref = pending.get(replyId);
+          if (ref?.topicId === topicId && ref.turnId === turnId) return actionable(ref, viewerId)?.issue;
+        },
+        memberIssue(memberId, viewerId) {
+          let latest: Issue | undefined;
+          for (const ref of refsOf(memberId)) {
+            const issue = actionable(ref, viewerId)?.issue;
+            if (issue && (!latest || issue.failedAt > latest.failedAt)) latest = issue;
+          }
+          return latest;
+        },
+      });
+      ctx.effect(entry.group('member_health', '处理成员的账号和服务商异常'));
+      ctx.effect(entry.op({
+        name: 'member_health.pause', about: '确认后在所有主题停用该成员。',
+        input: batchInput, http: ['POST', api + '/:memberId/pause'],
+        run: ({ memberId, attempts }) => {
+          requireCurrentAttempts(memberId, attempts);
+          return pauseMember(memberId, attempts);
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'member_health.retry', about: '按机主看到的尝试编号原位重试，报告开始、排队与跳过。',
+        input: batchInput, http: ['POST', api + '/:memberId/retry'],
+        run: ({ memberId, attempts }) => {
+          const started: string[] = [], queued: string[] = [], skipped: { replyId: string; reason: string }[] = [];
+          for (const attempt of new Map(attempts.map((one) => [one.replyId, one])).values()) {
+            try {
+              const active = forAttempt(memberId, attempt);
+              if (!active) throw stale();
+              const result = a2a.retry(active.ref.topicId, attempt.replyId, attempt.turnId);
+              ('queued' in result ? queued : started).push(attempt.replyId);
+            } catch (error) {
+              skipped.push({ replyId: attempt.replyId, reason: errorText(error) });
+            }
+          }
+          return { started, queued, skipped, feedback: text('retryResult', { started: started.length, queued: queued.length, skipped: skipped.length }) };
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'member_health.handoff', about: '把卡上的规划或原楼任务批量交给另一位可接手的成员。',
+        input: handoffInput,
+        http: ['POST', api + '/:memberId/handoff'],
+        async run({ memberId, attempts, to, pause }) {
+          if (pause) requireCurrentAttempts(memberId, attempts);
+          const skipped: { replyId: string; reason: string }[] = [];
+          const refs: Reference[] = [];
+          for (const attempt of new Map(attempts.map((one) => [one.replyId, one])).values()) {
+            const active = forAttempt(memberId, attempt);
+            if (active) refs.push(active.ref);
+            else skipped.push({ replyId: attempt.replyId, reason: text('stale') });
+          }
+          const handed: string[] = [];
+          for (const selection of selectionsFor(refs)) {
+            const { active, plan } = selection;
+            const replyId = active.ref.replyId;
+            if (!canTake(selection, to)) {
+              skipped.push({ replyId, reason: text('ineligible') });
+              continue;
+            }
+            const work = plan?.id ?? active.ref.turnId;
+            if (assigning.has(work)) {
+              skipped.push({ replyId, reason: text('stale') });
+              continue;
+            }
+            assigning.add(work);
+            try {
+              if (plan) {
+                await entry.invoke('plans.set', { id: plan.id, member: to });
+              } else {
+                const sources = sourceFor(active, to);
+                a2a.send({
+                  topicId: active.ref.topicId, from: { kind: 'member', id: OWNER_ID }, targets: [to], requireRecipient: true,
+                  thread: active.reply.thread ?? undefined,
+                  visibility: sources.every((source) => source.visibility === undefined || source.visibility === 'all')
+                    && (active.reply.visibility === undefined || active.reply.visibility === 'all') ? 'all' : [OWNER_ID, to],
+                  content: '请从原楼接手这项未完成的工作。\n\n' + sources.map((source) => '- ' + link(text('original'), address.message(source.topicId, source.id))).join('\n'),
+                });
+                pending.delete(replyId);
+              }
+              handed.push(replyId);
+            } catch (error) {
+              skipped.push({ replyId, reason: errorText(error) });
+            } finally {
+              assigning.delete(work);
+            }
+          }
+          publish(memberId, true);
+          let feedback = text('handoffResult', { member: members.get(to)?.name ?? to, handed: handed.length, skipped: skipped.length });
+          if (pause) feedback += ' ' + pauseMember(memberId, attempts).feedback;
+          return { handed, skipped, feedback };
+        },
+      }));
+
+      if (home.checkOnly) return;
+      let shuttingDown = false;
+      ctx.on('host.stopping', () => { shuttingDown = true; });
+      ctx.effect(() => {
+        if (shuttingDown) return;
+        for (const notice of notices.list()) if (notice.key?.startsWith(noticePrefix)) notices.removeKey(notice.key);
+      });
+      ctx.note('turn.ended', { title: '按成员汇总异常回复', when: '发现账号或服务商异常时' });
+      ctx.on('turn.ended', ({ turn, message }) => {
+        if (!message || (turn.failure !== 'account' && turn.failure !== 'provider')) return;
+        const ref = { topicId: turn.topicId, memberId: turn.memberId, replyId: message.id, turnId: turn.id };
+        if (!resolve(ref)) return;
+        pending.set(ref.replyId, ref);
+        publish(ref.memberId, true);
+      });
+      const checkReply = (replyId: string) => {
+        const ref = pending.get(replyId);
+        if (ref) publish(ref.memberId);
+      };
+      const checkTopics = (topicIds: readonly string[]) => {
+        for (const memberId of new Set([...pending.values()].filter(({ topicId }) => topicIds.includes(topicId)).map(({ memberId }) => memberId))) {
+          publish(memberId);
+        }
+      };
+      ctx.note('notice.dismissed', { title: '机主删除或清空异常卡时将已展示项标为已忽略，保留成员健康事实但不再重建通知', when: '通知属于成员异常卡时' });
+      ctx.on('notice.dismissed', ({ notices: dismissed }) => {
+        for (const notice of dismissed) {
+          if (!notice.key?.startsWith(noticePrefix)) continue;
+          const memberId = notice.key.slice(noticePrefix.length);
+          const raw = notice.actions?.[0]?.body?.attempts;
+          const shown = Array.isArray(raw) ? raw as Attempt[] : undefined;
+          let updated = false;
+          for (const ref of refsOf(memberId)) {
+            if (ref.dismissed) continue;
+            const match = shown
+              ? shown.some((attempt) => attempt.replyId === ref.replyId && attempt.turnId === ref.turnId)
+              : !hasQueuedRetry(ref);
+            if (!match) continue;
+            ref.dismissed = true;
+            updated = true;
+          }
+          if (updated) {
+            save();
+            publish(memberId);
+          }
+        }
+      });
+      ctx.on('turn.retryQueued', ({ replyId }) => checkReply(replyId));
+      ctx.on('turn.started', ({ turn }) => checkReply(turn.messageId));
+      ctx.on('message.deleted', ({ topicId }) => checkTopics([topicId]));
+      ctx.on('topic.updated', ({ topic }) => checkTopics([topic.id]));
+      ctx.on('members.changed', () => {
+        for (const memberId of new Set([...pending.values()].map(({ memberId }) => memberId))) publish(memberId);
+      });
+      ctx.on('plans.changed', ({ topicIds }) => checkTopics(topicIds));
+      const refresh = () => {
+        const ids = new Set(saved.map(({ memberId }) => memberId));
+        for (const notice of notices.list()) if (notice.key?.startsWith(noticePrefix)) ids.add(notice.key.slice(noticePrefix.length));
+        for (const memberId of ids) publish(memberId);
+      };
+      if (ctx.runtime.ready) refresh();
+      else ctx.hook('host.ready', refresh);
+    },
+  };
+}

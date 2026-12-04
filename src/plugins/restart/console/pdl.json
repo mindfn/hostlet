@@ -1,0 +1,112 @@
+{
+  "ns": "restartUi",
+  "inserts": [
+    {
+      "id": "composer-waiting",
+      "anchor": "composer.lanes",
+      "at": "after",
+      "priority": 100,
+      "node": {
+        "type": "box",
+        "blocks": [{ "type": "view", "id": "restart.composer" }]
+      }
+    },
+    {
+      "id": "delivery-notice",
+      "anchor": "main.chat",
+      "at": "inside",
+      "priority": 100,
+      "node": {
+        "type": "box",
+        "blocks": [{ "type": "view", "id": "restart.delivery" }]
+      }
+    }
+  ],
+  "views": {
+    "restart.composer": {
+      "vm": "plugin:restart/composer",
+      "bare": true,
+      "blocks": [
+        {
+          "type": "toolbar",
+          "when": "$.waiting",
+          "items": [
+            {
+              "type": "button",
+              "size": "s",
+              "icon": "clock",
+              "label": "t:restartUi.open",
+              "act": "open",
+              "args": { "node": "restart.waiting", "as": "float" }
+            }
+          ]
+        }
+      ]
+    },
+    "restart.delivery": {
+      "vm": "plugin:restart/delivery",
+      "bare": true,
+      "blocks": [
+        { "type": "notice", "tone": "info", "text": "t:restartUi.delivery", "when": "$.show" }
+      ]
+    },
+    "restart.waiting": {
+      "popup": "restart.waiting",
+      "vm": "plugin:restart/waiting",
+      "bare": true,
+      "blocks": [
+        {
+          "type": "dialog",
+          "pop": "restart.waiting",
+          "title": "t:restartUi.waitList",
+          "wide": true,
+          "blocks": [
+            { "type": "markdown", "text": "$.text" }
+          ],
+          "footer": [
+            {
+              "type": "toolbar",
+              "when": "$.actions",
+              "items": [
+                {
+                  "type": "each",
+                  "from": "$.actions",
+                  "control": {
+                    "type": "button",
+                    "label": "@label",
+                    "danger": "@danger",
+                    "act": "plugin:restart/act",
+                    "args": { "i": "@i" }
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "popups": {
+    "restart.waiting": {
+      "at": "center",
+      "exit": ["x", "esc"],
+      "drag": true,
+      "focus": true,
+      "fixLayer": true
+    }
+  },
+  "i18n": {
+    "zh": {
+      "open": "待重启",
+      "waitList": "重启等待清单",
+      "delivery": "消息已保存。宿主正在为重启收尾，恢复后会自动投递。",
+      "noticeUpdated": "这条通知有更新，请重新选择操作。"
+    },
+    "en": {
+      "open": "Restart queued",
+      "waitList": "Restart wait list",
+      "delivery": "Message saved. The host is finishing a restart and will deliver it automatically once back.",
+      "noticeUpdated": "This notice has changed. Choose an action again."
+    }
+  }
+}

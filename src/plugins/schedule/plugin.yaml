@@ -1,0 +1,26 @@
+pluginId: schedule
+console: console/
+name: 定时任务
+description:
+  default: 管理通用日程事项与定时任务，支持时间范围安排、应用联动、可选提醒和执行记录。
+  translations:
+    zh: 管理通用日程事项与定时任务，支持时间范围安排、应用联动、可选提醒和执行记录。
+    en: Manage calendar events and scheduled host operations with date ranges, app links, optional reminders, and run history.
+configuration:
+  - key: runKeepDays
+    kind: number
+    label:
+      default: 执行记录保留天数
+      translations:
+        zh: 执行记录保留天数
+        en: Run history retention
+    description:
+      default: 日程执行记录保留天数。超期的已结束记录会自动清理，0 表示一直保留。
+      translations:
+        zh: 日程执行记录保留天数。超期的已结束记录会自动清理，0 表示一直保留。
+        en: Days to keep schedule run records. Finished records older than this are cleaned automatically; 0 keeps them forever.
+    default: 30
+    minimum: 0
+    unit: days
+    integer: true
+    presets: [0, 7, 14, 30, 60, 90]

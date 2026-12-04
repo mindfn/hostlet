@@ -1,0 +1,32 @@
+pluginId: signals
+topicSwitch: true
+console: console/
+name: 信号
+description:
+  default: 订阅 RSS / Atom 信号源，按主题归类讯息并触发成员整理。
+  translations:
+    zh: 订阅 RSS / Atom 信号源，按主题归类讯息并触发成员整理。
+    en: Subscribe to RSS/Atom feeds, group updates by topic, and ask members to triage them.
+topic:
+  title: 信号
+  summary: 集中管理订阅和讯息，并按来源关联的主题整理。
+  pinned: true
+  view:
+    main: signals.inbox
+    panel: chat
+    args:
+      defaultScope: all
+configuration:
+  - key: defaultMember
+    kind: member
+    label:
+      default: 全局默认整理成员
+      translations:
+        zh: 全局默认整理成员
+        en: Default triage member
+    description:
+      default: 主题未指定整理成员时，有新信号就叫这位成员；留空表示不自动指派。
+      translations:
+        zh: 主题未指定整理成员时，有新信号就叫这位成员；留空表示不自动指派。
+        en: Member asked to triage new signals when a topic has no specific member; empty means no automatic assignment.
+    default: ""

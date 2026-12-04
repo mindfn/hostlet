@@ -1,0 +1,189 @@
+@import url('/pdl/library/css/floating-window.css');
+@import url('/pdl/library/css/member-select.css');
+
+.annotation-ui, [data-view="ws.annotations"] {
+  --an-bg: var(--bg-raised, #fff);
+  --an-field: var(--bg-page, #f7f5f1);
+  --an-ink: var(--fg, #282421);
+  --an-muted: var(--fg-muted, #716860);
+  --an-line: var(--line, #ddd6cd);
+  --an-accent: var(--accent, #175d85);
+  --an-active: var(--accent-soft, #e8f0f4);
+  color: var(--an-ink);
+  line-height: 1.45;
+  font-size: 13px;
+}
+.annotation-ui [hidden] { display: none; }
+.annotation-window {
+  position: relative;
+  z-index: 2;
+  height: 0;
+}
+.annotation-window .annotation-launcher {
+  position: absolute;
+  inset-inline-end: 12px;
+  inset-block-start: 8px;
+  box-shadow: 0 1px 4px #21190f20;
+}
+.annotation-popover {
+  width: 23rem;
+  max-height: min(28rem, 70dvh);
+  padding: 0;
+  border: 1px solid var(--an-line);
+  border-radius: 12px;
+  background: var(--an-bg);
+  color: var(--an-ink);
+  box-shadow: 0 10px 34px #21190f29;
+}
+.annotation-window-head {
+  border-block-end: 1px solid var(--an-line);
+  padding: 5px 9px 5px 12px;
+}
+.annotation-window-body { padding: 9px 12px 12px; }
+.annotation-inline .annotation-list { margin: 0; }
+.annotation-detail .annotation-card,
+.annotation-inline .annotation-card { padding: 0; border: 0; }
+.annotation-inline .annotation-card + .annotation-card {
+  border-block-start: 1px solid var(--an-line);
+  border-radius: 0;
+  padding-block-start: 9px;
+}
+[data-view="ws.annotations"] .label-search { margin-block-end: var(--sp-s); }
+.annotation-groups > section + section { margin-block-start: var(--sp-m); }
+.annotation-summary .lr-title { flex: 0 1 30%; }
+.annotation-summary .lr-line > :is(.annotation-excerpt, .annotation-preview) { flex: 1 1 0; }
+.annotation-summary .annotation-excerpt { color: var(--an-muted); }
+.annotation-update {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 5px;
+  vertical-align: .15em;
+  border-radius: 50%;
+  background: var(--an-accent);
+}
+.annotation-ui button:where(:not(.identity-select > button)) {
+  border: 1px solid var(--an-line);
+  border-radius: 6px;
+  background: var(--an-bg);
+  color: var(--an-ink);
+  font: inherit;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+.annotation-ui button:disabled { cursor: default; opacity: .65; }
+.annotation-ui button:not(:disabled):hover {
+  background: var(--an-active);
+  color: var(--an-accent);
+}
+.annotation-ui .annotation-primary {
+  color: var(--an-accent);
+  background: var(--an-active);
+}
+.annotation-ui button.annotation-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 27px;
+  height: 27px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--an-muted);
+  padding: 0;
+}
+.annotation-hint {
+  margin: 8px 0;
+  color: var(--an-muted);
+  overflow-wrap: anywhere;
+}
+.annotation-hint:empty, .annotation-error:empty { display: none; }
+.annotation-list { display: grid; gap: 9px; margin-block-start: 8px; }
+.annotation-card {
+  min-width: 0;
+  padding: 10px;
+  border: 1px solid var(--an-line);
+  border-radius: 9px;
+  background: var(--an-bg);
+  overflow-wrap: anywhere;
+}
+.annotation-heading, .annotation-controls, .annotation-entry-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.annotation-heading { justify-content: space-between; }
+.annotation-heading strong { min-width: 0; }
+.annotation-decision {
+  color: var(--an-muted);
+  font-size: 11px;
+}
+.annotation-card > blockquote, .annotation-create blockquote {
+  margin: 8px 0;
+  padding: 4px 7px;
+  border-inline-start: 2px solid var(--an-accent);
+  background: var(--an-field);
+  color: var(--an-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.annotation-meta, .annotation-entry-meta { color: var(--an-muted); font-size: 12px; }
+.annotation-meta { flex-wrap: wrap; }
+.annotation-meta a { color: var(--an-accent); }
+.annotation-entries { list-style: none; padding: 0; margin: 8px 0; }
+.annotation-entries > li + li { border-top: 1px solid var(--an-line); margin-top: 7px; padding-top: 7px; }
+.annotation-entry-controls {
+  display: flex;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.annotation-history { margin: 4px 0; color: var(--an-muted); font-size: 12px; }
+.annotation-history summary { cursor: pointer; }
+.annotation-history > ol { padding-inline-start: 14px; list-style: none; }
+.annotation-history > ol > li { margin: 5px 0; }
+.annotation-body { margin-block-start: 4px; overflow-wrap: anywhere; }
+.annotation-body .md > *, .annotation-body > pre { margin: 0; }
+.annotation-body .md > * + * { margin-block-start: 4px; }
+.annotation-body :is(ul, ol) { padding-inline-start: 1.5em; }
+.annotation-body blockquote { padding-inline-start: 8px; border-inline-start: 2px solid var(--an-line); color: var(--an-muted); }
+.annotation-body code { font-family: var(--font-mono, monospace); }
+.annotation-body :not(pre) > code { padding: 0 3px; border-radius: 3px; background: var(--an-field); }
+.annotation-body pre { padding: 6px 8px; border-radius: 5px; background: var(--an-field); overflow: auto; }
+.annotation-body a { color: var(--an-accent); text-decoration: underline; }
+.annotation-editor-buttons {
+  margin: 0;
+  border: 0;
+  padding: 0;
+  min-inline-size: 0;
+  flex-wrap: wrap;
+}
+.annotation-kind {
+  max-width: 100%;
+  border: 1px solid var(--an-line);
+  border-radius: 6px;
+  padding: 3px 5px;
+  background: var(--an-bg);
+  color: var(--an-ink);
+  font: inherit;
+}
+.annotation-editor .identity-select { margin-block: 0 6px; }
+.annotation-editor textarea {
+  box-sizing: border-box;
+  width: 100%;
+  margin: 5px 0;
+  padding: 5px 7px;
+  color: var(--an-ink);
+  background: var(--an-field);
+  border: 1px solid var(--an-line);
+  border-radius: 6px;
+  font: inherit;
+  resize: vertical;
+}
+.annotation-error { color: var(--an-muted); margin: 5px 0; white-space: pre-wrap; }
+.annotation-delivery:empty { display: none; }
+.annotation-delivery { margin-top: 7px; color: var(--an-muted); font-size: 12px; }
+.annotation-delivery-line { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.annotation-delivery-line + .annotation-delivery-line { margin-block-start: 5px; }
+.annotation-delivery-line .annotation-error { flex-basis: 100%; margin: 0; }
+::highlight(annotation-anchors) {
+  background-color: color-mix(in srgb, var(--accent, #175d85) 9%, transparent);
+  text-decoration: underline dotted color-mix(in srgb, var(--accent, #175d85) 58%, transparent);
+}

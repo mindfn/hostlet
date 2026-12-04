@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a bug in Hostlet core, adapters, or the web console
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start hostlet with ...
+        2. Create a topic and send ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, Node.js version (`node -v`), Hostlet version (`hostlet --version`), and adapter/plugin involved.
+      placeholder: "macOS 15.x / Node 24.x / hostlet 0.1.0-alpha.1 / adapter-codex"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs (redacted)
+      description: Paste relevant lines from `~/.hostlet/logs/` after removing any tokens, paths, or private info.
+      render: text

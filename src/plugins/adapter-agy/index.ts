@@ -1,0 +1,71 @@
+import { writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
+import { acpClientPlugin } from '@hostlet/adapter-kit';
+import type { Home } from 'hostlet/sdk';
+import * as sdk from 'hostlet/sdk';
+import { agyAccountArgs } from './command.ts';
+import { createAgyQuota } from './quota.ts';
+import { configuredLog, watchAgyFailure } from './terminal.ts';
+
+const AGY_CLEAN_AUTH_ENV = {
+  ANTIGRAVITY_GEMINI_DIR: undefined, ANTIGRAVITY_APP_DATA_DIR: undefined, ANTIGRAVITY_CONFIG_REL_DIR: undefined,
+  AGY_ADC_AUTH: undefined, GEMINI_API_KEY: undefined, GOOGLE_API_KEY: undefined,
+  AGY_LLM_GATEWAY_API_KEY: undefined, AGY_ACP_ENABLE_GATEWAY_AUTH: undefined, AGY_CDE_SEAMLESS_AUTH: undefined,
+  GOOGLE_APPLICATION_CREDENTIALS: undefined, GOOGLE_GENAI_USE_VERTEXAI: undefined,
+};
+
+/** A prompt sent during an agy turn takes over its remaining output and final result (verified on 1.5.16 and 1.5.20). */
+export const agyAdapterPlugin = (home: Home) => acpClientPlugin(
+  sdk,
+  {
+    id: 'agy', title: 'Gemini', command: 'agy', args: ['acp'],
+    quotaAccountEnv: ['HOME', 'USERPROFILE', 'GEMINI_HOME', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...Object.keys(AGY_CLEAN_AUTH_ENV)],
+    append: 'supersede',
+    memberTemplate: { name: 'Pollux', color: { primary: '#2B3A8C' }, avatarPath: '/avatars/agy.svg', options: { handoffAt: 0.85 } },
+    icon: '/clients/agy.svg',
+    accountArgs: agyAccountArgs,
+    account: {
+      env: (dir) => ({
+        GEMINI_HOME: join(dir, '.gemini'), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
+        ...AGY_CLEAN_AUTH_ENV,
+      }),
+      credentialFile: (dir) => join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+      // Layout under GEMINI_HOME as agy 1.x writes it: conversations and per-conversation artifacts, and its own logs.
+      storage: () => [
+        { path: '.gemini/antigravity-cli/conversations', kind: 'sessions' },
+        { path: '.gemini/antigravity-cli/brain', kind: 'sessions' },
+        { path: '.gemini/antigravity-cli/log', kind: 'log' },
+      ],
+      login: (env) => ['agy', 'acp', '--login', ...agyAccountArgs(env)],
+      // The native CLI checks for a remote terminal before launching the OS opener; it still prints the full OAuth link.
+      loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/auth', env: { SSH_TTY: 'hostlet' } },
+    },
+    inputExcludesCache: true,
+    quota: createAgyQuota(home.storage.temporary),
+    prepare({ command, cwd }) {
+      const [, ...args] = command;
+      const configured = configuredLog(args);
+      if (configured !== undefined) {
+        return configured ? { watchFailure: watchAgyFailure(resolve(cwd, configured), false) } : {};
+      }
+      const launchesAgy = args.includes('acp') && /^agy(?:\.exe|\.cmd)?$/i.test(basename(command[0]));
+      if (!launchesAgy || args.includes('--')) return {};
+      const temp = home.storage.temporary('agy-acp');
+      const log = join(temp.path, 'acp.log');
+      try {
+        writeFileSync(log, '', { flag: 'wx', mode: 0o600 });
+      } catch (error) {
+        temp.release();
+        throw error;
+      }
+      return {
+        command: [...command, '--log-file', log],
+        temp,
+        watchFailure: watchAgyFailure(log, true),
+      };
+    },
+  },
+  '通过 agy acp 接 Gemini（Antigravity 的命令行）。模型、思考强度和模式由客户端列出。支持向运行中的回合追加输入，最新请求接管该回合的后续输出与终态。',
+);
+
+export default agyAdapterPlugin;

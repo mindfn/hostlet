@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import type { Usage } from '../src/core/types.ts';
+import { testHost, until } from './helpers.ts';
+
+test('usage groups ended attempts by the host calendar, includes missing fields and uses saved client attribution', async (test) => {
+  const previousZone = process.env.TZ;
+  process.env.TZ = 'America/Los_Angeles';
+  test.after(() => {
+    if (previousZone === undefined) delete process.env.TZ;
+    else process.env.TZ = previousZone;
+  });
+  const t = await testHost();
+  test.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const first = t.topics.create({ title: 'First topic' });
+  const second = t.topics.create({ title: 'Second topic' });
+  const db = t.host.runtime.get('store').db;
+  const session = db.prepare('INSERT INTO sessions (topic_id, member_id, session_id, adapter, updated_at) VALUES (?, ?, ?, ?, ?)');
+  // The recorded adapter remains authoritative even after the current member changes clients.
+  // Two different topic/member pairs may have an identical string supplied by their respective clients.
+  session.run(first.id, ann.id, 'client-session', 'echo', 1);
+  session.run(second.id, bob.id, 'client-session', 'plain', 2);
+  const bill = db.prepare(`INSERT INTO a2a_turns
+    (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at, session_id, model, trace, usage)
+    VALUES (?, ?, ?, ?, 'host', ?, ?, ?, ?, ?, ?, ?)`);
+  let id = 0;
+  function attempt(at: string | null, usage: Usage, {
+    topicId = first.id, memberId = ann.id, clientSession = 'client-session', model = 'actual-A', status = 'completed', replyId = 'reply',
+  }: { topicId?: string; memberId?: string; clientSession?: string | null; model?: string | null; status?: string; replyId?: string } = {}) {
+    bill.run('bill-' + ++id, topicId, memberId, status, replyId, Date.parse('2026-03-08T07:00:00Z'), at && Date.parse(at),
+      clientSession, model, JSON.stringify({ parts: [], read: [] }), JSON.stringify(usage));
+  }
+  attempt('2026-03-08T07:59:59.999Z', { inputTokens: 9999 });
+  attempt('2026-03-08T08:00:00Z', { inputTokens: 100, outputTokens: 30, cachedReadTokens: 90, cachedWriteTokens: 0 }, { status: 'failed' });
+  attempt('2026-03-08T09:00:00Z', { inputTokens: 900, outputTokens: 10, cachedReadTokens: 90 });
+  attempt('2026-03-08T10:10:00Z', { inputTokens: 500, outputTokens: 0 }, { clientSession: 'old-session', model: null, replyId: 'silent' });
+  attempt('2026-03-08T11:00:00Z', { cachedReadTokens: 25, cachedWriteTokens: 3 }, { clientSession: null, model: 'actual-B', status: 'interrupted' });
+  attempt('2026-03-08T12:00:00Z', { totalTokens: 100000, contextUsed: 999 }, { topicId: second.id, clientSession: 'client-session' });
+  attempt('2026-03-09T06:59:59.999Z', { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0 },
+    { topicId: second.id, memberId: bob.id, status: 'canceled' });
+  attempt('2026-03-09T07:00:00Z', { inputTokens: 99999 });
+  attempt(null, { inputTokens: 999999 }, { status: 'running' });
+
+  const date = 'from=2026-03-08&to=2026-03-08';
+  const entry = t.host.runtime.get('entry');
+  const url = t.host.url + '/api/ops/usage';
+  const read = async (filters = '') => {
+    const reply = await fetch(url + '?' + date + filters);
+    assert.equal(reply.status, 200, await reply.clone().text());
+    return reply.json();
+  };
+  const report = await read();
+  assert.deepEqual(report.range, {
+    from: '2026-03-08', to: '2026-03-08', since: Date.parse('2026-03-08T08:00:00Z'),
+    until: Date.parse('2026-03-09T07:00:00Z'), timeZone: 'America/Los_Angeles',
+  });
+  assert.deepEqual(report.total, {
+    turns: 6, inputTokens: 1500, outputTokens: 40, cachedReadTokens: 205, cachedWriteTokens: 3, cacheHitRate: 0.18,
+    coverage: { any: 5, inputTokens: 4, outputTokens: 4, cachedReadTokens: 4, cachedWriteTokens: 3, cacheHitRate: 2 },
+  });
+  assert.deepEqual(report.groups.map(({ id, turns }: { id: string; turns: number }) => [id, turns]), [['', 3], ['echo', 2], ['plain', 1]]);
+  assert.deepEqual(report.unrecordedClient, { turns: 3, lastDay: '2026-03-08' });
+  assert.deepEqual((await read('&client=echo')).unrecordedClient, { turns: 0, lastDay: null });
+  const zero = report.groups[2];
+  assert.deepEqual([zero.inputTokens, zero.outputTokens, zero.cachedReadTokens, zero.cachedWriteTokens, zero.cacheHitRate], [0, 0, 0, 0, null]);
+  const unknown = (await read('&client=&model=&groupBy=member')).groups[0];
+  assert.deepEqual([unknown.id, unknown.label, unknown.turns, unknown.cachedReadTokens], [ann.id, 'Ann', 1, null]);
+  assert.deepEqual((await read('&groupBy=topic')).groups.map(({ label }: { label: string }) => label), ['First topic', 'Second topic']);
+  assert.equal((await read('&groupBy=day&day=2026-03-08&model=actual-A&memberId=' + ann.id + '&topicId=' + first.id)).groups[0].turns, 2);
+  assert.equal((await read('&day=2026-03-09')).total.turns, 0);
+  assert.deepEqual((await read('&client=echo&groupBy=model')).groups.map(({ id }: { id: string }) => id), ['actual-A']);
+  const cutoff = await read('&before=' + Date.parse('2026-03-08T09:00:00Z'));
+  assert.equal(cutoff.total.turns, 1);
+  assert.equal(cutoff.total.cachedWriteTokens, 0);
+  assert.equal((await fetch(url + '?from=2026-02-30&to=2026-03-08')).status, 400);
+  assert.equal((await fetch(url + '?from=2026-03-09&to=2026-03-08')).status, 400);
+  const filters = { from: '2026-03-08', to: '2026-03-08', client: '', model: '', groupBy: 'member' };
+  assert.deepEqual(await entry.invoke('ops.usage', filters), await read('&client=&model=&groupBy=member'));
+
+  const ancestor = t.topics.create({ title: 'Ancestor' });
+  t.topics.update(first.id, { parentId: ancestor.id });
+  const child = t.topics.create({ title: 'Child', parentId: first.id });
+  const grandchild = t.topics.create({ title: 'Grandchild', parentId: child.id });
+  for (const [topic, tokens] of [[ancestor, 1000], [child, 40], [grandchild, 60]] as const) {
+    attempt('2026-03-08T12:00:00Z', { inputTokens: tokens }, { topicId: topic.id });
+  }
+  const scope = '&groupBy=topic&scopeTopicId=' + first.id;
+  const current = await read(scope);
+  assert.deepEqual([current.total.turns, current.total.inputTokens], [4, 1500]);
+  assert.deepEqual(current.choices.topic.map(({ id }: { id: string }) => id), [first.id]);
+  const subtree = await read(scope + '&scope=subtree');
+  assert.deepEqual([subtree.total.turns, subtree.total.inputTokens], [6, 1600]);
+  assert.deepEqual(subtree.groups.map(({ id }: { id: string }) => id), [child.id, first.id, grandchild.id]);
+  assert.equal((await read(scope + '&scope=subtree&topicId=' + grandchild.id)).total.inputTokens, 60);
+  assert.equal((await read(scope + '&scope=subtree&topicId=' + ancestor.id)).total.turns, 0);
+  assert.deepEqual(await read(scope + '&scope=all'), await read('&groupBy=topic'));
+
+  const before = await read();
+  const catalog = join(t.home, 'verified-clients.json');
+  const exact = { turnId: 'bill-4', topicId: first.id, memberId: ann.id, sessionId: 'old-session', adapter: 'claude' };
+  writeFileSync(catalog, JSON.stringify({ recoverable: [
+    exact, exact,
+    { ...exact, turnId: 'bill-5' },
+    { ...exact, turnId: 'bill-3', sessionId: 'client-session' },
+    { ...exact, turnId: 'bill-6', topicId: second.id, sessionId: 'client-session' },
+    { ...exact, turnId: 'bill-6', topicId: second.id, sessionId: 'client-session', adapter: 'plain' },
+  ] }));
+  const script = fileURLToPath(new URL('../scripts/import-turn-clients.mjs', import.meta.url));
+  const runImport = (...args: string[]) =>
+    JSON.parse(execFileSync(process.execPath, [script, join(t.home, 'hostlet.db'), catalog, ...args], { encoding: 'utf8' }));
+  const preview = runImport();
+  assert.deepEqual([preview.eligible, preview.written, preview.alreadyRecorded], [1, 0, 0]);
+  assert.deepEqual(preview.skipped, [{ turnId: 'bill-5', reason: 'identity mismatch' }]);
+  assert.deepEqual(preview.conflicts, [
+    { turnId: 'bill-6', source: 'catalog' },
+    { turnId: 'bill-3', source: 'recorded', existing: 'echo', proposed: 'claude' },
+  ]);
+  assert.deepEqual(await read(), before);
+  assert.equal(runImport('--apply').written, 1);
+  const after = await read();
+  assert.deepEqual(after.total, before.total);
+  assert.equal(after.unrecordedClient.turns, before.unrecordedClient.turns - 1);
+  assert.deepEqual(after.groups.filter(({ id }: { id: string }) => id === 'claude').map(({ inputTokens }: { inputTokens: number }) => inputTokens), [500]);
+  const repeated = runImport('--apply');
+  assert.deepEqual([repeated.eligible, repeated.written, repeated.alreadyRecorded], [0, 0, 1]);
+  writeFileSync(catalog, JSON.stringify({ recoverable: [{ ...exact, adapter: 'plain' }] }));
+  const conflict = runImport('--apply');
+  assert.equal(conflict.written, 0);
+  assert.deepEqual(conflict.conflicts, [{ turnId: exact.turnId, source: 'recorded', existing: 'claude', proposed: 'plain' }]);
+  assert.deepEqual(await read(), after);
+
+  t.members.remove(bob.id);
+  const removed = await read('&groupBy=member&memberId=' + bob.id);
+  assert.deepEqual(removed.choices.member.find((member: { id: string }) => member.id === bob.id), { id: bob.id, label: '' });
+  assert.deepEqual(removed.groups.map(({ label, turns }: { label: string; turns: number }) => [label, turns]), [['', 1]]);
+});
+
+test('a settled attempt retains the executing client when the member seals and replaces the session', async () => {
+  const first = await testHost();
+  const member = first.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = first.topics.create({ title: 'Client history', defaultMember: member.id });
+  first.say(topic.id, '@ann first attempt');
+  await until(() => first.a2a.turns(topic.id)[0]?.status === 'completed', 'first attempt to settle');
+  const old = first.a2a.turns(topic.id)[0]!;
+  assert.ok(old.sessionId);
+  await first.instances.seal(topic.id, member.id);
+  assert.equal(first.instances.storedSessionAdapter(topic.id, member.id, old.sessionId), undefined);
+  first.members.save({ ...member, adapter: 'plain' });
+  first.say(topic.id, '@ann second attempt');
+  await until(() => first.a2a.turns(topic.id).filter(turn => turn.status === 'completed').length === 2, 'second attempt to settle');
+  const next = first.a2a.turns(topic.id).find(turn => turn.id !== old.id)!;
+  assert.notEqual(next.sessionId, old.sessionId);
+  await first.close(true);
+
+  const reopened = await testHost(first.home);
+  const bills = [...reopened.a2a.settledUsage(0, Number.MAX_SAFE_INTEGER)];
+  assert.deepEqual(new Map(bills.map(bill => [bill.id, bill.client])), new Map([[old.id, 'echo'], [next.id, 'plain']]));
+  const report = await (await fetch(reopened.host.url + '/api/ops/usage')).json();
+  assert.deepEqual(report.groups.map(({ id, turns }: { id: string; turns: number }) => [id, turns]), [['echo', 1], ['plain', 1]]);
+  assert.equal(report.unrecordedClient.turns, 0);
+  await reopened.close();
+});

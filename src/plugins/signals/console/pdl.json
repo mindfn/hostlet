@@ -1,0 +1,802 @@
+{
+ "ns": "signals",
+ "i18n": {
+  "zh": {
+   "title": "信号",
+   "items": "讯息",
+   "sources": "信号源",
+   "today": "今天",
+   "yesterday": "昨天",
+   "earlier": "更早",
+   "emptyItems": "还没有讯息",
+   "emptySources": "还没有信号源",
+   "body": "正文",
+   "refreshBody": "刷新正文",
+   "moreBody": "查看更多",
+   "global": "全局",
+   "newChild": "新建子主题",
+   "directDiscuss": "直接讨论",
+   "moveSource": "修改归属主题",
+   "summary": "自动摘要",
+   "chooseSummaryMember": "选择本篇摘要的成员",
+   "summaryPending": "已请求 {0} 生成摘要",
+   "notes": "笔记",
+   "addNote": "添加笔记",
+   "editNote": "修改笔记",
+   "removeNote": "删除笔记",
+   "noNotes": "还没有笔记",
+   "loadingNotes": "正在读取笔记…",
+   "relatedTopics": "关联主题",
+   "newTopic": "新建主题",
+   "linkTopic": "关联已有主题",
+   "targetTopic": "选择主题",
+   "noRelated": "还没有关联主题",
+   "itemMissing": "这条讯息已不可用",
+   "schedule": "定时刷新",
+   "scheduleMissing": "未登记",
+   "defaultMember": "全局默认成员",
+   "topicMember": "主题整理成员",
+   "noMember": "无成员",
+   "inheritMember": "沿用全局默认",
+   "searchItems": "搜索讯息…",
+   "searchSources": "搜索信号源…",
+   "filterSource": "来源",
+   "filterState": "状态",
+   "stateNew": "新到",
+   "stateMarked": "已标记",
+   "stateDismissed": "已划掉",
+   "addSource": "添加信号源",
+   "removeSource": "移除信号源",
+   "sourceTopic": "归属主题",
+   "refreshAll": "刷新所有信号源",
+   "feedUrl": "RSS 或 Atom 地址",
+   "feedName": "名称（选填）",
+   "fetchError": "上次抓取失败",
+   "neverFetched": "尚未抓取",
+   "original": "打开原文",
+   "openPdf": "打开 PDF",
+   "mark": "标记",
+   "unmark": "取消标记",
+   "dismiss": "不看了",
+   "discussing": "讨论中",
+   "video": "视频",
+   "audio": "音频",
+   "image": "图片"
+  },
+  "en": {
+   "title": "Signals",
+   "items": "Items",
+   "sources": "Sources",
+   "today": "Today",
+   "yesterday": "Yesterday",
+   "earlier": "Earlier",
+   "emptyItems": "No items yet",
+   "emptySources": "No sources yet",
+   "body": "Article",
+   "refreshBody": "Refresh article",
+   "moreBody": "Read more",
+   "global": "Global",
+   "newChild": "New subtopic",
+   "directDiscuss": "Discuss in topic",
+   "moveSource": "Change topic",
+   "summary": "Automatic summary",
+   "chooseSummaryMember": "Select a member for this article's summary",
+   "summaryPending": "Summary requested from {0}",
+   "notes": "Notes",
+   "addNote": "Add note",
+   "editNote": "Edit note",
+   "removeNote": "Delete note",
+   "noNotes": "No notes yet",
+   "loadingNotes": "Loading notes…",
+   "relatedTopics": "Related topics",
+   "newTopic": "New topic",
+   "linkTopic": "Link an existing topic",
+   "targetTopic": "Choose a topic",
+   "noRelated": "No related topics yet",
+   "itemMissing": "This item is unavailable",
+   "schedule": "Scheduled refresh",
+   "scheduleMissing": "No scheduled task",
+   "defaultMember": "Global default member",
+   "topicMember": "Digest member for this topic",
+   "noMember": "No member",
+   "inheritMember": "Use global default",
+   "searchItems": "Search items…",
+   "searchSources": "Search sources…",
+   "filterSource": "Source",
+   "filterState": "State",
+   "stateNew": "New",
+   "stateMarked": "Starred",
+   "stateDismissed": "Dismissed",
+   "addSource": "Add source",
+   "removeSource": "Remove source",
+   "sourceTopic": "Owning topic",
+   "refreshAll": "Refresh all sources",
+   "feedUrl": "RSS or Atom URL",
+   "feedName": "Name (optional)",
+   "fetchError": "Last fetch failed",
+   "neverFetched": "Not fetched yet",
+   "original": "Open original",
+   "openPdf": "Open PDF",
+   "mark": "Star",
+   "unmark": "Unstar",
+   "dismiss": "Dismiss",
+   "discussing": "In discussion",
+   "video": "Video",
+   "audio": "Audio",
+   "image": "Image"
+  }
+ },
+ "topicViews": [
+  {
+   "id": "signals.inbox",
+   "title": "t:signals.title",
+   "icon": "inbox",
+   "places": [
+    "main",
+    "panel"
+   ],
+   "defaultPanel": "chat"
+  }
+ ],
+ "requests": {
+  "inbox": {
+   "path": "inbox",
+   "invalidateOn": [
+    "signals.changed",
+    "topic.updated",
+    "members.changed",
+    "schedule.changed"
+   ],
+   "query": {
+    "topicId": "host:currentTopic.id",
+    "scope": "state.scope",
+    "filter": "state.filter",
+    "source": "state.source",
+    "q": "state.q",
+    "selected": "state.selected",
+    "manage": "state.manage"
+   }
+  },
+  "mark": {
+   "path": "mark",
+   "method": "POST",
+   "body": {
+    "id": "@topicId",
+    "item": "@item",
+    "on": "@markOn"
+   }
+  },
+  "dismiss": {
+   "path": "dismiss",
+   "method": "POST",
+   "body": {
+    "id": "@topicId",
+    "item": "@item"
+   }
+  },
+  "discuss": {
+   "path": "discuss",
+   "method": "POST",
+   "body": {
+    "id": "@topicId",
+    "item": "@item"
+   }
+  },
+  "link": {
+   "path": "link",
+   "method": "POST",
+   "body": {
+    "id": "@id",
+    "item": "@item",
+    "topicId": "@topicId"
+   }
+  },
+  "summarize": {
+   "path": "summarize",
+   "method": "POST",
+   "body": {
+    "id": "@id",
+    "item": "@item",
+    "member": "@member"
+   }
+  }
+ },
+ "rows": {
+  "signals.item": {
+   "layout": "two",
+   "key": "@id",
+   "title": "@title",
+   "sub": {
+    "sep": " · ",
+    "parts": [
+     "@source",
+     "@topicLabel",
+     {
+      "of": "@at",
+      "fmt": "at"
+     },
+     {
+      "text": "t:signals.discussing",
+      "when": "@discussing"
+     },
+     {
+      "of": "@mediaKind",
+      "map": {
+       "video": "t:signals.video",
+       "audio": "t:signals.audio",
+       "image": "t:signals.image",
+       "pdf": "PDF"
+      }
+     }
+    ]
+   },
+   "inline": [
+    {
+     "icon": "star",
+     "tip": "t:signals.mark",
+     "when": {
+      "of": "@state",
+      "map": {
+       "marked": true
+      }
+     }
+    }
+   ],
+   "cur": "@selected",
+   "act": "plugin:signals/selectItem",
+   "args": {
+    "id": "@id"
+   }
+  },
+  "signals.source": {
+   "layout": "two",
+   "key": "@id",
+   "title": "@name",
+   "sub": {
+    "sep": " · ",
+    "parts": [
+     "@url",
+     {
+      "text": "t:signals.fetchError",
+      "when": "@error"
+     },
+     {
+      "text": "@error",
+      "tone": "warn",
+      "when": "@error"
+     },
+     {
+      "of": "@fetchedAt",
+      "fmt": "at",
+      "when": [
+       "!@error",
+       "@fetchedAt"
+      ]
+     },
+     {
+      "text": "t:signals.neverFetched",
+      "when": [
+       "!@error",
+       "!@fetchedAt"
+      ]
+     }
+    ]
+   },
+   "acts": [
+    {
+     "icon": "pen",
+     "label": "t:signals.moveSource",
+     "act": "plugin:signals/moveSource",
+     "args": {
+      "inboxId": "$.inboxId",
+      "id": "@id",
+      "topicId": "@topicId"
+     },
+     "when": "@editable"
+    },
+    {
+     "icon": "delete",
+     "label": "t:signals.removeSource",
+     "act": "plugin:signals/removeSource",
+     "args": {
+      "id": "@id",
+      "topicId": "@topicId"
+     },
+     "when": "@editable"
+    }
+   ]
+  }
+ },
+ "views": {
+  "signals.inbox": {
+   "vm": "plugin:signals/workbench",
+   "blocks": [
+    {
+     "type": "toolbar",
+     "when": "!$.detailOpen",
+     "items": [
+      {
+       "type": "seg",
+       "value": "$.tab",
+       "act": "plugSet",
+       "args": {
+        "k": "tab"
+       },
+       "options": [
+        {
+         "v": "items",
+         "label": "t:signals.items"
+        },
+        {
+         "v": "sources",
+         "label": "t:signals.sources"
+        }
+       ]
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "button",
+       "label": {
+        "of": "$.allTopics",
+        "map": {
+         "true": "t:signals.refreshAll",
+         "_": "t:common.refresh"
+        }
+       },
+       "icon": "refresh",
+       "iconOnly": true,
+       "act": "plugin:signals/refresh",
+       "args": {
+        "allTopics": "$.allTopics"
+       },
+       "when": [
+        "$.editable",
+        "$.hasSources"
+       ]
+      },
+      {
+       "type": "button",
+       "label": "t:signals.addSource",
+       "icon": "plus",
+       "iconOnly": true,
+       "act": "plugin:signals/addSource",
+       "args": {
+        "inboxId": "$.inboxId"
+       },
+       "when": [
+        "$.showSources",
+        "$.editable"
+       ]
+      }
+     ]
+    },
+    {
+     "type": "component",
+     "use": "labelSearch",
+     "props": "$.search",
+     "when": "!$.detailOpen"
+    },
+    {
+     "type": "list",
+     "id": "signals-items",
+     "scroll": true,
+     "groups": "$.groups",
+     "row": "signals.item",
+     "empty": "t:signals.emptyItems",
+     "when": [
+      "!$.showSources",
+      "!$.detailOpen"
+     ]
+    },
+    {
+     "type": "component",
+     "use": "breadcrumbs",
+     "props": "$.trail",
+     "when": "$.detailOpen"
+    },
+    {
+     "type": "empty",
+     "text": "t:signals.itemMissing",
+     "when": "$.detailMissing"
+    },
+    {
+     "type": "split",
+     "variant": "aside",
+     "scroll": "panes",
+     "when": "$.detail",
+     "picked": "$.detail.id",
+     "left": [
+      {
+       "type": "head",
+       "variant": "detail",
+       "title": "$.detail.title",
+       "sub": {
+        "parts": [
+         "$.detail.source",
+         "$.detail.topicLabel",
+         {
+          "of": "$.detail.at",
+          "fmt": "at"
+         }
+        ],
+        "sep": " · "
+       }
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:signals.original",
+         "act": "openUrl",
+         "args": {
+          "url": "$.detail.originalUrl"
+         }
+        },
+        {
+         "type": "button",
+         "label": "t:signals.openPdf",
+         "act": "openUrl",
+         "args": {
+          "url": "$.detail.pdf"
+         },
+         "when": "$.detail.pdf"
+        },
+        {
+         "type": "grow"
+        },
+        {
+         "type": "button",
+         "label": {
+          "of": "$.detail.marked",
+          "map": {
+           "true": "t:signals.unmark",
+           "_": "t:signals.mark"
+          }
+         },
+         "act": "plugin",
+         "args": {
+          "request": "mark",
+          "topicId": "$.detail.itemTopicId",
+          "item": "$.detail.id",
+          "markOn": {
+           "of": "$.detail.marked",
+           "map": {
+            "true": false,
+            "_": true
+           }
+          }
+         },
+         "when": "$.detail.editable",
+         "disabled": "$.pending"
+        },
+        {
+         "type": "button",
+         "label": "t:signals.dismiss",
+         "act": "plugin",
+         "args": {
+          "request": "dismiss",
+          "topicId": "$.detail.itemTopicId",
+          "item": "$.detail.id"
+         },
+         "when": [
+          "$.detail.editable",
+          "!$.detail.dismissed"
+         ],
+         "disabled": "$.pending"
+        }
+       ]
+      },
+      {
+       "type": "component",
+       "use": "media",
+       "props": "$.detail.player",
+       "when": "$.detail.player"
+      },
+      {
+       "type": "section",
+       "title": "t:signals.body",
+       "keep": true,
+       "actions": [
+        {
+         "type": "button",
+         "label": "t:signals.refreshBody",
+         "icon": "refresh",
+         "iconOnly": true,
+         "act": "plugin:signals/readItem",
+         "args": {
+          "item": "$.detail.id",
+          "topicId": "$.detail.itemTopicId",
+          "refresh": true
+         },
+         "when": "$.detail.editable",
+         "disabled": "$.detail.reading",
+         "busy": "$.detail.reading"
+        }
+       ],
+       "blocks": [
+        {
+         "type": "text",
+         "variant": "para",
+         "text": "$.detail.text",
+         "when": [
+          "!$.detail.reader",
+          "$.detail.text"
+         ]
+        },
+        {
+         "type": "toolbar",
+         "when": [
+          "!$.detail.reader",
+          "$.detail.canRead"
+         ],
+         "items": [
+          {
+           "type": "grow"
+          },
+          {
+           "type": "button",
+           "label": "t:signals.moreBody",
+           "icon": "down",
+           "link": true,
+           "act": "plugin:signals/readItem",
+           "args": {
+            "item": "$.detail.id",
+            "topicId": "$.detail.itemTopicId"
+           },
+           "disabled": "$.detail.reading"
+          },
+          {
+           "type": "grow"
+          }
+         ]
+        },
+        {
+         "type": "view",
+         "id": "ws.file",
+         "data": "$.detail.reader",
+         "when": "$.detail.reader"
+        }
+       ]
+      }
+     ],
+     "right": [
+      {
+       "type": "section",
+       "title": "t:signals.relatedTopics",
+       "blocks": [
+        {
+         "type": "toolbar",
+         "items": [
+          {
+           "type": "button",
+           "label": "$.detail.newTopicLabel",
+           "icon": "plus",
+           "act": "plugin",
+           "args": {
+            "request": "discuss",
+            "topicId": "$.detail.itemTopicId",
+            "item": "$.detail.id"
+           },
+           "when": [
+            "!$.detail.discussing",
+            "$.detail.editable"
+           ],
+           "disabled": "$.pending"
+          },
+          {
+           "type": "button",
+           "label": "t:signals.directDiscuss",
+           "icon": "chat",
+           "act": "plugin:signals/directDiscuss",
+           "args": {
+            "item": "$.detail.id",
+            "topicId": "$.detail.directTopicId"
+           },
+           "when": "$.detail.directTopicId"
+          },
+          {
+           "type": "button",
+           "label": "t:signals.linkTopic",
+           "icon": "link",
+           "act": "plugin:signals/linkTopic",
+           "args": {
+            "inboxId": "$.inboxId",
+            "topicId": "$.detail.itemTopicId",
+            "item": "$.detail.id"
+           },
+           "disabled": "$.pending"
+          }
+         ]
+        },
+        {
+         "type": "list",
+         "id": "signals-related",
+         "from": "$.detail.related",
+         "empty": "t:signals.noRelated",
+         "row": {
+          "layout": "record",
+          "key": "@id",
+          "title": "@title",
+          "act": "openTopic",
+          "args": {
+           "id": "@id"
+          }
+         }
+        }
+       ]
+      },
+      {
+       "type": "section",
+       "title": "t:signals.summary",
+       "keep": true,
+       "actions": [
+        {
+         "type": "button",
+         "label": "$.detail.summaryLabel",
+         "icon": "down",
+         "tip": "t:signals.chooseSummaryMember",
+         "when": "$.detail.canSummarize",
+         "disabled": "$.pending",
+         "items": [
+          {
+           "from": "$.detail.summaryOptions",
+           "item": {
+            "label": "@name",
+            "act": "plugin:signals/summarize",
+            "args": {
+             "item": "$.detail.id",
+             "topicId": "$.detail.itemTopicId",
+             "member": "@id"
+            }
+           }
+          }
+         ]
+        },
+        {
+         "type": "text",
+         "variant": "meta",
+         "text": "$.detail.summaryLabel",
+         "when": "!$.detail.canSummarize"
+        }
+       ],
+       "blocks": [
+        {
+         "type": "text",
+         "variant": "meta",
+         "text": "$.detail.summaryPendingLabel",
+         "when": "$.detail.summaryPending"
+        },
+        {
+         "type": "text",
+         "variant": "meta",
+         "when": "$.detail.aiSummary",
+         "parts": {
+          "parts": [
+           "$.detail.summaryAuthor",
+           {
+            "of": "$.detail.aiSummary.at",
+            "fmt": "at"
+           }
+          ],
+          "sep": " · "
+         }
+        },
+        {
+         "type": "markdown",
+         "text": "$.detail.aiSummary.text",
+         "when": "$.detail.aiSummary"
+        }
+       ]
+      },
+      {
+       "type": "section",
+       "title": "t:signals.notes",
+       "when": "$.detail.notesOn",
+       "actions": [
+        {
+         "type": "button",
+         "label": "t:signals.addNote",
+         "icon": "plus",
+         "iconOnly": true,
+         "act": "plugin:signals/editNote",
+         "args": {
+          "item": "$.detail.id",
+          "topicId": "$.detail.itemTopicId",
+          "inboxId": "$.inboxId",
+          "resource": "$.detail.resource"
+         },
+         "when": "$.detail.editable"
+        }
+       ],
+       "blocks": [
+        {
+         "type": "list",
+         "id": "signals-notes",
+         "from": "$.detail.notes",
+         "empty": "$.detail.notesHint",
+         "row": {
+          "layout": "record",
+          "key": "@id",
+          "title": {
+           "of": "@stamp",
+           "fmt": "at"
+          },
+          "acts": [
+           {
+            "icon": "pen",
+            "label": "t:signals.editNote",
+            "act": "plugin:signals/editNote",
+            "args": {
+             "inboxId": "$.inboxId",
+             "note": "@id",
+             "entryId": "@entryId",
+             "text": "@text"
+            },
+            "when": "@editable"
+           },
+           {
+            "icon": "delete",
+            "label": "t:signals.removeNote",
+            "act": "plugin:signals/removeNote",
+            "args": {
+             "inboxId": "$.inboxId",
+             "note": "@id"
+            },
+            "when": "@editable"
+           }
+          ],
+          "more": [
+           {
+            "type": "markdown",
+            "text": "@text"
+           }
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "view",
+     "id": "schedule.taskSettings",
+     "data": "$.management.schedule",
+     "when": "$.management"
+    },
+    {
+     "type": "view",
+     "id": "config.group",
+     "data": {
+      "scope": "plugin:signals"
+     },
+     "when": "$.management"
+    },
+    {
+     "type": "list",
+     "id": "signals-sources",
+     "scroll": true,
+     "groups": "$.sourceGroups",
+     "row": "signals.source",
+     "group": {
+      "title": "@title",
+      "more": {
+       "label": "@memberLabel",
+       "act": "plugin:signals/setMember",
+       "args": {
+        "scope": "topic",
+        "topicId": "@topicId",
+        "member": "@digestBy"
+       },
+       "when": "@editable"
+      }
+     },
+     "empty": "t:signals.emptySources",
+     "when": "$.showSources"
+    }
+   ]
+  }
+ }
+}

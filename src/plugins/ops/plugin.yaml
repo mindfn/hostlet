@@ -1,0 +1,63 @@
+pluginId: ops
+foundation: true
+console: console/
+name: 运维看板
+description:
+  default: 用量、额度、近期性能指标与详细追踪。
+  translations:
+    zh: 用量、额度、近期性能指标与详细追踪。
+    en: Usage, quotas, recent performance metrics, and detailed tracing.
+approvalRisk:
+  default: 详细追踪会记录宿主与页面的性能诊断数据，配置端点后还会向外导出。
+  translations:
+    zh: 详细追踪会记录宿主与页面的性能诊断数据，配置端点后还会向外导出。
+    en: Detailed tracing records host and page diagnostics and exports them externally when an endpoint is configured.
+configuration:
+  - key: metrics
+    kind: boolean
+    default: false
+    label:
+      default: 采集近期指标
+      translations:
+        zh: 采集近期指标
+        en: Collect recent metrics
+    description:
+      default: 记录宿主请求与控制台页面的耗时、重画和慢样本，保存在本机供运维看板查询。
+      translations:
+        zh: 记录宿主请求与控制台页面的耗时、重画和慢样本，保存在本机供运维看板查询。
+        en: Record host request and console page timings, redraws, and slow samples locally for the operations dashboard.
+  - key: trace
+    kind: boolean
+    default: false
+    label:
+      default: 采集详细追踪
+      translations:
+        zh: 采集详细追踪
+        en: Collect detailed traces
+    description:
+      default: 记录宿主与页面的详细性能诊断追踪；配置端点后还会向外导出。
+      translations:
+        zh: 记录宿主与页面的详细性能诊断追踪；配置端点后还会向外导出。
+        en: Record detailed host and page performance diagnostics; they are exported externally when an endpoint is configured.
+    approvalRisk:
+      default: 详细追踪会记录宿主与页面的性能诊断数据，配置端点后还会向外导出。
+      translations:
+        zh: 详细追踪会记录宿主与页面的性能诊断数据，配置端点后还会向外导出。
+        en: Detailed tracing records host and page diagnostics and exports them externally when an endpoint is configured.
+  - key: otlpEndpoint
+    kind: url
+    label:
+      default: OTLP/HTTP 导出地址
+      translations:
+        zh: OTLP/HTTP 导出地址
+        en: OTLP/HTTP export endpoint
+    description:
+      default: 详细追踪的 OTLP/HTTP JSON 接收地址。留空表示只保存在本机；清空已有值表示停止外发。
+      translations:
+        zh: 详细追踪的 OTLP/HTTP JSON 接收地址。留空表示只保存在本机；清空已有值表示停止外发。
+        en: OTLP/HTTP JSON receiver for detailed traces. Empty keeps tracing local; clearing an existing value stops exporting.
+    approvalRisk:
+      default: 配置端点后，详细追踪诊断数据会持续发送到该外部地址。
+      translations:
+        zh: 配置端点后，详细追踪诊断数据会持续发送到该外部地址。
+        en: When configured, detailed diagnostic traces are continuously sent to this external endpoint.

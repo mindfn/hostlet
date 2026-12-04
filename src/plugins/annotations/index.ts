@@ -1,0 +1,299 @@
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  array, HttpError, locatorField, newId, object, parseResource, resourceField, resourceWithin,
+  validateLocator,
+} from 'hostlet/sdk';
+import type { Locator, Member, Plugin, ResourceRef, Schema, Topic } from 'hostlet/sdk';
+import { annotationFollowups } from './followups.ts';
+
+const kinds = ['comment', 'review'] as const;
+const outcomes = ['accepted', 'rejected'] as const;
+type Outcome = typeof outcomes[number];
+type Decision = { outcome: Outcome; by: string; at: number };
+type Revision = { by: string; role: Member['kind']; body: string; at: number };
+type Entry = Revision & { id: string; editedBy?: string; editedAt?: number; history?: Revision[] };
+type Card = {
+  id: string; topicId: string; resource: ResourceRef; excerpt: string; entries: Entry[];
+} & ({ kind: 'comment'; locator?: Locator } | { kind: 'review'; locator: Locator; decision?: Decision });
+
+const FILE = 'annotations.json';
+const MAX_ANNOTATION_BODY = 16 * 1024;
+const PATH = '/api/topics/:id/annotations';
+const id = { type: 'string' } as const;
+const scopes = ['topic', 'lineage', 'all'] as const;
+type ListQuery = {
+  topicId: string; scope?: typeof scopes[number]; resource?: string;
+};
+const annotationId = { type: 'string', description: '批注编号' } as const;
+const entryId = { type: 'string', description: '条目编号' } as const;
+const to = array({ type: 'string', member: true, description: '追问的成员' });
+const kind = { type: 'string', enum: [...kinds], description: 'comment：批注，默认。review：可接受或拒绝的审阅意见。' } satisfies Schema;
+const outcome = { type: 'string', enum: [...outcomes] } satisfies Schema;
+const body = { type: 'string', description: '条目正文' } as const;
+const json = (value: unknown) => JSON.stringify(value);
+const structural = (topic: Topic) => json([topic.parentId, topic.archivedAt, topic.deletedAt, topic.refs, topic.members, topic.defaultMember]);
+
+function bodyText(value: string) {
+  const text = value.trim();
+  if (!text) throw new HttpError(400, '请填写批注正文');
+  if (Buffer.byteLength(text) > MAX_ANNOTATION_BODY) throw new HttpError(413, '批注正文最多 16 KB');
+  return text;
+}
+
+const annotations: Plugin = {
+  name: 'annotations',
+  title: '批注',
+  about: '在产物和项目文件的选区上与成员共同补充，在主题中回看批注。',
+  group: '主题页',
+  needs: ['entry', 'topics', 'members', 'works', 'push', 'config', 'a2a'],
+  start(ctx) {
+    ctx.hook('topic.records', () => 'annotations.json');
+    const entry = ctx.get('entry'), topics = ctx.get('topics'), members = ctx.get('members'), works = ctx.get('works'), push = ctx.get('push');
+    ctx.effect(entry.files('/annotations/ui/', fileURLToPath(new URL('./console', import.meta.url))));
+    const books = new Map<string, Map<string, Card>>();
+    const structures = new Map<string, string>();
+    const publish = (topicId?: string) => push.send('annotations.changed', topicId ? { topicId } : {});
+    const followups = annotationFollowups(ctx, publish);
+    const author = (id: string) => members.get(id)?.name || id;
+
+    const need = (id: string, writable = false) => {
+      const topic = topics.get(id);
+      if (!topic || topic.deletedAt !== null) throw new HttpError(404, '没有这个主题');
+      if (writable && topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+      return topic;
+    };
+    const cardsOf = (topic: Topic) => books.get(topic.id) ?? new Map<string, Card>();
+    const save = (topic: Topic, cards: Map<string, Card>) => {
+      const path = join(topic.dir, FILE), temp = path + '.tmp';
+      try {
+        writeFileSync(temp, JSON.stringify([...cards.values()], null, 2) + '\n');
+        renameSync(temp, path);
+      } catch (error) {
+        rmSync(temp, { force: true });
+        throw error;
+      }
+      books.set(topic.id, cards);
+    };
+    const change = (topic: Topic, card: Card, writer?: Member) => {
+      const next = new Map(cardsOf(topic)).set(card.id, card);
+      save(topic, next);
+      if (writer) followups.wrote(card.id, writer);
+      publish(topic.id);
+      return card;
+    };
+    const erase = (topic: Topic, id: string) => {
+      const next = new Map(cardsOf(topic));
+      if (!next.delete(id)) return;
+      save(topic, next);
+      followups.remove(id);
+      publish(topic.id);
+    };
+    for (const topic of topics.all()) {
+      structures.set(topic.id, structural(topic));
+      const path = join(topic.dir, FILE);
+      if (existsSync(path)) {
+        const cards = JSON.parse(readFileSync(path, 'utf8')) as Card[];
+        books.set(topic.id, new Map(cards.map((card) => [card.id, card])));
+      }
+    }
+
+    ctx.on('resource.changed', (event) => {
+      for (const [topicId, cards] of books) {
+        const matches = [...cards.values()].filter(({ resource }) => resourceWithin(resource, event.resource));
+        if (!matches.length) continue;
+        if (event.kind === 'moved') {
+          const next = new Map(cards);
+          for (const card of matches) {
+            const resource = (event.nextResource + card.resource.slice(event.resource.length)) as ResourceRef;
+            next.set(card.id, { ...card, resource });
+          }
+          save(topics.get(topicId)!, next);
+        }
+        publish(topicId);
+      }
+    });
+    ctx.on('topic.updated', ({ topic }) => {
+      const prior = structures.get(topic.id), next = structural(topic);
+      structures.set(topic.id, next);
+      if (prior !== undefined && prior !== next) publish();
+    });
+    ctx.on('topic.purged', ({ topicIds }) => {
+      for (const id of topicIds) {
+        books.delete(id);
+        structures.delete(id);
+      }
+      publish();
+    });
+    ctx.on('members.changed', () => publish());
+    ctx.on('config.changed', ({ scope, key }) => { if (scope === 'settings' && key === 'a2a.defaultMember') publish(); });
+
+    const read = (topic: Topic, id: string) => {
+      const card = cardsOf(topic).get(id);
+      if (!card) throw new HttpError(404, '这个批注不在了');
+      return card;
+    };
+    const entryAt = (card: Card, id: string) => {
+      const at = card.entries.findIndex((entry) => entry.id === id);
+      if (at < 0) throw new HttpError(404, '这个批注条目不在了');
+      return at;
+    };
+    const present = (topic: Topic, card: Card, candidates = followups.candidates(topic)) => {
+      const view = works.open(topic, card.resource);
+      const address = !view ? parseResource(card.resource) : undefined;
+      const delivery = followups.present(topic.id, card.id);
+      return {
+        ...card, available: !!view, title: view?.title ?? (address && address.kind !== 'work' ? basename(address.path) : card.resource),
+        readOnly: topic.archivedAt !== null,
+        ...(card.kind === 'review' && card.decision ? { decision: { ...card.decision, author: author(card.decision.by) } } : {}),
+        entries: card.entries.map((one) => ({
+          ...one, author: author(one.by),
+          ...(one.editedBy ? { editedByName: author(one.editedBy) } : {}),
+          ...(one.history ? { history: one.history.map((revision) => ({ ...revision, author: author(revision.by) })) } : {}),
+        })),
+        followup: { options: candidates.options, defaultId: followups.defaultTarget(card.entries, candidates) },
+        ...(delivery ? { delivery } : {}),
+      };
+    };
+    const askFor = (topic: Topic, card: Card, actor: Member, to?: string[]) => {
+      const discussion = present(topic, card);
+      followups.ask(topic, discussion, actor, to);
+      return { ...discussion, delivery: followups.present(topic.id, card.id) };
+    };
+    const section = { id, annotationId };
+    const comment = { ...section, entryId };
+    ctx.effect(entry.group('annotations', '产物与项目文件的笔记、批注和审阅意见。按所属主题读写。'));
+    ctx.effect(entry.op({
+      name: 'annotations.list', about: '列出主题范围内的整篇笔记、选区批注与审阅意见。可按资源地址筛选。',
+      input: object({
+        topicId: { ...id, description: '主题编号' },
+        scope: { type: 'string', enum: [...scopes], description: 'topic：当前主题；lineage：当前主题及父主题；all：全部主题。默认 topic。' },
+        resource: resourceField,
+      }, ['topicId']),
+      http: ['GET', '/api/annotations'], topic: 'topicId', agent: true, text: ({ cards }) => json(cards),
+      run({ topicId, scope = 'topic', resource }: ListQuery) {
+        const topic = need(topicId);
+        const view = resource === undefined ? undefined : works.open(topic, resource);
+        const document = view && { id: view.resource, label: view.title };
+        const cards = topics.scopeIds(topicId, scope).flatMap((id) => {
+          const records = books.get(id);
+          if (!records?.size) return [];
+          const owner = topics.get(id)!;
+          const candidates = followups.candidates(owner);
+          return [...records.values()]
+            .filter((card) => resource === undefined || card.resource === resource)
+            .map((card) => present(owner, card, candidates));
+        }).sort((a, b) => b.entries[0]!.at - a.entries[0]!.at);
+        return { cards, document };
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.read', about: '按原批注编号读取卡片及全部条目。',
+      input: object(section, ['id', 'annotationId']), http: ['GET', PATH + '/:annotationId'], topic: 'id', agent: true, text: json,
+      run({ id, annotationId }) {
+        const topic = need(id);
+        return present(topic, read(topic, annotationId));
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.create', about: '在资源上写笔记。有 locator 时写选区批注或审阅意见。',
+      input: object({ id, resource: resourceField,
+        locator: { ...locatorField, description: '选区定位。整篇笔记省略，审阅意见必填。' },
+        excerpt: { type: 'string' }, body, kind }, ['id', 'resource', 'body']),
+      http: ['POST', PATH], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
+      run({ id, resource, locator, excerpt, body, kind = 'comment' }, caller) {
+        const topic = need(id, true);
+        const anchor = locator && Object.keys(locator).length ? locator : undefined;
+        validateLocator(anchor);
+        if (kind === 'review' && !anchor) throw new HttpError(400, '审阅意见要有原文定位');
+        const view = works.open(topic, resource);
+        if (!view) throw new HttpError(404, '找不到这份产物或文件');
+        if (anchor && !view.capabilities.annotatable) throw new HttpError(400, '当前查看器未声明批注能力');
+        const actor = caller.member ?? members.people()[0]!;
+        const source = anchor ? { kind, locator: anchor } as const : { kind: 'comment' } as const;
+        return present(topic, change(topic, {
+          id: newId('ann'), topicId: id, resource: view.resource, ...source,
+          excerpt: anchor ? (excerpt ?? anchor.text ?? '').slice(0, 600) : '',
+          entries: [{ id: newId('ent'), by: actor.id, role: actor.kind, body: bodyText(body), at: Date.now() }],
+        }));
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.append', about: '向批注卡追加一条。ask 为 true 时保存后追问成员。投递失败后可用 annotations.ask 重试。',
+      input: object({ ...section, body, ask: { type: 'boolean' }, to }, ['id', 'annotationId', 'body']),
+      http: ['POST', PATH + '/:annotationId/entries'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
+      run({ id, annotationId, body, ask, to }, caller) {
+        const topic = need(id, true), card = read(topic, annotationId), actor = caller.member ?? members.people()[0]!;
+        const item = { id: newId('ent'), by: actor.id, role: actor.kind, body: bodyText(body), at: Date.now() };
+        const updated = change(topic, { ...card, entries: [...card.entries, item] }, actor);
+        return ask ? askFor(topic, updated, actor, to) : present(topic, updated);
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.ask', about: '在已有批注卡上追问成员或重试投递，沿用现有条目。',
+      input: object({ ...section, to }, ['id', 'annotationId']),
+      http: ['POST', PATH + '/:annotationId/ask'], topic: 'id', agent: true, text: json,
+      run({ id, annotationId, to }, caller) {
+        const topic = need(id, true), actor = caller.member ?? members.people()[0]!;
+        return askFor(topic, read(topic, annotationId), actor, to);
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.edit_entry', about: '订正一条批注正文，并保留改前的版本。',
+      input: object({ ...comment, body }, ['id', 'annotationId', 'entryId', 'body']),
+      http: ['PATCH', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, maxBody: 2 * MAX_ANNOTATION_BODY, text: json,
+      run({ id, annotationId, entryId, body }, caller) {
+        const topic = need(id, true), card = read(topic, annotationId), at = entryAt(card, entryId);
+        const one = card.entries[at]!, updated = bodyText(body);
+        if (updated === one.body) return present(topic, card);
+        const actor = caller.member ?? members.people()[0]!;
+        const prior: Revision = {
+          body: one.body, by: one.editedBy ?? one.by, at: one.editedAt ?? one.at,
+          role: one.editedBy ? members.get(one.editedBy)?.kind ?? 'agent' : one.role,
+        };
+        const entries = card.entries.with(at, {
+          ...one, body: updated, editedBy: actor.id, editedAt: Date.now(), history: [...(one.history ?? []), prior],
+        });
+        return present(topic, change(topic, { ...card, entries }, actor));
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.remove_entry', about: '删除一条批注正文。最后一条移除时删除整张卡。',
+      input: object(comment, ['id', 'annotationId', 'entryId']),
+      http: ['DELETE', PATH + '/:annotationId/entries/:entryId'], topic: 'id', agent: true, text: json,
+      run({ id, annotationId, entryId }) {
+        const topic = need(id, true), card = read(topic, annotationId), at = entryAt(card, entryId);
+        const entries = card.entries.toSpliced(at, 1);
+        if (entries.length) change(topic, { ...card, entries });
+        else erase(topic, annotationId);
+        return { id: annotationId, entryId };
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.decide', about: '接受或拒绝审阅意见，记录操作者及时间。',
+      input: object({ ...section, outcome }, ['id', 'annotationId', 'outcome']),
+      http: ['PATCH', PATH + '/:annotationId'], topic: 'id', agent: true, text: json,
+      run({ id, annotationId, outcome }: { id: string; annotationId: string; outcome: Outcome }, caller) {
+        const topic = need(id, true), card = read(topic, annotationId);
+        if (card.kind !== 'review') throw new HttpError(400, '只有审阅意见可以接受或拒绝');
+        if (card.decision) {
+          if (card.decision.outcome !== outcome) throw new HttpError(409, '这条审阅意见已有决定');
+          return present(topic, card);
+        }
+        const actor = caller.member ?? members.people()[0]!;
+        return present(topic, change(topic, { ...card, decision: { outcome, by: actor.id, at: Date.now() } }));
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'annotations.remove', about: '从本主题删除一张批注卡。',
+      input: object(section, ['id', 'annotationId']), http: ['DELETE', PATH + '/:annotationId'], topic: 'id', agent: true,
+      run({ id, annotationId }) {
+        erase(need(id, true), annotationId);
+        return { id: annotationId };
+      },
+    }));
+  },
+};
+
+export default annotations;

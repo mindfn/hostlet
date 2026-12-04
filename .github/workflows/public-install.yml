@@ -1,0 +1,130 @@
+name: Public install
+# After a release, install what users get from npm and the anonymous GitHub Release on native runners.
+# Run it from the Actions tab or with: gh workflow run public-install.yml [-f version=0.1.0]
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Expected version (empty means whatever npm latest is; the latest Release must match it)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  RELEASE: https://github.com/mindfn/hostlet/releases/latest
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Compare npm latest and the latest Release
+        id: version
+        env:
+          EXPECTED: ${{ inputs.version }}
+        run: |
+          npm_version=$(npm view hostlet@latest version --registry=https://registry.npmjs.org)
+          release_url=$(curl -fsSL --proto '=https' -o /dev/null -w '%{url_effective}' "$RELEASE")
+          release_version=${release_url##*/tag/v}
+          echo "npm latest: $npm_version; latest Release: $release_url"
+          expected=${EXPECTED:-$npm_version}
+          [ "$npm_version" = "$expected" ] || { echo "npm latest is $npm_version, expected $expected." >&2; exit 1; }
+          [ "$release_version" = "$expected" ] || { echo "The latest Release is $release_url, expected v$expected." >&2; exit 1; }
+          echo "version=$expected" >> "$GITHUB_OUTPUT"
+
+  install:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        source: [npm, release]
+    name: ${{ matrix.source }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      # The install check from the released tag; the package itself comes only from npm or the Release.
+      - uses: actions/checkout@v7
+        with:
+          ref: v${{ needs.resolve.outputs.version }}
+          persist-credentials: false
+          sparse-checkout: |
+            package.json
+            scripts/check-install.mjs
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Block GitHub CLI so the Release must download anonymously
+        shell: bash
+        run: |
+          stub="$RUNNER_TEMP/no-gh"
+          mkdir -p "$stub"
+          printf '#!/bin/sh\necho "gh must not be used" >&2\nexit 97\n' > "$stub/gh"
+          printf '@echo gh must not be used 1>&2\r\n@exit /b 97\r\n' > "$stub/gh.cmd"
+          chmod +x "$stub/gh"
+          echo "$stub" >> "$GITHUB_PATH"
+
+      - name: npm install hostlet@latest
+        if: matrix.source == 'npm' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          export npm_config_prefix="$RUNNER_TEMP/prefix-npm"
+          cd "$(mktemp -d)"
+          npm install --global --registry=https://registry.npmjs.org hostlet@latest
+          "$npm_config_prefix/bin/hostlet" --version
+          "$npm_config_prefix/bin/hostlet" doctor
+      - name: curl install.sh | sh
+        if: matrix.source == 'release' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          export npm_config_prefix="$RUNNER_TEMP/prefix-release"
+          unset GH_TOKEN GITHUB_TOKEN
+          cd "$(mktemp -d)"
+          curl -fsSL --proto '=https' "$RELEASE/download/install.sh" | sh
+          "$npm_config_prefix/bin/hostlet" --version
+          "$npm_config_prefix/bin/hostlet" doctor
+
+      - name: npm.cmd install hostlet@latest (Windows PowerShell 5.1)
+        if: matrix.source == 'npm' && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          $env:npm_config_prefix = Join-Path $env:RUNNER_TEMP 'prefix npm'
+          Set-Location (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'cwd npm')).FullName
+          npm.cmd install --global --registry=https://registry.npmjs.org hostlet@latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:npm_config_prefix 'hostlet.cmd') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:npm_config_prefix 'hostlet.cmd') doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: irm install.ps1 | iex (Windows PowerShell 5.1)
+        if: matrix.source == 'release' && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5) { throw "Expected Windows PowerShell 5.1, got $($PSVersionTable.PSVersion)" }
+          $PSVersionTable.PSVersion.ToString()
+          $env:npm_config_prefix = Join-Path $env:RUNNER_TEMP 'prefix release'
+          Remove-Item Env:GH_TOKEN, Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          Set-Location (New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP 'cwd release')).FullName
+          irm "$env:RELEASE/download/install.ps1" | iex
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:npm_config_prefix 'hostlet.cmd') --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $env:npm_config_prefix 'hostlet.cmd') doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check the installed version, browser, terminal and restart
+        shell: bash
+        run: |
+          prefix="$RUNNER_TEMP/prefix-${{ matrix.source }}"
+          [ "$RUNNER_OS" = Windows ] && prefix="$RUNNER_TEMP/prefix ${{ matrix.source }}"
+          [ "$(node -p "require('./package.json').version")" = "$VERSION" ]
+          node scripts/check-install.mjs "$prefix"

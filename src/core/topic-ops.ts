@@ -1,0 +1,513 @@
+import { topicOrder } from './topic-index.ts';
+import type { Ctx } from '../runtime/runtime.ts';
+import { HttpError, type Op } from './entry.ts';
+import { ltext } from './i18n.ts';
+import { OWNER_ID } from './members.ts';
+import { stripMentionMarks } from './mentions.ts';
+import { array, object, type Schema } from './ops.ts';
+import { topicText } from '../sdk/topic-text.ts';
+import { draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, type TopicAbout, type TreeChange } from './topics.ts';
+import { dirRefSchema as dirRef, isDirRef, isTopicRef, topicRefSchema as topicRef, topicSchema } from './types.ts';
+import type { Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
+
+/** Where a topic sits when it is under none. */
+const ROOT = 'root';
+
+declare module '../runtime/runtime.ts' {
+  interface Events {
+    /** The latest member tidy of a topic. Every committed change remains in the tree log. */
+    'topic.tidied': { change: TreeChange; gained?: string[]; lost?: string[] };
+  }
+}
+
+const stringValue = { type: 'string' } as const;
+const numberValue = { type: 'number' } as const;
+const booleanValue = { type: 'boolean' } as const;
+const fields = topicSchema.properties;
+const { archivedAt, view: topicView } = fields;
+const editableTopic = {
+  title: fields.title, parentId: fields.parentId, tags: fields.tags, refs: fields.refs, pinned: fields.pinned, caps: fields.caps,
+  view: topicView,
+  // The tree log uses null for absent values, and undo restores them.
+  members: { ...fields.members, type: ['array', 'null'] }, defaultMember: { type: ['string', 'null'] },
+  archivedAt, deletedAt: fields.deletedAt,
+} as const;
+export const topicOutput = { ...topicSchema, properties: { ...fields, ...editableTopic } };
+const topicListOutput = array(object({ ...topicOutput.properties, unreadCount: { type: 'integer' } }, [...topicOutput.required, 'unreadCount']));
+
+const topicName = { id: stringValue, title: stringValue };
+const topicLink = object({ topicId: stringValue, title: stringValue, path: stringValue, summary: stringValue, archivedAt, note: stringValue },
+  ['topicId', 'title', 'path', 'summary', 'archivedAt']);
+const topicAboutOutput = object({
+  topic: topicOutput, path: array(object(topicName, ['id', 'title'])),
+  level: { type: 'integer' }, maxDepth: numberValue, summary: stringValue,
+  above: array(object({ ...topicName, dir: stringValue, summary: stringValue, archivedAt }, ['id', 'title', 'dir', 'summary', 'archivedAt'])),
+  children: array(object(topicName, ['id', 'title'])),
+  refs: array(dirRef),
+  topicRefs: array(topicLink), referencedBy: array(topicLink),
+}, ['topic', 'path', 'level', 'maxDepth', 'summary', 'above', 'children', 'refs', 'topicRefs', 'referencedBy']);
+
+const topicCapsOutput = array(object({
+  id: stringValue, title: stringValue, about: stringValue, group: stringValue, default: booleanValue,
+  on: booleanValue, own: { type: ['boolean', 'null'] }, blockedByPlugin: booleanValue,
+}, ['id', 'title', 'group', 'default', 'on', 'own']));
+const treeLogOutput = array(object({
+  id: stringValue, at: numberValue, by: stringValue, topicId: stringValue,
+  before: object(editableTopic), after: object(editableTopic), affected: array(stringValue),
+}, ['id', 'at', 'by', 'topicId', 'before', 'after']));
+const SUMMARY_SOFT_CHARS = 1500;
+const okOutput = object({ ok: { type: 'boolean', enum: [true] } }, ['ok']);
+const summarySetOutput = object({
+  ok: { type: 'boolean', enum: [true] },
+  warning: { type: 'string', description: '超过建议字数上限时的提醒；摘要仍已保存' },
+}, ['ok']);
+
+/**
+ * The tree of topics as operations: what the console does to it and what members do to it are these, each
+ * declared once. A member does them to the topic it is in (or one under it, where that is said); the five it uses
+ * most are tools of the group `topics` as well.
+ */
+export function topicOps(ctx: Ctx): void {
+  const entry = ctx.get('entry');
+  const topics = ctx.get('topics');
+  const config = ctx.get('config');
+  const op = <const I extends Schema>(decl: Op<I>) => ctx.effect(entry.op(decl));
+  const topicId = { type: 'string', description: '主题编号' } as const;
+  op({ name: 'channel.drafts', about: '列出所有主题未发送的草稿。', http: ['GET', '/api/drafts'], run: () => topics.drafts() });
+  op({
+    name: 'channel.drafts_topic', about: '列出一个主题下未发送的草稿（至多一条）。',
+    input: object({ id: topicId }, ['id']), http: ['GET', '/api/topics/:id/drafts'], run: ({ id }) => topics.draftsOf(requireTopic(topics, id).id),
+  });
+  op({
+    name: 'channel.draft', about: '读取一个主题的草稿、发送目标、引用和版本号。',
+    input: object({ id: topicId }, ['id']),
+    http: ['GET', '/api/topics/:id/draft'], run: ({ id }) => topics.draft(requireTopic(topics, id).id),
+  });
+  op({
+    name: 'channel.draft_save', about: '按版本号保存一个主题的草稿、发送目标和引用，版本不同时返回已存的内容。',
+    input: object({
+      id: topicId,
+      revision: { type: 'integer', minimum: 0 },
+      text: { type: 'string' },
+      replyTo: { type: ['string', 'null'] as const, description: '楼内回复目标消息编号' },
+      quote: { type: ['string', 'null'] as const, description: '主线显式引用目标消息编号' },
+      refs: array(draftRefSchema),
+    }, ['id', 'revision']),
+    http: ['PUT', '/api/topics/:id/draft'],
+    run: ({ id, revision, text = '', replyTo = null, quote = null, refs = [] }) =>
+      topics.saveDraft(requireTopic(topics, id).id, revision, text, { replyTo, quote, refs }),
+  });
+  op({
+    name: 'channel.draft_clear', about: '清空一个主题的草稿。',
+    input: object({ id: topicId }, ['id']),
+    http: ['DELETE', '/api/topics/:id/draft'], run: ({ id }) => { topics.clearDraft(requireTopic(topics, id).id); },
+  });
+
+  const tool = (name: string) => ({ server: 'hostlet', name });
+  ctx.effect(entry.group('topics', '主题树、归档与垃圾桶，摘要、引用、能力开关、改动记录和撤销'));
+
+  const need = (id: string): Topic => {
+    const found = topics.get(id);
+    if (!found || found.deletedAt !== null) throw new HttpError(404, `没有这个主题：${id}`);
+    return found;
+  };
+  const pathText = (id: string) => topics.path(id).map((t) => t.title).join(' › ');
+  const topicLabel = (id: string) => {
+    const topic = topics.get(id);
+    return topic ? `「${topic.title}」（${id}）` : id;
+  };
+  const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
+  const parentOf = (value: string | undefined): string | null | undefined => (value === undefined ? undefined : value === ROOT || value === '' ? null : value);
+  const capsOf = async (id: string) => {
+    const contributed = (await ctx.runtime.serial('topic.caps', { topicId: id })).flat().filter((cap) => !cap.id.startsWith('plugin:'));
+    return [...new Map([...contributed, ...topics.pluginCaps()].map((cap) => [cap.id, cap])).values()];
+  };
+  const capOn = (id: string, cap: Awaited<ReturnType<typeof capsOf>>[number]) =>
+    !cap.blockedByPlugin && topics.uses(id, cap.id, cap.default);
+  /** What a topic has from where it sits in the tree: the directories it can work in and the capabilities that are on. */
+  const given = async (id: string) => new Map([
+    ...topics.refsOf(id).map((ref) => [`dir:${ref.path}`, `目录 ${ref.path}`] as const),
+    ...(await capsOf(id)).filter((cap) => capOn(id, cap)).map((cap) => [cap.id, `${cap.group} ${cap.title}`] as const),
+  ]);
+  const only = (a: Map<string, string>, b: Map<string, string>) =>
+    [...a].filter(([key]) => !b.has(key)).map(([, label]) => label);
+  const lastTidy = new WeakMap<Topic, string>();
+  const tidied = (topic: Topic, change: TreeChange, had?: Map<string, string>) => {
+    // Remember the commit before any asynchronous capability lookup can let a later write pass it.
+    lastTidy.set(topic, change.id);
+    if (!had) return ctx.runtime.emit('topic.tidied', { change });
+    return given(topic.id).then((has) => {
+      if (lastTidy.get(topic) !== change.id) return;
+      ctx.runtime.emit('topic.tidied', { change, gained: only(has, had), lost: only(had, has) });
+    });
+  };
+
+  const id = { type: 'string' as const, description: '主题编号' };
+  const strings = (description?: string) => ({ type: 'array' as const, items: { type: 'string' as const }, ...(description ? { description } : {}) });
+  type RefLists = { refs?: string[]; topicRefs?: string[] };
+  const refsFrom = ({ refs, topicRefs }: RefLists, prior: TopicRef[] = []): TopicRefInput[] => {
+    const notes = new Map(prior.map((ref) => [refKey(ref), ref.note]));
+    const withNote = (ref: TopicRefInput): TopicRefInput => ({ ...ref, note: notes.get(refKey(ref)) });
+    return [
+      ...(refs ? refs.map((path) => withNote({ path })) : prior.filter(isDirRef)),
+      ...(topicRefs ? topicRefs.map((topicId) => withNote({ topicId })) : prior.filter(isTopicRef)),
+    ];
+  };
+
+  const navigationCursor = object({ rank: { type: 'integer' }, at: numberValue, id: stringValue }, ['rank', 'at', 'id']);
+  const navigationRow = (topic: Topic) => ({
+    topic, hasChildren: topic.archivedAt === null && topics.hasActiveChildren(topic.id),
+  });
+  op({
+    name: 'topics.navigation', about: '按父级读取有界的主题子级，或读取归档、查找结果、标签和指定主题的祖先。',
+    input: object({
+      view: { type: 'string', enum: ['tree', 'archive', 'search', 'recent', 'tags', 'lookup'] as const },
+      parents: array(object({ id: stringValue, cursor: navigationCursor }, ['id'])),
+      cursor: navigationCursor, q: stringValue, tag: stringValue, ids: strings(),
+    }),
+    http: ['POST', '/api/topics/navigation'], maxBody: 64 * 1024,
+    run({ view = 'tree', parents, cursor, q = '', tag = '', ids = [] }) {
+      const version = { ...topics.status.version(), treeVersion: topics.treeVersion() };
+      if (view === 'tags') return { ...version, tags: topics.tags() };
+      if (view === 'lookup') {
+        const found = new Map<string, Topic>();
+        for (const id of new Set(ids)) for (const topic of topics.path(id)) found.set(topic.id, topic);
+        return { ...version, items: [...found.values()].map(navigationRow) };
+      }
+      const wanted = parents ?? [{ id: '', cursor }];
+      if (wanted.length > 64) throw new HttpError(400, '一次最多读取 64 个父级');
+      const pages = wanted.map(({ id, cursor }) => {
+        const key = cursor ? [cursor.rank, cursor.at, cursor.id] as const : null;
+        const page = topics.page(view, id, q.trim().toLowerCase(), tag, key && [...key], 81);
+        const items = page.slice(0, 80).map(navigationRow);
+        const last = page.length > 80 && items.at(-1);
+        const next = last ? topicOrder(last.topic, view) : null;
+        return { parent: id, items, next: next && { rank: next[0], at: next[1], id: next[2] } };
+      });
+      const ancestors = new Map<string, Topic>();
+      if (view !== 'tree') {
+        for (const page of pages) for (const row of page.items) {
+          for (const topic of topics.path(row.topic.id).slice(0, -1)) ancestors.set(topic.id, topic);
+        }
+      }
+      return { ...version, pages, ancestors: [...ancestors.values()].map(navigationRow),
+        ...(view === 'tree' && wanted.some(({ id }) => !id) ? topics.navigationCounts() : {}) };
+    },
+  });
+  op({
+    name: 'topics.status', about: '读取主题路径及当前读者的稀疏状态快照。',
+    http: ['GET', '/api/topics/status'], run: () => topics.status.snapshot(),
+  });
+  op({
+    name: 'topics.list', workload: 'local', about: '查看整棵主题树，列出每个主题的标题、编号、标签和摘要第一行。',
+    output: topicListOutput, sdk: true,
+    http: ['GET', '/api/topics'], agent: true, tool: tool('topic_tree'),
+    run() {
+      const unread = ctx.get('a2a').unreadCounts(OWNER_ID);
+      return topics.list().map((topic) => ({ ...topic, unreadCount: unread.get(topic.id) ?? 0 }));
+    },
+    text(all: Topic[]) {
+      const lines: string[] = [];
+      const row = (t: Topic, label: string) => {
+        const summary = topics.summary(t.id).split(/\r?\n/)[0]!.slice(0, 120);
+        return `- ${label}（${t.id}）${t.tags.length ? ` #${t.tags.join(' #')}` : ''}${summary ? ` — ${summary}` : ''}`;
+      };
+      const active = all.filter((t) => t.archivedAt === null);
+      const walk = (parent: string | null, depth: number) => active.filter((t) => t.parentId === parent).sort((a, b) => a.createdAt - b.createdAt).forEach((t) => {
+        lines.push('  '.repeat(depth) + row(t, t.title));
+        walk(t.id, depth + 1);
+      });
+      walk(null, 0);
+      const archived = all.filter((t) => t.archivedAt !== null);
+      if (archived.length) lines.push('已归档', ...archived.map((t) => row(t, pathText(t.id))));
+      return lines.join('\n') || '（树上还没有主题）';
+    },
+  });
+  op({
+    name: 'topics.create', about: '开一个新主题。summary 是它的第一份摘要：它是干嘛的、要做成什么。',
+    input: object({
+      title: { type: 'string' }, parentId: { type: 'string', description: `放在哪个主题下面（主题编号）；填 ${ROOT} 是顶层` },
+      refs: strings('它用到的、在别处的目录'), topicRefs: strings('它引用的其他主题编号'),
+      tags: strings(), summary: { type: 'string', description: '主题的用途和期望交付，作为第一份摘要' },
+    }),
+    output: topicOutput, sdk: true,
+    http: ['POST', '/api/topics'], agent: true, topic: 'parentId', reach: 'any', tool: tool('topic_create'),
+    run(args: { title?: string; parentId?: string; tags?: string[]; summary?: string } & RefLists, caller) {
+      // A person may start one from a sentence, with no title yet; a member opens one for something it can name.
+      if (caller.member && !args.title?.trim()) throw new Error('要给新主题一个标题（title）');
+      return topics.create({
+        title: args.title, summary: args.summary, parentId: parentOf(args.parentId) ?? null, tags: args.tags, refs: refsFrom(args),
+        // Whoever opens a topic is who it falls to when something arrives there for nobody by name.
+        ...(caller.member ? { defaultMember: caller.member.id } : {}),
+      }, caller.member?.id);
+    },
+    text: (made: Topic) => `已开主题「${pathText(made.id)}」，编号 ${made.id}。`,
+  });
+  op({
+    name: 'topics.get', workload: 'local', about: '一个主题本身：标题、在谁下面、标签、引用的目录、谁在里面干活、主题目录。',
+    input: object({ id }, ['id']), output: topicOutput, sdk: true,
+    http: ['GET', '/api/topics/:id'], agent: true, topic: 'id', reach: 'any',
+    run: (args: { id: string }) => need(args.id),
+  });
+  op({
+    name: 'topics.update', about: '可改主题的标题、父主题、标签、引用的目录、成员和视图布局（view）。移动时它下面的主题一起挪。',
+    input: object({
+      id, title: { type: 'string' }, parentId: { type: 'string', description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 是顶层` }, tags: strings(),
+      refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
+      pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
+      members: { type: 'array', items: { type: 'string', member: true }, description: '在这个主题里干活的成员。空的就是所有成员' },
+      defaultMember: { type: 'string', member: true, description: '没点名的消息交给谁' },
+      view: {
+        type: ['object', 'null'] as const,
+        description: '主题的呈现视图（如 { main: "files", panel: "chat" }）；传 null 恢复默认对话视图。',
+        properties: {
+          main: { type: 'string' as const },
+          panel: { type: 'string' as const },
+          tabs: strings(),
+          preset: { type: 'string' as const },
+          args: { type: 'object' as const },
+        },
+      },
+    }, ['id']),
+    output: topicOutput, sdk: true,
+    http: ['PATCH', '/api/topics/:id'], agent: true, topic: 'id', reach: 'below', tool: tool('topic_update'),
+    approval: ({ id, parentId }) => {
+      const parent = parentOf(parentId);
+      return {
+        title: '修改主题', target: topicLabel(id),
+        ...(parent !== undefined ? { impact: `将主题放到${parent ? topicLabel(parent) + '下' : '顶层'}。移动时子主题随行，继承的引用和能力可能改变` } : {}),
+      };
+    },
+    async run({ id: which, title, parentId, refs, topicRefs, ...rest }: { id: string; title?: string; parentId?: string; tags?: string[]; pinned?: boolean; members?: string[]; defaultMember?: string; view?: TopicView | null } & RefLists, caller) {
+      const found = need(which);
+      const parent = parentOf(parentId);
+      const by = caller.member?.id;
+      const had = by && parent !== undefined && parent !== found.parentId ? await given(found.id) : undefined;
+      const { topic, change } = topics.updateWithChange(found.id, {
+        ...rest, ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
+        ...(refs || topicRefs ? { refs: refsFrom({ refs, topicRefs }, found.refs) } : {}),
+      }, by);
+      if (had && change?.after.parentId !== undefined) await tidied(topic, change, had);
+      return topic;
+    },
+    text: (changed: Topic) => `已改：「${pathText(changed.id)}」。`,
+  });
+  for (const [name, label, about] of [
+    ['archive', '归档', '归档一个主题和它下面活跃的主题。归档后可以浏览，宿主停止其中的回合、实例和后台任务。'],
+    ['unarchive', '取消归档', '将主题和它下面同批归档的主题恢复为活跃。上级主题仍归档时须先恢复上级。'],
+  ] as const) {
+    op({
+      name: `topics.${name}`, about,
+      output: topicOutput, sdk: true,
+      input: object({ id }, ['id']), http: ['POST', `/api/topics/:id/${name}`], agent: true, topic: 'id', reach: 'below', named: true,
+      targets: name === 'archive' ? ({ id }) => topics.archiveTargets(id).map((topic) => topic.id) : undefined,
+      approval: ({ id }) => {
+        const below = name === 'archive' ? topics.archiveTargets(id).slice(1) : [];
+        return {
+          title: `${label}主题`, target: topicLabel(id),
+          impact: name === 'archive'
+            ? ['停止归档主题中的回合、实例和后台任务', below.length && `同时归档：${below.map((topic) => topicLabel(topic.id)).join('、')}`].filter(Boolean).join('\n')
+            : '将主题和同批归档的子主题恢复为活跃',
+        };
+      },
+      run({ id }: { id: string }, caller) {
+        const found = need(id);
+        const change = topics[name](id, caller.member?.id);
+        if (change && caller.member) tidied(found, change);
+        return found;
+      },
+      text: (topic: Topic) => `已${label}：「${pathText(topic.id)}」。`,
+    });
+  }
+  op({
+    name: 'topics.remove', about: '把主题及其子主题移入垃圾桶。主题已在垃圾桶时重复执行也成功。可以在垃圾桶恢复，也可以用 topics.undo 撤销本批删除。',
+    input: object({ id }, ['id']),
+    output: object({ ...topicName, under: { type: 'integer' }, alreadyTrashed: { type: 'boolean', enum: [true] } }, ['id', 'title', 'under']), sdk: true,
+    http: ['DELETE', '/api/topics/:id'], agent: true, topic: 'id', reach: 'below', named: true,
+    approval: ({ id }) => ({
+      title: '删除主题', target: topicLabel(id),
+      impact: '将主题移入垃圾桶，可从垃圾桶恢复',
+      risk: '全部子主题会一并移入垃圾桶，相关回合、实例和后台任务将停止',
+    }),
+    run({ id }, caller) {
+      const found = topics.get(id);
+      if (!found) throw new HttpError(404, `没有这个主题：${id}`);
+      const { title } = found;
+      if (found.deletedAt !== null) return { id, title, under: 0, alreadyTrashed: true };
+      const change = topics.remove(id, caller.member?.id);
+      const under = change.affected!.length - 1;
+      if (caller.member) tidied(found, change);
+      return { id, title, under };
+    },
+    text({ title, under, alreadyTrashed }: { title: string; under: number; alreadyTrashed?: true }) {
+      if (alreadyTrashed) return `「${title}」已在垃圾桶。`;
+      return `已删掉「${title}」${under ? `和它下面的 ${under} 个主题` : ''}。`;
+    },
+  });
+  op({
+    name: 'topics.trash', about: '列出垃圾桶里的主题，含原路径、同批删除的子主题数及到期时间。',
+    http: ['GET', '/api/trash'], agent: true, run: () => topics.trash(),
+  });
+  op({
+    name: 'topics.trash_preview', about: '在垃圾桶里只读预览主题的摘要和最近消息。',
+    input: object({ id }, ['id']), http: ['GET', '/api/trash/:id/preview'],
+    run({ id }: { id: string }, caller) {
+      const topic = topics.get(id);
+      if (!topic || topic.deletedAt === null) throw new HttpError(404, '垃圾桶里没有这个主题');
+      return {
+        id, title: topic.title, summary: topics.summary(id),
+        originalPath: topics.path(id, true).map((part) => part.title).join(' › '),
+        messages: ctx.get('messages').forMember(caller.member?.id ?? OWNER_ID).page(id, { limit: 20 }).map(({ id, from, createdAt, content }) => ({
+          id, createdAt, who: from.kind === 'member' ? nameOf(from.id) : from.id, content: stripMentionMarks(content).slice(0, 4000),
+        })),
+      };
+    },
+  });
+  op({
+    name: 'topics.restore', about: '恢复垃圾桶里的主题及同批删除的后代。原位置不可用时恢复到顶层。',
+    input: object({ id }, ['id']), http: ['POST', '/api/trash/:id/restore'], agent: 'approve', topic: 'id', reach: 'any', named: true,
+    approval: ({ id }) => ({
+      title: '恢复主题', target: topicLabel(id), impact: '一并恢复同批删除的子主题。原位置不可用时放到顶层',
+    }),
+    run: ({ id }: { id: string }, caller) => topics.restore(id, caller.member?.id),
+  });
+  op({
+    name: 'topics.purge', about: '彻底删除垃圾桶里的一个主题及它在垃圾桶里的后代。此操作无法撤销。',
+    input: object({ id }, ['id']), http: ['DELETE', '/api/trash/:id'],
+    run: ({ id }: { id: string }) => ({ topicIds: topics.purge(id) }),
+  });
+  op({
+    name: 'topics.empty_trash', about: '彻底删除垃圾桶里的所有主题。此操作无法撤销。',
+    http: ['POST', '/api/trash/empty'], run: () => ({ topicIds: topics.emptyTrash() }),
+  });
+  // What the topics service knows about a topic, the HTTP way out; hooks read the same service in process.
+  op({
+    name: 'topics.about', about: '一个主题的全部说明：在树上的位置、摘要、上级主题的摘要、子主题、引用的目录、产物和主题目录。',
+    input: object({ id }, ['id']),
+    output: topicAboutOutput, sdk: true,
+    http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about'),
+    run: (args: { id: string }) => topics.describe(need(args.id).id),
+    text: async (about: TopicAbout) => topicText(about, await ctx.runtime.serial('topic.context', { topicId: about.topic.id })),
+  });
+  op({
+    name: 'topics.caps', about: '一个主题可以启用或停用的东西（skill、MCP 服务、工具组和主题能力）：每一项现在开没开（on），和这个主题自己说的（own，没说过是 null，跟着上面的主题）。',
+    input: object({ id }, ['id']), output: topicCapsOutput, sdk: true,
+    http: ['GET', '/api/topics/:id/caps'], agent: true, topic: 'id', reach: 'any',
+    async run(args: { id: string }) {
+      const found = need(args.id);
+      const caps = await capsOf(found.id);
+      return caps.map((cap) => ({ ...cap, on: capOn(found.id, cap), own: found.caps[cap.id] ?? null }));
+    },
+  });
+  op({
+    name: 'topics.cap_set', about: '在一个主题里启用或停用一项能力（id 用 topics.caps 里列的），它下面的主题跟着。on 填 null 是收回这个主题自己说的，重新跟着上面的主题。',
+    input: object({ topic: id, id: { type: 'string', description: '能力的编号，比如 plugin:travel、skill:review、tools:topics' }, on: { type: ['boolean', 'null'] } }, ['topic', 'id']),
+    output: topicOutput, sdk: true,
+    http: ['PUT', '/api/topics/:topic/caps'], agent: true, topic: 'topic',
+    run(args: { topic: string; id: string; on?: boolean | null }, caller) {
+      const found = need(args.topic);
+      if (args.id.startsWith('plugin:') && !topics.pluginCaps().some((cap) => cap.id === args.id)) {
+        throw new HttpError(400, '这个插件没有声明按主题开关');
+      }
+      const { [args.id]: _old, ...rest } = found.caps;
+      return topics.update(found.id, { caps: args.on === null || args.on === undefined ? rest : { ...rest, [args.id]: args.on } }, caller.member?.id);
+    },
+  });
+  const refFields = { id, path: { type: 'string' as const, description: '目录的完整路径' }, topicId: id, note: stringValue };
+  type RefArgs = { id: string; path?: string; topicId?: string; note?: string };
+  const refFrom = ({ path, topicId, note }: RefArgs): TopicRefInput => {
+    if (path !== undefined && topicId === undefined) return { path, note };
+    if (topicId !== undefined && path === undefined) return { topicId, note };
+    throw new Error('请在 path（目录）和 topicId（主题编号）中选填一个');
+  };
+  op({
+    name: 'topics.ref_add', about: '引用一个目录或另一个主题。path 和 topicId 选填一个，note 是备注。只有目录引用会继承给子主题。',
+    input: object(refFields, ['id']),
+    output: topicOutput, sdk: true,
+    http: ['POST', '/api/topics/:id/refs'], agent: true, topic: 'id', reach: 'own',
+    approval: ({ id, path, topicId }) => ({
+      title: '添加引用', target: topicLabel(id), impact: topicId ? `引用${topicLabel(topicId)}` : path,
+    }),
+    run(args: RefArgs, caller) {
+      const found = need(args.id);
+      const ref = refFrom(args);
+      const key = refKey(ref);
+      if (found.refs.some((r) => refKey(r) === key)) throw new Error(isDirRef(ref) ? '这个目录已经在了' : '这个主题已经引用了');
+      return topics.update(found.id, { refs: [...found.refs, ref] }, caller.member?.id);
+    },
+  });
+  op({
+    name: 'topics.ref_update', about: '更新本主题目录引用的实际路径，保留原来的引用编号。',
+    input: object({ id, refId: { type: 'string', description: '本主题目录引用的编号' }, path: refFields.path }, ['id', 'refId', 'path']),
+    output: topicOutput, sdk: true,
+    http: ['PATCH', '/api/topics/:id/refs/:refId'], agent: true, topic: 'id',
+    run({ id, refId, path }, caller) {
+      const found = need(id);
+      const ref = found.refs.filter(isDirRef).find((ref) => ref.refId === refId);
+      if (!ref) throw new HttpError(404, '本主题没有这个目录引用');
+      const target = refKey({ path });
+      if (found.refs.some((other) => other !== ref && refKey(other) === target)) throw new Error('这个目录已经在了');
+      return topics.update(id, { refs: found.refs.map((other) => other === ref ? { ...ref, path } : other) }, caller.member?.id);
+    },
+  });
+  op({
+    name: 'topics.ref_remove', about: '去掉当前主题自己的目录或主题引用。path 和 topicId 选填一个。',
+    input: object(refFields, ['id']),
+    output: topicOutput, sdk: true,
+    http: ['POST', '/api/topics/:id/refs/remove'], agent: true, topic: 'id',
+    run(args: RefArgs, caller) {
+      const found = need(args.id);
+      const key = refKey(refFrom(args));
+      return topics.update(found.id, { refs: found.refs.filter((r) => refKey(r) !== key) }, caller.member?.id);
+    },
+  });
+  op({
+    name: 'topics.summary_set',
+    about: '整份替换一个主题的摘要（当前状态的快照，不是往后追加）：只写用途、入口、稳定规则和当前卡点，不写进行中事项、待办安排或逐条进展；建议不超过 10 行或 1500 字，超过配置上限会拒绝保存。',
+    input: object({ id, text: { type: 'string' } }, ['id', 'text']),
+    output: summarySetOutput, sdk: true,
+    http: ['PUT', '/api/topics/:id/summary'], agent: true, topic: 'id', tool: tool('topic_summary'),
+    run(args: { id: string; text: string }, caller) {
+      const target = need(args.id);
+      const chars = args.text.trim().length;
+      const maxChars = config.get<number>('settings', SUMMARY_MAX_CHARS);
+      if (chars > maxChars) {
+        throw new HttpError(
+          400,
+          `摘要过长（${chars} 字，上限 ${maxChars} 字）：摘要是当前状态的快照，过程与历史进展请写进 RFC 或规划回执，精简后再保存。`,
+          undefined,
+          ltext('host.err.summaryTooLong', { chars, max: maxChars }),
+        );
+      }
+      topics.setSummary(target.id, args.text, caller.member?.id);
+      if (chars > SUMMARY_SOFT_CHARS) {
+        return {
+          ok: true as const,
+          warning: `摘要过长（${chars} 字，建议不超过 ${SUMMARY_SOFT_CHARS} 字）：摘要是当前状态的快照，请把过程与历史进展挪到 RFC 或规划回执后精简重写。`,
+        };
+      }
+      return { ok: true as const };
+    },
+    text: (result: { ok: true; warning?: string }) => (result?.warning ? `摘要已更新。提示：${result.warning}` : '摘要已更新。'),
+  });
+  op({
+    name: 'topics.log', about: '主题树最近的改动：谁、改了哪个主题的什么，每条有编号（撤销时用）。',
+    input: object({ limit: { type: 'number' } }), http: ['GET', '/api/tree/log'], agent: true,
+    output: treeLogOutput, sdk: true,
+    run: (args: { limit?: number }, caller) => topics.log(Math.min(args.limit ?? (caller.member ? 20 : 50), 200)),
+    text(log: TreeChange[]) {
+      // Who works in a topic is among what changes: said by @ name, as everything a member is told is.
+      const said = (part: object) => JSON.stringify(part, (_key, value) => { const member = typeof value === 'string' ? ctx.get('members').get(value) : undefined; return member ? `@${member.handle}` : value; });
+      return log.map((c) => `${c.id} ${new Date(c.at).toLocaleString()} ${nameOf(c.by)} 改了「${topics.get(c.topicId)?.title ?? c.topicId}」：${said(c.before)} → ${said(c.after)}`).join('\n') || '（没有改动）';
+    },
+  });
+  op({
+    name: 'topics.undo', about: '撤销主题树的一条改动（编号来自 topics.log）。按流水记录的批次恢复，范围外须提请审批。',
+    input: object({ id: { type: 'string', description: '改动的编号 chg_…' } }, ['id']), http: ['POST', '/api/tree/undo'], agent: true, reach: 'below',
+    output: okOutput, sdk: true,
+    approval: ({ id }) => ({ title: '撤销主题树改动', target: id, impact: '按流水记录撤销该批改动' }),
+    targets: ({ id }: { id: string }) => topics.undoTargets(id),
+    run: ({ id }: { id: string }, caller) => topics.undo(id, caller.member?.id),
+    text: () => '已撤销。',
+  });
+}

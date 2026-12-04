@@ -1,0 +1,639 @@
+{
+ "topicViews": [
+  {
+   "id": "plans",
+   "view": "ws.plans",
+   "title": "t:wsPlans.s01",
+   "icon": "bookmark",
+   "group": "code",
+   "about": "t:wsPlans.s02",
+   "places": [
+    "main",
+    "panel"
+   ]
+  }
+ ],
+ "rows": {
+  "plans.row": {
+   "layout": "two",
+   "key": "@id",
+   "title": "@title",
+   "titleWrap": { "of": "@attention", "map": { "true": "open" } },
+   "aside": [
+    [
+     { "dot": "run", "when": "@running" },
+     { "text": "@state", "variant": "meta" },
+     { "text": "@conditions", "variant": "meta", "when": "@conditions" }
+    ]
+   ],
+   "sub": [
+    {
+     "parts": "@sub",
+     "sep": " · "
+    }
+   ],
+   "acts": [
+    {
+     "icon": "edit",
+     "label": "t:wsPlans.edit",
+     "act": "plugin:plans/hlPlanEdit",
+     "args": {
+      "id": "@id"
+     }
+    },
+    {
+     "icon": "jump",
+     "label": "@goLabel",
+     "act": "hlGo",
+     "args": {
+      "a": "@go"
+     }
+    },
+    {
+     "icon": "check",
+     "label": "t:wsPlans.markDone",
+     "act": "plugin:plans/hlPlanDone",
+     "args": { "id": "@id" },
+     "when": "@canDone"
+    },
+    {
+     "icon": "pause",
+     "label": "t:wsPlans.suspend",
+     "act": "plugin:plans/hlPlanSuspend",
+     "args": { "id": "@id" },
+     "when": "@canSuspend"
+    },
+    {
+     "icon": "delete",
+     "label": "t:wsPlans.delete",
+     "act": "plugin:plans/hlPlanDrop",
+     "args": {
+      "id": "@id"
+     },
+     "why": {
+      "of": "@dropped",
+      "map": {
+       "true": "t:wsPlans.alreadyDropped"
+      }
+     }
+    }
+   ],
+   "expand": [
+    {
+     "type": "text",
+     "variant": "para",
+     "parts": [{ "parts": "@facts", "sep": " · " }],
+     "when": ["@open", "@facts"]
+    },
+    {
+     "type": "list",
+     "label": "@acceptanceLabel",
+     "inline": true,
+     "from": "@acceptance",
+     "when": "@hasAcceptance",
+     "row": {
+      "layout": "record",
+      "key": "@id",
+      "title": "@title",
+      "sub": "@sub"
+     }
+    },
+    {
+     "type": "list",
+     "label": "t:wsPlans.s07",
+     "inline": true,
+     "from": "@trail",
+     "when": "@open",
+     "row": {
+      "layout": "record",
+      "title": [{ "parts": "@parts", "sep": " · " }],
+      "act": {
+       "of": "@hasGo",
+       "map": {
+        "true": "hlGo"
+       }
+      },
+      "args": {
+       "a": "@go"
+      },
+      "acts": [
+       {
+        "icon": "jump",
+        "label": "t:wsPlans.s08",
+        "act": "hlGo",
+        "args": {
+         "a": "@go"
+        },
+        "when": "@go"
+       }
+      ]
+     }
+    },
+    {
+     "type": "disclosure",
+     "when": "@hasMentions",
+     "key": "@mentionKey",
+     "title": "@mentionLabel",
+     "blocks": [
+      {
+       "type": "list",
+       "inline": true,
+       "from": "@mentions",
+       "row": {
+        "layout": "record",
+        "title": [{ "parts": "@parts", "sep": " · " }],
+        "act": {
+         "of": "@hasGo",
+         "map": {
+          "true": "hlGo"
+         }
+        },
+        "args": {
+         "a": "@go"
+        },
+        "acts": [
+         {
+          "icon": "jump",
+          "label": "t:wsPlans.s08",
+          "act": "hlGo",
+          "args": {
+           "a": "@go"
+          },
+          "when": "@go"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "views": {
+  "hl.plans.overview": {
+   "vm": "plugin:plans/hlPlansOverview",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:wsPlans.overviewTitle",
+     "when": "$.visible",
+     "blocks": [
+      {
+       "type": "list",
+       "id": "hl-sec-plans",
+       "from": "$.items",
+       "row": "plans.row"
+      }
+     ]
+    }
+   ]
+  },
+  "page.plans": {
+   "vm": "plugin:plans/hlPlans",
+   "page": true,
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:wsPlans.s01",
+     "meta": "t:wsPlans.s03"
+    },
+    {
+     "type": "view",
+     "id": "hl.plans",
+     "data": "@"
+    }
+   ],
+   "route": "plans",
+   "space": "workspace",
+   "item": true,
+   "panel": "plans"
+  },
+  "ws.plans": {
+   "vm": "plugin:plans/hlPlans",
+   "blocks": [
+    {
+     "type": "view",
+     "id": "hl.plans",
+     "data": "@"
+    }
+   ]
+  },
+  "hl.plans": {
+   "blocks": [
+    {
+     "type": "toolbar",
+     "items": [
+      { "type": "seg", "from": "$.sections", "value": "$.section", "act": "plugin:plans/hlPlansSection" }
+     ]
+    },
+    {
+     "type": "toolbar",
+     "when": "$.itemsShown",
+     "items": [
+      {
+       "type": "component",
+       "use": "labelSearch",
+       "props": "$.search"
+      },
+      {
+       "type": "select",
+       "id": "hl-plan-group-by",
+       "label": "t:wsPlans.groupBy",
+       "options": "$.groupByOptions",
+       "value": "$.groupBy",
+       "change": "plugin:plans/hlPlansGroupBy",
+       "when": "$.list"
+      },
+      {
+       "type": "button",
+       "label": "$.switchView",
+       "act": "plugin:plans/hlPlansToggleView"
+      }
+     ]
+    },
+    {
+     "type": "toolbar",
+     "when": "$.itemsShown",
+     "items": [
+      {
+       "type": "seg",
+       "from": "$.filters",
+       "value": "$.state",
+       "act": "plugin:plans/hlPlansState"
+      }
+     ]
+    },
+    {
+     "type": "text",
+     "variant": "para",
+     "text": "t:wsPlans.fltAttention",
+     "when": ["$.itemsShown", "$.attention"]
+    },
+    {
+     "type": "text",
+     "variant": "para",
+     "text": "t:wsPlans.lineageCycle",
+     "when": "$.graph.cycle"
+    },
+    {
+     "type": "component",
+     "use": "graph",
+     "props": "$.graph",
+     "when": "$.graph"
+    },
+    {
+     "type": "list",
+     "id": "hl-plans",
+     "when": "$.list",
+     "scroll": true,
+     "groups": "$.groups",
+     "empty": "$.empty",
+     "row": "plans.row"
+    },
+    {
+     "type": "view",
+     "id": "config.group",
+     "when": "$.settingsShown",
+     "data": { "scope": "plugin:plans" }
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "overview",
+   "anchor": "overview.sections",
+   "at": "inside",
+   "priority": 10,
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "hl.plans.overview"
+     }
+    ]
+   }
+  }
+ ],
+ "ns": "wsPlans",
+ "i18n": {
+  "zh": {
+   "s01": "规划",
+   "overviewTitle": "进行中",
+   "stillRefreshing": "规划还在更新，请稍后再点编辑。",
+   "s02": "查看和安排主题里记下的规划",
+   "s03": "点一条规划可查看出处、交办和结项记录。",
+   "s05": "找规划：标题、出处、主题",
+   "s07": "经过",
+   "s08": "去这条消息",
+   "stLater": "记着",
+   "stDoing": "在做",
+   "stDone": "做完",
+   "stDropped": "不做了",
+   "sectionItems": "事项",
+   "sectionSettings": "设置",
+   "groupBy": "分组方式",
+   "groupByTopic": "按主题",
+   "groupByDocument": "按文档出处",
+   "groupNoDocument": "未关联文档",
+   "groupOpenCount": "待落实 {0}",
+   "fltPlanned": "规划",
+   "fltDoing": "进行中",
+   "fltClosed": "结项",
+   "fltAttention": "需关注",
+   "acceptElsewhere": "记录的通过不在目标宿主当前版本上",
+   "acceptTarget": "在 {0} 当前版本上验",
+   "stepAcceptanceAsked": "交验",
+   "goAcceptance": "跳转到结项验收卡",
+   "stepChecked": "验收",
+   "acceptBy_self": "自验",
+   "acceptBy_member": "成员验",
+   "acceptBy_owner": "机主验",
+   "acceptState_pending": "待验",
+   "acceptState_passed": "通过",
+   "acceptState_failed": "未通过",
+   "acceptEvidence": "{0} 份资料",
+   "acceptanceCount": "验收项 {0}/{1} 通过",
+   "fltAll": "全部",
+   "stepNoted": "记下",
+   "stepStarted": "开工或交办",
+   "stepDone": "做完了",
+   "stepDropped": "不做了",
+   "stepReopened": "改回记着",
+   "stepSourceCorrected": "订正出处",
+   "stepMentioned": "提到这条规划",
+   "notFound": "找不到这一条规划",
+   "doingIn": "在「{0}」做",
+   "goMessage": "去出处消息",
+   "goTopic": "去提出它的主题",
+   "pinned": "置顶",
+   "loading": "正在读取规划…",
+   "emptyFiltered": "没有符合的规划。",
+   "emptyAll": "还没有未了结的规划。待做事项和当轮接下的改动都可以在对话里请成员登记。",
+   "fieldTitle": "标题",
+   "dlgDropTitle": "不做「{0}」？",
+   "fieldWhy": "不做的原因",
+   "save": "保存",
+   "pickTopic": "选择主题",
+   "edit": "编辑规划",
+   "delete": "删除规划",
+   "alreadyDropped": "这条规划已标为「不做了」",
+   "drop": "不做了",
+   "description": "详细内容",
+   "descriptionHint": "整理要达成的目标、交付内容和已知条件",
+   "trigger": "触发条件",
+   "when": "什么时候做",
+   "dependencies": "依赖事项",
+   "prerequisites": "前置规划",
+   "pickPrerequisites": "选择前置规划",
+   "missingPrerequisite": "规划不可用",
+   "listView": "列表",
+   "lineageView": "谱系图",
+   "lineageCycle": "图中已有循环依赖，可在对应规划中修改前置。",
+   "lineageEmpty": "当前范围内没有规划依赖。",
+   "suspended": "暂时挂起",
+   "suspendedUntil": "暂时挂起 · 预计 {0} 恢复",
+   "resumeAt": "自动恢复时间",
+   "resumeAtHint": "仅在暂时挂起时生效；到点自动解除暂挂并按规则接续。",
+   "waitUntil": "预计 {0}",
+   "memberDisabled": "{0}（已停用）",
+   "source": "出处",
+   "documentSource": "出处文档",
+   "documentResource": "文档资源地址",
+   "documentSection": "文档章节（可选）",
+   "needDocumentResource": "填写章节时请选择文档资源地址。",
+   "goDocument": "打开出处文档",
+   "sourceMessageId": "出处消息编号",
+   "copySourceMessageId": "复制出处消息编号",
+   "recordedBy": "记录人",
+   "recordedAt": "登记时间",
+   "previousWhen": "原时间说明：{0}",
+   "dispatchMode": "执行方式",
+   "dispatchNew": "新开子主题",
+   "dispatchExisting": "在已有主题继续",
+   "dispatchTopic": "执行时继续的主题",
+   "dispatchParent": "新主题的父主题",
+   "planHome": "规划的归属主题",
+   "dispatchMember": "预设承接成员",
+   "topicRouting": "按主题分派",
+   "needDispatchTopic": "请选择执行时要继续的主题。",
+   "state": "状态",
+   "workTopic": "当前承接主题",
+   "assignee": "当前负责成员",
+   "homeTopic": "归属主题",
+   "reason": "状态变化的原因或结果",
+   "receipt": "决定或验收回执的消息编号",
+   "needWork": "请选择承接主题。",
+   "needReason": "请写下不做这条规划的原因。",
+   "needTitle": "请填写规划标题。",
+   "workOnlyDoing": "交办时请把状态设为「在做」。",
+   "dropHelp": "这条规划会移出「没了结」。原因和记录都会保留，可在「不做了」中编辑并恢复。",
+   "goHandoff": "跳转到交办消息",
+   "goCurrent": "跳转到当前进展",
+   "responsible": "当前责任人：{0}",
+   "responsibleWaiting": "当前责任人：{0} · {1}",
+   "goWork": "跳转到承接主题",
+   "mentionCount": "被提到 {0} 次",
+   "dependencyReady": "依赖就绪",
+   "due": "已到期",
+   "attentionReady": "前置已完成，可安排开工",
+   "attentionDue": "已到期，可开工或调整时间",
+   "attentionScheduledAt": "原定时间 {0}",
+   "attentionDestination": "开工后交到「{0}」",
+   "advancing": "推进中",
+   "recovering": "等待恢复",
+   "waiting": "等回应",
+   "stalled": "停滞",
+   "blocked": "受阻",
+   "workTurn": "相关回合在跑",
+   "workUnread": "有待读交办",
+   "workJob": "有后台任务在跑",
+   "workRetry": "原位重试已排队",
+   "workSilent": "交办首轮静默，未有回执",
+   "workUnstarted": "登记在做后没有新的工作",
+   "workInferred": "推断：等 {0} 回应",
+   "workDeclared": "等 {0}：{1}",
+   "attentionIdle": "停滞：无人推进",
+   "workFailed": "相关回合失败",
+   "workUnavailable": "承接主题不可用",
+   "lastProgress": "本条最后工作活动 {0}",
+   "followUp": "{0} 跟进",
+   "pickMember": "请选择成员",
+   "markDone": "标做完",
+   "doneTitle": "标「{0}」为做完？",
+   "doneNote": "结果或备注（可选）",
+   "doneUnmetHelp": "当前还有 {0} 项验收未通过，确认后将由机主直接放行结项并留痕。",
+   "suspend": "暂停",
+   "suspendTitle": "挂起「{0}」",
+   "holdReason": "等待什么",
+   "holdReasonRequired": "请填写挂起的原因。",
+   "stepSuspended": "暂挂",
+   "stepResumed": "解除暂挂",
+   "stepWaiting": "声明卡点",
+   "stepContinued": "结束等待",
+   "stepReminded": "已提醒",
+   "stepReminderFailed": "提醒投递失败",
+   "goReceipt": "跳转到验收回执"
+  },
+  "en": {
+   "s01": "Plans",
+   "overviewTitle": "In progress",
+   "stillRefreshing": "Plans are still updating. Try editing again in a moment.",
+   "s02": "Review and schedule plans noted in topics",
+   "s03": "Open a plan to see its source, assignments, and outcome.",
+   "s05": "Search plans: title, source, topic",
+   "s07": "History",
+   "s08": "Jump to message",
+   "stLater": "Later",
+   "stDoing": "In progress",
+   "stDone": "Done",
+   "stDropped": "Dropped",
+   "sectionItems": "Items",
+   "sectionSettings": "Settings",
+   "groupBy": "Group plans",
+   "groupByTopic": "By topic",
+   "groupByDocument": "By source document",
+   "groupNoDocument": "No source document",
+   "groupOpenCount": "{0} open",
+   "fltPlanned": "Planned",
+   "fltDoing": "In progress",
+   "fltClosed": "Closed",
+   "fltAttention": "Needs attention",
+   "acceptElsewhere": "The recorded pass is not on the target's current version",
+   "acceptTarget": "On the version {0} runs",
+   "stepAcceptanceAsked": "Ready for acceptance",
+   "goAcceptance": "Jump to the acceptance card",
+   "stepChecked": "Acceptance",
+   "acceptBy_self": "Self-check",
+   "acceptBy_member": "Member check",
+   "acceptBy_owner": "Owner check",
+   "acceptState_pending": "Pending",
+   "acceptState_passed": "Passed",
+   "acceptState_failed": "Failed",
+   "acceptEvidence": "{0} items of evidence",
+   "acceptanceCount": "Acceptance {0}/{1} passed",
+   "fltAll": "All",
+   "stepNoted": "Noted",
+   "stepStarted": "Started or assigned",
+   "stepDone": "Completed",
+   "stepDropped": "Dropped",
+   "stepReopened": "Reopened",
+   "stepSourceCorrected": "Source corrected",
+   "stepMentioned": "Mentioned",
+   "notFound": "This plan was not found",
+   "doingIn": "Working in \"{0}\"",
+   "goMessage": "Jump to source message",
+   "goTopic": "Open source topic",
+   "pinned": "Pinned",
+   "loading": "Loading plans…",
+   "emptyFiltered": "No matching plans.",
+   "emptyAll": "No open plans. Ask a member to record deferred work or a change being taken on now.",
+   "fieldTitle": "Title",
+   "dlgDropTitle": "Drop \"{0}\"?",
+   "fieldWhy": "Reason for dropping",
+   "save": "Save",
+   "pickTopic": "Select topic",
+   "edit": "Edit plan",
+   "delete": "Delete plan",
+   "alreadyDropped": "This plan has already been dropped",
+   "drop": "Drop plan",
+   "description": "Details",
+   "descriptionHint": "Summarize the goal, deliverables, and known conditions",
+   "trigger": "Trigger",
+   "when": "When to act",
+   "dependencies": "Dependencies",
+   "prerequisites": "Prerequisite plans",
+   "pickPrerequisites": "Select prerequisite plans",
+   "missingPrerequisite": "Plan unavailable",
+   "listView": "List",
+   "lineageView": "Lineage",
+   "lineageCycle": "This graph contains a cycle. Edit the affected plans to resolve it.",
+   "lineageEmpty": "There are no plan dependencies in this view.",
+   "suspended": "On hold",
+   "suspendedUntil": "On hold · resumes {0}",
+   "resumeAt": "Resume automatically at",
+   "resumeAtHint": "Applies while on hold; lifts the hold at this time and continues automatically.",
+   "waitUntil": "expected {0}",
+   "memberDisabled": "{0} (disabled)",
+   "source": "Source",
+   "documentSource": "Source document",
+   "documentResource": "Document resource address",
+   "documentSection": "Document section (optional)",
+   "needDocumentResource": "Enter a document resource address to specify a section.",
+   "goDocument": "Open source document",
+   "sourceMessageId": "Source message ID",
+   "copySourceMessageId": "Copy source message ID",
+   "recordedBy": "Recorded by",
+   "recordedAt": "Recorded at",
+   "previousWhen": "Previous timing note: {0}",
+   "dispatchMode": "When started",
+   "dispatchNew": "Open a new subtopic",
+   "dispatchExisting": "Continue in an existing topic",
+   "dispatchTopic": "Topic to continue in",
+   "dispatchParent": "Parent of the new topic",
+   "planHome": "The plan's home topic",
+   "dispatchMember": "Preset assignee",
+   "topicRouting": "Use the topic's routing",
+   "needDispatchTopic": "Choose a topic to continue in.",
+   "state": "State",
+   "workTopic": "Current working topic",
+   "assignee": "Current assignee",
+   "homeTopic": "Home topic",
+   "reason": "Reason or outcome",
+   "receipt": "Decision or acceptance message ID",
+   "needWork": "Choose a working topic.",
+   "needReason": "Enter a reason for dropping this plan.",
+   "needTitle": "Enter a plan title.",
+   "workOnlyDoing": "Set the plan to In progress to assign it.",
+   "dropHelp": "This removes the plan from Open. Its reason and history are kept. Restore it by editing it under Dropped.",
+   "goHandoff": "Jump to assignment message",
+   "goCurrent": "Jump to where it stands now",
+   "responsible": "Now with: {0}",
+   "responsibleWaiting": "Now with: {0} · {1}",
+   "goWork": "Jump to working topic",
+   "mentionCount": "Mentioned {0} times",
+   "dependencyReady": "Dependencies ready",
+   "due": "Due",
+   "attentionReady": "Dependencies complete. Ready to start.",
+   "attentionDue": "Due. Start or reschedule.",
+   "attentionScheduledAt": "Scheduled for {0}",
+   "attentionDestination": "Starts in {0}",
+   "advancing": "Advancing",
+   "recovering": "Waiting for recovery",
+   "waiting": "Waiting for a reply",
+   "stalled": "Stalled",
+   "blocked": "Blocked",
+   "workTurn": "A related turn is running",
+   "workUnread": "Assignment is unread",
+   "workJob": "A background job is running",
+   "workRetry": "Retry is queued",
+   "workSilent": "First turn ended without a reply",
+   "workUnstarted": "No new work since starting",
+   "workInferred": "Inferred: waiting for {0}",
+   "workDeclared": "Waiting for {0}: {1}",
+   "attentionIdle": "Stalled: no work in progress",
+   "workFailed": "A related turn failed",
+   "workUnavailable": "Working topic unavailable",
+   "lastProgress": "Last activity on this plan {0}",
+   "followUp": "Following up: {0}",
+   "pickMember": "Choose a member",
+   "markDone": "Mark done",
+   "doneTitle": "Mark \"{0}\" done?",
+   "doneNote": "Outcome or note (optional)",
+   "doneUnmetHelp": "{0} acceptance item(s) have not passed yet. Confirming will close the plan directly as owner and record it in history.",
+   "suspend": "Pause",
+   "suspendTitle": "Put \"{0}\" on hold",
+   "holdReason": "Waiting for",
+   "holdReasonRequired": "Enter a reason for putting this plan on hold.",
+   "stepSuspended": "Put on hold",
+   "stepResumed": "Hold lifted",
+   "stepWaiting": "Declared a blocker",
+   "stepContinued": "Wait ended",
+   "stepReminded": "Sent a reminder",
+   "stepReminderFailed": "Could not send the reminder",
+   "goReceipt": "Jump to acceptance receipt"
+  }
+ }
+}

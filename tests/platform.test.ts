@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import childProcess from 'node:child_process';
+import type { ExecFileException, ExecFileOptionsWithStringEncoding } from 'node:child_process';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import {
+  createFileLock, interactiveShell, isNativeFileName, listBrowsers, openBrowser,
+  pickDirectory, quoteWindowsCommandArg, replaceFile, revealCommand,
+} from '#platform';
+
+test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd metacharacters and rejects unsafe cmd characters', () => {
+  assert.equal(quoteWindowsCommandArg('kimi'), 'kimi');
+  assert.equal(quoteWindowsCommandArg('--log-level'), '--log-level');
+  assert.equal(quoteWindowsCommandArg('C:\\Temp\\fake kimi.cmd'), '"C:\\Temp\\fake kimi.cmd"');
+  assert.equal(quoteWindowsCommandArg('account one'), '"account one"');
+  assert.equal(quoteWindowsCommandArg(''), '""');
+  assert.equal(quoteWindowsCommandArg('C:\\dir with space\\'), '"C:\\dir with space\\\\"');
+  assert.equal(quoteWindowsCommandArg('a&b=c(1)^|<>'), '"a&b=c(1)^|<>"');
+  for (const unsafe of ['say "hi"', '{"a":1} & calc', '%PATH%', 'line1\nline2', 'line1\rline2']) {
+    assert.throws(() => quoteWindowsCommandArg(unsafe), /Windows \.cmd/);
+  }
+});
+
+test('Windows atomic replace retries transient locks, re-verifies before retry, and serializes concurrent commits', async () => {
+  const errno = (code: string) => Object.assign(new Error(code), { code });
+  const conflict = new Error('the file changed');
+  const sleeps: number[] = [];
+  let prepares = 0;
+  const failures = [errno('EPERM'), errno('EBUSY'), errno('EACCES')];
+  const token = await replaceFile('temp', 'target', () => ++prepares, {
+    platform: 'win32',
+    delays: [5, 10, 20, 40],
+    sleep: async (ms) => { sleeps.push(ms); },
+    rename: () => { if (failures.length) throw failures.shift()!; },
+  });
+  assert.equal(token, 4);
+  assert.deepEqual(sleeps, [5, 10, 20]);
+
+  let attempt = 0;
+  await assert.rejects(() => replaceFile('temp', 'target', () => {
+    if (++attempt === 2) throw conflict;
+    return attempt;
+  }, {
+    platform: 'win32',
+    delays: [5, 10],
+    sleep: async () => {},
+    rename: () => { throw errno('EPERM'); },
+  }), (error) => error === conflict);
+  assert.equal(attempt, 2);
+
+  let nonWinCalls = 0;
+  await assert.rejects(() => replaceFile('temp', 'target', () => ++nonWinCalls, {
+    platform: 'linux',
+    delays: [5, 10],
+    sleep: async () => { assert.fail('non-Windows rename should not sleep'); },
+    rename: () => { throw errno('EPERM'); },
+  }), { code: 'EPERM' });
+  assert.equal(nonWinCalls, 1);
+
+  let exhaustedCalls = 0;
+  await assert.rejects(() => replaceFile('temp', 'target', () => ++exhaustedCalls, {
+    platform: 'win32',
+    delays: [5, 10],
+    sleep: async () => {},
+    rename: () => { throw errno('EPERM'); },
+  }), { code: 'EPERM' });
+  assert.equal(exhaustedCalls, 3);
+
+  const lock = createFileLock('win32');
+  let disk = 'v0';
+  const order: string[] = [];
+  const commit = (label: string, next: string, transientEperm: boolean) => lock(
+    label === 'A' ? 'C:\\Topic\\Artifacts\\Notes.md' : 'c:\\topic\\artifacts\\notes.md',
+    async () => {
+      order.push(`start:${label}`);
+      let left = transientEperm ? 1 : 0;
+      await replaceFile(`.tmp-${label}`, 'notes.md', () => {
+        if (disk !== 'v0') throw conflict;
+        return true;
+      }, {
+        platform: 'win32',
+        delays: [1],
+        sleep: async () => {
+          order.push(`retry:${label}`);
+          await new Promise((resolve) => setTimeout(resolve, 5));
+        },
+        rename: () => {
+          if (left-- > 0) throw errno('EPERM');
+          disk = next;
+        },
+      });
+      order.push(`done:${label}`);
+    },
+  );
+
+  assert.deepEqual(await Promise.allSettled([commit('A', 'vA', true), commit('B', 'vB', false)]), [
+    { status: 'fulfilled', value: undefined },
+    { status: 'rejected', reason: conflict },
+  ]);
+  assert.equal(disk, 'vA');
+  assert.deepEqual(order, ['start:A', 'retry:A', 'done:A', 'start:B']);
+
+  await assert.rejects(() => lock('C:\\Topic\\Artifacts\\Notes.md', async () => { throw new Error('boom'); }), /boom/);
+  assert.equal(await lock('c:\\topic\\artifacts\\notes.md', async () => 'recovered'), 'recovered');
+});
+
+test('file managers receive the right arguments for files and directories on each platform', () => {
+  const folder = '/path with spaces';
+  const file = `${folder}/文档.txt`;
+  assert.deepEqual(revealCommand('darwin', file, false), { command: 'open', args: ['-R', file] });
+  assert.deepEqual(revealCommand('darwin', folder, true), { command: 'open', args: [folder] });
+
+  const winFolder = 'C:\\path with spaces';
+  const winFile = `${winFolder}\\文档, final.txt`;
+  const options = { windowsVerbatimArguments: true };
+  assert.deepEqual(revealCommand('win32', winFile, false), { command: 'explorer.exe', args: [`/select,"${winFile}"`], options });
+  assert.deepEqual(revealCommand('win32', winFolder, true), { command: 'explorer.exe', args: [`"${winFolder}"`], options });
+
+  assert.deepEqual(revealCommand('linux', file, false), { command: 'xdg-open', args: [folder] });
+  assert.deepEqual(revealCommand('linux', folder, true), { command: 'xdg-open', args: [folder] });
+});
+
+test('file names and interactive shells follow the local OS rules', () => {
+  for (const platform of ['darwin', 'win32', 'linux'] as const) {
+    assert.equal(isNativeFileName('文档 & note.txt', { platform }), true);
+    assert.equal(isNativeFileName('file/subpath', { platform }), false);
+    assert.equal(isNativeFileName('invalid\0name', { platform }), false);
+  }
+  for (const name of ['stream:name', 'trailing.', 'space ', 'path\\part']) {
+    assert.equal(isNativeFileName(name, { platform: 'win32' }), false);
+    assert.equal(isNativeFileName(name, { platform: 'linux' }), true);
+  }
+  assert.equal(isNativeFileName('COM1.txt', { platform: 'win32', rejectDeviceNames: true }), false);
+  assert.equal(isNativeFileName('COM1.txt', { platform: 'linux', rejectDeviceNames: true }), true);
+
+  assert.deepEqual(interactiveShell({ ComSpec: 'alternate.exe', SHELL: '/bin/zsh' }, 'win32'), ['alternate.exe']);
+  assert.deepEqual(interactiveShell({}, 'win32'), ['cmd.exe']);
+  assert.deepEqual(interactiveShell({ SHELL: '/bin/zsh' }, 'darwin'), ['/bin/zsh', '-i']);
+  assert.deepEqual(interactiveShell({}, 'linux'), ['/bin/sh', '-i']);
+});
+
+test('native browser discovery and launch pass paths and URLs to their desktop handler', async ({ mock }) => {
+  const item = { id: 'browser-id', label: 'Browser', target: 'browser target' };
+  let reply = JSON.stringify([item]);
+  const run = mock.method(childProcess, 'execFile', ((_command: string, _args: string[], _options: ExecFileOptionsWithStringEncoding,
+    done: (error: ExecFileException | null, stdout: string) => void) => done(null, reply)) as typeof childProcess.execFile);
+
+  const html = resolve('console/index.html');
+  assert.deepEqual(await listBrowsers(html, 'darwin'), [item]);
+  assert.equal(run.mock.calls.at(-1)!.arguments[0], '/usr/bin/osascript');
+  assert.equal((run.mock.calls.at(-1)!.arguments[1] as string[]).at(-1), html);
+  assert.deepEqual(await listBrowsers(html, 'win32'), [item]);
+  assert.equal(run.mock.calls.at(-1)!.arguments[0], 'powershell.exe');
+
+  reply = '';
+  const url = new URL('https://example.invalid/?a=1&b=two');
+  await openBrowser(url, item.target, 'darwin');
+  assert.deepEqual(run.mock.calls.at(-1)!.arguments.slice(0, 2), ['/usr/bin/open', ['-b', item.target, url.href]]);
+  await openBrowser(url, item.target, 'linux');
+  assert.deepEqual(run.mock.calls.at(-1)!.arguments.slice(0, 2), ['gio', ['launch', item.target, url.href]]);
+  await openBrowser(url, item.target, 'win32');
+  const [command, args, options] = run.mock.calls.at(-1)!.arguments;
+  assert.equal(command, 'powershell.exe');
+  assert.match(args?.at(-1) ?? '', /Start-Process -FilePath \$env:HOSTLET_BROWSER_APP/);
+  assert.equal(options?.env?.HOSTLET_BROWSER_APP, item.target);
+  assert.equal(options?.env?.HOSTLET_BROWSER_URL, url.href);
+});
+
+test('directory picker uses an existing parent and distinguishes cancellation from a missing Linux picker', async ({ mock }) => {
+  const selected = process.cwd();
+  const candidate = join(selected, 'package.json', 'child');
+  let error: ExecFileException | null = null;
+  let reply = selected + '\n';
+  const run = mock.method(childProcess, 'execFile', ((command: string, _args: string[], _options: ExecFileOptionsWithStringEncoding,
+    done: (error: ExecFileException | null, stdout: string) => void) => {
+    const failure = command === 'zenity' ? error : null;
+    done(failure, reply);
+  }) as typeof childProcess.execFile);
+
+  assert.equal(await pickDirectory('Pick folder', candidate, 'win32'), selected);
+  const [command, args, options] = run.mock.calls.at(-1)!.arguments;
+  assert.equal(command, 'powershell.exe');
+  assert.ok(args?.includes('-STA'));
+  assert.equal(options?.env?.HOSTLET_PICK_INITIAL, selected);
+
+  error = Object.assign(new Error('zenity missing'), { code: 'ENOENT' });
+  assert.equal(await pickDirectory('Pick folder', candidate, 'linux'), selected);
+  assert.deepEqual(run.mock.calls.at(-1)!.arguments.slice(0, 2), ['kdialog', ['--getexistingdirectory', selected, '--title', 'Pick folder']]);
+
+  error = Object.assign(new Error('cancelled'), { code: 1 });
+  assert.equal(await pickDirectory('Pick folder', candidate, 'linux'), null);
+  assert.equal(run.mock.callCount(), 4);
+  reply = '';
+  assert.equal(await pickDirectory('Pick folder', candidate, 'darwin'), null);
+});

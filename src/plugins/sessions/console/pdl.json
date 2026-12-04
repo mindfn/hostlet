@@ -1,0 +1,259 @@
+{
+ "views": {
+  "hl.sessions.run": {
+   "vm": "plugin:sessions/hlSessionsRun",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "toolbar",
+     "when": "$.visible",
+     "items": [
+      {
+       "type": "button",
+       "icon": "sessions",
+       "label": "t:wsSessions.open",
+       "act": "plugin:sessions/hlSessOpen"
+      }
+     ]
+    }
+   ]
+  },
+  "hl.sessions.adopt": {
+   "popup": "hl.sessions.adopt",
+   "vm": "plugin:sessions/hlSessionsAdopt",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "dialog",
+     "pop": "hl.sessions.adopt",
+     "title": "t:wsSessions.open",
+     "wide": true,
+     "error": "$.error",
+     "when": "$.visible",
+     "blocks": [
+      {
+       "type": "section",
+       "title": "t:wsSessions.memberLabel",
+       "blocks": [
+        {
+         "type": "toolbar",
+         "items": [
+          {
+           "type": "select",
+           "variant": "member",
+           "id": "hl-sess-member",
+           "options": "$.memberIds",
+           "value": "$.memberId",
+           "label": "t:wsSessions.memberLabel",
+           "change": "plugin:sessions/hlSessMember"
+          },
+          {
+           "type": "text",
+           "variant": "meta",
+           "text": "$.memberHint"
+          }
+         ]
+        }
+       ]
+      },
+      {
+       "type": "section",
+       "title": "t:wsSessions.cwdTitle",
+       "help": "$.cwdHelp",
+       "actions": [
+        {
+         "type": "picker",
+         "icon": "folder",
+         "label": "t:wsSessions.cwdQuick",
+         "act": "plugin:sessions/hlSessDirMenu",
+         "when": "$.hasMultiDirs"
+        },
+        {
+         "type": "button",
+         "label": "t:wsSessions.clearFound",
+         "act": "plugin:sessions/hlSessClear",
+         "when": "$.hasFound"
+        }
+       ],
+       "blocks": [
+        {
+         "type": "box",
+         "variant": "inline",
+         "blocks": [
+          {
+           "type": "input",
+           "id": "hl-sess-cwd",
+           "value": "$.cwd",
+           "mono": true,
+           "placeholder": "t:wsSessions.cwdPh",
+           "label": "t:wsSessions.cwdTitle",
+           "input": "plugin:sessions/hlSessCwdInput",
+           "change": "plugin:sessions/hlSessCwdInput"
+          },
+          {
+           "type": "button",
+           "iconOnly": true,
+           "icon": "folder",
+           "label": "t:wsSessions.pickDir",
+           "tip": "t:wsSessions.pickDir",
+           "act": "plugin:sessions/hlSessPickDir",
+           "disabled": "$.busy"
+          },
+          {
+           "type": "button",
+           "label": "t:wsSessions.find",
+           "act": "plugin:sessions/hlSessFind",
+           "busy": "$.finding",
+           "disabled": "$.busy"
+          }
+         ]
+        },
+        {
+         "type": "list",
+         "id": "hl-sec-sessions-found",
+         "when": "$.hasFound",
+         "from": "$.foundRows",
+         "empty": "$.foundEmpty",
+         "row": {
+          "layout": "two",
+          "key": "@id",
+          "title": "@title",
+          "sub": "@sub",
+          "cols": [
+           {
+            "v": "@state",
+            "when": "@state"
+           },
+           {
+            "control": {
+             "type": "button",
+             "label": "t:wsSessions.adopt",
+             "act": "plugin:sessions/hlSessAdopt",
+             "args": {
+              "memberId": "@memberId",
+              "sessionId": "@sessionId"
+             },
+             "busy": "@busy",
+             "disabled": "@disabled"
+            },
+            "w": "ctl",
+            "when": "@canAdopt"
+           }
+          ]
+         }
+        }
+       ]
+      },
+      {
+       "type": "section",
+       "title": "t:wsSessions.idTitle",
+       "help": "$.idHelp",
+       "blocks": [
+        {
+         "type": "box",
+         "variant": "inline",
+         "blocks": [
+          {
+           "type": "input",
+           "id": "hl-sess-id",
+           "value": "$.sessionId",
+           "mono": true,
+           "placeholder": "t:wsSessions.idPh",
+           "label": "t:wsSessions.idTitle",
+           "input": "plugin:sessions/hlSessIdInput",
+           "change": "plugin:sessions/hlSessIdInput"
+          },
+          {
+           "type": "button",
+           "primary": true,
+           "label": "t:wsSessions.adopt",
+           "act": "plugin:sessions/hlSessAdoptInput",
+           "busy": "$.adoptingInput",
+           "disabled": "$.busy"
+          }
+         ]
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "popups": {
+  "hl.sessions.adopt": {
+   "at": "center",
+   "exit": [
+    "x",
+    "esc"
+   ],
+   "drag": true,
+   "focus": true
+  }
+ },
+ "inserts": [
+  {
+   "id": "sessions",
+   "anchor": "execution.sections",
+   "at": "inside",
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "hl.sessions.run"
+     }
+    ]
+   }
+  }
+ ],
+ "ns": "wsSessions",
+ "i18n": {
+  "zh": {
+   "open": "接上外部会话",
+   "memberLabel": "成员",
+   "hasSession": "当前会话：{0}（接上后会替换）",
+   "noSession": "在这个主题里还没有会话",
+   "cwdTitle": "按目录找已有会话",
+   "cwdPh": "输入目录的完整路径",
+   "cwdQuick": "主题目录",
+   "cwdHelp": "列出 {0} 的客户端在这个目录下已有的会话（比如终端里开的）。可以直接选主题目录、浏览目录或填写路径。",
+   "pickDir": "选择目录",
+   "find": "找已有会话",
+   "foundEmpty": "{0} 下没有找到会话",
+   "clearFound": "收起",
+   "idTitle": "直接填会话 id",
+   "idPh": "粘贴客户端里的会话 id",
+   "idHelp": "{0} 的客户端里那段会话的 id。接上之后，{0} 在这个主题里用的就是它；那段会话要先在别处关掉。",
+   "adopt": "接上",
+   "needCwd": "请先填写或选择一个目录",
+   "needId": "请先填写会话 id",
+   "inTopic": "已经是主题「{0}」里的会话",
+   "heldPid": "在别处开着（pid {0}），先关掉",
+   "held": "在别处开着，先关掉"
+  },
+  "en": {
+   "open": "Adopt external session",
+   "memberLabel": "Member",
+   "hasSession": "Current session: {0} (replaced on adopt)",
+   "noSession": "No session in this topic yet",
+   "cwdTitle": "Find sessions by directory",
+   "cwdPh": "Enter full directory path",
+   "cwdQuick": "Topic directories",
+   "cwdHelp": "List existing sessions of {0}'s client under this directory. Choose a topic directory, browse, or enter a path.",
+   "pickDir": "Choose directory",
+   "find": "Find sessions",
+   "foundEmpty": "No sessions found under {0}",
+   "clearFound": "Hide",
+   "idTitle": "Or enter session ID",
+   "idPh": "Paste client session ID",
+   "idHelp": "Session ID from {0}'s client. Close it elsewhere before adopting.",
+   "adopt": "Adopt",
+   "needCwd": "Enter or choose a directory first",
+   "needId": "Enter a session ID first",
+   "inTopic": "Already used by topic \"{0}\"",
+   "heldPid": "Open elsewhere (pid {0}); close it first",
+   "held": "Open elsewhere; close it first"
+  }
+ }
+}

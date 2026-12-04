@@ -1,0 +1,100 @@
+pluginId: adapter-acp
+name: 其他 ACP 客户端
+description:
+  default: 你在设置里自己加的 ACP 客户端。随宿主来的 Kimi、opencode、Gemini 各是一个插件。
+  translations:
+    zh: 你在设置里自己加的 ACP 客户端。随宿主来的 Kimi、opencode、Gemini 各是一个插件。
+    en: Additional ACP clients you configure yourself. Kimi, opencode, and Gemini shipped with the host are separate plugins.
+configuration:
+  - key: clients
+    kind: records
+    label:
+      default: 自定义 ACP 客户端
+      translations:
+        zh: 自定义 ACP 客户端
+        en: Custom ACP clients
+    description:
+      default: 另外的 ACP 客户端。每项填写 id、title、command、args，以及 append（回合进行中再发 prompt 是否并入当前轮——要实测过再写 true）。仅当客户端的 inputTokens 不含缓存读取和写入时，设 inputExcludesCache 为 true。
+      translations:
+        zh: 另外的 ACP 客户端。每项填写 id、title、command、args，以及 append（回合进行中再发 prompt 是否并入当前轮——要实测过再写 true）。仅当客户端的 inputTokens 不含缓存读取和写入时，设 inputExcludesCache 为 true。
+        en: Additional ACP clients. Each record has id, title, command, args, and append (whether a prompt sent during a turn joins it—set true only after verifying). Set inputExcludesCache only when the client's inputTokens exclude cache reads and writes.
+    default: []
+    recordFields:
+      - key: id
+        kind: string
+        label:
+          default: 适配器 ID
+          translations:
+            zh: 适配器 ID
+            en: Adapter ID
+        description:
+          default: 成员配置里引用的唯一适配器标识。
+          translations:
+            zh: 成员配置里引用的唯一适配器标识。
+            en: Unique adapter identifier used by member configuration.
+        required: true
+      - key: title
+        kind: string
+        label:
+          default: 显示名
+          translations:
+            zh: 显示名
+            en: Display name
+        description:
+          default: 控制台和成员选择里显示的名字。
+          translations:
+            zh: 控制台和成员选择里显示的名字。
+            en: Name shown in the console and member picker.
+        required: true
+      - key: command
+        kind: string
+        label:
+          default: 启动命令
+          translations:
+            zh: 启动命令
+            en: Start command
+        description:
+          default: 启动这个 ACP 客户端的可执行命令。
+          translations:
+            zh: 启动这个 ACP 客户端的可执行命令。
+            en: Executable command that starts this ACP client.
+        required: true
+      - key: args
+        kind: list
+        label:
+          default: 启动参数
+          translations:
+            zh: 启动参数
+            en: Start arguments
+        description:
+          default: 追加在启动命令后的参数列表。
+          translations:
+            zh: 追加在启动命令后的参数列表。
+            en: Arguments appended to the start command.
+        default: []
+      - key: append
+        kind: boolean
+        label:
+          default: 支持回合中追加
+          translations:
+            zh: 支持回合中追加
+            en: Supports appending during a turn
+        description:
+          default: 实测确认回合进行中再发 prompt 会并入当前轮时才开启。
+          translations:
+            zh: 实测确认回合进行中再发 prompt 会并入当前轮时才开启。
+            en: Enable only after verifying that prompts sent during a turn join the current turn.
+        default: false
+      - key: inputExcludesCache
+        kind: boolean
+        label:
+          default: inputTokens 不含缓存
+          translations:
+            zh: inputTokens 不含缓存
+            en: inputTokens excludes cache
+        description:
+          default: 仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。
+          translations:
+            zh: 仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。
+            en: Enable only when the client's reported inputTokens exclude cache reads and writes.
+        default: false

@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hostlet — No more stray chats. Just Topics.</title>
+  <meta name="description" content="A local multi-agent host where your agent CLIs (Claude Code, Codex, Gemini, Kimi, opencode, ACP) collaborate around topics, artifacts, and pluggable workbenches." />
+  <meta property="og:title" content="Hostlet — No more stray chats. Just Topics." />
+  <meta property="og:description" content="A local host where your agent CLIs collaborate around topics, artifacts, and pluggable workbenches." />
+  <meta property="og:url" content="https://hostlet.dev" />
+  <meta property="og:type" content="website" />
+  <meta property="og:image" content="https://hostlet.dev/assets/demo/social-preview.png" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Hostlet — No more stray chats. Just Topics." />
+  <meta name="twitter:description" content="A local host where your agent CLIs collaborate around topics, artifacts, and pluggable workbenches." />
+  <meta name="twitter:image" content="https://hostlet.dev/assets/demo/social-preview.png" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg?v=2" />
+  <link rel="icon" href="./favicon.ico?v=2" sizes="any" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
+  <script>
+    (function(){
+      var m = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      document.documentElement.dataset.theme = m;
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#top" aria-label="Hostlet home">
+        <img src="./assets/brand/hostlet-icon-terracotta.svg" width="30" height="30" alt="" />
+        <div>Host<span>let</span></div>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="#why" data-i18n="nav.why">Why Topics</a>
+        <a href="#install" data-i18n="nav.install">Quick Start</a>
+        <a href="#adapters" data-i18n="nav.adapters">Adapters</a>
+        <a href="#plugins" data-i18n="nav.plugins">Plugins</a>
+        <a href="#build" data-i18n="nav.build">Build a Plugin</a>
+        <a href="#security" data-i18n="nav.security">Security</a>
+      </nav>
+      <div class="nav-actions">
+        <button class="btn btn-ghost" id="langToggle" type="button">中文</button>
+        <button class="btn btn-ghost" id="themeToggle" type="button" aria-label="Toggle theme">☾</button>
+        <a class="btn btn-primary" href="https://github.com/mindfn/hostlet" target="_blank" rel="noopener">GitHub</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <div class="hero">
+      <div class="wrap">
+        <div class="hero-top">
+          <div class="eyebrow"><span class="eyebrow-dot"></span><span data-i18n="hero.eyebrow">Open Source · Local-First · Node.js 24+</span></div>
+          <h1 data-i18n="hero.title">No more stray chats. Just Topics.</h1>
+          <p class="subtitle" data-i18n="hero.subtitle">A local host where your agent CLIs collaborate around topics, artifacts, and pluggable workbenches.</p>
+          <div class="hero-cta">
+            <a class="btn btn-primary" href="#install" data-i18n="hero.ctaInstall">Get Started in 2 Minutes</a>
+            <a class="btn" href="https://github.com/mindfn/hostlet-plugins" target="_blank" rel="noopener" data-i18n="hero.ctaPlugins">Explore Official Plugins</a>
+          </div>
+          <p class="hero-meta" data-i18n="hero.meta">MIT Licensed · Runs on 127.0.0.1 · Plain files in ~/.hostlet/ · Zero vendor lock-in</p>
+        </div>
+
+        <!-- Interactive 3-Pane Console Preview -->
+        <div class="preview-shell" role="region" aria-label="Interactive Hostlet workspace preview">
+          <div class="preview-bar">
+            <div class="dots"><i></i><i></i><i></i></div>
+            <div class="url-pill">http://127.0.0.1:4170</div>
+            <div class="scene-tabs" role="tablist">
+              <button class="scene-tab active" data-scene="dev" type="button" data-i18n="scene.dev">Software Dev</button>
+              <button class="scene-tab" data-scene="research" type="button" data-i18n="scene.research">Artifact Annotation</button>
+              <button class="scene-tab" data-scene="travel" type="button" data-i18n="scene.travel">Travel Workbench</button>
+            </div>
+          </div>
+          <div class="console-grid" id="consolePreview"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Real Console Walkthrough -->
+    <section id="demo">
+      <div class="wrap">
+        <div class="sec-head demo-head">
+          <div>
+            <div class="sec-kicker" data-i18n="demo.kicker">Walkthrough</div>
+            <h2 data-i18n="demo.title">Local Hostlet console · Sample data</h2>
+            <p data-i18n="demo.desc">Switch between the animated walkthrough and full-resolution light or dark three-pane views with live Mermaid rendering.</p>
+          </div>
+          <div class="scene-tabs demo-tabs" role="tablist">
+            <button class="demo-tab active" data-demo="gif" type="button" data-i18n="demo.tabGif">Walkthrough GIF</button>
+            <button class="demo-tab" data-demo="light" type="button" data-i18n="demo.tabLight">Light Workbench</button>
+            <button class="demo-tab" data-demo="dark" type="button" data-i18n="demo.tabDark">Dark Workbench</button>
+          </div>
+        </div>
+        <figure class="demo-stage">
+          <img id="demoMedia" src="./assets/demo/hostlet-demo.gif" alt="Hostlet local console walkthrough" loading="lazy" />
+        </figure>
+      </div>
+    </section>
+
+    <!-- Why Topics & Host + let -->
+    <section id="why">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker" data-i18n="why.kicker">Philosophy</div>
+          <h2 data-i18n="why.title">Topics &amp; artifacts sit in the center. Chat steps aside.</h2>
+          <p data-i18n="why.desc">Most tools lock you into disposable chat histories or a single Git repository. Hostlet treats every topic as a durable workspace where multiple agent CLIs leave real files, reviews, and plans behind.</p>
+        </div>
+        <div class="grid-3">
+          <article class="card">
+            <span class="card-badge">01 · Topic Tree</span>
+            <h3 data-i18n="why.c1Title">Durable Context &amp; Works</h3>
+            <p data-i18n="why.c1Body">Every topic owns its folder, summary, artifacts, built-in viewers (Markdown, Mermaid, PDF, Office, spreadsheets, media), and optional project directory references.</p>
+          </article>
+          <article class="card">
+            <span class="card-badge">02 · Multi-CLI</span>
+            <h3 data-i18n="why.c2Title">Use Every CLI You Already Pay For</h3>
+            <p data-i18n="why.c2Body">Bring Claude Code, Codex, Gemini, Kimi, opencode, and any ACP client into one room. Let different model families build, blind-review, and hand off work seamlessly.</p>
+          </article>
+          <article class="card">
+            <span class="card-badge">03 · Host + let</span>
+            <h3 data-i18n="why.c3Title">Small Core, Explicit Boundaries</h3>
+            <p data-i18n="why.c3Body">A thin microkernel with one declarative operation surface (entry.op). Plugins and agents extend workflows freely—but only do what the host explicitly lets them.</p>
+          </article>
+        </div>
+        <div class="motto">
+          <div>
+            <blockquote data-i18n="why.motto">Small core, explicit boundaries: plugins and agents only do what the host lets.</blockquote>
+            <span data-i18n="why.mottoSub">Host + -let (lightweight microkernel) × Host + let (capability-gated contract)</span>
+          </div>
+          <a class="btn" href="https://github.com/mindfn/hostlet/blob/main/docs/topic-design.md" target="_blank" rel="noopener" data-i18n="why.readDesign">Read Design Docs →</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Quick Start -->
+    <section id="install">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker" data-i18n="install.kicker">Quick Start</div>
+          <h2 data-i18n="install.title">Running on your machine in two minutes.</h2>
+          <p data-i18n="install.desc">Requires Node.js 24+ and npm. No cloud account, no Docker stack, no external database.</p>
+        </div>
+        <div class="install-box">
+          <div class="install-tabs" role="tablist">
+            <button class="install-tab active" data-install="npm-unix" type="button">macOS / Linux (npm)</button>
+            <button class="install-tab" data-install="npm-win" type="button">Windows (npm)</button>
+            <button class="install-tab" data-install="release-unix" type="button">macOS / Linux (Release)</button>
+            <button class="install-tab" data-install="release-win" type="button">Windows (Release)</button>
+            <button class="install-tab" data-install="source" type="button" data-i18n="install.tabSource">From Source</button>
+            <button class="install-tab" data-install="ai" type="button" data-i18n="install.tabAi">Ask Your AI CLI</button>
+          </div>
+          <div class="code-wrap">
+            <button class="copy-btn" id="copyInstall" type="button" data-i18n="common.copy">Copy</button>
+            <pre><code id="installCode"></code></pre>
+          </div>
+          <div class="install-note" id="installNote"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Built-in Adapters -->
+    <section id="adapters">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker" data-i18n="adapters.kicker">Built-in Adapters</div>
+          <h2 data-i18n="adapters.title">6 agent adapters out of the box.</h2>
+          <p data-i18n="adapters.desc">Sign in with your own CLI accounts or API keys locally. Hostlet routes mentions, tracks model capabilities, and handles turn recovery uniformly.</p>
+        </div>
+        <div class="grid-3" id="adaptersGrid"></div>
+      </div>
+    </section>
+
+    <!-- External Plugins -->
+    <section id="plugins">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker" data-i18n="plugins.kicker">Official Ecosystem · mindfn/hostlet-plugins</div>
+          <h2 data-i18n="plugins.title">One microkernel. Pluggable worlds.</h2>
+          <p data-i18n="plugins.desc">Domain workflows live outside the core as hot-reloadable external plugins. Install from a local directory or tarball in Settings → Extensions.</p>
+        </div>
+        <div class="grid-3" id="pluginsGrid"></div>
+      </div>
+    </section>
+
+    <!-- Build a Plugin / Co-creation -->
+    <section id="build">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker" data-i18n="build.kicker">Co-Create &amp; Extend</div>
+          <h2 data-i18n="build.title">Write a plugin in 5 minutes—or let your AI CLI build it.</h2>
+          <p data-i18n="build.desc">A Hostlet plugin is just a folder with plugin.yaml, an entrypoint exporting start(ctx), optional declarative PDL views, and bundled Skills. Hot-reload while iterating.</p>
+        </div>
+        <div class="grid-2">
+          <div class="code-card">
+            <div class="code-card-head"><span>plugin.yaml</span><span>Manifest</span></div>
+            <pre><code>id: dev.example.hello-workbench
+version: 0.1.0
+entry: ./index.ts
+console: ./console
+skills:
+  - ./skills/hello
+config:
+  - key: greeting
+    kind: string
+    default: "Hello from plugin"</code></pre>
+          </div>
+          <div class="code-card">
+            <div class="code-card-head"><span>index.ts</span><span>Entrypoint</span></div>
+            <pre><code>import type { Plugin } from 'hostlet/sdk';
+
+export default (): Plugin =&gt; ({
+  name: 'hello-workbench',
+  needs: ['entry'],
+  start(ctx) {
+    ctx.effect(ctx.get('entry').op({
+      name: 'hello.ping',
+      about: 'Return a structured greeting.',
+      http: ['POST', '/api/hello/ping'],
+      run: () =&gt; ({ ok: true }),
+    }));
+  },
+});</code></pre>
+          </div>
+        </div>
+        <div class="motto">
+          <div>
+            <blockquote data-i18n="build.aiTitle">Let your AI CLI author contract-compliant plugins.</blockquote>
+            <span data-i18n="build.aiSub">Grab the starter template and public plugin-authoring Skill from mindfn/hostlet-plugins—point Claude Code or Codex at it and ship your own workbench in minutes.</span>
+          </div>
+          <a class="btn btn-primary" href="https://github.com/mindfn/hostlet-plugins" target="_blank" rel="noopener" data-i18n="build.aiCta">Starter Template &amp; Skill →</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Security -->
+    <section id="security">
+      <div class="wrap">
+        <div class="sec-head">
+          <div class="sec-kicker" data-i18n="sec.kicker">Security &amp; Control</div>
+          <h2 data-i18n="sec.title">Local-first, inspectable, and explicitly gated.</h2>
+          <p data-i18n="sec.desc">No black-box cloud relay. You own every file on disk and approve every boundary-crossing action.</p>
+        </div>
+        <div class="grid-3">
+          <article class="card">
+            <h3 data-i18n="sec.c1Title">Loopback + Origin Checks</h3>
+            <p data-i18n="sec.c1Body">Binds to 127.0.0.1 with no external exposure by default. Every mutating /api/ call enforces the host's own Origin header.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="sec.c2Title">Approval &amp; Signature Cards</h3>
+            <p data-i18n="sec.c2Body">Sensitive host operations surface structured approval cards for human consent, and code releases support cross-family member review signatures.</p>
+          </article>
+          <article class="card">
+            <h3 data-i18n="sec.c3Title">Plain Files in ~/.hostlet/</h3>
+            <p data-i18n="sec.c3Body">Topics, summaries, artifacts, and secrets live locally under ~/.hostlet/. SQLite (hostlet.db) is strictly a rebuildable index.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-inner">
+      <div class="brand" style="font-size:16px">
+        <img src="./assets/brand/hostlet-icon-terracotta.svg" width="24" height="24" alt="" />
+        <div>host<span>let</span></div>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/mindfn/hostlet" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/mindfn/hostlet/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="https://github.com/mindfn/hostlet-plugins" target="_blank" rel="noopener">Plugins</a>
+        <a href="https://github.com/mindfn/hostlet/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
+        <a href="https://github.com/mindfn/hostlet/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
+        <a href="https://github.com/mindfn/hostlet/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

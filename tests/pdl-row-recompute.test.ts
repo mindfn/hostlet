@@ -1,0 +1,750 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { createContext, Script } from 'node:vm';
+
+const scripts = [
+  'engine/i18n', 'engine/core', 'engine/proj', 'engine/frame', 'engine/units',
+  'engine/pdl-view', 'engine/pdl', 'engine/tree', 'library/registry', 'library/fold',
+  'library/format', 'library/icons', 'library/identity', 'library/buttons', 'library/inputs', 'library/feedback',
+  'library/page', 'library/blocks', 'library/rows', 'library/stream',
+].map((path) => new Script(readFileSync(new URL('../console/pdl/' + path + '.js', import.meta.url), 'utf8'), { filename: path + '.js' }));
+
+/** Only the small DOM surface called by the planner is simulated. Browser tests verify real DOM commits. */
+function consoleRows() {
+  const nodes = new Map<string, { html: string; dataset: { uk?: string; unitsContainer?: string }; closest(): null }>();
+  const query = (selector: string) => nodes.get(/^\[data-uk="(.*)"\]$/.exec(selector)?.[1] ?? '') ?? null;
+  const context = createContext({
+    console: { error() {} }, window: { addEventListener() {} }, CSS: { escape: String },
+    viewState() {},
+    MutationObserver: class { observe() {} },
+    ResizeObserver: class { observe() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    document: {
+      addEventListener() {}, getElementById() { return null; }, querySelector: query,
+      querySelectorAll(selector: string) {
+        if (selector === '[data-uk], [data-units-container]') return [...nodes.values()];
+        const node = query(selector);
+        return node ? [node] : [];
+      },
+      createElement() {
+        return { content: { firstElementChild: '' }, set innerHTML(html: string) { this.content.firstElementChild = html; } };
+      },
+    },
+    mount: (key: string, html: string) => { if (!nodes.has(key)) nodes.set(key, { html, dataset: { uk: key }, closest() { return null; } }); },
+    mountContainer: (id: string) => nodes.set(id, { html: '', dataset: { unitsContainer: id }, closest() { return null; } }),
+    patch: (node: { html: string }, html: string) => { node.html = html; return true; },
+  });
+  for (const script of scripts) script.runInContext(context);
+  const run = (source: string) => new Script(source).runInContext(context);
+  run(`
+    pdlUnitsVerify(true);
+    patchEl = patch;
+    SHELL_READS = new Set();
+    function mountUnits(output) {
+      for (const unit of output.units.units.values()) mount(unit.unitKey, unit.html);
+      return output;
+    }
+    function updateRows() {
+      const plan = unitsPlanRows(keyedChanged(), new Set(), new Set());
+      renderRows(plan.patches);
+      pdlUnitsVerifyRun();
+      return plan.patches.map(patch => patch.unit.key).join(',');
+    }
+  `);
+  return { run, value: (source: string) => JSON.parse(run('JSON.stringify(' + source + ')')) };
+}
+
+test('repeated controls patch a changed keyed item and keep its untouched sibling', () => {
+  const blocks = [
+    { type: 'seg', from: '$.rows', act: 'noop' },
+    { type: 'tabs', from: '$.rows', selected: '@on', parts: [{ text: '@label' }] },
+    { type: 'tags', from: '$.rows', pick: { act: 'noop' } },
+    { type: 'tiles', from: '$.rows', act: 'noop' },
+    { type: 'choices', from: '$.rows', variant: 'multi', act: 'noop' },
+    { type: 'steps', from: '$.rows', variant: 'progress', act: 'noop' },
+    { type: 'threads', from: '$.sections' },
+    { type: 'opts', from: [{ from: '$.rows', item: { title: '@label', act: 'noop' } }] },
+  ];
+  for (const block of blocks) {
+    const { run, value } = consoleRows();
+    run('const block = ' + JSON.stringify(block));
+    run(`
+      const rows = pdlKeyed('control-items');
+      const item = (id, label) => ({ id, v: id, name: label, label, title: label });
+      rows.set('a', item('a', 'first'));
+      rows.set('b', item('b', 'second'));
+      keyedChanged();
+      const list = pdlKeyedList(['a', 'b'], id => rows.get(id));
+      const data = { rows: list, sections: [{ key: 'recent', head: { n: 2 }, rows: list }] };
+      pvBlocks([block], data, data);
+      const container = Array.from(ROW_UNITS.values()).find(c => c.units.has('b'));
+      mountUnits({ units: container });
+      const selector = key => '[data-uk="' + container.units.get(key).unitKey + '"]';
+      const selectorA = selector('a'), selectorB = selector('b');
+      const sibling = document.querySelector(selectorA);
+      rows.set('b', item('b', 'updated'));
+      pdlUnitsStats(true);
+    `);
+    assert.equal(run('updateRows()'), 'b', block.type);
+    assert.equal(run('pdlUnitsStats().rowDraws'), 1, block.type);
+    assert.equal(run('pdlUnitsStats().rowPatches'), 1, block.type);
+    assert.equal(run('document.querySelector(selectorB).html.includes("updated")'), true, block.type);
+    assert.equal(run('document.querySelector(selectorA) === sibling'), true, block.type);
+    assert.deepEqual(value('pdlUnitsVerifyLog()'), [], block.type);
+  }
+});
+
+test('a declared item key identifies a tab, while missing and duplicate keys redraw the container', () => {
+  const { run, value } = consoleRows();
+  run("const data = { rows: [{ k:'a', v:'a', label:'first' }, { k:'b', v:'b', label:'second' }] };");
+  run("const tabs = [{ type:'tabs', from:'$.rows', parts:[{text:'@label'}] }];");
+  assert.doesNotMatch(run('pvBlocks(tabs,data,data)'), /data-uk/);
+  run("data.rows[1].label='updated'; RENDER_CHANGED=[];");
+  assert.match(run('pvBlocks(tabs,data,data)'), /updated/);
+  run("const explicit = [{ ...tabs[0], item: {key:'@k'} }];");
+  assert.match(run('pvBlocks(explicit,data,data)'), /data-uk/);
+  run("data.rows[1].k='a';");
+  const fallback = run('pvBlocks(explicit,data,data)');
+  assert.doesNotMatch(fallback, /data-uk|data-kept/);
+  assert.match(fallback, /updated/);
+  run('pdlUnitsVerifyRun()');
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('progress steps update positional actions after a reorder, and ordered sections register their headings again', () => {
+  const { run, value } = consoleRows();
+  run("const progress = [{ type:'steps', variant:'progress', act:'pick', from:'$.rows'}];");
+  run("const data = { rows: [{id:'a', label:'A'}, {id:'b', label:'B'}] }; pvBlocks(progress,data,data);");
+  run("data.rows.reverse(); RENDER_CHANGED=[];");
+  const reordered = run('keptExpand(pvBlocks(progress,data,data))');
+  assert.match(reordered, /data-i="0"[^>]*>.*?B.*?data-i="1"[^>]*>.*?A/);
+  run("const ordered = [{type:'ordered',order:'$.order',blocks:{a:{type:'section',id:'heading-a',title:'A',keep:true}, b:{type:'section',id:'heading-b',title:'B',keep:true}}}];");
+  run("data.order=['a','b']; PV.anchors=[]; pvBlocks(ordered,data,data); data.order.reverse(); PV.anchors=[]; pvBlocks(ordered,data,data);");
+  assert.deepEqual(value('PV.anchors.map(a=>a.id)'), ['heading-b','heading-a']);
+  run('pdlUnitsVerifyRun()');
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('keeping a wrapperless ordered section retains nested row subscriptions and drops them when removed', () => {
+  const { run, value } = consoleRows();
+  run([
+    "const rows=pdlKeyed('nested'); rows.set('a',{id:'a',name:'initial'}); keyedChanged();",
+    "const data={order:['group','other'],items:pdlKeyedList(['a'], key=>rows.get(key))};",
+    "const blocks=[{type:'ordered',order:'$.order',blocks:{group:{type:'box',blocks:[{type:'tags',from:'$.items'}]},other:{type:'text',text:'Second'}}}];",
+    "ctBegin(); pvBlocks(blocks,data,data); ctEnd();",
+    "for(const c of ROW_UNITS.values()) mountUnits({units:c});",
+    "RENDER_CHANGED=[]; ctBegin(); const second=pvBlocks(blocks,data,data); ctEnd();",
+    "rows.set('a',{id:'a',name:'changed'}); pdlUnitsStats(true);",
+  ].join('\n'));
+  assert.match(run('second'), /data-kept/);
+  assert.equal(run('updateRows()'), 'a');
+  assert.equal(run('pdlUnitsStats().rowPatches'), 1);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+  run("RENDER_CHANGED=[]; ctBegin(); const afterChildPatch=keptExpand(pvBlocks(blocks,data,data)); ctEnd();");
+  assert.match(run('afterChildPatch'), /changed/, 'a subsequent remount must expand to the updated child HTML');
+  run("data.order=['other']; ctBegin(); pvBlocks(blocks,data,data); ctEnd();");
+  assert.equal(run("Array.from(ROW_UNITS.values()).some(c=>c.units.has('a'))"), false);
+});
+
+
+test('keyed row reads are isolated, and a change patches just that mounted row', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const data = pdlKeyed('data');
+    data.set('a', { title: 'A' });
+    data.set('b', { title: 'B' });
+    keyedChanged();
+    const outer = new Set(), own = new Set();
+    READ_SCOPES.push(outer); READ_OWN = own;
+    const first = mountUnits(pdlUnits({
+      id: 'listing', items: pdlKeyedList(['a', 'b'], id => data.get(id)),
+      draw: row => '<div>' + h(row.title) + '</div>',
+    }));
+    READ_SCOPES.pop(); READ_OWN = null;
+    const sibling = document.querySelector('[data-uk="listing|b"]');
+    pdlUnitsStats(true);
+    data.set('a', { title: 'A changed' });
+  `);
+  assert.equal(run("updateRows()"), 'a');
+  assert.equal(run('own.size'), 0);
+  assert.equal(run('outer.size > 0'), true);
+  assert.equal(run('document.querySelector(\'[data-uk="listing|b"]\') === sibling'), true);
+  const stats = value('pdlUnitsStats()');
+  assert.equal(stats.rowDraws, 1);
+  assert.equal(stats.rowPatches, 1);
+  assert.equal(stats.containerDraws, 0);
+  assert.equal(stats.renderAll, 0);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('verification identifies a field mutated without notifying its mounted row', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const data = pdlKeyed('data'), item = { title: 'old' };
+    data.set('row', item); keyedChanged();
+    mountUnits(pdlUnits({
+      id: 'verification', items: pdlKeyedList(['row'], key => data.get(key)),
+      draw: row => '<div>' + h(row.title) + '</div>',
+    }));
+    item.title = 'new';
+  `);
+  assert.equal(run('updateRows()'), '');
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), [{
+    container: 'verification', key: 'row', field: 'title', cached: 'old', fresh: 'new',
+  }]);
+  run("pdlUnitsVerifyLog(true); data.touch('row');");
+  assert.equal(run('updateRows()'), 'row');
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('inserting and reordering keys keeps every unaffected row', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const rows = pdlKeyed('rows');
+    rows.set('a', 'A'); rows.set('b', 'B');
+    const list = (keys) => pdlUnits({
+      id: 'ordered', items: pdlKeyedList(keys, id => rows.get(id)),
+      draw: text => '<div>' + h(text) + '</div>',
+    });
+    keyedChanged();
+    const prior = mountUnits(list(['a', 'b']));
+    pdlUnitsStats(true);
+    rows.set('c', 'C');
+    RENDER_CHANGED = keyedChanged();
+    const next = mountUnits(list(['b', 'c', 'a']));
+    pdlUnitsVerifyRun();
+  `);
+  assert.deepEqual(value('next.units.order'), ['b', 'c', 'a']);
+  assert.equal(run('next.units.units.get("a") === prior.units.units.get("a")'), true);
+  assert.equal(run('next.units.units.get("b") === prior.units.units.get("b")'), true);
+  const stats = value('pdlUnitsStats()');
+  assert.equal(stats.rowDraws, 1);
+  assert.equal(stats.rowKept, 2);
+  assert.equal(stats.containerDraws, 1);
+  assert.equal(stats.renderAll, 0);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('a popup reopens with fresh data after closing in the same frame as a row change', () => {
+  const { run, value } = consoleRows();
+  run(`
+    let open = true;
+    const rows = pdlKeyed('popupRows');
+    rows.set('a', 'Busy');
+    POPUPS['example'] = () => open ? mountUnits(pdlUnits({
+      id: 'popup-list', items: pdlKeyedList(['a'], id => rows.get(id)),
+      draw: text => '<div>' + h(text) + '</div>',
+    })).html : '';
+    popRead('example');
+    keyedChanged();
+    rows.set('a', 'Ready');
+    RENDER_CHANGED = keyedChanged();
+    open = false;
+    popRead('example');
+    const pruned = !ROW_UNITS.has('popup-list');
+    RENDER_CHANGED = [];
+    open = true;
+    const reopened = popRead('example');
+    pdlUnitsVerifyRun();
+  `);
+  assert.equal(run('pruned'), true);
+  assert.match(run('reopened') as string, /Ready/);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('expanding a folded list row evaluates the latest detail', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const detail = pdlKeyed('detail');
+    detail.set('body', 'old');
+    let drawn = 0;
+    PDL_BLOCKS.detailProbe = () => { drawn++; return '<p>' + h(detail.get('body')) + '</p>'; };
+    const tpl = { layout: 'record', key: '@id', title: '@title', expand: [{ type: 'detailProbe' }] };
+    const rows = pdlKeyedList(['row'], () => ({ id: 'row', title: 'Row' }));
+    mountUnits(pdlUnits({
+      id: 'folded', items: rows, draw: row => lrow(pvRow(tpl, row, {}, 'list')),
+    }));
+    keyedChanged();
+    detail.set('body', 'latest detail');
+  `);
+  assert.equal(run('updateRows()'), '');
+  assert.equal(run('drawn'), 0);
+  run("foldRowWrite('list', 'row')");
+  assert.equal(run('updateRows()'), 'row');
+  assert.equal(run('drawn'), 1);
+  assert.match(run('document.querySelector(\'[data-uk="folded|row"]\').html') as string, /latest detail/);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('list keys use explicit or stable record identifiers, with a container fallback', () => {
+  const { value } = consoleRows();
+  assert.deepEqual(value(`[
+    pdlUnitKeys([{ v: 'a' }, { k: 'b' }], pvListKeyOf(null, {})),
+    pdlUnitKeys([{ id: 'a' }, { id: 'a' }], pvListKeyOf(null, {})),
+    pdlUnitKeys([{ id: 'a' }, { path: 'b' }], pvListKeyOf(null, {})),
+    pdlUnitKeys([{ v: 'a' }, { v: 'b' }], pvListKeyOf({ key: '@v' }, {})),
+    pdlUnitsVerifyLog(),
+  ]`), [null, null, ['a', 'b'], ['a', 'b'], []]);
+});
+
+for (const [kind, declaration] of [
+  ['settings', { type: 'settings', from: '$.rows', row: { label: '@label', value: '@v' } }],
+  ['stats', { type: 'stats', from: '$.rows' }],
+  ['each', { type: 'each', from: '$.rows', blocks: [{ type: 'text', variant: 'para', text: '@v' }] }],
+] as const) {
+  test(kind + ' patches only the changed keyed row', () => {
+    const { run, value } = consoleRows();
+    run(`
+      const data = pdlKeyed('data');
+      data.set('a', { id: 'a', label: 'A', l: 'A', v: 'before' });
+      data.set('b', { id: 'b', label: 'B', l: 'B', v: 'untouched' });
+      const model = { rows: pdlKeyedList(['a', 'b'], id => data.get(id)) };
+      const initial = pvBlocks([${JSON.stringify(declaration)}], model, model);
+      const container = [...ROW_UNITS.values()][0];
+      const sibling = container.units.get('b');
+      mountUnits({ units: container });
+      const siblingEl = document.querySelector('[data-uk="' + sibling.unitKey + '"]');
+      keyedChanged(); pdlUnitsStats(true);
+      data.set('a', { id: 'a', label: 'A', l: 'A', v: 'changed value' });
+    `);
+    assert.equal(run('updateRows()'), 'a');
+    assert.equal(run(`document.querySelector('[data-uk="' + sibling.unitKey + '"]') === siblingEl`), true);
+    const stats = value('pdlUnitsStats()');
+    assert.equal(stats.rowDraws, 1);
+    assert.equal(stats.rowPatches, 1);
+    assert.equal(stats.containerDraws, 0);
+    if (kind === 'each') assert.match(run('initial') as string, /^<p [\s\S]*<\/p><p /);
+    assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+  });
+}
+
+test('kv caches keyed pairs and reassembles the existing dl after one value changes', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const data = pdlKeyed('kvData');
+    data.set('a', { k: 'A', v: 'before' });
+    data.set('b', { k: 'B', v: 'untouched' });
+    const model = { rows: pdlKeyedList(['a', 'b'], id => data.get(id)) };
+    const draw = () => pvBlocks([{ type: 'kv', from: '$.rows' }], model, model);
+    draw();
+    const container = [...ROW_UNITS.values()][0];
+    mountContainer(container.id);
+    keyedChanged(); pdlUnitsStats(true);
+    data.set('a', { k: 'A', v: 'changed value' });
+    RENDER_CHANGED = keyedChanged();
+    const plan = unitsPlanRows(RENDER_CHANGED, new Set(), new Set());
+    const after = draw();
+    pdlUnitsVerifyRun();
+  `);
+  assert.equal(run('plan.patches.length'), 0);
+  assert.equal(run('plan.fallback'), true);
+  assert.match(run('after') as string, /^<dl [^>]*><dt[^>]*>A<\/dt><dd>changed value<\/dd><dt[^>]*>B<\/dt><dd>untouched<\/dd><\/dl>$/);
+  const stats = value('pdlUnitsStats()');
+  assert.equal(stats.rowDraws, 1);
+  assert.equal(stats.rowKept, 1);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('each leaves multi-root rows unwrapped and does not invent keys for a repeated position', () => {
+  const { run, value } = consoleRows();
+  const html = run(`
+    const draw = (rows, key) => pvBlocks([{ type: 'each', from: '$.rows', itemKey: key, blocks: [
+      { type: 'text', variant: 'para', text: '@k' },
+      { type: 'text', variant: 'para', text: '@v' },
+    ] }], {}, { rows });
+    draw([{ k: 'First', v: 'One' }, { k: 'Second', v: 'Two' }], '@k')
+  `) as string;
+  assert.equal(html, '<p class="vw-para">First</p><p class="vw-para">One</p><p class="vw-para">Second</p><p class="vw-para">Two</p>');
+  assert.equal(run('draw([{ k: "First", v: "One" }], undefined); ROW_UNITS.size'), 0);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('paged lists replace their 20 rows, reset on a new filter and clamp after removals', () => {
+  const { run } = consoleRows();
+  run(`
+    render = () => {};
+    const records = Array.from({ length: 43 }, (_, i) => ({ id: String(i), title: 'file-' + i }));
+    const lazy = rows => pdlKeyedList(rows.map(r => r.id), id => records[Number(id)]);
+    const drawPage = (rows, query, list) => pvBlocks([{
+      type: 'list', id: '$.list', from: '$.rows', pagination: { resetOn: '$.query' },
+      row: { layout: 'line', key: '@id', title: '@title' }
+    }], {}, { rows, query, list });
+  `);
+  for (const source of ['records', 'lazy(records)']) {
+    const list = JSON.stringify(source);
+    const draw = (rows = source, query = '') => String(run(`drawPage(${rows}, ${JSON.stringify(query)}, ${list})`));
+    const select = (page: number, query = '') => run(`A.listTurnPage({list: ${list}, page: ${page}, query: ${JSON.stringify(query)}})`);
+    const names = (html: string) => [...html.matchAll(/>file-(\d+)</g)].map(hit => Number(hit[1]));
+    const first = draw();
+    assert.deepEqual(names(first), Array.from({ length: 20 }, (_, i) => i));
+    assert.match(first, /1 \/ 3/);
+    assert.doesNotMatch(first, /data-list-next/);
+    select(3);
+    assert.deepEqual(names(draw()), [40, 41, 42]);
+    const short = source.startsWith('lazy') ? 'lazy(records.slice(0,21))' : 'records.slice(0,21)';
+    assert.deepEqual(names(draw(short)), [20]);
+    assert.match(draw(), /2 \/ 3/);
+    assert.deepEqual(names(draw(source, 'new')), names(first));
+    assert.deepEqual(names(draw()), names(first));
+  }
+});
+
+test('progressive units hold leading items, batch fill via keyed signal, and support fill-all and forget', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const rafQueue = [];
+    requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+    PV_DRAW.state = () => '<span class="loading"></span>';
+    const items = pdlKeyed('progItems');
+    const keys = [];
+    for (let i = 1; i <= 30; i++) {
+      const k = 'm' + i;
+      keys.push(k);
+      items.set(k, { id: k, text: 'msg ' + i });
+    }
+    keyedChanged();
+    const drawProg = () => pdlUnits({
+      id: 'prog-list',
+      items: pdlKeyedList(keys, (k) => items.get(k)),
+      progressive: true,
+      draw: (row) => '<div class="item">' + h(row.text) + '</div>',
+    });
+    const own1 = new Set(), scope1 = new Set();
+    READ_SCOPES.push(scope1); READ_OWN = own1;
+    const first = drawProg();
+    READ_SCOPES.pop(); READ_OWN = null;
+    const firstHasHeld = first.html.includes('data-units-held');
+    const firstDrawnCount = first.units.units.size;
+    const firstSubscribedHeld = Array.from(own1).some((r) => r.includes('"unitsHeld"') && r.includes('"prog-list"'));
+    const dirtyAfterInitial = keyedChanged();
+
+    // Advance one rAF fill batch
+    let renderedInFill = 0, fillingInsideRender = false;
+    render = () => {
+      renderedInFill++;
+      fillingInsideRender = pdlUnitsFilling();
+      RENDER_CHANGED = keyedChanged();
+      drawProg();
+      RENDER_CHANGED = null;
+    };
+    const nextRaf = rafQueue.shift();
+    nextRaf();
+    const afterBatchCount = ROW_UNITS.get('prog-list').units.size;
+    const afterBatchHeld = UNITS_HELD_MAP.has('prog-list');
+
+    // Reset with 50 items and test fill-all (ENGINE_PARTS.unitsAll)
+    renderForget();
+    const heldAfterForget = UNITS_HELD_MAP.size;
+    const keys50 = [];
+    for (let i = 1; i <= 50; i++) {
+      const k = 'x' + i;
+      keys50.push(k);
+      items.set(k, { id: k, text: 'x ' + i });
+    }
+    keyedChanged();
+    const draw50 = () => pdlUnits({
+      id: 'prog-50',
+      items: pdlKeyedList(keys50, (k) => items.get(k)),
+      progressive: true,
+      draw: (row) => '<div class="item">' + h(row.text) + '</div>',
+    });
+    draw50();
+    const beforeFillAll = ROW_UNITS.get('prog-50').units.size;
+    render = () => { RENDER_CHANGED = keyedChanged(); draw50(); RENDER_CHANGED = null; };
+    const filled = ENGINE_PARTS.unitsAll();
+    const afterFillAll = ROW_UNITS.get('prog-50').units.size;
+  `);
+  assert.equal(run('firstHasHeld'), true);
+  assert.equal(run('firstDrawnCount'), 12);
+  assert.equal(run('firstSubscribedHeld'), true);
+  assert.deepEqual(value('dirtyAfterInitial'), [], 'initial hold must not dirty KEYED_DIRTY');
+  assert.equal(run('renderedInFill'), 1);
+  assert.equal(run('fillingInsideRender'), true);
+  assert.equal(run('afterBatchCount'), 30, 'second batch doubles to 24 and fills remaining 18 items');
+  assert.equal(run('afterBatchHeld'), false);
+  assert.equal(run('heldAfterForget'), 0, 'renderForget clears pending progressive batches');
+  assert.equal(run('beforeFillAll'), 12);
+  assert.equal(run('filled'), true);
+  assert.equal(run('afterFillAll'), 50);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('stream and ticks blocks use unified pdlUnits without bubbling row reads into container own', () => {
+  const { run, value } = consoleRows();
+  run(`
+    const msgs = pdlKeyed('streamMsgs');
+    msgs.set('m1', { mid: 'm1', kind: 'peer', body: 'first', tone: 'u', from: 'owner', label: '1', tip: 'one' });
+    msgs.set('m2', { mid: 'm2', kind: 'typing', body: 'chunk 1', tone: 'c', from: 'agy', label: '2', tip: 'two' });
+    keyedChanged();
+    pdlTyped = () => ({ frame: 'msg' });
+    pvNode = (t, it) => '<div class="stream-message" data-mid="' + (it.kind === 'typing' ? 'typing' : h(it.mid)) + '"' + (it.kind === 'typing' ? ' data-run="' + h(it.mid) + '"' : '') + '>' + h(it.body) + '</div>';
+    whoInfo = () => ({ color: '#000' });
+
+    const vm = {
+      items: pdlKeyedList(['m1', 'm2'], (id) => msgs.get(id)),
+      ticks: pdlKeyedList(['m1', 'm2'], (id) => msgs.get(id)),
+    };
+    const streamOwn = new Set(), streamScope = new Set();
+    READ_SCOPES.push(streamScope); READ_OWN = streamOwn;
+    const streamHtml = PDL_BLOCKS.stream({ type: 'stream', id: 'chat', from: '$.items' }, vm, vm);
+    const ticksHtml = PDL_BLOCKS.ticks({ type: 'ticks', from: '$.ticks' }, vm, vm);
+    READ_SCOPES.pop(); READ_OWN = null;
+
+    for (const c of ROW_UNITS.values()) {
+      for (const u of c.units.values()) mount(u.unitKey, u.html);
+    }
+    const streamContainer = Array.from(ROW_UNITS.values()).find((c) => c.id.includes('"stream"'));
+    const ticksContainer = Array.from(ROW_UNITS.values()).find((c) => c.id.includes('"ticks"'));
+    const sibStream = document.querySelector('[data-uk="' + streamContainer.units.get('m1').unitKey + '"]');
+    const sibTick = document.querySelector('[data-uk="' + ticksContainer.units.get('m1').unitKey + '"]');
+
+    pdlUnitsStats(true);
+    msgs.set('m2', { mid: 'm2', kind: 'typing', body: 'chunk 2', tone: 'c', from: 'agy', label: '2', tip: 'two-updated' });
+  `);
+  assert.equal(run('Array.from(streamOwn).every((r) => !r.includes("streamMsgs"))'), true, 'container own never receives row reads');
+  assert.equal(run('Array.from(streamOwn).some((r) => r.includes("unitsHeld"))'), true, 'stream container subscribes to progressive unitsHeld');
+  assert.equal(run('Array.from(streamScope).some((r) => r.includes("streamMsgs"))'), true, 'row reads still propagate to outer READ_SCOPES');
+  assert.equal(run('updateRows()'), 'm2,m2');
+  assert.equal(run('document.querySelector(\'[data-uk="\' + streamContainer.units.get(\'m1\').unitKey + \'"]\') === sibStream'), true);
+  assert.equal(run('document.querySelector(\'[data-uk="\' + ticksContainer.units.get(\'m1\').unitKey + \'"]\') === sibTick'), true);
+  assert.match(run('document.querySelector(\'[data-uk="\' + streamContainer.units.get(\'m2\').unitKey + \'"]\').html') as string, /chunk 2/);
+  const stats = value('pdlUnitsStats()');
+  assert.equal(stats.rowDraws, 2);
+  assert.equal(stats.rowPatches, 2);
+  assert.equal(stats.containerDraws, 0);
+  assert.equal(stats.renderAll, 0);
+  assert.deepEqual(value('pdlUnitsVerifyLog()'), []);
+});
+
+test('OWN.stream arrive hook marks new messages, skips progressive fills, and keeps settled typing nodes', () => {
+  const { run, value } = consoleRows();
+  run(`
+    function makeEl(attrs, html) {
+      const cls = new Set();
+      return {
+        nodeType: 1,
+        dataset: Object.assign({}, attrs),
+        outerHTML: html,
+        classList: {
+          add(c) { cls.add(c); },
+          remove(c) { cls.delete(c); },
+          contains(c) { return cls.has(c); },
+        },
+        hasAttribute(a) { return a === 'data-kept' ? !!this._kept : false; },
+        isEqualNode() { return false; },
+        remove() {},
+      };
+    }
+    placeKids = (live, plan) => { live.childNodes = plan; live.children = plan; };
+    patchEl = () => true;
+
+    const m1 = makeEl({ mid: 'm1' }, '<div data-mid="m1">1</div>');
+    const live = { childNodes: [m1], children: [m1] };
+    // 1. Existing stream gets a new message m2 -> m2 gets .arrive, m1 does not
+    const nextM1Kept = Object.assign(makeEl({ mid: 'm1' }, '<div data-mid="m1"></div>'), { _kept: true });
+    const nextM2 = makeEl({ mid: 'm2' }, '<div data-mid="m2">2</div>');
+    OWN.stream(live, { childNodes: [nextM1Kept, nextM2], children: [nextM1Kept, nextM2] });
+    const m2Arrived = nextM2.classList.contains('arrive');
+    const m1Arrived = m1.classList.contains('arrive');
+
+    // 2. Subsequent render keeps m2 and removes .arrive; progressive fill m0 does NOT get .arrive
+    const nextM0 = makeEl({ mid: 'm0' }, '<div data-mid="m0">0</div>');
+    const nextM2Kept = Object.assign(makeEl({ mid: 'm2' }, '<div data-mid="m2"></div>'), { _kept: true });
+    UNITS_FILLING = true;
+    try { OWN.stream(live, { childNodes: [nextM0, nextM1Kept, nextM2Kept], children: [nextM0, nextM1Kept, nextM2Kept] }); }
+    finally { UNITS_FILLING = false; }
+    const m0ArrivedDuringFill = nextM0.classList.contains('arrive');
+    const m2ClearedArrive = !nextM2.classList.contains('arrive');
+
+    // 3. Typing node arrives, then settles to same key m3 without re-arriving
+    const typingM3 = makeEl({ mid: 'typing', run: 'm3' }, '<div data-mid="typing" data-run="m3">...</div>');
+    OWN.stream(live, { childNodes: [nextM0, nextM1Kept, nextM2Kept, typingM3], children: [nextM0, nextM1Kept, nextM2Kept, typingM3] });
+    const typingArrived = typingM3.classList.contains('arrive');
+    const settledM3 = makeEl({ mid: 'm3' }, '<div data-mid="m3">done</div>');
+    OWN.stream(live, { childNodes: [nextM0, nextM1Kept, nextM2Kept, settledM3], children: [nextM0, nextM1Kept, nextM2Kept, settledM3] });
+    const settledSameNode = live.childNodes[3] === typingM3;
+    const settledNoArrive = !typingM3.classList.contains('arrive');
+  `);
+  assert.deepEqual(value('[m2Arrived, m1Arrived, m0ArrivedDuringFill, m2ClearedArrive, typingArrived, settledSameNode, settledNoArrive]'),
+    [true, false, false, true, true, true, true]);
+});
+
+test('engine/units.js stays free of stream and message-specific identifiers', () => {
+  const source = readFileSync(new URL('../console/pdl/engine/units.js', import.meta.url), 'utf8');
+  assert.equal(/\b(stream|mid|ticks)\b/i.test(source), false, 'engine/units.js must not reference stream, mid, or ticks');
+});
+
+test('partial redraw preserves container projection markers, drops inner view attributes, and falls back on container-root overlap', () => {
+  const { run, value } = consoleRows();
+  run(`
+    function makeEl(attrs, tagName = 'ASIDE') {
+      const map = Object.assign({}, attrs);
+      return {
+        nodeType: 1,
+        tagName,
+        parentElement: null,
+        isConnected: true,
+        style: { cursor: '' },
+        get dataset() {
+          const out = {};
+          for (const [k, v] of Object.entries(map)) {
+            if (!k.startsWith('data-')) continue;
+            out[k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = v;
+          }
+          return out;
+        },
+        get attributes() { return Object.entries(map).map(([name, value]) => ({ name, value })); },
+        hasAttribute(name) { return Object.prototype.hasOwnProperty.call(map, name); },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(map, name) ? map[name] : null; },
+        setAttribute(name, value) { map[name] = String(value); },
+        removeAttribute(name) { delete map[name]; },
+        closest() { return null; },
+        querySelectorAll() { return []; },
+        _attrs: map,
+      };
+    }
+
+    const parseRoot = (html) => {
+      const head = (/^(?:\\s|<!--[\\s\\S]*?-->)*<([a-zA-Z][\\w-]*)([^>]*)>/.exec(html) || []);
+      if (!head[1]) return null;
+      const attrs = {};
+      head[2].replace(/([\\w-]+)="([^"]*)"/g, (_, k, v) => { attrs[k] = v; return ''; });
+      return makeEl(attrs, head[1].toUpperCase());
+    };
+    const origCreate = document.createElement;
+    const origQsa = document.querySelectorAll;
+    const pvNodes = new Map();
+    document.createElement = () => {
+      const tpl = { content: { childElementCount: 0, firstElementChild: null } };
+      Object.defineProperty(tpl, 'innerHTML', {
+        set(html) {
+          const node = html ? parseRoot(html) : null;
+          tpl.content.firstElementChild = node;
+          tpl.content.childElementCount = node ? 1 : 0;
+        },
+      });
+      return tpl;
+    };
+    document.body = { classList: { toggle() {} } };
+    document.querySelectorAll = (selector) => {
+      const match = /^\\[data-pv="(.*)"\\]$/.exec(selector);
+      if (match && pvNodes.has(match[1])) return [pvNodes.get(match[1])];
+      return origQsa.call(document, selector);
+    };
+    patchEl = (cur, next) => { syncAttrs(cur, next); return true; };
+    popFieldsTake = () => ({});
+    popFieldsPut = () => {};
+    reuseNodes = () => new Map();
+    reuseApply = () => {};
+    scrimSync = () => {};
+    applyTheme = () => {};
+    treeFlush = () => {};
+    SHELL_OWN = new Set();
+
+    // 1. Sidebar container root (leaf:nav -> view:nav.workspace.shell@:) keeps projection data-c / data-layer in renderLocal
+    // 2. Embedded bare view inside sidebar (view:nav.back.btn@:) drops its own data-c / data-layer in renderLocal
+    const navViewKey = 'view:nav.workspace.shell@:';
+    const backViewKey = 'view:nav.back.btn@:';
+    const sidebarEl = makeEl({ class: 'nav', 'data-c': 'nav', 'data-layer': 'L2 L1', 'data-pv': navViewKey, 'data-q': '' });
+    const backBtn = makeEl({ type: 'button', 'data-act': 'back', 'data-c': 'panel', 'data-layer': 'self-layer', 'data-pv': backViewKey }, 'BUTTON');
+    pvNodes.set(navViewKey, sidebarEl);
+    pvNodes.set(backViewKey, backBtn);
+
+    let query = '';
+    let backArgs = true;
+    const drawInnerBack = () => ctLeaf(backViewKey, '', () => {
+      if (READ_OWN) READ_OWN.add('~s.back');
+      for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add('~s.back');
+      return backArgs
+        ? '<button type="button" data-act="back" data-c="panel" data-layer="self-layer"></button>'
+        : '<button type="button" data-act="back"></button>';
+    });
+    const drawNavLeaf = () => ctLeaf('leaf:nav', '', () => ({
+      key: 'nav',
+      html: ctLeaf(navViewKey, '', () => {
+        if (READ_OWN) READ_OWN.add('~s.q');
+        for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add('~s.q');
+        return '<aside class="nav" data-q="' + query + '">' + drawInnerBack() + '</aside>';
+      }),
+    }));
+
+    // 3. Custom container root (leaf:customNav -> view:nav.custom.root@:) whose root button toggles data-c="panel"
+    const customViewKey = 'view:nav.custom.root@:';
+    const customRootEl = makeEl({ type: 'button', 'data-act': 'back', 'data-c': 'panel', 'data-layer': 'L2 L1', 'data-pv': customViewKey }, 'BUTTON');
+    pvNodes.set(customViewKey, customRootEl);
+    let customArgs = true;
+    const drawCustomLeaf = () => ctLeaf('leaf:customNav', '', () => ({
+      key: 'customNav',
+      html: ctLeaf(customViewKey, '', () => {
+        if (READ_OWN) READ_OWN.add('~s.custom');
+        for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add('~s.custom');
+        return customArgs
+          ? '<button type="button" data-act="back" data-c="panel"></button>'
+          : '<button type="button" data-act="back"></button>';
+      }),
+    }));
+
+    ctBegin();
+    drawNavLeaf();
+    drawCustomLeaf();
+    ctEnd();
+
+    // Case 1: Ordinary search on sidebar container root stays local and keeps data-c="nav" and data-layer="L2 L1"
+    query = 'theme';
+    const navDone = renderLocal(true, ['~s.q']);
+
+    // Case 2: Embedded bare view inside sidebar drops data-c="panel" and data-layer="self-layer" cleanly in renderLocal
+    backArgs = false;
+    const backDropDone = renderLocal(true, ['~s.back']);
+    const backArgsAfterDrop = actionArgs(backBtn);
+    backArgs = true;
+    renderLocal(true, ['~s.back']);
+    const backArgsAfterAdd = actionArgs(backBtn);
+    backArgs = false;
+    renderLocal(true, ['~s.back']);
+    const backArgsAfterSecondDrop = actionArgs(backBtn);
+
+    // Case 3a: Container root removes its own data-c="panel" -> overlaps with projection, so renderLocal returns false
+    // and restores CT_PIECE so full projection redraws leaf:customNav and stamps data-c="customNav"
+    const customPrevPiece = CT_PIECE[customViewKey];
+    customArgs = false;
+    const customDropLocal = renderLocal(true, ['~s.custom']);
+    const customPieceRestored = CT_PIECE[customViewKey] === customPrevPiece;
+    const customLeafInvalidated = CT_PIECE['leaf:customNav'].sig === null;
+
+    // Simulate the full projection fallback redrawing leaf:customNav, then check subsequent local redraws stay local
+    ctBegin();
+    const customRedrawn = drawCustomLeaf();
+    ctEnd();
+    customRootEl.setAttribute('data-c', 'customNav');
+    customArgs = true;
+    const customAddLocal = renderLocal(true, ['~s.custom']);
+
+    document.createElement = origCreate;
+    document.querySelectorAll = origQsa;
+  `);
+  assert.equal(run('navDone'), true);
+  assert.equal(run('backDropDone'), true);
+  assert.deepEqual(value('sidebarEl._attrs'), {
+    class: 'nav',
+    'data-c': 'nav',
+    'data-layer': 'L2 L1',
+    'data-pv': 'view:nav.workspace.shell@:',
+    'data-q': 'theme',
+  });
+  assert.deepEqual(value('backBtn._attrs'), {
+    type: 'button',
+    'data-act': 'back',
+    'data-pv': 'view:nav.back.btn@:',
+  });
+  assert.equal(run('backArgsAfterDrop.c'), undefined);
+  assert.equal(run('backArgsAfterDrop.layer'), undefined);
+  assert.equal(run('backArgsAfterAdd.c'), 'panel');
+  assert.equal(run('backArgsAfterSecondDrop.c'), undefined);
+  assert.equal(run('customDropLocal'), false);
+  assert.equal(run('customPieceRestored'), true);
+  assert.equal(run('customLeafInvalidated'), true);
+  assert.doesNotMatch(run('customRedrawn.html') as string, /data-c="/);
+  assert.equal(run('customAddLocal'), false);
+});

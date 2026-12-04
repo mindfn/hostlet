@@ -1,0 +1,409 @@
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import {
+  address, addressLink, errorText, HttpError, log, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
+} from 'hostlet/sdk';
+import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Plugin } from 'hostlet/sdk';
+
+interface CheckSettings {
+  checkEvery: number;
+  timeout: number;
+}
+
+interface OpenJob {
+  jobId: string;
+  topicId: string;
+  checkTaskId?: string;
+}
+
+type Completion = Pick<Events['background.finished'], 'code' | 'signal' | 'stopped' | 'error'> & { timedOut?: true };
+type JobMode = { service: true } | (CheckSettings & { service?: undefined });
+type LiveJob = Job & JobMode & Pick<OpenJob, 'checkTaskId'> & { timedOut?: true };
+type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & { service?: boolean };
+
+interface JobRecord extends JobStart, Partial<CheckSettings>, Pick<OpenJob, 'checkTaskId'> {
+  service?: true;
+  endedAt?: number;
+  code?: number | null;
+  signal?: string | null;
+  stopped?: boolean;
+  timedOut?: true;
+  messageId?: string;
+  error?: string;
+}
+
+const RESTARTED = '宿主重启，命令中断';
+const MINUTE = 60_000;
+const historyFile = (dir: string) => join(dir, 'background.jsonl');
+const appendRecord = (file: string, record: JobRecord) => appendFileSync(file, `${JSON.stringify(record)}\n`);
+const resultStatus = ({ code, stopped, timedOut, service }: Pick<JobRecord, 'code' | 'stopped' | 'timedOut' | 'service'>) =>
+  timedOut ? 'failed' : stopped ? 'canceled' : !service && code === 0 ? 'completed' : 'failed';
+
+function commandSummary(command: string): string {
+  const compact = command.replace(/\s+/g, ' ').trim();
+  return compact.slice(0, 60).replaceAll('`', '｀') + (compact.length > 60 ? '…' : '');
+}
+
+function fencedBlock(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const first = lines.findIndex((line) => line.trim());
+  const last = lines.findLastIndex((line) => line.trim());
+  const body = lines.slice(first, last + 1).join('\n');
+  let maxRun = 2;
+  for (const [run] of body.matchAll(/`+/g)) maxRun = Math.max(maxRun, run.length);
+  const fence = '`'.repeat(maxRun + 1);
+  return `${fence}\n${body}\n${fence}`;
+}
+
+function readHistory(file: string): JobRecord[] {
+  if (!existsSync(file)) return [];
+  const latest = new Map<string, JobRecord>();
+  for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
+    const record = JSON.parse(line) as JobRecord;
+    latest.set(record.id, record);
+  }
+  return [...latest.values()];
+}
+
+/** The tool group that carries job_start. Another group may register a tool of the same name. */
+const JOB_SERVER = 'hostlet';
+
+export default function backgroundPlugin(home: Home, ext: ExternalPluginContext): Plugin {
+  return {
+    name: 'background',
+    title: '后台任务',
+    about: '成员用它启动耗时命令，命令由宿主管，结束时在主题里叫醒它。',
+    group: '给成员的工具',
+    needs: ['topics', 'messages', 'members', 'a2a', 'entry', 'push', 'i18n'],
+    async start(ctx) {
+      ctx.hook('topic.records', () => 'background.jsonl');
+      // Every client may have background tools of its own; what they start belongs to that client, not to the topic.
+      ctx.note('session.init', { title: '耗时命令走 job_start，客户端自带的后台任务结果不回主题', when: '每段会话开头' });
+      // Only when the member can actually call job_start here: the tool group may be switched off for this topic or above it.
+      const jobStartHere = (topicId: string) => ctx.runtime.has('tools') && ctx.get('tools').servers(topicId)
+        .some(({ server, tools }) => server === JOB_SERVER && ctx.get('topics').uses(topicId, `tools:${server}`, true) && tools.some((tool) => tool.name === 'job_start'));
+      ctx.hook('session.init', ({ topicId }) => !jobStartHere(topicId) ? undefined : ctx.get('i18n').lang() === 'en'
+        ? '- Run long commands with job_start; the topic is told when they end. Background tasks of your client itself may be ended by a restart, and their results do not come back to the topic.'
+        : '- 耗时命令用 job_start，结束后会通知主题。客户端自带的后台任务重启可能中断，结果也不会回到主题。');
+      ctx.effect(ext.config.declare([
+        {
+          key: 'checkEvery', kind: 'number',
+          label: { default: '状态检查间隔',
+            translations: { en: 'Status check interval' } },
+          description: { default: '每隔多少秒检查一次后台命令的运行状态。',
+            translations: { en: 'How often to check whether background commands are still running.' } },
+          default: 30, minimum: 1, unit: 'seconds', integer: true, presets: [10, 30, 60, 120, 300],
+        },
+        {
+          key: 'timeout', kind: 'number',
+          label: { default: '后台任务超时',
+            translations: { en: 'Background task timeout' } },
+          description: { default: '后台命令最多运行多少秒；0 表示不限制。',
+            translations: { en: 'Maximum runtime of a background command in seconds; 0 means unlimited.' } },
+          default: 240, minimum: 0, unit: 'seconds', integer: true, presets: [0, 60, 120, 240, 600, 1800],
+        },
+      ]));
+      const notifier = ctx.get('members').register(ctx, { name: '后台任务', handle: 'background', icon: 'terminal', color: { primary: '#7762a4' } });
+      const topics = ctx.get('topics');
+      const messages = ctx.get('messages');
+      const members = ctx.get('members');
+      const a2a = ctx.get('a2a');
+      const entry = ctx.get('entry');
+      const push = ctx.get('push');
+      ctx.effect(ctx.get('i18n').register('background', {
+        zh: { checkEvery: '检查间隔（分钟）', timeout: '超时上限（分钟，0 为不限）' },
+        en: { checkEvery: 'Check interval (minutes)', timeout: 'Timeout (minutes, 0 for no limit)' },
+      }));
+      const jobs = new Map<string, LiveJob>();
+      const openFile = home.path('plugins', 'background', 'open.json');
+      const openJobs = new Map(readJson<OpenJob[]>(openFile, []).map((job) => [job.jobId, job]));
+      const saveOpen = () => writeDocuments(home, [{ path: openFile, value: [...openJobs.values()] }]);
+      const hasSchedule = () => entry.ops().ops.some(({ name }) => name === 'schedule.create');
+      const visibleMessage = (topicId: string, messageId?: string) => {
+        if (!messageId) return false;
+        if (a2a.live(topicId).some((turn) => turn.messageId === messageId)) return true;
+        const message = messages.get(messageId, { includeDeleted: true });
+        return message?.topicId === topicId && message.deletedAt === undefined;
+      };
+      const jobChatTarget = ({ topicId, startedMessageId, thread }: Pick<JobStart, 'topicId' | 'startedMessageId' | 'thread'>) =>
+        visibleMessage(topicId, startedMessageId) ? startedMessageId
+          : visibleMessage(topicId, thread) ? thread
+            : undefined;
+      const runningView = ({ child, output: _output, stopped: _stopped, ...record }: LiveJob) => {
+        const target = jobChatTarget(record);
+        return {
+          ...record, status: 'running' as const, runningFor: `${Math.round((Date.now() - record.startedAt) / 1000)}s`, pid: child.pid,
+          ...(target ? { address: address.message(record.topicId, target) } : {}),
+        };
+      };
+      const historyView = (record: JobRecord) => {
+        if (record.endedAt === undefined) return { ...record, status: 'failed' as const, error: RESTARTED };
+        const view = { ...record, status: resultStatus(record), durationMs: record.endedAt - record.startedAt };
+        const message = record.messageId ? messages.get(record.messageId, { includeDeleted: true }) : undefined;
+        if (message?.topicId !== record.topicId) return view;
+        return message.deletedAt !== undefined ? { ...view, messageDeleted: true } : { ...view, address: address.message(record.topicId, message.id) };
+      };
+
+      const report = (job: JobStart, title: string, result: string, output: string, hint = '') => {
+        const heading = /[\r\n`]/.test(job.command)
+          ? `${title}（${result}）：\n${fencedBlock(job.command)}`
+          : `${title}：\`${job.command}\`（${result}）`;
+        const tail = output.trim();
+        return notifier.send({
+          topicId: job.topicId, targets: [job.memberId], thread: job.thread,
+          content: [
+            heading,
+            job.note ? `启动时的备注：${job.note}` : '',
+            tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。',
+            hint,
+          ].filter(Boolean).join('\n\n'),
+        }).message.id;
+      };
+
+      const forget = ({ jobId }: OpenJob) => {
+        openJobs.delete(jobId);
+        saveOpen();
+      };
+      const clearCheck = async (open: OpenJob) => {
+        if (open.checkTaskId) {
+          if (!hasSchedule()) return;
+          await entry.invoke('schedule.remove', { id: open.checkTaskId }).catch((error) => {
+            // The task may have been canceled by the owner or already removed before a restart.
+            if (!(error instanceof HttpError) || error.status !== 404) throw error;
+          });
+        }
+        forget(open);
+      };
+
+      const finish = async (open: OpenJob, dir: string, record: JobRecord, result: Completion, output = '') => {
+        const endedAt = Date.now();
+        const seconds = Math.round((endedAt - record.startedAt) / 1000);
+        const { code, signal, stopped, timedOut, error } = result;
+        const identity = { jobId: record.id, topicId: record.topicId, memberId: record.memberId };
+        const finished: Events['background.finished'] = { ...identity, code, signal, stopped, error };
+        const interrupted = error === RESTARTED;
+        const title = record.service
+          ? interrupted ? '服务已停止（宿主重启）' : stopped ? '服务已停止' : '服务意外退出'
+          : interrupted ? '后台任务中断（宿主重启）' : timedOut ? '后台任务超时' : stopped ? '后台任务被停止' : '后台任务结束';
+        const hint = record.service && interrupted ? '如果还需要此服务，可用原命令再次调用 `job_start`，并传入 `service: true`。' : '';
+        const reason = error ?? (code === null ? `信号 ${signal}` : `退出码 ${code}`);
+        try {
+          finished.messageId = report(record, title, `${reason}，用时 ${seconds} 秒`, output, hint);
+        } catch (error) {
+          finished.error ??= errorText(error);
+        }
+        const { messageId } = finished;
+        try {
+          if (existsSync(dir)) {
+            appendRecord(historyFile(dir), {
+              ...record, checkTaskId: open.checkTaskId,
+              endedAt, code, signal, stopped, timedOut, messageId, error: finished.error,
+            });
+            push.send('background.changed', {
+              ...identity, status: resultStatus({ ...result, service: record.service }), ...(messageId ? { messageId } : {}),
+            });
+          }
+          await clearCheck(open);
+        } catch (error) {
+          log('background', `could not finalize ${record.id}`, error);
+        }
+        ctx.runtime.emit('background.finished', finished);
+      };
+
+      const reconcile = async (open: OpenJob) => {
+        const topic = topics.get(open.topicId);
+        if (!topic) {
+          forget(open);
+          return;
+        }
+        const record = readHistory(historyFile(topic.dir)).find(({ id }) => id === open.jobId);
+        if (!record || record.endedAt !== undefined) {
+          await clearCheck(open);
+          return;
+        }
+        await finish(open, topic.dir, record, { code: null, signal: null, stopped: false, error: RESTARTED });
+      };
+
+      const background = {
+        start({ topicId, memberId, command, note = '', thread, startedMessageId, checkEvery, timeout, service }: StartInput) {
+          const topic = topics.get(topicId);
+          if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
+          if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+          const recipient = members.get(memberId);
+          if (!recipient?.enabled) throw new Error('没有这个成员，或者它停用了');
+          if (!a2a.worksIn(topicId, memberId)) throw new Error(`成员 ${recipient.name} 不在这个主题的成员里`);
+          if (!command.trim()) throw new Error('命令不能为空');
+          let mode: JobMode;
+          if (service) {
+            if (checkEvery !== undefined || timeout !== undefined) throw new HttpError(400, '常驻服务不能同时设置 checkEvery 或 timeout');
+            mode = { service: true };
+          } else {
+            const settings = ext.config.all();
+            checkEvery ??= Number(settings.checkEvery);
+            timeout ??= Number(settings.timeout);
+            if (checkEvery < 1 || timeout < 0) throw new HttpError(400, '检查间隔至少 1 分钟，超时上限不能为负数');
+            mode = { checkEvery, timeout };
+          }
+          const record: JobStart & JobMode = {
+            id: newId('job'), topicId, memberId, command, note, startedAt: Date.now(),
+            ...mode,
+            ...(thread ? { thread } : {}),
+            ...(startedMessageId ? { startedMessageId } : {}),
+          };
+          const file = historyFile(topic.dir);
+          const open: OpenJob = { jobId: record.id, topicId };
+          const job: LiveJob = {
+            ...record, output: '',
+            child: startChild(`${command} 2>&1`, [], {
+              cwd: topic.dir,
+              shell: true,
+              onLine: (line) => (job.output = `${job.output}${line}\n`.slice(-6000)),
+            }),
+          };
+          try {
+            appendRecord(file, record);
+            openJobs.set(job.id, open);
+            saveOpen();
+          } catch (error) {
+            openJobs.delete(job.id);
+            job.child.kill(true);
+            throw error;
+          }
+          jobs.set(job.id, job);
+          const registration = !job.service && hasSchedule() ? entry.invoke('schedule.create', {
+            when: { kind: 'every', minutes: Math.max(1, Math.min(job.checkEvery, job.timeout || job.checkEvery)), from: job.startedAt },
+            op: 'instances.job_check', args: { jobId: job.id }, topicId, about: commandSummary(command),
+          }).then((task) => {
+            const { id } = task as { id: string };
+            open.checkTaskId = job.checkTaskId = id;
+            saveOpen();
+            appendRecord(file, { ...record, checkTaskId: id });
+            return undefined;
+          }).catch((error) => {
+            job.child.kill(true);
+            return `检查登记失败：${errorText(error)}`;
+          }) : undefined;
+          void job.child.exited.then(async ({ code, signal }) => {
+            const error = await registration;
+            if (!jobs.delete(job.id)) return;
+            await finish(open, topic.dir, record, { code, signal, stopped: job.stopped === true, timedOut: job.timedOut, error }, job.output);
+          });
+          ctx.runtime.emit('background.started', { topicId });
+          push.send('background.changed', { jobId: job.id, topicId, memberId, status: 'running' });
+          return job.id;
+        },
+        get: (id) => jobs.get(id),
+        running: (topicId) => [...jobs.values()].filter((job) => job.topicId === topicId && !job.stopped)
+          .map(({ memberId, thread, startedAt }) => ({ memberId, thread, startedAt })),
+      } satisfies Background;
+      ctx.provide('background', background);
+      const stop = (job: LiveJob) => {
+        job.stopped = true;
+        job.child.kill(true);
+      };
+      ctx.on('topic.updated', ({ topic }) => {
+        if (!topic.deletedAt && topic.archivedAt === null) return;
+        for (const job of jobs.values()) if (job.topicId === topic.id) stop(job);
+      });
+
+      ctx.effect(entry.op({
+        name: 'instances.job_start', about: '在主题目录启动耗时后台命令，命令结束后平台会在主题里发消息通知指定成员（启动后可直接结束本轮；不要依赖 CLI 自带的后台任务，其通知到不了主题）。',
+        input: object({
+          topicId: { type: 'string', description: '命令运行的主题编号' },
+          memberId: { type: 'string', member: true, description: '接收完成消息的成员，省略时通知调用者' },
+          command: { type: 'string' },
+          note: { type: 'string', description: '随完成消息附上的备注' },
+          checkEvery: { type: 'number', minimum: 1, description: '检查间隔（分钟），省略时沿用插件配置' },
+          timeout: { type: 'number', minimum: 0, description: '超时上限（分钟），0 为不限，省略时沿用插件配置' },
+          service: { type: 'boolean', description: '托管常驻服务。设为 true 时免检查和超时，不阻塞宿主重启，不能与 checkEvery 或 timeout 同传' },
+        }, ['topicId', 'command']),
+        http: ['POST', '/api/jobs'], topic: 'topicId', agent: true,
+        tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name },
+        run({ topicId, memberId, command, note, checkEvery, timeout, service }, { member }) {
+          const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
+          const id = background.start({
+            topicId, memberId: memberId ?? member?.id ?? OWNER_ID, command, note, checkEvery, timeout, service,
+            ...(live?.thread ? { thread: live.thread } : {}),
+            ...(live?.messageId ? { startedMessageId: live.messageId } : {}),
+          });
+          return { id, open: address.topic(topicId) };
+        },
+        text: ({ id }: { id: string }) => `已启动，任务号 ${id}。现在可以结束这一轮，结束后会有消息叫你。`,
+      }));
+      ctx.effect(entry.op({
+        name: 'instances.job_check', about: '日程检查后台命令，提醒发起成员、停止已超时的命令或补报中断。',
+        input: object({ jobId: { type: 'string', description: '任务编号' } }, ['jobId']),
+        http: ['POST', '/api/jobs/:jobId/check'],
+        async run({ jobId }) {
+          const job = jobs.get(jobId);
+          if (!job) {
+            const open = openJobs.get(jobId);
+            if (open) await reconcile(open);
+            return;
+          }
+          if (job.service || job.stopped) return;
+          const elapsed = Date.now() - job.startedAt;
+          if (job.timeout > 0 && elapsed >= job.timeout * MINUTE) {
+            job.timedOut = true;
+            stop(job);
+            return;
+          }
+          report(job, '后台任务仍在运行', `已运行 ${Math.round(elapsed / 1000)} 秒`, job.output);
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'instances.jobs', about: '列出运行中的后台任务。指定主题可同时读取已记录的历史，成员只看当前主题。',
+        input: object({
+          topic: { type: 'string', description: '主题编号，省略时列出所有运行中的任务' },
+          history: { type: 'boolean', description: '同时读取指定主题里的历史任务' },
+        }),
+        http: ['GET', '/api/jobs'], topic: 'topic', agent: true,
+        run({ topic: topicId, history }: { topic?: string; history?: boolean }) {
+          if (topicId === undefined) {
+            if (history) throw new HttpError(400, '读取历史要指定主题（topic）');
+            return [...jobs.values()].map(runningView);
+          }
+          const topic = topics.get(topicId);
+          if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
+          const running = [...jobs.values()].filter((job) => job.topicId === topic.id);
+          if (!history) return running.map(runningView);
+          const records = readHistory(historyFile(topic.dir))
+            .filter((record) => record.topicId === topic.id && !jobs.has(record.id))
+            .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
+          return [...running.sort((a, b) => b.startedAt - a.startedAt).map(runningView), ...records.map(historyView)];
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'instances.job_stop', about: '停止一个后台任务。成员可以停止当前主题里的任务。',
+        input: object({ id: { type: 'string', description: '任务编号' } }, ['id']),
+        http: ['POST', '/api/jobs/:id/stop'], agent: true,
+        run({ id }: { id: string }, { member, topicId }) {
+          const job = jobs.get(id);
+          if (!job) throw new HttpError(404, '没有这个任务，可能已经结束。');
+          if (member && job.topicId !== topicId) throw new HttpError(403, '成员只能停止当前主题的后台任务。');
+          stop(job);
+        },
+        text: () => '已停止。',
+      }));
+      ctx.hook('restart.busy', () => [...jobs.values()].filter(({ service }) => !service).map((job) => {
+        const { id, topicId, memberId, command } = job;
+        const targetMid = jobChatTarget(job);
+        const base = targetMid ? address.message(topicId, targetMid) : address.topic(topicId);
+        const topic = addressLink(`${base}?job=${encodeURIComponent(id)}`, topics.get(topicId)?.title ?? topicId);
+        const member = (members.get(memberId)?.name ?? memberId).replace(/\s+/g, ' ');
+        return `后台任务 · ${member} · ${topic} · \`${commandSummary(command)}\``;
+      }));
+      ctx.effect(() => {
+        for (const job of jobs.values()) job.child.kill(true);
+        jobs.clear();
+      });
+      if (!home.checkOnly) {
+        const restore = async () => {
+          await Promise.all([...openJobs.values()].filter(({ jobId }) => !jobs.has(jobId)).map(reconcile));
+        };
+        if (ctx.runtime.ready) await restore();
+        else ctx.hook('host.ready', restore);
+      }
+    },
+  };
+}

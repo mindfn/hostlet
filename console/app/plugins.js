@@ -1,0 +1,509 @@
+/* The console runs the PDL fragments of enabled plugins. State and requests stay with their topic. */
+'use strict';
+const PLUG_HOST = {
+  currentTopic: 'hlPluginTopic', topics: 'hlPluginTopics', subtopics: 'hlPluginSubtopics',
+  members: 'hlPluginMembers', composer: 'hlPluginComposer'
+};
+const PLUGIN_PUBLIC = {
+  acts: ['openTopic', 'openMessage', 'openTab', 'composeQuote', 'insert', 'toast', 'copy', 'openUrl', 'open', 'close', 'dialog', 'plugin', 'plugSet', 'hlGo', 'topicSet'],
+  data: Object.keys(PLUG_HOST)
+};
+ENGINE_PARTS.pluginPublic = PLUGIN_PUBLIC;
+S.plug = Object.create(null);
+
+const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), PLUG_PENDING = new Map();
+ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
+let plugIndexRead = 0, plugBootIndex, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugIndexTimer = null;
+const PLUG_EVENTS = new Map();
+let hlDocumentPlugins = {};
+
+function hlPluginIndexRead() {
+  return Promise.all([hlFetch('GET', '/api/plugins'), hlFetch('GET', '/api/console/pdl')]);
+}
+function hlPluginIndexStart() {
+  return hlPluginIndexRead().then(function (snapshot) { plugBootIndex = snapshot; }, hlFail);
+}
+onStart('pdl', function () {
+  const snapshot = plugBootIndex;
+  plugBootIndex = null;
+  if (snapshot) return hlPluginIndexApply(...snapshot);
+});
+function hlPluginIndexRefresh() {
+  const read = ++plugIndexRead;
+  return hlPluginIndexRead().then(function (snapshot) {
+    if (read === plugIndexRead) return hlPluginIndexApply(...snapshot);
+  }, hlFail);
+}
+function hlPluginIndexRefreshSoon() {
+  if (plugIndexTimer) return;
+  plugIndexTimer = setTimeout(function () { plugIndexTimer = null; hlPluginIndexRefresh(); }, 100);
+}
+function hlPluginListen(es) {
+  plugEvents = es;
+  PLUG_INDEX.forEach(function (registration) {
+    for (const [event, listener] of registration.events || []) es.addEventListener(event, listener);
+  });
+  es.addEventListener('open', hlPluginIndexRefresh);   /* Catch changes made while disconnected. */
+  es.addEventListener('plugin.changed', function (event) {
+    hlPluginIndexRefresh();
+  });
+  es.addEventListener('console.pdl.changed', hlPluginIndexRefreshSoon);
+}
+function hlPluginRejected(pk) {
+  return (PDL_SLOT_REJECTS[pk] || []).some(function (r) { return r.reason !== 'host'; });
+}
+function hlPluginClosePanel(id) {
+  const wasOpen = navTabs('panel').open;
+  rtClose('panel', id);
+  navTabs('panel').open = wasOpen;
+}
+function hlPluginRemove(pk, replacing) {
+  const registration = PLUG_INDEX.get(pk);
+  PLUG_INDEX.delete(pk);
+  registration.dispose?.();
+  pdlUnregister(pk);
+  VIEW_ENTRIES.forEach(function (view, id) {
+    if (view.plugin !== pk) return;
+    VIEW_ENTRIES.delete(id);
+    if (view.places.includes('panel') && !replacing) hlPluginClosePanel(id);
+  });
+  registration.routes.forEach(function (route) { PLUG_ROUTES.delete(route); delete PAGES[route]; });
+  PLUG_CACHE.forEach(function (read, key) {
+    if (read.plugin === pk) {
+      read.controller?.abort();
+      PLUG_CACHE.delete(key);
+    }
+  });
+}
+function hlPluginIndexApply(plugins, index) {
+  const starting = [], replacedPanel = [];
+  hlDocumentPlugins = index;
+  const main = HL.topic && hlEffectiveMain(), route = S.route;
+  const panel = HL.topic && hlTopicViewSpec()?.panel, panelWasAvailable = panel && hlPanelViewAllowed(panel);
+  const defaults = HL.topic && hlDefaultPanelTabs(HL.topic.id, main).join('\n');
+  HLP.plugins = plugins;
+  S.plugins = Object.fromEntries(plugins.map(function (p) {
+    return [p.name, { installed: true, on: p.state === 'started' || Object.hasOwn(index, p.name) }];
+  }));
+  PLUG_INDEX.forEach(function (registration, pk) {
+    if (index[pk]?.revision === registration.revision) return;
+    const replacing = !!index[pk];
+    if (replacing) VIEW_ENTRIES.forEach(function (view, id) {
+      if (view.plugin === pk && view.places.includes('panel') && rtHas('panel', id)) replacedPanel.push(id);
+    });
+    hlPluginRemove(pk, replacing);
+  });
+  Object.entries(index).forEach(function ([pk, frag]) {
+    if (PLUG_INDEX.has(pk)) return;
+    const conflict = Object.keys(frag.views || {}).find(function (id) { return Object.hasOwn(PDL_VIEWS, id); })
+      || Object.keys(frag.rows || {}).find(function (id) { return Object.hasOwn(PDL_ROWS, id); })
+      || (frag.topicViews || []).find(function (v) { return VIEW_ENTRIES.has(v.id); })?.id;
+    if (conflict) { hlReport('pdl', tc('hl.plugins.conflict', pk, conflict)); return; }
+    const registration = { revision: frag.revision, routes: [] };
+    PLUG_INDEX.set(pk, registration);
+    const tools = rtCfg('panel').tools;
+    const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
+    const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {
+      const open = routes.has(v.id) ? { page: v.id, node: v.id } : { node: v.id };
+      return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: v.icon, open: open } };
+    });
+    const contribution = entries.length ? Object.assign({}, frag, { inserts: (frag.inserts || []).concat(entries) }) : frag;
+    pdlRegister(contribution, pk, S.plugins[pk]);
+    if (!PDL_PLUGIN_FRAGS[pk]) return;
+    const replacement = pdlReplaceConflict(pk);
+    if (replacement) {
+      hlPluginRemove(pk);
+      hlReport('pdl', tc('hl.plugins.replaceConflict', pk, replacement.by, replacement.type));
+      return;
+    }
+    if (frag.eager) starting.push(pdlPluginNeed(pk));
+    Object.entries(frag.views || {}).forEach(function ([id, view]) {
+      if (!view.route || PAGES[view.route]) return;
+      /* An item route is also the plugin's name in an address: #<route>/<item> must name the plugin it needs. */
+      if (view.item && view.route !== pk) { hlReport('pdl', tc('hl.plugins.itemRouteName', pk, view.route)); return; }
+      PLUG_ROUTES.set(view.route, { plugin: pk, space: view.space || 'workspace', item: !!view.item, panel: view.panel || '' });
+      PAGES[view.route] = function () { return pdlView(id); };
+      registration.routes.push(view.route);
+    });
+    (frag.topicViews || []).forEach(function (view) {
+      const target = view.view || view.id;
+      if (PDL_VIEWS[target]?.plugin !== pk) return;
+      const icon = frag.icons?.[view.icon] ? 'plugin:' + pk + '/' + view.icon : view.icon;
+      registerView({
+        ...view, view: target, plugin: pk, icon: icon || 'file', entry: true,
+        available: function (topicId) { return hlPluginViewAvailable(pk, view, topicId); },
+        select: function (context) { return hlPluginSelect(view.id, context); }
+      });
+    });
+  });
+  replacedPanel.forEach(function (id) {
+    const view = VIEW_ENTRIES.get(id);
+    if (!view || !view.places.includes('panel')) hlPluginClosePanel(id);
+  });
+  if (HL.topic && route === 'chat' && (main !== hlEffectiveMain() || (panel && panelWasAvailable !== hlPanelViewAllowed(panel))
+      || defaults !== hlDefaultPanelTabs(HL.topic.id, main).join('\n'))) hlPanelApplyTopic(HL.topic.id);
+  const routeBase = route?.split('/')[0], knownRoute = route && (PAGES[route] || PDL_PAGES[routeBase]?.routeItem || PLUG_ROUTES.get(routeBase)?.item);
+  if (route && !knownRoute) go(startRoute(), { address: true });
+  render(true);
+  if (starting.length) return Promise.all(starting);
+}
+ENGINE_PARTS.pluginLoad = function (pk) {
+  const registration = PLUG_INDEX.get(pk);
+  return hlFetch('GET', '/api/console/pdl/' + encodeURIComponent(pk)).catch(function (error) {
+    if (PLUG_INDEX.get(pk) === registration) {
+      hlPluginRemove(pk);
+      hlFail(error);
+      if (HL.topic && S.route === 'chat') hlPanelApplyTopic(HL.topic.id);
+      render(true);
+    }
+    return {};
+  });
+};
+function hlPluginViewAvailable(plugin, view, topicId) {
+  if (!plugOn(plugin) || hlPluginRejected(plugin)) return false;
+  if (view.localPage && !webLocalConsole()) return false;
+  if (view.activeTopic && (!hlTopic(topicId) || hlTopic(topicId).archivedAt != null)) return false;
+  if (!view.cap && !view.pluginCap) return true;
+  const caps = HL.about?.id === topicId ? HL.about?.caps || [] : [];
+  const path = hlTopicPath(topicId).reverse();
+  const uses = function (cap, fallback) {
+    if (!cap) return true;
+    const setting = path.find(function (t) { return Object.hasOwn(t.caps || {}, cap); });
+    return setting ? setting.caps[cap] : caps.find(function (c) { return c.id === cap; })?.on ?? fallback;
+  };
+  return uses(view.pluginCap, true) && uses(view.cap, false);
+}
+
+function hlViewShown(id) {
+  return S.route === id || (S.route === 'chat' && !!HL.topic &&
+    (hlEffectiveMain() === id || (!!S.panel && ENGINE_PARTS.tabVisible('panel').includes(id))));
+}
+function hlPluginRouteSelect(route, context) {
+  const pluginRoute = PLUG_ROUTES.get(route), registration = pluginRoute && PLUG_INDEX.get(pluginRoute.plugin);
+  if (!registration) return;
+  const nav = NAV.seq, live = function () { return NAV.seq === nav && S.route === route; };
+  const selectContext = Object.assign({}, context, { live: live });
+  return pdlPluginNeed(pluginRoute.plugin)?.then(function () {
+    if (!live()) return;
+    if (PLUG_INDEX.get(pluginRoute.plugin) === registration) registration.ui?.select?.(route, selectContext);
+  });
+}
+function hlPluginSelect(id, context) {
+  const view = VIEW_ENTRIES.get(id);
+  if (!view?.plugin) return;
+  const registration = PLUG_INDEX.get(view.plugin), topic = HL.topic;
+  return pdlPluginNeed(view.plugin)?.then(function () {
+    if (PLUG_INDEX.get(view.plugin) === registration && HL.topic === topic && hlViewShown(id)) registration.ui?.select?.(id, context);
+  });
+}
+/* An enabled plug-in's companion module is trusted code, like its host entry point. It owns its bindings and their lifetime. */
+function hlPluginBind(pk, registration, module) {
+  const controller = new AbortController(), unbind = [], key = function (name) { return 'plugin:' + pk + '/' + name; };
+  let ownDialog;
+  const request = function (method, path, body) { return hlFetch(method, path, body, controller.signal); };
+  const ns = PDL_PLUGIN_FRAGS[pk]?.ns || pk;
+  const t = function (k) {
+    const rest = Array.prototype.slice.call(arguments, 1);
+    const pack = I18N[ns];
+    const hit = pack && (i18nLeaf(pack[i18nLang()] || {}, k) ?? i18nLeaf(pack.zh || {}, k));
+    return tc.apply(null, [hit != null ? ns + '.' + k : k].concat(rest));
+  };
+  const ui = module.default({
+    key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn,
+    t: t, tText: tcText, lang: function () { return S.lang; },
+    pickFileSources: function (options) { return hlPickFileSources(options, controller.signal); },
+    refreshDraftPreview: hlPaintActiveDraft,
+    addDraftAttachment(input, attachment) {
+      const topic = hlComposerDraft();
+      if (topic && hlIsComposer(input)) hlAddDraftAttachment(topic, input, attachment);
+    },
+    registerSpans(provider) {
+      if (ENGINE_PARTS.spans) throw new Error('A span provider is already registered');
+      ENGINE_PARTS.spans = provider;
+      const release = function () { if (ENGINE_PARTS.spans === provider) delete ENGINE_PARTS.spans; };
+      unbind.push(release);
+      return release;
+    },
+    registerMeasurements(observers) {
+      if (ENGINE_PARTS.measurements) throw new Error('A measurement provider is already registered');
+      ENGINE_PARTS.measurements = observers;
+      const release = function () { if (ENGINE_PARTS.measurements === observers) delete ENGINE_PARTS.measurements; };
+      unbind.push(release);
+      return release;
+    },
+    registerMemberCredentials(read) {
+      if (ENGINE_PARTS.memberCredentials) throw new Error('A member credentials provider is already registered');
+      ENGINE_PARTS.memberCredentials = read;
+      unbind.push(() => { delete ENGINE_PARTS.memberCredentials; });
+    },
+    fail: function (error) { if (!controller.signal.aborted) hlFail(error); },
+    dialog: function (spec) {
+      if (controller.signal.aborted) return;
+      const lifetime = new AbortController(), openedSpec = Object.defineProperties({}, Object.getOwnPropertyDescriptors(spec));
+      openedSpec.signal = AbortSignal.any([controller.signal, lifetime.signal]);
+      dialog(openedSpec);
+      const opened = ownDialog = S.dialog;
+      return function dismiss() {
+        lifetime.abort();
+        if (S.dialog === opened) { S.dialog = null; render(true); }
+      };
+    }
+  });
+  registration.ui = ui;
+  [[VM, ui.models], [WHEN, ui.conditions], [A, ui.actions], [INPUTS, ui.inputs], [CHANGES, ui.changes]].forEach(function ([target, bindings]) {
+    Object.entries(bindings || {}).forEach(function ([id, fn]) {
+      const name = key(id);
+      target[name] = fn;
+      unbind.push(function () { delete target[name]; });
+    });
+  });
+  registration.events = Object.entries(ui.events || {}).map(function ([event, fn]) {
+    const listener = function (e) { fn(JSON.parse(e.data)); };
+    plugEvents?.addEventListener(event, listener);
+    return [event, listener];
+  });
+  registration.dispose = function () {
+    controller.abort();
+    for (const [event, listener] of registration.events) plugEvents?.removeEventListener(event, listener);
+    ui.dispose?.();
+    unbind.forEach(function (release) { release(); });
+    if (ownDialog && S.dialog === ownDialog) S.dialog = null;
+  };
+  return ui;
+}
+async function hlMountPlugin(pk, source) {
+  const registration = PLUG_INDEX.get(pk);
+  const url = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+  const module = await import(url).finally(function () { URL.revokeObjectURL(url); });
+  if (PLUG_INDEX.get(pk) === registration) hlPluginBind(pk, registration, module);
+}
+ENGINE_PARTS.pluginMount = hlMountPlugin;
+onRender(function () { PLUG_INDEX.forEach(function (registration) { registration.ui?.update?.(); }); });
+
+function hlPluginDraftPreview(input) {
+  for (const registration of PLUG_INDEX.values()) {
+    const text = registration.ui?.draftPreview?.(input);
+    if (typeof text === 'string' && text) return text;
+  }
+  return '';
+}
+
+function plugTopicId() { return S.route === 'chat' ? HL.topic?.id || '' : ''; }
+function plugState(pk, topicId) { return S.plug[pk]?.[topicId] || {}; }
+function plugField(object, field) {
+  return field.split('.').reduce(function (value, key) { return value != null && Object.hasOwn(Object(value), key) ? value[key] : undefined; }, object);
+}
+function plugHost(source, input) {
+  const [name, ...path] = source.split('.');
+  const root = Object.hasOwn(PLUG_HOST, name) && vmRead(PLUG_HOST[name]);
+  return path.reduce(function (value, key) {
+    const field = key[0] === '@' ? plugField(input, key.slice(1)) : key;
+    return value != null && field != null && Object.hasOwn(Object(value), field) ? value[field] : undefined;
+  }, root);
+}
+function plugValue(v, state, input) {
+  if (typeof v !== 'string') return v;
+  if (v === 'host.origin') return location.origin;
+  if (v.startsWith('host:')) return plugHost(v.slice(5), input);
+  if (v.startsWith('state.')) return plugField(state, v.slice(6));
+  if (v[0] === '@') return plugField(input, v.slice(1));
+  return v;
+}
+function plugParams(bindings, state, input) {
+  return Object.fromEntries(Object.entries(bindings || {}).map(function ([key, v]) {
+    return [key, plugValue(v, state, input)];
+  }).filter(function ([, v]) { return v != null; }));
+}
+function plugCall(pk, request, query, body, signal) {
+  if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(request.path) || request.path.split('/').some(function (part) { return part === '.' || part === '..'; })
+      || ['switch', 'reload'].includes(request.path)) {
+    return Promise.reject(new Error(tc('hl.plugins.relativePath')));
+  }
+  const params = new URLSearchParams(query).toString();
+  const path = '/api/plugins/' + encodeURIComponent(pk) + '/' + request.path + (params ? '?' + params : '');
+  return hlFetch(request.method || 'GET', path, body, signal);
+}
+
+/* Keep old data on screen while changing parameters. Unchanged rows keep their references. */
+function plugMerge(was, value) {
+  if (was === value || !was || !value || typeof was !== 'object' || typeof value !== 'object') return value;
+  if (Array.isArray(was) !== Array.isArray(value)) return value;
+  const prior = Array.isArray(was) ? new Map(was.filter(function (row) { return row?.id != null; }).map(function (row) { return [row.id, row]; })) : null;
+  const next = prior ? value.map(function (row, i) { return plugMerge(row?.id == null ? was[i] : prior.get(row.id), row); })
+    : Object.fromEntries(Object.entries(value).map(function ([k, v]) { return [k, plugMerge(was[k], v)]; }));
+  const keys = Object.keys(next);
+  return keys.length === Object.keys(was).length && keys.every(function (k) { return Object.hasOwn(was, k) && was[k] === next[k]; }) ? was : next;
+}
+/* Auto-wrap plugin source arrays with unique row.id into pdlKeyed + pdlKeyedList (zero code for plugin authors). */
+function plugKeyedArray(read, path, arr) {
+  if (!Array.isArray(arr) || !arr.length) return arr;
+  const ids = [], seen = new Set();
+  for (let i = 0; i < arr.length; i++) {
+    const row = arr[i];
+    if (!row || typeof row !== 'object' || row.id == null || row.id === '') return arr;
+    const id = String(row.id);
+    if (seen.has(id)) return arr;
+    seen.add(id);
+    ids.push(id);
+  }
+  const stores = read.stores || (read.stores = new Map());
+  let store = stores.get(path);
+  if (!store) {
+    store = pdlKeyed('plug:' + (read.key || read.plugin) + ':' + path);
+    stores.set(path, store);
+  }
+  for (let i = 0; i < arr.length; i++) store.set(ids[i], arr[i]);
+  store.keys().forEach(function (k) { if (!seen.has(k)) store.delete(k); });
+  return pdlKeyedList(ids, function (id) { return store.get(id); });
+}
+function plugWrapValue(read, value) {
+  if (Array.isArray(value)) return plugKeyedArray(read, '$', value);
+  if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+    let wrapped = null;
+    for (const [k, v] of Object.entries(value)) {
+      if (Array.isArray(v)) {
+        const w = plugKeyedArray(read, k, v);
+        if (w !== v) {
+          if (!wrapped) wrapped = Object.assign({}, value);
+          wrapped[k] = w;
+        }
+      }
+    }
+    return wrapped || value;
+  }
+  return value;
+}
+function plugRead(read) {
+  read.controller?.abort();
+  const controller = read.controller = new AbortController();
+  read.sent = JSON.stringify(read.query);
+  read.dirty = false;
+  read.error = false;
+  return plugCall(read.plugin, read.request, read.query, undefined, controller.signal).then(function (value) {
+    if (!controller.signal.aborted) {
+      read.value = plugMerge(read.value, value);
+      read.wrapped = plugWrapValue(read, read.value);
+    }
+  }, function () {
+    if (!controller.signal.aborted) read.error = true;
+  }).then(function () { if (!controller.signal.aborted) render(true); });
+}
+function plugInvalidate(event, data) {
+  const topicId = data.topicId || data.topic?.id || data.turn?.topicId || data.message?.topicId;
+  let changed = false;
+  plugProjected.forEach(function (key) {
+    const read = PLUG_CACHE.get(key);
+    if (read?.events.includes(event) && (!topicId || !read.topicId || read.topicId === topicId)) {
+      read.dirty = true;
+      changed = true;
+    }
+  });
+  if (changed) hlDrawSoon();
+}
+beforeRender(function () { plugReads = pdlReadSet(); });
+onRender(function () {
+  const current = new Set(), events = new Set();
+  plugReads.forEach(function (key) {
+    const read = PLUG_CACHE.get(key);
+    if (!read) return;
+    current.add(key);
+    read.events.forEach(function (event) { events.add(event); });
+    if (!plugProjected.has(key) || read.dirty || read.sent !== JSON.stringify(read.query)) plugRead(read);
+  });
+  plugProjected = current;
+  if (!plugEvents) return;
+  PLUG_EVENTS.forEach(function (listener, event) {
+    if (events.has(event)) return;
+    plugEvents.removeEventListener(event, listener);
+    PLUG_EVENTS.delete(event);
+  });
+  events.forEach(function (event) {
+    if (PLUG_EVENTS.has(event)) return;
+    const listener = function (e) { plugInvalidate(event, JSON.parse(e.data)); };
+    plugEvents.addEventListener(event, listener);
+    PLUG_EVENTS.set(event, listener);
+  });
+});
+
+VM.hlPluginTopic = function () { return hlTopic(plugTopicId()) || null; };
+VM.hlPluginTopics = hlTopicCatalog;
+VM.hlPluginMembers = function () { return hlIdentities().map(function (m) { return { ...hlWho(m), canReceive: m.canReceive === true }; }); };
+VM.hlPluginComposer = function () { return { text: HL.topic?.text || HU.newText }; };
+VM.hlPluginSubtopics = function () {
+  const id = plugTopicId(), children = HL.about?.id === id ? HL.about.about?.children || [] : [];
+  return Object.fromEntries(children.map(function (child) {
+    const t = hlTopicRef(child.id), path = hlNavPath(child.id), own = HL_NAV.state.own(path);
+    return [child.id, { id: child.id, title: child.title, alive: true, busy: !!own.running?.length,
+      asks: own.cards || 0, mentions: own.mentions || 0, lastActiveAt: t?.lastActiveAt }];
+  }));
+};
+VM.plugin = function (pk, sources, input) {
+  const topicId = plugTopicId(), state = plugState(pk, topicId);
+  const spec = hlTopicViewSpec(topicId);
+  if (topicId && spec?.args && VIEW_ENTRIES.get(spec.main)?.plugin === pk) input = Object.assign({}, spec.args, input);
+  const out = { input: input, state: state, load: '', pending: PLUG_PENDING.has(JSON.stringify([pk, topicId])) };
+  Object.entries(sources).forEach(function ([source, name]) {
+    if (name.startsWith('host:')) { out[source] = plugHost(name.slice(5), input); return; }
+    const request = PDL_PLUGIN_REQ[pk]?.[name];
+    if (!request || (request.method && request.method !== 'GET')) { out.load = 'error'; return; }
+    const args = Object.values(request.query || {}).filter(function (v) { return typeof v === 'string' && v[0] === '@'; });
+    const key = JSON.stringify([pk, topicId, name, args.map(function (v) { return plugValue(v, state, input); })]);
+    if (!PLUG_CACHE.has(key)) PLUG_CACHE.set(key, { key: key, plugin: pk, topicId: topicId, request: request, events: request.invalidateOn ?? ['topic.updated'] });
+    const read = PLUG_CACHE.get(key);
+    read.query = plugParams(request.query, state, input);
+    plugReads.add(key);
+    out[source] = read.wrapped !== undefined ? read.wrapped : read.value;
+    if (read.error) out.load = 'error';
+    else if (read.value === undefined && !out.load) out.load = 'loading';
+  });
+  return out;
+};
+
+async function plugWrite(pk, name, input) {
+  const topicId = plugTopicId(), route = S.route, state = plugState(pk, topicId);
+  const request = PDL_PLUGIN_REQ[pk]?.[name], registration = PLUG_INDEX.get(pk);
+  if (!request || !plugOn(pk)) return;
+  const key = JSON.stringify([pk, topicId]);
+  if (PLUG_PENDING.has(key)) return;
+  PLUG_PENDING.set(key, true);
+  render(true);
+  try {
+    const method = request.method || 'GET', hasBody = method !== 'GET' && method !== 'DELETE';
+    const result = await plugCall(pk, request, plugParams(request.query, state, input), hasBody ? (request.body ? plugParams(request.body, state, input) : input) : undefined);
+    if (PLUG_INDEX.get(pk) !== registration) return;
+    if (method !== 'GET') PLUG_CACHE.forEach(function (read) { if (read.plugin === pk && read.topicId === topicId) read.dirty = true; });
+    if (result.error) throw new Error(result.error);
+    if (result.message) toast(result.message);
+    for (const action of result.acts || [result]) {
+      if (topicId !== plugTopicId() || route !== S.route) break;
+      if (PLUGIN_PUBLIC.acts.includes(action.act)) await actFn(action.act)(action.args || {});
+    }
+  } finally {
+    PLUG_PENDING.delete(key);
+    render(true);
+  }
+}
+A.plugin = function ({ plugin, request, ...input }) { return plugWrite(plugin, request, input).catch(hlFail); };
+A.plugSet = function (d) {
+  if (!plugOn(d.plugin) || typeof d.k !== 'string') return;
+  const plugin = S.plug[d.plugin] ||= Object.create(null), topicId = plugTopicId();
+  const state = plugin[topicId] ||= Object.create(null);
+  state[d.k] = d.v;
+  render(true);
+};
+CHANGES.plugSet = INPUTS.plugSet = function (e) { A.plugSet(Object.assign(actionArgs(e.target), { v: e.target.value })); };
+CHANGES.plugin = function (e) { return A.plugin(Object.assign(actionArgs(e.target), { v: e.target.value })); };
+
+A.openTopic = function (d) {
+  if (typeof d.id !== 'string' || !/^[\w-]+$/.test(d.id)) return;
+  const address = 'chat-' + d.id + (d.mid ? '/' + d.mid : '');
+  return hlOpen(address);
+};
+A.openMessage = A.openTopic;
+A.openTab = function (d) {
+  if (HL.topic && hlPanelViewAllowed(d.id) && d.id !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', d.id);
+};
+A.openUrl = function (d) {
+  const url = URL.parse(d.url);
+  if (url && /^https?:$/.test(url.protocol)) return webOpenExternal(url).catch(hlFail);
+};

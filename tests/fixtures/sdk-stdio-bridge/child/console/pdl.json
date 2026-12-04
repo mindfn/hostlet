@@ -1,0 +1,16 @@
+{
+  "views": {
+    "page.stdio-bridge": {
+      "page": true,
+      "route": "stdio-bridge",
+      "space": "workspace",
+      "blocks": [
+        {
+          "type": "head",
+          "title": "stdio 桥接样本",
+          "meta": "由独立插件注册的视图"
+        }
+      ]
+    }
+  }
+}

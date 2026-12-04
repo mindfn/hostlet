@@ -1,0 +1,9 @@
+pluginId: works
+foundation: true
+console: console/
+name: 文件与产物
+description:
+  default: 统一管理主题下的项目文件与产物，提供文档、网页预览与扩展查看器。
+  translations:
+    zh: 统一管理主题下的项目文件与产物，提供文档、网页预览与扩展查看器。
+    en: Manage project files and works in topics with document previews, web previews, and extensible viewers.

@@ -1,0 +1,696 @@
+{
+ "topicViews": [
+  {
+   "id": "schedule",
+   "view": "ws.schedule",
+   "title": "t:wsSchedule.s01",
+   "icon": "clock",
+   "group": "code",
+   "about": "t:wsSchedule.s02",
+   "places": [
+    "main",
+    "panel"
+   ]
+  }
+ ],
+ "views": {
+  "page.schedule": {
+   "vm": "plugin:schedule/hlSchedule",
+   "page": true,
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:wsSchedule.s01",
+     "help": "t:wsSchedule.s03"
+    },
+    {
+     "type": "view",
+     "id": "hl.schedule"
+    }
+   ],
+   "route": "schedule",
+   "space": "workspace"
+  },
+  "hl.schedule": {
+   "vm": "plugin:schedule/hlSchedule",
+   "blocks": [
+    {
+     "type": "toolbar",
+     "items": [
+      {
+       "type": "component",
+       "use": "labelSearch",
+       "props": "$.search"
+      }
+     ]
+    },
+    {
+     "type": "toolbar",
+     "items": [
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "left",
+       "label": "t:wsSchedule.s05",
+       "act": "plugin:schedule/hlSchedMove",
+       "args": {
+        "v": "-1"
+       }
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "right",
+       "label": "t:wsSchedule.s06",
+       "act": "plugin:schedule/hlSchedMove",
+       "args": {
+        "v": "1"
+       }
+      },
+      {
+       "type": "text",
+       "variant": "value",
+       "text": "$.title"
+      },
+      {
+       "type": "button",
+       "label": "t:wsSchedule.s07",
+       "act": "plugin:schedule/hlSchedMove",
+       "args": {
+        "v": "0"
+       }
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "select",
+       "id": "hl-sched-mode",
+       "label": "t:wsSchedule.s17",
+       "options": "$.modes",
+       "value": "$.mode",
+       "change": "plugin:schedule/hlSchedMode"
+      }
+     ]
+    },
+    {
+     "type": "component",
+     "use": "calendar",
+     "props": "$.calendar"
+    },
+    {
+     "type": "section",
+     "title": "t:wsSchedule.s09",
+     "help": "t:wsSchedule.s10",
+     "actions": [
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "plus",
+       "label": "t:wsSchedule.s11",
+       "act": "plugin:schedule/hlSchedNew"
+      }
+     ],
+     "blocks": [
+      {
+       "type": "list",
+       "id": "hl-sched-tasks",
+       "from": "$.tasks",
+       "empty": "$.tasksEmpty",
+       "row": {
+        "layout": "two",
+        "key": "@rowKey",
+        "title": "@title",
+        "sub": [
+         {
+          "text": "@sub",
+          "tip": "@error"
+         }
+        ],
+        "aside": [
+         [
+          {
+           "dot": "run",
+           "when": "@running"
+          },
+          {
+           "dot": "warn",
+           "when": "@bad"
+          },
+          {
+           "text": "@state",
+           "variant": "meta"
+          }
+         ]
+        ],
+        "acts": [
+         {
+          "label": "@goLabel",
+          "icon": "jump",
+          "act": "plugin:schedule/hlSchedOpen",
+          "args": {
+           "address": "@go"
+          },
+          "when": "@go"
+         },
+         {
+          "label": "t:wsSchedule.s12",
+          "icon": "play",
+          "act": "plugin:schedule/hlSchedRun",
+          "args": {
+           "id": "@id"
+          },
+          "when": "@isTask",
+          "why": {
+           "of": "@running",
+           "map": {
+            "true": "t:wsSchedule.runningNow"
+           }
+          }
+         },
+         {
+          "label": "t:wsSchedule.s13",
+          "icon": "edit",
+          "act": "plugin:schedule/hlSchedEventEdit",
+          "args": {
+           "event": "@event"
+          },
+          "when": "@isEvent"
+         },
+         {
+          "label": "t:wsSchedule.s13",
+          "icon": "edit",
+          "act": "plugin:schedule/hlSchedEdit",
+          "args": {
+           "task": "@task"
+          },
+          "when": "@isTask"
+         },
+         {
+          "label": "t:wsSchedule.s14",
+          "icon": "delete",
+          "act": "plugin:schedule/hlSchedEventRemove",
+          "args": {
+           "id": "@id"
+          },
+          "when": "@isEvent"
+         },
+         {
+          "label": "t:wsSchedule.s14",
+          "icon": "delete",
+          "act": "plugin:schedule/hlSchedRemove",
+          "args": {
+           "id": "@id"
+          },
+          "when": "@isTask"
+         }
+        ],
+        "cols": [
+         {
+          "when": "@isTask",
+          "control": {
+           "type": "switch",
+           "value": "@on",
+           "act": "plugin:schedule/hlSchedToggle",
+           "args": {
+            "id": "@id"
+           },
+           "label": "@title"
+          },
+          "w": "ctl"
+         }
+        ],
+        "act": {
+         "of": "@canGo",
+         "map": {
+          "true": "plugin:schedule/hlSchedOpen",
+          "_": ""
+         }
+        },
+        "args": {
+         "address": "@go"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "type": "view",
+     "id": "config.group",
+     "data": {
+      "scope": "plugin:schedule"
+     }
+    },
+    {
+     "type": "section",
+     "title": "$.dayTitle",
+     "blocks": [
+      {
+       "type": "empty",
+       "text": "$.noneText",
+       "when": "$.none"
+      },
+      {
+       "type": "list",
+       "id": "hl-sched-day",
+       "from": "$.items",
+       "when": "$.hasItems",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "inline": [
+         {
+          "icon": "right",
+          "size": "s",
+          "variant": "twisty"
+         }
+        ],
+        "sub": "@sub",
+        "aside": [
+         [
+          {
+           "dot": "warn",
+           "when": "@bad"
+          },
+          {
+           "text": "@state",
+           "variant": "meta"
+          }
+         ]
+        ],
+        "acts": [
+         {
+          "label": "@goLabel",
+          "icon": "jump",
+          "act": "plugin:schedule/hlSchedOpen",
+          "args": {
+           "address": "@go"
+          },
+          "when": "@go"
+         },
+         {
+          "label": "t:wsSchedule.delRun",
+          "icon": "delete",
+          "act": "plugin:schedule/hlSchedRunRemove",
+          "args": {
+           "id": "@id"
+          }
+         }
+        ],
+        "expand": [
+         {
+          "type": "kv",
+          "from": "@kv"
+         },
+         {
+          "type": "pre",
+          "text": "@argsText",
+          "when": "@argsText"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "schedule.taskSettings": {
+   "blocks": [
+    {
+     "type": "settings",
+     "rows": [
+      {
+       "label": "$.label",
+       "ctls": [
+        {
+         "type": "text",
+         "text": "$.empty",
+         "when": "!$.task"
+        },
+        {
+         "type": "button",
+         "label": "$.task.rule",
+         "act": "plugin:schedule/hlSchedEdit",
+         "args": {
+          "task": "$.task"
+         },
+         "when": "$.task"
+        },
+        {
+         "type": "switch",
+         "label": "$.label",
+         "value": "$.task.enabled",
+         "act": "plugin:schedule/hlSchedToggle",
+         "args": {
+          "id": "$.task.id"
+         },
+         "when": "$.task"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "ws.schedule": {
+   "vm": "plugin:schedule/hlSchedule",
+   "blocks": [
+    {
+     "type": "view",
+     "id": "hl.schedule"
+    }
+   ]
+  },
+  "hl.schedule.run": {
+   "vm": "plugin:schedule/hlScheduleRun",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "label",
+     "text": "t:wsSchedule.s15",
+     "when": "$.hasTasks"
+    },
+    {
+     "type": "list",
+     "id": "hl-run-tasks",
+     "from": "$.tasks",
+     "when": "$.hasTasks",
+     "row": {
+      "layout": "two",
+      "key": "@id",
+      "title": "@title",
+      "sub": "@sub",
+      "acts": [
+       {
+        "icon": "clock",
+        "label": "t:wsSchedule.s16",
+        "act": "openTab",
+        "args": {
+         "id": "schedule"
+        }
+       }
+      ],
+      "act": {
+       "of": "@canGo",
+       "map": {
+        "true": "plugin:schedule/hlSchedOpen",
+        "_": ""
+       }
+      },
+      "args": {
+       "address": "@go"
+      }
+     }
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "upcoming",
+   "anchor": "execution.sections",
+   "at": "before",
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "hl.schedule.run"
+     }
+    ]
+   }
+  }
+ ],
+ "ns": "wsSchedule",
+ "i18n": {
+  "zh": {
+   "s01": "日程",
+   "s02": "管理日程事项与定时任务，查看日历和运行记录。",
+   "s03": "深色底格表示当天有日程安排，数字表示当天剩余定时任务数。",
+   "s04": "查找日程事项、操作、说明或主题",
+   "s05": "往前",
+   "s06": "往后",
+   "s07": "今天",
+   "s17": "视图",
+   "s09": "日程与任务",
+   "s10": "上方为选中日期的日程事项，下方为定时任务。",
+   "s11": "新建日程或任务",
+   "s12": "现在执行一次",
+   "s13": "编辑",
+   "s14": "删除",
+   "s15": "待执行日程",
+   "s16": "查看日程",
+   "wd0": "日",
+   "wd1": "一",
+   "wd2": "二",
+   "wd3": "三",
+   "wd4": "四",
+   "wd5": "五",
+   "wd6": "六",
+   "deletedTopic": "已删除的主题",
+   "manualRun": "手动执行",
+   "lateRun": "补的，原定 {0}",
+   "missedRuns": "更早还有 {0} 次没赶上",
+   "once": "一次",
+   "weekSpan": "{0} 月 {1} 日 – {2} 月 {3} 日",
+   "monthTitle": "{0} 年 {1} 月",
+   "modeWeek": "周",
+   "modeMonth": "月",
+   "dayTitle": "{0} 月 {1} 日 周{2}",
+   "todayTag": " · 今天",
+   "noneFiltered": "这一天没有符合条件的已结束运行。",
+   "noneFinished": "这一天没有已结束的运行。",
+   "waitingNext": "等待中 · {0}",
+   "disabled": "已停用",
+   "disabledErr": "已停用：上次没发出去（{0}）",
+   "disabledLast": "已停用 · 上次 {0} {1}",
+   "runningNow": "这项任务正在执行中",
+   "delRun": "删除记录",
+   "dlgDelRunTitle": "删除这条执行记录？",
+   "dlgDelRunText": "「{0}」这条历史记录将被永久删除，不影响定时任务本身。",
+   "kvAbout": "说明",
+   "kvOp": "操作",
+   "kvTopic": "主题",
+   "kvTime": "执行时间",
+   "kvDue": "预定时间",
+   "kvStatus": "状态",
+   "kvError": "错误",
+   "kvTrigger": "触发",
+   "kvGo": "跳转目标",
+   "triggerAuto": "定时触发",
+   "triggerManual": "手动执行",
+   "tasksEmptyFiltered": "没有符合的日程事项或定时任务。",
+   "tasksEmptyAll": "还没有日程事项或定时任务",
+   "whenToday": "今天 {0}",
+   "whenDate": "{0} 月 {1} 日 {2}",
+   "dlgDelTitle": "删除这个定时任务？",
+   "dlgDelText": "「{0}」不再执行。已经执行过的记录还在。",
+   "delete": "删除",
+   "kindEvery": "每隔一段时间",
+   "kindDaily": "每天",
+   "kindWeekly": "每周的某几天",
+   "fldTime": "时间",
+   "fldEvery": "每隔多久",
+   "fldUnit": "单位",
+   "unitMin": "分钟",
+   "unitHour": "小时",
+   "helpEveryEdit": "改了间隔，就从现在算起，过这么久执行下一次。",
+   "helpEveryNew": "从现在算起，过这么久执行第一次。",
+   "checkWeekday": "周{0}",
+   "fldAtTime": "几点",
+   "helpTz": "按这台机器的时区。",
+   "dlgEditTitle": "编辑定时任务",
+   "dlgNewTitle": "新建日程",
+   "paneEvent": "日程事项",
+   "paneTask": "定时任务",
+   "evtTag": "日程",
+   "save": "保存",
+   "create": "新建",
+   "fldWhen": "什么时候",
+   "errInterval": "每隔多久要是一个不小于 1 的数。",
+   "errWeekdays": "选至少一天。",
+   "nextAt": "下一次 {0}",
+   "goAddress": "打开 {0}",
+   "outfailed": "失败",
+   "outcompleted": "已完成",
+   "outrunning": "进行中",
+   "fldOp": "操作名",
+   "fldArgs": "调用参数（JSON 对象）",
+   "fldAbout": "说明（选填）",
+   "fldRef": "链接（选填）",
+   "fldTopic": "归属主题",
+   "global": "全局",
+   "errOp": "请填写宿主操作名",
+   "errArgs": "参数要写成一个 JSON 对象",
+   "dayEventsSuffix": " · 日程事项",
+   "dayRunsSuffix": " · 已结束运行",
+   "evtNew": "新建日程",
+   "evtEmpty": "这一天没有日程事项。",
+   "evtEmptyFiltered": "这一天没有符合条件的日程事项。",
+   "evtNoRemind": "不提醒",
+   "evtRemindAt": "提醒 · {0}",
+   "evtRemindSent": "已提醒",
+   "evtRemindFailed": "提醒失败",
+   "dlgEvtNewTitle": "新建日程事项",
+   "dlgEvtEditTitle": "编辑日程事项",
+   "dlgEvtDelTitle": "删除这项日程事项？",
+   "dlgEvtDelText": "「{0}」将被删除，关联提醒也会取消。",
+   "fldEvtTitle": "标题",
+   "fldEvtMode": "时间方式",
+   "evtModeAllDay": "按日期（全天 / 跨日）",
+   "evtModeTimed": "精确时间段",
+   "fldStartDate": "开始日期",
+   "fldEndDate": "结束日期",
+   "fldStartTime": "开始时间",
+   "fldEndTime": "结束时间",
+   "fldEvtRemind": "提醒",
+   "evtRemindNone": "不提醒（仅日程占位）",
+   "evtRemindStart": "开始时提醒",
+   "evtRemind15m": "提前 15 分钟",
+   "evtRemind1h": "提前 1 小时",
+   "evtRemind1d": "提前 1 天（全天按 09:00 算）",
+   "evtRemindCustom": "自定义提醒时间",
+   "fldEvtRemindAt": "提醒时间",
+   "fldEvtNote": "备注（选填）",
+   "errEvtTitle": "请填写日程标题",
+   "errEvtDates": "请填写有效的开始和结束日期（结束日期不能早于开始日期）",
+   "errEvtTimes": "请填写有效的开始和结束时间（结束时间不能早于开始时间）",
+   "errEvtRemindAt": "请填写有效的提醒时间"
+  },
+  "en": {
+   "s01": "Schedule",
+   "s02": "Manage calendar events and scheduled host operations, and browse run history.",
+   "s03": "Shaded dates have calendar events; numbers show remaining scheduled tasks for the day.",
+   "s04": "Find events, operations, descriptions or topics",
+   "s05": "Previous",
+   "s06": "Next",
+   "s07": "Today",
+   "s17": "View",
+   "s09": "Events & Tasks",
+   "s10": "Selected day’s calendar events appear above scheduled tasks.",
+   "s11": "New event or task",
+   "s12": "Run now",
+   "s13": "Edit",
+   "s14": "Delete",
+   "s15": "Upcoming schedules",
+   "s16": "View schedule",
+   "wd0": "Sun",
+   "wd1": "Mon",
+   "wd2": "Tue",
+   "wd3": "Wed",
+   "wd4": "Thu",
+   "wd5": "Fri",
+   "wd6": "Sat",
+   "deletedTopic": "Deleted topic",
+   "manualRun": "Manual run",
+   "lateRun": "Catch-up, originally {0}",
+   "missedRuns": "{0} earlier runs missed",
+   "once": "Once",
+   "weekSpan": "{0}/{1} – {2}/{3}",
+   "monthTitle": "{0}-{1}",
+   "modeWeek": "Week",
+   "modeMonth": "Month",
+   "dayTitle": "{0}/{1} {2}",
+   "todayTag": " · Today",
+   "noneFiltered": "No matching finished runs on this day.",
+   "noneFinished": "No finished runs on this day.",
+   "waitingNext": "Waiting · {0}",
+   "disabled": "Disabled",
+   "disabledErr": "Disabled: last send failed ({0})",
+   "disabledLast": "Disabled · Last {0} ({1})",
+   "runningNow": "This task is currently running",
+   "delRun": "Delete record",
+   "dlgDelRunTitle": "Delete this run record?",
+   "dlgDelRunText": "The run record \"{0}\" will be permanently removed without affecting the scheduled task.",
+   "kvAbout": "Description",
+   "kvOp": "Operation",
+   "kvTopic": "Topic",
+   "kvTime": "Run time",
+   "kvDue": "Scheduled time",
+   "kvStatus": "Status",
+   "kvError": "Error",
+   "kvTrigger": "Trigger",
+   "kvGo": "Target",
+   "triggerAuto": "Scheduled",
+   "triggerManual": "Manual",
+   "tasksEmptyFiltered": "No matching calendar events or scheduled tasks.",
+   "tasksEmptyAll": "No calendar events or scheduled tasks yet",
+   "whenToday": "Today {0}",
+   "whenDate": "{0}/{1} {2}",
+   "dlgDelTitle": "Delete this scheduled task?",
+   "dlgDelText": "\"{0}\" will no longer run. Past run records will be kept.",
+   "delete": "Delete",
+   "kindEvery": "Every interval",
+   "kindDaily": "Daily",
+   "kindWeekly": "Specific weekdays",
+   "fldTime": "Time",
+   "fldEvery": "Interval",
+   "fldUnit": "Unit",
+   "unitMin": "Minutes",
+   "unitHour": "Hours",
+   "helpEveryEdit": "Changing the interval counts the next run from now.",
+   "helpEveryNew": "Counts the first run from now.",
+   "checkWeekday": "{0}",
+   "fldAtTime": "Time of day",
+   "helpTz": "Uses this machine’s local timezone.",
+   "dlgEditTitle": "Edit scheduled task",
+   "dlgNewTitle": "New schedule",
+   "paneEvent": "Calendar event",
+   "paneTask": "Scheduled task",
+   "evtTag": "Event",
+   "save": "Save",
+   "create": "Create",
+   "fldWhen": "Schedule",
+   "errInterval": "Interval must be at least 1.",
+   "errWeekdays": "Select at least one day.",
+   "nextAt": "Next: {0}",
+   "goAddress": "Open {0}",
+   "outfailed": "Failed",
+   "outcompleted": "Completed",
+   "outrunning": "Running",
+   "fldOp": "Operation",
+   "fldArgs": "Arguments (JSON object)",
+   "fldAbout": "Description (optional)",
+   "fldRef": "Link (optional)",
+   "fldTopic": "Topic",
+   "global": "Global",
+   "errOp": "Enter a host operation name",
+   "errArgs": "Arguments must be a JSON object",
+   "dayEventsSuffix": " · Events",
+   "dayRunsSuffix": " · Finished runs",
+   "evtNew": "New event",
+   "evtEmpty": "No calendar events on this day.",
+   "evtEmptyFiltered": "No matching calendar events on this day.",
+   "evtNoRemind": "No reminder",
+   "evtRemindAt": "Remind · {0}",
+   "evtRemindSent": "Reminded",
+   "evtRemindFailed": "Reminder failed",
+   "dlgEvtNewTitle": "New calendar event",
+   "dlgEvtEditTitle": "Edit calendar event",
+   "dlgEvtDelTitle": "Delete this calendar event?",
+   "dlgEvtDelText": "\"{0}\" and its reminder will be removed.",
+   "fldEvtTitle": "Title",
+   "fldEvtMode": "Timing",
+   "evtModeAllDay": "Date range (all-day / multi-day)",
+   "evtModeTimed": "Specific time range",
+   "fldStartDate": "Start date",
+   "fldEndDate": "End date",
+   "fldStartTime": "Start time",
+   "fldEndTime": "End time",
+   "fldEvtRemind": "Reminder",
+   "evtRemindNone": "No reminder (calendar block only)",
+   "evtRemindStart": "At start time",
+   "evtRemind15m": "15 minutes before",
+   "evtRemind1h": "1 hour before",
+   "evtRemind1d": "1 day before (09:00 for all-day)",
+   "evtRemindCustom": "Custom reminder time",
+   "fldEvtRemindAt": "Reminder time",
+   "fldEvtNote": "Notes (optional)",
+   "errEvtTitle": "Enter an event title",
+   "errEvtDates": "Enter valid start and end dates (end date cannot be earlier)",
+   "errEvtTimes": "Enter valid start and end times (end time cannot be earlier)",
+   "errEvtRemindAt": "Enter a valid reminder time"
+  }
+ }
+}

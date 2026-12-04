@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 64 64" color="#FFD389" role="img" aria-labelledby="title desc">
+  <title id="title">Cog（小齿轮）</title>
+  <desc id="desc">六齿黄铜齿轮挑起眼角，轮心刻着朝右的启动三角。</desc>
+  <defs>
+    <filter id="light" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="1.15 0 0 0 -0.115  0 1.15 0 0 -0.115  0 0 1.15 0 -0.115  0 0 0 1 0"/>
+    </filter>
+    <filter id="outline" color-interpolation-filters="sRGB">
+      <feColorMatrix type="matrix" values="0.38 0 0 0 0  0 0.38 0 0 0  0 0 0.38 0 0  0 0 0 1 0"/>
+    </filter>
+    <path id="wheel" d="M21.8 17.4 25.0 15.6 24.7 10.2 35.4 9.3 36.0 14.7 39.5 15.9 42.7 17.8 47.2 14.8 53.4 23.6 49.0 26.8 49.7 30.4 49.7 34.2 54.5 36.6 50.0 46.3 45.0 44.1 42.2 46.6 39.0 48.4 39.3 53.8 28.6 54.7 28.0 49.3 24.5 48.1 21.3 46.2 16.8 49.2 10.6 40.4 15.0 37.2 14.3 33.6 14.3 29.8 9.5 27.4 14.0 17.7 19.0 19.9Z"/>
+    <clipPath id="wheel-clip"><use href="#wheel"/></clipPath>
+    <path id="eyes" d="M0 .1 7.4 1.8C7 5.5 5.6 7.6 3.4 7.1 1.5 6.8.4 4.2 0 .1ZM10.5 1.4 20.4-1c-.2 4.8-2.6 7.8-5.5 7.7-2.6 0-4-2.2-4.4-5.3Z"/>
+  </defs>
+  <circle cx="32" cy="32" r="32" fill="#FFFFFF"/>
+  <circle cx="32" cy="32" r="32" fill="currentColor" filter="url(#light)" opacity="0.32"/>
+  <circle cx="32" cy="32" r="31.5" fill="none" stroke="currentColor" stroke-opacity=".22"/>
+  <g fill="currentColor" stroke="currentColor" stroke-width="3.4" stroke-linejoin="round" filter="url(#outline)">
+    <use href="#wheel"/>
+  </g>
+  <g fill="currentColor" filter="url(#light)">
+    <use href="#wheel"/>
+  </g>
+  <path d="M8.3 36c10.2 4.9 30.9 3.9 46.5-13.4L63 52 26 62 9 48Z" clip-path="url(#wheel-clip)" fill="currentColor" filter="url(#outline)" opacity="0.53"/>
+  <path d="m39.5 40.9 6.7-5.3-5.6 6Zm2.8 1.1 4-4.2-2.9 4.4Z" fill="currentColor" filter="url(#outline)" opacity="0.71"/>
+  <path d="m25 11.8 8.6-.6-6.5 2.2-.4 3.1Z" fill="#FFFFFF" opacity="0.91"/>
+  <path d="m14.7 23.7 3.4-3.6 3.9.9-3.4 1.1-3.4 4.6Z" fill="#FFFFFF" opacity="0.84"/>
+  <path d="m28.3 36.9 10.6 3.5-9.7 6.1Z" fill="currentColor" filter="url(#outline)" opacity="0.95"/>
+  <path d="m30 37.7 5.1 1.7-4.5-.3Z" fill="#FFFFFF" opacity="0.8"/>
+  <g transform="translate(21.3 25.9) rotate(-6)">
+    <use href="#eyes" fill="currentColor" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" filter="url(#outline)"/>
+    <use href="#eyes" fill="#FFFFFF"/>
+  </g>
+</svg>

@@ -1,0 +1,2425 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { address } from '../src/core/address.ts';
+import { echoAdapter } from './fixtures/echo-adapter.ts';
+import type { Plan } from '../src/plugins/plans/index.ts';
+import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.ts';
+import { planProgress } from '../src/plugins/plans/progress.ts';
+import { topicPathResource, topicResource } from '../src/core/resource.ts';
+import { pauseTurnInput, testHost, until, writePluginSettings } from './helpers.ts';
+
+type Host = Awaited<ReturnType<typeof testHost>>;
+
+test('the plans page and workbench share search, counted states, lineage and rows with hover actions', () => {
+  const { views, rows, inserts } = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
+  assert.equal(views['page.plans'].blocks[1].id, 'hl.plans');
+  assert.equal(views['ws.plans'].blocks[0].id, 'hl.plans');
+  const [sections, search, states, , , graph, list, settings] = views['hl.plans'].blocks;
+  assert.deepEqual([sections.items[0].type, settings.id, settings.when], ['seg', 'config.group', '$.settingsShown']);
+  assert.equal(search.type, 'toolbar');
+  assert.equal(search.items[0].use, 'labelSearch');
+  assert.deepEqual([search.items[1].type, search.items[1].change, search.items[1].when],
+    ['select', 'plugin:plans/hlPlansGroupBy', '$.list']);
+  assert.equal(search.items[2].act, 'plugin:plans/hlPlansToggleView');
+  assert.deepEqual([states.type, states.items.map((item: { type: string }) => item.type)], ['toolbar', ['seg']]);
+  assert.deepEqual([graph.use, graph.when, list.when], ['graph', '$.graph', '$.list']);
+  assert.equal(list.row, 'plans.row', 'the board and the overview share one row template');
+  const row = rows['plans.row'];
+  assert.equal(row.cols, undefined, 'the plan actions use the standard hover area');
+  assert.deepEqual(row.acts.map((action: { act: string }) => action.act), [
+    'plugin:plans/hlPlanEdit', 'hlGo', 'plugin:plans/hlPlanDone', 'plugin:plans/hlPlanSuspend', 'plugin:plans/hlPlanDrop',
+  ]);
+  assert.equal(row.acts[1].label, '@goLabel');
+  assert.equal(row.acts[2].when, '@canDone');
+  assert.equal(row.acts[3].when, '@canSuspend');
+  assert.equal(row.acts[4].why.of, '@dropped');
+  // The overview gets an "in progress" section from the plugin, with the same rows, and none when nothing is in progress.
+  const overview = inserts.find((insert: { anchor: string }) => insert.anchor === 'overview.sections');
+  assert.equal(overview.node.blocks[0].id, 'hl.plans.overview');
+  const section = views['hl.plans.overview'].blocks[0];
+  assert.deepEqual([section.type, section.when], ['section', '$.visible']);
+  assert.ok(JSON.stringify(section).includes('"row":"plans.row"'));
+});
+
+/** A member's tool, called at the MCP address the host would hand to its CLI. */
+async function tool(t: Host, topicId: string, memberId: string, server: string, name: string, args: unknown = {}) {
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member: t.members.get(memberId)! })).flat();
+  const { url, headers } = servers.find((s) => s.name === server)!;
+  const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+  return ((await res.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text;
+}
+const invoke = (t: Host, topicId: string, memberId: string, name: string, args: unknown = {}) => tool(t, topicId, memberId, 'hostlet', 'host_invoke', { name, args });
+async function api(t: Host, method: string, path: string, body?: unknown) {
+  const res = await fetch(`${t.host.runtime.get('entry').url}${path}`, { method, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+  return { status: res.status, body: (await res.json()) as any };
+}
+const kept = (t: Host, topicId: string): Plan[] => {
+  const file = join(t.topics.get(topicId)!.dir, 'plans.json');
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')).items : [];
+};
+const idle = (t: Host, topicId: string) => until(() => t.a2a.live(topicId).length === 0, 'the turn to end');
+const said = (t: Host, topicId: string) => t.history(topicId).filter((line) => line.startsWith('plans: '));
+const planLink = (id: string, title: string) => `[「${title}」](#plans/${id})`;
+const summaryDoc = (topic: { id: string }) => ({ resource: topicPathResource(topic.id, 'summary.md') });
+const sourceAt = (url: string) => JSON.parse(decodeURIComponent(url.split('?source=')[1]!));
+
+test('a member notes what is put off in its topic, from the message it answers; the plans list and the member’s topic context show it', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const [above, other] = [t.topics.create({ title: '上面' }), t.topics.create({ title: '别处' })];
+  const here = t.topics.create({ title: '接口', parentId: above.id });
+  const asked = t.say(here.id, '晋升这个现在没必要做，可以 mark 一下\n!slow 40').message;
+  await until(() => t.a2a.live(here.id).length === 1, 'the member to start');
+  const answer = await tool(t, here.id, ann.id, 'plans', 'plan_note', { title: '接口按调用量晋升成工具' });
+  assert.match(answer, /^记下了：「接口按调用量晋升成工具」，编号 plan_\w+，在主题「上面 › 接口」里。$/);
+  const id = /plan_\w+/.exec(answer)![0];
+  assert.match(await tool(t, here.id, ann.id, 'plans', 'plan_note', { title: ' ' }), /要有一句话的标题/);
+  assert.match(await invoke(t, here.id, ann.id, 'plans.note', { topic: other.id, title: '别处的事' }), /做的是你所在的主题，不带 topic/);
+  await idle(t, here.id);
+
+  const [plan] = kept(t, here.id);
+  assert.deepEqual([plan!.id, plan!.title, plan!.state, plan!.from], [id, '接口按调用量晋升成工具', 'later', { message: `chat-${here.id}/${asked.id}` }], 'kept in the folder of the topic that raised it');
+  assert.deepEqual(plan!.trail.map((step) => [step.what, step.by]), [['noted', ann.id]]);
+
+  // A person notes one too, and has to say where it comes from: there is no turn to read it off.
+  assert.equal((await api(t, 'POST', `/api/topics/${here.id}/plans`, { title: '没有出处' })).status, 400);
+  assert.equal((await api(t, 'POST', `/api/topics/${here.id}/plans`, { title: 'x', message: 'msg_none' })).status, 400);
+  assert.equal((await api(t, 'POST', `/api/topics/${here.id}/plans`, { title: 'x', doc: 'artifacts/rfc-宿主接口.md' })).status, 400);
+  const doc = { resource: topicResource(here.id, 'rfc-宿主接口.md'), section: '没做的' };
+  const mine = await api(t, 'POST', `/api/topics/${here.id}/plans`, { title: '控制台要有接口页', doc });
+  assert.deepEqual([mine.status, mine.body.from, mine.body.trail[0].by], [200, { doc }, 'owner']);
+
+  const aboutHere = String(await t.host.runtime.get('entry').say('topics.about', { id: here.id }, {}));
+  assert.match(aboutHere, new RegExp(`规划：[\\s\\S]*- 接口按调用量晋升成工具（${id}）：记着　· 出处：用户：「晋升这个现在没必要做，可以 mark 一下 !slow 40」　· Ann 记的`));
+  assert.match(aboutHere, new RegExp(`- 控制台要有接口页（${mine.body.id}）：记着　· 出处：接口 › artifacts/rfc-宿主接口\\.md「没做的」（原件不可用）`));
+  const aboutOther = String(await t.host.runtime.get('entry').say('topics.about', { id: other.id }, {}));
+  assert.match(aboutOther, /规划：（还没有）/, 'another topic has none');
+
+  const all = (await api(t, 'GET', '/api/plans')).body;
+  assert.deepEqual(all.map((p: { id: string; topicId: string; topic: string }) => [p.id, p.topicId, p.topic]), [[id, here.id, '上面 › 接口'], [mine.body.id, here.id, '上面 › 接口']]);
+  assert.equal((await api(t, 'GET', `/api/plans?topic=${other.id}`)).body.length, 0);
+  const listed = await invoke(t, other.id, ann.id, 'plans.list');
+  assert.match(listed, new RegExp(`^「上面 › 接口」（${here.id}）\n- \\[记着\\] 接口按调用量晋升成工具（${id}） · 出处：#chat-${here.id}/${asked.id} 用户：`), 'a member anywhere sees every topic\'s');
+  await t.close();
+});
+
+test('done or dropped, a plan stays, with who decided, where and why; a change made from elsewhere leaves a line in the topic that raised it', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处' })];
+  const id = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '做个按钮', doc: summaryDoc(home) })).body.id as string;
+
+  const dropped = await api(t, 'PATCH', `/api/plans/${id}`, { state: 'dropped', why: '用不上' });
+  assert.deepEqual([dropped.status, dropped.body.state], [200, 'dropped']);
+  assert.deepEqual(kept(t, home.id)[0]!.trail.map((step) => [step.what, step.by, step.why]), [['noted', 'owner', undefined], ['dropped', 'owner', '用不上']], 'it is still there');
+  assert.deepEqual(said(t, home.id), [`plans: 用户 把规划${planLink(id, '做个按钮')}标成了不做了：用不上。`]);
+  assert.deepEqual((await api(t, 'GET', '/api/plans')).body, [], 'what is listed without asking is what is still open');
+  assert.deepEqual((await api(t, 'GET', '/api/plans?closed=true')).body.map((p: Plan) => [p.id, p.state]), [[id, 'dropped']]);
+  const aboutHome = String(await t.host.runtime.get('entry').say('topics.about', { id: home.id }, {}));
+  assert.match(aboutHome, /规划：（还没有）/);
+  assert.match(aboutHome, new RegExp(`已了结的规划：1 条（需要时用 plan_list\\(topic: "${home.id}", closed: true\\) 查看）`));
+  assert.doesNotMatch(aboutHome, new RegExp(`做个按钮（${id}）`), 'closed plans stay collapsed in topic context');
+
+  // The member in that topic changes it while it answers: nothing is added to the channel beside its own reply, and the reply is where it was decided.
+  t.say(home.id, '还是要做\n!slow 40');
+  await until(() => t.a2a.live(home.id).length === 1, 'the member to start');
+  const reply = t.a2a.live(home.id)[0]!.messageId;
+  assert.match(await invoke(t, home.id, ann.id, 'plans.set', { id, state: 'later', title: '做个大按钮' }), /现在是记着/);
+  await idle(t, home.id);
+  assert.equal(said(t, home.id).length, 1);
+  assert.deepEqual(kept(t, home.id)[0]!.trail.slice(2).map((step) => [step.what, step.by, step.where, step.why]), [['reopened', ann.id, `chat-${home.id}/${reply}`, undefined]]);
+
+  // A member elsewhere marks it done: the topic that raised it is told, and where it was done is kept.
+  assert.match(await invoke(t, other.id, ann.id, 'plans.set', { id, state: 'done', pinned: true }), /现在是做完/);
+  assert.deepEqual([kept(t, home.id)[0]!.state, kept(t, home.id)[0]!.at, kept(t, home.id)[0]!.pinned], ['done', other.id, true]);
+  assert.equal(said(t, home.id)[1], `plans: Ann 把规划${planLink(id, '做个大按钮')}标成了做完。`);
+  assert.equal(said(t, other.id).length, 0);
+
+  // Moved: it is kept in the other topic's folder from now on, and both are told.
+  const moved = await api(t, 'PATCH', `/api/plans/${id}`, { topic: other.id });
+  assert.deepEqual([moved.body.topicId, kept(t, home.id).length, kept(t, other.id).map((p) => p.id)], [other.id, 0, [id]]);
+  assert.equal(said(t, home.id)[2], `plans: 用户 把规划${planLink(id, '做个大按钮')}挪到了主题 [别处](#chat-${other.id})。`);
+  assert.equal(said(t, other.id)[0], `plans: 用户 把规划${planLink(id, '做个大按钮')}从主题 [提的地方](#chat-${home.id}) 挪到了这里。`);
+  assert.equal(kept(t, other.id)[0]!.trail.at(-1)!.what, 'done', 'moving storage preserves the decision history');
+
+  assert.equal((await api(t, 'PATCH', '/api/plans/plan_none', { state: 'done' })).status, 404);
+  assert.equal((await api(t, 'PATCH', `/api/plans/${id}`, { state: 'doing' })).status, 400, 'doing is what starting it makes it');
+  await t.close();
+});
+
+test('starting a plan hands it to a topic: a new one under its own, or one that is there; whoever is there is told what it is, where it comes from and how to mark it done', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const [home, desk] = [t.topics.create({ title: '提的地方', summary: '## 没做\n\n后续任务' }), t.topics.create({ title: '调度' })];
+  const raised = t.messages.publish({ topicId: home.id, from: { kind: 'member', id: 'owner' }, content: '这个以后再做' });
+  const first = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '第一件', message: raised.id })).body.id as string;
+  const doc = { ...summaryDoc(home), section: '没做' };
+  const second = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '第二件', doc })).body.id as string;
+
+  // A person starts it without saying where: a topic of its own, under the one that raised it.
+  const started = await api(t, 'POST', `/api/plans/${first}/start`, { member: pat.id });
+  assert.deepEqual([started.status, started.body.state, started.body.woke], [200, 'doing', ['Pat']]);
+  const child = t.topics.get(started.body.at)!;
+  assert.deepEqual([child.title, child.parentId, child.defaultMember], ['第一件', home.id, pat.id]);
+  await until(() => t.history(child.id).length === 2 && t.a2a.live(child.id).length === 0, 'the member there to answer');
+  assert.equal(t.history(child.id)[0], [
+    `user: 开始做一条规划：「第一件」（${first}）`, `- 它记在主题「提的地方」（${home.id}）里。`,
+    `- 出处：[用户：「这个以后再做」](#chat-${home.id}/${raised.id})，消息编号 ${raised.id}，用 message_get 读全文`,
+    '- 交给别人等待复核、验收或答复时，用 plan_set 的 waiting: { on, why } 声明，恢复推进时填 waiting: null。',
+    `- 合入或上线验收后，用 plan_set 回写同一条 ${first} 为 done，where 填验收回执消息编号。暂缓就挂起或改回 later 并写原因；放弃用 dropped 写原因。`,
+  ].join('\n'));
+  assert.match(t.history(child.id)[1]!, /^pat: /);
+  const kickoff = t.messages.page(child.id)[0]!;
+  const answer = t.messages.page(child.id)[1]!;
+  assert.deepEqual(kept(t, home.id)[0]!.trail.map((step) => [step.what, step.by, step.where]), [['noted', 'owner', undefined], ['started', 'owner', `chat-${child.id}/${kickoff.id}`], ['mentioned', pat.id, `chat-${child.id}/${answer.id}`]], 'the message that hands it over is where it started, not a mention besides; the answer that names it is one');
+  assert.deepEqual(said(t, home.id), [`plans: 用户 开始做规划${planLink(first, '第一件')}：在主题 [第一件](#chat-${child.id}/${kickoff.id})。`]);
+  assert.equal((await api(t, 'POST', `/api/plans/${first}/start`, {})).status, 400, 'it is being done already');
+  const doing = (await api(t, 'GET', '/api/plans?state=doing')).body;
+  assert.deepEqual(doing.map((p: { id: string; place: { topicId: string; title: string; busy: boolean } }) => [p.id, p.place.topicId, p.place.title, p.place.busy]), [[first, child.id, '第一件', false]]);
+  assert.match(String(await t.host.runtime.get('entry').say('topics.about', { id: child.id }, {})), new RegExp(`规划：[\\s\\S]*${first}`), 'the topic that does it shows it too');
+
+  // The member that did it marks it done from where it worked.
+  assert.match(await invoke(t, child.id, pat.id, 'plans.set', { id: first, state: 'done' }), /现在是做完/);
+  assert.deepEqual([kept(t, home.id)[0]!.state, kept(t, home.id)[0]!.at], ['done', child.id]);
+  assert.equal(said(t, home.id)[1], `plans: Pat 把规划${planLink(first, '第一件')}标成了做完。`);
+
+  t.topics.archive(child.id);
+  assert.deepEqual(await api(t, 'POST', `/api/plans/${second}/start`, { topic: child.id }), { status: 409, body: { error: '主题已归档' } });
+  assert.equal(kept(t, home.id)[1]!.state, 'later');
+
+  // A member in a topic kept for arranging the work hands one to a topic that is there: the hand-over is its own, said from where it is.
+  const handed = await invoke(t, desk.id, ann.id, 'plans.start', { id: second, topic: home.id, member: 'pat' });
+  assert.equal(handed, `开始了：「第二件」（${second}）在主题「提的地方」（${home.id}）里做，叫了 Pat。`);
+  await until(() => t.a2a.live(home.id).length === 0 && t.history(home.id).some((line) => line.startsWith('pat: ')), 'the member there to answer');
+  const delivered = t.history(home.id).find((line) => line.startsWith(`ann: 开始做一条规划：「第二件」（${second}）`))!;
+  const source = delivered.match(/- 出处：\[提的地方 › summary\.md「没做」\]\(#([^)]*)\)/)?.[1];
+  assert.ok(source && delivered.includes(doc.resource));
+  assert.deepEqual(sourceAt(source), { resource: doc.resource, locator: { text: '没做' } });
+  const link = t.messages.page(desk.id)[0]!.parts[0];
+  assert.ok(link?.type === 'reference' && link.dir === 'out');
+  assert.equal(link.address, `chat-${home.id}/${t.messages.page(home.id).find((m) => m.from.id === ann.id)!.id}`);
+  assert.deepEqual([kept(t, home.id)[1]!.state, kept(t, home.id)[1]!.at], ['doing', home.id]);
+  assert.equal(said(t, home.id).length, 2, 'it is done where it is kept: the message that hands it over is there already');
+
+  // A member that starts one in the topic it is in does it itself: nothing is said.
+  const third = (await api(t, 'POST', `/api/topics/${desk.id}/plans`, { title: '第三件', doc: summaryDoc(desk) })).body.id as string;
+  const before = t.history(desk.id).length;
+  assert.match(await invoke(t, desk.id, ann.id, 'plans.start', { id: third, topic: desk.id }), /在主题「调度」/);
+  assert.deepEqual([kept(t, desk.id)[0]!.state, kept(t, desk.id)[0]!.at, t.history(desk.id).length], ['doing', desk.id, before]);
+  assert.match(await invoke(t, desk.id, ann.id, 'plans.start', { id: first }), /这条已经做完。要重新做/);
+  await t.close();
+});
+
+test('noting, changing, starting or mentioning a plan tells the console its topic’s plans changed', async () => {
+  const t = await testHost();
+  const [home, other] = [t.topics.create({ title: '提的地方' }), t.topics.create({ title: '别处' })];
+  const changed: string[][] = [];
+  t.watchPush('plans.changed', (event) => changed.push((event as { topicIds: string[] }).topicIds.sort()));
+  const id = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '一件事', doc: summaryDoc(home) })).body.id as string;
+  assert.equal(address.item('plans', id), `plans/${id}`);
+  assert.equal(address.page('plans'), 'plans');
+  assert.deepEqual(changed.splice(0), [[home.id]], 'noting');
+
+  assert.equal((await api(t, 'PATCH', `/api/plans/${id}`, { pinned: true })).status, 200);
+  assert.deepEqual(changed.splice(0), [[home.id]], 'changing');
+  assert.equal((await api(t, 'POST', `/api/plans/${id}/start`, { topic: other.id })).status, 200);
+  assert.deepEqual(changed.splice(0), [[home.id, other.id].sort()], 'starting, without counting the hand-off or the plugin line as mentions');
+
+  const talk = t.messages.publish({ topicId: other.id, from: { kind: 'member', id: 'owner' }, content: `${id} 这条现在做合适吗？另外 plan_nothing 是什么` });
+  assert.deepEqual(changed.splice(0), [[home.id, other.id].sort()], 'a mention changes the plan where it is kept');
+  t.messages.publish({ topicId: other.id, from: { kind: 'member', id: 'owner' }, content: '和规划无关的一句' });
+  assert.deepEqual(changed, [], 'an unrelated message has no effect');
+  assert.deepEqual(kept(t, home.id)[0]!.trail.filter((step) => step.what === 'mentioned').map((step) => [step.by, step.where]), [['owner', `chat-${other.id}/${talk.id}`]]);
+  await t.close();
+});
+
+test('saving an arrangement is quiet; starting in an existing topic delivers the task to the selected member', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: '需求' });
+  const work = t.topics.create({ title: '承接', defaultMember: ann.id });
+  const original = t.messages.publish({ topicId: home.id, from: { kind: 'member', id: 'owner' }, content: '正文的需求原话' });
+  const topicIdsBefore = t.topics.list().map((topic) => topic.id);
+  const noted = await tool(t, home.id, ann.id, 'plans', 'plan_note', {
+    title: '补正文', message: original.id, dispatch: { mode: 'existing', topic: work.id, member: 'ann' },
+  });
+  const id = /plan_\w+/.exec(noted)![0];
+  assert.deepEqual(kept(t, home.id)[0]!.dispatch, { mode: 'existing', topic: work.id, member: ann.id });
+  const events: string[][] = [];
+  ctx.after(t.host.runtime._listen('plans.changed', (event) => {
+    if (kept(t, home.id)[0]!.trail.at(-1)!.what !== 'mentioned') events.push((event as { topicIds: string[] }).topicIds.slice().sort());
+  }));
+  const dispatch = { mode: 'existing', topic: work.id, member: pat.id };
+  const saved = await api(t, 'PATCH', `/api/plans/${id}`, { dispatch, description: `保存目标、交付和已知条件。\n!say 接手处理 ${id}` });
+  assert.deepEqual([saved.status, saved.body.state, saved.body.at, saved.body.dispatch], [200, 'later', undefined, dispatch]);
+  assert.deepEqual(t.topics.list().map((topic) => topic.id), topicIdsBefore);
+  assert.deepEqual([t.history(home.id).length, t.history(work.id).length, t.a2a.live(work.id).length], [1, 0, 0]);
+  assert.deepEqual(events.splice(0), [[home.id]]);
+
+  assert.match(await tool(t, work.id, ann.id, 'plans', 'plan_start', { id }), /叫了 Pat/);
+  await until(() => t.history(work.id).some((line) => line.startsWith('pat: ')), 'the selected member to answer');
+  const [handoff] = t.messages.page(work.id);
+  assert.deepEqual(handoff!.to, [pat.id]);
+  assert.match(handoff!.content, /保存目标、交付和已知条件/);
+  assert.ok(handoff!.content.includes(id) && handoff!.content.includes(address.message(home.id, original.id)));
+  const [started] = (await api(t, 'GET', '/api/plans')).body;
+  const answer = t.messages.page(work.id).findLast((message) => message.from.id === pat.id)!;
+  assert.deepEqual([started.id, started.state, started.at, started.jump], [id, 'doing', work.id, { kind: 'current', url: address.message(work.id, answer.id) }],
+    'the row jumps to where the assignee last spoke on it; the handoff stays in the trail');
+  assert.equal(started.responsible, pat.id);
+  assert.deepEqual(events, [[home.id, work.id].sort()]);
+});
+
+test('a saved new-topic arrangement creates one child under its chosen parent when started', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', adapter: 'echo' });
+  const home = t.topics.create({ title: '需求' });
+  const parent = t.topics.create({ title: '项目' });
+  const { body: plan } = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: '子题的任务', doc: summaryDoc(home), dispatch: { mode: 'new', parent: parent.id, member: ann.id }, suspended: true,
+  });
+  const start = () => api(t, 'POST', `/api/plans/${plan.id}/start`, {});
+  const children = () => t.topics.list().filter((topic) => topic.parentId === parent.id);
+  assert.equal(children().length, 0);
+  assert.match((await start()).body.error, /已暂挂/);
+  assert.equal(children().length, 0);
+  assert.equal((await api(t, 'PATCH', `/api/plans/${plan.id}`, { suspended: false })).status, 200);
+  t.config.set('settings', 'a2a.maxDepth', 0);
+  const snapshot = () => ({
+    topics: t.topics.all().map(({ id, parentId }) => [id, parentId]), trash: t.topics.trash(), treeLog: t.topics.log(),
+    messages: t.topics.list().map(({ id }) => [id, t.history(id)]), plans: kept(t, home.id),
+  });
+  const before = snapshot();
+  assert.match(await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: plan.id }), /接力深度已达上限/);
+  assert.deepEqual(snapshot(), before);
+  const archived = t.topics.create({ title: '已归档的交办来源' });
+  t.topics.archive(archived.id);
+  t.config.set('settings', 'a2a.maxDepth', 10);
+  const archivedBefore = snapshot();
+  assert.match(await tool(t, archived.id, ann.id, 'plans', 'plan_start', { id: plan.id }), /主题已归档/);
+  assert.deepEqual(snapshot(), archivedBefore);
+  const results = await Promise.all([start(), start()]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [200, 400]);
+  const [child] = children(), result = results.find((r) => r.status === 200)!.body;
+  assert.equal(children().length, 1);
+  assert.deepEqual([child!.title, child!.defaultMember, result.id, result.at, result.woke], ['子题的任务', ann.id, plan.id, child!.id, ['Ann']]);
+  assert.deepEqual(t.messages.page(child!.id)[0]!.to, [ann.id]);
+});
+
+test('noting a plan in progress and explicitly assigning it use the chosen recipient and topic', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: '需求' });
+  const work = t.topics.create({ title: '承接' });
+  const parent = t.topics.create({ title: '子题归属' });
+  const topicCount = t.topics.list().length;
+  const note = async (title: string, args: object) => /plan_\w+/.exec(await tool(t, home.id, ann.id, 'plans', 'plan_note', { title, doc: summaryDoc(home), ...args }))![0];
+  const delivery = async (id: string) => {
+    const plan = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
+    const message = t.messages.get(plan.jump.url.split('/')[1])!;
+    assert.equal(plan.jump.kind, 'handoff');
+    return [plan.at, message.to];
+  };
+  const existing = { mode: 'existing', topic: work.id, member: 'pat' };
+  const first = await note('直接交给已有主题', { state: 'doing', dispatch: existing });
+  assert.deepEqual(await delivery(first), [work.id, [pat.id]]);
+  const second = await note('直接开子题', { state: 'doing', dispatch: { mode: 'new', parent: parent.id, member: 'pat' } });
+  const [child, recipients] = await delivery(second);
+  assert.deepEqual([t.topics.get(child)!.parentId, recipients], [parent.id, [pat.id]]);
+
+  const third = await note('只换成员开工', { dispatch: existing });
+  assert.match(await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: third, member: 'ann' }), /叫了 Ann/);
+  assert.deepEqual(await delivery(third), [work.id, [ann.id]]);
+  const fourth = await note('编辑时改派', { dispatch: existing });
+  const path = `/api/plans/${fourth}`;
+  assert.equal((await api(t, 'PATCH', path, { state: 'doing', at: work.id })).status, 200);
+  assert.deepEqual(await delivery(fourth), [work.id, [pat.id]]);
+  assert.equal((await api(t, 'PATCH', path, { at: home.id, dispatch: { mode: 'existing', topic: home.id, member: ann.id } })).status, 200);
+  assert.deepEqual(await delivery(fourth), [home.id, [ann.id]]);
+  assert.equal(t.topics.list().length, topicCount + 1);
+});
+
+test('one edit starts a plan on the selected arrangement and a new child links back to the plan', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', adapter: 'echo' });
+  const home = t.topics.create({ title: '需求' });
+  const work = t.topics.create({ title: '已有承接' });
+  const parent = t.topics.create({ title: '新承接的父题' });
+  const note = (title: string) => api(t, 'POST', `/api/topics/${home.id}/plans`, { title, doc: summaryDoc(home) });
+  const first = (await note('已有主题执行')).body.id;
+  const second = (await note('新建子题执行')).body.id;
+  const changes: string[][] = [];
+  t.a2a.hold(true);
+  ctx.after(t.watchPush('plans.changed', (event) => changes.push((event as { topicIds: string[] }).topicIds.sort())));
+  const count = t.topics.list().length;
+
+  const startExisting = await api(t, 'PATCH', `/api/plans/${first}`, {
+    state: 'doing', description: '本次编辑的任务', dispatch: { mode: 'existing', topic: work.id, member: ann.id },
+  });
+  assert.deepEqual([startExisting.status, startExisting.body.id, startExisting.body.state, startExisting.body.at], [200, first, 'doing', work.id]);
+  const [handoff] = t.messages.page(work.id);
+  assert.deepEqual(handoff!.to, [ann.id]);
+  assert.match(handoff!.content, /本次编辑的任务/);
+  assert.deepEqual(startExisting.body.jump, { kind: 'handoff', url: address.message(work.id, handoff!.id) });
+  assert.equal(t.topics.list().length, count);
+  assert.deepEqual(changes.splice(0), [[home.id, work.id].sort()]);
+
+  const startChild = () => api(t, 'PATCH', `/api/plans/${second}`, {
+    state: 'doing', title: '这次定的新标题', dispatch: { mode: 'new', parent: parent.id, member: ann.id },
+  });
+  const results = await Promise.all([startChild(), startChild()]);
+  const child = t.topics.children(parent.id);
+  assert.equal(child.length, 1);
+  assert.equal(t.topics.list().length, count + 1);
+  assert.deepEqual(results.map(({ status, body }) => [status, body.id, body.at]), [[200, second, child[0]!.id], [200, second, child[0]!.id]]);
+  assert.equal(t.topics.summary(child[0]!.id), `承接规划 ${planLink(second, '这次定的新标题')}。`);
+  assert.deepEqual(t.messages.page(child[0]!.id).map((message) => message.to), [[ann.id]]);
+  assert.deepEqual(changes, [[home.id, child[0]!.id].sort()]);
+});
+
+test('a corrected message and a locatable document remain references without changing who noted the plan', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: '需求' });
+  const moved = t.topics.create({ title: '新归属' });
+  const byOwner = { kind: 'member' as const, id: 'owner' };
+  const wrong = t.messages.publish({ topicId: home.id, from: byOwner, content: '跟进记录' });
+  const original = t.messages.publish({ topicId: moved.id, from: byOwner, content: '需求原话' });
+  writeFileSync(join(home.dir, 'artifacts', '规划一节.md'), '# 规划\n\n## 下一步\n\n细节');
+  const doc = { resource: topicResource(home.id, '规划一节.md'), section: '下一步' };
+  const when = '2026-12-03T23:30:00.000Z';
+  const noted = await tool(t, home.id, ann.id, 'plans', 'plan_note', { title: '查出处', doc, message: wrong.id, when });
+  const id = /plan_\w+/.exec(noted)![0];
+  const first = kept(t, home.id)[0]!.trail[0]!;
+  const path = `/api/plans/${id}`;
+  assert.equal((await api(t, 'PATCH', path, { message: 'msg_missing' })).status, 400);
+  const corrected = await api(t, 'PATCH', path, { message: original.id, topic: moved.id });
+  assert.equal(corrected.status, 200);
+  const plan = corrected.body;
+  assert.deepEqual([plan.id, plan.when, plan.from.doc], [id, when, doc]);
+  assert.deepEqual(plan.messageSource, { label: '用户：「需求原话」', url: address.message(moved.id, original.id) });
+  assert.deepEqual(plan.trail[0], { ...first, where: address.message(home.id, wrong.id) });
+  assert.deepEqual([plan.trail[1].by, plan.trail[1].what, plan.trail[1].where], ['owner', 'sourceCorrected', address.message(moved.id, original.id)]);
+  assert.deepEqual(sourceAt(plan.documentSource.url), { resource: doc.resource, locator: { text: '下一步' } });
+  assert.match(plan.documentSource.url, new RegExp(`^chat-${home.id}\\?source=`));
+  await api(t, 'DELETE', '/api/messages/' + original.id);
+  const [listed] = (await api(t, 'GET', '/api/plans')).body;
+  assert.deepEqual([listed.sourceDeleted, listed.messageSource, listed.documentSource], [true, { label: '（原消息已删除）' }, plan.documentSource]);
+  const hit = await t.host.runtime.get('memory').search(id, { kinds: ['page'], scope: 'topic', topicId: moved.id });
+  assert.equal(hit.hits[0]?.where.url, '#' + address.item('plans', id));
+  assert.match(hit.hits[0]?.text ?? '', /原消息已删除/);
+  assert.equal((await api(t, 'PATCH', path, { when: '' })).body.when, undefined);
+});
+
+test('a document reference follows its resource across topic and file changes and opens its section in works', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', adapter: 'echo' });
+  const source = t.topics.create({ title: '同名主题', summary: '# 摘要\n\n## 历史约定\n\n原主题的历史摘要' });
+  const home = t.topics.create({ title: '同名主题', summary: '# 另一个摘要' });
+  const moved = t.topics.create({ title: '新归属' });
+  const file = '阶段 材料/规划 一节.md';
+  for (const topic of [home, source]) {
+    mkdirSync(join(topic.dir, 'artifacts', '阶段 材料'));
+    writeFileSync(join(topic.dir, 'artifacts', file), `# 计划\n\n## 交付条件\n\n${topic.id}`);
+  }
+  const doc = { resource: topicResource(source.id, file), section: '交付条件' };
+  const start = `/api/topics/${home.id}/plans`;
+  assert.equal((await api(t, 'POST', start, { title: '错误出处', doc: { resource: 'artifacts/规划 一节.md' } })).status, 400);
+  const noted = await api(t, 'POST', start, { title: '按文档交付', doc });
+  assert.equal(noted.status, 200);
+  const id = noted.body.id as string, path = '/api/plans/' + id;
+  assert.deepEqual(noted.body.from.doc, doc);
+  assert.deepEqual(noted.body.jump, { kind: 'document', url: noted.body.documentSource.url });
+  assert.equal(noted.body.documentSource.label, '同名主题 › artifacts/阶段 材料/规划 一节.md「交付条件」');
+  assert.equal((await api(t, 'PATCH', path, { doc: null })).status, 400);
+  assert.match(await tool(t, home.id, ann.id, 'plans', 'plan_list'), /res:topic\//);
+  const openDoc = async (url: string) => {
+    const [topic] = url.split('?source=');
+    const { resource, locator } = sourceAt(url);
+    const query = new URLSearchParams({ resource, ...(locator ? { locator: JSON.stringify(locator) } : {}) });
+    const view = await api(t, 'GET', `/api/topics/${topic!.slice(5)}/works/resource?${query}`);
+    assert.equal(view.status, 200);
+    return view.body;
+  };
+  const originalView = await openDoc(noted.body.documentSource.url);
+  assert.deepEqual(originalView.resource, doc.resource);
+  assert.deepEqual(JSON.parse(new URL(originalView.open.initialUrl, 'http://localhost').searchParams.get('locator')!), { text: '交付条件' });
+  const contents = await fetch(t.host.url + originalView.content);
+  assert.match(await contents.text(), new RegExp(source.id));
+
+  t.topics.update(source.id, { title: '文档改名', parentId: moved.id });
+  const updated = await api(t, 'PATCH', path, { topic: moved.id });
+  assert.deepEqual(updated.body.from.doc, doc);
+  assert.equal(updated.body.documentSource.label, '文档改名 › artifacts/阶段 材料/规划 一节.md「交付条件」');
+  assert.match(String(await t.host.runtime.get('entry').say('topics.about', { id: moved.id }, {})), /文档改名 › artifacts\/阶段 材料\/规划 一节\.md「交付条件」/);
+
+  const call = t.host.runtime.get('entry').invoke;
+  const directory = realpathSync(source.dir);
+  const rename = (path: string, name: string) => call('files.rename', { id: source.id, path: join(directory, path), name });
+  await rename('artifacts/' + file, '新的 原件.md');
+  await rename('artifacts/阶段 材料', '归档 材料');
+  const renamed = topicResource(source.id, '归档 材料/新的 原件.md');
+  await until(() => kept(t, moved.id)[0]?.from.doc?.resource === renamed, 'the reference to follow the file');
+  const [listed] = (await api(t, 'GET', '/api/plans')).body;
+  assert.deepEqual(sourceAt(listed.documentSource.url), { resource: renamed, locator: { text: '交付条件' } });
+  assert.equal((await openDoc(listed.documentSource.url)).resource, renamed);
+
+  await call('files.remove', { id: source.id, path: join(directory, 'artifacts', '归档 材料', '新的 原件.md') });
+  const [missing] = (await api(t, 'GET', '/api/plans')).body;
+  assert.deepEqual(missing.from.doc, { ...doc, resource: renamed });
+  assert.deepEqual(missing.documentSource, { label: '文档改名 › artifacts/归档 材料/新的 原件.md「交付条件」（原件不可用）' });
+  const summary = { ...summaryDoc(source), section: '历史约定' };
+  assert.match(await tool(t, moved.id, ann.id, 'plans', 'plan_set', { id, doc: summary }), /现在是记着/);
+  const [historical] = (await api(t, 'GET', '/api/plans')).body;
+  const summaryView = await openDoc(historical.documentSource.url);
+  assert.equal(summaryView.resource, summary.resource);
+  assert.deepEqual(sourceAt(historical.documentSource.url).locator, { text: '历史约定' });
+  assert.match(await (await fetch(t.host.url + summaryView.content)).text(), /原主题的历史摘要/);
+});
+
+test('an accepted request opens and closes on the same plan with a receipt; editing and moving update every affected page once', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const [home, work, moved] = ['request', 'worker', 'new home'].map((title) => t.topics.create({ title }));
+  const byOwner = { kind: 'member' as const, id: 'owner' };
+  const original = t.messages.publish({ topicId: home!.id, from: byOwner, content: 'Please implement EvidenceQuasar' });
+  const receipt = t.messages.publish({ topicId: work!.id, from: byOwner, content: 'Merged and accepted' });
+  const changes: string[][] = [];
+  ctx.after(t.host.runtime._listen('plans.changed', (event) => changes.push((event as { topicIds: string[] }).topicIds.slice().sort())));
+  const noted = await tool(t, home!.id, ann.id, 'plans', 'plan_note', { title: 'EvidenceQuasar', message: original.id, state: 'doing', trigger: 'approved' });
+  const id = /plan_\w+/.exec(noted)![0];
+  const path = '/api/plans/' + id;
+  const first = kept(t, home!.id)[0]!;
+  assert.deepEqual([first.state, first.at, first.trigger, first.from.message], ['doing', home!.id, 'approved', address.message(home!.id, original.id)]);
+  const pages = async () => (await t.host.runtime.get('memory').search('EvidenceQuasar', { kinds: ['page'] })).hits.filter((hit) => /:plans(?:-closed)?$/.test(hit.id) && hit.text.includes('EvidenceQuasar')).map((hit) => hit.id).sort();
+  assert.deepEqual(await pages(), ['page:' + home!.id + ':plans']);
+  const edited = await api(t, 'PATCH', path, { at: work!.id, topic: moved!.id, description: 'Details', dependencies: 'CI', when: 'Friday', suspended: true, why: 'waiting' });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.at, work!.id);
+  assert.deepEqual(changes.splice(0), [[home!.id], [home!.id, work!.id, moved!.id].sort()]);
+  assert.deepEqual(await pages(), [work, moved].map((topic) => 'page:' + topic!.id + ':plans').sort());
+  assert.equal((await api(t, 'PATCH', path, { suspended: true })).status, 200);
+  assert.equal((await api(t, 'PATCH', path, { state: 'dropped', why: '  ' })).status, 400);
+  assert.deepEqual(changes, []);
+  assert.match(await tool(t, work!.id, ann.id, 'plans', 'plan_set', { id, state: 'done', where: receipt.id }), /做完/);
+  const closed = (await api(t, 'GET', '/api/plans?state=done')).body;
+  assert.equal(closed[0].suspended, undefined);
+  assert.ok(closed[0].trail.some((s: Plan['trail'][number]) => s.what === 'suspended'));
+  assert.deepEqual(closed.map((p: Plan) => [p.id, p.from.message, p.trail.findLast((s) => s.what === 'done')?.where]),
+    [[id, address.message(home!.id, original.id), address.message(work!.id, receipt.id)]]);
+  assert.deepEqual(await pages(), [work, moved].map((topic) => 'page:' + topic!.id + ':plans-closed').sort());
+  changes.length = 0;
+  const memory = t.host.runtime.get('memory');
+  const inPages = (q: string) => memory.search(q, { kinds: ['page'], mode: 'lexical' });
+  t.messages.revise(original.id, { content: 'CorrectedSource', parts: [] });
+  assert.deepEqual((await inPages('CorrectedSource')).hits.map((hit) => hit.topicId).sort(), [moved!.id, work!.id].sort());
+  assert.equal((await api(t, 'DELETE', '/api/messages/' + original.id)).status, 200);
+  assert.deepEqual(changes, [], 'deleting a source does not write a plan');
+  assert.equal((await inPages('CorrectedSource')).total, 0);
+  assert.deepEqual((await inPages(id)).hits.map((hit) => hit.where.url), ['#plans/' + id, '#plans/' + id]);
+  assert.equal((await api(t, 'GET', '/api/plans?closed=true')).body[0].sourceDeleted, true);
+  assert.equal((await api(t, 'PATCH', path, { state: 'later', trigger: '' })).body.trigger, undefined);
+  assert.deepEqual(await pages(), ['page:' + moved!.id + ':plans']);
+  const prompts = await t.host.runtime.serial('session.init', { topicId: home!.id, member: ann });
+  const segment = prompts.find((text) => text?.includes('始终沿用原规划编号'))!;
+  const lines = segment.split('\n');
+  assert.equal(lines.length, 2);
+  assert.ok(segment.length < 200, `expected concise session.init (< 200 chars), got ${segment.length}`);
+  assert.match(lines[0]!, /当轮接下.*原消息出处登记.*不记/);
+  assert.match(lines[1]!, /跨主题交办.*合入验收结项始终沿用原规划编号.*工具说明/);
+  assert.doesNotMatch(segment, /plan_note|plan_start|plan_set|waiting:|statement/, 'tool parameter details stay in MCP schemas');
+});
+
+test('a plan completed without a handoff links to its receipt, then its surviving source or working topic', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Requirements' });
+  const work = t.topics.create({ title: 'Delivery' });
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const source = t.messages.publish({ topicId: home.id, from: owner, content: 'Add navigation' });
+  const receipt = t.messages.publish({ topicId: work.id, from: owner, content: 'Navigation accepted' });
+  const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Navigation', message: source.id })).body;
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, state: 'done', where: receipt.id });
+  const completed = async () => (await api(t, 'GET', '/api/plans?state=done')).body[0];
+  assert.deepEqual((await completed()).jump, { kind: 'receipt', url: address.message(work.id, receipt.id) });
+  await api(t, 'DELETE', '/api/messages/' + receipt.id);
+  assert.deepEqual((await completed()).jump, { kind: 'source', url: address.message(home.id, source.id) });
+  await api(t, 'DELETE', '/api/messages/' + source.id);
+  assert.deepEqual((await completed()).jump, { kind: 'work', url: address.topic(work.id) });
+});
+
+test('dropping a suspended plan ends the hold and reopening preserves its history', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const home = t.topics.create({ title: 'Work' });
+  const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Waiting', doc: summaryDoc(home), state: 'doing', suspended: true })).body;
+  const path = '/api/plans/' + id;
+  const dropped = await api(t, 'PATCH', path, { state: 'dropped', why: 'Superseded' });
+  assert.equal(dropped.status, 200);
+  assert.equal(dropped.body.suspended, undefined);
+  assert.deepEqual(dropped.body.trail.map((s: Plan['trail'][number]) => s.what), ['noted', 'started', 'suspended', 'dropped']);
+  const reopened = (await api(t, 'PATCH', path, { state: 'later' })).body;
+  assert.deepEqual([reopened.state, reopened.suspended, reopened.at], ['later', undefined, undefined]);
+  assert.equal(reopened.trail.at(-2).why, 'Superseded');
+});
+
+test('dependency references follow their plans, and an elapsed date maintains one dismissible notice', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const home = t.topics.create({ title: 'Work' }), other = t.topics.create({ title: 'Dependencies' });
+  const note = async (topic: typeof home, title: string, info: Record<string, unknown> = {}) =>
+    (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title, doc: summaryDoc(topic), ...info })).body;
+  const set = (id: string, patch: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + id, patch);
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?topic=' + home.id)).body.find((item: Plan) => item.id === id);
+  const notices = t.host.runtime.get('notices');
+  const attention = () => notices.list().find(({ key }) => key === 'plans.attention');
+  const prereq = await note(other, 'Finish the prerequisite');
+  const legacy = await note(home, 'Manual timing', { dependencies: 'coordinate with the team', when: 'after 2026-11-01' });
+  const dated = await note(home, 'Start after prerequisite', {
+    dependencies: 'Wait for ' + planLink(prereq.id, 'prerequisite') + ' and #plans/' + prereq.id,
+    when: new Date(Date.now() + 3_600_000).toISOString(),
+  });
+  assert.equal((await read(dated.id)).ready, undefined);
+  assert.deepEqual((await read(dated.id)).prerequisites, [prereq.id]);
+  assert.equal((await read(dated.id)).due, undefined);
+  assert.equal((await read(legacy.id)).due, undefined);
+  assert.equal((await read(legacy.id)).ready, undefined);
+  await set(prereq.id, { state: 'done' });
+  assert.equal((await read(dated.id)).ready, true, 'references work across books and a topic-filtered list');
+  assert.equal(attention(), undefined, 'dependency readiness is a board signal');
+  await set(dated.id, { when: new Date(Date.now() + 1200).toISOString() });
+  await until(() => !!attention(), 'the due timer to publish without a write or a browser');
+  const card = attention()!;
+  assert.match(card.text, /已到期/);
+  assert.equal(card.open, 'plans/attention');
+  assert.equal((await read(dated.id)).due, true);
+  const alsoDue = await note(home, 'A second date', { when: '2020-01-01T00:00:00Z' });
+  assert.equal(attention()?.id, card.id);
+  assert.match(attention()!.text, /2 条规划/);
+  await set(alsoDue.id, { suspended: true, why: 'Await review' });
+  assert.doesNotMatch(attention()!.text, /second date/);
+  notices.remove(card.id);
+  await set(legacy.id, { title: 'Keep manual timing' });
+  assert.equal(attention(), undefined, 'the same reminder does not nag again');
+  await set(dated.id, { dependencies: '#plans/plan_missing' });
+  assert.equal((await read(dated.id)).ready, undefined);
+  await set(dated.id, { when: '' });
+  assert.equal(attention(), undefined);
+  await set(alsoDue.id, { suspended: false });
+  assert.match(attention()!.text, /second date/);
+  await set(alsoDue.id, { state: 'done' });
+  assert.equal(attention(), undefined, 'the source removes its resolved notice');
+});
+
+test('plans can share prerequisites across topics and reject newly introduced cycles', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const home = t.topics.create({ title: 'Release' }), side = t.topics.create({ title: 'Implement' });
+  const note = async (topic: typeof home, title: string, details: Record<string, unknown> = {}) => {
+    const response = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title, doc: summaryDoc(topic), ...details });
+    assert.equal(response.status, 200);
+    return response.body;
+  };
+  const set = (p: Plan, patch: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + p.id, patch);
+  const read = async (p: Plan) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((item: Plan) => item.id === p.id);
+  const a = await note(home, 'A');
+  const b = await note(side, 'B', { prerequisites: [a.id] });
+  const c = await note(side, 'C', { dependencies: 'Coordinate the rollout\n' + planLink(a.id, 'A') });
+  const d = await note(home, 'D', { prerequisites: [b.id, c.id, b.id] });
+  assert.deepEqual((await read(d)).prerequisites, [b.id, c.id]);
+  assert.ok(!('prerequisites' in kept(t, home.id).find(p => p.id === d.id)!));
+  assert.equal((await read(d)).ready, undefined);
+  const cycle = await set(a, { prerequisites: [d.id], title: 'Must roll back' });
+  assert.equal(cycle.status, 409);
+  assert.match(JSON.stringify(cycle.body), /A → D → [BC] → A/);
+  assert.equal((await read(a)).title, 'A');
+  assert.deepEqual((await read(a)).prerequisites, []);
+  assert.equal((await set(a, { dependencies: '#plans/' + a.id })).status, 409);
+  assert.equal((await set(a, { prerequisites: ['plan_missing'] })).status, 400);
+
+  await set(a, { state: 'done' });
+  assert.equal((await read(b)).ready, true);
+  assert.equal((await read(c)).ready, true);
+  await set(b, { state: 'done' });
+  assert.equal((await read(d)).ready, undefined);
+  await set(c, { state: 'done' });
+  assert.equal((await read(d)).ready, true);
+
+  const edited = await set(c, { prerequisites: [] });
+  assert.equal(edited.status, 200);
+  assert.equal(edited.body.dependencies, 'Coordinate the rollout');
+  assert.deepEqual(edited.body.prerequisites, []);
+  assert.equal((await read(c)).dependencies, 'Coordinate the rollout');
+});
+
+test('clearing plan addresses removes only their own lines and ignores embedded fragments', () => {
+  const nonPlans = 'https://example.test/#plans/plan_url foo#plans/plan_word #plans/plan_child/path #plans/plan_dash-tail';
+  const details = 'First\r\n#plans/plan_a\r\n\r\n[Named](#plans/plan_b)\r\nSecond\r\n' + nonPlans;
+  assert.deepEqual(planRefs(details), ['plan_a', 'plan_b']);
+  assert.equal(withPrerequisites(details, []), 'First\r\n\r\nSecond\r\n' + nonPlans);
+  assert.equal(withPrerequisites(details, ['plan_b', 'plan_c']), 'First\r\n\r\n[Named](#plans/plan_b)\r\nSecond\r\n' + nonPlans + '\n#plans/plan_c');
+});
+
+test('work is attributed to its assignment, with a new recipient and a hold recorded through the same plan', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { runtime } = t.host;
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Requirements' }), work = t.topics.create({ title: 'Delivery' });
+  const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', {
+    title: 'Tracked work', doc: summaryDoc(home), description: 'Do the work\n!say NO_REPLY',
+  })).body;
+  const get = async () => (await api(t, 'GET', '/api/plans')).body.find((plan: Plan) => plan.id === id);
+  const set = (details: Record<string, unknown>) => api(t, 'PATCH', '/api/plans/' + id, details);
+  const attention = () => runtime.get('notices').list().find(({ key }) => key === 'plans.attention');
+
+  t.a2a.hold(true);
+  const kickoff = (await api(t, 'POST', '/api/plans/' + id + '/start', { topic: work.id, member: ann.id })).body;
+  const handoff = kickoff.jump.url.split('/')[1];
+  assert.deepEqual([(await get()).assignee, (await get()).activity.kind, (await get()).activity.reason], [ann.id, 'advancing', 'unread']);
+  t.a2a.hold(false);
+  await until(() => !!t.a2a.turns(work.id, 1)[0]?.silent, 'the first turn to close quietly');
+  assert.deepEqual((await get()).activity, { kind: 'stalled', reason: 'silent' });
+  assert.equal(attention(), undefined);
+
+  const release = pauseTurnInput(t);
+  ctx.after(release);
+  t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: 'Another discussion' });
+  await until(() => t.a2a.live(work.id).length === 1, 'an unrelated live turn');
+  assert.equal((await get()).activity.kind, 'stalled');
+  const job = runtime.get('background').start({ topicId: work.id, memberId: ann.id, thread: handoff,
+    command: 'node -e "setTimeout(() => {}, 1800)"' });
+  assert.deepEqual((await get()).activity, { kind: 'advancing', reason: 'background' });
+  assert.ok(runtime.get('background').get(job));
+
+  t.members.save({ ...ann, enabled: false });
+  assert.deepEqual((await get()).activity, { kind: 'blocked', reason: 'unavailable', detail: '这个成员不存在或已停用' });
+  assert.match(attention()!.text, /受阻/);
+  const moved = (await set({ member: pat.id })).body;
+  assert.equal(moved.at, work.id);
+  assert.equal(moved.dispatch, undefined, 'reassignment never rewrites the preset');
+  const nextDelivery = moved.jump.url.split('/')[1];
+  assert.deepEqual(t.messages.get(nextDelivery)?.to, [pat.id]);
+  assert.equal((await get()).assignee, pat.id);
+  assert.equal(kept(t, home.id)[0]!.trail.findLast(({ what }) => what === 'started')?.assignee, pat.id);
+  assert.equal(attention(), undefined, 'the previous member no longer blocks this plan');
+  await set({ member: pat.id });
+  assert.equal((await get()).jump.url, moved.jump.url, 'repeating the request sends nothing');
+  t.topics.update(work.id, { members: [ann.id] });
+  assert.deepEqual((await get()).activity, { kind: 'blocked', reason: 'unavailable', detail: '这个成员不在这个主题的成员名单里' });
+  await set({ suspended: true, why: '等待 Pat 回到承接主题' });
+  assert.equal((await get()).state, 'doing');
+  assert.equal((await get()).activity, undefined);
+  assert.equal(kept(t, home.id)[0]!.trail.at(-1)?.why, '等待 Pat 回到承接主题');
+  assert.equal(attention(), undefined);
+  assert.equal((await set({ member: ann.id })).status, 409);
+  release();
+});
+
+test('a dispatch acknowledgment does not hand the plan back, and a new work turn clears inferred waiting', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Requirements' }), work = t.topics.create({ title: 'Delivery' });
+  const { id } = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', {
+    title: 'Track the fix', doc: summaryDoc(home), description: 'Start work\n!say 已确认，接着做。',
+  })).body;
+  const read = async () => (await api(t, 'GET', '/api/plans')).body.find((plan: Plan) => plan.id === id);
+
+  t.a2a.hold(true);
+  await tool(t, home.id, pat.id, 'plans', 'plan_start', { id, topic: work.id, member: '@ann' });
+  const queued = await read();
+  const handoff = queued.jump.url.split('/')[1];
+  assert.equal(t.messages.get(handoff)?.from.id, pat.id);
+  assert.deepEqual([queued.activity, queued.waitingOn], [{ kind: 'advancing', reason: 'unread' }, undefined]);
+
+  const release = pauseTurnInput(t);
+  ctx.after(release);
+  t.a2a.hold(false);
+  await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === ann.id), 'the assigned member to start');
+  const live = await read();
+  assert.deepEqual([live.activity, live.waitingOn], [{ kind: 'advancing', reason: 'turn' }, undefined]);
+  release();
+  await idle(t, work.id);
+
+  const ack = await read();
+  assert.ok(ack.lastWorkAt);
+  assert.deepEqual([ack.activity, ack.waitingOn], [undefined, undefined]);
+
+  const review = t.a2a.send({ topicId: work.id, fromTopic: work.id, from: { kind: 'member', id: pat.id }, targets: [ann.id],
+    replyTo: handoff, content: 'Is it ready for review?\n!say 已交付，请复核。' }).message;
+  await until(() => t.a2a.turns(work.id, 2).some((turn) => t.messages.get(turn.replyId)?.replyTo === review.id && turn.status === 'completed'), 'the review reply');
+  const waiting = await read();
+  assert.deepEqual([waiting.activity, waiting.waitingOn], [{ kind: 'waiting', reason: 'reply' }, pat.id]);
+
+  const resume = pauseTurnInput(t);
+  ctx.after(resume);
+  t.a2a.send({ topicId: work.id, from: { kind: 'system', id: 'resume' }, targets: [ann.id],
+    thread: handoff, content: 'Continue work\n!say NO_REPLY' });
+  await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === ann.id), 'the follow-up turn to start');
+  const running = await read();
+  assert.deepEqual([running.activity, running.waitingOn], [{ kind: 'advancing', reason: 'turn' }, undefined]);
+  resume();
+  await idle(t, work.id);
+  const resumed = await read();
+  assert.deepEqual([resumed.activity, resumed.waitingOn], [undefined, undefined]);
+});
+
+test('an in-place retry can name a reviewer in the original reply', async (ctx) => {
+  let attempts = 0;
+  const t = await testHost(undefined, [{
+    name: 'plans-retry-fixture', needs: ['instances'],
+    start(plugin) {
+      plugin.effect(plugin.get('instances').registerAdapter('plans-retry-fixture', {
+        ...echoAdapter,
+        open(context) {
+          const echo = echoAdapter.open(context);
+          return {
+            ...echo,
+            send(input) {
+              const text = ++attempts === 1 ? '!say 处理中断\n!fail' : '!say (at)me 请复核。';
+              return echo.send({ ...input, text });
+            },
+          };
+        },
+      }));
+    },
+  }]);
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'plans-retry-fixture' });
+  const work = t.topics.create({ title: 'Delivery' });
+  const { id } = (await api(t, 'POST', '/api/topics/' + work.id + '/plans', { title: 'Reviewed fix', doc: summaryDoc(work) })).body;
+  await api(t, 'POST', '/api/plans/' + id + '/start', { topic: work.id, member: ann.id });
+  await until(() => t.a2a.turns(work.id, 1)[0]?.status === 'failed', 'the first attempt to fail');
+  const failed = t.a2a.turns(work.id, 1)[0]!;
+  const initial = t.messages.get(failed.replyId)!;
+
+  const retry = await api(t, 'POST', `/api/topics/${work.id}/turns/${initial.id}/retry`, { turnId: failed.id });
+  assert.deepEqual([retry.status, retry.body.mode], [200, 'continue']);
+  await until(() => t.a2a.turns(work.id, 1)[0]?.status === 'completed', 'the original reply to finish on retry');
+  const turn = t.a2a.turns(work.id, 1)[0]!;
+  const reply = t.messages.get(turn.replyId)!;
+  assert.deepEqual([reply.id, reply.createdAt, reply.to], [initial.id, initial.createdAt, ['owner']]);
+  assert.ok(reply.createdAt < turn.startedAt, 'the reply keeps its old timestamp');
+  t.a2a.markRead(work.id, 'owner', reply.id);
+  const plan = (await api(t, 'GET', '/api/plans')).body.find((item: Plan) => item.id === id);
+  assert.deepEqual([plan.activity, plan.waitingOn], [{ kind: 'waiting', reason: 'reply' }, 'owner']);
+});
+
+test('a reply that hands the plan to someone waits for them, and a plan marked as started without work is flagged', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { runtime } = t.host;
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Requirements' }), work = t.topics.create({ title: 'Delivery' });
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const create = async (body: Record<string, unknown>) => (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { doc: summaryDoc(home), ...body })).body.id as string;
+  const list = async () => (await api(t, 'GET', '/api/plans')).body as Plan[];
+  const read = async (id: string, later = 0) => {
+    const plans = await list();
+    return planProgress(runtime, plans, 30 * 60_000, Date.now() + later)(plans.find((plan) => plan.id === id)!).signals;
+  };
+  const minutes = (n: number) => n * 60 * 1000;
+
+  const review = await create({ title: 'Reviewed work', description: `Build it\n!say (at)${t.members.get(owner.id)!.handle} 已交付，请验收` });
+  const handoff = (await api(t, 'POST', '/api/plans/' + review + '/start', { topic: work.id, member: ann.id })).body.jump.url.split('/')[1];
+  await until(() => t.a2a.live(work.id).length === 0 && !!t.a2a.turns(work.id, 1)[0]?.replyId, 'the delivery reply');
+  const delivered = t.messages.get(t.a2a.turns(work.id, 1)[0]!.replyId!)!;
+  assert.equal(delivered.replyTo, handoff);
+  assert.deepEqual(delivered.to, [owner.id]);
+  t.a2a.markRead(work.id, owner.id, delivered.id);
+  assert.deepEqual([(await read(review)).activity, (await read(review)).waitingOn], [{ kind: 'waiting', reason: 'reply' }, 'owner']);
+  const late = await read(review, minutes(61));
+  assert.deepEqual([late.activity, late.waitingOn], [{ kind: 'stalled', reason: 'reply' }, 'owner']);
+  t.messages.publish({ topicId: work.id, from: { kind: 'system', id: 'restart' }, content: '宿主要重启', thread: handoff });
+  assert.equal((await read(review, minutes(61))).waitingOn, 'owner', 'a host notice on the floor is not an answer');
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'plans' }, content: '规划提醒', thread: handoff });
+  assert.equal((await read(review, minutes(61))).waitingOn, 'owner', 'nor is a plugin member posting there');
+
+  const ask = t.messages.publish({ topicId: work.id, from: owner, content: 'Tidy up later' });
+  await tool(t, work.id, ann.id, 'plans', 'plan_note', { title: 'Marked only', state: 'doing', message: ask.id });
+  const unstarted = (await list()).find((plan) => plan.title === 'Marked only')!.id;
+  assert.equal((await read(unstarted, minutes(29))).activity, undefined);
+  assert.deepEqual((await read(unstarted, minutes(31))).activity, { kind: 'stalled', reason: 'unstarted' });
+  t.a2a.send({ topicId: work.id, from: owner, targets: [ann.id], content: 'Begin #plans/' + unstarted });
+  await until(() => t.a2a.live(work.id).length === 0 && t.a2a.turns(work.id, 5).length === 2, 'a turn on the plan');
+  const begun = await read(unstarted, minutes(31));
+  assert.equal(begun.activity?.reason === 'unstarted', false, 'a turn after the start counts as beginning');
+
+  t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  t.a2a.hold(true);
+  const asked = t.messages.publish({ topicId: work.id, from: owner, content: 'Fix and send for review' });
+  await tool(t, work.id, ann.id, 'plans', 'plan_note', { title: 'Done in one go', state: 'doing', message: asked.id });
+  const handed = (await list()).find((plan) => plan.title === 'Done in one go')!.id;
+  await tool(t, work.id, ann.id, 'hostlet', 'post_message', { content: '@pat 请审 #plans/' + handed });
+  const reviewing = await read(handed, minutes(29));
+  assert.deepEqual([reviewing.activity, reviewing.waitingOn], [{ kind: 'advancing', reason: 'unread' }, undefined],
+    'a review requested by name in the registering turn is not unstarted; the reviewer has it');
+  assert.deepEqual((await read(handed, minutes(31))).activity, { kind: 'stalled', reason: 'reply' },
+    'an old unread review does not count as work in progress');
+
+  t.messages.publish({ topicId: work.id, from: owner, content: '验收意见', replyTo: delivered.id, thread: handoff, to: [ann.id] });
+  t.a2a.send({ topicId: work.id, from: owner, targets: [ann.id], content: '请改一下', replyTo: delivered.id });
+  const answered = await read(review, minutes(61));
+  assert.equal(answered.waitingOn, undefined, 'an answer on the plan ends the wait');
+  t.a2a.hold(false);
+});
+
+test('an assignee can declare the wait, and only one reminder reaches that member in the original floor', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { mock } = ctx;
+  const { body: config, status } = await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  assert.equal(status, 200, JSON.stringify(config));
+  t.a2a.hold(true);
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Request' }), work = t.topics.create({ title: 'Implementation' });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Reviewed change', doc: summaryDoc(home) })).body;
+  const path = '/api/plans/' + noted.id;
+  const { body: started } = await api(t, 'POST', path + '/start', { topic: work.id, member: ann.id });
+  const root = started.jump.url.split('/')[1];
+  const list = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
+  const nudges = () => t.messages.page(work.id, { limit: 20 }).filter((m) => m.from.id === 'plans' && m.to.includes(pat.id));
+  const declare = (member: string, why: string) => tool(t, work.id, member, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@pat', why } });
+  assert.match(await tool(t, home.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@pat', why: '不能在承接主题以外填写' } }), /承接主题/);
+  assert.equal((await list()).waiting, undefined);
+  assert.match(await declare(ann.id, '待复核合入'), /待复核合入/);
+  const first = (await list()).waiting;
+  assert.deepEqual(first, { on: pat.id, why: '待复核合入', since: Date.now() });
+  assert.deepEqual((await list()).activity, { kind: 'waiting', reason: 'declared' });
+  const oldAssignment = structuredClone(kept(t, home.id)[0]!);
+  oldAssignment.trail.find((s) => s.what === 'started')!.at -= 2 * 86_400_000;
+  const readAt = (elapsed: number) => planProgress(t.host.runtime, [oldAssignment], 60_000, first.since + elapsed)(oldAssignment);
+  assert.equal(readAt(60_000).alert, undefined, 'an old assignment does not age a new declared wait');
+  assert.equal(readAt(86_400_000).alert, 'waiting');
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Reading along', thread: root });
+  mock.timers.tick(59_999);
+  await list();
+  assert.equal(nudges().length, 0);
+  mock.timers.tick(1);
+  const overdue = await list();
+  assert.deepEqual(overdue.activity, { kind: 'stalled', reason: 'declared' });
+  assert.equal(overdue.waitingOn, undefined);
+  const [nudge] = nudges();
+  assert.ok(nudge);
+  assert.equal(nudge.thread, root);
+  assert.deepEqual(nudge.to, [pat.id]);
+  assert.match(nudge.content, /@pat.*#plans\/plan_.*\n待复核合入/);
+  assert.equal(overdue.reminder, address.message(work.id, nudge.id));
+  assert.ok(!t.host.runtime.get('notices').list().some((n) => n.key === 'plans.attention'));
+  await declare(ann.id, '待复核合入');
+  assert.deepEqual((await list()).waiting, first);
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  mock.timers.tick(60_000);
+  await list();
+  assert.equal(nudges().length, 1, 'the reminder receipt survives plugin reload and the same declaration');
+
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noted.id, waiting: null });
+  const continued = await list();
+  assert.equal(continued.waiting, undefined);
+  assert.equal(continued.reminder, undefined);
+  assert.equal(continued.trail.at(-1).what, 'continued');
+  assert.notEqual(continued.activity?.kind, 'stalled');
+  await declare(ann.id, '待第二轮复核');
+  mock.timers.tick(60_000);
+  await list();
+  assert.equal(nudges().length, 2, 'a new reason starts its own wait');
+  const answered = t.messages.publish({
+    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核通过', thread: root, replyTo: nudges().at(-1)!.id,
+  });
+  const replied = await list();
+  assert.equal(replied.waiting, undefined, 'the awaited member answered in the original floor');
+  assert.equal(replied.trail.at(-1).where, address.message(work.id, answered.id));
+  await declare(ann.id, '待发布复核');
+  assert.equal((await list()).waiting.why, '待发布复核', 'a reply earlier in the same millisecond does not resolve a new wait');
+  t.members.save({ ...pat, enabled: false });
+  mock.timers.tick(60_000);
+  await list();
+  const card = t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention');
+  assert.match(card!.text, /待发布复核/);
+  assert.equal(nudges().length, 2, 'a reviewer who became unavailable is surfaced in the inbox');
+  t.members.save({ ...pat, enabled: true });
+  const reassigned = (await api(t, 'PATCH', path, { member: pat.id })).body;
+  assert.equal(reassigned.waiting, undefined);
+  assert.equal(reassigned.reminder, undefined);
+  await api(t, 'PATCH', path, { state: 'done' });
+
+  const selfNoted = await tool(t, work.id, ann.id, 'plans', 'plan_note', {
+    title: 'Self-started without a handoff', state: 'doing', doc: summaryDoc(work),
+  });
+  const id = /plan_\w+/.exec(selfNoted)![0];
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '待初审' } });
+  mock.timers.tick(60_000);
+  await list();
+  const nudgeOnMain = nudges().find((m) => m.content.includes('#plans/' + id));
+  assert.ok(nudgeOnMain);
+  assert.equal(nudgeOnMain.thread, null);
+  const { message } = t.a2a.send({
+    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '初审通过', replyTo: nudgeOnMain.id,
+  });
+  const afterReply = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
+  assert.equal(afterReply.waiting, undefined, 'a direct reply also resolves a reminder without a handoff floor');
+  assert.equal(afterReply.trail.at(-1).where, address.message(work.id, message.id));
+
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id, waiting: { on: '@pat', why: '待再次复核' } });
+  mock.timers.tick(60_000);
+  await list();
+  const rootReminder = nudges().find((m) => m.content.includes('待再次复核'));
+  assert.ok(rootReminder);
+  const { message: context } = t.a2a.send({
+    topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '补充复核说明', targets: [], thread: rootReminder.id,
+  });
+  const { message: threadedReply } = t.a2a.send({
+    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核已完成', replyTo: context.id,
+  });
+  assert.equal(threadedReply.thread, rootReminder.id);
+  const afterThreadReply = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === id);
+  assert.equal(afterThreadReply.waiting, undefined, 'a reply to another message in the reminder floor also resolves the wait');
+  assert.equal(afterThreadReply.trail.at(-1).where, address.message(work.id, threadedReply.id));
+});
+
+test('declared review reminders stay with the actual request and its audience, including across topics', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:plans', updates: { stallMinutes: '1' } });
+  t.a2a.hold(true);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const third = t.members.save({ name: 'Kim', handle: 'kim', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Implementation' }), review = t.topics.create({ title: 'Review' });
+  const from = { kind: 'member' as const, id: ann.id }, visibility = [ann.id, pat.id];
+  const { body: plan } = await api(t, 'POST', '/api/topics/' + work.id + '/plans', { title: 'Candidate review', doc: summaryDoc(work) });
+  const started = (await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: work.id, member: ann.id })).body.jump.url.split('/')[1];
+  const floor = t.messages.publish({ topicId: review.id, from, content: 'Release candidate' });
+  const request = t.messages.publish({ topicId: review.id, thread: floor.id, from, visibility, content: 'Review candidate 11c272f' });
+  const where = address.message(review.id, request.id);
+  const seen = (id: string) => t.messages.forMember(id).page(review.id).filter((m) => m.from.id === 'plans');
+  const book = () => kept(t, work.id)[0]!;
+  const declare = (on: string) => tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: plan.id, where: request.id, waiting: { on, why: 'Review candidate 11c272f' },
+  });
+  const speak = (topicId: string, thread: string, content: string) => t.messages.publish({
+    topicId, thread, from: { kind: 'member', id: pat.id }, visibility, content,
+  });
+  speak(review.id, floor.id, 'Feedback on an older candidate');
+  await declare('@pat');
+  speak(work.id, started, 'An unrelated reply on the original assignment');
+  await Promise.resolve();
+  assert.equal(book().waiting?.on, pat.id);
+  ctx.mock.timers.tick(60_000);
+  await Promise.resolve();
+  const [nudge] = seen(pat.id);
+  assert.ok(nudge);
+  assert.deepEqual([nudge.thread, nudge.to, nudge.visibility], [floor.id, [pat.id], visibility]);
+  assert.ok(nudge.content.includes('11c272f') && nudge.content.includes('](#' + where + ')'));
+  assert.deepEqual(seen('owner'), []);
+  assert.deepEqual(seen(third.id), []);
+  assert.ok(t.a2a.unread(review.id).some((item) => item.messageId === nudge.id && item.memberId === pat.id));
+  assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+  ctx.mock.timers.tick(86_400_000);
+  await Promise.resolve();
+  assert.equal(seen(pat.id).length, 1);
+  assert.ok(!t.host.runtime.get('notices').list().some((n) => n.text.includes('11c272f')));
+  const ownerView = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === plan.id);
+  assert.ok(!JSON.stringify(ownerView).includes(request.id) && !JSON.stringify(ownerView).includes('11c272f'));
+  const reply = speak(review.id, floor.id, 'Candidate reviewed');
+  await Promise.resolve();
+  assert.equal(book().waiting, undefined);
+  assert.equal(book().trail.at(-1)?.where, address.message(review.id, reply.id));
+  await declare('@kim');
+  ctx.mock.timers.tick(60_000);
+  await Promise.resolve();
+  assert.equal(seen(third.id).length, 0, 'a recipient outside the request scope is never nudged elsewhere');
+  assert.ok(!t.messages.page(work.id).some((m) => m.from.id === 'plans' && m.to.includes(third.id)));
+  const result = 'ReviewReceiptParticipantsOnly';
+  await tool(t, review.id, ann.id, 'plans', 'plan_set', { id: plan.id, state: 'done', where: request.id, why: result });
+  assert.ok(t.messages.forMember(ann.id).page(work.id).some((m) => m.content.includes(result)));
+  assert.ok(!t.messages.forMember('owner').page(work.id).some((m) => m.content.includes(result)));
+  const context = (member: typeof ann) => t.host.runtime.serial('topic.context', { topicId: work.id, member });
+  assert.match((await context(ann)).join('\n'), new RegExp(`已了结的规划：1 条（需要时用 plan_list\\(topic: "${work.id}", closed: true\\) 查看）`));
+  assert.ok(!(await context(ann)).join('\n').includes(result));
+  assert.ok(!(await context(third)).join('\n').includes(result));
+  const listFor = (member: typeof ann) => t.host.runtime.get('entry').invoke('plans.list', { topic: work.id, closed: true }, { member, topicId: work.id });
+  assert.ok(JSON.stringify(await listFor(ann)).includes(result));
+  assert.ok(!JSON.stringify(await listFor(third)).includes(result));
+  const [memory] = await t.host.runtime.serialBy('memory.sources', {}, 'plans');
+  assert.ok(memory && !JSON.stringify(await memory.value.docs(work.id)).includes(result));
+  t.topics.remove(review.id);
+  t.topics.purge(review.id);
+  const afterPurge = (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === plan.id);
+  assert.ok(!JSON.stringify(afterPurge).includes(request.id) && !JSON.stringify(afterPurge).includes(result));
+});
+
+test('the travel review at hop eleven reaches Dex once in its own floor through the declared plan', async (ctx) => {
+  let t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  t.config.set('settings', 'a2a.maxDepth', 10);
+  const pollux = t.members.save({ name: 'Pollux', handle: 'pollux', adapter: 'echo' });
+  const dex = t.members.save({ name: 'Dex', handle: 'dex', adapter: 'echo' });
+  const work = t.topics.create({ title: 'Travel plugin' });
+  const { body: plan } = await api(t, 'POST', '/api/topics/' + work.id + '/plans', { title: 'Travel 0.3.0', doc: summaryDoc(work) });
+  const start = (await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: work.id, member: pollux.id })).body.jump.url;
+  t.a2a.markRead(work.id, pollux.id, start.split('/')[1]);
+  const floor = t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [pollux.id], content: 'Review the travel plugin' }).message;
+  let last = floor;
+  for (let i = 1; i <= 10; i++) {
+    const [from, to] = i % 2 ? [pollux, dex] : [dex, pollux];
+    t.a2a.markRead(work.id, from!.id, last.id);
+    last = t.a2a.send({ topicId: work.id, from: { kind: 'member', id: from!.id }, targets: [to!.id], replyTo: last.id,
+      content: i === 10 ? 'Prepare the candidate\n!slow 100\n!say (at)dex 请复核候选 11c272f 的旅行插件' : 'Revision ' + i }).message;
+  }
+  t.a2a.hold(false);
+  await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === pollux.id && turn.read.includes(last.id)), 'Pollux to prepare the eleventh handoff');
+  t.a2a.hold(true);  // Finish the current turn, keeping the real inbox available for inspection.
+  const request = t.a2a.live(work.id).find((turn) => turn.memberId === pollux.id)!.messageId;
+  await tool(t, work.id, pollux.id, 'plans', 'plan_set', { id: plan.id, where: request, waiting: { on: '@dex', why: '请复核旅行插件候选 11c272f' } });
+  assert.equal(kept(t, work.id)[0]?.waiting?.on, dex.id);
+  const facts = () => t.a2a.blockedHandoffs(work.id, pollux.id);
+  const nudges = () => t.messages.page(work.id).filter((m) => m.from.id === 'plans' && m.to.includes(dex.id));
+  await until(() => nudges().length === 1, 'the plan to receive a real bounded delivery');
+  const h = facts().find((item) => item.sourceMessageId === request)!;
+  const [nudge] = nudges();
+  assert.ok(nudge && h.authority);
+  assert.deepEqual([h.depth, h.blocked, h.delivered, h.remaining], [11, [dex.id], [], []]);
+  assert.deepEqual(t.messages.get(request)?.to, []);
+  assert.deepEqual([nudge.thread, nudge.replyTo, nudge.to], [floor.id, request, [dex.id]]);
+  assert.ok(nudge.content.includes(plan.id) && nudge.content.includes('11c272f') && nudge.content.includes(request));
+  assert.equal(kept(t, work.id)[0]?.reminder, address.message(work.id, nudge.id));
+  assert.ok(t.a2a.unread(work.id).some((item) => item.memberId === dex.id && item.messageId === nudge.id));
+  assert.equal(t.inbox('owner').length, 0);
+  t.host.runtime.emit('a2a.handoffBlocked', { id: h.id, sourceTopicId: work.id, topicId: work.id, hold() {} });
+  assert.equal(nudges().length, 1);
+  const home = t.home;
+  await t.close(true);
+  t = await testHost(home);
+  await until(() => !kept(t, work.id)[0]?.waiting, 'the real receiver reply to update the same plan after restarting');
+  const reply = kept(t, work.id)[0]!.trail.findLast((s) => s.what === 'continued')!;
+  const receiver = t.a2a.turns(work.id).find((turn) => turn.memberId === dex.id && turn.trace?.read.includes(nudge.id));
+  assert.ok(receiver && receiver.inputText.includes('11c272f'));
+  assert.equal(receiver.depth, h.depth);
+  assert.deepEqual([reply.by, reply.where], [dex.id, address.message(work.id, receiver.replyId)]);
+  assert.equal(nudges().length, 1);
+  assert.equal(kept(t, work.id)[0]!.trail.filter((s) => s.what === 'reminded').length, 1);
+  ctx.diagnostic(JSON.stringify({ plan: plan.id, depth: h.depth, original: request, originalRecipients: h.delivered,
+    reviewFloor: floor.id, start, reminder: nudge.id, addressed: nudge.to, receiverTurn: receiver.id, reply: reply.where, remindersAfterRestart: nudges().length }));
+});
+
+test('a held cross-topic handoff follows its existing wait and records the real destination reply privately', async (ctx) => {
+  const realNow = Date.now.bind(Date), resetAt = realNow() + 86_400_000;
+  let used = 93;
+  const t = await testHost(undefined, [{
+    name: 'test-review-quota', needs: ['instances'], start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('review-quota', {
+        ...echoAdapter, quota: async () => [{ label: 'week', usedPercent: used, resetsAt: resetAt }],
+      }));
+    },
+  }]);
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'review-quota' });
+  const work = t.topics.create({ title: 'Travel' }), review = t.topics.create({ title: 'Review' });
+  const { body: plan } = await api(t, 'POST', '/api/topics/' + work.id + '/plans', { title: 'Review a candidate', doc: summaryDoc(work) });
+  const start = (await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: work.id, member: ann.id })).body.jump.url;
+  t.a2a.markRead(work.id, ann.id, start.split('/')[1]);
+  const scope = [ann.id, bob.id, pat.id];
+  const root = t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], visibility: scope, content: 'Prepare review' }).message;
+  t.a2a.markRead(work.id, ann.id, root.id);
+  const source = t.a2a.send({ topicId: work.id, from: { kind: 'member', id: ann.id }, targets: [bob.id],
+    replyTo: root.id, content: 'Review candidate only the participants may read' }).message;
+  const release = pauseTurnInput(t);
+  ctx.after(release);
+  t.a2a.hold(false);
+  await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === bob.id), 'Bob to receive the private handoff');
+  t.a2a.hold(true);
+  const why = 'Please review candidate 11c272f';
+  const set = (fields: object) => tool(t, work.id, bob.id, 'plans', 'plan_set', { id: plan.id, ...fields });
+  await set({ where: source.id, waiting: { on: '@pat', why } });
+  await until(() => kept(t, work.id)[0]?.waiting?.until === resetAt, 'the provider reset to be saved on the declared wait');
+  await set({ suspended: true });
+  const refused = await tool(t, work.id, bob.id, 'hostlet', 'post_to_topic', {
+    topicId: review.id, content: '@pat Please review 11c272f for #plans/' + plan.id, messageIds: [source.id],
+  });
+  assert.match(refused, /接力深度/);
+  const facts = () => t.a2a.blockedHandoffs(work.id, bob.id);
+  const sent = () => t.messages.forMember(pat.id).page(review.id).filter((m) => m.from.id === 'plans' && m.to.includes(pat.id));
+  release();
+  await idle(t, work.id);
+  assert.equal(facts()[0]?.state, 'pending');
+  assert.equal(sent().length, 0);
+  await set({ suspended: false });
+  assert.equal(kept(t, work.id)[0]?.waiting?.until, resetAt);
+  assert.equal(sent().length, 0);
+  used = 6;
+  ctx.mock.method(Date, 'now', () => realNow() + 86_401_000);
+  t.host.runtime.emit('plans.changed', { topicIds: [work.id] });
+  await until(() => sent().length === 1, 'one private plan reminder in the destination main channel');
+  const [nudge] = sent();
+  assert.ok(nudge);
+  assert.deepEqual([nudge.thread, nudge.to, nudge.visibility], [null, [pat.id], scope]);
+  assert.ok(nudge.content.includes(plan.id) && nudge.content.includes(source.id));
+  assert.ok(nudge.parts.some((part) => part.type === 'reference' && part.address === address.message(work.id, source.id)));
+  assert.equal(kept(t, work.id)[0]?.reminder, address.message(review.id, nudge.id));
+  assert.deepEqual(t.messages.forMember('owner').page(review.id), []);
+  assert.deepEqual(t.inbox('owner'), []);
+  t.a2a.hold(false);
+  await until(() => !kept(t, work.id)[0]?.waiting, 'a real reply at the cross-topic destination');
+  const receiver = t.a2a.turns(review.id).find((turn) => turn.memberId === pat.id && turn.trace?.read.includes(nudge.id));
+  assert.ok(receiver);
+  assert.equal(kept(t, work.id)[0]?.trail.at(-1)?.where, address.message(review.id, receiver.replyId));
+  assert.equal(sent().length, 1);
+});
+
+test('a blocked post under a deferred wait stays held and a superseding owner decision settles just that work', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Owner approval' });
+  const { body: plan } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Private review', doc: summaryDoc(topic) });
+  await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: topic.id, member: ann.id });
+  const origin = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: 'Prepare' }).message;
+  const handoff = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: ann.id }, targets: [bob.id], replyTo: origin.id, content: 'Coordinate review' }).message;
+  const setWait = (waiting: object) => tool(t, topic.id, bob.id, 'plans', 'plan_set', { id: plan.id, where: handoff.id, waiting });
+  await setWait({ on: '@pat', why: 'Review', until: new Date(Date.now() + 86_400_000).toISOString() });
+  const refused = await tool(t, topic.id, bob.id, 'hostlet', 'post_message', {
+    replyTo: handoff.id, targets: ['@pat'], content: 'Review #plans/' + plan.id,
+  });
+  assert.match(refused, /接力深度/);
+  const fact = () => t.a2a.blockedHandoffs(topic.id, bob.id)[0]!;
+  assert.deepEqual([fact().kind, fact().state, fact().remaining], ['post', 'pending', [pat.id]]);
+  await setWait({ on: '@me', why: 'Approve the revised scope' });
+  await until(() => fact().state === 'handled', 'superseded review to leave the queue');
+  assert.ok(!t.a2a.unread(topic.id).some((item) => item.memberId === pat.id));
+  assert.equal(kept(t, topic.id)[0]!.waiting?.on, 'owner');
+  assert.equal(t.inbox('owner').length, 0);
+});
+
+for (const linked of [true, false]) {
+  test('a declared plan respects a manual ' + (linked ? 'delivery receipt on another floor' : 'contact without discharging its handoff'), async (ctx) => {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    t.a2a.hold(true);
+    t.config.set('settings', 'a2a.maxDepth', 1);
+    const assignee = t.members.save({ name: 'Pollux', handle: 'pollux', adapter: 'echo' });
+    const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+    const dex = t.members.save({ name: 'Dex', handle: 'dex', adapter: 'echo' });
+    const topic = t.topics.create({ title: 'Manual travel review' });
+    const { body: plan } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Review travel', doc: summaryDoc(topic) });
+    await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: topic.id, member: assignee.id });
+    const owner = { kind: 'member' as const, id: 'owner' };
+    const root = t.a2a.send({ topicId: topic.id, from: owner, targets: [assignee.id], content: 'Prepare the candidate' }).message;
+    const task = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: assignee.id }, replyTo: root.id,
+      targets: [bob.id], content: 'Organize the travel review' }).message;
+    const setDeadline = (time: number) => tool(t, topic.id, bob.id, 'plans', 'plan_set', { id: plan.id, where: task.id,
+      waiting: { on: '@dex', why: 'Review candidate 11c272f', until: new Date(time).toISOString() } });
+    await setDeadline(Date.now() + 86_400_000);
+    const result = await tool(t, topic.id, bob.id, 'hostlet', 'post_message', { replyTo: task.id, targets: ['@dex'],
+      content: 'Review 11c272f for #plans/' + plan.id });
+    assert.match(result, /接力深度/);
+    const fact = () => t.a2a.blockedHandoffs(topic.id, bob.id)[0]!;
+    assert.equal(fact().state, 'pending');
+    const content = linked ? '请复核这版候选 [原交单](#' + address.message(topic.id, task.id) + ')' : '请看一下接下来的安排';
+    const manual = t.a2a.send({ topicId: topic.id, from: owner, targets: [dex.id], content }).message;
+    await setDeadline(Date.now() - 1_000);
+    const book = () => kept(t, topic.id)[0]!;
+    if (linked) {
+      await until(() => book().reminder === address.message(topic.id, manual.id), 'the plan to record the actual human delivery');
+      assert.deepEqual([fact().remaining, fact().receipts?.[dex.id]?.messageId, book().trail.at(-1)?.by], [[], manual.id, 'owner']);
+      const reply = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: dex.id }, replyTo: manual.id, targets: [], content: '已复核这版候选' }).message;
+      await until(() => !book().waiting, 'the manual handoff’s receiver to answer on its actual floor');
+      assert.equal(book().trail.at(-1)?.where, address.message(topic.id, reply.id));
+    } else {
+      await until(() => fact().state === 'returned', 'unconfirmed work to go back to its original assignee');
+      assert.deepEqual([fact().remaining, fact().contacts?.[dex.id]?.messageId, fact().receipts?.[dex.id]], [[dex.id], manual.id, undefined]);
+      assert.deepEqual(t.messages.get(fact().receipt!.messageId)?.to, [assignee.id]);
+      assert.deepEqual([book().waiting, book().reminder, book().trail.at(-1)?.where],
+        [undefined, undefined, address.message(topic.id, fact().receipt!.messageId)]);
+    }
+    assert.equal((await api(t, 'POST', '/api/plugins/plans/reload', {})).status, 200);
+    assert.deepEqual(t.messages.page(topic.id).filter((m) => m.to.includes(dex.id)).map((m) => m.id), [manual.id]);
+    assert.deepEqual(t.inbox('owner'), []);
+    ctx.diagnostic(JSON.stringify({ plan: plan.id, manual: manual.id, receipts: fact().receipts, contacts: fact().contacts,
+      remaining: fact().remaining, state: fact().state, automaticNudges: 0 }));
+  });
+}
+
+test('a declared wait shows the named reviewer working on its floor', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Review' });
+  const { body: noted } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Prepare a release', doc: summaryDoc(topic) });
+  const path = '/api/plans/' + noted.id;
+  const { body: started } = await api(t, 'POST', path + '/start', { topic: topic.id, member: ann.id });
+  const root = started.jump.url.split('/')[1];
+  assert.equal((await api(t, 'PATCH', path, { waiting: { on: pat.id, why: '待复核合入' } })).status, 200);
+  t.a2a.markRead(topic.id, ann.id, root);
+  t.a2a.hold(false);
+  const checkLive = async (replyTo: string | undefined, kind: 'waiting' | 'advancing') => {
+    const release = pauseTurnInput(t);
+    try {
+      t.a2a.send({
+        topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [pat.id],
+        content: 'Please review\n!say Reviewed', replyTo,
+      });
+      await until(() => t.a2a.live(topic.id).some((turn) => turn.memberId === pat.id), 'the reviewer to start');
+      const { body } = await api(t, 'GET', '/api/plans');
+      assert.equal(body[0].waiting.on, pat.id);
+      assert.equal(body[0].activity.kind, kind);
+      if (kind === 'advancing') {
+        const plans = kept(t, topic.id);
+        const overdue = planProgress(t.host.runtime, plans, 1, Date.now() + 1_000)(plans[0]!);
+        assert.deepEqual(overdue.signals.activity, { kind: 'advancing', reason: 'turn' });
+        assert.equal(overdue.reminder, undefined, 'the running review postpones an overdue nudge');
+      }
+    } finally {
+      release();
+    }
+    await idle(t, topic.id);
+  };
+  await checkLive(undefined, 'waiting');
+  await checkLive(root, 'advancing');
+  assert.equal((await api(t, 'GET', '/api/plans')).body[0].waiting, undefined);
+});
+
+test('owner waits use one aggregate card, while a stalled assignment reminds its own member once', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { mock } = ctx;
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Delivery' });
+  const start = async (title: string) => {
+    const { body: note } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title, doc: summaryDoc(topic) });
+    const { body } = await api(t, 'POST', '/api/plans/' + note.id + '/start', { topic: topic.id, member: ann.id });
+    return body;
+  };
+  const waits = [await start('Scan code'), await start('Confirm changes')];
+  const idle = await start('No active work');
+  const patch = (p: Plan, body: unknown) => api(t, 'PATCH', '/api/plans/' + p.id, body);
+  for (const plan of waits) {
+    const { status, body } = await patch(plan, { waiting: { on: 'owner', why: '待机主验收' } });
+    assert.equal(status, 200, JSON.stringify(body));
+  }
+  const list = () => api(t, 'GET', '/api/plans');
+  const cards = () => t.host.runtime.get('notices').list().filter((n) => n.key === 'plans.attention');
+  const nudges = () => t.messages.page(topic.id, { limit: 30 }).filter((m) => m.from.id === 'plans' && m.to.length);
+  mock.timers.tick(29 * 60_000);
+  await list();
+  assert.equal(cards().length, 0, 'the row names the owner at once; the inbox card waits for the threshold like any wait');
+  mock.timers.tick(60_000);
+  const { body } = await list();
+  assert.equal(cards().length, 1);
+  assert.match(cards()[0]!.text, /2 条规划.*待机主验收/s);
+  assert.equal(cards()[0]!.open, 'plans/attention');
+  assert.equal(nudges().length, 1);
+  assert.deepEqual(nudges()[0]!.to, [ann.id]);
+  assert.equal(nudges()[0]!.thread, idle.jump.url.split('/')[1]);
+  assert.match(nudges()[0]!.content, /无人推进/);
+  assert.equal(body.find((p: Plan) => p.id === idle.id).activity.kind, 'stalled');
+  mock.timers.tick(60_000);
+  await list();
+  assert.equal(nudges().length, 1);
+  await patch(waits[0], { state: 'done' });
+  assert.doesNotMatch(cards()[0]!.text, /Scan code/);
+  await patch(waits[1], { suspended: true });
+  assert.equal(cards().length, 0);
+});
+
+test('a failed or deleted idle reminder is attempted again only after new work stalls', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Delivery' });
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const { body: noted } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Recover a reminder', doc: summaryDoc(topic) });
+  const { body: started } = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
+  const root = started.jump.url.split('/')[1];
+  const send = t.a2a.send;
+  let attempts = 0;
+  ctx.mock.method(t.a2a, 'send', (input: Parameters<typeof send>[0]) => {
+    if (input.from.id === 'plans' && ++attempts === 1) throw new Error('temporary delivery failure');
+    return send(input);
+  });
+  const refresh = async () => {
+    ctx.mock.timers.setTime(Date.now() + 31 * 60_000);
+    t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'test' }, content: 'Channel refresh' });
+    return (await api(t, 'GET', '/api/plans')).body[0];
+  };
+  const work = async () => {
+    ctx.mock.timers.setTime(Date.now() + 1_000);
+    t.a2a.markRead(topic.id, ann.id);
+    t.a2a.hold(false);
+    const { message } = t.a2a.send({
+      topicId: topic.id, from: owner, targets: [ann.id], replyTo: root, content: 'Please continue\n!say Published a revision',
+    });
+    await until(() => {
+      const turn = t.a2a.turns(topic.id, 1)[0];
+      return !!turn?.replyId && turn.endedAt !== null && t.messages.get(turn.replyId)?.replyTo === message.id;
+    }, 'new related work to finish');
+    t.a2a.hold(true);
+  };
+
+  const failed = await refresh();
+  assert.equal(failed.reminder, null);
+  assert.match(failed.trail.at(-1).why, /temporary delivery failure/);
+  assert.equal(failed.trail.at(-1).at, Date.now());
+  assert.equal(t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention')?.text.includes(noted.id), true);
+  await refresh();
+  assert.equal(attempts, 1, 'the same stalled period does not retry a failed delivery');
+
+  await work();
+  const sent = await refresh();
+  assert.equal(attempts, 2);
+  assert.equal(sent.reminder, sent.trail.at(-1).where);
+  const id = sent.reminder.split('/')[1];
+  assert.equal((await api(t, 'DELETE', '/api/messages/' + id)).status, 200);
+  const forMember = t.messages.forMember;
+  ctx.mock.method(t.messages, 'forMember', (viewer: Parameters<typeof forMember>[0]): ReturnType<typeof forMember> => {
+    const history = forMember(viewer);
+    return {
+      ...history,
+      get(messageId, options) { return messageId === id ? undefined : history.get(messageId, options); },
+    };
+  });
+  await refresh();
+  assert.equal(attempts, 2, 'deleting the reminder does not reset the same stalled period');
+
+  await work();
+  const again = await refresh();
+  assert.equal(attempts, 3);
+  assert.ok(again.reminder && again.reminder !== sent.reminder);
+});
+
+test('replying to an idle reminder can hand the plan to another member', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Delivery' });
+  const { body: noted } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Needs a reviewer', doc: summaryDoc(topic) });
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
+  const read = async () => (await api(t, 'GET', '/api/plans')).body[0];
+  ctx.mock.timers.tick(31 * 60_000);
+  const stalled = await read();
+  const reminder = stalled.reminder.split('/')[1];
+  const reply = (content: string, targets: string[]) => t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, content, targets, replyTo: reminder,
+  }).message;
+  reply('收到', []);
+  assert.deepEqual((await read()).activity, stalled.activity);
+  assert.equal((await read()).lastWorkAt, stalled.lastWorkAt);
+
+  const handoff = reply('@pat 请复核修订', [pat.id]);
+  assert.deepEqual((await read()).activity, { kind: 'advancing', reason: 'unread' });
+  t.a2a.markRead(topic.id, pat.id, handoff.id);
+  const reviewing = await read();
+  assert.deepEqual(reviewing.activity, { kind: 'waiting', reason: 'reply' });
+  assert.equal(reviewing.waitingOn, pat.id);
+  assert.equal(reviewing.reminder, stalled.reminder);
+});
+
+test('a member working in the plan topic can say it waits for the owner; the row names who holds it and jumps where it was asked', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Request' }), work = t.topics.create({ title: 'Voice' }), elsewhere = t.topics.create({ title: 'Elsewhere' });
+  const { body: noted } = await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Voice plugin', doc: summaryDoc(home) });
+  const { body: started } = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  const root = started.jump.url.split('/')[1];
+  const get = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
+  assert.deepEqual([(await get()).responsible, (await get()).jump.kind], [ann.id, 'handoff']);
+
+  const progress = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '接口通了 #plans/' + noted.id, thread: root });
+  t.messages.publish({ topicId: elsewhere.id, from: { kind: 'member', id: ann.id }, content: '顺带提一句 #plans/' + noted.id });
+  assert.deepEqual((await get()).jump, { kind: 'current', url: address.message(work.id, progress.id) }, 'a word in another topic does not move the jump');
+
+  const question = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: pat.id }, content: '@me 用哪家 ASR？#plans/' + noted.id });
+  assert.match(await tool(t, work.id, pat.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@me', why: '等 lang 选 ASR 服务' }, where: question.id }), /选 ASR 服务/);
+  const plan = await get();
+  assert.deepEqual([plan.responsible, plan.waiting.on], ['owner', 'owner']);
+  assert.deepEqual(plan.jump, { kind: 'current', url: address.message(work.id, question.id) }, 'the jump goes where the wait was asked');
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '先做别的 #plans/' + noted.id, thread: root });
+  assert.equal((await get()).jump.url, address.message(work.id, question.id), 'a later word in passing does not move it');
+
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '用本地的', replyTo: question.id, thread: question.id });
+  for (let i = 0; i < 40 && (await get()).waiting; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal((await get()).waiting, undefined, 'answering where it was asked ends the wait, outside the handoff floor too');
+});
+
+test('a noted plan with an arrangement starts by itself when its prerequisites are done, queued per member', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
+  const note = async (title: string, body: Record<string, unknown> = {}) =>
+    (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home), ...body })).body.id as string;
+  const get = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const dispatch = { mode: 'existing', topic: work.id, member: ann.id };
+  const first = await note('Prerequisite');
+  const next = await note('Follows the prerequisite', { dependencies: '#plans/' + first, dispatch });
+  const later = await note('Follows, but not before its date', { dependencies: '#plans/' + first, dispatch, when: '2999-01-01T00:00' });
+  const queued = await note('Also follows', { dependencies: '#plans/' + first, dispatch });
+  const manual = await note('Follows, without an arrangement', { dependencies: '#plans/' + first });
+  writePluginSettings(t.home, 'plans', { autoStartPerMember: 1 });
+
+  await api(t, 'PATCH', '/api/plans/' + first, { state: 'done' });
+  await until(() => t.messages.page(work.id).some((m) => m.from.id === 'plans'), 'the automatic handoff');
+  const started = await get(next);
+  assert.equal(started.state, 'doing');
+  assert.deepEqual([started.trail.at(-1).what, started.trail.at(-1).by, started.trail.at(-1).why, started.trail.at(-1).assignee],
+    ['started', 'plans', '自动开工：前置规划都已完成', ann.id]);
+  assert.deepEqual(t.messages.page(work.id).find((m) => m.from.id === 'plans')!.to, [ann.id]);
+  assert.match(t.history(home.id).join('\n'), /自动开工：前置规划都已完成，规划.*交给主题/);
+  assert.equal((await get(later)).state, 'later', 'a date still ahead holds it');
+  assert.equal((await get(manual)).state, 'later', 'without an arrangement it waits for someone to start it');
+  assert.equal((await get(queued)).state, 'later', 'the member already has as many plans as allowed');
+
+  writePluginSettings(t.home, 'plans', { autoStart: false, autoStartPerMember: 3 });
+  await api(t, 'PATCH', '/api/plans/' + manual, { title: 'Follows, without an arrangement (renamed)' });
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal((await get(queued)).state, 'later', 'switched off');
+
+  writePluginSettings(t.home, 'plans', { autoStart: true });
+  await api(t, 'PATCH', '/api/plans/' + manual, { title: 'Follows, without an arrangement' });
+  for (let i = 0; i < 40 && (await get(queued)).state !== 'doing'; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal((await get(queued)).state, 'doing', 'it starts once the member has room');
+});
+
+test('an automatic start goes to the default member of the topic it goes to, and is judged again after the quota read', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Goals', defaultMember: ann.id });
+  const work = t.topics.create({ title: 'Delivery', defaultMember: ann.id });
+  const note = async (title: string, body: Record<string, unknown> = {}) =>
+    (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home), ...body })).body.id as string;
+  const get = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const sent = (topicId: string) => t.messages.page(topicId).filter((m) => m.from.id === 'plans' && m.to.length);
+
+  // No member in the arrangement: the default member of the existing topic, or of the parent of a new one.
+  const existing = await note('Into the existing topic', { when: '2020-01-01T00:00', dispatch: { mode: 'existing', topic: work.id } });
+  const fresh = await note('Into a new topic', { when: '2020-01-01T00:00', dispatch: { mode: 'new' } });
+  await until(() => sent(work.id).length === 1, 'the existing topic handoff');
+  assert.deepEqual(sent(work.id)[0]!.to, [ann.id]);
+  assert.equal((await get(existing)).assignee, ann.id);
+  await until(() => !!t.topics.list().find((topic) => topic.title === 'Into a new topic'), 'the new topic');
+  const child = t.topics.list().find((topic) => topic.title === 'Into a new topic')!;
+  await until(() => sent(child.id).length === 1, 'the new topic handoff');
+  assert.deepEqual([sent(child.id)[0]!.to, (await get(fresh)).assignee], [[ann.id], ann.id]);
+  await api(t, 'PATCH', '/api/plans/' + existing, { state: 'done' });
+  await api(t, 'PATCH', '/api/plans/' + fresh, { state: 'done' });
+
+  // The quota read is held. Meanwhile the first plan's date moves ahead and a second plan comes due.
+  const entry = t.host.runtime.get('entry');
+  const invoke = entry.invoke.bind(entry);
+  let release: (value: unknown) => void = () => {};
+  let reads = 0;
+  ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
+    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    reads++;
+    return reads === 1 ? new Promise((resolve) => { release = resolve; }) : Promise.resolve([{ label: '5h', usedPercent: 10 }]);
+  });
+  const moved = await note('Due, then moved ahead', { when: '2020-01-01T00:00', dispatch: { mode: 'existing', topic: work.id } });
+  await until(() => reads === 1, 'the first quota read');
+  await api(t, 'PATCH', '/api/plans/' + moved, { when: '2999-01-01T00:00' });
+  const arrived = await note('Comes due during the read', { when: '2020-01-01T00:00', dispatch: { mode: 'existing', topic: work.id } });
+  release([{ label: '5h', usedPercent: 10 }]);
+  for (let i = 0; i < 40 && (await get(arrived)).state !== 'doing'; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal((await get(moved)).state, 'later', 'the date moved during the read is honoured');
+  assert.equal((await get(arrived)).state, 'doing', 'a plan that came due during the read starts in the next pass');
+});
+
+test('a plan carries acceptance items: who checks each, where it was checked, and done waits for all of them', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
+  const host = t.host.runtime.get('entry').url;
+  const acceptance = [
+    { entry: 'npm test', action: 'run the full suite', result: 'all pass', by: 'self' },
+    { entry: 'plans page', action: 'edit and start the plan', result: 'one handoff in the floor', by: 'member', target: { host } },
+    { entry: '4170 plans page', action: 'open the overview', result: 'the section lists it', by: 'owner', target: { host } },
+  ];
+  assert.equal((await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Elsewhere', doc: summaryDoc(home),
+    acceptance: [{ ...acceptance[2], target: { host: 'http://127.0.0.1:4366' } }] })).status, 400, 'a target is this host for now');
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Accepted work', doc: summaryDoc(home), acceptance })).body;
+  assert.deepEqual(noted.acceptance.map((item: { by: string; state: string }) => [item.by, item.state]), [['self', 'pending'], ['member', 'pending'], ['owner', 'pending']]);
+  const [self, member, owner] = noted.acceptance.map((item: { id: string }) => item.id);
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  const handoff = t.messages.page(work.id).find((m) => m.content.startsWith('开始做一条规划'))!;
+  assert.match(handoff.content, /验收项.*\n.*\[自验·待验\] npm test → run the full suite → all pass/);
+  const turn = (await t.host.runtime.serial('turn.init', { topicId: work.id, member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  assert.match(turn, /「Accepted work」.*还有验收项没通过[\s\S]*\[机主验·待验\] 4170 plans page/);
+  const get = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan & { acceptance: { id: string; state: string; checked?: { by: string; host: string } }[] }) => p.id === noted.id);
+  const check = (memberId: string, body: Record<string, unknown>) => tool(t, work.id, memberId, 'plans', 'plan_set', { id: noted.id, ...body });
+
+  assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { statement: 'not a resource' })).status, 400);
+  const statement = 'res:topic/' + work.id + '/tmp/验收声明-accepted.md';
+  const withStatement = await api(t, 'PATCH', '/api/plans/' + noted.id, { statement });
+  assert.equal(withStatement.body.statement, 'res:topic/' + work.id + '/tmp/' + encodeURIComponent('验收声明-accepted.md'), 'kept in its canonical form');
+  assert.match(withStatement.body.statementSource.label, /验收声明-accepted\.md/);
+  assert.match(t.messages.page(work.id).at(-1)?.content ?? '', /./);
+  assert.match(await check(ann.id, { check: { id: owner, state: 'passed' } }), /只有机主/);
+  assert.match(await check(ann.id, { check: { id: member, state: 'passed' } }), /跟进成员以外/);
+  await check(ann.id, { check: { id: self, state: 'passed', evidence: ['chat-' + work.id + '/msg_x'], note: '863/863' } });
+  await check(pat.id, { check: { id: member, state: 'passed' } });
+  const checked = (await get()).acceptance.find((item: { id: string }) => item.id === self)!;
+  assert.deepEqual([checked.state, checked.checked!.by, typeof checked.checked!.host], ['passed', ann.id, 'string']);
+  assert.match(await check(ann.id, { state: 'done' }), /没在目标当前运行的版本上通过.*机主验/s);
+  assert.match(await check(ann.id, { acceptance: acceptance.slice(0, 2).map((item, i) => ({ ...item, id: [self, member][i] })) }), /机主验的项只有机主能删除或修改/);
+  // The owner changes a criterion: it goes back to pending, and the trail says so.
+  const changed = await api(t, 'PATCH', '/api/plans/' + noted.id, { acceptance: acceptance.map((item, i) => ({ ...item, id: [self, member, owner][i], ...(i === 0 ? { result: 'all pass, 0 skipped' } : {}) })) });
+  assert.equal(changed.body.acceptance[0].state, 'pending');
+  assert.match(changed.body.trail.at(-1).why, /改了标准，退回待验.*0 skipped/);
+  await check(ann.id, { check: { id: self, state: 'passed' } });
+  // A pass recorded on another host does not count here and still blocks a member from closing.
+  await check(pat.id, { check: { id: member, state: 'passed', on: { host: 'http://127.0.0.1:4366', commit: 'other' } } });
+  const elsewhere = await check(ann.id, { state: 'done' });
+  assert.match(elsewhere, /成员验.*plans page.*在 http/);
+  const judged = (await get()).acceptance.find((item: { id: string }) => item.id === member) as { state: string; effective: string };
+  assert.deepEqual([judged.state, judged.effective], ['passed', 'pending'], 'a pass elsewhere is recorded, and pending where it counts');
+  const turnNow = (await t.host.runtime.serial('turn.init', { topicId: work.id, member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  assert.match(turnNow, /\[成员验·待验\] plans page/, 'the turn lists it as not passed');
+  await check(pat.id, { check: { id: member, state: 'passed' } });
+  const done = await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: owner, state: 'passed' }, state: 'done' });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.deepEqual((await get()).trail.filter((step: { what: string }) => step.what === 'checked').length, 7);
+  assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: owner, state: 'failed' } })).status, 409, 'a closed plan is reopened before it is checked again');
+  assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { acceptance: [...acceptance.map((item, i) => ({ ...item, id: [self, member, owner][i], ...(i === 0 ? { result: 'all pass, 0 skipped' } : {}) })), { entry: 'x', action: 'y', result: 'z', by: 'self' }] })).status, 409, 'nor its list edited');
+});
+
+test('the closeout card carries the statement, returns work to the assignee and closes the same plan after acceptance', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Requirements' }), work = t.topics.create({ title: 'Delivery' });
+  const statement = topicPathResource(work.id, 'tmp/验收声明 规划.md');
+  mkdirSync(join(work.dir, 'tmp'), { recursive: true });
+  writeFileSync(join(work.dir, 'tmp', '验收声明 规划.md'), '# 主流程');
+  const acceptance = [
+    { entry: 'tests', action: 'run the suite', result: 'green', by: 'self' },
+    { entry: 'workbench', action: 'open this plan', result: 'shows the assignee', by: 'owner',
+      target: { host: t.host.runtime.get('entry').url } },
+  ];
+  const noted = await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Tracked work', doc: summaryDoc(home), acceptance, statement });
+  assert.equal(noted.status, 200, JSON.stringify(noted.body));
+  const { id } = noted.body, path = '/api/plans/' + id;
+  const [self, owner] = noted.body.acceptance.map((item: { id: string }) => item.id);
+  const set = (details: Record<string, unknown>) => api(t, 'PATCH', path, details);
+  const saved = () => kept(t, home.id).find((plan) => plan.id === id)!;
+  const cards = t.host.runtime.get('cards');
+  const pending = () => cards.pending({ topicId: work.id }).filter((message) => message.parts[0]?.type === 'card' && message.parts[0].kind === 'approval.plan-acceptance');
+  const currentCard = () => {
+    const message = pending()[0]!;
+    const part = message.parts[0];
+    assert.ok(part?.type === 'card');
+    return { message, part };
+  };
+  const handoff = await api(t, 'POST', path + '/start', { topic: work.id, member: ann.id });
+  const transferred = await set({ member: pat.id });
+  assert.equal(transferred.body.assignee, pat.id);
+  assert.equal(transferred.body.id, id);
+  assert.deepEqual(t.messages.get(transferred.body.jump.url.split('/')[1])?.to, [pat.id]);
+  const notices = () => t.messages.page(work.id).filter((message) => message.content.includes('已转派'));
+  assert.equal(notices().length, 1);
+  assert.deepEqual(notices()[0]?.to, [ann.id]);
+  await set({ member: pat.id });
+  assert.equal(notices().length, 1, 'repeating a transfer does not notify the previous assignee');
+
+  await set({ waiting: { on: 'owner', why: '请验工作台' }, where: handoff.body.jump.url.split('/')[1] });
+  assert.equal(pending().length, 0, 'the owner is asked after the other checks pass');
+  await set({ check: { id: self, state: 'passed' } });
+  await until(() => pending().length === 1, 'the closeout card');
+  const first = currentCard();
+  assert.deepEqual(first.message.to, ['owner']);
+  assert.equal(first.message.thread, handoff.body.jump.url.split('/')[1]);
+  assert.match(first.part.body!, /打开验收声明/);
+  assert.ok(decodeURIComponent(first.part.body!).includes(statement));
+  assert.equal(first.part.items?.[0]?.title, 'shows the assignee');
+  const list = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((plan: Plan) => plan.id === id);
+  assert.deepEqual((await list()).jump, { kind: 'acceptance', url: address.message(work.id, first.message.id) });
+
+  await set({ acceptance: [{ ...acceptance[0], id: self }, { ...acceptance[1], id: owner, result: 'shows the new assignee' }] });
+  await until(() => currentCard().part.rev > first.part.rev, 'updated acceptance criterion');
+  assert.equal(currentCard().message.id, first.message.id, 'editing the criteria refreshes the same card');
+  const answer = (messageId: string, rev: number, approved: boolean) =>
+    api(t, 'POST', '/api/cards/' + messageId + '/answer', { rev, approved, ...(!approved ? { text: '补一条操作步骤' } : {}) });
+  assert.equal((await answer(first.message.id, first.part.rev, true)).status, 409, 'the previous revision cannot close the plan');
+  const revised = currentCard();
+  assert.equal(revised.part.items?.[0]?.title, 'shows the new assignee');
+  assert.equal((await answer(revised.message.id, revised.part.rev, false)).status, 200);
+  await until(() => saved().acceptance?.[1]?.state === 'failed', 'rejection written to the same plan');
+  assert.equal(saved().state, 'doing');
+  assert.equal(saved().waiting, undefined);
+  assert.equal(saved().acceptance?.[1]?.checked?.note, '补一条操作步骤');
+  assert.ok(cards.get(revised.message.id)?.to.includes(pat.id), 'the assignee receives the answered card');
+  assert.equal((await list()).jump.url, address.message(work.id, revised.message.id));
+
+  await set({ waiting: { on: 'owner', why: '请重验工作台' } });
+  await until(() => pending().length === 1, 'the next acceptance card');
+  const followUp = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'After approval', doc: summaryDoc(home),
+    prerequisites: [id], dispatch: { mode: 'existing', topic: work.id, member: ann.id } })).body.id;
+  const dependent = () => kept(t, home.id).find((plan) => plan.id === followUp);
+  assert.equal(dependent()?.state, 'later');
+  const final = currentCard();
+  assert.notEqual(final.message.id, revised.message.id);
+  assert.equal((await answer(final.message.id, final.part.rev, true)).status, 200);
+  await until(() => saved().state === 'done', 'acceptance closes the plan');
+  assert.equal(saved().acceptance?.[1]?.checked?.by, 'owner');
+  assert.equal(saved().trail.at(-1)?.where, address.message(work.id, final.message.id));
+  assert.deepEqual((await list()).jump, { kind: 'acceptance', url: address.message(work.id, final.message.id) });
+  assert.equal(pending().length, 0);
+  await until(() => dependent()?.state === 'doing', 'the dependent plan is handed off after approval');
+});
+
+test('acceptance items keep their result while unchanged, and a pass on another version than the target runs goes back to pending', async () => {
+  const { withAcceptance, staleChecks, checkAcceptance, unmet } = await import('../src/plugins/plans/acceptance.ts');
+  const at = (commit: string, plugins: Record<string, string> = {}) => ({ host: 'h', commit, plugins });
+  let n = 0;
+  const first = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'self', target: { host: 'h' } }], () => 'acc_' + ++n, at('aaa')).items;
+  const { items } = checkAcceptance(first, { id: 'acc_1', state: 'passed' }, { id: 'mem', owner: false }, at('aaa'));
+  assert.equal(withAcceptance(items, [{ id: 'acc_1', entry: 'a', action: 'b', result: 'c', by: 'self', target: { host: 'h' } }], () => 'x').items[0]!.state, 'passed');
+  assert.equal(withAcceptance(items, [{ id: 'acc_1', entry: 'a', action: 'b', result: 'changed', by: 'self', target: { host: 'h' } }], () => 'x').items[0]!.state, 'pending');
+  assert.throws(() => withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'owner', target: { host: 'other' } }], () => 'x', at('aaa')), /只支持本宿主/);
+  assert.throws(() => withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'owner', target: { host: 'h', plugin: 'missing' } }], () => 'x', at('aaa')), /没有在运行的插件/);
+  assert.deepEqual(staleChecks(items, at('aaa')), []);
+  assert.deepEqual(staleChecks(items, at('bbb')).map((item) => item.id), ['acc_1'], 'a deployment item on this host goes back when the host runs other code');
+  assert.deepEqual(staleChecks(items, { host: 'other', commit: 'bbb', plugins: {} }), [], 'another host changing says nothing about this target');
+
+  // A plugin target: the plugin's running version counts, not the host's commit.
+  const plugin = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'owner', target: { host: 'h', plugin: 'sample' } }], () => 'acc_p', at('aaa', { sample: '1.0.0' })).items;
+  const passed = checkAcceptance(plugin, { id: 'acc_p', state: 'passed' }, { id: 'owner', owner: true }, at('aaa', { sample: '1.0.0' })).items;
+  assert.deepEqual([passed[0]!.checked!.component, passed[0]!.checked!.plugin], ['sample', '1.0.0']);
+  assert.equal(unmet(passed, at('zzz', { sample: '1.0.0' })).length, 0, 'the host moving on does not touch a plugin target');
+  assert.deepEqual([unmet(passed, at('aaa', { sample: '2.0.0' })).length, staleChecks(passed, at('aaa', { sample: '2.0.0' })).length], [1, 1], 'an updated plugin makes its pass stale');
+
+  const build = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'self' }], () => 'acc_b').items;
+  const built = checkAcceptance(build, { id: 'acc_b', state: 'passed', on: { host: 'worktree', commit: 'aaa' } }, { id: 'mem', owner: false }, at('bbb')).items;
+  assert.deepEqual([staleChecks(built, at('ccc')).length, unmet(built, at('ccc')).length], [0, 0], 'a build item stands by the commit it was checked at');
+});
+
+test('a failed reply to an idle reminder marks the plan blocked and never infers waiting on the caller', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  let failNext = false;
+  t.instances.registerAdapter('flaky-nudge', {
+    title: 'Flaky Nudge',
+    applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
+    detect: async () => ({ installed: true }),
+    open: (adapterCtx) => ({
+      start: async () => 'sess_flaky',
+      send(input) {
+        if (failNext) {
+          adapterCtx.emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: 'model rate limit' });
+          return;
+        }
+        adapterCtx.emit({ type: 'text', turn: input.turnId, delta: '收到' });
+        adapterCtx.emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
+      },
+      answer() {},
+      interrupt: async () => {},
+      stop: async () => {},
+    }),
+  });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'flaky-nudge' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Failed reminder' });
+  const { body: noted } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Fails on nudge', doc: summaryDoc(topic) });
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'completed', 'initial turn');
+  const read = async () => (await api(t, 'GET', '/api/plans')).body[0];
+
+  // Next wake-up (from the stall reminder itself) fails with no text.
+  failNext = true;
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  ctx.mock.timers.tick(31 * 60_000);
+  await api(t, 'POST', '/api/plugins/plans/reload', {});
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id })[0]?.status === 'failed', 'reminder turn to fail');
+  const afterReminderFail = await read();
+  const reminderId = afterReminderFail.reminder.split('/')[1];
+  const failedTurn = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
+  const failedReply = t.messages.get(failedTurn.replyId)!;
+  assert.equal(failedReply.replyTo, reminderId, 'failed turn directly answered the reminder');
+  assert.equal(afterReminderFail.activity.kind, 'blocked', 'failed reminder turn must not be skipped');
+  assert.equal(afterReminderFail.activity.reason, 'failure');
+  assert.equal(afterReminderFail.activity.detail, 'model rate limit');
+
+  // Even when a failed reply notifies another agent in `to`, awaited() must not infer waiting on that agent.
+  const floor = t.messages.get(reminderId)!.thread ?? reminderId;
+  const patAsk = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: pat.id }, content: '@ann 再看看', replyTo: floor, targets: [ann.id] }).message;
+  await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((turn) => turn.status === 'failed').length === 2, 'second failure');
+  const secondFailed = t.messages.get(t.a2a.turns(topic.id, { memberId: ann.id })[0]!.replyId)!;
+  assert.equal(secondFailed.replyTo, patAsk.id);
+  assert.deepEqual(secondFailed.to, [pat.id]);
+  const afterCallerFail = await read();
+  assert.equal(afterCallerFail.activity.kind, 'blocked');
+  assert.equal(afterCallerFail.waitingOn, undefined, 'failed reply to pat must not be inferred as waiting on pat');
+
+  // A failed reply from a declared waiter must not clear plan.waiting either.
+  await api(t, 'PATCH', '/api/plans/' + noted.id, { waiting: { on: pat.id, why: '待复核' } });
+  const failedWait = t.messages.openReply({ topicId: topic.id, memberId: pat.id, replyTo: reminderId, thread: floor, turnId: 'turn_pat_fail' });
+  t.messages.closeReply(failedWait.id, { content: '部分输出', parts: [], status: 'failed', reason: 'rate limit' });
+  const stillWaiting = await read();
+  assert.equal(stillWaiting.waiting?.on, pat.id, 'a failed reply must not resolve a declared wait');
+});
+
+test('a plugin target counts by the version the plugin runs: an update on the host makes an earlier pass pending', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const { runtime } = t.host;
+  const entry = runtime.get('entry');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Deploy' });
+  const probe = 'acceptance-deploy-fixture', source = join(t.home, 'deploy-fixture-source');
+  mkdirSync(source);
+  const writePlugin = (version: string) => {
+    writeFileSync(join(source, 'plugin.yaml'), `pluginId: ${probe}\nversion: ${version}\nruntime: { entrypoint: index.mjs }\n`);
+    writeFileSync(join(source, 'index.mjs'), `export default { name: '${probe}', start() {} };\n`);
+  };
+  writePlugin('1.0.0');
+  await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: source } });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const noted = (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Deployed sample', doc: summaryDoc(topic),
+    acceptance: [{ entry: 'sample', action: 'run it', result: 'works', by: 'owner', target: { host: entry.url, plugin: probe } }] })).body;
+  assert.equal(noted.acceptance?.length, 1, JSON.stringify(noted));
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
+  const id = noted.acceptance[0].id;
+  await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id, state: 'passed' } });
+  const checked = (await read(noted.id)).acceptance[0];
+  assert.deepEqual([checked.checked.component, checked.checked.plugin, checked.effective], [probe, '1.0.0', 'passed']);
+
+  writePlugin('2.0.0');
+  await entry.invoke('host.plugin_update', { name: probe });
+  let after;
+  for (let i = 0; i < 40; i++) {
+    after = (await read(noted.id)).acceptance[0];
+    if (after.state === 'pending') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.deepEqual([after.state, after.effective], ['pending', 'pending'], 'the update makes the 1.0.0 pass stale');
+  assert.match((await read(noted.id)).trail.at(-1).why, /acceptance-deploy-fixture 现在运行的版本是 2\.0\.0.*1\.0\.0/);
+  assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: noted.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+});
+
+test('a built-in plugin target counts by the code the host process started from, and a stopped plugin cannot be verified', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const entry = t.host.runtime.get('entry');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Schedule' });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const noted = (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Scheduled work', doc: summaryDoc(topic),
+    acceptance: [{ entry: 'schedule page', action: 'add a task', result: 'it runs', by: 'owner', target: { host: entry.url, plugin: 'schedule' } }] })).body;
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
+  await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: noted.acceptance[0].id, state: 'passed' } });
+  const checked = (await read(noted.id)).acceptance[0];
+  const boot = (() => { try { return execFileSync('git', ['rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).trim(); } catch { return undefined; } })();
+  if (boot) assert.equal(checked.checked.plugin, 'host@' + boot, 'a built-in plugin is the code the process started from');
+  assert.equal(checked.effective, boot ? 'passed' : 'pending', 'without a known code version it cannot be verified');
+
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
+  let after;
+  for (let i = 0; i < 40; i++) {
+    after = (await read(noted.id)).acceptance[0];
+    if (after.effective === 'pending') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(after.effective, 'pending', 'a stopped plugin cannot be verified');
+  assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: noted.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+});
+
+test('a built-in plugin read again in the same process counts by the code it was read from', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const entry = t.host.runtime.get('entry');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Tools' });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const noted = (await api(t, 'POST', '/api/topics/' + topic.id + '/plans', { title: 'Topic tools', doc: summaryDoc(topic),
+    acceptance: [{ entry: 'topic tools', action: 'use them', result: 'they work', by: 'owner', target: { host: entry.url, plugin: 'schedule' } }] })).body;
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: topic.id, member: ann.id });
+  await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: noted.acceptance[0].id, state: 'passed' } });
+  const before = (await read(noted.id)).acceptance[0];
+  // Other code on disk (here: an uncommitted change) and the plugin read again in this process: the old pass no longer holds.
+  const marker = new URL('../plans-acceptance-reload-marker.tmp', import.meta.url);
+  writeFileSync(marker, 'changed');
+  ctx.after(() => rmSync(marker, { force: true }));
+  await entry.invoke('host.plugin_reload', { name: 'schedule' });
+  let after;
+  for (let i = 0; i < 40; i++) {
+    after = (await read(noted.id)).acceptance[0];
+    if (after.effective === 'pending') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  if (before.effective === 'passed') {
+    assert.equal(after.effective, 'pending', 'the reloaded plugin is other code than what was checked');
+    assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: noted.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+  }
+});
+
+test('enabling a plugin that already runs reads nothing, and its earlier pass still holds', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const code = async () => ((await entry.invoke('host.plugins', {})) as { name: string; code?: string }[]).find((one) => one.name === 'schedule')?.code;
+  const before = await code();
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'enable' });
+  assert.equal(await code(), before, 'the running instance keeps the code it was read from');
+});
+
+test('a declared wait accepts a disabled or quota-limited member, wakes on re-enable or reset, and returns to the assignee if still unavailable', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo', enabled: false });
+  const excluded = t.members.save({ name: 'Out', handle: 'out', adapter: 'echo', enabled: false });
+  const home = t.topics.create({ title: 'Goals' });
+  const work = t.topics.create({ title: 'Review' });
+  t.topics.update(work.id, { members: [ann.id, pat.id] });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
+  const nudges = () => t.messages.page(work.id).filter((m) => m.from.id === 'plans' && !m.content.startsWith('开始做一条规划'));
+
+  // 1. Declaring a wait on a disabled member succeeds; an excluded member is still rejected.
+  const noted = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Wait disabled', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${noted.id}/start`, { topic: work.id, member: ann.id });
+  const rejected = await api(t, 'PATCH', `/api/plans/${noted.id}`, { waiting: { on: excluded.id, why: '不在主题白名单里' } });
+  assert.equal(rejected.status, 400);
+  assert.match(rejected.body.error, /不在这个主题的成员里/);
+  const declaredText = await tool(t, work.id, ann.id, 'plans', 'plan_set', {
+    id: noted.id, waiting: { on: '@pat', why: '等 Pat 重新启用后复核' },
+  });
+  assert.match(declaredText, /等 Pat：等 Pat 重新启用后复核/);
+  assert.equal((await read(noted.id)).waiting?.on, pat.id);
+
+  // Re-enabling Pat wakes them in the working floor immediately, without needing stallMinutes.
+  t.members.save({ ...pat, enabled: true });
+  await until(() => nudges().some((m) => m.to.includes(pat.id) && m.content.includes(`#plans/${noted.id}`)), 're-enable wake message');
+  const afterWake = await read(noted.id);
+  assert.ok(afterWake.reminder, 'reminder receipt recorded once Pat is woken');
+
+  // 2. Waiting on a quota-limited member reads members.adapter_quota resetsAt automatically,
+  // defers quietly before reset, extends if still limited at reset, and wakes once quota clears.
+  const entry = t.host.runtime.get('entry');
+  const invoke = entry.invoke.bind(entry);
+  ctx.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const resetAt = Date.now() + 60_000;
+  let quotaState: () => { usedPercent: number; resetsAt?: number }[] = () => [{ usedPercent: 100, resetsAt: resetAt }];
+  ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
+    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    return Promise.resolve(quotaState());
+  });
+  const limited = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Wait quota', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${limited.id}/start`, { topic: work.id, member: ann.id });
+  const setLimited = await api(t, 'PATCH', `/api/plans/${limited.id}`, { waiting: { on: pat.id, why: '等 5h 额度重置后复核' } });
+  assert.equal(setLimited.status, 200);
+  const beforeReset = await read(limited.id);
+  assert.equal(stored(limited.id)?.waiting?.until, resetAt, 'quota reset time filled into waiting.until');
+  assert.equal(beforeReset.activity?.kind, 'waiting', 'quietly waiting until reset');
+  assert.equal(nudges().some((m) => m.content.includes(`#plans/${limited.id}`)), false, 'no early nudge before reset');
+
+  // Switch quota to healthy before the reset fires so the reset wake delivers to Pat.
+  quotaState = () => [{ usedPercent: 12 }];
+  ctx.mock.timers.tick(60_000);
+  await read(limited.id);
+  assert.ok(nudges().some((m) => m.to.includes(pat.id) && m.content.includes(`#plans/${limited.id}`)), 'quota reset wake to Pat');
+  ctx.mock.timers.reset();
+
+  // 3. Explicit waiting.until on a still-disabled member returns the plan to the original assignee when due.
+  t.members.save({ ...pat, enabled: false });
+  const returning = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Return to assignee', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${returning.id}/start`, { topic: work.id, member: ann.id });
+  const badUntil = await api(t, 'PATCH', `/api/plans/${returning.id}`, { waiting: { on: pat.id, why: '坏时间', until: 'soon' } });
+  assert.equal(badUntil.status, 400);
+  const dueSoon = new Date(Date.now() + 180).toISOString();
+  const withUntil = await api(t, 'PATCH', `/api/plans/${returning.id}`, { waiting: { on: pat.id, why: '等 08:20 恢复', until: dueSoon } });
+  assert.equal(withUntil.status, 200);
+  await until(() => nudges().some((m) => m.to.includes(ann.id) && m.content.includes(`#plans/${returning.id}`)), 'wait due returned to assignee');
+  const returned = await read(returning.id);
+  assert.equal(returned.waiting, undefined, 'waiting cleared after handback to assignee');
+  assert.equal(returned.trail.at(-1).what, 'continued');
+  assert.match(returned.trail.at(-1).why, /交还 Ann 接续/);
+
+  // 4. If both the awaited member and the assignee are disabled when due, the inbox surfaces it.
+  const stuck = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Both unavailable', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${stuck.id}/start`, { topic: work.id, member: ann.id });
+  t.members.save({ ...ann, enabled: false });
+  await api(t, 'PATCH', `/api/plans/${stuck.id}`, { waiting: { on: pat.id, why: '双方都停用', until: new Date(Date.now() + 150).toISOString() } });
+  await until(() => {
+    const card = t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention');
+    return !!card?.text.includes('Both unavailable');
+  }, 'inbox alert when neither target nor assignee is deliverable');
+});
+
+test('a suspended plan with resumeAt lifts automatically and continues via auto-start or working floor nudge', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
+
+  // Validation: resumeAt requires suspended=true and a valid ISO date-time.
+  const badNote = await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Not held', doc: summaryDoc(home), resumeAt: '2099-01-01T00:00:00Z' });
+  assert.equal(badNote.status, 400);
+  const badFmt = await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Bad date', doc: summaryDoc(home), suspended: true, resumeAt: 'tomorrow' });
+  assert.equal(badFmt.status, 400);
+
+  // 1. A suspended later plan with dispatch and no separate `when` auto-resumes and auto-starts when resumeAt arrives.
+  const laterResume = new Date(Date.now() + 200).toISOString();
+  const heldLater = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Auto resume later', doc: summaryDoc(home),
+    dispatch: { mode: 'existing', topic: work.id, member: ann.id },
+    suspended: true, resumeAt: laterResume,
+  })).body;
+  assert.equal(heldLater.suspended, true);
+  assert.equal(heldLater.resumeAt, laterResume);
+  await until(() => stored(heldLater.id)?.state === 'doing', 'suspended later plan auto-resumes and auto-starts');
+  const started = await read(heldLater.id);
+  assert.equal(started.suspended, undefined);
+  assert.equal(started.resumeAt, undefined);
+  assert.ok(started.trail.some((s: Plan['trail'][number]) => s.what === 'resumed' && s.by === 'plans'));
+  assert.equal(started.trail.at(-1).what, 'started');
+  assert.equal(started.trail.at(-1).by, 'plans');
+
+  // 2. A suspended doing plan with resumeAt auto-resumes and nudges its assignee in the working floor.
+  const doingPlan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Auto resume doing', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${doingPlan.id}/start`, { topic: work.id, member: ann.id });
+  const doingResume = new Date(Date.now() + 200).toISOString();
+  const held = await api(t, 'PATCH', `/api/plans/${doingPlan.id}`, { suspended: true, why: '暂缓至额度恢复', resumeAt: doingResume });
+  assert.equal(held.status, 200);
+  assert.equal(held.body.resumeAt, doingResume);
+  await until(() => !stored(doingPlan.id)?.suspended, 'suspended doing plan auto-resumes');
+  const resumed = await read(doingPlan.id);
+  assert.equal(resumed.resumeAt, undefined);
+  const resumeStep = resumed.trail.findLast((s: Plan['trail'][number]) => s.what === 'resumed');
+  assert.equal(resumeStep?.by, 'plans');
+  assert.ok(resumeStep?.where, 'resumed step links to the wake message in the working floor');
+  assert.ok(t.messages.page(work.id).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(`#plans/${doingPlan.id}`)));
+
+  // 3. Clearing suspended manually also clears resumeAt.
+  const manual = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Manual clear', doc: summaryDoc(home), suspended: true, resumeAt: '2999-01-01T00:00:00Z',
+  })).body;
+  const cleared = await api(t, 'PATCH', `/api/plans/${manual.id}`, { suspended: false });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.body.resumeAt, undefined);
+});
+
+test('auto-start schedules a wake at the adapter quota reset time and retries once quota resets', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+  const stored = (id: string) => kept(t, home.id).find((p) => p.id === id);
+
+  const entry = t.host.runtime.get('entry');
+  const invoke = entry.invoke.bind(entry);
+  let calls = 0;
+  ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
+    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    calls++;
+    return Promise.resolve(calls === 1 ? [{ usedPercent: 100, resetsAt: Date.now() + 350 }] : [{ usedPercent: 5 }]);
+  });
+
+  const plan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Deferred by quota reset', doc: summaryDoc(home),
+    when: '2020-01-01T00:00',
+    dispatch: { mode: 'existing', topic: work.id, member: ann.id },
+  })).body;
+  await until(() => calls >= 1, 'initial quota check');
+  assert.equal((await read(plan.id)).state, 'later', 'held back while quota is at 100%');
+  await until(() => stored(plan.id)?.state === 'doing', 'auto-starts automatically after quota reset time');
+  assert.ok(calls >= 2, 'quota was rechecked after resetAt');
+});
+
+test('auto-start uses the account’s measured quota pace with its live balance and reset time', async (ctx) => {
+  const now = Date.now();
+  const hour = 3_600_000;
+  const accounts = {
+    'pace fast': { usedPercent: 65, resetsAt: now + 2 * hour, prior: 40 },
+    'pace slow': { usedPercent: 94, resetsAt: now + hour / 2, prior: 93 },
+    'pace new window': { usedPercent: 65, resetsAt: now + 2 * hour, prior: 40 },
+    'pace without samples': { usedPercent: 94, resetsAt: now + hour, prior: undefined },
+    'pace reset only': { usedPercent: undefined, resetsAt: now + 3 * hour, prior: undefined },
+  };
+  const t = await testHost(undefined, [{
+    name: 'adapter-pace-fixture', needs: ['instances'],
+    start(plugin) {
+      plugin.effect(plugin.get('instances').registerAdapter('pace', {
+        ...echoAdapter, command: 'pace',
+        async quota(context) {
+          const command = context?.options?.command as keyof typeof accounts;
+          const account = accounts[command];
+          if (command === 'pace reset only') return [
+            { label: '5h', resetsAt: account.resetsAt },
+            { label: '7d', usedPercent: 2, resetsAt: now + 24 * hour },
+          ];
+          return [{ label: '5h', usedPercent: account.usedPercent, resetsAt: account.resetsAt }];
+        },
+      }));
+    },
+  }]);
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
+  const samples = Object.entries(accounts).flatMap(([command, account]) => {
+    if (account.prior === undefined) return [];
+    const resetsAt = command === 'pace new window' ? account.resetsAt - hour : account.resetsAt;
+    const window = { account: 'pace:' + command, window: '5h', resetsAt };
+    return [
+      { ...window, at: now - hour * 0.8, usedPercent: account.prior },
+      { ...window, at: now - hour * 0.1, usedPercent: account.usedPercent },
+    ];
+  });
+  const resetOnly = { account: 'pace:pace reset only', window: '5h' };
+  samples.push(
+    { ...resetOnly, at: now - 4 * hour, usedPercent: 20, resetsAt: now - 2 * hour },
+    { ...resetOnly, at: now - 2.5 * hour, usedPercent: 90, resetsAt: now - 2 * hour },
+    { ...resetOnly, at: now - 0.1 * hour, usedPercent: 0, resetsAt: accounts['pace reset only'].resetsAt },
+  );
+  const sampleDir = join(t.home, 'plugins', 'keys');
+  mkdirSync(sampleDir, { recursive: true });
+  writeFileSync(join(sampleDir, 'quota-samples.jsonl'), samples.map((s) => JSON.stringify(s)).join('\n') + '\n');
+  const ids: Record<string, string> = {};
+  for (const command of Object.keys(accounts)) {
+    const member = t.members.save({ name: command, adapter: 'pace', options: { command } });
+    const note = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+      title: command, doc: summaryDoc(home), when: '2020-01-01T00:00',
+      dispatch: { mode: 'existing', topic: work.id, member: member.id },
+    });
+    assert.equal(note.status, 200);
+    ids[command] = note.body.id;
+  }
+  const state = (command: string) => kept(t, home.id).find((p) => p.id === ids[command])?.state;
+  const starts = ['pace slow', 'pace new window', 'pace reset only'];
+  await until(() => starts.every((command) => state(command) === 'doing'), 'safe plans dispatched');
+  assert.equal(state('pace fast'), 'later', '65% can still run out before a distant reset');
+  assert.equal(state('pace without samples'), 'later', 'the configured threshold covers missing samples');
+  assert.deepEqual(t.messages.page(work.id).filter((m) => m.from.id === 'plans' && m.to.length)
+    .map((m) => m.content.match(/（(plan_[a-z0-9]+)）/)?.[1]).sort(), starts.map((command) => ids[command]).sort());
+});
+
+test('console acceptance hashes static files without git and decouples passes from hostHome.codeCommit', async (ctx) => {
+  const { consoleVersion, directoryDigest, runningFor, withAcceptance, checkAcceptance, staleChecks, unmet } = await import('../src/plugins/plans/acceptance.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'hostlet-console-digest-'));
+  ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(directoryDigest(join(dir, 'missing')), undefined);
+  assert.equal(directoryDigest(dir), undefined, 'empty directory has no digest');
+  mkdirSync(join(dir, 'js'));
+  writeFileSync(join(dir, 'index.html'), '<h1>v1</h1>');
+  writeFileSync(join(dir, 'js', 'app.js'), 'export const v = 1;');
+  const first = directoryDigest(dir);
+  assert.match(first!, /^[0-9a-f]{12}$/);
+  writeFileSync(join(dir, '.DS_Store'), 'finder metadata');
+  assert.equal(directoryDigest(dir), first, '.DS_Store does not affect the console digest');
+  writeFileSync(join(dir, 'js', 'app.js'), 'export const v = 2;');
+  const second = directoryDigest(dir);
+  assert.notEqual(second, first, 'modifying a static asset updates the digest');
+
+  assert.equal(consoleVersion(undefined, '11223344'), undefined);
+  assert.equal(consoleVersion(first), `assets@${first}`);
+  assert.equal(consoleVersion(first, '11223344'), `console@11223344+${first}`);
+
+  const v1 = consoleVersion(first, '11223344')!;
+  const v2 = consoleVersion(second, '11223344')!;
+  const runningV1 = { host: 'h', commit: 'aaa', plugins: { console: v1 } };
+  assert.deepEqual(runningFor(runningV1, { host: 'h', plugin: 'console' }), { host: 'h', component: 'console', plugin: v1 },
+    'console target omits host boot commit');
+
+  const items = withAcceptance([], [{ entry: 'console', action: 'refresh', result: 'updated', by: 'member', target: { host: 'h', plugin: 'console' } }], () => 'acc_c', runningV1).items;
+  const passed = checkAcceptance(items, { id: 'acc_c', state: 'passed' }, { id: 'pat', owner: false, assignee: 'ann' }, runningV1).items;
+  assert.equal(passed[0]!.checked?.commit, undefined);
+  assert.equal(passed[0]!.checked?.plugin, v1);
+  // Host core commit moving on (or absent on non-Git npm installs) must not invalidate a console pass.
+  assert.deepEqual(staleChecks(passed, { host: 'h', commit: 'zzz', plugins: { console: v1 } }), []);
+  assert.deepEqual(unmet(passed, { host: 'h', plugins: { console: v1 } }), []);
+  // Static asset change or console server reload invalidates the old console pass without touching host commit.
+  assert.equal(staleChecks(passed, { host: 'h', commit: 'aaa', plugins: { console: v2 } }).length, 1);
+  assert.equal(unmet(passed, { host: 'h', commit: 'aaa', plugins: { console: consoleVersion(first, '99887766') } }).length, 1);
+});
+
+test('a console target tracks live served static assets without host restart and blocks done if console changes or stops', async (ctx) => {
+  const { fetchConsoleAssetsDigest } = await import('../src/plugins/plans/acceptance.ts');
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Console UI' });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+
+  const fetched = await fetchConsoleAssetsDigest(entry.url);
+  assert.match(fetched!, /^[0-9a-f]{12}$/, 'HTTP fallback computes a live console assets digest');
+
+  const noted = (await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+    title: 'Pure console tweak', doc: summaryDoc(topic),
+    acceptance: [
+      { entry: 'plans page', action: 'refresh browser', result: 'button aligns', by: 'member', target: { host: entry.url, plugin: 'console' } },
+      { entry: 'plans page', action: 'owner confirms layout', result: 'looks right', by: 'owner', target: { host: entry.url, plugin: 'console' } },
+    ],
+  })).body;
+  await api(t, 'POST', `/api/plans/${noted.id}/start`, { topic: topic.id, member: ann.id });
+  const memberAcc = noted.acceptance[0].id;
+  await tool(t, topic.id, pat.id, 'plans', 'plan_set', { id: noted.id, check: { id: memberAcc, state: 'passed', note: '已刷新复现' } });
+
+  const initial = (await read(noted.id)).acceptance[0];
+  assert.equal(initial.effective, 'passed');
+  assert.equal(initial.checked.component, 'console');
+  assert.equal(initial.checked.commit, undefined, 'console check is decoupled from hostHome.codeCommit');
+  assert.match(initial.checked.plugin, /^console@[0-9a-f]{8}\+[0-9a-f]{12}$/);
+  const initialVersion: string = initial.checked.plugin;
+
+  // Send closeout card to owner while console is at initialVersion.
+  await api(t, 'PATCH', `/api/plans/${noted.id}`, { waiting: { on: 'owner', why: '请验收控制台改动' } });
+  const pendingCards = () => cards.pending({ topicId: topic.id }).flatMap((message) => {
+    const part = message.parts.find((item) => item.type === 'card' && item.kind === 'approval.plan-acceptance');
+    return part && part.type === 'card' && part.data?.plan === noted.id ? [{ message, part }] : [];
+  });
+  const envField = (part: { items?: { fields?: { label: string; value: string }[] }[] }) =>
+    part.items?.[0]?.fields?.find((field) => field.label === '验收环境')?.value ?? '';
+  await until(() => pendingCards().length === 1, 'console closeout card sent');
+  const firstCard = pendingCards()[0]!;
+  assert.ok(envField(firstCard.part).includes(`的 console · ${initialVersion}`), 'closeout card displays console asset version');
+
+  // Mutate a static file under console/ with NO host restart and NO plugin reload.
+  const marker = new URL('../console/.plans-console-acceptance-test.tmp', import.meta.url);
+  ctx.after(() => rmSync(marker, { force: true }));
+  try {
+    writeFileSync(marker, 'v2');
+    // Answering the stale card must fail because console/ changed on disk.
+    const staleAnswer = await api(t, 'POST', `/api/cards/${firstCard.message.id}/answer`, { rev: firstCard.part.rev, approved: true });
+    assert.equal(staleAnswer.status, 409);
+
+    // Listing plans reflects the live console asset digest and resets the old pass to pending without restart.
+    const afterChange = await read(noted.id);
+    assert.equal(afterChange.acceptance[0].state, 'pending');
+    assert.equal(afterChange.acceptance[0].effective, 'pending');
+    assert.match(afterChange.trail.at(-1).why, /console 现在运行的版本是 console@[0-9a-f]{8}\+[0-9a-f]{12}/);
+    assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: noted.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+
+    // Re-verify member check on the live console assets (same server hash, updated assets hash), then owner approves card.
+    await tool(t, topic.id, pat.id, 'plans', 'plan_set', { id: noted.id, check: { id: memberAcc, state: 'passed', note: '新资源已复现' } });
+    const updated = (await read(noted.id)).acceptance[0];
+    assert.equal(updated.effective, 'passed');
+    assert.notEqual(updated.checked.plugin, initialVersion);
+    assert.equal(updated.checked.plugin.split('+')[0], initialVersion.split('+')[0], 'server digest stays unchanged without reload');
+
+    await until(() => pendingCards().length === 1 && envField(pendingCards()[0]!.part).includes(updated.checked.plugin), 'fresh closeout card with updated console digest');
+    const freshCard = pendingCards()[0]!;
+    assert.equal((await api(t, 'POST', `/api/cards/${freshCard.message.id}/answer`, { rev: freshCard.part.rev, approved: true })).status, 200);
+    await until(() => kept(t, topic.id).find((p) => p.id === noted.id)?.state === 'done', 'console plan closes cleanly without restart');
+  } finally {
+    rmSync(marker, { force: true });
+  }
+
+  // Disabling console resets an open console pass and blocks done.
+  const second = (await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+    title: 'Disabled console check', doc: summaryDoc(topic),
+    acceptance: [{ entry: 'console', action: 'open', result: 'loads', by: 'owner', target: { host: entry.url, plugin: 'console' } }],
+  })).body;
+  await api(t, 'POST', `/api/plans/${second.id}/start`, { topic: topic.id, member: ann.id });
+  await api(t, 'PATCH', `/api/plans/${second.id}`, { check: { id: second.acceptance[0].id, state: 'passed' } });
+  assert.equal((await read(second.id)).acceptance[0].effective, 'passed');
+  await entry.invoke('host.plugin_switch', { name: 'console', action: 'disable' });
+  let afterDisable;
+  for (let i = 0; i < 40; i++) {
+    afterDisable = (await read(second.id)).acceptance[0];
+    if (afterDisable.effective === 'pending') break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(afterDisable.effective, 'pending', 'disabling console invalidates pass');
+  assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: second.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+});
+
+test('topic.context keeps open plans and collapses closed plans into a count line while plan_list and memory keep full closed records', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Compact Context' });
+  const note = async (title: string, extra: Record<string, unknown> = {}) =>
+    (await api(t, 'POST', `/api/topics/${topic.id}/plans`, { title, doc: summaryDoc(topic), ...extra })).body.id as string;
+
+  const laterId = await note('KeepLaterVisible');
+  const doingId = await note('KeepDoingVisible', { state: 'doing', at: topic.id });
+  const aboutOpenOnly = String(await t.host.runtime.get('entry').say('topics.about', { id: topic.id }, {}));
+  assert.match(aboutOpenOnly, new RegExp(`KeepLaterVisible（${laterId}）`));
+  assert.match(aboutOpenOnly, new RegExp(`KeepDoingVisible（${doingId}）`));
+  assert.doesNotMatch(aboutOpenOnly, /已了结的规划/, 'no closed-plan summary line when none are closed');
+
+  const doneId = await note('ClosedDoneHidden');
+  const droppedId = await note('ClosedDroppedHidden');
+  await api(t, 'PATCH', `/api/plans/${doneId}`, { state: 'done' });
+  await api(t, 'PATCH', `/api/plans/${droppedId}`, { state: 'dropped', why: '不再需要' });
+
+  const about = String(await t.host.runtime.get('entry').say('topics.about', { id: topic.id }, {}));
+  assert.match(about, new RegExp(`KeepLaterVisible（${laterId}）`));
+  assert.match(about, new RegExp(`KeepDoingVisible（${doingId}）`));
+  assert.match(about, new RegExp(`已了结的规划：2 条（需要时用 plan_list\\(topic: "${topic.id}", closed: true\\) 查看）`));
+  assert.doesNotMatch(about, /ClosedDoneHidden|ClosedDroppedHidden/, 'closed plan rows are not expanded in opening context');
+
+  const listed = await tool(t, topic.id, ann.id, 'plans', 'plan_list', { topic: topic.id, closed: true });
+  assert.match(listed, new RegExp(`ClosedDoneHidden（${doneId}）`));
+  assert.match(listed, new RegExp(`ClosedDroppedHidden（${droppedId}）`));
+
+  const [source] = await t.host.runtime.serialBy('memory.sources', {}, 'plans');
+  const closedDoc = (await source!.value.docs(topic.id)).find((doc: { id: string }) => doc.id === 'plans-closed');
+  assert.ok(closedDoc, 'memory.sources still indexes closed plans');
+  assert.deepEqual([...(closedDoc.rowIds ?? [])].sort(), [doneId, droppedId].sort());
+});
+
+test('clean ancestor commits preserve host and built-in plugin passes while rollbacks, diverged branches and dirty trees still invalidate', async () => {
+  const { withAcceptance, checkAcceptance, staleChecks, unmet } = await import('../src/plugins/plans/acceptance.ts');
+  const older = 'ef70a104', newer = '99501187', diverged = '1234abcd';
+  const isAncestor = (a: string, b: string) => a === older && b === newer;
+  const at = (commit: string, plugins: Record<string, string> = {}) => ({ host: 'h', commit, plugins, isAncestor });
+
+  const coreItem = withAcceptance([], [{ entry: 'core', action: 'run', result: 'ok', by: 'member', target: { host: 'h' } }], () => 'acc_core', at(older)).items;
+  const corePassed = checkAcceptance(coreItem, { id: 'acc_core', state: 'passed' }, { id: 'pat', owner: false, assignee: 'ann' }, at(older)).items;
+  assert.deepEqual([staleChecks(corePassed, at(newer)).length, unmet(corePassed, at(newer)).length], [0, 0], 'advancing to a clean descendant keeps core pass valid');
+  assert.deepEqual([staleChecks(corePassed, at(diverged)).length, unmet(corePassed, at(diverged)).length], [1, 1], 'diverged commit invalidates core pass');
+  assert.deepEqual([staleChecks(corePassed, at(`${newer}-dirty`)).length, unmet(corePassed, at(`${newer}-dirty`)).length], [1, 1], 'dirty running tree invalidates core pass');
+
+  // Checking on a newer commit while target still runs an older commit (not yet deployed / rolled back) does not count.
+  const futurePassed = checkAcceptance(coreItem, { id: 'acc_core', state: 'passed', on: { host: 'h', commit: newer } }, { id: 'pat', owner: false, assignee: 'ann' }, at(older)).items;
+  assert.deepEqual([staleChecks(futurePassed, at(older)).length, unmet(futurePassed, at(older)).length], [1, 1], 'future/unreleased commit does not count on older running commit');
+
+  // Checking on a dirty commit does not count once target runs a clean descendant.
+  const dirtyPassed = checkAcceptance(coreItem, { id: 'acc_core', state: 'passed' }, { id: 'pat', owner: false, assignee: 'ann' }, at(`${older}-dirty`)).items;
+  assert.equal(unmet(dirtyPassed, at(newer)).length, 1, 'dirty pass does not carry forward to clean descendant');
+
+  // Built-in plugin (`host@<sha>`) follows the same clean-ancestor rule; external semver stays exact.
+  const builtinItem = withAcceptance([], [{ entry: 'plans', action: 'open', result: 'works', by: 'member', target: { host: 'h', plugin: 'plans' } }], () => 'acc_plans', at(older, { plans: `host@${older}` })).items;
+  const builtinPassed = checkAcceptance(builtinItem, { id: 'acc_plans', state: 'passed' }, { id: 'pat', owner: false, assignee: 'ann' }, at(older, { plans: `host@${older}` })).items;
+  assert.deepEqual([staleChecks(builtinPassed, at(newer, { plans: `host@${newer}` })).length, unmet(builtinPassed, at(newer, { plans: `host@${newer}` })).length], [0, 0],
+    'built-in plugin pass on ancestor commit stays valid after subsequent commits');
+  assert.equal(staleChecks(builtinPassed, at(newer, { plans: `host@${newer}-dirty` })).length, 1, 'dirty built-in reload still invalidates');
+  assert.equal(staleChecks(builtinPassed, at(diverged, { plans: `host@${diverged}` })).length, 1, 'diverged built-in commit invalidates');
+});
+
+test('built-in ancestor passes survive plugin reload, members stay gated, and the owner can close directly with an audit note', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Acceptance Gate' });
+  const read = async (id: string) => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === id);
+
+  // 1. A pass recorded on an ancestor commit of HEAD stays passed across plans plugin reload and keeps the closeout card eligible.
+  const parentCommit = (() => { try { return execFileSync('git', ['rev-parse', '--short', 'HEAD~1'], { encoding: 'utf8' }).trim(); } catch { return undefined; } })();
+  if (parentCommit) {
+    const ancestorPlan = (await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+      title: 'Ancestor pass survives evolution', doc: summaryDoc(topic),
+      acceptance: [
+        { entry: 'plans api', action: 'verify on ancestor', result: 'works', by: 'member', target: { host: entry.url, plugin: 'plans' } },
+        { entry: 'plans board', action: 'owner confirms', result: 'looks good', by: 'owner', target: { host: entry.url, plugin: 'plans' } },
+      ],
+    })).body;
+    await api(t, 'POST', `/api/plans/${ancestorPlan.id}/start`, { topic: topic.id, member: ann.id });
+    const [memberId] = ancestorPlan.acceptance.map((a: { id: string }) => a.id);
+    await tool(t, topic.id, pat.id, 'plans', 'plan_set', {
+      id: ancestorPlan.id,
+      check: { id: memberId, state: 'passed', on: { host: entry.url, commit: parentCommit, component: 'plans', plugin: `host@${parentCommit}` }, note: '在祖先提交上已验' },
+    });
+    const beforeReload = await read(ancestorPlan.id);
+    assert.deepEqual([beforeReload.acceptance[0].state, beforeReload.acceptance[0].effective], ['passed', 'passed'],
+      'a clean ancestor commit counts as passed on the current HEAD');
+    const cleanWorktree = execFileSync('git', ['status', '--porcelain'], { encoding: 'utf8' }).trim() === '';
+    if (cleanWorktree) {
+      await entry.invoke('host.plugin_reload', { name: 'plans' });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const afterReload = await read(ancestorPlan.id);
+      assert.deepEqual([afterReload.acceptance[0].state, afterReload.acceptance[0].effective], ['passed', 'passed'],
+        'reloading plans on a clean descendant commit must not reset the ancestor pass to pending');
+    }
+    // Closeout card still fires because member check remains valid.
+    await api(t, 'PATCH', `/api/plans/${ancestorPlan.id}`, { waiting: { on: 'owner', why: '请验收' } });
+    const pendingFor = (planId: string) => cards.pending({ topicId: topic.id }).filter((m) =>
+      m.parts.some((part) => part.type === 'card' && part.kind === 'approval.plan-acceptance' && part.data?.plan === planId));
+    await until(() => pendingFor(ancestorPlan.id).length === 1, 'closeout card opens when member pass is on an ancestor commit');
+
+    // Member is still blocked from closing while the owner item is unmet.
+    assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: ancestorPlan.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+
+    // Owner directly marking done succeeds (200), leaves an audit trail, preserves acceptance records, and closes the pending card.
+    const ownerDone = await api(t, 'PATCH', `/api/plans/${ancestorPlan.id}`, { state: 'done' });
+    assert.equal(ownerDone.status, 200, JSON.stringify(ownerDone.body));
+    assert.equal(ownerDone.body.state, 'done');
+    assert.equal(ownerDone.body.waiting, undefined);
+    assert.equal(ownerDone.body.acceptance[0].checked.plugin, `host@${parentCommit}`, 'original member verification evidence is preserved');
+    assert.equal(ownerDone.body.acceptance[1].state, 'pending', 'unverified item is not forged as passed');
+    assert.match(ownerDone.body.trail.at(-1).why, /机主直接确认结项（放行 1 项未通过验收项）/);
+    await until(() => pendingFor(ancestorPlan.id).length === 0, 'owner direct closeout closes the pending acceptance card');
+  }
+
+  // 2. Owner direct closeout also works when all items are pending/failed and appends custom why.
+  const unverified = (await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+    title: 'Owner override closeout', doc: summaryDoc(topic),
+    acceptance: [
+      { entry: 'check A', action: 'run', result: 'ok', by: 'member', target: { host: entry.url, plugin: 'plans' } },
+      { entry: 'check B', action: 'confirm', result: 'ok', by: 'owner', target: { host: entry.url, plugin: 'plans' } },
+    ],
+  })).body;
+  await api(t, 'POST', `/api/plans/${unverified.id}/start`, { topic: topic.id, member: ann.id });
+  assert.match(await tool(t, topic.id, ann.id, 'plans', 'plan_set', { id: unverified.id, state: 'done' }), /没在目标当前运行的版本上通过/);
+  const forced = await api(t, 'PATCH', `/api/plans/${unverified.id}`, { state: 'done', why: '已上线且人工确认' });
+  assert.equal(forced.status, 200);
+  assert.equal(forced.body.state, 'done');
+  assert.match(forced.body.trail.at(-1).why, /已上线且人工确认；机主直接确认结项（放行 2 项未通过验收项）/);
+});

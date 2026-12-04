@@ -1,0 +1,120 @@
+{
+ "views": {
+  "hl.works.overview": {
+   "vm": "plugin:works/hlWorksOverview",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "component",
+     "use": "labelSearch",
+     "props": "$.search",
+     "when": "$.hasItems"
+    },
+    {
+     "type": "empty",
+     "text": "t:wsWorks.noMatches",
+     "when": "$.noMatches"
+    },
+    {
+     "type": "each",
+     "from": "$.sections",
+     "itemKey": "@id",
+     "blocks": [
+      {
+       "type": "disclosure",
+       "key": "@foldKey",
+       "title": "@title",
+       "count": "@count",
+       "open": "@open",
+       "blocks": [
+        {
+         "type": "list",
+         "id": "@id",
+         "from": "@rows",
+         "pagination": {
+          "resetOn": "$.query"
+         },
+         "row": {
+          "layout": "two",
+          "key": "@id",
+          "title": "@title",
+          "sub": "@sub",
+          "act": "plugin:works/hlWorkOpen",
+          "args": {
+           "id": "@id"
+          },
+          "cols": [
+           {
+            "control": {
+             "type": "button",
+             "iconOnly": true,
+             "icon": "bookmark",
+             "label": "@retainLabel",
+             "act": "plugin:works/hlWorkRetain",
+             "args": {
+              "id": "@id"
+             }
+            },
+            "w": "ctl",
+            "when": "@canRetain"
+           },
+           {
+            "control": {
+             "type": "button",
+             "iconOnly": true,
+             "icon": "close",
+             "label": "t:wsWorks.remove",
+             "act": "plugin:works/hlWorkRemove",
+             "args": {
+              "id": "@id"
+             }
+            },
+            "w": "ctl",
+            "when": "@canRemove"
+           }
+          ]
+         }
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "overview",
+   "anchor": "overview.sections",
+   "at": "inside",
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "hl.works.overview"
+     }
+    ]
+   }
+  }
+ ],
+ "ns": "wsWorks",
+ "i18n": {
+  "zh": {
+   "works": "产物",
+   "materials": "素材",
+   "shared": "共享素材",
+   "remove": "从这里移除",
+   "search": "按名称或路径搜索产物和素材",
+   "noMatches": "没有匹配的产物或素材。"
+  },
+  "en": {
+   "works": "Works",
+   "materials": "Materials",
+   "shared": "Shared materials",
+   "remove": "Remove from here",
+   "search": "Search works and materials by name or path",
+   "noMatches": "No matching works or materials."
+  }
+ }
+}

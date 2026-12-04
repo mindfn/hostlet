@@ -1,0 +1,936 @@
+import { createHash } from 'node:crypto';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import type { Plugin } from '../runtime/runtime.ts';
+import { configOwnership } from './config.ts';
+import { HttpError } from './entry.ts';
+import type { Home } from './home.ts';
+import { array, object } from './ops.ts';
+import { topicOps } from './topic-ops.ts';
+import { makeTopicIndex, type TopicCursor, type TopicPage } from './topic-index.ts';
+import { makeTopicStatus, type TopicStatus } from './topic-status.ts';
+import { isDirRef, isTopicRef } from './types.ts';
+import type { DirRef, Member, Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
+import { log, newId } from './util.ts';
+
+export interface DraftRef {
+  id: string;
+  kind: 'item' | 'selection' | 'work' | 'file';
+  label: string;
+  excerpt?: string;
+  source?: Record<string, unknown> | null;
+  href?: string;
+}
+
+export interface Draft {
+  revision: number;
+  text: string;
+  /** Message id to reply to in its floor, or null. */
+  replyTo: string | null;
+  /** Message id to quote on the main line, or null. */
+  quote: string | null;
+  /** Quoted selections, works, or files attached to this draft revision. */
+  refs: DraftRef[];
+}
+
+export interface DraftEntry extends Draft {
+  topicId: string;
+  updatedAt: number;
+}
+
+export interface DraftSaveOptions {
+  replyTo?: string | null;
+  quote?: string | null;
+  refs?: DraftRef[];
+  afterCommit?: (notify: () => void) => void;
+}
+
+export const draftRefSchema = object({
+  id: { type: 'string' },
+  kind: { type: 'string', enum: ['item', 'selection', 'work', 'file'] as const },
+  label: { type: 'string' },
+  excerpt: { type: 'string' },
+  source: { type: ['object', 'null'] as const },
+  href: { type: 'string' },
+}, ['id', 'kind', 'label']);
+
+export const draftSchema = object({
+  revision: { type: 'integer' },
+  text: { type: 'string' },
+  replyTo: { type: ['string', 'null'] as const },
+  quote: { type: ['string', 'null'] as const },
+  refs: array(draftRefSchema),
+}, ['revision', 'text', 'replyTo', 'quote', 'refs']);
+
+type Editable = Pick<Topic, 'title' | 'parentId' | 'tags' | 'refs' | 'pinned' | 'caps' | 'view' | 'members' | 'defaultMember' | 'deletedAt' | 'archivedAt'>;
+type TopicPatch = Partial<Omit<Editable, 'deletedAt' | 'archivedAt' | 'refs'>> & { refs?: TopicRefInput[] };
+
+export interface DescribedTopicRef {
+  topicId: string;
+  title: string;
+  path: string;
+  note?: string;
+  summary: string;
+  archivedAt: number | null;
+}
+
+/** A directory's spelling can change without changing the reference it identifies. */
+const refPath = (path: string) => isAbsolute(path.trim()) ? resolve(path.trim()) : path.trim();
+export const refKey = (ref: TopicRefInput) => isDirRef(ref) ? `dir:${refPath(ref.path)}` : `topic:${ref.topicId.trim()}`;
+const directoryAvailable = (path: string) => existsSync(path) && statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+
+function checkDirectory(path: string): void {
+  if (!isAbsolute(path)) throw new Error('要写目录的完整路径');
+  if (!directoryAvailable(path)) throw new Error(`没有这个目录：${path}`);
+}
+
+/** What a topic is, as data: the one description that the console (over HTTP) and whatever tells a member (in process) both read. */
+export interface TopicAbout {
+  topic: Topic;
+  /** From the root down to the topic itself. */
+  path: { id: string; title: string }[];
+  level: number;
+  maxDepth: number;
+  summary: string;
+  /** The topics above it, root first, with their summaries. */
+  above: { id: string; title: string; dir: string; summary: string; archivedAt: number | null }[];
+  children: { id: string; title: string }[];
+  refs: DirRef[];
+  topicRefs: DescribedTopicRef[];
+  referencedBy: DescribedTopicRef[];
+}
+
+/** Something a topic can use or not: plugins say what they have. */
+export interface TopicCap {
+  id: string;
+  title: string;
+  about?: string;
+  group: string;
+  /** Used when no topic on the way up says otherwise. */
+  default: boolean;
+  /** A finer-grained switch whose contributing plugin is off in this topic. */
+  blockedByPlugin?: boolean;
+}
+
+/** One change to the tree: who, what it was, what it became. Undoing puts `before` back. */
+export interface TreeChange {
+  id: string;
+  at: number;
+  by: string;
+  topicId: string;
+  before: Partial<Editable>;
+  after: Partial<Editable>;
+  affected?: string[];
+}
+
+export interface TrashTopic extends Pick<Topic, 'id' | 'title' | 'parentId' | 'archivedAt' | 'tags'> {
+  deletedAt: number;
+  originalPath: string;
+  batchRoot: string;
+  underCount: number;
+  summary: string;
+  expiresAt: number | null;
+}
+
+export interface RestoredTopic {
+  topic: Topic;
+  restored: string[];
+  movedToRoot: boolean;
+  reason?: string;
+}
+
+/**
+ * Topics are folders: `topics/<id>/topic.json` is what a topic is, `summary.md` where it stands, `files/` what
+ * was made in it. Folders are flat by id, so moving a topic on the tree changes one field and nothing on disk.
+ * Anyone may change the tree, people and agents alike; every change is logged and can be undone. (How far a
+ * member's change may reach from the topic it is in is said where the operations are declared: topic-ops.ts.)
+ */
+export interface Topics {
+  list(): Topic[];
+  /** Every topic that has a folder, removed ones included. */
+  all(): Topic[];
+  get(id: string): Topic | undefined;
+  children(id: string | null): Topic[];
+  hasActiveChildren(id: string): boolean;
+  navigationCounts(): { total: number; archiveCount: number };
+  tags(): string[];
+  page(view: TopicPage, parentId: string, q: string, tag: string, after: TopicCursor | null, limit: number): Topic[];
+  status: TopicStatus;
+  treeVersion(): number;
+  /** From the root down to the topic itself. */
+  path(id: string, includeDeleted?: boolean): Topic[];
+  /** Topic ids in a scope: this topic, its ancestor chain, its subtree, or every live topic. */
+  scopeIds(id: string, scope: 'topic' | 'lineage' | 'subtree' | 'all'): string[];
+  /** The topic's own directory references, then its ancestors' (nearest first), without repeats. */
+  refsOf(id: string): DirRef[];
+  topicRefsOf(id: string): DescribedTopicRef[];
+  referencedBy(id: string): DescribedTopicRef[];
+  create(input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string }, by?: string): Topic;
+  update(id: string, patch: TopicPatch, by?: string): Topic;
+  updateWithChange(id: string, patch: TopicPatch, by?: string): { topic: Topic; change?: TreeChange };
+  isArchived(id: string): boolean;
+  archiveTargets(id: string): Topic[];
+  archive(id: string, by?: string): TreeChange | undefined;
+  unarchive(id: string, by?: string): TreeChange | undefined;
+  describe(id: string): TopicAbout;
+  /** Does this topic use the capability: its own word, else the nearest topic above that has one, else `fallback`. */
+  uses(id: string, capId: string, fallback: boolean): boolean;
+  /** Is a contribution from this plugin available in this topic? An unscoped lookup sees all contributions. */
+  pluginEnabled(topicId: string | undefined, plugin: string | undefined): boolean;
+  /** The topic switches declared by the installed plugins. */
+  pluginCaps(): TopicCap[];
+  /** Soft delete: the topic leaves the tree with everything under it; the folders stay. Undoing it brings them all back. */
+  remove(id: string, by?: string): TreeChange;
+  trash(): TrashTopic[];
+  restore(id: string, by?: string): RestoredTopic;
+  purge(id: string): string[];
+  emptyTrash(): string[];
+  purgeExpired(): void;
+  touch(id: string): void;
+  summary(id: string): string;
+  setSummary(id: string, text: string, by?: string): void;
+  log(limit?: number): TreeChange[];
+  undoTargets(changeId: string): string[];
+  undo(changeId: string, by?: string): void;
+  /** All unsent channel drafts across live topics, newest first. */
+  drafts(): DraftEntry[];
+  /** The unsent draft belonging to one topic (at most one entry). */
+  draftsOf(id: string): DraftEntry[];
+  draft(id: string): Draft;
+  /** Write a topic's single composer draft. Refused (returns the stored one) when `revision` is not the stored revision. */
+  saveDraft(id: string, revision: number, text: string, opts?: DraftSaveOptions): Draft & { conflict?: true };
+  /** Unconditionally clear a topic's draft (used when discarding from inbox). */
+  clearDraft(id: string): void;
+}
+
+/**
+ * The host-internal ownership write entry: binding a plugin to its topic, creating the declared topic,
+ * and telling who archived one. Deliberately not on the public `Topics` service and not exported through the SDK.
+ */
+export interface TopicOwnership {
+  /** Create a topic owned by a plugin (top-level unless `parentId` is given), with the declared pin and view. */
+  create(input: { title: string; summary: string; parentId?: string | null; pinned?: boolean; view?: TopicView | null }, plugin: string): Topic;
+  /** Return the live host-maintained system container topic, creating it at top-level on demand. */
+  ensureSystem(): Topic;
+  bind(id: string, plugin: string | null): Topic;
+  /** `by` of the change that produced the topic's current archive, if archived. */
+  archivedBy(id: string): string | undefined;
+}
+const ownerships = new WeakMap<Topics, TopicOwnership>();
+export const topicOwnership = (topics: Topics): TopicOwnership => {
+  const ownership = ownerships.get(topics);
+  if (!ownership) throw new Error('这个主题服务没有归属入口');
+  return ownership;
+};
+
+export function requireTopic(topics: Topics, id: string): Topic {
+  const topic = topics.get(id);
+  if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个 topic');
+  return topic;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    topics: Topics;
+  }
+  interface Events {
+    'topic.updated': {
+      topic: Topic;
+      capsChanged?: { id: string; on: boolean | null }[];
+      refsBefore?: DirRef[];
+      /** The topics moved into or out of the trash, on the root's update once the batch is written. */
+      trashChanged?: string[];
+      tree?: {
+        version: number; hasChildren: boolean; parents: { id: string; hasChildren: boolean }[];
+        oldParent: string | null; totalDelta: number; archiveDelta: number;
+      };
+    };
+    'topic.purged': { topicIds: string[] };
+  }
+  interface Hooks {
+    /** What a plugin has that a topic can use or not. */
+    'topic.caps': [{ topicId: string }, TopicCap[]];
+    /** Plain-text topic context contributed by plugins for `topic_about` and new-session opening turns. */
+    'topic.context': [{ topicId: string; member?: Member; opening?: boolean }, string];
+  }
+}
+
+type Row = Record<string, string | number | null>;
+const UNTITLED = '新主题';
+const SYSTEM_TITLE = '系统';
+const SYSTEM_SUMMARY = '收纳系统运行与插件自动创建的主题。';
+const TOPIC_PATCH_KEYS = ['title', 'parentId', 'tags', 'refs', 'pinned', 'caps', 'view', 'members', 'defaultMember'] as const;
+const KEEP_DAYS = 'topics.trashKeepDays';
+export const SUMMARY_MAX_CHARS = 'topics.summaryMaxChars';
+const DAY = 86_400_000;
+
+export function topicsPlugin(home: Home): Plugin {
+  return {
+    name: 'topics',
+    core: true,
+    needs: ['store', 'config', 'push', 'entry'],
+    start(ctx) {
+      const store = ctx.get('store');
+      const { db } = store;
+      const config = configOwnership(ctx.get('config'));
+      const push = ctx.get('push');
+      ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
+        key: 'topics.maxDepth', kind: 'number', default: 5, minimum: 1, maximum: 20, unit: 'levels', presets: [2, 3, 4, 5, 6, 8, 10], section: 'runtime',
+        label: { default: '主题树最大层级', translations: { zh: '主题树最大层级', en: 'Max topic depth' } },
+        description: { default: '主题树允许嵌套的最多层数。', translations: { zh: '主题树允许嵌套的最多层数。', en: 'Maximum nesting depth allowed in the topic tree.' } },
+      }] }));
+      ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
+        key: KEEP_DAYS, kind: 'number', default: 30, minimum: 0, maximum: 365, unit: 'days', presets: [0, 7, 14, 30, 60, 90], section: 'trash',
+        label: { default: '垃圾桶保留时长', translations: { zh: '垃圾桶保留时长', en: 'Trash retention' } },
+        description: { default: '主题移入垃圾桶后保留的天数，到期后彻底删除；选「仅手动清理」则不自动删除。', translations: { zh: '主题移入垃圾桶后保留的天数，到期后彻底删除；选「仅手动清理」则不自动删除。', en: 'Days to keep deleted topics in Trash before automatic permanent removal; choose Manual only to disable auto-purge.' } },
+      }] }));
+      ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
+        key: SUMMARY_MAX_CHARS, kind: 'number', default: 3000, minimum: 500, maximum: 20000, unit: 'chars', presets: [1500, 2000, 3000, 5000, 10000], section: 'runtime',
+        label: { default: '主题摘要字数上限', translations: { zh: '主题摘要字数上限', en: 'Max topic summary length' } },
+        description: { default: '主题摘要允许保存的最大字数上限；超出时拒绝保存。', translations: { zh: '主题摘要允许保存的最大字数上限；超出时拒绝保存。', en: 'Maximum character count allowed when saving a topic summary; longer summaries are rejected.' } },
+      }] }));
+      db.exec(`CREATE TABLE IF NOT EXISTS drafts (
+        topic_id TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        reply_to TEXT,
+        quote TEXT,
+        refs TEXT NOT NULL DEFAULT '[]',
+        updated_at INTEGER NOT NULL DEFAULT 0
+      );`);
+      const root = home.topicsDir;
+      const realRoot = realpathSync(root);
+      const logFile = join(root, 'tree-log.jsonl');
+      const dirOf = (id: string) => join(root, id);
+      const summaryFile = (id: string) => join(dirOf(id), 'summary.md');
+      const writeSummary = (id: string, text: string) => writeFileSync(summaryFile(id), `${text.trim()}\n`);
+      const all = new Map<string, Topic>();
+      const owners = new Map<string, string>();
+      const systems = new Set<string>();
+      const trashChanges = new Map<string, string>();
+      const ownedTopic = <T extends Topic>(topic: T, ownership?: { plugin?: string; system?: boolean }): T => {
+        if (ownership?.plugin) owners.set(topic.id, ownership.plugin);
+        if (ownership?.system) systems.add(topic.id);
+        Object.defineProperties(topic, {
+          plugin: { get: () => owners.get(topic.id), enumerable: true, configurable: false },
+          system: { get: () => systems.has(topic.id) ? true : undefined, enumerable: true, configurable: false },
+        });
+        return topic;
+      };
+      for (const entry of readdirSync(root, { withFileTypes: true })) {
+        const file = join(root, entry.name, 'topic.json');
+        if (entry.isDirectory() && existsSync(file)) {
+          const { trashChangeId, plugin, system, ...stored } = JSON.parse(readFileSync(file, 'utf8')) as Omit<Topic, 'dir'> & { trashChangeId?: string };
+          if (trashChangeId) trashChanges.set(entry.name, trashChangeId);
+          all.set(entry.name, ownedTopic({ ...stored, caps: stored.caps ?? {}, view: stored.view ?? null, archivedAt: stored.archivedAt ?? null,
+            deletedAt: stored.deletedAt ?? null, id: entry.name, dir: dirOf(entry.name) }, { plugin, system: system === true }));
+        }
+      }
+      const index = makeTopicIndex(store, all.values());
+      const normalizeView = (raw: unknown): TopicView | null => {
+        if (raw === null) return null;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, '视图声明必须是对象或 null');
+        const obj = raw as Record<string, unknown>;
+        const main = typeof obj.main === 'string' ? obj.main.trim() : '';
+        if (!main) throw new HttpError(400, '视图声明需要非空的 main 字段');
+        const out: TopicView = { main };
+        if (obj.panel !== undefined && obj.panel !== null && obj.panel !== '') {
+          if (typeof obj.panel !== 'string') throw new HttpError(400, '视图声明的 panel 必须是字符串');
+          out.panel = obj.panel.trim();
+        }
+        if (obj.preset !== undefined && obj.preset !== null && obj.preset !== '') {
+          if (typeof obj.preset !== 'string') throw new HttpError(400, '视图声明的 preset 必须是字符串');
+          out.preset = obj.preset.trim();
+        }
+        if (obj.tabs !== undefined) {
+          if (!Array.isArray(obj.tabs) || obj.tabs.some((t) => typeof t !== 'string' || !t.trim())) throw new HttpError(400, '视图声明的 tabs 必须是字符串数组');
+          out.tabs = obj.tabs.map((t) => t.trim());
+        }
+        if (obj.args !== undefined) {
+          if (!obj.args || typeof obj.args !== 'object' || Array.isArray(obj.args)) throw new HttpError(400, '视图声明的 args 必须是键值对象');
+          const cleanArgs: Record<string, string | number | boolean> = {};
+          for (const [k, v] of Object.entries(obj.args as Record<string, unknown>)) {
+            if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') throw new HttpError(400, `视图参数 ${k} 只支持字符串、数字或布尔值`);
+            cleanArgs[k] = v;
+          }
+          out.args = cleanArgs;
+        }
+        return out;
+      };
+      const save = (topic: Topic, trashChangeId = trashChanges.get(topic.id)) => {
+        const { dir: _dir, ...stored } = topic;
+        writeFileSync(join(topic.dir, 'topic.json'), `${JSON.stringify({ ...stored, trashChangeId }, null, 2)}\n`);
+        index.write(topic);
+      };
+      const live = (topic: Topic | undefined): topic is Topic => !!topic && topic.deletedAt === null;
+      const pathOf = (id: string, includeDeleted = false): Topic[] => {
+        const out: Topic[] = [];
+        for (let at = all.get(id); at && (includeDeleted || live(at)) && !out.includes(at); at = at.parentId ? all.get(at.parentId) : undefined) out.unshift(at);
+        return out;
+      };
+      const topicPlugins = () => ctx.runtime.list().filter(({ topicSwitch }) => topicSwitch);
+      const status = makeTopicStatus(ctx, pathOf);
+      const under = (parent: string, includeDeleted = false): Topic[] => index.descendants(parent, includeDeleted).map((id) => all.get(id)!);
+      const pathText = (id: string) => pathOf(id).map((t) => t.title).join(' › ');
+      const describeRef = (topic: Topic, note?: string): DescribedTopicRef => ({
+        topicId: topic.id, title: topic.title, path: pathText(topic.id), summary: topics.summary(topic.id), archivedAt: topic.archivedAt,
+        ...(note ? { note } : {}),
+      });
+      let treeVersion = 0;
+      type Placement = Pick<Topic, 'parentId' | 'archivedAt' | 'deletedAt'>;
+      const announce = (topic: Topic, { before, trashChanged, prior }: {
+        before?: Partial<Editable>; trashChanged?: string[]; prior?: Placement | null;
+      } = {}) => {
+        const caps = before?.caps;
+        const capsChanged = caps && [...new Set([...Object.keys(caps), ...Object.keys(topic.caps)])]
+          .filter((id) => caps[id] !== topic.caps[id]).map((id) => ({ id, on: topic.caps[id] ?? null }));
+        const refsBefore = before?.refs?.filter(isDirRef);
+        const tree = prior !== undefined && {
+          version: ++treeVersion, oldParent: prior?.parentId ?? null,
+          totalDelta: Number(live(topic)) - Number(prior?.deletedAt === null),
+          archiveDelta: Number(live(topic) && topic.archivedAt !== null) - Number(prior?.deletedAt === null && prior.archivedAt !== null),
+          hasChildren: live(topic) && topic.archivedAt === null && index.hasChildren(topic.id),
+          parents: [...new Set([prior?.parentId, topic.parentId])].flatMap((id) => id ? [{ id, hasChildren: index.hasChildren(id) }] : []),
+        };
+        ctx.runtime.emit('topic.updated', {
+          topic, ...(capsChanged?.length ? { capsChanged } : {}), ...(refsBefore ? { refsBefore } : {}), ...(trashChanged ? { trashChanged } : {}),
+          ...(tree ? { tree } : {}),
+        });
+        return topic;
+      };
+      const record = (topicId: string, before: Partial<Editable>, after: Partial<Editable>, by: string, affected?: string[], id = newId('chg')): TreeChange => {
+        const entry = { id, at: Date.now(), by, topicId, before, after, affected };
+        appendFileSync(logFile, `${JSON.stringify(entry)}\n`);
+        return entry;
+      };
+      const maxDepth = () => config.get<number>('settings', 'topics.maxDepth');
+      /** How many levels a topic takes with everything under it. */
+      const heightOf = (id: string): number => index.children(id).reduce((height, child) => Math.max(height, 1 + heightOf(child)), 1);
+      const fits = (parentId: string, height: number) => {
+        if (pathOf(parentId).length + height > maxDepth()) throw new Error(`主题树最多 ${maxDepth()} 层，这里放不下。换一个浅一点的位置；层数在系统配置的 topics.maxDepth。`);
+      };
+      const checkParent = (id: string) => {
+        const parent = all.get(id);
+        if (!live(parent)) throw new Error('没有这个父主题');
+        if (parent.archivedAt !== null) throw new HttpError(409, `父主题「${parent.title}」已归档`);
+      };
+      /** Apply a change to one topic and return the resulting log entry. */
+      const change = (topic: Topic, rawPatch: Partial<Editable>, by: string) => {
+        const patch: Partial<Editable> = rawPatch.view !== undefined ? { ...rawPatch, view: normalizeView(rawPatch.view) } : rawPatch;
+        if (patch.parentId !== undefined && patch.parentId !== null) {
+          checkParent(patch.parentId);
+          if (pathOf(patch.parentId).some((x) => x.id === topic.id)) throw new Error('不能把一个主题放到它自己的下面');
+          fits(patch.parentId, heightOf(topic.id));
+        }
+        const before: Partial<Editable> = {};
+        const after: Partial<Editable> = {};
+        for (const key of Object.keys(patch) as (keyof Editable)[]) {
+          if (patch[key] === undefined || JSON.stringify(patch[key]) === JSON.stringify(topic[key])) continue;
+          (before as Record<string, unknown>)[key] = topic[key] ?? null;
+          (after as Record<string, unknown>)[key] = patch[key];
+        }
+        if (!Object.keys(after).length) return;
+        const orderChanged = ['title', 'tags', 'parentId', 'pinned'].some((key) => key in after);
+        const prior = orderChanged ? ownedTopic({ ...topic }) : undefined;
+        const commit = () => {
+          save(ownedTopic({ ...topic, ...after }));
+          Object.assign(topic, after);
+          const entry = record(topic.id, before, after, by);
+          announce(topic, { before, prior });
+          return entry;
+        };
+        return after.parentId === undefined ? commit() : status.topology([], topic.id, commit);
+      };
+      const need = (id: string) => {
+        const topic = all.get(id);
+        if (!topic) throw new Error(`没有这个主题：${id}`);
+        return topic;
+      };
+      const readLog = (): TreeChange[] => (existsSync(logFile) ? readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line) as TreeChange) : []);
+
+      const needActive = (id: string) => {
+        const topic = need(id);
+        if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
+        if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+        return topic;
+      };
+      const needDeleted = (id: string) => {
+        const topic = all.get(id);
+        if (!topic) throw new HttpError(404, '垃圾桶里没有这个主题');
+        if (topic.deletedAt === null) throw new HttpError(409, '只能对垃圾桶里的主题执行此操作');
+        return topic as Topic & { deletedAt: number };
+      };
+
+      // Keep references already stored on the topic, including directories temporarily offline and deleted
+      // targets that may be restored. Validate new inputs even when they name an existing reference.
+      const normalizeRefs = (id: string, refs: TopicRefInput[], previous: TopicRef[]) => {
+        const kept = new Set<TopicRefInput>(previous);
+        const previousDirs = previous.filter(isDirRef);
+        const keptDirs = new Map(previousDirs.map((ref) => [refKey(ref), ref]));
+        const edits = new Map(previousDirs.map((ref) => [ref.refId, ref]));
+        const seen = new Set<string>();
+        const seenIds = new Set<string>();
+        const normalized: TopicRef[] = [];
+        for (const ref of refs) {
+          const key = refKey(ref);
+          if (seen.has(key)) continue;
+          seen.add(key);
+          if (kept.has(ref)) {
+            const stored = ref as TopicRef;
+            if (isDirRef(stored)) seenIds.add(stored.refId);
+            normalized.push(stored);
+            continue;
+          }
+          const note = ref.note?.trim();
+          if (isDirRef(ref)) {
+            const path = refPath(ref.path);
+            checkDirectory(path);
+            const old = ref.refId ? edits.get(ref.refId) : keptDirs.get(key);
+            // A directory keeps its number in this topic when it is removed and added again, so earlier res:ref links still open.
+            const derived = `ref_${createHash('sha256').update(`${id}\0${path}`).digest('hex').slice(0, 16)}`;
+            const refId = old?.refId ?? (seenIds.has(derived) || previousDirs.some((one) => one.refId === derived) ? newId('ref') : derived);
+            if (seenIds.has(refId)) throw new Error('不能在同一主题重复使用目录引用编号');
+            seenIds.add(refId);
+            normalized.push({ refId, path, ...(note ? { note } : {}) });
+          } else {
+            const topicId = ref.topicId.trim();
+            if (topicId === id) throw new Error('不能引用主题自身');
+            if (!live(all.get(topicId))) throw new Error(`没有这个主题：${topicId}`);
+            normalized.push({ topicId, ...(note ? { note } : {}) });
+          }
+        }
+        return normalized;
+      };
+
+      const currentArchives = (log = readLog()) => {
+        const latest = new Map<string, TreeChange>();
+        for (const change of log) {
+          if (change.affected && change.after.archivedAt !== undefined) {
+            for (const id of change.affected) latest.set(id, change);
+          }
+        }
+        return latest;
+      };
+      const applyArchive = (topic: Topic, affected: Topic[], archivedAt: number | null, by: string) => {
+        return status.topology(affected.map((t) => t.id), undefined, () => {
+          const before = topic.archivedAt;
+          const prior = new Map(affected.map((one) => [one.id, ownedTopic({ ...one })]));
+          // Write ancestors first when restoring, descendants first when archiving. Notify after the batch.
+          for (const t of archivedAt === null ? affected : affected.slice().reverse()) {
+            save(ownedTopic({ ...t, archivedAt }));
+            t.archivedAt = archivedAt;
+          }
+          const entry = record(topic.id, { archivedAt: before }, { archivedAt }, by, affected.map((t) => t.id));
+          affected.forEach((topic) => announce(topic, { prior: prior.get(topic.id)! }));
+          return entry;
+        });
+      };
+      const checkUnarchive = (affected: Topic[]) => {
+        const ids = new Set(affected.map((t) => t.id));
+        for (const t of affected) {
+          const above = pathOf(t.id).slice(0, -1).find((p) => p.archivedAt !== null && !ids.has(p.id));
+          if (above) throw new HttpError(409, `上级主题「${above.title}」已归档，请先取消它的归档`);
+        }
+      };
+
+      const sameDeletion = (topic: Topic, other: Topic) =>
+        other.deletedAt !== null && trashChanges.get(topic.id) === trashChanges.get(other.id);
+      const deletionBatch = (root: Topic) => [root, ...under(root.id, true).filter((t) => sameDeletion(root, t))];
+      const applyDeletion = (topic: Topic, affected: Topic[], deletedAt: number | null, by: string, parentId = topic.parentId) => {
+        const moved = parentId !== topic.parentId;
+        return status.topology(affected.map((t) => t.id), moved ? topic.id : undefined, () => {
+          const before = { deletedAt: topic.deletedAt, ...(moved ? { parentId: topic.parentId } : {}) };
+          const after = { deletedAt, ...(moved ? { parentId } : {}) };
+          const changeId = newId('chg');
+          const prior = new Map(affected.map((one) => [one.id, ownedTopic({ ...one })]));
+          // The root is written last on deletion, and first on restoration.
+          for (const item of deletedAt === null ? affected : affected.slice().reverse()) {
+            const patch = item === topic ? after : { deletedAt };
+            save(ownedTopic({ ...item, ...patch }), changeId);
+            Object.assign(item, patch);
+            trashChanges.set(item.id, changeId);
+          }
+          const ids = affected.map((t) => t.id);
+          const entry = record(topic.id, before, after, by, ids, changeId);
+          for (const item of affected) announce(item, { prior: prior.get(item.id)!, ...(item === topic ? { trashChanged: ids } : {}) });
+          return entry;
+        });
+      };
+      const restoreBatch = (topic: Topic, affected: Topic[], by: string): RestoredTopic => {
+        let reason: string | undefined;
+        if (topic.parentId) {
+          const parent = all.get(topic.parentId);
+          if (!parent) reason = '原父主题已彻底删除';
+          else if (parent.deletedAt !== null) reason = '原父主题仍在垃圾桶';
+          else if (topic.archivedAt === null && parent.archivedAt !== null) reason = '原父主题已归档';
+          else {
+            const depth = pathOf(topic.id, true).length;
+            const height = Math.max(...affected.map((t) => pathOf(t.id, true).length - depth + 1));
+            if (pathOf(parent.id).length + height > maxDepth()) reason = `原位置超过主题树的 ${maxDepth()} 层上限`;
+          }
+        }
+        applyDeletion(topic, affected, null, by, reason ? null : topic.parentId);
+        return { topic, restored: affected.map((t) => t.id), movedToRoot: !!reason, ...(reason ? { reason } : {}) };
+      };
+      const expiry = (deletedAt: number, days: number) => days > 0 ? deletedAt + days * DAY : null;
+      const trashRows = (deleted: (Topic & { deletedAt: number })[]) => {
+        if (!deleted.length) return [];
+        const counts = new Map<string, number>();
+        const rows: Omit<TrashTopic, 'underCount'>[] = [];
+        const days = config.get<number>('settings', KEEP_DAYS);
+        for (const topic of deleted) {
+          const { id, title, parentId, deletedAt, archivedAt, tags } = topic;
+          const path = pathOf(id, true);
+          const batch = path.filter((t) => sameDeletion(topic, t));
+          for (const parent of batch.slice(0, -1)) counts.set(parent.id, (counts.get(parent.id) ?? 0) + 1);
+          rows.push({
+            id, title, parentId, deletedAt, archivedAt, tags, originalPath: path.map((t) => t.title).join(' › '),
+            batchRoot: batch[0]!.id, summary: topics.summary(id), expiresAt: expiry(deletedAt, days),
+          });
+        }
+        return rows.map((row) => ({ ...row, underCount: counts.get(row.id) ?? 0 }));
+      };
+      const trashed = () => [...all.values()].filter((t): t is Topic & { deletedAt: number } => t.deletedAt !== null);
+      const erase = (items: Topic[]): string[] => {
+        // Topic directories are flat, and a replaced symlink must not point a purge elsewhere.
+        for (const item of items) {
+          const stat = lstatSync(item.dir, { throwIfNoEntry: false });
+          if (dirname(resolve(item.dir)) !== root || (stat && (!stat.isDirectory() || dirname(realpathSync(item.dir)) !== realRoot))) {
+            throw new HttpError(409, `不能清理主题目录：${item.id}`);
+          }
+        }
+        const removed: string[] = [];
+        try {
+          const ordered = items.map((item) => ({ item, depth: pathOf(item.id, true).length })).sort((a, b) => b.depth - a.depth);
+          for (const { item } of ordered) {
+            rmSync(item.dir, { recursive: true, force: true });
+            all.delete(item.id);
+            owners.delete(item.id);
+            systems.delete(item.id);
+            index.erase(item.id);
+            trashChanges.delete(item.id);
+            removed.push(item.id);
+          }
+        } finally {
+          if (removed.length) ctx.runtime.emit('topic.purged', { topicIds: removed });
+        }
+        return removed;
+      };
+      const undoPlan = (id: string) => {
+        const history = readLog();
+        const entry = history.find((change) => change.id === id);
+        if (!entry) throw new Error('没有这条改动记录');
+        const topic = need(entry.topicId);
+        let affected = [topic];
+        if (entry.after.deletedAt != null) {
+          if (trashChanges.get(topic.id) !== id) {
+            throw new HttpError(409, '删除状态已发生变化，不能撤销这条记录');
+          }
+          affected = deletionBatch(topic);
+        } else if (entry.before.deletedAt != null) {
+          affected = [topic, ...under(topic.id)];
+          if (!live(topic) || (entry.affected && (
+            affected.length !== entry.affected.length || affected.some((t) => !entry.affected!.includes(t.id))
+            || trashChanges.get(topic.id) !== id
+          ))) throw new HttpError(409, '恢复的主题或子主题已发生变化，不能撤销这条记录');
+        } else if (entry.affected) {
+          affected = entry.affected.map(need);
+        }
+        return { entry, topic, affected, history };
+      };
+
+      const createTopic = (input: { title?: string; parentId?: string | null; tags?: string[]; refs?: TopicRefInput[]; defaultMember?: string; summary?: string; pinned?: boolean; view?: TopicView | null }, by: string, ownership?: { plugin?: string; system?: boolean }) => {
+        const id = newId('top');
+        const now = Date.now();
+        const title = input.title?.trim() ?? '';
+        const refs = normalizeRefs(id, input.refs ?? [], []);
+        const topic: Topic = {
+          id, title: title || UNTITLED, parentId: null, tags: input.tags ?? [], refs,
+          pinned: input.pinned ?? false, caps: {}, view: input.view ? normalizeView(input.view) : null, dir: dirOf(id), createdAt: now, lastActiveAt: now, archivedAt: null, deletedAt: null,
+          ...(input.defaultMember ? { defaultMember: input.defaultMember } : {}),
+        };
+        if (input.parentId) {
+          checkParent(input.parentId);
+          fits(input.parentId, 1);
+          topic.parentId = input.parentId;
+        }
+        for (const sub of ['artifacts', 'tmp']) mkdirSync(join(topic.dir, sub), { recursive: true });
+        writeSummary(id, input.summary ?? '');
+        ownedTopic(topic, ownership);
+        save(topic);
+        all.set(id, topic);
+        record(id, { deletedAt: now }, { deletedAt: null }, by);
+        return announce(topic, { prior: null, ...(refs.some(isDirRef) ? { before: { refs: [] } } : {}) });
+      };
+      const topics: Topics = {
+        list: () => [...all.values()].filter(live).sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.lastActiveAt - a.lastActiveAt),
+        all: () => [...all.values()],
+        get: (id) => all.get(id),
+        children: (id) => index.children(id).map((child) => all.get(child)!),
+        hasActiveChildren: index.hasChildren,
+        navigationCounts: index.counts,
+        tags: index.tags,
+        page: (view, parentId, q, tag, after, limit) => index.page(view, parentId, q, tag, after, limit).map((id) => all.get(id)!),
+        status,
+        treeVersion: () => treeVersion,
+        path: pathOf,
+        scopeIds(id, scope) {
+          if (scope === 'all') return topics.list().map((topic) => topic.id);
+          if (scope === 'lineage') return pathOf(id).map((topic) => topic.id);
+          if (!live(all.get(id))) return [];
+          return scope === 'subtree' ? [id, ...index.descendants(id, false)] : [id];
+        },
+        describe(id) {
+          const topic = need(id);
+          const path = pathOf(id);
+          return {
+            topic, path: path.map((t) => ({ id: t.id, title: t.title })), level: path.length, maxDepth: maxDepth(), summary: topics.summary(id),
+            above: path.slice(0, -1).map((t) => ({ id: t.id, title: t.title, dir: t.dir, summary: topics.summary(t.id), archivedAt: t.archivedAt })),
+            children: topics.children(id).sort((a, b) => a.createdAt - b.createdAt).map((t) => ({ id: t.id, title: t.title })), refs: topics.refsOf(id),
+            topicRefs: topics.topicRefsOf(id), referencedBy: topics.referencedBy(id),
+          };
+        },
+        uses(id, capId, fallback) {
+          const said = pathOf(id).reverse().find((t) => capId in t.caps);
+          return said ? said.caps[capId]! : fallback;
+        },
+        pluginEnabled(topicId, plugin) {
+          return !topicId || !plugin || topics.uses(topicId, `plugin:${plugin}`, true)
+            || !topicPlugins().some(({ name }) => name === plugin);
+        },
+        pluginCaps() {
+          return topicPlugins().map(({ name, title, about }) => ({
+            id: `plugin:${name}`, title: title ?? name, about, group: '插件', default: true,
+          }));
+        },
+        refsOf(id) {
+          const seen = new Set<string>();
+          return pathOf(id).reverse().flatMap((t) => t.refs.filter(isDirRef)).filter((r) => !seen.has(r.path) && seen.add(r.path));
+        },
+        topicRefsOf(id) {
+          return need(id).refs.filter(isTopicRef).flatMap((ref) => {
+            const target = all.get(ref.topicId);
+            return live(target) ? [describeRef(target, ref.note)] : [];
+          });
+        },
+        referencedBy(id) {
+          return topics.list().flatMap((topic) => {
+            const ref = topic.refs.filter(isTopicRef).find((r) => r.topicId === id);
+            return ref ? [describeRef(topic, ref.note)] : [];
+          });
+        },
+        create: (input, by = 'owner') => createTopic(input, by),
+        update(id, patch, by) {
+          return topics.updateWithChange(id, patch, by).topic;
+        },
+        updateWithChange(id, input, by = 'owner') {
+          const topic = needActive(id);
+          const source = input as Record<string, unknown>;
+          const picked: Record<string, unknown> = {};
+          for (const key of TOPIC_PATCH_KEYS) if (Object.hasOwn(source, key)) picked[key] = source[key];
+          const { refs, ...patch } = picked as TopicPatch;
+          const title = patch.title?.trim();
+          const who = { ...(patch.members !== undefined ? { members: [...new Set((patch.members ?? []).map(String))] } : {}), ...(patch.defaultMember !== undefined ? { defaultMember: String(patch.defaultMember ?? '') } : {}) };
+          const edited = change(topic, {
+            ...patch, ...who, ...(title ? { title } : {}),
+            ...(refs ? { refs: normalizeRefs(id, refs, topic.refs) } : {}),
+          }, by);
+          return { topic, change: edited };
+        },
+        isArchived(id) {
+          const topic = all.get(id);
+          return live(topic) && topic.archivedAt !== null;
+        },
+        archiveTargets(id) {
+          const topic = need(id);
+          if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
+          return topic.archivedAt === null ? [topic, ...under(id).filter((t) => t.archivedAt === null)] : [];
+        },
+        archive(id, by = 'owner') {
+          const affected = topics.archiveTargets(id);
+          if (affected.length) return applyArchive(affected[0]!, affected, Date.now(), by);
+        },
+        unarchive(id, by = 'owner') {
+          const topic = need(id);
+          if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
+          if (topic.archivedAt === null) return;
+          const latest = currentArchives();
+          const batch = latest.get(id);
+          const affected = [topic, ...under(id).filter((t) => batch && t.archivedAt === topic.archivedAt && latest.get(t.id) === batch)];
+          checkUnarchive(affected);
+          return applyArchive(topic, affected, null, by);
+        },
+        remove(id, by = 'owner') {
+          const topic = need(id);
+          if (!live(topic)) throw new HttpError(404, `没有这个主题：${id}`);
+          return applyDeletion(topic, [topic, ...under(id)], Date.now(), by);
+        },
+        trash: () => trashRows(trashed().sort((a, b) => b.deletedAt - a.deletedAt)),
+        restore(id, by = 'owner') {
+          const topic = needDeleted(id);
+          return restoreBatch(topic, deletionBatch(topic), by);
+        },
+        purge(id) {
+          return erase([needDeleted(id), ...under(id, true).filter((t) => t.deletedAt !== null)]);
+        },
+        emptyTrash: () => erase(trashed()),
+        purgeExpired() {
+          const days = config.get<number>('settings', KEEP_DAYS);
+          if (days === 0) return;
+          const now = Date.now();
+          const expired = trashed().filter((t) => expiry(t.deletedAt, days)! <= now);
+          if (!expired.length) return;
+          try {
+            const ids = erase(expired);
+            log('topics', `自动清理了 ${ids.length} 个到期主题：${ids.join('、')}`);
+          } catch (error) {
+            log('topics', '清理到期主题失败', error);
+          }
+        },
+        touch(id) {
+          const topic = need(id);
+          topic.lastActiveAt = Date.now();
+          save(topic);
+          announce(topic);
+        },
+        summary(id) {
+          const file = summaryFile(id);
+          return existsSync(file) ? readFileSync(file, 'utf8').trim() : '';
+        },
+        setSummary(id, text, by = 'owner') {
+          const topic = needActive(id);
+          writeSummary(id, text);
+          record(id, {}, {}, by);
+          announce(topic);
+        },
+        log: (limit = 50) => readLog().slice(-limit).reverse(),
+        undoTargets: (id) => undoPlan(id).affected.map((t) => t.id),
+        undo(changeId, by = 'owner') {
+          const { entry, topic, affected, history } = undoPlan(changeId);
+          if (entry.before.archivedAt !== undefined && entry.after.archivedAt !== undefined) {
+            const latest = currentArchives(history);
+            if (affected.some((t) => !live(t) || t.archivedAt !== entry.after.archivedAt || latest.get(t.id) !== entry)) {
+              throw new HttpError(409, '归档状态已发生变化，不能撤销这条记录');
+            }
+            if (entry.before.archivedAt === null) checkUnarchive(affected);
+            else {
+              const ids = new Set(affected.map((t) => t.id));
+              if (affected.some((t) => topics.children(t.id).some((child) => child.archivedAt === null && !ids.has(child.id)))) {
+                throw new HttpError(409, '主题下已有新的活跃子主题，不能撤销这条记录');
+              }
+            }
+            applyArchive(topic, affected, entry.before.archivedAt, by);
+            return;
+          }
+          if (entry.after.deletedAt != null) restoreBatch(topic, affected, by);
+          // Undo creation or a restoration by returning its subtree to the trash.
+          else if (entry.before.deletedAt != null) applyDeletion(topic, affected, Date.now(), by);
+          else change(needActive(topic.id), entry.before, by);
+        },
+        drafts: () => (db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE text <> '' OR refs <> '[]' ORDER BY updated_at DESC").all() as Row[])
+          .filter((r) => live(all.get(r.topic_id as string)))
+          .map((r): DraftEntry => ({
+            topicId: r.topic_id as string,
+            revision: r.revision as number,
+            text: r.text as string,
+            replyTo: (r.reply_to as string | null) || null,
+            quote: (r.quote as string | null) || null,
+            refs: JSON.parse((r.refs as string) || '[]') as DraftRef[],
+            updatedAt: (r.updated_at as number) || 0,
+          })),
+        draftsOf: (id) => (db.prepare("SELECT topic_id, revision, text, reply_to, quote, refs, updated_at FROM drafts WHERE topic_id = ? AND (text <> '' OR refs <> '[]')").all(id) as Row[])
+          .map((r): DraftEntry => ({
+            topicId: r.topic_id as string,
+            revision: r.revision as number,
+            text: r.text as string,
+            replyTo: (r.reply_to as string | null) || null,
+            quote: (r.quote as string | null) || null,
+            refs: JSON.parse((r.refs as string) || '[]') as DraftRef[],
+            updatedAt: (r.updated_at as number) || 0,
+          })),
+        draft(id) {
+          const row = db.prepare('SELECT revision, text, reply_to, quote, refs FROM drafts WHERE topic_id = ?').get(id) as Row | undefined;
+          return row
+            ? {
+              revision: row.revision as number,
+              text: row.text as string,
+              replyTo: (row.reply_to as string | null) || null,
+              quote: (row.quote as string | null) || null,
+              refs: JSON.parse((row.refs as string) || '[]') as DraftRef[],
+            }
+            : { revision: 0, text: '', replyTo: null, quote: null, refs: [] };
+        },
+        saveDraft(id, revision, text, opts = {}) {
+          const replyTo = opts.replyTo?.trim() || null;
+          const quote = opts.quote?.trim() || null;
+          if (replyTo && quote) throw new HttpError(400, '草稿不能同时设置回复和引用目标');
+          const refs = opts.refs ?? [];
+          const stored = topics.draft(id);
+          if (stored.revision !== revision) return { ...stored, conflict: true };
+          const now = Date.now();
+          db.prepare('INSERT INTO drafts (topic_id, revision, text, reply_to, quote, refs, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(topic_id) DO UPDATE SET revision = excluded.revision, text = excluded.text, reply_to = excluded.reply_to, quote = excluded.quote, refs = excluded.refs, updated_at = excluded.updated_at')
+            .run(id, revision + 1, text, replyTo, quote, JSON.stringify(refs), now);
+          const notify = () => {
+            push.send('drafts.changed', { topicId: id });
+            status.refresh('drafts', id);
+          };
+          if (opts.afterCommit) opts.afterCommit(notify);
+          else notify();
+          return { revision: revision + 1, text, replyTo, quote, refs };
+        },
+        clearDraft(id) {
+          const stored = topics.draft(id);
+          if (!stored.text && !stored.replyTo && !stored.quote && !stored.refs.length && stored.revision === 0) return;
+          db.prepare('INSERT INTO drafts (topic_id, revision, text, reply_to, quote, refs, updated_at) VALUES (?, ?, ?, NULL, NULL, ?, ?) ON CONFLICT(topic_id) DO UPDATE SET revision = excluded.revision, text = excluded.text, reply_to = NULL, quote = NULL, refs = excluded.refs, updated_at = excluded.updated_at')
+            .run(id, stored.revision + 1, '', '[]', Date.now());
+          push.send('drafts.changed', { topicId: id });
+          status.refresh('drafts', id);
+        },
+      };
+      // The directories are authoritative, including after an interrupted purge.
+      db.prepare('DELETE FROM drafts WHERE topic_id NOT IN (SELECT value FROM json_each(?))').run(JSON.stringify([...all.keys()]));
+      const draftCounts = db.prepare("SELECT topic_id, count(*) AS count FROM drafts WHERE text <> '' OR refs <> '[]' GROUP BY topic_id");
+      const draftCountsFor = db.prepare("SELECT topic_id, count(*) AS count FROM drafts WHERE (text <> '' OR refs <> '[]') AND topic_id IN (SELECT value FROM json_each(?)) GROUP BY topic_id");
+      ctx.effect(status.source('drafts', (ids) => {
+        const rows = (ids ? draftCountsFor.all(JSON.stringify([...ids])) : draftCounts.all()) as { topic_id: string; count: number }[];
+        return new Map(rows.map(({ topic_id, count }) => [topic_id, count]));
+      }));
+      const deleteDrafts = db.prepare('DELETE FROM drafts WHERE topic_id IN (SELECT value FROM json_each(?))');
+      ctx.on('topic.purged', ({ topicIds }) => { deleteDrafts.run(JSON.stringify(topicIds)); });
+      const sweep = setInterval(topics.purgeExpired, 15 * 60_000).unref();
+      ctx.effect(() => clearInterval(sweep));
+      ctx.point('topic.context', { title: '主题说明的补充上下文', group: '主题页', about: '供成员查看主题说明和进入主题首轮时附加的纯文本上下文（如产物、规划）。', order: 90 });
+      ctx.point('topic.caps', { title: '主题可用的能力', group: '主题页', about: '一个主题可以启用或停用的东西：skill、MCP 服务、工具组和主题能力。', order: 91 });
+      ownerships.set(topics, {
+        create: (input, plugin) => createTopic(input, `plugin:${plugin}`, { plugin }),
+        ensureSystem() {
+          const existing = [...all.values()].find((topic) => topic.system === true && live(topic));
+          const result = existing ?? createTopic({ title: SYSTEM_TITLE, summary: SYSTEM_SUMMARY }, 'system', { system: true });
+          for (const old of all.values()) {
+            if (old.system === true && old.deletedAt !== null && old.id !== result.id) {
+              systems.delete(old.id);
+              save(old);
+              announce(old);
+            }
+          }
+          return result;
+        },
+        bind(id, plugin) {
+          const topic = need(id);
+          if ((topic.plugin ?? null) === plugin) return topic;
+          if (plugin === null) owners.delete(id);
+          else owners.set(id, plugin);
+          save(topic);
+          return announce(topic);
+        },
+        archivedBy(id) {
+          const topic = all.get(id);
+          if (!topic || topic.archivedAt === null) return undefined;
+          return currentArchives().get(id)?.by;
+        },
+      });
+      ctx.provide('topics', topics);
+      topicOps(ctx);
+    },
+  };
+}

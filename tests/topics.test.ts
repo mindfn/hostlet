@@ -1,0 +1,529 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, join, sep } from 'node:path';
+import { test } from 'node:test';
+import { topicText } from 'hostlet/sdk';
+import type { TopicAbout } from '../src/core/topics.ts';
+import { mention, testHost, until } from './helpers.ts';
+
+test('a topic is a node of a tree with its own folder; moving it changes only its parent, and every change can be undone', async () => {
+  const t = await testHost();
+  const initial = t.topics.children(null);
+  const initialAll = t.topics.list();
+  const repo = join(t.home, 'hostlet');
+  const design = join(t.home, 'design');
+  mkdirSync(repo);
+  mkdirSync(design);
+  const top = t.topics.create({});
+  const dir = top.dir;
+  assert.deepEqual(t.topics.children(null).map((x) => x.id).sort(), [...initial.map((x) => x.id), top.id].sort());
+  const dev = t.topics.create({ title: 'hostlet 开发', refs: [{ path: repo }], tags: ['dev'] });
+  const ui = t.topics.create({ title: 'console 设计', parentId: dev.id, refs: [{ path: design }] });
+  assert.equal(ui.dir, join(t.home, 'topics', ui.id));
+  assert.ok(existsSync(join(ui.dir, 'artifacts')));
+  assert.equal(JSON.parse(readFileSync(join(ui.dir, 'topic.json'), 'utf8')).parentId, dev.id);
+  assert.deepEqual(t.topics.refsOf(ui.id).map((r) => r.path), [design, repo], 'its own references, then its ancestors\'');
+  assert.deepEqual(t.topics.path(ui.id).map((x) => x.title), ['hostlet 开发', 'console 设计']);
+
+  const moved = t.topics.update(top.id, { title: '从哪看产物', parentId: ui.id }, 'mem_ann');
+  assert.equal(moved.dir, dir, 'the folder does not move with the topic');
+  assert.throws(() => t.topics.update(dev.id, { parentId: moved.id }), /自己的下面/);
+  assert.deepEqual(t.topics.children(ui.id).map((x) => x.id), [top.id]);
+
+  t.topics.setSummary(ui.id, '定了左栏是主题树。', 'mem_ann');
+  assert.equal(readFileSync(join(ui.dir, 'summary.md'), 'utf8').trim(), '定了左栏是主题树。');
+
+  const [last] = t.topics.log(1);
+  assert.equal(last?.by, 'mem_ann');
+  const move = t.topics.log(10).find((c) => c.topicId === top.id && 'parentId' in c.after)!;
+  t.topics.undo(move.id);
+  assert.equal(t.topics.get(top.id)?.parentId, null);
+  await t.close(true);
+
+  const again = await testHost(t.home);
+  assert.deepEqual(again.topics.list().map((x) => x.title).sort(), ['console 设计', 'hostlet 开发', '新主题', ...initialAll.map((x) => x.title)].sort(), 'topics are read back from their folders');
+  assert.equal(again.topics.summary(ui.id), '定了左栏是主题树。');
+  await again.close();
+});
+
+test('a topic opened without a title appears at the top level of the topic list', async () => {
+  const t = await testHost();
+  const initialTree = await t.host.runtime.get('entry').say('topics.list', {}, {});
+  const parent = t.topics.create({ title: '项目' });
+  const child = t.topics.create({ title: '一项工作', parentId: parent.id });
+  const top = t.topics.create({});
+  const tree = await t.host.runtime.get('entry').say('topics.list', {}, {});
+  assert.equal(tree, `${initialTree}\n- 项目（${parent.id}）\n  - 一项工作（${child.id}）\n- 新主题（${top.id}）`);
+  await t.close();
+});
+
+test('a message says who it is for and what it replies to, and is appended to the topic\'s channel file', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 't' });
+  const first = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '谁来看一下', to: ['mem_a', 'mem_b'] });
+  const reply = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'mem_a' }, content: '我来', to: ['owner'], replyTo: first.id });
+  assert.deepEqual(first.to, ['mem_a', 'mem_b']);
+  assert.equal(first.replyTo, null);
+  assert.equal(t.messages.get(reply.id)?.replyTo, first.id);
+
+  const lines = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(lines.map((l) => l.content), ['谁来看一下', '我来']);
+  assert.deepEqual(lines[1].to, ['owner']);
+  assert.equal(lines[1].replyTo, first.id);
+  await t.close();
+});
+
+test('a file given with a message is kept in the topic\'s folder and named to whoever reads the message; drafts are listed', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 't' });
+  const base = t.host.runtime.get('entry').url;
+  const upload = async (name: string, body: string) =>
+    (await (await fetch(`${base}/api/topics/${topic.id}/attachments?name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body })).json()) as { path: string; name: string; size: number };
+  const first = await upload('发票 2023.txt', 'one');
+  const again = await upload('发票 2023.txt', 'two');
+  assert.equal(first.path, 'attachments/发票 2023.txt');
+  assert.equal(again.name, '发票 2023 (2).txt', 'the upload returns the name used on disk');
+  assert.equal(again.path, 'attachments/' + again.name);
+  assert.equal(readFileSync(join(topic.dir, first.path), 'utf8'), 'one');
+  assert.equal((await upload('../../escape.txt', 'x')).path, 'attachments/escape.txt', 'only the file name is used');
+
+  const send = (body: unknown) => fetch(`${base}/api/topics/${topic.id}/messages`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await send({ content: '', attachments: [] })).status, 400, 'nothing said and nothing given');
+  assert.equal((await send({ content: `${mention('ann')} 看这个`, attachments: ['../../etc/passwd'] })).status, 400, 'only files that were given to this topic');
+  const sent = (await (await send({ content: `${mention('ann')} 看这个`, attachments: [first.path] })).json()) as { message: { id: string; attachments: string[] } };
+  assert.deepEqual(sent.message.attachments, [first.path]);
+  const told = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, trigger: t.messages.get(sent.message.id)!, messages: [t.messages.get(sent.message.id)!], addressed: [sent.message.id], append: false })).join('\n');
+  assert.ok(told.includes(join(topic.dir, first.path)), 'the reader is told where the file is');
+  assert.equal(await (await fetch(`${base}/api/topics/${topic.id}/attachments/${encodeURIComponent('发票 2023.txt')}`)).text(), 'one', 'the page can show the file');
+  assert.equal((await fetch(`${base}/api/topics/${topic.id}/attachments/nothing.txt`)).status, 404);
+
+  // The text points at a file where it speaks of it: the reader gets the path there, and only the others after.
+  const pointed = (await (await send({ content: `${mention('ann')} 对比 [${again.name}] 和 [图片9]`, attachments: [first.path, again.path] })).json()) as { message: { id: string } };
+  const message = t.messages.get(pointed.message.id)!;
+  const said = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).join('\n');
+  assert.ok(said.includes(`对比 [${again.name}：${join(topic.dir, again.path)}] 和 [图片9]`), 'the mark is said with the path; a mark for no file stays as written');
+  assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）`), 'the file the text does not point at follows');
+
+  t.topics.saveDraft(topic.id, 0, '没发出去的话');
+  const listedDrafts = (await (await fetch(`${base}/api/drafts`)).json()) as { topicId: string; replyTo: string | null; quote: string | null; refs: unknown[]; text: string }[];
+  assert.equal(listedDrafts.length, 1);
+  assert.deepEqual(
+    { topicId: listedDrafts[0]!.topicId, replyTo: listedDrafts[0]!.replyTo, quote: listedDrafts[0]!.quote, refs: listedDrafts[0]!.refs, text: listedDrafts[0]!.text },
+    { topicId: topic.id, replyTo: null, quote: null, refs: [], text: '没发出去的话' },
+  );
+  t.topics.saveDraft(topic.id, 1, '');
+  assert.deepEqual(await (await fetch(`${base}/api/drafts`)).json(), []);
+  await t.close();
+});
+
+test('a topic keeps one channel draft whose delivery target and quoted refs travel with its revision', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'drafts' });
+  const base = t.host.url;
+  const put = (body: object) => fetch(`${base}/api/topics/${topic.id}/draft`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const refA = { id: 'ref_a', kind: 'selection' as const, label: '引用 A', excerpt: '蓝色段落' };
+  const refB = { id: 'ref_b', kind: 'selection' as const, label: '引用 B', excerpt: '绿色段落' };
+
+  const d1 = (await (await put({ revision: 0, text: '同一份草稿', refs: [refA, refB] })).json()) as { revision: number; text: string; replyTo: string | null; quote: string | null; refs: unknown[] };
+  assert.deepEqual(d1, { revision: 1, text: '同一份草稿', replyTo: null, quote: null, refs: [refA, refB] });
+
+  const d2 = (await (await put({ revision: 1, text: '同一份草稿', replyTo: 'msg_a', refs: [refA, refB] })).json()) as typeof d1;
+  assert.deepEqual(d2, { revision: 2, text: '同一份草稿', replyTo: 'msg_a', quote: null, refs: [refA, refB] });
+
+  const d3 = (await (await put({ revision: 2, text: '同一份草稿', replyTo: 'msg_b', refs: [refA, refB] })).json()) as typeof d1;
+  assert.deepEqual(d3, { revision: 3, text: '同一份草稿', replyTo: 'msg_b', quote: null, refs: [refA, refB] });
+
+  const perTopic = (await (await fetch(`${base}/api/topics/${topic.id}/drafts`)).json()) as (typeof d1 & { topicId: string })[];
+  assert.equal(perTopic.length, 1);
+  assert.deepEqual([perTopic[0]!.replyTo, perTopic[0]!.quote, perTopic[0]!.text, perTopic[0]!.refs], ['msg_b', null, '同一份草稿', [refA, refB]]);
+
+  const d4 = (await (await put({ revision: 3, text: '同一份草稿', quote: 'msg_b', refs: [refB] })).json()) as typeof d1;
+  assert.deepEqual(d4, { revision: 4, text: '同一份草稿', replyTo: null, quote: 'msg_b', refs: [refB] });
+  assert.deepEqual(await (await fetch(`${base}/api/topics/${topic.id}/draft`)).json(), d4);
+
+  const invalid = await put({ revision: 4, text: '冲突', replyTo: 'msg_a', quote: 'msg_b' });
+  assert.equal(invalid.status, 400);
+
+  // A refs-only draft is still listed as unsent.
+  const refsOnly = (await (await put({ revision: 4, text: '', refs: [refB] })).json()) as typeof d1;
+  assert.equal(refsOnly.revision, 5);
+  assert.equal(((await (await fetch(`${base}/api/topics/${topic.id}/drafts`)).json()) as unknown[]).length, 1);
+
+  await fetch(`${base}/api/topics/${topic.id}/draft`, { method: 'DELETE' });
+  const afterClear = (await (await fetch(`${base}/api/topics/${topic.id}/draft`)).json()) as typeof d1;
+  assert.deepEqual(afterClear, { revision: 6, text: '', replyTo: null, quote: null, refs: [] });
+  assert.deepEqual(await (await fetch(`${base}/api/topics/${topic.id}/drafts`)).json(), []);
+  const stale = t.topics.saveDraft(topic.id, 5, '旧内容', { replyTo: 'msg_a' });
+  assert.equal(stale.text, '', 'stale revision does not resurrect a cleared draft');
+  assert.equal(stale.conflict, true);
+  await t.close();
+});
+
+test('sending clears the channel draft only when draftRevision matches and leaves other topics untouched', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Draft scopes' });
+  const unrelated = t.topics.create({ title: 'Other topic' });
+  const first = t.say(topic.id, 'Floor one').message, other = t.say(topic.id, 'Floor two').message;
+  const nested = t.a2a.send({ topicId: topic.id, from: first.from, content: 'Nested', replyTo: first.id }).message;
+  const ref = { id: 'ref_1', kind: 'selection' as const, label: '选区', excerpt: '原文' };
+  const otherDraft = t.topics.saveDraft(unrelated.id, 0, 'Other channel');
+  const floor = t.topics.saveDraft(topic.id, 0, 'First floor', { replyTo: nested.id, refs: [ref] });
+  const send = (body: object) => fetch(`${t.host.url}/api/topics/${topic.id}/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const reply = await send({ content: floor.text, replyTo: nested.id, draftRevision: floor.revision });
+  assert.ok(reply.ok);
+  const receipt = await reply.json() as { message: { replyTo: string; thread: string }; draft: object };
+  assert.equal(receipt.message.replyTo, nested.id);
+  assert.equal(receipt.message.thread, first.id);
+  assert.deepEqual(receipt.draft, { revision: 2, text: '', replyTo: null, quote: null, refs: [] });
+  assert.deepEqual(t.topics.draft(topic.id), receipt.draft);
+  assert.deepEqual(t.topics.draft(unrelated.id), otherDraft);
+
+  const oldDraft = t.topics.saveDraft(topic.id, 2, 'Old text', { replyTo: first.id });
+  const newer = t.topics.saveDraft(topic.id, oldDraft.revision, 'New text', { quote: other.id, refs: [ref] });
+  const stale = await send({ content: oldDraft.text, replyTo: first.id, draftRevision: oldDraft.revision });
+  assert.ok(stale.ok);
+  assert.equal('draft' in (await stale.json() as object), false);
+  assert.deepEqual(t.topics.draft(topic.id), newer);
+
+  const quoted = await send({ content: newer.text, quote: other.id, draftRevision: newer.revision });
+  assert.ok(quoted.ok);
+  const quotedBody = await quoted.json() as { message: { replyTo: string; thread: string | null }; draft: object };
+  assert.equal(quotedBody.message.replyTo, other.id);
+  assert.equal(quotedBody.message.thread, null);
+  assert.deepEqual(quotedBody.draft, { revision: 5, text: '', replyTo: null, quote: null, refs: [] });
+  assert.deepEqual(t.topics.draft(topic.id), quotedBody.draft);
+  assert.deepEqual(t.topics.draft(unrelated.id), otherDraft);
+  await t.close();
+});
+
+test('a failed append rolls back the draft and message index', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Cannot append' });
+  const draft = t.topics.saveDraft(topic.id, 0, 'Retry', { quote: 'msg_x', refs: [{ id: 'r1', kind: 'selection', label: '引' }] });
+  mkdirSync(join(topic.dir, 'channel.jsonl'));
+  const response = await fetch(`${t.host.url}/api/topics/${topic.id}/messages`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content: draft.text, draftRevision: draft.revision }),
+  });
+  assert.equal(response.ok, false);
+  assert.deepEqual(t.topics.draft(topic.id), draft);
+  assert.deepEqual(t.messages.page(topic.id), []);
+  await t.close();
+});
+
+test('a topic persists its presentation view, validates it, and undoes view changes cleanly', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'PDL 视图测试' });
+  const base = t.host.url;
+  assert.equal(topic.view, null);
+
+  const bad = await fetch(`${base}/api/topics/${topic.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ view: { main: '' } }) });
+  assert.equal(bad.status, 400);
+
+  const updated = (await (await fetch(`${base}/api/topics/${topic.id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ view: { main: 'files', panel: 'chat', tabs: ['chat', 'overview'] } }) })).json()) as { view: { main: string; panel?: string; tabs?: string[] } | null };
+  assert.deepEqual(updated.view, { main: 'files', panel: 'chat', tabs: ['chat', 'overview'] });
+  assert.deepEqual(JSON.parse(readFileSync(join(topic.dir, 'topic.json'), 'utf8')).view, { main: 'files', panel: 'chat', tabs: ['chat', 'overview'] });
+
+  const [chg] = t.topics.log(1);
+  t.topics.undo(chg!.id);
+  assert.equal(t.topics.get(topic.id)?.view, null, 'undoing a view update restores null');
+
+  t.topics.update(topic.id, { view: { main: 'preview', panel: 'chat' } });
+  await t.close(true);
+
+  const again = await testHost(t.home);
+  assert.deepEqual(again.topics.get(topic.id)?.view, { main: 'preview', panel: 'chat' });
+  await again.close();
+});
+
+test('the message index is rebuilt from the topics\' channel files when it is missing or of another shape', async () => {
+  const t = await testHost();
+  const { DatabaseSync } = await import('node:sqlite');
+  const topic = t.topics.create({ title: 't' });
+  const first = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '第一条', to: ['mem_a'] });
+  const second = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'mem_a' }, content: '第二条', replyTo: first.id, thread: first.id });
+  const open = t.messages.openReply({ topicId: topic.id, memberId: 'mem_b', turnId: 'turn_x', replyTo: second.id, thread: first.id });
+  t.messages.closeReply(open.id, { content: '第三条', parts: [], status: 'completed', read: [first.id] });
+  await t.close(true);
+
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.exec('DROP TABLE messages; CREATE TABLE messages (id TEXT PRIMARY KEY, old_shape TEXT)');
+  db.close();
+
+  const again = await testHost(t.home);
+  assert.deepEqual(again.messages.page(topic.id).map((m) => m.content), ['第一条', '第二条', '第三条']);
+  assert.deepEqual(again.messages.get(first.id)?.to, ['mem_a']);
+  assert.equal(again.messages.get(second.id)?.replyTo, first.id);
+  assert.deepEqual([again.messages.get(first.id)?.thread, again.messages.get(second.id)?.thread], [null, first.id], 'which floor a message is in');
+  assert.deepEqual([again.messages.get(open.id)?.thread, again.messages.get(open.id)?.read], [first.id, [first.id]], 'and what a reply\'s turn read');
+  assert.equal(again.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '接着说' }).seq, 4, 'positions go on from where the record ends');
+  await again.close();
+});
+
+test('the tree has a depth limit; notices to the owner stand on their own and are cleared by hand or by key', async () => {
+  const t = await testHost();
+  const count = t.topics.list().length;
+  t.config.set('settings', 'topics.maxDepth', 2);
+  const top = t.topics.create({ title: 'top' });
+  const mid = t.topics.create({ title: 'mid', parentId: top.id });
+  assert.throws(() => t.topics.create({ title: 'deep', parentId: mid.id }), /最多 2 层/);
+  const other = t.topics.create({ title: 'other' });
+  assert.throws(() => t.topics.update(top.id, { parentId: other.id }), /最多 2 层/, 'moving a topic counts what hangs under it');
+  assert.equal(t.topics.list().length, count + 3, 'a refused topic leaves nothing behind');
+
+  const notices = t.host.runtime.get('notices');
+  const base = t.host.runtime.get('entry').url;
+  const listed = async () => (await (await fetch(`${base}/api/notices`)).json()) as { id: string; text: string }[];
+  const original = notices.add({ from: { kind: 'system', id: '记忆' }, text: '小模型装好了', open: 'memory', key: 'memory.install' });
+  notices.add({ from: { kind: 'system', id: 'hostlet' }, text: '只是说一声' });
+  const renewed = notices.add({ from: { kind: 'system', id: '记忆' }, text: '小模型没装成', key: 'memory.install' });
+  assert.equal(renewed.id, original.id);
+  assert.ok(renewed.at > original.at);
+  assert.ok((await fetch(`${base}/api/notices/${original.id}?at=${original.at}`, { method: 'DELETE' })).ok);
+  assert.deepEqual((await listed()).map((n) => n.text), ['只是说一声', '小模型没装成'], 'a notice with a key replaces the one before it');
+  assert.ok((await fetch(`${base}/api/notices/${renewed.id}?at=${renewed.at}`, { method: 'DELETE' })).ok);
+  assert.deepEqual((await listed()).map((n) => n.text), ['只是说一声'], 'only the located version and item are consumed');
+  notices.removeKey('memory.install');
+  const [left] = await listed();
+  await fetch(`${base}/api/notices/${left!.id}`, { method: 'DELETE' });
+  assert.deepEqual(await listed(), []);
+  await t.close();
+});
+
+test('the overview describes only the direct parent, which stays readable in the archive', async () => {
+  const t = await testHost();
+  const root = t.topics.create({ title: '项目', summary: '项目缘起' });
+  const parent = t.topics.create({ title: '方案', parentId: root.id, summary: '方案摘要\n更多细节' });
+  const child = t.topics.create({ title: '实施', parentId: parent.id });
+  const aboutOf = async (id: string) => (await (await fetch(`${t.host.url}/api/topics/${id}/about`)).json()) as TopicAbout;
+  assert.deepEqual((await aboutOf(root.id)).above, []);
+  assert.equal((await fetch(`${t.host.url}/api/topics/${child.id}/sections`)).status, 404);
+
+  const childAbout = await aboutOf(child.id);
+  assert.deepEqual(childAbout.above.map(({ id, title, summary, archivedAt }) => ({ id, title, summary, archivedAt })), [
+    { id: root.id, title: '项目', summary: '项目缘起', archivedAt: null },
+    { id: parent.id, title: '方案', summary: '方案摘要\n更多细节', archivedAt: null },
+  ]);
+
+  const about = String(await t.host.runtime.get('entry').say('topics.about', { id: child.id }, {}));
+  assert.ok(about.includes(`上级主题「方案」（${parent.id}）：方案摘要\n  主题目录：${parent.dir}\n上级主题「项目」（${root.id}）：项目缘起\n  主题目录：${root.dir}`));
+  assert.deepEqual(childAbout.above.map(({ dir }) => dir), [root.dir, parent.dir]);
+  t.topics.update(child.id, { parentId: root.id });
+  assert.deepEqual((await aboutOf(child.id)).above.map(({ dir }) => dir), [root.dir]);
+  t.topics.update(child.id, { parentId: parent.id });
+  assert.equal(about.split('方案摘要').length, 2);
+  assert.doesNotMatch(about, /^父主题：/m);
+
+  t.topics.archive(child.id);
+  assert.equal((await aboutOf(child.id)).above.at(-1)?.archivedAt, null, 'archiving the child leaves its parent link active');
+  t.topics.archive(parent.id);
+  assert.notEqual((await aboutOf(child.id)).above.at(-1)?.archivedAt, null);
+  await t.close();
+});
+
+test('topicText includes summary and plugin context blocks', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: '项目', summary: '正在实施' });
+  const text = topicText(t.topics.describe(topic.id), [
+    '项目背景：使用共享目录',
+    '',
+    '额外说明：已核对',
+  ]);
+  assert.match(text, /^摘要：正在实施\n项目背景：使用共享目录\n额外说明：已核对$/m);
+  await t.close();
+});
+
+test('directories are added to a topic one at a time and listed on its page, with the ones it has from the topics above', async () => {
+  const t = await testHost();
+  const a = join(t.home, 'parent-project');
+  const b = join(t.home, 'child-project');
+  mkdirSync(a);
+  mkdirSync(b);
+  const file = join(b, 'notes.md');
+  writeFileSync(file, '素材');
+  const top = t.topics.create({ title: 'top', refs: [{ path: a }] });
+  const child = t.topics.create({ title: 'child', parentId: top.id });
+  const other = t.topics.create({ title: 'other', refs: [{ path: b }] });
+  const at = `/api/topics/${child.id}`;
+  const post = (path: string, body: unknown) => fetch(t.host.url + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  assert.equal((await post(`${at}/refs`, { path: join(b, 'nope') })).status, 400, 'a directory that is not there is refused');
+  assert.equal((await post(`${at}/refs`, { path: 'relative/dir' })).status, 400);
+  assert.equal((await post(`${at}/refs`, { path: b, note: '素材' })).status, 200);
+  assert.equal((await post(`${at}/refs`, { path: b })).status, 400, 'the same directory twice is refused');
+  const about = (await (await fetch(`${t.host.url}${at}/about`)).json()) as TopicAbout;
+  assert.deepEqual(about.refs.map((r) => [r.path, r.note ?? null]), [[b, '素材'], [a, null]]);
+  assert.deepEqual(about.topic.refs.map((r) => 'path' in r ? r.path : ''), [b]);
+  const browsed = (await (await fetch(`${t.host.url}/api/fs/dirs?path=${encodeURIComponent(join(b, '..'))}`)).json()) as { path: string; parent: string | null; dirs: string[] };
+  assert.ok(browsed.dirs.includes(basename(b)) && browsed.parent, 'directories are chosen by looking, one level at a time');
+  const added = t.topics.get(child.id)!.refs.find((r) => 'path' in r)!;
+  assert.equal((await post(`${at}/refs/remove`, { path: b })).status, 200);
+  assert.deepEqual(t.topics.get(child.id)!.refs, []);
+  assert.equal((await post(`${at}/refs`, { path: b })).status, 200);
+  assert.deepEqual(t.topics.get(child.id)!.refs.map((r) => 'refId' in r && r.refId), [(added as { refId: string }).refId],
+    'adding the same directory again keeps its number, so earlier res:ref links still open');
+  assert.equal((await post(`${at}/refs/remove`, { path: b })).status, 200);
+  assert.deepEqual(t.topics.refsOf(child.id), top.refs);
+  assert.deepEqual(t.topics.refsOf(other.id).map((ref) => ref.path), [b]);
+  assert.equal(readFileSync(file, 'utf8'), '素材');
+  await t.close();
+});
+
+test('topic links have notes and back links, while only directories are inherited', async () => {
+  const t = await testHost();
+  const project = join(t.home, 'project');
+  mkdirSync(project);
+  const parent = t.topics.create({ title: '方案' });
+  const target = t.topics.create({ title: '设计记录', parentId: parent.id, summary: '决策一\n决策二' });
+  const targetFile = join(target.dir, 'artifacts', 'decision.md');
+  writeFileSync(targetFile, '设计决策');
+  t.topics.archive(target.id);
+  const base = t.host.url + '/api/topics';
+  const submit = (method: string, suffix: string, body: object) => fetch(base + suffix, {
+    method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const created = await submit('POST', '', { title: '实施', refs: [project + sep, project], topicRefs: [target.id, target.id] });
+  assert.equal(created.status, 200);
+  const source = t.topics.get(((await created.json()) as { id: string }).id)!;
+  const [directory] = t.topics.refsOf(source.id);
+  assert.match(directory!.refId, /^ref_/);
+  assert.deepEqual(source.refs, [{ refId: directory!.refId, path: project }, { topicId: target.id }]);
+  const child = t.topics.create({ title: '实施子任务', parentId: source.id });
+  const other = t.topics.create({ title: '复核', refs: [{ topicId: target.id }] });
+  assert.deepEqual(t.topics.refsOf(child.id), [directory]);
+  assert.deepEqual(t.topics.topicRefsOf(child.id), []);
+
+  const at = `/${source.id}`;
+  assert.equal((await submit('POST', `${at}/refs/remove`, { topicId: target.id })).status, 200);
+  assert.deepEqual(t.topics.topicRefsOf(source.id), []);
+  assert.deepEqual(t.topics.topicRefsOf(other.id).map((r) => r.topicId), [target.id]);
+  assert.equal((await fetch(`${base}/${target.id}`)).status, 200);
+  assert.equal(readFileSync(targetFile, 'utf8'), '设计决策');
+  assert.equal((await submit('POST', `${at}/refs`, { topicId: target.id, note: '  实施依据  ' })).status, 200);
+  assert.equal((await submit('PATCH', at, { refs: [project + sep], topicRefs: [target.id] })).status, 200);
+  assert.deepEqual(source.refs, [directory, { topicId: target.id, note: '实施依据' }]);
+  const about = await (await fetch(`${base}${at}/about`)).json() as TopicAbout;
+  assert.deepEqual(about.topicRefs, [{
+    topicId: target.id, title: '设计记录', path: '方案 › 设计记录', note: '实施依据', summary: '决策一\n决策二', archivedAt: target.archivedAt,
+  }]);
+  assert.deepEqual(t.topics.referencedBy(target.id).map((r) => r.topicId).sort(), [other.id, source.id].sort());
+  const targetAbout = await (await fetch(`${base}/${target.id}/about`)).json() as TopicAbout;
+  assert.deepEqual(targetAbout.referencedBy.map((row) => row.topicId).sort(), [other.id, source.id].sort());
+  const entry = t.host.runtime.get('entry');
+  const text = String(await entry.say('topics.about', { id: source.id }, {}));
+  assert.match(text, /引用的主题：[\s\S]*设计记录[\s\S]*已归档[\s\S]*实施依据[\s\S]*决策一[\s\S]*决策二/);
+  assert.equal(text.match(/引用的主题：/g)?.length, 1);
+  assert.equal(text.split('决策一').length, 2);
+  assert.equal(text.split(project).length, 2);
+  const targetText = String(await entry.say('topics.about', { id: target.id }, {}));
+  assert.match(targetText, /状态：已归档（只读）[\s\S]*被以下主题引用：.*实施/);
+  assert.equal(targetText.match(/被以下主题引用：/g)?.length, 1);
+
+  t.topics.remove(target.id);
+  const removal = t.topics.log(1)[0]!.id;
+  assert.deepEqual(t.topics.topicRefsOf(source.id), []);
+  assert.equal((await submit('PATCH', at, { refs: [project] })).status, 200, 'an unrelated edit preserves a link to a removed topic');
+  t.topics.undo(removal);
+  assert.equal(t.topics.topicRefsOf(source.id)[0]!.topicId, target.id);
+
+  t.topics.archive(source.id);
+  assert.notEqual((await (await fetch(`${base}${at}/about`)).json() as TopicAbout).topic.archivedAt, null);
+  assert.equal((await submit('PUT', `${at}/summary`, { text: '改摘要' })).status, 409);
+  assert.equal((await submit('PUT', `${at}/caps`, { id: 'tools:topics', on: false })).status, 409);
+  assert.equal((await submit('POST', `${at}/refs`, { topicId: parent.id })).status, 409);
+  assert.equal((await submit('POST', `${at}/refs/remove`, { topicId: target.id })).status, 409);
+  await t.close();
+});
+
+test('directories and topic targets use the same validation for create, replace, and add', async () => {
+  const t = await testHost();
+  const source = t.topics.create({ title: '使用者' });
+  const gone = t.topics.create({ title: '已删除' });
+  t.topics.remove(gone.id);
+  const file = join(source.dir, 'summary.md');
+  writeFileSync(file, 'a file');
+  const request = async (method: string, path: string, body: object) => {
+    const response = await fetch(`${t.host.url}/api/topics${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return [response.status, ((await response.json()) as { error: string }).error];
+  };
+  const at = `/${source.id}`;
+  for (const path of ['relative/path', join(t.home, 'missing'), file]) {
+    const failed = await request('POST', '', { refs: [path] });
+    assert.equal(failed[0], 400);
+    assert.deepEqual(await request('PATCH', at, { refs: [path] }), failed);
+    assert.deepEqual(await request('POST', `${at}/refs`, { path }), failed);
+  }
+  for (const topicId of ['top_missing', gone.id]) {
+    const failed = await request('POST', '', { topicRefs: [topicId] });
+    assert.equal(failed[0], 400);
+    assert.deepEqual(await request('PATCH', at, { topicRefs: [topicId] }), failed);
+    assert.deepEqual(await request('POST', `${at}/refs`, { topicId }), failed);
+  }
+  assert.match((await request('PATCH', at, { topicRefs: [source.id] }))[1] as string, /不能引用主题自身/);
+  assert.match((await request('POST', `${at}/refs`, { topicId: source.id }))[1] as string, /不能引用主题自身/);
+  for (const suffix of ['/refs', '/refs/remove']) {
+    assert.equal((await request('POST', at + suffix, {}))[0], 400);
+    assert.equal((await request('POST', at + suffix, { path: t.home, topicId: gone.id }))[0], 400);
+  }
+  assert.deepEqual(source.refs, []);
+  await t.close();
+});
+
+test('an existing member instance reads current linked summaries on its next turn', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const project = join(t.home, 'project');
+  mkdirSync(project);
+  const parent = t.topics.create({ title: '项目', summary: '上级的摘要', refs: [{ path: project }] });
+  const reference = t.topics.create({ title: '背景', summary: '会话起点的参考摘要' });
+  const source = t.topics.create({ title: '实施', parentId: parent.id, refs: [{ topicId: reference.id }] });
+  const target = t.topics.create({ title: '决定', summary: '第一项决定' });
+  const instance = () => t.instances.list().find((one) => one.topicId === source.id && one.memberId === ann.id);
+  const say = async (content: string) => {
+    const { message } = t.say(source.id, `${mention('ann')} ${content}`);
+    await until(() => {
+      const latest = t.a2a.turns(source.id)[0];
+      return latest?.status === 'completed' && t.messages.get(latest.replyId)?.replyTo === message.id;
+    }, 'the member to finish this turn');
+    return t.a2a.turns(source.id)[0]!.inputText;
+  };
+  const opening = await say('开始');
+  assert.match(opening, /^上级主题「项目」.*上级的摘要/m);
+  assert.match(opening, /^引用的目录：/m);
+  assert.match(opening, /^引用的主题：\n- 「背景」/m);
+  for (const once of ['上级的摘要', project, '会话起点的参考摘要']) assert.equal(opening.split(once).length, 2, once);
+  assert.doesNotMatch(opening, /^父主题：|第一项决定/m);
+  const startedAt = instance()!.startedAt;
+  t.topics.update(source.id, { refs: [{ topicId: target.id, note: '依据' }] });
+  assert.match(await say('继续'), /引用的主题：[\s\S]*决定[\s\S]*依据[\s\S]*第一项决定/);
+  t.topics.setSummary(target.id, '最新的决定');
+  t.topics.archive(target.id);
+  assert.match(await say('再继续'), /引用的主题：[\s\S]*已归档[\s\S]*最新的决定/);
+  assert.equal(instance()!.startedAt, startedAt);
+  await t.close();
+});
+
+test('removing a topic removes what is under it, and undoing brings all of it back; what was removed before stays removed', async () => {
+  const t = await testHost();
+  const existing = t.topics.list().map(({ title }) => title);
+  const a = t.topics.create({ title: 'a' });
+  const b = t.topics.create({ title: 'b', parentId: a.id });
+  const c = t.topics.create({ title: 'c', parentId: b.id });
+  const old = t.topics.create({ title: 'old', parentId: b.id });
+  const side = t.topics.create({ title: 'side', parentId: a.id });
+  t.topics.remove(old.id);
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  t.topics.remove(b.id, 'mem_ann');
+  assert.deepEqual(t.topics.list().map((x) => x.title).sort(), [...existing, 'a', 'side'].sort());
+  const [removal] = t.topics.log(1);
+  assert.deepEqual([removal!.topicId, removal!.by], [b.id, 'mem_ann'], 'one change, for the topic that was named');
+  t.topics.undo(removal!.id);
+  assert.deepEqual(t.topics.list().map((x) => x.title).sort(), [...existing, 'a', 'b', 'c', 'side'].sort());
+  assert.deepEqual(t.topics.path(c.id).map((x) => x.title), ['a', 'b', 'c'], 'where it was');
+  void side;
+  await t.close();
+});

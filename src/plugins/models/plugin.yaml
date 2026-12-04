@@ -1,0 +1,8 @@
+pluginId: models
+foundation: true
+name: 模型系列
+description:
+  default: 按回合记录查询实际模型，并通过已注册的运行时画像标签识别所属系列。
+  translations:
+    zh: 按回合记录查询实际模型，并通过已注册的运行时画像标签识别所属系列。
+    en: Look up the model recorded for a turn and identify its families from verified runtime profile tags.

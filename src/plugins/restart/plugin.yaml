@@ -1,0 +1,9 @@
+pluginId: restart
+foundation: true
+console: console/
+name: 重启宿主
+description:
+  default: 改了源码之后重启：先试新代码起不起得来，不打断在跑的回合，起来后叫醒发起的成员。
+  translations:
+    zh: 改了源码之后重启：先试新代码起不起得来，不打断在跑的回合，起来后叫醒发起的成员。
+    en: "Restart after source changes: verify the new code starts, avoid interrupting active turns, and wake the requester afterward."

@@ -1,0 +1,800 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import type { TurnRecord } from '../src/core/a2a.ts';
+import type { Member, Message } from '../src/core/types.ts';
+import { NoteStore } from '../src/plugins/memory/notes.ts';
+import type { MemoryDoc, MemoryEngine, MemoryNote, MemoryRead, MemorySearchResult, MemoryStatus } from 'hostlet/sdk';
+import type { Plugin } from '../src/runtime/runtime.ts';
+import { consumeCards, mention, readPluginSettings, registerTestNotifier, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+
+type Host = Awaited<ReturnType<typeof testHost>>;
+const owner = { kind: 'member', id: 'owner' } as const;
+
+function request(t: Host, path: string, method = 'GET', body?: object) {
+  return fetch(t.host.url + path, { method, headers: { 'content-type': 'application/json' }, body: body && JSON.stringify(body) });
+}
+async function json<T>(t: Host, path: string, method = 'GET', body?: object): Promise<T> {
+  const response = await request(t, path, method, body);
+  assert.equal(response.status, 200, `${method} ${path}: ${response.status}`);
+  return await response.json() as T;
+}
+const search = (t: Host, q: string, opts?: Record<string, string>) =>
+  json<MemorySearchResult>(t, '/api/memory/search?' + new URLSearchParams({ q, ...opts }));
+
+async function mcp(t: Host, topicId: string, member: Member) {
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
+  const { url, headers } = servers.find((server) => server.name === 'hostlet')!;
+  return async (method: string, params: object) => {
+    const res = await fetch(url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json() as { result: { tools?: { name: string }[]; content?: { text: string }[]; isError?: boolean } }).result;
+  };
+}
+
+function ended(t: Host, message: Message, topicId = message.topicId): { turn: TurnRecord; message: Message } {
+  const turn: TurnRecord = {
+    id: 'test-turn', topicId, memberId: message.from.id, status: 'completed', origin: 'host',
+    replyId: message.id, inputText: '', model: null, usage: null, error: null, depth: 0, startedAt: message.createdAt,
+    endedAt: Date.now(), dispatchedAt: message.createdAt, sessionId: null,
+  };
+  const payload = { turn, message };
+  t.host.runtime.emit('turn.ended', payload);
+  return payload;
+}
+
+test('index sync and rebuild times survive restart and distinguish incremental changes from a rebuild', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Sync time' });
+  const status = (host: Host) => json<MemoryStatus>(host, '/api/memory');
+  await json(t, '/api/memory/rebuild', 'POST');
+  const initial = (await status(t)).sync;
+  assert.equal(initial.state, 'ready');
+  assert.ok(initial.rebuiltAt);
+  assert.equal(initial.syncedAt, initial.rebuiltAt);
+  await until(() => Date.now() > initial.rebuiltAt!, 'clock after rebuild');
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'stampincremental' });
+  assert.equal((await search(t, 'stampincremental')).total, 1);
+  const incremental = (await status(t)).sync;
+  assert.ok(incremental.syncedAt! > initial.rebuiltAt);
+  assert.equal(incremental.rebuiltAt, initial.rebuiltAt);
+  const path = join(t.home, 'plugins', 'memory', 'engines', 'fts-tree', 'sync.json');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { syncedAt: incremental.syncedAt, rebuiltAt: initial.rebuiltAt });
+  await t.close(true);
+  const reopened = await testHost(t.home);
+  assert.equal((await search(reopened, 'stampincremental')).total, 1);
+  const restored = (await status(reopened)).sync;
+  assert.ok(restored.syncedAt! >= incremental.syncedAt!);
+  assert.equal(restored.rebuiltAt, initial.rebuiltAt);
+  await reopened.close();
+});
+
+const inspectPath = '/api/memory/engines/fts-tree/inspect';
+type TreeDiagnostic = {
+  documents: number;
+  passages: number;
+  entities: number;
+  indexBytes: number;
+  edges: { total: number; byKind: Record<string, number> };
+  query?: {
+    tokens: string[];
+    seedIds: string[];
+    entities: { term: string; documents: number }[];
+    edges: { source: string; target: string; kind: string; seedId: string; id: string; score: number }[];
+    bridges: { term: string; seedId: string; id: string; score: number }[];
+  };
+};
+const inspectTree = (t: Host, q?: string) => json<TreeDiagnostic>(t, inspectPath + (q ? '?' + new URLSearchParams({ q }) : ''));
+const selectMemory = (t: Host, id: 'fts-tree') => json(t, '/api/memory/engine', 'POST', { id });
+
+declare module '../src/runtime/runtime.ts' {
+  interface Events { 'fixture.sections.changed': { topicIds: string[] } }
+}
+
+test('section sources own their signals, source messages and exact item addresses across reloads', async (test) => {
+  const directory = testDirectory('section-sources-');
+  writeFileSync(join(directory, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['fixture-sections'] }));
+  let place = '', source = '', title = 'FirstVersion';
+  const reads: string[] = [];
+  const item = '版本/alpha.41', url = '#fixture/entry.41';
+  const provider: Plugin = {
+    name: 'fixture-sections',
+    start(ctx) {
+      ctx.hook('memory.sources', () => ({
+        event: 'fixture.sections.changed' as const,
+        topics: () => [place],
+        docs(topicId) {
+          reads.push(topicId);
+          if (topicId !== place) return [];
+          const excerpt = ctx.get('messages').get(source)?.content ?? 'SourceRemoved';
+          return [{
+            id: 'evidence', title, text: `${title}：${excerpt}`,
+            rowIds: [item], rowAddresses: { [item]: url.slice(1) }, rowMessages: [source],
+          }];
+        },
+      }));
+    },
+  };
+  const t = await testHost(directory, [provider]);
+  test.after(() => t.close());
+  const elsewhere = t.topics.create({ title: 'Origin' });
+  place = t.topics.create({ title: 'Evidence' }).id;
+  source = t.messages.publish({ topicId: elsewhere.id, from: owner, content: 'OriginalQuartz' }).id;
+  const memory = t.host.runtime.get('memory');
+  const find = (q: string) => t.host.runtime.get('memory').search(q, { kinds: ['page'], scope: 'topic', topicId: place });
+  await memory.rebuild();
+  const changePlugin = (action: string) => json(t, '/api/plugins/fixture-sections/' + (action === 'reload' ? 'reload' : 'switch'), 'POST', action === 'reload' ? {} : { action });
+  await changePlugin('enable');
+  assert.equal((await find(item)).hits[0]?.where.url, url, 'cold enable finds a pre-existing section');
+  assert.equal((await memory.search(item, { scope: 'topic', topicId: elsewhere.id })).total, 0);
+  assert.equal((await memory.search(item, { kinds: ['message'] })).total, 0);
+  assert.equal((await memory.search(item, { since: '2100-01-01' })).total, 0);
+  assert.equal((await find('OriginalQuartz')).total, 1);
+  t.messages.revise(source, { content: 'RevisedQuartz', parts: [] });
+  assert.equal((await find('RevisedQuartz')).total, 1);
+  assert.equal((await find('OriginalQuartz')).total, 0);
+  await json(t, '/api/messages/' + source, 'DELETE');
+  assert.equal((await find('RevisedQuartz')).total, 0);
+  assert.equal((await find('SourceRemoved')).total, 1);
+  await changePlugin('disable');
+  assert.equal((await find(item)).total, 0);
+  await changePlugin('enable');
+  await changePlugin('reload');
+  assert.equal((await find(item)).hits[0]?.where.url, url);
+  reads.length = 0;
+  title = 'SecondVersion';
+  t.host.runtime.emit('fixture.sections.changed', { topicIds: [place] });
+  assert.equal((await find(title)).total, 1);
+  assert.deepEqual(reads, [place], 'one live subscription after a reload');
+  reads.length = 0;
+  await json(t, '/api/plugins/adapter-echo/reload', 'POST');
+  await find(item);
+  assert.deepEqual(reads, [], 'an unrelated reload does not read sections');
+  await json(t, '/api/plugins/memory/reload', 'POST');
+  assert.equal((await find(item)).hits[0]?.where.url, url);
+  reads.length = 0;
+  t.host.runtime.emit('fixture.sections.changed', { topicIds: [place] });
+  await find(item);
+  assert.deepEqual(reads, [place], 'reloading the consumer also releases the old subscription');
+});
+
+test('enabling an unscoped section provider discovers its existing content without reading other providers', async (test) => {
+  const directory = testDirectory('unscoped-sections-');
+  writeFileSync(join(directory, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['unscoped'] }));
+  let place = '', reads = 0;
+  const t = await testHost(directory, [
+    { name: 'unscoped', start(ctx) { ctx.hook('memory.sources', () => ({ docs: (topicId) => topicId === place ? [{ id: 'plain', title: 'Plain', text: 'PlainVega' }] : [] })); } },
+    { name: 'unrelated-sections', start(ctx) { ctx.hook('memory.sources', () => ({ docs: () => { reads++; return []; } })); } },
+  ]);
+  test.after(() => t.close());
+  place = t.topics.create({ title: 'Unscoped' }).id;
+  const memory = t.host.runtime.get('memory');
+  await memory.rebuild();
+  reads = 0;
+  await json(t, '/api/plugins/unscoped/switch', 'POST', { action: 'enable' });
+  assert.deepEqual((await memory.search('PlainVega', { mode: 'lexical' })).hits.map((hit) => hit.id), ['page:' + place + ':plain']);
+  assert.equal(reads, 0);
+});
+
+test('memory uses the built-in tree while an optional engine is unavailable', async () => {
+  const home = testDirectory('memory-fallback-');
+  writePluginSettings(home, 'memory', { engine: 'external' });
+  const t = await testHost(home);
+  const topic = t.topics.create({ title: 'Fallback corpus' });
+  const message = t.messages.publish({ topicId: topic.id, from: owner, content: 'baseretrieval after stopping a plugin' });
+  assert.equal((await search(t, 'baseretrieval')).hits[0]?.id, message.id);
+  const fallback = await json<MemoryStatus>(t, '/api/memory');
+  assert.equal(fallback.engineId, 'fts-tree');
+  assert.equal(fallback.unavailableEngineId, 'external');
+  assert.deepEqual(fallback.engines.map(({ id }) => id), ['fts-tree']);
+  assert.equal(fallback.sync.state, 'ready');
+  assert.equal(readPluginSettings(home, 'memory').engine, 'external');
+  await selectMemory(t, 'fts-tree');
+  assert.equal((await json<MemoryStatus>(t, '/api/memory')).unavailableEngineId, undefined);
+  assert.equal(readPluginSettings(home, 'memory').engine, 'fts-tree');
+  await t.close();
+});
+
+test('switching publishes and revokes an engine’s operations, member tools and native Skill as one activation', async (test) => {
+  const source = testDirectory('engine-skills-');
+  const skill = 'engine-inspect';
+  mkdirSync(join(source, skill));
+  writeFileSync(join(source, skill, 'SKILL.md'), '---\nname: engine-inspect\ndescription: Inspect the active engine\n---\nEngine instructions.\n');
+  const fixture: MemoryEngine = {
+    id: 'alternate', title: 'Alternate', about: 'Fixture with private capabilities',
+    open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+    modes: () => [{ id: 'alternate', label: 'Alternate' }],
+    search: async () => ({ by: 'alternate', total: 0, hits: [] }),
+    status: () => ({ state: 'ready', label: 'Ready' }),
+  };
+  const route = '/api/alternate/inspect';
+  let entered = 0;
+  let disposed = 0;
+  const t = await testHost(undefined, [{
+    name: 'dedicated', needs: ['memory'],
+    start(ctx) {
+      const memory = ctx.get('memory');
+      memory.registerEngine(ctx, fixture, { panel: 'alternate.view', skillsDir: source, register(scope) {
+        scope.group('alternate', 'Alternate engine');
+        scope.op({ name: 'alternate.inspect', about: 'Inspect using the shared service', http: ['GET', route],
+          agent: true, tool: { server: 'dedicated', name: 'alternate_inspect', plugin: 'dedicated' },
+          async run() { entered++; return (await memory.search('')).by; },
+        });
+      } });
+      memory.registerEngine(ctx, { ...fixture, id: 'broken' }, { register(scope) {
+        scope.group('broken', 'Incomplete activation');
+        scope.op({ name: 'broken.first', about: 'Partial declaration', http: ['GET', '/api/broken/first'], run() {} });
+        scope.effect(() => { disposed++; });
+        throw new Error('fixture activation failed');
+      } });
+    },
+  }]);
+  test.after(() => t.close());
+  const rt = t.host.runtime;
+  const entry = rt.get('entry');
+  const member = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
+  const topic = t.topics.create({ title: 'Engine session' });
+  const session = { topicId: topic.id, member };
+  const nativeSkill = join(topic.dir, '.plain', 'skills', skill);
+  const select = (id: string) => entry.invoke('memory.engine_select', { id });
+  const inspect = '/api/memory/engines/fts-tree/inspect';
+  const schema = async () => (await json<{ paths: Record<string, unknown> }>(t, '/api/openapi.json')).paths;
+  const servers = async () => (await rt.serial('session.mcp', session)).flat();
+  const rpc = await mcp(t, topic.id, member);
+  const readSkill = () => rpc('tools/call', { name: 'skill_read', arguments: { name: skill } });
+  const memberTools = async () => (await rt.serialBy('session.input', session)).find((x) => x.plugin === 'tools')!.value.tools;
+  await select('fts-tree');
+  const notices: unknown[] = [];
+  test.after(t.watchPush('skills.changed', (change) => notices.push(change)));
+  assert.ok((await schema())[inspect]);
+  assert.equal((await schema())[route], undefined);
+  assert.equal((await readSkill()).isError, true);
+  const firstTools = await memberTools();
+  await select('alternate');
+  assert.deepEqual(notices, [{ kind: 'sources' }]);
+  assert.equal((await rt.get('memory').status()).panel, 'alternate.view');
+  assert.equal((await request(t, inspect)).status, 404);
+  assert.ok((await schema())[route]);
+  assert.equal(await json(t, route), 'alternate');
+  assert.match((await readSkill()).content![0]!.text, /Engine instructions/);
+  const endpoint = (await servers()).find((s) => s.name === 'dedicated')!;
+  const probe = (method: string, params = {}) => fetch(endpoint.url!, {
+    method: 'POST', headers: { 'content-type': 'application/json', ...endpoint.headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  });
+  assert.deepEqual((await (await probe('tools/list')).json()).result.tools.map((tool: { name: string }) => tool.name), ['alternate_inspect']);
+  assert.notEqual(await memberTools(), firstTools);
+  await rt.serial('session.prepare', session);
+  assert.ok(existsSync(nativeSkill));
+  const old = entry.prepare('alternate.inspect', {}, {}).op;
+  await select('fts-tree');
+  assert.deepEqual(notices, [{ kind: 'sources' }, { kind: 'sources' }]);
+  assert.equal((await request(t, route)).status, 404);
+  assert.equal((await schema())[route], undefined);
+  assert.equal(entry.ops().groups.some((g) => g.name === 'alternate'), false);
+  assert.equal((await servers()).some((s) => s.name === 'dedicated'), false);
+  assert.equal((await probe('tools/call', { name: 'alternate_inspect', arguments: {} })).status, 404);
+  assert.equal((await readSkill()).isError, true);
+  await rt.serial('session.prepare', session);
+  assert.equal(existsSync(nativeSkill), false);
+  assert.equal(await memberTools(), firstTools);
+  const selectAlternate = select('alternate');
+  const stale = Promise.resolve(old.run({}, {}));
+  await selectAlternate;
+  await assert.rejects(stale, { status: 409 });
+  await assert.rejects(select('broken'), /fixture activation failed/);
+  assert.equal(disposed, 1);
+  assert.equal((await rt.get('memory').status()).panel, 'alternate.view');
+  assert.equal((await request(t, '/api/broken/first')).status, 404);
+  assert.equal(entry.ops().groups.some((g) => g.name === 'broken'), false);
+  assert.equal(await entry.invoke('alternate.inspect', {}), 'alternate');
+  assert.equal(entered, 2);
+});
+
+test('fts-tree segments mixed text and locates the matching Markdown section with original line numbers', async () => {
+  const t = await testHost();
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: '多机房' });
+  const file = [
+    '# 概况', '这是索引开头的正文。', '',
+    '\x60\x60\x60md', '### 围栏内假标题', '\x60\x60\x60', '',
+    '## 回滚说明 ##', '无关内容。'.repeat(90), '请执行 cloud_queue.v2-run 完成冷备回滚。', '记下结果。', '',
+    '### 事后复盘', '随后核对告警。',
+  ].join('\n') + '\n';
+  writeFileSync(join(topic.dir, 'artifacts', '手册.md'), file);
+  const unrelated = t.messages.publish({ topicId: topic.id, from: owner, content: 'cloud queue v2 run 来自 files/手册.md' });
+  t.messages.publish({ topicId: topic.id, from: owner, content: '用于校准序列一词的正文对照' });
+  const titled = t.topics.create({ title: '校准 序列' });
+  assert.equal((await memory.status()).engineId, 'fts-tree');
+  assert.deepEqual((await memory.status()).modes.map(({ id }) => id), ['graph', 'lexical']);
+  const modeError = await request(t, '/api/memory/search?q=回滚&mode=semantic');
+  assert.equal(modeError.status, 400);
+  assert.match(await modeError.text(), /graph、lexical/);
+
+  const lexical = await search(t, '冷备回滚 cloud_queue.v2-run', { kinds: 'file', mode: 'lexical' });
+  assert.equal(lexical.by, 'lexical');
+  assert.equal(lexical.total, 1);
+  const id = 'file:' + topic.id + ':artifacts/手册.md';
+  const hit = lexical.hits[0]!;
+  assert.equal(hit.id, id);
+  assert.match(hit.text, /cloud_queue\.v2-run/);
+  assert.ok(hit.text.length <= 300);
+  assert.deepEqual(hit.where, {
+    url: '#chat-' + topic.id, label: 'artifacts/手册.md §回滚说明 L8–L11', topicId: topic.id,
+    file: 'artifacts/手册.md', heading: '回滚说明', line: 8, endLine: 11,
+  });
+  assert.equal((await memory.get(id))?.text, file);
+  assert.equal((await search(t, '围栏内假标题', { kinds: 'file', mode: 'lexical' })).hits[0]?.where.heading, '概况');
+  assert.equal((await search(t, '校准 序列', { mode: 'lexical' })).hits[0]?.id, 'topic:' + titled.id);
+  assert.deepEqual((await search(t, 'cloud_queue.v2-run', { mode: 'lexical' })).hits.map(({ id }) => id), [id]);
+  for (const [query, expected] of [[unrelated.id, unrelated.id], [topic.id, 'topic:' + topic.id], ['artifacts/手册.md', id]]) {
+    const exact = await search(t, query!, { mode: 'graph' });
+    assert.equal(exact.by, 'exact');
+    assert.deepEqual(exact.hits.map(({ id }) => id), [expected]);
+  }
+  assert.equal((await search(t, 'artifacts/手册.md', { kinds: 'message' })).total, 0);
+  const diagnostic = await inspectTree(t, '请查找 回滚 cloud_queue.v2-run artifacts/手册.md top_demo msg_example plan_milestone');
+  assert.ok(diagnostic.passages >= diagnostic.documents + 2);
+  assert.match(diagnostic.query!.tokens.join(' '), /回 ?滚/);
+  for (const term of ['cloud_queue.v2-run', 'artifacts/手册.md', 'top_demo', 'msg_example', 'plan_milestone']) {
+    assert.ok(diagnostic.query?.tokens.includes(term), term);
+  }
+  assert.ok(diagnostic.indexBytes > 0);
+  assert.ok(existsSync(join(t.home, 'plugins', 'memory', 'engines', 'fts-tree', 'index.db')));
+  await t.close();
+});
+
+test('fts-tree expands exactly one explicit hop and maintains all four edge types across edits and deletion', async () => {
+  const t = await testHost();
+  const baselineParents = t.topics.list().filter((topic) => topic.parentId !== null).length;
+  const parent = t.topics.create({ title: 'Physical parent' });
+  const target = t.topics.create({ title: 'Reference destination' });
+  const child = t.topics.create({ title: 'edgetrigger', parentId: parent.id, refs: [{ topicId: target.id }] });
+  const other = t.topics.create({ title: 'Foreign discussion' });
+  const floor = t.topics.create({ title: 'Conversation' });
+  const from = { topicId: floor.id, from: owner };
+  const root = t.messages.publish({ ...from, content: 'Opening message' });
+  const secondHop = t.messages.publish({ ...from, content: 'Unrelated sibling reply', thread: root.id, replyTo: root.id });
+  const linked = t.messages.publish({ topicId: other.id, from: owner, content: 'Also see the external post' });
+  const seed = t.messages.publish({
+    ...from, content: `edgetrigger #chat-${other.id}/${linked.id} and #chat-${other.id}`,
+    thread: root.id, replyTo: root.id,
+  });
+  await selectMemory(t, 'fts-tree');
+  const counts = { parent: baselineParents + 1, topic_ref: 1, thread: 2, chat_link: 2 };
+  assert.deepEqual((await inspectTree(t)).edges, { total: baselineParents + 6, byKind: counts });
+  const graph = await search(t, 'edgetrigger', { limit: '20' });
+  const lexical = await search(t, 'edgetrigger', { mode: 'lexical', limit: '20' });
+  const lexicalIds = lexical.hits.map(({ id }) => id);
+  const graphIds = graph.hits.map(({ id }) => id);
+  assert.equal(graph.by, 'graph');
+  assert.ok(lexicalIds.includes('topic:' + child.id) && lexicalIds.includes(seed.id));
+  for (const id of ['topic:' + parent.id, 'topic:' + target.id, root.id, linked.id, 'topic:' + other.id]) {
+    assert.ok(graphIds.includes(id), id);
+    assert.ok(!lexicalIds.includes(id), id);
+  }
+  assert.ok(!graphIds.includes(secondHop.id), 'an expanded thread neighbor cannot expand again');
+  const diagnostic = (await inspectTree(t, 'edgetrigger')).query!;
+  assert.deepEqual(new Set(diagnostic.edges.map(({ kind }) => kind)), new Set(Object.keys(counts)));
+  assert.ok(diagnostic.edges.some((edge) => edge.seedId === seed.id && edge.id === linked.id && edge.kind === 'chat_link'));
+
+  const filtered = await search(t, 'edgetrigger', { scope: 'topic', topicId: floor.id, kinds: 'message' });
+  assert.deepEqual(new Set(filtered.hits.map(({ id }) => id)), new Set([seed.id, root.id]));
+  assert.equal((await search(t, 'edgetrigger', { since: '2099-01-01' })).total, 0);
+  t.messages.remove(linked.id, owner.id);
+  assert.equal((await inspectTree(t)).edges.byKind.chat_link, 1);
+  t.topics.remove(target.id);
+  assert.equal((await inspectTree(t)).edges.byKind.topic_ref, 0);
+  t.topics.undo(t.topics.log()[0]!.id);
+  assert.equal((await inspectTree(t)).edges.byKind.topic_ref, 1, 'the incoming reference resolves again');
+  t.messages.revise(seed.id, { content: 'edgetrigger revised without a link', parts: [] });
+  assert.equal((await inspectTree(t)).edges.byKind.chat_link, 0);
+  assert.equal((await inspectTree(t)).edges.byKind.thread, 2);
+  t.topics.archive(target.id);
+  assert.ok((await search(t, 'edgetrigger', { limit: '20' })).hits.some(({ id }) => id === 'topic:' + target.id));
+  const sender = t.members.save({ name: 'Courier', handle: 'courier', adapter: 'echo' });
+  t.a2a.send({ topicId: other.id, fromTopic: floor.id, from: { kind: 'member', id: sender.id }, content: '@me' });
+  assert.equal(t.messages.page(floor.id).at(-1)!.content, '');
+  assert.equal((await inspectTree(t)).edges.byKind.chat_link, 2, 'both delivery references are indexed, including the empty receipt');
+  await t.close();
+});
+
+test('fts-tree uses same-sentence entities as bounded cross-topic bridges and diversifies near-duplicate hits', async () => {
+  const t = await testHost();
+  const memory = t.host.runtime.get('memory');
+  const first = t.topics.create({ title: 'Clock investigation' });
+  const second = t.topics.create({ title: 'Second system', tags: ['orion-label'] });
+  const publish = (topicId: string, content: string) => t.messages.publish({ topicId, from: owner, content });
+  const seed = publish(first.id, 'Clockdrift traces went through vega-cache_v2. A separate sentence mentions \x60phantom-hook\x60.');
+  const related = publish(second.id, 'The repair involves \x60vega-cache_v2\x60 and \x60cascade-hook\x60.');
+  const bare = publish(second.id, 'Warm the vega-cache_v2 after deployment.');
+  const noise = publish(second.id, 'Only \x60phantom-hook\x60 is relevant here.');
+  const cascade = publish(second.id, 'An isolated \x60cascade-hook\x60 entry.');
+  const retired = await memory.saveNote({ text: 'vega-cache_v2 operational steps', topicId: second.id, who: 'Fixture author' });
+  await memory.updateNote(retired.id, { state: 'retired' });
+  const duplicate = 'harmonicalpha harmonicalpha mirror orchard parcel';
+  const a = publish(first.id, duplicate);
+  const b = publish(first.id, duplicate);
+  const unique = publish(first.id, 'harmonicalpha timeline valves schedule orchard');
+  await selectMemory(t, 'fts-tree');
+
+  assert.deepEqual((await search(t, 'clockdrift', { mode: 'lexical' })).hits.map(({ id }) => id), [seed.id]);
+  const graph = await search(t, 'clockdrift', { limit: '20' });
+  assert.deepEqual(new Set(graph.hits.map(({ id }) => id)), new Set([seed.id, related.id, bare.id]));
+  assert.ok(!graph.hits.some(({ id }) => [noise.id, cascade.id, retired.id].includes(id)));
+  assert.ok((await search(t, 'clockdrift', { includeRetired: 'true', limit: '20' })).hits.some(({ id }) => id === retired.id));
+  const traces = (await inspectTree(t, 'clockdrift')).query!.bridges;
+  assert.deepEqual(new Set(traces.map(({ id }) => id)), new Set([related.id, bare.id]));
+  assert.ok(traces.every((trace) => trace.term === 'vega-cache_v2' && trace.seedId === seed.id && trace.score < 1));
+  for (const term of ['vega-cache_v2', 'orion-label', 'second system', 'fixture author']) {
+    assert.ok((await inspectTree(t, term)).query!.entities.some((entity) => entity.term === term), term);
+  }
+  const words = await search(t, 'harmonicalpha', { mode: 'lexical', limit: '2' });
+  assert.deepEqual(new Set(words.hits.map(({ id }) => id)), new Set([a.id, b.id]));
+  const diverse = await search(t, 'harmonicalpha', { limit: '2' });
+  assert.equal(diverse.total, 3);
+  assert.equal(diverse.hits[0]?.id, words.hits[0]?.id);
+  assert.equal(diverse.hits[1]?.id, unique.id);
+  t.messages.remove(related.id, owner.id);
+  assert.equal((await inspectTree(t, 'vega-cache_v2')).query?.entities.length, 0, 'prune an entity after its last declaration is removed');
+  assert.deepEqual((await search(t, 'clockdrift')).hits.map(({ id }) => id), [seed.id]);
+  await t.close();
+});
+
+test('switching back reconciles old cards, deletions, direct file writes and notes before queries see the index', async () => {
+  const index = new Map<string, MemoryDoc>();
+  const observed: { turn: TurnRecord; message?: Message }[] = [];
+  const secondary: MemoryEngine = {
+    id: 'alternate', title: 'Alternate', about: 'Independent fixture', manageUrl: '/memory-ui/alternate/',
+    open() {}, needsRebuild: () => !index.size, fingerprints: () => new Map([...index].map(([id, doc]) => [id, doc.fingerprint])),
+    async rebuild(docs) { index.clear(); for await (const doc of docs) index.set(doc.id, doc); },
+    upsert(docs) { for (const doc of docs) index.set(doc.id, doc); },
+    remove(ids) { for (const id of ids) index.delete(id); },
+    removeTopic(topicId) { for (const [id, doc] of index) if (doc.topicId === topicId) index.delete(id); },
+    modes: () => [{ id: 'alternate', label: 'Alternate' }],
+    async search(query, { mode }) {
+      assert.equal(mode, 'alternate', 'the shell routes the default declared by the selected engine');
+      const hits = [...index.values()].filter((doc) => doc.text.includes(query));
+      return { by: 'alternate', total: hits.length, hits };
+    },
+    status: () => ({ state: 'ready', label: 'Ready' }),
+    onTurnEnded: (payload) => { observed.push(payload); },
+  };
+  type Pause = { topicId: string; enter(): void; resume: Promise<void> };
+  let pause: Pause | undefined;
+  const extension: Plugin = {
+    name: 'test-memory-engine',
+    start(ctx) {
+      ctx.hook('memory.engines', () => secondary);
+      ctx.hook('memory.sources', () => ({
+        async docs(topicId) {
+          const gate = pause;
+          if (gate?.topicId === topicId) {
+            pause = undefined;
+            gate.enter();
+            await gate.resume;
+          }
+          return [];
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [extension]);
+  const memory = t.host.runtime.get('memory');
+  await selectMemory(t, 'fts-tree');
+  const root = t.topics.create({ title: 'Memory root' });
+  const child = t.topics.create({ title: 'Pinned child', parentId: root.id });
+  t.topics.update(child.id, { pinned: true });
+  const cards = t.host.runtime.get('cards');
+  consumeCards(t, 'fixture', () => undefined);
+  const { sender } = await registerTestNotifier(t, 'fixture');
+  const card = cards.send({ topicId: child.id, from: sender, card: { kind: 'choice', title: 'Old card', options: [{ label: 'One' }, { label: 'Two' }] } });
+  const discard = t.messages.publish({ topicId: child.id, from: owner, content: 'erasebefore' });
+  const concurrentDiscard = t.messages.publish({ topicId: child.id, from: owner, content: 'eraseduring' });
+  const edited = t.messages.publish({ topicId: child.id, from: owner, content: 'messagebefore' });
+  const note = await memory.saveNote({ text: 'notebefore', who: 'Tester', topicId: child.id });
+  const editedFile = join(child.dir, 'artifacts', 'decision.md');
+  writeFileSync(editedFile, 'filebefore');
+  writeFileSync(join(child.dir, 'artifacts', 'removed.txt'), 'removefile');
+  await memory.rebuild();
+  assert.equal((await memory.search('filebefore')).hits[0]?.kind, 'file');
+  assert.match((await memory.get(card.id))!.text, /等答复/);
+  assert.ok(existsSync(join(t.home, 'plugins', 'memory', 'engines', 'fts-tree', 'index.db')));
+
+  const select = (id: string) => json(t, '/api/memory/engine', 'POST', { id });
+  await select('alternate');
+  assert.equal(readPluginSettings(t.home, 'memory').engine, 'alternate');
+  assert.equal((await search(t, 'notebefore')).by, 'alternate');
+  const question = card.parts[0];
+  assert.equal(question?.type, 'card');
+  const answered = cards.answer(card.id, owner.id, { rev: question.rev, text: 'cardanswered' });
+  assert.equal(answered.id, card.id);
+  assert.equal(answered.seq, card.seq);
+  t.messages.remove(discard.id, owner.id);
+  unlinkSync(join(child.dir, 'artifacts', 'removed.txt'));
+  writeFileSync(editedFile, 'fileoffline');
+  await memory.updateNote(note.id, { text: 'notedoffline', baseVersion: 1 });
+  const payload = ended(t, answered);
+  await memory.search('cardanswered');
+  assert.deepEqual(observed, [payload]);
+
+  // The pinned child has already streamed when the root's page hook pauses reconciliation.
+  const entered = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  pause = { topicId: root.id, enter: entered.resolve, resume: resume.promise };
+  const switching = select('fts-tree');
+  await entered.promise;
+  const staleRebuild = assert.rejects(
+    t.host.runtime.get('entry').invoke('memory.rebuild', { engineId: 'alternate' }),
+    { status: 409 },
+  );
+  let queried = false;
+  const waiting = search(t, 'wireduring').then((result) => { queried = true; return result; });
+  try {
+    assert.equal((await memory.status()).sync.state, 'syncing');
+    assert.equal(queried, false);
+    writeFileSync(editedFile, '# Current\nwireduring');
+    t.messages.remove(concurrentDiscard.id, owner.id);
+    t.messages.revise(edited.id, { content: 'wireduring', parts: [] });
+    await memory.updateNote(note.id, { text: 'wireduring', baseVersion: 2 });
+    ended(t, edited, root.id);
+    ended(t, edited);
+  } finally {
+    resume.resolve();
+  }
+  await switching;
+  await staleRebuild;
+  const afterSwitch = await waiting;
+  assert.deepEqual(afterSwitch.hits.map((hit) => hit.kind).sort(), ['file', 'message', 'note']);
+  const fileId = afterSwitch.hits.find((hit) => hit.kind === 'file')!.id;
+  for (const missing of [discard.id, concurrentDiscard.id, 'filebefore', 'fileoffline', 'notedoffline', 'removefile', 'messagebefore']) {
+    assert.equal((await memory.search(missing)).total, 0, missing);
+  }
+  assert.equal(await memory.get(discard.id), undefined);
+  const ids = [card.id, edited.id, note.id, fileId];
+  const source = () => Promise.all(ids.map((id) => memory.get(id, { history: true })));
+  const originals = await source();
+  assert.match(originals[0]!.text, /cardanswered/);
+  assert.deepEqual(originals[2]!.history?.map((version) => version.version), [1, 2, 3]);
+  assert.match(originals[3]!.text, /wireduring/);
+  await json(t, '/api/memory/rebuild', 'POST', { engineId: 'fts-tree' });
+  assert.deepEqual(await search(t, 'wireduring'), afterSwitch);
+  assert.deepEqual(await source(), originals);
+  await t.close(true);
+
+  const reopened = await testHost(t.home);
+  assert.deepEqual(await search(reopened, 'wireduring'), afterSwitch);
+  await reopened.close();
+});
+
+test('the corpus follows topic moves, formal references, archive, soft delete and undo', async () => {
+  const t = await testHost();
+  const memory = t.host.runtime.get('memory');
+  const parent = t.topics.create({ title: 'Original parent' });
+  const target = t.topics.create({ title: 'Referenced topic', refs: [{ path: t.home }] });
+  const child = t.topics.create({ title: 'LifeCycleMarker', parentId: parent.id, summary: 'LifeCycleMarker summary', refs: [{ topicId: target.id }] });
+  const message = t.messages.publish({ topicId: child.id, from: owner, content: 'LifeCycleMarker message' });
+  const note = await memory.saveNote({ text: 'LifeCycleMarker note', who: 'Tester', topicId: child.id });
+  writeFileSync(join(child.dir, 'artifacts', 'kept.txt'), 'LifeCycleMarker file');
+  writeFileSync(join(child.dir, 'artifacts', '.hidden.md'), 'notpublic');
+  writeFileSync(join(child.dir, 'artifacts', 'oversize.txt'), 'x'.repeat(512 * 1024) + 'notpublic');
+  mkdirSync(join(child.dir, 'handoff'));
+  writeFileSync(join(child.dir, 'handoff', 'member.md'), 'notpublic');
+  t.messages.publish({ topicId: child.id, from: { kind: 'system', id: 'test' }, content: 'notpublic' });
+  t.messages.publish({ topicId: child.id, from: owner, content: '  ' });
+  await memory.rebuild();
+  assert.equal((await memory.search('notpublic')).total, 0);
+  assert.equal((await memory.search('LifeCycleMarker', { kinds: ['message'] })).total, 1);
+
+  t.topics.update(child.id, { parentId: target.id, tags: ['moved'] });
+  const moved = await memory.search('LifeCycleMarker', { scope: 'subtree', topicId: target.id });
+  assert.deepEqual([...new Set(moved.hits.map((hit) => hit.kind))].sort(), ['file', 'message', 'note', 'page', 'topic']);
+  assert.ok(moved.hits.filter((hit) => hit.topicId === child.id).every((hit) => hit.path === 'Referenced topic › LifeCycleMarker'));
+  const exact = await memory.search(child.id);
+  assert.deepEqual(exact.hits.map((hit) => hit.id), ['topic:' + child.id]);
+  const doc = await memory.get(exact.hits[0]!.id);
+  assert.deepEqual(doc?.meta, { parentId: target.id, dirRefs: [t.home], topicRefs: [target.id], archivedAt: null });
+  assert.deepEqual(doc?.tags, ['moved']);
+
+  const options = { scope: 'topic', topicId: child.id, mode: 'lexical' } as const;
+  const beforeArchive = await memory.search('LifeCycleMarker', options);
+  assert.equal(new Set(beforeArchive.hits.map(({ kind }) => kind)).size, 5);
+  t.topics.archive(child.id);
+  assert.equal((await memory.search('LifeCycleMarker', options)).total, beforeArchive.total);
+  assert.ok((await memory.get('topic:' + child.id))?.meta?.archivedAt);
+  assert.equal((await request(t, '/api/memory/notes/' + note.id, 'PATCH', { text: 'read-only' })).status, 409);
+  assert.equal((await request(t, '/api/memory/notes/' + note.id, 'DELETE')).status, 409);
+  t.topics.unarchive(child.id);
+
+  t.topics.remove(child.id);
+  assert.deepEqual((await memory.search('LifeCycleMarker')).hits.filter((hit) => hit.topicId === child.id), []);
+  assert.equal(await memory.get(message.id), undefined);
+  assert.equal(await memory.get(note.id), undefined);
+  assert.equal((await json<MemoryNote[]>(t, '/api/memory/notes')).some((one) => one.id === note.id), false);
+  t.topics.undo(t.topics.log()[0]!.id);
+  assert.equal((await memory.search('LifeCycleMarker', options)).total, beforeArchive.total);
+  assert.equal((await memory.get(message.id))?.text, 'LifeCycleMarker message');
+  await t.close();
+});
+
+test('memory MCP results are bounded and link to current sources without advancing read cursors', async () => {
+  const t = await testHost();
+  t.a2a.hold(true);
+  const memory = t.host.runtime.get('memory');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const root = t.topics.create({ title: 'Root' });
+  const child = t.topics.create({ title: 'Child', parentId: root.id });
+  const other = t.topics.create({ title: 'Elsewhere' });
+  const thread = t.messages.publish({ topicId: child.id, from: owner, content: 'Floor opening' });
+  const before = t.messages.publish({ topicId: child.id, from: owner, content: 'Before in this floor', thread: thread.id });
+  const long = '找得到 ' + '证'.repeat(400);
+  const asked = t.a2a.send({ topicId: child.id, from: owner, content: long, replyTo: before.id, targets: [ann.id] }).message;
+  assert.equal(asked.thread, thread.id);
+  t.messages.publish({ topicId: child.id, from: owner, content: 'Interleaving main line' });
+  const after = t.messages.publish({ topicId: child.id, from: owner, content: 'After in this floor', thread: thread.id });
+  t.messages.publish({ topicId: other.id, from: owner, content: '找得到 elsewhere' });
+  writeFileSync(join(child.dir, 'artifacts', '案卷.md'), 'line\n'.repeat(110) + 'latekeyword');
+  const plan = await t.host.runtime.get('entry').invoke('plans.note', {
+    topic: child.id, title: 'Try it later', doc: { resource: `res:topic/${child.id}/artifacts/${encodeURIComponent('案卷.md')}` },
+  }) as { id: string };
+  await memory.rebuild();
+
+  const rpc = await mcp(t, root.id, ann);
+  const tools = (await rpc('tools/list', {})).tools!;
+  const call = async (name: string, args: object) => (await rpc('tools/call', { name, arguments: args })).content![0]!.text;
+  assert.deepEqual(tools.map(({ name }) => name).filter((name) => name.startsWith('memory_')).sort(), ['memory_get', 'memory_note', 'memory_search', 'memory_update']);
+  const match = await call('memory_search', { query: '找得到', mode: 'lexical', scope: 'subtree', kinds: ['message'], since: '2000-01-01', until: '2099-12-31' });
+  assert.match(match, /^检索方式：lexical/);
+  const unsupported = await rpc('tools/call', { name: 'memory_search', arguments: { query: '找得到', mode: 'semantic' } });
+  assert.equal(unsupported.isError, true);
+  assert.match(unsupported.content![0]!.text, /semantic.*可用模式：graph、lexical/);
+  assert.match(match, new RegExp(`#chat-${child.id}/${asked.id}`));
+  assert.match(match, /共 1 条，显示 1 条/);
+  assert.ok(match.split('\n').find((line) => line.startsWith('找得到'))!.length <= 300);
+  assert.match(await call('memory_search', { query: '找得到', since: '2099-01-01' }), /共 0 条/);
+  assert.match(await call('memory_search', { query: '找得到', until: '2000-01-01' }), /共 0 条/);
+  assert.match(await call('memory_search', { query: '找得到', scope: 'topic' }), /共 0 条/);
+  const result = JSON.parse(await call('memory_get', { id: asked.id, context: true })) as MemoryRead;
+  assert.equal(result.text, long);
+  assert.equal(result.context?.before?.id, before.id);
+  assert.equal(result.context?.after?.id, after.id);
+  assert.ok(t.a2a.unread(child.id).some(({ messageId, memberId }) => messageId === asked.id && memberId === ann.id));
+  await call('message_get', { ids: [asked.id] });
+  assert.ok(t.a2a.unread(child.id).some(({ messageId }) => messageId === asked.id), 'message_get from another topic is read-only');
+  const childRpc = await mcp(t, child.id, ann);
+  await childRpc('tools/call', { name: 'message_get', arguments: { ids: [asked.id] } });
+  assert.ok(!t.a2a.unread(child.id).some(({ messageId }) => messageId === asked.id), 'the same address via message_get in its own topic does mark it read');
+
+  const file = (await memory.search('latekeyword')).hits[0]!;
+  assert.equal(file.where.file, 'artifacts/案卷.md');
+  assert.equal(file.where.endLine, 111);
+  assert.equal((await memory.search('artifacts/案卷.md')).hits[0]?.id, file.id);
+  assert.equal((await memory.search(plan.id)).hits[0]?.where.url, '#plans/' + plan.id);
+  assert.equal((await memory.search(asked.id)).hits[0]?.id, asked.id);
+  for (let i = 0; i < 21; i++) t.messages.publish({ topicId: child.id, from: owner, content: `limitmarker ${i}` });
+  assert.match(await call('memory_search', { query: 'limitmarker' }), /共 21 条，显示 6 条/);
+  assert.match(await call('memory_search', { query: 'limitmarker', limit: 25 }), /共 21 条，显示 20 条/);
+
+  const saved = await call('memory_note', { text: 'longterm', title: 'Procedure', tags: ['evidence'], global: true });
+  const id = saved.match(/note_[\w-]+/)![0];
+  const update = (args: object) => call('memory_update', { id, ...args });
+  const second = JSON.parse(await update({ text: 'correctedterm', baseVersion: 1 })) as { conflict: boolean; note: MemoryNote };
+  assert.equal(second.note.version, 2);
+  const conflict = JSON.parse(await update({ text: 'stale', baseVersion: 1 })) as { conflict: boolean; note: MemoryNote };
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.note.version, 2);
+  assert.equal(conflict.note.text, 'correctedterm');
+  assert.equal(conflict.note.source?.topicId, root.id);
+  assert.equal(conflict.note.topicId, null);
+  await update({ state: 'retired', reason: 'outdated' });
+  assert.match(await call('memory_search', { query: 'correctedterm' }), /共 0 条/);
+  assert.match(await call('memory_search', { query: 'correctedterm', includeRetired: true }), /共 1 条/);
+  const history = JSON.parse(await call('memory_get', { id, history: true })) as MemoryNote & { history: MemoryNote[] };
+  assert.deepEqual(history.history.map((one) => one.text), ['longterm', 'correctedterm', 'correctedterm']);
+  const listed = JSON.parse(await call('host_invoke', { name: 'memory.list', args: { state: 'retired' } })) as MemoryNote[];
+  assert.deepEqual(listed.map((one) => one.id), [id]);
+
+  const inChild = await mcp(t, child.id, ann);
+  t.a2a.hold(false);
+  const prompt = t.say(child.id, `${mention('ann')} 记录这个决定\n!slow 300`).message;
+  await until(() => t.a2a.live(child.id).some((turn) => turn.read.includes(prompt.id)), 'the member to start the turn');
+  const reply = await inChild('tools/call', { name: 'memory_note', arguments: { text: 'A note taken during the turn' } });
+  const noted = await memory.get(reply.content![0]!.text.match(/note_[\w-]+/)![0]);
+  assert.deepEqual(noted?.note?.source, { topicId: child.id, messageId: prompt.id });
+  await t.close();
+});
+
+test('note compaction exposes deduplicated history and forget rewrites all segments', () => {
+  const dir = testDirectory('notes-');
+  const path = join(dir, 'notes.jsonl');
+  const store = new NoteStore(() => path, 400);
+  const original = store.add({ text: 'First note', topicId: null, who: 'Tester' });
+  const other = store.add({ text: 'Keep this one', topicId: null, who: 'Tester' });
+  let note = original;
+  for (const phrase of ['second', 'third', 'fourth']) {
+    note = store.update(note, { text: phrase + ' '.repeat(42) + 'v', baseVersion: note.version }).note;
+  }
+  assert.ok(readdirSync(dir).filter((file) => file.startsWith('notes.archive-')).length >= 2);
+  assert.equal(readFileSync(path, 'utf8').split('\n').filter((row) => row.includes(original.id)).length, 1);
+  const restarted = new NoteStore(() => path, 400);
+  assert.deepEqual([...restarted.forTopic(null)].map((one) => one.id).sort(), [original.id, other.id].sort());
+  const live = restarted.get(note.id)!;
+  assert.equal(live.version, 4);
+  assert.deepEqual(restarted.history(live).map((one) => one.version), [1, 2, 3, 4]);
+  restarted.forget(live);
+  for (const file of readdirSync(dir)) {
+    assert.match(file, /^notes(?:\.archive-.+)?\.jsonl$/);
+    assert.doesNotMatch(readFileSync(join(dir, file), 'utf8'), /First note|fourth/);
+  }
+  assert.deepEqual([...restarted.forTopic(null)], [other]);
+});
+
+test('fts-tree uses WAL mode and incremental flushes yield to the event loop', async (ctx) => {
+  const index = new Map<string, MemoryDoc>();
+  const delay = new Int32Array(new SharedArrayBuffer(4));
+  let slow = false;
+  let upserts = 0;
+  const engine: MemoryEngine = {
+    id: 'slow-sync', title: 'Slow Sync', about: 'Synchronous write fixture',
+    open() {}, needsRebuild: () => !index.size, fingerprints: () => new Map([...index].map(([id, doc]) => [id, doc.fingerprint])),
+    async rebuild(docs) { index.clear(); for await (const doc of docs) index.set(doc.id, doc); },
+    upsert(docs) {
+      if (slow) {
+        Atomics.wait(delay, 0, 0, 25);
+        upserts++;
+      }
+      for (const doc of docs) index.set(doc.id, doc);
+    },
+    remove(ids) { for (const id of ids) index.delete(id); },
+    removeTopic(topicId) { for (const [id, doc] of index) if (doc.topicId === topicId) index.delete(id); },
+    modes: () => [{ id: 'slow-sync', label: 'Slow Sync' }],
+    async search(query) {
+      const hits = [...index.values()].filter((doc) => doc.text.includes(query));
+      return { by: 'slow-sync', total: hits.length, hits };
+    },
+    status: () => ({ state: 'ready', label: 'Ready' }),
+  };
+  const t = await testHost(undefined, [{
+    name: 'slow-sync-engine',
+    start(pluginCtx) { pluginCtx.hook('memory.engines', () => engine); },
+  }]);
+  ctx.after(() => t.close());
+  await t.host.runtime.get('memory').rebuild();
+  const db = new DatabaseSync(join(t.home, 'plugins', 'memory', 'engines', 'fts-tree', 'index.db'), { readOnly: true });
+  try {
+    assert.equal((db.prepare('PRAGMA journal_mode').get() as { journal_mode: string }).journal_mode, 'wal');
+  } finally {
+    db.close();
+  }
+
+  await json(t, '/api/memory/engine', 'POST', { id: 'slow-sync' });
+  const topic = t.topics.create({ title: 'Yield check' });
+  await search(t, 'Yield check');
+  await json(t, '/api/topics');
+
+  const count = 8;
+  slow = true;
+  for (let i = 0; i < count; i++) {
+    t.messages.publish({ topicId: topic.id, from: owner, content: `yieldmarker-${i}` });
+  }
+  let upsertsAtImmediate = -1;
+  const immediate = new Promise<void>((resolve) => setImmediate(() => {
+    upsertsAtImmediate = upserts;
+    resolve();
+  }));
+  let upsertsAtHttp = -1;
+  const httpRequest = json(t, '/api/topics').then(() => { upsertsAtHttp = upserts; });
+  await Promise.all([immediate, httpRequest]);
+  assert.ok(upsertsAtImmediate > 0 && upsertsAtImmediate < count, `expected setImmediate before all ${count} upserts finished, got ${upsertsAtImmediate}`);
+  assert.ok(upsertsAtHttp < count, `expected HTTP response before all ${count} upserts finished, got ${upsertsAtHttp}`);
+
+  const found = await search(t, `yieldmarker-${count - 1}`);
+  assert.equal(found.total, 1);
+  assert.equal(upserts, count);
+});

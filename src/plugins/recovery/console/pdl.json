@@ -1,0 +1,50 @@
+{
+  "views": {
+    "ops.recovery": {
+      "vm": "plugin:recovery/status",
+      "blocks": [
+        {
+          "type": "section", "title": "t:opsRecovery.title",
+          "blocks": [
+            { "type": "empty", "text": "t:opsRecovery.loading", "when": "$.loading" },
+            {
+              "type": "notice", "tone": "warn", "text": "$.error", "when": "$.error",
+              "action": { "type": "button", "label": "t:opsRecovery.reload", "act": "plugin:recovery/reload" }
+            },
+            {
+              "type": "settings", "from": "$.status", "when": "$.status",
+              "row": {
+                "label": "@k",
+                "ctls": [{ "type": "text", "variant": "value", "text": "@v", "tone": "@tone" }]
+              }
+            },
+            {
+              "type": "list", "id": "ops-recovery-pending", "from": "$.items", "when": "$.hasItems",
+              "row": {
+                "layout": "two", "key": "@id", "title": "@topic", "sub": "@sub",
+                "act": "hlGo", "args": { "a": "@address" }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "inserts": [
+    {
+      "id": "recovery-panel", "anchor": "ops.panels.performance", "at": "inside", "priority": 30,
+      "node": { "type": "box", "blocks": [{ "type": "view", "id": "ops.recovery" }] }
+    }
+  ],
+  "ns": "opsRecovery",
+  "i18n": {
+    "zh": {
+      "title": "异常恢复（全局）", "loading": "正在读取恢复状态", "reload": "重新读取", "network": "网络状态",
+      "outage": "等待网络恢复", "ready": "未处于恢复等待", "pending": "等待重试的回复", "last": "最近检测", "next": "下次检测"
+    },
+    "en": {
+      "title": "Global recovery", "loading": "Loading recovery status", "reload": "Reload", "network": "Network status",
+      "outage": "Waiting for connectivity", "ready": "No recovery waiting", "pending": "Replies awaiting retry", "last": "Last check", "next": "Next check"
+    }
+  }
+}

@@ -1,0 +1,590 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { basename, join } from 'node:path';
+import { test } from 'node:test';
+import { openHome } from '../src/core/home.ts';
+import { topicPathResource } from '../src/core/resource.ts';
+import { startChild } from '../src/core/spawn.ts';
+import type { storageInventory } from '../src/core/storage-inventory.ts';
+import { testDirectory, testHost, until } from './helpers.ts';
+
+const DAY = 86_400_000;
+const ago = (path: string, ms: number) => {
+  const at = new Date(Date.now() - ms);
+  utimesSync(path, at, at);
+};
+const json = (method: string, value: unknown) => ({
+  method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(value),
+});
+async function inventory(url: string) {
+  const res = await fetch(`${url}/api/host/storage`);
+  assert.equal(res.status, 200);
+  return await res.json() as Awaited<ReturnType<typeof storageInventory>>;
+}
+
+test('startup and later writes rotate host.log while preserving records and obeying live retention', async () => {
+  const home = openHome(['--home', testDirectory('hostlet-log-')]);
+  const { logs, hostLog } = home.storage.paths;
+  writeFileSync(hostLog, 'legacy record\n');
+  ago(hostLog, DAY);
+  const startupExpired = join(logs, `host.log.${Date.now() - 31 * DAY}.123456789abc`);
+  writeFileSync(startupExpired, 'expired before the host starts');
+  let t = await testHost(home.root);
+  const retention = () => {
+    const { cacheIdleDays, logKeepDays } = t.host.home.storage.retention();
+    return [cacheIdleDays, logKeepDays];
+  };
+  assert.deepEqual(retention(), [7, 30]);
+  assert.ok(!existsSync(startupExpired));
+  const report = (message: string) => fetch(`${t.host.url}/api/console/report`, json('POST', { kind: 'request', message }));
+  const archives = () => readdirSync(logs).filter((name) => name.startsWith('host.log.'));
+  const [legacy] = archives();
+  assert.ok(legacy);
+  assert.equal(readFileSync(join(logs, legacy), 'utf8'), 'legacy record\n');
+
+  const old = join(logs, legacy.replace(/\.\d{13}\./, `.${Date.now() - 40 * DAY}.`));
+  renameSync(join(logs, legacy), old);
+  const unrelated = join(logs, 'user.log');
+  writeFileSync(unrelated, 'keep');
+  assert.equal((await report('before size rotation')).status, 200);
+  truncateSync(hostLog, t.host.home.storage.retention().logRotateBytes - 1);
+  assert.equal((await report('after size rotation')).status, 200);
+  assert.match(readFileSync(hostLog, 'utf8'), /after size rotation/);
+  const rolled = archives().filter((name) => name !== basename(old));
+  assert.equal(rolled.length, 1);
+  assert.match(readFileSync(join(logs, rolled[0]!), 'utf8').slice(0, 4096), /before size rotation/);
+
+  ago(hostLog, DAY);
+  assert.equal((await report('after daily rotation')).status, 200);
+  assert.match(readFileSync(hostLog, 'utf8'), /after daily rotation/);
+  assert.ok(archives().filter((name) => name !== basename(old)).some((name) => readFileSync(join(logs, name), 'utf8').includes('after size rotation')));
+  const set = (key: string, value: unknown) => fetch(`${t.host.url}/api/config`, json('PUT', { scope: 'settings', updates: { [key]: value } }));
+  const setLogs = (value: unknown) => set('storage.logKeepDays', value);
+  assert.equal((await set('storage.cacheIdleDays', 12)).status, 200);
+  assert.ok(existsSync(old), 'saving cache retention only sweeps the cache');
+  await t.host.home.storage.cacheFile('test', 'retention').refresh(async () => ['tool']);
+  const cache = join(home.storage.paths.cache, readdirSync(home.storage.paths.cache)[0]!);
+  ago(cache, 13 * DAY);
+  assert.equal((await setLogs(0)).status, 200);
+  assert.ok(existsSync(cache), 'saving log retention only sweeps old logs');
+  assert.equal((await setLogs(-1)).status, 400);
+  assert.equal((await setLogs('not-a-number')).status, 400);
+  await t.close(true);
+  t = await testHost(home.root);
+  assert.deepEqual(retention(), [12, 0], 'explicit zero and a custom cache lifetime survive restart');
+  assert.ok(!existsSync(cache));
+  assert.ok(existsSync(old), 'zero keeps rotated archives');
+  assert.equal((await setLogs(30)).status, 200);
+  assert.equal((await setLogs(30)).status, 200);
+  assert.ok(!existsSync(old));
+  assert.ok(existsSync(unrelated));
+  assert.equal(archives().length, 2, 'both fresh volumes are still readable');
+  await t.close();
+});
+
+test('temporary inventory measures occupancy and only cleans the confirmed aged owned set', async () => {
+  const t = await testHost();
+  const { tmp } = t.host.home.storage.paths;
+  const child = startChild(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: t.home, onLine() {} });
+  try {
+    const createAbandoned = (pid?: number) => execFileSync(process.execPath, ['--conditions=source', '--input-type=module', '-e', `
+      import { openHome } from ${JSON.stringify(new URL('../src/core/home.ts', import.meta.url).href)};
+      import { writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      const temp = openHome(['--home', process.argv[1]]).storage.temporary('trial-fixture');
+      if (process.argv[2]) temp.track(Number(process.argv[2]));
+      writeFileSync(join(temp.path, 'sample'), 'orphan');
+      console.log(temp.path);
+    `, t.home, ...(pid === undefined ? [] : [String(pid)])], { encoding: 'utf8' }).trim();
+    const aged = createAbandoned();
+    const held = createAbandoned(child.pid);
+    const young = createAbandoned();
+    const active = t.host.home.storage.temporary('active-fixture');
+    const unregistered = join(tmp, basename(aged).replace('trial-fixture', 'manual'));
+    mkdirSync(unregistered);
+    writeFileSync(join(unregistered, 'other'), 'mine');
+
+    const topic = t.topics.create({ title: 'a topic with a development workspace' });
+    const project = join(topic.dir, 'tmp', 'project');
+    mkdirSync(project);
+    const source = join(project, 'working.ts');
+    writeFileSync(source, 'in progress');
+    symlinkSync(source, join(aged, 'outside'));
+    symlinkSync(project, join(tmp, basename(aged).replace('trial-fixture', 'linked')), 'dir');
+    for (const dir of [aged, held, active.path, unregistered, project]) ago(dir, DAY);
+
+    const tmpReport = async () => {
+      const report = await inventory(t.host.url);
+      return { bytes: report.areas.find((area) => area.path === 'tmp')!.bytes, reclaimable: report.categories.cache.kinds.tmp! };
+    };
+    for (let i = 0; i < 2; i++) {
+      const { bytes, reclaimable } = await tmpReport();
+      assert.equal(bytes, 22, 'only direct file contents count, even when a link points to a second copy');
+      assert.deepEqual([reclaimable.files, reclaimable.bytes], [1, 6]);
+      assert.equal(readFileSync(join(aged, 'sample'), 'utf8'), 'orphan');
+    }
+    const clean = (revision: string) => fetch(`${t.host.url}/api/host/storage/clean`, json('POST', { area: 'tmp', revision }));
+    const before = (await tmpReport()).reclaimable.revision!;
+    writeFileSync(join(aged, 'sample'), 'changed orphan');
+    assert.equal((await clean(before)).status, 409);
+    assert.equal(readFileSync(join(aged, 'sample'), 'utf8'), 'changed orphan');
+    const after = (await tmpReport()).reclaimable.revision!;
+    assert.notEqual(before, after);
+    const removed = await clean(after);
+    assert.equal(removed.status, 200);
+    assert.deepEqual(await removed.json(), { removed: 1, failed: 0 });
+    assert.equal((await clean(after)).status, 409);
+    const sweep = () => t.host.home.storage.maintain();
+    sweep();
+    sweep();
+    assert.ok(!existsSync(aged));
+    for (const dir of [held, young, active.path, unregistered]) assert.ok(existsSync(dir), dir);
+    assert.equal(readFileSync(source, 'utf8'), 'in progress');
+    await child.stop();
+    // The child's pipes can close before the OS reaps the rest of its process group.
+    await until(() => t.host.home.storage.cleanupPreviews().get('tmp')?.files === 1, 'the held directory to become reclaimable');
+    sweep();
+    assert.ok(!existsSync(held), 'reclaimed after the orphan process group exits');
+    active.release();
+    assert.ok(!existsSync(active.path));
+  } finally {
+    await child.stop();
+    await t.close();
+  }
+});
+
+test('inventory separates the configured topics root and groups host data into categories', async () => {
+  const home = testDirectory('hostlet-inventory-');
+  const topicsDir = testDirectory('hostlet-inventory-topics-');
+  writeFileSync(join(home, '.env'), `HOSTLET_TOPICS_DIR=${topicsDir}\n`);
+  const t = await testHost(home);
+  const parent = t.topics.create({ title: 'Parent' });
+  const child = t.topics.create({ title: 'Child', parentId: parent.id });
+  assert.equal(child.dir, join(topicsDir, child.id));
+  mkdirSync(join(child.dir, 'attachments'));
+  writeFileSync(join(parent.dir, 'artifacts', 'research'), 'parent contents');
+  writeFileSync(join(child.dir, 'tmp', 'scratch'), 'child contents');
+  writeFileSync(join(child.dir, 'attachments', 'shot'), 'attachment');
+  writeFileSync(join(topicsDir, 'unassigned'), 'misc');
+  const outside = join(testDirectory('hostlet-inventory-external-'), 'outside');
+  writeFileSync(outside, 'outside file');
+  symlinkSync(outside, join(child.dir, 'artifacts', 'external'));
+  symlinkSync(topicsDir, join(home, 'outside-topics'), 'dir');
+  mkdirSync(join(home, 'backups'));
+  mkdirSync(join(home, 'plugins', 'fixture'));
+  writeFileSync(join(home, 'backups', 'saved'), 'backup');
+  writeFileSync(join(home, 'plugins', 'fixture', 'data'), 'plugin data');
+  // A volume rotated an hour ago is far inside the 30-day retention, yet the owner may clean it by hand.
+  const rotated = join(home, 'logs', `host.log.${Date.now() - 3_600_000}.0123456789ab`);
+  writeFileSync(rotated, 'old log lines');
+  const report = await inventory(t.host.url);
+  const logs = report.categories.cache.kinds.logs!;
+  assert.deepEqual([logs.files, logs.bytes], [1, 13]);
+  const cleaned = await fetch(`${t.host.url}/api/host/storage/clean`, json('POST', { area: 'logs', revision: logs.revision }));
+  assert.deepEqual(await cleaned.json(), { removed: 1, failed: 0 });
+  assert.ok(!existsSync(rotated) && existsSync(join(home, 'logs', 'host.log')), 'the live log stays');
+  const leaf = report.topics.find((row) => row.id === child.id)!;
+  assert.deepEqual(leaf.path, ['Parent']);
+  assert.equal(leaf.reclaimable.bytes, 24);
+  assert.equal(leaf.categories.file.bytes, 24);
+  assert.equal(leaf.items.map((item) => item.path).sort().join(','), 'attachments/shot,tmp/scratch');
+  assert.equal(leaf.items.some((item) => item.path.startsWith('artifacts/')), false, 'artifacts and links are never offered');
+  const { categories } = report;
+  assert.ok(categories.topics.bytes >= report.topics.reduce((sum, row) => sum + row.usage.bytes, 4));
+  const byArea = new Map(report.areas.map((area) => [area.path, area]));
+  assert.equal(byArea.get('outside-topics')?.bytes, 0);
+  assert.equal(categories.backups.bytes, 6);
+  assert.deepEqual(categories.backups.items.map((item) => [item.name, item.isDir, item.bytes]), [['saved', false, 6]]);
+  assert.equal(byArea.get('plugins/fixture')?.bytes, 11);
+  assert.ok(byArea.get('hostlet.db')!.bytes > 0);
+  // "Other" is shown in parts: account directories, plugin data, databases, and what is left.
+  assert.ok(categories.plugins.bytes >= 11 && categories.database.bytes === byArea.get('hostlet.db')!.bytes + (byArea.get('data.db')?.bytes ?? 0));
+  const parts = [categories.other, categories.accounts, categories.plugins, categories.database, categories.cache, categories.backups];
+  assert.equal(parts.reduce((sum, part) => sum + part.bytes, 0), report.areas.reduce((sum, area) => sum + area.bytes, 0));
+  assert.equal(report.usage.bytes, parts.reduce((sum, part) => sum + part.bytes, 0) + categories.topics.bytes);
+  // The topics root sits in its own directory here, usually on the same disk: each disk counts only the Hostlet bytes on it.
+  assert.ok(report.disks.length >= 1 && report.disks.every((disk) => disk.total >= disk.free));
+  assert.equal(report.disks.reduce((sum, disk) => sum + disk.hostlet, 0), report.usage.bytes);
+  // Concurrent storage scans share a single in-flight pass instead of walking the filesystem twice.
+  const [first, second] = await Promise.all([inventory(t.host.url), inventory(t.host.url)]);
+  assert.equal(first.checkedAt, second.checkedAt);
+  await t.close();
+});
+
+test('topic cleanup groups by image/media/file, removes tmp directories whole (including .git/symlinks/empty dirs), never scans artifacts, and keeps protected files', async () => {
+  const t = await testHost();
+  const url = t.host.url;
+  const parent = t.topics.create({ title: 'Parent' });
+  const topic = t.topics.create({ title: 'Child', parentId: parent.id });
+  const archived = t.topics.create({ title: 'Archive' });
+  const changes: unknown[] = [];
+  t.watchPush('resource.changed', (change) => changes.push(change));
+  mkdirSync(join(topic.dir, 'attachments'), { recursive: true });
+  mkdirSync(join(topic.dir, 'tmp/worktree/.git'), { recursive: true });
+  mkdirSync(join(topic.dir, 'tmp/worktree/empty-dir'), { recursive: true });
+  mkdirSync(join(topic.dir, 'tmp/partial'), { recursive: true });
+  const file = (dir: string, path: string, text: string, days: number) => {
+    const at = join(dir, path);
+    writeFileSync(at, text);
+    ago(at, days * DAY);
+    return at;
+  };
+  const img = file(topic.dir, 'attachments/expired.png', '过期资料', 40);
+  const img2 = file(topic.dir, 'attachments/recent.png', 'recent', 2);
+  const clip = file(topic.dir, 'attachments/demo.mp4', 'video-bytes', 1);
+  const kept = file(topic.dir, 'attachments/kept.png', '保留', 40);
+  const rfc = file(topic.dir, 'artifacts/rfc.md', 'document', 40);
+  const artifactImg = file(topic.dir, 'artifacts/old.png', 'a formal output', 40);
+  const wtGit = file(topic.dir, 'tmp/worktree/.git/HEAD', 'ref: refs/heads/main\n', 5);
+  const wtCode = file(topic.dir, 'tmp/worktree/index.ts', 'export const ok = 1;\n', 5);
+  symlinkSync(wtCode, join(topic.dir, 'tmp/worktree/link.ts'));
+  const partialKeep = file(topic.dir, 'tmp/partial/keep.txt', 'stay', 5);
+  const partialDrop = file(topic.dir, 'tmp/partial/drop.txt', 'remove', 5);
+  mkdirSync(join(archived.dir, 'attachments'));
+  const archivedFile = file(archived.dir, 'attachments/archived.png', 'archived', 40);
+  t.topics.archive(archived.id);
+
+  const keptAddress = topicPathResource(topic.id, 'attachments/kept.png');
+  const partialKeepAddress = topicPathResource(topic.id, 'tmp/partial/keep.txt');
+  const scan = async () => {
+    const report = await inventory(url);
+    return { report, row: report.topics.find(({ id }) => id === topic.id)! };
+  };
+  const retain = (resource: string, on: boolean) => fetch(`${url}/api/topics/${topic.id}/files/retention`, json('PUT', { resource, on }));
+  assert.equal((await retain(keptAddress, true)).status, 200);
+  assert.equal((await retain(partialKeepAddress, true)).status, 200);
+
+  const before = (await scan()).row;
+  // Categorized into image / media / file; artifacts/ and retained files are never offered.
+  assert.equal(before.categories.image.files, 2);
+  assert.equal(before.categories.media.files, 1);
+  // tmp/worktree collapses into 1 whole-directory unit (with 2 regular files including .git/HEAD) + tmp/partial/drop.txt.
+  assert.equal(before.categories.file.units, 2);
+  assert.equal(before.categories.file.files, 3);
+  const wtItem = before.items.find((item) => item.path === 'tmp/worktree')!;
+  assert.equal(wtItem.isDir, true);
+  assert.equal(wtItem.retainable, false);
+  assert.equal(wtItem.files, 2);
+  assert.equal(before.items.some((item) => item.path.startsWith('artifacts/')), false);
+  assert.equal(before.items.some((item) => item.path === 'attachments/kept.png'), false);
+  assert.equal(before.items.some((item) => item.path === 'tmp/partial/keep.txt'), false);
+
+  const clean = (body: object) => fetch(url + '/api/host/storage/clean', json('POST', body));
+  const confirm = (scanned: Awaited<ReturnType<typeof scan>>, cats: ('image' | 'media' | 'file')[]) => clean({
+    topics: cats.map((category) => ({ topicId: topic.id, category, revision: scanned.row.categories[category].revision })),
+  });
+  assert.equal((await clean({})).status, 400);
+
+  // Adding a file or changing retention after scan causes a 409 and removes nothing.
+  let shown = await scan();
+  const copied = file(topic.dir, 'attachments/copied.png', 'copied', 40);
+  assert.equal((await confirm(shown, ['image'])).status, 409);
+  rmSync(copied);
+  shown = await scan();
+  assert.equal((await retain(keptAddress, false)).status, 200);
+  assert.equal((await confirm(shown, ['image'])).status, 409);
+  assert.ok([img, img2, kept].every(existsSync), 'nothing is removed when the set changed');
+  assert.equal((await retain(keptAddress, true)).status, 200);
+
+  // Replacing a file with another of the same path, size and mtime still changes version -> 409.
+  const same = file(topic.dir, 'attachments/same.png', 'first file', 40);
+  shown = await scan();
+  rmSync(same);
+  const swapped = file(topic.dir, 'attachments/same.png', 'other file', 40);
+  assert.equal(lstatSync(swapped).size, 10);
+  assert.equal((await confirm(shown, ['image'])).status, 409);
+  assert.ok([img, swapped].every(existsSync), 'nothing is removed when a file was replaced');
+  assert.equal(readFileSync(swapped, 'utf8'), 'other file');
+  rmSync(swapped);
+
+  // Single-topic clean of media item (with 409 check on stale version first).
+  shown = await scan();
+  const clipItem = shown.row.items.find((item) => item.path === 'attachments/demo.mp4')!;
+  assert.equal((await clean({ topicId: topic.id, items: [{ resource: clipItem.resource, version: 'stale' }] })).status, 409);
+  const mediaRes = await clean({ topicId: topic.id, items: [{ resource: clipItem.resource, version: clipItem.version }] });
+  assert.equal(mediaRes.status, 200);
+  assert.deepEqual(await mediaRes.json(), { removed: 1, files: 1, bytes: 11, failed: 0 });
+  assert.equal(existsSync(clip), false);
+
+  // Batch clean of file category removes tmp/worktree whole (including .git, symlink, empty dir) and tmp/partial/drop.txt.
+  shown = await scan();
+  const fileRes = await confirm(shown, ['file']);
+  assert.equal(fileRes.status, 200);
+  assert.deepEqual(await fileRes.json(), {
+    removed: 2,
+    files: 3,
+    bytes: Buffer.byteLength('ref: refs/heads/main\n') + Buffer.byteLength('export const ok = 1;\n') + Buffer.byteLength('remove'),
+    failed: 0,
+  });
+  assert.equal(existsSync(join(topic.dir, 'tmp/worktree')), false, 'whole directory including .git/symlinks/empty-dir is gone');
+  assert.equal(existsSync(partialDrop), false);
+  assert.ok([partialKeep, img, img2, kept, rfc, artifactImg, archivedFile].every(existsSync));
+
+  // Batch clean of image category removes both unprotected images.
+  shown = await scan();
+  const imgRes = await confirm(shown, ['image']);
+  assert.equal(imgRes.status, 200);
+  assert.deepEqual(await imgRes.json(), { removed: 2, files: 2, bytes: 18, failed: 0 });
+  assert.ok(![img, img2, wtGit].some(existsSync));
+  assert.ok([kept, partialKeep, rfc, artifactImg, archivedFile].every(existsSync));
+
+  const filesDir = realpathSync(join(topic.dir, 'attachments'));
+  assert.deepEqual(
+    changes.filter((change) => (change as { kind: string }).kind === 'deleted').map((change) => (change as { resource: string }).resource).sort(),
+    [
+      topicPathResource(topic.id, 'attachments/demo.mp4'),
+      topicPathResource(topic.id, 'attachments/expired.png'),
+      topicPathResource(topic.id, 'attachments/recent.png'),
+      topicPathResource(topic.id, 'tmp/partial/drop.txt'),
+      topicPathResource(topic.id, 'tmp/worktree'),
+    ],
+  );
+  assert.deepEqual(changes.find((change) => (change as { kind: string }).kind === 'retention'),
+    { kind: 'retention', topicId: topic.id, resource: keptAddress, entry: { path: join(filesDir, 'kept.png') } });
+
+  // Multi-topic batch isolates revision checks per topic: if one topic changes after scan, unchanged topics still clean cleanly.
+  mkdirSync(join(parent.dir, 'attachments'), { recursive: true });
+  const parentImg = file(parent.dir, 'attachments/parent.png', 'parent-img', 1);
+  const childImg = file(topic.dir, 'attachments/child.png', 'child-img', 1);
+  const multiReport = await inventory(url);
+  const parentRev = multiReport.topics.find((row) => row.id === parent.id)!.categories.image.revision!;
+  const childRev = multiReport.topics.find((row) => row.id === topic.id)!.categories.image.revision!;
+  // Modify child after scan while leaving parent untouched.
+  const childExtra = file(topic.dir, 'attachments/extra.png', 'extra', 0);
+  const multiRes = await clean({
+    topics: [
+      { topicId: parent.id, category: 'image', revision: parentRev },
+      { topicId: topic.id, category: 'image', revision: childRev },
+    ],
+  });
+  assert.equal(multiRes.status, 200);
+  assert.deepEqual(await multiRes.json(), { removed: 1, files: 1, bytes: 10, failed: 0, skippedTopics: 1 });
+  assert.equal(existsSync(parentImg), false, 'unchanged topic is cleaned');
+  assert.ok(existsSync(childImg) && existsSync(childExtra), 'changed topic is skipped untouched');
+  await t.close();
+});
+
+test('the real MCP probe cache survives restart, expires when idle and stays held during refresh', async (testing) => {
+  let calls = 0;
+  let pause: Promise<void> | undefined;
+  let resume: (() => void) | undefined;
+  const remote = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const { method, id } = JSON.parse(Buffer.concat(chunks).toString());
+    if (method === 'tools/list') {
+      calls += 1;
+      await pause;
+    }
+    res.end(JSON.stringify({ jsonrpc: '2.0', id, result: method === 'tools/list' ? { tools: [{ name: 'document', description: 'Fixture' }] } : {} }));
+  }).listen(0, '127.0.0.1');
+  testing.after(() => {
+    resume?.();
+    remote.closeAllConnections();
+    remote.close();
+  });
+  await once(remote, 'listening');
+  const addr = remote.address() as { port: number };
+  let t = await testHost();
+  const read = async () => (await (await fetch(`${t.host.url}/api/mcp`)).json() as { external: { tools?: unknown[] }[] }).external[0]?.tools;
+  const probe = () => fetch(`${t.host.url}/api/mcp/fixture/probe`, { method: 'POST' });
+  assert.equal((await fetch(`${t.host.url}/api/mcp`, json('POST', { name: 'fixture', target: `http://127.0.0.1:${addr.port}`, env: 'x-fixture=private' }))).status, 200);
+  assert.equal((await probe()).status, 200);
+  const dir = t.host.home.storage.paths.cache;
+  const [name] = readdirSync(dir);
+  assert.ok(name);
+  const file = join(dir, name);
+  const tools = [{ name: 'document', description: 'Fixture' }];
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), tools);
+  await t.close(true);
+  t = await testHost(t.home);
+  assert.deepEqual(await read(), tools);
+  assert.equal(calls, 1);
+
+  const keep = (days: number) => t.config.set('settings', 'storage.cacheIdleDays', days);
+  pause = new Promise((resolve) => { resume = resolve; });
+  const inFlight = probe();
+  await until(() => calls === 2, 'MCP refresh to start');
+  ago(file, 8 * DAY);
+  keep(7);
+  assert.ok(existsSync(file));
+  assert.equal(await read(), undefined, 'an expired entry is no longer shown while it is held for refresh');
+  resume!();
+  assert.equal((await inFlight).status, 200);
+  assert.deepEqual(await read(), tools);
+
+  ago(file, 8 * DAY);
+  keep(0);
+  assert.deepEqual(await read(), tools);
+  ago(file, 8 * DAY);
+  keep(7);
+  assert.ok(!existsSync(file));
+  assert.equal(await read(), undefined);
+  assert.equal((await probe()).status, 200);
+  assert.deepEqual(await read(), tools);
+  await t.close();
+});
+
+test('cacheFile.read refreshes idle mtime on the opened handle and refuses symlinks', async () => {
+  const home = openHome(['--home', testDirectory('hostlet-cache-read-')]);
+  home.storage.configure(() => ({ cacheIdleDays: 7, logKeepDays: 30 }));
+  const cache = home.storage.cacheFile<{ ok: boolean }>('probe', { target: 'fixture' });
+  await cache.refresh(async () => ({ ok: true }));
+  const [name] = readdirSync(home.storage.paths.cache);
+  assert.ok(name);
+  const file = join(home.storage.paths.cache, name);
+
+  ago(file, 5 * DAY);
+  const agedMtime = lstatSync(file).mtimeMs;
+  const beforeRead = Date.now();
+  assert.deepEqual(cache.read(), { ok: true });
+  assert.ok(lstatSync(file).mtimeMs >= beforeRead - 1000 && lstatSync(file).mtimeMs > agedMtime, 'reading refreshes mtime');
+
+  // A symlink in the cache directory is neither read nor touched.
+  const outside = join(testDirectory('hostlet-cache-target-'), 'secret.json');
+  writeFileSync(outside, JSON.stringify({ ok: false }));
+  ago(outside, 3 * DAY);
+  const targetMtime = lstatSync(outside).mtimeMs;
+  rmSync(file);
+  symlinkSync(outside, file);
+  assert.equal(cache.read(), undefined);
+  assert.equal(lstatSync(outside).mtimeMs, targetMtime, 'symlink target mtime stays untouched');
+});
+
+test('backup snapshots are listed whole, deleted only at the confirmed version and links are never followed', async () => {
+  const t = await testHost();
+  const backups = join(t.home, 'backups');
+  const outside = testDirectory('hostlet-backup-outside-');
+  writeFileSync(join(outside, 'precious'), 'outside data');
+  const snapshot = join(backups, 'artifacts-migration-20261202T104201');
+  mkdirSync(join(snapshot, 'nested'), { recursive: true });
+  writeFileSync(join(snapshot, 'hostlet.db'), 'database copy');
+  writeFileSync(join(snapshot, 'nested', 'note.md'), 'note');
+  symlinkSync(outside, join(snapshot, 'linked'), 'dir');
+  writeFileSync(join(backups, 'k-20261127-104639.tar'), 'archive');
+  symlinkSync(outside, join(backups, 'linked-snapshot'), 'dir');
+  ago(join(backups, 'k-20261127-104639.tar'), DAY);
+
+  let report = await inventory(t.host.url);
+  const items = report.categories.backups.items;
+  assert.deepEqual(items.map((item) => [item.name, item.isDir, item.files, item.bytes]), [
+    ['artifacts-migration-20261202T104201', true, 2, 17],
+    ['k-20261127-104639.tar', false, 1, 7],
+  ], 'newest first; a linked snapshot is neither listed nor measured');
+  assert.equal(report.categories.backups.bytes, 24);
+  const clean = (body: unknown) => fetch(`${t.host.url}/api/host/storage/clean`, json('POST', body));
+  const [dir, file] = items;
+
+  writeFileSync(join(snapshot, 'nested', 'late'), 'x');
+  assert.equal((await clean({ backups: [{ name: dir!.name, version: dir!.version }] })).status, 409, 'a snapshot that changed is not deleted');
+  assert.ok(existsSync(snapshot));
+  assert.equal((await clean({ backups: [{ name: 'linked-snapshot', version: dir!.version }] })).status, 409);
+  assert.equal((await clean({ backups: [{ name: '../secrets', version: dir!.version }] })).status, 409);
+  assert.equal((await clean({ backups: [] })).status, 400);
+
+  report = await inventory(t.host.url);
+  const fresh = report.categories.backups.items.find((item) => item.name === dir!.name)!;
+  const res = await clean({ backups: [{ name: fresh.name, version: fresh.version }] });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { removed: 1, files: 3, bytes: 18, failed: 0 });
+  assert.ok(!existsSync(snapshot));
+  assert.equal(readFileSync(join(outside, 'precious'), 'utf8'), 'outside data', 'a link inside a snapshot goes, its target stays');
+  assert.ok(existsSync(join(backups, file!.name)) && lstatSync(join(backups, 'linked-snapshot')).isSymbolicLink(), 'unselected snapshots stay');
+  await t.close();
+});
+
+test('account directories offer cache, logs and sessions their client declares, skip busy and adopted accounts and keep credentials', async () => {
+  const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
+  const { protocols: _none, ...echo } = echoAdapter;
+  const adapter = {
+    ...echo, title: 'Stored', sessions: async () => [],
+    account: {
+      env: () => ({}),
+      credentialFile: (dir: string) => join(dir, 'auth', 'token'),
+      login: ['true'] as [string],
+      storage: () => [
+        { path: 'client/log', kind: 'log' as const },
+        { path: 'client/sessions', kind: 'sessions' as const },
+        { path: 'client/history.db', kind: 'sessions' as const },
+        { path: 'auth', kind: 'cache' as const },
+        { path: '../escape', kind: 'log' as const },
+        { path: 'linked', kind: 'cache' as const },
+      ],
+    },
+  };
+  const t = await testHost(undefined, [{
+    name: 'adapter-stored', needs: ['instances'],
+    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('stored', adapter)); },
+  }]);
+  const entry = t.host.runtime.get('entry');
+  const outside = testDirectory('hostlet-account-outside-');
+  writeFileSync(join(outside, 'kept'), 'outside');
+  const seed = async (name: string) => {
+    const account = await entry.invoke('keys.account_add', { adapter: 'stored', name }) as { id: string; dir: string };
+    const put = (path: string, body: string) => {
+      mkdirSync(join(account.dir, path, '..'), { recursive: true });
+      writeFileSync(join(account.dir, path), body);
+    };
+    put('auth/token', 'secret');
+    put('Library/Caches/app/blob', 'cached!');
+    put('Library/Application Support/app/state', 'state');
+    put('client/log/run.log', 'log');
+    put('client/sessions/s1.jsonl', 'session one');
+    put('client/history.db', 'db');
+    put('client/config.toml', 'config');
+    symlinkSync(outside, join(account.dir, 'linked'), 'dir');
+    const member = t.members.save({ name: `${name} member`, adapter: 'stored', key: account.id });
+    return { ...account, member };
+  };
+  const free = await seed('Free');
+  const adopted = await seed('Adopted');
+  const topic = t.topics.create({ title: 'Account storage' });
+  await t.instances.adopt(topic.id, adopted.member.id, 'outside-session');
+
+  type Accounts = { accountId: string; busy: boolean; sessionsKept: boolean; files: number; bytes: number; items: { path: string; kind: string; version: string; bytes: number }[] }[];
+  const accounts = async () => {
+    const report = await inventory(t.host.url) as unknown as { accounts: Accounts; categories: { accounts: { bytes: number; reclaimable: { bytes: number } } } };
+    return { report, find: (id: string) => report.accounts.find((one) => one.accountId === id)! };
+  };
+  let { report, find } = await accounts();
+  const kinds = (id: string) => find(id).items.map((item) => `${item.kind}:${item.path}`).sort();
+  assert.deepEqual(kinds(free.id), ['cache:Library/Caches', 'log:client/log', 'sessions:client/history.db', 'sessions:client/sessions'],
+    'credentials, paths outside the directory and links are never offered');
+  assert.equal(find(free.id).bytes, 6 + 7 + 5 + 3 + 11 + 2 + 6);
+  assert.equal(find(adopted.id).busy, true, 'a member running on it keeps the account out');
+  assert.deepEqual(find(adopted.id).items, []);
+  assert.equal(report.categories.accounts.bytes, find(free.id).bytes + find(adopted.id).bytes);
+  assert.equal(report.categories.accounts.reclaimable.bytes, 7 + 3 + 11 + 2);
+  const clean = (accountId: string, items: { path: string; version: string }[]) =>
+    fetch(`${t.host.url}/api/host/storage/clean`, json('POST', { accountId, accountItems: items }));
+  const pick = (id: string, ...paths: string[]) => find(id).items.filter((item) => paths.includes(item.path)).map(({ path, version }) => ({ path, version }));
+  assert.equal((await clean(adopted.id, [{ path: 'Library/Caches', version: 'any' }])).status, 409);
+
+  await t.instances.stop({ memberId: adopted.member.id }, { force: true });
+  ({ find } = await accounts());
+  assert.equal(find(adopted.id).busy, false);
+  assert.equal(find(adopted.id).sessionsKept, true);
+  assert.deepEqual(kinds(adopted.id), ['cache:Library/Caches', 'log:client/log'], 'an adopted session keeps the session history');
+  assert.equal((await clean(adopted.id, [{ path: 'client/sessions', version: 'any' }])).status, 409);
+
+  const wanted = pick(free.id, 'Library/Caches', 'client/log', 'client/sessions', 'client/history.db');
+  writeFileSync(join(free.dir, 'client', 'log', 'late.log'), 'later');
+  assert.equal((await clean(free.id, wanted)).status, 409, 'a changed item fails the whole set');
+  assert.ok(existsSync(join(free.dir, 'Library', 'Caches', 'app', 'blob')));
+  ({ find } = await accounts());
+  const res = await clean(free.id, pick(free.id, 'Library/Caches', 'client/log', 'client/sessions', 'client/history.db'));
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { removed: 4, files: 5, bytes: 7 + 3 + 5 + 11 + 2, failed: 0 });
+  for (const gone of ['Library/Caches', 'client/log', 'client/sessions', 'client/history.db']) assert.ok(!existsSync(join(free.dir, gone)), gone);
+  assert.equal(readFileSync(join(free.dir, 'auth', 'token'), 'utf8'), 'secret');
+  assert.ok(existsSync(join(free.dir, 'Library', 'Application Support', 'app', 'state')) && existsSync(join(free.dir, 'client', 'config.toml')));
+  assert.equal(readFileSync(join(outside, 'kept'), 'utf8'), 'outside');
+
+  const cleanAdopted = await clean(adopted.id, pick(adopted.id, 'Library/Caches', 'client/log'));
+  assert.equal(cleanAdopted.status, 200);
+  assert.ok(existsSync(join(adopted.dir, 'client', 'sessions', 's1.jsonl')) && !existsSync(join(adopted.dir, 'client', 'log')));
+  await t.close();
+});

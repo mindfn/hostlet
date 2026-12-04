@@ -1,0 +1,74 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm run typecheck
+      - name: Build the host and SDK and pack the release
+        shell: bash
+        run: |
+          mkdir artifacts
+          npm pack --pack-destination artifacts
+          mv artifacts/hostlet-*.tgz artifacts/hostlet.tgz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hostlet-package
+          path: artifacts/hostlet.tgz
+          if-no-files-found: error
+
+  test:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - run: npm run typecheck
+      - run: npm run build
+      - uses: actions/download-artifact@v8
+        with:
+          name: hostlet-package
+          path: artifacts
+      - name: Install and exercise the release with and without optional dependencies
+        id: install
+        shell: pwsh
+        run: |
+          $env:npm_config_prefix = Join-Path $env:RUNNER_TEMP 'hostlet global'
+          $archive = (Resolve-Path ./artifacts/hostlet.tgz).Path
+          if ($IsWindows) { ./scripts/install.ps1 $archive }
+          else { sh ./scripts/install.sh $archive }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node ./scripts/check-install.mjs $env:npm_config_prefix
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node ./scripts/check-install.mjs $env:npm_config_prefix --without-pty
+      - name: Test the SDK
+        run: npm run test:sdk
+      - name: Test the host
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test:host

@@ -1,0 +1,440 @@
+/**
+ * Plugin runtime: services by name, start order from `needs`, registrations undone on unload, events.
+ * Core modules and plugins are loaded the same way; a core plugin only differs in that it refuses to unload.
+ */
+
+/** Service name → service type. Modules extend it by declaration merging. */
+export type SpanAttributes = Record<string, string | number | boolean>;
+/** The provider owns timing, asynchronous context and propagation. Without it the callback runs directly. */
+export type Span = <T>(name: string, attributes: SpanAttributes, run: () => T, traceparent?: string) => T;
+/** Duration-only recording can observe selected boundaries without creating a trace context. */
+export type Measurement = <T>(attributes: SpanAttributes, run: () => T, traceparent?: string) => T;
+export interface Services { spans: Span; measurements: Readonly<Partial<Record<string, Measurement>>> }
+/** Observed events: name → payload. Listeners cannot change the outcome. */
+export interface Events {
+  /** The host is closing, before plugin teardown can stop their instances. */
+  'host.stopping': Record<string, never>;
+}
+/** Serial hooks: name → [input, what one listener may return]. Listeners run in registration order. */
+export interface Hooks {
+  /** The initial plugins and their hooks have all been restored. */
+  'host.ready': [Record<string, never>, void];
+}
+
+export type Disposer = () => void | Promise<void>;
+
+/** Something a person can do, described as data for the console: ask for these fields, then call this route with them. */
+export interface Action {
+  label: string;
+  /** Drawn as this icon alone (the label is then its tooltip). */
+  icon?: string;
+  /** `dir`: the value is a directory, chosen by browsing. */
+  ask?: { id: string; label: string; value?: string; area?: boolean; req?: boolean; dir?: boolean; /** Pairs of value and label. */ options?: string[][]; help?: string }[];
+  call: { method: string; path: string; body?: Record<string, unknown> };
+  danger?: boolean;
+}
+
+/** A point in the life of a session where plugins add something: a hook or an event, described by whoever owns it. */
+export interface PointInfo {
+  title: string;
+  group: string;
+  about: string;
+  order: number;
+}
+
+/** What one plugin adds at a point, in words: what, on what condition, and what a person can change about it. */
+export interface PointNote {
+  title: string;
+  when?: string;
+  actions?: Action[];
+}
+
+export interface Plugin {
+  name: string;
+  /** For people: what it is called, what it adds, and which kind of extension it is (shown where plugins are listed). */
+  title?: string;
+  about?: string;
+  group?: string;
+  /** Absolute path of the icon resolved by the package loader. */
+  icon?: string;
+  /** What the owner should know before switching it off; asked as a confirmation. */
+  caution?: string;
+  /** Services that must be provided before this plugin starts. */
+  needs?: (keyof Services & string)[];
+  /** Core plugins cannot be unloaded while the host runs. */
+  core?: boolean;
+  /** Per-topic switch resolved from the package declaration and its installation source. */
+  topicSwitch?: boolean;
+  start(ctx: Ctx): void | Promise<void>;
+  stop?(opts: { force: boolean }): void | Promise<void>;
+}
+
+export interface PluginInfo {
+  name: string;
+  title?: string;
+  about?: string;
+  group?: string;
+  caution?: string;
+  core: boolean;
+  topicSwitch?: true;
+  state: 'waiting' | 'started' | 'failed' | 'stopped';
+  needs: string[];
+  waitingFor: string[];
+  provides: string[];
+  error?: string;
+}
+
+interface Entry {
+  plugin: Plugin;
+  /** Reads the plugin's code again and gives the plugin as it is now: used each time the plugin is switched on. */
+  source?: () => Promise<Plugin>;
+  state: 'waiting' | 'started' | 'failed' | 'stopped';
+  disposers: Disposer[];
+  provides: string[];
+  error?: string;
+  ctx?: Ctx;
+}
+
+/** What a plugin gets in `start`. Everything registered through it is undone when the plugin unloads. */
+export class Ctx {
+  readonly runtime: Runtime;
+  private readonly entry: Entry;
+
+  constructor(runtime: Runtime, entry: Entry) {
+    this.runtime = runtime;
+    this.entry = entry;
+  }
+
+  get name(): string { return this.entry.plugin.name; }
+
+  provide<K extends keyof Services & string>(
+    name: K,
+    service: Services[K],
+    view?: (caller: { name: string; core: boolean }) => Services[K],
+  ): void {
+    this.runtime._provide(name, service, this.entry, view);
+  }
+
+  get<K extends keyof Services & string>(name: K): Services[K] {
+    return this.runtime._getFor(name, this.entry);
+  }
+
+  /** Observe an event. The runtime reports rejections from returned promises. */
+  on<K extends keyof Events & string>(event: K, fn: (payload: Events[K]) => unknown): void {
+    this.effect(this.runtime._listen(event, fn as (payload: unknown) => unknown, this.entry));
+  }
+
+  /** Describe a hook or event this plugin owns as a point of the session's life, so what is added there can be shown. */
+  point(name: (keyof Hooks | keyof Events) & string, info: PointInfo): void {
+    this.effect(this.runtime._point(name, info));
+  }
+
+  /** Say in words what this plugin adds at a point (it must also listen there to be listed). */
+  note(name: (keyof Hooks | keyof Events) & string, note: PointNote | (() => PointNote)): void {
+    this.effect(this.runtime._note(name, this.entry, note));
+  }
+
+  hook<K extends keyof Hooks & string>(
+    name: K,
+    fn: (input: HookIn<K>) => HookOut<K> | undefined | Promise<HookOut<K> | undefined>,
+  ): void {
+    this.effect(this.runtime._listen(`hook:${name}`, fn as (payload: unknown) => unknown, this.entry));
+  }
+
+  /** Track a disposer returned by a service's register call (route, tool, adapter, console fragment …). */
+  effect(dispose: Disposer): void {
+    this.entry.disposers.push(dispose);
+  }
+}
+
+type HookIn<K extends keyof Hooks> = Hooks[K] extends [infer I, unknown] ? I : never;
+type HookOut<K extends keyof Hooks> = Hooks[K] extends [unknown, infer O] ? O : never;
+
+export class Runtime {
+  private started = false;
+  private readonly entries = new Map<string, Entry>();
+  private readonly services = new Map<string, { value: unknown; owner: Entry; view?: (caller: { name: string; core: boolean }) => unknown }>();
+  private readonly listeners = new Map<string, ((payload: unknown) => unknown)[]>();
+  private readonly hookOwners = new WeakMap<(payload: unknown) => unknown, Entry>();
+  private readonly points = new Map<string, PointInfo>();
+  private readonly notes = new Map<string, Map<Entry, PointNote | (() => PointNote)>>();
+  onError: (where: string, error: unknown) => void = (where, error) => console.error(`[runtime] ${where}`, error);
+
+  span<T>(name: string, attributes: SpanAttributes, run: () => T, traceparent?: string): T {
+    const provider = this.services.get('spans')?.value as Span | undefined;
+    const measurements = this.services.get('measurements')?.value as Services['measurements'] | undefined;
+    const observe = measurements && Object.hasOwn(measurements, name) ? measurements[name] : undefined;
+    if (observe) return observe(attributes, provider ? () => provider(name, attributes, run, traceparent) : run, traceparent);
+    return provider ? provider(name, attributes, run, traceparent) : run();
+  }
+
+  get ready(): boolean { return this.started; }
+
+  async finishStart(): Promise<void> {
+    this.started = true;
+    for (const fn of this.listeners.get('hook:host.ready') ?? []) {
+      try {
+        await this.span('hook.dispatch', { hook: 'host.ready', plugin: this.hookOwners.get(fn)?.plugin.name ?? 'host' }, () => fn({}));
+      } catch (error) {
+        this.onError(`host.ready in ${this.hookOwners.get(fn)?.plugin.name}`, error);
+      }
+    }
+  }
+
+  /** Register a plugin and start every plugin whose needs are now met. `stopped` registers it switched off. */
+  async load(plugin: Plugin, opts: { stopped?: boolean; source?: () => Promise<Plugin> } = {}): Promise<void> {
+    if (this.entries.has(plugin.name)) throw new Error(`plugin already loaded: ${plugin.name}`);
+    this.entries.set(plugin.name, { plugin, ...(opts.source ? { source: opts.source } : {}), state: opts.stopped ? 'stopped' : 'waiting', disposers: [], provides: [] });
+    await this.settle();
+  }
+
+  /** Switch a plugin off: it stops, what it registered is undone, and it stays known. */
+  async disable(name: string): Promise<void> {
+    const entry = this.entries.get(name);
+    if (!entry) throw new Error(`no such plugin: ${name}`);
+    if (entry.plugin.core) throw new Error(`core plugin cannot be switched off: ${name}`);
+    await this.stopEntry(entry, true);
+    entry.state = 'stopped';
+  }
+
+  /**
+   * Switch a plugin back on; plugins that were waiting for its services start too. A plugin that can be read
+   * again is: what starts is its code as it is now. Off and on again is how a plugin is updated while the host runs.
+   */
+  async enable(name: string): Promise<void> {
+    const entry = this.entries.get(name);
+    if (!entry) throw new Error(`no such plugin: ${name}`);
+    if (entry.source && entry.state !== 'started') {
+      const fresh = await entry.source();
+      if (fresh.name !== name) throw new Error(`the code now names itself ${fresh.name}, not ${name}`);
+      entry.plugin = fresh;
+    }
+    if (entry.state === 'stopped' || entry.state === 'failed') entry.state = 'waiting';
+    delete entry.error;
+    await this.settle();
+  }
+
+  private readonly reloading = new Set<Promise<void>>();
+
+  /**
+   * Read the plugin's code again, then stop it and start the new code: the window without it is only the
+   * stop-and-start in between. A plugin whose new code cannot be read keeps running as it is.
+   */
+  async reload(name: string): Promise<void> {
+    const doing = (async () => {
+      const entry = this.entries.get(name);
+      if (!entry) throw new Error(`no such plugin: ${name}`);
+      if (entry.plugin.core) throw new Error(`core plugin cannot be switched off: ${name}`);
+      const fresh = entry.source ? await entry.source() : entry.plugin;
+      if (fresh.name !== name) throw new Error(`the code now names itself ${fresh.name}, not ${name}`);
+      await this.stopEntry(entry, true);
+      entry.plugin = fresh;
+      delete entry.error;
+      await this.settle();
+    })();
+    this.reloading.add(doing);
+    try {
+      await doing;
+    } finally {
+      this.reloading.delete(doing);
+    }
+  }
+
+  /** Wait for the plugin reloads in flight to settle, one way or the other: for when a needed registration is absent right now, before deciding it is gone. */
+  async reloaded(): Promise<void> {
+    while (this.reloading.size) await Promise.allSettled([...this.reloading]);
+  }
+
+  /**
+   * Stop a plugin and undo what it registered. Plugins that need one of its services are stopped first and
+   * go back to waiting, so they start again when the service returns (an update is unload + load).
+   */
+  async unload(name: string, opts: { force?: boolean } = {}): Promise<void> {
+    const entry = this.entries.get(name);
+    if (!entry) return;
+    if (entry.plugin.core && !opts.force) throw new Error(`core plugin cannot be unloaded: ${name}`);
+    await this.stopEntry(entry, opts.force ?? false);
+    this.entries.delete(name);
+  }
+
+  /** Stop everything in reverse start order (host shutdown). */
+  async shutdown(force = false): Promise<void> {
+    this.emit('host.stopping', {});
+    for (const entry of [...this.entries.values()].reverse()) await this.stopEntry(entry, force);
+    this.entries.clear();
+  }
+
+  get<K extends keyof Services & string>(name: K): Services[K] {
+    const found = this.services.get(name);
+    if (!found) throw new Error(`service not available: ${name}`);
+    return found.value as Services[K];
+  }
+
+  has(name: string): boolean {
+    return this.services.has(name);
+  }
+
+  /** Resolve registration ownership from the live entry, including when the service is called directly. */
+  ownerOf(ctx: Ctx): Pick<Plugin, 'name' | 'icon'> {
+    const entry = this.entries.get(ctx.name);
+    if (entry?.ctx !== ctx) throw new Error('插件成员需要由已启动的插件登记');
+    const { name, icon } = entry.plugin;
+    return { name, icon };
+  }
+
+  emit<K extends keyof Events & string>(event: K, payload: Events[K]): void {
+    for (const fn of this.listeners.get(event) ?? []) {
+      try {
+        const result = this.span('event.dispatch', { event, plugin: this.hookOwners.get(fn)?.plugin.name ?? 'host' }, () => fn(payload));
+        if (result instanceof Promise) void result.catch((error) => this.onError(`listener of ${event}`, error));
+      } catch (error) {
+        this.onError(`listener of ${event}`, error);
+      }
+    }
+  }
+
+  /** Run a hook's listeners in order and collect what they returned. */
+  async serial<K extends keyof Hooks & string>(name: K, input: HookIn<K>): Promise<HookOut<K>[]> {
+    return (await this.serialBy(name, input)).map((x) => x.value);
+  }
+
+  /** Whether this plugin currently contributes to the hook. */
+  hasHook(name: keyof Hooks & string, plugin: string): boolean {
+    return (this.listeners.get('hook:' + name) ?? []).some((fn) => this.hookOwners.get(fn)?.plugin.name === plugin);
+  }
+
+  /** The same, with the plugin each answer came from. A named read visits only that contributor. */
+  async serialBy<K extends keyof Hooks & string>(name: K, input: HookIn<K>, plugin?: string): Promise<{ plugin: string; title: string; value: HookOut<K> }[]> {
+    const out: { plugin: string; title: string; value: HookOut<K> }[] = [];
+    for (const fn of this.listeners.get(`hook:${name}`) ?? []) {
+      const owner = this.hookOwners.get(fn)?.plugin;
+      if (plugin !== undefined && owner?.name !== plugin) continue;
+      const result = (await this.span('hook.dispatch', { hook: name, plugin: owner?.name ?? 'host' }, () => fn(input))) as HookOut<K> | undefined;
+      if (result !== undefined) out.push({ plugin: owner?.name ?? '', title: owner?.title ?? owner?.name ?? '', value: result });
+    }
+    return out;
+  }
+
+  /**
+   * Every described point with the plugins that listen there, and what each says it adds. This is the whole
+   * answer to "what is put into a member's context, where, by whom": nothing reaches a member any other way.
+   */
+  injections(): (PointInfo & { name: string; by: ({ plugin: string; pluginTitle: string } & Partial<PointNote>)[] })[] {
+    return [...this.points.entries()].sort((a, b) => a[1].order - b[1].order).map(([name, info]) => {
+      const owners = new Set<Entry>();
+      for (const key of [name, `hook:${name}`]) for (const fn of this.listeners.get(key) ?? []) { const owner = this.hookOwners.get(fn); if (owner) owners.add(owner); }
+      return {
+        name, ...info,
+        by: [...owners].map((owner) => {
+          const said = this.notes.get(name)?.get(owner);
+          return { plugin: owner.plugin.name, pluginTitle: owner.plugin.title ?? owner.plugin.name, ...(typeof said === 'function' ? said() : said) };
+        }),
+      };
+    });
+  }
+
+  _point(name: string, info: PointInfo): Disposer {
+    this.points.set(name, info);
+    return () => void this.points.delete(name);
+  }
+
+  _note(name: string, owner: Entry, note: PointNote | (() => PointNote)): Disposer {
+    const at = this.notes.get(name) ?? new Map<Entry, PointNote | (() => PointNote)>();
+    at.set(owner, note);
+    this.notes.set(name, at);
+    return () => void at.delete(owner);
+  }
+
+  list(): PluginInfo[] {
+    return [...this.entries.values()].map((entry) => ({
+      name: entry.plugin.name,
+      ...(entry.plugin.title ? { title: entry.plugin.title } : {}),
+      ...(entry.plugin.about ? { about: entry.plugin.about } : {}),
+      ...(entry.plugin.group ? { group: entry.plugin.group } : {}),
+      ...(entry.plugin.caution ? { caution: entry.plugin.caution } : {}),
+      core: entry.plugin.core ?? false,
+      ...(!entry.plugin.core && entry.plugin.topicSwitch ? { topicSwitch: true } : {}),
+      state: entry.state,
+      needs: entry.plugin.needs ?? [],
+      waitingFor: entry.state === 'waiting' ? (entry.plugin.needs ?? []).filter((n) => !this.services.has(n)) : [],
+      provides: entry.provides,
+      ...(entry.error ? { error: entry.error } : {}),
+    }));
+  }
+
+  _getFor<K extends keyof Services & string>(name: K, caller: Entry): Services[K] {
+    const found = this.services.get(name);
+    if (!found) throw new Error(`service not available: ${name}`);
+    return (found.view ? found.view({ name: caller.plugin.name, core: caller.plugin.core ?? false }) : found.value) as Services[K];
+  }
+
+  _provide(name: string, value: unknown, owner: Entry, view?: (caller: { name: string; core: boolean }) => unknown): void {
+    if (this.services.has(name)) throw new Error(`service already provided: ${name}`);
+    this.services.set(name, { value, owner, ...(view ? { view } : {}) });
+    owner.provides.push(name);
+  }
+
+  _listen(key: string, fn: (payload: unknown) => unknown, owner?: Entry): Disposer {
+    if (owner) this.hookOwners.set(fn, owner);
+    const list = this.listeners.get(key) ?? [];
+    list.push(fn);
+    this.listeners.set(key, list);
+    return () => {
+      const at = list.indexOf(fn);
+      if (at >= 0) list.splice(at, 1);
+    };
+  }
+
+  private async settle(): Promise<void> {
+    for (let progressed = true; progressed; ) {
+      progressed = false;
+      for (const entry of this.entries.values()) {
+        if (entry.state !== 'waiting') continue;
+        if (!(entry.plugin.needs ?? []).every((n) => this.services.has(n))) continue;
+        progressed = true;
+        try {
+          const ctx = entry.ctx = new Ctx(this, entry);
+          await entry.plugin.start(ctx);
+          entry.state = 'started';
+        } catch (error) {
+          await this.undo(entry);
+          entry.state = 'failed';
+          entry.error = error instanceof Error ? error.message : String(error);
+          this.onError(`start of ${entry.plugin.name}`, error);
+        }
+      }
+    }
+  }
+
+  private async stopEntry(entry: Entry, force: boolean): Promise<void> {
+    if (entry.state !== 'started') return;
+    for (const other of [...this.entries.values()].reverse()) {
+      if (other === entry || other.state !== 'started') continue;
+      if ((other.plugin.needs ?? []).some((n) => entry.provides.includes(n))) {
+        await this.stopEntry(other, force);
+        other.state = 'waiting';
+      }
+    }
+    try {
+      await entry.plugin.stop?.({ force });
+    } catch (error) {
+      this.onError(`stop of ${entry.plugin.name}`, error);
+    }
+    await this.undo(entry);
+    entry.state = 'waiting';
+  }
+
+  private async undo(entry: Entry): Promise<void> {
+    delete entry.ctx;
+    for (const dispose of entry.disposers.reverse()) {
+      try {
+        await dispose();
+      } catch (error) {
+        this.onError(`dispose in ${entry.plugin.name}`, error);
+      }
+    }
+    entry.disposers = [];
+    for (const name of entry.provides) this.services.delete(name);
+    entry.provides = [];
+  }
+}

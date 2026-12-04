@@ -1,0 +1,254 @@
+{
+ "views": {
+  "hl.skills.sources": {
+   "vm": "plugin:skills/hlSkillSources",
+   "bare": true,
+   "blocks": [
+    {
+     "type": "component",
+     "use": "sourceChoices",
+     "props": "$.panel",
+     "when": "$.panel"
+    }
+   ]
+  },
+  "page.skills": {
+   "vm": "plugin:skills/page",
+   "page": true,
+   "route": "skills",
+   "space": "settings",
+   "item": true,
+   "blocks": [
+    {
+     "type": "view",
+     "id": "ext.kinds",
+     "data": {}
+    },
+    {
+     "type": "split",
+     "picked": "$.picked",
+     "left": [
+      {
+       "type": "head",
+       "title": "$.title",
+       "help": "$.help",
+       "actions": [
+        {
+         "type": "button",
+         "primary": true,
+         "icon": "plus",
+         "label": "t:skills.skillInstall",
+         "act": "plugin:skills/hlSkillInstall",
+         "when": "$.canInstallSkill"
+        }
+       ]
+      },
+      {
+       "type": "search",
+       "id": "hl-ext-q",
+       "placeholder": "t:hl.pdl.s112",
+       "value": "$.q",
+       "input": "plugin:skills/hlSkillQ"
+      },
+      {
+       "type": "list",
+       "id": "hl-ext",
+       "scroll": true,
+       "groups": "$.groups",
+       "group": {
+        "title": "@title",
+        "act": ""
+       },
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cur": "@cur",
+        "aside": [
+         [
+          {
+           "dot": "@tone",
+           "when": "@tone"
+          },
+          {
+           "text": "@state",
+           "variant": "meta",
+           "when": "@state"
+          }
+         ]
+        ],
+        "act": "plugin:skills/hlSkillPagePick",
+        "args": {
+         "k": "@key"
+        },
+        "cols": [
+         {
+          "control": {
+           "type": "switch",
+           "value": "@on",
+           "act": "plugin:skills/hlSkillRowToggle",
+           "args": {
+            "k": "@key"
+           },
+           "label": "@title"
+          },
+          "w": "ctl",
+          "when": "@canToggle"
+         }
+        ]
+       }
+      },
+      {
+       "type": "empty",
+       "text": "t:hl.pdl.s218",
+       "when": "$.none"
+      }
+     ],
+     "right": [
+      {
+       "type": "empty",
+       "text": "t:hl.pdl.s020",
+       "when": "!$.sel"
+      },
+      {
+       "type": "head",
+       "when": "$.sel",
+       "title": "$.sel.title",
+       "meta": "$.sel.installInfo",
+       "actions": [
+        {
+         "type": "switch",
+         "value": "$.sel.on",
+         "act": "plugin:skills/hlSkillRowToggle",
+         "args": {
+          "k": "$.sel.key"
+         },
+         "label": "$.sel.switchLabel",
+         "when": "$.sel.canToggle"
+        }
+       ]
+      },
+      {
+       "type": "section",
+       "title": "SKILL.md",
+       "label": {
+        "text": "$.sel.note",
+        "pos": "below"
+       },
+       "keep": true,
+       "when": "$.sel",
+       "blocks": [
+        {
+         "type": "markdown",
+         "text": "$.sel.text",
+         "when": "$.sel.text"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "sources",
+   "anchor": "topic.config.sections",
+   "at": "inside",
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "hl.skills.sources"
+     }
+    ]
+   }
+  },
+  {
+   "id": "ext-kind",
+   "anchor": "ext.kinds",
+   "at": "inside",
+   "part": "kids",
+   "after": "plugins",
+   "priority": 20,
+   "node": {
+    "title": "t:skills.extKind",
+    "open": {
+     "page": "skills",
+     "replace": true
+    }
+   }
+  }
+ ],
+ "ns": "skills",
+ "i18n": {
+  "zh": {
+   "title": "Skill 来源",
+   "stUpstream": "使用上游",
+   "stKeepLocal": "已保留本地",
+   "stLocal": "使用本地",
+   "skillsTitle": "Skill",
+   "skillsHelp": "这里安装的 Skill 全局可用。列表开关设置全局默认值，主题可以在「配置」里单独启用或停用。",
+   "skillBuiltin": "内置",
+   "skillCustom": "自定义",
+   "skillPlugin": "插件「{0}」",
+   "skillGlobal": "全局目录",
+   "skillShadows": "盖过{0}的同名 Skill",
+   "skillInstall": "安装 Skill",
+   "skillInstallOk": "安装",
+   "skillFile": "文件",
+   "skillPickFile": "选择文件",
+   "skillChangeFile": "重新选择",
+   "skillPickTitle": "选择 Skill 文件或包",
+   "skillFileHint": "支持 SKILL.md、.md、.zip、.tgz 或 .tar.gz。",
+   "skillLink": "链接",
+   "skillDirectory": "本地目录",
+   "skillNeedFile": "请选择要安装的文件。",
+   "skillNeedLink": "请输入 Skill 链接。",
+   "skillNeedDirectory": "请输入本地目录的绝对路径。",
+   "skillUploadTooLarge": "上传的文件不能超过 15 MiB。",
+   "skillOverwrite": "确认覆盖同名 Skill？",
+   "skillWarnings": "Skill 已安装，扫描有告警",
+   "skillNoDesc": "（SKILL.md 开头没有写 description）",
+   "defaultNewTopic": "新主题默认启用",
+   "overwriteOk": "覆盖更新",
+   "fldUrl": "地址",
+   "extKind": "Skill"
+  },
+  "en": {
+   "title": "Skill sources",
+   "stUpstream": "Using upstream",
+   "stKeepLocal": "Keeping local",
+   "stLocal": "Using local",
+   "skillsTitle": "Skills",
+   "skillsHelp": "Skills installed here are available globally. Use the switches to set global defaults or change them for individual topics in Topic Config.",
+   "skillBuiltin": "Built-in",
+   "skillCustom": "Custom",
+   "skillPlugin": "Plugin “{0}”",
+   "skillGlobal": "Global directory",
+   "skillShadows": "Overrides the same-named skill from {0}",
+   "skillInstall": "Install Skill",
+   "skillInstallOk": "Install",
+   "skillFile": "File",
+   "skillPickFile": "Choose file",
+   "skillChangeFile": "Choose another",
+   "skillPickTitle": "Choose Skill file or archive",
+   "skillFileHint": "Supports SKILL.md, .md, .zip, .tgz, or .tar.gz.",
+   "skillLink": "Link",
+   "skillDirectory": "Local directory",
+   "skillNeedFile": "Choose a file to install.",
+   "skillNeedLink": "Enter a skill URL.",
+   "skillNeedDirectory": "Enter the absolute path to the local directory.",
+   "skillUploadTooLarge": "The file must be 15 MiB or smaller.",
+   "skillOverwrite": "Override the same-named skill?",
+   "skillWarnings": "Skill installed with scan warnings",
+   "skillNoDesc": "(no description in SKILL.md)",
+   "defaultNewTopic": "Enabled by default for new topics",
+   "overwriteOk": "Overwrite",
+   "fldUrl": "URL",
+   "extKind": "Skills"
+  }
+ }
+}

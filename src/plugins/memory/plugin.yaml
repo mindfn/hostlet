@@ -1,0 +1,23 @@
+pluginId: memory
+console: console/
+name: 记忆
+description:
+  default: 跨主题查找消息、主题资料和笔记。索引可以切换引擎或从原文重建。
+  translations:
+    zh: 跨主题查找消息、主题资料和笔记。索引可以切换引擎或从原文重建。
+    en: Search messages, topic materials, and notes across topics. Indexes can switch engines or be rebuilt from source.
+configuration:
+  - key: engine
+    kind: string
+    label:
+      default: 当前记忆引擎
+      translations:
+        zh: 当前记忆引擎
+        en: Current memory engine
+    description:
+      default: 当前记忆引擎 ID。在记忆页切换，切换时会同时重建与对账索引。
+      translations:
+        zh: 当前记忆引擎 ID。在记忆页切换，切换时会同时重建与对账索引。
+        en: Current memory engine ID. Change it on the memory page so the index is rebuilt and reconciled.
+    default: fts-tree
+    managedBy: memory.engine_select

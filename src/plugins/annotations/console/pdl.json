@@ -1,0 +1,52 @@
+{
+ "ns": "annotations",
+ "i18n": {
+  "zh": {
+   "title": "批注",
+   "about": "查找整篇笔记、选区批注和审阅意见"
+  },
+  "en": {
+   "title": "Annotations",
+   "about": "Find document notes, annotations, and review opinions"
+  }
+ },
+ "topicViews": [
+  {
+   "id": "annotations",
+   "view": "ws.annotations",
+   "title": "t:annotations.title",
+   "icon": "stickyNote",
+   "about": "t:annotations.about",
+   "places": [
+    "main",
+    "panel"
+   ]
+  }
+ ],
+ "views": {
+  "ws.annotations": {
+   "vm": "plugin:annotations/workbench",
+   "blocks": [
+    {
+     "type": "component",
+     "use": "labelSearch",
+     "props": "$.search"
+    },
+    {
+     "type": "content",
+     "raw": true,
+     "html": "$.results"
+    }
+   ]
+  }
+ },
+ "documentTools": {
+  "module": "/annotations/ui/window.mjs",
+  "actions": [
+   "annotate"
+  ],
+  "references": [
+   "annotation"
+  ]
+ }
+}

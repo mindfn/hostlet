@@ -1,0 +1,50 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { preparePrivateFiles } from '#platform';
+import type { Home } from './home.ts';
+
+export interface DocumentWrite {
+  path: string;
+  value: unknown;
+  /** 0o600 also restricts the Windows DACL to the account running Hostlet. */
+  mode?: number;
+}
+
+/** Stage every write before replacing any document. Restore the old files if a rename fails. */
+export function writeDocuments(home: Home, writes: DocumentWrite[]): void {
+  if (!writes.length) return;
+  const stage = home.storage.temporary('documents');
+  try {
+    const files = writes.map((write, i) => ({
+      ...write,
+      next: join(stage.path, `next-${i}`),
+      backup: existsSync(write.path) ? join(stage.path, `before-${i}`) : undefined,
+    }));
+    preparePrivateFiles(files.filter(({ mode }) => mode === 0o600)
+      .flatMap(({ next, backup }) => backup ? [next, backup] : [next]));
+    for (const { path, value, mode, next, backup } of files) {
+      if (backup) {
+        // Writing into the protected backup keeps its permissions even if the previous file was too broad.
+        if (mode === 0o600) writeFileSync(backup, readFileSync(path), { mode });
+        else copyFileSync(path, backup);
+      }
+      writeFileSync(next, `${JSON.stringify(value, null, 2)}\n`, { mode });
+    }
+    let written = 0;
+    try {
+      for (const { path, next } of files) {
+        mkdirSync(dirname(path), { recursive: true });
+        renameSync(next, path);
+        written++;
+      }
+    } catch (error) {
+      for (const { path, backup } of files.slice(0, written).reverse()) {
+        if (backup) renameSync(backup, path);
+        else rmSync(path);
+      }
+      throw error;
+    }
+  } finally {
+    stage.release();
+  }
+}

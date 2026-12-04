@@ -1,0 +1,7 @@
+pluginId: background
+name: 后台任务
+description:
+  default: 托管后台命令，定时检查运行状态，并在原楼回报结果。
+  translations:
+    zh: 托管后台命令，定时检查运行状态，并在原楼回报结果。
+    en: Run background commands, check their status, and report results in their original threads.

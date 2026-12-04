@@ -1,0 +1,676 @@
+{
+ "topicViews": [
+  {
+   "id": "ops.topic",
+   "title": "t:ops.workbench",
+   "icon": "pulse",
+   "places": [
+    "panel"
+   ],
+   "defaultPanelTab": true
+  }
+ ],
+ "views": {
+  "page.ops": {
+   "route": "ops",
+   "space": "workspace",
+   "label": "t:ops.title",
+   "page": true,
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:ops.title"
+    },
+    {
+     "type": "view",
+     "id": "ops.contents"
+    }
+   ]
+  },
+  "ops.topic": {
+   "blocks": [
+    {
+     "type": "view",
+     "id": "ops.contents"
+    }
+   ]
+  },
+  "ops.contents": {
+   "vm": "plugin:ops/dashboard",
+   "blocks": [
+    {
+     "type": "toolbar",
+     "items": [
+      {
+       "type": "seg",
+       "label": "t:ops.title",
+       "value": "$.tab",
+       "act": "plugin:ops/tab",
+       "options": [
+        {
+         "v": "usage",
+         "label": "t:ops.usageTab"
+        },
+        {
+         "v": "quota",
+         "label": "t:ops.quota"
+        },
+        {
+         "v": "performance",
+         "label": "t:ops.performance"
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "box",
+     "key": "ops.panels.usage",
+     "when": "$.panels.usage",
+     "blocks": []
+    },
+    {
+     "type": "box",
+     "key": "ops.panels.quota",
+     "when": "$.panels.quota",
+     "blocks": []
+    },
+    {
+     "type": "box",
+     "key": "ops.panels.performance",
+     "when": "$.panels.performance",
+     "blocks": []
+    }
+   ]
+  },
+  "ops.usage": {
+   "vm": "plugin:ops/summary",
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ops.usageTitle",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "select",
+         "id": "usage-period",
+         "label": "t:ops.period",
+         "options": "$.periods",
+         "value": "$.period",
+         "change": "plugin:ops/period"
+        },
+        {
+         "type": "select",
+         "id": "usage-group",
+         "label": "t:ops.group",
+         "options": "$.dimensions",
+         "value": "$.groupBy",
+         "change": "plugin:ops/group"
+        }
+       ]
+      },
+      {
+       "type": "toolbar",
+       "when": "$.custom",
+       "items": [
+        {
+         "type": "text",
+         "variant": "meta",
+         "for": "usage-from",
+         "text": "t:ops.from"
+        },
+        {
+         "type": "input",
+         "variant": "date",
+         "id": "usage-from",
+         "label": "t:ops.from",
+         "value": "$.from",
+         "change": "plugin:ops/from"
+        },
+        {
+         "type": "text",
+         "variant": "meta",
+         "for": "usage-to",
+         "text": "t:ops.to"
+        },
+        {
+         "type": "input",
+         "variant": "date",
+         "id": "usage-to",
+         "label": "t:ops.to",
+         "value": "$.to",
+         "change": "plugin:ops/to",
+         "invalid": "$.invalid"
+        },
+        {
+         "type": "button",
+         "label": "t:ops.apply",
+         "act": "plugin:ops/apply",
+         "disabled": "$.cannotApply"
+        }
+       ]
+      },
+      {
+       "type": "notice",
+       "tone": "warn",
+       "text": "t:ops.dateOrder",
+       "when": "$.invalid"
+      },
+      {
+       "type": "component",
+       "use": "labelSearch",
+       "props": "$.search"
+      },
+      {
+       "type": "component",
+       "use": "breadcrumbs",
+       "props": "$.path",
+       "when": "$.filteredPath"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.rangeLabel",
+       "when": "$.rangeLabel"
+      },
+      {
+       "type": "empty",
+       "text": "t:ops.loading",
+       "when": "$.loading"
+      },
+      {
+       "type": "notice",
+       "tone": "warn",
+       "text": "$.error",
+       "when": "$.error",
+       "action": {
+        "type": "button",
+        "label": "t:ops.reload",
+        "act": "plugin:ops/reload"
+       }
+      },
+      {
+       "type": "empty",
+       "text": "t:ops.empty",
+       "when": "$.empty"
+      },
+      {
+       "type": "label",
+       "text": "$.chartLabel",
+       "when": "$.chart"
+      },
+      {
+       "type": "component",
+       "use": "bars",
+       "props": "$.chart",
+       "when": "$.chart"
+      },
+      {
+       "type": "component",
+       "use": "dataTable",
+       "props": "$.table",
+       "when": "$.table"
+      }
+     ]
+    }
+   ]
+  },
+  "metrics.recent": {
+   "vm": "plugin:ops/recent",
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ops.metrics.title",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "select",
+         "id": "metrics-kind",
+         "label": "t:ops.metrics.kind",
+         "options": "$.kinds",
+         "value": "$.kind",
+         "change": "plugin:ops/metricsKind"
+        },
+        {
+         "type": "select",
+         "id": "metrics-window",
+         "label": "t:ops.metrics.window",
+         "options": "$.windows",
+         "value": "$.window",
+         "change": "plugin:ops/metricsWindow"
+        },
+        {
+         "type": "button",
+         "icon": "refresh",
+         "label": "t:ops.metrics.refresh",
+         "act": "plugin:ops/metricsRefresh"
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.status",
+       "when": "$.status"
+      },
+      {
+       "type": "empty",
+       "when": "$.loading",
+       "text": "t:ops.metrics.loading"
+      },
+      {
+       "type": "notice",
+       "tone": "warn",
+       "when": "$.failure",
+       "text": "$.failure"
+      },
+      {
+       "type": "empty",
+       "when": "$.empty",
+       "text": "$.empty"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.limit",
+       "when": "$.limit"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.lost",
+       "when": "$.lost"
+      },
+      {
+       "type": "component",
+       "when": "$.table",
+       "use": "dataTable",
+       "props": "$.table"
+      },
+      {
+       "type": "label",
+       "when": "$.samples",
+       "text": "$.slowTitle"
+      },
+      {
+       "type": "component",
+       "when": "$.samples",
+       "use": "dataTable",
+       "props": "$.samples"
+      }
+     ]
+    }
+   ]
+  },
+  "trace.waterfall": {
+   "vm": "plugin:ops/page",
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ops.trace.title",
+     "when": "$.traceVisible",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "select",
+         "id": "trace-kind",
+         "label": "t:ops.trace.kind",
+         "options": "$.kinds",
+         "value": "$.kind",
+         "change": "plugin:ops/traceKind"
+        },
+        {
+         "type": "select",
+         "id": "trace-session",
+         "when": "$.hasTraces",
+         "label": "t:ops.trace.record",
+         "options": "$.traces",
+         "value": "$.selected",
+         "change": "plugin:ops/tracePick"
+        },
+        {
+         "type": "button",
+         "icon": "refresh",
+         "label": "t:ops.trace.refresh",
+         "act": "plugin:ops/traceRefresh"
+        }
+       ]
+      },
+      {
+       "type": "empty",
+       "when": "$.loading",
+       "text": "t:ops.trace.loading"
+      },
+      {
+       "type": "empty",
+       "when": [
+        "!$.loading",
+        "!$.hasTraces"
+       ],
+       "text": "$.emptyText"
+      },
+      {
+       "type": "component",
+       "when": "$.hasTraces",
+       "use": "waterfall",
+       "props": "$.chart"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "ns": "ops",
+ "i18n": {
+  "zh": {
+   "title": "运维看板",
+   "workbench": "运维",
+   "quota": "额度",
+   "performance": "性能",
+   "metrics": {
+    "100": "最近 100 次",
+    "1000": "最近 1,000 次",
+    "title": "近期性能指标（全局）",
+    "kind": "指标",
+    "window": "观测窗口",
+    "1h": "最近 1 小时",
+    "2d": "最近 2 天",
+    "page": "页面渲染",
+    "container": "容器重画",
+    "http": "慢接口排行",
+    "topic": "切题首屏",
+    "frame": "长帧与长任务",
+    "refresh": "刷新",
+    "loading": "正在读取观测",
+    "off": "采集已停用",
+    "noData": "本窗口暂无观测。执行相关操作后刷新。",
+    "noHistory": "本窗口没有留存样本。在采集设置中开启后可记录新观测。",
+    "capped": "已达到该类的保留上限，仅显示最近 50,000 个观测。",
+    "lost": "本次采集期间有 {0} 个观测未能入库。",
+    "httpColumn": "接口",
+    "topicColumn": "操作",
+    "topicOpen": "切换到对话首屏",
+    "pageColumn": "页面",
+    "containerColumn": "页面 / 容器",
+    "frameColumn": "浏览器观测",
+    "n": "样本",
+    "draws": "重画",
+    "reference": "历史参考",
+    "coverage": "实际覆盖",
+    "status": "HTTP 状态",
+    "local": "本地数据",
+    "external": "可能等待外部 I/O",
+    "unclassified": "未分类",
+    "small": "* 样本较少。P95 少于 20 个、P99 少于 100 个时接近最大值。",
+    "fewRef": "不足 · {0} 个",
+    "band": "{0} – {1} · {2} 个",
+    "slowTitle": "{0} · 最慢样本",
+    "sample": "样本号",
+    "at": "完成时间",
+    "duration": "实测耗时"
+   },
+   "trace": {
+    "title": "单次瀑布图",
+    "expiredSample": "详细追踪窗口里已没有这条请求。近期指标仍保留它的耗时和时间。",
+    "kind": "追踪类型",
+    "record": "追踪记录",
+    "refresh": "刷新",
+    "topic": "打开主题",
+    "request": "HTTP 请求",
+    "browser": "页面活动",
+    "all": "全部",
+    "loading": "正在读取追踪记录",
+    "empty": "还没有这类记录。执行一次操作后刷新。",
+    "fetch": "浏览器请求",
+    "perSecond": "每秒推送 {0} 次、重画 {1} 次、长帧 {2} 次",
+    "longFrame": "页面长帧",
+    "route": "切换页面",
+    "pdl_render": "PDL 重画",
+    "browser_paint": "等待浏览器出帧",
+    "browser_navigation": "页面加载",
+    "turn_run": "成员回合",
+    "turn_first_text": "等待首字"
+   },
+   "collect": {
+    "title": "采集设置",
+    "metrics": "近期指标",
+    "trace": "详细追踪",
+    "otlp": "OTLP/HTTP 地址",
+    "otlpPlaceholder": "https://…/v1/traces",
+    "save": "保存",
+    "otlpHelp": "留空仅保存在本机。"
+   },
+   "usageTab": "用量",
+   "period": "时间范围",
+   "today": "今天",
+   "last7": "近 7 天",
+   "last30": "近 30 天",
+   "custom": "自定义",
+   "from": "起始日期",
+   "to": "结束日期",
+   "apply": "应用",
+   "dateOrder": "结束日期须在起始日期当天或之后。",
+   "group": "分组",
+   "client": "客户端",
+   "model": "模型",
+   "member": "成员",
+   "topic": "主题",
+   "day": "日期",
+   "currentTopic": "当前主题",
+   "currentSubtree": "当前主题及子主题",
+   "deletedMember": "已删除成员",
+   "unknownClient": "未记录客户端",
+   "unknownModel": "模型未知",
+   "search": "添加用量筛选",
+   "all": "全部",
+   "loading": "正在读取用量",
+   "reload": "重新读取",
+   "empty": "这个范围内没有已结束的尝试。",
+   "range": "{0} 至 {1} · {2}",
+   "total": "合计",
+   "attempts": "尝试",
+   "reportedAny": "有用量",
+   "inputTokens": "输入",
+   "outputTokens": "输出",
+   "cachedReadTokens": "缓存读",
+   "cachedWriteTokens": "缓存写",
+   "cacheHitRate": "缓存命中率",
+   "reported": "{0} / {1} 笔有报告",
+   "chart": "已报告的输入 token",
+   "chartTop": "已报告的输入 token · 前 {0} 组",
+   "inputTip": "{0} · 输入 {1} token",
+   "usageTitle": "Token 用量"
+  },
+  "en": {
+   "title": "Operations",
+   "workbench": "Operations",
+   "quota": "Quotas",
+   "performance": "Performance",
+   "metrics": {
+    "100": "Last 100",
+    "1000": "Last 1,000",
+    "title": "Recent performance (global)",
+    "kind": "Metric",
+    "window": "Observation window",
+    "1h": "Last hour",
+    "2d": "Last 2 days",
+    "page": "Page rendering",
+    "container": "Container redraws",
+    "http": "Slow HTTP routes",
+    "topic": "Topic switch to first frame",
+    "frame": "Long frames and tasks",
+    "refresh": "Refresh",
+    "loading": "Loading observations",
+    "off": "Collection stopped",
+    "noData": "No observations in this window. Perform the action and refresh.",
+    "noHistory": "No retained samples in this window. Enable collection in settings to record new observations.",
+    "capped": "Showing the latest 50,000 retained observations of this kind.",
+    "lost": "{0} observations could not be stored during this collection session.",
+    "httpColumn": "HTTP route",
+    "topicColumn": "Action",
+    "topicOpen": "Switch to conversation",
+    "pageColumn": "Page",
+    "containerColumn": "Page / container",
+    "frameColumn": "Browser observer",
+    "n": "Samples",
+    "draws": "Redraws",
+    "reference": "Historical range",
+    "coverage": "Observed",
+    "status": "HTTP status",
+    "local": "Local data",
+    "external": "May wait for external I/O",
+    "unclassified": "Unclassified",
+    "small": "* Small sample. P95 below 20 observations and P99 below 100 observations approach the maximum.",
+    "fewRef": "Insufficient · {0}",
+    "band": "{0} – {1} · {2}",
+    "slowTitle": "{0} · Slowest samples",
+    "sample": "Sample",
+    "at": "Completed",
+    "duration": "Measured duration"
+   },
+   "trace": {
+    "title": "Single trace waterfall",
+    "expiredSample": "This request is outside the retained detailed traces. Its duration and time remain in recent metrics.",
+    "kind": "Trace type",
+    "record": "Trace",
+    "refresh": "Refresh",
+    "topic": "Open topic",
+    "request": "HTTP requests",
+    "browser": "Page activity",
+    "all": "All",
+    "loading": "Loading traces",
+    "empty": "No matching traces yet. Perform an action, then refresh.",
+    "fetch": "Browser request",
+    "perSecond": "{0} pushes, {1} redraws, {2} long frames per second",
+    "longFrame": "Long frame",
+    "route": "Route",
+    "pdl_render": "PDL render",
+    "browser_paint": "Wait for frame",
+    "browser_navigation": "Page load",
+    "turn_run": "Member turn",
+    "turn_first_text": "Time to first text"
+   },
+   "collect": {
+    "title": "Collection settings",
+    "metrics": "Recent metrics",
+    "trace": "Detailed tracing",
+    "otlp": "OTLP/HTTP endpoint",
+    "otlpPlaceholder": "https://…/v1/traces",
+    "save": "Save",
+    "otlpHelp": "Empty keeps traces only on this machine."
+   },
+   "usageTab": "Usage",
+   "period": "Date range",
+   "today": "Today",
+   "last7": "Last 7 days",
+   "last30": "Last 30 days",
+   "custom": "Custom",
+   "from": "Start date",
+   "to": "End date",
+   "apply": "Apply",
+   "dateOrder": "The end date must be on or after the start date.",
+   "group": "Group by",
+   "client": "Client",
+   "model": "Model",
+   "member": "Member",
+   "topic": "Topic",
+   "day": "Date",
+   "currentTopic": "Current topic",
+   "currentSubtree": "Current topic and descendants",
+   "deletedMember": "Deleted member",
+   "unknownClient": "Client not recorded",
+   "unknownModel": "Unknown model",
+   "search": "Add a usage filter",
+   "all": "All",
+   "loading": "Loading usage",
+   "reload": "Reload",
+   "empty": "No ended attempts match this range.",
+   "range": "{0} to {1} · {2}",
+   "total": "Total",
+   "attempts": "Attempts",
+   "reportedAny": "Reported usage",
+   "inputTokens": "Input",
+   "outputTokens": "Output",
+   "cachedReadTokens": "Cache read",
+   "cachedWriteTokens": "Cache write",
+   "cacheHitRate": "Cache hit rate",
+   "reported": "Reported by {0} of {1} attempts",
+   "chart": "Reported input tokens",
+   "chartTop": "Reported input tokens · top {0} groups",
+   "inputTip": "{0} · {1} input tokens",
+   "usageTitle": "Token usage"
+  }
+ },
+ "eager": true,
+ "inserts": [
+  {
+   "id": "collection-settings",
+   "anchor": "ops.panels.performance",
+   "at": "inside",
+   "priority": -1,
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "config.group",
+      "data": {
+       "scope": "plugin:ops"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "id": "recent-performance",
+   "anchor": "ops.panels.performance",
+   "at": "inside",
+   "priority": 1,
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "metrics.recent"
+     }
+    ]
+   }
+  },
+  {
+   "id": "waterfall",
+   "anchor": "ops.panels.performance",
+   "at": "inside",
+   "priority": 10,
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "trace.waterfall"
+     }
+    ]
+   }
+  },
+  {
+   "id": "usage-panel",
+   "anchor": "ops.panels.usage",
+   "at": "inside",
+   "priority": 10,
+   "node": {
+    "type": "box",
+    "blocks": [
+     {
+      "type": "view",
+      "id": "ops.usage"
+     }
+    ]
+   }
+  }
+ ]
+}

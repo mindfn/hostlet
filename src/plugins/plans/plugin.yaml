@@ -1,0 +1,44 @@
+pluginId: plans
+foundation: true
+console: console/
+name: 规划
+description:
+  default: 跟踪主题中的计划、进度与卡点，并在停滞时提醒。
+  translations:
+    zh: 跟踪主题中的计划、进度与卡点，并在停滞时提醒。
+    en: Track plans, progress, and blockers in topics, with reminders when work stalls.
+configuration:
+  - key: stallMinutes
+    kind: number
+    label:
+      default: 提醒等待时间
+      translations:
+        zh: 提醒等待时间
+        en: Stall reminder delay
+    description:
+      default: 已声明的卡点或持续没有相关工作的规划在这段时间后提醒。
+      translations:
+        zh: 已声明的卡点或持续没有相关工作的规划在这段时间后提醒。
+        en: Remind about declared blockers or plans with no related work after this much time.
+    default: 30
+    minimum: 1
+    unit: minutes
+    integer: true
+    presets: [5, 15, 30, 60, 120]
+  - key: autoStart
+    kind: boolean
+    label: 自动开工
+    description: 记着、未暂挂、预设了执行安排的规划，前置规划都已完成且约定时间已到（两者至少有一项）时，按执行安排自动交办。交给执行安排里的成员，没有时交给承接主题（新子题按父题）的默认接话人，都没有就不自动开工。交办由「规划」发出，记录写明触发规则。
+    default: true
+  - key: autoStartPerMember
+    kind: number
+    label: 每位成员同时在做上限
+    description: 被交办成员手上未暂挂的在做规划达到这个数时，自动开工先排队。
+    default: 3
+    minimum: 1
+  - key: autoStartQuotaPercent
+    kind: number
+    label: 额度预测缺失时的阈值（%）
+    description: 自动开工按消耗速度估算额度能否撑到重置。缺少估算时，任一窗口使用达到此比例即排队。声明等待成员时也用此比例识别额度卡点。
+    default: 90
+    minimum: 1

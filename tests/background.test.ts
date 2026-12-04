@@ -1,0 +1,541 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import type { Events } from '../src/runtime/runtime.ts';
+import type { Task } from '../src/plugins/schedule/index.ts';
+import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+
+type Host = Awaited<ReturnType<typeof testHost>>;
+type JobRow = {
+  id: string;
+  startedAt: number;
+  endedAt?: number;
+  messageId?: string;
+  checkTaskId?: string;
+  [field: string]: unknown;
+};
+
+const longCommand = `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`;
+const openJobs = (t: Host): { jobId: string; topicId: string; checkTaskId?: string }[] =>
+  JSON.parse(readFileSync(join(t.home, 'plugins', 'background', 'open.json'), 'utf8'));
+const checks = (t: Host, topic: string) =>
+  t.host.runtime.get('entry').invoke('schedule.tasks', { topic }) as Promise<Task[]>;
+
+async function jobs(t: Host, topicId?: string, history = false): Promise<JobRow[]> {
+  const query = new URLSearchParams();
+  if (topicId !== undefined) query.set('topic', topicId);
+  if (history) query.set('history', 'true');
+  const res = await fetch(`${t.host.url}/api/jobs?${query}`);
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+test('background history records process results, orders jobs, and locates visible completion messages', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'command history' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const background = t.host.runtime.get('background');
+  const start = (command: string, note?: string) => background.start({ topicId: topic.id, memberId: ann.id, command, note });
+  const file = join(topic.dir, 'background.jsonl');
+  assert.equal(existsSync(file), false);
+
+  const older = start(longCommand);
+  const command = `"${process.execPath}" -e "console.log(['history', 'output'].join('-')); setTimeout(() => {}, 50)"`;
+  const note = 'report back when done';
+  const success = start(command, note);
+  await until(() => !background.get(success), 'the successful command to finish');
+  const failure = start('exit 7');
+  await until(() => !background.get(failure), 'the failing command to finish');
+  const newer = start(longCommand);
+
+  const before = await jobs(t, topic.id, true);
+  assert.deepEqual(before.map(({ id, status }) => [id, status]), [
+    [newer, 'running'], [older, 'running'], [failure, 'failed'], [success, 'completed'],
+  ]);
+  assert.equal(typeof before[0]!.pid, 'number');
+  assert.match(String(before[0]!.runningFor), /^\d+s$/);
+  assert.equal(before[2]!.code, 7);
+  assert.equal(before[2]!.signal, null);
+  assert.equal(before[2]!.stopped, false);
+
+  const completed = before[3]!;
+  const { startedAt, endedAt, messageId, checkTaskId } = completed;
+  assert.ok(endedAt !== undefined && endedAt >= startedAt);
+  assert.ok(messageId);
+  assert.ok(checkTaskId);
+  const base = { id: success, topicId: topic.id, memberId: ann.id, command, note, startedAt, checkEvery: 30, timeout: 240 };
+  const scheduled = { ...base, checkTaskId };
+  const terminal = { ...scheduled, endedAt, code: 0, signal: null, stopped: false, messageId };
+  assert.deepEqual(completed, {
+    ...terminal, status: 'completed', durationMs: endedAt - startedAt, address: `chat-${topic.id}/${messageId}`,
+  });
+  const message = t.messages.get(messageId)!;
+  assert.equal(message.topicId, topic.id);
+  assert.deepEqual(message.from, { kind: 'member', id: 'background' });
+  assert.match(message.content, /history-output/);
+  const raw = readFileSync(file, 'utf8');
+  assert.doesNotMatch(raw, /history-output/);
+  const records = raw.trimEnd().split('\n').map((line) => JSON.parse(line) as JobRow);
+  assert.deepEqual(records.filter(({ id }) => id === success), [base, scheduled, terminal]);
+
+  const stop = await fetch(`${t.host.url}/api/jobs/${older}/stop`, { method: 'POST' });
+  assert.equal(stop.status, 200);
+  await until(() => !background.get(older), 'the stopped command to finish');
+  const after = await jobs(t, topic.id, true);
+  assert.deepEqual(after.map(({ id, status }) => [id, status]), [
+    [newer, 'running'], [older, 'canceled'], [failure, 'failed'], [success, 'completed'],
+  ]);
+  assert.equal(after[1]!.stopped, true);
+  if (process.platform !== 'win32') {
+    assert.equal(after[1]!.code, null);
+    assert.equal(after[1]!.signal, 'SIGKILL');
+  }
+  assert.ok(after[1]!.messageId);
+  const remaining = openJobs(t);
+  assert.deepEqual(remaining.map(({ jobId }) => jobId), [newer]);
+  assert.deepEqual((await checks(t, topic.id)).map(({ id }) => id), [remaining[0]!.checkTaskId]);
+
+  const deleted = await fetch(`${t.host.url}/api/messages/${messageId}`, { method: 'DELETE' });
+  assert.equal(deleted.status, 200);
+  const updated = (await jobs(t, topic.id, true)).find(({ id }) => id === success)!;
+  const { address: _address, ...withoutAddress } = completed;
+  assert.deepEqual(updated, { ...withoutAddress, messageDeleted: true });
+  await t.close();
+});
+
+test('background reports keep shell text literal with inline code or matching fences', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'command formatting' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const background = t.host.runtime.get('background');
+  t.a2a.hold(true);
+  const report = async (command: string) => {
+    const id = background.start({ topicId: topic.id, memberId: ann.id, command });
+    await until(() => !background.get(id), 'the command to finish');
+    const row = (await jobs(t, topic.id, true)).find((job) => job.id === id)!;
+    assert.equal(row.code, 0);
+    assert.ok(row.messageId);
+    return t.messages.get(row.messageId)!.content;
+  };
+
+  assert.match(await report('exit 0'), /^后台任务结束：`exit 0`（退出码 0，用时 \d+ 秒）\n\n没有输出。$/);
+
+  const windows = process.platform === 'win32';
+  const script = (windows ? [
+    '    rem script comment',
+    '  rem line one',
+    'rem line two',
+    '',
+    '  echo # heading',
+    'echo - list item',
+    'echo ^> quote',
+    'echo $var and $x^^2$',
+  ] : [
+    '    # script comment',
+    "  value='line one",
+    "line two'",
+    '',
+    "  cat <<'SCRIPT'",
+    '# heading',
+    '- list item',
+    '> quote',
+    '$var and $x^2$',
+    'SCRIPT',
+  ]).join('\n');
+  const multiline = '\n\t\n' + script.replace('comment\n', 'comment\r\n').replace('one\n', 'one\r') + '\n \t\n';
+  const reported = await report(multiline);
+  assert.match(reported, /^后台任务结束（退出码 0，用时 \d+ 秒）：\n/);
+  assert.ok(reported.includes('\n```\n' + script + '\n```\n\n'));
+  assert.doesNotMatch(reported, /\r/);
+
+  writeFileSync(join(topic.dir, 'fixture-echo.cjs'), 'for (const line of process.argv.slice(2)) console.log(line);');
+  const quote = windows ? '"' : "'";
+  const echo = (...lines: string[]) => 'node fixture-echo.cjs ' + lines.map((line) => quote + line + quote).join(' ');
+  const tick = echo('`literal`');
+  assert.ok((await report(tick)).includes('\n```\n' + tick + '\n```\n\n'));
+
+  const triple = echo('```', '```sh', 'https://example.net/output', 'last line');
+  const fenced = await report(triple);
+  assert.ok(fenced.includes('\n````\n' + triple + '\n````\n\n'));
+  assert.ok(fenced.endsWith('输出（末尾部分）：\n````\n```\n```sh\nhttps://example.net/output\nlast line\n````'));
+  await t.close();
+});
+
+test('people can query one topic, members can only query their own, and archived history remains readable', async () => {
+  const t = await testHost();
+  const here = t.topics.create({ title: 'here' });
+  const other = t.topics.create({ title: 'other' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const { url, runtime } = t.host;
+  const background = runtime.get('background');
+  const start = (topicId: string, command: string) => background.start({ topicId, memberId: ann.id, command });
+  assert.deepEqual(await jobs(t, here.id, true), []);
+  const local = start(here.id, longCommand);
+  const remote = start(other.id, longCommand);
+  const remoteDone = start(other.id, 'exit 0');
+  await until(() => !background.get(remoteDone), 'the other topic’s short command to finish');
+
+  assert.deepEqual((await jobs(t)).map(({ id }) => id), [local, remote]);
+  assert.deepEqual((await jobs(t, other.id)).map(({ id }) => id), [remote]);
+  assert.deepEqual((await jobs(t, other.id, true)).map(({ id }) => id), [remote, remoteDone]);
+  assert.deepEqual((await jobs(t, here.id, true)).map(({ id }) => id), [local]);
+  assert.equal((await fetch(`${url}/api/jobs?history=true`)).status, 400);
+  assert.equal((await fetch(`${url}/api/jobs?topic=top_missing&history=true`)).status, 404);
+
+  const entry = runtime.get('entry');
+  const caller = { member: ann, topicId: here.id };
+  const memberJobs = async (args: { history?: boolean } = {}) => JSON.parse(String(await entry.say('instances.jobs', args, caller))) as JobRow[];
+  assert.deepEqual((await memberJobs({ history: true })).map(({ id, memberId }) => [id, memberId]), [[local, '@ann']]);
+  await assert.rejects(entry.invoke('instances.jobs', { topic: other.id, history: true }, caller), { status: 400 });
+  await assert.rejects(entry.invoke('instances.job_stop', { id: remote }, caller), { status: 403 });
+
+  const archived = await fetch(`${url}/api/topics/${here.id}/archive`, { method: 'POST' });
+  assert.equal(archived.status, 200);
+  await until(() => !background.get(local), 'archiving to stop the local command');
+  assert.deepEqual(await jobs(t, here.id), []);
+  const [canceled] = await jobs(t, here.id, true);
+  assert.equal(canceled?.id, local);
+  assert.equal(canceled?.status, 'canceled');
+  assert.equal(canceled?.error, '主题已归档');
+  assert.equal(canceled?.messageId, undefined);
+  assert.equal(canceled?.address, undefined);
+  assert.deepEqual(await memberJobs(), []);
+  assert.deepEqual((await memberJobs({ history: true })).map(({ id, status }) => [id, status]), [[local, 'canceled']]);
+  assert.throws(() => start(here.id, 'exit 0'), { status: 409 });
+
+  t.topics.remove(other.id);
+  assert.equal((await fetch(`${url}/api/jobs?topic=${other.id}&history=true`)).status, 404);
+  await t.close();
+});
+
+test('restart reconciles only open jobs, reports in the original thread, and wakes the recipient', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'restart history' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const background = t.host.runtime.get('background');
+  const start = (command: string) => background.start({ topicId: topic.id, memberId: ann.id, command });
+  const completed = start('exit 0');
+  await until(() => !background.get(completed), 'the short command to finish before the restart');
+  const [result] = await jobs(t, topic.id, true);
+  const thread = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'command thread', threadable: true,
+  });
+  const interrupted = background.start({ topicId: topic.id, memberId: ann.id, thread: thread.id, command: longCommand, note: 'restart fixture' });
+  const { id: serviceId } = await t.host.runtime.get('entry').invoke('instances.job_start', {
+    topicId: topic.id, memberId: ann.id, command: longCommand, note: 'preview service', service: true,
+  }) as { id: string };
+  const running = (await jobs(t)).find(({ id }) => id === interrupted)!;
+  assert.ok(running.checkTaskId);
+  assert.deepEqual(openJobs(t), [
+    { jobId: interrupted, topicId: topic.id, checkTaskId: running.checkTaskId },
+    { jobId: serviceId, topicId: topic.id },
+  ]);
+  const unrelated = t.topics.create({ title: 'history outside the open list' });
+  const oldFile = join(unrelated.dir, 'background.jsonl');
+  const oldRow = JSON.stringify({ id: 'job_before_open_list', startedAt: 1, memberId: ann.id, topicId: unrelated.id, command: 'exit 0', note: '' }) + '\n';
+  writeFileSync(oldFile, oldRow);
+  await t.close(true);
+
+  const next = await testHost(t.home);
+  assert.deepEqual(await jobs(next), []);
+  const history = await jobs(next, topic.id, true);
+  assert.equal(history.length, 3);
+  const recovered = history.find(({ id }) => id === interrupted)!;
+  assert.equal(recovered.status, 'failed');
+  assert.equal(recovered.error, '宿主重启，命令中断');
+  assert.equal(recovered.checkTaskId, running.checkTaskId);
+  assert.ok(recovered.endedAt !== undefined && recovered.endedAt >= running.startedAt);
+  assert.ok(recovered.messageId);
+  const report = next.messages.get(recovered.messageId)!;
+  assert.equal(report.thread, thread.id);
+  assert.deepEqual(report.to, [ann.id]);
+  assert.match(report.content, /^后台任务中断（宿主重启）.*\n\n启动时的备注：restart fixture/s);
+  const service = history.find(({ id }) => id === serviceId)!;
+  assert.equal(service.service, true);
+  assert.equal(service.status, 'failed');
+  assert.ok(service.endedAt !== undefined);
+  assert.ok(service.messageId);
+  const serviceReport = next.messages.get(service.messageId)!;
+  assert.deepEqual(serviceReport.to, [ann.id]);
+  assert.match(serviceReport.content, /^服务已停止（宿主重启）/);
+  assert.match(serviceReport.content, /原命令再次调用 `job_start`/);
+  assert.deepEqual(openJobs(next), []);
+  assert.deepEqual(await checks(next, topic.id), []);
+  assert.equal(readFileSync(oldFile, 'utf8'), oldRow);
+  await until(() => next.messages.page(topic.id).some(({ from, read, status }) =>
+    from.id === ann.id && read?.includes(report.id) && status === 'completed'), 'the member to read the interrupted report', 6000);
+  await until(() => next.messages.page(topic.id).some(({ from, read, status }) =>
+    from.id === ann.id && read?.includes(serviceReport.id) && status === 'completed'), 'the member to read the service report', 6000);
+  assert.deepEqual(history.find(({ id }) => id === completed), result);
+  await next.close();
+});
+
+test('a service skips checks and the restart wait list, and stops through the normal job operation', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'temporary service' });
+  const { runtime } = t.host;
+  const entry = runtime.get('entry');
+  const start = (options: { service: boolean; checkEvery?: number; timeout?: number }) =>
+    fetch(t.host.url + '/api/jobs', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ topicId: topic.id, command: longCommand, ...options }),
+    });
+  for (const setting of [{ checkEvery: 1 }, { timeout: 0 }]) {
+    const invalid = await start({ service: true, ...setting });
+    assert.equal(invalid.status, 400);
+    assert.match((await invalid.json()).error, /常驻服务不能同时设置/);
+  }
+  assert.deepEqual(await jobs(t, topic.id, true), []);
+
+  const started = await start({ service: true });
+  assert.equal(started.status, 200);
+  const { id } = await started.json() as { id: string };
+  const [row] = await jobs(t, topic.id);
+  assert.equal(row?.id, id);
+  assert.equal(row?.service, true);
+  assert.equal(row?.checkEvery, undefined);
+  assert.equal(row?.timeout, undefined);
+  assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id }]);
+  assert.deepEqual(await checks(t, topic.id), []);
+  await entry.invoke('instances.job_check', { jobId: id });
+  assert.deepEqual(t.messages.page(topic.id), []);
+
+  const task = await start({ service: false, checkEvery: 1 });
+  assert.equal(task.status, 200);
+  const { id: taskId } = await task.json() as { id: string };
+  const busy = (await runtime.serial('restart.busy', {})).flat().filter(Boolean);
+  assert.equal(busy.length, 1);
+  assert.ok(busy[0]?.includes(`?job=${taskId})`));
+  assert.deepEqual((await checks(t, topic.id)).map(({ args }) => args.jobId), [taskId]);
+
+  await entry.invoke('instances.job_stop', { id });
+  await until(() => !openJobs(t).some(({ jobId }) => jobId === id), 'the service to leave the open list');
+  const stopped = (await jobs(t, topic.id, true)).find((job) => job.id === id)!;
+  assert.deepEqual([stopped.status, stopped.service, stopped.stopped], ['canceled', true, true]);
+  assert.match(t.messages.get(stopped.messageId!)!.content, /^服务已停止/);
+  await t.close();
+});
+
+test('a service that exits by itself reports failure even with exit code zero', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'service exit' });
+  const { runtime } = t.host;
+  const entry = runtime.get('entry');
+  const command = `"${process.execPath}" -e "console.log('preview ended'); setTimeout(() => {}, 50)"`;
+  const { id } = await entry.invoke('instances.job_start', { topicId: topic.id, command, service: true }) as { id: string };
+  await until(() => openJobs(t).length === 0, 'the service to finish');
+  const [row] = await jobs(t, topic.id, true);
+  assert.deepEqual([row?.id, row?.status, row?.service, row?.code], [id, 'failed', true, 0]);
+  const report = t.messages.get(row!.messageId!)!.content;
+  assert.match(report, /^服务意外退出.*（退出码 0，/);
+  assert.match(report, /输出（末尾部分）：\n```\npreview ended\n```$/);
+  await t.close();
+});
+
+test('a recurring check reports in the job thread and stops a job at its timeout', async ({ mock }) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'scheduled checks' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const { runtime } = t.host;
+  const entry = runtime.get('entry');
+  const background = runtime.get('background');
+  t.a2a.hold(true);
+  writePluginSettings(t.home, 'background', { checkEvery: 1, timeout: 0 });
+  const thread = t.messages.publish({
+    topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'build', threadable: true,
+  });
+  const command = `"${process.execPath}" -e "console.log('tail-123'); setTimeout(() => {}, 30000)"`;
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const jobId = background.start({ topicId: topic.id, memberId: ann.id, thread: thread.id, command, note: 'check the build' });
+    const job = background.get(jobId)!;
+    const [task] = await checks(t, topic.id);
+    assert.equal(task?.op, 'instances.job_check');
+    assert.deepEqual(task?.args, { jobId });
+    assert.deepEqual(task?.when, { kind: 'every', from: job.startedAt, minutes: 1 });
+    assert.equal(task?.about, command.slice(0, 60) + '…');
+    assert.deepEqual(openJobs(t), [{ jobId, topicId: topic.id, checkTaskId: task.id }]);
+    await assert.rejects(entry.invoke('instances.job_check', { jobId }, { member: ann, topicId: topic.id }), { status: 403 });
+    assert.equal(runtime.get('tools').servers().some(({ tools }) => tools.some(({ name }) => name === 'job_check')), false);
+    if (!job.output.includes('tail-123')) await once(job.child.proc.stdout!, 'data');
+    for (let n = 1; n <= 2; n++) {
+      mock.timers.tick(60_000);
+      await checks(t, topic.id);
+      const reminders = t.messages.page(topic.id).filter(({ content }) => content.startsWith('后台任务仍在运行'));
+      assert.equal(reminders.length, n);
+      assert.equal(reminders.at(-1)?.thread, thread.id);
+      assert.deepEqual(reminders.at(-1)?.to, [ann.id]);
+      assert.match(reminders.at(-1)!.content, new RegExp(`已运行 ${60 * n} 秒`));
+      assert.match(reminders.at(-1)!.content, /启动时的备注：check the build/);
+      assert.ok(reminders.at(-1)!.content.endsWith('输出（末尾部分）：\n```\ntail-123\n```'));
+    }
+    const limited = await entry.invoke('instances.job_start', {
+      topicId: topic.id, memberId: ann.id, command: longCommand, checkEvery: 30, timeout: 1,
+    }) as { id: string };
+    const limitedTask = (await checks(t, topic.id)).find(({ args }) => args.jobId === limited.id)!;
+    assert.equal(limitedTask.when.kind === 'every' && limitedTask.when.minutes, 1);
+    const child = background.get(limited.id)!.child;
+    mock.timers.tick(60_000);
+    await child.exited;
+    const row = (await jobs(t, topic.id, true)).find(({ id }) => id === limited.id)!;
+    assert.equal(row.checkEvery, 30);
+    assert.equal(row.timeout, 1);
+    assert.equal(row.status, 'failed');
+    assert.equal(row.timedOut, true);
+    assert.match(t.messages.get(row.messageId!)!.content, /^后台任务超时/);
+    assert.deepEqual((await checks(t, topic.id)).map(({ id }) => id), [task.id]);
+    assert.deepEqual(openJobs(t).map(({ jobId }) => jobId), [jobId]);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
+
+test('a job starts and stops with schedule disabled', async () => {
+  const t = await testHost();
+  const { runtime } = t.host;
+  await runtime.disable('schedule');
+  const topic = t.topics.create({ title: 'without a scheduler' });
+  const entry = runtime.get('entry');
+  const background = runtime.get('background');
+  const { id } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: longCommand, timeout: 1,
+  }) as { id: string };
+  assert.ok(background.get(id));
+  assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id }]);
+  await entry.invoke('instances.job_stop', { id });
+  await until(() => openJobs(t).length === 0, 'the stopped job to leave the open list');
+  const [row] = await jobs(t, topic.id, true);
+  assert.equal(row?.status, 'canceled');
+  assert.equal(row?.checkTaskId, undefined);
+  await t.close();
+});
+
+test('background changes reach SSE and disabling the plugin withdraws its registrations', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'background events' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const { url, runtime } = t.host;
+  const stream = await fetch(`${url}/api/events`, { signal: AbortSignal.timeout(10000) });
+  const reader = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    const frame = (payload: object) => `event: background.changed\ndata: ${JSON.stringify(payload)}\n\n`;
+    let events = '';
+    const readUntil = async (text: string) => {
+      while (!events.includes(text)) {
+        const next = await reader.read();
+        assert.equal(next.done, false);
+        events += next.value;
+      }
+    };
+    const run = async () => {
+      const background = runtime.get('background');
+      const jobId = background.start({ topicId: topic.id, memberId: ann.id, command: 'exit 0' });
+      const identity = { jobId, topicId: topic.id, memberId: ann.id };
+      const started = frame({ ...identity, status: 'running' });
+      await readUntil(started);
+      await until(() => !background.get(jobId), 'the command to finish');
+      const result = (await jobs(t, topic.id, true)).find(({ id }) => id === jobId)!;
+      assert.ok(result.messageId);
+      const finished = frame({ ...identity, status: 'completed', messageId: result.messageId });
+      await readUntil(finished);
+      assert.ok(events.indexOf(started) < events.indexOf(finished));
+      return result;
+    };
+
+    const result = await run();
+    const toggle = (action: 'disable' | 'enable') => fetch(`${url}/api/plugins/background/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action }),
+    });
+    assert.equal((await toggle('disable')).status, 200);
+    assert.equal((await fetch(`${url}/api/jobs`)).status, 404);
+    assert.equal((await fetch(`${url}/api/jobs?topic=${topic.id}&history=true`)).status, 404);
+    assert.equal((await fetch(`${url}/api/jobs/${result.id}/stop`, { method: 'POST' })).status, 404);
+    assert.equal(runtime.has('background'), false);
+    assert.equal(runtime.get('tools').servers().find(({ server }) => server === 'hostlet')?.tools.some((t) => t.name === 'job_start'), false);
+
+    assert.equal((await toggle('enable')).status, 200);
+    assert.deepEqual(await jobs(t, topic.id, true), [result]);
+    await run();
+  } finally {
+    await reader.cancel();
+  }
+  await t.close();
+});
+
+test('a background job and its stop action settle even when a detached descendant keeps stdio open', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'detached stdio job' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const script = join(topic.dir, 'spawn-detached.mjs');
+  writeFileSync(script, [
+    "import { spawn } from 'node:child_process';",
+    "import { writeFileSync } from 'node:fs';",
+    'const [pidFile] = process.argv.slice(2);',
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });",
+    'writeFileSync(pidFile, String(child.pid));',
+    'child.unref();',
+    "console.log('leader-exited');",
+  ].join('\n'));
+  const pidFiles: string[] = [];
+  const reapAll = () => {
+    for (const file of pidFiles) {
+      if (!existsSync(file)) continue;
+      const pid = Number(readFileSync(file, 'utf8'));
+      if (!pid) continue;
+      try { process.kill(pid, 'SIGKILL'); } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+      }
+    }
+  };
+  try {
+    const background = t.host.runtime.get('background');
+    const autoPid = join(topic.dir, 'auto.pid');
+    pidFiles.push(autoPid);
+    const autoId = background.start({ topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" "${script}" "${autoPid}"` });
+    await until(() => !background.get(autoId), 'job with detached stdio holder to settle automatically', 3000);
+    const autoRow = (await jobs(t, topic.id, true)).find(({ id }) => id === autoId)!;
+    assert.equal(autoRow.status, 'completed');
+    assert.equal(autoRow.code, 0);
+    assert.doesNotThrow(() => process.kill(Number(readFileSync(autoPid, 'utf8')), 0));
+
+    const stopPid = join(topic.dir, 'stop.pid');
+    pidFiles.push(stopPid);
+    const stopId = background.start({ topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" "${script}" "${stopPid}"` });
+    await once(background.get(stopId)!.child.proc, 'exit');
+    await t.host.runtime.get('entry').invoke('instances.job_stop', { id: stopId });
+    await until(() => !background.get(stopId), 'stopped job with detached stdio holder to settle immediately', 1000);
+    const stopRow = (await jobs(t, topic.id, true)).find(({ id }) => id === stopId)!;
+    assert.equal(stopRow.status, 'canceled');
+    assert.doesNotThrow(() => process.kill(Number(readFileSync(stopPid, 'utf8')), 0));
+  } finally {
+    reapAll();
+    await t.close();
+  }
+});
+
+test('background commands preserve quoted executable paths with spaces and quoted arguments', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const topic = host.topics.create({ title: 'quoted command' });
+  const ann = host.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const background = host.host.runtime.get('background');
+  const dir = testDirectory('bg quoted ');
+  const script = join(dir, 'echo arg.mjs');
+  writeFileSync(script, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+  const tool = join(dir, process.platform === 'win32' ? 'run tool.cmd' : 'run tool');
+  if (process.platform === 'win32') {
+    writeFileSync(tool, `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`);
+  } else {
+    writeFileSync(tool, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+  }
+  const jobId = background.start({ topicId: topic.id, memberId: ann.id, command: `"${tool}" "fix bug" "two words"` });
+  await until(() => !background.get(jobId), 'the quoted background command to finish');
+  const row = (await jobs(host, topic.id, true)).find(({ id }) => id === jobId)!;
+  assert.equal(row.status, 'completed');
+  assert.equal(row.code, 0);
+  const completion = host.messages.get(row.messageId!)!;
+  assert.match(completion.content, /\["fix bug","two words"\]/);
+});

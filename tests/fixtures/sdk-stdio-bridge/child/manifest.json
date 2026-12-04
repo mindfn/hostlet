@@ -1,0 +1,55 @@
+{
+  "pluginId": "dev.hostlet.stdio-bridge-sample",
+  "version": "0.1.0",
+  "contractVersion": "0.4.0-candidate.0",
+  "name": "stdio 桥接样本",
+  "features": [
+    {
+      "id": "message-bridge",
+      "name": "Message bridge",
+      "resources": [],
+      "contributions": [
+        {
+          "type": "tool",
+          "id": "bridge_publish"
+        },
+        {
+          "type": "skill",
+          "id": "stdio-bridge"
+        }
+      ]
+    }
+  ],
+  "runtime": {
+    "transport": "stdio",
+    "entrypoint": "plugin.mjs"
+  },
+  "contributions": [
+    {
+      "type": "tool",
+      "id": "bridge_publish",
+      "name": "bridge_publish",
+      "description": "由示例子插件向当前主题发一条消息。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "action": {
+        "method": "tools.call"
+      }
+    },
+    {
+      "type": "skill",
+      "id": "stdio-bridge",
+      "path": "skills/stdio-bridge"
+    }
+  ]
+}

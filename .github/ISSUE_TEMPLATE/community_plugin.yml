@@ -1,0 +1,25 @@
+name: Community Plugin Submission
+description: Share an external Hostlet plugin for the community directory
+labels: ["plugin", "community"]
+body:
+  - type: input
+    id: plugin_name
+    attributes:
+      label: Plugin name & repository URL
+      placeholder: "my-plugin — https://github.com/..."
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What does this plugin add to Hostlet?
+      description: Describe the topic views/PDL panels, MCP tools, bundled Skills, or connectors it provides.
+    validations:
+      required: true
+  - type: textarea
+    id: install
+    attributes:
+      label: Install & prerequisites
+      description: Minimum Hostlet version, external dependencies, and install steps.
+    validations:
+      required: true

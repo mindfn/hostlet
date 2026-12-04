@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { after } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import type { Events, Plugin } from '../src/runtime/runtime.ts';
+import type { Adapter } from '../src/core/types.ts';
+import type { TurnRecord } from '../src/core/a2a.ts';
+import type { PluginMember } from '../src/core/members.ts';
+import { inboxFor } from '../src/plugins/inbox/index.ts';
+import { topicParticipants } from '../src/plugins/sessions/participants.ts';
+import { configOwnership } from '../src/core/config.ts';
+import { MENTION_MARK } from '../src/core/mentions.ts';
+
+process.env.HOSTLET_PORT = '0';
+process.env.HOSTLET_LOG = 'silent';
+
+// node --test isolates each test file in a process. Give its host fixtures and spawned CLIs one disposable root.
+// The file tree returns canonical paths. TEMP can contain a Windows 8.3 alias.
+const testRoot = realpathSync.native(mkdtempSync(join(tmpdir(), 'hostlet-test-run-')));
+process.env.TMPDIR = testRoot;
+if (process.platform === 'win32') process.env.TEMP = testRoot;
+
+export function testDirectory(prefix: string): string {
+  return mkdtempSync(join(testRoot, prefix));
+}
+
+export function tarArchive(entries: [name: string, content: string, type?: string][]): Uint8Array<ArrayBuffer> {
+  const blocks: Buffer[] = [];
+  for (const [name, content, type = '0'] of entries) {
+    const data = Buffer.from(content), header = Buffer.alloc(512);
+    header.write(name);
+    header.write('0000644\0', 100);
+    header.write(data.length.toString(8).padStart(11, '0') + '\0', 124);
+    header.write(type, 156);
+    header.write('ustar\0', 257);
+    header.fill(32, 148, 156);
+    header.write(header.reduce((sum, byte) => sum + byte, 0).toString(8).padStart(6, '0') + '\0 ', 148);
+    blocks.push(header, data, Buffer.alloc((512 - data.length % 512) % 512));
+  }
+  return Uint8Array.from(gzipSync(Buffer.concat([...blocks, Buffer.alloc(1024)])));
+}
+
+/**
+ * The tests ask the host as its console does. A browser says which page a request that changes something comes
+ * from (`Origin`), and the host takes such a request only from a page of its own; Node's `fetch` says nothing, so
+ * here it says what the console's page would. `plainFetch` is the one that says nothing.
+ */
+export const plainFetch = globalThis.fetch;
+export const mention = (handle: string) => `@${handle}${MENTION_MARK}`;
+
+export async function checkUsageSummary(url: string, topicId: string, attempts: TurnRecord[]) {
+  const response = await fetch(`${url}/api/ops/usage?topicId=${encodeURIComponent(topicId)}`);
+  assert.equal(response.status, 200);
+  const { total } = await response.json();
+  const ended = attempts.filter(turn => turn.endedAt !== null);
+  assert.equal(total.turns, ended.length);
+  for (const field of ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'] as const) {
+    const values = ended.flatMap(({ usage }) => usage?.[field] == null ? [] : [usage[field]]);
+    assert.equal(total[field], values.length ? values.reduce((sum, value) => sum + value, 0) : null, field);
+    assert.equal(total.coverage[field], values.length, field);
+  }
+}
+
+globalThis.fetch = (input, init = {}) => {
+  const headers = new Headers(init.headers);
+  if ((init.method ?? 'GET') !== 'GET' && !headers.has('origin')) headers.set('origin', new URL(String(input)).origin);
+  // Fixture work can block the event loop until the host's idle connection expires.
+  if (!headers.has('connection')) headers.set('connection', 'close');
+  return plainFetch(input, { ...init, headers });
+};
+
+const { startHost } = await import('../src/main.ts');
+const { echoAdapter, echoAdapterPlugin } = await import('./fixtures/echo-adapter.ts');
+
+/** The echo member without `append` and without any way to take an API key: stands for a client that cannot take input while it works and runs only on its own login. */
+const { protocols: _none, ...keyless } = echoAdapter;
+const plainAdapter: Adapter = {
+  ...keyless,
+  append: false,
+  command: 'plain-client --serve',
+  skillsDir: '.plain/skills',
+  title: 'echo without append',
+  open(ctx) {
+    const { append: _append, ...rest } = echoAdapter.open(ctx);
+    return rest;
+  },
+};
+
+const plainPlugin: Plugin = {
+  name: 'adapter-plain',
+  needs: ['instances'],
+  start(ctx) {
+    ctx.effect(ctx.get('instances').registerAdapter('plain', plainAdapter));
+  },
+};
+
+// A test that fails before its own close() would leave its host open and the run would never end.
+const open = new Set<() => Promise<void>>();
+after(async () => {
+  try {
+    for (const close of open) await close();
+  } finally {
+    // This includes homes saved for a restart when a failing assertion prevents the reopen.
+    await rm(testRoot, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+export async function testHost(home = testDirectory('hostlet-test-'), extra: Plugin[] = []) {
+  const host = await startHost(['--home', home], [echoAdapterPlugin, plainPlugin, ...extra]);
+  const get = host.runtime.get.bind(host.runtime);
+  const listeners = new Set<{ name: string; read: (payload: unknown) => void }>();
+  const push = get('push');
+  const send = push.send;
+  push.send = (name, payload, client) => {
+    send(name, payload, client);
+    for (const listener of listeners) if (listener.name === name) listener.read(payload);
+  };
+  let closed = false;
+  const stop = async () => {
+    if (closed) return;
+    closed = true;
+    open.delete(stop);
+    await host.stop();
+  };
+  open.add(stop);
+  return {
+    host,
+    home,
+    members: get('members'),
+    topics: get('topics'),
+    messages: get('messages'),
+    a2a: get('a2a'),
+    inbox: (memberId: string) => inboxFor(host.runtime, memberId),
+    participants: (topicId: string) => topicParticipants(host.runtime, topicId),
+    instances: get('instances'),
+    config: configOwnership(get('config')),
+    watchPush(name: string, read: (payload: unknown) => void) {
+      const listener = { name, read };
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    say: (topicId: string, content: string) => get('a2a').send({ topicId, from: { kind: 'member', id: 'owner' }, content }),
+    /** Readable text of the history, as `sender: content`. */
+    history: (topicId: string) => {
+      const members = get('members');
+      return get('messages').page(topicId, { limit: 200 }).map((m) => {
+        const who = m.from.kind !== 'member' ? m.from.kind : m.from.id === 'owner' ? 'user' : (members.get(m.from.id)?.handle ?? m.from.id);
+        return `${who}${m.status && m.status !== 'completed' ? `(${m.status})` : ''}: ${m.content}`;
+      });
+    },
+    async close(keepHome = false) {
+      await stop();
+      if (!keepHome) await rm(home, { recursive: true, force: true, maxRetries: 5 });
+    },
+  };
+}
+
+export function consumeCards(t: Awaited<ReturnType<typeof testHost>>, sender: string, consumer: Parameters<Events['card.answering']['accept']>[0]) {
+  return t.host.runtime._listen('card.answering', (event) => {
+    const { message, accept } = event as Events['card.answering'];
+    if (message.from.id === sender) accept(consumer);
+  });
+}
+
+export async function registerTestNotifier(t: Awaited<ReturnType<typeof testHost>>, id: string) {
+  let member!: PluginMember;
+  await t.host.runtime.load({
+    name: id, needs: ['members', 'a2a'],
+    start(ctx) { member = ctx.get('members').register(ctx, { name: id, handle: id }); },
+  });
+  return member;
+}
+
+/** Leave a turn open during an independent send, before giving its input to the adapter. */
+export function pauseTurnInput(t: Awaited<ReturnType<typeof testHost>>) {
+  const ready = Promise.withResolvers<void>();
+  const off = t.host.runtime._listen('hook:turn.init', () => ready.promise);
+  return () => { off(); ready.resolve(); };
+}
+
+export function readPluginSettings(home: string, plugin: string): Record<string, unknown> {
+  const file = join(home, 'plugins', plugin, 'settings.json');
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown> : {};
+}
+
+export function writePluginSettings(home: string, plugin: string, patch: Record<string, unknown>): void {
+  const dir = join(home, 'plugins', plugin);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'settings.json'), `${JSON.stringify({ ...readPluginSettings(home, plugin), ...patch }, null, 2)}\n`);
+}
+
+// Integration fixtures may start child CLIs on shared runners. Tests with a time contract pass their own limit.
+export async function until(check: () => boolean, what: string, timeoutMs = 10_000): Promise<void> {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for: ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}

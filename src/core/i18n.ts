@@ -1,0 +1,485 @@
+import type { Disposer, Plugin } from '../runtime/runtime.ts';
+import { configOwnership } from './config.ts';
+
+export const SUPPORTED_LANGS = ['zh', 'en'] as const;
+export type Lang = (typeof SUPPORTED_LANGS)[number];
+
+/** Structured localizable text: rendered dynamically in the active language on both host and console. */
+export type LText =
+  | { key: string; args?: Record<string, unknown> | unknown[] }
+  | { join: Array<LText | string>; sep?: LText | string };
+
+export type I18nDict = Record<string, unknown>;
+export type I18nPacks = Partial<Record<Lang, I18nDict>>;
+
+export function isLText(value: unknown): value is LText {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.key === 'string' || Array.isArray(v.join);
+}
+
+export function ltext(key: string, args?: Record<string, unknown> | unknown[]): LText {
+  return args === undefined ? { key } : { key, args };
+}
+
+export function ljoin(parts: Array<LText | string | false | null | undefined>, sep: LText | string = ''): LText {
+  return { join: parts.filter((p): p is LText | string => Boolean(p)), sep };
+}
+
+export function normalizeLang(value: unknown): Lang {
+  const s = String(value ?? '').trim().toLowerCase();
+  if (s === 'en' || s.startsWith('en-')) return 'en';
+  return 'zh';
+}
+
+function mergeDict(target: I18nDict, patch: I18nDict): I18nDict {
+  const out: I18nDict = { ...target };
+  for (const [k, v] of Object.entries(patch)) {
+    const prev = out[k];
+    out[k] = prev && v && typeof prev === 'object' && typeof v === 'object' && !Array.isArray(prev) && !Array.isArray(v)
+      ? mergeDict(prev as I18nDict, v as I18nDict)
+      : v;
+  }
+  return out;
+}
+
+function lookupLeaf(tree: I18nDict | undefined, path: string): unknown {
+  let cur: unknown = tree;
+  for (const seg of path.split('.')) {
+    if (cur == null || typeof cur !== 'object') return undefined;
+    cur = (cur as I18nDict)[seg];
+  }
+  return cur;
+}
+
+/** Shared backend message packs (notices, errors, config descriptions, plugin metadata). */
+export const CORE_I18N_PACKS: Record<string, Record<Lang, I18nDict>> = {
+  host: {
+    zh: {
+      system: '系统',
+      reference: { open: '查看引用' },
+      sep: { list: '、', sentence: '' },
+      langName: { zh: '简体中文', en: 'English' },
+      config: {
+        host_lang: '控制台与代理的默认语言环境。切换后控制台界面与通知即时更新，新开始的代理会话按此语言回复。',
+      },
+      notice: {
+        defaultMember: {
+          removed: '原全局默认成员已移除。',
+          disabled: '原全局默认成员「{name}」已停用。',
+          changedTo: '已切换为「{name}」。',
+          cleared: '当前没有启用的成员，已清空全局默认。',
+        },
+        tree: {
+          root: '顶层',
+          moved: '把主题「{title}」从「{from}」挪到了「{to}」，它下面的主题跟着走',
+          archived: '归档了主题「{path}」',
+          unarchived: '取消归档了主题「{path}」',
+          deleted: '删掉了主题「{path}」',
+          deletedWithKids: '删掉了主题「{path}」和它下面的 {count} 个主题',
+          summary: '{who} {what}。',
+          more: '它因此多了：{items}。',
+          less: '少了：{items}。',
+          undoHint: '如需撤销，可用 host_invoke 调 topics.undo，改动编号 {id}。',
+        },
+        storage: {
+          homeDir: '数据目录',
+          topicsDir: '主题目录',
+          migrated: '已将{target}迁移到 {to} 并生效。',
+          migrationTimeout: '{target}迁移到 {to} 超时，已继续使用原目录 {from} 启动，原有数据未受影响。',
+          migrationFailed: '{target}迁移到 {to} 失败（{reason}），已继续使用原目录 {from} 启动，原有数据未受影响。',
+        },
+        schedule: {
+          failedCmd: '定时命令没启动（{error}）：{summary}',
+          failedCmdDisabled: '定时命令没启动（{error}），已停用：{summary}',
+          failedMsg: '定时任务没发出去（{error}）：{summary}',
+          failedMsgDisabled: '定时任务没发出去（{error}），已停用：{summary}',
+          failedOp: '定时任务执行失败（{error}）：{summary}',
+          failedOpDisabled: '定时任务执行失败（{error}），已停用：{summary}',
+          eventReminder: '日程提醒：{title}（{span}）{detail}',
+          failedEventReminder: '日程提醒发送失败（{error}）：{title}',
+        },
+        source: {
+          keepLocal: '保留本地',
+          useUpstream: '改用上游',
+        },
+        mcp: {
+          sourceTitle: '「{name}」使用哪个 MCP 来源？',
+          sourceDetails: '{local}\n\n{upstream}\n\n上游版本 {version}',
+        },
+        skills: {
+          sourceTitle: '「{name}」使用哪个 Skill 来源？',
+          sourceDetails: '本地 {localPath}\n\nHostlet 上游（{upstreamLabel}） {upstreamFile}\n\n上游版本 {version}',
+          nativeDetails: '本地 {localPath}\n\nHostlet 上游（{upstreamLabel}） {upstreamFile}\n\n上游版本 {version}\n\n要改用上游，先移走客户端目录里的这份本地副本。',
+        },
+        restart: {
+          waitingCanHold: '在等重启 · 照常开回合，到 {at} 还没空档就请收尾',
+          waiting: '在等重启 · 照常开回合，等在跑的工作结束',
+          holding: '宿主要重启 · 暂停开新回合，请在 {at} 前收尾',
+          held: '宿主要重启 · 暂停开新回合，等待收尾',
+          stalled: '宿主要重启 · 收尾超时，仍暂停开新回合',
+          checking: '宿主要重启 · 正在复检新代码',
+          refused: '重启卡住 · 现在的代码起不来，改好后自动再试',
+          sectionAsk: '**发起**\n{items}',
+          sectionWait: '**在等（{count} 个）**\n{items}',
+          sectionAsked: '**已请收尾**\n{items}',
+          askerPerson: '人',
+          askerPersonNote: '人 · {note}',
+          cancel: '取消',
+          turnShort: '已运行不到 1 分钟',
+          turnAge: '已运行 {minutes} 分钟',
+          turnLong: '运行较久',
+          turnNoAppend: '不能中途追加',
+          turnOverdue: '收尾超时',
+          stopTurn: '停掉该回合 · {name}',
+          stopTitle: '停掉这个回合？',
+          stopText: '将结束 {name} 的回合及其客户端进程。最后一项工作结束后，宿主会继续重启。',
+          stopOk: '停掉回合',
+          force: '不等，现在重启',
+          forceTitle: '不等，现在重启？',
+          forceOk: '现在重启',
+          forceTextBusy: '将打断以下正在运行的工作。被打断的回合会在重启后自动接着做。\n{items}',
+          forceTextIdle: '宿主将立即重启。',
+          canceled: '重启被取消了，宿主没有重启。还要重启就再发起一次。',
+          durationSec: '{seconds} 秒',
+          durationMin: '{minutes} 分',
+          durationMinSec: '{minutes} 分 {seconds} 秒',
+          doneTook: '宿主重启好了。重启等待耗时：{wait}，实际重启耗时：{restart}。',
+          noteLine: '发起时的备注：{note}',
+        },
+      },
+      err: {
+        notFound: '找不到请求的接口',
+        topicNotFound: '没有这个主题',
+        topicArchived: '主题已归档',
+        memberNotFound: '没有这个成员',
+        memberUnavailable: '这个成员不存在或已停用',
+        memberNotInTopic: '这个成员不在这个主题的成员名单里',
+        turnNotFound: '没有找到这条回复对应的回合',
+        turnReplyMissing: '这个主题里没有这条成员回合的回复',
+        turnRetryState: '只有失败或已取消的回合可以重试',
+        turnRetryChanged: '这条回复已换到新的回合',
+        restartHolding: '宿主正在等待重启，暂时不能开始新回合',
+        noWaitingRestart: '没有在等的重启',
+        adapterNotFound: '没有这个适配器',
+        adapterNoQuota: '这个适配器不提供额度',
+        adapterMismatch: '这个成员使用的适配器与请求不一致',
+        keyNotFound: '没有这条密钥',
+        pluginNotFound: '没有这个插件：{name}',
+        pluginNoConsole: '这个插件没有控制台片段',
+        trashTopicNotFound: '垃圾桶里没有这个主题',
+        fileNotFound: '没有这个文件：{path}',
+        dirNotFound: '没有这个目录',
+        outsideDir: '只能看这个目录里面的文件',
+        outsideTopicRoots: '这个文件不在主题目录和它引用的目录里',
+        notFolder: '这不是一个文件夹',
+        notFile: '这不是一个文件',
+        avatarNotFound: '没有这张头像',
+        minNumber: '{key} 需要是不小于 {min} 的数字',
+        maxNumber: '{key} 需要是不大于 {max} 的数字',
+        pathAbsolute: '目录路径必须是完整的绝对路径',
+        pathNotDir: '所选路径不是目录',
+        pathOverlap: '目标目录不能与原目录重叠',
+        pathNotEmpty: '目标目录不为空，请选择空目录或新建目录',
+        pathEnvLocked: '当前路径由环境变量 {name} 指定，无法在界面修改',
+        viewConflict: '视图又有改动，请重读后再撤销',
+        viewNoRollback: '没有可回滚的版本',
+        memoryNeedEmbed: '请先选用本地语义检索引擎',
+        memoryStopFirst: '请在模型停用后设置',
+        memoryInstalling: '正在安装，等它结束再卸载',
+        modelFormat: '模型 ID 请使用组织名/模型名',
+        envFormat: '环境变量和请求头要逐行写成 名字=值',
+        jobNotFound: '没有这个任务，可能已经结束。',
+        jobOtherTopic: '成员只能停止当前主题的后台任务。',
+        historyNeedTopic: '读取历史要指定主题（topic）',
+        sessionConflict: 'sessionId 与 withoutSession 不能同时使用',
+        sessionEmpty: 'sessionId 不能为空',
+        summaryTooLong: '摘要过长（{chars} 字，上限 {max} 字）：摘要是当前状态的快照，过程与历史进展请写进 RFC 或规划回执，精简后再保存。',
+      },
+    },
+    en: {
+      system: 'System',
+      reference: { open: 'Open reference' },
+      sep: { list: ', ', sentence: ' ' },
+      langName: { zh: '简体中文', en: 'English' },
+      config: {
+        host_lang: 'Default language for the console and agents. Switching updates the console and notices immediately; new agent sessions follow this language.',
+      },
+      notice: {
+        defaultMember: {
+          removed: 'The previous global default member was removed.',
+          disabled: 'The previous global default member "{name}" was disabled.',
+          changedTo: 'Switched to "{name}".',
+          cleared: 'No enabled members remain; cleared the global default.',
+        },
+        tree: {
+          root: 'top level',
+          moved: 'moved topic "{title}" from "{from}" to "{to}" along with its subtopics',
+          archived: 'archived topic "{path}"',
+          unarchived: 'unarchived topic "{path}"',
+          deleted: 'deleted topic "{path}"',
+          deletedWithKids: 'deleted topic "{path}" and {count} subtopic(s)',
+          summary: '{who} {what}.',
+          more: 'Added: {items}.',
+          less: 'Removed: {items}.',
+          undoHint: 'To undo, call topics.undo via host_invoke with change ID {id}.',
+        },
+        storage: {
+          homeDir: 'Data directory',
+          topicsDir: 'Topics directory',
+          migrated: '{target} migrated to {to} and is now active.',
+          migrationTimeout: '{target} migration to {to} timed out. Hostlet started normally with the original directory {from}; existing data is untouched.',
+          migrationFailed: '{target} migration to {to} failed ({reason}). Hostlet started normally with the original directory {from}; existing data is untouched.',
+        },
+        schedule: {
+          failedCmd: 'Scheduled command failed to start ({error}): {summary}',
+          failedCmdDisabled: 'Scheduled command failed to start ({error}) and was disabled: {summary}',
+          failedMsg: 'Scheduled task failed to send ({error}): {summary}',
+          failedMsgDisabled: 'Scheduled task failed to send ({error}) and was disabled: {summary}',
+          failedOp: 'Scheduled operation failed ({error}): {summary}',
+          failedOpDisabled: 'Scheduled operation failed ({error}) and was disabled: {summary}',
+          eventReminder: 'Event reminder: {title} ({span}){detail}',
+          failedEventReminder: 'Event reminder failed ({error}): {title}',
+        },
+        source: {
+          keepLocal: 'Keep local',
+          useUpstream: 'Use upstream',
+        },
+        mcp: {
+          sourceTitle: 'Which source should this topic use for MCP server {name}?',
+          sourceDetails: '{local}\n\n{upstream}\n\nUpstream version {version}',
+        },
+        skills: {
+          sourceTitle: 'Which source should this topic use for {name}?',
+          sourceDetails: 'Local {localPath}\n\nHostlet upstream ({upstreamLabel}) {upstreamFile}\n\nUpstream version {version}',
+          nativeDetails: 'Local {localPath}\n\nHostlet upstream ({upstreamLabel}) {upstreamFile}\n\nUpstream version {version}\n\nTo use upstream, first move this local copy out of the client directory.',
+        },
+        restart: {
+          waitingCanHold: 'Restart queued · turns continue normally; will ask to wrap up at {at} if not idle',
+          waiting: 'Restart queued · turns continue normally until active work finishes',
+          holding: 'Host restarting · new turns paused; wrap up by {at}',
+          held: 'Host restarting · new turns paused while active work wraps up',
+          stalled: 'Host restarting · wrap-up timed out and new turns remain paused',
+          checking: 'Host restarting · rechecking the new code',
+          refused: 'Restart blocked · current code failed to boot; will retry automatically once fixed',
+          sectionAsk: '**Requested by**\n{items}',
+          sectionWait: '**Waiting on ({count})**\n{items}',
+          sectionAsked: '**Asked to wrap up**\n{items}',
+          askerPerson: 'Owner',
+          askerPersonNote: 'Owner · {note}',
+          cancel: 'Cancel',
+          turnShort: 'Running for less than 1 minute',
+          turnAge: 'Running for {minutes} min',
+          turnLong: 'Long-running',
+          turnNoAppend: 'Cannot receive input mid-turn',
+          turnOverdue: 'Wrap-up timed out',
+          stopTurn: 'Stop this turn · {name}',
+          stopTitle: 'Stop this turn?',
+          stopText: 'This ends the turn and client process for {name}. Restart continues when the last active work ends.',
+          stopOk: 'Stop turn',
+          force: 'Restart now',
+          forceTitle: 'Restart now without waiting?',
+          forceOk: 'Restart now',
+          forceTextBusy: 'The following running work will be interrupted. Interrupted turns will automatically resume after restart.\n{items}',
+          forceTextIdle: 'The host will restart immediately.',
+          canceled: 'Restart was canceled; the host did not restart. Request again if still needed.',
+          durationSec: '{seconds}s',
+          durationMin: '{minutes}m',
+          durationMinSec: '{minutes}m {seconds}s',
+          doneTook: 'Host restart completed. Wait time: {wait}, actual restart: {restart}.',
+          noteLine: 'Note from request: {note}',
+        },
+      },
+      err: {
+        notFound: 'Endpoint not found',
+        topicNotFound: 'Topic not found',
+        topicArchived: 'Topic is archived',
+        memberNotFound: 'Member not found',
+        memberUnavailable: 'Member does not exist or is disabled',
+        memberNotInTopic: 'Member is not in this topic',
+        turnNotFound: 'Turn not found for this reply',
+        turnReplyMissing: 'Reply for this turn is not in this topic',
+        turnRetryState: 'Only failed or canceled turns can be retried',
+        turnRetryChanged: 'This reply has moved on to a new turn',
+        restartHolding: 'Host is preparing to restart and cannot start new turns right now',
+        noWaitingRestart: 'No restart is currently queued',
+        adapterNotFound: 'Adapter not found',
+        adapterNoQuota: 'This adapter does not report quota',
+        adapterMismatch: 'Member uses a different adapter than requested',
+        keyNotFound: 'Key not found',
+        pluginNotFound: 'Plugin not found: {name}',
+        pluginNoConsole: 'This plugin has no console fragment',
+        trashTopicNotFound: 'Topic not found in Trash',
+        fileNotFound: 'File not found: {path}',
+        dirNotFound: 'Directory not found',
+        outsideDir: 'Only files inside this directory can be viewed',
+        outsideTopicRoots: 'File is outside the topic directory and its referenced roots',
+        notFolder: 'Path is not a folder',
+        notFile: 'Path is not a file',
+        avatarNotFound: 'Avatar not found',
+        minNumber: '{key} must be a number >= {min}',
+        maxNumber: '{key} must be a number <= {max}',
+        pathAbsolute: 'Directory path must be a full absolute path',
+        pathNotDir: 'Selected path is not a directory',
+        pathOverlap: 'Target directory cannot overlap the current directory',
+        pathNotEmpty: 'Target directory is not empty; choose an empty or new folder',
+        pathEnvLocked: 'Controlled by environment variable {name}; cannot change from the UI',
+        viewConflict: 'The view changed again; reload before reverting',
+        viewNoRollback: 'No previous version available to restore',
+        memoryNeedEmbed: 'Select the local semantic search engine first',
+        memoryStopFirst: 'Stop the model before changing this setting',
+        memoryInstalling: 'Installation is in progress; wait for it to finish before uninstalling',
+        modelFormat: 'Model ID must use org/model format',
+        envFormat: 'Environment variables and headers must use one NAME=VALUE per line',
+        jobNotFound: 'Task not found; it may have already finished.',
+        jobOtherTopic: 'Members can only stop background tasks in the current topic.',
+        historyNeedTopic: 'A topic is required to read history',
+        sessionConflict: 'sessionId and withoutSession cannot be used together',
+        sessionEmpty: 'sessionId cannot be empty',
+        summaryTooLong: 'Summary is too long ({chars} chars; limit is {max}). Keep summaries as a short current-state snapshot and move detailed history into the RFC or plan receipts.',
+      },
+    },
+  },
+};
+
+export interface I18n {
+  lang(): Lang;
+  setLang(lang: Lang): void;
+  register(ns: string, packs: I18nPacks): Disposer;
+  t(key: string, args?: Record<string, unknown> | unknown[], lang?: Lang): string;
+  render(value: LText | string | undefined, fallback?: string, lang?: Lang): string;
+  packs(): Record<Lang, Record<string, I18nDict>>;
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    i18n: I18n;
+  }
+}
+
+export function createI18n(getLang: () => Lang, setLang: (lang: Lang) => void): I18n {
+  const registry = new Map<string, Array<I18nPacks>>();
+
+  const mergedFor = (lang: Lang): Record<string, I18nDict> => {
+    const out: Record<string, I18nDict> = {};
+    for (const [ns, list] of registry) {
+      let acc: I18nDict = {};
+      for (const packs of list) {
+        const p = packs[lang];
+        if (p) acc = mergeDict(acc, p);
+      }
+      if (Object.keys(acc).length) out[ns] = acc;
+    }
+    return out;
+  };
+
+  const resolveKey = (key: string, lang: Lang): unknown => {
+    const dot = key.indexOf('.');
+    if (dot <= 0) return undefined;
+    const ns = key.slice(0, dot);
+    const path = key.slice(dot + 1);
+    const list = registry.get(ns);
+    if (!list) return undefined;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const hit = lookupLeaf(list[i]![lang], path);
+      if (hit !== undefined) return hit;
+    }
+    if (lang !== 'zh') {
+      for (let i = list.length - 1; i >= 0; i--) {
+        const hit = lookupLeaf(list[i]!.zh, path);
+        if (hit !== undefined) return hit;
+      }
+    }
+    return undefined;
+  };
+
+  const format = (template: string, args: Record<string, unknown> | unknown[] | undefined, lang: Lang): string => {
+    if (!args) return template;
+    if (Array.isArray(args)) {
+      return template.replace(/\{(\d+)\}/g, (_m, idx) => {
+        const v = args[Number(idx)];
+        if (v == null) return '';
+        return isLText(v) ? render(v, '', lang) : String(v);
+      });
+    }
+    return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, name) => {
+      const v = args[name];
+      if (v == null) return '';
+      return isLText(v) ? render(v, '', lang) : String(v);
+    });
+  };
+
+  const t = (key: string, args?: Record<string, unknown> | unknown[], lang: Lang = getLang()): string => {
+    let leaf = resolveKey(key, lang);
+    if (leaf === undefined) return key;
+    if (leaf && typeof leaf === 'object' && Array.isArray(args) && args.length) {
+      const sub = (leaf as I18nDict)[String(args[0])];
+      if (sub === undefined) return args[0] == null ? '' : String(args[0]);
+      leaf = sub;
+      args = args.slice(1);
+    }
+    return typeof leaf === 'string' ? format(leaf, args, lang) : String(leaf);
+  };
+
+  const render = (value: LText | string | undefined, fallback = '', lang: Lang = getLang()): string => {
+    if (value == null) return fallback;
+    if (typeof value === 'string') return value.startsWith('t:') ? t(value.slice(2), undefined, lang) : value;
+    if ('join' in value) {
+      const sep = value.sep === undefined ? '' : render(value.sep, '', lang);
+      return value.join.map((part) => render(part, '', lang)).filter(Boolean).join(sep);
+    }
+    const out = t(value.key, value.args, lang);
+    return out === value.key && fallback ? fallback : out;
+  };
+
+  const register = (ns: string, packs: I18nPacks): Disposer => {
+    let list = registry.get(ns);
+    if (!list) registry.set(ns, (list = []));
+    list.push(packs);
+    return () => {
+      const idx = list!.indexOf(packs);
+      if (idx >= 0) list!.splice(idx, 1);
+      if (!list!.length) registry.delete(ns);
+    };
+  };
+
+  for (const [ns, packs] of Object.entries(CORE_I18N_PACKS)) register(ns, packs);
+
+  return {
+    lang: getLang,
+    setLang,
+    register,
+    t,
+    render,
+    packs: () => ({ zh: mergedFor('zh'), en: mergedFor('en') }),
+  };
+}
+
+/** Standalone helper for code paths without a runtime (tests, pure helpers). */
+export const defaultI18n = createI18n(() => 'zh', () => {});
+
+export const i18nPlugin: Plugin = {
+  name: 'i18n',
+  core: true,
+  needs: ['config', 'entry'],
+  start(ctx) {
+    const config = configOwnership(ctx.get('config'));
+    ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
+      key: 'host.lang',
+      kind: 'select',
+      default: 'zh',
+      options: [...SUPPORTED_LANGS].map((value) => ({ value, label: value === 'zh' ? '简体中文' : 'English' })),
+      section: 'general',
+      label: { default: '语言', translations: { zh: '语言', en: 'Language' } },
+      description: { default: '控制台与代理的默认语言环境。切换后控制台界面与通知即时更新，新开始的代理会话按此语言回复。', translations: { zh: '控制台与代理的默认语言环境。切换后控制台界面与通知即时更新，新开始的代理会话按此语言回复。', en: 'Default language for the console and agents. Switching updates the console and notices immediately; new agent sessions follow this language.' } },
+    }] }));
+    const service = createI18n(
+      () => normalizeLang(config.get('settings', 'host.lang')),
+      (lang) => config.set('settings', 'host.lang', normalizeLang(lang)),
+    );
+    ctx.provide('i18n', service);
+    ctx.effect(ctx.get('entry').route('GET', '/api/i18n', () => ({
+      lang: service.lang(), supported: [...SUPPORTED_LANGS], packs: service.packs(),
+    })));
+  },
+};

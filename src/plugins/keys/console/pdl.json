@@ -1,0 +1,710 @@
+{
+  "provides": ["memberCredentials"],
+  "views": {
+    "page.keys": {
+      "vm": "plugin:keys/page",
+      "page": true,
+      "blocks": [
+        {
+          "type": "head",
+          "title": "t:keys.title",
+          "help": "t:keys.help"
+        },
+        {
+          "type": "view",
+          "id": "keys.credentials",
+          "data": "@"
+        }
+      ],
+      "route": "keys",
+      "space": "settings"
+    },
+    "keys.credentials": {
+      "blocks": [
+        {
+          "type": "section",
+          "title": "t:keys.accounts",
+          "actions": [
+            {
+              "type": "button",
+              "primary": true,
+              "icon": "plus",
+              "label": "t:keys.addAccount",
+              "act": "plugin:keys/hlAccountAdd",
+              "when": "$.canAddAccount"
+            }
+          ],
+          "blocks": [
+            {
+              "type": "list",
+              "id": "$.accountListId",
+              "from": "$.accounts",
+              "empty": "t:keys.emptyAccounts",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "lead": [
+                  {
+                    "who": "@identity",
+                    "form": "avatar"
+                  }
+                ],
+                "title": "@title",
+                "inline": [
+                  {
+                    "icon": "right",
+                    "size": "s",
+                    "variant": "twisty"
+                  }
+                ],
+                "sub": "@sub",
+                "cols": [
+                  {
+                    "v": [
+                      {
+                        "use": "hlMemberQuotas",
+                        "props": "@quota",
+                        "when": "@quota"
+                      },
+                      {
+                        "text": "@quotaNote",
+                        "variant": "meta",
+                        "when": "@quotaNote"
+                      }
+                    ],
+                    "w": "auto"
+                  }
+                ],
+                "acts": [
+                  {
+                    "label": "t:keys.setTier",
+                    "icon": "tag",
+                    "act": "plugin:keys/hlAccountTier",
+                    "args": {
+                      "key": "@key",
+                      "title": "@title"
+                    },
+                    "when": "@canEditTier"
+                  },
+                  {
+                    "label": "t:keys.refreshQuota",
+                    "icon": "refresh",
+                    "act": "plugin:keys/hlKeyQuotaRefresh",
+                    "args": {
+                      "key": "@key"
+                    },
+                    "busy": "@quotaRefreshing",
+                    "when": "@supportsQuota"
+                  },
+                  {
+                    "label": "t:keys.login",
+                    "icon": "terminal",
+                    "act": "plugin:keys/hlAccountLogin",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@login"
+                  },
+                  {
+                    "label": "t:keys.tokenSet",
+                    "icon": "edit",
+                    "act": "plugin:keys/hlAccountToken",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@setToken"
+                  },
+                  {
+                    "label": "t:keys.tokenUpdate",
+                    "icon": "edit",
+                    "act": "plugin:keys/hlAccountToken",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@updateToken"
+                  },
+                  {
+                    "label": "t:keys.logout",
+                    "icon": "power",
+                    "act": "plugin:keys/hlAccountLogout",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@logout"
+                  },
+                  {
+                    "label": "t:keys.tokenClear",
+                    "icon": "power",
+                    "act": "plugin:keys/hlAccountLogout",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@clearToken"
+                  },
+                  {
+                    "label": "t:hl.common.delete",
+                    "icon": "delete",
+                    "act": "plugin:keys/hlKeyRemove",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "@remove"
+                  }
+                ],
+                "expand": [
+                  {
+                    "type": "kv",
+                    "from": "@kv"
+                  },
+                  {
+                    "type": "component",
+                    "use": "hlQuotas",
+                    "props": "@quotas",
+                    "when": "@supportsQuota"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "title": "t:keys.apiTitle",
+          "when": "$.showKeys",
+          "actions": [
+            {
+              "type": "button",
+              "primary": true,
+              "icon": "plus",
+              "label": "t:hl.pdl.s160",
+              "act": "plugin:keys/hlKeyEdit",
+              "when": "$.manageKeys"
+            }
+          ],
+          "blocks": [
+            {
+              "type": "list",
+              "id": "$.keyListId",
+              "from": "$.keys",
+              "empty": "t:hl.pdl.s207",
+              "row": {
+                "layout": "two",
+                "key": "@id",
+                "title": "@name",
+                "sub": "@sub",
+                "cols": [
+                  {
+                    "v": {
+                      "use": "hlMemberQuotas",
+                      "props": "@quota"
+                    },
+                    "w": "auto",
+                    "when": "@quota"
+                  }
+                ],
+                "acts": [
+                  {
+                    "label": "t:keys.refreshQuota",
+                    "icon": "refresh",
+                    "act": "plugin:keys/hlKeyQuotaRefresh",
+                    "args": {
+                      "key": "@id"
+                    },
+                    "busy": "@quotaRefreshing",
+                    "when": "@quota"
+                  },
+                  {
+                    "label": "t:hl.pdl.s197",
+                    "icon": "bolt",
+                    "act": "plugin:keys/hlKeyTry",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "$.manageKeys"
+                  },
+                  {
+                    "label": "t:hl.pdl.s186",
+                    "icon": "edit",
+                    "act": "plugin:keys/hlKeyEdit",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "$.manageKeys"
+                  },
+                  {
+                    "label": "t:hl.pdl.s037",
+                    "icon": "delete",
+                    "act": "plugin:keys/hlKeyRemove",
+                    "args": {
+                      "id": "@id"
+                    },
+                    "when": "$.manageKeys"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "ops.quotas": {
+      "vm": "plugin:keys/quotas",
+      "blocks": [
+        {
+          "type": "empty",
+          "text": "t:keys.loading",
+          "when": "$.keysLoading"
+        },
+        {
+          "type": "notice",
+          "tone": "warn",
+          "text": "$.keysError",
+          "when": "$.keysError",
+          "action": {
+            "type": "button",
+            "label": "t:keys.reload",
+            "act": "plugin:keys/readQuotaAccounts"
+          }
+        },
+        {
+          "type": "view",
+          "id": "keys.credentials",
+          "data": "@",
+          "when": ["!$.keysLoading", "!$.keysError"]
+        },
+        {
+          "type": "section",
+          "title": "t:keys.tableLabel",
+          "blocks": [
+            {
+              "type": "toolbar",
+              "items": [
+                {
+                  "type": "button",
+                  "icon": "refresh",
+                  "label": "t:keys.sampleNow",
+                  "act": "plugin:keys/sampleNow",
+                  "busy": "$.sampling"
+                }
+              ]
+            },
+            {
+              "type": "empty",
+              "text": "t:keys.loadingSamples",
+              "when": "$.burnLoading"
+            },
+            {
+              "type": "text",
+              "variant": "meta",
+              "text": "$.meta",
+              "when": "$.meta"
+            },
+            {
+              "type": "text",
+              "variant": "meta",
+              "text": "$.sampleMessage",
+              "when": "$.sampleMessage"
+            },
+            {
+              "type": "notice",
+              "tone": "warn",
+              "text": "$.burnError",
+              "when": "$.burnError",
+              "action": {
+                "type": "button",
+                "label": "t:keys.reload",
+                "act": "plugin:keys/readQuotas"
+              }
+            },
+            {
+              "type": "empty",
+              "text": "t:keys.emptySamples",
+              "when": "$.empty"
+            },
+            {
+              "type": "component",
+              "use": "dataTable",
+              "props": "$.rateTable",
+              "when": "$.rateTable"
+            }
+          ]
+        }
+      ]
+    },
+    "ops.quotaHistory": {
+      "vm": "plugin:keys/history",
+      "blocks": [
+        {
+          "type": "section",
+          "title": "t:keys.historyTitle",
+          "blocks": [
+            {
+              "type": "toolbar",
+              "items": [
+                {
+                  "type": "select",
+                  "id": "quota-history-account",
+                  "label": "t:keys.historyAccount",
+                  "prefix": { "t": "keys.historyFilterPrefix", "args": ["t:keys.historyAccount"] },
+                  "options": "$.accountOptions",
+                  "value": "$.account",
+                  "change": "plugin:keys/historyAccount",
+                  "disabled": "$.noAccount"
+                },
+                {
+                  "type": "select",
+                  "id": "quota-history-window",
+                  "label": "t:keys.historyWindow",
+                  "prefix": { "t": "keys.historyFilterPrefix", "args": ["t:keys.historyWindow"] },
+                  "options": "$.windowOptions",
+                  "value": "$.window",
+                  "change": "plugin:keys/historyWindow",
+                  "disabled": "$.noAccount"
+                },
+                {
+                  "type": "select",
+                  "id": "quota-range",
+                  "label": "t:keys.range",
+                  "prefix": { "t": "keys.historyFilterPrefix", "args": ["t:keys.range"] },
+                  "options": "$.rangeOptions",
+                  "value": "$.range",
+                  "change": "plugin:keys/range"
+                }
+              ]
+            },
+            {
+              "type": "text",
+              "variant": "meta",
+              "text": "$.source",
+              "when": "$.source"
+            },
+            {
+              "type": "empty",
+              "text": "t:keys.loadingSamples",
+              "when": "$.burnLoading"
+            },
+            {
+              "type": "notice",
+              "tone": "warn",
+              "text": "$.burnError",
+              "when": "$.burnError",
+              "action": {
+                "type": "button",
+                "label": "t:keys.reload",
+                "act": "plugin:keys/readHistory"
+              }
+            },
+            {
+              "type": "empty",
+              "text": "t:keys.chartEmpty",
+              "when": "$.empty"
+            },
+            {
+              "type": "component",
+              "use": "lineChart",
+              "props": "$.chart",
+              "when": "$.chart"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "inserts": [
+    {
+      "id": "settings",
+      "anchor": "members",
+      "at": "after",
+      "node": {
+        "title": "t:keys.title",
+        "icon": "key",
+        "open": {
+          "page": "keys"
+        }
+      }
+    },
+    {
+      "id": "quota-panel",
+      "anchor": "ops.panels.quota",
+      "at": "inside",
+      "priority": 20,
+      "node": {
+        "type": "box",
+        "blocks": [
+          {
+            "type": "view",
+            "id": "ops.quotas"
+          }
+        ]
+      }
+    },
+    {
+      "id": "quota-history",
+      "anchor": "ops.panels.usage",
+      "at": "inside",
+      "priority": 20,
+      "node": {
+        "type": "box",
+        "blocks": [
+          {
+            "type": "view",
+            "id": "ops.quotaHistory"
+          }
+        ]
+      }
+    }
+  ],
+  "ns": "keys",
+  "i18n": {
+    "zh": {
+      "accounts": "客户端账号",
+      "addAccount": "新增账号",
+      "authMode": "认证方式",
+      "authLogin": "终端登录",
+      "authToken": "长效订阅 Token",
+      "tokenLabel": "订阅 Token",
+      "tokenConfigured": "已配置 Token",
+      "tokenMissing": "未配置 Token",
+      "tokenSet": "配置 Token",
+      "tokenUpdate": "更新 Token",
+      "tokenClear": "清除 Token",
+      "tokenTitle": "配置「{0}」的订阅 Token",
+      "tokenSaved": "已保存「{0}」的订阅 Token",
+      "tokenClearTitle": "清除「{0}」的订阅 Token？",
+      "tokenClearText": "使用这个账号的实例将停止。成员会保留账号选择，可以在这里重新配置 Token。",
+      "login": "登录",
+      "logout": "注销",
+      "loginTitle": "登录「{0}」",
+      "logoutTitle": "注销「{0}」？",
+      "logoutText": "使用这个账号的实例将停止。成员会保留账号选择，可以在这里重新登录。",
+      "signedIn": "已保存登录",
+      "signedOut": "未登录",
+      "clientUnavailable": "无法读取登录状态",
+      "emptyAccounts": "还没有客户端账号。",
+      "loginSaved": "已登录「{0}」",
+      "accountDir": "账号目录",
+      "loginDir": "账号目录　{0}",
+      "accountDirHelp": "选择这个账号独占的新目录或空目录。删除账号时也会删除整个目录。",
+      "chooseDir": "选择目录",
+      "delAccount": "将删除整个目录「{0}」、这个账号的登录凭据和全部本地数据，随后移除账号登记。",
+      "protoOpenai": "OpenAI chat（chat/completions，多数兼容网关是这个）",
+      "protoResponses": "OpenAI responses（responses 接口，Codex 只认这个）",
+      "defaultEndpoint": "这个协议通常的地址",
+      "usedBy": "{0} 在用",
+      "notUsed": "还没有成员用它",
+      "editTitle": "编辑 {0}",
+      "addTitle": "添加密钥",
+      "formText": "宿主只存这三样：协议、地址、key。怎么交给客户端、能用哪些模型，由各适配器自己处理；哪个成员用它，在成员的「编辑」里选。",
+      "namePh": "比如：公司的网关",
+      "protoLabel": "协议",
+      "endpointLabel": "地址（endpoint）",
+      "endpointHelp": "用这个协议通常的地址就留空。",
+      "secretKeepPh": "已经存了。留空就不改。",
+      "secretHelp": "存在数据目录的 secrets/ 里，界面上不再显示。",
+      "modelCtx": "　· {0} 上下文",
+      "modelOut": "　· 输出 {0}",
+      "tryTitle": "{0}：能用，{1} 个模型",
+      "tryEmpty": "（它的 models 接口没有列出模型）",
+      "delTitle": "删除「{0}」？",
+      "delText": "存着的 key 一起删掉。还有成员在用的话删不了，先给那些成员换掉。",
+      "apiTitle": "API 密钥",
+      "localAccount": "本机默认",
+      "configuredAccount": "成员配置",
+      "noQuota": "未提供额度",
+      "refreshQuota": "刷新额度",
+      "kvClient": "客户端",
+      "kvMembers": "使用成员",
+      "kvCommand": "启动命令",
+      "title": "密钥",
+      "help": "集中管理客户端登录、订阅额度和 API 密钥。成员在自己的设置里选择凭据。",
+      "loading": "正在读取账号",
+      "reload": "重新读取",
+      "setTier": "订阅档位",
+      "tierTitle": "订阅档位：{0}",
+      "tierHelp": "填写订阅档位说明；识别到 5x、20x 这类倍数时，用于同服务商同窗口的 1x 基准换算。留空清除。",
+      "tierSaved": "已保存订阅档位",
+      "tierCleared": "已清除订阅档位",
+      "historyTitle": "账号额度趋势",
+      "historyAccount": "账号",
+      "historyWindow": "额度窗口",
+      "historyFilterPrefix": "{0}\u00a0",
+      "allWindows": "全部窗口",
+      "loadingSamples": "正在读取额度采样",
+      "range": "时间范围",
+      "range24": "近 24 小时",
+      "range7": "近 7 天",
+      "range14": "近 14 天",
+      "sampleNow": "立即采样",
+      "emptySamples": "还没有额度采样记录。点击「立即采样」留下第一个点。",
+      "tableLabel": "额度消耗速度",
+      "colAccount": "账号 · 窗口",
+      "colSource": "客户端 · 接入方式",
+      "sourceLocal": "客户端本机登录",
+      "sourceManaged": "Hostlet 托管",
+      "sourceApiKey": "Hostlet API 密钥",
+      "sourceUnknown": "来源未记录",
+      "colCurrent": "当前",
+      "colH1": "近 1h",
+      "colH24": "近 24h",
+      "colNormalized": "1x 基准",
+      "colDeplete": "预计用完",
+      "colReset": "离重置",
+      "colSamples": "样本",
+      "depleted": "已用完",
+      "lessThanMinute": "< 1 分钟",
+      "minutesOnly": "{0} 分钟",
+      "hoursOnly": "{0} 小时",
+      "daysOnly": "{0} 天",
+      "daysHours": "{0} 天 {1} 时",
+      "depleteBeforeReset": "{0}·早于重置",
+      "noConsumption": "无消耗",
+      "insufficientSamples": "样本不足",
+      "awaitingSample": "重置后待采样",
+      "sampledAt": "采样时间：{0}",
+      "rateTip": "{0} 个样本 · 有效跨度 {1} 分钟",
+      "normalizedTip": "同服务商同窗口 1x 基准，仅用于同服务商同类窗口比较\n近 1h：{0}\n近 24h：{1}",
+      "depletesAt": "预计用完时间：{0}",
+      "beforeResetTip": "按当前速度会在窗口重置前用完。",
+      "resetsAt": "重置时间：{0}",
+      "samplesTip": "共 {0} 个样本 · 最近 {1}",
+      "range24Start": "24h 前",
+      "range24Mid": "12h 前",
+      "range7Start": "7 天前",
+      "range7Mid": "3.5 天前",
+      "range14Start": "14 天前",
+      "range14Mid": "7 天前",
+      "rangeNow": "现在",
+      "chartEmpty": "这个范围内没有额度百分比记录。",
+      "resetMark": "窗口重置",
+      "scheduleDisabled": "定时采样已停用。",
+      "scheduleMissing": "定时采样未登记：启用日程插件后每 10 分钟自动采样。",
+      "sampleDone": "已采样 {0} 个账号，写入 {1} 条记录。",
+      "samplePartial": "已采样 {0} 个账号，写入 {1} 条记录；{2} 个账号失败。"
+    },
+    "en": {
+      "accounts": "Client accounts",
+      "addAccount": "Add account",
+      "authMode": "Sign-in method",
+      "authLogin": "Terminal sign-in",
+      "authToken": "Long-lived token",
+      "tokenLabel": "Subscription token",
+      "tokenConfigured": "Token saved",
+      "tokenMissing": "Token not set",
+      "tokenSet": "Set token",
+      "tokenUpdate": "Update token",
+      "tokenClear": "Clear token",
+      "tokenTitle": "Set token for {0}",
+      "tokenSaved": "Saved token for {0}",
+      "tokenClearTitle": "Clear token for {0}?",
+      "tokenClearText": "Instances using this account will stop. Members keep their selection so you can set a new token here.",
+      "login": "Sign in",
+      "logout": "Sign out",
+      "loginTitle": "Sign in to {0}",
+      "logoutTitle": "Sign out of {0}?",
+      "logoutText": "Instances using this account will stop. Members keep their selection so you can sign in again here.",
+      "signedIn": "Sign-in saved",
+      "signedOut": "Signed out",
+      "clientUnavailable": "Sign-in status unavailable",
+      "emptyAccounts": "No client accounts yet.",
+      "loginSaved": "Signed in to {0}",
+      "accountDir": "Account directory",
+      "loginDir": "Account directory · {0}",
+      "accountDirHelp": "Choose a new or empty directory for this account. Deleting the account also deletes the entire directory.",
+      "chooseDir": "Choose folder",
+      "delAccount": "This will delete the entire directory “{0}”, the account’s login credentials and all local data, then remove the account from Hostlet.",
+      "protoOpenai": "OpenAI chat (chat/completions, most compatible gateways)",
+      "protoResponses": "OpenAI responses (responses API, required by Codex)",
+      "defaultEndpoint": "Default endpoint for this protocol",
+      "usedBy": "Used by {0}",
+      "notUsed": "Not used by any member yet",
+      "editTitle": "Edit {0}",
+      "addTitle": "Add API key",
+      "formText": "The host stores only protocol, endpoint, and key. Adapters handle client wiring and models; assign keys in each member’s Edit form.",
+      "namePh": "e.g. Company gateway",
+      "protoLabel": "Protocol",
+      "endpointLabel": "Endpoint URL",
+      "endpointHelp": "Leave blank to use the protocol’s default endpoint.",
+      "secretKeepPh": "Already saved. Leave blank to keep.",
+      "secretHelp": "Stored in secrets/ inside the data directory and never displayed again.",
+      "modelCtx": " · {0} context",
+      "modelOut": " · {0} output",
+      "tryTitle": "{0}: OK, {1} models",
+      "tryEmpty": "(its models endpoint returned no models)",
+      "delTitle": "Delete \"{0}\"?",
+      "delText": "The stored key will also be removed. Reassign any members using it first.",
+      "apiTitle": "API keys",
+      "localAccount": "Local default",
+      "configuredAccount": "Member-configured",
+      "noQuota": "No quota data",
+      "refreshQuota": "Refresh quota",
+      "kvClient": "Client",
+      "kvMembers": "Members",
+      "kvCommand": "Command",
+      "title": "API Keys",
+      "help": "Manage client sign-ins, quotas, and API keys. Choose a credential in each member’s settings.",
+      "loading": "Loading accounts",
+      "reload": "Reload",
+      "setTier": "Subscription tier",
+      "tierTitle": "Subscription tier: {0}",
+      "tierHelp": "Enter a subscription tier note. A multiplier such as 5x or 20x normalizes burn to a 1x baseline for the same provider and window. Leave blank to clear.",
+      "tierSaved": "Subscription tier saved",
+      "tierCleared": "Subscription tier cleared",
+      "historyTitle": "Account quota trends",
+      "historyAccount": "Account",
+      "historyWindow": "Quota window",
+      "historyFilterPrefix": "{0}\u00a0",
+      "allWindows": "All windows",
+      "loadingSamples": "Loading quota samples",
+      "range": "Range",
+      "range24": "Last 24 hours",
+      "range7": "Last 7 days",
+      "range14": "Last 14 days",
+      "sampleNow": "Sample now",
+      "emptySamples": "No quota samples yet. Choose “Sample now” to record the first point.",
+      "tableLabel": "Quota burn rate",
+      "colAccount": "Account · window",
+      "colSource": "Client · credential source",
+      "sourceLocal": "Local client sign-in",
+      "sourceManaged": "Hostlet-managed account",
+      "sourceApiKey": "Hostlet API key",
+      "sourceUnknown": "Source not recorded",
+      "colCurrent": "Current",
+      "colH1": "1h",
+      "colH24": "24h",
+      "colNormalized": "1x baseline",
+      "colDeplete": "Depletes in",
+      "colReset": "Reset in",
+      "colSamples": "Samples",
+      "depleted": "Depleted",
+      "lessThanMinute": "< 1m",
+      "minutesOnly": "{0}m",
+      "hoursOnly": "{0}h",
+      "daysOnly": "{0}d",
+      "daysHours": "{0}d {1}h",
+      "depleteBeforeReset": "{0}·before reset",
+      "noConsumption": "No consumption",
+      "insufficientSamples": "Insufficient samples",
+      "awaitingSample": "Awaiting sample",
+      "sampledAt": "Sampled at {0}",
+      "rateTip": "{0} samples · effective span {1} minutes",
+      "normalizedTip": "Same-provider same-window 1x baseline; compare only like windows within one provider\n1h: {0}\n24h: {1}",
+      "depletesAt": "Estimated depletion at {0}",
+      "beforeResetTip": "At the current rate the window depletes before it resets.",
+      "resetsAt": "Resets at {0}",
+      "samplesTip": "{0} samples · latest {1}",
+      "range24Start": "24h ago",
+      "range24Mid": "12h ago",
+      "range7Start": "7d ago",
+      "range7Mid": "3.5d ago",
+      "range14Start": "14d ago",
+      "range14Mid": "7d ago",
+      "rangeNow": "Now",
+      "chartEmpty": "No quota percentages recorded in this range.",
+      "resetMark": "window reset",
+      "scheduleDisabled": "Scheduled sampling is disabled.",
+      "scheduleMissing": "Scheduled sampling is not registered. Enable the schedule plugin for automatic sampling every 10 minutes.",
+      "sampleDone": "Sampled {0} accounts and wrote {1} records.",
+      "samplePartial": "Sampled {0} accounts and wrote {1} records; {2} accounts failed."
+    }
+  }
+}
