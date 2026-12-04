@@ -607,7 +607,7 @@ export const a2aPlugin: Plugin = {
       const pair = key(turn.topicId, turn.memberId);
       if (!interrupted.has(pair)) interrupted.set(pair, { turn });
     }
-    const savedRetries = db.prepare('SELECT reply_id, topic_id, member_id, turn_id, queued_at FROM a2a_retries ORDER BY queued_at, rowid');
+    const savedRetries = db.prepare('SELECT reply_id, topic_id, member_id, turn_id, queued_at FROM a2a_retries ORDER BY rowid');
     for (const row of savedRetries.all() as Row[]) {
       const request = {
         replyId: row.reply_id as string,
@@ -1058,9 +1058,11 @@ export const a2aPlugin: Plugin = {
         };
         db.prepare('INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(turnId, topicId, memberId, 'running', origin, reply.id, depth, startedAt, JSON.stringify(traceOf(attempt)));
+        if (previous) deleteRetryRow.run(previous.reply.id);
         if (opts.client !== undefined) saveTurnClient.run(turnId, opts.client);
         return attempt;
       });
+      if (previous) consumeQueuedRetry(topicId, memberId, previous.reply.id);
       running.set(key(topicId, memberId), live);
       const event = { turn: withDeletedRefs(messages, [liveView(live)])[0]! };
       pushTurn(live, 'turn.started', event);
@@ -1275,12 +1277,22 @@ export const a2aPlugin: Plugin = {
     const nextRetry = (pair: string) => {
       const queue = retryQueue.get(pair);
       while (queue?.length) {
-        const request = queue.shift()!;
-        deleteRetryRow.run(request.replyId);
-        if (!queue.length) retryQueue.delete(pair);
+        const request = queue[0]!;
         const target = retryTarget(request.topicId, request.replyId, request.turnId);
         if (!(target instanceof HttpError)) return target;
+        queue.shift();
+        deleteRetryRow.run(request.replyId);
+        if (!queue.length) retryQueue.delete(pair);
       }
+    };
+    const consumeQueuedRetry = (topicId: string, memberId: string, replyId: string) => {
+      const pair = key(topicId, memberId);
+      const queue = retryQueue.get(pair);
+      if (!queue) return;
+      const remaining = queue.filter((request) => request.replyId !== replyId);
+      if (remaining.length === queue.length) return;
+      if (remaining.length) retryQueue.set(pair, remaining);
+      else retryQueue.delete(pair);
     };
 
     /** First delivery, manual retry and restart recovery open one attempt and dispatch through the same path. */

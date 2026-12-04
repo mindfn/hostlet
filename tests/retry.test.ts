@@ -686,6 +686,83 @@ test('a retry queued while a member is busy survives restart and runs once', asy
   await t.close();
 });
 
+
+test('an accepted retry survives an aborted turn-opening transaction and restart', async () => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'aborted retry open' });
+  t.say(topic.id, `${mention('ann')} RETRY AFTER ABORTED OPEN`);
+  await until(() => calls.length === 1, 'original delivery');
+  endTurn(calls[0]!, 'failed', 'partial');
+  const failed = t.a2a.turns(topic.id)[0]!;
+  t.a2a.hold(true);
+  assert.ok('queued' in t.a2a.retry(topic.id, failed.replyId, failed.id));
+  const rows = () => (t.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM a2a_retries').get() as { count: number }).count;
+  assert.equal(rows(), 1);
+
+  t.host.runtime.get('store').db.exec(`
+    CREATE TEMP TRIGGER review_abort_turn BEFORE INSERT ON a2a_turns
+    BEGIN SELECT RAISE(ABORT, 'review: failed to persist replacement turn'); END;
+  `);
+  t.a2a.hold(false);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(t.messages.stored(failed.replyId)?.turnId, failed.id, 'turn-opening transaction rolled back');
+  assert.equal(t.a2a.turns(topic.id).length, 1, 'no replacement turn was written');
+  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).length, 1, 'the request remains queued in memory');
+  assert.equal(rows(), 1, 'the request remains persisted');
+  const home = t.home;
+  await t.close(true);
+
+  t = await testHost(home, [adapter]);
+  await until(() => calls.length === 2, 'retry delivered after restart', 5000);
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, failed.replyId);
+  endTurn(calls[1]!, 'completed', 'recovered after rollback');
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the retried turn to finish');
+  assert.equal(t.a2a.turns(topic.id).length, 2);
+  assert.equal(rows(), 0);
+  await t.close();
+});
+
+test('a backwards clock correction does not reverse persisted FIFO retries', async (ctx) => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'FIFO despite clock correction' });
+  const failOnce = async (text: string) => {
+    const count = calls.length;
+    t.say(topic.id, `${mention('ann')} ${text}`);
+    await until(() => calls.length === count + 1, text);
+    endTurn(calls.at(-1)!, 'failed', text);
+    return t.a2a.turns(topic.id)[0]!;
+  };
+  const first = await failOnce('FIRST REQUESTED');
+  const second = await failOnce('SECOND REQUESTED');
+  t.a2a.hold(true);
+  const timestamp = Date.now();
+  const at = ctx.mock.method(Date, 'now', () => timestamp);
+  assert.ok('queued' in t.a2a.retry(topic.id, first.replyId, first.id));
+  at.mock.mockImplementation(() => timestamp - 5000);
+  assert.ok('queued' in t.a2a.retry(topic.id, second.replyId, second.id));
+  at.mock.restore();
+  const replyIds = () => t.a2a.queuedRetries(topic.id, owner.id).map(({ replyId }) => replyId);
+  assert.deepEqual(replyIds(), [first.replyId, second.replyId]);
+  const home = t.home;
+  await t.close(true);
+
+  t = await testHost(home, [adapter]);
+  assert.deepEqual(replyIds(), [first.replyId, second.replyId]);
+  await until(() => calls.length === 3, 'first retry after restart', 5000);
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, first.replyId);
+  endTurn(calls[2]!, 'completed', 'first done');
+  await until(() => calls.length === 4, 'second retry after the first');
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, second.replyId);
+  endTurn(calls[3]!, 'completed', 'second done');
+  await t.close();
+});
+
 test('a persisted retry whose reply was replaced while the host was down is discarded at startup', async () => {
   const calls: ControlledCall[] = [];
   const adapter = controlledTurns(calls);
