@@ -1,20 +1,36 @@
 name: Release
+# A version tag (or a manual run) tests the package on three systems, creates the GitHub Release from that
+# tarball, then publishes the same tarball to npm through trusted publishing (OIDC, no token).
+# If npm publishing failed, re-run the npm job, or run this workflow with npm_retry_run set to the id of that
+# Release run: it publishes the tarball that run verified, provided it still matches its Release asset.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      npm_retry_run:
+        description: Only publish to npm the tarball verified by this earlier Release run id, skipping build and Release
+        required: false
+        default: ''
+      dist_tag:
+        description: npm dist-tag
+        required: false
+        default: latest
 
 permissions:
   contents: read
 
 jobs:
   verify:
+    if: github.event_name != 'workflow_dispatch' || inputs.npm_retry_run == ''
     uses: ./.github/workflows/ci.yml
   release:
     needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,6 +41,7 @@ jobs:
           name: hostlet-package
           path: artifacts
       - name: Publish the verified tarball and installers
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -40,3 +57,132 @@ jobs:
           fi
           gh release create "$tag" --target "$commit" --title "Hostlet $tag" --generate-notes \
             artifacts/hostlet.tgz scripts/install.sh scripts/install.ps1
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  # A Release created with GITHUB_TOKEN triggers no other workflow, so npm publishing follows in this run.
+  # It checks out no code and publishes only the tarball that a Release run's CI verified.
+  npm:
+    needs: release
+    if: >-
+      github.repository == 'mindfn/hostlet' && !cancelled() &&
+      (needs.release.result == 'success' ||
+       (needs.release.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.npm_retry_run != ''))
+    runs-on: ubuntu-latest
+    environment: npm
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+    env:
+      REGISTRY: https://registry.npmjs.org
+      RUN: ${{ inputs.npm_retry_run || github.run_id }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check the Release run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RUN" =~ ^[0-9]+$ ]] || { echo "Not a run id: $RUN" >&2; exit 1; }
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN")
+          [ "$(jq -r '.path | sub("@.*$"; "")' <<<"$run")" = .github/workflows/release.yml ] &&
+            [ "$(jq -r '.head_repository.full_name' <<<"$run")" = "$GITHUB_REPOSITORY" ] ||
+            { echo "Run $RUN is not a Release run of $GITHUB_REPOSITORY." >&2; exit 1; }
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN/jobs?filter=latest&per_page=100" --jq '.jobs[]' | jq -s .)
+          jq -e '["verify / pack", "verify / test (ubuntu-latest)", "verify / test (macos-latest)",
+              "verify / test (windows-latest)", "release"] - [.[] | select(.conclusion == "success") | .name] == []' \
+            <<<"$jobs" >/dev/null ||
+            { echo "Run $RUN did not pass CI and create its Release." >&2; exit 1; }
+          echo "HEAD_SHA=$(jq -r .head_sha <<<"$run")" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v8
+        with:
+          name: hostlet-package
+          path: ${{ runner.temp }}/package
+          run-id: ${{ env.RUN }}
+          github-token: ${{ github.token }}
+      - name: Check the verified tarball against its Release
+        id: package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIST_TAG: ${{ inputs.dist_tag || 'latest' }}
+        run: |
+          [[ "$DIST_TAG" =~ ^[a-z][a-z0-9-]*$ ]] || { echo "Not a dist-tag: $DIST_TAG" >&2; exit 1; }
+          cd "$RUNNER_TEMP/package"
+          tar -xzf hostlet.tgz package/package.json
+          version=$(node -e '
+            const p = require("./package/package.json");
+            if (p.name !== "hostlet") throw new Error(`package name is ${p.name}`);
+            if (p.private) throw new Error("package is private");
+            console.log(p.version);
+          ')
+          tag=v$version
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          [ "$(jq -r .draft <<<"$release")" = false ] || { echo "$tag is a draft." >&2; exit 1; }
+          [ "$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)" = "$HEAD_SHA" ] ||
+            { echo "$tag does not point at the commit run $RUN verified ($HEAD_SHA)." >&2; exit 1; }
+          sha256=$(sha256sum hostlet.tgz | cut -d' ' -f1)
+          digest=$(jq -r '.assets[] | select(.name == "hostlet.tgz") | .digest' <<<"$release")
+          [ "$digest" = "sha256:$sha256" ] || { echo "Run $RUN verified sha256:$sha256, the $tag asset is $digest." >&2; exit 1; }
+          integrity="sha512-$(openssl dgst -sha512 -binary hostlet.tgz | base64 -w0)"
+          echo "hostlet@$version ($DIST_TAG) from run $RUN: sha256:$sha256 $integrity"
+          { echo "file=$RUNNER_TEMP/package/hostlet.tgz"; echo "version=$version"; echo "integrity=$integrity"
+            echo "dist_tag=$DIST_TAG"; } >> "$GITHUB_OUTPUT"
+      - name: Publish to npm with trusted publishing
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          INTEGRITY: ${{ steps.package.outputs.integrity }}
+          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+          FILE: ${{ steps.package.outputs.file }}
+        run: |
+          unset NODE_AUTH_TOKEN NPM_TOKEN
+          cd "$RUNNER_TEMP"
+          export SEMVER="$(dirname "$(dirname "$(command -v node)")")/lib/node_modules/npm/node_modules/semver"
+          node -e 'if (!require(process.env.SEMVER).gte(process.argv[1], "11.5.1")) throw new Error(`npm ${process.argv[1]} cannot use trusted publishing`)' "$(npm --version)"
+          # Each lookup sets $code to 200 or 404; any other answer (or none) stops the job before npm writes anything.
+          registry() {
+            code=$(curl -sS --retry 3 -o registry.json -w '%{http_code}' "$REGISTRY/$1")
+            case $code in 200 | 404) ;; *) echo "$REGISTRY/$1 answered $code." >&2; return 1 ;; esac
+          }
+          channel() {
+            registry "-/package/hostlet/dist-tags"
+            current=
+            [ "$code" = 404 ] || current=$(jq -er --arg t "$DIST_TAG" '.[$t] // ""' registry.json)
+          }
+          newer() { node -e 'process.exit(require(process.env.SEMVER).gt(process.argv[1], process.argv[2]) ? 0 : 1)' "$1" "$2"; }
+
+          registry "hostlet/$VERSION"
+          if [ "$code" = 200 ]; then
+            published=$(jq -r '.dist.integrity // empty' registry.json)
+            [ "$published" = "$INTEGRITY" ] || { echo "hostlet@$VERSION is already on npm with '$published'." >&2; exit 1; }
+            channel
+            if [ "$current" = "$VERSION" ]; then echo "hostlet@$VERSION is already on npm as $DIST_TAG."; exit 0; fi
+            if [ -n "$current" ] && newer "$current" "$VERSION"; then
+              echo "hostlet@$VERSION is already on npm; $DIST_TAG has moved on to $current."; exit 0
+            fi
+            echo "hostlet@$VERSION is already on npm, but $DIST_TAG is '$current'. Set it with npm dist-tag." >&2
+            exit 1
+          fi
+
+          channel
+          if [ -n "$current" ] && newer "$current" "$VERSION"; then
+            echo "$DIST_TAG is already $current, newer than $VERSION. Run again with another dist_tag." >&2
+            exit 1
+          fi
+          npm publish "$FILE" --registry="$REGISTRY/" --access public --tag "$DIST_TAG"
+          # One read of the package document confirms the tarball and the dist-tag together.
+          for i in $(seq 1 20); do
+            published= current=
+            if registry hostlet && [ "$code" = 200 ]; then
+              published=$(jq -r --arg v "$VERSION" '.versions[$v].dist.integrity // empty' registry.json)
+              current=$(jq -r --arg t "$DIST_TAG" '.["dist-tags"][$t] // empty' registry.json)
+              [ "$published" = "$INTEGRITY" ] && [ "$current" = "$VERSION" ] &&
+                { echo "npm serves hostlet@$VERSION as $DIST_TAG."; exit 0; }
+            fi
+            sleep 15
+          done
+          echo "npm shows hostlet@$VERSION as '$published' and $DIST_TAG as '$current'." >&2
+          exit 1
