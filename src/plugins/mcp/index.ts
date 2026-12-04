@@ -1,13 +1,13 @@
 import { hash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, unlinkSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { commandLine, commandText, startRpc, stopRpc } from '@hostlet/adapter-kit';
-import { errorText, HttpError, ltext, object, readJson, sourceChoiceOf, sourceChoices, startChild, writeDocuments, writeJson } from 'hostlet/sdk';
+import { commandLine, commandText } from '@hostlet/adapter-kit';
+import { ArgsError, errorText, HttpError, ltext, object, readJson, sourceChoiceOf, sourceChoices, writeDocuments, writeJson } from 'hostlet/sdk';
 import type {
-  Home, McpChange, McpServer, Plugin, SourceChoice as Choice, SourceConflict, SourceDecisions, Topic,
+  Caller, Home, McpChange, McpServer, Plugin, SourceChoice as Choice, SourceConflict, SourceDecisions, Topic,
 } from 'hostlet/sdk';
+import { callTool, listTools, type ExternalTool, type McpCredentials } from './client.ts';
 
 /** An MCP server the owner added. What it is lives in `plugins/mcp/mcp.json` (or a topic's `mcp.json`); the values of its env and headers live under `secrets/`. */
 interface Saved {
@@ -21,8 +21,7 @@ interface Saved {
   env?: string[];
   headers?: string[];
 }
-type Secrets = Record<string, { env?: Record<string, string>; headers?: Record<string, string> }>;
-type ExternalTool = { name: string; description: string; inputSchema?: Record<string, unknown> };
+type Secrets = Record<string, McpCredentials>;
 type ManagedSource = { kind: 'topic' | 'ancestor' | 'global'; path: string; topicId?: string; server: Saved };
 type NativeSource = { kind: 'native'; path: string; definition: Record<string, unknown> };
 type Source = ManagedSource | NativeSource;
@@ -36,6 +35,13 @@ interface Sources {
   on: boolean;
 }
 interface SaveInput { name: string; target?: string; description?: string | null; env?: string; toggle?: boolean; }
+interface CallInput {
+  name: string;
+  tool: string;
+  arguments?: Record<string, unknown>;
+  topicId?: string;
+  timeoutMs?: number;
+}
 
 const validName = (name: string) => /^[a-zA-Z0-9_-]+$/.test(name);
 const targetOf = (s: Saved) => s.url ?? commandText([s.command ?? '', ...(s.args ?? [])]);
@@ -280,49 +286,9 @@ export function mcpPlugin(home: Home): Plugin {
 
       // Values of env and headers are never sent back: only their names.
       // Only the tool list is cached. The connection (including its credentials) is hashed as the lookup key.
-      const cachedTools = (server: Saved, kept: Secrets[string]) =>
+      const cachedTools = (server: Saved, kept: McpCredentials) =>
         home.storage.cacheFile<ExternalTool[]>('mcp-tools', [server.name, server.url, server.command, server.args, kept]);
-      /** Connect the way a member's client would, ask what tools there are, and leave. */
-      const probe = async (server: Saved, kept: Secrets[string]): Promise<ExternalTool[]> => {
-        const hello = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'hostlet', version: '0.1.0' } };
-        const read = (result: any) => (Array.isArray(result?.tools) ? result.tools : []).map((tool: any) => ({
-          name: String(tool.name),
-          description: String(tool.description ?? ''),
-          ...(tool.inputSchema && typeof tool.inputSchema === 'object' ? { inputSchema: tool.inputSchema as Record<string, unknown> } : {}),
-        }));
-        if (server.url) {
-          let session: string | undefined;
-          const call = async (method: string, params: unknown, id?: number) => {
-            const res = await fetch(server.url!, {
-              method: 'POST', signal: AbortSignal.timeout(20_000),
-              headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(session ? { 'mcp-session-id': session } : {}), ...kept.headers },
-              body: JSON.stringify({ jsonrpc: '2.0', ...(id ? { id } : {}), method, params }),
-            });
-            if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-            session = res.headers.get('mcp-session-id') ?? session;
-            if (!id) return undefined;
-            const text = await res.text();
-            const message = JSON.parse(/^data: (.+)$/m.exec(text)?.[1] ?? text);
-            if (message.error) throw new Error(message.error.message ?? '服务报错');
-            return message.result;
-          };
-          await call('initialize', hello, 1);
-          await call('notifications/initialized', {});
-          return read(await call('tools/list', {}, 2));
-        }
-        const peer = startRpc(server.command ?? '', server.args ?? [], { cwd: tmpdir(), env: { ...process.env, ...kept.env }, tagged: true, startChild, onNotification() {}, onRequest: (id) => peer.reject(id, 'not available') });
-        try {
-          const gone = peer.child.exited.then(({ code, stderr }) => { throw new Error(`它退出了（code ${code}）${stderr ? `：${stderr.trim().split('\n').at(-1)}` : ''}`); });
-          const asked = (async () => {
-            await peer.request('initialize', hello, 20_000);
-            peer.notify('notifications/initialized', {});
-            return read(await peer.request('tools/list', {}, 20_000));
-          })();
-          return await Promise.race([asked, gone]);
-        } finally {
-          await stopRpc(peer, true);
-        }
-      };
+      const probe = (server: Saved, kept: McpCredentials) => listTools(server, kept);
       /** The topics that say for themselves whether they use a server; all others follow its default. */
       const topicsOf = (prefix: 'mcp' | 'tools', name: string) =>
         topics.list().filter((topic) => `${prefix}:${name}` in topic.caps)
@@ -345,6 +311,43 @@ export function mcpPlugin(home: Home): Plugin {
         const topic = topics.get(id);
         if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
         return topic;
+      };
+      const validateCallShape = (input: CallInput) => {
+        const serverName = input.name.trim();
+        if (!validName(serverName)) throw new HttpError(400, '名字只能用字母、数字、- 和 _');
+        if (platformNames().has(serverName)) throw new HttpError(400, `${serverName} 是平台内置服务，请直接调用对应宿主操作`);
+        const tool = input.tool.trim();
+        if (!tool) throw new ArgsError('tool 不能为空');
+        if (input.timeoutMs !== undefined && (input.timeoutMs < 1000 || input.timeoutMs > 120_000)) {
+          throw new ArgsError('timeoutMs 须在 1000 到 120000 之间');
+        }
+        return { serverName, tool };
+      };
+      const resolveExternalServer = (serverName: string, topic?: Topic): { server: Saved; kept: McpCredentials } => {
+        if (topic) {
+          const { sources: available, kept } = sourcesFor(topic);
+          const found = available.find((source) => source.name === serverName);
+          if (!found) throw new HttpError(404, `这个主题没有配置外部 MCP 服务：${serverName}`);
+          if (!found.on) throw new HttpError(403, `外部 MCP 服务 ${serverName} 在当前主题未启用`);
+          if (found.effective.kind === 'native') {
+            throw new HttpError(400, `外部 MCP 服务 ${serverName} 来自客户端原生 .mcp.json，宿主不直接调用，请改用托管的外部 MCP 服务`);
+          }
+          return {
+            server: found.effective.server,
+            kept: kept[secretKey(found.effective.server.name, found.effective.topicId)] ?? {},
+          };
+        }
+        const server = list().find((s) => s.name === serverName);
+        if (!server) throw new HttpError(404, `没有这个外部 MCP 服务：${serverName}`);
+        return { server, kept: secrets()[serverName] ?? {} };
+      };
+      const prepareCall = (input: CallInput, caller: Caller) => {
+        const { serverName, tool } = validateCallShape(input);
+        const topicId = input.topicId ?? caller.topicId;
+        const topic = topicId !== undefined ? needTopic(topicId) : undefined;
+        if (topic && topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+        const { server, kept } = resolveExternalServer(serverName, topic);
+        return { server, kept, tool, args: input.arguments ?? {}, timeoutMs: input.timeoutMs };
       };
       const prepareSave = (input: SaveInput, topic?: Topic, pendingFillPaths?: Set<string>) => {
         const name = input.name.trim();
@@ -445,6 +448,44 @@ export function mcpPlugin(home: Home): Plugin {
             }
           }
           throw new HttpError(404, '没有这个服务');
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'mcp.call',
+        about: '直连主题或全局的托管外部 MCP 服务调用指定工具（复用 secrets/mcp.json 凭据，返回结构化 text/json）。',
+        input: object({
+          name,
+          tool: { type: 'string', minLength: 1, description: '要调用的 MCP 工具名' },
+          arguments: { type: 'object', description: '传给该 MCP 工具的参数对象，缺省为空对象' },
+          topicId: { type: 'string', description: '主题编号；按本主题 → 祖先 → 全局解析已启用的托管外部 MCP 服务' },
+          timeoutMs: { type: 'integer', minimum: 1000, maximum: 120000, description: '单次调用超时毫秒数（1000–120000，默认 30000）' },
+        }, ['name', 'tool']),
+        output: object({
+          ok: { type: 'boolean', description: '工具执行是否未报业务错误（!isError）' },
+          isError: { type: 'boolean', description: 'MCP tools/call 返回的 isError 标志' },
+          content: { type: 'array', description: 'MCP tools/call 原始 content 数组' },
+          text: { type: 'string', description: 'content 中文本项按换行拼接后的内容' },
+          json: { description: '结构化结果（优先 structuredContent，否则对 text 做 JSON.parse）' },
+        }, ['ok', 'isError', 'content', 'text']),
+        http: ['POST', '/api/mcp/:name/call'],
+        agent: true,
+        topic: 'topicId',
+        reach: 'own',
+        validate: (input: CallInput, caller) => {
+          if (caller.member && !caller.approved && caller.topicId && input.topicId && input.topicId !== caller.topicId) {
+            validateCallShape(input);
+            return;
+          }
+          prepareCall(input, caller);
+        },
+        async run(input: CallInput, caller) {
+          const { server, kept, tool, args, timeoutMs } = prepareCall(input, caller);
+          try {
+            return await callTool(server, kept, tool, args, timeoutMs);
+          } catch (problem) {
+            if (problem instanceof HttpError) throw problem;
+            throw new HttpError(400, `调用外部 MCP 失败：${errorText(problem)}`);
+          }
         },
       }));
       ctx.effect(entry.op({

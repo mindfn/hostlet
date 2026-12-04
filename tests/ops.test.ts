@@ -460,6 +460,7 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'POST /api/topics/{id}/skills/conflict': ['skills.conflict', true],
     'GET /api/mcp': ['mcp.list', true],
     'POST /api/mcp/{name}/probe': ['mcp.probe', null],
+    'POST /api/mcp/{name}/call': ['mcp.call', true],
     'POST /api/mcp': ['mcp.save', 'approve'],
     'DELETE /api/mcp/{name}': ['mcp.remove', 'approve'],
     'POST /api/topics/{id}/mcp': ['mcp.topic_save', 'approve'],
