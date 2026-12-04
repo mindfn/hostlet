@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx98fel9ceb829d9",
+  "plan": "plan_mx95d4cu9aebb343",
+  "commit": "d542f03942a2c2aaa382997933986a1316fd2fb5",
+  "intent": "26ef281bdb4d91ada64431f8",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796404095560,
+      "turnId": "turn_mx97yoliaf5c8ba0",
+      "approved": true,
+      "text": "公开仓独立复核通过。d542f039 的唯一父提交是公开 main 6b6d9dc7，两份实现和路由测试与已审版本字节一致，功能测试仅将内部主题标题换为通用名称。空目录启动、类型检查和 16 项接口实测通过；宿主全量 1238 通过、1 跳过、0 失败，SDK 8/8。覆盖安装携带 adapter-kit 依赖的候选包后，同一条主题日程在 0 条未读时保持静默，在 12 条时只通知指定成员一次；恢复随包版后主题配置完整。X-Short、X-Padded、动态凭据键、SSE 及主题上下文均有回归覆盖。[接口](res:topic/top_mwu4uayuf1c195ba/tmp/review-d542f039-interop.log) · [隔离联动](res:topic/top_mwu4uayuf1c195ba/tmp/review-d542f039-overlay.log) · [全量](res:topic/top_mwu4uayuf1c195ba/tmp/review-d542f039-full.log)",
+      "values": {
+        "tests": "passed",
+        "highlight": "在同一隔离宿主通过真实 MCP 调用同时验证零未读静默、非零通知与插件回退。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1239",
+    "ℹ pass 1238",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
