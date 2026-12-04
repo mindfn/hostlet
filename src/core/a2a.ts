@@ -351,6 +351,9 @@ export const a2aPlugin: Plugin = {
         credential TEXT PRIMARY KEY, topic_id TEXT NOT NULL, message_id TEXT NOT NULL,
         member_id TEXT NOT NULL, reply_id TEXT NOT NULL, UNIQUE (message_id, member_id)
       );
+      CREATE TABLE IF NOT EXISTS a2a_retries (
+        reply_id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, member_id TEXT NOT NULL, turn_id TEXT NOT NULL, queued_at INTEGER NOT NULL
+      );
     `);
     const saveTurnModel = db.prepare('UPDATE a2a_turns SET model = ? WHERE id = ?');
     const saveTurnClient = db.prepare('INSERT INTO a2a_turn_clients (turn_id, client) VALUES (?, ?)');
@@ -391,6 +394,8 @@ export const a2aPlugin: Plugin = {
     const key = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
     const interrupted = new Map<string, { turn: TurnRecord; notice?: (turn: InterruptedTurn) => RecoveryNotice }>();
     const retryQueue = new Map<string, RetryRequest[]>();
+    const insertRetryRow = db.prepare('INSERT INTO a2a_retries (reply_id, topic_id, member_id, turn_id, queued_at) VALUES (?, ?, ?, ?, ?)');
+    const deleteRetryRow = db.prepare('DELETE FROM a2a_retries WHERE reply_id = ?');
 
     /** How many hand-overs from member to member led to a message (0 for what a person or a plugin said). */
     const depthOf = (messageId: string) =>
@@ -427,8 +432,16 @@ export const a2aPlugin: Plugin = {
     const removeQueuedRetries = (discard: (request: RetryRequest) => boolean) => {
       const changed = new Set<string>();
       for (const [pair, queue] of retryQueue) {
-        const remaining = queue.filter((request) => !discard(request));
-        if (remaining.length === queue.length) continue;
+        const remaining: RetryRequest[] = [];
+        let removed = false;
+        for (const request of queue) {
+          if (!discard(request)) remaining.push(request);
+          else {
+            deleteRetryRow.run(request.replyId);
+            removed = true;
+          }
+        }
+        if (!removed) continue;
         changed.add(queue[0]!.topicId);
         if (remaining.length) retryQueue.set(pair, remaining);
         else retryQueue.delete(pair);
@@ -593,6 +606,24 @@ export const a2aPlugin: Plugin = {
       const turn = readTurn(row);
       const pair = key(turn.topicId, turn.memberId);
       if (!interrupted.has(pair)) interrupted.set(pair, { turn });
+    }
+    const savedRetries = db.prepare('SELECT reply_id, topic_id, member_id, turn_id, queued_at FROM a2a_retries ORDER BY queued_at, rowid');
+    for (const row of savedRetries.all() as Row[]) {
+      const request = {
+        replyId: row.reply_id as string,
+        topicId: row.topic_id as string,
+        memberId: row.member_id as string,
+        turnId: row.turn_id as string,
+        queuedAt: row.queued_at as number,
+      };
+      if (messages.stored(request.replyId)?.turnId !== request.turnId) {
+        deleteRetryRow.run(request.replyId);
+        continue;
+      }
+      const pair = key(request.topicId, request.memberId);
+      const queue = retryQueue.get(pair);
+      if (queue) queue.push(request);
+      else retryQueue.set(pair, [request]);
     }
     // Upgrade existing topics without marking the whole history unread. Keep what was already waiting for the owner.
     const ownerPositions = cursorsOf(OWNER_ID);
@@ -1237,16 +1268,17 @@ export const a2aPlugin: Plugin = {
       const member = members.get(turn.memberId);
       if (!member?.enabled) return new HttpError(409, '这个成员不存在或已停用', undefined, ltext('host.err.memberUnavailable'));
       if (!worksIn(topicId)(member.id)) return new HttpError(409, '这个成员不在这个主题的成员名单里', undefined, ltext('host.err.memberNotInTopic'));
-      if (held || stopped) return new HttpError(409, '宿主正在等待重启，暂时不能开始新回合', undefined, ltext('host.err.restartHolding'));
+      if (stopped) return new HttpError(409, '宿主正在等待重启，暂时不能开始新回合', undefined, ltext('host.err.restartHolding'));
       return { turn, reply, member };
     };
 
     const nextRetry = (pair: string) => {
       const queue = retryQueue.get(pair);
       while (queue?.length) {
-        const { topicId, replyId, turnId } = queue.shift()!;
+        const request = queue.shift()!;
+        deleteRetryRow.run(request.replyId);
         if (!queue.length) retryQueue.delete(pair);
-        const target = retryTarget(topicId, replyId, turnId);
+        const target = retryTarget(request.topicId, request.replyId, request.turnId);
         if (!(target instanceof HttpError)) return target;
       }
     };
@@ -1965,10 +1997,11 @@ export const a2aPlugin: Plugin = {
         const memberId = target.member.id, pair = key(topicId, memberId);
         const active = running.has(pair);
         const queue = retryQueue.get(pair);
-        if (active || queue) {
+        if (active || queue || held) {
           const existing = queue?.find((request) => request.replyId === replyId && request.turnId === turnId);
           if (existing) return { queued: queuedRetry(existing, OWNER_ID), mode: 'replay' };
           const request = { topicId, memberId, replyId, turnId, queuedAt: Date.now() };
+          insertRetryRow.run(request.replyId, request.topicId, request.memberId, request.turnId, request.queuedAt);
           if (queue) queue.push(request);
           else retryQueue.set(pair, [request]);
           const queued = queuedRetry(request, OWNER_ID);

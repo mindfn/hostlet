@@ -346,17 +346,21 @@ test('an outage survives restart, supports cancel and retry-all, and aborts in-f
   back.a2a.hold(true);
   await api(back, 'POST', '/api/recovery/retry-all');
   assert.equal(after.length, 1);
-  assert.ok(notice(back, failKey(second.messageId)), 'a restart hold sends the failed reply back to the inbox');
-  assert.deepEqual(readJson<{ retryCounts: object }>(pendingFile(back), { retryCounts: {} }).retryCounts, {});
+  assert.equal(notice(back, failKey(second.messageId)), undefined, 'a restart hold queues the retry instead of sending it back to the inbox');
+  assert.deepEqual(back.a2a.queuedRetries(topic.id, owner.id).map(({ replyId }) => replyId), [second.messageId]);
+  assert.deepEqual(readJson<{ retryCounts: object }>(pendingFile(back), { retryCounts: {} }).retryCounts, { [second.messageId]: 1 });
   back.a2a.hold(false);
+  await until(() => after.length === 2, 'the held recovery retry to start when the hold lifts');
+  assert.equal(back.a2a.live(topic.id)[0]?.messageId, second.messageId);
+  finish(after[1]!, 'completed');
 
   const third = await reply(back, after, topic.id, ann, 'failed');
   assert.equal((await status(back)).outage, true);
   await api(back, 'POST', '/api/recovery/retry-all');
-  await until(() => after.length === 3, 'manual retry-all to dispatch without a positive probe');
+  await until(() => after.length === 4, 'manual retry-all to dispatch without a positive probe');
   assert.equal(back.a2a.live(topic.id)[0]?.messageId, third.messageId);
   assert.equal(notice(back, 'recovery.outage'), undefined);
-  finish(after[2]!, 'completed');
+  finish(after[3]!, 'completed');
   await back.close();
 });
 
