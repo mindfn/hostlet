@@ -1,0 +1,205 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/brand/hostlet-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/brand/hostlet-lockup-light.svg">
+    <img alt="Hostlet" src="./docs/assets/brand/hostlet-lockup-light.svg" width="220">
+  </picture>
+</p>
+
+<h3 align="center">告别零散对话，一切归于主题。</h3>
+
+<p align="center">
+  把你本机已有的 Agent CLI 收进同一个本地宿主，围绕主题树、产物与可热插拔工作台协同工作。
+</p>
+
+<p align="center">
+  <a href="https://hostlet.dev/?lang=zh">官网 (hostlet.dev)</a> ·
+  <a href="https://github.com/mindfn/hostlet/releases">Releases</a> ·
+  <a href="https://github.com/mindfn/hostlet-plugins">官方插件仓</a> ·
+  <a href="./README.md">English</a> ·
+  <a href="./SECURITY.md">安全边界</a> ·
+  <a href="./CONTRIBUTING.md">参与贡献</a>
+</p>
+
+<p align="center">
+  <img alt="Hostlet 三栏工作台实机演练：主题树、多 Agent 协作楼、Mermaid 产物渲染与深色模式" src="./site/assets/demo/hostlet-demo.gif" width="900">
+</p>
+
+<details>
+<summary>高清三栏工作台截图（自动随 GitHub 亮/暗主题切换）</summary>
+<br>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./site/assets/demo/workbench-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./site/assets/demo/workbench-light.png">
+    <img alt="Hostlet 三栏工作台与 Mermaid 产物查看器" src="./site/assets/demo/workbench-light.png" width="900">
+  </picture>
+</p>
+</details>
+
+---
+
+## 为什么选择 Hostlet？
+
+大多数 AI 工具把你困在聊完就散的对话框里，或者把你锁死在单一厂商和单一代码仓中。**Hostlet** 把重心反过来：
+
+- **主题与产物坐中间，聊天退回协作组件** — 每个主题是树上的一个持久节点，自带摘要、产物目录、内置多格式查看器（Markdown / Mermaid / 数学公式、PDF、Office、表格、音视频）、划词批注和可插拔工作台；项目目录退为可选引用（`refs`）。
+- **汇聚你已订阅的所有 Agent CLI** — 在同一个本地宿主里直接接入 Claude Code、Codex、Gemini（`agy`）、Kimi、opencode 和通用 ACP 客户端（并可通过外部插件扩展 Devin、Echo 等），让不同模型家族在同一主题里分工实现、跨系列盲审与接力交接。
+- **Host + let（克制微核，明确边界）** — 宿主只保留极薄微核与单一声明接口（`entry.op`）。默认仅监听本机回环、写接口校验 `Origin`，成员与 Agent 发起的敏感宿主操作由机主审批卡或多成员会签把关；外部插件以受信任的本机 Node.js 代码按契约自由扩展（详见 [SECURITY.md](./SECURITY.md)）。
+- **本地优先、透明落盘** — 主题、摘要、产物与密钥以明文文件保存在本机 `~/.hostlet/`，SQLite（`hostlet.db`）同时持久化索引、回合与投递状态（备份时请一并保留 `hostlet.db`）。无云端账号，无厂商绑定。
+
+| 维度 | 传统聊天界面 | 单仓编码包装器 | **Hostlet** |
+|---|---|---|---|
+| 核心组织单位 | 用完即散的聊天记录 | 单个 Git 仓库 / worktree | **主题树 + 产物 + 可塑工作台** |
+| 模型与 CLI | 单一厂商或裸 API 代理 | 通常仅 1–2 个编码工具 | **5 个内置 CLI 适配器 + 通用 ACP + 外置适配器插件** |
+| 适用场景 | 问答聊天 | 仅限写代码 | **软件开发、调研、旅行、个人事务（热插拔插件）** |
+| 可扩展性 | 魔改源码 / 脆弱脚本 | 硬编码工作流 | **极薄微核 + 声明式 `entry.op` 与 PDL 插件** |
+| 数据归属 | 云端 SaaS | 散落各处的本地日志 | **`~/.hostlet/` 明文文件 + SQLite（`hostlet.db`）** |
+
+---
+
+## 内置 Agent CLI 适配器
+
+只需在本机安装并登录你已经在用的 CLI，再进入控制台「**设置 → 成员**」添加即可：
+
+| 适配器 | CLI / 客户端 | 认证方式 | 特性 |
+|---|---|---|---|
+| `claude` | Claude Code | 本机登录或 `anthropic` 密钥 | 工具流输出、额度探测 |
+| `codex` | OpenAI Codex | 本机登录或 `openai-responses` 密钥 | 运行中插话 / 追加、额度探测 |
+| `agy` | Gemini (Antigravity) | 本机登录（`agy acp`） | 运行中覆盖接续、额度探测 |
+| `kimi` | Kimi Code CLI | 本机登录或 `openai` / `anthropic` 密钥 | 额度探测、`.kimi-code/skills` |
+| `opencode` | opencode | 本地配置或多协议 API 密钥 | OpenAI / Anthropic / Gemini 协议桥接 |
+| `acp` | 通用 ACP | 在设置中登记任意 ACP 客户端 | 接入所有兼容 ACP 协议的 Agent CLI |
+
+可选适配器 **Devin**（`@hostlet-plugins/adapter-devin`）与零模型测试适配器 **Echo**（`@hostlet-plugins/adapter-echo`）位于官方外部插件仓 [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins)。
+
+---
+
+## 快速上手
+
+需要 **Node.js 24 及以上版本** 与 npm（[下载 Node.js](https://nodejs.org/)）。
+
+### 方式 1：通过 npm 一行安装（推荐，三端通用）
+
+**macOS & Linux**
+
+```sh
+npm install -g hostlet && hostlet
+```
+
+**Windows PowerShell**（兼容 PowerShell 5.1 默认执行策略）
+
+```powershell
+npm.cmd install -g hostlet; if ($LASTEXITCODE -eq 0) { hostlet.cmd }
+```
+
+*（可随时运行 `hostlet doctor` / `hostlet.cmd doctor` 做独立自检。）*
+
+### 方式 2：通过 GitHub Releases 一行脚本或离线包安装
+
+无需 Git 或源码检出，直接从 [GitHub Releases](https://github.com/mindfn/hostlet/releases) 安装最新公开版：
+
+**macOS & Linux**
+
+```sh
+curl -fsSL https://github.com/mindfn/hostlet/releases/latest/download/install.sh | sh
+hostlet
+```
+
+**Windows PowerShell**
+
+```powershell
+irm https://github.com/mindfn/hostlet/releases/latest/download/install.ps1 | iex
+hostlet.cmd
+```
+
+也可以先下载 `install.sh` / `install.ps1` 或同目录的 `hostlet.tgz` 离线安装：
+
+```sh
+sh ./install.sh ./hostlet.tgz
+# 或直接用 npm 安装离线包：
+npm install --global ./hostlet.tgz
+hostlet
+```
+
+### 方式 3：从源码直接启动
+
+```sh
+git clone https://github.com/mindfn/hostlet.git
+cd hostlet
+npm install
+npm start
+```
+
+> Node.js 24+ 通过 `--conditions=source` 直接运行 TypeScript 源码，本地开发无需预先编译。
+
+### 方式 4：让你的 AI CLI 帮你装
+
+把下面这段话直接发给本机已装的 Claude Code、Codex、Gemini 或其他 Coding CLI：
+
+> 安装 Hostlet（`npm install -g hostlet`，需 Node.js 24+），运行 `hostlet doctor` 确认自检通过，然后在 `http://127.0.0.1:4170` 启动 `hostlet`。
+
+### 前 2 分钟上手
+
+1. 在本机浏览器打开 **`http://127.0.0.1:4170`**。
+2. 进入「**设置 → 成员**」：
+   - 为本机已登录的任意 CLI 添加成员（Claude Code / Codex / Gemini / Kimi / opencode / 通用 ACP），或先在「**设置 → 扩展能力**」一键安装 **`@hostlet-plugins/adapter-echo`** 零模型试跑。
+3. 新建一个主题，按需挂载项目参考目录，用 `@成员名` 发一条消息即可开始协作。
+4. 常用 CLI 命令：
+   - `hostlet --version` — 查看已安装版本。
+   - `hostlet doctor` — 用临时目录与随机空闲端口做完整启动自检。
+   - 修改端口：`HOSTLET_PORT=4180 hostlet`（或写入 `~/.hostlet/.env`，Windows 为 `%USERPROFILE%\.hostlet\.env`）。
+
+> 工作台内置终端可选依赖 `node-pty`。即使本机无法编译原生模块，Hostlet 其余所有功能仍正常运行。
+
+---
+
+## 内置核心与官方外部插件
+
+Hostlet 保持核心克制，将具体领域工作流外置为可热插拔外部插件。
+
+**宿主内置能力**：
+- 层级主题树（归档、回收站与撤销、按楼回复线程、选项卡与审批卡、回合重试与恢复）
+- 文件、产物区（`artifacts/`）、外部项目目录引用（`refs`）、多格式内置查看器（Markdown / Mermaid / 数学公式、PDF、Office、表格、音视频）与划词批注
+- 内置工作台与基础插件：`plans`（规划与验收看板）、`signals`（RSS/Atom 信号订阅）、`schedule`（定时与提醒）、`memory`（可插拔跨主题记忆检索）、`terminal`、`skills`、`mcp` 与 `model-profiles`
+
+**官方外部插件（[mindfn/hostlet-plugins](https://github.com/mindfn/hostlet-plugins)）**：
+在控制台「**设置 → 扩展能力**」中直接从官方插件目录（[`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)）一键安装，或输入 `@hostlet-plugins/<id>` 从 npm 在线安装并实时热重载；开发调试时也支持从本地目录或 `.tgz` 安装：
+- `@hostlet-plugins/software-dev` — 多 Agent 跨模型系列盲审、签名门禁与快进合入工作流
+- `@hostlet-plugins/browser` — 共享常驻 Playwright 无头浏览器池，按主题自动隔离标签页
+- `@hostlet-plugins/github` — 在主题中直接跟踪 GitHub 仓库、PR 与 Issue
+- `@hostlet-plugins/travel` — 接入真实地图与天气的结构化行程规划、5 泳道日程与手机地图导出
+- `@hostlet-plugins/voice` — 本地 / 云端语音转写（带自定义术语校准）与朗读输出
+- `@hostlet-plugins/memory-atlas` 与 `@hostlet-plugins/memory-embed` — 可选认知图谱与本地语义向量记忆引擎
+- `@hostlet-plugins/feishu` 与 `@hostlet-plugins/weixin` — 把飞书 / 微信会话桥接到本地 Hostlet 主题
+- `@hostlet-plugins/adapter-devin` 与 `@hostlet-plugins/adapter-echo` — 可选 Devin ACP 适配器与零模型 Echo 测试适配器
+- `@hostlet-plugins/computer-use` — 可选的 macOS 桌面查看与机主逐批批准的键鼠操作插件
+
+想自己写一个插件？参见 [hostlet.dev](https://hostlet.dev/?lang=zh) 与 [CONTRIBUTING.md](./CONTRIBUTING.md)，或直接使用 [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins) 中的起始模板和 AI 插件开发 Skill。
+
+---
+
+## 安全与控制边界
+
+Hostlet **默认无登录体系**，仅监听本机 `127.0.0.1:4170`。
+- 请保持在本机回环使用，不要直接暴露到局域网或公网。
+- 所有写操作 `/api/` 接口强制校验宿主自身 `Origin` 头。
+- 成员与 Agent 发起的高影响宿主操作需要机主在结构化审批卡上明确批准，代码合入支持跨模型系列独立会签。
+- 外部插件以受信任的本机 Node.js 代码运行在宿主进程内（并非系统级沙箱），请仅安装来源可信的插件。
+- API 密钥与账号凭据保存在本机 `~/.hostlet/secrets/`，仅在适配器边界注入。
+
+完整威胁模型与披露约定见 [SECURITY.md](./SECURITY.md)。
+
+---
+
+## 数据目录、架构文档与参与贡献
+
+- **数据目录**：`~/.hostlet/`（可用 `--home <dir>` 或 `HOSTLET_HOME` 覆盖），包含 `settings.json`、`members.json`、`topics/`、`prompts/`、`plugins/`、`secrets/`、`logs/` 与 `hostlet.db`（持久化索引、回合、已读游标与投递状态，备份时请保留整个数据目录含 `hostlet.db`）。
+- **架构设计文档**：[docs/topic-design.md](./docs/topic-design.md) · [docs/host-design.md](./docs/host-design.md)
+- **参与贡献（人类开发者与 Coding Agent）**：[CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
+- **本地验证命令**：`npm run typecheck`、`npm test`、`node --conditions=source src/main.ts --home <dir> --check`
+- **打包与发版**：`npm pack` 会编译宿主、控制台、SDK 及随包库；推送匹配版本号的 `v<version>` 标签后，GitHub Actions 会在 Linux / macOS / Windows 三端全量验证并自动创建 GitHub Release、经 OIDC 发布到 npm。
+
+## 开源许可
+
+[MIT](./LICENSE)

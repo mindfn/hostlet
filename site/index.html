@@ -122,7 +122,7 @@
           <article class="card">
             <span class="card-badge">03 · Host + let</span>
             <h3 data-i18n="why.c3Title">Small Core, Explicit Boundaries</h3>
-            <p data-i18n="why.c3Body">A thin microkernel with one declarative operation surface (entry.op). Plugins and agents extend workflows freely—but only do what the host explicitly lets them.</p>
+            <p data-i18n="why.c3Body">A thin microkernel with one declarative operation surface (entry.op). Agent and member host operations go through explicit approval and signature gates, while trusted local plugins extend workflows cleanly.</p>
           </article>
         </div>
         <div class="motto">
@@ -179,7 +179,7 @@
         <div class="sec-head">
           <div class="sec-kicker" data-i18n="plugins.kicker">Official Ecosystem · mindfn/hostlet-plugins</div>
           <h2 data-i18n="plugins.title">One microkernel. Pluggable worlds.</h2>
-          <p data-i18n="plugins.desc">Domain workflows live outside the core as hot-reloadable external plugins. Install from a local directory or tarball in Settings → Extensions.</p>
+          <p data-i18n="plugins.desc">Domain workflows live outside the core as hot-reloadable external plugins. Browse the official catalog in Settings → Extensions, or enter a package name under Install from npm (for example @hostlet-plugins/adapter-echo).</p>
         </div>
         <div class="grid-3" id="pluginsGrid"></div>
       </div>
@@ -250,11 +250,11 @@ export default (): Plugin =&gt; ({
           </article>
           <article class="card">
             <h3 data-i18n="sec.c2Title">Approval &amp; Signature Cards</h3>
-            <p data-i18n="sec.c2Body">Sensitive host operations surface structured approval cards for human consent, and code releases support cross-family member review signatures.</p>
+            <p data-i18n="sec.c2Body">Sensitive host operations requested by members surface structured approval cards and cross-family signatures. External plugins run as trusted local Node.js code inside the host process—install only plugins you trust.</p>
           </article>
           <article class="card">
             <h3 data-i18n="sec.c3Title">Plain Files in ~/.hostlet/</h3>
-            <p data-i18n="sec.c3Body">Topics, summaries, artifacts, and secrets live locally under ~/.hostlet/. SQLite (hostlet.db) is strictly a rebuildable index.</p>
+            <p data-i18n="sec.c3Body">Topics, summaries, artifacts, and secrets live as plain files under ~/.hostlet/, while SQLite (hostlet.db) stores indexes, turns, read cursors, and delivery state—back up the full directory including hostlet.db.</p>
           </article>
         </div>
       </div>

@@ -16,7 +16,7 @@
   <a href="https://hostlet.dev">Website (hostlet.dev)</a> ·
   <a href="https://github.com/mindfn/hostlet/releases">Releases</a> ·
   <a href="https://github.com/mindfn/hostlet-plugins">Official Plugins</a> ·
-  <a href="#中文上手">中文上手</a> ·
+  <a href="./README.zh-CN.md">简体中文</a> ·
   <a href="./SECURITY.md">Security</a> ·
   <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
@@ -45,8 +45,8 @@ Most AI tools trap you inside ephemeral chat boxes or lock you into a single ven
 
 - **Topics & Artifacts First** — Every topic is a node in a tree with its own summary, files/works, built-in viewers (Markdown with Mermaid/math, PDF, Office, spreadsheets, media), selection annotations, and pluggable workbenches. Chat steps back into a collaboration component; project folders become optional references (`refs`).
 - **Bring Your Own Agent CLIs** — Run Claude Code, Codex, Gemini (`agy`), Kimi, opencode, and generic ACP clients inside one local host using your own subscriptions or API keys (with optional external adapter plugins such as Devin and Echo). Let different model families implement, cross-review, and hand off work in the same topic.
-- **Host + let (Small Core, Explicit Boundaries)** — Hostlet keeps a deliberately thin microkernel with a single declarative operation interface (`entry.op`). Plugins and agents can extend almost any workflow, **but only do what the host explicitly lets them do**—guarded by loopback isolation, Origin checks, and human approval / multi-member signature cards.
-- **Local-First & File-Backed** — Everything lives as plain files under `~/.hostlet/` with a rebuildable SQLite index (`hostlet.db`). No cloud account, no vendor lock-in.
+- **Host + let (Small Core, Explicit Boundaries)** — Hostlet keeps a deliberately thin microkernel with a single declarative operation interface (`entry.op`). Agent and member host actions are guarded by loopback isolation, `Origin` checks, and human approval / multi-member signature cards; external plugins extend workflows as trusted local Node.js code (see [SECURITY.md](./SECURITY.md)).
+- **Local-First & File-Backed** — Topics, summaries, artifacts, and secrets live as plain files under `~/.hostlet/`, alongside SQLite (`hostlet.db`) persisting indexes, turns, and delivery state (include `hostlet.db` when backing up). No cloud account, no vendor lock-in.
 
 | Dimension | Traditional Chat UIs | Single-Repo Coding Wrappers | **Hostlet** |
 |---|---|---|---|
@@ -54,7 +54,7 @@ Most AI tools trap you inside ephemeral chat boxes or lock you into a single ven
 | Models & CLIs | Single vendor or raw API proxy | Usually 1–2 coding tools | **5 built-in CLI adapters + generic ACP + external adapter plugins** |
 | Scope | Q&A chat | Coding only | **Software dev, research, travel, personal ops via hot-reload plugins** |
 | Extensibility | Custom forks / fragile hooks | Hardcoded workflows | **Thin microkernel + declarative `entry.op` & PDL plugins** |
-| Data ownership | Cloud SaaS | Scattered local logs | **Plain files in `~/.hostlet/` + rebuildable SQLite index** |
+| Data ownership | Cloud SaaS | Scattered local logs | **Plain files + SQLite (`hostlet.db`) under `~/.hostlet/`** |
 
 ---
 
@@ -143,7 +143,7 @@ Paste this prompt into Claude Code, Codex, Gemini, or any coding CLI you already
 
 1. Open **`http://127.0.0.1:4170`** in your browser on the same machine.
 2. Go to **Settings → Members** (`设置 → 成员`):
-   - Add a real member for any CLI already installed and signed in on your machine (e.g. Claude Code, Codex, Gemini, Kimi, opencode, or generic ACP), or install the external **Echo** (`adapter-echo`) plugin to test without a model.
+   - Add a real member for any CLI already installed and signed in on your machine (e.g. Claude Code, Codex, Gemini, Kimi, opencode, or generic ACP), or install **`@hostlet-plugins/adapter-echo`** from **Settings → Extensions** to test without a model.
 3. Create a topic, attach a reference folder if needed, and mention a member (e.g. `@claude hello`).
 4. Useful CLI commands:
    - `hostlet --version` — print the installed package version.
@@ -151,37 +151,6 @@ Paste this prompt into Claude Code, Codex, Gemini, or any coding CLI you already
    - Change port via `HOSTLET_PORT=4180 hostlet` (or persist `HOSTLET_PORT=4180` in `~/.hostlet/.env` / `%USERPROFILE%\.hostlet\.env`).
 
 > The optional workbench terminal uses `node-pty`. If native compilation is unavailable on your machine, the rest of Hostlet continues working normally.
-
-### Upgrading Existing Hosts with Devin or Echo Members
-
-`adapter-devin` and `adapter-echo` moved out of the host core into [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins). If your existing host has enabled `devin` or `echo` members, pre-install the external packages **before** switching to a host build without those built-ins (or install them right after restart before sending messages to those members) so delivery and existing sessions continue without interruption:
-
-```sh
-git clone https://github.com/mindfn/hostlet-plugins.git
-```
-
-1. Ensure your running host already exports `hostlet/adapter-kit` (for example commit `f5b5ad4b` or any release that keeps the built-ins while exporting `hostlet/adapter-kit`).
-2. In **Settings → Extensions** (`设置 → 扩展能力`), install `hostlet-plugins/adapter-devin` and/or `hostlet-plugins/adapter-echo` from directory (or run `npm pack` inside each plugin directory and upload the `.tgz`), choosing **override** (`replace: true`) if a bundled copy is still present.
-3. Upgrade and restart Hostlet. Both external plugins start immediately on first boot and resume saved member sessions.
-
----
-
-## 中文上手
-
-需要 **Node.js 24 及以上版本** 和 npm（[下载 Node.js](https://nodejs.org/)）。
-
-1. **一行安装与启动**：
-   - **npm（推荐）**：
-     - **macOS / Linux**：`npm install -g hostlet && hostlet`
-     - **Windows PowerShell**：`npm.cmd install -g hostlet; if ($LASTEXITCODE -eq 0) { hostlet.cmd }`（兼容 PowerShell 5.1 默认执行策略）
-   - **GitHub Releases 一行脚本**：
-     - **macOS / Linux**：`curl -fsSL https://github.com/mindfn/hostlet/releases/latest/download/install.sh | sh && hostlet`
-     - **Windows PowerShell**：`irm https://github.com/mindfn/hostlet/releases/latest/download/install.ps1 | iex; if ($? -and $LASTEXITCODE -eq 0) { hostlet.cmd }`
-   - **源码运行**：`git clone https://github.com/mindfn/hostlet.git && cd hostlet && npm install && npm start`。
-2. **打开控制台**：在浏览器访问 `http://127.0.0.1:4170`。进「**设置 → 成员**」添加本机已登录的 CLI 成员（Claude Code / Codex / Gemini / Kimi / opencode / 通用 ACP 等），或按需从外部插件仓安装 Devin / Echo 测试适配器。
-3. **常用命令**：`hostlet --version` 查看版本；`hostlet doctor` 用临时目录与空闲端口做启动自检；在 `~/.hostlet/.env`（Windows 为 `%USERPROFILE%\.hostlet\.env`）写 `HOSTLET_PORT=4180` 可固定端口。
-4. **升级**：按 `Ctrl+C` 停止宿主，重跑新版本安装脚本后再启动，所有主题与配置都保存在 `~/.hostlet/` 中。
-   - **已有 Devin / Echo 成员的存量升级**：`adapter-devin` 与 `adapter-echo` 已迁入外部插件仓 [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins)。若当前宿主已有启用中的 Devin 或 Echo 成员，请先在已导出 `hostlet/adapter-kit` 的过渡版本（如 `f5b5ad4b`）上克隆插件仓，并在「**设置 → 扩展能力**」从目录（或先在插件目录执行 `npm pack` 后上传 `.tgz`）**覆盖安装** `adapter-devin` / `adapter-echo`，然后再升级重启到移除内置的新版本，即可首启直接拉起外置包并续接原会话（若直接升级，需在向旧成员投递前先补装对应外置包）。
 
 ---
 
@@ -195,15 +164,16 @@ Hostlet keeps core orchestration small and pushes domain workflows into hot-relo
 - Built-in workbenches & plugins: `plans` (planning & acceptance board), `signals` (RSS/Atom feeds), `schedule` (cron & reminders), `memory` (pluggable cross-topic memory & search), `terminal`, `skills`, `mcp`, and `model-profiles`
 
 **Official external plugins ([mindfn/hostlet-plugins](https://github.com/mindfn/hostlet-plugins))**:
-Install from a local directory or `.tgz` archive in **Settings → Extensions** (`设置 → 扩展能力`), with live hot-reload:
-- `software-dev` — Multi-agent code review, cross-family signing gates, and fast-forward merge workflow
-- `browser` — Shared Playwright browser pool with per-topic tab isolation
-- `github` — Track GitHub PRs, Issues, and repositories directly in topics
-- `travel` — Structured itinerary planning with real maps, weather, 5-lane schedule board, and mobile map export
-- `voice` — Local/cloud dictation with custom glossary calibration and read-aloud TTS
-- `memory-atlas` & `memory-embed` — Optional cognitive graph and local semantic vector memory engines
-- `feishu` & `weixin` — Bridge Hostlet topics to Feishu / WeChat chats
-- `adapter-devin` & `adapter-echo` — Optional Devin ACP client adapter and zero-model Echo test adapter
+Install with one click from the official catalog ([`hostlet.dev/plugins.json`](https://hostlet.dev/plugins.json)) or by npm package name (`@hostlet-plugins/<id>`) in **Settings → Extensions** (`设置 → 扩展能力`), with live hot-reload. Local directory and `.tgz` installs are also supported for plugin development:
+- `@hostlet-plugins/software-dev` — Multi-agent code review, cross-family signing gates, and fast-forward merge workflow
+- `@hostlet-plugins/browser` — Shared Playwright browser pool with per-topic tab isolation
+- `@hostlet-plugins/github` — Track GitHub PRs, Issues, and repositories directly in topics
+- `@hostlet-plugins/travel` — Structured itinerary planning with real maps, weather, 5-lane schedule board, and mobile map export
+- `@hostlet-plugins/voice` — Local/cloud dictation with custom glossary calibration and read-aloud TTS
+- `@hostlet-plugins/memory-atlas` & `@hostlet-plugins/memory-embed` — Optional cognitive graph and local semantic vector memory engines
+- `@hostlet-plugins/feishu` & `@hostlet-plugins/weixin` — Bridge Hostlet topics to Feishu / WeChat chats
+- `@hostlet-plugins/adapter-devin` & `@hostlet-plugins/adapter-echo` — Optional Devin ACP client adapter and zero-model Echo test adapter
+- `@hostlet-plugins/computer-use` — Optional macOS-only desktop inspection and owner-approved input automation
 
 Want to build your own plugin? See [hostlet.dev](https://hostlet.dev) and [CONTRIBUTING.md](./CONTRIBUTING.md), or copy the starter template and AI plugin-authoring Skill in [`mindfn/hostlet-plugins`](https://github.com/mindfn/hostlet-plugins).
 
@@ -214,7 +184,8 @@ Want to build your own plugin? See [hostlet.dev](https://hostlet.dev) and [CONTR
 Hostlet has **no built-in login** and binds to `127.0.0.1:4170` by default.
 - Keep it on loopback—do not expose it directly on a LAN or the public internet.
 - Every mutating `/api/` request enforces the host's own `Origin` header.
-- Sensitive host operations require explicit human approval cards or cross-family verification.
+- Sensitive host operations requested by members or agents require explicit human approval cards or cross-family verification.
+- External plugins run as trusted local Node.js code inside the host process (not an OS sandbox)—install only plugins you trust.
 - API keys and account credentials live locally under `~/.hostlet/secrets/` and are injected at the adapter boundary.
 
 Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md).
@@ -223,11 +194,11 @@ Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md)
 
 ## Data Layout, Architecture & Contributing
 
-- **Data directory**: `~/.hostlet/` (override with `--home <dir>` or `HOSTLET_HOME`) holds `settings.json`, `members.json`, `topics/`, `prompts/`, `plugins/`, `secrets/`, `logs/`, and the rebuildable `hostlet.db`.
+- **Data directory**: `~/.hostlet/` (override with `--home <dir>` or `HOSTLET_HOME`) holds `settings.json`, `members.json`, `topics/`, `prompts/`, `plugins/`, `secrets/`, `logs/`, and `hostlet.db` (persists indexes, turns, read cursors, and delivery state—back up the full data directory including `hostlet.db`).
 - **Architecture docs**: [docs/topic-design.md](./docs/topic-design.md) & [docs/host-design.md](./docs/host-design.md)
 - **Contributing (humans & Coding Agents)**: [CONTRIBUTING.md](./CONTRIBUTING.md) · [AGENTS.md](./AGENTS.md)
 - **Verification checks**: `npm run typecheck`, `npm test`, `node --conditions=source src/main.ts --home <dir> --check`
-- **Packaging & releases**: `npm pack` builds the host and SDK with the web console and adapter kit; CI exercises the packed archive on Linux, macOS, and Windows, and pushing a matching `v<version>` tag (or running the **Release** workflow) publishes the verified tarball and installers to GitHub Releases.
+- **Packaging & releases**: `npm pack` builds the host and SDK with the web console and bundled libraries; pushing a matching `v<version>` tag (or running the **Release** workflow) verifies the tarball on Linux, macOS, and Windows, creates the GitHub Release with installers, and publishes the verified tarball to npm via OIDC Trusted Publishing.
 
 ## License
 

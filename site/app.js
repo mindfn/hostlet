@@ -30,7 +30,7 @@
       'why.c2Title': 'Use Every CLI You Already Pay For',
       'why.c2Body': 'Bring Claude Code, Codex, Gemini, Kimi, opencode, and any ACP client into one room. Let different model families build, blind-review, and hand off work seamlessly.',
       'why.c3Title': 'Small Core, Explicit Boundaries',
-      'why.c3Body': 'A thin microkernel with one declarative operation surface (entry.op). Plugins and agents extend workflows freely—but only do what the host explicitly lets them.',
+      'why.c3Body': 'A thin microkernel with one declarative operation surface (entry.op). Agent and member host operations go through explicit approval and signature gates, while trusted local plugins extend workflows cleanly.',
       'why.motto': 'Small core, explicit boundaries: plugins and agents only do what the host lets.',
       'why.mottoSub': 'Host + -let (lightweight microkernel) × Host + let (capability-gated contract)',
       'why.readDesign': 'Read Design Docs →',
@@ -46,7 +46,7 @@
       'adapters.desc': 'Sign in with your own CLI accounts or API keys locally. Hostlet routes mentions, tracks model capabilities, and handles turn recovery uniformly.',
       'plugins.kicker': 'Official Ecosystem · mindfn/hostlet-plugins',
       'plugins.title': 'One microkernel. Pluggable worlds.',
-      'plugins.desc': 'Domain workflows live outside the core as hot-reloadable external plugins. Install from a local directory or tarball in Settings → Extensions.',
+      'plugins.desc': 'Domain workflows live outside the core as hot-reloadable external plugins. Browse the official catalog in Settings → Extensions, or enter a package name under Install from npm (for example @hostlet-plugins/adapter-echo).',
       'build.kicker': 'Co-Create & Extend',
       'build.title': 'Write a plugin in 5 minutes—or let your AI CLI build it.',
       'build.desc': 'A Hostlet plugin is just a folder with plugin.yaml, an entrypoint exporting start(ctx), optional declarative PDL views, and bundled Skills. Hot-reload while iterating.',
@@ -59,9 +59,9 @@
       'sec.c1Title': 'Loopback + Origin Checks',
       'sec.c1Body': 'Binds to 127.0.0.1 with no external exposure by default. Every mutating /api/ call enforces the host\'s own Origin header.',
       'sec.c2Title': 'Approval & Signature Cards',
-      'sec.c2Body': 'Sensitive host operations surface structured approval cards for human consent, and code releases support cross-family member review signatures.',
+      'sec.c2Body': 'Sensitive host operations requested by members surface structured approval cards and cross-family signatures. External plugins run as trusted local Node.js code inside the host process—install only plugins you trust.',
       'sec.c3Title': 'Plain Files in ~/.hostlet/',
-      'sec.c3Body': 'Topics, summaries, artifacts, and secrets live locally under ~/.hostlet/. SQLite (hostlet.db) is strictly a rebuildable index.',
+      'sec.c3Body': 'Topics, summaries, artifacts, and secrets live as plain files under ~/.hostlet/, while SQLite (hostlet.db) stores indexes, turns, read cursors, and delivery state—back up the full directory including hostlet.db.',
     },
     zh: {
       'nav.why': '为什么是主题',
@@ -93,7 +93,7 @@
       'why.c2Title': '汇聚你已订阅的所有 CLI',
       'why.c2Body': '把 Claude Code、Codex、Gemini、Kimi、opencode 与通用 ACP 客户端放进同一主题，跨模型家族实现、盲审与交接。',
       'why.c3Title': 'Host + let：克制微核，明确边界',
-      'why.c3Body': '保持极薄微核与单一声明接口（entry.op）。插件与 Agent 可以自由扩展，但只做宿主明确允许的事。',
+      'why.c3Body': '保持极薄微核与单一声明接口（entry.op）。成员与 Agent 发起的宿主操作由审批卡与会签把关，外部插件作为受信任的本机代码按契约自由扩展。',
       'why.motto': '克制微核，明确边界：插件与 Agent 只做宿主明确允许的事。',
       'why.mottoSub': 'Host + -let（轻小微核）× Host + let（契约与授权边界）',
       'why.readDesign': '阅读架构设计文档 →',
@@ -109,7 +109,7 @@
       'adapters.desc': '复用你本机已登录的 CLI 账号或 API Key，统一处理点名路由、额度探测与回合恢复。',
       'plugins.kicker': '官方插件生态 · mindfn/hostlet-plugins',
       'plugins.title': '一个微核，万物皆插件。',
-      'plugins.desc': '垂类场景彻底外置为可热插拔外部插件，在「设置 → 扩展能力」即可从目录或压缩包一键安装。',
+      'plugins.desc': '垂类场景彻底外置为可热插拔外部插件，在「设置 → 扩展能力」即可浏览官方目录一键安装，或在「从 npm 安装」输入具体包名（例如 @hostlet-plugins/adapter-echo）。',
       'build.kicker': '社区共建',
       'build.title': '5 分钟写一个插件——或直接让你的 AI CLI 帮你写。',
       'build.desc': '一个外部插件只需 plugin.yaml、导出 start(ctx) 的入口、可选声明式 PDL 视图与随包 Skill，修改后热重载即生效。',
@@ -122,9 +122,9 @@
       'sec.c1Title': '本机回环 + Origin 校验',
       'sec.c1Body': '默认仅监听 127.0.0.1，不暴露局域网或公网；所有写操作 /api/ 均强制校验宿主自身 Origin。',
       'sec.c2Title': '审批卡与跨系列会签',
-      'sec.c2Body': '高影响宿主操作弹出结构化审批卡由机主确认；代码合入支持跨模型家族独立复核签名。',
-      'sec.c3Title': '~/.hostlet/ 纯文件真源',
-      'sec.c3Body': '主题、摘要、产物与密钥均落盘于本地 ~/.hostlet/，SQLite（hostlet.db）仅作可随时重建的索引。',
+      'sec.c2Body': '成员发起的高影响宿主操作经审批卡与跨系列会签把关；外部插件以受信任的本机 Node.js 代码运行在宿主进程内（并非沙箱），请仅安装可信插件。',
+      'sec.c3Title': '~/.hostlet/ 明文文件与本地库',
+      'sec.c3Body': '主题、摘要、产物与密钥以明文文件存于本地 ~/.hostlet/，SQLite（hostlet.db）同时保存索引、回合、已读游标与投递状态，备份时请保留整个数据目录含 hostlet.db。',
     }
   };
 
@@ -182,6 +182,7 @@
     { id: 'weixin', tags: ['IM Bridge'], en: 'Reply to WeChat chats or dispatch local agents remotely via WeChat.', zh: '通过微信远程指挥本机多 Agent 干活或同步回复。' },
     { id: 'adapter-devin', tags: ['Adapter', 'ACP'], en: 'External Devin ACP adapter with mid-turn append, session resume, and quota probing.', zh: '外置 Devin ACP 适配器，支持运行中追加、会话续接与额度探测。' },
     { id: 'adapter-echo', tags: ['Adapter', 'Test'], en: 'Zero-model local Echo test adapter for instant trial and workflow regression testing.', zh: '外置零模型回声测试适配器，用于即刻试用与宿主流程验证。' },
+    { id: 'computer-use', tags: ['macOS', 'Optional'], en: 'Inspect active macOS windows and run owner-approved keyboard/mouse actions locally.', zh: '可选 macOS 桌面插件，查看前台窗口并在机主逐批批准后执行键鼠操作。' },
   ];
 
   const qp = new URLSearchParams(window.location.search).get('lang');

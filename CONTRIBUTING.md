@@ -15,7 +15,7 @@ Hostlet stays small by design. Before adding code to `src/core/`, ask:
 **Hard rules**:
 - The core never imports or branches on a specific adapter, plugin, or prompt by name. Branch on declared capabilities, not identity.
 - Declare host operations once via `entry.op` (HTTP route, member MCP tool, and documentation derive from one declaration).
-- Raw data lives in plain files under each topic directory; SQLite (`hostlet.db`) is a rebuildable index.
+- Topic content lives in plain files under each topic directory; SQLite (`hostlet.db`) stores both rebuildable indexes and durable runtime state (turns, read cursors, and delivery state—always include `hostlet.db` when backing up).
 - The web console (`console/`) has three strict layers: visual components & styles in `console/pdl/library/`, layout declarations in PDL (`theme.json` / plugin `console/pdl.json`), and data/state/actions only in `console/app/` (never hand-assemble component HTML or add component CSS in `console/app/`).
 - No new runtime dependency without a clear reason written in the commit message. Keep TypeScript erasable (no `enum`, no parameter properties) so Node 24+ runs source directly.
 
