@@ -34,25 +34,34 @@ interface Busy {
   turn?: LiveTurn;
 }
 
+type Choice = 'now' | 'idle' | 'later';
+type Holding = { phase: 'holding'; since: number; asked?: (Stopped & { messageId: string })[]; overdue?: true };
+type Stage = { phase: 'pending' | 'idle' } | Holding;
+
 /** One request to start again, from when it is first asked for until the host goes. Whoever asks meanwhile joins it. */
 interface Queue {
   askers: Asker[];
   was?: string;
   timer: NodeJS.Timeout;
-  /** Since when turns start as usual: it was asked for, or a hold was lifted. */
-  openSince: number;
-  /** While no turn is started: since when, and whose running turn was asked to end (by which message). */
-  closing?: { since: number; asked: (Stopped & { messageId: string })[]; overdue?: true };
+  enqueuedAt: number;
+  deadline: number | null;
+  stage: Stage;
   /** The code that did not come up when it was time to go, and what was wrong: nothing is done until it changes. */
   refused?: { code: string; problem: string };
-  /** The phase last shown in the inbox, even if the owner cleared it. */
+  /** Presentation state. Dismissing a notice leaves the plan and its deadline intact. */
+  remindAt?: number;
+  reminderStep: number;
   noticed?: Phase;
-  /** Last observed busy-item signature, so plugin jobs/schedules refresh the wait list when they change. */
-  busyKey?: string;
+  viewKey?: string;
   going?: boolean;
 }
 
 const waitingNotice = 'restart.waiting';
+const reminderMinutes = [120, 60, 30, 15];
+const reminderStep = (deadline: number | null, now: number) =>
+  deadline === null ? 0 : reminderMinutes.filter((minutes) => deadline - now <= minutes * 60_000).length;
+const choices = (phase: Phase): readonly Choice[] => phase === 'pending' ? ['now', 'later', 'idle']
+  : phase === 'idle' ? ['now', 'later'] : [];
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const codeDir = fileURLToPath(new URL('../../', import.meta.url));
 const extension = extname(fileURLToPath(import.meta.url));
@@ -114,25 +123,36 @@ async function trial(home: Home): Promise<string | undefined> {
  * Starting the host again with the code as it is now, asked for from inside. The process that started the host
  * (`bin/hostlet.js`) is what brings it back; this plugin decides when it is safe to go and says afterwards how it
  * went. A request stays until the host has gone, and whoever asks meanwhile joins it. Nothing running is cut off
- * unless a person says so: the host goes when no turn and no job runs. When that does not come by itself, no new
- * turn is started and the running ones are asked to end where they can stop; they go on afterwards.
+ * unless a person says so. A request first reminds the owner, who can let work finish naturally, ask it to wrap
+ * up now or snooze the reminder. At the unattended deadline, the host waits for idle.
  */
 export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: 'restart',
     title: '重启宿主',
-    about: '宿主自己的代码改了之后重新起一次：先试新代码起不起得来，等到没有回合在跑再退出（等不到就请在跑的回合收尾），起来后叫发起的成员验收、叫收了尾的接着做。',
+    about: '试启通过后提醒机主选择重启时间。宿主起来后通知发起成员，并叫收尾的成员接着做。',
     group: '宿主',
     needs: ['entry', 'topics', 'members', 'instances', 'a2a', 'notices', 'push', 'i18n'],
     start(ctx) {
       ctx.effect(ext.config.declare([
         {
           key: 'waitMinutes', kind: 'number',
-          label: { default: '等待空档',
-            translations: { en: 'Idle wait' } },
-          description: { default: '先照常开回合，等多少分钟的空档。等不到就暂停开新回合，并请在跑的回合收尾。再过这么久还有工作在跑，会在等待清单里标出，暂停继续。',
-            translations: { en: 'First wait this many minutes for an idle gap. If none comes, pause new turns and ask active turns to wrap up; work still running after another interval is listed while the pause continues.' } },
+          label: { default: '收尾时限', translations: { en: 'Wrap-up timeout' } },
+          description: { default: '进入收尾后，达到此时限仍在跑的工作会在等待清单里标为超时。暂停投递会持续到重启或取消。',
+            translations: { en: 'After wrap-up begins, flag work still running at this deadline. Delivery stays paused until restart or cancellation.' } },
           default: 10, minimum: 0, unit: 'minutes', integer: true, presets: [0, 5, 10, 15, 30],
+        },
+        {
+          key: 'snoozeMinutes', kind: 'number',
+          label: { default: '稍后提醒间隔', translations: { en: 'Reminder snooze' } },
+          default: 30, minimum: 1, unit: 'minutes', integer: true, presets: [10, 15, 30, 60],
+        },
+        {
+          key: 'autoRestartMinutes', kind: 'number',
+          label: { default: '自动等空闲重启', translations: { en: 'Automatic restart when idle' } },
+          description: { default: '从第一条请求入队开始计时，到点后等空闲重启。稍后提醒不改变时间。设为 0 关闭。',
+            translations: { en: 'Schedule a restart when idle this long after the first request. Snoozing keeps the deadline. Set to 0 to disable.' } },
+          default: 120, minimum: 0, unit: 'minutes', integer: true, presets: [0, 60, 120],
         },
       ]));
       const entry = ctx.get('entry');
@@ -175,10 +195,17 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       let trying: Promise<unknown> | undefined;
 
       const limit = () => waitMinutes() * 60_000;
-      const phaseOf = (q: Queue): Phase => q.refused ? 'refused' : q.going ? 'checking' : q.closing?.overdue ? 'stalled' : q.closing ? 'holding' : 'waiting';
+      const phaseOf = ({ stage, refused, going, remindAt }: Queue): Phase => refused ? 'refused' : going ? 'checking'
+        : stage.phase === 'holding' ? (stage.overdue ? 'stalled' : 'holding')
+          : remindAt !== undefined ? 'snoozed' : stage.phase;
       const nextDeadline = (q: Queue) => {
-        const deadline = (q.closing?.since ?? q.openSince) + limit();
-        return !q.refused && !q.going && !q.closing?.overdue && deadline > Date.now() ? deadline : null;
+        const { stage } = q;
+        if (q.refused || q.going) return null;
+        const now = Date.now();
+        const automatic = q.deadline !== null && q.deadline > now ? q.deadline : null;
+        const deadline = stage.phase === 'holding' ? (stage.overdue ? null : stage.since + limit())
+          : q.remindAt === undefined ? automatic : Math.min(q.remindAt, automatic ?? q.remindAt);
+        return deadline !== null && deadline > now ? deadline : null;
       };
       const nameOf = (memberId: string) => members.get(memberId)?.name ?? memberId;
       const titleOf = (topicId: string) => topics.get(topicId)?.title ?? topicId;
@@ -220,9 +247,9 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const ref = (topicId: string, memberId: string) => `${nameOf(memberId)} · ${topicLink(topicId, titleOf(topicId))}`;
       const queueDetail = (q: Queue, still: Busy[], phase: Phase, next: number | null) => {
         const at = next === null ? '' : new Date(next).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false });
-        const heading = phase === 'waiting' ? (at ? ltext('host.notice.restart.waitingCanHold', { at }) : ltext('host.notice.restart.waiting'))
-          : phase === 'holding' ? (at ? ltext('host.notice.restart.holding', { at }) : ltext('host.notice.restart.held'))
+        const heading = phase === 'holding' ? (at ? ltext('host.notice.restart.holding', { at }) : ltext('host.notice.restart.held'))
             : ltext(`host.notice.restart.${phase}`);
+        const asked = q.stage.phase === 'holding' ? q.stage.asked : undefined;
         const askers = q.askers.map(({ topicId, memberId, note }) => {
           if (topicId && memberId) return '- ' + ref(topicId, memberId);
           return note ? ljoin(['- ', ltext('host.notice.restart.askerPersonNote', { note: note.replace(/\s+/g, ' ') })]) : ljoin(['- ', ltext('host.notice.restart.askerPerson')]);
@@ -236,20 +263,25 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return ljoin([
             '- ' + ref(turn.topicId, turn.memberId),
             minutes > 0 ? ltext('host.notice.restart.turnAge', { minutes }) : ltext('host.notice.restart.turnShort'),
-            age >= limit() && ltext('host.notice.restart.turnLong'),
+            phase === 'holding' && age >= limit() && ltext('host.notice.restart.turnLong'),
             !appendable.has(members.get(turn.memberId)?.adapter ?? '') && ltext('host.notice.restart.turnNoAppend'),
             phase === 'stalled' && ltext('host.notice.restart.turnOverdue'),
           ], ' · ');
         });
         const i18n = ljoin([
           heading,
+          (phase === 'pending' || phase === 'idle') && at && ltext('host.notice.restart.automaticAt', { at }),
           ltext('host.notice.restart.sectionAsk', { items: ljoin(askers, '\n') }),
           on.length ? ltext('host.notice.restart.sectionWait', { count: on.length, items: ljoin(on, '\n') }) : '',
-          q.closing?.asked.length ? ltext('host.notice.restart.sectionAsked', { items: q.closing.asked.map(({ topicId, memberId }) => '- ' + ref(topicId, memberId)).join('\n') }) : '',
+          asked?.length ? ltext('host.notice.restart.sectionAsked', { items: asked.map(({ topicId, memberId }) => '- ' + ref(topicId, memberId)).join('\n') }) : '',
           q.refused ? '```\n' + q.refused.problem + '\n```' : '',
         ], '\n\n');
-        const actions: NoticeAction[] = [{ label: '取消', labelI18n: ltext('host.notice.restart.cancel'), method: 'DELETE', path: '/api/host/restart' }];
-        if (!q.refused && !q.going) actions.push({
+        const actions: NoticeAction[] = choices(phase).map((choice) => {
+          const label = ltext(`host.notice.restart.choice.${choice}`);
+          return { label: zh(label), labelI18n: label, method: 'POST', path: '/api/host/restart/choose', body: { choice } };
+        });
+        actions.push({ label: '取消', labelI18n: ltext('host.notice.restart.cancel'), method: 'DELETE', path: '/api/host/restart' });
+        if (phase === 'holding' || phase === 'stalled') actions.push({
           label: '不等，现在重启', labelI18n: ltext('host.notice.restart.force'), method: 'POST', path: '/api/host/restart', body: { force: true }, danger: true,
           confirm: {
             title: '不等，现在重启？', titleI18n: ltext('host.notice.restart.forceTitle'),
@@ -282,14 +314,15 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!q) return { supervised, checking, waiting: null };
         const phase = phaseOf(q);
         const next = nextDeadline(q);
+        const closing = q.stage.phase === 'holding' ? q.stage : undefined;
         return {
           supervised, checking,
           waiting: {
             askers: q.askers.map((asker) => ({ ...asker, by: by(asker) })),
-            phase, holding: !!(q.closing || q.going), next,
+            phase, holding: !q.refused && !!(closing || q.going), next,
             for: still.map((b) => b.text),
-            asked: (q.closing?.asked ?? []).map((one) => pair(one.topicId, one.memberId)),
-            detail: { ...queueDetail(q, still, phase, next), at: q.openSince },
+            asked: (closing?.asked ?? []).map((one) => pair(one.topicId, one.memberId)),
+            detail: phase === 'snoozed' ? null : { ...queueDetail(q, still, phase, next), at: q.enqueuedAt },
             ...(q.refused ? { problem: q.refused.problem } : {}),
           },
         };
@@ -299,13 +332,13 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const still = q ? await busy() : [];
         return snapshot(queue === q ? q : undefined, still);
       };
-      const changed = (still?: Busy[]) => {
+      const changed = (current?: RestartStatus) => {
         if (!active) return;
         const reading = ++revision;
-        const announce = (current: RestartStatus) => {
-          if (active && revision === reading) ctx.runtime.emit('restart.changed', current);
+        const announce = (status: RestartStatus) => {
+          if (active && revision === reading) ctx.runtime.emit('restart.changed', status);
         };
-        if (still || !queue) announce(snapshot(queue, still ?? []));
+        if (current || !queue) announce(current ?? snapshot(undefined, []));
         else void status().then(announce, (error) => ctx.runtime.onError('restart: publishing status', error));
       };
       ctx.effect(push.forward('restart.changed'));
@@ -314,26 +347,23 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const current = await status();
         if (active && revision === reading) push.send('restart.changed', current, id);
       });
-      const busyKey = (still: Busy[]) => still.map((b) => (b.turn ? `t:${b.turn.turnId}` : `j:${b.text}`)).join('\n');
-      const showQueue = (q: Queue, still: Busy[]) => {
-        q.busyKey = busyKey(still);
-        const phase = phaseOf(q);
-        const current = queueNotice();
-        if (q.noticed === phase && !current) return; // The owner dismissed this phase.
-        const detail = queueDetail(q, still, phase, nextDeadline(q));
-        if (current?.text !== detail.text || JSON.stringify(current.actions) !== JSON.stringify(detail.actions)) notices.add(detail);
+      const viewKey = (q: Queue, still: Busy[]) => JSON.stringify([
+        phaseOf(q), nextDeadline(q), q.askers, q.refused?.problem,
+        still.map((b) => b.turn ? b.turn.turnId : b.text),
+      ]);
+      const publishQueue = (q: Queue, still: Busy[], reissue = false) => {
+        q.viewKey = viewKey(q, still);
+        const current = snapshot(q, still);
+        const { phase, detail } = current.waiting!;
+        if (detail) {
+          if (reissue) notices.removeKey(waitingNotice);
+          const previous = queueNotice();
+          if ((previous || reissue || q.noticed !== phase)
+            && (previous?.text !== detail.text || JSON.stringify(previous.actions) !== JSON.stringify(detail.actions))) notices.add(detail);
+        }
         q.noticed = phase;
+        changed(current);
       };
-      const refreshTurns = async () => {
-        const q = queue;
-        if (!q || q.going) return;
-        const still = await busy();
-        if (queue !== q || q.going) return;
-        showQueue(q, still);
-        changed(still);
-      };
-      ctx.on('turn.started', refreshTurns);
-      ctx.on('turn.ended', refreshTurns);
       const unread = (one: { topicId: string; memberId: string; messageId: string }) => a2a.unread(one.topicId).some((u) => u.messageId === one.messageId && u.memberId === one.memberId);
 
       /** The code as it is now is tried, unless it is what came up last time. One trial at a time. */
@@ -353,12 +383,15 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         return { code };
       };
 
-      /** No new turn from now, and every running turn that can be told is asked to end where it can stop. */
-      const close = (q: Queue, still: Busy[]) => {
-        const minutes = waitMinutes();
-        const waited = Math.round((Date.now() - q.askers[0]!.askedAt) / 60_000);
+      const hold = (q: Queue) => {
+        q.stage = { phase: 'holding', since: Date.now() };
         a2a.hold(true);
-        const asked = still.flatMap(({ turn }) => {
+      };
+      /** Ask each appendable running turn to stop at a safe point after delivery is paused. */
+      const askToWrapUp = (q: Queue, still: Busy[]) => {
+        const minutes = waitMinutes();
+        const waited = Math.round((Date.now() - q.enqueuedAt) / 60_000);
+        return still.flatMap(({ turn }) => {
           if (!turn) return [];
           const messageId = say(turn.topicId, [turn.memberId], [
             `宿主要重启（${q.askers.map(by).join('、')}发起的：宿主的代码改了，重启后才生效），${waited ? `等了 ${waited} 分钟，一直` : '现在'}有回合在跑。`,
@@ -367,53 +400,51 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ].join('\n'), turn);
           return messageId ? [{ topicId: turn.topicId, memberId: turn.memberId, messageId }] : [];
         });
-        q.closing = { since: Date.now(), asked };
-        showQueue(q, still);
-        changed(still);
       };
       /** Turns start again. Whoever was asked to end its turn and read that is told to go on; what nobody read is taken back. */
       const lift = (q: Queue, why: string) => {
         const text = `${why}\n刚才请你为重启结束那一轮，现在不用了：没做完的接着做。`;
         const notify: { topicId: string; memberId: string; text: string }[] = [];
-        for (const one of q.closing?.asked ?? []) {
+        const closing = q.stage.phase === 'holding' ? q.stage : undefined;
+        for (const one of closing?.asked ?? []) {
           if (unread(one)) a2a.markRead(one.topicId, one.memberId, one.messageId);
           else notify.push({ topicId: one.topicId, memberId: one.memberId, text });
         }
         sayGrouped(notify);
-        q.closing = undefined;
-        q.openSince = Date.now();
+        if (closing) delete closing.asked;
         a2a.hold(false);
       };
       /** The host goes, unless the code changed since it was tried and no longer comes up, or something started meanwhile. */
       const go = async (q: Queue, force = false) => {
-        if (q.going) return;
+        if (q.going) return false;
         q.going = true;
+        delete q.refused;
         a2a.hold(true);
         changed();
         const { code, problem } = await tried();
         const still = await busy();
-        if (queue !== q) return;
+        if (queue !== q) return false;
+        const closing = q.stage.phase === 'holding' ? q.stage : undefined;
         if (problem) {
           q.going = false;
+          if (!closing) q.stage = { phase: 'idle' };
           q.refused = { code, problem };
           lift(q, '还不能重启：现在的代码起不来。');
-          showQueue(q, still);
-          changed(still);
+          publishQueue(q, still);
           const failedText = `还没有重启：你发起之后代码又变了，现在的代码起不来，跑着的宿主没动。\n${problem}\n这次请求还挂着，代码再改之后会自动再试，不用重新发起。`;
           sayGrouped(q.askers
             .filter((asker): asker is Asker & { topicId: string; memberId: string } => !!(asker.topicId && asker.memberId))
             .map(({ topicId, memberId }) => ({ topicId, memberId, text: failedText })));
-          return;
+          return false;
         }
         if (still.length && !force) {
           q.going = false;
-          if (!q.closing) a2a.hold(false);
-          showQueue(q, still);
-          changed(still);
-          return;
+          if (!closing) a2a.hold(false);
+          publishQueue(q, still);
+          return false;
         }
         const stopped = new Map<string, Stopped>();
-        for (const { messageId, ...one } of q.closing?.asked ?? []) {
+        for (const { messageId, ...one } of closing?.asked ?? []) {
           if (unread({ ...one, messageId })) a2a.markRead(one.topicId, one.memberId, messageId);
           else stopped.set(`${one.topicId}:${one.memberId}`, one);
         }
@@ -430,40 +461,50 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         log('restart', `stopping to start again, asked for by ${q.askers.map(by).join(', ')}`);
         changed();
         ctx.runtime.emit('host.restart', {});
+        return true;
       };
-      let looking = false;
-      const look = async () => {
-        const q = queue;
-        if (!q || q.going || looking) return;
-        looking = true;
-        try {
-          const refused = q.refused;
-          if (refused) {
-            if (stamp() === refused.code) return;
-            delete q.refused;
-          }
-          const still = await busy();
-          if (queue !== q || q.going) return;
-          if (!still.length) return await go(q);
-          const currentBusy = busyKey(still);
-          const busyChanged = q.busyKey !== undefined && q.busyKey !== currentBusy;
-          if (q.closing) {
-            if (!q.closing.overdue && Date.now() - q.closing.since >= limit()) {
-              q.closing.overdue = true;
-              showQueue(q, still);
-              changed(still);
-            } else if (busyChanged) {
-              showQueue(q, still);
-              changed(still);
-            } else q.busyKey = currentBusy;
-          } else if (Date.now() - q.openSince >= limit()) close(q, still);
-          else if (refused || busyChanged) {
-            showQueue(q, still);
-            changed(still);
-          } else q.busyKey = currentBusy;
-        } finally {
-          looking = false;
+      const look = async (q: Queue): Promise<Busy[]> => {
+        if (q.going) return [];
+        const refused = q.refused;
+        const still = await busy();
+        if (queue !== q || q.going || refused !== q.refused) return [];
+        const now = Date.now();
+        const step = reminderStep(q.deadline, now);
+        const reissue = step > q.reminderStep;
+        q.reminderStep = Math.max(step, q.reminderStep);
+        if (refused && stamp() !== refused.code) {
+          delete q.refused;
+          if (q.stage.phase === 'holding') hold(q);
         }
+        if (!q.refused) {
+          if (q.stage.phase === 'pending' && q.deadline !== null && now >= q.deadline) {
+            q.stage = { phase: 'idle' };
+            delete q.remindAt;
+          } else if (q.remindAt !== undefined && now >= q.remindAt) delete q.remindAt;
+          const stage = q.stage;
+          if (!still.length && (stage.phase === 'idle' || stage.phase === 'holding')) {
+            await go(q);
+            return still;
+          }
+          if (stage.phase === 'holding') {
+            stage.asked ??= askToWrapUp(q, still);
+            if (now - stage.since >= limit()) stage.overdue = true;
+          }
+        }
+        const remind = reissue && !q.refused && q.remindAt === undefined && q.stage.phase !== 'holding';
+        if (remind || q.viewKey !== viewKey(q, still)) publishQueue(q, still, remind);
+        return still;
+      };
+      const refreshTurns = async () => { if (queue) await look(queue); };
+      ctx.on('turn.started', refreshTurns);
+      ctx.on('turn.ended', refreshTurns);
+
+      let polling = false;
+      const poll = async () => {
+        if (polling || !queue) return;
+        polling = true;
+        try { await look(queue); }
+        finally { polling = false; }
       };
 
       const request = async (input: { by?: { topicId: string; memberId: string }; note?: string; force?: boolean; check?: boolean }): Promise<{ now: boolean; waitingFor: string[]; with: string[] }> => {
@@ -476,20 +517,40 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!active) throw new Error('重启插件已停用');
         if (!queue) {
           const was = version();
-          const timer = setInterval(() => void look().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
+          const timer = setInterval(() => void poll().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
           timer.unref();
-          queue = { askers: [], timer, openSince: Date.now(), ...(was ? { was } : {}) };
+          const enqueuedAt = Date.now();
+          const minutes = Number(ext.config.get('autoRestartMinutes') ?? 120);
+          const deadline = minutes > 0 ? enqueuedAt + minutes * 60_000 : null;
+          queue = {
+            askers: [], timer, enqueuedAt, deadline, stage: { phase: 'pending' },
+            reminderStep: reminderStep(deadline, enqueuedAt), ...(was ? { was } : {}),
+          };
         }
         const q = queue;
         const others = q.askers.filter((a) => a.topicId !== input.by?.topicId || a.memberId !== input.by?.memberId);
         q.askers = [...others, { ...input.by, note: input.note ?? '', askedAt: Date.now() }];
-        changed();
-        if (input.force) await go(q, true);
-        else await look();
-        const still = queue === q ? await busy() : [];
-        if (queue === q && !q.going) showQueue(q, still);
-        const waitingFor = queue === q ? still.map((b) => b.text) : [];
-        return { now: !waitingFor.length, waitingFor, with: others.map(by) };
+        const now = input.force ? await go(q, true) : false;
+        const still = queue === q ? await look(q) : [];
+        return { now, waitingFor: still.map((b) => b.text), with: others.map(by) };
+      };
+      const choose = async ({ choice }: { choice: Choice }) => {
+        const q = queue;
+        if (!q) throw new HttpError(409, '没有在等的重启', undefined, ltext('host.err.noWaitingRestart'));
+        if (!choices(phaseOf(q)).includes(choice)) {
+          const message = ltext('host.notice.restart.choiceUnavailable');
+          throw new HttpError(409, zh(message), undefined, message);
+        }
+        if (choice === 'now') hold(q);
+        else if (choice === 'idle') q.stage = { phase: 'idle' };
+        else {
+          const now = Date.now();
+          if (q.deadline === null || now < q.deadline) q.stage = { phase: 'pending' };
+          q.remindAt = now + Number(ext.config.get('snoozeMinutes') ?? 30) * 60_000;
+          q.noticed = 'snoozed';
+          notices.removeKey(waitingNotice);
+        }
+        await look(q);
       };
       const requireRestart = () => {
         if (extension !== '.ts' || !home.codeCommit || !home.codeCommitClean) return;
@@ -515,7 +576,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         queue = undefined;
         if (q) {
           clearInterval(q.timer);
-          if (q.closing || q.going) a2a.hold(false);
+          if (q.stage.phase === 'holding' || q.going) a2a.hold(false);
           notices.removeKey(waitingNotice);
         }
         // Clear already-connected consoles before removing the push forwarder.
@@ -612,7 +673,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       // A member asks in its topic and is woken there afterwards; a person is told by a notice.
       ctx.effect(entry.op({
         name: 'host.restart',
-        about: '让宿主重新加载核心与共用代码。成员发起时先按改动范围判断是否需要整机重启，可热重载或刷新生效时直接返回相应操作。需要重启时先试启，成功后入队等在跑回合结束。已有请求时会并入同一次，重启后在发起主题通知各成员。入队后把话说完并结束当前回合。',
+        about: '让宿主重新加载核心与共用代码。成员发起时先按改动范围判断是否需要整机重启，可热重载或刷新生效时直接返回相应操作。需要重启时先试启，成功后并入同一次提醒，由机主选择何时重启。重启后在发起主题通知各成员。入队后把话说完并结束当前回合。',
         input: object({
           note: { type: 'string', description: '重启后你要接着做什么，会原样带回给你' },
           force: { type: 'boolean', description: '只有人能用：不等在跑的回合，现在就重启' },
@@ -624,12 +685,15 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (member && supervised) requireRestart();
           return request({ ...(member && topicId ? { by: { topicId, memberId: member.id } } : {}), note, force: force === true, check: check !== false });
         },
-        text: (answer: Awaited<ReturnType<typeof request>>) => (answer.now ? '新代码试过了，能起来。现在重启。' : [
-          `新代码试过了，能起来。${answer.with.length ? `已经有一次重启在等（${answer.with.join('、')}发起的），你的并进去了。` : ''}等到没有回合和后台任务在跑就重启，现在在跑的：`,
-          ...answer.waitingFor.map((s) => `- ${s}`),
-          `这期间照常开回合；${waitMinutes()} 分钟还没等到空档，就停开新回合、请在跑的回合收尾。`,
-          '现在把话说完、结束这一轮。这次请求不会作废：起来后会在这个主题里叫你，不用再发起，也不用定时回来查。',
-        ].join('\n')),
+        text: () => '已并入，等机主选择什么时候重启；重启后会在这里叫你。现在结束这一轮。',
+      }));
+      ctx.effect(entry.op({
+        name: 'host.restart_choose', about: '机主为待重启选择立即收尾、等空闲或稍后提醒。',
+        input: object({
+          choice: { type: 'string', enum: ['now', 'later', 'idle'] },
+        }, ['choice']),
+        http: ['POST', '/api/host/restart/choose'],
+        run: choose,
       }));
       ctx.effect(entry.op({
         name: 'host.restart_cancel', about: '取消在等的重启：照常开回合，每个发起的都被告知。', http: ['DELETE', '/api/host/restart'],

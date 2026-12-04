@@ -473,7 +473,7 @@ export interface RestartAsker {
   askedAt: number;
 }
 
-export type RestartPhase = 'waiting' | 'holding' | 'stalled' | 'checking' | 'refused';
+export type RestartPhase = 'pending' | 'snoozed' | 'idle' | 'holding' | 'stalled' | 'checking' | 'refused';
 
 export interface RestartStatus {
   supervised: boolean;
@@ -485,7 +485,7 @@ export interface RestartStatus {
     next: number | null;
     for: string[];
     asked: string[];
-    detail: Omit<Notice, 'id'>;
+    detail: Omit<Notice, 'id'> | null;
     problem?: string;
   } | null;
 }

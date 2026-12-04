@@ -16,24 +16,29 @@ function setup(t: T) {
   delete t.host.home.codeCommit;
   let asked = 0;
   t.host.runtime._listen('host.restart', () => void asked++);
-  const call = async (method: string, body?: unknown) => {
-    const res = await fetch(`${t.host.url}/api/host/restart`, { method, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+  const call = async (method: string, body?: unknown, suffix = '') => {
+    const res = await fetch(`${t.host.url}/api/host/restart${suffix}`, { method, ...(body ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {}) });
     return { status: res.status, body: (await res.json()) as any };
   };
-  return { call, asked: () => asked, pending: join(t.home, 'plugins', 'restart', 'pending.json') };
+  const choose = (choice: string) => call('POST', { choice }, '/choose');
+  return { call, choose, asked: () => asked, pending: join(t.home, 'plugins', 'restart', 'pending.json') };
 }
 
-/** Ask as a member does, in a topic: the same operation, through the tool that calls the host's operations. Gives what the tool said. */
-async function tool(t: T, topicId: string, member: Member, note: string, more: Record<string, unknown> = {}): Promise<string> {
+async function memberOp(t: T, topicId: string, member: Member, name: string, args: Record<string, unknown>) {
   const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
   const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
   const res = await fetch(url!, {
     method: 'POST', headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_invoke', arguments: { name: 'host.restart', args: { note, ...more } } } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_invoke', arguments: { name, args } } }),
   });
-  const result = ((await res.json()) as { result: any }).result;
-  assert.equal(result.isError === true, 'force' in more, result.content[0].text);
-  return result.content[0].text;
+  return ((await res.json()) as { result: { isError?: boolean; content: { text: string }[] } }).result;
+}
+
+/** Ask as a member does, in a topic, through the host operation tool. */
+async function tool(t: T, topicId: string, member: Member, note: string, more: Record<string, unknown> = {}): Promise<string> {
+  const result = await memberOp(t, topicId, member, 'host.restart', { note, ...more });
+  assert.equal(result.isError === true, 'force' in more, result.content[0]?.text);
+  return result.content[0]!.text;
 }
 
 test('restart: a host nobody would bring back is not stopped', async () => {
@@ -47,10 +52,10 @@ test('restart: a host nobody would bring back is not stopped', async () => {
   await t.close();
 });
 
-test('restart: a request waits for a moment when nothing runs and holds nothing up; whoever asks meanwhile joins it, and each is woken when the host is back', async () => {
+test('restart: choosing idle leaves work running; requests join the same queue and wake in their topics afterward', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
-  const { call, asked, pending } = setup(t);
+  const { call, choose, asked, pending } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const one = t.topics.create({ title: 'one' });
@@ -61,10 +66,12 @@ test('restart: a request waits for a moment when nothing runs and holds nothing 
   assert.equal(answer.status, 200);
   assert.equal(answer.body.now, false);
   assert.match(answer.body.waitingFor[0], /Ann 在「one」里的回合/);
-  assert.match(await tool(t, two.id, bob, 'bob looks at the page'), /已经有一次重启在等（人发起的），你的并进去了/);
-  assert.match(await tool(t, one.id, ann, 'ann runs the tests'), /人、Bob 在「two」里发起的/);
+  assert.equal((await choose('idle')).status, 200);
+  assert.match(await tool(t, two.id, bob, 'bob looks at the page'), /已并入，等机主选择什么时候重启/);
+  assert.match(await tool(t, one.id, ann, 'ann runs the tests'), /重启后会在这里叫你/);
   const { waiting } = (await call('GET')).body;
   assert.deepEqual(waiting.askers.map((a: any) => a.by), ['人', 'Bob 在「two」里', 'Ann 在「one」里']);
+  assert.equal(waiting.phase, 'idle');
   assert.equal(waiting.holding, false);
   t.say(two.id, `${mention('bob')} hello`);
   await until(() => t.a2a.live(two.id).length === 1, 'bob is started as usual while the request waits');
@@ -101,8 +108,9 @@ test('restart: a request waits for a moment when nothing runs and holds nothing 
 test('restart: receipts split wait time from actual restart time in both languages', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const before = await testHost();
-  const { call, pending } = setup(before);
+  const { call, choose, pending } = setup(before);
   assert.equal((await call('POST', { check: false, note: 'timing check' })).status, 200);
+  assert.equal((await choose('idle')).status, 200);
   const record = JSON.parse(readFileSync(pending, 'utf8')) as { askers: Array<{ askedAt: number }>; stoppedAt: number };
   assert.equal(typeof record.stoppedAt, 'number');
   await before.close(true);
@@ -127,8 +135,10 @@ test('restart: receipts split wait time from actual restart time in both languag
 test('restart: a missing receipt file does not block the next restart', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const before = await testHost();
-  const first = await setup(before).call('POST', { check: false, note: 'first restart' });
+  const firstRequest = setup(before);
+  const first = await firstRequest.call('POST', { check: false, note: 'first restart' });
   assert.equal(first.status, 200);
+  assert.equal((await firstRequest.choose('idle')).status, 200);
   await before.close(true);
 
   const back = await testHost(before.home);
@@ -143,21 +153,20 @@ test('restart: a missing receipt file does not block the next restart', async ()
   await back.close();
 });
 
-test('restart: when no such moment comes, nothing new starts and the running turn is asked to end; the host goes when it has, and it is woken to go on', async () => {
+test('restart: choosing now pauses delivery, asks the running turn to end and wakes it after restart', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
-  const { call, asked, pending } = setup(t);
+  const { call, choose, asked, pending } = setup(t);
   t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const one = t.topics.create({ title: 'one' });
   const two = t.topics.create({ title: 'two' });
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
   t.say(one.id, `${mention('ann')} first\n!slow 500`);
   await until(() => t.a2a.live(one.id).length === 1, 'ann at work');
   assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('now')).status, 200);
   const closeNotice = () => t.messages.page(one.id).find(({ content }) => content.startsWith('宿主要重启（人发起的'));
   await until(() => !!closeNotice(), 'ann is asked to end its turn');
-  writePluginSettings(t.home, 'restart', { waitMinutes: 10 });
   const { waiting } = (await call('GET')).body;
   assert.equal(waiting.holding, true);
   assert.deepEqual(waiting.asked, ['Ann 在「one」里']);
@@ -182,8 +191,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
   ctx.after(() => t.close());
-  const { call } = setup(t);
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  const { call, choose } = setup(t);
   const script = fileURLToPath(new URL('./fake-turn-model.ts', import.meta.url));
   const command = `"${process.execPath}" "${script}" codex hold-for-steer`;
   const agent = (name: string) => t.members.save({ name, adapter: 'codex', options: { command } });
@@ -197,6 +205,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
   await until(() => t.a2a.live(topic.id).filter(({ parts }) => parts.some(({ type }) => type === 'tool')).length === 2, 'both Codex clients to start their native turn');
   const running = new Map(t.a2a.live(topic.id).map(({ memberId, turnId }) => [memberId, turnId]));
   assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('now')).status, 200);
 
   const instructions = () => t.messages.forMember(owner.id).page(topic.id).filter(({ content }) => content.startsWith('宿主要重启'));
   const records = () => t.a2a.turns(topic.id);
@@ -230,7 +239,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
 test('restart: a stalled hold saves new messages, exposes the exact blockers and restarts once they are stopped', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
-  const { call, asked } = setup(t);
+  const { call, choose, asked } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const pollux = t.members.save({ name: 'Pollux', handle: 'pollux', adapter: 'plain' });
@@ -244,11 +253,12 @@ test('restart: a stalled hold saves new messages, exposes the exact blockers and
   longTurn.startedAt -= 51 * 60_000;
   assert.equal((await call('POST', { check: false })).body.now, false);
   const queued = (await call('GET')).body.waiting;
-  assert.equal(queued.phase, 'waiting');
+  assert.equal(queued.phase, 'pending');
   assert.ok(queued.next > Date.now());
-  assert.match(queued.detail.text, /Pollux[^\n]+已运行 51 分钟[^\n]+运行较久[^\n]+不能中途追加/);
+  assert.match(queued.detail.text, /Pollux[^\n]+已运行 51 分钟[^\n]+不能中途追加/);
 
   writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  assert.equal((await choose('now')).status, 200);
   await until(() => t.history(one.id).some((line) => /^restart: 宿主要重启/.test(line)), 'ann is asked to end its turn');
   assert.ok(!t.history(three.id).some((line) => line.startsWith('plugin')), 'the client that cannot append is not asked');
   const notices = t.host.runtime.get('notices');
@@ -347,13 +357,14 @@ test('restart: asking, holding, timing out and canceling each publish the new st
       ctx.on('restart.changed', (change) => changes.push(change));
     },
   }]);
-  const { call } = setup(t);
+  const { call, choose } = setup(t);
 
   assert.equal((await call('POST', { check: false })).body.now, false);
   assert.deepEqual(changes, [(await call('GET')).body]);
-  assert.equal(changes[0]!.waiting?.phase, 'waiting');
+  assert.equal(changes[0]!.waiting?.phase, 'pending');
   assert.equal(changes[0]!.waiting?.holding, false);
 
+  assert.equal((await choose('now')).status, 200);
   writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
   await until(() => changes.length >= 3, 'holding and timing out are announced');
   assert.equal(changes[1]!.waiting?.holding, true);
@@ -361,7 +372,7 @@ test('restart: asking, holding, timing out and canceling each publish the new st
   assert.equal(changes[2]!.waiting?.next, null);
 
   assert.equal((await call('DELETE')).status, 200);
-  assert.deepEqual(changes.map((change) => change.waiting?.phase), ['waiting', 'holding', 'stalled', undefined]);
+  assert.deepEqual(changes.map((change) => change.waiting?.phase), ['pending', 'holding', 'stalled', undefined]);
   assert.equal(changes[3]!.waiting, null);
   await t.close();
 });
@@ -385,7 +396,7 @@ test('restart: each running background job and scheduled operation counts and li
       ctx.hook('restart.busy', () => 'A single plugin item');
     },
   }]);
-  const { call } = setup(t);
+  const { call, choose } = setup(t);
   const { runtime } = t.host;
   const first = t.topics.create({ title: 'Build [API]\n release' });
   const second = t.topics.create({ title: 'Check [reports]\n every day' });
@@ -426,9 +437,8 @@ test('restart: each running background job and scheduled operation counts and li
   assert.equal(currentNotice()?.text, waiting.detail.text);
 
   // Enter holding phase and finish scheduled operations + one background job: both inbox notice and SSE refresh without any turn event.
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  assert.equal((await choose('now')).status, 200);
   await until(() => !!currentNotice()?.text.includes('暂停开新回合'), 'enters holding phase');
-  writePluginSettings(t.home, 'restart', { waitMinutes: 10 });
 
   work.resolve();
   await pending;
@@ -451,7 +461,7 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
     name: 'busy-during-restart',
     start(ctx) { ctx.hook('restart.busy', () => 'a long background job'); },
   }]);
-  const { call } = setup(t);
+  const { call, choose } = setup(t);
   const { runtime, url } = t.host;
   const push = runtime.get('push');
   const controller = new AbortController();
@@ -477,10 +487,11 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
   const first = await connect();
   assert.deepEqual(await first(), { supervised: true, checking: false, waiting: null });
   assert.equal((await call('POST', { check: false })).status, 200);
-  assert.equal((await first())?.waiting?.phase, 'waiting');
+  assert.equal((await first())?.waiting?.phase, 'pending');
 
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  assert.equal((await choose('now')).status, 200);
   assert.equal((await first())?.waiting?.phase, 'holding');
+  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
   assert.equal((await first())?.waiting?.phase, 'stalled');
   const second = await connect();
   assert.deepEqual(await second(), (await call('GET')).body);
@@ -512,7 +523,7 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
     name: 'busy-during-restart',
     start(ctx) { ctx.hook('restart.busy', () => 'a long background job'); },
   }]);
-  const { call } = setup(t);
+  const { call, choose } = setup(t);
   const notices = t.host.runtime.get('notices');
   const oldReceipt = notices.add({ from: { kind: 'member', id: 'restart' }, key: 'restart', text: '宿主重启好了。' });
   const active = () => notices.list().filter((notice) => notice.key === 'restart.waiting');
@@ -526,27 +537,27 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   assert.equal(active().length, 1);
   const initial = active()[0]!;
   assert.equal(initial.open, undefined);
-  assert.match(initial.text, /^在等重启/);
+  assert.match(initial.text, /^待重启/);
+  assert.match(initial.text, /将在 \d\d:\d\d 自动重启/);
   await tool(t, topic.id, ann, 'verify the restart');
   assert.equal(active().length, 1);
   const joined = active()[0]!;
   assert.equal(joined.id, initial.id, 'another asker updates the same notice');
   assert.ok(joined.text.includes(`Ann · [work](#chat-${topic.id})`));
   assert.ok(!joined.text.includes('verify the restart'));
-  const [cancel, force] = joined.actions!;
-  assert.deepEqual(cancel, { label: '取消', labelI18n: { key: 'host.notice.restart.cancel' }, method: 'DELETE', path: '/api/host/restart' });
-  assert.equal(force!.method, 'POST');
-  assert.equal(force!.path, '/api/host/restart');
-  assert.deepEqual(force!.body, { force: true });
-  assert.equal(force!.danger, true);
-  assert.match(force!.confirm!.text, /a long background job/);
+  assert.deepEqual(joined.actions!.map(({ label }) => label), ['立即', '稍后', '等空闲', '取消']);
+  assert.deepEqual(joined.actions!.slice(0, 3).map(({ method, path, body }) => [method, path, body]), [
+    ['POST', '/api/host/restart/choose', { choice: 'now' }],
+    ['POST', '/api/host/restart/choose', { choice: 'later' }],
+    ['POST', '/api/host/restart/choose', { choice: 'idle' }],
+  ]);
+  assert.equal(joined.actions![3]!.method, 'DELETE');
 
   t.say(topic.id, `${mention('ann')} starting\n!slow 10000`);
   await until(() => active()[0]!.text.includes('在等（2 个）'), 'the running turn is added to the notice');
   const running = active()[0]!;
   assert.equal(running.id, joined.id);
   assert.ok(running.text.includes(`**在等（2 个）**\n- Ann · [work](#chat-${topic.id})`));
-  assert.match(running.actions![1]!.confirm!.text, /Ann 在「work」里的回合/);
   const noticeFile = join(t.home, 'plugins', 'notices', 'notices.json');
   const lastWrite = statSync(noticeFile).mtimeMs;
   const lastChange = changes;
@@ -562,10 +573,13 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   await tool(t, topic.id, bob, 'check the result too');
   assert.equal(active().length, 0, 'the owner dismissed this phase');
   assert.equal((await call('GET')).body.waiting.askers.length, 3, 'dismissal does not affect the queue');
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  assert.equal((await choose('now')).status, 200);
   await until(() => active().some((notice) => /暂停开新回合/.test(notice.text)), 'the hold is shown in the inbox');
-  writePluginSettings(t.home, 'restart', { waitMinutes: 10 });
   assert.equal(active().length, 1);
+  const force = active()[0]!.actions?.find((action) => action.body?.force === true);
+  assert.equal(force?.path, '/api/host/restart');
+  assert.equal(force?.danger, true);
+  assert.match(force!.confirm!.text, /a long background job/);
 
   assert.equal((await call('DELETE')).status, 200);
   assert.equal(active().length, 0);
@@ -574,6 +588,177 @@ test('restart: the inbox replaces the queue notice, respects dismissal and keeps
   assert.equal(canceled.length, 1);
   assert.equal(canceled[0]!.open, undefined);
   await t.close();
+});
+
+test('restart: snoozing from idle preserves the requests and leaves the automatic deadline armed', async (ctx) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  let busy = true;
+  const t = await testHost(undefined, [{
+    name: 'busy-during-restart',
+    start(plugin) { plugin.hook('restart.busy', () => busy ? 'active work' : undefined); },
+  }]);
+  const start = Date.now();
+  const minute = 60_000;
+  ctx.mock.timers.enable({ apis: ['Date'], now: start });
+  ctx.after(async () => { ctx.mock.timers.reset(); await t.close(); });
+  const { call, choose, asked } = setup(t);
+  const active = () => t.host.runtime.get('notices').list().find(({ key }) => key === 'restart.waiting');
+  const status = async () => (await call('GET')).body.waiting;
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'work' });
+  assert.equal((await call('POST', { check: false, note: 'keep this note' })).status, 200);
+  const original = (await status()).askers;
+  const firstNotice = active()!.id;
+  assert.equal((await choose('idle')).status, 200);
+  const idle = await status();
+  assert.equal(idle.phase, 'idle');
+  assert.equal(idle.holding, false);
+  assert.equal(idle.next, start + 120 * minute);
+  assert.match(active()!.text, /将在 \d\d:\d\d 自动重启/);
+  assert.deepEqual(active()!.actions!.map(({ label }) => label), ['立即', '稍后', '取消']);
+  assert.equal(active()!.id, firstNotice);
+
+  assert.equal((await choose('later')).status, 200);
+  assert.equal(active(), undefined);
+  assert.equal((await status()).phase, 'snoozed');
+  assert.equal((await status()).detail, null);
+  assert.deepEqual((await status()).askers, original);
+  busy = false;
+  ctx.mock.timers.setTime(start + 15 * minute);
+  await tool(t, topic.id, ann, 'silently joined');
+  assert.equal(active(), undefined);
+  assert.equal((await status()).next, start + 30 * minute);
+  assert.equal(asked(), 0, 'snoozing withdraws the manual idle choice before the deadline');
+  assert.deepEqual((await status()).askers.map(({ note }: { note: string }) => note), ['keep this note', 'silently joined']);
+
+  const reminder = Promise.withResolvers<void>();
+  const automaticIdle = Promise.withResolvers<void>();
+  t.host.runtime._listen('restart.changed', (change) => {
+    const { waiting } = change as Events['restart.changed'];
+    if (waiting?.phase === 'pending') reminder.resolve();
+    if (waiting?.phase === 'idle') automaticIdle.resolve();
+  });
+  ctx.mock.timers.setTime(start + 30 * minute);
+  await reminder.promise;
+  assert.notEqual(active()!.id, firstNotice);
+  assert.equal((await status()).next, start + 120 * minute);
+
+  busy = true;
+  ctx.mock.timers.setTime(start + 119 * minute);
+  assert.equal((await choose('later')).status, 200);
+  assert.equal((await status()).next, start + 120 * minute, 'the earlier automatic restart is still the next action');
+  ctx.mock.timers.setTime(start + 120 * minute);
+  await automaticIdle.promise;
+  assert.equal((await status()).holding, false);
+  assert.match(active()!.text, /^等空闲重启/);
+  assert.equal(asked(), 0, 'work can still wrap up');
+  assert.equal((await call('DELETE')).status, 200);
+});
+
+test('restart: the unattended deadline waits for idle without a choice, and zero disables it', async (ctx) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  let busy = false;
+  let inspected = Promise.withResolvers<void>();
+  const t = await testHost(undefined, [{
+    name: 'busy-during-restart',
+    start(plugin) {
+      plugin.hook('restart.busy', () => {
+        inspected.resolve();
+        return busy ? 'active work' : undefined;
+      });
+    },
+  }]);
+  const minute = 60_000;
+  const start = Date.now();
+  ctx.mock.timers.enable({ apis: ['Date'], now: start });
+  ctx.after(async () => { ctx.mock.timers.reset(); await t.close(); });
+  const { call, asked } = setup(t);
+  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 0, waitMinutes: 0 });
+  assert.equal((await call('POST', { check: false })).status, 200);
+  inspected = Promise.withResolvers<void>();
+  ctx.mock.timers.setTime(start + 3 * 60 * minute);
+  await inspected.promise;
+  const disabled = (await call('GET')).body.waiting;
+  assert.equal(disabled.phase, 'pending');
+  assert.equal(disabled.next, null);
+  assert.equal(disabled.holding, false);
+  assert.equal(asked(), 0);
+  assert.equal((await call('DELETE')).status, 200);
+
+  busy = true;
+  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 1, waitMinutes: 10 });
+  assert.equal((await call('POST', { check: false })).status, 200);
+  const deadline = (await call('GET')).body.waiting.next;
+  assert.equal(deadline, start + 181 * minute, 'the canceled queue does not count against the new deadline');
+  const idle = Promise.withResolvers<void>();
+  const restarted = Promise.withResolvers<void>();
+  t.host.runtime._listen('restart.changed', (change) => {
+    if ((change as Events['restart.changed']).waiting?.phase === 'idle') idle.resolve();
+  });
+  t.host.runtime._listen('host.restart', () => restarted.resolve());
+  ctx.mock.timers.setTime(deadline);
+  await idle.promise;
+  assert.equal((await call('GET')).body.waiting.holding, false);
+  assert.equal(asked(), 0);
+  busy = false;
+  await restarted.promise;
+  assert.equal(asked(), 1);
+  assert.equal((await call('GET')).body.waiting, null);
+});
+
+test('restart: if already idle at the unattended deadline, the host goes without asking for wrap-up', async (ctx) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  ctx.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  ctx.after(async () => { ctx.mock.timers.reset(); await t.close(); });
+  const { call, asked, pending } = setup(t);
+  const restarted = Promise.withResolvers<void>();
+  t.host.runtime._listen('host.restart', () => restarted.resolve());
+  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 60 });
+  assert.equal((await call('POST', { check: false })).body.now, false);
+  ctx.mock.timers.setTime((await call('GET')).body.waiting.next);
+  await restarted.promise;
+  assert.equal(asked(), 1);
+  assert.deepEqual(JSON.parse(readFileSync(pending, 'utf8')).stopped, []);
+});
+
+test('restart: dismissing the card preserves the deadline and each reminder point replaces a single card', async (ctx) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  const start = Date.now();
+  const minute = 60_000;
+  ctx.mock.timers.enable({ apis: ['Date'], now: start });
+  ctx.after(async () => { ctx.mock.timers.reset(); await t.close(); });
+  const { call, asked } = setup(t);
+  const notices = () => t.host.runtime.get('notices').list().filter(({ key }) => key === 'restart.waiting');
+  assert.equal((await call('POST', { check: false })).status, 200);
+  const initial = notices()[0]!;
+  const deadline = start + 120 * minute;
+  assert.equal((await call('GET')).body.waiting.next, deadline);
+  assert.ok((await fetch(`${t.host.url}/api/notices/${initial.id}`, { method: 'DELETE' })).ok);
+  assert.equal(notices().length, 0);
+
+  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 60 });
+  ctx.mock.timers.setTime(start + 59 * minute);
+  assert.equal((await call('POST', { check: false, note: 'same queue' })).status, 200);
+  assert.equal(notices().length, 0, 'joining does not restore a dismissed notice before the next reminder point');
+  assert.equal((await call('GET')).body.waiting.next, deadline);
+
+  let reminder = Promise.withResolvers<void>();
+  t.host.runtime._listen('restart.changed', () => reminder.resolve());
+  let previous = initial;
+  for (const elapsed of [60, 90, 105]) {
+    reminder = Promise.withResolvers<void>();
+    ctx.mock.timers.setTime(start + elapsed * minute);
+    await reminder.promise;
+    assert.equal(notices().length, 1);
+    const current = notices()[0]!;
+    assert.notEqual(current.id, previous.id);
+    assert.match(current.text, /将在 \d\d:\d\d 自动重启/);
+    previous = current;
+  }
+  assert.equal((await call('GET')).body.waiting.next, deadline);
+  assert.equal(asked(), 0);
 });
 
 // A source trial allows up to one minute each for tsc and the isolated host startup.
@@ -595,7 +780,9 @@ test('restart: code that changed since it was tried is tried again before the ho
       ctx.on('host.restart', () => restarted.resolve());
     },
   }]);
-  assert.equal((await setup(t).call('POST', { check: false })).body.now, false);
+  const { call, choose } = setup(t);
+  assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('idle')).status, 200);
   const source = fileURLToPath(new URL('../src/plugins/restart/index.ts', import.meta.url));
   utimesSync(source, new Date(), new Date());
   busy = false;
@@ -607,12 +794,28 @@ test('restart: code that changed since it was tried is tried again before the ho
 test('restart: asked for by a member with its tool, the code is tried first; the member is woken when the host is back', trialOptions, async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
-  const { asked } = setup(t);
+  const { call, choose, asked } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
   assert.match(await tool(t, topic.id, ann, '', { force: true }), /force 和 check 只有人能用/, 'not waiting for what runs is a person\'s to say');
   assert.equal(asked(), 0);
-  assert.match(await tool(t, topic.id, ann, 'look at the new page'), /能起来。现在重启/);
+  assert.match(await tool(t, topic.id, ann, 'look at the new page'), /已并入，等机主选择什么时候重启/);
+  const pending = (await call('GET')).body.waiting;
+  assert.equal(pending.phase, 'pending');
+  assert.equal(pending.holding, false);
+  assert.equal(asked(), 0);
+  const active = () => t.host.runtime.get('notices').list().filter(({ key }) => key === 'restart.waiting');
+  assert.equal(active().length, 1);
+  const firstNotice = active()[0]!.id;
+  await tool(t, topic.id, bob, 'second member');
+  assert.deepEqual(active().map(({ id }) => id), [firstNotice]);
+  assert.match(active()[0]!.text, /Ann[^\n]+\n- Bob/);
+  const denied = await memberOp(t, topic.id, ann, 'host.restart_choose', { choice: 'now' });
+  assert.equal(denied.isError, true);
+  assert.match(denied.content[0]!.text, /不给成员/);
+  assert.equal((await call('GET')).body.waiting.phase, 'pending');
+  assert.equal((await choose('idle')).status, 200);
   assert.equal(asked(), 1);
   await t.close(true);
 
@@ -635,19 +838,18 @@ test('restart: asked for by a member with its tool, the code is tried first; the
 test('restart: identical main-line wakeups in the same topic share one multi-target message while distinct asker notes stay separate', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
-  const { call, asked, pending } = setup(t);
+  const { call, choose, asked, pending } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const carol = t.members.save({ name: 'Carol', handle: 'carol', adapter: 'echo' });
   const topic = t.topics.create({ title: 'shared' });
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
   t.say(topic.id, `${mention('ann')} first\n!say ok\n!slow 400`);
   t.say(topic.id, `${mention('bob')} second\n!say ok\n!slow 400`);
   await until(() => t.a2a.live(topic.id).length === 2, 'ann and bob both running');
   assert.equal((await call('POST', { check: false })).body.now, false);
   await tool(t, topic.id, carol, 'carol verifies after restart');
+  assert.equal((await choose('now')).status, 200);
   await until(() => t.messages.page(topic.id).filter(({ content }) => content.startsWith('宿主要重启')).length === 2, 'both running turns asked to wrap up');
-  writePluginSettings(t.home, 'restart', { waitMinutes: 10 });
   await until(() => asked() === 1, 'host stops once both turns finish', 8000);
   assert.equal(JSON.parse(readFileSync(pending, 'utf8')).stopped.length, 2);
   await t.close(true);
@@ -670,20 +872,19 @@ test('restart: identical main-line wakeups in the same topic share one multi-tar
 test('restart: canceling merges identical lift and cancel notices per topic', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
-  const { call } = setup(t);
+  const { call, choose } = setup(t);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topic = t.topics.create({ title: 'shared-cancel' });
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
   t.say(topic.id, `${mention('ann')} first\n!say ok\n!slow 500`);
   t.say(topic.id, `${mention('bob')} second\n!say ok\n!slow 500`);
   await until(() => t.a2a.live(topic.id).length === 2, 'both running');
   assert.equal((await call('POST', { check: false })).body.now, false);
   await tool(t, topic.id, ann, 'ann note');
   await tool(t, topic.id, bob, 'bob note');
+  assert.equal((await choose('now')).status, 200);
   const closeNotices = () => t.messages.page(topic.id).filter(({ content }) => content.startsWith('宿主要重启'));
   await until(() => closeNotices().length === 2 && t.a2a.unread(topic.id).filter((u) => closeNotices().some((m) => m.id === u.messageId)).length === 0, 'both read their wrap-up notice', 8000);
-  writePluginSettings(t.home, 'restart', { waitMinutes: 10 });
 
   assert.equal((await call('DELETE')).status, 200);
   const liftNotices = t.messages.page(topic.id).filter(({ content }) => content.includes('刚才请你为重启结束那一轮，现在不用了'));

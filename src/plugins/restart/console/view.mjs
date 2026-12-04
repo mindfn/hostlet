@@ -4,6 +4,7 @@ export default function (ui) {
   const detail = () => waiting()?.detail || null;
   const textOf = (value, fallback) => value?.i18n && ui.tText ? ui.tText(value.i18n, fallback) : fallback;
   const local = (value) => value?.labelI18n && ui.tText ? ui.tText(value.labelI18n, value.label) : value?.label;
+  const keyOf = (action) => JSON.stringify([action.method, action.path, action.body]);
 
   ui.request('GET', '/api/host/restart').then(function (current) {
     if (seen) return;
@@ -43,15 +44,15 @@ export default function (ui) {
         if (!current) return null;
         return {
           text: textOf(current, current.text),
-          actions: (current.actions || []).map(function (action, i) {
-            return { i, label: local(action), danger: !!action.danger };
+          actions: (current.actions || []).map(function (action) {
+            return { key: keyOf(action), label: local(action), danger: !!action.danger };
           }),
         };
       },
     },
     actions: {
       act(d) {
-        const getAction = function () { return detail()?.actions?.[+d.i]; };
+        const getAction = function () { return detail()?.actions?.find(function (action) { return keyOf(action) === d.key; }); };
         const action = getAction();
         if (!action) return;
         const run = function () {

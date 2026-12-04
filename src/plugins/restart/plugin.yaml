@@ -3,7 +3,7 @@ foundation: true
 console: console/
 name: 重启宿主
 description:
-  default: 改了源码之后重启：先试新代码起不起得来，不打断在跑的回合，起来后叫醒发起的成员。
+  default: 源码变更通过试启后，提醒机主选择重启时间。重启完成后叫醒发起与收尾的成员。
   translations:
-    zh: 改了源码之后重启：先试新代码起不起得来，不打断在跑的回合，起来后叫醒发起的成员。
-    en: "Restart after source changes: verify the new code starts, avoid interrupting active turns, and wake the requester afterward."
+    zh: 源码变更通过试启后，提醒机主选择重启时间。重启完成后叫醒发起与收尾的成员。
+    en: "Verify the new code starts, remind the owner to schedule the restart, and wake the affected members afterward."
