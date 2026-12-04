@@ -3,6 +3,7 @@ name: Release
 # tarball, then publishes the same tarball to npm through trusted publishing (OIDC, no token).
 # If npm publishing failed, re-run the npm job, or run this workflow with npm_retry_run set to the id of that
 # Release run: it publishes the tarball that run verified, provided it still matches its Release asset.
+run-name: ${{ inputs.npm_retry_run && format('npm retry of {0}', inputs.npm_retry_run) || '' }}
 on:
   push:
     tags: ['v*']
@@ -12,6 +13,10 @@ on:
         description: Only publish to npm the tarball verified by this earlier Release run id, skipping build and Release
         required: false
         default: ''
+      npm_resubmit:
+        description: With npm_retry_run, submit on attempt 1 even if an earlier attempt may have reached npm (only after it never appeared)
+        type: boolean
+        default: false
       dist_tag:
         description: npm dist-tag
         required: false
@@ -72,6 +77,9 @@ jobs:
     concurrency:
       group: npm-publish
       cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
       actions: read
@@ -131,26 +139,54 @@ jobs:
           echo "hostlet@$version ($DIST_TAG) from run $RUN: sha256:$sha256 $integrity"
           { echo "file=$RUNNER_TEMP/package/hostlet.tgz"; echo "version=$version"; echo "integrity=$integrity"
             echo "dist_tag=$DIST_TAG"; } >> "$GITHUB_OUTPUT"
-      - name: Publish to npm with trusted publishing
+      # npm accepts a publish before the version can be downloaded (scanning took about 8 minutes for 0.1.0-alpha.1),
+      # so submitting and verifying the download are separate steps. Re-running this job is safe at any point:
+      # a version npm already holds is never submitted again, only verified.
+      - name: Check npm before submitting
+        id: check
         env:
           VERSION: ${{ steps.package.outputs.version }}
           INTEGRITY: ${{ steps.package.outputs.integrity }}
           DIST_TAG: ${{ steps.package.outputs.dist_tag }}
           FILE: ${{ steps.package.outputs.file }}
+          GH_TOKEN: ${{ github.token }}
+          RESUBMIT: ${{ inputs.npm_resubmit && inputs.npm_retry_run != '' }}
         run: |
-          unset NODE_AUTH_TOKEN NPM_TOKEN
           cd "$RUNNER_TEMP"
           export SEMVER="$(dirname "$(dirname "$(command -v node)")")/lib/node_modules/npm/node_modules/semver"
           node -e 'if (!require(process.env.SEMVER).gte(process.argv[1], "11.5.1")) throw new Error(`npm ${process.argv[1]} cannot use trusted publishing`)' "$(npm --version)"
           # Each lookup sets $code to 200 or 404; any other answer (or none) stops the job before npm writes anything.
           registry() {
-            code=$(curl -sS --retry 3 -o registry.json -w '%{http_code}' "$REGISTRY/$1")
+            code=$(curl -sS --retry 3 --connect-timeout 10 --max-time 60 -o registry.json -w '%{http_code}' "$REGISTRY/$1")
             case $code in 200 | 404) ;; *) echo "$REGISTRY/$1 answered $code." >&2; return 1 ;; esac
           }
-          channel() {
-            registry "-/package/hostlet/dist-tags"
-            current=
-            [ "$code" = 404 ] || current=$(jq -er --arg t "$DIST_TAG" '.[$t] // ""' registry.json)
+          # Sets $found to an earlier attempt (of the Release run, of this run, or of a manual retry of it) that may
+          # have written to npm: a split submit step that started and did not fail or get skipped, or the legacy
+          # combined publish step that started and was not skipped (a 5-minute timeout leaves failure after publish).
+          # Called as a plain command, so failing to ask GitHub stops the job before npm is called.
+          earlier() {
+            local since extra runs r n a hit
+            found=
+            since=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" --jq '.created_at[0:10]')
+            extra=$(gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=workflow_dispatch&created=%3E%3D$since&per_page=100" \
+              --jq ".workflow_runs[] | select(.display_title == \"npm retry of $RUN\") | .id")
+            runs=$(printf '%s\n' "$RUN" "$GITHUB_RUN_ID" $extra | awk 'NF && !seen[$0]++')
+            for r in $runs; do
+              n=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$r" --jq .run_attempt)
+              for a in $(seq 1 "$n"); do
+                [ "$r/$a" = "$GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" ] && continue
+                hit=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$r/attempts/$a/jobs?per_page=100" --jq '.jobs[]
+                  | select(.name == "npm") | .steps[]
+                  | select(
+                      (.name == "Submit to npm with trusted publishing" and .started_at != null and .conclusion != "failure" and .conclusion != "skipped")
+                      or (.name == "Publish to npm with trusted publishing" and .started_at != null and .conclusion != "skipped")
+                    )
+                  | .conclusion // "unfinished"')
+                hit=${hit%%$'\n'*}
+                [ -z "$hit" ] || { found="run $r attempt $a ($hit)"; return 0; }
+              done
+            done
           }
           newer() { node -e 'process.exit(require(process.env.SEMVER).gt(process.argv[1], process.argv[2]) ? 0 : 1)' "$1" "$2"; }
 
@@ -158,31 +194,112 @@ jobs:
           if [ "$code" = 200 ]; then
             published=$(jq -r '.dist.integrity // empty' registry.json)
             [ "$published" = "$INTEGRITY" ] || { echo "hostlet@$VERSION is already on npm with '$published'." >&2; exit 1; }
-            channel
-            if [ "$current" = "$VERSION" ]; then echo "hostlet@$VERSION is already on npm as $DIST_TAG."; exit 0; fi
-            if [ -n "$current" ] && newer "$current" "$VERSION"; then
-              echo "hostlet@$VERSION is already on npm; $DIST_TAG has moved on to $current."; exit 0
-            fi
-            echo "hostlet@$VERSION is already on npm, but $DIST_TAG is '$current'. Set it with npm dist-tag." >&2
-            exit 1
+            echo "hostlet@$VERSION is already on npm; verifying it."
+            echo "state=present" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-
-          channel
+          registry "-/package/hostlet/dist-tags"
+          current=
+          [ "$code" = 404 ] || current=$(jq -er --arg t "$DIST_TAG" '.[$t] // ""' registry.json)
           if [ -n "$current" ] && newer "$current" "$VERSION"; then
             echo "$DIST_TAG is already $current, newer than $VERSION. Run again with another dist_tag." >&2
             exit 1
           fi
-          npm publish "$FILE" --registry="$REGISTRY/" --access public --tag "$DIST_TAG"
-          # One read of the package document confirms the tarball and the dist-tag together.
-          for i in $(seq 1 20); do
-            published= current=
-            if registry hostlet && [ "$code" = 200 ]; then
-              published=$(jq -r --arg v "$VERSION" '.versions[$v].dist.integrity // empty' registry.json)
-              current=$(jq -r --arg t "$DIST_TAG" '.["dist-tags"][$t] // empty' registry.json)
-              [ "$published" = "$INTEGRITY" ] && [ "$current" = "$VERSION" ] &&
-                { echo "npm serves hostlet@$VERSION as $DIST_TAG."; exit 0; }
+          if [ "$RESUBMIT" = true ] && [ "$GITHUB_RUN_ATTEMPT" = 1 ]; then
+            echo "npm_resubmit is set on attempt 1: submitting without looking for earlier attempts."
+          else
+            [ "$RESUBMIT" = true ] && echo "Ignoring npm_resubmit on attempt ${GITHUB_RUN_ATTEMPT:-unknown}; checking earlier attempts."
+            earlier
+            if [ -n "$found" ]; then
+              echo "npm may have accepted this tarball in $found and does not serve it yet; verifying without submitting again."
+              echo "- An earlier submit (\`$found\`) may have reached npm; not submitted again, download not verified yet." >> "$GITHUB_STEP_SUMMARY"
+              echo "state=submitted" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
-            sleep 15
+          fi
+          echo "submit=true" >> "$GITHUB_OUTPUT"
+      # Only this step writes to npm, so a later attempt can tell from its record whether npm may hold the tarball.
+      # npm's own 4xx answers mean nothing was accepted and leave the step failed, so a re-run submits again.
+      # Any other outcome (network error, 5xx, cancellation) counts as possibly accepted and only gets verified.
+      - name: Submit to npm with trusted publishing
+        id: submit
+        if: steps.check.outputs.submit == 'true'
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+          FILE: ${{ steps.package.outputs.file }}
+        run: |
+          unset NODE_AUTH_TOKEN NPM_TOKEN
+          cd "$RUNNER_TEMP"
+          if npm publish "$FILE" --registry="$REGISTRY/" --access public --tag "$DIST_TAG" > publish.log 2>&1; then
+            cat publish.log
+            echo "npm accepted hostlet@$VERSION as $DIST_TAG; it is not verified yet."
+            echo "- npm accepted \`hostlet@$VERSION\` ($DIST_TAG) at $(date -u +%H:%MZ); download not verified yet." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat publish.log
+          if grep -qiE 'EPUBLISHCONFLICT|cannot publish over (the )?previously published' publish.log; then
+            echo "npm already holds hostlet@$VERSION from an earlier attempt; verifying it."
+            echo "- npm already held \`hostlet@$VERSION\`; download not verified yet." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if grep -qE 'npm error code E4[0-9][0-9]' publish.log; then
+            echo "npm refused hostlet@$VERSION; nothing was accepted, so re-running submits again." >&2
+            exit 1
+          fi
+          echo "::warning::npm publish ended without a clear answer; treating hostlet@$VERSION as possibly accepted and verifying it."
+          echo "- npm publish ended without a clear answer; \`hostlet@$VERSION\` may be accepted, download not verified yet." >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify the version npm serves
+        timeout-minutes: 55
+        env:
+          VERSION: ${{ steps.package.outputs.version }}
+          INTEGRITY: ${{ steps.package.outputs.integrity }}
+          DIST_TAG: ${{ steps.package.outputs.dist_tag }}
+          FILE: ${{ steps.package.outputs.file }}
+          STATE: ${{ steps.check.outputs.state || 'submitted' }}
+          WAIT_SECONDS: 2700
+          POLL_SECONDS: 30
+        run: |
+          cd "$RUNNER_TEMP"
+          export SEMVER="$(dirname "$(dirname "$(command -v node)")")/lib/node_modules/npm/node_modules/semver"
+          sha256=$(sha256sum "$FILE" | cut -d' ' -f1)
+          deadline=$((SECONDS + WAIT_SECONDS))
+          note=
+          # Until npm serves the version, missing data and registry errors only mean "not yet".
+          while :; do
+            if code=$(curl -sS --connect-timeout 10 --max-time 60 -o document.json -w '%{http_code}' "$REGISTRY/hostlet") &&
+              [ "$code" = 200 ] && jq -e 'type == "object"' document.json >/dev/null 2>&1; then
+              published=$(jq -r --arg v "$VERSION" '.versions[$v].dist.integrity // empty' document.json)
+              tarball=$(jq -r --arg v "$VERSION" '.versions[$v].dist.tarball // empty' document.json)
+              current=$(jq -r --arg t "$DIST_TAG" '.["dist-tags"][$t] // empty' document.json)
+              if [ -n "$published" ] && [ "$published" != "$INTEGRITY" ]; then
+                echo "npm holds hostlet@$VERSION with $published, not the verified $INTEGRITY." >&2
+                exit 1
+              fi
+              channel=no
+              [ "$current" = "$VERSION" ] && channel=yes
+              [ "$STATE" = present ] && [ -n "$current" ] &&
+                node -e 'process.exit(require(process.env.SEMVER).gt(process.argv[1], process.argv[2]) ? 0 : 1)' "$current" "$VERSION" && channel=yes
+              downloaded=no
+              rm -f served.tgz
+              [ "$published" = "$INTEGRITY" ] && [ "$channel" = yes ] && [ -n "$tarball" ] &&
+                curl -fsSL --proto '=https' --connect-timeout 10 --max-time 300 -o served.tgz "$tarball" && downloaded=yes
+              if [ "$downloaded" = yes ]; then
+                served=$(sha256sum served.tgz | cut -d' ' -f1)
+                [ "$served" = "$sha256" ] || { echo "npm serves $tarball as sha256:$served, not sha256:$sha256." >&2; exit 1; }
+                echo "npm serves hostlet@$VERSION ($DIST_TAG is $current) with the verified tarball sha256:$sha256."
+                echo "- npm serves \`hostlet@$VERSION\` with the verified tarball; \`$DIST_TAG\` is \`$current\`." >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+              note="version '${published:-missing}', $DIST_TAG '${current:-missing}', tarball ${tarball:-missing} not downloaded"
+            else
+              [ "$code" = 200 ] && note="registry returned invalid JSON" || note="registry answered ${code:-nothing}"
+            fi
+            [ "$SECONDS" -lt "$deadline" ] || break
+            echo "Waiting for npm: $note"
+            sleep "$POLL_SECONDS"
           done
-          echo "npm shows hostlet@$VERSION as '$published' and $DIST_TAG as '$current'." >&2
+          msg="npm has hostlet@$VERSION submitted but not verified after $((WAIT_SECONDS / 60)) minutes ($note). Re-run this job later; it will not publish again."
+          echo "::error::$msg"
+          echo "- $msg" >> "$GITHUB_STEP_SUMMARY"
           exit 1
