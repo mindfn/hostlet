@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx98ijf67205210d",
+  "plan": "plan_mx96ypcnb5e13ae8",
+  "commit": "d1cbe40697fef47f2fe5d6ed16a54a658bda8440",
+  "intent": "8498c216e02c5336e573081f",
+  "via": "quorum",
+  "approvedBy": "mem_mwovzr7u848547dc",
+  "signers": [
+    {
+      "by": "mem_mwovzr7u848547dc",
+      "at": 1796404279241,
+      "turnId": "turn_mx98pmp3638eae9c",
+      "approved": true,
+      "text": "我独立复核了提交 d1cbe406，重点看了 steps 在 create、update、run、bind、approval 这几处的接入，以及 condition.ts 的正则加固。\n• steps 和 op/args 只能二选一，在边界上用 readTaskSteps 校验一次；as 必须唯一，且不能用原型链上的名字；最多 5 步，总超时 60 秒；任何一步失败就中止，并记下 stepsResult。\n• 每一步都按 G1 规则单独校验权限，member 参数会解析成稳定的成员 ID，并纳入 taskMeaning 和 bind 快照。非作者不能改 steps；任务里只要有一步是 schedule.remind，就不能再配 notify。单步和多步之间的 PATCH 切换不会残留旧字段。\n• notify.ts 不再原样导出 SDK 里的函数，重复的 isPlainObject 也已改名、只在内部使用。\n我在独立 worktree 里跑了类型检查和全量测试：1236 项通过、0 项失败、1 项跳过，SDK 测试 8/8 通过。\n下面几点不阻塞合入：\n1. 拒绝嵌套量词、只匹配前 4096 个字符，挡不住两类写法：一类是分支重叠后再重复，比如 (a|a)*b；另一类是多个量词并列，比如 \\d*\\d*\\d*\\d*x，在 4096 个字符上也会多项式爆炸。要彻底解决，得把匹配放进 worker 并设超时，或者换成不回溯的匹配实现。\n2. withStepTimeout 超时后只是不再等这一步，底层的调用并不会被取消，会继续跑完。",
+      "values": {
+        "tests": "passed",
+        "highlight": "多步复用了单步那套边界：每一步都走 validateMemberBinding 和 normalizeOpArgs，bind 快照里存的是解析后的 steps，没有为多步另写一套权限路径。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1244",
+    "ℹ pass 1243",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
