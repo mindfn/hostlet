@@ -5526,8 +5526,22 @@ test('the restart waiting dialog follows the waiting detail and its actions call
     for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
     reply('/api/host/restart', { supervised: true, checking: false, waiting: null });
     reply('DELETE /api/host/restart', { ok: true });
+    reply('POST /api/host/restart/choose', { ok: true });
   `);
   await settlePanel();
+  run(`
+    emit('restart.changed', { waiting: { phase: 'pending', holding: false, detail: {
+      text: '待重启', actions: [{ label: '稍后', method: 'POST', path: '/api/host/restart/choose', body: { choice: 'later' } }],
+    } } });
+    const laterAction = VM['plugin:restart/waiting']().actions[0];
+    A['plugin:restart/act'](laterAction);
+  `);
+  await settlePanel();
+  assert.equal(run("requests.some(r => r.method === 'POST' && r.path === '/api/host/restart/choose')"), true);
+  run("emit('restart.changed', { waiting: { phase: 'snoozed', holding: false, detail: null } })");
+  assert.equal(run("VM['plugin:restart/composer']()"), null, 'snoozing hides the composer entry');
+  assert.equal(run("VM['plugin:restart/waiting']()"), null, 'snoozing clears the wait list');
+  assert.deepEqual(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting']));
   run(`
     emit('restart.changed', { waiting: { holding: false, detail: {
       text: '**成员都停下后会重启**\\n\\n- ann 在「one」里的回合\\n- 人 · 改好了',
@@ -5540,13 +5554,13 @@ test('the restart waiting dialog follows the waiting detail and its actions call
   `);
   assert.equal(run("VM['plugin:restart/waiting']().text"), '**成员都停下后会重启**\n\n- ann 在「one」里的回合\n- 人 · 改好了');
   assert.equal(run("JSON.stringify(VM['plugin:restart/waiting']().actions.map(action => [action.label, action.danger]))"), JSON.stringify([['取消', false], ['不等，现在重启', true]]));
-  run("A['plugin:restart/act']({ i: '0' })");
+  run("A['plugin:restart/act'](VM['plugin:restart/waiting']().actions[0])");
   await settlePanel();
   assert.equal(run("requests.some(r => r.method === 'DELETE' && r.path === '/api/host/restart')"), true);
-  run('A[\'plugin:restart/act\']({ i: \'1\' })');
+  run("A['plugin:restart/act'](VM['plugin:restart/waiting']().actions[1])");
   assert.equal(run("JSON.stringify([S.dialog.title, S.dialog.ok, S.dialog.danger])"), JSON.stringify(['不等，现在重启？', '现在重启', true]), 'dangerous choices ask first');
   run("emit('restart.changed', { waiting: null })");
-  assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting']), 'clearing the restart closes the waiting dialog');
+  assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting', 'restart.waiting']), 'clearing the restart closes the waiting dialog');
 });
 
 test('execution reads topic-scoped background commands and schedules only while its tab or split pane is open', async () => {

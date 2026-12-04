@@ -76,7 +76,7 @@
                     "label": "@label",
                     "danger": "@danger",
                     "act": "plugin:restart/act",
-                    "args": { "i": "@i" }
+                    "args": { "key": "@key" }
                   }
                 }
               ]
@@ -98,13 +98,13 @@
   "i18n": {
     "zh": {
       "open": "待重启",
-      "waitList": "重启等待清单",
+      "waitList": "重启安排",
       "delivery": "消息已保存。宿主正在为重启收尾，恢复后会自动投递。",
       "noticeUpdated": "这条通知有更新，请重新选择操作。"
     },
     "en": {
       "open": "Restart queued",
-      "waitList": "Restart wait list",
+      "waitList": "Restart options",
       "delivery": "Message saved. The host is finishing a restart and will deliver it automatically once back.",
       "noticeUpdated": "This notice has changed. Choose an action again."
     }
