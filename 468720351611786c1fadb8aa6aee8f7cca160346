@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx992at4091197f1",
+  "plan": "plan_mx96hnqs5e28c8be",
+  "commit": "2027602a1129755e2a7a8dbacef80ad7416a1960",
+  "intent": "0476264ac70e52f3907975cd",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796404930451,
+      "turnId": "turn_mx98zm9w36437728",
+      "approved": true,
+      "text": "独立复核通过。新回合与排队项消费在同一事务提交，回滚后队列仍在，重启完成一次。时钟回拨后仍按入队顺序启动。4532 的隔离实测中，挂起期重试返回 200 和同一排队项，重启后原回复完成，持久队列清空。作者已在同一候选跑过宿主 1241 项和 SDK 8 项，当前主干的集成全量由合入门禁复跑。",
+      "values": {
+        "tests": "passed",
+        "highlight": "先提交新回合与队列消费，再更新内存并发布 turn.started，正常重试和中断恢复共用该边界。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1250",
+    "ℹ pass 1249",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
