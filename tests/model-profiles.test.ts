@@ -10,6 +10,7 @@ import type { ReviewRecord, ReviewService } from '../src/sdk/contracts.ts';
 import { listAllReviews } from '../src/plugins/model-profiles/review-source.ts';
 import { actionableEvidenceForModel, computeMeasured, demoteExpiredLines, validateFamilyTagUpdate, validateProfileWrite } from '../src/plugins/model-profiles/rules.ts';
 import type { Observation, ProfileRecord, ProfilesBook } from '../src/plugins/model-profiles/types.ts';
+import { renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfilePending } from '../src/plugins/model-profiles/storage.ts';
 import { mention, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -509,6 +510,44 @@ test('profiles.write enforces every validation rule, version conflicts, history 
     now,
   };
 
+  // 待复核 keeps conclusions and short self-description only: at most 3 lines, no links, short reason tags.
+  const reviewOnly = (review: { text: string; reason?: string; selfDescribed?: boolean }[]) => validateProfileWrite({
+    ...baseCtx, lines: { strengths: [], cautions: [], review: review.map((line) => ({ ...line, evidence: [] })) },
+  });
+  assert.throws(() => reviewOnly([{ text: 'a' }, { text: 'b' }, { text: 'c' }, { text: 'd' }]), /「待复核」最多 3 行/);
+  assert.throws(() => reviewOnly([{ text: '见 https://example.com/blog' }]), /不要放链接/);
+  assert.throws(() => reviewOnly([{ text: '定位', reason: 'Cognition《Introducing SWE-2》 https://x' }]), /不要放链接/);
+  assert.throws(() => reviewOnly([{ text: '见[模型画像主题](#chat-top_x/msg_y)' }]), /不要放链接/);
+  assert.throws(() => reviewOnly([{ text: '见 #plans/plan_abc' }]), /不要放链接/);
+  assert.throws(() => reviewOnly([{ text: '见 res:topic/top_x/a.md' }]), /不要放链接/);
+  // Lines the expiry check demoted keep their evidence and do not count toward the 3-line limit, but only as carried over.
+  const demotedLine = { text: '旧结论', role: '实现' as const, evidence: ['member:c1'], expiredAt: now - 1000, reason: '原擅长，证据已过期' };
+  const threeOwn = [{ text: 'a', evidence: [] }, { text: 'b', evidence: [] }, { text: 'c', evidence: [] }];
+  const withDemoted = { ...baseCtx, baseVersion: 1, current: { key: 'gpt-6.2-sol', kind: 'model', families: ['openai'], version: 1, updatedAt: now, updatedBy: 'm', updatedByModel: null, measured: { windowDays: 14, computedAt: now }, lines: { strengths: [], cautions: [], review: [...threeOwn, demotedLine] }, meta: '', summary: '', detail: '', caption: '', card: '', pending: [] } as ProfileRecord };
+  assert.equal(validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [], review: [...threeOwn, demotedLine] } }).review.length, 4);
+  assert.throws(() => validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [], review: [...threeOwn, { ...demotedLine, text: '伪装的过期行' }] } }), /「待复核」最多 3 行/);
+  // Written back as profiles.get shows it (no expiredAt), the demoted line is recognized and keeps its mark and tag.
+  const { expiredAt: _e, reason: _r, ...plainDemoted } = demotedLine;
+  const roundTrip = validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [], review: [...threeOwn, plainDemoted] } });
+  assert.deepEqual(roundTrip.review[3], demotedLine);
+  // Each stored demoted line is carried back at most once; a second copy is a line written now and counts.
+  assert.throws(() => validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [], review: [...threeOwn, plainDemoted, plainDemoted] } }), /「待复核」最多 3 行/);
+  const twoCopies = validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [], review: [threeOwn[0]!, plainDemoted, plainDemoted] } });
+  assert.deepEqual(twoCopies.review.map((line) => line.expiredAt !== undefined), [false, true, false]);
+  // An explicitly edited reason makes it a line written now: the edit is saved and the expiry mark dropped.
+  const edited = validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [], review: [threeOwn[0]!, { ...plainDemoted, reason: '等待现场复测' }] } });
+  assert.equal(edited.review[1]!.reason, '等待现场复测');
+  assert.equal(edited.review[1]!.expiredAt, undefined);
+  // Moving a demoted conclusion back into 擅长/注意 never keeps its old expiry mark.
+  const reconfirmed = validateProfileWrite({ ...withDemoted, lines: { strengths: [], cautions: [{ ...demotedLine, text: '提审前自查偏弱', evidence: ['member:c1', 'member:c3'] }], review: [] } });
+  assert.equal(reconfirmed.cautions[0]!.expiredAt, undefined);
+  // A labels-only write keeps all three sections exactly as stored, even ones that predate the current text rules.
+  const legacy = { ...withDemoted.current!, lines: { strengths: [], cautions: [], review: [...threeOwn, { text: '见 https://x', evidence: [] }] } };
+  assert.deepEqual(validateProfileWrite({ ...withDemoted, current: legacy, lines: legacy.lines, keepLines: true }), legacy.lines);
+  assert.throws(() => validateProfileWrite({ ...withDemoted, current: legacy, lines: legacy.lines }), /「待复核」最多 3 行|不要放链接/);
+  assert.throws(() => reviewOnly([{ text: '亮点', reason: '3条亮点分属不同领域且1条判断人模型为空' }]), /reason 最多 12 字/);
+  assert.equal(reviewOnly([{ text: '亮点待确认', reason: '仅 1 位判断人' }]).review.length, 1);
+
   // Rejects fact observation in cautions.
   assert.throws(
     () => validateProfileWrite({
@@ -609,7 +648,7 @@ test('profiles.write enforces every validation rule, version conflicts, history 
     lines: validLines,
     meta: '',
     summary: '',
-    detail: '',
+    detail: '', caption: '', card: '', pending: [],
   };
 
   // Same-family caller CANNOT clear or modify existing cautions!
@@ -631,7 +670,7 @@ test('profiles.write enforces every validation rule, version conflicts, history 
     ...existingProfile,
     lines: {
       ...validLines,
-      review: [{ text: '旧过期结论', role: '实现', evidence: ['member:c1'], expiredAt: now - 1000, reason: '原「注意」最新证据超过 14 天' }],
+      review: [{ text: '旧过期结论', role: '实现', evidence: ['member:c1'], expiredAt: now - 1000, reason: '原注意，证据已过期' }],
     },
   };
   const preservedSelf = validateProfileWrite({
@@ -1140,7 +1179,7 @@ test('cross-domain strengths, cross-kind cautions, and aligned wakeup actionabil
       cautions: [],
       review: [],
     },
-    meta: '', summary: '', detail: '',
+    meta: '', summary: '', detail: '', caption: '', card: '', pending: [],
   };
   const keptActiveLine = validateProfileWrite({
     ...baseCtx,
@@ -1194,7 +1233,7 @@ test('cross-domain strengths, cross-kind cautions, and aligned wakeup actionabil
       cautions: [{ text: '复核漏检', role: '复核', evidence: [revMissed1.id, revMissed2.id] }],
       review: [],
     },
-    meta: '', summary: '', detail: '',
+    meta: '', summary: '', detail: '', caption: '', card: '', pending: [],
   };
   const actionRevCombo = actionableEvidenceForModel({
     observations: revComboObs,
@@ -1311,7 +1350,7 @@ test('cross-domain strengths, cross-kind cautions, and aligned wakeup actionabil
     updatedAt: now - 5 * HOUR, updatedBy: 'm_gpt', updatedByModel: 'gpt-6.2-sol',
     measured: { windowDays: 14, computedAt: now },
     lines: okCross,
-    meta: '', summary: '', detail: '',
+    meta: '', summary: '', detail: '', caption: '', card: '', pending: [],
   };
   const extra1: Observation = {
     id: 'review:h3', source: 'review', at: now - 4 * HOUR, member: 'm_claude', model: 'claude-opus-5-5',
@@ -1543,7 +1582,7 @@ test('validateFamilyTagUpdate enforces cold-start bootstrap, steady-state anti-s
     lines: { strengths: [], cautions: [], review: [] },
     meta: '',
     summary: '',
-    detail: '',
+    detail: '', caption: '', card: '', pending: [],
     ...patch,
   });
 
@@ -1701,4 +1740,30 @@ test('model-profiles follows the review service across providers and reloads, no
   } finally {
     await t.close();
   }
+});
+
+test('the page row shows evidence counts and folds 待复核 into its own expand area, while profiles.get keeps evidence IDs', () => {
+  const now = Date.now();
+  const record = {
+    key: 'gpt-6.2-sol', kind: 'model' as const, families: ['openai'], version: 5, updatedAt: now,
+    measured: { windowDays: 14, computedAt: now },
+    lines: {
+      strengths: [{ text: '先定位根因再小范围改动', role: '实现' as const, evidence: ['review:a', 'review:b', 'review:c'] }],
+      cautions: [],
+      review: [
+        { text: '曾沿用旧规则被打回', role: '实现' as const, evidence: ['review:d'], reason: '仅 1 位判断人' },
+        { text: 'OpenAI GPT-6.2，定位日常编程', evidence: [], selfDescribed: true },
+      ],
+    },
+  };
+  const label = (id: string) => id;
+  const card = renderProfileCard(record, label);
+  assert.match(card, /- 先定位根因再小范围改动（证据 3 条）/);
+  assert.doesNotMatch(card, /review:a|<sub>|曾沿用旧规则|定位日常编程/);
+  assert.equal(renderProfileCaption(record), 'gpt-6.2-sol · openai · v5 · 待复核 2 条');
+  assert.deepEqual(renderProfilePending(record, label), [
+    { text: '曾沿用旧规则被打回（仅 1 位判断人 · 证据 1 条）' },
+    { text: 'OpenAI GPT-6.2，定位日常编程（自述）' },
+  ]);
+  assert.match(renderProfileDetail({ ...record, updatedBy: 'm' }, label), /review:a、review:b、review:c/);
 });

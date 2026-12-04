@@ -88,6 +88,48 @@ function formatSectionLines(items: readonly ProfileLine[], domainLabel: (id: str
   });
 }
 
+function formatCardLines(items: readonly ProfileLine[], domainLabel: (id: string) => string): string[] {
+  return items.map((line) => {
+    const tags = [
+      line.domain ? domainLabel(line.domain) : '',
+      line.selfDescribed ? '自述' : '',
+      line.reason && !line.selfDescribed ? line.reason : '',
+    ].filter(Boolean).join(' · ');
+    const refs = line.evidence.length ? `证据 ${line.evidence.length} 条` : '';
+    const note = [tags, refs].filter(Boolean).join(' · ');
+    return `- ${line.text}${note ? `（${note}）` : ''}`;
+  });
+}
+
+/** The page card body: measured stats, then 擅长 and 注意 with evidence counts instead of IDs. */
+export function renderProfileCard(
+  record: Pick<ProfileRecord, 'kind' | 'measured' | 'lines'>,
+  domainLabel: (id: string) => string,
+): string {
+  const parts: string[] = [];
+  const measuredLines = formatMeasuredLines(record.measured, record.kind);
+  if (measuredLines.length) parts.push(measuredLines.join('\n'));
+  if (record.lines.strengths.length) parts.push(`**擅长**\n${formatCardLines(record.lines.strengths, domainLabel).join('\n')}`);
+  if (record.lines.cautions.length) parts.push(`**注意**\n${formatCardLines(record.lines.cautions, domainLabel).join('\n')}`);
+  if (!record.lines.strengths.length && !record.lines.cautions.length) parts.push('_暂无经跨系列确认的结论_');
+  return parts.join('\n\n');
+}
+
+/** 待复核 lines for the row's own expand area, one Markdown line each. */
+export function renderProfilePending(record: Pick<ProfileRecord, 'lines'>, domainLabel: (id: string) => string): { text: string }[] {
+  return formatCardLines(record.lines.review, domainLabel).map((text) => ({ text: text.replace(/^- /, '') }));
+}
+
+/** Row title: the key, family and how many 待复核 lines the row folds away. */
+export function renderProfileCaption(record: Pick<ProfileRecord, 'key' | 'families' | 'pendingFamilies' | 'version' | 'lines'>): string {
+  return [
+    record.key,
+    record.families?.length ? record.families.join(' + ') : record.pendingFamilies ? `系列待确认（${record.pendingFamilies.families.join(' + ')}）` : '',
+    `v${record.version}`,
+    record.lines.review.length ? `待复核 ${record.lines.review.length} 条` : '',
+  ].filter(Boolean).join(' · ');
+}
+
 export function renderProfileDetail(
   record: Pick<ProfileRecord, 'key' | 'kind' | 'families' | 'pendingFamilies' | 'version' | 'updatedAt' | 'updatedBy' | 'measured' | 'lines'>,
   domainLabel: (id: string) => string,
@@ -171,18 +213,17 @@ export const DEFAULT_VIEW_JSON = {
           text: '还没有模型画像。随着回合与跨系列观察积累，画像会自动生成。',
         },
         {
-          type: 'each',
+          type: 'list',
+          id: 'modelsRows',
           from: '$.data.profiles.models',
-          itemKey: '@key',
-          blocks: [
-            {
-              type: 'box',
-              variant: 'card',
-              blocks: [
-                { type: 'markdown', text: '@detail' },
-              ],
-            },
-          ],
+          expand: 'many',
+          row: {
+            layout: 'two',
+            key: '@key',
+            title: '@caption',
+            more: [{ type: 'markdown', text: '@card' }],
+            expand: [{ type: 'each', from: '@pending', itemKey: '@text', blocks: [{ type: 'markdown', text: '@text' }] }],
+          },
         },
       ],
     },
@@ -197,18 +238,17 @@ export const DEFAULT_VIEW_JSON = {
           text: '还没有客户端画像。',
         },
         {
-          type: 'each',
+          type: 'list',
+          id: 'clientsRows',
           from: '$.data.profiles.clients',
-          itemKey: '@key',
-          blocks: [
-            {
-              type: 'box',
-              variant: 'card',
-              blocks: [
-                { type: 'markdown', text: '@detail' },
-              ],
-            },
-          ],
+          expand: 'many',
+          row: {
+            layout: 'two',
+            key: '@key',
+            title: '@caption',
+            more: [{ type: 'markdown', text: '@card' }],
+            expand: [{ type: 'each', from: '@pending', itemKey: '@text', blocks: [{ type: 'markdown', text: '@text' }] }],
+          },
         },
       ],
     },

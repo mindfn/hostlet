@@ -6,6 +6,9 @@ import {
 } from './types.ts';
 
 const ROLE_SET = new Set<string>(ROLES);
+// Any link, external or into the host: Markdown links, bare URLs, #chat-/#plans/ addresses and res: resources.
+const URL_RE = /https?:\/\/|\]\(|#(?:chat|plans)-?\/?[\w-]|\bres:/i;
+const MAX_REASON_CHARS = 12;
 const FAMILY_TAG_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 const MAX_FAMILY_TAGS = 8;
 
@@ -487,6 +490,8 @@ export interface WriteValidationContext {
   callerId: string;
   callerModel: string | null;
   now: number;
+  /** A labels-only write: check the version and keep the three sections exactly as stored. */
+  keepLines?: boolean;
 }
 
 export function validateProfileWrite(ctx: WriteValidationContext): ProfileLines {
@@ -499,10 +504,27 @@ export function validateProfileWrite(ctx: WriteValidationContext): ProfileLines 
   if (baseVersion !== expectedVersion) {
     throw new HttpError(409, `版本冲突：当前版本为 ${expectedVersion}，传入的 baseVersion 为 ${baseVersion}`);
   }
+  if (ctx.keepLines) return structuredClone(current?.lines ?? emptyLines());
 
-  const strengths = (ctx.lines.strengths ?? []).map((line, i) => normalizeLine(line, '擅长', i));
-  const cautions = (ctx.lines.cautions ?? []).map((line, i) => normalizeLine(line, '注意', i));
-  const review = (ctx.lines.review ?? []).map((line, i) => normalizeLine(line, '待复核', i));
+  // A conclusion written into 擅长/注意 is confirmed now: any earlier expiry mark does not come with it.
+  const confirmed = (line: ProfileLine): ProfileLine => { const { expiredAt: _old, ...rest } = line; return rest; };
+  const strengths = (ctx.lines.strengths ?? []).map((line, i) => confirmed(normalizeLine(line, '擅长', i)));
+  const cautions = (ctx.lines.cautions ?? []).map((line, i) => confirmed(normalizeLine(line, '注意', i)));
+  // A line written back exactly as a stored demoted line is that line: it keeps its expiry mark, tag and evidence.
+  // Each stored demoted line can be carried back once, as is; an edited reason makes it a line written now.
+  const unclaimed = (current?.lines.review ?? []).filter((prior) => prior.expiredAt !== undefined);
+  const carried = new Set<ProfileLine>();
+  const review: ProfileLine[] = (ctx.lines.review ?? []).map((line, i) => {
+    const normalized = normalizeLine(line, '待复核', i);
+    const at = unclaimed.findIndex((item) => sameProfileLine(normalized, item)
+      && (normalized.reason === undefined || normalized.reason === item.reason));
+    if (at >= 0) {
+      const kept = structuredClone(unclaimed.splice(at, 1)[0]!);
+      carried.add(kept);
+      return kept;
+    }
+    return confirmed(normalized);
+  });
 
   if (strengths.length > MAX_LINES) {
     throw new ArgsError(`「擅长」最多 ${MAX_LINES} 行，当前有 ${strengths.length} 行`);
@@ -510,6 +532,21 @@ export function validateProfileWrite(ctx: WriteValidationContext): ProfileLines 
   if (cautions.length > MAX_LINES) {
     throw new ArgsError(`「注意」最多 ${MAX_LINES} 行，当前有 ${cautions.length} 行`);
   }
+  // 待复核 holds conclusions awaiting cross-family confirmation and a line or two of self-description;
+  // not notes on why something was left out, nor copied specs, prices, scores or links. Lines the expiry
+  // check demoted keep their evidence and do not count, so demotion never blocks the next write.
+  const written = review.filter((line) => !carried.has(line));
+  if (written.length > MAX_LINES) {
+    throw new ArgsError(`「待复核」最多 ${MAX_LINES} 行（不含过期降级的行），当前有 ${written.length} 行：只留待跨系列确认的结论和一两句模型定位`);
+  }
+  written.forEach((line, i) => {
+    if (URL_RE.test(line.text) || (line.reason && URL_RE.test(line.reason))) {
+      throw new ArgsError(`「待复核」第 ${i + 1} 行不要放链接：资料来源写进观察记录，画像只写结论`);
+    }
+    if (line.reason && [...line.reason].length > MAX_REASON_CHARS) {
+      throw new ArgsError(`「待复核」第 ${i + 1} 行的 reason 最多 ${MAX_REASON_CHARS} 字，只写短标签（如「仅 1 位判断人」）`);
+    }
+  });
 
   const normalized: ProfileLines = { strengths, cautions, review };
   const totalChars = bodyCharCount(normalized);
@@ -540,10 +577,11 @@ export function validateProfileWrite(ctx: WriteValidationContext): ProfileLines 
       const existingReview = current?.lines.review ?? [];
       const nextReview = sameFamilyCaller
         ? review.map((line) => {
-          const prior = existingReview.find((item) => sameProfileLine(line, item));
+          if (carried.has(line)) return line;
+          const prior = existingReview.find((item) => item.expiredAt === undefined && sameProfileLine(line, item)
+            && (line.reason === undefined || line.reason === item.reason));
           if (prior) return { ...prior, evidence: [...prior.evidence] };
-          const { expiredAt: _spoofed, ...clean } = line;
-          return { ...clean, selfDescribed: true, reason: clean.reason || '自述' };
+          return { ...line, selfDescribed: true, reason: line.reason || '自述' };
         })
         : review;
       return {
@@ -700,11 +738,11 @@ export function demoteExpiredLines(
   const moved: ProfileLine[] = [];
 
   for (const line of lines.strengths) {
-    if (expired(line)) moved.push({ ...line, expiredAt: now, reason: `原「擅长」最新证据超过 ${WINDOW_DAYS} 天` });
+    if (expired(line)) moved.push({ ...line, expiredAt: now, reason: '原擅长，证据已过期' });
     else keptStrengths.push(line);
   }
   for (const line of lines.cautions) {
-    if (expired(line)) moved.push({ ...line, expiredAt: now, reason: `原「注意」最新证据超过 ${WINDOW_DAYS} 天` });
+    if (expired(line)) moved.push({ ...line, expiredAt: now, reason: '原注意，证据已过期' });
     else keptCautions.push(line);
   }
 

@@ -345,14 +345,17 @@ export function toolsPlugin(home: Home): Plugin {
         input: object({
           content: { type: 'string' },
           replyTo: { type: 'string', description: '要回复的消息编号（当前主题里的 msg_…）。省略时在主线平级发新话题' },
-          targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或 @名字。填空数组时只发知会，省略时按正文行首 @ 投递' },
+          targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。填空数组时只发知会，省略时按正文行首 @ 投递。显式指定但无人可接收时会报错。' },
         }, ['content']),
         run({ content, replyTo, targets }: { content: string; replyTo?: string; targets?: string[] }, { topicId: here, member }) {
           const byHandle = targets?.length
-            ? new Map([...members.list(), ...members.people()].map(({ id, handle }) => [`@${handle}`, id]))
+            ? new Map([...members.list(), ...members.people()].map(({ id, handle }) => [handle.toLowerCase(), id]))
             : undefined;
-          const sent = a2a.send({ topicId: here, from: { kind: 'member', id: member.id }, content, replyTo,
-            targets: targets?.map((target) => byHandle?.get(target.toLowerCase()) ?? target) });
+          const sent = a2a.send({
+            topicId: here, from: { kind: 'member', id: member.id }, content, replyTo,
+            targets: targets?.map((target) => members.get(target)?.id ?? byHandle?.get(target.replace(/^@/, '').toLowerCase()) ?? target),
+            requireRecipient: Boolean(targets?.length),
+          });
           const { id, thread, read } = sent.message;
           if (!thread) return `已在主线平级发出（${id}）${calls(sent)}。不影响本轮原楼回复。`;
           const head = messages.forMember(member.id).get(thread);

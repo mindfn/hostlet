@@ -125,8 +125,14 @@ export interface ProfileRecord {
   meta: string;
   /** One-line summary shown on the list row in view.json. */
   summary: string;
-  /** Full Markdown view shown when expanded in view.json. */
+  /** Full Markdown with evidence IDs, returned to members by profiles.get. */
   detail: string;
+  /** Row title on the topic page: key, family, version and how many 待复核 lines are folded. */
+  caption: string;
+  /** Row body on the topic page: measured stats, 擅长 and 注意 with evidence counts. */
+  card: string;
+  /** 待复核 lines shown when the row is expanded. */
+  pending: { text: string }[];
 }
 
 export interface ProfilesBook {

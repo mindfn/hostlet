@@ -1571,14 +1571,21 @@ test('post_message sends its original text to the explicit, permitted recipients
   const post = (args: unknown) => client.tool('hostlet', 'post_message', args);
   const latest = () => t.messages.forMember('owner').page(topic.id).at(-1)!;
 
+  const root = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'Original request' });
   const content = '@bob stays in the body\n\nSend exactly this.  \n';
-  const sent = await post({ content, targets: ['@CONNECTOR', connector.id, pat.id, 'missing'] });
+  const sent = await post({ content, replyTo: root.id, targets: ['CoNnEcToR'] });
   assert.equal(sent.isError, false, sent.text);
   assert.match(sent.text, /并叫了 Connector/);
   const outgoing = latest();
-  assert.deepEqual([outgoing.content, outgoing.to], [content, [connector.id]]);
+  assert.deepEqual([outgoing.content, outgoing.to, outgoing.thread], [content, [connector.id], root.id]);
   await until(() => received.length === 1, 'the connector to receive the message');
   assert.deepEqual([received[0]!.id, received[0]!.content], [outgoing.id, content]);
+
+  const mixed = await post({ content: 'Send to the eligible recipients', targets: ['@CONNECTOR', connector.id, pat.id, 'missing'] });
+  assert.equal(mixed.isError, false, mixed.text);
+  assert.match(mixed.text, /并叫了 Connector/);
+  assert.deepEqual(latest().to, [connector.id]);
+  await until(() => received.length === 2, 'the connector to receive one copy of the message');
 
   const notice = '@bob this is only a notice';
   assert.equal((await post({ content: notice, targets: [] })).isError, false);
@@ -1591,7 +1598,14 @@ test('post_message sends its original text to the explicit, permitted recipients
   const privateReply = latest();
   assert.deepEqual([privateReply.to, privateReply.visibility, privateReply.thread, privateReply.replyTo], [['owner'], visibility, source.id, source.id]);
   assert.equal(t.messages.forMember(connector.id).get(privateReply.id), undefined);
-  assert.equal(received.length, 1);
+  assert.equal(received.length, 2);
+
+  for (const targets of [['missing'], [pat.id], ['connector']]) {
+    const undelivered = await post({ content: 'No eligible recipient', replyTo: source.id, targets });
+    assert.equal(undelivered.isError, true, undelivered.text);
+    assert.match(undelivered.text, /没有可见且能接收此消息的成员/);
+    assert.equal(latest().id, privateReply.id);
+  }
 
   for (const targets of ['@connector', [null]]) {
     const invalid = await post({ content: 'Invalid', targets });

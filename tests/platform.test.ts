@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import {
   createFileLock, interactiveShell, isNativeFileName, listBrowsers, openBrowser,
-  pickDirectory, quoteWindowsCommandArg, replaceFile, revealCommand,
+  pickDirectory, pickFiles, quoteWindowsCommandArg, replaceFile, revealCommand,
 } from '#platform';
 
 test('quoteWindowsCommandArg preserves spaces, trailing backslashes and cmd metacharacters and rejects unsafe cmd characters', () => {
@@ -179,9 +179,15 @@ test('directory picker uses an existing parent and distinguishes cancellation fr
 
   assert.equal(await pickDirectory('Pick folder', candidate, 'win32'), selected);
   const [command, args, options] = run.mock.calls.at(-1)!.arguments;
+  const script = args?.at(-1) ?? '';
   assert.equal(command, 'powershell.exe');
   assert.ok(args?.includes('-STA'));
   assert.equal(options?.env?.HOSTLET_PICK_INITIAL, selected);
+  assert.match(script, /\$owner = New-Object System\.Windows\.Forms\.Form -Property @\{ TopMost = \$true \}/);
+  assert.match(script, /\$dialog\.ShowDialog\(\$owner\)/);
+  assert.match(script, /\$dialog\.Dispose\(\)/);
+  assert.match(script, /\$owner\.Dispose\(\)/);
+  assert.doesNotMatch(script, /Add-Type\b.*-TypeDefinition|GetForegroundWindow/);
 
   error = Object.assign(new Error('zenity missing'), { code: 'ENOENT' });
   assert.equal(await pickDirectory('Pick folder', candidate, 'linux'), selected);
@@ -192,4 +198,30 @@ test('directory picker uses an existing parent and distinguishes cancellation fr
   assert.equal(run.mock.callCount(), 4);
   reply = '';
   assert.equal(await pickDirectory('Pick folder', candidate, 'darwin'), null);
+});
+
+test('Windows file picker owns OpenFileDialog to an in-process TopMost form and handles selection and cancellation', async ({ mock }) => {
+  let reply = '["C:\\\\work\\\\a.png","C:\\\\work\\\\b.md"]\n';
+  const run = mock.method(childProcess, 'execFile', ((_command: string, _args: string[], _options: ExecFileOptionsWithStringEncoding,
+    done: (error: ExecFileException | null, stdout: string) => void) => {
+    done(null, reply);
+  }) as typeof childProcess.execFile);
+
+  assert.deepEqual(await pickFiles('Choose files', true, '.png, .md, invalid', 'win32'), ['C:\\work\\a.png', 'C:\\work\\b.md']);
+  const [command, args, options] = run.mock.calls.at(-1)!.arguments;
+  const script = args?.at(-1) ?? '';
+  assert.equal(command, 'powershell.exe');
+  assert.ok(args?.includes('-STA'));
+  assert.equal(options?.env?.HOSTLET_PICK_TITLE, 'Choose files');
+  assert.equal(options?.env?.HOSTLET_PICK_MULTIPLE, 'true');
+  assert.equal(options?.env?.HOSTLET_PICK_FILTER, '*.png;*.md|*.png;*.md');
+  assert.match(script, /New-Object System\.Windows\.Forms\.OpenFileDialog/);
+  assert.match(script, /\$owner = New-Object System\.Windows\.Forms\.Form -Property @\{ TopMost = \$true \}/);
+  assert.match(script, /\$dialog\.ShowDialog\(\$owner\)/);
+  assert.match(script, /\$dialog\.Dispose\(\)/);
+  assert.match(script, /\$owner\.Dispose\(\)/);
+  assert.doesNotMatch(script, /Add-Type\b.*-TypeDefinition|GetForegroundWindow/);
+
+  reply = '   ';
+  assert.deepEqual(await pickFiles('Choose files', false, '', 'win32'), []);
 });

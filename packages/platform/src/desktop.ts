@@ -78,15 +78,27 @@ const APPLE_PICK_FOLDER = [
   'end run',
 ].join('\n');
 
-const WINDOWS_PICK_FOLDER = [
+// Hidden powershell.exe has no visible window, so an unowned dialog opens behind the browser and appears hung.
+// An unshown TopMost Form keeps ownership in-process without compiling C# or disabling another process's window.
+const windowsPicker = (dialogClass: string, configure: readonly string[], onOk: string) => [
   "$ErrorActionPreference = 'Stop'",
   '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
   'Add-Type -AssemblyName System.Windows.Forms',
-  '$dialog = New-Object System.Windows.Forms.FolderBrowserDialog',
+  '$owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }',
+  `$dialog = New-Object System.Windows.Forms.${dialogClass}`,
+  'try {',
+  ...configure.map((line) => `  ${line}`),
+  `  if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) { ${onOk} }`,
+  '} finally {',
+  '  $dialog.Dispose()',
+  '  $owner.Dispose()',
+  '}',
+].join('\n');
+
+const WINDOWS_PICK_FOLDER = windowsPicker('FolderBrowserDialog', [
   'if ($env:HOSTLET_PICK_TITLE) { $dialog.Description = $env:HOSTLET_PICK_TITLE }',
   'if ($env:HOSTLET_PICK_INITIAL -and (Test-Path -LiteralPath $env:HOSTLET_PICK_INITIAL -PathType Container)) { $dialog.SelectedPath = $env:HOSTLET_PICK_INITIAL }',
-  'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Write($dialog.SelectedPath) }',
-].join('\n');
+], '[Console]::Write($dialog.SelectedPath)');
 
 const APPLE_PICK_FILES = `
 function run(argv) {
@@ -104,16 +116,11 @@ function run(argv) {
   }
 }`;
 
-const WINDOWS_PICK_FILES = [
-  "$ErrorActionPreference = 'Stop'",
-  '[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)',
-  'Add-Type -AssemblyName System.Windows.Forms',
-  '$dialog = New-Object System.Windows.Forms.OpenFileDialog',
+const WINDOWS_PICK_FILES = windowsPicker('OpenFileDialog', [
   '$dialog.Title = $env:HOSTLET_PICK_TITLE',
   "$dialog.Multiselect = $env:HOSTLET_PICK_MULTIPLE -eq 'true'",
   'if ($env:HOSTLET_PICK_FILTER) { $dialog.Filter = $env:HOSTLET_PICK_FILTER }',
-  'if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ConvertTo-Json -Compress -InputObject @($dialog.FileNames) }',
-].join('\n');
+], 'ConvertTo-Json -Compress -InputObject @($dialog.FileNames)');
 
 const ps = (command: string, sta = false) =>
   ['-NoLogo', '-NoProfile', '-NonInteractive', ...(sta ? ['-STA'] : []), '-Command', command];

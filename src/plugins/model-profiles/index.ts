@@ -8,7 +8,7 @@ import {
 } from './rules.ts';
 import { createSources, domainOfTopic, resolveHostLink } from './sources.ts';
 import {
-  ProfilesStore, renderProfileDetail, renderProfileMeta, renderProfileSummary,
+  ProfilesStore, renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfileMeta, renderProfilePending, renderProfileSummary,
 } from './storage.ts';
 import {
   EXPIRY_CHECK_MS, RECENT_MODEL_MS, ROLES, SIGNS, WINDOW_DAYS, WINDOW_MS,
@@ -28,6 +28,7 @@ const profileLineSchema = object({
   evidence: { ...array(string), description: '引用的观察记录编号列表' },
   selfDescribed: boolean,
   reason: string,
+  expiredAt: { type: 'number', description: '自动降级时间。原样回传 profiles.get 里的降级行时可带上；只认与已存降级行相同的行，其余忽略' },
 }, ['text']);
 
 const profileLinesSchema = object({
@@ -107,10 +108,10 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       };
 
       const formatRecord = (
-        record: Omit<ProfileRecord, 'meta' | 'summary' | 'detail'>,
+        record: Omit<ProfileRecord, 'meta' | 'summary' | 'detail' | 'caption' | 'card' | 'pending'>,
         bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel),
       ): ProfileRecord => {
-        const clean: Omit<ProfileRecord, 'meta' | 'summary' | 'detail'> = {
+        const clean: Omit<ProfileRecord, 'meta' | 'summary' | 'detail' | 'caption' | 'card' | 'pending'> = {
           key: record.key,
           kind: record.kind,
           ...(record.kind === 'model' ? { families: record.families ?? [] } : {}),
@@ -126,7 +127,8 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         const meta = renderProfileMeta(clean);
         const summary = renderProfileSummary(clean);
         const detail = renderProfileDetail(clean, domainLabel, bootstrapped);
-        return { ...clean, meta, summary, detail };
+        const card = renderProfileCard(clean, domainLabel);
+        return { ...clean, meta, summary, detail, caption: renderProfileCaption(clean), card, pending: renderProfilePending(clean, domainLabel) };
       };
 
       const readBook = () => store.readBook(sourcesAvailability());
@@ -788,6 +790,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
             callerId,
             callerModel,
             now,
+            keepLines: lines === undefined,
           });
 
           const familyTag = kind === 'model'
