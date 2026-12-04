@@ -1,4 +1,4 @@
-import type { When } from 'hostlet/sdk';
+import { describeCondition, evaluateCondition, type When } from 'hostlet/sdk';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,7 +9,7 @@ import { object } from '../src/core/ops.ts';
 import type { CalendarEvent, Run, Task } from '../src/plugins/schedule/index.ts';
 import { combineDaySpan, describeEventSpan, eventCoversDay, readEventReminder, readEventSpan } from '../src/plugins/schedule/events.ts';
 import {
-  describeCondition, evaluateCondition, formatOpArgsSummary, formatResultExcerpt, readTaskNotify,
+  formatOpArgsSummary, formatResultExcerpt, formatStepsSummary, readTaskNotify, readTaskSteps,
 } from '../src/plugins/schedule/notify.ts';
 import { between, describe, lastDue, nextAfter, readWhen } from '../src/plugins/schedule/when.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
@@ -149,8 +149,8 @@ test('wake_later uses a built-in message operation and reaches the requesting me
   const id = await wake(t, topic.id, member.id, 0);
   await until(() => runRows(t.home).some(({ taskId, ok }) => taskId === id && ok), 'the reminder to dispatch');
   const run = (await api(t, 'GET', dayURL())).body.ran.find((row: Run) => row.taskId === id) as RunView;
-  assert.deepEqual([run.by, run.op, run.args.targets, run.outcome], [member.id, 'schedule.remind', [member.id], 'completed']);
-  assert.equal(run.args.from, undefined);
+  assert.deepEqual([run.by, run.op, run.args!.targets, run.outcome], [member.id, 'schedule.remind', [member.id], 'completed']);
+  assert.equal(run.args!.from, undefined);
   assert.match(run.open!, new RegExp('^chat-' + topic.id + '/msg_'));
   assert.match(t.history(topic.id)[0]!, /^reminder: 到你约定的时间了。.*check again/);
   await t.close();
@@ -164,7 +164,7 @@ test('wake_later keeps the floor of its originating turn across a host restart',
   test.after(resume);
   const root = t.say(topic.id, `${mention('ann')} 之后继续\n!say NO_REPLY`).message;
   const id = await wake(t, topic.id, member.id, 60);
-  assert.equal(readTasks(t.home).find((task) => task.id === id)?.args.thread, root.id);
+  assert.equal(readTasks(t.home).find((task) => task.id === id)?.args?.thread, root.id);
   resume();
   await until(() => t.a2a.live(topic.id).length === 0, 'the originating turn to finish');
   await t.close(true);
@@ -556,7 +556,7 @@ test('members can request schedule.create, update, run and run_remove for owner 
   assert.ok(fields.some((f) => f.label === '影响' && /早上 05:00 托业阅读打卡/.test(f.value)));
 
   const created = readTasks(t.home).find((task) => task.about === '每日 05:00 托业打卡')!;
-  assert.deepEqual([created.by, created.topicId, created.args.targets], [ann.id, topic.id, ['owner']]);
+  assert.deepEqual([created.by, created.topicId, created.args?.targets], [ann.id, topic.id, ['owner']]);
 
   // Member proposes schedule.update -> owner approves -> schedule updated.
   await ask('schedule.update', { id: created.id, when: { kind: 'daily', time: '05:30' } });
@@ -898,7 +898,7 @@ test('owner edits normalize new member args to stable IDs while stored args, sta
   const reopened2 = await testHost(t.home, [makeFixture()]);
   suite.after(() => reopened2.close());
   // Neither task was rewritten at startup and both still refuse execution.
-  assert.equal(readTasks(reopened2.home).find((one) => one.id === 'task_stale_alias')!.args.target, '@ghost');
+  assert.equal(readTasks(reopened2.home).find((one) => one.id === 'task_stale_alias')!.args?.target, '@ghost');
   const staleRun2 = await api(reopened2, 'POST', `${taskURL}/task_stale_alias/run`);
   assert.equal(staleRun2.status, 400);
   assert.match(staleRun2.body.error, /成员已经不在了：@ghost/);
@@ -1669,6 +1669,10 @@ test('schedule console view displays conditional notify summaries and silent/mat
           id: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', enabled: true, next: now + 60_000,
           when: { kind: 'every', minutes: 30 }, rule: '每隔 30 分钟',
           notify: { when: { path: 'json.unreadCount', gt: 0 } }, notifySummary: 'json.unreadCount > 0',
+        }, {
+          id: 'task_steps', about: '多步巡检', steps: [{ as: 'ch', op: 'channel.state', args: {} }, { as: 'jb', op: 'instances.jobs', args: {} }],
+          topicId: 'top_1', enabled: true, next: now + 120_000, when: { kind: 'every', minutes: 15 }, rule: '每隔 15 分钟',
+          notify: { when: { path: 'jb.length', equals: 0 } }, notifySummary: 'jb.length === 0',
         }];
       }
       if (path.startsWith('/api/schedule/day?')) {
@@ -1677,12 +1681,16 @@ test('schedule console view displays conditional notify summaries and silent/mat
           events: [],
           ran: [
             { id: 'run_silent', taskId: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', at: now - 10_000, due: now - 10_000, outcome: 'completed', late: false, notified: false },
-            { id: 'run_sent', taskId: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', at: now - 5_000, due: now - 5_000, outcome: 'completed', late: false, notified: true, open: 'chat-top_1/msg_1' },
+            {
+              id: 'run_sent', taskId: 'task_steps', steps: [{ as: 'ch', op: 'channel.state', args: {} }],
+              stepsResult: [{ as: 'ch', op: 'channel.state', ok: true }],
+              topicId: 'top_1', at: now - 5_000, due: now - 5_000, outcome: 'completed', late: false, notified: true, open: 'chat-top_1/msg_1',
+            },
           ],
           due: [],
         };
       }
-      return [{ date, tasks: 1 }];
+      return [{ date, tasks: 2 }];
     },
     shown: () => true,
   });
@@ -1690,8 +1698,223 @@ test('schedule console view displays conditional notify summaries and silent/mat
   await new Promise((resolve) => setTimeout(resolve, 10));
   const vm = schedule.models.hlSchedule();
   assert.match(vm.tasks[0].sub, /notifyWhen:json\.unreadCount > 0/);
+  assert.match(vm.tasks[1].sub, /stepsLabel:2,ch, jb/);
   assert.match(vm.items[0].sub, /notifySilent/);
   assert.ok(vm.items[0].kv.some((row: { k: string; v: string }) => row.k === 'kvNotify' && row.v === 'notifySilent'));
   assert.match(vm.items[1].sub, /notifySent/);
   assert.ok(vm.items[1].kv.some((row: { k: string; v: string }) => row.k === 'kvNotify' && row.v === 'notifySent'));
+  assert.ok(vm.items[1].kv.some((row: { k: string; v: string }) => row.k === 'kvSteps' && row.v.includes('ch(channel.state): stepOk')));
+  assert.match(vm.items[1].argsText, /channel\.state/);
+});
+
+test('multi-step schedule tasks compose multiple ops sequentially, evaluate cross-op conditions, abort on failure, and enforce G1 boundaries', async (suite) => {
+  // Unit validation for readTaskSteps and formatStepsSummary.
+  const parsed = readTaskSteps([
+    { as: ' channel ', op: ' channel.state ' },
+    { as: 'jobs', op: 'instances.jobs', args: { running: true } },
+  ]);
+  assert.deepEqual(parsed, [
+    { as: 'channel', op: 'channel.state', args: {} },
+    { as: 'jobs', op: 'instances.jobs', args: { running: true } },
+  ]);
+  assert.match(formatStepsSummary(parsed), /按序执行 2 步：1\. \[channel\] channel\.state → 2\. \[jobs\] instances\.jobs/);
+  for (const bad of [
+    [],
+    Array.from({ length: 6 }, (_, i) => ({ as: `s${i}`, op: 'host.status' })),
+    [{ as: 'dup', op: 'host.status' }, { as: 'dup', op: 'topics.list' }],
+    [{ as: 'bad.name', op: 'host.status' }],
+    [{ as: '1bad', op: 'host.status' }],
+    [{ as: '__proto__', op: 'host.status' }],
+    [{ as: 'a', op: '' }],
+    [{ as: 'a', op: 'host.status', args: [] }],
+  ]) {
+    assert.throws(() => readTaskSteps(bad as never), `refused steps: ${JSON.stringify(bad)}`);
+  }
+
+  let channelLive: string[] = ['turn_1'];
+  let activeJobs: string[] = [];
+  let unreadCount = 2;
+  let failStep2 = false;
+  let step3Calls = 0;
+  const stepsFixture: Plugin = {
+    name: 'steps_fixture',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('steps_fixture', '多步组合测试'));
+      ctx.effect(entry.op({
+        name: 'steps_fixture.channel', about: '模拟频道状态',
+        input: object({}), http: ['GET', '/api/steps_fixture/channel'], agent: true,
+        run: () => ({ live: channelLive }),
+      }));
+      ctx.effect(entry.op({
+        name: 'steps_fixture.jobs', about: '模拟后台任务列表',
+        input: object({ who: { type: 'string', member: true } }), http: ['POST', '/api/steps_fixture/jobs'], agent: true,
+        run: () => {
+          if (failStep2) throw new Error('jobs rpc down');
+          return activeJobs;
+        },
+      }));
+      ctx.effect(entry.op({
+        name: 'steps_fixture.mcp', about: '模拟外部 MCP 查询',
+        input: object({ tool: { type: 'string' } }), http: ['POST', '/api/steps_fixture/mcp'], agent: true,
+        run: () => {
+          step3Calls++;
+          return { ok: true, isError: false, text: JSON.stringify({ unreadCount }), json: { unreadCount } };
+        },
+      }));
+    },
+  };
+
+  const t = await testHost(undefined, [stepsFixture]);
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '多步巡检主题', defaultMember: ann.id });
+  t.topics.update(topic.id, { members: [ann.id, bob.id] });
+
+  // Mutual exclusivity & invalid shapes.
+  assert.equal((await api(t, 'POST', taskURL, { when: nextHour(), topicId: topic.id, op: 'host.status', steps: [{ as: 'a', op: 'host.status' }] })).status, 400);
+  assert.equal((await api(t, 'POST', taskURL, { when: nextHour(), topicId: topic.id, steps: [{ as: 'a', op: 'host.status' }], args: {} })).status, 400);
+  assert.equal((await api(t, 'POST', taskURL, { when: nextHour(), topicId: topic.id })).status, 400);
+  assert.equal((await api(t, 'POST', taskURL, {
+    when: nextHour(), topicId: topic.id,
+    steps: [{ as: 'r', op: 'schedule.remind', args: { id: topic.id, content: 'hi' } }],
+    notify: { when: { truthy: true } },
+  })).status, 400);
+
+  const task = await create(t, {
+    topicId: topic.id,
+    about: '零-token 防挂起与未读巡检',
+    steps: [
+      { as: 'channel', op: 'steps_fixture.channel' },
+      { as: 'jobs', op: 'steps_fixture.jobs', args: {} },
+      { as: 'mcp', op: 'steps_fixture.mcp', args: { tool: 'unread' } },
+    ],
+    notify: {
+      when: {
+        all: [
+          { path: 'channel.live.length', equals: 0 },
+          { path: 'jobs.length', equals: 0 },
+          { path: 'mcp.json.unreadCount', gt: 0 },
+        ],
+      },
+      content: '当前空闲且有未读项，请接手处理',
+      targets: ['@ann'],
+    },
+  });
+  assert.equal(task.op, undefined);
+  assert.equal(task.steps?.length, 3);
+
+  t.a2a.hold(true);
+  // 1. Unmatched (channel.live has 1 item) -> silent, 0 messages, stepsResult has 3 ok entries.
+  const silent = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(silent.status, 200, JSON.stringify(silent.body));
+  assert.equal(silent.body.notified, false);
+  assert.equal(silent.body.stepsResult.length, 3);
+  assert.equal(silent.body.stepsResult.every((s: { ok: boolean }) => s.ok), true);
+  assert.equal(t.messages.page(topic.id).length, 0);
+
+  // 2. Matched (channel.live empty, jobs empty, unreadCount = 2) -> notifies topic with aggregated excerpt.
+  channelLive = [];
+  const matched = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(matched.status, 200, JSON.stringify(matched.body));
+  assert.equal(matched.body.notified, true);
+  assert.match(matched.body.open, new RegExp(`^chat-${topic.id}/msg_`));
+  const msgs = t.messages.page(topic.id);
+  assert.equal(msgs.length, 1);
+  assert.equal(msgs[0]!.content, '当前空闲且有未读项，请接手处理');
+  assert.equal(msgs[0]!.parts[0]!.type, 'excerpt');
+  assert.match((msgs[0]!.parts[0] as { text: string }).text, /unreadCount/);
+
+  // 3. Step 2 fails -> stops immediately without running step 3, records partial stepsResult, no notify sent.
+  const beforeStep3 = step3Calls;
+  failStep2 = true;
+  const failed = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(failed.status, 400);
+  assert.match(failed.body.error, /步骤 2（jobs · steps_fixture\.jobs）失败：jobs rpc down/);
+  assert.equal(step3Calls, beforeStep3, 'step 3 must not execute after step 2 fails');
+  assert.equal(t.messages.page(topic.id).length, 1);
+  const failedRun = runRows(t.home).at(-1)!;
+  assert.deepEqual(failedRun.stepsResult?.map((s) => [s.as, s.ok]), [['channel', true], ['jobs', false]]);
+
+  // 4. PATCH mode switching and invalid top-level args on multi-step task.
+  assert.equal((await api(t, 'PATCH', `${taskURL}/${task.id}`, { args: { bad: true } })).status, 400);
+  const switchedToSingle = await api(t, 'PATCH', `${taskURL}/${task.id}`, { op: 'steps_fixture.channel', args: {} });
+  assert.equal(switchedToSingle.status, 200, JSON.stringify(switchedToSingle.body));
+  assert.equal(switchedToSingle.body.op, 'steps_fixture.channel');
+  assert.equal(switchedToSingle.body.steps, undefined);
+  const switchedBack = await api(t, 'PATCH', `${taskURL}/${task.id}`, {
+    steps: [{ as: 'channel', op: 'steps_fixture.channel' }],
+  });
+  assert.equal(switchedBack.status, 200, JSON.stringify(switchedBack.body));
+  assert.equal(switchedBack.body.op, undefined);
+  assert.equal(switchedBack.body.steps.length, 1);
+
+  // 5. Member G1 enforcement, approval card step listing, bind snapshot on step member arg, and non-author protection.
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ask = (member: typeof ann, op: string, args: object) =>
+    entry.say(op, args, { member, topicId: topic.id, why: '配置多步组合巡检' }) as Promise<string>;
+  const approveCard = async (cardId: string) => {
+    const msg = cards.get(cardId)!;
+    const card = msg.parts[0] as { rev: number };
+    cards.answer(cardId, 'owner', { rev: card.rev, approved: true });
+    await until(() => !!(cards.get(cardId)!.parts[0] as { outcome?: { ok: boolean } }).outcome, 'card outcome');
+    return (cards.get(cardId)!.parts[0] as { outcome: { ok: boolean; text?: string } }).outcome;
+  };
+
+  await assert.rejects(
+    ask(ann, 'schedule.create', {
+      when: { kind: 'every', minutes: 10 },
+      steps: [{ as: 'ok', op: 'steps_fixture.channel' }, { as: 'bad', op: 'channel.send', args: { id: topic.id, content: 'x' } }],
+    }),
+    /只能由人在控制台执行/,
+  );
+  await assert.rejects(
+    ask(ann, 'schedule.create', {
+      when: { kind: 'every', minutes: 10 },
+      steps: [{ as: 'ok', op: 'steps_fixture.channel' }, { as: 'bad', op: 'topics.restore', args: { id: topic.id } }],
+    }),
+    /当前需要审批/,
+  );
+
+  await ask(ann, 'schedule.create', {
+    when: { kind: 'every', minutes: 15 },
+    about: '成员多步巡检',
+    steps: [
+      { as: 'channel', op: 'steps_fixture.channel' },
+      { as: 'jobs', op: 'steps_fixture.jobs', args: { who: '@bob' } },
+    ],
+    notify: { when: { path: 'channel.live.length', equals: 0 }, content: '空闲提醒', targets: ['@ann'] },
+  });
+  const card = cards.pending({ topicId: topic.id }).at(-1)!;
+  const cardText = ((card.parts[0] as { items?: { fields?: { label: string; value: string }[] }[] }).items ?? [])
+    .flatMap((item) => item.fields ?? []).map((f) => `${f.label}:${f.value}`).join('\n');
+  assert.match(cardText, /按序执行 2 步/);
+  assert.match(cardText, /\[channel\] steps_fixture\.channel/);
+  assert.match(cardText, /\[jobs\] steps_fixture\.jobs/);
+  assert.match(cardText, /channel\.live\.length === 0/);
+  const okOutcome = await approveCard(card.id);
+  assert.equal(okOutcome.ok, true, okOutcome.text);
+  const memberTask = readTasks(t.home).find((one) => one.by === ann.id && one.steps?.length === 2)!;
+  assert.equal(memberTask.steps![1]!.args.who, bob.id, 'step member arg is normalized to stable member ID');
+
+  await assert.rejects(
+    ask(bob, 'schedule.update', { id: memberTask.id, steps: [{ as: 'c', op: 'steps_fixture.channel' }] }),
+    /不能修改他人或机主任务的执行操作/,
+  );
+
+  // Rebinding @bob while a multi-step card is pending invalidates the bind snapshot.
+  await ask(ann, 'schedule.create', {
+    when: { kind: 'every', minutes: 20 },
+    steps: [{ as: 'jobs', op: 'steps_fixture.jobs', args: { who: '@bob' } }],
+  });
+  const pendingStepCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  t.members.save({ id: bob.id, name: 'Bob', handle: 'bob_prev', adapter: 'echo' });
+  const imp = t.members.save({ name: 'Imp', handle: 'bob', adapter: 'echo' });
+  t.topics.update(topic.id, { members: [ann.id, bob.id, imp.id] });
+  const rebindOutcome = await approveCard(pendingStepCard.id);
+  assert.equal(rebindOutcome.ok, false);
+  assert.match(rebindOutcome.text!, /批准的对象已经变了/);
 });

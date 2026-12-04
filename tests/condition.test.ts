@@ -99,6 +99,9 @@ test('readCondition validates leaf, all/any/not nesting, unknown keys, depth, an
     { exists: 'yes' },
     { matches: '[bad' },
     { matches: 'a'.repeat(257) },
+    { matches: '(a+)+' },
+    { matches: '([a-z]+)*' },
+    { matches: '(a{1,5}){2,}' },
     { all: [] },
     { any: [] },
     { all: [{ path: 'a' }], any: [{ path: 'b' }] },
@@ -156,6 +159,9 @@ test('evaluateCondition handles exists, truthy, comparisons, contains, matches, 
   assert.equal(evaluateCondition(payload, { path: 'json.items[0].labels', contains: 'p0' }), false);
   assert.equal(evaluateCondition(payload, { path: 'text', contains: 'PR-42' }), true);
   assert.equal(evaluateCondition(payload, { path: 'text', matches: 'PR-\\d+' }), true);
+  assert.equal(evaluateCondition({ text: 'errwarnerr' }, { path: 'text', matches: '^(?:err|warn)+$' }), true);
+  assert.equal(evaluateCondition({ text: `${'a'.repeat(4096)}NEEDLE` }, { path: 'text', matches: 'NEEDLE' }), false, 'matches only inspects the bounded prefix');
+  assert.equal(evaluateCondition({ text: `${'a'.repeat(4000)}NEEDLE` }, { path: 'text', matches: 'NEEDLE' }), true);
   assert.equal(evaluateCondition(payload, { path: 'json.nil', equals: null }), true);
   assert.equal(evaluateCondition(payload, { path: 'json.muted', notEquals: true }), true);
   assert.equal(evaluateCondition(payload, { not: { path: 'isError', equals: true } }), true);
