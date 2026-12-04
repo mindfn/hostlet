@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx98ujal8ab7f057",
+  "plan": "plan_mx96mhk37d9b36cf",
+  "commit": "c546ceda433bf2e8ba9ff19b1cb32f56781595f6",
+  "intent": "473f628e7f6b1fa0586d0d6c",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796404643238,
+      "turnId": "turn_mx98um4669ff19e2",
+      "approved": true,
+      "text": "复核 c546ceda：四态（pending/snoozed/idle/holding）与 RFC 最终版一致；later 不动 deadline，到点 pending→idle，删除通知不动计划，提醒点 120/60/30/15 重发，按钮四个，force 只在收尾/超时显示，host.restart_choose 只开给人。tsc 通过，我在 c546ceda 上复跑 restart/restart-scope/console-navigation 283/283；全量采信 Dex 同一提交 1239/1240（1 skip）+ SDK 8/8 与 4471 实测。",
+      "values": {
+        "tests": "passed",
+        "highlight": "计划状态（stage/deadline/remindAt）与通知分离，快照同时供收件箱和 GET，顺带收掉 RS1。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1243",
+    "ℹ pass 1242",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
