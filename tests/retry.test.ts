@@ -5,6 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { get, type IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { json } from 'node:stream/consumers';
 import { test } from 'node:test';
 import type { LiveTurn, QueuedRetry, TurnRecord, Unread } from '../src/core/a2a.ts';
@@ -559,9 +560,13 @@ test('retry is refused for an ineligible reply or when the host cannot start it'
   await refused(other.id, first, 404, /没有这条成员回合的回复/);
   await refused(topic.id, message.id, 404, /没有这条成员回合的回复/);
   t.a2a.hold(true);
-  await refused(topic.id, first, 409, /宿主正在等待重启/);
-  t.a2a.hold(false);
+  const held = await postRetry(t, topic.id, first);
+  assert.equal(held.status, 200);
+  assert.equal(((await held.json()) as { queued?: unknown }).queued !== undefined, true);
+  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).length, 1);
   t.members.save({ ...ann, enabled: false });
+  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).length, 0);
+  t.a2a.hold(false);
   await refused(topic.id, first, 409, /停用/);
   t.members.save({ ...ann, enabled: true });
   t.config.set('settings', 'a2a.autoAllow', false);
@@ -579,6 +584,210 @@ test('retry is refused for an ineligible reply or when the host cannot start it'
   t.messages.remove(last, owner.id);
   await refused(topic.id, last, 404, /没有这条成员回合的回复/);
   assert.equal((await postRetry(t, topic.id, first, running.turnId)).status, 409);
+  await t.close();
+});
+
+
+test('a retry requested during a host hold queues once and starts when the hold lifts', async () => {
+  const calls: ControlledCall[] = [];
+  const t = await testHost(undefined, [controlledTurns(calls)]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'held retry' });
+  t.say(topic.id, `${mention('ann')} RETRY AFTER HOLD`);
+  await until(() => calls.length === 1, 'original delivery');
+  endTurn(calls[0]!, 'failed', 'partial');
+  const failed = t.a2a.turns(topic.id)[0]!;
+
+  t.a2a.hold(true);
+  const response = await postRetry(t, topic.id, failed.replyId, failed.id);
+  assert.equal(response.status, 200);
+  const body = await response.json() as { queued: QueuedRetry; mode: string };
+  assert.equal(body.mode, 'replay');
+  assert.equal(body.queued.replyId, failed.replyId);
+  assert.equal(body.queued.turnId, failed.id);
+  assert.deepEqual(t.a2a.queuedRetries(topic.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [{ replyId: failed.replyId, turnId: failed.id }]);
+  assert.equal(calls.length, 1, 'no turn starts while the host is held');
+
+  const repeated = await postRetry(t, topic.id, failed.replyId, failed.id);
+  assert.equal(repeated.status, 200);
+  assert.deepEqual(await repeated.json(), body, 'the same attempt returns the same queued item');
+  assert.equal(calls.length, 1);
+
+  t.a2a.hold(false);
+  await until(() => calls.length === 2, 'the queued retry to start after the hold');
+  const running = t.a2a.live(topic.id)[0]!;
+  assert.equal(running.messageId, failed.replyId);
+  assert.notEqual(running.turnId, failed.id);
+  assert.match(calls[1]!.input.text, /上一轮未能完成/);
+  endTurn(calls[1]!, 'completed', 'finished after hold');
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the queued retry to finish');
+  assert.equal(t.a2a.turns(topic.id).length, 2, 'the queued retry starts exactly once');
+  assert.deepEqual(t.a2a.queuedRetries(topic.id, owner.id), []);
+  await t.close();
+});
+
+test('a retry queued during a host hold survives restart and runs once on the original reply', async () => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'held retry restart' });
+  t.say(topic.id, `${mention('ann')} SURVIVE RESTART`);
+  await until(() => calls.length === 1, 'original delivery');
+  endTurn(calls[0]!, 'failed', 'partial');
+  const failed = t.a2a.turns(topic.id)[0]!;
+  t.a2a.hold(true);
+  assert.ok('queued' in t.a2a.retry(topic.id, failed.replyId, failed.id));
+  const home = t.home;
+  await t.close(true);
+
+  t = await testHost(home, [adapter]);
+  await until(() => calls.length === 2, 'the persisted retry to start after startup', 8000);
+  const running = t.a2a.live(topic.id)[0]!;
+  assert.equal(running.messageId, failed.replyId);
+  assert.notEqual(running.turnId, failed.id);
+  endTurn(calls[1]!, 'completed', 'finished after restart');
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the persisted retry to finish');
+  assert.equal(t.a2a.turns(topic.id).length, 2, 'the persisted retry starts exactly once');
+  assert.equal((t.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM a2a_retries').get() as { count: number }).count, 0);
+  assert.deepEqual(t.a2a.queuedRetries(topic.id, owner.id), []);
+  await t.close();
+});
+
+test('a retry queued while a member is busy survives restart and runs once', async () => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'busy retry restart' });
+  t.say(topic.id, `${mention('ann')} BUSY QUEUED RETRY`);
+  await until(() => calls.length === 1, 'original delivery');
+  endTurn(calls[0]!, 'failed', 'partial');
+  const failed = t.a2a.turns(topic.id)[0]!;
+  t.say(topic.id, `${mention('ann')} KEEP MEMBER BUSY`);
+  await until(() => calls.length === 2, 'the blocking turn');
+  assert.ok('queued' in t.a2a.retry(topic.id, failed.replyId, failed.id));
+
+  t.a2a.hold(true);
+  endTurn(calls[1]!, 'completed', 'busy work done');
+  await until(() => t.a2a.live(topic.id).length === 0, 'the blocking turn to finish while held');
+  assert.equal(calls.length, 2, 'the queued retry does not start during the hold');
+  const home = t.home;
+  await t.close(true);
+
+  t = await testHost(home, [adapter]);
+  await until(() => calls.length === 3, 'the busy-time queued retry to start after startup', 8000);
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, failed.replyId);
+  assert.match(calls[2]!.input.text, /BUSY QUEUED RETRY/);
+  endTurn(calls[2]!, 'completed', 'queued retry done');
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the busy-time queued retry to finish');
+  assert.equal(t.a2a.turns(topic.id).filter(({ replyId }) => replyId === failed.replyId).length, 2, 'the busy-time retry starts exactly once');
+  assert.equal((t.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM a2a_retries').get() as { count: number }).count, 0);
+  await t.close();
+});
+
+
+test('an accepted retry survives an aborted turn-opening transaction and restart', async () => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'aborted retry open' });
+  t.say(topic.id, `${mention('ann')} RETRY AFTER ABORTED OPEN`);
+  await until(() => calls.length === 1, 'original delivery');
+  endTurn(calls[0]!, 'failed', 'partial');
+  const failed = t.a2a.turns(topic.id)[0]!;
+  t.a2a.hold(true);
+  assert.ok('queued' in t.a2a.retry(topic.id, failed.replyId, failed.id));
+  const rows = () => (t.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM a2a_retries').get() as { count: number }).count;
+  assert.equal(rows(), 1);
+
+  t.host.runtime.get('store').db.exec(`
+    CREATE TEMP TRIGGER review_abort_turn BEFORE INSERT ON a2a_turns
+    BEGIN SELECT RAISE(ABORT, 'review: failed to persist replacement turn'); END;
+  `);
+  t.a2a.hold(false);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(t.messages.stored(failed.replyId)?.turnId, failed.id, 'turn-opening transaction rolled back');
+  assert.equal(t.a2a.turns(topic.id).length, 1, 'no replacement turn was written');
+  assert.equal(t.a2a.queuedRetries(topic.id, owner.id).length, 1, 'the request remains queued in memory');
+  assert.equal(rows(), 1, 'the request remains persisted');
+  const home = t.home;
+  await t.close(true);
+
+  t = await testHost(home, [adapter]);
+  await until(() => calls.length === 2, 'retry delivered after restart', 5000);
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, failed.replyId);
+  endTurn(calls[1]!, 'completed', 'recovered after rollback');
+  await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the retried turn to finish');
+  assert.equal(t.a2a.turns(topic.id).length, 2);
+  assert.equal(rows(), 0);
+  await t.close();
+});
+
+test('a backwards clock correction does not reverse persisted FIFO retries', async (ctx) => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'FIFO despite clock correction' });
+  const failOnce = async (text: string) => {
+    const count = calls.length;
+    t.say(topic.id, `${mention('ann')} ${text}`);
+    await until(() => calls.length === count + 1, text);
+    endTurn(calls.at(-1)!, 'failed', text);
+    return t.a2a.turns(topic.id)[0]!;
+  };
+  const first = await failOnce('FIRST REQUESTED');
+  const second = await failOnce('SECOND REQUESTED');
+  t.a2a.hold(true);
+  const timestamp = Date.now();
+  const at = ctx.mock.method(Date, 'now', () => timestamp);
+  assert.ok('queued' in t.a2a.retry(topic.id, first.replyId, first.id));
+  at.mock.mockImplementation(() => timestamp - 5000);
+  assert.ok('queued' in t.a2a.retry(topic.id, second.replyId, second.id));
+  at.mock.restore();
+  const replyIds = () => t.a2a.queuedRetries(topic.id, owner.id).map(({ replyId }) => replyId);
+  assert.deepEqual(replyIds(), [first.replyId, second.replyId]);
+  const home = t.home;
+  await t.close(true);
+
+  t = await testHost(home, [adapter]);
+  assert.deepEqual(replyIds(), [first.replyId, second.replyId]);
+  await until(() => calls.length === 3, 'first retry after restart', 5000);
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, first.replyId);
+  endTurn(calls[2]!, 'completed', 'first done');
+  await until(() => calls.length === 4, 'second retry after the first');
+  assert.equal(t.a2a.live(topic.id)[0]?.messageId, second.replyId);
+  endTurn(calls[3]!, 'completed', 'second done');
+  await t.close();
+});
+
+test('a persisted retry whose reply was replaced while the host was down is discarded at startup', async () => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  let t = await testHost(undefined, [adapter]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topic = t.topics.create({ title: 'stale persisted retry' });
+  t.say(topic.id, `${mention('ann')} STALE RETRY`);
+  await until(() => calls.length === 1, 'original delivery');
+  endTurn(calls[0]!, 'failed', 'partial');
+  const failed = t.a2a.turns(topic.id)[0]!;
+  t.a2a.hold(true);
+  assert.ok('queued' in t.a2a.retry(topic.id, failed.replyId, failed.id));
+  const home = t.home;
+  await t.close(true);
+
+  const db = new DatabaseSync(join(home, 'hostlet.db'));
+  db.prepare('UPDATE messages SET turn_id = ? WHERE id = ?').run('replacement-turn', failed.replyId);
+  db.close();
+
+  t = await testHost(home, [adapter]);
+  assert.equal((t.host.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM a2a_retries').get() as { count: number }).count, 0);
+  assert.deepEqual(t.a2a.queuedRetries(topic.id, owner.id), []);
+  await new Promise((resolve) => setTimeout(resolve, 1700));
+  assert.equal(calls.length, 1, 'the stale queued retry never starts');
+  assert.equal(t.a2a.turns(topic.id).length, 1);
   await t.close();
 });
 

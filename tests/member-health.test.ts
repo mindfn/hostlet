@@ -248,18 +248,18 @@ test('queued retries withdraw only their own member actions', async (test) => {
       assert.equal(t.members.get(ann.id)?.enabled, true);
 
       if (restart) {
+        await until(() => t.a2a.turns(b.id, { memberId: ann.id }).find(({ replyId }) => replyId === second.replyId)?.status === 'completed',
+          'the independent retry to finish before restart');
+        assert.equal(healthCard(t, ann), undefined);
         const home = t.home;
         await t.close(true);
         release();
         t = await testHost(home);
-        assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id), []);
+        assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [attempt]);
         assert.equal(t.messages.get(first.replyId)?.turnId, first.id);
-        assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [attempt] });
-        assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [attempt] });
-        assert.equal((await board()).activity?.kind, 'blocked');
+        assert.equal(healthCard(t, ann), undefined, 'the persisted queued retry does not return to the card');
+        assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
         await until(() => t.messages.get(blocker.messageId)?.status === 'completed', 'the interrupted blocker resumes', 8000);
-        const accepted = await api(t, 'POST', path + '/retry', firstRetry);
-        assert.deepEqual(accepted.started, [first.replyId]);
       } else {
         release();
       }
