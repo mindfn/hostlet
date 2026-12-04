@@ -165,6 +165,122 @@ test('agy refuses append during the first prompt backoff and accepts it after re
   assert.equal(Object.values(outside.kept())[0]!.heard.length, 3);
 });
 
+test('ACP refuses append locally while a permission request is pending and delivers it on the next turn', async (test) => {
+  const outside = scene(() => ({}));
+  let attemptedAppend = false;
+  const t = await testHost(undefined, [{
+    name: 'test-append-probe',
+    start(ctx) {
+      ctx.hook('turn.init', ({ append }) => {
+        if (append) attemptedAppend = true;
+        return undefined;
+      });
+    },
+  }]);
+  test.after(() => t.close());
+  const member = t.members.save({ name: 'Gemini', handle: 'gemini', adapter: 'agy', options: { command: fakeAgyCommand() } });
+  const topic = t.topics.create({ title: 'ACP permission append guard' }).id;
+  const cards = t.host.runtime.get('cards');
+  t.config.set('settings', 'a2a.autoAllow', false);
+  const first = t.say(topic, `${mention(member.handle)} confirm\n!acp-ask`).message;
+  await until(() => cards.pending({ topicId: topic }).length === 1, 'an ACP permission request');
+  const firstTurnId = t.a2a.turns(topic)[0]!.id;
+  await assert.rejects(t.instances.append(topic, member.id, { turnId: firstTurnId, text: 'Direct append during permission' }), /等待权限确认/);
+
+  const followUp = t.a2a.send({
+    topicId: topic, from: { kind: 'member', id: 'owner' }, content: `${mention(member.handle)} Follow up during permission`, replyTo: first.id,
+  }).message;
+  await until(() => attemptedAppend, 'a2a to attempt appending the follow-up while permission is pending');
+  // Let the refused append settle before answering the permission card.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(Object.values(outside.kept())[0]!.heard.length, 1, 'no second prompt should be sent while a permission card is open');
+  assert.ok(t.a2a.unread(topic).some((u) => u.messageId === followUp.id));
+  assert.deepEqual(t.a2a.live(topic)[0]?.read, [first.id]);
+
+  const [source] = cards.pending({ topicId: topic });
+  const [ask] = source!.parts;
+  assert.ok(ask?.type === 'card');
+  cards.answer(source!.id, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['once'] });
+
+  await until(() => t.a2a.turns(topic).filter((turn) => turn.endedAt).length === 2, 'both turns to complete');
+  const [turn2, turn1] = t.a2a.turns(topic);
+  assert.equal(turn1!.status, 'completed');
+  assert.deepEqual(t.messages.get(turn1!.replyId)!.read, [first.id]);
+  assert.equal(t.messages.get(turn1!.replyId)!.content, 'permission: once');
+  assert.equal(turn2!.status, 'completed');
+  assert.deepEqual(t.messages.get(turn2!.replyId)!.read, [followUp.id]);
+  assert.equal(t.a2a.unread(topic).length, 0);
+});
+
+test('agy append refused by client RPC error keeps message unread, preserves primary turn completion and @ dispatch', async (test) => {
+  const { t, topic, member, turns, say, saw, events, outside, first } = await supersedeScene(test, 'refuse');
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  await until(() => saw('Started the first request.'), 'the first agy prompt to stream');
+  const followUp = say('Background completion arriving during permission race', first.id);
+  await until(() => Object.values(outside.kept())[0]!.heard.length === 2, 'the client to receive and reject the appended prompt');
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(t.a2a.unread(topic).some((u) => u.messageId === followUp.id), 'the rejected append stays unread');
+  assert.equal(turns().length, 1);
+  assert.equal(turns()[0]?.status, 'running');
+  assert.deepEqual(t.a2a.live(topic)[0]?.read, [first.id]);
+  assert.equal(events.filter((event) => event.type === 'turn_end').length, 0);
+
+  outside.release();
+  await until(
+    () => turns().filter((turn) => turn.memberId === member.id && turn.endedAt).length === 2
+      && turns().some((turn) => turn.memberId === bob.id && turn.status === 'completed'),
+    'primary turn to complete, @bob to be dispatched, and rejected follow-up to run on next turn',
+  );
+
+  const [turn2, turn1] = turns().filter((turn) => turn.memberId === member.id);
+  assert.equal(turn1!.status, 'completed');
+  assert.equal(turn1!.error, null);
+  assert.equal(turn1!.usage?.inputTokens, 125);
+  const reply1 = t.messages.get(turn1!.replyId)!;
+  assert.equal(reply1.terminal, undefined);
+  assert.deepEqual(reply1.read, [first.id]);
+  assert.match(reply1.content, /@bob please take over\.\nFinished primary request\./);
+
+  const bobTurn = turns().find((turn) => turn.memberId === bob.id);
+  assert.equal(bobTurn?.status, 'completed');
+  assert.deepEqual(t.messages.get(bobTurn!.replyId)!.read, [reply1.id]);
+
+  assert.equal(turn2!.status, 'completed');
+  assert.deepEqual(t.messages.get(turn2!.replyId)!.read, [followUp.id]);
+  assert.equal(t.a2a.unread(topic).length, 0);
+});
+
+test('agy recovers from a refused append and accepts a later append within the same turn', async (test) => {
+  const { t, topic, member, turns, say, saw, outside, first } = await supersedeScene(test, 'refuse-then-accept');
+  await until(() => saw('Started the first request.'), 'the first agy prompt to stream');
+  const turnId = turns()[0]!.id;
+  await assert.rejects(
+    t.instances.append(topic, member.id, { turnId, text: 'First append hits permission race' }),
+    /waiting for a permission or question answer/,
+  );
+  assert.equal(turns()[0]?.status, 'running');
+
+  const second = say('Second append after permission clears', first.id);
+  await until(() => saw('Continued after append 1.'), 'the subsequent append to supersede normally');
+  outside.release();
+  await until(() => !!turns()[0]?.endedAt, 'the superseded turn to complete');
+  assert.equal(turns().length, 1);
+  const [turn] = turns();
+  assert.equal(turn!.status, 'completed');
+  assert.deepEqual(t.messages.get(turn!.replyId)!.read, [first.id, second.id]);
+  assert.equal(turn!.usage?.inputTokens, 432);
+});
+
+test('stopping an agy instance rejects an in-flight supersede append without hanging', async (test) => {
+  const { t, topic, member, turns, saw } = await supersedeScene(test, 'hang-append');
+  await until(() => saw('Started the first request.'), 'the first agy prompt to stream');
+  const turnId = turns()[0]!.id;
+  const pending = t.instances.append(topic, member.id, { turnId, text: 'Append interrupted by stop' });
+  await t.instances.stop({ topicId: topic, memberId: member.id }, { force: true });
+  await assert.rejects(pending, /这一轮已结束/);
+  await until(() => turns()[0]?.status === 'canceled', 'the stopped turn to settle as canceled');
+});
+
 const at = (minutes: number) => new Date(Date.UTC(2026, 10, 23, 10, minutes)).toISOString();
 
 test('ACP permission requests expose tool facts to a person and auto-allow replies over the protocol', async () => {

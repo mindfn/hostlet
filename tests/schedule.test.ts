@@ -8,6 +8,9 @@ import { address } from '../src/core/address.ts';
 import { object } from '../src/core/ops.ts';
 import type { CalendarEvent, Run, Task } from '../src/plugins/schedule/index.ts';
 import { combineDaySpan, describeEventSpan, eventCoversDay, readEventReminder, readEventSpan } from '../src/plugins/schedule/events.ts';
+import {
+  describeCondition, evaluateCondition, formatOpArgsSummary, formatResultExcerpt, readTaskNotify,
+} from '../src/plugins/schedule/notify.ts';
 import { between, describe, lastDue, nextAfter, readWhen } from '../src/plugins/schedule/when.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { mention, pauseTurnInput, testHost, until } from './helpers.ts';
@@ -1324,4 +1327,371 @@ test('keyed upsert and edit paths reschedule relative reminders uniformly, re-ar
 
   mock.timers.reset();
   await t.close();
+});
+
+test('notify condition parsing, safe path evaluation, and formatting handle leaf and compound rules', () => {
+  assert.equal(readTaskNotify(null), undefined);
+  assert.equal(readTaskNotify(undefined), undefined);
+
+  const simple = readTaskNotify({
+    when: { path: ' json.unreadCount ', gt: 0 },
+    content: '  有未读评论  ',
+    targets: [' @ann '],
+    thread: ' msg_head ',
+  })!;
+  assert.deepEqual(simple, {
+    when: { path: 'json.unreadCount', gt: 0 },
+    content: '有未读评论',
+    targets: ['@ann'],
+    thread: 'msg_head',
+  });
+  assert.equal(describeCondition(simple.when), 'json.unreadCount > 0');
+
+  const compound = readTaskNotify({
+    when: { any: [{ path: 'json.items[0].count', gt: 0 }, { not: { path: 'ok', equals: true } }] },
+    targets: [],
+    includeResult: false,
+  })!;
+  assert.deepEqual(compound, {
+    when: { any: [{ path: 'json.items[0].count', gt: 0 }, { not: { path: 'ok', equals: true } }] },
+    includeResult: false,
+  });
+  assert.equal(describeCondition(compound.when), 'json.items[0].count > 0 或 非 (ok === true)');
+
+  for (const bad of [
+    { when: {} },
+    { when: { path: '' } },
+    { when: { path: 'a..b' } },
+    { when: { path: '__proto__.polluted' } },
+    { when: { path: 'json.constructor' } },
+    { when: { path: 'json.prototype' } },
+    { when: { gt: Number.NaN } },
+    { when: { matches: '[unclosed' } },
+    { when: { matches: 'a'.repeat(300) } },
+    { when: { all: [] } },
+    { when: { any: [], path: 'x' } },
+    { when: { all: [{ path: 'a' }], any: [{ path: 'b' }] } },
+    { when: { all: [{ path: 'a' }], gt: 0 } },
+    { when: { path: 'a' }, targets: [''] },
+  ]) {
+    assert.throws(() => readTaskNotify(bad as never), `refused: ${JSON.stringify(bad)}`);
+  }
+
+  const payload = {
+    ok: true,
+    isError: false,
+    text: '{"unreadCount":2,"items":["a","b"]}',
+    json: { unreadCount: 2, emptyArr: [], emptyObj: {}, blank: '   ', items: ['a', 'b'], zero: 0, flag: false, nil: null },
+  };
+  assert.equal(evaluateCondition(payload, { path: 'json.unreadCount', gt: 0 }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.unreadCount', gt: 2 }), false);
+  assert.equal(evaluateCondition(payload, { path: 'json.unreadCount', gte: 2, lte: 5 }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.items.length', gt: 1 }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.items[0]', equals: 'a' }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.items', contains: 'b' }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.items', contains: 'z' }), false);
+  assert.equal(evaluateCondition(payload, { path: 'text', contains: 'unreadCount' }), true);
+  assert.equal(evaluateCondition(payload, { path: 'text', matches: '"unreadCount":\\d+' }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.emptyArr' }), false);
+  assert.equal(evaluateCondition(payload, { path: 'json.emptyObj' }), false);
+  assert.equal(evaluateCondition(payload, { path: 'json.blank' }), false);
+  assert.equal(evaluateCondition(payload, { path: 'json.zero', equals: 0 }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.zero' }), false);
+  assert.equal(evaluateCondition(payload, { path: 'json.nil', equals: null }), true);
+  assert.equal(evaluateCondition(payload, { path: 'json.flag', notEquals: true }), true);
+  assert.equal(evaluateCondition(payload, { path: 'isError', truthy: false }), true);
+  assert.equal(evaluateCondition(payload, { path: 'toString' }), false, 'prototype properties are never exposed');
+  assert.equal(evaluateCondition(payload, { all: [{ path: 'ok', equals: true }, { path: 'json.unreadCount', gt: 0 }] }), true);
+  assert.equal(evaluateCondition(payload, { any: [{ path: 'isError', equals: true }, { path: 'json.unreadCount', gt: 0 }] }), true);
+  assert.equal(evaluateCondition(payload, { any: [{ path: 'isError', equals: true }, { path: 'json.unreadCount', gt: 5 }] }), false);
+
+  assert.equal(formatOpArgsSummary({}), '');
+  assert.match(formatOpArgsSummary({ name: 'portal', tool: 'list' }), /portal/);
+  assert.equal(formatResultExcerpt(payload), payload.text);
+  assert.equal(formatResultExcerpt({ count: 3 }), '{"count":3}');
+  assert.equal(formatResultExcerpt('x'.repeat(600)).length, 500);
+});
+
+test('conditional notify stays silent when unmatched and delivers topic message with external excerpt when matched', async (suite) => {
+  let state: { ok: boolean; isError: boolean; text: string; json: { unreadCount: number; items: string[] } } = {
+    ok: true,
+    isError: false,
+    text: '{"unreadCount":0,"items":[]}',
+    json: { unreadCount: 0, items: [] },
+  };
+  let shouldThrow = false;
+  const pollFixture: Plugin = {
+    name: 'poll_fixture',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('poll_fixture', '轮询测试'));
+      ctx.effect(entry.op({
+        name: 'poll_fixture.check',
+        about: '模拟只读外部查询',
+        input: object({ target: { type: 'string' } }),
+        http: ['POST', '/api/poll_fixture/check'],
+        agent: true,
+        run() {
+          if (shouldThrow) throw new Error('upstream timeout');
+          return state;
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [pollFixture]);
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '巡检主题', defaultMember: ann.id });
+  const head = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '巡检原楼', to: [] });
+
+  // 1. Unmatched condition -> silent: no message sent, no member woken, run records notified: false.
+  const task = await create(t, {
+    topicId: topic.id,
+    op: 'poll_fixture.check',
+    args: { target: 'rsi' },
+    about: '未读评论巡检',
+    notify: {
+      when: { path: 'json.unreadCount', gt: 0 },
+      content: '发现新的未读评论，请跟进',
+      targets: ['@ann'],
+      thread: head.id,
+    },
+  });
+  assert.equal((task as Task & { notifySummary?: string }).notifySummary, 'json.unreadCount > 0');
+  assert.deepEqual(task.notify?.targets, [ann.id]);
+
+  t.a2a.hold(true);
+  const silentRun = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(silentRun.status, 200, JSON.stringify(silentRun.body));
+  assert.equal(silentRun.body.outcome, 'completed');
+  assert.equal(silentRun.body.notified, false);
+  assert.equal(silentRun.body.open, undefined);
+  assert.equal(t.messages.page(topic.id).length, 1, 'no notification message posted when condition is false');
+
+  // 2. Matched condition -> posts message to task topic & thread, targets resolved member, attaches excerpt part.
+  state = {
+    ok: true,
+    isError: false,
+    text: '{"unreadCount":2,"items":["disc-1","disc-2"]}',
+    json: { unreadCount: 2, items: ['disc-1', 'disc-2'] },
+  };
+  const matchedRun = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(matchedRun.status, 200, JSON.stringify(matchedRun.body));
+  assert.equal(matchedRun.body.outcome, 'completed');
+  assert.equal(matchedRun.body.notified, true);
+  assert.match(matchedRun.body.open, new RegExp(`^chat-${topic.id}/msg_`));
+
+  const messages = t.messages.page(topic.id);
+  assert.equal(messages.length, 2);
+  const delivered = messages[1]!;
+  assert.equal(delivered.from.id, 'schedule:reminder');
+  assert.equal(delivered.thread, head.id);
+  assert.deepEqual(delivered.to, [ann.id]);
+  assert.equal(delivered.content, '发现新的未读评论，请跟进');
+  assert.equal(delivered.parts.length, 1);
+  assert.equal(delivered.parts[0]!.type, 'excerpt');
+  assert.match((delivered.parts[0] as { text: string }).text, /disc-1/);
+
+  // 3. includeResult: false sends content without excerpt parts.
+  const noExcerpt = await api(t, 'PATCH', `${taskURL}/${task.id}`, {
+    notify: {
+      when: { path: 'json.unreadCount', gt: 0 },
+      content: '仅通知正文',
+      targets: ['@ann'],
+      includeResult: false,
+    },
+  });
+  assert.equal(noExcerpt.status, 200, JSON.stringify(noExcerpt.body));
+  const matchedNoExcerpt = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(matchedNoExcerpt.status, 200);
+  assert.equal(matchedNoExcerpt.body.notified, true);
+  const latest = t.messages.page(topic.id).at(-1)!;
+  assert.equal(latest.content, '仅通知正文');
+  assert.deepEqual(latest.parts, []);
+
+  // 4. Op failure records error and does not send notify message.
+  shouldThrow = true;
+  const failedRun = await api(t, 'POST', `${taskURL}/${task.id}/run`);
+  assert.equal(failedRun.status, 400);
+  assert.match(failedRun.body.error, /upstream timeout/);
+  assert.equal(t.messages.page(topic.id).length, 3, 'failed op must not emit notify message');
+});
+
+test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, approval summaries, and bind snapshots', async (suite) => {
+  const checkFixture: Plugin = {
+    name: 'check_fixture',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('check_fixture', '检查测试'));
+      ctx.effect(entry.op({
+        name: 'check_fixture.poll',
+        about: '只读检查',
+        input: object({ service: { type: 'string' }, tool: { type: 'string' } }),
+        http: ['POST', '/api/check_fixture/poll'],
+        agent: true,
+        run: () => ({ ok: true, json: { count: 1 }, text: '{"count":1}' }),
+      }));
+    },
+  };
+  const t = await testHost(undefined, [checkFixture]);
+  suite.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '研发巡检' });
+  t.topics.update(topic.id, { members: [ann.id, bob.id] });
+  const restricted = t.topics.create({ title: '仅 Ann 主题' });
+  t.topics.update(restricted.id, { members: [ann.id] });
+
+  // Validation boundaries: global task or schedule.remind cannot attach notify.
+  const globalBad = await api(t, 'POST', taskURL, {
+    when: nextHour(), op: 'host.status', notify: { when: { truthy: true } },
+  });
+  assert.equal(globalBad.status, 400);
+  assert.match(globalBad.body.error, /必须归属一个主题/);
+
+  const remindBad = await api(t, 'POST', taskURL, {
+    when: nextHour(), topicId: topic.id, op: 'schedule.remind',
+    args: { id: topic.id, content: 'hi' }, notify: { when: { truthy: true } },
+  });
+  assert.equal(remindBad.status, 400);
+  assert.match(remindBad.body.error, /schedule\.remind/);
+
+  // PATCH semantics: empty PATCH & unrelated PATCH keep notify; topicId: null refused unless notify cleared; notify: null clears.
+  const ownerTask = await create(t, {
+    topicId: topic.id, op: 'check_fixture.poll', args: { service: 'portal', tool: 'unread' },
+    about: '门户巡检',
+    notify: { when: { path: 'json.count', gt: 0 }, targets: ['@bob'], content: '有新内容' },
+  });
+  const noop = await api(t, 'PATCH', `${taskURL}/${ownerTask.id}`, {});
+  assert.equal(noop.status, 200);
+  assert.deepEqual(noop.body.notify.targets, [bob.id]);
+
+  const keepOnAbout = await api(t, 'PATCH', `${taskURL}/${ownerTask.id}`, { about: '门户巡检 v2' });
+  assert.equal(keepOnAbout.status, 200);
+  assert.equal(keepOnAbout.body.notify.content, '有新内容');
+
+  const dropTopicFail = await api(t, 'PATCH', `${taskURL}/${ownerTask.id}`, { topicId: null });
+  assert.equal(dropTopicFail.status, 400);
+  assert.match(dropTopicFail.body.error, /必须归属一个主题/);
+
+  const moveTopicBadTarget = await api(t, 'PATCH', `${taskURL}/${ownerTask.id}`, { topicId: restricted.id });
+  assert.equal(moveTopicBadTarget.status, 400);
+
+  const cleared = await api(t, 'PATCH', `${taskURL}/${ownerTask.id}`, { notify: null });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.body.notify, undefined);
+  assert.equal(cleared.body.notifySummary, undefined);
+
+  // Member proposal flow: readable approval card + resolved target binding + non-author protection.
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const ask = (member: typeof ann, op: string, args: object) =>
+    entry.say(op, args, { member, topicId: topic.id, why: '配置静默巡检' }) as Promise<string>;
+  const approveCard = async (cardId: string) => {
+    const msg = cards.get(cardId)!;
+    const card = msg.parts[0] as { rev: number };
+    cards.answer(cardId, 'owner', { rev: card.rev, approved: true });
+    await until(() => !!(cards.get(cardId)!.parts[0] as { outcome?: { ok: boolean } }).outcome, 'card outcome');
+    return (cards.get(cardId)!.parts[0] as { outcome: { ok: boolean; text?: string } }).outcome;
+  };
+
+  await ask(ann, 'schedule.create', {
+    when: { kind: 'every', minutes: 30 },
+    op: 'check_fixture.poll',
+    args: { service: 'rsi-lab-portal', tool: 'lab_list_unread_discussions' },
+    about: '评论巡检',
+    notify: { when: { path: 'json.count', gt: 0 }, content: '处理未读讨论', targets: ['@bob'] },
+  });
+  const createCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  const createCardPart = createCard.parts[0] as { items?: { fields?: { label: string; value: string }[] }[] };
+  const createFieldsText = (createCardPart.items ?? []).flatMap((item) => item.fields ?? []).map((f) => `${f.label}:${f.value}`).join('\n');
+  assert.match(createFieldsText, /check_fixture\.poll/);
+  assert.match(createFieldsText, /rsi-lab-portal/);
+  assert.match(createFieldsText, /json\.count > 0/);
+  assert.match(createFieldsText, /Bob/);
+  assert.match(createFieldsText, /未命中静默/);
+
+  const createdOutcome = await approveCard(createCard.id);
+  assert.equal(createdOutcome.ok, true, createdOutcome.text);
+  const agentTask = readTasks(t.home).find((task) => task.by === ann.id && task.op === 'check_fixture.poll')!;
+  assert.deepEqual(agentTask.notify?.targets, [bob.id]);
+
+  // Non-author agent cannot modify notify on Ann's task.
+  await assert.rejects(
+    ask(bob, 'schedule.update', { id: agentTask.id, notify: { when: { truthy: true }, content: 'hijack' } }),
+    /不能修改他人或机主任务的执行操作、参数、条件通知或归属主题/,
+  );
+
+  // Rebinding @bob to another member while schedule.create card is pending invalidates the bind snapshot.
+  await ask(ann, 'schedule.create', {
+    when: { kind: 'every', minutes: 15 },
+    op: 'check_fixture.poll',
+    args: { service: 'portal', tool: 'unread' },
+    notify: { when: { path: 'json.count', gt: 0 }, targets: ['@bob'] },
+  });
+  const staleCard = cards.pending({ topicId: topic.id }).at(-1)!;
+  t.members.save({ id: bob.id, name: 'Bob', handle: 'bob_old', adapter: 'echo' });
+  const impostor = t.members.save({ name: 'Impostor', handle: 'bob', adapter: 'echo' });
+  t.topics.update(topic.id, { members: [ann.id, bob.id, impostor.id] });
+  const staleOutcome = await approveCard(staleCard.id);
+  assert.equal(staleOutcome.ok, false);
+  assert.match(staleOutcome.text!, /批准的对象已经变了/);
+
+  // OpenAPI document serializes cleanly and exposes notify on create and update.
+  const spec = await api(t, 'GET', '/api/openapi.json');
+  assert.equal(spec.status, 200);
+  const createSchema = spec.body.paths['/api/schedule/tasks'].post.requestBody.content['application/json'].schema;
+  const updateSchema = spec.body.paths['/api/schedule/tasks/{id}'].patch.requestBody.content['application/json'].schema;
+  assert.ok(createSchema.properties.notify?.properties?.when);
+  assert.ok(updateSchema.properties.notify?.properties?.when);
+});
+
+test('schedule console view displays conditional notify summaries and silent/matched run status', async () => {
+  const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
+  const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
+    store: { get: (_key: string, value: string) => value },
+    labelSearchValue: () => ({}),
+    document: { addEventListener() {} },
+    hm: () => '09:00',
+    render() {},
+    hlTopicRef: () => ({ title: '研发巡检' }),
+  });
+  const now = Date.now(), date = ymd(new Date(now));
+  const schedule = install({
+    t: (key: string, ...args: unknown[]) => args.length ? `${key}:${args.join(',')}` : key,
+    key: (action: string) => action,
+    fail: assert.fail,
+    async request(_method: string, path: string) {
+      if (path.startsWith('/api/schedule/tasks?')) {
+        return [{
+          id: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', enabled: true, next: now + 60_000,
+          when: { kind: 'every', minutes: 30 }, rule: '每隔 30 分钟',
+          notify: { when: { path: 'json.unreadCount', gt: 0 } }, notifySummary: 'json.unreadCount > 0',
+        }];
+      }
+      if (path.startsWith('/api/schedule/day?')) {
+        return {
+          date,
+          events: [],
+          ran: [
+            { id: 'run_silent', taskId: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', at: now - 10_000, due: now - 10_000, outcome: 'completed', late: false, notified: false },
+            { id: 'run_sent', taskId: 'task_poll', op: 'mcp.call', args: {}, topicId: 'top_1', at: now - 5_000, due: now - 5_000, outcome: 'completed', late: false, notified: true, open: 'chat-top_1/msg_1' },
+          ],
+          due: [],
+        };
+      }
+      return [{ date, tasks: 1 }];
+    },
+    shown: () => true,
+  });
+  schedule.actions.hlSchedMove({ v: '0' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const vm = schedule.models.hlSchedule();
+  assert.match(vm.tasks[0].sub, /notifyWhen:json\.unreadCount > 0/);
+  assert.match(vm.items[0].sub, /notifySilent/);
+  assert.ok(vm.items[0].kv.some((row: { k: string; v: string }) => row.k === 'kvNotify' && row.v === 'notifySilent'));
+  assert.match(vm.items[1].sub, /notifySent/);
+  assert.ok(vm.items[1].kv.some((row: { k: string; v: string }) => row.k === 'kvNotify' && row.v === 'notifySent'));
 });

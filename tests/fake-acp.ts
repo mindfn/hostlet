@@ -36,8 +36,12 @@ const networkWarning = 'There was a network issue connecting to the server, plea
 const firstSegment = { inputTokens: 100, outputTokens: 10, cachedReadTokens: 20, cachedWriteTokens: 5, totalTokens: 135 };
 const lastSegment = { inputTokens: 250, outputTokens: 30, cachedReadTokens: 50, cachedWriteTokens: 7, totalTokens: 337 };
 const busyError = { code: -32603, message: 'already in progress', data: { code: 'turn.agent_busy' } };
-type PendingPrompt = { mode: string; appends: number; reply: PromiseWithResolvers<object> };
+type PendingPrompt = { mode: string; appends: number; refused: number; reply: PromiseWithResolvers<object> };
 const superseded = new Map<string, PendingPrompt>();
+const permissionWaitError = (sessionId: string) => ({
+  code: -32603,
+  message: `Can't add this prompt to session ${sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again`,
+});
 let holdShutdown: (() => void) | undefined;
 
 function usageUpdate(sessionId: string, usage: object) {
@@ -56,6 +60,17 @@ async function waitForRelease() {
 }
 
 async function takeOver(sessionId: string, pending: PendingPrompt) {
+  if (pending.mode === '!supersede-refuse') {
+    pending.refused++;
+    throw permissionWaitError(sessionId);
+  }
+  if (pending.mode === '!supersede-refuse-then-accept' && pending.refused === 0) {
+    pending.refused++;
+    throw permissionWaitError(sessionId);
+  }
+  if (pending.mode === '!supersede-hang-append') {
+    return new Promise<object>(() => {});
+  }
   const previous = pending.reply;
   const reply = Promise.withResolvers<object>();
   pending.reply = reply;
@@ -190,10 +205,20 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
     if (command?.startsWith('!supersede-')) {
       if (command === '!supersede-busy' && kept.heard.length === 0) throw busyError;
       const reply = Promise.withResolvers<object>();
-      superseded.set(sessionId, { mode: command, appends: 0, reply });
+      superseded.set(sessionId, { mode: command, appends: 0, refused: 0, reply });
       activeTool(sessionId, 'in_progress');
       usageUpdate(sessionId, { ...firstSegment, used: 125, size: 2000 });
       update(sessionId, 'agent_message_chunk', 'Started the first request.\n');
+      if (command === '!supersede-refuse') {
+        void waitForRelease().then(() => {
+          if (superseded.get(sessionId)?.reply !== reply) return;
+          superseded.delete(sessionId);
+          traceStep(sessionId, 15);
+          activeTool(sessionId, 'completed');
+          update(sessionId, 'agent_message_chunk', '@bob please take over.\nFinished primary request.');
+          reply.resolve({ stopReason: 'end_turn', usage: firstSegment });
+        });
+      }
       return reply.promise;
     }
     if (command === '!acp-ask' || command === '!acp-ask-exec') {

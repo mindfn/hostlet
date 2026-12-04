@@ -28,6 +28,9 @@ export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../cor
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
 export { topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
+export {
+  conditionSchema, describeCondition, evaluateCondition, parseConditionPath, readCondition, readConditionPath,
+} from './condition.ts';
 
 export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';
@@ -57,6 +60,7 @@ export type {
 export type { Action, Ctx, Disposer, Events, Hooks, Plugin, Services, Span, SpanAttributes } from '../runtime/runtime.ts';
 export type * from './contracts.ts';
 export type { SourceConflict, SourceDecision, SourceDecisions, SourceState } from './source-choice.ts';
+export type { Condition, LeafCondition, PathSegment } from './condition.ts';
 
 export { fileMime, sandboxUserContent } from '../core/entry.ts';
 export { findMentions } from '../core/mentions.ts';

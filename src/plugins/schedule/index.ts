@@ -7,9 +7,14 @@ import {
   formatYmd, parseYmd, readEventReminder, readEventSpan,
   type CalendarEvent, type EventReminder, type EventReminderInput, type EventSpan,
 } from './events.ts';
+import {
+  describeCondition, evaluateCondition, formatOpArgsSummary, formatResultExcerpt,
+  readTaskNotify, taskNotifySchema,
+  type Condition, type TaskNotify, type TaskNotifyInput,
+} from './notify.ts';
 import { between, describe, lastDue, nextAfter, readWhen } from './when.ts';
 
-export type { CalendarEvent, EventReminder };
+export type { CalendarEvent, Condition, EventReminder, TaskNotify };
 
 interface Operation {
   op: string;
@@ -18,6 +23,7 @@ interface Operation {
   ref?: string;
   topicId?: string;
   by: string;
+  notify?: TaskNotify;
 }
 
 export interface Task extends Operation {
@@ -37,6 +43,7 @@ export interface Run extends Operation {
   missed?: number;
   manual?: true;
   ok?: true;
+  notified?: boolean;
   open?: string;
   error?: string;
 }
@@ -60,8 +67,8 @@ function readRuns(file: string): Map<string, Run> {
   return latest;
 }
 
-function operation({ op, args, about, ref, topicId, by }: Operation): Operation {
-  return { op, args, about, ref, topicId, by };
+function operation({ op, args, about, ref, topicId, by, notify }: Operation): Operation {
+  return { op, args, about, ref, topicId, by, ...(notify ? { notify } : {}) };
 }
 
 export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
@@ -132,7 +139,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       const taskView = (task: Task) => {
         const last = [...runs.values()].findLast((run) => run.taskId === task.id && !running.has(run.id));
-        return { ...task, running: busy(task.id), rule: describe(task.when), ...(last ? { last: runView(last) } : {}) };
+        return {
+          ...task,
+          running: busy(task.id),
+          rule: describe(task.when),
+          ...(task.notify ? { notifySummary: describeCondition(task.notify.when) } : {}),
+          ...(last ? { last: runView(last) } : {}),
+        };
       };
       const eventView = (event: CalendarEvent) => ({
         ...event,
@@ -266,6 +279,27 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         try {
           const result = await invoke(task) as { open?: unknown } | undefined;
           if (typeof result?.open === 'string') finished.open = result.open;
+          if (task.notify) {
+            const matched = evaluateCondition(result, task.notify.when);
+            finished.notified = matched;
+            if (matched) {
+              if (!task.topicId) throw new Error('配置条件通知的定时任务缺少归属主题');
+              topicFor(task.topicId);
+              if (task.notify.targets?.length) a2a.checkTargets(task.topicId, task.notify.targets);
+              const body = task.notify.content
+                || (task.about?.trim() ? `定时任务命中通知条件：${task.about.trim()}` : `定时任务 ${task.op} 命中通知条件`);
+              const excerpt = task.notify.includeResult !== false ? formatResultExcerpt(result) : '';
+              const parts = excerpt ? [{ type: 'excerpt' as const, title: task.about?.trim() || task.op, text: excerpt }] : undefined;
+              const { message } = reminder.send({
+                topicId: task.topicId,
+                content: body,
+                targets: task.notify.targets,
+                thread: task.notify.thread,
+                parts,
+              });
+              finished.open = address.message(task.topicId, message.id);
+            }
+          }
           finished.ok = true;
         } catch (error) {
           finished.error = errorText(error);
@@ -319,10 +353,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       settle?.unref();
       ctx.effect(() => { clearTimeout(settle); clearTimeout(timer); running.clear(); reminding.clear(); });
       ctx.hook('restart.busy', () => [...running.keys()].map((id) => {
-        const { topicId, about, op, args } = runs.get(id)!;
+        const { topicId, about, op, args, notify } = runs.get(id)!;
         const label = about?.replace(/\s+/g, ' ').trim() || op;
         if (topicId === undefined) return `${addressLink(address.page('schedule'), '日程')} · ${label}`;
-        const thread = typeof args?.thread === 'string' && args.thread ? args.thread : undefined;
+        const thread = (typeof args?.thread === 'string' && args.thread) || notify?.thread || undefined;
         const target = thread ? address.message(topicId, thread) : address.topic(topicId);
         return `日程 · ${addressLink(target, topics.get(topicId)?.title ?? topicId)} · ${label}`;
       }));
@@ -416,7 +450,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         return (one: Operation) =>
           (!member || (one.topicId === topicId && one.by === member.id)) &&
           (!ids || (one.topicId !== undefined && ids.has(one.topicId))) &&
-          (!term || [one.op, one.about, one.ref, JSON.stringify(one.args), one.topicId && topics.get(one.topicId)?.title]
+          (!term || [one.op, one.about, one.ref, JSON.stringify(one.args), one.notify && JSON.stringify(one.notify), one.topicId && topics.get(one.topicId)?.title]
             .some((word) => word && word.toLowerCase().includes(term)));
       };
       const search = {
@@ -439,6 +473,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         about: { type: 'string', description: '任务说明' },
         ref: { type: 'string', description: '平台地址或网页链接' },
         topicId: { type: ['string', 'null'], description: '归属主题，null 表示全局' },
+        notify: taskNotifySchema,
       } satisfies Record<string, Schema>;
 
       const isAgentTask = (by: string) =>
@@ -500,11 +535,52 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ));
       const digest = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex').slice(0, 16);
       const taskMeaning = (task: Task) => ({
-        op: task.op, args: task.args, by: task.by, topicId: task.topicId ?? null,
+        op: task.op, args: task.args, by: task.by, topicId: task.topicId ?? null, notify: task.notify ?? null,
       });
       const taskSnapshot = (task: Task) => ({
         ...taskMeaning(task), when: task.when, enabled: task.enabled, about: task.about ?? null, ref: task.ref ?? null,
       });
+      const normalizeTaskNotify = (
+        raw: TaskNotifyInput | null | undefined,
+        opName: string,
+        topicId: string | undefined,
+        opts: { resolvedOnly?: boolean } = {},
+      ): TaskNotify | undefined => {
+        const parsed = readTaskNotify(raw);
+        if (!parsed) return undefined;
+        if (!topicId) throw new ArgsError('配置条件通知（notify）的定时任务必须归属一个主题（不能为全局任务）');
+        if (opName === 'schedule.remind') throw new ArgsError('schedule.remind 本身就会发送主题消息，不需要再配置 notify');
+        topicFor(topicId);
+        if (parsed.targets?.length) {
+          parsed.targets = resolveRemindTargets(parsed.targets, opts.resolvedOnly);
+          a2a.checkTargets(topicId, parsed.targets);
+        }
+        return parsed;
+      };
+      const normalizeNotifyForBind = (raw: TaskNotifyInput | null | undefined): TaskNotify | null => {
+        const parsed = readTaskNotify(raw);
+        if (!parsed) return null;
+        if (parsed.targets?.length) {
+          parsed.targets = resolveRemindTargets(parsed.targets);
+        }
+        return parsed;
+      };
+      const notifySummary = (raw: TaskNotifyInput | TaskNotify) => {
+        const parsed = readTaskNotify(raw as TaskNotifyInput);
+        if (!parsed) return '';
+        const cond = describeCondition(parsed.when);
+        let targets = '';
+        if (parsed.targets?.length) {
+          try {
+            targets = resolveRemindTargets(parsed.targets).map((id) => members.get(id)?.name ?? id).join('、');
+          } catch {
+            targets = parsed.targets.join('、');
+          }
+        }
+        const content = parsed.content ? parsed.content.replace(/\s+/g, ' ').trim() : '';
+        const preview = content.length > 60 ? `${content.slice(0, 60)}…` : content;
+        return `命中条件「${cond}」时通知${targets ? `（给 ${targets}）` : ''}${preview ? `：「${preview}」` : ''}；未命中静默`;
+      };
       const validateMemberBinding = (
         opName: string,
         rawArgs: Record<string, unknown>,
@@ -561,38 +637,58 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'schedule.create', about: '新建定时任务，指定何时调用哪个宿主操作。',
+        name: 'schedule.create', about: '新建定时任务，指定何时调用哪个宿主操作，可选配置按返回值触发的条件通知（notify）。',
         input: object(taskFields, ['when', 'op']),
         http: ['POST', '/api/schedule/tasks'], agent: 'approve', topic: 'topicId', reach: 'own',
-        validate({ when, topicId, op, args = {} }, { member }) {
+        validate({ when, topicId, op, args = {}, notify }, { member }) {
           if (!member) return;
           readWhen(when, Date.now());
           validateMemberBinding(op, args, topicId ?? undefined, member);
+          normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, op, topicId ?? undefined);
         },
-        bind({ when, topicId, op, args = {}, about, ref }) {
+        bind({ when, topicId, op, args = {}, about, ref, notify }) {
           const resolvedArgs = normalizeOpArgs(op, args);
-          return `create:${digest({ when, topicId: topicId ?? null, op, args: resolvedArgs, about: about ?? null, ref: ref ?? null })}`;
+          const resolvedNotify = normalizeNotifyForBind(notify as TaskNotifyInput | null | undefined);
+          return `create:${digest({ when, topicId: topicId ?? null, op, args: resolvedArgs, about: about ?? null, ref: ref ?? null, notify: resolvedNotify })}`;
         },
-        approval({ when, topicId, op, args = {}, about }) {
+        approval({ when, topicId, op, args = {}, about, notify }) {
           const ruleText = describe(readWhen(when, Date.now()));
+          let impact: string;
+          if (op === 'schedule.remind') {
+            impact = remindSummary(args);
+          } else {
+            const argsPreview = formatOpArgsSummary(args);
+            const callPart = `到点以发起成员身份调用 ${op}${argsPreview ? `（参数：${argsPreview}）` : ''}`;
+            const notifyPart = notify ? `；${notifySummary(notify as TaskNotifyInput)}` : '';
+            impact = callPart + notifyPart;
+          }
           return {
             title: '新建定时任务',
             target: `${ruleText} · ${about?.trim() || op}${topicLabel(topicId)}`,
-            impact: op === 'schedule.remind' ? remindSummary(args) : `到点以发起成员身份调用 ${op}`,
+            impact,
           };
         },
-        run({ when, topicId, op, args = {}, about, ref }, { member }) {
+        run({ when, topicId, op, args = {}, about, ref, notify }, { member }) {
           needOp(op);
           if (topicId != null) topicFor(topicId);
           const now = Date.now();
           const by = member?.id ?? OWNER_ID;
           const storedArgs = isAgentTask(by) ? normalizeOpArgs(op, args, !member) : args;
-          return taskView(add({ when: readWhen(when, now), op, args: storedArgs, about, ref, topicId: topicId ?? undefined, by }, now));
+          const storedNotify = normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, op, topicId ?? undefined);
+          return taskView(add({
+            when: readWhen(when, now), op, args: storedArgs, about, ref,
+            topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
+          }, now));
         },
       }));
       ctx.effect(entry.op({
-        name: 'schedule.update', about: '增量修改一项定时任务的规则、开关或调用参数（省略的字段保留原值，空更新直接返回原记录）。',
-        input: object({ id: { type: 'string' }, ...taskFields, enabled: { type: 'boolean' } }, ['id']),
+        name: 'schedule.update', about: '增量修改一项定时任务的规则、开关、调用参数或条件通知（省略的字段保留原值，notify/topicId 传 null 清除，空更新直接返回原记录）。',
+        input: object({
+          id: { type: 'string' },
+          ...taskFields,
+          notify: { ...taskNotifySchema, description: '条件通知；省略保留原值，传 null 清除条件通知' },
+          enabled: { type: 'boolean' },
+        }, ['id']),
         http: ['PATCH', '/api/schedule/tasks/:id'], agent: 'approve',
         targets: ({ id, topicId }) => {
           const previous = tasks.find((one) => one.id === id && visible(one));
@@ -601,15 +697,15 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (typeof topicId === 'string') ids.add(topicId);
           return [...ids];
         },
-        validate({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref }, { member }) {
+        validate({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref, notify }, { member }) {
           if (!member) return;
           const previous = found(id);
-          if (previous.key !== undefined && [destination, op, args, about, ref].some((value) => value !== undefined)) {
+          if (previous.key !== undefined && [destination, op, args, about, ref, notify].some((value) => value !== undefined)) {
             throw new ArgsError('插件登记的任务只能改执行时间和开关');
           }
-          const bindingChanged = destination !== undefined || op !== undefined || args !== undefined;
+          const bindingChanged = destination !== undefined || op !== undefined || args !== undefined || notify !== undefined;
           if (previous.by !== member.id && bindingChanged) {
-            throw new ArgsError('成员不能修改他人或机主任务的执行操作、参数或归属主题，请改为调整时间/开关或新建自己的定时任务');
+            throw new ArgsError('成员不能修改他人或机主任务的执行操作、参数、条件通知或归属主题，请改为调整时间/开关或新建自己的定时任务');
           }
           const nextTopicId = destination === undefined ? previous.topicId : destination ?? undefined;
           const nextOp = op ?? previous.op;
@@ -624,22 +720,31 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (previous.by === member.id && (bindingChanged || nextEnabled)) {
             validateMemberBinding(nextOp, nextArgs, nextTopicId, member, args === undefined);
           }
+          if (notify === null) {
+            // clearing notify is always valid once ownership checks pass
+          } else if (notify !== undefined) {
+            normalizeTaskNotify(notify as TaskNotifyInput, nextOp, nextTopicId);
+          } else if (previous.notify && (bindingChanged || nextEnabled)) {
+            normalizeTaskNotify(previous.notify, nextOp, nextTopicId, { resolvedOnly: true });
+          }
         },
-        bind({ id, when, enabled, topicId, op, args, about, ref }) {
+        bind({ id, when, enabled, topicId, op, args, about, ref, notify }) {
           const previous = tasks.find((one) => one.id === id && visible(one));
           if (!previous) return undefined;
           const nextOp = op ?? previous.op;
           const resolvedArgs = args !== undefined ? normalizeOpArgs(nextOp, args) : undefined;
+          const resolvedNotify = notify === undefined ? '__keep__' : normalizeNotifyForBind(notify as TaskNotifyInput | null);
           return `update:${id}:${digest({
             current: taskSnapshot(previous),
             patch: {
               when: when ?? null, enabled: enabled ?? null,
               topicId: topicId === undefined ? '__keep__' : topicId,
               op: op ?? null, args: resolvedArgs ?? null, about: about ?? null, ref: ref ?? null,
+              notify: resolvedNotify,
             },
           })}`;
         },
-        approval({ id, when: newRule, enabled: on, op, args, about, topicId: destination }) {
+        approval({ id, when: newRule, enabled: on, op, args, about, topicId: destination, notify }) {
           const previous = tasks.find((one) => one.id === id && visible(one));
           const label = about?.trim() || previous?.about || op || previous?.op || id;
           const nextTopicId = destination === undefined ? previous?.topicId : destination ?? undefined;
@@ -648,7 +753,16 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (newRule !== undefined) changes.push(`时间改为 ${describe(readWhen(newRule, Date.now()))}`);
           if (on !== undefined) changes.push(on ? '启用任务' : '停用任务');
           if (op !== undefined && op !== previous?.op) changes.push(`操作改为 ${op}`);
-          if (args !== undefined) changes.push(nextOp === 'schedule.remind' ? remindSummary(args) : '更新调用参数');
+          if (args !== undefined) {
+            if (nextOp === 'schedule.remind') {
+              changes.push(remindSummary(args));
+            } else {
+              const argsPreview = formatOpArgsSummary(args);
+              changes.push(argsPreview ? `更新调用参数（${argsPreview}）` : '清空调用参数');
+            }
+          }
+          if (notify === null) changes.push('清除条件通知');
+          else if (notify !== undefined) changes.push(`更新条件通知：${notifySummary(notify as TaskNotifyInput)}`);
           const actor = previous ? `（执行身份：${members.get(previous.by)?.name ?? previous.by}）` : '';
           return {
             title: '修改定时任务',
@@ -656,15 +770,15 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             impact: changes.length ? changes.join('；') : '更新定时任务配置',
           };
         },
-        run({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref }, { member }) {
+        run({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref, notify }, { member }) {
           const previous = found(id);
-          if ([newRule, on, destination, op, args, about, ref].every((value) => value === undefined)) {
+          if ([newRule, on, destination, op, args, about, ref, notify].every((value) => value === undefined)) {
             return taskView(previous);
           }
           const topicId = destination === undefined ? previous.topicId : destination ?? undefined;
           if (topicId !== undefined) topicFor(topicId);
           if (op !== undefined) needOp(op);
-          if (previous.key !== undefined && [destination, op, args, about, ref].some((value) => value !== undefined)) {
+          if (previous.key !== undefined && [destination, op, args, about, ref, notify].some((value) => value !== undefined)) {
             throw new Error('插件登记的任务可以改执行时间和开关');
           }
           const now = Date.now();
@@ -680,8 +794,19 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               : (op !== undefined || enabled)
                 ? verifyStoredOpArgs(nextOp, previous.args)
                 : previous.args;
-          const task = { ...previous, topicId, op: nextOp, args: nextArgs, about: about ?? previous.about,
-            ref: ref ?? previous.ref, when, enabled, next };
+          const nextNotify = notify === null
+            ? undefined
+            : notify !== undefined
+              ? normalizeTaskNotify(notify as TaskNotifyInput, nextOp, topicId)
+              : previous.notify && (destination !== undefined || op !== undefined || enabled)
+                ? normalizeTaskNotify(previous.notify, nextOp, topicId, { resolvedOnly: true })
+                : previous.notify;
+          const { notify: _prevNotify, ...rest } = previous;
+          const task: Task = {
+            ...rest, topicId, op: nextOp, args: nextArgs, about: about ?? previous.about,
+            ref: ref ?? previous.ref, when, enabled, next,
+            ...(nextNotify ? { notify: nextNotify } : {}),
+          };
           tasks[tasks.indexOf(previous)] = task;
           if (enabled) notices.removeKey('schedule:' + id);
           changed();
@@ -709,12 +834,20 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         approval({ id }) {
           const task = tasks.find((one) => one.id === id && visible(one));
           const actor = task ? `（执行身份：${members.get(task.by)?.name ?? task.by}）` : '';
+          let impact = '立即执行一次定时任务';
+          if (task) {
+            if (task.op === 'schedule.remind') {
+              impact = `${remindSummary(task.args)}；保留原下次执行时间`;
+            } else {
+              const argsPreview = formatOpArgsSummary(task.args);
+              const notifyPart = task.notify ? `；${notifySummary(task.notify)}` : '';
+              impact = `立即调用 ${task.op}${argsPreview ? `（参数：${argsPreview}）` : ''}${notifyPart}；保留原下次执行时间`;
+            }
+          }
           return {
             title: '立即执行定时任务',
             target: `${task?.about || task?.op || id}（${id}）${topicLabel(task?.topicId)}${actor}`,
-            impact: task
-              ? (task.op === 'schedule.remind' ? `${remindSummary(task.args)}；保留原下次执行时间` : `立即调用 ${task.op}，保留原下次执行时间`)
-              : '立即执行一次定时任务',
+            impact,
           };
         },
         async run({ id }) {

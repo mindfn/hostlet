@@ -122,7 +122,8 @@ test('the built SDK serves its public contract over HTTP and in process, with us
   writeFileSync(join(project, 'consumer.ts'), `
     import {
       createClient, address, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
-      type Child, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
+      conditionSchema, readCondition, evaluateCondition, describeCondition, readConditionPath,
+      type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
       type InstanceEvent, type TurnInput, type Op, type Caller, type Schema,
       type ConsoleFragment, type Sender, type Topic, type Message, type Member, type MentionParse,
       type TopicsCreateOutput, type TopicsAboutOutput, type PlansNoteInput,
@@ -144,6 +145,11 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       status: () => ({ state: 'ready', label: 'Ready' }),
     };
     void SessionGoneError;
+    const cond: Condition = readCondition({ all: [{ path: 'items[0].count', gt: 0 }, { not: { path: 'muted', equals: true } }] });
+    void conditionSchema;
+    void evaluateCondition({ items: [{ count: 1 }], muted: false }, cond);
+    void describeCondition(cond);
+    void readConditionPath({ items: [{ count: 1 }] }, 'items.length');
     const launch = (): Child => startChild(process.execPath, ['--version'], { cwd: process.cwd(), onLine() {} });
     void launch;
     const plugin: Plugin = {

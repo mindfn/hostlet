@@ -88,12 +88,13 @@ export default function (ui) {
         r.late ? { k: tr('kvDue'), v: hlSchedWhen(r.due) } : null,
         { k: tr('kvTrigger'), v: tr(r.manual ? 'triggerManual' : 'triggerAuto') },
         { k: tr('kvStatus'), v: tr('out' + r.outcome) },
+        r.notified !== undefined ? { k: tr('kvNotify'), v: tr(r.notified ? 'notifySent' : 'notifySilent') } : null,
         r.error ? { k: tr('kvError'), v: r.error } : null,
         goInfo.go ? { k: tr('kvGo'), v: goInfo.go } : null,
       ].filter(Boolean);
       return { id: r.id, at: r.at, key: r.id, title: hm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
         state: tr('out' + r.outcome),
-        sub: [r.error, topicName, r.about && r.op, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
+        sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.about && r.op, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
         kv: kv, argsText: formatArgs(r.args), ...goInfo };
     }).sort(function (x, y) { return x.at - y.at; });
     const dayHead = tr('dayTitle', d.getMonth() + 1, d.getDate(), wd(d.getDay())) + (day === today ? tr('todayTag') : '');
@@ -108,7 +109,7 @@ export default function (ui) {
         title: taskTitle(t), on: t.enabled, task: t,
         running: running, bad: !!error, error: error,
         state: state,
-        sub: [error, t.about && t.op, t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
+        sub: [error, t.about && t.op, t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
         ...goes(t) };
     });
     return {
@@ -179,6 +180,7 @@ export default function (ui) {
     const bindings = cur?.key ? [] : [
       { id: 'hl-sch-op', label: tr('fldOp'), value: held('hl-sch-op', cur?.op || ''), req: true },
       { id: 'hl-sch-args', label: tr('fldArgs'), value: held('hl-sch-args', JSON.stringify(cur?.args ?? {}, null, 2)), area: true, mono: true, rows: 4 },
+      { id: 'hl-sch-notify', label: tr('fldNotify'), value: held('hl-sch-notify', cur?.notify ? JSON.stringify(cur.notify, null, 2) : ''), area: true, mono: true, rows: 3, help: tr('helpNotify') },
       { id: 'hl-sch-about', label: tr('fldAbout'), value: held('hl-sch-about', cur?.about || '') },
       { id: 'hl-sch-ref', label: tr('fldRef'), value: held('hl-sch-ref', cur?.ref || '') },
       { id: 'hl-sch-topic', label: tr('fldTopic'), value: held('hl-sch-topic', cur ? cur.topicId || '' : HL.topic?.id || ''), options: [['', tr('global')], ...topics] },
@@ -212,6 +214,16 @@ export default function (ui) {
           try { args = JSON.parse(val('hl-sch-args') || '{}'); }
           catch { return stop(tr('errArgs')); }
           if (!args || typeof args !== 'object' || Array.isArray(args)) return stop(tr('errArgs'));
+          const notifyRaw = val('hl-sch-notify').trim();
+          if (notifyRaw) {
+            let notify;
+            try { notify = JSON.parse(notifyRaw); }
+            catch { return stop(tr('errNotify')); }
+            if (!notify || typeof notify !== 'object' || Array.isArray(notify)) return stop(tr('errNotify'));
+            body.notify = notify;
+          } else if (cur?.notify) {
+            body.notify = null;
+          }
           Object.assign(body, { op, args, about: val('hl-sch-about'), ref: val('hl-sch-ref'), topicId: val('hl-sch-topic') || null });
         }
         return hlSave((cur ? ui.request('PATCH', '/api/schedule/tasks/' + cur.id, body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; hlSchedChanged(); }));

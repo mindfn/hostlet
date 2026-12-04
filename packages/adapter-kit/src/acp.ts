@@ -28,7 +28,7 @@ export interface AcpClient {
   accountArgs?: string[] | ((env: NodeJS.ProcessEnv, args: readonly string[]) => string[] | { args: string[] });
   command: string;
   args: string[];
-  /** A prompt can join the running turn. With `true`, the first reply ends the turn. With `supersede`, the newest request owns the result and replies carry usage deltas. */
+  /** A prompt can join the running turn. With `true`, the first reply ends the turn. With `supersede`, an accepted prompt supersedes the current owner and replies carry usage deltas. */
   append?: boolean | 'supersede';
   /** The client counts cache reads and writes separately from inputTokens. The default is inclusive input. */
   inputExcludesCache?: boolean;
@@ -148,13 +148,27 @@ function modelOf(state?: { configOptions?: ConfigOption[]; models?: { currentMod
 
 type PromptResult = { stopReason?: string; usage?: unknown; error?: { message?: unknown; code?: unknown; data?: AcpMeta } };
 type PromptOutcome = { result: PromptResult | undefined } | { error: unknown };
+type PendingAppend = {
+  sequence: number;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+};
+type SupersedePrompts = {
+  sent: number;
+  owner: number;
+  pending: number;
+  ownerOutcome?: PromptOutcome;
+  appending?: PendingAppend;
+  tokens: Usage;
+};
 type ActiveTurn = {
   id: string;
   retry?: NodeJS.Timeout;
+  interrupting?: boolean;
   said?: boolean;
   rawUsage?: Usage;
   checkFailure?: ReturnType<WatchFailure>;
-  prompts?: { sent: number; pending: number; latest?: PromptOutcome; tokens: Usage };
+  prompts?: SupersedePrompts;
 };
 
 function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance {
@@ -179,7 +193,10 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     if (!turn) return;
     clearTimeout(turn.retry);
     const id = turn.id;
+    const pendingAppend = turn.prompts?.appending;
+    if (pendingAppend) turn.prompts!.appending = undefined;
     turn = undefined;
+    pendingAppend?.reject(new Error(error ? `这一轮已结束：${error}` : '这一轮已结束，未能追加'));
     for (const requestId of asks.values()) peer?.respond(requestId, { outcome: { outcome: 'cancelled' } });
     asks.clear();
     ctx.emit({
@@ -363,34 +380,74 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     }
   };
 
-  const run = (current: ActiveTurn, text: string, attempt?: number) => {
-    if (stopping) return;
+  const run = (current: ActiveTurn, text: string, attempt?: number, pendingAppend?: PromiseWithResolvers<void>) => {
+    if (stopping) {
+      pendingAppend?.reject(new Error('这一轮现在不能追加'));
+      return;
+    }
     if (attempt !== undefined) {
       if (sessionModel) ctx.emit({ type: 'model', turn: current.id, model: sessionModel.name, ...(configuredModel ? { configuredModel } : {}) });
       current.checkFailure = watchFailure?.(sessionId);
     }
     const prompts = current.prompts;
     const sequence = prompts ? ++prompts.sent : 0;
-    if (prompts) prompts.pending++;
+    if (prompts) {
+      prompts.pending++;
+      if (attempt !== undefined) prompts.owner = sequence;
+      if (pendingAppend) prompts.appending = { sequence, resolve: pendingAppend.resolve, reject: pendingAppend.reject };
+    }
 
     const settle = (outcome: PromptOutcome) => {
       // stop() owns the final outcome once the host has decided to end the process.
       if (turn !== current || stopping) return;
-      if (prompts) prompts.pending--;
-      // A busy first prompt can be retried while it is still the only prompt for this turn.
-      if ('error' in outcome && attempt !== undefined && attempt < BUSY_RETRY_MS.length &&
-        (!prompts || prompts.sent === sequence) && isBusy(outcome.error)) {
+      if (prompts) {
+        prompts.pending--;
+        // A busy first prompt can be retried while it is still the only prompt for this turn.
+        if ('error' in outcome && attempt !== undefined && attempt < BUSY_RETRY_MS.length &&
+          prompts.sent === sequence && isBusy(outcome.error)) {
+          current.retry = setTimeout(() => {
+            current.retry = undefined;
+            run(current, text, attempt + 1);
+          }, BUSY_RETRY_MS[attempt]);
+          return;
+        }
+        const appending = prompts.appending;
+        if (appending?.sequence === sequence) {
+          prompts.appending = undefined;
+          if ('error' in outcome) {
+            appending.reject(outcome.error);
+          } else if (outcome.result?.stopReason === 'cancelled' && (current.interrupting || prompts.ownerOutcome)) {
+            appending.reject(new Error('这一轮已取消，未能追加'));
+          } else {
+            prompts.owner = sequence;
+            prompts.ownerOutcome = outcome;
+            appending.resolve();
+          }
+        } else if (sequence === prompts.owner) {
+          if (appending && 'result' in outcome && outcome.result?.stopReason === 'end_turn') {
+            prompts.appending = undefined;
+            prompts.owner = appending.sequence;
+            prompts.ownerOutcome = undefined;
+            appending.resolve();
+          } else {
+            prompts.ownerOutcome = outcome;
+          }
+        }
+        const usage = recordUsage(current, 'result' in outcome ? usageOf(outcome.result?.usage) : undefined, true);
+        if (prompts.pending === 0) finishPrompt(current, prompts.ownerOutcome!, usage);
+        return;
+      }
+
+      // A busy first prompt can be retried.
+      if ('error' in outcome && attempt !== undefined && attempt < BUSY_RETRY_MS.length && isBusy(outcome.error)) {
         current.retry = setTimeout(() => {
           current.retry = undefined;
           run(current, text, attempt + 1);
         }, BUSY_RETRY_MS[attempt]);
         return;
       }
-      if (prompts && prompts.sent === sequence) prompts.latest = outcome;
       const usage = recordUsage(current, 'result' in outcome ? usageOf(outcome.result?.usage) : undefined, true);
-      if (prompts) {
-        if (prompts.pending === 0) finishPrompt(current, prompts.latest!, usage);
-      } else if (attempt !== undefined) finishPrompt(current, outcome, usage);
+      if (attempt !== undefined) finishPrompt(current, outcome, usage);
       else if ('error' in outcome) ctx.log(`append failed: ${host.errorText(outcome.error)}`);
     };
 
@@ -492,7 +549,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     },
     send(input) {
       const current: ActiveTurn = { id: input.turnId };
-      if (appendMode === 'supersede') current.prompts = { sent: 0, pending: 0, tokens: {} };
+      if (appendMode === 'supersede') current.prompts = { sent: 0, owner: 0, pending: 0, tokens: {} };
       turn = current;
       const text = preface ? `${preface}\n\n---\n\n${input.text}` : input.text;
       preface = undefined;
@@ -502,15 +559,23 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       ? {
           async append(input: { turnId: string; text: string }) {
             const current = turn;
-            if (!current || current.id !== input.turnId || stopping) throw new Error('这一轮现在不能追加');
+            if (!current || current.id !== input.turnId || stopping || current.interrupting) throw new Error('这一轮现在不能追加');
             if (current.retry) throw new Error('这一轮正在等待重试');
-            if (current.prompts?.latest || current.prompts?.pending === 0) throw new Error('这一轮现在不能追加');
+            if (asks.size > 0) throw new Error('这一轮正在等待权限确认');
+            if (current.prompts) {
+              if (current.prompts.ownerOutcome || current.prompts.pending === 0) throw new Error('这一轮现在不能追加');
+              if (current.prompts.appending) throw new Error('上一条追加尚未确认');
+              const pending = Promise.withResolvers<void>();
+              run(current, input.text, undefined, pending);
+              return pending.promise;
+            }
             run(current, input.text);
           },
         }
       : {}),
     async interrupt() {
       if (!turn) return;
+      turn.interrupting = true;
       if (turn.retry) return end('canceled');
       for (const requestId of asks.values()) peer!.respond(requestId, { outcome: { outcome: 'cancelled' } });
       asks.clear();
