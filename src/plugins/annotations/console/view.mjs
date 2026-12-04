@@ -217,7 +217,7 @@ function groups(key, cards, t, action, hasUpdate) {
     if (!byTopic.has(card.topicId)) byTopic.set(card.topicId, []);
     byTopic.get(card.topicId).push(row(card, t, action, hasUpdate(card)));
   }
-  return '<div class="annotation-groups">' + [...byTopic].map(([id, rows]) => {
+  return '<div class="annotation-groups vw-scroll scroll">' + [...byTopic].map(([id, rows]) => {
     const path = hlTopicPath(id).map(({ title }) => title);
     return '<section data-annotation-topic="' + h(id) + '">' + lrSection(path.at(-1) || id, '', { tip: path.join(' › ') }) +
       lrList(key + ':' + id, rows, { cls: 'annotation-summary' }) + '</section>';

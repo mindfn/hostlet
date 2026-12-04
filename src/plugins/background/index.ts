@@ -1,9 +1,10 @@
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   address, addressLink, errorText, HttpError, log, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
 } from 'hostlet/sdk';
 import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Plugin } from 'hostlet/sdk';
+import { JobHistory, type JobRecord } from './history.ts';
 
 interface CheckSettings {
   checkEvery: number;
@@ -21,21 +22,9 @@ type JobMode = { service: true } | (CheckSettings & { service?: undefined });
 type LiveJob = Job & JobMode & Pick<OpenJob, 'checkTaskId'> & { timedOut?: true };
 type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & { service?: boolean };
 
-interface JobRecord extends JobStart, Partial<CheckSettings>, Pick<OpenJob, 'checkTaskId'> {
-  service?: true;
-  endedAt?: number;
-  code?: number | null;
-  signal?: string | null;
-  stopped?: boolean;
-  timedOut?: true;
-  messageId?: string;
-  error?: string;
-}
-
 const RESTARTED = '宿主重启，命令中断';
 const MINUTE = 60_000;
 const historyFile = (dir: string) => join(dir, 'background.jsonl');
-const appendRecord = (file: string, record: JobRecord) => appendFileSync(file, `${JSON.stringify(record)}\n`);
 const resultStatus = ({ code, stopped, timedOut, service }: Pick<JobRecord, 'code' | 'stopped' | 'timedOut' | 'service'>) =>
   timedOut ? 'failed' : stopped ? 'canceled' : !service && code === 0 ? 'completed' : 'failed';
 
@@ -53,16 +42,6 @@ function fencedBlock(text: string): string {
   for (const [run] of body.matchAll(/`+/g)) maxRun = Math.max(maxRun, run.length);
   const fence = '`'.repeat(maxRun + 1);
   return `${fence}\n${body}\n${fence}`;
-}
-
-function readHistory(file: string): JobRecord[] {
-  if (!existsSync(file)) return [];
-  const latest = new Map<string, JobRecord>();
-  for (const line of readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
-    const record = JSON.parse(line) as JobRecord;
-    latest.set(record.id, record);
-  }
-  return [...latest.values()];
 }
 
 /** The tool group that carries job_start. Another group may register a tool of the same name. */
@@ -102,6 +81,18 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             translations: { en: 'Maximum runtime of a background command in seconds; 0 means unlimited.' } },
           default: 240, minimum: 0, unit: 'seconds', integer: true, presets: [0, 60, 120, 240, 600, 1800],
         },
+        {
+          key: 'historyKeepDays', kind: 'number', default: 30, minimum: 0, unit: 'days', integer: true,
+          label: { default: '后台命令历史保留天数', translations: { en: 'Job history retention in days' } },
+          description: { default: '清理超过此天数的已结束命令，0 表示不限天数。',
+            translations: { en: 'Remove finished jobs older than this many days. Use 0 for no age limit.' } },
+        },
+        {
+          key: 'historyMaxJobs', kind: 'number', default: 500, minimum: 0, unit: 'items', integer: true,
+          label: { default: '每个主题保留的历史命令数', translations: { en: 'Finished jobs to keep per topic' } },
+          description: { default: '优先保留最近结束的命令，0 表示不限条数。',
+            translations: { en: 'Keep the most recently finished jobs. Use 0 for no count limit.' } },
+        },
       ]));
       const notifier = ctx.get('members').register(ctx, { name: '后台任务', handle: 'background', icon: 'terminal', color: { primary: '#7762a4' } });
       const topics = ctx.get('topics');
@@ -117,6 +108,46 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       const jobs = new Map<string, LiveJob>();
       const openFile = home.path('plugins', 'background', 'open.json');
       const openJobs = new Map(readJson<OpenJob[]>(openFile, []).map((job) => [job.jobId, job]));
+      const histories = new Map<string, JobHistory>();
+      let scanning: JobHistory | undefined;
+      const historyFor = (dir: string) => {
+        const file = historyFile(dir);
+        let history = histories.get(file);
+        if (!history) {
+          history = scanning?.file === file ? scanning : new JobHistory(file);
+          histories.set(file, history);
+        }
+        return history;
+      };
+      const prune = (history: JobHistory) => history.prune(
+        Number(ext.config.get('historyKeepDays')), Number(ext.config.get('historyMaxJobs')),
+        (id) => openJobs.has(id) || jobs.has(id),
+      );
+      let active = true, sweepAgain = false;
+      const sweep = async () => {
+        if (scanning) {
+          sweepAgain = true;
+          return;
+        }
+        do {
+          sweepAgain = false;
+          for (const topic of topics.list()) {
+            if (!active) break;
+            const file = historyFile(topic.dir);
+            if (!existsSync(file)) continue;
+            // Cold topics only occupy memory for the duration of their sweep. A concurrent request adopts the same log.
+            scanning = histories.get(file) ?? new JobHistory(file);
+            try {
+              const history = await scanning.load();
+              if (active && topics.get(topic.id)?.deletedAt === null && prune(history)) push.send('background.changed', { topicId: topic.id });
+            } catch (error) {
+              log('background', `could not prune history for ${topic.id}`, error);
+            } finally {
+              scanning = undefined;
+            }
+          }
+        } while (active && sweepAgain);
+      };
       const saveOpen = () => writeDocuments(home, [{ path: openFile, value: [...openJobs.values()] }]);
       const hasSchedule = () => entry.ops().ops.some(({ name }) => name === 'schedule.create');
       const visibleMessage = (topicId: string, messageId?: string) => {
@@ -195,7 +226,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const { messageId } = finished;
         try {
           if (existsSync(dir)) {
-            appendRecord(historyFile(dir), {
+            historyFor(dir).append({
               ...record, checkTaskId: open.checkTaskId,
               endedAt, code, signal, stopped, timedOut, messageId, error: finished.error,
             });
@@ -204,6 +235,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             });
           }
           await clearCheck(open);
+          if (existsSync(dir)) {
+            const history = await historyFor(dir).load();
+            if (active) prune(history);
+          }
         } catch (error) {
           log('background', `could not finalize ${record.id}`, error);
         }
@@ -216,7 +251,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           forget(open);
           return;
         }
-        const record = readHistory(historyFile(topic.dir)).find(({ id }) => id === open.jobId);
+        const record = (await historyFor(topic.dir).load()).get(open.jobId);
         if (!record || record.endedAt !== undefined) {
           await clearCheck(open);
           return;
@@ -250,7 +285,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             ...(thread ? { thread } : {}),
             ...(startedMessageId ? { startedMessageId } : {}),
           };
-          const file = historyFile(topic.dir);
+          const history = historyFor(topic.dir);
           const open: OpenJob = { jobId: record.id, topicId };
           const job: LiveJob = {
             ...record, output: '',
@@ -261,7 +296,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             }),
           };
           try {
-            appendRecord(file, record);
+            history.append(record);
             openJobs.set(job.id, open);
             saveOpen();
           } catch (error) {
@@ -277,7 +312,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             const { id } = task as { id: string };
             open.checkTaskId = job.checkTaskId = id;
             saveOpen();
-            appendRecord(file, { ...record, checkTaskId: id });
+            history.append({ ...record, checkTaskId: id });
             return undefined;
           }).catch((error) => {
             job.child.kill(true);
@@ -302,6 +337,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         job.child.kill(true);
       };
       ctx.on('topic.updated', ({ topic }) => {
+        if (topic.deletedAt) histories.delete(historyFile(topic.dir));
         if (!topic.deletedAt && topic.archivedAt === null) return;
         for (const job of jobs.values()) if (job.topicId === topic.id) stop(job);
       });
@@ -356,21 +392,27 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         input: object({
           topic: { type: 'string', description: '主题编号，省略时列出所有运行中的任务' },
           history: { type: 'boolean', description: '同时读取指定主题里的历史任务' },
+          limit: { type: 'integer', minimum: 1, maximum: 100, description: '每页历史任务数，默认 20，上限 100。首页另列全部运行中任务' },
+          before: { type: 'string', minLength: 1, description: '上一页最后一条历史任务的编号，续读更早的历史' },
         }),
         http: ['GET', '/api/jobs'], topic: 'topic', agent: true,
-        run({ topic: topicId, history }: { topic?: string; history?: boolean }) {
+        async run({ topic: topicId, history, limit, before }: { topic?: string; history?: boolean; limit?: number; before?: string }) {
+          if (limit !== undefined && (limit < 1 || limit > 100)) throw new HttpError(400, '每页历史任务数须在 1 到 100 之间');
+          if (before === '') throw new HttpError(400, '历史游标不能为空');
+          if (!history && (before !== undefined || limit !== undefined)) throw new HttpError(400, '分页参数需要 history=true');
           if (topicId === undefined) {
             if (history) throw new HttpError(400, '读取历史要指定主题（topic）');
             return [...jobs.values()].map(runningView);
           }
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
-          const running = [...jobs.values()].filter((job) => job.topicId === topic.id);
-          if (!history) return running.map(runningView);
-          const records = readHistory(historyFile(topic.dir))
-            .filter((record) => record.topicId === topic.id && !jobs.has(record.id))
-            .sort((a, b) => (b.endedAt ?? b.startedAt) - (a.endedAt ?? a.startedAt));
-          return [...running.sort((a, b) => b.startedAt - a.startedAt).map(runningView), ...records.map(historyView)];
+          if (!history) return [...jobs.values()].filter((job) => job.topicId === topic.id).map(runningView);
+          const journal = await historyFor(topic.dir).load();
+          if (active) prune(journal);
+          const records = journal.page(topic.id, limit ?? 20, before, jobs);
+          const live = before === undefined ? [...jobs.values()].filter((job) => job.topicId === topic.id)
+            .sort((a, b) => b.startedAt - a.startedAt).map(runningView) : [];
+          return [...live, ...records.map(historyView)];
         },
       }));
       ctx.effect(entry.op({
@@ -394,10 +436,16 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         return `后台任务 · ${member} · ${topic} · \`${commandSummary(command)}\``;
       }));
       ctx.effect(() => {
+        active = false;
         for (const job of jobs.values()) job.child.kill(true);
         jobs.clear();
       });
       if (!home.checkOnly) {
+        const timer = setInterval(() => void sweep(), 15 * MINUTE).unref();
+        ctx.effect(() => clearInterval(timer));
+        ctx.on('config.changed', ({ scope, key }) => {
+          if (scope === 'plugin:background' && (key === 'historyKeepDays' || key === 'historyMaxJobs')) void sweep();
+        });
         const restore = async () => {
           await Promise.all([...openJobs.values()].filter(({ jobId }) => !jobs.has(jobId)).map(reconcile));
         };

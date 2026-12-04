@@ -1,12 +1,37 @@
 import { isNpmPackage } from './npm.ts';
+import { PLUGIN_ID } from './plugin-manifest.ts';
 
 export interface CatalogEntry {
   package: string;
+  id?: string;
   name?: string;
   description?: string;
+  icon?: string;
 }
 
 const CATALOG_LIMIT = 1024 * 1024;
+const ICON_URL_LIMIT = 512;
+
+function catalogId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return PLUGIN_ID.test(trimmed) ? trimmed : undefined;
+}
+
+function catalogIcon(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > ICON_URL_LIMIT) return undefined;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (url.protocol !== 'https:' || url.username || url.password) return undefined;
+  const normalized = url.toString();
+  return normalized.length <= ICON_URL_LIMIT ? normalized : undefined;
+}
 
 async function readCatalog(address: string): Promise<CatalogEntry[]> {
   const url = new URL(address);
@@ -37,10 +62,14 @@ async function readCatalog(address: string): Promise<CatalogEntry[]> {
   for (const item of data.plugins) {
     if (!item || !isNpmPackage(item.package) || plugins.has(item.package)) continue;
     const { name, description } = item;
+    const id = catalogId(item.id);
+    const icon = catalogIcon(item.icon);
     plugins.set(item.package, {
       package: item.package,
+      ...(id ? { id } : {}),
       ...(typeof name === 'string' && name.trim() ? { name: name.trim().slice(0, 160) } : {}),
       ...(typeof description === 'string' && description.trim() ? { description: description.trim().slice(0, 500) } : {}),
+      ...(icon ? { icon } : {}),
     });
   }
   return Array.from(plugins.values());

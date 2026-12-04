@@ -240,6 +240,17 @@ export function visibleTo(visibility: Message['visibility'], memberId?: string |
   return visibility === undefined || visibility === 'all' || (memberId != null && Array.isArray(visibility) && visibility.includes(memberId));
 }
 
+function sameVisibilityScope(a: Message['visibility'], b: Message['visibility']): boolean {
+  if (a === b) return true;
+  if ((a === undefined || a === 'all') && (b === undefined || b === 'all')) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    const left = [...new Set(a)].sort();
+    const right = [...new Set(b)].sort();
+    return left.length === right.length && left.every((id, index) => id === right[index]);
+  }
+  return false;
+}
+
 /** May a message with this visibility appear in the background of a turn with that visibility? */
 export function visibleInTurn(messageVisibility: Message['visibility'], memberId: string, turnVisibility?: Message['visibility']): boolean {
   if (!visibleTo(messageVisibility, memberId)) return false;
@@ -755,13 +766,21 @@ export const messagesPlugin: Plugin = {
         return new Set(rows.map((row) => row.id));
       },
       readBy(id) {
-        const message = publicHistory.get(id);
+        const message = stored(id);
+        if (!message || message.deletedAt !== undefined) return undefined;
+        const isPublic = message.visibility === undefined || message.visibility === 'all';
         // A turn can attach later reads to an independent reply already in the channel.
-        const row = message && (db.prepare(`
-          SELECT * FROM messages WHERE topic_id = ? AND seq IS NOT NULL AND deleted_at IS NULL AND message_visible(to_members, NULL)
-            AND EXISTS (SELECT 1 FROM json_each(read_ids) WHERE value = ?) ORDER BY seq DESC LIMIT 1
-        `).get(message.topicId, id) as Row | undefined);
-        return row ? read(row) : undefined;
+        const rows = db.prepare(`
+          SELECT * FROM messages WHERE topic_id = ? AND seq IS NOT NULL AND deleted_at IS NULL
+            AND EXISTS (SELECT 1 FROM json_each(read_ids) WHERE value = ?) ORDER BY seq DESC
+        `).all(message.topicId, id) as Row[];
+        for (const row of rows) {
+          const candidate = read(row);
+          if (isPublic ? visibleTo(candidate.visibility, null) : sameVisibilityScope(candidate.visibility, message.visibility)) {
+            return candidate;
+          }
+        }
+        return undefined;
       },
       publish({ id = newId('msg'), topicId, from, content, to = [], visibility, replyTo, thread, threadable, attachments = [], note, parts = [], read = [] }, recordChange) {
         if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');

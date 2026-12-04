@@ -17,9 +17,11 @@
 
 ## 列表独立滚动
 
-列表块声明 `scroll: true` 后生成 `.vw-scroll`。从它到 `.page`、`.panel-body` 或 `.dialog-body` 的实体容器必须处在可收缩的 flex 纵列链上，不能在列表外套普通容器。自定义中间容器使用 `display: flex; flex-direction: column; min-height: 0`，列表自身使用 `flex: 0 1 auto; min-height: 0`；`.vw-view` 的 `display: contents` 包装不属于实体容器链。
+列表块声明 `scroll: true` 后生成 `.vw-scroll`。从它到 `.page`、`.panel-body`、`.dialog-body` 或 `.vw-pane-scroll` 的实体容器必须处在可收缩的 flex 纵列链上，不能在列表外套普通容器（内置 `.section` 与 `.vw-box` 已在直含 `.vw-scroll` 时自动接续纵列链）。自定义中间容器使用 `display: flex; flex-direction: column; min-height: 0`，列表自身使用 `flex: 0 1 auto; min-height: 0`；`.vw-view` 的 `display: contents` 包装不属于实体容器链。
 
-视口高度至少 540 像素时，含 `.vw-scroll` 的外层锁成 `overflow: hidden`，顶栏、工具条和搜索固定，仅列表滚动；断链会裁掉列表底部且滚不到。低于 540 像素时列表按内容展开，退回外层滚动。`split` 的左右分栏沿用分栏自己的高度规则。
+视口高度至少 540 像素时，含 `.vw-scroll` 的外层锁成 `overflow: hidden`，顶栏、工具条和搜索固定，仅列表滚动；断链会裁掉列表底部且滚不到。低于 540 像素时列表按内容展开，退回外层滚动。`split` 的左右分栏沿用分栏自己的高度规则；`panes` 的各分栏在各自 `.vw-pane-scroll` 内独立判定。
+
+对于未声明 `.vw-scroll` 的多区块工作台容器（`.panel-body` 与 `.vw-pane-scroll`，排除含 `split`、`panes` 或对话流 `.stream-list` 的容器），视口高度至少 540 像素时，其中的顶层普通列表（`.group.lr-list`，排除 `.vw-scroll`、`[data-rows]`、`.lr-tree` 与展开行 `.lr-more` 内的嵌套列表）默认按 `max-height: min(52dvh, 460px)` 限高并开启独立纵向滚动（`overscroll-behavior: auto`）：指针落在长列表内时优先滚列表、触顶/底后顺滑交接外层面板，指针在上方区块或空白处时滚整个工作台，短列表则无滚动条。
 
 ## 标题层级、说明文字与键值分组
 

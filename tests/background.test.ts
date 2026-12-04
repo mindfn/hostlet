@@ -4,6 +4,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Events } from '../src/runtime/runtime.ts';
+import { JobHistory } from '../src/plugins/background/history.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
@@ -103,6 +104,103 @@ test('background history records process results, orders jobs, and locates visib
   const { address: _address, ...withoutAddress } = completed;
   assert.deepEqual(updated, { ...withoutAddress, messageDeleted: true });
   await t.close();
+});
+
+test('job history uses bounded pages, pins live jobs once, and keeps a stable cursor across tied times and new completions', async () => {
+  const t = await testHost();
+  t.a2a.hold(true);
+  const topic = t.topics.create({ title: 'paged job history' });
+  const now = Date.now(), file = join(topic.dir, 'background.jsonl');
+  const rows = Array.from({ length: 24 }, (_, i) => ({
+    id: 'job_' + String(i).padStart(2, '0'), topicId: topic.id, memberId: 'owner', command: 'echo 測試', note: '',
+    startedAt: now - 100, endedAt: now, code: 0,
+  }));
+  writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const entry = t.host.runtime.get('entry');
+  const { id: live } = await entry.invoke('instances.job_start', { topicId: topic.id, command: longCommand, service: true }) as { id: string };
+  const url = t.host.url + '/api/jobs?topic=' + topic.id;
+  const page = async (args: string) => (await (await fetch(url + '&history=true' + args)).json()) as JobRow[];
+  const ids = (items: JobRow[]) => items.map((item) => item.id);
+  const first = await page('');
+  assert.deepEqual(ids(first), [live, ...rows.slice(4).reverse().map((row) => row.id)]);
+  assert.deepEqual(ids(await page('&limit=2')), [live, 'job_23', 'job_22']);
+  const { id: added } = await entry.invoke('instances.job_start', { topicId: topic.id, command: 'exit 0' }) as { id: string };
+  await until(() => !t.host.runtime.get('background').get(added), 'a completion between pages');
+  assert.deepEqual(ids(await page('&limit=2&before=job_22')), ['job_21', 'job_20']);
+  assert.deepEqual(ids(await page('&limit=5&before=job_02')), ['job_01', 'job_00']);
+  assert.deepEqual(await page('&before=job_00'), []);
+  assert.deepEqual(await page('&before=removed-job'), []);
+  assert.deepEqual(await page('&before=' + live), []);
+  for (const args of ['&limit=2', '&history=true&limit=0', '&history=true&limit=101', '&history=true&limit=1.5', '&history=true&before=']) {
+    assert.equal((await fetch(url + args)).status, 400, args);
+  }
+  await entry.invoke('instances.job_stop', { id: live });
+  await t.close();
+});
+
+test('opening and compacting an existing journal preserves concurrent appends and old records needed for recovery', async () => {
+  const file = join(testDirectory('job-history-'), 'background.jsonl');
+  const base = { id: 'old', topicId: 'topic', memberId: 'owner', command: 'echo 旧记录', note: '', startedAt: 1 };
+  const open = { ...base, id: 'recover', checkTaskId: 'check' };
+  writeFileSync(file, [base, open].map((row) => JSON.stringify(row)).join('\n') + '\n');
+  const history = new JobHistory(file);
+  const loading = history.load();
+  const finished = { ...base, id: 'recent', endedAt: Date.now(), code: 0 };
+  history.append(finished);
+  await loading;
+  assert.equal(history.prune(1, 1, (id) => id === open.id), true);
+  assert.equal(history.get('old'), undefined);
+  const restored = await new JobHistory(file).load();
+  assert.deepEqual(restored.get(open.id), open);
+  assert.deepEqual(restored.get(finished.id), finished);
+});
+
+test('retention compacts finished history by age and count, protects a service, and sweeps untouched topics on configuration changes', async () => {
+  const t = await testHost();
+  t.a2a.hold(true);
+  const topic = t.topics.create({ title: 'history retention' });
+  const cold = t.topics.create({ title: 'unopened history' });
+  const message = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'original report' });
+  const now = Date.now(), day = 86_400_000;
+  const seed = (where: typeof topic, ages: number[]) => {
+    const rows = ages.flatMap((days, i) => {
+      const start = { id: 'job_' + i, topicId: where.id, memberId: 'owner', startedAt: now - (days + 1) * day, command: 'exit 0', note: '' };
+      return [start, { ...start, endedAt: now - days * day, code: 0, messageId: message.id }];
+    });
+    const file = join(where.dir, 'background.jsonl');
+    writeFileSync(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+    return file;
+  };
+  const file = seed(topic, [1, 2, 3, 40]), otherFile = seed(cold, [4, 40]);
+  const raw = (path: string): JobRow[] => readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line));
+  const entry = t.host.runtime.get('entry');
+  const { id: service } = await entry.invoke('instances.job_start', { topicId: topic.id, command: longCommand, service: true }) as { id: string };
+  async function configure(updates: Record<string, number>) {
+    const response = await fetch(t.host.url + '/api/config', {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scope: 'plugin:background', updates }),
+    });
+    assert.equal(response.status, 200);
+  }
+  await configure({ historyMaxJobs: 2 });
+  await until(() => raw(otherFile).length === 1 && raw(file).length === 3, 'configuration sweep without opening either topic');
+  assert.deepEqual(raw(file).map((row) => row.id).sort(), [service, 'job_0', 'job_1'].sort());
+  assert.equal(raw(otherFile)[0]!.id, 'job_0');
+  assert.equal(t.messages.get(message.id)?.content, 'original report');
+  assert.deepEqual((await jobs(t, topic.id, true)).map((row) => row.id), [service, 'job_0', 'job_1']);
+  await configure({ historyKeepDays: 1, historyMaxJobs: 0 });
+  await until(() => raw(file).length === 1 && raw(otherFile).length === 0, 'shorter retention, including the idle topic');
+  assert.equal(raw(file)[0]!.id, service);
+  assert.ok(t.host.runtime.get('background').get(service));
+  await configure({ historyKeepDays: 0, historyMaxJobs: 1 });
+  await entry.invoke('instances.job_stop', { id: service });
+  await until(() => !t.host.runtime.get('background').get(service), 'the service to stop');
+  const { id: another } = await entry.invoke('instances.job_start', { topicId: topic.id, command: 'exit 0' }) as { id: string };
+  await until(() => raw(file).length === 1 && raw(file)[0]?.id === another && raw(file)[0]?.endedAt !== undefined, 'writes enforce the count cap');
+  await t.close(true);
+  const reopened = await testHost(t.home);
+  assert.deepEqual((await jobs(reopened, topic.id, true)).map((row) => row.id), [another]);
+  await reopened.close();
 });
 
 test('background reports keep shell text literal with inline code or matching fences', async () => {

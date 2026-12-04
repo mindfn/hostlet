@@ -1412,9 +1412,8 @@
      "cardFromFloor": "来自「{0}」那一楼 · 点击查看原楼",
      "subNewTitle": "在「{0}」下面新建子主题",
      "renameTitle": "主题的标题",
-     "sealTitle": "封存 {0} 的会话",
-     "sealText": "会先记录这个主题的进度，再封存当前客户端会话。下次在这里继续时会带上进度记录。",
-     "sealOk": "记录进度并封存",
+     "sealRequested": "正在后台记录 {0} 的进度并封存会话",
+     "sealedSilent": "已静默封存 {0} 的会话",
      "capOwn": "本主题设置",
      "capPlugins": "插件",
      "capInherited": "沿用上级",
@@ -1524,6 +1523,7 @@
      "sessReasonGone": "原会话已不存在",
      "sessReasonAdopted": "接管了其他会话",
      "sessReasonAdapter": "切换了客户端",
+     "sessReasonAccount": "切换了账号",
      "sessReasonExpired": "超过 15 天自动重开",
      "kvNote": "说明",
      "sessUnknownNote": "早期记录未保存会话编号",
@@ -1553,7 +1553,11 @@
     "ext": {
      "pluginsTitle": "能力扩展",
      "disabled": "已停用",
-     "pluginsHelp": "管理随宿主提供的能力和已安装的外部插件。可以从本地目录或离线包安装插件，在详情里查看来源、更新或卸载，配置统一在系统设置里修改。启停会立即生效，并保留到下次启动。",
+     "pluginsHelp": "管理随宿主提供的能力、已安装的外部插件以及目录中的推荐插件。顶部可搜索已安装与推荐插件，也可以通过安装菜单从 npm、本地目录或离线包安装。启停会立即生效，并保留到下次启动。",
+     "installMenu": "安装",
+     "searchPlaceholder": "搜索已安装或推荐插件",
+     "secInstalled": "已安装",
+     "secRecommended": "推荐",
      "srcLocalDir": "本地目录 · {0}",
      "srcNpm": "npm · {0}",
      "srcArchive": "离线包 · {0}",
@@ -1578,9 +1582,17 @@
      "npmRequired": "请输入 npm 包名。",
      "catalog": "浏览插件目录",
      "catalogLoading": "正在读取插件目录",
+     "catalogRefresh": "刷新推荐插件目录",
+     "catalogPartial": "{0} 个目录源读取失败，当前仅显示可用目录。",
+     "catalogNoMatch": "没有匹配的推荐插件。",
+     "catalogSource": "目录 · {0}",
+     "catalogFrom": "目录来源",
+     "catalogInstallVia": "安装方式",
      "noCatalog": "尚未配置插件目录源。",
-     "emptyCatalog": "该目录没有插件。",
+     "emptyCatalog": "目录中暂无插件。",
+     "catalogAllInstalled": "推荐的插件都已安装。",
      "catalogInstalled": "已安装",
+     "switchToNpm": "改为从 npm 安装",
      "checkUpdate": "检查更新",
      "upToDate": "已安装 {0}，没有可用更新。",
      "upgradeTitle": "升级 npm 插件？",
@@ -3024,9 +3036,8 @@
      "cardFromFloor": "From thread \"{0}\" · Click to view",
      "subNewTitle": "New subtopic under \"{0}\"",
      "renameTitle": "Topic title",
-     "sealTitle": "Seal {0}’s session",
-     "sealText": "Progress for this topic will be recorded before sealing the current client session. It will be included next time.",
-     "sealOk": "Record & seal",
+     "sealRequested": "Recording {0}’s progress and sealing session in the background",
+     "sealedSilent": "Silently sealed {0}’s session",
      "capOwn": "Set for this topic",
      "capPlugins": "Plugins",
      "capInherited": "Inherited",
@@ -3136,6 +3147,7 @@
      "sessReasonGone": "Previous session no longer exists",
      "sessReasonAdopted": "Replaced by adopted session",
      "sessReasonAdapter": "Client adapter changed",
+     "sessReasonAccount": "Account changed",
      "sessReasonExpired": "Reopened after 15 days",
      "kvNote": "Note",
      "sessUnknownNote": "Earlier records did not store a session ID",
@@ -3165,7 +3177,11 @@
     "ext": {
      "pluginsTitle": "Extensions",
      "disabled": "Disabled",
-     "pluginsHelp": "Manage built-in capabilities and installed external plugins. Install from a local directory or archive, inspect source, update, or uninstall. Edit configuration in System Settings. Changes apply immediately and persist across restarts.",
+     "pluginsHelp": "Manage built-in capabilities, installed external plugins, and recommended plugins from configured catalogs. Search across installed and recommended plugins, or install from npm, a local folder, or an archive. Changes apply immediately and persist across restarts.",
+     "installMenu": "Install",
+     "searchPlaceholder": "Search installed or recommended plugins",
+     "secInstalled": "Installed",
+     "secRecommended": "Recommended",
      "srcLocalDir": "Local directory · {0}",
      "srcNpm": "npm · {0}",
      "srcArchive": "Archive · {0}",
@@ -3190,9 +3206,17 @@
      "npmRequired": "Enter an npm package name.",
      "catalog": "Browse plugin catalogs",
      "catalogLoading": "Loading plugin catalogs",
+     "catalogRefresh": "Refresh recommended plugin catalogs",
+     "catalogPartial": "{0} catalog source(s) failed to load; showing available catalogs.",
+     "catalogNoMatch": "No matching recommended plugins.",
+     "catalogSource": "Catalog · {0}",
+     "catalogFrom": "Catalog source",
+     "catalogInstallVia": "Install method",
      "noCatalog": "No plugin catalogs configured.",
-     "emptyCatalog": "This catalog has no plugins.",
+     "emptyCatalog": "No plugins in catalog.",
+     "catalogAllInstalled": "All recommended plugins are installed.",
      "catalogInstalled": "Installed",
+     "switchToNpm": "Switch to npm",
      "checkUpdate": "Check for updates",
      "upToDate": "{0} is installed. No update available.",
      "upgradeTitle": "Upgrade npm plugin?",
@@ -3518,6 +3542,7 @@
     {
      "type": "list",
      "id": "hl-traj",
+     "scroll": true,
      "groups": "$.traj",
      "empty": "t:hl.pdl.s099",
      "row": {
@@ -4886,68 +4911,6 @@
       "type": "pre",
       "text": "$.excerpt",
       "when": "$.excerpt"
-     }
-    ]
-   },
-   "dlg.hlPluginCatalog": {
-    "vm": "hlPluginCatalog",
-    "title": "t:hl.ext.catalog",
-    "wide": true,
-    "rows": 15,
-    "blocks": [
-     {
-      "type": "component",
-      "use": "loadingStatus",
-      "props": "t:hl.ext.catalogLoading",
-      "when": "$.pending"
-     },
-     {
-      "type": "notice",
-      "tone": "warn",
-      "text": "$.error",
-      "when": "$.error"
-     },
-     {
-      "type": "empty",
-      "text": "t:hl.ext.noCatalog",
-      "when": "$.empty"
-     },
-     {
-      "type": "list",
-      "id": "hl-plugin-catalog",
-      "groups": "$.groups",
-      "group": {
-       "title": "@title"
-      },
-      "row": {
-       "layout": "two",
-       "key": "@key",
-       "title": "@title",
-       "sub": "@sub",
-       "cols": [
-        {
-         "control": {
-          "type": "button",
-          "label": "t:hl.ext.installNpmOk",
-          "act": "hlCatalogInstall",
-          "args": {
-           "package": "@package"
-          }
-         },
-         "when": "@install",
-         "w": "ctl"
-        }
-       ],
-       "aside": [
-        [
-         {
-          "text": "t:hl.ext.catalogInstalled",
-          "variant": "meta",
-          "when": "@installed"
-         }
-        ]
-       ]
-      }
      }
     ]
    },
@@ -6554,6 +6517,9 @@
      {
       "type": "split",
       "picked": "$.picked",
+      "back": {
+       "act": "hlExtBack"
+      },
       "left": [
        {
         "type": "head",
@@ -6562,90 +6528,188 @@
         "actions": [
          {
           "type": "button",
-          "label": "t:hl.pdl.s021",
-          "act": "hlPluginDirectory",
-          "when": "$.canInstall"
-         },
-         {
-          "type": "button",
-          "label": "t:hl.pdl.s074",
-          "act": "hlPluginArchive",
-          "when": "$.canInstall"
-         },
-         {
-          "type": "button",
-          "label": "t:hl.ext.installNpm",
-          "act": "hlPluginNpm",
-          "when": "$.canInstall"
-         },
-         {
-          "type": "button",
-          "label": "t:hl.ext.catalog",
-          "act": "hlPluginCatalog",
-          "when": "$.canInstall"
+          "icon": "plus",
+          "label": "t:hl.ext.installMenu",
+          "when": "$.canInstall",
+          "items": [
+           {
+            "label": "t:hl.ext.installNpm",
+            "act": "hlPluginNpm"
+           },
+           {
+            "label": "t:hl.pdl.s021",
+            "act": "hlPluginDirectory"
+           },
+           {
+            "label": "t:hl.pdl.s074",
+            "act": "hlPluginArchive"
+           }
+          ]
          }
         ]
        },
        {
         "type": "search",
         "id": "hl-ext-q",
-        "placeholder": "t:hl.pdl.s112",
+        "placeholder": "t:hl.ext.searchPlaceholder",
         "value": "$.q",
         "input": "hlExtQ"
        },
        {
-        "type": "list",
-        "id": "hl-ext",
-        "scroll": true,
-        "groups": "$.groups",
-        "group": {
-         "title": "@title",
-         "act": ""
-        },
-        "row": {
-         "layout": "two",
-         "key": "@key",
-         "title": "@title",
-         "sub": "@sub",
-         "cur": "@cur",
-         "aside": [
-          [
+        "type": "box",
+        "variant": "scroll",
+        "when": "!$.none",
+        "blocks": [
+         {
+          "type": "disclosure",
+          "key": "hl-ext-installed",
+          "open": true,
+          "title": "t:hl.ext.secInstalled",
+          "count": "$.installedCount",
+          "when": "$.hasInstalled",
+          "blocks": [
            {
-            "dot": "@tone",
-            "when": "@tone"
-           },
-           {
-            "text": "@state",
-            "variant": "meta",
-            "when": "@state"
-           },
-           {
-            "text": "@overrideNote",
-            "variant": "meta",
-            "when": "@overrideNote"
+            "type": "list",
+            "id": "hl-ext",
+            "groups": "$.groups",
+            "group": {
+             "title": "@title",
+             "act": ""
+            },
+            "row": {
+             "layout": "two",
+             "key": "@key",
+             "title": "@title",
+             "sub": "@sub",
+             "cur": "@cur",
+             "aside": [
+              [
+               {
+                "dot": "@tone",
+                "when": "@tone"
+               },
+               {
+                "text": "@state",
+                "variant": "meta",
+                "when": "@state"
+               },
+               {
+                "text": "@overrideNote",
+                "variant": "meta",
+                "when": "@overrideNote"
+               }
+              ]
+             ],
+             "act": "hlExtPick",
+             "args": {
+              "k": "@key"
+             },
+             "cols": [
+              {
+               "control": {
+                "type": "switch",
+                "value": "@on",
+                "act": "hlExtToggle",
+                "args": {
+                 "k": "@key"
+                },
+                "label": "@title"
+               },
+               "w": "ctl",
+               "when": "@canToggle"
+              }
+             ]
+            }
            }
           ]
-         ],
-         "act": "hlExtPick",
-         "args": {
-          "k": "@key"
          },
-         "cols": [
-          {
-           "control": {
-            "type": "switch",
-            "value": "@on",
-            "act": "hlExtToggle",
-            "args": {
-             "k": "@key"
-            },
-            "label": "@title"
+         {
+          "type": "disclosure",
+          "key": "hl-ext-catalog",
+          "open": true,
+          "title": "t:hl.ext.secRecommended",
+          "count": "$.catalogCount",
+          "when": "$.showCatalog",
+          "actions": [
+           {
+            "type": "button",
+            "iconOnly": true,
+            "icon": "refresh",
+            "label": "t:common.refresh",
+            "tip": "t:hl.ext.catalogRefresh",
+            "busy": "$.catalogPending",
+            "act": "hlExtCatalogRefresh"
+           }
+          ],
+          "blocks": [
+           {
+            "type": "component",
+            "use": "loadingStatus",
+            "props": "t:hl.ext.catalogLoading",
+            "when": "$.catalogInitialLoading"
            },
-           "w": "ctl",
-           "when": "@canToggle"
-          }
-         ]
-        }
+           {
+            "type": "notice",
+            "tone": "warn",
+            "text": "$.catalogError",
+            "when": "$.catalogError"
+           },
+           {
+            "type": "list",
+            "id": "hl-ext-catalog-list",
+            "from": "$.catalogItems",
+            "partial": "$.catalogPartial",
+            "empty": "$.catalogEmpty",
+            "when": "$.showCatalogList",
+            "next": {
+             "key": "hl-ext-catalog-next",
+             "act": "hlExtCatalogMore",
+             "when": "$.catalogMore",
+             "busy": "$.catalogPending"
+            },
+            "row": {
+             "layout": "two",
+             "key": "@key",
+             "lead": [
+              {
+               "glyph": "@glyph"
+              }
+             ],
+             "title": "@title",
+             "sub": "@sub",
+             "cur": "@cur",
+             "act": "hlExtPick",
+             "args": {
+              "k": "@pickKey"
+             },
+             "aside": [
+              [
+               {
+                "text": "t:hl.ext.catalogInstalled",
+                "variant": "meta",
+                "when": "@installed"
+               }
+              ]
+             ],
+             "cols": [
+              {
+               "control": {
+                "type": "button",
+                "label": "t:hl.ext.installNpmOk",
+                "act": "hlCatalogInstall",
+                "args": {
+                 "package": "@package"
+                }
+               },
+               "w": "ctl",
+               "when": "@install"
+              }
+             ]
+            }
+           }
+          ]
+         }
+        ]
        },
        {
         "type": "empty",
@@ -6662,10 +6726,27 @@
        {
         "type": "head",
         "when": "$.sel",
+        "lead": [
+         {
+          "glyph": "$.sel.glyph",
+          "size": "xl",
+          "when": "$.sel.glyph"
+         }
+        ],
         "title": "$.sel.title",
         "sub": "$.sel.sub",
         "meta": "$.sel.installInfo",
         "actions": [
+         {
+          "type": "button",
+          "primary": true,
+          "label": "t:hl.ext.installNpmOk",
+          "act": "hlCatalogInstall",
+          "args": {
+           "package": "$.sel.package"
+          },
+          "when": "$.sel.canInstallCatalog"
+         },
          {
           "type": "button",
           "label": "t:hl.system.openSettings",
@@ -6683,6 +6764,15 @@
            "name": "$.sel.name"
           },
           "when": "$.sel.canUpdate"
+         },
+         {
+          "type": "button",
+          "label": "t:hl.ext.switchToNpm",
+          "act": "hlPluginSwitchToNpm",
+          "args": {
+           "package": "$.sel.switchNpmPackage"
+          },
+          "when": "$.sel.canSwitchToNpm"
          },
          {
           "type": "button",
@@ -6741,6 +6831,11 @@
         "variant": "para",
         "text": "$.sel.about",
         "when": "$.sel.about"
+       },
+       {
+        "type": "kv",
+        "from": "$.sel.catalogMeta",
+        "when": "$.sel.isCatalog"
        },
        {
         "type": "text",
@@ -7302,6 +7397,12 @@
          {
           "type": "list",
           "id": "hl-run-jobs",
+          "next": {
+           "key": "hl-run-jobs-next",
+           "act": "hlRunMoreJobs",
+           "when": "$.moreJobs",
+           "busy": "$.loadingJobs"
+          },
           "from": "$.jobs",
           "when": "$.hasJobs",
           "row": {

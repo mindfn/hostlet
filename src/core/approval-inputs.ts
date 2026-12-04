@@ -47,6 +47,11 @@ export function prepareInputs(
     parent.properties = { ...parent.properties, [key]: field };
     if (values === undefined) {
       parent.required = parent.required?.filter((one) => one !== key);
+      if (parent.anyOf) {
+        parent.anyOf = parent.anyOf.map((branch) => (branch.required
+          ? { ...branch, required: branch.required.filter((one) => one !== key) }
+          : branch));
+      }
       continue;
     }
     if ('secret' in request && (request.secret !== input.secret || ('format' in request ? request.format : undefined) !== input.format)) {

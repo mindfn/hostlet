@@ -136,11 +136,43 @@ test('npm plugins use the configured scope registry, verify archives and keep da
 });
 
 test('configured plugin catalogs are independent and can be disabled', async (t) => {
+  const longIcon = 'https://hostlet.dev/plugin-icons/' + 'a'.repeat(500) + '.svg';
   const server = createServer((request, response) => {
     if (request.url === '/bad') { response.statusCode = 503; response.end(); return; }
     response.end(JSON.stringify({ plugins: [
-      { package: '@private/tools', name: 'Internal tools', description: 'Local catalog', tarball: 'https://ignored.invalid' },
+      {
+        id: 'tools',
+        package: '@private/tools',
+        name: 'Internal tools',
+        description: 'Local catalog',
+        icon: 'https://hostlet.dev/plugin-icons/icon-tools.svg',
+        tarball: 'https://ignored.invalid',
+      },
       { package: '@private/tools', name: 'Duplicate' },
+      {
+        id: 'INVALID ID!',
+        package: '@private/http-icon',
+        name: 'HTTP icon stripped',
+        icon: 'http://insecure.invalid/icon.svg',
+      },
+      {
+        id: 'bad-creds',
+        package: '@private/cred-icon',
+        name: 'Credentialed icon stripped',
+        icon: 'https://user:pass@hostlet.dev/icon.svg',
+      },
+      {
+        id: 'too-long',
+        package: '@private/long-icon',
+        name: 'Overlong icon stripped',
+        icon: longIcon,
+      },
+      {
+        id: 'js-proto',
+        package: '@private/js-icon',
+        name: 'Script icon stripped',
+        icon: 'javascript:alert(1)',
+      },
       { package: '../fake' },
     ] }));
   });
@@ -157,11 +189,125 @@ test('configured plugin catalogs are independent and can be disabled', async (t)
   assert.deepEqual(lab.config.get('settings', 'plugins.registries'), ['https://hostlet.dev/plugins.json']);
   await set([origin + '/bad', origin + '/good']);
   const report = await get();
+  const expectedPlugins = [
+    {
+      package: '@private/tools',
+      id: 'tools',
+      name: 'Internal tools',
+      description: 'Local catalog',
+      icon: 'https://hostlet.dev/plugin-icons/icon-tools.svg',
+    },
+    { package: '@private/http-icon', name: 'HTTP icon stripped' },
+    { package: '@private/cred-icon', id: 'bad-creds', name: 'Credentialed icon stripped' },
+    { package: '@private/long-icon', id: 'too-long', name: 'Overlong icon stripped' },
+    { package: '@private/js-icon', id: 'js-proto', name: 'Script icon stripped' },
+  ];
   assert.equal(report[0].address, origin + '/bad');
   assert.match(report[0].error, /503/);
   assert.deepEqual(report[1], {
-    address: origin + '/good', plugins: [{ package: '@private/tools', name: 'Internal tools', description: 'Local catalog' }],
+    address: origin + '/good', plugins: expectedPlugins,
   });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = lab.topics.create({ title: 'catalog' });
+  const memberReport = await lab.host.runtime.get('entry').invoke('host.plugin_catalog', {}, { member, topicId: topic.id });
+  assert.deepEqual(memberReport, {
+    plugins: expectedPlugins,
+    unavailable: 1,
+  });
+  const memberJson = JSON.stringify(memberReport);
+  assert.doesNotMatch(memberJson, new RegExp(origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  assert.doesNotMatch(memberJson, /\/bad|\/good|503/);
   await set([]);
   assert.deepEqual(await get(), []);
+  assert.deepEqual(
+    await lab.host.runtime.get('entry').invoke('host.plugin_catalog', {}, { member, topicId: topic.id }),
+    { plugins: [], unavailable: 0 },
+  );
+});
+
+test('local-directory install -> npm overwrite -> local-directory overwrite preserves config and secrets', async (t) => {
+  const npmTarball = npmFixture(first);
+  let registry: string;
+  const server = createServer((request, response) => {
+    const path = decodeURIComponent(new URL(request.url!, 'http://127.0.0.1').pathname);
+    if (path === '/scoped/' + name) {
+      response.setHeader('content-type', 'application/json');
+      response.end(JSON.stringify({
+        name,
+        'dist-tags': { latest: first },
+        versions: { [first]: { name, version: first, dist: { tarball: `${registry}/scoped/fixture-${first}.tgz`, integrity: sum(npmTarball) } } },
+      }));
+      return;
+    }
+    if (path === `/scoped/fixture-${first}.tgz`) {
+      response.end(npmTarball);
+      return;
+    }
+    response.statusCode = 404;
+    response.end('missing');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  registry = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  const settings = testDirectory('plugin-switch-rc-');
+  const rc = join(settings, 'npmrc');
+  writeFileSync(rc, `registry=${registry}/default/\n@fixture:registry=${registry}/scoped/\ncache=${join(settings, 'cache')}\n`);
+  const oldConfig = process.env.npm_config_userconfig;
+  process.env.npm_config_userconfig = rc;
+  t.after(() => { if (oldConfig === undefined) delete process.env.npm_config_userconfig; else process.env.npm_config_userconfig = oldConfig; });
+
+  const writeLocalFixture = (dir: string, version: string) => {
+    writeFileSync(join(dir, 'plugin.yaml'), `pluginId: ${pluginId}
+version: ${version}
+configuration:
+  - { key: note, kind: string }
+  - { key: token, kind: secret }
+`);
+    writeFileSync(join(dir, 'index.mjs'), `export default (home, ext) => ({
+      name: '${pluginId}', needs: ['entry'], start(ctx) {
+        ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${pluginId}/state', () =>
+          ({ version: '${version}', note: ext.config.get('note'), hasToken: !!ext.secrets.get('token') })));
+      }
+    });`);
+  };
+  const localDir1 = testDirectory('plugin-switch-local-1-');
+  writeLocalFixture(localDir1, '0.1.0-local');
+  const localDir2 = testDirectory('plugin-switch-local-2-');
+  writeLocalFixture(localDir2, '0.2.0-local-again');
+
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const api = (path: string, init?: RequestInit) => fetch(lab.host.url + '/api/plugins' + path, init);
+  const detail = async () => (await api('/' + pluginId)).json();
+  const state = async () => (await api('/' + pluginId + '/state')).json();
+
+  // 1. Install from local directory and save config + secret.
+  const firstInstall = await api('/install', json('POST', { source: { kind: 'local-directory', path: localDir1 } }));
+  assert.equal(firstInstall.status, 200, await firstInstall.clone().text());
+  assert.deepEqual((await detail()).source, { kind: 'local-directory', path: localDir1 });
+
+  const saveCfg = await fetch(lab.host.url + '/api/config', json('PUT', { scope: 'plugin:' + pluginId, updates: { note: 'kept across switches', token: 'secret-roundtrip-token' } }));
+  assert.equal(saveCfg.status, 200, await saveCfg.clone().text());
+  assert.deepEqual(await state(), { version: '0.1.0-local', note: 'kept across switches', hasToken: true });
+
+  // 2. Switch to npm: without replace returns 409, with replace:true switches source and keeps config & secret.
+  const npmConflict = await api('/install', json('POST', { source: { kind: 'npm', package: name } }));
+  assert.equal(npmConflict.status, 409);
+  const npmOverwrite = await api('/install', json('POST', { source: { kind: 'npm', package: name }, replace: true }));
+  assert.equal(npmOverwrite.status, 200, await npmOverwrite.clone().text());
+  assert.deepEqual((await detail()).source, { kind: 'npm', package: name });
+  assert.equal((await detail()).version, first);
+  assert.deepEqual(await state(), { version: first, note: 'kept across switches', hasToken: true });
+  assert.equal(JSON.parse(readFileSync(join(lab.home, 'secrets', pluginId + '.json'), 'utf8')).token, 'secret-roundtrip-token');
+
+  // 3. Overwrite back from local directory: without replace returns 409, with replace:true switches back and keeps config & secret.
+  const dirConflict = await api('/install', json('POST', { source: { kind: 'local-directory', path: localDir2 } }));
+  assert.equal(dirConflict.status, 409);
+  const dirOverwrite = await api('/install', json('POST', { source: { kind: 'local-directory', path: localDir2 }, replace: true }));
+  assert.equal(dirOverwrite.status, 200, await dirOverwrite.clone().text());
+  assert.deepEqual((await detail()).source, { kind: 'local-directory', path: localDir2 });
+  assert.equal((await detail()).version, '0.2.0-local-again');
+  assert.deepEqual(await state(), { version: '0.2.0-local-again', note: 'kept across switches', hasToken: true });
+  assert.equal(JSON.parse(readFileSync(join(lab.home, 'secrets', pluginId + '.json'), 'utf8')).token, 'secret-roundtrip-token');
 });

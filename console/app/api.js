@@ -2,7 +2,7 @@
 'use strict';
 const HL = { topics: new Map(), trash: [], members: [], adapters: [], mentions: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, busy: {}, drafts: [], notices: [], topic: null, ready: false };
 /* What is open on screen (popups): kept where the engine watches, so opening and closing draws only what changed. */
-const HU = pdlTrack({ pop: null, inbox: false, rulesStage: 0, extQ: { plugins: '' }, extSel: { plugins: '' }, reply: null, quote: '', composeRefs: {}, topicQ: '', topicTag: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
+const HU = pdlTrack({ pop: null, inbox: false, rulesStage: 0, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', topicTag: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
    a member asked to look into it reads the same thing, and can call the same route again. */
 function hlReport(kind, message) { try { fetch('/api/console/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: kind, message: String(message).slice(0, 600), where: location.hash || '#' }) }).catch(function () {}); } catch (e) { /* telling the host must never be what breaks the page */ } }
@@ -352,17 +352,61 @@ function hlRunJobMessage(job) {
   }
   return job;
 }
-/* Keep the newest response for this open topic. */
-function hlRunReadJobs() {
+/* Only fetch history the user has opened. One extra finished job tells the shared list tail whether it can advance. */
+const HL_RUN_JOB_PAGE = 20;
+function hlRunReadJobs(more, target) {
   if (!hlViewShown('run')) return;
-  const topic = HL.topic, run = topic.run ??= { jobs: [] };
-  const reading = run.reading = {}, path = '/api/jobs?topic=' + encodeURIComponent(topic.id) + '&history=true';
-  return hlFetch('GET', path).catch(function () { return []; }).then(function (items) {
-    if (HL.topic !== topic || !hlViewShown('run') || run.reading !== reading) return;
-    run.jobs = items.filter(function (item) { return item.topicId === topic.id; }).map(hlRunJobMessage);
-    hlRunSyncJobs(run.jobs);
-    render(true);
-  });
+  const topic = HL.topic, run = topic.run ??= { jobs: [] }, previous = run.reading;
+  if (target && previous) {
+    previous.target = target;
+    return previous.done;
+  }
+  if (more && (!run.before || previous)) return previous?.done;
+  const pages = more ? run.pages + 1 : Math.max(1, run.pages || 0, previous?.pages || 0);
+  const reading = run.reading = { pages: pages, target: target || previous?.target };
+  if (more) render(true);
+  const path = '/api/jobs?topic=' + encodeURIComponent(topic.id) + '&history=true&limit=' + (HL_RUN_JOB_PAGE + 1);
+  reading.done = (async function () {
+    const jobs = new Map((more ? run.jobs : []).map(function (row) { return [row.id, row]; }));
+    let before = more ? run.before : null, count = more ? run.pages : 0;
+    try {
+      do {
+        const rows = await hlFetch('GET', path + (before ? '&before=' + encodeURIComponent(before) : ''));
+        if (HL.topic !== topic || !hlViewShown('run')) return;
+        if (run.reading !== reading) return run.reading?.done;
+        let finished = 0, last = null;
+        for (const row of rows) {
+          if (row.topicId !== topic.id) continue;
+          if (row.status !== 'running') {
+            if (++finished > HL_RUN_JOB_PAGE) break;
+            last = row.id;
+          }
+          jobs.set(row.id, hlRunJobMessage(row));
+        }
+        before = finished > HL_RUN_JOB_PAGE ? last : null;
+        count++;
+      } while (before && (count < reading.pages || (reading.target && !jobs.has(reading.target))));
+      run.jobs = [...jobs.values()].map(hlRunJobMessage);
+      run.pages = count;
+      run.before = before;
+    } catch (error) {
+      if (HL.topic !== topic || !hlViewShown('run') || run.reading !== reading) return;
+      if (!more && !count) {
+        run.jobs = [];
+        run.pages = 0;
+        run.before = null;
+      }
+    } finally {
+      if (run.reading === reading) {
+        delete run.reading;
+        if (HL.topic === topic && hlViewShown('run')) {
+          hlRunSyncJobs(run.jobs);
+          render(true);
+        }
+      }
+    }
+  })();
+  return reading.done;
 }
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }

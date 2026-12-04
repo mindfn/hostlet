@@ -16,6 +16,7 @@ export interface Schema {
   enum?: readonly unknown[];
   const?: unknown;
   oneOf?: readonly Schema[];
+  anyOf?: readonly Schema[];
   items?: Schema;
   /** A member's @ handle on the way in, an id when the operation runs. */
   member?: true;
@@ -91,20 +92,37 @@ export function check(schema: Schema, value: unknown, at = '', forMember = false
       if (problem) return problem;
     }
   }
-  if (!types.includes('object') || !fits('object', value)) return undefined;
-  const given = value as Record<string, unknown>;
-  const known = schema.properties ?? {};
-  const name = (key: string) => (at ? `${at}.${key}` : key);
-  for (const key of schema.required ?? []) if (!Object.hasOwn(given, key) || given[key] === undefined) return `缺少 ${name(key)}`;
-  for (const [key, one] of Object.entries(given)) {
-    if (one === undefined) continue;
-    const field = Object.hasOwn(known, key) ? known[key] : schema.additionalProperties;
-    if (typeof field === 'object') {
-      const problem = check(field, one, name(key), forMember);
-      if (problem) return problem;
-    } else if (field === false) {
-      const fields = Object.keys(known).filter((key) => !forMember || !known[key]?.secret);
-      return `没有 ${name(key)} 这个参数${fields.length ? `（有的是：${fields.join('、')}）` : '（它不带参数）'}`;
+  if (fits('object', value) && (!types.length || types.includes('object'))) {
+    const given = value as Record<string, unknown>;
+    const known = schema.properties ?? {};
+    const name = (key: string) => (at ? `${at}.${key}` : key);
+    for (const key of schema.required ?? []) if (!Object.hasOwn(given, key) || given[key] === undefined) return `缺少 ${name(key)}`;
+    for (const [key, one] of Object.entries(given)) {
+      if (one === undefined) continue;
+      const field = Object.hasOwn(known, key) ? known[key] : schema.additionalProperties;
+      if (typeof field === 'object') {
+        const problem = check(field, one, name(key), forMember);
+        if (problem) return problem;
+      } else if (field === false) {
+        const fields = Object.keys(known).filter((key) => !forMember || !known[key]?.secret);
+        return `没有 ${name(key)} 这个参数${fields.length ? `（有的是：${fields.join('、')}）` : '（它不带参数）'}`;
+      }
+    }
+  }
+  if (schema.anyOf?.length) {
+    const problems = schema.anyOf.map((branch) => check(branch, value, at, forMember));
+    if (problems.every((problem) => problem !== undefined)) {
+      const requiredOnly = schema.anyOf.every((branch) =>
+        branch.required?.length && !branch.type && !branch.properties && !branch.enum && !branch.items && !branch.anyOf);
+      if (requiredOnly) {
+        const name = (key: string) => (at ? `${at}.${key}` : key);
+        const groups = schema.anyOf.map((branch) => {
+          const keys = branch.required!.map(name);
+          return keys.length > 1 ? `同时提供 ${keys.join('、')}` : keys[0]!;
+        });
+        return `缺少 ${groups.join('，或')}`;
+      }
+      return problems[0];
     }
   }
   return undefined;
@@ -154,21 +172,26 @@ export interface TopicArg {
 export function memberInput({ member, secret: _secret, ...input }: Schema, { topic, reach, named }: TopicArg = {}): Schema {
   if (member) input.description = [input.description, '成员的 @ 名，比如 @kimi'].filter(Boolean).join('。');
   if (input.items) input.items = memberInput(input.items);
+  const filterAnyOf = (branches: readonly Schema[] | undefined, keep: (key: string) => boolean) =>
+    branches?.map((branch) => (branch.required ? { ...branch, required: branch.required.filter(keep) } : branch));
   if (input.properties) {
     const properties = input.properties;
     if (input.required) input.required = input.required.filter((key) => !properties[key]?.secret);
+    if (input.anyOf) input.anyOf = filterAnyOf(input.anyOf, (key) => !properties[key]?.secret);
     input.properties = Object.fromEntries(Object.entries(properties).filter(([, field]) => !field.secret).map(([key, field]) => [key, memberInput(field)]));
   }
   const arg = topic ? input.properties?.[topic] : undefined;
   if (!topic || !arg) return input;
-  const required = (input.required ?? []).filter((key) => key !== topic || (reach && named));
-  if (!reach) return { ...input, properties: Object.fromEntries(Object.entries(input.properties!).filter(([key]) => key !== topic)), required };
+  const keepTopic = (key: string) => key !== topic || !!(reach && named);
+  const required = (input.required ?? []).filter(keepTopic);
+  const anyOf = filterAnyOf(input.anyOf, keepTopic);
+  if (!reach) return { ...input, properties: Object.fromEntries(Object.entries(input.properties!).filter(([key]) => key !== topic)), required, ...(anyOf ? { anyOf } : {}) };
   const how = [
     named ? '' : '不填就是你所在的主题',
     reach === 'own' ? '可直接操作你所在的主题。其他主题要人批准，用 host_invoke 带 why 提请' : '',
     reach === 'below' ? '可直接操作你所在的主题和它下面的主题。范围之外要人批准，用 host_invoke 带 why 提请' : '',
   ];
-  return { ...input, properties: { ...input.properties, [topic]: { ...arg, description: [arg.description, ...how].filter(Boolean).join('；') } }, required };
+  return { ...input, properties: { ...input.properties, [topic]: { ...arg, description: [arg.description, ...how].filter(Boolean).join('；') } }, required, ...(anyOf ? { anyOf } : {}) };
 }
 
 export type HttpBinding = readonly [method: string, pattern: string];
@@ -192,6 +215,10 @@ export function openapi(groups: { name: string; about: string }[], ops: Describe
     const inPath = pattern.split('/').filter((part) => part.startsWith(':')).map((part) => part.slice(1));
     const rest = Object.entries(op.input.properties ?? {}).filter(([key]) => !inPath.includes(key));
     const required = (op.input.required ?? []).filter((key) => !inPath.includes(key));
+    const anyOf = op.input.anyOf?.map((branch) => (branch.required
+      ? { ...branch, required: branch.required.filter((key) => !inPath.includes(key)) }
+      : branch));
+    const bodyRequired = required.length > 0 || (!!anyOf?.length && anyOf.every((branch) => (branch.required?.length ?? 0) > 0));
     const inQuery = method === 'GET' || method === 'DELETE';
     (paths[pattern.replace(/:([^/]+)/g, '{$1}')] ??= {})[method.toLowerCase()] = {
       operationId: op.name,
@@ -203,7 +230,7 @@ export function openapi(groups: { name: string; about: string }[], ops: Describe
         ...inPath.map((key) => ({ name: key, in: 'path', required: true, schema: op.input.properties?.[key] ?? { type: 'string' } })),
         ...(inQuery ? rest.map(([key, schema]) => ({ name: key, in: 'query', required: required.includes(key), schema })) : []),
       ],
-      ...(!inQuery && rest.length ? { requestBody: { required: required.length > 0, content: { 'application/json': { schema: { type: 'object', properties: Object.fromEntries(rest), required, additionalProperties: false } } } } } : {}),
+      ...(!inQuery && rest.length ? { requestBody: { required: bodyRequired, content: { 'application/json': { schema: { type: 'object', properties: Object.fromEntries(rest), required, ...(anyOf ? { anyOf } : {}), additionalProperties: false } } } } } : {}),
       responses: {
         200: {
           description: '结果，JSON',

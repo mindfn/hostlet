@@ -246,7 +246,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         const items = snapshotsOf(memberId, attempts);
         const member = members.get(memberId);
         if (!member?.adapter) throw stale();
-        members.save({ id: member.id, name: member.name, handle: member.handle, adapter: member.adapter, enabled: false });
+        members.save({ id: member.id, enabled: false });
         if (!items.length) return { feedback: text('paused', { member: member.name }) };
 
         const groups = new Map<string, { topicId: string; thread?: string; visibility: Message['visibility']; items: Snapshot[] }>();

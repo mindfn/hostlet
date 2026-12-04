@@ -10,7 +10,7 @@ import { topicOps } from './topic-ops.ts';
 import { makeTopicIndex, type TopicCursor, type TopicPage } from './topic-index.ts';
 import { makeTopicStatus, type TopicStatus } from './topic-status.ts';
 import { isDirRef, isTopicRef } from './types.ts';
-import type { DirRef, Member, Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
+import type { DirRef, Member, Message, Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
 import { log, newId } from './util.ts';
 
 export interface DraftRef {
@@ -251,7 +251,7 @@ declare module '../runtime/runtime.ts' {
     /** What a plugin has that a topic can use or not. */
     'topic.caps': [{ topicId: string }, TopicCap[]];
     /** Plain-text topic context contributed by plugins for `topic_about` and new-session opening turns. */
-    'topic.context': [{ topicId: string; member?: Member; opening?: boolean }, string];
+    'topic.context': [{ topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }, string];
   }
 }
 

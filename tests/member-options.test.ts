@@ -40,7 +40,7 @@ async function reply(host: Host, member: Member, text = 'Hello') {
   await json(host, `/api/topics/${id}/messages`, { content: `${mention(member.handle)}\n${text}` });
   await until(() => host.a2a.turns(id)[0]?.status === 'completed', `${member.handle} to reply`);
   const turn = host.a2a.turns(id)[0]!;
-  return { id, model: turn.model, content: host.messages.get(turn.replyId)!.content };
+  return { id, model: turn.model, content: host.messages.stored(turn.replyId)!.content };
 }
 
 test('key model fields survive catalog failures and empty results and accept a hand-entered model', async (t) => {
@@ -239,9 +239,10 @@ test('handoff inherits the selected client template, with a fixed fallback and a
   };
   const thresholdReached = async (expected: boolean, expectedMark?: { at: number; note: string }) => {
     const topic = (await reply(host, member, '!context 60 100')).id;
-    const asked = () => host.history(topic).some((line) => line.includes('当前客户端会话即将封存'));
+    const asked = () => host.a2a.turns(topic).some((turn) => turn.inputText.includes('当前客户端会话即将封存'));
     if (expected) await until(asked, 'an inherited threshold to request a handoff');
     else assert.equal(asked(), false);
+    assert.equal(host.history(topic).some((line) => line.includes('当前客户端会话即将封存')), false);
     assert.deepEqual(await participantMark(topic, member.id), expectedMark);
     return topic;
   };

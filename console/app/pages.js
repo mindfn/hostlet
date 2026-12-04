@@ -2444,8 +2444,10 @@ A.hlTrashEmpty = function () {
 };
 A.hlSeal = function (d) {
   const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
-  dialog({ title: tc('hl.chat.sealTitle', m.name), text: tc('hl.chat.sealText'), ok: tc('hl.chat.sealOk'), danger: false,
-    on: function () { return hlSave(hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id })); } });
+  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function (res) {
+    toast(tc(res && res.mode === 'silent' ? 'hl.chat.sealedSilent' : 'hl.chat.sealRequested', m.name));
+    render(true);
+  }, hlFail);
 };
 /* Open the composer for a new topic. */
 let hlNewCreated = null;
@@ -3813,7 +3815,7 @@ function hlRunTurn(topic, turn, message) {
 const HL_RUN_SESSION_LABEL_KEYS = { current: 'hl.run.sessCurrent', previous: 'hl.run.sessPrevious', unknown: 'hl.run.sessUnknown' };
 const HL_RUN_SESSION_REASON_KEYS = {
   sealed: 'hl.run.sessReasonSealed', prompt: 'hl.run.sessReasonPrompt', gone: 'hl.run.sessReasonGone',
-  adopted: 'hl.run.sessReasonAdopted', adapter: 'hl.run.sessReasonAdapter', expired: 'hl.run.sessReasonExpired',
+  adopted: 'hl.run.sessReasonAdopted', adapter: 'hl.run.sessReasonAdapter', account: 'hl.run.sessReasonAccount', expired: 'hl.run.sessReasonExpired',
 };
 function hlSessionTitle(session, number) {
   const sealed = session.kind === 'previous' && session.reason === 'sealed';
@@ -3950,12 +3952,14 @@ VM.hlRun = function () {
   const session = parts ? hlSessInfo(parts.memberId, parts.sessionKey) : null;
   const sess = session ? hlSessModel(sessionKey) : null;
   return { membersId: hlRunMembersId(t), members: members, participantsMessage: participantsMessage, jobs: jobs, hasJobs: jobs.length > 0,
+    moreJobs: !!t.run?.before, loadingJobs: !!t.run?.reading,
     sessionKey: sessionKey, sessionPane: !!sess, sessionTitle: session ? session.title : '',
     trajMid: sessionKey, trajFocus: session ? session.title : '',
     traj: sess ? sess.traj : [], trajNone: sess ? sess.trajNone : true, trajEmpty: sess ? sess.trajEmpty : '',
     trajDetail: sess ? sess.trajDetail : { none: true, kv: [], go: '' }, hasTrajDetail: !!(sess && !sess.trajDetail.none) };
 };
 A.hlRunQuotaRefresh = function (d) { return hlRunQuotaRead(hlMember(d.id), true); };
+A.hlRunMoreJobs = function () { return hlRunReadJobs(true); };
 A.hlRunStopJob = function (d) { return hlFetch('POST', '/api/jobs/' + encodeURIComponent(d.id) + '/stop').catch(hlFail); };
 /* What a member is doing in a topic, and how full its context is. One place decides the words. */
 function hlMemberState(tid, m) {
@@ -4607,6 +4611,20 @@ function hlReload(what) {
         HLP.hooks = r[0];
         HLP.startInput = r[1];
       });
+    },
+    pluginCatalog: function () {
+      HLP.pluginCatalogPending = true;
+      render(true);
+      const request = HLP.pluginCatalogRequest = hlFetch('GET', '/api/plugin-catalog');
+      return request.then(function (sources) {
+        if (HLP.pluginCatalogRequest !== request) return;
+        HLP.pluginCatalogPending = false;
+        HLP.pluginCatalog = { sources: Array.isArray(sources) ? sources : [] };
+      }, function (error) {
+        if (HLP.pluginCatalogRequest !== request) return;
+        HLP.pluginCatalogPending = false;
+        HLP.pluginCatalog = { sources: [], error: error.message };
+      });
     }
   };
   return reads[what]().then(function () { render(true); });
@@ -4781,6 +4799,7 @@ A.hlClientsRefresh = function () { return hlAdaptersRead().then(function () { re
 A.hlClients = function () { dialog({ kind: 'hlClients' }); return A.hlClientsRefresh(); };
 /* 能力扩展: every plugin of the host, the built-in ones included, grouped by the kind each one says it is. */
 /* 能力扩展 / Skill / MCP: one page for the three, a list on the left and what the chosen one is on the right. Which of the three it shows comes from the route. */
+const HL_EXT_CATALOG_PAGE = 20;
 function hlExtItems() {
   const sep = tc('hl.common.sepList');
   return HLP.plugins.filter(function (p) { return !p.core; }).map(function (p) {
@@ -4788,7 +4807,7 @@ function hlExtItems() {
     const source = p.source?.kind === 'local-directory' ? tc('hl.ext.srcLocalDir', p.source.path) :
       p.source?.kind === 'npm' ? tc('hl.ext.srcNpm', p.source.package) : p.source ? tc('hl.ext.srcArchive', p.source.filename) : '';
     const overrideNote = p.overrides === 'builtin' ? tc('hl.ext.overrideBuiltin') : '';
-    return { key: 'p:' + p.name, name: p.name, group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: p.state !== 'stopped', foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
+    return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: p.state !== 'stopped', foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
       tone: p.state === 'failed' ? 'danger' : p.state === 'waiting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'waiting' ? tc('hl.ext.stWaiting', p.waitingFor.join(sep)) : p.state === 'stopped' ? tc('hl.ext.stStopped') : '',
       external: p.external, canUpdate: p.source?.kind === 'local-directory', canCheckUpdate: p.source?.kind === 'npm',
       canReload: p.external && p.state === 'started',
@@ -4798,31 +4817,200 @@ function hlExtItems() {
       parts: !on.length ? [] : [{ title: tc('hl.ext.secHooks'), rows: on.map(function (h) { const x = h.by.find(function (y) { return y.plugin === p.name; }); return { key: h.name, title: h.title, sub: (x.title || tc('hl.common.noDesc')) + (x.when ? ' — ' + x.when : '') }; }) }] };
   });
 }
+function hlExtCatalogEntries(installedByPkg, installedById) {
+  const report = HLP.pluginCatalog;
+  const sources = report?.sources || [];
+  const seen = new Set();
+  const entries = [];
+  const byId = new Map();
+  const failed = [];
+  sources.forEach(function (src) {
+    if (src.error) failed.push(src);
+    (src.plugins || []).forEach(function (p) {
+      if (!p || !p.package || seen.has(p.package)) return;
+      seen.add(p.package);
+      const id = typeof p.id === 'string' ? p.id.trim() : '';
+      const installedPlugin = installedByPkg.get(p.package) || (id && installedById ? installedById.get(id) : null) || null;
+      const title = p.name || id || p.package;
+      const sub = p.description || '';
+      const iconUrl = typeof p.icon === 'string' && p.icon.trim() ? p.icon.trim() : '';
+      const entry = {
+        key: 'c:' + p.package,
+        pickKey: installedPlugin ? installedPlugin.key : 'c:' + p.package,
+        id: id,
+        package: p.package,
+        name: p.name || '',
+        title: title,
+        sub: sub,
+        description: p.description || '',
+        icon: iconUrl,
+        glyph: iconUrl || 'puzzle',
+        source: src.address,
+        installed: !!installedPlugin,
+        install: !installedPlugin,
+        installedPlugin: installedPlugin,
+      };
+      entries.push(entry);
+      if (id && !byId.has(id)) byId.set(id, entry);
+    });
+  });
+  entries.sort(function (a, b) { return Number(a.installed) - Number(b.installed); });
+  return { report: report, sources: sources, failed: failed, entries: entries, byId: byId };
+}
 VM.hlExt = function () {
-  hlEnsure('settings'); hlEnsure('hooks');
-  const q = HU.extQ.plugins.trim().toLowerCase(), all = hlExtItems(), want = HU.extSel.plugins, sel = all.find(function (x) { return x.key === want; }) || all.find(function (x) { return want && x.name === want.slice(2); }) || null, groups = [];
-  const matches = all.filter(function (x) { return q ? (x.title + ' ' + x.sub + ' ' + x.name).toLowerCase().includes(q) : !x.foundation || x.overrideNote; });
-  matches.forEach(function (x) { let g = groups.find(function (y) { return y.title === x.group; }); if (!g) groups.push(g = { title: x.group, items: [] }); g.items.push(Object.assign({}, x, { cur: x === sel })); });
-  const group = sel && hlConfigGroup('plugin:' + sel.name);
-  const manifest = hlRegistrationGroup(group, 'manifest');
-  const hosted = hlRegistrationGroup(group, 'runtime');
+  hlEnsure('settings'); hlEnsure('hooks'); hlEnsure('pluginCatalog');
+  const q = HU.extQ.plugins.trim().toLowerCase(), all = hlExtItems(), want = HU.extSel.plugins;
+  const installedByPkg = new Map(), installedById = new Map();
+  all.forEach(function (x) {
+    if (x.package) installedByPkg.set(x.package, x);
+    if (x.name) installedById.set(x.name, x);
+  });
+  const catalog = hlExtCatalogEntries(installedByPkg, installedById);
+  let installedSel = all.find(function (x) { return x.key === want; }) || all.find(function (x) { return want && want.startsWith('p:') && x.name === want.slice(2); }) || null;
+  let catalogSel = null;
+  if (!installedSel && want && want.startsWith('c:')) {
+    const pkg = want.slice(2);
+    const matchedCatalog = catalog.entries.find(function (x) { return x.package === pkg; }) || null;
+    installedSel = installedByPkg.get(pkg) || matchedCatalog?.installedPlugin || null;
+    if (!installedSel) catalogSel = matchedCatalog;
+  }
+  const activeKey = installedSel ? installedSel.key : catalogSel ? catalogSel.key : '';
+
+  const groups = [];
+  const matches = all.filter(function (x) {
+    return q ? (x.title + ' ' + x.sub + ' ' + x.name + ' ' + x.package).toLowerCase().includes(q) : !x.foundation || x.overrideNote;
+  });
+  matches.forEach(function (x) {
+    let g = groups.find(function (y) { return y.title === x.group; });
+    if (!g) groups.push(g = { title: x.group, items: [] });
+    g.items.push(Object.assign({}, x, { cur: x.key === activeKey }));
+  });
   const extGrp = tc('hl.ext.grpExternal');
   groups.sort(function (a, b) { return (b.title === extGrp) - (a.title === extGrp); });
-  return { title: tc('hl.ext.pluginsTitle'), help: tc('hl.ext.pluginsHelp'), canInstall: true, q: HU.extQ.plugins, groups: groups, none: !groups.length, picked: !!sel,
-    sel: sel ? Object.assign({}, sel, { configGroup: manifest, configAddress: hosted ? 'system/' + encodeURIComponent(sel.name) : '', parts: (sel.parts || []).map(function (p, i) { return { title: p.title, listId: 'hl-ext-part-' + i, rows: p.rows.map(function (r) { return Object.assign({ sub: '', state: '', act: '', go: '', mcp: '', tool: '' }, r); }), hasRows: p.rows.length > 0, empty: p.rows.length ? '' : p.empty || '', actLabel: '', actBusy: false, actName: '' }; }) }) : null };
+
+  // Installed plugins are listed above; the recommendations only offer what is not installed yet.
+  const catalogMatches = catalog.entries.filter(function (x) {
+    return !x.installed && (!q || (x.title + ' ' + x.id + ' ' + x.package + ' ' + x.description + ' ' + x.source).toLowerCase().includes(q));
+  });
+  const limit = Math.max(HL_EXT_CATALOG_PAGE, Number(HU.extCatalogLimit) || HL_EXT_CATALOG_PAGE);
+  const catalogItems = catalogMatches.slice(0, limit).map(function (x) {
+    return Object.assign({}, x, { cur: x.pickKey === activeKey });
+  });
+  const catalogMore = catalogMatches.length > catalogItems.length;
+  const catalogPending = !!HLP.pluginCatalogPending;
+  const catalogInitialLoading = catalogPending && !catalog.report;
+  const allSourcesFailed = !catalog.report?.error && catalog.sources.length > 0 && catalog.failed.length === catalog.sources.length && catalog.entries.length === 0;
+  const catalogError = catalog.report?.error || (allSourcesFailed ? catalog.failed.map(function (s) { return s.address + '：' + s.error; }).join('；') : '');
+  const catalogPartial = !catalogError && catalog.failed.length > 0 ? tc('hl.ext.catalogPartial', catalog.failed.length) : '';
+  const catalogEmpty = !catalog.report || catalog.sources.length === 0 ? tc('hl.ext.noCatalog') : q ? tc('hl.ext.catalogNoMatch') : catalog.entries.length ? tc('hl.ext.catalogAllInstalled') : tc('hl.ext.emptyCatalog');
+  const hasInstalled = matches.length > 0;
+  const showCatalog = catalogInitialLoading || !!catalogError || catalogMatches.length > 0 || !q;
+  const showCatalogList = !catalogInitialLoading && !catalogError && (catalogMatches.length > 0 || !q);
+
+  let sel = null;
+  if (installedSel) {
+    const group = hlConfigGroup('plugin:' + installedSel.name);
+    const manifest = hlRegistrationGroup(group, 'manifest');
+    const hosted = hlRegistrationGroup(group, 'runtime');
+    const catalogMatch = catalog.byId.get(installedSel.name) || null;
+    const switchNpmPackage = installedSel.external && !installedSel.package && catalogMatch ? catalogMatch.package : '';
+    sel = Object.assign({}, installedSel, {
+      glyph: '',
+      isCatalog: false,
+      canInstallCatalog: false,
+      canSwitchToNpm: !!switchNpmPackage,
+      switchNpmPackage: switchNpmPackage,
+      catalogMeta: [],
+      configGroup: manifest,
+      configAddress: hosted ? 'system/' + encodeURIComponent(installedSel.name) : '',
+      parts: (installedSel.parts || []).map(function (p, i) {
+        return {
+          title: p.title,
+          listId: 'hl-ext-part-' + i,
+          rows: p.rows.map(function (r) { return Object.assign({ sub: '', state: '', act: '', go: '', mcp: '', tool: '' }, r); }),
+          hasRows: p.rows.length > 0,
+          empty: p.rows.length ? '' : p.empty || '',
+          actLabel: '', actBusy: false, actName: '',
+        };
+      }),
+    });
+  } else if (catalogSel) {
+    sel = {
+      key: catalogSel.key,
+      name: catalogSel.package,
+      package: catalogSel.package,
+      title: catalogSel.title,
+      glyph: catalogSel.glyph,
+      sub: '',
+      installInfo: tc('hl.ext.catalogSource', catalogSel.source),
+      about: catalogSel.description || '',
+      error: '',
+      note: '',
+      external: false,
+      canToggle: false,
+      canUpdate: false,
+      canCheckUpdate: false,
+      canReload: false,
+      configGroup: null,
+      configAddress: '',
+      parts: [],
+      isCatalog: true,
+      canInstallCatalog: true,
+      canSwitchToNpm: false,
+      switchNpmPackage: '',
+      catalogMeta: [
+        { k: tc('hl.ext.npmPackage'), v: catalogSel.package, copy: true, mono: true },
+        { k: tc('hl.ext.catalogFrom'), v: catalogSel.source, mono: true },
+        { k: tc('hl.ext.catalogInstallVia'), v: 'npm Registry (@latest)' },
+      ],
+    };
+  }
+
+  return {
+    title: tc('hl.ext.pluginsTitle'),
+    help: tc('hl.ext.pluginsHelp'),
+    canInstall: true,
+    q: HU.extQ.plugins,
+    groups: groups,
+    installedCount: matches.length,
+    hasInstalled: hasInstalled,
+    showCatalog: showCatalog,
+    showCatalogList: showCatalogList,
+    catalogPending: catalogPending,
+    catalogInitialLoading: catalogInitialLoading,
+    catalogError: catalogError,
+    catalogPartial: catalogPartial,
+    catalogEmpty: catalogEmpty,
+    catalogItems: catalogItems,
+    catalogCount: catalog.report && !catalogError ? catalogMatches.length : null,
+    catalogMore: catalogMore,
+    none: !hasInstalled && !showCatalog,
+    picked: !!sel,
+    sel: sel,
+  };
 };
 PAGES.plugins = function () { return pdlView('page.ext'); };
 A.hlConfigGo = function (d) { if (d.address) return hlOpen(d.address); };
-INPUTS.hlExtQ = function (e) { HU.extQ.plugins = e.target.value; render(true); };
+INPUTS.hlExtQ = function (e) { HU.extQ.plugins = e.target.value; HU.extCatalogLimit = HL_EXT_CATALOG_PAGE; render(true); };
 A.hlExtPick = function (d) {
-  const name = d.k.slice(2);
-  const pick = function () {
-    HU.extSel.plugins = d.k;
-    history.replaceState(null, '', '#plugins/' + encodeURIComponent(name));
-    render(true);
-    d.after?.();
-  };
-  pick();
+  const key = d.k || '';
+  HU.extSel.plugins = key;
+  history.replaceState(null, '', key.startsWith('p:') ? '#plugins/' + encodeURIComponent(key.slice(2)) : '#plugins');
+  render(true);
+  d.after?.();
+};
+A.hlExtBack = function () {
+  HU.extSel.plugins = '';
+  history.replaceState(null, '', '#plugins');
+  render(true);
+};
+A.hlExtCatalogMore = function () {
+  HU.extCatalogLimit = Math.max(HL_EXT_CATALOG_PAGE, Number(HU.extCatalogLimit) || HL_EXT_CATALOG_PAGE) + HL_EXT_CATALOG_PAGE;
+  render(true);
+};
+A.hlExtCatalogRefresh = function () {
+  HU.extCatalogLimit = HL_EXT_CATALOG_PAGE;
+  return hlReload('pluginCatalog').catch(hlFail);
 };
 
 function hlPluginPath(name) { return '/api/plugins/' + encodeURIComponent(name); }
@@ -4874,37 +5062,13 @@ function hlInstallNpm(name) {
     return hlFetch('POST', '/api/plugins/install', { source: { kind: 'npm', package: name }, replace: replace });
   });
 }
-VM.hlPluginCatalog = function () {
-  const report = HLP.pluginCatalog;
-  const installed = new Set(HLP.plugins.filter(function (p) { return p.source?.kind === 'npm'; }).map(function (p) { return p.source.package; }));
-  return {
-    pending: !report,
-    error: report?.error || '',
-    empty: !report?.error && report?.sources.length === 0,
-    groups: (report?.sources || []).map(function (source) {
-      const items = source.plugins.map(function (p) {
-        return { key: source.address + '#' + p.package, title: p.name || p.package, sub: p.name ? [p.package, p.description].filter(Boolean).join(' · ') : p.description,
-          package: p.package, install: !installed.has(p.package), installed: installed.has(p.package) };
-      });
-      if (!items.length) items.push({ key: source.address, title: source.error || tc('hl.ext.emptyCatalog') });
-      return { title: source.address, items: items };
-    }),
-  };
-};
-A.hlPluginCatalog = function () {
-  HLP.pluginCatalog = null;
-  dialog({ kind: 'hlPluginCatalog' });
-  const request = HLP.pluginCatalogRequest = hlFetch('GET', '/api/plugin-catalog');
-  return request.then(function (sources) {
-    if (HLP.pluginCatalogRequest === request) HLP.pluginCatalog = { sources: sources };
-  }, function (error) {
-    if (HLP.pluginCatalogRequest === request) HLP.pluginCatalog = { sources: [], error: error.message };
-  }).then(function () { render(true); });
-};
 A.hlCatalogInstall = function (d) {
   dialog({ title: tc('hl.ext.installNpmTitle'), text: h(d.package + '@latest'), ok: tc('hl.ext.installNpmOk'), danger: false,
     on: function () { return hlInstallNpm(d.package); },
   });
+};
+A.hlPluginSwitchToNpm = function (d) {
+  return hlInstallNpm(d.package);
 };
 A.hlPluginCheckUpdate = function (d) {
   const path = hlPluginPath(d.name) + '/update';

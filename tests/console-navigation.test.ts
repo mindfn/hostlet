@@ -5046,7 +5046,7 @@ function runPanel(withSchedule = false) {
     document.visibilityState = 'hidden';
     const requests = [], replies = new Map(), handlers = new Map();
     const topicPath = (id, part) => '/api/topics/' + id + '/' + part;
-    const jobsPath = (id) => '/api/jobs?topic=' + id + '&history=true';
+    const jobsPath = (id, before) => '/api/jobs?topic=' + id + '&history=true&limit=21' + (before ? '&before=' + before : '');
     const tasksPath = (id) => '/api/schedule/tasks?topic=' + id;
     const quotaPath = (id) => '/api/adapters/echo/quota?member=' + id;
     const participant = (id, extra) => Object.assign({
@@ -5605,6 +5605,68 @@ test('execution reads topic-scoped background commands and schedules only while 
   assert.equal(run("requested(tasksPath('second'))"), 3);
 });
 
+test('execution fetches job history on demand, retries a failed page and preserves opened pages across a push', async () => {
+  const { run, json } = runPanel();
+  await run(`
+    const historyJobs = Array.from({ length: 45 }, (_, i) => ({ id: 'j' + i, status: 'completed', topicId: 'first', command: 'command ' + i }));
+    const liveJob = { id: 'active', status: 'running', topicId: 'first', command: 'running' };
+    reply(jobsPath('first'), [liveJob, ...historyJobs.slice(0, 21)]);
+    reply(jobsPath('first', 'j19'), historyJobs.slice(20, 41));
+    reply(jobsPath('first', 'j39'), historyJobs.slice(40));
+    (async () => { await hlOpenTopic('first'); showPanel('run'); })();
+  `);
+  await settlePanel();
+  assert.equal(run('vm().jobs.length'), 21);
+  assert.equal(run('vm().moreJobs'), true);
+  assert.equal(run("requested(jobsPath('first', 'j19'))"), 0);
+  const list = JSON.stringify(pdl.views['ws.run']);
+  assert.match(list, /"act":"hlRunMoreJobs"/);
+  await run('Promise.all([A.hlRunMoreJobs(), A.hlRunMoreJobs()])');
+  assert.equal(run("requested(jobsPath('first', 'j19'))"), 1);
+  assert.equal(run('vm().jobs.length'), 41);
+  run("unavailable(jobsPath('first', 'j39'))");
+  await run('A.hlRunMoreJobs()');
+  assert.equal(run('vm().moreJobs'), true);
+  assert.equal(run('vm().loadingJobs'), false);
+  assert.equal(run('vm().jobs.length'), 41);
+  run("reply(jobsPath('first', 'j39'), historyJobs.slice(40))");
+  await run('A.hlRunMoreJobs()');
+  assert.equal(run('vm().moreJobs'), false);
+  assert.equal(run('vm().jobs.length'), 46);
+  run(`
+    liveJob.status = 'completed';
+    reply(jobsPath('first'), [liveJob, ...historyJobs.slice(0, 20)]);
+    reply(jobsPath('first', 'j18'), historyJobs.slice(19, 40));
+    reply(jobsPath('first', 'j38'), historyJobs.slice(39));
+    emit('background.changed', { topicId: 'first' });
+  `);
+  await settlePanel();
+  assert.deepEqual(json('vm().jobs.map(j => j.id)'), ['active', ...Array.from({ length: 45 }, (_, i) => 'j' + i)]);
+  assert.equal(run('vm().moreJobs'), false);
+  assert.equal(run('vm().jobs[0].canStop'), false);
+});
+
+test('execution ignores a late history page after switching topics and can locate an older job on demand', async () => {
+  const { run } = runPanel();
+  await run(`
+    const jobs = Array.from({ length: 24 }, (_, i) => ({ id: 'j' + i, status: 'completed', topicId: 'first', command: 'command ' + i }));
+    const slow = Promise.withResolvers();
+    reply(jobsPath('first'), jobs.slice(0, 21));
+    reply(jobsPath('first', 'j19'), slow.promise);
+    (async () => { await hlOpenTopic('first'); showPanel('run'); })();
+  `);
+  await settlePanel();
+  run('A.hlRunMoreJobs()');
+  await run("hlOpenTopic('second')");
+  run("slow.resolve(jobs.slice(20)); showPanel('run')");
+  await settlePanel();
+  assert.equal(run('vm().jobs.length'), 0);
+  await run("hlOpenTopic('first')");
+  await run("hlRunReadJobs(false, 'j22')");
+  assert.equal(run("vm().jobs.some(j => j.id === 'j22')"), true);
+  assert.equal(run('vm().moreJobs'), false);
+});
+
 test('execution distinguishes unavailable participants from an empty list and discards earlier snapshots', async () => {
   const { run, json } = runPanel();
   await run(`
@@ -5726,10 +5788,17 @@ test('expanded execution rows fetch member history, retain real reply addresses,
   assert.equal(run('HU.runSessionKey'), sess);
   assert.equal(run("rtTabs('panel').filter(t => t.k.indexOf('sess:') === 0).length"), 0, 'opening it again still makes no session tab');
 
-  run("A.hlSeal({ id: 'recent' })");
-  assert.equal(run('S.dialog.title'), '封存 recent 的会话');
-  assert.equal(run('S.dialog.ok'), '记录进度并封存');
-  assert.match(run('S.dialog.text'), /下次在这里继续时会带上进度记录/);
+  run("globalThis.__toasts = []; toast = (msg) => __toasts.push(msg); reply(topicPath('first', 'seal'), { mode: 'requested', requestId: 'req_1' })");
+  await run("A.hlSeal({ id: 'recent' })");
+  assert.equal(run('S.dialog'), null, 'sealing from the execution panel does not open a confirmation dialog');
+  assert.deepEqual(
+    json("requests.filter(r => r.method === 'POST' && r.path === topicPath('first', 'seal')).map(r => r.body)"),
+    [{ memberId: 'recent' }],
+  );
+  assert.deepEqual(json('__toasts'), ['正在后台记录 recent 的进度并封存会话']);
+  run("reply(topicPath('first', 'seal'), { mode: 'silent', sessionId: 's_1' })");
+  await run("A.hlSeal({ id: 'recent' })");
+  assert.deepEqual(json('__toasts'), ['正在后台记录 recent 的进度并封存会话', '已静默封存 recent 的会话']);
   run("fixtureTopicAt(0).archivedAt = 1");
   assert.equal(run("rows('recent').canStop || rows('recent').canSeal"), false);
 });
@@ -9583,7 +9652,8 @@ test('a chat address with ?job= jumps to the chat message and opens the executio
         };
       },
     };
-    globalThis.CSS = { escape: (s) => s };
+    globalThis.hlWorkbenchSourceRegion = (view) => { globalThis.calls.push(['region', view]); return document; };
+    globalThis.hlWorkbenchSourceItem = (region, key, id) => region.querySelector('[' + key + '="' + id + '"]');
     globalThis.hlRunShow = () => globalThis.calls.push(['runShow']);
     globalThis.hlRunReadJobs = () => { globalThis.calls.push(['readJobs']); return Promise.resolve(); };
     A.hlTopic = (d) => { globalThis.calls.push(['topic', d.id, d.mid]); d.after?.(); };
@@ -9597,7 +9667,8 @@ test('a chat address with ?job= jumps to the chat message and opens the executio
     ['topic', 'top_job', 'msg_start'],
     ['runShow'],
     ['readJobs'],
-    ['query', '#hl-run-jobs [data-k="job_42"]'],
+    ['region', 'run'],
+    ['query', '[data-row-key="job_42"]'],
     ['after'],
   ]);
 });
@@ -9682,10 +9753,18 @@ test('primary list views declare inner list scrolling backed by shared container
   const sigSources = signalsPdl.views['signals.inbox'].blocks.find((b: { id?: string }) => b.id === 'signals-sources');
   assert.equal(sigItems?.scroll, true);
   assert.equal(sigSources?.scroll, true);
+  assert.equal(pdl.frags.trajList[1]?.scroll, true);
+  assert.match(readPlugin('annotations/console/view.mjs'), /class="annotation-groups vw-scroll scroll"/);
 
   const blocksCss = readFileSync(new URL('../console/pdl/library/css/blocks.css', import.meta.url), 'utf8');
   assert.match(blocksCss, /@media \(min-height: 540px\)/);
   assert.match(blocksCss, /\.vw-scroll\s*\{[^}]*overscroll-behavior:\s*contain/);
+  assert.match(blocksCss, /:is\(\.page, \.panel-body, \.dialog-body, \.vw-pane-scroll, \[data-key="hl-stage-view"\]\):not\(:has\(\.vw-split, \.vw-panes\)\):has\(\.vw-scroll\)/);
+  assert.match(blocksCss, /:is\(\.section, \.vw-box\):has\(> \.vw-scroll\)/);
+  assert.match(blocksCss, /:is\(\.panel-body, \.vw-pane-scroll\):not\(:has\(\.vw-scroll, \.vw-split, \.vw-panes, \.stream-list\)\)\s+\.group\.lr-list:not\(\.vw-scroll, \[data-rows\], \.lr-tree\)\s*\{[^}]*max-height:\s*min\(52dvh,\s*460px\)[^}]*overflow-y:\s*auto[^}]*overscroll-behavior:\s*auto/);
+  assert.match(blocksCss, /:is\(\.panel-body, \.vw-pane-scroll\):not\(:has\(\.vw-scroll, \.vw-split, \.vw-panes, \.stream-list\)\)\s+\.lr-more\s+\.group\.lr-list:not\(\.vw-scroll, \[data-rows\], \.lr-tree\)\s*\{[^}]*max-height:\s*none[^}]*overflow-y:\s*visible/);
+  assert.match(blocksCss, /@media \(height < 540px\)\s*\{[\s\S]*:is\(\.page, \.panel-body, \.dialog-body, \.vw-pane-scroll, \[data-key="hl-stage-view"\]\):not\(:has\(\.vw-split, \.vw-panes\)\)\s+\.vw-scroll:not\(\[data-rows\], \.g-scroll\)\s*\{\s*flex:\s*none;\s*overflow:\s*visible;\s*\}/);
+  assert.match(blocksCss, /\.panel-body:has\(\.vw-panes\)\s*\{[^}]*overflow:\s*hidden;[^}]*padding-bottom:\s*var\(--sp-m\);/);
   assert.match(blocksCss, /:not\(\.layer-covered\)\s*>\s*\.page\s+\.vw-scroll/);
   const partsCss = readFileSync(new URL('../console/pdl/library/css/parts.css', import.meta.url), 'utf8');
   assert.match(partsCss, /\[data-key="hl-stage-view"\]:has\(\.pdl-two-pane\[data-scroll="panes"\]\)/);
@@ -11327,4 +11406,210 @@ test('approval exception notes preserve card grants and distinguish the automati
     assert.equal(nav.run('VM.hlApprovalRule().showNote'), true);
     assert.equal(nav.run(`saved[${index}].label`), '所有 example.install 调用');
   }
+});
+
+test('record rows adaptively truncate inline meta summaries without overflowing status columns or shrinking short inline tags on other layouts', () => {
+  const rowsCss = read('pdl/library/css/rows.css');
+  assert.match(rowsCss, /\.lr-line\s*>\s*:not\(\.lr-title\)\s*\{\s*flex:\s*none;\s*white-space:\s*nowrap;\s*\}/);
+  assert.match(rowsCss, /\.lr-line\s*>\s*\.vw-meta\s*\{\s*max-width:\s*100%;\s*overflow:\s*clip;\s*text-overflow:\s*ellipsis;\s*\}/);
+  assert.match(rowsCss, /\.lr\[data-layout="record"\]\s*>\s*\.lr-head\s*>\s*\.lr-main\s*>\s*\.lr-line\s*>\s*\.vw-meta\s*\{\s*flex:\s*1\s+1\s+0;\s*min-width:\s*0;\s*max-width:\s*max-content;\s*\}/);
+
+  const nav = consoleNav();
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  const trajRowHtml = nav.run(`
+    pvRowHtml(${JSON.stringify(pdl.frags.trajList[1].row)}, {
+      key: 'step_1',
+      icon: 'wrench',
+      title: 'Run mcp_hostlet_host_invoke',
+      sub: '{"toolSummary":"List pending approval cards with a very long argument payload"}',
+      state: '失败',
+      tone: 'danger',
+      cur: false,
+    }, { trajMid: 'sess_1' }, 'hl-traj')
+  `) as string;
+  assert.match(trajRowHtml, /data-layout="record"/);
+  assert.match(trajRowHtml, /<span class="lr-line"><span class="lr-title">Run mcp_hostlet_host_invoke<\/span><span class="vw-meta">\{&quot;toolSummary&quot;:&quot;List pending approval cards/);
+  assert.match(trajRowHtml, /<span class="lr-end"><span class="lr-cols"><span class="lr-col danger"[^>]*>失败<\/span><\/span><\/span>/);
+});
+
+test('extensions page inlines installed and recommended catalog disclosures with search, pagination, and catalog detail', async () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js', 'pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  const json = (expr: string) => JSON.parse(nav.run('JSON.stringify(' + expr + ')') as string);
+
+  // Verify the legacy modal dialog is removed and page.ext uses collapsible installed/recommended disclosures + install dropdown.
+  assert.equal('dlg.hlPluginCatalog' in pdl.views, false, 'legacy catalog modal should be removed');
+  const leftBlocks = pdl.views['page.ext'].blocks[1].left;
+  assert.equal(leftBlocks[0].actions.length, 1);
+  assert.deepEqual(leftBlocks[0].actions[0].items.map((x: { act: string }) => x.act), ['hlPluginNpm', 'hlPluginDirectory', 'hlPluginArchive']);
+  const scrollBox = leftBlocks[2];
+  assert.equal(scrollBox.type, 'box');
+  assert.equal(scrollBox.variant, 'scroll');
+  assert.deepEqual(scrollBox.blocks.map((b: { type: string; key: string }) => [b.type, b.key]), [
+    ['disclosure', 'hl-ext-installed'],
+    ['disclosure', 'hl-ext-catalog'],
+  ]);
+
+  // Seed installed plugins (one npm-installed, one local-directory installed matched by id, one built-in) and 26 catalog plugins across 2 sources.
+  nav.run(`
+    hlEnsure = () => {};
+    HLP.hooks = [];
+    HLP.config = { env: {}, groups: [] };
+    HLP.plugins = [
+      { name: 'github', title: 'GitHub 协作', external: true, source: { kind: 'npm', package: '@hostlet-plugins/github' }, state: 'started', version: '0.5.0', needs: [], provides: [] },
+      { name: 'feishu', title: '飞书 / Lark', external: true, source: { kind: 'local-directory', path: '/tmp/feishu' }, state: 'started', version: '0.1.0', needs: [], provides: [] },
+      { name: 'signals', title: '信号', external: false, group: '主题页', state: 'started', needs: [], provides: [] },
+    ];
+    const catalogPlugins = [
+      { id: 'github', package: '@hostlet-plugins/github', name: 'GitHub 协作', description: 'Track PRs and issues' },
+      { id: 'feishu', package: '@hostlet-plugins/feishu', name: '飞书 / Lark', description: '连接飞书会话', icon: 'https://hostlet.dev/plugin-icons/icon-feishu.svg' },
+      ...Array.from({ length: 24 }, (_, i) => ({
+        id: 'ext-' + String(i + 1).padStart(2, '0'),
+        package: '@hostlet-plugins/ext-' + String(i + 1).padStart(2, '0'),
+        name: 'Extension ' + String(i + 1).padStart(2, '0'),
+        description: i === 22 ? 'Special travel planner' : 'Community extension #' + (i + 1),
+        ...(i === 0 ? { icon: 'https://hostlet.dev/plugin-icons/icon-ext-01.svg' } : {}),
+      })),
+    ];
+    HLP.pluginCatalog = {
+      sources: [
+        { address: 'https://hostlet.dev/plugins.json', plugins: catalogPlugins },
+        { address: 'https://broken.invalid/plugins.json', plugins: [], error: 'HTTP 503' },
+        { address: 'https://mirror.invalid/plugins.json', plugins: [{ id: 'ext-01', package: '@hostlet-plugins/ext-01', name: 'Duplicate' }] },
+      ],
+    };
+    HLP.pluginCatalogPending = false;
+  `);
+
+  const vm1 = json('VM.hlExt()');
+  assert.equal(vm1.installedCount, 3);
+  assert.equal(vm1.hasInstalled, true);
+  assert.equal(vm1.showCatalog, true);
+  assert.equal(vm1.catalogCount, 24, 'duplicates across sources are deduplicated and installed plugins are left out');
+  assert.equal(vm1.catalogItems.length, 20, 'first page caps at 20 items');
+  assert.equal(vm1.catalogMore, true);
+  assert.equal(vm1.catalogItems[0].package, '@hostlet-plugins/ext-01');
+  assert.equal(vm1.catalogItems[0].title, 'Extension 01');
+  assert.equal(vm1.catalogItems[0].sub, 'Community extension #1', 'recommended row subtitle shows only description without npm package name');
+  assert.equal(vm1.catalogItems[0].glyph, 'https://hostlet.dev/plugin-icons/icon-ext-01.svg');
+  assert.equal(vm1.catalogItems[1].glyph, 'puzzle', 'catalog item without icon falls back to generic plugin glyph');
+  assert.equal(vm1.catalogItems[0].install, true);
+  assert.equal(vm1.catalogItems[0].pickKey, 'c:@hostlet-plugins/ext-01');
+  assert.match(vm1.catalogPartial, /1/);
+  assert.equal(vm1.catalogError, '');
+
+  // Verify PDL row HTML renders <img> for icon URL and <svg data-i="puzzle"> fallback without icon.
+  const iconRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[1].blocks[2].row, VM.hlExt().catalogItems[0], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
+  assert.match(iconRowHtml, /<span class="glyph"><img src="https:\/\/hostlet\.dev\/plugin-icons\/icon-ext-01\.svg"/);
+  const fallbackRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[1].blocks[2].row, VM.hlExt().catalogItems[1], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
+  assert.match(fallbackRowHtml, /<span class="glyph"><svg[^>]*data-i="puzzle"/);
+
+  // Load next page via A.hlExtCatalogMore().
+  nav.run('A.hlExtCatalogMore()');
+  const vm2 = json('VM.hlExt()');
+  assert.equal(vm2.catalogItems.length, 24);
+  assert.equal(vm2.catalogMore, false);
+  // Installed plugins, by npm package or by plugin ID, appear only under 已安装.
+  assert.equal(vm2.catalogItems.some((x: { package: string }) => x.package === '@hostlet-plugins/github'), false);
+  assert.equal(vm2.catalogItems.some((x: { package: string }) => x.package === '@hostlet-plugins/feishu'), false);
+  // When every recommended plugin is installed the section stays, saying so rather than calling the catalog empty.
+  const allInstalled = json(`(() => {
+    const saved = HLP.pluginCatalog;
+    HLP.pluginCatalog = { sources: [{ address: 'https://hostlet.dev/plugins.json', plugins: [{ id: 'github', package: '@hostlet-plugins/github' }, { id: 'feishu', package: '@hostlet-plugins/feishu' }] }] };
+    const vm = VM.hlExt();
+    HLP.pluginCatalog = saved;
+    return { items: vm.catalogItems.length, empty: vm.catalogEmpty, shown: vm.showCatalog };
+  })()`);
+  assert.deepEqual(allInstalled, { items: 0, empty: '推荐的插件都已安装。', shown: true });
+  nav.run("HU.extSel.plugins = 'c:@hostlet-plugins/feishu'");
+  assert.equal(json('VM.hlExt().sel').key, 'p:feishu', 'a catalog key of an installed plugin opens the installed detail');
+
+  // Local-directory installed plugin matching a catalog ID offers "改为从 npm 安装"; npm-installed and built-in plugins do not.
+  nav.run("HU.extSel.plugins = 'p:feishu'");
+  const feishuSel = json('VM.hlExt().sel');
+  assert.equal(feishuSel.canSwitchToNpm, true);
+  assert.equal(feishuSel.switchNpmPackage, '@hostlet-plugins/feishu');
+  nav.run("HU.extSel.plugins = 'p:github'");
+  assert.equal(json('VM.hlExt().sel').canSwitchToNpm, false);
+  nav.run("HU.extSel.plugins = 'p:signals'");
+  assert.equal(json('VM.hlExt().sel').canSwitchToNpm, false);
+
+  // Triggering A.hlPluginSwitchToNpm runs replace:false -> 409 overwrite confirmation -> replace:true.
+  const switchTrace = JSON.parse(await (nav.run(`(async () => {
+    const calls = [];
+    const prevFetch = hlFetch, prevDialog = dialog, prevSave = hlSave, prevReload = hlReload;
+    let opened = null;
+    try {
+      hlFetch = (method, url, body) => {
+        calls.push({ method, url, body });
+        if (!body.replace) return Promise.reject(Object.assign(new Error('插件 feishu 已安装'), { status: 409 }));
+        return Promise.resolve({ name: 'feishu' });
+      };
+      dialog = (d) => { opened = d; };
+      hlSave = (p) => p;
+      hlReload = () => Promise.resolve();
+      await A.hlPluginSwitchToNpm({ package: '@hostlet-plugins/feishu' });
+      if (opened && opened.on) await opened.on();
+      return JSON.stringify({ calls, openedTitle: opened?.title || '' });
+    } finally {
+      hlFetch = prevFetch; dialog = prevDialog; hlSave = prevSave; hlReload = prevReload;
+    }
+  })()`) as Promise<string>));
+  assert.equal(switchTrace.calls.length, 2);
+  assert.deepEqual(switchTrace.calls[0].body, { source: { kind: 'npm', package: '@hostlet-plugins/feishu' }, replace: false });
+  assert.deepEqual(switchTrace.calls[1].body, { source: { kind: 'npm', package: '@hostlet-plugins/feishu' }, replace: true });
+  assert.ok(switchTrace.openedTitle);
+
+  // Selecting an uninstalled catalog entry populates the right-pane detail with icon, description, and npm package ONLY inside catalogMeta.
+  nav.run("HU.extSel.plugins = 'c:@hostlet-plugins/ext-23'");
+  const catSel = json('VM.hlExt().sel');
+  assert.equal(catSel.isCatalog, true);
+  assert.equal(catSel.canInstallCatalog, true);
+  assert.equal(catSel.package, '@hostlet-plugins/ext-23');
+  assert.equal(catSel.title, 'Extension 23');
+  assert.equal(catSel.glyph, 'puzzle');
+  assert.equal(catSel.sub, '', 'npm package name must not appear in detail subtitle');
+  assert.equal(catSel.installInfo.includes('@hostlet-plugins/ext-23'), false, 'npm package name must not appear in detail meta line');
+  assert.equal(catSel.about, 'Special travel planner');
+  assert.equal(catSel.catalogMeta[0].v, '@hostlet-plugins/ext-23');
+  assert.equal(catSel.catalogMeta[0].copy, true);
+  assert.equal(catSel.catalogMeta[1].v, 'https://hostlet.dev/plugins.json');
+  nav.run('A.hlExtBack()');
+  assert.equal(nav.run('HU.extSel.plugins'), '');
+  assert.equal(json('VM.hlExt().sel'), null);
+
+  // Unified search filters both installed & recommended, hides empty installed section when only catalog matches, and resets pagination.
+  nav.run("INPUTS.hlExtQ({ target: { value: 'travel' } })");
+  const searchVm = json('VM.hlExt()');
+  assert.equal(searchVm.hasInstalled, false);
+  assert.equal(searchVm.catalogCount, 1);
+  assert.equal(searchVm.catalogItems[0].package, '@hostlet-plugins/ext-23');
+  assert.equal(searchVm.none, false);
+  assert.equal(nav.run('HU.extCatalogLimit'), 20);
+
+  // Searching with zero hits in both installed and catalog shows the page empty state.
+  nav.run("INPUTS.hlExtQ({ target: { value: 'no-such-plugin-xyz' } })");
+  const emptyVm = json('VM.hlExt()');
+  assert.equal(emptyVm.hasInstalled, false);
+  assert.equal(emptyVm.showCatalog, false);
+  assert.equal(emptyVm.none, true);
+
+  // When all configured sources fail, surface catalogError without breaking installed plugins.
+  nav.run(`
+    INPUTS.hlExtQ({ target: { value: '' } });
+    HLP.pluginCatalog = { sources: [{ address: 'https://hostlet.dev/plugins.json', plugins: [], error: 'fetch failed' }] };
+  `);
+  const errVm = json('VM.hlExt()');
+  assert.equal(errVm.hasInstalled, true);
+  assert.match(errVm.catalogError, /fetch failed/);
+  assert.equal(errVm.showCatalogList, false);
+
+  // Empty configured registries show the noCatalog empty copy.
+  nav.run("HLP.pluginCatalog = { sources: [] }");
+  const noCatVm = json('VM.hlExt()');
+  assert.equal(noCatVm.catalogError, '');
+  assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
+  assert.equal(noCatVm.catalogCount, 0);
 });

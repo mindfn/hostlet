@@ -117,7 +117,7 @@ export function topicOps(ctx: Ctx): void {
     return topic ? `「${topic.title}」（${id}）` : id;
   };
   const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
-  const parentOf = (value: string | undefined): string | null | undefined => (value === undefined ? undefined : value === ROOT || value === '' ? null : value);
+  const parentOf = (value: string | null | undefined): string | null | undefined => (value === undefined ? undefined : value === null || value === ROOT || value === '' ? null : value);
   const capsOf = async (id: string) => {
     const contributed = (await ctx.runtime.serial('topic.caps', { topicId: id })).flat().filter((cap) => !cap.id.startsWith('plugin:'));
     return [...new Map([...contributed, ...topics.pluginCaps()].map((cap) => [cap.id, cap])).values()];
@@ -250,13 +250,13 @@ export function topicOps(ctx: Ctx): void {
     run: (args: { id: string }) => need(args.id),
   });
   op({
-    name: 'topics.update', about: '可改主题的标题、父主题、标签、引用的目录、成员和视图布局（view）。移动时它下面的主题一起挪。',
+    name: 'topics.update', about: '增量修改主题的标题、父主题、标签、引用的目录、成员和视图布局（view）；省略的字段保留原值，可清空字段传 null，移动时子主题随行。',
     input: object({
-      id, title: { type: 'string' }, parentId: { type: 'string', description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 是顶层` }, tags: strings(),
+      id, title: { type: 'string' }, parentId: { type: ['string', 'null'], description: `放在哪个主题下面（主题编号），任何主题都行；填 ${ROOT} 或 null 是顶层` }, tags: strings(),
       refs: strings('整份替换这个主题自己引用的目录'), topicRefs: strings('整份替换这个主题自己引用的主题编号'),
       pinned: { type: 'boolean', description: '人在侧栏里把它置顶' },
-      members: { type: 'array', items: { type: 'string', member: true }, description: '在这个主题里干活的成员。空的就是所有成员' },
-      defaultMember: { type: 'string', member: true, description: '没点名的消息交给谁' },
+      members: { type: ['array', 'null'], items: { type: 'string', member: true }, description: '在这个主题里干活的成员。null 或空数组表示所有成员' },
+      defaultMember: { type: ['string', 'null'], member: true, description: '没点名的消息交给谁；null 或留空清除' },
       view: {
         type: ['object', 'null'] as const,
         description: '主题的呈现视图（如 { main: "files", panel: "chat" }）；传 null 恢复默认对话视图。',
@@ -278,13 +278,16 @@ export function topicOps(ctx: Ctx): void {
         ...(parent !== undefined ? { impact: `将主题放到${parent ? topicLabel(parent) + '下' : '顶层'}。移动时子主题随行，继承的引用和能力可能改变` } : {}),
       };
     },
-    async run({ id: which, title, parentId, refs, topicRefs, ...rest }: { id: string; title?: string; parentId?: string; tags?: string[]; pinned?: boolean; members?: string[]; defaultMember?: string; view?: TopicView | null } & RefLists, caller) {
+    async run({ id: which, title, parentId, refs, topicRefs, members, defaultMember, ...rest }: { id: string; title?: string; parentId?: string | null; tags?: string[]; pinned?: boolean; members?: string[] | null; defaultMember?: string | null; view?: TopicView | null } & RefLists, caller) {
       const found = need(which);
       const parent = parentOf(parentId);
       const by = caller.member?.id;
       const had = by && parent !== undefined && parent !== found.parentId ? await given(found.id) : undefined;
       const { topic, change } = topics.updateWithChange(found.id, {
-        ...rest, ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
+        ...rest,
+        ...(members !== undefined ? { members: members ?? [] } : {}),
+        ...(defaultMember !== undefined ? { defaultMember: defaultMember ?? '' } : {}),
+        ...(title?.trim() ? { title } : {}), ...(parent !== undefined ? { parentId: parent } : {}),
         ...(refs || topicRefs ? { refs: refsFrom({ refs, topicRefs }, found.refs) } : {}),
       }, by);
       if (had && change?.after.parentId !== undefined) await tidied(topic, change, had);
@@ -425,6 +428,7 @@ export function topicOps(ctx: Ctx): void {
     input: object(refFields, ['id']),
     output: topicOutput, sdk: true,
     http: ['POST', '/api/topics/:id/refs'], agent: true, topic: 'id', reach: 'own',
+    validate: (args: RefArgs) => { refFrom(args); },
     approval: ({ id, path, topicId }) => ({
       title: '添加引用', target: topicLabel(id), impact: topicId ? `引用${topicLabel(topicId)}` : path,
     }),

@@ -109,12 +109,12 @@ function controlledSessions() {
   return {
     plugin, controlled,
     waiting(topicId: string) { return clients.get(topicId)?.turn; },
-    finish(topicId: string, outcome: 'completed' | 'failed' = 'completed', text = 'done') {
+    finish(topicId: string, outcome: 'completed' | 'failed' | 'canceled' = 'completed', text = 'done') {
       const client = clients.get(topicId)!;
       const turn = client.turn!;
       delete client.turn;
       if (text) client.emit({ type: 'text', turn, delta: text });
-      client.emit({ type: 'turn_end', turn, outcome, ...(outcome === 'completed' ? {} : { error: 'controlled failure' }) });
+      client.emit({ type: 'turn_end', turn, outcome, ...(outcome === 'completed' ? {} : { error: outcome === 'canceled' ? 'controlled cancel' : 'controlled failure' }) });
     },
   };
 }
@@ -344,7 +344,7 @@ test('session ends distinguish sealed, prompt, gone, adopted, adapter and legacy
   const t = await testHost(undefined, [client.plugin, await fake()]);
   test.after(() => t.close());
 
-  // A failed handoff answer leaves the live session alone; a successful progress note seals it.
+  // A canceled handoff answer leaves the live session alone; a successful progress note seals it.
   const handoffMember = t.members.save({ name: 'Handy', handle: 'handy', adapter: 'continuity-controlled' });
   const handoffTopic = t.topics.create({ title: 'handoff outcome' });
   const initial = await controlledTurn(client, t, handoffTopic.id, 'handy', 'START');
@@ -354,9 +354,9 @@ test('session ends distinguish sealed, prompt, gone, adopted, adapter and legacy
   });
   let before = new Set(t.a2a.turns(handoffTopic.id).map((turn) => turn.id));
   assert.equal((await sealRequest()).status, 200);
-  await until(() => client.waiting(handoffTopic.id) !== undefined, 'the failed handoff request to reach the client');
-  client.finish(handoffTopic.id, 'failed', '');
-  await waitNewTurn(t, handoffTopic.id, before, 'failed');
+  await until(() => client.waiting(handoffTopic.id) !== undefined, 'the canceled handoff request to reach the client');
+  client.finish(handoffTopic.id, 'canceled', '');
+  await waitNewTurn(t, handoffTopic.id, before, 'canceled');
   assert.equal(t.instances.session(handoffTopic.id, handoffMember.id), handoffSession);
   assert.equal(t.instances.sessionEnds(handoffTopic.id).length, 0);
   before = new Set(t.a2a.turns(handoffTopic.id).map((turn) => turn.id));

@@ -1,17 +1,47 @@
 ---
 name: hostlet-plugin-dev
-description: 为 Hostlet 开发或交付插件时使用，涵盖成员操作、随包使用 Skill、持久数据、安装依赖与 PDL 控件接线。
+description: 为 Hostlet 开发、集成、调试或覆盖修改外部与内置插件时使用，涵盖独立开发、本地目录安装与覆盖（replace: true）、成员操作、随包 Skill、持久数据、依赖与 PDL 控件接线。
 ---
 
-# 开发 Hostlet 插件
+# 开发与集成 Hostlet 插件
 
-## 让成员发现操作
+## 独立开发与安装闭环
 
-在拥有业务行为的插件里用 `entry.op` 声明参数、执行和权限。成员可直接执行的操作用 `agent: true`，需要机主批准的操作用 `agent: 'approve'`，仅供机主调用的操作省略 `agent`。成员先用 `host_apis` 找操作组，再用 `host_api_info` 读目标操作的参数，最后调用 `host_invoke`。批准原因随 `why` 传入。只有高频且需要在工具列表里直达的操作，才在同一条声明上加 `tool: { server, name }`。
+外部插件可以在任意独立目录开发，无需克隆宿主源码仓。推荐把**开发依赖放在项目根目录**、把**待安装的插件文件放进单独的 `plugin/` 子目录**：
+
+```text
+my-plugin/
+├── package.json        # devDependencies: hostlet（仅开发期类型与编辑提示）
+├── node_modules/       # 留在项目根，不交给目录安装器
+└── plugin/             # 传给 host.plugin_install 的本地目录
+    ├── plugin.yaml
+    ├── index.ts        # 仅用可擦除 TypeScript 语法，Node 24+ 直接运行
+    └── skills/         # 可选：随包 Skill、console/ 等静态资源
+```
+
+1. 在项目根目录执行 `npm install -D hostlet`，编辑器即可获得 `hostlet/sdk` 与 `hostlet/adapter-kit` 类型定义；宿主加载插件时会把这两个子路径直接解析到当前宿主进程的同一 SDK 实例。
+2. **不要直接把包含 `node_modules/` 的项目根目录交给本地目录安装器**：`npm` 生成的 `node_modules/.bin` 符号链接不属于目录安装器接受的普通文件，会被拒绝。只把干净的 `plugin/` 子目录绝对路径传给 `host.plugin_install`（带 `why`，由机主审批）：
+   - 本地目录：`{ source: { kind: 'local-directory', path: '<项目绝对路径>/plugin' } }`；
+   - 也可按 npm 包名（`{ kind: 'npm', package: '@hostlet-plugins/<id>' }`）或本机 `.tgz` 离线包（`{ kind: 'local-archive', path }`）安装。
+3. 修改 `plugin/` 内的源码后，调用 `host.plugin_update`（需批准）让宿主从原 `plugin/` 目录重新复制并热重载；仅重新读取已装目录代码时调 `host.plugin_reload`（无需重启宿主）。
+
+## 覆盖修改现有插件（Override）与回退
+
+需要定制或修复已安装的外部插件，甚至临时覆盖宿主内置插件时，不用改宿主核心代码：
+
+1. 把目标插件代码拷贝或克隆到独立可安装目录（不含 `node_modules` 符号链接）进行修改，保持 `plugin.yaml` 中的插件 ID 一致。
+2. 调 `host.plugin_install`，传入 `{ source: { kind: 'local-directory', path: '<修改后的插件目录>' }, replace: true }`（附 `why` 请机主批准）。宿主会保留原配置与密钥；覆盖内置插件时，插件状态会标出 `overrides: 'builtin'`。
+3. **区分两种回退方式**：
+   - **覆盖内置插件后回退**：调 `host.plugin_uninstall`（需批准）会撤掉覆盖层并自动恢复宿主随包原版，保留既有配置、密钥与主题；
+   - **覆盖外部插件后回退**：不要调 `host.plugin_uninstall`（卸载外部插件会移除该插件目录、登记与配置，传 `purgeData: true` 还会清除密钥），应通过 `host.plugin_install` 带 `replace: true` 重新覆盖装回已知良好版本（本地目录、离线包或 npm 包）。
+
+## 让成员发现操作与信任边界
+
+在拥有业务行为的插件里用 `entry.op` 声明参数、执行和权限。只读与安全操作用 `agent: true`；涉及删除、外发、消费或全局变更的操作必须标 `agent: 'approve'`（并写清 `approval()` 的目标、影响与风险）；仅供机主调用的操作省略 `agent`。成员先用 `host_apis` 找操作组，再用 `host_api_info` 读目标操作的参数，最后调用 `host_invoke`。只有高频且需要在工具列表里直达的操作，才在同一条声明上加 `tool: { server, name }`。注意外部插件作为受信任的本机 Node.js 代码在宿主进程内运行，开发与引入依赖时须审慎并做好输入校验。
 
 ## 随包交付使用 Skill
 
-给插件使用者的 Skill 放在包内 `skills/<name>/SKILL.md`，借 `ctx.hook('skills.dirs', () => join(ext.dir, 'skills'))` 提供目录。使用 Skill 从人的请求写起，说明先查什么、怎样推导参数、调用后如何读回结果。先读当前主题和它的引用仓库。例如处理 fork 的上游 PR，先核对当前工作树的 `origin` 与 `upstream`，从实际 PR 所在的远端确定仓库和编号，再按操作声明填参数。只在缺少会改变目标或权限范围的信息时追问。可参考宿主自带的 `signal-sources` Skill（源码位于 `src/plugins/signals/skills/signal-sources/SKILL.md`）。
+给插件使用者的 Skill 放在包内 `skills/<name>/SKILL.md`，借 `ctx.hook('skills.dirs', () => join(ext.dir, 'skills'))` 提供目录。使用 Skill 从人的请求写起，说明先查什么、怎样推导参数、调用后如何读回结果。先读当前主题和它的引用仓库。例如处理 fork 的上游 PR，先核对当前工作树的 `origin` 与 `upstream`，从实际 PR 所在的远端确定仓库和编号，再按操作声明填参数。只在缺少会改变目标或权限范围的信息时追问。可参考宿主内置的 `signal-sources` Skill（通过 `skill_read` 查看）。
 
 ## 包目录与持久目录
 
@@ -19,12 +49,11 @@ description: 为 Hostlet 开发或交付插件时使用，涵盖成员操作、�
 
 ## 声明插件主题
 
-插件长期维护的主题在 `plugin.yaml` 声明 `topic: { title, summary, pinned?, view? }`；有自定义主视图时写 `view.main`，也可给面板和参数。启动时用 `ext.topic()` 取得主题，宿主会复用已绑定主题，或在首次创建时按需建出宿主维护的顶层「系统」容器主题（`system: true`，默认不置顶、无相关能力调用时不预建）并将插件主题默认建在「系统」下，不再默认铺在顶层。默认父主题与标题、摘要、置顶、视图一样只在创建时生效，用户后续可自由改名、移动或置顶；若「系统」主题在垃圾桶则重建并清旧标记，若已归档或处于最大层级放不下子主题则退回建在顶层并记宿主日志。主题的 `plugin` 与 `system` 标记只由宿主写入，插件不保存主题编号。不要绕过 `ext.topic()` 自行往顶层建主题，也不要按标题或视图猜主题。卸载时宿主只归档这个主题，重新安装会恢复卸载造成的归档，插件不用再处理。旧版本自存主题编号的插件，升级时由一次性停机脚本把绑定写入存量主题。
-
+插件长期维护的主题在 `plugin.yaml` 声明 `topic: { title, summary, pinned?, view? }`；有自定义主视图时写 `view.main`，也可给面板和参数。启动时用 `ext.topic()` 取得主题，宿主会复用已绑定主题，或在首次创建时按需建出宿主维护的顶层「系统」容器主题（`system: true`，默认不置顶、无相关能力调用时不预建）并将插件主题默认建在「系统」下，不再默认铺在顶层。默认父主题与标题、摘要、置顶、视图一样只在创建时生效，用户后续可自由改名、移动或置顶；若「系统」主题在垃圾桶则重建并清旧标记，若已归档或处于最大层级放不下子主题则退回建在顶层并记宿主日志。主题的 `plugin` 与 `system` 标记只由宿主写入，插件不保存主题编号。不要绕过 `ext.topic()` 自行往顶层建主题，也不要按标题或视图猜主题。卸载时宿主只归档这个主题，重新安装会恢复卸载造成的归档，插件不用再处理。
 
 ## 验安装后的依赖
 
-外部插件可从 `hostlet/sdk` 引入类型和运行时工具。宿主会将运行时导入解析到当前进程的 SDK，和插件共用同一模块实例。插件依赖的宿主服务在 `needs` 声明，再用 `ctx.get` 使用。Node 内置模块和包内相对模块可直接解析。其余 npm 运行时依赖随安装包交付，例如构建时打包。没有此类依赖的插件可直接交付。用独立数据目录安装交付物并试启，确认入口和依赖都能解析。
+外部插件可从 `hostlet/sdk` 与 `hostlet/adapter-kit` 引入类型和运行时工具。插件依赖的宿主服务在 `needs` 声明，再用 `ctx.get` 使用。Node 内置模块和包内相对模块可直接解析。其余 npm 运行时依赖随安装包交付（例如构建时打包或随包提供依赖）。没有此类依赖的插件可直接交付。用独立数据目录安装交付物并试启，确认入口和依赖都能解析。
 
 ## 绑定 PDL 控件
 

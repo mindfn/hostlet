@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark, topicRefsText, topicText,
+  address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark, topicRefsText, topicText,
   visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type { Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
@@ -167,8 +167,9 @@ export function promptPlugin(home: Home): Plugin {
           : `（${[m.id, ...(m.thread ? [`在 ${named(m.thread)} 那一楼里`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`回复 ${named(m.replyTo)}`] : [])].join('，')}）`;
         // The first turn of a session that starts now (first time in the topic, or after a handoff): what the topic
         // is and where its channel stands, read from the topics service, then a line, then what is new.
+        const turnFloor = trigger ? trigger.thread : (reply?.thread && reply.thread !== reply.replyTo ? reply.thread : null);
         const scene = isOpening && topics.get(topicId)
-          ? `${en ? '[Current topic]' : '[你所在的主题]'}\n${topicText(topics.describe(topicId), await ctx.runtime.serial('topic.context', { topicId, member, opening: true }))}\n\n---\n\n`
+          ? `${en ? '[Current topic]' : '[你所在的主题]'}\n${topicText(topics.describe(topicId), await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility }))}\n\n---\n\n`
           : '';
         const linked = !scene && !append && topics.get(topicId) ? topicRefsText(topics.topicRefsOf(topicId)) : '';
         const before = scene + (linked ? `${linked}\n\n` : '') + (note ? `${note}\n\n` : '');
@@ -340,14 +341,18 @@ export function promptPlugin(home: Home): Plugin {
         input: object({
           edit: { type: 'string', enum: ['rules', 'persona'], description: '改共同规则（rules）或人设（persona）' },
           member: { type: 'string', member: true, description: '改人设时指定成员' },
-          text: { type: 'string', description: '新的全文' },
-        }, ['edit']),
+          text: { type: 'string', description: '新的全文（传空字符串可清空）' },
+        }, ['edit', 'text']),
         http: ['PUT', '/api/prompts/file'], agent: 'approve',
+        validate({ edit, member: id }) {
+          if (edit === 'persona' && !id) throw new ArgsError('改人设时需要指定 member');
+          if (edit === 'persona' && !members.get(id!)) throw new HttpError(404, '没有这个成员');
+        },
         approval: ({ edit }, asked) => edit === 'rules'
           ? { title: '替换共同规则' } : { title: '替换成员人设', target: asked.member },
-        run({ edit, member: id = '', text = '' }: { edit: 'rules' | 'persona'; member?: string; text?: string }) {
+        run({ edit, member: id = '', text }: { edit: 'rules' | 'persona'; member?: string; text: string }) {
           const member = edit === 'persona' ? members.get(id) : undefined;
-          if (edit === 'persona' && !member) throw new Error('没有这个文件');
+          if (edit === 'persona' && !member) throw new HttpError(404, '没有这个成员');
           writeFileSync(member ? home.path('prompts', `${member.handle}.md`) : rulesFile, text);
         },
       }));

@@ -229,7 +229,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       const ordinary = topics.create({ title: 'Ordinary topic' });
       const customized = topics.create({ title: 'Customized topic' });
 
-      for (const name of ['host-ops', 'hostlet-plugin-dev'] as const) {
+      for (const name of ['host-ops', 'hostlet-plugin-dev', 'host-self-sense'] as const) {
         const bundled = readFileSync(join(project, 'dist', 'plugins', 'host-api', 'skills', name, 'SKILL.md'), 'utf8');
         assert.doesNotMatch(bundled, /\/(?:Users|home)\/|\b4170\b/, name);
 

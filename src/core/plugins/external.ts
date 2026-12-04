@@ -6,14 +6,14 @@ import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractPluginArchive, PLUGIN_ARCHIVE_LIMIT } from '../archive.ts';
 import { writeDocuments } from '../documents.ts';
-import { HttpError, type Caller } from '../entry.ts';
+import { ArgsError, HttpError, type Caller } from '../entry.ts';
 import type { Home } from '../home.ts';
 import { object } from '../ops.ts';
 import { errorText, log, readJson } from '../util.ts';
 import type { Disposer, Plugin, PluginInfo, Runtime } from '../../runtime/runtime.ts';
 import { readPlugin } from './index.ts';
 import { isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmRelease, sha512Integrity } from './npm.ts';
-import { pluginCatalog } from './catalog.ts';
+import { pluginCatalog, type CatalogEntry } from './catalog.ts';
 import type { ExternalPluginContext, PluginManifest } from 'hostlet/sdk';
 import { PLUGIN_ID, readPluginPackage, validateConfigFields } from './plugin-manifest.ts';
 import type { PluginPackage } from './plugin-manifest.ts';
@@ -776,8 +776,21 @@ export function pluginPackages(home: Home, runtime: Runtime) {
       };
       ctx.effect(entry.op({ name: 'host.plugins', about: '列出核心、内置和已安装的外部插件，以及它们的状态、来源、需要和提供的服务。', http: ['GET', '/api/plugins'], agent: true, run: list }));
       ctx.effect(entry.op({
-        name: 'host.plugin_catalog', about: '读取配置的插件目录源。各源分别返回包名清单或读取错误。',
-        http: ['GET', '/api/plugin-catalog'], run: () => pluginCatalog(config().get<string[]>('settings', 'plugins.registries')),
+        name: 'host.plugin_catalog', about: '读取配置的插件目录源。控制台按源返回地址、包清单或错误；成员仅返回去重后的可安装包清单与不可用源数量。',
+        http: ['GET', '/api/plugin-catalog'], agent: true,
+        run: async (_input, caller) => {
+          const sources = await pluginCatalog(config().get<string[]>('settings', 'plugins.registries'));
+          if (!caller.member) return sources;
+          const plugins = new Map<string, CatalogEntry>();
+          let unavailable = 0;
+          for (const source of sources) {
+            if (source.error) { unavailable++; continue; }
+            for (const item of source.plugins) {
+              if (!plugins.has(item.package)) plugins.set(item.package, item);
+            }
+          }
+          return { plugins: Array.from(plugins.values()), unavailable };
+        },
       }));
       ctx.effect(entry.op({
         name: 'host.plugin_detail', about: '查看插件详情及声明的版本、来源、状态与错误。',
@@ -815,6 +828,13 @@ export function pluginPackages(home: Home, runtime: Runtime) {
           path: { type: 'string', description: '插件源目录或离线包的绝对路径' },
         }, ['kind']), replace: booleanValue }, ['source']),
         http: ['POST', '/api/plugins/install'], agent: 'approve',
+        validate({ source }) {
+          if (source.kind === 'npm') {
+            if (!source.package?.trim()) throw new ArgsError('npm 插件安装需要填写 package');
+          } else if (!source.path?.trim()) {
+            throw new ArgsError('本地插件安装需要填写 path');
+          }
+        },
         approval: ({ source, replace }) => ({
           title: replace ? '覆盖安装插件' : '安装插件',
           target: source.kind === 'npm' ? `${source.package ?? ''}@latest` : source.path ?? '',

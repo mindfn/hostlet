@@ -319,7 +319,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (!current) throw new HttpError(404, '没有这条笔记');
           editTopic(current.topicId);
           const edit = notes.update(current, patch);
-          if (!edit.conflict) corpus.noteChanged(edit.note);
+          if (!edit.conflict && edit.note.version !== current.version) corpus.noteChanged(edit.note);
           return edit;
         },
         async forgetNote(id) {
@@ -375,7 +375,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const note = await service.saveNote({ ...input, topicId: global ? null : topicId, who: member.name, source: { topicId, messageId } });
           return `记下了（${note.id}，v${note.version}）`;
         });
-      register('memory_update', '修改或退役一条笔记。传入 baseVersion 时，若版本已变化会返回最新笔记。',
+      register('memory_update', '增量修改或退役一条笔记（省略的字段保留原值，无变更不升版本）。传入 baseVersion 时，若版本已变化会返回最新笔记。',
         object({ id: string, ...editFields }, ['id']),
         ({ id, ...patch }: NotePatch & { id: string }) => service.updateNote(id, patch));
       ctx.note('turn.ended', { title: '异步同步主题产物文件', when: '成员完成一轮后' });
@@ -428,7 +428,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           service.saveNote({ ...input, who: members.owner().name, topicId, source: { topicId, doc } }),
       }));
       ctx.effect(entry.op({
-        name: 'memory.note_update', about: '按编号修改或退役笔记。', input: object({ id: string, ...editFields }, ['id']),
+        name: 'memory.note_update', about: '按编号增量修改或退役笔记（省略的字段保留原值，无变更不升版本）。', input: object({ id: string, ...editFields }, ['id']),
         http: ['PATCH', '/api/memory/notes/:id'], run: ({ id, ...patch }: NotePatch & { id: string }) => service.updateNote(id, patch),
       }));
       ctx.effect(entry.op({

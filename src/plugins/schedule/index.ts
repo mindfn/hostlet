@@ -591,7 +591,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'schedule.update', about: '修改一项定时任务的规则、开关或调用参数。',
+        name: 'schedule.update', about: '增量修改一项定时任务的规则、开关或调用参数（省略的字段保留原值，空更新直接返回原记录）。',
         input: object({ id: { type: 'string' }, ...taskFields, enabled: { type: 'boolean' } }, ['id']),
         http: ['PATCH', '/api/schedule/tasks/:id'], agent: 'approve',
         targets: ({ id, topicId }) => {
@@ -658,6 +658,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
         run({ id, when: newRule, enabled: on, topicId: destination, op, args, about, ref }, { member }) {
           const previous = found(id);
+          if ([newRule, on, destination, op, args, about, ref].every((value) => value === undefined)) {
+            return taskView(previous);
+          }
           const topicId = destination === undefined ? previous.topicId : destination ?? undefined;
           if (topicId !== undefined) topicFor(topicId);
           if (op !== undefined) needOp(op);
@@ -1016,8 +1019,12 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }));
 
       ctx.effect(entry.op({
-        name: 'schedule.event_update', about: '修改一项通用日程事项的标题、时间范围、提醒或关联地址。',
-        input: object({ id: { type: 'string' }, ...eventFields }, ['id']),
+        name: 'schedule.event_update', about: '增量修改一项通用日程事项的标题、时间范围、提醒或关联地址（省略的字段保留原值，remind/topicId 传 null 清除，空更新直接返回原记录）。',
+        input: object({
+          id: { type: 'string' },
+          ...eventFields,
+          remind: { ...remindSchema, description: '提醒设置；省略保留原值，传 null 清除提醒' },
+        }, ['id']),
         http: ['PATCH', '/api/schedule/events/:id'], agent: true, reach: 'own',
         targets: ({ id, topicId }) => {
           const previous = events.find((one) => one.id === id);
@@ -1059,6 +1066,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         run(args) {
           const now = Date.now();
           const previous = foundEvent(args.id);
+          if ((Object.keys(eventFields) as (keyof typeof eventFields)[]).every((key) => args[key] === undefined)) {
+            return eventView(previous);
+          }
           const title = args.title !== undefined ? args.title.trim() : previous.title;
           const nextTopicId = args.topicId === undefined ? previous.topicId : args.topicId ?? undefined;
           if (nextTopicId !== undefined) topicFor(nextTopicId);

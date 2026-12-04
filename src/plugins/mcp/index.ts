@@ -35,7 +35,7 @@ interface Sources {
   choice: Choice | null;
   on: boolean;
 }
-interface SaveInput { name: string; target?: string; description?: string; env?: string; toggle?: boolean; }
+interface SaveInput { name: string; target?: string; description?: string | null; env?: string; toggle?: boolean; }
 
 const validName = (name: string) => /^[a-zA-Z0-9_-]+$/.test(name);
 const targetOf = (s: Saved) => s.url ?? commandText([s.command ?? '', ...(s.args ?? [])]);
@@ -336,44 +336,59 @@ export function mcpPlugin(home: Home): Plugin {
       const name = { type: 'string' as const, description: 'MCP 服务的名字' };
       const id = { type: 'string' as const, description: '主题编号' };
       const saveFields = {
-        name, target: { type: 'string' as const, description: '服务地址或启动命令。含空格的程序路径或参数各自用引号括起。' },
-        description: { type: 'string' as const, description: '服务的用途' },
+        name, target: { type: 'string' as const, description: '服务地址或启动命令（新增时必填；编辑已有服务时省略保留原值）。含空格的程序路径或参数各自用引号括起。' },
+        description: { type: ['string', 'null'] as const, description: '服务的用途；null 或空字符串清除，修改时省略保留原值' },
         env: { type: 'string' as const, secret: true as const, format: 'key-value-lines', title: '环境变量或请求头', description: '每行一个名字和值。HTTP 服务使用请求头，命令使用环境变量。' },
-        toggle: { type: 'boolean' as const, description: '只改默认开关时填写' },
+        toggle: { type: 'boolean' as const, description: '默认开关（可单独传只切开关，也可与其他字段一起更新）' },
       };
       const needTopic = (id: string) => {
         const topic = topics.get(id);
         if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
         return topic;
       };
-      const save = (input: SaveInput, topic?: Topic) => {
+      const prepareSave = (input: SaveInput, topic?: Topic, pendingFillPaths?: Set<string>) => {
         const name = input.name.trim();
         if (!validName(name)) throw new HttpError(400, '名字只能用字母、数字、- 和 _');
         if (platformNames().has(name)) throw new HttpError(400, `${name} 是平台自己的服务名，换一个`);
         const all = list(topic);
         const existing = all.find((s) => s.name === name);
+        const onlyToggle = input.toggle !== undefined && input.target === undefined && input.description === undefined && input.env === undefined;
+        if (onlyToggle) return { kind: 'toggle' as const, name, all, existing, toggle: input.toggle! };
+        const parsedEnv = input.env !== undefined ? pairs(input.env) : undefined;
+        const targetText = input.target !== undefined ? input.target.trim() : undefined;
+        if (targetText === '' || (targetText === undefined && !existing && !pendingFillPaths?.has('/target'))) {
+          throw new HttpError(400, '填它的地址（http 开头）或启动命令');
+        }
+        const http = targetText !== undefined ? /^https?:\/\//.test(targetText) : existing?.url !== undefined;
+        const endpoint = targetText !== undefined
+          ? (http ? { url: targetText } : stdioTarget(targetText))
+          : existing
+            ? (existing.url !== undefined ? { url: existing.url } : { command: existing.command, args: existing.args })
+            : undefined;
+        return { kind: 'save' as const, name, all, existing, http, endpoint, parsedEnv, toggle: input.toggle, description: input.description };
+      };
+      const save = (input: SaveInput, topic?: Topic) => {
+        const prepared = prepareSave(input, topic);
+        const { name, all, existing } = prepared;
         const scope = topic ? { name, topicId: topic.id } : { name };
-        const { toggle } = input;
-        if (toggle !== undefined) {
+        if (prepared.kind === 'toggle') {
           if (!existing) throw new HttpError(404, '没有这个服务');
-          if (existing.enabled === toggle) return;
-          writeDoc(topic, 'mcp.json', all.map((s) => (s.name === name ? { ...s, enabled: toggle } : s)));
-          changed({ ...scope, kind: 'switched', on: toggle });
+          if (existing.enabled === prepared.toggle) return;
+          writeDoc(topic, 'mcp.json', all.map((s) => (s.name === name ? { ...s, enabled: prepared.toggle } : s)));
+          changed({ ...scope, kind: 'switched', on: prepared.toggle });
           return;
         }
-        const target = input.target?.trim() ?? '';
-        if (!target) throw new HttpError(400, '填它的地址（http 开头）或启动命令');
-        const http = /^https?:\/\//.test(target);
+        const { http, endpoint, parsedEnv, toggle } = prepared;
         // An edit may keep this source's values. An inherited definition has its own credentials.
         const previous = secrets();
         const key = secretKey(name, topic?.id);
-        const kept = input.env === undefined && existing ? previous[key] ?? {} : undefined;
-        const env = http ? {} : kept?.env ?? pairs(input.env);
-        const headers = http ? kept?.headers ?? pairs(input.env) : {};
-        const description = input.description?.trim() ?? existing?.description;
+        const kept = parsedEnv === undefined && existing ? previous[key] ?? {} : undefined;
+        const env = http ? {} : kept?.env ?? parsedEnv ?? {};
+        const headers = http ? kept?.headers ?? parsedEnv ?? {} : {};
+        const description = prepared.description === undefined ? existing?.description : prepared.description === null ? '' : prepared.description.trim();
         const saved: Saved = {
-          name, ...(description ? { description } : {}), enabled: existing?.enabled ?? true,
-          ...(http ? { url: target, headers: Object.keys(headers) } : { ...stdioTarget(target), env: Object.keys(env) }),
+          name, ...(description ? { description } : {}), enabled: toggle !== undefined ? toggle : (existing?.enabled ?? true),
+          ...(http ? { ...endpoint, headers: Object.keys(headers) } : { ...endpoint, env: Object.keys(env) }),
         };
         const credentials = http ? { headers } : { env };
         if (isDeepStrictEqual(existing, saved) && isDeepStrictEqual(previous[key], credentials)) return;
@@ -433,10 +448,12 @@ export function mcpPlugin(home: Home): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'mcp.save', about: '添加或编辑外部 MCP 服务，或改它的默认开关。',
+        name: 'mcp.save', about: '添加或增量编辑外部 MCP 服务，或改它的默认开关（编辑已有服务时省略的字段保留原值，无变更不写入）。',
         input: object(saveFields, ['name']),
         http: ['POST', '/api/mcp'], agent: 'approve',
-        validate: ({ env }) => { if (env !== undefined) pairs(env); },
+        validate: (input: SaveInput, _caller, form) => {
+          prepareSave(input, undefined, form && !form.submitted ? new Set(form.inputs.map((one) => one.path)) : undefined);
+        },
         approval: ({ name }) => ({ title: '保存外部 MCP 服务', target: name }),
         run: (input: SaveInput) => save(input),
       }));
@@ -450,10 +467,14 @@ export function mcpPlugin(home: Home): Plugin {
         run: ({ name }: { name: string }) => remove(name),
       }));
       ctx.effect(entry.op({
-        name: 'mcp.topic_save', about: '在这个主题添加、编辑或移除外部 MCP 服务。',
+        name: 'mcp.topic_save', about: '在这个主题添加、增量编辑或移除外部 MCP 服务（编辑已有服务时省略的字段保留原值，无变更不写入）。',
         input: object({ id, ...saveFields, remove: { type: 'boolean', description: '删除这个主题自己的服务' } }, ['id', 'name']),
         http: ['POST', '/api/topics/:id/mcp'], agent: 'approve', topic: 'id',
-        validate: ({ env }) => { if (env !== undefined) pairs(env); },
+        validate: ({ id, remove: removing, ...input }: SaveInput & { id: string; remove?: boolean }, _caller, form) => {
+          const topic = needTopic(id);
+          if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
+          if (!removing) prepareSave(input, topic, form && !form.submitted ? new Set(form.inputs.map((one) => one.path)) : undefined);
+        },
         approval: ({ name, remove }) => ({ title: remove ? '移除本主题的 MCP 服务' : '保存本主题的 MCP 服务', target: name }),
         async run({ id, remove: removing, ...input }: SaveInput & { id: string; remove?: boolean }) {
           const topic = needTopic(id);

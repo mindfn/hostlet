@@ -143,9 +143,10 @@ async function hlOpenJobAddress(topic, encoded, after) {
   if (HL.topic !== topic) return;
   if (HU.runSessionKey) { HU.runSessionKey = ''; HU.runSessionTopic = ''; }
   hlRunShow();
-  await hlRunReadJobs();
+  await hlRunReadJobs(false, jobId);
   if (HL.topic !== topic) return;
-  const row = document.querySelector('#hl-run-jobs [data-k="' + CSS.escape(jobId) + '"]');
+  const region = hlWorkbenchSourceRegion(HL_EXECUTION.id);
+  const row = region && hlWorkbenchSourceItem(region, 'data-row-key', jobId);
   if (row) {
     row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
     row.classList.remove('is-hi');

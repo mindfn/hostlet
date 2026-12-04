@@ -149,7 +149,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(groups, /^annotations — .*\n {2}list · read · create · append · ask · edit_entry · remove_entry · decide · remove$/m);
   const hostOps = groups.match(/^host — .*\n {2}(.+)$/m)?.[1]?.split(' · ');
   assert.deepEqual(hostOps?.sort(), [
-    'approval_ops', 'hooks', 'status', 'storage', 'config', 'config_set（要批准）', 'plugins', 'plugin_detail', 'plugin_reload',
+    'approval_ops', 'hooks', 'status', 'storage', 'config', 'config_set（要批准）', 'plugins', 'plugin_catalog', 'plugin_detail', 'plugin_reload',
     'plugin_switch（要批准）', 'plugin_install（要批准）', 'plugin_check_update', 'plugin_update（要批准）', 'plugin_uninstall（要批准）',
     'events', 'tools', 'restart_status', 'restart',
   ].sort());
@@ -503,7 +503,7 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
   assert.match(keys.text, /不给成员/);
   const save = await invoke('members.save');
   assert.equal(save.isError, true);
-  assert.match(save.text, /缺少 name[\s\S]*要批准/);
+  assert.match(save.text, /缺少 id，或同时提供 name、adapter[\s\S]*要批准/);
 
   const extra = await fetch(`${t.host.url}/api/members`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(ann),
@@ -2805,7 +2805,7 @@ test('member arguments take @ handles and store ids, while the HTTP route takes 
 
   const info = (await tool('host_api_info', { name: 'topics.update' })).text;
   assert.match(info, /"items":\{"type":"string","description":"成员的 @ 名，比如 @kimi"\}/);
-  assert.match(info, /"defaultMember":\{"type":"string","description":"没点名的消息交给谁。成员的 @ 名，比如 @kimi"\}/);
+  assert.match(info, /"defaultMember":\{"type":\["string","null"\],"description":"没点名的消息交给谁；null 或留空清除。成员的 @ 名，比如 @kimi"\}/);
   assert.doesNotMatch(info, /"member":/);
   assert.deepEqual(await update({ members: ['@ann', 'pat'], defaultMember: '@lang' }), { text: '已改：「t」。', isError: false });
   assert.deepEqual(t.topics.get(topic.id)!.members, [ann.id, pat.id]);
@@ -2867,11 +2867,13 @@ test('skills that ship with the host come with the plugin they explain, are ther
   const prepare = () => t.host.runtime.serial('session.prepare', { topicId: topic.id, member: pat });
 
   assert.deepEqual((await listed()).map((s) => [s.name, s.plugin, s.enabled]), [
-    ['host-ops', 'host-api', true], ['hostlet-plugin-dev', 'host-api', true], ['model-profile', 'model-profiles', true], ['signal-sources', 'signals', true],
+    ['host-ops', 'host-api', true], ['host-self-sense', 'host-api', true], ['hostlet-plugin-dev', 'host-api', true],
+    ['model-profile', 'model-profiles', true], ['signal-sources', 'signals', true],
     ['skill-ops', 'skills', true], ['topic-tidy', 'topic-tools', true], ['works-ops', 'works', true],
   ]);
   await prepare();
   assert.ok(lstatSync(at('host-ops')).isSymbolicLink() && existsSync(join(at('topic-tidy'), 'SKILL.md')), 'linked into the topic\'s folder like any other');
+  assert.ok(lstatSync(at('host-self-sense')).isSymbolicLink());
   assert.ok(lstatSync(at('hostlet-plugin-dev')).isSymbolicLink());
   assert.ok(lstatSync(at('skill-ops')).isSymbolicLink());
   assert.ok(lstatSync(at('works-ops')).isSymbolicLink());
@@ -2889,6 +2891,7 @@ test('skills that ship with the host come with the plugin they explain, are ther
   assert.deepEqual((await listed()).map((s) => s.name), ['model-profile', 'signal-sources', 'skill-ops', 'topic-tidy', 'works-ops']);
   await prepare();
   assert.ok(!lstatSync(at('host-ops'), { throwIfNoEntry: false }), 'and its link is taken away');
+  assert.ok(!lstatSync(at('host-self-sense'), { throwIfNoEntry: false }), 'and the self-sense skill link is taken away');
   assert.ok(!lstatSync(at('hostlet-plugin-dev'), { throwIfNoEntry: false }), 'and the plugin dev skill link is taken away');
   writePluginSettings(t.home, 'skills', { disabled: ['topic-tidy'] });
   assert.equal((await listed()).find((s) => s.name === 'topic-tidy')?.enabled, false, 'switched off like any other');

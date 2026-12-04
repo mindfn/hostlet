@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { HttpError, log, newId } from 'hostlet/sdk';
 import type { MemoryNote, MemoryService, NotePatch } from 'hostlet/sdk';
 
@@ -108,9 +109,12 @@ export class NoteStore {
   }
 
   update(current: MemoryNote, patch: NotePatch): { conflict: boolean; note: MemoryNote } {
-    const { baseVersion, text, ...fields } = patch;
+    const { baseVersion, text, ...rawFields } = patch;
     if (baseVersion !== undefined && baseVersion !== current.version) return { conflict: true, note: current };
-    const note = { ...current, ...fields, text: text === undefined ? current.text : noteText(text), updatedAt: Date.now(), version: current.version + 1 };
+    const fields = Object.fromEntries(Object.entries(rawFields).filter(([, value]) => value !== undefined));
+    const candidate = { ...current, ...fields, text: text === undefined ? current.text : noteText(text) };
+    if (isDeepStrictEqual(candidate, current)) return { conflict: false, note: current };
+    const note = { ...candidate, updatedAt: Date.now(), version: current.version + 1 };
     this.append(note);
     return { conflict: false, note };
   }

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { ApiKey, ClientAccount, CommandTerminal, Disposer, Home, Member, Plugin, Services } from 'hostlet/sdk';
@@ -353,25 +353,34 @@ export default function keysPlugin(home: Home): Plugin {
         }),
       }));
       ctx.effect(entry.op({
-        name: 'keys.save', about: '添加或编辑一条 API 密钥。',
-        input: object({
-          id, name: { type: 'string', description: '密钥的显示名' },
-          protocol: { type: 'string', enum: PROTOCOLS },
-          endpoint: { type: 'string', description: '留空使用该协议的通常地址' },
-          apiKey: { type: 'string', description: '编辑已有密钥时可省略，沿用已存的值' },
-        }, ['name', 'protocol']),
+        name: 'keys.save', about: '添加 API 密钥，或指定 id 增量修改已有密钥（省略的字段保留原值；endpoint 传 null 清空；无变更则直接返回原记录）。',
+        input: {
+          ...object({
+            id: { ...id, description: '要修改的密钥编号，新增时省略' },
+            name: { type: 'string', description: '密钥的显示名（新增时必填；修改时省略保留原值）' },
+            protocol: { type: 'string', enum: PROTOCOLS, description: '接口协议（新增时必填；修改时省略保留原值）' },
+            endpoint: { type: ['string', 'null'], description: '接口地址；null 或空字符串清除并回退协议默认地址，修改时省略保留原值' },
+            apiKey: { type: 'string', description: 'API key（新增时必填；修改时省略沿用已存的值）' },
+          }),
+          anyOf: [{ required: ['id'] }, { required: ['name', 'protocol', 'apiKey'] }],
+        },
         http: ['POST', '/api/keys'],
-        run({ id, name: label, protocol, endpoint: address = '', apiKey: secret = '' }: { id?: string; name: string; protocol: ApiKey['protocol']; endpoint?: string; apiKey?: string }) {
+        run({ id, name: label, protocol, endpoint: address, apiKey: secret }: { id?: string; name?: string; protocol?: ApiKey['protocol']; endpoint?: string | null; apiKey?: string }) {
           const all = list();
-          const existing = all.find((key) => key.id === id);
+          const existing = id === undefined ? undefined : all.find((key) => key.id === id);
+          if (id !== undefined && !existing) throw new HttpError(404, '没有这条密钥');
           if (existing && 'adapter' in existing) throw new HttpError(400, '该编号属于客户端账号');
-          const name = label.trim();
-          const endpoint = address.trim();
-          const apiKey = secret.trim() || (existing ? secrets()[existing.id] : '');
+          const name = label !== undefined ? label.trim() : existing?.name ?? '';
+          const nextProtocol = protocol ?? existing?.protocol;
+          const endpoint = address === undefined ? (existing?.endpoint ?? '') : address === null ? '' : address.trim();
+          const previousSecret = existing ? secrets()[existing.id] : '';
+          const apiKey = secret?.trim() || previousSecret;
           if (!name) throw new Error('给它起个名字');
+          if (!nextProtocol) throw new Error('请选择接口协议');
           if (endpoint && !/^https?:\/\//.test(endpoint)) throw new Error('地址要以 http:// 或 https:// 开头；用这个协议通常的地址就留空');
           if (!apiKey) throw new Error('填上 API key');
-          const key: Listed = { id: existing?.id ?? newId('key'), name, protocol, ...(endpoint ? { endpoint } : {}) };
+          const key: Listed = { id: existing?.id ?? newId('key'), name, protocol: nextProtocol, ...(endpoint ? { endpoint } : {}) };
+          if (existing && isDeepStrictEqual(existing, key) && apiKey === previousSecret) return existing;
           writeJson(listFile, existing ? all.map((k) => (k.id === key.id ? key : k)) : [...all, key]);
           writeSecrets({ ...secrets(), [key.id]: apiKey });
           restart(key.id);

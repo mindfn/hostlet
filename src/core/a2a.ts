@@ -822,6 +822,16 @@ export const a2aPlugin: Plugin = {
       db.prepare('DELETE FROM a2a_sent WHERE message_id = ?').run(id);
       db.prepare('DELETE FROM a2a_delivery_grants WHERE message_id = ?').run(id);
       removeQueuedRetries((request) => request.replyId === id);
+      for (const live of [...running.values()]) {
+        if (live.topicId !== topicId || live.dispatchedAt !== undefined) continue;
+        const isGone = (mid: string) => {
+          const msg = messages.stored(mid, { includeDeleted: true });
+          return !msg || msg.deletedAt !== undefined;
+        };
+        if (live.read.includes(id) && live.read.every((mid) => mid === id || isGone(mid))) {
+          finalize(live, 'canceled', '唤醒这轮的消息已删除');
+        }
+      }
       channelUpdated(topicId);
     });
     ctx.on('topic.purged', ({ topicIds }) => {
@@ -1689,7 +1699,8 @@ export const a2aPlugin: Plugin = {
       }
       const liveScope = live?.[replyVisibility];
       const answered = returning?.source ?? (replyTo === undefined ? undefined
-        : messages.forMember(from.id).get(replyTo) ?? (live?.read.includes(replyTo) ? messages.stored(replyTo) : undefined));
+        : messages.forMember(from.id).get(replyTo)
+          ?? ((live?.read.includes(replyTo) || live?.[independent].claimed.has(replyTo)) ? messages.stored(replyTo) : undefined));
       const threadable = input.threadable ?? (plugin && !members.acceptsDelivery(from.id) ? false : undefined);
       if (replyTo !== undefined && answered?.topicId !== topicId) throw new Error(`这个主题里没有这条消息：${replyTo}`);
       const floor = quote ? undefined : answered ? floorOf(answered) : thread;

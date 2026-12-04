@@ -21,12 +21,23 @@ function avatarUp(lead, size, up, data) {
   return '<label class="ava-up" data-tip="' + h(up.label) + '">' + avatar(lead, size) + '<span class="ava-up-ic" aria-hidden="true">' + icon('upload', 16) + '</span><input type="file" accept="' + h(up.accept || '') + '" class="sr" aria-label="' + h(up.label) + '" data-filemsg="' + h(up.msg || '') + '"' + (data || '') + '></label>';
 }
 function glyphSrc(n) { return n && typeof n === 'object' ? n.src : /^(https?:|data:|blob:|\/|\.{1,2}\/)/.test(n) ? n : ''; }
-/* 图片图标：读到之前用骨架同一个节拍闪；读过的地址记住，重画时直接是读到的样子（不再闪） */
-const GLYPH_LOADED = new Set();
-function glyph(n, cls) { const src = glyphSrc(n); return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + (src ? '<img src="' + h(src) + '" alt=""' + (GLYPH_LOADED.has(src) ? ' data-loaded' : '') + '>' : icon(n, 18)) + '</span>'; }
-['load', 'error'].forEach(function (type) {
-  document.addEventListener(type, function (e) { const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.classList.contains('glyph')) return; GLYPH_LOADED.add(img.getAttribute('src')); img.setAttribute('data-loaded', ''); }, true);
-});
+/* 图片图标：读到之前用骨架同一个节拍闪；读过的地址记住，重画时直接是读到的样子（不再闪）；读取失败时回退到通用图标 */
+const GLYPH_LOADED = new Set(), GLYPH_FAILED = new Set();
+function glyph(n, cls) {
+  const src = glyphSrc(n);
+  const fb = n && typeof n === 'object' && n.fallback ? n.fallback : 'puzzle';
+  if (src && GLYPH_FAILED.has(src)) return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + icon(fb, 18) + '</span>';
+  return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + (src ? '<img src="' + h(src) + '" alt="" data-fallback="' + h(fb) + '"' + (GLYPH_LOADED.has(src) ? ' data-loaded' : '') + '>' : icon(n, 18)) + '</span>';
+}
+document.addEventListener('load', function (e) {
+  const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.classList.contains('glyph')) return;
+  GLYPH_LOADED.add(img.getAttribute('src')); img.setAttribute('data-loaded', '');
+}, true);
+document.addEventListener('error', function (e) {
+  const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.classList.contains('glyph')) return;
+  const src = img.getAttribute('src'); if (src) GLYPH_FAILED.add(src);
+  img.parentNode.innerHTML = icon(img.dataset.fallback || 'puzzle', 18);
+}, true);
 /* 频道发送方按成员编号解析。成员对象和编辑中的身份也经同一个组件呈现。 */
 function fromOf(x) {
   if (!x) return { kind: 'system', service: 'system' };

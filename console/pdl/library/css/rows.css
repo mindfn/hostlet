@@ -10,6 +10,8 @@
 .lr-lead { flex: none; min-width: var(--lr-lead); display: grid; place-items: center; }   /* 至少一格前导宽（各行对齐）；更大的前导（大头像）撑开，不溢出 */
 .lr-line { display: flex; align-items: center; gap: var(--sp-s); min-width: 0; }
 .lr-line > :not(.lr-title) { flex: none; white-space: nowrap; }
+.lr-line > .vw-meta { max-width: 100%; overflow: clip; text-overflow: ellipsis; }
+.lr[data-layout="record"] > .lr-head > .lr-main > .lr-line > .vw-meta { flex: 1 1 0; min-width: 0; max-width: max-content; }   /* 记录行不设副行，行内次要摘要在标题后按剩余空间自适应省略，既不挤短标题也不冲破行尾状态列与列表边界 */
 .lr-sub { overflow: clip; white-space: nowrap; text-overflow: ellipsis; }
 .lr-main :is(.mono, code) { line-height: 1; }   /* 行里的等宽片段字体度量不同：不撑高这一行（行高只由行的档位决定） */
 .lr-cols { flex: 0 1 auto; min-width: 0; display: flex; margin-inline-start: calc(-1 * var(--sp-s)); }   /* 每格左边带一个列间距（格子的内边距）：第一格的那份和行里的间距抵掉 */

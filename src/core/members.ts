@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
 import { extname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
 import { HANDLED, HttpError } from './entry.ts';
@@ -30,8 +31,14 @@ const ownerOutput = object({ name, handle, avatarPath }, ['name', 'handle']);
 export type Owner = FromSchema<typeof ownerOutput>;
 
 type PictureEdit = { avatarPng?: string | null };
-type OwnerEdit = Pick<Owner, 'name' | 'handle'> & PictureEdit;
-type MemberEdit = Omit<Partial<Member>, 'env'> & Pick<Member, 'name'> & PictureEdit & { env?: Record<string, string> | null };
+type OwnerEdit = Partial<Pick<Owner, 'name' | 'handle'>> & PictureEdit;
+type MemberFields = Omit<Partial<Member>, 'env' | 'id' | 'name' | 'adapter' | 'key' | 'color' | 'avatarPath'> & PictureEdit & {
+  env?: Record<string, string> | null;
+  key?: string | null;
+  color?: Member['color'] | null;
+  avatarPath?: string | null;
+};
+type MemberEdit = MemberFields & ({ id: string; name?: string; adapter?: string } | { id?: string; name: string; adapter: string });
 type StoredMember = Member & { avatarPng?: string };
 type Profile = { member: MemberProfile; picture?: ReturnType<typeof profilePicture> };
 type Identity = Pick<MemberProfile, 'name' | 'handle' | 'color' | 'avatarPath' | 'persona' | 'icon' | 'suggest' | 'needsHandling'>;
@@ -74,8 +81,8 @@ export interface PluginMember {
 
 const iconSuffix = /\.(?:png|svg|jpe?g|gif|webp|avif|ico)$/;
 
-function validateAppearance(input: Partial<Identity>) {
-  if (typeof input.color === 'object' && !/^#[\da-f]{6}$/i.test(input.color.primary)) throw new Error('成员主题色需要六位十六进制色值');
+function validateAppearance(input: { color?: Member['color'] | null; avatarPath?: string | null }) {
+  if (input.color && typeof input.color === 'object' && !/^#[\da-f]{6}$/i.test(input.color.primary)) throw new Error('成员主题色需要六位十六进制色值');
   if (input.avatarPath && !/^\/(?!\/)[\p{L}\p{N}._~%/-]+$/u.test(input.avatarPath)) throw new Error('头像需要本地控制台的资源路径');
 }
 
@@ -139,7 +146,7 @@ declare module '../runtime/runtime.ts' {
     'member.options': [{ adapter: string }, ConfigField[]];
   }
   interface Events {
-    'members.changed': { id: string; removed?: boolean };
+    'members.changed': { id: string; removed?: boolean; previousKey?: string };
   }
 }
 
@@ -224,14 +231,90 @@ export function membersPlugin(home: Home): Plugin {
       if (taken?.id === OWNER_ID) throw new Error(`@${handle} 是你自己的 @ 名，换一个`);
       if (taken) throw new Error(`@${handle} 已经是「${taken.name}」的 @ 名，换一个`);
     };
+    const prepareSave = ({ id, adapter, avatarPng, env: envInput, key: keyInput, color: colorInput, avatarPath: avatarPathInput, ...raw }: MemberEdit) => {
+      const input = Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) as Partial<Member>;
+      validateAppearance({ color: colorInput, avatarPath: avatarPathInput });
+      if (envInput !== undefined && envInput !== null) {
+        if (Array.isArray(envInput) || typeof envInput !== 'object') throw new HttpError(400, '成员环境变量需要是对象');
+        for (const [key, value] of Object.entries(envInput)) {
+          if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new HttpError(400, `环境变量名无效：${key}`);
+          if (typeof value !== 'string') throw new HttpError(400, `环境变量 ${key} 的值需要是字符串模板`);
+        }
+      }
+      const uploadedPicture = avatarPng !== undefined && avatarPng !== null ? profilePicture(avatarPng) : undefined;
+
+      if (id === OWNER_ID) throw new HttpError(400, '宿主所属人请用 members.owner_set 修改');
+      const provided = id === undefined ? undefined : plugins.get(id);
+      if (provided) {
+        const name = input.name !== undefined ? input.name.trim() : provided.profile.member.name;
+        const handle = input.handle !== undefined ? clean(input.handle) : provided.profile.member.handle;
+        if (!name) throw new Error('名字不能为空');
+        checkHandle(handle, provided.stored.id);
+        const { name: _prevName, handle: _prevHandle, color: prevColor, ...restOverride } = provided.stored.override ?? {};
+        const nextColor = colorInput === undefined ? prevColor : colorInput === null ? undefined : colorInput;
+        const override: IdentityOverride = {
+          ...restOverride,
+          ...(name !== provided.stored.identity.name && { name }),
+          ...(handle !== provided.stored.identity.handle && { handle }),
+          ...(nextColor !== undefined && { color: nextColor }),
+          ...(avatarPng !== undefined && { avatarPng }),
+        };
+        return { kind: 'plugin' as const, provided, override };
+      }
+      const existing = id === undefined ? undefined : find(id);
+      if (id !== undefined && !existing) throw new HttpError(404, '没有这个成员');
+      const nextAdapter = adapter !== undefined ? adapter : existing?.member.adapter;
+      if (!nextAdapter) throw new Error('请选择适配器');
+      const nextName = input.name !== undefined ? input.name.trim() : existing?.member.name ?? '';
+      if (!nextName) throw new Error('名字不能为空');
+      const handle = input.handle !== undefined ? clean(input.handle) : existing ? existing.member.handle : clean(nextName);
+      checkHandle(handle, existing?.member.id);
+      const member: Member = {
+        id: existing?.member.id ?? newId('mem'),
+        options: {},
+        enabled: true,
+        ...existing?.member,
+        ...input,
+        name: nextName,
+        adapter: nextAdapter,
+        kind: 'agent',
+        handle,
+      };
+      if (keyInput !== undefined) {
+        if (keyInput === null || !keyInput) delete member.key;
+        else member.key = keyInput;
+      }
+      if (colorInput !== undefined) {
+        if (colorInput === null) delete member.color;
+        else member.color = colorInput;
+      }
+      if (envInput !== undefined) {
+        if (envInput === null || !Object.keys(envInput).length) delete member.env;
+        else member.env = envInput;
+      }
+      let nextPicture = existing?.picture;
+      if (avatarPng === null || avatarPathInput === null) {
+        delete member.avatarPath;
+        nextPicture = undefined;
+      } else if (uploadedPicture !== undefined) {
+        nextPicture = uploadedPicture;
+      } else if (avatarPathInput !== undefined) {
+        member.avatarPath = avatarPathInput;
+        if (avatarPathInput !== existing?.member.avatarPath) nextPicture = undefined;
+      }
+      if (!member.key) delete member.key;
+      return { kind: 'agent' as const, existing, profile: withPicture(member, nextPicture) };
+    };
     const service: Members = {
       owner,
       ownerPicture: (file) => picture?.file === file ? picture.bytes : undefined,
       people,
       setOwner(input) {
-        const name = input.name.trim();
-        const handle = clean(input.handle);
+        const current = owner();
+        const name = input.name !== undefined ? input.name.trim() : current.name;
+        const handle = input.handle !== undefined ? clean(input.handle) : current.handle;
         if (!name || !handle) throw new Error('名字和 @ 名都不能为空');
+        if (name === current.name && handle === current.handle && input.avatarPng === undefined) return current;
         const taken = list().find((m) => m.handle === handle);
         if (taken) throw new Error(`@${handle} 已经是「${taken.name}」的 @ 名，换一个`);
         if (input.avatarPng !== undefined) {
@@ -240,8 +323,8 @@ export function membersPlugin(home: Home): Plugin {
           else writeJson(ownerAvatarFile, input.avatarPng);
           picture = next;
         }
-        config.set('settings', 'owner.name', name);
-        config.set('settings', 'owner.handle', handle);
+        if (name !== current.name) config.set('settings', 'owner.name', name);
+        if (handle !== current.handle) config.set('settings', 'owner.handle', handle);
         return owner();
       },
       list,
@@ -289,66 +372,26 @@ export function membersPlugin(home: Home): Plugin {
           },
         });
       },
-      save({ id, adapter, avatarPng, env: envInput, ...input }) {
-        validateAppearance(input);
-        if (envInput !== undefined && envInput !== null) {
-          if (Array.isArray(envInput) || typeof envInput !== 'object') throw new HttpError(400, '成员环境变量需要是对象');
-          for (const [key, value] of Object.entries(envInput)) {
-            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new HttpError(400, `环境变量名无效：${key}`);
-            if (typeof value !== 'string') throw new HttpError(400, `环境变量 ${key} 的值需要是字符串模板`);
+      save(input) {
+        const prepared = prepareSave(input);
+        if (prepared.kind === 'plugin') {
+          if (isDeepStrictEqual(prepared.provided.stored.override ?? {}, prepared.override)) {
+            return prepared.provided.profile.member;
           }
-        }
-
-        const provided = id === undefined ? undefined : plugins.get(id);
-        if (provided) {
-          const name = input.name.trim();
-          const handle = clean(input.handle ?? provided.profile.member.handle);
-          if (!name) throw new Error('名字不能为空');
-          checkHandle(handle, provided.stored.id);
-          const override: IdentityOverride = {
-            ...provided.stored.override,
-            name: name === provided.stored.identity.name ? undefined : name,
-            handle: handle === provided.stored.identity.handle ? undefined : handle,
-            ...(input.color !== undefined && { color: input.color }),
-            ...(avatarPng !== undefined && { avatarPng }),
-          };
-          const member = writePlugin({ ...provided.stored, override });
+          const member = writePlugin({ ...prepared.provided.stored, override: prepared.override });
           ctx.runtime.emit('members.changed', { id: member.id });
           return member;
         }
-        if (!adapter) throw new Error('请选择适配器');
-        const handle = clean(input.handle ?? input.name);
-        const existing = id ? find(id) : undefined;
-        checkHandle(handle, existing?.member.id);
-        const member: Member = {
-          id: existing?.member.id ?? newId('mem'),
-          options: {},
-          enabled: true,
-          ...existing?.member,
-          ...input,
-          adapter,
-          kind: 'agent',
-          handle,
-        };
-        if (envInput !== undefined) {
-          if (envInput === null || !Object.keys(envInput).length) delete member.env;
-          else member.env = envInput;
+        const { existing, profile } = prepared;
+        if (existing && isDeepStrictEqual(existing.member, profile.member) && existing.picture?.png === profile.picture?.png) {
+          return existing.member;
         }
-        let picture = existing?.picture;
-
-        if (avatarPng === null) {
-          delete member.avatarPath;
-          picture = undefined;
-        } else if (avatarPng !== undefined) {
-          picture = profilePicture(avatarPng);
-        } else if (input.avatarPath !== undefined && input.avatarPath !== existing?.member.avatarPath) {
-          picture = undefined;
-        }
-        if (!member.key) delete member.key;
-        const profile = withPicture(member, picture);
         write(existing ? profiles.map((p) => p === existing ? profile : p) : [...profiles, profile]);
-        ctx.runtime.emit('members.changed', { id: member.id });
-        return member;
+        ctx.runtime.emit('members.changed', {
+          id: profile.member.id,
+          ...(existing ? { previousKey: existing.member.key ?? '' } : {}),
+        });
+        return profile.member;
       },
       remove(id) {
         if (plugins.has(id)) throw new HttpError(409, '插件成员由插件管理');
@@ -374,27 +417,31 @@ export function membersPlugin(home: Home): Plugin {
         `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}`).join('\n'),
     }));
     ctx.effect(entry.op({
-      name: 'members.save', about: '添加成员，或指定 id 来保存已有成员的设置。',
-      input: object({
-        id: { ...memberId, description: '要修改的成员，新增时省略' },
-        name: { type: 'string', description: '成员的显示名' },
-        handle: { type: 'string', description: '成员用来接收 @ 点名的别名' },
-        adapter: { type: 'string', description: '所用适配器的名字' },
-        options: { type: 'object', description: '适配器的选项' },
-        env: { type: ['object', 'null'], description: '成员专属环境变量模板，支持 ${name} 引用系统可见配置或宿主环境变量' },
-        key: { type: 'string', description: '所选 API 密钥或客户端账号的编号，留空使用本机默认登录' },
-        color: { ...color, description: '成员的主题色（primary）或固定文字颜色' },
-        avatarPath: { ...avatarPath, description: '成员头像在本地控制台的资源路径' },
-        avatarPng: avatarPngInput,
-        enabled: { ...enabled, description: '是否启用' },
-      }, ['name']),
+      name: 'members.save', about: '添加成员，或指定 id 增量修改已有成员的设置（省略的字段保留原值；可选字段传 null 清空；无变更则直接返回原记录）。',
+      input: {
+        ...object({
+          id: { ...memberId, description: '要修改的成员，新增时省略' },
+          name: { type: 'string', description: '成员的显示名（新增时必填；修改时省略保留原值）' },
+          handle: { type: 'string', description: '成员用来接收 @ 点名的别名（修改时省略保留原值）' },
+          adapter: { type: 'string', description: '所用适配器的名字（新增时必填；修改时省略保留原值）' },
+          options: { type: 'object', description: '适配器的选项' },
+          env: { type: ['object', 'null'], description: '成员专属环境变量模板，支持 ${name} 引用系统可见配置或宿主环境变量；null 清除，省略保留原值' },
+          key: { type: ['string', 'null'], description: '所选 API 密钥或客户端账号的编号；null 或留空清除，省略保留原值' },
+          color: { ...color, type: ['string', 'object', 'null'], description: '成员的主题色（primary）或固定文字颜色；null 清除，省略保留原值' },
+          avatarPath: { ...avatarPath, type: ['string', 'null'], description: '成员头像在本地控制台的资源路径；null 清除，省略保留原值' },
+          avatarPng: avatarPngInput,
+          enabled: { ...enabled, description: '是否启用' },
+        }),
+        anyOf: [{ required: ['id'] }, { required: ['name', 'adapter'] }],
+      },
       http: ['POST', '/api/members'], agent: 'approve', loosen: 'owner', maxBody: avatarBodyLimit,
-      approval: ({ id, name, adapter }) => ({
+      validate: (args) => { prepareSave({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit); },
+      approval: ({ id, name, adapter, enabled }) => ({
         title: id ? '修改成员设置' : '添加成员',
         target: id ? memberLabel(id) : name,
-        ...(adapter && { impact: `使用适配器 ${adapter}` }),
+        ...(adapter ? { impact: `使用适配器 ${adapter}` } : enabled !== undefined ? { impact: enabled ? '启用成员' : '停用成员' } : {}),
       }),
-      run: (args) => service.save({ ...args, env: args.env as Record<string, string> | null | undefined }),
+      run: (args) => service.save({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit),
     }));
     ctx.effect(entry.route('GET', '/api/members/:id/avatar/:file', ({ params, res }) => {
       const id = params.id!;
@@ -418,8 +465,8 @@ export function membersPlugin(home: Home): Plugin {
       http: ['GET', '/api/owner'], agent: true, run: () => service.owner(),
     }));
     ctx.effect(entry.op({
-      name: 'members.owner_set', about: '设置自己的名字、@ 名和头像。',
-      input: object({ name, handle, avatarPng: avatarPngInput }, ['name', 'handle']),
+      name: 'members.owner_set', about: '设置自己的名字、@ 名或头像（省略的字段保留原值，无变更不写入）。',
+      input: object({ name, handle, avatarPng: avatarPngInput }),
       http: ['PUT', '/api/owner'],
       maxBody: avatarBodyLimit,
       run: (args) => service.setOwner(args),
