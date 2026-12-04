@@ -406,7 +406,7 @@ test('a service skips checks and the restart wait list, and stops through the no
   const busy = (await runtime.serial('restart.busy', {})).flat().filter(Boolean);
   assert.equal(busy.length, 1);
   assert.ok(busy[0]?.includes(`?job=${taskId})`));
-  assert.deepEqual((await checks(t, topic.id)).map(({ args }) => args.jobId), [taskId]);
+  assert.deepEqual((await checks(t, topic.id)).map(({ args }) => args?.jobId), [taskId]);
 
   await entry.invoke('instances.job_stop', { id });
   await until(() => !openJobs(t).some(({ jobId }) => jobId === id), 'the service to leave the open list');
@@ -472,7 +472,7 @@ test('a recurring check reports in the job thread and stops a job at its timeout
     const limited = await entry.invoke('instances.job_start', {
       topicId: topic.id, memberId: ann.id, command: longCommand, checkEvery: 30, timeout: 1,
     }) as { id: string };
-    const limitedTask = (await checks(t, topic.id)).find(({ args }) => args.jobId === limited.id)!;
+    const limitedTask = (await checks(t, topic.id)).find(({ args }) => args?.jobId === limited.id)!;
     assert.equal(limitedTask.when.kind === 'every' && limitedTask.when.minutes, 1);
     const child = background.get(limited.id)!.child;
     mock.timers.tick(60_000);

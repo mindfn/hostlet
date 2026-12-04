@@ -1517,7 +1517,7 @@ test('members see their enabled tasks here, can read the calendar, and can cance
   const wake = await schedule('wake_later', { minutes: 60, note: 'my own task' });
   assert.equal(wake.isError, false, wake.text);
   const own = /task_\w+/.exec(wake.text)![0];
-  assert.deepEqual(JSON.parse(await say('schedule.tasks', { q: 'my own task' })).map((task: Task) => [task.id, task.args.targets]), [[own, ['@ann']]]);
+  assert.deepEqual(JSON.parse(await say('schedule.tasks', { q: 'my own task' })).map((task: Task) => [task.id, task.args?.targets]), [[own, ['@ann']]]);
   assert.equal(await say('schedule.remove', { id: own }), '已取消。');
   assert.deepEqual(JSON.parse(await say('schedule.tasks', { q: 'my own task' })), []);
   await t.close();

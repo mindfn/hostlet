@@ -31,6 +31,7 @@ const ALLOWED_NODE_KEYS = new Set<string>(['path', ...LEAF_OPERATORS, ...GROUP_K
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_PATH_LENGTH = 200;
 const MAX_REGEX_LENGTH = 256;
+const MAX_MATCH_INPUT_CHARS = 4096;
 const MAX_GROUP_CLAUSES = 16;
 const MAX_DEPTH = 3;
 const MAX_NODES = 32;
@@ -49,7 +50,7 @@ const leafConditionProps = {
   lt: { type: 'number' as const, description: '数值小于' },
   lte: { type: 'number' as const, description: '数值小于等于' },
   contains: { type: ['string', 'number', 'boolean'] as const, description: '字符串包含子串，或数组包含该元素' },
-  matches: { type: 'string' as const, description: '字符串匹配正则表达式（最长 256 字符）' },
+  matches: { type: 'string' as const, description: '字符串匹配正则表达式（最长 256 字符，仅对前 4096 字符匹配并拒绝嵌套量词）' },
 } satisfies Record<string, Schema>;
 
 export const conditionSchema = {
@@ -77,6 +78,76 @@ export const conditionSchema = {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Reject nested quantifiers such as `(a+)+` or `([a-z]+)*` that can cause catastrophic backtracking. */
+function hasNestedQuantifier(pattern: string): boolean {
+  const frames: boolean[] = [];
+  let inClass = false;
+  let lastWasQuantifiedGroup = false;
+  let lastAtomIsQuantifiable = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      i++;
+      lastWasQuantifiedGroup = false;
+      lastAtomIsQuantifiable = !inClass;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') {
+        inClass = false;
+        lastWasQuantifiedGroup = false;
+        lastAtomIsQuantifiable = true;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      lastWasQuantifiedGroup = false;
+      lastAtomIsQuantifiable = false;
+      continue;
+    }
+    if (ch === '(') {
+      frames.push(false);
+      lastWasQuantifiedGroup = false;
+      lastAtomIsQuantifiable = false;
+      continue;
+    }
+    if (ch === ')') {
+      const innerQuantified = frames.pop() ?? false;
+      if (innerQuantified && frames.length) frames[frames.length - 1] = true;
+      lastWasQuantifiedGroup = innerQuantified;
+      lastAtomIsQuantifiable = true;
+      continue;
+    }
+    if (ch === '*' || ch === '+') {
+      if (lastWasQuantifiedGroup) return true;
+      if (frames.length) frames[frames.length - 1] = true;
+      lastWasQuantifiedGroup = false;
+      lastAtomIsQuantifiable = false;
+      continue;
+    }
+    if (ch === '{' && lastAtomIsQuantifiable) {
+      const close = pattern.indexOf('}', i + 1);
+      if (close > i + 1 && /^\d+(?:,\d*)?$/.test(pattern.slice(i + 1, close))) {
+        if (lastWasQuantifiedGroup) return true;
+        if (frames.length) frames[frames.length - 1] = true;
+        i = close;
+        lastWasQuantifiedGroup = false;
+        lastAtomIsQuantifiable = false;
+        continue;
+      }
+    }
+    if (ch === '?') {
+      lastWasQuantifiedGroup = false;
+      lastAtomIsQuantifiable = false;
+      continue;
+    }
+    lastWasQuantifiedGroup = false;
+    lastAtomIsQuantifiable = ch !== '|' && ch !== '^' && ch !== '$';
+  }
+  return false;
 }
 
 /** Parse a safe read-only JSON path such as `json.a.b.c.length` or `json.items[0].status`. */
@@ -248,6 +319,9 @@ function cleanNode(raw: unknown, label: string, depth: number, budget: { count: 
     if (typeof cond.matches !== 'string' || !cond.matches || cond.matches.length > MAX_REGEX_LENGTH) {
       throw new ArgsError(`${label}.matches 长度须在 1 到 ${MAX_REGEX_LENGTH} 之间`);
     }
+    if (hasNestedQuantifier(cond.matches)) {
+      throw new ArgsError(`${label}.matches 不允许嵌套量词（防正则回溯阻塞）：${cond.matches}`);
+    }
     try {
       new RegExp(cond.matches);
     } catch {
@@ -292,7 +366,9 @@ function evaluateLeaf(root: unknown, leaf: LeafCondition): boolean {
     if (!ok) return false;
   }
   if (leaf.matches !== undefined) {
-    if (typeof target !== 'string' || !new RegExp(leaf.matches).test(target)) return false;
+    if (typeof target !== 'string') return false;
+    const sample = target.length > MAX_MATCH_INPUT_CHARS ? target.slice(0, MAX_MATCH_INPUT_CHARS) : target;
+    if (!new RegExp(leaf.matches).test(sample)) return false;
   }
   return true;
 }

@@ -36,7 +36,8 @@ export default function (ui) {
     return false;
   }
   const wd = (n) => tr('wd' + n);
-  const taskTitle = (task) => task.about || task.op;
+  const taskOpLabel = (task) => task.op || (task.steps?.length ? tr('stepsLabel', task.steps.length, task.steps.map((s) => s.as).join(', ')) : '');
+  const taskTitle = (task) => task.about || taskOpLabel(task);
   const taskTopic = (task) => task.topicId ? hlTopicRef(task.topicId)?.title || tr('deletedTopic') : '';
   const goes = (item) => {
     const go = item.open || item.ref || (item.topicId && hlTopicRef(item.topicId) ? 'chat-' + item.topicId : '');
@@ -61,7 +62,7 @@ export default function (ui) {
     const ls = labelSearchValue('schedule', { defaultScope: false });
     const runs = HLS.shown?.date === day ? HLS.shown.ran : [], narrowed = !!(hlSchedScope() !== 'all' || (ls.q || '').trim());
     const dayEvents = HLS.shown?.date === day ? (HLS.shown.events || []) : [];
-    const formatArgs = (args) => args && typeof args === 'object' && Object.keys(args).length ? JSON.stringify(args, null, 2) : '';
+    const formatArgs = (args) => args && typeof args === 'object' && (Array.isArray(args) ? args.length : Object.keys(args).length) ? JSON.stringify(args, null, 2) : '';
     const events = dayEvents.map(function (ev) {
       const state = !ev.remind ? tr('evtNoRemind')
         : ev.remindState === 'failed' ? tr('evtRemindFailed')
@@ -80,9 +81,14 @@ export default function (ui) {
       const dueStr = (hlSchedYmd(new Date(r.due)) === day ? '' : hlSchedYmd(new Date(r.due)) + ' ') + hm(r.due);
       const goInfo = goes(r);
       const topicName = taskTopic(r);
+      const opLabel = taskOpLabel(r);
+      const stepsSummary = r.stepsResult?.length
+        ? r.stepsResult.map((s) => `${s.as}(${s.op}): ${s.ok ? tr('stepOk') : (s.error || tr('outfailed'))}`).join(' → ')
+        : '';
       const kv = [
         r.about ? { k: tr('kvAbout'), v: r.about } : null,
-        { k: tr('kvOp'), v: r.op },
+        { k: tr('kvOp'), v: opLabel },
+        stepsSummary ? { k: tr('kvSteps'), v: stepsSummary } : null,
         topicName ? { k: tr('kvTopic'), v: topicName } : null,
         { k: tr('kvTime'), v: hlSchedWhen(r.at) },
         r.late ? { k: tr('kvDue'), v: hlSchedWhen(r.due) } : null,
@@ -94,8 +100,8 @@ export default function (ui) {
       ].filter(Boolean);
       return { id: r.id, at: r.at, key: r.id, title: hm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
         state: tr('out' + r.outcome),
-        sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.about && r.op, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
-        kv: kv, argsText: formatArgs(r.args), ...goInfo };
+        sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.about && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
+        kv: kv, argsText: formatArgs(r.steps?.length ? r.steps : r.args), ...goInfo };
     }).sort(function (x, y) { return x.at - y.at; });
     const dayHead = tr('dayTitle', d.getMonth() + 1, d.getDate(), wd(d.getDay())) + (day === today ? tr('todayTag') : '');
     const taskRows = HLS.tasks.map(function (t) {
@@ -109,7 +115,7 @@ export default function (ui) {
         title: taskTitle(t), on: t.enabled, task: t,
         running: running, bad: !!error, error: error,
         state: state,
-        sub: [error, t.about && t.op, t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
+        sub: [error, t.about && taskOpLabel(t), t.notifySummary ? tr('notifyWhen', t.notifySummary) : '', t.when.kind === 'once' ? tr('once') : t.rule, taskTopic(t)].filter(Boolean).join(' · '),
         ...goes(t) };
     });
     return {
@@ -177,9 +183,16 @@ export default function (ui) {
     const w = cur?.when;
     const held = function (id, fallback) { return carry[id] !== undefined ? carry[id] : fallback; };
     const kind = held('hl-sch-kind', !w ? 'once' : w.kind === 'daily' ? (w.days ? 'weekly' : 'daily') : w.kind);
+    const execMode = held('hl-sch-exec', cur?.steps?.length ? 'steps' : 'single');
+    const opFields = execMode === 'steps'
+      ? [{ id: 'hl-sch-steps', label: tr('fldSteps'), value: held('hl-sch-steps', JSON.stringify(cur?.steps ?? [], null, 2)), area: true, mono: true, rows: 5, req: true, help: tr('helpSteps') }]
+      : [
+        { id: 'hl-sch-op', label: tr('fldOp'), value: held('hl-sch-op', cur?.op || ''), req: true },
+        { id: 'hl-sch-args', label: tr('fldArgs'), value: held('hl-sch-args', JSON.stringify(cur?.args ?? {}, null, 2)), area: true, mono: true, rows: 4 },
+      ];
     const bindings = cur?.key ? [] : [
-      { id: 'hl-sch-op', label: tr('fldOp'), value: held('hl-sch-op', cur?.op || ''), req: true },
-      { id: 'hl-sch-args', label: tr('fldArgs'), value: held('hl-sch-args', JSON.stringify(cur?.args ?? {}, null, 2)), area: true, mono: true, rows: 4 },
+      { id: 'hl-sch-exec', label: tr('fldExecMode'), options: [['single', tr('execSingle')], ['steps', tr('execSteps')]], value: execMode },
+      ...opFields,
       { id: 'hl-sch-notify', label: tr('fldNotify'), value: held('hl-sch-notify', cur?.notify ? JSON.stringify(cur.notify, null, 2) : ''), area: true, mono: true, rows: 3, help: tr('helpNotify') },
       { id: 'hl-sch-about', label: tr('fldAbout'), value: held('hl-sch-about', cur?.about || '') },
       { id: 'hl-sch-ref', label: tr('fldRef'), value: held('hl-sch-ref', cur?.ref || '') },
@@ -208,12 +221,21 @@ export default function (ui) {
         }
         const body = same ? {} : { when: rule };
         if (!cur?.key) {
-          const op = val('hl-sch-op');
-          if (!op) return stop(tr('errOp'));
-          let args;
-          try { args = JSON.parse(val('hl-sch-args') || '{}'); }
-          catch { return stop(tr('errArgs')); }
-          if (!args || typeof args !== 'object' || Array.isArray(args)) return stop(tr('errArgs'));
+          if (execMode === 'steps') {
+            let steps;
+            try { steps = JSON.parse(val('hl-sch-steps') || '[]'); }
+            catch { return stop(tr('errSteps')); }
+            if (!Array.isArray(steps) || !steps.length) return stop(tr('errSteps'));
+            body.steps = steps;
+          } else {
+            const op = val('hl-sch-op');
+            if (!op) return stop(tr('errOp'));
+            let args;
+            try { args = JSON.parse(val('hl-sch-args') || '{}'); }
+            catch { return stop(tr('errArgs')); }
+            if (!args || typeof args !== 'object' || Array.isArray(args)) return stop(tr('errArgs'));
+            Object.assign(body, { op, args });
+          }
           const notifyRaw = val('hl-sch-notify').trim();
           if (notifyRaw) {
             let notify;
@@ -224,7 +246,7 @@ export default function (ui) {
           } else if (cur?.notify) {
             body.notify = null;
           }
-          Object.assign(body, { op, args, about: val('hl-sch-about'), ref: val('hl-sch-ref'), topicId: val('hl-sch-topic') || null });
+          Object.assign(body, { about: val('hl-sch-about'), ref: val('hl-sch-ref'), topicId: val('hl-sch-topic') || null });
         }
         return hlSave((cur ? ui.request('PATCH', '/api/schedule/tasks/' + cur.id, body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; hlSchedChanged(); }));
       },
@@ -361,7 +383,7 @@ export default function (ui) {
   document.addEventListener('change', function (e) {
     const id = e.target?.id;
     if (!S.dialog || !HLS.dialog) return;
-    if (id !== 'hl-sch-kind' && id !== 'hl-evt-mode' && id !== 'hl-evt-remind') return;
+    if (id !== 'hl-sch-kind' && id !== 'hl-sch-exec' && id !== 'hl-evt-mode' && id !== 'hl-evt-remind') return;
     const carry = collectDialogCarry();
     if (HLS.dialog.kind === 'create') hlSchedCreateDialog({ pane: S.dialog.panes?.cur || 'event', carry });
     else if (HLS.dialog.kind === 'task') hlSchedForm({ task: HLS.dialog.task, carry });
@@ -397,7 +419,7 @@ export default function (ui) {
   models.hlScheduleRun = function () {
     const tasks = (runTopic === HL.topic ? runTasks : []).map(function (task) {
       return { id: task.id, title: taskTitle(task),
-        sub: [task.about && task.op, task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next))].filter(Boolean).join(' · '),
+        sub: [task.about && taskOpLabel(task), task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next))].filter(Boolean).join(' · '),
         ...goes(task) };
     });
     return { tasks: tasks, hasTasks: !!tasks.length };
