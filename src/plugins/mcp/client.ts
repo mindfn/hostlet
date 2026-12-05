@@ -50,7 +50,7 @@ const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 const INITIALIZE_RETRY_DELAY_MS = 250;
 const INITIALIZE_RETRY_MIN_BUDGET_MS = 100;
-const MAX_ERROR_CAUSE_DEPTH = 5;
+const MAX_ERROR_CAUSE_DEPTH = 8;
 const REDACTED = '[REDACTED]';
 const SUBSTRING_MIN_LENGTH = 4;
 const AUTH_SCHEME = /^(?:Bearer|Basic|Token|ApiKey)\s+(.+)$/i;
@@ -87,68 +87,56 @@ function describeErrorNode(error: unknown): string {
   return message || code;
 }
 
-function firstErrorCode(error: unknown, seen = new Set<unknown>(), depth = MAX_ERROR_CAUSE_DEPTH): string {
-  if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return '';
-  seen.add(error);
-  const record = error as { code?: unknown; cause?: unknown };
-  if (typeof record.code === 'string' && record.code.trim()) return record.code.trim().toUpperCase();
-  return record.cause !== undefined ? firstErrorCode(record.cause, seen, depth - 1) : '';
+interface CauseDetail {
+  code: string;
+  detail: string;
 }
 
-function selectAggregateErrors(errors: readonly unknown[]): unknown[] {
-  const selected: unknown[] = [];
-  const seenCodes = new Set<string>();
-  const extras: unknown[] = [];
-  for (const item of errors) {
-    const code = firstErrorCode(item);
-    if (code) {
-      if (!seenCodes.has(code)) {
-        seenCodes.add(code);
-        selected.push(item);
-      } else {
-        extras.push(item);
-      }
-    } else {
-      extras.push(item);
-    }
-    if (selected.length >= 8) break;
-  }
-  for (const item of extras) {
-    if (selected.length >= 2) break;
-    selected.push(item);
-  }
-  return selected;
-}
-
-function collectCauseDetails(error: unknown, seen: Set<unknown>, depth: number, out: string[]): void {
+function collectCauseDetails(error: unknown, seen: Set<unknown>, depth: number, out: CauseDetail[]): void {
   if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return;
   seen.add(error);
   const record = error as { cause?: unknown; errors?: unknown };
-  if (record.cause !== undefined) {
-    const detail = describeErrorNode(record.cause);
-    if (detail && !out.includes(detail)) out.push(detail);
-    collectCauseDetails(record.cause, seen, depth - 1, out);
-  }
+  const visit = (node: unknown) => {
+    const code = node && typeof node === 'object' && typeof (node as { code?: unknown }).code === 'string'
+      ? (node as { code: string }).code.trim().toUpperCase()
+      : '';
+    const detail = describeErrorNode(node);
+    if (detail) out.push({ code, detail });
+    collectCauseDetails(node, seen, depth - 1, out);
+  };
+  if (record.cause !== undefined) visit(record.cause);
   if (Array.isArray(record.errors)) {
-    for (const item of selectAggregateErrors(record.errors)) {
-      const detail = describeErrorNode(item);
-      if (detail && !out.includes(detail)) out.push(detail);
-      collectCauseDetails(item, seen, depth - 1, out);
-    }
+    for (const item of record.errors) visit(item);
   }
 }
 
 function formatErrorDetail(error: unknown): string {
   const base = describeErrorNode(error) || errorText(error);
   if (!error || typeof error !== 'object') return base;
-  const details: string[] = [];
-  collectCauseDetails(error, new Set<unknown>(), MAX_ERROR_CAUSE_DEPTH, details);
-  const filtered = details.filter((detail) => detail !== base && !base.includes(detail));
-  if (!filtered.length) return base;
-  const compact = filtered.filter((detail, idx) =>
-    !filtered.some((other, otherIdx) => otherIdx !== idx && other.includes(detail)),
+  const collected: CauseDetail[] = [];
+  collectCauseDetails(error, new Set<unknown>(), MAX_ERROR_CAUSE_DEPTH, collected);
+  const unique: CauseDetail[] = [];
+  const seenDetails = new Set<string>();
+  for (const entry of collected) {
+    if (entry.detail === base || base.includes(entry.detail) || seenDetails.has(entry.detail)) continue;
+    seenDetails.add(entry.detail);
+    unique.push(entry);
+  }
+  if (!unique.length) return base;
+  const compact = unique.filter((entry, idx) =>
+    !(entry.code && entry.detail === entry.code
+      && unique.some((other, otherIdx) => otherIdx !== idx && other.detail.includes(entry.code))),
   );
-  return `${base} (${(compact.length ? compact : filtered).join('; ')})`;
+  const merged: string[] = [];
+  const seenCodes = new Set<string>();
+  for (const entry of compact.length ? compact : unique) {
+    if (entry.code) {
+      if (seenCodes.has(entry.code)) continue;
+      seenCodes.add(entry.code);
+    }
+    merged.push(entry.detail);
+  }
+  return `${base} (${merged.join('; ')})`;
 }
 
 function hasTransientNetworkCause(

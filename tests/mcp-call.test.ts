@@ -750,14 +750,17 @@ test('HTTP MCP client formats nested/timeout/TLS causes with credential redactio
       assert.equal(urlAttempts, 1, `invalid URL /${path} must not trigger a transport retry`);
     }
 
-    // 7) Multi-address AggregateError compresses duplicate codes while preserving every distinct error code.
-    let multiAttempts = 0;
+    // 7) Multi-address AggregateError collects all nested causes before deduplicating by code, preserving every distinct code and retry trigger.
+    const coded = (code: string, message: string, cause?: unknown) =>
+      Object.assign(new Error(message, cause ? { cause } : undefined), { code });
+
+    let wrappedAttempts = 0;
     globalThis.fetch = (async () => {
-      multiAttempts += 1;
+      wrappedAttempts += 1;
       const failures = [
-        Object.assign(new Error('connect ENETUNREACH fd00::1:443'), { code: 'ENETUNREACH' }),
-        Object.assign(new Error('connect ENETUNREACH fd00::2:443'), { code: 'ENETUNREACH' }),
-        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), { code: 'ECONNREFUSED' }),
+        coded('UND_ERR_SOCKET', 'socket closed', coded('ENETUNREACH', 'IPv6 unrouteable')),
+        coded('UND_ERR_SOCKET', 'socket closed', coded('ECONNREFUSED', 'IPv4 local connection refused')),
+        coded('ETIMEDOUT', 'connection timed out'),
       ];
       throw new TypeError('fetch failed', { cause: new AggregateError(failures) });
     }) as typeof fetch;
@@ -765,12 +768,54 @@ test('HTTP MCP client formats nested/timeout/TLS causes with credential redactio
       () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000),
       (err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
-        assert.match(msg, /ENETUNREACH/);
-        assert.match(msg, /ECONNREFUSED/);
+        for (const code of ['UND_ERR_SOCKET', 'ENETUNREACH', 'ECONNREFUSED', 'ETIMEDOUT']) {
+          assert.ok(msg.includes(code), `missing ${code} in ${msg}`);
+        }
         return true;
       },
     );
-    assert.equal(multiAttempts, 2);
+    assert.equal(wrappedAttempts, 2);
+
+    const nineCodes = ['ENETUNREACH', 'EHOSTUNREACH', 'ECONNRESET', 'EPIPE', 'ECONNABORTED', 'ETIMEDOUT', 'EAI_AGAIN', 'EADDRNOTAVAIL', 'ECONNREFUSED'];
+    let nineAttempts = 0;
+    globalThis.fetch = (async () => {
+      nineAttempts += 1;
+      throw new TypeError('fetch failed', {
+        cause: new AggregateError(nineCodes.map((code, i) => coded(code, `address attempt ${i + 1}`))),
+      });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        for (const code of nineCodes) assert.ok(msg.includes(code), `missing ${code} in ${msg}`);
+        return true;
+      },
+    );
+    assert.equal(nineAttempts, 2);
+
+    let nestedGroupAttempts = 0;
+    globalThis.fetch = (async () => {
+      nestedGroupAttempts += 1;
+      throw new TypeError('fetch failed', {
+        cause: new AggregateError([
+          coded('ENOTFOUND', 'name not found'),
+          coded('CERT_HAS_EXPIRED', 'certificate expired'),
+          new AggregateError([coded('ECONNRESET', 'connection reset')]),
+        ]),
+      });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        for (const code of ['ENOTFOUND', 'CERT_HAS_EXPIRED', 'ECONNRESET']) {
+          assert.ok(msg.includes(code), `missing ${code} in ${msg}`);
+        }
+        return true;
+      },
+    );
+    assert.equal(nestedGroupAttempts, 2);
   } finally {
     globalThis.fetch = originalFetch;
   }
