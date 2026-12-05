@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaus53n18d77aa3",
+  "plan": "plan_mxanpi0i99af571a",
+  "commit": "a36bd1ef91b67b9a2b583c847080f041355c767c",
+  "intent": "f27374e49ef051634b8a6d87",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796501892344,
+      "turnId": "turn_mxaus5c732ae5c1b",
+      "approved": true,
+      "text": "独立覆盖复验通过。已确认 A2A 优先接续最近接话人，同时过滤其不可读的进展链接。不点名交办保留公开链接，过滤成员受限的主题链接。点名交办按已绑定成员的权限判断。机主项保护、check.on 错误版本回显、parent 及结项清卡点均已复验，同进程卸载覆盖后恢复随包版。核对交单全量 1314 项通过、1 项跳过，SDK 8 项通过。合入前在最新主干重跑全量。",
+      "values": {
+        "tests": "passed",
+        "highlight": "沿用 A2A 选人和看板进展定位，交办按已知收件范围附链接。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1316",
+    "ℹ pass 1315",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
