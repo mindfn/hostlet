@@ -85,8 +85,11 @@ function hlPluginIndexApply(plugins, index) {
   S.plugins = Object.fromEntries(plugins.map(function (p) {
     return [p.name, { installed: true, on: p.state === 'started' || Object.hasOwn(index, p.name) }];
   }));
+  const pluginIconOf = function (pk) {
+    return (HLP.plugins || []).find(function (p) { return p.name === pk; })?.icon || '';
+  };
   PLUG_INDEX.forEach(function (registration, pk) {
-    if (index[pk]?.revision === registration.revision) return;
+    if (index[pk]?.revision === registration.revision && pluginIconOf(pk) === registration.icon) return;
     const replacing = !!index[pk];
     if (replacing) VIEW_ENTRIES.forEach(function (view, id) {
       if (view.plugin === pk && view.places.includes('panel') && rtHas('panel', id)) replacedPanel.push(id);
@@ -99,13 +102,12 @@ function hlPluginIndexApply(plugins, index) {
       || Object.keys(frag.rows || {}).find(function (id) { return Object.hasOwn(PDL_ROWS, id); })
       || (frag.topicViews || []).find(function (v) { return VIEW_ENTRIES.has(v.id); })?.id;
     if (conflict) { hlReport('pdl', tc('hl.plugins.conflict', pk, conflict)); return; }
-    const registration = { revision: frag.revision, routes: [] };
+    const pluginIcon = pluginIconOf(pk);
+    const registration = { revision: frag.revision, icon: pluginIcon, routes: [] };
     PLUG_INDEX.set(pk, registration);
     const tools = rtCfg('panel').tools;
-    const pluginIcon = (HLP.plugins || []).find(function (p) { return p.name === pk; })?.icon || '';
-    const defaultIcon = pluginIcon && !pluginIcon.startsWith('/') ? pluginIcon : '';
     const viewIcon = function (v) {
-      return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || defaultIcon || 'file';
+      return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || pluginIcon || 'file';
     };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
     const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {

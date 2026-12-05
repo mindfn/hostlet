@@ -253,7 +253,7 @@ Node 的 ESM 模块加载后不能真正从内存里卸掉。卸载是撤销注�
 - 实例支持追加时，按当前回合的输入位置 `inputThread` 和可见范围匹配未读。主线触发的回合可以接收主线补充，即使默认回复在首条消息的楼里。已有楼内的回合只追加同楼消息。其余未读等下一轮处理。
 - 每次只把本批标为已读。旁观上下文取游标之后最近的公开消息，并截在第一条留待下轮的未读之前。游标最多推进到同一处；已经追加交付的消息随后从该范围经过时仍算已读。
 
-插件通过 `ctx.get('members').register(ctx, { namespace, name, handle, avatarPath, color, persona, icon, suggest, needsHandling, receive })` 登记，再用返回值的 `send` 主动发言。同一个插件可以按 namespace 登记多个接入身份。省略 namespace 使用插件编号，有 namespace 时身份编号是 `<pluginId>:<namespace>`。省略 `avatarPath` 与 `icon` 时默认继承插件自己的 `icon`（包内图片文件保存为头像，`/clients/...` 沿用为 `avatarPath`，命名图标沿用为 `icon`）；任一成员显式传 `avatarPath` 或 `icon` 即可局部覆写。未声明时通知型身份显示通用的机器人图形。有工作台入口的插件，工作台 `topicViews` 省略 `icon` 时默认继承插件的命名图标，反之插件未声明 `icon` 时自动继承首个 `topicViews[].icon`，同时允许视图单独覆写。插件停用后仍可按编号查到历史身份，重新登记后恢复接收能力。
+插件通过 `ctx.get('members').register(ctx, { namespace, name, handle, avatarPath, color, persona, icon, suggest, needsHandling, receive })` 登记，再用返回值的 `send` 主动发言。同一个插件可以按 namespace 登记多个接入身份。省略 namespace 使用插件编号，有 namespace 时身份编号是 `<pluginId>:<namespace>`。省略 `avatarPath` 与 `icon` 时默认继承插件自己的 `icon`（包内图片文件保存为头像，`/clients/...` 沿用为 `avatarPath`，命名图标沿用为 `icon`）；任一成员显式传 `avatarPath` 或 `icon` 即可局部覆写。未声明时通知型身份显示通用的机器人图形。有工作台入口的插件，工作台 `topicViews` 省略 `icon` 时默认继承插件的 `icon`（支持命名图标与包内图片），反之插件未声明 `icon` 时自动继承首个 `topicViews[].icon`，同时允许视图单独覆写。插件停用后仍可按编号查到历史身份，重新登记后恢复接收能力。
 
 控制台默认把插件成员的消息画成通知。对话型身份在登记时显式传入 `persona: true`，以成员头像和消息气泡显示。`/api/members` 返回保存在身份资料里的声明。`receive` 独立描述投递能力。机主自己的外部账号（如 IM 连接器）可传 `suggest: false`，不出现在机主输入框的 @ 候选里；行首手写 @ 名和成员点名仍然有效。宿主不按插件名特判。
 

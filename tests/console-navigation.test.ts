@@ -11846,15 +11846,18 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogCount, 0);
 });
 
-test('plugin topicViews inherit plugin default named icon when omitted and allow per-view override', () => {
+test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {
   const nav = consoleNav(true);
-  nav.load('pdl/engine/pdl-doc.js', 'app/plugins.js');
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'app/plugins.js');
   const result = JSON.parse(nav.run(`(() => {
     const prevRender = render;
     render = () => {};
     try {
       hlPluginIndexApply(
-        [{ name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] }],
+        [
+          { name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] },
+          { name: 'beta', icon: '/api/plugins/beta/icon?v=1', state: 'started', needs: [], provides: [] },
+        ],
         {
           alpha: {
             revision: 1,
@@ -11867,12 +11870,56 @@ test('plugin topicViews inherit plugin default named icon when omitted and allow
               { id: 'alpha-custom', view: 'alpha.custom', title: 'Custom Tab', icon: 'code', places: ['panel'] },
             ],
           },
+          beta: {
+            revision: 1,
+            views: {
+              'beta.default': { blocks: [] },
+              'beta.custom': { blocks: [] },
+            },
+            topicViews: [
+              { id: 'beta-default', view: 'beta.default', title: 'SVG Inherited Tab', places: ['panel'] },
+              { id: 'beta-custom', view: 'beta.custom', title: 'SVG Override Tab', icon: 'bell', places: ['panel'] },
+            ],
+          },
+        }
+      );
+      const betaRowHtml = rtToolRow('panel', 'beta-default');
+      const betaOverrideRowHtml = rtToolRow('panel', 'beta-custom');
+      const betaRailHtml = icon(VIEW_ENTRIES.get('beta-default')?.icon, 20);
+      // Updating the plugin icon URL refreshes inherited topicView icon even when fragment revision is unchanged.
+      hlPluginIndexApply(
+        [
+          { name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] },
+          { name: 'beta', icon: '/api/plugins/beta/icon?v=2', state: 'started', needs: [], provides: [] },
+        ],
+        {
+          alpha: {
+            revision: 1,
+            views: { 'alpha.default': { blocks: [] }, 'alpha.custom': { blocks: [] } },
+            topicViews: [
+              { id: 'alpha-default', view: 'alpha.default', title: 'Default Tab', places: ['panel'] },
+              { id: 'alpha-custom', view: 'alpha.custom', title: 'Custom Tab', icon: 'code', places: ['panel'] },
+            ],
+          },
+          beta: {
+            revision: 1,
+            views: { 'beta.default': { blocks: [] }, 'beta.custom': { blocks: [] } },
+            topicViews: [
+              { id: 'beta-default', view: 'beta.default', title: 'SVG Inherited Tab', places: ['panel'] },
+              { id: 'beta-custom', view: 'beta.custom', title: 'SVG Override Tab', icon: 'bell', places: ['panel'] },
+            ],
+          },
         }
       );
       return JSON.stringify({
         inherited: VIEW_ENTRIES.get('alpha-default')?.icon,
         overridden: VIEW_ENTRIES.get('alpha-custom')?.icon,
         panelInserted: (PDL_PLUGIN_FRAGS.alpha?.inserts || []).map((x) => [x.id, x.node?.icon]),
+        betaPanelInserted: (PDL_PLUGIN_FRAGS.beta?.inserts || []).map((x) => [x.id, x.node?.icon]),
+        betaRowHtml,
+        betaOverrideRowHtml,
+        betaRailHtml,
+        betaRefreshed: VIEW_ENTRIES.get('beta-default')?.icon,
       });
     } finally {
       render = prevRender;
@@ -11884,6 +11931,14 @@ test('plugin topicViews inherit plugin default named icon when omitted and allow
     ['panel.alpha-default', 'terminal'],
     ['panel.alpha-custom', 'code'],
   ]);
+  assert.deepEqual(result.betaPanelInserted, [
+    ['panel.beta-default', '/api/plugins/beta/icon?v=2'],
+    ['panel.beta-custom', 'bell'],
+  ]);
+  assert.match(result.betaRowHtml, /<img class="ic" src="\/api\/plugins\/beta\/icon\?v=1" width="15" height="15"/);
+  assert.match(result.betaOverrideRowHtml, /<svg class="ic" data-i="bell"/);
+  assert.match(result.betaRailHtml, /<img class="ic" src="\/api\/plugins\/beta\/icon\?v=1" width="20" height="20"/);
+  assert.equal(result.betaRefreshed, '/api/plugins/beta/icon?v=2');
 });
 
 test('inbox exposes category/item mute actions only for keyed notices and lists muted rules for restore', async () => {
