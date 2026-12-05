@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxarqc6acff2bc4d",
+  "plan": "plan_mxapz8ojcac47d64",
+  "commit": "99507c30d947192e269705a36d68051333af5a61",
+  "intent": "9551de9dd2daf0555b25d4ef",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796497567761,
+      "turnId": "turn_mxarqcgeb6f8c49d",
+      "approved": true,
+      "text": "同意合入 99507c30。用 de6342b0 实际保存的主题在候选版冷启动，分道顺序在界面和保存文档中均保留。隐藏偏好保留，旧后台任务引用进入共享胶囊堆，覆盖重叠 16 像素、悬停、键盘焦点和局部刷新，无浏览器报错。当前主干 f4f0be0 上无冲突合成 71cf9af，控制台与 background 文件和已实测候选一致。类型检查、空目录试启动通过，集成版本全量 1312 项通过、1 项跳过。[旧主题复验](res:topic/top_mwt948bcfd172bc8/tmp/capsule-review-99507c30.NewAJ9/theme-upgrade-review.json) · [全量日志](res:topic/top_mwt948bcfd172bc8/tmp/capsule-review-99507c30.NewAJ9/integration-checks.log)",
+      "values": {
+        "tests": "passed",
+        "highlight": "主题差异区分结构子列表与数组属性，真实保存并冷启动后仍保持分道顺序、隐藏偏好和共享胶囊堆。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1305",
+    "ℹ pass 1304",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
