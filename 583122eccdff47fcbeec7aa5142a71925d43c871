@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxah2fyxa79a1da4",
+  "plan": "plan_mxafy70z7815f55d",
+  "commit": "24bb04ba9e2366be470b4270143c6bf51e63aebd",
+  "intent": "5d61710ce43cc04c3840375a",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796479141532,
+      "turnId": "turn_mxah2gcf9087966b",
+      "approved": true,
+      "text": "同意 24bb04ba。4495 用最新主干的隔离宿主覆盖安装后，Chrome 可在 #plugins/prompt 直接保存两项 manifest 字段，页面始终停在插件详情。正常 Echo 投递在阈值 4 时读到默认提醒，自定义模板在第 6 条得到 UI:6/6，设 0 后归零，热载后正确显示 UI:10/10。225 条公开回复与两种名单范围分别为 225、226、227，已删、未发布和 shadow 均排除，短楼、主线、新开楼、追加与原版逐字相同。覆盖卸载回退通过。独立类型检查、1,268 项宿主测试、SDK 8/8 和空目录启动通过，1 项 Windows 专用测试跳过。[实机记录](res:topic/top_mwu4ub03f6bbe874/tmp/floor-review-24bb04ba/results.json)",
+      "values": {
+        "tests": "passed",
+        "highlight": "插件清单直接复用详情表单。配置保存后下一次正常投递就读到新值，热载保留配置。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1273",
+    "ℹ pass 1272",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
