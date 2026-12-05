@@ -880,9 +880,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
               const diffs = prevFp ? DIMENSIONS.filter((dim) => prevFp[dim] !== collected!.fingerprints[dim]) : [...DIMENSIONS];
               if (diffs.length) Object.assign(startInput, { changed: diffs });
             }
+            const mcp = Object.fromEntries(startInput.mcpServers.filter((server) => server.external)
+              .map((server) => [server.name, digest(stableServer(server))]));
             handle.sessionId = await handle.instance.start(startInput);
             if (handles.get(k) !== handle) throw new Error('实例已停止');
-            handle.refreshed = { continued: sessionId !== undefined };
+            handle.refreshed = { continued: sessionId !== undefined, mcp };
             if (!handle.sealed) saveSession(topicId, memberId, handle.sessionId);
             return handle;
           } catch (error) {

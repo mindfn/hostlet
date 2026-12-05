@@ -214,6 +214,72 @@ for (const scenario of ['new-session', 'expired-session', 'failed-start-then-rev
   });
 }
 
+test('external MCP notices use the actual StartInput collected after preparation', async (testing) => {
+  const starts: StartInput[] = [];
+  let prepareRuns = 0;
+  let announcePrepared!: () => void;
+  let releasePrepared!: () => void;
+  const prepared = new Promise<void>((resolve) => { announcePrepared = resolve; });
+  const release = new Promise<void>((resolve) => { releasePrepared = resolve; });
+  const adapter: Adapter = {
+    ...echoAdapter,
+    open(ctx) {
+      const instance = echoAdapter.open(ctx);
+      return {
+        ...instance,
+        start(input) {
+          starts.push(input);
+          return instance.start(input);
+        },
+      };
+    },
+  };
+  const lab = await testHost(undefined, [{
+    name: 'fixture-mcp-race', needs: ['instances'],
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp-race', adapter));
+      ctx.hook('session.prepare', async () => {
+        prepareRuns++;
+        if (prepareRuns === 2) {
+          announcePrepared();
+          await release;
+        }
+      });
+    },
+  }]);
+  testing.after(() => lab.close());
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'fixture-mcp-race' });
+  const topic = lab.topics.create({ title: 'MCP preparation race' });
+  const entry = lab.host.runtime.get('entry');
+  const configure = (name: string, value: string) => entry.invoke('mcp.save', {
+    name, target: 'https://example.test/mcp', env: `X-Fixture=${value}`,
+  }, {});
+  const latest = () => lab.a2a.turns(topic.id, { memberId: member.id })[0];
+  const run = async () => {
+    const previous = latest()?.id;
+    lab.say(topic.id, `${mention('ann')} test\n!say done`);
+    await until(() => latest()?.id !== previous && latest()?.status !== 'running', 'the fixture turn to finish');
+    assert.equal(latest()?.status, 'completed', latest()?.error ?? undefined);
+  };
+  await configure('docs', 'before');
+  await configure('maps', 'before');
+  await run();
+  await configure('docs', 'rotated');
+  const previous = latest()?.id;
+  lab.say(topic.id, `${mention('ann')} test\n!say done`);
+  await prepared;
+  await configure('docs', 'before');
+  await configure('maps', 'rotated');
+  releasePrepared();
+  await until(() => latest()?.id !== previous && latest()?.status !== 'running', 'the raced turn to finish');
+  assert.equal(latest()?.status, 'completed', latest()?.error ?? undefined);
+  const handed = (name: string) => starts.at(-1)!.mcpServers.find((server) => server.name === name);
+  assert.equal(handed('docs')?.headers?.['X-Fixture'], 'before');
+  assert.equal(handed('maps')?.headers?.['X-Fixture'], 'rotated');
+  assert.match(latest()!.inputText, /外部 MCP 配置已变化（maps）/);
+  assert.doesNotMatch(latest()!.inputText, /外部 MCP 配置已变化（[^）]*docs/);
+});
+
 test('built-in MCP refreshes for effective group switches and changes to the tools in a shared group', async () => {
   const t = await fixture();
   const { child, parent, other } = t;

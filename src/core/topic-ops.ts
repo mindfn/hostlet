@@ -148,16 +148,34 @@ export function topicOps(ctx: Ctx): void {
     if (!caps.length) return undefined;
     const first = caps.find((cap) => enableOf(cap));
     const action = first && enableOf(first);
-    const suffix = (remaining: number) => `${remaining ? `、另有 ${remaining} 项` : ''}；查找 topics.caps({query:${JSON.stringify(shortText(first?.title ?? ''))}})${action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : ''}`;
+    const querySource = first?.title || first?.id || '';
+    const queryText = (query: string) => `；查找 topics.caps({query:${JSON.stringify(query)}})`;
+    const actionText = action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : '';
+    const remainingText = (remaining: number) => remaining ? `、另有 ${remaining} 项` : '';
+    const firstQuery = [...querySource][0] ?? '';
+    const firstItem = `已装未启用：${capText(caps[0]!)}`;
+    const withAction = !!action && [...`${firstItem}${remainingText(caps.length - 1)}${queryText(firstQuery)}${actionText}`].length <= 360;
     let text = '已装未启用：';
     let included = 0;
     for (const cap of caps) {
       const candidate = `${text}${included ? '、' : ''}${capText(cap)}`;
-      if ([...`${candidate}${suffix(caps.length - included - 1)}`].length > 360) break;
+      const suffix = `${remainingText(caps.length - included - 1)}${queryText(firstQuery)}${withAction ? actionText : ''}`;
+      if ([...`${candidate}${suffix}`].length > 360) break;
       text = candidate;
       included++;
     }
-    return `${text}${suffix(caps.length - included)}`;
+    const tail = remainingText(caps.length - included);
+    const budget = 360 - [...`${text}${tail}${withAction ? actionText : ''}`].length;
+    const chars = [...querySource];
+    let low = 0;
+    let high = chars.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if ([...queryText(chars.slice(0, mid).join(''))].length <= budget) low = mid;
+      else high = mid - 1;
+    }
+    const query = chars.slice(0, low).join('');
+    return `${text}${tail}${queryText(query)}${withAction ? actionText : ''}`;
   };
   ctx.hook('topic.context', async ({ topicId, opening }) => opening === true ? disabledText(topicId) : undefined);
   const lastTidy = new WeakMap<Topic, string>();

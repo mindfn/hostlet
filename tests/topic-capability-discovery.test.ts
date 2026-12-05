@@ -132,6 +132,29 @@ test('opening capability index bounds long titles and their lookup example', asy
   assert.match(line, /topics\.caps\(\{query:/);
 });
 
+test('opening capability index keeps long MCP names searchable within the character limit', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const topic = lab.topics.create({ title: 'Long MCP name' });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const name = 'm'.repeat(400);
+  const entry = lab.host.runtime.get('entry');
+  await entry.invoke('mcp.save', { name, target: 'https://example.test/mcp' }, {});
+  lab.topics.update(topic.id, { caps: { [`mcp:${name}`]: false } });
+  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const line = context.find((part) => part.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  assert.ok([...line].length <= 360, `opening index has ${[...line].length} characters`);
+  const match = line.match(/topics\.caps\(\{query:("(?:[^"\\]|\\.)*")\}\)/);
+  assert.ok(match, line);
+  const query = JSON.parse(match[1]!) as string;
+  assert.ok(query.length > 0);
+  assert.equal(query.includes('…'), false);
+  assert.ok(name.startsWith(query));
+  const found = await entry.invoke('topics.caps', { id: topic.id, query }, { topicId: topic.id, member }) as Cap[];
+  assert.ok(found.some((cap) => cap.id === `mcp:${name}`));
+});
+
 test('capability discovery uses an enabled provider of a duplicate Skill', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());

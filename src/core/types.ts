@@ -314,6 +314,8 @@ export interface StartInput {
 export interface SessionRefresh {
   /** Whether the adapter accepted an existing session id instead of opening a new session. */
   continued: boolean;
+  /** External MCP SHA-256 fingerprints by service name, taken from the exact StartInput that started successfully. */
+  mcp: Record<string, string>;
 }
 
 export interface TurnInput {
