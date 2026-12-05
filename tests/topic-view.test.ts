@@ -66,7 +66,7 @@ test('topic view files stay inside their bounds and embedded files stay inside f
   fs.symlinkSync(join(dir, 'topic.json'), join(dir, 'data/metadata.json'));
   fs.symlinkSync(outside, join(dir, 'data/elsewhere'), 'dir');
   const good = (await request(url, 'PUT', basic())).body;
-  for (const path of ['../outside.json', '/outside.json', 'data/../topic.json', 'topic.json', 'channel.jsonl', '.view-history.jsonl',
+  for (const path of ['../outside.json', '/outside.json', 'data/../topic.json', 'topic.json', 'channel.jsonl', 'traces/turn_1.json', '.view-history.jsonl',
     'data/.hidden.json', 'data/outside.json', 'data/metadata.json', 'data/elsewhere/outside.json']) {
     const issue = (await request(url, 'PUT', { ...basic(), data: { invalid: { file: path } } })).body;
     assert.equal(issue.error.code, 'path', path);

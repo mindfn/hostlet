@@ -386,11 +386,15 @@ test('turn trajectory redacts member env secrets across split chunks, thinking, 
   assert.ok(!replyDump.includes(regSecret));
   assert.ok(!replyDump.includes(procSecret));
   assert.match(reply.content, /before \[REDACTED\] mid \[REDACTED\] after/);
-  const toolPart = reply.parts.find((p): p is Extract<typeof p, { type: 'tool' }> => p.type === 'tool')!;
+  const traceParts = turn.trace?.parts ?? [];
+  const traceDump = JSON.stringify(traceParts);
+  assert.ok(!traceDump.includes(regSecret), 'persisted trace must not leak registry secret');
+  assert.ok(!traceDump.includes(procSecret), 'persisted trace must not leak process secret');
+  const toolPart = traceParts.find((p): p is Extract<typeof p, { type: 'tool' }> => p.type === 'tool')!;
   assert.equal(toolPart.name, 'run_[REDACTED]');
   assert.equal(toolPart.input, '{"token":"[REDACTED]","env":"[REDACTED]"}');
   assert.equal(toolPart.output, 'leaked [REDACTED] and [REDACTED]');
-  const thinkPart = reply.parts.find((p) => p.type === 'thinking') as { type: 'thinking'; text: string };
+  const thinkPart = traceParts.find((p) => p.type === 'thinking') as { type: 'thinking'; text: string };
   assert.equal(thinkPart.text, 'plan [REDACTED] done');
 
   // send() synchronous throw is redacted before entering turn failure.

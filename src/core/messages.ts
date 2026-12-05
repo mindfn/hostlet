@@ -1,5 +1,6 @@
-import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import type { Plugin } from '../runtime/runtime.ts';
 import { ATTACHMENT_RECORDS, attachmentInputPath, attachmentLocation, referenceAttachment, saveAttachment } from './attachments.ts';
 import type { AttachmentLocation, SavedAttachment } from './attachments.ts';
@@ -9,7 +10,8 @@ import { OWNER_ID } from './members.ts';
 import { stripMentionMarks } from './mentions.ts';
 import { createMessageSearch, searchLine, type SearchMessages } from './message-search.ts';
 import { array, object } from './ops.ts';
-import { stepSummary } from './parts.ts';
+import { dialogueParts, normalizeSteps, stepSummary } from './parts.ts';
+import type { StepSummary } from './parts.ts';
 import { requireTopic } from './topics.ts';
 import { messageSchema } from './types.ts';
 import type { Message, MessageStatus, Part, Sender } from './types.ts';
@@ -19,14 +21,40 @@ const stringValue = { type: 'string' } as const;
 const booleanValue = { type: 'boolean' } as const;
 export const deletedReferences = { replyToDeleted: booleanValue, threadDeleted: booleanValue };
 const countValue = { type: 'integer', minimum: 0 } as const;
-const stepsSchema = object({ count: countValue, tools: countValue, failed: countValue }, ['count', 'tools', 'failed']);
-export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, steps: stepsSchema, gist: stringValue, model: stringValue, modelMismatch: stringValue } };
+export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, gist: stringValue, model: stringValue, modelMismatch: stringValue } };
 
-export function messagePreview<T extends Message>(message: T): T & { steps?: ReturnType<typeof stepSummary> } {
-  const steps = stepSummary(message.parts);
-  return steps.count
-    ? { ...message, parts: message.parts.filter((part) => part.type !== 'tool' && part.type !== 'thinking'), steps }
-    : message;
+export function messagePreview<T extends Message>(message: T): T & { steps?: StepSummary } {
+  const inline = stepSummary(message.parts);
+  if (!inline.count) return message;
+  return { ...message, parts: dialogueParts(message.parts), steps: message.steps ?? inline };
+}
+
+/** Stream a UTF-8 JSONL file line by line without loading the whole file into memory at once. */
+function forEachLine(file: string, visit: (line: string) => void): void {
+  const fd = openSync(file, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const decoder = new StringDecoder('utf8');
+    let tail = '';
+    while (true) {
+      const n = readSync(fd, buffer, 0, buffer.length, null);
+      if (n === 0) break;
+      const chunk = tail + decoder.write(buffer.subarray(0, n));
+      let start = 0;
+      while (true) {
+        const nl = chunk.indexOf('\n', start);
+        if (nl < 0) break;
+        const line = chunk.slice(start, nl);
+        if (line) visit(line.endsWith('\r') ? line.slice(0, -1) : line);
+        start = nl + 1;
+      }
+      tail = chunk.slice(start);
+    }
+    const last = tail + decoder.end();
+    if (last) visit(last.endsWith('\r') ? last.slice(0, -1) : last);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export type MessageHead = Pick<Message, 'id' | 'seq' | 'from' | 'to' | 'replyTo' | 'thread' | 'content' | 'status' | 'createdAt'>;
@@ -59,6 +87,8 @@ interface MessageReader {
  * folder: the raw record people and agents can read and grep. The host only ever appends to it. A revision
  * (such as a card answer) or a deletion adds a line under the same id. A processing reply can also have durable parts before it gets a position. The tables index that record.
  */
+export type MessageTurnRef = { turnId: string; priorParts: number };
+
 export interface Messages extends MessageReader {
   forMember(memberId: string): MessageReader;
   /** The original message for delivery, recovery and execution review. */
@@ -70,13 +100,13 @@ export interface Messages extends MessageReader {
   /** Resolve a topic-bound attachment name for validation, reading and preview. */
   attachment(topicId: string, path: string): AttachmentLocation | undefined;
   /** Add a complete message, optionally recording related state in the same transaction. */
-  publish(input: Pick<Message, 'visibility' | 'threadable'> & { id?: string; topicId: string; from: Sender; content: string; to?: string[]; replyTo?: string; thread?: string; attachments?: string[]; note?: string; parts?: Part[]; read?: string[] }, recordChange?: (message: Message) => void): Message;
+  publish(input: Pick<Message, 'visibility' | 'threadable'> & { id?: string; topicId: string; from: Sender; content: string; to?: string[]; replyTo?: string; thread?: string; attachments?: string[]; note?: string; parts?: Part[]; steps?: StepSummary; read?: string[] }, recordChange?: (message: Message) => void): Message;
   /**
    * Say a message again as it is now (a card that was answered): one more line in the channel file under the same
    * id and position, and the index holds the last one. `tell`: these members are handed it to read, again if they
    * had read it; they become ones it is for.
    */
-  revise(id: string, now: { content: string; parts: Part[]; tell?: string[] }, recordChange?: () => void): Message;
+  revise(id: string, now: { content: string; parts: Part[]; steps?: StepSummary; tell?: string[] }, recordChange?: () => void): Message;
   /** Messages containing a matching structured part, oldest first. Includes replies being processed. */
   withPart(filter: { type: Part['type']; state?: string; topicId?: string }): Message[];
   /** Open the bubble a turn will fill. */
@@ -84,15 +114,15 @@ export interface Messages extends MessageReader {
   /** Start a new attempt on a positioned reply, keeping its existing content and address. */
   reopenReply(id: string, turnId: string): Message;
   /** Save the accumulated reply at an output boundary without publishing a message revision. */
-  checkpointReply(id: string, parts: Part[]): void;
+  checkpointReply(id: string, parts: Part[], steps?: StepSummary): void;
   /** Keep the open reply's read list across a host stop. */
   setReplyRead(id: string, read: string[]): void;
   /** Close a reply: store what was produced and give it its position. */
-  closeReply(id: string, result: { content: string; parts: Part[]; status: Exclude<MessageStatus, 'processing'>; to?: string[]; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
+  closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
   /** Remove an unfinished reply that never had a channel position. */
   discardReply(id: string): void;
   /** Record a completed turn on a message it already published at that message's original position. */
-  attachTurn(id: string, turn: { turnId: string; parts: Part[]; read: string[] }): Message;
+  attachTurn(id: string, turn: { turnId: string; parts: Part[]; steps?: StepSummary; read: string[] }): Message;
   /** Hide a completed message from the history and record who deleted it and when. */
   remove(id: string, by: string): { id: string; topicId: string; deletedAt: number; deletedBy: string };
   /**
@@ -118,6 +148,8 @@ export interface Messages extends MessageReader {
   lastReplier(topicId: string): string | undefined;
   /** Replies still open (left over from a host that stopped while they ran). */
   openReplies(): Message[];
+  /** Ordered turn attempts persisted for a message in channel.jsonl, rebuildable without a2a_turns. */
+  turnsOf(id: string): MessageTurnRef[];
 }
 
 declare module '../runtime/runtime.ts' {
@@ -279,15 +311,17 @@ export const messagesPlugin: Plugin = {
     const { db } = store;
     db.function('message_visible', { deterministic: true }, (route, memberId) =>
       Number(visibleTo(routing(route as string).visibility, memberId as string | null)));
-    const COLUMNS = ['id', 'topic_id', 'seq', 'from_kind', 'from_id', 'to_members', 'reply_to', 'thread', 'threadable', 'attachments', 'content', 'parts', 'status', 'turn_id', 'retry_of', 'note', 'terminal_reason', 'read_ids', 'created_at', 'deleted_at', 'deleted_by'];
+    const COLUMNS = ['id', 'topic_id', 'seq', 'from_kind', 'from_id', 'to_members', 'reply_to', 'thread', 'threadable', 'attachments', 'content', 'parts', 'steps', 'status', 'turn_id', 'retry_of', 'note', 'terminal_reason', 'read_ids', 'created_at', 'deleted_at', 'deleted_by'];
     const PARTS_COLUMNS = ['message_id', 'topic_id', 'type', 'state'];
     const PART_INDEXES = ['message_parts_message', 'message_parts_lookup'];
     const PART_TRIGGERS = ['messages_parts_ai', 'messages_parts_au', 'messages_parts_ad'];
+    const TURNS_COLUMNS = ['message_id', 'topic_id', 'seq_order', 'turn_id', 'prior_parts'];
+    const TURN_INDEXES = ['message_turns_order', 'message_turns_topic'];
     const create = () => db.exec(`
       CREATE TABLE messages (
         id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, seq INTEGER, from_kind TEXT NOT NULL, from_id TEXT NOT NULL,
         to_members TEXT NOT NULL DEFAULT '[]', reply_to TEXT, thread TEXT, threadable INTEGER, attachments TEXT NOT NULL DEFAULT '[]', content TEXT NOT NULL,
-        parts TEXT NOT NULL DEFAULT '[]', status TEXT, turn_id TEXT, retry_of TEXT, note TEXT, terminal_reason TEXT, read_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
+        parts TEXT NOT NULL DEFAULT '[]', steps TEXT, status TEXT, turn_id TEXT, retry_of TEXT, note TEXT, terminal_reason TEXT, read_ids TEXT NOT NULL DEFAULT '[]', created_at INTEGER NOT NULL,
         deleted_at INTEGER, deleted_by TEXT
       );
       CREATE INDEX messages_topic_seq ON messages (topic_id, seq);
@@ -297,6 +331,12 @@ export const messagesPlugin: Plugin = {
       );
       CREATE INDEX message_parts_message ON message_parts (message_id);
       CREATE INDEX message_parts_lookup ON message_parts (type, state, topic_id, message_id);
+      CREATE TABLE message_turns (
+        message_id TEXT NOT NULL, topic_id TEXT NOT NULL, seq_order INTEGER NOT NULL, turn_id TEXT NOT NULL, prior_parts INTEGER NOT NULL,
+        PRIMARY KEY (message_id, turn_id)
+      );
+      CREATE INDEX message_turns_order ON message_turns (message_id, seq_order);
+      CREATE INDEX message_turns_topic ON message_turns (topic_id);
       CREATE TRIGGER messages_parts_ai AFTER INSERT ON messages BEGIN
         DELETE FROM message_parts WHERE message_id = NEW.id;
         INSERT INTO message_parts (message_id, topic_id, type, state)
@@ -313,11 +353,14 @@ export const messagesPlugin: Plugin = {
       END;
       CREATE TRIGGER messages_parts_ad AFTER DELETE ON messages BEGIN
         DELETE FROM message_parts WHERE message_id = OLD.id;
+        DELETE FROM message_turns WHERE message_id = OLD.id;
       END;
     `);
     const markDeleted = 'UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?';
     const have = (db.prepare('PRAGMA table_info(messages)').all() as Row[]).map((c) => c.name as string);
     const sameMessages = have.length === COLUMNS.length && COLUMNS.every((c) => have.includes(c));
+    const turnsHave = (db.prepare('PRAGMA table_info(message_turns)').all() as Row[]).map((c) => c.name as string);
+    const sameTurns = turnsHave.length === TURNS_COLUMNS.length && TURNS_COLUMNS.every((c) => turnsHave.includes(c));
     /**
      * The table is an index over the topics' channel files. When it is missing or has another shape (a new
      * data directory, a database from another version, a deleted database), it is made again from those files.
@@ -329,29 +372,59 @@ export const messagesPlugin: Plugin = {
         const openRows = sameMessages
           ? (db.prepare(`SELECT ${COLUMNS.join(', ')} FROM messages WHERE status = 'processing' AND deleted_at IS NULL ORDER BY rowid`).all() as Row[])
           : [];
-        db.exec('DROP TABLE IF EXISTS message_parts; DROP TABLE IF EXISTS messages');
+        const openTurnRows = sameTurns && openRows.length
+          ? (db.prepare(`SELECT ${TURNS_COLUMNS.join(', ')} FROM message_turns WHERE message_id IN (SELECT value FROM json_each(?)) ORDER BY message_id, seq_order`)
+              .all(JSON.stringify(openRows.map((row) => row.id))) as Row[])
+          : [];
+        db.exec('DROP TABLE IF EXISTS message_turns; DROP TABLE IF EXISTS message_parts; DROP TABLE IF EXISTS messages');
         create();
-        const insert = db.prepare(`INSERT OR REPLACE INTO messages (${COLUMNS.join(', ')}) VALUES (${COLUMNS.map(() => '?').join(', ')})`);
+        const updateCols = COLUMNS.filter((c) => c !== 'id').map((c) => `${c} = excluded.${c}`).join(', ');
+        const insert = db.prepare(`INSERT INTO messages (${COLUMNS.join(', ')}) VALUES (${COLUMNS.map(() => '?').join(', ')}) ON CONFLICT(id) DO UPDATE SET ${updateCols}`);
+        const insertTurn = db.prepare('INSERT OR IGNORE INTO message_turns (message_id, topic_id, seq_order, turn_id, prior_parts) VALUES (?, ?, ?, ?, ?)');
         const remove = db.prepare(markDeleted);
         for (const topic of topics.all()) {
           const file = join(topic.dir, 'channel.jsonl');
           if (!existsSync(file)) continue;
-          for (const text of readFileSync(file, 'utf8').split('\n')) {
-            if (!text) continue;
+          const seenTurns = new Map<string, Set<string>>();
+          const partsCount = new Map<string, number>();
+          forEachLine(file, (text) => {
             const line = JSON.parse(text) as (Partial<Message> & { op?: undefined }) | Tombstone;
-            if (!line.id) continue;
+            if (!line.id) return;
             if (line.op === 'delete') {
               remove.run(line.at, line.by, line.id);
-              continue;
+              return;
             }
-            if (!line.from) continue;
+            if (!line.from) return;
+            const steps = normalizeSteps(line.steps);
+            const parts = Array.isArray(line.parts) ? line.parts : [];
+            if (typeof line.turnId === 'string' && line.turnId) {
+              let seen = seenTurns.get(line.id);
+              if (!seen) {
+                seen = new Set();
+                seenTurns.set(line.id, seen);
+              }
+              if (!seen.has(line.turnId)) {
+                const order = seen.size;
+                const priorParts = order > 0 ? (partsCount.get(line.id) ?? 0) : 0;
+                insertTurn.run(line.id, topic.id, order, line.turnId, priorParts);
+                seen.add(line.turnId);
+              }
+            }
+            partsCount.set(line.id, parts.length);
             insert.run(line.id, topic.id, line.seq ?? null, line.from.kind, line.from.id, pack(line.to ?? [], line.visibility), line.replyTo ?? null, line.thread ?? null, line.threadable === undefined ? null : Number(line.threadable), JSON.stringify(line.attachments ?? []),
-              line.content ?? '', JSON.stringify(line.parts ?? []), line.status ?? null, line.turnId ?? null, line.retryOf ?? null,
+              line.content ?? '', JSON.stringify(parts), steps ? JSON.stringify(steps) : null, line.status ?? null, line.turnId ?? null, line.retryOf ?? null,
               line.note ?? null, line.terminal?.reason ?? null, JSON.stringify(line.read ?? []), line.createdAt ?? 0, null, null);
             count++;
-          }
+          });
         }
         for (const row of openRows) insert.run(...COLUMNS.map((c) => row[c]));
+        for (const row of openTurnRows) insertTurn.run(...TURNS_COLUMNS.map((c) => row[c]));
+        const countMessageTurns = db.prepare('SELECT COUNT(*) AS n FROM message_turns WHERE message_id = ?');
+        for (const row of openRows) {
+          if (typeof row.turn_id !== 'string' || !row.turn_id) continue;
+          const order = (countMessageTurns.get(row.id) as { n: number }).n;
+          insertTurn.run(row.id, row.topic_id, order, row.turn_id, 0);
+        }
       });
       if (count) log('messages', `index rebuilt from the channel files: ${count} messages`);
     };
@@ -359,12 +432,22 @@ export const messagesPlugin: Plugin = {
     const partsHave = partsInfo.map((c) => c.name as string);
     const stateCol = partsInfo.find((c) => c.name === 'state');
     const indexesHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'message_parts'").all() as Row[]).map((r) => r.name as string);
+    const turnIndexesHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'message_turns'").all() as Row[]).map((r) => r.name as string);
     const triggersHave = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'messages'").all() as Row[]).map((r) => r.name as string);
     if (!sameMessages
+      || !sameTurns
       || partsHave.length !== PARTS_COLUMNS.length || PARTS_COLUMNS.some((c) => !partsHave.includes(c))
       || stateCol?.notnull !== 0
       || PART_INDEXES.some((name) => !indexesHave.includes(name))
+      || TURN_INDEXES.some((name) => !turnIndexesHave.includes(name))
       || PART_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
+    const recordMessageTurnStmt = db.prepare('INSERT OR IGNORE INTO message_turns (message_id, topic_id, seq_order, turn_id, prior_parts) VALUES (?, ?, ?, ?, ?)');
+    const countMessageTurnsStmt = db.prepare('SELECT COUNT(*) AS n FROM message_turns WHERE message_id = ?');
+    const selectMessageTurnsStmt = db.prepare('SELECT turn_id, prior_parts FROM message_turns WHERE message_id = ? ORDER BY seq_order ASC');
+    const recordMessageTurn = (messageId: string, topicId: string, turnId: string, priorDialogueCount: number) => {
+      const order = (countMessageTurnsStmt.get(messageId) as { n: number }).n;
+      recordMessageTurnStmt.run(messageId, topicId, order, turnId, order > 0 ? priorDialogueCount : 0);
+    };
     const search = createMessageSearch(store, topics, members, (raw) => routing(raw).to);
     db.prepare('DELETE FROM messages WHERE topic_id NOT IN (SELECT value FROM json_each(?))').run(JSON.stringify(topics.all().map((topic) => topic.id)));
     const deleteTopics = db.prepare('DELETE FROM messages WHERE topic_id IN (SELECT value FROM json_each(?))');
@@ -384,6 +467,7 @@ export const messagesPlugin: Plugin = {
     const read = (row: Row): Message => {
       const status = row.status as MessageStatus | null;
       const terminal = status === 'failed' || status === 'canceled' ? { status, reason: row.terminal_reason as string | null } : undefined;
+      const steps = row.steps ? normalizeSteps(JSON.parse(row.steps as string) as StepSummary) : undefined;
       return {
         id: row.id as string,
         topicId: row.topic_id as string,
@@ -396,6 +480,7 @@ export const messagesPlugin: Plugin = {
         attachments: JSON.parse(row.attachments as string) as string[],
         content: row.content as string,
         parts: JSON.parse(row.parts as string) as Part[],
+        ...(steps ? { steps } : {}),
         status,
         turnId: row.turn_id as string | null,
         retryOf: row.retry_of as string | null,
@@ -425,7 +510,13 @@ export const messagesPlugin: Plugin = {
     `);
     const allCounts = grouped('');
     const selectedCounts = grouped('AND topic_id IN (SELECT value FROM json_each($ids))');
-    const saveReplyParts = db.prepare("UPDATE messages SET parts = ? WHERE id = ? AND status = 'processing'");
+    const saveReplyParts = db.prepare("UPDATE messages SET parts = ?, steps = ? WHERE id = ? AND status = 'processing'");
+    const packParts = (parts: readonly Part[], explicitSteps?: StepSummary, fallbackSteps?: StepSummary) => {
+      const clean = dialogueParts(parts);
+      const inline = stepSummary(parts);
+      const steps = normalizeSteps(explicitSteps ?? (inline.count ? inline : fallbackSteps));
+      return { parts: JSON.stringify(clean), steps: steps ? JSON.stringify(steps) : null };
+    };
     /** Append records to the topic's own channel. */
     const record = (topicId: string, ...lines: unknown[]) => {
       const topic = topics.get(topicId);
@@ -667,11 +758,12 @@ export const messagesPlugin: Plugin = {
         }
         return undefined;
       },
-      publish({ id = newId('msg'), topicId, from, content, to = [], visibility, replyTo, thread, threadable, attachments = [], note, parts = [], read = [] }, recordChange) {
+      publish({ id = newId('msg'), topicId, from, content, to = [], visibility, replyTo, thread, threadable, attachments = [], note, parts = [], steps, read = [] }, recordChange) {
         if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
+        const packed = packParts(parts, steps);
         const message = store.tx(() => {
-          db.prepare('INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, reply_to, thread, threadable, attachments, content, parts, note, read_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-            .run(id, topicId, lastSeq(topicId) + 1, from.kind, from.id, pack(to, visibility), replyTo ?? null, thread ?? null, threadable === undefined ? null : Number(threadable), JSON.stringify(attachments), content, JSON.stringify(parts), note ?? null, JSON.stringify(read), Date.now());
+          db.prepare('INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, reply_to, thread, threadable, attachments, content, parts, steps, note, read_ids, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+            .run(id, topicId, lastSeq(topicId) + 1, from.kind, from.id, pack(to, visibility), replyTo ?? null, thread ?? null, threadable === undefined ? null : Number(threadable), JSON.stringify(attachments), content, packed.parts, packed.steps, note ?? null, JSON.stringify(read), Date.now());
           const saved = stored(id)!;
           recordChange?.(saved);
           record(topicId, saved);
@@ -679,12 +771,13 @@ export const messagesPlugin: Plugin = {
         });
         return said(message);
       },
-      revise(id, { content, parts, tell = [] }, recordChange) {
+      revise(id, { content, parts, steps, tell = [] }, recordChange) {
         const was = stored(id);
         if (!was) throw new Error(`no such message: ${id}`);
+        const packed = packParts(parts, steps, was.steps);
         const message = store.tx(() => {
-          db.prepare('UPDATE messages SET content = ?, parts = ?, to_members = ? WHERE id = ?')
-            .run(content, JSON.stringify(parts), pack([...new Set([...was.to, ...tell])], was.visibility), id);
+          db.prepare('UPDATE messages SET content = ?, parts = ?, steps = ?, to_members = ? WHERE id = ?')
+            .run(content, packed.parts, packed.steps, pack([...new Set([...was.to, ...tell])], was.visibility), id);
           const now = stored(id)!;
           recordChange?.();
           record(now.topicId, now);
@@ -705,27 +798,31 @@ export const messagesPlugin: Plugin = {
         db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, thread, content, status, turn_id, read_ids, created_at)
           VALUES (?, ?, 'member', ?, ?, ?, ?, '', 'processing', ?, ?, ?)`)
           .run(id, topicId, memberId, pack([], visibility), replyTo ?? null, thread ?? null, turnId, JSON.stringify(read), Date.now());
+        recordMessageTurn(id, topicId, turnId, 0);
         return stored(id)!;
       },
       reopenReply(id, turnId) {
         const reply = stored(id);
         if (!reply || reply.seq === null || !reply.terminal) throw new Error(`cannot reopen reply: ${id}`);
         db.prepare("UPDATE messages SET status = 'processing', turn_id = ?, terminal_reason = NULL WHERE id = ?").run(turnId, id);
+        recordMessageTurn(id, reply.topicId, turnId, reply.parts.length);
         return stored(id)!;
       },
-      checkpointReply(id, parts) {
-        saveReplyParts.run(JSON.stringify(parts), id);
+      checkpointReply(id, parts, steps) {
+        const packed = packParts(parts, steps);
+        saveReplyParts.run(packed.parts, packed.steps, id);
       },
       setReplyRead(id, read) {
         db.prepare("UPDATE messages SET read_ids = ? WHERE id = ? AND status = 'processing'").run(JSON.stringify(read), id);
       },
-      closeReply(id, { content, parts, status, to, reason, read = [] }, settle) {
+      closeReply(id, { content, parts, steps, status, to, reason, read = [] }, settle) {
         const open = stored(id);
         if (!open) throw new Error(`no such message: ${id}`);
         const publishedAt = open.seq === null ? Math.max(open.createdAt, Date.now()) : open.createdAt;
+        const packed = packParts(parts, steps);
         const message = store.tx(() => {
-          db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, status = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
-            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, open.visibility), content, JSON.stringify(parts), status, reason ?? null, JSON.stringify(read), publishedAt, id);
+          db.prepare('UPDATE messages SET seq = ?, to_members = ?, content = ?, parts = ?, steps = ?, status = ?, terminal_reason = ?, read_ids = ?, created_at = ? WHERE id = ?')
+            .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, open.visibility), content, packed.parts, packed.steps, status, reason ?? null, JSON.stringify(read), publishedAt, id);
           const message = stored(id)!;
           settle?.(message);
           record(message.topicId, message);
@@ -736,10 +833,13 @@ export const messagesPlugin: Plugin = {
       discardReply(id) {
         db.prepare("DELETE FROM messages WHERE id = ? AND seq IS NULL AND status = 'processing'").run(id);
       },
-      attachTurn(id, { turnId, parts, read }) {
-        db.prepare("UPDATE messages SET turn_id = ?, status = 'completed', parts = ?, read_ids = ? WHERE id = ?")
-          .run(turnId, JSON.stringify(parts), JSON.stringify(read), id);
+      attachTurn(id, { turnId, parts, steps, read }) {
+        const before = stored(id);
+        const packed = packParts(parts, steps);
+        db.prepare("UPDATE messages SET turn_id = ?, status = 'completed', parts = ?, steps = ?, read_ids = ? WHERE id = ?")
+          .run(turnId, packed.parts, packed.steps, JSON.stringify(read), id);
         const message = stored(id)!;
+        recordMessageTurn(id, message.topicId, turnId, before?.parts.length ?? 0);
         record(message.topicId, message);
         return message;
       },
@@ -772,6 +872,12 @@ export const messagesPlugin: Plugin = {
       },
       lastReplier: (topicId) => messages.repliers(topicId)[0],
       openReplies: () => (db.prepare("SELECT * FROM messages WHERE status = 'processing'").all() as Row[]).map(read),
+      turnsOf(id) {
+        return (selectMessageTurnsStmt.all(id) as Row[]).map((row) => ({
+          turnId: row.turn_id as string,
+          priorParts: row.prior_parts as number,
+        }));
+      },
     };
     ctx.point('message.appended', { title: '消息进入 channel', group: '每一轮', about: '任何一条消息（人说的、成员的回复、插件发的）落进 channel 的那一刻。', order: 40 });
     ctx.provide('messages', messages);
@@ -807,7 +913,8 @@ export const messagesPlugin: Plugin = {
         requireTopic(topics, id);
         const message = messages.forMember(caller.member?.id ?? OWNER_ID).get(messageId);
         if (message?.topicId !== id) throw new HttpError(404, '消息不存在');
-        return withReplyModels(messagesOut(messages, [message]))[0]!;
+        const detailed = ctx.runtime.has('a2a') ? ctx.get('a2a').withReplyDetail(message) : message;
+        return withReplyModels(messagesOut(messages, [detailed]))[0]!;
       },
     }));
     ctx.hook('address.labels', ({ addresses, memberId }) => {

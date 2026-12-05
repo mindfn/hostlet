@@ -732,7 +732,9 @@ test('shadow is handed only to its target and its full turn is read through expl
   const turn = review.find((item) => item.reply?.replyTo === hidden.message.id)!;
   assert.deepEqual([turn.memberId, turn.status, turn.reply?.content], [ann.id, 'completed', 'shadow-output']);
   assert.match(turn.inputText, /shadow-private/);
-  assert.equal(turn.reply?.parts.some(({ type }) => type === 'tool'), true);
+  assert.equal(turn.trace?.parts.some(({ type }) => type === 'tool'), true);
+  assert.equal(turn.reply?.parts.some(({ type }) => type === 'tool'), false);
+  assert.deepEqual(turn.reply?.steps, { count: 1, tools: 1, failed: 0 });
   const narrowed = await json<(Omit<TurnRecord, 'inputText'> & { inputPreview: string })[]>(t, `${url}/turns?summary=true&detail=true&turnId=${turn.id}`);
   assert.equal(narrowed.length, 1);
   assert.equal('inputText' in narrowed[0]!, false);
@@ -759,8 +761,8 @@ test('the console history omits tool payloads and the full input until a detail 
     const turn = t.a2a.turns(topic.id)[0]!;
     const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
     assert.equal(projected.inputText, turn.inputText.slice(0, 240));
-    assert.deepEqual(projected.trace?.parts.map((part) => part.type), turn.trace?.parts.map((part) => part.type));
-    assert.ok(projected.trace?.parts.every((part) => !('input' in part) && !('output' in part)));
+    assert.deepEqual(projected.trace?.parts, []);
+    assert.deepEqual(projected.preview, { content: 'The visible reply', steps: { count: 1, tools: 1, failed: 0 }, silent: false });
     const reply = t.messages.get(turn.replyId)!;
     const url = `/api/topics/${topic.id}`;
     type PreviewMessage = Message & { steps?: { count: number; tools: number; failed: number } };
@@ -779,9 +781,13 @@ test('the console history omits tool payloads and the full input until a detail 
     assert.deepEqual(reconnect.messages, compact);
     assert.deepEqual(reconnect.turns, turns);
 
-    assert.deepEqual(await json(t, `${url}/messages/${reply.id}`), out(reply));
+    const { steps: _replySteps, ...replyBase } = reply;
+    const detailed = await json<Message>(t, `${url}/messages/${reply.id}`);
+    assert.equal(detailed.steps, undefined);
+    assert.deepEqual(detailed, out({ ...replyBase, parts: turn.trace!.parts }));
     assert.deepEqual(await json(t, `${url}/turns/${turn.id}/input`), { inputText: turn.inputText });
-    assert.equal((await json<Message[]>(t, `${url}/messages`))[1]?.parts.some((part) => part.type === 'tool'), true);
+    assert.equal((await json<Message[]>(t, `${url}/messages`))[1]?.parts.some((part) => part.type === 'tool'), false);
+    assert.deepEqual((await json<Message[]>(t, `${url}/messages`))[1]?.steps, { count: 1, tools: 1, failed: 0 });
     assert.equal((await json<TurnRecord[]>(t, `${url}/turns`))[0]?.inputText, turn.inputText);
 
     const other = t.topics.create({ title: 'Other history' });
@@ -967,7 +973,8 @@ test('a standalone NO_REPLY quietly records the completed turn and read receipts
   assert.deepEqual(await json<TurnRecord[]>(t, `/api/topics/${topic.id}/turns`), [turn]);
   const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
   assert.deepEqual(projected.silent?.read, [input.id]);
-  assert.deepEqual(projected.silent?.parts.map((part) => part.type), ['tool']);
+  assert.deepEqual(projected.silent?.parts, []);
+  assert.deepEqual(projected.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 }, silent: true });
   const previews = await json<Record<string, unknown>[]>(t, `/api/topics/${topic.id}/turns?summary=true`);
   assert.deepEqual(previews[0]?.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 }, silent: true });
   await t.close(true);
@@ -1053,7 +1060,9 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     const reply = t.messages.get(live.messageId)!;
     assert.deepEqual(t.messages.get(posted.id), posted, 'the independent post keeps its own content and read receipt');
     assert.deepEqual([reply.content, reply.status, reply.turnId, reply.read], ['', 'completed', turn.id, [later.id]]);
-    assert.deepEqual(reply.parts.map((part) => part.type), ['card', 'tool']);
+    assert.deepEqual(reply.parts.map((part) => part.type), ['card']);
+    assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 0 });
+    assert.deepEqual(turn.trace?.parts.map((part) => part.type), ['card', 'tool']);
     const [saved] = reply.parts;
     assert.ok(saved?.type === 'card');
     assert.deepEqual([saved.ask, saved.rev, saved.answer?.picked], [permission.ask, 1, ['yes']]);
@@ -1509,7 +1518,7 @@ test('first rebuild on an older database preserves in-progress replies and check
   first.say(topic.id, `${mention('ann')} slow\n!tool\n!slow 500`);
   await until(() => {
     const live = first.a2a.live(topic.id)[0];
-    return !!live?.dispatchedAt && (first.messages.stored(live.messageId)?.parts.some((p) => p.type === 'tool') ?? false);
+    return !!live?.dispatchedAt && (first.messages.stored(live.messageId)?.steps?.tools ?? 0) > 0;
   }, 'running turn to checkpoint before stop');
   const live = first.a2a.live(topic.id)[0]!;
   const priorReplyId = live.messageId;
@@ -1539,7 +1548,9 @@ test('first rebuild on an older database preserves in-progress replies and check
   assert.ok(recovered, 'first rebuild keeps the in-progress reply');
   assert.equal(recovered.id, priorReplyId);
   assert.equal(recovered.seq, 2);
-  assert.ok(recovered.parts.some((p) => p.type === 'tool'), 'checkpointed tool part survives rebuild');
+  assert.equal(recovered.steps?.tools, 1, 'checkpointed tool step count survives rebuild');
+  assert.ok(reopened.a2a.turns(topic.id).find((turn) => turn.id === priorTurnId)?.trace?.parts.some((p) => p.type === 'tool'),
+    'checkpointed tool part survives rebuild in turn trace');
 
   const priorTurnRow = reopened.host.runtime.get('store').db
     .prepare('SELECT status, reply_id FROM a2a_turns WHERE id = ?')
@@ -1549,7 +1560,8 @@ test('first rebuild on an older database preserves in-progress replies and check
   await until(() => reopened!.messages.get(priorReplyId)?.status === 'completed', 'the interrupted reply to resume with the same id', 6000);
   const finished = reopened.messages.get(priorReplyId)!;
   assert.equal(finished.seq, 2);
-  assert.ok(finished.parts.some((p) => p.type === 'tool'));
+  assert.equal(finished.steps?.tools, 1);
+  assert.ok(reopened.a2a.withReplyDetail(finished).parts.some((p) => p.type === 'tool'));
 
   // Reopened positioned reply also kept its SQLite-only checkpoint and new turn id instead of reverting to channel.jsonl.
   const reopenedAfter = reopened.messages.get(positioned.id)!;
