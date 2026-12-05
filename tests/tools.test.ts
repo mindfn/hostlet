@@ -1364,7 +1364,7 @@ test('external messages clean excerpts once and deliver only to the selected mem
   assert.deepEqual(sent.targets, [ann.id]);
   assert.equal(t.messages.get(sent.message.id)!.content, system.message.content);
   assert.deepEqual(t.messages.get(sent.message.id)!.parts, expected);
-  assert.deepEqual(t.messages.search({ topicId: topic.id, q: '链接协议无效' }).hits.map(({ id }) => id), [sent.message.id]);
+  assert.deepEqual((await t.messages.search({ topicId: topic.id, q: '链接协议无效' })).hits.map(({ id }) => id), [sent.message.id]);
 
   const bounded = source.send({ topicId: topic.id, content: '', parts: ['界', '🙂', '字'].map((word) =>
     ({ type: 'excerpt', text: word.repeat(900) })) }).message.parts;
@@ -1426,7 +1426,7 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   const readHere = (await client.tool('hostlet', 'topic_read')).text;
   assert.ok(readHere.includes(`#chat-${there.id}/${handed!.id}`) && readHere.includes('build the thing'));
   for (const q of [there.title, handed!.id]) {
-    assert.deepEqual(t.messages.search({ topicId: here.id, q }).hits.map((m) => m.id), [receipt.id]);
+    assert.deepEqual((await t.messages.search({ topicId: here.id, q })).hits.map((m) => m.id), [receipt.id]);
   }
   assert.equal(t.a2a.unread(here.id).length, 0, 'the line wakes nobody');
 

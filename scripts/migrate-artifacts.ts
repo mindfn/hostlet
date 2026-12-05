@@ -7,6 +7,7 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSy
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { registerMessageSearchText } from '../src/core/message-search.ts';
 
 const TOPIC = /^top_[a-z0-9]+$/;
 
@@ -52,6 +53,7 @@ export function migrateArtifacts(home: string, topicsDir = join(home, 'topics'),
     const db = new DatabaseSync(dbFile, { readOnly: !apply });
     try {
       if (apply) {
+        registerMessageSearchText(db);
         db.exec(`VACUUM INTO '${join(backup, 'hostlet.db').replaceAll("'", "''")}'`);
         db.exec('BEGIN IMMEDIATE');
       }

@@ -542,7 +542,7 @@ test('conversation search pages full visible history and uses authors and persis
   for (let i = 0; i < 55; i++) publish('Later message ' + i);
   t.messages.openReply({ topicId: first.id, memberId: ann.id, turnId: 'turn_not_positioned' });
 
-  type Search = ReturnType<Messages['search']>;
+  type Search = Awaited<ReturnType<Messages['search']>>;
   const find = (params: Record<string, string>) => json<Search>(t, '/api/messages/search?' + new URLSearchParams({ q: 'needle+[x]', ...params }));
   const scoped = await find({ topicId: first.id });
   assert.deepEqual(new Set(scoped.hits.map((m) => m.id)), new Set([ping.id, mentionText.id, own.id, lookalike.id, privateToOwner.id]));
@@ -551,7 +551,7 @@ test('conversation search pages full visible history and uses authors and persis
   assert.deepEqual((await find({ author: owner.id })).hits.map((m) => m.id), [own.id]);
   assert.deepEqual(new Set((await find({ toMe: 'true' })).hits.map((m) => m.id)), new Set([privateToOwner.id, ping.id]));
   assert.deepEqual((await find({ topicId: second.id })).hits.map((m) => m.id), [archived.id]);
-  assert.equal(t.messages.forMember(ann.id).search({ toMe: true }).hits.length, 0);
+  assert.equal((await t.messages.forMember(ann.id).search({ toMe: true })).hits.length, 0);
 
   const all = await find({});
   const page = await find({ limit: '3' }), last = page.hits.at(-1)!;
@@ -581,7 +581,7 @@ test('conversation search finds author names and handles before paging visible m
   publish({ visibility: [bluejay.id] });
   await remove(t, publish().id);
 
-  type Search = ReturnType<Messages['search']>;
+  type Search = Awaited<ReturnType<Messages['search']>>;
   const find = (q: string, extra: Record<string, string> = {}) =>
     json<Search>(t, '/api/messages/search?' + new URLSearchParams({ topicId: topic.id, q, ...extra }));
   const first = await find('harbor  verifier', { author: bluejay.id, limit: '1' });
@@ -599,6 +599,73 @@ test('conversation search finds author names and handles before paging visible m
   for (const q of ['Harbor Owner', '@harbor-owner']) {
     assert.deepEqual((await find(q)).hits.map((hit) => hit.id), [mine.id]);
   }
+});
+
+test('conversation search keeps literal matching and yields before scanning an older batch', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'Short queries' });
+  const original = t.messages.publish({ topicId: topic.id, from: owner, content: '海边的消息检索 Kelvin\t teſt "quoted"' });
+  const store = t.host.runtime.get('store');
+  const insert = store.db.prepare(`
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at)
+    VALUES (?, ?, ?, 'member', 'owner', 'repeat filler', ?)
+  `);
+  store.tx(() => {
+    for (let i = 0; i < 300; i++) {
+      insert.run(`msg_filler_${String(i).padStart(3, '0')}`, topic.id, i + 2, original.createdAt + 1 + Math.floor(i / 3));
+    }
+  });
+
+  const find = (q: string) => t.messages.search({ topicId: topic.id, q });
+  let settled = false;
+  const short = find('消').then((result) => { settled = true; return result; });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, 'the event loop can service another operation before the last search batch');
+  assert.deepEqual((await short).hits.map(({ id }) => id), [original.id]);
+  for (const q of ['消息', '消息检', 'kelvin TEST', '"quoted"']) {
+    assert.deepEqual((await find(q)).hits.map(({ id }) => id), [original.id], q);
+  }
+
+  const first = await t.messages.search({ q: 'repeat filler', limit: 2 });
+  assert.equal(first.more, true);
+  assert.deepEqual(first.hits.map(({ id }) => id), ['msg_filler_299', 'msg_filler_298']);
+  const second = await t.messages.search({ q: 'repeat filler', limit: 2, before: first.hits[1] });
+  assert.deepEqual(second.hits.map(({ id }) => id), ['msg_filler_297', 'msg_filler_296']);
+});
+
+test('the message search index follows revisions and deletions and backfills without replacing the message table', async (ctx) => {
+  const t = await testHost();
+  let reopened: typeof t | undefined;
+  ctx.after(async () => {
+    await reopened?.close();
+    await t.close();
+  });
+  const topic = t.topics.create({ title: 'Search index lifecycle' });
+  const first = t.messages.publish({ topicId: topic.id, from: owner, content: 'initial phrase' });
+  t.messages.revise(first.id, { content: 'revised phrase', parts: [{ type: 'excerpt', text: '独立摘录' }] });
+  const deleted = t.messages.publish({ topicId: topic.id, from: owner, content: 'obsolete phrase' });
+  await remove(t, deleted.id);
+  const open = t.messages.openReply({ topicId: topic.id, memberId: owner.id, turnId: 'turn_search_checkpoint' });
+  t.messages.checkpointReply(open.id, [{ type: 'text', text: 'durable checkpoint' }]);
+
+  const ids = async (host: typeof t, q: string) => (await host.messages.search({ q })).hits.map(({ id }) => id);
+  assert.deepEqual(await ids(t, 'initial phrase'), []);
+  assert.deepEqual(await ids(t, 'revised phrase'), [first.id]);
+  assert.deepEqual(await ids(t, '独立摘录'), [first.id]);
+  assert.deepEqual(await ids(t, 'obsolete phrase'), []);
+  assert.deepEqual(await ids(t, 'durable checkpoint'), []);
+  t.host.runtime.get('store').db.exec('VACUUM');
+  assert.deepEqual(await ids(t, 'revised phrase'), [first.id]);
+
+  await t.close(true);
+  const offline = new DatabaseSync(join(t.home, 'hostlet.db'));
+  offline.exec('DROP TABLE message_search_fts');
+  offline.close();
+  reopened = await testHost(t.home);
+  assert.deepEqual(await ids(reopened, 'revised phrase'), [first.id]);
+  assert.deepEqual(await ids(reopened, 'obsolete phrase'), []);
+  assert.deepEqual(await ids(reopened, 'durable checkpoint'), [open.id]);
 });
 
 test('history applies the caller’s visibility before paging and finding messages by id', async () => {
@@ -831,13 +898,27 @@ test('deleting twice appends one tombstone and preserves the last sequence throu
   await t.close(true);
 
   const db = new DatabaseSync(join(t.home, 'hostlet.db'));
-  db.exec('DROP TRIGGER IF EXISTS messages_parts_ai; DROP TRIGGER IF EXISTS messages_parts_au; DROP TRIGGER IF EXISTS messages_parts_ad; ALTER TABLE messages DROP COLUMN deleted_at; ALTER TABLE messages DROP COLUMN deleted_by');
+  db.exec(`
+    DROP TRIGGER IF EXISTS messages_parts_ai;
+    DROP TRIGGER IF EXISTS messages_parts_au;
+    DROP TRIGGER IF EXISTS messages_parts_ad;
+    DROP TRIGGER message_search_ai;
+    DROP TRIGGER message_search_au;
+    DROP TRIGGER message_search_ad;
+    DROP INDEX message_search_order;
+    DROP INDEX message_search_topic_order;
+    DROP TABLE message_search_fts;
+    DROP TABLE message_search_keys;
+    ALTER TABLE messages DROP COLUMN deleted_at;
+    ALTER TABLE messages DROP COLUMN deleted_by;
+  `);
   db.close();
   const restored = await testHost(t.home);
   assert.deepEqual(restored.messages.page(topic.id), [first]);
   const stored = restored.messages.get(saved.id, { includeDeleted: true })!;
   assert.deepEqual([stored.deletedAt, stored.deletedBy, stored.content], [deleted.deletedAt, 'owner', 'outdated revision']);
   assert.deepEqual(await remove(restored, saved.id), deleted);
+  assert.deepEqual((await restored.messages.search({ topicId: topic.id, q: 'outdated' })).hits, []);
   assert.deepEqual((await search(restored, 'outdated')).hits, [], 'the index also forgets messages deleted while memory was off');
   assert.equal(restored.messages.publish({ topicId: topic.id, from: owner, content: 'more' }).seq, saved.seq! + 1);
   await restored.close();
@@ -1257,7 +1338,7 @@ test('conversation search can include the topic and its ancestors', async (ctx) 
   t.messages.publish({ topicId: child.id, from: owner, content: 'child needle' });
   t.messages.publish({ topicId: other.id, from: owner, content: 'other needle' });
   const find = (params: Record<string, string>) =>
-    json<ReturnType<Messages['search']>>(t, '/api/messages/search?' + new URLSearchParams({ q: 'needle', ...params }));
+    json<Awaited<ReturnType<Messages['search']>>>(t, '/api/messages/search?' + new URLSearchParams({ q: 'needle', ...params }));
   const own = await find({ topicId: child.id });
   assert.deepEqual(new Set(own.hits.map((hit) => hit.topicId)), new Set([child.id]));
   const chain = await find({ topicId: child.id, scope: 'lineage' });
@@ -1285,7 +1366,7 @@ test('closeReply advances createdAt to publish time and search indexes relay par
   });
   assert.ok(closed.seq! > mid.seq!, 'reply gets seq after middle message');
   assert.ok(closed.createdAt > open.createdAt && closed.createdAt >= mid.createdAt, 'reply createdAt advances to publish time');
-  const found = t.messages.search({ topicId: topic.id, q: 'handover beta' });
+  const found = await t.messages.search({ topicId: topic.id, q: 'handover beta' });
   assert.deepEqual(found.hits.map((hit) => hit.id), [closed.id]);
 });
 

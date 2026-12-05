@@ -7,6 +7,7 @@ export type { SavedAttachment } from './attachments.ts';
 import { HttpError, sendUserFile } from './entry.ts';
 import { OWNER_ID } from './members.ts';
 import { stripMentionMarks } from './mentions.ts';
+import { createMessageSearch, searchLine, type SearchMessages } from './message-search.ts';
 import { array, object } from './ops.ts';
 import { stepSummary } from './parts.ts';
 import { requireTopic } from './topics.ts';
@@ -37,18 +38,6 @@ export type MessageLocation =
   | { status: 'live'; id: string; thread: string | null; threadSeq: number | null; floorSeq: number | null }
   | { status: 'ok'; id: string; seq: number; thread: string | null; threadSeq: number | null; floorSeq: number };
 
-type SearchExcerpt = { before: string; match: string; after: string };
-type MessageHit = Pick<Message, 'id' | 'topicId' | 'from' | 'createdAt'> & { excerpt: SearchExcerpt };
-interface MessageSearch {
-  topicId?: string;
-  topicIds?: string[];
-  q?: string;
-  author?: string;
-  toMe?: boolean;
-  before?: Pick<MessageHit, 'createdAt' | 'id'>;
-  limit?: number;
-}
-
 interface MessageReader {
   get(id: string, opts?: { includeDeleted?: boolean }): Message | undefined;
   locate(topicId: string, messageId: string): MessageLocation;
@@ -59,7 +48,7 @@ interface MessageReader {
   /** Who said what to whom since a time, oldest first, without reading the parts: for scanning a floor cheaply. */
   heads(topicId: string, since: number): MessageHead[];
   /** Search visible, positioned messages in non-deleted topics, newest first. */
-  search(opts: MessageSearch): { hits: MessageHit[]; more: boolean };
+  search: SearchMessages;
 }
 
 /**
@@ -267,36 +256,6 @@ function routing(raw: string): Routing {
   return Array.isArray(value) ? { to: value } : value;
 }
 
-function* searchableText(row: Row): Iterable<string> {
-  yield row.content as string;
-  for (const part of JSON.parse(row.parts as string) as Part[]) {
-    if (part.type === 'text') yield part.text;
-    if (part.type === 'excerpt') {
-      yield part.text;
-      if (part.title) yield part.title;
-      if (part.author) yield part.author;
-      if (part.url) yield part.url;
-    }
-    if (part.type === 'reference') {
-      yield part.title;
-      yield '#' + part.address;
-      yield* (part.recipients ?? []);
-      if (part.summary) yield part.summary;
-    }
-    if (part.type === 'card') {
-      yield part.title;
-      if (part.body) yield part.body;
-      for (const option of part.options ?? []) {
-        yield option.label;
-        if (option.detail) yield option.detail;
-      }
-    }
-  }
-  for (const path of JSON.parse(row.attachments as string) as string[]) yield basename(path);
-}
-
-function searchLine(text: string): string { return text.replace(/\s+/gu, ' ').trim(); }
-
 function referenceExcerpt(content: string): string {
   const [first = ''] = stripMentionMarks(content).trimStart().split(/\r?\n/, 1);
   if (/^(?:```|~~~|---\s*$)/.test(first)) return '';
@@ -306,28 +265,6 @@ function referenceExcerpt(content: string): string {
   if (/^(?:msg|plan)_[a-z0-9]+$/.test(text)) return '';
   const characters = [...text];
   return characters.length > 52 ? characters.slice(0, 52).join('') + '…' : text;
-}
-
-function searchExcerpt(row: Row, pattern: RegExp | undefined, matchedAuthor: boolean): SearchExcerpt | undefined {
-  let preview = '';
-  for (const text of searchableText(row)) {
-    const line = searchLine(text);
-    if (!line) continue;
-    if (!preview) preview = line;
-    if (!pattern) break;
-    const found = pattern.exec(line);
-    if (!found) continue;
-    const start = found.index, end = start + found[0].length;
-    const head = Math.max(0, start - 48), tail = end + 96;
-    return {
-      before: (head > 0 ? '…' : '') + line.slice(head, start),
-      match: found[0],
-      after: line.slice(end, tail) + (tail < line.length ? '…' : ''),
-    };
-  }
-  if (!pattern || matchedAuthor) {
-    return { before: '', match: '', after: preview.length > 150 ? preview.slice(0, 150) + '…' : preview };
-  }
 }
 
 export const messagesPlugin: Plugin = {
@@ -428,6 +365,7 @@ export const messagesPlugin: Plugin = {
       || stateCol?.notnull !== 0
       || PART_INDEXES.some((name) => !indexesHave.includes(name))
       || PART_TRIGGERS.some((name) => !triggersHave.includes(name))) rebuild();
+    const search = createMessageSearch(store, topics, members, (raw) => routing(raw).to);
     db.prepare('DELETE FROM messages WHERE topic_id NOT IN (SELECT value FROM json_each(?))').run(JSON.stringify(topics.all().map((topic) => topic.id)));
     const deleteTopics = db.prepare('DELETE FROM messages WHERE topic_id IN (SELECT value FROM json_each(?))');
     ctx.on('topic.purged', ({ topicIds }) => { deleteTopics.run(JSON.stringify(topicIds)); });
@@ -623,60 +561,7 @@ export const messagesPlugin: Plugin = {
         }
         return (forward.all(topicId, memberId, from, Number.MAX_SAFE_INTEGER, -1) as Row[]).map(read);
       },
-      search({ topicId, topicIds, q, author, toMe, before, limit = 40 }) {
-        const needle = q && searchLine(q);
-        const recipient = toMe ? memberId : null;
-        if ((!needle && !author && !toMe) || (toMe && recipient === null)) return { hits: [], more: false };
-        const ids = topics.list().map((topic) => topic.id);
-        const scoped = topicIds !== undefined ? topicIds.filter((id) => ids.includes(id)) : topicId !== undefined ? (ids.includes(topicId) ? [topicId] : []) : undefined;
-        if (scoped !== undefined && !scoped.length) return { hits: [], more: false };
-        const pattern = needle ? new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu') : undefined;
-        const authorMatches = new Map<string, boolean>();
-        if (pattern) {
-          for (const member of [...members.people(), ...members.list()]) {
-            authorMatches.set(member.id, pattern.test(searchLine(member.name || member.id)) || pattern.test('@' + member.handle));
-          }
-        }
-        const where = ['seq IS NOT NULL', 'deleted_at IS NULL', 'message_visible(to_members, ?)'];
-        const args: (string | number | null)[] = [memberId];
-        if (scoped === undefined) {
-          where.push('topic_id IN (SELECT value FROM json_each(?))');
-          args.push(JSON.stringify(ids));
-        } else {
-          where.push('topic_id IN (SELECT value FROM json_each(?))');
-          args.push(JSON.stringify(scoped));
-        }
-        if (author) {
-          where.push("from_kind = 'member' AND from_id = ?");
-          args.push(author);
-        }
-        if (before) {
-          where.push('(created_at, id) < (?, ?)');
-          args.push(before.createdAt, before.id);
-        }
-        const rows = db.prepare(`
-          SELECT id, topic_id, from_kind, from_id, to_members, content, parts, attachments, created_at
-          FROM messages WHERE ${where.join(' AND ')} ORDER BY created_at DESC, id DESC
-        `).iterate(...args);
-        const hits: MessageHit[] = [], size = Math.max(1, Math.min(100, limit));
-        for (const value of rows) {
-          const row = value as Row;
-          if (recipient !== null && !routing(row.to_members as string).to.includes(recipient)) continue;
-          const from: Sender = { kind: row.from_kind as Sender['kind'], id: row.from_id as string };
-          const matchedAuthor = !!pattern && from.kind === 'member' && (authorMatches.get(from.id) ?? pattern.test(from.id));
-          const excerpt = searchExcerpt(row, pattern, matchedAuthor);
-          if (!excerpt) continue;
-          if (hits.length === size) return { hits, more: true };
-          hits.push({
-            id: row.id as string,
-            topicId: row.topic_id as string,
-            from,
-            createdAt: row.created_at as number,
-            excerpt,
-          });
-        }
-        return { hits, more: false };
-      },
+      search: (opts) => search(memberId, opts),
     });
     function moveBatch(ids: [string, ...string[]], thread: string | null, by: string): Message[] {
       const history = view(by);
