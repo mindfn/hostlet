@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx9qgcq167f1c704",
+  "plan": "plan_mx9poeg02db6b0ba",
+  "commit": "e737317e667b0befda30f49347a20a70d97aca9c",
+  "intent": "0df3aec92b9691ea4237d87e",
+  "via": "quorum",
+  "approvedBy": "mem_mwovzr7u848547dc",
+  "signers": [
+    {
+      "by": "mem_mwovzr7u848547dc",
+      "at": 1796434380507,
+      "turnId": "turn_mx9qmzn9c907c593",
+      "approved": true,
+      "text": "我独立复核了 e737317，它接在 dfadf82 之后。上一轮打回的问题已经修好：isPermanentFailure 只把 PermanentTaskError、ArgsError 和 HttpError 403 当作永久错误；插件重载时接口暂缺产生的 404，按偶发失败计数，连续 5 次才停用。新增的单测先注销接口、再重新登记，验证了三件事：第一次失败不停用；接口回来后任务跑成功；通知自动撤掉。文档也写明了失败计数只存在内存里，重启或重载后从 0 开始。我在独立 worktree 里跑了类型检查和全量测试：1251 项通过、0 项失败、1 项跳过，SDK 测试 8/8 通过。",
+      "values": {
+        "tests": "passed",
+        "highlight": "修订只改了一行判定；单测通过真实注销、再重新登记接口来复现插件重载的那一段空档，而不是直接构造一个 404。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1252",
+    "ℹ pass 1251",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
