@@ -437,13 +437,15 @@ function pvControl(c, sc, root) {
           const w = whoInfo(id), identity = capText('<b>' + h(w.name) + '</b>' + (w.handle ? ' <span class="faint">' + h(w.handle) + '</span>' : ''));
           cap.body = '<span class="cap-rows">' + rows.map(line).join('') + '<span class="cap-row-who">' + identity + '</span></span>'; cap.cls += ' cap-multi';
         }
-        return Object.assign(cap, { act: multi ? '' : open.act || c.act, data: argAttrs(Object.assign({ id: id }, pvArgsObj(open.args, x, root))),
+        const rawKey = (t && t.key ? pv(t.key, x, root) : x.key) || x.id || (x.mid ? id + ':' + x.mid : '') || id;
+        return Object.assign(cap, { key: rawKey, act: multi ? '' : open.act || c.act, data: argAttrs(Object.assign({ id: id }, pvArgsObj(open.args, x, root))),
           tip: (t ? pv(t.tip, x, root) : x.tip) || cap.tip, actions: multi ? '' : acts(x) });
       };
       if (Array.isArray(c.from)) c.from.forEach(function (entry) { if (entry.from) pvList(entry.from, sc, root).forEach(function (x) { xs.push(draw(x, entry.item)); }); else xs.push(draw(entry)); });
       else pvList(c.from, sc, root).forEach(function (x) { xs.push(draw(x)); });
       return xs.length ? capStack(xs, { label: c.label, size: 'm' }) : '';
     }
+    case 'view': { const id = pv(c.id, sc, root); return 'data' in c ? pdlViewOf(id, pv(c.data, sc, root)) : pdlView(id, c.key || c.ins || ''); }
     case 'stack': return '<div class="vstack">' + pvControls(c.items || [], sc, root) + '</div>';   /* 竖着叠的一列（底对齐）；子项位置变了时组件自己做过渡 */
     case 'jump': return '<button type="button" class="stream-latest" data-island="jump" data-flip' + htype + ' data-act="' + c.act + '"' + data + ' data-jump="1" data-tip="' + pvText(c.tip, sc, root) + '">' + icon(c.icon || 'latest', 14) + pvText(c.label, sc, root) + '</button>';   /* 跳到底部：离底部远时才显示——纯 CSS，按消息流的滚动时间线 */
     case 'notices': return noticeList(c.items.slot ? pdlSlotItems(c.items.slot).concat(pvList(c.items.from, sc, root)) : pvList(c.items, sc, root), c.key || 'notices', htype);   /* 提示：slot 与 owner 使用同一轮换队列；多条时轮换，悬停暂停 */
@@ -980,7 +982,7 @@ Object.assign(PDL_BLOCKS, {
     const ls = b.lanes.map(function (l) { return { share: l.share || 0, scroll: !!l.scroll, html: pvControls(l.items, sc, root), name: l.name || '', align: ['center', 'end'].indexOf(l.align) >= 0 ? l.align : 'start', attach: l.attach === 'straddle' ? 'straddle' : 'above' }; });
     if (!ls.some(function (l) { return l.html; })) return '';   /* 没内容的道也占着它的列：别的道有没有内容，居中的那条都不挪 */
     if (b.key) { const want = pdlOrderOf(b.key, ls.map(function (l) { return l.name; })); ls.sort(function (x, y) { return want.indexOf(x.name) - want.indexOf(y.name); }); }   /* 有 key 的道组是容器：道在组内按用户的顺序排 */
-    return '<div class="lanes" data-island="lanes:' + (b.key || '') + '"' + (b.key ? ' data-ocontainer="' + h(b.key) + '"' : '') + ' style="--lanes:' + ls.map(function (l) { return l.share ? 'minmax(' + (l.scroll ? '0' : 'max-content') + ', ' + l.share + 'fr)' : 'fit-content(60%)'; }).join(' ')   /* 不滚动的道从不比内容窄；按内容定宽的中间道受限于容器比例，避免压扁两侧滚动道 */ + '">' +
+    return '<div class="lanes"' + (b.key ? ' data-ocontainer="' + h(b.key) + '"' : '') + ' style="--lanes:' + ls.map(function (l) { return l.share ? 'minmax(' + (l.scroll ? '0' : 'max-content') + ', ' + l.share + 'fr)' : 'fit-content(60%)'; }).join(' ')   /* 不滚动的道从不比内容窄；按内容定宽的中间道受限于容器比例，避免压扁两侧滚动道 */ + '">' +
       ls.map(function (l) { return '<div class="lane' + (l.scroll ? ' scroll-x' : '') + '" data-attach="' + l.attach + '" data-align="' + l.align + '"' + (l.name ? ' data-lane="' + l.name + '"' + (b.key ? ' data-okey="' + l.name + '"' + (S.editLayout ? ' data-edit="order"' : '') : '') : '') + '><div class="lane-in">' + l.html + '</div></div>'; }).join('') + '</div>';
   },
   /* 一排控件：items；或 left / right（右边的推到末尾），可以带片段 parts。角色见 PDL_ROLES.toolbar；什么都没有就不画 */
@@ -1319,7 +1321,7 @@ Object.assign(PDL_BLOCKS, {
     const e = pv(b.empty, sc, root);
     return '<div class="pop-list">' + (out || (e ? popEntry({ note: e }) : '')) + '</div>';
   },
-  view: function (b, sc, root) { const id = pv(b.id, sc, root); return 'data' in b ? pdlViewOf(id, pv(b.data, sc, root)) : pdlView(id); },   /* 显式数据只在子视图里成为根；未声明时沿用子视图自己的 VM，由 pdlView 统一收口 ctLeaf */
+  view: function (b, sc, root) { const id = pv(b.id, sc, root); return 'data' in b ? pdlViewOf(id, pv(b.data, sc, root)) : pdlView(id, b.key || b.ins || ''); },   /* 显式数据只在子视图里成为根；未声明时沿用子视图自己的 VM，由 pdlView 统一收口 ctLeaf */
   /* 按渲染类型画（类型 = 容器.子类型，见 pdlTyped）：插槽里取最长的已登记、可用的前缀的模板；模板可以带自己的视图模型（收到这一项的数据，返回它要画的）；
      一个都没有就画块自己的 blocks（宿主的默认画法）——插件不在时，内容照样按宿主的容器画出来 */
   typed: function (b, sc, root) {

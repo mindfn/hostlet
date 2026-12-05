@@ -81,7 +81,7 @@ let PDL_NODE_IX = null;
 function pdlNodeIndex() {
   if (PDL_NODE_IX) return PDL_NODE_IX;
   const ix = {}, put = function (id, n) { if (id && !ix[id]) ix[id] = n; };
-  const walk = function (x) { if (!x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(walk); return; } put(x.id || x.key, x); Object.keys(x).forEach(function (k) { if (x[k] && typeof x[k] === 'object') walk(x[k]); }); };
+  const walk = function (x) { if (!x || typeof x !== 'object') return; if (Array.isArray(x)) { x.forEach(walk); return; } put(pdlNodeId(x), x); Object.keys(x).forEach(function (k) { if (x[k] && typeof x[k] === 'object') walk(x[k]); }); };
   walk(pdlTree());
   Object.keys(PDL_ROOTS).forEach(function (kind) { const reg = PDL_ROOTS[kind](); Object.keys(reg).forEach(function (rid) { put(rid, reg[rid]); walk(reg[rid]); }); });
   return (PDL_NODE_IX = ix);

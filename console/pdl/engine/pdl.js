@@ -303,7 +303,7 @@ function pdlInsertsApply() {
   }, []).sort(function (a, b) { return (a.ins.priority || 100) - (b.ins.priority || 100); });
   all.forEach(function (x) {
     const pk = x.pk, ins = x.ins, ref = 'plugin:' + pk + '/' + ins.id;
-    const node = Object.assign({}, ins.node, { ins: ref, key: ref, id: ref, plugin: pk });
+    const node = Object.assign({}, ins.node, { ins: ref, key: ref, plugin: pk }, ins.node.type ? null : { id: ref });
     const tree = pdlTreeIndex(), mine = tree.filter(function (e) { return e.node.ref === ref && e.list; });
     if (mine.length) { mine.forEach(function (e) { const own = Object.assign({}, e.node); delete own.ref; e.list.splice(e.list.indexOf(e.node), 1, Object.assign(pdlClone(node), own)); }); return; }   /* 用户放过它：放在用户放的地方，用户改的属性（隐藏、格子、名字、开到哪）照旧 */
     if (pdlInsertOne(tree, ins, node)) return;

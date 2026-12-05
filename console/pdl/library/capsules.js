@@ -16,7 +16,7 @@ function capsule(o) {
   /* 有多个操作时，让头像和行尾按钮各自接受键盘焦点；点文字仍执行打开动作。 */
   const leadButton = o.act && o.actions;
   const lead = leadButton ? '<button type="button" class="cap-lead"' + action + tip + '>' + o.lead + '</button>' : '<span class="cap-lead">' + o.lead + '</span>';
-  return '<div class="cap' + (o.dir === 'left' ? ' cap-left' : '') + (o.cls ? ' ' + o.cls : '') + '"' + (o.style ? ' style="' + o.style + '"' : '') + action + (leadButton ? '' : ' tabindex="0"' + (o.act ? ' role="button"' : '') + tip) + '>' +
+  return '<div class="cap' + (o.dir === 'left' ? ' cap-left' : '') + (o.cls ? ' ' + o.cls : '') + '"' + (o.uk ? ' data-uk="' + h(o.uk) + '"' : '') + (o.style ? ' style="' + o.style + '"' : '') + action + (leadButton ? '' : ' tabindex="0"' + (o.act ? ' role="button"' : '') + tip) + '>' +
     '<span class="cap-pill">' + lead + (body ? '<span class="cap-x">' + body + '</span>' : '') + '</span></div>';
 }
 
@@ -26,15 +26,22 @@ function capsule(o) {
    展开的层浮在上面（浮层层级），可以盖住旁边的元素；静止时按正常排版占位，不和邻居重叠。size：s（消息下面）| m（输入框上） */
 function capStack(items, o) {
   o = o || {}; if (!items.length) return '';
+  const esc = function (s) { return String(s).replace(/%/g, '%25').replace(/#/g, '%23'); };
+  const seen = Object.create(null);
   return '<span class="rstack' + (o.dir === 'left' ? ' end' : '') + (o.size === 'm' ? ' m' : '') + '" style="--n:' + items.length + '"' + (o.label ? ' aria-label="' + h(o.label) + '"' : '') + '><span class="rstack-in">' +
-    items.map(function (it, i) { return capsule(Object.assign({}, it, { dir: o.dir, style: (it.style ? it.style + ';' : '') + '--z:' + (o.dir === 'left' ? items.length - i : i + 1) })); }).join('') + '</span></span>';
+    items.map(function (it, i) {
+      const base = it.uk != null ? 'u:' + esc(it.uk) : it.key != null ? 'cap:' + esc(it.key) : 'cap:idx#' + i;
+      const n = seen[base] = (seen[base] || 0) + 1;
+      const uk = n > 1 ? base + '#' + n : base;
+      return capsule(Object.assign({}, it, { uk: uk, dir: o.dir, style: (it.style ? it.style + ';' : '') + '--z:' + (o.dir === 'left' ? items.length - i : i + 1) }));
+    }).join('') + '</span></span>';
 }
 
 /* 横向滚动道里的胶囊（组件库）：道会裁掉展开层，所以悬停时把胶囊本体（.cap-pill）作为 popover 显示在顶层，锚在自己的胶囊上——节点不搬、不留占位。
    展开态是胶囊本体上的 data-hot（指针在上面），展开 / 收起的过渡照常由样式驱动；离开后去掉 data-hot（样式里收起先停 --reveal-hold），收完再退出顶层。
    最后悬停的在最上层（重新进入顶层）。悬停中的胶囊按位置键（loopKey，和节拍同一个）记在 CAP_HOT，收回的计时按键找到当时的那个胶囊。
    整页重画把节点移出过文档时浏览器会关掉它的顶层状态（不发事件）：没在顶层的本体就是普通的胶囊本体（样式不藏它），指针一动就重新进入顶层 */
-const CAP_TOP = '.scroll-x .cap', CAP_HOT = {};   /* 位置键 → 收回的计时（0 = 指针还在上面） */
+const CAP_TOP = '.scroll-x .cap', CAP_HOT = new WeakMap(), CAP_LIFTED = new Set();   /* 按胶囊节点本身记收回计时（不依赖兄弟序号，前插/删除不丢目标） */
 function capPill(cap) { return cap && cap.querySelector(':scope > .cap-pill'); }
 /* 普通胶囊伸到滚动区的可见边；进入顶层的胶囊伸到视口边。 */
 function capFit(cap) {
@@ -44,26 +51,57 @@ function capFit(cap) {
   const room = cap.classList.contains('cap-left') ? right - Math.max(0, bounds.left) : Math.min(viewport, bounds.right) - left;
   pill.style.setProperty('--cap-room', Math.max(0, room) + 'px');
 }
+function capClearTimer(cap) {
+  const t = CAP_HOT.get(cap);
+  if (t) clearTimeout(t);
+  CAP_HOT.delete(cap);
+}
 function capLeave(cap) {
-  const k = loopKey(cap), pl = capPill(cap);
+  const pl = capPill(cap); if (!pl) return;
   pl.removeAttribute('data-hot');
-  clearTimeout(CAP_HOT[k]);
-  CAP_HOT[k] = setTimeout(function () { delete CAP_HOT[k]; const c = capFind(k); if (c && !c.contains(document.activeElement)) capOff(c); }, ms('--reveal-hold') + ms('--dur-med'));
+  capClearTimer(cap);
+  CAP_HOT.set(cap, setTimeout(function () {
+    CAP_HOT.delete(cap);
+    if (!cap.isConnected || !cap.contains(document.activeElement)) capOff(cap);
+  }, ms('--reveal-hold') + ms('--dur-med')));
 }
 function capLift(cap, hot) {
   const pl = capPill(cap); if (!pl) return;
+  capClearTimer(cap);
+  CAP_HOT.set(cap, 0);
+  CAP_LIFTED.add(cap);
   if (pl.matches(':popover-open')) pl.hidePopover();   /* 已经在顶层：重新进入，升到最上面 */
   pl.setAttribute('popover', 'manual'); pl.showPopover();
   pl.toggleAttribute('data-hot', hot);
 }
-function capOff(cap) { const pl = capPill(cap); if (!pl) return; pl.removeAttribute('data-hot'); if (pl.matches(':popover-open')) pl.hidePopover(); pl.removeAttribute('popover'); }
-function capFind(k) { return Array.prototype.find.call(document.querySelectorAll(CAP_TOP), function (c) { return loopKey(c) === k; }); }
+function capOff(cap) {
+  capClearTimer(cap);
+  CAP_LIFTED.delete(cap);
+  const pl = capPill(cap); if (!pl) return;
+  pl.removeAttribute('data-hot');
+  if (pl.matches(':popover-open')) pl.hidePopover();
+  pl.removeAttribute('popover');
+}
+if (typeof attrKeep === 'function') attrKeep(function (live, next) {
+  if (!live.classList || !live.classList.contains('cap-pill') || !live.hasAttribute('popover')) return;
+  next.setAttribute('popover', live.getAttribute('popover'));
+  if (live.hasAttribute('data-hot')) next.setAttribute('data-hot', '');
+  const room = live.style && live.style.getPropertyValue ? live.style.getPropertyValue('--cap-room') : '';
+  if (room) next.style.setProperty('--cap-room', room);
+});
+if (typeof PAINT_SYNC !== 'undefined' && Array.isArray(PAINT_SYNC)) PAINT_SYNC.push(function () {
+  CAP_LIFTED.forEach(function (cap) {
+    if (!cap.isConnected) { capClearTimer(cap); CAP_LIFTED.delete(cap); return; }
+    const pl = capPill(cap);
+    if (!pl || !pl.hasAttribute('popover')) { capClearTimer(cap); CAP_LIFTED.delete(cap); return; }
+    capFit(cap);
+  });
+});
 document.addEventListener('pointerover', function (e) {
   if (e.target.closest && e.target.closest('.edit-layout')) return;   /* 编辑布局是只读的：悬停不展开（看 body 上的 edit-layout） */
   const cap = e.target.closest ? e.target.closest('.cap') : null; if (!cap || cap.contains(e.relatedTarget)) return;
   capFit(cap);
   if (!cap.matches(CAP_TOP)) return;
-  const k = loopKey(cap); clearTimeout(CAP_HOT[k]); CAP_HOT[k] = 0;
   capLift(cap, true);
 });
 document.addEventListener('pointerout', function (e) {
@@ -90,7 +128,7 @@ window.addEventListener('resize', function () {
   document.querySelectorAll('.cap:is(:hover, :focus-within, .tap-on, .rstack.tap-on .tap-cap, :has(> .cap-pill:is([data-hot], :focus-within)))').forEach(capFit);
 });
 /* 指针点了展开层里的东西：动作照常执行，展开层立刻收回；键盘可继续走到下一个操作。 */
-document.addEventListener('click', function (e) { const cap = e.target.closest ? e.target.closest(CAP_TOP) : null; if (!cap || !e.detail) return; const k = loopKey(cap); setTimeout(function () { clearTimeout(CAP_HOT[k]); delete CAP_HOT[k]; const c = capFind(k); if (c) capOff(c); }, 0); });
+document.addEventListener('click', function (e) { const cap = e.target.closest ? e.target.closest(CAP_TOP) : null; if (!cap || !e.detail) return; setTimeout(function () { capOff(cap); }, 0); });
 
 /* ───────── 消息卡片（msgFrame）：消息流里每条消息的外壳，组件库组件 ─────────
    节点模板只绑定字段、给出正文块；外壳的结构只在这里：

@@ -12170,3 +12170,255 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
     { method: 'DELETE', path: '/api/notices/muted/nmt_9' },
   ]);
 });
+
+test('PDL control containers support plugin view inserts, keyed capsule stacks, message body anchors, and explicit plugin ui contract', async () => {
+  // 1. Universal container anchors in theme.json & CSS rules
+  const lanes = pdl.views['chat.composer'].blocks[0].blocks[0].lanes;
+  assert.deepEqual(lanes.map((l: { key?: string }) => l.key), ['composer.run', 'composer.notice', 'composer.end']);
+  assert.ok(pdl.nodes['chat.node/peer'].body.some((b: { key?: string; type?: string }) => b.type === 'box' && b.key === 'chat.msg.body'));
+  assert.ok(pdl.nodes['chat.node/typing'].body.some((b: { key?: string; type?: string }) => b.type === 'box' && b.key === 'chat.msg.body'));
+
+  const composerCss = read('pdl/library/css/composer-top.css');
+  assert.match(composerCss, /\.lanes:not\(:has\([^\n]*\.vw-view:not\(:empty\)[^\n]*\)\)\s*\{\s*display:\s*none;\s*\}/);
+
+  // 2. Keyed capStack & non-island lanes + pvControl view inserts into composer.run and chat.msg.body
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/capsules.js', 'pdl/library/page.js', 'pdl/library/message.js', 'pdl/library/tabs.js', 'pdl/library/blocks.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, JSON.parse(JSON.stringify(pdl.views)));
+    Object.assign(PDL_NODES, JSON.parse(JSON.stringify(pdl.nodes)));
+    PDL_SLOTS['chat.msg'] = pdlClone(pdl.slots['chat.msg']);
+    HL.owner = { id: 'owner', name: 'lang' };
+    HL.members = [{ id: 'dex', name: 'Dex', handle: '@dex', tint: 2, enabled: true }];
+    fixtureTopics([{ id: 'top_a', title: 'Alpha', tags: ['t1'], archivedAt: null }, { id: 'top_b', title: 'Beta', tags: [], archivedAt: null }]);
+    HL.topic = { id: 'top_a', chatView: 'floors', messages: [
+      { id: 'msg_1', seq: 1, from: { kind: 'member', id: 'dex' }, content: 'one', createdAt: 1000 },
+      { id: 'msg_2', seq: 2, from: { kind: 'member', id: 'dex' }, content: 'two', createdAt: 2000 },
+    ], live: {}, unread: [], turns: {}, draft: {}, draftTargets: {}, text: '', topicRefs: [], attach: [], before: null, more: false, expandedRetries: new Set(), expandedFloors: new Set() };
+    S.route = 'chat'; S.panel = 'run';
+    globalThis.__uiEvents = [];
+    globalThis.__navGo = [];
+    globalThis.__openCalls = [];
+    const origHlGo = A.hlGo, origGo = go;
+    A.hlGo = function (d) { globalThis.__navGo.push(d?.a); };
+    go = function (page, args) { globalThis.__openCalls.push({ page, args }); };
+
+    const frag = {
+      ns: 'demoPlug',
+      views: {
+        'demo.composer': {
+          vm: 'plugin:demo/composer',
+          blocks: [{ type: 'capsules', from: '$.items', label: 'Demo' }],
+        },
+        'demo.msgState': {
+          vm: 'plugin:demo/msgState',
+          inputVm: true,
+          bare: true,
+          blocks: [{ type: 'text', variant: 'meta', text: '$.badge', when: '$.badge' }],
+        },
+      },
+      inserts: [
+        { id: 'run-cap', anchor: 'composer.run', at: 'inside', node: { type: 'view', id: 'demo.composer' } },
+        { id: 'end-cap', anchor: 'composer.end', at: 'inside', node: { type: 'view', id: 'demo.composer' } },
+        { id: 'msg-body', anchor: 'chat.msg.body', at: 'inside', node: { type: 'view', id: 'demo.msgState', data: '@' } },
+      ],
+    };
+    globalThis.__pluginLoads = [];
+    ENGINE_PARTS.pluginLoad = function (pk) { globalThis.__pluginLoads.push(pk); return Promise.resolve({}); };
+    S.plugins['demo'] = { installed: true, on: true };
+    PLUG_INDEX.set('demo', { name: 'demo', revision: '1', enabled: true, routes: [] });
+    pdlRegister(frag, 'demo', S.plugins['demo']);
+    PDL_PLUGIN_LOADED['demo'] = Promise.resolve();
+    globalThis.__demoItems = [];
+    globalThis.__demoMsgBadge = {};
+    globalThis.__demoUi = null;
+    hlPluginBind('demo', PLUG_INDEX.get('demo'), {
+      default(ui) {
+        globalThis.__demoUi = ui;
+        ui.onTopicChange((next, prev) => globalThis.__uiEvents.push({ next, prev }));
+        return {
+          models: {
+            composer: () => ({ items: globalThis.__demoItems }),
+            msgState: (ctx) => ({ badge: globalThis.__demoMsgBadge[ctx?.mid] || '' }),
+          },
+        };
+      },
+    });
+  `);
+
+  // Verify lanes renders without data-island, includes empty vw-view placeholders, and disambiguates multi-mounted views
+  const lanesEmptyHtml = nav.run(`(() => {
+    ctBegin();
+    const out = pdlViewOf('chat.composer', {
+      composerKey: 'c1', lanes: true, runners: [], jobRunners: [], notices: [], showJump: false,
+      text: '', placeholder: '', hasReferences: false, compose: true, on: {},
+    });
+    ctEnd(new Set());
+    return out;
+  })()`) as string;
+  assert.doesNotMatch(lanesEmptyHtml, /data-island="lanes:/);
+  assert.match(lanesEmptyHtml, /class="lanes"/);
+  assert.match(lanesEmptyHtml, /data-pv="view:demo\.composer@:#plugin:demo\/run-cap"/);
+  assert.match(lanesEmptyHtml, /data-pv="view:demo\.composer@:#plugin:demo\/end-cap"/);
+
+  // Verify unkeyed duplicate mounts also receive distinct data-pv keys via CT_SEEN
+  const dupUnkeyed = nav.run(`(() => {
+    ctBegin();
+    const out = pdlView('demo.composer') + pdlView('demo.composer');
+    ctEnd(new Set());
+    return out;
+  })()`) as string;
+  assert.match(dupUnkeyed, /data-pv="view:demo\.composer@:"/);
+  assert.match(dupUnkeyed, /data-pv="view:demo\.composer@:~2"/);
+
+  // Verify capStack escapes separator so duplicate keys never steal explicit keys (e.g. deleting 2nd 'x' keeps 'x#2' stable)
+  const collisionUks1 = Array.from((nav.run(`capStack([
+    { key: 'x', lead: 'a' }, { key: 'x', lead: 'b' }, { key: 'x#2', lead: 'c' },
+  ], { size: 'm' })`) as string).matchAll(/data-uk="([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(collisionUks1, ['cap:x', 'cap:x#2', 'cap:x%232']);
+  const afterDeleteMid = Array.from((nav.run(`capStack([
+    { key: 'x', lead: 'a' }, { key: 'x#2', lead: 'c' },
+  ], { size: 'm' })`) as string).matchAll(/data-uk="([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(afterDeleteMid, ['cap:x', 'cap:x%232']);
+  assert.equal(afterDeleteMid[1], collisionUks1[2], 'explicit x#2 keeps identical data-uk after removing duplicate x');
+  const collisionUks2 = Array.from((nav.run(`capStack([
+    { key: 'x#2', lead: 'a' }, { key: 'x', lead: 'b' }, { key: 'x', lead: 'c' }, { key: 'x%232', lead: 'd' },
+  ], { size: 'm' })`) as string).matchAll(/data-uk="([^"]+)"/g), (m) => m[1]);
+  assert.equal(collisionUks2.length, 4);
+  assert.equal(new Set(collisionUks2).size, 4);
+
+  // Add 2 capsules with same who + different keys and verify keyed rstack-in with deduplicated data-uk
+  nav.run(`globalThis.__demoItems = [
+    { key: 'j1', who: 'dex', state: 'running 1' },
+    { key: 'j2', who: 'dex', state: 'running 2' },
+  ];`);
+  const lanesFilledHtml = nav.run(`pdlViewOf('chat.composer', {
+    composerKey: 'c1', lanes: true, runners: [{ who: 'dex', state: 'thinking', mid: 'msg_1' }], jobRunners: [], notices: [], showJump: false,
+    text: '', placeholder: '', hasReferences: false, compose: true, on: {},
+  })`) as string;
+  assert.match(lanesFilledHtml, /<span class="rstack-in">/);
+  assert.match(lanesFilledHtml, /data-uk="cap:dex:msg_1"/);
+  assert.match(lanesFilledHtml, /data-uk="cap:j1"/);
+  assert.match(lanesFilledHtml, /data-uk="cap:j2"/);
+
+  // Verify explicit ui contract snapshots & actions
+  const contract = JSON.parse(nav.run(`JSON.stringify({
+    topic: globalThis.__demoUi.topic(),
+    topicById: globalThis.__demoUi.topicById('top_b')?.title,
+    topicsCount: globalThis.__demoUi.topics().length,
+    memberName: globalThis.__demoUi.member('dex')?.name,
+    membersCount: globalThis.__demoUi.members().length,
+    ownerName: globalThis.__demoUi.owner()?.name,
+    route: globalThis.__demoUi.route(),
+    hasIcon: /<svg/.test(globalThis.__demoUi.icon('wrench', 14)),
+  })`) as string);
+  assert.equal(contract.topic.id, 'top_a');
+  assert.equal(contract.topic.title, 'Alpha');
+  assert.equal(contract.topicById, 'Beta');
+  assert.equal(contract.topicsCount, 2);
+  assert.equal(contract.memberName, 'Dex');
+  assert.equal(contract.membersCount, 1);
+  assert.equal(contract.ownerName, 'lang');
+  assert.deepEqual(contract.route, { route: 'chat', tab: 'run', topicId: 'top_a' });
+  assert.equal(contract.hasIcon, true);
+
+  await nav.run(`(async () => {
+    globalThis.__demoUi.go('#chat-top_b');
+    globalThis.__demoUi.open('plans', { tab: 'all' });
+    globalThis.__dlgErrors = [];
+    const origDlgError = typeof dlgError === 'function' ? dlgError : null;
+    dlgError = function (msg) { globalThis.__dlgErrors.push(msg); };
+
+    // 1. Active plugin + matching dialog: resolve closes dialog
+    const d1 = { title: 'D1' };
+    S.dialog = d1;
+    globalThis.__saveReturn = globalThis.__demoUi.save(Promise.resolve('ok'));
+    await Promise.resolve(); await Promise.resolve();
+    globalThis.__saveClosedD1 = S.dialog === null;
+
+    // 2. Active plugin + matching dialog: reject reports error on D1
+    const dErr = { title: 'DErr' };
+    S.dialog = dErr;
+    globalThis.__demoUi.save(Promise.reject(new Error('boom')));
+    await Promise.resolve(); await Promise.resolve();
+    globalThis.__saveErrStillOpen = S.dialog === dErr;
+
+    // 3. Disposing a plugin mid-save ignores AbortError and does not pollute a subsequently opened dialog
+    const reg2 = { name: 'demo2', revision: '1', routes: [] };
+    let ui2 = null;
+    hlPluginBind('demo2', reg2, { default(ui) { ui2 = ui; return {}; } });
+    const dPlugin = { title: 'PluginDialog' }, dOther = { title: 'OtherDialog' };
+    S.dialog = dPlugin;
+    let rejectInFlight;
+    const inFlight = new Promise((_, rej) => { rejectInFlight = rej; });
+    ui2.save(inFlight);
+    reg2.dispose();
+    S.dialog = dOther;
+    rejectInFlight(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
+    await Promise.resolve(); await Promise.resolve();
+    globalThis.__otherDialogKept = S.dialog === dOther;
+    S.dialog = null;
+    if (origDlgError) dlgError = origDlgError;
+  })()`);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__navGo)') as string), ['#chat-top_b']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__openCalls)') as string), [{ page: 'plans', args: { tab: 'all' } }]);
+  assert.equal(nav.run('globalThis.__saveReturn'), false);
+  assert.equal(nav.run('globalThis.__saveClosedD1'), true);
+  assert.equal(nav.run('globalThis.__saveErrStillOpen'), true);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__dlgErrors)') as string), ['boom']);
+  assert.equal(nav.run('globalThis.__otherDialogKept'), true);
+
+  // Verify unloaded plugin view guard in pdlViewOf triggers pluginLoad and returns empty string without throwing
+  const lazyHtml = nav.run(`
+    PDL_PLUGIN_FRAGS['lazy'] = { views: { 'lazy.stub': { plugin: 'lazy' } } };
+    PDL_VIEWS['lazy.stub'] = { plugin: 'lazy' };
+    pdlViewOf('lazy.stub', { mid: 'msg_1' });
+  `) as string;
+  assert.equal(lazyHtml, '');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__pluginLoads)') as string), ['lazy']);
+
+  // Verify touchMessage invalidates ONLY the targeted message fingerprint while preserving job readiness fields (startedAt/status/readyAt)
+  nav.run(`HL.topic.run = { liveByMessage: new Map([['msg_2', { startedAt: 100, status: 'starting', readyAt: null }]]) };`);
+  const sigsBefore = JSON.parse(nav.run(`JSON.stringify([
+    hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map()),
+    hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[1] } }, new Map(), new Map(), new Map()),
+  ])`) as string);
+  nav.run(`HL.topic.run.liveByMessage.set('msg_2', { startedAt: 100, status: 'running', readyAt: 200 });`);
+  const sigAfterReady = nav.run(`hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[1] } }, new Map(), new Map(), new Map())`) as string;
+  assert.notEqual(sigAfterReady, sigsBefore[1], 'job status/readyAt transition updates message fingerprint');
+  nav.run(`globalThis.__demoMsgBadge['msg_2'] = '运行中 · 3s'; globalThis.__demoUi.touchMessage('top_a', 'msg_2');`);
+  const sigsAfter = JSON.parse(nav.run(`JSON.stringify([
+    hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map()),
+    hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[1] } }, new Map(), new Map(), new Map()),
+  ])`) as string);
+  assert.equal(sigsAfter[0], sigsBefore[0], 'untouched message keeps identical signature');
+  assert.notEqual(sigsAfter[1], sigAfterReady, 'touched message updates signature');
+
+  const msg2Html = nav.run(`pvNode(PDL_NODES['chat.node/peer'], {
+    mid: 'msg_2', who: { name: 'Dex' }, from: { kind: 'member', id: 'dex' }, time: '12:00', segs: [], actx: {},
+  }, {})`) as string;
+  assert.match(msg2Html, /运行中 · 3s/);
+
+  // Verify onTopicChange fires on topic switch and stops after dispose
+  nav.run(`
+    fetch = () => new Promise(() => {});
+    HL.topic = { ...HL.topic, id: 'top_a' };
+    RENDER_AFTER.forEach(function (f) { f(); });
+    HL.topic = { ...HL.topic, id: 'top_b' };
+    RENDER_AFTER.forEach(function (f) { f(); });
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__uiEvents)') as string).slice(-1), [
+    { next: 'top_b', prev: 'top_a' },
+  ]);
+
+  // Verify dispose unsubscribes onTopicChange and blocks stale render/touchMessage calls
+  nav.run(`
+    PLUG_INDEX.get('demo').dispose();
+    HL.topic = { ...HL.topic, id: 'top_a' };
+    RENDER_AFTER.forEach(function (f) { f(); });
+  `);
+  assert.equal(JSON.parse(nav.run('JSON.stringify(globalThis.__uiEvents)') as string).at(-1).next, 'top_b', 'disposed plugin no longer receives onTopicChange');
+  const verBeforeStale = nav.run(`hlMsgPluginVer('top_a', 'msg_2')`);
+  nav.run(`globalThis.__demoUi.touchMessage('top_a', 'msg_2');`);
+  assert.equal(nav.run(`hlMsgPluginVer('top_a', 'msg_2')`), verBeforeStale, 'disposed plugin cannot touch messages');
+});

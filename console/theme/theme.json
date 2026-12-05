@@ -4498,6 +4498,7 @@
         "when": "$.lanes",
         "lanes": [
          {
+          "key": "composer.run",
           "share": 1,
           "scroll": true,
           "name": "run",
@@ -4565,6 +4566,7 @@
           ]
          },
          {
+          "key": "composer.notice",
           "share": 0,
           "name": "notice",
           "align": "center",
@@ -4590,6 +4592,7 @@
           ]
          },
          {
+          "key": "composer.end",
           "share": 1,
           "scroll": true,
           "name": "balance",
@@ -9256,6 +9259,11 @@
       ]
      },
      {
+      "type": "box",
+      "key": "chat.msg.body",
+      "blocks": []
+     },
+     {
       "type": "typed",
       "slot": "chat.card",
       "of": "@card.kind",
@@ -9581,6 +9589,11 @@
         }
        }
       ]
+     },
+     {
+      "type": "box",
+      "key": "chat.msg.body",
+      "blocks": []
      },
      {
       "type": "component",
