@@ -232,3 +232,89 @@ test('only addressed items carry full bodies; references and recent messages can
   assert.ok(next.includes(mine.content), 'a referenced message that is itself addressed still gets its full text');
   await t.close();
 });
+
+test('turn.init dynamically injects configurable long-floor split reminder only on existing long floors', async () => {
+  const { t, topic, ann, bob, owner, say, turn } = await scene();
+  const base = t.host.url;
+
+  // Verify prompt plugin manifest config declaration and defaults (rendered directly in #plugins/prompt)
+  const cfgRes = await fetch(`${base}/api/config?scope=plugin:prompt`);
+  assert.equal(cfgRes.status, 200);
+  const cfg = await cfgRes.json() as { groups: { scope: string; fields: { key: string; default?: unknown; value?: unknown; presets?: number[]; registration?: string }[] }[] };
+  const promptGroup = cfg.groups.find((g) => g.scope === 'plugin:prompt');
+  assert.ok(promptGroup, 'plugin:prompt config group should be declared');
+  const warnAtField = promptGroup.fields.find((f) => f.key === 'floorWarnAt');
+  const warnTextField = promptGroup.fields.find((f) => f.key === 'floorWarnText');
+  assert.equal(warnAtField?.default, 25);
+  assert.equal(warnAtField?.registration, 'manifest');
+  assert.deepEqual(warnAtField?.presets, [0, 15, 25, 40, 60]);
+  assert.equal(warnTextField?.default, '');
+  assert.equal(warnTextField?.registration, 'manifest');
+
+  const setPromptConfig = async (updates: Record<string, unknown>) => {
+    const res = await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ scope: 'plugin:prompt', updates }),
+    });
+    assert.equal(res.status, 200);
+  };
+
+  // 1. Short floor (< default 25): zero extra injection
+  const head = say({ from: owner, content: '长楼测试楼主' });
+  let last = head;
+  for (let i = 1; i <= 24; i++) {
+    last = say({ from: owner, to: [ann.id], content: `第 ${i} 条回复`, thread: head.id, replyTo: last.id });
+  }
+  // Scoped shadow reply inside the floor must not count toward a public turn's floor reply total
+  t.messages.publish({
+    topicId: topic.id,
+    from: { kind: 'member', id: bob.id },
+    to: [ann.id],
+    content: '私密侧带消息',
+    thread: head.id,
+    replyTo: last.id,
+    visibility: 'shadow',
+  });
+  const under = await turn({ messages: [last], addressed: [last], reply: { replyTo: last.id, thread: head.id } });
+  assert.doesNotMatch(under, /\[长楼提醒\]/);
+
+  // 2. Reaching default threshold (25 published public replies): dynamic zh reminder injected right after head
+  const twentyFifth = say({ from: owner, to: [ann.id], content: '第 25 条回复', thread: head.id, replyTo: last.id });
+  const atThreshold = await turn({ messages: [twentyFifth], addressed: [twentyFifth], reply: { replyTo: twentyFifth.id, thread: head.id } });
+  const lines = atThreshold.split('\n');
+  assert.match(lines[0]!, /^\[本批 1 条给你\] 默认回复落在.*那一楼。$/);
+  assert.match(lines[1]!, /^\[长楼提醒\] 本楼已有 25 条回复。.*不带 replyTo 的 post_message/);
+
+  // 3. Append on the same long floor, main-line turn, and opening a new floor do NOT inject
+  const appended = await turn({ messages: [twentyFifth], addressed: [twentyFifth], append: true, reply: { replyTo: twentyFifth.id, thread: head.id } });
+  assert.doesNotMatch(appended, /\[长楼提醒\]/);
+  const mainMsg = say({ from: owner, to: [ann.id], content: '主线新话题' });
+  const mainTurn = await turn({ messages: [mainMsg], addressed: [mainMsg] });
+  assert.doesNotMatch(mainTurn, /\[长楼提醒\]/);
+  const openTurn = await turn({ messages: [mainMsg], addressed: [mainMsg], reply: { replyTo: mainMsg.id, thread: mainMsg.id } });
+  assert.doesNotMatch(openTurn, /\[长楼提醒\]/);
+
+  // 4. English default template
+  t.host.runtime.get('i18n').setLang('en');
+  const enLong = await turn({ messages: [twentyFifth], addressed: [twentyFifth], reply: { replyTo: twentyFifth.id, thread: head.id } });
+  assert.match(enLong.split('\n')[1]!, /^\[Long floor\] This floor already has 25 replies\. .*post_message without replyTo/);
+  t.host.runtime.get('i18n').setLang('zh');
+
+  // 5. Custom floorWarnText with {count} substitution + lowering floorWarnAt takes effect immediately
+  await setPromptConfig({ floorWarnAt: 10, floorWarnText: '自定义长楼提示：当前 {count} 条（{count}）请考虑新开主线。' });
+  const customOut = await turn({ messages: [twentyFifth], addressed: [twentyFifth], reply: { replyTo: twentyFifth.id, thread: head.id } });
+  assert.equal(customOut.split('\n')[1], '自定义长楼提示：当前 25 条（25）请考虑新开主线。');
+
+  // 6. Setting floorWarnAt = 0 disables the reminder completely
+  await setPromptConfig({ floorWarnAt: 0 });
+  const disabledOut = await turn({ messages: [twentyFifth], addressed: [twentyFifth], reply: { replyTo: twentyFifth.id, thread: head.id } });
+  assert.doesNotMatch(disabledOut, /自定义长楼提示|\[长楼提醒\]/);
+
+  // 7. Clearing floorWarnText restores built-in template
+  await setPromptConfig({ floorWarnAt: 25, floorWarnText: '' });
+  const restoredOut = await turn({ messages: [twentyFifth], addressed: [twentyFifth], reply: { replyTo: twentyFifth.id, thread: head.id } });
+  assert.match(restoredOut.split('\n')[1]!, /^\[长楼提醒\] 本楼已有 25 条回复。/);
+
+  await t.close();
+});

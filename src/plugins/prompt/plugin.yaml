@@ -1,2 +1,33 @@
 pluginId: prompt
 foundation: true
+configuration:
+  - key: floorWarnAt
+    kind: number
+    label:
+      default: 长楼提醒条数
+      translations:
+        zh: 长楼提醒条数
+        en: Long-floor reminder threshold
+    description:
+      default: 同一楼已落库回复达到此条数时，在回合输入动态附带一句新开楼语义判断提醒；设为 0 关闭。
+      translations:
+        zh: 同一楼已落库回复达到此条数时，在回合输入动态附带一句新开楼语义判断提醒；设为 0 关闭。
+        en: Append a dynamic split-floor hint in turn input once a floor reaches this many published replies. Set to 0 to disable.
+    default: 25
+    minimum: 0
+    unit: items
+    integer: true
+    presets: [0, 15, 25, 40, 60]
+  - key: floorWarnText
+    kind: string
+    label:
+      default: 长楼提醒自定义文案
+      translations:
+        zh: 长楼提醒自定义文案
+        en: Custom long-floor reminder text
+    description:
+      default: 留空使用内置默认中英文提醒模板；支持 {count} 占位符代入当前楼内回复数。
+      translations:
+        zh: 留空使用内置默认中英文提醒模板；支持 {count} 占位符代入当前楼内回复数。
+        en: Leave empty to use the built-in reminder template. Supports {count} for the current reply count in this floor.
+    default: ''
