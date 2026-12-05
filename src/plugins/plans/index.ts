@@ -51,7 +51,7 @@ function runsOutBeforeReset(used: number, resetAt: number, burn: QuotaBurnWindow
   if (rate == null || rate <= 0) return;
   return (100 - used) * 3_600_000 / rate < resetAt - now;
 }
-type StartOptions = { topic?: string; title?: string; member?: string };
+type StartOptions = { topic?: string; title?: string; member?: string; parent?: string };
 type DocumentSource = { resource: string; section?: string };
 type Waiting = { on: string; why: string; since: number; after: number; requestAfter?: number; until?: number };
 
@@ -91,38 +91,38 @@ const stringValue = { type: 'string' } as const;
 const numberValue = { type: 'number' } as const;
 const textDetails = ['description', 'trigger', 'when', 'dependencies'] as const;
 const detailFields = {
-  description: { type: 'string', description: '整理后的目标、交付内容和已知条件' },
+  description: { type: 'string', description: '目标、交付内容和已知条件' },
   trigger: { type: 'string', description: '触发条件' },
-  when: { type: 'string', description: '计划什么时候做（ISO 日期时间），空字符串清空' },
+  when: { type: 'string', description: '什么时候做（ISO 日期时间），空字符串清空' },
   dependencies: { type: 'string', description: '依赖事项或规划地址' },
-  prerequisites: { ...array(stringValue), description: '前置规划编号列表。保存时替换依赖说明中的规划引用，保留其他文字。空列表清除规划引用' },
+  prerequisites: { ...array(stringValue), description: '前置规划编号列表；替换依赖说明里的规划引用，空列表清除' },
   suspended: { type: 'boolean', description: '是否暂时挂起' },
-  resumeAt: { type: 'string', description: '暂挂后的预定恢复时间（ISO 日期时间），到点自动解除暂挂并按规则接续；空字符串清空' },
+  resumeAt: { type: 'string', description: '暂挂后的恢复时间（ISO 日期时间），到点自动接续；空字符串清空' },
 } satisfies Record<string, Schema>;
 const dispatchField = {
   ...object({
-    mode: { type: 'string', enum: ['new', 'existing'], description: '执行时新建子主题，或在已有主题继续' },
+    mode: { type: 'string', enum: ['new', 'existing'], description: '新建子主题，或在已有主题继续' },
     topic: { type: 'string', description: 'existing 时的承接主题编号' },
     parent: { type: 'string', description: 'new 时的父主题编号，省略沿用规划归属' },
     member: { type: 'string', member: true, description: '承接成员，省略沿用主题的分派规则' },
   }, ['mode']),
-  description: '预设的执行安排。保存整份安排，执行时才创建主题和交办。',
+  description: '预设的执行安排；执行时才创建主题和交办',
 };
 const docField = {
   ...object({
-    resource: { type: 'string', description: '主题文档的规范资源地址，如 res:topic/top_…/summary.md 或 res:topic/top_…/artifacts/rfc.md' },
-    section: { type: 'string', description: '可选的章节标题或定位文字' },
+    resource: { type: 'string', description: '文档资源地址，如 res:topic/top_…/summary.md' },
+    section: { type: 'string', description: '章节标题或定位文字' },
   }, ['resource']),
   description: '文档出处',
 };
 const waitingInput = {
   ...object({
-    on: { type: 'string', member: true, description: '正在等的成员或机主（允许登记已停用或额度受限的成员）' },
-    why: { type: 'string', description: '一句话说明在等什么，例如待复核合入、等额度恢复或待机主验收' },
-    until: { type: 'string', description: '可选：预期恢复或到期时间（ISO 日期时间）；省略且对方额度受限时，自动读取其额度重置时间' },
+    on: { type: 'string', member: true, description: '在等的成员或机主' },
+    why: { type: 'string', description: '在等什么，一句话' },
+    until: { type: 'string', description: '预期恢复时间（ISO 日期时间）；省略且对方额度受限时自动取其重置时间' },
   }, ['on', 'why']),
   type: ['object', 'null'],
-  description: '声明当前承接的卡点。填 null 清除，等待起点由宿主记录。',
+  description: '声明当前卡点；null 清除',
 } satisfies Schema;
 type Details = Pick<Plan, typeof textDetails[number] | 'suspended' | 'resumeAt'> & { prerequisites?: string[] };
 function editDetails(plan: Plan, input: Details) {
@@ -838,6 +838,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const doc = documentSource(plan.from.doc);
         sources.push(`${doc.url ? link(doc.label, doc.url) : doc.label}，资源地址 ${plan.from.doc.resource}`);
       }
+      // What earlier rounds already did on this plan: the new assignee reads them instead of redoing them.
+      const startedBefore = plan.trail.findLast((step) => step.what === 'started' && (step.assignee || step.where));
+      const progress = startedBefore && plan.trail.findLast((step) => step.at > startedBefore.at && step.where
+        && (step.what === 'checked' || step.what === 'waiting' || step.what === 'continued'));
+      const followup = startedBefore
+        ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${startedBefore.where ? `，最近交办 ${link('交办', startedBefore.where)}` : ''}${progress ? `，最近进展 ${link('进展', progress.where!)}` : ''}；先读原楼和最近交单再动手，避免重做。`
+        : undefined;
       return {
         from,
         ...(memberId ? { targets: [memberId], requireRecipient: true } : {}),
@@ -845,6 +852,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         content: [
           `开始做一条规划：「${plan.title}」（${plan.id}）`,
           `- 它记在主题「${pathText(home.id)}」（${home.id}）里。`,
+          ...(followup ? [followup] : []),
           ...(plan.description ? [`- 任务：${plan.description}`] : []),
           ...(plan.trigger ? [`- 触发条件：${plan.trigger}`] : []),
           ...(plan.dependencies ? [`- 依赖：${plan.dependencies}`] : []),
@@ -891,22 +899,24 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const sent = pendingStart(plan);
       const recorded = sent && topics.get(sent.at);
       if (sent && recorded) {
-        if (recordStart(plan, sent)) return { target: recorded, where: sent.step.where, woke: [] as string[] };
+        if (recordStart(plan, sent)) return { target: recorded, created: false, where: sent.step.where, woke: [] as string[] };
         // A later decision outranks the old handoff: it joins the record, and this start goes ahead.
       }
-      const preset = options.topic || options.title ? undefined : plan.dispatch;
+      if (options.topic && options.parent) throw new Error('topic 与 parent 只能选一个');
+      const preset = options.topic || options.title || options.parent ? undefined : plan.dispatch;
       const existing = options.topic || preset?.topic;
       const memberId = options.member || preset?.member;
+      const parentId = options.parent ?? preset?.parent;
       // The intent goes down before anything is created or sent: where it goes and why. If it cannot be written, nothing goes out.
       writeReceipts([...receipts().filter((item) => item.plan !== plan.id), {
-        plan: plan.id, since: Date.now(), ...(existing ? { topic: existing } : { parent: preset?.parent ?? home.id }), ...(stamp ? { stamp } : {}),
+        plan: plan.id, since: Date.now(), ...(existing ? { topic: existing } : { parent: parentId ?? home.id }), ...(stamp ? { stamp } : {}),
       }]);
       if (existing) {
         const target = need(existing);
         checkAssignee(memberId, target);
-        return { target, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from), stamp) };
+        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from), stamp) };
       }
-      const parent = preset?.parent ? need(preset.parent) : home;
+      const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
       const lead = memberId || caller.member?.id || parent.defaultMember;
       const delivery = handoff(home, plan, caller, memberId, from);
@@ -917,7 +927,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         summary: `承接规划 ${planLink(plan)}。`,
         ...(lead ? { defaultMember: lead } : {}),
       }, caller.member?.id);
-      return { target, ...assign(plan, target, caller, delivery, stamp) };
+      return { target, created: true, ...assign(plan, target, caller, delivery, stamp) };
     }
 
     // ── what can be asked ─────────────────────────────────────────────────
@@ -929,13 +939,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       input: object({
         ...detailFields, dispatch: dispatchField,
         state: { type: 'string', enum: ['later', 'doing'], description: '默认 later，当轮开工传 doing' },
-        at: { type: 'string', description: '直接开工时显式指定的承接主题，省略按执行安排或当前主题' },
+        at: { type: 'string', description: '开工时的承接主题，省略按执行安排或当前主题' },
         topic: { type: 'string', description: '记在哪个主题里' },
         title: { type: 'string', description: '一句话：要做的是什么' },
-        message: { type: 'string', description: '出处：提到这件事的那条消息的编号（msg_…）。成员不填就是这一轮在回的那条' },
+        message: { type: 'string', description: '出处消息编号（msg_…）；成员不填取本轮所回' },
         doc: docField,
         acceptance: { ...acceptanceInput, type: 'array' },
-        statement: { type: 'string', description: '临时验收声明的主题资源地址（如 res:topic/top_…/tmp/验收声明-xxx.md），写预期、步骤、每步应看到什么和验收环境；空字符串清除' },
+        statement: { type: 'string', description: '临时验收声明的主题资源地址（tmp/ 下），空字符串清除' },
       }, ['topic', 'title']),
       output: planOutput, sdk: true,
       http: ['POST', '/api/topics/:topic/plans'], agent: true, topic: 'topic', tool: { server: 'plans', name: 'plan_note', plugin: 'plans' },
@@ -1015,18 +1025,18 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     });
     op({
       name: 'plans.set',
-      about: '改规划状态或元信息。交给别人等结果时，跟进成员或在承接主题里工作的成员用 waiting 声明等谁和为什么，继续推进时填 waiting: null。改为 doing 时按显式 at 或执行安排开工。已在做可用 member 转派。合入或上线验收后用原编号标 done，where 指向验收回执。暂缓可挂起或回到 later，写明条件或原因。放弃标 dropped 并写原因。',
+      about: '改规划状态或元信息：waiting 声明等谁和为什么（null 清除），acceptance 整组重设验收项，check 记一项验收结果，doing 按显式 at 或执行安排开工，member 转派已在做，done 用原编号标完（where 指向验收回执），暂缓挂起或回 later，dropped 写原因放弃。',
       input: object({
         id: { type: 'string', description: '规划的编号（plan_…）' },
         ...detailFields, dispatch: dispatchField, waiting: waitingInput, acceptance: acceptanceInput, check: checkInput,
-        statement: { type: 'string', description: '临时验收声明的主题资源地址（如 res:topic/top_…/tmp/验收声明-xxx.md），写预期、步骤、每步应看到什么和验收环境；空字符串清除' },
-        message: { type: 'string', description: '订正出处用现有消息编号，保留登记人、登记时间和原记录' },
-        doc: { ...docField, type: ['object', 'null'], description: '订正文档出处；有消息出处时可传 null 清除文档' },
+        statement: { type: 'string', description: '临时验收声明的主题资源地址（tmp/ 下），空字符串清除' },
+        message: { type: 'string', description: '订正出处为现有消息编号' },
+        doc: { ...docField, type: ['object', 'null'], description: '订正文档出处；null 清除' },
         state: { type: 'string', enum: Object.keys(LABEL) },
         at: { type: 'string', description: '显式指定承接主题；改为 doing 时可省略并采用执行安排' },
-        member: { type: 'string', member: true, description: '给已在做且未挂起的规划换跟进成员，在承接主题按原编号重新交办' },
-        why: { type: 'string', description: '为什么：标不做了时写原因' },
-        where: { type: 'string', description: '在哪定的：那条消息的编号。成员不填就是这一轮的回复' },
+        member: { type: 'string', member: true, description: '给已在做且未挂起的规划换跟进成员，按原编号重新交办' },
+        why: { type: 'string', description: '原因（标不做了时必填）' },
+        where: { type: 'string', description: '在哪定的（消息编号）；成员不填取本轮回复' },
         title: { type: 'string' },
         pinned: { type: 'boolean' },
         topic: { type: 'string', description: '挪到这个主题里记着' },
@@ -1051,6 +1061,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           else delete next.acceptance;
           // A changed criterion is checked again: the trail says which and that it went back to pending.
           for (const item of changed) next.trail.push({ ...step, what: 'checked', why: `改了标准，退回待验：${acceptanceLine(item)}` });
+          // A member dropping owner items is allowed while they are unpassed, and the trail says who dropped which.
+          if (step.by !== OWNER_ID) {
+            for (const item of (plan.acceptance ?? []).filter((one) => one.by === 'owner' && !items.some((kept) => kept.id === one.id))) {
+              next.trail.push({ ...step, what: 'checked', why: `删除验收项：${acceptanceLine(item)}` });
+            }
+          }
         }
         if (args.statement !== undefined) {
           if (args.statement.trim()) next.statement = checkedStatement(args.statement);
@@ -1225,8 +1241,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         topic: { type: 'string', description: '交给哪个已有的主题（主题编号）' },
         title: { type: 'string', description: '新开子主题时它的标题；不填用规划的标题' },
         member: { type: 'string', member: true, description: '叫谁来做；可覆盖安排中的成员' },
+        parent: { type: 'string', description: '新开子主题时的父主题编号；省略按执行安排或归属主题' },
       }, ['id']),
-      output: object({ ...planFields, woke: array(stringValue) }, [...requiredPlan, 'at', 'place', 'woke']), sdk: true,
+      output: object({ ...planFields, woke: array(stringValue), created: { type: 'boolean' } }, [...requiredPlan, 'at', 'place', 'woke']), sdk: true,
       http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans' },
       run(args: { id: string } & StartOptions, caller) {
         let found = find(args.id);
@@ -1236,12 +1253,19 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (plan.state !== 'later') throw new Error(`这条已经${LABEL[plan.state]}。要重新做，先用 plans.set 把 state 改回 later`);
         if (plan.suspended) throw new Error('这条规划已暂挂，请先解除暂挂');
         const next = { ...plan, trail: [...plan.trail] };
-        const { target, where, woke } = launch(home, next, caller, args);
+        const { target, created, where, woke } = launch(home, next, caller, args);
         replace(home, plan, next);
         if (target.id !== home.id) tell(home, caller, `${nameOf(who(caller))} 开始做规划${planLink(plan)}：在主题 ${link(target.title, where ?? address.topic(target.id))}。`, where);
-        return { ...view(home, next, undefined, who(caller)), woke };
+        return { ...view(home, next, undefined, who(caller)), woke, created };
       },
-      text: (plan: View & { woke: string[] }) => `开始了：「${plan.title}」（${plan.id}）在主题「${plan.place!.title}」（${plan.place!.topicId}）里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`,
+      text: (plan: View & { woke: string[]; created?: boolean }) => {
+        if (plan.created) {
+          const parentId = topics.get(plan.place!.topicId)?.parentId;
+          const parent = parentId ? topics.get(parentId) : undefined;
+          return `开始了：「${plan.title}」（${plan.id}）新开子主题「${plan.place!.title}」（${plan.place!.topicId}），父主题「${parent?.title ?? parentId ?? '顶层'}」${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
+        }
+        return `开始了：「${plan.title}」（${plan.id}）在主题「${plan.place!.title}」（${plan.place!.topicId}）里做${plan.woke.length ? `，叫了 ${plan.woke.join('、')}` : ''}。`;
+      },
     });
 
     ctx.note('session.init', { title: '规划的基本原则：什么事要记、怎么流转和收口', when: '每段会话开头' });

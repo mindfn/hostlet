@@ -136,36 +136,39 @@ export interface Acceptance {
 }
 
 const text = { type: 'string' } as const;
+const acceptanceFields = {
+  entry: { type: 'string', description: '入口（页面、命令、主题）' },
+  action: { type: 'string', description: '做什么' },
+  result: { type: 'string', description: '应看到什么' },
+  by: { type: 'string', enum: acceptanceBy, description: 'self 自验 / member 他人验 / owner 机主验' },
+  target: {
+    ...object({
+      host: { type: 'string', description: '宿主地址（只支持本宿主）' },
+      plugin: { type: 'string', description: '受验插件，控制台前端填 console；省略即宿主核心' },
+    }, ['host']),
+    description: '部署项：在哪台宿主按当前运行版本验；省略按受验提交判断',
+  },
+} satisfies Record<string, Schema>;
 export const acceptanceInput = {
   type: ['array', 'null'],
   items: object({
-    id: { type: 'string', description: '已有验收项的编号；省略即新增' },
-    entry: { type: 'string', description: '入口：从哪里进去（页面、命令、主题）' },
-    action: { type: 'string', description: '动作：做什么' },
-    result: { type: 'string', description: '可观察的结果：应该看到什么' },
-    by: { type: 'string', enum: acceptanceBy, description: 'self 自验（测试、构建）；member 由另一位成员验；owner 机主验（核心流程、偏好、只能用机主账号的那一步）' },
-    target: {
-      ...object({
-        host: { type: 'string', description: '宿主地址（试用阶段只支持本宿主）' },
-        plugin: { type: 'string', description: '验的是这台宿主上的哪个插件（控制台前端静态资源/交互改动填 "console"，按实际下发的静态资源版本判定，刷新浏览器即生效，无需重启宿主）；省略即宿主自身核心代码（按启动提交判定）' },
-      }, ['host']),
-      description: '部署项的验收目标：目标宿主上实际在跑的版本才算数（console 按当前实际下发的控制台资源指纹判定，其他插件按当前运行的版本，省略 plugin 才按宿主启动提交判定）。省略即按受验的提交判断（构建、测试）',
-    },
+    id: { type: 'string', description: '已有验收项的编号，带上即保留该项已验结果；省略即新增' },
+    ...acceptanceFields,
   }, ['entry', 'action', 'result', 'by']),
-  description: '整体设置这条规划的验收项（替换现有列表，按编号保留已验结果，传 null 清空）。有机主验时先通过其余项并用 waiting 声明等机主，结项验收卡由机主通过结项或退回；RFC 不带验收章节，交机主验收时另写临时验收声明（statement）。',
+  description: '整组设置验收项：替换现有列表，null 清空。仅部署验收需要；轻量事项留空，只走 note/start/done。有机主验时先通过其余项并用 waiting 声明等机主，由结项验收卡验收',
 } satisfies Schema;
 export const checkInput = {
   ...object({
     id: { type: 'string', description: '验收项编号（acc_…）' },
-    state: { type: 'string', enum: acceptanceStates, description: 'passed 通过 / failed 未通过 / pending 退回待验' },
-    evidence: { type: 'array', items: text, description: '这一项的资料：消息、文件或截图地址，追加到已有资料' },
+    state: { type: 'string', enum: acceptanceStates, description: 'passed / failed / pending（退回待验）' },
+    evidence: { type: 'array', items: text, description: '资料地址（消息、文件、截图），追加到已有资料' },
     note: { type: 'string', description: '一句话：看到了什么' },
     on: {
       ...object({ host: text, commit: text, plugin: text, component: text }, ['host']),
-      description: '实际在哪验、什么版本（宿主或构建，及其提交或插件版本）；省略即本宿主当前运行的版本。部署项只有在目标宿主当前版本上通过才算数，别处的结果照实记成资料',
+      description: '在哪验、什么版本；省略即自动取目标当前运行版本（推荐）；手填与目标当前版本不符会报错并给出期望值',
     },
   }, ['id', 'state']),
-  description: '记录一项验收的结果，宿主记下验收环境（宿主、提交、插件版本、时间、验收人）。机主验的项只有机主能记为通过；成员验的项要由跟进成员以外的成员验。',
+  description: '记录一项验收结果。机主验的项只有机主能记通过；成员验的项要由跟进成员以外的成员验',
 } satisfies Schema;
 export const acceptanceOutput = array(object({
   id: text, entry: text, action: text, result: text,
@@ -182,15 +185,20 @@ type Item = Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'> & 
  * caller notes it in the trail). A target can only be this host for now: it is the only running version that can be read.
  */
 const sameTarget = (a?: AcceptanceTarget, b?: AcceptanceTarget) => a?.host === b?.host && a?.plugin === b?.plugin;
+/** The trimmed target, or undefined; a target can only be this host for now: it is the only running version that can be read. */
+const checkedTarget = (raw: AcceptanceTarget | undefined, running?: Running): AcceptanceTarget | undefined => {
+  const host = raw?.host.trim(), plugin = raw?.plugin?.trim();
+  const target = host ? { host, ...(plugin ? { plugin } : {}) } : undefined;
+  if (target && running && target.host !== running.host) throw new Error(`部署目标试用阶段只支持本宿主（${running.host}）`);
+  if (target?.plugin && running && !(target.plugin in running.plugins)) throw new Error(`本宿主没有在运行的插件：${target.plugin}`);
+  return target;
+};
 export function withAcceptance(current: readonly Acceptance[] = [], items: readonly Item[], newId: () => string, running?: Running): { items: Acceptance[]; changed: Acceptance[] } {
   const changed: Acceptance[] = [];
   const list = items.map((input) => {
     const entry = input.entry.trim(), action = input.action.trim(), result = input.result.trim();
-    const host = input.target?.host.trim(), plugin = input.target?.plugin?.trim();
-    const target = host ? { host, ...(plugin ? { plugin } : {}) } : undefined;
+    const target = checkedTarget(input.target, running);
     if (!entry || !action || !result) throw new Error('每项验收都要写入口、动作和可观察的结果');
-    if (target && running && target.host !== running.host) throw new Error(`部署目标试用阶段只支持本宿主（${running.host}）`);
-    if (target?.plugin && running && !(target.plugin in running.plugins)) throw new Error(`本宿主没有在运行的插件：${target.plugin}`);
     const before = input.id ? current.find((item) => item.id === input.id) : undefined;
     if (input.id && !before) throw new Error(`没有这一项验收：${input.id}`);
     const same = before && before.entry === entry && before.action === action && before.result === result && before.by === input.by && sameTarget(before.target, target);
@@ -222,6 +230,9 @@ export function checkAcceptance(
     ...(input.state === 'pending' ? { checked: undefined } : { checked: { by: who.id, at, ...(input.on ?? runningFor(running, before.target)), ...(note ? { note } : {}) } }),
   };
   if (!item.checked) delete item.checked;
+  if (input.state === 'passed' && before.target && input.on && !current(item, running)) {
+    throw new Error(`验收环境与 ${targetText(before.target)} 当前运行版本不符。期望 on 为 ${JSON.stringify(runningFor(running, before.target))}；省略 on 会自动填写。在别处验的结果请写进 evidence 或 note，state 保持 pending`);
+  }
   return { items: items.map((one) => one.id === item.id ? item : one), item };
 }
 
@@ -257,15 +268,16 @@ export const effective = (item: Acceptance, running: Running): AcceptanceState =
 export const unmet = (items: readonly Acceptance[] = [], running?: Running) => items.filter((item) => running ? !counts(item, running) : item.state !== 'passed');
 
 /**
- * The owner's items are the owner's: a member may add items, but may not drop an owner item, change what it asks or
- * who checks it.
+ * Owner items the owner has already passed are the owner's: a member may not drop one, change what it asks or who
+ * checks it. Owner items still pending or failed may be corrected or dropped by the member following the plan —
+ * the trail says who did, so the owner can audit.
  */
 export function guardOwnerItems(before: readonly Acceptance[] = [], after: readonly Acceptance[], owner: boolean) {
   if (owner) return;
-  for (const item of before.filter((one) => one.by === 'owner')) {
+  for (const item of before.filter((one) => one.by === 'owner' && one.state === 'passed')) {
     const kept = after.find((one) => one.id === item.id);
     if (!kept || kept.by !== 'owner' || kept.entry !== item.entry || kept.action !== item.action || kept.result !== item.result || !sameTarget(kept.target, item.target)) {
-      throw new Error('机主验的项只有机主能删除或修改');
+      throw new Error('机主已验通过的项只有机主能删除或修改');
     }
   }
 }
