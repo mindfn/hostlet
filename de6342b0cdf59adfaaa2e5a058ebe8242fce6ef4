@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxar85a999a13a61",
+  "plan": "plan_mxanpjve6417e3f7",
+  "commit": "de6342b0cdf59adfaaa2e5a058ebe8242fce6ef4",
+  "intent": "755f315d36f22537a6273c36",
+  "via": "quorum",
+  "approvedBy": "mem_mwovzr7u848547dc",
+  "signers": [
+    {
+      "by": "mem_mwovzr7u848547dc",
+      "at": 1796496166728,
+      "turnId": "turn_mxar6wwd9693edd7",
+      "approved": true,
+      "text": "de6342b 直接基于 main 903bfa7 可快进，树与我在 903bfa7 上摘取 6a125c9 实测的结果完全一致（tree 9cf4286）。按 Wasat 定案用 member.quota 钩子：核心不认识插件，keys 从持久化采样按账号全部成员展开；共用本机账号多成员、停用 keys 回落 unknown 都有断言；topic_tree 锚点已修。",
+      "values": {
+        "tests": "passed",
+        "highlight": "用 member.quota 钩子倒置依赖，核心零插件名；额度只读 keys 已持久化的采样历史并复用 computeWindowBurn，不另存状态、不现场拉适配器。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1304",
+    "ℹ pass 1303",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
