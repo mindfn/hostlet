@@ -852,9 +852,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (!id) return false;
         // Named delivery: the recipient is known — the link goes in when they work there and can read it.
         if (recipient) return a2a.worksIn(chat!.slice(5), recipient) && !!messages.forMember(recipient).get(id);
-        // Unnamed delivery goes to whoever A2A picks in the topic: only a message anyone there can read is linked.
+        // Unnamed delivery goes to whoever A2A picks in the topic: only a message anyone there can read is linked —
+        // the message carries no visibility restriction and its topic has no members list of its own.
         const message = messages.get(id);
-        return !!message && visibleTo(message.visibility, null);
+        return !!message && visibleTo(message.visibility, null) && topicAudience(ctx.runtime, chat!.slice(5)) === undefined;
       };
       const followup = startedBefore
         ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${legible(startedBefore.where) ? `，最近交办 ${link('交办', startedBefore.where!)}` : ''}${progress?.where && legible(progress.where) ? `，最近进展 ${link('进展', progress.where)}` : ''}；先读原楼和最近交单再动手，避免重做。`

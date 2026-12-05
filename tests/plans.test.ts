@@ -2637,6 +2637,36 @@ test('an unnamed handoff never links progress that is not public, even when the 
   assert.ok(!line.includes('最近进展'), line);
 });
 
+test('an unnamed handoff drops links into a members-only topic even when the message itself is public', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', defaultMember: sam.id });
+  // The upstream topic names its members: whoever picks the plan up in the destination may not work there.
+  t.topics.update(workA.id, { members: [ann.id] });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Public in a closed topic', doc: summaryDoc(home) })).body;
+  const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  t.a2a.markRead(workA.id, ann.id, res.body.jump.url.split('/')[1]);
+  // The reply itself carries no visibility restriction — it is public, but only inside a members-only topic.
+  t.a2a.send({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${noted.id} 的进展整理一下` });
+  t.a2a.hold(false);
+  await until(() => t.a2a.turns(workA.id).some((turn) => turn.memberId === ann.id), 'Ann to answer');
+  await idle(t, workA.id);
+  t.a2a.hold(true);
+  await until(() => kept(t, home.id).some((p) => p.id === noted.id && p.trail.some((s) => s.what === 'mentioned')), 'the mention to be recorded');
+  const reply = t.messages.page(workA.id).filter((m) => m.from.id === ann.id && m.content.includes(noted.id)).at(-1)!;
+  assert.ok(reply && !reply.visibility, 'the reply itself is public');
+  const moved = await api(t, 'PATCH', '/api/plans/' + noted.id, { at: workB.id });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const line = t.messages.page(workB.id).filter((m) => m.content.startsWith('开始做一条规划')).at(-1)!.content;
+  assert.match(line, /此前跟进：Ann/);
+  assert.ok(!line.includes('最近进展'), line);
+});
+
 test('members can correct or drop owner acceptance items the owner has not passed, but passed ones stay protected', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
