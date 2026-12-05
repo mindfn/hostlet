@@ -2040,33 +2040,40 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
   }
 });
 
-test('permanent configuration or permission errors still disable recurring tasks immediately on first failure', async ({ mock }) => {
-  let mode: 'forbidden' | 'notFound' | 'badArgs' = 'forbidden';
+test('permanent configuration or permission errors disable immediately while temporary missing-op 404 stays enabled', async ({ mock }) => {
+  let mode: 'forbidden' | 'badArgs' | 'ok' = 'forbidden';
+  let disposeOp: (() => void) | undefined;
+  let registerOp: (() => void) | undefined;
   const permFixture: Plugin = {
     name: 'perm_fixture',
     needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('perm_fixture', '永久错误测试'));
-      ctx.effect(entry.op({
-        name: 'perm_fixture.run',
-        about: '模拟配置或权限错误',
-        input: object({}),
-        http: ['POST', '/api/perm_fixture/run'],
-        agent: true,
-        run() {
-          if (mode === 'forbidden') throw new HttpError(403, '外部 MCP 服务在当前主题未启用');
-          if (mode === 'notFound') throw new HttpError(404, '没有这个外部 MCP 服务');
-          throw new ArgsError('参数格式不对');
-        },
-      }));
+      registerOp = () => {
+        disposeOp?.();
+        disposeOp = entry.op({
+          name: 'perm_fixture.run',
+          about: '模拟配置或权限错误',
+          input: object({}),
+          http: ['POST', '/api/perm_fixture/run'],
+          agent: true,
+          run() {
+            if (mode === 'forbidden') throw new HttpError(403, '外部 MCP 服务在当前主题未启用');
+            if (mode === 'badArgs') throw new ArgsError('参数格式不对');
+            return { ok: true };
+          },
+        });
+      };
+      registerOp();
+      ctx.effect(() => { disposeOp?.(); disposeOp = undefined; });
     },
   };
   const t = await testHost(undefined, [permFixture]);
   try {
     const now = Date.now();
     mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
-    const topic = t.topics.create({ title: '永久错误巡检' });
+    const topic = t.topics.create({ title: '永久错误与重载窗口巡检' });
     const notices = t.host.runtime.get('notices');
     const drain = async () => {
       for (let k = 0; k < 10; k++) await Promise.resolve();
@@ -2084,16 +2091,15 @@ test('permanent configuration or permission errors still disable recurring tasks
     assert.match(n403.text, /外部 MCP 服务在当前主题未启用.*已停用/);
     assert.doesNotMatch(n403.text, /连续失败/);
 
-    // 2. 404 not found inside multi-step steps -> immediate disable on 1st failure
-    mode = 'notFound';
-    const t404 = await create(t, {
-      topicId: topic.id, steps: [{ as: 'check', op: 'perm_fixture.run', args: {} }], about: '多步缺失服务',
+    // 2. 403 forbidden inside multi-step steps -> immediate disable on 1st failure
+    const tStep403 = await create(t, {
+      topicId: topic.id, steps: [{ as: 'check', op: 'perm_fixture.run', args: {} }], about: '多步权限受限',
     }, { kind: 'every', minutes: 1, from: Date.now() });
     mock.timers.tick(60_000);
     await drain();
-    assert.equal(runRows(t.home).some((r) => r.taskId === t404.id && r.error !== undefined), true);
-    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === t404.id)!.enabled, false);
-    assert.match(notices.list().find((n) => n.key === 'schedule:' + t404.id)!.text, /没有这个外部 MCP 服务.*已停用/);
+    assert.equal(runRows(t.home).some((r) => r.taskId === tStep403.id && r.error !== undefined), true);
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === tStep403.id)!.enabled, false);
+    assert.match(notices.list().find((n) => n.key === 'schedule:' + tStep403.id)!.text, /外部 MCP 服务在当前主题未启用.*已停用/);
 
     // 3. ArgsError -> immediate disable on 1st failure
     mode = 'badArgs';
@@ -2105,6 +2111,27 @@ test('permanent configuration or permission errors still disable recurring tasks
     assert.equal(runRows(t.home).some((r) => r.taskId === tArgs.id && r.error !== undefined), true);
     assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === tArgs.id)!.enabled, false);
     assert.match(notices.list().find((n) => n.key === 'schedule:' + tArgs.id)!.text, /参数格式不对.*已停用/);
+
+    // 4. Temporary missing op (HTTP 404 during plugin reload): stays enabled on 1st failure and recovers once op returns.
+    mode = 'ok';
+    const tReload = await create(t, {
+      topicId: topic.id, op: 'perm_fixture.run', args: {}, about: '插件重载窗口任务',
+    }, { kind: 'every', minutes: 1, from: Date.now() });
+    disposeOp!();
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).some((r) => r.taskId === tReload.id && r.error?.includes('没有 perm_fixture.run 这个接口')), true);
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === tReload.id)!.enabled, true);
+    const nReload = notices.list().find((n) => n.key === 'schedule:' + tReload.id)!;
+    assert.match(nReload.text, /没有 perm_fixture\.run 这个接口/);
+    assert.doesNotMatch(nReload.text, /已停用/);
+
+    // Plugin finishes reloading -> next run succeeds and clears notice automatically.
+    registerOp!();
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).some((r) => r.taskId === tReload.id && r.ok === true), true);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + tReload.id), false);
   } finally {
     mock.timers.reset();
     await t.close();

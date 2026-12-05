@@ -72,7 +72,7 @@ class PermanentTaskError extends HttpError {
 
 function isPermanentFailure(error: unknown): boolean {
   if (error instanceof PermanentTaskError || error instanceof ArgsError) return true;
-  return error instanceof HttpError && (error.status === 403 || error.status === 404);
+  return error instanceof HttpError && error.status === 403;
 }
 
 function readRuns(file: string): Map<string, Run> {
