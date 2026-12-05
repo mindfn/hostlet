@@ -108,7 +108,7 @@ Object.assign(PDL_SCHEMA, {
   button: { act: 1, args: 1, aria: 1, busy: 1, danger: 1, disabled: 1, expanded: 1, items: 1, icon: 1, iconOnly: 1, label: 1, link: 1, menu: 1, note: 1, open: 1, parts: 1, pressed: 1, state: 1, submit: 1, tip: 1, current: 1, primary: 1, size: ['xs'], variant: R('button'), when: 1, who: 1 },
   capsules: { act: 1, from: 1, label: 1 },
   check: { act: 1, args: 1, label: 1, tint: 1, value: 1, variant: R('check'), when: 1 },
-  chip: { act: 1, args: 1, check: 1, ellip: 1, faint: 1, icon: 1, kind: 1, label: 1, pressed: 1, thumb: 1, tint: 1, tip: 1, tone: 1, when: 1, x: 1 },
+  chip: { act: 1, args: 1, check: 1, ellip: 1, faint: 1, icon: 1, kind: 1, label: 1, lead: 1, pressed: 1, thumb: 1, tint: 1, tip: 1, tone: 1, when: 1, x: 1 },
   choices: { act: 1, args: 1, from: 1, group: 1, ro: 1, value: 1, variant: R('choices'), when: 1 },
   component: { props: 1, use: 1, when: 1 },
   content: { annotations: 1, fold: 1, html: 1, note: 1, raw: 1, when: 1 },
@@ -560,7 +560,7 @@ function pvControl(c, sc, root) {
     case 'chip': {   /* 一个小标签（组件库 chipHtml）：图标、类型（等宽小字）、名字、淡色补充；x 是移除按钮；有 act 时整个标签可点 */
       const xo = typeof c.x === 'string' ? P(c.x) : c.x, ca = P(c.act);   /* 动作可以来自数据（每一项自己的去处；没有就是不可点的标签） */
       return chipHtml({ tint: c.tint ? P(c.tint) : undefined, check: c.check, pressed: c.pressed != null ? P(c.pressed) : null, thumb: P(c.thumb), icon: c.icon ? P(c.icon) : '', kind: c.kind ? pvText(c.kind, sc, root) : '', label: pvText(c.label, sc, root), ellip: c.ellip, faint: c.faint ? pvText(c.faint, sc, root) : '',
-        tip: c.tip ? pvText(c.tip, sc, root) : '', tone: P(c.tone), act: ca, data: data, x: xo && pvOk(xo.when, sc, root) ? chipX(xo.act, pvArgs(xo.args, sc, root), pv(xo.label, sc, root), pv(xo.icon, sc, root)) : '' });   /* 色调只写 data-tone（颜色通道），和提示一起放在标签的根上 */
+        lead: c.lead ? pvParts(c.lead, sc, root) : '', tip: c.tip ? pvText(c.tip, sc, root) : '', tone: P(c.tone), act: ca, data: data, x: xo && pvOk(xo.when, sc, root) ? chipX(xo.act, pvArgs(xo.args, sc, root), pv(xo.label, sc, root), pv(xo.icon, sc, root)) : '' });   /* 色调只写 data-tone（颜色通道），和提示一起放在标签的根上 */
     }
     case 'each': return pvRepeat(c, pvList(c.from, sc, root), root, function (x, r) { return pvControl(c.control, x, r); }, { part: 'control' }).html;
     case 'kvlist': return kvEditor({ key: P(c.key), path: c.path, rows: pvItems(c.rows, sc, root), single: !!c.single, ro: !!P(c.ro), input: c.input, add: P(c.add), eye: c.eye, del: c.del, keyPh: pvText(c.keyPh, sc, root), empty: pvText(c.empty, sc, root) });   /* 键值对 / 一列值的编辑器 */

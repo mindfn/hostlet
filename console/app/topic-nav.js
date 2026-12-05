@@ -285,6 +285,7 @@ function hlNavListen(es) {
       HL_NAV.stateSeq = seq;
       HL_NAV.pendingState = null;
       HL_NAV_ROW.touchAll();
+      if (HL_RUN_VIEW && HL_RUN_VIEW === HL.topic) hlRunRefreshJobs();
       hlReadViewed();
       hlDrawSoon();
     }, function (error) {

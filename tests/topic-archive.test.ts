@@ -74,6 +74,8 @@ test('archiving cancels live turns, stops idle instances and jobs, and refuses n
   const background = t.host.runtime.get('background');
   const command = 'node -e "setTimeout(() => {}, 30000)"';
   const job = background.start({ topicId: child.id, memberId: ann.id, command });
+  const placeholder = t.messages.page(child.id).find((message) => message.from.id === 'background')!;
+  assert.match(placeholder.content, /^后台命令/);
   t.a2a.hold(true);
   const unread = t.a2a.send({ topicId: child.id, from: { kind: 'system', id: 'tester' }, targets: ['owner', ann.id], content: '尚未读的提醒' }).message;
   assert.ok(t.inbox('owner').some((one) => one.messageId === unread.id));
@@ -96,6 +98,8 @@ test('archiving cancels live turns, stops idle instances and jobs, and refuses n
   assert.equal((await fetch(`${t.host.url}/api/topics/${child.id}/messages`)).status, 200);
   t.a2a.hold(false);
   assert.deepEqual(t.a2a.live(child.id), []);
-  assert.ok(!t.history(child.id).some((line) => line.includes('后台任务')));
+  const reports = t.messages.page(child.id).filter((message) => message.from.id === 'background');
+  assert.deepEqual(reports.map(({ id, to }) => ({ id, to })), [{ id: placeholder.id, to: [] }]);
+  assert.match(reports[0]!.content, /^后台任务被停止/);
   await t.close();
 });

@@ -388,6 +388,8 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     segs.push({ key: m.id + ':steps', status: { text: tc(read?.failed ? 'hl.common.failed' : 'hl.common.loading') } });
   }
   if (trace.length) segs.push({ key: m.id + ':trace', list: 'hl-retry-trace-' + m.id, trace: [{ items: trace }] });
+  const job = HL.topic.run?.liveByMessage?.get(m.id);
+  if (job) segs.push({ key: m.id + ':running', status: { signal: 'spin', text: tc('hl.run.jRunning'), since: job.startedAt } });
   const from = hlFrom(m.from), foot = [];
   if (model) foot.push(model);
   if (turn && turn.endedAt && turn.startedAt) foot.push(tc('hl.msg.took', hlTook(turn.endedAt - turn.startedAt)));
@@ -880,6 +882,7 @@ function hlCollapsedTopicTip(state, label, path, archive) {
   const running = shown.length ? tc('hl.chat.collapsedRun', label, shown.join(tc('hl.common.sepList'))) : '';
   const pending = [state.unread > 0 && tc('hl.chat.collapsedUnread', state.unread), state.cards > 0 && tc('hl.chat.collapsedCards', state.cards),
     state.mentions > 0 && tc('hl.chat.collapsedMentions', state.mentions)].filter(Boolean);
+  if (state.runningJobs > 0) pending.push(tc('hl.chat.runningJobs', state.runningJobs));
   return [running, pending.length ? tc('hl.chat.collapsedPending', label, pending.join(' · ')) : ''].filter(Boolean).join(' · ');
 }
 function hlNavTopicRow(t, isTree) {
@@ -891,7 +894,7 @@ function hlNavTopicRow(t, isTree) {
   /* Flat results show the whole path. A branch row already has its ancestors on screen. */
   const above = !isTree || archived ? path.slice(0, -1).map(function (id) { return HL_TOPIC_LABEL.title(id); }).filter(Boolean).join(' › ') : '';
   const item = { id: t.id, path: t.id, name: t.title, title: t.title, editKey: (isTree ? 'topic:' : 'topic-hit:') + t.id, sub: above || (archived ? tc('hl.nav.root') : ''), dir: hlNavChild(t.id),
-    selectAct: 'hlTopic', runners: runners, archived: archived, canArchive: t.archivedAt === null, on: on,
+    selectAct: 'hlTopic', runners: runners, jobTip: own.runningJobs ? tc('hl.chat.runningJobs', own.runningJobs) : '', archived: archived, canArchive: t.archivedAt === null, on: on,
     pinned: !archived && !!t.pinned, pinLabel: t.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'), reminder: own.cards ? tc('hl.nav.hasCards') : '',
     unreadCount: unreadCount, mentionHandle: own.mentions ? '@' + HL.owner.handle : '',
     unreadTip: unreadCount ? tc('hl.nav.unreadTip', unreadCount) : '', draft: !on && !!own.drafts, time: t.lastActiveAt };
@@ -1218,7 +1221,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   }).join(';')].join('|') : '';
   return [
     t.id, plan.archived, plan.canCompose, S.lang, HL_MEMBERS_VER, HL_OWNER_VER,
-    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted,
+    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted, t.run?.liveByMessage?.get(m.id)?.startedAt || 0,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
@@ -1815,7 +1818,12 @@ VM.hlComposer = function () {
     placeholder: floor ? tc('hl.composer.floorPh', floor.head) : inOtherView ? tc('hl.composer.placeholderOther') : tc('hl.composer.placeholder')
   }), { compose: !archived && !noComposer, dockKey: compact ? 'hl-dock-compact' : 'hl-dock-full',
     showJump: !inOtherView && !archived && (t.messages.length > 0 || live.length > 0),
-    runners: hlRunners(live, name), notices: hlNewsItems(t, name) });
+    runners: hlRunners(live, name), jobRunners: [...(t.run?.liveByMessage?.values() || [])]
+      .sort((a, b) => a.startedAt - b.startedAt).map((job) => {
+        const summary = (job.note?.trim() || job.command).replace(/\s+/g, ' ');
+        return { mid: job.messageId, label: hlLine(summary, 18), tip: tc(job.messageDeleted ? 'hl.chat.jobInExecution' : 'hl.chat.jumpJob', hlLine(summary, 120)),
+          act: job.messageDeleted ? 'hlGo' : 'msgJump', address: job.messageDeleted ? 'chat-' + t.id + '?job=' + encodeURIComponent(job.id) : undefined };
+      }), notices: hlNewsItems(t, name) });
 };
 /* Combined projection kept for navigation/trajectory tests that inspect the whole chat state at once. */
 VM.hlChat = function () {
@@ -3944,8 +3952,9 @@ VM.hlRun = function () {
       j.durationMs != null ? tc('hl.msg.took', hlTook(j.durationMs)) : '', j.code != null ? tc('hl.run.exitCode', j.code) : '',
       j.signal ? tc('hl.run.signal', j.signal) : '', j.error, j.note, j.messageDeleted ? tc('hl.run.doneMsgDeleted') : '',
     ];
+    const go = !j.messageDeleted && (!running || j.messageId) && j.address || '';
     return { id: j.id, who: j.memberId, title: j.command, sub: details.filter(Boolean).join(' · '), tone: HL_RUN_TONES[j.status],
-      canStop: running && hlTopic(t.id)?.archivedAt == null, go: !j.messageDeleted && j.address || '' };
+      canStop: running && hlTopic(t.id)?.archivedAt == null, go: go, openAct: go ? 'hlGo' : '' };
   });
   const sessionKey = HU.runSessionTopic === t.id && HU.runSessionKey && HU.runSessionKey.indexOf('sess:') === 0 ? HU.runSessionKey : '';
   const parts = sessionKey ? hlSessParts(sessionKey) : null;

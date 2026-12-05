@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, addressLink, errorText, HttpError, log, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
+  address, addressLink, cleanExternalText, errorText, HttpError, log, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
 } from 'hostlet/sdk';
 import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Plugin } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
@@ -19,8 +19,8 @@ interface OpenJob {
 
 type Completion = Pick<Events['background.finished'], 'code' | 'signal' | 'stopped' | 'error'> & { timedOut?: true };
 type JobMode = { service: true } | (CheckSettings & { service?: undefined });
-type LiveJob = Job & JobMode & Pick<OpenJob, 'checkTaskId'> & { timedOut?: true };
-type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & { service?: boolean };
+type LiveJob = Job & JobMode & Pick<JobRecord, 'checkTaskId' | 'messageId' | 'startedBy'> & { timedOut?: true };
+type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & { service?: boolean; startedBy?: string };
 
 const RESTARTED = '宿主重启，命令中断';
 const MINUTE = 60_000;
@@ -161,9 +161,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           : visibleMessage(topicId, thread) ? thread
             : undefined;
       const runningView = ({ child, output: _output, stopped: _stopped, ...record }: LiveJob) => {
-        const target = jobChatTarget(record);
+        const target = record.messageId ? visibleMessage(record.topicId, record.messageId) && record.messageId : jobChatTarget(record);
         return {
           ...record, status: 'running' as const, runningFor: `${Math.round((Date.now() - record.startedAt) / 1000)}s`, pid: child.pid,
+          ...(record.messageId && !target ? { messageDeleted: true } : {}),
           ...(target ? { address: address.message(record.topicId, target) } : {}),
         };
       };
@@ -175,20 +176,25 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         return message.deletedAt !== undefined ? { ...view, messageDeleted: true } : { ...view, address: address.message(record.topicId, message.id) };
       };
 
-      const report = (job: JobStart, title: string, result: string, output: string, hint = '') => {
+      const attribution = (job: JobRecord) => job.startedBy ? `由 ${members.get(job.startedBy)?.name || job.startedBy} 发起` : '';
+      const report = (job: JobRecord, title: string, result: string, output: string, hint = '', reviseId?: string) => {
         const heading = /[\r\n`]/.test(job.command)
           ? `${title}（${result}）：\n${fencedBlock(job.command)}`
           : `${title}：\`${job.command}\`（${result}）`;
         const tail = output.trim();
-        return notifier.send({
-          topicId: job.topicId, targets: [job.memberId], thread: job.thread,
-          content: [
-            heading,
-            job.note ? `启动时的备注：${job.note}` : '',
-            tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。',
-            hint,
-          ].filter(Boolean).join('\n\n'),
-        }).message.id;
+        const content = [
+          heading,
+          attribution(job),
+          job.note ? `启动时的备注：${job.note}` : '',
+          tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。',
+          hint,
+        ].filter(Boolean).join('\n\n');
+        const topic = topics.get(job.topicId);
+        if (reviseId && messages.get(reviseId) && topic?.deletedAt === null) {
+          const tell = topic.archivedAt === null && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
+          return messages.revise(reviseId, { content: cleanExternalText(content), parts: [], tell }).id;
+        }
+        return notifier.send({ topicId: job.topicId, targets: [job.memberId], thread: job.thread, content }).message.id;
       };
 
       const forget = ({ jobId }: OpenJob) => {
@@ -219,7 +225,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const hint = record.service && interrupted ? '如果还需要此服务，可用原命令再次调用 `job_start`，并传入 `service: true`。' : '';
         const reason = error ?? (code === null ? `信号 ${signal}` : `退出码 ${code}`);
         try {
-          finished.messageId = report(record, title, `${reason}，用时 ${seconds} 秒`, output, hint);
+          finished.messageId = report(record, title, `${reason}，用时 ${seconds} 秒`, output, hint, record.messageId);
         } catch (error) {
           finished.error ??= errorText(error);
         }
@@ -260,7 +266,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       };
 
       const background = {
-        start({ topicId, memberId, command, note = '', thread, startedMessageId, checkEvery, timeout, service }: StartInput) {
+        start({ topicId, memberId, command, note = '', thread, startedMessageId, startedBy, checkEvery, timeout, service }: StartInput) {
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
           if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
@@ -268,6 +274,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           if (!recipient?.enabled) throw new Error('没有这个成员，或者它停用了');
           if (!a2a.worksIn(topicId, memberId)) throw new Error(`成员 ${recipient.name} 不在这个主题的成员里`);
           if (!command.trim()) throw new Error('命令不能为空');
+          if (thread) {
+            const head = messages.stored(thread, { includeDeleted: true });
+            if (head?.topicId !== topicId || head.thread !== null) throw new HttpError(400, `这个主题里没有这栋楼：${thread}`);
+          }
           let mode: JobMode;
           if (service) {
             if (checkEvery !== undefined || timeout !== undefined) throw new HttpError(400, '常驻服务不能同时设置 checkEvery 或 timeout');
@@ -279,9 +289,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             if (checkEvery < 1 || timeout < 0) throw new HttpError(400, '检查间隔至少 1 分钟，超时上限不能为负数');
             mode = { checkEvery, timeout };
           }
-          const record: JobStart & JobMode = {
+          const record: JobStart & JobMode & Pick<JobRecord, 'messageId' | 'startedBy'> = {
             id: newId('job'), topicId, memberId, command, note, startedAt: Date.now(),
             ...mode,
+            ...(startedBy ? { startedBy } : {}),
             ...(thread ? { thread } : {}),
             ...(startedMessageId ? { startedMessageId } : {}),
           };
@@ -296,9 +307,14 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             }),
           };
           try {
-            history.append(record);
-            openJobs.set(job.id, open);
-            saveOpen();
+            const summary = commandSummary(note.trim() || command);
+            const content = [`${job.service ? '常驻服务' : '后台命令'}：${summary}`, attribution(record)].filter(Boolean).join('\n\n');
+            messages.publish({ topicId, from: notifier.sender, thread, threadable: false, content: cleanExternalText(content) }, (message) => {
+              job.messageId = record.messageId = message.id;
+              history.append(record);
+              openJobs.set(job.id, open);
+              saveOpen();
+            });
           } catch (error) {
             openJobs.delete(job.id);
             job.child.kill(true);
@@ -321,9 +337,11 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           void job.child.exited.then(async ({ code, signal }) => {
             const error = await registration;
             if (!jobs.delete(job.id)) return;
+            topics.status.refresh('runningJobs', topicId);
             await finish(open, topic.dir, record, { code, signal, stopped: job.stopped === true, timedOut: job.timedOut, error }, job.output);
           });
           ctx.runtime.emit('background.started', { topicId });
+          topics.status.refresh('runningJobs', topicId);
           push.send('background.changed', { jobId: job.id, topicId, memberId, status: 'running' });
           return job.id;
         },
@@ -358,7 +376,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         run({ topicId, memberId, command, note, checkEvery, timeout, service }, { member }) {
           const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
           const id = background.start({
-            topicId, memberId: memberId ?? member?.id ?? OWNER_ID, command, note, checkEvery, timeout, service,
+            topicId, memberId: memberId ?? member?.id ?? OWNER_ID, startedBy: member?.id ?? OWNER_ID, command, note, checkEvery, timeout, service,
             ...(live?.thread ? { thread: live.thread } : {}),
             ...(live?.messageId ? { startedMessageId: live.messageId } : {}),
           });
@@ -437,9 +455,18 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       }));
       ctx.effect(() => {
         active = false;
+        const affected = new Set([...jobs.values()].map((job) => job.topicId));
         for (const job of jobs.values()) job.child.kill(true);
         jobs.clear();
+        for (const topicId of affected) push.send('background.changed', { topicId });
       });
+      ctx.effect(topics.status.source('runningJobs', (ids) => {
+        const counts = new Map<string, number>();
+        for (const job of jobs.values()) {
+          if (!ids || ids.has(job.topicId)) counts.set(job.topicId, (counts.get(job.topicId) ?? 0) + 1);
+        }
+        return counts;
+      }));
       if (!home.checkOnly) {
         const timer = setInterval(() => void sweep(), 15 * MINUTE).unref();
         ctx.effect(() => clearInterval(timer));

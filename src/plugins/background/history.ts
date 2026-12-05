@@ -4,6 +4,7 @@ import { newId } from 'hostlet/sdk';
 import type { JobStart } from 'hostlet/sdk';
 
 export interface JobRecord extends JobStart {
+  startedBy?: string;
   checkEvery?: number;
   timeout?: number;
   checkTaskId?: string;

@@ -17,7 +17,7 @@ export { array, check, memberArgs, memberInput, object } from '../core/ops.ts';
 export { fillRequestSchema } from '../core/types.ts';
 export type { ApprovalInput, FillRequest, InputValues } from '../core/types.ts';
 export { packageRoot } from '../core/package.ts';
-export { EXCERPT_MARK, withExcerpts } from '../core/parts.ts';
+export { cleanExternalText, EXCERPT_MARK, withExcerpts } from '../core/parts.ts';
 export {
   inTopicArtifacts, locatorField, parseResource, refResource, resourceField, resourceWithin, topicPathResource,
   topicResource, validateLocator, workResource,

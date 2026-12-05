@@ -12,7 +12,8 @@ PDL_COMPONENTS.messageThumbs = msgThumbs;
 PDL_COMPONENTS.messageState = function (state) {
   if (!state.signal) return '<p class="faint">' + h(state.text) + '</p>';
   return '<p class="faint hl-working">' + loadingGlyph(state.signal) +
-    '<span class="hl-working-t">' + h(state.text) + '</span></p>';
+    '<span class="hl-working-t">' + h(state.text) + '</span>' + (state.since != null ?
+      ' <span class="num" data-tick="elapsed" data-since="' + h(state.since) + '">' + elapsedClock(state.since) + '</span>' : '') + '</p>';
 };
 PDL_COMPONENTS.messageExcerpt = function (quote) {
   const caption = [tc('hl.msg.externalExcerpt'), quote.title, quote.author].filter(Boolean).join(' · ');

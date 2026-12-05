@@ -1154,8 +1154,9 @@ function dialogSubmit() {
 /* 节拍钟（每拍一次）：只跑登记在 RUN_TICK 里的局部更新（比如计时的字、状态跨过安静门槛时只改头像 / 圆点的状态属性），从不整页重画（局部变化只更新自己的节点）。
    会走的字是一种通用节点：画的时候标 data-tick="名字"，字由 TICK_TEXT[名字]() 给（应用登记）；tickSync() 只改这些节点的字。
    层的版本（frame.js layerVer）不算这些字——它们每拍都变，不是界面状态 */
-const RUN_TICK = [], TICK_TEXT = {};
-function tickSync() { document.querySelectorAll('[data-tick]').forEach(function (n) { const f = TICK_TEXT[n.dataset.tick]; if (f) n.textContent = f(); }); }
+function elapsedClock(since) { return clockText(Math.floor((ioNow() - since) / 1000)); }
+const RUN_TICK = [tickSync], TICK_TEXT = { elapsed: (node) => elapsedClock(Number(node.dataset.since)) };
+function tickSync() { document.querySelectorAll('[data-tick]').forEach(function (n) { const f = TICK_TEXT[n.dataset.tick]; if (f) n.textContent = f(n); }); }
 onStart('boot', function () { setInterval(function () { RUN_TICK.forEach(function (f) { f(); }); }, ms('--beat')); });
 
 

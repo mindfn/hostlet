@@ -66,7 +66,7 @@ test('background history records process results, orders jobs, and locates visib
   assert.ok(endedAt !== undefined && endedAt >= startedAt);
   assert.ok(messageId);
   assert.ok(checkTaskId);
-  const base = { id: success, topicId: topic.id, memberId: ann.id, command, note, startedAt, checkEvery: 30, timeout: 240 };
+  const base = { id: success, topicId: topic.id, memberId: ann.id, command, note, startedAt, checkEvery: 30, timeout: 240, messageId };
   const scheduled = { ...base, checkTaskId };
   const terminal = { ...scheduled, endedAt, code: 0, signal: null, stopped: false, messageId };
   assert.deepEqual(completed, {
@@ -296,9 +296,10 @@ test('people can query one topic, members can only query their own, and archived
   const [canceled] = await jobs(t, here.id, true);
   assert.equal(canceled?.id, local);
   assert.equal(canceled?.status, 'canceled');
-  assert.equal(canceled?.error, '主题已归档');
-  assert.equal(canceled?.messageId, undefined);
-  assert.equal(canceled?.address, undefined);
+  assert.ok(canceled?.messageId);
+  assert.equal(canceled.address, `chat-${here.id}/${canceled.messageId}`);
+  assert.deepEqual(t.messages.get(canceled.messageId)!.to, []);
+  assert.match(t.messages.get(canceled.messageId)!.content, /^后台任务被停止/);
   assert.deepEqual(await memberJobs(), []);
   assert.deepEqual((await memberJobs({ history: true })).map(({ id, status }) => [id, status]), [[local, 'canceled']]);
   assert.throws(() => start(here.id, 'exit 0'), { status: 409 });
@@ -306,6 +307,43 @@ test('people can query one topic, members can only query their own, and archived
   t.topics.remove(other.id);
   assert.equal((await fetch(`${url}/api/jobs?topic=${other.id}&history=true`)).status, 404);
   await t.close();
+});
+
+test('commands and services keep one positioned message and distinguish their caller from the notified member', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'job messages' });
+  const actor = t.members.save({ name: 'Operator', handle: 'operator', adapter: 'echo' });
+  const caller = { member: actor, topicId: topic.id }, entry = t.host.runtime.get('entry');
+  const count = () => t.topics.status.snapshot().operations.find(row => row.path.at(-1) === topic.id)?.values.runningJobs ?? 0;
+  for (const service of [false, true]) {
+    const { id } = await entry.invoke('instances.job_start', {
+      memberId: '@me', command: longCommand, note: 'monitor', service,
+    }, caller) as { id: string };
+    const [live] = await jobs(t, topic.id);
+    assert.ok(live?.messageId);
+    const message = t.messages.get(live.messageId)!;
+    assert.equal(live.address, `chat-${topic.id}/${message.id}`);
+    assert.equal(live.startedBy, actor.id);
+    assert.equal(live.memberId, 'owner');
+    assert.equal(count(), 1);
+    assert.deepEqual(message.to, []);
+    assert.match(message.content, service ? /常驻服务：monitor/ : /后台命令：monitor/);
+    assert.match(message.content, /由 Operator 发起/);
+    t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: 'another message takes the next position' });
+    await entry.invoke('instances.job_stop', { id });
+    await until(() => count() === 0, 'the topic indicator to clear');
+    const final = (await jobs(t, topic.id, true)).find(job => job.id === id)!;
+    assert.equal(final.messageId, message.id);
+    assert.equal(final.address, live.address);
+    const result = t.messages.get(message.id)!;
+    assert.equal(result.seq, message.seq);
+    assert.equal(result.createdAt, message.createdAt);
+    assert.deepEqual(result.to, ['owner']);
+    assert.match(result.content, service ? /^服务已停止/ : /^后台任务被停止/);
+    assert.match(result.content, /由 Operator 发起/);
+  }
+  assert.equal(t.messages.page(topic.id).filter(message => message.from.id === 'background').length, 2);
 });
 
 test('restart reconciles only open jobs, reports in the original thread, and wakes the recipient', async () => {
@@ -325,6 +363,7 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
     topicId: topic.id, memberId: ann.id, command: longCommand, note: 'preview service', service: true,
   }) as { id: string };
   const running = (await jobs(t)).find(({ id }) => id === interrupted)!;
+  const serviceMessage = (await jobs(t)).find(({ id }) => id === serviceId)!.messageId;
   assert.ok(running.checkTaskId);
   assert.deepEqual(openJobs(t), [
     { jobId: interrupted, topicId: topic.id, checkTaskId: running.checkTaskId },
@@ -346,6 +385,7 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   assert.equal(recovered.checkTaskId, running.checkTaskId);
   assert.ok(recovered.endedAt !== undefined && recovered.endedAt >= running.startedAt);
   assert.ok(recovered.messageId);
+  assert.equal(recovered.messageId, running.messageId);
   const report = next.messages.get(recovered.messageId)!;
   assert.equal(report.thread, thread.id);
   assert.deepEqual(report.to, [ann.id]);
@@ -355,6 +395,7 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   assert.equal(service.status, 'failed');
   assert.ok(service.endedAt !== undefined);
   assert.ok(service.messageId);
+  assert.equal(service.messageId, serviceMessage);
   const serviceReport = next.messages.get(service.messageId)!;
   assert.deepEqual(serviceReport.to, [ann.id]);
   assert.match(serviceReport.content, /^服务已停止（宿主重启）/);
@@ -398,7 +439,7 @@ test('a service skips checks and the restart wait list, and stops through the no
   assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id }]);
   assert.deepEqual(await checks(t, topic.id), []);
   await entry.invoke('instances.job_check', { jobId: id });
-  assert.deepEqual(t.messages.page(topic.id), []);
+  assert.deepEqual(t.messages.page(topic.id).map(message => [message.id, message.to]), [[row.messageId, []]]);
 
   const task = await start({ service: false, checkEvery: 1 });
   assert.equal(task.status, 200);

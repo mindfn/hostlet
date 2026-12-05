@@ -5619,6 +5619,36 @@ test('execution reads topic-scoped background commands and schedules only while 
   assert.equal(run("requested(tasksPath('second'))"), 3);
 });
 
+test('the composer discovers every running job without history and discards superseded summaries', async () => {
+  const { run, json } = runPanel();
+  await run(`
+    const livePath = '/api/jobs?topic=first';
+    const work = { id: 'job1', topicId: 'first', messageId: 'msg1', status: 'running', command: 'build', note: 'Build release', startedAt: 11 };
+    const service = { ...work, id: 'job2', messageId: 'msg2', command: 'serve', note: '', service: true, startedAt: 8 };
+    HL_NAV.state.apply([{ type: 'set', path: ['first'], group: 'tree', values: { runningJobs: 2 } }]);
+    reply(livePath, [work, service]);
+    hlOpenTopic('first');
+  `);
+  run("showPanel('overview'); hlRunViewChanged()");
+  await settlePanel();
+  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => [j.mid, j.label, j.act])'), [
+    ['msg2', 'serve', 'msgJump'], ['msg1', 'Build release', 'msgJump'],
+  ]);
+  assert.equal(run("requested(jobsPath('first'))"), 0);
+  run(`
+    const stale = Promise.withResolvers();
+    replies.set(livePath, () => stale.promise);
+    emit('background.changed', { topicId: 'first', status: 'running' });
+    reply(livePath, [service]);
+    emit('background.changed', { topicId: 'first', status: 'completed' });
+    stale.resolve([work, service]);
+  `);
+  await settlePanel();
+  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => j.mid)'), ['msg2']);
+  await run("hlOpenTopic('second')");
+  assert.deepEqual(json('VM.hlComposer().jobRunners'), []);
+});
+
 test('execution fetches job history on demand, retries a failed page and preserves opened pages across a push', async () => {
   const { run, json } = runPanel();
   await run(`

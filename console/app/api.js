@@ -352,31 +352,40 @@ function hlRunJobMessage(job) {
   }
   return job;
 }
+/* The topic status snapshot covers unopened and empty topics. Only active topics need job details outside Execution. */
+function hlRunRefreshJobs(change) {
+  const topic = HL.topic;
+  if (topic && S.route === 'chat' && (hlViewShown('run') || change?.status || topic.run?.liveByMessage?.size ||
+      HL_NAV.state.own(hlNavPath(topic.id)).runningJobs)) return hlRunReadJobs();
+}
 /* Only fetch history the user has opened. One extra finished job tells the shared list tail whether it can advance. */
 const HL_RUN_JOB_PAGE = 20;
 function hlRunReadJobs(more, target) {
-  if (!hlViewShown('run')) return;
-  const topic = HL.topic, run = topic.run ??= { jobs: [] }, previous = run.reading;
-  if (target && previous) {
+  const topic = HL.topic;
+  if (!topic || S.route !== 'chat') return;
+  const history = hlViewShown('run'), run = topic.run ??= { jobs: [] }, previous = run.reading;
+  if (!history && (more || target)) return;
+  if (target && previous?.history) {
     previous.target = target;
     return previous.done;
   }
   if (more && (!run.before || previous)) return previous?.done;
   const pages = more ? run.pages + 1 : Math.max(1, run.pages || 0, previous?.pages || 0);
-  const reading = run.reading = { pages: pages, target: target || previous?.target };
+  const reading = run.reading = { history: history, pages: history ? pages : 0, target: history && (target || previous?.target) };
   if (more) render(true);
-  const path = '/api/jobs?topic=' + encodeURIComponent(topic.id) + '&history=true&limit=' + (HL_RUN_JOB_PAGE + 1);
+  const path = '/api/jobs?topic=' + encodeURIComponent(topic.id) + (history ? '&history=true&limit=' + (HL_RUN_JOB_PAGE + 1) : '');
+  const current = () => HL.topic === topic && S.route === 'chat' && hlViewShown('run') === history;
   reading.done = (async function () {
     const jobs = new Map((more ? run.jobs : []).map(function (row) { return [row.id, row]; }));
     let before = more ? run.before : null, count = more ? run.pages : 0;
     try {
       do {
         const rows = await hlFetch('GET', path + (before ? '&before=' + encodeURIComponent(before) : ''));
-        if (HL.topic !== topic || !hlViewShown('run')) return;
+        if (!current()) return;
         if (run.reading !== reading) return run.reading?.done;
         let finished = 0, last = null;
         for (const row of rows) {
-          if (row.topicId !== topic.id) continue;
+          if (row.topicId !== topic.id || (!history && row.status !== 'running')) continue;
           if (row.status !== 'running') {
             if (++finished > HL_RUN_JOB_PAGE) break;
             last = row.id;
@@ -387,11 +396,13 @@ function hlRunReadJobs(more, target) {
         count++;
       } while (before && (count < reading.pages || (reading.target && !jobs.has(reading.target))));
       run.jobs = [...jobs.values()].map(hlRunJobMessage);
-      run.pages = count;
-      run.before = before;
+      if (history) {
+        run.pages = count;
+        run.before = before;
+      }
     } catch (error) {
-      if (HL.topic !== topic || !hlViewShown('run') || run.reading !== reading) return;
-      if (!more && !count) {
+      if (!current() || run.reading !== reading) return;
+      if (!more && !count && (history || error.status === 404)) {
         run.jobs = [];
         run.pages = 0;
         run.before = null;
@@ -399,7 +410,10 @@ function hlRunReadJobs(more, target) {
     } finally {
       if (run.reading === reading) {
         delete run.reading;
-        if (HL.topic === topic && hlViewShown('run')) {
+        if (current()) {
+          run.liveByMessage = new Map(run.jobs.filter((job) => job.status === 'running' && job.messageId)
+            .map((job) => [job.messageId, job]));
+          hlStreamMarkDirty();
           hlRunSyncJobs(run.jobs);
           render(true);
         }
@@ -574,18 +588,19 @@ function hlRefreshVisibleMemberQuotas() {
   });
 }
 /* The workbench and its member rows use the ordinary tab and fold state. A redraw alone never starts another read. */
-let HL_RUN_VIEW = null;
+let HL_RUN_VIEW = null, HL_RUN_HISTORY = false;
 function hlRunViewChanged() {
-  const topic = hlViewShown('run') ? HL.topic : null;
-  const newlyShown = topic !== HL_RUN_VIEW;
+  const topic = S.route === 'chat' ? HL.topic : null, history = !!topic && hlViewShown('run');
+  const newlyShown = topic !== HL_RUN_VIEW || history !== HL_RUN_HISTORY;
   if (newlyShown) {
     HL_RUN_VIEW = topic;
+    HL_RUN_HISTORY = history;
     if (topic) {
-      hlRunReadJobs();
-      if (!HLP.adapters) hlAdaptersRead().then(hlDrawSoon, function () {});
+      hlRunRefreshJobs();
+      if (history && !HLP.adapters) hlAdaptersRead().then(hlDrawSoon, function () {});
     }
   }
-  if (!topic) return;
+  if (!history) return;
   const list = hlRunMembersId(topic), key = S.folds[FOLD_ROW + list];
   if (topic.runExpansion?.key !== key) topic.runExpansion = { key: key };
   const expanded = topic.participants?.find(function (p) { return rowOpen(list, 'm:' + p.memberId); });
@@ -1146,7 +1161,7 @@ function hlConnect() {
     if (HL.topic) hlParticipantsRead(HL.topic);
     return false;
   });
-  on('background.changed', function (d) { if (HL.topic?.id === d.topicId) hlRunReadJobs(); return false; });
+  on('background.changed', function (d) { if (HL.topic?.id === d.topicId) hlRunRefreshJobs(d); return false; });
   on('instances.changed', function () {
     hlBusy().then(function () { render(true); });
     if (HL.topic) hlParticipantsRead(HL.topic);

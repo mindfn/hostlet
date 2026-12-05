@@ -1369,6 +1369,9 @@
     },
     "chat": {
      "runnerTip": "{0} 正在运行",
+     "runningJobs": "{0} 条后台命令运行中",
+     "jumpJob": "定位到后台命令 · {0}",
+     "jobInExecution": "占位消息已删除，在执行面板查看 · {0}",
      "collapsedRun": "{0}正在运行 · {1}",
      "collapsedUnread": "{0} 条未读消息",
      "collapsedCards": "{0} 项待确认",
@@ -2993,6 +2996,9 @@
     },
     "chat": {
      "runnerTip": "{0} is running",
+     "runningJobs": "Running background commands: {0}",
+     "jumpJob": "Go to background command · {0}",
+     "jobInExecution": "Running message deleted. View in Execution · {0}",
      "collapsedRun": "{0} running · {1}",
      "collapsedUnread": "{0} unread",
      "collapsedCards": "{0} awaiting confirmation",
@@ -3579,6 +3585,11 @@
     }
    ],
    "topicIndicators": [
+    {
+     "dot": "run",
+     "tip": "@jobTip",
+     "when": "@jobTip"
+    },
     {
      "parts": "@runners",
      "each": {
@@ -4509,6 +4520,20 @@
               }
              }
             ]
+           },
+           {
+            "type": "each",
+            "from": "$.jobRunners",
+            "itemKey": "@mid",
+            "control": {
+             "type": "chip",
+             "lead": [{ "dot": "run" }],
+             "icon": "terminal",
+             "label": "@label",
+             "tip": "@tip",
+             "act": "@act",
+             "args": { "mid": "@mid", "a": "@address" }
+            }
            }
           ]
          },
@@ -7408,6 +7433,8 @@
           "row": {
            "layout": "two",
            "key": "@id",
+           "act": "@openAct",
+           "args": { "a": "@go" },
            "lead": [
             {
              "dot": "@tone",
