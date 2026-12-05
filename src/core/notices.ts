@@ -58,6 +58,7 @@ export interface NoticeMute {
   id: string;
   /** Exact notice key (no trailing `:`), or category namespace prefix ending in `:`. */
   key: string;
+  scope: NoticeMuteScope;
   from: Sender;
   label: string;
   i18n?: LText;
@@ -150,12 +151,14 @@ export function noticesPlugin(home: Home): Plugin {
           if (!notice) throw new HttpError(404, '找不到这条通知。');
           if (!notice.key) throw new ArgsError('这条通知没有标识，暂不支持屏蔽。');
           const category = noticeMuteCategory(notice.key);
-          const ruleKey = scope === 'item' || !category ? notice.key : category;
+          const resolvedScope: NoticeMuteScope = scope === 'item' || !category ? 'item' : 'category';
+          const ruleKey = resolvedScope === 'category' ? category! : notice.key;
           let rule = muted.find((item) => item.key === ruleKey);
           if (!rule) {
             rule = {
               id: newId('nmt'),
               key: ruleKey,
+              scope: resolvedScope,
               from: notice.from,
               label: muteLabel(notice.text),
               ...(notice.i18n ? { i18n: notice.i18n } : {}),
@@ -184,7 +187,13 @@ export function noticesPlugin(home: Home): Plugin {
       ctx.provide('notices', notices);
 
       const entry = ctx.get('entry');
-      ctx.effect(entry.op({ name: 'channel.notices', about: '查看宿主的通知。', http: ['GET', '/api/notices'], agent: true, run: () => notices.list() }));
+      ctx.effect(entry.op({
+        name: 'channel.notices', about: '查看宿主的通知。', http: ['GET', '/api/notices'], agent: true,
+        run: () => notices.list().map((notice) => {
+          const muteCategory = notice.key ? noticeMuteCategory(notice.key) : undefined;
+          return muteCategory ? { ...notice, muteCategory } : notice;
+        }),
+      }));
       ctx.effect(entry.op({ name: 'channel.notices_muted', about: '查看收件箱已屏蔽的通知规则。', http: ['GET', '/api/notices/muted'], agent: true, run: () => notices.muted() }));
       ctx.effect(entry.op({
         name: 'channel.notice_mute', about: '按通知编号屏蔽同类或单条通知，并清掉当前匹配的通知。',

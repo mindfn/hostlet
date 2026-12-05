@@ -5329,7 +5329,7 @@
               "id": "@id",
               "scope": "item"
              },
-             "when": "@canMuteSingleOnly"
+             "when": "!@canMuteCategory"
             }
            ]
           }
@@ -5343,16 +5343,6 @@
             "id": "@id"
            },
            "when": "@clear"
-          },
-          {
-           "icon": "mute",
-           "label": "@muteLabel",
-           "act": "hlNoticeMute",
-           "args": {
-            "id": "@id",
-            "scope": "@muteScope"
-           },
-           "when": "@canMute"
           },
           {
            "icon": "delete",

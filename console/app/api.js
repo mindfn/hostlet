@@ -313,7 +313,7 @@ function hlApplyI18n(data) {
   if (data.lang) hlApplyLang(data.lang);
 }
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlFetch('GET', '/api/config'), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted').catch(function () { return []; }), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlFetch('GET', '/api/config'), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
     .then(function ([, members, config, owner, drafts, notices, mutedNotices, i18nData]) { Object.assign(HL, { members, drafts, notices, mutedNotices, ready: true }); hlSetOwner(owner); hlConfigApply(config); hlApplyI18n(i18nData); hlSyncLang(config); hlInboxSync(); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
@@ -1022,7 +1022,7 @@ function hlConnect() {
   });
   const readNotices = function () {
     const read = ++noticeRead;
-    Promise.all([hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted').catch(function () { return []; })]).then(function ([notices, mutedNotices]) {
+    Promise.all([hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted')]).then(function ([notices, mutedNotices]) {
       if (read !== noticeRead) return;
       HL.notices = notices;
       HL.mutedNotices = mutedNotices;

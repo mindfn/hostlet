@@ -4333,10 +4333,6 @@ function hlInboxDraftSourceAt(el, key) {
   if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
   return hlInboxDraftSource(HL_INBOX_ROW.peek(key));
 }
-function hlNoticeMuteCategory(key) {
-  const cut = typeof key === 'string' ? key.lastIndexOf(':') : -1;
-  return cut > 0 && cut < key.length - 1 ? key.slice(0, cut + 1) : '';
-}
 VM.hlInbox = function () {
   const sub = function (what, topicId, at) { return [what, HL_TOPIC_LABEL.title(topicId), at ? hm(Number(at)) : ''].filter(Boolean).join(' · '); };
   const sysLabel = typeof tc === 'function' && tc('host.system') !== 'host.system' ? tc('host.system') : tc('hl.common.system');
@@ -4403,12 +4399,8 @@ VM.hlInbox = function () {
     if (!n) return null;
     const m = n.from.kind === 'member' ? hlMember(n.from.id) : null;
     const text = n.i18n && typeof tcText === 'function' ? tcText(n.i18n, n.text) : n.text;
-    const muteCategory = n.key ? hlNoticeMuteCategory(n.key) : '';
-    const canMute = !!n.key;
-    const canMuteCategory = !!muteCategory;
     return { key: key, id: n.id, who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : n.from.kind === 'system' ? sysLabel : n.from.id) + ' · ' + hlInboxPlain(text, 48), sub: [tc('hl.inbox.notice'), hm(n.at)].join(' · '), html: mdHtml(text), clear: true,
-      canMute: canMute, canMuteCategory: canMuteCategory, canMuteSingleOnly: canMute && !canMuteCategory,
-      muteScope: canMuteCategory ? 'category' : 'item', muteLabel: canMuteCategory ? tc('hl.inbox.muteCategory') : tc('hl.inbox.muteNotice'),
+      canMute: !!n.key, canMuteCategory: !!n.muteCategory,
       actions: n.actions?.map(function (action, i) { return { label: action.labelI18n && typeof tcText === 'function' ? tcText(action.labelI18n, action.label) : action.label, danger: action.danger, noticeId: n.id, i: i }; }),
       go: n.open || '', goLabel: tc('hl.inbox.goNotice'), goNotice: !n.actions?.length ? n.id : '', goAt: n.at };
   });
@@ -4416,7 +4408,7 @@ VM.hlInbox = function () {
     const m = rule.from.kind === 'member' ? hlMember(rule.from.id) : null;
     const fromLabel = m ? m.name : rule.from.kind === 'system' ? sysLabel : rule.from.id;
     const text = rule.i18n && typeof tcText === 'function' ? tcText(rule.i18n, rule.label) : rule.label;
-    const scopeLabel = rule.key.endsWith(':') ? tc('hl.inbox.mutedScopeCategory') : tc('hl.inbox.mutedScopeItem');
+    const scopeLabel = rule.scope === 'category' ? tc('hl.inbox.mutedScopeCategory') : tc('hl.inbox.mutedScopeItem');
     return { key: 'm:' + rule.id, id: rule.id, who: m ? m.id : '', icon: m ? '' : 'mute',
       title: fromLabel + (text ? ' · ' + hlInboxPlain(text, 44) : ''),
       sub: [scopeLabel, rule.key, hm(rule.at)].filter(Boolean).join(' · ') };
@@ -4586,7 +4578,7 @@ A.hlNoticeAct = function (d) {
 A.hlNoticeClear = function (d) { hlFetch('DELETE', d.id ? '/api/notices/' + d.id : '/api/notices').catch(hlFail); };
 A.hlNoticeMute = function (d) {
   return hlFetch('POST', '/api/notices/' + d.id + '/mute', d.scope ? { scope: d.scope } : {}).then(function (rule) {
-    toast(rule?.key?.endsWith(':') ? tc('hl.inbox.mutedCategoryDone') : tc('hl.inbox.mutedItemDone'));
+    toast(rule?.scope === 'category' ? tc('hl.inbox.mutedCategoryDone') : tc('hl.inbox.mutedItemDone'));
   }).catch(hlFail);
 };
 A.hlNoticeUnmute = function (d) {

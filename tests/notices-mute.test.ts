@@ -47,6 +47,13 @@ test('muting notices clears open matches, emits notice.dismissed, blocks future 
   const outage = notices.add({ key: 'recovery.outage', from: systemSender, text: 'Network outage' });
   const unkeyed = notices.add({ from: systemSender, text: 'Restart finished' });
 
+  // GET /api/notices projects muteCategory from the core helper without mutating stored Notice records.
+  const listed = await (await fetch(t.host.url + '/api/notices')).json() as (Notice & { muteCategory?: string })[];
+  assert.equal(listed.find((n) => n.id === pr1.id)?.muteCategory, 'github:pr:');
+  assert.equal(listed.find((n) => n.id === paused.id)?.muteCategory, 'github:paused:pr:');
+  assert.equal(listed.find((n) => n.id === outage.id)?.muteCategory, undefined);
+  assert.equal(listed.find((n) => n.id === unkeyed.id)?.muteCategory, undefined);
+
   // Unkeyed notices cannot be muted; missing notice returns 404.
   const badUnkeyed = await fetch(t.host.url + `/api/notices/${unkeyed.id}/mute`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(badUnkeyed.status, 400);
@@ -60,6 +67,7 @@ test('muting notices clears open matches, emits notice.dismissed, blocks future 
   assert.equal(muteCategoryRes.status, 200);
   const prRule = await muteCategoryRes.json() as NoticeMute;
   assert.equal(prRule.key, 'github:pr:');
+  assert.equal(prRule.scope, 'category');
   assert.equal(prRule.label, 'PR #1 updated');
   assert.deepEqual(dismissed, [[pr1.id, pr2.id]]);
   assert.deepEqual(notices.list().map((n) => n.id), [paused.id, outage.id, unkeyed.id]);
@@ -79,6 +87,7 @@ test('muting notices clears open matches, emits notice.dismissed, blocks future 
   assert.equal(muteItemRes.status, 200);
   const issueRule = await muteItemRes.json() as NoticeMute;
   assert.equal(issueRule.key, 'github:issue:owner/repo#10');
+  assert.equal(issueRule.scope, 'item');
   assert.equal(notices.list().some((n) => n.id === issue1.id), false);
   assert.equal(notices.list().some((n) => n.id === issue2.id), true);
   notices.add({ key: 'github:issue:owner/repo#10', from: githubSender, text: 'Issue #10 comment' });
@@ -91,6 +100,7 @@ test('muting notices clears open matches, emits notice.dismissed, blocks future 
   assert.equal(muteOutageRes.status, 200);
   const outageRule = await muteOutageRes.json() as NoticeMute;
   assert.equal(outageRule.key, 'recovery.outage');
+  assert.equal(outageRule.scope, 'item');
   notices.add({ key: 'recovery.outage', from: systemSender, text: 'Network outage again' });
   assert.equal(notices.list().some((n) => n.key === 'recovery.outage'), false);
 
