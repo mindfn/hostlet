@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxam0gs5be807bd2",
+  "plan": "plan_mxagc6bxa2ac76a3",
+  "commit": "fb1a6dcbd66b4591f553d57ac04654d42cf75104",
+  "intent": "e7b81c556957ac64831772ef",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796487430003,
+      "turnId": "turn_mxam0h3g422bcb17",
+      "approved": true,
+      "text": "同意 `fb1a6dc`。在 `d5284dc` 上独立通过类型检查、空目录试启动、33 个专项及隔离用例。仓库全测 1,306 项通过，1 项跳过。[专项与隔离复验](res:topic/top_mwu4uazh16d026da/tmp/review-fb1a6dc-recheck.log) · [全测](res:topic/top_mwu4uazh16d026da/tmp/review-fb1a6dc-full.log)\n\n直接复用旧迁移的 `rewriteJson`。实际历史路径改写通过。工具输出有真实分歧时在写入前拒绝，原频道、SQLite 和轨迹文件保持完整。隔离演练通过强停回合、停宿主、迁移及启动，工具结果可完整读回。4170 只读预演覆盖 7,936 个回合，零冲突。[4170 只读预演](res:topic/top_mwu4uazh16d026da/tmp/review-fb1a6dc-readonly.log)\n\n4170 已有一批普通重启在等空闲。待该批重启完成后合入，轨迹拆分按已定的停机迁移顺序生效。",
+      "values": {
+        "tests": "passed",
+        "highlight": "复用旧迁移的实际路径规则，真实输出分歧在写入前拒绝，保留原始记录。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1300",
+    "ℹ pass 1299",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
