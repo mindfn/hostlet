@@ -72,7 +72,7 @@ const TRANSIENT_NETWORK_CODES = new Set([
   'UND_ERR_BODY_TIMEOUT',
 ]);
 
-const TRANSIENT_NETWORK_MESSAGE = /\b(?:econnreset|econnrefused|etimedout|epipe|eai_again|enetunreach|ehostunreach|econnaborted|socket hang up|other side closed)\b/i;
+const TRANSIENT_SOCKET_CLOSE_MESSAGE = /^(?:socket hang up|other side closed)$/i;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -87,6 +87,39 @@ function describeErrorNode(error: unknown): string {
   return message || code;
 }
 
+function firstErrorCode(error: unknown, seen = new Set<unknown>(), depth = MAX_ERROR_CAUSE_DEPTH): string {
+  if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return '';
+  seen.add(error);
+  const record = error as { code?: unknown; cause?: unknown };
+  if (typeof record.code === 'string' && record.code.trim()) return record.code.trim().toUpperCase();
+  return record.cause !== undefined ? firstErrorCode(record.cause, seen, depth - 1) : '';
+}
+
+function selectAggregateErrors(errors: readonly unknown[]): unknown[] {
+  const selected: unknown[] = [];
+  const seenCodes = new Set<string>();
+  const extras: unknown[] = [];
+  for (const item of errors) {
+    const code = firstErrorCode(item);
+    if (code) {
+      if (!seenCodes.has(code)) {
+        seenCodes.add(code);
+        selected.push(item);
+      } else {
+        extras.push(item);
+      }
+    } else {
+      extras.push(item);
+    }
+    if (selected.length >= 8) break;
+  }
+  for (const item of extras) {
+    if (selected.length >= 2) break;
+    selected.push(item);
+  }
+  return selected;
+}
+
 function collectCauseDetails(error: unknown, seen: Set<unknown>, depth: number, out: string[]): void {
   if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return;
   seen.add(error);
@@ -97,7 +130,7 @@ function collectCauseDetails(error: unknown, seen: Set<unknown>, depth: number, 
     collectCauseDetails(record.cause, seen, depth - 1, out);
   }
   if (Array.isArray(record.errors)) {
-    for (const item of record.errors.slice(0, 2)) {
+    for (const item of selectAggregateErrors(record.errors)) {
       const detail = describeErrorNode(item);
       if (detail && !out.includes(detail)) out.push(detail);
       collectCauseDetails(item, seen, depth - 1, out);
@@ -118,22 +151,27 @@ function formatErrorDetail(error: unknown): string {
   return `${base} (${(compact.length ? compact : filtered).join('; ')})`;
 }
 
-function hasTransientNetworkCause(error: unknown, seen = new Set<unknown>(), depth = MAX_ERROR_CAUSE_DEPTH): boolean {
+function hasTransientNetworkCause(
+  error: unknown,
+  seen = new Set<unknown>(),
+  depth = MAX_ERROR_CAUSE_DEPTH,
+  isCause = false,
+): boolean {
   if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return false;
   seen.add(error);
   const record = error as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
-  if (typeof record.code === 'string' && TRANSIENT_NETWORK_CODES.has(record.code.trim().toUpperCase())) {
+  const code = typeof record.code === 'string' ? record.code.trim().toUpperCase() : '';
+  if (code) {
+    if (TRANSIENT_NETWORK_CODES.has(code)) return true;
+  } else if (isCause && typeof record.message === 'string' && TRANSIENT_SOCKET_CLOSE_MESSAGE.test(record.message.trim())) {
     return true;
   }
-  if (typeof record.message === 'string' && TRANSIENT_NETWORK_MESSAGE.test(record.message)) {
-    return true;
-  }
-  if (record.cause !== undefined && hasTransientNetworkCause(record.cause, seen, depth - 1)) {
+  if (record.cause !== undefined && hasTransientNetworkCause(record.cause, seen, depth - 1, true)) {
     return true;
   }
   if (Array.isArray(record.errors)) {
     for (const item of record.errors) {
-      if (hasTransientNetworkCause(item, seen, depth - 1)) return true;
+      if (hasTransientNetworkCause(item, seen, depth - 1, true)) return true;
     }
   }
   return false;

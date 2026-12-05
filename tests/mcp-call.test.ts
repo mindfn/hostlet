@@ -735,6 +735,42 @@ test('HTTP MCP client formats nested/timeout/TLS causes with credential redactio
       /fetch failed \(read ECONNRESET\)/,
     );
     assert.equal(tightAttempts, 1);
+
+    // 6) Configuration URL parse error stays single-attempt even when the URL path contains a network error token.
+    for (const path of ['status', 'ECONNRESET']) {
+      let urlAttempts = 0;
+      globalThis.fetch = ((...args: Parameters<typeof fetch>) => {
+        urlAttempts += 1;
+        return originalFetch(...args);
+      }) as typeof fetch;
+      await assert.rejects(
+        () => callTool({ url: `http://127.0.0.1:bad-port/${path}` }, {}, 'ping', {}, 1000),
+        /ERR_INVALID_URL: Invalid URL/i,
+      );
+      assert.equal(urlAttempts, 1, `invalid URL /${path} must not trigger a transport retry`);
+    }
+
+    // 7) Multi-address AggregateError compresses duplicate codes while preserving every distinct error code.
+    let multiAttempts = 0;
+    globalThis.fetch = (async () => {
+      multiAttempts += 1;
+      const failures = [
+        Object.assign(new Error('connect ENETUNREACH fd00::1:443'), { code: 'ENETUNREACH' }),
+        Object.assign(new Error('connect ENETUNREACH fd00::2:443'), { code: 'ENETUNREACH' }),
+        Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:443'), { code: 'ECONNREFUSED' }),
+      ];
+      throw new TypeError('fetch failed', { cause: new AggregateError(failures) });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /ENETUNREACH/);
+        assert.match(msg, /ECONNREFUSED/);
+        return true;
+      },
+    );
+    assert.equal(multiAttempts, 2);
   } finally {
     globalThis.fetch = originalFetch;
   }
