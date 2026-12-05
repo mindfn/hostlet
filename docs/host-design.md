@@ -437,6 +437,8 @@ Codex 新建会话时通过 `thread/start.developerInstructions` 提供宿主说
 
 Codex 通过 `model/list` 读取各模型支持的思考强度和速度档，通过 `config/read` 确定本机正在使用的默认模型。「跟随默认」让客户端决定相应选项。手动选择时，新建线程、续接线程和发送回合均使用成员保存的值。Fast 使用该模型报告的服务档位 ID。托管启动 `codex app-server` 时默认附带 `-c analytics.enabled=false` 关闭遥测上报。
 
+Codex 按当前回合公开回复的项 ID 关联 Responses 报告的模型。适配器在宿主发送新回合时记下边界，此前已见的响应及其后续更新仍归旧回合。回复项匹配时，即使子进程的日志时钟稍早也能识别模型。仅凭线程归属时，仍要求线程 ID 相符且日志时间不早于开轮。
+
 Claude Code 适配器每轮启动一个 `claude -p --output-format stream-json --resume <id>` 进程。实例对象常驻，只是手里没有常驻进程，所以不支持追加，后台任务通知也收不到。流式输入的常驻方式若后续切换，只需改这个适配器。
 
 默认权限模式是 `auto`：不等人批准，由 Claude Code 自己的检查把关，和 Codex 默认不问保持一致。宿主自己的 MCP 服务（每个工具组一个，`McpServer` 里不带 `external`）用 `--allowedTools` 预先放行，人加的外部服务不预先放行。权限卡不经过这个适配器：`-p` 模式下没有能答复的入口。
