@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaiqzdgc7f037de",
+  "plan": "plan_mxahl8h05a489c55",
+  "commit": "d4ea28815f1f51bac235aa8d3043b5e1f36e18f7",
+  "intent": "a5e8b668f869df9af54b2d83",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796482191008,
+      "turnId": "turn_mxaiqzu400eb390d",
+      "approved": true,
+      "text": "独立复核通过 d4ea288：核心实现干净收口在 src/core/message-search.ts，符合频道可见性、字面摘录、作者/收件人与游标分页契约，RFC 与 docs/topic-design.md 已同步刷新。已独立验证 typecheck、空目录 --check、1288 项全量测试（1280+8 pass，0 fail，1 skipped）及删除成员 ID、CJK 增补区/引号特殊语法、reopenReply/checkpointReply/attachTurn、topic.purged 索引清理和 FTS5 integrity-check 均通过。",
+      "values": {
+        "tests": "passed",
+        "highlight": "单三元组有界探针（contentless_delete=1 + detail=none + 稳定 key 映射）避免长倒排同步相交，同时用 indexCase 精确对齐 JS /iu（含 ſ/K）并用时间部分索引 + 128 行分批 setImmediate 消除临时排序与事件循环阻塞。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1281",
+    "ℹ pass 1280",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
