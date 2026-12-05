@@ -1821,8 +1821,8 @@ VM.hlComposer = function () {
     runners: hlRunners(live, name), jobRunners: [...(t.run?.liveByMessage?.values() || [])]
       .sort((a, b) => a.startedAt - b.startedAt).map((job) => {
         const summary = (job.note?.trim() || job.command).replace(/\s+/g, ' ');
-        return { mid: job.messageId, label: hlLine(summary, 18), tip: tc(job.messageDeleted ? 'hl.chat.jobInExecution' : 'hl.chat.jumpJob', hlLine(summary, 120)),
-          act: job.messageDeleted ? 'hlGo' : 'msgJump', address: job.messageDeleted ? 'chat-' + t.id + '?job=' + encodeURIComponent(job.id) : undefined };
+        return { mid: job.messageId, label: summary, tip: tc(job.messageDeleted ? 'hl.chat.jobInExecution' : 'hl.chat.jumpJob', summary),
+          address: job.messageDeleted ? 'chat-' + t.id + '?job=' + encodeURIComponent(job.id) : undefined };
       }), notices: hlNewsItems(t, name) });
 };
 /* Combined projection kept for navigation/trajectory tests that inspect the whole chat state at once. */

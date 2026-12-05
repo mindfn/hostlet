@@ -14,6 +14,8 @@
 .cap-acts { display: flex; flex: none; align-items: center; gap: var(--sp-xs); }
 button.cap-lead { border: 0; padding: 0; background: none; border-radius: inherit; cursor: pointer; }
 button.cap-lead:focus-visible { outline: var(--sp-hairline) solid var(--accent-fg); }
+.cap-lead:has(> .dot) { position: relative; }
+.cap-lead > .dot { position: absolute; inset-inline-start: 0; inset-block-end: 0; pointer-events: none; }
 .cap-x :is(.cap-acts, .cap-row) { visibility: hidden; transition: visibility 0s linear calc(var(--reveal-hold) + var(--dur-med)); }
 :is(.cap:hover, .cap:focus-within, .cap.tap-on, :where(.rstack.tap-on) .cap.tap-cap, .cap-pill:is([data-hot], :focus-within)) .cap-x :is(.cap-acts, .cap-row) { visibility: visible; transition-delay: 0s; }
 .cap-x b { font-weight: 600; color: var(--c, var(--identity-fallback)); }

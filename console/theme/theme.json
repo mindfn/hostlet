@@ -4518,22 +4518,21 @@
                 }
                ]
               }
+             },
+             {
+              "from": "$.jobRunners",
+              "item": {
+               "who": "background",
+               "dot": "run",
+               "state": [{ "text": "@label" }],
+               "tip": "@tip",
+               "open": [
+                { "when": "@address", "act": "hlGo", "args": { "a": "@address", "mid": "@mid" } },
+                { "act": "msgJump", "args": { "mid": "@mid" } }
+               ]
+              }
              }
             ]
-           },
-           {
-            "type": "each",
-            "from": "$.jobRunners",
-            "itemKey": "@mid",
-            "control": {
-             "type": "chip",
-             "lead": [{ "dot": "run" }],
-             "icon": "terminal",
-             "label": "@label",
-             "tip": "@tip",
-             "act": "@act",
-             "args": { "mid": "@mid", "a": "@address" }
-            }
            }
           ]
          },

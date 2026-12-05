@@ -5631,8 +5631,8 @@ test('the composer discovers every running job without history and discards supe
   `);
   run("showPanel('overview'); hlRunViewChanged()");
   await settlePanel();
-  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => [j.mid, j.label, j.act])'), [
-    ['msg2', 'serve', 'msgJump'], ['msg1', 'Build release', 'msgJump'],
+  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => [j.mid, j.label])'), [
+    ['msg2', 'serve'], ['msg1', 'Build release'],
   ]);
   assert.equal(run("requested(jobsPath('first'))"), 0);
   run(`
