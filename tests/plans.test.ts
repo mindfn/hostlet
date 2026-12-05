@@ -2590,9 +2590,9 @@ test('a handoff to the topic’s default member attaches only progress they can 
   };
 
   // A reply the default member cannot read: no link, not even though the owner can read it.
-  const hidden = await move('Hidden from default', [ann.id, 'owner']);
+  const hidden = await move('Hidden from default', [ann.id, 'owner', sam.id]);
   const restricted = t.messages.forMember(ann.id).page(hidden.workA.id).filter((m) => m.from.id === ann.id && m.content.includes(hidden.id)).at(-1)!;
-  assert.deepEqual(restricted.visibility, [ann.id, 'owner'], 'the owner can read it, the default member cannot');
+  assert.deepEqual(restricted.visibility, [ann.id, 'owner', sam.id], 'the owner and even the default member can read it, but it is not public');
   const lineHidden = handoffs(hidden.workB.id).at(-1)!.content;
   assert.match(lineHidden, /此前跟进/);
   assert.ok(!lineHidden.includes('最近进展'), lineHidden);
@@ -2603,6 +2603,38 @@ test('a handoff to the topic’s default member attaches only progress they can 
   const reply = t.messages.page(open.workA.id).filter((m) => m.from.id === ann.id && m.content.includes(open.id)).at(-1)!;
   assert.ok(reply, 'Ann’s public reply is there');
   assert.match(lineOpen, new RegExp(`最近进展 \\[进展\\]\\(#chat-${open.workA.id}/${reply.id}\\)`), lineOpen);
+});
+
+test('an unnamed handoff never links progress that is not public, even when the topic’s default member could read it', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const ren = t.members.save({ name: 'Ren', handle: 'ren', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', defaultMember: sam.id });
+  // Ren, not the default member, is the one who last spoke in the destination: delivery would prefer him.
+  t.messages.publish({ topicId: workB.id, from: { kind: 'member', id: ren.id }, content: '我最近在跟进这里的事' });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Private to default', doc: summaryDoc(home) })).body;
+  const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  t.a2a.markRead(workA.id, ann.id, res.body.jump.url.split('/')[1]);
+  // The follower's reply is readable by the owner and the destination's default member — but it is not public.
+  t.a2a.send({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${noted.id} 的进展整理一下`, visibility: [ann.id, 'owner', sam.id] });
+  t.a2a.hold(false);
+  await until(() => t.a2a.turns(workA.id).some((turn) => turn.memberId === ann.id), 'Ann to answer');
+  await idle(t, workA.id);
+  t.a2a.hold(true);
+  await until(() => kept(t, home.id).some((p) => p.id === noted.id && p.trail.some((s) => s.what === 'mentioned')), 'the mention to be recorded');
+  const reply = t.messages.forMember(sam.id).page(workA.id).filter((m) => m.from.id === ann.id && m.content.includes(noted.id)).at(-1)!;
+  assert.ok(reply, 'the default member can read the reply');
+  // Moved without naming a member: the link must not go in, because whoever picks it up is not known.
+  const moved = await api(t, 'PATCH', '/api/plans/' + noted.id, { at: workB.id });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const line = t.messages.page(workB.id).filter((m) => m.content.startsWith('开始做一条规划')).at(-1)!.content;
+  assert.match(line, /此前跟进：Ann，最近交办 \[交办\]/);
+  assert.ok(!line.includes('最近进展'), line);
 });
 
 test('members can correct or drop owner acceptance items the owner has not passed, but passed ones stay protected', async (ctx) => {

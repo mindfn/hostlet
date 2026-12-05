@@ -847,9 +847,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const now = startedBefore && working?.deletedAt === null ? currentPlace(plan, working, follower, OWNER_ID) : undefined;
       const progress = now && now.what !== 'started' ? now : undefined;
       const legible = (where?: string) => {
-        if (!where || !recipient) return false;
+        if (!where) return false;
         const [chat, id] = where.split('/');
-        return !!id && a2a.worksIn(chat!.slice(5), recipient) && !!messages.forMember(recipient).get(id);
+        if (!id) return false;
+        // Named delivery: the recipient is known — the link goes in when they work there and can read it.
+        if (recipient) return a2a.worksIn(chat!.slice(5), recipient) && !!messages.forMember(recipient).get(id);
+        // Unnamed delivery goes to whoever A2A picks in the topic: only a message anyone there can read is linked.
+        const message = messages.get(id);
+        return !!message && visibleTo(message.visibility, null);
       };
       const followup = startedBefore
         ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${legible(startedBefore.where) ? `，最近交办 ${link('交办', startedBefore.where!)}` : ''}${progress?.where && legible(progress.where) ? `，最近进展 ${link('进展', progress.where)}` : ''}；先读原楼和最近交单再动手，避免重做。`
@@ -923,12 +928,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (existing) {
         const target = need(existing);
         checkAssignee(memberId, target);
-        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from, memberId ?? target.defaultMember), stamp) };
+        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from, memberId), stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
       const lead = memberId || caller.member?.id || parent.defaultMember;
-      const delivery = handoff(home, plan, caller, memberId, from, lead);
+      const delivery = handoff(home, plan, caller, memberId, from, memberId);
       a2a.checkNewTopicSend(delivery, lead);
       const target = topics.create({
         title: options.title?.trim() || plan.title,
