@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxakk9cl0c473f8f",
+  "plan": "plan_mxah5peu0b84d8f2",
+  "commit": "d5284dc03f9044f37875b7cc23fc2c38df9b80d4",
+  "intent": "e9fcfc5856a509ab061e8aa7",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796484781866,
+      "turnId": "turn_mxakk9nq72d8f831",
+      "approved": true,
+      "text": "独立复验通过。300 项控制台与 PDL 测试通过。隔离 Chrome 中，切题返回和离开执行后重开两种迟到回包均只保留首页，无旧高亮或 after，连续导航正常翻第二页并定位一次。真实服务就绪原位更新、删占位后跳转及停止也通过。签名前已完成专项验证。我会继续跑全量合入门禁并执行主干更新。",
+      "values": {
+        "tests": "skipped",
+        "highlight": "分页目标与定位回调按导航和执行页生命周期一起失效，正常深链仍只高亮一次"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1284",
+    "ℹ pass 1283",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
