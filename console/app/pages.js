@@ -1944,7 +1944,8 @@ A.hlChatViewToggle = function () {
       if (typeof streamScrollTo === 'function') streamScrollTo(null);
     } else if (prevAnchor?.mid) {
       if (hlMessageIn(t, prevAnchor.mid)) {
-        if (typeof streamScrollTo === 'function') streamScrollTo(prevAnchor);
+        const target = hlVisibleRestoreTarget(t, prevAnchor.mid, prevAnchor.off);
+        if (target && typeof streamScrollTo === 'function') streamScrollTo(target);
       } else {
         hlJumpToMessage(t, prevAnchor.mid, { instant: true, off: prevAnchor.off });
       }
@@ -2983,6 +2984,17 @@ onRender(function () {
     }, 0, { instant: job.instant, off: job.off });
   });
 });
+/* Reading-position restore must never re-open a floor folded by config; land on its visible head instead. */
+function hlVisibleRestoreTarget(t, mid, off) {
+  const plan = hlStreamBuildPlan(t);
+  if (plan.byMid.has(mid)) return { mid: mid, off: off };
+  const message = hlMessageIn(t, mid);
+  const floorHead = (t.chatView || 'floors') === 'floors' && message?.thread && message.thread !== message.id ? message.thread : null;
+  if (!floorHead) return null;
+  if (plan.byMid.has(floorHead)) return { mid: floorHead, off: 0 };
+  if (plan.byMid.has('deleted-head:' + floorHead)) return { mid: 'deleted-head:' + floorHead, off: 0 };
+  return null;
+}
 /* Fixed addresses and in-channel jumps share the same history and floor handling. */
 async function hlJumpToMessage(t, mid, opts) {
   hlCancelMessageJump();
@@ -3025,10 +3037,18 @@ async function hlJumpToMessage(t, mid, opts) {
       message = hlMessageIn(t, mid);
     }
     if (!message) return hlJumpUnavailable(job);
-    if (view === 'floors' && message.thread && message.thread !== message.id) hlSetFloorOpen(t, message.thread, true);
-    const retriesTarget = function (m) { return m.retryOf === mid; };
-    if (t.messages.some(retriesTarget) || Object.values(t.live).some(retriesTarget)) t.expandedRetries.add(mid);
-    if (job.off == null && S.panelWide) S.panelWide = false;
+    const floorHead = view === 'floors' && message.thread && message.thread !== message.id ? message.thread : null;
+    if (job.off == null) {
+      if (floorHead) hlSetFloorOpen(t, floorHead, true);
+      const retriesTarget = function (m) { return m.retryOf === mid; };
+      if (t.messages.some(retriesTarget) || Object.values(t.live).some(retriesTarget)) t.expandedRetries.add(mid);
+      if (S.panelWide) S.panelWide = false;
+    } else {
+      const target = hlVisibleRestoreTarget(t, mid, job.off);
+      if (!target) return hlJumpUnavailable(job);
+      job.mid = target.mid;
+      job.off = target.off;
+    }
     job.ready = true;
     render(true);
   } catch (e) {

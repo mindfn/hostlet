@@ -3965,7 +3965,7 @@ test('a fixed message address loads the whole gap to recent history in bounded b
   assert.equal(run('hints.length'), 0);
 });
 
-test('resuming an old reading position uses the message locator and viewport offset without claiming the address', async () => {
+test('resuming an old reading position lands on the folded floor head without re-opening it, keeps visible anchors at their offset, and explicit jumps still expand', async () => {
   const { run, state } = messageNavigation();
   run(`
     const requests = [], offsets = [];
@@ -3986,10 +3986,95 @@ test('resuming an old reading position uses the message locator and viewport off
   await run("hlJumpToMessage(HL.topic, 'msg_9', { off: -31.5 })");
   assert.equal(run('requests.length'), 2);
   assert.equal(run('requests[0]'), '/api/topics/top_here/messages/msg_9/locate');
-  assert.equal(run('HL.topic.openFloors.has("msg_4")'), true);
-  assert.equal(run('JSON.stringify(offsets)'), '[["msg_9",-31.5]]');
+  assert.equal(run('HL.topic.openFloors.has("msg_4")'), false, 'automatic reading restore does not re-open a folded floor');
+  assert.equal(run('JSON.stringify(offsets)'), '[["msg_4",0]]', 'folded floor reply anchor lands on its visible head');
   assert.equal(run('HL.topic.addressMid'), undefined);
   assert.equal(state()[1], '#chat-top_here');
+
+  // When a reply is visible under current config (e.g. floorTail keeps it), reading restore preserves the exact reply and offset.
+  run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 1 },
+    ] }] };
+    offsets.length = 0;
+  `);
+  await run("hlJumpToMessage(HL.topic, 'msg_9', { off: -31.5 })");
+  assert.equal(run('HL.topic.openFloors.has("msg_4")'), false);
+  assert.equal(run('JSON.stringify(offsets)'), '[["msg_9",-31.5]]');
+
+  // When the floor head was deleted and replies are folded, automatic restore lands on the deleted-head summary row.
+  run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 0 },
+    ] }] };
+    HL.topic.messages = [historyMessage(9, { thread: 'msg_4', threadDeleted: true }), historyMessage(100)];
+    offsets.length = 0;
+  `);
+  await run("hlJumpToMessage(HL.topic, 'msg_9', { off: -20 })");
+  assert.equal(run('HL.topic.openFloors.has("msg_4")'), false);
+  assert.equal(run('JSON.stringify(offsets)'), '[["deleted-head:msg_4",0]]');
+
+  // An explicit message jump (no off) still expands the folded floor and claims the message address.
+  run(`
+    HL.topic.messages = [historyMessage(4), historyMessage(9, { thread: 'msg_4' }), historyMessage(100)];
+    offsets.length = 0;
+  `);
+  await run("hlJumpToMessage(HL.topic, 'msg_9')");
+  assert.equal(run('HL.topic.openFloors.has("msg_4")'), true);
+  assert.equal(run('JSON.stringify(offsets)'), '[["msg_9",null]]');
+  assert.equal(run('HL.topic.addressMid'), 'msg_9');
+  assert.equal(state()[1], '#chat-top_here/msg_9');
+});
+
+test('returning or reloading after scrolling inside an expanded floor re-folds the floor and lands on its head', async () => {
+  const { run } = messageNavigation();
+  run(`
+    const restored = [];
+    const el = { clientHeight: 600, isConnected: true };
+    streamRoot = () => el;
+    streamScrollTo = () => {};
+    let currentAnchor = { mid: 'msg_4', off: -16 };
+    streamReadingPosition = () => currentAnchor;
+    scrollToMessage = (mid, done, tries, opts) => {
+      restored.push([HL.topic.id, mid, opts?.off ?? null]);
+      done(true);
+    };
+    const replies = [1, 2, 3, 4, 5, 6, 7].map(i => historyMessage(i + 1, { thread: 'msg_1', replyTo: 'msg_1' }));
+    const floorMessages = [historyMessage(1), ...replies];
+    const openPlain = (id, messages) => {
+      const next = channel(id, messages);
+      next.closedFloors = new Set();
+      next.foldSeq = messages.reduce((n, m) => Math.max(n, m.seq || 0), 0);
+      HL.topic = next;
+      S.thread = id;
+      RENDER_BEFORE.forEach(fn => fn());
+      render();
+    };
+    openPlain('top_here', floorMessages);
+  `);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['msg_1']);
+
+  // Expand floor, scroll to reply #3 (msg_4), switch away to another topic and return.
+  run("A.hlFloorToggle({ mid: 'msg_1' }); currentAnchor = { mid: 'msg_4', off: -16 };");
+  assert.equal(run('VM.hlStream().items.length'), 8);
+  run("openPlain('top_other', [historyMessage(10)]);");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(JSON.parse(run("JSON.stringify(store.get('reading-message:top_here', null))")), { mid: 'msg_4', off: -16 });
+  run("restored.length = 0; openPlain('top_here', floorMessages);");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(run('HL.topic.openFloors.size'), 0, 'returning from another topic keeps the floor folded');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['msg_1']);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(restored)')), [['top_here', 'msg_1', 0]]);
+
+  // Simulate reload when persisted reading anchor points to reply #5 (msg_6).
+  run("store.set('reading-message:top_here', { mid: 'msg_6', off: -24 }); HL_READING_STREAM = null; restored.length = 0; openPlain('top_here', floorMessages);");
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(run('HL.topic.openFloors.size'), 0, 'reloading on a plain topic URL keeps the floor folded');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['msg_1']);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(restored)')), [['top_here', 'msg_1', 0]]);
 });
 
 test('an explicit jump supersedes a pending automatic reading restore in the same conversation', async () => {
