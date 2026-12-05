@@ -1409,7 +1409,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.effect(entry.op({
       name: 'instances.stop', about: '停止指定范围的实例。默认只停空闲实例，返回仍忙的实例。',
       input: object({
-        scope: object({ topicId, memberId: memberKey, adapter: { type: 'string' } }),
+        scope: object({ topicId, memberId: { ...memberKey, member: true }, adapter: { type: 'string' } }),
         force: { type: 'boolean', description: '强制停止正在运行的实例' },
       }),
       http: ['POST', '/api/instances/stop'],

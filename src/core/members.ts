@@ -5,7 +5,7 @@ import { extname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
-import { HANDLED, HttpError } from './entry.ts';
+import { ArgsError, HANDLED, HttpError } from './entry.ts';
 import type { Home } from './home.ts';
 import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
@@ -113,6 +113,8 @@ function sendPicture(res: ServerResponse, bytes: Buffer | undefined) {
 /** The id of the person the host belongs to. */
 export const OWNER_ID = 'owner';
 
+const memberIdSyntax = /^(?:mem_[a-z0-9]+|[^@:]+:.+)$/;
+
 /** Member identities and their declared delivery capabilities. */
 export interface Members {
   owner(): Owner;
@@ -124,6 +126,10 @@ export interface Members {
   people(): Member[];
   /** Any channel identity, including stopped plugin members. */
   get(id: string): MemberProfile | undefined;
+  /** Resolve a member reference entered by a person or agent. A known ID takes precedence. */
+  resolve(reference: string): MemberProfile | undefined;
+  /** Resolve an input reference or explain why it could not be resolved. */
+  requireId(reference: string): string;
   /** Whether this identity declares delivery, even while stopped. */
   acceptsDelivery(id: string): boolean;
   /** Whether this identity may receive a message now. */
@@ -225,6 +231,13 @@ export function membersPlugin(home: Home): Plugin {
     });
     const people = (): Member[] => [{ id: OWNER_ID, kind: 'person', ...owner(), adapter: '', options: {}, enabled: true }];
     const get = (id: string) => plugins.get(id)?.profile.member ?? find(id)?.member ?? people().find((m) => m.id === id);
+    const resolve = (reference: string): MemberProfile | undefined => {
+      const value = reference.trim();
+      const exact = get(value);
+      if (exact || memberIdSyntax.test(value)) return exact;
+      const handle = value.replace(/^@/, '').toLowerCase();
+      return [...list(), ...people()].find((member) => member.handle === handle);
+    };
     const checkHandle = (handle: string, id?: string) => {
       if (!handle) throw new Error('@ 名不能为空');
       const taken = [...list(), ...people()].find((m) => m.handle === handle && m.id !== id);
@@ -329,6 +342,14 @@ export function membersPlugin(home: Home): Plugin {
       },
       list,
       get,
+      resolve,
+      requireId(reference) {
+        const member = resolve(reference);
+        if (member) return member.id;
+        if (memberIdSyntax.test(reference.trim())) throw new ArgsError(`成员已经不在了：${reference}`);
+        const handles = [...list(), ...people()].filter((one) => service.acceptsDelivery(one.id)).map((one) => `@${one.handle}`);
+        throw new ArgsError(`没有 ${reference} 这个 @ 名。可以用 ${handles.join('、')}`);
+      },
       acceptsDelivery: (id) => plugins.get(id)?.stored.receives ?? get(id) !== undefined,
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
       receiver: (id) => registered.get(id)?.receive,

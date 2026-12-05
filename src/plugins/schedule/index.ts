@@ -531,7 +531,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         http: ['POST', '/api/schedule/remind'],
         input: object({
           id: { type: 'string' }, content: { type: 'string', minLength: 1 },
-          targets: { type: 'array', items: { type: 'string' } }, thread: { type: 'string' },
+          targets: { type: 'array', items: { type: 'string', member: true } }, thread: { type: 'string' },
         }, ['id', 'content']),
         run({ id, content, targets, thread }) {
           topicFor(id);
@@ -601,32 +601,18 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!members.get(id)) throw new ArgsError(`成员已经不在了：${id}`);
         return id;
       };
-      const resolveMemberId = (raw: string, allowId: boolean): string => {
-        if (allowId && !raw.startsWith('@')) {
-          if (members.get(raw)) return raw;
-          if (/^mem_[a-z0-9]+$/.test(raw) || raw.includes(':')) throw new ArgsError(`成员已经不在了：${raw}`);
-        }
-        const handle = raw.startsWith('@') ? raw.slice(1) : raw;
-        const all = [...members.list(), ...members.people()];
-        const hit = all.find((one) => one.handle === handle);
-        if (!hit) {
-          const handles = all.filter((one) => members.acceptsDelivery(one.id)).map((one) => `@${one.handle}`);
-          throw new ArgsError(`没有 ${raw} 这个${allowId ? '成员或 ' : ''}@ 名。可以用 ${handles.join('、')}`);
-        }
-        return hit.id;
-      };
       const resolveRemindTargets = (targets: string[], resolvedOnly = false): string[] =>
-        targets.map((raw) => resolvedOnly ? knownMemberId(raw) : resolveMemberId(raw, true));
+        targets.map(resolvedOnly ? knownMemberId : members.requireId);
       const normalizeRemindArgs = (raw: Record<string, unknown>, resolvedOnly = false): Record<string, unknown> => (
         Array.isArray(raw.targets) && raw.targets.every((one) => typeof one === 'string')
           ? { ...raw, targets: resolveRemindTargets(raw.targets, resolvedOnly) }
           : raw
       );
-      const normalizeOpArgs = (opName: string, raw: Record<string, unknown>, allowId = false): Record<string, unknown> => {
+      const normalizeOpArgs = (opName: string, raw: Record<string, unknown>): Record<string, unknown> => {
         if (opName === 'schedule.remind') return normalizeRemindArgs(raw);
         const targetOp = declared(opName);
         if (!targetOp) return raw;
-        return memberArgs(targetOp.input, raw, (handle) => resolveMemberId(handle, allowId)) as Record<string, unknown>;
+        return memberArgs(targetOp.input, raw, members.requireId) as Record<string, unknown>;
       };
       const verifyStoredOpArgs = (opName: string, raw: Record<string, unknown>): Record<string, unknown> => {
         if (opName === 'schedule.remind') return normalizeRemindArgs(raw, true);
@@ -653,8 +639,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           : item
       ));
       const digest = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex').slice(0, 16);
-      const normalizeStepsArgs = (steps: readonly TaskStep[], allowId = false): TaskStep[] =>
-        steps.map((step) => ({ ...step, args: normalizeOpArgs(step.op, step.args, allowId) }));
+      const normalizeStepsArgs = (steps: readonly TaskStep[]): TaskStep[] =>
+        steps.map((step) => ({ ...step, args: normalizeOpArgs(step.op, step.args) }));
       const verifyStoredStepsArgs = (steps: readonly TaskStep[]): TaskStep[] =>
         steps.map((step) => ({ ...step, args: verifyStoredOpArgs(step.op, step.args) }));
       const resolveCreateBinding = (
@@ -855,13 +841,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             topicId ?? undefined,
           );
           if (binding.kind === 'steps') {
-            const storedSteps = isAgentTask(by) ? normalizeStepsArgs(binding.steps, !member) : binding.steps;
+            const storedSteps = isAgentTask(by) ? normalizeStepsArgs(binding.steps) : binding.steps;
             return taskView(add({
               when: readWhen(when, now), steps: storedSteps, about, ref,
               topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
             }, now));
           }
-          const storedArgs = isAgentTask(by) ? normalizeOpArgs(binding.op, binding.args, !member) : binding.args;
+          const storedArgs = isAgentTask(by) ? normalizeOpArgs(binding.op, binding.args) : binding.args;
           return taskView(add({
             when: readWhen(when, now), op: binding.op, args: storedArgs, about, ref,
             topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
@@ -1009,7 +995,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (steps !== undefined) {
             const parsedSteps = readTaskSteps(steps as TaskStepInput[]);
             for (const step of parsedSteps) needOp(step.op);
-            const storedSteps = isAgentTask(previous.by) ? normalizeStepsArgs(parsedSteps, !member) : parsedSteps;
+            const storedSteps = isAgentTask(previous.by) ? normalizeStepsArgs(parsedSteps) : parsedSteps;
             bindingFields = { steps: storedSteps };
             nextOps = storedSteps.map((s) => s.op);
           } else if (op !== undefined || previous.op) {
@@ -1019,7 +1005,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             const nextArgs = !isAgentTask(previous.by)
               ? (args ?? baseArgs)
               : args !== undefined
-                ? normalizeOpArgs(nextOp, args, !member)
+                ? normalizeOpArgs(nextOp, args)
                 : (op !== undefined || enabled)
                   ? verifyStoredOpArgs(nextOp, baseArgs)
                   : baseArgs;

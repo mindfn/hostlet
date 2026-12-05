@@ -348,12 +348,8 @@ export function toolsPlugin(home: Home): Plugin {
           targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。填空数组时只发知会，省略时按正文行首 @ 投递。显式指定但无人可接收时会报错。' },
         }, ['content']),
         run({ content, replyTo, targets }: { content: string; replyTo?: string; targets?: string[] }, { topicId: here, member }) {
-          const byHandle = targets?.length
-            ? new Map([...members.list(), ...members.people()].map(({ id, handle }) => [handle.toLowerCase(), id]))
-            : undefined;
           const sent = a2a.send({
-            topicId: here, from: { kind: 'member', id: member.id }, content, replyTo,
-            targets: targets?.map((target) => members.get(target)?.id ?? byHandle?.get(target.replace(/^@/, '').toLowerCase()) ?? target),
+            topicId: here, from: { kind: 'member', id: member.id }, content, replyTo, targets,
             requireRecipient: Boolean(targets?.length),
           });
           const { id, thread, read } = sent.message;
