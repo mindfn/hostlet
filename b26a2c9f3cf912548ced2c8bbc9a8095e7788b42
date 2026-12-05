@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxahhwk69f328473",
+  "plan": "plan_mxagmoj9c85f6ef7",
+  "commit": "27ed54fd265027b04cc1a9243d68c982cb999a4b",
+  "intent": "5e036225a52f066f5f04185a",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796479646876,
+      "turnId": "turn_mxahhwwe8899a611",
+      "approved": true,
+      "text": "已独立审阅 27ed54fd 完整 diff、三张实测浏览器截图与 RFC 更新，并在独立工作树跑通 typecheck + background/console-navigation 289/289 全绿。参数前置校验、串行探针与 deadline/cancel 清理、stdout/stderr 跨块匹配、原卡片就绪/终态两次显式唤醒、重启对帐区分启动中与已就绪、控制台 starting/running 状态投影均无缺陷，同意按门禁合入。",
+      "values": {
+        "tests": "passed",
+        "highlight": "watchReadiness 串行受限探测（单次 2s 上限 + 退出后 1s 重试 + 统一 deadline/cancel 回收进程树与流监听）、stdout/stderr 分流滚动尾缓冲零漏字节匹配、以及原卡片就绪与终态两段原位显式唤醒清晰可靠"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1279",
+    "ℹ pass 1278",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
