@@ -85,6 +85,7 @@ const ICONS = {
   sliders: "<path d=\"M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6\"/>",
   net: "<rect x=\"3\" y=\"4\" width=\"18\" height=\"6\" rx=\"1.5\"/><rect x=\"3\" y=\"14\" width=\"18\" height=\"6\" rx=\"1.5\"/><path d=\"M7 7h.01M7 17h.01\"/>",
   bell: "<path d=\"M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9\"/><path d=\"M10.3 21a1.94 1.94 0 0 0 3.4 0\"/>",
+  belloff: "<path d=\"M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5\"/><path d=\"M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7\"/><path d=\"M10.3 21a1.94 1.94 0 0 0 3.4 0\"/><path d=\"m2 2 20 20\"/>",
   wave: "<path d=\"M2 12h2M6 8v8M10 5v14M14 8v8M18 10v4M22 12h0\"/>",
   palette: "<circle cx=\"13.5\" cy=\"6.5\" r=\"1\"/><circle cx=\"17.5\" cy=\"10.5\" r=\"1\"/><circle cx=\"8.5\" cy=\"7.5\" r=\"1\"/><circle cx=\"6.5\" cy=\"12.5\" r=\"1\"/><path d=\"M12 2a10 10 0 0 0 0 20 2 2 0 0 0 2-2v-.5a2 2 0 0 1 2-2h1.5A4.5 4.5 0 0 0 22 13 11 11 0 0 0 12 2z\"/>",
   clock: "<circle cx=\"12\" cy=\"12\" r=\"9\"/><path d=\"M12 7v5l3 2\"/>",
@@ -159,7 +160,7 @@ const ICONS = {
    latest 是“到最新” */
 const ICON_MEANING = {
   send: 'send2r', close: 'x', delete: 'trash', edit: 'pen', copy: 'copy', reply: 'macreturn', more: 'more', back: 'left', forward: 'forward', maximize: 'expand', zoomIn: 'magnifyPlus', zoomOut: 'magnifyMinus', system: 'megaphone',
-  expand: 'down', collapse: 'chevup', latest: 'arrowdown', jump: 'hook', openExternal: 'ext', prev: 'up', next: 'arrowdown', upload: 'upload', reject: 'ban', unlink: 'linkoff', release: 'unlock'
+  expand: 'down', collapse: 'chevup', latest: 'arrowdown', jump: 'hook', openExternal: 'ext', prev: 'up', next: 'arrowdown', upload: 'upload', reject: 'ban', unlink: 'linkoff', release: 'unlock', mute: 'belloff'
 };
 const ICON_RESERVED = ['x', 'trash', 'send2', 'send2r', 'up', 'arrowdown', 'chevup', 'ext', 'macreturn', 'hook'];
 function icon(n, s, cls) { const k = n && (ICON_MEANING[n] || n), g = k && ICONS[k]; if (!g) return ''; s = s || 16; return '<svg class="ic' + (cls ? ' ' + cls : '') + '" data-i="' + k + '" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + g + '</svg>'; }

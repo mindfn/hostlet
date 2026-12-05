@@ -1,6 +1,6 @@
 /* Data layer: reads over fetch, pushes over server-sent events. Everything the pages show is in HL. */
 'use strict';
-const HL = { topics: new Map(), trash: [], members: [], adapters: [], mentions: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, busy: {}, drafts: [], notices: [], topic: null, ready: false };
+const HL = { topics: new Map(), trash: [], members: [], adapters: [], mentions: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, busy: {}, drafts: [], notices: [], mutedNotices: [], topic: null, ready: false };
 /* What is open on screen (popups): kept where the engine watches, so opening and closing draws only what changed. */
 const HU = pdlTrack({ pop: null, inbox: false, rulesStage: 0, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', topicTag: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
@@ -313,8 +313,8 @@ function hlApplyI18n(data) {
   if (data.lang) hlApplyLang(data.lang);
 }
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlFetch('GET', '/api/config'), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
-    .then(function ([, members, config, owner, drafts, notices, i18nData]) { Object.assign(HL, { members, drafts, notices, ready: true }); hlSetOwner(owner); hlConfigApply(config); hlApplyI18n(i18nData); hlSyncLang(config); hlInboxSync(); return hlTrashRead(); });
+  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlFetch('GET', '/api/config'), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted').catch(function () { return []; }), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+    .then(function ([, members, config, owner, drafts, notices, mutedNotices, i18nData]) { Object.assign(HL, { members, drafts, notices, mutedNotices, ready: true }); hlSetOwner(owner); hlConfigApply(config); hlApplyI18n(i18nData); hlSyncLang(config); hlInboxSync(); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
@@ -1022,9 +1022,10 @@ function hlConnect() {
   });
   const readNotices = function () {
     const read = ++noticeRead;
-    hlFetch('GET', '/api/notices').then(function (notices) {
+    Promise.all([hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted').catch(function () { return []; })]).then(function ([notices, mutedNotices]) {
       if (read !== noticeRead) return;
       HL.notices = notices;
+      HL.mutedNotices = mutedNotices;
       hlInboxSync();
       hlDrawSoon();
     }, function () { /* The stream will refresh the inbox when it reconnects. */ });

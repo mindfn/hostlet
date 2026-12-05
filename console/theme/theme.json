@@ -868,7 +868,17 @@
      "groupMentions": "找你的",
      "groupDrafts": "未发送的草稿",
      "groupNotices": "通知",
-     "readAllDone": "已把 {0} 条标为已读"
+     "readAllDone": "已把 {0} 条标为已读",
+     "muteCategory": "屏蔽此类",
+     "muteItem": "仅屏蔽此项",
+     "muteNotice": "不再提醒",
+     "mutedCategoryDone": "已屏蔽此类通知，可在收件箱底部恢复",
+     "mutedItemDone": "已屏蔽该通知，可在收件箱底部恢复",
+     "unmutedDone": "已恢复接收此类通知",
+     "mutedTitle": "已屏蔽的通知",
+     "mutedScopeCategory": "此类通知",
+     "mutedScopeItem": "仅此项",
+     "unmute": "恢复"
     },
     "about": {
      "title": "关于",
@@ -2492,7 +2502,17 @@
      "groupMentions": "Mentions",
      "groupDrafts": "Unsent drafts",
      "groupNotices": "Notices",
-     "readAllDone": "Marked {0} as read"
+     "readAllDone": "Marked {0} as read",
+     "muteCategory": "Mute similar",
+     "muteItem": "Mute this item",
+     "muteNotice": "Mute notice",
+     "mutedCategoryDone": "Muted similar notices. Restore at the bottom of Inbox.",
+     "mutedItemDone": "Muted this notice. Restore at the bottom of Inbox.",
+     "unmutedDone": "Restored notifications.",
+     "mutedTitle": "Muted notices",
+     "mutedScopeCategory": "Category",
+     "mutedScopeItem": "Single item",
+     "unmute": "Restore"
     },
     "about": {
      "title": "About",
@@ -5276,6 +5296,42 @@
              }
             }
            ]
+          },
+          {
+           "type": "toolbar",
+           "when": "@canMute",
+           "items": [
+            {
+             "type": "button",
+             "label": "t:hl.inbox.muteCategory",
+             "act": "hlNoticeMute",
+             "args": {
+              "id": "@id",
+              "scope": "category"
+             },
+             "when": "@canMuteCategory"
+            },
+            {
+             "type": "button",
+             "label": "t:hl.inbox.muteItem",
+             "act": "hlNoticeMute",
+             "args": {
+              "id": "@id",
+              "scope": "item"
+             },
+             "when": "@canMuteCategory"
+            },
+            {
+             "type": "button",
+             "label": "t:hl.inbox.muteNotice",
+             "act": "hlNoticeMute",
+             "args": {
+              "id": "@id",
+              "scope": "item"
+             },
+             "when": "@canMuteSingleOnly"
+            }
+           ]
           }
          ],
          "acts": [
@@ -5287,6 +5343,16 @@
             "id": "@id"
            },
            "when": "@clear"
+          },
+          {
+           "icon": "mute",
+           "label": "@muteLabel",
+           "act": "hlNoticeMute",
+           "args": {
+            "id": "@id",
+            "scope": "@muteScope"
+           },
+           "when": "@canMute"
           },
           {
            "icon": "delete",
@@ -5332,6 +5398,60 @@
           "label": "t:hl.pdl.s164",
           "act": "hlNoticeClear",
           "when": "$.manyNotices"
+         }
+        ]
+       },
+       {
+        "type": "disclosure",
+        "key": "hl-inbox-muted",
+        "title": "t:hl.inbox.mutedTitle",
+        "count": "$.mutedCount",
+        "when": "$.hasMuted",
+        "blocks": [
+         {
+          "type": "list",
+          "id": "hl-inbox-muted-list",
+          "inline": true,
+          "from": "$.muted",
+          "row": {
+           "layout": "two",
+           "key": "@key",
+           "lead": [
+            {
+             "who": "@who",
+             "form": "avatar",
+             "when": "@who"
+            },
+            {
+             "icon": "@icon",
+             "when": "@icon"
+            }
+           ],
+           "title": [
+            {
+             "text": "@title"
+            }
+           ],
+           "sub": [
+            {
+             "text": "@sub"
+            }
+           ],
+           "cols": [
+            {
+             "control": {
+              "type": "button",
+              "size": "xs",
+              "label": "t:hl.inbox.unmute",
+              "act": "hlNoticeUnmute",
+              "args": {
+               "id": "@id"
+              }
+             },
+             "w": "ctl"
+            }
+           ]
+          }
          }
         ]
        }
