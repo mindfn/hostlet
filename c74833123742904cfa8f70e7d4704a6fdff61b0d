@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxagj27k8ed07019",
+  "plan": "plan_mxaexp8x69e44af8",
+  "commit": "4cba182240c83177f90d3d9c9a0f8452827a1983",
+  "intent": "6a7f53b6ef0bb1f36d9b5ce1",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796478278814,
+      "turnId": "turn_mxagj2mfcb7417c6",
+      "approved": true,
+      "text": "独立复跑类型检查、空目录试启、宿主 1269 项和 SDK 8 项通过，1 项 Windows 专用测试跳过。4643 Chrome 验过工作台继承包内 SVG、命名图标、显式 bell 覆写、加载失败回退及热更新后刷新。上一轮的继承缺口已修复。",
+      "values": {
+        "tests": "passed",
+        "highlight": "同一插件图标可在扩展页和工作台复用，工作台仍能按视图覆写，图标更新后刷新继承项。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1272",
+    "ℹ pass 1271",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
