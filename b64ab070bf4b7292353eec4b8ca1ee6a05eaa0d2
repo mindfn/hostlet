@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxagbccu539f42d4",
+  "plan": "plan_mxaffuqldb34c420",
+  "commit": "b64ab070bf4b7292353eec4b8ca1ee6a05eaa0d2",
+  "intent": "afa2b125ddc017e0f5a7ed28",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796477642214,
+      "turnId": "turn_mxagbcoe2217d0b4",
+      "approved": true,
+      "text": "复核通过。4399 Chromium 独立复验 m=1，显式直达原本显示的第 50 条后楼头仍为「展开」，点一次新增第 40 到 49 条，再点恢复。直达第 50 条后收到第 51 条，第 50 条离开默认保留集合但仍在窗口，楼头正确切为「收起」。控制台 266 项测试通过，作者全量通过回执已核对，合入门禁将重跑全量。",
+      "values": {
+        "tests": "skipped",
+        "highlight": "楼头文案与点击复用默认可见集合和实际新增回复的判定。已经可见的跳转目标仍能作为阅读锚点。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1270",
+    "ℹ pass 1269",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
