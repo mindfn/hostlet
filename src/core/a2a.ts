@@ -19,7 +19,7 @@ import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { turnClientsSchema } from './turn-clients.ts';
 import { TRACE_DIR, readTurnTrace, writeTurnTrace } from './turn-traces.ts';
 import { TurnFailureError, partsSchema, senderSchema, usageSchema } from './types.ts';
-import type { ApplyDimension, InstanceEvent, Member, Message, Part, Sender, Topic, TurnFailure, Usage } from './types.ts';
+import type { InstanceEvent, Member, Message, Part, Sender, SessionRefresh, Topic, TurnFailure, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -275,6 +275,8 @@ export interface TurnInit {
   member: Member;
   /** True on the first turn a session has here (a new session, or one adopted from outside). */
   opening?: boolean;
+  /** Present only while composing after an instance start succeeded. */
+  refreshed?: SessionRefresh;
   /** The message that woke the member, when there is one. */
   trigger?: Message;
   /** Where the turn's default reply will appear. */
@@ -937,8 +939,8 @@ export const a2aPlugin: Plugin = {
       if (init.reply?.thread) ids.add(init.reply.thread);
       let version = -1, deletedCount = -1;
       let text: string | undefined;
-      return async (refreshed?: ApplyDimension[]) => {
-        if (refreshed?.length) {
+      return async (refreshed?: SessionRefresh) => {
+        if (refreshed) {
           version = -1;
           deletedCount = -1;
         }
@@ -953,7 +955,7 @@ export const a2aPlugin: Plugin = {
             text = undefined;
             break;
           }
-          text = await compose({ ...init, trigger, messages: init.messages.filter(visible), addressed: addressed.filter(visible).map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}) });
+          text = await compose({ ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible), addressed: addressed.filter(visible).map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}) });
         }
         return text;
       };
@@ -1340,10 +1342,10 @@ export const a2aPlugin: Plugin = {
         .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
           JSON.stringify(savedMetaOf(live)), live.turnId);
     };
-    const sendTurn = (live: RunningTurn, prepare: (refreshed?: ApplyDimension[]) => Promise<string | undefined>) => {
+    const sendTurn = (live: RunningTurn, prepare: (refreshed?: SessionRefresh) => Promise<string | undefined>) => {
       const { topicId, memberId, turnId } = live;
       const current = () => !stopped && running.get(key(topicId, memberId)) === live;
-      const ready = async (refreshed?: ApplyDimension[]) => {
+      const ready = async (refreshed?: SessionRefresh) => {
         const text = await prepare(refreshed);
         if (!current()) return;
         if (text === undefined) finalize(live, 'canceled', '唤醒这轮的消息已删除');

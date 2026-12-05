@@ -247,6 +247,7 @@ export function mcpPlugin(home: Home): Plugin {
         return { servers, files };
       };
       const startedMcp = new Map<string, Map<string, string>>();
+      const preparedMcp = new Map<string, Map<string, string>>();
       const pendingRefreshes = new Map<string, string[]>();
       const refreshNotices = new Map<string, { key: string; text: string }>();
       const pairKey = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
@@ -268,7 +269,7 @@ export function mcpPlugin(home: Home): Plugin {
         const { files } = serversFor(topicId);
         return files ? { tools: files } : undefined;
       });
-      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡、实际连接变化并清理失效密钥与选择', when: '仅在真正拉起或重启实例前执行' });
+      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡、候选连接变化并清理失效密钥与选择', when: '仅在真正拉起或重启实例前执行' });
       ctx.hook('session.prepare', async ({ topicId, member }) => {
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return;
@@ -278,16 +279,15 @@ export function mcpPlugin(home: Home): Plugin {
           server.url, server.command, server.args ?? [], orderedPairs(server.env), orderedPairs(server.headers),
         ]))]));
         const previous = startedMcp.get(pair);
-        if (previous) {
-          const names = [...new Set([...previous.keys(), ...current.keys()])]
-            .filter((name) => previous.get(name) !== current.get(name)).sort((a, b) => a.localeCompare(b));
-          if (names.length) pendingRefreshes.set(pair, names);
-        }
-        startedMcp.set(pair, current);
+        const names = previous ? [...new Set([...previous.keys(), ...current.keys()])]
+          .filter((name) => previous.get(name) !== current.get(name)).sort((a, b) => a.localeCompare(b)) : [];
+        if (names.length) pendingRefreshes.set(pair, names);
+        else pendingRefreshes.delete(pair);
+        preparedMcp.set(pair, current);
         await sources.refresh(topic);
       });
-      ctx.note('turn.init', { title: '提示实际生效的外部 MCP 刷新并核对同名版本卡', when: '换进程后的本轮输入明确列出变化服务；同一回合重复组装不重复提示' });
-      ctx.hook('turn.init', async ({ topicId, member, trigger, addressed, append }) => {
+      ctx.note('turn.init', { title: '提示实际生效的外部 MCP 刷新并核对同名版本卡', when: '启动成功后的本轮输入按真实续接结果列出变化服务；同一回合重复组装不重复提示' });
+      ctx.hook('turn.init', async ({ topicId, member, trigger, addressed, append, refreshed }) => {
         if (append) return undefined;
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return undefined;
@@ -295,12 +295,18 @@ export function mcpPlugin(home: Home): Plugin {
         await sources.refresh(topic);
         const pair = pairKey(topicId, member.id);
         const key = JSON.stringify([trigger?.id, addressed]);
-        const pending = pendingRefreshes.get(pair);
-        if (pending) {
-          const text = `[系统] 外部 MCP 配置已变化（${pending.join('、')}）。本轮已换进程并装入最新连接与凭据；MCP 刷新会保留原会话续接，旧回合不会被中途打断。`;
+        if (refreshed) {
+          const current = preparedMcp.get(pair);
+          if (current) startedMcp.set(pair, current);
+          preparedMcp.delete(pair);
+          const pending = pendingRefreshes.get(pair);
           pendingRefreshes.delete(pair);
-          refreshNotices.set(pair, { key, text });
-          return text;
+          if (pending?.length) {
+            const session = refreshed.continued ? 'MCP 刷新会保留原会话续接' : '原会话未续接，本轮已开启新会话';
+            const text = `[系统] 外部 MCP 配置已变化（${pending.join('、')}）。本轮已换进程并装入最新连接与凭据；${session}，旧回合不会被中途打断。`;
+            refreshNotices.set(pair, { key, text });
+            return text;
+          }
         }
         const previous = refreshNotices.get(pair);
         return previous?.key === key ? previous.text : undefined;

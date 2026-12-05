@@ -54,7 +54,7 @@ export type { Store } from '../core/store.ts';
 export type { Topics } from '../core/topics.ts';
 export type {
   Adapter, ApiKey, AskOption, Card, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientSession, ResolvedKey, Instance, InstanceContext,
-  InstanceEvent, McpServer, Member, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SignField, Signature,
+  InstanceEvent, McpServer, Member, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
   StartInput, Topic, TurnFailure, TurnInput, Usage,
 } from '../core/types.ts';
 export type { Action, Ctx, Disposer, Events, Hooks, Plugin, Services, Span, SpanAttributes } from '../runtime/runtime.ts';

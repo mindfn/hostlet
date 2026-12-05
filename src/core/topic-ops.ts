@@ -140,16 +140,15 @@ export function topicOps(ctx: Ctx): void {
   ]);
   const only = (a: Map<string, string>, b: Map<string, string>) =>
     [...a].filter(([key]) => !b.has(key)).map(([, label]) => label);
-  const capText = (cap: Awaited<ReturnType<typeof capsOf>>[number]) => {
-    const text = cap.labels?.length ? `${cap.title}(${cap.labels.join('/')})` : cap.title;
-    return [...text].length > 80 ? [...text].slice(0, 79).join('') + '…' : text;
-  };
+  const shortText = (text: string) => [...text].length > 80 ? [...text].slice(0, 79).join('') + '…' : text;
+  const capText = (cap: Awaited<ReturnType<typeof capsOf>>[number]) =>
+    shortText(cap.labels?.length ? `${cap.title}(${cap.labels.join('/')})` : cap.title);
   const disabledText = async (id: string) => {
     const caps = (await capsOf(id)).filter((cap) => cap.installed !== false && !cap.blockedByPlugin && !capOn(id, cap));
     if (!caps.length) return undefined;
     const first = caps.find((cap) => enableOf(cap));
     const action = first && enableOf(first);
-    const suffix = (remaining: number) => `${remaining ? `、另有 ${remaining} 项` : ''}；查找 topics.caps({query:${JSON.stringify(first?.title ?? '')}})${action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : ''}`;
+    const suffix = (remaining: number) => `${remaining ? `、另有 ${remaining} 项` : ''}；查找 topics.caps({query:${JSON.stringify(shortText(first?.title ?? ''))}})${action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : ''}`;
     let text = '已装未启用：';
     let included = 0;
     for (const cap of caps) {

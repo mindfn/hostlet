@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import type { Adapter, ApplyMode, StartInput } from '../src/core/types.ts';
+import { SessionGoneError } from '../src/core/types.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
 
@@ -145,6 +146,73 @@ test('only effective external MCP connection changes restart an instance', async
   await t.turn(false);
   await t.close();
 });
+
+for (const scenario of ['new-session', 'expired-session', 'failed-start-then-revert'] as const) {
+  test(`external MCP notices follow the actual start outcome: ${scenario}`, async (testing) => {
+    const starts: { suppliedSession: boolean; opening: boolean; current: boolean }[] = [];
+    const adapter: Adapter = {
+      ...echoAdapter,
+      applies: { ...echoAdapter.applies, tools: scenario === 'new-session' ? 'new-session' : 'restart' },
+      open(ctx) {
+        const instance = echoAdapter.open(ctx);
+        return {
+          ...instance,
+          async start(input) {
+            const external = input.mcpServers.find((server) => server.name === 'fixture-mcp');
+            starts.push({ suppliedSession: !!input.sessionId, opening: input.opening, current: external?.headers?.['X-Fixture'] === 'rotated' });
+            if (scenario === 'expired-session' && input.sessionId && external?.headers?.['X-Fixture'] === 'rotated') {
+              throw new SessionGoneError('isolated fixture session expired');
+            }
+            if (scenario === 'failed-start-then-revert' && external?.headers?.['X-Fixture'] === 'rotated') {
+              throw new Error('isolated fixture temporary start failure');
+            }
+            return instance.start(input);
+          },
+        };
+      },
+    };
+    const lab = await testHost(undefined, [{
+      name: 'fixture-mcp-adapter', needs: ['instances'],
+      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp', adapter)); },
+    }]);
+    testing.after(() => lab.close());
+    const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'fixture-mcp' });
+    const topic = lab.topics.create({ title: 'MCP refresh' });
+    const entry = lab.host.runtime.get('entry');
+    const configure = (value: string) => entry.invoke('mcp.save', { name: 'fixture-mcp', target: 'https://example.test/mcp', env: `X-Fixture=${value}` }, {});
+    const run = async (expected = 'completed') => {
+      const previous = lab.a2a.turns(topic.id, { memberId: member.id })[0]?.id;
+      lab.say(topic.id, `${mention('ann')} test\n!say done`);
+      const latest = () => lab.a2a.turns(topic.id, { memberId: member.id })[0];
+      await until(() => latest()?.id !== previous && latest()?.status !== 'running', 'the fixture turn to finish');
+      const turn = latest()!;
+      assert.equal(turn.status, expected, turn.error ?? undefined);
+      return {
+        notice: /外部 MCP 配置已变化（fixture-mcp）/.test(turn.inputText),
+        claimsPreserved: /MCP 刷新会保留原会话续接/.test(turn.inputText),
+        sessionId: lab.instances.session(topic.id, member.id),
+      };
+    };
+    await configure('before');
+    const initial = await run();
+    await configure('rotated');
+    if (scenario === 'failed-start-then-revert') {
+      await run('failed');
+      await configure('before');
+      const reverted = await run();
+      assert.equal(reverted.sessionId, initial.sessionId);
+      assert.equal(starts.at(-1)!.current, false);
+      assert.equal(reverted.notice, false, 'a failed candidate that was reverted must not be reported as refreshed');
+      return;
+    }
+    const refreshed = await run();
+    const later = await run();
+    assert.ok(initial.sessionId && refreshed.sessionId);
+    assert.notEqual(initial.sessionId, refreshed.sessionId);
+    assert.ok(starts.at(-1)!.current);
+    assert.deepEqual([refreshed.notice, refreshed.claimsPreserved, later.notice], [true, false, false]);
+  });
+}
 
 test('built-in MCP refreshes for effective group switches and changes to the tools in a shared group', async () => {
   const t = await fixture();

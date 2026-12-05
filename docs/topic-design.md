@@ -68,7 +68,7 @@
 - 接手主题先看概览的摘要或 `summary.md`，再打开其中指向的标准文档、产物或规划。会话开头会给成员主题说明，内置 `topic-tidy` 提供初始化和维护的约定。
 - `topics.about` 的 `above[].dir` 和成员首轮主题说明提供祖先主题的实际目录。移动主题后，读取会按新的父链给出目录。
 - 主题设置的「插件」页按清单的 `topicSwitch` 列出可按主题关闭的插件。内置插件默认不提供开关，可声明 `true` 加入。外部插件默认提供开关，可声明 `false` 退出。设置保存为 `topic.caps` 中的 `plugin:<名>`，布尔开关默认开启，对象形式可声明 `default: false`。子主题继承最近的设置，可以覆盖或恢复继承。关闭后该主题里的插件能力被隐藏，其他主题按各自设置继续使用它。细项开关的原值保留，所属插件关闭时呈灰色。
-- 能力自感知不做逐题手工裁剪流程。插件 `topicSwitch` 对象可声明 `default: false` 与 2–3 个静态 `labels`，Skill frontmatter 和外部 MCP 配置也可携带 `labels`；缺省用 `title` 展示、用 `title/about` 检索。`topics.caps(query)` 统一返回已装/已配置但本题关闭、被所属插件阻断及目录中未安装的项和现有启用/安装入口，不进入 `memory_search`。新会话首轮只在有已装未启用项时附一行最多 360 字的短名索引（所属插件去重，超出折为「另有 N 项」，行尾附查找/启用示例）；调用未启用能力时，错误给出对应 `topics.cap_set` 操作。Umbra (@kimi)
+- 能力自感知不做逐题手工裁剪流程。插件 `topicSwitch` 对象可声明 `default: false` 与 2–3 个静态 `labels`，Skill frontmatter 和外部 MCP 配置也可携带 `labels`；缺省用 `title` 展示、用 `title/about` 检索。`topics.caps(query)` 统一返回已装/已配置但本题关闭、被所属插件阻断及目录中未安装的项和现有启用/安装入口，不进入 `memory_search`。新会话首轮只在有已装未启用项时附一行最多 360 字的短名索引（所属插件去重，超出折为「另有 N 项」，行尾附查找/启用示例，示例也计入 360 字上限）；调用未启用能力时，错误给出对应 `topics.cap_set` 操作。Umbra (@kimi)
 
 描述主题的东西都是主题目录里的文件，人和 agent 都能直接看、直接 grep；`channel.jsonl` 是历史对话的轻量原始数据（不含工具调用和思考过程载荷，只记 `steps` 摘要），宿主只追加；完整执行轨迹单独存放在 `traces/<turnId>.json`，查看轨迹或单条消息详情时按需读取。
 

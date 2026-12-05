@@ -117,6 +117,49 @@ test('opening capability index stays on one bounded line and folds the remainder
   assert.match(line, /topics\.cap_set\(/);
 });
 
+test('opening capability index bounds long titles and their lookup example', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const topic = lab.topics.create({ title: 'Opening index' });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  await lab.host.runtime.load({
+    name: 'fixture-long-title', title: '长'.repeat(400), topicSwitch: { default: false }, start() {},
+  });
+  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const line = context.find((part) => part.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  assert.ok([...line].length <= 360, `opening index has ${[...line].length} characters`);
+  assert.match(line, /topics\.caps\(\{query:/);
+});
+
+test('capability discovery uses an enabled provider of a duplicate Skill', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  lab.config.set('settings', 'plugins.registries', []);
+  const topic = lab.topics.create({ title: 'Duplicate Skill providers' });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  for (const [name, on] of [['fixture-off', false], ['fixture-on', true]] as const) {
+    const root = testDirectory(`${name}-`);
+    const skill = join(root, 'same-capability-guide');
+    mkdirSync(skill);
+    writeFileSync(join(skill, 'SKILL.md'), '---\nname: same-capability-guide\ndescription: Shared fixture\n---\n\nShared guide.\n');
+    await lab.host.runtime.load({
+      name, topicSwitch: { default: on },
+      start(ctx) { ctx.hook('skills.dirs', () => root); },
+    });
+  }
+  const caller = { topicId: topic.id, member };
+  const entry = lab.host.runtime.get('entry');
+  const list = await entry.invoke('skills.list', {}, caller) as { skills: { name: string; plugin?: string }[] };
+  const available = list.skills.find((item) => item.name === 'same-capability-guide');
+  assert.equal(available?.plugin, 'fixture-on');
+  const caps = await entry.invoke('topics.caps', { id: topic.id, query: 'same-capability-guide' }, caller) as Cap[];
+  const cap = caps.find((item) => item.id === 'skill:same-capability-guide')!;
+  assert.equal(cap.on, true);
+  assert.equal(cap.blockedByPlugin, undefined);
+  assert.deepEqual(cap.enable, { op: 'topics.cap_set', args: { id: 'skill:same-capability-guide', on: true } });
+});
+
 test('disabled external MCP calls return the existing enable operation', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());

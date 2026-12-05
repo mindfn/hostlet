@@ -311,6 +311,11 @@ export interface StartInput {
   options: Record<string, unknown>;
 }
 
+export interface SessionRefresh {
+  /** Whether the adapter accepted an existing session id instead of opening a new session. */
+  continued: boolean;
+}
+
 export interface TurnInput {
   turnId: string;
   text: string;

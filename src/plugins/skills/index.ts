@@ -210,13 +210,11 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.hook('topic.caps', async ({ topicId }) => {
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return [];
-        const sources = scanDirectories(await dirs(topicId));
-        const visible = sources.map((source) => {
-          const copies = [source.nearest, ...source.above];
-          const [nearest, ...above] = copies.filter((skill) => topics.pluginEnabled(topicId, skill.plugin));
-          return nearest ? { nearest, above } : { nearest: source.nearest, above: [] };
-        });
-        return forTopic(topic, visible).all.map((s) => ({
+        const locations = await dirs(topicId);
+        const available = scanDirectories(locations.filter(({ plugin }) => topics.pluginEnabled(topicId, plugin)));
+        const availableNames = new Set(available.map(({ nearest }) => nearest.name));
+        const blocked = scanDirectories(locations).filter(({ nearest }) => !availableNames.has(nearest.name));
+        return [...forTopic(topic, available).all, ...forTopic(topic, blocked).all].map((s) => ({
           id: `skill:${s.name}`, title: s.name, group: 'Skill', default: s.enabled,
           about: [from(s, topicId), s.hides ? `盖住了${s.hides}同名的那个` : ''].filter(Boolean).reduce((text, more) => `${text}（${more}）`, s.description),
           ...(s.labels ? { labels: s.labels } : {}),
