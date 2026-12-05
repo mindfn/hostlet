@@ -7,7 +7,7 @@ import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
 import { SessionGoneError } from './types.ts';
-import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, TurnInput } from './types.ts';
+import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -183,7 +183,7 @@ export interface Instances {
   /** The opaque identity and launch command of a member's unregistered client login. */
   localQuotaAccount(memberId: string): { key: string; customCmd: string; configured: boolean } | undefined;
   /** Hand a turn to the pair's instance, reporting the resolved adapter before the client can emit turn events. */
-  send(topicId: string, memberId: string, input: TurnInput, current: () => boolean, prepare?: () => Promise<TurnInput | undefined>,
+  send(topicId: string, memberId: string, input: TurnInput, current: () => boolean, prepare?: (refreshed?: ApplyDimension[]) => Promise<TurnInput | undefined>,
     onDispatch?: (adapter: string) => void): Promise<void>;
   append(topicId: string, memberId: string, input: TurnInput): Promise<void>;
   /** Whether a turn sent to this pair now could take more input while it runs. */
@@ -283,6 +283,7 @@ interface Handle {
   awaitingOpening?: boolean;
   /** Whether it can take more input while it runs, as the registration it was opened with declared. */
   canAppend: boolean;
+  refreshed?: ApplyDimension[];
   fingerprints?: StartFingerprints;
   liveToolsFingerprint?: string;
   liveEnvFingerprint?: string;
@@ -869,7 +870,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
             handle.redactions = collected.redactions;
             handle.errorRedactions = collected.errorRedactions;
             if (handles.get(k) !== handle) throw new Error('实例已停止');
-            const startInput = {
+            const startInput: StartInput = {
               ...(sessionId ? { sessionId } : {}),
               opening,
               ...collected!.startInputBase,
@@ -879,6 +880,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
               const diffs = prevFp ? DIMENSIONS.filter((dim) => prevFp[dim] !== collected!.fingerprints[dim]) : [...DIMENSIONS];
               if (diffs.length) Object.assign(startInput, { changed: diffs });
             }
+            handle.refreshed = startInput.changed;
             handle.sessionId = await handle.instance.start(startInput);
             if (handles.get(k) !== handle) throw new Error('实例已停止');
             if (!handle.sealed) saveSession(topicId, memberId, handle.sessionId);
@@ -1054,7 +1056,9 @@ export const instancesPlugin = (home: Home): Plugin => ({
             await reclaimUnusedOpening(handle);
             return;
           }
-          const ready = prepare ? await prepare() : input;
+          const refreshed = handle.refreshed;
+          handle.refreshed = undefined;
+          const ready = prepare ? await prepare(refreshed) : input;
           if (!ready || !current()) {
             await reclaimUnusedOpening(handle);
             return;

@@ -94,6 +94,8 @@ test('external MCP follows local and inherited switches, moving the topic, and d
   assert.equal(docs(await t.turn(true)), undefined, 'the parent change reaches the child');
   t.topics.update(child.id, { parentId: other.id });
   assert.equal(docs(await t.turn(true))?.url, url, 'the child now follows its new ancestry');
+  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（docs）/);
+  assert.match(t.turns()[0]!.inputText, /保留原会话续接/);
 
   const pending = await t.waitForPermission();
   const busy = t.instance();
@@ -120,11 +122,16 @@ test('only effective external MCP connection changes restart an instance', async
   await t.post('/api/mcp', { ...http, description: 'updated description', env: 'Y=two\nX=one' });
   await t.post('/api/mcp', { ...stdio, env: 'B=two\nA=one' });
   await t.turn(false);
+  assert.doesNotMatch(t.turns()[0]!.inputText, /外部 MCP 配置已变化/);
 
   await t.post('/api/mcp', { ...http, env: 'X=changed\nY=two' });
   assert.deepEqual(handed(await t.turn(true), 'docs')?.headers, { X: 'changed', Y: 'two' });
+  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（docs）/);
+  assert.match(t.turns()[0]!.inputText, /保留原会话续接/);
+  assert.equal(t.turns()[0]!.inputText.match(/外部 MCP 配置已变化/g)?.length, 1);
   await t.post('/api/mcp', { ...stdio, env: 'A=changed\nB=two' });
   assert.deepEqual(handed(await t.turn(true), 'local')?.env, { A: 'changed', B: 'two' });
+  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（local）/);
   await t.post('/api/mcp', { ...stdio, target: 'sample-mcp read --mode', env: 'A=changed\nB=two' });
   assert.deepEqual(handed(await t.turn(true), 'local')?.args, ['read', '--mode']);
   await t.post('/api/mcp', { ...http, target: 'https://example.test/new-mcp', env: 'X=changed\nY=two' });

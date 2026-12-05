@@ -224,6 +224,19 @@ test('topic plugin switches are inherited and apply to all registered contributi
   assert.equal((await (await fetch(`${t.host.url}/api/fixture/read`)).json()), 'API reply');
   assert.doesNotMatch((await invoke('host.tools')).text, /optional_ping|fixture-mount/);
   assert.doesNotMatch((await invoke('mcp.list')).text, /optional_ping|fixture-mount/);
+  const discoveredSkills = await entry.invoke('skills.list', { discover: true }, caller(child.id)) as {
+    skills: { name: string; enabled: boolean; blockedByPlugin?: boolean; file?: string; text?: string }[];
+  };
+  const hiddenGuide = discoveredSkills.skills.find(({ name }) => name === 'fixture-guide');
+  assert.deepEqual([hiddenGuide?.enabled, hiddenGuide?.blockedByPlugin, hiddenGuide?.file, hiddenGuide?.text], [false, true, undefined, undefined]);
+  const discoveredMcp = await entry.invoke('mcp.list', { discover: true }, caller(child.id)) as {
+    host: { name: string; enabled: boolean; blockedByPlugin?: boolean; tools?: unknown }[];
+  };
+  for (const name of ['optional-fixtures', 'fixture-mount']) {
+    const server = discoveredMcp.host.find((one) => one.name === name);
+    assert.deepEqual([server?.enabled, server?.blockedByPlugin, server?.tools], [false, true, undefined]);
+  }
+  assert.ok(discoveredMcp.host.every((server) => server.tools === undefined));
   assert.ok(!(await listedSkills(child.id)).some(({ name }) => name === 'fixture-guide'));
   assert.doesNotMatch((await invoke('skills.list', { topicId: other.id })).text, /fixture-guide/);
   assert.equal((await invoke('skills.get', { name: 'fixture-guide' })).error, true);

@@ -1,5 +1,5 @@
 import { createHash, hash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -48,7 +48,7 @@ interface ClientEntry {
 }
 
 /** What each `SKILL.md` said when it was last read: a file that has not been written since is not read again. */
-const read = new Map<string, { at: number; skill: Skill }>();
+const read = new Map<string, { at: number; skill: Skill; fingerprint: string }>();
 function metadata(text: string) {
   const head = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
   const field = (key: string) => new RegExp(`^${key}:[ \\t]*(.+)$`, 'm').exec(head)?.[1]?.trim().replace(/^["']|["']$/g, '');
@@ -60,12 +60,15 @@ function metadata(text: string) {
 function describe(file: string, folder: string): Skill | undefined {
   const info = statSync(file, { throwIfNoEntry: false });
   if (!info?.isFile()) return undefined;
+  const actual = realpathSync(file).split(sep);
+  if (actual.some((part) => part === '.trash' || part === '.staging' || part.startsWith('.replaced-'))) return undefined;
   const at = info.mtimeMs;
   const known = read.get(file);
   if (known?.at === at) return known.skill;
-  const infoFromFile = metadata(readFileSync(file, 'utf8'));
+  const text = readFileSync(file, 'utf8');
+  const infoFromFile = metadata(text);
   const skill = { ...infoFromFile, name: infoFromFile.name ?? folder, file };
-  read.set(file, { at, skill });
+  read.set(file, { at, skill, fingerprint: hash('sha256', text) });
   return skill;
 }
 
@@ -151,6 +154,10 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         for (const { dir, topicId: owner, plugin, pluginTitle } of locations) {
           for (const skill of skillsIn(dir)) {
             const nearer = found.get(skill.name);
+            const fingerprint = read.get(skill.file)!.fingerprint;
+            const duplicate = !owner && nearer && [nearer.nearest, ...nearer.above]
+              .some((copy) => !copy.topicId && read.get(copy.file)!.fingerprint === fingerprint);
+            if (duplicate) continue;
             const source = { ...skill, ...(owner ? { topicId: owner } : {}), ...(plugin ? { plugin, pluginTitle } : {}), enabled: !!owner || !off.has(skill.name) };
             if (!nearer) found.set(skill.name, { nearest: source, above: [] });
             else if (!owner || nearer.nearest.topicId !== owner) nearer.above.push(source);
@@ -435,12 +442,21 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
       });
       ctx.effect(entry.op({
-        name: 'skills.list', about: '查看 Skill 的来源层级、覆盖关系、简介和启用状态。人在控制台默认查看全局。',
-        input: object({ topicId: id }), http: ['GET', '/api/skills'], agent: true, topic: 'topicId', reach: 'any',
-        async run({ topicId }: { topicId?: string }, caller) {
-          const locations = await visibleDirs(topicId, caller.member ? caller.topicId : undefined);
+        name: 'skills.list', about: '查看 Skill 的来源层级、覆盖关系、简介和启用状态。人在控制台默认查看全局；discover 为 true 时包含被本主题插件开关遮住的随包 Skill，只返回轻量发现信息。',
+        input: object({ topicId: id, discover: { type: 'boolean', description: '只读发现：包含本主题关闭插件的随包 Skill，不返回路径、正文或覆盖副本详情' } }),
+        http: ['GET', '/api/skills'], agent: true, topic: 'topicId', reach: 'any',
+        async run({ topicId, discover }: { topicId?: string; discover?: boolean }, caller) {
+          const locations = discover ? await dirs(topicId) : await visibleDirs(topicId, caller.member ? caller.topicId : undefined);
           const topic = topicId !== undefined ? needTopic(topicId) : undefined;
-          return { dirs: locations.map(({ dir }) => dir), skills: listSkills(locations, topic) };
+          const skills = listSkills(locations, topic);
+          if (!discover) return { dirs: locations.map(({ dir }) => dir), skills };
+          return {
+            skills: skills.map((skill) => ({
+              name: skill.name, description: skill.description, source: skill.source,
+              enabled: skill.enabled && topics.pluginEnabled(topic?.id, skill.plugin),
+              ...(!topics.pluginEnabled(topic?.id, skill.plugin) ? { blockedByPlugin: true } : {}),
+            })),
+          };
         },
       }));
       ctx.effect(entry.op({

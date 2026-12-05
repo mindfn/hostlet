@@ -18,7 +18,7 @@ import { cleanExternalText, cleanIncomingParts, foldEvent, stepSummary, textOf, 
 import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { turnClientsSchema } from './turn-clients.ts';
 import { TurnFailureError, partsSchema, senderSchema, usageSchema } from './types.ts';
-import type { InstanceEvent, Member, Message, Part, Sender, Topic, TurnFailure, Usage } from './types.ts';
+import type { ApplyDimension, InstanceEvent, Member, Message, Part, Sender, Topic, TurnFailure, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -804,7 +804,11 @@ export const a2aPlugin: Plugin = {
       if (init.reply?.thread) ids.add(init.reply.thread);
       let version = -1, deletedCount = -1;
       let text: string | undefined;
-      return async () => {
+      return async (refreshed?: ApplyDimension[]) => {
+        if (refreshed?.length) {
+          version = -1;
+          deletedCount = -1;
+        }
         while (version !== deletionVersion) {
           version = deletionVersion;
           const deleted = messages.deletedIds(ids);
@@ -1196,11 +1200,11 @@ export const a2aPlugin: Plugin = {
         .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
           JSON.stringify(savedTraceOf(live)), live.turnId);
     };
-    const sendTurn = (live: RunningTurn, prepare: () => Promise<string | undefined>) => {
+    const sendTurn = (live: RunningTurn, prepare: (refreshed?: ApplyDimension[]) => Promise<string | undefined>) => {
       const { topicId, memberId, turnId } = live;
       const current = () => !stopped && running.get(key(topicId, memberId)) === live;
-      const ready = async () => {
-        const text = await prepare();
+      const ready = async (refreshed?: ApplyDimension[]) => {
+        const text = await prepare(refreshed);
         if (!current()) return;
         if (text === undefined) finalize(live, 'canceled', '唤醒这轮的消息已删除');
         else return { turnId, text };
@@ -1208,8 +1212,8 @@ export const a2aPlugin: Plugin = {
       void (async () => {
         const input = await ready();
         if (!input) return;
-        await instances.send(topicId, memberId, input, current, async () => {
-          const input = await ready();
+        await instances.send(topicId, memberId, input, current, async (refreshed) => {
+          const input = await ready(refreshed);
           if (input) db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
           return input;
         }, adapter => { saveTurnClient.run(turnId, adapter); });
@@ -1378,7 +1382,7 @@ export const a2aPlugin: Plugin = {
       const instruction = (words: string) => `[系统] 上一轮未能完成${reason}${words}${notice ? '\n\n[系统] ' + notice.content : ''}`;
       let prepare: ReturnType<typeof prepareInput> | undefined;
       let withScene = opening;
-      sendTurn(live, async () => {
+      sendTurn(live, async (refreshed) => {
         // Loading a saved session can fail or a StartInput change can require a new session before delivery.
         const changed = instances.session(topicId, member.id) !== sessionId || instances.opening(topicId, member.id) !== opening;
         if (mode === 'continue' && !changed) return instruction('，请接着刚才中断的地方继续完成，不要重复已经完成的部分。');
@@ -1397,7 +1401,7 @@ export const a2aPlugin: Plugin = {
             ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}) }, batch);
           withScene = sceneNeeded;
         }
-        return prepare();
+        return prepare(refreshed);
       });
       if (notice) {
         try {

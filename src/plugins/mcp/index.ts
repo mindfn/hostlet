@@ -245,6 +245,10 @@ export function mcpPlugin(home: Home): Plugin {
         const files = native.length ? hash('sha256', JSON.stringify(native.sort(([a], [b]) => a.localeCompare(b)))) : undefined;
         return { servers, files };
       };
+      const startedMcp = new Map<string, Map<string, string>>();
+      const pendingRefreshes = new Map<string, string[]>();
+      const refreshNotices = new Map<string, { key: string; text: string }>();
+      const pairKey = (topicId: string, memberId: string) => `${topicId}:${memberId}`;
       ctx.hook('topic.caps', ({ topicId }) => {
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return [];
@@ -260,21 +264,42 @@ export function mcpPlugin(home: Home): Plugin {
         const { files } = serversFor(topicId);
         return files ? { tools: files } : undefined;
       });
-      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡并清理失效密钥与选择', when: '仅在真正拉起或重启实例前执行' });
-      ctx.hook('session.prepare', async ({ topicId }) => {
+      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡、实际连接变化并清理失效密钥与选择', when: '仅在真正拉起或重启实例前执行' });
+      ctx.hook('session.prepare', async ({ topicId, member }) => {
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return;
         cleanSecrets(topic, sourcesFor(topic));
+        const pair = pairKey(topicId, member.id);
+        const current = new Map(serversFor(topicId).servers.map((server) => [server.name, hash('sha256', JSON.stringify([
+          server.url, server.command, server.args ?? [], orderedPairs(server.env), orderedPairs(server.headers),
+        ]))]));
+        const previous = startedMcp.get(pair);
+        if (previous) {
+          const names = [...new Set([...previous.keys(), ...current.keys()])]
+            .filter((name) => previous.get(name) !== current.get(name)).sort((a, b) => a.localeCompare(b));
+          if (names.length) pendingRefreshes.set(pair, names);
+        }
+        startedMcp.set(pair, current);
         await sources.refresh(topic);
       });
-      ctx.note('turn.init', { title: '核对被本地覆盖的上游 MCP 同名版本卡', when: '主题开始新回合时（不改变回合文本）' });
-      ctx.hook('turn.init', async ({ topicId, append }) => {
+      ctx.note('turn.init', { title: '提示实际生效的外部 MCP 刷新并核对同名版本卡', when: '换进程后的本轮输入明确列出变化服务；同一回合重复组装不重复提示' });
+      ctx.hook('turn.init', async ({ topicId, member, trigger, addressed, append }) => {
         if (append) return undefined;
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return undefined;
         cleanSecrets(topic, sourcesFor(topic));
         await sources.refresh(topic);
-        return undefined;
+        const pair = pairKey(topicId, member.id);
+        const key = JSON.stringify([trigger?.id, addressed]);
+        const pending = pendingRefreshes.get(pair);
+        if (pending) {
+          const text = `[系统] 外部 MCP 配置已变化（${pending.join('、')}）。本轮已换进程并装入最新连接与凭据；MCP 刷新会保留原会话续接，旧回合不会被中途打断。`;
+          pendingRefreshes.delete(pair);
+          refreshNotices.set(pair, { key, text });
+          return text;
+        }
+        const previous = refreshNotices.get(pair);
+        return previous?.key === key ? previous.text : undefined;
       });
       ctx.on('topic.updated', ({ topic, capsChanged }) => {
         for (const { id, on } of capsChanged ?? []) {
@@ -416,13 +441,33 @@ export function mcpPlugin(home: Home): Plugin {
         if (existing) changed({ name, ...(topic ? { topicId: topic.id } : {}), kind: 'removed' });
       };
       ctx.effect(entry.op({
-        name: 'mcp.list', about: '列出宿主和外部 MCP 服务、已知的工具和各主题的开关。',
+        name: 'mcp.list', about: '列出宿主和外部 MCP 服务、已知的工具和各主题的开关；discover 为 true 时按当前主题返回轻量启停清单，不带工具 Schema。',
+        input: object({ discover: { type: 'boolean', description: '只读发现：按当前主题列出有效外部 MCP 与平台工具组，仅名称、用途和启停状态' } }),
         http: ['GET', '/api/mcp'], agent: true,
-        run(_args, caller) {
+        run({ discover }: { discover?: boolean }, caller) {
+          const topicId = caller.member ? caller.topicId : undefined;
+          if (discover) {
+            const topic = topicId !== undefined ? needTopic(topicId) : undefined;
+            const visibleHost = new Set(tools.servers(topicId).map((server) => server.server));
+            const host = tools.servers().map(({ server, tools: available }) => ({
+              name: server, description: available.map((tool) => tool.name).join('、'),
+              enabled: (topic ? topics.uses(topic.id, `tools:${server}`, true) : true) && visibleHost.has(server),
+              ...(!visibleHost.has(server) ? { blockedByPlugin: true } : {}),
+            }));
+            const external = topic
+              ? sourcesFor(topic).sources.map(({ name, effective, upstream, on }) => {
+                const managed = effective.kind === 'native' ? upstream!.server : effective.server;
+                return { name, description: managed.description || targetOf(managed), enabled: on, source: sourceLabel(effective) };
+              })
+              : list().filter((server) => !platformNames().has(server.name)).map((server) => ({
+                name: server.name, description: server.description || targetOf(server), enabled: server.enabled, source: '全局',
+              }));
+            return { host, external };
+          }
           const kept = secrets();
           const platform = platformNames();
           return {
-            host: tools.servers(caller.member ? caller.topicId : undefined).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
+            host: tools.servers(topicId).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
             external: list().filter((s) => !platform.has(s.name)).map((s) => ({ ...s, target: targetOf(s), tools: cachedTools(s, kept[s.name] ?? {}).read(), topics: topicsOf('mcp', s.name) })),
           };
         },

@@ -130,6 +130,63 @@ test('Skill and MCP publish managed changes and Skill files are read on demand',
   await t.close();
 });
 
+test('MCP discovery includes configured services disabled for the topic without tool schemas', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'MCP discovery' });
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  await request(t, '/api/mcp', 'POST', { name: 'docs', target: 'https://example.test/mcp', description: 'Read project docs' });
+  await request(t, at(topic, 'caps'), 'PUT', { id: 'mcp:docs', on: false });
+  const caller = { topicId: topic.id, member };
+  const discovered = await t.host.runtime.get('entry').invoke('mcp.list', { discover: true }, caller) as {
+    host: { name: string; tools?: unknown }[];
+    external: { name: string; description: string; enabled: boolean; source: string; tools?: unknown }[];
+  };
+  const docs = discovered.external.find((server) => server.name === 'docs');
+  assert.deepEqual([docs?.description, docs?.enabled, docs?.source, docs?.tools], ['Read project docs', false, '全局', undefined]);
+  assert.ok(discovered.host.every((server) => server.tools === undefined));
+  const caps = await t.host.runtime.get('entry').invoke('topics.caps', { id: topic.id }, caller) as { id: string; on: boolean; own: boolean | null }[];
+  assert.deepEqual(caps.find((cap) => cap.id === 'mcp:docs'), {
+    id: 'mcp:docs', title: 'docs', group: '外部 MCP 服务', default: true, on: false, own: false, about: 'Read project docs',
+  });
+  const regular = await t.host.runtime.get('entry').invoke('mcp.list', {}, caller) as { host: { tools: unknown }[] };
+  assert.ok(regular.host.every((server) => Array.isArray(server.tools)), 'the default console-shaped response is unchanged');
+  await t.close();
+});
+
+test('Skill discovery rejects cleanup targets and dedupes identical global manifests', async () => {
+  const t = await testHost();
+  const root = testDirectory('skill-cleanup-targets-');
+  const skillsRoot = join(t.home, 'skills');
+  mkdirSync(skillsRoot, { recursive: true });
+  const valid = join(root, 'valid');
+  writeSkill(valid, 'valid-link', 'A valid linked Skill');
+  const trashed = join(root, '.trash', 'pdf');
+  writeSkill(trashed, 'pdf', 'A trashed Skill');
+  const replaced = join(root, '.staging', 'update', '.replaced-old');
+  mkdirSync(replaced, { recursive: true });
+  symlinkSync(valid, join(skillsRoot, 'valid-link'), 'dir');
+  symlinkSync(trashed, join(skillsRoot, 'pdf'), 'dir');
+  symlinkSync(replaced, join(skillsRoot, 'pptx'), 'dir');
+
+  const manifest = writeSkill(join(skillsRoot, 'first'), 'shared', 'Same manifest');
+  mkdirSync(join(skillsRoot, 'second'), { recursive: true });
+  writeFileSync(join(skillsRoot, 'second', 'SKILL.md'), readFileSync(join(skillsRoot, 'first', 'SKILL.md'), 'utf8'));
+  const list = async () => (await request<{ skills: { name: string; shadowed?: unknown[] }[] }>(t, '/api/skills')).skills;
+  const initial = await list();
+  assert.ok(initial.some((skill) => skill.name === 'valid-link'));
+  assert.ok(!initial.some((skill) => skill.name === 'pdf' || skill.name === 'pptx'));
+  assert.equal(initial.filter((skill) => skill.name === 'shared').length, 1);
+  assert.equal(initial.find((skill) => skill.name === 'shared')?.shadowed, undefined);
+
+  mkdirSync(join(skillsRoot, 'different'), { recursive: true });
+  writeFileSync(join(skillsRoot, 'different', 'SKILL.md'), manifest.replace('Same manifest', 'Different manifest'));
+  const changed = await list();
+  assert.equal(changed.filter((skill) => skill.name === 'shared').length, 1);
+  assert.equal(changed.find((skill) => skill.name === 'shared')?.shadowed?.length, 1);
+  await request(t, '/api/skills/pdf', 'GET', undefined, 404);
+  await t.close();
+});
+
 test('native Skill and skill_read agree for the same member, including after an ignored conflict, reload and restart', async () => {
   let t = await testHost();
   const project = testDirectory('shared-source-project-');
