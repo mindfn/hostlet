@@ -388,8 +388,6 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     segs.push({ key: m.id + ':steps', status: { text: tc(read?.failed ? 'hl.common.failed' : 'hl.common.loading') } });
   }
   if (trace.length) segs.push({ key: m.id + ':trace', list: 'hl-retry-trace-' + m.id, trace: [{ items: trace }] });
-  const job = HL.topic.run?.liveByMessage?.get(m.id);
-  if (job) segs.push({ key: m.id + ':running', status: { signal: 'spin', text: hlRunJobState(job), since: job.startedAt } });
   const from = hlFrom(m.from), foot = [];
   if (model) foot.push(model);
   if (turn && turn.endedAt && turn.startedAt) foot.push(tc('hl.msg.took', hlTook(turn.endedAt - turn.startedAt)));
@@ -885,19 +883,20 @@ function hlCollapsedTopicTip(state, label, path, archive) {
   const running = shown.length ? tc('hl.chat.collapsedRun', label, shown.join(tc('hl.common.sepList'))) : '';
   const pending = [state.unread > 0 && tc('hl.chat.collapsedUnread', state.unread), state.cards > 0 && tc('hl.chat.collapsedCards', state.cards),
     state.mentions > 0 && tc('hl.chat.collapsedMentions', state.mentions)].filter(Boolean);
-  if (state.runningJobs > 0) pending.push(tc('hl.chat.runningJobs', state.runningJobs));
+  if (typeof hlTopicIndicatorTips === 'function') pending.push(...hlTopicIndicatorTips(state));
   return [running, pending.length ? tc('hl.chat.collapsedPending', label, pending.join(' · ')) : ''].filter(Boolean).join(' · ');
 }
 function hlNavTopicRow(t, isTree) {
   const path = hlNavPath(t.id), own = HL_NAV.state.own(path);
   const on = S.route === 'chat' && HL.topic?.id === t.id;
   const runners = (own.running || []).map(hlMember).filter(Boolean).map(function (m) { return { id: m.id, tip: tc('hl.chat.runnerTip', m.name) }; });
+  const pluginDots = typeof hlTopicIndicatorDots === 'function' ? hlTopicIndicatorDots(own) : [];
   const unreadCount = own.unread || 0;
   const archived = t.archivedAt != null;
   /* Flat results show the whole path. A branch row already has its ancestors on screen. */
   const above = !isTree || archived ? path.slice(0, -1).map(function (id) { return HL_TOPIC_LABEL.title(id); }).filter(Boolean).join(' › ') : '';
   const item = { id: t.id, path: t.id, name: t.title, title: t.title, editKey: (isTree ? 'topic:' : 'topic-hit:') + t.id, sub: above || (archived ? tc('hl.nav.root') : ''), dir: hlNavChild(t.id),
-    selectAct: 'hlTopic', runners: runners, jobTip: own.runningJobs ? tc('hl.chat.runningJobs', own.runningJobs) : '', archived: archived, canArchive: t.archivedAt === null, on: on,
+    selectAct: 'hlTopic', runners: runners, pluginDots: pluginDots, archived: archived, canArchive: t.archivedAt === null, on: on,
     pinned: !archived && !!t.pinned, pinLabel: t.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'), reminder: own.cards ? tc('hl.nav.hasCards') : '',
     unreadCount: unreadCount, mentionHandle: own.mentions ? '@' + HL.owner.handle : '',
     unreadTip: unreadCount ? tc('hl.nav.unreadTip', unreadCount) : '', draft: !on && !!own.drafts, time: t.lastActiveAt };
@@ -1272,10 +1271,9 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   const liveSig = live ? [hlObjId(live), live.model || '', live.priorParts || 0, (live.read || []).join(','), live.parts.map(function (p) {
     return p.type + ':' + (p.text?.length || 0) + ':' + (p.status || '') + ':' + (p.rev || '') + ':' + (p.state || '');
   }).join(';')].join('|') : '';
-  const job = t.run?.liveByMessage?.get(m.id);
   return [
     t.id, plan.archived, plan.canCompose, S.lang, HL_MEMBERS_VER, HL_OWNER_VER,
-    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted, job?.startedAt, job?.status, job?.readyAt,
+    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted,
     typeof hlMsgPluginVer === 'function' ? hlMsgPluginVer(t.id, m.id) : 0,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',
@@ -1933,14 +1931,7 @@ VM.hlComposer = function () {
     placeholder: floor ? tc('hl.composer.floorPh', floor.head) : inOtherView ? tc('hl.composer.placeholderOther') : tc('hl.composer.placeholder')
   }), { compose: !archived && !noComposer, dockKey: compact ? 'hl-dock-compact' : 'hl-dock-full',
     showJump: !inOtherView && !archived && (t.messages.length > 0 || live.length > 0),
-    runners: hlRunners(live, name), jobRunners: [...(t.run?.liveByMessage?.values() || [])]
-      .sort((a, b) => a.startedAt - b.startedAt).map((job) => {
-        const summary = (job.note?.trim() || job.command).replace(/\s+/g, ' ');
-        const phase = job.status === 'starting' || job.readyAt != null ? hlRunJobState(job) : '';
-        const label = phase ? phase + ' · ' + summary : summary;
-        return { mid: job.messageId, label: label, dot: job.status === 'starting' ? 'info' : 'run', tip: tc(job.messageDeleted ? 'hl.chat.jobInExecution' : 'hl.chat.jumpJob', label),
-          address: job.messageDeleted ? 'chat-' + t.id + '?job=' + encodeURIComponent(job.id) : undefined };
-      }), notices: hlNewsItems(t, name) });
+    runners: hlRunners(live, name), notices: hlNewsItems(t, name) });
 };
 /* Combined projection kept for navigation/trajectory tests that inspect the whole chat state at once. */
 VM.hlChat = function () {
@@ -3893,15 +3884,9 @@ async function hlDirPick(title, on) {
     hlNativeDirOpen = false;
   }
 }
-/* 执行: what is running for this topic now, what runs in the background for it, and the turns that have ended. */
+/* 执行: what is running for this topic now and the turns that have ended; plugin sections insert into execution.sections. */
 const HL_RUN_TONES = { starting: 'info', running: 'run', completed: 'ok', failed: 'danger', canceled: 'warn' };
 const HL_RUN_MEMBER_STATE_KEYS = { running: 'hl.run.mRunning', idle: 'hl.run.mIdle', ended: 'hl.run.mEnded', sealed: 'hl.run.mSealed' };
-const HL_RUN_JOB_STATE_KEYS = { starting: 'hl.run.jStarting', running: 'hl.run.jRunning', completed: 'hl.run.jCompleted', failed: 'hl.run.jFailed', canceled: 'hl.run.jCanceled' };
-function hlRunJobState(job) {
-  if (job.status === 'running' && job.readyAt != null) return tc('hl.run.jReady');
-  if (job.status === 'canceled' && job.stopped) return tc('hl.common.stopped');
-  return tc(HL_RUN_JOB_STATE_KEYS[job.status]);
-}
 function hlResetIn(ms, now) {
   if (ms == null) return '';
   const diff = ms - (now == null ? Date.now() : now);
@@ -4071,7 +4056,7 @@ function hlRunMember(topic, p, messages, archived) {
 }
 VM.hlRun = function () {
   const t = HL.topic;
-  if (!t) return { members: [], jobs: [], participantsMessage: tc('hl.run.openTopicFirst') };
+  if (!t) return { members: [], participantsMessage: tc('hl.run.openTopicFirst') };
   const rawMembers = t.participants || [];
   const memberKeys = rawMembers.map(function (p) { return 'm:' + p.memberId; });
   const members = pdlKeyedList(memberKeys, function (key) {
@@ -4080,38 +4065,17 @@ VM.hlRun = function () {
     return p ? hlRunMember(t, p, new Map(t.messages.map(function (m) { return [m.id, m]; })), hlTopic(t.id)?.archivedAt != null) : null;
   });
   const participantsMessage = t.participants === undefined ? tc('hl.run.loadingParticipants') : t.participants === null ? tc('hl.run.failedParticipants') : members.length ? '' : tc('hl.run.noParticipants');
-  const name = function (id) { return hlMember(id)?.name || id; };
-  const rawJobs = t.run?.jobs || [];
-  const jobKeys = rawJobs.map(function (j) { return String(j.id); });
-  const jobs = pdlKeyedList(jobKeys, function (id) {
-    HL_RUN_JOB_ROW.get(id);
-    const j = t.run?.jobs.find(function (x) { return String(x.id) === id; });
-    if (!j) return null;
-    const running = hlRunJobActive(j);
-    const details = [
-      name(j.memberId), hlRunJobState(j), j.readyAt != null ? tc('hl.run.readyIn', hlTook(j.readyAt - j.startedAt)) : '',
-      running && j.runningFor ? tc('hl.run.runningFor', j.runningFor) : '',
-      j.durationMs != null ? tc('hl.msg.took', hlTook(j.durationMs)) : '', j.code != null ? tc('hl.run.exitCode', j.code) : '',
-      j.signal ? tc('hl.run.signal', j.signal) : '', j.error, j.note, j.messageDeleted ? tc('hl.run.doneMsgDeleted') : '',
-    ];
-    const go = !j.messageDeleted && (!running || j.messageId) && j.address || '';
-    return { id: j.id, who: j.memberId, title: j.command, sub: details.filter(Boolean).join(' · '), tone: HL_RUN_TONES[j.status],
-      canStop: running && hlTopic(t.id)?.archivedAt == null, go: go, openAct: go ? 'hlGo' : '' };
-  });
   const sessionKey = HU.runSessionTopic === t.id && HU.runSessionKey && HU.runSessionKey.indexOf('sess:') === 0 ? HU.runSessionKey : '';
   const parts = sessionKey ? hlSessParts(sessionKey) : null;
   const session = parts ? hlSessInfo(parts.memberId, parts.sessionKey) : null;
   const sess = session ? hlSessModel(sessionKey) : null;
-  return { membersId: hlRunMembersId(t), members: members, participantsMessage: participantsMessage, jobs: jobs, hasJobs: jobs.length > 0,
-    moreJobs: !!t.run?.before, loadingJobs: !!t.run?.reading,
+  return { membersId: hlRunMembersId(t), members: members, participantsMessage: participantsMessage,
     sessionKey: sessionKey, sessionPane: !!sess, sessionTitle: session ? session.title : '',
     trajMid: sessionKey, trajFocus: session ? session.title : '',
     traj: sess ? sess.traj : [], trajNone: sess ? sess.trajNone : true, trajEmpty: sess ? sess.trajEmpty : '',
     trajDetail: sess ? sess.trajDetail : { none: true, kv: [], go: '' }, hasTrajDetail: !!(sess && !sess.trajDetail.none) };
 };
 A.hlRunQuotaRefresh = function (d) { return hlRunQuotaRead(hlMember(d.id), true); };
-A.hlRunMoreJobs = function () { return hlRunReadJobs(true); };
-A.hlRunStopJob = function (d) { return hlFetch('POST', '/api/jobs/' + encodeURIComponent(d.id) + '/stop').catch(hlFail); };
 /* What a member is doing in a topic, and how full its context is. One place decides the words. */
 function hlMemberState(tid, m) {
   const t = HL.topic && HL.topic.id === tid ? HL.topic : null, live = t ? Object.keys(t.live).map(function (k) { return t.live[k]; }).filter(function (x) { return x.memberId === m.id; })[0] : null;

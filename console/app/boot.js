@@ -36,37 +36,58 @@ onStart('boot', function () {
      trash                    the trash page
    Going to one never opens another browser page. A notice, an inbox entry and a row of a section all
    carry an address and nothing else; typing or pasting one in the address bar goes to the same place. */
+let HL_TOPIC_QUERY_SEQ = 0;
 function hlOpen(address, after) {
   const t = String(address || '').replace(/^[^#]*#/, '');
-  const chat = /^chat-([^/?]+)(?:\/([^?]+))?(?:\?(source|turn|preview|job|tab)=([\w.%~-]+))?$/.exec(t);
+  const chat = /^chat-([^/?]+)(?:\/([^?]+))?(?:\?([a-zA-Z][\w-]*)=([\w.%~-]+))?$/.exec(t);
   if (chat) {
     if (chat[3] === 'source') {
       const source = hlSelectionFromAddress(chat[4]);
       if (!source) { toast(tc('hl.boot.linkCannotOpen')); return false; }
+      HL_TOPIC_QUERY_SEQ++;
       hlOpenSelectionSource(chat[1], source, { after: after });
       return true;
     }
     let opened = after;
-    if (chat[3] === 'turn') opened = function () { hlOpenTurnAddress(HL.topic, chat[4], after); };
-    if (chat[3] === 'job') opened = function () { hlOpenJobAddress(HL.topic, chat[4], after); };
-    if (chat[3] === 'tab') {
+    let querySeq = 0;
+    if (chat[3] === 'turn') {
+      HL_TOPIC_QUERY_SEQ++;
+      opened = function () { hlOpenTurnAddress(HL.topic, chat[4], after); };
+    } else if (chat[3] === 'tab') {
       let tabId;
       try { tabId = decodeURIComponent(chat[4]); } catch (e) { return false; }
+      HL_TOPIC_QUERY_SEQ++;
       opened = function () {
         if (HL.topic && hlPanelViewAllowed(tabId) && tabId !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', tabId);
         after?.();
       };
-    }
-    if (chat[3] === 'preview') {
+    } else if (chat[3] === 'preview') {
       const url = URL.parse(new URLSearchParams('preview=' + chat[4]).get('preview'));
       if (!url || !/^https?:$/.test(url.protocol) || webLinkTarget(url) !== 'preview') return false;
+      HL_TOPIC_QUERY_SEQ++;
       opened = function () { hlPreviewShow(url.href); after?.(); };
+    } else if (chat[3]) {
+      let value;
+      try { value = decodeURIComponent(chat[4]); } catch (e) { return false; }
+      querySeq = ++HL_TOPIC_QUERY_SEQ;
+      const handler = typeof hlTopicQueryHandler === 'function' ? hlTopicQueryHandler(chat[3]) : null;
+      if (handler) {
+        opened = function () {
+          const topic = HL.topic;
+          if (!topic || topic.id !== chat[1] || S.route !== 'chat' || HL_TOPIC_QUERY_SEQ !== querySeq) return;
+          const active = function () { return S.route === 'chat' && HL.topic === topic && HL_TOPIC_QUERY_SEQ === querySeq; };
+          Promise.resolve(handler({ topicId: topic.id, mid: chat[2], value: value, after: after, active: active })).catch(hlFail);
+        };
+      }
+    } else {
+      HL_TOPIC_QUERY_SEQ++;
     }
     A.hlTopic({ id: chat[1], mid: chat[2], after: opened });
     return true;
   }
   const member = /^member-([^/?]+)(\?edit)?$/.exec(t);
   if (member) {
+    HL_TOPIC_QUERY_SEQ++;
     const finish = function () {
       after?.();
       if (member[2] && hlMember(member[1])) A.hlMemberEdit({ id: member[1] });
@@ -79,6 +100,7 @@ function hlOpen(address, after) {
   if (pluginRoute?.item) {
     let id;
     try { id = decodeURIComponent(detail[2]); } catch (e) { return false; }
+    HL_TOPIC_QUERY_SEQ++;
     /* Beside a conversation, an item address opens the workbench panel that owns it and locates it there. */
     if (pluginRoute.panel && S.route === 'chat' && HL.topic) {
       if (pluginRoute.panel !== hlEffectiveMain()) ENGINE_PARTS.openTab('panel', pluginRoute.panel);
@@ -102,13 +124,14 @@ function hlOpen(address, after) {
   const viewItem = detail && PDL_PAGES[detail[1]]?.routeItem;
   const route = item ? item[1] : viewItem ? detail[1] : t || startRoute();
   if (!PAGES[route]) {
-    if ((HLP.plugins || []).some(function (p) { return p.name === route; })) { go(startRoute(), { address: true, after: after }); return true; }
+    if ((HLP.plugins || []).some(function (p) { return p.name === route; })) { HL_TOPIC_QUERY_SEQ++; go(startRoute(), { address: true, after: after }); return true; }
     toast(tc('hl.boot.pageMissing')); return false;
   }
   let name;
   if (item || viewItem) {
     try { name = decodeURIComponent(item ? item[2] : detail[2]); } catch (e) { toast(tc('hl.boot.linkCannotOpen')); return false; }
   }
+  HL_TOPIC_QUERY_SEQ++;
   go(viewItem ? route + '-' + name : route, { address: true, after: function () {
     if (viewItem) return after?.();
     if (!item) return after?.();
@@ -135,25 +158,6 @@ async function hlOpenTurnAddress(topic, encoded, after) {
     A.hlRunTurnOpen({ mid: turn.replyId, turnId: turn.id, m: turn.memberId, s: hlRunSessionKey(turn.sessionId) });
     after?.();
   } catch (error) { if (HL.topic === topic) hlFail(error); }
-}
-
-async function hlOpenJobAddress(topic, encoded, after) {
-  let jobId;
-  try { jobId = decodeURIComponent(encoded); } catch (e) { return; }
-  if (HL.topic !== topic) return;
-  if (HU.runSessionKey) { HU.runSessionKey = ''; HU.runSessionTopic = ''; }
-  hlRunShow();
-  await hlRunReadJobs(false, jobId);
-  if (HL.topic !== topic) return;
-  const region = hlWorkbenchSourceRegion(HL_EXECUTION.id);
-  const row = region && hlWorkbenchSourceItem(region, 'data-row-key', jobId);
-  if (row) {
-    row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-    row.classList.remove('is-hi');
-    void row.offsetWidth;
-    row.classList.add('is-hi');
-  }
-  after?.();
 }
 
 function openAddress(t, after) { if (!hlOpen(t, after)) go(startRoute(), { address: true }); }

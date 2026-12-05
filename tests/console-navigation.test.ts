@@ -5129,8 +5129,9 @@ test('the trajectory is its own workbench view, and the conversation header hold
 
 function runPanel(withSchedule = false) {
   const nav = consoleNav(true);
-  nav.load('pdl/library/rows.js', 'pdl/library/tabs.js');
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/rows.js', 'pdl/library/tabs.js');
   if (withSchedule) nav.run(readPlugin('schedule/console/view.mjs').replace('export default function', 'function mountSchedule'));
+  nav.run(`const mountBackground = (() => {\n${readPlugin('background/console/view.mjs').replace('export default ', 'return ')}\n})();`);
   nav.run(`
     document.visibilityState = 'hidden';
     const requests = [], replies = new Map(), handlers = new Map();
@@ -5144,7 +5145,7 @@ function runPanel(withSchedule = false) {
     }, extra);
     const member = (id, extra) => Object.assign({ id, name: id, handle: id, adapter: 'echo', options: {}, enabled: true, canReceive: true, kind: 'agent' }, extra);
     const reply = (path, value) => replies.set(path, () => value);
-    const unavailable = (path, status = 404) => replies.set(path, () => Promise.reject(new Error(String(status))));
+    const unavailable = (path, status = 404) => replies.set(path, () => Promise.reject(Object.assign(new Error(String(status)), { status })));
     const requested = (path) => requests.filter(r => r.path === path).length;
     hlFetch = (method, path, body) => {
       requests.push({ method, path, body });
@@ -5155,19 +5156,27 @@ function runPanel(withSchedule = false) {
       return Promise.resolve([]);
     };
     hlFilesFor = hlDrawSoon = () => {};
+    hlWorkbenchSourceRegion = () => null;
     function setInterval() {}
     class EventSource {
       addEventListener(name, fn) {
         if (!handlers.has(name)) handlers.set(name, []);
         handlers.get(name).push(fn);
       }
+      removeEventListener(name, fn) {
+        const list = handlers.get(name);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      }
     }
-    function emit(name, data) { for (const fn of handlers.get(name)) fn({ data: JSON.stringify(data) }); }
+    function emit(name, data) { for (const fn of (handlers.get(name) || []).slice()) fn({ data: JSON.stringify(data) }); }
     function showPanel(key, pair = null) {
       S.panel = key;
       NAV.st.panel = key ? [{ f: key }] : [];
       navTabs('panel').split = pair;
       hlRunViewChanged();
+      PLUG_INDEX.forEach(reg => reg.ui?.update?.());
       schedule?.update();
     }
     function expand(id) {
@@ -5179,11 +5188,21 @@ function runPanel(withSchedule = false) {
       hlRunViewChanged();
     }
     const vm = () => VM.hlRun();
+    const bgRun = () => VM['plugin:background/run']();
+    const bgComposer = () => VM['plugin:background/composer']().items;
     const rows = (id) => vm().members.find(m => m.id === id);
     const session = (id, sessionId) => rows(id).sessions.find(s => s.sessionKey === hlRunSessionKey(sessionId));
     fixtureTopics(['first', 'second'].map(id => ({ id, title: id, tags: [], archivedAt: null, unreadCount: 0 })));
     HL.cards = [];
     hlListen();
+    const bgFrag = ${readPlugin('background/console/pdl.json')};
+    S.plugins.background = { installed: true, on: true };
+    const bgReg = { name: 'background', revision: 'test', routes: [] };
+    PLUG_INDEX.set('background', bgReg);
+    PDL_PLUGIN_FRAGS.background = bgFrag;
+    PDL_PLUGIN_LOADED.background = Promise.resolve();
+    defineI18nPack(bgFrag.ns || 'background', bgFrag.i18n);
+    hlPluginBind('background', bgReg, { default: mountBackground });
     const schedFrag = ${withSchedule ? readPlugin('schedule/console/pdl.json') : 'null'};
     if (schedFrag) defineI18nPack(schedFrag.ns || 'schedule', schedFrag.i18n);
     const schedule = ${withSchedule} ? mountSchedule({
@@ -5678,30 +5697,30 @@ test('execution reads topic-scoped background commands and schedules only while 
   await settlePanel();
   assert.equal(run("requested(jobsPath('second'))"), 1);
   assert.equal(run("requested(tasksPath('second'))"), 1);
-  assert.deepEqual(json('vm().jobs.map(j => [j.id, j.tone, j.canStop, j.go])'), [
+  assert.deepEqual(json('bgRun().jobs.map(j => [j.id, j.tone, j.canStop, j.go])'), [
     ['running', 'run', true, ''], ['complete', 'ok', false, 'chat-second/job-reply'], ['interrupted', 'danger', false, ''],
   ]);
-  assert.match(run('vm().jobs[0].sub'), /运行中.*已运行 12s/);
-  assert.match(run('vm().jobs[1].sub'), /用时 4 秒.*退出码 0/);
-  assert.match(run('vm().jobs[2].sub'), /宿主重启，命令中断/);
+  assert.match(run('bgRun().jobs[0].sub'), /运行中.*已运行 12s/);
+  assert.match(run('bgRun().jobs[1].sub'), /用时 4 秒.*退出码 0/);
+  assert.match(run('bgRun().jobs[2].sub'), /宿主重启，命令中断/);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks.map(t => t.id)'), ['due']);
 
   run("emit('background.changed', { topicId: 'first' }); emit('message.deleted', { id: 'job-reply', topicId: 'second' })");
   assert.equal(run("requested(jobsPath('second'))"), 1);
-  assert.equal(run('vm().jobs[1].go'), '');
-  assert.match(run('vm().jobs[1].sub'), /完成消息已删除/);
+  assert.equal(run('bgRun().jobs[1].go'), '');
+  assert.match(run('bgRun().jobs[1].sub'), /完成消息已删除/);
   run("emit('background.changed', { topicId: 'second' })");
   await settlePanel();
-  assert.equal(run('vm().jobs[1].go'), '', 'a read that still contains the deleted address cannot restore it');
+  assert.equal(run('bgRun().jobs[1].go'), '', 'a read that still contains the deleted address cannot restore it');
   assert.equal(run("requested(tasksPath('second'))"), 1);
 
   run("unavailable(tasksPath('second')); emit('schedule.changed', {})");
   await settlePanel();
-  assert.equal(run('vm().jobs.length'), 3);
+  assert.equal(run('bgRun().jobs.length'), 3);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks'), []);
   run("reply(tasksPath('second'), [task]); emit('schedule.changed', {}); unavailable(jobsPath('second')); emit('background.changed', { topicId: 'second' })");
   await settlePanel();
-  assert.deepEqual(json('vm().jobs'), []);
+  assert.deepEqual(json('bgRun().jobs'), []);
   assert.deepEqual(json('schedule.models.hlScheduleRun().tasks.map(t => t.id)'), ['due']);
 
   run("showPanel(null, { left: 'overview', right: 'run' }); emit('background.changed', { topicId: 'second' }); emit('schedule.changed', {})");
@@ -5721,7 +5740,7 @@ test('the composer discovers every running job without history and discards supe
   `);
   run("showPanel('overview'); hlRunViewChanged()");
   await settlePanel();
-  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => [j.mid, j.label])'), [
+  assert.deepEqual(json('bgComposer().map(j => [j.mid, j.label])'), [
     ['msg2', 'serve'], ['msg1', 'Build release'],
   ]);
   assert.equal(run("requested(jobsPath('first'))"), 0);
@@ -5734,9 +5753,9 @@ test('the composer discovers every running job without history and discards supe
     stale.resolve([work, service]);
   `);
   await settlePanel();
-  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => j.mid)'), ['msg2']);
+  assert.deepEqual(json('bgComposer().map(j => j.mid)'), ['msg2']);
   await run("hlOpenTopic('second')");
-  assert.deepEqual(json('VM.hlComposer().jobRunners'), []);
+  assert.deepEqual(json('bgComposer()'), []);
 });
 
 test('service readiness stays live in the composer and execution history until the terminal push', async () => {
@@ -5752,24 +5771,24 @@ test('service readiness stays live in the composer and execution history until t
   `);
   run("showPanel('overview')");
   await settlePanel();
-  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => [j.mid, j.dot, j.label])'), [
-    ['card', 'info', run("tc('hl.run.jStarting')") + ' · Preview'],
+  assert.deepEqual(json('bgComposer().map(j => [j.mid, j.dot, j.label])'), [
+    ['card', 'info', run("tc('wsBackground.jStarting')") + ' · Preview'],
   ]);
   assert.equal(run("requested(jobsPath('first'))"), 0);
   run("replies.set(jobsPath('first'), () => [service, ...done]); showPanel('run')");
   await settlePanel();
-  assert.equal(run('vm().jobs.length'), 21);
-  assert.equal(run('vm().moreJobs'), true);
-  assert.equal(run("vm().jobs[0].sub.includes(tc('hl.run.jStarting')) && vm().jobs[0].canStop"), true);
+  assert.equal(run('bgRun().jobs.length'), 21);
+  assert.equal(run('bgRun().moreJobs'), true);
+  assert.equal(run("bgRun().jobs[0].sub.includes(tc('wsBackground.jStarting')) && bgRun().jobs[0].canStop"), true);
   run("service = { ...service, status: 'running', readyAt: 3000 }; emit('background.changed', {topicId:'first', status:'running', readyAt:3000})");
   await settlePanel();
-  assert.equal(run("VM.hlComposer().jobRunners[0].label.includes(tc('hl.run.jReady'))"), true);
-  assert.equal(run("vm().jobs[0].sub.includes(tc('hl.run.readyIn', hlTook(2000)))"), true);
-  assert.equal(run("vm().jobs[0].go"), 'chat-first/card');
+  assert.equal(run("bgComposer()[0].label.includes(tc('wsBackground.jReady'))"), true);
+  assert.equal(run("bgRun().jobs[0].sub.includes(tc('wsBackground.readyIn', hlTook(2000)))"), true);
+  assert.equal(run("bgRun().jobs[0].go"), 'chat-first/card');
   run("service = { ...service, status: 'failed' }; emit('background.changed', {topicId:'first', status:'failed'})");
   await settlePanel();
-  assert.deepEqual(json('VM.hlComposer().jobRunners'), []);
-  assert.equal(run('vm().jobs[0].canStop'), false);
+  assert.deepEqual(json('bgComposer()'), []);
+  assert.equal(run('bgRun().jobs[0].canStop'), false);
 });
 
 test('execution fetches job history on demand, retries a failed page and preserves opened pages across a push', async () => {
@@ -5783,23 +5802,23 @@ test('execution fetches job history on demand, retries a failed page and preserv
     (async () => { await hlOpenTopic('first'); showPanel('run'); })();
   `);
   await settlePanel();
-  assert.equal(run('vm().jobs.length'), 21);
-  assert.equal(run('vm().moreJobs'), true);
+  assert.equal(run('bgRun().jobs.length'), 21);
+  assert.equal(run('bgRun().moreJobs'), true);
   assert.equal(run("requested(jobsPath('first', 'j19'))"), 0);
-  const list = JSON.stringify(pdl.views['ws.run']);
-  assert.match(list, /"act":"hlRunMoreJobs"/);
-  await run('Promise.all([A.hlRunMoreJobs(), A.hlRunMoreJobs()])');
+  const bgPdlText = readPlugin('background/console/pdl.json');
+  assert.match(bgPdlText, /"act":\s*"plugin:background\/moreJobs"/);
+  await run("Promise.all([A['plugin:background/moreJobs'](), A['plugin:background/moreJobs']()])");
   assert.equal(run("requested(jobsPath('first', 'j19'))"), 1);
-  assert.equal(run('vm().jobs.length'), 41);
+  assert.equal(run('bgRun().jobs.length'), 41);
   run("unavailable(jobsPath('first', 'j39'))");
-  await run('A.hlRunMoreJobs()');
-  assert.equal(run('vm().moreJobs'), true);
-  assert.equal(run('vm().loadingJobs'), false);
-  assert.equal(run('vm().jobs.length'), 41);
+  await run("A['plugin:background/moreJobs']()");
+  assert.equal(run('bgRun().moreJobs'), true);
+  assert.equal(run('bgRun().loadingJobs'), false);
+  assert.equal(run('bgRun().jobs.length'), 41);
   run("reply(jobsPath('first', 'j39'), historyJobs.slice(40))");
-  await run('A.hlRunMoreJobs()');
-  assert.equal(run('vm().moreJobs'), false);
-  assert.equal(run('vm().jobs.length'), 46);
+  await run("A['plugin:background/moreJobs']()");
+  assert.equal(run('bgRun().moreJobs'), false);
+  assert.equal(run('bgRun().jobs.length'), 46);
   run(`
     liveJob.status = 'completed';
     reply(jobsPath('first'), [liveJob, ...historyJobs.slice(0, 20)]);
@@ -5808,9 +5827,9 @@ test('execution fetches job history on demand, retries a failed page and preserv
     emit('background.changed', { topicId: 'first' });
   `);
   await settlePanel();
-  assert.deepEqual(json('vm().jobs.map(j => j.id)'), ['active', ...Array.from({ length: 45 }, (_, i) => 'j' + i)]);
-  assert.equal(run('vm().moreJobs'), false);
-  assert.equal(run('vm().jobs[0].canStop'), false);
+  assert.deepEqual(json('bgRun().jobs.map(j => j.id)'), ['active', ...Array.from({ length: 45 }, (_, i) => 'j' + i)]);
+  assert.equal(run('bgRun().moreJobs'), false);
+  assert.equal(run('bgRun().jobs[0].canStop'), false);
 });
 
 test('execution ignores a late history page after switching topics and can locate an older job on demand', async () => {
@@ -5823,15 +5842,15 @@ test('execution ignores a late history page after switching topics and can locat
     (async () => { await hlOpenTopic('first'); showPanel('run'); })();
   `);
   await settlePanel();
-  run('A.hlRunMoreJobs()');
+  run("A['plugin:background/moreJobs']()");
   await run("hlOpenTopic('second')");
   run("slow.resolve(jobs.slice(20)); showPanel('run')");
   await settlePanel();
-  assert.equal(run('vm().jobs.length'), 0);
+  assert.equal(run('bgRun().jobs.length'), 0);
   await run("hlOpenTopic('first')");
-  await run("hlRunReadJobs(false, 'j22')");
-  assert.equal(run("vm().jobs.some(j => j.id === 'j22')"), true);
-  assert.equal(run('vm().moreJobs'), false);
+  await run("hlTopicQueryHandler('job')({ topicId: 'first', value: 'j22' })");
+  assert.equal(run("bgRun().jobs.some(j => j.id === 'j22')"), true);
+  assert.equal(run('bgRun().moreJobs'), false);
 });
 
 test('execution distinguishes unavailable participants from an empty list and discards earlier snapshots', async () => {
@@ -6288,20 +6307,27 @@ test('execution declares separate trajectory, message, stop, seal, and schedule 
   assert.deepEqual(members.acts.map((a: any) => ({ ...a, label: tZh(a.label) })), [
     { label: '刷新额度', icon: 'refresh', act: 'hlRunQuotaRefresh', args: { id: '@id' }, busy: '@quotaRefreshing', when: '@canRefreshQuota' },
   ]);
-  const jobs = blocks.find((b: { id?: string }) => b.id === 'hl-run-jobs').row;
+  assert.equal(blocks.some((b: { id?: string }) => b.id === 'hl-run-jobs'), false, 'ws.run no longer hardcodes background job list');
+  const bgFragment = readPlugin('background/console/pdl.json');
+  const bgPdl = JSON.parse(bgFragment);
+  assert.equal(bgPdl.eager, true);
+  assert.deepEqual(bgPdl.inserts.map((x: { anchor: string }) => x.anchor), ['composer.run', 'chat.msg.body', 'execution.sections']);
+  const jobs = bgPdl.views['background.run'].blocks.find((b: { id?: string }) => b.id === 'hl-run-jobs').row;
   assert.deepEqual(jobs.cols.map((c: { control: { act: string }; when: string }) => [c.control.act, c.when]), [
-    ['hlRunStopJob', '@canStop'],
+    ['plugin:background/stopJob', '@canStop'],
   ]);
-  assert.deepEqual(jobs.acts.map((a: any) => ({ ...a, label: tZh(a.label) })), [{ icon: 'jump', label: '定位到完成消息', act: 'hlGo', args: { a: '@go' }, when: '@go' }]);
+  assert.deepEqual(jobs.acts.map((a: any) => ({ ...a, label: bgPdl.i18n.zh[a.label.split('.')[1]] })), [{ icon: 'jump', label: '定位到完成消息', act: 'hlGo', args: { a: '@go' }, when: '@go' }]);
   const nav = consoleNav();
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js',
     'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`defineI18nPack(bgNs, bgI18n);`.replace('bgNs', JSON.stringify(bgPdl.ns)).replace('bgI18n', JSON.stringify(bgPdl.i18n)));
+  assert.equal(nav.run(`pdlPluginRejects(${bgFragment}, 'background').length`), 0);
   nav.run(`PDL_COMPONENTS.hlGauge = () => '<span class="test-context-gauge">6</span>';`);
   const memberRow = nav.run(`pvRowHtml(${JSON.stringify(members)}, { key: 'm:probe', id: 'probe', title: '成员',
     gauge: { num: 6 }, canRefreshQuota: true, canStop: true, canSeal: true }, {}, 'hl-run-members')`);
   assert.match(memberRow, /class="lr-cols">.*test-context-gauge.*class="lr-acts">.*data-act="hlRunQuotaRefresh".*class="lr-ctls">.*data-act="hlStopOne".*data-act="hlSeal"/);
-  const jobRow = (go: string) => nav.run(`pvRowHtml(${JSON.stringify(jobs)}, { id: 'job_test', title: 'exit 0', go: ${JSON.stringify(go)} }, {}, 'hl-run-jobs')`);
-  assert.match(jobRow('chat-top_here/msg_done'), /<div class="lr-head" tabindex="0">.*class="lr-acts">.*data-act="hlGo" data-a="chat-top_here\/msg_done"/);
+  const jobRow = (go: string) => nav.run(`pvRowHtml(${JSON.stringify(jobs)}, { id: 'job_test', title: 'exit 0', go: ${JSON.stringify(go)}, hasGo: ${Boolean(go)} }, {}, 'hl-run-jobs')`);
+  assert.match(jobRow('chat-top_here/msg_done'), /<div class="lr-head"[^>]*data-act="hlGo"[^>]*tabindex="0">.*class="lr-acts">.*data-act="hlGo" data-a="chat-top_here\/msg_done"/);
   assert.doesNotMatch(jobRow(''), /tabindex=|class="lr-acts"|data-act="hlGo"/);
   assert.ok(blocks.some((b: { key?: string }) => b.key === 'execution.sections'));
   const schedule = JSON.parse(readPlugin('schedule/console/pdl.json'));
@@ -10006,12 +10032,15 @@ test('multi-tab main window renders tabs inside the single topic.header row with
   assert.equal(JSON.parse(pageTopicBlocks).includes('tabs'), false);
 });
 
-test('a chat address with ?job= jumps to the chat message and opens the execution panel on that job', async () => {
+test('a chat address with ?job= jumps to the chat message and opens the execution panel on that job via background plugin', async () => {
   const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/rows.js', 'pdl/library/tabs.js');
+  mountConsolePlugin(nav, 'background');
   nav.run(`
-    const topic = { id: 'top_job', title: 'Job Topic' };
+    const topic = { id: 'top_job', title: 'Job Topic', messages: [], live: {}, turns: {}, unread: [] };
     fixtureTopics([topic]);
     HL.topic = topic;
+    S.route = 'chat';
     HU.runSessionKey = 'session:old';
     HU.runSessionTopic = topic.id;
     globalThis.calls = [];
@@ -10029,8 +10058,11 @@ test('a chat address with ?job= jumps to the chat message and opens the executio
     };
     globalThis.hlWorkbenchSourceRegion = (view) => { globalThis.calls.push(['region', view]); return document; };
     globalThis.hlWorkbenchSourceItem = (region, key, id) => region.querySelector('[' + key + '="' + id + '"]');
-    globalThis.hlRunShow = () => globalThis.calls.push(['runShow']);
-    globalThis.hlRunReadJobs = () => { globalThis.calls.push(['readJobs']); return Promise.resolve(); };
+    globalThis.hlRunShow = () => { globalThis.calls.push(['runShow']); S.panel = 'run'; NAV.st.panel = [{ f: 'run' }]; };
+    hlFetch = (method, path) => {
+      globalThis.calls.push(['fetch', path]);
+      return Promise.resolve([{ id: 'job_42', topicId: 'top_job', status: 'running', command: 'echo ok' }]);
+    };
     A.hlTopic = (d) => { globalThis.calls.push(['topic', d.id, d.mid]); d.after?.(); };
   `);
   assert.equal(nav.run("hlOpen('chat-top_job/msg_start?job=job_42', () => globalThis.calls.push(['after']))"), true);
@@ -10041,10 +10073,31 @@ test('a chat address with ?job= jumps to the chat message and opens the executio
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), [
     ['topic', 'top_job', 'msg_start'],
     ['runShow'],
-    ['readJobs'],
+    ['fetch', '/api/jobs?topic=top_job&history=true&limit=21'],
     ['region', 'run'],
     ['query', '[data-row-key="job_42"]'],
     ['after'],
+  ]);
+
+  // Cancels cleanly when plugin is disabled mid-load, and opening ?job= without background still opens the topic without throwing
+  nav.run(`
+    globalThis.calls = [];
+    globalThis.scrolled = false;
+    const pending = Promise.withResolvers();
+    hlFetch = () => pending.promise;
+    hlOpen('chat-top_job?job=job_99', () => globalThis.calls.push(['late-after']));
+    hlPluginRemove('background');
+    pending.resolve([{ id: 'job_99', topicId: 'top_job', status: 'completed', command: 'late' }]);
+  `);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(nav.run('scrolled'), false, 'disabling background mid-load cancels row highlight');
+  assert.equal(JSON.parse(nav.run('JSON.stringify(calls)')).some((c: string[]) => c[0] === 'late-after'), false);
+
+  nav.run(`globalThis.calls = [];`);
+  assert.equal(nav.run("hlOpen('chat-top_job?job=job_42', () => globalThis.calls.push(['opened-anyway']))"), true);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(calls)')), [
+    ['topic', 'top_job', null],
+    ['opened-anyway'],
   ]);
 });
 
@@ -12377,22 +12430,18 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
   assert.equal(lazyHtml, '');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__pluginLoads)') as string), ['lazy']);
 
-  // Verify touchMessage invalidates ONLY the targeted message fingerprint while preserving job readiness fields (startedAt/status/readyAt)
-  nav.run(`HL.topic.run = { liveByMessage: new Map([['msg_2', { startedAt: 100, status: 'starting', readyAt: null }]]) };`);
+  // Verify touchMessage invalidates ONLY the targeted message fingerprint
   const sigsBefore = JSON.parse(nav.run(`JSON.stringify([
     hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map()),
     hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[1] } }, new Map(), new Map(), new Map()),
   ])`) as string);
-  nav.run(`HL.topic.run.liveByMessage.set('msg_2', { startedAt: 100, status: 'running', readyAt: 200 });`);
-  const sigAfterReady = nav.run(`hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[1] } }, new Map(), new Map(), new Map())`) as string;
-  assert.notEqual(sigAfterReady, sigsBefore[1], 'job status/readyAt transition updates message fingerprint');
   nav.run(`globalThis.__demoMsgBadge['msg_2'] = '运行中 · 3s'; globalThis.__demoUi.touchMessage('top_a', 'msg_2');`);
   const sigsAfter = JSON.parse(nav.run(`JSON.stringify([
     hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map()),
     hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[1] } }, new Map(), new Map(), new Map()),
   ])`) as string);
   assert.equal(sigsAfter[0], sigsBefore[0], 'untouched message keeps identical signature');
-  assert.notEqual(sigsAfter[1], sigAfterReady, 'touched message updates signature');
+  assert.notEqual(sigsAfter[1], sigsBefore[1], 'touched message updates signature');
 
   const msg2Html = nav.run(`pvNode(PDL_NODES['chat.node/peer'], {
     mid: 'msg_2', who: { name: 'Dex' }, from: { kind: 'member', id: 'dex' }, time: '12:00', segs: [], actx: {},
@@ -12421,4 +12470,168 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
   const verBeforeStale = nav.run(`hlMsgPluginVer('top_a', 'msg_2')`);
   nav.run(`globalThis.__demoUi.touchMessage('top_a', 'msg_2');`);
   assert.equal(nav.run(`hlMsgPluginVer('top_a', 'msg_2')`), verBeforeStale, 'disposed plugin cannot touch messages');
+});
+
+test('background console frontend is fully decoupled into src/plugins/background/console with zero globals and clean enable/disable lifecycle', async () => {
+  // 1. Static decoupling guard: console/app/ and theme.json contain zero background-specific logic
+  const appFiles = ['api.js', 'boot.js', 'pages.js', 'plugins.js', 'topic-nav.js'];
+  for (const file of appFiles) {
+    const src = read('app/' + file);
+    assert.doesNotMatch(src, /\/api\/jobs|background\.changed|hlRunRefreshJobs|hlRunReadJobs|hlRunStopJob|hlRunMoreJobs|hlOpenJobAddress|jobRunners|liveByMessage/, `${file} has no background-specific code`);
+  }
+  const themeSrc = read('theme/theme.json');
+  assert.doesNotMatch(themeSrc, /jobRunners|hl-run-jobs|hlRunMoreJobs|hlRunStopJob|@jobTip/, 'theme.json has no hardcoded background blocks');
+
+  // 2. Static zero-global guard for src/plugins/background/console/view.mjs
+  const bgViewSrc = readPlugin('background/console/view.mjs');
+  assert.doesNotMatch(
+    bgViewSrc,
+    /(?<!\.)\b(?:HL|HLP|HU|S|A|VM|render|hlFetch|hlSave|hlFail|hlTopic|hlMember|hlGo|hlOpen|hlTook|pdlKeyed|pdlKeyedList|tc|toast|icon)\b/,
+    'background/console/view.mjs must not reference shell globals',
+  );
+
+  // 3. Full lifecycle: topic tree indicators, message body running state, composer capsules, and clean disable
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/capsules.js', 'pdl/library/page.js', 'pdl/library/message.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'pdl/library/blocks.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, JSON.parse(JSON.stringify(pdl.views)));
+    Object.assign(PDL_NODES, JSON.parse(JSON.stringify(pdl.nodes)));
+    PDL_SLOTS['chat.msg'] = pdlClone(pdl.slots['chat.msg']);
+    pdlBaseTake();
+    HL.owner = { id: 'owner', name: 'lang', handle: 'lang' };
+    HL.members = [{ id: 'ann', name: 'Ann', handle: '@ann', tint: 1, enabled: true }];
+    fixtureTopics([
+      { id: 'top_p', title: 'Parent', tags: [], archivedAt: null },
+      { id: 'top_c', title: 'Child', parentId: 'top_p', tags: [], archivedAt: null },
+    ]);
+    HL_NAV.state.apply([{ type: 'set', path: ['top_p', 'top_c'], group: 'tree', values: { runningJobs: 2 } }]);
+    HL.topic = { id: 'top_c', chatView: 'floors', messages: [
+      { id: 'msg_job', seq: 1, from: { kind: 'member', id: 'ann' }, content: 'Started', createdAt: 1000 },
+    ], live: {}, unread: [], turns: {}, draft: {}, draftTargets: {}, text: '', topicRefs: [], attach: [], before: null, more: false, expandedRetries: new Set(), expandedFloors: new Set() };
+    S.route = 'chat';
+    hlFetch = (method, path) => {
+      if (path.startsWith('/api/jobs')) return Promise.resolve([
+        { id: 'j_live', topicId: 'top_c', messageId: 'msg_job', memberId: 'ann', status: 'starting', command: 'serve', note: 'Dev server', startedAt: 5000 },
+      ]);
+      return Promise.resolve([]);
+    };
+  `);
+  mountConsolePlugin(nav, 'background');
+  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.update(); await new Promise(r => setTimeout(r, 15)); })()`);
+
+  // Topic tree indicator present on child row and collapsed parent summary
+  const childDots = JSON.parse(nav.run(`JSON.stringify(hlNavTopicRow(hlTopic('top_c'), true).pluginDots)`) as string);
+  assert.equal(childDots.length, 1);
+  assert.equal(childDots[0].dot, 'run');
+  assert.match(childDots[0].tip, /2 条后台命令运行中/);
+  const parentCollapsedTip = nav.run(`hlCollapsedTopicTip(HL_NAV.state.totals(['top_p'], 'tree', true), '子主题', ['top_p'], false)`) as string;
+  assert.match(parentCollapsedTip, /2 条后台命令运行中/);
+
+  // Message body renders running status via chat.msg.body insert
+  const msgHtmlEnabled = nav.run(`pvNode(PDL_NODES['chat.node/peer'], {
+    mid: 'msg_job', who: { name: 'Ann' }, from: { kind: 'member', id: 'ann' }, time: '12:00', segs: [], actx: {},
+  }, {})`) as string;
+  assert.match(msgHtmlEnabled, /常驻服务启动中/);
+
+  // Reserved and duplicate topic query params throw
+  assert.throws(() => nav.run(`hlPluginBind('badq', { routes: [] }, { default(ui) { ui.registerTopicQuery('source', () => {}); return {}; } })`), /Reserved or invalid/);
+  assert.throws(() => nav.run(`hlPluginBind('dupq', { routes: [] }, { default(ui) { ui.registerTopicQuery('job', () => {}); return {}; } })`), /already registered/);
+
+  // Disabling background withdraws indicator, message body status, query handler, and bumps message plugin epoch
+  const fpBeforeDisable = nav.run(`hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map())`) as string;
+  nav.run(`hlPluginIndexApply([], {});`);
+  const fpAfterDisable = nav.run(`hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map())`) as string;
+  assert.notEqual(fpAfterDisable, fpBeforeDisable, 'disabling plugin invalidates message fingerprint');
+  assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(hlNavTopicRow(hlTopic('top_c'), true).pluginDots)`) as string), []);
+  assert.equal(nav.run(`hlTopicQueryHandler('job')`), null);
+  const msgHtmlDisabled = nav.run(`pvNode(PDL_NODES['chat.node/peer'], {
+    mid: 'msg_job', who: { name: 'Ann' }, from: { kind: 'member', id: 'ann' }, time: '12:00', segs: [], actx: {},
+  }, {})`) as string;
+  assert.doesNotMatch(msgHtmlDisabled, /常驻服务启动中/);
+});
+
+test('job deep-link paging target, highlight, and after callback invalidate on topic switch or leaving execution', async () => {
+  const { run } = runPanel();
+  run(`
+    const page1 = Array.from({ length: 21 }, (_, i) => ({
+      id: 'j' + (i + 1), topicId: 'first', memberId: 'echo', status: 'completed', command: 'cmd ' + (i + 1), startedAt: 100 - i,
+    }));
+    const page2 = [
+      { id: 'j21', topicId: 'first', memberId: 'echo', status: 'completed', command: 'cmd 21', startedAt: 79 },
+      { id: 'j22', topicId: 'first', memberId: 'echo', status: 'completed', command: 'cmd 22', startedAt: 78 },
+    ];
+    let heldPage1 = null;
+    const highlighted = [];
+    let afterCalls = 0;
+    hlWorkbenchSourceRegion = (viewId) => ({ viewId });
+    hlWorkbenchSourceItem = (_region, _attr, key) => ({
+      offsetWidth: 0,
+      scrollIntoView() { highlighted.push('scroll:' + key); },
+      classList: { remove() {}, add(cls) { highlighted.push(cls + ':' + key); } },
+    });
+    replies.set(jobsPath('first'), () => {
+      if (heldPage1) {
+        const current = heldPage1;
+        heldPage1 = null;
+        return current.promise;
+      }
+      return page1;
+    });
+    replies.set(jobsPath('first', 'j20'), () => page2);
+    replies.set(jobsPath('second'), () => []);
+    fixtureTopics([
+      { id: 'first', title: 'First', tags: [], archivedAt: null },
+      { id: 'second', title: 'Second', tags: [], archivedAt: null },
+    ]);
+    hlRunShow = () => showPanel('run');
+  `);
+
+  // Case 1: open #chat-first?job=j22 with delayed page 1 -> switch to second -> return to first -> open Execution manually
+  await run(`(async () => {
+    await hlOpenTopic('first');
+    showPanel(null);
+    const delay1 = Promise.withResolvers();
+    heldPage1 = delay1;
+    globalThis.__delay1 = delay1;
+    hlOpen('#chat-first?job=j22', () => { afterCalls++; });
+    await new Promise(r => setTimeout(r, 10));
+    await hlOpenTopic('second');
+    showPanel(null);
+    await hlOpenTopic('first');
+    showPanel('run');
+    await new Promise(r => setTimeout(r, 20));
+    globalThis.__delay1.resolve(page1);
+    await new Promise(r => setTimeout(r, 20));
+  })()`);
+  assert.equal(run(`requested(jobsPath('first', 'j20'))`), 0, 'returning to topic A must not inherit stale deep-link target or request page 2');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(highlighted)') as string), [], 'stale deep-link must not scroll or highlight after topic switch');
+  assert.equal(run('afterCalls'), 0, 'stale deep-link must not invoke after after topic switch');
+
+  // Case 2: stay on topic A, open #chat-first?job=j22 with delayed page 1 -> close Execution -> reopen Execution
+  await run(`(async () => {
+    showPanel(null);
+    const delay2 = Promise.withResolvers();
+    heldPage1 = delay2;
+    globalThis.__delay2 = delay2;
+    hlOpen('#chat-first?job=j22', () => { afterCalls++; });
+    await new Promise(r => setTimeout(r, 10));
+    showPanel(null);
+    showPanel('run');
+    await new Promise(r => setTimeout(r, 20));
+    globalThis.__delay2.resolve(page1);
+    await new Promise(r => setTimeout(r, 20));
+  })()`);
+  assert.equal(run(`requested(jobsPath('first', 'j20'))`), 0, 'leaving and reopening execution must not inherit stale deep-link target or request page 2');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(highlighted)') as string), [], 'stale deep-link must not highlight after leaving execution');
+  assert.equal(run('afterCalls'), 0, 'stale deep-link must not invoke after after leaving execution');
+
+  // Case 3: uninterrupted deep-link still pages to page 2, highlights target, and invokes after once
+  await run(`(async () => {
+    showPanel(null);
+    hlOpen('#chat-first?job=j22', () => { afterCalls++; });
+    await new Promise(r => setTimeout(r, 30));
+  })()`);
+  assert.equal(run(`requested(jobsPath('first', 'j20'))`), 1, 'active deep-link pages to page 2 to locate j22');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(highlighted)') as string), ['scroll:j22', 'is-hi:j22']);
+  assert.equal(run('afterCalls'), 1);
 });

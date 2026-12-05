@@ -62,6 +62,8 @@ function hlPluginRemove(pk, replacing) {
   PLUG_INDEX.delete(pk);
   registration.dispose?.();
   pdlUnregister(pk);
+  HL_PLUGIN_MSG_EPOCH++;
+  if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
   VIEW_ENTRIES.forEach(function (view, id) {
     if (view.plugin !== pk) return;
     VIEW_ENTRIES.delete(id);
@@ -202,13 +204,44 @@ function hlPluginSelect(id, context) {
     if (PLUG_INDEX.get(view.plugin) === registration && HL.topic === topic && hlViewShown(id)) registration.ui?.select?.(id, context);
   });
 }
-/* Per-plugin reactive version store and message-level invalidation for incremental Tier 1 / Tier 2 rendering. */
+/* Per-plugin reactive version store, message-level invalidation, topic queries, and topic tree indicators. */
 const HL_PLUGIN_VER = pdlKeyed('plugin');
 const HL_MSG_PLUGIN_VER = new Map();
 const HL_PLUGIN_TOPIC_WATCHERS = new Set();
+const HL_TOPIC_QUERIES = new Map();
+const HL_TOPIC_QUERY_RESERVED = new Set(['source', 'turn', 'preview', 'tab']);
+const HL_TOPIC_INDICATORS = new Map();
 let hlPluginLastTopicId = '';
+let HL_PLUGIN_MSG_EPOCH = 0;
+function hlTopicQueryHandler(param) {
+  const entry = HL_TOPIC_QUERIES.get(param);
+  return entry && plugOn(entry.plugin) ? entry.handler : null;
+}
+function hlTopicIndicatorDots(own) {
+  if (!own || !HL_TOPIC_INDICATORS.size) return [];
+  const dots = [];
+  HL_TOPIC_INDICATORS.forEach(function (spec, kind) {
+    if (!plugOn(spec.plugin)) return;
+    const count = own[kind];
+    if (count > 0) dots.push({ dot: spec.dot || 'run', tip: typeof spec.tip === 'function' ? spec.tip(count) : String(spec.tip || '') });
+  });
+  return dots;
+}
+function hlTopicIndicatorTips(state) {
+  if (!state || !HL_TOPIC_INDICATORS.size) return [];
+  const tips = [];
+  HL_TOPIC_INDICATORS.forEach(function (spec, kind) {
+    if (!plugOn(spec.plugin)) return;
+    const count = state[kind];
+    if (count > 0) {
+      const text = typeof spec.tip === 'function' ? spec.tip(count) : String(spec.tip || '');
+      if (text) tips.push(text);
+    }
+  });
+  return tips;
+}
 function hlMsgPluginVer(topicId, mid) {
-  return HL_MSG_PLUGIN_VER.get(String(topicId || '') + '\u0000' + String(mid || '')) || 0;
+  return HL_PLUGIN_MSG_EPOCH + ':' + (HL_MSG_PLUGIN_VER.get(String(topicId || '') + '\u0000' + String(mid || '')) || 0);
 }
 function hlTouchMsgPlugin(topicId, mid) {
   if (!topicId || !mid) return;
@@ -267,6 +300,61 @@ function hlPluginBind(pk, registration, module) {
     go: function (address) { if (!controller.signal.aborted && typeof A.hlGo === 'function') A.hlGo({ a: address }); },
     open: function (page, args) { if (!controller.signal.aborted) go(page, args || {}); },
     icon: function (name, size) { return icon(name, size); },
+    keyed: function (name) { return pdlKeyed('plugin:' + pk + ':' + String(name || 'item')); },
+    keyedList: function (keys, read) { return pdlKeyedList(keys, read); },
+    took: function (ms) { return typeof hlTook === 'function' ? hlTook(ms) : String(ms ?? ''); },
+    topicStatus: function (topicId) {
+      if (!topicId || typeof HL_NAV === 'undefined' || !HL_NAV?.state || typeof hlNavPath !== 'function') return {};
+      return Object.assign({}, HL_NAV.state.own(hlNavPath(topicId)));
+    },
+    isMessageDeleted: function (mid) { return !!(mid && typeof HL_DELETED !== 'undefined' && HL_DELETED.has(mid)); },
+    openExecution: function () {
+      if (controller.signal.aborted) return;
+      if (typeof HU !== 'undefined' && HU.runSessionKey) { HU.runSessionKey = ''; HU.runSessionTopic = ''; }
+      if (typeof hlRunShow === 'function') hlRunShow();
+    },
+    highlightRow: function (viewId, rowKey) {
+      if (controller.signal.aborted || !viewId || !rowKey) return false;
+      if (typeof hlWorkbenchSourceRegion !== 'function' || typeof hlWorkbenchSourceItem !== 'function') return false;
+      const region = hlWorkbenchSourceRegion(viewId);
+      const row = region && hlWorkbenchSourceItem(region, 'data-row-key', rowKey);
+      if (!row) return false;
+      row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      row.classList.remove('is-hi');
+      void row.offsetWidth;
+      row.classList.add('is-hi');
+      return true;
+    },
+    registerTopicQuery: function (param, handler) {
+      if (controller.signal.aborted) return function () {};
+      if (typeof param !== 'string' || !/^[a-zA-Z][\w-]*$/.test(param) || HL_TOPIC_QUERY_RESERVED.has(param)) {
+        throw new Error('Reserved or invalid topic query param: ' + param);
+      }
+      if (HL_TOPIC_QUERIES.has(param)) throw new Error('Topic query param already registered: ' + param);
+      if (typeof handler !== 'function') throw new Error('Topic query handler must be a function');
+      const entry = { plugin: pk, handler: handler };
+      HL_TOPIC_QUERIES.set(param, entry);
+      const release = function () { if (HL_TOPIC_QUERIES.get(param) === entry) HL_TOPIC_QUERIES.delete(param); };
+      unbind.push(release);
+      return release;
+    },
+    registerTopicIndicator: function (kind, spec) {
+      if (controller.signal.aborted) return function () {};
+      if (typeof kind !== 'string' || !kind) throw new Error('Topic indicator kind is required');
+      if (HL_TOPIC_INDICATORS.has(kind)) throw new Error('Topic indicator already registered: ' + kind);
+      const entry = { plugin: pk, dot: spec?.dot || 'run', tip: spec?.tip };
+      HL_TOPIC_INDICATORS.set(kind, entry);
+      if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
+      render(true);
+      const release = function () {
+        if (HL_TOPIC_INDICATORS.get(kind) === entry) {
+          HL_TOPIC_INDICATORS.delete(kind);
+          if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
+        }
+      };
+      unbind.push(release);
+      return release;
+    },
     save: function (promise) {
       if (controller.signal.aborted) {
         if (promise && typeof promise.catch === 'function') promise.catch(function () {});
@@ -331,6 +419,8 @@ function hlPluginBind(pk, registration, module) {
     }
   });
   registration.ui = ui;
+  HL_PLUGIN_MSG_EPOCH++;
+  if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
   Object.entries(ui.models || {}).forEach(function ([id, fn]) {
     const name = key(id);
     VM[name] = function () {

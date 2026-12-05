@@ -9,10 +9,9 @@ function hlReport(kind, message) { try { fetch('/api/console/report', { method: 
 ENGINE_PARTS.report = hlReport;
 /* Keyed row stores for execution panel and inbox (strictly follow tracked-source invariant). */
 const HL_RUN_MEMBER_ROW = pdlKeyed('hlRunMember');
-const HL_RUN_JOB_ROW = pdlKeyed('hlRunJob');
-const HL_RUN_MEMBER_SNAP = new Map(), HL_RUN_JOB_SNAP = new Map();
+const HL_RUN_MEMBER_SNAP = new Map();
 function hlRunTouchMember(memberId) { if (memberId) HL_RUN_MEMBER_ROW.touch('m:' + memberId); }
-function hlRunTouchAll() { HL_RUN_MEMBER_ROW.touchAll(); HL_RUN_JOB_ROW.touchAll(); }
+function hlRunTouchAll() { HL_RUN_MEMBER_ROW.touchAll(); }
 function hlRunSyncParticipants(participants) {
   const seen = new Set();
   for (const p of (participants || [])) {
@@ -25,20 +24,6 @@ function hlRunSyncParticipants(participants) {
   }
   for (const k of Array.from(HL_RUN_MEMBER_SNAP.keys())) {
     if (!seen.has(k)) { HL_RUN_MEMBER_SNAP.delete(k); HL_RUN_MEMBER_ROW.touch(k); }
-  }
-}
-function hlRunSyncJobs(jobs) {
-  const seen = new Set();
-  for (const job of (jobs || [])) {
-    const k = String(job.id), j = JSON.stringify(job);
-    seen.add(k);
-    if (HL_RUN_JOB_SNAP.get(k) !== j) {
-      HL_RUN_JOB_SNAP.set(k, j);
-      HL_RUN_JOB_ROW.touch(k);
-    }
-  }
-  for (const k of Array.from(HL_RUN_JOB_SNAP.keys())) {
-    if (!seen.has(k)) { HL_RUN_JOB_SNAP.delete(k); HL_RUN_JOB_ROW.touch(k); }
   }
 }
 const HL_INBOX_ROW = pdlKeyed('hlInboxRow');
@@ -196,7 +181,6 @@ function hlMsgRemoved(d) {
     if (targetCleared && typeof hlSyncDraftTarget === 'function') hlSyncDraftTarget(t);
     if (typeof hlTrajForgetMid === 'function') hlTrajForgetMid(d.id);
     else { if (HU.trajFocus === d.id) { HU.trajFocus = ''; HU.trajPick = ''; } }
-    t.run?.jobs.forEach(function (job) { if (job.messageId === d.id) { hlRunJobMessage(job); HL_RUN_JOB_ROW.touch(job.id); } });
   }
   HL.cards = hlVisibleMessages(HL.cards);
   delete HLC.draft[d.id];
@@ -344,84 +328,6 @@ function hlParticipantsRead(topic) {
     hlRunSyncParticipants(participants);
     render(true);
   });
-}
-function hlRunJobActive(job) { return job.status === 'starting' || job.status === 'running'; }
-function hlRunJobMessage(job) {
-  if (job.messageDeleted || HL_DELETED.has(job.messageId)) {
-    job.messageDeleted = true;
-    delete job.address;
-  }
-  return job;
-}
-/* The topic status snapshot covers unopened and empty topics. Only active topics need job details outside Execution. */
-function hlRunRefreshJobs(change) {
-  const topic = HL.topic;
-  if (topic && S.route === 'chat' && (hlViewShown('run') || change?.status || topic.run?.liveByMessage?.size ||
-      HL_NAV.state.own(hlNavPath(topic.id)).runningJobs)) return hlRunReadJobs();
-}
-/* Only fetch history the user has opened. One extra finished job tells the shared list tail whether it can advance. */
-const HL_RUN_JOB_PAGE = 20;
-function hlRunReadJobs(more, target) {
-  const topic = HL.topic;
-  if (!topic || S.route !== 'chat') return;
-  const history = hlViewShown('run'), run = topic.run ??= { jobs: [] }, previous = run.reading;
-  if (!history && (more || target)) return;
-  if (target && previous?.history) {
-    previous.target = target;
-    return previous.done;
-  }
-  if (more && (!run.before || previous)) return previous?.done;
-  const pages = more ? run.pages + 1 : Math.max(1, run.pages || 0, previous?.pages || 0);
-  const reading = run.reading = { history: history, pages: history ? pages : 0, target: history && (target || previous?.target) };
-  if (more) render(true);
-  const path = '/api/jobs?topic=' + encodeURIComponent(topic.id) + (history ? '&history=true&limit=' + (HL_RUN_JOB_PAGE + 1) : '');
-  const current = () => HL.topic === topic && S.route === 'chat' && hlViewShown('run') === history;
-  reading.done = (async function () {
-    const jobs = new Map((more ? run.jobs : []).map(function (row) { return [row.id, row]; }));
-    let before = more ? run.before : null, count = more ? run.pages : 0;
-    try {
-      do {
-        const rows = await hlFetch('GET', path + (before ? '&before=' + encodeURIComponent(before) : ''));
-        if (!current()) return;
-        if (run.reading !== reading) return run.reading?.done;
-        let finished = 0, last = null;
-        for (const row of rows) {
-          if (row.topicId !== topic.id || (!history && !hlRunJobActive(row))) continue;
-          if (!hlRunJobActive(row)) {
-            if (++finished > HL_RUN_JOB_PAGE) break;
-            last = row.id;
-          }
-          jobs.set(row.id, hlRunJobMessage(row));
-        }
-        before = finished > HL_RUN_JOB_PAGE ? last : null;
-        count++;
-      } while (before && (count < reading.pages || (reading.target && !jobs.has(reading.target))));
-      run.jobs = [...jobs.values()].map(hlRunJobMessage);
-      if (history) {
-        run.pages = count;
-        run.before = before;
-      }
-    } catch (error) {
-      if (!current() || run.reading !== reading) return;
-      if (!more && !count && (history || error.status === 404)) {
-        run.jobs = [];
-        run.pages = 0;
-        run.before = null;
-      }
-    } finally {
-      if (run.reading === reading) {
-        delete run.reading;
-        if (current()) {
-          run.liveByMessage = new Map(run.jobs.filter((job) => hlRunJobActive(job) && job.messageId)
-            .map((job) => [job.messageId, job]));
-          hlStreamMarkDirty();
-          hlRunSyncJobs(run.jobs);
-          render(true);
-        }
-      }
-    }
-  })();
-  return reading.done;
 }
 function hlRunMembersId(topic) { return 'hl-run-members-' + topic.id; }
 function hlRunSessionKey(id) { return id == null ? 'unknown' : 'session:' + id; }
@@ -596,10 +502,7 @@ function hlRunViewChanged() {
   if (newlyShown) {
     HL_RUN_VIEW = topic;
     HL_RUN_HISTORY = history;
-    if (topic) {
-      hlRunRefreshJobs();
-      if (history && !HLP.adapters) hlAdaptersRead().then(hlDrawSoon, function () {});
-    }
+    if (topic && history && !HLP.adapters) hlAdaptersRead().then(hlDrawSoon, function () {});
   }
   if (!history) return;
   const list = hlRunMembersId(topic), key = S.folds[FOLD_ROW + list];
@@ -1164,7 +1067,6 @@ function hlConnect() {
     if (HL.topic) hlParticipantsRead(HL.topic);
     return false;
   });
-  on('background.changed', function (d) { if (HL.topic?.id === d.topicId) hlRunRefreshJobs(d); return false; });
   on('instances.changed', function () {
     hlBusy().then(function () { render(true); });
     if (HL.topic) hlParticipantsRead(HL.topic);

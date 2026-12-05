@@ -1,5 +1,6 @@
 pluginId: background
 name: 后台任务
+console: console/
 description:
   default: 托管后台命令，定时检查运行状态，并在原楼回报结果。
   translations:

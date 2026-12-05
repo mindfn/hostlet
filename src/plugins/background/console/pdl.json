@@ -1,0 +1,204 @@
+{
+ "eager": true,
+ "views": {
+  "background.composer": {
+   "vm": "plugin:background/composer",
+   "blocks": [
+    {
+     "type": "capsules",
+     "label": "t:wsBackground.title",
+     "from": [
+      {
+       "from": "$.items",
+       "item": {
+        "key": "@key",
+        "who": "background",
+        "dot": "@dot",
+        "state": [
+         {
+          "text": "@label"
+         }
+        ],
+        "tip": "@tip",
+        "open": [
+         {
+          "act": "hlGo",
+          "args": {
+           "a": "@address",
+           "mid": "@mid"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "background.msgState": {
+   "vm": "plugin:background/msgState",
+   "inputVm": true,
+   "bare": true,
+   "blocks": [
+    {
+     "type": "component",
+     "use": "messageState",
+     "props": "$.status",
+     "when": "$.status"
+    }
+   ]
+  },
+  "background.run": {
+   "vm": "plugin:background/run",
+   "blocks": [
+    {
+     "type": "label",
+     "text": "t:wsBackground.title",
+     "when": "$.hasJobs"
+    },
+    {
+     "type": "list",
+     "id": "hl-run-jobs",
+     "next": {
+      "key": "hl-run-jobs-next",
+      "act": "plugin:background/moreJobs",
+      "when": "$.moreJobs",
+      "busy": "$.loadingJobs"
+     },
+     "from": "$.jobs",
+     "when": "$.hasJobs",
+     "row": {
+      "layout": "two",
+      "key": "@id",
+      "act": {
+       "of": "@hasGo",
+       "map": {
+        "true": "hlGo",
+        "_": ""
+       }
+      },
+      "args": {
+       "a": "@go"
+      },
+      "lead": [
+       {
+        "dot": "@tone",
+        "member": "@who"
+       }
+      ],
+      "title": "@title",
+      "sub": {
+       "text": "@sub",
+       "tip": "@sub"
+      },
+      "cols": [
+       {
+        "control": {
+         "type": "button",
+         "iconOnly": true,
+         "icon": "stop",
+         "label": "t:wsBackground.stop",
+         "act": "plugin:background/stopJob",
+         "args": {
+          "id": "@id"
+         }
+        },
+        "w": "ctl",
+        "when": "@canStop"
+       }
+      ],
+      "acts": [
+       {
+        "icon": "jump",
+        "label": "t:wsBackground.jumpDone",
+        "act": "hlGo",
+        "args": {
+         "a": "@go"
+        },
+        "when": "@go"
+       }
+      ]
+     }
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "composer-jobs",
+   "anchor": "composer.run",
+   "at": "inside",
+   "priority": 20,
+   "node": {
+    "type": "view",
+    "id": "background.composer"
+   }
+  },
+  {
+   "id": "msg-job-state",
+   "anchor": "chat.msg.body",
+   "at": "inside",
+   "priority": 20,
+   "node": {
+    "type": "view",
+    "id": "background.msgState",
+    "data": "@"
+   }
+  },
+  {
+   "id": "run-jobs",
+   "anchor": "execution.sections",
+   "at": "inside",
+   "priority": 10,
+   "node": {
+    "type": "view",
+    "id": "background.run"
+   }
+  }
+ ],
+ "ns": "wsBackground",
+ "i18n": {
+  "zh": {
+   "title": "后台命令",
+   "stop": "停止后台命令",
+   "jumpDone": "定位到完成消息",
+   "runningJobs": "{0} 条后台命令运行中",
+   "jumpJob": "定位到后台命令 · {0}",
+   "jobInExecution": "占位消息已删除，在执行面板查看 · {0}",
+   "jRunning": "运行中",
+   "jStarting": "常驻服务启动中",
+   "jReady": "常驻服务已就绪",
+   "readyIn": "启动用时 {0}",
+   "jCompleted": "已完成",
+   "jFailed": "失败",
+   "jCanceled": "已取消",
+   "stopped": "已停止",
+   "runningFor": "已运行 {0}",
+   "took": "用时 {0}",
+   "exitCode": "退出码 {0}",
+   "signal": "信号 {0}",
+   "doneMsgDeleted": "完成消息已删除"
+  },
+  "en": {
+   "title": "Background commands",
+   "stop": "Stop background command",
+   "jumpDone": "Jump to completed message",
+   "runningJobs": "Running background commands: {0}",
+   "jumpJob": "Go to background command · {0}",
+   "jobInExecution": "Running message deleted. View in Execution · {0}",
+   "jRunning": "Running",
+   "jStarting": "Service starting",
+   "jReady": "Service ready",
+   "readyIn": "Ready in {0}",
+   "jCompleted": "Completed",
+   "jFailed": "Failed",
+   "jCanceled": "Canceled",
+   "stopped": "Stopped",
+   "runningFor": "Running {0}",
+   "took": "Took {0}",
+   "exitCode": "Exit {0}",
+   "signal": "Signal {0}",
+   "doneMsgDeleted": "Completion message deleted"
+  }
+ }
+}

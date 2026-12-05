@@ -3614,9 +3614,11 @@
    ],
    "topicIndicators": [
     {
-     "dot": "run",
-     "tip": "@jobTip",
-     "when": "@jobTip"
+     "parts": "@pluginDots",
+     "each": {
+      "dot": "@dot",
+      "tip": "@tip"
+     }
     },
     {
      "parts": "@runners",
@@ -4545,19 +4547,6 @@
                   "id": "@who"
                  }
                 }
-               ]
-              }
-             },
-             {
-              "from": "$.jobRunners",
-              "item": {
-               "who": "background",
-               "dot": "@dot",
-               "state": [{ "text": "@label" }],
-               "tip": "@tip",
-               "open": [
-                { "when": "@address", "act": "hlGo", "args": { "a": "@address", "mid": "@mid" } },
-                { "act": "msgJump", "args": { "mid": "@mid" } }
                ]
               }
              }
@@ -7532,67 +7521,6 @@
                ]
               }
              ]
-            }
-           ]
-          }
-         },
-         {
-          "type": "label",
-          "text": "t:hl.pdl.s051",
-          "when": "$.hasJobs"
-         },
-         {
-          "type": "list",
-          "id": "hl-run-jobs",
-          "next": {
-           "key": "hl-run-jobs-next",
-           "act": "hlRunMoreJobs",
-           "when": "$.moreJobs",
-           "busy": "$.loadingJobs"
-          },
-          "from": "$.jobs",
-          "when": "$.hasJobs",
-          "row": {
-           "layout": "two",
-           "key": "@id",
-           "act": "@openAct",
-           "args": { "a": "@go" },
-           "lead": [
-            {
-             "dot": "@tone",
-             "member": "@who"
-            }
-           ],
-           "title": "@title",
-           "sub": {
-            "text": "@sub",
-            "tip": "@sub"
-           },
-           "cols": [
-            {
-             "control": {
-              "type": "button",
-              "iconOnly": true,
-              "icon": "stop",
-              "label": "t:hl.pdl.s027",
-              "act": "hlRunStopJob",
-              "args": {
-               "id": "@id"
-              }
-             },
-             "w": "ctl",
-             "when": "@canStop"
-            }
-           ],
-           "acts": [
-            {
-             "icon": "jump",
-             "label": "t:hl.pdl.s075",
-             "act": "hlGo",
-             "args": {
-              "a": "@go"
-             },
-             "when": "@go"
             }
            ]
           }
