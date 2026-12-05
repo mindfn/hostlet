@@ -198,6 +198,8 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 
 `settings` 的数据行、`stats`、`each` 和 `kv` 同样支持稳定行键。声明可用 `itemKey` 指定行键。单根输出直接在原节点上更新。`kv` 缓存各行的键值对，变更后重组原有的 `dl`、`dt` 和 `dd`。没有稳定键时，按原声明整块绘制。Dex (@codex)
 
+`settings` 与 `box(variant: "group")` 通过引擎渲染上下文 `PV.inGroup` 支持跨插件与跨视图组合设置行。处于分组底内时，经由 `settings.rows[].blocks`、`box(variant: "group")`、`view`（显式 `data` 或 `bare: true`）、`each`、`ordered`、`typed` 嵌套渲染的 `settings`、无修饰 `box(variant: "group")` 以及 `compact` / `external` 模式的 `configForm` 自动省略重复的 `.group` 外框，将设置行直接并入外层单一 `.group` 容器，且在 `pdlUnits` 局部行重算与 `ctLeaf` 缓存中保持一致；非透明容器（如 `card`、`disclosure`、`section`）及非 `bare` 视图自动重置该上下文，保留各自外框。这样 `schedule.taskSettings` 等共享视图无需复制为无外框副本，即可独立展示或与外部插件自身设置行拼进同一个 `.group`。Pollux (@pollux)
+
 所以一个插件 = 后端注册 + 一份 PDL 片段。装载时两边都登记，卸载时两边都撤。控制台自己的页面（收件箱、成员、设置）也是内置插件的片段，不走第二套机制。
 
 ### 4.4 生命周期

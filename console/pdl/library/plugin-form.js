@@ -125,12 +125,16 @@ function pcfRecordsHtml(r, p) {
 }
 function configForm(p) {
   if (!p) return '';
-  if (!p.installed) return group([emptyState(tc('common.status.notInstalled'))]);
+  if (!p.installed) {
+    const empty = emptyState(tc('common.status.notInstalled'));
+    return PV.inGroup ? empty : group([empty]);
+  }
   if (p.compact) {
     const compactRows = p.rows.map(function (r) {
       const label = r.label ? pv(r.label, r, r) : tc('pcf.fieldLabel', r.key);
       return srow(label, pcfCtl(r, p.p), { help: r.desc || '' });
     }).join('');
+    if (PV.inGroup) return compactRows;
     return '<div class="group pcf compact" data-config-scope="' + h(p.scope || p.p) + '">' + compactRows + '</div>';
   }
   const rows = p.steps.map(function (s, i) { return field({ label: tc('pcf.step', i + 1), text: s.code ? tc('pcf.ui.step', s.code) : s.text }); })
@@ -141,9 +145,15 @@ function configForm(p) {
         (r.canClear ? btn(tc('pcf.clear'), { link: true, act: 'cfOp', data: argAttrs({ op: 'clear', p: p.p, k: r.key }) }) : '') + refresh;
       return field({ label: r.label ? pv(r.label, r, r) : tc('pcf.fieldLabel', r.key), id: ['operation', 'list', 'boolean', 'records'].indexOf(r.kind) >= 0 ? '' : r.id, req: r.req, help: r.desc, control: pcfCtl(r, p.p), foot: foot });
     }));
-  if (!rows.length) return !p.fieldCount && !p.testable ? group([emptyState(tc('pcf.none'))]) : '';
+  if (!rows.length) {
+    if (!p.fieldCount && !p.testable) {
+      const empty = emptyState(tc('pcf.none'));
+      return PV.inGroup ? empty : group([empty]);
+    }
+    return '';
+  }
   if (p.external) {
-    return '<div class="group pcf" data-config-scope="' + h(p.scope || p.p) + '">' + rows.join('') + '</div>';
+    return PV.inGroup ? rows.join('') : '<div class="group pcf" data-config-scope="' + h(p.scope || p.p) + '">' + rows.join('') + '</div>';
   }
   const body = '<div class="group pcf">' + rows.join('') + '</div>';
   const bar = p.dirty ? '<div class="pcf-savebar">' + btn(tc('common.cancel'), { act: 'cfOp', data: argAttrs({ op: 'discard', p: p.p }) }) + btn(tc('common.save'), { submit: true, primary: true }) + '</div>' : '';

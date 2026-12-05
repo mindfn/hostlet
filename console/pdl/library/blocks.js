@@ -1045,10 +1045,13 @@ Object.assign(PDL_BLOCKS, {
       ready: !!pv(b.ready, sc, root), pending: function (path) { return pending[path]; }
     });
   },
-  /* 设置行组：rows（模板）、from（数据）、from + row（每项按行模板）；行都在同一个分组底里 */
+  /* 设置行组：rows（模板）、from（数据）、from + row（每项按行模板）；行都在同一个分组底里。已在分组底内嵌套时直接产出设置行，由外层统一包裹 */
   settings: function (b, sc, root) {
-    const rows = pvSettings(b, sc, root).filter(Boolean);
-    return rows.length ? group(rows) : '';
+    const nested = !!PV.inGroup, prevInGroup = PV.inGroup;
+    PV.inGroup = 1;
+    let rows;
+    try { rows = pvSettings(b, sc, root).filter(Boolean); } finally { PV.inGroup = prevInGroup; }
+    return rows.length ? (nested ? rows.join('') : group(rows)) : '';
   },
   /* 表单：提交时交给 FORMS[id]；里面是任意块（字段行用 settings 的 field 行） */
   form: function (b, sc, root) {
@@ -1328,7 +1331,20 @@ Object.assign(PDL_BLOCKS, {
   component: function (b, sc, root) { const f = pdlComponent(b.use); return f ? f(pv(b.props, sc, root), sc, root) : ''; },
   /* 容器：给一组块套组件库里的一种角色（见 PDL_ROLES.box）；里面什么都没有就不画。tone：带状态色调的容器（告警卡片）；faint：被新的取代了（旧提议） */
   dialog: function (b, sc, root) { return dialogHtml({ key: pv(b.pop, sc, root), title: pv(b.title, sc, root), help: pv(b.help, sc, root), wide: pv(b.wide, sc, root), rows: pv(b.rows, sc, root), layout: pv(b.layout, sc, root), span: pv(b.span, sc, root), form: pv(b.form, sc, root), error: pv(b.error, sc, root), actions: pvControls(b.actions, sc, root), body: pvBlocks(b.blocks, sc, root), acts: pvBlocks(b.footer, sc, root) }); },
-  box: function (b, sc, root) { const body = pvBlocks(b.blocks, sc, root), cls = BOX[b.variant || ''] + (pv(b.follow, sc, root) ? ' scroll stick-end' : ''); if (!body) return ''; const tone = pv(b.tone, sc, root), key = b.key ? pv(b.key, sc, root) : ''; return '<div class="' + cls + '"' + (key ? ' data-key="' + h(key) + '"' : '') + (tone ? ' data-tone="' + h(tone) + '"' : '') + (pv(b.faint, sc, root) ? ' data-faint' : '') + (b.open != null ? ' data-open="' + !!pv(b.open, sc, root) + '"' : '') + (pv(b.fill, sc, root) ? ' data-fill' : '') + pvNote(pv(b.note, sc, root)) + '>' + (/\bstick-end\b/.test(cls) ? '<div>' + body + '</div>' : body) + '</div>'; },   /* 停在底部的容器（stick-end）里只放一个子元素 */
+  box: function (b, sc, root) {
+    const isGroup = b.variant === 'group';
+    const plainGroup = isGroup && !b.key && !b.tone && !b.faint && b.open == null && !b.fill && !b.follow && !b.note;
+    const nested = plainGroup && !!PV.inGroup;
+    const prevInGroup = PV.inGroup;
+    if (isGroup) PV.inGroup = 1;
+    let body;
+    try { body = pvBlocks(b.blocks, sc, root); } finally { PV.inGroup = prevInGroup; }
+    if (!body) return '';
+    if (nested) return body;
+    const cls = BOX[b.variant || ''] + (pv(b.follow, sc, root) ? ' scroll stick-end' : '');
+    const tone = pv(b.tone, sc, root), key = b.key ? pv(b.key, sc, root) : '';
+    return '<div class="' + cls + '"' + (key ? ' data-key="' + h(key) + '"' : '') + (tone ? ' data-tone="' + h(tone) + '"' : '') + (pv(b.faint, sc, root) ? ' data-faint' : '') + (b.open != null ? ' data-open="' + !!pv(b.open, sc, root) + '"' : '') + (pv(b.fill, sc, root) ? ' data-fill' : '') + pvNote(pv(b.note, sc, root)) + '>' + (/\bstick-end\b/.test(cls) ? '<div>' + body + '</div>' : body) + '</div>';
+  },   /* 停在底部的容器（stick-end）里只放一个子元素 */
   pre: function (b, sc, root) {   /* 原样的文字（代码、日志、原始记录）：一个样子；默认不在里面限高滚动——它在的页面 / 详情铺满容器，由页面滚动。
      rows：持续追加的文字（日志）在页面里只占几行，框里自己滚动，停在最新的一行（stick-end） */
     const t = pv(b.text, sc, root); if (!t) return '';

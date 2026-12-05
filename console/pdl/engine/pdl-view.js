@@ -137,7 +137,8 @@ function pvText(v, sc, root) { const x = pv(v, sc, root); return x == null ? '' 
 function pvList(v, sc, root) { const x = Array.isArray(v) ? v : pv(v, sc, root); return Array.isArray(x) ? x : []; }
 function pvAnnot(l, sc, root) { if (!l) return null; if (typeof l === 'string') { const t = pv(l, sc, root); if (Array.isArray(t)) return t.map(function (x) { return typeof x === 'string' ? { text: x, pos: 'after' } : x; }); if (t && typeof t === 'object') return t; return t ? { text: t, pos: 'after' } : null; } const t = pv(l.text, sc, root); return t ? { text: t, pos: l.pos || 'after', tone: pv(l.tone, sc, root) } : null; }
 function pvNote(n) { return n ? ' data-note="' + n + '"' : ''; }
-const PV = { units: {}, ro: 0, inert: 0, ctTitle: '', leadSize: '', load: '', viewId: '', tabKey: '', region: '' };   /* ctTitle：正在画的容器的名字（工作台标签的标题），视图下钻返回的默认名字 */   /* units：按单元画、自己逐项映射 item 的块（组件库登记） */
+const PV = { units: {}, ro: 0, inert: 0, inGroup: 0, ctTitle: '', leadSize: '', load: '', viewId: '', tabKey: '', region: '' };   /* ctTitle：正在画的容器的名字（工作台标签的标题），视图下钻返回的默认名字 */   /* units：按单元画、自己逐项映射 item 的块（组件库登记） */
+const PV_GROUP_TRANSPARENT = { settings: 1, view: 1, each: 1, ordered: 1, typed: 1, component: 1 };   /* 不额外包容器元素的透传/分组感知块：保留外层 .group 上下文 */
 /* stay 的标记：不占布局的一层（display: contents），弹窗引擎看点击落在不在 [data-stay] 里 */
 function pvStay(html) { return html ? '<span class="vw-stay" data-stay>' + html + '</span>' : ''; }
 /* item：按数据重复的块 / 控件（from，或写成绑定的 options / items）每一项的字段在这里声明：对每一项按 item 取值（@ 是那一项），盖在这一项的数据上，
@@ -161,7 +162,12 @@ function pvBlocks(blocks, sc, root) {
       const st = b.load ? pv(b.load, sc, root) : '';   /* 块的读取状态（load 绑定到数据层的状态）：加载中 / 出错 / 空都由组件库画，块只声明文字 */
       if (st && st !== 'stale') return PV_DRAW.load(b, st, sc, root);
       if (!PV.units[b.type]) b = pvItemize(b, sc, root);   /* 按单元画的块（组件库登记）自己逐项映射：只有要重画的那一项才映射 */
-      const f = pdlReplaced(b.type) || PDL_BLOCKS[b.type] || (PDL_SCHEMA[b.type] ? function (c) { return PV_DRAW.control(c, sc, root); } : null); if (!f) console.error(tc('engine.block.error', b.type)); const x0 = f ? f(b, sc, root) : '',   /* 控件也可以直接放在块的位置上（比如容器的固定件） */ x = st ? PV_DRAW.load(b, st, sc, root) + x0 : x0;
+      const f = pdlReplaced(b.type) || PDL_BLOCKS[b.type] || (PDL_SCHEMA[b.type] ? function (c) { return PV_DRAW.control(c, sc, root); } : null); if (!f) console.error(tc('engine.block.error', b.type));
+      const prevInGroup = PV.inGroup;
+      if (prevInGroup && !PV_GROUP_TRANSPARENT[b.type] && !(b.type === 'box' && b.variant === 'group')) PV.inGroup = 0;
+      let x0;
+      try { x0 = f ? f(b, sc, root) : ''; } finally { PV.inGroup = prevInGroup; }   /* 控件也可以直接放在块的位置上（比如容器的固定件） */
+      const x = st ? PV_DRAW.load(b, st, sc, root) + x0 : x0;
       const y0 = x && pv(b.focus, sc, root) ? '<div class="vw-focus-slot"><div class="vw-focus" data-focus>' + x + '</div></div>' : x, y = b.key ? pvProjected(b.key, y0) : y0; return y && b.stay ? pvStay(y) : y;
     } finally { PV.path = prevPath; }
   }).join('');   /* focus / stay：包一层标记（遮罩和层级、弹窗的 pick 由引擎推导） */
@@ -227,22 +233,23 @@ function pdlViewDraw(id, load0) {
   if (!root) return v.empty ? PV_DRAW.state('empty', { text: pvText(v.empty, {}, {}) }) : '';
   if (v.type === 'frame') { const prev = PV.viewId; PV.viewId = id; try { return pvBlocks([Object.assign({}, v, { sources: null })], root, root); } finally { PV.viewId = prev; } }
   const placed = backPlaced(v.blocks, root);   /* 视图自己声明了返回放在哪（back 控件）：标题行不取返回 */
-  const prevId = PV.viewId, load = root.load || load0 || '', prevSaid = PV.said;   /* 视图的读取状态：视图模型给的（数据层），或者所在工作台标签的 */
+  const prevId = PV.viewId, load = root.load || load0 || '', prevSaid = PV.said, prevInGroup = PV.inGroup;   /* 视图的读取状态：视图模型给的（数据层），或者所在工作台标签的 */
   PV.viewId = id; PV.load = ''; PV.said = pvHeadStatuses(v.blocks, root);
+  if (!v.bare) PV.inGroup = 0;
   if (v.readonly) PV.ro++;
   if (placed) BACK.placed++;
   try {
     const body = PV_DRAW.toc(function () { return backIn('detail', pdlDrillOf(v, root), function () { return load ? PV_DRAW.viewLoad(v, load, root) : pvBlocks(v.blocks, root, root); }); });
     if (v.bare) return body;   /* 不包外层：直接放进现有布局的一段（如对话页头部） */
     return '<div class="vw-view' + (v.page ? ' page' + (typeof v.page === 'string' ? ' vw-page-' + v.page : '') : '') + (v.readonly ? ' readonly' : '') + '" data-view="' + id + '">' + body + '</div>';
-  } finally { if (v.readonly) PV.ro--; if (placed) BACK.placed--; PV.viewId = prevId; PV.said = prevSaid; }
+  } finally { if (v.readonly) PV.ro--; if (placed) BACK.placed--; PV.viewId = prevId; PV.said = prevSaid; PV.inGroup = prevInGroup; }
 }
 function pdlView(id) {
   const load0 = PV.load || '';
   PV.load = '';
   const key = 'view:' + id + '@' + (PV.region || '') + ':' + (PV.tabKey || '');
   if (typeof ctLeaf !== 'function' || CT_UP.indexOf(key) >= 0) return pdlViewDraw(id, load0);
-  const sig = (S.route || '') + '|' + (S.thread || '') + '|' + load0 + '|' + (NAV_CTX ? NAV_CTX.id : '');
+  const sig = (S.route || '') + '|' + (S.thread || '') + '|' + load0 + '|' + (NAV_CTX ? NAV_CTX.id : '') + '|' + (PV.inGroup ? 1 : 0);
   return ctLeaf(key, sig, () => ENGINE_PARTS.spans || ENGINE_PARTS.measurements
     ? span('pdl.container', { route: S.route, container: id }, () => pdlViewDraw(id, load0)) : pdlViewDraw(id, load0));
 }

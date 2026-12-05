@@ -808,7 +808,7 @@ function readsReplay(reads, mine) {
   reads.forEach(function (r) { if (r[0] !== '~' && READ_SINK) READ_SINK.add(r); else { for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add(r); if (mine && own) own.add(r); } });
   READ_OWN = own;
 }
-const RENDER_VIEW_PROPS = ['tabKey', 'region', 'ctTitle', 'viewId', 'path', 'ro', 'inert', 'leadSize', 'load', 'said'];
+const RENDER_VIEW_PROPS = ['tabKey', 'region', 'ctTitle', 'viewId', 'path', 'ro', 'inert', 'inGroup', 'leadSize', 'load', 'said'];
 function captureRenderContext() {
   return { pv: Object.fromEntries(RENDER_VIEW_PROPS.map(function (key) { return [key, PV[key]]; })),
     nav: NAV_CTX, back: { ...BACK }, up: CT_UP.slice(), pop: POP_CUR, units: UNIT_STACK.slice() };
