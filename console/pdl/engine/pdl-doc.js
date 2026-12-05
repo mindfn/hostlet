@@ -68,7 +68,15 @@ function pdlTreeFlat(root) {
   walk(root, '#root');
   return out;
 }
-function pdlOwnProps(n) { const o = {}; Object.keys(n).forEach(function (k) { if (!Array.isArray(n[k]) && !(n[k] && typeof n[k] === 'object' && pdlTreeFlatHas(n[k]))) o[k] = n[k]; }); return o; }
+function pdlOwnProps(n) {
+  const o = {};
+  Object.keys(n).forEach(function (k) {
+    const v = n[k];
+    if (Array.isArray(v)) { if (PDL_INS_LISTS.indexOf(k) < 0) o[k] = v; }
+    else if (!(v && typeof v === 'object' && pdlTreeFlatHas(v))) o[k] = v;
+  });
+  return o;
+}
 function pdlTreeFlatHas(x) { return Object.keys(pdlTreeFlat(x)).length > 0; }
 /* ── 差异：user 相对 base 的改动（一个根）── */
 function pdlTreeDiff(user, base) {
@@ -94,7 +102,7 @@ function pdlTreeApply(ops, root) {
     if (op.op === 'remove') { if (!take(op.id)) dropped.push(op); return; }
     if (op.op === 'add') { if (pdlTreeFlat(r)[op.id] || !put(op, pdlClone(op.node))) dropped.push(op); return; }
     if (op.op === 'move') { const n = take(op.id); if (!n || !put(op, n)) dropped.push(op); return; }
-    if (op.op === 'set') { const f = pdlTreeFlat(r)[op.id]; if (!f) { dropped.push(op); return; } Object.keys(op.props).forEach(function (k) { if (op.props[k] == null) delete f.node[k]; else f.node[k] = op.props[k]; }); }
+    if (op.op === 'set') { const f = pdlTreeFlat(r)[op.id]; if (!f) { dropped.push(op); return; } Object.keys(op.props).forEach(function (k) { if (op.props[k] == null) delete f.node[k]; else f.node[k] = pdlClone(op.props[k]); }); }
   });
   return { root: r, dropped: dropped };
 }

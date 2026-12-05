@@ -156,7 +156,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(groups, /^demo — 试验用的一组\n {2}echo · words · big（要批准） · here · below · gone · any$/m);
   assert.match(groups, /^ops — .*\n {2}metrics · traces · trace$/m);
   assert.doesNotMatch(groups, /restart_cancel|console_report|plugins_scan|plugin_config_set/);
-  assert.match((await tool('host_apis', { group: 'demo' })).text, /^demo — 试验用的一组\n- demo\.echo：把给的原样给回来，带上是谁调的。\n- demo\.words：给成员的是一句话。\n- demo\.big（要批准）：要人批准的。\n- demo\.here：对一个主题做的。（也是工具 demo_here）\n/);
+  assert.match((await tool('host_apis', { group: 'demo' })).text, /^demo — 试验用的一组\n- demo\.echo：把给的原样给回来，带上是谁调的。（必填：id）\n- demo\.words：给成员的是一句话。\n- demo\.big（要批准）：要人批准的。\n- demo\.here：对一个主题做的。（也是工具 demo_here）（必填：id）\n/);
   // The default memory engine registers its own operations in the background after host startup.
   await until(() => t.host.runtime.get('entry').ops().ops.some((op) => op.name === 'memory_fts_tree.inspect'), 'the default memory engine operations', 12_000);
   const missing = (await tool('host_apis', { group: 'nope' })).text;
@@ -2733,7 +2733,7 @@ test('the tree of topics is the same operations for the console and for members;
   const listed = (await topicTool('tools/list')) as { name: string; inputSchema: { properties: object; required: string[] } }[];
   const topicTools = listed.filter((one) => one.name.startsWith('topic_') && one.name !== 'topic_read');
   assert.deepEqual(topicTools.map((one) => [one.name, Object.keys(one.inputSchema.properties).join(' '), one.inputSchema.required.join(' ')]), [
-    ['topic_tree', '', ''], ['topic_create', 'title parentId refs topicRefs tags summary', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members defaultMember view', ''],
+    ['topic_tree', 'rootId depth includeArchived', ''], ['topic_create', 'title parentId refs topicRefs tags summary', ''], ['topic_update', 'id title parentId tags refs topicRefs pinned members defaultMember view', ''],
     ['topic_about', 'id', ''], ['topic_summary', 'text', 'text'],
   ]);
   assert.equal(await topicTool('topic_tree'), `${initialTree}\n- 新主题（${top.id}）\n- a（${a.id}）\n  - b（${b.id}） #t`);

@@ -887,11 +887,11 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         },
       }));
       ctx.effect(entry.op({
-        name: 'works.observe', about: '记下工作台观测。批注填 event: annotate 与 payload.body，返回批注编号。',
+        name: 'works.observe', about: '记下工作台观测事件（查看、定位等），只进工作台流水，不产生批注。要写批注用 annotations.create，读取用 annotations.list。',
         input: object({ id: { type: 'string' }, ...eventFields }, ['id', 'event']),
         http: ['POST', '/api/topics/:id/works/events'], topic: 'id', agent: true, maxBody: 2 * EVENT_SIZE,
         run: ({ id, ...input }, caller) => observe(need(id), publicEvent(input), actorOf(caller)),
-        text: (op: WorkOp) => op.payload?.annotationId ? `已保存批注 ${op.payload.annotationId}` : `已记录 ${op.event}`,
+        text: (op: WorkOp) => op.event === 'annotate' ? '已记录批注观测（批注请用 annotations.create）' : `已记录 ${op.event}`,
       }));
       ctx.effect(entry.op({
         name: 'works.act', about: '向查看器投递 resource、event 与可选 locator。非文件工作台动作使用 surface 和 target 指定接收者。',

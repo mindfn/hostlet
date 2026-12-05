@@ -325,20 +325,30 @@ export function toolsPlugin(home: Home): Plugin {
 
       core({
         name: 'topic_read',
-        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里是它的编号，以及它在哪一楼里、回复的是哪条（有的话）。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼。读到的消息里发给你的，只有属于当前楼（或当前没有回合）才算你读过。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
+        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里是它的编号，以及它在哪一楼里、回复的是哪条（有的话）。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读到的消息里发给你的，只有属于当前楼（或当前没有回合）才算你读过。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
         input: object({
           limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
           thread: { type: 'string', description: '只读指定楼（楼主消息编号 msg_…）' },
+          topicId: { type: 'string', description: '读这个主题而不是当前主题（只读，不改变待读）' },
         }),
-        run({ limit = 20, after, before, thread }: { limit?: number; after?: number; before?: number; thread?: string }, { topicId, member }) {
-          const page = messages.forMember(member.id).page(topicId, {
+        run({ limit = 20, after, before, thread, topicId }: { limit?: number; after?: number; before?: number; thread?: string; topicId?: string }, { topicId: here, member }) {
+          const target = topicId ?? here;
+          requireTopic(topics, target);
+          const history = messages.forMember(member.id);
+          if (thread !== undefined) {
+            const head = history.get(thread);
+            if (!head || head.topicId !== target) throw new HttpError(400, `这个主题里没有 ${thread} 这一楼`);
+          }
+          const page = history.page(target, {
             limit: Math.min(limit, 100),
             ...(thread !== undefined ? { thread } : {}),
             ...(after !== undefined ? { after } : before !== undefined ? { before } : {}),
           });
-          const live = a2a.live(topicId).find((turn) => turn.memberId === member.id);
-          for (const message of page) if (message.to.includes(member.id) && (!live || floorOf(message) === live.thread)) a2a.markRead(topicId, member.id, message.id);
-          if (thread !== undefined) a2a.markCovered(topicId, member.id, thread, page);
+          if (target === here) {
+            const live = a2a.live(here).find((turn) => turn.memberId === member.id);
+            for (const message of page) if (message.to.includes(member.id) && (!live || floorOf(message) === live.thread)) a2a.markRead(here, member.id, message.id);
+            if (thread !== undefined) a2a.markCovered(here, member.id, thread, page);
+          }
           return page.map(line).join('\n\n') || '（没有消息）';
         },
       });
@@ -459,7 +469,18 @@ export function toolsPlugin(home: Home): Plugin {
         run: ({ limit = 30 }: { limit?: number }) => db.prepare('SELECT at, type, summary FROM journal ORDER BY id DESC LIMIT ?').all(Math.min(limit, 200)) as { at: number; type: string; summary: string }[],
         text: (events: { at: number; type: string; summary: string }[]) => events.map((e) => `[${new Date(e.at).toLocaleString()}] ${e.type}: ${e.summary}`).join('\n') || '（还没有）',
       });
-      op({ name: 'host.tools', about: '宿主给成员的工具：每个工具组和组里每个工具的说明。', http: ['GET', '/api/tools'], agent: true, run: (_args, caller) => tools.servers(caller.member ? caller.topicId : undefined) });
+      op({
+        name: 'host.tools', about: '宿主给成员的工具：每个工具组和组里每个工具的说明。可用 server 只看一个工具组。',
+        input: object({ server: { type: 'string', description: '只看这个工具组（服务名）' } }),
+        http: ['GET', '/api/tools'], agent: true,
+        run({ server }: { server?: string }, caller) {
+          const servers = tools.servers(caller.member ? caller.topicId : undefined);
+          if (server === undefined) return servers;
+          const found = servers.filter((group) => group.server === server);
+          if (!found.length) throw new HttpError(404, `没有 ${server} 这个工具组（这个主题可用：${servers.map((group) => group.server).join('、') || '无'}）`);
+          return found;
+        },
+      });
     },
   };
 }

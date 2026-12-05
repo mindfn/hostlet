@@ -11,6 +11,7 @@ export function responsesTracing(env?: NodeJS.ProcessEnv): string {
 
 interface Observation {
   at: number;
+  dispatch: number;
   model?: string;
   thread?: string;
   items?: string[];
@@ -19,8 +20,14 @@ interface Observation {
 /** Collect only model evidence. Raw frames are consumed before they can enter the host's diagnostic tail. */
 export class ResponsesModels {
   private readonly observations = new Map<string, Observation>();
+  private dispatch = 0;
 
-  private continuation?: { at: number; data: string | null };
+  private continuation?: { at: number; dispatch: number; data: string | null };
+
+  /** A response already in flight before a host request cannot belong to that request. */
+  beginDispatch(): void {
+    this.dispatch++;
+  }
 
   read(line: string): boolean {
     const raw = line.includes('\x1b') ? line.replace(/\x1b\[[0-9;]*m/g, '') : line;
@@ -31,7 +38,7 @@ export class ResponsesModels {
       if (frame.data !== null) {
         frame.data += '\n' + raw;
         if (frame.data.length > maxMultilineFrame) frame.data = null;
-        else if (raw.trimEnd().endsWith('}') && this.observe(frame.at, frame.data)) this.continuation = undefined;
+        else if (raw.trimEnd().endsWith('}') && this.observe(frame.at, frame.data, frame.dispatch)) this.continuation = undefined;
       }
       return true;
     }
@@ -44,13 +51,13 @@ export class ResponsesModels {
     if (!payload.startsWith(marker)) return true;
     const at = Date.parse(header[1]!);
     const data = payload.slice(marker.length).trimStart();
-    if (data.startsWith('{') && !this.observe(at, data)) {
-      this.continuation = { at, data: data.length > maxMultilineFrame ? null : data };
+    if (data.startsWith('{') && !this.observe(at, data, this.dispatch)) {
+      this.continuation = { at, dispatch: this.dispatch, data: data.length > maxMultilineFrame ? null : data };
     }
     return true;
   }
 
-  private observe(at: number, data: string): boolean {
+  private observe(at: number, data: string, dispatch: number): boolean {
     let event: any;
     try {
       event = JSON.parse(data);
@@ -60,14 +67,15 @@ export class ResponsesModels {
     const response = event?.response;
     if (!Number.isFinite(at) || typeof response?.id !== 'string' || !response.id
       || !['response.created', 'response.completed', 'response.failed', 'response.incomplete'].includes(event.type)) return true;
-    const saved = event.type === 'response.created' ? undefined : this.observations.get(response.id);
+    const previous = this.observations.get(response.id);
+    const saved = event.type === 'response.created' ? undefined : previous;
     const model = (typeof response.model === 'string' && response.model.trim()) || saved?.model;
     const thread = (typeof response.prompt_cache_key === 'string' && response.prompt_cache_key) || saved?.thread;
     const items = Array.isArray(response.output)
       ? response.output.flatMap((item: any) => typeof item?.id === 'string' ? [item.id] : [])
       : saved?.items;
     this.observations.delete(response.id);
-    this.observations.set(response.id, { at, model, thread, items });
+    this.observations.set(response.id, { at, dispatch: previous?.dispatch ?? dispatch, model, thread, items });
     if (this.observations.size > 64) this.observations.delete(this.observations.keys().next().value!);
     return true;
   }
@@ -75,9 +83,10 @@ export class ResponsesModels {
   modelFor(thread: string, since: number, items: ReadonlySet<string>, allowThread = true): string | undefined {
     let byThread: string | undefined;
     for (const observation of [...this.observations.values()].reverse()) {
-      if (!observation.model || observation.at < since || (observation.thread && observation.thread !== thread)) continue;
+      if (!observation.model || observation.dispatch !== this.dispatch || (observation.thread && observation.thread !== thread)) continue;
+      // A reply item identifies the turn even when the reporting process's clock trails the host.
       if (observation.items?.some((id) => items.has(id))) return observation.model;
-      if (allowThread && observation.thread === thread) byThread ??= observation.model;
+      if (allowThread && observation.thread === thread && observation.at >= since) byThread ??= observation.model;
     }
     return byThread;
   }
