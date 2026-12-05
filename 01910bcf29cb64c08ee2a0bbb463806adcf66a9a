@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxap7r1m329b7412",
+  "plan": "plan_mxaoos7bba4dc731",
+  "commit": "01910bcf29cb64c08ee2a0bbb463806adcf66a9a",
+  "intent": "84ec59b0cf3623ca3a8b400b",
+  "via": "quorum",
+  "approvedBy": "mem_mx1l256z2f2d2ad8",
+  "signers": [
+    {
+      "by": "mem_mx1l256z2f2d2ad8",
+      "at": 1796492522664,
+      "turnId": "turn_mxap7rl7a3aa4b57",
+      "approved": true,
+      "text": "复核通过。逐行核对 01910bcf29：src/core/a2a.ts（default 3/2，min 保持 1/0，预设完整）、console/app/pages.js 回退值（3/2）、docs/topic-design.md 与楼内回复 RFC 全部一致。独立跑通 npm run typecheck 与 console-navigation + plugins 331/331 用例，接下来走 merge-loop --prepare 重跑全量测试并合入推送 origin/main。",
+      "values": {
+        "tests": "skipped",
+        "highlight": "宿主默认 3/2 与控制台回退值、文档、RFC 一致，保留 1/0 最小下限并经 messageNavigation(folding) 延续显式 1/0 零保留回归覆盖"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1300",
+    "ℹ pass 1299",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
