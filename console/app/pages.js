@@ -410,10 +410,13 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     },
     thumbs: hlThumbs(m.attachments || []), files: (function (fs) { return fs.length ? fs : null; })((m.attachments || []).filter(function (path) { return !HL_PIC.test(path); }).map(function (path) { return { name: hlFileName(path), path: path }; })),
     quote: (function () {
-      if (!m.replyTo || (adjacent && (x.inFloor || m.thread || m.from.id !== HL.owner.id)) || (x.inFloor && m.replyTo === m.thread)) return null;
-      if (m.replyToDeleted) return { text: tc('hl.msg.deletedQuote'), state: '' };
+      if (!m.replyTo) return null;
+      // A non-threadable notice links to its source even directly beside it or beneath the floor head.
+      const source = m.threadable === false;
+      if (!source && ((adjacent && (x.inFloor || m.thread || m.from.id !== HL.owner.id)) || (x.inFloor && m.replyTo === m.thread))) return null;
+      if (m.replyToDeleted) return source ? null : { text: tc('hl.msg.deletedQuote'), state: '' };
       const q = byId(m.replyTo);
-      return q ? { mid: q.id, from: hlFrom(q.from), text: hlLine(q.gist || q.content, 60), state: readIds.indexOf(q.id) >= 0 ? 'read' : '' } : { mid: m.replyTo, text: tc('hl.msg.earlierQuote'), state: '' };
+      return q ? { mid: q.id, from: hlFrom(q.from), text: hlLine(q.gist || q.content, 60), state: readIds.indexOf(q.id) >= 0 ? 'read' : '' } : { mid: m.replyTo, text: tc(source ? 'hl.msg.sourceMessage' : 'hl.msg.earlierQuote'), state: '' };
     })(),
     recv: m.from.kind === 'member' && m.from.id !== 'owner' ? readIds.filter(function (id) { return id !== m.replyTo; }).map(byId).filter(Boolean).map(function (q) { return { who: hlFrom(q.from), state: 'read', mid: q.id, excerpt: hlLine(q.gist || q.content, 60), time: hlMsgTime(q.createdAt) }; }) : null,
     note: queued ? tc('hl.msg.retryQueued', note) : note,

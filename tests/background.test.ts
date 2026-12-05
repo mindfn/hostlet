@@ -218,7 +218,7 @@ test('background reports keep shell text literal with inline code or matching fe
     return t.messages.get(row.messageId)!.content;
   };
 
-  assert.match(await report('exit 0'), /^后台任务结束：`exit 0`（退出码 0，用时 \d+ 秒）\n\n没有输出。$/);
+  assert.match(await report('exit 0'), /^后台任务结束（退出码 0，用时 \d+ 秒）：`exit 0`\n\n没有输出。$/);
 
   const windows = process.platform === 'win32';
   const script = (windows ? [
@@ -328,8 +328,10 @@ test('commands and services keep one positioned message and distinguish their ca
     assert.equal(live.memberId, 'owner');
     assert.equal(count(), 1);
     assert.deepEqual(message.to, []);
-    assert.match(message.content, service ? /常驻服务：monitor/ : /后台命令：monitor/);
-    assert.match(message.content, /由 Operator 发起/);
+    const kind = service ? '常驻服务' : '后台命令';
+    assert.ok(message.content.startsWith(`@operator 触发了${kind}\n\n备注：monitor\n\n${kind}运行中：\``));
+    assert.equal(message.replyTo, null);
+    if (service) t.members.save({ ...actor, enabled: false });
     t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: 'another message takes the next position' });
     await entry.invoke('instances.job_stop', { id });
     await until(() => count() === 0, 'the topic indicator to clear');
@@ -340,10 +342,44 @@ test('commands and services keep one positioned message and distinguish their ca
     assert.equal(result.seq, message.seq);
     assert.equal(result.createdAt, message.createdAt);
     assert.deepEqual(result.to, ['owner']);
-    assert.match(result.content, service ? /^服务已停止/ : /^后台任务被停止/);
-    assert.match(result.content, /由 Operator 发起/);
+    assert.ok(result.content.startsWith(`@operator 触发了${kind}\n\n备注：monitor\n\n${service ? '服务已停止' : '后台任务被停止'}（`));
+    assert.ok(result.content.includes(longCommand));
+    assert.deepEqual(t.inbox(actor.id), []);
   }
   assert.equal(t.messages.page(topic.id).filter(message => message.from.id === 'background').length, 2);
+});
+
+test('background cards link only to a positioned public source and keep it when replacing a deleted card', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  t.a2a.hold(true);
+  const here = t.topics.create({ title: 'job sources' }), other = t.topics.create({ title: 'elsewhere' });
+  const actor = t.members.save({ name: 'Operator', adapter: 'echo' });
+  const author = { kind: 'member' as const, id: actor.id };
+  const origin = t.messages.publish({ topicId: here.id, from: author, content: 'run this check' });
+  const foreign = t.messages.publish({ topicId: other.id, from: author, content: 'other topic' });
+  const privateSource = t.messages.publish({ topicId: here.id, from: author, visibility: [actor.id], content: 'private' });
+  const deleted = t.messages.publish({ topicId: here.id, from: author, content: 'removed source' });
+  t.messages.remove(deleted.id, actor.id);
+  const silent = t.messages.openReply({ topicId: here.id, memberId: actor.id, turnId: 'pending', replyTo: origin.id });
+  const unpositioned = t.messages.openReply({ topicId: here.id, memberId: actor.id, turnId: 'no_input' });
+  const background = t.host.runtime.get('background');
+  const start = (startedMessageId: string) => {
+    const id = background.start({ topicId: here.id, memberId: actor.id, startedMessageId, command: 'exit 0' });
+    return { id, card: t.messages.page(here.id).at(-1)! };
+  };
+  for (const [source, expected] of [[origin.id, origin.id], [foreign.id, null], [privateSource.id, null], [deleted.id, null], [unpositioned.id, null]] as const) {
+    assert.equal(start(source).card.replyTo, expected);
+  }
+  const { id, card } = start(silent.id);
+  assert.equal(card.replyTo, origin.id);
+  t.messages.discardReply(silent.id);
+  t.messages.remove(card.id, actor.id);
+  await until(() => !background.get(id), 'deleted card to be replaced');
+  const job = (await jobs(t, here.id, true)).find(row => row.id === id)!;
+  assert.notEqual(job.messageId, card.id);
+  const replacement = t.messages.get(job.messageId!)!;
+  assert.deepEqual([replacement.replyTo, replacement.thread, replacement.to], [origin.id, null, [actor.id]]);
 });
 
 test('restart reconciles only open jobs, reports in the original thread, and wakes the recipient', async () => {
@@ -389,7 +425,7 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   const report = next.messages.get(recovered.messageId)!;
   assert.equal(report.thread, thread.id);
   assert.deepEqual(report.to, [ann.id]);
-  assert.match(report.content, /^后台任务中断（宿主重启）.*\n\n启动时的备注：restart fixture/s);
+  assert.match(report.content, /^备注：restart fixture\n\n后台任务中断（宿主重启）/);
   const service = history.find(({ id }) => id === serviceId)!;
   assert.equal(service.service, true);
   assert.equal(service.status, 'failed');
@@ -398,7 +434,7 @@ test('restart reconciles only open jobs, reports in the original thread, and wak
   assert.equal(service.messageId, serviceMessage);
   const serviceReport = next.messages.get(service.messageId)!;
   assert.deepEqual(serviceReport.to, [ann.id]);
-  assert.match(serviceReport.content, /^服务已停止（宿主重启）/);
+  assert.match(serviceReport.content, /^@me 触发了常驻服务\n\n备注：preview service\n\n服务已停止（宿主重启）/);
   assert.match(serviceReport.content, /原命令再次调用 `job_start`/);
   assert.deepEqual(openJobs(next), []);
   assert.deepEqual(await checks(next, topic.id), []);
@@ -453,7 +489,7 @@ test('a service skips checks and the restart wait list, and stops through the no
   await until(() => !openJobs(t).some(({ jobId }) => jobId === id), 'the service to leave the open list');
   const stopped = (await jobs(t, topic.id, true)).find((job) => job.id === id)!;
   assert.deepEqual([stopped.status, stopped.service, stopped.stopped], ['canceled', true, true]);
-  assert.match(t.messages.get(stopped.messageId!)!.content, /^服务已停止/);
+  assert.match(t.messages.get(stopped.messageId!)!.content, /\n\n服务已停止（/);
   await t.close();
 });
 
@@ -468,7 +504,7 @@ test('a service that exits by itself reports failure even with exit code zero', 
   const [row] = await jobs(t, topic.id, true);
   assert.deepEqual([row?.id, row?.status, row?.service, row?.code], [id, 'failed', true, 0]);
   const report = t.messages.get(row!.messageId!)!.content;
-  assert.match(report, /^服务意外退出.*（退出码 0，/);
+  assert.match(report, /^@me 触发了常驻服务\n\n服务意外退出（退出码 0，/);
   assert.match(report, /输出（末尾部分）：\n```\npreview ended\n```$/);
   await t.close();
 });
@@ -502,12 +538,12 @@ test('a recurring check reports in the job thread and stops a job at its timeout
     for (let n = 1; n <= 2; n++) {
       mock.timers.tick(60_000);
       await checks(t, topic.id);
-      const reminders = t.messages.page(topic.id).filter(({ content }) => content.startsWith('后台任务仍在运行'));
+      const reminders = t.messages.page(topic.id).filter(({ content }) => content.includes('后台任务仍在运行'));
       assert.equal(reminders.length, n);
       assert.equal(reminders.at(-1)?.thread, thread.id);
       assert.deepEqual(reminders.at(-1)?.to, [ann.id]);
       assert.match(reminders.at(-1)!.content, new RegExp(`已运行 ${60 * n} 秒`));
-      assert.match(reminders.at(-1)!.content, /启动时的备注：check the build/);
+      assert.match(reminders.at(-1)!.content, /^备注：check the build\n\n后台任务仍在运行/);
       assert.ok(reminders.at(-1)!.content.endsWith('输出（末尾部分）：\n```\ntail-123\n```'));
     }
     const limited = await entry.invoke('instances.job_start', {
@@ -523,7 +559,7 @@ test('a recurring check reports in the job thread and stops a job at its timeout
     assert.equal(row.timeout, 1);
     assert.equal(row.status, 'failed');
     assert.equal(row.timedOut, true);
-    assert.match(t.messages.get(row.messageId!)!.content, /^后台任务超时/);
+    assert.match(t.messages.get(row.messageId!)!.content, /^@me 触发了后台命令\n\n后台任务超时/);
     assert.deepEqual((await checks(t, topic.id)).map(({ id }) => id), [task.id]);
     assert.deepEqual(openJobs(t).map(({ jobId }) => jobId), [jobId]);
   } finally {

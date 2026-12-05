@@ -223,12 +223,18 @@ const timer = setInterval(() => {
   const command = 'node fixture-job.cjs';
   const started = await client.tool('hostlet', 'job_start', { command, note: '然后汇报' });
   assert.match(started.text, /已启动/);
+  const positioned = t.messages.page(topic.id).find((message) => message.from.id === 'background')!;
+  assert.equal(positioned.replyTo, root.id);
+  assert.deepEqual(positioned.to, []);
+  assert.match(positioned.content, /^@ann 触发了后台命令\n\n备注：然后汇报\n\n后台命令运行中/);
   assert.equal(JSON.parse((await client.tool('hostlet', 'host_invoke', { name: 'instances.jobs' })).text).length, 1);
   resume();
   await until(() => t.a2a.live(topic.id).length === 0, 'the originating turn to finish while the job is running');
   writeFileSync(join(topic.dir, 'release-job'), '');
   await until(() => t.history(topic.id).length === 3 && t.a2a.live(topic.id).length === 0, 'the result and the reply to it');
   const [, result, reply] = t.messages.page(topic.id);
+  assert.equal(result!.id, positioned.id);
+  assert.equal(result!.replyTo, root.id);
   assert.match(result!.content, /后台任务结束.*退出码 0/);
   assert.match(result!.content, /输出（末尾部分）：\n```\njob-output/);
   assert.match(result!.content, /然后汇报/);

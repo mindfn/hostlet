@@ -148,6 +148,35 @@ test('keeping a wrapperless ordered section retains nested row subscriptions and
 });
 
 
+test('a full redraw after a discarded row patch still paints the revised message body', () => {
+  const { run } = consoleRows();
+  run(`
+    const messages = pdlKeyed('messages');
+    const draw = () => pdlUnits({
+      id: 'stream', items: pdlKeyedList(['service'], id => messages.get(id)),
+      draw: text => '<article>' + pdlUnits({
+        id: 'service-body', items: [{ key: 'body', text }], keyOf: row => row.key,
+        draw: row => '<p>' + h(row.text) + '</p>',
+      }).html + '</article>',
+    });
+    messages.set('service', 'Running');
+    mountUnits(draw());
+    keyedChanged();
+    messages.set('service', 'Stopped');
+    RENDER_CHANGED = keyedChanged();
+    const plan = unitsPlanRows(RENDER_CHANGED, new Set(), new Set());
+  `);
+  assert.equal(run('plan.patches.length'), 1);
+  // The enclosing view can require a full redraw after the local patch has already been planned.
+  assert.match(run('draw().html'), />Stopped<\/p>/);
+  run(`
+    messages.set('service', 'Restarted');
+    RENDER_CHANGED = keyedChanged();
+    renderRows(unitsPlanRows(RENDER_CHANGED, new Set(), new Set()).patches);
+  `);
+  assert.match(run("ROW_UNITS.get('service-body').units.get('body').html"), />Restarted<\/p>/);
+});
+
 test('keyed row reads are isolated, and a change patches just that mounted row', () => {
   const { run, value } = consoleRows();
   run(`

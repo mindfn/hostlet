@@ -1559,7 +1559,7 @@ test('members list and stop jobs in their own topic, and a person can stop jobs 
   assert.deepEqual(await stopped.json(), { ok: true });
   for (const id of [here.id, other.id]) {
     await until(() => t.history(id).length === 2 && t.a2a.live(id).length === 0, 'the job result and the echo reply');
-    assert.match(t.history(id)[0]!, /^background: 后台任务被停止/);
+    assert.match(t.history(id)[0]!, /^background: @ann 触发了后台命令\n\n后台任务被停止/);
   }
   await t.close();
 });

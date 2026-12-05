@@ -4659,6 +4659,10 @@ test('sent mentions render as ordinary text in new and older messages', () => {
 test('agent output emphasizes leading handles without expanding @all', () => {
   const run = consoleTrajectory(true);
   run("const memberText = (content) => hlMdMsg({ from: first.from, content });");
+  const job = run("hlMdMsg({ from: { kind: 'member', id: 'background' }, content: '@helper 触发了后台命令\\n\\n备注：验证 @helper\\n\\n后台命令运行中：`echo @helper`' })");
+  assert.match(job, /<p><span class="mention" style="--mention-c:[^"]+">@helper<\/span> 触发了后台命令<\/p>/);
+  assert.match(job, /备注：验证 <span class="mention hl-mention-pass"/);
+  assert.match(job, /<code>echo @helper<\/code>/);
   const all = run("memberText('@all @helper 请看')");
   assert.match(all, /@all <span class="mention hl-mention-pass"(?: [^>]*)?>@helper<\/span>/);
   const named = run("memberText('> @helper 请参考 @helper\\n@helper 请看')");
@@ -8002,7 +8006,7 @@ test('replies that arrive while the person reads a floor never fold it', () => {
     ['m1', 'floor:omit:m1:0', 'r7', 'r8', 'r9'], 'with 6/3 configured, reopening folds to the newest three');
 });
 
-test('a quote is drawn only when it is not the message just above it', () => {
+test('conversation quotes elide adjacent turns while notices keep their source links', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js');
   nav.run(`
@@ -8018,7 +8022,10 @@ test('a quote is drawn only when it is not the message just above it', () => {
         { id: 'f1', createdAt: 4, from: { kind: 'member', id: 'agy' }, content: 'F1', parts: [], thread: 'f', replyTo: 'f' },
         { id: 'f2', createdAt: 5, from: { kind: 'member', id: 'agy' }, content: 'F2', parts: [], thread: 'f', replyTo: 'f1' },
         { id: 'f3', createdAt: 6, from: { kind: 'member', id: 'agy' }, content: 'F3', parts: [], thread: 'f', replyTo: 'f' },
-        { id: 'f4', createdAt: 7, from: { kind: 'member', id: 'agy' }, content: 'F4', parts: [], thread: 'f', replyTo: 'f1' }
+        { id: 'f4', createdAt: 7, from: { kind: 'member', id: 'agy' }, content: 'F4', parts: [], thread: 'f', replyTo: 'f1' },
+        ...['f4', 'f', 'previousPage', 'deleted'].map((id, i) => ({ id: 'job' + i, createdAt: 8 + i,
+          from: { kind: 'member', id: 'background' }, content: 'status', parts: [], thread: 'f', threadable: false,
+          replyTo: id, replyToDeleted: id === 'deleted' }))
       ] };
   `);
   const quote = (mid: string) => nav.run(`JSON.stringify(VM.hlStream().items.find(i => i.mid === '${mid}').quote)`);
@@ -8027,6 +8034,10 @@ test('a quote is drawn only when it is not the message just above it', () => {
   assert.equal(quote('f2'), 'null', 'replying to the reply above needs no quote bar');
   assert.equal(quote('f3'), 'null', 'the floor head is already above the whole floor');
   assert.equal(JSON.parse(quote('f4')).mid, 'f1', 'jumping back to an older reply keeps the quote');
+  assert.equal(JSON.parse(quote('job0')).mid, 'f4', 'the notice links to the adjacent triggering message');
+  assert.equal(JSON.parse(quote('job1')).mid, 'f', 'the notice links even when the floor head is the trigger');
+  assert.equal(JSON.parse(quote('job2')).mid, 'previousPage', 'a source on another page stays navigable');
+  assert.equal(quote('job3'), 'null', 'a deleted source leaves no dead link on a notice');
 });
 
 test('the console names a message by the gist the host sends, falling back to its text', () => {

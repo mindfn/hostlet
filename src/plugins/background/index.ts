@@ -44,6 +44,10 @@ function fencedBlock(text: string): string {
   return `${fence}\n${body}\n${fence}`;
 }
 
+function commandLine(status: string, command: string): string {
+  return /[\r\n`]/.test(command) ? `${status}：\n${fencedBlock(command)}` : `${status}：\`${command}\``;
+}
+
 /** The tool group that carries job_start. Another group may register a tool of the same name. */
 const JOB_SERVER = 'hostlet';
 
@@ -176,25 +180,34 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         return message.deletedAt !== undefined ? { ...view, messageDeleted: true } : { ...view, address: address.message(record.topicId, message.id) };
       };
 
-      const attribution = (job: JobRecord) => job.startedBy ? `由 ${members.get(job.startedBy)?.name || job.startedBy} 发起` : '';
+      // A running turn may still disappear on NO_REPLY. Its positioned, public input is a stable reference.
+      const triggerMessage = (topicId: string, id?: string | null) => {
+        const start = id ? messages.get(id) : undefined;
+        if (start?.topicId !== topicId) return;
+        const source = start.seq !== null && start.status !== 'processing' ? start : start.replyTo && messages.get(start.replyTo);
+        if (source && source.topicId === topicId && source.seq !== null && source.status !== 'processing') return source;
+      };
+      const cardText = (job: JobRecord, ...details: string[]) => {
+        const actor = job.startedBy && members.get(job.startedBy);
+        const who = actor ? (actor.handle ? `@${actor.handle}` : actor.name) : job.startedBy;
+        const note = job.note?.trim();
+        return [who && `${who} 触发了${job.service ? '常驻服务' : '后台命令'}`, note && `备注：${note}`, ...details].filter(Boolean).join('\n\n');
+      };
       const report = (job: JobRecord, title: string, result: string, output: string, hint = '', reviseId?: string) => {
-        const heading = /[\r\n`]/.test(job.command)
-          ? `${title}（${result}）：\n${fencedBlock(job.command)}`
-          : `${title}：\`${job.command}\`（${result}）`;
         const tail = output.trim();
-        const content = [
-          heading,
-          attribution(job),
-          job.note ? `启动时的备注：${job.note}` : '',
-          tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。',
-          hint,
-        ].filter(Boolean).join('\n\n');
+        const content = cardText(job, commandLine(`${title}（${result}）`, job.command),
+          tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。', hint);
         const topic = topics.get(job.topicId);
-        if (reviseId && messages.get(reviseId) && topic?.deletedAt === null) {
+        const original = job.messageId ? messages.get(job.messageId, { includeDeleted: true }) : undefined;
+        if (reviseId && original && original.deletedAt === undefined && topic?.deletedAt === null) {
           const tell = topic.archivedAt === null && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
           return messages.revise(reviseId, { content: cleanExternalText(content), parts: [], tell }).id;
         }
-        return notifier.send({ topicId: job.topicId, targets: [job.memberId], thread: job.thread, content }).message.id;
+        const source = triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
+        // The source can be moved after launch. A replacement or reminder still belongs to the original floor.
+        const replyTo = source && (!job.thread || source.thread === job.thread || source.id === job.thread) ? source.id : undefined;
+        return a2a.send({ from: notifier.sender, topicId: job.topicId, targets: [job.memberId], thread: job.thread,
+          replyTo, quote: !!replyTo && !job.thread, content }).message.id;
       };
 
       const forget = ({ jobId }: OpenJob) => {
@@ -307,9 +320,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             }),
           };
           try {
-            const summary = commandSummary(note.trim() || command);
-            const content = [`${job.service ? '常驻服务' : '后台命令'}：${summary}`, attribution(record)].filter(Boolean).join('\n\n');
-            messages.publish({ topicId, from: notifier.sender, thread, threadable: false, content: cleanExternalText(content) }, (message) => {
+            const content = cardText(record, commandLine(job.service ? '常驻服务运行中' : '后台命令运行中', commandSummary(command)));
+            const replyTo = triggerMessage(topicId, startedMessageId)?.id;
+            messages.publish({ topicId, from: notifier.sender, to: [], thread, threadable: false, replyTo, content: cleanExternalText(content) }, (message) => {
               job.messageId = record.messageId = message.id;
               history.append(record);
               openJobs.set(job.id, open);

@@ -3,6 +3,13 @@
 'use strict';
 
 const ROW_UNITS = new Map();
+// A row patch can be discarded in favor of a view redraw. Publish its nested row caches only on commit.
+let plannedContainers = null;
+function saveUnitContainer(id, container) {
+  if (plannedContainers) plannedContainers.set(id, container);
+  else if (container) ROW_UNITS.set(id, container);
+  else ROW_UNITS.delete(id);
+}
 const UNIT_STACK = [];
 const UNITS_FIRST = 12;
 const UNITS_HELD = pdlKeyed('unitsHeld');
@@ -246,7 +253,7 @@ function pdlUnits(spec) {
   const keys = UNIT_STACK.includes(null) ? null : pdlUnitKeys(items, spec.keyOf);
   UNITS_STATS.containerDraws++;
   if (!keys) {
-    ROW_UNITS.delete(id);
+    saveUnitContainer(id, null);
     const arr = Array.isArray(items) ? items : [];
     const metas = [];
     UNIT_STACK.push(null);   /* 外层整块重算时，里面的单元也没有稳定的作用域 */
@@ -261,7 +268,7 @@ function pdlUnits(spec) {
     } finally { UNIT_STACK.pop(); }
   }
   if (UNITS_SEEN) UNITS_SEEN.add(id);
-  const prev = ROW_UNITS.get(id);
+  const prev = plannedContainers?.has(id) ? plannedContainers.get(id) : ROW_UNITS.get(id);
   const wasUnits = prev ? prev.units : null;
   const parentUnit = UNIT_STACK.length ? UNIT_STACK[UNIT_STACK.length - 1] : null;
   const container = {
@@ -320,7 +327,7 @@ function pdlUnits(spec) {
     next.html = keptExpand(next.html);
     container.units.set(key, next);
   }
-  ROW_UNITS.set(id, container);
+  saveUnitContainer(id, container);
   return { html: parts.join(''), parts: parts, keyed: true, units: container, metas: metas };
 }
 
@@ -407,6 +414,8 @@ function unitsPlanRows(changed, hitViewSet, hitPopSet) {
       continue;
     }
     let nextUnit;
+    const nested = new Map(), previous = plannedContainers;
+    plannedContainers = nested;
     try {
       nextUnit = withRenderContext(container.ctx, function () {
         return drawUnitIsolated(container, u.key, u.item, !!container.readItem, container.root, u.parentUnit, u.index);
@@ -415,13 +424,15 @@ function unitsPlanRows(changed, hitViewSet, hitPopSet) {
       /* The owning view reports a bad view model or template through its existing error boundary. */
       upgrade(container);
       continue;
+    } finally {
+      plannedContainers = previous;
     }
     const shapeChanged = (u.meta && u.meta.shape) !== (nextUnit.meta && nextUnit.meta.shape);
     if (!nextUnit.singleRoot || !nextUnit.reusable || shapeChanged) {
       upgrade(container);
       continue;
     }
-    patches.push({ container: container, unit: u, nextUnit: nextUnit, el: els[0] });
+    patches.push({ container: container, unit: u, nextUnit: nextUnit, el: els[0], nested: nested });
   }
   return {
     fallback: fallback,
@@ -439,6 +450,7 @@ function unitsPlanRows(changed, hitViewSet, hitPopSet) {
 function renderRows(patches) {
   for (let i = 0; i < patches.length; i++) {
     const p = patches[i], container = p.container, u = p.unit, nextUnit = p.nextUnit, el = p.el;
+    p.nested.forEach(function (entry, id) { saveUnitContainer(id, entry); });
     const html = nextUnit.html;
     nextUnit.html = keptExpand(html);
     container.units.set(u.key, nextUnit);
