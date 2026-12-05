@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, latestWork, parseIsoTime, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, parseIsoTime, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
@@ -828,7 +828,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       else if (affected.size) ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
     });
 
-    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }) {
+    function handoff(home: Topic, plan: Plan, caller: Caller, memberId?: string, from: Sender = { kind: 'member', id: who(caller) }, recipient?: string) {
       const sources: string[] = [];
       if (plan.from.message) {
         const url = plan.from.message;
@@ -840,10 +840,19 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       // What earlier rounds already did on this plan: the new assignee reads them instead of redoing them.
       const startedBefore = plan.trail.findLast((step) => step.what === 'started' && (step.assignee || step.where));
-      // The same progress the board would point at, seen with the recipient's access: no link what they cannot read.
-      const progress = startedBefore ? latestWork(ctx.runtime, plan, memberId ?? OWNER_ID) : undefined;
+      // Located the way the board jumps, with the owner's access; a link goes in only when the actual recipient
+      // works in that topic and can read the message — when in doubt, no link.
+      const working = plan.at ? topics.get(plan.at) : undefined;
+      const follower = assigneeOf(ctx.runtime, plan) ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
+      const now = startedBefore && working?.deletedAt === null ? currentPlace(plan, working, follower, OWNER_ID) : undefined;
+      const progress = now && now.what !== 'started' ? now : undefined;
+      const legible = (where?: string) => {
+        if (!where || !recipient) return false;
+        const [chat, id] = where.split('/');
+        return !!id && a2a.worksIn(chat!.slice(5), recipient) && !!messages.forMember(recipient).get(id);
+      };
       const followup = startedBefore
-        ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${startedBefore.where ? `，最近交办 ${link('交办', startedBefore.where)}` : ''}${progress?.reply ? `，最近进展 ${link('进展', address.message(progress.reply.topicId, progress.reply.id))}` : ''}；先读原楼和最近交单再动手，避免重做。`
+        ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${legible(startedBefore.where) ? `，最近交办 ${link('交办', startedBefore.where!)}` : ''}${progress?.where && legible(progress.where) ? `，最近进展 ${link('进展', progress.where)}` : ''}；先读原楼和最近交单再动手，避免重做。`
         : undefined;
       return {
         from,
@@ -914,12 +923,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (existing) {
         const target = need(existing);
         checkAssignee(memberId, target);
-        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from), stamp) };
+        return { target, created: false, ...assign(plan, target, caller, handoff(home, plan, caller, memberId, from, memberId ?? target.defaultMember), stamp) };
       }
       const parent = parentId ? active(need(parentId)) : home;
       checkAssignee(memberId);
       const lead = memberId || caller.member?.id || parent.defaultMember;
-      const delivery = handoff(home, plan, caller, memberId, from);
+      const delivery = handoff(home, plan, caller, memberId, from, lead);
       a2a.checkNewTopicSend(delivery, lead);
       const target = topics.create({
         title: options.title?.trim() || plan.title,

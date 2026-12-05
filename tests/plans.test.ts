@@ -2537,6 +2537,74 @@ test('a re-assignment links the follower’s latest reply only when the new assi
   assert.ok(!line.includes('最近进展'), line);
 });
 
+test('a re-assignment links an independent public progress message the board already jumps to', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const handoffs = () => t.messages.page(work.id).filter((m) => m.content.startsWith('开始做一条规划'));
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Independent progress', doc: summaryDoc(home) })).body;
+  const started = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  // The follower posts the progress as a plain message of its own, not as a turn reply in the handoff floor.
+  const progress = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: `进展：#plans/${noted.id} 的初稿已经整理完` });
+  await until(() => kept(t, home.id)[0]?.trail.some((s) => s.what === 'mentioned' && s.where?.endsWith(progress.id)), 'the mention to be recorded');
+  // The board already jumps to it.
+  const row = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
+  assert.deepEqual([row.jump.kind, row.jump.url.endsWith(progress.id)], ['current', true], 'the board jump targets the progress message');
+  // So the re-assignment handoff links it too.
+  const transferred = await api(t, 'PATCH', '/api/plans/' + noted.id, { member: pat.id });
+  assert.equal(transferred.status, 200, JSON.stringify(transferred.body));
+  assert.match(handoffs().at(-1)!.content, new RegExp(`最近进展 \\[进展\\]\\(#chat-${work.id}/${progress.id}\\)`), handoffs().at(-1)!.content);
+});
+
+test('a handoff to the topic’s default member attaches only progress they can read', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  // One pair of topics per scenario: no unread handoffs leak into the next scenario's batch.
+  const handoffs = (topicId: string) => t.messages.page(topicId).filter((m) => m.content.startsWith('开始做一条规划'));
+  const move = async (title: string, visibility?: string[]) => {
+    const workA = t.topics.create({ title: `${title} upstream` }), workB = t.topics.create({ title, defaultMember: sam.id });
+    const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home) })).body;
+    const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    t.a2a.markRead(workA.id, ann.id, res.body.jump.url.split('/')[1]);
+    // The follower's one work reply, restricted or public.
+    t.a2a.send({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${noted.id} 的进展整理一下`, ...(visibility ? { visibility } : {}) });
+    const before = t.a2a.turns(workA.id).filter((turn) => turn.memberId === ann.id).length;
+    t.a2a.hold(false);
+    await until(() => t.a2a.turns(workA.id).filter((turn) => turn.memberId === ann.id).length > before, 'Ann to answer');
+    await idle(t, workA.id);
+    t.a2a.hold(true);
+    await until(() => kept(t, home.id).some((p) => p.id === noted.id && p.trail.some((s) => s.what === 'mentioned')), 'the mention to be recorded');
+    // Moved to another topic without naming a member: that topic's default member takes it.
+    const moved = await api(t, 'PATCH', '/api/plans/' + noted.id, { at: workB.id });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    return { id: noted.id as string, workA, workB };
+  };
+
+  // A reply the default member cannot read: no link, not even though the owner can read it.
+  const hidden = await move('Hidden from default', [ann.id, 'owner']);
+  const restricted = t.messages.forMember(ann.id).page(hidden.workA.id).filter((m) => m.from.id === ann.id && m.content.includes(hidden.id)).at(-1)!;
+  assert.deepEqual(restricted.visibility, [ann.id, 'owner'], 'the owner can read it, the default member cannot');
+  const lineHidden = handoffs(hidden.workB.id).at(-1)!.content;
+  assert.match(lineHidden, /此前跟进/);
+  assert.ok(!lineHidden.includes('最近进展'), lineHidden);
+
+  // A public reply: the link is there.
+  const open = await move('Visible to default');
+  const lineOpen = handoffs(open.workB.id).at(-1)!.content;
+  const reply = t.messages.page(open.workA.id).filter((m) => m.from.id === ann.id && m.content.includes(open.id)).at(-1)!;
+  assert.ok(reply, 'Ann’s public reply is there');
+  assert.match(lineOpen, new RegExp(`最近进展 \\[进展\\]\\(#chat-${open.workA.id}/${reply.id}\\)`), lineOpen);
+});
+
 test('members can correct or drop owner acceptance items the owner has not passed, but passed ones stay protected', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
