@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { object } from 'hostlet/sdk';
+import { testDirectory, testHost } from './helpers.ts';
+
+type Cap = {
+  id: string;
+  title: string;
+  default: boolean;
+  on: boolean;
+  own: boolean | null;
+  labels?: string[];
+  installed?: boolean;
+  blockedByPlugin?: boolean;
+  enable?: { op: string; args: Record<string, unknown> };
+};
+
+test('topic capability declarations drive default-off discovery, inheritance and enable hints', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  lab.config.set('settings', 'plugins.registries', []);
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const parent = lab.topics.create({ title: 'Travel parent' });
+  const child = lab.topics.create({ title: 'Travel child', parentId: parent.id });
+  const skillDir = testDirectory('topic-capability-travel-');
+  mkdirSync(join(skillDir, 'travel-guide'));
+  writeFileSync(join(skillDir, 'travel-guide', 'SKILL.md'), '---\nname: travel-guide\ndescription: Plan a trip\nlabels: [行程, 天气]\n---\n\nGuide body\n');
+  await lab.host.runtime.load({
+    name: 'travel', title: '旅行与地图规划', about: '真实地图与气象行程规划',
+    topicSwitch: { default: false, labels: ['行程', '地图', '天气'] },
+    needs: ['tools', 'entry'],
+    start(ctx) {
+      ctx.effect(ctx.get('tools').register('travel', {
+        name: 'travel_plan', description: 'Plan a trip', input: object(), run: () => 'ok',
+      }));
+      ctx.hook('skills.dirs', () => skillDir);
+      ctx.effect(ctx.get('entry').op({
+        name: 'travel.plan', about: 'Plan a trip', http: ['GET', '/api/travel/plan'], agent: true, run: () => 'ok',
+      }));
+    },
+  });
+  const caller = { topicId: child.id, member };
+  const entry = lab.host.runtime.get('entry');
+  const caps = async (query?: string) => await entry.invoke('topics.caps', { id: child.id, ...(query ? { query } : {}) }, caller) as Cap[];
+  const opening = async () => (await lab.host.runtime.serial('topic.context', { topicId: child.id, member, opening: true })).join('\n');
+  const servers = async () => (await lab.host.runtime.serial('session.mcp', caller)).flat().map((server) => server.name);
+  const callSkill = async () => {
+    const hostlet = (await lab.host.runtime.serial('session.mcp', caller)).flat().find((server) => server.name === 'hostlet')!;
+    const response = await fetch(hostlet.url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...hostlet.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'skill_read', arguments: { name: 'travel-guide' } } }),
+    });
+    return await response.json() as { result: { content: { text: string }[] } };
+  };
+
+  assert.equal(lab.topics.pluginEnabled(child.id, 'travel'), false);
+  const pluginCap = (await caps()).find((cap) => cap.id === 'plugin:travel')!;
+  assert.deepEqual([pluginCap.default, pluginCap.on, pluginCap.own, pluginCap.labels, pluginCap.installed, pluginCap.enable], [false, false, null, undefined, undefined, undefined]);
+  assert.ok(!(await servers()).includes('travel'));
+  const found = await caps('行程');
+  const discovered = found.find((cap) => cap.id === 'plugin:travel')!;
+  assert.deepEqual(discovered.labels, ['行程', '地图', '天气']);
+  assert.equal(discovered.installed, true);
+  assert.deepEqual(discovered.enable, { op: 'topics.cap_set', args: { id: 'plugin:travel', on: true } });
+  const skillCap = found.find((cap) => cap.id === 'skill:travel-guide')!;
+  assert.deepEqual([skillCap.on, skillCap.blockedByPlugin, skillCap.labels], [false, true, ['行程', '天气']]);
+  assert.deepEqual(skillCap.enable, { op: 'topics.cap_set', args: { id: 'plugin:travel', on: true } });
+  const toolCap = (await caps('travel_plan')).find((cap) => cap.id === 'tools:travel')!;
+  assert.deepEqual(toolCap.enable, { op: 'topics.cap_set', args: { id: 'plugin:travel', on: true } });
+
+  const line = (await opening()).split('\n').find((text) => text.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  assert.ok([...line].length <= 360);
+  assert.match(line, /旅行与地图规划\(行程\/地图\/天气\)/);
+  assert.match(line, /topics\.caps\(\{query:/);
+  assert.match(line, /topics\.cap_set\(\{"id":"plugin:travel","on":true\}\)/);
+  assert.doesNotMatch(line, /travel-guide|tools:travel/);
+  await assert.rejects(entry.invoke('travel.plan', {}, caller), /已安装但本主题未启用.*plugin:travel/);
+  assert.match((await callSkill()).result.content[0]!.text, /Skill travel-guide 已安装但本主题未启用.*plugin:travel/);
+
+  lab.topics.update(parent.id, { caps: { 'plugin:travel': true } });
+  assert.equal(lab.topics.pluginEnabled(child.id, 'travel'), true);
+  assert.ok((await servers()).includes('travel'));
+  assert.doesNotMatch(await opening(), /已装未启用：/);
+  const enabledSkills = await entry.invoke('skills.list', {}, caller) as { skills: { name: string }[] };
+  assert.ok(enabledSkills.skills.some((skill) => skill.name === 'travel-guide'));
+
+  lab.topics.update(parent.id, { caps: { 'plugin:travel': true, 'skill:travel-guide': false } });
+  assert.match((await callSkill()).result.content[0]!.text, /Skill travel-guide 已安装但本主题未启用.*skill:travel-guide/);
+  lab.topics.update(parent.id, { caps: {} });
+  assert.equal(lab.topics.pluginEnabled(child.id, 'travel'), false);
+});
+
+test('opening capability index stays on one bounded line and folds the remainder', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const topic = lab.topics.create({ title: 'Capability index' });
+  await lab.host.runtime.load({
+    name: 'many-capabilities',
+    start(ctx) {
+      ctx.hook('topic.caps', () => Array.from({ length: 40 }, (_, index) => ({
+        id: `skill:vertical-${index}`, title: `垂类${index}`, labels: ['行程规划', '地图天气'], group: 'Skill', default: false,
+      })));
+    },
+  });
+  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const line = context.join('\n').split('\n').find((text) => text.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  assert.equal(line.includes('\n'), false);
+  assert.ok([...line].length <= 360);
+  assert.match(line, /^已装未启用：垂类0\(行程规划\/地图天气\)/);
+  assert.match(line, /另有 \d+ 项/);
+  assert.match(line, /topics\.caps\(\{query:/);
+  assert.match(line, /topics\.cap_set\(/);
+});
+
+test('disabled external MCP calls return the existing enable operation', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const topic = lab.topics.create({ title: 'MCP enable hint' });
+  const entry = lab.host.runtime.get('entry');
+  await entry.invoke('mcp.save', { name: 'docs', target: 'https://example.test/mcp' }, {});
+  lab.topics.update(topic.id, { caps: { 'mcp:docs': false } });
+  await assert.rejects(
+    entry.invoke('mcp.call', { name: 'docs', tool: 'ping' }, { topicId: topic.id, member }),
+    /外部 MCP 服务 docs 已配置但本主题未启用.*mcp:docs/,
+  );
+});

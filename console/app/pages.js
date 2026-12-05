@@ -972,8 +972,8 @@ document.addEventListener('click', function (e) { hlOpenTopicTags(e.target); });
    Folding is decided by what was there when the topic was opened (t.foldSeq): a reply that comes while the person
    is looking only adds to the floor, and never folds away what they were reading. */
 const HL_FLOOR_EXPAND_STEP = 10;
-function hlFloorFoldAt() { return hlConfigField('settings', 'chat.floorFoldAt')?.value ?? 1; }
-function hlFloorTail() { return hlConfigField('settings', 'chat.floorTail')?.value ?? 0; }
+function hlFloorFoldAt() { return hlConfigField('settings', 'chat.floorFoldAt')?.value ?? 3; }
+function hlFloorTail() { return hlConfigField('settings', 'chat.floorTail')?.value ?? 2; }
 function hlFloorFresh(t, x) { return !!x.turn || (x.m.seq != null && t.foldSeq != null && x.m.seq > t.foldSeq); }
 function hlFloorLiveTriggers(replies) {
   const ids = new Set();

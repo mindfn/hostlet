@@ -110,6 +110,12 @@ export interface TopicCap {
   default: boolean;
   /** A finer-grained switch whose contributing plugin is off in this topic. */
   blockedByPlugin?: boolean;
+  /** Two or three short, spoken-use words for lightweight discovery. */
+  labels?: string[];
+  /** False only for a catalog package that is not installed yet. */
+  installed?: boolean;
+  /** The existing operation that enables or installs this capability. */
+  enable?: { op: string; args: Record<string, unknown> };
 }
 
 /** One change to the tree: who, what it was, what it became. Undoing puts `before` back. */
@@ -249,7 +255,7 @@ declare module '../runtime/runtime.ts' {
   }
   interface Hooks {
     /** What a plugin has that a topic can use or not. */
-    'topic.caps': [{ topicId: string }, TopicCap[]];
+    'topic.caps': [{ topicId: string; query?: string }, TopicCap[]];
     /** Plain-text topic context contributed by plugins for `topic_about` and new-session opening turns. */
     'topic.context': [{ topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }, string];
   }
@@ -695,12 +701,14 @@ export function topicsPlugin(home: Home): Plugin {
           return said ? said.caps[capId]! : fallback;
         },
         pluginEnabled(topicId, plugin) {
-          return !topicId || !plugin || topics.uses(topicId, `plugin:${plugin}`, true)
-            || !topicPlugins().some(({ name }) => name === plugin);
+          const registered = topicPlugins().find(({ name }) => name === plugin);
+          return !topicId || !plugin || topics.uses(topicId, `plugin:${plugin}`, registered?.topicCap?.default ?? true) || !registered;
         },
         pluginCaps() {
-          return topicPlugins().map(({ name, title, about }) => ({
-            id: `plugin:${name}`, title: title ?? name, about, group: '插件', default: true,
+          return topicPlugins().map(({ name, title, about, topicCap }) => ({
+            id: `plugin:${name}`, title: title ?? name, about, group: '插件', default: topicCap?.default ?? true,
+            ...(topicCap?.labels ? { labels: topicCap.labels } : {}),
+            enable: { op: 'topics.cap_set', args: { id: `plugin:${name}`, on: true } },
           }));
         },
         refsOf(id) {

@@ -771,6 +771,22 @@ export function pluginPackages(home: Home, runtime: Runtime) {
     needs: ['entry', 'config'],
     start(ctx) {
       const entry = ctx.get('entry');
+      ctx.hook('topic.caps', async ({ query }) => {
+        if (!query?.trim()) return [];
+        const installed = new Set([...registered.values()].filter((item) => item.record.source.kind !== 'builtin').map((item) => item.record.id));
+        const installedPackages = new Set([...registered.values()].flatMap((item) => item.record.source.kind === 'npm' ? [item.record.source.package] : []));
+        const available = new Map<string, CatalogEntry>();
+        for (const source of await pluginCatalog(config().get<string[]>('settings', 'plugins.registries'))) {
+          for (const item of source.plugins) {
+            if (!installed.has(item.id ?? item.package) && !installedPackages.has(item.package) && !available.has(item.package)) available.set(item.package, item);
+          }
+        }
+        return [...available.values()].map((item) => ({
+          id: `catalog:${item.package}`, title: item.name ?? item.id ?? item.package, about: item.description,
+          group: '可安装插件', default: false, installed: false,
+          enable: { op: 'host.plugin_install', args: { source: { kind: 'npm', package: item.package } } },
+        }));
+      });
       ctx.effect(config().declare({ scope: 'settings', owner: 'core', fields: [
         { key: 'plugins.disabled', kind: 'list', default: [], managedBy: 'host.plugin_switch', description: { default: '被停用的插件。', translations: { zh: '被停用的插件。', en: 'Plugins switched off.' } } },
         { key: 'plugins.registries', kind: 'list', default: ['https://hostlet.dev/plugins.json'],

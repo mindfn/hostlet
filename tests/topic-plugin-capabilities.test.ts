@@ -24,6 +24,10 @@ test('plugin manifests validate foundation and topicSwitch as booleans', () => {
     writeFileSync(manifest, `pluginId: fixture\n${field}: "true"\n`);
     assert.throws(() => readPluginPackage(dir), new RegExp(field));
   }
+  writeFileSync(manifest, 'pluginId: fixture\ntopicSwitch:\n  default: false\n  labels: [行程, 地图]\n');
+  assert.deepEqual(readPluginPackage(dir).manifest?.topicSwitch, { default: false, labels: ['行程', '地图'] });
+  writeFileSync(manifest, 'pluginId: fixture\ntopicSwitch:\n  labels: [只有一项]\n');
+  assert.throws(() => readPluginPackage(dir), /topicSwitch\.labels/);
 });
 
 test('package declarations determine topic switches while foundation plugins still reload', async (test) => {
@@ -220,23 +224,10 @@ test('topic plugin switches are inherited and apply to all registered contributi
   assert.equal(handled, 1);
   assert.doesNotMatch((await tool('host_apis')).text, /fixture_api/);
   assert.match((await tool('host_api_info', { name: 'fixture_api.read' })).text, /没有 fixture_api\.read/);
-  assert.match((await invoke('fixture_api.read')).text, /所属插件已在本主题关闭/);
+  assert.match((await invoke('fixture_api.read')).text, /已安装但本主题未启用.*plugin:fixture-api/);
   assert.equal((await (await fetch(`${t.host.url}/api/fixture/read`)).json()), 'API reply');
   assert.doesNotMatch((await invoke('host.tools')).text, /optional_ping|fixture-mount/);
   assert.doesNotMatch((await invoke('mcp.list')).text, /optional_ping|fixture-mount/);
-  const discoveredSkills = await entry.invoke('skills.list', { discover: true }, caller(child.id)) as {
-    skills: { name: string; enabled: boolean; blockedByPlugin?: boolean; file?: string; text?: string }[];
-  };
-  const hiddenGuide = discoveredSkills.skills.find(({ name }) => name === 'fixture-guide');
-  assert.deepEqual([hiddenGuide?.enabled, hiddenGuide?.blockedByPlugin, hiddenGuide?.file, hiddenGuide?.text], [false, true, undefined, undefined]);
-  const discoveredMcp = await entry.invoke('mcp.list', { discover: true }, caller(child.id)) as {
-    host: { name: string; enabled: boolean; blockedByPlugin?: boolean; tools?: unknown }[];
-  };
-  for (const name of ['optional-fixtures', 'fixture-mount']) {
-    const server = discoveredMcp.host.find((one) => one.name === name);
-    assert.deepEqual([server?.enabled, server?.blockedByPlugin, server?.tools], [false, true, undefined]);
-  }
-  assert.ok(discoveredMcp.host.every((server) => server.tools === undefined));
   assert.ok(!(await listedSkills(child.id)).some(({ name }) => name === 'fixture-guide'));
   assert.doesNotMatch((await invoke('skills.list', { topicId: other.id })).text, /fixture-guide/);
   assert.equal((await invoke('skills.get', { name: 'fixture-guide' })).error, true);

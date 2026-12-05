@@ -635,7 +635,9 @@ export function entryPlugin(home: Home): Plugin {
       const prepare: Entry['prepare'] = (name, args, caller, opts) => {
         const op = table.get(name);
         if (!op) throw new HttpError(404, `没有 ${name} 这个接口`);
-        if (caller.member && !available(op, caller.topicId)) throw new HttpError(403, `${name} 所属插件已在本主题关闭`);
+        if (caller.member && !available(op, caller.topicId)) {
+          throw new HttpError(403, `${name} 所属插件 ${op.plugin} 已安装但本主题未启用，调 topics.cap_set({ id: "plugin:${op.plugin}", on: true }) 可启用`);
+        }
         if (caller.member && !op.agent) throw new HttpError(403, `${name} 不给成员：请人在控制台里做`);
         const asked = args ?? {};
         const unapproved = caller.member && !caller.approved;

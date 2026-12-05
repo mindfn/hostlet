@@ -469,7 +469,7 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。新增
 2. **启动前准备**：`session.prepare` 仅在真正拉起或重启实例前执行（如同步客户端 Skill 目录软链、对账同名来源卡片），变更检查阶段不触碰磁盘。
 3. **首轮一次性上下文**：`handoff/<@名>.md` 与 `summary.md`、近期消息，以及非原生 Skill 客户端的可用 Skill 开场清单，一同在 `turn.init` / `topic.context`（`opening = true`）注入，不进入静态 `session.init`。
 
-宿主按 `prompt`、`tools`、`model`、`options` 四个维度对纯 `StartInput` 计算 SHA-256 指纹，只在首个完成的回合后持久化到 `session_fingerprints` 表（实例空闲回收或宿主重启后仍准确；尚未完成首轮的会话下次按全维度变化处理）。下一次真实投递前（懒执行、不唤醒沉睡主题、不打断运行中回合），在 `a2a` 组装最终首轮上下文之前比对四维指纹，按变更维度对应 `adapter.applies` 的最高级别（`new-session` > `restart` > `live`）决定刷新动作。续接启动输入带 `changed` 维度清单；ACP 类客户端用 `restart` 续接同一 session，并在 `prompt` 变化后的下一轮前置完整替换规则，之后不重复。只有明确表示原会话已不存在的 `SessionGoneError` 才改开新会话；锁定、超时、进程退出和其他暂时错误保留原 session id。宿主不为某个适配器或插件写名称分支。
+宿主按 `prompt`、`tools`、`model`、`options` 四个维度对纯 `StartInput` 计算 SHA-256 指纹，只在首个完成的回合后持久化到 `session_fingerprints` 表（实例空闲回收或宿主重启后仍准确；尚未完成首轮的会话下次按全维度变化处理）。下一次真实投递前（懒执行、不唤醒沉睡主题、不打断运行中回合），在 `a2a` 组装最终首轮上下文之前比对四维指纹，按变更维度对应 `adapter.applies` 的最高级别（`new-session` > `restart` > `live`）决定刷新动作。续接启动输入带 `changed` 维度清单；实际换进程后，`a2a` 让本轮已缓存的 `turn.init` 失效并重新组装一次，使能力提供方能在同一轮说明真实发生的配置刷新；未换进程时继续复用缓存，不重复执行钩子。ACP 类客户端用 `restart` 续接同一 session，并在 `prompt` 变化后的下一轮前置完整替换规则，之后不重复。只有明确表示原会话已不存在的 `SessionGoneError` 才改开新会话；锁定、超时、进程退出和其他暂时错误保留原 session id。宿主不为某个适配器或插件写名称分支。Umbra (@kimi)
 
 ### 6.5 成员配置
 
@@ -509,11 +509,11 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。新增
 - 每个实例拿到由宿主原生 Ed25519 密钥签发的持久令牌（`hlm1.<payload>.<sig>`），载荷包含 `topicId`、`memberId`、`kid`、`iat`、`exp` 和 `jti`，宿主据此识别调用来源且重启后不断链。签名密钥由宿主首次启动生成并保存在 `secrets/mcp-signing.json`（沿用第 10 节的 `0600` 与 Windows ACL 规则），最多保留 `current` 与 `previous` 两版本；密钥有效期 180 天，到期前 30 天自动轮换出新版本并保留旧版本过渡。签发一律使用 `current`（令牌有效期 30 天且不超过所属密钥过期时间），验签先试 `current` 再试 `previous`。令牌放在 HTTP header 里（`Authorization: Bearer …`），和外部 MCP 服务配 header 是同一条路：交给客户端的是 `{ name, url, headers }`，不放在地址里。每次请求除验签与过期检查外，仍实时校验成员启用状态、主题存在性与主题工具开关，不通过则拒绝（403）。
 - `tools.register` 与声明式操作由宿主处理 MCP 的初始化、列工具和调工具，并在调用前按各自声明的 Schema 校验参数（必填项、类型与未知字段），缺参或错参直接返回错误而不强转入参。插件也可以用 `ctx.effect(tools.mount(server, handler))` 挂载自己的 JSON-RPC 处理器，原样返回图片等 MCP 内容。两种注册方式独占同一个服务名，停用插件时撤销挂载。
 - 挂载服务沿用 `tools:<名>` 开关及继承、实例配置续接、平台保留名和 HTTP 探测。宿主验证令牌和主题开关，只把已核实的调用者与协议版本交给处理器。只读探测在转发前拒绝含 `tools/call` 的请求（包括批量请求），通知和没有响应体的调用返回 202。挂载处理器可用 `tools()` 提供已知的清单给控制台。会话提示只记录服务名，探测填充清单时无需重建实例。
-- `plugin:<名>` 通过登记者控制其 MCP 工具和挂载服务。共享工具组仍提供其他插件的工具。新的会话清单和工具指纹使用有效开关，已有会话的令牌每次调用也受该开关约束。`host_apis`、`host_api_info` 和 `host_invoke` 按调用者所在主题和操作的登记者过滤与拦截。
+- `plugin:<名>` 通过登记者控制其 MCP 工具和挂载服务。共享工具组仍提供其他插件的工具。新的会话清单和工具指纹使用有效开关，已有会话的令牌每次调用也受该开关约束。`host_apis`、`host_api_info` 和 `host_invoke` 按调用者所在主题和操作的登记者过滤与拦截。`topicSwitch` 可用对象声明 `default: false` 与 2–3 个静态 `labels`：默认关的垂类只有在主题或祖先显式开启后才下发，未声明对象时仍默认开启。Umbra (@kimi)
 
 **skill**
 
-- 每个 Skill 来源是一个带 `SKILL.md` 的目录。宿主按当前主题的 `skills/`、各级祖先、数据目录的 `skills/` 和插件经 `skills.dirs` 提供的目录依次寻找，同名默认优先用最近的来源。随宿主发布的 Skill 归对应插件，例如 `host-ops` 与 `hostlet-plugin-dev` 在 `host-api`，`topic-tidy` 在 `topic-tools`。主题的 Skill 向下继承，可以放在共同上级供多个主题使用。
+- 每个 Skill 来源是一个真实存在 `SKILL.md` 的目录。扫描跟随目录链接解析真实路径，显式排除 `.trash/`、`.staging/` 与 `.replaced-*` 清理位置；全局与插件来源中同名且 manifest 原文指纹相同的重复副本只登记一次，不同内容及主题本地的就近覆盖与来源冲突仍按原规则处理。宿主按当前主题的 `skills/`、各级祖先、数据目录的 `skills/` 和插件经 `skills.dirs` 提供的目录依次寻找，同名默认优先用最近的来源。frontmatter 可声明 2–3 个静态 `labels` 供能力检索。随宿主发布的 Skill 归对应插件，例如 `host-ops` 与 `hostlet-plugin-dev` 在 `host-api`，`topic-tidy` 在 `topic-tools`。主题的 Skill 向下继承，可以放在共同上级供多个主题使用。Umbra (@kimi)
 - 开不开：主题自己的和上面主题的默认开，数据目录的和插件自带的按全局开关；任何一层都可以在主题的能力清单里（`skill:<名>`）关掉或打开，下面的跟着最近的那一层。
 - 主题里的 `plugin:<名>` 关闭时，随该插件发布的 Skill 从该主题的来源里移除。同名 Skill 可以继续从该主题可用的其他来源提供。
 - 声明 `skillsDir` 的适配器在实例启动时得到指向当前主题有效 Skill 的符号链接。主题自有的客户端目录里的符号链接统一由宿主管理。会话启动或续接时，宿主按有效来源静默重建失效或指向错误的链接。只有真实目录参与客户端本地版本的冲突检查，客户端和该成员的 `skill_read` 都读取该目录的本地 Skill。主题的 `skill:<名>` 开关决定宿主是否通过 `skill_read` 提供它。未声明 `skillsDir` 的适配器收到启动清单，按就近规则用 `skill_read` 读取。
@@ -527,7 +527,7 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。新增
 **配置生效**
 
 - 实例启动或续接时，宿主对纯只读 `StartInput`（`session.init`、`session.mcp`、`session.input`、成员模型、密钥与选项、工作目录与引用目录）按 `prompt` / `tools` / `model` / `options` 四个维度计算指纹，并在首个完成回合后持久化。外部 MCP 通过 `session.mcp` 与 `session.input` 覆盖连接配置与启用的原生同名配置，平台工具通过 `session.mcp` 与 `session.input` 覆盖服务和工具清单，Skill 通过 `session.input`（原生 `skillsDir`）覆盖实际来源与链接状态；非原生 Skill 客户端的开场清单只随新会话首轮 `topic.context` 给出，可由 `skills.list` / `skill_read` 后续查询，不触发实例刷新。
-- 下次投递前按当前主题继承关系重新收集纯 `StartInput` 对比四维指纹，覆盖本主题调整、上级调整、全局开关、主题移动、规则/人设修改、成员模型/选项变更与插件启停。未变化继续复用实例；有变化时按 `adapter.applies` 的最高级别重启续接或封存重开。仅在真正拉起或重启时执行 `session.prepare` 写软链与对账来源卡。进行中的回合自然完成，沉睡主题不被唤醒。
+- 下次投递前按当前主题继承关系重新收集纯 `StartInput` 对比四维指纹，覆盖本主题调整、上级调整、全局开关、主题移动、规则/人设修改、成员模型/选项变更与插件启停。未变化继续复用实例；有变化时按 `adapter.applies` 的最高级别重启续接或封存重开。仅在真正拉起或重启时执行 `session.prepare` 写软链与对账来源卡。外部 MCP 在此时按规范化连接与凭据摘要比较上一次实际启动，忽略 env/header 键顺序；服务增删、连接或凭据变化时，`turn.init` 在当轮明确列出服务名并说明已换进程及原会话续接策略，同一回合重复组装不重复提示，仅改描述不提示。进行中的回合自然完成，沉睡主题不被唤醒。Umbra (@kimi)
 - 成员 `env` 在 `members.json` 只保存 `${name}` 模板，启动前由配置注册表先查系统可见配置、未命中再查宿主 `process.env`。解析结果只经 `StartInput.memberEnv` 进入目标子进程，显式选择的账号、API Key 与连接地址优先；密钥和宿主环境变量的解析值不回显、不写回、不进日志或回合轨迹，子进程错误先脱敏。独立 `liveEnvFingerprint` 只存逐项摘要，即使普通选项是 `live`，空闲实例也在下次使用前重启续接，在途回合不打断。
 
 ## 7. 实例管理器
@@ -685,7 +685,7 @@ manager.stop(scope, { force })
 
 成员可以知道自己在什么平台上、平台现在什么样、发生过什么，并在运行期调整自己的能力。
 
-- **查现状**：装了哪些插件、挂给我的有哪些工具、我的适配器有哪些能力、我的 session、当前主题的成员和状态。
+- **查现状**：装了哪些插件、挂给我的有哪些工具、我的适配器有哪些能力、我的 session、当前主题的成员和状态。能力发现统一用 `topics.caps({ query })` 按名称、用途或静态 `labels` 查询，返回继承/覆写、插件阻断、`installed` 与现有启用/安装操作；目录中的未安装包也归为这一项查询，不进入 `memory_search`。新会话首轮仅在有已装未启用项时附一行 360 字内的短名索引，超出折为「另有 N 项」并附查找/启用示例；调用未启用能力时，错误直接给出对应 `topics.cap_set` 或安装入口。默认不灌 Skill 正文、完整说明或工具 Schema。Umbra (@kimi)
 - **查控制台**：现在有哪些页面、入口、动作，各来自哪个插件。这些就是已登记的 PDL 片段，宿主本来就有。
 - **查配置**：有哪些配置项、各自的说明和当前值。密钥除外。
 - **查日志**：日志是数据目录下的普通文件；宿主告诉它路径（操作 `host.status` 的 `paths`），它用自己的 shell 去 grep。控制台里人看到的失败也记在宿主日志里（`[console]`）。没有读日志的工具或接口。
@@ -811,7 +811,7 @@ manager.stop(scope, { force })
 - 随包登记 `src/plugins/builtin.json`（发行包为 `dist/plugins/builtin.json`）为插件提供默认来源，`source.kind` 为 `builtin`，`source.path` 相对于随包清单所在目录。用户安装由宿主数据目录的 `plugins.json` 登记。同 ID 在两份清单中都有时，启动只加载本地安装并记一条日志。覆盖已有插件须传 `replace: true`，稳定核心仍受宿主保护。
 - 内置插件的覆盖代码安装在 `plugins/<id>/.override/`，与既有配置和运行记录分开。插件列表与详情通过 `overrides: 'builtin'` 标明覆盖状态，并返回当前安装来源。控制台提供「切回随包版」，这时 `host.plugin_uninstall` 只撤掉本地安装、重新加载随包版本，沿用配置、密钥和绑定主题，随包版本启动失败时恢复覆盖。Dex (@codex)
 - 两种来源通过同一入口加载。热重载刷新包内入口和子模块，SDK 与包外的共享依赖沿用当前宿主中的模块。
-- `plugin.yaml` 的布尔字段 `foundation` 控制插件页默认可见性与启停控件。底座插件处于覆盖态时会在默认列表显示，详情仍隐藏启停控件。运行时按 `core` 判定稳定核心与可重载插件。`topicSwitch` 控制主题设置是否提供插件开关，内置及其覆盖版默认关闭该入口，其他外部插件默认提供该入口。开关出现时其值默认为开启。Dex (@codex)
+- `plugin.yaml` 的布尔字段 `foundation` 控制插件页默认可见性与启停控件。底座插件处于覆盖态时会在默认列表显示，详情仍隐藏启停控件。运行时按 `core` 判定稳定核心与可重载插件。`topicSwitch` 控制主题设置是否提供插件开关，内置及其覆盖版默认关闭该入口，其他外部插件默认提供该入口。布尔 `true` 的开关默认开启；对象形式可另写 `default: false` 和 2–3 个静态 `labels`，供默认关与短名自感知使用。Dex (@codex) / Umbra (@kimi)
 - 内置和外部插件都从包目录读取 `plugin.yaml`。清单可声明 `pluginId`、`runtime.entrypoint`、显示信息和配置 Schema。默认入口依次为 `index.js`、`index.mjs`、`index.ts`。插件工厂的第二个参数 `ExternalPluginContext` 通过 `ext.dir` 指向包目录，通过 `ext.config` 和 `ext.secrets` 读取含清单默认值的配置和密钥；`ext.config.set` 只写自己 scope 的声明值（含自有 secret），`ext.config.declare` 登记运行期字段，`ext.config.applyOperation` 按清单 `target` 白名单完成受控写入。保存配置本身不重载插件；只在启动时读配置的插件监听 `config.changed`（scope 为 `plugin:<id>`），需要时自己调 `ext.reload()` 请宿主在当前调用返回后重启它。
 - 插件可在清单声明自己的主题 `topic: { title, summary, pinned?, view? }`（有 `view` 时必须有 `main`）。插件调用 `ext.topic()` 时宿主惰性解析主题服务：已有未删除的绑定主题直接返回（归档也保持原样）；否则经 `TopicOwnership.ensureSystem()` 按需在顶层创建带宿主内部只读标记 `system: true` 的「系统」容器主题（默认不置顶，默认无相关能力调用时不预建），并将新插件主题默认建在「系统」下，作者为 `plugin:<id>`，同时清掉本插件在回收站里的旧绑定。默认父主题仅在创建时生效，用户后续可自由改名、移动或置顶；若「系统」在回收站则重建并清旧 `system` 标记，若已归档或已达 `topics.maxDepth` 放不下子主题则退回建在顶层并记宿主日志。清单未声明 `topic` 时调用会失败。`topic.json` 里的 `plugin` 与 `system` 字段只由宿主维护，不能通过主题编辑操作或撤销改写，公开的主题服务也没有写入口；存量迁移或收拢由一次性停机脚本处理。卸载插件只归档绑定主题（清除业务数据也不删除），卸载失败会恢复；重新安装时，只有最近一次归档是卸载以 `plugin:<id>` 身份做的才取消归档，取消归档失败只记日志、安装照常完成；覆盖更新完全不动主题；停用插件不动主题。控制台概览将插件主题标为由对应插件维护并链接到插件页，将 `system: true` 的系统容器标为由宿主维护。
 - 插件对 `hostlet/sdk` 的运行时导入由宿主提供。内置与外部包使用当前进程的 SDK 入口，包内模块热重载时仍共用同一份宿主 SDK。

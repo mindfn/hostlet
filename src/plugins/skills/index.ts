@@ -17,6 +17,7 @@ interface Skill {
   description: string;
   file: string;
   tag?: string;
+  labels?: string[];
   /** The topic whose own it is; without one it is there for every topic. */
   topicId?: string;
   /** The plugin it comes with; without one, and without a topic, it is the data directory's. */
@@ -53,7 +54,8 @@ function metadata(text: string) {
   const head = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? '';
   const field = (key: string) => new RegExp(`^${key}:[ \\t]*(.+)$`, 'm').exec(head)?.[1]?.trim().replace(/^["']|["']$/g, '');
   const tag = field('version');
-  return { name: field('name'), description: field('description') ?? '', ...(tag ? { tag } : {}) };
+  const labels = field('labels')?.replace(/^\[|\]$/g, '').split(/[,，]/).map((label) => label.trim().replace(/^["']|["']$/g, '')).filter(Boolean);
+  return { name: field('name'), description: field('description') ?? '', ...(tag ? { tag } : {}), ...(labels?.length ? { labels } : {}) };
 }
 
 /** Metadata from the frontmatter of a SKILL.md, using the folder name by default. */
@@ -217,7 +219,11 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         return forTopic(topic, visible).all.map((s) => ({
           id: `skill:${s.name}`, title: s.name, group: 'Skill', default: s.enabled,
           about: [from(s, topicId), s.hides ? `盖住了${s.hides}同名的那个` : ''].filter(Boolean).reduce((text, more) => `${text}（${more}）`, s.description),
-          ...(!topics.pluginEnabled(topicId, s.plugin) ? { blockedByPlugin: true } : {}),
+          ...(s.labels ? { labels: s.labels } : {}),
+          ...(!topics.pluginEnabled(topicId, s.plugin) ? {
+            blockedByPlugin: true,
+            enable: { op: 'topics.cap_set', args: { id: `plugin:${s.plugin}`, on: true } },
+          } : {}),
         }));
       });
       const placeOf = (adapter: string) => instances.adapters().find((a) => a.name === adapter)?.adapter.skillsDir;
@@ -277,14 +283,23 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         };
       };
       const text = async (topic: Topic, name: string, place?: string) => {
-        const { active } = forTopic(topic, await scan(topic.id));
+        const { active, all } = forTopic(topic, await scan(topic.id));
         const skill = active.find((s) => s.name === name);
         const entries = place && clientEntries(topic, place)?.entries;
         const local = entries ? localFor(entries, name, skill)?.skill : undefined;
         if (local && topics.uses(topic.id, `skill:${name}`, true) && topics.uses(topic.id, `skill:${local.name}`, true)) {
           return readFileSync(local.file, 'utf8');
         }
-        if (!skill || local) throw new Error(`没有叫 ${name} 的 skill`);
+        if (!skill) {
+          const unavailable = all.find((s) => s.name === name)
+            ?? forTopic(topic, scanDirectories(await dirs(topic.id))).all.find((s) => s.name === name);
+          if (unavailable) {
+            const enableId = topics.pluginEnabled(topic.id, unavailable.plugin) ? `skill:${name}` : `plugin:${unavailable.plugin}`;
+            throw new Error(`Skill ${name} 已安装但本主题未启用，调 topics.cap_set({ id: "${enableId}", on: true }) 可启用`);
+          }
+          throw new Error(`没有叫 ${name} 的 skill`);
+        }
+        if (local) throw new Error(`没有叫 ${name} 的 skill`);
         return readFileSync(skill.file, 'utf8');
       };
 
@@ -442,21 +457,12 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
       });
       ctx.effect(entry.op({
-        name: 'skills.list', about: '查看 Skill 的来源层级、覆盖关系、简介和启用状态。人在控制台默认查看全局；discover 为 true 时包含被本主题插件开关遮住的随包 Skill，只返回轻量发现信息。',
-        input: object({ topicId: id, discover: { type: 'boolean', description: '只读发现：包含本主题关闭插件的随包 Skill，不返回路径、正文或覆盖副本详情' } }),
-        http: ['GET', '/api/skills'], agent: true, topic: 'topicId', reach: 'any',
-        async run({ topicId, discover }: { topicId?: string; discover?: boolean }, caller) {
-          const locations = discover ? await dirs(topicId) : await visibleDirs(topicId, caller.member ? caller.topicId : undefined);
+        name: 'skills.list', about: '查看 Skill 的来源层级、覆盖关系、简介和启用状态。人在控制台默认查看全局。',
+        input: object({ topicId: id }), http: ['GET', '/api/skills'], agent: true, topic: 'topicId', reach: 'any',
+        async run({ topicId }: { topicId?: string }, caller) {
+          const locations = await visibleDirs(topicId, caller.member ? caller.topicId : undefined);
           const topic = topicId !== undefined ? needTopic(topicId) : undefined;
-          const skills = listSkills(locations, topic);
-          if (!discover) return { dirs: locations.map(({ dir }) => dir), skills };
-          return {
-            skills: skills.map((skill) => ({
-              name: skill.name, description: skill.description, source: skill.source,
-              enabled: skill.enabled && topics.pluginEnabled(topic?.id, skill.plugin),
-              ...(!topics.pluginEnabled(topic?.id, skill.plugin) ? { blockedByPlugin: true } : {}),
-            })),
-          };
+          return { dirs: locations.map(({ dir }) => dir), skills: listSkills(locations, topic) };
         },
       }));
       ctx.effect(entry.op({

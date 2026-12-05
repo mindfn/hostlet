@@ -163,6 +163,14 @@ export function toolsPlugin(home: Home): Plugin {
         mount: (server: string, handler: MountedServer) => mount(server, handler, name),
       }));
 
+      const enablePlugin = (owner: string | undefined, query: string) => owner
+        ? `调 topics.cap_set({ id: "plugin:${owner}", on: true }) 可启用`
+        : `调 topics.caps({ query: "${query}" }) 查启用入口`;
+      const disabledOwners = (server: string, topicId: string, ops = declared()) => {
+        const mountedGroup = mounted.get(server);
+        const owners = mountedGroup ? [mountedGroup.owner] : [...groupOf(server, ops).values()].map((registered) => registered.owner);
+        return [...new Set(owners.filter((owner): owner is string => !!owner && !topics.pluginEnabled(topicId, owner)))];
+      };
       const enabledServers = (topicId: string, ops = declared()) => names(ops)
         .filter((server) => topics.uses(topicId, `tools:${server}`, true) && hasVisibleTools(server, topicId, ops)).sort();
       // One cached signed token per (topic, member) while backed by the current key version.
@@ -197,10 +205,15 @@ export function toolsPlugin(home: Home): Plugin {
       });
       ctx.hook('topic.caps', ({ topicId }) => {
         const ops = declared();
-        return tools.servers().map(({ server, tools: list }) => ({
-          id: `tools:${server}`, title: server, about: list.map((t) => t.name).join('、'), group: '平台工具', default: true,
-          ...(!hasVisibleTools(server, topicId, ops) ? { blockedByPlugin: true } : {}),
-        }));
+        return tools.servers().map(({ server, tools: list }) => {
+          const blocked = !hasVisibleTools(server, topicId, ops);
+          const owners = blocked ? disabledOwners(server, topicId, ops) : [];
+          return {
+            id: `tools:${server}`, title: server, about: list.map((t) => t.name).join('、'), group: '平台工具', default: true,
+            ...(blocked ? { blockedByPlugin: true } : {}),
+            ...(owners.length === 1 ? { enable: { op: 'topics.cap_set', args: { id: `plugin:${owners[0]}`, on: true } } } : {}),
+          };
+        });
       });
 
       // Streamable HTTP without a stream: answers are plain JSON, so a client asking to open one is told no.
@@ -233,8 +246,13 @@ export function toolsPlugin(home: Home): Plugin {
         const server = params.server!;
         const ops = declared();
         if (!names(ops).includes(server)) throw new HttpError(404, 'unknown MCP address');
-        if (who && !topics.uses(who.topicId, `tools:${server}`, true)) throw new HttpError(403, '这个主题已停用此工具组');
-        if (who && !hasVisibleTools(server, who.topicId, ops)) throw new HttpError(403, '此工具组所属插件已在本主题关闭');
+        if (who && !topics.uses(who.topicId, `tools:${server}`, true)) {
+          throw new HttpError(403, `工具组 ${server} 已安装但本主题未启用，调 topics.cap_set({ id: "tools:${server}", on: true }) 可启用`);
+        }
+        if (who && !hasVisibleTools(server, who.topicId, ops)) {
+          const owners = disabledOwners(server, who.topicId, ops);
+          throw new HttpError(403, `工具组 ${server} 的所属插件已安装但本主题未启用，${enablePlugin(owners.length === 1 ? owners[0] : undefined, server)}`);
+        }
         if (probing && (Array.isArray(body) ? body : [body]).some((message) => message?.method === 'tools/call')) {
           throw new HttpError(403, '探测令牌只能读取工具清单，不能调用工具');
         }
@@ -265,7 +283,9 @@ export function toolsPlugin(home: Home): Plugin {
             const name = body.params?.name;
             const registered = group.get(name);
             if (!registered) return reply({ isError: true, content: [{ type: 'text', text: `no such tool: ${name}` }] });
-            if (!allowed(who?.topicId, registered)) throw new HttpError(403, '此工具所属插件已在本主题关闭');
+            if (!allowed(who?.topicId, registered)) {
+              throw new HttpError(403, `工具 ${name} 的所属插件已安装但本主题未启用，${enablePlugin(registered.owner, name)}`);
+            }
             const { tool, local } = registered;
             try {
               const args = body.params?.arguments === undefined ? {} : body.params.arguments;

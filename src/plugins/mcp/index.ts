@@ -14,6 +14,7 @@ interface Saved {
   name: string;
   /** What it is for, in the owner's words. */
   description?: string;
+  labels?: string[];
   enabled: boolean;
   url?: string;
   command?: string;
@@ -254,7 +255,10 @@ export function mcpPlugin(home: Home): Plugin {
         if (!topic || topic.deletedAt) return [];
         return sourcesFor(topic).sources.map(({ name, effective, upstream }) => {
           const managed = effective.kind === 'native' ? upstream!.server : effective.server;
-          return { id: `mcp:${name}`, title: name, about: managed.description || targetOf(managed), group: '外部 MCP 服务', default: managed.enabled };
+          return {
+            id: `mcp:${name}`, title: name, about: managed.description || targetOf(managed), group: '外部 MCP 服务', default: managed.enabled,
+            ...(managed.labels ? { labels: managed.labels } : {}),
+          };
         });
       });
       ctx.note('session.mcp', { title: '这个主题选用的外部 MCP 服务', when: '按主题开关和来源选择下发（纯只读）' });
@@ -353,7 +357,7 @@ export function mcpPlugin(home: Home): Plugin {
           const { sources: available, kept } = sourcesFor(topic);
           const found = available.find((source) => source.name === serverName);
           if (!found) throw new HttpError(404, `这个主题没有配置外部 MCP 服务：${serverName}`);
-          if (!found.on) throw new HttpError(403, `外部 MCP 服务 ${serverName} 在当前主题未启用`);
+          if (!found.on) throw new HttpError(403, `外部 MCP 服务 ${serverName} 已配置但本主题未启用，调 topics.cap_set({ id: "mcp:${serverName}", on: true }) 可启用`);
           if (found.effective.kind === 'native') {
             throw new HttpError(400, `外部 MCP 服务 ${serverName} 来自客户端原生 .mcp.json，宿主不直接调用，请改用托管的外部 MCP 服务`);
           }
@@ -415,7 +419,8 @@ export function mcpPlugin(home: Home): Plugin {
         const headers = http ? kept?.headers ?? parsedEnv ?? {} : {};
         const description = prepared.description === undefined ? existing?.description : prepared.description === null ? '' : prepared.description.trim();
         const saved: Saved = {
-          name, ...(description ? { description } : {}), enabled: toggle !== undefined ? toggle : (existing?.enabled ?? true),
+          name, ...(description ? { description } : {}), ...(existing?.labels ? { labels: existing.labels } : {}),
+          enabled: toggle !== undefined ? toggle : (existing?.enabled ?? true),
           ...(http ? { ...endpoint, headers: Object.keys(headers) } : { ...endpoint, env: Object.keys(env) }),
         };
         const credentials = http ? { headers } : { env };
@@ -441,33 +446,13 @@ export function mcpPlugin(home: Home): Plugin {
         if (existing) changed({ name, ...(topic ? { topicId: topic.id } : {}), kind: 'removed' });
       };
       ctx.effect(entry.op({
-        name: 'mcp.list', about: '列出宿主和外部 MCP 服务、已知的工具和各主题的开关；discover 为 true 时按当前主题返回轻量启停清单，不带工具 Schema。',
-        input: object({ discover: { type: 'boolean', description: '只读发现：按当前主题列出有效外部 MCP 与平台工具组，仅名称、用途和启停状态' } }),
+        name: 'mcp.list', about: '列出宿主和外部 MCP 服务、已知的工具和各主题的开关。',
         http: ['GET', '/api/mcp'], agent: true,
-        run({ discover }: { discover?: boolean }, caller) {
-          const topicId = caller.member ? caller.topicId : undefined;
-          if (discover) {
-            const topic = topicId !== undefined ? needTopic(topicId) : undefined;
-            const visibleHost = new Set(tools.servers(topicId).map((server) => server.server));
-            const host = tools.servers().map(({ server, tools: available }) => ({
-              name: server, description: available.map((tool) => tool.name).join('、'),
-              enabled: (topic ? topics.uses(topic.id, `tools:${server}`, true) : true) && visibleHost.has(server),
-              ...(!visibleHost.has(server) ? { blockedByPlugin: true } : {}),
-            }));
-            const external = topic
-              ? sourcesFor(topic).sources.map(({ name, effective, upstream, on }) => {
-                const managed = effective.kind === 'native' ? upstream!.server : effective.server;
-                return { name, description: managed.description || targetOf(managed), enabled: on, source: sourceLabel(effective) };
-              })
-              : list().filter((server) => !platformNames().has(server.name)).map((server) => ({
-                name: server.name, description: server.description || targetOf(server), enabled: server.enabled, source: '全局',
-              }));
-            return { host, external };
-          }
+        run(_args, caller) {
           const kept = secrets();
           const platform = platformNames();
           return {
-            host: tools.servers(topicId).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
+            host: tools.servers(caller.member ? caller.topicId : undefined).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
             external: list().filter((s) => !platform.has(s.name)).map((s) => ({ ...s, target: targetOf(s), tools: cachedTools(s, kept[s.name] ?? {}).read(), topics: topicsOf('mcp', s.name) })),
           };
         },

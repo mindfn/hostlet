@@ -40,8 +40,8 @@ export interface PluginManifest {
   name?: string;
   /** Keep this core capability out of the console's default plugin list and its enable/disable controls. */
   foundation?: boolean;
-  /** Offer a switch per topic. Built-in packages default to false, external packages to true. */
-  topicSwitch?: boolean;
+  /** Offer a switch per topic. Built-in packages default to false, external packages to true. Object form also sets its default and short discovery labels. */
+  topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   /** Image path inside the package. Used for member identities without their own image. */
   icon?: string;
   /** Directory inside the package containing the console PDL and optional view module. */

@@ -2306,9 +2306,9 @@ test('core settings and installed plugin settings keep separate scopes and valid
       `unexpected non-core config entries: ${settingsKeys.filter((key) => !coreKeys.has(key)).join(', ')}`);
     const floorFoldAt = settingsFields.find((field) => field.key === 'chat.floorFoldAt');
     const floorTail = settingsFields.find((field) => field.key === 'chat.floorTail');
-    assert.equal(floorFoldAt?.default, 1);
+    assert.equal(floorFoldAt?.default, 3);
     assert.equal(floorFoldAt?.minimum, 1);
-    assert.equal(floorTail?.default, 0);
+    assert.equal(floorTail?.default, 2);
     assert.equal(floorTail?.minimum, 0);
 
     const migrated = ['restart', 'schedule', 'works', 'signals', 'skills', 'memory', 'adapter-acp'] as const;

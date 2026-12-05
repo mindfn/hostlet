@@ -3800,7 +3800,7 @@ test('a topic paints before its execution summaries and late snapshots preserve 
   assert.equal(nav.run('HL.topic.turns.old || previous.turns.old'), undefined);
 });
 
-function messageNavigation() {
+function messageNavigation(folding?: { at: number; tail: number }) {
   const nav = consoleNav(true);
   nav.load('pdl/library/tabs.js');
   nav.run(`
@@ -3824,11 +3824,18 @@ function messageNavigation() {
       done(!!item, item);
     };
   `);
+  if (folding) {
+    const config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: folding.at },
+      { key: 'chat.floorTail', value: folding.tail },
+    ] }] };
+    nav.run('hlConfigApply(' + JSON.stringify(config) + ')');
+  }
   return nav;
 }
 
 test('a fixed message address reveals conversation, a folded floor and the original of a retry before scrolling', async () => {
-  const { run, state } = messageNavigation();
+  const { run, state } = messageNavigation({ at: 1, tail: 0 });
   run(`
     HL.topic.messages = [
       historyMessage(1), historyMessage(2, { thread: 'msg_1', status: 'failed' }),
@@ -3923,7 +3930,7 @@ test('preview sources route to the live page and source locators retain the file
 });
 
 test('a sent selection link reaches the real message inside a folded floor with its original locator', async () => {
-  const { run, state } = messageNavigation();
+  const { run, state } = messageNavigation({ at: 1, tail: 0 });
   run(`
     HL.topic.messages = [historyMessage(1), historyMessage(2, { thread: 'msg_1' })];
     HL.topic.openFloors.delete('msg_1');
@@ -3940,7 +3947,7 @@ test('a sent selection link reaches the real message inside a folded floor with 
 });
 
 test('a fixed message address loads the whole gap to recent history in bounded batches and keeps the floor root', async () => {
-  const { run } = messageNavigation();
+  const { run } = messageNavigation({ at: 1, tail: 0 });
   run(`
     const history = Array.from({ length: 320 }, (_, i) => historyMessage(i + 1, i === 250 ? { thread: 'msg_9' } : {}));
     HL.topic = channel('top_here', history.slice(-50));
@@ -3967,7 +3974,7 @@ test('a fixed message address loads the whole gap to recent history in bounded b
 });
 
 test('resuming an old reading position lands on the folded floor head without re-opening it, keeps visible anchors at their offset, and explicit jumps still expand', async () => {
-  const { run, state } = messageNavigation();
+  const { run, state } = messageNavigation({ at: 1, tail: 0 });
   run(`
     const requests = [], offsets = [];
     HL.topic = channel('top_here', [historyMessage(100)]);
@@ -4056,7 +4063,8 @@ test('returning or reloading after scrolling inside an expanded floor re-folds t
     openPlain('top_here', floorMessages);
   `);
   await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['msg_1']);
+  const folded = ['msg_1', 'floor:omit:msg_1:0', 'msg_7', 'msg_8'];
+  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), folded);
 
   // Expand floor, scroll to reply #3 (msg_4), switch away to another topic and return.
   run("A.hlFloorToggle({ mid: 'msg_1' }); currentAnchor = { mid: 'msg_4', off: -16 };");
@@ -4067,14 +4075,14 @@ test('returning or reloading after scrolling inside an expanded floor re-folds t
   run("restored.length = 0; openPlain('top_here', floorMessages);");
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(run('HL.topic.openFloors.size'), 0, 'returning from another topic keeps the floor folded');
-  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['msg_1']);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), folded);
   assert.deepEqual(JSON.parse(run('JSON.stringify(restored)')), [['top_here', 'msg_1', 0]]);
 
   // Simulate reload when persisted reading anchor points to reply #5 (msg_6).
   run("store.set('reading-message:top_here', { mid: 'msg_6', off: -24 }); HL_READING_STREAM = null; restored.length = 0; openPlain('top_here', floorMessages);");
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(run('HL.topic.openFloors.size'), 0, 'reloading on a plain topic URL keeps the floor folded');
-  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['msg_1']);
+  assert.deepEqual(JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), folded);
   assert.deepEqual(JSON.parse(run('JSON.stringify(restored)')), [['top_here', 'msg_1', 0]]);
 });
 
@@ -7817,9 +7825,8 @@ test('one composer carries the floor it writes to and there is no second inline 
   assert.match(mainHtml, /class="lanes"/);
   assert.match(mainHtml, /data-act="hlFloorClear"/);
   assert.match(mainHtml, /楼内草稿/);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
-    { label: '1 条回复 · 展开', open: false, toggle: true, alert: false },
-    'default config folds a floor from its first saved reply');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['m1', 'm2'], 'a floor with one reply stays visible while composing');
 });
 
 test('the one composer keeps the same draft when picking a floor and clears it after sending', async () => {
@@ -7992,7 +7999,7 @@ test('a running turn turns the composer button into stop only when the channel d
   assert.equal(nav.run('VM.hlComposer().stop'), false);
 });
 
-test('a floor folds by config, hides ordinary replies by default without a duplicate omit row, and never hides what waits for the person', () => {
+test('a floor folds from three replies by default, keeps two, and always shows what waits for the person', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js');
   nav.run(`
@@ -8000,12 +8007,25 @@ test('a floor folds by config, hides ordinary replies by default without a dupli
     HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
     fixtureTopics([{ id: 'top_floor', title: '楼', archivedAt: null }]);
     const reply = (n, extra) => Object.assign({ id: 'r' + n, seq: n, createdAt: n, from: { kind: 'member', id: 'agy' }, content: '回复' + n, parts: [], thread: 'm1' }, extra || {});
+    const floorMessages = [{ id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] },
+      reply(1), reply(2), reply(3), reply(4), reply(5), reply(6)];
     HL.topic = { id: 'top_floor', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 6,
-      messages: [{ id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] },
-        reply(1), reply(2), reply(3), reply(4), reply(5), reply(6)] };
+      messages: floorMessages.slice(0, 3) };
+  `);
+  const mids = () => JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))'));
+  assert.deepEqual(mids(), ['m1', 'r1', 'r2'], 'a floor with only two replies stays open');
+  nav.run('HL.topic.messages = floorMessages.slice(0, 4); hlStreamMarkDirty()');
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r2', 'r3'], 'a floor with three replies keeps the latest two');
+  nav.run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 0 },
+    ] }] };
+    HL.topic.messages = floorMessages;
+    hlStreamMarkDirty();
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
-    ['m1'], 'default 1/0 config collapses ordinary historical replies completely without a duplicate omit row');
+    ['m1'], 'configured 1/0 collapses ordinary historical replies completely without a duplicate omit row');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
     { label: '6 条回复 · 展开', open: false, toggle: true, alert: false });
   nav.run("A.hlFloorToggle({ mid: 'm1' })");
@@ -8115,7 +8135,7 @@ test('a long floor jumps to a local window, expands omitted runs in 10-item step
   assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_49', 'msg_50', 'msg_51']);
   assert.equal(run('VM.hlStream().items[0].floor.open'), false);
 
-  // Under default floorTail=0: floor head expands the newest 10 replies, and explicit jump / alert badge reveals only the target reply.
+  // With floorTail=0, the head expands the newest 10 replies and the alert badge reveals only the target reply.
   run(`
     HLP.config = { groups: [{ scope: 'settings', fields: [
       { key: 'chat.floorFoldAt', value: 1 },
@@ -8297,7 +8317,7 @@ test('replies that arrive while the person reads a floor never fold it', () => {
     ['m1', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'], 'replies arriving while reading stay open');
   nav.run('HL.topic.foldSeq = 10; hlStreamMarkDirty()');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
-    ['m1'], 'opened again later, default 1/0 folds the floor away completely');
+    ['m1', 'floor:omit:m1:0', 'r8', 'r9'], 'reopening with the defaults keeps the newest two replies');
   nav.run(`
     HLP.config = { groups: [{ scope: 'settings', fields: [
       { key: 'chat.floorFoldAt', value: 6 },
@@ -10425,9 +10445,10 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   // standalone msg_2 (lastSeq 2) comes before floor msg_1 (lastSeq 5), which starts folded by default.
   assert.equal(run('HL.topic.chatView'), 'floors');
   assert.equal(run('VM.hlTopicHead().timelineView'), false);
+  const folded = [['msg_2', false], ['msg_1', false], ['floor:omit:msg_1:0', false], ['msg_4', true], ['msg_5', true]];
   assert.deepEqual(
     json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
-    [['msg_2', false], ['msg_1', false]],
+    folded,
   );
   // Expanding the floor in-memory reveals its replies for this visit, and switching away & back re-folds it.
   run("A.hlFloorToggle({ mid: 'msg_1' })");
@@ -10444,7 +10465,7 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   await settlePanel();
   assert.deepEqual(
     json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
-    [['msg_2', false], ['msg_1', false]],
+    folded,
     'returning to the topic resets manual floor expansion and re-folds by config',
   );
 

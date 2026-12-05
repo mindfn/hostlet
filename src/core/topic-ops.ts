@@ -50,6 +50,8 @@ const topicAboutOutput = object({
 const topicCapsOutput = array(object({
   id: stringValue, title: stringValue, about: stringValue, group: stringValue, default: booleanValue,
   on: booleanValue, own: { type: ['boolean', 'null'] }, blockedByPlugin: booleanValue,
+  labels: array(stringValue), installed: booleanValue,
+  enable: object({ op: stringValue, args: { type: 'object', additionalProperties: true } }, ['op', 'args']),
 }, ['id', 'title', 'group', 'default', 'on', 'own']));
 const treeLogOutput = array(object({
   id: stringValue, at: numberValue, by: stringValue, topicId: stringValue,
@@ -118,12 +120,19 @@ export function topicOps(ctx: Ctx): void {
   };
   const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
   const parentOf = (value: string | null | undefined): string | null | undefined => (value === undefined ? undefined : value === null || value === ROOT || value === '' ? null : value);
-  const capsOf = async (id: string) => {
-    const contributed = (await ctx.runtime.serial('topic.caps', { topicId: id })).flat().filter((cap) => !cap.id.startsWith('plugin:'));
-    return [...new Map([...contributed, ...topics.pluginCaps()].map((cap) => [cap.id, cap])).values()];
+  const capMatches = (cap: Awaited<ReturnType<typeof topics.pluginCaps>>[number], query: string) => {
+    const text = [cap.id, cap.title, cap.about, cap.group, ...(cap.labels ?? [])].filter(Boolean).join('\n').toLowerCase();
+    return query.toLowerCase().split(/\s+/).every((term) => text.includes(term));
+  };
+  const capsOf = async (id: string, query?: string) => {
+    const contributed = (await ctx.runtime.serial('topic.caps', { topicId: id, ...(query ? { query } : {}) })).flat().filter((cap) => !cap.id.startsWith('plugin:'));
+    const caps = [...new Map([...contributed, ...topics.pluginCaps()].map((cap) => [cap.id, cap])).values()];
+    return query ? caps.filter((cap) => capMatches(cap, query)) : caps;
   };
   const capOn = (id: string, cap: Awaited<ReturnType<typeof capsOf>>[number]) =>
     !cap.blockedByPlugin && topics.uses(id, cap.id, cap.default);
+  const enableOf = (cap: Awaited<ReturnType<typeof capsOf>>[number]) => cap.enable
+    ?? (!cap.blockedByPlugin ? { op: 'topics.cap_set', args: { id: cap.id, on: true } } : undefined);
   /** What a topic has from where it sits in the tree: the directories it can work in and the capabilities that are on. */
   const given = async (id: string) => new Map([
     ...topics.refsOf(id).map((ref) => [`dir:${ref.path}`, `目录 ${ref.path}`] as const),
@@ -131,6 +140,27 @@ export function topicOps(ctx: Ctx): void {
   ]);
   const only = (a: Map<string, string>, b: Map<string, string>) =>
     [...a].filter(([key]) => !b.has(key)).map(([, label]) => label);
+  const capText = (cap: Awaited<ReturnType<typeof capsOf>>[number]) => {
+    const text = cap.labels?.length ? `${cap.title}(${cap.labels.join('/')})` : cap.title;
+    return [...text].length > 80 ? [...text].slice(0, 79).join('') + '…' : text;
+  };
+  const disabledText = async (id: string) => {
+    const caps = (await capsOf(id)).filter((cap) => cap.installed !== false && !cap.blockedByPlugin && !capOn(id, cap));
+    if (!caps.length) return undefined;
+    const first = caps.find((cap) => enableOf(cap));
+    const action = first && enableOf(first);
+    const suffix = (remaining: number) => `${remaining ? `、另有 ${remaining} 项` : ''}；查找 topics.caps({query:${JSON.stringify(first?.title ?? '')}})${action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : ''}`;
+    let text = '已装未启用：';
+    let included = 0;
+    for (const cap of caps) {
+      const candidate = `${text}${included ? '、' : ''}${capText(cap)}`;
+      if ([...`${candidate}${suffix(caps.length - included - 1)}`].length > 360) break;
+      text = candidate;
+      included++;
+    }
+    return `${text}${suffix(caps.length - included)}`;
+  };
+  ctx.hook('topic.context', async ({ topicId, opening }) => opening === true ? disabledText(topicId) : undefined);
   const lastTidy = new WeakMap<Topic, string>();
   const tidied = (topic: Topic, change: TreeChange, had?: Map<string, string>) => {
     // Remember the commit before any asynchronous capability lookup can let a later write pass it.
@@ -393,13 +423,25 @@ export function topicOps(ctx: Ctx): void {
     text: async (about: TopicAbout) => topicText(about, await ctx.runtime.serial('topic.context', { topicId: about.topic.id })),
   });
   op({
-    name: 'topics.caps', about: '一个主题可以启用或停用的东西（skill、MCP 服务、工具组和主题能力）：每一项现在开没开（on），和这个主题自己说的（own，没说过是 null，跟着上面的主题）。',
-    input: object({ id }, ['id']), output: topicCapsOutput, sdk: true,
+    name: 'topics.caps', about: '一个主题可以启用或停用的东西（skill、MCP 服务、工具组和主题能力）：每一项现在开没开（on），和这个主题自己说的（own，没说过是 null，跟着上面的主题）。query 按名称、用途或 labels 过滤，并附 installed 与启用入口；目录中的未安装包也可查到。',
+    input: object({ id, query: { type: 'string', description: '可选：能力名、用途关键词或静态 labels；只读过滤并附 installed / enable' } }, ['id']),
+    output: topicCapsOutput, sdk: true,
     http: ['GET', '/api/topics/:id/caps'], agent: true, topic: 'id', reach: 'any',
-    async run(args: { id: string }) {
+    async run(args: { id: string; query?: string }) {
       const found = need(args.id);
-      const caps = await capsOf(found.id);
-      return caps.map((cap) => ({ ...cap, on: capOn(found.id, cap), own: found.caps[cap.id] ?? null }));
+      const query = args.query?.trim() || undefined;
+      const caps = await capsOf(found.id, query);
+      return caps.map((cap) => {
+        const { labels, installed, enable, ...base } = cap;
+        const action = enableOf(cap);
+        return {
+          ...base, on: capOn(found.id, cap), own: found.caps[cap.id] ?? null,
+          ...(query ? {
+            ...(labels ? { labels } : {}), installed: installed !== false,
+            ...(action ? { enable: action } : {}),
+          } : {}),
+        };
+      });
     },
   });
   op({

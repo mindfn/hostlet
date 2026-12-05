@@ -130,29 +130,6 @@ test('Skill and MCP publish managed changes and Skill files are read on demand',
   await t.close();
 });
 
-test('MCP discovery includes configured services disabled for the topic without tool schemas', async () => {
-  const t = await testHost();
-  const topic = t.topics.create({ title: 'MCP discovery' });
-  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
-  await request(t, '/api/mcp', 'POST', { name: 'docs', target: 'https://example.test/mcp', description: 'Read project docs' });
-  await request(t, at(topic, 'caps'), 'PUT', { id: 'mcp:docs', on: false });
-  const caller = { topicId: topic.id, member };
-  const discovered = await t.host.runtime.get('entry').invoke('mcp.list', { discover: true }, caller) as {
-    host: { name: string; tools?: unknown }[];
-    external: { name: string; description: string; enabled: boolean; source: string; tools?: unknown }[];
-  };
-  const docs = discovered.external.find((server) => server.name === 'docs');
-  assert.deepEqual([docs?.description, docs?.enabled, docs?.source, docs?.tools], ['Read project docs', false, '全局', undefined]);
-  assert.ok(discovered.host.every((server) => server.tools === undefined));
-  const caps = await t.host.runtime.get('entry').invoke('topics.caps', { id: topic.id }, caller) as { id: string; on: boolean; own: boolean | null }[];
-  assert.deepEqual(caps.find((cap) => cap.id === 'mcp:docs'), {
-    id: 'mcp:docs', title: 'docs', group: '外部 MCP 服务', default: true, on: false, own: false, about: 'Read project docs',
-  });
-  const regular = await t.host.runtime.get('entry').invoke('mcp.list', {}, caller) as { host: { tools: unknown }[] };
-  assert.ok(regular.host.every((server) => Array.isArray(server.tools)), 'the default console-shaped response is unchanged');
-  await t.close();
-});
-
 test('Skill discovery rejects cleanup targets and dedupes identical global manifests', async () => {
   const t = await testHost();
   const root = testDirectory('skill-cleanup-targets-');

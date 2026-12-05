@@ -217,6 +217,16 @@ test('configured plugin catalogs are independent and can be disabled', async (t)
   const memberJson = JSON.stringify(memberReport);
   assert.doesNotMatch(memberJson, new RegExp(origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.doesNotMatch(memberJson, /\/bad|\/good|503/);
+  const discovered = await lab.host.runtime.get('entry').invoke('topics.caps', { id: topic.id, query: 'Local catalog' }, { member, topicId: topic.id }) as {
+    id: string; installed: boolean; on: boolean; enable: { op: string; args: unknown };
+  }[];
+  assert.equal(discovered.length, 1);
+  assert.deepEqual(discovered[0], {
+    id: 'catalog:@private/tools', title: 'Internal tools', about: 'Local catalog', group: '可安装插件', default: false,
+    on: false, own: null, installed: false,
+    enable: { op: 'host.plugin_install', args: { source: { kind: 'npm', package: '@private/tools' } } },
+  });
+  assert.deepEqual(await lab.host.runtime.get('entry').invoke('topics.caps', { id: topic.id, query: 'no such capability' }, { member, topicId: topic.id }), []);
   await set([]);
   assert.deepEqual(await get(), []);
   assert.deepEqual(

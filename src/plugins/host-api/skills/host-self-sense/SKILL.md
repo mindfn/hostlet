@@ -23,12 +23,11 @@ description: 需要只读自感知自身身份与宿主运行状态、查看主�
 
 ## 3. 发现宿主完整配置（只读，不改动开关）
 
-当前主题可能关闭了某些插件、Skill 或 MCP，导致它们未出现在本轮工具列表里。例行发现先用轻量清单核对「已安装 / 已配置」与「本主题可用」，不要把「工具列表没有」当成「宿主没有」；默认不读 Skill 正文、完整说明或工具 Schema。
+当前主题可能默认关闭或显式关闭了某些插件、Skill 或 MCP，导致它们未出现在本轮工具列表里。用户临时提到一个当前不可用的能力时，先只读核对「已安装 / 已配置」与「本主题可用」，不要把「工具列表没有」当成「宿主没有」。
 
-- **主题能力开关**：调 `topics.caps` 读取当前主题的 Skill、外部 MCP、平台工具组与可按主题关闭的插件。返回含 `on`（当前是否可用）、`own`（本主题覆写，`null` 为继承）与 `blockedByPlugin`（因所属插件关闭而不可用），包括已停用项。
-- **Skill（含被主题插件开关遮住的随包 Skill）**：调 `skills.list`，参数 `{ "discover": true }`。只返回名称、一句话用途、来源、`enabled` 与可选 `blockedByPlugin`；需要管理来源层级或路径时才省略 `discover`，需要按指引实际使用某个已启用 Skill 时才读其正文。
-- **MCP（含已配置但本主题关闭项）**：调 `mcp.list`，参数 `{ "discover": true }`。按当前主题返回有效外部 MCP 与平台工具组的名称、用途和启停状态，不返回工具 Schema；需要来源冲突详情时再查 `mcp.topic_sources`，需要控制台完整工具清单时才省略 `discover`。
-- **插件状态与可见配置**：调 `host.plugins` 列出全部核心、内置与外部插件的状态、来源与覆盖标记（`overrides`），包括全局停用或启动失败的已安装插件；调 `host.plugin_detail` 查看单个插件的状态、清单摘要与 `hasConfig`。需要查看具体非密钥配置字段时，调 `host.config` 查询 `plugin:<id>` 作用域。
+- **统一能力查询**：调 `topics.caps`，参数 `{ "query": "能力名或口语用途" }`。它按 `id`、`title`、`about` 与静态 `labels` 检索插件、Skill、外部 MCP 和工具组，返回 `on`、`own`、`blockedByPlugin`、`installed` 与 `enable`。`installed: true` 且 `on: false` 是已装/已配置但本题关闭；`blockedByPlugin: true` 要先启用所属插件；`installed: false` 是目录中的未安装包，`enable` 给出对应的 `topics.cap_set` 或 `host.plugin_install` 操作。该查询不进入 `memory_search`，也不返回工具 Schema。
+- **首屏与调用兜底**：新会话首屏的「已装未启用」一行只用于提醒，不要每轮例行盘点。误调未启用能力时，错误会直接给出可执行启用操作；只有用户确认后才改开关或提请安装。
+- **详细状态与来源**：需要全局插件运行状态、覆盖标记或失败原因时调 `host.plugins` / `host.plugin_detail`；需要 Skill 路径与覆盖层级时调 `skills.list`，需要外部 MCP 全局定义和完整工具清单时调 `mcp.list`，需要来源冲突时调 `mcp.topic_sources`。这些详细查询不是首轮发现的前置步骤。
 
 ## 4. 发现官方与社区可安装插件（只读）
 

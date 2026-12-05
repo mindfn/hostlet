@@ -64,7 +64,7 @@ export interface Plugin {
   /** Core plugins cannot be unloaded while the host runs. */
   core?: boolean;
   /** Per-topic switch resolved from the package declaration and its installation source. */
-  topicSwitch?: boolean;
+  topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   start(ctx: Ctx): void | Promise<void>;
   stop?(opts: { force: boolean }): void | Promise<void>;
 }
@@ -78,6 +78,7 @@ export interface PluginInfo {
   caution?: string;
   core: boolean;
   topicSwitch?: true;
+  topicCap?: { default?: boolean; labels?: string[] };
   state: 'waiting' | 'started' | 'failed' | 'stopped';
   needs: string[];
   waitingFor: string[];
@@ -356,6 +357,7 @@ export class Runtime {
       ...(entry.plugin.caution ? { caution: entry.plugin.caution } : {}),
       core: entry.plugin.core ?? false,
       ...(!entry.plugin.core && entry.plugin.topicSwitch ? { topicSwitch: true } : {}),
+      ...(!entry.plugin.core && typeof entry.plugin.topicSwitch === 'object' ? { topicCap: entry.plugin.topicSwitch } : {}),
       state: entry.state,
       needs: entry.plugin.needs ?? [],
       waitingFor: entry.state === 'waiting' ? (entry.plugin.needs ?? []).filter((n) => !this.services.has(n)) : [],
