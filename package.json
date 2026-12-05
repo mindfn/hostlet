@@ -1,6 +1,6 @@
 {
   "name": "hostlet",
-  "version": "0.1.0-alpha.4",
+  "version": "0.1.0-alpha.5",
   "description": "No more stray chats. Just Topics. A local multi-agent CLI host around topics, artifacts, and pluggable workbenches.",
   "license": "MIT",
   "author": "mindfn",
