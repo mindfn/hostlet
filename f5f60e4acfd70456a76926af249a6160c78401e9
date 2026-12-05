@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx9r184x7fc3227e",
+  "plan": "plan_mx9pob1m932ac0ff",
+  "commit": "f5f60e4acfd70456a76926af249a6160c78401e9",
+  "intent": "64cb0c38ce82bcfe917abf26",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796435384182,
+      "turnId": "turn_mx9r18fj2b49d9f0",
+      "approved": true,
+      "text": "独立复核通过。f5f60e4 基于 e737317 可快进，变基前两笔补丁等价，改动限于 MCP 客户端及测试。之前的 5 个失败用例全部通过：无效 URL 始终只尝试一次，同一外层码下的不同底层原因、9 个不同错误码，以及触发重试的嵌套 ECONNRESET 均能从诊断里读到。类型检查、空目录启动通过，宿主全量 1253 通过、1 跳过、0 失败，SDK 8/8。[诊断复测](res:topic/top_mwu4uayuf1c195ba/tmp/review-f5f60e4-diagnostics.log) · [全量](res:topic/top_mwu4uayuf1c195ba/tmp/review-f5f60e4-full.log)\n\n在 e737317 的隔离宿主覆盖安装候选后，JSON 和 SSE 握手响应体中断各触发一次重试，重试使用新的请求编号，未沿用中断会话。探测、业务调用和初始化通知中途断开时，上游各只收到一次；卸载覆盖后恢复随包行为，主题 MCP 配置保留。[隔离宿主](res:topic/top_mwu4uayuf1c195ba/tmp/review-f5f60e4-overlay.log)",
+      "values": {
+        "tests": "passed",
+        "highlight": "先遍历 cause 与 AggregateError.errors，再按错误码合并重复地址。独立用例确认调用者能看到实际触发重试的底层码。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1254",
+    "ℹ pass 1253",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
