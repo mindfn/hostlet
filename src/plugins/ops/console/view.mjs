@@ -1,7 +1,7 @@
 /* dashboard-view.mjs */
 const dashboardView = (() => {
 return function (ui) {
-  const activeTopic = () => ui.shown('ops.topic') ? plugTopicId() : '';
+  const activeTopic = () => ui.shown('ops.topic') ? (ui.route().topicId || '') : '';
   const selectedTab = { global: 'usage', topic: 'usage' };
 
   return {
@@ -20,7 +20,7 @@ return function (ui) {
     actions: {
       tab({ v }) {
         selectedTab[ui.shown('ops') ? 'global' : 'topic'] = v;
-        render(true);
+        ui.render();
       },
     },
   };
@@ -40,14 +40,14 @@ return function (ui) {
   const periods = ['today', 'last7', 'last30', 'custom'];
   const fields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'cacheHitRate'];
   const chartLimit = 7;
-  const dashboard = () => vmRead('plugin:ops/dashboard');
+  const dashboard = () => ui.vm('plugin:ops/dashboard');
   const searchKey = context => context?.topicId ? topicSearch : globalSearch;
-  const state = key => labelSearchValue(key, { defaultScope: false });
+  const state = key => ui.search.value(key, { defaultScope: false });
   let groupBy = 'client', period = 'last7', range = { period }, draft = { from: '', to: '' };
   let active, result, error = '', loading = true, request = 0, lastQuery = '', filterTopic = '';
 
   const label = (dimension, option) => option.label || (dimension === 'member'
-    ? hlIdentity(option.id)?.name || ui.t('deletedMember') : ui.t(dimension === 'client' ? 'unknownClient' : 'unknownModel'));
+    ? ui.identity(option.id)?.name || ui.t('deletedMember') : ui.t(dimension === 'client' ? 'unknownClient' : 'unknownModel'));
   const validDates = () => Boolean(draft.from && draft.to && draft.from <= draft.to);
   function read(force = false) {
     if (!active) return;
@@ -59,12 +59,12 @@ return function (ui) {
       } else query.set(params[cond.type], cond.id);
     }
     const queryString = query.toString();
-    if (!force && queryString === lastQuery) { render(true); return; }
+    if (!force && queryString === lastQuery) { ui.render(); return; }
     lastQuery = queryString;
     const reading = ++request;
     loading = true;
     error = '';
-    render(true);
+    ui.render();
     void ui.request('GET', '/api/ops/usage?' + queryString).then(data => {
       if (reading !== request) return;
       result = data;
@@ -74,7 +74,7 @@ return function (ui) {
     }).finally(() => {
       if (reading !== request || ui.signal.aborted) return;
       loading = false;
-      render(true);
+      ui.render();
     });
   }
 
@@ -84,7 +84,7 @@ return function (ui) {
       if (context?.topicId && context.topicId !== filterTopic) {
         filterTopic = context.topicId;
         const relative = state(topicSearch).conds.find(relativeTopic);
-        labelSearchClear(topicSearch);
+        ui.search.clear(topicSearch);
         if (relative) state(topicSearch).conds.push(relative);
       }
       const next = context?.tab === 'usage' ? context : null;
@@ -107,14 +107,14 @@ return function (ui) {
         if (period === 'custom') {
           const selected = result?.range;
           draft = { from: selected?.from ?? '', to: selected?.to ?? '' };
-          render(true);
+          ui.render();
           return;
         }
         range = { period };
         read();
       },
-      from(event) { draft.from = event.target.value; render(true); },
-      to(event) { draft.to = event.target.value; render(true); },
+      from(event) { draft.from = event.target.value; ui.render(); },
+      to(event) { draft.to = event.target.value; ui.render(); },
     },
     actions: {
       reload() { read(true); },
@@ -127,7 +127,7 @@ return function (ui) {
       drill({ dimension, id }) {
         const next = drillDimensions[drillDimensions.indexOf(dimension) + 1];
         if (dimension !== 'day' && next) groupBy = next;
-        A.labelSearchPick({ key: searchKey(active), type: dimension, id });
+        ui.search.pick({ key: searchKey(active), type: dimension, id });
       },
       back({ level }) {
         groupBy = drillDimensions[level + 1];
@@ -210,7 +210,7 @@ return function (ui) {
         };
       },
     },
-    dispose() { labelSearchClear(globalSearch); labelSearchClear(topicSearch); },
+    dispose() { ui.search.clear(globalSearch); ui.search.clear(topicSearch); },
   };
 }
 
@@ -298,21 +298,21 @@ return function (ui, collection) {
   }
   const unsubscribe = collection?.subscribe(applyCapture) ?? (() => {});
   applyCapture();
-  const shown = () => vmRead('plugin:ops/dashboard')?.tab === 'performance';
+  const shown = () => ui.vm('plugin:ops/dashboard')?.tab === 'performance';
   async function read() {
     const revision = ++request;
     data = presentation = undefined; failure = ''; selected = '';
-    render(true);
+    ui.render();
     try {
       const result = await get('metrics?' + new URLSearchParams({ kind, window }), ui.signal);
       if (revision === request && !ui.signal.aborted) data = result;
     } catch (error) {
       if (revision === request && !ui.signal.aborted) failure = error.message;
-    } finally { if (revision === request && !ui.signal.aborted) render(true); }
+    } finally { if (revision === request && !ui.signal.aborted) ui.render(); }
   }
 
   function model() {
-    const lang = ui.lang(), canInspect = typeof A['plugin:ops/traceInspect'] === 'function';
+    const lang = ui.lang(), canInspect = ui.hasAction('plugin:ops/traceInspect');
     if (presentation && presentation.data === data && presentation.selected === selected &&
       presentation.lang === lang && presentation.canInspect === canInspect) return presentation.vm;
     const options = values => values.map(v => ({ v, label: t('metrics.' + v) }));
@@ -341,7 +341,7 @@ return function (ui, collection) {
       rows: data.groups.map(g => ({ label: name(g), open: { act: ui.key('choose'), args: { id: groupId(g) } },
         cells: [{ text: String(g.count) }, ...(draws ? [{ text: String(g.redraws) }] : []),
           p(g.p95, g.count, 20), p(g.p99, g.count, 100), { text: comparison(g.reference) },
-          { text: g.last - g.first < 1000 ? ms(g.last - g.first) : durText((g.last - g.first) / 1000),
+          { text: g.last - g.first < 1000 ? ms(g.last - g.first) : ui.formatDuration((g.last - g.first) / 1000),
             tip: interval(g.first, g.last) }] })) };
     vm.slowTitle = t('metrics.slowTitle', name(pick));
     vm.samples = { label: vm.slowTitle,
@@ -354,7 +354,7 @@ return function (ui, collection) {
   }
   return {
     models: { recent: model },
-    actions: { refresh: read, choose({ id }) { selected = id; render(true); } },
+    actions: { refresh: read, choose({ id }) { selected = id; ui.render(); } },
     changes: {
       kind(e) { kind = e.target.value; return read(); },
       window(e) { window = e.target.value; return read(); },
@@ -437,7 +437,7 @@ function capture(ui) {
     observer.observe({ type, buffered });
     observers.push(observer);
   }
-  if (!START_BOOT) {
+  if (!ui.isBooting()) {
     observe('navigation', true, e => {
       const s = makeSpan('browser.navigation', { responseStartMs: e.responseStart, domInteractiveMs: e.domInteractive }, undefined, performance.timeOrigin + e.startTime);
       finish(s, s.start + e.duration);
@@ -550,7 +550,7 @@ return function (ui, collection) {
   const unsubscribe = collection?.subscribe(applyCapture) ?? (() => {});
   applyCapture();
   const t = ui.t;
-  const shown = () => vmRead('plugin:ops/dashboard')?.tab === 'performance';
+  const shown = () => ui.vm('plugin:ops/dashboard')?.tab === 'performance';
   let active = false, kind = 'request', list, selected = '', rows = [], revision = 0, missingSample = false;
   const current = n => n === revision && !ui.signal.aborted;
   async function show(pick, n) {
@@ -558,7 +558,7 @@ return function (ui, collection) {
     if (!current(n)) return;
     selected = pick ? recordKey(pick) : '';
     rows = waterfall(spans, t);
-    render(true);
+    ui.render();
   }
   async function read(id, n) {
     missingSample = false;
@@ -606,7 +606,7 @@ return function (ui, collection) {
           list = server ? [{ ...server, root, start: first.start, duration: first.duration }] : [];
           selected = server ? trace : '';
           rows = waterfall(spans, t);
-          render(true);
+          ui.render();
           requestAnimationFrame(() => Array.from(document.querySelectorAll('[data-view="trace.waterfall"] .section-head'))
             .find(el => !el.closest('.layer-covered') && el.getClientRects().length)?.scrollIntoView({ block: 'start' }));
         });
@@ -652,7 +652,7 @@ export default function (ui) {
       loaded = true;
       const fields = Object.fromEntries((projection.groups[0]?.fields || []).map(field => [field.key, field.value]));
       collection.set(fields);
-      render(true);
+      ui.render();
     }, error => { if (!ui.signal.aborted) ui.fail(error); });
   }
   readCollection();

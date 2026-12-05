@@ -5,20 +5,24 @@ export default function (ui) {
   let hlTerminal;
 
   function hlTerminalShown() {
-    if (S.dialog?.commandTerminal) return S.dialog.commandTerminal.path;
-    if (ui.shown('terminal') && hlView('terminal', hlEffectiveMain() === 'terminal' ? 'main' : 'panel', HL.topic.id)) return '/api/topics/' + encodeURIComponent(HL.topic.id) + '/terminal';
+    const cmd = ui.dialogState()?.commandTerminal;
+    if (cmd) return cmd.path;
+    const tid = ui.topic()?.id;
+    if (tid && ui.shown('terminal') && ui.viewVisible('terminal', ui.effectiveMain() === 'terminal' ? 'main' : 'panel', tid)) {
+      return '/api/topics/' + encodeURIComponent(tid) + '/terminal';
+    }
   }
 
   models.hlTerminal = function () {
     const t = hlTerminal?.path === hlTerminalShown() ? hlTerminal : null;
     const state = t?.state || 'checking';
-    const message = state === 'connected' ? tc('wsTerminal.connected')
-      : state === 'empty' || state === 'disconnected' ? tc('wsTerminal.disconnected')
-      : t?.message || tc('wsTerminal.' + state);
+    const message = state === 'connected' ? ui.tc('wsTerminal.connected')
+      : state === 'empty' || state === 'disconnected' ? ui.tc('wsTerminal.disconnected')
+      : t?.message || ui.tc('wsTerminal.' + state);
     return {
       message: message, screen: t?.screen,
       tone: state === 'connected' ? 'ok' : null,
-      canOpen: !S.dialog?.commandTerminal && (state === 'empty' || state === 'ended'), canAttach: state === 'disconnected', canClose: state === 'connected',
+      canOpen: !ui.dialogState()?.commandTerminal && (state === 'empty' || state === 'ended'), canAttach: state === 'disconnected', canClose: state === 'connected',
     };
   };
 
@@ -34,7 +38,7 @@ export default function (ui) {
     const prior = hlTerminal;
     hlTerminal = undefined;
     prior?.controller.abort();
-    if (prior?.screen) ioSend('terminal:detach', { id: prior.screen.id });
+    if (prior?.screen) ui.emit('terminal:detach', { id: prior.screen.id });
   }
   function hlTerminalLost(t, error) {
     if (t !== hlTerminal || t.controller.signal.aborted || t.state === 'ended') return;
@@ -42,21 +46,21 @@ export default function (ui) {
     t.state = 'disconnected';
     t.message = error?.message;
     if (t.screen) t.screen.status = 'disconnected';
-    hlDrawSoon();
+    ui.drawSoon();
   }
   function hlTerminalFrame(t, frame) {
     if (frame.type === 'ready') {
-      t.screen = { label: S.dialog?.commandTerminal?.title || tc('wsTerminal.mine'), id: frame.attachment, mine: true, status: 'connected', output: frame.output, focus: t.focus };
+      t.screen = { label: ui.dialogState()?.commandTerminal?.title || ui.tc('wsTerminal.mine'), id: frame.attachment, mine: true, status: 'connected', output: frame.output, focus: t.focus };
       t.state = 'connected';
-      render(true);   /* Register the screen before consuming any output frames in this chunk. */
+      ui.render();   /* Register the screen before consuming any output frames in this chunk. */
     } else if (frame.type === 'output') {
-      ioSend('terminal:output', { id: t.screen.id, data: frame.data });
+      ui.emit('terminal:output', { id: t.screen.id, data: frame.data });
     } else if (frame.type === 'exit') {
-      t.message = t.state === 'closing' ? tc('wsTerminal.ended') : frame.signal ? tc('wsTerminal.signal', frame.signal) : tc('wsTerminal.exitCode', frame.code);
+      t.message = t.state === 'closing' ? ui.tc('wsTerminal.ended') : frame.signal ? ui.tc('wsTerminal.signal', frame.signal) : ui.tc('wsTerminal.exitCode', frame.code);
       t.state = t.screen.status = 'ended';
-      hlDrawSoon();
-      const command = S.dialog?.commandTerminal;
-      if (command?.path === t.path) command.onExit?.(frame)?.catch(hlFail);
+      ui.drawSoon();
+      const command = ui.dialogState()?.commandTerminal;
+      if (command?.path === t.path) command.onExit?.(frame)?.catch(ui.fail);
     }
   }
   async function hlTerminalRead(t, open) {
@@ -65,7 +69,7 @@ export default function (ui) {
     if (t !== hlTerminal) return;
     if (response.status === 204) {
       t.state = 'empty';
-      hlDrawSoon();
+      ui.drawSoon();
       return;
     }
     const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -87,13 +91,13 @@ export default function (ui) {
     hlTerminalRelease();
     const t = hlTerminal = { path: path,
       focus: focus, state: open ? 'opening' : 'checking', controller: new AbortController(), pending: Promise.resolve() };
-    hlDrawSoon();
+    ui.drawSoon();
     hlTerminalRead(t, open).catch(function (error) { hlTerminalLost(t, error); });
   }
   function update() {
     const id = hlTerminalShown();
     if (id === hlTerminal?.path) return;
-    if (id) hlTerminalConnect(id, false, !!S.dialog?.commandTerminal);
+    if (id) hlTerminalConnect(id, false, !!ui.dialogState()?.commandTerminal);
     else hlTerminalRelease();
   }
 
@@ -101,7 +105,7 @@ export default function (ui) {
     const id = hlTerminalShown();
     if (!id) return;
     const t = hlTerminal;
-    if (t?.state === 'connected') { ioSend('terminal:focus', { id: t.screen.id }); return; }
+    if (t?.state === 'connected') { ui.emit('terminal:focus', { id: t.screen.id }); return; }
     if (t?.state !== 'opening' && t?.state !== 'closing') hlTerminalConnect(id, true, true);
   };
   actions.hlTerminalAttach = function () {
@@ -112,7 +116,7 @@ export default function (ui) {
     const t = hlTerminal;
     if (t?.state !== 'connected' || hlTerminalShown() !== t.path) return;
     t.state = t.screen.status = 'closing';
-    hlDrawSoon();
+    ui.drawSoon();
     hlTerminalRequest(t, 'close', { attachment: t.screen.id }).catch(function (error) { hlTerminalLost(t, error); });
   };
   function hlTerminalSend(id, op, commands) {
@@ -134,7 +138,7 @@ export default function (ui) {
   unbind.push(ui.io('terminal:error', function (e) {
     if (hlTerminal?.screen?.id !== e.id) return;
     hlTerminal.screen = null;
-    ioSend('terminal:detach', { id: e.id });
+    ui.emit('terminal:detach', { id: e.id });
     hlTerminalLost(hlTerminal, e.error);
   }));
 
@@ -146,7 +150,7 @@ export default function (ui) {
     link.rel = 'stylesheet'; link.href = '/terminal/lib/css/xterm.css';
     const style = new Promise(function (resolve, reject) {
       link.onload = resolve;
-      link.onerror = function () { reject(new Error(tc('wsTerminal.assetsError'))); };
+      link.onerror = function () { reject(new Error(ui.tc('wsTerminal.assetsError'))); };
     });
     document.head.appendChild(link);
     const asset = function (path) { return new URL('/terminal/lib/' + path, location.origin).href; };
@@ -164,15 +168,14 @@ export default function (ui) {
         onData: function (fn) { term.onData(fn); }, onResize: function (fn) { term.onResize(fn); }, dispose: function () { term.dispose(); } };
     });
   }
-  const before = PLATFORM.terminal;
-  PLATFORM.terminal = webTerminal;
+  const releaseTerminal = ui.registerTerminal(webTerminal);
   return {
     models, actions, update, select: actions.hlTerminalOpen,
     dispose() {
       hlTerminalRelease();
       unbind.forEach(function (release) { release(); });
       stylesheet?.remove();
-      PLATFORM.terminal = before;
+      releaseTerminal();
     }
   };
 }

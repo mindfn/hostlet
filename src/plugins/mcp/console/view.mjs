@@ -1,6 +1,6 @@
 export default function (ui) {
   const t = ui.t;
-  const source = hlSourceChoiceView(ui, {
+  const source = ui.sourceChoices({
     model: 'hlMcpSources',
     openAction: 'hlMcpOpen',
     pickAction: 'hlMcpPick',
@@ -27,7 +27,7 @@ export default function (ui) {
     if (state.reading) return state.reading;
     state.reading = ui.request('GET', '/api/mcp').then(function (r) {
       state.data = r;
-      render(true);
+      ui.render();
       return r;
     }).finally(function () { state.reading = null; });
     return state.reading;
@@ -52,21 +52,21 @@ export default function (ui) {
     return n ? t('paramCount', n) : t('paramNone');
   }
   function items() {
-    const sep = tc('hl.common.sepList');
+    const sep = ui.tc('hl.common.sepList');
     const m = state.data || { host: [], external: [] };
     return m.external.map(function (s) {
       const names = s.env || s.headers || [], busy = state.probing === s.name;
-      return { key: 'm:' + s.name, name: s.name, group: t('mcpGroupUser'), title: s.name, sub: s.description || tc('hl.common.noDescPlain'), on: s.enabled, canToggle: true, editable: true, switchLabel: t('defaultNewTopic'),
+      return { key: 'm:' + s.name, name: s.name, group: t('mcpGroupUser'), title: s.name, sub: s.description || ui.tc('hl.common.noDescPlain'), on: s.enabled, canToggle: true, editable: true, switchLabel: t('defaultNewTopic'),
         parts: [
           { title: t('secConn'), rows: [
             { key: 'name', title: t('fldName'), sub: s.name }, { key: 'kind', title: t('fldTransport'), sub: s.url ? 'HTTP' : 'STDIO' },
             s.url ? { key: 'url', title: t('fldUrl'), sub: s.url } : { key: 'cmd', title: t('fldCmd'), sub: s.target },
-            { key: 'env', title: t(s.url ? 'fldHeaders' : 'fldEnv'), sub: names.length ? names.join(sep) : tc('hl.common.noneWord') },
-            { key: 'about', title: t('fldAbout'), sub: s.description || tc('hl.common.noneWord') }] },
+            { key: 'env', title: t(s.url ? 'fldHeaders' : 'fldEnv'), sub: names.length ? names.join(sep) : ui.tc('hl.common.noneWord') },
+            { key: 'about', title: t('fldAbout'), sub: s.description || ui.tc('hl.common.noneWord') }] },
           { title: t('secTools'), action: { label: t(busy ? 'probing' : 'probe'), busy: busy, name: s.name }, empty: t(busy ? 'probeEmptyBusy' : s.tools ? 'probeEmptyNone' : 'probeEmptyIdle'),
             rows: (s.tools || []).map(function (tool) { return { key: 't:' + tool.name, title: tool.name, sub: tool.description, state: toolCount(tool.inputSchema), act: ui.key('hlMcpTool'), mcp: 'm:' + s.name, tool: tool.name }; }) },
-          { title: t('secWho'), rows: [{ key: 'default', title: t('whoDefault'), state: tc(s.enabled ? 'hl.common.enabled' : 'hl.common.disabledOpt') }]
-            .concat((s.topics || []).map(function (topic) { return { key: 'topic:' + topic.id, title: topic.title, sub: t('whoTopicSub'), state: tc(topic.on ? 'hl.common.enabled' : 'hl.common.disabledOpt'), go: 'chat-' + topic.id }; })) }] };
+          { title: t('secWho'), rows: [{ key: 'default', title: t('whoDefault'), state: ui.tc(s.enabled ? 'hl.common.enabled' : 'hl.common.disabledOpt') }]
+            .concat((s.topics || []).map(function (topic) { return { key: 'topic:' + topic.id, title: topic.title, sub: t('whoTopicSub'), state: ui.tc(topic.on ? 'hl.common.enabled' : 'hl.common.disabledOpt'), go: 'chat-' + topic.id }; })) }] };
     }).concat(m.host.map(function (s) {
       const busy = state.probing === s.server, sources = s.sources || [];
       const singlePlugin = sources.length === 1 && sources[0].plugin ? sources[0] : null;
@@ -86,8 +86,8 @@ export default function (ui) {
               const st = [sources.length > 1 && tool.source ? tool.source.title : '', toolCount(tool.inputSchema)].filter(Boolean).join(' · ');
               return { key: 't:' + tool.name, title: tool.name, sub: tool.description, state: st, act: ui.key('hlMcpTool'), mcp: 'h:' + s.server, tool: tool.name };
             }) },
-          { title: t('secWho'), rows: [{ key: 'default', title: t('whoDefault'), state: tc('hl.common.enabled') }]
-            .concat((s.topics || []).map(function (topic) { return { key: 'topic:' + topic.id, title: topic.title, sub: t('whoTopicSub'), state: tc(topic.on ? 'hl.common.enabled' : 'hl.common.disabledOpt'), go: 'chat-' + topic.id }; })) }] };
+          { title: t('secWho'), rows: [{ key: 'default', title: t('whoDefault'), state: ui.tc('hl.common.enabled') }]
+            .concat((s.topics || []).map(function (topic) { return { key: 'topic:' + topic.id, title: topic.title, sub: t('whoTopicSub'), state: ui.tc(topic.on ? 'hl.common.enabled' : 'hl.common.disabledOpt'), go: 'chat-' + topic.id }; })) }] };
     }));
   }
   function page() {
@@ -108,14 +108,14 @@ export default function (ui) {
   function pick(d) {
     state.sel = d.k;
     history.replaceState(null, '', '#mcp/' + encodeURIComponent(d.k.slice(2)));
-    render(true);
+    ui.render();
     d.after?.();
   }
 
   const actions = {
     hlMcpRow(d) {
       if (d.t) return actions.hlMcpTool(d);
-      if (d.a) return A.hlGo({ a: d.a });
+      if (d.a) return ui.go(d.a);
     },
     hlMcpPagePick: pick,
     hlMcpRowToggle(d) {
@@ -125,21 +125,21 @@ export default function (ui) {
     },
     hlMcpEdit(d) {
       const cur = d.name ? state.data.external.find(function (s) { return s.name === d.name; }) : null, names = cur ? (cur.env || cur.headers || []) : [];
-      ui.dialog({ title: cur ? t('editTitle', cur.name) : t('addTitle'), ok: tc('hl.common.save'), danger: false,
+      ui.dialog({ title: cur ? t('editTitle', cur.name) : t('addTitle'), ok: ui.tc('hl.common.save'), danger: false,
         fields: [
-          { id: 'hl-mcp-name', label: tc('hl.common.name'), value: cur ? cur.name : '', req: true, placeholder: 'docs', help: t('nameHelp') },
+          { id: 'hl-mcp-name', label: ui.tc('hl.common.name'), value: cur ? cur.name : '', req: true, placeholder: 'docs', help: t('nameHelp') },
           { id: 'hl-mcp-target', label: t('targetLabel'), value: cur ? cur.target : '', req: true, placeholder: t('targetPh'), help: t('targetHelp') },
           { id: 'hl-mcp-about', label: t('fldAbout'), value: cur ? (cur.description || '') : '', placeholder: t('aboutPh') },
-          { id: 'hl-mcp-env', label: t('envLabel'), area: true, rows: 3, value: '', placeholder: names.length ? t('envKeepPh', names.join(tc('hl.common.sepList'))) : t('envNewPh'), help: t('envHelp') }],
+          { id: 'hl-mcp-env', label: t('envLabel'), area: true, rows: 3, value: '', placeholder: names.length ? t('envKeepPh', names.join(ui.tc('hl.common.sepList'))) : t('envNewPh'), help: t('envHelp') }],
         on: function () {
-          const name = val('hl-mcp-name'), target = val('hl-mcp-target'), env = val('hl-mcp-env', true); if (!name || !target) return false;
-          const body = { name: name, target: target, description: val('hl-mcp-about') }; if (env.trim() || !cur) body.env = env;
-          return hlSave(ui.request('POST', '/api/mcp', body));
+          const name = ui.val('hl-mcp-name'), target = ui.val('hl-mcp-target'), env = ui.val('hl-mcp-env', true); if (!name || !target) return false;
+          const body = { name: name, target: target, description: ui.val('hl-mcp-about') }; if (env.trim() || !cur) body.env = env;
+          return ui.save(ui.request('POST', '/api/mcp', body));
         } });
     },
     hlMcpProbe(d) {
-      state.probing = d.name; render(true);
-      ui.request('POST', '/api/mcp/' + encodeURIComponent(d.name) + '/probe').then(function (r) { toast(t('probeOk', r.tools.length)); }, ui.fail).then(function () { state.probing = ''; return readMcp(); });
+      state.probing = d.name; ui.render();
+      ui.request('POST', '/api/mcp/' + encodeURIComponent(d.name) + '/probe').then(function (r) { ui.toast(t('probeOk', r.tools.length)); }, ui.fail).then(function () { state.probing = ''; return readMcp(); });
     },
     hlMcpTool(d) {
       const m = state.data || { host: [], external: [] }, isHost = d.k && d.k.indexOf('h:') === 0, serverName = (d.k || '').slice(2);
@@ -153,7 +153,7 @@ export default function (ui) {
       ui.dialog({
         kind: 'hlMcpTool', title: serverName + ' · ' + tool.name, wide: true,
         args: {
-          description: tool.description || tc('hl.common.noDesc'),
+          description: tool.description || ui.tc('hl.common.noDesc'),
           meta: meta,
           params: params,
           hasParams: params.length > 0,
@@ -163,11 +163,11 @@ export default function (ui) {
       });
     },
     hlMcpRemove(d) {
-      ui.dialog({ title: t('delTitle', d.name), text: t('delText'), ok: tc('hl.common.delete'), on: function () { return hlSave(ui.request('DELETE', '/api/mcp/' + d.name)); } });
+      ui.dialog({ title: t('delTitle', d.name), text: t('delText'), ok: ui.tc('hl.common.delete'), on: function () { return ui.save(ui.request('DELETE', '/api/mcp/' + d.name)); } });
     }
   };
   const inputs = {
-    hlMcpQ(e) { state.q = e.target.value; render(true); }
+    hlMcpQ(e) { state.q = e.target.value; ui.render(); }
   };
 
   const sourceEvents = source.events || {};
@@ -175,9 +175,9 @@ export default function (ui) {
     d = d || {};
     sourceEvents['mcp.changed']?.(d);
     if (ui.shown?.('mcp')) readMcp().catch(ui.fail);
-    const id = HL.topic?.id;
-    if (id && (!d.topicId || hlTopicPath(id).some(function (topic) { return topic.id === d.topicId; }))) {
-      if (d.kind !== 'overridden' || id !== d.topicId) hlAboutRead(id);
+    const id = ui.topic()?.id;
+    if (id && (!d.topicId || ui.topicPath(id).some(function (topic) { return topic.id === d.topicId; }))) {
+      if (d.kind !== 'overridden' || id !== d.topicId) ui.refreshTopicAbout(id);
     }
   }
   return {
@@ -198,7 +198,7 @@ export default function (ui) {
         if (context.live && !context.live()) return;
         const target = items().find(function (row) { return row.key === 'm:' + name; }) || items().find(function (row) { return row.name === name; });
         if (target) pick({ k: target.key, after: context.after });
-        else toast(tc('hl.boot.linkCannotOpen'));
+        else ui.toast(ui.tc('hl.boot.linkCannotOpen'));
       };
       if (state.data) choose();
       else readMcp().then(choose, ui.fail);

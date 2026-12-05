@@ -6,16 +6,16 @@ export default function (ui) {
       if (reading !== request) return;
       status = result;
       error = '';
-      render(true);
+      ui.render();
     }, failure => {
       if (reading !== request || ui.signal.aborted) return;
       error = failure.message;
-      render(true);
+      ui.render();
     });
   }
   return {
     update() {
-      const active = vmRead('plugin:ops/dashboard')?.tab === 'performance';
+      const active = ui.vm('plugin:ops/dashboard')?.tab === 'performance';
       if (active === shown) return;
       shown = active;
       if (active) read();
@@ -35,8 +35,8 @@ export default function (ui) {
           ],
           hasItems: status.items.length > 0,
           items: status.items.map(item => ({
-            id: item.replyId, topic: hlTopic(item.topicId)?.title ?? item.topicId,
-            sub: [hlMember(item.memberId)?.name ?? item.memberId, time(item.failedAt), item.reason].filter(Boolean).join(' · '),
+            id: item.replyId, topic: ui.topicById(item.topicId)?.title ?? item.topicId,
+            sub: [ui.member(item.memberId)?.name ?? item.memberId, time(item.failedAt), item.reason].filter(Boolean).join(' · '),
             address: 'chat-' + item.topicId + '/' + item.replyId,
           })),
         };

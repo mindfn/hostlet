@@ -427,11 +427,7 @@ test('the schedule uses shared search and a mode select, with tasks above the se
 test('the selected day shows finished runs while the task list shows the next execution', async () => {
   const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
   const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
-    store: { get: (_key: string, value: string) => value },
-    labelSearchValue: () => ({}),
     document: { addEventListener() {} },
-    hm: () => '09:00',
-    render() {},
   });
   const now = Date.now(), date = ymd(new Date(now));
   const operation = { op: 'channel.send', at: now, due: now };
@@ -439,6 +435,12 @@ test('the selected day shows finished runs while the task list shows the next ex
     t: (key: string) => key,
     key: (action: string) => action,
     fail: assert.fail,
+    render() {},
+    store: { get: (_key: string, value: string) => value, set() {} },
+    search: { value: () => ({}), clear() {}, pick() {} },
+    formatHm: () => '09:00',
+    topicRef: () => null,
+    route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
     async request(_method: string, path: string) {
       if (path.startsWith('/api/schedule/tasks?')) {
         return [{ ...operation, id: 'task_1', enabled: true, next: now + 3_600_000, when: { kind: 'once' } }];
@@ -1651,18 +1653,19 @@ test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, app
 test('schedule console view displays conditional notify summaries and silent/matched run status', async () => {
   const source = readFileSync(new URL('../src/plugins/schedule/console/view.mjs', import.meta.url), 'utf8');
   const install = runInNewContext('(' + source.replace(/^export default /, '') + ')', {
-    store: { get: (_key: string, value: string) => value },
-    labelSearchValue: () => ({}),
     document: { addEventListener() {} },
-    hm: () => '09:00',
-    render() {},
-    hlTopicRef: () => ({ title: '研发巡检' }),
   });
   const now = Date.now(), date = ymd(new Date(now));
   const schedule = install({
     t: (key: string, ...args: unknown[]) => args.length ? `${key}:${args.join(',')}` : key,
     key: (action: string) => action,
     fail: assert.fail,
+    render() {},
+    store: { get: (_key: string, value: string) => value, set() {} },
+    search: { value: () => ({}), clear() {}, pick() {} },
+    formatHm: () => '09:00',
+    topicRef: () => ({ title: '研发巡检' }),
+    route: () => ({ route: 'schedule', tab: null, topicId: null, param: null, navSeq: 0, panelWide: false }),
     async request(_method: string, path: string) {
       if (path.startsWith('/api/schedule/tasks?')) {
         return [{

@@ -3,7 +3,7 @@ export default function (ui) {
   asset.searchParams.set('revision', ui.revision);
   const sdk = import(asset.href);
   const searchKey = (topicId) => 'annotations:' + topicId;
-  const scopeOf = (topicId) => labelSearchValue(searchKey(topicId)).conds.find((cond) => cond.type === 'scope')?.id ?? 'all';
+  const scopeOf = (topicId) => ui.search.value(searchKey(topicId)).conds.find((cond) => cond.type === 'scope')?.id ?? 'all';
   const knownValues = { artifact: new Map(), member: new Map() };
   let current, library, opening;
 
@@ -11,18 +11,18 @@ export default function (ui) {
     if (ui.signal.aborted) return;
     library = loaded;
     library.useStyles(ui.signal);
-    render(true);
+    ui.render();
   }).catch(ui.fail);
 
   window.addEventListener('annotation-seen', () => {
-    if (current) render(true);
+    if (current) ui.render();
   }, { signal: ui.signal });
   window.addEventListener('storage', (event) => {
-    if (current && event.key?.startsWith('pdl:annotation-seen:')) render(true);
+    if (current && event.key?.startsWith('pdl:annotation-seen:')) ui.render();
   }, { signal: ui.signal });
 
   function update() {
-    const topicId = ui.shown('annotations') && HL.topic?.id;
+    const topicId = ui.shown('annotations') && ui.topic()?.id;
     if (current && current.topicId !== topicId) {
       current.controller.abort();
       current = undefined;
@@ -33,20 +33,20 @@ export default function (ui) {
       const controller = new AbortController(), { signal } = controller;
       const state = { topicId, controller };
       state.reload = library.watchList(library.apiFor(topicId, signal), {
-        topicId, filters: () => ({ scope: state.scope }), signal, listen: hlDocumentListen,
+        topicId, filters: () => ({ scope: state.scope }), signal, listen: ui.documents.listen,
         apply(cards) {
           state.cards = cards;
           state.error = undefined;
-          state.values = choices(cards);
+          state.values = choices(ui, cards);
           for (const type of ['artifact', 'member']) {
             for (const value of state.values[type]) knownValues[type].set(value.id, value);
           }
-          render(true);
+          ui.render();
         },
         error(error) {
           state.cards = undefined;
           state.error = error.message;
-          render(true);
+          ui.render();
         },
       });
       current = state;
@@ -62,22 +62,24 @@ export default function (ui) {
   async function select(_view, document) {
     const request = opening = {};
     if (!document) return;
-    const topicId = HL.topic.id, search = labelSearchValue(searchKey(topicId));
+    const topicId = ui.topic()?.id;
+    if (!topicId) return;
+    const search = ui.search.value(searchKey(topicId));
     const selected = () => search.conds.find((cond) => cond.type === 'artifact');
     const before = selected();
     try {
       const { apiFor } = await sdk;
       const artifact = await apiFor(document.topicId, ui.signal).document(document.resource);
-      if (!artifact || opening !== request || HL.topic?.id !== topicId || !ui.shown('annotations') || selected() !== before) return;
+      if (!artifact || opening !== request || ui.topic()?.id !== topicId || !ui.shown('annotations') || selected() !== before) return;
       knownValues.artifact.set(artifact.id, artifact);
       search.conds = search.conds.filter((cond) => cond.type !== 'artifact').concat({ type: 'artifact', id: artifact.id });
-      render(true);
+      ui.render();
     } catch (error) { ui.fail(error); }
   }
 
   const cardAt = (id) => current?.cards?.find((card) => card.id === id);
   function jump(card) {
-    return hlOpenSelectionSource(card.topicId, { resource: card.resource, locator: card.locator });
+    return ui.documents.openSource(card.topicId, { resource: card.resource, locator: card.locator });
   }
 
   function details(card, trigger) {
@@ -106,9 +108,9 @@ export default function (ui) {
     scroll.append(content, error);
     const anchor = trigger?.getBoundingClientRect();
     const view = cardsView(content, {
-      t, api, locale, location: hlSelectionLocation, updated: reload,
+      t, api, locale, location: ui.documents.location, updated: reload,
       jump(record) { close(); return jump(record); },
-      openRun: (turn) => hlOpen(hlDocumentRunAddress(card.topicId, turn)),
+      openRun: (turn) => ui.go(ui.documents.runAddress(card.topicId, turn)),
       link: (record) => '/works/view.html?' + new URLSearchParams({
         topic: record.topicId, resource: record.resource, annotation: record.id,
       }),
@@ -134,18 +136,19 @@ export default function (ui) {
     show(card);
     frame.show(anchor);
     panel.focus({ preventScroll: true });
-    hlDocumentListen('annotations.changed', ({ topicId }) => {
+    ui.documents.listen('annotations.changed', ({ topicId }) => {
       if (!topicId || topicId === card.topicId) reload();
     }, signal);
-    hlDocumentListen('open', reload, signal);
+    ui.documents.listen('open', reload, signal);
   }
 
   return {
     models: {
       workbench() {
-        if (!library || !HL.topic) return null;
-        const topicId = HL.topic.id, key = searchKey(topicId), t = library.words(ui.lang());
-        const { q, conds } = labelSearchValue(key);
+        const currentTopic = ui.topic();
+        if (!library || !currentTopic) return null;
+        const topicId = currentTopic.id, key = searchKey(topicId), t = library.words(ui.lang());
+        const { q, conds } = ui.search.value(key);
         const selected = new Map(conds.map(({ type, id }) => [type, id]));
         const state = current?.topicId === topicId ? current : undefined;
         const matchesScope = state?.scope === scopeOf(topicId);
@@ -168,8 +171,8 @@ export default function (ui) {
           (!member || card.entries.some((entry) => entry.by === member)) &&
           (!needle || card.excerpt.toLowerCase().includes(needle) || card.entries.some((entry) => entry.body.toLowerCase().includes(needle))));
         const hint = (matchesScope && state.error) || (!cards ? t.loading : needle || artifact || member ? t.noMatches : t.empty);
-        return { search, results: items.length ? groups(key, items, t, ui.key, library.hasUpdate)
-          : '<p class="annotation-hint" role="status">' + h(hint) + '</p>' };
+        return { search, results: items.length ? groups(ui, key, items, t, ui.key, library.hasUpdate)
+          : '<p class="annotation-hint" role="status">' + ui.escapeHtml(hint) + '</p>' };
       },
     },
     actions: {
@@ -200,38 +203,39 @@ export default function (ui) {
   };
 }
 
-function choices(cards) {
+function choices(ui, cards) {
   const artifact = new Map(), member = new Map();
   for (const card of cards) {
     if (!artifact.has(card.resource)) {
-      artifact.set(card.resource, { id: card.resource, label: card.title, sub: hlTopic(card.topicId)?.title });
+      artifact.set(card.resource, { id: card.resource, label: card.title, sub: ui.topicById(card.topicId)?.title });
     }
-    for (const entry of card.entries) member.set(entry.by, { id: entry.by, label: memberLabel(entry.by), who: entry.by });
+    for (const entry of card.entries) member.set(entry.by, { id: entry.by, label: ui.memberLabel(entry.by), who: entry.by });
   }
   return { artifact: [...artifact.values()], member: [...member.values()] };
 }
 
-function groups(key, cards, t, action, hasUpdate) {
+function groups(ui, key, cards, t, action, hasUpdate) {
   const byTopic = new Map();
   for (const card of cards) {
     if (!byTopic.has(card.topicId)) byTopic.set(card.topicId, []);
-    byTopic.get(card.topicId).push(row(card, t, action, hasUpdate(card)));
+    byTopic.get(card.topicId).push(row(ui, card, t, action, hasUpdate(card)));
   }
   return '<div class="annotation-groups vw-scroll scroll">' + [...byTopic].map(([id, rows]) => {
-    const path = hlTopicPath(id).map(({ title }) => title);
-    return '<section data-annotation-topic="' + h(id) + '">' + lrSection(path.at(-1) || id, '', { tip: path.join(' › ') }) +
-      lrList(key + ':' + id, rows, { cls: 'annotation-summary' }) + '</section>';
+    const path = ui.topicPath(id).map(({ title }) => title);
+    return '<section data-annotation-topic="' + ui.escapeHtml(id) + '">' + ui.html.section(path.at(-1) || id, '', { tip: path.join(' › ') }) +
+      ui.html.list(key + ':' + id, rows, { cls: 'annotation-summary' }) + '</section>';
   }).join('') + '</div>';
 }
 
-function row(card, t, action, updated) {
-  const data = argAttrs({ id: card.id }), latest = card.entries.at(-1).body;
+function row(ui, card, t, action, updated) {
+  const esc = ui.escapeHtml;
+  const data = ui.html.argAttrs({ id: card.id }), latest = card.entries.at(-1).body;
   const excerpt = card.locator ? card.excerpt : t.note;
-  const dot = updated ? '<span class="annotation-update" role="img" aria-label="' + h(t.changed) + '" data-tip="' + h(t.changed) + '"></span>' : '';
+  const dot = updated ? '<span class="annotation-update" role="img" aria-label="' + esc(t.changed) + '" data-tip="' + esc(t.changed) + '"></span>' : '';
   return {
-    key: card.id, layout: 'line', title: dot + h(card.title), act: action('edit'), data,
-    inline: '<span class="annotation-excerpt" data-tip="' + h(excerpt) + '">' + h(excerpt) +
-      '</span><span class="annotation-preview" data-tip="' + h(latest) + '">' + h(latest) + '</span>',
+    key: card.id, layout: 'line', title: dot + esc(card.title), act: action('edit'), data,
+    inline: '<span class="annotation-excerpt" data-tip="' + esc(excerpt) + '">' + esc(excerpt) +
+      '</span><span class="annotation-preview" data-tip="' + esc(latest) + '">' + esc(latest) + '</span>',
     acts: [
       { icon: 'edit', label: t.edit, act: action('edit'), data },
       { icon: 'jump', label: t.origin, act: action('jump'), data, why: card.available ? undefined : t.unavailable },

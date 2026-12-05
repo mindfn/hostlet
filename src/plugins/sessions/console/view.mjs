@@ -18,13 +18,13 @@ export default function (ui) {
   }
 
   function sameTopic(topicId) {
-    return !!topicId && HL.topic?.id === topicId && state.topicId === topicId;
+    return !!topicId && ui.topic()?.id === topicId && state.topicId === topicId;
   }
 
   function sameSelection(scope) {
     return !!scope
       && sameTopic(scope.topicId)
-      && !!S.popOn?.[POPUP]
+      && ui.popIsOpen(POPUP)
       && state.selectionGen === scope.selectionGen;
   }
 
@@ -33,7 +33,7 @@ export default function (ui) {
   }
 
   function captureScope(kind, extra) {
-    const topicId = HL.topic?.id || '';
+    const topicId = ui.topic()?.id || '';
     const member = currentMember(currentData());
     return Object.assign({
       seq: ++state.opSeq,
@@ -51,7 +51,7 @@ export default function (ui) {
       state.memberId = '';
       state.selectionGen++;
       resetDraft();
-      if (S.popOn?.[POPUP]) popClose(POPUP, true);
+      if (ui.popIsOpen(POPUP)) ui.closePop(POPUP, true);
       return;
     }
     if (!members.some(function (m) { return m.id === state.memberId; })) {
@@ -67,7 +67,7 @@ export default function (ui) {
   }
 
   function load(topicId) {
-    if (!topicId || HL.topic?.id !== topicId) return;
+    if (!topicId || ui.topic()?.id !== topicId) return;
     const topicChanged = state.topicId !== topicId;
     state.topicId = topicId;
     state.dirty = false;
@@ -76,14 +76,14 @@ export default function (ui) {
       state.memberId = '';
       state.selectionGen++;
       resetDraft();
-      if (S.popOn?.[POPUP]) popClose(POPUP, true);
+      if (ui.popIsOpen(POPUP)) ui.closePop(POPUP, true);
     }
     const seq = ++state.seq;
     return ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/sessions').then(function (data) {
       if (seq !== state.seq || !sameTopic(topicId)) return;
       state.data = data;
       syncSelection(data);
-      render(true);
+      ui.render();
     }, function (err) {
       if (seq !== state.seq || !sameTopic(topicId)) return;
       ui.fail(err);
@@ -92,11 +92,12 @@ export default function (ui) {
 
   function markDirty() {
     state.dirty = true;
-    if (HL.topic && (ui.shown('run') || S.popOn?.[POPUP])) load(HL.topic.id);
+    const id = ui.topic()?.id;
+    if (id && (ui.shown('run') || ui.popIsOpen(POPUP))) load(id);
   }
 
   function currentData() {
-    const id = HL.topic?.id || '';
+    const id = ui.topic()?.id || '';
     return id && state.topicId === id ? state.data : null;
   }
 
@@ -115,20 +116,20 @@ export default function (ui) {
   }
 
   function runFind(cwd) {
-    const id = HL.topic?.id, data = currentData(), member = currentMember(data);
-    if (!id || !member || !S.popOn?.[POPUP] || activeOp()) return;
+    const id = ui.topic()?.id, data = currentData(), member = currentMember(data);
+    if (!id || !member || !ui.popIsOpen(POPUP) || activeOp()) return;
     const dir = String(cwd || '').trim();
     state.cwd = dir;
     state.cwdTouched = true;
     if (!dir) {
       state.error = t('needCwd');
-      render(true);
+      ui.render();
       return;
     }
     const scope = captureScope('find', { memberId: member.id });
     state.error = '';
     state.op = scope;
-    render(true);
+    ui.render();
     return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/find', { memberId: member.id, cwd: dir })
       .then(function () {
         finishOp(scope);
@@ -138,30 +139,30 @@ export default function (ui) {
         finishOp(scope);
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
-        render(true);
+        ui.render();
       });
   }
 
   function runAdopt(memberId, sessionId, fromInput) {
-    const id = HL.topic?.id;
-    if (!id || !memberId || !S.popOn?.[POPUP] || activeOp()) return;
+    const id = ui.topic()?.id;
+    if (!id || !memberId || !ui.popIsOpen(POPUP) || activeOp()) return;
     const sid = String(sessionId || '').trim();
     if (!sid) {
       state.error = t('needId');
-      render(true);
+      ui.render();
       return;
     }
     const scope = captureScope(fromInput ? 'adoptInput' : 'adoptRow', { memberId, sessionId: sid });
     state.error = '';
     state.op = scope;
-    render(true);
+    ui.render();
     return ui.request('POST', '/api/topics/' + encodeURIComponent(id) + '/sessions/adopt', { memberId, sessionId: sid })
       .then(function () {
         finishOp(scope);
         if (sameSelection(scope)) {
           state.sessionId = '';
           state.error = '';
-          popClose(POPUP, true);
+          ui.closePop(POPUP, true);
         }
         if (!sameTopic(scope.topicId)) return;
         return load(scope.topicId);
@@ -169,12 +170,12 @@ export default function (ui) {
         finishOp(scope);
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
-        render(true);
+        ui.render();
       });
   }
 
   models.hlSessionsRun = function () {
-    const id = HL.topic?.id || '';
+    const id = ui.topic()?.id || '';
     if (!id) return { visible: false };
     if (state.topicId !== id || (state.dirty && ui.shown('run'))) load(id);
     const data = currentData();
@@ -182,7 +183,7 @@ export default function (ui) {
   };
 
   models.hlSessionsAdopt = function () {
-    const id = HL.topic?.id || '';
+    const id = ui.topic()?.id || '';
     const data = currentData();
     if (!id || !data || !data.members.length) return { visible: false };
     const member = currentMember(data);
@@ -228,15 +229,14 @@ export default function (ui) {
   };
 
   actions.hlSessOpen = function () {
-    const id = HL.topic?.id;
+    const id = ui.topic()?.id;
     if (!id) return;
     state.selectionGen++;
     resetDraft();
     const data = currentData();
     if (data) syncSelection(data);
     else load(id);
-    S.popOn[POPUP] = true;
-    render(true);
+    ui.popOpen(POPUP);
   };
 
   changes.hlSessMember = function (e) {
@@ -252,7 +252,7 @@ export default function (ui) {
       const foundCwd = data.found && data.found.memberId === next ? data.found.cwd : '';
       state.cwd = foundCwd || data.dirs?.[0] || '';
     }
-    render(true);
+    ui.render();
   };
 
   inputs.hlSessCwdInput = function (e) {
@@ -265,13 +265,9 @@ export default function (ui) {
     const dirs = currentData()?.dirs || [];
     if (!dirs.length) return;
     const cur = readInput('hl-sess-cwd', state.cwd).trim();
-    S.menu = {
-      items: dirs.map(function (dir) {
-        return { label: dir, cur: dir === cur, act: ui.key('hlSessDirPick'), data: { dir } };
-      }),
-    };
-    menuAnchor(el);
-    render(true);
+    ui.openMenu(dirs.map(function (dir) {
+      return { label: dir, cur: dir === cur, act: ui.key('hlSessDirPick'), data: { dir } };
+    }), el);
   };
 
   actions.hlSessDirPick = function (d) {
@@ -280,14 +276,14 @@ export default function (ui) {
     state.cwd = dir;
     state.cwdTouched = true;
     state.error = '';
-    render(true);
+    ui.render();
   };
 
   actions.hlSessPickDir = function () {
-    if (!S.popOn?.[POPUP] || activeOp()) return;
+    if (!ui.popIsOpen(POPUP) || activeOp()) return;
     const scope = captureScope('pickDir');
     if (!scope.topicId || !scope.memberId) return;
-    hlDirPick(t('pickDir'), function (path) {
+    ui.pickDirectory(t('pickDir'), function (path) {
       if (!path || !sameSelection(scope)) return;
       runFind(path);
     });
@@ -315,8 +311,8 @@ export default function (ui) {
   };
 
   actions.hlSessClear = function () {
-    const id = HL.topic?.id;
-    if (!id || !S.popOn?.[POPUP]) return;
+    const id = ui.topic()?.id;
+    if (!id || !ui.popIsOpen(POPUP)) return;
     const scope = captureScope('clear');
     state.error = '';
     return ui.request('DELETE', '/api/topics/' + encodeURIComponent(id) + '/sessions/found')
@@ -326,7 +322,7 @@ export default function (ui) {
       }, function (err) {
         if (!sameSelection(scope)) return;
         state.error = err?.message || String(err);
-        render(true);
+        ui.render();
       });
   };
 
@@ -337,19 +333,19 @@ export default function (ui) {
       'instances.changed': markDirty,
     },
     update() {
-      const id = HL.topic?.id || '';
+      const id = ui.topic()?.id || '';
       if (!id) {
         state.selectionGen++;
         resetDraft();
-        if (S.popOn?.[POPUP]) popClose(POPUP, true);
+        if (ui.popIsOpen(POPUP)) ui.closePop(POPUP, true);
         return;
       }
-      if ((ui.shown('run') || S.popOn?.[POPUP]) && (state.topicId !== id || state.dirty)) load(id);
+      if ((ui.shown('run') || ui.popIsOpen(POPUP)) && (state.topicId !== id || state.dirty)) load(id);
     },
     dispose() {
       state.selectionGen++;
       resetDraft();
-      if (S.popOn?.[POPUP]) delete S.popOn[POPUP];
+      ui.clearPop(POPUP);
     },
   };
 }

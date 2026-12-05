@@ -10,32 +10,34 @@ export default function (ui) {
     state.dirty = false;
     const seq = ++state.seq;
     ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/works').then(function (items) {
-      if (seq !== state.seq || HL.topic?.id !== topicId) return;
+      if (seq !== state.seq || ui.topic()?.id !== topicId) return;
       state.items = items;
-      render(true);
+      ui.render();
     }, ui.fail);
   }
 
   function markDirty() {
     state.dirty = true;
-    if (HL.topic && ui.shown('overview')) load(HL.topic.id);
+    const id = ui.topic()?.id;
+    if (id && ui.shown('overview')) load(id);
   }
 
   models.hlWorksOverview = function () {
-    const topic = HL.topic && hlTopic(HL.topic.id);
+    const current = ui.topic();
+    const topic = current && ui.topicById(current.id);
     if (!topic) return {};
     if (state.topicId !== topic.id || (state.dirty && ui.shown('overview'))) {
       load(topic.id);
     }
     if (!state.items) return {};
     const searchKey = 'works-overview-' + topic.id;
-    const query = labelSearchValue(searchKey, { defaultScope: false }).q.trim().toLowerCase();
+    const query = ui.search.value(searchKey, { defaultScope: false }).q.trim().toLowerCase();
     const items = query ? state.items.filter(w => [w.title, w.path, w.url].some(value => value?.toLowerCase().includes(query))) : state.items;
     const archived = topic.archivedAt != null;
     const mapRow = function (w) {
-      const sub = [w.sub, w.retention?.protected && tc('hl.files.retained')].filter(Boolean).join(' · ');
+      const sub = [w.sub, w.retention?.protected && ui.tc('hl.files.retained')].filter(Boolean).join(' · ');
       return { id: w.id, title: w.title, sub, canRemove: !w.from && !archived,
-        canRetain: !!w.retention && !archived, retainLabel: tc(w.retention?.retained ? 'hl.files.unretain' : 'hl.files.retain') };
+        canRetain: !!w.retention && !archived, retainLabel: ui.tc(w.retention?.retained ? 'hl.files.unretain' : 'hl.files.retain') };
     };
     function section(name, works) {
       const id = searchKey + '-' + name;
@@ -43,11 +45,11 @@ export default function (ui) {
         foldKey: query ? id + '-results' : id, open: !!query && works.length > 0 };
     }
     const own = items.filter(w => !w.from);
-    const current = own.filter(w => w.current).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+    const currentWorks = own.filter(w => w.current).sort((a, b) => Number(b.pinned) - Number(a.pinned));
     return {
       query, hasItems: state.items.length > 0, noMatches: !!query && !items.length,
       search: { key: searchKey, scope: false, placeholder: t('search') },
-      sections: [section('works', current), section('materials', own.filter(w => !w.current)),
+      sections: [section('works', currentWorks), section('materials', own.filter(w => !w.current)),
         section('shared', items.filter(w => w.from))],
     };
   };
@@ -56,20 +58,20 @@ export default function (ui) {
     const item = Array.isArray(state.items) && state.items.find(function (w) { return w.id === d.id; });
     const o = item && item.open;
     if (!o || !o.url) return;
-    if (o.frame) return hlWorkbenchShow(o.url, item.title, o.frame);
-    if (/^(https?:\/\/|\/p\/)/i.test(o.url)) return hlOpenWebLink(o.url);
-    return hlOpen(o.url);
+    if (o.frame) return ui.openWorkbench(o.url, item.title, o.frame);
+    if (/^(https?:\/\/|\/p\/)/i.test(o.url)) return ui.openWebLink(o.url);
+    return ui.go(o.url);
   };
 
   actions.hlWorkRemove = function (d) {
-    const topicId = HL.topic?.id;
+    const topicId = ui.topic()?.id;
     if (!topicId || !d.id) return;
     return ui.request('DELETE', '/api/topics/' + encodeURIComponent(topicId) + '/works/' + encodeURIComponent(d.id))
       .then(function () { load(topicId); }, ui.fail);
   };
 
   actions.hlWorkRetain = function (d) {
-    const topicId = HL.topic?.id;
+    const topicId = ui.topic()?.id;
     const item = state.topicId === topicId && state.items?.find((work) => work.id === d.id);
     if (!item?.retention) return;
     return ui.request('PUT', '/api/topics/' + encodeURIComponent(topicId) + '/files/retention',
@@ -84,7 +86,7 @@ export default function (ui) {
       'topic.updated': markDirty,
     },
     update() {
-      const id = HL.topic?.id || '';
+      const id = ui.topic()?.id || '';
       if (id && ui.shown('overview') && (state.topicId !== id || state.dirty)) load(id);
     },
   };

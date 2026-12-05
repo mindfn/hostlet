@@ -59,6 +59,15 @@ my-plugin/
 
 复用组件库的控件，以 PDL 声明布局。插件自己的图标和控件处理器用 `ui.key(name)` 生成 `plugin:<id>/` 命名空间下的键，组件库图标沿用库里的名称。分段选择和开关的 `act` 对应插件模块的 `actions`。选择框的 `change` 生成 `data-change`，对应插件模块的 `changes`。在隔离宿主实际切换选项，核对状态及条件字段的出现和消失。
 
+### 纯 PDL 容器锚点与显式 `ui` 契约
+
+- **容器贡献走标准 `inserts`**：向控制台现有区域插入内容时，直接使用 `pdl.json` 的 `inserts` 挂到公开锚点（如执行区 `execution.sections`、输入框分道 `composer.run` / `composer.notice` / `composer.end`、单条消息正文下方 `chat.msg.body`、设置侧栏 `nav.settings`、扩展分类 `ext.kinds` 等），配合 `type: "view"` 节点与可选 `data: "@"` 传递上下文；不要在壳层硬编码插件名或特造专用槽位 API。
+- **禁止直接引用壳层全局变量**：`console/view.mjs` 只能通过工厂参数 `ui` 与标准浏览器/JS API 访问宿主能力，严禁直接读写 `HL`、`HLP`、`HU`、`S`、`A`、`VM`、`NAV`、`render`、`hlFetch`、`hlSave`、`tc`、`val`、`toast` 等壳层全局变量（内置插件由 AST 静态单测门禁强制校验）。常用能力统一走 `ui`：
+  - 请求、渲染与单消息刷新：`ui.request`、`ui.render(scope?)`、`ui.drawSoon()`、`ui.touchMessage(topicId, mid)`、`ui.keyed(name)`、`ui.keyedList(keys, read)`、`ui.reads(name, spec)`。
+  - 状态与导航：`ui.topic()`、`ui.topicById(id)`、`ui.topics()`、`ui.topicPath(id)`、`ui.topicRef(id)`、`ui.topicStatus(topicId)`、`ui.member(id)`、`ui.members()`、`ui.owner()`、`ui.route()`、`ui.go(address, after?)`、`ui.open(page, args)`、`ui.onTopicChange(fn)`、`ui.registerTopicQuery(param, handler)`、`ui.registerTopicIndicator(kind, spec)`。
+  - 交互、表单与文案：`ui.t`、`ui.tText`、`ui.tc`、`ui.lang()`、`ui.toast`、`ui.fail`、`ui.dialog`、`ui.save`、`ui.val`、`ui.dialogState()`、`ui.syncDialog()`、`ui.dialogField(id)`、`ui.popOpen` / `ui.popIsOpen` / `ui.closePop`、`ui.search`、`ui.store`、`ui.io` / `ui.emit`、`ui.icon`、`ui.escapeHtml`。
+  - 生命周期清理：插件停用或重载时，`ui.signal` 中止、`ui.register*` / `ui.onTopicChange` 自动撤销，插件自身的定时器、观测器与缓存须在 `dispose()` 中清理。
+
 列表块声明 `scroll: true` 时，从 `.vw-scroll` 到 `.page`、`.panel-body` 或 `.dialog-body` 的实体容器必须处在可收缩的 flex 纵列链上。不要在列表外包普通容器；自定义中间容器要有 `display: flex; flex-direction: column; min-height: 0`，列表自身用 `flex: 0 1 auto; min-height: 0`。外层含 `.vw-scroll` 时会锁成 `overflow: hidden`，断链会把列表底部裁掉且滚不到。组件库在窗口低于 540 像素时退回外层滚动，插件不用另写一套。验收时在正常窗口确认只有列表滚动、顶栏与搜索固定，再缩到矮窗口确认末行仍能到达。
 
 界面结构遵循三条统一规范：

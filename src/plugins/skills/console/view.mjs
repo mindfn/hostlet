@@ -1,6 +1,6 @@
 export default function (ui) {
   const t = ui.t;
-  const source = hlSourceChoiceView(ui, {
+  const source = ui.sourceChoices({
     model: 'hlSkillSources',
     openAction: 'hlSkillOpen',
     pickAction: 'hlSkillPick',
@@ -27,7 +27,7 @@ export default function (ui) {
     if (state.reading) return state.reading;
     state.reading = ui.request('GET', '/api/skills').then(function (r) {
       state.data = r;
-      render(true);
+      ui.render();
       return r;
     }).finally(function () { state.reading = null; });
     return state.reading;
@@ -38,7 +38,7 @@ export default function (ui) {
     return skill.source;
   }
   function items() {
-    const sep = tc('hl.common.sepList');
+    const sep = ui.tc('hl.common.sepList');
     return (state.data ? state.data.skills : []).map(function (s) {
       const group = t(s.origin === 'builtin' ? 'skillBuiltin' : 'skillCustom');
       const st = [group, skillSource(s)].join(' · ');
@@ -66,11 +66,11 @@ export default function (ui) {
     const name = d.k.slice(2);
     state.sel = d.k;
     history.replaceState(null, '', '#skills/' + encodeURIComponent(name));
-    render(true);
+    ui.render();
     if (state.texts[name]) { d.after?.(); return; }
     ui.request('GET', '/api/skills/' + encodeURIComponent(name)).then(function (s) {
       state.texts[name] = s.text;
-      render(true);
+      ui.render();
       if (ui.shown?.('skills') && state.sel === d.k) d.after?.();
     }, ui.fail);
   }
@@ -104,7 +104,7 @@ export default function (ui) {
       result = await send(false);
     } catch (error) {
       if (error.status !== 409) throw error;
-      ui.dialog({ title: t('skillOverwrite'), text: h(error.message), ok: t('overwriteOk'), danger: false,
+      ui.dialog({ title: t('skillOverwrite'), text: ui.escapeHtml(error.message), ok: t('overwriteOk'), danger: false,
         on: function () { return send(true).then(finish); } });
       return;
     }
@@ -119,19 +119,19 @@ export default function (ui) {
       return ui.request('POST', '/api/skills/' + encodeURIComponent(s.name) + '/' + (s.enabled ? 'disable' : 'enable')).catch(ui.fail);
     },
     hlSkillPickFile() {
-      const form = S.dialog;
-      const field = dlgFieldById('hl-skill-upload');
+      const form = ui.dialogState();
+      const field = ui.dialogField('hl-skill-upload');
       if (!form || !field) return;
       return ui.pickFileSources({ title: t('skillPickTitle'), accept: '.md,.tgz,.tar.gz,.zip', multiple: false }).then(function (sources) {
-        if (S.dialog !== form || !sources.length) return;
+        if (ui.dialogState() !== form || !sources.length) return;
         const picked = sources[0];
         if (!picked || (!picked.url && !picked.file)) return;
-        dlgSync();
+        ui.syncDialog();
         field.source = picked;
         field.buttonLabel = t('skillChangeFile');
         field.foot = picked.path || picked.file.name || picked.url;
         form.error = '';
-        render(true);
+        ui.render();
       }, ui.fail);
     },
     hlSkillInstall() {
@@ -157,14 +157,14 @@ export default function (ui) {
           if (picked.file) return hlSkillUploadSource(picked.file).then(installSkill);
           throw new Error(t('skillNeedFile'));
         }
-        const value = val('hl-skill-' + panes.cur);
+        const value = ui.val('hl-skill-' + panes.cur);
         if (!value) throw new Error(t(panes.cur === 'url' ? 'skillNeedLink' : 'skillNeedDirectory'));
         return installSkill(panes.cur === 'url' ? { kind: 'url', url: value } : { kind: 'directory', path: value });
       } });
     }
   };
   const inputs = {
-    hlSkillQ(e) { state.q = e.target.value; render(true); }
+    hlSkillQ(e) { state.q = e.target.value; ui.render(); }
   };
 
   const sourceEvents = source.events || {};
@@ -172,9 +172,9 @@ export default function (ui) {
     d = d || {};
     sourceEvents['skills.changed']?.(d);
     if (ui.shown?.('skills')) readSkills().catch(ui.fail);
-    const id = HL.topic?.id;
-    if (id && (!d.topicId || hlTopicPath(id).some(function (topic) { return topic.id === d.topicId; }))) {
-      if (d.kind !== 'overridden' || id !== d.topicId) hlAboutRead(id);
+    const id = ui.topic()?.id;
+    if (id && (!d.topicId || ui.topicPath(id).some(function (topic) { return topic.id === d.topicId; }))) {
+      if (d.kind !== 'overridden' || id !== d.topicId) ui.refreshTopicAbout(id);
     }
   }
   return {
@@ -195,7 +195,7 @@ export default function (ui) {
         if (context.live && !context.live()) return;
         const target = items().find(function (row) { return row.key === key || row.name === name; });
         if (target) pick({ k: target.key, after: context.after });
-        else toast(tc('hl.boot.linkCannotOpen'));
+        else ui.toast(ui.tc('hl.boot.linkCannotOpen'));
       };
       if (state.data) choose();
       else readSkills().then(choose, ui.fail);

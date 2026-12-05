@@ -127,7 +127,7 @@ function sourceConsole() {
     render = function () { renderCount++; };
     sent = []; getQueue = []; failures = []; dialogs = [];
     function makeUi(pk, ns) {
-      return {
+      const api = {
         key: function (name) { return 'plugin:' + pk + '/' + name; },
         request: function (method, path, body) {
           const rec = { method: method, path: path, body: body };
@@ -141,8 +141,22 @@ function sourceConsole() {
         },
         fail: function (error) { failures.push(String(error && error.message || error)); },
         t: function (key) { return tc(ns + '.' + key); },
+        tc: tc,
+        render: function () { render(true); },
+        toast: toast,
+        val: val,
+        save: hlSave,
+        topic: function () { return HL.topic ? { id: HL.topic.id } : null; },
+        topicPath: hlTopicPath,
+        refreshTopicAbout: hlAboutRead,
         dialog: function (spec) { dialogs.push(spec); dialog(spec); },
+        dialogState: function () { return S.dialog; },
+        syncDialog: dlgSync,
+        dialogField: dlgFieldById,
+        escapeHtml: h,
       };
+      api.sourceChoices = function (spec) { return hlSourceChoiceView(api, spec); };
+      return api;
     }
     skillCtl = skillFactory(makeUi('skills', 'wsSkills'));
     mcpCtl = mcpFactory(makeUi('mcp', 'wsMcp'));

@@ -9,15 +9,15 @@ export default function (ui) {
   ui.request('GET', '/api/host/restart').then(function (current) {
     if (seen) return;
     status = current;
-    render(true);
+    ui.render();
   }).catch(ui.fail);
 
-  const members = () => vmRead('hlPluginMembers') || [];
-  const ownerId = () => HL.owner?.id;
+  const members = () => ui.vm('hlPluginMembers') || [];
+  const ownerId = () => ui.owner()?.id;
   const worksHere = (meta) => function (id) { return !meta?.members?.length || meta.members.includes(id); };
   const deliveryPending = () => {
-    const t = HL.topic, meta = t && hlTopic(t.id), state = waiting();
-    if (!t || !meta || meta.archivedAt != null || !state?.holding || Object.keys(t.live || {}).length) return false;
+    const t = ui.topic(), meta = t && ui.topicById(t.id), state = waiting();
+    if (!t || !meta || meta.archivedAt != null || !state?.holding || t.liveCount) return false;
     const admitted = worksHere(meta), pool = members();
     return (t.unread || []).some(function (item) {
       if (item.from?.kind !== 'member' || item.from.id !== ownerId()) return false;
@@ -57,7 +57,7 @@ export default function (ui) {
         if (!action) return;
         const run = function () {
           return ui.request(action.method, action.path, action.body).then(function (result) {
-            if (typeof result?.feedback === 'string') toast(result.feedback);
+            if (typeof result?.feedback === 'string') ui.toast(result.feedback);
           }).catch(ui.fail);
         };
         if (!action.confirm) return run();
@@ -68,7 +68,7 @@ export default function (ui) {
         ui.dialog({
           title, text: confirmText(text), ok, danger: action.danger,
           on() {
-            if (JSON.stringify(getAction()) !== JSON.stringify(action)) return toast(ui.t('noticeUpdated'));
+            if (JSON.stringify(getAction()) !== JSON.stringify(action)) return ui.toast(ui.t('noticeUpdated'));
             return run();
           },
         });
@@ -78,8 +78,8 @@ export default function (ui) {
       'restart.changed'(current) {
         seen = true;
         status = current;
-        if (!current?.waiting?.detail) popClose('restart.waiting');
-        render(true);
+        if (!current?.waiting?.detail) ui.closePop('restart.waiting');
+        ui.render();
       },
     },
   };

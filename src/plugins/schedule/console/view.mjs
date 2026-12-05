@@ -2,7 +2,7 @@ export default function (ui) {
   const models = {}, actions = {}, inputs = {}, changes = {};
   const tr = ui.t;
   /* 日程: manage calendar events, timed tasks and see the selected day's finished runs. */
-  const HLS = { mode: store.get('schedMode', 'month'), anchor: Date.now(), day: '', days: {}, marks: [], highlights: [], shown: null, tasks: [], seen: '' };
+  const HLS = { mode: ui.store.get('schedMode', 'month'), anchor: Date.now(), day: '', days: {}, marks: [], highlights: [], shown: null, tasks: [], seen: '' };
   function hlSchedYmd(d) { return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
   function hlSchedDate(ymd) { const p = ymd.split('-'); return new Date(+p[0], +p[1] - 1, +p[2], 12); }
   /* The days the calendar shows: the week, or the six weeks around the month, from a Monday on. */
@@ -25,7 +25,7 @@ export default function (ui) {
         for (let i = d.tasks; i > 0; i--) HLS.marks.push({ at: at });
         if (d.events > 0) HLS.highlights.push({ at: at, count: d.events, span: d.span || 'single' });
       });
-      render(true);
+      ui.render();
     });
   }
   /* Something changed that this page may show (a task, a run, what became of one): read again, once for all that arrives together. */
@@ -38,28 +38,29 @@ export default function (ui) {
   const wd = (n) => tr('wd' + n);
   const taskOpLabel = (task) => task.op || (task.steps?.length ? tr('stepsLabel', task.steps.length, task.steps.map((s) => s.as).join(', ')) : '');
   const taskTitle = (task) => task.about || taskOpLabel(task);
-  const taskTopic = (task) => task.topicId ? hlTopicRef(task.topicId)?.title || tr('deletedTopic') : '';
+  const taskTopic = (task) => task.topicId ? ui.topicRef(task.topicId)?.title || tr('deletedTopic') : '';
   const goes = (item) => {
-    const go = item.open || item.ref || (item.topicId && hlTopicRef(item.topicId) ? 'chat-' + item.topicId : '');
+    const go = item.open || item.ref || (item.topicId && ui.topicRef(item.topicId) ? 'chat-' + item.topicId : '');
     return { go, canGo: !!go, goLabel: go && tr('goAddress', go) };
   };
   actions.hlSchedOpen = function ({ address }) {
-    return /^https?:/i.test(address) ? A.openUrl({ url: address }) : A.hlGo({ a: address });
+    return /^https?:/i.test(address) ? ui.openUrl(address) : ui.go(address);
   };
   /* Narrowing what is shown: by words and by the topic scope chosen in the label search. The host does the
      narrowing, for the lists and the calendar's numbers alike. */
   function hlSchedScope() {
-    const ls = labelSearchValue('schedule', { defaultScope: false });
+    const ls = ui.search.value('schedule', { defaultScope: false });
     return ((ls.conds || []).find(function (c) { return c.type === 'scope'; }) || {}).id || 'all';
   }
   function hlSchedQuery() {
-    const ls = labelSearchValue('schedule', { defaultScope: false }), q = (ls.q || '').trim(), scope = hlSchedScope();
-    const topic = scope !== 'all' && S.route === 'chat' && HL.topic ? HL.topic.id : '';
+    const ls = ui.search.value('schedule', { defaultScope: false }), q = (ls.q || '').trim(), scope = hlSchedScope();
+    const curRoute = ui.route();
+    const topic = scope !== 'all' && curRoute.route === 'chat' && curRoute.topicId ? curRoute.topicId : '';
     return (topic ? '&topic=' + encodeURIComponent(topic) + '&scope=' + encodeURIComponent(scope) : '') + (q ? '&q=' + encodeURIComponent(q) : '');
   }
   models.hlSchedule = function () {
     const today = hlSchedYmd(new Date()), day = HLS.day || today, d = hlSchedDate(day), a = new Date(HLS.anchor), span = hlSchedSpan();
-    const ls = labelSearchValue('schedule', { defaultScope: false });
+    const ls = ui.search.value('schedule', { defaultScope: false });
     const runs = HLS.shown?.date === day ? HLS.shown.ran : [], narrowed = !!(hlSchedScope() !== 'all' || (ls.q || '').trim());
     const dayEvents = HLS.shown?.date === day ? (HLS.shown.events || []) : [];
     const formatArgs = (args) => args && typeof args === 'object' && (Array.isArray(args) ? args.length : Object.keys(args).length) ? JSON.stringify(args, null, 2) : '';
@@ -78,7 +79,7 @@ export default function (ui) {
       };
     });
     const items = runs.map(function (r) {
-      const dueStr = (hlSchedYmd(new Date(r.due)) === day ? '' : hlSchedYmd(new Date(r.due)) + ' ') + hm(r.due);
+      const dueStr = (hlSchedYmd(new Date(r.due)) === day ? '' : hlSchedYmd(new Date(r.due)) + ' ') + ui.formatHm(r.due);
       const goInfo = goes(r);
       const topicName = taskTopic(r);
       const opLabel = taskOpLabel(r);
@@ -98,7 +99,7 @@ export default function (ui) {
         r.error ? { k: tr('kvError'), v: r.error } : null,
         goInfo.go ? { k: tr('kvGo'), v: goInfo.go } : null,
       ].filter(Boolean);
-      return { id: r.id, at: r.at, key: r.id, title: hm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
+      return { id: r.id, at: r.at, key: r.id, title: ui.formatHm(r.at) + '　' + taskTitle(r), bad: r.outcome === 'failed',
         state: tr('out' + r.outcome),
         sub: [r.error, r.notified === true ? tr('notifySent') : r.notified === false ? tr('notifySilent') : '', topicName, r.about && opLabel, r.manual ? tr('manualRun') : '', r.late ? tr('lateRun', dueStr) : '', r.missed ? tr('missedRuns', r.missed) : ''].filter(Boolean).join(' · '),
         kv: kv, argsText: formatArgs(r.steps?.length ? r.steps : r.args), ...goInfo };
@@ -130,16 +131,16 @@ export default function (ui) {
       tasksEmpty: narrowed ? tr('tasksEmptyFiltered') : tr('tasksEmptyAll')
     };
   };
-  function hlSchedWhen(at) { const d = new Date(at), today = hlSchedYmd(new Date()) === hlSchedYmd(d); return today ? tr('whenToday', hm(at)) : tr('whenDate', d.getMonth() + 1, d.getDate(), hm(at)); }
-  changes.hlSchedMode = function (e) { const v = e.target.value; HLS.mode = v; store.set('schedMode', v); if (HLS.day) HLS.anchor = hlSchedDate(HLS.day).getTime(); hlSchedRead().catch(ui.fail); render(true); };
+  function hlSchedWhen(at) { const d = new Date(at), today = hlSchedYmd(new Date()) === hlSchedYmd(d); return today ? tr('whenToday', ui.formatHm(at)) : tr('whenDate', d.getMonth() + 1, d.getDate(), ui.formatHm(at)); }
+  changes.hlSchedMode = function (e) { const v = e.target.value; HLS.mode = v; ui.store.set('schedMode', v); if (HLS.day) HLS.anchor = hlSchedDate(HLS.day).getTime(); hlSchedRead().catch(ui.fail); ui.render(); };
   /* A day is chosen: its list is read. A day of the month before or after, chosen on the month's page, turns the page to it. */
-  actions.hlSchedDay = function (d) { const at = new Date(+d.v); HLS.day = hlSchedYmd(at); if (at.getMonth() !== new Date(HLS.anchor).getMonth() || HLS.mode === 'week') HLS.anchor = at.getTime(); hlSchedRead().catch(ui.fail); render(true); };
+  actions.hlSchedDay = function (d) { const at = new Date(+d.v); HLS.day = hlSchedYmd(at); if (at.getMonth() !== new Date(HLS.anchor).getMonth() || HLS.mode === 'week') HLS.anchor = at.getTime(); hlSchedRead().catch(ui.fail); ui.render(); };
   /* The page before or after (a month or a week), or back to today. */
   actions.hlSchedMove = function (d) {
     const a = new Date(HLS.anchor), by = +d.v;
     if (!by) { HLS.anchor = Date.now(); HLS.day = hlSchedYmd(new Date()); }
     else HLS.anchor = (HLS.mode === 'week' ? new Date(a.getFullYear(), a.getMonth(), a.getDate() + 7 * by, 12) : new Date(a.getFullYear(), a.getMonth() + by, 1, 12)).getTime();
-    hlSchedRead().catch(ui.fail); render(true);
+    hlSchedRead().catch(ui.fail); ui.render();
   };
   actions.hlSchedToggle = function ({ id }, control) {
     // The shared switch sets its checked state before invoking the action.
@@ -149,11 +150,11 @@ export default function (ui) {
   actions.hlSchedRun = function (d) { ui.request('POST', '/api/schedule/tasks/' + d.id + '/run').then(hlSchedRead).catch(ui.fail); };
   actions.hlSchedRemove = function (d) {
     const t = HLS.tasks.find(function (x) { return x.id === d.id; }); if (!t) return;
-    ui.dialog({ title: tr('dlgDelTitle'), text: tr('dlgDelText', taskTitle(t)), ok: tr('delete'), on: function () { return hlSave(ui.request('DELETE', '/api/schedule/tasks/' + t.id).then(hlSchedRead)); } });
+    ui.dialog({ title: tr('dlgDelTitle'), text: tr('dlgDelText', taskTitle(t)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/tasks/' + t.id).then(hlSchedRead)); } });
   };
   actions.hlSchedRunRemove = function (d) {
     const r = (HLS.shown?.ran || []).find(function (x) { return x.id === d.id; }); if (!r) return;
-    ui.dialog({ title: tr('dlgDelRunTitle'), text: tr('dlgDelRunText', taskTitle(r)), ok: tr('delete'), on: function () { return hlSave(ui.request('DELETE', '/api/schedule/runs/' + r.id).then(hlSchedRead)); } });
+    ui.dialog({ title: tr('dlgDelRunTitle'), text: tr('dlgDelRunText', taskTitle(r)), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/runs/' + r.id).then(hlSchedRead)); } });
   };
   const schedKinds = () => [['once', tr('once')], ['every', tr('kindEvery')], ['daily', tr('kindDaily')], ['weekly', tr('kindWeekly')]];
   function hlSchedLocal(at) { const d = new Date(at), pad = (n) => String(n).padStart(2, '0'); return hlSchedYmd(d) + 'T' + pad(d.getHours()) + ':' + pad(d.getMinutes()); }
@@ -172,7 +173,7 @@ export default function (ui) {
     return 'custom';
   }
   function activeTopics() {
-    const topics = hlTopicCatalog().filter((t) => t.archivedAt == null).map((t) => [t.id, hlTopicPath(t.id).map((x) => x.title).join(' › ')]);
+    const topics = ui.topicCatalog().filter((t) => t.archivedAt == null).map((t) => [t.id, ui.topicPath(t.id).map((x) => x.title).join(' › ')]);
     topics.sort((a, b) => a[1].localeCompare(b[1]));
     return topics;
   }
@@ -196,7 +197,7 @@ export default function (ui) {
       { id: 'hl-sch-notify', label: tr('fldNotify'), value: held('hl-sch-notify', cur?.notify ? JSON.stringify(cur.notify, null, 2) : ''), area: true, mono: true, rows: 3, help: tr('helpNotify') },
       { id: 'hl-sch-about', label: tr('fldAbout'), value: held('hl-sch-about', cur?.about || '') },
       { id: 'hl-sch-ref', label: tr('fldRef'), value: held('hl-sch-ref', cur?.ref || '') },
-      { id: 'hl-sch-topic', label: tr('fldTopic'), value: held('hl-sch-topic', cur ? cur.topicId || '' : HL.topic?.id || ''), options: [['', tr('global')], ...topics] },
+      { id: 'hl-sch-topic', label: tr('fldTopic'), value: held('hl-sch-topic', cur ? cur.topicId || '' : ui.topic()?.id || ''), options: [['', tr('global')], ...topics] },
     ];
     /* A new one-off: on the day chosen on the calendar when that is still to come, else an hour from now. */
     const at = w && w.kind === 'once' ? hlSchedLocal(w.at) : HLS.day && HLS.day > hlSchedYmd(new Date()) ? HLS.day + 'T09:00' : hlSchedLocal(Date.now() + 3600000);
@@ -211,32 +212,32 @@ export default function (ui) {
       submit: function () {
         const stop = function (why) { throw new Error(why); };
         let rule, same = false;   /* a rule that was not touched is not sent: the task keeps the time it is due next */
-        if (kind === 'once') { const v = val('hl-sch-at'), t = Date.parse(v); if (!t) return false; rule = { kind: 'once', at: t }; same = !!w && w.kind === 'once' && hlSchedLocal(w.at) === v; }
-        else if (kind === 'every') { const n = Number(val('hl-sch-n')) * Number(val('hl-sch-unit')); if (!(n >= 1)) return stop(tr('errInterval')); rule = { kind: 'every', minutes: n }; same = !!w && w.kind === 'every' && w.minutes === n; }
+        if (kind === 'once') { const v = ui.val('hl-sch-at'), t = Date.parse(v); if (!t) return false; rule = { kind: 'once', at: t }; same = !!w && w.kind === 'once' && hlSchedLocal(w.at) === v; }
+        else if (kind === 'every') { const n = Number(ui.val('hl-sch-n')) * Number(ui.val('hl-sch-unit')); if (!(n >= 1)) return stop(tr('errInterval')); rule = { kind: 'every', minutes: n }; same = !!w && w.kind === 'every' && w.minutes === n; }
         else {
           const days = [0, 1, 2, 3, 4, 5, 6].filter(function (n) { const el = document.getElementById('hl-sch-d' + n); return el && el.checked; });
           if (kind === 'weekly' && !days.length) return stop(tr('errWeekdays'));
-          rule = Object.assign({ kind: 'daily', time: val('hl-sch-time') }, kind === 'weekly' && days.length < 7 ? { days: days } : {});
+          rule = Object.assign({ kind: 'daily', time: ui.val('hl-sch-time') }, kind === 'weekly' && days.length < 7 ? { days: days } : {});
           same = !!w && w.kind === 'daily' && w.time === rule.time && JSON.stringify(w.days || null) === JSON.stringify(rule.days || null);
         }
         const body = same ? {} : { when: rule };
         if (!cur?.key) {
           if (execMode === 'steps') {
             let steps;
-            try { steps = JSON.parse(val('hl-sch-steps') || '[]'); }
+            try { steps = JSON.parse(ui.val('hl-sch-steps') || '[]'); }
             catch { return stop(tr('errSteps')); }
             if (!Array.isArray(steps) || !steps.length) return stop(tr('errSteps'));
             body.steps = steps;
           } else {
-            const op = val('hl-sch-op');
+            const op = ui.val('hl-sch-op');
             if (!op) return stop(tr('errOp'));
             let args;
-            try { args = JSON.parse(val('hl-sch-args') || '{}'); }
+            try { args = JSON.parse(ui.val('hl-sch-args') || '{}'); }
             catch { return stop(tr('errArgs')); }
             if (!args || typeof args !== 'object' || Array.isArray(args)) return stop(tr('errArgs'));
             Object.assign(body, { op, args });
           }
-          const notifyRaw = val('hl-sch-notify').trim();
+          const notifyRaw = ui.val('hl-sch-notify').trim();
           if (notifyRaw) {
             let notify;
             try { notify = JSON.parse(notifyRaw); }
@@ -246,9 +247,9 @@ export default function (ui) {
           } else if (cur?.notify) {
             body.notify = null;
           }
-          Object.assign(body, { about: val('hl-sch-about'), ref: val('hl-sch-ref'), topicId: val('hl-sch-topic') || null });
+          Object.assign(body, { about: ui.val('hl-sch-about'), ref: ui.val('hl-sch-ref'), topicId: ui.val('hl-sch-topic') || null });
         }
-        return hlSave((cur ? ui.request('PATCH', '/api/schedule/tasks/' + cur.id, body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; hlSchedChanged(); }));
+        return ui.save((cur ? ui.request('PATCH', '/api/schedule/tasks/' + cur.id, body) : ui.request('POST', '/api/schedule/tasks', body)).then(function () { HLS.dialog = null; hlSchedChanged(); }));
       },
     };
   }
@@ -277,43 +278,43 @@ export default function (ui) {
         ...timeFields,
         { id: 'hl-evt-remind', label: tr('fldEvtRemind'), options: remindPresets(), value: remind },
         ...remindFields,
-        { id: 'hl-evt-topic', label: tr('fldTopic'), value: held('hl-evt-topic', cur ? cur.topicId || '' : HL.topic?.id || ''), options: [['', tr('global')], ...topics] },
+        { id: 'hl-evt-topic', label: tr('fldTopic'), value: held('hl-evt-topic', cur ? cur.topicId || '' : ui.topic()?.id || ''), options: [['', tr('global')], ...topics] },
         { id: 'hl-evt-ref', label: tr('fldRef'), value: held('hl-evt-ref', cur?.ref || '') },
         { id: 'hl-evt-note', label: tr('fldEvtNote'), value: held('hl-evt-note', cur?.note || ''), area: true, rows: 3 },
       ], pane),
       submit: function () {
         const stop = function (why) { throw new Error(why); };
-        const title = val('hl-evt-title').trim();
+        const title = ui.val('hl-evt-title').trim();
         if (!title) return stop(tr('errEvtTitle'));
         const body = {
           title,
-          topicId: val('hl-evt-topic') || null,
-          ref: val('hl-evt-ref').trim(),
-          note: val('hl-evt-note').trim(),
+          topicId: ui.val('hl-evt-topic') || null,
+          ref: ui.val('hl-evt-ref').trim(),
+          note: ui.val('hl-evt-note').trim(),
         };
         if (mode === 'allDay') {
-          const startDate = val('hl-evt-start-date'), endDate = val('hl-evt-end-date') || startDate;
+          const startDate = ui.val('hl-evt-start-date'), endDate = ui.val('hl-evt-end-date') || startDate;
           if (!startDate || !endDate || endDate < startDate) return stop(tr('errEvtDates'));
           Object.assign(body, { allDay: true, startDate, endDate });
         } else {
-          const start = Date.parse(val('hl-evt-start')), end = Date.parse(val('hl-evt-end'));
+          const start = Date.parse(ui.val('hl-evt-start')), end = Date.parse(ui.val('hl-evt-end'));
           if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return stop(tr('errEvtTimes'));
           Object.assign(body, { allDay: false, start, end });
         }
-        const remindVal = val('hl-evt-remind');
-        const keepExistingRemind = cur && remindVal === initRemind && (remindVal !== 'custom' || hlSchedLocal(cur.remind.at) === val('hl-evt-remind-at'));
+        const remindVal = ui.val('hl-evt-remind');
+        const keepExistingRemind = cur && remindVal === initRemind && (remindVal !== 'custom' || hlSchedLocal(cur.remind.at) === ui.val('hl-evt-remind-at'));
         if (!keepExistingRemind) {
           if (remindVal === 'none') {
             if (cur?.remind) body.remind = null;
           } else if (remindVal === 'custom') {
-            const at = Date.parse(val('hl-evt-remind-at'));
+            const at = Date.parse(ui.val('hl-evt-remind-at'));
             if (!Number.isFinite(at)) return stop(tr('errEvtRemindAt'));
             body.remind = { at };
           } else {
             body.remind = { beforeMinutes: Number(remindVal) };
           }
         }
-        return hlSave((cur ? ui.request('PATCH', '/api/schedule/events/' + cur.id, body) : ui.request('POST', '/api/schedule/events', body)).then(function () { HLS.dialog = null; hlSchedChanged(); }));
+        return ui.save((cur ? ui.request('PATCH', '/api/schedule/events/' + cur.id, body) : ui.request('POST', '/api/schedule/events', body)).then(function () { HLS.dialog = null; hlSchedChanged(); }));
       },
     };
   }
@@ -323,7 +324,7 @@ export default function (ui) {
     }, 0);
   }
   function hlSchedCreateDialog({ pane = 'event', carry = {} } = {}) {
-    if (!HL_TOPIC_CATALOG) return hlTopicCatalogRead().then(() => hlSchedCreateDialog({ pane, carry }), ui.fail);
+    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => hlSchedCreateDialog({ pane, carry }), ui.fail);
     const topics = activeTopics();
     const evSpec = buildEventSpec({ carry, topics, pane: 'event' });
     const taskSpec = buildTaskSpec({ carry, topics, pane: 'task' });
@@ -339,7 +340,7 @@ export default function (ui) {
   }
   function hlSchedForm({ task: cur, carry = {} }) {
     if (!cur) return hlSchedCreateDialog({ pane: 'task', carry });
-    if (!HL_TOPIC_CATALOG) return hlTopicCatalogRead().then(() => hlSchedForm({ task: cur, carry }), ui.fail);
+    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => hlSchedForm({ task: cur, carry }), ui.fail);
     const spec = buildTaskSpec({ cur, carry, topics: activeTopics() });
     HLS.dialog = { kind: 'task', task: cur };
     ui.dialog({
@@ -352,7 +353,7 @@ export default function (ui) {
   }
   function hlSchedEventForm({ event: cur, carry = {} }) {
     if (!cur) return hlSchedCreateDialog({ pane: 'event', carry });
-    if (!HL_TOPIC_CATALOG) return hlTopicCatalogRead().then(() => hlSchedEventForm({ event: cur, carry }), ui.fail);
+    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => hlSchedEventForm({ event: cur, carry }), ui.fail);
     const spec = buildEventSpec({ cur, carry, topics: activeTopics() });
     HLS.dialog = { kind: 'event', event: cur };
     ui.dialog({
@@ -363,7 +364,7 @@ export default function (ui) {
   }
   function collectDialogCarry() {
     const carry = {};
-    (S.dialog?.fields || []).forEach(function (f) {
+    (ui.dialogState()?.fields || []).forEach(function (f) {
       if (!f.id) return;
       const el = document.getElementById(f.id);
       if (el) carry[f.id] = el.type === 'checkbox' ? el.checked : el.value;
@@ -378,46 +379,50 @@ export default function (ui) {
   actions.hlSchedEventEdit = hlSchedEventForm;
   actions.hlSchedEventRemove = function (d) {
     const ev = (HLS.shown?.events || []).find(function (x) { return x.id === d.id; }); if (!ev) return;
-    ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return hlSave(ui.request('DELETE', '/api/schedule/events/' + ev.id).then(hlSchedRead)); } });
+    ui.dialog({ title: tr('dlgEvtDelTitle'), text: tr('dlgEvtDelText', ev.title), ok: tr('delete'), on: function () { return ui.save(ui.request('DELETE', '/api/schedule/events/' + ev.id).then(hlSchedRead)); } });
   };
   document.addEventListener('change', function (e) {
     const id = e.target?.id;
-    if (!S.dialog || !HLS.dialog) return;
+    const dlg = ui.dialogState();
+    if (!dlg || !HLS.dialog) return;
     if (id !== 'hl-sch-kind' && id !== 'hl-sch-exec' && id !== 'hl-evt-mode' && id !== 'hl-evt-remind') return;
     const carry = collectDialogCarry();
-    if (HLS.dialog.kind === 'create') hlSchedCreateDialog({ pane: S.dialog.panes?.cur || 'event', carry });
+    if (HLS.dialog.kind === 'create') hlSchedCreateDialog({ pane: dlg.panes?.cur || 'event', carry });
     else if (HLS.dialog.kind === 'task') hlSchedForm({ task: HLS.dialog.task, carry });
     else if (HLS.dialog.kind === 'event') hlSchedEventForm({ event: HLS.dialog.event, carry });
   }, { signal: ui.signal });
 
 
-  let runTopic, runTasks = [], upcomingRead = 0;
+  let runTopicId = '', runTasks = [], upcomingRead = 0;
   function readUpcoming() {
     if (!ui.shown('run')) return;
-    const topic = HL.topic, read = ++upcomingRead;
-    return ui.request('GET', '/api/schedule/tasks?topic=' + encodeURIComponent(topic.id)).catch(function () { return []; }).then(function (tasks) {
-      if (ui.signal.aborted || read !== upcomingRead || topic !== HL.topic || !ui.shown('run')) return;
-      runTasks = tasks.filter(function (task) { return task.topicId === topic.id && task.enabled; });
-      render(true);
+    const topicId = ui.topic()?.id || '', read = ++upcomingRead;
+    if (!topicId) return;
+    return ui.request('GET', '/api/schedule/tasks?topic=' + encodeURIComponent(topicId)).catch(function () { return []; }).then(function (tasks) {
+      if (ui.signal.aborted || read !== upcomingRead || topicId !== (ui.topic()?.id || '') || !ui.shown('run')) return;
+      runTasks = tasks.filter(function (task) { return task.topicId === topicId && task.enabled; });
+      ui.render();
     });
   }
   function updateUpcoming() {
-    const topic = ui.shown('run') ? HL.topic : null;
-    if (topic === runTopic) return;
-    runTopic = topic;
+    const topicId = ui.shown('run') ? (ui.topic()?.id || '') : '';
+    if (topicId === runTopicId) return;
+    runTopicId = topicId;
     runTasks = [];
-    if (topic) readUpcoming();
+    if (topicId) readUpcoming();
   }
   function update() {
     updateUpcoming();
     /* Start reads after the page or pane is visible. A model may also be sampled while it is being replaced. */
-    const seen = ui.shown('schedule') ? S.route + ':' + NAV.seq + ':' + hlSchedQuery() : '';
+    const curRoute = ui.route();
+    const seen = ui.shown('schedule') ? curRoute.route + ':' + curRoute.navSeq + ':' + hlSchedQuery() : '';
     if (seen === HLS.seen) return;
     HLS.seen = seen;
     if (seen) hlSchedChanged();
   }
   models.hlScheduleRun = function () {
-    const tasks = (runTopic === HL.topic ? runTasks : []).map(function (task) {
+    const curId = ui.topic()?.id || '';
+    const tasks = (runTopicId && runTopicId === curId ? runTasks : []).map(function (task) {
       return { id: task.id, title: taskTitle(task),
         sub: [task.about && taskOpLabel(task), task.when.kind === 'once' ? '' : task.rule, tr('nextAt', hlSchedWhen(task.next))].filter(Boolean).join(' · '),
         ...goes(task) };

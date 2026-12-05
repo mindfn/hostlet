@@ -1134,13 +1134,17 @@ document.addEventListener('submit', function (e) {
 });
 /* 提交：同步的校验（返回 false、抛错）留在对话框里。确定之后要等的（安装、更新、保存……）：对话框马上关，
    打开它的那个按钮自己转（进行中，和刷新同一个状态）；没成功（false、{ error }、出错）就带着填过的内容和原因重新打开同一个对话框 */
+let DLG_SUBMITTING = null;
 function dialogSubmit() {
   const d = S.dialog;
   if (!d || !d.ok || d.signal?.aborted) return;
   dlgSync(); d.error = ''; S.dialog = null;
   let result;
+  const prevSubmitting = DLG_SUBMITTING;
+  DLG_SUBMITTING = d;
   try { result = d.on && d.on(); }
   catch (error) { if (!d.signal?.aborted) { S.dialog = d; dlgError(error.message || String(error)); } return; }
+  finally { DLG_SUBMITTING = prevSubmitting; }
   if (result === false) { if (!S.dialog && !d.signal?.aborted) S.dialog = d; render(true); return false; }   /* 校验没过：留在对话框里 */
   if (!result || typeof result.then !== 'function') { if (!d.on) render(true); return result; }
   const from = d.from, again = function (error) { if (!S.dialog && !d.signal?.aborted) { d.error = error; S.dialog = d; } };

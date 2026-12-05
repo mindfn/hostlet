@@ -2,11 +2,11 @@ export default function (ui) {
   const t = ui.t;
   const endpoint = (op) => '/api/plugins/signals/' + op;
   const signals = (id) => '/api/topics/' + encodeURIComponent(id) + '/signals';
-  const stateFor = (topicId) => (S.plug.signals ||= Object.create(null))[topicId] ||= Object.create(null);
-  const name = (id) => HL.members.find((member) => member.id === id)?.name ?? id;
-  const candidates = (topicId) => HL.members.filter((member) => member.enabled && member.kind === 'agent' && (!topicId || hlWorksHere(topicId)(member)));
-  const topicOptions = (except) => hlTopicCatalog().filter((topic) => topic.id !== except && topic.archivedAt == null)
-    .map((topic) => [topic.id, hlTopicPath(topic.id).map((step) => step.title).join(' › ')]);
+  const stateFor = (topicId) => ui.pluginState(topicId);
+  const name = (id) => ui.members().find((member) => member.id === id)?.name ?? id;
+  const candidates = (topicId) => ui.members().filter((member) => member.enabled && member.kind === 'agent' && (!topicId || ui.topicWorksHere(topicId, member)));
+  const topicOptions = (except) => ui.topicCatalog().filter((topic) => topic.id !== except && topic.archivedAt == null)
+    .map((topic) => [topic.id, ui.topicPath(topic.id).map((step) => step.title).join(' › ')]);
 
   const notesPath = (topicId) => '/api/topics/' + encodeURIComponent(topicId) + '/annotations';
   let noteTarget, noteRead;
@@ -25,24 +25,24 @@ export default function (ui) {
       const request = ++latest;
       let result;
       try {
-        const { cards } = await hlFetch('GET', '/api/annotations?' + query, undefined, signal);
+        const { cards } = await ui.request('GET', '/api/annotations?' + query, undefined, signal);
         result = { cards: cards.filter((card) => card.kind === 'comment' && !card.locator), error: undefined };
       } catch (error) {
         result = { error: error.message };
       }
       if (signal.aborted || request !== latest) return;
       Object.assign(read, result);
-      render(true);
+      ui.render();
     }
-    hlDocumentListen('annotations.changed', ({ topicId }) => {
+    ui.documents.listen('annotations.changed', ({ topicId }) => {
       if (!topicId || topicId === read.topicId) reload();
     }, signal);
-    hlDocumentListen('open', reload, signal);
+    ui.documents.listen('open', reload, signal);
     reload();
   }
 
   function notesFor(item, inboxId) {
-    const notesOn = plugOn('annotations');
+    const notesOn = ui.pluginEnabled('annotations');
     noteTarget = notesOn && item.resource ? { topicId: inboxId, resource: item.resource } : undefined;
     const read = noteTarget && noteRead?.resource === noteTarget.resource ? noteRead : undefined;
     const notes = (read?.cards ?? []).map((card) => {
@@ -83,7 +83,7 @@ export default function (ui) {
       canRead: !!item.doc || item.editable, reading,
       newTopicLabel: t(item.itemTopicId === inboxId ? 'newTopic' : 'newChild'),
       dismissed: item.state === 'dismissed',
-      reader: full ? hlFileModel('0:' + full, inboxId) : null,
+      reader: full ? ui.fileModel('0:' + full, inboxId) : null,
       player: media && !pdf ? { id: item.id, kind: media.kind, src: media.url, label: item.title } : null,
       pdf: pdf && media.url !== item.url ? media.url : null,
       summaryLabel: item.digestBy ? name(item.digestBy) : t('noMember'),
@@ -112,10 +112,10 @@ export default function (ui) {
   }
 
   function editSource(inboxId, source, group) {
-    if (!HL_TOPIC_CATALOG) return hlTopicCatalogRead().then(() => editSource(inboxId, source, group), ui.fail);
+    if (!ui.hasTopicCatalog()) return ui.readTopicCatalog().then(() => editSource(inboxId, source, group), ui.fail);
     const moving = !!source;
     ui.dialog({
-      title: t(moving ? 'moveSource' : 'addSource'), ok: tc(moving ? 'common.save' : 'common.add'),
+      title: t(moving ? 'moveSource' : 'addSource'), ok: ui.tc(moving ? 'common.save' : 'common.add'),
       fields: [
         ...(moving ? [] : [
           { id: 'signals-source-url', label: t('feedUrl'), req: true },
@@ -125,10 +125,10 @@ export default function (ui) {
           options: [['', t('global')], ...topicOptions(inboxId)] },
       ],
       on: () => {
-        const target = val('signals-source-topic');
-        return hlSave(moving
+        const target = ui.val('signals-source-topic');
+        return ui.save(moving
           ? ui.request('PATCH', endpoint('sources/' + encodeURIComponent(source)), { topicId: target })
-          : ui.request('POST', signals(target || inboxId) + '/sources', { url: val('signals-source-url'), name: val('signals-source-name') }));
+          : ui.request('POST', signals(target || inboxId) + '/sources', { url: ui.val('signals-source-url'), name: ui.val('signals-source-name') }));
       },
     });
   }
@@ -138,26 +138,26 @@ export default function (ui) {
       const { source, topicId } = context ?? {};
       if (source?.surface === view && source.locator?.range?.detail) {
         pick(topicId, source.target);
-        render(true);
+        ui.render();
       }
     },
     update: updateNotes,
     dispose() { noteRead?.controller.abort(); },
     models: {
       workbench() {
-        const topicId = HL.topic.id;
+        const topicId = ui.topic().id;
         const state = stateFor(topicId);
         const tab = state.tab || 'items', showSources = tab === 'sources';
         const key = `signals:${topicId}:${tab}`;
-        const allTopics = hlTopicViewSpec(topicId)?.args?.defaultScope === 'all';
-        const { q, conds } = labelSearchValue(key, { defaultScope: allTopics ? false : 'topic' });
+        const allTopics = ui.topicViewSpec(topicId)?.args?.defaultScope === 'all';
+        const { q, conds } = ui.search.value(key, { defaultScope: allTopics ? false : 'topic' });
         const conditions = Object.fromEntries(conds.map(({ type, id }) => [type, id]));
         const scope = conditions.scope ?? 'all';
         Object.assign(state, {
           scope, q: q.trim(), filter: showSources ? 'all' : conditions.state ?? 'all',
           source: showSources ? undefined : conditions.source, manage: showSources || undefined,
         });
-        const { inbox, load, pending } = VM.plugin('signals', { inbox: 'inbox' });
+        const { inbox, load, pending } = ui.pluginData({ inbox: 'inbox' });
         const item = inbox?.detail[0], inboxId = inbox?.inboxId;
         const sources = inbox?.sourceOptions ?? [];
         const management = showSources ? inbox?.management : undefined;
@@ -188,44 +188,44 @@ export default function (ui) {
     },
     actions: {
       selectItem({ id }) {
-        pick(HL.topic.id, id);
-        render(true);
+        pick(ui.topic().id, id);
+        ui.render();
       },
       closeItem() {
-        pick(HL.topic.id, undefined);
-        render(true);
+        pick(ui.topic().id, undefined);
+        ui.render();
       },
       async readItem({ item, topicId, refresh = false }) {
-        const here = HL.topic.id, state = stateFor(here);
+        const here = ui.topic().id, state = stateFor(here);
         const request = { item };
         state.reading = request;
-        render(true);
+        ui.render();
         try {
           const { doc, topicId: owner } = await ui.request('POST', endpoint('read'), { id: topicId, item, mode: refresh ? 'refresh' : 'expand' });
-          if (HL.topic?.id !== here || state.selected !== item || state.tab !== 'items' || state.reading !== request) return;
+          if (ui.topic()?.id !== here || state.selected !== item || state.tab !== 'items' || state.reading !== request) return;
           if (owner === here) {
             state.full = { item, doc };
-            if (refresh) hlFileRead('0:' + doc, true);
+            if (refresh) ui.readFile('0:' + doc, true);
           } else {
             // Document annotations and quotes use the topic that owns the saved file.
-            await A.hlTopic({ id: owner, after() {
+            await ui.openTopic(owner, { after() {
               pick(owner, item);
               stateFor(owner).full = { item, doc };
-              hlMainOpen(owner, 'signals.inbox');
+              ui.openMainView(owner, 'signals.inbox');
             } });
           }
         } catch (error) { ui.fail(error); }
         finally {
           if (state.reading === request) delete state.reading;
-          render(true);
+          ui.render();
         }
       },
       async directDiscuss({ item, topicId }) {
         try {
           const result = await ui.request('POST', endpoint('direct-discuss'), { id: topicId, item });
-          return A.hlTopic({ id: result.topicId, after() {
-            hlMainOpen(result.topicId, 'chat');
-            A.composeQuote({ ...result.reference, topicId: result.topicId });
+          return ui.openTopic(result.topicId, { after() {
+            ui.openMainView(result.topicId, 'chat');
+            ui.composeQuote({ ...result.reference, topicId: result.topicId });
           } });
         } catch (error) { ui.fail(error); }
       },
@@ -233,25 +233,25 @@ export default function (ui) {
         const show = () => ui.dialog({ title: t('linkTopic'), ok: t('linkTopic'),
           fields: [{ id: 'signals-link-topic', label: t('targetTopic'), req: true, options: [['', t('targetTopic')], ...topicOptions(inboxId)] }],
           on: () => {
-            const target = val('signals-link-topic');
-            return target ? hlSave(plugWrite('signals', 'link', { id: topicId, item, topicId: target })) : false;
+            const target = ui.val('signals-link-topic');
+            return target ? ui.save(ui.pluginWrite('link', { id: topicId, item, topicId: target })) : false;
           },
         });
-        return HL_TOPIC_CATALOG ? show() : hlTopicCatalogRead().then(show, ui.fail);
+        return ui.hasTopicCatalog() ? show() : ui.readTopicCatalog().then(show, ui.fail);
       },
       setMember({ member, topicId }) {
         const members = candidates(topicId).map((row) => row.id);
         const label = t('topicMember');
-        ui.dialog({ title: label, ok: tc('common.save'), fields: [{ id: 'signals-member', label, value: member || '',
+        ui.dialog({ title: label, ok: ui.tc('common.save'), fields: [{ id: 'signals-member', label, value: member || '',
           members, none: t('inheritMember') }],
           on: () => {
-            const value = val('signals-member');
-            return hlSave(ui.request('POST', signals(topicId) + '/digest', { member: value }));
+            const value = ui.val('signals-member');
+            return ui.save(ui.request('POST', signals(topicId) + '/digest', { member: value }));
           },
         });
       },
       summarize({ item, topicId, member }) {
-        return plugWrite('signals', 'summarize', { id: topicId, item, member }).catch(ui.fail);
+        return ui.pluginWrite('summarize', { id: topicId, item, member }).catch(ui.fail);
       },
       editNote({ item, topicId, inboxId, resource, note, entryId, text }) {
         async function save(body) {
@@ -260,11 +260,11 @@ export default function (ui) {
           const address = resource ?? (await ui.request('POST', endpoint('read'), { id: topicId, item, mode: 'preview' })).resource;
           return ui.request('POST', path, { resource: address, body, kind: 'comment' });
         }
-        ui.dialog({ title: t(note ? 'editNote' : 'addNote'), ok: tc('common.save'),
+        ui.dialog({ title: t(note ? 'editNote' : 'addNote'), ok: ui.tc('common.save'),
           fields: [{ id: 'signals-note-text', label: t('notes'), area: true, rows: 6, req: true, value: text || '' }],
           on: () => {
-            const value = val('signals-note-text');
-            return value.trim() ? hlSave(save(value)) : false;
+            const value = ui.val('signals-note-text');
+            return value.trim() ? ui.save(save(value)) : false;
           },
         });
       },
@@ -272,7 +272,7 @@ export default function (ui) {
         return ui.request('DELETE', notesPath(inboxId) + '/' + encodeURIComponent(note)).catch(ui.fail);
       },
       refresh({ allTopics }) {
-        return ui.request('POST', endpoint('refresh'), allTopics ? {} : { id: HL.topic.id }).catch(ui.fail);
+        return ui.request('POST', endpoint('refresh'), allTopics ? {} : { id: ui.topic().id }).catch(ui.fail);
       },
       addSource({ inboxId }) { editSource(inboxId, undefined, inboxId); },
       moveSource({ inboxId, id, topicId }) { editSource(inboxId, id, topicId); },

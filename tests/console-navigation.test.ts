@@ -3,6 +3,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createContext, Script } from 'node:vm';
+import ts from 'typescript';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
 import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
 
@@ -4326,7 +4327,16 @@ test('signal tabs keep independent label searches and reuse the inbox read as co
     fixtureTopics([{ id: 'top_signals', title: 'Signals' }, { id: 'top_parent', title: 'Parent' }]);
     HL.topic = fixtureTopicAt(0);
     PDL_PLUGIN_REQ.signals = ${JSON.stringify(fragment.requests)};
-    const workbench = (${factory})({ t: key => key, key: action => 'plugin:signals/' + action }).models.workbench;
+    const workbench = (${factory})({
+      t: key => key, key: action => 'plugin:signals/' + action,
+      topic: () => HL.topic, members: () => HL.members || [],
+      pluginState: id => (S.plug.signals ||= Object.create(null))[id] ||= Object.create(null),
+      topicViewSpec: hlTopicViewSpec,
+      search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
+      pluginData: spec => VM.plugin('signals', spec),
+      pluginEnabled: plugOn,
+      render: () => render(true),
+    }).models.workbench;
     const itemsKey = workbench().search.key;
     const inboxRead = [...PLUG_CACHE.values()][0];
     inboxRead.value = {
@@ -5204,13 +5214,16 @@ function runPanel(withSchedule = false) {
     defineI18nPack(bgFrag.ns || 'background', bgFrag.i18n);
     hlPluginBind('background', bgReg, { default: mountBackground });
     const schedFrag = ${withSchedule ? readPlugin('schedule/console/pdl.json') : 'null'};
-    if (schedFrag) defineI18nPack(schedFrag.ns || 'schedule', schedFrag.i18n);
-    const schedule = ${withSchedule} ? mountSchedule({
-      shown: hlViewShown, request: hlFetch, signal: new AbortController().signal,
-      t: (k, ...a) => tc((schedFrag.ns || 'schedule') + '.' + k, ...a), tText: tcText, lang: () => S.lang,
-    }) : null;
-    Object.entries(schedule?.events || {}).forEach(([event, fn]) =>
-      plugEvents.addEventListener(event, e => fn(JSON.parse(e.data))));
+    if (schedFrag) {
+      S.plugins.schedule = { installed: true, on: true };
+      const schedReg = { name: 'schedule', revision: 'test', routes: [] };
+      PLUG_INDEX.set('schedule', schedReg);
+      PDL_PLUGIN_FRAGS.schedule = schedFrag;
+      PDL_PLUGIN_LOADED.schedule = Promise.resolve();
+      defineI18nPack(schedFrag.ns || 'schedule', schedFrag.i18n);
+      hlPluginBind('schedule', schedReg, { default: mountSchedule });
+    }
+    const schedule = ${withSchedule} ? PLUG_INDEX.get('schedule').ui : null;
   `);
   return { ...nav, json: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')')) };
 }
@@ -5489,6 +5502,13 @@ test('the restart console fragment reads its status once and waits on restart ev
       dialog(spec) { return dialog(spec); },
       fail: hlFail,
       shown: () => false,
+      render: () => render(true),
+      vm: vmRead,
+      owner: () => HL.owner,
+      topic: hlPluginTopicSnapshot,
+      topicById: hlTopic,
+      toast: toast,
+      closePop: popClose,
     });
     for (const [id, model] of Object.entries(restart.models)) VM['plugin:restart/' + id] = model;
     for (const [id, act] of Object.entries(restart.actions)) A['plugin:restart/' + id] = act;
@@ -5566,6 +5586,13 @@ async function restartRacePanel() {
       dialog(spec) { return dialog(spec); },
       fail: hlFail,
       shown: () => false,
+      render: () => render(true),
+      vm: vmRead,
+      owner: () => HL.owner,
+      topic: hlPluginTopicSnapshot,
+      topicById: hlTopic,
+      toast: toast,
+      closePop: popClose,
     });
     for (const [id, model] of Object.entries(restart.models)) VM['plugin:restart/' + id] = model;
     for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
@@ -5629,6 +5656,13 @@ test('the restart waiting dialog follows the waiting detail and its actions call
       dialog(spec) { return dialog(spec); },
       fail: hlFail,
       shown: () => false,
+      render: () => render(true),
+      vm: vmRead,
+      owner: () => HL.owner,
+      topic: hlPluginTopicSnapshot,
+      topicById: hlTopic,
+      toast: toast,
+      closePop: popClose,
     });
     for (const [id, model] of Object.entries(restart.models)) VM['plugin:restart/' + id] = model;
     for (const [id, act] of Object.entries(restart.actions)) A['plugin:restart/' + id] = act;
@@ -6413,6 +6447,14 @@ test('sessions execution section collapses into one button and runs search and I
       t,
       shown: () => true,
       fail: (err: unknown) => { throw err; },
+      render: () => {},
+      topic: () => HL.topic,
+      popIsOpen: (name: string) => !!S.popOn[name],
+      popOpen: (name: string) => { S.popOn[name] = true; },
+      closePop: (name: string) => { delete S.popOn[name]; closed++; },
+      clearPop: (name: string) => { delete S.popOn[name]; },
+      openMenu: (items: unknown) => { S.menu = { items }; menuAnchorCalls++; },
+      pickDirectory: (_title: string, cb: (p: string) => void) => cb('/picked/dir'),
       request: async (method: string, path: string, body?: unknown) => {
         requests.push({ method, path, body });
         const handler = replies[`${method} ${path}`];
@@ -6510,6 +6552,12 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         t: (key: string) => key,
         shown: () => true,
         fail: (err: unknown) => { throw err; },
+        render: () => {},
+        topic: () => HL.topic,
+        popIsOpen: (name: string) => !!S.popOn[name],
+        popOpen: (name: string) => { S.popOn[name] = true; },
+        closePop: (name: string) => { delete S.popOn[name]; },
+        clearPop: (name: string) => { delete S.popOn[name]; },
         request: async (method: string, path: string) => {
           calls.push({ method, path });
           if (method !== 'GET') return pending.promise;
@@ -6564,6 +6612,12 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
           t: (key: string) => key,
           shown: () => true,
           fail: (err: unknown) => { throw err; },
+          render: () => {},
+          topic: () => HL.topic,
+          popIsOpen: (name: string) => !!S.popOn[name],
+          popOpen: (name: string) => { S.popOn[name] = true; },
+          closePop: (name: string) => { delete S.popOn[name]; },
+          clearPop: (name: string) => { delete S.popOn[name]; },
           request: async (method: string, path: string, body?: Record<string, string>) => {
             if (method === 'GET') {
               return {
@@ -6658,6 +6712,13 @@ test('sessions async find, adopt, clear, and directory-pick callbacks ignore sta
         t: (key: string) => key,
         shown: () => true,
         fail: (err: unknown) => { throw err; },
+        render: () => {},
+        topic: () => HL.topic,
+        popIsOpen: (name: string) => !!S.popOn[name],
+        popOpen: (name: string) => { S.popOn[name] = true; },
+        closePop: (name: string) => { delete S.popOn[name]; },
+        clearPop: (name: string) => { delete S.popOn[name]; },
+        pickDirectory: (_title: string, cb: (p: string) => void) => { pickedCb = cb; },
         request: async (method: string, path: string, body?: unknown) => {
           calls.push({ method, path, body });
           return { members: [{ id: 'm1', name: 'Dex', sessionId: null }, { id: 'm2', name: 'Pinion', sessionId: null }], dirs: ['/d'] };
@@ -6860,7 +6921,13 @@ test('mounting the terminal workbench view checks hlView and opens the active to
       terminal: Object.assign({ revision: '1' }, ${fragment}),
     });
     const mount = (${factory});
-    const mounted = mount({ shown: hlViewShown, io: hlIoOn });
+    const mounted = mount({
+      shown: hlViewShown, io: hlIoOn, emit: ioSend, tc, fail: hlFail,
+      render: () => render(true), drawSoon: () => hlDrawSoon(),
+      dialogState: () => S.dialog, topic: () => HL.topic,
+      effectiveMain: hlEffectiveMain, viewVisible: hlView,
+      registerTerminal(impl) { const prev = PLATFORM.terminal; PLATFORM.terminal = impl; return () => { PLATFORM.terminal = prev; }; },
+    });
     ENGINE_PARTS.tabVisible = (place) => place === 'panel' ? ['terminal'] : [];
     S.panel = 'terminal';
 
@@ -7144,6 +7211,10 @@ test('usage search scopes only from its topic condition and ignores a response f
     VM['plugin:ops/dashboard'] = () => ({ topicId, key: topicId || 'global', tab: 'usage' });
     const usage = (${factory})({
       key: key => key, t: key => key, lang: () => 'en', signal: new AbortController().signal,
+      render: () => render(true),
+      vm: vmRead,
+      identity: hlIdentity,
+      search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
       request(method, path) {
         const query = Object.fromEntries(new URL(path, location.origin).searchParams);
         return new Promise(resolve => pending.push({ query, resolve }));
@@ -7243,6 +7314,23 @@ test('memory renders an independent engine by its capabilities and reruns a sear
     const memory = mountMemory({
       shown: () => true, key: id => id, dialog: spec => { opened = spec; }, fail: error => { throw error; },
       t: (k, ...a) => tc('wsMemory.' + k, ...a), tText: tcText, lang: () => S.lang,
+      render: () => render(true),
+      route: () => ({ route: S.route, tab: S.panel || null, topicId: HL.topic?.id || null, param: S.param ?? null, navSeq: NAV.seq, panelWide: !!S.panelWide }),
+      isMessageDeleted: id => HL_DELETED.has(id),
+      topicRef: hlTopicRef,
+      line: hlLine,
+      formatTime: hlMsgTime,
+      search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
+      config: {
+        group: typeof hlConfigGroup === 'function' ? hlConfigGroup : () => null,
+        field: typeof hlConfigField === 'function' ? hlConfigField : () => null,
+        refresh: typeof hlConfigRefresh === 'function' ? hlConfigRefresh : () => null,
+        model: typeof cfModel === 'function' ? cfModel : () => null,
+        values: typeof cfValues === 'function' ? cfValues : () => ({}),
+        runAction: typeof hlRunAction === 'function' ? hlRunAction : () => {},
+        modelInstallDialog: typeof modelInstallDialog === 'function' ? modelInstallDialog : () => {},
+      },
+      val,
       async request(method, path, body) {
         calls.push({method, path, body});
         if (path === '/api/memory') return engineStatus();
@@ -12372,7 +12460,12 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
   assert.equal(contract.memberName, 'Dex');
   assert.equal(contract.membersCount, 1);
   assert.equal(contract.ownerName, 'lang');
-  assert.deepEqual(contract.route, { route: 'chat', tab: 'run', topicId: 'top_a' });
+  assert.equal(contract.route.route, 'chat');
+  assert.equal(contract.route.tab, 'run');
+  assert.equal(contract.route.topicId, 'top_a');
+  assert.equal(contract.route.param, null);
+  assert.equal(contract.route.panelWide, false);
+  assert.equal(typeof contract.route.navSeq, 'number');
   assert.equal(contract.hasIcon, true);
 
   await nav.run(`(async () => {
@@ -12382,30 +12475,29 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
     const origDlgError = typeof dlgError === 'function' ? dlgError : null;
     dlgError = function (msg) { globalThis.__dlgErrors.push(msg); };
 
-    // 1. Active plugin + matching dialog: resolve closes dialog
-    const d1 = { title: 'D1' };
-    S.dialog = d1;
-    globalThis.__saveReturn = globalThis.__demoUi.save(Promise.resolve('ok'));
+    // 1. Real dialogSubmit() + active plugin: resolve closes dialog
+    dialog({ title: 'D1', ok: 'Save', on: () => globalThis.__demoUi.save(Promise.resolve('ok')) });
+    globalThis.__saveReturn = dialogSubmit();
     await Promise.resolve(); await Promise.resolve();
     globalThis.__saveClosedD1 = S.dialog === null;
 
-    // 2. Active plugin + matching dialog: reject reports error on D1
-    const dErr = { title: 'DErr' };
-    S.dialog = dErr;
-    globalThis.__demoUi.save(Promise.reject(new Error('boom')));
+    // 2. Real dialogSubmit() + active plugin: reject keeps dialog open and reports error
+    dialog({ title: 'DErr', ok: 'Save', on: () => globalThis.__demoUi.save(Promise.reject(new Error('boom'))) });
+    const dErr = S.dialog;
+    dialogSubmit();
     await Promise.resolve(); await Promise.resolve();
     globalThis.__saveErrStillOpen = S.dialog === dErr;
 
-    // 3. Disposing a plugin mid-save ignores AbortError and does not pollute a subsequently opened dialog
+    // 3. Real dialogSubmit() + disposing a plugin mid-save ignores AbortError and does not pollute a subsequently opened dialog
     const reg2 = { name: 'demo2', revision: '1', routes: [] };
     let ui2 = null;
     hlPluginBind('demo2', reg2, { default(ui) { ui2 = ui; return {}; } });
-    const dPlugin = { title: 'PluginDialog' }, dOther = { title: 'OtherDialog' };
-    S.dialog = dPlugin;
     let rejectInFlight;
     const inFlight = new Promise((_, rej) => { rejectInFlight = rej; });
-    ui2.save(inFlight);
+    ui2.dialog({ title: 'PluginDialog', ok: 'Save', on: () => ui2.save(inFlight) });
+    dialogSubmit();
     reg2.dispose();
+    const dOther = { title: 'OtherDialog' };
     S.dialog = dOther;
     rejectInFlight(Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' }));
     await Promise.resolve(); await Promise.resolve();
@@ -12634,4 +12726,192 @@ test('job deep-link paging target, highlight, and after callback invalidate on t
   assert.equal(run(`requested(jobsPath('first', 'j20'))`), 1, 'active deep-link pages to page 2 to locate j22');
   assert.deepEqual(JSON.parse(run('JSON.stringify(highlighted)') as string), ['scroll:j22', 'is-hi:j22']);
   assert.equal(run('afterCalls'), 1);
+});
+
+test('all built-in plugin console/view.mjs modules use explicit ui contract with zero shell global references', () => {
+  const browserGlobals = new Set([
+    'document', 'location', 'history', 'navigator', 'console', 'performance', 'PerformanceObserver', 'TextDecoderStream',
+    'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask',
+    'fetch', 'EventSource', 'WebSocket', 'AbortController', 'AbortSignal', 'URL', 'URLSearchParams', 'Blob', 'File', 'FileReader',
+    'FormData', 'Headers', 'Request', 'Response', 'TextEncoder', 'TextDecoder', 'ResizeObserver', 'MutationObserver', 'IntersectionObserver',
+    'CustomEvent', 'Event', 'KeyboardEvent', 'MouseEvent', 'CSS', 'DOMParser', 'HTMLElement', 'Node', 'Element', 'Range', 'Selection',
+    'getSelection', 'getComputedStyle', 'matchMedia', 'localStorage', 'sessionStorage', 'crypto', 'atob', 'btoa', 'structuredClone',
+    'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'Symbol', 'Proxy', 'Reflect', 'Date', 'Math', 'JSON',
+    'Number', 'String', 'Boolean', 'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Intl', 'Function', 'BigInt',
+    'Uint8Array', 'ArrayBuffer', 'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURIComponent', 'decodeURIComponent',
+    'encodeURI', 'decodeURI', 'undefined', 'NaN', 'Infinity',
+  ]);
+  const globalRoots = new Set(['window', 'globalThis', 'self']);
+  const allowedGlobalProps = new Set([
+    'addEventListener', 'removeEventListener', 'dispatchEvent', 'open', 'close', 'focus', 'blur',
+    'location', 'history', 'navigator', 'document', 'console', 'performance', 'PerformanceObserver', 'localStorage', 'sessionStorage',
+    'innerWidth', 'innerHeight', 'devicePixelRatio', 'matchMedia', 'getComputedStyle', 'getSelection', 'requestAnimationFrame',
+    'cancelAnimationFrame', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask', 'fetch', 'crypto',
+  ]);
+
+  const checkFiles = (files: Record<string, string>): Record<string, string[]> => {
+    const sfMap = new Map<string, ts.SourceFile>();
+    for (const [name, src] of Object.entries(files)) {
+      sfMap.set(name, ts.createSourceFile(name, src, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS));
+    }
+    const host: ts.CompilerHost = {
+      getSourceFile: (fileName) => sfMap.get(fileName),
+      writeFile: () => {},
+      getCurrentDirectory: () => '',
+      getDirectories: () => [],
+      fileExists: (fileName) => sfMap.has(fileName),
+      readFile: (fileName) => files[fileName],
+      getCanonicalFileName: (fileName) => fileName,
+      useCaseSensitiveFileNames: () => true,
+      getNewLine: () => '\n',
+      getDefaultLibFileName: () => 'lib.d.ts',
+    };
+    const program = ts.createProgram(Object.keys(files), {
+      allowJs: true,
+      target: ts.ScriptTarget.ESNext,
+      module: ts.ModuleKind.ESNext,
+      noLib: true,
+      noEmit: true,
+      types: [],
+    }, host);
+    const checker = program.getTypeChecker();
+
+    const isRef = (node: ts.Identifier): boolean => {
+      const p = node.parent;
+      if (!p) return false;
+      if (ts.isPropertyAccessExpression(p) && p.name === node) return false;
+      if (ts.isPropertyAssignment(p) && p.name === node) return false;
+      if (ts.isMethodDeclaration(p) && p.name === node) return false;
+      if (ts.isGetAccessorDeclaration(p) && p.name === node) return false;
+      if (ts.isSetAccessorDeclaration(p) && p.name === node) return false;
+      if (ts.isPropertyDeclaration(p) && p.name === node) return false;
+      if (ts.isLabeledStatement(p) && p.label === node) return false;
+      if ((ts.isBreakStatement(p) || ts.isContinueStatement(p)) && p.label === node) return false;
+      if (ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p)) return false;
+      if (ts.isExportSpecifier(p) && (p.parent.parent.moduleSpecifier || (p.propertyName && p.name === node))) return false;
+      if (ts.isBindingElement(p) && (p.propertyName === node || p.name === node)) return false;
+      if ((ts.isVariableDeclaration(p) || ts.isParameter(p) || ts.isFunctionDeclaration(p) || ts.isFunctionExpression(p) || ts.isClassDeclaration(p) || ts.isClassExpression(p)) && p.name === node) return false;
+      return true;
+    };
+
+    const findComputedMemberForDecl = (
+      ref: ts.Identifier,
+      decl: ts.Declaration,
+    ): ts.MethodDeclaration | ts.GetAccessorDeclaration | ts.SetAccessorDeclaration | null => {
+      let cur: ts.Node | undefined = ref;
+      while (cur) {
+        if (
+          ts.isComputedPropertyName(cur) &&
+          cur.parent &&
+          (ts.isMethodDeclaration(cur.parent) || ts.isGetAccessorDeclaration(cur.parent) || ts.isSetAccessorDeclaration(cur.parent)) &&
+          cur.parent.name === cur
+        ) {
+          const body = cur.parent.body;
+          if (body && decl.pos >= body.pos && decl.end <= body.end) return cur.parent;
+        }
+        cur = cur.parent;
+      }
+      return null;
+    };
+
+    const isInNonArrowFn = (node: ts.Identifier): boolean => {
+      let cur: ts.Node | undefined = node.parent;
+      while (cur) {
+        if (ts.isFunctionLike(cur) && !ts.isArrowFunction(cur)) return true;
+        cur = cur.parent;
+      }
+      return false;
+    };
+
+    const results: Record<string, string[]> = {};
+    for (const [name, sf] of sfMap) {
+      const free = new Set<string>();
+      const hasLocalDecl = (node: ts.Identifier): boolean => {
+        const p = node.parent;
+        const sym = ts.isShorthandPropertyAssignment(p) && p.name === node
+          ? checker.getShorthandAssignmentValueSymbol(p)
+          : ts.isExportSpecifier(p)
+            ? checker.getExportSpecifierLocalTargetSymbol(p)
+            : checker.getSymbolAtLocation(node);
+        const decls = (sym?.declarations ?? []).filter((d) => d.getSourceFile() === sf);
+        if (!decls.length) return false;
+        const leakedMember = decls.map((d) => findComputedMemberForDecl(node, d)).find(Boolean) ?? null;
+        if (!leakedMember) return true;
+        return checker.getSymbolsInScope(leakedMember.parent, ts.SymbolFlags.Value)
+          .some((s) => s.name === node.text && (s.declarations ?? []).some((d) => d.getSourceFile() === sf));
+      };
+      const visit = (node: ts.Node) => {
+        if (ts.isIdentifier(node) && isRef(node)) {
+          const bound = (node.text === 'arguments' && isInNonArrowFn(node)) || hasLocalDecl(node);
+          if (!bound) {
+            if (globalRoots.has(node.text)) {
+              const p = node.parent;
+              if (ts.isPropertyAccessExpression(p) && p.expression === node) {
+                if (!allowedGlobalProps.has(p.name.text)) free.add(`${node.text}.${p.name.text}`);
+              } else {
+                free.add(node.text);
+              }
+            } else if (!browserGlobals.has(node.text)) {
+              free.add(node.text);
+            }
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(sf);
+      results[name] = [...free].sort();
+    }
+    return results;
+  };
+
+  // Gate self-checks powered by TypeScript's own TypeChecker lexical symbol resolution.
+  const selfChecks = checkFiles({
+    'sibling-block.mjs': 'export default function () { if (true) { const hlOpen = 1; } hlOpen("#chat-1"); }',
+    'window-prop.mjs': 'export default function () { window.hlOpen("#chat-1"); globalThis.HL.topic; window["hlFetch"](); const { render } = window; const w = self; w.foo(); }',
+    'method-name.mjs': 'export default function () { return { hlOpen() { return hlOpen("#chat-1"); } }; }',
+    'param-default.mjs': 'export default function () { function f(x = hlOpen) { const hlOpen = 1; return x + hlOpen; } return f; }',
+    'param-destruct-default.mjs': 'export default function () { function f({ x = hlOpen } = {}, [y = hlFetch] = []) { return [x, y]; } return f; }',
+    'computed-method.mjs': 'export default function () { return { [HL.key]() { const HL = 1; return HL; } }; }',
+    'computed-method-nested.mjs': 'export default function () { return { [(() => { const k = HL.key; return k; })()]() { const HL = 1; return HL; } }; }',
+    'computed-method-outer.mjs': 'export default function () { const HL = { key: "k" }; return { [HL.key]() { const HL = 1; return HL; } }; }',
+    'outer-bound.mjs': 'export default function () { const hlOpen = () => 1; return { hlOpen() { return hlOpen(); } }; }',
+    'for-var.mjs': 'export default function (obj, arr) { for (var k in obj) {} for (var i = 0; i < 1; i++) {} for (var x of arr) {} return [k, i, x]; }',
+    'default-callback.mjs': 'export default function (ui) { function makeAction(open = () => navigate("home"), navigate = ui.go) { return { actions: { open } }; } return makeAction(); }',
+    'loop-destructuring.mjs': 'export default function (ui) { for (const [open = () => navigate("home"), navigate] of [[undefined, ui.go]]) { return { actions: { open } }; } }',
+    'named-class.mjs': 'export default function () { const base = read => class { static read = read; }; const View = class Panel extends base(() => Panel.name) {}; return { actions: { open: View.read } }; }',
+    'for-destruct.mjs': 'export default function (pairs) { for (const [a, b = a] of pairs) { void b; } for (const [c = hlOpen] of pairs) { void c; } }',
+    'class-methods.mjs': 'export default function () { return class C { [HL.key]() {} hlOpen() { return hlOpen(); } selfRef() { return C; } }; }',
+    'shorthand-export.mjs': 'export default function () { return { hlOpen }; } export { hlFetch };',
+  });
+  assert.deepEqual(selfChecks['sibling-block.mjs'], ['hlOpen']);
+  assert.deepEqual(selfChecks['window-prop.mjs'], ['globalThis.HL', 'self', 'window', 'window.hlOpen']);
+  assert.deepEqual(selfChecks['method-name.mjs'], ['hlOpen']);
+  assert.deepEqual(selfChecks['param-default.mjs'], ['hlOpen']);
+  assert.deepEqual(selfChecks['param-destruct-default.mjs'], ['hlFetch', 'hlOpen']);
+  assert.deepEqual(selfChecks['computed-method.mjs'], ['HL']);
+  assert.deepEqual(selfChecks['computed-method-nested.mjs'], ['HL']);
+  assert.deepEqual(selfChecks['computed-method-outer.mjs'], []);
+  assert.deepEqual(selfChecks['outer-bound.mjs'], []);
+  assert.deepEqual(selfChecks['for-var.mjs'], []);
+  assert.deepEqual(selfChecks['default-callback.mjs'], []);
+  assert.deepEqual(selfChecks['loop-destructuring.mjs'], []);
+  assert.deepEqual(selfChecks['named-class.mjs'], []);
+  assert.deepEqual(selfChecks['for-destruct.mjs'], ['hlOpen']);
+  assert.deepEqual(selfChecks['class-methods.mjs'], ['HL', 'hlOpen']);
+  assert.deepEqual(selfChecks['shorthand-export.mjs'], ['hlFetch', 'hlOpen']);
+
+  const pluginsRoot = fileURLToPath(new URL('../src/plugins/', import.meta.url));
+  const pluginDirs = readdirSync(pluginsRoot).filter((name) => existsSync(`${pluginsRoot}${name}/console/view.mjs`)).sort();
+  assert.ok(pluginDirs.length >= 16, `expected at least 16 built-in plugin console/view.mjs files, found ${pluginDirs.length}`);
+  const pluginFiles: Record<string, string> = {};
+  for (const plugin of pluginDirs) {
+    pluginFiles[`${plugin}.mjs`] = readFileSync(`${pluginsRoot}${plugin}/console/view.mjs`, 'utf8');
+  }
+  const checkedPlugins = checkFiles(pluginFiles);
+  const violations: Record<string, string[]> = {};
+  for (const plugin of pluginDirs) {
+    const globals = checkedPlugins[`${plugin}.mjs`] ?? [];
+    if (globals.length) violations[plugin] = globals;
+  }
+  assert.deepEqual(violations, {}, 'built-in plugin view.mjs modules must not reference shell globals');
 });
