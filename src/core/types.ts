@@ -380,6 +380,8 @@ export interface QuotaWindow {
   label: string;
   usedPercent?: number;
   resetsAt?: number;
+  /** Present on a fallback reading. Unix milliseconds at the last successful upstream sample. */
+  cachedAt?: number;
 }
 
 /** A member's resolved credentials and adapter options. Without a key, the client uses its own login. */

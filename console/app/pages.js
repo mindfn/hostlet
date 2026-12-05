@@ -336,7 +336,8 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
   const member = m.from.kind === 'member' && hlMember(m.from.id);
   const turn = live || HL.topic.turns[m.turnId || m.id];
   const model = hlTurnModel(turn) || (!live ? hlTurnModel(m) : '');
-  const modelWarning = model && !live && (turn?.modelMismatch || m.modelMismatch) ? tc('hl.msg.actualModel', model) : '';
+  const requestedModel = turn?.modelMismatch || m.modelMismatch;
+  const modelWarning = model && !live && requestedModel ? tc('hl.msg.actualModel', requestedModel, model) : '';
   if (x.retried && !HL.topic.expandedRetries.has(m.id)) {
     const result = tc(m.terminal?.status === 'canceled' ? 'hl.common.canceled' : 'hl.msg.unfinished');
     const reason = m.terminal?.reason;
@@ -3910,7 +3911,9 @@ function hlRunQuotaGroups(windows) {
     const name = parts.length > 1 ? parts.slice(1).join(' · ') : raw;
     const pct = w.usedPercent != null ? Math.min(100, Math.max(0, Math.round(w.usedPercent))) : null;
     const resetIn = HL_QUOTA_TEXT.remaining(w.resetsAt);
-    const tip = [raw, pct != null ? tc('hl.run.usedPct', pct) : '', w.resetsAt != null ? tc('hl.run.resetsAt', hlMsgTime(w.resetsAt)) : ''].filter(Boolean).join(' · ');
+    const tip = [raw, pct != null ? tc('hl.run.usedPct', pct) : '',
+      w.resetsAt != null ? tc('hl.run.resetsAt', hlMsgTime(w.resetsAt)) : '',
+      w.cachedAt != null ? tc('hl.run.quotaCachedAt', hlMsgTime(w.cachedAt)) : ''].filter(Boolean).join(' · ');
     const item = {
       label: raw, group: group, name: name, usedPercent: pct, resetsAt: w.resetsAt, resetIn: resetIn, tip: tip,
       gauge: { num: pct, tip: tip, aria: tip },

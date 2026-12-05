@@ -304,6 +304,15 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
       update(sessionId, 'agent_message_chunk', 'a normal reply without usage');
       return { stopReason: 'end_turn' };
     }
+    if (command === '!work-before-answer' || command === '!work-before-silence') {
+      update(sessionId, 'agent_message_chunk', 'Checking the source.');
+      activeTool(sessionId, 'in_progress');
+      const chunks = command === '!work-before-silence' ? ['NO_', 'REPLY'] : ['English answer.\n\n', '第二段。'];
+      update(sessionId, 'agent_message_chunk', chunks[0]!);
+      activeTool(sessionId, 'completed');
+      update(sessionId, 'agent_message_chunk', chunks[1]!);
+      return { stopReason: 'end_turn' };
+    }
     if (command === '!acp-no-reply' || command === '!acp-no-terminal') {
       update(sessionId, 'agent_message_chunk', 'NO_REPLY');
       if (command === '!acp-no-terminal') await new Promise<void>(() => {});
