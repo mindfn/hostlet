@@ -719,6 +719,7 @@ export const codexAdapterPlugin: Plugin = {
   title: 'Codex',
   about: '通过 codex app-server 接 Codex：流式、追加、打断、模型列表、额度。',
   group: '客户端',
+  icon: codexAdapter.icon,
   caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
   needs: ['instances'],
   start(ctx) {

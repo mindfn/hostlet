@@ -700,6 +700,7 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'GET /api/members/:id/avatar/:file',
     'GET /api/openapi.json',
     'GET /api/owner/avatar/:file',
+    'GET /api/plugins/:name/icon',
     'GET /api/topics/:id/attachments/:name',
     'GET /api/topics/:id/view/files/:path',
     'GET /api/topics/:id/works/content',

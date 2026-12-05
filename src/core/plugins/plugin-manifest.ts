@@ -19,6 +19,8 @@ export interface PluginPackage {
 }
 
 export const PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+export const PLUGIN_ICON_NAME = /^[a-z][a-zA-Z0-9_-]{0,47}$/;
+export const PLUGIN_ICON_EXT = /\.(svg|png|webp|jpe?g)$/i;
 const FIELD_KEY = /^[A-Za-z][A-Za-z0-9._-]*$/;
 const ENTRIES = ['index.js', 'index.mjs', 'index.ts'];
 const str = { type: 'string' } as const;
@@ -197,7 +199,10 @@ export function readPluginPackage(dir: string): PluginPackage {
       if (problem) throw new Error(problem);
       manifest = raw as PluginManifest;
       if (!PLUGIN_ID.test(manifest.pluginId)) throw new Error('pluginId 需要使用小写字母、数字、点、下划线或连字符');
-      if (manifest.icon !== undefined) pluginEntry(dir, manifest.icon, 'icon');
+      if (manifest.icon !== undefined && !PLUGIN_ICON_NAME.test(manifest.icon)) {
+        const iconPath = pluginEntry(dir, manifest.icon, 'icon');
+        if (!PLUGIN_ICON_EXT.test(iconPath)) throw new Error('icon 需要是图片文件（.svg/.png/.webp/.jpg）或图标名');
+      }
       if (manifest.console !== undefined) {
         const pdl = pluginEntry(dir, `${manifest.console}/pdl.json`, 'console');
         const raw: unknown = JSON.parse(readFileSync(pdl, 'utf8'));

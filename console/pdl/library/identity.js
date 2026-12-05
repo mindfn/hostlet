@@ -27,16 +27,24 @@ function glyph(n, cls) {
   const src = glyphSrc(n);
   const fb = n && typeof n === 'object' && n.fallback ? n.fallback : 'puzzle';
   if (src && GLYPH_FAILED.has(src)) return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + icon(fb, 18) + '</span>';
-  return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + (src ? '<img src="' + h(src) + '" alt="" data-fallback="' + h(fb) + '"' + (GLYPH_LOADED.has(src) ? ' data-loaded' : '') + '>' : icon(n, 18)) + '</span>';
+  const inner = src
+    ? '<img src="' + h(src) + '" alt="" data-fallback="' + h(fb) + '"' + (GLYPH_LOADED.has(src) ? ' data-loaded' : '') + '>'
+    : (icon(n, 18) || icon(fb, 18));
+  return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + inner + '</span>';
 }
 document.addEventListener('load', function (e) {
   const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.classList.contains('glyph')) return;
   GLYPH_LOADED.add(img.getAttribute('src')); img.setAttribute('data-loaded', '');
 }, true);
 document.addEventListener('error', function (e) {
-  const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.classList.contains('glyph')) return;
-  const src = img.getAttribute('src'); if (src) GLYPH_FAILED.add(src);
-  img.parentNode.innerHTML = icon(img.dataset.fallback || 'puzzle', 18);
+  const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode) return;
+  if (img.parentNode.classList.contains('glyph')) {
+    const src = img.getAttribute('src'); if (src) GLYPH_FAILED.add(src);
+    img.parentNode.innerHTML = icon(img.dataset.fallback || 'puzzle', 18);
+  } else if (img.classList.contains('ic')) {
+    const src = img.getAttribute('src'); if (src) GLYPH_FAILED.add(src);
+    img.outerHTML = icon(img.dataset.fallback || 'file', Number(img.dataset.size) || 16, img.className.replace(/\bic\b/g, '').trim());
+  }
 }, true);
 /* 频道发送方按成员编号解析。成员对象和编辑中的身份也经同一个组件呈现。 */
 function fromOf(x) {

@@ -773,6 +773,7 @@ export function acpClientPlugin(host: AcpHost, client: AcpClient, about: string)
     title: client.title,
     about,
     group: '客户端',
+    ...(client.icon ? { icon: client.icon } : {}),
     caution: ACP_CAUTION,
     needs: ['instances'],
     start(ctx) {

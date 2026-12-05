@@ -7,6 +7,7 @@ body { timeline-scope: --chat-stream; margin: 0; background: var(--bg-page); col
 button { font: inherit; color: inherit; }
 :focus-visible { outline: none; }   /* 键盘只做功能键（回车、Esc、菜单方向键），不画键盘焦点框：按 Esc 关掉弹层后，留在触发处的焦点不该冒出描边 */
 .ic { flex-shrink: 0; display: block; }
+img.ic { object-fit: contain; border-radius: 3px; }
 .mono { font-family: var(--font-mono); font-size: var(--mono-em); }   /* 等宽是值的种类：字号跟着所在的文字角色，只按等宽字体的视觉大小缩一点 */
 .num { font-variant-numeric: tabular-nums; }
 .sr { position: absolute; width: var(--sp-hairline); height: var(--sp-hairline); overflow: hidden; clip: rect(0 0 0 0); }

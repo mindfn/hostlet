@@ -76,6 +76,7 @@ const terminal: Plugin = {
   title: '工作台终端',
   about: '从本机控制台打开主题目录里的交互终端。',
   group: '界面',
+  icon: 'terminal',
   needs: ['entry', 'topics'],
   start(ctx) {
     const entry = ctx.get('entry');

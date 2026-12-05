@@ -84,6 +84,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     title: '记忆',
     about: '跨主题查找消息、主题资料和笔记。索引可以切换引擎或从原文重建。',
     group: '给成员的工具',
+    icon: 'memory',
     needs: ['entry', 'tools', 'members', 'topics', 'messages', 'a2a', 'push'],
     start(ctx) {
       ctx.hook('topic.records', () => 'notes.jsonl');

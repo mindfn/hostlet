@@ -70,6 +70,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
   title: '信号',
   about: '集中管理 RSS / Atom 信号源，按所属主题整理、阅读和讨论讯息。',
   group: '主题页',
+  icon: 'inbox',
   needs: ['topics', 'members', 'entry', 'a2a', 'push', 'notices', 'schedule', 'works'],
   start(ctx) {
     ctx.hook('topic.records', () => ['signals.json', 'signals']);

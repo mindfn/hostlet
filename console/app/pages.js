@@ -4970,7 +4970,7 @@ function hlExtItems() {
     const source = p.source?.kind === 'local-directory' ? tc('hl.ext.srcLocalDir', p.source.path) :
       p.source?.kind === 'npm' ? tc('hl.ext.srcNpm', p.source.package) : p.source ? tc('hl.ext.srcArchive', p.source.filename) : '';
     const overrideNote = p.overrides === 'builtin' ? tc('hl.ext.overrideBuiltin') : '';
-    return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: p.state !== 'stopped', foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
+    return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', icon: p.icon || '', category: p.group || (p.external ? tc('hl.ext.grpExternal') : ''), group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: p.state !== 'stopped', foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
       tone: p.state === 'failed' ? 'danger' : p.state === 'waiting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'waiting' ? tc('hl.ext.stWaiting', p.waitingFor.join(sep)) : p.state === 'stopped' ? tc('hl.ext.stStopped') : '',
       external: p.external, canUpdate: p.source?.kind === 'local-directory', canCheckUpdate: p.source?.kind === 'npm',
       canReload: p.external && p.state === 'started',
@@ -4986,6 +4986,7 @@ function hlExtCatalogEntries(installedByPkg, installedById) {
   const seen = new Set();
   const entries = [];
   const byId = new Map();
+  const byPkg = new Map();
   const failed = [];
   sources.forEach(function (src) {
     if (src.error) failed.push(src);
@@ -5015,10 +5016,11 @@ function hlExtCatalogEntries(installedByPkg, installedById) {
       };
       entries.push(entry);
       if (id && !byId.has(id)) byId.set(id, entry);
+      if (!byPkg.has(p.package)) byPkg.set(p.package, entry);
     });
   });
   entries.sort(function (a, b) { return Number(a.installed) - Number(b.installed); });
-  return { report: report, sources: sources, failed: failed, entries: entries, byId: byId };
+  return { report: report, sources: sources, failed: failed, entries: entries, byId: byId, byPkg: byPkg };
 }
 VM.hlExt = function () {
   hlEnsure('settings'); hlEnsure('hooks'); hlEnsure('pluginCatalog');
@@ -5039,17 +5041,16 @@ VM.hlExt = function () {
   }
   const activeKey = installedSel ? installedSel.key : catalogSel ? catalogSel.key : '';
 
-  const groups = [];
+  const installedGlyph = function (x) {
+    const catalogIcon = (x.package && catalog.byPkg.get(x.package)?.icon) || catalog.byId.get(x.name)?.icon || '';
+    return x.icon || catalogIcon || 'puzzle';
+  };
   const matches = all.filter(function (x) {
-    return q ? (x.title + ' ' + x.sub + ' ' + x.name + ' ' + x.package).toLowerCase().includes(q) : !x.foundation || x.overrideNote;
+    return q ? (x.title + ' ' + x.sub + ' ' + x.name + ' ' + x.package + ' ' + x.category + ' ' + x.group).toLowerCase().includes(q) : !x.foundation || x.overrideNote;
   });
-  matches.forEach(function (x) {
-    let g = groups.find(function (y) { return y.title === x.group; });
-    if (!g) groups.push(g = { title: x.group, items: [] });
-    g.items.push(Object.assign({}, x, { cur: x.key === activeKey }));
+  const installedItems = matches.slice().sort(function (a, b) { return Number(!a.external) - Number(!b.external); }).map(function (x) {
+    return Object.assign({}, x, { cur: x.key === activeKey, glyph: installedGlyph(x) });
   });
-  const extGrp = tc('hl.ext.grpExternal');
-  groups.sort(function (a, b) { return (b.title === extGrp) - (a.title === extGrp); });
 
   // Installed plugins are listed above; the recommendations only offer what is not installed yet.
   const catalogMatches = catalog.entries.filter(function (x) {
@@ -5078,7 +5079,7 @@ VM.hlExt = function () {
     const catalogMatch = catalog.byId.get(installedSel.name) || null;
     const switchNpmPackage = installedSel.external && !installedSel.package && catalogMatch ? catalogMatch.package : '';
     sel = Object.assign({}, installedSel, {
-      glyph: '',
+      glyph: installedGlyph(installedSel),
       isCatalog: false,
       canInstallCatalog: false,
       canSwitchToNpm: !!switchNpmPackage,
@@ -5103,6 +5104,7 @@ VM.hlExt = function () {
       name: catalogSel.package,
       package: catalogSel.package,
       title: catalogSel.title,
+      category: '',
       glyph: catalogSel.glyph,
       sub: '',
       installInfo: tc('hl.ext.catalogSource', catalogSel.source),
@@ -5134,8 +5136,8 @@ VM.hlExt = function () {
     help: tc('hl.ext.pluginsHelp'),
     canInstall: true,
     q: HU.extQ.plugins,
-    groups: groups,
-    installedCount: matches.length,
+    installedItems: installedItems,
+    installedCount: installedItems.length,
     hasInstalled: hasInstalled,
     showCatalog: showCatalog,
     showCatalogList: showCatalogList,

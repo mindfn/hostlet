@@ -10322,11 +10322,11 @@ test('plugin details and system settings show their registered fields independen
   assert.deepEqual(mixed.configGroup.fields.map((f: any) => f.key), ['manifest']);
   assert.equal(mixed.configAddress, 'system/mixed');
   assert.equal(mixed.canToggle, true);
-  assert.deepEqual(json('VM.hlExt().groups.flatMap(g => g.items.map(x => x.name))'), ['mixed', 'background']);
+  assert.deepEqual(json('VM.hlExt().installedItems.map(x => x.name)'), ['mixed', 'background']);
   assert.equal(detail('ops').configAddress, '');
   assert.equal(detail('ops').canToggle, false);
   nav.run("HU.extQ.plugins = 'ops'");
-  assert.deepEqual(json('VM.hlExt().groups.flatMap(g => g.items.map(x => [x.name, x.canToggle]))'), [['ops', false]]);
+  assert.deepEqual(json('VM.hlExt().installedItems.map(x => [x.name, x.canToggle])'), [['ops', false]]);
   assert.equal(detail('background').configGroup, null);
   assert.deepEqual(json('VM.hlSystem().hostedConfigGroups.map(g => [g.id, g.fields.map(f => f.key), g.stateKey])'), [
     ['mixed', ['runtime'], 'plugin:mixed:runtime'], ['background', ['runtime'], 'plugin:background:runtime'],
@@ -10347,7 +10347,7 @@ test('plugin details and system settings show their registered fields independen
   assert.equal(override.removeLabel, nav.run("tc('hl.ext.restoreBuiltin')"));
   assert.equal(override.canToggle, false);
   assert.equal(override.canReload, true);
-  assert.ok(json('VM.hlExt().groups.flatMap(g => g.items.map(x => x.name))').includes('ops'));
+  assert.ok(json('VM.hlExt().installedItems.map(x => x.name)').includes('ops'));
 });
 
 test('picked # topic references stay concise inline marks, edit atomically, and expand on send', async () => {
@@ -11811,16 +11811,21 @@ test('extensions page inlines installed and recommended catalog disclosures with
     ['disclosure', 'hl-ext-installed'],
     ['disclosure', 'hl-ext-catalog'],
   ]);
+  const installedList = scrollBox.blocks[0].blocks[0];
+  assert.equal(installedList.from, '$.installedItems');
+  assert.equal(installedList.groups, undefined, 'installed list should be flat without sub-group headers');
+  assert.deepEqual(installedList.row.lead, [{ glyph: '@glyph' }]);
+  assert.equal(pdl.views['page.ext'].blocks[1].right[1].label, '$.sel.category');
 
-  // Seed installed plugins (one npm-installed, one local-directory installed matched by id, one built-in) and 26 catalog plugins across 2 sources.
+  // Seed installed plugins (one npm-installed with local icon, one local-directory without local icon falling back to catalog icon, one built-in with named icon) and 26 catalog plugins across 2 sources.
   nav.run(`
     hlEnsure = () => {};
     HLP.hooks = [];
     HLP.config = { env: {}, groups: [] };
     HLP.plugins = [
-      { name: 'github', title: 'GitHub 协作', external: true, source: { kind: 'npm', package: '@hostlet-plugins/github' }, state: 'started', version: '0.5.0', needs: [], provides: [] },
+      { name: 'github', title: 'GitHub 协作', icon: '/api/plugins/github/icon?v=1', external: true, source: { kind: 'npm', package: '@hostlet-plugins/github' }, state: 'started', version: '0.5.0', needs: [], provides: [] },
       { name: 'feishu', title: '飞书 / Lark', external: true, source: { kind: 'local-directory', path: '/tmp/feishu' }, state: 'started', version: '0.1.0', needs: [], provides: [] },
-      { name: 'signals', title: '信号', external: false, group: '主题页', state: 'started', needs: [], provides: [] },
+      { name: 'signals', title: '信号', icon: 'inbox', external: false, group: '主题页', state: 'started', needs: [], provides: [] },
     ];
     const catalogPlugins = [
       { id: 'github', package: '@hostlet-plugins/github', name: 'GitHub 协作', description: 'Track PRs and issues' },
@@ -11846,6 +11851,11 @@ test('extensions page inlines installed and recommended catalog disclosures with
   const vm1 = json('VM.hlExt()');
   assert.equal(vm1.installedCount, 3);
   assert.equal(vm1.hasInstalled, true);
+  assert.deepEqual(vm1.installedItems.map((x: { name: string; glyph: string; category: string }) => [x.name, x.glyph, x.category]), [
+    ['github', '/api/plugins/github/icon?v=1', '外部插件'],
+    ['feishu', 'https://hostlet.dev/plugin-icons/icon-feishu.svg', '外部插件'],
+    ['signals', 'inbox', '主题页'],
+  ]);
   assert.equal(vm1.showCatalog, true);
   assert.equal(vm1.catalogCount, 24, 'duplicates across sources are deduplicated and installed plugins are left out');
   assert.equal(vm1.catalogItems.length, 20, 'first page caps at 20 items');
@@ -11859,6 +11869,13 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(vm1.catalogItems[0].pickKey, 'c:@hostlet-plugins/ext-01');
   assert.match(vm1.catalogPartial, /1/);
   assert.equal(vm1.catalogError, '');
+
+  // Verify installed rows render lead glyph (local file URL, catalog icon fallback, built-in icon) and unknown icon falls back to puzzle.
+  const installedImgRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[0].blocks[0].row, VM.hlExt().installedItems[0], VM.hlExt(), 'hl-ext')`) as string;
+  assert.match(installedImgRowHtml, /<span class="glyph"><img src="\/api\/plugins\/github\/icon\?v=1"/);
+  const installedBuiltInRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[0].blocks[0].row, VM.hlExt().installedItems[2], VM.hlExt(), 'hl-ext')`) as string;
+  assert.match(installedBuiltInRowHtml, /<span class="glyph"><svg[^>]*data-i="inbox"/);
+  assert.match(nav.run(`glyph('plugin:stopped/custom')`) as string, /<svg[^>]*data-i="puzzle"/);
 
   // Verify PDL row HTML renders <img> for icon URL and <svg data-i="puzzle"> fallback without icon.
   const iconRowHtml = nav.run(`pvRowHtml(pdl.views['page.ext'].blocks[1].left[2].blocks[1].blocks[2].row, VM.hlExt().catalogItems[0], VM.hlExt(), 'hl-ext-catalog-list')`) as string;
@@ -11894,7 +11911,18 @@ test('extensions page inlines installed and recommended catalog disclosures with
   nav.run("HU.extSel.plugins = 'p:github'");
   assert.equal(json('VM.hlExt().sel').canSwitchToNpm, false);
   nav.run("HU.extSel.plugins = 'p:signals'");
-  assert.equal(json('VM.hlExt().sel').canSwitchToNpm, false);
+  const signalsSel = json('VM.hlExt().sel');
+  assert.equal(signalsSel.canSwitchToNpm, false);
+  assert.equal(signalsSel.category, '主题页');
+  assert.equal(signalsSel.glyph, 'inbox');
+  const signalsHeadHtml = nav.run(`pvHead(pdl.views['page.ext'].blocks[1].right[1], VM.hlExt(), VM.hlExt())`) as string;
+  assert.match(signalsHeadHtml, /<span class="vw-label after">主题页<\/span>/);
+  assert.match(signalsHeadHtml, /<span class="glyph glyph-xl"><svg[^>]*data-i="inbox"/);
+
+  // Searching by category matches installed plugins belonging to that category.
+  nav.run("INPUTS.hlExtQ({ target: { value: '主题页' } })");
+  assert.deepEqual(json('VM.hlExt().installedItems.map(x => x.name)'), ['signals']);
+  nav.run("INPUTS.hlExtQ({ target: { value: '' } })");
 
   // Triggering A.hlPluginSwitchToNpm runs replace:false -> 409 overwrite confirmation -> replace:true.
   const switchTrace = JSON.parse(await (nav.run(`(async () => {
@@ -11972,6 +12000,101 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogError, '');
   assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
   assert.equal(noCatVm.catalogCount, 0);
+});
+
+test('plugin topicViews inherit plugin default named and image icons when omitted and allow per-view override', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js', 'pdl/library/rows.js', 'pdl/library/tabs.js', 'app/plugins.js');
+  const result = JSON.parse(nav.run(`(() => {
+    const prevRender = render;
+    render = () => {};
+    try {
+      hlPluginIndexApply(
+        [
+          { name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] },
+          { name: 'beta', icon: '/api/plugins/beta/icon?v=1', state: 'started', needs: [], provides: [] },
+        ],
+        {
+          alpha: {
+            revision: 1,
+            views: {
+              'alpha.default': { blocks: [] },
+              'alpha.custom': { blocks: [] },
+            },
+            topicViews: [
+              { id: 'alpha-default', view: 'alpha.default', title: 'Default Tab', places: ['panel'] },
+              { id: 'alpha-custom', view: 'alpha.custom', title: 'Custom Tab', icon: 'code', places: ['panel'] },
+            ],
+          },
+          beta: {
+            revision: 1,
+            views: {
+              'beta.default': { blocks: [] },
+              'beta.custom': { blocks: [] },
+            },
+            topicViews: [
+              { id: 'beta-default', view: 'beta.default', title: 'SVG Inherited Tab', places: ['panel'] },
+              { id: 'beta-custom', view: 'beta.custom', title: 'SVG Override Tab', icon: 'bell', places: ['panel'] },
+            ],
+          },
+        }
+      );
+      const betaRowHtml = rtToolRow('panel', 'beta-default');
+      const betaOverrideRowHtml = rtToolRow('panel', 'beta-custom');
+      const betaRailHtml = icon(VIEW_ENTRIES.get('beta-default')?.icon, 20);
+      // Updating the plugin icon URL refreshes inherited topicView icon even when fragment revision is unchanged.
+      hlPluginIndexApply(
+        [
+          { name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] },
+          { name: 'beta', icon: '/api/plugins/beta/icon?v=2', state: 'started', needs: [], provides: [] },
+        ],
+        {
+          alpha: {
+            revision: 1,
+            views: { 'alpha.default': { blocks: [] }, 'alpha.custom': { blocks: [] } },
+            topicViews: [
+              { id: 'alpha-default', view: 'alpha.default', title: 'Default Tab', places: ['panel'] },
+              { id: 'alpha-custom', view: 'alpha.custom', title: 'Custom Tab', icon: 'code', places: ['panel'] },
+            ],
+          },
+          beta: {
+            revision: 1,
+            views: { 'beta.default': { blocks: [] }, 'beta.custom': { blocks: [] } },
+            topicViews: [
+              { id: 'beta-default', view: 'beta.default', title: 'SVG Inherited Tab', places: ['panel'] },
+              { id: 'beta-custom', view: 'beta.custom', title: 'SVG Override Tab', icon: 'bell', places: ['panel'] },
+            ],
+          },
+        }
+      );
+      return JSON.stringify({
+        inherited: VIEW_ENTRIES.get('alpha-default')?.icon,
+        overridden: VIEW_ENTRIES.get('alpha-custom')?.icon,
+        panelInserted: (PDL_PLUGIN_FRAGS.alpha?.inserts || []).map((x) => [x.id, x.node?.icon]),
+        betaPanelInserted: (PDL_PLUGIN_FRAGS.beta?.inserts || []).map((x) => [x.id, x.node?.icon]),
+        betaRowHtml,
+        betaOverrideRowHtml,
+        betaRailHtml,
+        betaRefreshed: VIEW_ENTRIES.get('beta-default')?.icon,
+      });
+    } finally {
+      render = prevRender;
+    }
+  })()`) as string);
+  assert.equal(result.inherited, 'terminal');
+  assert.equal(result.overridden, 'code');
+  assert.deepEqual(result.panelInserted, [
+    ['panel.alpha-default', 'terminal'],
+    ['panel.alpha-custom', 'code'],
+  ]);
+  assert.deepEqual(result.betaPanelInserted, [
+    ['panel.beta-default', '/api/plugins/beta/icon?v=2'],
+    ['panel.beta-custom', 'bell'],
+  ]);
+  assert.match(result.betaRowHtml, /<img class="ic" src="\/api\/plugins\/beta\/icon\?v=1" width="15" height="15"/);
+  assert.match(result.betaOverrideRowHtml, /<svg class="ic" data-i="bell"/);
+  assert.match(result.betaRailHtml, /<img class="ic" src="\/api\/plugins\/beta\/icon\?v=1" width="20" height="20"/);
+  assert.equal(result.betaRefreshed, '/api/plugins/beta/icon?v=2');
 });
 
 test('inbox exposes category/item mute actions only for keyed notices and lists muted rules for restore', async () => {

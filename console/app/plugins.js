@@ -85,8 +85,11 @@ function hlPluginIndexApply(plugins, index) {
   S.plugins = Object.fromEntries(plugins.map(function (p) {
     return [p.name, { installed: true, on: p.state === 'started' || Object.hasOwn(index, p.name) }];
   }));
+  const pluginIconOf = function (pk) {
+    return (HLP.plugins || []).find(function (p) { return p.name === pk; })?.icon || '';
+  };
   PLUG_INDEX.forEach(function (registration, pk) {
-    if (index[pk]?.revision === registration.revision) return;
+    if (index[pk]?.revision === registration.revision && pluginIconOf(pk) === registration.icon) return;
     const replacing = !!index[pk];
     if (replacing) VIEW_ENTRIES.forEach(function (view, id) {
       if (view.plugin === pk && view.places.includes('panel') && rtHas('panel', id)) replacedPanel.push(id);
@@ -99,13 +102,17 @@ function hlPluginIndexApply(plugins, index) {
       || Object.keys(frag.rows || {}).find(function (id) { return Object.hasOwn(PDL_ROWS, id); })
       || (frag.topicViews || []).find(function (v) { return VIEW_ENTRIES.has(v.id); })?.id;
     if (conflict) { hlReport('pdl', tc('hl.plugins.conflict', pk, conflict)); return; }
-    const registration = { revision: frag.revision, routes: [] };
+    const pluginIcon = pluginIconOf(pk);
+    const registration = { revision: frag.revision, icon: pluginIcon, routes: [] };
     PLUG_INDEX.set(pk, registration);
     const tools = rtCfg('panel').tools;
+    const viewIcon = function (v) {
+      return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || pluginIcon || 'file';
+    };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
     const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {
       const open = routes.has(v.id) ? { page: v.id, node: v.id } : { node: v.id };
-      return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: v.icon, open: open } };
+      return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: viewIcon(v), open: open } };
     });
     const contribution = entries.length ? Object.assign({}, frag, { inserts: (frag.inserts || []).concat(entries) }) : frag;
     pdlRegister(contribution, pk, S.plugins[pk]);
@@ -128,9 +135,8 @@ function hlPluginIndexApply(plugins, index) {
     (frag.topicViews || []).forEach(function (view) {
       const target = view.view || view.id;
       if (PDL_VIEWS[target]?.plugin !== pk) return;
-      const icon = frag.icons?.[view.icon] ? 'plugin:' + pk + '/' + view.icon : view.icon;
       registerView({
-        ...view, view: target, plugin: pk, icon: icon || 'file', entry: true,
+        ...view, view: target, plugin: pk, icon: viewIcon(view), entry: true,
         available: function (topicId) { return hlPluginViewAvailable(pk, view, topicId); },
         select: function (context) { return hlPluginSelect(view.id, context); }
       });

@@ -163,4 +163,13 @@ const ICON_MEANING = {
   expand: 'down', collapse: 'chevup', latest: 'arrowdown', jump: 'hook', openExternal: 'ext', prev: 'up', next: 'arrowdown', upload: 'upload', reject: 'ban', unlink: 'linkoff', release: 'unlock', mute: 'belloff'
 };
 const ICON_RESERVED = ['x', 'trash', 'send2', 'send2r', 'up', 'arrowdown', 'chevup', 'ext', 'macreturn', 'hook'];
-function icon(n, s, cls) { const k = n && (ICON_MEANING[n] || n), g = k && ICONS[k]; if (!g) return ''; s = s || 16; return '<svg class="ic' + (cls ? ' ' + cls : '') + '" data-i="' + k + '" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + g + '</svg>'; }
+function icon(n, s, cls) {
+  s = s || 16;
+  if (typeof n === 'string' && /^(?:\/|https:\/\/)/.test(n)) {
+    if (typeof GLYPH_FAILED !== 'undefined' && GLYPH_FAILED.has(n)) return icon('file', s, cls);
+    return '<img class="ic' + (cls ? ' ' + cls : '') + '" src="' + h(n) + '" width="' + s + '" height="' + s + '" alt="" draggable="false" aria-hidden="true" data-fallback="file" data-size="' + s + '">';
+  }
+  const k = n && (ICON_MEANING[n] || n), g = k && ICONS[k];
+  if (!g) return '';
+  return '<svg class="ic' + (cls ? ' ' + cls : '') + '" data-i="' + k + '" width="' + s + '" height="' + s + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + g + '</svg>';
+}

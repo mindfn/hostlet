@@ -123,6 +123,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
     title: '定时任务',
     about: '到点调用宿主操作。人在「日程」页定任务，成员也能给自己约叫醒。',
     group: '给成员的工具',
+    icon: 'clock',
     needs: ['tools', 'members', 'topics', 'a2a', 'entry', 'push', 'notices'],
     start(ctx) {
       const members = ctx.get('members');

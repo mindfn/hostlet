@@ -55,7 +55,7 @@ export interface Plugin {
   title?: string;
   about?: string;
   group?: string;
-  /** Absolute path of the icon resolved by the package loader. */
+  /** Named icon, console asset path (`/clients/...`), or absolute path of a package image file. */
   icon?: string;
   /** What the owner should know before switching it off; asked as a confirmation. */
   caution?: string;
@@ -74,6 +74,7 @@ export interface PluginInfo {
   title?: string;
   about?: string;
   group?: string;
+  icon?: string;
   caution?: string;
   core: boolean;
   topicSwitch?: true;
@@ -351,6 +352,7 @@ export class Runtime {
       ...(entry.plugin.title ? { title: entry.plugin.title } : {}),
       ...(entry.plugin.about ? { about: entry.plugin.about } : {}),
       ...(entry.plugin.group ? { group: entry.plugin.group } : {}),
+      ...(entry.plugin.icon ? { icon: entry.plugin.icon } : {}),
       ...(entry.plugin.caution ? { caution: entry.plugin.caution } : {}),
       core: entry.plugin.core ?? false,
       ...(!entry.plugin.core && entry.plugin.topicSwitch ? { topicSwitch: true } : {}),

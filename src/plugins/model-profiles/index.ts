@@ -55,6 +55,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
     title: '模型画像',
     about: '收集各模型的实测观察与跨系列判断，维护模型和客户端画像，辅助成员派活与挑选复核人。',
     group: '成员',
+    icon: 'chart',
     needs: ['a2a', 'entry', 'instances', 'members', 'messages', 'models', 'topics'],
     start(ctx) {
       ctx.hook('topic.records', () => 'data');   // profiles live in their topic's data/

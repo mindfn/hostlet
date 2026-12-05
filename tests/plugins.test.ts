@@ -2608,3 +2608,80 @@ test('adapter-acp owns one persistent generic id across legacy acp-generic remov
   assert.equal(afterCollide.find((one) => one.name === genericMember.adapter)?.title, '通用 ACP');
   assert.equal(afterCollide.find((one) => one.name === 'side-client')?.title, 'Side ACP');
 });
+
+test('plugin icons unify manifest, topicViews, member avatars, and HTTP icon serving with per-surface override', async (ctx) => {
+  // 1. Manifest validation accepts named icons and relative image paths, and rejects path escapes or non-image extensions.
+  const bad = testDirectory('bad-icon-manifest-');
+  writeFileSync(join(bad, 'index.mjs'), 'export default { name: "bad-icon", start() {} };\n');
+  writeFileSync(join(bad, 'icon.txt'), 'not an image');
+  for (const [iconVal, pattern] of [
+    ['../escape.svg', /icon 必须在插件目录内/],
+    ['/abs/icon.svg', /icon 必须是插件目录内的相对路径/],
+    ['missing.svg', /找不到 icon 指向的文件/],
+    ['icon.txt', /图片文件/],
+    ['123invalid', /找不到 icon 指向的文件/],
+  ] as const) {
+    writeFileSync(join(bad, 'plugin.yaml'), `pluginId: bad-icon\nicon: ${iconVal}\n`);
+    assert.throws(() => readPluginPackage(bad), pattern, `should reject ${iconVal}`);
+  }
+
+  // 2. External plugin with image file icon: exposes /api/plugins/:name/icon, serves SVG with nosniff, and propagates to member avatar unless overridden.
+  const imgSrc = testDirectory('img-icon-plugin-');
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#2563eb"/></svg>';
+  writeFileSync(join(imgSrc, 'icon.svg'), svg);
+  writeFileSync(join(imgSrc, 'plugin.yaml'), 'pluginId: img-icon\nname: Image Icon Plugin\nicon: icon.svg\n');
+  writeFileSync(join(imgSrc, 'index.mjs'), `export default {
+    name: 'img-icon',
+    needs: ['members'],
+    start(ctx) {
+      ctx.get('members').register(ctx, { name: 'Inherited Member', handle: 'img-inherited' });
+      ctx.get('members').register(ctx, { namespace: 'custom', name: 'Override Member', handle: 'img-override', icon: 'bell' });
+    },
+  };\n`);
+
+  // 3. External plugin omitting plugin.yaml icon but declaring a workbench topicView icon: inherits view icon automatically.
+  const viewSrc = testDirectory('view-icon-plugin-');
+  mkdirSync(join(viewSrc, 'console'), { recursive: true });
+  writeFileSync(join(viewSrc, 'plugin.yaml'), 'pluginId: view-icon\nname: View Icon Plugin\nconsole: console/\n');
+  writeFileSync(join(viewSrc, 'index.mjs'), `export default { name: 'view-icon', start() {} };\n`);
+  writeFileSync(join(viewSrc, 'console', 'pdl.json'), JSON.stringify({
+    topicViews: [{ id: 'view-icon-tab', view: 'view-icon.main', title: 'Map Tab', icon: 'map', places: ['panel'] }],
+    views: { 'view-icon.main': { blocks: [{ type: 'empty', text: 'ok' }] } },
+  }));
+
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const url = t.host.url;
+
+  // Built-in plugins expose unified default icons (clients reuse /clients/*.svg, core tools use named icons, workbench plugins inherit topicViews icon).
+  const initialPlugins = await (await fetch(`${url}/api/plugins`)).json() as { name: string; icon?: string }[];
+  const iconOf = (list: { name: string; icon?: string }[], name: string) => list.find((p) => p.name === name)?.icon;
+  assert.equal(iconOf(initialPlugins, 'adapter-codex'), '/clients/codex.svg');
+  assert.equal(iconOf(initialPlugins, 'adapter-kimi'), '/clients/kimi.svg');
+  assert.equal(iconOf(initialPlugins, 'terminal'), 'terminal');
+  assert.equal(iconOf(initialPlugins, 'signals'), 'inbox');
+  assert.equal(iconOf(initialPlugins, 'annotations'), 'stickyNote');
+
+  // Install both external plugins and inspect API projections, icon HTTP endpoint, and registered members.
+  assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(imgSrc))).status, 200);
+  assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(viewSrc))).status, 200);
+
+  const imgDetail = await (await fetch(`${url}/api/plugins/img-icon`)).json() as { icon?: string };
+  assert.match(imgDetail.icon ?? '', /^\/api\/plugins\/img-icon\/icon\?v=/);
+  const iconResp = await fetch(`${url}${imgDetail.icon}`);
+  assert.equal(iconResp.status, 200);
+  assert.match(iconResp.headers.get('content-type') ?? '', /^image\/svg\+xml\b/);
+  assert.equal(iconResp.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(await iconResp.text(), svg);
+
+  const viewDetail = await (await fetch(`${url}/api/plugins/view-icon`)).json() as { icon?: string };
+  assert.equal(viewDetail.icon, 'map');
+  assert.equal((await fetch(`${url}/api/plugins/view-icon/icon`)).status, 404);
+
+  const allMembers = t.members.list();
+  const inherited = allMembers.find((m) => m.handle === 'img-inherited');
+  const overridden = allMembers.find((m) => m.handle === 'img-override');
+  assert.ok(inherited?.avatarPath, 'member omitting icon should inherit plugin image icon as avatarPath');
+  assert.equal(overridden?.icon, 'bell', 'member explicitly setting icon should override plugin image icon');
+  assert.equal(overridden?.avatarPath, undefined, 'member explicitly setting icon should not inherit plugin avatarPath');
+});
