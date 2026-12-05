@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { commandText } from '@hostlet/adapter-kit';
+import { callTool } from '../src/plugins/mcp/client.ts';
 import { testHost } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -494,4 +495,247 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   const [notifiedMsg] = t.messages.page(topic.id, { limit: 1 });
   assert.equal(notifiedMsg?.content, '巡检发现未读条目');
   assert.deepEqual(notifiedMsg?.to, [worker.id]);
+});
+
+test('HTTP MCP initialize retries once on transient network drop, never retries tools/call or non-transport errors, and surfaces cause', async (testing) => {
+  type Mode = 'drop-init-once' | 'drop-init-always' | 'drop-call' | 'http-500-init' | 'rpc-error-init' | 'hang-init';
+  let mode: Mode = 'drop-init-once';
+  let initAttempts = 0;
+  let listAttempts = 0;
+  let callAttempts = 0;
+  const reset = (next: Mode) => {
+    mode = next;
+    initAttempts = 0;
+    listAttempts = 0;
+    callAttempts = 0;
+  };
+  const openSockets = new Set<import('node:net').Socket>();
+  const remote = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const rpc = JSON.parse(Buffer.concat(chunks).toString()) as { id?: number; method: string };
+    if (rpc.method === 'initialize') {
+      initAttempts += 1;
+      if (mode === 'drop-init-always' || (mode === 'drop-init-once' && initAttempts === 1)) {
+        req.socket.destroy();
+        return;
+      }
+      if (mode === 'http-500-init') {
+        res.writeHead(500, 'Internal Server Error').end('boom');
+        return;
+      }
+      if (mode === 'rpc-error-init') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, error: { code: -32000, message: 'upstream ECONNRESET reported by server' } }));
+        return;
+      }
+      if (mode === 'hang-init') {
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'mcp-session-id': `sess-${initAttempts}` });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'flaky', version: '1' } } }));
+      return;
+    }
+    if (rpc.method === 'notifications/initialized') {
+      res.writeHead(202).end();
+      return;
+    }
+    if (rpc.method === 'tools/list') {
+      listAttempts += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { tools: [{ name: 'check', description: 'Check status' }] } }));
+      return;
+    }
+    if (rpc.method === 'tools/call') {
+      callAttempts += 1;
+      if (mode === 'drop-call') {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: '{"unreadCount":3}' }] } }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  remote.on('connection', (socket) => {
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+  });
+  remote.listen(0, '127.0.0.1');
+  await once(remote, 'listening');
+  testing.after(() => {
+    for (const socket of openSockets) socket.destroy();
+    remote.close();
+  });
+  const port = (remote.address() as { port: number }).port;
+
+  // Bind and close an ephemeral port to trigger a real ECONNREFUSED cause.
+  const dead = createServer();
+  dead.listen(0, '127.0.0.1');
+  await once(dead, 'listening');
+  const deadPort = (dead.address() as { port: number }).port;
+  await new Promise<void>((resolve) => dead.close(() => resolve()));
+
+  const t = await testHost();
+  testing.after(() => t.close());
+  const topic = t.topics.create({ title: 'HTTP retry topic' });
+
+  assert.equal((await api(t, 'POST', `/api/topics/${topic.id}/mcp`, { name: 'flaky', target: `http://127.0.0.1:${port}/mcp` })).status, 200);
+  assert.equal((await api(t, 'POST', `/api/topics/${topic.id}/mcp`, { name: 'dead', target: `http://127.0.0.1:${deadPort}/mcp` })).status, 200);
+
+  // 1) Transient socket drop during initialize retries once and succeeds for mcp.call.
+  reset('drop-init-once');
+  const callRecovered = await api(t, 'POST', '/api/mcp/flaky/call', { topicId: topic.id, tool: 'check' });
+  assert.equal(callRecovered.status, 200, JSON.stringify(callRecovered.body));
+  assert.equal(callRecovered.body.ok, true);
+  assert.deepEqual(callRecovered.body.json, { unreadCount: 3 });
+  assert.equal(initAttempts, 2);
+  assert.equal(callAttempts, 1);
+
+  // 2) Transient socket drop during initialize also retries once for mcp.probe.
+  assert.equal((await api(t, 'POST', '/api/mcp', { name: 'flaky-global', target: `http://127.0.0.1:${port}/mcp` })).status, 200);
+  reset('drop-init-once');
+  const probeRecovered = await api(t, 'POST', '/api/mcp/flaky-global/probe', {});
+  assert.equal(probeRecovered.status, 200, JSON.stringify(probeRecovered.body));
+  assert.equal(probeRecovered.body.tools?.[0]?.name, 'check');
+  assert.equal(initAttempts, 2);
+  assert.equal(listAttempts, 1);
+
+  // 3) Persistent initialize drops retry at most once (2 total attempts) and expose underlying cause.
+  reset('drop-init-always');
+  const initFailed = await api(t, 'POST', '/api/mcp/flaky/call', { topicId: topic.id, tool: 'check' });
+  assert.equal(initFailed.status, 400);
+  assert.equal(initAttempts, 2);
+  assert.equal(callAttempts, 0);
+  assert.match(initFailed.body.error, /fetch failed \(.+(?:UND_ERR_SOCKET|other side closed|ECONNRESET)/i);
+
+  // 4) Transient drop during tools/call MUST NOT retry (non-idempotent business call) and exposes cause.
+  reset('drop-call');
+  const callDropped = await api(t, 'POST', '/api/mcp/flaky/call', { topicId: topic.id, tool: 'check' });
+  assert.equal(callDropped.status, 400);
+  assert.equal(initAttempts, 1);
+  assert.equal(callAttempts, 1);
+  assert.match(callDropped.body.error, /fetch failed \(.+(?:UND_ERR_SOCKET|other side closed|ECONNRESET)/i);
+
+  // 5) HTTP 500 during initialize is not a transport failure and does not retry.
+  reset('http-500-init');
+  const http500 = await api(t, 'POST', '/api/mcp/flaky/call', { topicId: topic.id, tool: 'check' });
+  assert.equal(http500.status, 400);
+  assert.equal(initAttempts, 1);
+  assert.match(http500.body.error, /500/);
+
+  // 6) Server-returned JSON-RPC error mentioning ECONNRESET is not a transport failure and does not retry.
+  reset('rpc-error-init');
+  const rpcErr = await api(t, 'POST', '/api/mcp/flaky/call', { topicId: topic.id, tool: 'check' });
+  assert.equal(rpcErr.status, 400);
+  assert.equal(initAttempts, 1);
+  assert.match(rpcErr.body.error, /upstream ECONNRESET reported by server/);
+
+  // 7) Caller timeout during initialize does not retry.
+  reset('hang-init');
+  const timedOut = await api(t, 'POST', '/api/mcp/flaky/call', { topicId: topic.id, tool: 'check', timeoutMs: 1000 });
+  assert.equal(timedOut.status, 400);
+  assert.equal(initAttempts, 1);
+  assert.match(timedOut.body.error, /timeout/i);
+
+  // 8) Real closed port exposes ECONNREFUSED cause.
+  const refused = await api(t, 'POST', '/api/mcp/dead/call', { topicId: topic.id, tool: 'check' });
+  assert.equal(refused.status, 400);
+  assert.match(refused.body.error, /fetch failed \(.*ECONNREFUSED/i);
+});
+
+test('HTTP MCP client formats nested/timeout/TLS causes with credential redaction and respects retry guardrails', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // 1) UND_ERR_CONNECT_TIMEOUT retries once on initialize and recovers.
+    let calls = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      calls += 1;
+      const rpc = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method: string };
+      if (rpc.method === 'initialize' && calls === 1) {
+        const cause = Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+        throw new TypeError('fetch failed', { cause });
+      }
+      if (rpc.method === 'initialize') {
+        return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { protocolVersion: '2025-03-26', capabilities: {}, serverInfo: { name: 'stub', version: '1' } } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (rpc.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result: { content: [{ type: 'text', text: '{"ok":true}' }] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const recovered = await callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000);
+    assert.equal(recovered.ok, true);
+    assert.deepEqual(recovered.json, { ok: true });
+    assert.equal(calls, 4); // failed init + retried init + initialized + tools/call
+
+    // 2) Repeated UND_ERR_CONNECT_TIMEOUT stops after 2 attempts and exposes code + message.
+    let timeoutAttempts = 0;
+    globalThis.fetch = (async () => {
+      timeoutAttempts += 1;
+      const cause = Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' });
+      throw new TypeError('fetch failed', { cause });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000),
+      /fetch failed \(UND_ERR_CONNECT_TIMEOUT: Connect Timeout Error\)/,
+    );
+    assert.equal(timeoutAttempts, 2);
+
+    // 3) Non-transient TLS cert error does not retry and surfaces its cause.
+    let tlsAttempts = 0;
+    globalThis.fetch = (async () => {
+      tlsAttempts += 1;
+      const cause = Object.assign(new Error('self-signed certificate'), { code: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
+      throw new TypeError('fetch failed', { cause });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 5000),
+      /fetch failed \(DEPTH_ZERO_SELF_SIGNED_CERT: self-signed certificate\)/,
+    );
+    assert.equal(tlsAttempts, 1);
+
+    // 4) Nested cause containing a credential is redacted, and cyclic causes do not recurse infinitely.
+    const secret = 'secret-cause-token-778899';
+    let nestedAttempts = 0;
+    globalThis.fetch = (async () => {
+      nestedAttempts += 1;
+      const inner = Object.assign(new Error(`read ECONNRESET via Bearer ${secret}`), { code: 'ECONNRESET' });
+      const outer = Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET', cause: inner });
+      (inner as { cause?: unknown }).cause = outer; // cyclic cause
+      throw new TypeError('fetch failed', { cause: outer });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, { headers: { Authorization: `Bearer ${secret}` } }, 'ping', {}, 5000),
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        assert.match(msg, /UND_ERR_SOCKET: other side closed/);
+        assert.match(msg, /read ECONNRESET via \[REDACTED\]/);
+        assert.doesNotMatch(msg, new RegExp(secret));
+        return true;
+      },
+    );
+    assert.equal(nestedAttempts, 2);
+
+    // 5) Insufficient remaining timeout budget skips retry cleanly.
+    let tightAttempts = 0;
+    globalThis.fetch = (async () => {
+      tightAttempts += 1;
+      const cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      throw new TypeError('fetch failed', { cause });
+    }) as typeof fetch;
+    await assert.rejects(
+      () => callTool({ url: 'https://mcp.example/mcp' }, {}, 'ping', {}, 80),
+      /fetch failed \(read ECONNRESET\)/,
+    );
+    assert.equal(tightAttempts, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

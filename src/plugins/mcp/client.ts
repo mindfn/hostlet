@@ -48,9 +48,96 @@ interface SecretMatcher {
 const HELLO = { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'hostlet', version: '0.1.0' } };
 const DEFAULT_PROBE_TIMEOUT_MS = 20_000;
 const DEFAULT_CALL_TIMEOUT_MS = 30_000;
+const INITIALIZE_RETRY_DELAY_MS = 250;
+const INITIALIZE_RETRY_MIN_BUDGET_MS = 100;
+const MAX_ERROR_CAUSE_DEPTH = 5;
 const REDACTED = '[REDACTED]';
 const SUBSTRING_MIN_LENGTH = 4;
 const AUTH_SCHEME = /^(?:Bearer|Basic|Token|ApiKey)\s+(.+)$/i;
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ECONNABORTED',
+  'ERR_SOCKET_CLOSED',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+const TRANSIENT_NETWORK_MESSAGE = /\b(?:econnreset|econnrefused|etimedout|epipe|eai_again|enetunreach|ehostunreach|econnaborted|socket hang up|other side closed)\b/i;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function describeErrorNode(error: unknown): string {
+  if (!error || typeof error !== 'object') return typeof error === 'string' ? error.trim() : '';
+  const record = error as { code?: unknown; message?: unknown };
+  const code = typeof record.code === 'string' ? record.code.trim() : '';
+  const message = typeof record.message === 'string' ? record.message.trim() : '';
+  if (code && message) return message.includes(code) ? message : `${code}: ${message}`;
+  return message || code;
+}
+
+function collectCauseDetails(error: unknown, seen: Set<unknown>, depth: number, out: string[]): void {
+  if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return;
+  seen.add(error);
+  const record = error as { cause?: unknown; errors?: unknown };
+  if (record.cause !== undefined) {
+    const detail = describeErrorNode(record.cause);
+    if (detail && !out.includes(detail)) out.push(detail);
+    collectCauseDetails(record.cause, seen, depth - 1, out);
+  }
+  if (Array.isArray(record.errors)) {
+    for (const item of record.errors.slice(0, 2)) {
+      const detail = describeErrorNode(item);
+      if (detail && !out.includes(detail)) out.push(detail);
+      collectCauseDetails(item, seen, depth - 1, out);
+    }
+  }
+}
+
+function formatErrorDetail(error: unknown): string {
+  const base = describeErrorNode(error) || errorText(error);
+  if (!error || typeof error !== 'object') return base;
+  const details: string[] = [];
+  collectCauseDetails(error, new Set<unknown>(), MAX_ERROR_CAUSE_DEPTH, details);
+  const filtered = details.filter((detail) => detail !== base && !base.includes(detail));
+  if (!filtered.length) return base;
+  const compact = filtered.filter((detail, idx) =>
+    !filtered.some((other, otherIdx) => otherIdx !== idx && other.includes(detail)),
+  );
+  return `${base} (${(compact.length ? compact : filtered).join('; ')})`;
+}
+
+function hasTransientNetworkCause(error: unknown, seen = new Set<unknown>(), depth = MAX_ERROR_CAUSE_DEPTH): boolean {
+  if (!error || typeof error !== 'object' || depth <= 0 || seen.has(error)) return false;
+  seen.add(error);
+  const record = error as { code?: unknown; message?: unknown; cause?: unknown; errors?: unknown };
+  if (typeof record.code === 'string' && TRANSIENT_NETWORK_CODES.has(record.code.trim().toUpperCase())) {
+    return true;
+  }
+  if (typeof record.message === 'string' && TRANSIENT_NETWORK_MESSAGE.test(record.message)) {
+    return true;
+  }
+  if (record.cause !== undefined && hasTransientNetworkCause(record.cause, seen, depth - 1)) {
+    return true;
+  }
+  if (Array.isArray(record.errors)) {
+    for (const item of record.errors) {
+      if (hasTransientNetworkCause(item, seen, depth - 1)) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Standard non-credential process environment options (POSIX locale, terminal/logging,
@@ -260,7 +347,12 @@ function parseBufferedHttpJsonRpc(text: string, expectedId: number): JsonRpcResp
   throw new Error('流结束前未收到匹配的 JSON-RPC 响应');
 }
 
-async function readSseResponse(res: Response, expectedId: number, abort: AbortController): Promise<JsonRpcResponse> {
+async function readSseResponse(
+  res: Response,
+  expectedId: number,
+  abort: AbortController,
+  markTransportError: (error: unknown) => void,
+): Promise<JsonRpcResponse> {
   if (!res.body) throw new Error('服务返回空事件流');
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -278,7 +370,14 @@ async function readSseResponse(res: Response, expectedId: number, abort: AbortCo
   };
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      let read: ReadableStreamReadResult<Uint8Array>;
+      try {
+        read = await reader.read();
+      } catch (error) {
+        markTransportError(error);
+        throw error;
+      }
+      const { value, done } = read;
       if (done) {
         buffer += normalizeChunk(decoder.decode());
         if (buffer.trim()) {
@@ -316,26 +415,40 @@ async function withMcpSession<T>(
   run: (client: McpClient, matcher: SecretMatcher) => Promise<T>,
 ): Promise<T> {
   const matcher = buildSecretMatcher(kept);
-  const sanitizeError = (error: unknown): Error => new Error(redactPlainText(errorText(error), matcher));
+  const sanitizeError = (error: unknown): Error => new Error(redactPlainText(formatErrorDetail(error), matcher));
   try {
     if (server.url) {
       let session: string | undefined;
       let nextId = 1;
-      const post = async (method: string, params: unknown, id?: number): Promise<unknown> => {
+      const transportErrors = new WeakSet<object>();
+      const post = async (method: string, params: unknown, id?: number, stepTimeoutMs = timeoutMs): Promise<unknown> => {
         const abort = new AbortController();
-        const timer = setTimeout(() => abort.abort(new Error('The operation was aborted due to timeout')), timeoutMs);
+        let timedOut = false;
+        const markTransportError = (error: unknown) => {
+          if (!timedOut && error && typeof error === 'object') transportErrors.add(error);
+        };
+        const timer = setTimeout(() => {
+          timedOut = true;
+          abort.abort(new Error('The operation was aborted due to timeout'));
+        }, stepTimeoutMs);
         try {
-          const res = await fetch(server.url!, {
-            method: 'POST',
-            signal: abort.signal,
-            headers: {
-              'content-type': 'application/json',
-              accept: 'application/json, text/event-stream',
-              ...(session ? { 'mcp-session-id': session } : {}),
-              ...kept.headers,
-            },
-            body: JSON.stringify({ jsonrpc: '2.0', ...(id !== undefined ? { id } : {}), method, params }),
-          });
+          let res: Response;
+          try {
+            res = await fetch(server.url!, {
+              method: 'POST',
+              signal: abort.signal,
+              headers: {
+                'content-type': 'application/json',
+                accept: 'application/json, text/event-stream',
+                ...(session ? { 'mcp-session-id': session } : {}),
+                ...kept.headers,
+              },
+              body: JSON.stringify({ jsonrpc: '2.0', ...(id !== undefined ? { id } : {}), method, params }),
+            });
+          } catch (error) {
+            markTransportError(error);
+            throw error;
+          }
           if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
           session = res.headers.get('mcp-session-id') ?? session;
           if (id === undefined) {
@@ -343,9 +456,19 @@ async function withMcpSession<T>(
             return undefined;
           }
           const contentType = res.headers.get('content-type')?.toLowerCase() ?? '';
-          const message = contentType.includes('text/event-stream')
-            ? await readSseResponse(res, id, abort)
-            : parseBufferedHttpJsonRpc(await res.text(), id);
+          let message: JsonRpcResponse;
+          if (contentType.includes('text/event-stream')) {
+            message = await readSseResponse(res, id, abort, markTransportError);
+          } else {
+            let bodyText: string;
+            try {
+              bodyText = await res.text();
+            } catch (error) {
+              markTransportError(error);
+              throw error;
+            }
+            message = parseBufferedHttpJsonRpc(bodyText, id);
+          }
           if (message.error) throw new Error(message.error.message ?? '服务报错');
           return message.result;
         } finally {
@@ -356,7 +479,22 @@ async function withMcpSession<T>(
         request: (method, params) => post(method, params, nextId++),
         notify: async (method, params) => { await post(method, params); },
       };
-      await client.request('initialize', HELLO);
+      // Only the idempotent initialize handshake may retry once on a transient transport error.
+      const initDeadline = Date.now() + timeoutMs;
+      try {
+        await post('initialize', HELLO, nextId++, timeoutMs);
+      } catch (error) {
+        const remaining = initDeadline - Date.now();
+        const retryable = Boolean(error && typeof error === 'object' && transportErrors.has(error))
+          && hasTransientNetworkCause(error);
+        if (!retryable || remaining <= INITIALIZE_RETRY_MIN_BUDGET_MS) throw error;
+        const delay = Math.min(INITIALIZE_RETRY_DELAY_MS, Math.max(0, remaining - INITIALIZE_RETRY_MIN_BUDGET_MS));
+        if (delay > 0) await sleep(delay);
+        const retryTimeout = initDeadline - Date.now();
+        if (retryTimeout <= 0) throw error;
+        session = undefined;
+        await post('initialize', HELLO, nextId++, retryTimeout);
+      }
       await client.notify('notifications/initialized', {});
       return await run(client, matcher);
     }
