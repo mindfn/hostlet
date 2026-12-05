@@ -4,7 +4,7 @@ import {
   address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark, topicRefsText, topicText,
   visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
-import type { Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
+import type { ExternalPluginContext, Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
 
 /**
  * What members are told. Member-level text is put together once per session from plain files under
@@ -29,6 +29,12 @@ const NO_REPLY_RULE: Record<Lang, string> = {
   en: 'For FYI only, or once all replies are sent, output only NO_REPLY.',
 };
 
+const DEFAULT_FLOOR_WARN_AT = 25;
+const DEFAULT_FLOOR_WARN: Record<Lang, string> = {
+  zh: '[长楼提醒] 本楼已有 {count} 条回复。主线承担近期话题目录：高度相关的继续留在本楼；若已切入不同实验/方向，或需拉成员处理与当前楼关联度不高的事项，请用不带 replyTo 的 post_message 在主线新开一楼（可附原楼链接并点名相关成员）；阶段结论或报告按上下文自行判断，不做硬切。',
+  en: '[Long floor] This floor already has {count} replies. The main line serves as the recent topic index: stay here for closely related discussion; if shifting to a different experiment/direction or involving members on a loosely related matter, start a new main-line thread with post_message without replyTo (link this floor and address relevant members); use your judgment for stage conclusions or reports without a hard split.',
+};
+
 const ATTRIBUTION_RULES_EN = [
   '- When drafting or revising an RFC, plan, review, or topic summary, sign your name next to conclusions you added or updated.',
   '- When editing someone else’s document or summarizing progress, preserve original attributions and completed work accurately.',
@@ -40,7 +46,7 @@ export interface Segment {
   text: string;
 }
 
-export function promptPlugin(home: Home): Plugin {
+export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
   return {
     name: 'prompt',
     title: '提示词',
@@ -48,6 +54,38 @@ export function promptPlugin(home: Home): Plugin {
     group: '提示词',
     needs: ['config', 'members', 'topics', 'messages', 'instances', 'entry'],
     start(ctx) {
+      ctx.effect(ext.config.declare([
+        {
+          key: 'floorWarnAt',
+          kind: 'number',
+          label: {
+            default: '长楼提醒条数',
+            translations: { en: 'Long-floor reminder threshold' },
+          },
+          description: {
+            default: '同一楼已落库回复达到此条数时，在回合输入动态附带一句新开楼语义判断提醒；设为 0 关闭。',
+            translations: { en: 'Append a dynamic split-floor hint in turn input once a floor reaches this many published replies. Set to 0 to disable.' },
+          },
+          default: DEFAULT_FLOOR_WARN_AT,
+          minimum: 0,
+          integer: true,
+          unit: 'items',
+          presets: [0, 15, 25, 40, 60],
+        },
+        {
+          key: 'floorWarnText',
+          kind: 'string',
+          label: {
+            default: '长楼提醒自定义文案',
+            translations: { en: 'Custom long-floor reminder text' },
+          },
+          description: {
+            default: '留空使用内置默认中英文提醒模板；支持 {count} 占位符代入当前楼内回复数。',
+            translations: { en: 'Leave empty to use the built-in reminder template. Supports {count} for the current reply count in this floor.' },
+          },
+          default: '',
+        },
+      ]));
       const members = ctx.get('members');
       const topics = ctx.get('topics');
       const history = ctx.get('messages');
@@ -309,9 +347,21 @@ export function promptPlugin(home: Home): Plugin {
             : opensFloor
               ? (en ? `[${items.length} for you in this batch] Your default reply opens a floor under ${replyHead}.` : `[本批 ${items.length} 条给你] 默认回复会在${replyHead} 下开楼。`)
               : (en ? `[${items.length} for you in this batch] Your default reply goes to the floor of ${replyHead}.` : `[本批 ${items.length} 条给你] 默认回复落在${replyHead} 那一楼。`);
+        const floorWarn = (() => {
+          if (append || !reply?.thread || opensFloor) return '';
+          const threshold = Number(ext.config.get('floorWarnAt') ?? DEFAULT_FLOOR_WARN_AT);
+          if (!(threshold > 0)) return '';
+          const count = reader.page(topicId, { thread: reply.thread })
+            .filter((m) => m.thread === reply.thread && visibleInTurn(m.visibility, member.id, turnVisibility))
+            .length;
+          if (count < threshold) return '';
+          const custom = String(ext.config.get('floorWarnText') ?? '').trim();
+          return (custom || DEFAULT_FLOOR_WARN[lang]).replaceAll('{count}', String(count));
+        })();
+        const header = floorWarn ? `${head}\n${floorWarn}` : head;
         const memberTriggered = trigger?.from.kind === 'member' && trigger.from.id !== member.id && !byPerson(trigger) && members.acceptsDelivery(trigger.from.id);
         if ((!append && items.length > 1) || memberTriggered) blocks.push(NO_REPLY_RULE[lang]);
-        return `${before}${head}\n\n${blocks.join('\n\n')}`;
+        return `${before}${header}\n\n${blocks.join('\n\n')}`;
       });
 
       ctx.note('session.init', () => ({
@@ -323,7 +373,7 @@ export function promptPlugin(home: Home): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',
