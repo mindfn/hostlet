@@ -3,15 +3,15 @@
 /* ── 输入框上沿：左边在跑的成员，右边排队 ── */
 .composer-wrap .composer { position: relative; }
 .composer > .lanes { position: absolute; left: var(--sp-m); right: var(--sp-m); bottom: calc(100% + var(--sp-xs)); pointer-events: none; z-index: var(--z-sticky); }
-/* 所有道均无可见内容（含仅含空插件 .vw-view 锚根或空 .vstack 包装）时整行隐藏，保留 DOM 锚根供 Tier 2 局部刷新命中。 */
-.lanes:not(:has(> .lane > .lane-in > :not(.vw-view, .vstack), > .lane > .lane-in > .vw-view:not(:empty), > .lane > .lane-in > .vstack > :not(.vw-view), > .lane > .lane-in > .vstack > .vw-view:not(:empty))) { display: none; }
+/* 所有道均无可见内容（含仅含空插件 .vw-view 锚根、空 [hidden] 胶囊槽或空 .vstack 包装）时整行隐藏，保留 DOM 锚根供 Tier 2 局部刷新命中。 */
+.lanes:not(:has(> .lane > .lane-in > :not(.vw-view, .vstack, [hidden]), > .lane > .lane-in > .vw-view:not(:empty), > .lane > .lane-in > .vstack > :not(.vw-view, [hidden]), > .lane > .lane-in > .vstack > .vw-view:not(:empty))) { display: none; }
 .lanes > .lane { pointer-events: auto; }
 /* 骑在输入框上的道只让道内控件接收指针，空白处可以点到下面的内容。编辑布局时有内容的整道是拖动抓手。 */
-.lanes > .lane:not(:has(> .lane-in > :not(.vw-view, .vstack), > .lane-in > .vw-view:not(:empty), > .lane-in > .vstack > :not(.vw-view), > .lane-in > .vstack > .vw-view:not(:empty))),
+.lanes > .lane:not(:has(> .lane-in > :not(.vw-view, .vstack, [hidden]), > .lane-in > .vw-view:not(:empty), > .lane-in > .vstack > :not(.vw-view, [hidden]), > .lane-in > .vstack > .vw-view:not(:empty))),
 .composer > .lanes > .lane[data-attach="straddle"]:not([data-edit]) { pointer-events: none; }
-:where(.composer > .lanes > .lane[data-attach="straddle"] > .lane-in > :not(.vw-view, .vstack), .composer > .lanes > .lane[data-attach="straddle"] > .lane-in > :is(.vw-view, .vstack) > :not(.vw-view), .composer > .lanes > .lane[data-attach="straddle"] > .lane-in > .vstack > .vw-view > *) { pointer-events: auto; }
+:where(.composer > .lanes > .lane[data-attach="straddle"] > .lane-in > :not(.vw-view, .vstack, [hidden]), .composer > .lanes > .lane[data-attach="straddle"] > .lane-in > :is(.vw-view, .vstack) > :not(.vw-view, [hidden]), .composer > .lanes > .lane[data-attach="straddle"] > .lane-in > .vstack > .vw-view > *) { pointer-events: auto; }
 /* 骑在上沿的控件需要给首行的引用和其他胶囊留出完整的点击区域。 */
-.composer:has(> .lanes > .lane[data-attach="straddle"] > .lane-in > :is(:not(.vw-view, .vstack), .vw-view:not(:empty)))
+.composer:has(> .lanes > .lane[data-attach="straddle"] > .lane-in > :is(:not(.vw-view, .vstack, [hidden]), .vw-view:not(:empty)))
   > :nth-child(1 of :not(.lanes)).toolbar:has(> .chip) { padding-block-start: calc(var(--av-m) / 2 + var(--sp-xs)); }
 /* 执行中头像外那一圈的预设：streaming / spawning 贴着头像平滑地呼吸（亮 → 半亮 → 亮，中间不停），silent / stall / error 是贴着头像的警示脉动；周期都是 --loop，次数各自写在关键帧里 */
 @keyframes mo-streaming { 0%, 100% { opacity: 1; animation-timing-function: cubic-bezier(.4, 0, .6, 1); } 50% { opacity: .5; animation-timing-function: cubic-bezier(.4, 0, .6, 1); } }

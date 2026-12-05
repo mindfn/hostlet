@@ -4507,6 +4507,7 @@
           "attach": "straddle",
           "items": [
            {
+            "key": "composer.run.capsules",
             "type": "capsules",
             "label": "t:hl.pdl.s146",
             "from": [

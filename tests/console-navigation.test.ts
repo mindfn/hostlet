@@ -6353,7 +6353,7 @@ test('execution declares separate trajectory, message, stop, seal, and schedule 
   const bgFragment = readPlugin('background/console/pdl.json');
   const bgPdl = JSON.parse(bgFragment);
   assert.equal(bgPdl.eager, true);
-  assert.deepEqual(bgPdl.inserts.map((x: { anchor: string }) => x.anchor), ['composer.run', 'chat.msg.body', 'execution.sections']);
+  assert.deepEqual(bgPdl.inserts.map((x: { anchor: string }) => x.anchor), ['composer.run.capsules', 'chat.msg.body', 'execution.sections']);
   const jobs = bgPdl.views['background.run'].blocks.find((b: { id?: string }) => b.id === 'hl-run-jobs').row;
   assert.deepEqual(jobs.cols.map((c: { control: { act: string }; when: string }) => [c.control.act, c.when]), [
     ['plugin:background/stopJob', '@canStop'],
@@ -12640,6 +12640,104 @@ test('background console frontend is fully decoupled into src/plugins/background
   const parentCollapsedTip = nav.run(`hlCollapsedTopicTip(HL_NAV.state.totals(['top_p'], 'tree', true), '子主题', ['top_p'], false)`) as string;
   assert.match(parentCollapsedTip, /2 条后台命令运行中/);
 
+  // Composer run lane merges member runners and background job capsules into ONE shared .rstack
+  const mergedComposerHtml = nav.run(`(() => {
+    HL.topic.live = { ann: { memberId: 'ann', status: 'streaming', startedAt: 2000, mid: 'msg_live', parts: [] } };
+    return pdlViewOf('chat.composer', VM.hlComposer());
+  })()`) as string;
+  const runLaneMatch = mergedComposerHtml.match(/data-lane="run"[^>]*><div class="lane-in">([\s\S]*?)<\/div><\/div><div class="lane/);
+  assert.ok(runLaneMatch, 'composer.run lane rendered');
+  const runLaneInner = runLaneMatch![1]!;
+  assert.equal((runLaneInner.match(/class="rstack(?:\s|")/g) || []).length, 1, 'member and plugin capsules share a single .rstack');
+  assert.match(runLaneInner, /class="rstack m" style="--n:2"/, 'combined stack reports total count --n:2');
+  assert.match(runLaneInner, /data-uk="cap:ann"[^>]*style="[^"]*--z:1"/, 'member capsule gets --z:1 in shared stack');
+  assert.match(runLaneInner, /data-uk="cap:job:j_live"[^>]*style="[^"]*--z:2"/, 'background job capsule gets --z:2 in same .rstack-in');
+  assert.doesNotMatch(runLaneInner, /class="vw-view"/, 'no separate .vw-view wrapper splits the capsule stack');
+
+  // Empty capsules stack keeps a hidden single-root anchor for Tier 2 renderLocal (0 <-> 1 transitions)
+  const emptyComposerHtml = nav.run(`(() => {
+    HL.topic.live = {};
+    const prevFetch = hlFetch;
+    hlFetch = (m, p) => p.startsWith('/api/jobs') ? Promise.resolve([]) : prevFetch(m, p);
+    return pdlViewOf('chat.composer', VM.hlComposer());
+  })()`) as string;
+  assert.match(emptyComposerHtml, /class="rstack m" style="--n:1"/, 'job capsule alone renders single visible .rstack');
+  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.events['background.changed']({ topicId: 'top_c' }); await new Promise(r => setTimeout(r, 15)); })()`);
+  const bothEmptyHtml = nav.run(`pdlViewOf('chat.composer', VM.hlComposer())`) as string;
+  assert.match(bothEmptyHtml, /<span class="rstack m" style="--n:0" hidden[^>]*data-pv="capsules:composer\.run\.capsules@[^"]*"><span class="rstack-in"><\/span><\/span>/, 'empty stack keeps hidden single-root anchor');
+
+  // Restore live job + member before disable check
+  nav.run(`
+    HL.topic.live = { ann: { memberId: 'ann', status: 'streaming', startedAt: 2000, mid: 'msg_live', parts: [] } };
+    hlFetch = (m, p) => p.startsWith('/api/jobs')
+      ? Promise.resolve([{ id: 'j_live', topicId: 'top_c', messageId: 'msg_job', memberId: 'ann', status: 'starting', command: 'serve', note: 'Dev server', startedAt: 5000 }])
+      : Promise.resolve([]);
+  `);
+  await nav.run(`(async () => { PLUG_INDEX.get('background').ui.events['background.changed']({ topicId: 'top_c' }); await new Promise(r => setTimeout(r, 15)); })()`);
+
+  // Custom theme upgraded from pre-composer.run.capsules base (saved composer.lanes.order + { ref: 'plugin:background/composer-jobs' } inside composer.run.items)
+  // must preserve saved lane order AND migrate the stale ref into composer.run.capsules.from with zero console.error noise.
+  const upgradeResult = nav.run(`(() => {
+    const errs = [];
+    const prevErr = console.error;
+    console.error = (...a) => errs.push(a.join(' '));
+    try {
+      const oldBaseView = pdlRootNow('views', 'chat.composer');
+      const oldRunLane = oldBaseView.blocks[0].blocks[0].lanes[0];
+      delete oldRunLane.items[0].key;
+      const oldUserView = pdlClone(oldBaseView);
+      oldUserView.blocks[0].blocks[0].order = ['balance', 'notice', 'run'];
+      oldUserView.blocks[0].blocks[0].lanes[0].items.push({ ref: 'plugin:background/composer-jobs' });
+      oldUserView.blocks[0].blocks[0].lanes[0].items.push({ ref: 'plugin:removed/orphan-control' });
+
+      const up = pdlUpgrade({
+        full: { views: { 'chat.composer': oldUserView } },
+        base: { v: 'old', slots: {}, views: { 'chat.composer': oldBaseView } },
+      });
+      PDL_VIEWS['chat.composer'] = up.full.views['chat.composer'];
+      pdlInsertsApply();
+
+      const upgradedLanesBlock = PDL_VIEWS['chat.composer'].blocks[0].blocks[0];
+      const savedOrder = Array.isArray(upgradedLanesBlock.order) ? upgradedLanesBlock.order.slice() : null;
+      const upgradedRunLane = upgradedLanesBlock.lanes.find((l) => l && l.key === 'composer.run');
+      const capBlock = upgradedRunLane.items.find((x) => x && x.type === 'capsules');
+      const misplacedInItems = upgradedRunLane.items.some((x) => x && (x.key === 'plugin:background/composer-jobs' || x.ref === 'plugin:background/composer-jobs' || (!x.type && (x.vm || x.from))));
+      const inCapFrom = !!(capBlock && Array.isArray(capBlock.from) && capBlock.from.some((x) => x && x.key === 'plugin:background/composer-jobs'));
+      const html = pdlViewOf('chat.composer', VM.hlComposer());
+      const renderedLaneOrder = [...html.matchAll(/data-lane="([^"]+)"/g)].map((m) => m[1]);
+      const runLane = html.match(/data-lane="run"[^>]*><div class="lane-in">([\\s\\S]*?)<\\/div><\\/div>(?:<div class="lane|<\\/div>)/);
+      const inner = runLane ? runLane[1] : '';
+
+      // Also verify hidden: true on an old ref carries over cleanly without errors
+      const hiddenUserView = pdlClone(oldBaseView);
+      hiddenUserView.blocks[0].blocks[0].lanes[0].items.push({ ref: 'plugin:background/composer-jobs', hidden: true });
+      const upHidden = pdlUpgrade({
+        full: { views: { 'chat.composer': hiddenUserView } },
+        base: { v: 'old', slots: {}, views: { 'chat.composer': oldBaseView } },
+      });
+      PDL_VIEWS['chat.composer'] = upHidden.full.views['chat.composer'];
+      pdlInsertsApply();
+      const hiddenHtml = pdlViewOf('chat.composer', VM.hlComposer());
+
+      // Restore baseline chat.composer before subsequent assertions
+      PDL_VIEWS['chat.composer'] = pdlClone(PDL_BASE.views['chat.composer']);
+      pdlInsertsApply();
+      return { errs, savedOrder, renderedLaneOrder, misplacedInItems, inCapFrom, inner, hiddenHtml };
+    } finally {
+      console.error = prevErr;
+    }
+  })()`) as { errs: string[]; savedOrder: string[] | null; renderedLaneOrder: string[]; misplacedInItems: boolean; inCapFrom: boolean; inner: string; hiddenHtml: string };
+  assert.deepEqual(Array.from(upgradeResult.errs), [], 'upgrading custom theme with old composer-jobs ref and orphan plugin ref produces zero console errors');
+  assert.deepEqual(Array.from(upgradeResult.savedOrder || []), ['balance', 'notice', 'run'], 'pdlUpgrade preserves saved composer.lanes.order array');
+  assert.deepEqual(Array.from(upgradeResult.renderedLaneOrder), ['balance', 'notice', 'run'], 'upgraded composer renders lanes in preserved custom order');
+  assert.equal(upgradeResult.misplacedInItems, false, 'stale composer-jobs ref is removed from composer.run.items');
+  assert.equal(upgradeResult.inCapFrom, true, 'background composer-jobs capsule source lands in composer.run.capsules.from');
+  assert.equal((upgradeResult.inner.match(/class="rstack(?:\s|")/g) || []).length, 1, 'upgraded custom theme still renders one shared .rstack');
+  assert.match(upgradeResult.inner, /class="rstack m" style="--n:2"/);
+  assert.match(upgradeResult.inner, /data-uk="cap:ann"[^>]*style="[^"]*--z:1"/);
+  assert.match(upgradeResult.inner, /data-uk="cap:job:j_live"[^>]*style="[^"]*--z:2"/);
+  assert.doesNotMatch(upgradeResult.hiddenHtml, /cap:job:j_live/, 'hidden flag on legacy ref is preserved after migration');
+
   // Message body renders running status via chat.msg.body insert
   const msgHtmlEnabled = nav.run(`pvNode(PDL_NODES['chat.node/peer'], {
     mid: 'msg_job', who: { name: 'Ann' }, from: { kind: 'member', id: 'ann' }, time: '12:00', segs: [], actx: {},
@@ -12650,13 +12748,16 @@ test('background console frontend is fully decoupled into src/plugins/background
   assert.throws(() => nav.run(`hlPluginBind('badq', { routes: [] }, { default(ui) { ui.registerTopicQuery('source', () => {}); return {}; } })`), /Reserved or invalid/);
   assert.throws(() => nav.run(`hlPluginBind('dupq', { routes: [] }, { default(ui) { ui.registerTopicQuery('job', () => {}); return {}; } })`), /already registered/);
 
-  // Disabling background withdraws indicator, message body status, query handler, and bumps message plugin epoch
+  // Disabling background withdraws indicator, message body status, query handler, composer job capsule, and bumps message plugin epoch
   const fpBeforeDisable = nav.run(`hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map())`) as string;
   nav.run(`hlPluginIndexApply([], {});`);
   const fpAfterDisable = nav.run(`hlStreamEntryFp(HL.topic, { byId: new Map(), savedById: new Map(), archived: false, canCompose: true }, { kind: 'msg', x: { m: HL.topic.messages[0] } }, new Map(), new Map(), new Map())`) as string;
   assert.notEqual(fpAfterDisable, fpBeforeDisable, 'disabling plugin invalidates message fingerprint');
   assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(hlNavTopicRow(hlTopic('top_c'), true).pluginDots)`) as string), []);
   assert.equal(nav.run(`hlTopicQueryHandler('job')`), null);
+  const composerAfterDisable = nav.run(`pdlViewOf('chat.composer', VM.hlComposer())`) as string;
+  assert.match(composerAfterDisable, /class="rstack m" style="--n:1"/, 'disabling background leaves member capsule intact with --n:1');
+  assert.doesNotMatch(composerAfterDisable, /cap:job:j_live/, 'disabling background removes job capsule from shared stack');
   const msgHtmlDisabled = nav.run(`pvNode(PDL_NODES['chat.node/peer'], {
     mid: 'msg_job', who: { name: 'Ann' }, from: { kind: 'member', id: 'ann' }, time: '12:00', segs: [], actx: {},
   }, {})`) as string;
