@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaqm1c0dbe4721c",
+  "plan": "plan_mxapw14361b7e0ab",
+  "commit": "903bfa7e7196b8f588ede3f2baec8ca958f3f8e9",
+  "intent": "20aca1a784f6af0d5cd0dbe7",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796495079781,
+      "turnId": "turn_mxaqm1r16a837f9e",
+      "approved": true,
+      "text": "已独立核对 903bfa7e7196b8f588ede3f2baec8ca958f3f8e9 改动、packages/platform/src/process.ts 的退出排空计时逻辑（EXIT_DRAIN_IDLE_MS / EXIT_DRAIN_MAX_MS / retireTimer）与 schedule 插件 arm() 时序，并在独立工作树验证 typecheck 及目标用例连续 6/6 次通过（另核对 33 秒挂管对照 baseline=1 / candidate=0）。改动仅在最终截止点触发后恢复真实 setTimeout、保留虚拟 Date 截止时刻，不削弱两次原楼提醒、超时停进程、终态记录与日程/openJobs 清理断言，也不引入误触发，同意按门禁合入并跟进 GitHub 原生 macOS CI 验收。",
+      "values": {
+        "tests": "passed",
+        "highlight": "精准定位 mock.timers 冻结 setTimeout 阻塞 process.ts 退出管道排空定时器（300ms/1500ms）与 HTTP 计时器的根因；四行改动在最终截止点后用 mock.timers.reset() + enable({ apis: ['Date'], now: deadline }) 兼顾真实 I/O 排空与虚拟截止时间戳"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1300",
+    "ℹ pass 1299",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
