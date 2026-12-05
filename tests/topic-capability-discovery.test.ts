@@ -190,6 +190,26 @@ test('opening capability lookup matches truncated Greek titles', async (t) => {
   assert.ok(found.some((cap) => cap.id === 'plugin:fixture-greek'));
 });
 
+test('opening capability lookup normalizes before truncating combining characters', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const topic = lab.topics.create({ title: 'Combining title' });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const title = `行${'A\u030A'.repeat(400)}`;
+  await lab.host.runtime.load({
+    name: 'fixture-combining', title, topicSwitch: { default: false, labels: ['行程', '地图'] }, start() {},
+  });
+  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const line = context.find((part) => part.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  const match = line.match(/topics\.caps\(\{query:("(?:[^"\\]|\\.)*")\}\)/);
+  assert.ok(match);
+  const query = JSON.parse(match[1]!) as string;
+  assert.ok(title.normalize('NFKC').startsWith(query));
+  const found = await lab.host.runtime.get('entry').invoke('topics.caps', { id: topic.id, query }, { topicId: topic.id, member }) as Cap[];
+  assert.ok(found.some((cap) => cap.id === 'plugin:fixture-combining'));
+});
+
 test('capability discovery uses an enabled provider of a duplicate Skill', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());

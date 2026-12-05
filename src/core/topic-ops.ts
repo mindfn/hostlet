@@ -121,7 +121,8 @@ export function topicOps(ctx: Ctx): void {
   const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
   const parentOf = (value: string | null | undefined): string | null | undefined => (value === undefined ? undefined : value === null || value === ROOT || value === '' ? null : value);
   const cleanCapText = (value: string) => value.replace(/\s+/g, ' ').trim();
-  const foldCapText = (value: string) => cleanCapText(value).normalize('NFKC').toUpperCase();
+  const normalizeCapText = (value: string) => cleanCapText(value).normalize('NFKC');
+  const foldCapText = (value: string) => normalizeCapText(value).toUpperCase();
   const capMatches = (cap: Awaited<ReturnType<typeof topics.pluginCaps>>[number], query: string) => {
     const text = foldCapText([cap.id, cap.title, cap.about, cap.group, ...(cap.labels ?? [])].filter(Boolean).join('\n'));
     return foldCapText(query).split(' ').every((term) => text.includes(term));
@@ -153,7 +154,7 @@ export function topicOps(ctx: Ctx): void {
     if (!caps.length) return undefined;
     const first = caps.find((cap) => enableOf(cap));
     const action = first && enableOf(first);
-    const querySource = cleanCapText(first?.title || first?.id || '');
+    const querySource = normalizeCapText(first?.title || first?.id || '');
     const queryText = (query: string) => `；查找 topics.caps({query:${JSON.stringify(query)}})`;
     const actionText = action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : '';
     const remainingText = (remaining: number) => remaining ? `、另有 ${remaining} 项` : '';
