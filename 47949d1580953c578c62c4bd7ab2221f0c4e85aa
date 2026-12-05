@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx9vjfd95b760e8d",
+  "plan": "plan_mx9vhjdkc73a84f0",
+  "commit": "47949d1580953c578c62c4bd7ab2221f0c4e85aa",
+  "intent": "1cc5fdae28710574f69c4dd2",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796443024246,
+      "turnId": "turn_mx9vjfnac3e24573",
+      "approved": true,
+      "text": "同意将 47949d15 合入 main。候选的父提交与公开 main 均为 f5f60e4，四个文件只把七处版本号从 alpha.3 改为 alpha.4。独立在 macOS 跑过类型检查、全量 npm test 和空目录启动。宿主测试 1,253 项通过，1 项 Windows 专用用例按平台跳过，SDK 8 项全部通过。实际 npm 归档有 522 个文件，主包、@hostlet/adapter-kit 和 @hostlet/platform 均为 0.1.0-alpha.4，SHA-256 为 93c5576ae79637b67d6dee2ecf048254caf8cbdafde8797a68d5875433185fd9。",
+      "values": {
+        "tests": "passed",
+        "highlight": "主包、两个随包交付的库及锁文件共七处版本号一致，实际 npm 归档也验证了三份清单。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1254",
+    "ℹ pass 1253",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
