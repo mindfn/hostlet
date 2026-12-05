@@ -4409,11 +4409,22 @@ VM.hlInbox = function () {
     const m = n.from.kind === 'member' ? hlMember(n.from.id) : null;
     const text = n.i18n && typeof tcText === 'function' ? tcText(n.i18n, n.text) : n.text;
     return { key: key, id: n.id, who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : n.from.kind === 'system' ? sysLabel : n.from.id) + ' · ' + hlInboxPlain(text, 48), sub: [tc('hl.inbox.notice'), hm(n.at)].join(' · '), html: mdHtml(text), clear: true,
+      canMute: !!n.key, canMuteCategory: !!n.muteCategory,
       actions: n.actions?.map(function (action, i) { return { label: action.labelI18n && typeof tcText === 'function' ? tcText(action.labelI18n, action.label) : action.label, danger: action.danger, noticeId: n.id, i: i }; }),
       go: n.open || '', goLabel: tc('hl.inbox.goNotice'), goNotice: !n.actions?.length ? n.id : '', goAt: n.at };
   });
+  const muted = (HL.mutedNotices || []).map(function (rule) {
+    const m = rule.from.kind === 'member' ? hlMember(rule.from.id) : null;
+    const fromLabel = m ? m.name : rule.from.kind === 'system' ? sysLabel : rule.from.id;
+    const text = rule.i18n && typeof tcText === 'function' ? tcText(rule.i18n, rule.label) : rule.label;
+    const scopeLabel = rule.scope === 'category' ? tc('hl.inbox.mutedScopeCategory') : tc('hl.inbox.mutedScopeItem');
+    return { key: 'm:' + rule.id, id: rule.id, who: m ? m.id : '', icon: m ? '' : 'mute',
+      title: fromLabel + (text ? ' · ' + hlInboxPlain(text, 44) : ''),
+      sub: [scopeLabel, rule.key, hm(rule.at)].filter(Boolean).join(' · ') };
+  });
   return { title: tc('hl.pdl.s119'), none: !cards.length && !mentions.length && !drafts.length && !notices.length, hasUnread: mentions.length > 0,
     manyNotices: notices.length > 1, hasFooter: mentions.length > 0 || notices.length > 1,
+    hasMuted: muted.length > 0, mutedCount: muted.length, muted: muted,
     groups: [{ key: 'cards', title: tc('hl.inbox.groupConfirm'), items: cards }, { key: 'mentions', title: tc('hl.inbox.groupMentions'), items: mentions }, { key: 'drafts', title: tc('hl.inbox.groupDrafts'), items: drafts }, { key: 'notices', title: tc('hl.inbox.groupNotices'), items: notices }] };
 };
 INPUTS.hlInboxType = function (e) {
@@ -4574,6 +4585,16 @@ A.hlNoticeAct = function (d) {
   });
 };
 A.hlNoticeClear = function (d) { hlFetch('DELETE', d.id ? '/api/notices/' + d.id : '/api/notices').catch(hlFail); };
+A.hlNoticeMute = function (d) {
+  return hlFetch('POST', '/api/notices/' + d.id + '/mute', d.scope ? { scope: d.scope } : {}).then(function (rule) {
+    toast(rule?.scope === 'category' ? tc('hl.inbox.mutedCategoryDone') : tc('hl.inbox.mutedItemDone'));
+  }).catch(hlFail);
+};
+A.hlNoticeUnmute = function (d) {
+  return hlFetch('DELETE', '/api/notices/muted/' + d.id).then(function () {
+    toast(tc('hl.inbox.unmutedDone'));
+  }).catch(hlFail);
+};
 /* One host operation consumes what the inbox lists now; anything that arrives next still waits. */
 A.hlInboxReadAll = function () {
   return hlFetch('POST', '/api/inbox/read').then(function (result) {

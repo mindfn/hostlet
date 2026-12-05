@@ -5201,6 +5201,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     reply('/api/owner', { id: 'owner', kind: 'person', name: 'Owner', handle: 'me', enabled: true });
     reply('/api/drafts', []);
     reply('/api/notices', []);
+    reply('/api/notices/muted', []);
     reply('/api/i18n', null);
     reply('/api/instances', []);
     reply('/api/plugins', []);
@@ -11656,4 +11657,45 @@ test('extensions page inlines installed and recommended catalog disclosures with
   assert.equal(noCatVm.catalogError, '');
   assert.equal(noCatVm.catalogEmpty, nav.run("tc('hl.ext.noCatalog')"));
   assert.equal(noCatVm.catalogCount, 0);
+});
+
+test('inbox exposes category/item mute actions only for keyed notices and lists muted rules for restore', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    globalThis.__muteCalls = [];
+    globalThis.__muteToasts = [];
+    toast = function (msg) { globalThis.__muteToasts.push(msg); };
+    hlFetch = function (method, path, body) {
+      globalThis.__muteCalls.push({ method: method, path: path, body: body });
+      if (method === 'POST') return Promise.resolve({ id: 'nmt_1', key: body && body.scope === 'item' ? 'github:pr:r#1' : 'github:pr:', scope: body && body.scope === 'item' ? 'item' : 'category' });
+      return Promise.resolve({});
+    };
+    HL.notices = [
+      { id: 'ntc_cat', key: 'github:pr:owner/repo#1', muteCategory: 'github:pr:', from: { kind: 'system', id: 'github' }, text: 'PR #1 updated', at: 1770000001000 },
+      { id: 'ntc_single', key: 'recovery.outage', from: { kind: 'system', id: 'recovery' }, text: 'Outage detected', at: 1770000002000 },
+      { id: 'ntc_plain', from: { kind: 'system', id: 'restart' }, text: 'Restart done', at: 1770000003000 },
+    ];
+    HL.mutedNotices = [
+      { id: 'nmt_9', key: 'github:issue:', scope: 'category', from: { kind: 'system', id: 'github' }, label: 'Issue #5 opened', at: 1770000004000 },
+    ];
+    hlInboxSync();
+  `);
+  const vm = JSON.parse(nav.run('JSON.stringify(VM.hlInbox())') as string);
+  const items = vm.groups.find((g: { key: string }) => g.key === 'notices').items;
+  assert.equal(items[0].canMute, true);
+  assert.equal(items[0].canMuteCategory, true);
+  assert.equal(items[1].canMute, true);
+  assert.equal(items[1].canMuteCategory, false);
+  assert.equal(items[2].canMute, false);
+  assert.equal(vm.hasMuted, true);
+  assert.equal(vm.mutedCount, 1);
+  assert.equal(vm.muted[0].id, 'nmt_9');
+  assert.match(vm.muted[0].sub, /github:issue:/);
+
+  await nav.run("A.hlNoticeMute({ id: 'ntc_cat', scope: 'category' })");
+  await nav.run("A.hlNoticeUnmute({ id: 'nmt_9' })");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__muteCalls)') as string), [
+    { method: 'POST', path: '/api/notices/ntc_cat/mute', body: { scope: 'category' } },
+    { method: 'DELETE', path: '/api/notices/muted/nmt_9' },
+  ]);
 });

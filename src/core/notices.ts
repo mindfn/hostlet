@@ -1,4 +1,5 @@
 import type { Plugin } from '../runtime/runtime.ts';
+import { ArgsError, HttpError } from './entry.ts';
 import type { Home } from './home.ts';
 import type { LText } from './i18n.ts';
 import { object } from './ops.ts';
@@ -51,14 +52,47 @@ export interface Notice {
   at: number;
 }
 
+export type NoticeMuteScope = 'category' | 'item';
+
+export interface NoticeMute {
+  id: string;
+  /** Exact notice key (no trailing `:`), or category namespace prefix ending in `:`. */
+  key: string;
+  scope: NoticeMuteScope;
+  from: Sender;
+  label: string;
+  i18n?: LText;
+  at: number;
+}
+
+export function noticeMuteCategory(key: string): string | undefined {
+  const cut = key.lastIndexOf(':');
+  return cut > 0 && cut < key.length - 1 ? key.slice(0, cut + 1) : undefined;
+}
+
+export function noticeKeyMatchesMute(noticeKey: string, ruleKey: string): boolean {
+  return ruleKey.endsWith(':')
+    ? noticeMuteCategory(noticeKey) === ruleKey || noticeKey === ruleKey
+    : noticeKey === ruleKey;
+}
+
+function muteLabel(text: string): string {
+  const compact = text.replace(/\s+/g, ' ').trim();
+  return compact.length > 80 ? `${compact.slice(0, 79)}…` : compact;
+}
+
 export interface Notices {
-  /** With a key, replaces the notice that has that key, keeping its id. */
+  /** With a key, replaces the notice that has that key, keeping its id. Muted keys are dropped silently. */
   add(input: Omit<Notice, 'id' | 'at'>): Notice;
   list(): Notice[];
   /** With an observed timestamp, clears only the version that was shown. */
   remove(id: string, at?: number): void;
   removeKey(key: string): void;
   clear(): void;
+  muted(): NoticeMute[];
+  /** Mute a currently open keyed notice by its category prefix (default) or exact key. */
+  mute(id: string, scope?: NoticeMuteScope): NoticeMute;
+  unmute(id: string): void;
 }
 
 declare module '../runtime/runtime.ts' {
@@ -66,7 +100,7 @@ declare module '../runtime/runtime.ts' {
     notices: Notices;
   }
   interface Events {
-    /** Notices dismissed by the owner through remove or clear (not withdrawn by their producer via removeKey). */
+    /** Notices dismissed by the owner through remove, clear, or mute (not withdrawn by their producer via removeKey). */
     'notice.dismissed': { notices: readonly Notice[] };
   }
 }
@@ -78,46 +112,108 @@ export function noticesPlugin(home: Home): Plugin {
     needs: ['push', 'entry'],
     start(ctx) {
       const file = home.path('plugins', 'notices', 'notices.json');
+      const mutedFile = home.path('plugins', 'notices', 'muted.json');
       let all = readJson<Notice[]>(file, []);
+      let muted = readJson<NoticeMute[]>(mutedFile, []);
+      const isMuted = (key?: string) => !!key && muted.some((rule) => noticeKeyMatchesMute(key, rule.key));
       const write = (next: Notice[]) => {
         all = next;
         writeJson(file, all);
         ctx.get('push').send('notices.changed', {});
       };
-    const notices: Notices = {
-      add(input) {
-        const previous = input.key ? all.find((n) => n.key === input.key) : undefined;
-        const notice: Notice = { ...input, id: previous?.id ?? newId('ntc'), at: Math.max(Date.now(), (previous?.at ?? 0) + 1) };
-        write([...all.filter((n) => !input.key || n.key !== input.key), notice]);
-        return notice;
-      },
-      list: () => all,
-      remove(id, at) {
-        const removed = all.filter((notice) => notice.id === id && (at === undefined || notice.at === at));
-        if (!removed.length) return;
-        write(all.filter((notice) => !removed.includes(notice)));
-        ctx.runtime.emit('notice.dismissed', { notices: removed });
-      },
-      removeKey(key) {
-        if (all.some((n) => n.key === key)) write(all.filter((n) => n.key !== key));
-      },
-      clear() {
-        if (!all.length) return;
-        const removed = all;
-        write([]);
-        ctx.runtime.emit('notice.dismissed', { notices: removed });
-      },
-    };
-    ctx.provide('notices', notices);
+      const notices: Notices = {
+        add(input) {
+          if (isMuted(input.key)) return { ...input, id: newId('ntc'), at: Date.now() };
+          const previous = input.key ? all.find((n) => n.key === input.key) : undefined;
+          const notice: Notice = { ...input, id: previous?.id ?? newId('ntc'), at: Math.max(Date.now(), (previous?.at ?? 0) + 1) };
+          write([...all.filter((n) => !input.key || n.key !== input.key), notice]);
+          return notice;
+        },
+        list: () => all,
+        remove(id, at) {
+          const removed = all.filter((notice) => notice.id === id && (at === undefined || notice.at === at));
+          if (!removed.length) return;
+          write(all.filter((notice) => !removed.includes(notice)));
+          ctx.runtime.emit('notice.dismissed', { notices: removed });
+        },
+        removeKey(key) {
+          if (all.some((n) => n.key === key)) write(all.filter((n) => n.key !== key));
+        },
+        clear() {
+          if (!all.length) return;
+          const removed = all;
+          write([]);
+          ctx.runtime.emit('notice.dismissed', { notices: removed });
+        },
+        muted: () => muted,
+        mute(id, scope = 'category') {
+          const notice = all.find((n) => n.id === id);
+          if (!notice) throw new HttpError(404, '找不到这条通知。');
+          if (!notice.key) throw new ArgsError('这条通知没有标识，暂不支持屏蔽。');
+          const category = noticeMuteCategory(notice.key);
+          const resolvedScope: NoticeMuteScope = scope === 'item' || !category ? 'item' : 'category';
+          const ruleKey = resolvedScope === 'category' ? category! : notice.key;
+          let rule = muted.find((item) => item.key === ruleKey);
+          if (!rule) {
+            rule = {
+              id: newId('nmt'),
+              key: ruleKey,
+              scope: resolvedScope,
+              from: notice.from,
+              label: muteLabel(notice.text),
+              ...(notice.i18n ? { i18n: notice.i18n } : {}),
+              at: Date.now(),
+            };
+            muted = [rule, ...muted];
+            writeJson(mutedFile, muted);
+          }
+          const removed = all.filter((n) => n.key !== undefined && noticeKeyMatchesMute(n.key, ruleKey));
+          if (removed.length) {
+            all = all.filter((n) => !removed.includes(n));
+            writeJson(file, all);
+          }
+          ctx.get('push').send('notices.changed', {});
+          if (removed.length) ctx.runtime.emit('notice.dismissed', { notices: removed });
+          return rule;
+        },
+        unmute(id) {
+          const next = muted.filter((rule) => rule.id !== id);
+          if (next.length === muted.length) return;
+          muted = next;
+          writeJson(mutedFile, muted);
+          ctx.get('push').send('notices.changed', {});
+        },
+      };
+      ctx.provide('notices', notices);
 
-    const entry = ctx.get('entry');
-    ctx.effect(entry.op({ name: 'channel.notices', about: '查看宿主的通知。', http: ['GET', '/api/notices'], agent: true, run: () => notices.list() }));
-    ctx.effect(entry.op({
-      name: 'channel.notice_remove', about: '按编号清掉一条通知。带 at 时仅清掉当时看到的版本。',
-      input: object({ id: { type: 'string', description: '通知编号' }, at: { type: 'integer', description: '看到的通知时间戳' } }, ['id']),
-      http: ['DELETE', '/api/notices/:id'], run: ({ id, at }) => notices.remove(id, at),
-    }));
-    ctx.effect(entry.op({ name: 'channel.notices_clear', about: '清掉全部通知。', http: ['DELETE', '/api/notices'], run: () => notices.clear() }));
+      const entry = ctx.get('entry');
+      ctx.effect(entry.op({
+        name: 'channel.notices', about: '查看宿主的通知。', http: ['GET', '/api/notices'], agent: true,
+        run: () => notices.list().map((notice) => {
+          const muteCategory = notice.key ? noticeMuteCategory(notice.key) : undefined;
+          return muteCategory ? { ...notice, muteCategory } : notice;
+        }),
+      }));
+      ctx.effect(entry.op({ name: 'channel.notices_muted', about: '查看收件箱已屏蔽的通知规则。', http: ['GET', '/api/notices/muted'], agent: true, run: () => notices.muted() }));
+      ctx.effect(entry.op({
+        name: 'channel.notice_mute', about: '按通知编号屏蔽同类或单条通知，并清掉当前匹配的通知。',
+        input: object({
+          id: { type: 'string', description: '通知编号' },
+          scope: { type: 'string', enum: ['category', 'item'], description: '屏蔽范围：category 按同类前缀，item 仅此项' },
+        }, ['id']),
+        http: ['POST', '/api/notices/:id/mute'], run: ({ id, scope }) => notices.mute(id, scope as NoticeMuteScope | undefined),
+      }));
+      ctx.effect(entry.op({
+        name: 'channel.notice_unmute', about: '取消一条收件箱通知屏蔽规则。',
+        input: object({ id: { type: 'string', description: '屏蔽规则编号' } }, ['id']),
+        http: ['DELETE', '/api/notices/muted/:id'], run: ({ id }) => notices.unmute(id),
+      }));
+      ctx.effect(entry.op({
+        name: 'channel.notice_remove', about: '按编号清掉一条通知。带 at 时仅清掉当时看到的版本。',
+        input: object({ id: { type: 'string', description: '通知编号' }, at: { type: 'integer', description: '看到的通知时间戳' } }, ['id']),
+        http: ['DELETE', '/api/notices/:id'], run: ({ id, at }) => notices.remove(id, at),
+      }));
+      ctx.effect(entry.op({ name: 'channel.notices_clear', about: '清掉全部通知。', http: ['DELETE', '/api/notices'], run: () => notices.clear() }));
     },
   };
 }
