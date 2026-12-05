@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { ApiKey, ClientAccount, CommandTerminal, Disposer, Home, Member, Plugin, Services } from 'hostlet/sdk';
+import type { ApiKey, ClientAccount, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
@@ -683,6 +683,39 @@ export default function keysPlugin(home: Home): Plugin {
           },
         };
       }
+
+      /** Latest persisted quota windows per member, read from the sample history. Never pulls an adapter. */
+      function memberQuotaSnapshots(memberIds: string[]): Record<string, MemberQuotaSummary> {
+        const wanted = new Set(memberIds);
+        const result: Record<string, MemberQuotaSummary> = {};
+        const now = Date.now();
+        const histories = new Map<string, Map<string, QuotaSample[]>>();
+        for (const sample of sampleStore.samples(now - RETENTION_MS, now)) {
+          let windows = histories.get(sample.account);
+          if (!windows) histories.set(sample.account, windows = new Map());
+          const rows = windows.get(sample.window) ?? [];
+          rows.push(sample);
+          windows.set(sample.window, rows);
+        }
+        for (const account of listClientAccounts()) {
+          const windows = histories.get(account.key);
+          const members = account.members.filter((id) => wanted.has(id));
+          if (!windows?.size || !members.length) continue;
+          const summary: MemberQuotaSummary = {
+            status: 'unknown',
+            windows: [...windows].map(([label, samples]) => {
+              const burn = computeWindowBurn(samples, '24h', null, now, false);
+              return { label, usedPercent: burn.currentPercent, resetsAt: burn.resetsAt, observedAt: burn.lastSampleAt };
+            }),
+          };
+          summary.status = summary.windows.length
+            ? (summary.windows.some((window) => (window.usedPercent ?? 0) >= 90) ? 'low' : 'ok')
+            : 'unknown';
+          for (const id of members) result[id] = summary;
+        }
+        return result;
+      }
+      ctx.hook('member.quota', ({ memberIds }) => memberQuotaSnapshots(memberIds));
 
       ctx.effect(entry.op({
         name: 'keys.quota_burn',

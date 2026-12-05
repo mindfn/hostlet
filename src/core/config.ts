@@ -587,10 +587,24 @@ export function configPlugin(home: Home): Plugin {
       const entry = ctx.get('entry');
       ctx.effect(entry.op({
         name: 'host.config',
-        about: '系统可见配置组、字段 Schema、当前投影值和公开启动环境变量。密钥只返回 hasValue，不下发明文。',
-        input: object({ scope: { type: 'string' } }),
+        about: '系统可见配置组、字段 Schema、当前投影值和公开启动环境变量。密钥只返回 hasValue，不下发明文。可用 key 只看一个配置项、prefix 只看一组前缀相同的配置项。',
+        input: object({
+          scope: { type: 'string' },
+          key: { type: 'string', description: '只看这个配置项（字段 key 完全匹配）' },
+          prefix: { type: 'string', description: '只看 key 以这个前缀开头的配置项' },
+        }),
         http: ['GET', '/api/config'], agent: true,
-        run: ({ scope }) => config.project(scope),
+        run({ scope, key, prefix }) {
+          const projected = config.project(scope);
+          if (key === undefined && prefix === undefined) return projected;
+          const matches = (name: string) => (key === undefined || name === key) && (prefix === undefined || name.startsWith(prefix));
+          return {
+            ...projected,
+            groups: projected.groups
+              .map((group) => ({ ...group, fields: group.fields.filter((field) => matches(field.key)) }))
+              .filter((group) => group.fields.length || group.steps?.length),
+          };
+        },
       }));
       const writableField = (group: RegisteredDeclaration, key: string, member: boolean, ownerInput: boolean) => {
         const field = group.fields.find((one) => one.key === key);

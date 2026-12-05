@@ -213,6 +213,16 @@ export default function hostApiPlugin(home: Home): Plugin {
       const closed = entry.ops(topicId).ops.some((op) => op.name === name);
       throw new Error(`${closed ? `${name} 不给成员直接调：请人在控制台里做` : `没有 ${name}`}。${group ? `${group.name} 这一组有：${group.ops.map((op) => op.name).join('、')}` : `名字是 组.接口（比如 host.restart），有这些组：${groups.map((one) => one.name).join('、')}`}`);
     };
+    /** The one line a caller needs before trying: which fields must be given (or one of which branches). */
+    const requiredHint = (op: Declared) => {
+      const schema = op.input;
+      const names = schema.required ?? [];
+      const branches = schema.anyOf?.map((branch) => branch.required ?? []).filter((required) => required.length);
+      const text = names.length
+        ? names.join('、')
+        : branches?.length ? branches.map((required) => required.length > 1 ? `[${required.join('、')}]` : required[0]).join(' 或 ') : '';
+      return text ? `（必填：${text}）` : '';
+    };
     const alsoTool = (op: Declared) => (op.tool ? `它也是工具：${op.tool.server} 组的 ${op.tool.name}，直接调那个就行。` : '');
     const approvalMark = (op: Declared) => op.agent === 'approve' ? (entry.signPolicy(op.name) ? '（要批准，可由成员会签）' : '（要批准）') : '';
     /** What a member needs to call one: its arguments as a member gives them (the topic it is done to is the member's own). */
@@ -237,7 +247,7 @@ export default function hostApiPlugin(home: Home): Plugin {
         if (group === undefined) return groups.map((one) => `${one.name} — ${one.about}\n  ${one.ops.map((op) => `${op.name.slice(one.name.length + 1)}${approvalMark(op)}`).join(' · ')}`).join('\n') || '（现在没有给成员的接口）';
         const found = groups.find((one) => one.name === group);
         if (!found) throw new Error(`没有 ${group} 这一组，有：${groups.map((one) => one.name).join('、')}`);
-        return `${found.name} — ${found.about}\n${found.ops.map((op) => `- ${op.name}${approvalMark(op)}：${op.about}${op.tool ? `（也是工具 ${op.tool.name}）` : ''}`).join('\n')}`;
+        return `${found.name} — ${found.about}\n${found.ops.map((op) => `- ${op.name}${approvalMark(op)}：${op.about}${op.tool ? `（也是工具 ${op.tool.name}）` : ''}${requiredHint(op)}`).join('\n')}`;
       },
     });
     tool({

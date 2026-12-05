@@ -10,12 +10,23 @@ import type { Home } from './home.ts';
 import { array, object, type FromSchema } from './ops.ts';
 import { memberSchema } from './types.ts';
 import type { ConfigField } from './config-schema.ts';
-import type { Member, Message, Sender } from './types.ts';
+import type { Member, MemberQuotaSummary, Message, Sender } from './types.ts';
 import { newId, readJson, writeJson } from './util.ts';
 
 const { name, handle, avatarPath, color, enabled } = memberSchema.properties;
 const avatarPngInput = { type: ['string', 'null'], description: '方形 PNG 的 Base64，最长边 256 像素；null 清除，省略则保留' } as const;
 const avatarBodyLimit = 512 * 1024;
+type QuotaSummary = MemberQuotaSummary;
+const quotaWindowOutput = object({
+  label: { type: 'string' },
+  usedPercent: { type: ['number', 'null'] },
+  resetsAt: { type: ['number', 'null'] },
+  observedAt: { type: ['number', 'null'] },
+}, ['label', 'usedPercent', 'resetsAt', 'observedAt']);
+const quotaSummaryOutput = object({
+  status: { type: 'string', enum: ['ok', 'low', 'unknown'] },
+  windows: array(quotaWindowOutput),
+}, ['status', 'windows']);
 const memberOutput = object({
   ...memberSchema.properties,
   persona: { type: 'boolean', const: true, description: '插件成员声明为对话身份时为 true' },
@@ -23,8 +34,10 @@ const memberOutput = object({
   suggest: { type: 'boolean', const: false, description: '插件成员声明不出现在机主输入框的 @ 候选里时为 false；成员行首 @ 它仍然有效' },
   needsHandling: { type: 'boolean', const: true, description: '插件成员发出待处理输入时为 true' },
   canReceive: { type: 'boolean' },
+  busy: { type: 'boolean', description: '是否有正在跑的回合或实例；只在 includeQuota 时返回' },
+  quota: { ...quotaSummaryOutput, description: '额度摘要，读已有采样快照，不现场拉适配器；只在 includeQuota 时返回' },
 }, [...memberSchema.required, 'canReceive']);
-type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive'>;
+type MemberProfile = Omit<FromSchema<typeof memberOutput>, 'canReceive' | 'busy' | 'quota'>;
 
 /** The person the host belongs to: a name members see, and the @ name they address. */
 const ownerOutput = object({ name, handle, avatarPath }, ['name', 'handle']);
@@ -144,6 +157,8 @@ declare module '../runtime/runtime.ts' {
   interface Hooks {
     /** Options a plugin adds to a member's form, kept with the member's other options (a threshold of its own, say). */
     'member.options': [{ adapter: string }, ConfigField[]];
+    /** Read-only quota snapshots for these members, contributed by whichever plugin owns the accounts. */
+    'member.quota': [{ memberIds: string[] }, Record<string, MemberQuotaSummary>];
   }
   interface Events {
     'members.changed': { id: string; removed?: boolean; previousKey?: string };
@@ -413,13 +428,34 @@ export function membersPlugin(home: Home): Plugin {
       const member = service.get(id);
       return member ? `${member.name}（@${member.handle}）` : id;
     };
+    type MemberRow = Member & { canReceive: boolean; busy?: boolean; quota?: QuotaSummary };
     ctx.effect(entry.op({
-      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。',
+      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回忙闲和额度摘要（额度只读已有的采样快照，不现场拉适配器，所以不会拖慢）。',
+      input: object({ includeQuota: { type: 'boolean', description: '一并返回忙闲和额度摘要，默认否' } }),
       output: array(memberOutput), sdk: true,
       http: ['GET', '/api/members'], agent: true,
-      run: () => service.list().map((member) => ({ ...member, canReceive: service.canReceive(member.id) })),
-      text: (list: (Member & { canReceive: boolean })[]) => list.map((m) =>
-        `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}`).join('\n'),
+      async run({ includeQuota = false }: { includeQuota?: boolean }): Promise<MemberRow[]> {
+        const list: MemberRow[] = service.list().map((member) => ({ ...member, canReceive: service.canReceive(member.id) }));
+        if (!includeQuota) return list;
+        const instances = ctx.runtime.has('instances') ? ctx.runtime.get('instances') : undefined;
+        const busy = new Set<string>(instances ? instances.list().filter((instance) => instance.busy).map((instance) => instance.memberId) : []);
+        const quota: Record<string, QuotaSummary> = {};
+        const contributions = await ctx.runtime.serial('member.quota', { memberIds: list.map((member) => member.id) });
+        for (const contribution of contributions) Object.assign(quota, contribution);
+        return list.map((member) => ({
+          ...member,
+          busy: busy.has(member.id),
+          quota: quota[member.id] ?? { status: 'unknown', windows: [] },
+        }));
+      },
+      text: (list: MemberRow[]) => list.map((m) => {
+        const base = `@${m.handle}（${m.name}）${m.adapter ? '· ' + m.adapter : ''}${m.enabled ? '' : ' · 已停用'}`;
+        if (m.quota === undefined) return base;
+        const windows = m.quota.windows.length
+          ? ' · ' + m.quota.windows.map((window) => `${window.label} ${window.usedPercent ?? '?'}%`).join('、')
+          : ' · 额度未知';
+        return `${base} · ${m.busy ? '忙' : '闲'}${windows}`;
+      }).join('\n'),
     }));
     ctx.effect(entry.op({
       name: 'members.save', about: '添加成员，或指定 id 增量修改已有成员的设置（省略的字段保留原值；可选字段传 null 清空；无变更则直接返回原记录）。',

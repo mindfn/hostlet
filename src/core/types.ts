@@ -385,6 +385,21 @@ export interface QuotaWindow {
   resetsAt?: number;
 }
 
+/** One window in a member's latest read-only quota snapshot. */
+export interface MemberQuotaWindow {
+  label: string;
+  usedPercent: number | null;
+  resetsAt: number | null;
+  /** When the snapshot was observed (Unix milliseconds), null when it did not record a time. */
+  observedAt: number | null;
+}
+
+/** A member's latest read-only quota snapshot, contributed for `members.list(includeQuota)`. */
+export interface MemberQuotaSummary {
+  status: 'ok' | 'low' | 'unknown';
+  windows: MemberQuotaWindow[];
+}
+
 /** A member's resolved credentials and adapter options. Without a key, the client uses its own login. */
 export interface QuotaContext {
   key?: ApiKey;

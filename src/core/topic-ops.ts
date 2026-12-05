@@ -199,14 +199,35 @@ export function topicOps(ctx: Ctx): void {
     http: ['GET', '/api/topics/status'], run: () => topics.status.snapshot(),
   });
   op({
-    name: 'topics.list', workload: 'local', about: '查看整棵主题树，列出每个主题的标题、编号、标签和摘要第一行。',
+    name: 'topics.list', workload: 'local', about: '查看主题树，列出每个主题的标题、编号、标签和摘要第一行。默认整棵树；可用 rootId 只看某一个主题的子树、depth 限制往下几层、includeArchived 决定是否列出已归档。',
+    input: object({
+      rootId: { type: 'string', description: '只看这个主题及其下面的子树（主题编号）' },
+      depth: { type: 'integer', minimum: 0, description: '从 rootId（省略时从顶层）往下列几层；0 只列锚点本身' },
+      includeArchived: { type: 'boolean', description: '是否列出已归档主题，默认列出' },
+    }),
     output: topicListOutput, sdk: true,
     http: ['GET', '/api/topics'], agent: true, tool: tool('topic_tree'),
-    run() {
+    run({ rootId, depth, includeArchived = true }: { rootId?: string; depth?: number; includeArchived?: boolean }) {
+      if (rootId !== undefined) need(rootId);
       const unread = ctx.get('a2a').unreadCounts(OWNER_ID);
-      return topics.list().map((topic) => ({ ...topic, unreadCount: unread.get(topic.id) ?? 0 }));
+      const all = topics.list();
+      const anchor = rootId ?? null;
+      const included = new Set<string>();
+      if (anchor !== null) included.add(anchor);
+      const walk = (parent: string | null, distance: number) => {
+        if (depth !== undefined && distance > depth) return;
+        for (const topic of all) {
+          if (topic.parentId !== parent) continue;
+          included.add(topic.id);
+          walk(topic.id, distance + 1);
+        }
+      };
+      walk(anchor, anchor === null ? 0 : 1);
+      return all
+        .filter((topic) => included.has(topic.id) && (includeArchived || topic.archivedAt === null))
+        .map((topic) => ({ ...topic, unreadCount: unread.get(topic.id) ?? 0 }));
     },
-    text(all: Topic[]) {
+    text(all: Topic[], { rootId }: { rootId?: string }) {
       const lines: string[] = [];
       const row = (t: Topic, label: string) => {
         const summary = topics.summary(t.id).split(/\r?\n/)[0]!.slice(0, 120);
@@ -217,7 +238,15 @@ export function topicOps(ctx: Ctx): void {
         lines.push('  '.repeat(depth) + row(t, t.title));
         walk(t.id, depth + 1);
       });
-      walk(null, 0);
+      if (rootId === undefined) {
+        walk(null, 0);
+      } else {
+        const root = active.find((t) => t.id === rootId);
+        if (root) {
+          lines.push(row(root, root.title));
+          walk(rootId, 1);
+        }
+      }
       const archived = all.filter((t) => t.archivedAt !== null);
       if (archived.length) lines.push('已归档', ...archived.map((t) => row(t, pathText(t.id))));
       return lines.join('\n') || '（树上还没有主题）';
