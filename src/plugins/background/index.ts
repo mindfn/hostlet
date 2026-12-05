@@ -57,6 +57,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
     title: '后台任务',
     about: '成员用它启动耗时命令，命令由宿主管，结束时在主题里叫醒它。',
     group: '给成员的工具',
+    icon: 'bolt',
     needs: ['topics', 'messages', 'members', 'a2a', 'entry', 'push', 'i18n'],
     async start(ctx) {
       ctx.hook('topic.records', () => 'background.jsonl');

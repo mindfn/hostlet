@@ -45,6 +45,7 @@ export default function acpAdapterPlugin(home: Home, ext: ExternalPluginContext)
     title: '其他 ACP 客户端',
     about: '提供始终可选的通用 ACP 客户端，并继续注册你在设置里自己加的 ACP 客户端。随宿主来的 Kimi、opencode、Gemini 各是一个插件。',
     group: '客户端',
+    icon: 'robot',
     caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
     needs: ['instances', 'members'],
     start(ctx) {

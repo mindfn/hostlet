@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { ServerResponse } from 'node:http';
-import { extname } from 'node:path';
+import { extname, isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { Ctx, Plugin } from '../runtime/runtime.ts';
 import { configOwnership } from './config.ts';
@@ -343,10 +343,15 @@ export function membersPlugin(home: Home): Plugin {
         const handle = clean(declaredHandle);
         const previous = plugins.get(id)?.stored;
         checkHandle(previous?.override?.handle ?? handle, id);
-        const avatarPath = declaredAvatar ?? (owner.icon && saveIcon(owner.icon));
+        const ownerIcon = owner.icon;
+        const ownerFileIcon = ownerIcon && isAbsolute(ownerIcon) && !ownerIcon.startsWith('/clients/') && existsSync(ownerIcon) ? ownerIcon : undefined;
+        const ownerStaticAvatar = ownerIcon && ownerIcon.startsWith('/clients/') ? ownerIcon : undefined;
+        const ownerNamedIcon = ownerIcon && !ownerFileIcon && !ownerStaticAvatar ? ownerIcon : undefined;
+        const avatarPath = declaredAvatar ?? (!icon ? (ownerFileIcon ? saveIcon(ownerFileIcon) : ownerStaticAvatar) : undefined);
+        const resolvedIcon = icon ?? (!avatarPath ? ownerNamedIcon : undefined);
         const identity: Identity = {
           name: name.trim(), handle, ...(color !== undefined && { color }), ...(avatarPath && { avatarPath }),
-          ...(persona === true && { persona }), ...(icon && { icon }), ...(suggest === false && { suggest }),
+          ...(persona === true && { persona }), ...(resolvedIcon && { icon: resolvedIcon }), ...(suggest === false && { suggest }),
           ...(needsHandling === true && { needsHandling }),
         };
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');

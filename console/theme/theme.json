@@ -6707,14 +6707,15 @@
            {
             "type": "list",
             "id": "hl-ext",
-            "groups": "$.groups",
-            "group": {
-             "title": "@title",
-             "act": ""
-            },
+            "from": "$.installedItems",
             "row": {
              "layout": "two",
              "key": "@key",
+             "lead": [
+              {
+               "glyph": "@glyph"
+              }
+             ],
              "title": "@title",
              "sub": "@sub",
              "cur": "@cur",
@@ -6870,6 +6871,7 @@
          }
         ],
         "title": "$.sel.title",
+        "label": "$.sel.category",
         "sub": "$.sel.sub",
         "meta": "$.sel.installInfo",
         "actions": [

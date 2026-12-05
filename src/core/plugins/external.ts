@@ -6,7 +6,7 @@ import { basename, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { extractPluginArchive, PLUGIN_ARCHIVE_LIMIT } from '../archive.ts';
 import { writeDocuments } from '../documents.ts';
-import { ArgsError, HttpError, type Caller } from '../entry.ts';
+import { ArgsError, HttpError, sendUserFile, type Caller } from '../entry.ts';
 import type { Home } from '../home.ts';
 import { object } from '../ops.ts';
 import { errorText, log, readJson } from '../util.ts';
@@ -15,7 +15,7 @@ import { readPlugin } from './index.ts';
 import { isNpmPackage, isNpmVersion, newerNpmVersion, npmArchive, npmRelease, sha512Integrity } from './npm.ts';
 import { pluginCatalog, type CatalogEntry } from './catalog.ts';
 import type { ExternalPluginContext, PluginManifest } from 'hostlet/sdk';
-import { PLUGIN_ID, readPluginPackage, validateConfigFields } from './plugin-manifest.ts';
+import { PLUGIN_ICON_EXT, PLUGIN_ICON_NAME, PLUGIN_ID, readPluginPackage, validateConfigFields } from './plugin-manifest.ts';
 import type { PluginPackage } from './plugin-manifest.ts';
 import type { ConfigField, Setting } from 'hostlet/sdk';
 import { configOwnership } from '../config.ts';
@@ -261,6 +261,24 @@ export function pluginPackages(home: Home, runtime: Runtime) {
     }
   };
 
+  const iconFileOf = (rawIcon: string | undefined): string | undefined =>
+    rawIcon && isAbsolute(rawIcon) && !rawIcon.startsWith('/clients/') && PLUGIN_ICON_EXT.test(rawIcon) && existsSync(rawIcon)
+      ? rawIcon : undefined;
+
+  const publicIcon = (name: string, rawIcon: string | undefined, item?: Installation): string | undefined => {
+    if (!rawIcon) return undefined;
+    const file = iconFileOf(rawIcon);
+    if (file) {
+      let tag = item?.record.updatedAt ? String(item.record.updatedAt) : '';
+      if (!tag) {
+        try { tag = String(Math.floor(statSync(file).mtimeMs)); } catch { tag = '1'; }
+      }
+      return `/api/plugins/${encodeURIComponent(name)}/icon?v=${encodeURIComponent(tag)}`;
+    }
+    if (rawIcon.startsWith('/clients/') || rawIcon.startsWith('plugin:') || PLUGIN_ICON_NAME.test(rawIcon)) return rawIcon;
+    return undefined;
+  };
+
   function summary(name: string, running?: PluginInfo): PluginSummary {
     const item = registered.get(name);
     if (!item && !running) throw new HttpError(404, `没有这个插件：${name}`);
@@ -269,14 +287,22 @@ export function pluginPackages(home: Home, runtime: Runtime) {
       needs: [], provides: [], waitingFor: [], error: item?.readError,
     };
     const manifest = manifestOf(name);
+    const fallbackManifestIcon = manifest?.icon !== undefined
+      ? (PLUGIN_ICON_NAME.test(manifest.icon) ? manifest.icon : item ? join(item.dir, manifest.icon) : undefined)
+      : undefined;
+    const fallbackViewIcon = item?.package?.fragment?.topicViews?.find((v) => v.icon)?.icon;
+    const rawIcon = info.icon ?? fallbackManifestIcon ?? (fallbackViewIcon && (item?.package?.fragment?.icons?.[fallbackViewIcon] ? `plugin:${name}/${fallbackViewIcon}` : fallbackViewIcon));
+    const icon = publicIcon(name, rawIcon, item);
+    const baseInfo: PluginInfo = { ...info, ...(icon ? { icon } : {}) };
+    if (!icon) delete baseInfo.icon;
     if (!item || item.record.source.kind === 'builtin') {
       const code = loadedCode.has(name) ? loadedCode.get(name) : home.codeCommit;
-      return { ...applyManifest({ ...info, ...(code ? { code } : {}) }, manifest), hasConfig: config().hasVisibleConfig(`plugin:${name}`) };
+      return { ...applyManifest({ ...baseInfo, ...(code ? { code } : {}) }, manifest), hasConfig: config().hasVisibleConfig(`plugin:${name}`) };
     }
     const { version, source, installedAt, updatedAt } = item.record;
     const fallback = bundled.get(name);
     return {
-      ...applyManifest({ ...info, version, source, installedAt, updatedAt, external: true }, manifest),
+      ...applyManifest({ ...baseInfo, version, source, installedAt, updatedAt, external: true }, manifest),
       ...(source.kind === 'npm' ? { version } : {}),
       ...(fallback ? { overrides: 'builtin' as const } : {}),
       ...(fallback?.package?.manifest?.foundation ? { foundation: true as const } : {}),
@@ -323,11 +349,16 @@ export function pluginPackages(home: Home, runtime: Runtime) {
       const plugin = await readPlugin(join(dir, pkg.entrypoint), home, ext);
       if (plugin.name !== id) throw new Error(`插件必须以 ${id} 为名`);
       if (source.kind !== 'builtin' && plugin.core) throw new Error(`外部插件必须可卸载：${id}`);
-      const icon = manifest?.icon;
+      const manifestIcon = manifest?.icon;
+      const declaredIcon = manifestIcon !== undefined
+        ? (PLUGIN_ICON_NAME.test(manifestIcon) ? manifestIcon : join(dir, manifestIcon))
+        : plugin.icon;
+      const defaultViewIcon = fragment?.topicViews?.find((v) => v.icon)?.icon;
+      const icon = declaredIcon ?? (defaultViewIcon && (fragment?.icons?.[defaultViewIcon] ? `plugin:${id}/${defaultViewIcon}` : defaultViewIcon));
       return {
         ...plugin,
         topicSwitch: manifest?.topicSwitch ?? !bundled.has(id),
-        icon: icon === undefined ? plugin.icon : join(dir, icon),
+        icon,
         stop: plugin.stop?.bind(plugin),
         async start(ctx) {
           const disposers: Disposer[] = [];
@@ -796,6 +827,18 @@ export function pluginPackages(home: Home, runtime: Runtime) {
         name: 'host.plugin_detail', about: '查看插件详情及声明的版本、来源、状态与错误。',
         input: pluginName, http: ['GET', '/api/plugins/:name'], agent: true,
         run: ({ name }) => detail(name),
+      }));
+      ctx.effect(entry.route('GET', '/api/plugins/:name/icon', ({ params, res, raw }) => {
+        const name = params.name ?? '';
+        const running = runtime.list().find((info) => info.name === name);
+        const item = registered.get(name);
+        const manifest = manifestOf(name);
+        const fallbackManifestIcon = manifest?.icon !== undefined && !PLUGIN_ICON_NAME.test(manifest.icon) && item
+          ? join(item.dir, manifest.icon)
+          : undefined;
+        const file = iconFileOf(running?.icon ?? fallbackManifestIcon);
+        if (!file) throw new HttpError(404, '这个插件没有自定义图标文件');
+        return sendUserFile(res, file, raw);
       }));
       ctx.effect(entry.op({
         name: 'host.plugin_reload', about: '重新读取在运行的插件代码并重启该插件，给出它现在的状态。此操作适用于内置和外部插件。',

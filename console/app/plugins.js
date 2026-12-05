@@ -102,10 +102,15 @@ function hlPluginIndexApply(plugins, index) {
     const registration = { revision: frag.revision, routes: [] };
     PLUG_INDEX.set(pk, registration);
     const tools = rtCfg('panel').tools;
+    const pluginIcon = (HLP.plugins || []).find(function (p) { return p.name === pk; })?.icon || '';
+    const defaultIcon = pluginIcon && !pluginIcon.startsWith('/') ? pluginIcon : '';
+    const viewIcon = function (v) {
+      return (v.icon && frag.icons?.[v.icon] ? 'plugin:' + pk + '/' + v.icon : v.icon) || defaultIcon || 'file';
+    };
     const routes = new Set(Object.values(frag.views || {}).map(function (view) { return view.route; }).filter(Boolean));
     const entries = (frag.topicViews || []).filter(function (v) { return tools && v.places.includes('panel'); }).map(function (v) {
       const open = routes.has(v.id) ? { page: v.id, node: v.id } : { node: v.id };
-      return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: v.icon, open: open } };
+      return { id: 'panel.' + v.id, anchor: tools, at: 'inside', node: { title: v.title, icon: viewIcon(v), open: open } };
     });
     const contribution = entries.length ? Object.assign({}, frag, { inserts: (frag.inserts || []).concat(entries) }) : frag;
     pdlRegister(contribution, pk, S.plugins[pk]);
@@ -128,9 +133,8 @@ function hlPluginIndexApply(plugins, index) {
     (frag.topicViews || []).forEach(function (view) {
       const target = view.view || view.id;
       if (PDL_VIEWS[target]?.plugin !== pk) return;
-      const icon = frag.icons?.[view.icon] ? 'plugin:' + pk + '/' + view.icon : view.icon;
       registerView({
-        ...view, view: target, plugin: pk, icon: icon || 'file', entry: true,
+        ...view, view: target, plugin: pk, icon: viewIcon(view), entry: true,
         available: function (topicId) { return hlPluginViewAvailable(pk, view, topicId); },
         select: function (context) { return hlPluginSelect(view.id, context); }
       });

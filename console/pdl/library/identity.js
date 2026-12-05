@@ -27,7 +27,10 @@ function glyph(n, cls) {
   const src = glyphSrc(n);
   const fb = n && typeof n === 'object' && n.fallback ? n.fallback : 'puzzle';
   if (src && GLYPH_FAILED.has(src)) return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + icon(fb, 18) + '</span>';
-  return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + (src ? '<img src="' + h(src) + '" alt="" data-fallback="' + h(fb) + '"' + (GLYPH_LOADED.has(src) ? ' data-loaded' : '') + '>' : icon(n, 18)) + '</span>';
+  const inner = src
+    ? '<img src="' + h(src) + '" alt="" data-fallback="' + h(fb) + '"' + (GLYPH_LOADED.has(src) ? ' data-loaded' : '') + '>'
+    : (icon(n, 18) || icon(fb, 18));
+  return '<span class="glyph' + (cls ? ' ' + cls : '') + '">' + inner + '</span>';
 }
 document.addEventListener('load', function (e) {
   const img = e.target; if (img.tagName !== 'IMG' || !img.parentNode || !img.parentNode.classList.contains('glyph')) return;
