@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxavclahc4fe362d",
+  "plan": "plan_mxanpj1z5e189b03",
+  "commit": "7c367bdae200e04acba6158204351c82f0940aa0",
+  "intent": "1b3333626ebe7c69a7c58355",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796502938093,
+      "turnId": "turn_mxavclih6fac181b",
+      "approved": true,
+      "text": "独立复核 7c367bd。11 条原复现与 28 条相关回归均通过。常规安装入口加载带分解字符的长标题后，首屏保持 360 字，示例可命中。原位重试、失败启动后的基线以及实际启动输入取样均通过。作者全量验证为宿主 1330 通过、1 跳过，SDK 8/8，类型检查和预检通过。合入前由正式门禁在最新主干复验全量。",
+      "values": {
+        "tests": "passed",
+        "highlight": "查找示例和检索共用 NFKC，规范化后再截取前缀，首屏仍为 360 字且示例命中。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1331",
+    "ℹ pass 1330",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
