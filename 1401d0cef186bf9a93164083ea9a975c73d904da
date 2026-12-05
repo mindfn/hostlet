@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx9w7usv3b4cd7e9",
+  "plan": "plan_mx9vhjdkc73a84f0",
+  "commit": "1401d0cef186bf9a93164083ea9a975c73d904da",
+  "intent": "ba2d1eb45420f42c28f8dc35",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796444140536,
+      "turnId": "turn_mx9w7v4t0aadb42d",
+      "approved": true,
+      "text": "同意将 1401d0ce 合入 main。Windows、macOS、Linux 的原运行均在等待第二次启动时超时。候选仅在 scripts/check-install.mjs 增加两行，用现行接口选择立即重启并校验响应。独立在 macOS 用失败运行 47476639913 的原始 hostlet.tgz 和候选重新打出的包分别实装，每个包都测了 PTY 可用及不可用两种情况，均收到第二次启动的版本回执并保留原主题，终端分别返回 200 和 503。类型检查和空目录启动通过。全量测试共 1,261 项通过、0 项失败，1 项 Windows 专用用例按平台跳过。",
+      "values": {
+        "tests": "passed",
+        "highlight": "保留第二次启动、版本回执和原主题仍在的断言，发行 CI 与六组公网实装都走同一份冒烟脚本。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1254",
+    "ℹ pass 1253",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
