@@ -1,0 +1,29 @@
+{
+  "card": "msg_mx9yv185915c1f9a",
+  "plan": "plan_mx9xfzg834b72c84",
+  "commit": "2354046520091fb00f4839a9a457ef1a39397c54",
+  "intent": "61a1a2afafb5786b669fe701",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796448216853,
+      "turnId": "turn_mx9yv1ll6b812ef5",
+      "approved": true,
+      "text": "增量复核 23540465 通过：已复查 diff 与实测截图（job-capsules-running.png / job-capsules-hover.png），jobRunners 已改为复用 PDL capsules.from 胶囊栈并撤除 chip.lead 绕行，3 枚并发胶囊在居中通知条旁清晰叠放不裁切，悬停顶层展开完整显示摘要并正常定位原消息；独立运行 typecheck 与 console-navigation 262/262 全过，接下来经 merge-loop.sh --prepare 跑完整全量测试与空目录试启后合入 main。",
+      "values": {
+        "tests": "passed",
+        "highlight": "改用 PDL capsules.from 统一承载成员与后台任务胶囊栈，收起紧凑骑边、悬停顶层展开免裁切，同时后端复用 messages.publish/revise 原位流转运行态与终态"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1256",
+    "ℹ pass 1255",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
