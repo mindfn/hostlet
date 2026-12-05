@@ -7994,6 +7994,27 @@ test('a long floor jumps to a local window, expands omitted runs in 10-item step
     { text: '省略 29 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 29 } },
     { text: '省略 20 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 30, end: 50 } },
   ]);
+
+  // Jumping to the last reply when floorTail=1 already keeps it visible does not flip the floor head to collapse; one click expands 10.
+  run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 1 },
+    ] }] };
+    HL.topic.unread = [];
+    HL.topic.openFloors = new Set();
+    HL.topic.closedFloors = new Set();
+    HL.topic.revealedFloors = new Map();
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_51']);
+  assert.equal(run('VM.hlStream().items[0].floor.open'), false);
+  await run("hlJumpToMessage(HL.topic, 'msg_51')");
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_51']);
+  assert.equal(run('VM.hlStream().items[0].floor.open'), false, 'jumping to an already-visible tail reply leaves floor head in expand state');
+  run("A.hlFloorToggle({ mid: 'msg_1' })");
+  assert.deepEqual(omits(), [{ text: '省略 39 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 39 } }]);
+  assert.equal(run('VM.hlStream().items[0].floor.open'), true, 'a single click on floor head expands the next 10 replies and switches to collapse');
 });
 
 test('concurrent live replies do not consume floorTail quota and always keep their same-floor trigger visible', () => {

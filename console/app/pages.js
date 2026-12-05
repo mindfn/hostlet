@@ -1018,15 +1018,26 @@ function hlFloorFolded(t, mid, replies) {
   if (t.closedFloors?.has(mid)) return hlFloorCanFold(t, replies);
   return hlFloorCanFold(t, replies) && replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt();
 }
-function hlFloorKeepSet(t, mid, replies) {
+function hlFloorBaseKeepSet(t, mid, replies) {
   const keep = hlFloorTailIndices(replies);
   const triggers = hlFloorLiveTriggers(replies);
   const manual = t.closedFloors?.has(mid);
-  const revealed = t.revealedFloors?.get(mid);
   replies.forEach(function (x, i) {
-    if (hlFloorMustShow(t, x, triggers) || (!manual && hlFloorFresh(t, x)) || revealed?.has(x.m.id)) keep.add(i);
+    if (hlFloorMustShow(t, x, triggers) || (!manual && hlFloorFresh(t, x))) keep.add(i);
   });
   return keep;
+}
+function hlFloorKeepSet(t, mid, replies) {
+  const keep = hlFloorBaseKeepSet(t, mid, replies);
+  const revealed = t.revealedFloors?.get(mid);
+  if (revealed?.size) replies.forEach(function (x, i) { if (revealed.has(x.m.id)) keep.add(i); });
+  return keep;
+}
+function hlFloorHasExtraReveal(t, mid, replies) {
+  const revealed = t.revealedFloors?.get(mid);
+  if (!revealed?.size) return false;
+  const base = hlFloorBaseKeepSet(t, mid, replies);
+  return replies.some(function (x, i) { return !base.has(i) && revealed.has(x.m.id); });
 }
 function hlFloorOmit(mid, count, run, start, end) {
   return { kind: 'floor', mid: 'floor:omit:' + mid + ':' + run,
@@ -1146,8 +1157,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
     pushEntry(entry);
     if (!replies) continue;
     const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies), count = tc('hl.chat.replyCount', replies.length);
-    const revealed = t.revealedFloors?.get(mid);
-    const headOpen = open || !!(revealed && replies.some(function (reply) { return revealed.has(reply.m.id); }));
+    const headOpen = open || hlFloorHasExtraReveal(t, mid, replies);
     if (x.inFloor) {
       entry.floorSummary = {
         text: tc('hl.chat.deletedFloor'),
@@ -1387,9 +1397,7 @@ A.hlFloorToggle = function (d) {
   const replies = hlFloorReplies(t, mid);
   if (!hlFloorCanFold(t, replies)) return;
   const folded = hlFloorFolded(t, mid, replies);
-  const revealed = t.revealedFloors?.get(mid);
-  const hasManualReveal = !!(revealed && replies.some(function (x) { return revealed.has(x.m.id); }));
-  if (!folded || hasManualReveal) {
+  if (!folded || hlFloorHasExtraReveal(t, mid, replies)) {
     hlSetFloorOpen(t, mid, false);
   } else {
     const keep = hlFloorKeepSet(t, mid, replies), hidden = [];
