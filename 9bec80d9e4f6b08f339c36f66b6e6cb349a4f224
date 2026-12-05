@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaclgn00fdd3b68",
+  "plan": "plan_mxabigxa39f1ab1d",
+  "commit": "9bec80d9e4f6b08f339c36f66b6e6cb349a4f224",
+  "intent": "1652eccfda2d284a1c15cb33",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796471444674,
+      "turnId": "turn_mxaclgzc4ae2ec98",
+      "approved": true,
+      "text": "复核通过。4398 Chromium 独立复验：普通主题地址切题返回和刷新均保持 7 条折叠并落到可见楼头，楼主被删时仍折叠并定位摘要行，显式回复地址继续展开且定位到具体回复。8 项相关测试通过，作者全量通过回执已核对。合入前将对主干更新重新运行全量验证。",
+      "values": {
+        "tests": "skipped",
+        "highlight": "自动恢复与显式消息跳转共用消息定位。自动恢复按当前实际可见项选锚点，复用了强露和配置折叠规则。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1266",
+    "ℹ pass 1265",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
