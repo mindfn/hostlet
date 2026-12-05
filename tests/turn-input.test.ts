@@ -237,17 +237,19 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
   const { t, topic, ann, bob, owner, say, turn } = await scene();
   const base = t.host.url;
 
-  // Verify prompt plugin config declaration and defaults
+  // Verify prompt plugin manifest config declaration and defaults (rendered directly in #plugins/prompt)
   const cfgRes = await fetch(`${base}/api/config?scope=plugin:prompt`);
   assert.equal(cfgRes.status, 200);
-  const cfg = await cfgRes.json() as { groups: { scope: string; fields: { key: string; default?: unknown; value?: unknown; presets?: number[] }[] }[] };
+  const cfg = await cfgRes.json() as { groups: { scope: string; fields: { key: string; default?: unknown; value?: unknown; presets?: number[]; registration?: string }[] }[] };
   const promptGroup = cfg.groups.find((g) => g.scope === 'plugin:prompt');
   assert.ok(promptGroup, 'plugin:prompt config group should be declared');
   const warnAtField = promptGroup.fields.find((f) => f.key === 'floorWarnAt');
   const warnTextField = promptGroup.fields.find((f) => f.key === 'floorWarnText');
   assert.equal(warnAtField?.default, 25);
+  assert.equal(warnAtField?.registration, 'manifest');
   assert.deepEqual(warnAtField?.presets, [0, 15, 25, 40, 60]);
   assert.equal(warnTextField?.default, '');
+  assert.equal(warnTextField?.registration, 'manifest');
 
   const setPromptConfig = async (updates: Record<string, unknown>) => {
     const res = await fetch(`${base}/api/config`, {

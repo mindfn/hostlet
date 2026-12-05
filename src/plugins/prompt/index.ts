@@ -54,38 +54,6 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     group: '提示词',
     needs: ['config', 'members', 'topics', 'messages', 'instances', 'entry'],
     start(ctx) {
-      ctx.effect(ext.config.declare([
-        {
-          key: 'floorWarnAt',
-          kind: 'number',
-          label: {
-            default: '长楼提醒条数',
-            translations: { en: 'Long-floor reminder threshold' },
-          },
-          description: {
-            default: '同一楼已落库回复达到此条数时，在回合输入动态附带一句新开楼语义判断提醒；设为 0 关闭。',
-            translations: { en: 'Append a dynamic split-floor hint in turn input once a floor reaches this many published replies. Set to 0 to disable.' },
-          },
-          default: DEFAULT_FLOOR_WARN_AT,
-          minimum: 0,
-          integer: true,
-          unit: 'items',
-          presets: [0, 15, 25, 40, 60],
-        },
-        {
-          key: 'floorWarnText',
-          kind: 'string',
-          label: {
-            default: '长楼提醒自定义文案',
-            translations: { en: 'Custom long-floor reminder text' },
-          },
-          description: {
-            default: '留空使用内置默认中英文提醒模板；支持 {count} 占位符代入当前楼内回复数。',
-            translations: { en: 'Leave empty to use the built-in reminder template. Supports {count} for the current reply count in this floor.' },
-          },
-          default: '',
-        },
-      ]));
       const members = ctx.get('members');
       const topics = ctx.get('topics');
       const history = ctx.get('messages');
