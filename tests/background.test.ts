@@ -743,6 +743,10 @@ test('a recurring check reports in the job thread and stops a job at its timeout
     assert.equal(limitedTask.when.kind === 'every' && limitedTask.when.minutes, 1);
     const child = background.get(limited.id)!.child;
     mock.timers.tick(60_000);
+    // The scheduler reached the deadline. Let process exit, pipe draining and HTTP use real timers.
+    const deadline = Date.now();
+    mock.timers.reset();
+    mock.timers.enable({ apis: ['Date'], now: deadline });
     await child.exited;
     const row = (await jobs(t, topic.id, true)).find(({ id }) => id === limited.id)!;
     assert.equal(row.checkEvery, 30);
