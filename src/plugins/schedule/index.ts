@@ -62,6 +62,18 @@ const MOST_DUE = 200;
 const DAY_MS = 24 * 60 * 60_000;
 const DAY = /^(\d{4})-(\d\d)-(\d\d)$/;
 const RESTARTED = '宿主重启，操作中断';
+const MAX_CONSECUTIVE_FAILURES = 5;
+
+class PermanentTaskError extends HttpError {
+  constructor(message: string, status = 400) {
+    super(status, message);
+  }
+}
+
+function isPermanentFailure(error: unknown): boolean {
+  if (error instanceof PermanentTaskError || error instanceof ArgsError) return true;
+  return error instanceof HttpError && (error.status === 403 || error.status === 404);
+}
 
 function readRuns(file: string): Map<string, Run> {
   const latest = new Map<string, Run>();
@@ -135,6 +147,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         throw new Error('日程任务和运行记录须包含 op 和 args，或 steps');
       }
       const running = new Map<string, string>(); // run id -> task id
+      const failures = new Map<string, number>(); // task id -> consecutive auto-run transient failure count
       const reminding = new Set<string>(); // event ids currently sending a reminder
       const activeKeys = new Set<string>();
       const visible = (task: Task) => task.key === undefined || activeKeys.has(task.key);
@@ -194,9 +207,16 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
 
       const topicFor = (id: string) => {
         const topic = topics.get(id);
-        if (!topic || topic.deletedAt !== null) throw new Error('主题已经删掉了');
-        if (topic.archivedAt !== null) throw new Error('主题已归档');
+        if (!topic || topic.deletedAt !== null) throw new PermanentTaskError('主题已经删掉了');
+        if (topic.archivedAt !== null) throw new PermanentTaskError('主题已归档');
         return topic;
+      };
+      const checkTargetsPermanent = (topicId: string, targets: string[]) => {
+        try {
+          a2a.checkTargets(topicId, targets);
+        } catch (error) {
+          throw new PermanentTaskError(errorText(error));
+        }
       };
       const declared = (name: string) => entry.ops().ops.find((op) => op.name === name);
       const needOp = (name: string) => {
@@ -207,13 +227,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const caller: Caller = topic ? { topicId: topic.id } : {};
         if (task.by !== OWNER_ID && !task.by.startsWith('plugin:')) {
           const author = members.get(task.by);
-          if (!author?.enabled) throw new Error('创建任务的成员已经移除或停用了');
+          if (!author?.enabled) throw new PermanentTaskError('创建任务的成员已经移除或停用了');
           if (author.kind === 'agent') {
-            if (!topic || !a2a.worksIn(topic.id, author.id)) throw new Error('创建任务的成员不在这个主题的成员里');
+            if (!topic || !a2a.worksIn(topic.id, author.id)) throw new PermanentTaskError('创建任务的成员不在这个主题的成员里');
             // Only `schedule.remind` targeting the task's own topic runs as the reminder sender; every other operation
             // runs with the author's own member permissions so scheduling never grants extra authority (G1).
             if (opName === 'schedule.remind') {
-              if (opArgs.id !== topic.id) throw new Error('成员创建的提醒任务只能发到任务所属主题');
+              if (opArgs.id !== topic.id) throw new PermanentTaskError('成员创建的提醒任务只能发到任务所属主题');
             } else {
               caller.member = author;
             }
@@ -312,6 +332,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         publish();
 
         const finished: Run = { ...ran };
+        let caught: unknown;
         try {
           let result: unknown;
           if (task.steps?.length) {
@@ -345,7 +366,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                 const detail = errorText(err);
                 stepsResult.push({ as: step.as, op: step.op, ok: false, error: detail });
                 finished.stepsResult = stepsResult;
-                throw new Error(detail.startsWith('多步任务执行超时') ? detail : `${stepLabel}失败：${detail}`);
+                const msg = detail.startsWith('多步任务执行超时') ? detail : `${stepLabel}失败：${detail}`;
+                throw isPermanentFailure(err) ? new PermanentTaskError(msg) : new Error(msg);
               }
             }
             finished.stepsResult = stepsResult;
@@ -360,9 +382,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             const matched = evaluateCondition(result, task.notify.when);
             finished.notified = matched;
             if (matched) {
-              if (!task.topicId) throw new Error('配置条件通知的定时任务缺少归属主题');
+              if (!task.topicId) throw new PermanentTaskError('配置条件通知的定时任务缺少归属主题');
               topicFor(task.topicId);
-              if (task.notify.targets?.length) a2a.checkTargets(task.topicId, task.notify.targets);
+              if (task.notify.targets?.length) checkTargetsPermanent(task.topicId, task.notify.targets);
               const label = operationLabel(task);
               const body = task.notify.content
                 || (task.about?.trim() ? `定时任务命中通知条件：${task.about.trim()}` : `定时任务 ${label} 命中通知条件`);
@@ -380,18 +402,31 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           }
           finished.ok = true;
         } catch (error) {
+          caught = error;
           finished.error = errorText(error);
         }
         if (!running.delete(ran.id)) return finished;
         record(finished);
-        if (!manual && finished.error !== undefined) {
-          const disable = next !== undefined && tasks.includes(next);
-          if (disable) next.enabled = false;
+        if (finished.ok) {
+          failures.delete(task.id);
+          notices.removeKey('schedule:' + task.id);
+        } else if (!manual && finished.error !== undefined) {
+          const recurring = next !== undefined && tasks.includes(next);
+          const permanent = isPermanentFailure(caught);
+          const count = recurring && !permanent ? (failures.get(task.id) ?? 0) + 1 : 0;
+          const disable = recurring && (permanent || count >= MAX_CONSECUTIVE_FAILURES);
+          if (disable) {
+            next.enabled = false;
+            failures.delete(task.id);
+          } else if (recurring) {
+            failures.set(task.id, count);
+          }
           const summary = operationLabel(task);
+          const detail = disable && !permanent ? `连续失败 ${count} 次：${finished.error}` : finished.error;
           notices.add({
             from: sender, key: 'schedule:' + task.id,
-            text: '定时任务执行失败（' + finished.error + '）' + (disable ? '，已停用' : '') + '：' + summary,
-            i18n: ltext(disable ? 'host.notice.schedule.failedOpDisabled' : 'host.notice.schedule.failedOp', { error: finished.error, summary }),
+            text: '定时任务执行失败（' + detail + '）' + (disable ? '，已停用' : '') + '：' + summary,
+            i18n: ltext(disable ? 'host.notice.schedule.failedOpDisabled' : 'host.notice.schedule.failedOp', { error: detail, summary }),
             open: address.page('schedule'),
           });
           if (disable) { changed(); return finished; }
@@ -429,7 +464,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
 
       const settle = (held.size || heldEvents.size) ? setTimeout(() => { held.clear(); heldEvents.clear(); look(); }, SETTLE) : undefined;
       settle?.unref();
-      ctx.effect(() => { clearTimeout(settle); clearTimeout(timer); running.clear(); reminding.clear(); });
+      ctx.effect(() => { clearTimeout(settle); clearTimeout(timer); running.clear(); failures.clear(); reminding.clear(); });
       ctx.hook('restart.busy', () => [...running.keys()].map((id) => {
         const runRow = runs.get(id)!;
         const { topicId, args, notify } = runRow;
@@ -467,7 +502,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           removedEvents.add(event.id);
           return false;
         });
-        for (const id of removed) notices.removeKey('schedule:' + id);
+        for (const id of removed) {
+          failures.delete(id);
+          notices.removeKey('schedule:' + id);
+        }
         for (const id of removedEvents) notices.removeKey('schedule:event:' + id);
         if (removed.size) changed();
         if (removedEvents.size) eventsChanged();
@@ -496,7 +534,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }, ['id', 'content']),
         run({ id, content, targets, thread }) {
           topicFor(id);
-          if (targets) a2a.checkTargets(id, targets);
+          if (targets) checkTargetsPermanent(id, targets);
           const { message } = reminder.send({ topicId: id, content, targets, thread });
           return { open: address.message(id, message.id) };
         },
@@ -1006,6 +1044,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             ...(nextNotify ? { notify: nextNotify } : {}),
           };
           tasks[tasks.indexOf(previous)] = task;
+          failures.delete(id);
           if (enabled) notices.removeKey('schedule:' + id);
           changed();
           return taskView(task);
@@ -1067,6 +1106,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const task = found(id);
           if (member && task.by !== member.id) throw new HttpError(403, '这个定时任务不是你约的');
           tasks = tasks.filter((other) => other !== task);
+          failures.delete(id);
           notices.removeKey('schedule:' + id);
           changed();
         },

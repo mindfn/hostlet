@@ -1,4 +1,4 @@
-import { describeCondition, evaluateCondition, type When } from 'hostlet/sdk';
+import { ArgsError, describeCondition, evaluateCondition, HttpError, type When } from 'hostlet/sdk';
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -1917,4 +1917,196 @@ test('multi-step schedule tasks compose multiple ops sequentially, evaluate cros
   const rebindOutcome = await approveCard(pendingStepCard.id);
   assert.equal(rebindOutcome.ok, false);
   assert.match(rebindOutcome.text!, /批准的对象已经变了/);
+});
+
+test('recurring tasks tolerate transient auto-run failures, clear notice on recovery, and disable after 5 consecutive failures', async ({ mock }) => {
+  let behavior: 'ok' | 'network' | 'mcp400' = 'network';
+  const flakyFixture: Plugin = {
+    name: 'flaky_fixture',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('flaky_fixture', '抖动测试'));
+      ctx.effect(entry.op({
+        name: 'flaky_fixture.poll',
+        about: '模拟偶发失败的巡检接口',
+        input: object({}),
+        http: ['POST', '/api/flaky_fixture/poll'],
+        agent: true,
+        run() {
+          if (behavior === 'network') throw new Error('fetch failed');
+          if (behavior === 'mcp400') throw new HttpError(400, '调用外部 MCP 失败：fetch failed');
+          return { ok: true, count: 0 };
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [flakyFixture]);
+  try {
+    const now = Date.now();
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    const topic = t.topics.create({ title: '瞬时网络抖动巡检' });
+    const notices = t.host.runtime.get('notices');
+
+    // Single-op recurring task: transient failures 1-2 keep enabled=true, single notice without "已停用"; recovery clears notice and resets counter.
+    const single = await create(t, {
+      topicId: topic.id, op: 'flaky_fixture.poll', args: {}, about: 'MCP 评论巡检',
+    }, { kind: 'every', minutes: 1, from: now });
+
+    // Multi-step recurring task: transient failure in steps also keeps enabled=true.
+    const multi = await create(t, {
+      topicId: topic.id,
+      steps: [{ as: 'poll', op: 'flaky_fixture.poll', args: {} }],
+      about: '多步巡检',
+    }, { kind: 'every', minutes: 1, from: now });
+
+    const drain = async () => {
+      for (let k = 0; k < 10; k++) await Promise.resolve();
+    };
+
+    // Failure 1 (plain Error('fetch failed'))
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.error !== undefined).length, 1);
+    assert.equal(runRows(t.home).filter((r) => r.taskId === multi.id && r.error !== undefined).length, 1);
+    let tasks = (await api(t, 'GET', taskURL)).body as Task[];
+    assert.equal(tasks.find((one) => one.id === single.id)!.enabled, true);
+    assert.equal(tasks.find((one) => one.id === multi.id)!.enabled, true);
+    const singleNotices1 = notices.list().filter((n) => n.key === 'schedule:' + single.id);
+    assert.equal(singleNotices1.length, 1);
+    assert.match(singleNotices1[0]!.text, /定时任务执行失败（fetch failed）：MCP 评论巡检/);
+    assert.doesNotMatch(singleNotices1[0]!.text, /已停用/);
+    const multiNotice1 = notices.list().find((n) => n.key === 'schedule:' + multi.id);
+    assert.ok(multiNotice1);
+    assert.doesNotMatch(multiNotice1.text, /已停用/);
+
+    // Failure 2 (HttpError 400 wrapped by mcp.call): still enabled, notice updated in place (still 1 notice)
+    behavior = 'mcp400';
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.error !== undefined).length, 2);
+    assert.equal(runRows(t.home).filter((r) => r.taskId === multi.id && r.error !== undefined).length, 2);
+    tasks = (await api(t, 'GET', taskURL)).body as Task[];
+    assert.equal(tasks.find((one) => one.id === single.id)!.enabled, true);
+    assert.equal(tasks.find((one) => one.id === multi.id)!.enabled, true);
+    const singleNotices2 = notices.list().filter((n) => n.key === 'schedule:' + single.id);
+    assert.equal(singleNotices2.length, 1);
+    assert.match(singleNotices2[0]!.text, /调用外部 MCP 失败：fetch failed/);
+    assert.doesNotMatch(singleNotices2[0]!.text, /已停用/);
+
+    // Recovery run succeeds: clears failure count and removes notice automatically.
+    behavior = 'ok';
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.ok === true).length, 1);
+    assert.equal(runRows(t.home).filter((r) => r.taskId === multi.id && r.ok === true).length, 1);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + single.id), false);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + multi.id), false);
+
+    // Disable multi so only single runs for the 5-consecutive-failure threshold test.
+    assert.equal((await api(t, 'PATCH', `${taskURL}/${multi.id}`, { enabled: false })).status, 200);
+
+    // 5 consecutive transient failures: 1..4 stay enabled, 5th disables with "连续失败 5 次" notice.
+    behavior = 'mcp400';
+    for (let i = 1; i <= 4; i++) {
+      mock.timers.tick(60_000);
+      await drain();
+      assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.error !== undefined).length, 2 + i);
+      tasks = (await api(t, 'GET', taskURL)).body as Task[];
+      assert.equal(tasks.find((one) => one.id === single.id)!.enabled, true, `should remain enabled after failure ${i}`);
+      const notice = notices.list().find((n) => n.key === 'schedule:' + single.id)!;
+      assert.doesNotMatch(notice.text, /已停用/);
+    }
+
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.error !== undefined).length, 7);
+    tasks = (await api(t, 'GET', taskURL)).body as Task[];
+    assert.equal(tasks.find((one) => one.id === single.id)!.enabled, false, 'should auto-disable on 5th consecutive transient failure');
+    const disabledNotice = notices.list().find((n) => n.key === 'schedule:' + single.id)!;
+    assert.match(disabledNotice.text, /连续失败 5 次：调用外部 MCP 失败：fetch failed.*已停用.*MCP 评论巡检/);
+
+    // Re-enabling resets the failure counter and clears the notice; next transient failure keeps it enabled.
+    assert.equal((await api(t, 'PATCH', `${taskURL}/${single.id}`, { enabled: true })).status, 200);
+    assert.equal(notices.list().some((n) => n.key === 'schedule:' + single.id), false);
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).filter((r) => r.taskId === single.id && r.error !== undefined).length, 8);
+    tasks = (await api(t, 'GET', taskURL)).body as Task[];
+    assert.equal(tasks.find((one) => one.id === single.id)!.enabled, true);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
+
+test('permanent configuration or permission errors still disable recurring tasks immediately on first failure', async ({ mock }) => {
+  let mode: 'forbidden' | 'notFound' | 'badArgs' = 'forbidden';
+  const permFixture: Plugin = {
+    name: 'perm_fixture',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('perm_fixture', '永久错误测试'));
+      ctx.effect(entry.op({
+        name: 'perm_fixture.run',
+        about: '模拟配置或权限错误',
+        input: object({}),
+        http: ['POST', '/api/perm_fixture/run'],
+        agent: true,
+        run() {
+          if (mode === 'forbidden') throw new HttpError(403, '外部 MCP 服务在当前主题未启用');
+          if (mode === 'notFound') throw new HttpError(404, '没有这个外部 MCP 服务');
+          throw new ArgsError('参数格式不对');
+        },
+      }));
+    },
+  };
+  const t = await testHost(undefined, [permFixture]);
+  try {
+    const now = Date.now();
+    mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+    const topic = t.topics.create({ title: '永久错误巡检' });
+    const notices = t.host.runtime.get('notices');
+    const drain = async () => {
+      for (let k = 0; k < 10; k++) await Promise.resolve();
+    };
+
+    // 1. 403 forbidden -> immediate disable on 1st failure
+    const t403 = await create(t, {
+      topicId: topic.id, op: 'perm_fixture.run', args: {}, about: '权限受限任务',
+    }, { kind: 'every', minutes: 1, from: now });
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).some((r) => r.taskId === t403.id && r.error !== undefined), true);
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === t403.id)!.enabled, false);
+    const n403 = notices.list().find((n) => n.key === 'schedule:' + t403.id)!;
+    assert.match(n403.text, /外部 MCP 服务在当前主题未启用.*已停用/);
+    assert.doesNotMatch(n403.text, /连续失败/);
+
+    // 2. 404 not found inside multi-step steps -> immediate disable on 1st failure
+    mode = 'notFound';
+    const t404 = await create(t, {
+      topicId: topic.id, steps: [{ as: 'check', op: 'perm_fixture.run', args: {} }], about: '多步缺失服务',
+    }, { kind: 'every', minutes: 1, from: Date.now() });
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).some((r) => r.taskId === t404.id && r.error !== undefined), true);
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === t404.id)!.enabled, false);
+    assert.match(notices.list().find((n) => n.key === 'schedule:' + t404.id)!.text, /没有这个外部 MCP 服务.*已停用/);
+
+    // 3. ArgsError -> immediate disable on 1st failure
+    mode = 'badArgs';
+    const tArgs = await create(t, {
+      topicId: topic.id, op: 'perm_fixture.run', args: {}, about: '参数错误任务',
+    }, { kind: 'every', minutes: 1, from: Date.now() });
+    mock.timers.tick(60_000);
+    await drain();
+    assert.equal(runRows(t.home).some((r) => r.taskId === tArgs.id && r.error !== undefined), true);
+    assert.equal(((await api(t, 'GET', taskURL)).body as Task[]).find((one) => one.id === tArgs.id)!.enabled, false);
+    assert.match(notices.list().find((n) => n.key === 'schedule:' + tArgs.id)!.text, /参数格式不对.*已停用/);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
 });
