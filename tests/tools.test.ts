@@ -1864,8 +1864,9 @@ test('post_to_topic inside a running turn records an inline relay part on that r
   assert.deepEqual([settled.thread, settled.replyTo, settled.read], [original.id, original.id, [original.id]]);
   assert.equal(t.messages.readBy(original.id)?.id, settled.id);
   assert.equal(settled.content, '');
-  assert.deepEqual(settled.parts[0], ref);
-  assert.ok(settled.parts.some((p) => p.type === 'tool' && p.name === 'echo.tool' && p.status === 'done'));
+  assert.deepEqual(settled.parts, [ref]);
+  assert.deepEqual(settled.steps, { count: 1, tools: 1, failed: 0 });
+  assert.ok(t.a2a.turns(here.id)[0]!.trace?.parts.some((p) => p.type === 'tool' && p.name === 'echo.tool' && p.status === 'done'));
   assert.equal(t.messages.page(here.id).length, 2);
   assert.deepEqual(t.messages.page(there.id), [delivered]);
   await t.close();

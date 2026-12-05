@@ -96,10 +96,29 @@ export function foldEvent(parts: Part[], event: InstanceEvent, startText = false
 }
 
 /** What a reply says: its text pieces, without the thinking and the tool calls between them. */
-export const textOf = (parts: Part[]) => parts.flatMap((p) => p.type === 'text' ? [p.text.trim()] : []).filter(Boolean).join('\n\n');
+export const textOf = (parts: readonly Part[]) => parts.flatMap((p) => p.type === 'text' ? [p.text.trim()] : []).filter(Boolean).join('\n\n');
+
+export type StepSummary = { count: number; tools: number; failed: number };
+
+/** Execution-only parts (tool calls and thinking) that live in turn traces rather than the dialogue channel. */
+export const isStepPart = (part: Part): boolean => part.type === 'tool' || part.type === 'thinking';
+
+/** Keep only dialogue and structured parts persisted on channel messages. */
+export const dialogueParts = (parts: readonly Part[]): Part[] => parts.filter((part) => !isStepPart(part));
+
+export function normalizeSteps(steps?: StepSummary): StepSummary | undefined {
+  if (!steps || steps.count <= 0) return undefined;
+  return { count: steps.count, tools: steps.tools, failed: steps.failed };
+}
+
+export function addStepSummary(a?: StepSummary, b?: StepSummary): StepSummary | undefined {
+  const count = (a?.count ?? 0) + (b?.count ?? 0);
+  if (count <= 0) return undefined;
+  return { count, tools: (a?.tools ?? 0) + (b?.tools ?? 0), failed: (a?.failed ?? 0) + (b?.failed ?? 0) };
+}
 
 /** A history row needs a count, while the execution view can read the original steps. */
-export function stepSummary(parts: Part[]) {
+export function stepSummary(parts: readonly Part[]): StepSummary {
   let count = 0, tools = 0, failed = 0;
   for (const part of parts) {
     if (part.type === 'thinking') count++;

@@ -30,7 +30,7 @@ class ViewProblem extends Error {
 
 function safeRelative(path: string): boolean {
   return !/[:\\\x00-\x1f]/.test(path)
-    && path.split('/').every((part) => part && !part.startsWith('.') && !['topic.json', 'channel.jsonl'].includes(part.toLowerCase()));
+    && path.split('/').every((part) => part && !part.startsWith('.') && !['topic.json', 'channel.jsonl', 'traces'].includes(part.toLowerCase()));
 }
 
 /** One boundary for both declared paths and their actual on-disk targets. */
