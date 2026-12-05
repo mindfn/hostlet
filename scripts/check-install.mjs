@@ -72,6 +72,8 @@ try {
   const note = 'package restart smoke';
   const restart = await post('/api/host/restart', { note });
   assert.equal(restart.status, 200, await restart.text());
+  const choose = await post('/api/host/restart/choose', { choice: 'now' });
+  assert.equal(choose.status, 200, await choose.text());
   const next = await address(1);
   assert.match(output, /\[keeper\] the host asked to be started again/);
   const receipt = await until(async () => {
