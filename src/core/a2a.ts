@@ -14,9 +14,10 @@ import type { PluginMember, PluginMemberAttachment, PluginMemberRegistration, Pl
 import { findMentions, stripMentionMarks } from './mentions.ts';
 import { deletedReferences, messageOutput, messagePreview, messagesOut, relayBrief, visibleInTurn, visibleTo, withDeletedRefs, type Messages } from './messages.ts';
 import { array, object } from './ops.ts';
-import { cleanExternalText, cleanIncomingParts, foldEvent, stepSummary, textOf, withExcerpts } from './parts.ts';
+import { cleanExternalText, cleanIncomingParts, dialogueParts, foldEvent, isStepPart, stepSummary, textOf, withExcerpts, addStepSummary, type StepSummary } from './parts.ts';
 import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { turnClientsSchema } from './turn-clients.ts';
+import { TRACE_DIR, readTurnTrace, writeTurnTrace } from './turn-traces.ts';
 import { TurnFailureError, partsSchema, senderSchema, usageSchema } from './types.ts';
 import type { ApplyDimension, InstanceEvent, Member, Message, Part, Sender, Topic, TurnFailure, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
@@ -83,7 +84,16 @@ interface TurnTrace {
 }
 
 type DeliveredFloor = { floor: string; seq: number };
-type SavedTrace = TurnTrace & { failure?: TurnFailure; modelMismatch?: string; delivered?: DeliveredFloor };
+type TurnPreview = { content: string; steps: StepSummary };
+type PriorBaseline = { parts: number; steps?: StepSummary };
+type SavedTurnMeta = {
+  read: string[];
+  preview?: TurnPreview;
+  failure?: TurnFailure;
+  modelMismatch?: string;
+  delivered?: DeliveredFloor;
+  prior?: PriorBaseline;
+};
 
 export interface TurnRecord {
   id: string;
@@ -107,6 +117,8 @@ export interface TurnRecord {
   endedAt: number | null;
   dispatchedAt: number | null;
   sessionId: string | null;
+  /** Compact summary populated by summary reads without loading disk traces. */
+  preview?: TurnPreview & { silent: boolean };
   /** A turn with a trace and read receipts but no published reply. */
   silent?: TurnTrace;
   /** What this attempt produced, independent of the reply's accumulated content. */
@@ -118,14 +130,13 @@ export type SettledUsage = Pick<TurnRecord, 'id' | 'topicId' | 'memberId' | 'ses
   endedAt: number; client: string | null;
 };
 
-function turnPreview({ inputText, trace, silent, ...turn }: TurnRecord, detail = false) {
+function turnPreview({ inputText, trace, silent, preview, ...turn }: TurnRecord, detail = false) {
   const output = silent || trace;
+  const compact = preview ?? (output ? { content: textOf(output.parts).slice(0, 120), steps: stepSummary(output.parts), silent: !!silent } : undefined);
   return {
     ...turn,
     inputPreview: inputText.slice(0, 240),
-    ...(detail ? { trace, silent } : output ? {
-      preview: { content: textOf(output.parts).slice(0, 120), steps: stepSummary(output.parts), silent: !!silent },
-    } : {}),
+    ...(detail ? { trace, silent } : compact ? { preview: compact } : {}),
   };
 }
 
@@ -245,6 +256,8 @@ export interface A2A extends HandoffConsumer {
   reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]): Message | undefined;
   turns(topicId: string, opts?: number | TurnFilters): TurnRecord[];
   withReplyModels<T extends Message>(messages: T[]): (T & { model?: string; modelMismatch?: string })[];
+  /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
+  withReplyDetail(message: Message): Message;
   /**
    * The member has read by itself: the whole topic up to now, or the messages named. A member reads what the
    * host hands it at a turn, what it pulls or greps and then marks, and what it asks for by id.
@@ -478,9 +491,28 @@ export const a2aPlugin: Plugin = {
         AND COALESCE(model, json_extract(usage, '$.model')) != ''
       ORDER BY started_at DESC, rowid DESC LIMIT 1`);
     const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
-    const readTrace = (row: Row): SavedTrace => JSON.parse(row.trace as string);
+    const readMeta = (row: Row): SavedTurnMeta => {
+      const parsed = row.trace ? JSON.parse(row.trace as string) as Partial<SavedTurnMeta> : {};
+      return {
+        read: Array.isArray(parsed.read) ? parsed.read : [],
+        ...(parsed.preview ? { preview: parsed.preview } : {}),
+        ...(parsed.failure ? { failure: parsed.failure } : {}),
+        ...(parsed.modelMismatch ? { modelMismatch: parsed.modelMismatch } : {}),
+        ...(parsed.delivered ? { delivered: parsed.delivered } : {}),
+        ...(parsed.prior ? { prior: parsed.prior } : {}),
+      };
+    };
+    const saveTurnParts = (topicId: string, turnId: string, parts: readonly Part[]) => {
+      const topic = topics.get(topicId);
+      if (topic) writeTurnTrace(topic.dir, turnId, parts);
+    };
+    const loadTurnParts = (topicId: string, turnId: string): Part[] | undefined => {
+      const topic = topics.get(topicId);
+      return topic ? readTurnTrace(topic.dir, turnId) : undefined;
+    };
     const saveTrace = db.prepare('UPDATE a2a_turns SET trace = ? WHERE id = ?');
     const turnById = db.prepare('SELECT * FROM a2a_turns WHERE id = ?');
+    const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
     const turnInput = db.prepare('SELECT input_text FROM a2a_turns WHERE topic_id = ? AND id = ?');
     const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
     const replyModels = db.prepare(`
@@ -499,6 +531,87 @@ export const a2aPlugin: Plugin = {
         return { ...message, model: row.model, ...(row.model_mismatch ? { modelMismatch: row.model_mismatch as string } : {}) };
       });
     };
+    const sameDialoguePart = (a: Part, b: Part): boolean => {
+      if (a.type !== b.type) return false;
+      if (a.type === 'text' && b.type === 'text') return a.text === b.text;
+      if (a.type === 'card' && b.type === 'card') return a.ask === b.ask && a.kind === b.kind;
+      if (a.type === 'reference' && b.type === 'reference') return a.dir === b.dir && a.address === b.address;
+      if (a.type === 'excerpt' && b.type === 'excerpt') return a.text === b.text && a.url === b.url;
+      return false;
+    };
+    const alignDialogue = (authoritative: readonly Part[], from: number, attemptDialogue: readonly Part[]): number => {
+      if (!attemptDialogue.length) return from;
+      for (let i = from; i <= authoritative.length - attemptDialogue.length; i++) {
+        if (attemptDialogue.every((part, offset) => sameDialoguePart(authoritative[i + offset]!, part))) return i;
+      }
+      for (let i = from; i < authoritative.length; i++) {
+        if (sameDialoguePart(authoritative[i]!, attemptDialogue[0]!)) return i;
+      }
+      return -1;
+    };
+    const withReplyDetail: A2A['withReplyDetail'] = (message) => {
+      const rows = replyTurns.all(message.id) as Row[];
+      const persisted = messages.turnsOf(message.id);
+      const rowByTurn = new Map<string, { active?: RunningTurn; priorParts?: number }>();
+      for (const row of rows) {
+        const turnId = row.id as string;
+        const active = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
+        const priorParts = row.trace ? readMeta(row).prior?.parts : undefined;
+        rowByTurn.set(turnId, { active: active?.turnId === turnId ? active : undefined, priorParts });
+      }
+      // Persisted channel order (rebuilt into message_turns) is the durable attempt chain; enrich with live/a2a_turns state
+      // and append any turns recorded only in a2a_turns (e.g. not yet flushed to channel.jsonl).
+      const sources: { turnId: string; active?: RunningTurn; priorParts?: number }[] = [];
+      const seen = new Set<string>();
+      for (const item of persisted) {
+        const liveInfo = rowByTurn.get(item.turnId);
+        sources.push({
+          turnId: item.turnId,
+          active: liveInfo?.active,
+          priorParts: liveInfo?.priorParts ?? item.priorParts,
+        });
+        seen.add(item.turnId);
+      }
+      for (const row of rows) {
+        const turnId = row.id as string;
+        if (seen.has(turnId)) continue;
+        const liveInfo = rowByTurn.get(turnId);
+        sources.push({ turnId, active: liveInfo?.active, priorParts: liveInfo?.priorParts });
+        seen.add(turnId);
+      }
+      if (!sources.length) return message;
+      const { steps: _steps, ...base } = message;
+      const authoritative = message.parts;
+      const merged: Part[] = [];
+      let authIndex = 0;
+      for (const source of sources) {
+        const attempt = source.active ? publishedParts(source.active) : loadTurnParts(message.topicId, source.turnId);
+        if (!attempt?.length) continue;
+        if (source.priorParts !== undefined) {
+          const floor = Math.min(source.priorParts, authoritative.length);
+          if (floor > authIndex) {
+            merged.push(...authoritative.slice(authIndex, floor));
+            authIndex = floor;
+          }
+        }
+        const aligned = alignDialogue(authoritative, authIndex, dialogueParts(attempt));
+        if (aligned > authIndex) {
+          merged.push(...authoritative.slice(authIndex, aligned));
+          authIndex = aligned;
+        }
+        for (const part of attempt) {
+          if (isStepPart(part)) {
+            merged.push(part);
+            continue;
+          }
+          if (authIndex < authoritative.length && sameDialoguePart(authoritative[authIndex]!, part)) {
+            merged.push(authoritative[authIndex++]!);
+          }
+        }
+      }
+      if (authIndex < authoritative.length) merged.push(...authoritative.slice(authIndex));
+      return { ...base, parts: merged };
+    };
     const pendingText: Part = { type: 'text', text: '' };
     const pendingFrom = (live: RunningTurn) => {
       const message = live[textMessage];
@@ -509,15 +622,24 @@ export const a2aPlugin: Plugin = {
       // Keep the same part positions in snapshots and the stream, even when tools split a candidate.
       return from === undefined ? parts : parts.map((part, i) => i >= from && part.type === 'text' ? pendingText : part);
     };
-    const readTurnTrace = (row: Row, saved: SavedTrace): TurnRecord => {
-      const { failure, modelMismatch, delivered: _delivered, ...trace } = saved;
+    const buildTurnRecord = (row: Row, meta: SavedTurnMeta, parts: Part[], compact = false): TurnRecord => {
       const live = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
-      if (live?.turnId === row.id) trace.parts = publishedParts(live, trace.parts);
+      const effectiveParts = live?.turnId === row.id ? publishedParts(live) : parts;
       const reply = messages.storedRouting(row.reply_id as string);
+      const silent = !reply;
+      const trace: TurnTrace = { parts: effectiveParts, read: meta.read };
+      const preview = compact
+        ? {
+            ...(live?.turnId === row.id
+              ? { content: textOf(effectiveParts).slice(0, 120), steps: stepSummary(effectiveParts) }
+              : meta.preview ?? { content: '', steps: { count: 0, tools: 0, failed: 0 } }),
+            silent,
+          }
+        : undefined;
       return {
         ...readTurnSummary(row),
-        ...(failure ? { failure } : {}),
-        ...(modelMismatch ? { modelMismatch } : {}),
+        ...(meta.failure ? { failure: meta.failure } : {}),
+        ...(meta.modelMismatch ? { modelMismatch: meta.modelMismatch } : {}),
         topicId: row.topic_id as string,
         memberId: row.member_id as string,
         origin: row.origin as TurnRecord['origin'],
@@ -526,29 +648,35 @@ export const a2aPlugin: Plugin = {
         usage: readUsage(row),
         depth: row.depth as number,
         dispatchedAt: row.dispatched_at as number | null,
-        ...(reply ? { trace } : { silent: trace }),
+        ...(preview ? { preview } : {}),
+        ...(silent ? { silent: trace } : { trace }),
       };
     };
-    const readTurn = (row: Row): TurnRecord => readTurnTrace(row, readTrace(row));
-    const readTurnPreview = (row: Row): TurnRecord => readTurnTrace(row, {
-      parts: JSON.parse(row.preview_parts as string) as Part[],
-      read: JSON.parse(row.trace_read as string) as string[],
-      ...(row.trace_failure ? { failure: row.trace_failure as TurnFailure } : {}),
-      ...(row.trace_model_mismatch ? { modelMismatch: row.trace_model_mismatch as string } : {}),
-    });
+    const readTurn = (row: Row, loadedParts?: Part[]): TurnRecord => {
+      const meta = readMeta(row);
+      const live = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
+      const parts = loadedParts ?? (live?.turnId === row.id ? publishedParts(live) : (loadTurnParts(row.topic_id as string, row.id as string) ?? []));
+      return buildTurnRecord(row, meta, parts, false);
+    };
+    const readTurnPreview = (row: Row): TurnRecord => buildTurnRecord(row, readMeta(row), [], true);
     const traceOf = (live: RunningTurn, parts = live.parts): TurnTrace => ({ parts, read: [...live[sources]] });
-    const savedTraceOf = (live: RunningTurn, parts = live.parts, extra: Partial<SavedTrace> = {}): SavedTrace => ({
-      ...traceOf(live, parts),
+    const savedMetaOf = (live: RunningTurn, parts = live.parts, extra: Partial<SavedTurnMeta> = {}): SavedTurnMeta => ({
+      read: [...live[sources]],
+      preview: { content: textOf(parts).slice(0, 120), steps: stepSummary(parts) },
       ...(live[deliveredFloor] ? { delivered: live[deliveredFloor] } : {}),
+      ...(live[priorReply] ? { prior: { parts: live[priorReply].parts.length, ...(live[priorReply].steps ? { steps: live[priorReply].steps } : {}) } } : {}),
       ...extra,
     });
     const replyParts = (live: RunningTurn, parts = live.parts) =>
       live[priorReply] ? [...live[priorReply].parts, ...parts] : parts;
     // Save the accumulated public reply together with the raw output of this attempt.
     const checkpoint = (live: RunningTurn, parts = live.parts) => {
+      saveTurnParts(live.topicId, live.turnId, parts);
+      const publicParts = replyParts(live, dialogueParts(publishedParts(live, parts)));
+      const publicSteps = addStepSummary(live[priorReply]?.steps, stepSummary(parts));
       store.tx(() => {
-        messages.checkpointReply(live.messageId, replyParts(live, publishedParts(live, parts)));
-        saveTrace.run(JSON.stringify(savedTraceOf(live, parts)), live.turnId);
+        messages.checkpointReply(live.messageId, publicParts, publicSteps);
+        saveTrace.run(JSON.stringify(savedMetaOf(live, parts)), live.turnId);
       });
     };
     const settleParts = (parts: Part[], completed: boolean, quietFrom = parts.length): Part[] =>
@@ -566,16 +694,7 @@ export const a2aPlugin: Plugin = {
     const filteredTurnPreviews = db.prepare(`
       SELECT t.id, t.topic_id, t.member_id, t.status, t.origin, t.reply_id,
         substr(t.input_text, 1, 240) AS input_text, t.usage, t.error, t.depth,
-        t.started_at, t.ended_at, t.dispatched_at, t.session_id, t.model,
-        json_extract(t.trace, '$.failure') AS trace_failure,
-        json_extract(t.trace, '$.modelMismatch') AS trace_model_mismatch,
-        json_extract(t.trace, '$.read') AS trace_read,
-        (SELECT json_group_array(json_object(
-          'type', json_extract(part.value, '$.type'),
-          'text', json_extract(part.value, '$.text'),
-          'status', json_extract(part.value, '$.status')))
-        FROM json_each(t.trace, '$.parts') AS part
-        WHERE json_extract(part.value, '$.type') IN ('text', 'thinking', 'tool')) AS preview_parts
+        t.started_at, t.ended_at, t.dispatched_at, t.session_id, t.model, t.trace
       ${turnFilters}
     `);
     const logFailed = (turn: TurnRecord) =>
@@ -586,18 +705,32 @@ export const a2aPlugin: Plugin = {
     const failInterrupted = db.prepare("UPDATE a2a_turns SET status = 'interrupted', error = ?, ended_at = ?, trace = ? WHERE id = ?");
     for (const open of messages.openReplies()) {
       const row = open.turnId ? turnById.get(open.turnId) as Row | undefined : undefined;
-      const saved = row?.status === 'running' ? readTrace(row) : undefined;
-      // The public checkpoint keeps one placeholder per hidden part, so the raw trace replaces its attempt suffix.
-      const priorCount = Math.max(0, open.parts.length - (saved?.parts.length ?? 0));
-      const parts = settleParts(saved ? [...open.parts.slice(0, priorCount), ...saved.parts] : open.parts, false);
+      const savedMeta = row?.status === 'running' ? readMeta(row) : undefined;
+      const savedParts = row?.status === 'running' ? loadTurnParts(open.topicId, open.turnId!) : undefined;
+      const settledAttempt = savedParts ? settleParts(savedParts, false) : undefined;
+      const priorParts = savedMeta?.prior ? open.parts.slice(0, savedMeta.prior.parts) : [];
+      const finalParts = settledAttempt ? [...priorParts, ...dialogueParts(settledAttempt)] : dialogueParts(open.parts);
+      const finalSteps = settledAttempt
+        ? addStepSummary(savedMeta?.prior?.steps, stepSummary(settledAttempt))
+        : open.steps;
+      if (settledAttempt && open.turnId) saveTurnParts(open.topicId, open.turnId, settledAttempt);
       messages.closeReply(open.id, {
-        content: textOf(parts), parts, status: 'failed', reason: interruptedReason, read: open.read,
+        content: textOf(finalParts), parts: finalParts, steps: finalSteps, status: 'failed', reason: interruptedReason, read: open.read,
       }, () => {
-        if (!saved) return;
-        const trace: SavedTrace = { parts: parts.slice(priorCount), read: saved.read, ...(saved.delivered ? { delivered: saved.delivered } : {}) };
-        failInterrupted.run(interruptedReason, Date.now(), JSON.stringify(trace), open.turnId);
+        if (!savedMeta || !open.turnId) return;
+        const fallbackParts = open.parts.slice(savedMeta.prior?.parts ?? 0);
+        const preview = settledAttempt
+          ? { content: textOf(settledAttempt).slice(0, 120), steps: stepSummary(settledAttempt) }
+          : savedMeta.preview ?? { content: textOf(fallbackParts).slice(0, 120), steps: stepSummary(fallbackParts) };
+        const meta: SavedTurnMeta = {
+          read: savedMeta.read,
+          preview,
+          ...(savedMeta.delivered ? { delivered: savedMeta.delivered } : {}),
+          ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
+        };
+        failInterrupted.run(interruptedReason, Date.now(), JSON.stringify(meta), open.turnId);
       });
-      if (row?.status === 'running') logFailed({ ...readTurn(row), error: interruptedReason });
+      if (row?.status === 'running') logFailed({ ...readTurn(row, settledAttempt), error: interruptedReason });
     }
     db.prepare("UPDATE a2a_turns SET status = 'failed', error = ?, ended_at = ? WHERE status = 'running'").run(interruptedReason, Date.now());
     const recoverable = db.prepare("SELECT * FROM a2a_turns WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC");
@@ -1061,7 +1194,7 @@ export const a2aPlugin: Plugin = {
           [independent]: { posted: [], claimed: new Set(), outsideRead: new Set() },
         };
         db.prepare('INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(turnId, topicId, memberId, 'running', origin, reply.id, depth, startedAt, JSON.stringify(traceOf(attempt)));
+          .run(turnId, topicId, memberId, 'running', origin, reply.id, depth, startedAt, JSON.stringify(savedMetaOf(attempt)));
         if (previous) deleteRetryRow.run(previous.reply.id);
         if (opts.client !== undefined) saveTurnClient.run(turnId, opts.client);
         return attempt;
@@ -1102,26 +1235,32 @@ export const a2aPlugin: Plugin = {
         db.prepare('UPDATE a2a_turns SET reply_id = ?, status = ?, usage = ?, error = ?, ended_at = ?, session_id = COALESCE(session_id, ?), trace = ? WHERE id = ?')
           .run(replyId, outcome, live.usage ? JSON.stringify({ ...live.usage, _inputFormat: 'inclusive' }) : null, error ?? null, Date.now(),
             instances.session(live.topicId, live.memberId) ?? null,
-            JSON.stringify(savedTraceOf(live, trace.parts, {
+            JSON.stringify(savedMetaOf(live, trace.parts, {
               read: trace.read,
               modelMismatch,
               ...(outcome === 'failed' && failure ? { failure } : {}),
             })), live.turnId);
       let message: Message | undefined;
       let tooDeep = false;
+      let finalTurnParts: Part[] = parts;
       if (discard) {
+        if (target) {
+          const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
+            ? [{ type: 'text' as const, text: target.content }, ...target.parts] : target.parts;
+          finalTurnParts = [...postedParts, ...parts];
+        }
+        saveTurnParts(live.topicId, live.turnId, finalTurnParts);
         message = store.tx(() => {
           messages.discardReply(live.messageId);
           if (!target) {
-            closeTurn(live.messageId, traceOf(live, parts));
+            closeTurn(live.messageId, traceOf(live, finalTurnParts));
             return;
           }
-          const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
-            ? [{ type: 'text' as const, text: target.content }, ...target.parts] : target.parts;
-          closeTurn(target.id, traceOf(live, [...postedParts, ...parts]));
+          closeTurn(target.id, traceOf(live, finalTurnParts));
           return messages.attachTurn(target.id, {
             turnId: live.turnId,
-            parts: [...target.parts, ...parts],
+            parts: [...target.parts, ...dialogueParts(parts)],
+            steps: addStepSummary(target.steps, stepSummary(parts)),
             read: [...new Set([...target.read, ...live.read])],
           });
         });
@@ -1141,8 +1280,9 @@ export const a2aPlugin: Plugin = {
         const intended = to;
         if (tooDeep) to = to.filter(isPerson);
         const content = [previous?.content, text].filter(Boolean).join('\n\n');
+        saveTurnParts(live.topicId, live.turnId, finalTurnParts);
         message = messages.closeReply(live.messageId, {
-          content, parts: replyParts(live, parts), status: outcome,
+          content, parts: replyParts(live, dialogueParts(parts)), steps: addStepSummary(previous?.steps, stepSummary(parts)), status: outcome,
           to: previous ? [...new Set([...previous.to, ...to])] : to, read: live.read, reason: error,
         }, (message) => {
           setDepth(message.id, handover.depth);
@@ -1154,11 +1294,11 @@ export const a2aPlugin: Plugin = {
             sourceThread: live.thread, topicId: live.topicId, thread: live.thread, turnId: live.turnId,
             blocked, delivered: message.to, content, visibility, depth: handover.depth,
           });
-          closeTurn(message.id, traceOf(live, parts));
+          closeTurn(message.id, traceOf(live, finalTurnParts));
           if (previous) redeliver(message, to);
         });
       }
-      const turn = readTurn(turnById.get(live.turnId) as Row);
+      const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
       if (outcome === 'failed') logFailed(turn);
       const event = {
         turn,
@@ -1198,7 +1338,7 @@ export const a2aPlugin: Plugin = {
       }
       db.prepare('UPDATE a2a_turns SET dispatched_at = ?, session_id = ?, trace = ? WHERE id = ?')
         .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
-          JSON.stringify(savedTraceOf(live)), live.turnId);
+          JSON.stringify(savedMetaOf(live)), live.turnId);
     };
     const sendTurn = (live: RunningTurn, prepare: (refreshed?: ApplyDimension[]) => Promise<string | undefined>) => {
       const { topicId, memberId, turnId } = live;
@@ -1434,7 +1574,7 @@ export const a2aPlugin: Plugin = {
           const seq = coveredThrough(topicId, memberId, live.thread, progress, givenMessages, omitted);
           if (seq > (live[deliveredFloor]?.seq ?? 0)) {
             live[deliveredFloor] = { floor: live.thread, seq };
-            saveTrace.run(JSON.stringify(savedTraceOf(live)), live.turnId);
+            saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId);
           }
         }
         db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${text}`, turnId);
@@ -2042,9 +2182,11 @@ export const a2aPlugin: Plugin = {
         if (!live || live.turnId !== turnId) return;
         live.parts = revise(live.parts);
         live[revisedReply] = true;
-        const snapshot = replyParts(live, publishedParts(live));
-        return messages.revise(live.messageId, { content: textOf(snapshot), parts: snapshot },
-          () => saveTrace.run(JSON.stringify(savedTraceOf(live)), live.turnId));
+        saveTurnParts(live.topicId, live.turnId, live.parts);
+        const snapshot = replyParts(live, dialogueParts(publishedParts(live)));
+        const steps = addStepSummary(live[priorReply]?.steps, stepSummary(live.parts));
+        return messages.revise(live.messageId, { content: textOf(snapshot), parts: snapshot, steps },
+          () => saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId));
       },
       markRead(topicId, memberId, messageId) {
         let count = 0;
@@ -2077,7 +2219,7 @@ export const a2aPlugin: Plugin = {
         const seq = coveredThrough(topicId, memberId, floor, progress, shown);
         if (seq > (live[deliveredFloor]?.seq ?? 0)) {
           live[deliveredFloor] = { floor, seq };
-          saveTrace.run(JSON.stringify(savedTraceOf(live)), live.turnId);
+          saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId);
         }
       },
       defer(topicId, memberId, messageIds) {
@@ -2108,6 +2250,7 @@ export const a2aPlugin: Plugin = {
         return { deferred: ids, remaining: live.read.length };
       },
       withReplyModels,
+      withReplyDetail,
       turns(topicId, opts = {}) {
         const { memberId = null, turnId = null, sessionId, withoutSession, limit = 50, summary = false } = typeof opts === 'number' ? { limit: opts } : opts;
         if (sessionId !== undefined) {
@@ -2117,9 +2260,10 @@ export const a2aPlugin: Plugin = {
         const preparing = sessionId !== undefined || withoutSession ? preparingSessions(topicId) : '{}';
         const rows = (summary ? filteredTurnPreviews : filteredTurns).all(preparing, topicId, memberId, memberId, turnId, turnId,
           sessionId ?? null, sessionId ?? null, withoutSession ? 1 : 0, limit) as Row[];
-        return rows.map(summary ? readTurnPreview : readTurn);
+        return rows.map((row) => (summary ? readTurnPreview(row) : readTurn(row)));
       },
     };
+    ctx.hook('topic.records', () => TRACE_DIR);
     ctx.point('turn.init', { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30 });
     ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默结束的回合只带执行记录。', order: 50 });
     ctx.effect(topics.status.source('unread', (ids) => unreadCounts(OWNER_ID, ids)));

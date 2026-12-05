@@ -233,10 +233,13 @@ const replyTerminalSchema = object({
   status: { type: 'string', enum: ['failed', 'canceled'] }, reason: nullableString,
 }, ['status', 'reason']);
 
+const countValue = { type: 'integer', minimum: 0 } as const;
+export const stepsSchema = object({ count: countValue, tools: countValue, failed: countValue }, ['count', 'tools', 'failed']);
+
 export const messageSchema = object({
   id: stringValue, topicId: stringValue, seq: { type: ['integer', 'null'] },
   from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, threadable: booleanValue, attachments: strings,
-  content: stringValue, parts: partsSchema,
+  content: stringValue, parts: partsSchema, steps: stepsSchema,
   visibility: { oneOf: [{ type: 'string', enum: ['all', 'shadow'] }, strings] },
   status: { type: ['string', 'null'], enum: [...messageStatusSchema.enum, null] },
   turnId: nullableString, retryOf: nullableString, note: nullableString, terminal: replyTerminalSchema, read: strings, createdAt: numberValue,

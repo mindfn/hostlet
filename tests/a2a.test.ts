@@ -996,7 +996,9 @@ test('auto-allow answers directly and keeps only ordinary output with or without
     await until(() => idle() && t.a2a.turns(topic.id)[0]?.status === 'completed', 'auto-allowed turn to end');
     const channel = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Message);
     assert.deepEqual(channel, t.messages.page(topic.id), 'there are no processing snapshots for auto-allow');
-    assert.deepEqual(channel.at(-1)?.parts.map((part) => part.type), ['tool', 'text']);
+    assert.deepEqual(channel.at(-1)?.parts.map((part) => part.type), ['text']);
+    assert.deepEqual(channel.at(-1)?.steps, { count: 1, tools: 1, failed: 0 });
+    assert.deepEqual(t.a2a.turns(topic.id)[0]?.trace?.parts.map((part) => part.type), ['tool', 'text']);
     assert.equal(channel.at(-1)?.content, 'finished');
     assert.deepEqual(t.messages.withPart({ type: 'card', topicId: topic.id }), []);
   }

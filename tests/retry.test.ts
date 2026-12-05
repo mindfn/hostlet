@@ -108,7 +108,9 @@ test('a dispatched failure continues the same session and leaves its retry in th
   assert.equal(retried!.depth, failed!.depth);
   const retryText = `Ann 收到：${retryInput}`;
   const retryParts = [{ type: 'text', text: retryText }];
-  assert.deepEqual(failed!.trace?.parts, initial.parts);
+  assert.deepEqual(failed!.trace?.parts.filter((part) => part.type !== 'tool'), initial.parts);
+  assert.deepEqual(initial.steps, { count: 1, tools: 1, failed: 0 });
+  assert.equal(failed!.trace?.parts.some((part) => part.type === 'tool'), true);
   assert.deepEqual(retried!.trace?.parts, retryParts, 'the retry trace records only this attempt, in order');
   const history = t.messages.page(topic.id);
   assert.deepEqual(history.filter((m) => m.from.id === owner.id).map((m) => m.id), [head.id, under.id, intervening.id]);
@@ -126,7 +128,7 @@ test('a dispatched failure continues the same session and leaves its retry in th
   assert.deepEqual(history.filter((m) => m.from.id === ann.id).map((m) => m.id), [reply.id]);
   const detail = await fetch(`${t.host.url}/api/topics/${topic.id}/turns?memberId=${ann.id}&detail=true`);
   const attempts = await detail.json() as { id: string; replyId: string; trace: { parts: unknown[] }; live?: LiveTurn }[];
-  assert.deepEqual(attempts.map((a) => [a.id, a.replyId, a.trace.parts.length]), [[retried!.id, reply.id, 1], [failed!.id, reply.id, initial.parts.length]]);
+  assert.deepEqual(attempts.map((a) => [a.id, a.replyId, a.trace.parts.length]), [[retried!.id, reply.id, 1], [failed!.id, reply.id, failed!.trace!.parts.length]]);
   await checkUsageSummary(t.host.url, topic.id, [failed!, retried!]);
   // The reconnect snapshot reads the channel directly. Skip indexing the synthetic history.
   await t.host.runtime.unload('memory');
@@ -206,7 +208,9 @@ test('after sealing a session, retry replays the original request into a new one
   assert.equal(retried!.replyId, failed!.replyId);
   assert.deepEqual(t.messages.page(topic.id).map((m) => m.id), [message.id, failed!.replyId]);
   const reply = t.messages.get(retried!.replyId)!;
-  assert.equal(reply.parts.filter((p) => p.type === 'tool' && p.id === 't1').length, 2, 'adapter tool IDs can repeat on the next attempt');
+  assert.deepEqual(reply.steps, { count: 2, tools: 2, failed: 0 });
+  const detailed = await (await fetch(`${t.host.url}/api/topics/${topic.id}/messages/${reply.id}`)).json() as Message;
+  assert.equal(detailed.parts.filter((p) => p.type === 'tool' && p.id === 't1').length, 2, 'adapter tool IDs can repeat on the next attempt');
   const staleRetry = await postRetry(t, topic.id, failed!.replyId, failed!.id);
   assert.equal(staleRetry.status, 409);
   assert.equal(t.a2a.turns(topic.id).length, 2, 'a duplicate request cannot retry the new failure');
@@ -251,10 +255,13 @@ test('a pending control message stays hidden in stream and processing snapshots 
   const reply = t.messages.get(id)!;
   assert.equal(reply.content, 'Earlier answer.');
   assert.deepEqual(reply.read, [input.id]);
-  assert.deepEqual(reply.parts.map((part) => part.type), ['text', 'tool', 'card', 'thinking']);
-  assert.ok(reply.parts.some((part) => part.type === 'tool' && part.status === 'done' && part.output === 'done'));
+  assert.deepEqual(reply.parts.map((part) => part.type), ['text', 'card']);
+  assert.deepEqual(reply.steps, { count: 2, tools: 1, failed: 0 });
   assert.ok(reply.parts.some((part) => part.type === 'card' && part.state === 'answered' && part.answer?.by === owner.id));
-  assert.deepEqual(t.a2a.turns(topic.id)[0]?.trace?.parts, reply.parts);
+  const traceParts = t.a2a.turns(topic.id)[0]?.trace?.parts ?? [];
+  assert.deepEqual(traceParts.map((part) => part.type), ['text', 'tool', 'card', 'thinking']);
+  assert.ok(traceParts.some((part) => part.type === 'tool' && part.status === 'done' && part.output === 'done'));
+  assert.deepEqual((await (await fetch(`${path}/messages/${id}`)).json() as Message).parts, traceParts);
   assert.doesNotMatch(pushes.join('\n'), /NO_|REPLY/);
   assert.doesNotMatch(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8'), /NO_|REPLY/);
   stopWatching.forEach((stop) => stop());
@@ -293,7 +300,9 @@ test('the last native message, the turn outcome and legacy text presentation dec
     assert.equal(saved.status, outcome, title);
     assert.equal(saved.content, expected, title);
     assert.deepEqual(saved.read, [input.id], title);
-    assert.deepEqual(t.a2a.turns(topic.id)[0]?.trace?.parts, saved.parts, title);
+    const traceParts = t.a2a.turns(topic.id)[0]?.trace?.parts ?? [];
+    assert.deepEqual(traceParts.filter((part) => part.type !== 'thinking' && part.type !== 'tool'), saved.parts, title);
+    if (split) assert.deepEqual(saved.steps, { count: 1, tools: 0, failed: 0 }, title);
   }
   await t.close();
 });
@@ -321,7 +330,9 @@ test('quiet retries keep the original body and tools, and late adapter events ca
     const [initial] = t.a2a.turns(topic.id);
     const prior = t.messages.forMember(owner.id).get(initial!.replyId)!;
     assert.deepEqual(prior.terminal, { status: 'canceled', reason: 'interrupted midway' });
-    assert.deepEqual(prior.parts.map((part) => part.type), ['text', 'reference', 'tool']);
+    assert.deepEqual(prior.parts.map((part) => part.type), ['text', 'reference']);
+    assert.deepEqual(prior.steps, { count: 1, tools: 1, failed: 0 });
+    assert.deepEqual(initial!.trace?.parts.map((part) => part.type), ['text', 'reference', 'tool']);
     assert.equal(prior.content, 'body from the first attempt');
     assert.ok(prior.parts.some((p) => p.type === 'reference' && p.dir === 'out' && p.address === `chat-${destination.id}/${relayed.id}` && p.summary === 'inline handoff'));
 
@@ -354,7 +365,7 @@ test('quiet retries keep the original body and tools, and late adapter events ca
     assert.deepEqual(attempts.map((attempt) => [attempt.id, attempt.replyId, attempt.status]), [
       [turn.turnId, prior.id, 'completed'], [first, prior.id, 'canceled'],
     ]);
-    assert.deepEqual(attempts.map((attempt) => attempt.trace?.parts), [[], prior.parts]);
+    assert.deepEqual(attempts.map((attempt) => attempt.trace?.parts), [[], initial!.trace?.parts]);
   }
   await t.close();
 });
@@ -874,8 +885,8 @@ test('an unexpected host exit resumes turns in place with their saved output and
     await wait(() => cards.pending({ topicId: after }).length === 1);
     cards.answer(live.messageId, 'owner', { ask: 'a1', rev: 0, picked: ['yes'] });
     await wait(() => messages.get(live.messageId)?.read.includes(appended.id));
-    const saved = host.runtime.get('store').db.prepare('SELECT trace FROM a2a_turns WHERE id = ?');
-    const checkpoint = () => JSON.parse(saved.get(live.turnId).trace);
+    const { readTurnTrace } = await import('./src/core/turn-traces.ts');
+    const checkpoint = () => readTurnTrace(topics.get(after).dir, live.turnId) ?? [];
     const delta = (text) => host.runtime.emit('instance.event', {
       topicId: after, memberId: ann.id, event: { type: 'text', turn: live.turnId, delta: text },
     });
@@ -887,7 +898,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
     const afterParagraph = checkpoint();
     delta(' tail');
     assert.deepEqual(checkpoint(), afterParagraph);
-    assert.equal(afterParagraph.parts.at(-1).text, 'Complete paragraph\\n\\n');
+    assert.equal(afterParagraph.at(-1).text, 'Complete paragraph\\n\\n');
     assert.equal(a2a.live(after)[0].parts.at(-1).text, 'Complete paragraph\\n\\nLost tail');
     host.runtime.emit('instance.event', {
       topicId: after, memberId: ann.id, event: { type: 'usage', turn: live.turnId,
@@ -911,7 +922,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
       topicId: retrying, memberId: ann.id, event: { turn: retry.turnId, ...event },
     });
     const textParts = (parts) => parts.filter((part) => part.type === 'text').map((part) => part.text);
-    const savedText = () => textParts(JSON.parse(saved.get(retry.turnId).trace).parts);
+    const savedText = () => textParts(readTurnTrace(topics.get(retrying).dir, retry.turnId) ?? []);
     emit({ type: 'text', message: 'tentative-answer', delta: 'NO_' });
     emit({ type: 'tool', phase: 'start', id: 'checkpoint-tool', name: 'Checkpoint tool' });
     assert.deepEqual(savedText(), ['NO_']);
@@ -975,10 +986,12 @@ test('an unexpected host exit resumes turns in place with their saved output and
   const interruptedParts = interruptedRetry!.trace!.parts;
   assert.equal(interruptedRetry!.status, 'failed');
   assert.equal(reply.content, 'First attempt\n\nNO_\n\nR');
-  assert.deepEqual(reply.parts.slice(0, priorParts.length), priorParts);
+  const replyDetail = t.a2a.withReplyDetail(reply);
+  assert.deepEqual(replyDetail.parts.slice(0, priorParts.length), priorParts);
   // The permission prompt from the interrupted attempt closes on startup.
-  assert.deepEqual(reply.parts.slice(priorParts.length).filter((part) => part.type !== 'card'),
+  assert.deepEqual(replyDetail.parts.slice(priorParts.length).filter((part) => part.type !== 'card'),
     interruptedParts.filter((part) => part.type !== 'card'));
+  assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 1 });
   assert.deepEqual(interruptedParts.find((part) => part.type === 'tool'),
     { type: 'tool', status: 'failed', id: 'checkpoint-tool', name: 'Checkpoint tool' });
   assert.ok(interruptedParts.some((part) => part.type === 'reference' && part.summary === 'Checkpoint receipt'));

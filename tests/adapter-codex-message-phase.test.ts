@@ -78,13 +78,15 @@ test('Codex preserves the process of a quiet turn with an independent message or
     assert.equal(turn.replyId, posted?.id);
     assert.equal(posted?.turnId, turn.id);
     assert.deepEqual(posted?.read, [input.id]);
-    const parts = posted?.parts.map((part) => part.type === 'tool' ? part.name : part.type);
+    const parts = turn.trace?.parts.map((part) => part.type === 'tool' ? part.name : part.type);
     if (tool === 'post_message') {
       assert.equal(posted?.content, '夹具独立答复');
       assert.deepEqual(parts?.slice(-2), ['thinking', 'hostlet.post_message']);
+      assert.deepEqual(posted?.steps, { count: 2, tools: 1, failed: 0 });
     } else {
       assert.equal(posted?.content, '');
       assert.deepEqual(parts, ['thinking', 'hostlet.post_to_topic', 'reference']);
+      assert.deepEqual(posted?.steps, { count: 2, tools: 1, failed: 0 });
       const relayed = host.messages.page(destination.id)[0]!;
       assert.match(relayed.content, /夹具跨题交付/);
       const ref = posted?.parts.at(-1);
@@ -102,7 +104,9 @@ test('Codex keeps partial, final and unphased answers including literal NO_REPLY
   const partial = '先给出一项结果。';
   const final = '参考示例\n\n```text\nNO_REPLY\n```\n\n说明中的 `NO_REPLY` 原样保留。';
   assert.equal(finished.channel.at(-1)?.content, partial + '\n\n' + final);
-  assert.deepEqual(finished.channel.at(-1)?.parts.map((part) => part.type), ['thinking', 'text', 'tool', 'text']);
+  assert.deepEqual(finished.channel.at(-1)?.parts.map((part) => part.type), ['text', 'text']);
+  assert.deepEqual(finished.channel.at(-1)?.steps, { count: 2, tools: 1, failed: 0 });
+  assert.deepEqual(finished.turn.trace?.parts.map((part) => part.type), ['thinking', 'text', 'tool', 'text']);
   assert.equal(finished.thinkingDeltas.join(''), '下面核对输出。');
   assert.ok(finished.liveText.includes(partial), 'the partial answer streams as text before the last answer');
   assert.ok(finished.liveText.includes(final), 'the final answer streams with its code block intact');
@@ -129,17 +133,17 @@ test('Codex keeps a partial answer and hides the final control item on successfu
   const host = await testHost();
   t.after(() => host.close());
   const partial = '首项已有结果。';
-  for (const [scenario, parts] of [
-    ['partial-silent-tools', ['text', 'tool']],
-    ['partial-silent-snapshot', ['text']],
+  for (const [scenario, traceParts, dialogue] of [
+    ['partial-silent-tools', ['text', 'tool'], ['text']],
+    ['partial-silent-snapshot', ['text'], ['text']],
   ] as const) {
     const result = await run(host, scenario);
     assert.equal(result.textDeltas.join(''), partial, scenario);
     assert.deepEqual([...new Set(result.liveText)], ['首项', partial], scenario);
     const reply = result.channel.at(-1)!;
     assert.equal(reply.content, partial);
-    assert.deepEqual(reply.parts.map((part) => part.type), parts);
-    assert.deepEqual(result.turn.trace?.parts, reply.parts);
+    assert.deepEqual(reply.parts.map((part) => part.type), dialogue);
+    assert.deepEqual(result.turn.trace?.parts.map((part) => part.type), traceParts);
   }
 
   for (const [scenario, status] of [['partial-silent-failed', 'failed'], ['partial-silent-interrupted', 'canceled']] as const) {

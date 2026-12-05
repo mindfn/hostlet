@@ -101,7 +101,8 @@ for (const count of [1, 2]) {
     const reply = t.messages.get(turn!.replyId)!;
     assert.deepEqual(reply.read, [first.id, ...appended]);
     assert.match(reply.content, /Started the first request\.[\s\S]*Finished on the latest request\./);
-    assert.ok(reply.parts.some((part) => part.type === 'tool' && part.status === 'done'));
+    assert.ok(turn!.trace?.parts.some((part) => part.type === 'tool' && part.status === 'done'));
+    assert.ok((reply.steps?.tools ?? 0) >= 1);
     assert.equal(events.filter((event) => event.type === 'turn_end').length, 1);
     await checkUsageSummary(t.host.url, topic, [turn!]);
   });
@@ -119,7 +120,8 @@ test('agy cancels the superseding request and keeps the first segment usage', as
   assert.equal(turn!.status, 'canceled');
   assert.equal(turn!.usage?.inputTokens, 125);
   assert.equal(turn!.usage?.outputTokens, 10);
-  assert.ok(t.messages.get(turn!.replyId)!.parts.some((part) => part.type === 'tool' && part.status === 'failed'));
+  assert.ok(turn!.trace?.parts.some((part) => part.type === 'tool' && part.status === 'failed'));
+  assert.ok((t.messages.get(turn!.replyId)!.steps?.failed ?? 0) >= 1);
   assert.deepEqual(events.filter((event) => event.type === 'turn_end'), [{ type: 'turn_end', turn: turn!.id, outcome: 'canceled' }]);
 });
 
@@ -311,7 +313,9 @@ test('ACP permission requests expose tool facts to a person and auto-allow repli
   await until(() => t.a2a.turns(auto.id)[0]?.status === 'completed', 'the peer to receive the allow option');
   const reply = t.messages.page(auto.id).at(-1)!;
   assert.equal(reply.content, 'permission: once', 'the first option the peer supplied was a rejection');
-  assert.deepEqual(reply.parts.map((part) => part.type), ['tool', 'text']);
+  assert.deepEqual(reply.parts.map((part) => part.type), ['text']);
+  assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 0 });
+  assert.deepEqual(t.a2a.turns(auto.id)[0]?.trace?.parts.map((part) => part.type), ['tool', 'text']);
   await t.close();
 });
 
@@ -475,9 +479,10 @@ for (const partial of [false, true]) {
       const prefix = partial ? '## Review\nThe change at pages.js#L\n' : '';
       assert.equal(reply.content, `${prefix}⚠ ${warning}`);
       assert.deepEqual(reply.terminal, { status: 'failed', reason });
-      assert.deepEqual(reply.parts.find((part) => part.type === 'tool'), {
+      assert.deepEqual(failed!.trace?.parts.find((part) => part.type === 'tool'), {
         type: 'tool', id: 'read-checkpoint', name: 'Read checkpoint', status: 'done', output: 'checkpoint read',
       });
+      assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 0 });
 
       const oldPid = partial ? outside.kept()[failed!.sessionId!]!.held : t.instances.list()[0]?.pid;
       assert.ok(oldPid);
@@ -596,7 +601,7 @@ test('agy leaves model quotes of a client diagnostic completed, including after 
     assert.equal(quoted!.error, null);
     const reply = t.messages.get(quoted!.replyId)!;
     assert.ok(reply.content.endsWith(executorWarning));
-    assert.ok(reply.parts.some((part) => part.type === 'tool' && part.status === 'done'));
+    assert.ok(quoted!.trace?.parts.some((part) => part.type === 'tool' && part.status === 'done'));
     assert.ok(quoted!.usage?.inputTokens);
 
     t.say(topic.id, `${mention('gemini')}\n!agy-recover-tool-failure`);
@@ -604,7 +609,7 @@ test('agy leaves model quotes of a client diagnostic completed, including after 
     const [recovered] = turns();
     assert.equal(recovered!.status, 'completed');
     assert.equal(recovered!.error, null);
-    assert.ok(t.messages.get(recovered!.replyId)!.parts.some((part) => part.type === 'tool' && part.status === 'failed'));
+    assert.ok(recovered!.trace?.parts.some((part) => part.type === 'tool' && part.status === 'failed'));
 
     t.say(topic.id, `${mention('gemini')}\n!agy-executor-without-log`);
     await until(() => turns().length === controls.length + 4 && !!turns()[0]?.endedAt, 'a new error step without a matching log entry');
