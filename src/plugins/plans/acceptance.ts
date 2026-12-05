@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { array, object } from 'hostlet/sdk';
+import { array, object, OWNER_ID } from 'hostlet/sdk';
 import type { Schema } from 'hostlet/sdk';
 
 /** Built-in plugin that serves the live console static files from disk. */
@@ -223,6 +223,7 @@ export function checkAcceptance(
   if (!before) throw new Error(`没有这一项验收：${input.id}`);
   if (input.state === 'passed' && before.by === 'owner' && !who.owner) throw new Error('机主验的项只有机主能记为通过');
   if (input.state === 'passed' && before.by === 'member' && !who.owner && who.id === who.assignee) throw new Error('成员验的项要由跟进成员以外的成员验');
+  if (!who.owner && ownerPassed(before)) throw new Error(OWNER_PASSED_GUARD);
   const evidence = [...new Set([...(before.evidence ?? []), ...(input.evidence ?? []).map((one) => one.trim()).filter(Boolean)])];
   const note = input.note?.trim();
   const item: Acceptance = {
@@ -230,8 +231,8 @@ export function checkAcceptance(
     ...(input.state === 'pending' ? { checked: undefined } : { checked: { by: who.id, at, ...(input.on ?? runningFor(running, before.target)), ...(note ? { note } : {}) } }),
   };
   if (!item.checked) delete item.checked;
-  if (input.state === 'passed' && before.target && input.on && !current(item, running)) {
-    throw new Error(`验收环境与 ${targetText(before.target)} 当前运行版本不符。期望 on 为 ${JSON.stringify(runningFor(running, before.target))}；省略 on 会自动填写。在别处验的结果请写进 evidence 或 note，state 保持 pending`);
+  if (input.state !== 'pending' && before.target && input.on && !current(item, running)) {
+    throw new Error(`验收环境与 ${targetText(before.target)} 当前运行版本不符。期望 on 为 ${JSON.stringify(runningFor(running, before.target))}；省略 on 会自动填写。在别处验的结果请写进 evidence 或 note`);
   }
   return { items: items.map((one) => one.id === item.id ? item : one), item };
 }
@@ -268,17 +269,27 @@ export const effective = (item: Acceptance, running: Running): AcceptanceState =
 export const unmet = (items: readonly Acceptance[] = [], running?: Running) => items.filter((item) => running ? !counts(item, running) : item.state !== 'passed');
 
 /**
- * Owner items the owner has already passed are the owner's: a member may not drop one, change what it asks or who
- * checks it. Owner items still pending or failed may be corrected or dropped by the member following the plan —
- * the trail says who did, so the owner can audit.
+ * An owner item the owner has passed stays protected even when a stale deployment version sends it back to pending:
+ * the automatic reset keeps the check record, so the pass is still the owner's. Owner-failed means the owner has
+ * un-passed it and the item is in play again.
  */
-export function guardOwnerItems(before: readonly Acceptance[] = [], after: readonly Acceptance[], owner: boolean) {
-  if (owner) return;
-  for (const item of before.filter((one) => one.by === 'owner' && one.state === 'passed')) {
+export const ownerPassed = (item: Acceptance) => item.by === 'owner' && item.checked?.by === OWNER_ID && item.state !== 'failed';
+/** Shared wording: editing the list and recording a check result guard the same owner pass. */
+export const OWNER_PASSED_GUARD = '机主已验通过的项只有机主能改动';
+
+/**
+ * The owner's items are the owner's: a member who does not follow the plan may not drop an owner item, change what it
+ * asks or who checks it. The follower may correct or drop an owner item the owner has not passed — the trail says who
+ * did, so the owner can audit — but not one the owner passed.
+ */
+export function guardOwnerItems(before: readonly Acceptance[] = [], after: readonly Acceptance[], who: { owner: boolean; follower: boolean }) {
+  if (who.owner) return;
+  for (const item of before.filter((one) => one.by === 'owner')) {
     const kept = after.find((one) => one.id === item.id);
-    if (!kept || kept.by !== 'owner' || kept.entry !== item.entry || kept.action !== item.action || kept.result !== item.result || !sameTarget(kept.target, item.target)) {
-      throw new Error('机主已验通过的项只有机主能删除或修改');
-    }
+    const touched = !kept || kept.by !== 'owner' || kept.entry !== item.entry || kept.action !== item.action || kept.result !== item.result || !sameTarget(kept.target, item.target);
+    if (!touched) continue;
+    if (!who.follower) throw new Error('机主验的项只有机主能删除或修改');
+    if (ownerPassed(item)) throw new Error(OWNER_PASSED_GUARD);
   }
 }
 

@@ -1737,6 +1737,37 @@ test('acceptance items keep their result while unchanged, and a pass on another 
   assert.deepEqual([staleChecks(built, at('ccc')).length, unmet(built, at('ccc')).length], [0, 0], 'a build item stands by the commit it was checked at');
 });
 
+test('an owner pass survives a stale reset as protected, and a wrong manual on is rejected for failed too', async () => {
+  const { withAcceptance, checkAcceptance, guardOwnerItems, staleChecks } = await import('../src/plugins/plans/acceptance.ts');
+  const at = (commit: string, plugins: Record<string, string> = {}) => ({ host: 'h', commit, plugins });
+  const items = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'owner', target: { host: 'h' } }], () => 'acc_1', at('aaa')).items;
+  const passed = checkAcceptance(items, { id: 'acc_1', state: 'passed' }, { id: 'owner', owner: true }, at('aaa')).items;
+  // The deployment version moves on: the automatic reset keeps the owner's check record and only flips the state.
+  const stale = staleChecks(passed, at('bbb'));
+  assert.equal(stale.length, 1);
+  const reset = passed.map((item) => stale.some((one) => one.id === item.id) ? { ...item, state: 'pending' as const } : item);
+  assert.equal(reset[0]!.checked?.by, 'owner', 'the reset keeps the owner pass record');
+  // The follower may neither edit nor drop it, and no member check result sticks on it.
+  assert.throws(() => guardOwnerItems(reset, [{ ...reset[0]!, result: 'changed' }], { owner: false, follower: true }), /机主已验通过的项只有机主能改动/);
+  assert.throws(() => guardOwnerItems(reset, [], { owner: false, follower: true }), /机主已验通过的项只有机主能改动/);
+  assert.throws(() => checkAcceptance(reset, { id: 'acc_1', state: 'pending' }, { id: 'mem', owner: false }, at('bbb')), /机主已验通过的项只有机主能改动/);
+  assert.throws(() => checkAcceptance(reset, { id: 'acc_1', state: 'failed' }, { id: 'mem', owner: false }, at('bbb')), /机主已验通过的项只有机主能改动/);
+
+  // A manual on that does not match the target's running version is rejected with the expected value, for failed as for passed.
+  const plain = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'self', target: { host: 'h' } }], () => 'acc_9', at('aaa')).items;
+  for (const state of ['failed', 'passed'] as const) {
+    let message = '';
+    try {
+      checkAcceptance(plain, { id: 'acc_9', state, on: { host: 'h', commit: 'zzz' } }, { id: 'mem', owner: false }, at('aaa'));
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    assert.match(message, /期望 on 为 .*"commit":"aaa"/, `${state} with a wrong manual on is rejected with the expected value`);
+  }
+  const fine = checkAcceptance(plain, { id: 'acc_9', state: 'failed', on: { host: 'h', commit: 'aaa' } }, { id: 'mem', owner: false }, at('aaa')).items;
+  assert.equal(fine[0]!.state, 'failed', 'a correct manual on is accepted');
+});
+
 test('a failed reply to an idle reminder marks the plan blocked and never infers waiting on the caller', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
@@ -2459,12 +2490,60 @@ test('a re-assignment names the earlier follow-up so the new assignee does not r
   assert.match(second.content, /- 此前跟进：Ann，最近交办 \[交办\]\(#chat-.*\)；先读原楼和最近交单再动手，避免重做。/);
 });
 
+test('a re-assignment links the follower’s latest reply only when the new assignee can see it', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const handoffs = () => t.messages.page(work.id).filter((m) => m.content.startsWith('开始做一条规划'));
+  const start = async (title: string) => {
+    const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home) })).body;
+    const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    // The handoff itself is never answered: the one work reply below is the follower's only turn.
+    t.a2a.markRead(work.id, ann.id, res.body.jump.url.split('/')[1]);
+    return noted.id as string;
+  };
+  const oneReply = async (planId: string, visibility?: string[]) => {
+    t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${planId} 的进展整理一下`, ...(visibility ? { visibility } : {}) });
+    const before = t.a2a.turns(work.id).filter((turn) => turn.memberId === ann.id).length;
+    t.a2a.hold(false);
+    await until(() => t.a2a.turns(work.id).filter((turn) => turn.memberId === ann.id).length > before, 'Ann to answer');
+    await idle(t, work.id);
+    t.a2a.hold(true);
+  };
+
+  // A reply the recipient can read: the transfer handoff links it as the latest progress.
+  const first = await start('Visible progress');
+  await oneReply(first);
+  const transferred = await api(t, 'PATCH', '/api/plans/' + first, { member: pat.id });
+  assert.equal(transferred.status, 200, JSON.stringify(transferred.body));
+  const reply = t.messages.page(work.id).find((m) => m.from.id === ann.id)!;
+  assert.ok(reply, 'Ann’s echo reply is there');
+  assert.match(handoffs().at(-1)!.content, new RegExp(`最近进展 \\[进展\\]\\(#chat-${work.id}/${reply.id}\\)`), handoffs().at(-1)!.content);
+
+  // The same kind of reply invisible to the recipient: the line stays but no link is attached.
+  const second = await start('Hidden progress');
+  await oneReply(second, [ann.id]);
+  const hidden = t.messages.forMember(ann.id).page(work.id).filter((m) => m.from.id === ann.id).at(-1)!;
+  assert.ok(hidden.content.includes(second), 'the reply is about the second plan');
+  assert.deepEqual(hidden.visibility, [ann.id], 'the reply keeps the restricted visibility');
+  const transferred2 = await api(t, 'PATCH', '/api/plans/' + second, { member: pat.id });
+  assert.equal(transferred2.status, 200, JSON.stringify(transferred2.body));
+  const line = handoffs().at(-1)!.content;
+  assert.match(line, /此前跟进/);
+  assert.ok(!line.includes('最近进展'), line);
+});
+
 test('members can correct or drop owner acceptance items the owner has not passed, but passed ones stay protected', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   t.a2a.hold(true);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const items = [
     { entry: 'one', action: 'open', result: 'first', by: 'owner' },
     { entry: 'two', action: 'open', result: 'second', by: 'owner' },
@@ -2478,6 +2557,10 @@ test('members can correct or drop owner acceptance items the owner has not passe
     { ...items[0], id: one, ...(change?.result ? { result: change.result } : {}) },
     ...(change?.dropSecond ? [] : [{ ...items[1], id: two }]),
   ];
+  // A member who does not follow the plan may neither correct nor drop even an unpassed owner item.
+  const asPat = (body: Record<string, unknown>) => tool(t, work.id, pat.id, 'plans', 'plan_set', { id: noted.id, ...body });
+  assert.match(await asPat({ acceptance: wholeList({ result: 'pat edit' }) }), /机主验的项只有机主能删除或修改/);
+  assert.match(await asPat({ acceptance: wholeList({ dropSecond: true }) }), /机主验的项只有机主能删除或修改/);
   // An unpassed owner item may be corrected by the following member: it goes back to pending and the trail says who.
   const corrected = await set({ acceptance: wholeList({ result: 'first, exactly' }) });
   assert.ok(!/只有机主/.test(corrected), corrected);
@@ -2489,8 +2572,11 @@ test('members can correct or drop owner acceptance items the owner has not passe
   assert.match(editStep.why, /改了标准，退回待验/);
   // Once the owner passes it, a member may neither change nor drop it.
   assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: one, state: 'passed' } })).status, 200);
-  assert.match(await set({ acceptance: wholeList({ result: 'first, differently' }) }), /机主已验通过的项只有机主能删除或修改/);
-  assert.match(await set({ acceptance: [{ ...items[1], id: two }] }), /机主已验通过的项只有机主能删除或修改/);
+  assert.match(await set({ acceptance: wholeList({ result: 'first, differently' }) }), /机主已验通过的项只有机主能改动/);
+  assert.match(await set({ acceptance: [{ ...items[1], id: two }] }), /机主已验通过的项只有机主能改动/);
+  // Nor may a member record any check result on it: sending it back to pending or marking it failed are both rejected.
+  assert.match(await set({ check: { id: one, state: 'pending' } }), /机主已验通过的项只有机主能改动/);
+  assert.match(await set({ check: { id: one, state: 'failed' } }), /机主已验通过的项只有机主能改动/);
   // The still-unpassed second item may be dropped, and the trail says who dropped it.
   const dropped = await set({ acceptance: wholeList({ dropSecond: true }).map((item) => ({ ...item, result: 'first, exactly' })) });
   assert.ok(!/只有机主/.test(dropped), dropped);

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, parseIsoTime, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, latestWork, parseIsoTime, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
@@ -840,10 +840,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       // What earlier rounds already did on this plan: the new assignee reads them instead of redoing them.
       const startedBefore = plan.trail.findLast((step) => step.what === 'started' && (step.assignee || step.where));
-      const progress = startedBefore && plan.trail.findLast((step) => step.at > startedBefore.at && step.where
-        && (step.what === 'checked' || step.what === 'waiting' || step.what === 'continued'));
+      // The same progress the board would point at, seen with the recipient's access: no link what they cannot read.
+      const progress = startedBefore ? latestWork(ctx.runtime, plan, memberId ?? OWNER_ID) : undefined;
       const followup = startedBefore
-        ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${startedBefore.where ? `，最近交办 ${link('交办', startedBefore.where)}` : ''}${progress ? `，最近进展 ${link('进展', progress.where!)}` : ''}；先读原楼和最近交单再动手，避免重做。`
+        ? `- 此前跟进：${startedBefore.assignee ? nameOf(startedBefore.assignee) : '未知成员'}${startedBefore.where ? `，最近交办 ${link('交办', startedBefore.where)}` : ''}${progress?.reply ? `，最近进展 ${link('进展', address.message(progress.reply.topicId, progress.reply.id))}` : ''}；先读原楼和最近交单再动手，避免重做。`
         : undefined;
       return {
         from,
@@ -1056,13 +1056,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (args.acceptance !== undefined) {
           if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要改验收清单，先改回记着或在做');
           const { items, changed } = args.acceptance ? withAcceptance(plan.acceptance, args.acceptance, () => newId('acc'), running) : { items: [], changed: [] };
-          guardOwnerItems(plan.acceptance, items, step.by === OWNER_ID);
+          const follower = step.by !== OWNER_ID && step.by === assigneeOf(ctx.runtime, plan);
+          guardOwnerItems(plan.acceptance, items, { owner: step.by === OWNER_ID, follower });
           if (items.length) next.acceptance = items;
           else delete next.acceptance;
           // A changed criterion is checked again: the trail says which and that it went back to pending.
           for (const item of changed) next.trail.push({ ...step, what: 'checked', why: `改了标准，退回待验：${acceptanceLine(item)}` });
-          // A member dropping owner items is allowed while they are unpassed, and the trail says who dropped which.
-          if (step.by !== OWNER_ID) {
+          // The follower dropping owner items is allowed while they are unpassed, and the trail says who dropped which.
+          if (follower) {
             for (const item of (plan.acceptance ?? []).filter((one) => one.by === 'owner' && !items.some((kept) => kept.id === one.id))) {
               next.trail.push({ ...step, what: 'checked', why: `删除验收项：${acceptanceLine(item)}` });
             }
