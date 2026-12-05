@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaeky6fbb18a5d2",
+  "plan": "plan_mxadzglk28567cb7",
+  "commit": "50697ff0e58cba1a5afa7a9208b091726e5a5028",
+  "intent": "3180c67aee2b53d2b25781e7",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796474719902,
+      "turnId": "turn_mxaekyj757ca3670",
+      "approved": true,
+      "text": "独立复核 50697ff0 通过：核验了首行 @handle 发起人着色与显式 to/tell/targets 零误投递、备注置顶及状态/命令/输出排版、triggerMessage 对静默/私有/跨题/删除/移楼来源的边界处理、console/app/pages.js 以 threadable===false 语义保留相邻和楼主来源引用，以及 console/pdl/engine/units.js 延迟提交 plannedContainers 修复并发整页重绘丢失正文的根因。已复看运行/终态真实截图并独立跑过 typecheck 及 background/pdl-row-recompute/console-navigation/tools 共 355/355 通过，接下来经 merge-loop.sh --prepare 跑全量测试与空目录试启后合入 main。",
+      "values": {
+        "tests": "passed",
+        "highlight": "定位并修复 units.js 丢弃行补丁时提前污染嵌套 ROW_UNITS 缓存的并发重绘缺陷，同时在前端以 m.threadable === false 语义保留通知卡片的来源引用而非硬编码插件名"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1268",
+    "ℹ pass 1267",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
