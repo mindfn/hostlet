@@ -202,6 +202,36 @@ function hlPluginSelect(id, context) {
     if (PLUG_INDEX.get(view.plugin) === registration && HL.topic === topic && hlViewShown(id)) registration.ui?.select?.(id, context);
   });
 }
+/* Per-plugin reactive version store and message-level invalidation for incremental Tier 1 / Tier 2 rendering. */
+const HL_PLUGIN_VER = pdlKeyed('plugin');
+const HL_MSG_PLUGIN_VER = new Map();
+const HL_PLUGIN_TOPIC_WATCHERS = new Set();
+let hlPluginLastTopicId = '';
+function hlMsgPluginVer(topicId, mid) {
+  return HL_MSG_PLUGIN_VER.get(String(topicId || '') + '\u0000' + String(mid || '')) || 0;
+}
+function hlTouchMsgPlugin(topicId, mid) {
+  if (!topicId || !mid) return;
+  const k = String(topicId) + '\u0000' + String(mid);
+  HL_MSG_PLUGIN_VER.set(k, (HL_MSG_PLUGIN_VER.get(k) || 0) + 1);
+  if (HL.topic && HL.topic.id === topicId && typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+}
+function hlPluginTopicSnapshot() {
+  const t = HL.topic;
+  if (!t) return null;
+  const info = hlTopic(t.id);
+  return {
+    id: t.id,
+    title: info?.title || '',
+    archived: info?.archivedAt != null,
+    dir: info?.dir || '',
+    path: info?.path || '',
+    refs: info?.refs ? info.refs.slice() : [],
+    tags: info?.tags ? info.tags.slice() : [],
+    parentId: info?.parentId ?? null,
+    chatView: t.chatView || '',
+  };
+}
 /* An enabled plug-in's companion module is trusted code, like its host entry point. It owns its bindings and their lifetime. */
 function hlPluginBind(pk, registration, module) {
   const controller = new AbortController(), unbind = [], key = function (name) { return 'plugin:' + pk + '/' + name; };
@@ -216,7 +246,52 @@ function hlPluginBind(pk, registration, module) {
   };
   const ui = module.default({
     key: key, revision: registration.revision, signal: controller.signal, request: request, shown: hlViewShown, io: hlIoOn,
-    t: t, tText: tcText, lang: function () { return S.lang; },
+    t: t, tText: tcText, tc: function () { return tc.apply(null, arguments); }, lang: function () { return S.lang; },
+    render: function (scope) {
+      if (controller.signal.aborted) return;
+      HL_PLUGIN_VER.touch(scope ? pk + ':' + scope : pk);
+      render(true);
+    },
+    touchMessage: function (topicId, mid) {
+      if (controller.signal.aborted) return;
+      hlTouchMsgPlugin(topicId, mid);
+      if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
+    },
+    topic: hlPluginTopicSnapshot,
+    topicById: function (id) { return id ? (hlTopic(id) || null) : null; },
+    topics: function () { return HL.topics instanceof Map ? Array.from(HL.topics.values()) : Array.isArray(HL.topics) ? HL.topics.slice() : []; },
+    member: function (id) { return id ? (hlMember(id) || null) : null; },
+    members: function () { return Array.isArray(HL.members) ? HL.members.slice() : []; },
+    owner: function () { return HL.owner || null; },
+    route: function () { return { route: S.route, tab: S.panel || null, topicId: plugTopicId() || null }; },
+    go: function (address) { if (!controller.signal.aborted && typeof A.hlGo === 'function') A.hlGo({ a: address }); },
+    open: function (page, args) { if (!controller.signal.aborted) go(page, args || {}); },
+    icon: function (name, size) { return icon(name, size); },
+    save: function (promise) {
+      if (controller.signal.aborted) {
+        if (promise && typeof promise.catch === 'function') promise.catch(function () {});
+        return false;
+      }
+      if (!promise || typeof promise.then !== 'function') return false;
+      const opened = S.dialog;
+      Promise.resolve(promise).then(function () {
+        if (controller.signal.aborted || S.dialog !== opened) return;
+        S.dialog = null;
+        render(true);
+      }, function (e) {
+        if (controller.signal.aborted || S.dialog !== opened) return;
+        if (typeof dlgError === 'function') dlgError(String((e && e.message) || e));
+      });
+      return false;
+    },
+    onTopicChange: function (fn) {
+      if (typeof fn !== 'function' || controller.signal.aborted) return function () {};
+      const entry = { fn: fn, signal: controller.signal };
+      HL_PLUGIN_TOPIC_WATCHERS.add(entry);
+      const release = function () { HL_PLUGIN_TOPIC_WATCHERS.delete(entry); };
+      unbind.push(release);
+      return release;
+    },
     pickFileSources: function (options) { return hlPickFileSources(options, controller.signal); },
     refreshDraftPreview: hlPaintActiveDraft,
     addDraftAttachment(input, attachment) {
@@ -256,7 +331,16 @@ function hlPluginBind(pk, registration, module) {
     }
   });
   registration.ui = ui;
-  [[VM, ui.models], [WHEN, ui.conditions], [A, ui.actions], [INPUTS, ui.inputs], [CHANGES, ui.changes]].forEach(function ([target, bindings]) {
+  Object.entries(ui.models || {}).forEach(function ([id, fn]) {
+    const name = key(id);
+    VM[name] = function () {
+      HL_PLUGIN_VER.get(pk);
+      HL_PLUGIN_VER.get(pk + ':' + id);
+      return fn.apply(this, arguments);
+    };
+    unbind.push(function () { delete VM[name]; });
+  });
+  [[WHEN, ui.conditions], [A, ui.actions], [INPUTS, ui.inputs], [CHANGES, ui.changes]].forEach(function ([target, bindings]) {
     Object.entries(bindings || {}).forEach(function ([id, fn]) {
       const name = key(id);
       target[name] = fn;
@@ -284,7 +368,19 @@ async function hlMountPlugin(pk, source) {
   if (PLUG_INDEX.get(pk) === registration) hlPluginBind(pk, registration, module);
 }
 ENGINE_PARTS.pluginMount = hlMountPlugin;
-onRender(function () { PLUG_INDEX.forEach(function (registration) { registration.ui?.update?.(); }); });
+onRender(function () {
+  const nextTopicId = plugTopicId();
+  if (nextTopicId !== hlPluginLastTopicId) {
+    const prevTopicId = hlPluginLastTopicId;
+    hlPluginLastTopicId = nextTopicId;
+    HL_PLUGIN_TOPIC_WATCHERS.forEach(function (entry) {
+      if (!entry.signal.aborted) {
+        try { entry.fn(nextTopicId || null, prevTopicId || null); } catch (e) { console.error(e); }
+      }
+    });
+  }
+  PLUG_INDEX.forEach(function (registration) { registration.ui?.update?.(); });
+});
 
 function hlPluginDraftPreview(input) {
   for (const registration of PLUG_INDEX.values()) {

@@ -198,7 +198,7 @@ function pdlFrameOf(b, sc, root) {
 }
 function pdlViewOf(id, root) {
   const v = pdlLoc(PDL_VIEWS[id]); if (!v || !root) return '';
-  if (v.plugin) pdlPluginNeed(v.plugin);
+  if (v.plugin) { pdlPluginNeed(v.plugin); if (!v.blocks && v.type !== 'frame') return ''; }
   root = pdlSourceOf(v, root);
   if (v.inputVm && v.vm) root = Object.assign({}, root, vmRead(v.vm, root) || {});   /* 显式数据的共享视图可以声明 inputVm：视图模型把这份输入整理成组件模型 */
   const prev = PV.viewId; PV.viewId = id;
@@ -244,11 +244,16 @@ function pdlViewDraw(id, load0) {
     return '<div class="vw-view' + (v.page ? ' page' + (typeof v.page === 'string' ? ' vw-page-' + v.page : '') : '') + (v.readonly ? ' readonly' : '') + '" data-view="' + id + '">' + body + '</div>';
   } finally { if (v.readonly) PV.ro--; if (placed) BACK.placed--; PV.viewId = prevId; PV.said = prevSaid; PV.inGroup = prevInGroup; }
 }
-function pdlView(id) {
+function pdlView(id, siteKey) {
   const load0 = PV.load || '';
   PV.load = '';
-  const key = 'view:' + id + '@' + (PV.region || '') + ':' + (PV.tabKey || '');
-  if (typeof ctLeaf !== 'function' || CT_UP.indexOf(key) >= 0) return pdlViewDraw(id, load0);
+  const base = 'view:' + id + '@' + (PV.region || '') + ':' + (PV.tabKey || '') + (siteKey ? '#' + siteKey : '');
+  let key = base;
+  if (typeof CT_SEEN !== 'undefined' && CT_SEEN) {
+    let n = 1;
+    while (CT_SEEN.has(key)) key = base + '~' + (++n);
+  }
+  if (typeof ctLeaf !== 'function' || CT_UP.some(function (u) { return u === base || u.indexOf(base + '~') === 0; })) return pdlViewDraw(id, load0);
   const sig = (S.route || '') + '|' + (S.thread || '') + '|' + load0 + '|' + (NAV_CTX ? NAV_CTX.id : '') + '|' + (PV.inGroup ? 1 : 0);
   return ctLeaf(key, sig, () => ENGINE_PARTS.spans || ENGINE_PARTS.measurements
     ? span('pdl.container', { route: S.route, container: id }, () => pdlViewDraw(id, load0)) : pdlViewDraw(id, load0));

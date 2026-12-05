@@ -373,6 +373,8 @@ function hasMark(el) {
   for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 8 && n.data.indexOf(PK) === 0) return true;
   return false;
 }
+const ATTR_KEEP = [];
+function attrKeep(fn) { ATTR_KEEP.push(fn); }
 /* 属性照新的一版抄，不换元素；运行时锚点名仍由进树机制维护，不因局部更新消失。 */
 function syncAttrs(live, next) {
   const cursor = live.style.cursor;   /* 边缘拖动的光标由当前指针维护，内容更新不清掉它。 */
@@ -382,6 +384,7 @@ function syncAttrs(live, next) {
     next.style.setProperty('--drag-x', live.style.getPropertyValue('--drag-x'));
     next.style.setProperty('--drag-y', live.style.getPropertyValue('--drag-y'));
   }
+  for (let k = 0; k < ATTR_KEEP.length; k++) ATTR_KEEP[k](live, next);
   const keepValue = live.tagName === 'INPUT' && live === document.activeElement && live.value === (next.getAttribute('value') || '');   /* value 属性也会写 defaultValue */
   let i, a;
   for (i = 0; i < next.attributes.length; i++) { a = next.attributes[i]; if (!(keepValue && a.name === 'value') && live.getAttribute(a.name) !== a.value) live.setAttribute(a.name, a.value); }
@@ -420,6 +423,7 @@ function kidKey(n) {
   if (n.nodeType !== 1) return null;
   if (n.dataset.uk) return 'uk:' + n.dataset.uk;
   if (n.dataset.layer) return 'layer:' + n.dataset.layer + '|' + (n.dataset.lc || '');
+  if (n.dataset.pv) return 'pv:' + n.dataset.pv;
   if (n.dataset.view) return 'view:' + n.dataset.view;
   const id = nodeId(n); return id ? 'id:' + id : null;
 }

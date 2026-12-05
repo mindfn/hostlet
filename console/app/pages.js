@@ -1276,6 +1276,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   return [
     t.id, plan.archived, plan.canCompose, S.lang, HL_MEMBERS_VER, HL_OWNER_VER,
     hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted, job?.startedAt, job?.status, job?.readyAt,
+    typeof hlMsgPluginVer === 'function' ? hlMsgPluginVer(t.id, m.id) : 0,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
