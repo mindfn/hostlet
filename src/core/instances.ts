@@ -385,6 +385,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       }
     }
     const handles = new Map<string, Handle>();
+    const externalMcpStarts = new Map<string, Map<string, string>>();
     const metricsByPair = new Map<string, StartInputMetrics>();
     const metricsByPlugin = new Map<string, SessionInitPluginMetric & { at: number }>();
     let latestMetrics: StartInputMetrics | undefined;
@@ -880,11 +881,15 @@ export const instancesPlugin = (home: Home): Plugin => ({
               const diffs = prevFp ? DIMENSIONS.filter((dim) => prevFp[dim] !== collected!.fingerprints[dim]) : [...DIMENSIONS];
               if (diffs.length) Object.assign(startInput, { changed: diffs });
             }
-            const mcp = Object.fromEntries(startInput.mcpServers.filter((server) => server.external)
+            const currentMcp = new Map(startInput.mcpServers.filter((server) => server.external)
               .map((server) => [server.name, digest(stableServer(server))]));
+            const previousMcp = externalMcpStarts.get(k);
+            const mcpChanged = previousMcp ? [...new Set([...previousMcp.keys(), ...currentMcp.keys()])]
+              .filter((name) => previousMcp.get(name) !== currentMcp.get(name)).sort((a, b) => a.localeCompare(b)) : [];
             handle.sessionId = await handle.instance.start(startInput);
             if (handles.get(k) !== handle) throw new Error('实例已停止');
-            handle.refreshed = { continued: sessionId !== undefined, mcp };
+            externalMcpStarts.set(k, currentMcp);
+            handle.refreshed = { continued: sessionId !== undefined, mcpChanged };
             if (!handle.sealed) saveSession(topicId, memberId, handle.sessionId);
             return handle;
           } catch (error) {

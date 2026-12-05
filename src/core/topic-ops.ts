@@ -120,9 +120,11 @@ export function topicOps(ctx: Ctx): void {
   };
   const nameOf = (id: string) => ctx.get('members').get(id)?.name ?? id;
   const parentOf = (value: string | null | undefined): string | null | undefined => (value === undefined ? undefined : value === null || value === ROOT || value === '' ? null : value);
+  const cleanCapText = (value: string) => value.replace(/\s+/g, ' ').trim();
+  const foldCapText = (value: string) => cleanCapText(value).normalize('NFKC').toUpperCase();
   const capMatches = (cap: Awaited<ReturnType<typeof topics.pluginCaps>>[number], query: string) => {
-    const text = [cap.id, cap.title, cap.about, cap.group, ...(cap.labels ?? [])].filter(Boolean).join('\n').toLowerCase();
-    return query.toLowerCase().split(/\s+/).every((term) => text.includes(term));
+    const text = foldCapText([cap.id, cap.title, cap.about, cap.group, ...(cap.labels ?? [])].filter(Boolean).join('\n'));
+    return foldCapText(query).split(' ').every((term) => text.includes(term));
   };
   const capsOf = async (id: string, query?: string) => {
     const contributed = (await ctx.runtime.serial('topic.caps', { topicId: id, ...(query ? { query } : {}) })).flat().filter((cap) => !cap.id.startsWith('plugin:'));
@@ -140,7 +142,10 @@ export function topicOps(ctx: Ctx): void {
   ]);
   const only = (a: Map<string, string>, b: Map<string, string>) =>
     [...a].filter(([key]) => !b.has(key)).map(([, label]) => label);
-  const shortText = (text: string) => [...text].length > 80 ? [...text].slice(0, 79).join('') + '…' : text;
+  const shortText = (text: string) => {
+    const clean = cleanCapText(text);
+    return [...clean].length > 80 ? [...clean].slice(0, 79).join('') + '…' : clean;
+  };
   const capText = (cap: Awaited<ReturnType<typeof capsOf>>[number]) =>
     shortText(cap.labels?.length ? `${cap.title}(${cap.labels.join('/')})` : cap.title);
   const disabledText = async (id: string) => {
@@ -148,7 +153,7 @@ export function topicOps(ctx: Ctx): void {
     if (!caps.length) return undefined;
     const first = caps.find((cap) => enableOf(cap));
     const action = first && enableOf(first);
-    const querySource = first?.title || first?.id || '';
+    const querySource = cleanCapText(first?.title || first?.id || '');
     const queryText = (query: string) => `；查找 topics.caps({query:${JSON.stringify(query)}})`;
     const actionText = action ? `，启用 ${action.op}(${JSON.stringify(action.args)})` : '';
     const remainingText = (remaining: number) => remaining ? `、另有 ${remaining} 项` : '';

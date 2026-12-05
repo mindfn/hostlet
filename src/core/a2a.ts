@@ -1527,7 +1527,12 @@ export const a2aPlugin: Plugin = {
       sendTurn(live, async (refreshed) => {
         // Loading a saved session can fail or a StartInput change can require a new session before delivery.
         const changed = instances.session(topicId, member.id) !== sessionId || instances.opening(topicId, member.id) !== opening;
-        if (mode === 'continue' && !changed) return instruction('，请接着刚才中断的地方继续完成，不要重复已经完成的部分。');
+        if (mode === 'continue' && !changed) {
+          const note = instruction('，请接着刚才中断的地方继续完成，不要重复已经完成的部分。');
+          if (!refreshed) return note;
+          return compose({ topicId, member, messages: [], addressed: [], opening: false, append: false,
+            reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] }, note, refreshed });
+        }
         const sceneNeeded = opening || changed;
         if (!prepare || withScene !== sceneNeeded) {
           const { batch, before, floor, usedSlots, usedChars, openingHead, omitted = [], ...given } = window(sceneNeeded);

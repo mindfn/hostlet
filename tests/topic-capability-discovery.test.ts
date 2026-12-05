@@ -155,6 +155,41 @@ test('opening capability index keeps long MCP names searchable within the charac
   assert.ok(found.some((cap) => cap.id === `mcp:${name}`));
 });
 
+test('opening capability index folds whitespace in display text', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const topic = lab.topics.create({ title: 'Multiline labels' });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  await lab.host.runtime.load({
+    name: 'fixture-multiline', title: '旅行规划', topicSwitch: { default: false, labels: ['行程\n路线', '地图'] }, start() {},
+  });
+  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const line = context.find((part) => part.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  assert.equal(line.split('\n').length, 1);
+  assert.match(line, /旅行规划\(行程 路线\/地图\)/);
+});
+
+test('opening capability lookup matches truncated Greek titles', async (t) => {
+  const lab = await testHost();
+  t.after(() => lab.close());
+  const topic = lab.topics.create({ title: 'Greek title' });
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const title = `Α${'Σ'.repeat(400)}Α`;
+  await lab.host.runtime.load({
+    name: 'fixture-greek', title, topicSwitch: { default: false, labels: ['行程', '地图'] }, start() {},
+  });
+  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const line = context.find((part) => part.startsWith('已装未启用：'))!;
+  assert.ok(line);
+  const match = line.match(/topics\.caps\(\{query:("(?:[^"\\]|\\.)*")\}\)/);
+  assert.ok(match);
+  const query = JSON.parse(match[1]!) as string;
+  assert.ok(title.startsWith(query));
+  const found = await lab.host.runtime.get('entry').invoke('topics.caps', { id: topic.id, query }, { topicId: topic.id, member }) as Cap[];
+  assert.ok(found.some((cap) => cap.id === 'plugin:fixture-greek'));
+});
+
 test('capability discovery uses an enabled provider of a duplicate Skill', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());

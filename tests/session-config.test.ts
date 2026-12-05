@@ -280,6 +280,72 @@ test('external MCP notices use the actual StartInput collected after preparation
   assert.doesNotMatch(latest()!.inputText, /外部 MCP 配置已变化（[^）]*docs/);
 });
 
+test('external MCP notices and baselines follow same-session retries', async (testing) => {
+  const starts: { continued: boolean; servers: Record<string, string | undefined> }[] = [];
+  const lab = await testHost(undefined, [{
+    name: 'fixture-mcp-retry', needs: ['instances'],
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp-retry', {
+        ...echoAdapter,
+        open(context) {
+          const instance = echoAdapter.open(context);
+          return {
+            ...instance,
+            start(input: StartInput) {
+              starts.push({
+                continued: !!input.sessionId,
+                servers: Object.fromEntries(input.mcpServers.filter((server) => server.external)
+                  .map((server) => [server.name, server.headers?.['X-Fixture']])),
+              });
+              return instance.start(input);
+            },
+          };
+        },
+      }));
+    },
+  }]);
+  testing.after(() => lab.close());
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'fixture-mcp-retry' });
+  const topic = lab.topics.create({ title: 'Retry after rotating an external MCP credential' });
+  const entry = lab.host.runtime.get('entry');
+  const configure = (name: string, value: string) => entry.invoke('mcp.save', {
+    name, target: 'https://example.test/mcp', env: `X-Fixture=${value}`,
+  }, {});
+  const latest = () => lab.a2a.turns(topic.id, { memberId: member.id })[0];
+  const run = async (body: string, status: 'completed' | 'failed') => {
+    const previous = latest()?.id;
+    lab.say(topic.id, `${mention('ann')} ${body}`);
+    await until(() => latest()?.id !== previous && latest()?.status === status, `turn to ${status}`);
+    return latest()!;
+  };
+  await configure('docs', 'before');
+  await configure('maps', 'before');
+  const initial = await run('initialize\n!say ready', 'completed');
+  const failed = await run('fixture failure\n!say partial\n!fail', 'failed');
+  assert.ok(failed.dispatchedAt);
+  assert.equal(failed.sessionId, initial.sessionId);
+  await configure('docs', 'rotated');
+  const response = await fetch(`${lab.host.url}/api/topics/${topic.id}/turns/${failed.replyId}/retry`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ turnId: failed.id }),
+  });
+  assert.equal(response.status, 200);
+  const { mode } = await response.json() as { mode: string };
+  assert.equal(mode, 'continue');
+  await until(() => latest()?.id !== failed.id && latest()?.status === 'completed', 'retried turn to complete');
+  const retried = latest()!;
+  assert.equal(retried.sessionId, failed.sessionId);
+  assert.match(retried.inputText, /请接着刚才中断的地方继续完成/);
+  await configure('maps', 'rotated');
+  const next = await run('check second change\n!say done', 'completed');
+  const announced = (turn: typeof retried) => /外部 MCP 配置已变化（([^）]+)）/.exec(turn.inputText)?.[1] ?? null;
+  assert.deepEqual(starts, [
+    { continued: false, servers: { docs: 'before', maps: 'before' } },
+    { continued: true, servers: { docs: 'rotated', maps: 'before' } },
+    { continued: true, servers: { docs: 'rotated', maps: 'rotated' } },
+  ]);
+  assert.deepEqual([announced(retried), announced(next)], ['docs', 'maps']);
+});
+
 test('built-in MCP refreshes for effective group switches and changes to the tools in a shared group', async () => {
   const t = await fixture();
   const { child, parent, other } = t;
