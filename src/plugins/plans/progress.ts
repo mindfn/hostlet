@@ -145,6 +145,40 @@ export function assignmentContext(plan: Plan, assignee: string | undefined, getM
   };
 }
 
+/**
+ * The latest finished turn in the plan's work topic that counts as work on this plan, read through the viewer's
+ * messages — what the viewer cannot see does not count. The board and the handoff point at the same progress. For a
+ * plan not currently doing, the last started step's assignee stands in for the assignee.
+ */
+export function latestWork(runtime: Ctx['runtime'], plan: Plan, viewer: string): { memberId: string; turn: TurnSummary; reply: Message | undefined; attempt: { read: string[] } | undefined } | undefined {
+  const a2a = runtime.get('a2a');
+  const topicId = plan.at;
+  if (!topicId) return undefined;
+  const history = runtime.get('messages').forMember(viewer);
+  const assignee = assigneeOf(runtime, plan) ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
+  const getMessage = (id: string) => history.get(id, { includeDeleted: true });
+  const { since, unanchored, related } = assignmentContext(plan, assignee, getMessage);
+  const reminderId = assignmentMessageId(plan, plan.reminder ?? undefined);
+  const matchesMember = (memberId: string) => !assignee || assignee === memberId;
+  for (const { memberId, turn } of a2a.turnSummaries(topicId)) {
+    if (!matchesMember(memberId) || turn.endedAt === null) continue;
+    if (turn.endedAt < since) {
+      if (assignee) break;   // A member has one turn at a time in this topic.
+      continue;
+    }
+    const reply = getMessage(turn.replyId);
+    const attempt = !reply ? a2a.turns(topicId, { turnId: turn.id })[0]?.silent : undefined;
+    const read = reply?.read ?? attempt?.read ?? [];
+    const independent = read.some((id) => id !== reminderId && related(id));
+    if (reminderId && (reply?.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
+    if (!related(turn.replyId) && !independent && !related(reply?.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
+    if (!reply && !attempt) continue;
+    if (turn.status === 'failed' && !history.get(turn.replyId) && !attempt) continue;
+    return { memberId, turn, reply, attempt };
+  }
+  return undefined;
+}
+
 /** One live read of the board. Reuse topic facts within this read, never store a derived condition in the book. */
 export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], attentionMs: number, now = Date.now(), viewer?: string): (plan: Plan) => Observation {
   const viewerId = viewer ?? OWNER_ID;
@@ -349,22 +383,12 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
       return from && nextAt > now ? { ...advancing('unread'), nextAt } : undefined;
     };
     let silent = false, worked: { memberId: string; turn: TurnSummary } | undefined;
-    for (const { memberId, turn } of a2a.turnSummaries(topic.id)) {
-      if (!matchesMember(memberId) || turn.endedAt === null) continue;
-      if (turn.endedAt < since) {
-        if (assignee) break;   // A member has one turn at a time in this topic.
-        continue;
-      }
-      const reply = getMessage(turn.replyId);
-      const attempt = !reply ? a2a.turns(topic.id, { turnId: turn.id })[0]?.silent : undefined;
-      const read = reply?.read ?? attempt?.read ?? [];
-      const independent = read.some((id) => id !== reminderId && related(id));
-      if (reminderId && (reply?.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
-      if (!related(turn.replyId) && !independent && !related(reply?.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
-      if (!reply && !attempt) continue;
-      if (turn.status === 'failed' && !history.get(turn.replyId) && !attempt) continue;
-      signals.lastWorkAt = turn.endedAt;
-      worked = { memberId, turn };
+    const found = latestWork(runtime, plan, viewerId);
+    if (found) {
+      const { turn } = found;
+      const endedAt = turn.endedAt!;
+      signals.lastWorkAt = endedAt;
+      worked = { memberId: found.memberId, turn };
       if (turn.status === 'failed') {
         if (recovery?.waiting(turn.replyId, turn.id)) {
           return { signals: { ...signals, activity: { kind: 'recovering', reason: 'recovery' } } };
@@ -375,12 +399,11 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
           const { signals: state } = blocked('failure', issue.reason ?? undefined);
           return { signals: state };
         }
-        const queued = unreadAt > turn.endedAt ? pending(unreadAt) : undefined;
+        const queued = unreadAt > endedAt ? pending(unreadAt) : undefined;
         if (queued) return queued;
         return blocked('failure', turn.error ?? undefined);
       }
-      silent = turn.status === 'completed' && !!anchor && !!attempt?.read.includes(anchor);
-      break;
+      silent = turn.status === 'completed' && !!anchor && !!found.attempt?.read.includes(anchor);
     }
     const last = Math.max(since, resumed, signals.lastWorkAt ?? 0);
     const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked?.turn, reminderId) : undefined;

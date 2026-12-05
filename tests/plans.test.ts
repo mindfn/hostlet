@@ -1603,28 +1603,24 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   assert.match(await check(ann.id, { check: { id: owner, state: 'passed' } }), /只有机主/);
   assert.match(await check(ann.id, { check: { id: member, state: 'passed' } }), /跟进成员以外/);
   await check(ann.id, { check: { id: self, state: 'passed', evidence: ['chat-' + work.id + '/msg_x'], note: '863/863' } });
+  // An explicit check environment that is not what the target runs is rejected, with the expected value spelled out.
+  const wrongOn = await check(pat.id, { check: { id: member, state: 'passed', on: { host: 'http://127.0.0.1:4366', commit: 'other' } } });
+  assert.match(wrongOn, /验收环境与 .* 当前运行版本不符。期望 on 为 \{.*"host"/);
+  assert.equal(((await get()).acceptance.find((item: { id: string }) => item.id === member) as { state: string }).state, 'pending', 'a rejected check records nothing');
+  const turnNow = (await t.host.runtime.serial('turn.init', { topicId: work.id, member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  assert.match(turnNow, /\[成员验·待验\] plans page/, 'the turn lists it as not passed');
   await check(pat.id, { check: { id: member, state: 'passed' } });
   const checked = (await get()).acceptance.find((item: { id: string }) => item.id === self)!;
   assert.deepEqual([checked.state, checked.checked!.by, typeof checked.checked!.host], ['passed', ann.id, 'string']);
   assert.match(await check(ann.id, { state: 'done' }), /没在目标当前运行的版本上通过.*机主验/s);
-  assert.match(await check(ann.id, { acceptance: acceptance.slice(0, 2).map((item, i) => ({ ...item, id: [self, member][i] })) }), /机主验的项只有机主能删除或修改/);
   // The owner changes a criterion: it goes back to pending, and the trail says so.
   const changed = await api(t, 'PATCH', '/api/plans/' + noted.id, { acceptance: acceptance.map((item, i) => ({ ...item, id: [self, member, owner][i], ...(i === 0 ? { result: 'all pass, 0 skipped' } : {}) })) });
   assert.equal(changed.body.acceptance[0].state, 'pending');
   assert.match(changed.body.trail.at(-1).why, /改了标准，退回待验.*0 skipped/);
   await check(ann.id, { check: { id: self, state: 'passed' } });
-  // A pass recorded on another host does not count here and still blocks a member from closing.
-  await check(pat.id, { check: { id: member, state: 'passed', on: { host: 'http://127.0.0.1:4366', commit: 'other' } } });
-  const elsewhere = await check(ann.id, { state: 'done' });
-  assert.match(elsewhere, /成员验.*plans page.*在 http/);
-  const judged = (await get()).acceptance.find((item: { id: string }) => item.id === member) as { state: string; effective: string };
-  assert.deepEqual([judged.state, judged.effective], ['passed', 'pending'], 'a pass elsewhere is recorded, and pending where it counts');
-  const turnNow = (await t.host.runtime.serial('turn.init', { topicId: work.id, member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
-  assert.match(turnNow, /\[成员验·待验\] plans page/, 'the turn lists it as not passed');
-  await check(pat.id, { check: { id: member, state: 'passed' } });
   const done = await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: owner, state: 'passed' }, state: 'done' });
   assert.equal(done.status, 200, JSON.stringify(done.body));
-  assert.deepEqual((await get()).trail.filter((step: { what: string }) => step.what === 'checked').length, 7);
+  assert.deepEqual((await get()).trail.filter((step: { what: string }) => step.what === 'checked').length, 5);
   assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: owner, state: 'failed' } })).status, 409, 'a closed plan is reopened before it is checked again');
   assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { acceptance: [...acceptance.map((item, i) => ({ ...item, id: [self, member, owner][i], ...(i === 0 ? { result: 'all pass, 0 skipped' } : {}) })), { entry: 'x', action: 'y', result: 'z', by: 'self' }] })).status, 409, 'nor its list edited');
 });
@@ -1739,6 +1735,37 @@ test('acceptance items keep their result while unchanged, and a pass on another 
   const build = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'self' }], () => 'acc_b').items;
   const built = checkAcceptance(build, { id: 'acc_b', state: 'passed', on: { host: 'worktree', commit: 'aaa' } }, { id: 'mem', owner: false }, at('bbb')).items;
   assert.deepEqual([staleChecks(built, at('ccc')).length, unmet(built, at('ccc')).length], [0, 0], 'a build item stands by the commit it was checked at');
+});
+
+test('an owner pass survives a stale reset as protected, and a wrong manual on is rejected for failed too', async () => {
+  const { withAcceptance, checkAcceptance, guardOwnerItems, staleChecks } = await import('../src/plugins/plans/acceptance.ts');
+  const at = (commit: string, plugins: Record<string, string> = {}) => ({ host: 'h', commit, plugins });
+  const items = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'owner', target: { host: 'h' } }], () => 'acc_1', at('aaa')).items;
+  const passed = checkAcceptance(items, { id: 'acc_1', state: 'passed' }, { id: 'owner', owner: true }, at('aaa')).items;
+  // The deployment version moves on: the automatic reset keeps the owner's check record and only flips the state.
+  const stale = staleChecks(passed, at('bbb'));
+  assert.equal(stale.length, 1);
+  const reset = passed.map((item) => stale.some((one) => one.id === item.id) ? { ...item, state: 'pending' as const } : item);
+  assert.equal(reset[0]!.checked?.by, 'owner', 'the reset keeps the owner pass record');
+  // The follower may neither edit nor drop it, and no member check result sticks on it.
+  assert.throws(() => guardOwnerItems(reset, [{ ...reset[0]!, result: 'changed' }], { owner: false, follower: true }), /机主已验通过的项只有机主能改动/);
+  assert.throws(() => guardOwnerItems(reset, [], { owner: false, follower: true }), /机主已验通过的项只有机主能改动/);
+  assert.throws(() => checkAcceptance(reset, { id: 'acc_1', state: 'pending' }, { id: 'mem', owner: false }, at('bbb')), /机主已验通过的项只有机主能改动/);
+  assert.throws(() => checkAcceptance(reset, { id: 'acc_1', state: 'failed' }, { id: 'mem', owner: false }, at('bbb')), /机主已验通过的项只有机主能改动/);
+
+  // A manual on that does not match the target's running version is rejected with the expected value, for failed as for passed.
+  const plain = withAcceptance([], [{ entry: 'a', action: 'b', result: 'c', by: 'self', target: { host: 'h' } }], () => 'acc_9', at('aaa')).items;
+  for (const state of ['failed', 'passed'] as const) {
+    let message = '';
+    try {
+      checkAcceptance(plain, { id: 'acc_9', state, on: { host: 'h', commit: 'zzz' } }, { id: 'mem', owner: false }, at('aaa'));
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    assert.match(message, /期望 on 为 .*"commit":"aaa"/, `${state} with a wrong manual on is rejected with the expected value`);
+  }
+  const fine = checkAcceptance(plain, { id: 'acc_9', state: 'failed', on: { host: 'h', commit: 'aaa' } }, { id: 'mem', owner: false }, at('aaa')).items;
+  assert.equal(fine[0]!.state, 'failed', 'a correct manual on is accepted');
 });
 
 test('a failed reply to an idle reminder marks the plan blocked and never infers waiting on the caller', async (ctx) => {
@@ -2333,9 +2360,9 @@ test('clean ancestor commits preserve host and built-in plugin passes while roll
   assert.deepEqual([staleChecks(corePassed, at(diverged)).length, unmet(corePassed, at(diverged)).length], [1, 1], 'diverged commit invalidates core pass');
   assert.deepEqual([staleChecks(corePassed, at(`${newer}-dirty`)).length, unmet(corePassed, at(`${newer}-dirty`)).length], [1, 1], 'dirty running tree invalidates core pass');
 
-  // Checking on a newer commit while target still runs an older commit (not yet deployed / rolled back) does not count.
-  const futurePassed = checkAcceptance(coreItem, { id: 'acc_core', state: 'passed', on: { host: 'h', commit: newer } }, { id: 'pat', owner: false, assignee: 'ann' }, at(older)).items;
-  assert.deepEqual([staleChecks(futurePassed, at(older)).length, unmet(futurePassed, at(older)).length], [1, 1], 'future/unreleased commit does not count on older running commit');
+  // Checking with an explicit environment that is not what the target runs is rejected outright, naming the expected value.
+  assert.throws(() => checkAcceptance(coreItem, { id: 'acc_core', state: 'passed', on: { host: 'h', commit: newer } }, { id: 'pat', owner: false, assignee: 'ann' }, at(older)),
+    /验收环境与 h 当前运行版本不符。期望 on 为 .*省略 on 会自动填写/, 'an explicit mismatching on is an error, not a record');
 
   // Checking on a dirty commit does not count once target runs a clean descendant.
   const dirtyPassed = checkAcceptance(coreItem, { id: 'acc_core', state: 'passed' }, { id: 'pat', owner: false, assignee: 'ann' }, at(`${older}-dirty`)).items;
@@ -2422,4 +2449,302 @@ test('built-in ancestor passes survive plugin reload, members stay gated, and th
   assert.equal(forced.status, 200);
   assert.equal(forced.body.state, 'done');
   assert.match(forced.body.trail.at(-1).why, /已上线且人工确认；机主直接确认结项（放行 2 项未通过验收项）/);
+});
+
+test('starting a plan with a parent opens the child under it, and topic rules out parent', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  const elsewhere = t.topics.create({ title: 'Elsewhere' });
+  const note = (title: string) => api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home) }).then((res) => res.body.id as string);
+  const first = await note('Child work');
+  const started = await api(t, 'POST', '/api/plans/' + first + '/start', { parent: elsewhere.id });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  const child = t.topics.get(started.body.at)!;
+  assert.equal(child.parentId, elsewhere.id, 'the new topic is a child of the explicit parent, not of the home topic');
+  const second = await note('Both given');
+  const both = await api(t, 'POST', '/api/plans/' + second + '/start', { topic: home.id, parent: elsewhere.id });
+  assert.deepEqual([both.status, both.body.error], [400, 'topic 与 parent 只能选一个']);
+  const third = await note('Textual');
+  const text = await invoke(t, home.id, ann.id, 'plans.start', { id: third, parent: elsewhere.id });
+  assert.match(text, /新开子主题「Textual」（top_\w+），父主题「Elsewhere」/);
+});
+
+test('a re-assignment names the earlier follow-up so the new assignee does not redo it', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Raised' }), work = t.topics.create({ title: 'Done here' });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Handed over twice', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  const first = t.messages.page(work.id).find((m) => m.content.startsWith('开始做一条规划'))!;
+  assert.ok(!first.content.includes('此前跟进'), 'the first handoff has no earlier round');
+  const transferred = await api(t, 'PATCH', '/api/plans/' + noted.id, { member: pat.id });
+  assert.equal(transferred.status, 200, JSON.stringify(transferred.body));
+  const second = t.messages.page(work.id).filter((m) => m.content.startsWith('开始做一条规划')).at(-1)!;
+  assert.notEqual(second.id, first.id);
+  assert.match(second.content, /- 此前跟进：Ann，最近交办 \[交办\]\(#chat-.*\)；先读原楼和最近交单再动手，避免重做。/);
+});
+
+test('a re-assignment links the follower’s latest reply only when the new assignee can see it', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const handoffs = () => t.messages.page(work.id).filter((m) => m.content.startsWith('开始做一条规划'));
+  const start = async (title: string) => {
+    const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home) })).body;
+    const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    // The handoff itself is never answered: the one work reply below is the follower's only turn.
+    t.a2a.markRead(work.id, ann.id, res.body.jump.url.split('/')[1]);
+    return noted.id as string;
+  };
+  const oneReply = async (planId: string, visibility?: string[]) => {
+    t.a2a.send({ topicId: work.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${planId} 的进展整理一下`, ...(visibility ? { visibility } : {}) });
+    const before = t.a2a.turns(work.id).filter((turn) => turn.memberId === ann.id).length;
+    t.a2a.hold(false);
+    await until(() => t.a2a.turns(work.id).filter((turn) => turn.memberId === ann.id).length > before, 'Ann to answer');
+    await idle(t, work.id);
+    t.a2a.hold(true);
+  };
+
+  // A reply the recipient can read: the transfer handoff links it as the latest progress.
+  const first = await start('Visible progress');
+  await oneReply(first);
+  const transferred = await api(t, 'PATCH', '/api/plans/' + first, { member: pat.id });
+  assert.equal(transferred.status, 200, JSON.stringify(transferred.body));
+  const reply = t.messages.page(work.id).find((m) => m.from.id === ann.id)!;
+  assert.ok(reply, 'Ann’s echo reply is there');
+  assert.match(handoffs().at(-1)!.content, new RegExp(`最近进展 \\[进展\\]\\(#chat-${work.id}/${reply.id}\\)`), handoffs().at(-1)!.content);
+
+  // The same kind of reply invisible to the recipient: the line stays but no link is attached.
+  const second = await start('Hidden progress');
+  await oneReply(second, [ann.id]);
+  const hidden = t.messages.forMember(ann.id).page(work.id).filter((m) => m.from.id === ann.id).at(-1)!;
+  assert.ok(hidden.content.includes(second), 'the reply is about the second plan');
+  assert.deepEqual(hidden.visibility, [ann.id], 'the reply keeps the restricted visibility');
+  const transferred2 = await api(t, 'PATCH', '/api/plans/' + second, { member: pat.id });
+  assert.equal(transferred2.status, 200, JSON.stringify(transferred2.body));
+  const line = handoffs().at(-1)!.content;
+  assert.match(line, /此前跟进/);
+  assert.ok(!line.includes('最近进展'), line);
+});
+
+test('a re-assignment links an independent public progress message the board already jumps to', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const handoffs = () => t.messages.page(work.id).filter((m) => m.content.startsWith('开始做一条规划'));
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Independent progress', doc: summaryDoc(home) })).body;
+  const started = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  // The follower posts the progress as a plain message of its own, not as a turn reply in the handoff floor.
+  const progress = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: `进展：#plans/${noted.id} 的初稿已经整理完` });
+  await until(() => kept(t, home.id)[0]?.trail.some((s) => s.what === 'mentioned' && s.where?.endsWith(progress.id)), 'the mention to be recorded');
+  // The board already jumps to it.
+  const row = (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
+  assert.deepEqual([row.jump.kind, row.jump.url.endsWith(progress.id)], ['current', true], 'the board jump targets the progress message');
+  // So the re-assignment handoff links it too.
+  const transferred = await api(t, 'PATCH', '/api/plans/' + noted.id, { member: pat.id });
+  assert.equal(transferred.status, 200, JSON.stringify(transferred.body));
+  assert.match(handoffs().at(-1)!.content, new RegExp(`最近进展 \\[进展\\]\\(#chat-${work.id}/${progress.id}\\)`), handoffs().at(-1)!.content);
+});
+
+test('a handoff to the topic’s default member attaches only progress they can read', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  // One pair of topics per scenario: no unread handoffs leak into the next scenario's batch.
+  const handoffs = (topicId: string) => t.messages.page(topicId).filter((m) => m.content.startsWith('开始做一条规划'));
+  const move = async (title: string, visibility?: string[]) => {
+    const workA = t.topics.create({ title: `${title} upstream` }), workB = t.topics.create({ title, defaultMember: sam.id });
+    const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title, doc: summaryDoc(home) })).body;
+    const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    t.a2a.markRead(workA.id, ann.id, res.body.jump.url.split('/')[1]);
+    // The follower's one work reply, restricted or public.
+    t.a2a.send({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${noted.id} 的进展整理一下`, ...(visibility ? { visibility } : {}) });
+    const before = t.a2a.turns(workA.id).filter((turn) => turn.memberId === ann.id).length;
+    t.a2a.hold(false);
+    await until(() => t.a2a.turns(workA.id).filter((turn) => turn.memberId === ann.id).length > before, 'Ann to answer');
+    await idle(t, workA.id);
+    t.a2a.hold(true);
+    await until(() => kept(t, home.id).some((p) => p.id === noted.id && p.trail.some((s) => s.what === 'mentioned')), 'the mention to be recorded');
+    // Moved to another topic without naming a member: that topic's default member takes it.
+    const moved = await api(t, 'PATCH', '/api/plans/' + noted.id, { at: workB.id });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    return { id: noted.id as string, workA, workB };
+  };
+
+  // A reply the default member cannot read: no link, not even though the owner can read it.
+  const hidden = await move('Hidden from default', [ann.id, 'owner', sam.id]);
+  const restricted = t.messages.forMember(ann.id).page(hidden.workA.id).filter((m) => m.from.id === ann.id && m.content.includes(hidden.id)).at(-1)!;
+  assert.deepEqual(restricted.visibility, [ann.id, 'owner', sam.id], 'the owner and even the default member can read it, but it is not public');
+  const lineHidden = handoffs(hidden.workB.id).at(-1)!.content;
+  assert.match(lineHidden, /此前跟进/);
+  assert.ok(!lineHidden.includes('最近进展'), lineHidden);
+
+  // A public reply: the link is there.
+  const open = await move('Visible to default');
+  const lineOpen = handoffs(open.workB.id).at(-1)!.content;
+  const reply = t.messages.page(open.workA.id).filter((m) => m.from.id === ann.id && m.content.includes(open.id)).at(-1)!;
+  assert.ok(reply, 'Ann’s public reply is there');
+  assert.match(lineOpen, new RegExp(`最近进展 \\[进展\\]\\(#chat-${open.workA.id}/${reply.id}\\)`), lineOpen);
+});
+
+test('an unnamed handoff never links progress that is not public, even when the topic’s default member could read it', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const ren = t.members.save({ name: 'Ren', handle: 'ren', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', defaultMember: sam.id });
+  // Ren, not the default member, is the one who last spoke in the destination: delivery would prefer him.
+  t.messages.publish({ topicId: workB.id, from: { kind: 'member', id: ren.id }, content: '我最近在跟进这里的事' });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Private to default', doc: summaryDoc(home) })).body;
+  const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  t.a2a.markRead(workA.id, ann.id, res.body.jump.url.split('/')[1]);
+  // The follower's reply is readable by the owner and the destination's default member — but it is not public.
+  t.a2a.send({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${noted.id} 的进展整理一下`, visibility: [ann.id, 'owner', sam.id] });
+  t.a2a.hold(false);
+  await until(() => t.a2a.turns(workA.id).some((turn) => turn.memberId === ann.id), 'Ann to answer');
+  await idle(t, workA.id);
+  t.a2a.hold(true);
+  await until(() => kept(t, home.id).some((p) => p.id === noted.id && p.trail.some((s) => s.what === 'mentioned')), 'the mention to be recorded');
+  const reply = t.messages.forMember(sam.id).page(workA.id).filter((m) => m.from.id === ann.id && m.content.includes(noted.id)).at(-1)!;
+  assert.ok(reply, 'the default member can read the reply');
+  // Moved without naming a member: the link must not go in, because whoever picks it up is not known.
+  const moved = await api(t, 'PATCH', '/api/plans/' + noted.id, { at: workB.id });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const line = t.messages.page(workB.id).filter((m) => m.content.startsWith('开始做一条规划')).at(-1)!.content;
+  assert.match(line, /此前跟进：Ann，最近交办 \[交办\]/);
+  assert.ok(!line.includes('最近进展'), line);
+});
+
+test('an unnamed handoff drops links into a members-only topic even when the message itself is public', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const sam = t.members.save({ name: 'Sam', handle: 'sam', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' });
+  const workA = t.topics.create({ title: 'Upstream' }), workB = t.topics.create({ title: 'Destination', defaultMember: sam.id });
+  // The upstream topic names its members: whoever picks the plan up in the destination may not work there.
+  t.topics.update(workA.id, { members: [ann.id] });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Public in a closed topic', doc: summaryDoc(home) })).body;
+  const res = await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: workA.id, member: ann.id });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  t.a2a.markRead(workA.id, ann.id, res.body.jump.url.split('/')[1]);
+  // The reply itself carries no visibility restriction — it is public, but only inside a members-only topic.
+  t.a2a.send({ topicId: workA.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], content: `把 #plans/${noted.id} 的进展整理一下` });
+  t.a2a.hold(false);
+  await until(() => t.a2a.turns(workA.id).some((turn) => turn.memberId === ann.id), 'Ann to answer');
+  await idle(t, workA.id);
+  t.a2a.hold(true);
+  await until(() => kept(t, home.id).some((p) => p.id === noted.id && p.trail.some((s) => s.what === 'mentioned')), 'the mention to be recorded');
+  const reply = t.messages.page(workA.id).filter((m) => m.from.id === ann.id && m.content.includes(noted.id)).at(-1)!;
+  assert.ok(reply && !reply.visibility, 'the reply itself is public');
+  const moved = await api(t, 'PATCH', '/api/plans/' + noted.id, { at: workB.id });
+  assert.equal(moved.status, 200, JSON.stringify(moved.body));
+  const line = t.messages.page(workB.id).filter((m) => m.content.startsWith('开始做一条规划')).at(-1)!.content;
+  assert.match(line, /此前跟进：Ann/);
+  assert.ok(!line.includes('最近进展'), line);
+});
+
+test('members can correct or drop owner acceptance items the owner has not passed, but passed ones stay protected', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const items = [
+    { entry: 'one', action: 'open', result: 'first', by: 'owner' },
+    { entry: 'two', action: 'open', result: 'second', by: 'owner' },
+  ];
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Owned checks', doc: summaryDoc(home), acceptance: items })).body;
+  const [one, two] = noted.acceptance.map((item: { id: string }) => item.id);
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  const set = (body: Record<string, unknown>) => tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noted.id, ...body });
+  const get = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === noted.id);
+  const wholeList = (change?: { result?: string; dropSecond?: boolean }) => [
+    { ...items[0], id: one, ...(change?.result ? { result: change.result } : {}) },
+    ...(change?.dropSecond ? [] : [{ ...items[1], id: two }]),
+  ];
+  // A member who does not follow the plan may neither correct nor drop even an unpassed owner item.
+  const asPat = (body: Record<string, unknown>) => tool(t, work.id, pat.id, 'plans', 'plan_set', { id: noted.id, ...body });
+  assert.match(await asPat({ acceptance: wholeList({ result: 'pat edit' }) }), /机主验的项只有机主能删除或修改/);
+  assert.match(await asPat({ acceptance: wholeList({ dropSecond: true }) }), /机主验的项只有机主能删除或修改/);
+  // An unpassed owner item may be corrected by the following member: it goes back to pending and the trail says who.
+  const corrected = await set({ acceptance: wholeList({ result: 'first, exactly' }) });
+  assert.ok(!/只有机主/.test(corrected), corrected);
+  const afterEdit = await get();
+  assert.equal(afterEdit.acceptance[0].result, 'first, exactly');
+  assert.equal(afterEdit.acceptance[0].state, 'pending');
+  const editStep = afterEdit.trail.at(-1);
+  assert.deepEqual([editStep.what, editStep.by], ['checked', ann.id]);
+  assert.match(editStep.why, /改了标准，退回待验/);
+  // Once the owner passes it, a member may neither change nor drop it.
+  assert.equal((await api(t, 'PATCH', '/api/plans/' + noted.id, { check: { id: one, state: 'passed' } })).status, 200);
+  assert.match(await set({ acceptance: wholeList({ result: 'first, differently' }) }), /机主已验通过的项只有机主能改动/);
+  assert.match(await set({ acceptance: [{ ...items[1], id: two }] }), /机主已验通过的项只有机主能改动/);
+  // Nor may a member record any check result on it: sending it back to pending or marking it failed are both rejected.
+  assert.match(await set({ check: { id: one, state: 'pending' } }), /机主已验通过的项只有机主能改动/);
+  assert.match(await set({ check: { id: one, state: 'failed' } }), /机主已验通过的项只有机主能改动/);
+  // The still-unpassed second item may be dropped, and the trail says who dropped it.
+  const dropped = await set({ acceptance: wholeList({ dropSecond: true }).map((item) => ({ ...item, result: 'first, exactly' })) });
+  assert.ok(!/只有机主/.test(dropped), dropped);
+  const afterDrop = await get();
+  assert.deepEqual(afterDrop.acceptance.map((item: { id: string }) => item.id), [one]);
+  const dropStep = afterDrop.trail.at(-1);
+  assert.deepEqual([dropStep.what, dropStep.by], ['checked', ann.id]);
+  assert.match(dropStep.why, /删除验收项：\[机主验·待验\] two → open → second/);
+});
+
+test('marking a waited plan done clears the waiting declaration', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Home' }), work = t.topics.create({ title: 'Work' });
+  const noted = (await api(t, 'POST', '/api/topics/' + home.id + '/plans', { title: 'Waited then done', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
+  await tool(t, work.id, ann.id, 'plans', 'plan_set', { id: noted.id, waiting: { on: '@pat', why: '待复核' } });
+  const list = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
+  assert.ok((await list()).waiting, 'the wait is declared');
+  const done = await api(t, 'PATCH', '/api/plans/' + noted.id, { state: 'done' });
+  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(done.body.waiting, undefined, 'done clears the declared wait');
+  assert.equal((await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan) => p.id === noted.id).waiting, undefined);
+});
+
+test('the member-facing plan_note and plan_set schemas stay small', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'x' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(ann.id)! })).flat();
+  const { url, headers } = servers.find((s) => s.name === 'plans')!;
+  const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) });
+  const { result } = (await res.json()) as { result: { tools: { name: string; inputSchema: unknown }[] } };
+  const size = (name: string) => JSON.stringify(result.tools.find((one) => one.name === name)!.inputSchema).length;
+  const combined = size('plan_note') + size('plan_set');
+  assert.ok(combined < 6750, `plan_note + plan_set member schemas stay within 10% of the measured 6139 (down from 7010), got ${combined}`);
 });
