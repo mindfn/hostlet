@@ -122,7 +122,31 @@ test('multiline response diagnostics are consumed and same-thread item evidence 
   assert.equal(observed.modelFor('thread', now, new Set(['reply'])), 'from-item');
   assert.equal(observed.modelFor('thread', now, new Set()), 'from-thread');
   assert.equal(observed.modelFor('other-thread', now, new Set()), undefined);
-  assert.equal(observed.modelFor('thread', now + 1, new Set(['reply'])), undefined);
+  assert.equal(observed.modelFor('thread', now + 1, new Set(['reply'])), 'from-item');
+  assert.equal(observed.modelFor('thread', now + 1, new Set()), undefined);
+});
+
+test('Codex excludes responses seen before dispatch even when they finish during the next turn', () => {
+  const observed = new ResponsesModels();
+  const now = Date.now();
+  const header = (at: number) => new Date(at).toISOString() + ' TRACE codex_api::sse::responses: SSE event: ';
+  const record = (at: number, event: object) => observed.read(header(at) + JSON.stringify(event));
+  const reply = new Set(['reply']);
+  const old = { id: 'old', model: 'previous', prompt_cache_key: 'thread', output: [{ id: 'reply' }] };
+  record(now, { type: 'response.created', response: old });
+  observed.read(header(now + 1) + '{"type":"response.completed",');
+  observed.beginDispatch();
+  observed.read('"response":' + JSON.stringify({ ...old, id: 'multiline' }) + '}');
+  record(now + 1, { type: 'response.completed', response: old });
+  assert.equal(observed.modelFor('thread', now, reply), undefined);
+
+  const current = { id: 'current', model: 'served', output: [{ id: 'reply' }] };
+  record(now - 1, { type: 'response.completed', response: current });
+  record(now + 1, { type: 'response.completed', response: { ...current, id: 'other', model: 'foreign', prompt_cache_key: 'other-thread' } });
+  assert.equal(observed.modelFor('thread', now, reply), 'served');
+  assert.equal(observed.modelFor('thread', now, new Set()), undefined);
+  observed.beginDispatch();
+  assert.equal(observed.modelFor('thread', now, reply), undefined);
 });
 
 test('historical reply projection keeps two attributable Codex mismatches without a member notice', async () => {

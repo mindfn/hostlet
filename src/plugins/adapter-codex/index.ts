@@ -458,6 +458,7 @@ function open(ctx: InstanceContext): Instance {
       return threadId;
     },
     send(input) {
+      observed.beginDispatch();
       const current: CodexTurn = { id: input.turnId, startedAt: Date.now(), replyItems: new Set(), messages: new Map() };
       turn = current;
       peer!.request('turn/start', {
