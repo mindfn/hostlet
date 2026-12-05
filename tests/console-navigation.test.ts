@@ -7581,7 +7581,9 @@ test('one composer carries the floor it writes to and there is no second inline 
   assert.match(mainHtml, /class="lanes"/);
   assert.match(mainHtml, /data-act="hlFloorClear"/);
   assert.match(mainHtml, /楼内草稿/);
-  assert.equal(nav.run('VM.hlStream().items[0].floor'), undefined, 'a short floor has no fold affordance');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
+    { label: '1 条回复 · 展开', open: false, toggle: true, alert: false },
+    'default config folds a floor from its first saved reply');
 });
 
 test('the one composer keeps the same draft when picking a floor and clears it after sending', async () => {
@@ -7754,38 +7756,72 @@ test('a running turn turns the composer button into stop only when the channel d
   assert.equal(nav.run('VM.hlComposer().stop'), false);
 });
 
-test('a long floor keeps its newest replies in view and never hides what waits for the person', () => {
+test('a floor folds by config, hides ordinary replies by default without a duplicate omit row, and never hides what waits for the person', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js');
   nav.run(`
     HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
     HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
     fixtureTopics([{ id: 'top_floor', title: '楼', archivedAt: null }]);
-    const reply = (n, extra) => Object.assign({ id: 'r' + n, createdAt: n, from: { kind: 'member', id: 'agy' }, content: '回复' + n, parts: [], thread: 'm1' }, extra || {});
-    HL.topic = { id: 'top_floor', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), expandedRetries: new Set(),
-      messages: [{ id: 'm1', createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] },
+    const reply = (n, extra) => Object.assign({ id: 'r' + n, seq: n, createdAt: n, from: { kind: 'member', id: 'agy' }, content: '回复' + n, parts: [], thread: 'm1' }, extra || {});
+    HL.topic = { id: 'top_floor', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 6,
+      messages: [{ id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] },
         reply(1), reply(2), reply(3), reply(4), reply(5), reply(6)] };
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
-    ['m1', 'floor:omit:m1:0', 'r4', 'r5', 'r6'], 'the head, what is left out, then the newest three');
-  assert.match(nav.run("VM.hlStream().items[1].floorSummary.toggle.text"), /省略 3 条/);
+    ['m1'], 'default 1/0 config collapses ordinary historical replies completely without a duplicate omit row');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
+    { label: '6 条回复 · 展开', open: false, toggle: true, alert: false });
   nav.run("A.hlFloorToggle({ mid: 'm1' })");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
     ['m1', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6'], 'opening the floor shows every reply');
+  assert.equal(nav.run("store.get('open-floors:top_floor', null)"), null, 'manual expansion stays in memory instead of localStorage');
   nav.run("A.hlFloorToggle({ mid: 'm1' })");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
-    ['m1', 'floor:omit:m1:0', 'r4', 'r5', 'r6'], 'folding it again by hand');
+    ['m1'], 'folding it again by hand returns to the collapsed head');
   nav.run("HL.topic.closedFloors = new Set()");
   nav.run("HL.topic.openFloors.delete('m1'); HL.topic.unread = [{ messageId: 'r2', memberId: 'agy' }]");
   assert.equal(nav.run('VM.hlStream().items[0].floor.alert'), false, 'an agent unread does not raise the owner alert');
-  assert.equal(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')).includes('r2'), false, 'an agent unread stays omitted');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['m1'], 'an agent unread stays folded');
   nav.run("HL.topic.unread = [{ messageId: 'r2', memberId: 'owner' }]");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['m1', 'floor:omit:m1:0', 'r2', 'floor:omit:m1:1'], 'an owner unread reply stays visible between omit markers');
+  assert.equal(nav.run('VM.hlStream().items[0].floor.alert'), true);
+  // Explicit settings control both fold threshold and visible tail.
+  nav.run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 6 },
+      { key: 'chat.floorTail', value: 3 },
+    ] }] };
+    HL.topic.unread = [];
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['m1', 'floor:omit:m1:0', 'r4', 'r5', 'r6'], 'configured 6/3 keeps the head, omit marker, and newest three');
+  assert.match(nav.run("VM.hlStream().items[1].floorSummary.toggle.text"), /省略 3 条/);
+  nav.run("HL.topic.unread = [{ messageId: 'r2', memberId: 'owner' }]; hlStreamMarkDirty()");
   const items = JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))'));
   assert.ok(items.includes('r2'), 'the unread reply is not folded away');
   assert.ok(items.includes('r5'), 'the newest reply is not folded away');
-  assert.match(JSON.stringify(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)'))).toString(), /"alert":true/);
   nav.run("A.hlReply({ mid: 'r2' }); HL.topic.text = '继续写'; A.hlReply({ mid: 'r5' })");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify([HU.floor.thread, HU.floor.mid, HL.topic.text])')), ['m1', 'r5', '继续写'], 'replying to another message in the same floor updates replyTo while keeping the channel draft');
+  // A single-reply floor whose only reply is waiting for the owner or streaming cannot hide anything, so it offers no no-op fold button.
+  nav.run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 0 },
+    ] }] };
+    HL.topic.messages = [
+      { id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] },
+      { id: 'r1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'agy' }, content: '回复1', parts: [], thread: 'm1' },
+    ];
+    HL.topic.unread = [{ messageId: 'r1', memberId: 'owner' }];
+    HL.topic.openFloors = new Set(); HL.topic.closedFloors = new Set();
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['m1', 'r1']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
+    { label: '1 条回复 · 收起', open: true, toggle: false, alert: true });
 });
 
 test('a message the person sends stays below a floor whose reply is still being written', () => {
@@ -7795,7 +7831,7 @@ test('a message the person sends stays below a floor whose reply is still being 
     HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
     HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
     fixtureTopics([{ id: 'top_live', title: '楼', archivedAt: null }]);
-    HL.topic = { id: 'top_live', chatView: 'floors', text: '', attach: [], turns: {}, unread: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 3,
+    HL.topic = { id: 'top_live', chatView: 'floors', text: '', attach: [], turns: {}, unread: [], openFloors: new Set(['m1']), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 3,
       live: { msg_w: { messageId: 'msg_w', turnId: 'turn_w', memberId: 'agy', startedAt: 30, seq: null, thread: 'm1', replyTo: 'r1', read: ['r1'], parts: [] } },
       messages: [
         { id: 'm1', seq: 1, createdAt: 10, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
@@ -7861,15 +7897,24 @@ test('replies that arrive while the person reads a floor never fold it', () => {
     HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent' }];
     fixtureTopics([{ id: 'top_live', title: '楼', archivedAt: null }]);
     const reply = (n) => ({ id: 'r' + n, seq: n + 1, createdAt: n, from: { kind: 'member', id: n % 2 ? 'owner' : 'agy' }, content: '回复' + n, parts: [], thread: 'm1' });
-    HL.topic = { id: 'top_live', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 3,
-      messages: [{ id: 'm1', seq: 1, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] }, reply(1), reply(2)] };
-    for (let n = 3; n <= 9; n++) HL.topic.messages.push(reply(n));
+    HL.topic = { id: 'top_live', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), closedFloors: new Set(), expandedRetries: new Set(), foldSeq: 1,
+      messages: [{ id: 'm1', seq: 1, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '主题', parts: [] }] };
+    for (let n = 1; n <= 9; n++) HL.topic.messages.push(reply(n));
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
-    ['m1', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'], 'a short floor that grows while open stays whole');
-  nav.run('HL.topic.foldSeq = 10');
+    ['m1', 'r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7', 'r8', 'r9'], 'replies arriving while reading stay open');
+  nav.run('HL.topic.foldSeq = 10; hlStreamMarkDirty()');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
-    ['m1', 'floor:omit:m1:0', 'r7', 'r8', 'r9'], 'opened again later, it folds to the newest three');
+    ['m1'], 'opened again later, default 1/0 folds the floor away completely');
+  nav.run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 6 },
+      { key: 'chat.floorTail', value: 3 },
+    ] }] };
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')),
+    ['m1', 'floor:omit:m1:0', 'r7', 'r8', 'r9'], 'with 6/3 configured, reopening folds to the newest three');
 });
 
 test('a quote is drawn only when it is not the message just above it', () => {
@@ -7978,7 +8023,7 @@ test('inline relay parts render inside one reply and main-line cards link back t
     HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
     HL.members = [{ id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent', color: '#6b8' }, { id: 'codex', name: 'Dex', handle: 'codex', enabled: true, kind: 'agent', color: '#86b' }];
     fixtureTopics([{ id: 'top_u', title: '统一回复', archivedAt: null }]);
-    HL.topic = { id: 'top_u', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), expandedRetries: new Set(),
+    HL.topic = { id: 'top_u', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(['A']), expandedRetries: new Set(),
       messages: [
         { id: 'A', createdAt: 1, from: { kind: 'member', id: 'owner' }, content: '[图片1] 面包屑左对齐', parts: [] },
         { id: 'R', createdAt: 2, from: { kind: 'member', id: 'agy' }, content: '先看下\\n\\n↗ [导航](#chat-top_nav/msg_1) · Dex 交给导航\\n\\n继续查',
@@ -8351,7 +8396,7 @@ test('a floor head becomes a subtopic: the composer starts it under this topic, 
     HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
     HL.members = [{ id: 'mem_a', name: 'Ann', handle: 'ann', enabled: true, kind: 'agent', canReceive: true }];
     fixtureTopics([{ id: 'top_p', title: '父主题', archivedAt: null }]);
-    HL.topic = { id: 'top_p', live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set(), messages: [
+    HL.topic = { id: 'top_p', live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(['H']), expandedRetries: new Set(), messages: [
       { id: 'H', seq: 1, createdAt: 1, from: { kind: 'member', id: 'owner' }, to: ['mem_a'], content: '一段越聊越长的讨论', parts: [] },
       { id: 'R', seq: 2, createdAt: 2, from: { kind: 'member', id: 'mem_a' }, to: [], content: '回复', replyTo: 'H', thread: 'H', parts: [] },
       { id: 'S', seq: 3, createdAt: 3, from: { kind: 'member', id: 'owner' }, to: ['mem_a'], content: '主线另一条', parts: [] }
@@ -8394,7 +8439,7 @@ test('the conversation selects a visible range and moves the selected messages i
     HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
     HL.members = [{ id: 'mem_a', name: 'Ann', handle: 'ann', enabled: true, kind: 'agent', canReceive: true }];
     fixtureTopics([{ id: 'top_p', title: '父主题', archivedAt: null }]);
-    HL.topic = { id: 'top_p', live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set(), before: 4, more: true, messages: [
+    HL.topic = { id: 'top_p', live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(['H']), expandedRetries: new Set(), before: 4, more: true, messages: [
       { id: 'H', seq: 4, createdAt: 4, from: { kind: 'member', id: 'owner' }, to: ['mem_a'], content: '归档怎么做', parts: [] },
       { id: 'S', seq: 5, createdAt: 5, from: { kind: 'member', id: 'owner' }, to: ['mem_a'], content: '日程怎么排', parts: [] },
       { id: 'R', seq: 6, createdAt: 6, from: { kind: 'member', id: 'mem_a' }, to: [], content: '日程这样排', replyTo: 'S', thread: 'H', parts: [] },
@@ -9951,12 +9996,30 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   await settlePanel();
 
   // Default mode is floor-aggregated, sorted by each floor's latest activity:
-  // standalone msg_2 (lastSeq 2) comes before floor msg_1 (lastSeq 5); three replies are under the fold threshold.
+  // standalone msg_2 (lastSeq 2) comes before floor msg_1 (lastSeq 5), which starts folded by default.
   assert.equal(run('HL.topic.chatView'), 'floors');
   assert.equal(run('VM.hlTopicHead().timelineView'), false);
   assert.deepEqual(
     json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
+    [['msg_2', false], ['msg_1', false]],
+  );
+  // Expanding the floor in-memory reveals its replies for this visit, and switching away & back re-folds it.
+  run("A.hlFloorToggle({ mid: 'msg_1' })");
+  assert.deepEqual(
+    json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
     [['msg_2', false], ['msg_1', false], ['msg_3', true], ['msg_4', true], ['msg_5', true]],
+  );
+  await run(`
+    reply(topicPath('second', 'messages?view=floors&summary=true'), []);
+    hlOpenTopic('second');
+  `);
+  await settlePanel();
+  await run("hlOpenTopic('first')");
+  await settlePanel();
+  assert.deepEqual(
+    json('VM.hlStream().items.map(x => [x.mid, !!x.inFloor])'),
+    [['msg_2', false], ['msg_1', false]],
+    'returning to the topic resets manual floor expansion and re-folds by config',
   );
 
   // Toggling switches to strict chronological timeline via the same endpoint with view=timeline.

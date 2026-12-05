@@ -969,14 +969,20 @@ document.addEventListener('click', function (e) { hlOpenTopicTags(e.target); });
    working) is never hidden. How long is long and how many stay are settings.
    Folding is decided by what was there when the topic was opened (t.foldSeq): a reply that comes while the person
    is looking only adds to the floor, and never folds away what they were reading. */
-function hlFloorFoldAt() { return hlConfigField('settings', 'chat.floorFoldAt')?.value ?? 6; }
-function hlFloorTail() { return hlConfigField('settings', 'chat.floorTail')?.value ?? 3; }
-function hlFloorFresh(t, x) { return x.m.seq != null && t.foldSeq != null && x.m.seq > t.foldSeq; }
+function hlFloorFoldAt() { return hlConfigField('settings', 'chat.floorFoldAt')?.value ?? 1; }
+function hlFloorTail() { return hlConfigField('settings', 'chat.floorTail')?.value ?? 0; }
+function hlFloorFresh(t, x) { return !!x.turn || (x.m.seq != null && t.foldSeq != null && x.m.seq > t.foldSeq); }
+function hlFloorCanFold(t, replies) {
+  const foldCount = replies.length - hlFloorTail();
+  if (foldCount <= 0) return false;
+  for (let i = 0; i < foldCount; i++) if (!hlFloorMustShow(t, replies[i])) return true;
+  return false;
+}
 /* Folded unless the person opened it, or closed it themselves; by default only what was already long on opening. */
 function hlFloorFolded(t, mid, replies) {
   if (t.openFloors.has(mid)) return false;
-  if (t.closedFloors?.has(mid)) return replies.length > hlFloorTail();
-  return replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt();
+  if (t.closedFloors?.has(mid)) return hlFloorCanFold(t, replies);
+  return hlFloorCanFold(t, replies) && replies.filter(function (x) { return !hlFloorFresh(t, x); }).length >= hlFloorFoldAt();
 }
 function hlFloorNeedsOwner(t, x) {
   if (t.unread.some(function (u) { return u.messageId === x.m.id && u.memberId === HL.owner.id; })) return true;
@@ -997,6 +1003,7 @@ function hlFloorPlanEntries(t, mid, replies, filtering, open) {
   for (let i = Math.max(0, replies.length - hlFloorTail()); i < replies.length; i++) keep.add(i);
   const manual = t.closedFloors?.has(mid);
   replies.forEach(function (x, i) { if (hlFloorMustShow(t, x) || (!manual && hlFloorFresh(t, x))) keep.add(i); });
+  if (!keep.size) return out;
   let hidden = 0, run = 0;
   replies.forEach(function (x, i) {
     if (!keep.has(i)) { hidden++; return; }
@@ -1104,7 +1111,7 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       : { kind: 'msg', mid: mid, x: x, viaReader: viaReader, head: heads.has(mid) };
     pushEntry(entry);
     if (!replies) continue;
-    const long = replies.length > hlFloorTail(), open = filtering || !long || !hlFloorFolded(t, mid, replies), count = tc('hl.chat.replyCount', replies.length);
+    const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies), count = tc('hl.chat.replyCount', replies.length);
     if (x.inFloor) {
       entry.floorSummary = {
         text: tc('hl.chat.deletedFloor'),
@@ -1303,14 +1310,13 @@ onRender(function () { HL_STREAM_USE_PLAN = null; });
 function hlSetFloorOpen(t, mid, open) {
   if (open) { t.openFloors.add(mid); t.closedFloors?.delete(mid); }
   else { t.openFloors.delete(mid); t.closedFloors?.add(mid); }
-  store.set(hlFloorStoreKey(t.id), Array.from(t.openFloors));
 }
 A.hlFloorToggle = function (d) {
   const t = HL.topic, mid = d.mid;
-  const count = t.messages.filter(function (m) { return m.thread === mid && m.thread !== m.id; }).length +
-    Object.values(t.live || {}).filter(function (turn) { return turn.thread === mid && turn.seq == null; }).length;
-  if (count <= hlFloorTail()) return;
-  const replies = t.messages.filter(function (m) { return m.thread === mid && m.thread !== m.id; }).map(function (m) { return { m: m }; });
+  const replies = t.messages.filter(function (m) { return m.thread === mid && m.thread !== m.id; }).map(function (m) { return { m: m }; })
+    .concat(Object.values(t.live || {}).filter(function (turn) { return turn.thread === mid && turn.seq == null; })
+      .map(function (turn) { return { m: { id: turn.messageId, seq: null, thread: turn.thread, parts: turn.parts || [] }, turn: turn }; }));
+  if (!hlFloorCanFold(t, replies)) return;
   hlSetFloorOpen(t, mid, hlFloorFolded(t, mid, replies));
   hlStreamMarkDirty();
   render(true);

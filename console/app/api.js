@@ -619,7 +619,6 @@ function hlRunViewChanged() {
   }
 }
 onRender(hlRunViewChanged);
-function hlFloorStoreKey(id) { return 'open-floors:' + id; }
 function hlStreamPlace(id) {
   if (!id || HL.topic?.id !== id || S.route !== 'chat') return '';
   if (hlEffectiveMain(id) === HL_CONVERSATION.id) return 'main';
@@ -805,7 +804,7 @@ function hlOpenTopic(id, signal) {
       HU.runSessionTopic = '';
       S.thread = id;
       const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
-        openFloors: new Set(store.get(hlFloorStoreKey(id), [])), closedFloors: new Set(),
+        openFloors: new Set(), closedFloors: new Set(),
         foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
       if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
       else if (floor && !messages.some(function (m) { return m.id === floor.thread; })) hlEnsureFloor(HL.topic, floor.thread);
@@ -1147,7 +1146,9 @@ function hlConnect() {
   });
   on('config.changed', function (d) {
     Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/owner'), d.scope === 'env' && HLP.hostPaths ? hlFetch('GET', '/api/host/paths') : null]).then(function (r) {
-      hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]); render(true);
+      hlSetOwner(r[1]); if (r[2]) HLP.hostPaths = r[2]; hlSyncLang(r[0]);
+      if (d.scope === 'settings' && (!d.key || d.key === 'chat.floorFoldAt' || d.key === 'chat.floorTail')) hlStreamMarkDirty();
+      render(true);
       if (HL.topic) hlParticipantsRead(HL.topic);
       if (d.scope === 'settings' && (!d.key || d.key === HL_TRASH_KEEP)) trashChanged();
       if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();

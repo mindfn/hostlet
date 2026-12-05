@@ -2298,9 +2298,18 @@ test('core settings and installed plugin settings keep separate scopes and valid
       'host.lang',
       'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire',
     ]);
-    const settingsKeys = configRes.groups.find((group) => group.scope === 'settings')!.fields.map((field) => field.key);
+    const settingsFields = configRes.groups.find((group) => group.scope === 'settings')!.fields as {
+      key: string; default?: unknown; minimum?: number;
+    }[];
+    const settingsKeys = settingsFields.map((field) => field.key);
     assert.ok(settingsKeys.every((key) => coreKeys.has(key)),
       `unexpected non-core config entries: ${settingsKeys.filter((key) => !coreKeys.has(key)).join(', ')}`);
+    const floorFoldAt = settingsFields.find((field) => field.key === 'chat.floorFoldAt');
+    const floorTail = settingsFields.find((field) => field.key === 'chat.floorTail');
+    assert.equal(floorFoldAt?.default, 1);
+    assert.equal(floorFoldAt?.minimum, 1);
+    assert.equal(floorTail?.default, 0);
+    assert.equal(floorTail?.minimum, 0);
 
     const migrated = ['restart', 'schedule', 'works', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
     const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean; needs: string[] }[];
