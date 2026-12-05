@@ -1501,6 +1501,9 @@
      "mEnded": "已结束",
      "mSealed": "会话已封存",
      "jRunning": "运行中",
+     "jStarting": "常驻服务启动中",
+     "jReady": "常驻服务已就绪",
+     "readyIn": "启动用时 {0}",
      "jCompleted": "已完成",
      "jFailed": "失败",
      "jCanceled": "已取消",
@@ -3139,6 +3142,9 @@
      "mEnded": "Ended",
      "mSealed": "Session sealed",
      "jRunning": "Running",
+     "jStarting": "Service starting",
+     "jReady": "Service ready",
+     "readyIn": "Ready in {0}",
      "jCompleted": "Completed",
      "jFailed": "Failed",
      "jCanceled": "Canceled",
@@ -4545,7 +4551,7 @@
               "from": "$.jobRunners",
               "item": {
                "who": "background",
-               "dot": "run",
+               "dot": "@dot",
                "state": [{ "text": "@label" }],
                "tip": "@tip",
                "open": [

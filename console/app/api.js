@@ -345,6 +345,7 @@ function hlParticipantsRead(topic) {
     render(true);
   });
 }
+function hlRunJobActive(job) { return job.status === 'starting' || job.status === 'running'; }
 function hlRunJobMessage(job) {
   if (job.messageDeleted || HL_DELETED.has(job.messageId)) {
     job.messageDeleted = true;
@@ -385,8 +386,8 @@ function hlRunReadJobs(more, target) {
         if (run.reading !== reading) return run.reading?.done;
         let finished = 0, last = null;
         for (const row of rows) {
-          if (row.topicId !== topic.id || (!history && row.status !== 'running')) continue;
-          if (row.status !== 'running') {
+          if (row.topicId !== topic.id || (!history && !hlRunJobActive(row))) continue;
+          if (!hlRunJobActive(row)) {
             if (++finished > HL_RUN_JOB_PAGE) break;
             last = row.id;
           }
@@ -411,7 +412,7 @@ function hlRunReadJobs(more, target) {
       if (run.reading === reading) {
         delete run.reading;
         if (current()) {
-          run.liveByMessage = new Map(run.jobs.filter((job) => job.status === 'running' && job.messageId)
+          run.liveByMessage = new Map(run.jobs.filter((job) => hlRunJobActive(job) && job.messageId)
             .map((job) => [job.messageId, job]));
           hlStreamMarkDirty();
           hlRunSyncJobs(run.jobs);
