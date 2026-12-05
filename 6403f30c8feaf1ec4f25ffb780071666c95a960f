@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxat5a4dbb904ed4",
+  "plan": "plan_mxal0uea0e270bc6",
+  "commit": "6403f30c8feaf1ec4f25ffb780071666c95a960f",
+  "intent": "4a7e01408af0c1fe6aafc82e",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796499489603,
+      "turnId": "turn_mxat5ad2acefea15",
+      "approved": true,
+      "text": "同意合入 `6403f30c`。它直接基于首次三平台 CI 通过的 `71cf9af`，四份 JSON 除七个版本值外逐字节一致。独立检出候选后，macOS 类型检查通过，宿主 1,304 项通过、1 项按平台跳过、0 失败或取消，SDK 8/8。实际安装的 CLI 和两个内嵌库均为 `0.1.0-alpha.5`，有、无 PTY 时控制台和重启回执都通过。归档 530 个常规文件的定向隐私检查及本次新增 34 个提交的作者、提交者核对均通过。[候选实测](#chat-top_mx793k0458425734/msg_mxat869z214c8317) · [主干三平台 CI](https://github.com/mindfn/hostlet/actions/runs/47557644423)",
+      "values": {
+        "tests": "passed",
+        "highlight": "4 份清单中的 7 个版本字段同步，候选归档和两个内嵌库版本一致，有、无 PTY 的实际安装与重启均通过。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1305",
+    "ℹ pass 1304",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
