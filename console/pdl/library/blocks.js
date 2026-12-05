@@ -372,6 +372,7 @@ function pvControl(c, sc, root) {
   c = pdlLoc(c);
   if (c && !PV.units[c.type]) c = pvItemize(c, sc, root);
   if (!c || !pvOk(c.when, sc, root)) return '';
+  if (!c.type && /^plugin:/.test(c.ref || '')) return '';   /* 已停用或已迁移的插件引用占位：静默跳过 */
   if (PV.block) PV.block(c);
   if (c.stay) return pvStay(pvControl(Object.assign({}, c, { stay: false }), sc, root));
   if (c.key && pdlNodeHidden(c.key)) return '';   /* 用户在 界面元素 里关掉的节点：连同里面的东西一起不画 */
@@ -414,36 +415,74 @@ function pvControl(c, sc, root) {
       if (P(c.stop)) return P(c.stopping) ? ('<button type="button" class="send stop" disabled aria-label="' + h(tc('composer.stopping')) + '" data-tip="' + h(tc('composer.stopping')) + '">') + icon('stop', 14) + '</button>' : ('<button type="button" class="send stop" data-act="stop" aria-label="' + h(tc('composer.stop')) + '" data-tip="' + h(tc('composer.stop')) + '">') + icon('stop', 14) + '</button>';
       return '<button type="button" class="send" data-act="' + h(P(c.act) || 'send') + '"' + data + ' aria-label="' + h(tc('common.send')) + '" data-tip="' + pvText(c.tip, sc, root) + '"' + (P(c.disabled) ? ' disabled' : '') + '>' + icon('reply', 16) + '</button>';   /* 在对话里发出去就是回复：reply 字形；纸飞机 send 只给排队的“现在发出” */
     }
-    case 'capsules': {   /* 身份胶囊：数据与 from/item 模板；状态片段、打开动作、悬停操作由声明绑定。 */
-      const xs = [], draw = function (x, t) {
-        const state = t ? pvParts(t.state, x, root) : x.state, showClock = t ? pv(t.clockWhen, x, root) : !!x.clock;
-        const ticking = t ? pv(t.ticking, x, root) : !!x.tick, time = t ? clockText(pv(t.seconds, x, root)) : x.clock;
-        const st = state + (showClock ? ' · <span class="num"' + (ticking ? ' data-tick="run"' : '') + '>' + h(time) + '</span>' : ''), id = t ? pv(t.who, x, root) : x.who;
-        const cap = capWho({ who: id }, st, (t ? pv(t.cur, x, root) : x.cur) ? 'cur' : '', true, 'm');
-        const dot = t ? pv(t.dot, x, root) : x.dot;
-        if (dot) cap.lead += lrDot(dot);
-        const opens = t ? t.open || [] : x.open ? [x.open] : [], open = opens.find(function (o) { return pvOk(o.when, x, root); }) || {};
-        /* 一位成员有几条在跑（回复 + 后台命令）：展开时胶囊往上长高——底下一行是头像 + 名字，上面一条一行（同一个状态模板、各自的去向、各自的 @ / 停止）；只有一条照旧横着展开 */
-        const rows = t && t.entries ? pvList(t.entries, x, root) : [], acts = function (e) {
-          const html = ((t ? t.actions : x.actions) || []).filter(function (a) { return pvOk(a.when, e, root); }).map(function (a) { return btn(pv(a.label, e, root), { iconOnly: true, icon: a.icon, sm: true, act: a.act, data: pvArgs(a.args, e, root) }); }).join('');
-          return html ? '<span class="cap-acts">' + html + '</span>' : '';
+    case 'capsules': {   /* 身份胶囊：数据与 from/item 模板；支持插件经 inserts 向 from 贡献胶囊源，合并至同一胶囊堆；状态片段、打开动作、悬停操作由声明绑定。 */
+      const renderCaps = function () {
+        const xs = [], draw = function (x, t, entryRoot) {
+          const r = entryRoot || root;
+          const state = t ? pvParts(t.state, x, r) : x.state, showClock = t ? pv(t.clockWhen, x, r) : !!x.clock;
+          const ticking = t ? pv(t.ticking, x, r) : !!x.tick, time = t ? clockText(pv(t.seconds, x, r)) : x.clock;
+          const st = state + (showClock ? ' · <span class="num"' + (ticking ? ' data-tick="run"' : '') + '>' + h(time) + '</span>' : ''), id = t ? pv(t.who, x, r) : x.who;
+          const cap = capWho({ who: id }, st, (t ? pv(t.cur, x, r) : x.cur) ? 'cur' : '', true, 'm');
+          const dot = t ? pv(t.dot, x, r) : x.dot;
+          if (dot) cap.lead += lrDot(dot);
+          const opens = t ? t.open || [] : x.open ? [x.open] : [], open = opens.find(function (o) { return pvOk(o.when, x, r); }) || {};
+          /* 一位成员有几条在跑（回复 + 后台命令）：展开时胶囊往上长高——底下一行是头像 + 名字，上面一条一行（同一个状态模板、各自的去向、各自的 @ / 停止）；只有一条照旧横着展开 */
+          const rows = t && t.entries ? pvList(t.entries, x, r) : [], acts = function (e) {
+            const html = ((t ? t.actions : x.actions) || []).filter(function (a) { return pvOk(a.when, e, r); }).map(function (a) { return btn(pv(a.label, e, r), { iconOnly: true, icon: a.icon, sm: true, act: a.act, data: pvArgs(a.args, e, r) }); }).join('');
+            return html ? '<span class="cap-acts">' + html + '</span>' : '';
+          };
+          const multi = rows.length > 1;
+          if (multi) {
+            const line = function (e) { const o = opens.find(function (q) { return pvOk(q.when, e, r); }) || {}, sp = pvParts(t.state, e, r), clk = pv(t.clockWhen, e, r), act = o.act || c.act;
+              const text = capText(sp + (clk ? ' · <span class="num"' + (pv(t.ticking, e, r) ? ' data-tick="run"' : '') + '>' + h(clockText(pv(t.seconds, e, r))) + '</span>' : ''));
+              const link = act ? '<button type="button" class="cap-row" data-act="' + h(act) + '"' + argAttrs(Object.assign({ id: id }, pvArgsObj(o.args, e, r))) + '>' + text + '</button>' : text;
+              return '<span class="cap-line">' + link + acts(e) + '</span>'; };
+            const w = whoInfo(id), identity = capText('<b>' + h(w.name) + '</b>' + (w.handle ? ' <span class="faint">' + h(w.handle) + '</span>' : ''));
+            cap.body = '<span class="cap-rows">' + rows.map(line).join('') + '<span class="cap-row-who">' + identity + '</span></span>'; cap.cls += ' cap-multi';
+          }
+          const rawKey = (t && t.key ? pv(t.key, x, r) : x.key) || x.id || (x.mid ? id + ':' + x.mid : '') || id;
+          return Object.assign(cap, { key: rawKey, act: multi ? '' : open.act || c.act, data: argAttrs(Object.assign({ id: id }, pvArgsObj(open.args, x, r))),
+            tip: (t ? pv(t.tip, x, r) : x.tip) || cap.tip, actions: multi ? '' : acts(x) });
         };
-        const multi = rows.length > 1;
-        if (multi) {
-          const line = function (e) { const o = opens.find(function (q) { return pvOk(q.when, e, root); }) || {}, sp = pvParts(t.state, e, root), clk = pv(t.clockWhen, e, root), act = o.act || c.act;
-            const text = capText(sp + (clk ? ' · <span class="num"' + (pv(t.ticking, e, root) ? ' data-tick="run"' : '') + '>' + h(clockText(pv(t.seconds, e, root))) + '</span>' : ''));
-            const link = act ? '<button type="button" class="cap-row" data-act="' + h(act) + '"' + argAttrs(Object.assign({ id: id }, pvArgsObj(o.args, e, root))) + '>' + text + '</button>' : text;
-            return '<span class="cap-line">' + link + acts(e) + '</span>'; };
-          const w = whoInfo(id), identity = capText('<b>' + h(w.name) + '</b>' + (w.handle ? ' <span class="faint">' + h(w.handle) + '</span>' : ''));
-          cap.body = '<span class="cap-rows">' + rows.map(line).join('') + '<span class="cap-row-who">' + identity + '</span></span>'; cap.cls += ' cap-multi';
-        }
-        const rawKey = (t && t.key ? pv(t.key, x, root) : x.key) || x.id || (x.mid ? id + ':' + x.mid : '') || id;
-        return Object.assign(cap, { key: rawKey, act: multi ? '' : open.act || c.act, data: argAttrs(Object.assign({ id: id }, pvArgsObj(open.args, x, root))),
-          tip: (t ? pv(t.tip, x, root) : x.tip) || cap.tip, actions: multi ? '' : acts(x) });
+        if (Array.isArray(c.from)) c.from.forEach(function (entry) {
+          if (!entry || (!entry.from && !entry.vm && /^plugin:/.test(entry.ref || ''))) return;
+          if (entry.hidden || (entry.key && pdlNodeHidden(entry.key))) return;
+          if (entry.plugin) pdlPluginNeed(entry.plugin);
+          let entrySc = sc, entryRoot = root;
+          if (entry.vm) {
+            entrySc = entryRoot = vmRead(entry.vm);
+            if (!entrySc) return;
+          }
+          if (!pvOk(entry.when, entrySc, entryRoot)) return;
+          if (entry.from) pvList(entry.from, entrySc, entryRoot).forEach(function (x) { xs.push(draw(x, entry.item, entryRoot)); });
+          else xs.push(draw(entry, null, entryRoot));
+        });
+        else pvList(c.from, sc, root).forEach(function (x) { xs.push(draw(x, null, root)); });
+        if (!xs.length) return c.key ? '<span class="rstack m" style="--n:0" hidden><span class="rstack-in"></span></span>' : '';
+        return capStack(xs, { label: c.label, size: 'm' });
       };
-      if (Array.isArray(c.from)) c.from.forEach(function (entry) { if (entry.from) pvList(entry.from, sc, root).forEach(function (x) { xs.push(draw(x, entry.item)); }); else xs.push(draw(entry)); });
-      else pvList(c.from, sc, root).forEach(function (x) { xs.push(draw(x)); });
-      return xs.length ? capStack(xs, { label: c.label, size: 'm' }) : '';
+      if (c.key && typeof ctLeaf === 'function') {
+        const base = 'capsules:' + c.key + '@' + (PV.region || '') + ':' + (PV.tabKey || '');
+        let leafKey = base;
+        if (typeof CT_SEEN !== 'undefined' && CT_SEEN) {
+          let n = 1;
+          while (CT_SEEN.has(leafKey)) leafKey = base + '~' + (++n);
+        }
+        if (!CT_UP.some(function (u) { return u === base || u.indexOf(base + '~') === 0; })) {
+          let coreSnap = '';
+          try {
+            const entries = Array.isArray(c.from) ? c.from : [{ from: c.from }];
+            coreSnap = JSON.stringify(entries.map(function (e) {
+              if (!e) return null;
+              if (e.vm) return { k: e.key || '', v: e.vm, h: !!(e.hidden || (e.key && pdlNodeHidden(e.key))) };
+              return e.from ? pvList(e.from, sc, root) : e;
+            }));
+          } catch (_) { coreSnap = String(Date.now()); }
+          const sig = (S.route || '') + '|' + (S.lang || '') + '|' + (NAV_CTX ? NAV_CTX.id : '') + '|' + coreSnap;
+          return ctLeaf(leafKey, sig, renderCaps, true);
+        }
+      }
+      return renderCaps();
     }
     case 'view': { const id = pv(c.id, sc, root); return 'data' in c ? pdlViewOf(id, pv(c.data, sc, root)) : pdlView(id, c.key || c.ins || ''); }
     case 'stack': return '<div class="vstack">' + pvControls(c.items || [], sc, root) + '</div>';   /* 竖着叠的一列（底对齐）；子项位置变了时组件自己做过渡 */

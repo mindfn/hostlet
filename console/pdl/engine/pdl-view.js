@@ -157,6 +157,7 @@ function pvBlocks(blocks, sc, root) {
       if (PV.block) PV.block(b);
       if (b.sources) { const data = pdlSourceOf(b, sc); return pvBlocks([Object.assign({}, b, { sources: null })], data, data); }
       if (!pvOk(b.when, sc, root)) return '';
+      if (!b.type && /^plugin:/.test(b.ref || '')) return '';   /* 已停用或已迁移的插件引用占位：静默跳过 */
       if (b.plugin) pdlPluginNeed(b.plugin);   /* 插件插进来的块画出来了：取回它的子树（延迟加载） */
       if (b.type === 'frame') b = pdlFrameOf(b, sc, root);
       const st = b.load ? pv(b.load, sc, root) : '';   /* 块的读取状态（load 绑定到数据层的状态）：加载中 / 出错 / 空都由组件库画，块只声明文字 */

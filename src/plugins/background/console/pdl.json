@@ -1,40 +1,6 @@
 {
  "eager": true,
  "views": {
-  "background.composer": {
-   "vm": "plugin:background/composer",
-   "blocks": [
-    {
-     "type": "capsules",
-     "label": "t:wsBackground.title",
-     "from": [
-      {
-       "from": "$.items",
-       "item": {
-        "key": "@key",
-        "who": "background",
-        "dot": "@dot",
-        "state": [
-         {
-          "text": "@label"
-         }
-        ],
-        "tip": "@tip",
-        "open": [
-         {
-          "act": "hlGo",
-          "args": {
-           "a": "@address",
-           "mid": "@mid"
-          }
-         }
-        ]
-       }
-      }
-     ]
-    }
-   ]
-  },
   "background.msgState": {
    "vm": "plugin:background/msgState",
    "inputVm": true,
@@ -126,12 +92,32 @@
  "inserts": [
   {
    "id": "composer-jobs",
-   "anchor": "composer.run",
+   "anchor": "composer.run.capsules",
    "at": "inside",
    "priority": 20,
    "node": {
-    "type": "view",
-    "id": "background.composer"
+    "vm": "plugin:background/composer",
+    "from": "$.items",
+    "item": {
+     "key": "@key",
+     "who": "background",
+     "dot": "@dot",
+     "state": [
+      {
+       "text": "@label"
+      }
+     ],
+     "tip": "@tip",
+     "open": [
+      {
+       "act": "hlGo",
+       "args": {
+        "a": "@address",
+        "mid": "@mid"
+       }
+      }
+     ]
+    }
    }
   },
   {

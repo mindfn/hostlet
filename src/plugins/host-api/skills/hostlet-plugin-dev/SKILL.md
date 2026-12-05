@@ -61,7 +61,7 @@ my-plugin/
 
 ### 纯 PDL 容器锚点与显式 `ui` 契约
 
-- **容器贡献走标准 `inserts`**：向控制台现有区域插入内容时，直接使用 `pdl.json` 的 `inserts` 挂到公开锚点（如执行区 `execution.sections`、输入框分道 `composer.run` / `composer.notice` / `composer.end`、单条消息正文下方 `chat.msg.body`、设置侧栏 `nav.settings`、扩展分类 `ext.kinds` 等），配合 `type: "view"` 节点与可选 `data: "@"` 传递上下文；不要在壳层硬编码插件名或特造专用槽位 API。
+- **容器贡献走标准 `inserts`**：向控制台现有区域插入内容时，直接使用 `pdl.json` 的 `inserts` 挂到公开锚点（如执行区 `execution.sections`、输入框运行胶囊堆 `composer.run.capsules`、输入框分道 `composer.run` / `composer.notice` / `composer.end`、单条消息正文下方 `chat.msg.body`、设置侧栏 `nav.settings`、扩展分类 `ext.kinds` 等）；独立块配合 `type: "view"` 节点与可选 `data: "@"` 传递上下文，需要与成员运行胶囊共享同一半重叠堆叠与层级时直接向 `composer.run.capsules` 贡献 `{ vm, from, item }` 胶囊源；不要在壳层硬编码插件名或特造专用槽位 API。
 - **禁止直接引用壳层全局变量**：`console/view.mjs` 只能通过工厂参数 `ui` 与标准浏览器/JS API 访问宿主能力，严禁直接读写 `HL`、`HLP`、`HU`、`S`、`A`、`VM`、`NAV`、`render`、`hlFetch`、`hlSave`、`tc`、`val`、`toast` 等壳层全局变量（内置插件由 AST 静态单测门禁强制校验）。常用能力统一走 `ui`：
   - 请求、渲染与单消息刷新：`ui.request`、`ui.render(scope?)`、`ui.drawSoon()`、`ui.touchMessage(topicId, mid)`、`ui.keyed(name)`、`ui.keyedList(keys, read)`、`ui.reads(name, spec)`。
   - 状态与导航：`ui.topic()`、`ui.topicById(id)`、`ui.topics()`、`ui.topicPath(id)`、`ui.topicRef(id)`、`ui.topicStatus(topicId)`、`ui.member(id)`、`ui.members()`、`ui.owner()`、`ui.route()`、`ui.go(address, after?)`、`ui.open(page, args)`、`ui.onTopicChange(fn)`、`ui.registerTopicQuery(param, handler)`、`ui.registerTopicIndicator(kind, spec)`。
