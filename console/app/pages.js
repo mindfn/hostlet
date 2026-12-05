@@ -389,7 +389,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
   }
   if (trace.length) segs.push({ key: m.id + ':trace', list: 'hl-retry-trace-' + m.id, trace: [{ items: trace }] });
   const job = HL.topic.run?.liveByMessage?.get(m.id);
-  if (job) segs.push({ key: m.id + ':running', status: { signal: 'spin', text: tc('hl.run.jRunning'), since: job.startedAt } });
+  if (job) segs.push({ key: m.id + ':running', status: { signal: 'spin', text: hlRunJobState(job), since: job.startedAt } });
   const from = hlFrom(m.from), foot = [];
   if (model) foot.push(model);
   if (turn && turn.endedAt && turn.startedAt) foot.push(tc('hl.msg.took', hlTook(turn.endedAt - turn.startedAt)));
@@ -1272,9 +1272,10 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   const liveSig = live ? [hlObjId(live), live.model || '', live.priorParts || 0, (live.read || []).join(','), live.parts.map(function (p) {
     return p.type + ':' + (p.text?.length || 0) + ':' + (p.status || '') + ':' + (p.rev || '') + ':' + (p.state || '');
   }).join(';')].join('|') : '';
+  const job = t.run?.liveByMessage?.get(m.id);
   return [
     t.id, plan.archived, plan.canCompose, S.lang, HL_MEMBERS_VER, HL_OWNER_VER,
-    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted, t.run?.liveByMessage?.get(m.id)?.startedAt || 0,
+    hlObjId(m), m.status || '', m.turnId || '', !!m.replyToDeleted, !!m.threadDeleted, job?.startedAt, job?.status, job?.readyAt,
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
@@ -1934,7 +1935,9 @@ VM.hlComposer = function () {
     runners: hlRunners(live, name), jobRunners: [...(t.run?.liveByMessage?.values() || [])]
       .sort((a, b) => a.startedAt - b.startedAt).map((job) => {
         const summary = (job.note?.trim() || job.command).replace(/\s+/g, ' ');
-        return { mid: job.messageId, label: summary, tip: tc(job.messageDeleted ? 'hl.chat.jobInExecution' : 'hl.chat.jumpJob', summary),
+        const phase = job.status === 'starting' || job.readyAt != null ? hlRunJobState(job) : '';
+        const label = phase ? phase + ' · ' + summary : summary;
+        return { mid: job.messageId, label: label, dot: job.status === 'starting' ? 'info' : 'run', tip: tc(job.messageDeleted ? 'hl.chat.jobInExecution' : 'hl.chat.jumpJob', label),
           address: job.messageDeleted ? 'chat-' + t.id + '?job=' + encodeURIComponent(job.id) : undefined };
       }), notices: hlNewsItems(t, name) });
 };
@@ -3890,9 +3893,14 @@ async function hlDirPick(title, on) {
   }
 }
 /* 执行: what is running for this topic now, what runs in the background for it, and the turns that have ended. */
-const HL_RUN_TONES = { running: 'run', completed: 'ok', failed: 'danger', canceled: 'warn' };
+const HL_RUN_TONES = { starting: 'info', running: 'run', completed: 'ok', failed: 'danger', canceled: 'warn' };
 const HL_RUN_MEMBER_STATE_KEYS = { running: 'hl.run.mRunning', idle: 'hl.run.mIdle', ended: 'hl.run.mEnded', sealed: 'hl.run.mSealed' };
-const HL_RUN_JOB_STATE_KEYS = { running: 'hl.run.jRunning', completed: 'hl.run.jCompleted', failed: 'hl.run.jFailed', canceled: 'hl.run.jCanceled' };
+const HL_RUN_JOB_STATE_KEYS = { starting: 'hl.run.jStarting', running: 'hl.run.jRunning', completed: 'hl.run.jCompleted', failed: 'hl.run.jFailed', canceled: 'hl.run.jCanceled' };
+function hlRunJobState(job) {
+  if (job.status === 'running' && job.readyAt != null) return tc('hl.run.jReady');
+  if (job.status === 'canceled' && job.stopped) return tc('hl.common.stopped');
+  return tc(HL_RUN_JOB_STATE_KEYS[job.status]);
+}
 function hlResetIn(ms, now) {
   if (ms == null) return '';
   const diff = ms - (now == null ? Date.now() : now);
@@ -4078,10 +4086,10 @@ VM.hlRun = function () {
     HL_RUN_JOB_ROW.get(id);
     const j = t.run?.jobs.find(function (x) { return String(x.id) === id; });
     if (!j) return null;
-    const running = j.status === 'running';
-    const state = j.status === 'canceled' && j.stopped ? tc('hl.common.stopped') : tc(HL_RUN_JOB_STATE_KEYS[j.status]);
+    const running = hlRunJobActive(j);
     const details = [
-      name(j.memberId), state, running && j.runningFor ? tc('hl.run.runningFor', j.runningFor) : '',
+      name(j.memberId), hlRunJobState(j), j.readyAt != null ? tc('hl.run.readyIn', hlTook(j.readyAt - j.startedAt)) : '',
+      running && j.runningFor ? tc('hl.run.runningFor', j.runningFor) : '',
       j.durationMs != null ? tc('hl.msg.took', hlTook(j.durationMs)) : '', j.code != null ? tc('hl.run.exitCode', j.code) : '',
       j.signal ? tc('hl.run.signal', j.signal) : '', j.error, j.note, j.messageDeleted ? tc('hl.run.doneMsgDeleted') : '',
     ];

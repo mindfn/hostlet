@@ -509,6 +509,196 @@ test('a service that exits by itself reports failure even with exit code zero', 
   await t.close();
 });
 
+test('readiness waits for a usable HTTP service and wakes the recipient again on the same message when stopped', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'delayed HTTP startup' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  const events: { status: string; readyAt?: number }[] = [];
+  t.watchPush('background.changed', payload => events.push(payload as typeof events[number]));
+  const file = (name: string) => join(topic.dir, name);
+  writeFileSync(file('server.cjs'), `
+    const fs = require('node:fs'), http = require('node:http');
+    const server = http.createServer((req, res) => {
+      res.statusCode = fs.existsSync('initialized') ? 200 : 503;
+      res.end('preview');
+    });
+    server.listen(0, '127.0.0.1', () => fs.writeFileSync('port', String(server.address().port)));
+  `);
+  writeFileSync(file('probe.cjs'), `
+    const fs = require('node:fs');
+    if (!fs.existsSync('port')) process.exit(1);
+    fetch('http://127.0.0.1:' + fs.readFileSync('port', 'utf8')).then(r => {
+      fs.appendFileSync('attempts', r.status + '\\n');
+      process.exit(r.ok ? 0 : 1);
+    }).catch(() => process.exit(1));
+  `);
+  const result = await entry.invoke('instances.job_start', {
+    topicId: topic.id, memberId: ann.id, service: true, command: 'node server.cjs', readyCommand: 'node probe.cjs',
+  }) as { id: string; status: string };
+  assert.equal(result.status, 'starting');
+  const [start] = await jobs(t, topic.id);
+  assert.equal(start!.status, 'starting');
+  assert.equal(start!.readyAt, undefined);
+  assert.equal(start!.readyTimeout, 60);
+  const initial = t.messages.get(start!.messageId!)!;
+  assert.match(initial.content, /常驻服务启动中/);
+  assert.deepEqual(initial.to, []);
+  await until(() => existsSync(file('attempts')), 'a live HTTP listener to respond before initialization');
+  assert.match(readFileSync(file('attempts'), 'utf8'), /^(503\n)+$/);
+  assert.deepEqual(t.inbox(ann.id), []);
+  writeFileSync(file('initialized'), '');
+  const reads = () => t.messages.page(topic.id).filter(m => m.from.id === ann.id && m.status === 'completed' && m.read?.includes(initial.id)).length;
+  await until(() => reads() === 1, 'first member turn to read the ready revision');
+  const [ready] = await jobs(t, topic.id);
+  assert.equal(ready!.status, 'running');
+  assert.equal(ready!.messageId, initial.id);
+  assert.ok(typeof ready!.readyAt === 'number' && ready!.readyAt >= start!.startedAt);
+  assert.deepEqual(t.messages.get(initial.id)!.to, [ann.id]);
+  assert.match(t.messages.get(initial.id)!.content, /常驻服务运行中（已就绪，启动用时/);
+  assert.equal((await fetch('http://127.0.0.1:' + readFileSync(file('port'), 'utf8'))).status, 200);
+  await entry.invoke('instances.job_stop', { id: result.id });
+  await until(() => reads() === 2, 'second member turn to read the terminal revision');
+  const [end] = await jobs(t, topic.id, true);
+  assert.deepEqual([end!.status, end!.readyAt, end!.address], ['canceled', ready!.readyAt, start!.address]);
+  const final = t.messages.get(initial.id)!;
+  assert.deepEqual([final.seq, final.createdAt, final.to], [initial.seq, initial.createdAt, [ann.id]]);
+  assert.match(final.content, /服务已停止/);
+  assert.equal(t.messages.page(topic.id).filter(m => m.from.id === 'background').length, 1);
+  assert.deepEqual(events.map(e => [e.status, e.readyAt]), [['starting', undefined], ['running', ready!.readyAt], ['canceled', ready!.readyAt]]);
+});
+
+test('readiness accepts split stdout or stderr text and cancels the competing probe tree', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'output readiness' }), entry = t.host.runtime.get('entry');
+  writeFileSync(join(topic.dir, 'probe.cjs'), `
+    const fs = require('node:fs');
+    fs.writeFileSync(process.argv[2], String(process.pid));
+    setInterval(() => {}, 1000);
+  `);
+  writeFileSync(join(topic.dir, 'serve.cjs'), `
+    const fs = require('node:fs'), name = process.argv[2], out = process[name];
+    const timer = setInterval(() => {
+      if (!fs.existsSync(name)) return;
+      clearInterval(timer);
+      out.write('list');
+      setTimeout(() => out.write('ening:4096'), 30);
+    }, 10);
+    setInterval(() => {}, 1000);
+  `);
+  for (const stream of ['stdout', 'stderr']) {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, command: 'node serve.cjs ' + stream, service: true,
+      readyCommand: 'node probe.cjs ' + stream, readyPattern: 'listening:',
+    }) as { id: string };
+    const [row] = await jobs(t, topic.id);
+    const card = row!.messageId!;
+    await until(() => t.messages.get(card)!.content.includes('已就绪'), 'a split, unterminated banner on ' + stream);
+    assert.match(t.messages.get(card)!.content, /listening:4096/);
+    const pid = Number(readFileSync(join(topic.dir, stream), 'utf8'));
+    await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 'competing probe to exit');
+    await entry.invoke('instances.job_stop', { id });
+    await until(() => !t.host.runtime.get('background').get(id), 'ready service to stop');
+  }
+});
+
+test('readiness retries a bounded probe serially and retires the poller after success', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'probe timeout' }), entry = t.host.runtime.get('entry');
+  writeFileSync(join(topic.dir, 'probe.cjs'), `
+    const fs = require('node:fs');
+    if (!fs.existsSync('pid')) {
+      fs.writeFileSync('pid', String(process.pid));
+      setInterval(() => {}, 1000);
+    } else {
+      try { process.kill(Number(fs.readFileSync('pid')), 0); fs.writeFileSync('overlap', ''); process.exit(1); }
+      catch { fs.appendFileSync('success', '1'); }
+    }
+  `);
+  const { id } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: longCommand, service: true, readyCommand: 'node probe.cjs', readyTimeout: 15,
+  }) as { id: string };
+  const mid = t.messages.page(topic.id).at(-1)!.id;
+  await until(() => t.messages.get(mid)!.content.includes('已就绪'), 'a fresh probe after a hanging probe is killed');
+  assert.equal(existsSync(join(topic.dir, 'overlap')), false);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  assert.equal(readFileSync(join(topic.dir, 'success'), 'utf8'), '1');
+  await entry.invoke('instances.job_stop', { id });
+});
+
+test('readiness rejects invalid options before spawn and distinguishes early exit, deadline and deliberate stop', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'startup failures' }), entry = t.host.runtime.get('entry');
+  for (const options of [
+    { readyCommand: 'exit 0' }, { readyPattern: 'ok' }, { readyTimeout: 1 }, { service: true, readyTimeout: 1 },
+    { service: true, readyCommand: '  ' }, { service: true, readyPattern: '' }, { service: true, readyPattern: 'ok', readyTimeout: 0 },
+  ]) {
+    const res = await fetch(t.host.url + '/api/jobs', { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ topicId: topic.id, command: longCommand, ...options }) });
+    assert.equal(res.status, 400, JSON.stringify(options));
+  }
+  assert.deepEqual(await jobs(t, topic.id, true), []);
+  const run = async (command: string, readyTimeout: number) => {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, service: true, command, readyPattern: 'initialized', readyTimeout,
+    }) as { id: string };
+    const card = t.messages.page(topic.id).at(-1)!;
+    return { id, card };
+  };
+  for (const [command, seconds, title, status] of [
+    ['node -e "console.error(123)"', 20, '服务启动失败', 'failed'],
+    [longCommand, 1, '服务启动超时', 'failed'],
+    [longCommand, 20, '服务已停止', 'canceled'],
+  ] as const) {
+    const { id, card } = await run(command, seconds);
+    if (status === 'canceled') await entry.invoke('instances.job_stop', { id });
+    await until(() => !t.host.runtime.get('background').get(id), 'startup to finish');
+    const [record] = await jobs(t, topic.id, true);
+    assert.deepEqual([record!.status, record!.readyAt, record!.messageId], [status, undefined, card.id]);
+    const result = t.messages.get(card.id)!;
+    assert.ok(result.content.includes(title));
+    assert.deepEqual(result.to, ['owner']);
+    if (seconds === 1) assert.equal(record!.timedOut, true);
+    if (record!.code === 0) assert.match(result.content, /输出（末尾部分）：\n```\n123\n```/);
+  }
+});
+
+test('readiness restart reconciliation distinguishes startup from a ready service and releases the pending probe', async (test) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'restart during startup' });
+  const entry = t.host.runtime.get('entry');
+  const pidFile = join(topic.dir, 'probe-pid');
+  writeFileSync(join(topic.dir, 'pending.cjs'), "require('node:fs').writeFileSync('probe-pid', String(process.pid)); setInterval(() => {}, 1000);");
+  const start = (readyCommand: string) => entry.invoke('instances.job_start', {
+    topicId: topic.id, service: true, command: longCommand, readyCommand,
+  }) as Promise<{ id: string }>;
+  const pending = await start('node pending.cjs');
+  const ready = await start('exit 0');
+  await until(() => existsSync(pidFile) && t.messages.page(topic.id).some(m => m.content.includes('已就绪')), 'pending probe and ready service');
+  const live = await jobs(t, topic.id);
+  const pid = Number(readFileSync(pidFile, 'utf8'));
+  await t.close(true);
+  await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, 'probe to exit with the host');
+  const next = await testHost(t.home);
+  test.after(() => next.close());
+  assert.deepEqual(await jobs(next, topic.id), []);
+  const history = await jobs(next, topic.id, true);
+  for (const [id, title] of [[pending.id, '服务启动中断（宿主重启）'], [ready.id, '服务已停止（宿主重启）']] as const) {
+    const before = live.find(j => j.id === id)!;
+    const after = history.find(j => j.id === id)!;
+    assert.deepEqual([after.status, after.messageId, after.readyAt], ['failed', before.messageId, before.readyAt]);
+    assert.equal(typeof after.readyAt, id === ready.id ? 'number' : 'undefined');
+    const card = next.messages.get(after.messageId!)!;
+    assert.ok(card.content.includes(title));
+    assert.deepEqual(card.to, ['owner']);
+  }
+  assert.deepEqual(openJobs(next), []);
+});
+
 test('a recurring check reports in the job thread and stops a job at its timeout', async ({ mock }) => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'scheduled checks' });

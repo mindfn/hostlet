@@ -5739,6 +5739,39 @@ test('the composer discovers every running job without history and discards supe
   assert.deepEqual(json('VM.hlComposer().jobRunners'), []);
 });
 
+test('service readiness stays live in the composer and execution history until the terminal push', async () => {
+  const { run, json } = runPanel();
+  await run(`
+    const livePath = '/api/jobs?topic=first';
+    let service = { id: 'preview', topicId: 'first', messageId: 'card', address: 'chat-first/card',
+      command: 'serve', note: 'Preview', memberId: 'ann', service: true, startedAt: 1000, status: 'starting' };
+    const done = Array.from({ length: 21 }, (_, i) => ({ id: 'past'+i, topicId: 'first', status: 'completed' }));
+    HL_NAV.state.apply([{ type: 'set', path: ['first'], group: 'tree', values: { runningJobs: 1 } }]);
+    reply(livePath, [service]);
+    hlOpenTopic('first');
+  `);
+  run("showPanel('overview')");
+  await settlePanel();
+  assert.deepEqual(json('VM.hlComposer().jobRunners.map(j => [j.mid, j.dot, j.label])'), [
+    ['card', 'info', run("tc('hl.run.jStarting')") + ' · Preview'],
+  ]);
+  assert.equal(run("requested(jobsPath('first'))"), 0);
+  run("replies.set(jobsPath('first'), () => [service, ...done]); showPanel('run')");
+  await settlePanel();
+  assert.equal(run('vm().jobs.length'), 21);
+  assert.equal(run('vm().moreJobs'), true);
+  assert.equal(run("vm().jobs[0].sub.includes(tc('hl.run.jStarting')) && vm().jobs[0].canStop"), true);
+  run("service = { ...service, status: 'running', readyAt: 3000 }; emit('background.changed', {topicId:'first', status:'running', readyAt:3000})");
+  await settlePanel();
+  assert.equal(run("VM.hlComposer().jobRunners[0].label.includes(tc('hl.run.jReady'))"), true);
+  assert.equal(run("vm().jobs[0].sub.includes(tc('hl.run.readyIn', hlTook(2000)))"), true);
+  assert.equal(run("vm().jobs[0].go"), 'chat-first/card');
+  run("service = { ...service, status: 'failed' }; emit('background.changed', {topicId:'first', status:'failed'})");
+  await settlePanel();
+  assert.deepEqual(json('VM.hlComposer().jobRunners'), []);
+  assert.equal(run('vm().jobs[0].canStop'), false);
+});
+
 test('execution fetches job history on demand, retries a failed page and preserves opened pages across a push', async () => {
   const { run, json } = runPanel();
   await run(`
