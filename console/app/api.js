@@ -804,7 +804,7 @@ function hlOpenTopic(id, signal) {
       HU.runSessionTopic = '';
       S.thread = id;
       const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
-        openFloors: new Set(), closedFloors: new Set(),
+        openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
         foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
       if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
       else if (floor && !messages.some(function (m) { return m.id === floor.thread; })) hlEnsureFloor(HL.topic, floor.thread);

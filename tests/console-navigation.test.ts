@@ -7913,6 +7913,141 @@ test('a floor folds by config, hides ordinary replies by default without a dupli
     { label: '1 条回复 · 收起', open: true, toggle: false, alert: true });
 });
 
+test('a long floor jumps to a local window, expands omitted runs in 10-item steps, and collapses in one click', async () => {
+  const { run } = messageNavigation();
+  run(`
+    const replies = Array.from({ length: 50 }, (_, i) => historyMessage(i + 2, { thread: 'msg_1', replyTo: 'msg_1', content: '回复' + (i + 1) }));
+    HL.topic = channel('top_here', [historyMessage(1, { content: '楼主' }), ...replies]);
+    HL.topic.closedFloors = new Set();
+    HL.topic.revealedFloors = new Map();
+    HL.topic.foldSeq = 51;
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 3 },
+    ] }] };
+    hlStreamMarkDirty();
+  `);
+  const mids = () => JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => i.mid))'));
+  const omits = () => JSON.parse(run("JSON.stringify(VM.hlStream().items.filter(i => i.floorSummary).map(i => ({ text: i.floorSummary.toggle.text, act: i.floorSummary.toggle.act, args: i.floorSummary.toggle.args })))"));
+
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_49', 'msg_50', 'msg_51']);
+  assert.deepEqual(omits(), [{ text: '省略 47 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 47 } }]);
+
+  // Explicit jump to reply #30 (msg_31) reveals only the 3-reply window [msg_31..msg_33] without exploding all 50.
+  await run("hlJumpToMessage(HL.topic, 'msg_31')");
+  assert.equal(run('HL.topic.openFloors.has("msg_1")'), false, 'jumping into a 50-reply floor does not open the entire floor');
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_31', 'msg_32', 'msg_33', 'floor:omit:msg_1:1', 'msg_49', 'msg_50', 'msg_51']);
+  assert.deepEqual(omits(), [
+    { text: '省略 29 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 29 } },
+    { text: '省略 15 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 32, end: 47 } },
+  ]);
+  assert.equal(run('VM.hlStream().items[0].floor.open'), true, 'floor head switches to collapse once replies are manually revealed');
+
+  // Clicking the top omit run expands the 10 replies right above msg_31 (msg_21..msg_30), leaving the bottom omit run untouched.
+  run("A.hlFloorExpandRun({ mid: 'msg_1', start: 0, end: 29 })");
+  assert.deepEqual(omits(), [
+    { text: '省略 19 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 19 } },
+    { text: '省略 15 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 32, end: 47 } },
+  ]);
+  assert.ok(mids().includes('msg_21') && mids().includes('msg_30') && !mids().includes('msg_20'));
+
+  // Clicking the middle omit run expands 10 replies downward from msg_33 (msg_34..msg_43), leaving 5 omitted below.
+  run("A.hlFloorExpandRun({ mid: 'msg_1', start: 32, end: 47 })");
+  assert.deepEqual(omits(), [
+    { text: '省略 19 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 19 } },
+    { text: '省略 5 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 42, end: 47 } },
+  ]);
+  assert.ok(mids().includes('msg_34') && mids().includes('msg_43') && !mids().includes('msg_44'));
+
+  // Clicking the remaining 5-reply omit run reveals all 5 and removes that omit bar.
+  run("A.hlFloorExpandRun({ mid: 'msg_1', start: 42, end: 47 })");
+  assert.deepEqual(omits(), [{ text: '省略 19 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 19 } }]);
+
+  // One click on the floor head collapses the whole floor back to default tail.
+  run("A.hlFloorToggle({ mid: 'msg_1' })");
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_49', 'msg_50', 'msg_51']);
+  assert.equal(run('VM.hlStream().items[0].floor.open'), false);
+
+  // Under default floorTail=0: floor head expands the newest 10 replies, and explicit jump / alert badge reveals only the target reply.
+  run(`
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 0 },
+    ] }] };
+    HL.topic.openFloors = new Set();
+    HL.topic.closedFloors = new Set();
+    HL.topic.revealedFloors = new Map();
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['msg_1']);
+  run("A.hlFloorToggle({ mid: 'msg_1' })");
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_42', 'msg_43', 'msg_44', 'msg_45', 'msg_46', 'msg_47', 'msg_48', 'msg_49', 'msg_50', 'msg_51']);
+  assert.deepEqual(omits(), [{ text: '省略 40 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 40 } }]);
+  run("A.hlFloorToggle({ mid: 'msg_1' })");
+  assert.deepEqual(mids(), ['msg_1']);
+
+  run("HL.topic.unread = [{ messageId: 'msg_31', memberId: 'owner' }]; HL.topic.closedFloors = new Set(); hlStreamMarkDirty()");
+  await run("A.hlFloorOpen({ mid: 'msg_1' })");
+  assert.equal(run('HL.topic.openFloors.has("msg_1")'), false);
+  assert.deepEqual(mids(), ['msg_1', 'floor:omit:msg_1:0', 'msg_31', 'floor:omit:msg_1:1']);
+  assert.deepEqual(omits(), [
+    { text: '省略 29 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 0, end: 29 } },
+    { text: '省略 20 条', act: 'hlFloorExpandRun', args: { mid: 'msg_1', start: 30, end: 50 } },
+  ]);
+});
+
+test('concurrent live replies do not consume floorTail quota and always keep their same-floor trigger visible', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js');
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'a', name: 'A', handle: 'a', enabled: true, kind: 'agent' },
+      { id: 'b', name: 'B', handle: 'b', enabled: true, kind: 'agent' },
+      { id: 'c', name: 'C', handle: 'c', enabled: true, kind: 'agent' },
+    ];
+    fixtureTopics([{ id: 'top_live_m', title: '并发', archivedAt: null }]);
+    const reply = (n, extra) => Object.assign({ id: 'r' + n, seq: n, createdAt: n, from: { kind: 'member', id: 'a' }, content: '回复' + n, parts: [], thread: 'm1', replyTo: 'm1' }, extra || {});
+    const turn = (id, memberId, replyTo) => ({ messageId: id, turnId: 't_' + id, memberId, startedAt: 100, seq: null, thread: 'm1', replyTo, read: [replyTo], parts: [] });
+    HL.topic = { id: 'top_live_m', text: '', attach: [], turns: {}, unread: [], openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(), expandedRetries: new Set(), foldSeq: 10,
+      live: { live1: turn('live1', 'a', 'r6'), live2: turn('live2', 'b', 'r6'), live3: turn('live3', 'c', 'r6') },
+      messages: [
+        { id: 'm1', seq: 0, createdAt: 0, from: { kind: 'member', id: 'owner' }, content: '楼主', parts: [] },
+        reply(1), reply(2), reply(3), reply(4), reply(5),
+        reply(6, { from: { kind: 'member', id: 'owner' }, content: '@a @b @c 一起看' }),
+      ] };
+    HLP.config = { groups: [{ scope: 'settings', fields: [
+      { key: 'chat.floorFoldAt', value: 1 },
+      { key: 'chat.floorTail', value: 1 },
+    ] }] };
+  `);
+  const mids = () => JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))'));
+
+  // m=1 with 3 live replies: live turns do not eat m=1, and trigger r6 + all 3 live replies stay visible.
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r6', 'live1', 'live2', 'live3']);
+
+  // m=0 (default): trigger r6 STILL stays visible alongside the 3 live replies.
+  nav.run("HLP.config.groups[0].fields[1].value = 0; hlStreamMarkDirty()");
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r6', 'live1', 'live2', 'live3']);
+
+  // 1 member finishes and saves r7 while 2 remain live on r6: under m=1, r6 (trigger) + r7 (newest saved) + live2 + live3 ALL stay visible.
+  nav.run(`
+    HLP.config.groups[0].fields[1].value = 1;
+    delete HL.topic.live.live1;
+    HL.topic.messages.push({ id: 'r7', seq: 7, createdAt: 7, from: { kind: 'member', id: 'a' }, content: 'A 已完成', parts: [], thread: 'm1', replyTo: 'r6' });
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r6', 'r7', 'live2', 'live3']);
+
+  // A live turn replying directly to the floor head under m=0 does not drag unrelated historical replies into view.
+  nav.run(`
+    HLP.config.groups[0].fields[1].value = 0;
+    HL.topic.live = { live_head: { messageId: 'live_head', turnId: 't_h', memberId: 'b', startedAt: 200, seq: null, thread: 'm1', replyTo: 'm1', read: ['m1'], parts: [] } };
+    hlStreamMarkDirty();
+  `);
+  assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'live_head']);
+});
+
 test('a message the person sends stays below a floor whose reply is still being written', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js');
