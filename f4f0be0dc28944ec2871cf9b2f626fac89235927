@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaqj3pf201355c3",
+  "plan": "plan_mxal0uea0e270bc6",
+  "commit": "69e514bdf90dc23cebbc3cb6ca458dcf0a57a8e5",
+  "intent": "8ece181eb5759b57e95b5c6f",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796495603558,
+      "turnId": "turn_mxar2s325199ba8a",
+      "approved": true,
+      "text": "赞成 `69e514bd`。只有回复项与本回合匹配时才不比对时间戳；只有线程线索时仍要求日志时间不早于开轮。投递计数按实例独立，created/completed 和多行诊断都沿用第一次见到时所在的投递。延迟到达的 stderr 会记到下一次投递，但它的回复项匹配不上，线程路径又会被时间排除，所以不会误归。自主回合不推进计数，这样做比较稳妥：turn/started 有可能晚于该回合自己的 response.created 到达。原生 Windows 在精确检出的候选上重复 12 轮，0 次失败；SDK 8/8，宿主全量 1278/1278。本机全量 1299/1300，失败的那项是 npm-plugins 的 scope registry 用例，在 main 上同样稳定失败，与本候选无关。",
+      "values": {
+        "tests": "passed",
+        "highlight": "以投递边界代替跨进程时钟比较，item 匹配不依赖时间，线程兜底保留时间限制"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1305",
+    "ℹ pass 1304",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
