@@ -699,7 +699,9 @@ test('readiness restart reconciliation distinguishes startup from a ready servic
   assert.deepEqual(openJobs(next), []);
 });
 
-test('a recurring check reports in the job thread and stops a job at its timeout', async ({ mock }) => {
+const macTimingSamples = process.platform === 'darwin' ? 24 : 1;
+for (let sample = 0; sample < macTimingSamples; sample++)
+test('a recurring check reports in the job thread and stops a job at its timeout, sample ' + (sample + 1), async ({ mock }) => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'scheduled checks' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
