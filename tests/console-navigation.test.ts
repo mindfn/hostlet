@@ -13108,3 +13108,41 @@ test('all built-in plugin console/view.mjs modules use explicit ui contract with
   }
   assert.deepEqual(violations, {}, 'built-in plugin view.mjs modules must not reference shell globals');
 });
+
+test('pop head slot keeps hl.inbox and hl.pop headers fixed outside .float-body and omits empty .float-head', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/shell.js', 'pdl/library/blocks.js');
+  assert.equal(nav.run('PDL_SCHEMA.pop.head'), 1);
+
+  const inboxPop = pdl.views['hl.inbox'].blocks[0];
+  const hlPop = pdl.views['hl.pop'].blocks[0];
+  assert.equal(inboxPop.head?.[0]?.type, 'head');
+  assert.equal(inboxPop.head?.[0]?.close, 'hl.inbox');
+  assert.equal(inboxPop.blocks.some((b: { type?: string }) => b.type === 'head'), false);
+  assert.equal(hlPop.head?.[0]?.type, 'head');
+  assert.equal(hlPop.head?.[0]?.when, '$.heading');
+  assert.equal(hlPop.blocks.some((b: { type?: string }) => b.type === 'head'), false);
+
+  nav.run(`
+    Object.assign(PDL_VIEWS, ${JSON.stringify({ 'hl.inbox': pdl.views['hl.inbox'], 'hl.pop': pdl.views['hl.pop'] })});
+    PDL_POPUPS['hl.inbox'] = ${JSON.stringify(pdl.popups['hl.inbox'])};
+    VM.hlInbox = () => ({ title: '收件箱', none: true, groups: [], hasUnread: false, manyNotices: false, hasMuted: false, muted: [], mutedCount: 0 });
+    VM.hlPop = () => ({ label: '选择成员', heading: '发给谁', down: true, tags: false, empty: '无', items: [{ id: 'a', title: 'Dex', act: 'noop' }] });
+  `);
+
+  const inboxHtml = nav.run("pdlViewDraw('hl.inbox')") as string;
+  assert.match(inboxHtml, /<div class="float-head" data-pop-handle><div class="ws-dhead">[\s\S]*?<h2 class="ws-h">收件箱<\/h2>[\s\S]*?data-act="close" data-popup="hl\.inbox"[\s\S]*?<\/div><\/div><div class="scroll float-body">/);
+  assert.doesNotMatch(inboxHtml, /<div class="scroll float-body">[\s\S]*?class="ws-dhead"/);
+
+  const popWithHeadingHtml = nav.run("pdlViewDraw('hl.pop')") as string;
+  assert.match(popWithHeadingHtml, /<div class="float-head" data-pop-handle><div class="ws-dhead">[\s\S]*?<h2 class="ws-h">发给谁<\/h2>[\s\S]*?<\/div><\/div><div class="scroll float-body">/);
+
+  nav.run(`VM.hlPop = () => ({ label: '筛选标签', heading: '', down: true, tags: true, items: [{ tag: 'a', title: 'hostlet' }] });`);
+  const popWithoutHeadingHtml = nav.run("pdlViewDraw('hl.pop')") as string;
+  assert.doesNotMatch(popWithoutHeadingHtml, /class="float-head"/);
+  assert.match(popWithoutHeadingHtml, /<div class="scroll float-body">/);
+
+  const partsCss = read('pdl/library/css/parts.css');
+  assert.match(partsCss, /\.float-head > \.ws-dhead\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*flex-wrap:\s*nowrap/);
+  assert.match(partsCss, /\.float-head > \.ws-dhead > \.ws-acts\s*\{\s*flex:\s*none;\s*\}/);
+});

@@ -138,7 +138,7 @@ Object.assign(PDL_SCHEMA, {
   ordered: { blocks: 1, order: 1, when: 1 },
   picker: { act: 1, args: 1, items: 1, auto: 1, autoTip: 1, check: 1, disabled: 1, icon: 1, label: 1, parts: 1, prefix: 1, tip: 1, when: 1, who: 1 },
   pre: { annotations: 1, rows: 1, text: 1, when: 1 },
-  pop: { blocks: 1, page: 1, pos: 1, view: 1, label: 1, variant: R('pop'), when: 1 },
+  pop: { blocks: 1, head: 1, page: 1, pos: 1, view: 1, label: 1, variant: R('pop'), when: 1 },
   opts: { empty: 1, from: 1, when: 1 },
   chatpage: { bar: 1, body: 1, dock: 1, head: 1, side: 1, top: 1 },   /* 子容器 stream / composer 的顺序由用户层的 order['main.chat'] 决定 */
   ticks: { from: 1, older: 1, when: 1 },
@@ -1286,7 +1286,8 @@ Object.assign(PDL_BLOCKS, {
     const v = Array.isArray(b.pos) ? b.pos.find(function (x) { return pvOk(x.when, sc, root); }) || {} : pv(b.pos, sc, root) || {}, p = { up: pv(v.up, sc, root), span: pv(v.span, sc, root), fit: pv(v.fit, sc, root) }, up = !!p.up, card = b.variant === 'card';   /* pos：位置的几种情况（第一个 when 成立的），每种写 up / span / fit */
     const vars = p.fit || !p.span ? '' : '--u-w:var(--span-' + (+p.span) + ')', page = pv(b.page, sc, root);   /* page：弹窗现在是哪一页（换了一页 = 留在弹窗里，pick 不关） */
     return floatHtml({ cls: card ? 'member-card' : 'pop' + (up ? ' up' : '') + (p.fit ? ' fit' : ''), label: b.label != null ? pv(b.label, sc, root) : undefined,
-      attrs: (card ? ' aria-modal="true"' : '') + (page ? ' data-page="' + h(page) + '"' : '') + (vars ? ' style="' + vars + '"' : ''), body: b.view ? pdlView(pv(b.view, sc, root)) : pvBlocks(b.blocks, sc, root), bare: card });   /* 两种角色都用同一个面；摘要卡不套滚动层，保留原有内容结构。 */
+      attrs: (card ? ' aria-modal="true"' : '') + (page ? ' data-page="' + h(page) + '"' : '') + (vars ? ' style="' + vars + '"' : ''),
+      head: b.head ? pvBlocks(b.head, sc, root) : '', body: b.view ? pdlView(pv(b.view, sc, root)) : pvBlocks(b.blocks, sc, root), bare: card });   /* 两种角色都用同一个面；摘要卡不套滚动层，保留原有内容结构。 */
   },
   /* 对话页的外壳（组件库）：顶部 → 浮在上面的条 → 消息流（唯一的滚动容器 #stream：流顶部的几行 + 消息）→ 右侧消息导航 → 底部（“到最新”、提示条、输入框）→ 浮层。
      #stream 的结构固定在这里：停在底部是组件库的 stick-end（反向排列，浏览器负责）；“到最新”是一个普通控件（jump），放在哪由 PDL 决定，离底部远时才显示 */

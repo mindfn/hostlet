@@ -5077,13 +5077,15 @@
         "span": 7
        }
       ],
-      "blocks": [
+      "head": [
        {
         "type": "head",
         "variant": "detail",
         "title": "$.heading",
         "when": "$.heading"
-       },
+       }
+      ],
+      "blocks": [
        {
         "type": "opts",
         "empty": "$.empty",
@@ -5153,13 +5155,15 @@
        }
       ],
       "label": "$.title",
-      "blocks": [
+      "head": [
        {
         "type": "head",
         "variant": "detail",
         "title": "$.title",
         "close": "hl.inbox"
-       },
+       }
+      ],
+      "blocks": [
        {
         "type": "empty",
         "text": "t:hl.pdl.s173",
