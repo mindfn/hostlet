@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxbolw7595580ba7",
+  "plan": "plan_mxbobk43a1ae627a",
+  "commit": "922d2c10c4b3d49ad0017c89b7613225170be3c2",
+  "intent": "3182236e427232b6742aac97",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796553747069,
+      "turnId": "turn_mxbpeybsf742f0f0",
+      "approved": true,
+      "text": "独立复核通过。显式 pop.head 复用浮层顶栏，保留主题选择器的关闭方式。隔离浏览器验收桌面、窄屏和矮窗的收件箱，滚到底后标题和关闭按钮均位移 0 像素，且都能点击关闭。主题选择器有标题时固定在顶部，无标题时正文直接展开。类型检查和 305 项相关测试通过，全量测试将随签名合入门禁在最新主干运行。",
+      "values": {
+        "tests": "skipped",
+        "highlight": "用显式 head 槽复用 floatHtml 的头部和滚动层，头部条件、关闭动作、正文布局均沿用现有组件契约。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1372",
+    "ℹ pass 1371",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
