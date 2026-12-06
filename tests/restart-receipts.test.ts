@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { testDirectory } from './helpers.ts';
 
 const repo = fileURLToPath(new URL('..', import.meta.url));
 const fixture = fileURLToPath(new URL('./fixtures/restart-receipts.mjs', import.meta.url));
+const npmCli = process.env.npm_execpath ?? join(dirname(process.execPath), process.platform === 'win32'
+  ? 'node_modules/npm/bin/npm-cli.js'
+  : '../lib/node_modules/npm/bin/npm-cli.js');
 const run = (command: string, args: string[], cwd?: string) => execFileSync(command, args, {
   cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, HOSTLET_PORT: '0', HOSTLET_LOG: 'silent' },
 });
@@ -38,8 +41,8 @@ test('restart receipts preserve boot identity and report only actionable core ch
   };
   scenario('queue');
 
-  run('npm', ['run', 'build'], source);
-  const archive = run('npm', ['pack', '--ignore-scripts', '--offline', '--silent', '--pack-destination', stage], source).trim().split('\n').at(-1)!;
+  run(process.execPath, [npmCli, 'run', 'build'], source);
+  const archive = run(process.execPath, [npmCli, 'pack', '--ignore-scripts', '--offline', '--silent', '--pack-destination', stage], source).trim().split('\n').at(-1)!;
   const consumer = join(stage, 'consumer');
   const prefix = join(consumer, 'node_modules', 'hostlet');
   mkdirSync(prefix, { recursive: true });
@@ -55,6 +58,7 @@ test('restart receipts preserve boot identity and report only actionable core ch
   writeFileSync(packageFile, original);
   scenario('install-seed', prefix, false, 'install-previous');
   scenario('install-return', prefix, false, 'install-previous');
+  scenario('docs-dirty');
   scenario('docs');
   scenario('missing-export');
   run(process.execPath, ['--conditions=source', 'src/main.ts', '--home', join(stage, 'fresh-home'), '--check'], source);

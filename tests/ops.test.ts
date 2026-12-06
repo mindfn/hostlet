@@ -2286,6 +2286,7 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   const runtime = t.host.runtime;
   let reads = 0;
   let starts = 0;
+  let failure: Error | undefined;
   const plugin: Plugin = {
     name: 'reload-demo',
     needs: ['entry'],
@@ -2294,7 +2295,7 @@ test('members can reload a running plugin directly, and core or stopped plugins 
       ctx.effect(ctx.get('entry').route('GET', '/api/reload-demo', () => ({ starts })));
     },
   };
-  await runtime.load(plugin, { source: async () => { reads++; return plugin; } });
+  await runtime.load(plugin, { source: async () => { reads++; if (failure) throw failure; return plugin; } });
   const args = { name: plugin.name };
   t.host.home.codeCommitClean = false;
   const reloaded = await t.invoke('host.plugin_reload', args);
@@ -2311,13 +2312,25 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   assert.equal((await fetch(`${t.host.url}/api/keep-during-reload`)).status, 200);
   undo();
   assert.deepEqual([reads, starts], [3, 4]);
+  const shared = new Error('shared reload failure');
+  failure = shared;
+  const withoutQueue = await t.invoke('host.plugin_reload', args);
+  assert.equal(withoutQueue.isError, true);
+  assert.match(withoutQueue.text, /重启未排队/);
+  process.env.HOSTLET_SUPERVISED = '1';
+  assert.equal((await t.post('/api/host/restart', { check: false })).status, 200);
+  const withQueue = await t.invoke('host.plugin_reload', args);
+  assert.equal(withQueue.isError, true);
+  assert.match(withQueue.text, /重启已排队（未生效）/);
+  assert.doesNotMatch(withQueue.text, /重启未排队/);
+  assert.equal(shared.message, 'shared reload failure');
   const core = await t.invoke('host.plugin_reload', { name: 'entry' });
   assert.equal(core.isError, true);
   assert.match(core.text, /core plugin/);
   assert.equal((await t.post('/api/plugins/reload-demo/switch', { action: 'disable' })).status, 200);
   assert.equal((await t.invoke('host.plugin_reload', args)).isError, true);
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), [plugin.name]);
-  assert.deepEqual([reads, starts], [3, 4]);
+  assert.deepEqual([reads, starts], [5, 4]);
   assert.deepEqual(t.pending(), []);
   await t.close();
 });

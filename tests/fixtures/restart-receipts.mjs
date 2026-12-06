@@ -50,6 +50,7 @@ async function completion(note) {
 }
 
 try {
+  if (scenario === 'docs-dirty') writeFileSync(join(root, 'docs/review-dirty-start.md'), 'Dirty at startup, committed later.\n');
   const entry = scenario.startsWith('install') ? 'dist/main.js' : 'src/main.ts';
   const { startHost } = await import(pathToFileURL(join(root, entry)).href);
   host = await startHost(['--home', data]);
@@ -66,6 +67,15 @@ try {
     assert.equal(waiting.askers[0].note, 'second-review-request');
     const line = statusLine(receipt.text);
     assert.ok(line?.includes('重启已排队'), receipt.text);
+  } else if (scenario === 'docs-dirty') {
+    assert.equal(host.home.codeCommitClean, false);
+    execFileSync('git', ['-C', root, 'add', '--', 'docs/review-dirty-start.md']);
+    execFileSync('git', ['-C', root, '-c', 'user.name=Receipt fixture', '-c', 'user.email=receipt@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Commit the startup documentation']);
+    const invoke = await operations();
+    const reload = await invoke('host.plugin_reload', { name: 'background' });
+    assert.equal(reload.failed, false, reload.text);
+    const line = statusLine(reload.text);
+    assert.ok(line && !line.includes('磁盘核心改动尚未生效'), reload.text);
   } else if (scenario === 'docs') {
     const boot = head(root);
     assert.equal(boot, host.home.codeCommit);

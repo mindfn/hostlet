@@ -881,8 +881,9 @@ export function pluginPackages(home: Home, runtime: Runtime) {
           } catch (error) {
             const status = await coreStatus();
             if (error instanceof Error) {
-              error.message += `\n${status}`;
-              throw error;
+              const receipt = Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error)) as Error;
+              receipt.message = `${error.message}\n${status}`;
+              throw receipt;
             }
             throw new Error(`${errorText(error)}\n${status}`);
           }

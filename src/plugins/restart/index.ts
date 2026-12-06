@@ -212,7 +212,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const coreChanged = () => {
         const disk = commit();
         if (bootCore === disk) return false;
-        if (home.codeCommit && home.codeCommitClean) return !alternatives();
+        if (home.codeCommit) return home.codeCommitClean ? !alternatives() : false;
         return true;
       };
       ctx.hook('host.restart_pending', () => ({ queued: !!queue, coreChanged: coreChanged() }));
