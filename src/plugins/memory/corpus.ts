@@ -4,16 +4,17 @@ import { basename, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { address, isDirRef, isTopicRef, referenceMark, withExcerpts } from 'hostlet/sdk';
 import type {
-  Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemoryWhere,
+  Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult, MemoryWhere,
   Message, Topic,
 } from 'hostlet/sdk';
+import { CANDIDATE_LIMIT, documentKey } from './engines/search.ts';
 import type { NoteStore } from './notes.ts';
 
 const BATCH = 200;
 const FILE_BYTES = 512 * 1024;
 type Place = Pick<MemoryDoc, 'topicId' | 'topicPath' | 'tags'>;
 type PageLinks = { topicId: string; plugin: string; keys: string[]; addressed?: MemoryDoc };
-type Stamp = Pick<MemoryDoc, 'kind' | 'fingerprint'> & { page?: PageLinks; file?: { mtimeMs: number; size: number } };
+type Stamp = Pick<MemoryDoc, 'kind' | 'fingerprint' | 'createdAt' | 'state'> & { authorId?: string; page?: PageLinks; file?: { mtimeMs: number; size: number } };
 export type CorpusChange = (engine: MemoryEngine) => Promise<void>;
 
 function fingerprint(doc: Omit<MemoryDoc, 'fingerprint'>, revision?: unknown): MemoryDoc {
@@ -54,7 +55,8 @@ class Catalogue extends Map<string | null, Map<string, Stamp>> {
         addressed: rowAddresses ? doc : undefined };
       this.link(page, true);
     }
-    entries.set(doc.id, { kind: doc.kind, fingerprint: doc.fingerprint, file, page });
+    entries.set(doc.id, { kind: doc.kind, fingerprint: doc.fingerprint, createdAt: doc.createdAt, state: doc.state,
+      authorId: doc.meta?.authorId, file, page });
   }
 }
 
@@ -108,13 +110,13 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     return fingerprint({
       ...place, id: item.id, kind: 'message', title: '', who: members.get(item.from.id)?.name ?? item.from.id, text,
       state: 'active', createdAt: item.createdAt, updatedAt: item.createdAt,
-      meta: { thread: item.thread, replyTo: item.replyTo, read: item.read },
+      meta: { authorId: item.from.id, thread: item.thread, replyTo: item.replyTo, read: item.read },
     }, item.parts);
   };
   const noteDoc = (note: MemoryNote): MemoryDoc => fingerprint({
     id: note.id, kind: 'note', topicId: note.topicId, topicPath: note.topicId ? topics.path(note.topicId).map((node) => node.title) : [],
     tags: note.tags, title: note.title ?? '', who: note.who, text: note.text, state: note.state, version: note.version,
-    createdAt: note.at, updatedAt: note.updatedAt, meta: { source: note.source },
+    createdAt: note.at, updatedAt: note.updatedAt, meta: { authorId: note.authorId, source: note.source },
   });
   async function* pageDocs(topic: Topic, place: Place, plugin?: string): AsyncIterable<MemoryDoc> {
     if (!plugin || plugin === 'topics') {
@@ -422,8 +424,126 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     }
   }
 
+  async function read(id: string, context: boolean) {
+    if (id.startsWith('msg_')) {
+      const message = messages.get(id);
+      const topic = message && live(message.topicId);
+      if (!topic || !message) return undefined;
+      const place = placeOf(topic);
+      const doc = messageDoc(message, place);
+      if (!doc) return undefined;
+      return { ...doc, where: whereOf(doc), ...(context ? { context: { before: neighbour(message, 'before', place), after: neighbour(message, 'after', place) } } : {}) };
+    }
+    const match = /^(topic|page|file):([^:]+)(?::(.+))?$/.exec(id);
+    const topic = match && live(match[2]!);
+    if (!topic || !match) return undefined;
+    if (match[1] === 'topic') {
+      const doc = topicDoc(topic);
+      return { ...doc, where: whereOf(doc) };
+    }
+    const place = placeOf(topic);
+    const file = match[3];
+    if (match[1] === 'file' && (!file || !file.startsWith('artifacts/') || basename(file) !== file.slice('artifacts/'.length))) return undefined;
+    const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, basename(file!)) : pageDocs(topic, place);
+    for await (const doc of docs) {
+      if (doc.id === id && live(topic.id)) return { ...doc, where: whereOf(doc) };
+    }
+    return undefined;
+  }
+
+  // Message search already indexes literal substrings and pages newest first. A rare literal
+  // can therefore reach an old message even when its individual words match thousands.
+  async function exactMessages(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>> {
+    const needle = query.toLowerCase();
+    const hits: MemoryDoc[] = [];
+    let before: Pick<Message, 'createdAt' | 'id'> | undefined = opts.until === undefined ? undefined : { createdAt: opts.until + 1, id: '' };
+    let scanned = 0;
+    while (scanned < CANDIDATE_LIMIT) {
+      const page = await messages.search({ q: query, author: opts.authorId, topicIds: opts.topicIds, before,
+        limit: Math.min(opts.limit + 1, CANDIDATE_LIMIT - scanned) });
+      for (const hit of page.hits) {
+        if (opts.since !== undefined && hit.createdAt < opts.since) return { by: 'exact', total: hits.length, hits };
+        const message = messages.get(hit.id);
+        const topic = message && live(message.topicId);
+        const doc = message && topic && messageDoc(message, placeOf(topic));
+        if (!doc || !doc.text.toLowerCase().includes(needle)) continue;
+        if (hits.length === opts.limit) return { by: 'exact', total: hits.length + 1, partial: true, hits };
+        hits.push(doc);
+      }
+      if (!page.more) return { by: 'exact', total: hits.length, hits };
+      scanned += page.hits.length;
+      before = page.hits.at(-1)!;
+      await setImmediate();
+    }
+    return { by: 'exact', total: hits.length, partial: true, hits };
+  }
+
+  // Keep only a bounded recent window of eligible sources. Direct identifiers skip the window.
+  async function exactSources(query: string, opts: MemorySearchFilters, key: ReturnType<typeof documentKey>): Promise<MemorySearchResult<MemoryDoc>> {
+    const literal = !!query && !key;
+    const eligible = (stamp: Stamp) => (!literal || stamp.kind !== 'message')
+      && (!opts.kinds || opts.kinds.includes(stamp.kind))
+      && (opts.authorId === undefined || stamp.authorId === opts.authorId)
+      && (opts.includeRetired || stamp.state === 'active')
+      && (opts.since === undefined || stamp.createdAt >= opts.since)
+      && (opts.until === undefined || stamp.createdAt <= opts.until);
+    type Candidate = { id: string; stamp: Stamp };
+    const recent = (a: Candidate, b: Candidate) => b.stamp.createdAt - a.stamp.createdAt || a.id.localeCompare(b.id);
+    const window: Candidate[] = [];
+    const keep = literal ? CANDIDATE_LIMIT : opts.limit;
+    let count = 0, visited = 0;
+    function consider(id: string, stamp: Stamp) {
+      if (!eligible(stamp)) return;
+      count++;
+      window.push({ id, stamp });
+      if (window.length === 2 * keep) {
+        window.sort(recent);
+        window.length = keep;
+      }
+    }
+    for (const topicId of opts.topicIds ?? known.keys()) {
+      const entries = known.get(topicId);
+      if (!entries) continue;
+      if (key) {
+        const id = 'id' in key ? key.id : `file:${topicId}:${key.path}`;
+        const stamp = entries.get(id);
+        if (stamp) consider(id, stamp);
+        continue;
+      }
+      for (const [id, stamp] of entries) {
+        if (++visited % 1024 === 0) await setImmediate();
+        consider(id, stamp);
+      }
+    }
+    window.sort(recent);
+    if (window.length > keep) window.length = keep;
+    const needle = query.toLowerCase();
+    const hits: MemoryDoc[] = [];
+    for (const [i, { id, stamp }] of window.entries()) {
+      if (i % 16 === 0) await setImmediate();
+      const note = stamp.kind === 'note' ? notes.get(id) : undefined;
+      const doc = note ? noteDoc(note) : stamp.page?.addressed ?? await read(id, false);
+      if (!doc || (literal && ![doc.title, doc.text].some((value) => value.toLowerCase().includes(needle)))) continue;
+      if (hits.length === opts.limit) return { by: 'exact', total: hits.length + 1, partial: true, hits };
+      hits.push(doc);
+    }
+    if (!literal) return { by: 'exact', total: count, hits };
+    return { by: 'exact', total: hits.length, ...(count > window.length && { partial: true }), hits };
+  }
+
+  async function searchExact(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>> {
+    const key = documentKey(query);
+    if (key || !query || (opts.kinds && !opts.kinds.includes('message'))) return exactSources(query, opts, key);
+    const messages = await exactMessages(query, opts);
+    if (opts.kinds?.length === 1) return messages;
+    const other = await exactSources(query, opts, key);
+    const hits = [...messages.hits, ...other.hits].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+    return { by: 'exact', total: messages.total + other.total, hits: hits.slice(0, opts.limit),
+      ...(messages.partial || other.partial ? { partial: true } : {}) };
+  }
+
   return {
-    reconcile, flushPages, noteDoc,
+    reconcile, flushPages, noteDoc, searchExact,
     async close() {
       for (const subscriptions of listeners.values()) for (const release of subscriptions) await release();
       listeners.clear();
@@ -432,7 +552,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const pages = known.linked.get('item:' + query);
       if (!pages) return undefined;
       const matches = Array.from(pages, (page) => page.addressed!).filter((page) => (!opts.topicIds || opts.topicIds.includes(page.topicId!))
-        && (!opts.kinds || opts.kinds.includes('page'))
+        && opts.authorId === undefined && (!opts.kinds || opts.kinds.includes('page'))
         && (opts.since === undefined || page.createdAt >= opts.since)
         && (opts.until === undefined || page.createdAt <= opts.until))
         .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
@@ -455,31 +575,6 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     noteRemoved(note: MemoryNote) {
       submit((engine) => drop(engine, note.topicId, [note.id]));
     },
-    async read(id: string, context: boolean) {
-      if (id.startsWith('msg_')) {
-        const message = messages.get(id);
-        const topic = message && live(message.topicId);
-        if (!topic || !message) return undefined;
-        const place = placeOf(topic);
-        const doc = messageDoc(message, place);
-        if (!doc) return undefined;
-        return { ...doc, where: whereOf(doc), ...(context ? { context: { before: neighbour(message, 'before', place), after: neighbour(message, 'after', place) } } : {}) };
-      }
-      const match = /^(topic|page|file):([^:]+)(?::(.+))?$/.exec(id);
-      const topic = match && live(match[2]!);
-      if (!topic || !match) return undefined;
-      if (match[1] === 'topic') {
-        const doc = topicDoc(topic);
-        return { ...doc, where: whereOf(doc) };
-      }
-      const place = placeOf(topic);
-      const file = match[3];
-      if (match[1] === 'file' && (!file || !file.startsWith('artifacts/') || basename(file) !== file.slice('artifacts/'.length))) return undefined;
-      const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, basename(file!)) : pageDocs(topic, place);
-      for await (const doc of docs) {
-        if (doc.id === id && live(topic.id)) return { ...doc, where: whereOf(doc) };
-      }
-      return undefined;
-    },
+    read,
   };
 }

@@ -8,7 +8,8 @@ import type {
 import { diversify, tfIdf } from './fts-tree-diversity.ts';
 import { entitiesOf, excerptNear, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
 import type { Passage } from './fts-tree-text.ts';
-import { exact, filters, ftsPhrase } from './search.ts';
+import type { createCorpus } from '../corpus.ts';
+import { CANDIDATE_LIMIT, exact, filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 
 const SCHEMA_VERSION = 1;
@@ -43,6 +44,7 @@ const SCHEMA = `
     created_at REAL NOT NULL, fingerprint TEXT NOT NULL, doc TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS docs_topic ON docs(topic_id);
+  CREATE INDEX IF NOT EXISTS docs_author ON docs(json_extract(doc, '$.meta.authorId'));
   CREATE TABLE IF NOT EXISTS passages (
     id INTEGER PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES docs ON DELETE CASCADE,
     heading TEXT NOT NULL, start_line INTEGER NOT NULL, end_line INTEGER NOT NULL, body TEXT NOT NULL
@@ -96,7 +98,7 @@ function edgesOf(doc: MemoryDoc): Edge[] {
 const indexText = (text: string) => tokenize(text, true).join(' ');
 const idf = (documents: number, frequency: number) => Math.log1p((documents - frequency + 0.5) / (frequency + 0.5));
 
-export function registerFtsTree(ctx: Ctx, exactRows: (q: string, opts: MemorySearchFilters) => { hits: MemoryDoc[] } | undefined, register: MemoryService['registerEngine']): MemoryEngine {
+export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createCorpus>, 'exactRows' | 'searchExact'>, register: MemoryService['registerEngine']): MemoryEngine {
   let db: DatabaseSync;
   let filename: string;
 
@@ -170,13 +172,16 @@ export function registerFtsTree(ctx: Ctx, exactRows: (q: string, opts: MemorySea
     return { by: 'exact', total, hits: rows.map(({ doc }) => JSON.parse(doc) as MemoryDoc) };
   }
 
-  function lexical(match: string, scope: Filter, limit = Infinity, exclude: string[] = []): LexicalRow[] {
+  function lexical(match: string, scope: Filter, limit = CANDIDATE_LIMIT, exclude: string[] = []): LexicalRow[] | undefined {
+    const from = `FROM words JOIN passages p ON p.id = words.rowid JOIN docs m ON m.id = p.doc_id
+      WHERE words MATCH ? AND m.id NOT IN (SELECT value FROM json_each(?))${scope.sql}`;
+    const args = [match, JSON.stringify(exclude), ...scope.args];
+    // Probe without BM25 or a sort, including when considering a common graph bridge.
+    if (db.prepare('SELECT 1 ' + from + ' LIMIT 1 OFFSET ?').get(...args, CANDIDATE_LIMIT)) return undefined;
     const rows = db.prepare(`
       SELECT m.id, p.id AS passageId, bm25(words, 3.0, 2.0, 1.5, 1.0) AS rank
-      FROM words JOIN passages p ON p.id = words.rowid JOIN docs m ON m.id = p.doc_id
-      WHERE words MATCH ? AND m.id NOT IN (SELECT value FROM json_each(?))${scope.sql}
-      ORDER BY rank, m.created_at DESC, m.id, p.start_line
-    `).iterate(match, JSON.stringify(exclude), ...scope.args);
+      ${from} ORDER BY rank, m.created_at DESC, m.id, p.start_line
+    `).iterate(...args);
     const hits = new Map<string, LexicalRow>();
     for (const value of rows) {
       const row = value as LexicalRow;
@@ -241,7 +246,7 @@ export function registerFtsTree(ctx: Ctx, exactRows: (q: string, opts: MemorySea
     const maximumIdf = Math.max(1, ...chosen.map(({ rarity }) => rarity));
     const exclude = seeds.map(({ id }) => id);
     return chosen.flatMap(({ term, documents, seedId, score }) => {
-      const targets = lexical(ftsPhrase(term), scope, BRIDGE_TARGETS, exclude);
+      const targets = lexical(ftsPhrase(term), scope, BRIDGE_TARGETS, exclude) ?? [];
       return targets.map(({ id, passageId }) => ({ term, documents, seedId, id, passageId, score: 0.55 * score / maximumIdf }));
     });
   }
@@ -249,12 +254,13 @@ export function registerFtsTree(ctx: Ctx, exactRows: (q: string, opts: MemorySea
   function queryIndex(query: string, scope: Filter, graph: boolean) {
     const tokens = tokenize(query).slice(0, QUERY_TERMS);
     const rows = tokens.length ? lexical([...new Set(tokens)].map(ftsPhrase).join(' OR '), scope) : [];
-    const best = rows.length ? -rows[0]!.rank : 1;
-    const candidates = rows.map((row) => ({ id: row.id, score: -row.rank / best, passageId: row.passageId }));
+    const broad = rows === undefined;
+    const best = rows?.length ? -rows[0]!.rank : 1;
+    const candidates = (rows ?? []).map((row) => ({ id: row.id, score: -row.rank / best, passageId: row.passageId }));
     const seeds = graph ? candidates.slice(0, SEED_LIMIT) : [];
     const edges = seeds.length ? linked(seeds, scope) : [];
     const bridges = seeds.length ? bridge(seeds, tokens, scope) : [];
-    return { tokens, candidates, edges, bridges };
+    return { tokens, candidates, edges, bridges, broad };
   }
 
   function hitsOf(candidates: Candidate[], tokens: string[], limit: number, graph: boolean): RankedDoc[] {
@@ -299,18 +305,18 @@ export function registerFtsTree(ctx: Ctx, exactRows: (q: string, opts: MemorySea
     if (!q.trim()) return summary;
     const scope = filters({ limit: SEED_LIMIT });
     const key = q.trim(), direct = exact(key);
-    const exactDocs = exactRows(key, { limit: SEED_LIMIT }) ?? (direct && exactHits(direct, scope, SEED_LIMIT));
+    const exactDocs = corpus.exactRows(key, { limit: SEED_LIMIT }) ?? (direct && exactHits(direct, scope, SEED_LIMIT));
     const query = exactDocs ? { tokens: tokenize(q), candidates: [], edges: [], bridges: [] } : queryIndex(q, scope, true);
     const seedIds = exactDocs ? exactDocs.hits.map(({ id }) => id)
       : query.candidates.slice(0, SEED_LIMIT).map(({ id }) => id);
     return {
-      ...summary, query: { tokens: query.tokens, seedIds, entities: matchingEntities([query.tokens]),
+      ...summary, query: { tokens: query.tokens, seedIds, ...('broad' in query && query.broad ? { broad: true, entities: [] } : { entities: matchingEntities([query.tokens]) }),
         edges: query.edges, bridges: query.bridges.map(({ id, seedId, term, documents, score }): BridgeTrace => ({ id, seedId, term, documents, score })) },
     };
   }
 
   const engine: MemoryEngine = {
-    id: 'fts-tree',
+    id: 'fts-tree', supportsAuthor: true,
     title: '树结构检索',
     about: '按关键词、主题关系和专名找相关消息、文件和笔记。',
     open({ dir }) {
@@ -359,7 +365,8 @@ export function registerFtsTree(ctx: Ctx, exactRows: (q: string, opts: MemorySea
       if (direct) return exactHits(direct, scope, opts.limit);
       const mode = opts.mode ?? MODES[0]!.id;
       const graph = mode === 'graph';
-      const { tokens, candidates, edges, bridges } = queryIndex(query, scope, graph);
+      const { tokens, candidates, edges, bridges, broad } = queryIndex(query, scope, graph);
+      if (broad) return { ...await corpus.searchExact(query, opts), degraded: 'broad' };
       if (!graph) return { by: mode, total: candidates.length, hits: hitsOf(candidates, tokens, opts.limit, false) };
       const ranked = new Map<string, Candidate>(candidates.map((candidate) => [candidate.id, candidate]));
       for (const { id, score } of edges) {

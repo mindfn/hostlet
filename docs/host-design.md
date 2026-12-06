@@ -86,6 +86,8 @@
 - 主题摘要由记忆插件直接从 `topics.summary` 读取；规划、产物等提供方通过 `memory.sources` 声明可检索文档、已有的领域事件及影响范围。事件带 `topicIds` 时按写入方给出的范围更新，带一个 `topicId` 时由提供方列出继承或引用它的主题。启停或更新插件时只重新读取该提供方的语料，无关插件重载读取 0 个主题。缺少范围声明的提供方首次启用或更新时，宿主逐题询问它自己的语料。
 - 语料文档可声明 `rowMessages` 标明摘录所依赖的消息，以及 `rowAddresses` 给出条目本身的持久地址。记忆根据真实条目编号返回精确命中并沿用所声明的地址。原话修订、删除沿用 `message.changed`、`message.deleted` 同步刷新受影响主题。索引提交后，已打开的记忆页重查上一次提交的查询。
 - `memory` 提供公共语料、笔记和基础记忆工具。插件用 `ctx.get('memory').registerEngine(ctx, engine, capabilities)` 登记候选引擎。底层沿用 `memory.engines`，已有仅提供检索的引擎可继续贡献此 hook。检索模式由活动引擎的 `modes()` 声明，首项为默认值。
+- `memory_search` 和 `GET /api/memory/search` 的 `author` 接受成员编号或句柄，按消息发送者和笔记保存的作者编号过滤。仅有显示名的旧笔记仍可按内容或编号检索。`topicId` 限定所指主题，`scope=subtree` 包含其子题。成员仅传 `scope=topic/subtree` 时以调用主题为起点。只给作者或主题可浏览最近记录。
+- 引擎声明 `supportsAuthor` 后须把作者条件用于初筛和扩展。其余引擎的作者查询由公共语料执行精确检索。宽搜、排队或引擎查询连接中断时，底座可返回 `by: "exact"` 并在 `degraded` 说明原因。精确检索按编号、文件路径或连续原文匹配，沿用原过滤条件。`partial: true` 表示 `total` 是命中下限。搜索队列满时返回 429。Vela (@astra)
 - 同一时刻仅有一个引擎提供专属能力。新索引对账成功后，同步执行 `capabilities.register(scope)`。`scope.group` 和 `scope.op` 复用操作声明，生成 HTTP、OpenAPI、成员操作和按声明公开的 MCP 工具，保留各操作的权限。`skillsDir` 接入 Skill 发现和会话准备。切换时撤回旧注册，切回后重新激活。新发给已撤回接口的请求返回 404，已经排队的旧操作核对所属激活后再执行。成员下一轮按客户端的工具刷新策略更新清单和原生 Skill 目录。
 - `fts-tree` 是内置默认引擎。它使用本地 SQLite 索引，提供关键词和结构多跳检索。两种模式都按标题、主题元数据、摘要和正文做加权 BM25，文件命中保留 Markdown 小节和行号。结构多跳沿显式边和同句共现实体各扩展一跳，再用 TF-IDF 对候选做多样性排序。选用该引擎后，`memory_fts_tree.inspect` 可查看结构指标和查询扩展轨迹。
 - 安装外部插件后可以选择它注册的记忆引擎。例如 `hostlet-plugins/memory-embed` 提供本地向量检索，模型及运行环境保存在插件的 `data/<id>/` 目录。已选引擎不可用时，记忆暂用 `fts-tree`，并在记忆页标出已保存的引擎选择。

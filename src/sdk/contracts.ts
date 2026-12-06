@@ -832,6 +832,7 @@ export interface MemoryDoc {
   createdAt: number;
   updatedAt: number;
   meta?: {
+    authorId?: string;
     parentId?: string | null;
     dirRefs?: string[];
     topicRefs?: string[];
@@ -862,6 +863,7 @@ export interface MemoryWhere {
 }
 
 export interface MemorySearchOpts {
+  author?: string;
   mode?: string;
   scope?: MemoryScope;
   topicId?: string;
@@ -874,6 +876,7 @@ export interface MemorySearchOpts {
 
 /** The shell resolves scope and dates once so all engines search the same set of documents. */
 export interface MemorySearchFilters {
+  authorId?: string;
   mode?: string;
   topicIds?: string[];
   kinds?: MemoryKind[];
@@ -902,6 +905,9 @@ export interface MemoryHit {
 }
 
 export interface MemorySearchResult<Hit = MemoryHit> {
+  /** When partial, total is a lower bound. */
+  partial?: boolean;
+  degraded?: 'broad' | 'busy' | 'connection' | 'author';
   by: string;
   total: number;
   hits: Hit[];
@@ -977,6 +983,8 @@ export interface MemoryEngine {
   removeTopic(topicId: string): Promise<void> | void;
   /** The first available mode is the default. */
   modes(): MemorySearchMode[];
+  /** Apply authorId before ranking and graph expansion. Otherwise the shell uses exact search for author queries. */
+  readonly supportsAuthor?: boolean;
   search(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<RankedDoc>>;
   status(): MemoryEngineStatus;
   onTurnEnded?(payload: { turn: TurnRecord; message?: Message }): Promise<void> | void;
@@ -989,6 +997,7 @@ export interface NoteInput {
 }
 
 export interface MemoryNote extends NoteInput {
+  authorId?: string;
   id: string;
   tags: string[];
   topicId: string | null;
@@ -1036,7 +1045,7 @@ export interface MemoryService {
   search(query: string, opts?: MemorySearchOpts): Promise<MemorySearchResult>;
   get(id: string, opts?: { context?: boolean; history?: boolean }): Promise<MemoryRead | undefined>;
   listNotes(opts?: NoteQuery): MemoryStatus['notes'];
-  saveNote(input: NoteInput & { topicId: string | null; who: string; source?: NoteSource }): Promise<MemoryNote>;
+  saveNote(input: NoteInput & { topicId: string | null; who: string; authorId?: string; source?: NoteSource }): Promise<MemoryNote>;
   updateNote(id: string, patch: NotePatch): Promise<{ conflict: boolean; note: MemoryNote }>;
   forgetNote(id: string): Promise<void>;
   rebuild(engineId?: string): Promise<void>;

@@ -93,7 +93,7 @@ export default function (ui) {
         ],
         enter: ui.key('hlMemorySearch'), change: ui.key('hlMemorySearch'),
       },
-      q: state.q || '', searched: !!f, by: f && t('searchStats', f.by, f.total, hits.length), hits: hits || [], notes: notes || []
+      q: state.q || '', searched: !!f, by: f && t(f.partial ? 'searchPartial' : 'searchStats', f.by, f.total, hits.length), hits: hits || [], notes: notes || []
     };
   };
 

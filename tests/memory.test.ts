@@ -798,3 +798,119 @@ test('fts-tree uses WAL mode and incremental flushes yield to the event loop', a
   assert.equal(found.total, 1);
   assert.equal(upserts, count);
 });
+
+test('member author and topic filters apply before ranking, including an explicitly named other topic', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const root = t.topics.create({ title: 'Caller' });
+  const child = t.topics.create({ title: 'Other topic', parentId: root.id });
+  const ann = t.members.save({ name: 'Same Name', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Same Name', handle: 'bob', adapter: 'echo' });
+  const from = (id: string) => ({ kind: 'member' as const, id });
+  const own = t.messages.publish({ topicId: child.id, from: from(ann.id), content: 'Needle author history' });
+  const outside = t.messages.publish({ topicId: root.id, from: from(ann.id), content: 'Needle elsewhere' });
+  for (let i = 0; i < 25; i++) {
+    t.messages.publish({ topicId: child.id, from: from(bob.id), content: `Needle Needle mentions @ann ${i}` });
+  }
+  const rpc = await mcp(t, root.id, ann);
+  const call = async (args: object) => (await rpc('tools/call', { name: 'memory_search', arguments: args })).content![0]!.text;
+  const scoped = await call({ query: 'Needle', author: '@ann', topicId: child.id });
+  assert.match(scoped, new RegExp(own.id));
+  assert.match(scoped, /共 1 条，显示 1 条/);
+  assert.ok(!scoped.includes(outside.id));
+  assert.match(await call({ query: 'Needle', author: ann.id, scope: 'subtree' }), /共 2 条/);
+  assert.match(await call({ query: 'Needle', author: 'ANN', scope: 'topic' }), new RegExp(outside.id));
+  assert.match(await call({ query: 'Needle', author: '@ann' }), /共 2 条/);
+  assert.match(await call({ author: '@ann', topicId: child.id }), new RegExp(own.id));
+  assert.match(await call({ query: own.id, author: '@bob' }), /共 0 条/);
+  const externalTopic = await search(t, 'Needle', { author: '@ann', topicId: child.id, scope: 'all' });
+  assert.deepEqual(externalTopic.hits.map(h => h.id), [own.id]);
+  assert.equal((await search(t, child.id, { author: '@ann' })).total, 0);
+  assert.equal((await search(t, 'Needle', { author: '@missing' })).total, 0);
+
+  const note = await json<MemoryNote>(t, '/api/memory/notes', 'POST', { text: 'owner note origin' });
+  assert.deepEqual((await search(t, note.id, { author: 'owner' })).hits.map(h => h.id), [note.id]);
+  assert.equal((await search(t, note.id, { author: '@ann' })).total, 0);
+  const legacy = await t.host.runtime.get('memory').saveNote({ topicId: child.id, text: 'legacy origin', who: 'Same Name' });
+  assert.equal((await search(t, legacy.id)).total, 1);
+  assert.equal((await search(t, legacy.id, { author: '@ann' })).total, 0);
+  await rpc('tools/call', { name: 'memory_note', arguments: { text: 'ann note origin' } });
+  t.members.save({ id: ann.id, name: 'Renamed', handle: 'renamed', adapter: 'echo' });
+  assert.deepEqual((await search(t, 'origin', { author: '@renamed', kinds: 'note' })).hits.map(h => h.text), ['ann note origin']);
+});
+
+test('a broad tree recall falls back before graph ranking and finds an old literal among common words', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'Broad corpus' });
+  const old = t.messages.publish({ topicId: topic.id, from: owner, content: 'common rarephrase' });
+  for (let i = 0; i < 515; i++) t.messages.publish({ topicId: topic.id, from: owner, content: `common only ${i}` });
+  const result = await search(t, 'COMMON RAREPHRASE', { topicId: topic.id, kinds: 'message' });
+  assert.equal(result.degraded, 'broad');
+  assert.equal(result.by, 'exact');
+  assert.deepEqual(result.hits.map(h => h.id), [old.id]);
+  assert.equal(result.total, 1);
+  const broad = await search(t, 'common', { topicId: topic.id, limit: '2', mode: 'lexical' });
+  assert.equal(broad.degraded, 'broad');
+  assert.equal(broad.partial, true);
+  assert.equal(broad.total, 3);
+  assert.equal(broad.hits.length, 2);
+});
+
+test('legacy engines retain author and scope on exact fallback, queue pressure and socket errors', async (test) => {
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let calls = 0;
+  const engine: MemoryEngine = {
+    id: 'remote', title: 'Remote', about: 'Search fixture', open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {}, modes: () => [{ id: 'remote', label: 'Remote' }],
+    status: () => ({ state: 'ready', label: 'Ready' }),
+    async search(q) {
+      calls++;
+      if (q === 'hold') { entered.resolve(); await release.promise; }
+      if (q === 'drop') throw new TypeError('fetch failed', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+      if (q === 'broken') throw new Error('bad index');
+      return { by: 'remote', total: q === 'large' ? 15000 : 0, hits: [] };
+    },
+  };
+  const t = await testHost(undefined, [{ name: 'remote-fixture', needs: ['memory'], start(ctx) { ctx.get('memory').registerEngine(ctx, engine); } }]);
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: 'Inside' });
+  const elsewhere = t.topics.create({ title: 'Outside' });
+  const alice = t.members.save({ name: 'Alice', handle: 'alice', adapter: 'echo' });
+  const msg = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: alice.id }, content: 'drop large kept' });
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'kept @alice' });
+  t.messages.publish({ topicId: elsewhere.id, from: owner, content: 'drop large kept' });
+  await json(t, '/api/memory/engine', 'POST', { id: 'remote' });
+  const opts = { topicId: topic.id, kinds: ['message' as const] };
+  const auth = await memory.search('kept', { ...opts, author: '@alice' });
+  assert.equal(calls, 0);
+  assert.equal(auth.degraded, 'author');
+  assert.deepEqual(auth.hits.map(h => h.id), [msg.id]);
+  assert.equal((await memory.search(msg.id, { ...opts, author: 'owner' })).total, 0);
+  for (const [query, reason] of [['large', 'broad'], ['drop', 'connection']] as const) {
+    const r = await memory.search(query, opts);
+    assert.equal(r.degraded, reason);
+    assert.equal(r.by, 'exact');
+    assert.deepEqual(r.hits.map(h => h.id), [msg.id]);
+  }
+  assert.equal((await memory.search('drop', { ...opts, until: '2000-01-01' })).total, 0);
+  await assert.rejects(memory.search('broken'), /bad index/);
+
+  const hold = memory.search('hold');
+  try {
+    await entered.promise;
+    const queued = Array.from({ length: 7 }, () => memory.search('drop', opts));
+    const over = await request(t, '/api/memory/search?q=drop');
+    assert.equal(over.status, 429);
+    release.resolve();
+    const results = await Promise.all(queued);
+    assert.deepEqual(results.map(r => r.degraded), ['connection', ...Array(6).fill('busy')]);
+    for (const r of results) assert.deepEqual(r.hits.map(h => h.id), [msg.id]);
+  } finally {
+    release.resolve();
+    await hold;
+  }
+  assert.equal((await memory.search('again')).by, 'remote');
+});

@@ -2,20 +2,23 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { errorText, HttpError, object } from 'hostlet/sdk';
+import { errorText, HttpError, object, OWNER_ID } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, MemoryDoc, MemoryEngine, MemoryHit, MemoryKind, MemoryNote, MemoryScope,
-  MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NoteInput, NotePatch, NoteQuery,
+  MemorySearchFilters, MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NoteInput, NotePatch, NoteQuery,
   Plugin, RankedDoc, Schema, ToolCaller as Caller,
 } from 'hostlet/sdk';
 import { createCorpus, whereOf } from './corpus.ts';
 import { engineCapabilities } from './capabilities.ts';
 import type { CorpusChange } from './corpus.ts';
+import { CANDIDATE_LIMIT } from './engines/search.ts';
 import { registerFtsTree } from './engines/fts-tree.ts';
 import { NoteStore } from './notes.ts';
 
 const MEMORY_KINDS = ['topic', 'message', 'note', 'page', 'file'] as const satisfies readonly MemoryKind[];
 const LIMIT = 6;
+const RANKED_SEARCHES = 2;
+const MAX_SEARCHES = 8;
 const FLUSH_SLICE_MS = 20;
 const DEFAULT_ENGINE = 'fts-tree';
 const string = { type: 'string' } as const;
@@ -27,6 +30,8 @@ const editFields = { ...noteFields, state: noteState, reason: string, replacedBy
 type SyncTimes = Pick<MemoryStatus['sync'], 'syncedAt' | 'rebuiltAt'>;
 const searchFields = {
   mode: { type: 'string', description: '检索模式，省略时用当前引擎的默认模式。可用模式见 memory.status。' },
+  author: { type: 'string', description: '消息或笔记作者的 @句柄或成员编号。' },
+  topicId: { type: 'string', description: '仅查此主题；配合 scope=subtree 包含它的子主题。' },
   scope, since: string, until: string, includeRetired: boolean, limit: { type: 'integer' },
 } satisfies Record<string, Schema>;
 
@@ -65,16 +70,29 @@ function hitOf(doc: RankedDoc, query: string): MemoryHit {
   };
 }
 
+function connectionError(error: unknown): boolean {
+  for (let depth = 0; depth < 5 && error instanceof Error; depth++, error = error.cause) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (/^(?:ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|ERR_SOCKET_CLOSED|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT))$/.test(code)
+      || /\b(?:socket (?:closed|hang up)|other side closed|connection reset)\b/i.test(error.message)) return true;
+  }
+  return false;
+}
+
+const exactReasons = {
+  broad: '候选过多', busy: '并发检索较多', connection: '引擎连接中断', author: '按原文作者过滤',
+} as const;
+
 function searchText(result: MemorySearchResult): string {
   return [
-    `检索方式：${result.by}`,
+    `检索方式：${result.by}${result.degraded ? `（${exactReasons[result.degraded]}）` : ''}`,
     ...result.hits.map((hit) => {
       const day = new Date(hit.createdAt).toISOString().slice(0, 10);
       const label = hit.where.label.replace(/\[/g, '［').replace(/\]/g, '］');
       return `[${[hit.id, hit.kind, day, hit.who, hit.path].filter(Boolean).join(' · ')}] [${label}](${hit.where.url})\n${hit.text}`;
     }),
-    ...(!result.hits.length ? ['（没有找到）'] : []),
-    `共 ${result.total} 条，显示 ${result.hits.length} 条（可用 memory_get 读全文，或收窄 scope/kinds/since）`,
+    ...(!result.hits.length ? [result.partial ? '（已查范围内没有找到）' : '（没有找到）'] : []),
+    `${result.partial ? '至少' : '共'} ${result.total} 条，显示 ${result.hits.length} 条（可用 memory_get 读全文，或按 author/topicId/kinds/since 收窄）`,
   ].join('\n\n');
 }
 
@@ -133,7 +151,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         active = undefined;
         await engine?.close?.();
       }));
-      const tree = registerFtsTree(ctx, corpus.exactRows, capabilities.registerEngine);
+      const tree = registerFtsTree(ctx, corpus, capabilities.registerEngine);
 
       async function registry(): Promise<Map<string, MemoryEngine>> {
         const found = new Map<string, MemoryEngine>();
@@ -269,11 +287,32 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
       }
 
+      let searches = 0;
+      async function searchIndex(engine: MemoryEngine, query: string, filters: MemorySearchFilters, busy: boolean): Promise<MemorySearchResult<RankedDoc>> {
+        const row = corpus.exactRows(query, filters);
+        if (row) return row;
+        if (!query) return corpus.searchExact(query, filters);
+        const fallback = async (reason: NonNullable<MemorySearchResult['degraded']>) =>
+          ({ ...await corpus.searchExact(query, filters), degraded: reason });
+        if (busy) return fallback('busy');
+        if (filters.authorId !== undefined && !engine.supportsAuthor) return fallback('author');
+        let result;
+        try {
+          result = await engine.search(query, filters);
+        } catch (error) {
+          if (!connectionError(error)) throw error;
+          return fallback('connection');
+        }
+        return result.by !== 'exact' && result.total > CANDIDATE_LIMIT ? fallback('broad') : result;
+      }
+
       const service: MemoryService = {
         registerEngine: capabilities.registerEngine,
-        search(query, opts = {}) {
+        async search(query, opts = {}) {
           const q = query.trim();
           const limit = Math.min(20, Math.max(1, opts.limit ?? LIMIT));
+          if (searches >= MAX_SEARCHES) throw new HttpError(429, '记忆检索繁忙，请稍后重试');
+          const busy = ++searches > RANKED_SEARCHES;
           return withEngine(async () => {
             const engine = await ensureActive();
             await flush(engine);
@@ -282,14 +321,18 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               throw new HttpError(400, `当前引擎不支持检索模式「${opts.mode}」。可用模式：${modes.map(({ id }) => id).join('、') || '无'}`);
             }
             const mode = opts.mode ?? modes[0]?.id;
-            if (!q) return { by: mode ?? engine.id, total: 0, hits: [] };
+            if (!q && opts.author === undefined && opts.topicId === undefined) return { by: mode ?? engine.id, total: 0, hits: [] };
+            const author = opts.author?.trim();
+            if (author === '') throw new HttpError(400, '请填写作者的 @句柄或成员编号');
+            const scope = opts.topicId !== undefined && opts.scope !== 'subtree' ? 'topic' : opts.scope;
             const filters = {
-              mode, topicIds: scopeIds(opts.scope, opts.topicId), kinds: opts.kinds, since: dateBound(opts.since, false),
+              mode, authorId: author && (members.resolve(author)?.id ?? author),
+              topicIds: scopeIds(scope, opts.topicId), kinds: opts.kinds, since: dateBound(opts.since, false),
               until: dateBound(opts.until, true), includeRetired: opts.includeRetired, limit,
             };
-            const result = corpus.exactRows(q, filters) ?? await engine.search(q, filters);
+            const result = await searchIndex(engine, q, filters, busy);
             return { ...result, hits: result.hits.slice(0, limit).map((doc) => hitOf(doc, q)) };
-          });
+          }).finally(() => { searches--; });
         },
         async get(id, { context = false, history = false } = {}) {
           if (!id.startsWith('note_')) return corpus.read(id, context);
@@ -357,9 +400,12 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       function register<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
         ctx.effect(tools.register('hostlet', { name, description, input, plugin: 'memory', run }));
       }
-      register('memory_search', '跨主题查找消息、主题资料和笔记。scope 可限当前主题或其子树；用 memory_get 按编号读全文。',
-        object({ query: string, ...searchFields, kinds: { type: 'array', items: { type: 'string', enum: [...MEMORY_KINDS] } } }, ['query']),
-        async ({ query, ...opts }: Omit<MemorySearchOpts, 'topicId'> & { query: string }, { topicId }) => searchText(await service.search(query, { ...opts, topicId })));
+      register('memory_search', '查找消息、资料和笔记。可只传 author 或 topicId 浏览最近记录。scope=topic/subtree 未指定 topicId 时从当前主题起查；用 memory_get 读全文。',
+        object({ query: string, ...searchFields, kinds: { type: 'array', items: { type: 'string', enum: [...MEMORY_KINDS] } } }),
+        async ({ query = '', ...opts }: MemorySearchOpts & { query?: string }, caller) => {
+          const topicId = opts.topicId ?? (opts.scope === 'topic' || opts.scope === 'subtree' ? caller.topicId : undefined);
+          return searchText(await service.search(query, { ...opts, topicId }));
+        });
       register('memory_get', '按记忆编号读当前原文和出处。context 可附同楼相邻消息；history 可读笔记的版本记录。',
         object({ id: string, context: boolean, history: boolean }, ['id']),
         async ({ id, ...opts }: { id: string; context?: boolean; history?: boolean }) => {
@@ -373,7 +419,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         async ({ global, ...input }: NoteInput & { global?: boolean }, { topicId, member }) => {
           const turn = a2a.live(topicId).find((turn) => turn.memberId === member.id);
           const messageId = turn?.replyTo ?? turn?.read.at(-1);
-          const note = await service.saveNote({ ...input, topicId: global ? null : topicId, who: member.name, source: { topicId, messageId } });
+          const note = await service.saveNote({ ...input, topicId: global ? null : topicId, who: member.name, authorId: member.id, source: { topicId, messageId } });
           return `记下了（${note.id}，v${note.version}）`;
         });
       register('memory_update', '增量修改或退役一条笔记（省略的字段保留原值，无变更不升版本）。传入 baseVersion 时，若版本已变化会返回最新笔记。',
@@ -408,7 +454,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }));
       ctx.effect(entry.op({
         name: 'memory.search', about: '跨主题查找消息、笔记和主题资料。',
-        input: object({ q: string, topicId: string, ...searchFields, kinds: { type: 'string', description: '逗号分隔的文档类型' } }),
+        input: object({ q: string, ...searchFields, kinds: { type: 'string', description: '逗号分隔的文档类型' } }),
         http: ['GET', '/api/memory/search'],
         run({ q = '', kinds, ...opts }: Omit<MemorySearchOpts, 'kinds'> & { q?: string; kinds?: string }) {
           const values = kinds?.split(',').map((kind) => kind.trim());
@@ -426,7 +472,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         input: object({ ...noteFields, topicId: string, doc: string }, ['text']),
         http: ['POST', '/api/memory/notes'],
         run: ({ topicId = null, doc, ...input }: NoteInput & { topicId?: string | null; doc?: string }) =>
-          service.saveNote({ ...input, who: members.owner().name, topicId, source: { topicId, doc } }),
+          service.saveNote({ ...input, who: members.owner().name, authorId: OWNER_ID, topicId, source: { topicId, doc } }),
       }));
       ctx.effect(entry.op({
         name: 'memory.note_update', about: '按编号增量修改或退役笔记（省略的字段保留原值，无变更不升版本）。', input: object({ id: string, ...editFields }, ['id']),
