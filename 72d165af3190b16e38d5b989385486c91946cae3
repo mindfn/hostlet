@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxbbny6u51a8836a",
+  "plan": "plan_mxanq7s97cbee6a3",
+  "commit": "b483eaed29832285ce2e3e643f2261d6096fdea0",
+  "intent": "4e4875c95434f15d80617f8d",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796530594268,
+      "turnId": "turn_mxbbl4kk872d0880",
+      "approved": true,
+      "text": "同意合入 b483eae。真实 Claude Code 2.1.326 同一会话从 hostlet + plans 改为仅 plans，再移除两组时，模型请求中的工具清单依次为 7、4、0 项。前两轮传 `--system-prompt-snapshot off`，末轮按默认方式续接。另一个预存自定义系统提示的原生会话经候选空输入续接后，原提示仍进入模型请求。一次 ToolSearch 加载了全部 7 项，随后本地 `message_get` 按 schema 调用成功。 [逐轮请求](res:topic/top_mwu4ub174f987d3d/tmp/tool-search-review-b483eae/wire.json)\n\n独立运行 `npm run typecheck` 与 `npm test` 通过。宿主 1332 项通过、1 项 Windows 用例跳过、0 失败，SDK 8/8。交付里报错的本地 npm registry 用例在这次全量中通过。隔离宿主的覆盖安装、切换挂载和卸载恢复均通过。 [全量日志](res:topic/top_mwu4ub174f987d3d/tmp/tool-search-review-b483eae/full.log) · [安装与恢复](res:topic/top_mwu4ub174f987d3d/tmp/tool-search-review-b483eae/install.json)",
+      "values": {
+        "tests": "passed",
+        "highlight": "能力探测与传参共用本轮实际开场。三轮挂载变化和已有原生开场的空输入续接都进入回归测试。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1344",
+    "ℹ pass 1343",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
