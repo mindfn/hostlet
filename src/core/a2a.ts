@@ -171,6 +171,23 @@ type RecoveryNotice = { from: Sender; content: string };
 
 const NO_REPLY = 'NO_REPLY';
 
+/** Strip a terminal control line from the last client reply without dropping its tool or card parts. */
+function silentTail(parts: Part[], start: number, separator: string, allClaimed: boolean): Part[] | undefined {
+  const tail = parts.slice(start);
+  const text = tail.flatMap((part) => part.type === 'text' ? [part.text] : []).join(separator).trimEnd();
+  const line = text.lastIndexOf('\n') + 1;
+  if (text.slice(line).trimStart() !== NO_REPLY) return;
+
+  let remain = allClaimed ? 0 : text.slice(0, line).trimEnd().length;
+  return [...parts.slice(0, start), ...tail.flatMap<Part>((part) => {
+    if (part.type !== 'text') return [part];
+    if (remain <= 0) return [];
+    const clipped = remain < part.text.length ? { ...part, text: part.text.slice(0, remain) } : part;
+    remain -= part.text.length + separator.length;
+    return [clipped];
+  })];
+}
+
 function sameVisibility(a: Message['visibility'], b: Message['visibility']): boolean {
   return (a ?? 'all') === (b ?? 'all') || (Array.isArray(a) && Array.isArray(b)
     && a.every((id) => b.includes(id)) && b.every((id) => a.includes(id)));
@@ -681,8 +698,8 @@ export const a2aPlugin: Plugin = {
         saveTrace.run(JSON.stringify(savedMetaOf(live, parts)), live.turnId);
       });
     };
-    const settleParts = (parts: Part[], completed: boolean, quietFrom = parts.length): Part[] =>
-      parts.filter((part, i) => i < quietFrom || part.type !== 'text').map((part) =>
+    const settleParts = (parts: Part[], completed: boolean): Part[] =>
+      parts.map((part) =>
         part.type === 'tool' && part.status === 'running' ? { ...part, status: completed ? 'done' : 'failed' } : part);
     const turnFilters = `
       FROM a2a_turns AS t LEFT JOIN json_each(?) AS preparing ON preparing.key = t.id
@@ -902,6 +919,7 @@ export const a2aPlugin: Plugin = {
       return { to: [], note };
     };
 
+    const resolveTargets = (targets: string[] | undefined) => targets?.map((ref) => members.resolve(ref)?.id ?? ref);
     const sendRecipients = (topic: RecipientTopic, { from, content, targets, requireRecipient }: NewTopicSend, visibility: Message['visibility'], handedOver: boolean,
       personRoute?: () => { to: string[]; note?: string }): { to: string[]; note?: string } => {
       const here = admittedTo(topic);
@@ -1215,8 +1233,11 @@ export const a2aPlugin: Plugin = {
       ctx.runtime.emit('turn.closing', { turn: live });
       running.delete(k);
       const last = live[textMessage];
-      const controlFrom = outcome === 'completed' && last?.prefix?.trim() === NO_REPLY ? last.start : undefined;
-      const parts = settleParts(live.parts, outcome === 'completed', controlFrom);
+      const completed = outcome === 'completed';
+      const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
+      const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
+        fullyClaimed && live[deferred].size === 0) : undefined;
+      const parts = settleParts(controlled ?? live.parts, completed);
       const text = textOf(parts);
       const previous = live[priorReply];
       const visibility = live[replyVisibility];
@@ -1225,12 +1246,12 @@ export const a2aPlugin: Plugin = {
       // A positioned reply and a reply with a durable card both keep their address.
       const durable = quiet && (previous || live[revisedReply]);
       const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
-      const empty = quiet && !durable && !postedId && controlFrom === undefined && !parts.some((part) => part.type !== 'thinking');
+      const empty = quiet && !durable && !postedId && !controlled && !parts.some((part) => part.type !== 'thinking');
       if (empty) {
         outcome = 'failed';
         error = '客户端这一轮没有产出任何内容';
       }
-      const discard = !!target || (quiet && controlFrom !== undefined && !durable);
+      const discard = !!target || (quiet && !!controlled && !durable);
       const expected = live[configuredModel];
       const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
       const closeTurn = (replyId: string, trace: TurnTrace) =>
@@ -1272,7 +1293,6 @@ export const a2aPlugin: Plugin = {
         const here = worksIn(live.topicId);
         const asked = () => [...new Set(live.read.map((id) => messages.stored(id)).filter((m) => m?.from.kind === 'member' && m.status !== 'failed').map((m) => m!.from.id))]
           .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && here(id));
-        const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
         const canRelay = outcome === 'completed' && text && !fullyClaimed;
         let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
           (id) => id !== live.memberId && usable(id) && here(id)) : [];
@@ -1855,7 +1875,8 @@ export const a2aPlugin: Plugin = {
       returning?: { source: Message; replyId: string };
       recordChange?: (message: Message) => void;
     } = {}): { message: Message; targets: string[] } => {
-      const { topicId, from, targets: given, replyTo, quote, thread, attachments, fromTopic, fromThread, summary, visibility: requested } = input;
+      const { topicId, from, replyTo, quote, thread, attachments, fromTopic, fromThread, summary, visibility: requested } = input;
+      const given = resolveTargets(input.targets);
       const sender = from.kind === 'member' ? members.get(from.id) : undefined;
       const plugin = sender?.kind === 'plugin';
       if (plugin && !members.isRegisteredSender(from)) throw new HttpError(403, '插件成员未登记或已经停用');
@@ -2058,7 +2079,8 @@ export const a2aPlugin: Plugin = {
       },
       checkNewTopicSend(input, defaultMember) {
         const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
-        const { to } = sendRecipients({ defaultMember }, input, input.visibility ?? live?.[replyVisibility], !!source);
+        const { to } = sendRecipients({ defaultMember }, { ...input, targets: resolveTargets(input.targets) },
+          input.visibility ?? live?.[replyVisibility], !!source);
         if (agent && handOver(live, to).tooDeep) throw depthError();
       },
       send,
@@ -2314,7 +2336,7 @@ export const a2aPlugin: Plugin = {
         replyTo: { type: 'string', description: '要在楼内回复的消息编号' },
         quote: { type: 'string', description: '要在主线上引用的消息编号' },
         thread: { type: 'string', description: '所属楼的楼主编号' },
-        targets: { ...strings, description: '显式指定收件成员的编号' },
+        targets: { type: 'array', items: { type: 'string', member: true }, description: '显式指定的收件成员' },
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
       }, ['id']),
       output: object({
@@ -2447,7 +2469,7 @@ export const a2aPlugin: Plugin = {
     }));
     ctx.effect(entry.op({
       name: 'channel.read_now', about: '让成员现在就读等着它的消息，必要时打断进行中的回合。',
-      input: object({ id: topicId, memberId: memberKey }, ['id', 'memberId']),
+      input: object({ id: topicId, memberId: { ...memberKey, member: true } }, ['id', 'memberId']),
       http: ['POST', '/api/topics/:id/read-now'], run: ({ id, memberId }) => a2a.readNow(requireTopic(topics, id).id, memberId),
     }));
 

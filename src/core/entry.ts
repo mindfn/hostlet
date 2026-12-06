@@ -617,17 +617,6 @@ export function entryPlugin(home: Home): Plugin {
         const members = ctx.get('members');
         return [...members.list(), ...members.people()];
       };
-      const memberId = (handle: string): string => {
-        const name = handle.replace(/^@/, '');
-        const all = allMembers();
-        const found = all.find((one) => one.handle === name);
-        if (!found) {
-          const members = ctx.get('members');
-          const handles = all.filter((member) => members.acceptsDelivery(member.id)).map((member) => `@${member.handle}`);
-          throw new ArgsError(`没有 ${handle} 这个 @ 名。可以用 ${handles.join('、')}`);
-        }
-        return found.id;
-      };
       const knownMember = (id: string): string => {
         if (!ctx.get('members').get(id)) throw new ArgsError(`成员已经不在了：${id}`);
         return id;
@@ -646,7 +635,7 @@ export function entryPlugin(home: Home): Plugin {
           ? placed(op, asked as Record<string, unknown>, caller.topicId, resolved) : undefined;
         const addressed = placement?.args ?? asked;
         const publicArgs = unapproved && !resolved
-          ? memberArgs(op.input, addressed, opts?.resolvedMembers ? knownMember : memberId)
+          ? memberArgs(op.input, addressed, opts?.resolvedMembers ? knownMember : (ref) => ctx.get('members').requireId(ref))
           : addressed;
         if (opts?.values && (caller.approved !== OWNER_ID || !opts.fill?.length)) throw new ArgsError('补填值只用于机主已批准的字段');
         const form = opts?.fill?.length ? prepareInputs(op.input, publicArgs, opts.fill, op.topic,
@@ -749,7 +738,8 @@ export function entryPlugin(home: Home): Plugin {
         const [method, pattern] = op.http;
         const undo = route(method, pattern, async ({ params, query, body }) => {
           try {
-            return await invoke(op.name, httpArgs(op.input, params, query, body));
+            const args = httpArgs(op.input, params, query, body);
+            return await invoke(op.name, memberArgs(op.input, args, (ref) => ctx.get('members').resolve(ref)?.id ?? ref));
           } catch (error) {
             throw said(error) ? new HttpError(400, error.message) : error;
           }

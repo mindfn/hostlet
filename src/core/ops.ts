@@ -18,7 +18,7 @@ export interface Schema {
   oneOf?: readonly Schema[];
   anyOf?: readonly Schema[];
   items?: Schema;
-  /** A member's @ handle on the way in, an id when the operation runs. */
+  /** A member ID or handle on the way in, an ID when the operation runs. */
   member?: true;
   /** A field a person fills in through the console. */
   secret?: true;
@@ -128,7 +128,7 @@ export function check(schema: Schema, value: unknown, at = '', forMember = false
   return undefined;
 }
 
-/** Resolve handles where the declaration asks for them. Leave other values for the schema check. */
+/** Resolve member references where the declaration asks for them. Leave other values for the schema check. */
 export function memberArgs({ member, properties, items }: Schema, value: unknown, idOf: (handle: string) => string): unknown {
   if (member && typeof value === 'string') return idOf(value);
   if (items && Array.isArray(value)) return value.map((one) => memberArgs(items, one, idOf));
@@ -167,10 +167,10 @@ export interface TopicArg {
 /**
  * The arguments as a member is shown them. The topic an operation is done to is the member's own, so that argument
  * is not there; where the declaration lets a member point further, it is there and says how far. Member fields
- * say to use an @ handle.
+ * describe accepted member references.
  */
 export function memberInput({ member, secret: _secret, ...input }: Schema, { topic, reach, named }: TopicArg = {}): Schema {
-  if (member) input.description = [input.description, '成员的 @ 名，比如 @kimi'].filter(Boolean).join('。');
+  if (member) input.description = [input.description, '成员 ID 或句柄，例如 @kimi'].filter(Boolean).join('。');
   if (input.items) input.items = memberInput(input.items);
   const filterAnyOf = (branches: readonly Schema[] | undefined, keep: (key: string) => boolean) =>
     branches?.map((branch) => (branch.required ? { ...branch, required: branch.required.filter(keep) } : branch));

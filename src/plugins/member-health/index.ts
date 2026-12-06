@@ -14,8 +14,9 @@ const string = { type: 'string' } as const;
 const boolean = { type: 'boolean' } as const;
 const attemptFields = { replyId: string, turnId: string };
 const attemptInput = object(attemptFields, ['replyId', 'turnId']);
-const batchInput = object({ memberId: string, attempts: array(attemptInput) }, ['memberId', 'attempts']);
-const handoffInput = object({ memberId: string, attempts: array(attemptInput), to: string, pause: boolean }, ['memberId', 'attempts', 'to']);
+const memberRef = { ...string, member: true } as const;
+const batchInput = object({ memberId: memberRef, attempts: array(attemptInput) }, ['memberId', 'attempts']);
+const handoffInput = object({ memberId: memberRef, attempts: array(attemptInput), to: memberRef, pause: boolean }, ['memberId', 'attempts', 'to']);
 
 const packs = {
   zh: {

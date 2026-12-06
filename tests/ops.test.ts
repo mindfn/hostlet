@@ -2802,7 +2802,7 @@ test('the tree of topics is the same operations for the console and for members;
   await t.close();
 });
 
-test('member arguments take @ handles and store ids, while the HTTP route takes ids', async () => {
+test('member argument aliases resolve to ids through member tools and HTTP', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
@@ -2812,8 +2812,8 @@ test('member arguments take @ handles and store ids, while the HTTP route takes 
   const update = (args: object) => tool('host_invoke', { name: 'topics.update', args });
 
   const info = (await tool('host_api_info', { name: 'topics.update' })).text;
-  assert.match(info, /"items":\{"type":"string","description":"成员的 @ 名，比如 @kimi"\}/);
-  assert.match(info, /"defaultMember":\{"type":\["string","null"\],"description":"没点名的消息交给谁；null 或留空清除。成员的 @ 名，比如 @kimi"\}/);
+  assert.match(info, /"items":\{"type":"string","description":"成员 ID 或句柄，例如 @kimi"\}/);
+  assert.match(info, /"defaultMember":\{"type":\["string","null"\],"description":"没点名的消息交给谁；null 或留空清除。成员 ID 或句柄，例如 @kimi"\}/);
   assert.doesNotMatch(info, /"member":/);
   assert.deepEqual(await update({ members: ['@ann', 'pat'], defaultMember: '@lang' }), { text: '已改：「t」。', isError: false });
   assert.deepEqual(t.topics.get(topic.id)!.members, [ann.id, pat.id]);
@@ -2822,15 +2822,17 @@ test('member arguments take @ handles and store ids, while the HTTP route takes 
   const missing = await update({ members: ['@missing'] });
   assert.equal(missing.isError, true);
   assert.match(missing.text, /没有 @missing 这个 @ 名。可以用 @ann、@pat、@lang/);
-  const id = await update({ defaultMember: pat.id });
-  assert.equal(id.isError, true);
-  assert.match(id.text, /这个 @ 名。可以用 @ann、@pat、@lang/);
   assert.equal(t.topics.get(topic.id)!.defaultMember, 'owner');
   assert.match((await tool('host_invoke', { name: 'topics.log', args: { limit: 1 } })).text, /"members":\["@ann","@pat"\],"defaultMember":"@lang"\}$/, 'the log of the tree says them by @ name too');
+  assert.equal((await update({ members: [ann.id, '@PAT'], defaultMember: pat.id })).isError, false);
+  assert.deepEqual(t.topics.get(topic.id)!.members, [ann.id, pat.id]);
+  assert.equal(t.topics.get(topic.id)!.defaultMember, pat.id);
+  assert.equal((await update({ defaultMember: 'owner' })).isError, false);
+  assert.equal(t.topics.get(topic.id)!.defaultMember, 'owner');
 
   const res = await fetch(`${t.host.url}/api/topics/${topic.id}`, {
     method: 'PATCH', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ members: [pat.id], defaultMember: pat.id }),
+    body: JSON.stringify({ members: ['@pat'], defaultMember: 'Pat' }),
   });
   assert.equal(res.status, 200);
   const updated = await res.json() as { members: string[]; defaultMember: string };

@@ -1599,7 +1599,7 @@ test('post_message sends its original text to the explicit, permitted recipients
 
   const visibility = ['owner', ann.id];
   const source = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'Private matter', visibility });
-  const reply = await post({ content: 'Please decide.', replyTo: source.id, targets: [connector.id, '@me'] });
+  const reply = await post({ content: 'Please decide.', replyTo: source.id, targets: [connector.id, 'owner', '@ME'] });
   assert.equal(reply.isError, false, reply.text);
   const privateReply = latest();
   assert.deepEqual([privateReply.to, privateReply.visibility, privateReply.thread, privateReply.replyTo], [['owner'], visibility, source.id, source.id]);

@@ -330,6 +330,10 @@ test('profiles.get resolves 2-level actual model and falls back cleanly to confi
     assert.equal(resAlias.configuredNote, '配置值，可能是别名');
     assert.equal(resAlias.profile, null);
     assert.equal(resAlias.client, 'codex');
+    for (const member of ['@ALIAS', 'alias', aliasOnly.id]) {
+      const found = await entry.invoke('profiles.get', { member }, { member: aliasOnly, topicId: topic.id }) as { member: { id: string } };
+      assert.equal(found.member.id, aliasOnly.id);
+    }
 
     // Member 2: has a turn within 7 days in DB, NOT in plugin's in-memory latest turn cache (Level 2: recent_7d).
     await entry.invoke('profiles.write', { model: 'claude-sonnet-4-5', baseVersion: 0, families: ['anthropic'] });

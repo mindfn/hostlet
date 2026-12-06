@@ -390,6 +390,8 @@ export interface QuotaWindow {
   label: string;
   usedPercent?: number;
   resetsAt?: number;
+  /** Present on a fallback reading. Unix milliseconds at the last successful upstream sample. */
+  cachedAt?: number;
 }
 
 /** One window in a member's latest read-only quota snapshot. */

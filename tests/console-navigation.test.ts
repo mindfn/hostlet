@@ -4726,7 +4726,7 @@ test('the message footer and trajectory describe the recorded model after member
   run("delete HL.topic.turns.first; first.model = 'saved-by-attempt'; first.modelMismatch = 'configured';");
   assert.match(run('footer()'), /^saved-by-attempt\b/);
   assert.equal(run('detailModel()'), 'saved-by-attempt');
-  assert.equal(run('reply().modelWarning'), '实际模型：saved-by-attempt');
+  assert.equal(run('reply().modelWarning'), '配置模型为 configured，本轮实际使用 saved-by-attempt');
   assert.doesNotMatch(run('footer({ parts: [] })'), /saved-by-attempt/);
   assert.equal(run('reply({ parts: [] }).modelWarning'), '');
 });

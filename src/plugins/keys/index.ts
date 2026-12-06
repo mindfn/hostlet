@@ -517,9 +517,11 @@ export default function keysPlugin(home: Home): Plugin {
               errors.push({ account: target.key, name: target.name, error });
               continue;
             }
-            if (!Array.isArray(windows) || !windows.length) continue;
+            if (!Array.isArray(windows)) continue;
+            const fresh = windows.filter(window => window.cachedAt === undefined);
+            if (!fresh.length) continue;
             sampledAccounts++;
-            for (const window of windows as { label?: unknown; usedPercent?: unknown; resetsAt?: unknown }[]) {
+            for (const window of fresh as { label?: unknown; usedPercent?: unknown; resetsAt?: unknown }[]) {
               if (typeof window.label !== 'string' || !window.label) continue;
               const hasPercent = typeof window.usedPercent === 'number' && Number.isFinite(window.usedPercent);
               const hasReset = typeof window.resetsAt === 'number' && Number.isFinite(window.resetsAt) && window.resetsAt > 0;
