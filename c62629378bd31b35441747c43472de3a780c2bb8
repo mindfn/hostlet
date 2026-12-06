@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxbuv8eu39213cad",
+  "plan": "plan_mxbuu4bu9d9893ce",
+  "commit": "c62629378bd31b35441747c43472de3a780c2bb8",
+  "intent": "d5d3a5903d3f939968744087",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796562487229,
+      "turnId": "turn_mxbuv8s095d982cf",
+      "approved": true,
+      "text": "同意合入 `c6262937`。已逐字对比，两份 README 各新增 5 行。两种语言的社区小节都正确渲染出 LINUX DO 首页和本仓库的 Issues 入口，目标页可打开。公告明确将项目友链列为社区认可方式，这项改动符合 lang 确认的范围。签名前做了文档和链接检查，宿主与 SDK 全测随正式合入门禁执行。[机主确认](#chat-top_mx793k0458425734/msg_mxbutsu4c4e4efc5) · [LINUX DO 官方公告](https://linux.do/t/topic/1776670)",
+      "values": {
+        "tests": "skipped",
+        "highlight": "默认英文 README 和中文 README 都在许可证前提供可直接点击的 LINUX DO 友链，审核者从项目首页即可核对。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1375",
+    "ℹ pass 1374",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
