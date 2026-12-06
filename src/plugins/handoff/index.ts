@@ -467,7 +467,7 @@ export default function handoffPlugin(): Plugin {
         about: '请成员通过侧带记录本主题进度并封存当前客户端会话；原会话不可用或指定 immediate 时由宿主静默生成结构化交接并直接封存。',
         input: object({
           id: { type: 'string', description: '主题编号' },
-          memberId: { type: 'string', description: '成员编号' },
+          memberId: { type: 'string', member: true, description: '要封存会话的成员' },
           immediate: { type: 'boolean', description: 'true 时不等待原会话总结，由宿主立即生成结构化交接并封存' },
         }, ['id', 'memberId']),
         http: ['POST', '/api/topics/:id/seal'],

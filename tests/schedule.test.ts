@@ -768,7 +768,7 @@ test('ordinary downstream ops with member: true fields bind resolved member IDs 
   // 2. Approved schedule.create stores resolved member IDs; reassigning @bob/@carol after save still runs against bob2/carol.
   await ask('schedule.create', {
     when: { kind: 'daily', time: '08:00' }, op: 'member_op_fixture.ping',
-    args: { target: '@bob', cc: ['@carol'], note: 'saved' }, about: '普通操作成员绑定',
+    args: { target: bob2.id, cc: ['CAROL'], note: 'saved' }, about: '普通操作成员绑定',
   });
   assert.equal((await approveLatest()).ok, true);
   const saved = readTasks(t.home).find((one) => one.about === '普通操作成员绑定')!;

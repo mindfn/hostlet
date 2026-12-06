@@ -1238,7 +1238,7 @@ for (const linked of [true, false]) {
     const task = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: assignee.id }, replyTo: root.id,
       targets: [bob.id], content: 'Organize the travel review' }).message;
     const setDeadline = (time: number) => tool(t, topic.id, bob.id, 'plans', 'plan_set', { id: plan.id, where: task.id,
-      waiting: { on: '@dex', why: 'Review candidate 11c272f', until: new Date(time).toISOString() } });
+      waiting: { on: dex.id, why: 'Review candidate 11c272f', until: new Date(time).toISOString() } });
     await setDeadline(Date.now() + 86_400_000);
     const result = await tool(t, topic.id, bob.id, 'hostlet', 'post_message', { replyTo: task.id, targets: ['@dex'],
       content: 'Review 11c272f for #plans/' + plan.id });

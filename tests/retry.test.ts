@@ -282,7 +282,11 @@ test('the last native message, the turn outcome and legacy text presentation dec
     { title: 'completed prefix', next: 'NO_RE', lastId: 'last', expected: 'NO_RE' },
     { title: 'failed marker', before: 'Earlier answer.', next: 'NO_REPLY', firstId: 'first', lastId: 'last', outcome: 'failed', expected: 'Earlier answer.\n\nNO_REPLY' },
     { title: 'canceled marker', before: 'Earlier answer.', next: 'NO_REPLY', firstId: 'first', lastId: 'last', outcome: 'canceled', expected: 'Earlier answer.\n\nNO_REPLY' },
-    { title: 'legacy whole turn', before: 'Earlier answer.', next: 'NO_REPLY', split: true, expected: 'Earlier answer.\n\nNO_REPLY' },
+    { title: 'legacy whole turn', before: 'Earlier answer.', next: 'NO_REPLY', split: true, expected: 'Earlier answer.' },
+    { title: 'trailing standalone line', next: 'One answer.\r\n  NO_REPLY  \r\n', lastId: 'last', expected: 'One answer.' },
+    { title: 'leading marker is literal', next: 'NO_REPLY\n\nAppend output.', expected: 'NO_REPLY\n\nAppend output.' },
+    { title: 'interior marker is literal', next: 'A sample.\nNO_REPLY\nContinue.', expected: 'A sample.\nNO_REPLY\nContinue.' },
+    { title: 'failed trailing line is literal', next: 'Some output.\nNO_REPLY', outcome: 'failed', expected: 'Some output.\nNO_REPLY' },
     { title: 'legacy keeps paragraph breaks', before: 'NO_', next: 'REPLY', split: true, expected: 'NO_\n\nREPLY' },
   ];
   for (const { title, before, next, firstId, lastId, split, outcome = 'completed', expected } of scenarios) {
@@ -305,6 +309,34 @@ test('the last native message, the turn outcome and legacy text presentation dec
     if (split) assert.deepEqual(saved.steps, { count: 1, tools: 0, failed: 0 }, title);
   }
   await t.close();
+});
+
+test('a trailing control line omits the default reply after all inputs were claimed', async (test) => {
+  const calls: ControlledCall[] = [];
+  const t = await testHost(undefined, [controlledTurns(calls)]);
+  test.after(() => t.close());
+  const topic = t.topics.create({ title: 'Inputs answered separately' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const input = t.say(topic.id, mention('ann') + ' A question').message;
+  await until(() => calls.length === 1, 'Ann to receive the question');
+  const { input: { turnId: turn }, emit } = calls[0]!;
+  const placeholder = t.a2a.live(topic.id)[0]!.messageId;
+  const answer = t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, replyTo: input.id, targets: [], content: 'Independent answer',
+  }).message;
+
+  emit({ type: 'text', turn, delta: 'The independent reply is done.' });
+  emit({ type: 'thinking', turn, delta: 'Closing' });
+  emit({ type: 'text', turn, delta: 'NO_REPLY' });
+  emit({ type: 'turn_end', turn, outcome: 'completed' });
+
+  assert.equal(t.messages.get(placeholder), undefined);
+  assert.deepEqual(t.messages.page(topic.id).map((msg) => msg.id), [input.id, answer.id]);
+  assert.equal(t.messages.readBy(input.id)?.id, answer.id);
+  const record = t.a2a.turns(topic.id)[0]!;
+  assert.equal(record.replyId, answer.id);
+  assert.equal(record.status, 'completed');
+  assert.ok(record.trace!.parts.some((part) => part.type === 'thinking' && part.text === 'Closing'));
 });
 
 test('quiet retries keep the original body and tools, and late adapter events cannot affect them', async () => {
