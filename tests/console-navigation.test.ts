@@ -218,7 +218,7 @@ test('plugin configuration buttons advance to polling, roll back on timeout and 
   assert.equal(nav.run('timers.size'), 0);
   await nav.run(`
     savedState = { state: 'done', step: 'off', label: 'Connected' };
-    info.configFields = [{ ...operation }];
+    pcfReset(info.name);
     draw();
   `);
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -227,6 +227,77 @@ test('plugin configuration buttons advance to polling, roll back on timeout and 
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(sent)')), [
     ['POST', '/state'], ['POST', '/start'], ['POST', '/wait'], ['POST', '/start'], ['POST', '/off'], ['POST', '/state'],
   ]);
+});
+
+test('unified config restores operation status once and unlocks its button on repaint', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    const call = (path) => ({ path, ask: [] });
+    const start = { id: 'start', label: 'Start', render: 'button', call: call('/start') };
+    const configGroup = { scope: 'plugin:flow', fields: [{ key: 'login', kind: 'operation', registration: 'manifest',
+      available: true, target: [], statusCall: call('/state'), actions: [start] }] };
+    const sent = [], reads = [];
+    hlFetch = (method, path, _body, signal) => {
+      sent.push([method, path]);
+      if (path === '/start') return Promise.resolve({ state: 'done', label: 'Started' });
+      return new Promise((resolve) => reads.push({ resolve, signal }));
+    };
+    let configModel;
+    render = () => { configModel = VM.hlConfigGroupView({ scope: configGroup.scope }).form; };
+    function updateOperation(changes) {
+      configGroup.fields = [{ ...configGroup.fields[0], ...changes }];
+      hlConfigApply({ groups: [configGroup] });
+      render();
+    }
+    updateOperation({});
+    render();
+  `);
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  const busy = () => nav.run('configModel.rows[0].operation.busy');
+  const sent = () => JSON.parse(nav.run('JSON.stringify(sent)'));
+  await settle();
+  assert.equal(busy(), true);
+  assert.deepEqual(sent(), [['POST', '/state']]);
+
+  nav.run("reads[0].resolve({ state: 'done', step: 'start' })");
+  await settle();
+  assert.equal(busy(), false);
+  assert.deepEqual(sent(), [['POST', '/state']]);
+  nav.run("updateOperation({ actions: [{ ...start, label: 'Generate QR' }] })");
+  const html = nav.run('configForm(configModel)') as string;
+  assert.match(html, /data-a="start"[^>]*>.*Generate QR/);
+  assert.doesNotMatch(html, /data-a="start"[^>]*\bdisabled\b/);
+  await nav.run("A.cfOp({ p: configGroup.scope, f: 'login', a: 'start' })");
+  assert.equal(nav.run('configModel.rows[0].operation.label'), 'Started');
+  assert.deepEqual(sent(), [['POST', '/state'], ['POST', '/start']]);
+
+  nav.run("updateOperation({ statusCall: call('/new-state') })");
+  await settle();
+  nav.run("updateOperation({ available: false }); updateOperation({ available: true });");
+  await settle();
+  assert.equal(nav.run('reads[1].signal.aborted'), true);
+  assert.deepEqual(sent().slice(2), [['POST', '/new-state'], ['POST', '/new-state']]);
+  nav.run("reads[1].resolve({ state: 'done', label: 'Old state' })");
+  await settle();
+  assert.equal(busy(), true);
+  assert.equal(nav.run('configModel.rows[0].operation.label'), undefined);
+
+  nav.run(`
+    const obsolete = CF_STATES.get(configGroup.scope).operations.get('login');
+    pcfReset(configGroup.scope);
+    render();
+    reads[2].resolve({ state: 'done', label: 'Discarded state' });
+  `);
+  await settle();
+  assert.equal(nav.run('Boolean(obsolete.request)'), false);
+  assert.equal(busy(), true);
+  nav.run("reads[3].resolve({ state: 'done', label: 'Current state' })");
+  await settle();
+  assert.equal(busy(), false);
+  assert.equal(nav.run('configModel.rows[0].operation.label'), 'Current state');
+  assert.deepEqual(sent().slice(2), Array.from({ length: 3 }, () => ['POST', '/new-state']));
 });
 
 test('configuration actions submit selected inputs and omit an unselected initial topic', async () => {

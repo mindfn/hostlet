@@ -542,26 +542,37 @@ function pcfOperationActive(state, op) {
 function pcfOperationStep(op, id = op.step) {
   return op.field.actions.find(function (step) { return step.id === id; });
 }
+function pcfOperationAbort(op) {
+  const request = op.request;
+  op.request = undefined;
+  request?.controller.abort();
+}
 function pcfOperation(state, field) {
   let op = state.operations.get(field.key);
   if (!op) {
     op = { step: field.actions[0].id };
     state.operations.set(field.key, op);
   }
-  if (op.field !== field) {
-    op.field = field;
+  op.field = field;
+  const step = pcfOperationStep(op) || field.actions[0];
+  if (op.step !== step.id) {
+    op.step = step.id;
+    op.polling = false;
+  }
+  const signature = JSON.stringify([!!field.available, field.statusCall?.path, field.actions.map(function (action) { return action.id; })]);
+  // An action can make the plugin briefly unavailable while its response is still in flight.
+  if (op.signature !== signature && (!op.request || op.request.status)) {
+    op.signature = signature;
     clearTimeout(op.timer);
-    if (!pcfOperationStep(op)) op.step = field.actions[0].id;
-    if (!op.busy && field.statusCall && pcfOperationActive(state, op)) {
-      op.busy = true;
+    pcfOperationAbort(op);
+    if (field.statusCall && pcfOperationActive(state, op)) {
       op.polling = false;
       op.error = op.label = op.image = op.text = undefined;
-      queueMicrotask(function () { pcfOperationRequest(state, op, null, field.statusCall); });
-    } else if (!op.busy) pcfOperationSchedule(state, op);
+      pcfOperationRequest(state, op, null, field.statusCall);
+    } else pcfOperationSchedule(state, op);
   }
-  const step = pcfOperationStep(op) || field.actions[0];
   return { p: state.detail.name, f: field.key, step: step, available: field.available,
-    busy: op.busy, polling: op.polling, err: op.error, label: op.label, image: op.image, text: op.text,
+    busy: !!op.request, polling: op.polling, err: op.error, label: op.label, image: op.image, text: op.text,
     seconds: op.polling ? Math.max(0, Math.ceil((op.deadline - Date.now()) / 1000)) : 0 };
 }
 function pcfOperationResult(state, op, from, result) {
@@ -596,39 +607,46 @@ function pcfOperationExpired(state, op, step) {
 }
 function pcfOperationSchedule(state, op) {
   if (!op.polling || !pcfOperationActive(state, op)) return;
-  const step = pcfOperationStep(op), wait = Math.min(op.pollAfter, op.deadline - Date.now());
+  const wait = Math.min(op.pollAfter, op.deadline - Date.now());
   op.timer = setTimeout(function () {
     if (!pcfOperationActive(state, op)) return;
+    const step = pcfOperationStep(op);
     if (Date.now() >= op.deadline) return pcfOperationExpired(state, op, step);
     pcfOperationRequest(state, op, step, step.call);
   }, Math.max(0, wait));
 }
 async function pcfOperationRequest(state, op, step, call, body = {}) {
-  if (!pcfOperationActive(state, op)) { op.busy = false; return; }
+  if (op.request || !pcfOperationActive(state, op)) return;
   clearTimeout(op.timer);
-  op.busy = true;
   if (step?.render === 'button') {
     op.error = op.label = op.text = op.image = undefined;
     op.pollAfter = undefined;
   }
   const controller = new AbortController();
-  op.request = controller;
+  const request = { controller: controller, status: !step };
+  op.request = request;
   const limit = step?.render === 'polling' ? setTimeout(function () { controller.abort(); }, Math.max(0, op.deadline - Date.now())) : undefined;
-  cfTouch();
-  render(true);
+  const isCurrent = function () { return op.request === request && CF_STATES.get(state.detail.name) === state; };
   try {
+    if (request.status) {
+      // Reserve the request during projection and start it after that render returns.
+      await Promise.resolve();
+      if (!isCurrent() || !op.field.available) return;
+    } else {
+      cfTouch();
+      render(true);
+    }
     const result = await hlFetch('POST', call.path, body, controller.signal);
-    if (op.request === controller && CF_STATES.get(state.detail.name) === state) pcfOperationResult(state, op, step, result);
+    if (isCurrent()) pcfOperationResult(state, op, step, result);
   } catch (error) {
-    if (op.request === controller && CF_STATES.get(state.detail.name) === state) {
+    if (isCurrent()) {
       if (controller.signal.aborted) pcfOperationExpired(state, op, step);
       else pcfOperationResult(state, op, step, { state: 'error', label: error.message });
     }
   } finally {
     clearTimeout(limit);
-    if (op.request === controller) {
+    if (op.request === request) {
       op.request = undefined;
-      op.busy = false;
       pcfOperationSchedule(state, op);
       if (CF_STATES.get(state.detail.name) === state) { cfTouch(); render(true); }
     }
@@ -639,14 +657,14 @@ function pcfOperationClick(d) {
   if (!op || !pcfOperationActive(state, op)) return;
   const current = pcfOperationStep(op);
   const cancel = current.cancel === d.a;
-  if (op.busy && !(cancel && op.polling)) return;
+  if (op.request && !(cancel && op.polling)) return;
   if (!cancel && current.id !== d.a) return;
   const step = cancel ? pcfOperationStep(op, d.a) : current;
   if (step.render !== 'button') return;
   const call = step.call;
   if (!call.ask.length) {
     if (cancel) {
-      op.request?.abort();
+      pcfOperationAbort(op);
       op.polling = false;
     }
     return pcfOperationRequest(state, op, step, call);
@@ -677,7 +695,7 @@ function pcfOperationClick(d) {
     on: function () {
       const values = fields.map(function (field) { return val(field.id); });
       if (values.some(function (value, i) { return !value && fields[i].req; })) return false;
-      if (pcfOperationActive(state, op) && !op.busy) {
+      if (pcfOperationActive(state, op) && !op.request) {
         const body = Object.fromEntries(fields.flatMap(function (field, i) {
           const value = values[i];
           return value ? [[field.key, field.choices ? field.choices[Number(value)].value : value]] : [];
