@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { claudeArgs, readClaudeLine } from '../src/plugins/adapter-claude/index.ts';
+import { claudeArgs, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
 
 test('claude stream-json lines become instance events', () => {
   const state = {};
@@ -123,4 +123,34 @@ test('a resumed Claude session renders the opening of its turn where the CLI wou
   assert.deepEqual(opening(false), opening(true).filter((arg, i, all) => arg !== '--system-prompt-snapshot' && all[i - 1] !== '--system-prompt-snapshot'),
     'an earlier CLI is started exactly as before');
   assert.ok(!opening(true, '').includes('--system-prompt-snapshot'), 'without a host opening the CLI keeps its own prompt');
+});
+
+test('the opening names the common tools of the mounted servers so a deferred session loads them first', () => {
+  const all = toolSearchHint([
+    { name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' },
+    { name: 'plans', command: 'node', args: ['plans.js'] },
+  ]);
+  assert.equal(all,
+    '常用工具（若尚未加载，调用前先用 ToolSearch 一次加载）：ToolSearch("select:mcp__hostlet__post_to_topic,mcp__hostlet__post_message,mcp__hostlet__message_get,mcp__plans__plan_note,mcp__plans__plan_list,mcp__plans__plan_set,mcp__plans__plan_start")');
+  assert.match(toolSearchHint([{ name: 'plans', url: 'http://127.0.0.1:4170/mcp/plans' }]), /^常用工具.*mcp__plans__plan_list/);
+  assert.ok(!toolSearchHint([{ name: 'plans', url: 'http://127.0.0.1:4170/mcp/plans' }]).includes('mcp__hostlet__'));
+  assert.equal(toolSearchHint([]), '', 'nothing is asked of a turn that mounts none of them');
+  assert.equal(toolSearchHint([{ name: 'github', url: 'https://example.test/mcp', external: true }]), '');
+
+  const args = claudeArgs({
+    cwd: '/work', sessionId: 's-1', options: {}, systemPrompt: 'opening', freshPrompt: true,
+    mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' }],
+  });
+  const appended = args[args.indexOf('--append-system-prompt') + 1];
+  assert.ok(appended.startsWith('opening\n\n常用工具'), 'the session still gets the host opening, then the tool line');
+  assert.ok(appended.includes('select:mcp__hostlet__post_to_topic'));
+  assert.equal(args[args.indexOf('--system-prompt-snapshot') + 1], 'off', 'the appended opening is rendered, not kept from an old snapshot');
+
+  const hintedOnly = claudeArgs({
+    cwd: '/work', sessionId: 's-1', options: {}, systemPrompt: '', freshPrompt: true,
+    mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' }],
+  });
+  assert.equal(hintedOnly[hintedOnly.indexOf('--system-prompt-snapshot') + 1], 'off',
+    'the tool line alone is an opening, so the switch still follows it');
+  assert.ok(hintedOnly[hintedOnly.indexOf('--append-system-prompt') + 1].startsWith('常用工具'));
 });

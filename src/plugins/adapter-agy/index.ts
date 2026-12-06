@@ -1,8 +1,9 @@
 import { writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { acpClientPlugin } from '@hostlet/adapter-kit';
-import type { Home } from 'hostlet/sdk';
+import { acpAdapter, acpClientPlugin, type AcpClient } from '@hostlet/adapter-kit';
+import type { Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
+import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { createAgyQuota } from './quota.ts';
 import { configuredLog, watchAgyFailure } from './terminal.ts';
@@ -15,9 +16,8 @@ const AGY_CLEAN_AUTH_ENV = {
 };
 
 /** A prompt sent during an agy turn takes over its remaining output and final result (verified on 1.5.16 and 1.5.20). */
-export const agyAdapterPlugin = (home: Home) => acpClientPlugin(
-  sdk,
-  {
+export const agyAdapterPlugin = (home: Home): Plugin => {
+  const client: AcpClient = {
     id: 'agy', title: 'Gemini', command: 'agy', args: ['acp'],
     quotaAccountEnv: ['HOME', 'USERPROFILE', 'GEMINI_HOME', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...Object.keys(AGY_CLEAN_AUTH_ENV)],
     append: 'supersede',
@@ -64,8 +64,18 @@ export const agyAdapterPlugin = (home: Home) => acpClientPlugin(
         watchFailure: watchAgyFailure(log, true),
       };
     },
-  },
-  '通过 agy acp 接 Gemini（Antigravity 的命令行）。模型、思考强度和模式由客户端列出。支持向运行中的回合追加输入，最新请求接管该回合的后续输出与终态。',
-);
+  };
+  const plugin = acpClientPlugin(
+    sdk,
+    client,
+    '通过 agy acp 接 Gemini（Antigravity 的命令行）。模型、思考强度和模式由客户端列出。支持向运行中的回合追加输入，最新请求接管该回合的后续输出与终态。',
+  );
+  return {
+    ...plugin,
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter(client.id, withAgyAppendSilence(acpAdapter(sdk, client))));
+    },
+  };
+};
 
 export default agyAdapterPlugin;

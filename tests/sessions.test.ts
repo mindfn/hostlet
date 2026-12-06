@@ -792,8 +792,9 @@ test('agy waits for the ACP prompt result and force-stopping a stuck instance ca
     assert.ok(completed!.silent);
 
     t.say(topic.id, `${mention('gemini')} leave the prompt outstanding\n!acp-no-terminal`);
-    await until(() => finalText.length === 2, 'NO_REPLY streamed without an ACP result');
-    assert.deepEqual(finalText, ['NO_REPLY', 'NO_REPLY']);
+    await until(() => turns().length === 2 && turns()[0]?.usage?.contextUsed === 1, 'stuck prompt streamed NO_REPLY without an ACP result');
+    // Standalone NO_REPLY stays held until turn_end so a superseding append can drop it cleanly.
+    assert.deepEqual(finalText, ['NO_REPLY']);
     assert.equal(turns()[0]?.status, 'running');
     const scope = { topicId: topic.id, memberId: agy.id };
     assert.equal((await t.instances.stop(scope, { force: false })).length, 1);
@@ -801,7 +802,7 @@ test('agy waits for the ACP prompt result and force-stopping a stuck instance ca
     const [stopped] = turns();
     assert.equal(stopped!.status, 'canceled');
     assert.equal(stopped!.sessionId, completed!.sessionId);
-    assert.equal(t.messages.get(stopped!.replyId)?.content, 'NO_REPLY');
+    assert.equal(t.messages.get(stopped!.replyId)?.content, '');
     assert.deepEqual(t.instances.list(), []);
 
     t.say(topic.id, `${mention('gemini')} continue after the stopped peer\n!acp-no-usage`);
