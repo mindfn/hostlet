@@ -30,6 +30,10 @@ export interface AcpClient {
   args: string[];
   /** A prompt can join the running turn. With `true`, the first reply ends the turn. With `supersede`, an accepted prompt supersedes the current owner and replies carry usage deltas. */
   append?: boolean | 'supersede';
+  /** The client streams its tool preambles as ordinary assistant text. Only its final segment is a reply. */
+  textBeforeTools?: 'progress';
+  /** An acknowledgement alone does not establish that this client applied a model change. */
+  requireModelConfirmation?: boolean;
   /** The client counts cache reads and writes separately from inputTokens. The default is inclusive input. */
   inputExcludesCache?: boolean;
   /**
@@ -166,10 +170,54 @@ type ActiveTurn = {
   retry?: NodeJS.Timeout;
   interrupting?: boolean;
   said?: boolean;
+  reply?: BufferedReply;
   rawUsage?: Usage;
   checkFailure?: ReturnType<WatchFailure>;
   prompts?: SupersedePrompts;
 };
+
+/** ACP chunks have no final/progress phase. Keep only the current tool step undecided. */
+class BufferedReply {
+  private segments: { chunks: { type: 'text' | 'thinking'; delta: string }[] }[] = [{ chunks: [] }];
+
+  write(ctx: InstanceContext, turn: string, type: 'text' | 'thinking', delta: string) {
+    const chunks = this.segments.at(-1)!.chunks;
+    if (type === 'thinking' && this.segments.length === 1 && !chunks.length) {
+      ctx.emit({ type, turn, delta });
+      return;
+    }
+    const last = chunks.at(-1);
+    if (last?.type === type) last.delta += delta;
+    else chunks.push({ type, delta });
+  }
+
+  /** A rejected prompt rejoins its segment to the previous one if this tool step is still open. */
+  split(provisional = false) {
+    if (!provisional && !this.segments.at(-1)!.chunks.length) return;
+    const segment: (typeof this.segments)[number] = { chunks: [] };
+    this.segments.push(segment);
+    return () => {
+      const i = this.segments.indexOf(segment);
+      if (i < 1) return;
+      const previous = this.segments[i - 1]!;
+      previous.chunks = previous.chunks.concat(segment.chunks);
+      this.segments.splice(i, 1);
+    };
+  }
+
+  flush(ctx: InstanceContext, turn: string, final: boolean) {
+    const segments = this.segments.filter(({ chunks }) => chunks.length);
+    this.segments = [{ chunks: [] }];
+    const answer = final ? segments.findLast(({ chunks }) => chunks.some(c => c.type === 'text' && c.delta.trim())) : undefined;
+    for (const segment of segments) {
+      for (const [part, chunk] of segment.chunks.entries()) {
+        const type = segment === answer ? chunk.type : 'thinking';
+        const separator = type === 'thinking' && segment.chunks[part - 1]?.type !== chunk.type ? '\n\n' : '';
+        ctx.emit({ type, turn, delta: separator + chunk.delta });
+      }
+    }
+  }
+}
 
 function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance {
   let peer: RpcPeer | undefined;
@@ -191,6 +239,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
 
   const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
     if (!turn) return;
+    turn.reply?.flush(ctx, turn.id, true);
     clearTimeout(turn.retry);
     const id = turn.id;
     const pendingAppend = turn.prompts?.appending;
@@ -269,10 +318,9 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
   };
 
   const onNotification = (method: string, params: any) => {
-    if (method !== 'session/update') return;
+    if (method !== 'session/update' || (sessionId && params.sessionId !== undefined && params.sessionId !== sessionId)) return;
     const update = params.update ?? {};
     if (update.sessionUpdate === 'config_option_update') {
-      if (sessionId && params.sessionId !== sessionId) return;
       const model = modelOf(update);
       if (model) sessionModel = { name: model };
       return;
@@ -286,15 +334,21 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     const id = turn.id;
     if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call'].includes(update.sessionUpdate)) turn.said = true;
     switch (update.sessionUpdate) {
-      case 'agent_message_chunk': {
+      case 'agent_message_chunk':
+      case 'agent_thought_chunk': {
         const delta = update.content?.text;
-        if (typeof delta === 'string' && delta) ctx.emit({ type: 'text', turn: id, delta });
+        if (typeof delta === 'string' && delta) {
+          const type = update.sessionUpdate === 'agent_message_chunk' ? 'text' : 'thinking';
+          if (turn.reply) turn.reply.write(ctx, id, type, delta);
+          else ctx.emit({ type, turn: id, delta });
+        }
         return;
       }
-      case 'agent_thought_chunk':
-        if (update.content?.text) ctx.emit({ type: 'thinking', turn: id, delta: update.content.text });
+      case 'user_message_chunk':
+        turn.reply?.split();
         return;
       case 'tool_call': {
+        turn.reply?.flush(ctx, id, false);
         const input = inputOf(update.rawInput);
         // ACP has no kind for handing work to a sub-agent; clients name that tool Task or Agent.
         const agent = /^(task|agent|sub-?agent)\b/i.test(update.title ?? '');
@@ -322,6 +376,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
 
   const onRequest = (id: number | string, method: string, params: any) => {
     if (method !== 'session/request_permission' || !turn) return peer?.reject(id, 'hostlet does not handle this request');
+    turn.reply?.flush(ctx, turn.id, false);
     const askId = String(id);
     asks.set(askId, id);
     const call = params.toolCall;
@@ -397,9 +452,11 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       if (pendingAppend) prompts.appending = { sequence, resolve: pendingAppend.resolve, reject: pendingAppend.reject };
     }
 
+    const undoSplit = attempt === undefined ? current.reply?.split(true) : undefined;
     const settle = (outcome: PromptOutcome) => {
       // stop() owns the final outcome once the host has decided to end the process.
       if (turn !== current || stopping) return;
+      if ('error' in outcome) undoSplit?.();
       if (prompts) {
         prompts.pending--;
         // A busy first prompt can be retried while it is still the only prompt for this turn.
@@ -493,6 +550,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       }).catch(classify);
       void started.child.exited.then(({ code, stderr }) => {
         if (stopping) return;
+        if (turn) turn.reply?.flush(ctx, turn.id, true);
         ctx.emit({ type: 'exit', reason: `${client.command || command[0]} 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}` });
       });
       const mcpServers = input.mcpServers.map((server) =>
@@ -538,8 +596,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           const model = modelOf(updated);
           if (model) {
             sessionModel = { name: model };
-            if (modelOption) configuredModel = model;
-          } else if (modelOption && sessionModel === before) sessionModel = { name: wanted };
+            if (modelOption && !client.requireModelConfirmation) configuredModel = model;
+          } else if (modelOption && !client.requireModelConfirmation && sessionModel === before) sessionModel = { name: wanted };
         } catch (error) {
           if (modelOption && error instanceof RpcFailure && acpFailure(client, error)) classify(error);
           ctx.log(`could not set ${option.id}=${wanted}: ${host.errorText(error)}`);
@@ -549,6 +607,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     },
     send(input) {
       const current: ActiveTurn = { id: input.turnId };
+      if (client.textBeforeTools === 'progress') current.reply = new BufferedReply();
       if (appendMode === 'supersede') current.prompts = { sent: 0, owner: 0, pending: 0, tokens: {} };
       turn = current;
       const text = preface ? `${preface}\n\n---\n\n${input.text}` : input.text;

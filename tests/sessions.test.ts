@@ -39,6 +39,36 @@ function scene(sessions: (dir: (name: string) => string) => Record<string, KeptS
   };
 }
 
+test('Kimi keeps tool preambles in the trace and ordinary ACP clients keep streaming their text', async (test) => {
+  scene(() => ({}));
+  const t = await testHost(undefined, [fake()]);
+  test.after(() => t.close());
+  for (const [adapter, instruction, expected] of [
+    ['kimi', '!work-before-answer', 'English answer.\n\n第二段。'],
+    ['kimi', '!work-before-silence', undefined],
+    ['fake', '!work-before-answer', 'Checking the source.\n\nEnglish answer.\n\n第二段。'],
+  ] as const) {
+    const member = t.members.save({ name: adapter + instruction, adapter, options: { command: devinMember.options.command } });
+    const topic = t.topics.create({ title: instruction }).id;
+    const emitted: string[] = [];
+    const off = t.host.runtime._listen('instance.event', payload => {
+      const { topicId, event } = payload as Events['instance.event'];
+      if (topicId === topic && event.type === 'text') emitted.push(event.delta);
+    });
+    t.say(topic, mention(member.handle) + '\n' + instruction);
+    await until(() => !!t.a2a.turns(topic)[0]?.endedAt, 'ACP reply to settle');
+    off();
+    const turn = t.a2a.turns(topic)[0]!;
+    assert.equal(turn.status, 'completed');
+    assert.equal(t.messages.get(turn.replyId)?.content, expected);
+    if (adapter === 'kimi') {
+      assert.ok(!emitted.join('').includes('Checking the source.'));
+      const first = (turn.trace ?? turn.silent)!.parts[0];
+      assert.deepEqual(first, { type: 'thinking', text: 'Checking the source.' });
+    }
+  }
+});
+
 function fakeAgyCommand() {
   const windows = process.platform === 'win32';
   const path = join(testDirectory('hostlet-agy-executable-'), windows ? 'agy.cmd' : 'agy');

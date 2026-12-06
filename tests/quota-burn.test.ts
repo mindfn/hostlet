@@ -401,6 +401,7 @@ function burnFixture(state: BurnState): Plugin {
           if (state.delay) await new Promise((resolve) => setTimeout(resolve, state.delay));
           if (context?.options?.mode === 'fail') throw new Error('fixture quota failure');
           if (context?.options?.mode === 'reset-only') return [{ label: '仅重置窗口', resetsAt: Date.now() + 3_600_000 }];
+          if (context?.options?.mode === 'cached') return [{ label: 'Cached window', usedPercent: 50, cachedAt: Date.now() - 1000 }];
           if (context?.key) return [{ label: 'API 窗口', usedPercent: 25, resetsAt: Date.now() + 3_600_000 }];
           if (context?.env?.PROFILE_TOKEN) return [{ label: '账号窗口', usedPercent: 40, resetsAt: Date.now() + 3_600_000 }];
           if (context?.memberEnv?.PROFILE) {
@@ -566,6 +567,7 @@ test('keys quota sampling persists reset-only windows and plugin reload waits fo
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
   h.members.save({ name: 'Reset only', adapter: 'burnfix', options: { command: 'burnfix reset', mode: 'reset-only' } });
+  h.members.save({ name: 'Cached', adapter: 'burnfix', options: { command: 'burnfix cached', mode: 'cached' } });
   const sampling = entry.invoke('keys.quota_sample', {}) as Promise<{ writtenSamples: number }>;
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(state.calls.length > 0, true, 'the sample is in flight before reload starts');
