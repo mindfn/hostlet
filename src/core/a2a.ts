@@ -220,7 +220,8 @@ type DeliveryGrant = { credential: string; topicId: string; messageId: string; m
 export interface A2A extends HandoffConsumer {
   /**
    * What an agent says is one hand-over deeper than what it answers, or than its turn without `replyTo`.
-   * Past `a2a.maxDepth`, sending to an agent throws with the reason. A person can still be asked.
+   * When `a2a.maxDepth` is positive, sending to an agent past that limit throws with the reason; `0` means unlimited.
+   * A person can still be asked.
    *
    * `fromTopic`: the topic a member or a person says this in. When that is another topic, it hands the work to this one:
    * with no names, the target is the other topic's available default member, then the sender itself there.
@@ -403,7 +404,7 @@ export const a2aPlugin: Plugin = {
       { key: 'chat.floorFoldAt', kind: 'number' as const, default: 3, minimum: 1, maximum: 100, unit: 'items' as const, presets: [1, 3, 4, 6, 8, 10, 15, 20], section: 'general', label: { default: '楼内回复折叠条数', translations: { zh: '楼内回复折叠条数', en: 'Fold floors at' } }, description: { default: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', translations: { zh: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', en: 'When a topic opens, a floor with at least this many replies starts folded (manual expand/collapse stays in memory for the current visit and resets when switching topics or refreshing). Replies that arrive while you are reading never fold it.' } } },
       { key: 'chat.floorTail', kind: 'number' as const, default: 2, minimum: 0, maximum: 50, unit: 'items' as const, presets: [0, 1, 2, 3, 5, 8], section: 'general', label: { default: '折叠后保留最新回复', translations: { zh: '折叠后保留最新回复', en: 'Replies kept when folded' } }, description: { default: '楼收起后，楼主下面默认仍然显示的最新回复条数；设为 0 表示默认全收起（待你处理和进行中的回复仍会露出）。', translations: { zh: '楼收起后，楼主下面默认仍然显示的最新回复条数；设为 0 表示默认全收起（待你处理和进行中的回复仍会露出）。', en: 'How many of the newest replies stay visible under a folded floor head; 0 folds ordinary replies away by default while keeping replies waiting for you or still streaming visible.' } } },
       { key: 'a2a.recent', kind: 'number' as const, default: 20, minimum: 0, maximum: 200, unit: 'items' as const, presets: [0, 5, 10, 20, 30, 50, 100], section: 'runtime', label: { default: '新会话附带消息', translations: { zh: '新会话附带消息', en: 'Recent context messages' } }, description: { default: '新进主题或交接后重开会话时，默认带给成员的最近消息条数。', translations: { zh: '新进主题或交接后重开会话时，默认带给成员的最近消息条数。', en: 'Number of recent messages included in the first turn of a new session.' } } },
-      { key: 'a2a.maxDepth', kind: 'number' as const, default: 10, minimum: 0, maximum: 50, unit: 'levels' as const, presets: [0, 3, 5, 10, 15, 20, 30], section: 'runtime', label: { default: '成员接力上限', translations: { zh: '成员接力上限', en: 'Max member relay depth' } }, description: { default: '成员之间连续 @ 接力的最大深度；找人不受此限制。', translations: { zh: '成员之间连续 @ 接力的最大深度；找人不受此限制。', en: 'Maximum relay depth between members; mentioning the owner is not limited.' } } },
+      { key: 'a2a.maxDepth', kind: 'number' as const, default: 0, minimum: 0, integer: true, unit: 'levels' as const, presets: [0, 5, 10, 20, 50], section: 'runtime', label: { default: '成员接力上限', translations: { zh: '成员接力上限', en: 'Max member relay depth' } }, description: { default: '成员之间连续 @ 接力的最大深度；0 表示不限，找人不受此限制。', translations: { zh: '成员之间连续 @ 接力的最大深度；0 表示不限，找人不受此限制。', en: 'Maximum relay depth between members; 0 means unlimited, and mentioning the owner is not limited.' } } },
       { key: 'a2a.defaultMember', kind: 'member' as const, default: '', section: 'members', label: { default: '默认回复成员', translations: { zh: '默认回复成员', en: 'Default member' } }, description: { default: '新主题里没有指定成员时默认回复的成员。', translations: { zh: '新主题里没有指定成员时默认回复的成员。', en: 'Default member that replies when a new topic does not mention anyone.' } } },
     ]) ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [declaration] }));
 
@@ -837,7 +838,8 @@ export const a2aPlugin: Plugin = {
     const handOver = (turn: LiveTurn | undefined, to: string[], replyTo?: string) => {
       const base = replyTo ? depthOf(replyTo) : (turn?.depth ?? 0);
       const depth = base + 1;
-      return { depth, tooDeep: depth > config.get<number>('settings', 'a2a.maxDepth') && to.some((id) => !isPerson(id)) };
+      const limit = config.get<number>('settings', 'a2a.maxDepth');
+      return { depth, tooDeep: limit > 0 && depth > limit && to.some((id) => !isPerson(id)) };
     };
     const depthError = (id?: string) => new Error('接力深度已达上限，没有发出。' +
       (id ? '未送达交办已记录（' + id + '）。请接回这项工作，或说明还需要谁作决定。' : '成员之间连续交接的次数到了上限。'));

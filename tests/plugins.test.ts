@@ -2299,17 +2299,30 @@ test('core settings and installed plugin settings keep separate scopes and valid
       'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire',
     ]);
     const settingsFields = configRes.groups.find((group) => group.scope === 'settings')!.fields as {
-      key: string; default?: unknown; minimum?: number;
+      key: string; default?: unknown; minimum?: number; maximum?: number; integer?: boolean;
     }[];
     const settingsKeys = settingsFields.map((field) => field.key);
     assert.ok(settingsKeys.every((key) => coreKeys.has(key)),
       `unexpected non-core config entries: ${settingsKeys.filter((key) => !coreKeys.has(key)).join(', ')}`);
     const floorFoldAt = settingsFields.find((field) => field.key === 'chat.floorFoldAt');
     const floorTail = settingsFields.find((field) => field.key === 'chat.floorTail');
+    const maxDepth = settingsFields.find((field) => field.key === 'a2a.maxDepth');
     assert.equal(floorFoldAt?.default, 3);
     assert.equal(floorFoldAt?.minimum, 1);
     assert.equal(floorTail?.default, 2);
     assert.equal(floorTail?.minimum, 0);
+    assert.equal(maxDepth?.default, 0);
+    assert.equal(maxDepth?.minimum, 0);
+    assert.equal(maxDepth?.maximum, undefined);
+    assert.equal(maxDepth?.integer, true);
+    assert.equal((await fetch(`${t.host.url}/api/config`, {
+      method: 'PUT', headers: { 'content-type': 'application/json', origin: t.host.url },
+      body: JSON.stringify({ scope: 'settings', updates: { 'a2a.maxDepth': 100 } }),
+    })).status, 200);
+    assert.equal((await fetch(`${t.host.url}/api/config`, {
+      method: 'PUT', headers: { 'content-type': 'application/json', origin: t.host.url },
+      body: JSON.stringify({ scope: 'settings', updates: { 'a2a.maxDepth': 0 } }),
+    })).status, 200);
 
     const migrated = ['restart', 'schedule', 'works', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
     const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean; needs: string[] }[];

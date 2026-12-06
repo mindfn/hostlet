@@ -131,13 +131,14 @@ test('a partial recovery keeps the other missed target, and an unproven or shado
   const t = await testHost(undefined, [workflow]);
   ctx.after(() => t.close());
   t.a2a.hold(true);
-  t.config.set('settings', 'a2a.maxDepth', 0);
+  t.config.set('settings', 'a2a.maxDepth', 1);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Recipients' });
-  const root = t.say(topic.id, mention('ann') + ' check both').message;
-  assert.throws(() => t.a2a.send({ topicId: topic.id, from: actor(ann.id), replyTo: root.id, targets: [bob.id, pat.id], content: 'review' }), /未送达/);
+  const root = t.say(topic.id, mention('bob') + ' check both').message;
+  const hop = t.a2a.send({ topicId: topic.id, from: actor(bob.id), replyTo: root.id, targets: [ann.id], content: 'pass to ann' }).message;
+  assert.throws(() => t.a2a.send({ topicId: topic.id, from: actor(ann.id), replyTo: hop.id, targets: [bob.id, pat.id], content: 'review' }), /未送达/);
   const [h] = t.a2a.blockedHandoffs(topic.id, ann.id);
   assert.ok(h?.canResume);
   const broker = await registerTestNotifier(t, 'test-multiple-targets');
@@ -145,11 +146,12 @@ test('a partial recovery keeps the other missed target, and an unproven or shado
   assert.ok(t.a2a.claimBlockedHandoff(h.id, request));
   assert.deepEqual(t.a2a.blockedHandoffs(topic.id, ann.id)[0]?.remaining, [pat.id]);
   assert.equal(t.a2a.claimBlockedHandoff(h.id, { ...request, memberId: pat.id }), undefined);
-  assert.throws(() => t.a2a.send({ topicId: topic.id, from: actor(ann.id), targets: [bob.id], content: 'unanchored' }), /未送达/);
+  const unanchoredSource = t.a2a.send({ topicId: topic.id, from: actor(bob.id), targets: [ann.id], content: 'unanchored source' }).message;
+  assert.throws(() => t.a2a.send({ topicId: topic.id, from: actor(ann.id), replyTo: unanchoredSource.id, targets: [bob.id], content: 'unanchored' }), /未送达/);
   const unknown = t.a2a.blockedHandoffs(topic.id, ann.id).find((f) => f.content === 'unanchored')!;
   assert.equal(unknown.authority, null);
   assert.equal(t.a2a.claimBlockedHandoff(unknown.id, request), undefined);
-  const shadow = { topicId: topic.id, from: actor(ann.id), replyTo: root.id, targets: [bob.id], content: 'shadow body', visibility: 'shadow' as const };
+  const shadow = { topicId: topic.id, from: actor(ann.id), replyTo: hop.id, targets: [bob.id], content: 'shadow body', visibility: 'shadow' as const };
   assert.throws(() => t.a2a.send(shadow), /未送达/);
   assert.ok(!t.a2a.blockedHandoffs(topic.id, 'owner').some((f) => f.content === shadow.content));
   assert.deepEqual(t.inbox('owner'), []);
@@ -191,18 +193,21 @@ for (const via of ['current floor', 'floor head', 'main line', 'reworded on the 
 test('the author can act on a human push anchored at the blocked floor reply, without a second automatic copy', async (ctx) => {
   const t = await testHost(undefined, [workflow]);
   ctx.after(() => t.close());
+  const lead = t.members.save({ name: 'Lead', handle: 'lead', adapter: 'echo' });
   const author = t.members.save({ name: 'Author', handle: 'author', adapter: 'echo' });
   const reviewer = t.members.save({ name: 'Reviewer', handle: 'reviewer', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Human pushes original author' });
-  t.config.set('settings', 'a2a.maxDepth', 0);
-  t.say(topic.id, mention('author') + ' prepare\n!say (at)reviewer please review the candidate');
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  t.a2a.hold(true);
+  const root = t.say(topic.id, mention('lead') + ' start').message;
+  t.a2a.send({ topicId: topic.id, from: actor(lead.id), replyTo: root.id, targets: [author.id], content: 'prepare\n!say (at)reviewer please review the candidate' });
+  t.a2a.hold(false);
   const facts = () => t.a2a.blockedHandoffs(topic.id, 'owner');
   await until(() => facts().length === 1, 'the ordinary reply to be intercepted');
   const blocked = facts()[0]!;
   t.a2a.hold(true);
   const push = t.a2a.send({ topicId: topic.id, from: actor('owner'), replyTo: blocked.sourceMessageId, targets: [author.id], content: '请继续交单' }).message;
   assert.deepEqual(facts()[0]!.remaining, [reviewer.id], 'the human only reached the author');
-  t.config.set('settings', 'a2a.maxDepth', 1);
   const sent = t.a2a.send({ topicId: topic.id, from: actor(author.id), replyTo: push.id, targets: [reviewer.id], content: 'the updated package is ready' }).message;
   assert.deepEqual([facts()[0]!.state, facts()[0]!.receipt?.messageId], ['handled', sent.id]);
 });
@@ -211,21 +216,24 @@ test('two outstanding handoffs to the same member in one floor settle only on an
   const t = await testHost(undefined, [workflow]);
   ctx.after(() => t.close());
   t.a2a.hold(true);
-  t.config.set('settings', 'a2a.maxDepth', 0);
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  const lead = t.members.save({ name: 'Lead', handle: 'lead', adapter: 'echo' });
   const author = t.members.save({ name: 'Author', handle: 'author', adapter: 'echo' });
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Two reviews' });
-  const first = t.say(topic.id, mention('author') + ' prepare first').message;
+  const first = t.say(topic.id, mention('lead') + ' prepare first').message;
   const second = t.a2a.send({ topicId: topic.id, from: actor('owner'), thread: first.id,
-    targets: [author.id], content: 'prepare second' }).message;
-  for (const [source, work] of [[first, 'review first'], [second, 'review second']] as const) {
+    targets: [lead.id], content: 'prepare second' }).message;
+  const firstHop = t.a2a.send({ topicId: topic.id, from: actor(lead.id), replyTo: first.id, targets: [author.id], content: 'assign first' }).message;
+  const secondHop = t.a2a.send({ topicId: topic.id, from: actor(lead.id), replyTo: second.id, targets: [author.id], content: 'assign second' }).message;
+  for (const [source, work] of [[firstHop, 'review first'], [secondHop, 'review second']] as const) {
     assert.throws(() => t.a2a.send({ topicId: topic.id, from: actor(author.id), replyTo: source.id, targets: [pat.id], content: work }), /未送达/);
   }
   const toPat = { topicId: topic.id, from: actor('owner'), thread: first.id, targets: [pat.id] };
   const contact = t.a2a.send({ ...toPat, content: '请接一下' }).message;
   const facts = () => t.a2a.blockedHandoffs(topic.id, 'owner');
   assert.equal(facts().filter((h) => !h.canResume && h.remaining.includes(pat.id) && h.contacts?.[pat.id]?.messageId === contact.id).length, 2);
-  const manual = t.a2a.send({ ...toPat, replyTo: second.id, content: '这一项也请查验' }).message;
+  const manual = t.a2a.send({ ...toPat, replyTo: secondHop.id, content: '这一项也请查验' }).message;
   assert.deepEqual(facts().find((h) => h.content === 'review first')?.remaining, [pat.id]);
   assert.equal(facts().find((h) => h.content === 'review second')?.receipt?.messageId, manual.id);
 });

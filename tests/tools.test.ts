@@ -1434,12 +1434,19 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   await until(() => t.history(there.id).some((line) => line.startsWith('bob: ')), 'someone named is who gets it');
   assert.ok(!t.history(there.id).slice(2).some((line) => line.startsWith('ann: Ann 收到')), 'not ann this time');
 
-  t.config.set('settings', 'a2a.maxDepth', 0);
+  t.config.set('settings', 'a2a.autoAllow', false);
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  t.a2a.send({ topicId: here.id, from: { kind: 'member', id: bob.id }, targets: [ann.id], content: '!ask' });
+  await until(() => t.a2a.live(here.id).some((turn) => turn.memberId === ann.id), 'ann running a depth-1 turn');
   const refused = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: 'again' });
   assert.equal(refused.isError, true);
   assert.match(refused.text, /接力深度已达上限/);
   const toPerson = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@me 这个要你定' });
   assert.equal(toPerson.isError, false, 'asking a person is not a hand-over between agents');
+  t.config.set('settings', 'a2a.maxDepth', 0);
+  const unlimited = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@bob unlimited hop' });
+  assert.equal(unlimited.isError, false, '0 disables the relay depth cap');
+  t.a2a.stop(here.id, ann.id);
   await t.close();
 });
 

@@ -371,7 +371,7 @@ export function toolsPlugin(home: Home): Plugin {
       const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? id).join('、')}` : '');
       core({
         name: 'post_message',
-        description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。单纯知会可直接写在本轮正文。本轮应给出的答复都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，超出深度上限时返回错误。要发到别的主题，用 post_to_topic。',
+        description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。单纯知会可直接写在本轮正文。本轮应给出的答复都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
         input: object({
           content: { type: 'string' },
           replyTo: { type: 'string', description: '要回复的消息编号（当前主题里的 msg_…）。省略时在主线平级发新话题' },
@@ -396,7 +396,7 @@ export function toolsPlugin(home: Home): Plugin {
       });
       ctx.effect(entry.op({
         name: 'channel.relay',
-        about: '把工作发到对应主题，正文直接写任务和必要背景。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度，发给人的消息不受此限制。',
+        about: '把工作发到对应主题，正文直接写任务和必要背景。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
         http: ['POST', '/api/topics/:topicId/relay'], agent: true, topic: 'fromTopic',
         tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools' },
         input: object({

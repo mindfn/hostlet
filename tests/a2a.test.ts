@@ -386,20 +386,36 @@ test('relay: a reply that opens a line with @name wakes that member, who reads t
   await t.close();
 });
 
-test('relay stops at the depth limit', async () => {
+test('relay is unlimited by default and stops when a positive depth limit is configured', async () => {
   const t = await testHost();
-  const { b, topic, idle } = setup(t);
-  t.config.set('settings', 'a2a.maxDepth', 1);
-  t.say(topic.id, `${mention('ann')} go\n!say (at)bob next`);
-  await until(idle, 'first hop');
-  assert.ok(t.a2a.turns(topic.id).some((turn) => turn.memberId === b.id), 'depth 1 allows one hop');
-  assert.ok(!t.history(topic.id).some((line) => line.startsWith('system: 接力深度已达上限')));
+  const { a, b, p, topic, idle } = setup(t);
+  assert.equal(t.config.get('settings', 'a2a.maxDepth'), 0, 'default depth limit is 0 (unlimited)');
 
-  t.config.set('settings', 'a2a.maxDepth', 0);
-  const blocked = t.topics.create({ title: 'blocked relay' });
-  t.say(blocked.id, `${mention('ann')} go\n!say (at)bob next`);
-  await until(() => t.a2a.live(blocked.id).length === 0 && t.a2a.unread(blocked.id).every((u) => u.memberId === 'owner'), 'blocked hop');
-  assert.ok(t.history(blocked.id).some((line) => line.startsWith('system: 接力深度已达上限')));
+  // Default 0 allows long multi-member chains beyond the old default (10).
+  t.a2a.hold(true);
+  let prev = t.say(topic.id, `${mention('ann')} start chain`).message;
+  for (let hop = 1; hop <= 12; hop++) {
+    const sender = hop % 2 === 1 ? a : b;
+    const recipient = hop % 2 === 1 ? b : a;
+    prev = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: sender.id }, replyTo: prev.id, targets: [recipient.id], content: `hop ${hop}` }).message;
+  }
+  assert.equal(prev.content, 'hop 12');
+  t.a2a.hold(false);
+
+  const liveUnlimited = t.topics.create({ title: 'unlimited relay' });
+  t.a2a.send({ topicId: liveUnlimited.id, from: { kind: 'member', id: a.id }, targets: [b.id], content: 'hop 1\n!say (at)pat hop 2' });
+  await until(() => t.a2a.live(liveUnlimited.id).length === 0 && t.a2a.unread(liveUnlimited.id).every((u) => u.memberId === 'owner'), 'two hops under unlimited');
+  assert.ok(t.a2a.turns(liveUnlimited.id).some((turn) => turn.memberId === p.id), 'depth 0 allows chained hops');
+  assert.ok(!t.history(liveUnlimited.id).some((line) => line.startsWith('system: 接力深度已达上限')));
+
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  const capped = t.topics.create({ title: 'capped relay' });
+  t.a2a.send({ topicId: capped.id, from: { kind: 'member', id: a.id }, targets: [b.id], content: 'hop 1\n!say (at)pat hop 2' });
+  await until(() => t.a2a.live(capped.id).length === 0 && t.a2a.unread(capped.id).every((u) => u.memberId === 'owner'), 'capped second hop');
+  assert.ok(t.a2a.turns(capped.id).some((turn) => turn.memberId === b.id), 'depth 1 allows one hop');
+  assert.ok(!t.a2a.turns(capped.id).some((turn) => turn.memberId === p.id), 'depth 1 stops the second hop');
+  assert.ok(t.history(capped.id).some((line) => line.startsWith('system: 接力深度已达上限')));
+  await until(idle, 'all turns settle');
   await t.close();
 });
 

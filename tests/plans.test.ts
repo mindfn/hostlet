@@ -292,7 +292,11 @@ test('a saved new-topic arrangement creates one child under its chosen parent wh
   assert.match((await start()).body.error, /已暂挂/);
   assert.equal(children().length, 0);
   assert.equal((await api(t, 'PATCH', `/api/plans/${plan.id}`, { suspended: false })).status, 200);
-  t.config.set('settings', 'a2a.maxDepth', 0);
+  const bob = t.members.save({ name: 'Bob', adapter: 'echo' });
+  t.config.set('settings', 'a2a.autoAllow', false);
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  t.a2a.send({ topicId: home.id, from: { kind: 'member', id: bob.id }, targets: [ann.id], content: '!ask' });
+  await until(() => t.a2a.live(home.id).some((turn) => turn.memberId === ann.id), 'ann running a depth-1 turn');
   const snapshot = () => ({
     topics: t.topics.all().map(({ id, parentId }) => [id, parentId]), trash: t.topics.trash(), treeLog: t.topics.log(),
     messages: t.topics.list().map(({ id }) => [id, t.history(id)]), plans: kept(t, home.id),
@@ -300,9 +304,12 @@ test('a saved new-topic arrangement creates one child under its chosen parent wh
   const before = snapshot();
   assert.match(await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: plan.id }), /接力深度已达上限/);
   assert.deepEqual(snapshot(), before);
+  t.a2a.stop(home.id, ann.id);
+  await until(() => t.a2a.live(home.id).length === 0, 'ann turn stopped');
+  t.config.set('settings', 'a2a.autoAllow', true);
+  t.config.set('settings', 'a2a.maxDepth', 0);
   const archived = t.topics.create({ title: '已归档的交办来源' });
   t.topics.archive(archived.id);
-  t.config.set('settings', 'a2a.maxDepth', 10);
   const archivedBefore = snapshot();
   assert.match(await tool(t, archived.id, ann.id, 'plans', 'plan_start', { id: plan.id }), /主题已归档/);
   assert.deepEqual(snapshot(), archivedBefore);
