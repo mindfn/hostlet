@@ -223,14 +223,36 @@ function claudeEnv({ key, env, memberEnv }: StartInput): NodeJS.ProcessEnv {
   return { ...memberEnv, CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1', ...authEnv };
 }
 
+/** The tools a Hostlet member reaches for on most turns, by MCP server. */
+const COMMON_TOOLS: Record<string, string[]> = {
+  hostlet: ['post_to_topic', 'post_message', 'message_get'],
+  plans: ['plan_note', 'plan_list', 'plan_set', 'plan_start'],
+};
+
+/**
+ * A line for the opening naming the tools of the servers this turn mounts. Claude Code may defer MCP tool schemas
+ * behind `ToolSearch`; a fresh or compacted session then calls one before its schema is loaded and the CLI answers
+ * with `InputValidationError`. Saying which tools to load, and that they load in one call, keeps the first call of a
+ * turn from failing. Servers that are not mounted are not named, so nothing is asked of a CLI that cannot answer.
+ */
+export function toolSearchHint(mcpServers: McpServer[]): string {
+  const mounted = new Set(mcpServers.map((server) => server.name));
+  const names = Object.entries(COMMON_TOOLS)
+    .filter(([server]) => mounted.has(server))
+    .flatMap(([server, tools]) => tools.map((tool) => `mcp__${server}__${tool}`));
+  return names.length
+    ? `常用工具（若尚未加载，调用前先用 ToolSearch 一次加载）：ToolSearch("select:${names.join(',')}")`
+    : '';
+}
+
 /**
  * What one `claude` process is started with. The topic's referenced directories are handed over with `--add-dir`,
  * since Claude Code otherwise only looks in its working directory. The host's own MCP servers are pre-approved, so
  * that a tool call is not a permission prompt nobody can answer; servers the owner added are left to the mode.
  *
- * The host's opening is handed over on every turn. A CLI that records it once (`freshPrompt`, see
- * `takesFreshPrompt`) is told to render the one it is given; the session's exchanges are still read back by
- * `--resume`. Any other CLI is started as before.
+ * The host's opening is handed over on every turn, with a line naming the tools a session loads first. A CLI that
+ * records the opening once (`freshPrompt`, see `takesFreshPrompt`) is told to render the one it is given; the
+ * session's exchanges are still read back by `--resume`. Any other CLI is started as before.
  */
 export function claudeArgs(input: { cwd: string; sessionId: string; options: Record<string, unknown>; systemPrompt?: string; mcpServers: McpServer[]; dirs?: string[]; freshPrompt?: boolean }): string[] {
   const { cwd, options, systemPrompt, mcpServers, dirs, sessionId, freshPrompt } = input;
@@ -239,6 +261,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
   const servers = Object.fromEntries(mcpServers.map((s) => [s.name, s.url ? { type: 'http', url: s.url, headers: s.headers ?? {} } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }]));
   const allowed = [...new Set(dirs ?? [])].filter((dir) => dir !== cwd && existsSync(dir));
   const mayUse = mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`);
+  const opening = [systemPrompt, toolSearchHint(mcpServers)].filter(Boolean).join('\n\n');
   return [
     '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
     '--permission-mode', permissionMode,
@@ -246,8 +269,8 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
     ...(model ? ['--model', model] : []),
     ...allowed.flatMap((dir) => ['--add-dir', dir]),
     ...(mayUse.length ? ['--allowedTools', ...mayUse] : []),
-    ...(systemPrompt && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
-    ...(systemPrompt ? ['--append-system-prompt', systemPrompt] : []),
+    ...(opening && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
+    ...(opening ? ['--append-system-prompt', opening] : []),
     ...(Object.keys(servers).length ? ['--mcp-config', JSON.stringify({ mcpServers: servers })] : []),
   ];
 }
