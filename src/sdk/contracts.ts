@@ -460,8 +460,8 @@ declare module '../runtime/runtime.ts' {
     'restart.changed': RestartStatus;
   }
   interface Hooks {
-    /** Whether the provider has a host restart queued; the core asks without owning that queue. */
-    'host.restart_pending': [Record<string, never>, boolean];
+    /** The provider owns the queue and decides whether disk changes still require a host restart. */
+    'host.restart_pending': [Record<string, never>, { queued: boolean; coreChanged: boolean }];
     /** One line per piece of work a plugin would lose if the host stopped now. */
     'restart.busy': [Record<string, never>, string | string[] | undefined];
   }

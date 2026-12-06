@@ -64,6 +64,7 @@ function applyManifest(info: PluginSummary, manifest?: PluginManifest): PluginSu
 }
 
 const builtinRoot = fileURLToPath(new URL('../../plugins/', import.meta.url));
+const codeRoot = fileURLToPath(new URL('../../../', import.meta.url));
 
 /**
  * The code a package directory would load, as one digest: every file's path and bytes, following links the way the
@@ -251,9 +252,10 @@ export function pluginPackages(home: Home, runtime: Runtime) {
    * working tree had other changes too), and is unknown (null) when it cannot be told.
    */
   const loadedCode = new Map<string, string | null>();
-  const coreCommitNow = () => {
+  const coreCommitNow = (): string | undefined => {
+    if (!existsSync(join(codeRoot, '.git'))) return JSON.parse(readFileSync(join(codeRoot, 'package.json'), 'utf8')).version;
     try {
-      const git = (...args: string[]) => execFileSync('git', ['-C', builtinRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      const git = (...args: string[]) => execFileSync('git', ['-C', codeRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
       const head = git('rev-parse', '--short', 'HEAD');
       return head && `${head}${git('status', '--porcelain') ? '+changes' : ''}`;
     } catch {
@@ -860,18 +862,33 @@ export function pluginPackages(home: Home, runtime: Runtime) {
         if (!file) throw new HttpError(404, '这个插件没有自定义图标文件');
         return sendUserFile(res, file, raw);
       }));
+      const coreStatus = async () => {
+        const running = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : home.codeVersion;
+        const disk = coreCommitNow();
+        const states = await ctx.runtime.serial('host.restart_pending', {});
+        const queued = states.some((state) => state.queued);
+        const pending = queued ? '重启已排队（未生效）' : '重启未排队';
+        const stale = !queued && states.some((state) => state.coreChanged) ? '；磁盘核心改动尚未生效' : '';
+        return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}；${pending}${stale}。`;
+      };
       ctx.effect(entry.op({
         name: 'host.plugin_reload', about: '重新读取在运行的插件代码并重启该插件，给出它现在的状态。此操作适用于内置和外部插件。',
         input: pluginName,
         http: ['POST', '/api/plugins/:name/reload'], agent: true,
-        run: ({ name }) => changePlugin(() => reload(name)),
+        async run({ name }) {
+          try {
+            return await changePlugin(() => reload(name));
+          } catch (error) {
+            const status = await coreStatus();
+            if (error instanceof Error) {
+              error.message += `\n${status}`;
+              throw error;
+            }
+            throw new Error(`${errorText(error)}\n${status}`);
+          }
+        },
         async text(plugins) {
-          const running = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : undefined;
-          const disk = coreCommitNow();
-          const queued = (await ctx.runtime.serial('host.restart_pending', {})).some(Boolean);
-          const pending = queued ? '重启已排队（未生效）' : '重启未排队';
-          const stale = !queued && running !== disk ? '；磁盘核心改动尚未生效' : '';
-          return `${JSON.stringify(plugins)}\n核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}；${pending}${stale}。`;
+          return `${JSON.stringify(plugins)}\n${await coreStatus()}`;
         },
       }));
       ctx.effect(entry.op({

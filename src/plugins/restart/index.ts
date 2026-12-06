@@ -201,13 +201,25 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       let passed: string | undefined;
       let trying: Promise<unknown> | undefined;
 
-      ctx.hook('host.restart_pending', () => !!queue);
-      const bootCore = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : undefined;
-      const coreStatus = (running: string | undefined, queued: boolean, previous?: string) => {
+      const bootCore = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : home.codeVersion;
+      const alternatives = () => {
+        if (extension !== '.ts' || !home.codeCommit || !home.codeCommitClean) return;
+        const reloadable = new Set(ctx.runtime.list()
+          .filter(({ state, core }) => state === 'started' && !core)
+          .map(({ name }) => name));
+        return restartAlternatives(root, home.codeCommit, reloadable);
+      };
+      const coreChanged = () => {
         const disk = commit();
+        if (bootCore === disk) return false;
+        if (home.codeCommit && home.codeCommitClean) return !alternatives();
+        return true;
+      };
+      ctx.hook('host.restart_pending', () => ({ queued: !!queue, coreChanged: coreChanged() }));
+      const coreStatus = (running: string | undefined, queued: boolean, previous?: string) => {
         const pending = queued ? '重启已排队（未生效）' : '重启未排队';
-        const stale = !queued && running !== disk ? '；磁盘核心改动尚未生效' : '';
-        return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk}；${pending}${stale}${previous ? `；重启前是：${previous}` : ''}。`;
+        const stale = !queued && coreChanged() ? '；磁盘核心改动尚未生效' : '';
+        return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${commit()}；${pending}${stale}${previous ? `；重启前是：${previous}` : ''}。`;
       };
       const limit = () => waitMinutes() * 60_000;
       const phaseOf = ({ stage, refused, going, remindAt }: Queue): Phase => refused ? 'refused' : going ? 'checking'
@@ -531,7 +543,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
         if (!active) throw new Error('重启插件已停用');
         if (!queue) {
-          const was = version();
+          const was = bootCore ?? version();
           const timer = setInterval(() => void poll().catch((problem) => ctx.runtime.onError('restart: looking whether it can go', problem)), 500);
           timer.unref();
           const enqueuedAt = Date.now();
@@ -571,10 +583,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (extension !== '.ts' || !home.codeCommit || !home.codeCommitClean) return;
         const locations = home.locations();
         if (locations.configured.home !== locations.home || locations.configured.topics !== locations.topics) return;
-        const reloadable = new Set(ctx.runtime.list()
-          .filter(({ state, core }) => state === 'started' && !core)
-          .map(({ name }) => name));
-        const advice = restartAlternatives(root, home.codeCommit, reloadable);
+        const advice = alternatives();
         if (!advice) return;
         const message = ljoin([
           ltext('restart.unnecessary'),
@@ -625,8 +634,9 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         };
         const stateOfRestart = () => {
           const down = ctx.runtime.list().filter((p) => p.state === 'failed' || p.state === 'waiting');
+          const current = bootCore ?? running;
           return [
-            running ? coreStatus(bootCore ?? running, false, saved.was && saved.was !== running ? saved.was : undefined) : '',
+            running ? coreStatus(current, !!queue, saved.was && saved.was !== current ? saved.was : undefined) : '',
             down.length ? `没起来的插件：${down.map((p) => `${p.name}（${p.error ?? `等 ${p.waitingFor.join('、')}`}）`).join('；')}` : '插件都起来了。',
           ];
         };
