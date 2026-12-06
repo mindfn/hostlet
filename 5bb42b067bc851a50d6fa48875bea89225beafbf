@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxapafap58a2253b",
+  "plan": "plan_mxanpggg3fb835e8",
+  "commit": "b6e3bcdcdc8978663b9a6b2cf31179df29391296",
+  "intent": "35539c6d9ed9466fa34f82ed",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796492588114,
+      "turnId": "turn_mxapag59b6690096",
+      "approved": true,
+      "text": "沿用 msg_mxap63usc7e8c697 独立技术复核结论为同一提交 b6e3bcdcdc8978663b9a6b2cf31179df29391296 补签通过（已再次核对工作区 HEAD 未变且无未提交改动）：silentTail 仅结算成功回合最后一条客户端公开答复的末尾独立行 NO_REPLY，成员引用统一收口到 members.resolve / members.requireId 且日程与审批保持稳定成员 ID；已独立通过 typecheck、空目录 --check、10 组核心回归（348/348）及 background.test.ts（21/21）。待 alpha.5 公网发版后再合入。",
+      "values": {
+        "tests": "passed",
+        "highlight": "silentTail 按片段长度精确裁剪末尾独立行同时保留非文本过程段，且将成员引用解析统一收口到 members.resolve/requireId 并删掉 entry/tools/schedule 三处重复逻辑"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1333",
+    "ℹ pass 1332",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
