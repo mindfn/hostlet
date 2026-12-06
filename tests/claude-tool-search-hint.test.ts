@@ -24,7 +24,7 @@ if (off) { effective = append; if (previous !== null) rmSync(snapshot, { force: 
 else if (resumed && previous !== null) effective = previous;
 else { effective = append; writeFileSync(snapshot, append); }
 const match = /ToolSearch\\("select:([^"]+)"\\)/.exec(effective);
-appendFileSync(log, JSON.stringify({ off, resumed, session: value('--resume') ?? null,
+appendFileSync(log, JSON.stringify({ off, resumed, session: value('--resume') ?? null, text: effective,
   tools: match ? match[1].split(',').length : 0 }) + '\\n');
 const session = value('--resume') ?? 'session-1';
 const send = (line) => process.stdout.write(JSON.stringify(line) + '\\n');
@@ -78,5 +78,13 @@ test('a resumed session drops tools of servers that are no longer mounted, even 
   assert.deepEqual(turns.map((turn) => turn.off), [true, true, false], 'the switch follows the opening; the emptied turn only resumes');
   assert.deepEqual(turns.map((turn) => turn.resumed), [false, true, true], 'later turns continue the same session');
   assert.deepEqual(turns.slice(1).map((turn) => turn.session), [sessionId, sessionId]);
-  assert.deepEqual(ended, ['completed', 'completed', 'completed']);
+
+  // A session made outside the host recorded its own opening; resuming it with no host opening must keep that one.
+  writeFileSync(snapshot, 'NATIVE_OPENING');
+  await start([]);
+  await run('t4');
+  const native = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line)).at(-1);
+  assert.equal(native.off, false, 'no opening of ours means no switch');
+  assert.equal(native.text, 'NATIVE_OPENING', 'the native session keeps the opening it had');
+  assert.deepEqual(ended, ['completed', 'completed', 'completed', 'completed']);
 });
