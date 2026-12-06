@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxaoo7fjcc7d8e3d",
+  "plan": "plan_mxanph7nf11987d0",
+  "commit": "65ae56a9bd1219d1e67ce2329a8818072a967ad6",
+  "intent": "85bfb7f2efe332a9faeef635",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796493198776,
+      "turnId": "turn_mxapk0672d0a9c9d",
+      "approved": true,
+      "text": "跨系列复核通过宿主候选提交 65ae56a9bd1219d1e67ce2329a8818072a967ad6（fix/acp-turn-output，11 文件）。公共 ACP 驱动以声明式字段 textBeforeTools='progress' 与 requireModelConfirmation=true 替代按客户端硬编码分支：BufferedReply 仅暂存当前未决工具步、工具调用/权限请求时落入轨迹、追加分段在 RPC 拒收时由 undoSplit 还原边界且不影响 NO_REPLY 静默与跨块完整拼接；Kimi 已按 2.8.1 实测接通且普通 ACP 保留流式输出；requireModelConfirmation 防止拒绝/保留旧值/空确认覆盖模型偏差；QuotaWindow.cachedAt 在同提交内直接由 keys 采样跳过逻辑和控制台两页额度提示消费，无悬空字段，前端仅走数据与 i18n 键。已独立复跑 typecheck、build、空目录 --check、宿主全量 1285/1285（1 skipped，6 并发复跑 1284 + npm-plugins 补跑 3/3）及 SDK 8/8 全部通过，且 git merge-tree 确认与当前 main（11a30ea）零文本冲突。按下一版窗口待 alpha.5 公网发布后再以最新主干走门禁先合宿主、再合外置插件。",
+      "values": {
+        "tests": "passed",
+        "highlight": "BufferedReply 状态机紧凑清晰，兼顾工具前独白归位轨迹、多轮追加草稿分离、追加拒收边界还原与 NO_REPLY 静默；requireModelConfirmation 与 cachedAt 均以最小声明式契约接通核心、采样与控制台两页提示，无胶水与客户端分支。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1332",
+    "ℹ pass 1331",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
