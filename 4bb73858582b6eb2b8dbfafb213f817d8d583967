@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxbf952u7c2cb0eb",
+  "plan": "plan_mxanq9hf8748b875",
+  "commit": "4bb73858582b6eb2b8dbfafb213f817d8d583967",
+  "intent": "9fb65ccd51d9d685c545ff1e",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796536298393,
+      "turnId": "turn_mxbf95bsa7b8d961",
+      "approved": true,
+      "text": "独立复核通过 4bb73858。五条复现全部通过，冷却、适配器分类和手动挂起队列定向 16 项通过。宿主挂起时冷却保持在恢复插件，已推进的楼跨重启不重跑。无效密钥 401 和服务商 503 都不产生冷却。宿主解除挂起后，有效冷却仍可重试一次。作者同提交全量宿主 1369 项通过、1 项跳过，SDK 8 项通过，合入门禁将在当前主干独立复跑。",
+      "values": {
+        "tests": "passed",
+        "highlight": "恢复插件复用通用的投递挂起状态和事件。确认限额与重置时间解析留在适配器。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1370",
+    "ℹ pass 1369",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
