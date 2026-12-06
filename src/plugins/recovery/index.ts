@@ -1,6 +1,6 @@
 import { setTimeout as wait } from 'node:timers/promises';
 import { address, errorText, ljoin, log, ltext, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
-import type { ExternalPluginContext, Home, NoticeAction, Plugin } from 'hostlet/sdk';
+import type { ExternalPluginContext, Home, Message, NoticeAction, Plugin, TurnFailure } from 'hostlet/sdk';
 import { networkReachable, parseEndpoints, type ProbeInput } from './probe.ts';
 
 const id = 'recovery';
@@ -42,6 +42,12 @@ interface Failure {
   turnId: string;
   failedAt: number;
   reason: string | null;
+  afterSeq?: number;
+}
+
+interface Cooldown extends Failure {
+  retryAt: number;
+  failure?: TurnFailure;
 }
 
 interface SavedRecovery {
@@ -49,6 +55,7 @@ interface SavedRecovery {
   outageDismissed?: boolean;
   lastProbeAt: number | null;
   items: Failure[];
+  cooldowns?: Cooldown[];
   retryCounts: Record<string, number>;
 }
 
@@ -56,10 +63,12 @@ interface Options {
   probe?: (input: ProbeInput) => Promise<boolean>;
   backoffMs?: readonly number[];
   staggerMs?: number;
+  maxWaitMs?: number;
 }
 
 export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
   probe = networkReachable, backoffMs = [15_000, 30_000, 60_000, 120_000], staggerMs = 500,
+  maxWaitMs: optionsMaxWaitMs,
 }: Options = {}): Plugin {
   return {
     name: id,
@@ -71,8 +80,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       ctx.effect(plugin.config.declare([
         {
           key: 'autoRetry', kind: 'boolean',
-          label: { default: '网络恢复后自动重试',
-            translations: { en: 'Retry automatically when network returns' } },
+          label: { default: '网络恢复或限额重置后自动重试',
+            translations: { en: 'Retry automatically after network recovery or rate-limit reset' } },
           description: { default: '关闭后可在原回复上手动重试。',
             translations: { en: 'When off, retry manually from the original reply.' } },
           default: true,
@@ -101,6 +110,14 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
             translations: { en: 'Set to 0 to keep probing and manual retry only.' } },
           minimum: 0, default: 1, unit: 'count', integer: true, presets: [0, 1, 2, 3, 5],
         },
+        {
+          key: 'maxWaitMinutes', kind: 'number',
+          label: { default: '自动重试最长等待时间',
+            translations: { en: 'Maximum wait before auto-retry' } },
+          description: { default: '超过该时长（含限额重置冷却与断网等待）后不再自动重试，保留手动重试。设为 0 表示关闭限额冷却等待。',
+            translations: { en: 'Stop automatic retries (rate-limit cooldown and network wait) once wait time exceeds this limit. Set to 0 to disable timed waits.' } },
+          minimum: 0, default: 360, unit: 'minutes', integer: true, presets: [0, 30, 60, 180, 360, 720],
+        },
       ]));
       const a2a = ctx.get('a2a'), members = ctx.get('members'), topics = ctx.get('topics');
       const messages = ctx.get('messages'), history = messages.forMember(OWNER_ID);
@@ -114,10 +131,12 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       const detects = settings.autoRetry === true && endpoints.length > 0;
       const timeoutMs = Math.trunc(1000 * Math.min(60, Math.max(1, Number(settings.probeTimeoutSeconds) || 1)));
       const maxRetries = Math.max(0, Math.floor(Number(settings.maxAutoRetries) || 0));
+      const maxWaitMs = optionsMaxWaitMs ?? Math.max(0, Math.floor(Number(settings.maxWaitMinutes) || 0)) * 60_000;
       const file = home.path('plugins', id, 'pending.json');
       const empty: SavedRecovery = { outage: false, lastProbeAt: null, items: [], retryCounts: {} };
       const saved = home.checkOnly ? empty : readJson(file, empty);
       const pending = new Map(saved.items.map((item) => [item.replyId, item]));
+      const cooldowns = new Map((saved.cooldowns ?? []).map((item) => [item.replyId, item]));
       const retryCounts = new Map(Object.entries(saved.retryCounts));
       const candidates = new Map<string, Failure>();
       let { outage, lastProbeAt, outageDismissed = false } = saved;
@@ -125,23 +144,58 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       let step = 0, poll: NodeJS.Timeout | undefined;
       let checking: { control: AbortController; task: Promise<boolean | null> } | undefined;
       let dispatching: { control: AbortController; task: Promise<void> } | undefined;
+      let cooldownTimer: NodeJS.Timeout | undefined;
+      let flushing: { control: AbortController; task: Promise<void> } | undefined;
       let stopped = false;
 
       ctx.provide('recovery', {
-        waiting: (replyId, turnId) => (pending.get(replyId) ?? candidates.get(replyId))?.turnId === turnId,
+        waiting: (replyId, turnId) => (pending.get(replyId) ?? candidates.get(replyId) ?? cooldowns.get(replyId))?.turnId === turnId,
       });
       const save = () => {
         if (home.checkOnly) return;
         writeDocuments(home, [{ path: file, value: {
-          outage, ...(outageDismissed ? { outageDismissed: true } : {}), lastProbeAt, items: [...pending.values()], retryCounts: Object.fromEntries(retryCounts),
+          outage, ...(outageDismissed ? { outageDismissed: true } : {}), lastProbeAt, items: [...pending.values()],
+          ...(cooldowns.size ? { cooldowns: [...cooldowns.values()] } : {}), retryCounts: Object.fromEntries(retryCounts),
         } satisfies SavedRecovery }]);
         ctx.runtime.emit('recovery.changed', {});
       };
       const status = (viewerId = OWNER_ID) => {
         const visible = messages.forMember(viewerId);
-        return { outage, lastProbeAt, nextProbeAt, items: [...pending.values()].filter((item) => visible.get(item.replyId)) };
+        return {
+          outage, lastProbeAt, nextProbeAt,
+          items: [...pending.values()].filter((item) => visible.get(item.replyId)),
+          cooldowns: [...cooldowns.values()].filter((item) => visible.get(item.replyId)),
+        };
       };
       const mayRetry = (replyId: string) => detects && (retryCounts.get(replyId) ?? 0) < maxRetries;
+      const mayCooldown = (replyId: string) => settings.autoRetry === true && maxWaitMs > 0 && (retryCounts.get(replyId) ?? 0) < maxRetries;
+      const isFloorProgress = (message: Message) => message.from.kind === 'member'
+        && message.status !== 'failed' && message.status !== 'canceled' && message.status !== 'processing';
+      const someAfter = (topicId: string, query: { thread?: string }, since: number, predicate: (message: Message) => boolean): boolean => {
+        let cursor = since;
+        for (;;) {
+          const page = history.page(topicId, { ...query, after: cursor, limit: 200 });
+          if (page.some(predicate)) return true;
+          const last = page.at(-1)?.seq;
+          if (page.length < 200 || last === null || last === undefined || last <= cursor) return false;
+          cursor = last;
+        }
+      };
+      const floorAdvanced = (reply: Message, afterSeq?: number): boolean => {
+        const since = afterSeq ?? reply.seq;
+        if (since === null || since === undefined) return false;
+        const floor = reply.thread ?? reply.id;
+        if (someAfter(reply.topicId, { thread: floor }, since, isFloorProgress)) return true;
+        if (reply.thread !== null) return false;
+        return someAfter(reply.topicId, {}, since, (message) => isFloorProgress(message)
+          && (message.replyTo === reply.id || (reply.replyTo !== null && message.replyTo === reply.replyTo)));
+      };
+      const cooldownExpired = (item: Cooldown, now = Date.now()) => {
+        if (maxWaitMs <= 0) return true;
+        const grace = Math.min(60_000, Math.floor(maxWaitMs * 0.1));
+        return item.retryAt - item.failedAt > maxWaitMs || now - item.failedAt > maxWaitMs + grace;
+      };
+      const outageExpired = (item: Failure, now = Date.now()) => maxWaitMs > 0 && now - item.failedAt > maxWaitMs;
       const failedReply = (replyId: string) => {
         const reply = history.get(replyId);
         if (reply?.from.kind !== 'member' || reply.terminal?.status !== 'failed') return;
@@ -153,6 +207,14 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         a2a.queuedRetries(topicId, OWNER_ID).some((retry) => retry.replyId === replyId && retry.turnId === turnId);
       const current = (item: Failure) => failedReply(item.replyId)?.turnId === item.turnId
         && a2a.turns(item.topicId, { turnId: item.turnId })[0]?.failure === 'network';
+      const currentCooldown = (item: Cooldown) => {
+        const reply = failedReply(item.replyId);
+        return item.failure === 'account' && reply?.turnId === item.turnId
+          && !hasQueuedRetry(item.topicId, item.replyId, item.turnId) && !floorAdvanced(reply, item.afterSeq);
+      };
+      const pairBusy = (item: Cooldown) => a2a.held()
+        || a2a.live(item.topicId).some((turn) => turn.memberId === item.memberId)
+        || a2a.queuedRetries(item.topicId, OWNER_ID).some((retry) => retry.memberId === item.memberId);
       const action = (key: string, path: string, body?: Record<string, unknown>): NoticeAction => {
         const labelI18n = ltext(id + '.' + key);
         return { label: i18n.render(labelI18n), labelI18n, method: 'POST', path, ...(body ? { body } : {}) };
@@ -207,17 +269,35 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         const probing = candidates.delete(replyId);
         notices.removeKey(failureKey(replyId));
         const removed = pending.delete(replyId);
+        const cooling = cooldowns.delete(replyId);
         const cleared = removeCount && retryCounts.delete(replyId);
+        if (cooling) scheduleCooldown();
         if (removed || cleared) persistPending();
+        else if (cooling) save();
         else if (probing) ctx.runtime.emit('recovery.changed', {});
       };
       const prune = () => {
         let changed = false;
-        for (const [replyId, item] of candidates) if (!current(item)) candidates.delete(replyId);
+        let coolingChanged = false;
+        let candidatesChanged = false;
+        for (const [replyId, item] of candidates) {
+          const reply = failedReply(item.replyId);
+          if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
+            candidates.delete(replyId);
+            candidatesChanged = true;
+          }
+        }
         for (const [replyId, item] of pending) {
-          if (!current(item)) {
+          const reply = failedReply(item.replyId);
+          if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
             pending.delete(replyId);
             changed = true;
+          }
+        }
+        for (const [replyId, item] of cooldowns) {
+          if (!currentCooldown(item)) {
+            cooldowns.delete(replyId);
+            coolingChanged = true;
           }
         }
         for (const notice of notices.list()) {
@@ -227,10 +307,79 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
             notices.removeKey(notice.key);
           }
         }
+        if (coolingChanged) scheduleCooldown();
         if (changed) persistPending();
+        else if (coolingChanged) save();
+        else if (candidatesChanged) ctx.runtime.emit('recovery.changed', {});
       };
       const background = (task: Promise<unknown>) => {
         void task.catch((error: unknown) => log(id, errorText(error)));
+      };
+      const scheduleCooldown = () => {
+        clearTimeout(cooldownTimer);
+        cooldownTimer = undefined;
+        if (stopped || home.checkOnly || !cooldowns.size || flushing) return;
+        const now = Date.now();
+        const times = [...cooldowns.values()].flatMap((item) => item.retryAt > now || !pairBusy(item) ? [item.retryAt] : []);
+        if (!times.length) return;
+        const earliest = Math.min(...times);
+        const delay = Math.max(0, Math.min(2_147_483_647, earliest - now));
+        cooldownTimer = setTimeout(() => {
+          cooldownTimer = undefined;
+          background(flushCooldowns());
+        }, delay).unref();
+      };
+      const flushCooldowns = (): Promise<void> => {
+        if (flushing) return flushing.task;
+        const due = [...cooldowns.values()].filter((item) => item.retryAt <= Date.now())
+          .sort((a, b) => a.retryAt - b.retryAt || a.failedAt - b.failedAt);
+        if (!due.length) {
+          scheduleCooldown();
+          return Promise.resolve();
+        }
+        const groups = new Map<string, Cooldown[]>();
+        for (const item of due) {
+          const pair = item.topicId + ':' + item.memberId;
+          const group = groups.get(pair) ?? [];
+          group.push(item);
+          groups.set(pair, group);
+        }
+        const control = new AbortController(), { signal } = control;
+        const task = Promise.resolve().then(async () => {
+          for (const [index, group] of [...groups.values()].entries()) {
+            if (index > 0) await wait(staggerMs, undefined, { signal, ref: false });
+            if (signal.aborted) return;
+            for (const item of group) {
+              if (cooldowns.get(item.replyId) !== item) continue;
+              if (pairBusy(item)) continue;
+              cooldowns.delete(item.replyId);
+              const reply = failedReply(item.replyId);
+              if (reply?.turnId === item.turnId && !hasQueuedRetry(item.topicId, item.replyId, item.turnId) && mayCooldown(item.replyId)) {
+                if (floorAdvanced(reply, item.afterSeq)) {
+                  log(id, 'skipped cooldown retry because the floor advanced: ' + item.replyId);
+                } else if (cooldownExpired(item)) {
+                  log(id, 'skipped cooldown retry because the wait expired: ' + item.replyId);
+                } else {
+                  try {
+                    a2a.retry(item.topicId, item.replyId, item.turnId);
+                    retryCounts.set(item.replyId, (retryCounts.get(item.replyId) ?? 0) + 1);
+                  } catch (error) {
+                    log(id, 'could not retry cooled down reply ' + item.replyId, errorText(error));
+                  }
+                }
+              }
+              save();
+            }
+          }
+        }).catch((error: unknown) => {
+          if (!signal.aborted) throw error;
+        }).finally(() => {
+          if (flushing?.control !== control) return;
+          flushing = undefined;
+          if (!stopped && cooldowns.size) scheduleCooldown();
+        });
+        flushing = { control, task };
+        return task;
       };
       const schedule = (delay: number) => {
         nextProbeAt = Date.now() + delay;
@@ -240,7 +389,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         }, delay).unref();
       };
 
-      const retryAll = (): Promise<void> => {
+      const retryAll = (automatic = false): Promise<void> => {
         if (dispatching) return dispatching.task;
         if (!pending.size || stopped || home.checkOnly) return Promise.resolve();
         abortProbe();
@@ -260,7 +409,10 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
             if (signal.aborted) return;
             for (const item of group) {
               if (pending.get(item.replyId) !== item) continue;
-              if (current(item)) {
+              const reply = failedReply(item.replyId);
+              const advanced = !!reply && floorAdvanced(reply, item.afterSeq);
+              const valid = current(item);
+              if (valid && (!automatic || (!advanced && !outageExpired(item)))) {
                 try {
                   a2a.retry(item.topicId, item.replyId, item.turnId);
                   retryCounts.set(item.replyId, (retryCounts.get(item.replyId) ?? 0) + 1);
@@ -268,6 +420,8 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
                   log(id, 'could not retry ' + item.replyId, errorText(error));
                   if (current(item)) individual(item);
                 }
+              } else if (automatic && valid && !advanced && outageExpired(item)) {
+                individual(item);
               }
               pending.delete(item.replyId);
               save();
@@ -299,7 +453,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           }
           candidates.clear();
           if (reachable) {
-            if (pending.size) background(retryAll());
+            if (pending.size) background(retryAll(true));
             else save();
           } else {
             outage = pending.size > 0;
@@ -335,8 +489,11 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         if (stopped) return;
         stopped = true;
         clearPoll();
+        clearTimeout(cooldownTimer);
+        cooldownTimer = undefined;
         abortProbe();
         dispatching?.control.abort();
+        flushing?.control.abort();
         if (!home.checkOnly) notices.removeKey(outageKey);
       };
       ctx.on('host.stopping', stop);
@@ -367,15 +524,32 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       });
       ctx.on('turn.ended', ({ turn, message, discardedReplyId }) => {
         if (stopped) return;
+        if ([...cooldowns.values()].some((item) => item.topicId === turn.topicId && item.memberId === turn.memberId && item.retryAt <= Date.now())) {
+          background(flushCooldowns());
+        }
         if (turn.status === 'completed') {
           forget(turn.replyId, true);
           return;
         }
         if (turn.status !== 'failed' || !message || message.seq === null || discardedReplyId) return;
+        const located = history.locate(turn.topicId, turn.replyId);
+        const floorSeq = located.status === 'ok' ? located.floorSeq : message.seq;
         const item: Failure = {
           topicId: turn.topicId, memberId: turn.memberId, replyId: turn.replyId, turnId: turn.id,
           failedAt: turn.endedAt ?? Date.now(), reason: turn.error,
+          ...(typeof floorSeq === 'number' ? { afterSeq: floorSeq } : {}),
         };
+        if (turn.failure === 'account' && turn.retryAt !== undefined) {
+          if (mayCooldown(item.replyId) && failedReply(item.replyId)?.turnId === item.turnId
+            && !hasQueuedRetry(item.topicId, item.replyId, item.turnId)
+            && turn.retryAt > item.failedAt && turn.retryAt - item.failedAt <= maxWaitMs) {
+            notices.removeKey(failureKey(item.replyId));
+            cooldowns.set(item.replyId, { ...item, retryAt: turn.retryAt, ...(turn.failure ? { failure: turn.failure } : {}) });
+            save();
+            scheduleCooldown();
+            return;
+          }
+        }
         if (turn.failure === undefined) {
           if (failedReply(item.replyId)?.turnId !== item.turnId) return;
           individual(item);
@@ -402,9 +576,14 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           save();
         }
       });
+      ctx.on('a2a.holdChanged', ({ held }) => { if (!held) background(flushCooldowns()); });
       ctx.on('turn.retryQueued', ({ replyId }) => forget(replyId, false));
       ctx.on('turn.started', ({ turn }) => forget(turn.messageId, false));
       ctx.on('message.deleted', ({ id: replyId }) => forget(replyId, true));
+      ctx.on('message.appended', ({ message }) => {
+        if (!isFloorProgress(message)) return;
+        if ([...candidates.values(), ...pending.values(), ...cooldowns.values()].some((item) => item.topicId === message.topicId)) prune();
+      });
       ctx.on('members.changed', ({ id: memberId, removed }) => {
         if (removed || !members.get(memberId)?.enabled) prune();
       });
@@ -417,16 +596,21 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
 
       const restore = () => {
         prune();
+        for (const [replyId, item] of cooldowns) {
+          if (mayCooldown(replyId) && !cooldownExpired(item)) continue;
+          cooldowns.delete(replyId);
+        }
         for (const [replyId, item] of pending) {
-          if (mayRetry(replyId)) continue;
+          if (mayRetry(replyId) && !outageExpired(item)) continue;
           individual(item);
           pending.delete(replyId);
         }
         if (pending.size) {
           if (outage) schedule(Math.min(1000, backoffMs[0]!));
-          else background(retryAll());
+          else background(retryAll(true));
         }
-        if (saved.items.length || saved.outage) persistPending();
+        scheduleCooldown();
+        if (saved.items.length || saved.outage || saved.cooldowns?.length || cooldowns.size) persistPending();
       };
       if (ctx.runtime.ready) restore();
       else ctx.hook('host.ready', restore);

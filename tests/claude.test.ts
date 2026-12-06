@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { claudeArgs, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
+import { claudeArgs, parseClaudeResetTime, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
 
 test('claude stream-json lines become instance events', () => {
   const state = {};
@@ -153,4 +153,44 @@ test('the opening names the common tools of the mounted servers so a deferred se
   assert.equal(hintedOnly[hintedOnly.indexOf('--system-prompt-snapshot') + 1], 'off',
     'the tool line alone is an opening, so the switch still follows it');
   assert.ok(hintedOnly[hintedOnly.indexOf('--append-system-prompt') + 1].startsWith('常用工具'));
+});
+
+test('Claude reset prose converts wall time in its IANA zone and rejects invalid input', () => {
+  const now = Date.parse('2026-12-05T09:00:00Z');
+  assert.equal(parseClaudeResetTime('rate limited; resets 2:30am (America/Los_Angeles)', now), Date.parse('2026-12-05T10:30:00Z'));
+  assert.equal(parseClaudeResetTime('resets Dec 5, 2:30am (America/Los_Angeles)', now), Date.parse('2026-12-05T10:30:00Z'));
+  assert.equal(parseClaudeResetTime('resets 12:30am (America/Los_Angeles)', now), Date.parse('2026-12-06T08:30:00Z'), 'past wall time rolls to tomorrow');
+  assert.equal(parseClaudeResetTime('resets 4:00pm (America/Los_Angeles)', Date.parse('2026-12-31T23:00:00Z')), Date.parse('2027-01-01T00:00:00Z'), 'midnight rolls the year in the zone');
+  assert.equal(parseClaudeResetTime('resets Feb 29, 2:30am (UTC)', Date.parse('2027-12-20T00:00:00Z')), Date.parse('2028-02-29T02:30:00Z'), 'an explicit invalid date tries the next year');
+  assert.equal(parseClaudeResetTime('resets Feb 30, 2:30am (UTC)', now), undefined);
+  assert.equal(parseClaudeResetTime('resets 2:30am (Not/AZone)', now), undefined);
+  assert.equal(parseClaudeResetTime('resets 13:30am (UTC)', now), undefined);
+});
+
+test('Claude rate-limit events and reset prose produce retryAt only for rate-limit failures', () => {
+  const now = Date.parse('2026-12-05T09:00:00Z');
+  const state = {};
+  assert.deepEqual(readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1_796_466_600 } }, 't1', state, now), []);
+  const rejected = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'rate_limit', result: 'quota exhausted' }, 't1', state, now).at(-1);
+  assert.deepEqual(rejected, { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'quota exhausted', failure: 'account', retryAt: 1_796_466_600_000 });
+
+  const proseState = {};
+  readClaudeLine({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { content: [] } }, 't1', proseState, now);
+  const prose = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'limit reached; resets 2:30am (America/Los_Angeles)' }, 't1', proseState, now).at(-1);
+  assert.equal(prose?.type === 'turn_end' ? prose.retryAt : undefined, Date.parse('2026-12-05T10:30:00Z'));
+
+  const explicit = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, error: 'rate_limit', result: 'resets Dec 5, 2:30am (America/Los_Angeles)' }, 't1', {}, now).at(-1);
+  assert.equal(explicit?.type === 'turn_end' ? explicit.retryAt : undefined, Date.parse('2026-12-05T10:30:00Z'));
+  const unrelated = readClaudeLine({ type: 'result', subtype: 'error_during_execution', is_error: true, result: 'other failure; resets 2:30am (America/Los_Angeles)' }, 't1', {}, now).at(-1);
+  assert.equal(unrelated?.type === 'turn_end' ? unrelated.retryAt : undefined, undefined, 'non-rate-limit errors ignore reset prose');
+
+  const windows = {};
+  readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { unifiedWindows: {
+    fiveHour: { status: 'rejected', resetsAt: 1000 }, weekly: { utilization: 1, resetsAt: 2000 },
+  } } }, 't1', windows, now);
+  assert.equal((windows as { retryAt?: number }).retryAt, 2_000_000);
+  readClaudeLine({ type: 'stream_event', event: { type: 'message_start', message: { id: 'next' } } }, 't1', windows, now);
+  assert.equal((windows as { rateLimited?: boolean }).rateLimited, false);
+  readClaudeLine({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', resetsAt: 3000 } }, 't1', windows, now);
+  assert.equal((windows as { retryAt?: number }).retryAt, undefined, 'an allowed event clears a stale rejected reset');
 });

@@ -90,10 +90,15 @@ type SavedTurnMeta = {
   read: string[];
   preview?: TurnPreview;
   failure?: TurnFailure;
+  retryAt?: number;
   modelMismatch?: string;
   delivered?: DeliveredFloor;
   prior?: PriorBaseline;
 };
+
+function validRetryAt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+}
 
 export interface TurnRecord {
   id: string;
@@ -112,6 +117,8 @@ export interface TurnRecord {
   error: string | null;
   /** A class reported by the adapter for this failed attempt. */
   failure?: TurnFailure;
+  /** Earliest time (Unix ms) the adapter reported this failed attempt can be retried. */
+  retryAt?: number;
   depth: number;
   startedAt: number;
   endedAt: number | null;
@@ -258,6 +265,8 @@ export interface A2A extends HandoffConsumer {
    * While held, normal delivery pauses. New messages are stored unread until delivery resumes.
    */
   hold(on: boolean): void;
+  /** Whether delivery is currently on hold. */
+  held(): boolean;
   /** Publish and append one scoped message to an exact running turn during a delivery hold. */
   appendDuringHold(turn: Pick<LiveTurn, 'topicId' | 'memberId' | 'turnId'>, input: Pick<SendInput, 'from' | 'content'>): Message | undefined;
   /** Interrupt the member's turn so that it reads what waits for it now. */
@@ -325,6 +334,7 @@ declare module '../runtime/runtime.ts' {
     'channel.updated': { topicId: string; ownerUnread: number };
     /** A retry was accepted for a reply whose failed or canceled turn is still current. */
     'turn.retryQueued': RetryRequest;
+    'a2a.holdChanged': { held: boolean };
     'turn.started': { turn: LiveTurn };
     /** The last synchronous changes to a processing reply before it is settled. */
     'turn.closing': { turn: LiveTurn };
@@ -516,6 +526,7 @@ export const a2aPlugin: Plugin = {
         read: Array.isArray(parsed.read) ? parsed.read : [],
         ...(parsed.preview ? { preview: parsed.preview } : {}),
         ...(parsed.failure ? { failure: parsed.failure } : {}),
+        ...(validRetryAt(parsed.retryAt) ? { retryAt: validRetryAt(parsed.retryAt) } : {}),
         ...(parsed.modelMismatch ? { modelMismatch: parsed.modelMismatch } : {}),
         ...(parsed.delivered ? { delivered: parsed.delivered } : {}),
         ...(parsed.prior ? { prior: parsed.prior } : {}),
@@ -658,6 +669,7 @@ export const a2aPlugin: Plugin = {
       return {
         ...readTurnSummary(row),
         ...(meta.failure ? { failure: meta.failure } : {}),
+        ...(meta.retryAt ? { retryAt: meta.retryAt } : {}),
         ...(meta.modelMismatch ? { modelMismatch: meta.modelMismatch } : {}),
         topicId: row.topic_id as string,
         memberId: row.member_id as string,
@@ -1227,7 +1239,7 @@ export const a2aPlugin: Plugin = {
       return live;
     };
 
-    const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
+    const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
       const k = key(live.topicId, live.memberId);
       if (stopped || running.get(k) !== live) return;
       ctx.runtime.emit('turn.closing', { turn: live });
@@ -1262,6 +1274,7 @@ export const a2aPlugin: Plugin = {
               read: trace.read,
               modelMismatch,
               ...(outcome === 'failed' && failure ? { failure } : {}),
+              ...(outcome === 'failed' && validRetryAt(retryAt) ? { retryAt: validRetryAt(retryAt) } : {}),
             })), live.turnId);
       let message: Message | undefined;
       let tooDeep = false;
@@ -1381,7 +1394,7 @@ export const a2aPlugin: Plugin = {
         }, adapter => { saveTurnClient.run(turnId, adapter); });
         if (current()) markDispatched(live);
       })().catch((error) => {
-        if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined);
+        if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined, error instanceof TurnFailureError ? error.retryAt : undefined);
       });
     };
 
@@ -1806,7 +1819,7 @@ export const a2aPlugin: Plugin = {
       if (event.type === 'turn_end') {
         const outcome = live.stopping && event.outcome === 'failed' ? 'canceled' : event.outcome;
         const reason = event.error ?? (live.stopping && outcome === 'canceled' ? '被手动停止' : undefined);
-        finalize(live, outcome, reason, event.failure);
+        finalize(live, outcome, reason, event.failure, event.retryAt);
         return;
       }
       const before = live.parts.length;
@@ -2129,9 +2142,12 @@ export const a2aPlugin: Plugin = {
           .map((request) => queuedRetry(request, viewerId));
       },
       hold(on) {
+        const changed = held !== on;
         held = on;
+        if (changed) ctx.runtime.emit('a2a.holdChanged', { held: on });
         if (!on) wakeAll();
       },
+      held: () => held,
       appendDuringHold({ topicId, memberId, turnId }, input) {
         const live = running.get(key(topicId, memberId));
         if (stopped || !held || live?.turnId !== turnId || !instances.canAppend(topicId, memberId)) return;

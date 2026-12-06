@@ -63,6 +63,10 @@ export function acpHooksAdapterPlugin(id = 'devin') {
         if (kind === 'resource_exhausted' || kind === 'permission_denied') return 'account';
         if (kind === 'unavailable') return 'provider';
       },
+      retryAt(error, now) {
+        const ms = error.data?.['cognition.ai/resetAfterMs'];
+        return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? now + ms : undefined;
+      },
       tokenFromMeta(meta, field) {
         return meta[`cognition.ai/${field}`];
       },

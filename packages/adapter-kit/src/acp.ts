@@ -4,14 +4,14 @@ import type { Adapter, ApiKey, ClientSession, Instance, InstanceContext, ConfigF
 import { commandLine, commandText, detectCommand } from './command.ts';
 import { configuredContextWindow, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens } from './models.ts';
 import { RpcFailure, startRpc, stopRpc, type RpcPeer } from './rpc.ts';
-import { classifiedError, upstreamCode, upstreamStatus } from './upstream-failure.ts';
+import { classifiedError, upstreamCode, upstreamRateLimited, upstreamRetryAt, upstreamStatus } from './upstream-failure.ts';
 
 /** Host services stay with the calling adapter, including process-tree supervision and failure identity. */
 type AcpHost = Pick<typeof import('hostlet/sdk'), 'startChild' | 'firstLine' | 'onPath' | 'TurnFailureError' | 'SessionGoneError' | 'errorText'>;
 
 // ACP adapter creation.
 export type AcpCommand = ReturnType<typeof commandLine>;
-export type WatchedFailure = string | { error: string; failure?: TurnFailure };
+export type WatchedFailure = string | { error: string; failure?: TurnFailure; retryAt?: number };
 export type WatchFailure = (sessionId: string) => (() => WatchedFailure | undefined) | undefined;
 export type AcpMeta = Record<string, unknown>;
 export type TokenField = 'inputTokens' | 'outputTokens' | 'cachedReadTokens' | 'cachedWriteTokens';
@@ -47,6 +47,8 @@ export interface AcpClient {
   loadError?(data: AcpMeta): string | SessionGoneError | undefined;
   /** A provider failure from this client's structured ACP error data. */
   failure?(data: AcpMeta): TurnFailure | undefined;
+  /** Earliest retry time from this client's structured ACP error data. */
+  retryAt?(error: { code?: unknown; message?: string; data?: AcpMeta }, now: number): number | undefined;
   /** A count from usage metadata when the corresponding standard field is absent. */
   tokenFromMeta?(meta: AcpMeta, field: TokenField): unknown;
   /** An optional, read-only account quota lookup supplied by this client. */
@@ -119,11 +121,18 @@ async function connect(
 const isBusy = (error: unknown) =>
   error instanceof RpcFailure && (error.data?.code === 'turn.agent_busy' || /already in progress/i.test(error.message));
 
-function acpFailure(client: AcpClient, error: { code?: unknown; data?: AcpMeta }): TurnFailure | undefined {
+export function acpFailure(client: AcpClient, error: { code?: unknown; data?: AcpMeta }): TurnFailure | undefined {
   if (error.code === -32000) return 'account'; // ACP AuthRequired
   const data = error.data;
   if (data?.service === 'command') return;
-  return (data && client.failure?.(data)) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status);
+  return (data && client.failure?.(data)) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status)
+    ?? (upstreamRateLimited(data) ? 'account' : undefined);
+}
+
+export function acpRetryAt(client: AcpClient, error: { code?: unknown; message?: unknown; data?: AcpMeta }, now = Date.now()): number | undefined {
+  if (error.data?.service === 'command') return undefined;
+  return client.retryAt?.({ code: error.code, message: typeof error.message === 'string' ? error.message : undefined, data: error.data }, now)
+    ?? (upstreamRateLimited(error.data) ? upstreamRetryAt(error.data, now) : undefined);
 }
 
 function describeRpcError(error: { code?: unknown; data?: unknown }): string {
@@ -237,7 +246,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
   };
   const asks = new Map<string, number | string>();
 
-  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
+  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
     if (!turn) return;
     turn.reply?.flush(ctx, turn.id, true);
     clearTimeout(turn.retry);
@@ -252,6 +261,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       type: 'turn_end', turn: id, outcome,
       ...(error !== undefined ? { error } : {}),
       ...(failure ? { failure } : {}),
+      ...(retryAt !== undefined ? { retryAt } : {}),
     });
   };
 
@@ -408,7 +418,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       else {
         const failure = error instanceof RpcFailure ? acpFailure(client, error) : undefined;
         if (error instanceof RpcFailure && !failure) ctx.log(`unclassified prompt rpc error (${describeRpcError(error)})`);
-        end('failed', host.errorText(error), failure);
+        end('failed', host.errorText(error), failure, error instanceof RpcFailure ? acpRetryAt(client, error) : undefined);
       }
       return;
     }
@@ -417,7 +427,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       const observed = current.checkFailure?.();
       if (observed) {
         if (typeof observed === 'string') end('failed', observed);
-        else end('failed', observed.error, observed.failure);
+        else end('failed', observed.error, observed.failure, observed.retryAt);
         return;
       }
       // Ended at once with nothing said and nothing spent: the client did not reach a model at all.
@@ -431,7 +441,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       const error = reason === 'error' ? outcome.result?.error : undefined;
       const failure = error ? acpFailure(client, error) : undefined;
       if (error && !failure) ctx.log(`unclassified prompt result error (${describeRpcError(error)})`);
-      end('failed', typeof error?.message === 'string' ? error.message : `client stopped: ${reason}`, failure);
+      end('failed', typeof error?.message === 'string' ? error.message : `client stopped: ${reason}`, failure, error ? acpRetryAt(client, error) : undefined);
     }
   };
 
@@ -520,7 +530,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     },
     async start(input) {
       const classify = (error: unknown): never => {
-        throw classifiedError(error, error instanceof RpcFailure ? acpFailure(client, error) : undefined, host.TurnFailureError);
+        throw classifiedError(error, error instanceof RpcFailure ? acpFailure(client, error) : undefined, host.TurnFailureError,
+          error instanceof RpcFailure ? acpRetryAt(client, error) : undefined);
       };
       const command = clientCommand(client, input.options.command, input.env);
       const selected = input.key ? {

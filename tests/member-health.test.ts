@@ -78,6 +78,30 @@ test('real adapter pipes report structured network, account and provider failure
   assert.doesNotMatch(hostLog, /unclassified prompt rpc error.*resource_exhausted/);
 });
 
+test('adapter rate-limit metadata reaches turn records end to end', async (ctx) => {
+  const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
+  ctx.after(() => t.close());
+  await api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]', maxWaitMinutes: '0' } });
+
+  const codex = save(t, 'Codex', 'codex', 'account-cooldown');
+  const codexTopic = t.topics.create({ title: 'Codex cooldown metadata' });
+  const codexStarted = Date.now();
+  say(t, codexTopic, codex);
+  const codexTurn = await failure(t, codexTopic, codex);
+  assert.equal(codexTurn.failure, 'account');
+  assert.ok(codexTurn.retryAt !== undefined && codexTurn.retryAt >= codexStarted + 55_000 && codexTurn.retryAt <= Date.now() + 61_000,
+    'codex reset-at metadata becomes a millisecond retryAt: ' + codexTurn.retryAt);
+
+  const devin = save(t, 'Devin', 'acp', 'devin-rate-limit-cooldown', 'devin');
+  const devinTopic = t.topics.create({ title: 'ACP cooldown metadata' });
+  const devinStarted = Date.now();
+  say(t, devinTopic, devin);
+  const devinTurn = await failure(t, devinTopic, devin);
+  assert.equal(devinTurn.failure, 'account');
+  assert.ok(devinTurn.retryAt !== undefined && devinTurn.retryAt >= devinStarted + 55_000 && devinTurn.retryAt <= Date.now() + 61_000,
+    'the AcpClient retryAt hook reaches the turn record: ' + devinTurn.retryAt);
+});
+
 test('member cards, the real plan board and batch handoff share the settled attempts', async (ctx) => {
   let t = await testHost();
   ctx.after(() => t.close());

@@ -3,7 +3,7 @@ foundation: true
 console: console/
 name: 异常恢复
 description:
-  default: 提醒未分类的回复失败，并在网络失败时探测汇总、恢复后原位重试。
+  default: 提醒未分类的回复失败，网络失败时探测汇总并恢复后原位重试，限额失败按重置时间冷却后重试。
   translations:
-    zh: 提醒未分类的回复失败，并在网络失败时探测汇总、恢复后原位重试。
-    en: Alert on unclassified reply failures, and probe connectivity to retry network failures in place when it returns.
+    zh: 提醒未分类的回复失败，网络失败时探测汇总并恢复后原位重试，限额失败按重置时间冷却后重试。
+    en: Alert on unclassified reply failures, probe connectivity to retry network failures in place when it returns, and cool down rate-limit failures until their reset time.

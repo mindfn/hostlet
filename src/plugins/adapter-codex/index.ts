@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   commandLine, detectCommand, catalogOutput, configuredContextWindow, contextWindowOption, keyedModel,
   keyedOptions, modelWindowFill, windowTokens, RpcFailure, startRpc, stopRpc, type RpcPeer, classifiedError,
-  upstreamCode, upstreamStatus,
+  upstreamCode, upstreamRateLimited, upstreamRetryAt, upstreamStatus,
 } from '@hostlet/adapter-kit';
 import { errorText, firstLine, onPath, SessionGoneError, startChild, TurnFailureError } from 'hostlet/sdk';
 import type {
@@ -88,6 +88,15 @@ function rpcFailure(error: unknown): TurnFailure | undefined {
   if (error instanceof RpcFailure) {
     return codexFailure(error.data?.codexErrorInfo) ?? upstreamCode(error.data?.code) ?? upstreamStatus(error.data?.httpStatusCode);
   }
+}
+
+function codexRateLimited(error: any): boolean {
+  return error?.codexErrorInfo === 'usageLimitExceeded' || upstreamRateLimited(error) || upstreamRateLimited(error?.additionalDetails);
+}
+
+function codexStructuredRetryAt(error: any, now = Date.now()): number | undefined {
+  if (!codexRateLimited(error)) return;
+  return upstreamRetryAt(error, now) ?? upstreamRetryAt(error?.additionalDetails, now);
 }
 
 async function connect(
@@ -176,6 +185,7 @@ function open(ctx: InstanceContext): Instance {
   let turnSettings: { effort?: string; serviceTier?: string } = {};
   let stopping = false;
   let turn: CodexTurn | undefined;
+  let exhaustedResetAt: number | undefined;
   let checkModelEvidence: (() => void) | undefined;
   const asks = new Map<string, number | string>();
 
@@ -227,7 +237,13 @@ function open(ctx: InstanceContext): Instance {
       .catch(() => undefined);
   };
 
-  const end = async (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
+  const codexRetryAt = (error: any, now = Date.now()): number | undefined => {
+    const direct = codexStructuredRetryAt(error, now);
+    if (direct !== undefined) return direct;
+    if (error?.codexErrorInfo === 'usageLimitExceeded' && exhaustedResetAt && exhaustedResetAt > now) return exhaustedResetAt;
+  };
+
+  const end = async (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
     const current = turn;
     if (!current || current.afterEnd) return;
     current.afterEnd = [];
@@ -239,9 +255,11 @@ function open(ctx: InstanceContext): Instance {
       reportModel(current, model, expected);
     }
     turn = undefined;
+    if (outcome === 'completed') exhaustedResetAt = undefined;
     asks.clear();
     flushMessages(current);
-    ctx.emit({ type: 'turn_end', turn: current.id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}) });
+    ctx.emit({ type: 'turn_end', turn: current.id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}),
+      ...(retryAt !== undefined ? { retryAt } : {}) });
     for (const [method, params, receivedAt] of current.afterEnd) onNotification(method, params, receivedAt);
   };
 
@@ -271,6 +289,17 @@ function open(ctx: InstanceContext): Instance {
   };
 
   const onNotification = (method: string, params: any, receivedAt = Date.now()) => {
+    if (method === 'account/rateLimits/updated') {
+      const found: number[] = [];
+      for (const window of [params?.rateLimits?.primary, params?.rateLimits?.secondary]) {
+        if (typeof window?.usedPercent === 'number' && window.usedPercent >= 100
+          && typeof window?.resetsAt === 'number' && Number.isFinite(window.resetsAt) && window.resetsAt > 0) {
+          found.push(Math.trunc(window.resetsAt * 1000));
+        }
+      }
+      exhaustedResetAt = found.length ? Math.max(...found) : undefined;
+      return;
+    }
     if (turn?.afterEnd && !(method === 'model/rerouted' && params.turnId === turn.codexId)) {
       turn.afterEnd.push([method, params, receivedAt]);
       return;
@@ -363,7 +392,8 @@ function open(ctx: InstanceContext): Instance {
           || (current.codexId && params.turn?.id && params.turn.id !== current.codexId)) return;
         const error = params.turn?.error;
         void end(status === 'completed' ? 'completed' : status === 'interrupted' ? 'canceled' : 'failed',
-          error?.message, status === 'failed' ? codexFailure(error?.codexErrorInfo) : undefined);
+          error?.message, status === 'failed' ? codexFailure(error?.codexErrorInfo) : undefined,
+          status === 'failed' ? codexRetryAt(error) : undefined);
         return;
       }
       default:
@@ -404,7 +434,9 @@ function open(ctx: InstanceContext): Instance {
         ...(typeof effort === 'string' && effort ? { effort } : {}),
         ...(typeof serviceTier === 'string' && serviceTier ? { serviceTier } : {}),
       };
-      const classify = (error: unknown): never => { throw classifiedError(error, rpcFailure(error), TurnFailureError); };
+      const classify = (error: unknown): never => {
+        throw classifiedError(error, rpcFailure(error), TurnFailureError, error instanceof RpcFailure ? codexStructuredRetryAt(error.data) : undefined);
+      };
       const started = await connect(input.cwd, {
         onNotification, onRequest, member: ctx.member,
         onStderrLine(line) {

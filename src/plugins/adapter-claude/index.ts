@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
   commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens,
-  upstreamCode, upstreamStatus,
+  upstreamCode, upstreamRetryAt, upstreamStatus,
 } from '@hostlet/adapter-kit';
 import { firstLine, onPath, startChild } from 'hostlet/sdk';
 import type {
@@ -43,6 +43,54 @@ interface ClaudeOutput {
   message?: ClaudeMessage;
   reportedModel?: string;
   failure?: TurnFailure;
+  rateLimited?: boolean;
+  retryAt?: number;
+}
+
+const claudeReset = /\bresets\s+(?:(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?<day>\d{1,2})(?:,\s*|\s+at\s+|\s+))?(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<ampm>am|pm)\s*\((?<tz>[^)]+)\)/i;
+const monthIndex = (name: string) => ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(name.slice(0, 3).toLowerCase());
+const zoneFormat = (tz: string) => new Intl.DateTimeFormat('en-US', {
+  timeZone: tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
+});
+const zoneParts = (format: Intl.DateTimeFormat, ts: number) => {
+  const parts = Object.fromEntries(format.formatToParts(ts).filter(({ type }) => type !== 'literal').map(({ type, value }) => [type, Number(value)]));
+  return { year: parts.year!, month: parts.month!, day: parts.day!, hour: parts.hour!, minute: parts.minute!, second: parts.second! };
+};
+const wallUtc = ({ year, month, day, hour, minute, second = 0 }: ReturnType<typeof zoneParts>) => Date.UTC(year, month - 1, day, hour, minute, second);
+function zonedTimeUtc(format: Intl.DateTimeFormat, year: number, month: number, day: number, hour: number, minute: number): number | undefined {
+  const wanted = Date.UTC(year, month - 1, day, hour, minute, 0);
+  let ts = wanted;
+  for (let pass = 0; pass < 2; pass++) ts += wanted - wallUtc(zoneParts(format, ts));
+  const actual = zoneParts(format, ts);
+  return actual.year === year && actual.month === month && actual.day === day && actual.hour === hour && actual.minute === minute ? Math.trunc(ts) : undefined;
+}
+
+/** Parse Claude's own rate-limit diagnostic wall clock in its reported IANA zone. */
+export function parseClaudeResetTime(text: string, now = Date.now()): number | undefined {
+  const match = claudeReset.exec(text);
+  if (!match?.groups) return undefined;
+  const { month, day, hour: hourText, minute: minuteText, ampm, tz } = match.groups;
+  const rawHour = Number(hourText), minute = minuteText === undefined ? 0 : Number(minuteText);
+  if (rawHour < 1 || rawHour > 12 || minute < 0 || minute > 59) return undefined;
+  const hour = rawHour % 12 + (ampm!.toLowerCase() === 'pm' ? 12 : 0);
+  let format: Intl.DateTimeFormat;
+  try {
+    format = zoneFormat(tz!);
+    format.format(now);
+  } catch {
+    return undefined;
+  }
+  const today = zoneParts(format, now);
+  let year = today.year, monthNumber = month ? monthIndex(month) + 1 : today.month, dayNumber = day ? Number(day) : today.day;
+  if (dayNumber < 1 || dayNumber > 31 || (month && monthNumber < 1)) return undefined;
+  let ts = zonedTimeUtc(format, year, monthNumber, dayNumber, hour, minute);
+  if (month) {
+    if (ts === undefined || ts < now - 180 * 86_400_000) ts = zonedTimeUtc(format, year + 1, monthNumber, dayNumber, hour, minute);
+  } else if (ts !== undefined && ts <= now) {
+    const next = new Date(Date.UTC(year, monthNumber - 1, dayNumber + 1));
+    ts = zonedTimeUtc(format, next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), hour, minute);
+  }
+  return ts !== undefined && ts > now ? ts : undefined;
 }
 
 function claudeFailure(frame: { api_error?: unknown; api_error_status?: unknown; error?: unknown; startup_failure_reason?: unknown }): TurnFailure | undefined {
@@ -63,7 +111,7 @@ function claudeFailure(frame: { api_error?: unknown; api_error_status?: unknown;
 }
 
 /** Turn one line of Claude's stream-json output into instance events. Kept apart from the process so it can be tested. */
-export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): InstanceEvent[] {
+export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now = Date.now()): InstanceEvent[] {
   const out: InstanceEvent[] = [];
   const reportModel = (model: string | undefined) => {
     if (line.parent_tool_use_id != null || !model || model === state.reportedModel) return;
@@ -90,13 +138,31 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): In
     message.streamed.set(index, block);
     write(message, type, delta);
   };
-  if (line.type === 'system' && line.subtype === 'init') {
+  if (line.type === 'rate_limit_event' && line.parent_tool_use_id == null) {
+    const info = line.rate_limit_info;
+    const reset = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.trunc(value * 1000) : undefined;
+    const resets: number[] = [];
+    if (info?.status === 'rejected') {
+      const at = reset(info.resetsAt);
+      if (at !== undefined) resets.push(at);
+    }
+    if (info?.unifiedWindows && typeof info.unifiedWindows === 'object') {
+      for (const window of Object.values(info.unifiedWindows) as any[]) {
+        const rejected = window?.status === 'rejected' || (typeof window?.utilization === 'number' && window.utilization >= 1);
+        const at = rejected ? reset(window?.resetsAt) : undefined;
+        if (at !== undefined) resets.push(at);
+      }
+    }
+    if (resets.length) state.retryAt = Math.max(...resets);
+    else if (info?.status === 'allowed') state.retryAt = undefined;
+  } else if (line.type === 'system' && line.subtype === 'init') {
     if (typeof line.session_id === 'string') out.push({ type: 'session', id: line.session_id });
     reportModel(reportedModel(line.model));
   } else if (line.type === 'stream_event' && line.parent_tool_use_id == null) {
     const event = line.event ?? {};
     if (event.type === 'message_start') {
       state.failure = undefined;
+      state.rateLimited = false;
       reportModel(reportedModel(event.message?.model));
       startMessage(event.message?.id);
       return out;
@@ -127,7 +193,10 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): In
       }
     }
   } else if (line.type === 'assistant') {
-    if (line.parent_tool_use_id == null) state.failure = claudeFailure(line);
+    if (line.parent_tool_use_id == null) {
+      state.failure = claudeFailure(line);
+      if (line.error === 'rate_limit') state.rateLimited = true;
+    }
     reportModel(reportedModel(line.message?.model));
     const id = line.message?.id;
     const message = line.parent_tool_use_id != null ? undefined
@@ -175,8 +244,12 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput): In
     const timedOut = line.terminal_reason === 'api_error' && line.api_error_status === null && line.result === 'Request timed out';
     const failure = failed ? (timedOut ? 'network' : claudeFailure(line) ?? state.failure) : undefined;
     const reason = line.result ?? (Array.isArray(line.errors) ? line.errors.join('\n') : line.subtype);
+    const rateLimited = line.error === 'rate_limit' || state.rateLimited === true;
+    const retryAt = failed && rateLimited
+      ? upstreamRetryAt(line, now) ?? state.retryAt ?? parseClaudeResetTime(String(reason ?? ''), now)
+      : undefined;
     out.push({ type: 'turn_end', turn, outcome: failed ? 'failed' : 'completed',
-      ...(failed ? { error: String(reason) } : {}), ...(failure ? { failure } : {}) });
+      ...(failed ? { error: String(reason) } : {}), ...(failure ? { failure } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
   }
   return out;
 }
@@ -288,11 +361,12 @@ function open(ctx: InstanceContext): Instance {
   let turn: string | undefined;
   let stopped = false;
 
-  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure) => {
+  const end = (outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
     if (!turn) return;
     const id = turn;
     turn = undefined;
-    ctx.emit({ type: 'turn_end', turn: id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}) });
+    ctx.emit({ type: 'turn_end', turn: id, outcome, ...(error ? { error } : {}), ...(failure ? { failure } : {}),
+        ...(retryAt !== undefined ? { retryAt } : {}) });
   };
 
   return {
@@ -339,7 +413,7 @@ function open(ctx: InstanceContext): Instance {
             if (event.type === 'turn_end') {
               if (turn === id) {
                 if (stopped) end('canceled');
-                else end(event.outcome, event.error, event.failure);
+                else end(event.outcome, event.error, event.failure, event.retryAt);
               }
             } else if (turn === id || event.type === 'session') {
               ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);

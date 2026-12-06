@@ -21,7 +21,7 @@ const mode = () => {
   return scenario.slice(0, -5);
 };
 const reason = {
-  account: 'Local fixture quota expired',
+  account: 'Local fixture quota expired', 'account-cooldown': 'Local fixture quota resets soon',
   network: 'API Error: Connection refused (ECONNREFUSED)',
   provider: 'Local fixture model unavailable',
   unknown: 'The words quota, network and 429 are in a diagnostic',
@@ -64,11 +64,14 @@ if (protocol === 'claude') {
     } else if (method === 'turn/start') {
       const kind = mode(), turnId = randomUUID();
       const codexErrorInfo = {
-        account: 'usageLimitExceeded', network: { httpConnectionFailed: { httpStatusCode: null } },
+        account: 'usageLimitExceeded', 'account-cooldown': 'usageLimitExceeded', network: { httpConnectionFailed: { httpStatusCode: null } },
         provider: 'modelNotFound', unknown: { responseTooManyFailedAttempts: { httpStatusCode: 429 } },
       };
       result({ turn: { id: turnId } });
       notify('turn/started', { threadId, turn: { id: turnId } });
+      if (kind === 'account-cooldown') notify('account/rateLimits/updated', { rateLimits: {
+        primary: { usedPercent: 100, resetsAt: (Date.now() + 60_000) / 1000 }, secondary: { usedPercent: 20, resetsAt: (Date.now() + 120_000) / 1000 },
+      } });
       notify('item/completed', { threadId, turnId,
         item: { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', text: kind === 'success' ? 'Local Codex finished' : 'Partial answer' } });
       notify('turn/completed', { threadId, turn: { id: turnId,
@@ -85,6 +88,7 @@ if (protocol === 'claude') {
       const kind = mode();
       if (kind === 'account') error(-32000, 'Authentication required');
       else if (kind === 'devin-rate-limit') error(-32011, 'You have reached the rate limit for this model.', { 'cognition.ai/errorKind': 'resource_exhausted', 'cognition.ai/retryable': true });
+      else if (kind === 'devin-rate-limit-cooldown') error(-32011, 'You have reached the rate limit for this model.', { 'cognition.ai/errorKind': 'resource_exhausted', 'cognition.ai/retryable': true, 'cognition.ai/resetAfterMs': 60_000 });
       else if (kind === 'devin-unavailable') error(-32010, 'You have reached the rate limit for this model. Please try again later or switch to a different model.', { 'cognition.ai/errorKind': 'unavailable', 'cognition.ai/retryable': true });
       else if (kind === 'devin-permission') error(-32011, 'Subscription required', { 'cognition.ai/errorKind': 'permission_denied' });
       else if (kind === 'devin-unknown') error(-32603, reason.unknown, { 'cognition.ai/errorKind': 'unknown' });

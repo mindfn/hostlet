@@ -1483,3 +1483,33 @@ test('a completed turn with no text, no actions and no NO_REPLY is finalized as 
   assert.equal(reply.terminal?.reason, '客户端这一轮没有产出任何内容');
   await t.close();
 });
+
+test('turn_end retryAt is validated once when the host persists the failed turn', async () => {
+  const retryAts = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1200];
+  const t = await testHost();
+  t.instances.registerAdapter('retry-at-probe', {
+    title: 'Retry At Probe',
+    applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
+    detect: async () => ({ installed: true }),
+    open: (ctx) => ({
+      start: async () => 'sess_retry_at',
+      send(input) {
+        const retryAt = retryAts.shift();
+        ctx.emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: 'quota exhausted', failure: 'account', ...(retryAt !== undefined ? { retryAt } : {}) });
+      },
+      answer() {},
+      interrupt: async () => {},
+      stop: async () => {},
+    }),
+  });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'retry-at-probe' });
+  const topic = t.topics.create({ title: 'retryAt validation' });
+  for (let index = 0; index < 5; index++) {
+    t.say(topic.id, `${mention('ann')} try ${index}`);
+    await until(() => t.a2a.turns(topic.id, { memberId: ann.id }).filter((turn) => turn.status === 'failed').length === index + 1, 'turn ' + index + ' to fail');
+  }
+  const turns = t.a2a.turns(topic.id, { memberId: ann.id }).slice().reverse();
+  assert.deepEqual(turns.map((turn) => turn.status), ['failed', 'failed', 'failed', 'failed', 'failed']);
+  assert.deepEqual(turns.map((turn) => turn.retryAt), [undefined, undefined, undefined, undefined, 1200]);
+  await t.close();
+});

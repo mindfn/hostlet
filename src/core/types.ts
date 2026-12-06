@@ -328,10 +328,12 @@ export type TurnFailure = 'network' | 'account' | 'provider';
 /** An adapter can report the same failure when opening a session as at turn end. */
 export class TurnFailureError extends Error {
   readonly failure: TurnFailure;
+  readonly retryAt?: number;
 
-  constructor(failure: TurnFailure, cause: Error) {
+  constructor(failure: TurnFailure, cause: Error, retryAt?: number) {
     super(cause.message, { cause });
     this.failure = failure;
+    this.retryAt = retryAt;
   }
 }
 
@@ -353,7 +355,7 @@ export type InstanceEvent =
   | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean }
   | { type: 'ask'; turn: string; askId: string; title: string; options: AskOption[]; details?: Pick<CardItem, 'fields' | 'code'> }
   | { type: 'usage'; turn?: string; usage: Usage }
-  | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure }
+  | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure; retryAt?: number }
   | { type: 'session'; id: string }
   | { type: 'exit'; reason: string };
 
