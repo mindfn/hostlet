@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxboq03u7ac9e826",
+  "plan": "plan_mxbobkkwef7a4eed",
+  "commit": "c2c2762f0edba43776de28b10949dfc0d6053b8b",
+  "intent": "4ad320f986638781085f306c",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796552650559,
+      "turnId": "turn_mxboq0ki12f4a035",
+      "approved": true,
+      "text": "独立复核通过。按字段语义签名（available、statusCall.path、actions id）触发状态读取，由当前 op.request 单一来源驱动 busy 并在替换、重置、失败、轮询取消路径下不残留锁死；已独立复跑 console-navigation 273/273、typecheck 及三组边界反例（statusCall 500 不循环、轮询在途点击取消中止旧轮询且不误报超时、非状态动作在途短暂不可用不中断且持续不可用恢复后重读一次），随后在最新 main 执行 merge-loop 全量合入门禁并合入。",
+      "values": {
+        "tests": "passed",
+        "highlight": "用单一 op.request 对象替代脆弱的 op.busy 标志并结合字段语义签名与 isCurrent 校验，彻底消除统一配置重渲染下的请求风暴与并发状态残留。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1371",
+    "ℹ pass 1370",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
