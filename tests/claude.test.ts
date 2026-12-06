@@ -122,12 +122,7 @@ test('a resumed Claude session renders the opening of its turn where the CLI wou
   assert.equal(args[args.indexOf('--append-system-prompt') + 1], 'opening');
   assert.deepEqual(opening(false), opening(true).filter((arg, i, all) => arg !== '--system-prompt-snapshot' && all[i - 1] !== '--system-prompt-snapshot'),
     'an earlier CLI is started exactly as before');
-  const cleared = opening(true, '');
-  assert.equal(cleared[cleared.indexOf('--system-prompt-snapshot') + 1], 'off',
-    'a resumed session is told not to reuse a recorded opening even when nothing is appended now');
-  assert.ok(!cleared.includes('--append-system-prompt'), 'an empty opening appends nothing');
-  const freshEmpty = claudeArgs({ cwd: '/work', sessionId: '', options: {}, mcpServers: [], systemPrompt: '', freshPrompt: true });
-  assert.ok(!freshEmpty.includes('--system-prompt-snapshot'), 'a new session with no opening has nothing to clear');
+  assert.ok(!opening(true, '').includes('--system-prompt-snapshot'), 'without a host opening the CLI keeps its own prompt');
 });
 
 test('the opening names the common tools of the mounted servers so a deferred session loads them first', () => {
@@ -150,4 +145,12 @@ test('the opening names the common tools of the mounted servers so a deferred se
   assert.ok(appended.startsWith('opening\n\n常用工具'), 'the session still gets the host opening, then the tool line');
   assert.ok(appended.includes('select:mcp__hostlet__post_to_topic'));
   assert.equal(args[args.indexOf('--system-prompt-snapshot') + 1], 'off', 'the appended opening is rendered, not kept from an old snapshot');
+
+  const hintedOnly = claudeArgs({
+    cwd: '/work', sessionId: 's-1', options: {}, systemPrompt: '', freshPrompt: true,
+    mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/hostlet' }],
+  });
+  assert.equal(hintedOnly[hintedOnly.indexOf('--system-prompt-snapshot') + 1], 'off',
+    'the tool line alone is an opening, so the switch still follows it');
+  assert.ok(hintedOnly[hintedOnly.indexOf('--append-system-prompt') + 1].startsWith('常用工具'));
 });

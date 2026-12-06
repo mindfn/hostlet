@@ -7,7 +7,7 @@ import type { InstanceEvent, Member, StartInput } from '../src/core/types.ts';
 import { claudeAdapter } from '../src/plugins/adapter-claude/index.ts';
 
 const fixture = `
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 const [log, snapshot, ...args] = process.argv.slice(2);
 if (args.includes('--help')) {
   process.stdout.write('Usage: claude [options]\\n  --system-prompt-snapshot <on|off>\\n');
@@ -20,7 +20,8 @@ const off = value('--system-prompt-snapshot') === 'off';
 const resumed = args.includes('--resume');
 const previous = existsSync(snapshot) ? readFileSync(snapshot, 'utf8') : null;
 let effective;
-if (!off && resumed && previous !== null) effective = previous;
+if (off) { effective = append; if (previous !== null) rmSync(snapshot, { force: true }); }
+else if (resumed && previous !== null) effective = previous;
 else { effective = append; writeFileSync(snapshot, append); }
 const match = /ToolSearch\\("select:([^"]+)"\\)/.exec(effective);
 appendFileSync(log, JSON.stringify({ off, resumed, session: value('--resume') ?? null,
@@ -74,7 +75,7 @@ test('a resumed session drops tools of servers that are no longer mounted, even 
 
   const turns = readFileSync(log, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
   assert.deepEqual(turns.map((turn) => turn.tools), [7, 4, 0], 'the system prompt follows the mounted servers, not a snapshot from the first turn');
-  assert.deepEqual(turns.map((turn) => turn.off), [true, true, true], 'every turn renders the opening it is given');
+  assert.deepEqual(turns.map((turn) => turn.off), [true, true, false], 'the switch follows the opening; the emptied turn only resumes');
   assert.deepEqual(turns.map((turn) => turn.resumed), [false, true, true], 'later turns continue the same session');
   assert.deepEqual(turns.slice(1).map((turn) => turn.session), [sessionId, sessionId]);
   assert.deepEqual(ended, ['completed', 'completed', 'completed']);

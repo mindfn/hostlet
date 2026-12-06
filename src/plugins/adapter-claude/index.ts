@@ -274,7 +274,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
     ...(model ? ['--model', model] : []),
     ...allowed.flatMap((dir) => ['--add-dir', dir]),
     ...(mayUse.length ? ['--allowedTools', ...mayUse] : []),
-    ...(freshPrompt && (opening || sessionId) ? ['--system-prompt-snapshot', 'off'] : []),
+    ...(opening && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
     ...(opening ? ['--append-system-prompt', opening] : []),
     ...(Object.keys(servers).length ? ['--mcp-config', JSON.stringify({ mcpServers: servers })] : []),
   ];
@@ -303,9 +303,9 @@ function open(ctx: InstanceContext): Instance {
       if (input.key) keyedModel(input.options, ctx.member.name);
       setup = input;
       sessionId = input.sessionId ?? '';
-      // Probe by the opening the CLI is actually given, not only the host's text: the tool line can stand alone,
-      // and a resumed session with no opening still needs the switch to stop reusing a recorded one.
-      fresh = (!!openingText(input.systemPrompt, input.mcpServers) || !!input.sessionId)
+      // Probe by the opening the CLI is actually given, not only the host's text: the tool line can stand alone.
+      // Passing the switch stays tied to that opening, so a session with no opening of its own keeps what it recorded.
+      fresh = !!openingText(input.systemPrompt, input.mcpServers)
         && await takesFreshPrompt(commandLine(input.options.command, claudeAdapter.command!), input.cwd, ctx.member, claudeEnv(input));
       return sessionId;
     },
