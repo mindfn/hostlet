@@ -8,7 +8,7 @@ export { archiveMetadata, archivePath, extractTarGz, stripArchiveRoot } from '..
 export { dirVersion, fileVersion, measureEntry, measureTree } from '../core/disk-usage.ts';
 export type { MeasuredEntry, TreeUsage } from '../core/disk-usage.ts';
 export { writeDocuments } from '../core/documents.ts';
-export { ArgsError, HttpError, HANDLED, operationErrorText, sendUserFile } from '../core/entry.ts';
+export { ArgsError, HttpError, HANDLED, OperationReceiptError, operationErrorCause, operationErrorText, sendUserFile } from '../core/entry.ts';
 export { defaultI18n, ljoin, ltext } from '../core/i18n.ts';
 export { OWNER_ID } from '../core/members.ts';
 export { referenceMark, withFiles } from '../core/messages.ts';

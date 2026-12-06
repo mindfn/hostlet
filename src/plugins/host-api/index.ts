@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput, object, operationErrorText, OWNER_ID } from 'hostlet/sdk';
+import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput, object, OperationReceiptError, operationErrorCause, operationErrorText, OWNER_ID } from 'hostlet/sdk';
 import type {
   Answered, Caller, Card, CardAnswer, CardItem, CardResult, Entry, FromSchema, Home, InputValues, Message, Plugin, PreparedOp, Schema, Tool,
 } from 'hostlet/sdk';
@@ -293,8 +293,13 @@ export default function hostApiPlugin(home: Home): Plugin {
           // Said so that it need not ask again: no such name, what there is; wrong arguments, what it takes. Anything
           // else (not for members, cannot be done now) is said by whoever refused.
           const op = entry.ops(caller.topicId).ops.find((one) => one.name === name);
-          if (!op && !(error instanceof HttpError && error.status === 403)) find(name, caller.topicId);
-          throw op && error instanceof ArgsError ? new Error(`${operationErrorText(error)}\n${describe(op)}`) : error;
+          const original = operationErrorCause(error);
+          if (!op && !(original instanceof HttpError && original.status === 403)) find(name, caller.topicId);
+          if (op && original instanceof ArgsError) {
+            const diagnosed = new Error(`${operationErrorText(original)}\n${describe(op)}`);
+            throw error instanceof OperationReceiptError ? new OperationReceiptError(diagnosed, error.suffix) : diagnosed;
+          }
+          throw error;
         }
       },
     });

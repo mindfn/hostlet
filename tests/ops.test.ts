@@ -4,7 +4,7 @@ import { createServer, request } from 'node:http';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
-import { HANDLED } from '../src/core/entry.ts';
+import { HANDLED, HttpError, OperationReceiptError, operationErrorText } from '../src/core/entry.ts';
 import { check, httpArgs, memberInput, object, type Schema } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
@@ -2284,6 +2284,19 @@ test('owner inputs use the MCP credential store and optional edits keep the orig
 test('members can reload a running plugin directly, and core or stopped plugins are refused', async () => {
   const t = await approvalHost();
   const runtime = t.host.runtime;
+  const missing = await t.invoke('host.plugin_reload', {});
+  assert.equal(missing.isError, true);
+  assert.match(missing.text, /缺少 name/);
+  assert.match(missing.text, /插件的名字（host\.plugins 里列的）/);
+  assert.match(missing.text, /\/api\/plugins\/:name\/reload/);
+  assert.ok(missing.text.indexOf('参数（JSON Schema）') < missing.text.indexOf('核心提交：'), missing.text);
+  const reach = new HttpError(403, 'outside', {
+    kind: 'topic_reach', op: 'host.plugin_reload', target: { id: 'top_other', title: 'Other' }, needsApproval: true,
+  });
+  const guided = operationErrorText(new OperationReceiptError(reach, '核心状态'));
+  assert.match(guided, /why/);
+  assert.match(guided, /post_to_topic/);
+  assert.ok(guided.endsWith('\n核心状态'), guided);
   let reads = 0;
   let starts = 0;
   let failure: Error | undefined;
@@ -2312,7 +2325,8 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   assert.equal((await fetch(`${t.host.url}/api/keep-during-reload`)).status, 200);
   undo();
   assert.deepEqual([reads, starts], [3, 4]);
-  const shared = new Error('shared reload failure');
+  const shared = new DOMException('shared reload failure', 'AbortError');
+  Object.freeze(shared);
   failure = shared;
   const withoutQueue = await t.invoke('host.plugin_reload', args);
   assert.equal(withoutQueue.isError, true);
@@ -2324,13 +2338,26 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   assert.match(withQueue.text, /重启已排队（未生效）/);
   assert.doesNotMatch(withQueue.text, /重启未排队/);
   assert.equal(shared.message, 'shared reload failure');
+  const httpFailure = await reload();
+  assert.equal(httpFailure.status, 500);
+  const httpText = (await httpFailure.json()).error as string;
+  assert.match(httpText, /shared reload failure/);
+  assert.match(httpText, /重启已排队（未生效）/);
+  assert.doesNotMatch(httpText, /only a getter/);
+  await assert.rejects(runtime.get('entry').invoke('host.plugin_reload', args), (error) => error === shared);
+  const frozen = Object.freeze(new Error('frozen plain plugin failure'));
+  failure = frozen;
+  const frozenHttp = await reload();
+  assert.equal(frozenHttp.status, 500);
+  assert.match((await frozenHttp.json()).error, /frozen plain plugin failure/);
+  await assert.rejects(runtime.get('entry').invoke('host.plugin_reload', args), (error) => error === frozen);
   const core = await t.invoke('host.plugin_reload', { name: 'entry' });
   assert.equal(core.isError, true);
   assert.match(core.text, /core plugin/);
   assert.equal((await t.post('/api/plugins/reload-demo/switch', { action: 'disable' })).status, 200);
   assert.equal((await t.invoke('host.plugin_reload', args)).isError, true);
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), [plugin.name]);
-  assert.deepEqual([reads, starts], [5, 4]);
+  assert.deepEqual([reads, starts], [9, 4]);
   assert.deepEqual(t.pending(), []);
   await t.close();
 });

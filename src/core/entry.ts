@@ -45,6 +45,19 @@ export class ArgsError extends HttpError {
   }
 }
 
+export class OperationReceiptError extends Error {
+  readonly original: unknown;
+  readonly suffix: string;
+  constructor(original: unknown, suffix: string) {
+    super(errorText(original), { cause: original });
+    this.original = original;
+    this.suffix = suffix;
+  }
+}
+
+export const operationErrorCause = (error: unknown): unknown =>
+  error instanceof OperationReceiptError ? error.original : error;
+
 /** Who asks for an operation: a member in a topic (known by the token its tools carry), or a person (neither). */
 export interface Caller {
   member?: Member;
@@ -152,6 +165,8 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
   run(args: OpInput<I>, caller: Caller): unknown;
   /** How the result is said to a member. Without it a member is given the result as JSON. */
   text?(result: any, args: OpInput<I>, caller: Caller): string | Promise<string>;
+  /** Text appended after the normal error diagnostics for members and HTTP; `invoke` still throws the original error. */
+  errorSuffix?(error: unknown): string | Promise<string>;
 }
 
 type OpInput<I extends Schema> = Schema extends I ? any : FromSchema<I>;
@@ -741,6 +756,12 @@ export function entryPlugin(home: Home): Plugin {
             const args = httpArgs(op.input, params, query, body);
             return await invoke(op.name, memberArgs(op.input, args, (ref) => ctx.get('members').resolve(ref)?.id ?? ref));
           } catch (error) {
+            if (op.errorSuffix) {
+              const status = error instanceof HttpError ? error.status : 500;
+              const message = `${errorText(error)}\n${await op.errorSuffix(error)}`;
+              throw new HttpError(status, message, error instanceof HttpError ? error.detail : undefined,
+                error instanceof HttpError ? error.i18n : undefined);
+            }
             throw said(error) ? new HttpError(400, error.message) : error;
           }
         }, { localPage: op.localPage, maxBody: op.maxBody, workload: op.workload });
@@ -786,14 +807,20 @@ export function entryPlugin(home: Home): Plugin {
         prepare,
         invoke,
         async say(name, args, caller, opts) {
-          const { op, args: full, result, pending } = await call(name, args, caller, opts);
-          if (pending) return result;
-          if (op.text) return op.text(result, full, caller);
-          if (result == null) return '做了。';
-          // A member knows members by their @ names: what is a member's id in the result is said as that.
-          const handles = new Map(allMembers().map(({ id, handle }) => [id, `@${handle}`]));
-          const show = (value: unknown) => (typeof value === 'string' ? handles.get(value) ?? value : value);
-          return typeof result === 'string' ? show(result) : JSON.stringify(result, (_key, value) => show(value), 2);
+          try {
+            const { op, args: full, result, pending } = await call(name, args, caller, opts);
+            if (pending) return result;
+            if (op.text) return op.text(result, full, caller);
+            if (result == null) return '做了。';
+            // A member knows members by their @ names: what is a member's id in the result is said as that.
+            const handles = new Map(allMembers().map(({ id, handle }) => [id, `@${handle}`]));
+            const show = (value: unknown) => (typeof value === 'string' ? handles.get(value) ?? value : value);
+            return typeof result === 'string' ? show(result) : JSON.stringify(result, (_key, value) => show(value), 2);
+          } catch (error) {
+            const op = table.get(name);
+            if (op?.errorSuffix) throw new OperationReceiptError(error, await op.errorSuffix(error));
+            throw error;
+          }
         },
         ops: (topicId) => ({
           groups: [...groups].map(([name, about]) => ({ name, about })),
@@ -891,6 +918,7 @@ async function readBody(raw: IncomingMessage, limit = MAX_BODY): Promise<unknown
 
 /** Give an MCP caller a tool it can use to act on the host's refusal. */
 export function operationErrorText(error: unknown): string {
+  if (error instanceof OperationReceiptError) return `${operationErrorText(error.original)}\n${error.suffix}`;
   const message = errorText(error);
   const detail = error instanceof HttpError ? error.detail : undefined;
   if (!detail) return message;

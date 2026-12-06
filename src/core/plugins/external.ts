@@ -587,7 +587,8 @@ export function pluginPackages(home: Home, runtime: Runtime) {
   async function reload(name: string) {
     const before = runtime.list().find((plugin) => plugin.name === name);
     if (!before) throw new HttpError(404, `没有这个插件：${name}`);
-    if (before.state !== 'started') throw new Error(`${name} 现在没在运行（${before.state}），重新读不了：要启用它用 host.plugin_switch`);
+    if (before.core) throw new HttpError(400, `core plugin cannot be switched off: ${name}`);
+    if (before.state !== 'started') throw new HttpError(400, `${name} 现在没在运行（${before.state}），重新读不了：要启用它用 host.plugin_switch`);
     await runtime.reload(name);
     runtime.emit('plugin.changed', { name, kind: 'reloaded' });
     return runtime.list().filter((plugin) => plugin.name === name);
@@ -875,21 +876,12 @@ export function pluginPackages(home: Home, runtime: Runtime) {
         name: 'host.plugin_reload', about: '重新读取在运行的插件代码并重启该插件，给出它现在的状态。此操作适用于内置和外部插件。',
         input: pluginName,
         http: ['POST', '/api/plugins/:name/reload'], agent: true,
-        async run({ name }) {
-          try {
-            return await changePlugin(() => reload(name));
-          } catch (error) {
-            const status = await coreStatus();
-            if (error instanceof Error) {
-              const receipt = Object.create(Object.getPrototypeOf(error), Object.getOwnPropertyDescriptors(error)) as Error;
-              receipt.message = `${error.message}\n${status}`;
-              throw receipt;
-            }
-            throw new Error(`${errorText(error)}\n${status}`);
-          }
-        },
+        run: ({ name }) => changePlugin(() => reload(name)),
         async text(plugins) {
           return `${JSON.stringify(plugins)}\n${await coreStatus()}`;
+        },
+        async errorSuffix() {
+          return await coreStatus();
         },
       }));
       ctx.effect(entry.op({

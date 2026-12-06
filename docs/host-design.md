@@ -722,7 +722,7 @@ manager.stop(scope, { force })
 
 ### 9.1 从里面重启宿主
 
-宿主核心、运行时、SDK 和共享代码经整机重启重新加载。运行中的非核心插件用 `host.plugin_reload` 读取包内代码，控制台静态文件随页面刷新生效。成员的热载成功或失败回执都追加一行核心状态：进程启动提交、当前磁盘提交、重启是否已排队（未生效）；未排队且确有核心差异时也明确标出尚未生效。安装包读取自身 `package.json` 版本，不读外层项目的 Git。核心通过 `host.restart_pending` 钩子读取 `{ queued, coreChanged }`，队列和按实际加载范围判定核心差异都仍由重启能力提供方拥有。失败回执按调用新建错误对象，不改共享 `Error`；启动时有未提交改动而无法确认新增核心差异时，不追加告警。Umbra (@kimi)
+宿主核心、运行时、SDK 和共享代码经整机重启重新加载。运行中的非核心插件用 `host.plugin_reload` 读取包内代码，控制台静态文件随页面刷新生效。成员的热载成功或失败回执都追加一行核心状态：进程启动提交、当前磁盘提交、重启是否已排队（未生效）；未排队且确有核心差异时也明确标出尚未生效。安装包读取自身 `package.json` 版本，不读外层项目的 Git。核心通过 `host.restart_pending` 钩子读取 `{ queued, coreChanged }`，队列和按实际加载范围判定核心差异都仍由重启能力提供方拥有。失败回执先保留成员原有的参数 Schema、路由与 `topic_reach` 指引，再按操作声明的 `errorSuffix` 追加状态，直接 `invoke` 仍抛原异常，HTTP 沿用原状态码；启动时有未提交改动而无法确认新增核心差异时，不追加告警。Umbra (@kimi)
 
 - 源码的 `npm start` 和全局安装的 `hostlet` 共用 `bin/hostlet.js`。这个父进程启动宿主，子进程以 75 退出时重新拉起。只有经此父进程启动的宿主接受自重启。发行包使用 `dist/main.js`。重启回执在源码仓库标识 Git 修订，在安装目录读取 `package.json` 的版本。
 - 成员发起 `host.restart` 时，干净的源码启动提交可比较，就按它和当前磁盘的 Git 差异判定。差异只涉及运行中的可重载内置插件、静态控制台、测试或文档时，在预检和入队前返回对应的插件重载与刷新方式。空差异也在这里返回。插件目录取自启动提交的内置清单，核心或共享路径（包括宿主导入的 `console/sdk-browser/`）进入原重启流程。机主操作、已登记的目录迁移、带未提交改动的启动及版本不可比的安装按原流程预检。
@@ -741,10 +741,10 @@ manager.stop(scope, { force })
 
 ### 9.2 宿主的接口：声明一次
 
-宿主能被要求做的一件事是一个**操作**，只声明一次：`entry.op({ name, about, input, http, agent, approval, topic, reach, named, tool, run, text })`。控制台用的 HTTP 路由、成员看到和能调的、文档，都从这一份出。 各模块声明自己负责的操作。一个分组可以收录由不同模块登记的操作。参数类型从输入 Schema 推导。已有公开 Schema 的数据类型也从同一份声明推导。
+宿主能被要求做的一件事是一个**操作**，只声明一次：`entry.op({ name, about, input, http, agent, approval, topic, reach, named, tool, run, text, errorSuffix })`。控制台用的 HTTP 路由、成员看到和能调的、文档，都从这一份出。 各模块声明自己负责的操作。一个分组可以收录由不同模块登记的操作。参数类型从输入 Schema 推导。已有公开 Schema 的数据类型也从同一份声明推导。
 
 - **名字和组**：`组.接口`（`host.restart`）。组先用 `entry.group(name, about)` 声明。插件卸载时它声明的操作和组跟着撤掉。
-- **一个入口**：`entry.invoke(name, args, caller)`——调用者能不能调 → 按 `input` 校验 → `run(args, caller)`。HTTP 进来的请求把路径参数、地址里 `?` 后面的（按声明转成数字、布尔）和 JSON body 合成 `args` 再走它；成员的工具 `host_invoke` 直接调它，不绕 HTTP。实现只有 `run` 一份；`text` 只管把结果怎么说给成员（没有就给 JSON）。
+- **一个入口**：`entry.invoke(name, args, caller)`——调用者能不能调 → 按 `input` 校验 → `run(args, caller)`。HTTP 进来的请求把路径参数、地址里 `?` 后面的（按声明转成数字、布尔）和 JSON body 合成 `args` 再走它；成员的工具 `host_invoke` 直接调它，不绕 HTTP。实现只有 `run` 一份；`text` 只管把结果怎么说给成员（没有就给 JSON），可选 `errorSuffix` 只在成员与 HTTP 出口于原有失败诊断后追加正文，直接 `invoke` 仍抛原异常；声明它的操作把已知请求错误表达为 `HttpError`，其余异常按 500 处理。Umbra (@kimi)
 - **校验是真的**：`input` 是 JSON Schema 的一小部分（`type`、`properties`、`required`、`anyOf`、`enum`、`items`、`additionalProperties: false`），宿主自己查，不带依赖。声明里没写的字段被拒绝。新增与修改共用的操作（如 `members.save`、`keys.save`）用 `anyOf` 声明统一契约：无 `id` 时按新建校验完整必填项；有 `id` 时走增量 PATCH 合并（未传字段保留原值、显式 `null` 清空可选字段、仅传 `id` 的空 PATCH 直接 no-op 返回原记录）。
 - **报错**：参数不对、`run` 抛出普通的 `Error`（“这件事现在做不了”，用话说的）是 400；`HttpError` 照它的状态码；别的是 bug，500 并记日志。
 - **谁在调**：`caller` 有 `member` 和 `topicId` 就是那个主题里的那个成员，没有就是人。成员的调用都经 MCP 来，宿主凭它带的令牌认（§6.6），不靠它自己说。人是控制台的页面：**改动宿主的请求（`/api/` 下非 GET）必须带宿主自己的 `Origin`**（`127.0.0.1` / `localhost` 加端口，或配置的监听地址），否则 403——浏览器对自己页面发的这类请求都带它，别的网页让浏览器发来的带的是别的站。**所有请求的 `Host` 也必须是宿主自己的地址**（一个只是解析到本机的域名不算）。读（GET）不查 `Origin`。成员有 shell，自己给 curl 加一个 `Origin` 就能冒充人：宿主递给它的每条路都带身份，但这不是沙箱（和密钥的边界同一个态度）。
