@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxbel8hb274df9c3",
+  "plan": "plan_mxanq62x82d21dbb",
+  "commit": "7ad8a7af722c1883272bb627efc2c8b809cbd115",
+  "intent": "ae94dbff2a8ae51b78f3d3ad",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796535130368,
+      "turnId": "turn_mxbel8qv37149ba7",
+      "approved": true,
+      "text": "通过 7ad8a7af。独立复跑前四轮用例，成员漏传 name 时收到完整 Schema 和路由，403 时保留 why/post_to_topic 指引，两种回执末尾均只有一行当前状态。取消加载、只读错误、409、安装包版本切换、文档差异和连续重启也通过。直接 invoke 保留原异常，HTTP 保留原状态和国际化字段。核对候选全量日志，macOS 宿主 1345 通过、1 项 Windows 专项跳过，SDK 8/8。",
+      "values": {
+        "tests": "passed",
+        "highlight": "在已有错误诊断后追加状态，同时保留成员的纠错指引和插件抛出的原异常。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1346",
+    "ℹ pass 1345",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
