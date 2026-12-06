@@ -315,7 +315,10 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
     }
     if (command === '!acp-no-reply' || command === '!acp-no-terminal') {
       update(sessionId, 'agent_message_chunk', 'NO_REPLY');
-      if (command === '!acp-no-terminal') await new Promise<void>(() => {});
+      if (command === '!acp-no-terminal') {
+        usageUpdate(sessionId, { used: 1, size: 2000 });
+        await new Promise<void>(() => {});
+      }
       return { stopReason: 'end_turn' };
     }
     if (text.includes('!slow')) await new Promise((resolve) => setTimeout(resolve, 400));
