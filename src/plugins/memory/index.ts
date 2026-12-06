@@ -11,7 +11,6 @@ import type {
 import { createCorpus, whereOf } from './corpus.ts';
 import { engineCapabilities } from './capabilities.ts';
 import type { CorpusChange } from './corpus.ts';
-import { CANDIDATE_LIMIT } from './engines/search.ts';
 import { registerFtsTree } from './engines/fts-tree.ts';
 import { NoteStore } from './notes.ts';
 
@@ -296,14 +295,12 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           ({ ...await corpus.searchExact(query, filters), degraded: reason });
         if (busy) return fallback('busy');
         if (filters.authorId !== undefined && !engine.supportsAuthor) return fallback('author');
-        let result;
         try {
-          result = await engine.search(query, filters);
+          return await engine.search(query, filters);
         } catch (error) {
           if (!connectionError(error)) throw error;
           return fallback('connection');
         }
-        return result.by !== 'exact' && result.total > CANDIDATE_LIMIT ? fallback('broad') : result;
       }
 
       const service: MemoryService = {

@@ -808,6 +808,7 @@ test('member author and topic filters apply before ranking, including an explici
   const bob = t.members.save({ name: 'Same Name', handle: 'bob', adapter: 'echo' });
   const from = (id: string) => ({ kind: 'member' as const, id });
   const own = t.messages.publish({ topicId: child.id, from: from(ann.id), content: 'Needle author history' });
+  const reply = t.messages.publish({ topicId: child.id, from: from(bob.id), thread: own.id, replyTo: own.id, content: 'Only a graph neighbor' });
   const outside = t.messages.publish({ topicId: root.id, from: from(ann.id), content: 'Needle elsewhere' });
   for (let i = 0; i < 25; i++) {
     t.messages.publish({ topicId: child.id, from: from(bob.id), content: `Needle Needle mentions @ann ${i}` });
@@ -823,6 +824,9 @@ test('member author and topic filters apply before ranking, including an explici
   assert.match(await call({ query: 'Needle', author: '@ann' }), /共 2 条/);
   assert.match(await call({ author: '@ann', topicId: child.id }), new RegExp(own.id));
   assert.match(await call({ query: own.id, author: '@bob' }), /共 0 条/);
+  const graphQuery = { topicId: child.id, mode: 'graph', kinds: 'message' };
+  assert.ok((await search(t, 'history', graphQuery)).hits.some(h => h.id === reply.id), 'the unfiltered graph follows the reply edge');
+  assert.deepEqual((await search(t, 'history', { ...graphQuery, author: '@ann' })).hits.map(h => h.id), [own.id]);
   const externalTopic = await search(t, 'Needle', { author: '@ann', topicId: child.id, scope: 'all' });
   assert.deepEqual(externalTopic.hits.map(h => h.id), [own.id]);
   assert.equal((await search(t, child.id, { author: '@ann' })).total, 0);
@@ -844,7 +848,18 @@ test('a broad tree recall falls back before graph ranking and finds an old liter
   test.after(() => t.close());
   const topic = t.topics.create({ title: 'Broad corpus' });
   const old = t.messages.publish({ topicId: topic.id, from: owner, content: 'common rarephrase' });
-  for (let i = 0; i < 515; i++) t.messages.publish({ topicId: topic.id, from: owner, content: `common only ${i}` });
+  for (let i = 0; i < 515; i++) {
+    t.messages.publish({ topicId: topic.id, from: owner, content: `common only ${i} ${i < 507 ? 'graphbudget' : ''}` });
+  }
+  for (let i = 0; i < 4; i++) {
+    const seed = t.messages.publish({ topicId: topic.id, from: owner, content: 'graphbudget graphbudget graphbudget' });
+    t.messages.publish({ topicId: topic.id, from: owner, replyTo: seed.id, thread: seed.id, content: 'Linked evidence' });
+  }
+  const lexical = await search(t, 'graphbudget', { topicId: topic.id, kinds: 'message', mode: 'lexical' });
+  assert.equal(lexical.total, 511);
+  const graph = await search(t, 'graphbudget', { topicId: topic.id, kinds: 'message', mode: 'graph' });
+  assert.equal(graph.by, 'graph');
+  assert.ok(graph.total > 512, 'ranked graph neighbors may take the total past the seed budget');
   const result = await search(t, 'COMMON RAREPHRASE', { topicId: topic.id, kinds: 'message' });
   assert.equal(result.degraded, 'broad');
   assert.equal(result.by, 'exact');
@@ -861,16 +876,18 @@ test('legacy engines retain author and scope on exact fallback, queue pressure a
   const release = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
   let calls = 0;
+  let ranked: MemoryDoc[] = [];
   const engine: MemoryEngine = {
     id: 'remote', title: 'Remote', about: 'Search fixture', open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
-    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {}, modes: () => [{ id: 'remote', label: 'Remote' }],
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {}, modes: () => ['remote', 'semantic', 'timeline'].map(id => ({ id, label: id })),
     status: () => ({ state: 'ready', label: 'Ready' }),
-    async search(q) {
+    async search(q, opts) {
       calls++;
       if (q === 'hold') { entered.resolve(); await release.promise; }
       if (q === 'drop') throw new TypeError('fetch failed', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
       if (q === 'broken') throw new Error('bad index');
-      return { by: 'remote', total: q === 'large' ? 15000 : 0, hits: [] };
+      if (opts.mode === 'semantic' || opts.mode === 'timeline') return { by: opts.mode, total: 15000, hits: ranked };
+      return { by: 'remote', total: 0, hits: [] };
     },
   };
   const t = await testHost(undefined, [{ name: 'remote-fixture', needs: ['memory'], start(ctx) { ctx.get('memory').registerEngine(ctx, engine); } }]);
@@ -880,7 +897,7 @@ test('legacy engines retain author and scope on exact fallback, queue pressure a
   const elsewhere = t.topics.create({ title: 'Outside' });
   const alice = t.members.save({ name: 'Alice', handle: 'alice', adapter: 'echo' });
   const msg = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: alice.id }, content: 'drop large kept' });
-  t.messages.publish({ topicId: topic.id, from: owner, content: 'kept @alice' });
+  const mention = t.messages.publish({ topicId: topic.id, from: owner, content: 'kept @alice' });
   t.messages.publish({ topicId: elsewhere.id, from: owner, content: 'drop large kept' });
   await json(t, '/api/memory/engine', 'POST', { id: 'remote' });
   const opts = { topicId: topic.id, kinds: ['message' as const] };
@@ -889,12 +906,18 @@ test('legacy engines retain author and scope on exact fallback, queue pressure a
   assert.equal(auth.degraded, 'author');
   assert.deepEqual(auth.hits.map(h => h.id), [msg.id]);
   assert.equal((await memory.search(msg.id, { ...opts, author: 'owner' })).total, 0);
-  for (const [query, reason] of [['large', 'broad'], ['drop', 'connection']] as const) {
-    const r = await memory.search(query, opts);
-    assert.equal(r.degraded, reason);
-    assert.equal(r.by, 'exact');
-    assert.deepEqual(r.hits.map(h => h.id), [msg.id]);
+  ranked = [(await memory.get(mention.id))!, (await memory.get(msg.id))!];
+  for (const [mode, query] of [['semantic', 'a different wording'], ['timeline', '*']] as const) {
+    const result = await memory.search(query, { ...opts, mode });
+    assert.equal(result.by, mode);
+    assert.equal(result.degraded, undefined);
+    assert.equal(result.total, 15000);
+    assert.deepEqual(result.hits.map(h => h.id), [mention.id, msg.id]);
   }
+  const disconnected = await memory.search('drop', opts);
+  assert.equal(disconnected.degraded, 'connection');
+  assert.equal(disconnected.by, 'exact');
+  assert.deepEqual(disconnected.hits.map(h => h.id), [msg.id]);
   assert.equal((await memory.search('drop', { ...opts, until: '2000-01-01' })).total, 0);
   await assert.rejects(memory.search('broken'), /bad index/);
 
