@@ -251,14 +251,18 @@ export function pluginPackages(home: Home, runtime: Runtime) {
    * working tree had other changes too), and is unknown (null) when it cannot be told.
    */
   const loadedCode = new Map<string, string | null>();
-  const codeNow = () => {
+  const coreCommitNow = () => {
     try {
       const git = (...args: string[]) => execFileSync('git', ['-C', builtinRoot, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
       const head = git('rev-parse', '--short', 'HEAD');
-      return head && (git('status', '--porcelain') ? `${head}+changes@${Date.now()}` : head);
+      return head && `${head}${git('status', '--porcelain') ? '+changes' : ''}`;
     } catch {
       return undefined;
     }
+  };
+  const codeNow = () => {
+    const commit = coreCommitNow();
+    return commit?.includes('+changes') ? commit.replace('+changes', `+changes@${Date.now()}`) : commit;
   };
 
   const iconFileOf = (rawIcon: string | undefined): string | undefined =>
@@ -861,6 +865,14 @@ export function pluginPackages(home: Home, runtime: Runtime) {
         input: pluginName,
         http: ['POST', '/api/plugins/:name/reload'], agent: true,
         run: ({ name }) => changePlugin(() => reload(name)),
+        async text(plugins) {
+          const running = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : undefined;
+          const disk = coreCommitNow();
+          const queued = (await ctx.runtime.serial('host.restart_pending', {})).some(Boolean);
+          const pending = queued ? '重启已排队（未生效）' : '重启未排队';
+          const stale = !queued && running !== disk ? '；磁盘核心改动尚未生效' : '';
+          return `${JSON.stringify(plugins)}\n核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk ?? '未知'}；${pending}${stale}。`;
+        },
       }));
       ctx.effect(entry.op({
         name: 'host.plugin_switch', about: '停用或启用一个插件：立刻生效，下次启动也照这样。启用时重新读它自己的代码。核心的停不了。',

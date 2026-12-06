@@ -52,6 +52,24 @@ test('restart: a host nobody would bring back is not stopped', async () => {
   await t.close();
 });
 
+test('restart: queue and hot-reload receipts show running and disk core commits', async () => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  const boot = t.host.home.codeCommit;
+  const { call } = setup(t);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'receipts' });
+  assert.equal((await call('POST', { check: false, note: 'core changed' })).status, 200);
+  const queued = await tool(t, topic.id, ann, 'check the queue');
+  assert.match(queued, /核心提交：运行中 [^；]+；磁盘 [^；]+；重启已排队（未生效）。/);
+  t.host.home.codeCommit = boot;
+  const reloaded = await memberOp(t, topic.id, ann, 'host.plugin_reload', { name: 'adapter-echo' });
+  assert.equal(reloaded.isError === true, false, reloaded.content[0]?.text);
+  assert.match(reloaded.content[0]!.text, /核心提交：运行中 [^；]+；磁盘 [^；]+；重启已排队（未生效）。/);
+  assert.equal((await call('DELETE')).status, 200);
+  await t.close();
+});
+
 test('restart: choosing idle leaves work running; requests join the same queue and wake in their topics afterward', async () => {
   process.env.HOSTLET_SUPERVISED = '1';
   const t = await testHost();
@@ -100,6 +118,7 @@ test('restart: choosing idle leaves work running; requests join the same queue a
   await until(() => back.history(one.id).filter((line) => line.startsWith('ann: ')).length === 2, 'ann is woken by it', 12_000);
   await until(() => back.history(two.id).filter((line) => line.startsWith('bob: ')).length === 2, 'bob is woken by it', 12_000);
   await until(() => back.host.runtime.get('notices').list().some((n) => /宿主重启好了。重启等待耗时：[^，]+，实际重启耗时：[^。]+。/.test(n.text) && /core changed/.test(n.text)), 'the person is told how it went', 6000);
+  assert.match(back.host.runtime.get('notices').list().find((n) => n.text.includes('core changed'))!.text, /核心提交：运行中 [^；]+；磁盘 [^；]+；重启未排队(?:；磁盘核心改动尚未生效)?。/);
   assert.equal(back.history(one.id).filter((line) => /^restart: 宿主重启好了/.test(line)).length, 1);
   assert.ok(!existsSync(pending));
   await back.close();

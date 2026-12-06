@@ -73,6 +73,13 @@ const version = (): string => {
   }
   return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
 };
+const commit = (): string => {
+  if (existsSync(join(root, '.git'))) {
+    const head = firstLineSync('git', ['-C', root, 'rev-parse', '--short', 'HEAD']);
+    if (head) return `${head}${firstLineSync('git', ['-C', root, 'status', '--porcelain']) ? '+changes' : ''}`;
+  }
+  return JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
+};
 
 /** Every file's path, size and time of writing under the running code's directory. */
 const stamp = (): string =>
@@ -194,6 +201,14 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       let passed: string | undefined;
       let trying: Promise<unknown> | undefined;
 
+      ctx.hook('host.restart_pending', () => !!queue);
+      const bootCore = home.codeCommit ? `${home.codeCommit}${home.codeCommitClean === false ? '+changes' : ''}` : undefined;
+      const coreStatus = (running: string | undefined, queued: boolean, previous?: string) => {
+        const disk = commit();
+        const pending = queued ? '重启已排队（未生效）' : '重启未排队';
+        const stale = !queued && running !== disk ? '；磁盘核心改动尚未生效' : '';
+        return `核心提交：运行中 ${running ?? '未知'}；磁盘 ${disk}；${pending}${stale}${previous ? `；重启前是：${previous}` : ''}。`;
+      };
       const limit = () => waitMinutes() * 60_000;
       const phaseOf = ({ stage, refused, going, remindAt }: Queue): Phase => refused ? 'refused' : going ? 'checking'
         : stage.phase === 'holding' ? (stage.overdue ? 'stalled' : 'holding')
@@ -611,7 +626,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const stateOfRestart = () => {
           const down = ctx.runtime.list().filter((p) => p.state === 'failed' || p.state === 'waiting');
           return [
-            running ? `现在跑的代码：${running}${saved.was && saved.was !== running ? `；重启前是：${saved.was}` : ''}。` : '',
+            running ? coreStatus(bootCore ?? running, false, saved.was && saved.was !== running ? saved.was : undefined) : '',
             down.length ? `没起来的插件：${down.map((p) => `${p.name}（${p.error ?? `等 ${p.waitingFor.join('、')}`}）`).join('；')}` : '插件都起来了。',
           ];
         };
@@ -685,7 +700,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (member && supervised) requireRestart();
           return request({ ...(member && topicId ? { by: { topicId, memberId: member.id } } : {}), note, force: force === true, check: check !== false });
         },
-        text: () => '已并入，等机主选择什么时候重启；重启后会在这里叫你。现在结束这一轮。',
+        text: () => `已并入，等机主选择什么时候重启；重启后会在这里叫你。现在结束这一轮。\n${coreStatus(bootCore ?? queue?.was, !!queue)}`,
       }));
       ctx.effect(entry.op({
         name: 'host.restart_choose', about: '机主为待重启选择立即收尾、等空闲或稍后提醒。',

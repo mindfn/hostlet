@@ -2296,9 +2296,12 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   };
   await runtime.load(plugin, { source: async () => { reads++; return plugin; } });
   const args = { name: plugin.name };
+  t.host.home.codeCommitClean = false;
   const reloaded = await t.invoke('host.plugin_reload', args);
   assert.equal(reloaded.isError, false);
-  assert.deepEqual((JSON.parse(reloaded.text) as { name: string; state: string }[]).map((one) => [one.name, one.state]), [[plugin.name, 'started']], 'what comes back is that plugin as it is now');
+  const [pluginState, coreState] = reloaded.text.split('\n');
+  assert.deepEqual((JSON.parse(pluginState!) as { name: string; state: string }[]).map((one) => [one.name, one.state]), [[plugin.name, 'started']], 'what comes back is that plugin as it is now');
+  assert.match(coreState!, new RegExp(`^核心提交：运行中 ${t.host.home.codeCommit}\\+changes；磁盘 [^；]+；重启未排队(?:；磁盘核心改动尚未生效)?。$`));
   assert.deepEqual([reads, starts], [1, 2]);
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), []);
   const undo = runtime.get('entry').route('GET', '/api/keep-during-reload', () => ({ ok: true }));

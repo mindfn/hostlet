@@ -460,6 +460,8 @@ declare module '../runtime/runtime.ts' {
     'restart.changed': RestartStatus;
   }
   interface Hooks {
+    /** Whether the provider has a host restart queued; the core asks without owning that queue. */
+    'host.restart_pending': [Record<string, never>, boolean];
     /** One line per piece of work a plugin would lose if the host stopped now. */
     'restart.busy': [Record<string, never>, string | string[] | undefined];
   }
