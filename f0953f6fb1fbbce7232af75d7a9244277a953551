@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxbsm7xme6206024",
+  "plan": "plan_mxanq6z307072846",
+  "commit": "f0953f6fb1fbbce7232af75d7a9244277a953551",
+  "intent": "7f60040fd7107be529f0e655",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796558769059,
+      "turnId": "turn_mxbsm8b5142cc550",
+      "approved": true,
+      "text": "复核通过。`f0953f6` 已移除 `src/plugins/memory/index.ts` 中事后按总数覆盖引擎结果的分支并清理无用导入，同步更新了 `docs/host-design.md` 与记忆 RFC §3.1；专项回归已覆盖 `fts-tree` 多跳扩展超 512 保留图谱结果、跨作者回复边不泄漏邻居，以及外部引擎大结果语义/通配时间线不被底座事后丢弃。本轮已独立通过 `npm run typecheck`、`tests/memory.test.ts`（16/16）和 `tests/sdk.test.ts`（8/8），并核对 4487 三引擎/Atlas 时间线/真实 socket 中断记录；签名后立即用 `merge-loop.sh --prepare` 在最新 `main` 上执行完整全量与空目录启动校验再合入。",
+      "values": {
+        "tests": "skipped",
+        "highlight": "fts-tree 在排序和图扩展前落 authorId 索引初筛与 OFFSET 宽搜熔断，降级链路直接复用核心 messages.search 与有界窗口并保留原过滤条件，同时不破坏已完成排序的语义/图谱/时间线结果"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1375",
+    "ℹ pass 1374",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
