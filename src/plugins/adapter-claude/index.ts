@@ -245,6 +245,11 @@ export function toolSearchHint(mcpServers: McpServer[]): string {
     : '';
 }
 
+/** The text actually handed to the CLI this turn: the host's opening and the tool line, either of which may be absent. */
+function openingText(systemPrompt: string | undefined, mcpServers: McpServer[]): string {
+  return [systemPrompt, toolSearchHint(mcpServers)].filter(Boolean).join('\n\n');
+}
+
 /**
  * What one `claude` process is started with. The topic's referenced directories are handed over with `--add-dir`,
  * since Claude Code otherwise only looks in its working directory. The host's own MCP servers are pre-approved, so
@@ -261,7 +266,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
   const servers = Object.fromEntries(mcpServers.map((s) => [s.name, s.url ? { type: 'http', url: s.url, headers: s.headers ?? {} } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }]));
   const allowed = [...new Set(dirs ?? [])].filter((dir) => dir !== cwd && existsSync(dir));
   const mayUse = mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`);
-  const opening = [systemPrompt, toolSearchHint(mcpServers)].filter(Boolean).join('\n\n');
+  const opening = openingText(systemPrompt, mcpServers);
   return [
     '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
     '--permission-mode', permissionMode,
@@ -269,7 +274,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
     ...(model ? ['--model', model] : []),
     ...allowed.flatMap((dir) => ['--add-dir', dir]),
     ...(mayUse.length ? ['--allowedTools', ...mayUse] : []),
-    ...(opening && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
+    ...(freshPrompt && (opening || sessionId) ? ['--system-prompt-snapshot', 'off'] : []),
     ...(opening ? ['--append-system-prompt', opening] : []),
     ...(Object.keys(servers).length ? ['--mcp-config', JSON.stringify({ mcpServers: servers })] : []),
   ];
@@ -298,7 +303,9 @@ function open(ctx: InstanceContext): Instance {
       if (input.key) keyedModel(input.options, ctx.member.name);
       setup = input;
       sessionId = input.sessionId ?? '';
-      fresh = !!input.systemPrompt
+      // Probe by the opening the CLI is actually given, not only the host's text: the tool line can stand alone,
+      // and a resumed session with no opening still needs the switch to stop reusing a recorded one.
+      fresh = (!!openingText(input.systemPrompt, input.mcpServers) || !!input.sessionId)
         && await takesFreshPrompt(commandLine(input.options.command, claudeAdapter.command!), input.cwd, ctx.member, claudeEnv(input));
       return sessionId;
     },

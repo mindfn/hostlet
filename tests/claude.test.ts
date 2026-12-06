@@ -122,7 +122,12 @@ test('a resumed Claude session renders the opening of its turn where the CLI wou
   assert.equal(args[args.indexOf('--append-system-prompt') + 1], 'opening');
   assert.deepEqual(opening(false), opening(true).filter((arg, i, all) => arg !== '--system-prompt-snapshot' && all[i - 1] !== '--system-prompt-snapshot'),
     'an earlier CLI is started exactly as before');
-  assert.ok(!opening(true, '').includes('--system-prompt-snapshot'), 'without a host opening the CLI keeps its own prompt');
+  const cleared = opening(true, '');
+  assert.equal(cleared[cleared.indexOf('--system-prompt-snapshot') + 1], 'off',
+    'a resumed session is told not to reuse a recorded opening even when nothing is appended now');
+  assert.ok(!cleared.includes('--append-system-prompt'), 'an empty opening appends nothing');
+  const freshEmpty = claudeArgs({ cwd: '/work', sessionId: '', options: {}, mcpServers: [], systemPrompt: '', freshPrompt: true });
+  assert.ok(!freshEmpty.includes('--system-prompt-snapshot'), 'a new session with no opening has nothing to clear');
 });
 
 test('the opening names the common tools of the mounted servers so a deferred session loads them first', () => {
