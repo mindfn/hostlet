@@ -200,6 +200,11 @@ Read the full threat model and disclosure policy in [SECURITY.md](./SECURITY.md)
 - **Verification checks**: `npm run typecheck`, `npm test`, `node --conditions=source src/main.ts --home <dir> --check`
 - **Packaging & releases**: `npm pack` builds the host and SDK with the web console and bundled libraries; pushing a matching `v<version>` tag (or running the **Release** workflow) verifies the tarball on Linux, macOS, and Windows, creates the GitHub Release with installers, and publishes the verified tarball to npm via OIDC Trusted Publishing.
 
+## Community
+
+- [GitHub Issues](https://github.com/mindfn/hostlet/issues) — bug reports, plugin ideas, and feedback
+- [LINUX DO](https://linux.do) — community link & open-source sharing
+
 ## License
 
 [MIT](./LICENSE)

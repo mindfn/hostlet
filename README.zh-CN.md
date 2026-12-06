@@ -200,6 +200,11 @@ Hostlet **默认无登录体系**，仅监听本机 `127.0.0.1:4170`。
 - **本地验证命令**：`npm run typecheck`、`npm test`、`node --conditions=source src/main.ts --home <dir> --check`
 - **打包与发版**：`npm pack` 会编译宿主、控制台、SDK 及随包库；推送匹配版本号的 `v<version>` 标签后，GitHub Actions 会在 Linux / macOS / Windows 三端全量验证并自动创建 GitHub Release、经 OIDC 发布到 npm。
 
+## 社区与友链
+
+- [GitHub Issues](https://github.com/mindfn/hostlet/issues) — 问题反馈、插件想法与交流
+- [LINUX DO](https://linux.do) — 社区友链与开源分享，感谢 LINUX DO 社区对开源项目的支持
+
 ## 开源许可
 
 [MIT](./LICENSE)
