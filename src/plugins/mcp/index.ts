@@ -97,7 +97,10 @@ export function mcpPlugin(home: Home): Plugin {
       const versionOf = ({ server, topicId }: ManagedSource, kept: Secrets) => {
         const { url, command, args, enabled } = server;
         const credentials = kept[secretKey(server.name, topicId)];
-        return `sha256:${hash('sha256', JSON.stringify([url, command, args ?? [], enabled, orderedPairs(credentials?.headers), orderedPairs(credentials?.env)]))}`;
+        return `sha256:${hash('sha256', JSON.stringify([
+          url, command, args ?? [], enabled, orderedPairs(credentials?.headers), orderedPairs(credentials?.env),
+          ...(server.eagerTools?.length ? [server.eagerTools] : []),
+        ]))}`;
       };
       const writeSecrets = (all: Secrets) => {
         writeDocuments(home, [{ path: secretsFile, value: all, mode: 0o600 }]);

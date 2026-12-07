@@ -711,6 +711,33 @@ test('MCP ignores follow the upstream definition and credential version without 
   await t.close();
 });
 
+test('MCP source versions include nonempty eagerTools', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Eager source decision' });
+  const member = t.members.save({ name: 'Sample', handle: 'sample', adapter: 'echo' });
+  const name = 'priority-fixture';
+  const saveUpstream = (eagerTools: string[]) => request(t, '/api/mcp', 'POST', { name, target: 'https://example.test/upstream', eagerTools });
+  const pending = () => mcpCards(t, topic);
+  await saveUpstream(['old_priority']);
+  await request(t, at(topic, 'mcp'), 'POST', { name, target: 'https://example.test/local' });
+  const [initial] = await pending();
+  assert.ok(initial);
+  const initialVersion = question(initial).data?.upstreamVersion;
+  assert.equal((await answerAndWait(t, initial, 'keep-local')).ok, true);
+  assert.deepEqual(await pending(), []);
+  await turn(t, topic, member);
+  await saveUpstream(['new_priority']);
+  await turn(t, topic, member);
+  const [changed] = await pending();
+  assert.ok(changed);
+  assert.notEqual(question(changed).data?.upstreamVersion, initialVersion);
+  const visible = await request<{ sources: { name: string; choice: string | null; effective: { kind: string } }[] }>(t, at(topic, 'mcp/sources'));
+  const current = visible.sources.find((source) => source.name === name);
+  assert.equal(current?.choice, null);
+  assert.equal(current?.effective.kind, 'topic');
+  await t.close();
+});
+
 const recorder = () => {
   const inputs = new Map<string, StartInput>();
   const plugin: Plugin = {

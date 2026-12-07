@@ -467,6 +467,28 @@ test('external MCP eagerTools survives patch saves and refreshes StartInput', as
   await t.close();
 });
 
+test('empty eager lists match omitted declarations in StartInput', async () => {
+  const t = await fixture();
+  let eager: string[] | undefined = [];
+  await t.host.runtime.load({
+    name: 'fixture-empty-eager',
+    start(ctx) {
+      ctx.hook('session.mcp', () => [{ name: 'sdk-lazy-fixture', external: true, url: 'https://example.test/mcp', ...(eager ? { eager } : {}) }]);
+    },
+  });
+  let started = await t.turn(true);
+  assert.equal(started.mcpServers.find((server) => server.name === 'sdk-lazy-fixture')?.eager, undefined);
+  eager = undefined;
+  await t.turn(false);
+  assert.doesNotMatch(t.turns()[0]!.inputText, /外部 MCP 配置已变化/);
+  eager = ['core'];
+  started = await t.turn(true);
+  assert.deepEqual(started.mcpServers.find((server) => server.name === 'sdk-lazy-fixture')?.eager, ['core']);
+  assert.ok(started.changed?.includes('tools'));
+  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（sdk-lazy-fixture）/);
+  await t.close();
+});
+
 test('a mounted MCP follows inherited switches and ignores discovery cache updates when resuming', async () => {
   const t = await fixture();
   const tools = t.host.runtime.get('tools');
