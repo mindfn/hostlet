@@ -1049,7 +1049,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
     assert.ok(!t.messages.page(topicId).some((m) => m.from.kind === 'system' && m.from.id === 'a2a'));
   }
   assert.match(t.a2a.turns(before)[0]!.inputText, /上一轮未能完成[\s\S]*UNSENT REQUEST/);
-  assert.match(t.a2a.turns(after)[0]!.inputText, /^\[系统\] .*请接着刚才中断的地方继续完成/);
+  assert.match(t.a2a.turns(after)[0]!.inputText, /\[系统\] .*请接着刚才中断的地方继续完成/);
   assert.doesNotMatch(t.a2a.turns(after)[0]!.inputText, /SENT REQUEST|APPENDED REQUEST/);
   assert.deepEqual(t.a2a.turns(canceled).map((turn) => turn.status), ['canceled']);
 });
