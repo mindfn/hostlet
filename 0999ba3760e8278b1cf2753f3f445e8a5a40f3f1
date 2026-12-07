@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcu6q04e08645e8",
+  "plan": "plan_mxctl94l31768398",
+  "commit": "df2e226cb054eb110188c5b2f1e331aa4621e8a3",
+  "intent": "6a18ebde560117702185ac4d",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796621937148,
+      "turnId": "turn_mxcu6qs6bd5abcc7",
+      "approved": true,
+      "text": "通过 `df2e226`。在干净基线的隔离宿主热覆盖候选，通过实际 MCP 确认历史已删除成员编号和原始模型 ID `owner` 都能直接用于筛选，各查回同一笔 450 输入、25 输出、100 缓存读账单。现存句柄、当前主题子树、毫秒边界及 HTTP 筛选选项也已核对，同一进程可卸载覆盖恢复随包版。全量验证由签名后的合入门禁执行。[独立实测](res:topic/top_mwu689se0f452ada/tmp/ops-usage-df2e226-review/override.log)",
+      "values": {
+        "tests": "skipped",
+        "highlight": "复用 ops.usage 的账单汇总，保持历史成员编号和各统计维度的标识可用于下一次筛选。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1382",
+    "ℹ pass 1381",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
