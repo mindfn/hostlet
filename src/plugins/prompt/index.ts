@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark, topicRefsText, topicText,
+  address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark, topicRefEntry, topicRefsText, topicText,
   visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
@@ -68,6 +68,18 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const nameOf = (message: Message, lang: Lang = currentLang()) =>
         message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? message.from.id)
             : message.from.kind === 'system' ? (lang === 'en' ? 'System' : '系统') : message.from.id;
+      const sent = new Map<string, Map<string, { title: string; entry: string }>>();
+      const pending = new Map<string, Map<string, { title: string; entry: string }>>();
+      const pairOf = (topicId: string, memberId: string) => `${topicId}\0${memberId}`;
+      // Composing can run more than once per delivery and a delivery can fail, so only a completed turn
+      // confirms what was received. This state is in memory: after a reload the next turn sends all once.
+      ctx.on('turn.ended', ({ turn }) => {
+        const pair = pairOf(turn.topicId, turn.memberId);
+        const carried = pending.get(pair);
+        if (!carried) return;
+        if (turn.status === 'completed') sent.set(pair, carried);
+        pending.delete(pair);
+      });
 
       /** Session text depends only on the member, the workspace and their configured rules/persona. */
       const parts = (topicId: string, member: Member): Segment[] => {
@@ -177,7 +189,33 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const scene = isOpening && topics.get(topicId)
           ? `${en ? '[Current topic]' : '[你所在的主题]'}\n${topicText(topics.describe(topicId), await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility }))}\n\n---\n\n`
           : '';
-        const linked = !scene && !append && topics.get(topicId) ? topicRefsText(topics.topicRefsOf(topicId)) : '';
+        const pair = pairOf(topicId, member.id);
+        let linked = '';
+        if (!append && topics.get(topicId)) {
+          const refs = topics.topicRefsOf(topicId);
+          const current = new Map(refs.map((ref) => [ref.topicId, { title: ref.title, entry: topicRefEntry(ref) }]));
+          if (scene) {
+            sent.delete(pair);
+            pending.set(pair, current);
+          } else if (!sent.has(pair)) {
+            linked = topicRefsText(refs);
+            pending.set(pair, current);
+          } else {
+            const baseline = sent.get(pair)!;
+            const lines: string[] = [];
+            for (const [id, ref] of current) {
+              if (baseline.get(id)?.entry !== ref.entry) lines.push(ref.entry);
+            }
+            for (const [id, ref] of baseline) {
+              if (!current.has(id)) lines.push(en ? `- No longer referenced: "${ref.title}" (${id})` : `- 已不再引用：「${ref.title}」（${id}）`);
+            }
+            if (lines.length) {
+              const header = en ? 'Referenced topics changed (others unchanged):' : '引用的主题有变化（未列出的与之前相同）：';
+              linked = [header, ...lines].join('\n');
+            }
+            pending.set(pair, current);
+          }
+        }
         const before = scene + (linked ? `${linked}\n\n` : '') + (note ? `${note}\n\n` : '');
         const lookup = en ? 'Read originals by ID with message_get.' : '按编号用 message_get 查原文。';
         const anchor = (m: Message) => {
@@ -341,7 +379,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。引用主题摘要在首轮随主题说明给出，之后只在引用增删或摘要变化时补变化的那几条。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',

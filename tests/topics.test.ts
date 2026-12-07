@@ -473,7 +473,7 @@ test('directories and topic targets use the same validation for create, replace,
   await t.close();
 });
 
-test('an existing member instance reads current linked summaries on its next turn', async () => {
+test('an existing member instance receives linked summary changes on its next turn', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const project = join(t.home, 'project');
@@ -499,10 +499,17 @@ test('an existing member instance reads current linked summaries on its next tur
   assert.doesNotMatch(opening, /^父主题：|第一项决定/m);
   const startedAt = instance()!.startedAt;
   t.topics.update(source.id, { refs: [{ topicId: target.id, note: '依据' }] });
-  assert.match(await say('继续'), /引用的主题：[\s\S]*决定[\s\S]*依据[\s\S]*第一项决定/);
+  const changed = await say('继续');
+  assert.match(changed, /引用的主题有变化（未列出的与之前相同）：\n- 「决定」/);
+  assert.match(changed, /依据[\s\S]*第一项决定/);
+  assert.match(changed, new RegExp(`- 已不再引用：「背景」（${reference.id}）`));
+  assert.doesNotMatch(changed, /引用的主题：|会话起点的参考摘要/);
   t.topics.setSummary(target.id, '最新的决定');
   t.topics.archive(target.id);
-  assert.match(await say('再继续'), /引用的主题：[\s\S]*已归档[\s\S]*最新的决定/);
+  const changedAgain = await say('再继续');
+  assert.match(changedAgain, /引用的主题有变化（未列出的与之前相同）：\n- 「决定」/);
+  assert.match(changedAgain, /已归档[\s\S]*最新的决定/);
+  assert.doesNotMatch(changedAgain, /引用的主题：|第一项决定/);
   assert.equal(instance()!.startedAt, startedAt);
   await t.close();
 });
