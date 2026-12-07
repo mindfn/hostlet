@@ -1,0 +1,6 @@
+pluginId: turn-budget
+name: 回合预算
+description: 按回合发软提醒并可分级中断，供试点主题启用。
+topicSwitch:
+  default: false
+  labels: [回合预算, 收尾]

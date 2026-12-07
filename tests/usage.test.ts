@@ -120,16 +120,24 @@ test('only adapters declaring tokenFromMeta read metadata for missing token coun
   }
 });
 
-test('history preserves the input count reported by Codex', async () => {
+test('Codex keeps the original usage and reports verified output attributable to each turn', async () => {
   const t = await testHost();
   try {
     const topic = t.topics.create({ title: 'Saved usage' });
     const member = t.members.save({ name: 'Codex', adapter: 'codex', options: { command: command('codex') } });
+    const liveOutput: number[] = [];
+    t.host.runtime._listen('instance.event', (payload) => {
+      const { memberId, event } = payload as Events['instance.event'];
+      if (memberId === member.id && event.type === 'usage' && event.turnOutputTokens !== undefined) liveOutput.push(event.turnOutputTokens);
+    });
     t.say(topic.id, `${mention('codex')} first`);
     await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the fake Codex to finish');
     const collision = { inputTokens: 100, outputTokens: 20, cachedReadTokens: 80, totalTokens: 200 };
     // The session total coincides with the old exclusive-input sum, even though input is already inclusive.
     await checkUsage(t, topic.id, member.id, { ...collision, contextUsed: 123 });
+    t.say(topic.id, mention('codex') + ' second');
+    await until(() => t.a2a.turns(topic.id).filter((turn) => turn.status === 'completed').length === 2, 'the second Codex turn to finish');
+    assert.deepEqual(liveOutput, [20, 20]);
   } finally {
     await t.close();
   }

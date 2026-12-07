@@ -354,7 +354,7 @@ export type InstanceEvent =
   | { type: 'thinking'; turn: string; delta: string }
   | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean }
   | { type: 'ask'; turn: string; askId: string; title: string; options: AskOption[]; details?: Pick<CardItem, 'fields' | 'code'> }
-  | { type: 'usage'; turn?: string; usage: Usage }
+  | { type: 'usage'; turn?: string; usage: Usage; turnOutputTokens?: number }
   | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure; retryAt?: number }
   | { type: 'session'; id: string }
   | { type: 'exit'; reason: string };

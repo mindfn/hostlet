@@ -20,6 +20,7 @@ type Cap = {
 test('topic capability declarations drive default-off discovery, inheritance and enable hints', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());
+  await lab.host.runtime.unload('turn-budget');
   lab.config.set('settings', 'plugins.registries', []);
   const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
   const parent = lab.topics.create({ title: 'Travel parent' });
@@ -173,6 +174,7 @@ test('opening capability index folds whitespace in display text', async (t) => {
 test('opening capability lookup matches truncated Greek titles', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());
+  await lab.host.runtime.unload('turn-budget');
   const topic = lab.topics.create({ title: 'Greek title' });
   const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
   const title = `Α${'Σ'.repeat(400)}Α`;
@@ -193,6 +195,7 @@ test('opening capability lookup matches truncated Greek titles', async (t) => {
 test('opening capability lookup normalizes before truncating combining characters', async (t) => {
   const lab = await testHost();
   t.after(() => lab.close());
+  await lab.host.runtime.unload('turn-budget');
   const topic = lab.topics.create({ title: 'Combining title' });
   const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
   const title = `行${'A\u030A'.repeat(400)}`;

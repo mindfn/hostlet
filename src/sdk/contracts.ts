@@ -612,6 +612,16 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     tools: Tools;
   }
+  interface Hooks {
+    /** Optional text appended after a local tool result on the same running turn. */
+    'tools.result': [{ topicId: string; memberId: string; turnId: string }, {
+      text: string;
+      /** Check or claim this contribution immediately before adding it to the result. */
+      active?: () => boolean;
+      /** Whether the response finished writing on the same turn. */
+      finished?: (sent: boolean) => void;
+    }];
+  }
 }
 
 // Works and resource views.

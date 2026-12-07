@@ -33,6 +33,10 @@ export function toolsPlugin(home: Home): Plugin {
       const authority = createMcpTokenAuthority(home);
       const cachedTokens = new Map<string, IssuedMcpToken>();
       const probeTokens = new Set<string>();
+      ctx.point('tools.result', {
+        title: '宿主工具回包附注', group: '每一轮', order: 45,
+        about: '向同一运行回合的宿主工具结果追加独立文本块，原结果原样发送。',
+      });
       const rotationTimer = setInterval(() => {
         try {
           authority.ensureFresh();
@@ -287,17 +291,50 @@ export function toolsPlugin(home: Home): Plugin {
               throw new HttpError(403, `工具 ${name} 的所属插件已安装但本主题未启用，${enablePlugin(registered.owner, name)}`);
             }
             const { tool, local } = registered;
+            const { topicId, memberId } = who!;
+            const currentTurn = () => a2a.live(topicId).find((turn) => turn.memberId === memberId)?.turnId;
+            const turnId = ctx.runtime.hasHook('tools.result') ? currentTurn() : undefined;
+            let result: { isError?: true; content: { type: 'text'; text: string }[] };
             try {
               const args = body.params?.arguments === undefined ? {} : body.params.arguments;
               if (local) {
                 const problem = check(tool.input as Schema, args, '', true);
                 if (problem) throw new ArgsError(tool.description ? `${problem}\n${tool.description}` : problem);
               }
-              const result = await tool.run(args, { topicId: who!.topicId, member: member! });
-              return reply({ content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result, null, 2) }] });
+              const value = await tool.run(args, { topicId, member: member! });
+              result = { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }] };
             } catch (error) {
-              return reply({ isError: true, content: [{ type: 'text', text: operationErrorText(error) }] });
+              result = { isError: true, content: [{ type: 'text', text: operationErrorText(error) }] };
             }
+            if (turnId && currentTurn() === turnId) {
+              try {
+                const notes = await ctx.runtime.serial('tools.result', { topicId, memberId, turnId });
+                if (currentTurn() === turnId && !res.destroyed) {
+                  const active = notes.filter((note) => {
+                    try { return note.active?.() ?? true; }
+                    catch (error) { ctx.runtime.onError('tools.result active', error); return false; }
+                  });
+                  for (const note of active) result.content.push({ type: 'text', text: note.text });
+                  if (active.some((note) => note.finished)) {
+                    let done = false;
+                    const finish = (written: boolean) => {
+                      if (done) return;
+                      done = true;
+                      const sent = written && currentTurn() === turnId;
+                      for (const note of active) {
+                        try { note.finished?.(sent); }
+                        catch (error) { ctx.runtime.onError('tools.result finished', error); }
+                      }
+                    };
+                    res.once('finish', () => finish(true));
+                    res.once('close', () => finish(false));
+                  }
+                }
+              } catch (error) {
+                ctx.runtime.onError('tools.result', error);
+              }
+            }
+            return reply(result);
           }
           case 'ping':
             return reply({});

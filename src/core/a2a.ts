@@ -31,7 +31,7 @@ const channelStateOutput = object({
     turnId: stringValue, topicId: stringValue, memberId: stringValue, messageId: stringValue,
     origin: { type: 'string', enum: ['host', 'self'] }, depth: numberValue, parts: partsSchema, startedAt: numberValue,
     replyTo: stringValue, thread: stringValue, seq: numberValue, priorParts: numberValue, ...deletedReferences,
-    read: strings, dispatchedAt: numberValue, model: stringValue, stopping: booleanValue,
+    read: strings, dispatchedAt: numberValue, model: stringValue, stopping: booleanValue, followUpOf: stringValue,
     usage: usageSchema,
   }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'read'])),
   unread: array(object({ messageId: stringValue, memberId: stringValue, from: senderSchema, deferred: booleanValue }, ['messageId', 'memberId', 'from'])),
@@ -75,6 +75,8 @@ export interface LiveTurn {
   model?: string;
   usage?: Usage;
   stopping?: boolean;
+  /** A short follow-up reserved by a listener of the preceding turn's settlement. */
+  followUpOf?: string;
 }
 
 interface TurnTrace {
@@ -94,6 +96,7 @@ type SavedTurnMeta = {
   modelMismatch?: string;
   delivered?: DeliveredFloor;
   prior?: PriorBaseline;
+  followUpOf?: string;
 };
 
 function validRetryAt(value: unknown): number | undefined {
@@ -124,6 +127,7 @@ export interface TurnRecord {
   endedAt: number | null;
   dispatchedAt: number | null;
   sessionId: string | null;
+  followUpOf?: string;
   /** Compact summary populated by summary reads without loading disk traces. */
   preview?: TurnPreview & { silent: boolean };
   /** A turn with a trace and read receipts but no published reply. */
@@ -171,7 +175,7 @@ export interface QueuedRetry extends RetryRequest {
 type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: QueuedRetry; mode: 'replay' };
 type PriorAttempt = { turn: TurnRecord; reply: Message };
 type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
-  turnId?: string; client?: string; read?: () => string[]; previous?: PriorAttempt;
+  turnId?: string; client?: string; read?: () => string[]; previous?: PriorAttempt; followUpOf?: string;
 };
 type InterruptedTurn = Pick<TurnRecord, 'id' | 'topicId' | 'memberId'>;
 type RecoveryNotice = { from: Sender; content: string };
@@ -270,10 +274,14 @@ export interface A2A extends HandoffConsumer {
   held(): boolean;
   /** Publish and append one scoped message to an exact running turn during a delivery hold. */
   appendDuringHold(turn: Pick<LiveTurn, 'topicId' | 'memberId' | 'turnId'>, input: Pick<SendInput, 'from' | 'content'>): Message | undefined;
+  /** Append text to the exact running turn without creating a channel message or claiming input. */
+  appendNote(turn: Pick<LiveTurn, 'topicId' | 'memberId' | 'turnId'>, text: string): Promise<boolean>;
+  /** Reserve one same-floor follow-up synchronously during the specified turn's canceled event. */
+  reserveFollowUp(turn: Pick<TurnRecord, 'id' | 'topicId' | 'memberId'>, text: string): boolean;
   /** Interrupt the member's turn so that it reads what waits for it now. */
   readNow(topicId: string, memberId: string): Promise<void>;
   /** Interrupt the member's turn; with `force`, end its instance. Without `memberId`, every running turn in the topic. */
-  stop(topicId: string, memberId?: string, opts?: { force?: boolean }): Promise<void>;
+  stop(topicId: string, memberId?: string, opts?: { force?: boolean; expectedTurnId?: string; reason?: string }): Promise<void>;
   /** Retry a failed or canceled reply in place, waiting if the member is busy here. */
   retry(topicId: string, replyId: string, turnId: string): RetryResult;
   queuedRetries(topicId: string, viewerId: string): QueuedRetry[];
@@ -337,6 +345,7 @@ declare module '../runtime/runtime.ts' {
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };
     'turn.started': { turn: LiveTurn };
+    'turn.dispatched': { topicId: string; memberId: string; turnId: string; dispatchedAt: number };
     /** The last synchronous changes to a processing reply before it is settled. */
     'turn.closing': { turn: LiveTurn };
     'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string };
@@ -417,6 +426,7 @@ export const a2aPlugin: Plugin = {
     const sources = Symbol('input sources');
     const deferred = Symbol('deferred messages');
     const deliveredFloor = Symbol('delivered floor seq');
+    const stopReason = Symbol('stop reason');
     type TextMessage = { id: string | undefined; start: number; prefix?: string };
     type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
       [independent]: { posted: string[]; claimed: Set<string>; outsideRead: Set<string> };
@@ -428,8 +438,10 @@ export const a2aPlugin: Plugin = {
       [sources]: Set<string>;
       [deferred]: Set<string>;
       [deliveredFloor]?: DeliveredFloor;
+      [stopReason]?: string;
     };
     const running = new Map<string, RunningTurn>();
+    const settling = new Map<string, { turnId: string; registerFollowUp?: (text: string) => boolean }>();
     const preparedFloorDelivery = new WeakMap<RunningTurn, DeliveredFloor>();
     const idleWaiters = new Map<string, (() => void)[]>();
     const waking = new Set<string>();
@@ -531,6 +543,7 @@ export const a2aPlugin: Plugin = {
         ...(parsed.modelMismatch ? { modelMismatch: parsed.modelMismatch } : {}),
         ...(parsed.delivered ? { delivered: parsed.delivered } : {}),
         ...(parsed.prior ? { prior: parsed.prior } : {}),
+        ...(parsed.followUpOf ? { followUpOf: parsed.followUpOf } : {}),
       };
     };
     const saveTurnParts = (topicId: string, turnId: string, parts: readonly Part[]) => {
@@ -672,6 +685,7 @@ export const a2aPlugin: Plugin = {
         ...(meta.failure ? { failure: meta.failure } : {}),
         ...(meta.retryAt ? { retryAt: meta.retryAt } : {}),
         ...(meta.modelMismatch ? { modelMismatch: meta.modelMismatch } : {}),
+        ...(meta.followUpOf ? { followUpOf: meta.followUpOf } : {}),
         topicId: row.topic_id as string,
         memberId: row.member_id as string,
         origin: row.origin as TurnRecord['origin'],
@@ -696,6 +710,7 @@ export const a2aPlugin: Plugin = {
       read: [...live[sources]],
       preview: { content: textOf(parts).slice(0, 120), steps: stepSummary(parts) },
       ...(live[deliveredFloor] ? { delivered: live[deliveredFloor] } : {}),
+      ...(live.followUpOf ? { followUpOf: live.followUpOf } : {}),
       ...(live[priorReply] ? { prior: { parts: live[priorReply].parts.length, ...(live[priorReply].steps ? { steps: live[priorReply].steps } : {}) } } : {}),
       ...extra,
     });
@@ -759,6 +774,7 @@ export const a2aPlugin: Plugin = {
           preview,
           ...(savedMeta.delivered ? { delivered: savedMeta.delivered } : {}),
           ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
+          ...(savedMeta.followUpOf ? { followUpOf: savedMeta.followUpOf } : {}),
         };
         failInterrupted.run(interruptedReason, Date.now(), JSON.stringify(meta), open.turnId);
       });
@@ -769,6 +785,7 @@ export const a2aPlugin: Plugin = {
     for (const row of recoverable.all() as Row[]) {
       if (messages.stored(row.reply_id as string)?.turnId !== row.id) continue;
       const turn = readTurn(row);
+      if (turn.followUpOf) continue;
       const pair = key(turn.topicId, turn.memberId);
       if (!interrupted.has(pair)) interrupted.set(pair, { turn });
     }
@@ -1220,6 +1237,7 @@ export const a2aPlugin: Plugin = {
           : messages.openReply({ topicId, memberId, turnId, replyTo, thread, read, visibility: opts.visibility });
         const attempt: RunningTurn = {
           turnId, topicId, memberId, messageId: reply.id, origin, depth, parts: [], startedAt, replyTo, thread, read,
+          ...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
           ...(previous ? { [priorReply]: reply, seq: reply.seq! } : {}),
           [configuredModel]: typeof model === 'string' ? model.trim() : undefined,
           [replyVisibility]: reply.visibility,
@@ -1243,7 +1261,19 @@ export const a2aPlugin: Plugin = {
 
     const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
       const k = key(live.topicId, live.memberId);
-      if (stopped || running.get(k) !== live) return;
+      if (stopped || running.get(k) !== live || settling.has(k)) return;
+      settling.set(k, { turnId: live.turnId });
+      try {
+        settleTurn(live, outcome, error, failure, retryAt);
+      } finally {
+        settling.delete(k);
+      }
+      void wake(live.topicId);
+    };
+
+    const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+      const { topicId, memberId, turnId } = live;
+      const k = key(topicId, memberId);
       ctx.runtime.emit('turn.closing', { turn: live });
       running.delete(k);
       const last = live[textMessage];
@@ -1308,7 +1338,7 @@ export const a2aPlugin: Plugin = {
         const here = worksIn(live.topicId);
         const asked = () => [...new Set(live.read.map((id) => messages.stored(id)).filter((m) => m?.from.kind === 'member' && m.status !== 'failed').map((m) => m!.from.id))]
           .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && here(id));
-        const canRelay = outcome === 'completed' && text && !fullyClaimed;
+        const canRelay = outcome === 'completed' && text && !fullyClaimed && !live.followUpOf;
         let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
           (id) => id !== live.memberId && usable(id) && here(id)) : [];
         to = to.filter((id) => visibleTo(visibility, id));
@@ -1343,12 +1373,30 @@ export const a2aPlugin: Plugin = {
         ...(discard ? { discardedReplyId: live.messageId } : {}),
       };
       pushTurn(live, 'turn.ended', event);
+      const settlement = settling.get(k)!;
+      let nextInput: string | undefined;
+      const available = () => !stopped && !held && canWake(topicId) && usable(memberId) && worksIn(topicId)(memberId);
+      if (outcome === 'canceled' && !live.followUpOf) {
+        settlement.registerFollowUp = (text) => {
+          if (nextInput !== undefined || !available()) return false;
+          nextInput = text;
+          return true;
+        };
+      }
       ctx.runtime.emit('turn.ended', event);
+      delete settlement.registerFollowUp;
       if (target || previous) channelUpdated(live.topicId);
       if (tooDeep) messages.publish({ topicId: live.topicId, from: { kind: 'system', id: 'a2a' }, content: '接力深度已达上限，没有继续往下交。', visibility, ...(live.thread ? { thread: live.thread } : {}) });
       for (const wakeUp of idleWaiters.get(k) ?? []) wakeUp();
       idleWaiters.delete(k);
-      void wake(live.topicId);
+      if (nextInput !== undefined && available()) {
+        const input = nextInput;
+        settling.delete(k);
+        const next = openTurn(topicId, memberId, 'host', live.depth, {
+          replyTo: turn.replyId, thread: live.thread, visibility, followUpOf: turnId,
+        });
+        sendTurn(next, async () => input);
+      }
     };
 
     // A turn can be preparing before there is an instance to report its end.
@@ -1376,6 +1424,7 @@ export const a2aPlugin: Plugin = {
       db.prepare('UPDATE a2a_turns SET dispatched_at = ?, session_id = ?, trace = ? WHERE id = ?')
         .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
           JSON.stringify(savedMetaOf(live)), live.turnId);
+      ctx.runtime.emit('turn.dispatched', { topicId: live.topicId, memberId: live.memberId, turnId: live.turnId, dispatchedAt: live.dispatchedAt });
     };
     const sendTurn = (live: RunningTurn, prepare: (refreshed?: SessionRefresh) => Promise<string | undefined>) => {
       const { topicId, memberId, turnId } = live;
@@ -1609,14 +1658,16 @@ export const a2aPlugin: Plugin = {
       }
       if (stopped || running.get(key(topicId, memberId)) !== live) return false;
       store.tx(() => {
-        if (cutoff !== undefined) setCursor(topicId, memberId, cutoff);
-        alsoRead(live, read(memberId, batch.map((m) => m.id)));
-        if (live.thread) {
-          const progress = floorProgress(topicId, memberId, live.thread);
-          const seq = coveredThrough(topicId, memberId, live.thread, progress, givenMessages, omitted);
-          if (seq > (live[deliveredFloor]?.seq ?? 0)) {
-            live[deliveredFloor] = { floor: live.thread, seq };
-            saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId);
+        if (batch.length) {
+          if (cutoff !== undefined) setCursor(topicId, memberId, cutoff);
+          alsoRead(live, read(memberId, batch.map((m) => m.id)));
+          if (live.thread) {
+            const progress = floorProgress(topicId, memberId, live.thread);
+            const seq = coveredThrough(topicId, memberId, live.thread, progress, givenMessages, omitted);
+            if (seq > (live[deliveredFloor]?.seq ?? 0)) {
+              live[deliveredFloor] = { floor: live.thread, seq };
+              saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId);
+            }
           }
         }
         db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${text}`, turnId);
@@ -1644,6 +1695,7 @@ export const a2aPlugin: Plugin = {
     /** Resume interrupted or queued work before a fresh batch. A busy client may accept an append. */
     const dispatchTurn = (topicId: string, member: Member) => {
       const pair = key(topicId, member.id);
+      if (settling.has(pair)) return;
       if (interrupted.has(pair)) {
         recover(pair);
         if (interrupted.has(pair)) return;
@@ -1657,7 +1709,7 @@ export const a2aPlugin: Plugin = {
         }
         const addressed = waiting(topicId, member.id);
         if (addressed.length) deliver(topicId, member, addressed);
-      } else if (!retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
+      } else if (!live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
         const addressed = waiting(topicId, member.id).filter((m) => !live[deferred].has(m.id));
         if (addressed.length) return appendTo(live, member, addressed);
       }
@@ -1727,7 +1779,7 @@ export const a2aPlugin: Plugin = {
       }
     };
     const recover = (pair: string) => {
-      if (!catchUpReady || held || stopped || running.has(pair)) return;
+      if (!catchUpReady || held || stopped || running.has(pair) || settling.has(pair)) return;
       const { id, topicId, memberId, replyId } = interrupted.get(pair)!.turn;
       try {
         const target = retryTarget(topicId, replyId, id);
@@ -1782,7 +1834,7 @@ export const a2aPlugin: Plugin = {
       if (stopped) return;
       const k = key(topicId, memberId);
       if (event.type === 'turn_start') {
-        if (canWake(topicId) && !held && !running.has(k) && !interrupted.has(k) && !turnById.get(event.turn)) {
+        if (canWake(topicId) && !held && !running.has(k) && !settling.has(k) && !interrupted.has(k) && !turnById.get(event.turn)) {
           openTurn(topicId, memberId, 'self', 0, { turnId: event.turn, client: adapter });
         }
         return;
@@ -1820,7 +1872,8 @@ export const a2aPlugin: Plugin = {
       }
       if (event.type === 'turn_end') {
         const outcome = live.stopping && event.outcome === 'failed' ? 'canceled' : event.outcome;
-        const reason = event.error ?? (live.stopping && outcome === 'canceled' ? '被手动停止' : undefined);
+        const reason = (outcome === 'canceled' ? live[stopReason] : undefined)
+          ?? event.error ?? (live.stopping && outcome === 'canceled' ? '被手动停止' : undefined);
         finalize(live, outcome, reason, event.failure, event.retryAt);
         return;
       }
@@ -2150,6 +2203,15 @@ export const a2aPlugin: Plugin = {
         if (!on) wakeAll();
       },
       held: () => held,
+      async appendNote({ topicId, memberId, turnId }, text) {
+        const live = running.get(key(topicId, memberId));
+        if (held || live?.turnId !== turnId || live.stopping || !instances.canAppend(topicId, memberId)) return false;
+        return appendInput(live, [], text);
+      },
+      reserveFollowUp({ topicId, memberId, id }, text) {
+        const settlement = settling.get(key(topicId, memberId));
+        return settlement?.turnId === id && settlement.registerFollowUp?.(text) === true;
+      },
       appendDuringHold({ topicId, memberId, turnId }, input) {
         const live = running.get(key(topicId, memberId));
         if (stopped || !held || live?.turnId !== turnId || !instances.canAppend(topicId, memberId)) return;
@@ -2173,24 +2235,33 @@ export const a2aPlugin: Plugin = {
         }
         await wake(topicId);
       },
-      async stop(topicId, memberId, { force = false } = {}) {
+      async stop(topicId, memberId, { force = false, expectedTurnId, reason } = {}) {
         const targets = memberId === undefined
           ? [...new Set([...running.values()].filter((turn) => turn.topicId === topicId).map((turn) => turn.memberId))]
           : [memberId];
         const stops: Promise<unknown>[] = [];
         for (const target of targets) {
           const live = running.get(key(topicId, target));
-          if (live) live.stopping = true;
+          if (expectedTurnId !== undefined && live?.turnId !== expectedTurnId) continue;
+          if (live) {
+            live.stopping = true;
+            live[stopReason] = reason;
+          }
+          if (force && expectedTurnId !== undefined && live?.dispatchedAt !== undefined) {
+            stops.push(instances.stop({ topicId, memberId: target }, { force, reason, expectedTurnId }));
+            continue;
+          }
           if (!force) {
-            const interrupted = instances.interrupt(topicId, target);
+            const interrupted = instances.interrupt(topicId, target, expectedTurnId);
             if (interrupted) {
               if (live && running.get(key(topicId, target)) === live) checkpoint(live);
               stops.push(interrupted);
               continue;
             }
             if (!live) continue;
+            if (expectedTurnId !== undefined && live.dispatchedAt !== undefined) continue;
           }
-          stops.push(cancel({ topicId, memberId: target }, force ? '被手动强制结束' : '被手动停止', !force));
+          stops.push(cancel({ topicId, memberId: target }, reason ?? (force ? '被手动强制结束' : '被手动停止'), !force));
         }
         await Promise.all(stops);
       },
@@ -2198,7 +2269,7 @@ export const a2aPlugin: Plugin = {
         const target = retryTarget(topicId, replyId, turnId);
         if (target instanceof HttpError) throw target;
         const memberId = target.member.id, pair = key(topicId, memberId);
-        const active = running.has(pair);
+        const active = running.has(pair) || settling.has(pair);
         const queue = retryQueue.get(pair);
         if (active || queue || held) {
           const existing = queue?.find((request) => request.replyId === replyId && request.turnId === turnId);
@@ -2236,6 +2307,8 @@ export const a2aPlugin: Plugin = {
           () => saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId));
       },
       markRead(topicId, memberId, messageId) {
+        const live = running.get(key(topicId, memberId));
+        if (live?.followUpOf) return 0;
         let count = 0;
         store.tx(() => {
           const ids = messageId === undefined ? waiting(topicId, memberId).map((m) => m.id)
@@ -2243,7 +2316,6 @@ export const a2aPlugin: Plugin = {
           const taken = read(memberId, ids);
           count = taken.length;
           if (messageId === undefined) setCursor(topicId, memberId, messages.lastSeq(topicId));
-          const live = running.get(key(topicId, memberId));
           if (live) {
             const visibility = live[replyVisibility];
             const sameFloor: string[] = [];
@@ -2261,7 +2333,7 @@ export const a2aPlugin: Plugin = {
       },
       markCovered(topicId, memberId, floor, shown) {
         const live = running.get(key(topicId, memberId));
-        if (!live || live.thread !== floor || live.dispatchedAt === undefined) return;
+        if (!live || live.followUpOf || live.thread !== floor || live.dispatchedAt === undefined) return;
         const progress = floorProgress(topicId, memberId, floor);
         const seq = coveredThrough(topicId, memberId, floor, progress, shown);
         if (seq > (live[deliveredFloor]?.seq ?? 0)) {
@@ -2312,6 +2384,7 @@ export const a2aPlugin: Plugin = {
     };
     ctx.hook('topic.records', () => TRACE_DIR);
     ctx.point('turn.init', { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30 });
+    ctx.point('turn.dispatched', { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40 });
     ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默结束的回合只带执行记录。', order: 50 });
     ctx.effect(topics.status.source('unread', (ids) => unreadCounts(OWNER_ID, ids)));
     ctx.effect(topics.status.source('running', (ids) => {

@@ -189,14 +189,14 @@ export interface Instances {
   /** Whether a turn sent to this pair now could take more input while it runs. */
   canAppend(topicId: string, memberId: string): boolean;
   /** Interrupt the turn handed to an instance, if it has one. */
-  interrupt(topicId: string, memberId: string): Promise<void> | undefined;
+  interrupt(topicId: string, memberId: string, expectedTurnId?: string): Promise<void> | undefined;
   /**
    * The one stop operation. Without `force`, instances with a running turn are left alone and returned.
    * With `force`, their turn ends as canceled and the process is ended. With `retire` (and without `force`),
    * settled instances stop at once and the rest are marked to be stopped as soon as they settle, so a turn
    * already running finishes first; the next dispatch opens a new instance instead.
    */
-  stop(scope: StopScope, opts: { force: boolean; reason?: string; startingOnly?: boolean; retire?: boolean }): Promise<InstanceInfo[]>;
+  stop(scope: StopScope, opts: { force: boolean; reason?: string; startingOnly?: boolean; retire?: boolean; expectedTurnId?: string }): Promise<InstanceInfo[]>;
   list(): InstanceInfo[];
   /** Latest measured StartInput size for one (topic, member) pair. */
   startMetrics(topicId: string, memberId: string): StartInputMetrics | undefined;
@@ -1095,7 +1095,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       },
       async append(topicId, memberId, input) {
         const handle = handles.get(key(topicId, memberId));
-        if (!handle?.instance.append || !handle.busyTurn) throw new Error('这个实例现在不能追加');
+        if (!handle?.instance.append || handle.busyTurn !== input.turnId) throw new Error('这个实例现在不能追加');
         try {
           await handle.instance.append(input);
         } catch (error) {
@@ -1106,22 +1106,23 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const handle = handles.get(key(topicId, memberId));
         return !!handle?.canAppend && !handle.sealed;
       },
-      interrupt(topicId, memberId) {
+      interrupt(topicId, memberId, expectedTurnId) {
         const handle = handles.get(key(topicId, memberId));
-        if (!handle?.busyTurn) return;
+        if (!handle?.busyTurn || (expectedTurnId !== undefined && handle.busyTurn !== expectedTurnId)) return;
         try {
           return handle.instance.interrupt().catch((error) => { throw redactError(error, handle.redactions ?? []); });
         } catch (error) {
           throw redactError(error, handle.errorRedactions ?? handle.redactions ?? []);
         }
       },
-      async stop(scope, { force, reason = '被强制停止', startingOnly = false, retire = false }) {
+      async stop(scope, { force, reason = '被强制停止', startingOnly = false, retire = false, expectedTurnId }) {
         const busy: InstanceInfo[] = [];
         const stops: Promise<void>[] = [];
         for (const handle of [...handles.values()]) {
           if (scope.topicId && handle.topicId !== scope.topicId) continue;
           if (scope.memberId && handle.memberId !== scope.memberId) continue;
           if (scope.adapter && handle.adapter !== scope.adapter) continue;
+          if (expectedTurnId !== undefined && handle.busyTurn !== expectedTurnId) continue;
           if (startingOnly && !starting.has(key(handle.topicId, handle.memberId))) continue;
           if (retire && !force) {
             if (settled(handle)) stops.push(stopHandle(handle, force, reason));
