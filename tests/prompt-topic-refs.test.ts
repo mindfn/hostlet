@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { TurnRecord } from '../src/core/a2a.ts';
 import { mention, testHost, until } from './helpers.ts';
 
 async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha summary' }) {
@@ -41,6 +42,52 @@ async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha su
 }
 
 const count = (text: string, part: string) => text.split(part).length - 1;
+
+async function referenceDeliveryFixture() {
+  const t = await testHost();
+  const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const stable = t.topics.create({ title: 'Stable', summary: 'CHECK_STABLE' });
+  const linked = t.topics.create({ title: 'Linked', summary: 'CHECK_LINKED' });
+  const topic = t.topics.create({ title: 'Review', refs: [{ topicId: stable.id }] });
+  const send = (label: string) => t.say(topic.id, `${mention('ann')} ${label}\n!say ok\n!slow 1`).message.id;
+  const wait = async (messageId: string, label: string) => {
+    let row: TurnRecord | undefined;
+    await until(() => {
+      row = t.a2a.turns(topic.id).find((turn) => t.messages.stored(turn.replyId, { includeDeleted: true })?.replyTo === messageId);
+      return row?.status === 'completed';
+    }, `completion ${label}`);
+    const done = row!;
+    const mark = done.inputText.indexOf(`@ann ${label}\n`);
+    assert.ok(mark >= 0 && done.dispatchedAt !== null);
+    const prefix = done.inputText.slice(0, mark);
+    return {
+      turn: done.id,
+      session: done.sessionId,
+      refs: prefix.split('\n').filter((line) => line.includes('引用的主题') || line.includes('已不再引用') || line.includes('CHECK_')),
+    };
+  };
+  const deliver = (label: string) => wait(send(label), label);
+  const http = async (path: string, method: string, body?: object) => {
+    const response = await fetch(t.host.url + path, {
+      method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+    assert.equal(response.status, 200, await response.text());
+  };
+  const cancel = async (messageId: string) => {
+    const live = t.a2a.live(topic.id).find((turn) => turn.memberId === member.id && turn.read.includes(messageId));
+    assert.ok(live);
+    const id = live.turnId;
+    await http(`/api/messages/${messageId}`, 'DELETE');
+    let old: TurnRecord | undefined;
+    await until(() => {
+      old = t.a2a.turns(topic.id).find((turn) => turn.id === id);
+      return old?.status === 'canceled';
+    }, 'canceled before dispatch');
+    assert.equal(old!.dispatchedAt, null);
+    return { turn: id, dispatchedAt: old!.dispatchedAt };
+  };
+  return { t, topic, linked, send, deliver, http, cancel };
+}
 
 test('opening turns carry referenced summaries only inside the topic scene', async () => {
   const { t, compose } = await fixture({ Alpha: 'alpha opening summary', Beta: 'beta opening summary' });
@@ -247,4 +294,83 @@ test('a baseline-less normal turn with no references explicitly says there are n
   const next = await compose();
   assert.equal(count(next, '引用的主题'), 0, next);
   await t.close();
+});
+
+test('a canceled opening finishing after its replacement cannot erase the confirmed list', async () => {
+  const { t, topic, linked, http, deliver, send, cancel } = await referenceDeliveryFixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const drained = Promise.withResolvers<void>();
+  let first = true;
+  let canceledId = '';
+  const offContext = t.host.runtime._listen('hook:topic.context', async (payload) => {
+    const { topicId } = payload as { topicId: string };
+    if (topicId !== topic.id || !first) return;
+    first = false;
+    entered.resolve();
+    await release.promise;
+  });
+  const offTurn = t.host.runtime._listen('hook:turn.init', (payload) => {
+    const { turnId } = payload as { turnId: string };
+    if (turnId === canceledId) drained.resolve();
+  });
+  try {
+    await http(`/api/topics/${topic.id}/refs`, 'POST', { topicId: linked.id });
+    const old = send('old');
+    await entered.promise;
+    const canceled = await cancel(old);
+    canceledId = canceled.turn;
+    const replacement = await deliver('replacement');
+    release.resolve();
+    await drained.promise;
+    const next = await deliver('ordinary');
+    const later = await deliver('ordinary again');
+    assert.equal(replacement.session, next.session);
+    assert.deepEqual(replacement.refs.filter((line) => line.includes('CHECK_')), ['  CHECK_STABLE', '  CHECK_LINKED']);
+    assert.deepEqual(next.refs, []);
+    assert.deepEqual(later.refs, []);
+  } finally {
+    release.resolve();
+    offContext();
+    offTurn();
+    await t.close();
+  }
+});
+
+test('a reference whose turn never dispatched leaves no removal notice when withdrawn', async () => {
+  const { t, topic, linked, http, deliver, send, cancel } = await referenceDeliveryFixture();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let off: (() => void) | undefined;
+  try {
+    const opening = await deliver('baseline');
+    const quiet = await deliver('quiet');
+    await http(`/api/topics/${topic.id}/refs`, 'POST', { topicId: linked.id });
+    let first = true;
+    off = t.host.runtime._listen('hook:turn.init', async (payload) => {
+      const { topicId } = payload as { topicId: string };
+      if (topicId !== topic.id || !first) return;
+      first = false;
+      entered.resolve();
+      await release.promise;
+    });
+    const old = send('delta prepared but canceled');
+    await entered.promise;
+    const canceled = await cancel(old);
+    await http(`/api/topics/${topic.id}/refs/remove`, 'POST', { topicId: linked.id });
+    release.resolve();
+    off();
+    off = undefined;
+    const next = await deliver('ordinary');
+    const later = await deliver('ordinary again');
+    assert.equal(opening.session, next.session);
+    assert.equal(canceled.dispatchedAt, null);
+    assert.deepEqual(quiet.refs, []);
+    assert.deepEqual(next.refs, []);
+    assert.deepEqual(later.refs, []);
+  } finally {
+    release.resolve();
+    off?.();
+    await t.close();
+  }
 });

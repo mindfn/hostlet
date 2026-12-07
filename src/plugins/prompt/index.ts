@@ -75,8 +75,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         touched: Set<string> | 'all';
       }>();
       const pairOf = (topicId: string, memberId: string) => `${topicId}\0${memberId}`;
-      // A composition is only a candidate until its own turn ends: turns can be recomposed, canceled, or fail.
-      // Failed partial changes stay uncertain so their corrected entries are sent again.
+      // A composition only stages what its own turn carried; the confirmed list changes when that turn really ends.
+      // An undispatched turn showed nothing, while failed partial changes stay uncertain so corrections are sent again.
       ctx.on('turn.ended', ({ turn }) => {
         const pair = pairOf(turn.topicId, turn.memberId);
         const found = carried.get(turn.id);
@@ -84,6 +84,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!found) return;
         if (turn.status === 'completed') {
           sent.set(found.pair, found.snapshot);
+        } else if (turn.dispatchedAt === null) {
+          // Nothing was shown.
         } else if (found.touched === 'all') {
           sent.delete(found.pair);
         } else {
@@ -211,7 +213,6 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!append && existing) {
           const snapshot = new Map(refs.map((ref) => [ref.topicId, { title: ref.title, entry: topicRefEntry(ref) }]));
           if (scene) {
-            sent.delete(pair);
             carried.set(turnId, { pair, snapshot, touched: 'all' });
           } else if (!sent.has(pair)) {
             linked = refs.length ? topicRefsText(refs) : (en ? 'Referenced topics: none' : '引用的主题：没有');
