@@ -293,7 +293,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       const settle = async (job: LiveJob, result: Completion) => {
         if (!jobs.delete(job.id)) return;
         const topic = topics.get(job.topicId);
-        if (!topic) return;
+        if (!topic) {
+          forget(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId });
+          return;
+        }
         topics.status.refresh('runningJobs', job.topicId);
         const { child: _child, output, cancelReadiness: _cancel, ...record } = job;
         await finish(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId }, topic.dir, record, result, output);
@@ -342,7 +345,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           killed = true;
           output = `${output}（探测超过 ${minutes} 分钟未结束，已终止）\n`.slice(-6000);
           child.kill(true);
-        }, minutes * MINUTE).unref();
+        }, Math.min(minutes * MINUTE, 0x7fff_ffff)).unref();
         void child.exited.then(({ code }) => {
           clearTimeout(limit);
           if (job.child === child) delete job.child;
@@ -493,12 +496,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           const registration = registerCheck(job, record, open, history);
           if (registration) void registration.then((error) => {
             if (!error) return;
-            if (job.watch) {
-              job.child?.kill(true);
-              void settle(job, { code: null, signal: null, stopped: false, error });
-            } else {
-              job.child?.kill(true);
-            }
+            job.child?.kill(true);
+            if (job.watch) void settle(job, { code: null, signal: null, stopped: false, error });
           });
           if (!job.watch) void job.child!.exited.then(async ({ code, signal, stderr }) => {
             job.cancelReadiness?.();
