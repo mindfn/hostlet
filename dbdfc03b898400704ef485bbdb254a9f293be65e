@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcwjap81a34f569",
+  "plan": "plan_mxctl7cu8dbfaed1",
+  "commit": "ecd5c391478497e065ab1c717cd71899ac293e94",
+  "intent": "1ce108632574ab30018d5c4f",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796626571000,
+      "turnId": "turn_mxcwjbuzd3d029eb",
+      "approved": true,
+      "text": "同意合入 ecd5c391。独立在主干 0999ba37 的合并快照重跑，前两次退回的六个场景全部通过。迟到的旧开场与投递前撤回的新增引用，后续各连续两轮均无引用段。已投递后失败或取消的改动均能在原会话收到校正，热载和重启后的空清单只发一次。追加期间改名、改备注、归档，下一普通回合只收到变动条目。类型检查、宿主 1,395 项、SDK 8 项及空目录启动通过，1 项 Windows 专用测试跳过。[独立投递实测](res:topic/top_mwu4ub03f6bbe874/tmp/ref-review-ecd5c391/regression.log) · [追加与取消](res:topic/top_mwu4ub03f6bbe874/tmp/ref-review-ecd5c391/append-and-cancel.json) · [全量日志](res:topic/top_mwu4ub03f6bbe874/tmp/ref-review-ecd5c391/full.log)",
+      "values": {
+        "tests": "passed",
+        "highlight": "组装只暂存该回合实际携带的快照，确认推迟到回合结束。投递前撤回与投递后取消都能保住成员实际见过的引用清单。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1396",
+    "ℹ pass 1395",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
