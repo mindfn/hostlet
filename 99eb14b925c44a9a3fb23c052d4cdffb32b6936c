@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcu2kvsf18b9995",
+  "plan": "plan_mxctl8is3afa03d8",
+  "commit": "99eb14b925c44a9a3fb23c052d4cdffb32b6936c",
+  "intent": "6e8ade483c51bdc077c5f033",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796621597199,
+      "turnId": "turn_mxcu2l92c861d955",
+      "approved": true,
+      "text": "独立复核通过：planArchived（归属或承接主题已归档）统一挡住停滞/等待提醒、resumeAt 恢复、自动开工及其重试队列、额度回填、被拦交办接续和收件箱提醒；dispatchTargetArchived 跳过指向已归档主题/父主题的自动开工；并发名额不再计入归档规划；planProgress 对已归档承接主题返回空信号而不是误判受阻，删除仍判 unavailable；progress 已订阅 topic.updated，取消归档后按原逻辑恢复。改动只在 plans 插件内。tsc 通过，plans.test 66/66 本地复跑通过。",
+      "values": {
+        "tests": "passed",
+        "highlight": "用一个 planArchived 谓词覆盖所有调度入口，归档只静默不改写规划数据，取消归档即恢复。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1379",
+    "ℹ pass 1378",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
