@@ -2755,3 +2755,194 @@ test('the member-facing plan_note and plan_set schemas stay small', async (ctx) 
   const combined = size('plan_note') + size('plan_set');
   assert.ok(combined < 6750, `plan_note + plan_set member schemas stay within 10% of the measured 6139 (down from 7010), got ${combined}`);
 });
+
+test('archiving a plan home or work topic stops reminders, inbox attention and auto-resume, keeps history, and restores evaluation on unarchive', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo', enabled: false });
+  const home = t.topics.create({ title: 'Parent Program' });
+  const work = t.topics.create({ title: 'Subtask Work', parentId: home.id });
+  const externalWork = t.topics.create({ title: 'Separate Branch Work' });
+  const push = t.host.runtime.get('push');
+  const origSend = push.send.bind(push);
+  let progressPushes = 0;
+  ctx.mock.method(push, 'send', (event: string, data: unknown, client?: string) => {
+    if (event === 'plans.progress') progressPushes++;
+    return origSend(event, data, client);
+  });
+  const notices = t.host.runtime.get('notices');
+  const attention = () => notices.list().find((n) => n.key === 'plans.attention');
+  const list = async (query = '') => (await api(t, 'GET', '/api/plans' + query)).body as (Plan & { activity?: { kind: string; reason: string } })[];
+  const read = async (id: string, query = '') => (await list(query)).find((p) => p.id === id);
+
+  // Plan A: filed in unarchived home, working in child work, waiting on disabled Pat (due soon -> triggers inbox attention).
+  const planA = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Work-archived wait', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${planA.id}/start`, { topic: work.id, member: ann.id });
+  t.members.save({ ...ann, enabled: false });
+  await api(t, 'PATCH', `/api/plans/${planA.id}`, {
+    waiting: { on: pat.id, why: '待复核', until: new Date(Date.now() + 80).toISOString() },
+  });
+  await until(() => !!attention()?.text.includes('Work-archived wait'), 'initial attention notice before archiving work');
+
+  // Plan B: filed in unarchived home, working in child work, suspended with resumeAt due soon.
+  const planB = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Work-archived resume', doc: summaryDoc(home) })).body;
+  t.members.save({ ...ann, enabled: true });
+  await api(t, 'POST', `/api/plans/${planB.id}/start`, { topic: work.id, member: ann.id });
+  const resumeAt = new Date(Date.now() + 180).toISOString();
+  await api(t, 'PATCH', `/api/plans/${planB.id}`, { suspended: true, why: '暂缓', resumeAt });
+
+  const workMsgsBefore = t.messages.page(work.id, { limit: 50 }).length;
+  const pushesBefore = progressPushes;
+
+  // Archive ONLY the work topic while home remains active.
+  t.topics.archive(work.id);
+  await until(() => progressPushes > pushesBefore && !attention()?.text.includes('Work-archived wait'),
+    'archiving work topic immediately pushes plans.progress and clears inbox attention');
+
+  // History remains readable from both home and archived work, without false blocked/unavailable signal.
+  const archivedAFromHome = await read(planA.id, `?topic=${home.id}`);
+  const archivedAFromWork = await read(planA.id, `?topic=${work.id}`);
+  assert.ok(archivedAFromHome && archivedAFromWork, 'plan history remains queryable from home and archived work');
+  assert.equal(archivedAFromHome.activity, undefined, 'archived work topic does not surface as blocked/unavailable');
+  assert.ok(archivedAFromHome.trail.length >= 2, 'plan trail is preserved');
+
+  // Wait past resumeAt and re-enable Pat while work is still archived: nothing wakes, nudges, resumes, or alerts.
+  t.members.save({ ...pat, enabled: true });
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  assert.equal(t.messages.page(work.id, { limit: 50 }).length, workMsgsBefore, 'no reminder or resume nudge sent while work is archived');
+  assert.equal(kept(t, home.id).find((p) => p.id === planB.id)?.suspended, true, 'resumeAt does not fire while work is archived');
+  assert.equal(kept(t, home.id).find((p) => p.id === planB.id)?.resumeAt, resumeAt, 'resumeAt stays intact while archived');
+  assert.ok(!attention()?.text.includes('Work-archived wait'), 'no inbox attention recreated while work is archived');
+
+  // Unarchiving work restores normal evaluation: Plan B resumes automatically and nudges Ann.
+  const pushesBeforeUnarchive = progressPushes;
+  t.topics.unarchive(work.id);
+  await until(() => progressPushes > pushesBeforeUnarchive, 'unarchiving pushes plans.progress');
+  await until(() => kept(t, home.id).find((p) => p.id === planB.id)?.suspended !== true, 'resumeAt lifts after work is unarchived');
+  assert.ok(t.messages.page(work.id, { limit: 50 }).some((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(`#plans/${planB.id}`)),
+    'resumed plan nudges assignee after work is unarchived');
+
+  // Now archive home while a plan works in an unarchived separate-branch topic (externalWork): home archive also silences it.
+  const planC = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Home-archived plan', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${planC.id}/start`, { topic: externalWork.id, member: ann.id });
+  t.members.save({ ...ann, enabled: false });
+  await until(() => !!attention()?.text.includes('Home-archived plan'), 'attention shown while home is active');
+  const pushesBeforeHomeArchive = progressPushes;
+  t.topics.archive(home.id);
+  await until(() => progressPushes > pushesBeforeHomeArchive && !attention()?.text.includes('Home-archived plan'),
+    'archiving home silences plan working in another active topic and clears attention');
+  const archivedC = await read(planC.id, `?topic=${externalWork.id}`);
+  assert.ok(archivedC, 'plan history remains readable when home is archived');
+  assert.equal(archivedC.activity, undefined, 'archived home suppresses live signals');
+
+  t.topics.unarchive(home.id);
+  await until(() => !!attention()?.text.includes('Home-archived plan'), 'unarchiving home restores attention evaluation');
+});
+
+test('archiving a work topic stops pending stalled reminders and unarchiving resumes stalled nudges', async (ctx) => {
+  const { mock } = await import('node:test');
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.UTC(2026, 11, 7, 5, 0, 0) });
+  ctx.after(() => mock.timers.reset());
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Parent' });
+  const work = t.topics.create({ title: 'Stalled Work', parentId: home.id });
+  const plan = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Idle task', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${plan.id}/start`, { topic: work.id, member: ann.id });
+  const nudges = () => t.messages.page(work.id, { limit: 30 }).filter((m) => m.from.id === 'plans' && m.to.includes(ann.id) && m.content.includes(`#plans/${plan.id}`));
+  assert.equal(nudges().length, 0);
+
+  // Archive work before stallMinutes elapses, then advance well past 30 minutes + 24 hours.
+  t.topics.archive(work.id);
+  await Promise.resolve();
+  mock.timers.tick(35 * 60_000);
+  await Promise.resolve();
+  assert.equal(nudges().length, 0, 'archived work topic receives zero stalled nudges');
+  assert.equal(t.host.runtime.get('notices').list().find((n) => n.key === 'plans.attention'), undefined, 'archived work topic creates zero attention notices');
+
+  // Unarchive work: now the overdue stalled reminder fires cleanly.
+  t.topics.unarchive(work.id);
+  await api(t, 'GET', '/api/plans');
+  assert.equal(nudges().length, 1, 'unarchiving resumes stalled reminder evaluation');
+});
+
+test('archiving home or dispatch target stops auto-start and clears quota retries; archived doing plans do not consume concurrency slots', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  writePluginSettings(t.home, 'plans', { autoStartPerMember: 1 });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Goals' });
+  const archivedHome = t.topics.create({ title: 'Archived Goals' });
+  const targetWork = t.topics.create({ title: 'Existing Target' });
+  const targetParent = t.topics.create({ title: 'Parent Target' });
+  const oldWork = t.topics.create({ title: 'Old Archived Work' });
+
+  const entry = t.host.runtime.get('entry');
+  const invoke = entry.invoke.bind(entry);
+  let quotaChecks = 0;
+  ctx.mock.method(entry, 'invoke', (name: string, args: unknown, caller?: unknown) => {
+    if (name !== 'members.adapter_quota') return invoke(name, args, caller as never);
+    quotaChecks++;
+    if (quotaChecks === 1) return Promise.resolve([{ usedPercent: 100, resetsAt: Date.now() + 250 }]);
+    return Promise.resolve([{ usedPercent: 5 }]);
+  });
+
+  // 1. A quota-deferred plan in archivedHome does not auto-start once archivedHome is archived, even after quota resets; unarchiving starts it.
+  const homePlan = (await api(t, 'POST', `/api/topics/${archivedHome.id}/plans`, {
+    title: 'Archived home auto-start', doc: summaryDoc(archivedHome),
+    when: '2020-01-01T00:00',
+    dispatch: { mode: 'existing', topic: archivedHome.id, member: ann.id },
+  })).body;
+  await until(() => quotaChecks >= 1, 'initial quota probe ran');
+  t.topics.archive(archivedHome.id);
+  await new Promise((resolve) => setTimeout(resolve, 350));
+  assert.equal(kept(t, archivedHome.id).find((p) => p.id === homePlan.id)?.state, 'later', 'archived home does not auto-start after quota reset');
+
+  // 2. An active doing plan occupies Ann's autoStartPerMember=1 slot while we create dispatch plans targeting active topics.
+  const oldDoing = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: 'Old doing', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${oldDoing.id}/start`, { topic: oldWork.id, member: ann.id });
+
+  // 3. Create plans whose dispatch targets are active, then archive both dispatch targets AND oldWork (freeing the slot).
+  const existingRes = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Archived existing target', doc: summaryDoc(home),
+    when: '2020-01-01T00:00',
+    dispatch: { mode: 'existing', topic: targetWork.id, member: ann.id },
+  });
+  assert.equal(existingRes.status, 200, JSON.stringify(existingRes.body));
+  const existingPlan = existingRes.body;
+  const parentRes = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: 'Archived parent target', doc: summaryDoc(home),
+    when: '2020-01-01T00:00',
+    dispatch: { mode: 'new', parent: targetParent.id, member: ann.id },
+  });
+  assert.equal(parentRes.status, 200, JSON.stringify(parentRes.body));
+  const parentPlan = parentRes.body;
+  t.topics.archive(targetWork.id);
+  t.topics.archive(targetParent.id);
+  t.topics.archive(oldWork.id);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(kept(t, home.id).find((p) => p.id === existingPlan.id)?.state, 'later', 'archived existing target skips auto-start');
+  assert.equal(kept(t, home.id).find((p) => p.id === parentPlan.id)?.state, 'later', 'archived parent target skips auto-start');
+
+  // Unarchive targetWork: despite oldDoing still being 'doing' in archived oldWork, slot is free so existingPlan auto-starts immediately.
+  t.topics.unarchive(targetWork.id);
+  await until(() => kept(t, home.id).find((p) => p.id === existingPlan.id)?.state === 'doing',
+    'unarchiving dispatch target triggers auto-start and archived doing plan does not block concurrency slot');
+
+  // Complete existingPlan to free the slot, then unarchive targetParent and verify parentPlan auto-starts.
+  await api(t, 'PATCH', `/api/plans/${existingPlan.id}`, { state: 'done' });
+  t.topics.unarchive(targetParent.id);
+  await until(() => kept(t, home.id).find((p) => p.id === parentPlan.id)?.state === 'doing',
+    'unarchiving parent target triggers auto-start');
+
+  // Complete parentPlan, then unarchive archivedHome and verify homePlan auto-starts.
+  await api(t, 'PATCH', `/api/plans/${parentPlan.id}`, { state: 'done' });
+  t.topics.unarchive(archivedHome.id);
+  await until(() => kept(t, archivedHome.id).find((p) => p.id === homePlan.id)?.state === 'doing',
+    'unarchiving home restores auto-start');
+});

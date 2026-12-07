@@ -69,6 +69,21 @@ export const waitRequest = (plan: Plan) => plan.waiting ? plan.trail.findLast((s
 
 export const requestTopic = (where?: string) => where?.split('/')[0]?.slice('chat-'.length);
 
+type TopicLookup = { get(id: string): Topic | undefined };
+
+export const topicArchived = (topic: Topic | undefined): boolean => !!topic && topic.archivedAt !== null;
+
+/** Whether a plan is silenced by archiving: either its home topic or its assigned work topic is archived. */
+export const planArchived = (topics: TopicLookup, home: Topic, plan: Pick<Plan, 'at'>): boolean =>
+  home.archivedAt !== null || (!!plan.at && topicArchived(topics.get(plan.at)));
+
+/** Whether a plan's automatic start target topic (an existing topic or a new subtopic's parent) is archived. */
+export const dispatchTargetArchived = (topics: TopicLookup, home: Topic, dispatch?: Plan['dispatch']): boolean => {
+  if (!dispatch) return false;
+  const targetId = dispatch.mode === 'existing' ? dispatch.topic : (dispatch.parent ?? home.id);
+  return !!targetId && topicArchived(topics.get(targetId));
+};
+
 export function sharedVisibility(scopes: Message['visibility'][]): Message['visibility'] {
   if (scopes.includes('shadow')) return 'shadow';
   return scopes.find((scope): scope is string[] => Array.isArray(scope))?.filter((id) => scopes.every((scope) => visibleTo(scope, id)));
@@ -243,6 +258,7 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
   return (plan) => {
     const assignee = assigneeOf(runtime, plan);
     const signals: PlanSignals = assignee ? { assignee } : {};
+    if (plan.at && topicArchived(topics.get(plan.at))) return { signals };
     if (plan.suspended) {
       const at = parseIsoTime(plan.resumeAt);
       if (at !== undefined) {
@@ -266,7 +282,7 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
       alert: 'blocked',
     });
     const topic = plan.at ? topics.get(plan.at) : undefined;
-    if (!topic || topic.archivedAt !== null || topic.deletedAt !== null) return blocked('unavailable');
+    if (!topic || topic.deletedAt !== null) return blocked('unavailable');
     if (!a2a.worksIn(topic.id, viewerId)) return { signals };
     const assignment = assignmentContext(plan, assignee, getMessage);
     const { since, anchor, floor, on, unanchored, related } = assignment;
@@ -460,7 +476,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
     ready?(plans: { topic: Topic; plan: Plan; rule: 'ready' | 'due' }[]): void;
   }): void {
   const notices = ctx.get('notices'), push = ctx.get('push'), i18n = ctx.get('i18n');
-  const members = ctx.get('members');
+  const members = ctx.get('members'), topics = ctx.get('topics');
   ctx.effect(i18n.register('plansAttention', noticePacks));
   let workTopics = new Set<string>();
   let clock: NodeJS.Timeout | undefined;
@@ -470,7 +486,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
   function refresh() {
     const all = books(), now = Date.now();
     const read = planProgress(ctx.runtime, all.map(({ plan }) => plan), attentionMs, now);
-    const active = all.filter(({ topic, plan }) => topic.archivedAt === null
+    const active = all.filter(({ topic, plan }) => !planArchived(topics, topic, plan)
       && (plan.state === 'later' || plan.state === 'doing')
       && (!plan.suspended || !!plan.resumeAt))
       .sort((a, b) => a.plan.id.localeCompare(b.plan.id));
@@ -482,7 +498,8 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
       lastSignals = signals;
       push.send('plans.progress', {});
     }
-    const ready = items.flatMap(({ topic, plan, signals }) => !plan.suspended && plan.state === 'later' && plan.dispatch && (signals.ready || signals.due)
+    const ready = items.flatMap(({ topic, plan, signals }) => !plan.suspended && plan.state === 'later' && plan.dispatch
+      && !dispatchTargetArchived(topics, topic, plan.dispatch) && (signals.ready || signals.due)
       ? [{ topic, plan, rule: signals.ready ? 'ready' as const : 'due' as const }] : []);
     if (ready.length) update.ready?.(ready);
     const attention = items.filter(({ plan, alert }) => alert !== undefined && !update.hasSeparateNotice?.(plan)

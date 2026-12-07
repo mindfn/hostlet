@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, parseIsoTime, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
@@ -1008,7 +1008,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const read = planProgress(ctx.runtime, all.map(({ plan }) => plan), attentionMs, Date.now(), who(caller));
         return all.filter(({ topic: home, plan }) => (!topic || home.id === topic || plan.at === topic) && (state ? plan.state === state : closed || OPEN.includes(plan.state)))
           .sort((a, b) => order(a.plan, b.plan))
-          .map(({ topic: home, plan }) => view(home, plan, home.archivedAt === null ? read(plan).signals : undefined, who(caller)));
+          .map(({ topic: home, plan }) => view(home, plan, planArchived(topics, home, plan) ? undefined : read(plan).signals, who(caller)));
       },
       text(list: View[]) {
         const groups = new Map<string, View[]>();
@@ -1383,8 +1383,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     /** Wake for the earliest retry or quota reset, or soon while a receipt waits to be recorded. */
     const autoWake = () => {
       clearTimeout(autoClock);
-      // Only plans still waiting for their turn keep a retry: a plan held, started, closed or gone leaves the queue.
-      const waiting = new Set(everywhere().filter(({ topic, plan }) => topic.archivedAt === null && plan.state === 'later' && !plan.suspended && plan.dispatch).map(({ plan }) => plan.id));
+      // Only plans still waiting for their turn keep a retry: a plan held, started, closed, archived or gone leaves the queue.
+      const waiting = new Set(everywhere().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
+        && plan.state === 'later' && !plan.suspended && plan.dispatch
+        && !dispatchTargetArchived(topics, topic, plan.dispatch)).map(({ plan }) => plan.id));
       for (const id of autoFailed.keys()) if (!waiting.has(id)) autoFailed.delete(id);
       for (const id of autoQuotaWait.keys()) if (!waiting.has(id)) autoQuotaWait.delete(id);
       const due = [...autoFailed.values()].map((at) => at + autoBackoffMs).concat([...autoQuotaWait.values()].map((w) => w.until));
@@ -1404,7 +1406,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       else enabledAgents.delete(id);
       if (!hostHome.checkOnly && reenabled) {
         for (const { topic, plan } of everywhere()) {
-          if (topic.archivedAt !== null || plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
+          if (planArchived(topics, topic, plan) || plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
           void handleWaitingWake(plan.id, 'enabled');
         }
         void startReady();
@@ -1414,6 +1416,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       credentials++;
       autoQuotaWait.clear();
       if (!hostHome.checkOnly) void startReady();
+    });
+    ctx.on('topic.updated', ({ tree, trashChanged }) => {
+      if (!tree?.archiveDelta && !trashChanged?.length) return;
+      autoWake();
     });
     let autoRunning = false, autoAgain = false, autoStopped = false, autoClock: NodeJS.Timeout | undefined;
     ctx.effect(() => { autoStopped = true; clearTimeout(autoClock); });
@@ -1428,7 +1434,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const found = all.find(({ plan }) => plan.id === id);
       if (!found) return undefined;
       const { topic: home, plan } = found;
-      if (home.archivedAt !== null || plan.state !== 'later' || plan.suspended || !plan.dispatch) return undefined;
+      if (planArchived(topics, home, plan) || plan.state !== 'later' || plan.suspended || !plan.dispatch || dispatchTargetArchived(topics, home, plan.dispatch)) return undefined;
       const failed = autoFailed.get(plan.id);
       if (failed !== undefined) {
         if (failed > Date.now() - autoBackoffMs) return undefined;
@@ -1446,7 +1452,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!member || member.kind !== 'agent' || !member.enabled) return undefined;
       if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').memberIssue(member.id, OWNER_ID)) return undefined;
       // Work already handed to the member counts, recorded or still in a receipt.
-      const working = all.filter((item) => item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
+      const working = all.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
         + receipts().filter((item) => item.step?.assignee === member.id && all.some(({ plan: p }) => p.id === item.plan && p.state !== 'doing')).length;
       if (working >= rules.perMember) return undefined;
       return { home, plan, memberId: member.id, rule: refs.length ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent };
@@ -1500,7 +1506,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const found = everywhere().find(({ plan }) => plan.id === planId);
         if (!found) return;
         const { topic: home, plan } = found;
-        if (plan.state !== 'doing' || plan.suspended || !plan.waiting) return;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting) return;
         if (plan.waiting.on !== memberId || plan.waiting.since !== since || plan.waiting.until !== undefined) return;
         replace(home, plan, { ...plan, waiting: { ...plan.waiting, until: status.retryAt } });
       }).catch((error) => {
@@ -1530,6 +1536,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }] });
     }
     function sendReminder(home: Topic, plan: Plan, input: Reminder) {
+      if (planArchived(topics, home, plan)) return;
       const step: Step = { what: 'reminded', at: Date.now(), by: sender.id };
       const blocked = blockedWaits.forWait(plan);
       if (blocked) {
@@ -1575,8 +1582,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       try {
         const initial = everywhere().find(({ plan }) => plan.id === planId);
         if (!initial) return;
-        const { plan: snap } = initial;
-        if (snap.state !== 'doing' || snap.suspended || !snap.waiting || !snap.at) return;
+        const { topic: initialHome, plan: snap } = initial;
+        if (planArchived(topics, initialHome, snap) || snap.state !== 'doing' || snap.suspended || !snap.waiting || !snap.at) return;
         const { on, since, until } = snap.waiting;
         if (on === OWNER_ID || mode === 'blocked' && until !== undefined && until > Date.now()) return;
         if (deliveryPlace(snap, on)) {
@@ -1585,7 +1592,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const fresh = everywhere().find(({ plan }) => plan.id === planId);
           if (!fresh) return;
           const { topic: home, plan } = fresh;
-          if (plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+          if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
           const evidence = blockedWaits.forWait(plan);
           if (mode === 'blocked' && !evidence) return;
           if (evidence && status.unknown) {
@@ -1618,7 +1625,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const fresh = everywhere().find(({ plan }) => plan.id === planId);
         if (!fresh) return;
         const { topic: home, plan } = fresh;
-        if (plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
+        if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
         const blocked = blockedWaits.forWait(plan);
         if (blocked) {
           returnUndelivered(plan.id, blocked);
@@ -1662,7 +1669,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const fresh = everywhere().find(({ plan }) => plan.id === planId);
       if (!fresh) return;
       const { topic: home, plan } = fresh;
-      if (!plan.suspended || !plan.resumeAt) return;
+      if (planArchived(topics, home, plan) || !plan.suspended || !plan.resumeAt) return;
       const at = parseIsoTime(plan.resumeAt);
       if (at === undefined || at > Date.now()) return;
       const next: Plan = { ...plan, trail: [...plan.trail] };
@@ -1825,8 +1832,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const observeBlocked = (event: { id: string; sourceTopicId: string }) => {
       const match = blockedWaits.forEvent(event);
       if (!match) return false;
-      const { plan, step, fact } = match, on = step.waitingOn!;
+      const { topic: home, plan, step, fact } = match, on = step.waitingOn!;
       if (fact.state !== 'pending' || !fact.remaining.includes(on)) return false;
+      if (planArchived(topics, home, plan)) return false;
       const active = plan.state === 'doing' && plan.waiting?.since === step.at && plan.waiting.on === on;
       if (!active) {
         // An old approval, assignment or completed job cannot be revived by replaying its event.
