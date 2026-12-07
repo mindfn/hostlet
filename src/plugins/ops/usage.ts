@@ -16,7 +16,7 @@ const input = object({
   before: { type: 'integer', description: '对账截止时间，Unix 毫秒，不包含该时刻。' },
   client: { type: 'string', description: '客户端标识，空字符串只选客户端未知。' },
   model: { type: 'string', description: '执行时的模型，空字符串只选模型未知。' },
-  memberId: { type: 'string', member: true, description: '按成员筛选。' },
+  memberId: { type: 'string', description: '按成员筛选，支持现有成员 @句柄或成员编号（含已删除历史成员）。' },
   topicId: { type: 'string', description: '精确筛选单个主题编号；按主题子树汇总请用 scopeTopicId 配合 scope: "subtree"。' },
   scopeTopicId: { type: 'string', description: '主题范围的起点，仍可叠加 topicId 筛选；传 scope 为 topic/subtree 而省略时默认取当前主题。' },
   scope: { enum: ['topic', 'subtree', 'all'], description: '当前主题（topic）、当前与各级子主题（subtree）或全部（all）。' },
@@ -121,7 +121,12 @@ export function startUsage(ctx: Ctx) {
       }
       const topicIds = scopeRoot && query.scope !== 'all'
         ? new Set(topics.scopeIds(scopeRoot, query.scope ?? 'topic')) : undefined;
-      const filters = dimensions.filter((dimension) => query[dimensionParams[dimension]] !== undefined);
+      const resolvedMemberId = query.memberId === undefined
+        ? undefined
+        : members.resolve(query.memberId)?.id
+          ?? (query.memberId.trim().startsWith('@') ? members.requireId(query.memberId) : query.memberId);
+      const queryValues = { ...query, memberId: resolvedMemberId };
+      const filters = dimensions.filter((dimension) => queryValues[dimensionParams[dimension]] !== undefined);
       const choices = Object.fromEntries(dimensions.map((d) => [d, new Set<string>()])) as Record<Dimension, Set<string>>;
       const sessions = new Map<string, string>();
       const total = accumulator();
@@ -140,7 +145,7 @@ export function startUsage(ctx: Ctx) {
             client, model: turn.model ?? '', member: turn.memberId, topic: turn.topicId, day: dayKey(new Date(turn.endedAt)),
           };
           for (const dimension of dimensions) choices[dimension].add(values[dimension]);
-          if (filters.some((dimension) => values[dimension] !== query[dimensionParams[dimension]])) continue;
+          if (filters.some((dimension) => values[dimension] !== queryValues[dimensionParams[dimension]])) continue;
           if (!client) {
             unrecordedTurns++;
             lastUnrecordedAt = Math.max(lastUnrecordedAt ?? turn.endedAt, turn.endedAt);
@@ -165,10 +170,19 @@ export function startUsage(ctx: Ctx) {
       };
     },
     text(result) {
-      const { choices: _choices, ...summary } = result;
-      const handles = new Map([...members.list(), ...members.people()].map(({ id, handle }) => [id, `@${handle}`]));
-      const show = (value: unknown) => (typeof value === 'string' ? handles.get(value) ?? value : value);
-      return JSON.stringify(summary, (_key, value) => show(value), 2);
+      const { choices: _choices, ...summary } = result as {
+        groupBy: Dimension;
+        groups: ({ id: string } & Record<string, unknown>)[];
+        choices: unknown;
+      } & Record<string, unknown>;
+      if (summary.groupBy === 'member') {
+        const handles = new Map([...members.list(), ...members.people()].map(({ id, handle }) => [id, `@${handle}`]));
+        return JSON.stringify({
+          ...summary,
+          groups: summary.groups.map((group) => ({ ...group, id: handles.get(group.id) ?? group.id })),
+        }, null, 2);
+      }
+      return JSON.stringify(summary, null, 2);
     },
   }));
 }

@@ -191,6 +191,40 @@ test('usage groups ended attempts by the host calendar, includes missing fields 
   const removed = await read('&groupBy=member&memberId=' + bob.id);
   assert.deepEqual(removed.choices.member.find((member: { id: string }) => member.id === bob.id), { id: bob.id, label: '' });
   assert.deepEqual(removed.groups.map(({ label, turns }: { label: string; turns: number }) => [label, turns]), [['', 1]]);
+
+  // Deleted historical members keep their original IDs and can be drilled into via MCP;
+  // non-member dimensions whose raw ID matches a member/owner ID are never rewritten.
+  const ownerId = t.members.people()[0]!.id;
+  const drillTopic = t.topics.create({ title: 'Historical drill' });
+  const former = t.members.save({ name: 'Former', handle: 'former', adapter: 'echo' });
+  attempt('2026-03-08T13:00:00Z', { inputTokens: 450, outputTokens: 25 }, {
+    topicId: drillTopic.id, memberId: former.id, model: ownerId,
+  });
+  t.members.remove(former.id);
+  const memberGroups = JSON.parse((await callTool('host_invoke', {
+    name: 'ops.usage', args: { from: '2026-03-08', to: '2026-03-08', topicId: drillTopic.id, groupBy: 'member' },
+  })).text);
+  assert.deepEqual(memberGroups.groups.map(({ id, turns, inputTokens, outputTokens }: { id: string; turns: number; inputTokens: number; outputTokens: number }) => [id, turns, inputTokens, outputTokens]), [[former.id, 1, 450, 25]]);
+  const drillDeleted = await callTool('host_invoke', {
+    name: 'ops.usage', args: { from: '2026-03-08', to: '2026-03-08', topicId: drillTopic.id, memberId: memberGroups.groups[0].id },
+  });
+  assert.equal(drillDeleted.isError, false, drillDeleted.text);
+  const drillDeletedJson = JSON.parse(drillDeleted.text);
+  assert.deepEqual([drillDeletedJson.total.turns, drillDeletedJson.total.inputTokens, drillDeletedJson.total.outputTokens], [1, 450, 25]);
+  const modelGroups = JSON.parse((await callTool('host_invoke', {
+    name: 'ops.usage', args: { from: '2026-03-08', to: '2026-03-08', topicId: drillTopic.id, groupBy: 'model' },
+  })).text);
+  assert.equal(modelGroups.groups[0].id, ownerId);
+  const drillModel = await callTool('host_invoke', {
+    name: 'ops.usage', args: { from: '2026-03-08', to: '2026-03-08', topicId: drillTopic.id, model: modelGroups.groups[0].id },
+  });
+  assert.equal(drillModel.isError, false, drillModel.text);
+  assert.deepEqual(JSON.parse(drillModel.text).total.turns, 1);
+  const missingHandle = await callTool('host_invoke', {
+    name: 'ops.usage', args: { from: '2026-03-08', to: '2026-03-08', memberId: '@missing' },
+  });
+  assert.equal(missingHandle.isError, true);
+  assert.match(missingHandle.text, /没有 @missing/);
 });
 
 test('a settled attempt retains the executing client when the member seals and replaces the session', async () => {
