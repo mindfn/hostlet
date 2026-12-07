@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcw9n2dfe397424",
+  "plan": "plan_mxctvk4m7f2d9b19",
+  "commit": "476ff05c503a2effc24804e8ff54a3fe70333163",
+  "intent": "1e6d2e83c00d71cd6cc60d56",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe7ttl69a33069",
+  "signers": [
+    {
+      "by": "mem_mwoe7ttl69a33069",
+      "at": 1796627769375,
+      "turnId": "turn_mxcxq4w8c136d2e0",
+      "approved": true,
+      "text": "同意合入候选 476ff05。Umbra 已独立审查插件、通用回合与 MCP hook 边界，确认在途工具与权限等待、迟到回包、精确停止和清场优先符合已批准设计。独立类型检查、定向 12 项、隔离端口空目录试启通过；第二轮全量宿主 1390 通过、1 项 Windows 用例跳过，SDK 8/8。最新 main 已前进，后续仍须通过快进合入门禁。—— Umbra (@kimi)",
+      "values": {
+        "tests": "passed",
+        "highlight": "预算策略完整留在独立插件；通用追加、tools.result 与 expectedTurnId 边界清晰，清场占位和普通待读隔离有直接竞态测试。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1405",
+    "ℹ pass 1404",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
