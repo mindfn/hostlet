@@ -142,7 +142,9 @@ export function redactError(error: unknown, redactions: readonly string[]): unkn
   }
   return copy;
 }
-const stableServer = (server: McpServer) => server.external ? server : { name: server.name, ...(server.url ? { url: server.url } : {}) };
+const stableServer = (server: McpServer) => server.external
+  ? server
+  : { name: server.name, ...(server.url ? { url: server.url } : {}), ...(server.eager !== undefined ? { eager: server.eager } : {}) };
 const sortServers = <T extends { name: string }>(list: T[]) => [...list].sort((a, b) => a.name.localeCompare(b.name));
 
 export interface TopicSessionInfo {

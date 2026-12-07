@@ -561,6 +561,8 @@ export interface Tool {
   input: Record<string, unknown>;
   /** Which plugin registered this tool; omitted for host core operations. */
   plugin?: string;
+  /** Prefer eager schema loading on clients with native lazy loading. */
+  eager?: boolean;
   run(args: any, caller: ToolCaller): unknown | Promise<unknown>;
 }
 
@@ -588,6 +590,8 @@ export interface MountedServer {
   plugin?: string;
   /** Known tools for the console. Reading this must not wake the service. */
   tools?(): ProbedTool[];
+  /** Prefer the whole group or named tools eagerly; omitted or empty means lazy. */
+  eager?: true | string[];
   /** Handle JSON-RPC after host authentication. A missing caller is a read-only probe. */
   handle(body: unknown, caller: ToolCaller | undefined, meta: { protocolVersion?: string }): Promise<unknown>;
 }

@@ -105,7 +105,7 @@ export function topicOps(ctx: Ctx): void {
     http: ['DELETE', '/api/topics/:id/draft'], run: ({ id }) => { topics.clearDraft(requireTopic(topics, id).id); },
   });
 
-  const tool = (name: string) => ({ server: 'hostlet', name });
+  const tool = (name: string, eager = false) => ({ server: 'hostlet', name, ...(eager ? { eager: true } : {}) });
   ctx.effect(entry.group('topics', '主题树、归档与垃圾桶，摘要、引用、能力开关、改动记录和撤销'));
 
   const need = (id: string): Topic => {
@@ -470,7 +470,7 @@ export function topicOps(ctx: Ctx): void {
     name: 'topics.about', about: '一个主题的全部说明：在树上的位置、摘要、上级主题的摘要、子主题、引用的目录、产物和主题目录。',
     input: object({ id }, ['id']),
     output: topicAboutOutput, sdk: true,
-    http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about'),
+    http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about', true),
     run: (args: { id: string }) => topics.describe(need(args.id).id),
     text: async (about: TopicAbout) => topicText(about, await ctx.runtime.serial('topic.context', { topicId: about.topic.id })),
   });
@@ -564,7 +564,7 @@ export function topicOps(ctx: Ctx): void {
     about: '整份替换一个主题的摘要（当前状态的快照，不是往后追加）：只写用途、入口、稳定规则和当前卡点，不写进行中事项、待办安排或逐条进展；建议不超过 10 行或 1500 字，超过配置上限会拒绝保存。',
     input: object({ id, text: { type: 'string' } }, ['id', 'text']),
     output: summarySetOutput, sdk: true,
-    http: ['PUT', '/api/topics/:id/summary'], agent: true, topic: 'id', tool: tool('topic_summary'),
+    http: ['PUT', '/api/topics/:id/summary'], agent: true, topic: 'id', tool: tool('topic_summary', true),
     run(args: { id: string; text: string }, caller) {
       const target = need(args.id);
       const chars = args.text.trim().length;

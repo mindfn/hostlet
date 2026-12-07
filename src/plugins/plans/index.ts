@@ -963,7 +963,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         statement: { type: 'string', description: '临时验收声明的主题资源地址（tmp/ 下），空字符串清除' },
       }, ['topic', 'title']),
       output: planOutput, sdk: true,
-      http: ['POST', '/api/topics/:topic/plans'], agent: true, topic: 'topic', tool: { server: 'plans', name: 'plan_note', plugin: 'plans' },
+      http: ['POST', '/api/topics/:topic/plans'], agent: true, topic: 'topic', tool: { server: 'plans', name: 'plan_note', plugin: 'plans', eager: true },
       run(args: Details & { topic: string; title: string; message?: string; doc?: DocumentSource; state?: 'later' | 'doing'; at?: string; dispatch?: Dispatch;
         acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[]; statement?: string }, caller) {
         const topic = need(args.topic);
@@ -999,7 +999,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         closed: { type: 'boolean', description: 'true：做完的和不做了的也要' },
       }),
       output: array(planOutput), sdk: true,
-      http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans' },
+      http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans', eager: true },
       run({ topic, state, closed }: { topic?: string; state?: Plan['state']; closed?: boolean }, caller) {
         let all = everywhere();
         if (all.some(({ plan }) => OPEN.includes(plan.state) && hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) {
@@ -1057,7 +1057,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         topic: { type: 'string', description: '挪到这个主题里记着' },
       }, ['id']),
       output: planOutput, sdk: true,
-      http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans' },
+      http: ['PATCH', '/api/plans/:id'], agent: true, tool: { server: 'plans', name: 'plan_set', plugin: 'plans', eager: true },
       run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch; waiting?: { on: string; why: string; until?: string } | null;
         acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
         let found = find(args.id);
@@ -1260,7 +1260,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         parent: { type: 'string', description: '新开子主题时的父主题编号；省略按执行安排或归属主题' },
       }, ['id']),
       output: object({ ...planFields, woke: array(stringValue), created: { type: 'boolean' } }, [...requiredPlan, 'at', 'place', 'woke']), sdk: true,
-      http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans' },
+      http: ['POST', '/api/plans/:id/start'], agent: true, tool: { server: 'plans', name: 'plan_start', plugin: 'plans', eager: true },
       run(args: { id: string } & StartOptions, caller) {
         let found = find(args.id);
         if (hasConsoleTarget(found.plan.acceptance) && syncConsoleVersion()) found = find(args.id);

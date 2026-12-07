@@ -72,6 +72,7 @@ export function toolsPlugin(home: Home): Plugin {
             description: op.about,
             input: memberInput(op.input, op),
             plugin: op.plugin ?? op.tool!.plugin,
+            ...(op.tool!.eager ? { eager: true } : {}),
             run: (args, caller) => entry.say(op.name, args, caller),
           },
         })),
@@ -175,7 +176,8 @@ export function toolsPlugin(home: Home): Plugin {
         .filter((server) => topics.uses(topicId, `tools:${server}`, true) && hasVisibleTools(server, topicId, ops)).sort();
       // One cached signed token per (topic, member) while backed by the current key version.
       const serversFor = (topicId: string, member: Member): McpServer[] => {
-        const servers = enabledServers(topicId);
+        const ops = declared();
+        const servers = enabledServers(topicId, ops);
         if (!servers.length) return [];
         const pair = `${topicId}:${member.id}`;
         let issued = cachedTokens.get(pair);
@@ -183,10 +185,17 @@ export function toolsPlugin(home: Home): Plugin {
           issued = authority.issue(topicId, member.id);
           cachedTokens.set(pair, issued);
         }
-        return servers.map((server) => ({
-          name: server, url: `${entry.url}/mcp/${server}`,
-          headers: { Authorization: `Bearer ${issued.token}` },
-        }));
+        return servers.map((server) => {
+          const mountedGroup = mounted.get(server);
+          const eager = mountedGroup
+            ? mountedGroup.handler.eager
+            : visible(groupOf(server, ops), topicId).flatMap(({ tool }) => tool.eager ? [tool.name] : []).sort();
+          return {
+            name: server, url: `${entry.url}/mcp/${server}`,
+            headers: { Authorization: `Bearer ${issued.token}` },
+            ...(eager === true || (Array.isArray(eager) && eager.length) ? { eager } : {}),
+          };
+        });
       };
       ctx.note('session.mcp', { title: '平台自己的工具组，每组一个 MCP 地址', when: '这个主题启用的工具组。每次调用带着一个持久签名 token（HTTP header），说明是哪个主题、哪个成员，调用按它归属。' });
       ctx.hook('session.mcp', ({ topicId, member }) => serversFor(topicId, member));
@@ -324,7 +333,7 @@ export function toolsPlugin(home: Home): Plugin {
       const core = (tool: Tool) => ctx.effect(tools.register('hostlet', { ...tool, plugin: 'tools' }));
 
       core({
-        name: 'topic_read',
+        name: 'topic_read', eager: true,
         description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里是它的编号，以及它在哪一楼里、回复的是哪条（有的话）。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读到的消息里发给你的，只有属于当前楼（或当前没有回合）才算你读过。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
         input: object({
           limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
@@ -370,7 +379,7 @@ export function toolsPlugin(home: Home): Plugin {
       });
       const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? id).join('、')}` : '');
       core({
-        name: 'post_message',
+        name: 'post_message', eager: true,
         description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。单纯知会可直接写在本轮正文。本轮应给出的答复都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
         input: object({
           content: { type: 'string' },
@@ -398,7 +407,7 @@ export function toolsPlugin(home: Home): Plugin {
         name: 'channel.relay',
         about: '把工作发到对应主题，正文直接写任务和必要背景。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
         http: ['POST', '/api/topics/:topicId/relay'], agent: true, topic: 'fromTopic',
-        tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools' },
+        tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools', eager: true },
         input: object({
           topicId: { type: 'string', description: '发到哪个主题（主题编号 top_…，topic_tree 里有）' },
           fromTopic: { type: 'string', description: '投递的来源主题' },

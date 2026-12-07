@@ -15,6 +15,7 @@ interface Saved {
   /** What it is for, in the owner's words. */
   description?: string;
   labels?: string[];
+  eagerTools?: string[];
   enabled: boolean;
   url?: string;
   command?: string;
@@ -35,7 +36,7 @@ interface Sources {
   choice: Choice | null;
   on: boolean;
 }
-interface SaveInput { name: string; target?: string; description?: string | null; env?: string; toggle?: boolean; }
+interface SaveInput { name: string; target?: string; description?: string | null; env?: string; toggle?: boolean; eagerTools?: string[]; }
 interface CallInput {
   name: string;
   tool: string;
@@ -241,6 +242,7 @@ export function mcpPlugin(home: Home): Plugin {
             name,
             external: true,
             ...(s.url ? { url: s.url, headers: credentials?.headers ?? {} } : { command: s.command ?? '', args: s.args ?? [], env: credentials?.env ?? {} }),
+            ...(s.eagerTools?.length ? { eager: [...s.eagerTools] } : {}),
           });
         }
         const files = native.length ? hash('sha256', JSON.stringify(native.sort(([a], [b]) => a.localeCompare(b)))) : undefined;
@@ -311,6 +313,7 @@ export function mcpPlugin(home: Home): Plugin {
         name, target: { type: 'string' as const, description: '服务地址或启动命令（新增时必填；编辑已有服务时省略保留原值）。含空格的程序路径或参数各自用引号括起。' },
         description: { type: ['string', 'null'] as const, description: '服务的用途；null 或空字符串清除，修改时省略保留原值' },
         env: { type: 'string' as const, secret: true as const, format: 'key-value-lines', title: '环境变量或请求头', description: '每行一个名字和值。HTTP 服务使用请求头，命令使用环境变量。' },
+        eagerTools: { type: 'array' as const, items: { type: 'string' as const }, description: '优先 Eager 的核心工具名；省略保留原值，显式 [] 清除，其余工具默认 Lazy' },
         toggle: { type: 'boolean' as const, description: '默认开关（可单独传只切开关，也可与其他字段一起更新）' },
       };
       const needTopic = (id: string) => {
@@ -361,7 +364,7 @@ export function mcpPlugin(home: Home): Plugin {
         if (platformNames().has(name)) throw new HttpError(400, `${name} 是平台自己的服务名，换一个`);
         const all = list(topic);
         const existing = all.find((s) => s.name === name);
-        const onlyToggle = input.toggle !== undefined && input.target === undefined && input.description === undefined && input.env === undefined;
+        const onlyToggle = input.toggle !== undefined && input.target === undefined && input.description === undefined && input.env === undefined && input.eagerTools === undefined;
         if (onlyToggle) return { kind: 'toggle' as const, name, all, existing, toggle: input.toggle! };
         const parsedEnv = input.env !== undefined ? pairs(input.env) : undefined;
         const targetText = input.target !== undefined ? input.target.trim() : undefined;
@@ -395,8 +398,10 @@ export function mcpPlugin(home: Home): Plugin {
         const env = http ? {} : kept?.env ?? parsedEnv ?? {};
         const headers = http ? kept?.headers ?? parsedEnv ?? {} : {};
         const description = prepared.description === undefined ? existing?.description : prepared.description === null ? '' : prepared.description.trim();
+        const eagerTools = [...new Set((input.eagerTools ?? existing?.eagerTools ?? []).map((tool) => tool.trim()).filter(Boolean))];
         const saved: Saved = {
           name, ...(description ? { description } : {}), ...(existing?.labels ? { labels: existing.labels } : {}),
+          ...(eagerTools.length ? { eagerTools } : {}),
           enabled: toggle !== undefined ? toggle : (existing?.enabled ?? true),
           ...(http ? { ...endpoint, headers: Object.keys(headers) } : { ...endpoint, env: Object.keys(env) }),
         };

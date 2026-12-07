@@ -239,7 +239,7 @@ export default function hostApiPlugin(home: Home): Plugin {
     };
 
     tool({
-      name: 'host_apis',
+      name: 'host_apis', eager: true,
       description: '宿主自己有哪些接口可以调（查和改宿主本身和主题：现状、重启、插件、配置项、主题树……）。不带参数：每一组的用途和组里的接口名；带 group：这一组每个接口是干什么的。然后用 host_api_info 看参数，host_invoke 调。',
       input: object({ group: { type: 'string', description: '组名，比如 host' } }),
       run({ group }: { group?: string }, { topicId }) {
@@ -251,13 +251,13 @@ export default function hostApiPlugin(home: Home): Plugin {
       },
     });
     tool({
-      name: 'host_api_info',
+      name: 'host_api_info', eager: true,
       description: '一个宿主接口的完整说明和参数。name 是 组.接口，比如 host.restart。',
       input: object({ name: { type: 'string' } }, ['name']),
       run: ({ name }: { name: string }, { topicId }) => describe(find(name, topicId)),
     });
     tool({
-      name: 'host_invoke',
+      name: 'host_invoke', eager: true,
       description: `调一个宿主接口时传 name 和 args，要批准时带 why。机主补填的文本或密钥用 fill: [{path, label?, description?, required?}]，如 /env。只填已知 args，机主在卡上补全后批准。方案用 title、why 和 options，每个选项的 steps 可各带 fill，空步骤表示保留原样。用 host_apis 查操作，用 host_api_info 查参数。调用始终沿用你在当前主题的身份。${withdrawHint}`,
       input: invokeInput,
       async run(input: FromSchema<typeof invokeInput>, caller) {
