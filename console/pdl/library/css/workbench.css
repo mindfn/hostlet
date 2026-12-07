@@ -15,7 +15,7 @@
 /* 菜单项 + 末尾的操作：一整行是一项——和输入框里末尾的 ✓ 一样，操作在行里面；悬停整行高亮（项和操作一起），操作图标悬停时自己变色 */
 .menu-row { display: flex; align-items: center; border-radius: var(--r-s); }
 .menu-row:hover { background: var(--bg-hover); }
-.menu-row > [role="menuitem"] { flex: 1; min-width: 0; background: none; }
+.menu-row > [role^="menuitem"] { flex: 1; min-width: 0; background: none; }
 .menu-row > .help-q { flex: none; margin-inline: var(--sp-s); }
 .menu .menu-row > button:hover { background: none; }
 .menu-row > .btn-icon { flex: none; width: var(--ctl-m); justify-content: center; padding: 0; }

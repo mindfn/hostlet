@@ -2063,8 +2063,8 @@ test('plugin source refresh invalidates only the record with a changed value', a
   assert.deepEqual(result, { sameStructure: true, sameFirstItem: true, updated: 'Changed', affected: ['b'], verification: [] });
 });
 
-function topicNav() {
-  const nav = consoleNav(true);
+function topicNav(prefs = new Map<string, string>()) {
+  const nav = consoleNav(true, prefs);
   nav.load('pdl/engine/i18n.js');
   nav.run(`
     HL.ready = true;
@@ -2140,31 +2140,95 @@ test('pins are sorted within their siblings while search and the archive are ord
 });
 
 test('the tree toolbar keeps folding and locating in one menu, hidden while filtering', () => {
-  const nav = topicNav();
+  const prefs = new Map<string, string>();
+  const nav = topicNav(prefs);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
-    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js');
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/overlays.js');
   nav.run(`
     const topicToolbar = () => {
       const model = VM.hlNavTop();
       return PDL_BLOCKS.toolbar(pdl.views['nav.topicsTop'].blocks[0], model, model);
     };
+    const topicMenu = () => menuHtml({ items: menuItems(topicToolbar().match(/data-menu="([^"]+)"/)[1]) });
   `);
   const menu = pdl.views['nav.topicsTop'].blocks[0].items.find(
     (item: { type: string }) => item.type === 'more',
   );
   assert.ok(menu);
   assert.equal(menu.when, '!$.filtering');
-  assert.deepEqual(menu.items.map((item: { label: string }) => tZh(item.label)), ['全部展开', '全部折叠', '定位到当前对话', '收起主题栏']);
+  assert.deepEqual(menu.items.map((item: { label: string }) => tZh(item.label)), ['全部展开', '全部折叠', '定位到当前对话', '定位跟随', '收起主题栏']);
   assert.equal(menu.items[2].when, '!$.locateDisabled');
-  assert.equal(menu.items[3].act, 'hlNavCollapse');
+  assert.equal(menu.items.at(-1).act, 'hlNavCollapse');
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
   assert.doesNotMatch(nav.run('topicToolbar()') as string, /data-i="chevboth"/);
+  assert.match(nav.run('topicMenu()') as string, /role="menuitemcheckbox" aria-checked="false"[^>]*data-act="hlTopicLocateFollow"/);
+  nav.run('A.hlTopicLocateFollow()');
+  assert.match(nav.run('topicMenu()') as string, /role="menuitemcheckbox" aria-checked="true"[^>]*data-act="hlTopicLocateFollow"/);
+  const reloaded = topicNav(prefs);
+  assert.equal(reloaded.run('VM.hlNavTop().locateFollow'), true);
+  reloaded.run('A.hlTopicLocateFollow()');
+  assert.equal(topicNav(prefs).run('VM.hlNavTop().locateFollow'), false);
 
   nav.run("HL.topic = addTopic('inside'); HU.topicQ = '找不到它'; HU.topicTag = '设计'");
   assert.doesNotMatch(nav.run('topicToolbar()') as string, /data-i="more"/);
   nav.run("HU.topicQ = ''; HU.topicTag = ''; go('system')");
   assert.equal(nav.run('VM.hlNavTop().locateDisabled'), true);
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
+});
+
+test('following a different topic waits for its tree row and yields to filtering and same-topic jumps', async () => {
+  const nav = topicNav();
+  nav.run(`
+    addTopic('start');
+    addTopic('branch');
+    addTopic('leaf', { parentId: 'branch' });
+    HL.topic = { id: 'start' };
+    hlOpenTopic = async id => (HL.topic = { id });
+    let rowY = 400;
+    let mounted = true;
+    const sidebar = { scrollTop: 0, getBoundingClientRect: () => ({ top: 100, bottom: 300, height: 200 }),
+      querySelector: () => mounted && { getBoundingClientRect: () => ({
+        top: rowY - sidebar.scrollTop, bottom: rowY - sidebar.scrollTop + 32, height: 32,
+      }) },
+    };
+    document.getElementById = id => id === 'hl-nav-scroll' ? sidebar : null;
+    globalThis.CSS = { escape: id => id };
+    render = keep => RENDER_AFTER.forEach(fn => fn(keep));
+    render(true);
+  `);
+  await nav.run('Promise.resolve()');
+  nav.run('HL_NAV_LOCATE = null; sidebar.scrollTop = 0; A.hlInboxGo({ a: "chat-leaf" })');
+  await nav.run('HL_TOPIC_OPEN.promise');
+  assert.equal(nav.run('location.hash'), '#chat-leaf');
+  assert.equal(nav.run('sidebar.scrollTop'), 0);
+
+  await nav.run('A.hlTopic({ id: "start" })');
+  nav.run('A.hlTopicLocateFollow(); hlTopicFolds().branch = false; mounted = false');
+  await nav.run('A.hlTopic({ id: "leaf" })');
+  assert.equal(nav.run('hlTopicFolds().branch'), true);
+  assert.equal(nav.run('HL_NAV_LOCATE.id'), 'leaf');
+  assert.equal(nav.run('sidebar.scrollTop'), 0);
+  nav.run('mounted = true; render(true)');
+  await nav.run('Promise.resolve()');
+  assert.equal(nav.run('sidebar.scrollTop'), 216);
+  nav.run('rowY += 240; render(true)');
+  await nav.run('Promise.resolve()');
+  assert.equal(nav.run('sidebar.scrollTop'), 456);
+
+  nav.run('A.hlTopicLocateFollow(); A.hlTopicLocateFollow(); sidebar.scrollTop = 0');
+  nav.run(`
+    let jumped;
+    hlJumpToMessage = (t, mid) => { jumped = [t.id, mid]; };
+    A.hlInboxGo({ a: 'chat-leaf/msg_here' });
+    render(true);
+  `);
+  await nav.run('Promise.resolve()');
+  assert.deepEqual(nav.value('jumped'), ['leaf', 'msg_here']);
+  assert.equal(nav.run('sidebar.scrollTop'), 0);
+
+  nav.run("HU.topicQ = '别的标题'; HU.topicTag = '设计'");
+  await nav.run('A.hlTopic({ id: "start" })');
+  assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', '设计', null, 0]);
 });
 
 test('bulk folding leaves other views alone and locating reveals the current topic in the sidebar', async () => {

@@ -125,11 +125,17 @@ function pvItems(list, sc, root) {
   list.forEach(function (it) { if (it && it.from && it.item) pvList(it.from, sc, root).forEach(function (x) { one(it.item, x); }); else one(it, sc); });
   return out;
 }
-/* 菜单项（more 的 items）：每项 { label, act, args, when, tone: 'danger', cur, why }；{ from, item } 按一组数据各出一项（item 里 @ 是那一项）；{ scope } 是范围名 */
+/* 菜单项（more 的 items）：每项 { label, act, args, when, tone: 'danger', cur, checked, why }；{ from, item } 按一组数据各出一项（item 里 @ 是那一项）；{ scope } 是范围名 */
 function pvMenu(items, sc, root) {
   const out = [];
-  const one = function (it, s) { if (!pvOk(it.when, s, root)) return; if (it.scope != null) { out.push({ scope: pv(it.scope, s, root) }); return; }
-    out.push({ label: pv(it.label, s, root), act: it.act, data: pvArgsObj(it.args, s, root), danger: it.tone === 'danger', cur: !!pv(it.cur, s, root), why: pv(it.why, s, root) || '', help: pv(it.help, s, root) || undefined, stay: !!it.stay }); };
+  const one = function (it, s) {
+    if (!pvOk(it.when, s, root)) return;
+    if (it.scope != null) { out.push({ scope: pv(it.scope, s, root) }); return; }
+    const row = { label: pv(it.label, s, root), act: it.act, data: pvArgsObj(it.args, s, root), danger: it.tone === 'danger',
+      cur: !!pv(it.cur, s, root), why: pv(it.why, s, root) || '', help: pv(it.help, s, root) || undefined, stay: !!it.stay };
+    if (it.checked != null) row.checked = !!pv(it.checked, s, root);
+    out.push(row);
+  };
   (items || []).forEach(function (it) { if (it.from) pvList(it.from, sc, root).forEach(function (x) { one(it.item, x); }); else one(it, sc); });
   return out;
 }

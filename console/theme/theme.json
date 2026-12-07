@@ -1064,6 +1064,7 @@
      "unpin": "取消置顶",
      "unreadTip": "{0} 条未读消息",
      "expandBranch": "全部展开",
+     "locateFollow": "定位跟随",
      "retry": "重试加载",
      "otherRunners": "另有 {0} 位成员在跑",
      "hasCards": "有等你确认的事",
@@ -2706,6 +2707,7 @@
      "unpin": "Unpin",
      "unreadTip": "{0} unread message(s)",
      "expandBranch": "Expand all",
+     "locateFollow": "Follow current topic",
      "retry": "Retry loading",
      "otherRunners": "{0} more running",
      "hasCards": "Waiting for your confirmation",
@@ -4326,6 +4328,11 @@
           "label": "t:hl.pdl.s076",
           "act": "hlTopicLocate",
           "when": "!$.locateDisabled"
+         },
+         {
+          "label": "t:hl.nav.locateFollow",
+          "act": "hlTopicLocateFollow",
+          "checked": "$.locateFollow"
          },
          {
           "label": "t:hl.pdl.s237",

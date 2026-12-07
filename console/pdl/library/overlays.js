@@ -14,7 +14,7 @@ function floatHtml(o) {
 /* 既有浮层的 PDL 绑定：壳的角色和内容由声明给出，仍使用同一 floatHtml。 */
 PDL_COMPONENTS.floatHtml = function (o, sc, root) { const label = pv(o.label, sc, root), pop = pv(o.close, sc, root); return floatHtml({ cls: pv(o.className, sc, root), label: label, head: pop ? '<span class="u-strong grow">' + h(label) + '</span>' + popX(pop) : '', body: pvBlocks(o.blocks, sc, root) }); };   /* close：弹窗名，头上是名字和 ×（弹窗声明了 exit x 时） */
 PDL_COMPONENTS.floatHtml.catalog = { g: 'popups', props: { className: 'pop', label: '$.title', blocks: [{ type: 'text', text: '$.sub' }] } };
-/* 菜单（⋯ 打开的那种）：m = { k, items: [{ label, lead（前导内容：头像、图标，可选）, act, data, danger, cur } | { hr } | { group }] }；位置由锚定决定（触发元素是 --menu，见上面的锚定） */
+/* 菜单（⋯ 打开的那种）：m = { k, items: [{ label, lead（前导内容：头像、图标，可选）, act, data, danger, cur, checked } | { hr } | { group }] }；位置由锚定决定（触发元素是 --menu，见上面的锚定） */
 function menuHtml(m) {
   if (m.html) return floatHtml({ cls: 'menu', attrs: ' id="menu"', label: m.label || '', body: m.html, bare: true });   /* 菜单浮层里放一块组件库内容（取色） */
   /* 分组：菜单项都作用在同一个对象上时不画分组名和分隔线；只有作用对象（范围）不同的项混在一起时，范围变化处画分隔线 + 范围名。
@@ -29,7 +29,9 @@ function menuHtml(m) {
     head: filter ? search('menu-q', tc('selectMenu.search'), m.q, 'menuQ') : '', scroll: scrollRows(MENU_ROWS, '--ctl-m'), body: rows.map(function (r, i) {
     const it = r.it, d = Object.assign({}, m.k != null ? { k: m.k } : {}, it.data || {});
     const head = many && (i === 0 || r.scope !== rows[i - 1].scope) ? (i ? '<div class="divider" role="separator"></div>' : '') + (r.scope ? lrSection(r.scope, '', { v: 'float' }) : '') : '';
-    const b = '<button type="button" role="menuitem" class="' + (it.danger ? 'danger' : '') + '"' + (it.cur ? ' aria-current="true"' : '') + (it.stay ? ' data-stay' : '') + (it.why ? ' aria-disabled="true" data-tip="' + h(it.why) + '"' : actAttrs(it.act, d)) + '>' + (it.lead ? it.lead + ' ' : '') + (it.sub ? '<span class="menu-t">' + h(it.label) + '<span class="menu-sub">' + h(it.sub) + '</span></span>' : h(it.label)) + '</button>';
+    const role = it.checked == null ? 'role="menuitem"' : 'role="menuitemcheckbox" aria-checked="' + it.checked + '"';
+    const lead = it.checked == null ? it.lead : checkInd(it.checked);
+    const b = '<button type="button" ' + role + ' class="' + (it.danger ? 'danger' : '') + '"' + (it.cur ? ' aria-current="true"' : '') + (it.stay ? ' data-stay' : '') + (it.why ? ' aria-disabled="true" data-tip="' + h(it.why) + '"' : actAttrs(it.act, d)) + '>' + (lead ? lead + ' ' : '') + (it.sub ? '<span class="menu-t">' + h(it.label) + '<span class="menu-sub">' + h(it.sub) + '</span></span>' : h(it.label)) + '</button>';
     /* 项末尾的删除（it.x = { act, args, label }，下拉的选项声明的 remove）：和项并排的图标按钮，悬停变危险色 */
     /* 项末尾的说明（it.help）：同一种行，尾巴是问号提示 */
     return head + (it.x || it.help ? '<div class="menu-row">' + b + (it.x ? btn(it.x.label || tc('common.delete'), { iconOnly: true, sm: true, danger: true, icon: 'delete', act: it.x.act, data: argAttrs(it.x.args) }) : helpTip(it.help)) + '</div>' : b);   /* 停用的项：没有动作，悬停说原因 */

@@ -728,6 +728,8 @@ A.hlRunTurnOpen = async function (d) {
 /* The side list: search and the topic tree, with pins sorted among siblings. */
 const HL_TOPIC_FOLD = FOLD_TREE + 'hl-tree';
 const HL_TOPIC_FOLD_STORE = 'topicFolds';
+const HL_TOPIC_FOLLOW_STORE = 'topicLocateFollow';
+HU.topicLocateFollow = store.get(HL_TOPIC_FOLLOW_STORE, false) === true;
 function hlTopicFoldsLoad() {
   const saved = store.get(HL_TOPIC_FOLD_STORE, null);
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
@@ -762,7 +764,8 @@ function hlRevealTopic(id) {
 function hlTopicFiltering() { return !!(HU.topicQ.trim() || HU.topicTag); }
 function hlCurrentNavTopic() { return S.route === 'chat' && HL.topic ? hlTopic(HL.topic.id) : null; }
 VM.hlNavTop = function () {
-  return { q: HU.topicQ, tagLabel: HU.topicTag ? '#' + HU.topicTag : '', filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
+  return { q: HU.topicQ, tagLabel: HU.topicTag ? '#' + HU.topicTag : '', filtering: hlTopicFiltering(),
+    locateDisabled: !hlCurrentNavTopic(), locateFollow: HU.topicLocateFollow };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
 const HL_NAV_DRAWER = matchMedia('(max-width: 960px)');
@@ -815,6 +818,10 @@ A.hlTopicFoldAll = function (d) {
 };
 A.hlTopicExpand = function (d) { return A.hlTopicFoldAll({ v: 'expand', id: hlTid(d) }); };
 let HL_NAV_LOCATE = null, HL_NAV_SHOWN = false, HL_NAV_ARMED = false;
+let HL_NAV_INTERACTION = 0;
+function hlQueueTopicLocate(id, kind) {
+  HL_NAV_LOCATE = { id: id, kind: kind, until: kind === 'manual' ? 0 : Date.now() + 15000 };
+}
 A.hlTopicLocate = function () {
   const t = hlCurrentNavTopic();
   if (!t) return;
@@ -822,7 +829,13 @@ A.hlTopicLocate = function () {
   hlNavSearch();
   if (HU.pop?.kind === 'tags') HU.pop = null;
   hlRevealTopic(t.id);
-  HL_NAV_LOCATE = { id: t.id };
+  hlQueueTopicLocate(t.id, 'manual');
+  render(true);
+};
+A.hlTopicLocateFollow = function () {
+  HU.topicLocateFollow = !HU.topicLocateFollow;
+  store.set(HL_TOPIC_FOLLOW_STORE, HU.topicLocateFollow);
+  if (!HU.topicLocateFollow && HL_NAV_LOCATE?.kind === 'follow') HL_NAV_LOCATE = null;
   render(true);
 };
 onRender(function () {
@@ -834,7 +847,7 @@ onRender(function () {
   const current = HL_NAV_ARMED && hlCurrentNavTopic();
   if (current) {
     HL_NAV_ARMED = false;
-    if (!HL_NAV_LOCATE && !hlTopicFiltering()) HL_NAV_LOCATE = { id: current.id, until: Date.now() + 15000, passive: true };
+    if (!HL_NAV_LOCATE && !hlTopicFiltering()) hlQueueTopicLocate(current.id, 'shown');
   }
   const want = HL_NAV_LOCATE;
   if (!want) return;
@@ -845,20 +858,23 @@ onRender(function () {
     const nav = document.getElementById('hl-nav-scroll');
     const row = nav?.querySelector('.lr-tree .lr-head[data-act="hlTopic"][data-id="' + CSS.escape(want.id) + '"]');
     if (!row) return;
-    /* Rows loading above can push the current one down again, so a return keeps watching briefly after the row appears. */
-    if (!want.passive) HL_NAV_LOCATE = null;
+    /* Rows loading above can push the current one down again, so automatic locating keeps watching briefly. */
+    const passive = want.kind !== 'manual';
+    if (!passive) HL_NAV_LOCATE = null;
     else if (!want.seen) { want.seen = true; want.until = Math.min(want.until, Date.now() + 2000); }
     const viewport = nav.getBoundingClientRect(), target = row.getBoundingClientRect();
-    if (want.passive) {
+    if (passive) {
       if (target.top < viewport.top || target.bottom > viewport.bottom) nav.scrollTop += target.top - viewport.top - (viewport.height - target.height) / 2;
     } else if (target.bottom > viewport.bottom) nav.scrollTop += target.bottom - viewport.bottom;
     else if (target.top < viewport.top) nav.scrollTop -= viewport.top - target.top;
   });
 });
-/* Once the person moves the list, a pending return scroll no longer applies. */
+/* Once the person moves the list, automatic locating yields even if the topic is still loading. */
 ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(function (type) {
   document.addEventListener(type, function (e) {
-    if (HL_NAV_LOCATE?.passive && e.target.closest?.('#hl-nav-scroll')) HL_NAV_LOCATE = null;
+    if (!e.target.closest?.('#hl-nav-scroll')) return;
+    HL_NAV_INTERACTION++;
+    if (HL_NAV_LOCATE && HL_NAV_LOCATE.kind !== 'manual') HL_NAV_LOCATE = null;
   }, { capture: true, passive: true });
 });
 function hlTopicItemCounts(items, keyOf) {
@@ -1967,6 +1983,7 @@ PAGES.home = function () { return pdlView('page.topic'); };
 
 /* Opening a topic shows what it is; its channel is one switch away, and saying something goes there. */
 A.hlTopic = function (d) {
+  const from = HL.topic?.id, navInteraction = HL_NAV_INTERACTION;
   hlComposerPickerClose();
   if (HL_JUMP?.off == null || d.mid || HL_JUMP.topic.id !== d.id) hlCancelMessageJump();
   return hlSelectTopic(d.id, function (topic, switched) {
@@ -1986,6 +2003,9 @@ A.hlTopic = function (d) {
     if (switched) {
       HL_NAV.expand = null;
       hlRevealTopic(d.id);
+      if (HU.topicLocateFollow && from !== d.id && navInteraction === HL_NAV_INTERACTION && !hlTopicFiltering()) {
+        hlQueueTopicLocate(d.id, 'follow');
+      }
       go('chat', { p: d.id, after: show });
       return;
     }
