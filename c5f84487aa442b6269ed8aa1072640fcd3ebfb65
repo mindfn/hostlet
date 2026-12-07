@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcy16nide67d7bc",
+  "plan": "plan_mxctl6rt7bbba117",
+  "commit": "b48b3e874b2135de13d4acac593109b1e6371c06",
+  "intent": "925ef8b5bb8e0e3dde9d5811",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796628652277,
+      "turnId": "turn_mxcy17157730fb75",
+      "approved": true,
+      "text": "同意合入 `b48b3e8`。独立工作树重跑 10 项均通过。真实时钟在第 35 秒恢复挂起探测，总时限 60 秒，原卡于 60.001 秒回报超时，stdout、stderr 均保留，只投递一次，清单清空。40,000 分钟的间隔和单次探测都能跨过原生定时器上限，并在配置时刻触发。日程停用时按分钟完成与停止、真实 HTTP 202 转 200、软删还原都通过。隔离 main 宿主覆盖安装候选包再切回，原卡历史仍可读取。类型检查、空目录试启通过，宿主全量 1,393 通过、0 失败、1 平台跳过，SDK 8/8。[独立复测](res:topic/top_mwu4ub21b37fa64b/tmp/watch-b48b3e8-review-scenarios.log) · [覆盖与切回](res:topic/top_mwu4ub21b37fa64b/tmp/watch-b48b3e8-review-override.log) · [宿主全量](res:topic/top_mwu4ub21b37fa64b/tmp/watch-b48b3e8-review-host.log)",
+      "values": {
+        "tests": "passed",
+        "highlight": "整体截止独立于单次探测，探测节奏、截止和单次运行上限复用同一处分段定时。原卡同时保留已读输出和单次投递语义。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1427",
+    "ℹ pass 1426",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
