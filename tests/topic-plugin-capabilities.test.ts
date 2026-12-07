@@ -45,7 +45,9 @@ test('package declarations determine topic switches while foundation plugins sti
   const post = (path: string, body: object) => fetch(t.host.url + path, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   });
-  assert.deepEqual(await pluginCaps(), ['plugin:signals']);
+  const builtinCaps = ['plugin:signals', 'plugin:turn-budget'];
+  assert.deepEqual(await pluginCaps(), builtinCaps);
+  assert.equal(t.topics.pluginEnabled(child.id, 'turn-budget'), false);
   assert.equal(t.topics.pluginEnabled(child.id, 'topic-tools'), true);
   assert.equal((await set('plugin:topic-tools', false)).status, 400);
   assert.equal((await set('plugin:topic-tools', null)).status, 400);
@@ -64,13 +66,13 @@ test('package declarations determine topic switches while foundation plugins sti
   const source = { kind: 'local-directory', path };
   writeFileSync(manifest, `pluginId: ${id}\n`);
   assert.equal((await post('/api/plugins/install', { source })).status, 200);
-  assert.deepEqual(await pluginCaps(), [`plugin:${id}`, 'plugin:signals']);
+  assert.deepEqual(await pluginCaps(), [`plugin:${id}`, ...builtinCaps]);
   assert.equal((await set(`plugin:${id}`, false)).status, 200);
   assert.equal(t.topics.pluginEnabled(child.id, id), false);
 
   writeFileSync(manifest, `pluginId: ${id}\ntopicSwitch: false\n`);
   assert.equal((await post('/api/plugins/install', { source, replace: true })).status, 200);
-  assert.deepEqual(await pluginCaps(), ['plugin:signals']);
+  assert.deepEqual(await pluginCaps(), builtinCaps);
   assert.equal(t.topics.pluginEnabled(child.id, id), true);
   assert.equal((await set(`plugin:${id}`, false)).status, 400);
 });

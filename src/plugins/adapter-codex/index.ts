@@ -162,6 +162,7 @@ interface CodexTurn {
   replyItems: Set<string>;
   messages: Map<string, AgentMessage>;
   reportedWindow?: number;
+  outputBaseline?: number;
 }
 
 function messageType(phase: unknown): AgentMessage['type'] {
@@ -178,6 +179,7 @@ function agentMessage(turn: CodexTurn, id: string): AgentMessage {
 function open(ctx: InstanceContext): Instance {
   let peer: RpcPeer | undefined;
   let threadId = '';
+  let threadOutputTokens: number | undefined;
   let configuredModel: string | undefined;
   let alias: Promise<string | undefined> | undefined;
   const observed = new ResponsesModels();
@@ -310,7 +312,8 @@ function open(ctx: InstanceContext): Instance {
       if (turn) {
         if (!turn.codexId) identifyTurn(turn, codexId);
       } else {
-        turn = { id: `codex:${codexId}`, codexId, startedAt: receivedAt, replyItems: new Set(), messages: new Map() };
+        turn = { id: `codex:${codexId}`, codexId, startedAt: receivedAt, replyItems: new Set(), messages: new Map(), outputBaseline: threadOutputTokens };
+        threadOutputTokens = undefined;
         ctx.emit({ type: 'turn_start', turn: turn.id, origin: 'self' });
       }
       return;
@@ -330,12 +333,22 @@ function open(ctx: InstanceContext): Instance {
       const last = params.tokenUsage?.last ?? {};
       const reportedWindow = windowTokens(params.tokenUsage?.modelContextWindow);
       if (turn && reportedWindow !== undefined) turn.reportedWindow = reportedWindow;
+      let turnOutputTokens: number | undefined;
+      const totalOutput = params.tokenUsage?.total?.outputTokens;
+      if (turn?.codexId && params.turnId === turn.codexId && params.threadId === threadId
+        && Number.isSafeInteger(totalOutput) && totalOutput >= 0) {
+        threadOutputTokens = Math.max(threadOutputTokens ?? totalOutput, totalOutput);
+        if (turn.outputBaseline !== undefined && totalOutput >= turn.outputBaseline) {
+          turnOutputTokens = threadOutputTokens - turn.outputBaseline;
+        }
+      }
       const usage: Usage = {
         inputTokens: last.inputTokens, outputTokens: last.outputTokens, cachedReadTokens: last.cachedInputTokens,
         totalTokens: params.tokenUsage?.total?.totalTokens,
         contextSize: reportedWindow ?? turn?.reportedWindow ?? windowOverride, contextUsed: last.totalTokens,
       };
-      ctx.emit({ type: 'usage', ...(turn ? { turn: turn.id } : {}), usage });
+      ctx.emit({ type: 'usage', ...(turn ? { turn: turn.id } : {}), usage,
+        ...(turnOutputTokens === undefined ? {} : { turnOutputTokens }) });
       return;
     }
     if (!turn) return;
@@ -476,6 +489,7 @@ function open(ctx: InstanceContext): Instance {
           })
         : started.request('thread/start', params, 60_000)).catch(classify);
       threadId = result.thread.id;
+      threadOutputTokens = input.sessionId ? undefined : 0;
       if (input.sessionId && (input.opening || input.changed?.includes('prompt'))) {
         // A resumed Codex thread replays its original developer message. Install the current
         // Hostlet instructions in model-visible history before the next turn can start.
@@ -491,7 +505,10 @@ function open(ctx: InstanceContext): Instance {
     },
     send(input) {
       observed.beginDispatch();
-      const current: CodexTurn = { id: input.turnId, startedAt: Date.now(), replyItems: new Set(), messages: new Map() };
+      const current: CodexTurn = {
+        id: input.turnId, startedAt: Date.now(), replyItems: new Set(), messages: new Map(), outputBaseline: threadOutputTokens,
+      };
+      threadOutputTokens = undefined;
       turn = current;
       peer!.request('turn/start', {
         threadId, input: text(input.text), ...turnSettings,

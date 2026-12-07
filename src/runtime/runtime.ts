@@ -300,9 +300,9 @@ export class Runtime {
     return (await this.serialBy(name, input)).map((x) => x.value);
   }
 
-  /** Whether this plugin currently contributes to the hook. */
-  hasHook(name: keyof Hooks & string, plugin: string): boolean {
-    return (this.listeners.get('hook:' + name) ?? []).some((fn) => this.hookOwners.get(fn)?.plugin.name === plugin);
+  /** Whether any listener, or one owned by the given plugin, currently contributes. */
+  hasHook(name: keyof Hooks & string, plugin?: string): boolean {
+    return (this.listeners.get('hook:' + name) ?? []).some((fn) => plugin === undefined || this.hookOwners.get(fn)?.plugin.name === plugin);
   }
 
   /** The same, with the plugin each answer came from. A named read visits only that contributor. */

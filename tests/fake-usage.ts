@@ -4,6 +4,7 @@ const client = process.argv[2]!;
 const sessionId = `fixture-${client}`;
 let resumed = false;
 let firstPrompt: number | undefined;
+let codexTurns = 0;
 
 const send = (message: object) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const reply = (id: number, result: object) => send({ id, result });
@@ -79,15 +80,21 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     case 'thread/start':
       reply(id, { thread: { id: sessionId } });
       return;
-    case 'turn/start':
-      reply(id, { turn: { id: 'codex-turn' } });
-      notify('thread/tokenUsage/updated', { tokenUsage: {
-        last: { inputTokens: 100, cachedInputTokens: 80, outputTokens: 20, totalTokens: 123 },
-        total: { totalTokens: 200 },
+    case 'turn/start': {
+      const turnId = 'codex-turn-' + ++codexTurns;
+      reply(id, { turn: { id: turnId } });
+      notify('turn/started', { threadId: sessionId, turn: { id: turnId } });
+      const last = { inputTokens: 100, cachedInputTokens: 80, outputTokens: 20, totalTokens: 123 };
+      notify('thread/tokenUsage/updated', { threadId: sessionId, turnId: 'another-turn', tokenUsage: {
+        last, total: { totalTokens: 200, outputTokens: 9_000 },
+      } });
+      notify('thread/tokenUsage/updated', { threadId: sessionId, turnId, tokenUsage: {
+        last, total: { totalTokens: 200, outputTokens: 20 * codexTurns },
       } });
       notify('item/agentMessage/delta', { itemId: 'answer', delta: 'Fixture reply' });
       notify('turn/completed', { turn: { status: 'completed' } });
       return;
+    }
     default:
       send({ id, error: { code: -32601, message: `no ${method}` } });
   }
