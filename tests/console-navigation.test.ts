@@ -2140,8 +2140,7 @@ test('pins are sorted within their siblings while search and the archive are ord
 });
 
 test('the tree toolbar keeps folding and locating in one menu, hidden while filtering', () => {
-  const prefs = new Map<string, string>();
-  const nav = topicNav(prefs);
+  const nav = topicNav();
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/overlays.js');
   nav.run(`
@@ -2149,25 +2148,21 @@ test('the tree toolbar keeps folding and locating in one menu, hidden while filt
       const model = VM.hlNavTop();
       return PDL_BLOCKS.toolbar(pdl.views['nav.topicsTop'].blocks[0], model, model);
     };
-    const topicMenu = () => menuHtml({ items: menuItems(topicToolbar().match(/data-menu="([^"]+)"/)[1]) });
   `);
   const menu = pdl.views['nav.topicsTop'].blocks[0].items.find(
     (item: { type: string }) => item.type === 'more',
   );
   assert.ok(menu);
   assert.equal(menu.when, '!$.filtering');
-  assert.deepEqual(menu.items.map((item: { label: string }) => tZh(item.label)), ['全部展开', '全部折叠', '定位到当前对话', '定位跟随', '收起主题栏']);
+  assert.deepEqual(menu.items.map((item: { label: string }) => tZh(item.label)), ['全部展开', '全部折叠', '定位到当前主题', '收起主题栏']);
   assert.equal(menu.items[2].when, '!$.locateDisabled');
   assert.equal(menu.items.at(-1).act, 'hlNavCollapse');
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
   assert.doesNotMatch(nav.run('topicToolbar()') as string, /data-i="chevboth"/);
-  assert.match(nav.run('topicMenu()') as string, /role="menuitemcheckbox" aria-checked="false"[^>]*data-act="hlTopicLocateFollow"/);
-  nav.run('A.hlTopicLocateFollow()');
-  assert.match(nav.run('topicMenu()') as string, /role="menuitemcheckbox" aria-checked="true"[^>]*data-act="hlTopicLocateFollow"/);
-  const reloaded = topicNav(prefs);
-  assert.equal(reloaded.run('VM.hlNavTop().locateFollow'), true);
-  reloaded.run('A.hlTopicLocateFollow()');
-  assert.equal(topicNav(prefs).run('VM.hlNavTop().locateFollow'), false);
+  assert.match(
+    nav.run("menuHtml({ items: [{ label: 'Checked', act: 'noop', checked: true }, { label: 'Unchecked', act: 'noop', checked: false }] })") as string,
+    /role="menuitemcheckbox" aria-checked="true"[\s\S]*role="menuitemcheckbox" aria-checked="false"/,
+  );
 
   nav.run("HL.topic = addTopic('inside'); HU.topicQ = '找不到它'; HU.topicTag = '设计'");
   assert.doesNotMatch(nav.run('topicToolbar()') as string, /data-i="more"/);
@@ -2176,7 +2171,7 @@ test('the tree toolbar keeps folding and locating in one menu, hidden while filt
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
 });
 
-test('following a different topic waits for its tree row and yields to filtering and same-topic jumps', async () => {
+test('following a different topic defaults on via host settings, waits for its tree row, and yields to filtering, disabling, and same-topic jumps', async () => {
   const nav = topicNav();
   nav.run(`
     addTopic('start');
@@ -2184,6 +2179,9 @@ test('following a different topic waits for its tree row and yields to filtering
     addTopic('leaf', { parentId: 'branch' });
     HL.topic = { id: 'start' };
     hlOpenTopic = async id => (HL.topic = { id });
+    const setFollow = value => {
+      HLP.config = { groups: [{ scope: 'settings', fields: [{ key: 'topics.locateFollow', value }] }] };
+    };
     let rowY = 400;
     let mounted = true;
     const sidebar = { scrollTop: 0, getBoundingClientRect: () => ({ top: 100, bottom: 300, height: 200 }),
@@ -2197,13 +2195,7 @@ test('following a different topic waits for its tree row and yields to filtering
     render(true);
   `);
   await nav.run('Promise.resolve()');
-  nav.run('HL_NAV_LOCATE = null; sidebar.scrollTop = 0; A.hlInboxGo({ a: "chat-leaf" })');
-  await nav.run('HL_TOPIC_OPEN.promise');
-  assert.equal(nav.run('location.hash'), '#chat-leaf');
-  assert.equal(nav.run('sidebar.scrollTop'), 0);
-
-  await nav.run('A.hlTopic({ id: "start" })');
-  nav.run('A.hlTopicLocateFollow(); hlTopicFolds().branch = false; mounted = false');
+  nav.run('HL_NAV_LOCATE = null; sidebar.scrollTop = 0; hlTopicFolds().branch = false; mounted = false');
   await nav.run('A.hlTopic({ id: "leaf" })');
   assert.equal(nav.run('hlTopicFolds().branch'), true);
   assert.equal(nav.run('HL_NAV_LOCATE.id'), 'leaf');
@@ -2215,7 +2207,7 @@ test('following a different topic waits for its tree row and yields to filtering
   await nav.run('Promise.resolve()');
   assert.equal(nav.run('sidebar.scrollTop'), 456);
 
-  nav.run('A.hlTopicLocateFollow(); A.hlTopicLocateFollow(); sidebar.scrollTop = 0');
+  nav.run('HL_NAV_LOCATE = null; sidebar.scrollTop = 0');
   nav.run(`
     let jumped;
     hlJumpToMessage = (t, mid) => { jumped = [t.id, mid]; };
@@ -2229,6 +2221,21 @@ test('following a different topic waits for its tree row and yields to filtering
   nav.run("HU.topicQ = '别的标题'; HU.topicTag = '设计'");
   await nav.run('A.hlTopic({ id: "start" })');
   assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', '设计', null, 0]);
+
+  nav.run("HU.topicQ = ''; HU.topicTag = ''; setFollow(false); sidebar.scrollTop = 0; A.hlInboxGo({ a: 'chat-leaf' })");
+  await nav.run('HL_TOPIC_OPEN.promise');
+  assert.equal(nav.run('location.hash'), '#chat-leaf');
+  assert.equal(nav.run('HL_NAV_LOCATE'), null);
+  assert.equal(nav.run('sidebar.scrollTop'), 0);
+
+  await nav.run('A.hlTopic({ id: "start" })');
+  nav.run('setFollow(true); mounted = false');
+  await nav.run('A.hlTopic({ id: "leaf" })');
+  assert.equal(nav.run('HL_NAV_LOCATE.kind'), 'follow');
+  nav.run('setFollow(false); mounted = true; render(true)');
+  await nav.run('Promise.resolve()');
+  assert.equal(nav.run('HL_NAV_LOCATE'), null);
+  assert.equal(nav.run('sidebar.scrollTop'), 0);
 });
 
 test('bulk folding leaves other views alone and locating reveals the current topic in the sidebar', async () => {
