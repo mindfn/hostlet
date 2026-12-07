@@ -170,7 +170,8 @@ export interface JobStart {
  * the member, which wakes it.
  */
 export interface Job extends JobStart {
-  child: Child;
+  /** A watch has no process of its own between probes. */
+  child?: Child;
   output: string;
   stopped?: boolean;
 }
