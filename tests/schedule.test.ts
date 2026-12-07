@@ -277,31 +277,148 @@ test('automatic failure disables the task and notifies the owner, while manual f
   assert.equal(tasks.find(({ id }: Task) => id === task.id).enabled, false);
   assert.match(notices.list().find((n) => n.key === 'schedule:' + task.id)!.text, /执行失败.*成员已经不在了.*已停用.*Notification setup/);
   assert.equal(t.history(topic.id).length, 0);
+  t.topics.archive(topic.id);
+  assert.equal(notices.list().some((n) => n.key === 'schedule:' + task.id), false);
+  assert.equal(readTasks(t.home).find((row) => row.id === task.id)!.enabled, false);
   mock.timers.reset();
   await t.close();
 });
 
-test('an archived topic skips due invocations and a recurring task advances, while manual attempts report the archive', async ({ mock }) => {
+test('archiving a subtree cancels its pending work immediately and preserves calendar and run history', async (suite) => {
   const t = await testHost();
-  const topic = t.topics.create({ title: 'Archived topic' });
+  suite.after(() => t.close());
+  const parent = t.topics.create({ title: 'Closing project' });
+  const child = t.topics.create({ title: 'Child', parentId: parent.id });
+  const elsewhere = t.topics.create({ title: 'Other project' });
   const now = Date.now();
-  mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
-  const input = message(topic.id, 'archived');
-  const task = await create(t, input, { kind: 'every', minutes: 1, from: now });
-  const once = await create(t, input, { kind: 'once', at: now + 10_000 });
+  suite.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const repeat = await create(t, message(parent.id, 'from parent'), { kind: 'every', minutes: 1, from: now });
+  const once = await create(t, message(child.id, 'from child'), { kind: 'once', at: now + 10_000 });
+  const other = await create(t, message(elsewhere.id, 'outside'));
+  const global = await create(t, { op: 'host.status' });
+  const run = await api(t, 'POST', taskURL + '/' + repeat.id + '/run');
+  assert.equal(run.body.ok, true);
+
+  const entry = t.host.runtime.get('entry');
+  const reminder = (title: string, at: number, topicId?: string) => entry.invoke('schedule.event_create', {
+    title, start: now + 120_000, remind: { at }, topicId,
+  }) as Promise<CalendarEvent>;
+  const pending = await reminder('Child event', now + 30_000, child.id);
+  const delivered = await reminder('Earlier reminder', now + 1_000, child.id);
+  const globalEvent = await reminder('Global event', now + 3_600_000);
+  suite.mock.timers.tick(1_000);
+  const eventRows = () => entry.invoke('schedule.events', {}) as Promise<CalendarEvent[]>;
+  const sent = (await eventRows()).find((event) => event.id === delivered.id)!;
+  assert.ok(sent.remind?.sentAt);
+  const rowsBeforeArchive = runRows(t.home);
+  const notices = t.host.runtime.get('notices');
+  for (const task of [repeat, other]) notices.add({ from: { kind: 'member', id: 'schedule' }, key: 'schedule:' + task.id, text: '上次执行失败' });
+
+  t.topics.archive(parent.id);
+  const ids = () => readTasks(t.home).map((task) => task.id);
+  assert.ok(!ids().includes(repeat.id) && !ids().includes(once.id));
+  assert.ok(ids().includes(other.id) && ids().includes(global.id));
+  assert.equal(notices.list().some((n) => n.key === 'schedule:' + repeat.id), false);
+  assert.ok(notices.list().some((n) => n.key === 'schedule:' + other.id));
+  const events = await eventRows();
+  assert.equal(events.find((event) => event.id === pending.id)!.remind, undefined);
+  assert.deepEqual(events.find((event) => event.id === delivered.id)!.remind, sent.remind);
+  assert.ok(events.find((event) => event.id === globalEvent.id)!.remind);
+  assert.ok((await api(t, 'GET', dayURL() + '&topic=' + parent.id)).body.ran.some((row: Run) => row.id === run.body.id));
+  assert.equal((await api(t, 'POST', taskURL, { ...message(child.id, 'archived'), when: nextHour() })).status, 400);
+  t.topics.unarchive(parent.id);
+  suite.mock.timers.tick(120_000);
+  assert.deepEqual(runRows(t.home), rowsBeforeArchive);
+  assert.equal(t.messages.page(child.id).filter((m) => m.from.id === 'schedule:reminder').length, 1);
+});
+
+test('clear_pending requires an exact topic and applies member ownership to tasks and event reminders', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const topic = t.topics.create({ title: 'Standby' });
+  const child = t.topics.create({ title: 'Child stays active', parentId: topic.id });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const own = await wake(t, topic.id, ann.id, 60);
+  const other = await wake(t, topic.id, bob.id, 60);
+  const separate = await wake(t, child.id, ann.id, 60);
+  const paused = await create(t, message(topic.id, 'intentionally paused'));
+  await api(t, 'PATCH', taskURL + '/' + paused.id, { enabled: false });
+  const entry = t.host.runtime.get('entry');
+  const at = Date.now() + 3_600_000;
+  const event = (member: typeof ann) => entry.invoke('schedule.event_create', {
+    title: member.name, start: at, remind: { at },
+  }, { member, topicId: topic.id }) as Promise<CalendarEvent>;
+  const annEvent = await event(ann);
+  const bobEvent = await event(bob);
+  const caller = { member: ann, topicId: topic.id };
+  const clear = (args: object) => entry.invoke('schedule.clear_pending', args, caller);
+  await assert.rejects(() => clear({}), /topicId/);
+  await assert.rejects(() => clear({ topicId: child.id }), /批准|范围/);
+  assert.deepEqual(await clear({ topicId: topic.id }), { tasks: 1, reminders: 1 });
+  assert.deepEqual(await clear({ topicId: topic.id }), { tasks: 0, reminders: 0 });
+  const tasks = readTasks(t.home).map((task) => task.id);
+  assert.equal(tasks.includes(own), false);
+  assert.ok(tasks.includes(other) && tasks.includes(separate) && tasks.includes(paused.id));
+  const events = await entry.invoke('schedule.events', {}) as CalendarEvent[];
+  assert.equal(events.find((one) => one.id === annEvent.id)!.remind, undefined);
+  assert.equal(events.find((one) => one.id === bobEvent.id)!.remind?.at, at);
+  const owner = await api(t, 'DELETE', '/api/schedule/topics/' + topic.id + '/pending');
+  assert.deepEqual(owner, { status: 200, body: { tasks: 1, reminders: 1 } });
+  assert.equal(t.topics.isArchived(topic.id), false);
+  assert.ok(readTasks(t.home).some((task) => task.id === paused.id && !task.enabled));
+});
+
+test('schedule clears a topic archived while the plugin was stopped before catching up overdue work', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close());
+  const topic = t.topics.create({ title: 'Archived offline' });
+  const runtime = t.host.runtime;
+  const now = Date.now();
+  suite.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const task = await create(t, message(topic.id, 'overdue wake'), { kind: 'once', at: now + 1_000 });
+  const input = { title: 'Archived offline', start: now + 1_000, topicId: topic.id, remind: { at: now + 1_000 } };
+  const event = await runtime.get('entry').invoke('schedule.event_create', input) as CalendarEvent;
+  await runtime.disable('schedule');
   t.topics.archive(topic.id);
-  mock.timers.tick(60_000);
-  const tasks = readTasks(t.home);
-  assert.equal(tasks.some(({ id }) => id === once.id), false);
-  assert.equal(tasks.find(({ id }) => id === task.id)!.next, now + 120_000);
+  suite.mock.timers.tick(5_000);
+  await runtime.enable('schedule');
+  assert.ok(!readTasks(t.home).some((row) => row.id === task.id));
+  const events = await runtime.get('entry').invoke('schedule.events', {}) as CalendarEvent[];
+  assert.equal(events.find((row) => row.id === event.id)!.remind, undefined);
+  suite.mock.timers.tick(5_000);
   assert.deepEqual(runRows(t.home), []);
-  const path = taskURL + '/' + task.id;
-  for (const [method, url, body] of [['POST', path + '/run', undefined], ['PATCH', path, { enabled: false }], ['POST', taskURL, { ...input, when: nextHour() }]] as const) {
-    const result = await api(t, method, url, body);
-    assert.deepEqual([result.status, result.body.error], [400, '主题已归档']);
+  assert.equal(t.messages.page(topic.id).length, 0);
+});
+
+test('failure after archive or bulk cancellation finishes the existing run without reopening a notice', async (suite) => {
+  const pending = Promise.withResolvers<void>();
+  const t = await testHost();
+  suite.after(() => t.close());
+  const runtime = t.host.runtime;
+  const entry = runtime.get('entry');
+  const unregister = entry.op({
+    name: 'schedule.test_wait', about: '等待测试释放', input: object({}), http: ['POST', '/api/schedule/test-wait'],
+    run: () => pending.promise,
+  });
+  suite.after(unregister);
+  const archived = t.topics.create({ title: 'Archive during run' });
+  const active = t.topics.create({ title: 'Cancel next occurrence' });
+  const now = Date.now();
+  suite.mock.timers.enable({ apis: ['Date', 'setTimeout'], now });
+  const once = await create(t, { topicId: archived.id, op: 'schedule.test_wait' }, { kind: 'once', at: now + 60_000 });
+  const recurring = await create(t, { topicId: active.id, op: 'schedule.test_wait' }, { kind: 'every', minutes: 1, from: now });
+  suite.mock.timers.tick(60_000);
+  const before = runRows(t.home);
+  assert.deepEqual(before.map((run) => run.taskId).sort(), [once.id, recurring.id].sort());
+  t.topics.archive(archived.id);
+  assert.deepEqual(await entry.invoke('schedule.clear_pending', { topicId: active.id }), { tasks: 1, reminders: 0 });
+  pending.reject(new Error('late failure'));
+  const day = (await api(t, 'GET', dayURL())).body;
+  for (const run of before) {
+    assert.ok(day.ran.some((row: Run) => row.id === run.id && row.error === 'late failure'));
+    assert.equal(runtime.get('notices').list().some((notice) => notice.key === 'schedule:' + run.taskId), false);
   }
-  mock.timers.reset();
-  await t.close();
 });
 
 test('restart reports unfinished operations and makes up the most recent overdue occurrence', async () => {

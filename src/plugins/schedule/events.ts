@@ -9,7 +9,7 @@ export interface EventReminder {
   targets?: string[];
   /** Optional custom reminder text. */
   content?: string;
-  /** Timestamp when the reminder was delivered (or skipped for archived topic). */
+  /** Timestamp when the reminder was delivered. */
   sentAt?: number;
   /** Destination address opened by the reminder (e.g. message or event ref). */
   open?: string;

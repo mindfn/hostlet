@@ -273,6 +273,47 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         publish();
       };
 
+      const archived = ({ topicId }: { topicId?: string }) => topicId !== undefined && topics.isArchived(topicId);
+      const clearPending = (matches: (row: Pick<Operation, 'topicId' | 'by'>) => boolean) => {
+        const before = tasks.length;
+        tasks = tasks.filter((task) => {
+          if (!matches(task)) return true;
+          if (!task.enabled) {
+            if (archived(task)) notices.removeKey('schedule:' + task.id);
+            return true;
+          }
+          failures.delete(task.id);
+          held.delete(task.id);
+          notices.removeKey('schedule:' + task.id);
+          return false;
+        });
+        let reminders = 0;
+        for (const event of events) {
+          const remind = event.remind;
+          if (!remind || remind.sentAt !== undefined || !matches(event)) continue;
+          if (remind.error !== undefined) {
+            if (archived(event)) notices.removeKey('schedule:event:' + event.id);
+            continue;
+          }
+          if (reminding.has(event.id)) continue;
+          delete event.remind;
+          event.updatedAt = Date.now();
+          heldEvents.delete(event.id);
+          notices.removeKey('schedule:event:' + event.id);
+          reminders++;
+        }
+        const removed = before - tasks.length;
+        if (removed) changed();
+        if (reminders) eventsChanged();
+        return { tasks: removed, reminders };
+      };
+
+      ctx.on('topic.updated', ({ topic, tree }) => {
+        if (tree?.archiveDelta === 1) clearPending((row) => row.topicId === topic.id);
+      });
+      // The topic may have been archived before this version was installed or while schedule was stopped.
+      clearPending(archived);
+
       async function fireEventReminder(event: CalendarEvent, now: number) {
         const remind = event.remind;
         if (!remind) return;
@@ -282,17 +323,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const text = `日程提醒：${event.title}（${span}）${detail}`;
         try {
           if (event.topicId !== undefined) {
-            if (topics.isArchived(event.topicId)) {
-              remind.sentAt = now;
-            } else {
-              const result = await entry.invoke('schedule.remind', {
-                id: event.topicId,
-                content: text,
-                ...(remind.targets?.length ? { targets: remind.targets } : {}),
-              }, { topicId: event.topicId }) as { open?: unknown } | undefined;
-              remind.sentAt = now;
-              if (typeof result?.open === 'string') remind.open = result.open;
-            }
+            const result = await entry.invoke('schedule.remind', {
+              id: event.topicId,
+              content: text,
+              ...(remind.targets?.length ? { targets: remind.targets } : {}),
+            }, { topicId: event.topicId }) as { open?: unknown } | undefined;
+            remind.sentAt = now;
+            if (typeof result?.open === 'string') remind.open = result.open;
           } else {
             const open = event.ref || address.page('schedule');
             notices.add({
@@ -308,7 +345,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           delete remind.error;
         } catch (error) {
           remind.error = errorText(error);
-          notices.add({
+          if (!archived(event)) notices.add({
             from: sender,
             key: 'schedule:event:' + event.id,
             text: `日程提醒发送失败（${remind.error}）：${event.title}`,
@@ -411,7 +448,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (finished.ok) {
           failures.delete(task.id);
           notices.removeKey('schedule:' + task.id);
-        } else if (!manual && finished.error !== undefined) {
+        } else if (!manual && finished.error !== undefined && !archived(task) && (!next || tasks.some((one) => one.id === task.id))) {
           const recurring = next !== undefined && tasks.includes(next);
           const permanent = isPermanentFailure(caught);
           const count = recurring && !permanent ? (failures.get(task.id) ?? 0) + 1 : 0;
@@ -452,7 +489,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           });
           changed();
           for (const { task, next } of pending) {
-            if (task.topicId === undefined || !topics.isArchived(task.topicId)) {
+            if (!archived(task)) {
               void run(task, now, false, next).catch((error) => ctx.runtime.onError('schedule.run', error));
             }
           }
@@ -1098,6 +1135,15 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           changed();
         },
         text: () => '已取消。',
+      }));
+      ctx.effect(entry.op({
+        name: 'schedule.clear_pending', about: '按主题取消启用的定时任务及日程事项的待发提醒。成员仅清理本人创建的项。保留事项和执行记录。',
+        input: object({ topicId: { type: 'string', minLength: 1, description: '要清理的主题编号' } }, ['topicId']),
+        http: ['DELETE', '/api/schedule/topics/:topicId/pending'], agent: true, topic: 'topicId', reach: 'own', named: true,
+        run({ topicId }, { member }) {
+          topicFor(topicId);
+          return clearPending((row) => row.topicId === topicId && (!member || row.by === member.id));
+        },
       }));
       ctx.effect(entry.op({
         name: 'schedule.run_remove', about: '删除一条已结束的日程执行记录。',
