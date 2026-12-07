@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcxw25qec823a9e",
+  "plan": "plan_mxcuqlif8567584e",
+  "commit": "96d387de3acecbb4eb67c75b3259b1760285efcb",
+  "intent": "50e911fa0e2567e0a052debb",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796628046061,
+      "turnId": "turn_mxcxw2h91a29ba93",
+      "approved": true,
+      "text": "96d387d 独立复核通过。两条原复现、会话和来源相关 40 项均通过，并验证无 Eager 名单的旧上游哈希和保留本地选择仍有效。上游更新非空名单会补发来源卡，同为 Lazy 的省略和 [] 沿用原进程且静默。作者全量宿主 1399 通过、1 跳过，SDK 8/8。合入前由正式门禁复验当前主干上的类型检查、全量和隔离启动。",
+      "values": {
+        "tests": "passed",
+        "highlight": "空名单在 StartInput 采集处归一，非空名单纳入上游版本，既有无名单配置保留旧哈希。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1409",
+    "ℹ pass 1408",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
