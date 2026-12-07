@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcu0mnz1cc9031d",
+  "plan": "plan_mxctl7x8036bd683",
+  "commit": "770e4ff7048b574e65f055bc2fa3ee137867be43",
+  "intent": "520ed33d54a2778d0b3b763d",
+  "via": "quorum",
+  "approvedBy": "mem_mx1l256z2f2d2ad8",
+  "signers": [
+    {
+      "by": "mem_mx1l256z2f2d2ad8",
+      "at": 1796622001634,
+      "turnId": "turn_mxcuca3pdbc370d7",
+      "approved": true,
+      "text": "独立复核了 770e4ff（feat/schedule-archive-cleanup），在独立 worktree（tmp/review-770e4ff）跑完 npm run typecheck、全量 npm test（1378 通过 / 0 失败 / 1 跳过，SDK 测试 8/8 通过）与空目录 --check 启动检查，全部通过。核实 src/core/topics.ts 的 applyArchive 在整批写完后为每个受影响主题（含子树后代）发出带 tree.archiveDelta === 1 的 topic.updated，无需改核心。schedule 插件复用单一 clearPending 统一处理归档事件、启动补清（早于 settle 补跑）与 schedule.clear_pending（topic: topicId, reach: own, named: true），成员仅清本人当前主题待触发项、跨主题沿用宿主审批、保留日历事项/已停用规则/历史运行；并发执行中的任务与提醒结束后仍保留结果且不会为已归档或已取消任务重开失败通知。文档与日程 RFC 已同步。",
+      "values": {
+        "tests": "passed",
+        "highlight": "复用单一 clearPending 统一承接归档事件、启动补清和 schedule.clear_pending 三条路径，直接复用 topics.archive 既有逐主题 topic.updated 事件零核心改动，并细粒度处理执行中并发失败不重开通知与保留历史记录。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1382",
+    "ℹ pass 1381",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
