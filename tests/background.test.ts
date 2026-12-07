@@ -1085,7 +1085,7 @@ test('stopping a watch kills its probe and settles it as canceled once', async (
   await t.close();
 });
 
-test('a restart silently resumes a watch with a fresh check and completion still uses the original card', async () => {
+test('a restart silently resumes a watch with its live check and completion still uses the original card', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'restarted watch' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -1113,7 +1113,7 @@ test('a restart silently resumes a watch with a fresh check and completion still
   assert.equal(row?.watch, true);
   const [open] = openJobs(next);
   assert.equal(open?.jobId, before.jobId);
-  assert.notEqual(open?.checkTaskId, before.checkTaskId);
+  assert.equal(open?.checkTaskId, before.checkTaskId);
   assert.deepEqual((await checks(next, topic.id)).map(({ id: taskId }) => taskId), [open!.checkTaskId]);
   writeFileSync(join(topic.dir, 'done'), '');
   await next.host.runtime.get('entry').invoke('instances.job_check', { jobId: id });
@@ -1126,7 +1126,7 @@ test('a restart silently resumes a watch with a fresh check and completion still
   await next.close();
 });
 
-test('a resumed watch registers a replacement check when the open entry lost its task id', async () => {
+test('a resumed watch reuses the live journal check when the open entry lost its task id', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'watch check recovery' });
   writeFileSync(join(topic.dir, 'probe.cjs'), 'process.exit(1);');
@@ -1135,19 +1135,58 @@ test('a resumed watch registers a replacement check when the open entry lost its
     topicId: topic.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
   }) as { id: string };
   await until(() => openJobs(t).some((open) => open.jobId === id && open.checkTaskId), 'the original check registration');
+  const originalTask = openJobs(t)[0]!.checkTaskId!;
   const file = join(t.home, 'plugins', 'background', 'open.json');
   writeFileSync(file, JSON.stringify([{ jobId: id, topicId: topic.id }], null, 2) + '\n');
   await t.close(true);
 
   const next = await testHost(t.home);
+  await until(() => !!openJobs(next)[0]?.checkTaskId, 'the live check binding to be restored');
   const [open] = openJobs(next);
   assert.equal(open?.jobId, id);
   assert.ok(open?.checkTaskId);
-  const tasks = await checks(next, topic.id);
-  assert.ok(tasks.some((task) => task.id === open!.checkTaskId && task.args?.jobId === id));
+  const tasks = (await checks(next, topic.id)).filter((task) => task.args?.jobId === id);
+  assert.equal(tasks.length, 1);
+  assert.equal(tasks[0]!.id, originalTask);
+  assert.equal(open!.checkTaskId, originalTask);
   await next.host.runtime.get('entry').invoke('instances.job_stop', { id });
   await until(() => openJobs(next).length === 0, 'the recovered watch to stop');
+  assert.equal((await checks(next, topic.id)).filter((task) => task.args?.jobId === id).length, 0);
   await next.close();
+});
+
+test('a live watch recovers its check when schedule is enabled through plugin_switch', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'schedule returns for watch' });
+  writeFileSync(join(topic.dir, 'probe.cjs'), 'process.exit(1);');
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+  const { id } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
+  }) as { id: string };
+  await until(() => !!openJobs(t)[0]?.checkTaskId && background.get(id)?.child === undefined,
+    'the first unmet probe and check registration');
+  const originalTask = openJobs(t)[0]!.checkTaskId!;
+
+  await entry.invoke('host.plugin_switch', { name: 'background', action: 'disable' });
+  await entry.invoke('schedule.remove', { id: originalTask });
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
+  await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
+  await until(() => !!t.host.runtime.get('background').get(id) && t.host.runtime.get('background').get(id)?.child === undefined,
+    'the watch to resume without schedule');
+  assert.deepEqual(openJobs(t).map((open) => open.checkTaskId), [originalTask]);
+
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'enable' });
+  await until(() => openJobs(t)[0]?.checkTaskId !== originalTask, 'the resumed watch to reconcile its schedule check');
+  const tasks = (await checks(t, topic.id)).filter((task) => task.args?.jobId === id);
+  assert.equal(tasks.length, 1);
+  assert.equal(openJobs(t)[0]?.checkTaskId, tasks[0]!.id);
+  assert.ok(t.host.runtime.get('background').get(id));
+
+  await entry.invoke('instances.job_stop', { id });
+  await until(() => !t.host.runtime.get('background').get(id), 'the recovered watch to stop');
+  assert.equal((await checks(t, topic.id)).filter((task) => task.args?.jobId === id).length, 0);
+  await t.close();
 });
 
 test('a resumed watch replaces a stale check task and keeps exactly one live check', async () => {
@@ -1229,38 +1268,44 @@ test('an archived topic settles a watch without resuming its probe when backgrou
 });
 
 
-test('a deleted topic settles a watch without resuming its probe when background returns', async () => {
-  const t = await testHost();
-  const topic = t.topics.create({ title: 'deleted while background disabled' });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  writeFileSync(join(topic.dir, 'probe.cjs'), `
-    require('node:fs').appendFileSync('counter', '1');
-    process.exit(1);
-  `);
-  const count = () => existsSync(join(topic.dir, 'counter')) ? readFileSync(join(topic.dir, 'counter'), 'utf8').length : 0;
-  const entry = t.host.runtime.get('entry');
-  const background = t.host.runtime.get('background');
-  const { id } = await entry.invoke('instances.job_start', {
-    topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
-  }) as { id: string };
-  await until(() => count() === 1 && background.get(id)?.child === undefined && !!openJobs(t)[0]?.checkTaskId,
-    'the first unmet probe and check registration');
-  const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
-  await t.host.runtime.disable('background');
-  t.topics.remove(topic.id);
-  await t.host.runtime.enable('background');
+for (const disabled of [false, true] as const) {
+  test(`a soft-deleted topic settles a watch silently on its original card (background ${disabled ? 'disabled' : 'enabled'})`, async () => {
+    const t = await testHost();
+    const topic = t.topics.create({ title: `deleted watch ${disabled}` });
+    const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+    writeFileSync(join(topic.dir, 'probe.cjs'), `
+      require('node:fs').appendFileSync('counter', '1');
+      process.exit(1);
+    `);
+    const count = () => existsSync(join(topic.dir, 'counter')) ? readFileSync(join(topic.dir, 'counter'), 'utf8').length : 0;
+    const entry = t.host.runtime.get('entry');
+    const background = t.host.runtime.get('background');
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
+    }) as { id: string };
+    await until(() => count() === 1 && background.get(id)?.child === undefined && !!openJobs(t)[0]?.checkTaskId,
+      'the first unmet probe and check registration');
+    const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
+    if (disabled) await t.host.runtime.disable('background');
+    t.topics.remove(topic.id);
+    if (disabled) await t.host.runtime.enable('background');
+    await until(() => openJobs(t).length === 0, 'the deleted watch to settle');
 
-  const journal = await new JobHistory(join(topic.dir, 'background.jsonl')).load();
-  const record = journal.get(id);
-  assert.equal(record?.stopped, true);
-  assert.ok(record?.endedAt !== undefined);
-  assert.equal(count(), 1);
-  assert.equal(background.get(id), undefined);
-  assert.deepEqual(openJobs(t), []);
-  assert.deepEqual(t.messages.get(cardId)!.to, []);
-  assert.equal(t.messages.page(topic.id).length, 1);
-  await t.close();
-});
+    t.topics.restore(topic.id);
+    const [row] = (await jobs(t, topic.id, true)).filter((item) => item.id === id);
+    assert.equal(row?.status, 'canceled');
+    assert.equal(row?.messageId, cardId);
+    assert.equal(row?.address, `chat-${topic.id}/${cardId}`);
+    assert.equal(row?.error, undefined);
+    const card = t.messages.get(cardId)!;
+    assert.match(card.content, /外部等待已停止（已停止/);
+    assert.deepEqual(card.to, []);
+    assert.equal(count(), 1);
+    assert.equal(background.get(id), undefined);
+    assert.equal(t.messages.page(topic.id).length, 1);
+    await t.close();
+  });
+}
 
 for (const action of ['stop', 'timeout'] as const) {
   test(`a watch keeps the active probe output when it is ${action === 'stop' ? 'stopped' : 'timed out'}`, async ({ mock }) => {

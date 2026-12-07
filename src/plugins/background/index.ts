@@ -225,8 +225,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。', hint);
         const topic = topics.get(job.topicId);
         const original = job.messageId ? messages.get(job.messageId, { includeDeleted: true }) : undefined;
-        if (reviseId && original && original.deletedAt === undefined && topic?.deletedAt === null) {
-          const tell = topic.archivedAt === null && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
+        if (reviseId && original && original.deletedAt === undefined && topic) {
+          const live = topic.archivedAt === null && topic.deletedAt === null;
+          const tell = live && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
           return messages.revise(reviseId, { content: cleanExternalText(content), parts: [], tell }).id;
         }
         const source = triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
@@ -306,7 +307,17 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         await finish(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId }, topic.dir, record, result, output);
       };
 
-      const registerCheck = (job: LiveJob, record: JobRecord, open: OpenJob, history: JobHistory) => {
+      const liveRecord = (job: LiveJob): JobRecord => {
+        const { child: _child, output: _output, stopped: _stopped, cancelReadiness: _cancel, ...record } = job;
+        return record;
+      };
+      const persistCheck = (job: LiveJob, open: OpenJob, history: JobHistory, id: string) => {
+        if (open.checkTaskId === id && job.checkTaskId === id && history.get(job.id)?.checkTaskId === id) return;
+        open.checkTaskId = job.checkTaskId = id;
+        saveOpen();
+        history.append({ ...liveRecord(job), checkTaskId: id });
+      };
+      const registerCheck = (job: LiveJob, open: OpenJob, history: JobHistory) => {
         if (job.service || !hasSchedule()) return undefined;
         return entry.invoke('schedule.create', {
           when: { kind: 'every', minutes: checkMinutes(job), from: job.startedAt },
@@ -314,16 +325,44 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         }).then(async (task) => {
           const { id } = task as { id: string };
           if (!jobs.has(job.id)) {
-            await entry.invoke('schedule.remove', { id }).catch((error) => {
-              if (!(error instanceof HttpError) || error.status !== 404) throw error;
-            });
+            await removeCheck(id);
             return undefined;
           }
-          open.checkTaskId = job.checkTaskId = id;
-          saveOpen();
-          history.append({ ...record, checkTaskId: id });
+          persistCheck(job, open, history, id);
           return undefined;
         }).catch((error) => `检查登记失败：${errorText(error)}`);
+      };
+      type CheckTask = { id: string; op?: string; args?: Record<string, unknown> };
+      const ensureCheck = async (job: LiveJob, open: OpenJob, history: JobHistory): Promise<string | undefined> => {
+        if (job.service || !hasSchedule() || jobs.get(job.id) !== job) return undefined;
+        try {
+          const rows = await entry.invoke('schedule.tasks', { topic: job.topicId }) as CheckTask[];
+          const checks = rows.filter((task) => task.op === 'instances.job_check' && task.args?.jobId === job.id);
+          const keep = checks.find(({ id }) => id === open.checkTaskId)
+            ?? checks.find(({ id }) => id === job.checkTaskId)
+            ?? checks[0];
+          for (const task of checks.filter(({ id }) => id !== keep?.id)) await removeCheck(task.id);
+          if (jobs.get(job.id) !== job) return undefined;
+          if (keep) {
+            persistCheck(job, open, history, keep.id);
+            return undefined;
+          }
+          const registration = registerCheck(job, open, history);
+          return registration ? await registration : undefined;
+        } catch (error) {
+          return `检查登记失败：${errorText(error)}`;
+        }
+      };
+      const ensuringChecks = new Set<string>();
+      const syncCheck = async (job: LiveJob, open: OpenJob, history: JobHistory) => {
+        if (!job.watch || ensuringChecks.has(job.id)) return;
+        ensuringChecks.add(job.id);
+        try {
+          const error = await ensureCheck(job, open, history);
+          if (error && jobs.get(job.id) === job) await settle(job, { code: null, signal: null, stopped: false, error });
+        } finally {
+          ensuringChecks.delete(job.id);
+        }
       };
 
       const probe = (job: LiveJob) => {
@@ -410,23 +449,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           topics.status.refresh('runningJobs', topic.id);
           push.send('background.changed', { jobId: job.id, topicId: topic.id, memberId: job.memberId, status: 'running' });
           ctx.runtime.emit('background.started', { topicId: topic.id });
-          if (hasSchedule()) {
-            if (open.checkTaskId) {
-              const stale = open.checkTaskId;
-              await removeCheck(stale);
-              delete open.checkTaskId;
-              if (job.checkTaskId === stale) delete job.checkTaskId;
-              saveOpen();
-            }
-            const registration = registerCheck(job, record, open, journal);
-            if (registration) {
-              const error = await registration;
-              if (error) {
-                await settle(job, { code: null, signal: null, stopped: false, error });
-                return;
-              }
-            }
-          }
+          await syncCheck(job, open, journal);
           if (jobs.get(job.id) === job) checkJob(job);
         } finally {
           resuming.delete(open.jobId);
@@ -522,7 +545,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
               stop(job);
             });
           }
-          const registration = registerCheck(job, record, open, history);
+          const registration = registerCheck(job, open, history);
           if (registration) void registration.then((error) => {
             if (!error) return;
             job.child?.kill(true);
@@ -544,6 +567,14 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           .map(({ memberId, thread, startedAt }) => ({ memberId, thread, startedAt })),
       } satisfies Background;
       ctx.provide('background', background);
+      const syncWatches = () => Promise.all([...jobs.values()].filter((job) => job.watch).map(async (job) => {
+        const open = openJobs.get(job.id);
+        const topic = topics.get(job.topicId);
+        if (!open || !topic || topic.archivedAt !== null || topic.deletedAt !== null) return;
+        const journal = await historyFor(topic.dir).load();
+        if (jobs.get(job.id) === job) await syncCheck(job, open, journal);
+      }));
+      ctx.on('plugin.changed', ({ name, kind }) => name === 'schedule' && (kind === 'enabled' || kind === 'reloaded') ? syncWatches() : undefined);
       const stop = (job: LiveJob) => {
         job.cancelReadiness?.();
         job.stopped = true;
