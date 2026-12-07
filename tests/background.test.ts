@@ -909,7 +909,18 @@ test('background commands preserve quoted executable paths with spaces and quote
   assert.match(completion.content, /\["fix bug","two words"\]/);
 });
 
-test('a watch probes externally without waking anyone until the condition is met', async () => {
+const spinUntil = async (check: () => boolean, what: string, timeoutMs = 5_000) => {
+  const start = performance.now();
+  while (!check()) {
+    if (performance.now() - start > timeoutMs) throw new Error(`timed out waiting for: ${what}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
+const watchTasks = async (t: Host, topicId: string, jobId: string) =>
+  (await checks(t, topicId)).filter((task) => task.args?.jobId === jobId);
+const timerOf = (job: unknown) => (job as { timer?: unknown } | undefined)?.timer;
+
+test('a watch probes on its own timer without waking anyone until the condition is met', async ({ mock }) => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'external watch' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -921,62 +932,71 @@ test('a watch probes externally without waking anyone until the condition is met
     if (!fs.existsSync('done')) process.exit(1);
     console.log('finished');
   `);
-  const command = `"${process.execPath}" probe.cjs`;
-  const started = await entry.invoke('instances.job_start', {
-    memberId: ann.id, command, watch: true, checkEvery: 1, timeout: 0,
-  }, { member: ann, topicId: topic.id }) as { id: string; watch?: boolean; status?: string };
-  assert.equal(started.watch, true);
-  assert.equal(started.status, 'running');
-  const id = started.id;
-  await until(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
-  const [row] = await jobs(t, topic.id);
-  assert.equal(row?.id, id);
-  assert.equal(row?.status, 'running');
-  assert.equal(row?.watch, true);
-  assert.equal(row?.pid, undefined);
-  const cardId = row!.messageId!;
-  const card = t.messages.get(cardId)!;
-  assert.deepEqual(card.to, []);
-  assert.ok(card.content.startsWith('@ann 触发了外部等待'));
-  assert.match(card.content, /外部等待中（每 1 分钟探测）/);
-  const [task] = await checks(t, topic.id);
-  assert.equal(task?.op, 'instances.job_check');
-  assert.deepEqual(task?.args, { jobId: id });
-  assert.equal(task?.when.kind === 'every' && task.when.minutes, 1);
-  assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id, checkTaskId: task!.id }]);
-  const busy = (await t.host.runtime.serial('restart.busy', {})).flat().filter(Boolean);
-  assert.deepEqual(busy, []);
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const started = await entry.invoke('instances.job_start', {
+      memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
+    }, { member: ann, topicId: topic.id }) as { id: string; watch?: boolean; status?: string };
+    assert.equal(started.watch, true);
+    assert.equal(started.status, 'running');
+    const id = started.id;
+    const first = background.get(id)!.child!;
+    await first.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
+    const [row] = await jobs(t, topic.id);
+    assert.equal(row?.id, id);
+    assert.equal(row?.status, 'running');
+    assert.equal(row?.watch, true);
+    assert.equal(row?.pid, undefined);
+    const cardId = row!.messageId!;
+    assert.deepEqual(t.messages.get(cardId)!.to, []);
+    assert.ok(t.messages.get(cardId)!.content.startsWith('@ann 触发了外部等待'));
+    assert.match(t.messages.get(cardId)!.content, /外部等待中（每 1 分钟探测）/);
+    assert.equal((await watchTasks(t, topic.id, id)).length, 0);
+    assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id }]);
+    assert.ok(timerOf(background.get(id)));
+    const busy = (await t.host.runtime.serial('restart.busy', {})).flat().filter(Boolean);
+    assert.deepEqual(busy, []);
 
-  const before = t.messages.page(topic.id).length;
-  for (let n = 0; n < 2; n++) {
+    const before = t.messages.page(topic.id).length;
     await entry.invoke('instances.job_check', { jobId: id });
-    await until(() => background.get(id)?.child === undefined, 'an unmet probe to finish');
-  }
-  assert.equal(t.messages.page(topic.id).length, before);
-  assert.deepEqual(t.messages.get(cardId)!.to, []);
-  assert.equal((await jobs(t, topic.id))[0]?.id, id);
+    assert.equal(background.get(id)?.child, undefined);
+    for (let n = 0; n < 2; n++) {
+      mock.timers.tick(60_000);
+      const probe = background.get(id)!.child!;
+      await probe.exited;
+      await spinUntil(() => background.get(id)?.child === undefined, 'an unmet probe to finish');
+      assert.ok(timerOf(background.get(id)));
+    }
+    assert.equal(t.messages.page(topic.id).length, before);
+    assert.deepEqual(t.messages.get(cardId)!.to, []);
 
-  writeFileSync(join(topic.dir, 'done'), '');
-  await entry.invoke('instances.job_check', { jobId: id });
-  await until(() => !background.get(id), 'the met probe to settle the watch');
-  const [finished] = await jobs(t, topic.id, true);
-  assert.equal(finished?.id, id);
-  assert.equal(finished?.status, 'completed');
-  assert.equal(finished?.code, 0);
-  assert.equal(finished?.watch, true);
-  assert.equal(finished?.messageId, cardId);
-  const result = t.messages.get(cardId)!;
-  assert.ok(result.content.startsWith('@ann 触发了外部等待'));
-  assert.match(result.content, /外部等待结束（探测退出码 0，用时 \d+ 秒）/);
-  assert.match(result.content, /finished/);
-  assert.deepEqual(result.to, [ann.id]);
-  assert.equal(t.messages.page(topic.id).filter((message) => message.id !== cardId).length, before - 1);
-  assert.deepEqual(await checks(t, topic.id), []);
-  assert.deepEqual(openJobs(t), []);
-  await t.close();
+    writeFileSync(join(topic.dir, 'done'), '');
+    mock.timers.tick(60_000);
+    const met = background.get(id)!.child!;
+    await met.exited;
+    await spinUntil(() => !background.get(id), 'the met probe to settle the watch');
+    const [finished] = await jobs(t, topic.id, true);
+    assert.equal(finished?.id, id);
+    assert.equal(finished?.status, 'completed');
+    assert.equal(finished?.code, 0);
+    assert.equal(finished?.watch, true);
+    assert.equal(finished?.messageId, cardId);
+    const result = t.messages.get(cardId)!;
+    assert.ok(result.content.startsWith('@ann 触发了外部等待'));
+    assert.match(result.content, /外部等待结束（探测退出码 0，用时 \d+ 秒）/);
+    assert.match(result.content, /finished/);
+    assert.deepEqual(result.to, [ann.id]);
+    assert.equal(t.messages.page(topic.id).length, before);
+    assert.equal((await watchTasks(t, topic.id, id)).length, 0);
+    assert.deepEqual(openJobs(t), []);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
 });
 
-test('a watch whose first probe is met completes without a scheduled check', async () => {
+test('a watch whose first probe is met completes without a schedule task', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'already done watch' });
   writeFileSync(join(topic.dir, 'done'), '');
@@ -989,32 +1009,40 @@ test('a watch whose first probe is met completes without a scheduled check', asy
   const { id } = await entry.invoke('instances.job_start', {
     topicId: topic.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
   }) as { id: string };
+  assert.equal((await watchTasks(t, topic.id, id)).length, 0);
   await until(() => !t.host.runtime.get('background').get(id), 'the immediate probe to finish the watch');
   const [row] = await jobs(t, topic.id, true);
   assert.equal(row?.status, 'completed');
   assert.match(t.messages.get(row!.messageId!)!.content, /外部等待结束（探测退出码 0/);
+  assert.equal((await watchTasks(t, topic.id, id)).length, 0);
   assert.deepEqual(openJobs(t), []);
   await t.close();
 });
 
-test('a watch times out without reminders and reports the wait deadline', async ({ mock }) => {
+test('a watch timer fires at its deadline before the next probe cadence', async ({ mock }) => {
   const t = await testHost();
-  const topic = t.topics.create({ title: 'watch timeout' });
+  const topic = t.topics.create({ title: 'watch deadline' });
   const entry = t.host.runtime.get('entry');
-  mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const background = t.host.runtime.get('background');
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   try {
     const { id } = await entry.invoke('instances.job_start', {
-      topicId: topic.id, command: 'exit 1', watch: true, checkEvery: 1, timeout: 1,
+      topicId: topic.id, command: 'exit 1', watch: true, checkEvery: 1, timeout: 1.5,
     }) as { id: string };
-    await until(() => t.host.runtime.get('background').get(id)?.child === undefined, 'the first unmet probe to finish');
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
     const cards = t.messages.page(topic.id).length;
     mock.timers.tick(60_000);
-    await entry.invoke('instances.job_check', { jobId: id });
-    await until(() => !t.host.runtime.get('background').get(id), 'the timed out watch to settle');
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the second unmet probe to finish');
+    mock.timers.tick(29_999);
+    assert.ok(background.get(id));
+    mock.timers.tick(1);
+    await spinUntil(() => !background.get(id), 'the watch to time out at its deadline');
     const [row] = await jobs(t, topic.id, true);
     assert.equal(row?.status, 'failed');
     assert.equal(row?.timedOut, true);
-    assert.match(t.messages.get(row!.messageId!)!.content, /外部等待超时（已达等待上限 1 分钟，用时 60 秒）/);
+    assert.match(t.messages.get(row!.messageId!)!.content, /外部等待超时（已达等待上限 1\.5 分钟，用时 90 秒）/);
     assert.equal(t.messages.page(topic.id).length, cards);
     assert.deepEqual(openJobs(t), []);
   } finally {
@@ -1023,7 +1051,7 @@ test('a watch times out without reminders and reports the wait deadline', async 
   }
 });
 
-test('a hung watch probe is killed as unmet and a later timeout uses the current probe output', async ({ mock }) => {
+test('a hung watch probe is killed as unmet and the next probe is re-armed', async ({ mock }) => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'hung watch probe' });
   const entry = t.host.runtime.get('entry');
@@ -1032,204 +1060,159 @@ test('a hung watch probe is killed as unmet and a later timeout uses the current
   mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
   try {
     const { id } = await entry.invoke('instances.job_start', {
-      topicId: topic.id, command: `"${process.execPath}" hang.cjs`, watch: true, checkEvery: 1, timeout: 2,
+      topicId: topic.id, command: `"${process.execPath}" hang.cjs`, watch: true, checkEvery: 1, timeout: 0,
     }) as { id: string };
-    await until(() => background.get(id)?.child !== undefined, 'the first hanging probe to start');
+    const first = background.get(id)!.child!;
     mock.timers.tick(60_000);
-    const deadline = Date.now();
-    mock.timers.reset();
-    mock.timers.enable({ apis: ['Date'], now: deadline });
-    await until(() => background.get(id)?.child === undefined, 'the killed probe to clear');
-    await until(() => background.get(id)!.output.includes('已终止'), 'the killed probe output to be kept');
+    await first.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the killed probe to clear');
     assert.match(background.get(id)!.output, /（探测超过 1 分钟未结束，已终止）/);
+    assert.ok(timerOf(background.get(id)));
 
-    await entry.invoke('instances.job_check', { jobId: id });
-    await until(() => background.get(id)?.child !== undefined, 'the next check to probe again');
     mock.timers.tick(60_000);
-    await entry.invoke('instances.job_check', { jobId: id });
-    await until(() => !background.get(id), 'the watch to time out');
-    const [row] = await jobs(t, topic.id, true);
-    assert.equal(row?.status, 'failed');
-    assert.equal(row?.timedOut, true);
-    const content = t.messages.get(row!.messageId!)!.content;
-    assert.match(content, /外部等待超时（已达等待上限 2 分钟/);
-    assert.match(content, /没有输出。/);
+    assert.ok(background.get(id)?.child);
+    await entry.invoke('instances.job_stop', { id });
+    await spinUntil(() => !background.get(id), 'the re-armed watch to stop');
+    assert.deepEqual(openJobs(t), []);
+    assert.equal((await watchTasks(t, topic.id, id)).length, 0);
   } finally {
     mock.timers.reset();
     await t.close();
   }
 });
 
-test('stopping a watch kills its probe and settles it as canceled once', async () => {
+test('stopping a waiting watch clears its timer and leaves no schedule task', async ({ mock }) => {
   const t = await testHost();
-  const topic = t.topics.create({ title: 'stopped watch' });
+  const topic = t.topics.create({ title: 'stopped waiting watch' });
   const entry = t.host.runtime.get('entry');
   const background = t.host.runtime.get('background');
-  writeFileSync(join(topic.dir, 'hang.cjs'), 'setInterval(() => {}, 1000);');
-  const { id } = await entry.invoke('instances.job_start', {
-    topicId: topic.id, command: `"${process.execPath}" hang.cjs`, watch: true, checkEvery: 1, timeout: 0,
-  }) as { id: string };
-  await until(() => background.get(id)?.child !== undefined, 'the probe to start');
-  const pid = background.get(id)!.child!.proc.pid;
-  await entry.invoke('instances.job_stop', { id });
-  await until(() => !background.get(id), 'the stopped watch to settle');
-  const [row] = await jobs(t, topic.id, true);
-  assert.equal(row?.status, 'canceled');
-  assert.equal(row?.stopped, true);
-  assert.match(t.messages.get(row!.messageId!)!.content, /外部等待已停止（已停止，用时 \d+ 秒）/);
-  assert.deepEqual(await checks(t, topic.id), []);
-  assert.deepEqual(openJobs(t), []);
-  if (pid) await until(() => {
-    try { process.kill(pid, 0); return false; } catch { return true; }
-  }, 'the probe process to exit');
-  await t.close();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, command: 'exit 1', watch: true, checkEvery: 1, timeout: 0,
+    }) as { id: string };
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
+    const job = background.get(id)!;
+    assert.ok(timerOf(job));
+    assert.equal((await watchTasks(t, topic.id, id)).length, 0);
+    await entry.invoke('instances.job_stop', { id });
+    await spinUntil(() => !background.get(id), 'the stopped watch to settle');
+    assert.equal(timerOf(job), undefined);
+    const [row] = await jobs(t, topic.id, true);
+    assert.equal(row?.status, 'canceled');
+    assert.match(t.messages.get(row!.messageId!)!.content, /外部等待已停止（已停止，用时 \d+ 秒）/);
+    assert.deepEqual(openJobs(t), []);
+    assert.equal((await watchTasks(t, topic.id, id)).length, 0);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
 });
 
-test('a restart silently resumes a watch with its live check and completion still uses the original card', async () => {
+test('a watch runs end to end while schedule is disabled', async ({ mock }) => {
   const t = await testHost();
-  const topic = t.topics.create({ title: 'restarted watch' });
+  const topic = t.topics.create({ title: 'unscheduled watch' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const entry = t.host.runtime.get('entry');
+  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
   writeFileSync(join(topic.dir, 'probe.cjs'), `
     const fs = require('node:fs');
     if (!fs.existsSync('done')) process.exit(1);
     console.log('finished');
   `);
-  const entry = t.host.runtime.get('entry');
-  const { id } = await entry.invoke('instances.job_start', {
-    topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
-  }) as { id: string };
-  await until(() => openJobs(t).some((open) => open.jobId === id && open.checkTaskId), 'the watch check registration');
-  const before = openJobs(t).find((open) => open.jobId === id)!;
-  const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
-  const messagesBefore = t.messages.page(topic.id).length;
-  await t.close(true);
-
-  const next = await testHost(t.home);
-  assert.equal(next.messages.page(topic.id).length, messagesBefore);
-  assert.equal(next.messages.page(topic.id).some((message) => message.content.includes('宿主重启')), false);
-  const [row] = await jobs(next, topic.id);
-  assert.equal(row?.id, id);
-  assert.equal(row?.status, 'running');
-  assert.equal(row?.watch, true);
-  const [open] = openJobs(next);
-  assert.equal(open?.jobId, before.jobId);
-  assert.equal(open?.checkTaskId, before.checkTaskId);
-  assert.deepEqual((await checks(next, topic.id)).map(({ id: taskId }) => taskId), [open!.checkTaskId]);
-  writeFileSync(join(topic.dir, 'done'), '');
-  await next.host.runtime.get('entry').invoke('instances.job_check', { jobId: id });
-  await until(() => !next.host.runtime.get('background').get(id), 'the resumed watch to complete');
-  const [finished] = await jobs(next, topic.id, true);
-  assert.equal(finished?.status, 'completed');
-  assert.equal(finished?.messageId, cardId);
-  assert.match(next.messages.get(cardId)!.content, /外部等待结束（探测退出码 0/);
-  assert.deepEqual(next.messages.get(cardId)!.to, [ann.id]);
-  await next.close();
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
+    }) as { id: string };
+    const background = t.host.runtime.get('background');
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
+    writeFileSync(join(topic.dir, 'done'), '');
+    mock.timers.tick(60_000);
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => !background.get(id), 'the unscheduled watch to finish');
+    const [row] = await jobs(t, topic.id, true);
+    assert.equal(row?.status, 'completed');
+    assert.deepEqual(t.messages.get(row!.messageId!)!.to, [ann.id]);
+    assert.deepEqual(openJobs(t), []);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
 });
 
-test('a resumed watch reuses the live journal check when the open entry lost its task id', async () => {
+test('stopping a watch while schedule is disabled drops its open entry', async () => {
   const t = await testHost();
-  const topic = t.topics.create({ title: 'watch check recovery' });
-  writeFileSync(join(topic.dir, 'probe.cjs'), 'process.exit(1);');
+  const topic = t.topics.create({ title: 'stop with schedule disabled' });
   const entry = t.host.runtime.get('entry');
-  const { id } = await entry.invoke('instances.job_start', {
-    topicId: topic.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
-  }) as { id: string };
-  await until(() => openJobs(t).some((open) => open.jobId === id && open.checkTaskId), 'the original check registration');
-  const originalTask = openJobs(t)[0]!.checkTaskId!;
-  const file = join(t.home, 'plugins', 'background', 'open.json');
-  writeFileSync(file, JSON.stringify([{ jobId: id, topicId: topic.id }], null, 2) + '\n');
-  await t.close(true);
-
-  const next = await testHost(t.home);
-  await until(() => !!openJobs(next)[0]?.checkTaskId, 'the live check binding to be restored');
-  const [open] = openJobs(next);
-  assert.equal(open?.jobId, id);
-  assert.ok(open?.checkTaskId);
-  const tasks = (await checks(next, topic.id)).filter((task) => task.args?.jobId === id);
-  assert.equal(tasks.length, 1);
-  assert.equal(tasks[0]!.id, originalTask);
-  assert.equal(open!.checkTaskId, originalTask);
-  await next.host.runtime.get('entry').invoke('instances.job_stop', { id });
-  await until(() => openJobs(next).length === 0, 'the recovered watch to stop');
-  assert.equal((await checks(next, topic.id)).filter((task) => task.args?.jobId === id).length, 0);
-  await next.close();
-});
-
-test('a live watch recovers its check when schedule is enabled through plugin_switch', async () => {
-  const t = await testHost();
-  const topic = t.topics.create({ title: 'schedule returns for watch' });
-  writeFileSync(join(topic.dir, 'probe.cjs'), 'process.exit(1);');
-  const entry = t.host.runtime.get('entry');
-  const background = t.host.runtime.get('background');
-  const { id } = await entry.invoke('instances.job_start', {
-    topicId: topic.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
-  }) as { id: string };
-  await until(() => !!openJobs(t)[0]?.checkTaskId && background.get(id)?.child === undefined,
-    'the first unmet probe and check registration');
-  const originalTask = openJobs(t)[0]!.checkTaskId!;
-
-  await entry.invoke('host.plugin_switch', { name: 'background', action: 'disable' });
-  await entry.invoke('schedule.remove', { id: originalTask });
   await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
-  await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
-  await until(() => !!t.host.runtime.get('background').get(id) && t.host.runtime.get('background').get(id)?.child === undefined,
-    'the watch to resume without schedule');
-  assert.deepEqual(openJobs(t).map((open) => open.checkTaskId), [originalTask]);
-
-  await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'enable' });
-  await until(() => openJobs(t)[0]?.checkTaskId !== originalTask, 'the resumed watch to reconcile its schedule check');
-  const tasks = (await checks(t, topic.id)).filter((task) => task.args?.jobId === id);
-  assert.equal(tasks.length, 1);
-  assert.equal(openJobs(t)[0]?.checkTaskId, tasks[0]!.id);
-  assert.ok(t.host.runtime.get('background').get(id));
-
+  const { id } = await entry.invoke('instances.job_start', {
+    topicId: topic.id, command: 'exit 1', watch: true, checkEvery: 1, timeout: 0,
+  }) as { id: string };
+  const background = t.host.runtime.get('background');
+  await until(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
+  assert.deepEqual(openJobs(t), [{ jobId: id, topicId: topic.id }]);
   await entry.invoke('instances.job_stop', { id });
-  await until(() => !t.host.runtime.get('background').get(id), 'the recovered watch to stop');
-  assert.equal((await checks(t, topic.id)).filter((task) => task.args?.jobId === id).length, 0);
+  await until(() => !background.get(id), 'the watch to stop');
+  assert.deepEqual(openJobs(t), []);
+  const [row] = await jobs(t, topic.id, true);
+  assert.equal(row?.status, 'canceled');
   await t.close();
 });
 
-test('a resumed watch replaces a stale check task and keeps exactly one live check', async () => {
+test('a restart silently resumes and re-arms a watch that completes on its original card', async ({ mock }) => {
   const first = await testHost();
-  const topic = first.topics.create({ title: 'stale watch check' });
+  const topic = first.topics.create({ title: 'restarted watch' });
   const ann = first.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   writeFileSync(join(topic.dir, 'probe.cjs'), `
-    require('node:fs').appendFileSync('counter', '1');
-    process.exit(1);
+    const fs = require('node:fs');
+    fs.appendFileSync('counter', '1');
+    if (!fs.existsSync('done')) process.exit(1);
+    console.log('finished');
   `);
   const count = () => existsSync(join(topic.dir, 'counter')) ? readFileSync(join(topic.dir, 'counter'), 'utf8').length : 0;
   const entry = first.host.runtime.get('entry');
   const { id } = await entry.invoke('instances.job_start', {
     topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
   }) as { id: string };
-  await until(() => count() === 1 && first.host.runtime.get('background').get(id)?.child === undefined && !!openJobs(first)[0]?.checkTaskId,
-    'the first unmet probe and check registration');
-  const stale = openJobs(first)[0]!.checkTaskId!;
-  await entry.invoke('schedule.remove', { id: stale });
+  await until(() => count() === 1 && first.host.runtime.get('background').get(id)?.child === undefined,
+    'the first unmet probe to finish');
   const cardId = (await jobs(first, topic.id)).find((row) => row.id === id)!.messageId!;
+  const messagesBefore = first.messages.page(topic.id).length;
   const home = first.home;
   await first.close(true);
 
-  const t = await testHost(home);
-  const background = t.host.runtime.get('background');
-  await until(() => count() === 2 && background.get(id)?.child === undefined, 'the resumed watch to probe immediately');
-  const tasks = (await checks(t, topic.id)).filter((task) => task.args?.jobId === id);
-  assert.equal(tasks.length, 1);
-  assert.notEqual(tasks[0]!.id, stale);
-  assert.equal(openJobs(t)[0]?.checkTaskId, tasks[0]!.id);
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  let next: Host | undefined;
+  try {
+    next = await testHost(home);
+    const background = next.host.runtime.get('background');
+    await spinUntil(() => count() === 2 && background.get(id)?.child === undefined, 'the restored watch to probe once');
+    assert.ok(timerOf(background.get(id)));
+    assert.equal(next.messages.page(topic.id).length, messagesBefore);
+    assert.equal(next.messages.page(topic.id).some((message) => message.content.includes('宿主重启')), false);
+    const [row] = await jobs(next, topic.id);
+    assert.equal(row?.id, id);
+    assert.equal(row?.status, 'running');
+    assert.equal(row?.watch, true);
+    assert.deepEqual(openJobs(next), [{ jobId: id, topicId: topic.id }]);
+    assert.equal((await watchTasks(next, topic.id, id)).length, 0);
 
-  await t.host.runtime.get('entry').invoke('instances.job_stop', { id });
-  await until(() => !background.get(id), 'the restored watch to stop');
-  const [row] = await jobs(t, topic.id, true);
-  assert.equal(row?.status, 'canceled');
-  assert.equal(row?.messageId, cardId);
-  const card = t.messages.get(cardId)!;
-  assert.match(card.content, /外部等待已停止（已停止/);
-  assert.deepEqual(card.to, [ann.id]);
-  assert.equal(t.messages.page(topic.id).length, 1);
-  assert.deepEqual(await checks(t, topic.id), []);
-  assert.deepEqual(openJobs(t), []);
-  await t.close();
+    writeFileSync(join(topic.dir, 'done'), '');
+    mock.timers.tick(60_000);
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => !background.get(id), 'the resumed watch to complete');
+    const [finished] = await jobs(next, topic.id, true);
+    assert.equal(finished?.status, 'completed');
+    assert.equal(finished?.messageId, cardId);
+    assert.match(next.messages.get(cardId)!.content, /外部等待结束（探测退出码 0/);
+    assert.deepEqual(next.messages.get(cardId)!.to, [ann.id]);
+  } finally {
+    mock.timers.reset();
+    if (next) await next.close();
+  }
 });
 
 test('an archived topic settles a watch without resuming its probe when background returns', async () => {
@@ -1246,27 +1229,26 @@ test('an archived topic settles a watch without resuming its probe when backgrou
   const { id } = await entry.invoke('instances.job_start', {
     topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
   }) as { id: string };
-  await until(() => count() === 1 && background.get(id)?.child === undefined && !!openJobs(t)[0]?.checkTaskId,
-    'the first unmet probe and check registration');
+  await until(() => count() === 1 && background.get(id)?.child === undefined && openJobs(t).some((open) => open.jobId === id),
+    'the first unmet probe');
   const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
-  await t.host.runtime.disable('background');
+  await entry.invoke('host.plugin_switch', { name: 'background', action: 'disable' });
   t.topics.archive(topic.id);
-  await t.host.runtime.enable('background');
+  await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
+  await until(() => openJobs(t).length === 0, 'the archived watch to settle');
 
   const [row] = await jobs(t, topic.id, true);
   assert.equal(row?.id, id);
   assert.equal(row?.status, 'canceled');
   assert.equal(row?.stopped, true);
   assert.equal(count(), 1);
-  assert.equal(background.get(id), undefined);
-  assert.deepEqual(openJobs(t), []);
+  assert.equal(t.host.runtime.get('background').get(id), undefined);
   const card = t.messages.get(cardId)!;
   assert.match(card.content, /外部等待已停止（已停止/);
   assert.deepEqual(card.to, []);
   assert.equal(t.messages.page(topic.id).length, 1);
   await t.close();
 });
-
 
 for (const disabled of [false, true] as const) {
   test(`a soft-deleted topic settles a watch silently on its original card (background ${disabled ? 'disabled' : 'enabled'})`, async () => {
@@ -1283,12 +1265,12 @@ for (const disabled of [false, true] as const) {
     const { id } = await entry.invoke('instances.job_start', {
       topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 0,
     }) as { id: string };
-    await until(() => count() === 1 && background.get(id)?.child === undefined && !!openJobs(t)[0]?.checkTaskId,
-      'the first unmet probe and check registration');
+    await until(() => count() === 1 && background.get(id)?.child === undefined && openJobs(t).some((open) => open.jobId === id),
+      'the first unmet probe');
     const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
-    if (disabled) await t.host.runtime.disable('background');
+    if (disabled) await entry.invoke('host.plugin_switch', { name: 'background', action: 'disable' });
     t.topics.remove(topic.id);
-    if (disabled) await t.host.runtime.enable('background');
+    if (disabled) await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
     await until(() => openJobs(t).length === 0, 'the deleted watch to settle');
 
     t.topics.restore(topic.id);
@@ -1301,7 +1283,6 @@ for (const disabled of [false, true] as const) {
     assert.match(card.content, /外部等待已停止（已停止/);
     assert.deepEqual(card.to, []);
     assert.equal(count(), 1);
-    assert.equal(background.get(id), undefined);
     assert.equal(t.messages.page(topic.id).length, 1);
     await t.close();
   });
@@ -1317,7 +1298,7 @@ for (const action of ['stop', 'timeout'] as const) {
       setTimeout(() => console.log(${JSON.stringify(marker)}), 40);
       setInterval(() => {}, 1000);
     `);
-    if (action === 'timeout') mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    if (action === 'timeout') mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
     try {
       const entry = t.host.runtime.get('entry');
       const background = t.host.runtime.get('background');
@@ -1326,16 +1307,17 @@ for (const action of ['stop', 'timeout'] as const) {
         checkEvery: 1, timeout: action === 'timeout' ? 1 : 0,
       }) as { id: string };
       const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
-      await until(() => background.get(id)?.child !== undefined, 'the hanging probe to start');
       const child = background.get(id)!.child!;
       const [chunk] = await once(child.proc.stdout!, 'data');
       assert.ok(String(chunk).includes(marker));
       if (action === 'stop') await entry.invoke('instances.job_stop', { id });
       else {
         mock.timers.tick(60_000);
-        await entry.invoke('instances.job_check', { jobId: id });
+        await child.exited;
+        await spinUntil(() => background.get(id)?.child === undefined, 'the killed probe to clear');
+        mock.timers.tick(1);
       }
-      await until(() => !background.get(id), `the ${action} watch to settle`);
+      await spinUntil(() => !background.get(id), `the ${action} watch to settle`);
       const [row] = await jobs(t, topic.id, true);
       assert.equal(row?.status, action === 'stop' ? 'canceled' : 'failed');
       assert.equal(row?.messageId, cardId);
@@ -1376,7 +1358,7 @@ test('a watch keeps stderr from an earlier command in a shell list', async () =>
   await t.close();
 });
 
-test('watch validation rejects services, readiness probes, and missing schedule support', async () => {
+test('watch validation rejects services and readiness probes', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'watch validation' });
   const post = (body: object) => fetch(t.host.url + '/api/jobs', {
@@ -1388,10 +1370,6 @@ test('watch validation rejects services, readiness probes, and missing schedule 
   const ready = await post({ watch: true, readyCommand: 'exit 0' });
   assert.equal(ready.status, 400);
   assert.match((await ready.json()).error, /就绪探测只适用于常驻服务/);
-  await t.host.runtime.disable('schedule');
-  const unscheduled = await post({ watch: true });
-  assert.equal(unscheduled.status, 400);
-  assert.match((await unscheduled.json()).error, /外部等待需要启用日程/);
   assert.deepEqual(await jobs(t, topic.id, true), []);
   await t.close();
 });
