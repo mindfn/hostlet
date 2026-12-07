@@ -266,6 +266,8 @@ export interface McpServer {
   args?: string[];
   env?: Record<string, string>;
   headers?: Record<string, string>;
+  /** Prefer these tools eagerly on clients with native lazy loading; omitted or empty means the whole group is lazy. */
+  eager?: true | string[];
 }
 
 const applyModeSchema = { type: 'string', enum: ['live', 'restart', 'new-session'] } as const;

@@ -160,7 +160,7 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
   /** With a `reach`: a member has to name the topic as well; nothing is taken for granted (removing one). */
   named?: true;
   /** It is a tool of this group too, under this name: whoever serves members their tools makes it from this declaration. */
-  tool?: { server: string; name: string; plugin?: string };
+  tool?: { server: string; name: string; plugin?: string; eager?: boolean };
   /** The one implementation. A plain `Error` it throws is "this cannot be done now", said in words. */
   run(args: OpInput<I>, caller: Caller): unknown;
   /** How the result is said to a member. Without it a member is given the result as JSON. */

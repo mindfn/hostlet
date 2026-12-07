@@ -433,7 +433,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           readyTimeout: { type: 'integer', minimum: 1, maximum: MAX_READY_SECONDS, description: '启动就绪期限（秒），有探测时默认 60。超时停止服务并回报' },
         }, ['topicId', 'command']),
         http: ['POST', '/api/jobs'], topic: 'topicId', agent: true,
-        tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name },
+        tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name, eager: true },
         run({ topicId, memberId, ...options }, { member }) {
           const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
           const id = background.start({

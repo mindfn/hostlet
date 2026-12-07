@@ -142,7 +142,14 @@ export function redactError(error: unknown, redactions: readonly string[]): unkn
   }
   return copy;
 }
-const stableServer = (server: McpServer) => server.external ? server : { name: server.name, ...(server.url ? { url: server.url } : {}) };
+const normalizeServer = (server: McpServer): McpServer => {
+  if (!Array.isArray(server.eager) || server.eager.length) return server;
+  const { eager: _eager, ...rest } = server;
+  return rest;
+};
+const stableServer = (server: McpServer) => server.external
+  ? server
+  : { name: server.name, ...(server.url ? { url: server.url } : {}), ...(server.eager !== undefined ? { eager: server.eager } : {}) };
 const sortServers = <T extends { name: string }>(list: T[]) => [...list].sort((a, b) => a.name.localeCompare(b.name));
 
 export interface TopicSessionInfo {
@@ -673,7 +680,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const systemPrompt = grouped.length ? grouped.map(({ text }) => text).join('\n\n') : undefined;
       const totalChars = systemPrompt?.length ?? 0;
       const totalBytes = systemPrompt ? Buffer.byteLength(systemPrompt, 'utf8') : 0;
-      const mcpServers = servers.flatMap(({ value }) => value);
+      const mcpServers = servers.flatMap(({ value }) => value).map(normalizeServer);
       const now = Date.now();
       const metrics: StartInputMetrics = {
         topicId, memberId: member.id, at: now,

@@ -366,7 +366,11 @@ test('built-in MCP refreshes for effective group switches and changes to the too
   const hostletTools = () => t.host.runtime.get('tools').servers().find((server) => server.server === 'hostlet')!.tools.map((tool) => tool.name);
   await t.host.runtime.disable('background');
   const fewer = await t.turn(true);
-  assert.deepEqual(fewer.mcpServers, original.mcpServers, 'the same endpoints and token are handed over');
+  const connections = (input: StartInput) => input.mcpServers.map(({ name, url, headers }) => ({ name, url, headers }));
+  assert.deepEqual(connections(fewer), connections(original), 'the same endpoints and token are handed over');
+  const originalEager = original.mcpServers[0]?.eager;
+  assert.ok(Array.isArray(originalEager));
+  assert.deepEqual(fewer.mcpServers[0]?.eager, originalEager.filter((name) => name !== 'job_start'));
   assert.doesNotMatch(fewer.systemPrompt ?? '', /平台通过 MCP 提供了这些工具/);
   assert.doesNotMatch(fewer.systemPrompt ?? '', /^- hostlet：/m);
   assert.ok(!hostletTools().includes('job_start'));
@@ -385,6 +389,103 @@ test('built-in MCP refreshes for effective group switches and changes to the too
   const enabled = await t.turn(true);
   assert.deepEqual(servers(enabled), ['hostlet']);
   assert.notDeepEqual(enabled.mcpServers[0]?.headers, original.mcpServers[0]?.headers, 'the new provider issues a fresh token');
+  await t.close();
+});
+
+test('MCP loading declarations stay selective for platform and mounted groups', async () => {
+  const t = await fixture();
+  const initial = await t.turn(true);
+  const byName = (input: StartInput, name: string) => input.mcpServers.find((server) => server.name === name);
+  assert.deepEqual(byName(initial, 'hostlet')?.eager, [
+    'ask_choice', 'host_api_info', 'host_apis', 'host_invoke', 'job_start',
+    'post_message', 'post_to_topic', 'topic_about', 'topic_read', 'topic_summary',
+  ]);
+  assert.deepEqual(byName(initial, 'plans')?.eager, ['plan_list', 'plan_note', 'plan_set', 'plan_start']);
+  const declarations = (criticalEager: boolean): Plugin => ({
+    name: 'fixture-eager-declarations', needs: ['tools', 'entry'],
+    start(ctx) {
+      ctx.effect(ctx.get('entry').op({
+        name: 'fixture_eager.critical', about: 'Critical fixture tool', http: ['GET', '/api/fixture-eager/critical'],
+        agent: true, tool: { server: 'fixture-eager', name: 'critical', eager: criticalEager }, run: () => 'ok',
+      }));
+      ctx.effect(ctx.get('entry').op({
+        name: 'fixture_eager.lazy', about: 'Lazy fixture tool', http: ['GET', '/api/fixture-eager/lazy'],
+        agent: true, tool: { server: 'fixture-eager', name: 'lazy' }, run: () => 'ok',
+      }));
+      ctx.effect(ctx.get('tools').mount('fixture-mounted', { eager: ['mounted_core'], async handle() {} }));
+      ctx.effect(ctx.get('tools').mount('fixture-mounted-all', { eager: true, async handle() {} }));
+      ctx.effect(ctx.get('tools').mount('fixture-lazy', { async handle() {} }));
+    },
+  });
+  await t.host.runtime.load(declarations(true));
+  const started = await t.turn(true);
+  assert.deepEqual(byName(started, 'fixture-eager')?.eager, ['critical']);
+  assert.deepEqual(byName(started, 'fixture-mounted')?.eager, ['mounted_core']);
+  assert.equal(byName(started, 'fixture-mounted-all')?.eager, true);
+  assert.equal(byName(started, 'fixture-lazy')?.eager, undefined);
+  await t.host.runtime.unload('fixture-eager-declarations');
+  await t.host.runtime.load(declarations(false));
+  const lazy = await t.turn(true);
+  assert.equal(byName(lazy, 'fixture-eager')?.eager, undefined);
+  assert.ok(lazy.changed?.includes('tools'));
+  await t.close();
+});
+
+test('external MCP eagerTools survives patch saves and refreshes StartInput', async () => {
+  const t = await fixture();
+  const { child, member } = t;
+  const handed = (input: StartInput, name: string) => input.mcpServers.find((server) => server.name === name);
+  const current = async (name: string) => (await t.host.runtime.serial('session.mcp', { topicId: child.id, member }))
+    .flat().find((server) => server.name === name);
+  const url = 'https://example.test/mcp';
+  await t.post('/api/mcp', { name: 'lazy-external', target: url });
+  let started = await t.turn(true);
+  assert.equal(handed(started, 'lazy-external')?.eager, undefined);
+  await t.post('/api/mcp', { name: 'lazy-external', eagerTools: ['submit_kernel', 'lab_upsert_experiment'] });
+  started = await t.turn(true);
+  assert.deepEqual(handed(started, 'lazy-external')?.eager, ['submit_kernel', 'lab_upsert_experiment']);
+  assert.ok(started.changed?.includes('tools'));
+  await t.post('/api/mcp', { name: 'lazy-external', description: 'updated description' });
+  await t.turn(false);
+  assert.deepEqual((await current('lazy-external'))?.eager, ['submit_kernel', 'lab_upsert_experiment']);
+  await t.post('/api/mcp', { name: 'lazy-external', eagerTools: [] });
+  started = await t.turn(true);
+  assert.equal(handed(started, 'lazy-external')?.eager, undefined);
+  await t.post('/api/mcp', { name: 'lazy-external', toggle: true, eagerTools: ['restored'] });
+  started = await t.turn(true);
+  assert.deepEqual(handed(started, 'lazy-external')?.eager, ['restored']);
+
+  await t.post(`/api/topics/${child.id}/mcp`, { name: 'topic-external', target: url, eagerTools: ['topic_core'] });
+  started = await t.turn(true);
+  assert.deepEqual(handed(started, 'topic-external')?.eager, ['topic_core']);
+  await t.post(`/api/topics/${child.id}/mcp`, { name: 'topic-external', description: 'topic description' });
+  await t.turn(false);
+  assert.deepEqual((await current('topic-external'))?.eager, ['topic_core']);
+  await t.post(`/api/topics/${child.id}/mcp`, { name: 'topic-external', eagerTools: [] });
+  started = await t.turn(true);
+  assert.equal(handed(started, 'topic-external')?.eager, undefined);
+  await t.close();
+});
+
+test('empty eager lists match omitted declarations in StartInput', async () => {
+  const t = await fixture();
+  let eager: string[] | undefined = [];
+  await t.host.runtime.load({
+    name: 'fixture-empty-eager',
+    start(ctx) {
+      ctx.hook('session.mcp', () => [{ name: 'sdk-lazy-fixture', external: true, url: 'https://example.test/mcp', ...(eager ? { eager } : {}) }]);
+    },
+  });
+  let started = await t.turn(true);
+  assert.equal(started.mcpServers.find((server) => server.name === 'sdk-lazy-fixture')?.eager, undefined);
+  eager = undefined;
+  await t.turn(false);
+  assert.doesNotMatch(t.turns()[0]!.inputText, /外部 MCP 配置已变化/);
+  eager = ['core'];
+  started = await t.turn(true);
+  assert.deepEqual(started.mcpServers.find((server) => server.name === 'sdk-lazy-fixture')?.eager, ['core']);
+  assert.ok(started.changed?.includes('tools'));
+  assert.match(t.turns()[0]!.inputText, /外部 MCP 配置已变化（sdk-lazy-fixture）/);
   await t.close();
 });
 
