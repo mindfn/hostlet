@@ -295,6 +295,11 @@ export function topicsPlugin(home: Home): Plugin {
         label: { default: '主题摘要字数上限', translations: { zh: '主题摘要字数上限', en: 'Max topic summary length' } },
         description: { default: '主题摘要允许保存的最大字数上限；超出时拒绝保存。', translations: { zh: '主题摘要允许保存的最大字数上限；超出时拒绝保存。', en: 'Maximum character count allowed when saving a topic summary; longer summaries are rejected.' } },
       }] }));
+      ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{
+        key: 'topics.locateFollow', kind: 'boolean', default: true, section: 'general',
+        label: { default: '主题树定位跟随', translations: { zh: '主题树定位跟随', en: 'Follow current topic in tree' } },
+        description: { default: '从收件箱、规划或其他站内入口切到另一主题时，自动将左栏主题树滚动到当前主题（筛选或手动滚动左栏时优先保留当前位置）。', translations: { zh: '从收件箱、规划或其他站内入口切到另一主题时，自动将左栏主题树滚动到当前主题（筛选或手动滚动左栏时优先保留当前位置）。', en: 'Automatically scroll the topic tree to the opened topic when jumping from Inbox, Plans, or other in-app links (active filters and manual sidebar scrolling take precedence).' } },
+      }] }));
       db.exec(`CREATE TABLE IF NOT EXISTS drafts (
         topic_id TEXT PRIMARY KEY,
         revision INTEGER NOT NULL,

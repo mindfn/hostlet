@@ -485,6 +485,8 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.doesNotMatch(pagesSource, /plugin:console|browserForm|\/api\/console\/browser/);
   assert.equal(field('plugin:adapter-acp', 'clients')?.recordFields?.length, 6);
   assert.equal(field('settings', 'topics.maxDepth')?.section, 'runtime');
+  assert.equal(field('settings', 'topics.locateFollow')?.section, 'general');
+  assert.equal(field('settings', 'topics.locateFollow')?.default, true);
   assert.equal(field('settings', 'a2a.recent')?.section, 'runtime');
   assert.equal(field('settings', 'a2a.maxDepth')?.section, 'runtime');
   assert.equal(field('settings', 'a2a.autoAllow')?.section, 'clientPermissions');

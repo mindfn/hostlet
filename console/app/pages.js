@@ -728,8 +728,7 @@ A.hlRunTurnOpen = async function (d) {
 /* The side list: search and the topic tree, with pins sorted among siblings. */
 const HL_TOPIC_FOLD = FOLD_TREE + 'hl-tree';
 const HL_TOPIC_FOLD_STORE = 'topicFolds';
-const HL_TOPIC_FOLLOW_STORE = 'topicLocateFollow';
-HU.topicLocateFollow = store.get(HL_TOPIC_FOLLOW_STORE, false) === true;
+function hlTopicLocateFollow() { return hlConfigField('settings', 'topics.locateFollow')?.value ?? true; }
 function hlTopicFoldsLoad() {
   const saved = store.get(HL_TOPIC_FOLD_STORE, null);
   if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
@@ -764,8 +763,7 @@ function hlRevealTopic(id) {
 function hlTopicFiltering() { return !!(HU.topicQ.trim() || HU.topicTag); }
 function hlCurrentNavTopic() { return S.route === 'chat' && HL.topic ? hlTopic(HL.topic.id) : null; }
 VM.hlNavTop = function () {
-  return { q: HU.topicQ, tagLabel: HU.topicTag ? '#' + HU.topicTag : '', filtering: hlTopicFiltering(),
-    locateDisabled: !hlCurrentNavTopic(), locateFollow: HU.topicLocateFollow };
+  return { q: HU.topicQ, tagLabel: HU.topicTag ? '#' + HU.topicTag : '', filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
 const HL_NAV_DRAWER = matchMedia('(max-width: 960px)');
@@ -832,12 +830,6 @@ A.hlTopicLocate = function () {
   hlQueueTopicLocate(t.id, 'manual');
   render(true);
 };
-A.hlTopicLocateFollow = function () {
-  HU.topicLocateFollow = !HU.topicLocateFollow;
-  store.set(HL_TOPIC_FOLLOW_STORE, HU.topicLocateFollow);
-  if (!HU.topicLocateFollow && HL_NAV_LOCATE?.kind === 'follow') HL_NAV_LOCATE = null;
-  render(true);
-};
 onRender(function () {
   /* The topic list starts at the top whenever it is drawn again, as after settings or a reload.
      Bring the current topic into view once its row appears, without touching folds or filters. */
@@ -854,7 +846,7 @@ onRender(function () {
   /* Scroll just the sidebar, after render restores the scroll positions. */
   Promise.resolve().then(function () {
     if (HL_NAV_LOCATE !== want) return;
-    if (hlCurrentNavTopic()?.id !== want.id || hlTopicFiltering() || (want.until && want.until < Date.now())) { HL_NAV_LOCATE = null; return; }
+    if (hlCurrentNavTopic()?.id !== want.id || hlTopicFiltering() || (want.kind === 'follow' && !hlTopicLocateFollow()) || (want.until && want.until < Date.now())) { HL_NAV_LOCATE = null; return; }
     const nav = document.getElementById('hl-nav-scroll');
     const row = nav?.querySelector('.lr-tree .lr-head[data-act="hlTopic"][data-id="' + CSS.escape(want.id) + '"]');
     if (!row) return;
@@ -2003,7 +1995,7 @@ A.hlTopic = function (d) {
     if (switched) {
       HL_NAV.expand = null;
       hlRevealTopic(d.id);
-      if (HU.topicLocateFollow && from !== d.id && navInteraction === HL_NAV_INTERACTION && !hlTopicFiltering()) {
+      if (hlTopicLocateFollow() && from !== d.id && navInteraction === HL_NAV_INTERACTION && !hlTopicFiltering()) {
         hlQueueTopicLocate(d.id, 'follow');
       }
       go('chat', { p: d.id, after: show });

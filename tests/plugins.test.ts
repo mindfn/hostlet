@@ -2292,7 +2292,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
       'plugins.disabled', 'plugins.registries',
       'a2a.recent', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
       'a2a.autoAllow', 'instances.keepAlive', 'instances.idleMinutes', 'instances.max',
-      'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars',
+      'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars', 'topics.locateFollow',
       'owner.name', 'owner.handle',
       'storage.cacheIdleDays', 'storage.logKeepDays',
       'host.lang',
@@ -2307,6 +2307,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
     const floorFoldAt = settingsFields.find((field) => field.key === 'chat.floorFoldAt');
     const floorTail = settingsFields.find((field) => field.key === 'chat.floorTail');
     const maxDepth = settingsFields.find((field) => field.key === 'a2a.maxDepth');
+    const locateFollow = settingsFields.find((field) => field.key === 'topics.locateFollow');
     assert.equal(floorFoldAt?.default, 3);
     assert.equal(floorFoldAt?.minimum, 1);
     assert.equal(floorTail?.default, 2);
@@ -2315,6 +2316,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
     assert.equal(maxDepth?.minimum, 0);
     assert.equal(maxDepth?.maximum, undefined);
     assert.equal(maxDepth?.integer, true);
+    assert.equal(locateFollow?.default, true);
     assert.equal((await fetch(`${t.host.url}/api/config`, {
       method: 'PUT', headers: { 'content-type': 'application/json', origin: t.host.url },
       body: JSON.stringify({ scope: 'settings', updates: { 'a2a.maxDepth': 100 } }),
