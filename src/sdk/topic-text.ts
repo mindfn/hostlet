@@ -2,10 +2,14 @@ import type { DescribedTopicRef, TopicAbout } from '../core/topics.ts';
 
 const label = (ref: DescribedTopicRef) => `「${ref.title}」（${ref.topicId}）${ref.archivedAt !== null ? '（已归档）' : ''}`;
 
-/** These are read for each new turn, so a link or a summary can change while an instance stays open. */
+/** Opening turns carry the full list; later turns carry only what changed. */
+export function topicRefEntry(ref: DescribedTopicRef): string {
+  return `- ${label(ref)}${ref.note ? `　· ${ref.note}` : ''}${ref.summary ? `\n  ${ref.summary.replace(/\r?\n/g, '\n  ')}` : ''}`;
+}
+
 export function topicRefsText(refs: DescribedTopicRef[]): string {
   if (!refs.length) return '';
-  return ['引用的主题：', ...refs.map((ref) => `- ${label(ref)}${ref.note ? `　· ${ref.note}` : ''}${ref.summary ? `\n  ${ref.summary.replace(/\r?\n/g, '\n  ')}` : ''}`)].join('\n');
+  return ['引用的主题：', ...refs.map(topicRefEntry)].join('\n');
 }
 
 /** What a topic is, in words for a member: its description, summary, and any plugin-provided context blocks. */

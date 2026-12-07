@@ -1326,7 +1326,7 @@ test('message tools, prompt references, plans and memory hide the body and attac
   const history = await tool('topic_read', { after: 0 });
   assert.match(history.text, /visible reply/);
   assert.doesNotMatch(history.text, /obsolete clue|hidden-file\.txt|Distinct Author/);
-  const prompt = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, messages: [survivor], addressed: [survivor.id], append: false })).join('\n');
+  const prompt = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_messages_prompt', member: ann, messages: [survivor], addressed: [survivor.id], append: false })).join('\n');
   assert.ok(prompt.includes(`${hidden.id}（已删除）`));
   assert.doesNotMatch(prompt, /obsolete clue|hidden-file\.txt|Distinct Author/);
   const plans = await json<{ source: string }[]>(t, '/api/plans');

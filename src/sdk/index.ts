@@ -26,7 +26,7 @@ export { firstLine, firstLineSync, onPath, startChild } from '../core/spawn.ts';
 export { requireTopic } from '../core/topics.ts';
 export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
-export { topicRefsText, topicText } from './topic-text.ts';
+export { topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
 export {
   conditionSchema, describeCondition, evaluateCondition, parseConditionPath, readCondition, readConditionPath,
