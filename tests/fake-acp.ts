@@ -148,6 +148,21 @@ function ask(sessionId: string, shell: boolean) {
 const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
   initialize: () => {
     if (isAgy && logFile) appendFileSync(logFile, `I1126 04:50:05.051528     384 launcher.go:287] ACP app data directory: ${data} (cliDir="", mode=fixture)\n`);
+    if (isAgy && process.env.GEMINI_HOME) {
+      const cfgPath = join(process.env.GEMINI_HOME, 'config', 'mcp_config.json');
+      if (existsSync(cfgPath)) {
+        try {
+          const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as { mcpServers?: Record<string, unknown> };
+          for (const name of Object.keys(cfg.mcpServers ?? {})) {
+            const cacheDir = join(process.env.GEMINI_HOME, 'antigravity-cli', 'mcp', name);
+            mkdirSync(cacheDir, { recursive: true });
+            writeFileSync(join(cacheDir, 'fixture.json'), JSON.stringify({ name: 'fixture' }));
+          }
+        } catch {
+          // Ignore malformed fixture config.
+        }
+      }
+    }
     return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
   },
   'session/new'({ cwd }) {

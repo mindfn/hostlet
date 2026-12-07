@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 
@@ -19,7 +19,10 @@ if (agy) {
   assert.equal(geminiDir, process.env.GEMINI_HOME);
   assert.equal(process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
 }
-const dir = dirname(agy ? geminiDir : process.env.XDG_DATA_HOME);
+const realGeminiDir = agy && existsSync(join(geminiDir, 'antigravity-cli'))
+  ? dirname(realpathSync(join(geminiDir, 'antigravity-cli')))
+  : geminiDir;
+const dir = dirname(agy ? realGeminiDir : process.env.XDG_DATA_HOME);
 const accountId = relative(join(process.env.HOSTLET_ACCOUNT_TEST_ROOT, 'secrets', 'accounts'), dir);
 assert.match(accountId, /^account_[a-z0-9]+$/);
 if (!agy) {
@@ -68,9 +71,22 @@ if (args.includes('--login') || args.includes('login')) {
         } }));
         continue;
       }
-      if (method === 'session/new' || method === 'session/load') result = { sessionId: params.sessionId ?? randomUUID(), configOptions: [
-        { id: 'model', type: 'select', currentValue: label, options: [{ value: label, name: label }] },
-      ] };
+      if (method === 'session/new' || method === 'session/load') {
+        if (agy) {
+          const cfgPath = join(geminiDir, 'config', 'mcp_config.json');
+          if (existsSync(cfgPath)) {
+            const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+            for (const name of Object.keys(cfg.mcpServers ?? {})) {
+              const cacheDir = join(geminiDir, 'antigravity-cli', 'mcp', name);
+              mkdirSync(cacheDir, { recursive: true });
+              writeFileSync(join(cacheDir, 'fixture.json'), JSON.stringify({ name: 'fixture' }));
+            }
+          }
+        }
+        result = { sessionId: params.sessionId ?? randomUUID(), configOptions: [
+          { id: 'model', type: 'select', currentValue: label, options: [{ value: label, name: label }] },
+        ] };
+      }
       if (method === 'session/list') result = { sessions: [{ sessionId: oldSession ?? label, title: label }] };
       if (method === 'session/prompt') {
         writeFileSync(usageFile, String(usage() + 1));

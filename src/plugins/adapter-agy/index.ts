@@ -5,6 +5,7 @@ import type { Home, Plugin } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
+import { withAgyMcpLoading } from './mcp-loading.ts';
 import { createAgyQuota } from './quota.ts';
 import { configuredLog, watchAgyFailure } from './terminal.ts';
 
@@ -73,7 +74,12 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
   return {
     ...plugin,
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter(client.id, withAgyAppendSilence(acpAdapter(sdk, client))));
+      ctx.effect(
+        ctx.get('instances').registerAdapter(
+          client.id,
+          withAgyAppendSilence(withAgyMcpLoading(acpAdapter(sdk, client), home.storage.temporary)),
+        ),
+      );
     },
   };
 };
