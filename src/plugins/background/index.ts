@@ -21,7 +21,7 @@ interface OpenJob {
 type Completion = Pick<Events['background.finished'], 'code' | 'signal' | 'stopped' | 'error'> & { timedOut?: true };
 type JobMode = { service: true; watch?: undefined } | (CheckSettings & { watch?: true; service?: undefined });
 type JobMetadata = Pick<JobRecord, 'checkTaskId' | 'messageId' | 'startedBy' | 'readyTimeout' | 'readyAt'>;
-type LiveJob = Job & JobMode & JobMetadata & { timedOut?: true; cancelReadiness?: () => void; timer?: NodeJS.Timeout };
+type LiveJob = Job & JobMode & JobMetadata & { timedOut?: true; cancelReadiness?: () => void; timer?: NodeJS.Timeout; deadline?: NodeJS.Timeout };
 type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & { service?: boolean; watch?: boolean; startedBy?: string };
 
 const RESTARTED = '宿主重启，命令中断';
@@ -187,7 +187,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         visibleMessage(topicId, startedMessageId) ? startedMessageId
           : visibleMessage(topicId, thread) ? thread
             : undefined;
-      const runningView = ({ child, output: _output, stopped: _stopped, cancelReadiness: _cancel, timer: _timer, ...record }: LiveJob) => {
+      const runningView = ({ child, output: _output, stopped: _stopped, cancelReadiness: _cancel, timer: _timer, deadline: _deadline, ...record }: LiveJob) => {
         const target = record.messageId ? visibleMessage(record.topicId, record.messageId) && record.messageId : jobChatTarget(record);
         return {
           ...record, status: isStarting(record) ? 'starting' : 'running', runningFor: `${Math.round((Date.now() - record.startedAt) / 1000)}s`,
@@ -297,14 +297,16 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       const settle = async (job: LiveJob, result: Completion) => {
         if (!jobs.delete(job.id)) return;
         clearTimeout(job.timer);
+        clearTimeout(job.deadline);
         delete job.timer;
+        delete job.deadline;
         const topic = topics.get(job.topicId);
         if (!topic) {
           forget(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId });
           return;
         }
         topics.status.refresh('runningJobs', job.topicId);
-        const { child: _child, output, cancelReadiness: _cancel, timer: _timer, ...record } = job;
+        const { child: _child, output, cancelReadiness: _cancel, timer: _timer, deadline: _deadline, ...record } = job;
         await finish(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId }, topic.dir, record, result, output);
       };
 
@@ -325,17 +327,33 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           return undefined;
         }).catch((error) => `检查登记失败：${errorText(error)}`);
       };
+      const later = (at: number, run: () => void, keep: (timer: NodeJS.Timeout) => void) => {
+        const delay = at - Date.now();
+        const timer = setTimeout(delay > 0x7fff_ffff ? () => later(at, run, keep) : run,
+          Math.max(0, Math.min(delay, 0x7fff_ffff))).unref();
+        keep(timer);
+      };
       const arm = (job: LiveJob) => {
         if (!job.watch || job.stopped || jobs.get(job.id) !== job) return;
         clearTimeout(job.timer);
         const interval = checkMinutes(job) * MINUTE;
         const now = Date.now();
-        let delay = interval - ((now - job.startedAt) % interval);
-        if (job.timeout > 0) delay = Math.min(delay, Math.max(0, job.startedAt + job.timeout * MINUTE - now));
-        job.timer = setTimeout(() => {
+        const target = job.startedAt + (Math.floor((now - job.startedAt) / interval) + 1) * interval;
+        later(target, () => {
           delete job.timer;
           checkJob(job);
-        }, Math.min(delay, 0x7fff_ffff)).unref();
+        }, (timer) => { job.timer = timer; });
+      };
+      const armDeadline = (job: LiveJob) => {
+        if (!job.watch || job.timeout <= 0 || job.stopped || jobs.get(job.id) !== job) return;
+        clearTimeout(job.deadline);
+        later(job.startedAt + job.timeout * MINUTE, () => {
+          delete job.deadline;
+          if (jobs.get(job.id) !== job || job.stopped) return;
+          job.timedOut = true;
+          job.child?.kill(true);
+          void settle(job, { code: null, signal: null, stopped: false, timedOut: true });
+        }, (timer) => { job.deadline = timer; });
       };
 
       const probe = (job: LiveJob) => {
@@ -363,11 +381,13 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         child.proc.stderr!.on('data', append);
         let killed = false;
         const minutes = checkMinutes(job);
-        const limit = setTimeout(() => {
+        let limit: NodeJS.Timeout | undefined;
+        later(Date.now() + minutes * MINUTE, () => {
+          if (jobs.get(job.id) !== job || job.child !== child) return;
           killed = true;
           job.output = `${job.output}（探测超过 ${minutes} 分钟未结束，已终止）\n`.slice(-6000);
           child.kill(true);
-        }, Math.min(minutes * MINUTE, 0x7fff_ffff)).unref();
+        }, (timer) => { limit = timer; });
         void child.exited.then(({ code }) => {
           clearTimeout(limit);
           if (job.child === child) delete job.child;
@@ -422,6 +442,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         topics.status.refresh('runningJobs', topic.id);
         push.send('background.changed', { jobId: job.id, topicId: topic.id, memberId: job.memberId, status: 'running' });
         ctx.runtime.emit('background.started', { topicId: topic.id });
+        armDeadline(job);
         if (jobs.get(job.id) === job) checkJob(job);
       };
 
@@ -526,7 +547,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           ctx.runtime.emit('background.started', { topicId });
           topics.status.refresh('runningJobs', topicId);
           push.send('background.changed', { jobId: job.id, topicId, memberId, status: readiness ? 'starting' : 'running' });
-          if (job.watch) probe(job);
+          if (job.watch) {
+            armDeadline(job);
+            probe(job);
+          }
           return job.id;
         },
         get: (id) => jobs.get(id),
@@ -538,7 +562,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         job.cancelReadiness?.();
         job.stopped = true;
         clearTimeout(job.timer);
+        clearTimeout(job.deadline);
         delete job.timer;
+        delete job.deadline;
         job.child?.kill(true);
         if (job.watch) void settle(job, { code: null, signal: null, stopped: true });
       };
@@ -651,6 +677,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         for (const job of jobs.values()) {
           job.cancelReadiness?.();
           clearTimeout(job.timer);
+          clearTimeout(job.deadline);
           job.child?.kill(true);
         }
         jobs.clear();

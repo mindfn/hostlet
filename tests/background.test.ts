@@ -1051,6 +1051,139 @@ test('a watch timer fires at its deadline before the next probe cadence', async 
   }
 });
 
+test('a watch deadline preempts a hanging probe before the next cadence', async ({ mock }) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'watch deadline during probe' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  writeFileSync(join(topic.dir, 'probe.cjs'), `
+    const fs = require('node:fs');
+    fs.appendFileSync('counter', '1');
+    if (!fs.existsSync('hang')) process.exit(1);
+    console.log('partial deadline output');
+    setInterval(() => {}, 1000);
+  `);
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 2, timeout: 3,
+    }) as { id: string };
+    const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
+    writeFileSync(join(topic.dir, 'hang'), '');
+    mock.timers.tick(120_000);
+    assert.ok(background.get(id)?.child);
+    await spinUntil(() => background.get(id)!.output.includes('partial deadline output'), 'the hanging probe output');
+    mock.timers.tick(60_000);
+    await spinUntil(() => !background.get(id), 'the deadline to settle the hanging watch');
+
+    const [row] = await jobs(t, topic.id, true);
+    assert.equal(row?.status, 'failed');
+    assert.equal(row?.timedOut, true);
+    assert.equal(row?.durationMs, 180_000);
+    assert.equal(row?.messageId, cardId);
+    const card = t.messages.get(cardId)!;
+    assert.match(card.content, /外部等待超时（已达等待上限 3 分钟，用时 180 秒）/);
+    assert.ok(card.content.includes('partial deadline output'));
+    assert.deepEqual(card.to, [ann.id]);
+    assert.equal(t.messages.page(topic.id).length, 1);
+    assert.deepEqual(openJobs(t), []);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
+
+test('a resumed watch keeps its original deadline while a recovery probe is hanging', async ({ mock }) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'watch resumed into deadline' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  writeFileSync(join(topic.dir, 'probe.cjs'), `
+    const fs = require('node:fs');
+    fs.appendFileSync('counter', '1');
+    if (!fs.existsSync('hang')) process.exit(1);
+    console.log('resumed partial output');
+    console.error('resumed partial error');
+    setInterval(() => {}, 1000);
+  `);
+  const entry = t.host.runtime.get('entry');
+  const background = () => t.host.runtime.get('background');
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 1, timeout: 1,
+    }) as { id: string };
+    const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
+    await background().get(id)!.child!.exited;
+    await spinUntil(() => background().get(id)?.child === undefined, 'the first unmet probe to finish');
+    await entry.invoke('host.plugin_switch', { name: 'background', action: 'disable' });
+    writeFileSync(join(topic.dir, 'hang'), '');
+    mock.timers.tick(35_000);
+    await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
+    await spinUntil(() => background().get(id)?.output.includes('resumed partial error') === true,
+      'the resumed hanging probe output');
+    mock.timers.tick(25_000);
+    await spinUntil(() => !background().get(id), 'the original deadline to settle the resumed watch');
+
+    const [row] = await jobs(t, topic.id, true);
+    assert.equal(row?.status, 'failed');
+    assert.equal(row?.timedOut, true);
+    assert.equal(row?.durationMs, 60_000);
+    assert.equal(row?.messageId, cardId);
+    const card = t.messages.get(cardId)!;
+    assert.ok(card.content.includes('resumed partial output'));
+    assert.ok(card.content.includes('resumed partial error'));
+    assert.deepEqual(card.to, [ann.id]);
+    assert.equal(t.messages.page(topic.id).length, 1);
+    assert.deepEqual(openJobs(t), []);
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
+
+test('a long watch cadence is chained without probing at the native timer limit', async ({ mock }) => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'long watch cadence' });
+  writeFileSync(join(topic.dir, 'probe.cjs'), `
+    require('node:fs').appendFileSync('counter', '1');
+    process.exit(1);
+  `);
+  const count = () => existsSync(join(topic.dir, 'counter')) ? readFileSync(join(topic.dir, 'counter'), 'utf8').length : 0;
+  const entry = t.host.runtime.get('entry');
+  const background = t.host.runtime.get('background');
+  const requestedMs = 40_000 * 60_000;
+  mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  try {
+    const { id } = await entry.invoke('instances.job_start', {
+      topicId: topic.id, command: `"${process.execPath}" probe.cjs`, watch: true, checkEvery: 40_000, timeout: 0,
+    }) as { id: string };
+    await background.get(id)!.child!.exited;
+    await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
+    assert.equal(count(), 1);
+
+    mock.timers.tick(0x7fff_ffff);
+    await spinUntil(() => background.get(id)?.child === undefined, 'the timer carry boundary');
+    assert.equal(count(), 1);
+    const remaining = requestedMs - 0x7fff_ffff;
+    mock.timers.tick(remaining - 1);
+    assert.equal(background.get(id)?.child, undefined);
+    assert.equal(count(), 1);
+    mock.timers.tick(1);
+    const second = background.get(id)!.child!;
+    await second.exited;
+    await spinUntil(() => count() === 2, 'the probe at the requested cadence');
+    assert.equal(count(), 2);
+    await entry.invoke('instances.job_stop', { id });
+    await spinUntil(() => !background.get(id), 'the long-interval watch to stop');
+  } finally {
+    mock.timers.reset();
+    await t.close();
+  }
+});
+
 test('a hung watch probe is killed as unmet and the next probe is re-armed', async ({ mock }) => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'hung watch probe' });
