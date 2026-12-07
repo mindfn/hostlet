@@ -9,6 +9,7 @@ export interface JobRecord extends JobStart {
   timeout?: number;
   checkTaskId?: string;
   service?: true;
+  watch?: true;
   readyTimeout?: number;
   readyAt?: number;
   endedAt?: number;

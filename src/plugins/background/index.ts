@@ -19,10 +19,10 @@ interface OpenJob {
 }
 
 type Completion = Pick<Events['background.finished'], 'code' | 'signal' | 'stopped' | 'error'> & { timedOut?: true };
-type JobMode = { service: true } | (CheckSettings & { service?: undefined });
+type JobMode = { service: true; watch?: undefined } | (CheckSettings & { watch?: true; service?: undefined });
 type JobMetadata = Pick<JobRecord, 'checkTaskId' | 'messageId' | 'startedBy' | 'readyTimeout' | 'readyAt'>;
-type LiveJob = Job & JobMode & JobMetadata & { timedOut?: true; cancelReadiness?: () => void };
-type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & { service?: boolean; startedBy?: string };
+type LiveJob = Job & JobMode & JobMetadata & { timedOut?: true; cancelReadiness?: () => void; timer?: NodeJS.Timeout; deadline?: NodeJS.Timeout };
+type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & { service?: boolean; watch?: boolean; startedBy?: string };
 
 const RESTARTED = '宿主重启，命令中断';
 const MINUTE = 60_000;
@@ -32,6 +32,12 @@ const resultStatus = ({ code, stopped, timedOut, service }: Pick<JobRecord, 'cod
   timedOut ? 'failed' : stopped ? 'canceled' : !service && code === 0 ? 'completed' : 'failed';
 
 function completionTitle(job: JobRecord, { error, stopped, timedOut }: Completion) {
+  if (job.watch) {
+    if (error) return '外部等待失败';
+    if (timedOut) return '外部等待超时';
+    if (stopped) return '外部等待已停止';
+    return '外部等待结束';
+  }
   if (job.service) {
     if (error === RESTARTED) return isStarting(job) ? '服务启动中断（宿主重启）' : '服务已停止（宿主重启）';
     if (timedOut) return '服务启动超时';
@@ -61,6 +67,8 @@ function fencedBlock(text: string): string {
 function commandLine(status: string, command: string): string {
   return /[\r\n`]/.test(command) ? `${status}：\n${fencedBlock(command)}` : `${status}：\`${command}\``;
 }
+
+const checkMinutes = ({ checkEvery, timeout }: CheckSettings) => Math.max(1, Math.min(checkEvery, timeout || checkEvery));
 
 /** The tool group that carries job_start. Another group may register a tool of the same name. */
 const JOB_SERVER = 'hostlet';
@@ -179,10 +187,11 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         visibleMessage(topicId, startedMessageId) ? startedMessageId
           : visibleMessage(topicId, thread) ? thread
             : undefined;
-      const runningView = ({ child, output: _output, stopped: _stopped, cancelReadiness: _cancel, ...record }: LiveJob) => {
+      const runningView = ({ child, output: _output, stopped: _stopped, cancelReadiness: _cancel, timer: _timer, deadline: _deadline, ...record }: LiveJob) => {
         const target = record.messageId ? visibleMessage(record.topicId, record.messageId) && record.messageId : jobChatTarget(record);
         return {
-          ...record, status: isStarting(record) ? 'starting' : 'running', runningFor: `${Math.round((Date.now() - record.startedAt) / 1000)}s`, pid: child.pid,
+          ...record, status: isStarting(record) ? 'starting' : 'running', runningFor: `${Math.round((Date.now() - record.startedAt) / 1000)}s`,
+          ...(child?.pid !== undefined ? { pid: child.pid } : {}),
           ...(record.messageId && !target ? { messageDeleted: true } : {}),
           ...(target ? { address: address.message(record.topicId, target) } : {}),
         };
@@ -206,7 +215,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const actor = job.startedBy && members.get(job.startedBy);
         const who = actor ? (actor.handle ? `@${actor.handle}` : actor.name) : job.startedBy;
         const note = job.note?.trim();
-        return [who && `${who} 触发了${job.service ? '常驻服务' : '后台命令'}`, note && `备注：${note}`, ...details].filter(Boolean).join('\n\n');
+        const kind = job.service ? '常驻服务' : job.watch ? '外部等待' : '后台命令';
+        return [who && `${who} 触发了${kind}`, note && `备注：${note}`, ...details].filter(Boolean).join('\n\n');
       };
       const report = (job: JobRecord, title: string, result: string, output: string, hint = '', reviseId?: string) => {
         const tail = output.trim();
@@ -214,8 +224,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。', hint);
         const topic = topics.get(job.topicId);
         const original = job.messageId ? messages.get(job.messageId, { includeDeleted: true }) : undefined;
-        if (reviseId && original && original.deletedAt === undefined && topic?.deletedAt === null) {
-          const tell = topic.archivedAt === null && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
+        if (reviseId && original && original.deletedAt === undefined && topic) {
+          const live = topic.archivedAt === null && topic.deletedAt === null;
+          const tell = live && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
           return messages.revise(reviseId, { content: cleanExternalText(content), parts: [], tell }).id;
         }
         const source = triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
@@ -229,13 +240,16 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         openJobs.delete(jobId);
         saveOpen();
       };
+      const removeCheck = async (id: string) => {
+        await entry.invoke('schedule.remove', { id }).catch((error) => {
+          // The task may have been canceled by the owner or already removed before a restart.
+          if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        });
+      };
       const clearCheck = async (open: OpenJob) => {
         if (open.checkTaskId) {
           if (!hasSchedule()) return;
-          await entry.invoke('schedule.remove', { id: open.checkTaskId }).catch((error) => {
-            // The task may have been canceled by the owner or already removed before a restart.
-            if (!(error instanceof HttpError) || error.status !== 404) throw error;
-          });
+          await removeCheck(open.checkTaskId);
         }
         forget(open);
       };
@@ -248,7 +262,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const finished: Events['background.finished'] = { ...identity, code, signal, stopped, error };
         const title = completionTitle(record, result);
         const hint = record.service && error === RESTARTED ? '如果还需要此服务，可用原命令再次调用 `job_start`，并传入 `service: true`。' : '';
-        const reason = error ?? (code === null ? `信号 ${signal}` : `退出码 ${code}`);
+        const reason = error ?? (record.watch
+          ? timedOut ? `已达等待上限 ${record.timeout} 分钟` : stopped ? '已停止' : `探测退出码 ${code}`
+          : code === null ? `信号 ${signal}` : `退出码 ${code}`);
         try {
           const deadline = record.service && timedOut ? `就绪期限 ${record.readyTimeout} 秒，` : '';
           finished.messageId = report(record, title, `${deadline}${reason}，用时 ${seconds} 秒`, output, hint, record.messageId);
@@ -278,22 +294,160 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         ctx.runtime.emit('background.finished', finished);
       };
 
+      const settle = async (job: LiveJob, result: Completion) => {
+        if (!jobs.delete(job.id)) return;
+        clearTimeout(job.timer);
+        clearTimeout(job.deadline);
+        delete job.timer;
+        delete job.deadline;
+        const topic = topics.get(job.topicId);
+        if (!topic) {
+          forget(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId });
+          return;
+        }
+        topics.status.refresh('runningJobs', job.topicId);
+        const { child: _child, output, cancelReadiness: _cancel, timer: _timer, deadline: _deadline, ...record } = job;
+        await finish(openJobs.get(job.id) ?? { jobId: job.id, topicId: job.topicId }, topic.dir, record, result, output);
+      };
+
+      const registerCheck = (job: LiveJob, record: JobRecord, open: OpenJob, history: JobHistory) => {
+        if (job.service || !hasSchedule()) return undefined;
+        return entry.invoke('schedule.create', {
+          when: { kind: 'every', minutes: checkMinutes(job), from: job.startedAt },
+          op: 'instances.job_check', args: { jobId: job.id }, topicId: job.topicId, about: commandSummary(job.command),
+        }).then(async (task) => {
+          const { id } = task as { id: string };
+          if (!jobs.has(job.id)) {
+            await removeCheck(id);
+            return undefined;
+          }
+          open.checkTaskId = job.checkTaskId = id;
+          saveOpen();
+          history.append({ ...record, checkTaskId: id });
+          return undefined;
+        }).catch((error) => `检查登记失败：${errorText(error)}`);
+      };
+      const later = (at: number, run: () => void, keep: (timer: NodeJS.Timeout) => void) => {
+        const delay = at - Date.now();
+        const timer = setTimeout(delay > 0x7fff_ffff ? () => later(at, run, keep) : run,
+          Math.max(0, Math.min(delay, 0x7fff_ffff))).unref();
+        keep(timer);
+      };
+      const arm = (job: LiveJob) => {
+        if (!job.watch || job.stopped || jobs.get(job.id) !== job) return;
+        clearTimeout(job.timer);
+        const interval = checkMinutes(job) * MINUTE;
+        const now = Date.now();
+        const target = job.startedAt + (Math.floor((now - job.startedAt) / interval) + 1) * interval;
+        later(target, () => {
+          delete job.timer;
+          checkJob(job);
+        }, (timer) => { job.timer = timer; });
+      };
+      const armDeadline = (job: LiveJob) => {
+        if (!job.watch || job.timeout <= 0 || job.stopped || jobs.get(job.id) !== job) return;
+        clearTimeout(job.deadline);
+        later(job.startedAt + job.timeout * MINUTE, () => {
+          delete job.deadline;
+          if (jobs.get(job.id) !== job || job.stopped) return;
+          job.timedOut = true;
+          job.child?.kill(true);
+          void settle(job, { code: null, signal: null, stopped: false, timedOut: true });
+        }, (timer) => { job.deadline = timer; });
+      };
+
+      const probe = (job: LiveJob) => {
+        if (!job.watch || job.child || job.stopped) return;
+        const topic = topics.get(job.topicId);
+        if (!topic) return;
+        job.output = '';
+        let child: NonNullable<Job['child']>;
+        try {
+          child = startChild(job.command, [], {
+            cwd: topic.dir,
+            shell: true,
+            onLine() {},
+          });
+        } catch (error) {
+          job.output = errorText(error).slice(-6000);
+          arm(job);
+          return;
+        }
+        job.child = child;
+        const append = (chunk: string) => {
+          if (job.child === child) job.output = (job.output + chunk).slice(-6000);
+        };
+        child.proc.stdout!.on('data', append);
+        child.proc.stderr!.on('data', append);
+        let killed = false;
+        const minutes = checkMinutes(job);
+        let limit: NodeJS.Timeout | undefined;
+        later(Date.now() + minutes * MINUTE, () => {
+          if (jobs.get(job.id) !== job || job.child !== child) return;
+          killed = true;
+          job.output = `${job.output}（探测超过 ${minutes} 分钟未结束，已终止）\n`.slice(-6000);
+          child.kill(true);
+        }, (timer) => { limit = timer; });
+        void child.exited.then(({ code }) => {
+          clearTimeout(limit);
+          if (job.child === child) delete job.child;
+          if (jobs.get(job.id) !== job || job.stopped) return;
+          const expired = job.timeout > 0 && Date.now() - job.startedAt >= job.timeout * MINUTE;
+          if (!killed && code === 0 && !expired) void settle(job, { code: 0, signal: null, stopped: false });
+          else arm(job);
+        });
+      };
+
+      const checkJob = (job: LiveJob) => {
+        if (job.service || job.stopped) return;
+        const elapsed = Date.now() - job.startedAt;
+        if (job.timeout > 0 && elapsed >= job.timeout * MINUTE) {
+          job.timedOut = true;
+          if (job.watch) {
+            job.child?.kill(true);
+            void settle(job, { code: null, signal: null, stopped: false, timedOut: true });
+          } else {
+            stop(job);
+          }
+          return;
+        }
+        if (job.watch) probe(job);
+        else report(job, '后台任务仍在运行', `已运行 ${Math.round(elapsed / 1000)} 秒`, job.output);
+      };
+
       const reconcile = async (open: OpenJob) => {
+        if (jobs.has(open.jobId)) return;
         const topic = topics.get(open.topicId);
         if (!topic) {
           forget(open);
           return;
         }
-        const record = (await historyFor(topic.dir).load()).get(open.jobId);
+        const journal = await historyFor(topic.dir).load();
+        const record = journal.get(open.jobId);
         if (!record || record.endedAt !== undefined) {
           await clearCheck(open);
           return;
         }
-        await finish(open, topic.dir, record, { code: null, signal: null, stopped: false, error: RESTARTED });
+        if (!record.watch) {
+          await finish(open, topic.dir, record, { code: null, signal: null, stopped: false, error: RESTARTED });
+          return;
+        }
+        if (topic.archivedAt !== null || topic.deletedAt !== null) {
+          await finish(open, topic.dir, record, { code: null, signal: null, stopped: true });
+          return;
+        }
+        if (jobs.has(open.jobId)) return;
+        const job = { ...record, output: '' } as LiveJob;
+        jobs.set(job.id, job);
+        topics.status.refresh('runningJobs', topic.id);
+        push.send('background.changed', { jobId: job.id, topicId: topic.id, memberId: job.memberId, status: 'running' });
+        ctx.runtime.emit('background.started', { topicId: topic.id });
+        armDeadline(job);
+        if (jobs.get(job.id) === job) checkJob(job);
       };
 
       const background = {
-        start({ topicId, memberId, command, note = '', thread, startedMessageId, startedBy, checkEvery, timeout, service, ...probeInput }: StartInput) {
+        start({ topicId, memberId, command, note = '', thread, startedMessageId, startedBy, checkEvery, timeout, service, watch, ...probeInput }: StartInput) {
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
           if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
@@ -306,6 +460,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             if (head?.topicId !== topicId || head.thread !== null) throw new HttpError(400, `这个主题里没有这栋楼：${thread}`);
           }
           const readiness = serviceReadiness(service, probeInput);
+          if (watch && service) throw new HttpError(400, '外部等待不能与 service 同传');
           let mode: JobMode;
           if (service) {
             if (checkEvery !== undefined || timeout !== undefined) throw new HttpError(400, '常驻服务不能同时设置 checkEvery 或 timeout');
@@ -315,7 +470,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             checkEvery ??= Number(settings.checkEvery);
             timeout ??= Number(settings.timeout);
             if (checkEvery < 1 || timeout < 0) throw new HttpError(400, '检查间隔至少 1 分钟，超时上限不能为负数');
-            mode = { checkEvery, timeout };
+            mode = { checkEvery, timeout, ...(watch ? { watch: true as const } : {}) };
           }
           const record: JobStart & JobMode & JobMetadata = {
             id: newId('job'), topicId, memberId, command, note, startedAt: Date.now(),
@@ -327,16 +482,17 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           };
           const history = historyFor(topic.dir);
           const open: OpenJob = { jobId: record.id, topicId };
-          const job: LiveJob = {
-            ...record, output: '',
-            child: startChild(readiness ? command : `${command} 2>&1`, [], {
+          const job: LiveJob = { ...record, output: '' };
+          if (!job.watch) {
+            job.child = startChild(readiness ? command : `${command} 2>&1`, [], {
               cwd: topic.dir,
               shell: true,
               onLine: (line) => { if (!readiness) job.output = `${job.output}${line}\n`.slice(-6000); },
-            }),
-          };
+            });
+          }
           try {
-            const state = readiness ? '常驻服务启动中' : job.service ? '常驻服务运行中' : '后台命令运行中';
+            const state = readiness ? '常驻服务启动中' : job.service ? '常驻服务运行中'
+              : job.watch ? `外部等待中（每 ${checkMinutes(job)} 分钟探测）` : '后台命令运行中';
             const content = cardText(record, commandLine(state, commandSummary(command)));
             const replyTo = triggerMessage(topicId, startedMessageId)?.id;
             messages.publish({ topicId, from: notifier.sender, to: [], thread, threadable: false, replyTo, content: cleanExternalText(content) }, (message) => {
@@ -347,16 +503,17 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             });
           } catch (error) {
             openJobs.delete(job.id);
-            job.child.kill(true);
+            job.child?.kill(true);
             throw error;
           }
           jobs.set(job.id, job);
           if (readiness) {
             // Capture unbuffered stdout and stderr, including a readiness banner without a trailing newline.
             const append = (chunk: string) => { job.output = (job.output + chunk).slice(-6000); };
-            job.child.proc.stdout!.on('data', append);
-            job.child.proc.stderr!.on('data', append);
-            job.cancelReadiness = watchReadiness(job.child, topic.dir, readiness, job.startedAt, () => {
+            const child = job.child!;
+            child.proc.stdout!.on('data', append);
+            child.proc.stderr!.on('data', append);
+            job.cancelReadiness = watchReadiness(child, topic.dir, readiness, job.startedAt, () => {
               delete job.cancelReadiness;
               const readyAt = Date.now();
               record.readyAt = job.readyAt = readyAt;
@@ -377,29 +534,23 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
               stop(job);
             });
           }
-          const registration = !job.service && hasSchedule() ? entry.invoke('schedule.create', {
-            when: { kind: 'every', minutes: Math.max(1, Math.min(job.checkEvery, job.timeout || job.checkEvery)), from: job.startedAt },
-            op: 'instances.job_check', args: { jobId: job.id }, topicId, about: commandSummary(command),
-          }).then((task) => {
-            const { id } = task as { id: string };
-            open.checkTaskId = job.checkTaskId = id;
-            saveOpen();
-            history.append({ ...record, checkTaskId: id });
-            return undefined;
-          }).catch((error) => {
-            job.child.kill(true);
-            return `检查登记失败：${errorText(error)}`;
-          }) : undefined;
-          void job.child.exited.then(async ({ code, signal, stderr }) => {
+          const registration = job.watch ? undefined : registerCheck(job, record, open, history);
+          if (registration) void registration.then((error) => {
+            if (!error) return;
+            job.child?.kill(true);
+          });
+          if (!job.watch) void job.child!.exited.then(async ({ code, signal, stderr }) => {
             job.cancelReadiness?.();
             const error = (await registration) ?? (readiness && code === null && signal === null ? stderr : undefined);
-            if (!jobs.delete(job.id)) return;
-            topics.status.refresh('runningJobs', topicId);
-            await finish(open, topic.dir, record, { code, signal, stopped: job.stopped === true, timedOut: job.timedOut, error }, job.output);
+            await settle(job, { code, signal, stopped: job.stopped === true, timedOut: job.timedOut, error });
           });
           ctx.runtime.emit('background.started', { topicId });
           topics.status.refresh('runningJobs', topicId);
           push.send('background.changed', { jobId: job.id, topicId, memberId, status: readiness ? 'starting' : 'running' });
+          if (job.watch) {
+            armDeadline(job);
+            probe(job);
+          }
           return job.id;
         },
         get: (id) => jobs.get(id),
@@ -410,7 +561,12 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       const stop = (job: LiveJob) => {
         job.cancelReadiness?.();
         job.stopped = true;
-        job.child.kill(true);
+        clearTimeout(job.timer);
+        clearTimeout(job.deadline);
+        delete job.timer;
+        delete job.deadline;
+        job.child?.kill(true);
+        if (job.watch) void settle(job, { code: null, signal: null, stopped: true });
       };
       ctx.on('topic.updated', ({ topic }) => {
         if (topic.deletedAt) histories.delete(historyFile(topic.dir));
@@ -419,7 +575,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       });
 
       ctx.effect(entry.op({
-        name: 'instances.job_start', about: '在主题目录启动耗时后台命令或常驻服务。启动后可直接结束本轮，宿主会在任务结束时通知指定成员。配置了启动就绪探测的服务在就绪时也会通知。CLI 自带的后台任务无法通知主题。',
+        name: 'instances.job_start', about: '在主题目录启动耗时后台命令、常驻服务或外部等待。启动后可直接结束本轮，宿主会在任务结束、外部条件满足或超时停止时通知指定成员。配置了启动就绪探测的服务在就绪时也会通知。CLI 自带的后台任务无法通知主题。',
         input: object({
           topicId: { type: 'string', description: '命令运行的主题编号' },
           memberId: { type: 'string', member: true, description: '接收就绪及终态通知的成员，省略时通知调用者' },
@@ -428,6 +584,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           checkEvery: { type: 'number', minimum: 1, description: '检查间隔（分钟），省略时沿用插件配置' },
           timeout: { type: 'number', minimum: 0, description: '超时上限（分钟），0 为不限，省略时沿用插件配置' },
           service: { type: 'boolean', description: '托管常驻服务，可声明启动就绪探测，不阻塞宿主重启，不能与 checkEvery 或 timeout 同传' },
+          watch: { type: 'boolean', description: '外部等待：把 command 当作探测命令，宿主立即并每隔 checkEvery 分钟在主题目录执行一次，退出码 0 时通知收件人一次并结束，未满足期间不唤醒任何成员；到 timeout 仍未满足回报超时。不托管常驻进程，宿主用自己的定时器按节奏探测，重启后继续等待。不能与 service 或就绪探测同传' },
           readyCommand: { type: 'string', description: '仅限常驻服务。在主题目录轮询的探测命令，退出码 0 表示就绪。两种探测先满足其一即通知收件人' },
           readyPattern: { type: 'string', description: '仅限常驻服务。stdout 或 stderr 包含此固定文本时就绪，区分大小写' },
           readyTimeout: { type: 'integer', minimum: 1, maximum: MAX_READY_SECONDS, description: '启动就绪期限（秒），有探测时默认 60。超时停止服务并回报' },
@@ -441,14 +598,19 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             ...(live?.thread ? { thread: live.thread } : {}),
             ...(live?.messageId ? { startedMessageId: live.messageId } : {}),
           });
-          return { id, open: address.topic(topicId), ...(options.readyCommand || options.readyPattern ? { status: 'starting' } : {}) };
+          return {
+            id, open: address.topic(topicId),
+            ...(options.watch ? { watch: true, status: 'running' } : options.readyCommand || options.readyPattern ? { status: 'starting' } : {}),
+          };
         },
-        text: ({ id, status }: { id: string; status?: string }) => status === 'starting'
-          ? `常驻服务启动中，任务号 ${id}。就绪或启动失败时会通知收件人。`
-          : `已启动，任务号 ${id}。现在可以结束这一轮，结束后会有消息叫你。`,
+        text: ({ id, status, watch }: { id: string; status?: string; watch?: boolean }) => watch
+          ? `已开始外部等待，任务号 ${id}。条件满足、超时或停止时会通知收件人，现在可以结束这一轮。`
+          : status === 'starting'
+            ? `常驻服务启动中，任务号 ${id}。就绪或启动失败时会通知收件人。`
+            : `已启动，任务号 ${id}。现在可以结束这一轮，结束后会有消息叫你。`,
       }));
       ctx.effect(entry.op({
-        name: 'instances.job_check', about: '日程检查后台命令，提醒发起成员、停止已超时的命令或补报中断。',
+        name: 'instances.job_check', about: '日程检查后台命令，提醒发起成员、停止已超时的任务或补报中断。',
         input: object({ jobId: { type: 'string', description: '任务编号' } }, ['jobId']),
         http: ['POST', '/api/jobs/:jobId/check'],
         async run({ jobId }) {
@@ -458,14 +620,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             if (open) await reconcile(open);
             return;
           }
-          if (job.service || job.stopped) return;
-          const elapsed = Date.now() - job.startedAt;
-          if (job.timeout > 0 && elapsed >= job.timeout * MINUTE) {
-            job.timedOut = true;
-            stop(job);
-            return;
-          }
-          report(job, '后台任务仍在运行', `已运行 ${Math.round(elapsed / 1000)} 秒`, job.output);
+          if (!job.watch) checkJob(job);
         },
       }));
       ctx.effect(entry.op({
@@ -508,7 +663,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         },
         text: () => '已停止。',
       }));
-      ctx.hook('restart.busy', () => [...jobs.values()].filter(({ service }) => !service).map((job) => {
+      ctx.hook('restart.busy', () => [...jobs.values()].filter(({ service, watch }) => !service && !watch).map((job) => {
         const { id, topicId, memberId, command } = job;
         const targetMid = jobChatTarget(job);
         const base = targetMid ? address.message(topicId, targetMid) : address.topic(topicId);
@@ -521,7 +676,9 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const affected = new Set([...jobs.values()].map((job) => job.topicId));
         for (const job of jobs.values()) {
           job.cancelReadiness?.();
-          job.child.kill(true);
+          clearTimeout(job.timer);
+          clearTimeout(job.deadline);
+          job.child?.kill(true);
         }
         jobs.clear();
         for (const topicId of affected) push.send('background.changed', { topicId });
