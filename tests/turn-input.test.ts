@@ -12,15 +12,25 @@ async function scene() {
   const topic = t.topics.create({ title: 't' });
   const owner = { kind: 'member', id: 'owner' } as const;
   const say = (input: Omit<Parameters<typeof t.messages.publish>[0], 'topicId'>) => t.messages.publish({ topicId: topic.id, ...input });
+  let turnN = 0;
   const turn = async (init: {
     messages: Message[]; addressed: Message[]; trigger?: Message; append?: boolean; reply?: { replyTo?: string; thread?: string };
     opening?: boolean; recent?: Message[]; earlier?: number; skipped?: { count: number; from: number; to: number };
   }) =>
     (await t.host.runtime.serial('turn.init', {
-      topicId: topic.id, member: ann, trigger: init.trigger ?? init.addressed.at(-1), messages: init.messages,
+      topicId: topic.id, turnId: `turn-input-${++turnN}`, member: ann, trigger: init.trigger ?? init.addressed.at(-1), messages: init.messages,
       addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening, recent: init.recent,
       earlier: init.earlier, skipped: init.skipped, ...(init.reply ? { reply: init.reply } : {}),
     })).join('\n\n');
+  // These cases compose ordinary turns of an established session; confirm an empty opening first
+  // so the reference baseline does not add noise to message-format assertions.
+  await turn({ messages: [], addressed: [], opening: true });
+  t.host.runtime.emit('turn.ended', {
+    turn: {
+      id: 'turn-input-1', topicId: topic.id, memberId: ann.id, status: 'completed', adapter: 'echo', model: '', openedAt: new Date().toISOString(),
+      input: '', trigger: null, batch: [], replyTo: null, thread: null, visibility: null, endedAt: new Date().toISOString(), error: null,
+    } as any,
+  });
   return { t, ann, bob, topic, owner, say, turn };
 }
 

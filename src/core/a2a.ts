@@ -299,6 +299,8 @@ export interface A2A extends HandoffConsumer {
 
 export interface TurnInit {
   topicId: string;
+  /** The turn this input is composed for. */
+  turnId: string;
   member: Member;
   /** True on the first turn a session has here (a new session, or one adopted from outside). */
   opening?: boolean;
@@ -1565,7 +1567,7 @@ export const a2aPlugin: Plugin = {
         if (mode === 'continue' && !changed) {
           const note = instruction('，请接着刚才中断的地方继续完成，不要重复已经完成的部分。');
           if (!refreshed) return note;
-          return compose({ topicId, member, messages: [], addressed: [], opening: false, append: false,
+          return compose({ topicId, turnId: live.turnId, member, messages: [], addressed: [], opening: false, append: false,
             reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] }, note, refreshed });
         }
         const sceneNeeded = opening || changed;
@@ -1579,7 +1581,7 @@ export const a2aPlugin: Plugin = {
               [...given.messages, ...(scene.recent ?? [])], [...omitted, ...earlierOmissions]);
             if (seq > progress) preparedFloorDelivery.set(live, { floor: live.thread, seq });
           }
-          prepare = prepareInput({ topicId, member, ...given, ...scene, opening: sceneNeeded, append: false, reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] },
+          prepare = prepareInput({ topicId, turnId: live.turnId, member, ...given, ...scene, opening: sceneNeeded, append: false, reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] },
             ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}) }, batch);
           withScene = sceneNeeded;
         }
@@ -1635,7 +1637,7 @@ export const a2aPlugin: Plugin = {
       const progressSeq = floor === null ? cursorOf(live.topicId, member.id) : floorProgress(live.topicId, member.id, floor);
       const { messages: givenMessages, skipped, omitted } = windowFor(live.topicId, member.id, batch, cutoff, progressSeq, false);
       const prepare = prepareInput({
-        topicId: live.topicId, member, messages: givenMessages, skipped, append: true,
+        topicId: live.topicId, turnId: live.turnId, member, messages: givenMessages, skipped, append: true,
         reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] },
       }, batch);
       return appendInput(live, batch, await prepare(), floor === null ? cutoff : undefined, givenMessages, omitted);
@@ -2157,7 +2159,7 @@ export const a2aPlugin: Plugin = {
         if (!targets.includes(memberId)) return;
         const batch = [message];
         const member = members.get(memberId)!;
-        const prepare = prepareInput({ topicId, member, messages: batch, append: true }, batch);
+        const prepare = prepareInput({ topicId, turnId, member, messages: batch, append: true }, batch);
         void prepare().then(async (text) => {
           if (held && pending({ topicId, memberId }).some(({ messageId }) => messageId === message.id)
             && await appendInput(live, batch, text)) channelUpdated(topicId);

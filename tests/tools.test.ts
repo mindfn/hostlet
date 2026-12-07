@@ -433,7 +433,7 @@ test('a member is told which topic it is in and can move it, write the summary a
   const top = t.topics.create({});
   // What a topic is reaches a member with the first turn of a new session, not with the session's opening text.
   const seed = t.messages.publish({ topicId: top.id, from: { kind: 'member', id: 'owner' }, content: '开始' });
-  const told = async () => (await t.host.runtime.serial('turn.init', { topicId: top.id, member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], recent: [], earlier: 0, append: false })).join('\n\n');
+  const told = async () => (await t.host.runtime.serial('turn.init', { topicId: top.id, turnId: 'turn_tools_prompt', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], recent: [], earlier: 0, append: false })).join('\n\n');
   const opening = (await t.host.runtime.serial('session.init', { topicId: top.id, member: ann })).join('\n');
   assert.ok(opening.includes(top.dir), 'the environment anchor states the current topic directory');
   assert.match(opening, /topic-tidy/);
@@ -588,7 +588,7 @@ test('a member hands itself off: its notes are kept, and its session starts over
   const staticInit = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
   assert.doesNotMatch(staticInit, /未完成：2024/, 'handoff notes are injected on opening turns rather than static session.init');
   const seed = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '继续' });
-  const openingTurn = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], recent: [], earlier: 0, append: false })).join('\n');
+  const openingTurn = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_tools_opening', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], recent: [], earlier: 0, append: false })).join('\n');
   assert.match(openingTurn, /未完成：2024/);
   await t.close();
 });

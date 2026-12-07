@@ -68,17 +68,31 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const nameOf = (message: Message, lang: Lang = currentLang()) =>
         message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? message.from.id)
             : message.from.kind === 'system' ? (lang === 'en' ? 'System' : '系统') : message.from.id;
-      const sent = new Map<string, Map<string, { title: string; entry: string }>>();
-      const pending = new Map<string, Map<string, { title: string; entry: string }>>();
+      const sent = new Map<string, Map<string, { title: string; entry: string | null }>>();
+      const carried = new Map<string, {
+        pair: string;
+        snapshot: Map<string, { title: string; entry: string }>;
+        touched: Set<string> | 'all';
+      }>();
       const pairOf = (topicId: string, memberId: string) => `${topicId}\0${memberId}`;
-      // Composing can run more than once per delivery and a delivery can fail, so only a completed turn
-      // confirms what was received. This state is in memory: after a reload the next turn sends all once.
+      // A composition is only a candidate until its own turn ends: turns can be recomposed, canceled, or fail.
+      // Failed partial changes stay uncertain so their corrected entries are sent again.
       ctx.on('turn.ended', ({ turn }) => {
         const pair = pairOf(turn.topicId, turn.memberId);
-        const carried = pending.get(pair);
-        if (!carried) return;
-        if (turn.status === 'completed') sent.set(pair, carried);
-        pending.delete(pair);
+        const found = carried.get(turn.id);
+        for (const [turnId, item] of carried) if (item.pair === pair) carried.delete(turnId);
+        if (!found) return;
+        if (turn.status === 'completed') {
+          sent.set(found.pair, found.snapshot);
+        } else if (found.touched === 'all') {
+          sent.delete(found.pair);
+        } else {
+          const base = sent.get(found.pair) ?? new Map<string, { title: string; entry: string | null }>();
+          for (const id of found.touched) {
+            base.set(id, { title: (found.snapshot.get(id) ?? base.get(id))!.title, entry: null });
+          }
+          sent.set(found.pair, base);
+        }
       });
 
       /** Session text depends only on the member, the workspace and their configured rules/persona. */
@@ -141,7 +155,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.hook('session.init', ({ topicId, member }) =>
         parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'));
-      ctx.hook('turn.init', async ({ topicId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply }) => {
+      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply }) => {
         const lang = currentLang();
         const en = lang === 'en';
         const isOpening = opening === true || recent !== undefined;
@@ -186,34 +200,43 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         // The first turn of a session that starts now (first time in the topic, or after a handoff): what the topic
         // is and where its channel stands, read from the topics service, then a line, then what is new.
         const turnFloor = trigger ? trigger.thread : (reply?.thread && reply.thread !== reply.replyTo ? reply.thread : null);
-        const scene = isOpening && topics.get(topicId)
-          ? `${en ? '[Current topic]' : '[你所在的主题]'}\n${topicText(topics.describe(topicId), await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility }))}\n\n---\n\n`
+        const existing = topics.get(topicId);
+        const about = isOpening && existing ? topics.describe(topicId) : undefined;
+        const refs = !append && existing ? (about?.topicRefs ?? topics.topicRefsOf(topicId)) : [];
+        const scene = about
+          ? `${en ? '[Current topic]' : '[你所在的主题]'}\n${topicText(about, await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility }))}\n\n---\n\n`
           : '';
         const pair = pairOf(topicId, member.id);
         let linked = '';
-        if (!append && topics.get(topicId)) {
-          const refs = topics.topicRefsOf(topicId);
-          const current = new Map(refs.map((ref) => [ref.topicId, { title: ref.title, entry: topicRefEntry(ref) }]));
+        if (!append && existing) {
+          const snapshot = new Map(refs.map((ref) => [ref.topicId, { title: ref.title, entry: topicRefEntry(ref) }]));
           if (scene) {
             sent.delete(pair);
-            pending.set(pair, current);
+            carried.set(turnId, { pair, snapshot, touched: 'all' });
           } else if (!sent.has(pair)) {
-            linked = topicRefsText(refs);
-            pending.set(pair, current);
+            linked = refs.length ? topicRefsText(refs) : (en ? 'Referenced topics: none' : '引用的主题：没有');
+            carried.set(turnId, { pair, snapshot, touched: 'all' });
           } else {
             const baseline = sent.get(pair)!;
             const lines: string[] = [];
-            for (const [id, ref] of current) {
-              if (baseline.get(id)?.entry !== ref.entry) lines.push(ref.entry);
+            const touched = new Set<string>();
+            for (const [id, ref] of snapshot) {
+              if (baseline.get(id)?.entry !== ref.entry) {
+                lines.push(ref.entry);
+                touched.add(id);
+              }
             }
             for (const [id, ref] of baseline) {
-              if (!current.has(id)) lines.push(en ? `- No longer referenced: "${ref.title}" (${id})` : `- 已不再引用：「${ref.title}」（${id}）`);
+              if (!snapshot.has(id)) {
+                lines.push(en ? `- No longer referenced: "${ref.title}" (${id})` : `- 已不再引用：「${ref.title}」（${id}）`);
+                touched.add(id);
+              }
             }
             if (lines.length) {
               const header = en ? 'Referenced topics changed (others unchanged):' : '引用的主题有变化（未列出的与之前相同）：';
               linked = [header, ...lines].join('\n');
             }
-            pending.set(pair, current);
+            carried.set(turnId, { pair, snapshot, touched });
           }
         }
         const before = scene + (linked ? `${linked}\n\n` : '') + (note ? `${note}\n\n` : '');

@@ -1596,7 +1596,7 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   await api(t, 'POST', '/api/plans/' + noted.id + '/start', { topic: work.id, member: ann.id });
   const handoff = t.messages.page(work.id).find((m) => m.content.startsWith('开始做一条规划'))!;
   assert.match(handoff.content, /验收项.*\n.*\[自验·待验\] npm test → run the full suite → all pass/);
-  const turn = (await t.host.runtime.serial('turn.init', { topicId: work.id, member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  const turn = (await t.host.runtime.serial('turn.init', { topicId: work.id, turnId: 'turn_plans_prompt', member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
   assert.match(turn, /「Accepted work」.*还有验收项没通过[\s\S]*\[机主验·待验\] 4170 plans page/);
   const get = async () => (await api(t, 'GET', '/api/plans?closed=true')).body.find((p: Plan & { acceptance: { id: string; state: string; checked?: { by: string; host: string } }[] }) => p.id === noted.id);
   const check = (memberId: string, body: Record<string, unknown>) => tool(t, work.id, memberId, 'plans', 'plan_set', { id: noted.id, ...body });
@@ -1614,7 +1614,7 @@ test('a plan carries acceptance items: who checks each, where it was checked, an
   const wrongOn = await check(pat.id, { check: { id: member, state: 'passed', on: { host: 'http://127.0.0.1:4366', commit: 'other' } } });
   assert.match(wrongOn, /验收环境与 .* 当前运行版本不符。期望 on 为 \{.*"host"/);
   assert.equal(((await get()).acceptance.find((item: { id: string }) => item.id === member) as { state: string }).state, 'pending', 'a rejected check records nothing');
-  const turnNow = (await t.host.runtime.serial('turn.init', { topicId: work.id, member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
+  const turnNow = (await t.host.runtime.serial('turn.init', { topicId: work.id, turnId: 'turn_plans_prompt_now', member: ann, messages: [], append: false, addressed: [] })).filter(Boolean).join('\n');
   assert.match(turnNow, /\[成员验·待验\] plans page/, 'the turn lists it as not passed');
   await check(pat.id, { check: { id: member, state: 'passed' } });
   const checked = (await get()).acceptance.find((item: { id: string }) => item.id === self)!;

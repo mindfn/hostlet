@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { testHost } from './helpers.ts';
+import { mention, testHost, until } from './helpers.ts';
 
 async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha summary' }) {
   const t = await testHost();
@@ -10,18 +10,23 @@ async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha su
   const topic = t.topics.create({ title: 'work', refs: refs.map((ref) => ({ topicId: ref.id })) });
   const owner = { kind: 'member', id: 'owner' } as const;
   let n = 0;
-  const compose = async ({ opening, append }: { opening?: boolean; append?: boolean } = {}) => {
+  let lastTurnId = '';
+  const composeTurn = async ({ opening, append }: { opening?: boolean; append?: boolean } = {}) => {
     const message = t.messages.publish({ topicId: topic.id, from: owner, to: [ann.id], content: `please handle ${++n}` });
-    return (await t.host.runtime.serial('turn.init', {
-      topicId: topic.id, member: ann, trigger: message, messages: [message], addressed: [message.id],
+    const turnId = `turn-ref-${n}`;
+    lastTurnId = turnId;
+    const text = (await t.host.runtime.serial('turn.init', {
+      topicId: topic.id, turnId, member: ann, trigger: message, messages: [message], addressed: [message.id],
       append: append ?? false, opening,
     })).join('\n\n');
+    return { text, turnId, message };
   };
-  const end = (status: 'completed' | 'failed' | 'canceled' = 'completed') => {
+  const compose = async (opts: { opening?: boolean; append?: boolean } = {}) => (await composeTurn(opts)).text;
+  const end = (status: 'completed' | 'failed' | 'canceled' = 'completed', turnId = lastTurnId) => {
     const at = Date.now();
     t.host.runtime.emit('turn.ended', {
       turn: {
-        id: `turn-${status}-${at}`, topicId: topic.id, memberId: ann.id, status, origin: 'host', replyId: 'msg_test',
+        id: turnId, topicId: topic.id, memberId: ann.id, status, origin: 'host', replyId: 'msg_test',
         inputText: '', model: null, usage: null, error: null, depth: 0, startedAt: at, endedAt: at, dispatchedAt: at, sessionId: null,
       },
     });
@@ -32,7 +37,7 @@ async function fixture(refSummaries: Record<string, string> = { Alpha: 'alpha su
     });
     assert.equal(response.status, 200);
   };
-  return { t, ann, refs, topic, compose, end, post };
+  return { t, ann, refs, topic, compose, composeTurn, end, post };
 }
 
 const count = (text: string, part: string) => text.split(part).length - 1;
@@ -145,5 +150,101 @@ test('append turns never carry referenced topic summaries', async () => {
   const text = await compose({ append: true });
   assert.equal(count(text, '引用的主题'), 0, text);
   assert.equal(count(text, 'alpha changed before append'), 0, text);
+  await t.close();
+});
+
+test('an opening confirms the snapshot shown in the scene, not an edit during context composition', async () => {
+  const { t, refs, topic, compose, end } = await fixture({ Alpha: 'alpha opening race before' });
+  let edited = false;
+  const off = t.host.runtime._listen('hook:topic.context', (payload) => {
+    const { topicId } = payload as { topicId: string };
+    if (topicId !== topic.id || edited) return;
+    edited = true;
+    t.topics.setSummary(refs[0]!.id, 'alpha opening race after');
+  });
+  const opening = await compose({ opening: true });
+  off();
+  assert.ok(edited, 'the edit happened while topic.context was being composed');
+  assert.ok(opening.includes('alpha opening race before'), opening);
+  assert.ok(!opening.includes('alpha opening race after'), opening);
+  end();
+  const next = await compose();
+  assert.ok(next.includes('引用的主题有变化（未列出的与之前相同）：'), next);
+  assert.ok(next.includes('alpha opening race after'), next);
+  await t.close();
+});
+
+test('a stale composition of a canceled turn cannot confirm the snapshot of its replacement', async () => {
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const ref = t.topics.create({ title: 'Source', summary: 'REF_CANCEL_A' });
+  const topic = t.topics.create({ title: 'Target', refs: [{ topicId: ref.id }] });
+  const gate = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  let first = true;
+  const off = t.host.runtime._listen('hook:topic.context', async (payload) => {
+    const { topicId } = payload as { topicId: string };
+    if (topicId !== topic.id || !first) return;
+    first = false;
+    entered.resolve();
+    await gate.promise;
+  });
+  const turns = () => t.a2a.turns(topic.id);
+  const record = (messageId: string) => turns().find((turn) => t.messages.stored(turn.replyId, { includeDeleted: true })?.replyTo === messageId);
+  const say = (label: string, slow = false) => t.say(topic.id, `${mention('ann')} ${label}\n!say ok\n!slow ${slow ? '600' : '1'}`).message.id;
+  try {
+    const original = say('original');
+    await entered.promise;
+    const oldId = t.a2a.live(topic.id)[0]!.turnId;
+    const deletion = await fetch(`${t.host.url}/api/messages/${original}`, { method: 'DELETE' });
+    assert.equal(deletion.status, 200);
+    await until(() => turns().find((turn) => turn.id === oldId)?.status === 'canceled', 'first canceled before sending');
+    assert.equal(turns().find((turn) => turn.id === oldId)!.dispatchedAt, null);
+
+    t.topics.setSummary(ref.id, 'REF_CANCEL_B');
+    const replacement = say('replacement', true);
+    await until(() => t.a2a.live(topic.id).some((turn) => turn.read.includes(replacement) && turn.dispatchedAt !== undefined), 'replacement delivered before it finishes');
+    t.topics.setSummary(ref.id, 'REF_CANCEL_C');
+    gate.resolve();
+    await until(() => record(replacement)?.status === 'completed', 'replacement complete');
+    const follow = say('follow up');
+    await until(() => record(follow)?.status === 'completed', 'follow up complete');
+    const last = say('one more');
+    await until(() => record(last)?.status === 'completed', 'second follow up complete');
+    const markers = [replacement, follow, last].map((id) => record(id)!.inputText.match(/REF_CANCEL_[ABC]/g) ?? []);
+    assert.deepEqual(markers, [['REF_CANCEL_B'], ['REF_CANCEL_C'], []], JSON.stringify(markers));
+  } finally {
+    gate.resolve();
+    off();
+    await t.close();
+  }
+});
+
+test('a failed change makes the baseline uncertain, so a reverted confirmed summary is sent again', async () => {
+  const { t, refs, compose, end } = await fixture({ Alpha: 'alpha confirmed before failure' });
+  await compose({ opening: true });
+  end();
+  t.topics.setSummary(refs[0]!.id, 'alpha transient after failure');
+  const failed = await compose();
+  assert.ok(failed.includes('alpha transient after failure'), failed);
+  end('failed');
+  t.topics.setSummary(refs[0]!.id, 'alpha confirmed before failure');
+  const correction = await compose();
+  assert.ok(correction.includes('引用的主题有变化（未列出的与之前相同）：'), correction);
+  assert.ok(correction.includes('alpha confirmed before failure'), correction);
+  assert.ok(!correction.includes('alpha transient after failure'), correction);
+  end();
+  const quiet = await compose();
+  assert.equal(count(quiet, '引用的主题'), 0, quiet);
+  await t.close();
+});
+
+test('a baseline-less normal turn with no references explicitly says there are none', async () => {
+  const { t, compose, end } = await fixture({});
+  const text = await compose();
+  assert.ok(text.includes('引用的主题：没有'), text);
+  end();
+  const next = await compose();
+  assert.equal(count(next, '引用的主题'), 0, next);
   await t.close();
 });

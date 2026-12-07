@@ -93,7 +93,7 @@ test('a file given with a message is kept in the topic\'s folder and named to wh
   assert.equal((await send({ content: `${mention('ann')} 看这个`, attachments: ['../../etc/passwd'] })).status, 400, 'only files that were given to this topic');
   const sent = (await (await send({ content: `${mention('ann')} 看这个`, attachments: [first.path] })).json()) as { message: { id: string; attachments: string[] } };
   assert.deepEqual(sent.message.attachments, [first.path]);
-  const told = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, trigger: t.messages.get(sent.message.id)!, messages: [t.messages.get(sent.message.id)!], addressed: [sent.message.id], append: false })).join('\n');
+  const told = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_topics_prompt', member: ann, trigger: t.messages.get(sent.message.id)!, messages: [t.messages.get(sent.message.id)!], addressed: [sent.message.id], append: false })).join('\n');
   assert.ok(told.includes(join(topic.dir, first.path)), 'the reader is told where the file is');
   assert.equal(await (await fetch(`${base}/api/topics/${topic.id}/attachments/${encodeURIComponent('发票 2023.txt')}`)).text(), 'one', 'the page can show the file');
   assert.equal((await fetch(`${base}/api/topics/${topic.id}/attachments/nothing.txt`)).status, 404);
@@ -101,7 +101,7 @@ test('a file given with a message is kept in the topic\'s folder and named to wh
   // The text points at a file where it speaks of it: the reader gets the path there, and only the others after.
   const pointed = (await (await send({ content: `${mention('ann')} 对比 [${again.name}] 和 [图片9]`, attachments: [first.path, again.path] })).json()) as { message: { id: string } };
   const message = t.messages.get(pointed.message.id)!;
-  const said = (await t.host.runtime.serial('turn.init', { topicId: topic.id, member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).join('\n');
+  const said = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_topics_message', member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).join('\n');
   assert.ok(said.includes(`对比 [${again.name}：${join(topic.dir, again.path)}] 和 [图片9]`), 'the mark is said with the path; a mark for no file stays as written');
   assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）`), 'the file the text does not point at follows');
 
