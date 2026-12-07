@@ -78,6 +78,16 @@ test('usage groups ended attempts by the host calendar, includes missing fields 
   const cutoff = await read('&before=' + Date.parse('2026-03-08T09:00:00Z'));
   assert.equal(cutoff.total.turns, 1);
   assert.equal(cutoff.total.cachedWriteTokens, 0);
+  const window = await read('&after=' + Date.parse('2026-03-08T09:00:00Z') + '&before=' + Date.parse('2026-03-08T11:00:00Z'));
+  assert.deepEqual([window.total.turns, window.total.inputTokens, window.total.outputTokens], [2, 1400, 10]);
+  assert.equal(window.range.since, Date.parse('2026-03-08T09:00:00Z'));
+  assert.equal(window.range.until, Date.parse('2026-03-08T11:00:00Z'));
+  const emptyWindow = await read('&after=' + Date.parse('2026-03-09T08:00:00Z'));
+  assert.equal(emptyWindow.total.turns, 0);
+  assert.equal((await fetch(url + '?' + date + '&after=2000&before=2000')).status, 400);
+  assert.equal((await fetch(url + '?' + date + '&after=3000&before=2000')).status, 400);
+  assert.equal((await fetch(url + '?' + date + '&scope=subtree')).status, 400);
+  assert.equal((await fetch(url + '?' + date + '&scope=subtree&topicId=' + first.id)).status, 400);
   assert.equal((await fetch(url + '?from=2026-02-30&to=2026-03-08')).status, 400);
   assert.equal((await fetch(url + '?from=2026-03-09&to=2026-03-08')).status, 400);
   const filters = { from: '2026-03-08', to: '2026-03-08', client: '', model: '', groupBy: 'member' };
@@ -100,6 +110,48 @@ test('usage groups ended attempts by the host calendar, includes missing fields 
   assert.equal((await read(scope + '&scope=subtree&topicId=' + grandchild.id)).total.inputTokens, 60);
   assert.equal((await read(scope + '&scope=subtree&topicId=' + ancestor.id)).total.turns, 0);
   assert.deepEqual(await read(scope + '&scope=all'), await read('&groupBy=topic'));
+
+  // Members can discover and call ops.usage via MCP host_invoke, using @handles and current-topic defaults without UI choices payload.
+  const mcpServers = (await t.host.runtime.serial('session.mcp', { topicId: first.id, member: ann })).flat();
+  const hostletMcp = mcpServers.find((s) => s.name === 'hostlet')!;
+  const callTool = async (name: string, args: unknown = {}) => {
+    const res = await fetch(hostletMcp.url!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...hostletMcp.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    return { text: result.content[0]!.text, isError: result.isError === true };
+  };
+  const opsGroup = await callTool('host_apis', { group: 'ops' });
+  assert.equal(opsGroup.isError, false);
+  assert.match(opsGroup.text, /ops\.usage/);
+  const usageInfo = await callTool('host_api_info', { name: 'ops.usage' });
+  assert.equal(usageInfo.isError, false);
+  assert.match(usageInfo.text, /GET \/api\/ops\/usage/);
+  const selfSubtree = await callTool('host_invoke', {
+    name: 'ops.usage',
+    args: { from: '2026-03-08', to: '2026-03-08', scope: 'subtree', groupBy: 'topic' },
+  });
+  assert.equal(selfSubtree.isError, false, selfSubtree.text);
+  const selfSubtreeJson = JSON.parse(selfSubtree.text);
+  assert.equal('choices' in selfSubtreeJson, false, 'member text output omits console dropdown choices');
+  assert.deepEqual([selfSubtreeJson.total.turns, selfSubtreeJson.total.inputTokens], [6, 1600]);
+  assert.deepEqual(selfSubtreeJson.groups.map(({ id }: { id: string }) => id), [child.id, first.id, grandchild.id]);
+  const selfTopic = await callTool('host_invoke', {
+    name: 'ops.usage',
+    args: { from: '2026-03-08', to: '2026-03-08', scope: 'topic', memberId: '@ann', groupBy: 'member' },
+  });
+  assert.equal(selfTopic.isError, false, selfTopic.text);
+  const selfTopicJson = JSON.parse(selfTopic.text);
+  assert.deepEqual([selfTopicJson.total.turns, selfTopicJson.total.inputTokens], [4, 1500]);
+  assert.deepEqual(selfTopicJson.groups.map(({ id, label }: { id: string; label: string }) => [id, label]), [['@ann', 'Ann']]);
+  const badSubtree = await callTool('host_invoke', {
+    name: 'ops.usage',
+    args: { from: '2026-03-08', to: '2026-03-08', topicId: first.id, scope: 'subtree' },
+  });
+  assert.equal(badSubtree.isError, true);
+  assert.match(badSubtree.text, /scopeTopicId/);
 
   const before = await read();
   const catalog = join(t.home, 'verified-clients.json');

@@ -154,7 +154,7 @@ test('an operation is declared once: the console\'s route, what a member is show
     'events', 'tools', 'restart_status', 'restart',
   ].sort());
   assert.match(groups, /^demo — 试验用的一组\n {2}echo · words · big（要批准） · here · below · gone · any$/m);
-  assert.match(groups, /^ops — .*\n {2}metrics · traces · trace$/m);
+  assert.match(groups, /^ops — .*\n {2}usage · metrics · traces · trace$/m);
   assert.doesNotMatch(groups, /restart_cancel|console_report|plugins_scan|plugin_config_set/);
   assert.match((await tool('host_apis', { group: 'demo' })).text, /^demo — 试验用的一组\n- demo\.echo：把给的原样给回来，带上是谁调的。（必填：id）\n- demo\.words：给成员的是一句话。\n- demo\.big（要批准）：要人批准的。\n- demo\.here：对一个主题做的。（也是工具 demo_here）（必填：id）\n/);
   // The default memory engine registers its own operations in the background after host startup.

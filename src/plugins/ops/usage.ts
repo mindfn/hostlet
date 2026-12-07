@@ -8,17 +8,18 @@ const dimensionParams = {
 } as const;
 const localDate = { type: 'string', format: 'date', description: '宿主时区的自然日，YYYY-MM-DD。' } as const;
 const input = object({
-  groupBy: { type: 'string', enum: dimensions },
+  groupBy: { type: 'string', enum: dimensions, description: '分组维度（client / model / member / topic / day），默认 client。' },
   period: { type: 'string', enum: ['today', 'last7', 'last30'], description: '日期预设，省略时默认近 7 天。' },
   from: localDate,
   to: localDate,
+  after: { type: 'integer', description: '起始时间，Unix 毫秒，包含该时刻；在所选日期范围内收窄起点。' },
   before: { type: 'integer', description: '对账截止时间，Unix 毫秒，不包含该时刻。' },
   client: { type: 'string', description: '客户端标识，空字符串只选客户端未知。' },
   model: { type: 'string', description: '执行时的模型，空字符串只选模型未知。' },
-  memberId: { type: 'string' },
-  topicId: { type: 'string' },
-  scopeTopicId: { type: 'string', description: '主题范围的起点，仍可叠加 topicId 筛选。' },
-  scope: { enum: ['topic', 'subtree', 'all'], description: '当前主题、当前与各级子主题或全部。' },
+  memberId: { type: 'string', member: true, description: '按成员筛选。' },
+  topicId: { type: 'string', description: '精确筛选单个主题编号；按主题子树汇总请用 scopeTopicId 配合 scope: "subtree"。' },
+  scopeTopicId: { type: 'string', description: '主题范围的起点，仍可叠加 topicId 筛选；传 scope 为 topic/subtree 而省略时默认取当前主题。' },
+  scope: { enum: ['topic', 'subtree', 'all'], description: '当前主题（topic）、当前与各级子主题（subtree）或全部（all）。' },
   day: localDate,
 });
 type Query = FromSchema<typeof input>;
@@ -41,7 +42,7 @@ function parseDay(value: string) {
   return date;
 }
 
-function usageRange({ period, from, to, before }: Query) {
+function usageRange({ period, from, to, after, before }: Query) {
   let first, last;
   if (from !== undefined || to !== undefined) {
     if (from === undefined || to === undefined || period !== undefined) throw new Error('自定义范围须同时填写起止日期');
@@ -52,8 +53,10 @@ function usageRange({ period, from, to, before }: Query) {
     last = startOfDay(new Date());
     first = startOfDay(last, 1 - { today: 1, last7: 7, last30: 30 }[period ?? 'last7']);
   }
+  if (after !== undefined && before !== undefined && after >= before) throw new Error('起始时间须早于截止时间');
+  const since = Math.max(+first, after ?? -Infinity);
   const until = Math.min(+startOfDay(last, 1), before ?? Infinity);
-  return { from: dayKey(first), to: dayKey(last), since: +first, until, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  return { from: dayKey(first), to: dayKey(last), since, until, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
 }
 
 const tokenFields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens'] as const;
@@ -101,45 +104,53 @@ export function startUsage(ctx: Ctx) {
     dimension === 'member' ? members.get(id)?.name ?? '' : dimension === 'topic' ? topics.get(id)?.title ?? id : id;
 
   ctx.effect(entry.op({
-    name: 'ops.usage', workload: 'local',
-    about: '按客户端、模型、成员、主题或日期汇总已结束的尝试。自定义日期包含起止两日，缓存命中率仅用可比较的样本。',
+    name: 'ops.usage', workload: 'local', agent: true,
+    about: '按客户端、模型、成员、主题或日期汇总已结束的尝试。自定义日期包含起止两日，可用 after/before 收窄毫秒区间，缓存命中率仅用可比较的样本。',
     http: ['GET', '/api/ops/usage'],
     input,
-    run(query) {
+    run(query, caller) {
       const groupBy = query.groupBy ?? 'client';
       const range = usageRange(query);
       const day = query.day;
       if (day !== undefined) parseDay(day);
-      const topicIds = query.scopeTopicId && query.scope !== 'all'
-        ? new Set(topics.scopeIds(query.scopeTopicId, query.scope ?? 'topic')) : undefined;
+      let scopeRoot = query.scopeTopicId;
+      if (!scopeRoot && query.scope && query.scope !== 'all') {
+        if (query.topicId !== undefined) throw new Error('按主题范围或子树汇总请传 scopeTopicId（topicId 仅精确筛选单个主题）');
+        scopeRoot = caller.topicId;
+        if (!scopeRoot) throw new Error('指定 scope 时须提供 scopeTopicId');
+      }
+      const topicIds = scopeRoot && query.scope !== 'all'
+        ? new Set(topics.scopeIds(scopeRoot, query.scope ?? 'topic')) : undefined;
       const filters = dimensions.filter((dimension) => query[dimensionParams[dimension]] !== undefined);
       const choices = Object.fromEntries(dimensions.map((d) => [d, new Set<string>()])) as Record<Dimension, Set<string>>;
       const sessions = new Map<string, string>();
       const total = accumulator();
       const groups = new Map<string, ReturnType<typeof accumulator>>();
       let unrecordedTurns = 0, lastUnrecordedAt: number | null = null;
-      for (const turn of a2a.settledUsage(range.since, range.until)) {
-        if (topicIds && !topicIds.has(turn.topicId)) continue;
-        let client = turn.client ?? '';
-        if (turn.client === null && turn.sessionId) {
-          const key = JSON.stringify([turn.topicId, turn.memberId, turn.sessionId]);
-          client = sessions.get(key) ?? instances.storedSessionAdapter(turn.topicId, turn.memberId, turn.sessionId) ?? '';
-          sessions.set(key, client);
+      if (range.since < range.until) {
+        for (const turn of a2a.settledUsage(range.since, range.until)) {
+          if (topicIds && !topicIds.has(turn.topicId)) continue;
+          let client = turn.client ?? '';
+          if (turn.client === null && turn.sessionId) {
+            const key = JSON.stringify([turn.topicId, turn.memberId, turn.sessionId]);
+            client = sessions.get(key) ?? instances.storedSessionAdapter(turn.topicId, turn.memberId, turn.sessionId) ?? '';
+            sessions.set(key, client);
+          }
+          const values = {
+            client, model: turn.model ?? '', member: turn.memberId, topic: turn.topicId, day: dayKey(new Date(turn.endedAt)),
+          };
+          for (const dimension of dimensions) choices[dimension].add(values[dimension]);
+          if (filters.some((dimension) => values[dimension] !== query[dimensionParams[dimension]])) continue;
+          if (!client) {
+            unrecordedTurns++;
+            lastUnrecordedAt = Math.max(lastUnrecordedAt ?? turn.endedAt, turn.endedAt);
+          }
+          const key = values[groupBy];
+          const group = groups.get(key) ?? accumulator();
+          if (!groups.has(key)) groups.set(key, group);
+          add(group, turn.usage);
+          add(total, turn.usage);
         }
-        const values = {
-          client, model: turn.model ?? '', member: turn.memberId, topic: turn.topicId, day: dayKey(new Date(turn.endedAt)),
-        };
-        for (const dimension of dimensions) choices[dimension].add(values[dimension]);
-        if (filters.some((dimension) => values[dimension] !== query[dimensionParams[dimension]])) continue;
-        if (!client) {
-          unrecordedTurns++;
-          lastUnrecordedAt = Math.max(lastUnrecordedAt ?? turn.endedAt, turn.endedAt);
-        }
-        const key = values[groupBy];
-        const group = groups.get(key) ?? accumulator();
-        if (!groups.has(key)) groups.set(key, group);
-        add(group, turn.usage);
-        add(total, turn.usage);
       }
       return {
         groupBy, range, total: totals(total),
@@ -152,6 +163,12 @@ export function startUsage(ctx: Ctx) {
           .map((id) => ({ id, label: label(dimension, id) }))
           .sort((a, b) => dimension === 'day' ? b.id.localeCompare(a.id) : a.label.localeCompare(b.label))])),
       };
+    },
+    text(result) {
+      const { choices: _choices, ...summary } = result;
+      const handles = new Map([...members.list(), ...members.people()].map(({ id, handle }) => [id, `@${handle}`]));
+      const show = (value: unknown) => (typeof value === 'string' ? handles.get(value) ?? value : value);
+      return JSON.stringify(summary, (_key, value) => show(value), 2);
     },
   }));
 }
