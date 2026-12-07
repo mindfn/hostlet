@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxcm19m8f7fb8e25",
+  "plan": "plan_mxclhzo90fb72a0e",
+  "commit": "48f6c85c490478bda0f75212c0d570cadd5d58f4",
+  "intent": "2dc6df1aab7f6eb2bebad472",
+  "via": "quorum",
+  "approvedBy": "mem_mwpqpkkz065b9b2d",
+  "signers": [
+    {
+      "by": "mem_mwpqpkkz065b9b2d",
+      "at": 1796608186618,
+      "turnId": "turn_mxcm1a2g3f32b2bc",
+      "approved": true,
+      "text": "批准。已逐行核对 48f6c85c 全部 9 个文件改动、docs/topic-design.md、导航 RFC 及 4483 Chrome 八项实测脚本与结果，并独立运行类型检查与 tests/console-navigation.test.ts（275 项全过）；接下来通过 merge-loop.sh --prepare 在最新 main 上独立跑完 typecheck、全量测试与空目录试启动后再合入主干。\n\n核对要点：\n- 开关默认关闭并持久化在当前浏览器 `topicLocateFollow`，关闭时即时撤销挂起的 `follow` 定位；\n- 菜单勾选态做成 PDL 通用 `checked` 属性（`pdl-view.js` + `overlays.js` `role=\"menuitemcheckbox\"` + `checkInd`，同步放宽 `controls.css`、`workbench.css`、`registry.js` 的 `[role^=\"menuitem\"]` 匹配），无应用层手拼 HTML/样式；\n- 复用 `A.hlTopic` 与 `HL_NAV_LOCATE`，仅不同主题成功切换且未筛选时入队，借助 `HL_NAV_INTERACTION` 计数保证切题在途与等待行挂载期间手动操作左栏优先，同主题消息跳转沿用正文定位。",
+      "values": {
+        "tests": "passed",
+        "highlight": "菜单项勾选态沉淀为组件库通用 checked 能力（role=menuitemcheckbox + checkInd），并用 HL_NAV_INTERACTION 计数处理切题在途与延迟挂载期间的手动滚动优先"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1376",
+    "ℹ pass 1375",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
