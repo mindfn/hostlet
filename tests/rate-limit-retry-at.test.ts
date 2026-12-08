@@ -59,3 +59,42 @@ test('ACP uses retry metadata only when the upstream error is a confirmed rate l
   const hook = { ...client, retryAt: () => now + 5_000 } satisfies AcpClient;
   assert.equal(acpRetryAt(hook, invalidKey, now), now + 5_000, 'a client-specific retryAt hook remains trusted');
 });
+
+test('ACP failure hooks can inspect the sanitized RPC envelope while legacy hooks keep working', () => {
+  const data = { vendor: 'fixture' };
+  const limited = { code: -32001, message: 'Model window is full', data };
+  const unavailable = { code: -32001, message: 'Upstream down', data };
+  const client: AcpClient = {
+    id: 'fixture', title: 'fixture', command: 'fixture', args: [],
+    failure(data, error) {
+      assert.strictEqual(data, error?.data);
+      return error?.code === -32001 && error.message === 'Model window is full' ? 'account' : 'provider';
+    },
+  };
+  assert.equal(acpFailure(client, limited), 'account');
+  assert.equal(acpFailure(client, unavailable), 'provider');
+  assert.equal(acpFailure(client, { ...limited, data: { ...data, service: 'command' } }), undefined);
+  assert.equal(acpFailure(client, { code: -32001, message: 'Model window is full' }), undefined);
+  assert.equal(acpFailure(client, { code: -32000, message: 'Upstream down', data }), 'account');
+  assert.equal(acpFailure({ ...client, failure: () => undefined }, { code: -32603, message: 'Too many requests', data: { status: 429 } }), 'account',
+    'an empty client result still falls back to generic upstream classification');
+
+  let seen: { code?: unknown; message?: string; data?: unknown } | undefined;
+  const envelopeProbe: AcpClient = {
+    ...client,
+    failure(_data, error) {
+      seen = error;
+      return 'provider';
+    },
+  };
+  assert.equal(acpFailure(envelopeProbe, { code: -32001, message: 42, data }), 'provider');
+  assert.deepEqual(seen, { code: -32001, message: undefined, data });
+
+  const legacy: AcpClient = {
+    id: 'legacy', title: 'legacy', command: 'legacy', args: [],
+    failure(data) {
+      return data.kind === 'fixture-limit' ? 'account' : undefined;
+    },
+  };
+  assert.equal(acpFailure(legacy, { code: -32001, message: 'legacy', data: { kind: 'fixture-limit' } }), 'account');
+});

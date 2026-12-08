@@ -1,5 +1,5 @@
 export { acpAdapter, acpClientPlugin } from './acp.ts';
-export type { AcpClient, WatchFailure, WatchedFailure } from './acp.ts';
+export type { AcpClient, AcpRpcError, WatchFailure, WatchedFailure } from './acp.ts';
 export { commandLine, commandText, detectCommand } from './command.ts';
 export { quotaEnvironment } from './quota.ts';
 export {
