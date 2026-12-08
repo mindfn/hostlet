@@ -3,9 +3,10 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { upstreamStatus } from '@hostlet/adapter-kit';
 import type { WatchedFailure } from '@hostlet/adapter-kit';
-import type { TurnFailure } from 'hostlet/sdk';
+import type { Adapter, Instance, InstanceContext, InstanceEvent, TurnFailure } from 'hostlet/sdk';
 
 const executorReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (agent executor error: .+|failed to construct executor(?:: .+)?)$/;
+const unrecoverableModelState = /^failed to construct executor: (?:plan model not specified\b|unknown model key\b)/;
 const transportError = /^agent executor error:(?: generating and executing:)? transport error \(([^,)]+),\s*HTTP (\d{3})\):/;
 const dataDirectory = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ launcher\.go:\d+\] ACP app data directory: (.+) \(cliDir=.*\)$/;
 const sessionUuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
@@ -112,6 +113,72 @@ export function classifyAgyFailure(report: string): TurnFailure | undefined {
   if (status === 'Unavailable' || status === 'Internal') return 'provider';
   const fallback = upstreamStatus(Number(http));
   return fallback === 'account' || fallback === 'provider' ? fallback : undefined;
+}
+
+/**
+ * Executor failures caused by missing or stale in-process model state (`plan model not specified` or
+ * `unknown model key ...`) cannot self-heal on the same live `agy acp` process even after upstream recovers.
+ * Recycling only the instance process preserves the saved session ID so the next retry resumes via `session/load`.
+ */
+export function needsAgyInstanceRestart(report: string | undefined): boolean {
+  return typeof report === 'string' && unrecoverableModelState.test(report);
+}
+
+/**
+ * Stop only the live `agy` process after an unrecoverable in-process model-state executor failure.
+ * Never clears or seals the topic session so subsequent retries resume the exact same session ID.
+ */
+export function withAgyExecutorRecovery(
+  adapter: Adapter,
+  stopInstance: (scope: { topicId: string; memberId: string }, reason: string) => Promise<unknown> | void,
+): Adapter {
+  return {
+    ...adapter,
+    open(ctx: InstanceContext): Instance {
+      let stopped = false;
+      const inner = adapter.open({
+        ...ctx,
+        emit(event: InstanceEvent) {
+          if (event.type === 'exit') {
+            stopped = true;
+            ctx.emit(event);
+            return;
+          }
+          const restart = event.type === 'turn_end'
+            && event.outcome === 'failed'
+            && needsAgyInstanceRestart(event.error);
+          ctx.emit(event);
+          if (restart && !stopped) {
+            stopped = true;
+            const logStopError = (error: unknown) => {
+              ctx.log(`could not recycle unhealthy agy instance: ${error instanceof Error ? error.message : String(error)}`);
+            };
+            try {
+              void Promise.resolve(
+                stopInstance({ topicId: ctx.topicId, memberId: ctx.member.id }, 'Gemini 模型状态未就绪，回收实例以待原会话续接'),
+              ).catch(logStopError);
+            } catch (error) {
+              logStopError(error);
+            }
+          }
+        },
+      });
+      return {
+        get pid() {
+          return inner.pid;
+        },
+        start: (input) => inner.start(input),
+        send: (input) => inner.send(input),
+        ...(inner.append ? { append: (input) => inner.append!(input) } : {}),
+        interrupt: () => inner.interrupt(),
+        answer: (askId, optionId) => inner.answer(askId, optionId),
+        stop: (opts) => {
+          stopped = true;
+          return inner.stop(opts);
+        },
+      };
+    },
+  };
 }
 
 /** Only a new terminal error step confirms failure. An instance's own log can then explain it. */

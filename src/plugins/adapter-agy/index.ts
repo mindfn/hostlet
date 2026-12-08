@@ -7,7 +7,7 @@ import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
 import { createAgyQuota } from './quota.ts';
-import { configuredLog, watchAgyFailure } from './terminal.ts';
+import { configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
 const AGY_CLEAN_AUTH_ENV = {
   ANTIGRAVITY_GEMINI_DIR: undefined, ANTIGRAVITY_APP_DATA_DIR: undefined, ANTIGRAVITY_CONFIG_REL_DIR: undefined,
@@ -74,10 +74,14 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
   return {
     ...plugin,
     start(ctx) {
+      const instances = ctx.get('instances');
       ctx.effect(
-        ctx.get('instances').registerAdapter(
+        instances.registerAdapter(
           client.id,
-          withAgyAppendSilence(withAgyMcpLoading(acpAdapter(sdk, client), home.storage.temporary)),
+          withAgyExecutorRecovery(
+            withAgyAppendSilence(withAgyMcpLoading(acpAdapter(sdk, client), home.storage.temporary)),
+            (scope, reason) => instances.stop(scope, { force: false, reason }),
+          ),
         ),
       );
     },
