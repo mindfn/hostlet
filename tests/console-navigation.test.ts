@@ -13896,3 +13896,129 @@ test('successful instant save whose own refresh returns 503 keeps the saved valu
   assert.equal(finalState.row.saving, false);
   assert.equal(finalState.anySaving, false);
 });
+
+test('per-field local commit on failed refresh protects only its field while allowing earlier full snapshots to update sibling parallel writes', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    render = () => {};
+    markDirty = () => {};
+    hlFail = (err) => { throw err; };
+    function makeConfig(foldAt, tail) {
+      return {
+        groups: [{
+          scope: 'settings',
+          title: '系统配置',
+          fields: [
+            { key: 'chat.floorFoldAt', kind: 'select', label: '楼内回复折叠条数', value: foldAt,
+              options: [{ value: '3', label: '3' }, { value: '6', label: '6' }] },
+            { key: 'chat.floorTail', kind: 'select', label: '折叠后保留最新回复', value: tail,
+              options: [{ value: '2', label: '2' }, { value: '3', label: '3' }] },
+          ],
+        }],
+      };
+    }
+    hlConfigApply(makeConfig('3', '2'));
+    const gets = [];
+    const puts = [];
+    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
+      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
+      else if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
+      else resolve({});
+    });
+    const readValues = () => {
+      const m = cfModel(hlConfigGroup('settings'));
+      return Object.fromEntries(m.rows.map((r) => [r.key, { value: r.value, saving: r.saving }]));
+    };
+    cfModel(hlConfigGroup('settings'));
+
+    // Write 1: fold 3 -> 6 (200), SSE read #0 (6/2, held) & save read #1 (6/2, held)
+    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
+    hlConfigRefresh();
+    puts[0].resolve({ saved: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  nav.run(`
+    // Write 2: tail 2 -> 3 (200), SSE read #2 (6/3, held) & save read #3 (503!)
+    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
+    hlConfigRefresh();
+    puts[1].resolve({ saved: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run('gets.length'), 4);
+
+  // Only the last save read (#3) returns 503; reads #0, #1 (6/2) and #2 (6/3) are still held.
+  nav.run(`gets[3].reject(new Error('503 Service Unavailable'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const whileHeld = JSON.parse(nav.run(`JSON.stringify({
+    rows: readValues(),
+    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
+  })`)) as any;
+  assert.deepEqual(whileHeld.rows, {
+    'chat.floorFoldAt': { value: '6', saving: true },
+    'chat.floorTail': { value: '3', saving: false },
+  });
+  assert.deepEqual(whileHeld.config, ['3', '3']);
+
+  // Release the three earlier 200 reads (#0 = 6/2, #1 = 6/2, #2 = 6/3):
+  // Global applied seq was NOT bumped by tail's local commit, so fold updates to 6 while tail stays 3.
+  nav.run(`
+    gets[0].resolve(makeConfig('6', '2'));
+    gets[1].resolve(makeConfig('6', '2'));
+    gets[2].resolve(makeConfig('6', '3'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const afterRelease = JSON.parse(nav.run(`JSON.stringify({
+    rows: readValues(),
+    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
+    anySaving: pcfAnySaving(),
+  })`)) as any;
+  assert.deepEqual(afterRelease.rows, {
+    'chat.floorFoldAt': { value: '6', saving: false },
+    'chat.floorTail': { value: '3', saving: false },
+  });
+  assert.deepEqual(afterRelease.config, ['6', '3']);
+  assert.equal(afterRelease.anySaving, false);
+
+  // Even if an earlier snapshot only had 6/2 (without a 6/3 snapshot), tail's per-field local override still keeps 3 while fold updates to 6.
+  nav.run(`
+    gets.length = 0;
+    puts.length = 0;
+    hlConfigApply(makeConfig('3', '2'));
+    cfModel(hlConfigGroup('settings'));
+    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
+    puts[0].resolve({ saved: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  nav.run(`
+    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
+    puts[1].resolve({ saved: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  nav.run(`gets[0].resolve(makeConfig('6', '2'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const staleOverlay = JSON.parse(nav.run(`JSON.stringify({
+    rows: readValues(),
+    config: [hlConfigField('settings', 'chat.floorFoldAt').value, hlConfigField('settings', 'chat.floorTail').value],
+    anySaving: pcfAnySaving(),
+  })`)) as any;
+  assert.deepEqual(staleOverlay.rows, {
+    'chat.floorFoldAt': { value: '6', saving: false },
+    'chat.floorTail': { value: '3', saving: false },
+  });
+  assert.deepEqual(staleOverlay.config, ['6', '3']);
+  assert.equal(staleOverlay.anySaving, false);
+});

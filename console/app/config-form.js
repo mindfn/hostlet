@@ -413,19 +413,20 @@ function cfCommitLocal(state, updates, seq) {
       stateField.currentValue = stateField.kind === 'secret' ? (text ? '1' : '') : text;
     }
     const groupField = group?.fields?.find(function (one) { return one.key === key; });
-    if (!groupField) return;
-    if (groupField.kind === 'secret') {
-      groupField.hasValue = Boolean(text);
-      groupField.value = '';
-    } else if (text === '') {
-      groupField.value = groupField.default !== undefined ? groupField.default : null;
-      groupField.hasValue = false;
-    } else {
-      groupField.value = cfValue(groupField, text);
-      groupField.hasValue = true;
+    const field = groupField || stateField;
+    if (!field) return;
+    const entry = field.kind === 'secret'
+      ? { seq: seq, value: '', hasValue: Boolean(text) }
+      : text === ''
+        ? { seq: seq, value: field.default !== undefined ? field.default : null, hasValue: false }
+        : { seq: seq, value: cfValue(field, text), hasValue: true };
+    if (typeof hlConfigCommitLocal === 'function') {
+      hlConfigCommitLocal(state.detail.scope, key, entry);
+    } else if (groupField) {
+      groupField.value = entry.value;
+      groupField.hasValue = entry.hasValue;
     }
   });
-  if (seq && typeof hlConfigMarkLocal === 'function') hlConfigMarkLocal(seq);
 }
 async function cfRefreshAfterSave(state, committed) {
   const seq = typeof hlConfigRefreshSeq === 'function' ? hlConfigRefreshSeq() + 1 : 0;

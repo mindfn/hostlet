@@ -222,8 +222,29 @@ function hlRegistrationGroup(group, registration) {
     stateKey: runtime ? group.scope + ':runtime' : group.scope });
 }
 function hlConfigField(scope, key) { return hlConfigGroup(scope)?.fields?.find(function (field) { return field.key === key; }) || null; }
-function hlConfigApply(config) {
+function hlConfigWriteField(field, entry) {
+  if (field.kind === 'secret') {
+    field.hasValue = !!entry.hasValue;
+    field.value = '';
+    return;
+  }
+  field.value = entry.value && typeof entry.value === 'object' ? JSON.parse(JSON.stringify(entry.value)) : entry.value;
+  field.hasValue = !!entry.hasValue;
+}
+function hlConfigApply(config, seq) {
   HLP.config = config;
+  if (seq === undefined) {
+    HL_CONFIG_LOCAL.clear();
+  } else if (HL_CONFIG_LOCAL.size) {
+    HL_CONFIG_LOCAL.forEach(function (entry, id) {
+      if (seq >= entry.seq) {
+        HL_CONFIG_LOCAL.delete(id);
+        return;
+      }
+      const field = hlConfigField(entry.scope, entry.key);
+      if (field) hlConfigWriteField(field, entry);
+    });
+  }
   if (typeof CF_STATES !== 'undefined') {
     CF_STATES.forEach(function (state, scope) {
       const group = hlConfigGroup(state.detail?.scope || scope);
@@ -250,9 +271,12 @@ function hlConfigApply(config) {
 let HL_CONFIG_READ = 0;
 let HL_CONFIG_APPLIED = 0;
 const HL_CONFIG_PENDING = new Map();
+const HL_CONFIG_LOCAL = new Map();
 function hlConfigRefreshSeq() { return HL_CONFIG_READ; }
-function hlConfigMarkLocal(seq) {
-  if (seq > HL_CONFIG_APPLIED) HL_CONFIG_APPLIED = seq;
+function hlConfigCommitLocal(scope, key, entry) {
+  const field = hlConfigField(scope, key);
+  if (field) hlConfigWriteField(field, entry);
+  if (entry.seq) HL_CONFIG_LOCAL.set(scope + '\0' + key, Object.assign({ scope: scope, key: key }, entry));
 }
 function hlConfigNewerPending(read) {
   let latest = null;
@@ -272,14 +296,14 @@ function hlConfigRefresh() {
       }, function () {
         if (read > HL_CONFIG_APPLIED) {
           HL_CONFIG_APPLIED = read;
-          hlConfigApply(config);
+          hlConfigApply(config, read);
         }
         return HLP.config;
       });
     }
     if (read > HL_CONFIG_APPLIED) {
       HL_CONFIG_APPLIED = read;
-      hlConfigApply(config);
+      hlConfigApply(config, read);
     }
     return HLP.config;
   }, function (error) {
