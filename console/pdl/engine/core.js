@@ -1213,30 +1213,89 @@ function cellsResolve(items, saved) {
   out.start.sort(function (a, b) { return a.cell - b.cell; }); out.end.sort(function (a, b) { return b.cell - a.cell; });
   return out;
 }
-/* 调宽的行为：唯一的一处。每个把手在 RESIZERS 里登记 { width()（现在的宽）, preview(w)（拖动中只改变量）, commit(w)（松手写进状态）, reset(), min, max(), collapse?()（单击） }。
+/* 调宽的行为：唯一的一处。每个把手在 RESIZERS 里登记 { width(d)（现在的宽）, preview(w, d)（拖动中只改样式/变量）, commit(w, d)（松手写进状态）, reset(d), cancel?(d), min（数字或函数(d)）, max(d), collapse?(d)（单击） }。
    拖动：往把手外侧拖变宽（data-side="end" 时反向）；方向键：一步 --sp-l；Home / 双击：恢复默认；单击：有 collapse 的才收起 */
 const RESIZERS = {};
 (function () {
-  let dr = null, clickT = null;
+  let dr = null, clickT = null, clickEl = null, clickId = '';
   const R = function (el) { const d = el && el.closest && el.closest('[data-resize]'); return d && RESIZERS[d.dataset.resize] ? d : null; };
-  const clamp = function (r, w) { return Math.round(Math.max(r.min, Math.min(r.max ? r.max() : 9999, w))); };
+  const bound = function (fn, d, fallback) { return typeof fn === 'function' ? fn(d) : fn != null ? fn : fallback; };
+  const clamp = function (r, w, d) {
+    const lo = bound(r.min, d, 0), hi = bound(r.max, d, 9999);
+    return Math.round(Math.max(lo, Math.min(Math.max(lo, hi), w)));
+  };
   const grow = function (d, dx) { return d.dataset.side === 'end' ? dx : -dx; };   /* 把手在区域的结束边：往外（右）拖变宽；在开始边：往左拖变宽 */
-  document.addEventListener('pointerdown', function (e) { const d = R(e.target); if (!d) return; const r = RESIZERS[d.dataset.resize]; dr = { d: d, r: r, x: e.clientX, w: r.width(), cur: null, moved: false }; try { d.setPointerCapture(e.pointerId); } catch (err) { /* 有的浏览器不支持 */ } e.preventDefault(); });
+  const handleId = function (d) { return d.dataset.resize + '|' + (d.dataset.resizeKey || ''); };
+  const findHandle = function (d, k, rk) {
+    if (d && d.isConnected) return d;
+    if (rk) return document.querySelector('[data-resize="' + CSS.escape(k) + '"][data-resize-key="' + CSS.escape(rk) + '"]');
+    return document.querySelector('[data-resize="' + CSS.escape(k) + '"]');
+  };
+  const finish = function (cancel) {
+    if (!dr) return;
+    const x = dr; dr = null;
+    if (x.d.removeAttribute) x.d.removeAttribute('data-resizing');
+    document.body.classList.remove('resizing');
+    if (x.moved) {
+      if (cancel) { if (x.r.cancel) x.r.cancel(x.d); else x.r.preview(x.w, x.d); }
+      else x.r.commit(x.cur, x.d);
+      return;
+    }
+    if (cancel) return;
+    const id = handleId(x.d);
+    if (clickT && (clickEl === x.d || clickId === id)) {
+      clearTimeout(clickT); clickT = null; clickEl = null; clickId = '';
+      x.r.reset(x.d);
+      return;
+    }
+    clearTimeout(clickT);
+    clickEl = x.d; clickId = id;
+    clickT = setTimeout(function () { clickT = null; clickEl = null; clickId = ''; if (x.r.collapse) x.r.collapse(x.d); }, ms('--dbl-click') || 280);
+  };
+  document.addEventListener('pointerdown', function (e) {
+    if ((e.button != null && e.button !== 0) || e.isPrimary === false) return;
+    const d = R(e.target); if (!d) return;
+    const r = RESIZERS[d.dataset.resize], w = r.width(d);
+    if (w == null || Number.isNaN(w)) return;
+    dr = { d: d, r: r, x: e.clientX, w: w, cur: w, moved: false, id: e.pointerId };
+    document.body.classList.add('resizing');   /* 按下即禁 iframe 截断指针，避免首帧越过缝隙进 iframe 丢事件 */
+    try { d.setPointerCapture(e.pointerId); } catch (err) { /* 有的浏览器不支持 */ }
+    e.preventDefault();
+  });
   document.addEventListener('pointermove', function (e) {
-    if (!dr) return; const dx = grow(dr.d, e.clientX - dr.x); if (Math.abs(dx) > 3) dr.moved = true; if (!dr.moved) return;
-    dr.cur = clamp(dr.r, dr.w + dx); dr.r.preview(dr.cur); document.body.classList.add('resizing');
+    if (!dr || (dr.id != null && e.pointerId != null && e.pointerId !== dr.id)) return;
+    const dx = grow(dr.d, e.clientX - dr.x); if (Math.abs(dx) > 3) dr.moved = true; if (!dr.moved) return;
+    dr.cur = clamp(dr.r, dr.w + dx, dr.d);
+    dr.r.preview(dr.cur, dr.d);
+    if (dr.d.setAttribute) dr.d.setAttribute('data-resizing', '');
   });
-  document.addEventListener('pointerup', function () {
-    if (!dr) return; const x = dr; dr = null; document.body.classList.remove('resizing');
-    if (x.moved) { x.r.commit(x.cur); return; }
-    if (clickT) { clearTimeout(clickT); clickT = null; x.r.reset(); return; }
-    clickT = setTimeout(function () { clickT = null; if (x.r.collapse) x.r.collapse(); }, ms('--dbl-click'));
+  document.addEventListener('pointerup', function (e) {
+    if (!dr || (dr.id != null && e.pointerId != null && e.pointerId !== dr.id)) return;
+    finish(false);
   });
+  document.addEventListener('pointercancel', function (e) {
+    if (!dr || (dr.id != null && e.pointerId != null && e.pointerId !== dr.id)) return;
+    finish(true);
+  });
+  window.addEventListener('blur', function () { if (dr) finish(true); });
   KEY_FNS.push(function (e) {
-    const d = R(e.target); if (!d) return false; const r = RESIZERS[d.dataset.resize], k = d.dataset.resize;
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { const step = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sp-l')) || 16; r.commit(clamp(r, r.width() + grow(d, e.key === 'ArrowRight' ? step : -step))); const n = document.querySelector('[data-resize="' + k + '"]'); if (n) n.focus(); return true; }
-    if (e.key === 'Home') { r.reset(); return true; }
-    if ((e.key === 'Enter' || e.key === ' ') && r.collapse) { r.collapse(); return true; }
+    const d = R(e.target); if (!d) return false;
+    const r = RESIZERS[d.dataset.resize], k = d.dataset.resize, rk = d.dataset.resizeKey || '';
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      const w = r.width(d); if (w == null || Number.isNaN(w)) return false;
+      const step = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--sp-l')) || 16;
+      e.preventDefault();
+      r.commit(clamp(r, w + grow(d, e.key === 'ArrowRight' ? step : -step), d), d);
+      const n = findHandle(d, k, rk); if (n) n.focus();
+      return true;
+    }
+    if (e.key === 'Home') {
+      e.preventDefault();
+      r.reset(d);
+      const n = findHandle(d, k, rk); if (n) n.focus();
+      return true;
+    }
+    if ((e.key === 'Enter' || e.key === ' ') && r.collapse) { e.preventDefault(); r.collapse(d); return true; }
     return false;
   });
 })();

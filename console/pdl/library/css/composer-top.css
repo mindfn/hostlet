@@ -112,13 +112,15 @@
 .resize-handle[data-side="end"] { right: calc(var(--sp-s) / -2); }
 .resize-handle[data-side="start"] { left: 0; }
 .resize-handle::after { content: ""; position: absolute; top: 0; bottom: 0; width: var(--sp-hair); background: transparent; transition: background var(--dur-fast); }
-.resize-handle:hover::after, .resize-handle:focus-visible::after, body.resizing .resize-handle::after { background: var(--resize-c); }
+.resize-handle:hover::after, .resize-handle:focus-visible::after, .resize-handle[data-resizing]::after { background: var(--resize-c); }
 .resize-handle[data-side="end"]::after { left: 50%; translate: -50% 0; }
 .resize-handle[data-side="start"]::after { left: 0; }
 .resize-handle:focus-visible { outline: none; }
 .split.wide .resize-handle[data-resize="panel"] { display: none; }
 body.edit-layout .resize-handle { display: none; }
-@media (max-width: 960px) { .resize-handle { display: none; } }
+body.resizing { cursor: col-resize; user-select: none; }
+body.resizing iframe { pointer-events: none; }
+@media (max-width: 960px) { .resize-handle:not([data-resize="pane"]) { display: none; } }
 
 /* 行内展开：缩进一级，底色略深，和上一行连成一块 */
 
