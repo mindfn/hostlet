@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxeeqr6e712d0255",
+  "plan": "plan_mxee6wjde0802af2",
+  "commit": "f1c2733a3e82e76778deb10d7a680c607865088c",
+  "intent": "b096b8d9d253c29472a773c1",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe8i2p0e1f394c",
+  "signers": [
+    {
+      "by": "mem_mwoe8i2p0e1f394c",
+      "at": 1796717134847,
+      "turnId": "turn_mxeeqrgb361d44e0",
+      "approved": true,
+      "text": "同意 f1c2733。独立用干净主干的隔离宿主验证了随包版本、候选覆盖安装和卸载回退。两种构造失败都换 PID 后续接原会话及原回复，HTTP 503 沿用原 PID。候选 3 项定向通过，交单全量日志为源码 1450 项通过、1 项按平台跳过，SDK 8 项通过。合入前将在当前 main 再跑全量门禁。[隔离验收](res:topic/top_mwu4ub1p122a4c93/tmp/review-f1c2733.jaDPhN/override.log)",
+      "values": {
+        "tests": "passed",
+        "highlight": "沿用实例管理器回收异常进程，保留失败回复、sessionId 和会话历史。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1451",
+    "ℹ pass 1450",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
