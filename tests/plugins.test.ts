@@ -2326,7 +2326,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
       body: JSON.stringify({ scope: 'settings', updates: { 'a2a.maxDepth': 0 } }),
     })).status, 200);
 
-    const migrated = ['restart', 'schedule', 'works', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
+    const migrated = ['restart', 'schedule', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
     const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean; needs: string[] }[];
     for (const id of migrated) {
       const info = allPlugins.find((p) => p.name === id)!;
@@ -2341,9 +2341,10 @@ test('core settings and installed plugin settings keep separate scopes and valid
         method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ scope: 'plugin:' + id, updates }),
       });
     assert.equal((await postConfig('handoff', { autoAt: '0.5' })).status, 400, 'handoff thresholds belong to members');
-    assert.equal((await postConfig('works', { keep: '-2' })).status, 400);
-    assert.equal((await postConfig('works', { keep: '5' })).status, 200);
-    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'plugins', 'works', 'settings.json'), 'utf8')), { keep: 5 });
+    assert.equal((await postConfig('works', { keep: '5' })).status, 400);
+    assert.equal((await postConfig('restart', { waitMinutes: '-2' })).status, 400);
+    assert.equal((await postConfig('restart', { waitMinutes: '5' })).status, 200);
+    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'plugins', 'restart', 'settings.json'), 'utf8')), { waitMinutes: 5 });
   } finally {
     await t.close();
   }

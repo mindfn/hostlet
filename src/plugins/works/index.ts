@@ -9,7 +9,7 @@ import {
   sendUserFile, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
 import type {
-  Caller, ExternalPluginContext, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
+  Caller, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
   ResourceRef, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
@@ -57,7 +57,7 @@ function topicFile(root: string, path: string): string {
  * without anyone registering them; commits made during a topic's turns in the repositories it references are
  * claimed for it, each commit by one topic only.
  */
-export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plugin {
+export default function worksPlugin(home: Home): Plugin {
   return {
     name: 'works',
     title: '文件与产物',
@@ -65,16 +65,6 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
     group: '主题页',
     needs: ['topics', 'members', 'entry', 'push', 'i18n', 'a2a', 'messages'],
     start(ctx) {
-      ctx.effect(ext.config.declare([
-        {
-          key: 'keep', kind: 'number',
-          label: { default: '默认展示产物数',
-            translations: { en: 'Works shown by default' } },
-          description: { default: '打开主题时先显示最新的几份产物；更早的归到素材（置顶的不算在内）。',
-            translations: { en: 'How many recent works to show when opening a topic; earlier ones become materials, excluding pinned works.' } },
-          default: 3, minimum: 0, unit: 'items', integer: true, presets: [0, 3, 5, 10, 20],
-        },
-      ]));
       const topics = ctx.get('topics');
       const messages = ctx.get('messages');
       const members = ctx.get('members');
@@ -234,8 +224,10 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         }
         for (const [id, file] of local) rows.set(id, attributed(rows.get(id)!, book.files?.[id], file.version));
         const all = [...rows.values()].filter((w) => !book.hidden?.includes(w.id)).sort((a, b) => b.at - a.at);
-        const newest = new Set(all.filter((w) => !pinned.has(w.id)).slice(0, Number(ext.config.get('keep') ?? 3)).map((w) => w.id));
-        return all.map((w) => ({ ...present(w), pinned: pinned.has(w.id), current: pinned.has(w.id) || newest.has(w.id) }));
+        return all.map((w) => {
+          const isPinned = pinned.has(w.id);
+          return { ...present(w), pinned: isPinned, current: isPinned || w.kind === 'note' || inTopicArtifacts(topic.id, w.id) };
+        });
       };
       const sharedList = (topic: Topic, own = ownList(topic)): Work[] => {
         const ancestors = topics.scopeIds(topic.id, 'lineage').filter((id) => id !== topic.id).reverse();
@@ -243,9 +235,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         const seen = new Set(own.map((work) => work.resource));
         const share = (source: Topic, via: WorkSource['via'], note?: string) => {
           const from = { topicId: source.id, title: source.title, via, ...(note ? { note } : {}) };
-          return ownList(source).filter((w) => w.kind !== 'commit' && !seen.has(w.resource) && seen.add(w.resource)).map((w) => ({
-            ...w, pinned: false, current: false, from,
-          }));
+          return ownList(source).filter((w) => !seen.has(w.resource) && seen.add(w.resource)).map((w) => ({ ...w, from }));
         };
         return [
           ...ancestors.flatMap((id) => share(topics.get(id)!, 'ancestor')),
@@ -260,7 +250,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
       const sourceOf = (topic: Topic, work: Work) => work.from ? topics.get(work.from.topicId)! : topic;
       const requireOwn = (topic: Topic, resource: string, action: string) => {
         const work = findWork(topic, resource);
-        if (work.from) throw new Error(`共享素材来自「${work.from.title}」，请在来源主题${action}`);
+        if (work.from) throw new HttpError(403, `共享${work.current ? '产物' : '素材'}来自「${work.from.title}」，请在来源主题${action}`);
         return work;
       };
       const add = (topic: Topic, input: { title: string; path?: string; url?: string; text?: string }, by: string) => {
@@ -332,13 +322,13 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
       const contentUrl = (id: string, resource: ResourceRef) => `/api/topics/${id}/works/content?` + new URLSearchParams({ resource });
       const fileView = (id: string, resource: ResourceRef, path: string, url?: string, title = basename(path)): ResolvedResource =>
         ({ resource, kind: 'file', path, title, url, content: contentUrl(id, resource) });
-      type Openable = ResolvedResource & { repo?: string; hash?: string };
+      type Openable = ResolvedResource & { repo?: string; hash?: string; from?: WorkSource };
       const workView = (topic: Topic, work: Work): Openable | undefined => {
         const { resource, title, kind, path, url, text, repo, hash } = work;
-        if (kind !== 'file') return { resource, title, kind, url, text, repo, hash, content: contentUrl(topic.id, resource) };
+        if (kind !== 'file') return { resource, title, kind, url, text, repo, hash, from: work.from, content: contentUrl(topic.id, resource) };
         if (!path || !statSync(path, { throwIfNoEntry: false })?.isFile()) return;
         const source = sourceOf(topic, work), at = resourceFile(source.id, rootsOf(source), resource);
-        return fileView(topic.id, resource, path, at && previewFile(source.id, at.root, at.path), title);
+        return { ...fileView(topic.id, resource, path, at && previewFile(source.id, at.root, at.path), title), from: work.from };
       };
       const resolveResource = (topic: Topic, address: string): Openable | undefined => {
         const work = list(topic).find((work) => work.resource === address);
@@ -357,8 +347,8 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         return fileView(topic.id, address as ResourceRef, path, previewFile(topic.id, at.root, at.path));
       };
       const dataRoot = realpathSync.native(home.root);
-      const editablePath = (topic: Topic, resource: ResolvedResource) => {
-        if (topic.archivedAt !== null || !resource.path) return;
+      const editablePath = (topic: Topic, resource: Openable) => {
+        if (topic.archivedAt !== null || resource.from || !resource.path) return;
         const roots = rootsOf(topic);
         const at = resourceFile(topic.id, roots, resource.resource);
         if (!at || (!at.path.startsWith('artifacts/') && at.root === roots[0])) return;
@@ -371,7 +361,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         if (at.root === roots[0] && !lstatSync(at.boundary, { throwIfNoEntry: false })?.isDirectory()) return;
         return { file, path: at.root === roots[0] ? join(topic.dir, at.path) : file };
       };
-      const viewOf = (topic: Topic, resource: ResolvedResource, locator?: Locator) =>
+      const viewOf = (topic: Topic, resource: Openable, locator?: Locator) =>
         registry.open(resource, { topicId: topic.id, locator, canEdit: !!editablePath(topic, resource) });
       const open = (topic: Topic, address: string, locator?: Locator) => {
         const resource = resolveResource(topic, address);
@@ -770,17 +760,17 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
 
       const workLine = (topic: Topic, w: Work) => {
         const detail = w.kind === 'file' ? `文件 ${w.path ?? w.resource}` : w.kind === 'link' ? `链接 ${w.url}` :
-          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} @ ${repoPath(topic.id, w.repo!) ?? w.repo}` : `结论：${w.text}`;
+          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} @ ${repoPath(sourceOf(topic, w).id, w.repo!) ?? w.repo}` : `结论：${w.text}`;
         return [
           `- ${w.title}（${w.id}）${detail}`,
           ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]),
-          w.from ? sourceLine(w.from) : w.pinned ? '置顶' : w.current ? '' : '素材',
+          (w.from ? '共享' : '') + (w.current ? '产物' : '素材'), w.pinned && '置顶', w.from && sourceLine(w.from),
         ].filter(Boolean).join(' · ');
       };
       const describeWork = (topic: Topic, w: Work) => {
         const path = w.kind === 'file' && w.path ? relativeFile(sourceOf(topic, w).dir, w.path) ?? w.path : w.resource;
         const detail = w.kind === 'file' ? `文件 ${path}` : w.kind === 'link' ? `链接 ${w.url}` :
-          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(topic.id, w.repo!) ?? w.repo!)}` : w.text;
+          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(sourceOf(topic, w).id, w.repo!) ?? w.repo!)}` : w.text;
         const target = workView(topic, w);
         const address = target && registry.open(target, { topicId: topic.id }).open;
         return {
@@ -790,10 +780,10 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         };
       };
       ctx.effect(entry.op({
-        name: 'works.list', about: '列出当前主题产物与来自祖先和引用主题的共享素材。',
+        name: 'works.list', about: '列出本主题及来自祖先、直接引用主题的产物与素材。',
         input: object({
           id: { type: 'string' },
-          scope: { type: 'string', enum: ['all', 'own', 'shared'], description: '默认 all，own 只列本主题产物，shared 只列共享素材' },
+          scope: { type: 'string', enum: ['all', 'own', 'shared'], description: '默认 all，own 列本主题的产物和素材，shared 列共享产物和共享素材' },
           target: { type: 'string', description: '按资源地址查一项' },
         }, ['id']),
         http: ['GET', '/api/topics/:id/works'], topic: 'id', agent: true,
@@ -811,7 +801,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         },
       }));
       ctx.effect(entry.op({
-        name: 'works.add', about: '登记一件正式产物。填 title 和 path（文件）、url（链接）或 text（结论）之一。主题 artifacts/ 的文件自动列出，外部原件用 path 登记。主题自己的临时文件和聊天附件可直接按路径引用。',
+        name: 'works.add', about: '用 title 和 text 登记正式结论，用 url 或外部原件的 path 登记参考素材。artifacts/ 的文件自动列为产物。临时文件和聊天附件可直接按路径引用。',
         input: object({
           id: { type: 'string' }, title: { type: 'string' },
           path: { type: 'string' }, url: { type: 'string' }, text: { type: 'string' },
@@ -850,7 +840,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         },
       }));
       ctx.effect(entry.op({
-        name: 'works.pin', about: '按编号置顶一件产物。on 为 true 时置顶，为 false 或省略时取消置顶。',
+        name: 'works.pin', about: '按编号将本主题的条目置顶为产物。on 为 true 时置顶，为 false 或省略时恢复原分类。',
         input: object({ id: { type: 'string' }, work: { type: 'string' }, on: { type: 'boolean' } }, ['id', 'work']),
         http: ['POST', '/api/topics/:id/works/pin'], topic: 'id', agent: true,
         run({ id, work, on }) {
@@ -862,6 +852,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
           const target = managedResource(id, work);
           if (target) changed({ topicId: id, resource: work as ResourceRef, kind: 'retention',
             entry: { path: join(realpathSync.native(topic.dir), target.path) } });
+          else changed({ topicId: id, resource: work as ResourceRef, kind: 'updated' });
         },
       }));
       ctx.effect(entry.op({
@@ -907,28 +898,27 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
       ctx.hook('topic.records', () => ['works.json', 'works.jsonl']);
 
       // ── for the overview, topic context and memory ────────────────────────
-      const groupsFor = (topicId: string) => {
-        const topic = topics.get(topicId);
-        if (!topic) return undefined;
-        const all = ownList(topic);
-        const entry = (w: Work) => ({ id: w.id, title: w.title, sub: describeWork(topic, w).sub });
-        return {
-          current: all.filter((w) => w.current).map(entry),
-          older: all.filter((w) => !w.current).map(entry),
-          shared: sharedList(topic, all).map(entry),
-        };
-      };
-      ctx.note('topic.context', { title: '当前产物清单，及历史素材与共享素材的数量提示', when: '成员查看主题说明或进入主题首轮时（历史与共享素材明细按需用 works.list 查）' });
-      ctx.hook('topic.context', ({ topicId }) => {
-        const groups = groupsFor(topicId);
-        if (!groups) return undefined;
-        const format = (title: string, rows: typeof groups.current) =>
-          `${title}：${rows.length ? `\n${rows.map((r) => `- ${r.title}（${r.id}）：${r.sub}`).join('\n')}` : '（还没有）'}`;
+      const groupsFor = (topic: Topic) => {
+        const own = ownList(topic);
+        const shared = sharedList(topic, own);
         return [
-          format('产物', groups.current),
-          ...(groups.older.length ? [`素材：另有 ${groups.older.length} 份更早的素材（需要时用 host_invoke 调 works.list 查看）`] : []),
-          ...(groups.shared.length ? [`共享素材：${groups.shared.length} 份（需要时用 host_invoke 调 works.list(scope: "shared") 查看）`] : []),
-        ].join('\n');
+          { id: 'works', title: '产物', rows: own.filter((w) => w.current), scope: 'own' },
+          { id: 'shared-works', title: '共享产物', rows: shared.filter((w) => w.current), scope: 'shared' },
+          { id: 'materials', title: '素材', rows: own.filter((w) => !w.current), scope: 'own' },
+          { id: 'shared-materials', title: '共享素材', rows: shared.filter((w) => !w.current), scope: 'shared' },
+        ];
+      };
+      ctx.note('topic.context', { title: '本主题产物清单以及素材和共享条目数量', when: '成员查看主题说明或进入主题首轮时，按需用 works.list 查明细' });
+      ctx.hook('topic.context', ({ topicId }) => {
+        const topic = topics.get(topicId);
+        if (!topic) return;
+        return groupsFor(topic).flatMap(({ id, title, rows, scope }) => {
+          if (id === 'works') {
+            const lines = rows.map((w) => `- ${w.title}（${w.id}）：${describeWork(topic, w).sub}`);
+            return [`${title}：${lines.length ? '\n' + lines.join('\n') : '（还没有）'}`];
+          }
+          return rows.length ? [`${title}：${rows.length} 份（需要时用 host_invoke 调 works.list(scope: "${scope}") 查看）`] : [];
+        }).join('\n');
       });
       ctx.hook('memory.sources', () => ({
         event: 'resource.changed' as const,
@@ -940,18 +930,13 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
           return affected;
         },
         docs(topicId: string) {
-          const groups = groupsFor(topicId);
-          if (!groups) return [];
-          const toDoc = (id: string, title: string, rows: typeof groups.current) => ({
+          const topic = topics.get(topicId);
+          if (!topic) return [];
+          return groupsFor(topic).filter(({ rows }) => rows.length).map(({ id, title, rows }) => ({
             id, title,
-            text: rows.map((row) => [row.title, row.sub].filter(Boolean).join('：')).join('\n'),
+            text: rows.map((w) => [w.title, describeWork(topic, w).sub].filter(Boolean).join('：')).join('\n'),
             rowIds: rows.map((row) => row.id),
-          });
-          return [
-            ...(groups.current.length ? [toDoc('works', '产物', groups.current)] : []),
-            ...(groups.older.length ? [toDoc('materials', `素材（更早的 ${groups.older.length} 份）`, groups.older)] : []),
-            ...(groups.shared.length ? [toDoc('shared-works', `共享素材（${groups.shared.length} 份）`, groups.shared)] : []),
-          ];
+          }));
         },
       }));
       // What the viewer shows: the file of a work as it is (with ranges, for video), or what a commit changed.
@@ -961,7 +946,7 @@ export default function worksPlugin(home: Home, ext: ExternalPluginContext): Plu
         const work = address && resolveResource(topic, address);
         if (!work) throw new HttpError(404, '没有这个资源');
         if (work.kind === 'commit') {
-          const repo = repoPath(topic.id, work.repo!);
+          const repo = repoPath(work.from?.topicId ?? topic.id, work.repo!);
           if (!repo) throw new HttpError(404, '没有这个仓库引用');
           try {
             return { text: git(repo, ['show', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', work.hash!]).slice(0, 400_000) };

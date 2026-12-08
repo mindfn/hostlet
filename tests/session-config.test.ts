@@ -817,7 +817,7 @@ test('StartInput measures per-plugin sizes via instances.start_input without dro
   await t.close();
 });
 
-test('opening topic context omits full lists of older and shared materials while keeping current works', async () => {
+test('topic context lists every formal artifact and gives counts for the other three sections', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const parent = t.topics.create({ title: 'Parent' });
@@ -826,11 +826,23 @@ test('opening topic context omits full lists of older and shared materials while
   for (let i = 1; i <= 7; i++) {
     writeFileSync(join(child.dir, 'artifacts', `doc-${i}.md`), `content ${i}`);
   }
-  const about = String(await t.host.runtime.get('entry').say('topics.about', { id: child.id }, {}));
-  assert.match(about, /产物：/);
-  assert.match(about, /素材：另有 \d+ 份更早的素材/);
+  const entry = t.host.runtime.get('entry');
+  for (const id of [child.id, parent.id]) {
+    await entry.invoke('works.add', { id, title: 'Reference link', url: 'https://example.org/' });
+  }
+  await entry.invoke('works.add', { id: child.id, title: 'Decision', text: 'The conclusion' });
+  mkdirSync(join(child.dir, 'attachments'), { recursive: true });
+  writeFileSync(join(child.dir, 'attachments', 'upload.txt'), 'chat only');
+  const about = String(await entry.say('topics.about', { id: child.id }, {}));
+  for (let i = 1; i <= 7; i++) assert.ok(about.includes(`doc-${i}.md`));
+  assert.match(about, /Decision/);
+  assert.match(about, /共享产物：1 份/);
+  assert.match(about, /\n素材：1 份/);
   assert.match(about, /共享素材：1 份/);
-  assert.doesNotMatch(about, /shared-doc\.md/, 'shared materials are not dumped line-by-line into opening context');
+  assert.doesNotMatch(about, /shared-doc\.md|Reference link|upload\.txt/);
+  const [source] = await t.host.runtime.serialBy('memory.sources', {}, 'works');
+  const docs = await source!.value.docs(child.id);
+  assert.deepEqual(docs.map((doc) => [doc.title, doc.rowIds?.length]), [['产物', 8], ['共享产物', 1], ['素材', 1], ['共享素材', 1]]);
   // Slim default session.init stays compact (under 4 KB chars).
   const initLen = (await t.host.runtime.serial('session.init', { topicId: child.id, member: ann })).join('\n\n').length;
   assert.ok(initLen < 4_000, `expected slim session.init < 4000 chars, got ${initLen}`);

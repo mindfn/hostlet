@@ -102,6 +102,7 @@
  "i18n": {
   "zh": {
    "works": "产物",
+   "sharedWorks": "共享产物",
    "materials": "素材",
    "shared": "共享素材",
    "remove": "从这里移除",
@@ -110,6 +111,7 @@
   },
   "en": {
    "works": "Works",
+   "sharedWorks": "Shared works",
    "materials": "Materials",
    "shared": "Shared materials",
    "remove": "Remove from here",

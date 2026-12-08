@@ -658,7 +658,7 @@ export interface Work {
   registeredBy?: string;
   at: number;
   pinned: boolean;
-  /** Shown first on the topic's page: pinned, or among the newest few. The rest is material. */
+  /** A formal artifact in the source topic: a file under artifacts/, a conclusion, or a pinned item. */
   current: boolean;
   from?: WorkSource;
 }

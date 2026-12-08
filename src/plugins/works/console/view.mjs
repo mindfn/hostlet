@@ -45,12 +45,13 @@ export default function (ui) {
         foldKey: query ? id + '-results' : id, open: !!query && works.length > 0 };
     }
     const own = items.filter(w => !w.from);
-    const currentWorks = own.filter(w => w.current).sort((a, b) => Number(b.pinned) - Number(a.pinned));
+    const shared = items.filter(w => w.from);
+    const artifacts = rows => rows.filter(w => w.current).sort((a, b) => Number(b.pinned) - Number(a.pinned));
     return {
       query, hasItems: state.items.length > 0, noMatches: !!query && !items.length,
       search: { key: searchKey, scope: false, placeholder: t('search') },
-      sections: [section('works', currentWorks), section('materials', own.filter(w => !w.current)),
-        section('shared', items.filter(w => w.from))],
+      sections: [section('works', artifacts(own)), section('sharedWorks', artifacts(shared)),
+        section('materials', own.filter(w => !w.current)), section('shared', shared.filter(w => !w.current))],
     };
   };
 

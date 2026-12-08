@@ -441,7 +441,7 @@ test('review contracts: HTTP 400, dotted template ids, owner operations, and rec
 test('built-in plugin manifests load as unified localized schemas; managed fields reject generic writes', async () => {
   const t = await testHost();
   const expectedScopes = [
-    'adapter-acp', 'background', 'console', 'memory', 'ops', 'plans', 'recovery', 'restart', 'schedule', 'signals', 'skills', 'works',
+    'adapter-acp', 'background', 'console', 'memory', 'ops', 'plans', 'recovery', 'restart', 'schedule', 'signals', 'skills',
   ].map((id) => `plugin:${id}`);
   const projection = async (scope?: string) => (await (await fetch(`${t.host.url}/api/config${scope ? `?scope=${scope}` : ''}`)).json()) as {
     groups: { scope: string; fields: Record<string, any>[] }[];
@@ -463,7 +463,7 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   for (const id of ['ops', 'schedule', 'plans', 'memory', 'skills', 'signals']) {
     assert.ok(all.groups.find((group) => group.scope === 'plugin:' + id)!.fields.every((field) => field.registration === 'manifest'));
   }
-  for (const id of ['restart', 'background', 'works', 'recovery']) {
+  for (const id of ['restart', 'background', 'recovery']) {
     assert.ok(all.groups.find((group) => group.scope === 'plugin:' + id)!.fields.every((field) => field.registration === 'runtime'));
   }
   assert.equal(field('settings', 'topics.trashKeepDays')?.section, 'trash');
@@ -471,7 +471,7 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   for (const key of ['approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire']) {
     assert.equal(field('settings', key)?.section, 'coSign', key);
   }
-  assert.equal(field('plugin:works', 'keep')?.unit, 'items');
+  assert.equal(field('plugin:works', 'keep'), undefined);
   assert.equal(field('plugin:works', 'cleanAfterDays'), undefined);
   assert.equal(field('plugin:memory', 'engine')?.managedBy, 'memory.engine_select');
   assert.deepEqual(field('plugin:memory', 'engine')?.managedCall, { method: 'POST', path: '/api/memory/engine', key: 'id' });

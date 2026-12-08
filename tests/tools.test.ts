@@ -684,7 +684,21 @@ test('works: what was done with one is told in the same few words by a person an
   assert.deepEqual((await works(two.id)).filter((w) => w.kind === 'commit'), [], 'a commit is one topic\'s');
 
   for (const n of [1, 2, 3, 4]) writeFileSync(join(one.dir, 'artifacts', `v${n}.md`), `# v${n}`);
-  assert.equal((await works(one.id)).filter((w) => w.current).length, 3, 'the newest few are shown first, the rest is material');
+  const own = await works(one.id);
+  assert.deepEqual(own.filter((w) => w.current).map((w) => w.title).sort(), ['v1.md', 'v2.md', 'v3.md', 'v4.md']);
+  const commit = own.find((w) => w.kind === 'commit')!;
+  assert.equal(commit.current, false);
+  const reader = t.topics.create({ title: 'Reader', refs: [{ topicId: one.id }] });
+  const sharedCommit = async () => (await works(reader.id)).find((w) => w.id === commit.id)!;
+  assert.equal((await sharedCommit()).current, false);
+  const diff = await fetch(`${t.host.url}/api/topics/${reader.id}/works/content?resource=${encodeURIComponent(commit.id)}`);
+  assert.equal(diff.status, 200, 'a shared commit opens using its source topic’s repository');
+  assert.match((await diff.json() as { text: string }).text, /made in topic one[\s\S]*\+2/);
+  for (const on of [true, false]) {
+    await t.host.runtime.get('entry').invoke('works.pin', { id: one.id, work: commit.id, on });
+    assert.equal((await sharedCommit()).current, on);
+    assert.equal((await works(one.id)).find((w) => w.id === commit.id)?.current, on);
+  }
   // Formal outputs under artifacts/ are never offered for cleanup, regardless of age or extension.
   const { utimesSync, existsSync } = await import('node:fs');
   const old = new Date(Date.now() - 40 * 86_400_000);
@@ -703,7 +717,6 @@ test('works: what was done with one is told in the same few words by a person an
   // Taken off the page: a file stays where it is and is no longer listed; a commit goes out of the book.
   assert.equal((await fetch(`${t.host.url}/api/topics/${one.id}/works/${encodeURIComponent(v4)}`, { method: 'DELETE' })).status, 200);
   assert.ok(existsSync(join(one.dir, 'artifacts', 'v4.md')) && !(await works(one.id)).some((w) => w.id === v4), 'the file is still there, and no longer listed');
-  const commit = (await works(one.id)).find((w) => w.kind === 'commit')!;
   assert.equal((await fetch(`${t.host.url}/api/topics/${one.id}/works/${encodeURIComponent(commit.id)}`, { method: 'DELETE' })).status, 200);
   assert.deepEqual((await works(one.id)).filter((w) => w.kind === 'commit'), []);
   assert.equal((await fetch(`${t.host.url}/api/topics/${one.id}/works/nope`, { method: 'DELETE' })).status, 400);
@@ -768,10 +781,9 @@ test('works: section rows and member open use the same address and viewer mode',
 
 test('works shares ancestors and direct refs in order, with a read-only source and a local operation history', async () => {
   const t = await testHost();
-  const { existsSync, mkdirSync, writeFileSync } = await import('node:fs');
+  const { existsSync, writeFileSync } = await import('node:fs');
   const { join } = await import('node:path');
-  const project = join(t.home, 'parent-project');
-  mkdirSync(project);
+  const project = testDirectory('hostlet-parent-project-');
   const root = t.topics.create({ title: 'Root' });
   const parent = t.topics.create({ title: 'Parent', parentId: root.id, refs: [{ path: project }] });
   const refId = t.topics.refsOf(parent.id)[0]!.refId;
@@ -817,8 +829,8 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   assert.equal(own[0]?.from, undefined);
   assert.equal(own[0]?.current, true);
   assert.deepEqual([...new Set(shared.map((w) => w.from?.topicId))], [parent.id, root.id, archive.id]);
-  assert.ok(shared.every((w) => !w.current && !w.pinned && w.kind !== 'commit'));
-  assert.equal(shared.length, 7);
+  assert.deepEqual(shared.filter((w) => w.current).map((w) => w.title).sort(), ['Root note', 'archive.htm', 'root.md', 'same.md']);
+  assert.deepEqual(shared.filter((w) => !w.current).map((w) => w.title).sort(), ['Archive link', 'Parent commit', 'Shared movie', 'Shared page']);
   const inherited = topicResource(parent.id, 'same.md');
   const archived = topicResource(archive.id, 'archive.htm');
   assert.deepEqual(shared.find((w) => w.id === inherited)?.from, { topicId: parent.id, title: 'Parent', via: 'ancestor' });
@@ -827,11 +839,12 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   assert.match(described.text, /same\.md.*继承自「Parent」/);
   assert.match(described.text, /Archive link.*引用自「Archived source」/);
   assert.match(described.text, /Root note.*read only/);
-  assert.doesNotMatch(described.text, /excluded|Parent commit/);
+  assert.match(described.text, /Parent commit.*共享素材.*继承自「Root」/);
+  assert.doesNotMatch(described.text, /excluded/);
   assert.equal((await fetch(url(leaf.id) + '?scope=other')).status, 400);
 
   const sharedRows = await (await fetch(`${t.host.url}/api/topics/${leaf.id}/works?scope=shared`)).json() as { id: string; sub?: string; open?: { url: string; frame?: boolean } }[];
-  assert.equal(sharedRows.length, 7);
+  assert.equal(sharedRows.length, 8);
   assert.match(sharedRows.find((r) => r.id === archived)?.sub ?? '', /引用自「Archived source」.*历史素材/);
   assert.deepEqual(sharedRows.find((r) => r.id === archived)?.open, { url: `/p/${archive.id}/0/artifacts/archive.htm` });
   assert.deepEqual(sharedRows.find((r) => r.id === pageId)?.open, { url: `/p/${parent.id}/${refId}/shared%20%23.html` });
@@ -854,8 +867,9 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   for (const [operation, args] of [['works.remove', { work: inherited }], ['works.pin', { work: inherited, on: true }]] as const) {
     const result = await client.invoke(operation, args);
     assert.equal(result.isError, true);
-    assert.match(result.text, /共享素材来自「Parent」/);
+    assert.match(result.text, /共享产物来自「Parent」/);
   }
+  assert.equal((await fetch(url(leaf.id) + '/' + encodeURIComponent(videoId), { method: 'DELETE' })).status, 403);
   const projectFile = `${t.host.url}/api/topics/${leaf.id}/file?root=${refId}&path=movie.mp4`;
   assert.equal((await (await fetch(projectFile)).json() as { viewer: string }).viewer, `/works/view.html?topic=${leaf.id}&resource=${encodeURIComponent(videoId)}`);
   const attached = await client.invoke('works.add', { title: 'Own movie', path: video });
@@ -863,6 +877,15 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   const ownVideo = (await list('?scope=own')).find((w) => w.title === 'Own movie')!;
   assert.equal(ownVideo.resource, videoId);
   assert.equal((await list()).filter((work) => work.resource === videoId).length, 1);
+  assert.equal(ownVideo.current, false, 'explicitly registered external originals start in materials');
+  const document = join(project, 'reference.md');
+  writeFileSync(document, '# Reference');
+  const { resource } = await (await post(parent.id, { title: 'Reference', path: document })).json() as Work;
+  const editURL = (id: string) => `${t.host.url}/api/topics/${id}/files/edit?resource=${encodeURIComponent(resource)}`;
+  assert.equal((await fetch(editURL(parent.id))).status, 200);
+  assert.equal((await fetch(editURL(leaf.id))).status, 403, 'a shared entry stays read-only even on an inherited directory mount');
+  assert.equal((await post(leaf.id, { title: 'Local reference', path: document })).status, 200);
+  assert.equal((await fetch(editURL(leaf.id))).status, 200, 'a locally registered original takes precedence');
   stopOps();
   stop();
   await t.close();

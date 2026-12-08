@@ -146,7 +146,7 @@ test('the file tree, reading and both work pools identify a topic file by its or
     assert.equal(await fetch(at(reader.id) + '/works/content?resource=' + encodeURIComponent(resource)).then((res) => res.text()), '# Original');
     const view = await json(at(reader.id) + '/works/resource?resource=' + encodeURIComponent(resource));
     assert.equal(view.url, '/p/' + source.id + '/0/artifacts/read.md');
-    await assert.rejects(entry.invoke('works.pin', { id: reader.id, work: resource, on: true }), /共享素材/);
+    await assert.rejects(entry.invoke('works.pin', { id: reader.id, work: resource, on: true }), /共享产物/);
   }
   await t.close();
 });
