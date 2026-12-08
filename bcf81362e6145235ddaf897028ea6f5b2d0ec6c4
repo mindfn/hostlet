@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxe6gzu286458da7",
+  "plan": "plan_mxe5ad0df5d08a6c",
+  "commit": "a5cc87c4ecc46ba8172ed5185e80095f2bd9cc6c",
+  "intent": "061ade6929c3475fbc557946",
+  "via": "quorum",
+  "approvedBy": "mem_mx1l256z2f2d2ad8",
+  "signers": [
+    {
+      "by": "mem_mx1l256z2f2d2ad8",
+      "at": 1796703474603,
+      "turnId": "turn_mxe6u44fda72bd2d",
+      "approved": true,
+      "text": "独立复核共享 ACP 错误信封契约候选 a5cc87c 通过：\n1. 边界与设计：仅改动 packages/adapter-kit/src/acp.ts、index.ts、docs/host-design.md 与 tests/rate-limit-retry-at.test.ts 共 4 个文件，未触碰 src/core/ 或 recovery，公共驱动零供应商特判；抽出共用类型 AcpRpcError，让 failure(data, error?) 与 retryAt(error, now) 通过同一 clientError() 规范化透传 { code, message, data }，对非字符串 message 归一为 undefined，完全向后兼容既有单参插件。\n2. 独立全量验证：独立执行 npm run build、npm run typecheck、全量 npm test（主套件 1433/1434 通过、1 条 Windows .cmd 用例跳过、0 失败；SDK 8/8 通过）及空目录 --check 试启动均通过（任务 job_mxe6mfj4a2b0652f）。\n3. 文档状态：docs/host-design.md 与通用 ACP RFC 已同步更新。接下来将按最新主干门禁验证并合入 main。",
+      "values": {
+        "tests": "passed",
+        "highlight": "抽出共用 AcpRpcError 与 clientError() 归一化 helper，让 failure(data, error?) 与 retryAt 契约严格对称且 100% 向后兼容，单测完整覆盖权限优先、command 跳过、无 data、非字符串 message 清洗与上游兜底链。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1445",
+    "ℹ pass 1444",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
