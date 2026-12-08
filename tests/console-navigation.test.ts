@@ -14206,3 +14206,24 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
   await settlePanel();
   assert.deepEqual(json('__freeCheck'), { channelVal: '收件箱修订', inboxVal: '收件箱修订', postedText: '收件箱修订' });
 });
+
+test('form fields expand wrapped labels across full width and avoid orphaned help icons', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js',
+    'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js');
+
+  const tip = nav.run("helpTip('额度预测缺失时按百分比判定')") as string;
+  assert.match(tip, /^<span class="help-q"[^>]*>\?<\/span>$/);
+  assert.doesNotMatch(tip, /^ /);
+
+  const fieldHtml = nav.run("field({ id: 'f-threshold', label: '额度预测缺失时的阈值（%）', help: '说明', control: '<input class=\"input\">' })") as string;
+  assert.match(fieldHtml, /<label for="f-threshold">额度预测缺失时的阈值（%）<span class="help-q"/);
+  assert.doesNotMatch(fieldHtml, /额度预测缺失时的阈值（%） <span class="help-q"/);
+
+  const menuRowHtml = nav.run("menuHtml({ items: [{ label: '禁用项', why: '原因', help: '更多说明' }] })") as string;
+  assert.match(menuRowHtml, /<div class="menu-row"><button[\s\S]*?<\/button><span class="help-q"/);
+
+  const pageCss = read('pdl/library/css/page.css');
+  assert.match(pageCss, /\.field > :last-child\s*\{[^}]*flex:\s*9999 1 16em;/);
+  assert.match(pageCss, /\.field > label,\s*\.field > \.label\s*\{[^}]*flex:\s*1 0 var\(--span-3\);[^}]*min-width:\s*0;[^}]*text-wrap:\s*pretty;/);
+});

@@ -27,7 +27,7 @@ function section(o) {
 /* ───────── 注释：help（解释，渲染成 ?，悬停约 0.5 秒后显示，离开立刻消失——原生提示）/ label（直接显示的短文字，位置 after / corner / below） ─────────
    说明性文字只能来自这两个字段（lint：ui-note）。 */
 function helpPlain(t) { return String(t == null ? '' : t).replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim(); }
-function helpTip(t) { const x = helpPlain(t); return x ? ' <span class="help-q" tabindex="0" role="img" data-tip="' + h(x) + '" aria-label="' + h(tc('control.helpLabel', x)) + '">?</span>' : ''; }
+function helpTip(t) { const x = helpPlain(t); return x ? '<span class="help-q" tabindex="0" role="img" data-tip="' + h(x) + '" aria-label="' + h(tc('control.helpLabel', x)) + '">?</span>' : ''; }
 function annotLabel(l, pos) {
   if (!l) return '';
   if (Array.isArray(l)) return l.map(function (x) { return annotLabel(x, pos); }).join('');
