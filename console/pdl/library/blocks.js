@@ -960,13 +960,76 @@ function paneWidths(panes, width) {
   return out;
 }
 
+/* 手动分栏宽度：按视图 / 栏组键记在本机 store，超上限按最近使用裁剪，复位即清除。 */
+const PANE_PREF_KEY = 'paneWidths', PANE_PREF_MAX = 48;
+const PANE_LIVE = new WeakMap();
+function panePrefMap() {
+  const raw = typeof store !== 'undefined' && store.get ? store.get(PANE_PREF_KEY, null) : null;
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.assign({}, raw) : {};
+}
+function panePrefGet(prefKey) {
+  if (!prefKey) return null;
+  const v = panePrefMap()[prefKey];
+  return Array.isArray(v) && v.length >= 2 && v.every(function (n) { return typeof n === 'number' && Number.isFinite(n) && n > 0; }) ? v : null;
+}
+function panePrefSet(prefKey, widths) {
+  if (!prefKey || !Array.isArray(widths) || widths.length < 2) return;
+  const map = panePrefMap();
+  delete map[prefKey];
+  map[prefKey] = widths.map(function (w) { return Math.round(w * 100) / 100; });
+  const keys = Object.keys(map);
+  while (keys.length > PANE_PREF_MAX) delete map[keys.shift()];
+  if (typeof store !== 'undefined' && store.set) store.set(PANE_PREF_KEY, map);
+}
+function panePrefClear(prefKey) {
+  if (!prefKey) return;
+  const map = panePrefMap();
+  if (!Object.prototype.hasOwnProperty.call(map, prefKey)) return;
+  delete map[prefKey];
+  if (typeof store !== 'undefined' && store.set) store.set(PANE_PREF_KEY, map);
+}
+function panePrefKey(b, panes) {
+  const paneKeys = panes.map(function (p, i) { return p.key || String(i); });
+  return [PV.region || 'main', PV.viewId || '', b.key || PV.path || '', paneKeys.join(',')].join('|');
+}
+/* 手动宽度随容器可用宽度钳制：始终满足各栏 min，可突破自动分配 max；缩窄按各栏可压余量回缩，变宽优先补给 fill 或无 max 栏。 */
+function paneManualWidths(panes, available, manual) {
+  if (!Array.isArray(manual) || manual.length !== panes.length) return null;
+  if (!manual.every(function (n) { return typeof n === 'number' && Number.isFinite(n) && n > 0; })) return null;
+  const out = panes.map(function (p, i) { return Math.max(p.min, manual[i]); });
+  const sum = out.reduce(function (a, b) { return a + b; }, 0);
+  if (sum > available + 0.01) {
+    const excess = sum - available;
+    const slacks = out.map(function (w, i) { return Math.max(0, w - panes[i].min); });
+    const slackSum = slacks.reduce(function (a, b) { return a + b; }, 0);
+    if (slackSum > 0) {
+      const ratio = Math.min(1, excess / slackSum);
+      for (let i = 0; i < out.length; i++) out[i] = Math.max(panes[i].min, out[i] - slacks[i] * ratio);
+    }
+  } else if (sum < available - 0.01) {
+    const extra = available - sum;
+    const fills = panes.map(function (p, i) { return p.fill ? i : -1; }).filter(function (i) { return i >= 0; });
+    const unbounded = panes.map(function (p, i) { return p.max == null ? i : -1; }).filter(function (i) { return i >= 0; });
+    const pool = fills.length ? fills : unbounded.length ? unbounded : panes.map(function (p, i) { return i; });
+    const weights = pool.map(function (i) { return fills.length ? 1 : (out[i] || panes[i].min || 1); });
+    const wSum = weights.reduce(function (a, b) { return a + b; }, 0) || 1;
+    pool.forEach(function (i, j) { out[i] += extra * weights[j] / wSum; });
+  }
+  return out;
+}
+function paneResolveWidths(panes, available, manual) {
+  if (panes.length === 1) return [available];
+  return paneManualWidths(panes, available, manual) || paneWidths(panes, available);
+}
+
 /* 宽度是节点的测量值，布局模式才影响画哪些 pane。 */
-function paneLayout(panes, room) {
+function paneLayout(panes, room, manual) {
   const width = Number(room?.width) || 0, gap = Number(room?.gap) || 0;
-  if (!width) return { stack: false, columns: 'repeat(' + panes.length + ', minmax(0, 1fr))' };
+  if (!width) return { stack: false, widths: null, columns: 'repeat(' + panes.length + ', minmax(0, 1fr))' };
   const available = width - gap * (panes.length - 1);
-  if (panes.length > 1 && panes.reduce(function (sum, pane) { return sum + pane.min; }, 0) > available) return { stack: true };
-  return { stack: false, columns: paneWidths(panes, available).map(function (w) { return w + 'px'; }).join(' ') };
+  if (panes.length > 1 && panes.reduce(function (sum, pane) { return sum + pane.min; }, 0) > available) return { stack: true, widths: null };
+  const widths = paneResolveWidths(panes, available, manual);
+  return { stack: false, widths: widths, columns: widths.map(function (w) { return w + 'px'; }).join(' ') };
 }
 const PANE_ROOMS = new WeakMap(), PANE_MODE_CHANGES = new Set();
 let PANE_LAYOUT_REVISION = 0, PANE_LAYOUT_FRAME = 0;
@@ -974,11 +1037,94 @@ function paneRoom(key) {
   const el = document.querySelector('[data-panes="' + CSS.escape(key) + '"]:not(.layer-covered [data-panes])');
   return el ? PANE_ROOMS.get(el) : null;
 }
+function paneElRoom(el) {
+  const cached = PANE_ROOMS.get(el);
+  if (cached && cached.width) return cached;
+  if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+  const width = el.getBoundingClientRect().width;
+  if (!width) return null;
+  const gap = typeof getComputedStyle === 'function' ? (parseFloat(getComputedStyle(el).columnGap) || 0) : 0;
+  return { width: width, gap: gap };
+}
+function paneSyncHandles(el, tracks, widths) {
+  if (!widths || !el || typeof el.querySelectorAll !== 'function') return;
+  el.querySelectorAll('.resize-handle[data-resize="pane"]').forEach(function (handle) {
+    if (handle.parentNode !== el) return;
+    const i = Number(handle.dataset.paneIndex);
+    if (!Number.isInteger(i) || i < 0 || i >= tracks.length - 1) return;
+    const lo = Math.ceil(tracks[i].min), pair = widths[i] + widths[i + 1];
+    const hi = Math.max(lo, Math.floor(pair - tracks[i + 1].min));
+    handle.setAttribute('aria-valuenow', String(Math.round(widths[i])));
+    handle.setAttribute('aria-valuemin', String(lo));
+    handle.setAttribute('aria-valuemax', String(hi));
+  });
+}
 function paneApplyRoom(el, room) {
-  const layout = paneLayout(JSON.parse(el.dataset.paneTracks), room);
+  const tracks = JSON.parse(el.dataset.paneTracks);
+  const manual = PANE_LIVE.get(el) || panePrefGet(el.dataset.panePref);
+  const layout = paneLayout(tracks, room, manual);
   if (layout.stack !== el.classList.contains('vw-panes-stack')) return true;
-  if (!layout.stack && el.style.gridTemplateColumns !== layout.columns) el.style.gridTemplateColumns = layout.columns;
+  if (!layout.stack) {
+    if (el.style.gridTemplateColumns !== layout.columns) el.style.gridTemplateColumns = layout.columns;
+    paneSyncHandles(el, tracks, layout.widths);
+  }
   return false;
+}
+function paneHandleCtx(d) {
+  const el = d && d.closest && d.closest('[data-pane-tracks]');
+  if (!el || el.classList.contains('vw-panes-stack')) return null;
+  const idx = Number(d.dataset.paneIndex);
+  const tracks = JSON.parse(el.dataset.paneTracks || '[]');
+  if (!Number.isInteger(idx) || idx < 0 || idx >= tracks.length - 1) return null;
+  const room = paneElRoom(el);
+  if (!room || !room.width) return null;
+  const available = room.width - (Number(room.gap) || 0) * (tracks.length - 1);
+  if (tracks.reduce(function (sum, p) { return sum + p.min; }, 0) > available) return null;
+  const prefKey = el.dataset.panePref || '';
+  const widths = paneResolveWidths(tracks, available, PANE_LIVE.get(el) || panePrefGet(prefKey));
+  const pair = widths[idx] + widths[idx + 1];
+  const min = Math.ceil(tracks[idx].min);
+  const max = Math.max(min, Math.floor(pair - tracks[idx + 1].min));
+  return { el: el, idx: idx, tracks: tracks, room: room, available: available, prefKey: prefKey, widths: widths, pair: pair, min: min, max: max };
+}
+function paneApplyPair(ctx, w, commit) {
+  const lo = ctx.tracks[ctx.idx].min, hi = Math.max(lo, ctx.pair - ctx.tracks[ctx.idx + 1].min);
+  const left = Math.max(lo, Math.min(hi, w));
+  const next = ctx.widths.slice();
+  next[ctx.idx] = left;
+  next[ctx.idx + 1] = Math.max(ctx.tracks[ctx.idx + 1].min, ctx.pair - left);
+  if (commit) {
+    PANE_LIVE.delete(ctx.el);
+    panePrefSet(ctx.prefKey, next);
+  } else {
+    PANE_LIVE.set(ctx.el, next);
+  }
+  ctx.el.style.gridTemplateColumns = next.map(function (v) { return v + 'px'; }).join(' ');
+  paneSyncHandles(ctx.el, ctx.tracks, next);
+}
+if (typeof RESIZERS !== 'undefined') {
+  RESIZERS.pane = {
+    min: function (d) { const c = paneHandleCtx(d); return c ? c.min : 0; },
+    max: function (d) { const c = paneHandleCtx(d); return c ? c.max : 9999; },
+    width: function (d) { const c = paneHandleCtx(d); return c ? c.widths[c.idx] : null; },
+    preview: function (w, d) { const c = paneHandleCtx(d); if (c) paneApplyPair(c, w, false); },
+    commit: function (w, d) { const c = paneHandleCtx(d); if (c) paneApplyPair(c, w, true); },
+    cancel: function (d) {
+      const el = d && d.closest && d.closest('[data-pane-tracks]');
+      if (!el) return;
+      PANE_LIVE.delete(el);
+      const room = paneElRoom(el);
+      if (room) paneApplyRoom(el, room);
+    },
+    reset: function (d) {
+      const el = d && d.closest && d.closest('[data-pane-tracks]');
+      if (!el) return;
+      PANE_LIVE.delete(el);
+      panePrefClear(el.dataset.panePref);
+      const room = paneElRoom(el);
+      if (room) paneApplyRoom(el, room);
+    }
+  };
 }
 function paneResize(entries) {
   for (const entry of entries) {
@@ -1006,9 +1152,9 @@ function paneResize(entries) {
 const PANE_OBSERVER = new ResizeObserver(function (entries) { paneResize(entries); });
 treeMatch('[data-panes]', function (el) { PANE_OBSERVER.observe(el); });
 OWN.panes = function (live, next) {
+  patchKids(live, next);
   const room = PANE_ROOMS.get(live);
   if (room) paneApplyRoom(live, room);   /* 缓存的视图 HTML 也沿用节点最新的列宽 */
-  patchKids(live, next);
 };
 
 Object.assign(PDL_BLOCKS, {
@@ -1164,7 +1310,7 @@ Object.assign(PDL_BLOCKS, {
     return '<div class="wpv-tabs"><div class="scroll-x wpv-tabs-strip" role="tablist"' + (b.label ? ' aria-label="' + pvText(b.label, sc, root) + '"' : '') + '>' + strip + '</div>' + pvControls(b.after, sc, root) + '</div>';
   },
 
-  /* 多层分栏：放得下时并排，放不下只画栈顶。观察器在同一模式内直接调整列宽。 */
+  /* 多层分栏：放得下时并排（相邻栏间隙可拖拽调宽），放不下只画栈顶。观察器在同一模式内直接调整列宽。 */
   panes: function (b, sc, root) {
     const pp = function (x) { return pv(x, sc, root); };
     const panes = (b.panes || []).map(function (p) {
@@ -1173,10 +1319,13 @@ Object.assign(PDL_BLOCKS, {
     }).filter(function (p) { return p.when == null || pvOk(p.when, sc, root); });
     if (!panes.length) return '';
     const key = pdlUnitScope('panes', b.key || '');
+    const prefKey = panePrefKey(b, panes);
     const fixed = root?.viewport;
     const tracks = panes.map(function (p) { return { min: p.min, max: p.max, fill: p.fill }; });
-    const layout = paneLayout(tracks, fixed ? (typeof fixed === 'object' ? fixed : { width: fixed }) : paneRoom(key));
-    const attrs = fixed ? '' : ' data-own="panes" data-panes="' + h(key) + '" data-pane-tracks="' + h(JSON.stringify(tracks)) + '"';
+    const room = fixed ? (typeof fixed === 'object' ? fixed : { width: fixed }) : paneRoom(key);
+    const layout = paneLayout(tracks, room, panePrefGet(prefKey));
+    const attrs = (fixed ? '' : ' data-own="panes" data-panes="' + h(key) + '"') +
+      ' data-pane-tracks="' + h(JSON.stringify(tracks)) + '" data-pane-pref="' + h(prefKey) + '"';
     const paneBody = function (p) { return '<div class="vw-pane"><div class="vw-pane-scroll scroll" data-pane="' + h((PV.region || 'main') + '|' + p.key + '|' + p.title) + '">' + pvBlocks(p.blocks, sc, root) + '</div></div>'; };
     if (layout.stack) {
       const path = panes.map(function (p, i) {
@@ -1185,7 +1334,23 @@ Object.assign(PDL_BLOCKS, {
       });
       return '<div class="vw-panes vw-panes-stack"' + attrs + '>' + breadcrumbs(path) + paneBody(panes[panes.length - 1]) + '</div>';
     }
-    return '<div class="vw-panes"' + attrs + ' style="grid-template-columns:' + layout.columns + '">' + panes.map(paneBody).join('') + '</div>';
+    const parts = [];
+    for (let i = 0; i < panes.length; i++) {
+      parts.push(paneBody(panes[i]));
+      if (i < panes.length - 1 && typeof resizeHandle === 'function') {
+        const label = panes[i].title && panes[i + 1].title ? tc('frame.paneResizeBetween', panes[i].title, panes[i + 1].title) : tc('frame.paneResize');
+        const ws = layout.widths;
+        const lo = Math.ceil(tracks[i].min);
+        const hi = ws ? Math.max(lo, Math.floor(ws[i] + ws[i + 1] - tracks[i + 1].min)) : null;
+        parts.push(resizeHandle({
+          which: 'pane', side: 'end', key: prefKey + '|' + i,
+          attrs: ' data-pane-index="' + i + '" style="grid-column:' + (i + 1) + '/' + (i + 2) + '"',
+          label: label, tip: tc('frame.paneResizeTip'),
+          now: ws ? Math.round(ws[i]) : null, min: ws ? lo : null, max: ws ? hi : null
+        }));
+      }
+    }
+    return '<div class="vw-panes"' + attrs + ' style="grid-template-columns:' + layout.columns + '">' + parts.join('') + '</div>';
   },
   /* 左右两栏：默认 = 列表 + 详情（窄屏收成下钻）；aside = 主栏 + 侧栏 */
   split: function (b, sc, root) {

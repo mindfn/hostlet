@@ -7,7 +7,7 @@
 function navRow(o) { return '<button type="button" class="nav-item' + (o.cls ? ' ' + o.cls : '') + '"' + (o.attrs || '') + (o.current ? ' aria-current="' + (o.current === true ? 'page' : o.current) + '"' : '') + '>' + (o.icon ? icon(o.icon) : '') + '<span>' + h(o.label) + '</span>' + (o.trail || '') + '</button>'; }   /* 名字一行，放不下省略，悬停看全文；从不在词中间折行 */
 /* 区域边界的调宽把手（组件库里只有这一个）：一种颜色、一套悬停 / 拖动中的状态、同样的宽度和命中区。
    which 说它调的是谁（nav 侧栏 / panel 工作台），side 说它贴在区域的哪条边（end 右边 / start 左边）。编辑布局时隐藏（那时区域的边用来移动区域） */
-function resizeHandle(o) { return '<div class="resize-handle" data-resize="' + o.which + '" data-side="' + o.side + '" role="separator" aria-orientation="vertical" aria-label="' + h(o.label) + '" tabindex="0" data-tip="' + h(o.tip) + '"' + (o.now != null ? ' aria-valuenow="' + o.now + '" aria-valuemin="' + o.min + '" aria-valuemax="' + o.max + '"' : '') + '></div>'; }
+function resizeHandle(o) { return '<div class="resize-handle" data-resize="' + o.which + '" data-side="' + o.side + '"' + (o.key ? ' data-resize-key="' + h(o.key) + '"' : '') + (o.attrs || '') + ' role="separator" aria-orientation="vertical" aria-label="' + h(o.label) + '" tabindex="0" data-tip="' + h(o.tip) + '"' + (o.now != null ? ' aria-valuenow="' + o.now + '" aria-valuemin="' + o.min + '" aria-valuemax="' + o.max + '"' : '') + '></div>'; }
 /* 浮层宿主：对话区的模态窗、图片查看、撤销条挂在这里 */
 /* 窄屏的侧栏抽屉（开关是主题声明的 drawer 按钮：toggle s.navOpen）：开着时根上带 nav-open；换地方（导航完成，引擎的 NAV_RESET）时收起；
    Esc 收起——排在各模块自己的 Esc 之后（启动时才登记，KEY_FNS 的最后一个），别的浮签先收 */
