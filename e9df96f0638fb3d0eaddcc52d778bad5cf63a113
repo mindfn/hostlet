@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxe4yeq17251759f",
+  "plan": "plan_mx3j23hlb77551ea",
+  "commit": "e9df96f0638fb3d0eaddcc52d778bad5cf63a113",
+  "intent": "c95c9a4225ab4af611679656",
+  "via": "quorum",
+  "approvedBy": "mem_mwoe7ttl69a33069",
+  "signers": [
+    {
+      "by": "mem_mwoe7ttl69a33069",
+      "at": 1796701020155,
+      "turnId": "turn_mxe4yf39f44c9a03",
+      "approved": true,
+      "text": "跨系列独立复核通过。候选以当前 main `cd18282` 为父提交，仅改 `prompt` 和两处测试；中文关系文案、英文省略提示换行符合原反馈，`shown` 改名不改变分组行为。独立复跑 typecheck、宿主全量 1432/1433（1 项跳过）和 SDK 8/8，空目录 `--check` 通过。4518 隔离宿主用 Echo 实测中文回复关系和英文 3 条省略提示另起一行；覆盖安装显示 `overrides=builtin`，卸载后基线逐字恢复。",
+      "values": {
+        "tests": "passed",
+        "highlight": "三处修改严格对应原反馈，没有引入额外机制；英文省略提示补了直接回归断言。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1433",
+    "ℹ pass 1432",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
