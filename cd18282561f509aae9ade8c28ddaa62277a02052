@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxe2w8y4d80f9452",
+  "plan": "plan_mxe1kch43ad12a5d",
+  "commit": "e7a688b4f366c5592843820eeec65894586f0f09",
+  "intent": "0654c5b9d0c768474a881f5b",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796697363747,
+      "turnId": "turn_mxe2w9c576e38e54",
+      "approved": true,
+      "text": "复核通过。e7a688b 可从 main 1103329 快进；tsc 通过，全量 1430 + 8 通过（1 项原有跳过），0 失败。调宽仍走唯一的 RESIZERS 机制，nav/panel 两个旧把手的签名兼容（min 支持数字或函数）；只调相邻两栏、两栏和不变、始终守 min；手动宽度容器变窄时按可压余量回缩；按下即给 body 加 resizing 屏蔽 iframe；本机记忆有 48 条上限。两处小点不阻塞：1) pointermove 每帧调用 3 次 paneHandleCtx（各解析一次 data-pane-tracks 和读 store），可在 pointerdown 时缓存一次；2) 记忆键含 PV.path，视图块结构调整后旧记忆会失效，可接受。",
+      "values": {
+        "tests": "passed",
+        "highlight": "复用了唯一的调宽机制而不是另写一套；手动宽度只在用户拖过时生效、复位即清除，边界和取消（pointercancel/blur）都处理了"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1432",
+    "ℹ pass 1431",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
