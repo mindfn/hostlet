@@ -345,7 +345,7 @@ window.addEventListener('click', function (e) {
 
 /* ───────── 弹出层里的一项（组件库）：视图模型只给数据，这里画 ─────────
    选项 { lead: { who } | { icon, big } | { glyph }, title: 文字 | [文字 | { hl: 命中的字 }], handle, tag, mono, sub, subTone: run | warn, subMono,
-          value（右边的当前值）, chev（右箭头：进子页）, go（右边“跳过去 ›”）, cur（已选，打勾）, sel（键盘选中）, act, args, disabled }
+           value（右边的当前值）, chev（右箭头：进子页）, branch { label, act, args }（可单独点击的子页箭头）, go（右边“跳过去 ›”）, cur（已选，打勾）, sel（键盘选中）, act, args, disabled }
    另外三种：{ sep: 1 } 分隔线；{ sec: '小节名', mono }；{ note: '一行说明', tone: warn } */
 function popEntry(x) {
   if (x.sep) return '<div class="divider" role="separator"></div>';
@@ -357,7 +357,8 @@ function popEntry(x) {
   const sub = x.sub ? (x.subTone ? '<span class="' + (x.subTone === 'run' ? 'pop-run' : 'vw-warn-t') + '">' : '') + (x.subMono ? '<span class="mono">' + h(x.sub) + '</span>' : h(x.sub)) + (x.subTone ? '</span>' : '') : '';
   /* 一项就是一行 lrow（小行）：前导 · 标题 + 说明 · 行尾（当前值、进子页、已选打勾）。
      整行能点（act）时就没有“跳过去”这一列：点行就是去那里，不再在行尾另写一遍 */
-  const tail = (x.value != null ? '<span class="lr-meta">' + h(x.value) + '</span>' : '') + (x.go && !x.act ? '<span class="lr-meta">' + h(x.go) + '</span>' : '') + (x.chev ? icon('right', 14) : '') + (x.cur ? icon('check', 14) : '');
+  const branch = x.branch ? btn(x.branch.label, { iconOnly: true, icon: 'right', size: 'xs', act: x.branch.act, data: argAttrs(x.branch.args) + ' data-stay' }) : '';
+  const tail = (x.value != null ? '<span class="lr-meta">' + h(x.value) + '</span>' : '') + (x.go && !x.act ? '<span class="lr-meta">' + h(x.go) + '</span>' : '') + (x.chev && !branch ? icon('right', 14) : '') + (x.cur ? icon('check', 14) : '') + branch;
   return lrow({ layout: 'record', hook: 'pop-opt', rootAttrs: (x.stay ? ' data-stay' : '') + (x.why ? ' data-tip="' + h(x.why) + '"' : ''), act: x.act, data: argAttrs(x.args), lead: lead, title: title, sub: sub, cur: !!x.cur, sel: !!x.sel, disabled: !!x.disabled, cols: tail ? [{ w: 'ctl', v: tail }] : [] });
 }
 /* 分组列表的一段（组件库）：侧栏的置顶、对话组、项目、最近……都是它。
