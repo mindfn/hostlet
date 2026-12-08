@@ -47,7 +47,12 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>()) {
   const loaded = new Set<string>(scriptPaths);
   const run = (source: string) => new Script(source).runInContext(context);
   const load = (...paths: string[]) => paths.forEach((path) => { if (loaded.has(path)) return; loaded.add(path); new Script(read(path), { filename: path }).runInContext(context); });
-  for (const script of scripts) script.runInContext(context);
+  for (let i = 0; i < scripts.length; i++) {
+    if (scriptPaths[i] !== 'app/plugins.js') { scripts[i].runInContext(context); continue; }
+    const pluginRenderStart = Number(run('RENDER_AFTER.length'));
+    scripts[i].runInContext(context);
+    run(`globalThis.__paintPlugins = () => RENDER_AFTER.slice(${pluginRenderStart}, ${Number(run('RENDER_AFTER.length'))}).forEach((fn) => fn(true));`);
+  }
   run('hlMentionSyntax = mentionSyntax;');
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
@@ -145,6 +150,21 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string) {
     ${binding}
     ${loaded}
   `);
+}
+
+function openConsoleAddress(nav: ReturnType<typeof consoleNav>, address: string) {
+  nav.run(`openAddress(${JSON.stringify(address)}); globalThis.__paintPlugins();`);
+}
+
+function firePromptPluginChanged(nav: ReturnType<typeof consoleNav>) {
+  nav.run(`(() => {
+    const entry = (PLUG_INDEX.get('prompt').events || []).find(([name]) => name === 'plugin.changed');
+    if (entry) entry[1]({ data: '{}' });
+  })()`);
+}
+
+async function flushConsolePromises() {
+  await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 test('view and toolbar conditions follow the same mounted plugin state', () => {
@@ -750,6 +770,7 @@ test('prompt persona field saves once, disappears while disabled, and never cros
   mountConsolePlugin(nav, 'prompt');
   nav.run(`
     render = () => {
+      globalThis.__renderCount = (globalThis.__renderCount || 0) + 1;
       if (S.dialog?.fields?.some((f) => f.id === 'hl-m-persona') && globalThis.__shownResolve) {
         const resolve = globalThis.__shownResolve;
         globalThis.__shownResolve = null;
@@ -773,7 +794,7 @@ test('prompt persona field saves once, disappears while disabled, and never cros
     globalThis.__shown = () => new Promise((resolve) => { globalThis.__shownResolve = resolve; });
     hlFetch = (method, path, body) => {
       if (method === 'GET' && path.startsWith('/api/prompts/persona')) {
-        return new Promise((resolve) => globalThis.__personaReads.push({ path, resolve }));
+        return new Promise((resolve, reject) => globalThis.__personaReads.push({ path, resolve, reject }));
       }
       if (method === 'GET' && path.startsWith('/api/adapters/devin/options')) return Promise.resolve([]);
       if (method === 'POST' && path === '/api/members') {
@@ -882,6 +903,40 @@ test('prompt persona field saves once, disappears while disabled, and never cros
   nav.run("globalThis.__personaReads[5].resolve({ text: 'current b', file: 'personas/b.md' })");
   await nav.run('globalThis.__shownB');
   assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'current b');
+
+  // With no current dialog, late success does not sync/draw and late failure is not reported as a form error.
+  nav.run(`
+    globalThis.__syncCount = 0;
+    globalThis.__failCount = 0;
+    dlgSync = () => { globalThis.__syncCount++; };
+    hlFail = () => { globalThis.__failCount++; };
+    S.dialog = null;
+    globalThis.__openNullSuccess = A.hlMemberEdit({ id: 'm_a' });
+    S.dialog.fields;
+    S.dialog = null;
+  `);
+  assert.equal(nav.run('globalThis.__personaReads.length'), 7);
+  await flushConsolePromises();
+  nav.run('globalThis.__syncCount = 0; globalThis.__failCount = 0;');
+  const rendersBeforeNull = nav.run('globalThis.__renderCount') as number;
+  nav.run("globalThis.__personaReads[6].resolve({ text: 'null dialog success', file: 'personas/a.md' })");
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__syncCount'), 0);
+  assert.equal(nav.run('globalThis.__renderCount'), rendersBeforeNull);
+  assert.equal(nav.run('globalThis.__failCount'), 0);
+
+  nav.run(`
+    globalThis.__openNullFailure = A.hlMemberEdit({ id: 'm_a' });
+    S.dialog.fields;
+    S.dialog = null;
+  `);
+  assert.equal(nav.run('globalThis.__personaReads.length'), 8);
+  await flushConsolePromises();
+  nav.run('globalThis.__syncCount = 0; globalThis.__failCount = 0;');
+  nav.run("globalThis.__personaReads[7].reject(new Error('persona offline'))");
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__syncCount'), 0);
+  assert.equal(nav.run('globalThis.__failCount'), 0);
 });
 
 test('managed config fields save through their declared business operation', async () => {
@@ -3480,115 +3535,125 @@ test('About opens in settings and uses the running host version and localized pr
 });
 
 
-test('prompt rules reads coalesce direct and selected reads, and post-save reads supersede older pending reads', async () => {
+test('prompt rules use real navigation edges: failed reads do not spin and re-entry recovers in the same module', async () => {
   const nav = consoleNav(true);
   nav.run('render = () => {};');
   mountConsolePlugin(nav, 'prompt');
   nav.run(`
-    const baseHooks = [{ name: 'session.init', group: 'Session', title: 'Old', by: [
-      { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Touch', call: { method: 'POST', path: '/api/hooks/touch' } }] },
-    ] }];
-    globalThis.__hookReads = [];
-    globalThis.__inputReads = [];
-    globalThis.__postReads = [];
-    globalThis.__readWaiters = [];
-    globalThis.__whenReads = (count) => new Promise((resolve) => {
-      if (globalThis.__hookReads.length >= count) resolve(true);
-      else globalThis.__readWaiters.push({ count, resolve });
-    });
-    function noteRead() {
-      globalThis.__readWaiters = globalThis.__readWaiters.filter((waiter) => {
-        if (globalThis.__hookReads.length >= waiter.count) { waiter.resolve(true); return false; }
-        return true;
-      });
-    }
-    globalThis.__settleRead = (index, hooks) => {
-      globalThis.__inputReads[index]({ byPlugin: {} });
-      globalThis.__hookReads[index](hooks);
-    };
-    globalThis.__freshSeen = new Promise((resolve) => { globalThis.__freshResolve = resolve; });
-    render = () => {
-      const stage = VM['plugin:prompt/rules']().stage;
-      if (stage && stage.name === 'Fresh') globalThis.__freshResolve(true);
-    };
-    hlFetch = (method, path) => {
-      if (method === 'GET' && path === '/api/hooks') return new Promise((resolve) => { globalThis.__hookReads.push(resolve); noteRead(); });
-      if (method === 'GET' && path === '/api/instances/start-input') return new Promise((resolve) => { globalThis.__inputReads.push(resolve); });
-      if (method === 'POST' && path === '/api/hooks/touch') return new Promise((resolve) => { globalThis.__postReads.push(resolve); });
-      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
-    };
-  `);
-
-  // Direct view evaluation and route selection share the same in-flight pair.
-  nav.run("globalThis.__selected = Promise.resolve(PLUG_INDEX.get('prompt').ui.select('rules')); VM['plugin:prompt/rules']();");
-  assert.equal(nav.run('globalThis.__hookReads.length'), 1);
-  assert.equal(nav.run('globalThis.__inputReads.length'), 1);
-  nav.run('globalThis.__settleRead(0, baseHooks)');
-  await nav.run('globalThis.__selected');
-  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Old');
-
-  // A newer post-save read supersedes an older pending select read.
-  nav.run("globalThis.__older = PLUG_INDEX.get('prompt').ui.select('rules')");
-  await nav.run('globalThis.__whenReads(2)');
-  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
-  assert.equal(nav.run('globalThis.__postReads.length'), 1);
-  nav.run('globalThis.__postReads[0]({ ok: true })');
-  await nav.run('globalThis.__whenReads(3)');
-  const staleHooks = [{ name: 'session.init', group: 'Session', title: 'Stale', by: [] }];
-  const freshHooks = [{ name: 'session.init', group: 'Session', title: 'Fresh', by: [] }];
-  nav.run(`
-    globalThis.__settleRead(1, ${JSON.stringify(staleHooks)});
-    globalThis.__settleRead(2, ${JSON.stringify(freshHooks)});
-  `);
-  await nav.run('globalThis.__freshSeen');
-  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Fresh');
-});
-
-test('prompt rules read failure is not retried by redraws, while a fresh select recovers', async () => {
-  const nav = consoleNav(true);
-  nav.run('render = () => {};');
-  mountConsolePlugin(nav, 'prompt');
-  nav.run(`
-    globalThis.__hookReads = [];
-    globalThis.__inputReads = [];
     globalThis.__hookAttempts = 0;
+    globalThis.__inputAttempts = 0;
+    globalThis.__hookReads = [];
+    globalThis.__inputReads = [];
     globalThis.__errors = [];
     globalThis.__failFirst = true;
-    globalThis.__firstError = new Promise((resolve) => { globalThis.__errorSeen = resolve; });
-    hlFail = (error) => { globalThis.__errors.push(String(error && error.message || error)); globalThis.__errorSeen(true); };
+    hlFail = (error) => globalThis.__errors.push(String(error && error.message || error));
     hlFetch = (method, path) => {
       if (method === 'GET' && path === '/api/hooks') {
         globalThis.__hookAttempts++;
         if (globalThis.__failFirst) return Promise.reject(new Error('hooks offline'));
-        return new Promise((resolve) => { globalThis.__hookReads.push(resolve); });
+        return new Promise((resolve) => globalThis.__hookReads.push(resolve));
       }
       if (method === 'GET' && path === '/api/instances/start-input') {
+        globalThis.__inputAttempts++;
         if (globalThis.__failFirst) return Promise.reject(new Error('measurements offline'));
-        return new Promise((resolve) => { globalThis.__inputReads.push(resolve); });
+        return new Promise((resolve) => globalThis.__inputReads.push(resolve));
       }
-      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+      return Promise.resolve({});
     };
   `);
-  nav.run("VM['plugin:prompt/rules'](); VM['plugin:prompt/rules'](); render();");
-  await nav.run('globalThis.__firstError');
-  assert.equal(nav.run('globalThis.__errors.length'), 1);
-  assert.equal(nav.run('globalThis.__hookAttempts'), 1, 'direct evaluation and redraw share one failed attempt');
-  assert.equal(nav.run('globalThis.__hookReads.length'), 0, 'the failed initial read does not reach the controlled recovery queue');
-  nav.run(`
-    globalThis.__failFirst = false;
-    globalThis.__recovered = PLUG_INDEX.get('prompt').ui.select('rules');
-  `);
-  assert.equal(nav.run('globalThis.__hookAttempts'), 2);
+  openConsoleAddress(nav, 'rules');
+  assert.equal(nav.run('S.route'), 'rules');
+  assert.equal(nav.run('globalThis.__hookAttempts'), 1);
+  await flushConsolePromises();
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__errors)') as string), ['hooks offline']);
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage"), null);
+
+  nav.run('globalThis.__paintPlugins(); globalThis.__paintPlugins();');
+  assert.equal(nav.run('globalThis.__hookAttempts'), 1, 'repainting the visible failed page does not start another read');
+  openConsoleAddress(nav, 'members');
+  nav.run('globalThis.__failFirst = false');
+  openConsoleAddress(nav, 'rules');
+  assert.equal(nav.run('globalThis.__hookAttempts'), 2, 'leaving and returning refreshes through the same module');
   assert.equal(nav.run('globalThis.__hookReads.length'), 1);
   nav.run(`
     globalThis.__inputReads[0]({ byPlugin: {} });
     globalThis.__hookReads[0]([{ name: 'session.init', group: 'Session', title: 'Recovered', by: [] }]);
   `);
-  await nav.run('globalThis.__recovered');
+  await flushConsolePromises();
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Recovered');
-  nav.run("VM['plugin:prompt/rules'](); render();");
-  assert.equal(nav.run('globalThis.__hookAttempts'), 2, 'a populated cache is not read again by redraws');
+});
+
+test('prompt rules re-entry, plugin changes, and post-save reads supersede stale results and hide stale actions', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {}; areaValue = (value) => value;');
+  mountConsolePlugin(nav, 'prompt');
+  const hook = (title: string, text: string) => [{ name: 'session.init', group: 'Session', title, by: [
+    { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true, value: text }], call: { method: 'POST', path: '/api/hooks/save' } }] },
+  ] }];
+  nav.run(`
+    const initialHooks = ${JSON.stringify(hook('Initial', 'initial text'))};
+    const revisitedHooks = ${JSON.stringify(hook('Revisited', 'revisited text'))};
+    const postSaveHooks = ${JSON.stringify(hook('Post save', 'post-save text'))};
+    const eventHooks = ${JSON.stringify(hook('Event new', 'event text'))};
+    globalThis.__hookReads = [];
+    globalThis.__inputReads = [];
+    globalThis.__postResolve = null;
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') return new Promise((resolve) => globalThis.__hookReads.push(resolve));
+      if (method === 'GET' && path === '/api/instances/start-input') return new Promise((resolve) => globalThis.__inputReads.push(resolve));
+      if (method === 'POST' && path === '/api/hooks/save') return new Promise((resolve) => { globalThis.__postResolve = resolve; });
+      return Promise.resolve({});
+    };
+    globalThis.__settleRead = (index, hooks, measured) => {
+      globalThis.__inputReads[index](measured || { byPlugin: {} });
+      globalThis.__hookReads[index](hooks);
+    };
+  `);
+
+  openConsoleAddress(nav, 'rules');
   assert.equal(nav.run('globalThis.__hookReads.length'), 1);
+  nav.run('globalThis.__settleRead(0, initialHooks)');
+  await flushConsolePromises();
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Initial');
+
+  openConsoleAddress(nav, 'members');
+  openConsoleAddress(nav, 'rules');
+  assert.equal(nav.run('globalThis.__hookReads.length'), 2);
+  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
+  assert.equal(nav.run('S.dialog'), null, 'a pending re-entry read cannot open stale hook content');
+
+  firePromptPluginChanged(nav);
+  assert.equal(nav.run('globalThis.__hookReads.length'), 3, 'a visible plugin change always starts a superseding read');
+  nav.run(`
+    globalThis.__settleRead(1, initialHooks);
+    globalThis.__settleRead(2, revisitedHooks, { byPlugin: { prompt: { plugin: 'prompt', chars: 4321, bytes: 5000, at: 2 } } });
+  `);
+  await flushConsolePromises();
+  const revisited = nav.run("VM['plugin:prompt/rules']().stage") as any;
+  assert.equal(revisited.name, 'Revisited', 'the newer re-entry/plugin-change result wins over the late older read');
+  assert.match(revisited.groups[0].items[0].sub, /4321/);
+
+  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
+  assert.equal(nav.run('S.dialog.fields[0].value'), 'revisited text', 'the real pencil dialog uses the newly read hook value');
+  nav.run('dialogSubmit()');
+  assert.ok(nav.run('globalThis.__postResolve'), 'the hook write is pending');
+  nav.run('globalThis.__postResolve({ ok: true })');
+  await flushConsolePromises();
+  assert.equal(nav.run('globalThis.__hookReads.length'), 4, 'the write completion starts its own refresh');
+
+  firePromptPluginChanged(nav);
+  assert.equal(nav.run('globalThis.__hookReads.length'), 5, 'a plugin change supersedes the post-save refresh');
+  nav.run(`
+    globalThis.__settleRead(3, postSaveHooks);
+    globalThis.__settleRead(4, eventHooks);
+  `);
+  await flushConsolePromises();
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Event new', 'the newer plugin-change read wins over the post-save read');
+
+  openConsoleAddress(nav, 'members');
+  const readsWhenHidden = nav.run('globalThis.__hookReads.length') as number;
+  firePromptPluginChanged(nav);
+  assert.equal(nav.run('globalThis.__hookReads.length'), readsWhenHidden, 'plugin.changed does not read while rules is hidden');
 });
 
 test('unmounting prompt removes the rules route, nav insert, and plugin-owned dialog', async () => {
@@ -3608,7 +3673,8 @@ test('unmounting prompt removes the rules route, nav insert, and plugin-owned di
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
-  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  openConsoleAddress(nav, 'rules');
+  await flushConsolePromises();
   nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
   assert.ok(nav.run('S.dialog'));
   nav.run("hlPluginRemove('prompt')");
@@ -3643,7 +3709,8 @@ test('a deferred plugin hook save cannot close a replacement dialog or refresh a
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
-  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  openConsoleAddress(nav, 'rules');
+  await flushConsolePromises();
   nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
   assert.ok(nav.run('S.dialog'));
   nav.run('dialogSubmit()');
@@ -3687,7 +3754,8 @@ test('hook rows use the action icon or the text supplied by the plugin', async (
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
-  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  openConsoleAddress(nav, 'rules');
+  await flushConsolePromises();
   nav.run(`
     const model = VM['plugin:prompt/rules']();
     const list = PDL_VIEWS['prompt.rules'].blocks[1].blocks.find(block => block.type === 'list');
@@ -11916,7 +11984,9 @@ test('core pages fold instructional copy into help tips, keep section heads vali
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
-  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  nav.run('render = () => {};');
+  openConsoleAddress(nav, 'rules');
+  await flushConsolePromises();
   assert.equal(nav.run("VM['plugin:prompt/rules']().stage.help"), '新会话首轮前注入 (session.init)');
   assert.equal(nav.run("'when' in VM['plugin:prompt/rules']().stage || 'code' in VM['plugin:prompt/rules']().stage"), false);
   assert.equal(nav.run("dialogOf({ kind: 'hlClients' }).help"), tZh('t:hl.pdl.s137'));

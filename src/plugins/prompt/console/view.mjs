@@ -2,13 +2,14 @@ export default function (ui) {
   let hooks = null;
   let startInput = null;
   let stage = 0;
-  let attempted = false;
+  let visible = false;
   let reading = null;
   const personaReads = new WeakMap();
 
-  function refresh(force = false) {
-    if (ui.signal.aborted || (reading && !force)) return reading;
-    attempted = true;
+  function refresh() {
+    if (ui.signal.aborted || !ui.shown('rules')) return;
+    const hadHooks = !!hooks;
+    hooks = null;
     const next = Promise.all([
       ui.request('GET', '/api/hooks'),
       ui.request('GET', '/api/instances/start-input'),
@@ -24,11 +25,11 @@ export default function (ui) {
       if (reading === done) reading = null;
     });
     reading = done;
+    if (hadHooks) ui.drawSoon();
     return done;
   }
 
   function rules() {
-    if (!attempted) refresh();
     if (!hooks) return { flow: [], stage: null };
     const points = hooks;
     const cur = points[stage] || points[0];
@@ -73,7 +74,7 @@ export default function (ui) {
       const form = ui.dialogState();
       ui.request('GET', '/api/prompts/persona?member=' + encodeURIComponent(context.member.id)).then(function (persona) {
         if (ui.signal.aborted || !persona) return;
-        const visible = ui.dialogState() === form;
+        const visible = !!form && ui.dialogState() === form;
         if (visible) ui.syncDialog();
         fields.push({
           id: 'hl-m-persona',
@@ -89,7 +90,7 @@ export default function (ui) {
         });
         if (visible) ui.render();
       }, function (error) {
-        if (ui.dialogState() === form && !ui.signal.aborted) ui.fail(error);
+        if (!!form && ui.dialogState() === form && !ui.signal.aborted) ui.fail(error);
       });
     }
     return fields;
@@ -108,11 +109,20 @@ export default function (ui) {
       hookAction(d) {
         const p = hooks?.[stage] || hooks?.[0];
         const x = p && p.by[+d.i];
-        return ui.config.runAction(x && (x.actions || [])[0], function () { return refresh(true); }, ui.dialog);
+        return ui.config.runAction(x && (x.actions || [])[0], refresh, ui.dialog);
       },
     },
-    select(route) {
-      if (route === 'rules') return refresh();
+    update() {
+      const shown = ui.shown('rules');
+      if (visible === shown) return;
+      visible = shown;
+      if (shown) return refresh();
+      reading = null;
+      hooks = null;
+      startInput = null;
+    },
+    events: {
+      'plugin.changed': refresh,
     },
   };
 }
