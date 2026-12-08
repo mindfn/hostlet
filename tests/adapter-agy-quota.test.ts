@@ -277,15 +277,15 @@ test('agy rejects non-usage responses and keeps subprocess details out of errors
   }
 });
 
-test('agy shares overlapping normalized commands and reads each account again after completion or failure', async (t) => {
+test('agy probes each account again after completion or failure', async (t) => {
   const make = fakeAgy(t);
   const first = make('first', { output: usage([{ name: 'First', buckets: [{ window: '5h' }] }]) });
   const other = make('other', { output: usage([{ name: 'Other', buckets: [{ window: '5h' }] }], { status: undefined }) });
   const quota = makeQuota();
   const windows = [{ label: 'First · 5 小时' }];
   assert.deepEqual(await Promise.all([
-    quota(context(first.command)), quota(context(`  ${first.prefix}   'acp' `)), quota(context(other.command)),
-  ]), [windows, windows, [{ label: 'Other · 5 小时' }]]);
+    quota(context(first.command)), quota(context(other.command)),
+  ]), [windows, [{ label: 'Other · 5 小时' }]]);
   assert.deepEqual(first.calls().map(({ args }) => args), [['--version'], usageArgs]);
   assert.deepEqual(other.calls().map(({ args }) => args), [['--version'], usageArgs]);
 
@@ -293,7 +293,11 @@ test('agy shares overlapping normalized commands and reads each account again af
   await assert.rejects(quota(context(first.command)), unavailable);
   first.configure({});
   assert.deepEqual(await quota(context(first.command)), []);
-  assert.deepEqual(first.calls().map(({ args }) => args), [['--version'], usageArgs, ['--version'], usageArgs, ['--version'], usageArgs]);
+  assert.deepEqual(first.calls().map(({ args }) => args), [
+    ['--version'], usageArgs,
+    ['--version'], usageArgs,
+    ['--version'], usageArgs,
+  ]);
 });
 
 function running(pid: number) {
@@ -351,6 +355,10 @@ test('the host advertises Gemini quota and returns windows or an empty array for
 
     const key = await host.host.runtime.get('entry').invoke('keys.save', { name: 'Fixture', protocol: 'gemini', apiKey: 'fixture-key' }) as { id: string };
     const member = host.members.save({ name: 'Gemini login', adapter: 'agy', options: { command: fake.command } });
+    const equivalent = host.members.save({
+      name: 'Gemini equivalent', adapter: 'agy',
+      options: { command: `  ${fake.prefix}   'acp' `, model: 'display-only-model' },
+    });
     const keyed = host.members.save({ name: 'Gemini key', adapter: 'agy', key: key.id, options: { command: fake.command } });
     const quota = (member: string) => fetch(`${url}/api/adapters/agy/quota?member=${encodeURIComponent(member)}`);
 
@@ -361,6 +369,15 @@ test('the host advertises Gemini quota and returns windows or an empty array for
     assert.equal(empty.status, 200);
     assert.deepEqual(await empty.json(), []);
     assert.deepEqual(fake.calls().map(({ args }) => args), [['--version'], usageArgs]);
+
+    const entry = host.host.runtime.get('entry');
+    const before = fake.calls().length;
+    const expected = [{ label: 'Gemini Models · 5 小时', usedPercent: 0 }];
+    assert.deepEqual(await Promise.all([
+      entry.invoke('members.adapter_quota', { name: 'agy', member: member.id, fresh: true }),
+      entry.invoke('members.adapter_quota', { name: 'agy', member: equivalent.id, fresh: true }),
+    ]), [expected, expected]);
+    assert.equal(fake.calls().length, before + 2, 'equivalent effective commands join one entry-level refresh and ignore display-only options');
   } finally {
     await host.close();
   }

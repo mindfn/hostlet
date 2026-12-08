@@ -129,23 +129,18 @@ async function readQuota([command, ...prefix]: AgyCommand, timeoutMs: number, te
 }
 
 // `agy -p /usage` takes about 8.5 s against the service (measured 2026-11-29 on 1.5.16).
+export const agyQuotaOptionsKey = (options: Record<string, unknown>) => commandLine(options.command, 'agy acp');
+
 export function createAgyQuota(temporary: (purpose: string) => TempDirectory, timeoutMs = agyCommandTimeoutMs) {
-  const inFlight = new Map<string, Promise<QuotaWindow[]>>();
   return async function quota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
     if (ctx?.key) return [];
-    const [command, ...args] = commandLine(ctx?.options?.command, 'agy acp');
+    const [command, ...args] = agyQuotaOptionsKey(ctx?.options ?? {});
     if (args.length && args.at(-1) !== 'acp') return [];
     if (args.some((arg) => {
       const flag = arg.split('=', 1)[0];
       return incompatibleOptions.has(flag) || (flag.startsWith('-') && incompatibleOptions.has(`-${flag}`));
     })) return [];
     const target: AgyCommand = [command, ...args.slice(0, -1), ...agyAccountArgs(ctx?.env)];
-    const env = quotaEnvironment(ctx);
-    const id = JSON.stringify([target, Object.entries(env ?? {}).sort()]);
-    const running = inFlight.get(id);
-    if (running) return running;
-    const probe = readQuota(target, timeoutMs, temporary, env).finally(() => inFlight.delete(id));
-    inFlight.set(id, probe);
-    return probe;
+    return readQuota(target, timeoutMs, temporary, quotaEnvironment(ctx));
   };
 }

@@ -773,7 +773,7 @@ test('profiles.write enforces every validation rule, version conflicts, history 
   }
 });
 
-test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota checks, and rotation', async () => {
+test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota checks, and rotation', async (tc) => {
   // Custom adapters with controllable quota responses.
   let lowQuota = false;
   const makeQuotaAdapter = (title: string, used: () => number | null): Adapter => ({
@@ -819,6 +819,11 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
     const geminiUnknown = t.members.save({ name: 'Wasat', handle: 'wasat', adapter: 'q-unknown' });
 
     const now = Date.now();
+    const checkAt = async (at: number) => {
+      // The wakeup policy and the entry quota cache observe the same elapsed time.
+      const clock = tc.mock.method(Date, 'now', () => at);
+      try { return await mp.checkWakeup(at); } finally { clock.mock.restore(); }
+    };
     // Seed turns so each member has a known actual model & family.
     const msgGpt = t.messages.publish({ topicId: workTopic.id, from: { kind: 'member', id: gptUser.id }, content: 'gpt work' });
     seedTurn(t, { id: 'w_t1', topicId: workTopic.id, memberId: gptUser.id, replyId: msgGpt.id, model: 'gpt-6.2-sol', startedAt: now - 10_000, endedAt: now - 9000, client: 'q-ok' });
@@ -869,14 +874,14 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
     await recordJudgeObs(claudeOk, 'claude-opus-5-5', planIds[0], '单判断人 1');
     await recordJudgeObs(claudeOk, 'claude-opus-5-5', planIds[1], '单判断人 2');
     await recordJudgeObs(claudeOk, 'claude-opus-5-5', undefined, '无工作项 3');
-    const rUnwritable = await mp.checkWakeup(now + 1000);
+    const rUnwritable = await checkAt(now + 1000);
     assert.equal(rUnwritable.woke.length, 0);
 
     // Adding a 2nd cross-family judge on a distinct workId makes first-ever caution writable -> wakes immediately!
     const obsCross = await recordJudgeObs(geminiUnknown, 'gemini-4-neon', planIds[2], '证据 3');
 
     // Known-sufficient quota (claudeOk) should be preferred over unknown quota (geminiUnknown)!
-    const r3 = await mp.checkWakeup(now + 2000);
+    const r3 = await checkAt(now + 2000);
     assert.equal(r3.woke.length, 1);
     assert.equal(r3.woke[0]!.model, 'gpt-6.2-sol');
     assert.equal(r3.woke[0]!.memberId, claudeOk.id);
@@ -888,20 +893,20 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
     assert.ok(obsCross.id);
 
     // Within 24h cooldown -> deferred, no second wakeup.
-    const rCooldown = await mp.checkWakeup(now + 2 * HOUR);
+    const rCooldown = await checkAt(now + 2 * HOUR);
     assert.equal(rCooldown.woke.length, 0);
     assert.ok(rCooldown.deferred.includes('gpt-6.2-sol'));
 
     // After 24h cooldown, if claudeOk has low quota (>= 90%), skip claudeOk and pick geminiUnknown!
     lowQuota = true;
-    const rAfterCooldown = await mp.checkWakeup(now + 25 * HOUR);
+    const rAfterCooldown = await checkAt(now + 25 * HOUR);
     assert.equal(rAfterCooldown.woke.length, 1);
     assert.equal(rAfterCooldown.woke[0]!.memberId, geminiUnknown.id);
 
     // If ALL cross-family members are unavailable (disable geminiUnknown, keep claudeOk low quota),
     // MUST defer and NEVER fall back to same-family gptUser!
     t.members.save({ ...geminiUnknown, enabled: false });
-    const rNoCross = await mp.checkWakeup(now + 50 * HOUR);
+    const rNoCross = await checkAt(now + 50 * HOUR);
     assert.equal(rNoCross.woke.length, 0);
     assert.ok(rNoCross.deferred.includes('gpt-6.2-sol'));
 
@@ -914,7 +919,7 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
       baseVersion: 1,
       lines: { strengths: [], cautions: [], review: [{ text: '同系补充自述', evidence: [] }] },
     }, { member: gptUser, topicId: profileTopic.id });
-    const rAfterSelfWrite = await mp.checkWakeup(now + 75 * HOUR);
+    const rAfterSelfWrite = await checkAt(now + 75 * HOUR);
     assert.equal(rAfterSelfWrite.woke.length, 1, 'same-family self-description must not suppress pending cross-family evidence');
 
     // 2. Cross-family reviewer inspects the same batch and intentionally keeps cautions empty ->
@@ -927,7 +932,7 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
       notice: rAfterSelfWrite.woke[0]!.messageId,
       lines: { strengths: [], cautions: [], review: [{ text: '跨系已审，暂不落注意', evidence: [] }] },
     }, { member: claudeOk, topicId: profileTopic.id });
-    const rNoRepeat = await mp.checkWakeup(now + 100 * HOUR);
+    const rNoRepeat = await checkAt(now + 100 * HOUR);
     assert.equal(rNoRepeat.woke.length, 0, 'already-reviewed empty write must not re-wake on the same batch after 24h');
 
     // Regression (Finding 2 end-to-end): 21 highlights where the 2nd judge's only observation is the oldest (#21).
@@ -953,7 +958,7 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
     for (let i = 1; i < 21; i++) {
       newestJudge1 = await recordHighlight(claudeOk, 'claude-opus-5-5', highlightPlans[i]!, `第一位判断人亮点 ${i}`);
     }
-    const r21 = await mp.checkWakeup(now + 125 * HOUR);
+    const r21 = await checkAt(now + 125 * HOUR);
     assert.equal(r21.woke.length, 1);
     const wakeMsg21 = t.messages.get(r21.woke[0]!.messageId)!;
     assert.match(wakeMsg21.content, /以下展示 20 条并已保留达标所需的跨系列证据组合/);

@@ -251,6 +251,8 @@ declare module '../runtime/runtime.ts' {
     'session.ended': { topicId: string; memberId: string; sessionId: string; reason: SessionEndReason; adapter?: string; at: number };
     /** A credential changed in place (edited, removed, logged in or out): what resolves for its id is different now. */
     'key.changed': { id: string };
+    /** The active registration of this adapter changed. */
+    'adapter.changed': { name: string };
   }
   interface Hooks {
     /** Pure, read-only static prompt segments for a session; joined in order and hashed into the `prompt` fingerprint. */
@@ -636,6 +638,59 @@ export const instancesPlugin = (home: Home): Plugin => ({
       if (!adapter) throw new Error(`成员 ${member.name} 用的适配器 ${member.adapter} 没有加载`);
       if (!adapter.sessions) throw new Error(`${adapter.title} 不能列出它已有的会话，外面开的会话接不进来`);
       return { member, adapter };
+    };
+
+    interface QuotaTarget {
+      adapter: Adapter;
+      /** The credential reference selected directly or by the member. */
+      credential?: string;
+      options?: Record<string, unknown>;
+      memberEnv?: NodeJS.ProcessEnv;
+      redactions: string[];
+      memberSupplied: boolean;
+    }
+
+    /** Synchronously resolve the stable target of a quota read. Resolving the credential itself stays in the run. */
+    const quotaTarget = ({ name, member, key: credential }: { name: string; member?: string; key?: string }): QuotaTarget => {
+      const adapter = adapterOf(name);
+      if (!adapter?.quota) throw new HttpError(404, '这个适配器不提供额度');
+      if (member !== undefined && credential !== undefined) throw new HttpError(400, '请选择成员或凭据中的一个');
+      const found = member === undefined ? undefined : members.resolve(member);
+      if (member !== undefined) {
+        if (found?.kind !== 'agent') throw new HttpError(404, '没有这个成员');
+        if (found.adapter !== name) throw new HttpError(400, '这个成员使用的适配器与请求不一致');
+      }
+      let memberEnv: NodeJS.ProcessEnv | undefined;
+      let redactions: string[] = [];
+      if (found?.env) {
+        try {
+          const resolved = config.resolveMemberEnv(found.env);
+          memberEnv = resolved.env;
+          redactions = resolved.redactions;
+        } catch (error) {
+          throw new HttpError(400, errorText(error));
+        }
+      }
+      const selected = credential ?? found?.key;
+      return {
+        adapter,
+        ...(selected !== undefined ? { credential: selected } : {}),
+        ...(found ? { options: found.options } : {}),
+        ...(memberEnv ? { memberEnv } : {}),
+        redactions,
+        memberSupplied: member !== undefined,
+      };
+    };
+
+    const quotaCacheKey = (args: { name: string; member?: string; key?: string }): string => {
+      const target = quotaTarget(args);
+      const options = target.options ?? {};
+      const probeOptions = target.adapter.quotaOptionsKey?.(options) ?? options;
+      // Member variables can select a login even when the adapter does not list them. Variables merely repeating
+      // the process environment do not fragment the identity.
+      const env = Object.fromEntries(Object.entries(target.memberEnv ?? {})
+        .filter(([name, value]) => value !== process.env[name]));
+      return digest([args.name, target.credential ?? null, probeOptions, env]);
     };
 
     /** The key a member names, for its client; a member naming a key that is gone is not started without it. */
@@ -1042,6 +1097,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const registration = { adapter };
         stack.push(registration);
         adapters.set(name, stack);
+        ctx.runtime.emit('adapter.changed', { name });
         if (replacing) void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器已替换' });
         return async () => {
           const index = stack.indexOf(registration);
@@ -1049,7 +1105,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
           const active = index === stack.length - 1;
           stack.splice(index, 1);
           if (!stack.length) adapters.delete(name);
-          if (active) void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器被卸载' });
+          if (active) {
+            ctx.runtime.emit('adapter.changed', { name });
+            void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器被卸载' });
+          }
         };
       },
       adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
@@ -1372,36 +1431,31 @@ export const instancesPlugin = (home: Home): Plugin => ({
         key: { type: 'string', description: '从密钥页按指定凭据查询' },
       }, ['name']),
       http: ['GET', '/api/adapters/:name/quota'], agent: true,
+      cache: {
+        ttlMs: 60_000,
+        staleWhileRevalidate: 60_000,
+        invalidateOn: ['key.changed', 'members.changed', 'adapter.changed', 'plugin.changed'],
+        key: (args) => quotaCacheKey(args),
+      },
       async run({ name, member, key }) {
-        const adapter = instances.adapters().find((a) => a.name === name)?.adapter;
-        if (!adapter?.quota) throw new HttpError(404, '这个适配器不提供额度');
-        if (member && key) throw new HttpError(400, '请选择成员或凭据中的一个');
+        const target = quotaTarget({ name, member, key });
+        const { adapter } = target;
         let quota: QuotaContext | undefined;
-        let redactions: string[] = [];
-        if (member !== undefined) {
-          const found = member.startsWith('@') ? members.list().find((one) => one.handle === member.slice(1)) : members.get(member);
-          if (found?.kind !== 'agent') throw new HttpError(404, '没有这个成员');
-          if (found.adapter !== name) throw new HttpError(400, '这个成员使用的适配器与请求不一致');
-          let memberEnv: NodeJS.ProcessEnv | undefined;
-          if (found.env) {
-            try {
-              const resolved = config.resolveMemberEnv(found.env);
-              memberEnv = resolved.env;
-              redactions = resolved.redactions;
-            } catch (error) {
-              throw new HttpError(400, errorText(error));
-            }
-          }
-          quota = { ...await keyOf(name, found.key, 'quota'), options: found.options, ...(memberEnv && { memberEnv }) };
-        } else if (key) quota = await keyOf(name, key, 'quota');
+        if (target.memberSupplied) {
+          quota = {
+            ...await keyOf(name, target.credential, 'quota'),
+            options: target.options,
+            ...(target.memberEnv && { memberEnv: target.memberEnv }),
+          };
+        } else if (target.credential) quota = await keyOf(name, target.credential, 'quota');
         try {
-          return await (quota ? adapter.quota(quota) : adapter.quota());
+          return await (quota ? adapter.quota!(quota) : adapter.quota!());
         } catch (error) {
           const accountValues = (adapter.quotaAccountEnv ?? []).flatMap((name) => {
             const value = quota?.env?.[name] ?? quota?.memberEnv?.[name];
             return value ? [value] : [];
           });
-          const message = redactText(errorText(error), [...redactions, ...accountValues]);
+          const message = redactText(errorText(error), [...target.redactions, ...accountValues]);
           const apiKey = quota?.key?.apiKey;
           throw new HttpError(400, apiKey ? message.replaceAll(apiKey, '[已隐藏]') : message);
         }

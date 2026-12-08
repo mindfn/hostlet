@@ -455,7 +455,7 @@ function hlRunQuotaRead(member, force) {
   hlDrawSoon();
   const account = 'loggedIn' in member;
   const path = '/api/adapters/' + encodeURIComponent(member.adapter) + '/quota?' + (account ? 'key=' : 'member=') + encodeURIComponent(member.id);
-  return hlFetch('GET', path).catch(function () { return []; }).then(function (windows) {
+  return hlFetch('GET', path + (force ? '&fresh=true' : '')).catch(function () { return []; }).then(function (windows) {
     const current = account ? HLP.keys.find(function (item) { return item.id === member.id; }) : hlMember(member.id);
     if (HL_RUN_QUOTAS.get(member.id) !== entry) return;
     if (!current || hlRunQuotaFingerprint(current) !== fingerprint) { HL_RUN_QUOTAS.delete(member.id); return; }

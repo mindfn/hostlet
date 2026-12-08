@@ -456,6 +456,7 @@ export const claudeAdapter: Adapter = {
   detect: () => detectCommand('claude', { firstLine, onPath }),
   command: 'claude',
   quotaAccountEnv: ['CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE', 'ANTHROPIC_BASE_URL', ...Object.keys(CLAUDE_CLEAN_AUTH_ENV)],
+  quotaOptionsKey: (options) => commandLine(options.command, 'claude'),
   skillsDir: '.claude/skills',
   protocols: ['anthropic'],
   account: {

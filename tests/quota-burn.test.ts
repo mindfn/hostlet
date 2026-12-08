@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { commandLine } from '@hostlet/adapter-kit';
 import type { Plugin, QuotaContext } from 'hostlet/sdk';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import {
@@ -391,6 +392,10 @@ function burnFixture(state: BurnState): Plugin {
         title: 'Burn Fixture',
         command: 'burnfix',
         quotaAccountEnv: ['PROFILE'],
+        quotaOptionsKey: (options) => ({
+          command: commandLine(options.command, 'burnfix'),
+          ...(options.mode !== undefined ? { mode: options.mode } : {}),
+        }),
         account: {
           env: (dir) => ({ PROFILE: dir }),
           login: [process.execPath, '-e', ''],
@@ -636,4 +641,102 @@ test('keys quota burn compares Hostlet usage only at client scope and refuses mu
   }
   assert.equal(multi.externalConsumption, 'cannot_isolate');
   await h.close();
+});
+
+test('adapter quota cache shares stable account identities and invalidates on member and credential changes', async (t) => {
+  const state: BurnState = { calls: [] };
+  const h = await testHost(undefined, [burnFixture(state)]);
+  t.after(() => h.close());
+  process.env.BURNFIX_BASE_PROFILE = '/base';
+  t.after(() => { delete process.env.BURNFIX_BASE_PROFILE; });
+  const entry = h.host.runtime.get('entry');
+  const quota = (args: Record<string, unknown>) => entry.invoke('members.adapter_quota', args);
+  const httpQuota = async (member: string) => {
+    const response = await fetch(`${h.host.url}/api/adapters/burnfix/quota?member=${encodeURIComponent(member)}`);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const calls = () => state.calls.length;
+
+  const keyA = await addKey(h.host.url);
+  const keyB = await addKey(h.host.url);
+  const keyRemove = await addKey(h.host.url);
+  const keyedA = h.members.save({ name: 'Keyed A', adapter: 'burnfix', key: keyA, options: { command: 'burnfix', display: 'a' } });
+  const keyedB = h.members.save({ name: 'Keyed B', adapter: 'burnfix', key: keyA, options: { command: ' "burnfix" ', display: 'b' } });
+  const keyedEnv = h.members.save({ name: 'Keyed env', adapter: 'burnfix', key: keyA, env: { EXTRA_SELECTOR: 'different' } });
+  const localBase = h.members.save({ name: 'Local base', adapter: 'burnfix' });
+  const localRepeat = h.members.save({ name: 'Local repeat', adapter: 'burnfix', env: { BURNFIX_BASE_PROFILE: '/base' } });
+  const localSame = h.members.save({ name: 'Local same', adapter: 'burnfix', env: { PROFILE: '/same' } });
+  const localSameAlias = h.members.save({ name: 'Local same alias', adapter: 'burnfix', options: { command: ' "burnfix" ', display: 'ignored' }, env: { PROFILE: '/same' } });
+  const localOther = h.members.save({ name: 'Local other', adapter: 'burnfix', env: { PROFILE: '/other' } });
+  const localCommand = h.members.save({ name: 'Local command', adapter: 'burnfix', options: { command: 'burnfix other' }, env: { PROFILE: '/same' } });
+
+  let at = calls();
+  await httpQuota(keyedA.id);
+  assert.equal(calls(), at + 1);
+  await quota({ name: 'burnfix', member: keyedB.id });
+  await quota({ name: 'burnfix', key: keyA });
+  assert.equal(calls(), at + 1, 'distinct members and a direct key read share the same managed credential identity');
+
+  await quota({ name: 'burnfix', member: keyedEnv.id });
+  assert.equal(calls(), at + 2, 'a member environment override selects another cache identity');
+  await quota({ name: 'burnfix', key: keyB });
+  assert.equal(calls(), at + 3, 'another credential is another cache identity');
+
+  at = calls();
+  await httpQuota(localBase.id);
+  await quota({ name: 'burnfix', member: localRepeat.id });
+  assert.equal(calls(), at + 1, 'explicitly repeating the process environment does not fragment a local login');
+
+  at = calls();
+  await httpQuota(localSame.id);
+  await quota({ name: 'burnfix', member: localSameAlias.id });
+  assert.equal(calls(), at + 1, 'equivalent local command and environment contexts share one identity');
+  await quota({ name: 'burnfix', member: localOther.id });
+  assert.equal(calls(), at + 2, 'a different overriding login environment does not share it');
+  await quota({ name: 'burnfix', member: localCommand.id });
+  assert.equal(calls(), at + 3, 'a different effective command does not share it');
+
+  at = calls();
+  h.members.save({ name: 'Unrelated echo', adapter: 'echo' });
+  await quota({ name: 'burnfix', key: keyA });
+  assert.equal(calls(), at + 1, 'saving a member invalidates even an unchanged cached identity');
+
+  at = calls();
+  h.members.save({ id: keyedB.id, key: keyB });
+  await quota({ name: 'burnfix', key: keyA });
+  assert.equal(calls(), at + 1, 'rebinding a member invalidates unrelated cached reads for that adapter state');
+
+  at = calls();
+  await quota({ name: 'burnfix', key: keyB });
+  assert.equal(calls(), at + 1);
+  await entry.invoke('keys.save', { id: keyB, apiKey: 'changed-secret' });
+  await quota({ name: 'burnfix', key: keyB });
+  assert.equal(calls(), at + 2, 'mutating a credential invalidates its cached quota');
+  assert.equal(state.calls.at(-1)?.key?.apiKey, 'changed-secret');
+
+  at = calls();
+  await quota({ name: 'burnfix', key: keyRemove });
+  assert.equal(calls(), at + 1);
+  await entry.invoke('keys.remove', { id: keyRemove });
+  await assert.rejects(quota({ name: 'burnfix', key: keyRemove }), /所选密钥或账号不在了/);
+  assert.equal(calls(), at + 1, 'removing a credential invalidates instead of serving its deleted identity');
+
+  at = calls();
+  const manual = await entry.invoke('keys.quota_sample', {}) as { sampledAccounts: number };
+  assert.ok(manual.sampledAccounts > 0);
+  assert.ok(calls() > at, 'a manual sample forces real provider reads even when ordinary results are warm');
+  at = calls();
+  await quota({ name: 'burnfix', member: keyedA.id });
+  assert.equal(calls(), at, 'the member read after a manual sample hits the snapshot it backfilled');
+
+  const tasks = await entry.invoke('schedule.tasks', {}) as { id: string; key?: string }[];
+  const scheduled = tasks.find((task) => task.key === 'keys.quota_sample');
+  assert.ok(scheduled, 'the quota sampler schedule is registered');
+  at = calls();
+  await entry.invoke('schedule.run', { id: scheduled.id });
+  assert.ok(calls() > at, 'a scheduled sample also forces real provider reads');
+  at = calls();
+  await quota({ name: 'burnfix', member: keyedA.id });
+  assert.equal(calls(), at, 'the member read after a scheduled sample hits the snapshot it backfilled');
 });
