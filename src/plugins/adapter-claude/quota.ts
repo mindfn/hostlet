@@ -82,20 +82,11 @@ async function probe([command, ...before]: string[], env?: NodeJS.ProcessEnv): P
   }
 }
 
-const pending = new Map<string, Promise<QuotaWindow[]>>();
-
 /**
  * Claude Code reports the subscription's windows only with a model response (`rate_limit_event` in stream-json), so
  * a read is one minimal turn under the member's login. An API key is billed per token and has no windows.
  */
 export function claudeQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
   if (ctx?.key) return Promise.resolve([]);
-  const target = commandLine(ctx?.options?.command, 'claude');
-  const env = quotaEnvironment(ctx);
-  const id = JSON.stringify([target, Object.entries(env ?? {}).sort()]);
-  const running = pending.get(id);
-  if (running) return running;
-  const request = probe(target, env).finally(() => pending.delete(id));
-  pending.set(id, request);
-  return request;
+  return probe(commandLine(ctx?.options?.command, 'claude'), quotaEnvironment(ctx));
 }

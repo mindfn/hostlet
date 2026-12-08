@@ -82,13 +82,16 @@ export default function keysPlugin(home: Home): Plugin {
         return directories.forRemoval(account, list().filter((item) => 'adapter' in item), expected);
       }
       function unregister(id: string) {
+        const all = list();
+        const rest = all.filter((item) => item.id !== id);
         clearSecret(id);
-        writeJson(listFile, list().filter((item) => item.id !== id));
+        writeJson(listFile, rest);
         const tiers = readTiers();
         if (id in tiers) {
           delete tiers[id];
           writeTiers(tiers);
         }
+        if (rest.length !== all.length) ctx.runtime.emit('key.changed', { id });
       }
       const tiersFile = home.path('plugins', 'keys', 'account-tiers.json');
       const readTiers = () => readJson<Record<string, string>>(tiersFile, {});
@@ -495,11 +498,11 @@ export default function keysPlugin(home: Home): Plugin {
                 const client = clientOf(target.account);
                 const signed = await accountSignedIn(target.account, client, dir(target.account));
                 if (signed !== true) return { target, windows: [] };
-                const windows = await entry.invoke('members.adapter_quota', { name: target.adapter, key: target.account.id });
+                const windows = await entry.invoke('members.adapter_quota', { name: target.adapter, key: target.account.id, fresh: true });
                 return { target, windows };
               }
               if (!target.rep) return { target, windows: [] };
-              const windows = await entry.invoke('members.adapter_quota', { name: target.adapter, member: target.rep });
+              const windows = await entry.invoke('members.adapter_quota', { name: target.adapter, member: target.rep, fresh: true });
               return { target, windows };
             } catch (error) {
               return { target, error: errorText(error) };

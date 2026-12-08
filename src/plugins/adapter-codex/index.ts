@@ -616,8 +616,6 @@ function modelControls(models: CodexModel[], catalogError: boolean) {
   return { fields, allowed };
 }
 
-const quotaInFlight = new Map<string, Promise<QuotaWindow[]>>();
-
 interface RateLimitWindow {
   windowDurationMins?: unknown;
   usedPercent?: unknown;
@@ -750,15 +748,10 @@ export const codexAdapter: Adapter = {
       { key: 'sandbox', label: '沙箱', kind: 'select' as const, default: 'workspace-write', options: [{ value: 'read-only', label: '只读' }, { value: 'workspace-write', label: '可写项目目录' }, { value: 'danger-full-access', label: '不限制' }] },
     ];
   },
+  quotaOptionsKey: (options) => commandLine(options.command, COMMAND),
   async quota(ctx?: QuotaContext) {
     if (ctx?.key) return [];
-    const command = commandLine(ctx?.options?.command, COMMAND);
-    const id = JSON.stringify([command, ctx?.env && Object.entries(ctx.env).sort(), Object.entries(ctx?.memberEnv ?? {}).sort()]);
-    const running = quotaInFlight.get(id);
-    if (running) return running;
-    const probe = readQuota(command, ctx?.env, ctx?.memberEnv).finally(() => quotaInFlight.delete(id));
-    quotaInFlight.set(id, probe);
-    return probe;
+    return readQuota(commandLine(ctx?.options?.command, COMMAND), ctx?.env, ctx?.memberEnv);
   },
   applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
   open,

@@ -2,7 +2,7 @@ import { createReadStream, existsSync, readFileSync, realpathSync, statSync } fr
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { hostname, networkInterfaces } from 'node:os';
 import { extname, join, normalize, sep } from 'node:path';
-import type { Disposer, Plugin } from '../runtime/runtime.ts';
+import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
 import type { Home } from './home.ts';
 import { OWNER_ID } from './members.ts';
 import type { LText } from './i18n.ts';
@@ -10,6 +10,7 @@ import { check, httpArgs, memberArgs, object, openapi, type FromSchema, type Htt
 import { prepareInputs } from './approval-inputs.ts';
 import type { ApprovalInput, FillRequest, Member, SignField, Topic } from './types.ts';
 import { errorText, log } from './util.ts';
+import { createReadCache } from './read-cache.ts';
 
 export interface Request {
   params: Record<string, string>;
@@ -161,6 +162,17 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
   named?: true;
   /** It is a tool of this group too, under this name: whoever serves members their tools makes it from this declaration. */
   tool?: { server: string; name: string; plugin?: string; eager?: boolean };
+  /**
+   * Read-only successful responses may be shared under this key. The key is computed synchronously after access and
+   * argument validation; equal keys promise equivalent JSON results for both callers, including topic or member where relevant.
+   */
+  cache?: {
+    ttlMs: number;
+    key(args: OpInput<I>, caller: Caller): string;
+    invalidateOn?: readonly (keyof Events & string)[];
+    /** Additional milliseconds an expired value may be served while one refresh runs. */
+    staleWhileRevalidate?: number;
+  };
   /** The one implementation. A plain `Error` it throws is "this cannot be done now", said in words. */
   run(args: OpInput<I>, caller: Caller): unknown;
   /** How the result is said to a member. Without it a member is given the result as JSON. */
@@ -744,10 +756,48 @@ export function entryPlugin(home: Home): Plugin {
       const registerOp = <const I extends Schema = Schema>(decl: Op<I>, owner?: OpOwner): Disposer => {
         if (!/^[a-z_][a-z0-9_]*\.[a-z_]+$/.test(decl.name)) throw new Error(`an operation is named group.name: ${decl.name}`);
         if (table.has(decl.name)) throw new Error(`operation already declared: ${decl.name}`);
-        const op: DeclaredOp = { ...(decl as unknown as Op), input: decl.input ?? object() };
+        if (decl.cache) {
+          if (decl.http[0] !== 'GET') throw new Error(`a cached operation must use GET: ${decl.name}`);
+          if (decl.input?.properties && Object.hasOwn(decl.input.properties, 'fresh')) {
+            throw new Error(`a cached operation cannot declare fresh itself: ${decl.name}`);
+          }
+          if (!Number.isFinite(decl.cache.ttlMs) || decl.cache.ttlMs <= 0) throw new Error(`cache ttlMs must be positive and finite: ${decl.name}`);
+          const swr = decl.cache.staleWhileRevalidate ?? 0;
+          if (!Number.isFinite(swr) || swr < 0) throw new Error(`cache staleWhileRevalidate must be nonnegative and finite: ${decl.name}`);
+        }
+        const declaredInput = decl.input ?? object();
+        const input = decl.cache ? {
+          ...declaredInput,
+          properties: {
+            ...(declaredInput.properties ?? {}),
+            fresh: { type: 'boolean' as const, description: '强制重新查询并更新缓存；同一对象正在刷新时等待该次结果。' },
+          },
+        } : declaredInput;
+        const op: DeclaredOp = { ...(decl as unknown as Op), input };
         Object.defineProperty(op, 'plugin', {
           value: owner?.core === false ? owner.plugin : undefined, configurable: false, enumerable: false, writable: false,
         });
+        const subscriptions: Disposer[] = [];
+        if (decl.cache) {
+          const declaration = decl.cache;
+          const memo = createReadCache({ ttlMs: declaration.ttlMs, staleWhileRevalidate: declaration.staleWhileRevalidate ?? 0 });
+          const originalRun = op.run;
+          op.run = (full: unknown, caller: Caller) => {
+            const { fresh, ...args } = full as Record<string, unknown>;
+            const id = declaration.key(args as OpInput<I>, caller);
+            return memo.read(id, fresh === true, () => originalRun.call(op, args as OpInput<I>, caller));
+          };
+          const normalize = op.normalize;
+          if (normalize) {
+            op.normalize = (full: unknown, caller: Caller, inputs?: readonly ApprovalInput[]) => {
+              const { fresh, ...args } = full as Record<string, unknown>;
+              const normalized = normalize.call(op, args as OpInput<I>, caller, inputs) as Record<string, unknown>;
+              return fresh === undefined ? normalized : { ...normalized, fresh };
+            };
+          }
+          subscriptions.push(() => memo.clear());
+          for (const event of declaration.invalidateOn ?? []) subscriptions.push(ctx.runtime._listen(event, memo.clear));
+        }
         table.set(op.name, op);
         if (owner) opOwners.set(op.name, owner);
         const [method, pattern] = op.http;
@@ -769,6 +819,7 @@ export function entryPlugin(home: Home): Plugin {
           table.delete(op.name);
           opOwners.delete(op.name);
           undo();
+          for (const dispose of subscriptions) void dispose();
         };
       };
       let currentOpOwner: OpOwner | undefined;
