@@ -13627,3 +13627,171 @@ test('out-of-order /api/config reads never overwrite newer parallel instant conf
   assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '7');
   assert.equal(nav.run("hlConfigField('settings', 'chat.floorTail').value"), '4');
 });
+
+test('failed later /api/config read still adopts an earlier successful snapshot in either completion order', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    render = () => {};
+    markDirty = () => {};
+    hlFail = (err) => { throw err; };
+    function makeBrowserConfig(browser) {
+      return {
+        groups: [{
+          scope: 'plugin:console',
+          title: 'Console',
+          fields: [{
+            key: 'browser',
+            kind: 'select',
+            label: '外部链接浏览器',
+            value: browser,
+            default: 'system',
+            managedBy: 'console.browser_set',
+            managedCall: { method: 'PUT', path: '/api/console/browser', key: 'browser' },
+            options: [
+              { value: 'system', label: '跟随系统' },
+              { value: 'com.google.Chrome', label: 'Google Chrome' },
+              { value: 'org.mozilla.firefox', label: 'Firefox' },
+            ],
+          }],
+        }],
+      };
+    }
+    hlConfigApply(makeBrowserConfig('system'));
+    const gets = [];
+    const puts = [];
+    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
+      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
+      else if (method === 'PUT' && path === '/api/console/browser') puts.push({ body, resolve, reject });
+      else resolve({});
+    });
+    const browserForm = () => cfModel({
+      scope: 'plugin:console',
+      stateKey: 'plugin:console:browser',
+      fields: hlConfigGroup('plugin:console').fields,
+    });
+    browserForm();
+
+    // Case A: managed write succeeds; later read (#2) rejects 503 BEFORE earlier read (#1) returns 200 Chrome.
+    CHANGES.cfSel({ target: { value: 'com.google.Chrome', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
+    puts.shift().resolve({ ok: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run('gets.length'), 1);
+  nav.run(`
+    const failedLater = hlConfigRefresh().catch((e) => ({ err: e.message }));
+    globalThis.__failedLater = failedLater;
+    // Later read fails first with 503
+    gets[1].reject(new Error('503 Service Unavailable'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  // Now earlier read returns 200 Chrome -> must be applied instead of inheriting the 503 rejection
+  nav.run(`gets[0].resolve(makeBrowserConfig('com.google.Chrome'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const afterCaseA = JSON.parse(nav.run(`JSON.stringify({
+    config: hlConfigField('plugin:console', 'browser').value,
+    row: browserForm().rows[0],
+    anySaving: pcfAnySaving(),
+  })`)) as any;
+  assert.equal(afterCaseA.config, 'com.google.Chrome');
+  assert.equal(afterCaseA.row.value, 'com.google.Chrome');
+  assert.equal(afterCaseA.row.saving, false);
+  assert.equal(afterCaseA.anySaving, false);
+
+  // Case B: earlier read resolves 200 Firefox WHILE later read is still pending, then later read fails 503.
+  nav.run(`
+    gets.length = 0;
+    const p1 = hlConfigRefresh();
+    const p2 = hlConfigRefresh().catch((e) => ({ err: e.message }));
+    globalThis.__caseB = { p1, p2 };
+    gets[0].resolve(makeBrowserConfig('org.mozilla.firefox'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run("hlConfigField('plugin:console', 'browser').value"), 'com.google.Chrome');
+  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
+  const caseBRes = await nav.run('globalThis.__caseB.p1.then((cfg) => cfg.groups[0].fields[0].value)');
+  assert.equal(caseBRes, 'org.mozilla.firefox');
+  assert.equal(nav.run("hlConfigField('plugin:console', 'browser').value"), 'org.mozilla.firefox');
+});
+
+test('formDraft drop during an in-flight batch save discards unsubmitted drafts while keeping active save tracking', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    render = () => {};
+    markDirty = () => {};
+    hlFail = (err) => { throw err; };
+    const makeCfg = (threshold, text) => ({
+      groups: [{
+        scope: 'plugin:prompt',
+        title: '提示词',
+        fields: [
+          { key: 'floorWarnAt', kind: 'number', label: '长楼提醒条数', value: threshold },
+          { key: 'floorWarnText', kind: 'string', label: '长楼提醒自定义文案', value: text },
+          { key: 'extra', kind: 'map', label: '附加项', value: {} },
+        ],
+      }],
+    });
+    hlConfigApply(makeCfg('25', ''));
+    const puts = [];
+    const gets = [];
+    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
+      if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
+      else if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
+      else resolve({});
+    });
+    const promptModel = () => cfModel(hlConfigGroup('plugin:prompt'));
+    promptModel();
+
+    // Edit threshold 25 -> 26 and submit batch save (held in flight).
+    INPUTS.cfIn({ target: { value: '26', dataset: { p: 'plugin:prompt', k: 'floorWarnAt' }, removeAttribute() {} } });
+    globalThis.__saveP = pcfSave('plugin:prompt');
+
+    // While threshold save is in flight, edit the unsubmitted text and map fields.
+    INPUTS.cfIn({ target: { value: '未提交的复核草稿', dataset: { p: 'plugin:prompt', k: 'floorWarnText' }, removeAttribute() {} } });
+    A.cfOp({ l: 'plugin:prompt|extra', op: 'add' });
+
+    // User navigates away and confirms "Discard".
+    DIRTY.find((d) => d.form === 'cf').drop();
+    const state = CF_STATES.get('plugin:prompt');
+    globalThis.__afterDrop = {
+      anySaving: pcfAnySaving(),
+      savingKeys: Array.from(state.savingKeys),
+      draft: Object.assign({}, state.draft),
+      hasMapDraft: state.mapRows.has('extra'),
+      sentBody: puts[0].body,
+    };
+  `);
+  const afterDrop = JSON.parse(nav.run('JSON.stringify(globalThis.__afterDrop)')) as any;
+  assert.equal(afterDrop.anySaving, true);
+  assert.deepEqual(afterDrop.savingKeys, ['floorWarnAt']);
+  assert.deepEqual(afterDrop.draft, { floorWarnAt: '26' });
+  assert.equal(afterDrop.hasMapDraft, false);
+  assert.deepEqual(afterDrop.sentBody, { scope: 'plugin:prompt', updates: { floorWarnAt: '26' } });
+
+  // Complete the in-flight save and refresh config.
+  nav.run(`puts.shift().resolve({ saved: true });`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  nav.run(`gets.shift().resolve(makeCfg('26', ''));`);
+  await nav.run('globalThis.__saveP');
+
+  const reopened = JSON.parse(nav.run(`JSON.stringify({
+    model: promptModel(),
+    anySaving: pcfAnySaving(),
+    draft: Object.assign({}, CF_STATES.get('plugin:prompt').draft),
+  })`)) as any;
+  assert.equal(reopened.anySaving, false);
+  assert.equal(reopened.model.dirty, false);
+  assert.equal(reopened.model.saving, false);
+  assert.deepEqual(reopened.draft, {});
+  assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').value, '26');
+  assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').saving, false);
+  assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnText').value, '');
+});

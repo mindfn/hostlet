@@ -82,8 +82,23 @@ formDraft('cf', {
   },
   drop: function () {
     CF_STATES.forEach(function (state, key) {
-      if (!pcfSaving(state)) CF_STATES.delete(key);
+      if (!pcfSaving(state)) {
+        CF_STATES.delete(key);
+        return;
+      }
+      Object.keys(state.draft || {}).forEach(function (fieldKey) {
+        if (!pcfSaving(state, fieldKey)) delete state.draft[fieldKey];
+      });
+      if (state.mapRows) {
+        Array.from(state.mapRows.keys()).forEach(function (fieldKey) {
+          if (!pcfSaving(state, fieldKey)) state.mapRows.delete(fieldKey);
+        });
+      }
+      Object.keys(state.errors || {}).forEach(function (errKey) {
+        if (!pcfSaving(state, errKey.split('#')[0])) delete state.errors[errKey];
+      });
     });
+    cfTouch();
   }
 });
 

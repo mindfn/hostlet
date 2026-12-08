@@ -248,18 +248,44 @@ function hlConfigApply(config) {
   }
 }
 let HL_CONFIG_READ = 0;
-let HL_CONFIG_PROMISE = null;
+let HL_CONFIG_APPLIED = 0;
+const HL_CONFIG_PENDING = new Map();
+function hlConfigNewerPending(read) {
+  let latest = null;
+  HL_CONFIG_PENDING.forEach(function (req, seq) {
+    if (seq > read && (!latest || seq > latest.seq)) latest = { seq: seq, req: req };
+  });
+  return latest;
+}
 function hlConfigRefresh() {
   const read = ++HL_CONFIG_READ;
   const req = hlFetch('GET', '/api/config').then(function (config) {
-    if (read !== HL_CONFIG_READ) return HL_CONFIG_PROMISE;
-    hlConfigApply(config);
-    return config;
+    HL_CONFIG_PENDING.delete(read);
+    const newer = hlConfigNewerPending(read);
+    if (newer) {
+      return newer.req.then(function (latest) {
+        return latest;
+      }, function () {
+        if (read > HL_CONFIG_APPLIED) {
+          HL_CONFIG_APPLIED = read;
+          hlConfigApply(config);
+        }
+        return HLP.config;
+      });
+    }
+    if (read > HL_CONFIG_APPLIED) {
+      HL_CONFIG_APPLIED = read;
+      hlConfigApply(config);
+    }
+    return HLP.config;
   }, function (error) {
-    if (read !== HL_CONFIG_READ) return HL_CONFIG_PROMISE;
+    HL_CONFIG_PENDING.delete(read);
+    const newer = hlConfigNewerPending(read);
+    if (newer) return newer.req;
+    if (HL_CONFIG_APPLIED > read) return HLP.config;
     throw error;
   });
-  HL_CONFIG_PROMISE = req;
+  HL_CONFIG_PENDING.set(read, req);
   return req;
 }
 let HL_APPROVAL_OPS_READ = 0;
@@ -1068,7 +1094,7 @@ function hlConnect() {
       if (HL.topic) hlParticipantsRead(HL.topic);
       if (d.scope === 'settings' && (!d.key || d.key === HL_TRASH_KEEP)) trashChanged();
       if (d.scope === 'settings' && (!d.key || d.key === 'approval.rules') && (S.route === 'approvals' || S.dialog?.kind === 'hlApprovalRule' || HLP.approvalOps)) hlApprovalOpsRead();
-    });
+    }, function () {});
   });
   on('plugin.changed', function () {
     hlConfigRefresh().then(hlDrawSoon, hlFail);
