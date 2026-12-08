@@ -16,7 +16,7 @@ export interface Child {
   /** End the child and what it started. `force` does not wait for it to finish on its own. */
   kill(force?: boolean): void;
   /** End a short-lived child tree and wait for its inherited stdio to close. */
-  stop(): Promise<void>;
+  stop(force?: boolean): Promise<void>;
   exited: Promise<{ code: number | null; signal: string | null; stderr: string }>;
 }
 
@@ -250,13 +250,15 @@ export function startChild(command: string, args: readonly string[], opts: Child
         finishExit();
       }
     },
-    async stop() {
+    async stop(force = false) {
       if (pipesClosed) return;
       stopping = true;
       clearTimeout(retireTimer);
-      signalTree(false);
-      await Promise.race([closed, delay(STOP_GRACE_MS, undefined, { ref: false })]);
-      if (!pipesClosed) signalTree(true);
+      signalTree(force);
+      if (!force) {
+        await Promise.race([closed, delay(STOP_GRACE_MS, undefined, { ref: false })]);
+        if (!pipesClosed) signalTree(true);
+      }
       await closed;
     },
   };

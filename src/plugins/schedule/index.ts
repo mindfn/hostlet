@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import {
   address, addressLink, ArgsError, check, describeCondition, errorText, evaluateCondition,
@@ -104,16 +105,20 @@ function operationLabel(row: Pick<Operation, 'about' | 'op' | 'steps'>): string 
     || (row.steps?.length ? row.steps.map((s) => s.op).join(' → ') : '');
 }
 
-async function withStepTimeout<T>(promise: Promise<T>, remainingMs: number, stepLabel: string): Promise<T> {
+async function withStepTimeout<T>(promise: Promise<T>, remainingMs: number, stepLabel: string, signal: AbortSignal): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
+  const cancel = clearTimeout;
+  let listener: ReturnType<typeof addAbortListener> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new Error(`多步任务执行超时（超过 ${Math.round(STEPS_TIMEOUT_MS / 1000)} 秒），中止于${stepLabel}`)), remainingMs);
     timer.unref();
+    listener = addAbortListener(signal, () => reject(signal.reason));
   });
   try {
     return await Promise.race([promise, timeout]);
   } finally {
-    clearTimeout(timer);
+    cancel(timer);
+    listener?.[Symbol.dispose]();
   }
 }
 
@@ -245,7 +250,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           : entry.invoke(opName, opArgs, caller);
       };
 
-      let timer: NodeJS.Timeout | undefined;
+      const lifetime = new AbortController();
+      const { signal } = lifetime;
+      let disarm: (() => void) | undefined;
       const held = new Set(tasks.filter((task) => task.next <= Date.now()).map((task) => task.id));
       const heldEvents = new Set(
         events.filter((event) => event.remind && !event.remind.sentAt && !event.remind.error && event.remind.at <= Date.now())
@@ -254,12 +261,16 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const pendingEventReminder = (event: CalendarEvent) =>
         event.remind && !event.remind.sentAt && !event.remind.error && !heldEvents.has(event.id) && !reminding.has(event.id);
       const arm = () => {
-        clearTimeout(timer);
+        if (signal.aborted) return;
+        disarm?.();
+        disarm = undefined;
         const nextTask = Math.min(...tasks.filter((task) => visible(task) && task.enabled && !held.has(task.id) && !busy(task.id)).map((task) => task.next));
         const nextEvent = Math.min(...events.filter((event) => pendingEventReminder(event)).map((event) => event.remind!.at));
         const first = Math.min(nextTask, nextEvent);
         if (first === Infinity) return;
-        timer = setTimeout(look, Math.max(0, Math.min(first - Date.now(), LOOK)));
+        const cancel = clearTimeout;
+        const timer = setTimeout(look, Math.max(0, Math.min(first - Date.now(), LOOK)));
+        disarm = () => cancel(timer);
         timer.unref();
       };
       const changed = () => {
@@ -328,6 +339,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               content: text,
               ...(remind.targets?.length ? { targets: remind.targets } : {}),
             }, { topicId: event.topicId }) as { open?: unknown } | undefined;
+            if (signal.aborted) return;
             remind.sentAt = now;
             if (typeof result?.open === 'string') remind.open = result.open;
           } else {
@@ -344,6 +356,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           }
           delete remind.error;
         } catch (error) {
+          if (signal.aborted) return;
           remind.error = errorText(error);
           if (!archived(event)) notices.add({
             from: sender,
@@ -360,6 +373,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }
 
       async function run(task: Task, now: number, manual = false, next?: Task) {
+        if (signal.aborted) throw new HttpError(400, RESTARTED);
         const { due, missed } = manual ? { due: now, missed: 0 } : lastDue(task.when, task.next, now);
         const ran: Run = {
           ...operation(task), id: newId('run'), taskId: task.id, due, at: now,
@@ -393,7 +407,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                   Promise.resolve(invokeOp(step.op, step.args, task)),
                   remaining,
                   stepLabel,
+                  signal,
                 );
+                signal.throwIfAborted();
                 aggregated[step.as] = stepResult;
                 const stepOpen = typeof (stepResult as { open?: unknown } | undefined)?.open === 'string'
                   ? (stepResult as { open: string }).open
@@ -413,6 +429,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             result = aggregated;
           } else {
             const single = await invokeOp(task.op!, task.args ?? {}, task) as { open?: unknown } | undefined;
+            signal.throwIfAborted();
             if (typeof single?.open === 'string') finished.open = single.open;
             result = single;
           }
@@ -443,6 +460,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           caught = error;
           finished.error = errorText(error);
         }
+        if (signal.aborted) return { ...finished, error: RESTARTED };
         if (!running.delete(ran.id)) return finished;
         record(finished);
         if (finished.ok) {
@@ -475,6 +493,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }
 
       function look() {
+        if (signal.aborted) return;
         const now = Date.now();
         const due = tasks.filter((task) => visible(task) && task.enabled && !held.has(task.id) && !busy(task.id) && task.next <= now);
         const dueEvents = events.filter((event) => pendingEventReminder(event) && event.remind!.at <= now);
@@ -500,9 +519,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!due.length) arm();
       }
 
+      const cancelSettle = clearTimeout;
       const settle = (held.size || heldEvents.size) ? setTimeout(() => { held.clear(); heldEvents.clear(); look(); }, SETTLE) : undefined;
       settle?.unref();
-      ctx.effect(() => { clearTimeout(settle); clearTimeout(timer); running.clear(); failures.clear(); reminding.clear(); });
       ctx.hook('restart.busy', () => [...running.keys()].map((id) => {
         const runRow = runs.get(id)!;
         const { topicId, args, notify } = runRow;
@@ -1601,7 +1620,15 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       purgeExpiredRuns();
       ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:schedule' && key === 'runKeepDays') purgeExpiredRuns(); });
       const sweep = setInterval(() => purgeExpiredRuns(), 15 * 60_000).unref();
-      ctx.effect(() => clearInterval(sweep));
+      ctx.effect(() => {
+        lifetime.abort();
+        cancelSettle(settle);
+        disarm?.();
+        clearInterval(sweep);
+        running.clear();
+        failures.clear();
+        reminding.clear();
+      });
       arm();
     },
   };

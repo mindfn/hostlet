@@ -2282,8 +2282,15 @@ test('owner inputs use the MCP credential store and optional edits keep the orig
   }
 });
 
-test('members can reload a running plugin directly, and core or stopped plugins are refused', async () => {
+test('members can reload a running plugin directly, and core or stopped plugins are refused', async (ctx) => {
+  const supervised = process.env.HOSTLET_SUPERVISED;
+  ctx.after(() => {
+    if (supervised === undefined) delete process.env.HOSTLET_SUPERVISED;
+    else process.env.HOSTLET_SUPERVISED = supervised;
+  });
+  process.env.HOSTLET_SUPERVISED = '1';
   const t = await approvalHost();
+  ctx.after(() => t.close());
   const runtime = t.host.runtime;
   const missing = await t.invoke('host.plugin_reload', {});
   assert.equal(missing.isError, true);
@@ -2332,7 +2339,6 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   const withoutQueue = await t.invoke('host.plugin_reload', args);
   assert.equal(withoutQueue.isError, true);
   assert.match(withoutQueue.text, /重启未排队/);
-  process.env.HOSTLET_SUPERVISED = '1';
   assert.equal((await t.post('/api/host/restart', { check: false })).status, 200);
   const withQueue = await t.invoke('host.plugin_reload', args);
   assert.equal(withQueue.isError, true);
@@ -2360,7 +2366,6 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), [plugin.name]);
   assert.deepEqual([reads, starts], [9, 4]);
   assert.deepEqual(t.pending(), []);
-  await t.close();
 });
 
 test('the archive routes require a named topic and use the member’s subtree scope', async () => {

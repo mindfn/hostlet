@@ -24,18 +24,19 @@ if (off) { effective = append; if (previous !== null) rmSync(snapshot, { force: 
 else if (resumed && previous !== null) effective = previous;
 else { effective = append; writeFileSync(snapshot, append); }
 const match = /ToolSearch\\("select:([^"]+)"\\)/.exec(effective);
-appendFileSync(log, JSON.stringify({ off, resumed, session: value('--resume') ?? null, text: effective,
+appendFileSync(log, JSON.stringify({ off, resumed, pid: process.pid, session: value('--resume') ?? null, text: effective,
   tools: match ? match[1].split(',').length : 0 }) + '\\n');
 const session = value('--resume') ?? 'session-1';
 const send = (line) => process.stdout.write(JSON.stringify(line) + '\\n');
 send({ type: 'system', subtype: 'init', session_id: session });
 send({ type: 'assistant', message: { id: 'm', content: [{ type: 'text', text: 'ok' }] } });
 send({ type: 'result', subtype: 'success', usage: { input_tokens: 1, output_tokens: 1 } });
+// The CLI can still be alive after emitting its result; the bounded timeout lets old code clean it up eventually.
+setTimeout(() => {}, 7000);
 `;
 
 test('a resumed session drops tools of servers that are no longer mounted, even without a host opening', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'claude-hint-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const script = join(dir, 'claude.mjs'), log = join(dir, 'turns.log'), snapshot = join(dir, 'snapshot');
   writeFileSync(script, fixture);
   const command = `"${process.execPath}" "${script}" "${log}" "${snapshot}"`;
@@ -57,13 +58,25 @@ test('a resumed session drops tools of servers that are no longer mounted, even 
       }
     },
   });
+  t.after(async () => {
+    await instance.stop({ force: true });
+    rmSync(dir, { recursive: true, force: true });
+  });
   const start = (servers: StartInput['mcpServers']) => instance.start({
     opening: !sessionId, cwd: dir, ...(sessionId ? { sessionId } : {}), systemPrompt: '', mcpServers: servers, options: { command },
   });
   const run = async (turnId: string) => {
     const done = new Promise<void>((resolve) => waiters.set(turnId, resolve));
     instance.send({ turnId, text: 'hi' });
-    await Promise.race([done, new Promise((_, reject) => setTimeout(() => reject(new Error('turn timeout')), 10_000))]);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([done, new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('turn timeout')), 10_000);
+      })]);
+    } finally {
+      clearTimeout(timer);
+      waiters.delete(turnId);
+    }
   };
 
   await start([hostlet, plans]);
@@ -87,4 +100,6 @@ test('a resumed session drops tools of servers that are no longer mounted, even 
   assert.equal(native.off, false, 'no opening of ours means no switch');
   assert.equal(native.text, 'NATIVE_OPENING', 'the native session keeps the opening it had');
   assert.deepEqual(ended, ['completed', 'completed', 'completed', 'completed']);
+  await instance.stop({ force: true });
+  for (const { pid } of [...turns, native]) assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });

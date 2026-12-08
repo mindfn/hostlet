@@ -391,6 +391,64 @@ test('schedule clears a topic archived while the plugin was stopped before catch
   assert.equal(t.messages.page(topic.id).length, 0);
 });
 
+test('disabling schedule stops a pending run before the next operation or any late writes', async (suite) => {
+  const t = await testHost();
+  const started = Promise.withResolvers<void>();
+  const pending = Promise.withResolvers<void>();
+  let followups = 0;
+  const entry = t.host.runtime.get('entry');
+  const unregisterWait = entry.op({
+    name: 'schedule.test_wait', about: '等待测试释放', input: object({}), http: ['POST', '/api/schedule/test-wait'],
+    run: () => {
+      started.resolve();
+      return pending.promise;
+    },
+  });
+  const unregisterNext = entry.op({
+    name: 'schedule.test_next', about: '记录后续步骤', input: object({}), http: ['POST', '/api/schedule/test-next'],
+    run: () => {
+      followups++;
+    },
+  });
+  suite.after(async () => {
+    pending.resolve();
+    unregisterWait();
+    unregisterNext();
+    await t.close();
+  });
+
+  const task = await create(t, {
+    steps: [
+      { as: 'first', op: 'schedule.test_wait', args: {} },
+      { as: 'next', op: 'schedule.test_next', args: {} },
+    ],
+  });
+  const result = entry.invoke('schedule.run', { id: task.id });
+  await started.promise;
+  const before = runRows(t.home);
+  assert.deepEqual(before.map(({ taskId }) => taskId), [task.id]);
+  let interrupted = false;
+  const rejected = assert.rejects(result, /宿主重启，操作中断/).then(
+    () => {
+      interrupted = true;
+      return true;
+    },
+    (error) => error,
+  );
+  await t.host.runtime.disable('schedule');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const interruptedAtDisable = interrupted;
+  const tasksAfterDisable = readFileSync(tasksFile(t.home), 'utf8');
+  pending.resolve();
+  const rejection = await rejected;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(interruptedAtDisable, true);
+  assert.equal(rejection, true);
+  assert.equal(followups, 0);
+  assert.deepEqual(runRows(t.home), before);
+  assert.equal(readFileSync(tasksFile(t.home), 'utf8'), tasksAfterDisable);
+});
+
 test('failure after archive or bulk cancellation finishes the existing run without reopening a notice', async (suite) => {
   const pending = Promise.withResolvers<void>();
   const t = await testHost();

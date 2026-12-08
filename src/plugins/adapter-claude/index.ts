@@ -274,10 +274,10 @@ function configuredModel(options: Record<string, unknown>): string {
  * run like its turns (same program, environment and identity) each time an instance starts, so another program on
  * the member's PATH or an upgrade in place is asked again. One that cannot answer is started as before.
  */
-async function takesFreshPrompt([command, ...before]: string[], cwd: string, member: InstanceContext['member'], env: NodeJS.ProcessEnv): Promise<boolean> {
+async function takesFreshPrompt([command, ...before]: string[], cwd: string, member: InstanceContext['member'], env: NodeJS.ProcessEnv, track: (child: Child) => Child): Promise<boolean> {
   let help = '';
   try {
-    const child = startChild(command, [...before, '--help'], { cwd, env, member, onLine(line) { help += line + '\n'; } });
+    const child = track(startChild(command, [...before, '--help'], { cwd, env, member, onLine(line) { help += line + '\n'; } }));
     child.proc.stdin!.end();
     const timer = setTimeout(() => child.kill(true), 10_000);
     await child.exited.finally(() => clearTimeout(timer));
@@ -358,6 +358,12 @@ function open(ctx: InstanceContext): Instance {
   let fresh = false;
   let sessionId = '';
   let child: Child | undefined;
+  const children = new Set<Child>();
+  const track = (started: Child) => {
+    children.add(started);
+    started.proc.once('close', () => children.delete(started));
+    return started;
+  };
   let turn: string | undefined;
   let stopped = false;
 
@@ -380,7 +386,7 @@ function open(ctx: InstanceContext): Instance {
       // Probe by the opening the CLI is actually given, not only the host's text: the tool line can stand alone.
       // Passing the switch stays tied to that opening, so a session with no opening of its own keeps what it recorded.
       fresh = !!openingText(input.systemPrompt, input.mcpServers)
-        && await takesFreshPrompt(commandLine(input.options.command, claudeAdapter.command!), input.cwd, ctx.member, claudeEnv(input));
+        && await takesFreshPrompt(commandLine(input.options.command, claudeAdapter.command!), input.cwd, ctx.member, claudeEnv(input), track);
       return sessionId;
     },
     send(input) {
@@ -393,7 +399,7 @@ function open(ctx: InstanceContext): Instance {
       let alias: string | undefined;
       const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
       const [command, ...before] = commandLine(options.command, claudeAdapter.command!);
-      const started = startChild(command, [...before, ...args], {
+      const started = track(startChild(command, [...before, ...args], {
         cwd,
         member: ctx.member,
         env: claudeEnv(setup!),
@@ -420,7 +426,7 @@ function open(ctx: InstanceContext): Instance {
             }
           }
         },
-      });
+      }));
       child = started;
       if (model) ctx.emit({ type: 'model', turn: id, model });
       started.proc.stdin!.end(input.text);
@@ -437,8 +443,8 @@ function open(ctx: InstanceContext): Instance {
     answer() {},
     async stop({ force }) {
       stopped = true;
-      child?.kill(force);
       end('canceled', '实例被停止');
+      await Promise.all([...children].map((started) => started.stop(force)));
     },
   };
 }

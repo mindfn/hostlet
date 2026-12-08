@@ -172,7 +172,11 @@ test('prepareAgyGeminiDir isolates mcp_config.json per instance, preserves user 
   assert.equal(lstatSync(join(instGemini, 'antigravity-cli')).isSymbolicLink(), true);
   assert.equal(realpathSync(join(instGemini, 'antigravity-cli')), realpathSync(join(realGemini, 'antigravity-cli')));
   assert.equal(existsSync(join(instGemini, 'config', '.migrated')), true);
-  assert.equal(lstatSync(join(instGemini, 'config', 'config.json')).isSymbolicLink(), true);
+  const accountSettings = join(realGemini, 'config', 'config.json');
+  const settings = join(instGemini, 'config', 'config.json');
+  const copied = process.platform === 'win32';
+  assert.equal(lstatSync(settings).isSymbolicLink(), !copied);
+  assert.equal(readFileSync(settings, 'utf8'), readFileSync(accountSettings, 'utf8'));
   assert.equal(lstatSync(join(instGemini, 'config', 'plugins')).isSymbolicLink(), true);
 
   const cfgPath = join(instGemini, 'config', 'mcp_config.json');
@@ -196,6 +200,24 @@ test('prepareAgyGeminiDir isolates mcp_config.json per instance, preserves user 
   const orig = JSON.parse(readFileSync(join(realGemini, 'config', 'mcp_config.json'), 'utf8'));
   assert.equal(orig.mcpServers.hostlet.serverUrl, 'http://stale-user-override/mcp');
   assert.equal(orig.mcpServers['local-stdio'], undefined);
+
+  const second = prepareAgyGeminiDir(
+    join(dir, 'temp-2'),
+    realGemini,
+    [{ server: { name: 'hostlet', url: 'http://127.0.0.1:4170/mcp/other' }, eagerTools: [] }],
+    ['acp-only-server'],
+  );
+  const secondSettings = join(second, 'config', 'config.json');
+  const secondCfg = join(second, 'config', 'mcp_config.json');
+  for (const path of [cfgPath, secondCfg]) assert.ok(lstatSync(path).isFile());
+  assert.equal(JSON.parse(readFileSync(secondCfg, 'utf8')).mcpServers.hostlet.serverUrl, 'http://127.0.0.1:4170/mcp/other');
+  assert.deepEqual(JSON.parse(readFileSync(cfgPath, 'utf8')), cfg);
+  if (copied) {
+    const original = readFileSync(accountSettings, 'utf8');
+    writeFileSync(settings, '{}');
+    assert.equal(readFileSync(secondSettings, 'utf8'), original);
+    assert.equal(readFileSync(accountSettings, 'utf8'), original);
+  }
 });
 
 test('extractGeminiDirFlag parses space and equals forms and respects -- terminator', () => {

@@ -209,96 +209,94 @@ test('a retry applies only to its listed attempt and reports partial outcomes', 
   assert.equal(repeated.skipped.length, 2);
 });
 
-test('queued retries withdraw only their own member actions', async (test) => {
-  for (const restart of [false, true]) {
-    await test.test(restart ? 'original reply, then host restart' : 'member card, then plugin reload', async (ctx) => {
-      let t = await testHost();
-      let release: (() => void) | undefined;
-      ctx.after(() => { release?.(); return t.close(); });
-      await noProbes(t);
-      const ann = save(t, 'Ann', 'claude', 'account-once');
-      const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
-      const a = t.topics.create({ title: 'Plan topic' }), b = t.topics.create({ title: 'Independent failure' });
-      const source = t.messages.publish({ topicId: a.id, from: owner, content: 'Original plan request' });
-      const plan = await api<Plan>(t, 'POST', '/api/topics/' + a.id + '/plans', { title: 'Assigned work', message: source.id });
-      await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: a.id, member: ann.id });
-      const board = async () => (await api<Plan[]>(t, 'GET', '/api/plans')).find(({ id }) => id === plan.id)!;
-      const first = await failure(t, a, ann);
-      const attempt = { replyId: first.replyId, turnId: first.id };
-      const firstRetry = actionBody(healthCard(t, ann)!, 2);
-      assert.equal((await board()).activity?.kind, 'blocked');
-      say(t, b, ann);
-      const second = await failure(t, b, ann);
-      const otherAttempt = { replyId: second.replyId, turnId: second.id };
-      const oldCard = healthCard(t, ann)!;
-      const path = workPath(ann);
-      const handoff = { attempts: [attempt], to: pat.id };
-      assert.deepEqual(actionBody(oldCard, 2), { attempts: [attempt, otherAttempt] });
+for (const restart of [false, true]) {
+  test('queued retries withdraw only their own member actions: ' + (restart ? 'original reply, then host restart' : 'member card, then plugin reload'), async (ctx) => {
+    let t = await testHost();
+    let release: (() => void) | undefined;
+    ctx.after(() => { release?.(); return t.close(); });
+    await noProbes(t);
+    const ann = save(t, 'Ann', 'claude', 'account-once');
+    const pat = t.members.save({ name: 'Pat', adapter: 'echo' });
+    const a = t.topics.create({ title: 'Plan topic' }), b = t.topics.create({ title: 'Independent failure' });
+    const source = t.messages.publish({ topicId: a.id, from: owner, content: 'Original plan request' });
+    const plan = await api<Plan>(t, 'POST', '/api/topics/' + a.id + '/plans', { title: 'Assigned work', message: source.id });
+    await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: a.id, member: ann.id });
+    const board = async () => (await api<Plan[]>(t, 'GET', '/api/plans')).find(({ id }) => id === plan.id)!;
+    const first = await failure(t, a, ann);
+    const attempt = { replyId: first.replyId, turnId: first.id };
+    const firstRetry = actionBody(healthCard(t, ann)!, 2);
+    assert.equal((await board()).activity?.kind, 'blocked');
+    say(t, b, ann);
+    const second = await failure(t, b, ann);
+    const otherAttempt = { replyId: second.replyId, turnId: second.id };
+    const oldCard = healthCard(t, ann)!;
+    const path = workPath(ann);
+    const handoff = { attempts: [attempt], to: pat.id };
+    assert.deepEqual(actionBody(oldCard, 2), { attempts: [attempt, otherAttempt] });
 
-      release = pauseTurnInput(t);
-      say(t, a, ann);
-      const blocker = t.a2a.live(a.id)[0]!;
-      assert.notEqual(blocker.messageId, first.replyId);
-      const changes: unknown[] = [];
-      const unwatch = t.watchPush('memberHealth.changed', (change) => changes.push(change));
-      if (restart) {
-        const result = await api(t, 'POST', '/api/topics/' + a.id + '/turns/' + first.replyId + '/retry', { turnId: first.id });
-        assert.equal(result.queued.turnId, first.id);
-      } else {
-        const result = await api(t, 'POST', path + '/retry', firstRetry);
-        assert.deepEqual(result.queued, [first.replyId]);
-      }
-      unwatch();
-      assert.deepEqual(changes, [{ memberId: ann.id }]);
-      assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [attempt]);
-      assert.equal(t.messages.get(first.replyId)?.terminal?.status, 'failed');
-      assert.equal(t.host.runtime.get('memberHealth').issue(a.id, first.replyId, first.id, owner.id), undefined);
-      assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
-      assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
-      assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
+    release = pauseTurnInput(t);
+    say(t, a, ann);
+    const blocker = t.a2a.live(a.id)[0]!;
+    assert.notEqual(blocker.messageId, first.replyId);
+    const changes: unknown[] = [];
+    const unwatch = t.watchPush('memberHealth.changed', (change) => changes.push(change));
+    if (restart) {
+      const result = await api(t, 'POST', '/api/topics/' + a.id + '/turns/' + first.replyId + '/retry', { turnId: first.id });
+      assert.equal(result.queued.turnId, first.id);
+    } else {
+      const result = await api(t, 'POST', path + '/retry', firstRetry);
+      assert.deepEqual(result.queued, [first.replyId]);
+    }
+    unwatch();
+    assert.deepEqual(changes, [{ memberId: ann.id }]);
+    assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [attempt]);
+    assert.equal(t.messages.get(first.replyId)?.terminal?.status, 'failed');
+    assert.equal(t.host.runtime.get('memberHealth').issue(a.id, first.replyId, first.id, owner.id), undefined);
+    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
+    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
+    assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
 
-      await api(t, 'POST', '/api/plugins/member-health/reload');
-      assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
-      assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
-      const skippedHandoff = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', path + '/handoff', handoff);
-      assert.deepEqual(skippedHandoff.handed, []);
-      assert.deepEqual(skippedHandoff.skipped.map(({ replyId }) => replyId), [first.replyId]);
-      assert.match(skippedHandoff.skipped[0]!.reason, /已处理或已有新的尝试/);
-      await api(t, 'POST', path + '/pause', actionBody(oldCard, 0), 409);
-      const retried = await api(t, 'POST', path + '/retry', actionBody(oldCard, 2));
-      assert.deepEqual(retried.skipped.map(({ replyId }: { replyId: string }) => replyId), [first.replyId]);
-      assert.deepEqual(retried.started, [second.replyId]);
-      assert.deepEqual(retried.queued, []);
-      assert.equal(t.members.get(ann.id)?.enabled, true);
+    await api(t, 'POST', '/api/plugins/member-health/reload');
+    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
+    assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
+    const skippedHandoff = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', path + '/handoff', handoff);
+    assert.deepEqual(skippedHandoff.handed, []);
+    assert.deepEqual(skippedHandoff.skipped.map(({ replyId }) => replyId), [first.replyId]);
+    assert.match(skippedHandoff.skipped[0]!.reason, /已处理或已有新的尝试/);
+    await api(t, 'POST', path + '/pause', actionBody(oldCard, 0), 409);
+    const retried = await api(t, 'POST', path + '/retry', actionBody(oldCard, 2));
+    assert.deepEqual(retried.skipped.map(({ replyId }: { replyId: string }) => replyId), [first.replyId]);
+    assert.deepEqual(retried.started, [second.replyId]);
+    assert.deepEqual(retried.queued, []);
+    assert.equal(t.members.get(ann.id)?.enabled, true);
 
-      if (restart) {
-        await until(() => t.a2a.turns(b.id, { memberId: ann.id }).find(({ replyId }) => replyId === second.replyId)?.status === 'completed',
-          'the independent retry to finish before restart');
-        assert.equal(healthCard(t, ann), undefined);
-        const home = t.home;
-        await t.close(true);
-        release();
-        t = await testHost(home);
-        assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [attempt]);
-        assert.equal(t.messages.get(first.replyId)?.turnId, first.id);
-        assert.equal(healthCard(t, ann), undefined, 'the persisted queued retry does not return to the card');
-        assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
-        await until(() => t.messages.get(blocker.messageId)?.status === 'completed', 'the interrupted blocker resumes', 8000);
-      } else {
-        release();
-      }
-
-      const planTurns = () => t.a2a.turns(a.id, { memberId: ann.id }).filter(({ replyId }) => replyId === first.replyId);
-      await until(() => planTurns()[0]?.status === 'completed', 'one retry completes in the original plan reply', 8000);
-      assert.deepEqual(planTurns().map(({ status }) => status), ['completed', 'failed']);
-      assert.match(t.messages.get(first.replyId)!.content, /Partial answer.*Local Claude finished/s);
-      assert.deepEqual(t.a2a.turns(a.id, { memberId: pat.id }), []);
-      assert.equal((await board()).assignee, ann.id);
-      await api(t, 'POST', '/api/plugins/member-health/reload');
+    if (restart) {
+      await until(() => t.a2a.turns(b.id, { memberId: ann.id }).find(({ replyId }) => replyId === second.replyId)?.status === 'completed',
+        'the independent retry to finish before restart');
       assert.equal(healthCard(t, ann), undefined);
-    });
-  }
-});
+      const home = t.home;
+      await t.close(true);
+      release();
+      t = await testHost(home);
+      assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [attempt]);
+      assert.equal(t.messages.get(first.replyId)?.turnId, first.id);
+      assert.equal(healthCard(t, ann), undefined, 'the persisted queued retry does not return to the card');
+      assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
+      await until(() => t.messages.get(blocker.messageId)?.status === 'completed', 'the interrupted blocker resumes', 8000);
+    } else {
+      release();
+    }
+
+    const planTurns = () => t.a2a.turns(a.id, { memberId: ann.id }).filter(({ replyId }) => replyId === first.replyId);
+    await until(() => planTurns()[0]?.status === 'completed', 'one retry completes in the original plan reply', 8000);
+    assert.deepEqual(planTurns().map(({ status }) => status), ['completed', 'failed']);
+    assert.match(t.messages.get(first.replyId)!.content, /Partial answer.*Local Claude finished/s);
+    assert.deepEqual(t.a2a.turns(a.id, { memberId: pat.id }), []);
+    assert.equal((await board()).assignee, ann.id);
+    await api(t, 'POST', '/api/plugins/member-health/reload');
+    assert.equal(healthCard(t, ann), undefined);
+  });
+}
 
 test('failure card actions carry batch handoff fields for eligible members only, and a mismatch alone raises no card', async (ctx) => {
   const t = await testHost();
