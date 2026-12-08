@@ -6238,7 +6238,7 @@ test('manually refreshing an execution member only reads that account and preser
     reply('/api/adapters', capabilities.promise);
     HL.members = [member('a', { key: 'one' }), member('b', { key: 'two' }), member('off', { adapter: 'other' })];
     reply(topicPath('first', 'participants'), ['a', 'b', 'off', 'removed'].map(id => participant(id, { removed: id === 'removed' })));
-    reply(quotaPath('a'), [{ label: 'A', usedPercent: 1 }]);
+    reply(quotaPath('a') + '&fresh=true', [{ label: 'A', usedPercent: 1 }]);
     reply(quotaPath('b'), [{ label: 'B', usedPercent: 12 }]);
     const openRow = id => rowOpen(hlRunMembersId(HL.topic), 'm:' + id);
     const percent = id => rows(id).quotas.groups[0].items[0].usedPercent;
@@ -6260,7 +6260,7 @@ test('manually refreshing an execution member only reads that account and preser
     HL_RUN_QUOTAS.get('b').until = 0;
     requests.length = 0;
     const changed = Promise.withResolvers();
-    reply(quotaPath('a'), changed.promise);
+    reply(quotaPath('a') + '&fresh=true', changed.promise);
     A.hlRunQuotaRefresh({ id: 'a' });
     A.hlRunQuotaRefresh({ id: 'a' });
     hlRunViewChanged();
@@ -6269,12 +6269,12 @@ test('manually refreshing an execution member only reads that account and preser
   run("changed.resolve([{ label: 'A', usedPercent: 0 }])");
   await settlePanel();
   run("hlRunViewChanged()");
-  assert.deepEqual(json("requests"), [{ method: 'GET', path: '/api/adapters/echo/quota?member=a' }]);
+  assert.deepEqual(json("requests"), [{ method: 'GET', path: '/api/adapters/echo/quota?member=a&fresh=true' }]);
   assert.deepEqual(json("[openRow('a'), openRow('b'), rows('a').quotaRefreshing, percent('a'), percent('b')]"), [false, true, false, 0, 12]);
-  run("expand('a'); reply(quotaPath('a'), [{ label: 'A', usedPercent: 25 }])");
+  run("expand('a'); reply(quotaPath('a') + '&fresh=true', [{ label: 'A', usedPercent: 25 }])");
   await run("A.hlRunQuotaRefresh({ id: 'a' })");
   run("A.hlRunQuotaRefresh({ id: 'off' }); A.hlRunQuotaRefresh({ id: 'removed' }); hlRunViewChanged()");
-  assert.deepEqual(json("requests.map(r => r.path)"), ['/api/adapters/echo/quota?member=a', '/api/adapters/echo/quota?member=a']);
+  assert.deepEqual(json("requests.map(r => r.path)"), ['/api/adapters/echo/quota?member=a&fresh=true', '/api/adapters/echo/quota?member=a&fresh=true']);
   assert.deepEqual(json("[openRow('a'), openRow('b'), percent('a'), percent('b')]"), [true, false, 25, 12]);
 });
 
@@ -9812,6 +9812,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
     globalThis.hlDrawSoon = () => {};
     globalThis.hlFetch = (method, path) => {
       requests.push(method + ' ' + path);
+      path = path.replace(/&fresh=true$/, '');
       if (path === '/api/keys') {
         return Promise.resolve([
           { id: 'key_kimi', name: 'Kimi Coding', protocol: 'openai', endpoint: 'https://api.kimi.com/coding/v1' },
@@ -9911,19 +9912,19 @@ test('keys page shows local defaults and managed accounts together with deduplic
   const beforeRowRefresh = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'codex' })");
   const afterRowRefresh = (JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[]).slice(beforeRowRefresh);
-  assert.deepEqual(afterRowRefresh, ['GET /api/adapters/codex/quota?member=m_codex_on']);
+  assert.deepEqual(afterRowRefresh, ['GET /api/adapters/codex/quota?member=m_codex_on&fresh=true']);
   const refreshed = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.deepEqual(refreshed.accounts[0].quota.rings.map((r: any) => r.num), [33, 42]);
   const beforeConfigured = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'local-env:fixture' })");
   assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(__requests.slice(${beforeConfigured}))`) as string),
-    ['GET /api/adapters/codex/quota?member=m_codex_env']);
+    ['GET /api/adapters/codex/quota?member=m_codex_env&fresh=true']);
 
   // API key row refresh targets only that key's quota representative
   const beforeKeyRefresh = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'key_kimi' })");
   const afterKeyRefresh = (JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[]).slice(beforeKeyRefresh);
-  assert.deepEqual(afterKeyRefresh, ['GET /api/adapters/kimi/quota?member=m_kimi_key']);
+  assert.deepEqual(afterKeyRefresh, ['GET /api/adapters/kimi/quota?member=m_kimi_key&fresh=true']);
 
   // Verify English i18n rendering and managed account per-row refresh + busy state
   nav.run("hlApplyLang('en')");
@@ -9948,7 +9949,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
     let releaseManaged;
     const prevFetch = globalThis.hlFetch;
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/adapters/codex/quota?key=account_c') {
+      if (path === '/api/adapters/codex/quota?key=account_c&fresh=true') {
         __requests.push(method + ' ' + path);
         return new Promise((resolve) => { releaseManaged = () => resolve([{ label: '5h', usedPercent: 55 }]); });
       }
