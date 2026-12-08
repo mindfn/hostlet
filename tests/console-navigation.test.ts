@@ -13795,3 +13795,104 @@ test('formDraft drop during an in-flight batch save discards unsubmitted drafts 
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnAt').saving, false);
   assert.equal(reopened.model.rows.find((r: any) => r.key === 'floorWarnText').value, '');
 });
+
+test('successful instant save whose own refresh returns 503 keeps the saved value and allows immediate re-selection before held SSE read lands', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    render = () => {};
+    markDirty = () => {};
+    hlFail = (err) => { throw err; };
+    function makeBrowserConfig(browser) {
+      return {
+        groups: [{
+          scope: 'plugin:console',
+          title: 'Console',
+          fields: [{
+            key: 'browser',
+            kind: 'select',
+            label: '外部链接浏览器',
+            value: browser,
+            default: 'system',
+            managedBy: 'console.browser_set',
+            managedCall: { method: 'PUT', path: '/api/console/browser', key: 'browser' },
+            options: [
+              { value: 'system', label: '跟随系统' },
+              { value: 'com.google.Chrome', label: 'Google Chrome' },
+            ],
+          }],
+        }],
+      };
+    }
+    hlConfigApply(makeBrowserConfig('system'));
+    const gets = [];
+    const puts = [];
+    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
+      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
+      else if (method === 'PUT' && path === '/api/console/browser') puts.push({ body, resolve, reject });
+      else resolve({});
+    });
+    const browserForm = () => cfModel({
+      scope: 'plugin:console',
+      stateKey: 'plugin:console:browser',
+      fields: hlConfigGroup('plugin:console').fields,
+    });
+    browserForm();
+
+    // User picks Chrome -> write succeeds (200); SSE starts read #1 (held), save starts read #2 (503).
+    CHANGES.cfSel({ target: { value: 'com.google.Chrome', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
+    globalThis.__sseRead1 = hlConfigRefresh();
+    puts[0].resolve({ ok: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run('gets.length'), 2);
+  // Reject save's own read (#1, index 1) with 503 while SSE read (#0, index 0) is STILL HELD.
+  nav.run(`gets[1].reject(new Error('503 Service Unavailable'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  // Assert BEFORE releasing the held SSE read: UI must stay on Chrome, unlocked, with HLP.config committed locally.
+  const windowBeforeRelease = JSON.parse(nav.run(`JSON.stringify({
+    config: hlConfigField('plugin:console', 'browser').value,
+    row: browserForm().rows[0],
+    html: configForm(browserForm()),
+    anySaving: pcfAnySaving(),
+    writes: puts.length,
+  })`)) as any;
+  assert.equal(windowBeforeRelease.config, 'com.google.Chrome');
+  assert.equal(windowBeforeRelease.row.value, 'com.google.Chrome');
+  assert.equal(windowBeforeRelease.row.saving, false);
+  assert.doesNotMatch(windowBeforeRelease.html, /<button type="button" class="select"[^>]*disabled/);
+  assert.equal(windowBeforeRelease.anySaving, false);
+  assert.equal(windowBeforeRelease.writes, 1);
+
+  // Immediately re-selecting "跟随系统" during that window must issue a 2nd write back to system.
+  nav.run(`
+    CHANGES.cfSel({ target: { value: 'system', dataset: { p: 'plugin:console:browser', k: 'browser' }, removeAttribute() {} } });
+  `);
+  assert.equal(nav.run('puts.length'), 2);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(puts[1].body)')), { browser: 'system' });
+
+  // Complete 2nd write + its refresh (#2), then finally release the held stale SSE read (#0 = Chrome).
+  nav.run(`puts[1].resolve({ ok: true });`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  nav.run(`
+    gets[2].resolve(makeBrowserConfig('system'));
+    gets[0].resolve(makeBrowserConfig('com.google.Chrome'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const finalState = JSON.parse(nav.run(`JSON.stringify({
+    config: hlConfigField('plugin:console', 'browser').value,
+    row: browserForm().rows[0],
+    anySaving: pcfAnySaving(),
+  })`)) as any;
+  assert.equal(finalState.config, 'system');
+  assert.equal(finalState.row.value, 'system');
+  assert.equal(finalState.row.saving, false);
+  assert.equal(finalState.anySaving, false);
+});

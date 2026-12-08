@@ -403,6 +403,35 @@ function pcfCallManaged(field, value) {
   const call = field.managedCall;
   return hlFetch(call.method, call.path, { [call.key]: call.inputType === 'list' ? JSON.parse(value) : value });
 }
+function cfCommitLocal(state, updates, seq) {
+  const group = typeof hlConfigGroup === 'function' ? hlConfigGroup(state.detail.scope) : null;
+  Object.keys(updates).forEach(function (key) {
+    const raw = updates[key];
+    const text = pcfText(raw);
+    const stateField = state.fields.get(key);
+    if (stateField) {
+      stateField.currentValue = stateField.kind === 'secret' ? (text ? '1' : '') : text;
+    }
+    const groupField = group?.fields?.find(function (one) { return one.key === key; });
+    if (!groupField) return;
+    if (groupField.kind === 'secret') {
+      groupField.hasValue = Boolean(text);
+      groupField.value = '';
+    } else if (text === '') {
+      groupField.value = groupField.default !== undefined ? groupField.default : null;
+      groupField.hasValue = false;
+    } else {
+      groupField.value = cfValue(groupField, text);
+      groupField.hasValue = true;
+    }
+  });
+  if (seq && typeof hlConfigMarkLocal === 'function') hlConfigMarkLocal(seq);
+}
+async function cfRefreshAfterSave(state, committed) {
+  const seq = typeof hlConfigRefreshSeq === 'function' ? hlConfigRefreshSeq() + 1 : 0;
+  const refreshed = await hlConfigRefresh().then(function () { return true; }, function () { return false; });
+  if (!refreshed) cfCommitLocal(state, committed, seq);
+}
 async function pcfSaveManaged(name, key) {
   const state = CF_STATES.get(name), field = state && state.fields.get(key);
   if (!state || !field?.managedCall || pcfSaving(state, key) || !Object.hasOwn(state.draft, key)) return;
@@ -416,7 +445,7 @@ async function pcfSaveManaged(name, key) {
   render(true);
   try {
     await pcfCallManaged(field, submitted);
-    await hlConfigRefresh().catch(function () {});
+    await cfRefreshAfterSave(state, { [key]: submitted });
     if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
   } catch (err) {
     if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
@@ -455,7 +484,7 @@ async function pcfSaveInstant(name, key) {
   render(true);
   try {
     await hlFetch('PUT', '/api/config', { scope: state.detail.scope, updates: { [key]: submitted || null } });
-    await hlConfigRefresh().catch(function () {});
+    await cfRefreshAfterSave(state, { [key]: submitted || null });
     if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
   } catch (err) {
     if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
@@ -625,7 +654,10 @@ async function pcfSave(name) {
     }
   } finally {
     if (savedKeys.length) {
-      await hlConfigRefresh().catch(function () {});
+      const committed = Object.fromEntries(savedKeys.map(function (key) {
+        return [key, Object.hasOwn(patch, key) ? patch[key] : managed[key]];
+      }));
+      await cfRefreshAfterSave(state, committed);
       for (const key of savedKeys) {
         if (Object.hasOwn(patch, key)) {
           if (pcfText(state.draft[key]) === pcfText(patch[key])) delete state.draft[key];

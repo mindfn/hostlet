@@ -250,6 +250,10 @@ function hlConfigApply(config) {
 let HL_CONFIG_READ = 0;
 let HL_CONFIG_APPLIED = 0;
 const HL_CONFIG_PENDING = new Map();
+function hlConfigRefreshSeq() { return HL_CONFIG_READ; }
+function hlConfigMarkLocal(seq) {
+  if (seq > HL_CONFIG_APPLIED) HL_CONFIG_APPLIED = seq;
+}
 function hlConfigNewerPending(read) {
   let latest = null;
   HL_CONFIG_PENDING.forEach(function (req, seq) {
