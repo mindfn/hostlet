@@ -1286,8 +1286,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
 
     ctx.note('session.init', { title: '规划的基本原则：什么事要记、怎么流转和收口', when: '每段会话开头' });
     ctx.hook('session.init', () => [
-      '延后要做的事，以及机主在对话里提出、当轮接下的代码、界面、配置或文档改动，接手时用规划工具带原消息出处登记；纯问答、闲聊、临时排查、已知限制、明说不做的和等人回答的问题不记。',
-      '跨主题交办、等待复核或验收、暂缓、放弃与合入验收结项始终沿用原规划编号，具体参数与验收卡用法见各规划工具说明。',
+      '延后要做的事和当轮接下的机主改动请求，带原消息出处登记规划。',
+      '从交办到结项沿用原规划编号。结项附回执，需要验收时查工具说明。',
     ].join('\n'));
     // Each turn of a member on a plan it follows here lists the acceptance items not passed yet.
     ctx.hook('turn.init', ({ topicId, member, append }) => {

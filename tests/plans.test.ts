@@ -541,13 +541,14 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
   assert.equal((await api(t, 'GET', '/api/plans?closed=true')).body[0].sourceDeleted, true);
   assert.equal((await api(t, 'PATCH', path, { state: 'later', trigger: '' })).body.trigger, undefined);
   assert.deepEqual(await pages(), ['page:' + moved!.id + ':plans']);
-  const prompts = await t.host.runtime.serial('session.init', { topicId: home!.id, member: ann });
-  const segment = prompts.find((text) => text?.includes('始终沿用原规划编号'))!;
+  const prompts = await t.host.runtime.serialBy('session.init', { topicId: home!.id, member: ann });
+  const segment = prompts.find(({ plugin }) => plugin === 'plans')?.value;
+  assert.ok(segment);
   const lines = segment.split('\n');
   assert.equal(lines.length, 2);
   assert.ok(segment.length < 200, `expected concise session.init (< 200 chars), got ${segment.length}`);
-  assert.match(lines[0]!, /当轮接下.*原消息出处登记.*不记/);
-  assert.match(lines[1]!, /跨主题交办.*合入验收结项始终沿用原规划编号.*工具说明/);
+  assert.match(lines[0]!, /延后要做.*当轮接下的机主改动请求.*原消息出处.*登记规划/);
+  assert.match(lines[1]!, /沿用原规划编号.*结项附回执.*需要验收时.*工具说明/);
   assert.doesNotMatch(segment, /plan_note|plan_start|plan_set|waiting:|statement/, 'tool parameter details stay in MCP schemas');
 });
 
