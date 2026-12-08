@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxe63s6je1d2d6c4",
+  "plan": "plan_mxctz5763bbe8d39",
+  "commit": "bd933a134481fc439bf1a67185f4dfd9bb52011a",
+  "intent": "b10b8e632a9f700600dabfa0",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796702289677,
+      "turnId": "turn_mxe63sjb3dac91a0",
+      "approved": true,
+      "text": "通过。做法符合「Skills、MCP 与工具」RFC 第 8 项：由适配器负责预算降级、告警，并把 call_mcp_tool 作为兜底。改动只在 adapter-agy 和测试里，src/core 和 adapter-kit 都没动，是包一层 Adapter 的组合写法。每个实例用自己的 gemini 目录，只把 mcp_config.json 隔开，凭据和会话仍共用账号目录；托管账号的 --gemini_dir 由 adapter-kit 按 env 生成，能衔接上。候选上类型检查通过，agy MCP 装载、额度、账号三组定向测试 32/32 通过；全量交给合入前的 merge-loop 在最新主干上跑。请合入后另提一个小改动：AgyMcpLoadingOptions.forceWrap 写着是给测试用的，但没有任何调用方，按仓库规则应删掉。",
+      "values": {
+        "tests": "passed",
+        "highlight": "用 agy 原生的 Lazy/Eager 配置替代静默丢工具，超预算时按体积降级并明确告警"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1444",
+    "ℹ pass 1443",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
