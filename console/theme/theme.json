@@ -1467,7 +1467,6 @@
      "jCompleted": "已完成",
      "jFailed": "失败",
      "jCanceled": "已取消",
-     "resetSoon": "即将重置",
      "durDays": "{0}天",
      "durDaysHours": "{0}天{1}小时",
      "durHours": "{0}小时",
@@ -1475,10 +1474,6 @@
      "durMins": "{0}分",
      "usedPct": "已用 {0}%",
      "resetsAt": "{0} 重置",
-     "quotaCachedAt": "最近成功采样 {0}",
-     "quotaLoading": "正在读取账号额度",
-     "quotaUnavailable": "当前接入方式未提供账号额度",
-     "quotaLabel": "账号额度",
      "contextTip": "上下文 {0}% · {1} / {2}{3}",
      "replying": "正在回复",
      "turnAt": "回合 · {0}",
@@ -1587,8 +1582,7 @@
      "disablePluginTitle": "关掉「{0}」？"
     },
     "keys": {
-     "memberHelp": "登录和注销在密钥页管理。留空时使用本机默认账号。",
-     "refreshQuota": "刷新额度"
+     "memberHelp": "登录和注销在密钥页管理。留空时使用本机默认账号。"
     },
     "preview": {
      "newTab": "新建网页预览",
@@ -3068,7 +3062,6 @@
      "jCompleted": "Completed",
      "jFailed": "Failed",
      "jCanceled": "Canceled",
-     "resetSoon": "Resets soon",
      "durDays": "{0}d",
      "durDaysHours": "{0}d {1}h",
      "durHours": "{0}h",
@@ -3076,10 +3069,6 @@
      "durMins": "{0}m",
      "usedPct": "{0}% used",
      "resetsAt": "Resets {0}",
-     "quotaCachedAt": "Last successful sample {0}",
-     "quotaLoading": "Loading account quota",
-     "quotaUnavailable": "Quota is not provided by this adapter",
-     "quotaLabel": "Account quota",
      "contextTip": "Context {0}% · {1} / {2}{3}",
      "replying": "Replying",
      "turnAt": "Turn · {0}",
@@ -3188,8 +3177,7 @@
      "disablePluginTitle": "Disable \"{0}\"?"
     },
     "keys": {
-     "memberHelp": "Manage sign-in on the Keys page. Leave empty to use the default local account.",
-     "refreshQuota": "Refresh quota"
+     "memberHelp": "Manage sign-in on the Keys page. Leave empty to use the default local account."
     },
     "preview": {
      "newTab": "New web preview",
@@ -4762,13 +4750,7 @@
          ],
          "cols": [
           {
-           "v": {
-            "use": "hlMemberQuotas",
-            "props": "@quota"
-           },
-           "w": "auto"
-          },
-          {
+           "key": "members.row.toggle",
            "control": {
             "type": "switch",
             "value": "@on",
@@ -7315,28 +7297,15 @@
              "when": "@canSeal"
             }
            ],
-           "acts": [
-            {
-             "label": "t:hl.keys.refreshQuota",
-             "icon": "refresh",
-             "act": "hlRunQuotaRefresh",
-             "args": {
-              "id": "@id"
-             },
-             "busy": "@quotaRefreshing",
-             "when": "@canRefreshQuota"
-            }
-           ],
            "expand": [
             {
              "type": "kv",
              "from": "@kv"
             },
             {
-             "type": "component",
-             "use": "hlQuotas",
-             "props": "@quotas",
-             "when": "@hasQuotas"
+             "type": "box",
+             "key": "execution.member.details",
+             "blocks": []
             },
             {
              "type": "each",

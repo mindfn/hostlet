@@ -260,25 +260,27 @@ function ringHtml(g, inspect) {
 }
 PDL_COMPONENTS.hlGauge = function (p) { return ringHtml(p); };
 PDL_COMPONENTS.hlMemberQuotas = function (q) {
-  return '<span class="hl-member-quotas" data-member-quota="' + h(q.id) + '" data-act="">' +
+  const demand = q.memberId ? ' data-quota-member="' + h(q.memberId) + '"' : '';
+  return '<span class="hl-member-quotas"' + demand + ' data-act="">' +
     q.rings.map(function (ring) { return ringHtml(ring, true); }).join('') + '</span>';
 };
 PDL_COMPONENTS.hlQuotas = function (q) {
   if (!q) return '';
   const groups = Array.isArray(q) ? q : (q.groups || []);
-  const qLabel = tc('hl.run.quotaLabel');
+  const qLabel = q.label || '';
+  const demand = q.memberId ? ' data-quota-member="' + h(q.memberId) + '"' : '';
   if (!groups.length) {
-    const tip = tc(q.loading ? 'hl.run.quotaLoading' : 'hl.run.quotaUnavailable');
-    return '<dl class="kvg hl-quotas"><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd><div class="hl-quota-items">' +
+    const tip = q.emptyTip || '';
+    return '<dl class="kvg hl-quotas"' + demand + '><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd><div class="hl-quota-items">' +
       '<div class="hl-quota-item" data-tip="' + h(tip) + '">' +
       ringHtml({ num: null, tip: tip, aria: tip }) + '</div></div></dd></dl>';
   }
-  return '<dl class="kvg hl-quotas"><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd><div class="hl-quota-list">' +
+  return '<dl class="kvg hl-quotas"' + demand + '><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd><div class="hl-quota-list">' +
     groups.map(function (g) {
       return '<div class="hl-quota-group">' +
         (g.title ? '<div class="hl-quota-gtitle">' + h(g.title) + '</div>' : '') +
         '<div class="hl-quota-items">' + g.items.map(function (it) {
-          const detail = it.resetIn ? '<span class="hl-quota-reset num">Reset: ' + h(it.resetIn) + '</span>' :
+          const detail = it.resetIn ? '<span class="hl-quota-reset num">' + h(q.resetLabel + ': ' + it.resetIn) + '</span>' :
             (it.name ? '<span class="hl-quota-reset">' + h(it.name) + '</span>' : '');
           return '<div class="hl-quota-item" data-tip="' + h(it.tip) + '">' +
             ringHtml(it.gauge) + detail + '</div>';

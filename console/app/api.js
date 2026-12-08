@@ -501,73 +501,10 @@ function hlRetryPartsRead(topic, message) {
     if (HL.topic === topic && topic.messages.includes(message)) { hlStreamMarkDirty(); hlFail(error); hlDrawSoon(); }
   });
 }
-const HL_RUN_QUOTAS = new Map();
-const HL_RUN_QUOTA_AGE = 30000;
-function hlRunQuotaFingerprint(member) { return JSON.stringify([member.id, member.adapter, member.key, member.options, member.env, member.loggedIn]); }
-function hlRunQuotaAllowed(member) {
-  return member && (!('loggedIn' in member) || member.loggedIn === true) && HLP.adapters?.find(function (a) { return a.name === member.adapter; })?.capabilities.quota;
-}
-function hlRunQuotaRead(member, force) {
-  if (!hlRunQuotaAllowed(member)) return;
-  const fingerprint = hlRunQuotaFingerprint(member), previous = HL_RUN_QUOTAS.get(member.id);
-  const same = previous?.fingerprint === fingerprint;
-  if (same && (previous.until === Infinity || (!force && previous.until > Date.now()))) return;
-  const entry = { fingerprint: fingerprint, until: Infinity, windows: same ? previous.windows : [] };
-  HL_RUN_QUOTAS.set(member.id, entry);
-  hlRunTouchMember(member.id);
-  hlDrawSoon();
-  const account = 'loggedIn' in member;
-  const path = '/api/adapters/' + encodeURIComponent(member.adapter) + '/quota?' + (account ? 'key=' : 'member=') + encodeURIComponent(member.id);
-  return hlFetch('GET', path + (force ? '&fresh=true' : '')).catch(function () { return []; }).then(function (windows) {
-    const current = account ? HLP.keys.find(function (item) { return item.id === member.id; }) : hlMember(member.id);
-    if (HL_RUN_QUOTAS.get(member.id) !== entry) return;
-    if (!current || hlRunQuotaFingerprint(current) !== fingerprint) { HL_RUN_QUOTAS.delete(member.id); return; }
-    entry.windows = windows;
-    entry.until = Date.now() + HL_RUN_QUOTA_AGE;
-    hlRunTouchMember(member.id);
-    hlDrawSoon();
-  });
-}
-function hlRunQuotaWindows(member) {
-  if (!hlRunQuotaAllowed(member)) return [];
-  const entry = HL_RUN_QUOTAS.get(member.id);
-  return entry?.fingerprint === hlRunQuotaFingerprint(member) ? entry.windows : [];
-}
-function hlRunQuotaLoading(member) {
-  if (!hlRunQuotaAllowed(member)) return false;
-  const entry = HL_RUN_QUOTAS.get(member.id);
-  return entry?.fingerprint === hlRunQuotaFingerprint(member) && entry.until === Infinity;
-}
-function hlMembersShown() { return S.route === 'members' || S.route === 'member'; }
-function hlQuotaListShown() { return hlMembersShown(); }
-const HL_VISIBLE_MEMBER_QUOTAS = new WeakSet();
-function hlReadMemberQuota(el) {
-  const member = hlMember(el.dataset.memberQuota);
-  if (member && HLP.adapters?.find(function (a) { return a.name === member.adapter; })?.capabilities.quota) hlRunQuotaRead(member);
-}
-nearView('[data-member-quota]', function (el, visible) {
-  if (visible) {
-    HL_VISIBLE_MEMBER_QUOTAS.add(el);
-    if (hlQuotaListShown()) hlReadMemberQuota(el);
-  } else HL_VISIBLE_MEMBER_QUOTAS.delete(el);
-}, 0);
-function hlRefreshVisibleMemberQuotas() {
-  if (!hlQuotaListShown()) return;
-  document.querySelectorAll('[data-member-quota]').forEach(function (el) {
-    if (HL_VISIBLE_MEMBER_QUOTAS.has(el)) hlReadMemberQuota(el);
-  });
-}
 /* The workbench and its member rows use the ordinary tab and fold state. A redraw alone never starts another read. */
-let HL_RUN_VIEW = null, HL_RUN_HISTORY = false;
 function hlRunViewChanged() {
-  const topic = S.route === 'chat' ? HL.topic : null, history = !!topic && hlViewShown('run');
-  const newlyShown = topic !== HL_RUN_VIEW || history !== HL_RUN_HISTORY;
-  if (newlyShown) {
-    HL_RUN_VIEW = topic;
-    HL_RUN_HISTORY = history;
-    if (topic && history && !HLP.adapters) hlAdaptersRead().then(hlDrawSoon, function () {});
-  }
-  if (!history) return;
+  const topic = S.route === 'chat' ? HL.topic : null;
+  if (!topic || !hlViewShown('run')) return;
   const list = hlRunMembersId(topic), key = S.folds[FOLD_ROW + list];
   if (topic.runExpansion?.key !== key) topic.runExpansion = { key: key };
   const expanded = topic.participants?.find(function (p) { return rowOpen(list, 'm:' + p.memberId); });
@@ -577,12 +514,6 @@ function hlRunViewChanged() {
     if (hlRunSessionOpen(topic, expanded, hlRunSessionKey(session.sessionId))) {
       hlRunSessionTurnsRead(topic, expanded.memberId, session, groups.get(session.sessionId)?.length || 0);
     }
-  }
-  const member = !expanded.removed && hlMember(expanded.memberId);
-  const fingerprint = hlRunQuotaAllowed(member) ? hlRunQuotaFingerprint(member) : null;
-  if (newlyShown || topic.runExpansion.quota !== fingerprint) {
-    topic.runExpansion.quota = fingerprint;
-    if (fingerprint) hlRunQuotaRead(member);
   }
 }
 onRender(hlRunViewChanged);
@@ -1075,8 +1006,7 @@ function hlConnect() {
   });
   on('notices.changed', readNotices);
   on('drafts.changed', function () { hlFetch('GET', '/api/drafts').then(function (d) { HL.drafts = d; hlInboxSync(); hlDrawSoon(); }, function () {}); return false; });
-  on('members.changed', function (d) {
-    if (d.removed) HL_RUN_QUOTAS.delete(d.id);
+  on('members.changed', function () {
     const reading = ++membersRead;
     hlFetch('GET', '/api/members').then(function (m) {
       if (reading !== membersRead) return;
@@ -1088,7 +1018,6 @@ function hlConnect() {
       hlStreamTouchAll();
       if (HL.topic) hlParticipantsRead(HL.topic);
       hlMdInvalidate();
-      hlRefreshVisibleMemberQuotas();
       render(true);
     });
   });

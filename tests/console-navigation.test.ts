@@ -10,6 +10,7 @@ import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
 const read = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url), 'utf8');
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
 const { pdl, i18n: themeI18n } = JSON.parse(read('theme/theme.json'));
+const pdlSource = JSON.parse(JSON.stringify(pdl));
 const tZh = (v: unknown): unknown => {
   if (typeof v !== 'string' || !v.startsWith('t:')) return v;
   return v.slice(2).split('.').reduce((o: any, k) => o?.[k], themeI18n.zh) ?? v;
@@ -6191,110 +6192,251 @@ test('expanded execution rows fetch member history, retain real reply addresses,
   assert.equal(run("rows('recent').canStop || rows('recent').canSeal"), false);
 });
 
-test('quota is read on expansion per member and config, including key changes during a read', async () => {
-  const { run, json } = runPanel();
-  await run(`
-    HLP.adapters = [{ name: 'echo', capabilities: { quota: true } }];
-    HL.members = [member('a', { key: 'old' }), member('b'), member('c'), member('d'), member('off'), member('missing')];
-    reply(topicPath('first', 'participants'), HL.members.map(m => participant(m.id)));
-    const old = Promise.withResolvers(), fresh = Promise.withResolvers();
-    reply(quotaPath('a'), old.promise);
-    reply(quotaPath('b'), [{ label: 'B 的周额度', usedPercent: 12 }]);
-    reply(quotaPath('c'), []);
-    unavailable(quotaPath('d'));
-    hlOpenTopic('first');
+test('keys quota pump caps visible member reads, aborts them on route exit, and resumes on return', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    HL.members = Array.from({ length: 7 }, (_, i) => ({ id: 'm' + i, name: 'm' + i, handle: 'm' + i, adapter: 'echo', key: '', options: {}, enabled: true }));
+    const markers = HL.members.map((m) => ({ id: m.id, getAttribute: (name) => name === 'data-quota-member' ? m.id : null, getClientRects: () => [{}] }));
+    document.querySelectorAll = (selector) => selector === '[data-quota-member]' ? markers : [];
+    globalThis.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; this.observed = new Set(); }
+      observe(el) {
+        this.observed.add(el);
+        queueMicrotask(() => { if (this.observed.has(el)) this.cb([{ target: el, isIntersecting: true }]); });
+      }
+      unobserve(el) { this.observed.delete(el); }
+      disconnect() { this.observed.clear(); }
+    };
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.__quotaRequests = [];
+    globalThis.__aborted = [];
+    globalThis.__signals = [];
+    globalThis.__allRequests = [];
+    globalThis.hlFetch = (method, path, body, signal) => {
+      __allRequests.push(method + ' ' + path);
+      if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
+      if (path.includes('/quota?member=')) {
+        __quotaRequests.push(path);
+        __signals.push(signal);
+        return new Promise((resolve, reject) => {
+          signal?.addEventListener('abort', () => { __aborted.push(path); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); });
+        });
+      }
+      return Promise.resolve([]);
+    };
   `);
-  await settlePanel();
-  run("showPanel('run'); hlRunViewChanged()");
-  assert.equal(run("requests.filter(r => r.path.includes('/quota')).length"), 0);
-  run("expand('a'); hlRunViewChanged(); hlRunViewChanged()");
-  assert.equal(run("requested(quotaPath('a'))"), 1);
-
-  run(`
-    reply(quotaPath('a'), fresh.promise);
-    reply('/api/members', HL.members.map(m => m.id === 'a' ? { ...m, key: 'new' } : m));
-    emit('members.changed', {});
-  `);
-  await settlePanel();
-  run(`
-    hlRunViewChanged();
-    const reset = 1795506021000;
-    fresh.resolve([{ label: '新 key 的五小时额度', usedPercent: 0, resetsAt: reset }, { label: '只给重置时间', resetsAt: reset }]);
-  `);
-  await settlePanel();
-  run("old.resolve([{ label: '旧 key 的额度', usedPercent: 95 }])");
-  await settlePanel();
-  assert.deepEqual(json("rows('a').quotas.groups.flatMap(g => g.items).map(item => item.tip)"), json(`[
-    '新 key 的五小时额度 · 已用 0% · ' + hlMsgTime(reset) + ' 重置',
-    '只给重置时间 · ' + hlMsgTime(reset) + ' 重置',
-  ]`));
-  assert.equal(run("rows('a').hasQuotas"), true);
-  assert.equal(run("requested(quotaPath('a'))"), 2);
-  run("expand('b'); hlRunViewChanged()");
-  await settlePanel();
-  assert.equal(run("requested(quotaPath('b'))"), 1);
-  assert.equal(run("rows('b').quotas.groups[0].items[0].tip"), 'B 的周额度 · 已用 12%');
-  assert.equal(run("rows('b').quotas.groups[0].items[0].usedPercent"), 12);
-  run("expand('a'); expand('a'); expand('a')");
-  assert.equal(run("requested(quotaPath('a'))"), 2);
-  run("expand('c'); expand('d')");
-  await settlePanel();
-  assert.equal(run("requested(quotaPath('c'))"), 1);
-  assert.equal(run("requested(quotaPath('d'))"), 1);
-  assert.equal(run("['c', 'd'].every(id => rows(id).hasQuotas && rows(id).quotas.groups.length === 0)"), true);
-  run("HLP.adapters = [{ name: 'echo', capabilities: { quota: false } }]; expand('off')");
-  assert.equal(run("requested(quotaPath('off'))"), 0);
-  run("HLP.adapters = []; expand('missing')");
-  assert.equal(run("requested(quotaPath('missing'))"), 0);
-  assert.equal(run("requested('/api/adapters')"), 0);
+  mountConsolePlugin(nav, 'keys');
+  nav.run("PAGES.members = PAGES.members || (() => {}); go('members')");
+  await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 10)))");
+  assert.equal(nav.run('__quotaRequests.length'), 2);
+  nav.run("go('system'); PLUG_INDEX.get('keys').ui.update()");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__aborted.length'), 2);
+  const started = Number(nav.run('__quotaRequests.length'));
+  nav.run("go('members'); PLUG_INDEX.get('keys').ui.update()");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__quotaRequests.length'), started + 2);
 });
 
-test('manually refreshing an execution member only reads that account and preserves the open row', async () => {
-  const { run, json } = runPanel();
-  await run(`
-    const capabilities = Promise.withResolvers();
-    reply('/api/adapters', capabilities.promise);
-    HL.members = [member('a', { key: 'one' }), member('b', { key: 'two' }), member('off', { adapter: 'other' })];
-    reply(topicPath('first', 'participants'), ['a', 'b', 'off', 'removed'].map(id => participant(id, { removed: id === 'removed' })));
-    reply(quotaPath('a') + '&fresh=true', [{ label: 'A', usedPercent: 1 }]);
-    reply(quotaPath('b'), [{ label: 'B', usedPercent: 12 }]);
-    const openRow = id => rowOpen(hlRunMembersId(HL.topic), 'm:' + id);
-    const percent = id => rows(id).quotas.groups[0].items[0].usedPercent;
-    hlOpenTopic('first');
+test('keys quota ignores stale identity responses and dedupes a manual fresh refresh', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    HL.members = [{ id: 'm0', name: 'm0', handle: 'm0', adapter: 'echo', key: 'k0', options: {}, enabled: true }];
+    const markers = [{ getAttribute: (name) => name === 'data-quota-member' ? 'm0' : null, getClientRects: () => [{}] }];
+    document.querySelectorAll = (selector) => selector === '[data-quota-member]' ? markers : [];
+    globalThis.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; this.observed = new Set(); }
+      observe(el) { this.observed.add(el); queueMicrotask(() => { if (this.observed.has(el)) this.cb([{ target: el, isIntersecting: true }]); }); }
+      unobserve(el) { this.observed.delete(el); }
+      disconnect() { this.observed.clear(); }
+    };
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.__quotaCalls = [];
+    globalThis.__aborted = [];
+    globalThis.hlFetch = (method, path, body, signal) => {
+      if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
+      if (path.includes('/quota?member=')) {
+        const call = { path, signal };
+        __quotaCalls.push(call);
+        return new Promise((resolve) => {
+          call.resolve = resolve;
+          signal?.addEventListener('abort', () => { __aborted.push(path); });
+        });
+      }
+      return Promise.resolve([]);
+    };
   `);
-  await settlePanel();
-  assert.equal(run("requested('/api/adapters')"), 0);
-  run("showPanel('run'); expand('b'); hlRunViewChanged()");
-  assert.equal(run("requested('/api/adapters')"), 1);
-  assert.equal(run("rows('b').canRefreshQuota || requested(quotaPath('b')) > 0"), false);
-  run("capabilities.resolve([{ name: 'echo', capabilities: { quota: true } }, { name: 'other', capabilities: { quota: false } }])");
-  await settlePanel();
-  run('hlRunViewChanged()');
-  await settlePanel();
-  assert.deepEqual(json("vm().members.map(m => m.canRefreshQuota)"), [true, true, false, false]);
-  await run("A.hlRunQuotaRefresh({ id: 'a' })");
-  assert.deepEqual(json("[openRow('a'), openRow('b'), percent('a'), percent('b')]"), [false, true, 1, 12]);
-  run(`
-    HL_RUN_QUOTAS.get('b').until = 0;
-    requests.length = 0;
-    const changed = Promise.withResolvers();
-    reply(quotaPath('a') + '&fresh=true', changed.promise);
-    A.hlRunQuotaRefresh({ id: 'a' });
-    A.hlRunQuotaRefresh({ id: 'a' });
-    hlRunViewChanged();
+  mountConsolePlugin(nav, 'keys');
+  nav.run("PAGES.members = PAGES.members || (() => {}); go('members')");
+  await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 10)))");
+  assert.equal(nav.run('__quotaCalls.length'), 1);
+  assert.equal(nav.run('__quotaCalls[0].path'), '/api/adapters/echo/quota?member=m0');
+
+  nav.run("HL.members[0] = { ...HL.members[0], key: 'k1' }; PLUG_INDEX.get('keys').ui.update()");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__quotaCalls.length'), 2);
+  assert.equal(nav.run('__aborted.length'), 1);
+  nav.run(`__quotaCalls[0].resolve([{ label: 'Stale identity', usedPercent: 77 }])`);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  let modelText = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
+  assert.doesNotMatch(modelText, /Stale identity/);
+  assert.equal(JSON.parse(modelText).quotaRefreshing, true);
+
+  nav.run(`const acts = PLUG_INDEX.get('keys').ui.actions;
+    globalThis.__p1 = acts.refreshMemberQuota({ id: 'm0' });
+    globalThis.__p2 = acts.refreshMemberQuota({ id: 'm0' });`);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__p1 === __p2'), true);
+  assert.equal(nav.run(`__quotaCalls.filter((c) => c.path.includes('fresh=true')).length`), 1);
+  assert.equal(nav.run('__aborted.length'), 2);
+
+  nav.run(`__quotaCalls.find((c) => c.path.includes('fresh=true')).resolve([
+    { label: 'Group · Zero', usedPercent: 0, resetsAt: null, cachedAt: 1000 },
+    { label: 'Group · Reset only', usedPercent: null, resetsAt: Date.now() + 3600000, cachedAt: 1000 },
+  ])`);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  modelText = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
+  const model = JSON.parse(modelText);
+  assert.equal(model.quota.groups.length, 1);
+  assert.equal(model.quota.groups[0].items[0].gauge.num, 0);
+  assert.equal(Boolean(model.quota.groups[0].items[1].resetIn), true);
+  assert.match(model.quota.groups[0].items[0].tip, /最近成功采样/);
+  assert.equal(model.quotaRefreshing, false);
+
+  nav.run(`__quotaCalls[1].resolve([{ label: 'Replaced ordinary read', usedPercent: 88 }])`);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  modelText = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
+  assert.doesNotMatch(modelText, /Replaced ordinary read/);
+  assert.match(modelText, /Zero/);
+})
+
+test('keys explicit quota refresh stays in demand before the first IO delivery', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    HL.members = [{ id: 'm0', name: 'm0', handle: 'm0', adapter: 'echo', key: '', options: {}, enabled: true }];
+    const markers = [{ getAttribute: (name) => name === 'data-quota-member' ? 'm0' : null, getClientRects: () => [{}] }];
+    document.querySelectorAll = (selector) => selector === '[data-quota-member]' ? markers : [];
+    globalThis.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.__quotaCalls = [];
+    globalThis.hlFetch = (method, path, body, signal) => {
+      if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
+      if (path.includes('/quota?member=')) {
+        const call = { path, signal };
+        __quotaCalls.push(call);
+        return new Promise((resolve) => { call.resolve = resolve; });
+      }
+      return Promise.resolve([]);
+    };
   `);
-  assert.deepEqual(json("[rows('a').quotaRefreshing, rows('b').quotaRefreshing, percent('a')]"), [true, false, 1]);
-  run("changed.resolve([{ label: 'A', usedPercent: 0 }])");
-  await settlePanel();
-  run("hlRunViewChanged()");
-  assert.deepEqual(json("requests"), [{ method: 'GET', path: '/api/adapters/echo/quota?member=a&fresh=true' }]);
-  assert.deepEqual(json("[openRow('a'), openRow('b'), rows('a').quotaRefreshing, percent('a'), percent('b')]"), [false, true, false, 0, 12]);
-  run("expand('a'); reply(quotaPath('a') + '&fresh=true', [{ label: 'A', usedPercent: 25 }])");
-  await run("A.hlRunQuotaRefresh({ id: 'a' })");
-  run("A.hlRunQuotaRefresh({ id: 'off' }); A.hlRunQuotaRefresh({ id: 'removed' }); hlRunViewChanged()");
-  assert.deepEqual(json("requests.map(r => r.path)"), ['/api/adapters/echo/quota?member=a&fresh=true', '/api/adapters/echo/quota?member=a&fresh=true']);
-  assert.deepEqual(json("[openRow('a'), openRow('b'), percent('a'), percent('b')]"), [true, false, 25, 12]);
-});
+  mountConsolePlugin(nav, 'keys');
+  nav.run("PAGES.members = PAGES.members || (() => {}); go('members')");
+  await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 10)))");
+  assert.equal(nav.run('__quotaCalls.length'), 0, 'no ordinary read before IO intersects');
+
+  nav.run("PLUG_INDEX.get('keys').ui.actions.refreshMemberQuota({ id: 'm0' })");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__quotaCalls.length'), 1);
+  assert.equal(nav.run('__quotaCalls[0].path'), '/api/adapters/echo/quota?member=m0&fresh=true');
+  nav.run(`__quotaCalls[0].resolve([{ label: 'Week', usedPercent: 25, resetsAt: Date.now() + 604800000 }])`);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  const shown = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
+  assert.match(shown, /Week/);
+  assert.match(shown, /"num":25/);
+
+  nav.run("PLUG_INDEX.get('keys').ui.actions.refreshMemberQuota({ id: 'm0' })");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__quotaCalls.length'), 2);
+  nav.run("go('system'); PLUG_INDEX.get('keys').ui.update()");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__quotaCalls[1].signal.aborted'), true);
+})
+
+test('keys owns member quota fragments and execution insertion anchors', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  const memberPage = JSON.stringify(pdlSource.views['page.members']);
+  const runPage = JSON.stringify(pdlSource.views['ws.run']);
+  nav.run(`
+    PDL_VIEWS['page.members'] = ${memberPage};
+    PDL_VIEWS['ws.run'] = ${runPage};
+    HL.members = [{ id: 'm1', name: 'Dex', handle: 'dex', adapter: 'echo', key: '', options: {}, enabled: true }];
+    const markers = [{ getAttribute: (name) => name === 'data-quota-member' ? 'm1' : null, getClientRects: () => [{}] }];
+    document.querySelectorAll = (selector) => selector === '[data-quota-member]' ? markers : [];
+    globalThis.IntersectionObserver = class {
+      constructor(cb) { this.cb = cb; this.observed = new Set(); }
+      observe(el) { this.observed.add(el); queueMicrotask(() => { if (this.observed.has(el)) this.cb([{ target: el, isIntersecting: true }]); }); }
+      unobserve(el) { this.observed.delete(el); }
+      disconnect() { this.observed.clear(); }
+    };
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.hlFetch = (method, path) => {
+      if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
+      return Promise.resolve([]);
+    };
+  `);
+  mountConsolePlugin(nav, 'keys');
+  nav.run("PAGES.members = PAGES.members || (() => {}); go('members')");
+  await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 10)))");
+  const fragment = JSON.parse(readPlugin('keys/console/pdl.json'));
+  const memberInsert = fragment.inserts.find((x: any) => x.id === 'member-quota');
+  assert.deepEqual(memberInsert, {
+    id: 'member-quota', anchor: 'members.row.toggle', at: 'before',
+    node: { w: 'auto', control: { type: 'view', id: 'keys.memberQuotaCompact', data: '@' } },
+  });
+  const executionInsert = fragment.inserts.find((x: any) => x.id === 'execution-member-quota');
+  assert.deepEqual(executionInsert, {
+    id: 'execution-member-quota', anchor: 'execution.member.details', at: 'inside',
+    node: { type: 'view', id: 'keys.memberQuotaDetail', data: '@' },
+  });
+  assert.equal(nav.run(`pdlPluginRejects(${readPlugin('keys/console/pdl.json')}, 'keys').length`), 0);
+  const compact = nav.run("pdlViewOf('keys.memberQuotaCompact', { id: 'm1' })") as string;
+  assert.match(compact, /data-quota-member="m1"/);
+  const detail = nav.run("pdlViewOf('keys.memberQuotaDetail', { id: 'm1' })") as string;
+  assert.match(detail, /data-quota-member="m1"/);
+  assert.match(detail, /账号额度/);
+
+  const memberData = `{ id: 'm1', name: 'Dex', instanceCounts: '1 个实例', sub: '@dex · Echo', on: true, instances: [] }`;
+  const memberRow = () => nav.run(`(function () {
+    const section = PDL_VIEWS['page.members'].blocks.find((b) => b.blocks && b.blocks[0] && b.blocks[0].from === '$.members');
+    return pvRowHtml(section.blocks[0].row, ${memberData}, {}, 'members-list');
+  })()`) as string;
+  const enabledMemberRow = memberRow();
+  assert.match(enabledMemberRow, /data-quota-member="m1"/);
+  assert.ok(enabledMemberRow.indexOf('data-quota-member="m1"') < enabledMemberRow.indexOf('data-act="hlMemberToggle"'));
+  assert.match(enabledMemberRow, /data-act="hlMemberEdit"/);
+  assert.match(enabledMemberRow, /data-act="hlMemberRemove"/);
+  assert.match(enabledMemberRow, /data-act="hlMemberToggle"/);
+
+  nav.run(`S.folds[FOLD_ROW + 'hl-run-members'] = 'm:m1'`);
+  const executionRow = () => nav.run(`(function () {
+    const pane = PDL_VIEWS['ws.run'].blocks[0].panes[0];
+    const list = pane.blocks.find((b) => b.from === '$.members');
+    return pvRowHtml(list.row, { key: 'm:m1', id: 'm1', title: 'Dex', sessions: [], kv: [], gauge: null }, {}, 'hl-run-members');
+  })()`) as string;
+  const enabledExecutionRow = executionRow();
+  assert.match(enabledExecutionRow, /data-quota-member="m1"/);
+  assert.match(enabledExecutionRow, /plugin:keys\/refreshMemberQuota/);
+
+  nav.run('hlPluginIndexApply([], {})');
+  const disabledMemberRow = memberRow();
+  const disabledExecutionRow = executionRow();
+  assert.doesNotMatch(disabledMemberRow, /data-quota-member/);
+  assert.doesNotMatch(disabledExecutionRow, /data-quota-member|plugin:keys\/refreshMemberQuota/);
+})
 
 test('execution retains sealed sessions and unknown turns when the member opens a new session', async () => {
   const { run, json } = runPanel();
@@ -6480,7 +6622,7 @@ test('copy fields render a selectable readonly value and send the full value to 
 });
 
 test('execution declares separate trajectory, message, stop, seal, and schedule actions with inset expansions', () => {
-  const panes = (pdl.views['ws.run'].blocks[0] as { panes: Array<any> }).panes;
+  const panes = (pdlSource.views['ws.run'].blocks[0] as { panes: Array<any> }).panes;
   assert.equal(panes.length, 3);
   assert.deepEqual([panes[1].when, panes[1].back.act], ['$.sessionPane', 'hlRunSessionClose']);
   assert.deepEqual([panes[2].when, panes[2].back.act], ['$.hasTrajDetail', 'hlTrajClose']);
@@ -6506,9 +6648,12 @@ test('execution declares separate trajectory, message, stop, seal, and schedule 
   assert.deepEqual(members.cols.slice(1).map((c: { control: { act: string; icon: string }; when: string }) => [c.control.act, c.control.icon, c.when]), [
     ['hlStopOne', 'stop', '@canStop'], ['hlSeal', 'archive', '@canSeal'],
   ]);
-  assert.deepEqual(members.acts.map((a: any) => ({ ...a, label: tZh(a.label) })), [
-    { label: '刷新额度', icon: 'refresh', act: 'hlRunQuotaRefresh', args: { id: '@id' }, busy: '@quotaRefreshing', when: '@canRefreshQuota' },
-  ]);
+  assert.equal(members.acts, undefined);
+  const details = members.expand.find((b: { key?: string }) => b.key === 'execution.member.details');
+  assert.deepEqual(details, { type: 'box', key: 'execution.member.details', blocks: [] });
+  const kvIndex = members.expand.findIndex((b: { from?: string }) => b.from === '@kv');
+  assert.equal(members.expand[kvIndex + 1], details);
+  assert.equal(members.expand[kvIndex + 2].from, '@sessions');
   assert.equal(blocks.some((b: { id?: string }) => b.id === 'hl-run-jobs'), false, 'ws.run no longer hardcodes background job list');
   const bgFragment = readPlugin('background/console/pdl.json');
   const bgPdl = JSON.parse(bgFragment);
@@ -6526,8 +6671,9 @@ test('execution declares separate trajectory, message, stop, seal, and schedule 
   assert.equal(nav.run(`pdlPluginRejects(${bgFragment}, 'background').length`), 0);
   nav.run(`PDL_COMPONENTS.hlGauge = () => '<span class="test-context-gauge">6</span>';`);
   const memberRow = nav.run(`pvRowHtml(${JSON.stringify(members)}, { key: 'm:probe', id: 'probe', title: '成员',
-    gauge: { num: 6 }, canRefreshQuota: true, canStop: true, canSeal: true }, {}, 'hl-run-members')`);
-  assert.match(memberRow, /class="lr-cols">.*test-context-gauge.*class="lr-acts">.*data-act="hlRunQuotaRefresh".*class="lr-ctls">.*data-act="hlStopOne".*data-act="hlSeal"/);
+    gauge: { num: 6 }, canStop: true, canSeal: true }, {}, 'hl-run-members')`);
+  assert.match(memberRow, /class="lr-cols">.*test-context-gauge.*class="lr-ctls">.*data-act="hlStopOne".*data-act="hlSeal"/);
+  assert.doesNotMatch(memberRow, /hlRunQuotaRefresh/);
   const jobRow = (go: string) => nav.run(`pvRowHtml(${JSON.stringify(jobs)}, { id: 'job_test', title: 'exit 0', go: ${JSON.stringify(go)}, hasGo: ${Boolean(go)} }, {}, 'hl-run-jobs')`);
   assert.match(jobRow('chat-top_here/msg_done'), /<div class="lr-head"[^>]*data-act="hlGo"[^>]*tabindex="0">.*class="lr-acts">.*data-act="hlGo" data-a="chat-top_here\/msg_done"/);
   assert.doesNotMatch(jobRow(''), /tabindex=|class="lr-acts"|data-act="hlGo"/);
@@ -9792,7 +9938,7 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
     let saved = false;
     globalThis.hlFetch = async (method) => method === 'POST' ? { path: '/api/terminals/fixture' } : [{ id: 'account_a', name: 'Work', dir: '/profiles/work', loggedIn: saved }];`);
   mountConsolePlugin(nav, 'keys');
-  nav.run("HLP.keys = [{ id: 'account_a', name: 'Work', dir: '/profiles/work', loggedIn: false }];");
+  await nav.run("A['plugin:keys/readQuotaAccounts']()");
   await nav.run("A['plugin:keys/hlAccountLogin']({ id: 'account_a' })");
   assert.equal(nav.run('S.dialog.commandTerminal.path'), '/api/terminals/fixture');
   assert.equal(nav.run('S.dialog.layout'), 'viewport');
@@ -9824,6 +9970,8 @@ test('keys page shows local defaults and managed accounts together with deduplic
       { id: 'm_codex_key', name: 'Dex Key', handle: 'codex_key', kind: 'agent', adapter: 'codex', key: 'key_openai', enabled: true, options: {} },
     ];
     let codexPct = 18;
+    const extraKeys = [];
+    globalThis.__extraKeys = extraKeys;
     const requests = [];
     globalThis.__requests = requests;
     globalThis.render = () => {};
@@ -9835,7 +9983,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
         return Promise.resolve([
           { id: 'key_kimi', name: 'Kimi Coding', protocol: 'openai', endpoint: 'https://api.kimi.com/coding/v1' },
           { id: 'key_openai', name: 'Gateway', protocol: 'openai-responses', endpoint: 'https://gateway.example/v1' },
-        ]);
+        ].concat(extraKeys));
       }
       if (path === '/api/keys/accounts/local') return Promise.resolve([
         { key: 'codex', adapter: 'codex', customCmd: '', members: ['m_codex_off', 'm_codex_on'], rep: 'm_codex_on' },
@@ -9871,6 +10019,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
       if (path === '/api/adapters/codex/quota?member=m_codex_key') {
         return Promise.resolve([]);
       }
+      if (path === '/api/adapters/codex/quota?key=account_c') return Promise.resolve([]);
       return Promise.reject(new Error('unexpected ' + path));
     };
     globalThis.__bumpCodex = () => { codexPct = 33; };
@@ -9915,10 +10064,9 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.match(htmlZh, /客户端账号/);
   assert.doesNotMatch(htmlZh, /客户端订阅/);
   assert.match(htmlZh, /API 密钥/);
-  assert.match(htmlZh, /data-member-quota="m_codex_on"/);
-  assert.match(htmlZh, /Reset:/);
+  assert.doesNotMatch(htmlZh, /data-member-quota|data-quota-member/);
+  assert.match(htmlZh, /重置:/);
   assert.match(htmlZh, /未提供额度/);
-  assert.match(htmlZh, /data-member-quota="m_kimi_key"/);
   assert.match(htmlZh, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="codex"[^>]*aria-label="刷新额度"/);
   assert.match(htmlZh, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="key_kimi"[^>]*aria-label="刷新额度"/);
   assert.doesNotMatch(htmlZh, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="claude"/);
@@ -9952,11 +10100,12 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.match(htmlEn, /API keys/);
   assert.match(htmlEn, /No quota data/);
   assert.match(htmlEn, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="codex"[^>]*aria-label="Refresh quota"/);
-  nav.run(`HLP.keys.push(
+  nav.run(`__extraKeys.push(
       { id: 'account_w', name: 'Work', adapter: 'claude', dir: '/profiles/work', loggedIn: true },
       { id: 'account_c', name: 'Codex Work', adapter: 'codex', dir: '/profiles/codex-work', loggedIn: true }
     );
     S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';`);
+  await nav.run("A['plugin:keys/readQuotaAccounts']()");
   const together = nav.run("pdlView('page.keys')") as string;
   assert.match(together, /Work/);
   assert.match(together, /Local default/);
@@ -10104,7 +10253,10 @@ test('ops puts credential sources in quotas and renders one selectable reset-awa
     globalThis.__setField = (id, v) => { fieldValues[id] = v; };
     globalThis.val = (id) => fieldValues[id] ?? '';
     let activeTab = 'quota';
-    VM['plugin:ops/dashboard'] = () => ({ tab: activeTab });
+    document.querySelectorAll = (selector) => {
+      const note = selector.includes('keys-quota-history') ? 'usage' : selector.includes('keys-quota-panel') ? 'quota' : '';
+      return note && activeTab === note ? [{ getClientRects: () => [{}] }] : [];
+    };
     var burnNow = Date.now();
     const burn = {
       range: '24h', now: burnNow,
@@ -10295,7 +10447,9 @@ test('ops puts credential sources in quotas and renders one selectable reset-awa
   await nav.run('(() => { const on = S.dialog.on; S.dialog = null; return on(); })()');
   const tierPost = JSON.parse(nav.run("JSON.stringify(__posts.find((post) => post.path === '/api/keys/tiers'))") as string);
   assert.deepEqual(tierPost.body, { key: 'codex', tier: '20x' });
-  assert.equal(nav.run("HLP.tiers.codex"), '20x');
+  nav.run("A['plugin:keys/hlAccountTier']({ key: 'codex', title: 'Codex 本机' })");
+  assert.equal(nav.run('S.dialog.fields[0].value'), '20x');
+  nav.run('S.dialog = null');
 });
 
 test('multi-tab main window renders tabs inside the single topic.header row with the plus button outside the scroll strip', () => {

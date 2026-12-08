@@ -3863,42 +3863,6 @@ async function hlDirPick(title, on) {
 /* 执行: what is running for this topic now and the turns that have ended; plugin sections insert into execution.sections. */
 const HL_RUN_TONES = { starting: 'info', running: 'run', completed: 'ok', failed: 'danger', canceled: 'warn' };
 const HL_RUN_MEMBER_STATE_KEYS = { running: 'hl.run.mRunning', idle: 'hl.run.mIdle', ended: 'hl.run.mEnded', sealed: 'hl.run.mSealed' };
-function hlResetIn(ms, now) {
-  if (ms == null) return '';
-  const diff = ms - (now == null ? Date.now() : now);
-  if (diff <= 0) return tc('hl.run.resetSoon');
-  const mins = Math.ceil(diff / 60000);
-  const days = Math.floor(mins / 1440);
-  const hours = Math.floor((mins % 1440) / 60);
-  const rem = mins % 60;
-  if (days > 0) return hours ? tc('hl.run.durDaysHours', days, hours) : tc('hl.run.durDays', days);
-  if (hours > 0) return rem ? tc('hl.run.durHoursMins', hours, rem) : tc('hl.run.durHours', hours);
-  return tc('hl.run.durMins', mins);
-}
-const HL_QUOTA_TEXT = pdlReads('hlQuotaText', { remaining: hlResetIn });
-function hlRunQuotaGroups(windows) {
-  if (!windows || !windows.length) return [];
-  const groups = [], byName = new Map();
-  windows.forEach(function (w) {
-    const raw = String(w.label || '').trim();
-    const parts = raw.split(' · ');
-    const group = parts.length > 1 ? parts[0] : '';
-    const name = parts.length > 1 ? parts.slice(1).join(' · ') : raw;
-    const pct = w.usedPercent != null ? Math.min(100, Math.max(0, Math.round(w.usedPercent))) : null;
-    const resetIn = HL_QUOTA_TEXT.remaining(w.resetsAt);
-    const tip = [raw, pct != null ? tc('hl.run.usedPct', pct) : '',
-      w.resetsAt != null ? tc('hl.run.resetsAt', hlMsgTime(w.resetsAt)) : '',
-      w.cachedAt != null ? tc('hl.run.quotaCachedAt', hlMsgTime(w.cachedAt)) : ''].filter(Boolean).join(' · ');
-    const item = {
-      label: raw, group: group, name: name, usedPercent: pct, resetsAt: w.resetsAt, resetIn: resetIn, tip: tip,
-      gauge: { num: pct, tip: tip, aria: tip },
-    };
-    let entry = byName.get(group);
-    if (!entry) { entry = { title: group, items: [] }; byName.set(group, entry); groups.push(entry); }
-    entry.items.push(item);
-  });
-  return groups;
-}
 function hlContextGauge(usage, mark) {
   const used = usage?.contextUsed, size = usage?.contextSize;
   const pct = size && used != null ? Math.round(100 * used / size) : null;
@@ -4012,15 +3976,10 @@ function hlRunMember(topic, p, messages, archived) {
     return hlRunSession(topic, p, s, numbers.get(s.sessionId), groups.get(s.sessionId) || [], messages);
   });
   const doing = hlParticipantDoing(p);
-  const quota = p.removed ? [] : hlRunQuotaWindows(member);
-  const quotaGroups = hlRunQuotaGroups(quota);
-  const quotaRefreshing = !p.removed && hlRunQuotaLoading(member);
-  const quotas = p.removed ? null : { groups: quotaGroups, loading: !quotaGroups.length && quotaRefreshing };
   return {
-    key: 'm:' + id, id: id, who: id, title: member?.name || id, handle: member ? '@' + member.handle : '',
+    key: 'm:' + id, id: id, removed: !!p.removed, who: id, title: member?.name || id, handle: member ? '@' + member.handle : '',
     live: running, doing: doing, gauge: gauge.badge, pct: gauge.pct,
-    quotas: quotas, hasQuotas: !p.removed, sessions: sessions,
-    canRefreshQuota: !p.removed && !!hlRunQuotaAllowed(member), quotaRefreshing: quotaRefreshing,
+    sessions: sessions,
     canStop: canAct && running, canSeal: canAct && p.eligible && (running || p.state === 'idle' || !!p.sessionId),
     kv: [
       { id: 'usage', k: tc('hl.msg.kvUsage'), v: [us.input != null ? tc('hl.msg.inputTokens', hlK(us.input)) : '',
@@ -4053,7 +4012,6 @@ VM.hlRun = function () {
     traj: sess ? sess.traj : [], trajNone: sess ? sess.trajNone : true, trajEmpty: sess ? sess.trajEmpty : '',
     trajDetail: sess ? sess.trajDetail : { none: true, kv: [], go: '' }, hasTrajDetail: !!(sess && !sess.trajDetail.none) };
 };
-A.hlRunQuotaRefresh = function (d) { return hlRunQuotaRead(hlMember(d.id), true); };
 /* What a member is doing in a topic, and how full its context is. One place decides the words. */
 function hlMemberState(tid, m) {
   const t = HL.topic && HL.topic.id === tid ? HL.topic : null, live = t ? Object.keys(t.live).map(function (k) { return t.live[k]; }).filter(function (x) { return x.memberId === m.id; })[0] : null;
@@ -4695,8 +4653,6 @@ function hlAdaptersRead(afterChange) {
   }
   return HL_ADAPTERS_READ ??= hlFetch('GET', '/api/adapters').then(function (adapters) {
     HLP.adapters = adapters;
-    HL_RUN_MEMBER_ROW.touchAll();
-    hlRefreshVisibleMemberQuotas();
     return adapters;
   }).finally(function () { HL_ADAPTERS_READ = null; });
 }
@@ -4762,16 +4718,6 @@ function hlDefaultMember() {
   const chosen = hlMember(hlDefaultMemberId());
   return chosen?.canReceive ? chosen : null;
 }
-function hlMemberQuota(member) {
-  const rings = hlRunQuotaGroups(hlRunQuotaWindows(member)).flatMap(function (group) {
-    return group.items.map(function (item) { return item.gauge; });
-  });
-  if (!rings.length) {
-    const tip = tc(hlRunQuotaLoading(member) ? 'hl.run.quotaLoading' : 'hl.run.quotaUnavailable');
-    rings.push({ num: null, tip: tip, aria: tip });
-  }
-  return { id: member.id, rings: rings };
-}
 const HL_MEMBER_ORDER = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 function hlCompareMemberSettings(a, b) {
   return HL_MEMBER_ORDER.compare(a.adapter, b.adapter)
@@ -4813,7 +4759,7 @@ VM.hlMembers = function () {
       return { id: m.id, name: m.name, isDefault: !!def && def.id === m.id && on.length > 1,
         instanceCounts: tc('hl.members.instanceCounts', active, instances.length - active),
         sub: ['@' + m.handle, a ? a.title : m.adapter, hlMemberModel(m)].filter(Boolean).join(' · ') + (m.enabled ? '' : tc('hl.members.disabledTag')),
-        on: m.enabled, instances: instances, quota: hlMemberQuota(m) };
+        on: m.enabled, instances: instances };
     })
   };
 };

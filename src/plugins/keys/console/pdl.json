@@ -247,6 +247,48 @@
         }
       ]
     },
+    "keys.memberQuotaCompact": {
+      "vm": "plugin:keys/memberQuota",
+      "inputVm": true,
+      "bare": true,
+      "blocks": [
+        {
+          "type": "component",
+          "use": "hlMemberQuotas",
+          "props": "@rings",
+          "when": "@rings"
+        }
+      ]
+    },
+    "keys.memberQuotaDetail": {
+      "vm": "plugin:keys/memberQuota",
+      "inputVm": true,
+      "bare": true,
+      "blocks": [
+        {
+          "type": "toolbar",
+          "items": [
+            {
+              "type": "button",
+              "iconOnly": true,
+              "size": "xs",
+              "icon": "refresh",
+              "label": "t:keys.refreshQuota",
+              "act": "plugin:keys/refreshMemberQuota",
+              "args": { "id": "@id" },
+              "busy": "@quotaRefreshing",
+              "when": "@canRefresh"
+            }
+          ]
+        },
+        {
+          "type": "component",
+          "use": "hlQuotas",
+          "props": "@quota",
+          "when": "@quota"
+        }
+      ]
+    },
     "ops.quotas": {
       "vm": "plugin:keys/quotas",
       "blocks": [
@@ -412,6 +454,29 @@
   },
   "inserts": [
     {
+      "id": "member-quota",
+      "anchor": "members.row.toggle",
+      "at": "before",
+      "node": {
+        "w": "auto",
+        "control": {
+          "type": "view",
+          "id": "keys.memberQuotaCompact",
+          "data": "@"
+        }
+      }
+    },
+    {
+      "id": "execution-member-quota",
+      "anchor": "execution.member.details",
+      "at": "inside",
+      "node": {
+        "type": "view",
+        "id": "keys.memberQuotaDetail",
+        "data": "@"
+      }
+    },
+    {
       "id": "settings",
       "anchor": "members",
       "at": "after",
@@ -430,6 +495,7 @@
       "priority": 20,
       "node": {
         "type": "box",
+        "note": "keys-quota-panel",
         "blocks": [
           {
             "type": "view",
@@ -445,6 +511,7 @@
       "priority": 20,
       "node": {
         "type": "box",
+        "note": "keys-quota-history",
         "blocks": [
           {
             "type": "view",
@@ -512,6 +579,19 @@
       "configuredAccount": "成员配置",
       "noQuota": "未提供额度",
       "refreshQuota": "刷新额度",
+      "quotaLabel": "账号额度",
+      "quotaLoading": "正在读取账号额度",
+      "quotaUnavailable": "当前接入方式未提供账号额度",
+      "quotaCachedAt": "最近成功采样 {0}",
+      "resetSoon": "即将重置",
+      "resetLabel": "重置",
+      "durDays": "{0} 天",
+      "durDaysHours": "{0} 天 {1} 小时",
+      "durHours": "{0} 小时",
+      "durHoursMins": "{0} 小时 {1} 分",
+      "durMins": "{0} 分",
+      "windowResetsAt": "{0} 重置",
+      "usedPercent": "已用 {0}%",
       "kvClient": "客户端",
       "kvMembers": "使用成员",
       "kvCommand": "启动命令",
@@ -637,6 +717,19 @@
       "configuredAccount": "Member-configured",
       "noQuota": "No quota data",
       "refreshQuota": "Refresh quota",
+      "quotaLabel": "Account quota",
+      "quotaLoading": "Loading account quota",
+      "quotaUnavailable": "Quota is not provided by this adapter",
+      "quotaCachedAt": "Last successful sample {0}",
+      "resetSoon": "Resets soon",
+      "resetLabel": "Reset",
+      "durDays": "{0}d",
+      "durDaysHours": "{0}d {1}h",
+      "durHours": "{0}h",
+      "durHoursMins": "{0}h {1}m",
+      "durMins": "{0}m",
+      "windowResetsAt": "Resets {0}",
+      "usedPercent": "{0}% used",
       "kvClient": "Client",
       "kvMembers": "Members",
       "kvCommand": "Command",
