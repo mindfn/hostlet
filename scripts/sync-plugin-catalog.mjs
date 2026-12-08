@@ -10,7 +10,7 @@ const siteDir = fileURLToPath(new URL('../site', import.meta.url));
 const output = join(siteDir, 'plugins.json');
 const iconsDir = join(siteDir, 'plugin-icons');
 
-const releases = await fetch('https://api.github.com/repos/mindfn/hostlet-plugins/releases?per_page=30', {
+const releases = await fetch('https://api.github.com/repos/mindfn/Hostlet-plugins/releases?per_page=30', {
   headers: {
     accept: 'application/vnd.github+json',
     ...(process.env.GH_TOKEN ? { authorization: 'Bearer ' + process.env.GH_TOKEN } : {}),

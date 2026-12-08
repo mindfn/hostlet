@@ -4,8 +4,13 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'docs/release-notes.json'
       - '.github/workflows/pages.yml'
       - 'scripts/sync-plugin-catalog.mjs'
+      - 'scripts/sync-releases.mjs'
+  workflow_run:
+    workflows: ['Release']
+    types: [completed]
   schedule:
     - cron: '23 */4 * * *'
   workflow_dispatch:
@@ -17,16 +22,22 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   deploy:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - uses: actions/configure-pages@v5
       - uses: actions/setup-node@v4
         with:
@@ -35,6 +46,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/sync-plugin-catalog.mjs
+      - name: Sync public release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/sync-releases.mjs
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

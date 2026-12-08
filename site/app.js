@@ -6,8 +6,10 @@
       'nav.adapters': 'Adapters',
       'nav.plugins': 'Plugins',
       'nav.build': 'Build a Plugin',
+      'nav.releases': 'Releases',
       'nav.security': 'Security',
       'hero.eyebrow': 'Open Source · Local-First · Node.js 24+',
+      'hero.releaseNotes': 'Release Notes',
       'hero.title': 'No more stray chats. Just Topics.',
       'hero.subtitle': 'A local host where your agent CLIs collaborate around topics, artifacts, and pluggable workbenches.',
       'hero.ctaInstall': 'Get Started in 2 Minutes',
@@ -44,15 +46,25 @@
       'adapters.kicker': 'Built-in Adapters',
       'adapters.title': '6 agent adapters out of the box.',
       'adapters.desc': 'Sign in with your own CLI accounts or API keys locally. Hostlet routes mentions, tracks model capabilities, and handles turn recovery uniformly.',
-      'plugins.kicker': 'Official Ecosystem · mindfn/hostlet-plugins',
+      'plugins.kicker': 'Official Ecosystem · mindfn/Hostlet-plugins',
       'plugins.title': 'One microkernel. Pluggable worlds.',
       'plugins.desc': 'Domain workflows live outside the core as hot-reloadable external plugins. Browse the official catalog in Settings → Extensions, or enter a package name under Install from npm (for example @hostlet-plugins/adapter-echo).',
       'build.kicker': 'Co-Create & Extend',
       'build.title': 'Write a plugin in 5 minutes—or let your AI CLI build it.',
       'build.desc': 'A Hostlet plugin is just a folder with plugin.yaml, an entrypoint exporting start(ctx), optional declarative PDL views, and bundled Skills. Hot-reload while iterating.',
       'build.aiTitle': 'Let your AI CLI author contract-compliant plugins.',
-      'build.aiSub': 'Grab the starter template and public plugin-authoring Skill from mindfn/hostlet-plugins—point Claude Code or Codex at it and ship your own workbench in minutes.',
+      'build.aiSub': 'Grab the starter template and public plugin-authoring Skill from mindfn/Hostlet-plugins—point Claude Code or Codex at it and ship your own workbench in minutes.',
       'build.aiCta': 'Starter Template & Skill →',
+      'rel.kicker': 'Releases & Changelog',
+      'rel.title': 'Latest version & release notes.',
+      'rel.desc': 'Published on npm and GitHub Releases via OIDC Trusted Publishing with byte-identical tarballs and SLSA provenance.',
+      'rel.allGitHub': 'All GitHub Releases →',
+      'rel.latestBadge': 'Latest',
+      'rel.upgradeLabel': 'Upgrade via npm:',
+      'rel.githubBtn': 'GitHub Release',
+      'rel.npmBtn': 'npm Package',
+      'rel.historyLabel': 'Previous releases',
+      'rel.emptyDesc': 'Verified release metadata is currently unavailable. Browse published releases directly on GitHub Releases or npm.',
       'sec.kicker': 'Security & Control',
       'sec.title': 'Local-first, inspectable, and explicitly gated.',
       'sec.desc': 'No black-box cloud relay. You own every file on disk and approve every boundary-crossing action.',
@@ -69,8 +81,10 @@
       'nav.adapters': 'CLI 适配器',
       'nav.plugins': '外部插件',
       'nav.build': '写一个插件',
+      'nav.releases': '更新日志',
       'nav.security': '安全边界',
       'hero.eyebrow': '开源 · 本地优先 · Node.js 24+',
+      'hero.releaseNotes': '更新日志',
       'hero.title': '告别零散对话，一切归于主题。',
       'hero.subtitle': '把你已有的 Agent CLI 收进同一个本地宿主，围绕主题树、产物与可塑工作台协作。',
       'hero.ctaInstall': '2 分钟本地跑起来',
@@ -107,15 +121,25 @@
       'adapters.kicker': '内置适配器',
       'adapters.title': '开箱支持 6 个 Agent CLI 适配器。',
       'adapters.desc': '复用你本机已登录的 CLI 账号或 API Key，统一处理点名路由、额度探测与回合恢复。',
-      'plugins.kicker': '官方插件生态 · mindfn/hostlet-plugins',
+      'plugins.kicker': '官方插件生态 · mindfn/Hostlet-plugins',
       'plugins.title': '一个微核，万物皆插件。',
       'plugins.desc': '垂类场景彻底外置为可热插拔外部插件，在「设置 → 扩展能力」即可浏览官方目录一键安装，或在「从 npm 安装」输入具体包名（例如 @hostlet-plugins/adapter-echo）。',
       'build.kicker': '社区共建',
       'build.title': '5 分钟写一个插件——或直接让你的 AI CLI 帮你写。',
       'build.desc': '一个外部插件只需 plugin.yaml、导出 start(ctx) 的入口、可选声明式 PDL 视图与随包 Skill，修改后热重载即生效。',
       'build.aiTitle': '把官方 Skill 喂给你的 Coding CLI，自动生成合规插件。',
-      'build.aiSub': '从 mindfn/hostlet-plugins 获取最小插件模板与公开版插件开发 Skill，让 Claude Code 或 Codex 按契约在几分钟内搭建专属工作台。',
+      'build.aiSub': '从 mindfn/Hostlet-plugins 获取最小插件模板与公开版插件开发 Skill，让 Claude Code 或 Codex 按契约在几分钟内搭建专属工作台。',
       'build.aiCta': '获取起始模板与 Skill →',
+      'rel.kicker': '版本动态与更新日志',
+      'rel.title': '当前版本与 Release Notes。',
+      'rel.desc': '通过 GitHub Actions OIDC 自动构建并同步发布至 npm 与 GitHub Releases，归档逐字节一致并附带 SLSA 来源证明。',
+      'rel.allGitHub': '查看全部 GitHub Releases →',
+      'rel.latestBadge': '最新版',
+      'rel.upgradeLabel': '一键升级：',
+      'rel.githubBtn': 'GitHub Release',
+      'rel.npmBtn': 'npm 主包',
+      'rel.historyLabel': '历史版本',
+      'rel.emptyDesc': '暂未加载到已确认发布的版本列表，可直接前往 GitHub Releases 或 npm 查看公开发布记录。',
       'sec.kicker': '安全与控制边界',
       'sec.title': '本地优先、全程透明、显式授权。',
       'sec.desc': '无黑盒云端中转，所有数据留在你自己的磁盘里，越界操作均有显式闸门。',
@@ -191,6 +215,129 @@
     : (navigator.language && navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'en');
   let scene = 'dev';
   let installTab = 'npm-unix';
+  let releaseData = null;
+  let releaseStatus = 'loading';
+
+  const esc = (s) => String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+
+  const inlineMd = (s) => esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  const pickLang = (obj, fallback = '') => {
+    if (!obj) return fallback;
+    if (typeof obj === 'string') return obj;
+    return obj[lang] || obj.en || obj.zh || fallback;
+  };
+
+  const renderReleases = () => {
+    const pill = document.getElementById('heroReleasePill');
+    const latestBox = document.getElementById('releaseLatest');
+    const historyBox = document.getElementById('releaseHistory');
+    const list = Array.isArray(releaseData?.releases) ? releaseData.releases : [];
+    const latest = list[0];
+    if (pill && latest) {
+      pill.textContent = `${latest.tag} · ${I18N[lang]['hero.releaseNotes']} →`;
+      pill.hidden = false;
+    } else if (pill) {
+      pill.textContent = '';
+      pill.hidden = true;
+    }
+    if (!latestBox || !historyBox) return;
+    if (!latest) {
+      if (releaseStatus === 'empty') {
+        latestBox.innerHTML = `
+          <article class="release-featured">
+            <p class="release-summary">${esc(I18N[lang]['rel.emptyDesc'])}</p>
+            <div class="release-links">
+              <a class="btn btn-primary" href="https://github.com/mindfn/hostlet/releases" target="_blank" rel="noopener">${esc(I18N[lang]['rel.githubBtn'])}</a>
+              <a class="btn" href="https://www.npmjs.com/package/hostlet" target="_blank" rel="noopener">${esc(I18N[lang]['rel.npmBtn'])}</a>
+            </div>
+          </article>`;
+      } else {
+        latestBox.innerHTML = '';
+      }
+      historyBox.innerHTML = '';
+      return;
+    }
+
+    const upgradeCmd = 'npm install -g hostlet@latest';
+    const items = Array.isArray(latest.highlights?.[lang])
+      ? latest.highlights[lang]
+      : (Array.isArray(latest.highlights?.en) ? latest.highlights.en : []);
+
+    latestBox.innerHTML = `
+      <article class="release-featured">
+        <div class="release-top">
+          <div>
+            <div class="release-meta">
+              <span class="release-tag">${esc(latest.tag)}</span>
+              <span class="pill pill-ok">${esc(I18N[lang]['rel.latestBadge'])}</span>
+              ${latest.date ? `<span class="release-date">${esc(latest.date)}</span>` : ''}
+            </div>
+            <h3>${esc(pickLang(latest.title, latest.tag))}</h3>
+          </div>
+          <div class="release-links">
+            <a class="btn btn-primary" href="${esc(latest.url)}" target="_blank" rel="noopener">${esc(I18N[lang]['rel.githubBtn'])}</a>
+            <a class="btn" href="${esc(latest.npmUrl || 'https://www.npmjs.com/package/hostlet')}" target="_blank" rel="noopener">${esc(I18N[lang]['rel.npmBtn'])}</a>
+          </div>
+        </div>
+        <p class="release-summary">${inlineMd(pickLang(latest.summary))}</p>
+        ${items.length ? `<ul class="release-list">${items.map((line) => `<li>${inlineMd(line)}</li>`).join('')}</ul>` : ''}
+        <div class="release-upgrade">
+          <div class="release-upgrade-cmd">
+            <span>${esc(I18N[lang]['rel.upgradeLabel'])}</span>
+            <code>${esc(upgradeCmd)}</code>
+          </div>
+          <button class="btn btn-ghost" type="button" id="copyUpgrade">${esc(I18N[lang]['common.copy'])}</button>
+        </div>
+      </article>`;
+
+    const copyUpgrade = document.getElementById('copyUpgrade');
+    if (copyUpgrade) {
+      copyUpgrade.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(upgradeCmd);
+          copyUpgrade.textContent = I18N[lang]['common.copied'];
+          setTimeout(() => { copyUpgrade.textContent = I18N[lang]['common.copy']; }, 1500);
+        } catch {}
+      });
+    }
+
+    const previous = list.slice(1);
+    if (!previous.length) {
+      historyBox.innerHTML = '';
+      return;
+    }
+    historyBox.innerHTML = `
+      <div class="release-history" aria-label="${esc(I18N[lang]['rel.historyLabel'])}">
+        ${previous.map((rel) => {
+          const histItems = Array.isArray(rel.highlights?.[lang])
+            ? rel.highlights[lang]
+            : (Array.isArray(rel.highlights?.en) ? rel.highlights.en : []);
+          return `
+            <details class="release-hist-item">
+              <summary>
+                <span class="release-hist-left">
+                  <span class="release-tag">${esc(rel.tag)}</span>
+                  <span class="release-hist-title">${esc(pickLang(rel.title, rel.tag))}</span>
+                </span>
+                ${rel.date ? `<span class="release-date">${esc(rel.date)}</span>` : ''}
+              </summary>
+              <div class="release-hist-body">
+                <p>${inlineMd(pickLang(rel.summary))}</p>
+                ${histItems.length ? `<ul class="release-hist-list">${histItems.map((line) => `<li>${inlineMd(line)}</li>`).join('')}</ul>` : ''}
+                <div class="release-links">
+                  <a class="btn btn-ghost" href="${esc(rel.url)}" target="_blank" rel="noopener">${esc(I18N[lang]['rel.githubBtn'])} →</a>
+                  <a class="btn btn-ghost" href="${esc(rel.npmUrl || 'https://www.npmjs.com/package/hostlet')}" target="_blank" rel="noopener">${esc(I18N[lang]['rel.npmBtn'])} →</a>
+                </div>
+              </div>
+            </details>`;
+        }).join('')}
+      </div>`;
+  };
 
   const renderScene = () => {
     const zh = lang === 'zh';
@@ -330,6 +477,7 @@
     renderScene();
     renderInstall();
     renderGrids();
+    renderReleases();
   };
 
   document.getElementById('langToggle').addEventListener('click', () => {
@@ -386,4 +534,22 @@
   });
 
   applyI18n();
+
+  fetch('./releases.json')
+    .then((res) => (res.ok ? res.json() : null))
+    .then((data) => {
+      if (data && Array.isArray(data.releases) && data.releases.length > 0) {
+        releaseData = data;
+        releaseStatus = 'ready';
+      } else {
+        releaseData = { latest: null, releases: [] };
+        releaseStatus = 'empty';
+      }
+      renderReleases();
+    })
+    .catch(() => {
+      releaseData = { latest: null, releases: [] };
+      releaseStatus = 'empty';
+      renderReleases();
+    });
 })();

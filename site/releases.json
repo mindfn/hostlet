@@ -1,0 +1,140 @@
+{
+  "latest": "0.1.0-alpha.5",
+  "releases": [
+    {
+      "tag": "v0.1.0-alpha.5",
+      "date": "2026-12-05",
+      "title": {
+        "en": "Decoupled execution traces, FTS5 search & explicit plugin UI contracts",
+        "zh": "对话与执行轨迹解耦、FTS5 全文检索与显式插件 UI 契约"
+      },
+      "summary": {
+        "en": "Separated bulky tool/execution traces out of channel.jsonl and SQLite messages, added non-blocking FTS5 full-text message search, and migrated all 17 built-in plugin views to explicit UI contracts.",
+        "zh": "将大体积工具与执行轨迹从 channel.jsonl 和 SQLite 消息表解耦落盘，新增不阻塞主线程的 FTS5 全文检索，并将全部 17 个内置插件视图迁移至显式 ui 契约。"
+      },
+      "highlights": {
+        "en": [
+          "Decoupled execution traces from `channel.jsonl` and SQLite message rows for much smaller topic logs and databases",
+          "FTS5 shadow-table full-text message search with batched non-blocking indexing",
+          "All 17 built-in console views migrated to explicit `ui` contracts with AST global guards and unified composer capsule stacking",
+          "Default floor folding, key-based inbox notice muting, managed service readiness notifications, and cross-platform CI fixes"
+        ],
+        "zh": [
+          "`channel.jsonl` 与 SQLite 消息正文和大体积执行轨迹彻底解耦，大幅压缩主题日志与数据库体积",
+          "新增基于 FTS5 影子表的全文消息检索，分批索引不阻塞主线程",
+          "17 个内置插件控制台视图全面迁入显式 `ui` 契约与 AST 门禁，输入框成员与插件后台胶囊合并为同一重叠胶囊堆",
+          "默认楼层折叠、按 key 静音收件箱通知、常驻服务就绪通知及扩展页统一图标"
+        ]
+      },
+      "version": "0.1.0-alpha.5",
+      "url": "https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.5",
+      "npmUrl": "https://www.npmjs.com/package/hostlet/v/0.1.0-alpha.5"
+    },
+    {
+      "tag": "v0.1.0-alpha.4",
+      "date": "2026-12-05",
+      "title": {
+        "en": "Silent scheduled checks, direct MCP calls & queued restart reminders",
+        "zh": "定时静默条件巡检、主题 MCP 直调与排队式更新重启提醒"
+      },
+      "summary": {
+        "en": "Introduced condition-gated scheduled workflows (zero LLM turns when quiet), topic-scoped direct `mcp.call`, and an OS-style restart reminder queue.",
+        "zh": "新增条件满足才唤醒的静默定时巡检、主题作用域 `mcp.call` 直调，以及操作系统式的更新重启提醒队列。"
+      },
+      "highlights": {
+        "en": [
+          "Read-only expression evaluator in `hostlet/sdk` enabling multi-step scheduled checks with zero LLM turns when conditions are unmet",
+          "Topic-scoped `mcp.call` direct invocation with HTTP MCP init retry and nested error diagnostics",
+          "OS-style restart reminder queue (now / when idle / later) with transactional in-place retry recovery"
+        ],
+        "zh": [
+          "`hostlet/sdk` 内置无 `eval` 只读条件求值器，定时巡检不满足条件时 0 LLM 回合静默运行",
+          "新增主题作用域 `mcp.call` 宿主直调与 HTTP MCP 初始化瞬断自动重试",
+          "重启收拢为「立即 / 等空闲 / 稍后」提醒队列，并支持挂起期间原位重试跨重启持久化"
+        ]
+      },
+      "version": "0.1.0-alpha.4",
+      "url": "https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.4",
+      "npmUrl": "https://www.npmjs.com/package/hostlet/v/0.1.0-alpha.4"
+    },
+    {
+      "tag": "v0.1.0-alpha.3",
+      "date": "2026-12-04",
+      "title": {
+        "en": "Synchronous handoff, Extensions catalog & incremental PATCH updates",
+        "zh": "同步会话交接、扩展能力商店页与增量 PATCH 规范"
+      },
+      "summary": {
+        "en": "Shipped synchronous `handoff_now`, a VS Code-style Extensions catalog with custom plugin icons, built-in self-sense & plugin-dev skills, and consistent incremental PATCH semantics.",
+        "zh": "上线同步会话交接、类 VS Code 扩展能力页与插件图标、内置宿主自感知与插件开发 Skill，并统一全部更新接口的增量 PATCH 语义。"
+      },
+      "highlights": {
+        "en": [
+          "Synchronous session `handoff_now` for sealing long sessions with structured continuation notes",
+          "Extensions page with Installed/Recommended catalog, per-plugin SVG icons, and member-safe `host.plugin_catalog`",
+          "Incremental PATCH with explicit `null` clearing and empty-PATCH no-op across update APIs"
+        ],
+        "zh": [
+          "支持同步会话交接（`handoff_now`），长会话封存并携带结构化进度记录无缝续接",
+          "扩展能力页提供已安装/推荐目录、专属 SVG 图标与成员脱敏版 `host.plugin_catalog`",
+          "全量更新接口统一增量 PATCH、显式 `null` 清空与空 PATCH 幂等"
+        ]
+      },
+      "version": "0.1.0-alpha.3",
+      "url": "https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.3",
+      "npmUrl": "https://www.npmjs.com/package/hostlet/v/0.1.0-alpha.3"
+    },
+    {
+      "tag": "v0.1.0-alpha.2",
+      "date": "2026-12-04",
+      "title": {
+        "en": "Windows picker fixes, bare handles & OIDC provenance",
+        "zh": "Windows 目录选择器修复、裸句柄点名与 OIDC 来源签名"
+      },
+      "summary": {
+        "en": "Added Windows top-most file/directory pickers, case-insensitive bare handle routing, and verified npm OIDC Trusted Publishing with SLSA provenance.",
+        "zh": "补齐 Windows 文件/目录选择器置顶修复、大小写不敏感裸句柄路由，并验通 npm OIDC 无令牌发布与 SLSA 来源证明。"
+      },
+      "highlights": {
+        "en": [
+          "Windows file and directory pickers open cleanly on top with cancel handling",
+          "Case-insensitive bare handle mentions across topic channels",
+          "Byte-identical GitHub Release & npm packages signed via GitHub Actions OIDC"
+        ],
+        "zh": [
+          "修复 Windows 文件与目录选择器窗口置顶及取消分支",
+          "支持大小写混合与不带 `@` 的裸句柄消息路由",
+          "验通 GitHub Actions OIDC 无令牌发布，npm 与 Release 归档逐字节一致并携带 SLSA 证明"
+        ]
+      },
+      "version": "0.1.0-alpha.2",
+      "url": "https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.2",
+      "npmUrl": "https://www.npmjs.com/package/hostlet/v/0.1.0-alpha.2"
+    },
+    {
+      "tag": "v0.1.0-alpha.1",
+      "date": "2026-12-04",
+      "title": {
+        "en": "First public open-source release",
+        "zh": "首个公开开源版本"
+      },
+      "summary": {
+        "en": "Initial public release of Hostlet on npm and GitHub with 6 built-in CLI adapters, topic-tree console, artifact viewers, approval cards, and 12 official external plugins.",
+        "zh": "Hostlet 首次以 MIT 协议公开发布：含 6 个内置 CLI 适配器、主题树浏览器控制台、多格式产物查看器、审批/会签卡及 12 个官方外部插件。"
+      },
+      "highlights": {
+        "en": [
+          "6 built-in CLI adapters (Claude Code, Codex, Gemini/agy, Kimi, opencode, generic ACP)",
+          "Local-first `~/.hostlet/` storage, declarative `entry.op` surface, and hot-reloadable plugin SDK (`hostlet/sdk`)"
+        ],
+        "zh": [
+          "开箱内置 6 个 CLI 适配器（Claude Code、Codex、Gemini/agy、Kimi、opencode、通用 ACP）",
+          "`~/.hostlet/` 纯本地文件落盘、单一声明式 `entry.op` 接口与热重载插件 SDK（`hostlet/sdk`）"
+        ]
+      },
+      "version": "0.1.0-alpha.1",
+      "url": "https://github.com/mindfn/hostlet/releases/tag/v0.1.0-alpha.1",
+      "npmUrl": "https://www.npmjs.com/package/hostlet/v/0.1.0-alpha.1"
+    }
+  ]
+}

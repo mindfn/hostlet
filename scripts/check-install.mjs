@@ -80,7 +80,7 @@ try {
     const notices = await (await fetch(next + '/api/notices')).json();
     return notices.find((item) => item.text.includes(note));
   }, 'restart receipt');
-  assert.ok(receipt.text.includes(`现在跑的代码：${version}。`), receipt.text);
+  assert.ok(receipt.text.includes(`核心提交：运行中 ${version}；磁盘 ${version}；重启未排队。`), receipt.text);
   assert.ok((await (await fetch(next + '/api/topics')).json()).some((item) => item.id === topic.id));
   console.log(`Hostlet ${version}: installed CLI, browser, terminal (${terminal.status}), restart and version receipt passed.`);
 } finally {

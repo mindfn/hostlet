@@ -38,6 +38,7 @@
         <a href="#adapters" data-i18n="nav.adapters">Adapters</a>
         <a href="#plugins" data-i18n="nav.plugins">Plugins</a>
         <a href="#build" data-i18n="nav.build">Build a Plugin</a>
+        <a href="#releases" data-i18n="nav.releases">Releases</a>
         <a href="#security" data-i18n="nav.security">Security</a>
       </nav>
       <div class="nav-actions">
@@ -53,12 +54,15 @@
     <div class="hero">
       <div class="wrap">
         <div class="hero-top">
-          <div class="eyebrow"><span class="eyebrow-dot"></span><span data-i18n="hero.eyebrow">Open Source · Local-First · Node.js 24+</span></div>
+          <div class="hero-badges">
+            <div class="eyebrow"><span class="eyebrow-dot"></span><span data-i18n="hero.eyebrow">Open Source · Local-First · Node.js 24+</span></div>
+            <a class="release-pill" id="heroReleasePill" href="#releases" hidden></a>
+          </div>
           <h1 data-i18n="hero.title">No more stray chats. Just Topics.</h1>
           <p class="subtitle" data-i18n="hero.subtitle">A local host where your agent CLIs collaborate around topics, artifacts, and pluggable workbenches.</p>
           <div class="hero-cta">
             <a class="btn btn-primary" href="#install" data-i18n="hero.ctaInstall">Get Started in 2 Minutes</a>
-            <a class="btn" href="https://github.com/mindfn/hostlet-plugins" target="_blank" rel="noopener" data-i18n="hero.ctaPlugins">Explore Official Plugins</a>
+            <a class="btn" href="https://github.com/mindfn/Hostlet-plugins" target="_blank" rel="noopener" data-i18n="hero.ctaPlugins">Explore Official Plugins</a>
           </div>
           <p class="hero-meta" data-i18n="hero.meta">MIT Licensed · Runs on 127.0.0.1 · Plain files in ~/.hostlet/ · Zero vendor lock-in</p>
         </div>
@@ -177,7 +181,7 @@
     <section id="plugins">
       <div class="wrap">
         <div class="sec-head">
-          <div class="sec-kicker" data-i18n="plugins.kicker">Official Ecosystem · mindfn/hostlet-plugins</div>
+          <div class="sec-kicker" data-i18n="plugins.kicker">Official Ecosystem · mindfn/Hostlet-plugins</div>
           <h2 data-i18n="plugins.title">One microkernel. Pluggable worlds.</h2>
           <p data-i18n="plugins.desc">Domain workflows live outside the core as hot-reloadable external plugins. Browse the official catalog in Settings → Extensions, or enter a package name under Install from npm (for example @hostlet-plugins/adapter-echo).</p>
         </div>
@@ -228,10 +232,37 @@ export default (): Plugin =&gt; ({
         <div class="motto">
           <div>
             <blockquote data-i18n="build.aiTitle">Let your AI CLI author contract-compliant plugins.</blockquote>
-            <span data-i18n="build.aiSub">Grab the starter template and public plugin-authoring Skill from mindfn/hostlet-plugins—point Claude Code or Codex at it and ship your own workbench in minutes.</span>
+            <span data-i18n="build.aiSub">Grab the starter template and public plugin-authoring Skill from mindfn/Hostlet-plugins—point Claude Code or Codex at it and ship your own workbench in minutes.</span>
           </div>
-          <a class="btn btn-primary" href="https://github.com/mindfn/hostlet-plugins" target="_blank" rel="noopener" data-i18n="build.aiCta">Starter Template &amp; Skill →</a>
+          <a class="btn btn-primary" href="https://github.com/mindfn/Hostlet-plugins" target="_blank" rel="noopener" data-i18n="build.aiCta">Starter Template &amp; Skill →</a>
         </div>
+      </div>
+    </section>
+
+    <!-- Releases & Changelog -->
+    <section id="releases">
+      <div class="wrap">
+        <div class="sec-head releases-head">
+          <div>
+            <div class="sec-kicker" data-i18n="rel.kicker">Releases &amp; Changelog</div>
+            <h2 data-i18n="rel.title">Latest version &amp; release notes.</h2>
+            <p data-i18n="rel.desc">Published on npm and GitHub Releases via OIDC Trusted Publishing with byte-identical tarballs and SLSA provenance.</p>
+          </div>
+          <div class="releases-head-actions">
+            <a class="btn" href="https://github.com/mindfn/hostlet/releases" target="_blank" rel="noopener" data-i18n="rel.allGitHub">All GitHub Releases →</a>
+          </div>
+        </div>
+        <div id="releaseLatest"></div>
+        <div id="releaseHistory"></div>
+        <noscript>
+          <article class="release-featured">
+            <p class="release-summary">Browse verified releases and changelogs directly on GitHub Releases or npm.</p>
+            <div class="release-links">
+              <a class="btn btn-primary" href="https://github.com/mindfn/hostlet/releases" target="_blank" rel="noopener">GitHub Releases</a>
+              <a class="btn" href="https://www.npmjs.com/package/hostlet" target="_blank" rel="noopener">npm Package</a>
+            </div>
+          </article>
+        </noscript>
       </div>
     </section>
 
@@ -270,7 +301,7 @@ export default (): Plugin =&gt; ({
       <div class="footer-links">
         <a href="https://github.com/mindfn/hostlet" target="_blank" rel="noopener">GitHub</a>
         <a href="https://github.com/mindfn/hostlet/releases" target="_blank" rel="noopener">Releases</a>
-        <a href="https://github.com/mindfn/hostlet-plugins" target="_blank" rel="noopener">Plugins</a>
+        <a href="https://github.com/mindfn/Hostlet-plugins" target="_blank" rel="noopener">Plugins</a>
         <a href="https://github.com/mindfn/hostlet/blob/main/SECURITY.md" target="_blank" rel="noopener">Security</a>
         <a href="https://github.com/mindfn/hostlet/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener">Contributing</a>
         <a href="https://github.com/mindfn/hostlet/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
