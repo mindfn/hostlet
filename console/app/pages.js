@@ -356,12 +356,12 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
       if (x.retried) trace.push(hlStep(p, m.id + ':p' + i));
     }
   });
-  const card = !live && hlCardOf(m)?.ask === undefined ? hlCard(m) : null;
+  const card = !live && typeof hlPartPrimary === 'function' ? hlPartPrimary(m) : null;
   const via = hlRelay(parts.find(function (p) { return p.type === 'reference' && p.dir === 'in'; }));
   if (!segs.some(function (s) { return s.html || s.via; }) && !card && !m.terminal && m.content?.trim()) {
     segs.unshift({ key: m.id + ':c', html: live ? hlMdFrom(m.content, m.from) : hlMdMsg(m) });
   }
-  const permissions = parts.filter(function (p) { return p.type === 'card' && p.ask !== undefined && p.answer?.by !== 'auto'; }).map(function (p) { return hlCard(m, p); });
+  const permissions = typeof hlPartInlines === 'function' ? hlPartInlines(m, parts) : [];
   /* What this turn read (a turn that runs says so far; one that ended left the list on its reply). The message it answers
      says so on the quote; the others are capsules on the author's row, each going to the message. */
   const readIds = (live ? live.read : m.read) || [];
@@ -489,11 +489,9 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
         items.push(rec({ key: id + ':p' + i, kind: 'say', icon: 'relayOut', title: p.title, sub: hlLine(text, 110), text: text }));
       }
       else if (p.type === 'thinking' || p.type === 'tool') items.push(rec(hlStep(p, id + ':p' + i)));
-      else if (p.type === 'card' && p.ask !== undefined) {
-        const c = hlCard(m, p), detail = c.items[0];
-        const facts = (detail?.fields || []).map(function (field) { return field.label + tc('hl.common.colon') + field.value; });
-        const text = [c.title, ...facts, detail?.code?.text, c.said].filter(Boolean).join('\n');
-        items.push(rec({ key: id + ':p' + i, kind: 'permission', icon: 'lock', title: tc('hl.msg.permConfirm'), sub: hlLine(c.title, 110), state: tc(c.pending ? 'hl.msg.permWaiting' : p.state === 'closed' ? 'hl.card.closedNoAnswer' : 'hl.msg.permAnswered'), text: text }));
+      else {
+        const extra = typeof hlPartTrajectory === 'function' ? hlPartTrajectory(m, p, id + ':p' + i) : null;
+        if (extra) items.push(rec(extra));
       }
     });
     if (output.content?.trim() && !parts.some(function (p) { return p.type === 'text'; })) {
@@ -1006,9 +1004,7 @@ function hlFloorTailIndices(replies) {
 }
 function hlFloorNeedsOwner(t, x) {
   if (t.unread.some(function (u) { return u.messageId === x.m.id && u.memberId === HL.owner.id; })) return true;
-  return (x.m.parts || []).some(function (p) {
-    return p.type === 'card' && p.state === 'pending' && (p.to || x.m.to || []).includes(HL.owner.id);
-  });
+  return typeof hlPartNeedsOwner === 'function' && hlPartNeedsOwner(x.m);
 }
 function hlFloorMustShow(t, x, liveTriggers) {
   return !!x.turn || hlFloorNeedsOwner(t, x) || !!(liveTriggers && liveTriggers.has(x.m.id));
@@ -1225,34 +1221,7 @@ function hlObjId(o) {
   return id;
 }
 let HL_STREAM_PLAN = null, HL_STREAM_USE_PLAN = null, HL_STREAM_FP_TOPIC = null;
-const HL_STREAM_FP = new Map(), HL_STREAM_CARD_SNAP = new Map();
-function hlStreamSyncCards() {
-  if (typeof HLC === 'undefined') return;
-  const seen = new Set();
-  for (const k of Object.keys(HLC.draft)) {
-    seen.add(k);
-    const snap = JSON.stringify([HLC.draft[k], !!HLC.busy[k]]);
-    if (HL_STREAM_CARD_SNAP.get(k) !== snap) {
-      HL_STREAM_CARD_SNAP.set(k, snap);
-      HL_STREAM_ROW.touch(k.split(':')[0]);
-    }
-  }
-  for (const k of Object.keys(HLC.busy)) {
-    if (seen.has(k)) continue;
-    seen.add(k);
-    const snap = JSON.stringify([undefined, !!HLC.busy[k]]);
-    if (HL_STREAM_CARD_SNAP.get(k) !== snap) {
-      HL_STREAM_CARD_SNAP.set(k, snap);
-      HL_STREAM_ROW.touch(k.split(':')[0]);
-    }
-  }
-  for (const k of Array.from(HL_STREAM_CARD_SNAP.keys())) {
-    if (!seen.has(k)) {
-      HL_STREAM_CARD_SNAP.delete(k);
-      HL_STREAM_ROW.touch(k.split(':')[0]);
-    }
-  }
-}
+const HL_STREAM_FP = new Map();
 function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   if (entry.kind === 'omit') return 'om|' + S.lang + '|' + entry.count + '|' + entry.floorMid + '|' + entry.start + '|' + entry.end;
   if (entry.kind === 'deleted-head') {
@@ -1267,9 +1236,6 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
   const readIds = (live ? live.read : m.read) || [];
   const recvSig = m.from.kind === 'member' && m.from.id !== 'owner' && readIds.length
     ? readIds.map(function (id) { const q = plan.savedById.get(id); return q ? hlObjId(q) + ':' + (q.content?.length || 0) : ''; }).join(',') : '';
-  const c = !live ? hlCardOf(m) : null;
-  const ck = c && typeof hlCardKey === 'function' ? hlCardKey(m.id, c.ask) : m.id;
-  const cardSig = c ? [c.rev, c.state, JSON.stringify(typeof HLC !== 'undefined' ? HLC.draft[ck] : null), !!(typeof HLC !== 'undefined' && HLC.busy[ck])].join('|') : '';
   const queued = t.queuedRetries?.[m.id];
   const waitingOnMid = queued?.waitingOnTurnId ? (liveByTurnId.get(queued.waitingOnTurnId) || '') : '';
   const retryRead = x.retried ? t.retryPartsReads?.get(m) : null;
@@ -1288,7 +1254,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
     !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,
-    waitingFor, rb, hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, cardSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
+    waitingFor, rb, hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
     !!t.selection, t.selection?.ids.has(m.id)
   ].join('\u0001');
 }
@@ -1351,7 +1317,6 @@ function hlStreamReadItem(topicId, mid) {
   return entry ? hlStreamBuildEntry(plan, entry) : null;
 }
 beforeRender(function () {
-  hlStreamSyncCards();
   if (HL_STREAM_FAST && !HL_STREAM_DIRTY && HL.topic && HL_STREAM_PLAN && HL_STREAM_PLAN.topic === HL.topic) {
     HL_STREAM_FAST = false;
     HL_STREAM_USE_PLAN = HL_STREAM_PLAN;
@@ -1666,10 +1631,8 @@ function* hlChatFindText(m) {
       yield part.author;
       yield part.url;
     }
-    if (part.type === 'card') {
-      yield part.title;
-      yield part.body;
-      for (const option of part.options || []) { yield option.label; yield option.detail; }
+    if (typeof hlPartSearchText === 'function') {
+      for (const text of hlPartSearchText(part)) yield text;
     }
   }
   for (const path of m.attachments || []) yield hlFileName(path);
@@ -1952,19 +1915,16 @@ function hlNewsItems(t, name) {
   const pending = hlInboxAttention().filter(function (item) { return !HU.newsDismissed.has(item.key); });
   const here = pending.filter(function (item) { return item.topicId === t?.id; });
   return (here.length ? here : pending).map(function (x) {
-    const card = x.card && hlCardOf(x.card);
     const topicTitle = hlTopic(x.topicId)?.title || '';
     const who = x.from.kind === 'member' ? name(x.from.id) : x.from.kind === 'system' ? tc('hl.common.system') : x.from.id;
-    const quorumWait = card ? hlCardQuorum(card).text : '';
-    const label = card ? who + ' ' + (quorumWait || tc(card.ask !== undefined ? 'hl.chat.newsAskPerm' : card.kind.split('.')[0] === 'approval' ? 'hl.chat.newsAskApprove' : 'hl.chat.newsAskChoice'))
-      : x.mentioned ? tc('hl.chat.newsMentionWho', who) : who;
-    const body = card ? hlCardTitle(card) : x.excerpt || x.content;
+    const label = x.attention ? x.newsLabel : x.mentioned ? tc('hl.chat.newsMentionWho', who) : who;
+    const body = x.attention ? x.newsBody : x.excerpt || x.content;
     const brief = hlInboxPlain(body, 36);
     return {
-      tone: card ? 'warn' : 'info',
+      tone: x.attention ? (x.tone || 'warn') : 'info',
       text: (topicTitle ? tc('hl.chat.newsTopicPrefix', hlLine(topicTitle, 14)) : '') + label + (brief ? tc('hl.common.colon') + brief : ''),
       tip: [topicTitle, label, hlInboxPlain(body, 120)].filter(Boolean).join(' · '),
-      act: 'hlInboxGo', args: { a: x.go, topic: x.topicId, mid: card ? '' : x.messageId },
+      act: 'hlInboxGo', args: { a: x.go, topic: x.topicId, mid: x.attention ? '' : x.messageId },
       dismiss: 'hlNewsDropInbox', dismissArgs: { k: x.key },
     };
   });
@@ -3045,11 +3005,12 @@ A.hlCopy = function (d) {
 A.streamLatest = function () { streamScrollTo(null); };
 A.hlCopyId = function (d, el) { copyText(d.mid, el); };
 A.hlMsgDelete = function (d) {
-  const t = HL.topic, m = t?.messages.find(function (x) { return x.id === d.mid; }) || hlCardMsg(d.mid);
+  const t = HL.topic, m = t?.messages.find(function (x) { return x.id === d.mid; }) || (typeof hlPartFindMessage === 'function' ? hlPartFindMessage(d.mid) : null);
   if (!m) return;
   let text = tc('hl.msg.delBase');
   if (t?.id === m.topicId && t.messages.concat(Object.values(t.live)).some(function (x) { return x.thread === m.id; })) text += (S.lang === 'en' ? ' ' : '') + tc('hl.msg.delKeepFloor');
-  if (hlCardOf(m)?.state === 'pending') text += (S.lang === 'en' ? ' ' : '') + tc('hl.msg.delPendingCard');
+  const warn = typeof hlPartDeleteWarning === 'function' ? hlPartDeleteWarning(m) : '';
+  if (warn) text += (S.lang === 'en' ? ' ' : '') + warn;
   dialog({ title: tc('hl.msg.delConfirmTitle'), text: text, ok: tc('hl.common.delete'), danger: true, on: function () {
     return hlSave(hlFetch('DELETE', '/api/messages/' + m.id).then(hlMsgRemoved));
   } });
@@ -4094,13 +4055,15 @@ A.hlRunQuotaRefresh = function (d) { return hlRunQuotaRead(hlMember(d.id), true)
 /* What a member is doing in a topic, and how full its context is. One place decides the words. */
 function hlMemberState(tid, m) {
   const t = HL.topic && HL.topic.id === tid ? HL.topic : null, live = t ? Object.keys(t.live).map(function (k) { return t.live[k]; }).filter(function (x) { return x.memberId === m.id; })[0] : null;
-  const ask = hlCardOf(HL.cards.find(function (a) { return a.topicId === tid && a.from.kind === 'member' && a.from.id === m.id && hlCardOf(a).ask !== undefined; }));
+  const waiting = typeof hlInboxSourceItems === 'function'
+    ? hlInboxSourceItems().find(function (item) { return item.topicId === tid && item.memberWaiting?.memberId === m.id; })?.memberWaiting
+    : null;
   const unreadCount = t ? t.unread.filter(function (u) { return u.memberId === m.id; }).length : 0;
   const inst = HLP.instances.find(function (i) { return i.topicId === tid && i.memberId === m.id; });
   let last = null; if (t) Object.keys(t.turns).forEach(function (k) { const x = t.turns[k]; if (x.memberId === m.id && x.usage && x.usage.contextSize && (!last || x.startedAt > last.startedAt)) last = x; });
   const gauge = hlContextGauge(last?.usage);
-  const doing = !m.enabled ? tc('hl.common.disabled') : ask ? tc('hl.run.waitingConfirm', ask.title) : live ? (function () { const tool = live.parts.filter(function (p) { return p.type === 'tool' && p.status === 'running'; }).pop(); return tool ? tc('hl.msg.usingTool', tool.name) : tc('hl.run.replying'); })() : unreadCount ? tc('hl.run.unreadCount', unreadCount) : inst ? tc('hl.run.mIdle') : t && t.messages.some(function (x) { return x.from.kind === 'member' && x.from.id === m.id; }) ? tc('hl.run.idleResume') : tc('hl.run.notCalledYet');
-  return { doing: doing, live: !!live, tone: ask ? 'warn' : live ? 'run' : '', busy: !!(live || ask), context: gauge.pct ? tc('hl.run.contextBrief', gauge.pct, gauge.note) : '', near: gauge.near, pct: gauge.pct, last: last, session: inst ? inst.sessionId : '' };
+  const doing = !m.enabled ? tc('hl.common.disabled') : waiting ? waiting.text : live ? (function () { const tool = live.parts.filter(function (p) { return p.type === 'tool' && p.status === 'running'; }).pop(); return tool ? tc('hl.msg.usingTool', tool.name) : tc('hl.run.replying'); })() : unreadCount ? tc('hl.run.unreadCount', unreadCount) : inst ? tc('hl.run.mIdle') : t && t.messages.some(function (x) { return x.from.kind === 'member' && x.from.id === m.id; }) ? tc('hl.run.idleResume') : tc('hl.run.notCalledYet');
+  return { doing: doing, live: !!live, tone: waiting ? 'warn' : live ? 'run' : '', busy: !!(live || waiting), context: gauge.pct ? tc('hl.run.contextBrief', gauge.pct, gauge.note) : '', near: gauge.near, pct: gauge.pct, last: last, session: inst ? inst.sessionId : '' };
 }
 /* The members that matter in a topic: the ones that have spoken or are at work in it; in a topic nobody has spoken in yet, everyone who could. */
 function hlPeople(tid) {
@@ -4424,14 +4387,15 @@ function hlComposerTyped(e) {
 INPUTS.hlCompose = hlComposerTyped;
 
 /* ── the inbox: a floating window of expandable notice / action / choice / draft cards, actionable right in place ── */
-/* What is addressed to me and unread, without the cards that wait for my answer: those are listed once, as cards. */
-function hlMentions() { return HL.mentions.filter(function (x) { return !HL.cards.some(function (c) { return c.id === x.messageId; }); }); }
-/* The inbox and composer use the same identities, including the request id of a live permission card. */
+/* What is addressed to me and unread, without items already waiting for my action in registered inbox sources. */
+function hlMentions() {
+  const waiting = typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems() : [];
+  return HL.mentions.filter(function (x) { return !waiting.some(function (item) { return item.messageId === x.messageId; }); });
+}
+/* The inbox and composer use the same identities supplied by registered attention sources and unread mentions. */
 function hlInboxAttention() {
-  const waiting = HL.cards.map(function (m) {
-    const { topicId, from, createdAt, id } = m;
-    const key = 'c:' + hlCardKey(id, hlCardOf(m).ask);
-    return { key: key, topicId: topicId, messageId: id, from: from, createdAt: createdAt, card: m, go: 'chat-' + topicId + '/' + id };
+  const waiting = (typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems() : []).map(function (item) {
+    return { ...item, attention: true };
   });
   return waiting.concat(hlMentions().map(function (m) {
     return { ...m, key: 'm:' + m.messageId, go: 'chat-' + m.topicId + '/' + m.messageId };
@@ -4462,7 +4426,7 @@ VM.hlInbox = function () {
   const cardByKey = new Map(), mentionByKey = new Map(), draftByKey = new Map(), noticeByKey = new Map();
   const cardKeys = [], mentionKeys = [], draftKeys = [], noticeKeys = [];
   for (const x of attention) {
-    if (x.card) { cardKeys.push(x.key); cardByKey.set(x.key, x); }
+    if (x.attention) { cardKeys.push(x.key); cardByKey.set(x.key, x); }
     else { mentionKeys.push(x.key); mentionByKey.set(x.key, x); }
   }
   const rawDrafts = HL.drafts.filter(hlDraftHasContent);
@@ -4479,13 +4443,14 @@ VM.hlInbox = function () {
   }
   const cards = pdlKeyedList(cardKeys, function (key) {
     const raw = HL_INBOX_ROW.get(key);
-    const x = cardByKey.get(key);
-    const msg = raw || x?.card;
-    if (!msg) return null;
-    const m = msg.from.kind === 'member' ? hlMember(msg.from.id) : null, c = hlCard(msg);
-    const waiting = c.ask !== undefined ? tc('hl.inbox.waitConfirm') : c.quorumWaitText || (c.kind.split('.')[0] === 'approval' ? tc('hl.inbox.waitApprove') : tc('hl.inbox.waitPick'));
-    return { key: key, who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : msg.from.id) + ' · ' + hlInboxPlain(c.title, 48), sub: sub(waiting, msg.topicId, msg.createdAt), card: c, topicId: msg.topicId,
-      go: 'chat-' + msg.topicId + '/' + msg.id, goLabel: tc('hl.inbox.goCard'), deleteMid: c.ask === undefined ? msg.id : '' };
+    const item = cardByKey.get(key) || raw;
+    if (!item) return null;
+    return {
+      key: key, who: item.who || '', icon: item.who ? '' : (item.icon || 'info'),
+      title: item.title, sub: sub(item.sub, item.topicId, item.createdAt),
+      card: item.card, topicId: item.topicId,
+      go: item.go, goLabel: item.goLabel, deleteMid: item.deleteMid || ''
+    };
   });
   const mentions = pdlKeyedList(mentionKeys, function (key) {
     const raw = HL_INBOX_ROW.get(key);
@@ -4778,11 +4743,16 @@ PDL_PAGES.system = Object.assign(PDL_PAGES.system || {}, { routeItem: true });
 /* Reading starts when a page is opened from its entry; drawing happens with what is there. */
 const HL_SEEN = {};
 function hlEnsure(what) { if (HL_SEEN[what] === S.route + ':' + NAV.seq) return; HL_SEEN[what] = S.route + ':' + NAV.seq; setTimeout(function () { hlReload(what).catch(hlFail); }, 0); }
-BADGES.hlAsks = function () { return HL.cards.length + hlMentions().length + HL.notices.length + HL.drafts.filter(hlDraftHasContent).length; };
+BADGES.hlAsks = function () {
+  const waiting = typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems().length : 0;
+  return waiting + hlMentions().length + HL.notices.length + HL.drafts.filter(hlDraftHasContent).length;
+};
 BADGES.hlPanelChat = function () {
   if (!HL.topic || hlStreamVisible(HL.topic.id)) return 0;
   const tid = HL.topic.id;
-  const n = HL.cards.filter(function (c) { return c.topicId === tid; }).length + hlMentions().filter(function (m) { return m.topicId === tid; }).length;
+  const waiting = typeof hlInboxSourceItems === 'function'
+    ? hlInboxSourceItems().filter(function (item) { return item.topicId === tid; }).length : 0;
+  const n = waiting + hlMentions().filter(function (m) { return m.topicId === tid; }).length;
   return n || (hlNavUnread(tid));
 };
 function hlDefaultMemberId() { return hlConfigField('settings', 'a2a.defaultMember')?.value || ''; }

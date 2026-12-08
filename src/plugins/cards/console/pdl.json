@@ -1,12 +1,103 @@
 {
+ "eager": true,
  "i18n": {
   "zh": {
    "answer": "确认",
-   "confirm": "自己写"
+   "confirm": "自己写",
+   "auto": "自动",
+   "approved": " 已同意",
+   "rejected": " 已拒绝",
+   "picked": " 选了",
+   "answered": " 已答",
+   "askedBy": "{0} 提请：{1}",
+   "ok": "已完成",
+   "fail": "失败",
+   "notRun": "未执行",
+   "phApproval": "附一句话（可不填）",
+   "phChoice": "或者自己写，Enter 确认",
+   "phReply": "写下你的答复",
+   "approve": "批准",
+   "reject": "不批准",
+   "directApprove": "直接批准",
+   "directReject": "直接拒绝",
+   "waiting": "在等 {0} 答复",
+   "waitSigners": "等待 {0} 审批",
+   "waitSignersProgress": "等待 {0} 审批（{1}/{2}）",
+   "closedNoAnswer": "已撤回",
+   "execOk": "已完成",
+   "execFail": "失败",
+   "execUnconfirmed": "执行结果待确认",
+   "quorum": "成员会签 {0}/{1}",
+   "signYes": " 赞成",
+   "signNo": " 反对",
+   "quorumApproved": "成员会签通过",
+   "quorumRejected": "成员会签未通过",
+   "inputFilled": "已填写",
+   "inputEmpty": "未填写",
+   "inputRequired": "请填写「{0}」",
+   "changed": "这张卡刚更新，请核对后再提交",
+   "emptyAnswer": "还没有选，也没有写",
+   "newsAskPerm": "请求确认",
+   "newsAskApprove": "等你批准",
+   "newsAskChoice": "等你选",
+   "waitConfirm": "请求确认",
+   "waitApprove": "等你批准",
+   "waitPick": "等你选",
+   "goCard": "去这张卡",
+   "delPendingCard": "这张卡还在等答复，删除后将关闭并从收件箱移除。",
+   "permConfirm": "权限确认",
+   "permWaiting": "等你确认",
+   "permAnswered": "已答",
+   "waitingConfirm": "等你确认：{0}"
   },
   "en": {
    "answer": "Confirm",
-   "confirm": "Custom"
+   "confirm": "Custom",
+   "auto": "Auto",
+   "approved": " approved",
+   "rejected": " rejected",
+   "picked": " picked ",
+   "answered": " answered",
+   "askedBy": "{0} requested: {1}",
+   "ok": "Completed",
+   "fail": "Failed",
+   "notRun": "Not run",
+   "phApproval": "Add a note (optional)",
+   "phChoice": "Or type your own, Enter to confirm",
+   "phReply": "Write your reply",
+   "approve": "Approve",
+   "reject": "Reject",
+   "directApprove": "Approve directly",
+   "directReject": "Reject directly",
+   "waiting": "Waiting for {0}",
+   "waitSigners": "Waiting for {0} to approve",
+   "waitSignersProgress": "Waiting for {0} to approve ({1}/{2})",
+   "closedNoAnswer": "Withdrawn",
+   "execOk": "Completed",
+   "execFail": "Failed",
+   "execUnconfirmed": "Outcome unconfirmed",
+   "quorum": "Member signatures {0}/{1}",
+   "signYes": " approves",
+   "signNo": " objects",
+   "quorumApproved": "Approved by member signatures",
+   "quorumRejected": "Not approved by member signatures",
+   "inputFilled": "Provided",
+   "inputEmpty": "Not provided",
+   "inputRequired": "Enter {0}",
+   "changed": "This card has changed. Review it before submitting.",
+   "emptyAnswer": "Pick an option or enter a reply first",
+   "newsAskPerm": "requests confirmation",
+   "newsAskApprove": "awaits approval",
+   "newsAskChoice": "awaits your choice",
+   "waitConfirm": "Confirmation",
+   "waitApprove": "Needs approval",
+   "waitPick": "Needs choice",
+   "goCard": "Open card",
+   "delPendingCard": "This card is still waiting for an answer and will be closed and removed from Inbox.",
+   "permConfirm": "Permission",
+   "permWaiting": "Waiting for you",
+   "permAnswered": "Answered",
+   "waitingConfirm": "Awaiting confirmation: {0}"
   }
  },
  "templates": [
@@ -273,7 +364,7 @@
           "variant": "meta",
           "parts": [
            {
-            "t": "hl.card.waitSigners",
+            "t": "cards.waitSigners",
             "args": [
              {
               "parts": "@quorumWaiters",
@@ -294,7 +385,7 @@
           "variant": "meta",
           "parts": [
            {
-            "t": "hl.card.waitSignersProgress",
+            "t": "cards.waitSignersProgress",
             "args": [
              {
               "parts": "@quorumWaiters",
@@ -385,7 +476,7 @@
         "when": ["@quorumWaitSingle", "!@approval"],
         "parts": [
          {
-          "t": "hl.card.waitSigners",
+          "t": "cards.waitSigners",
           "args": [
            {
             "parts": "@quorumWaiters",
@@ -407,7 +498,7 @@
         "when": ["@quorumWaitMulti", "!@approval"],
         "parts": [
          {
-          "t": "hl.card.waitSignersProgress",
+          "t": "cards.waitSignersProgress",
           "args": [
            {
             "parts": "@quorumWaiters",
