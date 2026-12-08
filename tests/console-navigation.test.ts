@@ -7353,9 +7353,17 @@ test('a reloaded plugin keeps its panel tabs, but removed views and disabled plu
 
 test('usage search scopes only from its topic condition and ignores a response from the previous topic', async () => {
   const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js');
   const factory = readPlugin('ops/console/view.mjs').match(/\/\* usage-view\.mjs \*\/[\s\S]*?return (function \(ui\) \{[\s\S]*?\r?\n\})\r?\n\s*\}\)\(\);/)![1]!;
   nav.run(`
     render = () => {};
+    fixtureTopics([
+      { id: 'top_a', title: 'Alpha', createdAt: 1, archivedAt: null },
+      { id: 'top_b', title: 'Beta', createdAt: 2, pinned: true, archivedAt: null },
+      { id: 'top_child', title: 'Child', createdAt: 3, parentId: 'top_a', archivedAt: null },
+      { id: 'top_peer', title: 'Child', createdAt: 4, parentId: 'top_b', archivedAt: null },
+      { id: 'top_archived', title: 'Archived', createdAt: 5, archivedAt: 6 },
+    ]);
     const pending = [];
     let topicId = 'top_a';
     VM['plugin:ops/dashboard'] = () => ({ topicId, key: topicId || 'global', tab: 'usage' });
@@ -7364,6 +7372,7 @@ test('usage search scopes only from its topic condition and ignores a response f
       render: () => render(true),
       vm: vmRead,
       identity: hlIdentity,
+      topicById: hlTopic,
       search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
       request(method, path) {
         const query = Object.fromEntries(new URL(path, location.origin).searchParams);
@@ -7375,7 +7384,7 @@ test('usage search scopes only from its topic condition and ignores a response f
       pending[index].resolve({
         choices: {
           client: [], model: [], day: [],
-          topic: [{ id: 'top_child', label: 'Child' }],
+          topic: [{ id: 'top_child', label: 'Child' }, { id: 'top_archived', label: 'Archived' }],
           member: [{ id: 'mem_ann', label: 'Ann' }, { id: 'mem_gone', label: '' }]
         },
         groups: [{ ...total, id: group, label: group, inputTokens: 800 }], total,
@@ -7390,9 +7399,32 @@ test('usage search scopes only from its topic condition and ignores a response f
   `);
   const query = () => JSON.parse(nav.run('JSON.stringify(pending.at(-1).query)'));
   const choices = (type: string) => JSON.parse(nav.run(`JSON.stringify(usage.models.summary().search.types.find(type => type.id === '${type}').values)`));
+  const menu = (key: string) => nav.run(`PDL_COMPONENTS.labelSearch(usage.models.summary().search); labelSearchValue('${key}').menu()`) as string;
+  const topicRows = (key: string) => [...menu(key).matchAll(/data-act="labelSearchPick" data-key="[^"]+" data-type="topic" data-id="([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(query(), { groupBy: 'client', period: 'last7' });
   await nav.run('respond(0, 60)');
-  assert.deepEqual(choices('topic').map((choice: { id: string }) => choice.id), ['topic', 'subtree', 'top_child']);
+  assert.deepEqual([...menu('topicFilters').matchAll(/data-i="([^"]+)"/g)].map(match => match[1]), ['terminal', 'robot', 'users', 'hash', 'clock']);
+  nav.run("A.labelSearchType({ key: 'topicFilters', type: 'topic' }); HU.pop = { kind: 'topic', q: '', parent: '', i: 0 }");
+  const composerIds = () => JSON.parse(nav.run('JSON.stringify(VM.hlPop().items.map(item => item.id))'));
+  assert.deepEqual(composerIds(), ['top_b', 'top_a']);
+  assert.deepEqual(topicRows('topicFilters'), ['topic', 'subtree', ...composerIds(), 'top_archived']);
+  assert.match(menu('topicFilters'), /data-act="labelSearchBranch" data-key="topicFilters" data-id="top_b"/);
+  nav.run("A.labelSearchBranch({ key: 'topicFilters', id: 'top_b' }); HU.pop.parent = 'top_b'");
+  assert.deepEqual(topicRows('topicFilters'), composerIds());
+  assert.deepEqual(composerIds(), ['top_peer'], 'a live topic is selectable without any bills in the period');
+  nav.run(`
+    labelSearchPicker = labelSearchValue('topicFilters');
+    popRead('labelSearch');
+    labelSearchPicker = null;
+    const beforeTyping = stateSnap();
+    INPUTS.hlLabelSearch({ target: { dataset: { key: 'topicFilters' }, value: 'child' } });
+    HU.pop.q = 'child';
+  `);
+  assert.equal(nav.run("readsHit(POP_READS.labelSearch.own, stateChanged(beforeTyping, stateSnap()))"), true,
+    'typing refreshes the open picker even when its parent view stays put');
+  assert.deepEqual(topicRows('topicFilters'), composerIds());
+  assert.match(menu('topicFilters'), /Alpha › Child[\s\S]*Beta › Child/);
+  nav.run("INPUTS.hlLabelSearch({ target: { dataset: { key: 'topicFilters' }, value: '' } })");
   assert.deepEqual(choices('member'), [
     { id: 'mem_ann', label: 'Ann', who: 'mem_ann' },
     { id: 'mem_gone', label: 'deletedMember', who: 'mem_gone' },
@@ -7415,7 +7447,8 @@ test('usage search scopes only from its topic condition and ignores a response f
   nav.run("topicId = ''; usage.update()");
   assert.deepEqual(query(), { groupBy: 'client', period: 'last7' });
   await nav.run('respond(5, 60)');
-  assert.deepEqual(choices('topic').map((choice: { id: string }) => choice.id), ['top_child']);
+  nav.run("A.labelSearchType({ key: 'filters', type: 'topic' })");
+  assert.deepEqual(topicRows('filters'), ['top_b', 'top_a', 'top_archived']);
 
   nav.run("usage.changes.group({ target: { value: 'model' } })");
   const model = 'fusion-claude-opus-5-5-medium-sidekick-swe-2-1-medium';

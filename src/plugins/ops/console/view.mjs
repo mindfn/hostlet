@@ -36,6 +36,7 @@ return function (ui) {
   const drillDimensions = ['client', 'model', 'member', 'topic'];
   const dimensions = [...drillDimensions, 'day'];
   const params = { client: 'client', model: 'model', member: 'memberId', topic: 'topicId', day: 'day' };
+  const icons = { client: 'terminal', model: 'robot', member: 'users', topic: 'hash', day: 'clock' };
   const relativeTopic = ({ type, id }) => type === 'topic' && (id === 'topic' || id === 'subtree');
   const periods = ['today', 'last7', 'last30', 'custom'];
   const fields = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'cacheHitRate'];
@@ -147,19 +148,30 @@ return function (ui) {
         const relativeTopics = context?.topicId ? [
           { id: 'topic', label: ui.t('currentTopic') }, { id: 'subtree', label: ui.t('currentSubtree') },
         ] : [];
-        const options = { ...data?.choices, topic: relativeTopics.concat(data?.choices.topic ?? []) };
-        const optionFor = (dimension, id) => options[dimension]?.find(option => option.id === id)
-          ?? { id, label: dimension === 'member' ? '' : id };
+        const options = data?.choices ?? {};
+        const optionFor = (dimension, id) => {
+          const found = options[dimension]?.find(option => option.id === id);
+          if (found) return found;
+          if (dimension === 'topic') return relativeTopics.find(option => option.id === id) ?? { id, label: ui.topicById(id)?.title ?? id };
+          return { id, label: dimension === 'member' ? '' : id };
+        };
         const opts = values => values.map(value => ({ v: value, label: ui.t(value) }));
         const choices = dimensions.map(dimension => {
+          const type = { id: dimension, label: ui.t(dimension), icon: icons[dimension] };
           const selected = conds.find(cond => cond.type === dimension);
+          if (dimension === 'topic') {
+            const values = options.topic ?? [];
+            const missing = selected && !relativeTopic(selected) && !values.some(option => option.id === selected.id);
+            return { ...type, picker: 'hlTopicPicker', shortcuts: relativeTopics,
+              values: missing ? [optionFor(dimension, selected.id), ...values] : values };
+          }
           const choice = option => ({ id: option.id, label: label(dimension, option),
             ...(dimension === 'member' && { who: option.id }),
           });
           const values = (options[dimension] ?? []).map(choice)
             .filter(option => option.id === selected?.id || option.label.toLocaleLowerCase().includes(term));
           if (selected && !values.some(value => value.id === selected.id)) values.unshift(choice(optionFor(dimension, selected.id)));
-          return { id: dimension, label: ui.t(dimension), ...(dimension === 'member' && { icon: 'users' }), values };
+          return { ...type, values };
         });
         const path = [{ label: ui.t('all'), act: ui.key('back'), args: { level: -1 } }];
         drillDimensions.forEach((dimension, level) => {

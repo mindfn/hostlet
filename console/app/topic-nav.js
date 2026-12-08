@@ -196,6 +196,28 @@ function hlTopicCatalog() {
   }
   return [...HL_TOPIC_CATALOG].map(hlTopic).filter(Boolean);
 }
+VM.hlTopicPicker = function ({ q, parent, values = [] }) {
+  const topics = hlTopicCatalog().filter(function (topic) { return topic.archivedAt == null; });
+  const query = q.trim().toLowerCase();
+  const current = !query && topics.find(function (topic) { return topic.id === parent; });
+  const level = current?.id || '';
+  const branches = !query && new Set(topics.map(function (topic) { return topic.parentId; }));
+  const matches = function (title) { return title.toLowerCase().includes(query); };
+  const items = topics.filter(function (topic) {
+    return query ? matches(topic.title) : (topic.parentId || '') === level;
+  }).sort(function (a, b) {
+    return hlNavCompare(hlNavOrder(a, 'tree'), hlNavOrder(b, 'tree'));
+  }).map(function (topic) {
+    return { id: topic.id, title: query ? hlTopicPath(topic.id).map(function (t) { return t.title; }).join(' › ') : topic.title,
+      chev: !!(branches && branches.has(topic.id)) };
+  });
+  if (!level && HL_TOPIC_CATALOG && values.length) {
+    const live = new Set(topics.map(function (topic) { return topic.id; }));
+    for (const value of values) if (!live.has(value.id) && matches(value.label)) items.push({ id: value.id, title: value.label });
+  }
+  return { items: items, heading: current ? current.title : '', up: current ? current.parentId || '' : null,
+    empty: tc(HL_TOPIC_CATALOG_READ ? 'hl.common.loadingShort' : 'hl.chat.popNoTopics') };
+};
 function hlNavAcceptTopic(topic, change) {
   if (!change || topic.deletedAt !== null) return false;
   const archived = topic.archivedAt !== null;

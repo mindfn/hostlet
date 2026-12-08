@@ -4141,16 +4141,8 @@ function hlMentionItems(q) {
   }
   return items;
 }
-function hlTopicPickerItems(topics, q, parent) {
-  const query = q.toLowerCase();
-  return topics.filter(function (topic) {
-    return query ? topic.title.toLowerCase().includes(query) : (topic.parentId || '') === parent;
-  }).sort(function (a, b) { return hlNavCompare(hlNavOrder(a, 'tree'), hlNavOrder(b, 'tree')); });
-}
 function hlComposerCandidates(p) {
-  if (p.kind === 'mention') return { topics: null, items: hlMentionItems(p.q) };
-  const topics = hlTopicCatalog().filter(function (topic) { return topic.archivedAt == null; });
-  return { topics: topics, items: hlTopicPickerItems(topics, p.q, p.parent) };
+  return p.kind === 'topic' ? VM.hlTopicPicker({ q: p.q, parent: p.parent }) : { items: hlMentionItems(p.q) };
 }
 VM.hlPop = function () {
   const p = HU.pop;
@@ -4158,16 +4150,15 @@ VM.hlPop = function () {
     tags: true, label: tc('hl.chat.popTagsLabel'), items: p.tags.map(function (tag) { return { tag: tag, title: '#' + tag, cur: HU.topicTag === tag }; })
   };
   if (!p) return { items: [] };
-  const { topics, items: choices } = hlComposerCandidates(p);
-  const branches = topics && !p.q ? new Set(topics.map(function (topic) { return topic.parentId; })) : null;
+  const { items: choices, heading, empty } = hlComposerCandidates(p);
+  const topic = p.kind === 'topic';
   const items = choices.map(function (m, i) {
     const row = { id: m.id, sel: i === p.i, act: 'hlComposerPick' };
-    if (topics) return { ...row, title: p.q ? hlTopicPath(m.id).map(function (t) { return t.title; }).join(' › ') : m.title, chev: !!branches?.has(m.id) };
+    if (topic) return { ...row, ...m };
     if (m.group) return { ...row, icon: 'users', title: m.name, handle: '@all', sub: tc('hl.chat.mentionAllSub', m.group.length) };
     return { ...row, who: m.id, title: m.name, handle: '@' + m.handle, model: hlMemberModel(m) };
   });
-  if (topics) return { label: tc('hl.chat.popPickTopic'), heading: hlTopic(p.parent)?.title, items: items,
-    empty: tc(HL_TOPIC_CATALOG_READ ? 'hl.common.loadingShort' : 'hl.chat.popNoTopics') };
+  if (topic) return { label: tc('hl.chat.popPickTopic'), heading: heading, items: items, empty: empty };
   return { label: tc('hl.chat.popPickMember'), items: items };
 };
 A.hlChatSearchToggle = function () {
@@ -4264,7 +4255,7 @@ A.hlComposerPick = function (d) {
   const p = HU.pop;
   if (!hlIsComposerPicker(p)) return;
   const item = hlComposerCandidates(p).items.find(function (m) { return m.id === d.id; });
-  if (item) hlComposerPick(p, item);
+  if (item) hlComposerPick(p, p.kind === 'topic' ? hlTopic(item.id) : item);
 };
 A.hlMentionAdd = function (d) {
   const m = hlMember(d.id);
@@ -4274,23 +4265,24 @@ function hlComposerPickerKey(e) {
   const p = HU.pop;
   if (!hlIsComposerPicker(p) || e.target.id !== p.input || e.isComposing || e.shiftKey) return false;
   if (!['Enter', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.key)) return false;
-  const { topics, items } = hlComposerCandidates(p);
+  const { items, up } = hlComposerCandidates(p);
+  const topic = p.kind === 'topic';
   const item = items[p.i];
-  if (item && (e.key === 'Enter' || (!topics && e.key === 'Tab'))) {
+  if (item && (e.key === 'Enter' || (!topic && e.key === 'Tab'))) {
     e.preventDefault();
-    hlComposerPick(p, item);
+    hlComposerPick(p, topic ? hlTopic(item.id) : item);
     return true;
   }
   const next = keyStep(e, p.i, items.length, { wrap: true, flip: true });
   if (next != null) p.i = next;
-  else if (topics && !p.q && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    if (e.key === 'ArrowRight' && item && topics.some(function (t) { return t.parentId === item.id; })) {
+  else if (topic && !p.q && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key === 'ArrowRight' && item?.chev) {
       p.parent = item.id;
       p.i = 0;
-    } else if (e.key === 'ArrowLeft' && p.parent) {
+    } else if (e.key === 'ArrowLeft' && up !== null) {
       const previous = p.parent;
-      p.parent = hlTopic(previous)?.parentId || '';
-      p.i = Math.max(0, hlTopicPickerItems(topics, '', p.parent).findIndex(function (t) { return t.id === previous; }));
+      p.parent = up;
+      p.i = Math.max(0, hlComposerCandidates(p).items.findIndex(function (t) { return t.id === previous; }));
     } else return false;
   } else return false;
   e.preventDefault();
