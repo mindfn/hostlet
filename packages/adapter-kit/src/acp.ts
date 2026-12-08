@@ -14,6 +14,8 @@ export type AcpCommand = ReturnType<typeof commandLine>;
 export type WatchedFailure = string | { error: string; failure?: TurnFailure; retryAt?: number };
 export type WatchFailure = (sessionId: string) => (() => WatchedFailure | undefined) | undefined;
 export type AcpMeta = Record<string, unknown>;
+export type AcpRpcError = { code?: unknown; message?: string; data?: AcpMeta };
+type WireError = Omit<AcpRpcError, 'message'> & { message?: unknown };
 export type TokenField = 'inputTokens' | 'outputTokens' | 'cachedReadTokens' | 'cachedWriteTokens';
 
 /** How to start an ACP client, which capabilities it supports and how to read its protocol extensions. */
@@ -45,10 +47,10 @@ export interface AcpClient {
   sessionMeta?(meta: AcpMeta): Pick<ClientSession, 'held'> | false;
   /** An explanation of a session/load RPC error the client recognizes from its data. */
   loadError?(data: AcpMeta): string | SessionGoneError | undefined;
-  /** A provider failure from this client's structured ACP error data. */
-  failure?(data: AcpMeta): TurnFailure | undefined;
+  /** A provider failure from this client's structured ACP error data, optionally with its RPC envelope. */
+  failure?(data: AcpMeta, error?: AcpRpcError): TurnFailure | undefined;
   /** Earliest retry time from this client's structured ACP error data. */
-  retryAt?(error: { code?: unknown; message?: string; data?: AcpMeta }, now: number): number | undefined;
+  retryAt?(error: AcpRpcError, now: number): number | undefined;
   /** A count from usage metadata when the corresponding standard field is absent. */
   tokenFromMeta?(meta: AcpMeta, field: TokenField): unknown;
   /** An optional, read-only account quota lookup supplied by this client. */
@@ -121,17 +123,21 @@ async function connect(
 const isBusy = (error: unknown) =>
   error instanceof RpcFailure && (error.data?.code === 'turn.agent_busy' || /already in progress/i.test(error.message));
 
-export function acpFailure(client: AcpClient, error: { code?: unknown; data?: AcpMeta }): TurnFailure | undefined {
+function clientError({ code, message, data }: WireError): AcpRpcError {
+  return { code, message: typeof message === 'string' ? message : undefined, data };
+}
+
+export function acpFailure(client: AcpClient, error: WireError): TurnFailure | undefined {
   if (error.code === -32000) return 'account'; // ACP AuthRequired
   const data = error.data;
   if (data?.service === 'command') return;
-  return (data && client.failure?.(data)) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status)
+  return (data && client.failure?.(data, clientError(error))) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status)
     ?? (upstreamRateLimited(data) ? 'account' : undefined);
 }
 
-export function acpRetryAt(client: AcpClient, error: { code?: unknown; message?: unknown; data?: AcpMeta }, now = Date.now()): number | undefined {
+export function acpRetryAt(client: AcpClient, error: WireError, now = Date.now()): number | undefined {
   if (error.data?.service === 'command') return undefined;
-  return client.retryAt?.({ code: error.code, message: typeof error.message === 'string' ? error.message : undefined, data: error.data }, now)
+  return client.retryAt?.(clientError(error), now)
     ?? (upstreamRateLimited(error.data) ? upstreamRetryAt(error.data, now) : undefined);
 }
 
