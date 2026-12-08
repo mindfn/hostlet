@@ -13290,6 +13290,7 @@ test('disabling cards plugin leaves console shell error-free with readable histo
       parts: [
         { type: 'text', text: '已处理' },
         { type: 'card', kind: 'choice.ask', ask: 'req1', title: '运行 ls', state: 'answered', rev: 1,
+          items: [{ id: 'req1', fields: [{ label: '目录', value: '/tmp/example' }], code: { label: '命令', text: 'ls -la' } }],
           options: [{ id: 'yes', label: '允许一次' }],
           answer: { by: 'owner', at: 2, picked: ['yes'] } },
       ],
@@ -13297,7 +13298,7 @@ test('disabling cards plugin leaves console shell error-free with readable histo
     HL.topic = { id: 'top_1', messages: [choiceMsg, permMsg], live: {}, unread: [], turns: {}, attach: [], text: '' };
   `);
 
-  // Without cards plugin mounted: zero errors, choice falls back to markdown content, permission part keeps chosen decision.
+  // Without cards plugin mounted: zero errors, choice keeps one say step (no bogus permission step), permission part keeps fields, command and chosen decision.
   assert.equal(nav.run('hlInboxSourceItems().length'), 0);
   assert.equal(nav.run('BADGES.hlAsks()'), 0);
   assert.equal(nav.run('VM.hlInbox().groups[0].items.length'), 0);
@@ -13308,7 +13309,18 @@ test('disabling cards plugin leaves console shell error-free with readable histo
   assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').segs[0].html") as string, /选哪一个/);
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_p1').permissions[0].title"), '运行 ls');
   assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_p1').permissions[0].said") as string, /允许一次/);
-  assert.equal(nav.run("VM.hlTraj().traj.find(g => g.mid === 'msg_p1').items.some(i => i.title.includes('运行 ls') && i.text.includes('允许一次'))"), true);
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(VM.hlTraj().traj.find(g => g.mid === 'msg_c1').items.map(i => ({ kind: i.kind, icon: i.icon })))") as string),
+    [{ kind: 'say', icon: 'chat' }],
+  );
+  const disabledPermStep = JSON.parse(nav.run("JSON.stringify(VM.hlTraj().traj.find(g => g.mid === 'msg_p1').items.find(i => i.title.includes('运行 ls')))") as string);
+  assert.equal(disabledPermStep.kind, 'part');
+  assert.equal(disabledPermStep.icon, 'info');
+  assert.match(disabledPermStep.text, /目录：\/tmp\/example/);
+  assert.match(disabledPermStep.text, /ls -la/);
+  assert.match(disabledPermStep.text, /允许一次/);
+  nav.run("A.hlTrajPick({ k: 'msg_p1:p1' })");
+  assert.match(nav.run("VM.hlTraj().trajDetail.pre") as string, /目录：\/tmp\/example[\s\S]*ls -la[\s\S]*允许一次/);
   assert.equal(nav.run("hlFloorNeedsOwner(HL.topic, { m: choiceMsg })"), false);
 
   // Mount cards plugin, feed pending card + permission ask, verify active projection & draft sync between channel and inbox.

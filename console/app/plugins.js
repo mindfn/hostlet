@@ -250,6 +250,23 @@ function hlPartFallbackSaid(part) {
   }
   return part.note || '';
 }
+function hlPartFallbackDetail(part) {
+  const colon = tc('hl.common.colon');
+  const lines = [];
+  if (part.title) lines.push(part.title);
+  if (part.body) lines.push(part.body);
+  if (typeof part.text === 'string' && part.text && part.text !== part.title) lines.push(part.text);
+  for (const item of part.items || []) {
+    if (item.title) lines.push(item.title);
+    for (const field of item.fields || []) {
+      if (field.label || field.value) lines.push([field.label, field.value].filter(Boolean).join(colon));
+    }
+    if (item.code?.text) lines.push(item.code.text);
+  }
+  const said = hlPartFallbackSaid(part);
+  if (said) lines.push(said);
+  return lines.join('\n');
+}
 function hlPartInlines(message, parts, skipPrimaryFallback) {
   if (!Array.isArray(parts) || !parts.length) return [];
   const out = [];
@@ -260,19 +277,19 @@ function hlPartInlines(message, parts, skipPrimaryFallback) {
     if (handler?.inline) {
       const model = handler.inline(message, part);
       if (model) out.push(model);
-    } else if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && !(skipPrimaryFallback && i === 0) && part.answer?.by !== 'auto' && part.title) {
-      out.push({ kind: part.kind || part.type, title: part.title, said: hlPartFallbackSaid(part) });
+    } else if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && !(skipPrimaryFallback && i === 0) && part.answer?.by !== 'auto' && (part.title || part.text)) {
+      out.push({ kind: part.kind || part.type, title: part.title || part.text, said: hlPartFallbackSaid(part) });
     }
   }
   return out;
 }
-function hlPartTrajectory(message, part, key) {
+function hlPartTrajectory(message, part, key, skipPrimaryFallback) {
   if (!part || !part.type) return null;
   const handler = hlPartHandler(part.type);
   if (handler?.trajectory) return handler.trajectory(message, part, key) || null;
-  if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && part.title) {
+  if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && !skipPrimaryFallback && (part.title || part.text)) {
     const said = hlPartFallbackSaid(part);
-    return { key: key, kind: 'permission', icon: 'lock', title: part.title, sub: '', state: '', text: [part.title, said].filter(Boolean).join('\n') };
+    return { key: key, kind: 'part', icon: 'info', title: part.title || part.text, sub: hlLine(said, 110), state: '', text: hlPartFallbackDetail(part) };
   }
   return null;
 }

@@ -483,6 +483,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     }
     const received = hlReceived(t, turn, id + ':in');
     if (received) items.push(rec(received));
+    const fallbackToContent = Boolean(output.content?.trim() && !parts.some(function (p) { return p.type === 'text'; }));
     parts.forEach(function (p, i) {
       if (p.type === 'text') { if (p.text.trim()) items.push(rec({ key: id + ':p' + i, kind: 'say', icon: 'chat', title: tc('hl.msg.said'), sub: hlLine(p.text, 110), text: p.text })); }
       else if (p.type === 'reference' && p.dir === 'out') {
@@ -491,11 +492,11 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
       }
       else if (p.type === 'thinking' || p.type === 'tool') items.push(rec(hlStep(p, id + ':p' + i)));
       else {
-        const extra = typeof hlPartTrajectory === 'function' ? hlPartTrajectory(m, p, id + ':p' + i) : null;
+        const extra = typeof hlPartTrajectory === 'function' ? hlPartTrajectory(m, p, id + ':p' + i, fallbackToContent && i === 0) : null;
         if (extra) items.push(rec(extra));
       }
     });
-    if (output.content?.trim() && !parts.some(function (p) { return p.type === 'text'; })) {
+    if (fallbackToContent) {
       items.push(rec({ key: id + ':c', kind: 'say', icon: 'chat', title: tc('hl.msg.said'), sub: hlLine(output.content, 110), text: output.content }));
     }
     const u = (turn && turn.usage) || {}, us = hlUsage(u), took = turn && turn.endedAt ? hlTook(turn.endedAt - turn.startedAt) : '';
@@ -548,7 +549,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     if (pick) pick.cur = true;
   }
   const detail = !pick ? { none: true, kv: [], go: '' } : { none: false, title: pick.title, kv: of.about.filter(function (x) { return x[1]; }).map(function (x) { return { k: x[0], v: x[1] }; }),
-    md: pick.kind === 'say' || pick.kind === 'think' ? pick.text : '', pre: pick.kind === 'context' || pick.kind === 'permission' ? pick.text : '', input: pick.input, output: pick.output,
+    md: pick.kind === 'say' || pick.kind === 'think' ? pick.text : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'tool' ? '' : pick.text, input: pick.input, output: pick.output,
     go: !of.silent && of.mid ? 'chat-' + t.id + '/' + of.mid : '' };
   const focus = scope ? (shown.length ? tc('hl.msg.trajFocusTitle', shown[0].title) : tc('hl.msg.trajFocusEmpty')) : '';
   const stepCount = shown.reduce(function (sum, g) { return sum + g.items.length; }, 0);
