@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxe2pbfk34927c3c",
+  "plan": "plan_mxe1jj184f7a09cc",
+  "commit": "7fa63ec82eedb41b2747eb2d24106f81d01a64e7",
+  "intent": "96f9201e1c8a5380a05ed53b",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796696598555,
+      "turnId": "turn_mxe2pbvjeca61d42",
+      "approved": true,
+      "text": "独立复核通过。归档只按 `<refId>:<完整哈希>` 逐条绑定，而且来源主题仍持有该目录引用时才生效；撤销引用后返回 404，和本题无关的主题也读不到，不会把留档仓变成项目根或新认领来源。`turn.started` 只在上次基准的对象已从工作仓消失时，改用本回合开始时的 HEAD，避免把替换后的无关历史记到成员名下。`git show` 加了 `--no-replace-objects`、`--no-ext-diff`、`--no-textconv` 和 `--`，读取更收紧。设计文档已同步。定向用例覆盖了来源主题、子主题、无关主题、新认领和撤销引用。我在工作树上复跑：typecheck 通过，resources.test.ts 9/9 通过；全量测试接着由 merge-loop 在合并结果上重跑。小提醒：commit-archives.json 只在插件启动时读取，格式有错会让 works 启动失败；它由机主或维护者手工放置，大声报错可以接受。",
+      "values": {
+        "tests": "passed",
+        "highlight": "missingCommit 用 cat-file --batch-check 精确判断旧基准是否还在，只在对象确实消失时才重置基准，保住了正常回合的增量认领语义。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1428",
+    "ℹ pass 1427",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
