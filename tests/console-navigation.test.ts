@@ -50,7 +50,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>()) {
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
   if (withTopicViews) {
-    load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js', 'app/cards.js');
+    load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
     run('ENGINE_PARTS.md = mdLite');
     run('ENGINE_PARTS.openTab = () => {};');
     load('pdl/library/label-search.js');
@@ -1114,12 +1114,14 @@ function cardNav() {
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
-  const fragment = readPlugin('cards/console/pdl.json');
+  nav.run(`
+    PDL_SLOTS['chat.card'] = pdl.slots['chat.card'];
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'cards');
   nav.run(`
     delete ENGINE_PARTS.pluginLoad;
-    PDL_SLOTS['chat.card'] = pdl.slots['chat.card'];
-    S.plugins.cards = { installed: true, on: true };
-    pdlRegister(${fragment}, 'cards', S.plugins.cards);
+    const cardsEvents = PLUG_INDEX.get('cards').ui.events;
     const approval = {
       id: 'msg_first', to: ['owner'],
       parts: [{ type: 'card', kind: 'approval', title: '请求安装插件', state: 'pending', rev: 0, items: [{
@@ -1128,8 +1130,9 @@ function cardNav() {
         code: { label: '操作参数（JSON）', text: JSON.stringify({ source: '<code> & @literal' }, null, 2) }
       }] }]
     };
+    const cardModel = (message) => hlPartPrimary(message) || hlPartInlines(message, message.parts || [])[0] || null;
     const drawCard = (message) => {
-      const model = hlCard(message);
+      const model = cardModel(message);
       return pvBlocks(pdlTyped('chat.card', model.kind).blocks, model, model);
     };
     render = () => {};
@@ -1165,8 +1168,10 @@ test('answered choice cards fold their options and open the original controls wi
     HL.owner.name = 'Lang';
     const request = { type: 'card', kind: 'choice', title: '选一项', state: 'pending', rev: 0,
       options: [{ id: 'a', label: '甲', detail: '甲的说明' }, { id: 'b', label: '乙' }, { id: 'c', label: '丙' }] };
-    const choice = { id: 'msg_choice', to: ['owner'], parts: [request] };
-    HLC.draft[choice.id] = { picked: ['b'], text: '本地草稿' };
+    const choice = { id: 'msg_choice', topicId: 'top_c', to: ['owner'], parts: [request] };
+    HL.topic = { id: 'top_c', messages: [choice], live: {} };
+    A['plugin:cards/pick']({ card: choice.id, v: 'b' });
+    INPUTS['plugin:cards/type']({ target: { dataset: { card: choice.id }, value: '本地草稿' } });
     const show = (picked, multi = false, text) => drawCard({ ...choice, parts: [{
       ...request, state: 'answered', multi, rev: 1, answer: { by: 'owner', at: 1, picked, text }
     }] });
@@ -1325,7 +1330,7 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
   assert.match(single, />直接拒绝<\/button>/);
   assert.match(single, />直接批准<\/button>/);
   assert.doesNotMatch(single, /data-primary|批准并执行|成员会签 0\/1|可签名/);
-  assert.equal(run("hlCard({ id: 'msg_q', to: ['owner'], parts: [{ ...base, quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } }] }).quorumWaitText"), '等待 Vela 审批');
+  assert.equal(run("cardModel({ id: 'msg_q', to: ['owner'], parts: [{ ...base, quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } }] }).quorumWaitText"), '等待 Vela 审批');
 
   const multi = run("show({ quorum: { need: 2, who: ['mem_vela', 'mem_clay'], openedAt: 100 } })") as string;
   assert.match(multi, /等待 <span class="who-line" data-tip="Vela @astra">[\s\S]*Vela[\s\S]*<span class="who-line" data-tip="Clay @clay">[\s\S]*Clay[\s\S]*审批（0\/2）/);
@@ -1358,12 +1363,12 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
     const topicQ = { id: 'top_q', title: '卡片', parentId: null, refs: [], topicRefs: [], live: {} };
     HL.topics.set(topicQ.id, topicQ);
     HL.topic = topicQ;
-    HL.cards = [
+    cardsEvents['cards.changed']([
       { id: 'msg_q1', topicId: 'top_q', from: { kind: 'system', id: 'host-api' }, to: ['owner'], createdAt: 1000,
         parts: [{ ...base, quorum: { need: 1, who: ['mem_vela'], openedAt: 100 } }] },
       { id: 'msg_q2', topicId: 'top_q', from: { kind: 'system', id: 'host-api' }, to: ['owner'], createdAt: 2000,
         parts: [{ ...base }] },
-    ];
+    ]);
   `);
   const inboxSubs = run("VM.hlInbox().groups[0].items.map(item => item.sub)") as string[];
   assert.match(inboxSubs[0]!, /^等待 Vela 审批/);
@@ -1416,9 +1421,11 @@ test('a late approval answer response keeps the execution update already shown',
     const sent = { ...approval, topicId: 'top_card' };
     const answer = { ...sent.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', approved: true, at: 1 } };
     const completed = { ...answer, rev: 2, outcome: { ok: true, text: '已执行' } };
-    HL.topic = { id: sent.topicId, messages: [sent] };
-    hlCardPut({ ...sent, parts: [completed] });
-    hlCardPut({ ...sent, parts: [answer] });
+    HL.topic = { id: sent.topicId, messages: [sent], live: {} };
+    hlUpdateMessage(HL.topic, { ...sent, parts: [completed] });
+    cardsEvents['message.changed']({ message: { ...sent, parts: [completed] } });
+    hlUpdateMessage(HL.topic, { ...sent, parts: [answer] });
+    cardsEvents['message.changed']({ message: { ...sent, parts: [answer] } });
     drawCard(HL.topic.messages[0]);
   `) as string;
   assert.match(html, /已同意[\s\S]*>已完成：已执行</);
@@ -1436,25 +1443,25 @@ for (const scenario of ['result-first', 'answer-first', 'failure', 'observer'] a
       const answer = { approved: true, picked: ['archive'] };
       const saved = { ...source, rev: 1, state: 'answered', answer: { ...answer, by: 'owner', at: 1 } };
       const result = { ...message, parts: [{ ...saved, rev: 2, outcome: { ok: ${scenario !== 'failure'} } }] };
-      HL.topic = { id: message.topicId, messages: [message] };
+      HL.topic = { id: message.topicId, messages: [message], live: {} };
       const request = Promise.withResolvers();
       hlFetch = () => request.promise;
     `);
     if (scenario === 'observer') {
-      run('hlCardPut(result)');
+      run("hlUpdateMessage(HL.topic, result); cardsEvents['message.changed']({ message: result })");
       assert.equal(run('opened.length'), 0);
       return;
     }
-    const submission = run('hlCardAnswer(message.id, source, answer)');
-    if (scenario === 'result-first') run('hlCardPut(result)');
+    const submission = run("A['plugin:cards/pick']({ card: message.id, v: 'archive' }); A['plugin:cards/approve']({ card: message.id, yes: true, rev: 0 })");
+    if (scenario === 'result-first') run("hlUpdateMessage(HL.topic, result); cardsEvents['message.changed']({ message: result })");
     assert.equal(run('opened.length'), 0);
     run('request.resolve({ ...message, parts: [saved] })');
     await submission;
     if (scenario !== 'result-first') {
       assert.equal(run('opened.length'), 0);
-      run('hlCardPut(result)');
+      run("hlUpdateMessage(HL.topic, result); cardsEvents['message.changed']({ message: result })");
     }
-    run('hlCardPut(result)');
+    run("hlUpdateMessage(HL.topic, result); cardsEvents['message.changed']({ message: result })");
     assert.equal(run('JSON.stringify(opened)'), scenario === 'failure' ? '[]' : '["#chat-top_target"]');
   });
 }
@@ -4031,7 +4038,7 @@ test('the inbox reads everything at once through one host operation and leaves n
   run(`
     const calls = [];
     hlFetch = async (method, path) => { calls.push([method, path]); return path === '/api/inbox/read' ? { read: 3 } : []; };
-    HL.cards = []; HL.drafts = []; HL.notices = [{ id: 'notice_1', from: { kind: 'system', id: 'host' }, text: '提醒', at: 1 }];
+    HL.drafts = []; HL.notices = [{ id: 'notice_1', from: { kind: 'system', id: 'host' }, text: '提醒', at: 1 }];
     HL.mentions = [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }];
   `);
   assert.equal(run('VM.hlInbox().hasUnread'), true);
@@ -4729,9 +4736,10 @@ test('fixed addresses distinguish a deleted message from an unrelated or unknown
   assert.equal(run('scrolled.length'), 0);
 });
 
-function consoleTrajectory(withMessageFrame = false) {
+function consoleTrajectory(withMessageFrame = false, withCards = false) {
   const nav = consoleNav(true);
   if (withMessageFrame) nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/message.js');
+  if (withCards) mountConsolePlugin(nav, 'cards');
   nav.run(`
     hlFetch = async () => [];
     fixtureTopics(['here', 'empty'].map(id => ({ id, title: id, archivedAt: null })));
@@ -4984,7 +4992,7 @@ function listenForTurnEvents(run: ReturnType<typeof consoleTrajectory>) {
 }
 
 function inboxNewsEvents() {
-  const run = consoleTrajectory();
+  const run = consoleTrajectory(false, true);
   listenForTurnEvents(run);
   run(`
     const floor = { ...first, content: '旧楼' };
@@ -5051,7 +5059,7 @@ test('dismissing a composer hint leaves the card waiting in the inbox through re
   assert.equal(run('newsTargets()'), '["chat-elsewhere/elsewhere-message"]');
   assert.equal(run('hlInboxAttention()[0].key'), 'c:choice-card');
   run("revise(pending, { ...choice, state: 'answered', rev: 2 }, { to: ['owner', 'helper'] }); revise(pending, choice)");
-  assert.equal(run('HL.cards.length'), 0, 'an older revision does not revive the answered card');
+  assert.equal(run('hlInboxSourceItems().length'), 0, 'an older revision does not revive the answered card');
 });
 
 test('composer news and inbox project running permission cards under the same ask identity', () => {
@@ -5184,7 +5192,7 @@ test('a standalone silent turn leaves chat and keeps a trace in execution histor
 });
 
 test('a turn attached to a choice card preserves its post layout', () => {
-  const run = consoleTrajectory();
+  const run = consoleTrajectory(false, true);
   run(String.raw`
     const card = { type: 'card', kind: 'choice', title: '要哪一个', options: [{ id: '1', label: '甲' }], state: 'pending' };
     const step = { type: 'tool', status: 'done', name: 'hostlet' };
@@ -5292,6 +5300,7 @@ function runPanel(withSchedule = false) {
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/rows.js', 'pdl/library/tabs.js');
   if (withSchedule) nav.run(readPlugin('schedule/console/view.mjs').replace('export default function', 'function mountSchedule'));
   nav.run(`const mountBackground = (() => {\n${readPlugin('background/console/view.mjs').replace('export default ', 'return ')}\n})();`);
+  nav.run(`const mountCards = (() => {\n${readPlugin('cards/console/view.mjs').replace('export default ', 'return ')}\n})();`);
   nav.run(`
     document.visibilityState = 'hidden';
     const requests = [], replies = new Map(), handlers = new Map();
@@ -5353,7 +5362,6 @@ function runPanel(withSchedule = false) {
     const rows = (id) => vm().members.find(m => m.id === id);
     const session = (id, sessionId) => rows(id).sessions.find(s => s.sessionKey === hlRunSessionKey(sessionId));
     fixtureTopics(['first', 'second'].map(id => ({ id, title: id, tags: [], archivedAt: null, unreadCount: 0 })));
-    HL.cards = [];
     hlListen();
     const bgFrag = ${readPlugin('background/console/pdl.json')};
     S.plugins.background = { installed: true, on: true };
@@ -5363,6 +5371,14 @@ function runPanel(withSchedule = false) {
     PDL_PLUGIN_LOADED.background = Promise.resolve();
     defineI18nPack(bgFrag.ns || 'background', bgFrag.i18n);
     hlPluginBind('background', bgReg, { default: mountBackground });
+    const cardsFrag = ${readPlugin('cards/console/pdl.json')};
+    S.plugins.cards = { installed: true, on: true };
+    const cardsReg = { name: 'cards', revision: 'test', icon: '', routes: [] };
+    PLUG_INDEX.set('cards', cardsReg);
+    PDL_PLUGIN_FRAGS.cards = cardsFrag;
+    PDL_PLUGIN_LOADED.cards = Promise.resolve();
+    defineI18nPack(cardsFrag.ns || 'cards', cardsFrag.i18n);
+    hlPluginBind('cards', cardsReg, { default: mountCards });
     const schedFrag = ${withSchedule ? readPlugin('schedule/console/pdl.json') : 'null'};
     if (schedFrag) {
       S.plugins.schedule = { installed: true, on: true };
@@ -5475,8 +5491,8 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     reply('/api/notices/muted', []);
     reply('/api/i18n', null);
     reply('/api/instances', []);
-    reply('/api/plugins', []);
-    reply('/api/console/pdl', {});
+    reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
+    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag) });
     reply('/api/topics/navigation', { epoch: 'e1', treeVersion: 1, ancestors: [], pages: [{ parent: '', items: [], next: null }], total: 0, archiveCount: 0 });
   `);
   await run('hlLoadShared()');
@@ -5500,7 +5516,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     emit('cards.changed', [card]);
     emit('inbox.changed', [mention]);
   `);
-  assert.deepEqual(json('HL.cards.map(c => c.id)'), ['msg_card_1']);
+  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), ['msg_card_1']);
   assert.deepEqual(json('HL.mentions.map(m => m.messageId)'), ['msg_inb_1']);
   assert.equal(run("HL_INBOX_ROW.get('c:msg_card_1')?.id"), 'msg_card_1');
   assert.equal(run("HL_INBOX_ROW.get('m:msg_inb_1')?.messageId"), 'msg_inb_1');
@@ -5508,7 +5524,7 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   // Reconnecting after plugins were disabled while offline clears stale state without any GET.
   run("emit('open', {})");
   await settlePanel();
-  assert.deepEqual(json('HL.cards'), []);
+  assert.deepEqual(json('hlInboxSourceItems()'), []);
   assert.deepEqual(json('HL.mentions'), []);
   assert.equal(run("HL_INBOX_ROW.get('c:msg_card_1')"), undefined);
   assert.equal(run("HL_INBOX_ROW.get('m:msg_inb_1')"), undefined);
@@ -5516,6 +5532,8 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
   assert.equal(run("requested('/api/cards')"), 0);
   assert.equal(run("typeof hlOptionalList"), 'undefined');
   assert.equal(run("typeof hlCardsRead"), 'undefined');
+  assert.equal(run("typeof hlCard"), 'undefined');
+  assert.equal(run("typeof HLC"), 'undefined');
 });
 
 test('extension events refresh the installed list and the affected topic configuration', async () => {
@@ -6238,7 +6256,7 @@ test('manually refreshing an execution member only reads that account and preser
     reply('/api/adapters', capabilities.promise);
     HL.members = [member('a', { key: 'one' }), member('b', { key: 'two' }), member('off', { adapter: 'other' })];
     reply(topicPath('first', 'participants'), ['a', 'b', 'off', 'removed'].map(id => participant(id, { removed: id === 'removed' })));
-    reply(quotaPath('a'), [{ label: 'A', usedPercent: 1 }]);
+    reply(quotaPath('a') + '&fresh=true', [{ label: 'A', usedPercent: 1 }]);
     reply(quotaPath('b'), [{ label: 'B', usedPercent: 12 }]);
     const openRow = id => rowOpen(hlRunMembersId(HL.topic), 'm:' + id);
     const percent = id => rows(id).quotas.groups[0].items[0].usedPercent;
@@ -6260,7 +6278,7 @@ test('manually refreshing an execution member only reads that account and preser
     HL_RUN_QUOTAS.get('b').until = 0;
     requests.length = 0;
     const changed = Promise.withResolvers();
-    reply(quotaPath('a'), changed.promise);
+    reply(quotaPath('a') + '&fresh=true', changed.promise);
     A.hlRunQuotaRefresh({ id: 'a' });
     A.hlRunQuotaRefresh({ id: 'a' });
     hlRunViewChanged();
@@ -6269,12 +6287,12 @@ test('manually refreshing an execution member only reads that account and preser
   run("changed.resolve([{ label: 'A', usedPercent: 0 }])");
   await settlePanel();
   run("hlRunViewChanged()");
-  assert.deepEqual(json("requests"), [{ method: 'GET', path: '/api/adapters/echo/quota?member=a' }]);
+  assert.deepEqual(json("requests"), [{ method: 'GET', path: '/api/adapters/echo/quota?member=a&fresh=true' }]);
   assert.deepEqual(json("[openRow('a'), openRow('b'), rows('a').quotaRefreshing, percent('a'), percent('b')]"), [false, true, false, 0, 12]);
-  run("expand('a'); reply(quotaPath('a'), [{ label: 'A', usedPercent: 25 }])");
+  run("expand('a'); reply(quotaPath('a') + '&fresh=true', [{ label: 'A', usedPercent: 25 }])");
   await run("A.hlRunQuotaRefresh({ id: 'a' })");
   run("A.hlRunQuotaRefresh({ id: 'off' }); A.hlRunQuotaRefresh({ id: 'removed' }); hlRunViewChanged()");
-  assert.deepEqual(json("requests.map(r => r.path)"), ['/api/adapters/echo/quota?member=a', '/api/adapters/echo/quota?member=a']);
+  assert.deepEqual(json("requests.map(r => r.path)"), ['/api/adapters/echo/quota?member=a&fresh=true', '/api/adapters/echo/quota?member=a&fresh=true']);
   assert.deepEqual(json("[openRow('a'), openRow('b'), percent('a'), percent('b')]"), [true, false, 25, 12]);
 });
 
@@ -9812,6 +9830,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
     globalThis.hlDrawSoon = () => {};
     globalThis.hlFetch = (method, path) => {
       requests.push(method + ' ' + path);
+      path = path.replace(/&fresh=true$/, '');
       if (path === '/api/keys') {
         return Promise.resolve([
           { id: 'key_kimi', name: 'Kimi Coding', protocol: 'openai', endpoint: 'https://api.kimi.com/coding/v1' },
@@ -9911,19 +9930,19 @@ test('keys page shows local defaults and managed accounts together with deduplic
   const beforeRowRefresh = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'codex' })");
   const afterRowRefresh = (JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[]).slice(beforeRowRefresh);
-  assert.deepEqual(afterRowRefresh, ['GET /api/adapters/codex/quota?member=m_codex_on']);
+  assert.deepEqual(afterRowRefresh, ['GET /api/adapters/codex/quota?member=m_codex_on&fresh=true']);
   const refreshed = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.deepEqual(refreshed.accounts[0].quota.rings.map((r: any) => r.num), [33, 42]);
   const beforeConfigured = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'local-env:fixture' })");
   assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(__requests.slice(${beforeConfigured}))`) as string),
-    ['GET /api/adapters/codex/quota?member=m_codex_env']);
+    ['GET /api/adapters/codex/quota?member=m_codex_env&fresh=true']);
 
   // API key row refresh targets only that key's quota representative
   const beforeKeyRefresh = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'key_kimi' })");
   const afterKeyRefresh = (JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[]).slice(beforeKeyRefresh);
-  assert.deepEqual(afterKeyRefresh, ['GET /api/adapters/kimi/quota?member=m_kimi_key']);
+  assert.deepEqual(afterKeyRefresh, ['GET /api/adapters/kimi/quota?member=m_kimi_key&fresh=true']);
 
   // Verify English i18n rendering and managed account per-row refresh + busy state
   nav.run("hlApplyLang('en')");
@@ -9948,7 +9967,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
     let releaseManaged;
     const prevFetch = globalThis.hlFetch;
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/adapters/codex/quota?key=account_c') {
+      if (path === '/api/adapters/codex/quota?key=account_c&fresh=true') {
         __requests.push(method + ' ' + path);
         return new Promise((resolve) => { releaseManaged = () => resolve([{ label: '5h', usedPercent: 55 }]); });
       }
@@ -14021,4 +14040,169 @@ test('per-field local commit on failed refresh protects only its field while all
   });
   assert.deepEqual(staleOverlay.config, ['6', '3']);
   assert.equal(staleOverlay.anySaving, false);
+});
+
+test('disabling cards plugin leaves console shell error-free with readable historical cards and clean inbox teardown', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`
+    PDL_SLOTS['chat.card'] = pdl.slots['chat.card'];
+    render = () => {};
+    hlFetch = async () => [];
+    fixtureTopics([{ id: 'top_1', title: '测试', archivedAt: null }]);
+    HL.members = [{ id: 'helper', name: '帮手', handle: 'helper', adapter: 'echo', enabled: true, canReceive: true, kind: 'agent' }];
+    const choiceMsg = {
+      id: 'msg_c1', topicId: 'top_1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'helper' }, to: ['owner'],
+      content: '［选项卡 · 单选 · 等答复］选哪一个\\n1. 甲',
+      parts: [{ type: 'card', kind: 'choice', title: '选哪一个', state: 'pending', rev: 0, options: [{ id: 'a', label: '甲' }] }],
+    };
+    const permMsg = {
+      id: 'msg_p1', topicId: 'top_1', seq: 2, createdAt: 2, from: { kind: 'member', id: 'helper' }, to: ['owner'],
+      content: '已处理',
+      parts: [
+        { type: 'text', text: '已处理' },
+        { type: 'card', kind: 'choice.ask', ask: 'req1', title: '运行 ls', state: 'answered', rev: 1,
+          items: [{ id: 'req1', fields: [{ label: '目录', value: '/tmp/example' }], code: { label: '命令', text: 'ls -la' } }],
+          options: [{ id: 'yes', label: '允许一次' }],
+          answer: { by: 'owner', at: 2, picked: ['yes'] } },
+      ],
+    };
+    HL.topic = { id: 'top_1', messages: [choiceMsg, permMsg], live: {}, unread: [], turns: {}, attach: [], text: '' };
+  `);
+
+  // Without cards plugin mounted: zero errors, choice keeps one say step (no bogus permission step), permission part keeps fields, command and chosen decision.
+  assert.equal(nav.run('hlInboxSourceItems().length'), 0);
+  assert.equal(nav.run('BADGES.hlAsks()'), 0);
+  assert.equal(nav.run('VM.hlInbox().groups[0].items.length'), 0);
+  assert.equal(nav.run("hlNewsItems(HL.topic, id => id).length"), 0);
+  assert.equal(nav.run("hlMemberState('top_1', HL.members[0]).tone"), '');
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card"), null);
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').permissions.length"), 0);
+  assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').segs[0].html") as string, /选哪一个/);
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_p1').permissions[0].title"), '运行 ls');
+  assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_p1').permissions[0].said") as string, /允许一次/);
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(VM.hlTraj().traj.find(g => g.mid === 'msg_c1').items.map(i => ({ kind: i.kind, icon: i.icon })))") as string),
+    [{ kind: 'say', icon: 'chat' }],
+  );
+  const disabledPermStep = JSON.parse(nav.run("JSON.stringify(VM.hlTraj().traj.find(g => g.mid === 'msg_p1').items.find(i => i.title.includes('运行 ls')))") as string);
+  assert.equal(disabledPermStep.kind, 'part');
+  assert.equal(disabledPermStep.icon, 'info');
+  assert.match(disabledPermStep.text, /目录：\/tmp\/example/);
+  assert.match(disabledPermStep.text, /ls -la/);
+  assert.match(disabledPermStep.text, /允许一次/);
+  nav.run("A.hlTrajPick({ k: 'msg_p1:p1' })");
+  assert.match(nav.run("VM.hlTraj().trajDetail.pre") as string, /目录：\/tmp\/example[\s\S]*ls -la[\s\S]*允许一次/);
+  assert.equal(nav.run("hlFloorNeedsOwner(HL.topic, { m: choiceMsg })"), false);
+
+  // Mount cards plugin, feed pending card + permission ask, verify active projection & draft sync between channel and inbox.
+  mountConsolePlugin(nav, 'cards');
+  nav.run(`
+    const cardsEvents = PLUG_INDEX.get('cards').ui.events;
+    cardsEvents['cards.changed']([choiceMsg]);
+    A['plugin:cards/pick']({ card: 'msg_c1', v: 'a' });
+    INPUTS['plugin:cards/type']({ target: { dataset: { card: 'msg_c1' }, value: '同步草稿' } });
+  `);
+  assert.equal(nav.run('BADGES.hlAsks()'), 1);
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card.cur"), 'a');
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card.text"), '同步草稿');
+  assert.equal(nav.run("VM.hlInbox().groups[0].items[0].card.cur"), 'a');
+  assert.equal(nav.run("VM.hlInbox().groups[0].items[0].card.text"), '同步草稿');
+  assert.equal(nav.run("hlFloorNeedsOwner(HL.topic, { m: choiceMsg })"), true);
+
+  // Disable cards plugin at runtime: registrations revoke cleanly and fallback resumes with zero errors.
+  nav.run("hlPluginRemove('cards'); S.plugins.cards = { installed: true, on: false };");
+  assert.equal(nav.run('hlInboxSourceItems().length'), 0);
+  assert.equal(nav.run('BADGES.hlAsks()'), 0);
+  assert.equal(nav.run('VM.hlInbox().groups[0].items.length'), 0);
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card"), null);
+  assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').segs[0].html") as string, /选哪一个/);
+});
+
+test('cards plugin hydrates via GET /api/cards only when mounted after SSE is already open, and console shell holds no cards hardcoding', async () => {
+  // Static shell boundary guard.
+  const consoleRoot = fileURLToPath(new URL('../console/', import.meta.url));
+  assert.equal(existsSync(`${consoleRoot}app/cards.js`), false, 'console/app/cards.js must be deleted');
+  assert.doesNotMatch(readFileSync(`${consoleRoot}index.html`, 'utf8'), /app\/cards\.js/);
+  assert.doesNotMatch(readFileSync(`${consoleRoot}app/plugins.js`, 'utf8'), /\bcards\s*:\s*\{/);
+  for (const file of readdirSync(`${consoleRoot}app`).filter((f) => f.endsWith('.js'))) {
+    const src = readFileSync(`${consoleRoot}app/${file}`, 'utf8');
+    assert.doesNotMatch(src, /\/api\/cards|plugin:cards|\bHLC\b|\bHL\.cards\b|\bhlCard\w*\b/, `console/app/${file} must not hardcode cards logic`);
+  }
+
+  // Hot-reload hydration after SSE open.
+  const { run, json } = runPanel();
+  run(`
+    const card = {
+      id: 'msg_hot', topicId: 'first', seq: 1, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
+      replyTo: null, thread: null, attachments: [], content: 'Hot', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 1,
+      parts: [{ type: 'card', kind: 'approval', title: '热重载审批', rev: 0, state: 'pending', items: [{ id: '1', fields: [{ label: '理由', value: '测试' }] }] }],
+    };
+    reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
+    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag) });
+    reply('/api/cards', [card]);
+    emit('open', {});
+  `);
+  await settlePanel();
+  assert.equal(run("requested('/api/cards')"), 0, 'open alone does not fetch /api/cards');
+  run(`
+    hlPluginRemove('cards', true);
+    const nextReg = { name: 'cards', revision: 'v2', icon: '', routes: [] };
+    PLUG_INDEX.set('cards', nextReg);
+    S.plugins.cards = { installed: true, on: true };
+    hlPluginBind('cards', nextReg, { default: mountCards });
+  `);
+  await settlePanel();
+  assert.equal(run("requested('/api/cards')"), 1, 're-mounting after SSE open hydrates pending cards once');
+  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), ['msg_hot']);
+
+  // Late hydration snapshot with rev 0 must not revive a card already answered to rev 1.
+  run(`
+    const delayed = Promise.withResolvers();
+    const race = {
+      id: 'msg_race', topicId: 'first', seq: 2, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
+      replyTo: null, thread: null, attachments: [], content: 'Race', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 2,
+      parts: [{ type: 'card', kind: 'choice', title: '晚到快照', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }] }],
+    };
+    const answered = { ...race, parts: [{ ...race.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', at: 3, picked: ['a'] } }] };
+    HL.topic = { id: 'first', messages: [race], live: {}, unread: [], turns: {} };
+    replies.set('/api/cards', () => delayed.promise);
+    hlPluginRemove('cards', true);
+    const reg3 = { name: 'cards', revision: 'v3', icon: '', routes: [] };
+    PLUG_INDEX.set('cards', reg3);
+    S.plugins.cards = { installed: true, on: true };
+    hlPluginBind('cards', reg3, { default: mountCards });
+    emit('message.changed', { message: answered });
+    delayed.resolve([race]);
+  `);
+  await settlePanel();
+  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), []);
+  assert.equal(run("HL_INBOX_ROW.get('c:msg_race')"), undefined);
+
+  // Inbox free-text edit overrides stale channel textarea and mirrors across both textareas.
+  run(`
+    const posted = [];
+    const freeMsg = {
+      id: 'msg_free', topicId: 'first', seq: 3, from: { kind: 'member', id: 'helper' }, to: ['owner'],
+      createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
+    };
+    HL.topic.messages.push(freeMsg);
+    emit('cards.changed', [freeMsg]);
+    const channelTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '频道初稿' };
+    const inboxTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '' };
+    const inboxBtn = { closest: () => ({ querySelector: () => inboxTa }) };
+    document.getElementById = () => channelTa;
+    document.querySelectorAll = () => [channelTa, inboxTa];
+    INPUTS['plugin:cards/type']({ target: channelTa });
+    inboxTa.value = '收件箱修订';
+    INPUTS['plugin:cards/type']({ target: inboxTa });
+    const prevFetch = hlFetch;
+    hlFetch = (method, path, body) => { posted.push({ method, path, body }); return Promise.resolve({ ...freeMsg, parts: [{ ...freeMsg.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', at: 4, picked: [], text: body.text } }] }); };
+    A['plugin:cards/send']({ card: 'msg_free' }, inboxBtn);
+    hlFetch = prevFetch;
+    globalThis.__freeCheck = { channelVal: channelTa.value, inboxVal: inboxTa.value, postedText: posted[0]?.body?.text };
+  `);
+  await settlePanel();
+  assert.deepEqual(json('__freeCheck'), { channelVal: '收件箱修订', inboxVal: '收件箱修订', postedText: '收件箱修订' });
 });

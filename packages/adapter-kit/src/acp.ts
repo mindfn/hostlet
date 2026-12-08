@@ -56,6 +56,7 @@ export interface AcpClient {
   /** An optional, read-only account quota lookup supplied by this client. */
   quota?(ctx?: QuotaContext): Promise<QuotaWindow[]>;
   quotaAccountEnv?: Adapter['quotaAccountEnv'];
+  quotaOptionsKey?: Adapter['quotaOptionsKey'];
   /**
    * What this client needs before its process starts, beyond ACP: launch flags, environment variables and files.
    * `system: true` says the client was given the member-level text here, so it is not put in front of the first turn.
@@ -717,6 +718,7 @@ export function acpAdapter(host: AcpHost, client: AcpClient): Adapter {
     ...(client.account ? { account: client.account } : {}),
     ...(client.quota ? { quota: client.quota } : {}),
     ...(client.quotaAccountEnv ? { quotaAccountEnv: client.quotaAccountEnv } : {}),
+    ...(client.quotaOptionsKey ? { quotaOptionsKey: client.quotaOptionsKey } : {}),
     ...(client.sessions
       ? {
           async sessions(cwd: string, options: Record<string, unknown>, env?: NodeJS.ProcessEnv): Promise<ClientSession[]> {

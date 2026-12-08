@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import type { ApiKey } from '../src/core/types.ts';
-import { kimiQuota } from '../src/plugins/adapter-kimi/quota.ts';
+import { kimiQuota, kimiQuotaOptionsKey } from '../src/plugins/adapter-kimi/quota.ts';
 import { testHost, until } from './helpers.ts';
 
 const fixtureToken = 'fixture-kimi-web-token';
@@ -83,15 +83,19 @@ function redacted(message: RegExp, secret: string) {
   };
 }
 
-test('Kimi quota reads the advertised port and only shares in-flight queries for the same executable and model', async (t) => {
+test('Kimi quota option identity canonicalizes only the optional trailing acp and the selected model', () => {
+  assert.deepEqual(kimiQuotaOptionsKey({ command: 'kimi' }), kimiQuotaOptionsKey({ command: 'kimi acp' }));
+  assert.notDeepEqual(kimiQuotaOptionsKey({ command: 'kimi other' }), kimiQuotaOptionsKey({ command: 'kimi other acp' }));
+  assert.notDeepEqual(kimiQuotaOptionsKey({ command: 'kimi', model: ' one ' }), kimiQuotaOptionsKey({ command: 'kimi', model: 'two' }));
+  assert.deepEqual(kimiQuotaOptionsKey({ command: 'kimi', model: ' one ' }), kimiQuotaOptionsKey({ command: 'kimi acp', model: 'one' }));
+});
+
+test('Kimi quota reads the advertised port and separates command and model contexts', async (t) => {
   const fake = fakeKimi(t);
   const options = { command: fake.command };
-  const first = kimiQuota({ options });
-  const again = kimiQuota({ options: { command: fake.executableCommand, model: '  ' } });
-  const custom = kimiQuota({ options: { ...options, model: ' local-model ' } });
-  const other = kimiQuota({ options: { command: fake.otherCommand(), model: ' oauth-model ' } });
-  assert.equal(first, again);
-  assert.deepEqual(await Promise.all([first, again, custom, other]), [oauthWindows, oauthWindows, [], oauthWindows]);
+  assert.deepEqual(await kimiQuota({ options }), oauthWindows);
+  assert.deepEqual(await kimiQuota({ options: { ...options, model: ' local-model ' } }), []);
+  assert.deepEqual(await kimiQuota({ options: { command: fake.otherCommand(), model: ' oauth-model ' } }), oauthWindows);
   assert.equal(fake.events().filter(({ event }) => event === usagePath).length, 2);
   fake.stopped(3);
 
@@ -133,11 +137,10 @@ test('Kimi quota preserves account selectors before acp and keeps the wrapper ac
   fake.stopped(2);
 });
 
-test('Kimi quota redacts the Web bearer on upstream errors and clears a failed in-flight query', async (t) => {
+test('Kimi quota redacts the Web bearer on upstream errors and retries a failed query', async (t) => {
   const fake = fakeKimi(t, 'upstream-error');
   const context = { options: { command: fake.command } };
   const first = kimiQuota(context);
-  assert.equal(kimiQuota(context), first);
   await assert.rejects(first, redacted(/Kimi 账号额度查询失败/, fixtureToken));
   fake.stopped(1);
   await assert.rejects(kimiQuota(context), redacted(/Kimi 账号额度查询失败/, fixtureToken));
@@ -250,10 +253,8 @@ test('Kimi quota uses only the member Key and normalizes Kimi Code quota windows
   });
   const key: ApiKey = { protocol: 'anthropic', endpoint: 'https://api.kimi.com/coding/', apiKey: 'fixture-primary' };
   const first = kimiQuota({ key, options });
-  const duplicate = kimiQuota({ key: { ...key, endpoint: 'https://api.kimi.com/coding/v1' }, options });
   const second = kimiQuota({ key: { ...key, apiKey: 'fixture-secondary' }, options });
   const global = kimiQuota({ key: { ...key, endpoint: 'https://api.kimi.ai/coding/v1/' }, options });
-  assert.equal(first, duplicate);
   const [a, b, c] = await Promise.all([first, second, global]);
   assert.deepEqual(a, [
     { label: '月度总额度', resetsAt: Date.parse('2026-12-01T00:00:00Z') },
@@ -313,8 +314,9 @@ test('the host lists the Kimi quota capability and uses the queried member optio
   assert.equal(keyResponse.status, 200);
   const { id: key } = await keyResponse.json() as { id: string };
   const options = { command: fake.command };
-  runtime.members.save({ name: 'OAuth', handle: 'oauth', adapter: 'kimi', options });
-  runtime.members.save({ name: 'Local', handle: 'local', adapter: 'kimi', options: { ...options, model: 'local-model' } });
+  const oauth = runtime.members.save({ name: 'OAuth', handle: 'oauth', adapter: 'kimi', options });
+  const oauthAlias = runtime.members.save({ name: 'OAuth alias', handle: 'oauth-alias', adapter: 'kimi', options: { command: fake.executableCommand } });
+  const local = runtime.members.save({ name: 'Local', handle: 'local', adapter: 'kimi', options: { ...options, model: 'local-model' } });
   runtime.members.save({ name: 'Keyed', handle: 'keyed', adapter: 'kimi', options, key });
   const windows = async (handle: string) => {
     const response = await fetch(`${url}/api/adapters/kimi/quota?member=@${handle}`);
@@ -325,6 +327,23 @@ test('the host lists the Kimi quota capability and uses the queried member optio
   assert.deepEqual(await windows('local'), []);
   assert.deepEqual(await windows('keyed'), []);
   fake.stopped(2);
+
+  const entry = runtime.host.runtime.get('entry');
+  const starts = () => fake.events().filter(({ event }) => event === 'start').length;
+  let before = starts();
+  assert.deepEqual(await Promise.all([
+    entry.invoke('members.adapter_quota', { name: 'kimi', member: oauth.id, fresh: true }),
+    entry.invoke('members.adapter_quota', { name: 'kimi', member: oauthAlias.id, fresh: true }),
+  ]), [oauthWindows, oauthWindows]);
+  assert.equal(starts(), before + 1, 'canonical kimi and kimi acp commands join one entry-level refresh');
+
+  before = starts();
+  assert.deepEqual(await Promise.all([
+    entry.invoke('members.adapter_quota', { name: 'kimi', member: oauth.id, fresh: true }),
+    entry.invoke('members.adapter_quota', { name: 'kimi', member: local.id, fresh: true }),
+  ]), [oauthWindows, []]);
+  assert.equal(starts(), before + 2, 'different Kimi models still probe separately');
+  fake.stopped(5);
 
   // Members selecting distinct KIMI_CODE_HOME values via member.env are grouped into separate local quota accounts.
   const homeA = runtime.members.save({ name: 'HomeA', handle: 'home-a', adapter: 'kimi', options, env: { KIMI_CODE_HOME: '/tmp/kimi-home-a' } });

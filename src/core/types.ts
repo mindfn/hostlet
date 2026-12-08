@@ -452,6 +452,8 @@ export interface Adapter {
   quota?(ctx?: QuotaContext): Promise<QuotaWindow[]>;
   /** Environment variables that can select a different native login for quota grouping. */
   quotaAccountEnv?: readonly string[];
+  /** Canonical JSON shape for the options that affect a quota probe. Absent: all options do. */
+  quotaOptionsKey?(options: Record<string, unknown>): unknown;
   /** How a change of each kind reaches a running instance. */
   applies: FromSchema<typeof applyModesSchema>;
   open(ctx: InstanceContext): Instance;

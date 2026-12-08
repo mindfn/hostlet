@@ -1467,15 +1467,17 @@ for (const action of ['stop', 'timeout'] as const) {
   });
 }
 
-test('a watch keeps stderr from an earlier command in a shell list', async () => {
+test('a watch keeps stderr from an earlier command in a shell list', async (ctx) => {
   const t = await testHost();
+  ctx.after(() => t.close());
   const topic = t.topics.create({ title: 'watch compound stderr' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   writeFileSync(join(topic.dir, 'emit.cjs'), `process.stderr.write('stderr-check-z9\\n');`);
   const entry = t.host.runtime.get('entry');
   const background = t.host.runtime.get('background');
+  const separator = process.platform === 'win32' ? '&' : ';';
   const { id } = await entry.invoke('instances.job_start', {
-    topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" emit.cjs; exit 0`, watch: true, checkEvery: 1, timeout: 0,
+    topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" emit.cjs ${separator} exit 0`, watch: true, checkEvery: 1, timeout: 0,
   }) as { id: string };
   const cardId = (await jobs(t, topic.id)).find((row) => row.id === id)!.messageId!;
   await until(() => !background.get(id), 'the compound probe to complete');
@@ -1488,7 +1490,6 @@ test('a watch keeps stderr from an earlier command in a shell list', async () =>
   assert.deepEqual(card.to, [ann.id]);
   assert.equal(t.messages.page(topic.id).length, 1);
   assert.deepEqual(openJobs(t), []);
-  await t.close();
 });
 
 test('watch validation rejects services and readiness probes', async () => {

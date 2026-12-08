@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import { acpClientPlugin, catalogOutput, windowTokens } from '@hostlet/adapter-kit';
 import * as sdk from 'hostlet/sdk';
-import { KIMI_COMMAND, kimiQuota } from './quota.ts';
+import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey } from './quota.ts';
 
 /** Clears inherited Kimi auth variables for spawned child processes without touching host or system config. */
 const KIMI_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
@@ -22,6 +22,7 @@ export const kimiAdapterPlugin = acpClientPlugin(
     textBeforeTools: 'progress',
     quotaAccountEnv: ['KIMI_CODE_HOME', 'HOME', 'USERPROFILE', 'KIMI_API_KEY', 'MOONSHOT_API_KEY',
       'KIMI_MODEL_API_KEY', 'KIMI_MODEL_NAME', 'KIMI_MODEL_PROVIDER_TYPE', 'KIMI_MODEL_BASE_URL'],
+    quotaOptionsKey: kimiQuotaOptionsKey,
     memberTemplate: { name: 'Umbra', color: { primary: '#2B2140' }, avatarPath: '/avatars/kimi.svg', options: { handoffAt: 0.85 } },
     icon: '/clients/kimi.svg',
     account: {

@@ -112,7 +112,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     // Keep the real CLI out of the test even if a regression ignores the member command.
     process.env.PATH = process.platform === 'win32' ? join(process.env.SystemRoot!, 'System32') : t.home;
     const command = (account: string) => `"${process.execPath}" "${script}" "${trace}" ${account}`;
-    const member = (name: string, command: string, key?: string) => t.members.save({ name, adapter: 'codex', options: { command }, key });
+    const member = (name: string, command: string, key?: string, options: Record<string, unknown> = {}) =>
+      t.members.save({ name, adapter: 'codex', options: { command, ...options }, key });
     const entry = t.host.runtime.get('entry');
     const quota = (id: string) => entry.invoke('members.adapter_quota', { name: 'codex', member: id });
     const key = await saveKey(url, 'openai-responses');
@@ -123,6 +124,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     const one = member('First', command('one'));
     const two = member('Second', command(' "one"'));
     const other = member('Other account', command('other'));
+    const displayOnly = member('Display-only options', command(' "one"'), undefined, { model: 'display-only', approvalPolicy: 'on-request' });
     const [first, second, different] = await Promise.all([quota(one.id), quota(two.id), quota(other.id)]);
     const weekly = { label: '7 天窗口', usedPercent: 95 };
     const fiveHours = { label: '5 小时窗口', usedPercent: 0, resetsAt: 1795506021000 };
@@ -135,7 +137,11 @@ for await (const line of createInterface({ input: process.stdin })) {
 
     const route = `${url}/api/adapters/codex/quota?member=`;
     assert.deepEqual(await (await fetch(route + one.id)).json(), windows);
-    assert.equal(launches().filter((account) => account === 'one').length, 2, 'a later request probes again');
+    assert.equal(launches().filter((account) => account === 'one').length, 1, 'a later request hits the read cache');
+    assert.deepEqual(await quota(displayOnly.id), windows);
+    assert.equal(launches().filter((account) => account === 'one').length, 1, 'display-only Codex options do not fragment the probe identity');
+    assert.deepEqual(await (await fetch(`${route + one.id}&fresh=true`)).json(), windows);
+    assert.equal(launches().filter((account) => account === 'one').length, 2, 'a forced request probes again');
 
     const failing = member('Failed login', command('fail'));
     const response = await fetch(route + failing.id);

@@ -56,11 +56,8 @@ function hlInboxSync() {
       if (!HL_INBOX_ROW.set(k, entry)) HL_INBOX_ROW.touch(k);
     }
   };
-  for (const m of (HL.cards || [])) {
-    const c = typeof hlCardOf === 'function' ? hlCardOf(m) : null;
-    if (!c) continue;
-    const ck = typeof hlCardKey === 'function' ? hlCardKey(m.id, c.ask) : m.id;
-    put('c:' + ck, m, typeof HLC !== 'undefined' ? [HLC.draft[ck], !!HLC.busy[ck]] : undefined);
+  for (const item of (typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems() : [])) {
+    put(item.key, item, item.sig);
   }
   for (const m of (HL.mentions || [])) put('m:' + m.messageId, m);
   for (const d of (HL.drafts || [])) {
@@ -153,7 +150,10 @@ function hlUpdateMessage(t, m) {
   const current = t.live[m.id]?.turnId || t.messages[at]?.turnId;
   if (current && current !== m.turnId) return false;
   hlMarkDeletedRefs(m);
-  if (at >= 0) t.messages[at] = m;
+  if (at >= 0) {
+    if (typeof hlPartAcceptUpdate === 'function' && !hlPartAcceptUpdate(t.messages[at], m)) return false;
+    t.messages[at] = m;
+  }
   else {
     const loadedFloor = (t.chatView || 'floors') === 'floors' && m.thread && t.messages.some(function (was) { return was.id === m.thread || was.thread === m.thread; });
     if (m.seq == null || (t.before != null && m.seq < t.before && !loadedFloor)) return false;
@@ -182,9 +182,6 @@ function hlMsgRemoved(d) {
     if (typeof hlTrajForgetMid === 'function') hlTrajForgetMid(d.id);
     else { if (HU.trajFocus === d.id) { HU.trajFocus = ''; HU.trajPick = ''; } }
   }
-  HL.cards = hlVisibleMessages(HL.cards);
-  delete HLC.draft[d.id];
-  delete HLC.busy[d.id];
   HL.mentions = hlVisibleUnread(HL.mentions);
   hlInboxSync();
 }
@@ -521,7 +518,7 @@ function hlRunQuotaRead(member, force) {
   hlDrawSoon();
   const account = 'loggedIn' in member;
   const path = '/api/adapters/' + encodeURIComponent(member.adapter) + '/quota?' + (account ? 'key=' : 'member=') + encodeURIComponent(member.id);
-  return hlFetch('GET', path).catch(function () { return []; }).then(function (windows) {
+  return hlFetch('GET', path + (force ? '&fresh=true' : '')).catch(function () { return []; }).then(function (windows) {
     const current = account ? HLP.keys.find(function (item) { return item.id === member.id; }) : hlMember(member.id);
     if (HL_RUN_QUOTAS.get(member.id) !== entry) return;
     if (!current || hlRunQuotaFingerprint(current) !== fingerprint) { HL_RUN_QUOTAS.delete(member.id); return; }
@@ -864,7 +861,7 @@ function hlNewerStreamPart(part, before) {
   if (part.type !== before.type) return false;
   if (part.type === 'text' || part.type === 'thinking') return part.text.length > before.text.length && part.text.startsWith(before.text);
   if (part.type === 'tool') return part.id === before.id && part.status !== 'running' && before.status === 'running';
-  return part.type === 'card' && part.ask === before.ask && part.rev > before.rev;
+  return typeof part.rev === 'number' && typeof before.rev === 'number' && part.ask === before.ask && part.rev > before.rev;
 }
 /* Repeated picks share the read; a different destination takes its place. The topic on screen stays editable while it loads. */
 let HL_TOPIC_OPEN = null;
@@ -991,15 +988,13 @@ function hlConnect() {
   referenceLabelsListen(es);
   hlNavListen(es);
   es.addEventListener('open', function () {
-    if (HL.cards.length || HL.mentions.length) {
-      HL.cards = [];
+    if (HL.mentions.length) {
       HL.mentions = [];
       hlInboxSync();
       hlDrawSoon();
     }
   });
   es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
-  on('cards.changed', function (list) { hlCardsSet(list); });
   on('inbox.changed', function (messages) {
     HL.mentions = hlVisibleUnread(messages || []);
     hlInboxSync();
@@ -1057,7 +1052,6 @@ function hlConnect() {
       hlAttachKeep(id, []);
     }
     HL.drafts = HL.drafts.filter(function (draft) { return !gone.has(draft.topicId); });
-    HL.cards = HL.cards.filter(function (card) { return !gone.has(card.topicId); });
     hlInboxSync();
     trashChanged();
   });
@@ -1159,7 +1153,7 @@ function hlConnect() {
       part.text += d.delta.slice(part.text.length - offset);
     }
     if (typeof hlViewShown === 'function' && hlViewShown('run')) hlRunTouchMember(turn.memberId);
-    if (d.part?.type === 'card') { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
+    if (d.part && d.part.type !== 'text' && d.part.type !== 'thinking' && d.part.type !== 'tool') { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
   });
   on('turn.ended', function (d) {
@@ -1200,19 +1194,27 @@ function hlConnect() {
       hlStreamMarkDirty();
       if (m.thread && m.thread !== m.id && !m.threadDeleted) hlEnsureFloor(t, m.thread);
     }
-    const card = hlCardPut(m);
-    return !!t || card;
+    return !!t;
   });
-  /* A permission card may begin to wait in a live reply, before the message has a position in the channel. */
+  /* A structured part may update inside a live reply before the message has a position in the channel. */
   on('message.changed', function (d) {
     const m = d.message, t = HL.topic?.id === m.topicId ? HL.topic : null;
     const current = t?.live[m.id]?.turnId || t?.messages.find(function (was) { return was.id === m.id; })?.turnId;
     if (current && current !== m.turnId) return false;
-    const card = hlCardPut(m);
-    const updated = t && m.status !== 'processing' ? hlUpdateMessage(t, m) : false;
+    if (m.status === 'processing' || m.seq === null) {
+      const turn = t?.live[m.id];
+      if (turn && turn.turnId === m.turnId) {
+        turn.parts = m.parts;
+        hlSyncChanged(t);
+        hlStreamMarkDirty();
+        return true;
+      }
+      return false;
+    }
+    const updated = t ? hlUpdateMessage(t, m) : false;
     if (updated && m.thread && !m.threadDeleted) hlEnsureFloor(t, m.thread);
-    if (updated || card) { hlSyncChanged(t); hlStreamMarkDirty(); }
-    return card || updated;
+    if (updated) { hlSyncChanged(t); hlStreamMarkDirty(); }
+    return updated;
   });
   on('message.deleted', hlMsgRemoved);
   /* Who has not read what yet; and what each turn that runs has read so far (a message taken in mid-turn is read by that turn). */

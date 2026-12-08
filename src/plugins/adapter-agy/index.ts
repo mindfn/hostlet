@@ -6,7 +6,7 @@ import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
-import { createAgyQuota } from './quota.ts';
+import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
 import { configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
 const AGY_CLEAN_AUTH_ENV = {
@@ -21,6 +21,7 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
   const client: AcpClient = {
     id: 'agy', title: 'Gemini', command: 'agy', args: ['acp'],
     quotaAccountEnv: ['HOME', 'USERPROFILE', 'GEMINI_HOME', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE', ...Object.keys(AGY_CLEAN_AUTH_ENV)],
+    quotaOptionsKey: agyQuotaOptionsKey,
     append: 'supersede',
     memberTemplate: { name: 'Pollux', color: { primary: '#2B3A8C' }, avatarPath: '/avatars/agy.svg', options: { handoffAt: 0.85 } },
     icon: '/clients/agy.svg',

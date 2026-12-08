@@ -13,7 +13,7 @@ S.plug = Object.create(null);
 
 const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), PLUG_PENDING = new Map();
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
-let plugIndexRead = 0, plugBootIndex, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugIndexTimer = null;
+let plugIndexRead = 0, plugBootIndex, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false, plugIndexTimer = null;
 const PLUG_EVENTS = new Map();
 let hlDocumentPlugins = {};
 
@@ -40,10 +40,14 @@ function hlPluginIndexRefreshSoon() {
 }
 function hlPluginListen(es) {
   plugEvents = es;
+  plugEventsOpen = false;
   PLUG_INDEX.forEach(function (registration) {
     for (const [event, listener] of registration.events || []) es.addEventListener(event, listener);
   });
-  es.addEventListener('open', hlPluginIndexRefresh);   /* Catch changes made while disconnected. */
+  es.addEventListener('open', function () {
+    plugEventsOpen = true;
+    hlPluginIndexRefresh();
+  });   /* Catch changes made while disconnected. */
   es.addEventListener('plugin.changed', function (event) {
     hlPluginIndexRefresh();
   });
@@ -211,8 +215,121 @@ const HL_PLUGIN_TOPIC_WATCHERS = new Set();
 const HL_TOPIC_QUERIES = new Map();
 const HL_TOPIC_QUERY_RESERVED = new Set(['source', 'turn', 'preview', 'tab']);
 const HL_TOPIC_INDICATORS = new Map();
+const HL_INBOX_SOURCES = new Set();
+const HL_MESSAGE_PARTS = new Map();
 let hlPluginLastTopicId = '';
 let HL_PLUGIN_MSG_EPOCH = 0;
+function hlInboxSourceItems() {
+  if (!HL_INBOX_SOURCES.size) return [];
+  const out = [];
+  HL_INBOX_SOURCES.forEach(function (entry) {
+    if (!plugOn(entry.plugin)) return;
+    const list = entry.source.items?.();
+    if (Array.isArray(list)) for (const item of list) out.push(item);
+  });
+  return out;
+}
+function hlPartHandler(type) {
+  const entry = type ? HL_MESSAGE_PARTS.get(type) : null;
+  return entry && plugOn(entry.plugin) ? entry.handler : null;
+}
+function hlPartPrimary(message) {
+  const part = message?.parts?.[0];
+  return part ? (hlPartHandler(part.type)?.primary?.(message, part) || null) : null;
+}
+const HL_BUILTIN_PART_TYPES = new Set(['text', 'thinking', 'tool', 'reference', 'excerpt']);
+function hlPartFallbackSaid(part) {
+  if (typeof part.summary === 'string' && part.summary) return part.summary;
+  if (part.answer) {
+    const who = part.answer.by === 'owner' ? HL.owner.name : (hlMember(part.answer.by)?.name || part.answer.by || '');
+    const picked = (part.answer.picked || []).map(function (id) {
+      return (part.options || []).find(function (o) { return o.id === id; })?.label || id;
+    }).filter(Boolean).join(tc('hl.common.sepList'));
+    const detail = [picked, part.answer.text].filter(Boolean).join(tc('hl.common.colon'));
+    return [who, detail].filter(Boolean).join(tc('hl.common.colon'));
+  }
+  return part.note || '';
+}
+function hlPartFallbackDetail(part) {
+  const colon = tc('hl.common.colon');
+  const lines = [];
+  if (part.title) lines.push(part.title);
+  if (part.body) lines.push(part.body);
+  if (typeof part.text === 'string' && part.text && part.text !== part.title) lines.push(part.text);
+  for (const item of part.items || []) {
+    if (item.title) lines.push(item.title);
+    for (const field of item.fields || []) {
+      if (field.label || field.value) lines.push([field.label, field.value].filter(Boolean).join(colon));
+    }
+    if (item.code?.text) lines.push(item.code.text);
+  }
+  const said = hlPartFallbackSaid(part);
+  if (said) lines.push(said);
+  return lines.join('\n');
+}
+function hlPartInlines(message, parts, skipPrimaryFallback) {
+  if (!Array.isArray(parts) || !parts.length) return [];
+  const out = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part || !part.type) continue;
+    const handler = hlPartHandler(part.type);
+    if (handler?.inline) {
+      const model = handler.inline(message, part);
+      if (model) out.push(model);
+    } else if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && !(skipPrimaryFallback && i === 0) && part.answer?.by !== 'auto' && (part.title || part.text)) {
+      out.push({ kind: part.kind || part.type, title: part.title || part.text, said: hlPartFallbackSaid(part) });
+    }
+  }
+  return out;
+}
+function hlPartTrajectory(message, part, key, skipPrimaryFallback) {
+  if (!part || !part.type) return null;
+  const handler = hlPartHandler(part.type);
+  if (handler?.trajectory) return handler.trajectory(message, part, key) || null;
+  if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && !skipPrimaryFallback && (part.title || part.text)) {
+    const said = hlPartFallbackSaid(part);
+    return { key: key, kind: 'part', icon: 'info', title: part.title || part.text, sub: hlLine(said, 110), state: '', text: hlPartFallbackDetail(part) };
+  }
+  return null;
+}
+function hlPartNeedsOwner(message) {
+  return (message?.parts || []).some(function (part) {
+    return !!hlPartHandler(part?.type)?.needsOwner?.(message, part);
+  });
+}
+function hlPartDeleteWarning(message) {
+  for (const part of message?.parts || []) {
+    const warn = hlPartHandler(part?.type)?.deleteWarning?.(message, part);
+    if (warn) return warn;
+  }
+  return '';
+}
+function hlPartSearchText(part) {
+  if (!part || !part.type) return [];
+  const handler = hlPartHandler(part.type);
+  if (handler?.searchText) return handler.searchText(part) || [];
+  return [];
+}
+function hlPartAcceptUpdate(was, next) {
+  const types = new Set();
+  for (const p of was?.parts || []) if (p?.type) types.add(p.type);
+  for (const p of next?.parts || []) if (p?.type) types.add(p.type);
+  for (const type of types) {
+    const handler = hlPartHandler(type);
+    if (handler?.acceptUpdate && handler.acceptUpdate(was, next) === false) return false;
+  }
+  return true;
+}
+function hlPartFindMessage(mid) {
+  if (!mid) return null;
+  for (const entry of HL_MESSAGE_PARTS.values()) {
+    if (!plugOn(entry.plugin)) continue;
+    const found = entry.handler?.findMessage?.(mid);
+    if (found) return found;
+  }
+  return null;
+}
 function hlTopicQueryHandler(param) {
   const entry = HL_TOPIC_QUERIES.get(param);
   return entry && plugOn(entry.plugin) ? entry.handler : null;
@@ -297,10 +414,12 @@ function hlPluginBind(pk, registration, module) {
       HL_PLUGIN_VER.touch(pk);
       if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
     },
-    touchMessage: function (topicId, mid) {
+    touchMessage: function (topicId, mid, draw) {
       if (controller.signal.aborted) return;
       hlTouchMsgPlugin(topicId, mid);
-      if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
+      if (draw !== false) {
+        if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
+      }
     },
     toast: function (message, opts) { if (!controller.signal.aborted && typeof toast === 'function') toast(message, opts); },
     val: function (id, raw) { return typeof val === 'function' ? val(id, raw) : ''; },
@@ -322,6 +441,23 @@ function hlPluginBind(pk, registration, module) {
       render(true);
     },
     escapeHtml: function (s) { return typeof h === 'function' ? h(s) : String(s ?? ''); },
+    markdown: function (text) { return text && typeof mdHtml === 'function' ? mdHtml(text) : ''; },
+    actionArgs: function (el) { return typeof actionArgs === 'function' ? actionArgs(el) : {}; },
+    syncInbox: function () { if (!controller.signal.aborted && typeof hlInboxSync === 'function') hlInboxSync(); },
+    eventsConnected: function () { return plugEventsOpen; },
+    topicMessage: function (mid) { return (HL.topic?.messages && HL.topic.messages.find(function (m) { return m.id === mid; })) || null; },
+    updateTopicMessage: function (msg, shouldAccept) {
+      const t = HL.topic;
+      if (!t || !Array.isArray(t.messages) || !msg || t.id !== msg.topicId) return false;
+      const at = t.messages.findIndex(function (x) { return x.id === msg.id; });
+      if (at < 0) return false;
+      const was = t.messages[at];
+      if (typeof shouldAccept === 'function' && !shouldAccept(was, msg)) return false;
+      t.messages[at] = Object.assign({}, was, msg);
+      if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      if (typeof hlStreamTouch === 'function') hlStreamTouch(msg.id);
+      return true;
+    },
     formatTime: function (at) { return typeof hlMsgTime === 'function' ? hlMsgTime(at) : new Date(at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' }); },
     formatHm: function (at) { return typeof hm === 'function' ? hm(at) : ''; },
     formatDuration: function (sec) { return typeof durText === 'function' ? durText(sec) : String(sec ?? ''); },
@@ -421,16 +557,9 @@ function hlPluginBind(pk, registration, module) {
       refresh: function () { return typeof hlConfigRefresh === 'function' ? hlConfigRefresh() : null; },
       model: function (spec) { return typeof cfModel === 'function' ? cfModel(spec) : null; },
       values: function (form) { return typeof cfValues === 'function' ? cfValues(form) : {}; },
+      resetPrefix: function (prefix) { if (typeof cfResetPrefix === 'function') cfResetPrefix(prefix); },
       runAction: function (action, after, show) { return typeof hlRunAction === 'function' ? hlRunAction(action, after, show) : undefined; },
       modelInstallDialog: function (show, spec) { return typeof modelInstallDialog === 'function' ? modelInstallDialog(show, spec) : undefined; },
-    },
-    cards: {
-      draft: function (mid) { return HLC.draft[mid] || (HLC.draft[mid] = { picked: [], text: '' }); },
-      of: function (msg) { return typeof hlCardOf === 'function' ? hlCardOf(msg) : null; },
-      msg: function (mid) { return typeof hlCardMsg === 'function' ? hlCardMsg(mid) : null; },
-      answer: function (mid, source, body) { return typeof hlCardAnswer === 'function' ? hlCardAnswer(mid, source, body) : undefined; },
-      form: function (mid, rev, item) { return typeof hlCardForm === 'function' ? hlCardForm(mid, rev, item) : null; },
-      actionArgs: function (el) { return typeof actionArgs === 'function' ? actionArgs(el) : {}; },
     },
     documents: {
       listen: function (event, fn, sig) {
@@ -555,6 +684,39 @@ function hlPluginBind(pk, registration, module) {
       ENGINE_PARTS.memberCredentials = read;
       unbind.push(() => { delete ENGINE_PARTS.memberCredentials; });
     },
+    registerInboxSource: function (source) {
+      if (controller.signal.aborted) return function () {};
+      if (!source || typeof source.items !== 'function') throw new Error('Inbox source must provide items()');
+      const entry = { plugin: pk, source: source };
+      HL_INBOX_SOURCES.add(entry);
+      if (typeof hlInboxSync === 'function') hlInboxSync();
+      if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      const release = function () {
+        if (!HL_INBOX_SOURCES.delete(entry)) return;
+        if (typeof hlInboxSync === 'function') hlInboxSync();
+        if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      };
+      unbind.push(release);
+      return release;
+    },
+    registerMessagePart: function (type, handler) {
+      if (controller.signal.aborted) return function () {};
+      if (typeof type !== 'string' || !type) throw new Error('Message part type is required');
+      if (HL_MESSAGE_PARTS.has(type)) throw new Error('Message part handler already registered: ' + type);
+      if (!handler || typeof handler !== 'object') throw new Error('Message part handler must be an object');
+      const entry = { plugin: pk, handler: handler };
+      HL_MESSAGE_PARTS.set(type, entry);
+      HL_PLUGIN_MSG_EPOCH++;
+      if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      const release = function () {
+        if (HL_MESSAGE_PARTS.get(type) !== entry) return;
+        HL_MESSAGE_PARTS.delete(type);
+        HL_PLUGIN_MSG_EPOCH++;
+        if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      };
+      unbind.push(release);
+      return release;
+    },
     fail: function (error) { if (!controller.signal.aborted) hlFail(error); },
     dialog: function (spec) {
       if (controller.signal.aborted) return;
@@ -590,7 +752,7 @@ function hlPluginBind(pk, registration, module) {
     });
   });
   registration.events = Object.entries(ui.events || {}).map(function ([event, fn]) {
-    const listener = function (e) { fn(JSON.parse(e.data)); };
+    const listener = function (e) { fn(e.data !== undefined ? JSON.parse(e.data) : undefined); };
     plugEvents?.addEventListener(event, listener);
     return [event, listener];
   });

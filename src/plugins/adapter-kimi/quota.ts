@@ -135,29 +135,37 @@ async function queryOAuth(command: string, prefix: readonly string[], model: str
   }
 }
 
-const pending = new Map<string, Promise<QuotaWindow[]>>();
+interface KimiQuotaOptions {
+  command: string;
+  prefix: string[];
+  model: string;
+  valid: boolean;
+}
 
-function share(target: string[], query: () => Promise<QuotaWindow[]>): Promise<QuotaWindow[]> {
-  const id = JSON.stringify(target);
-  const running = pending.get(id);
-  if (running) return running;
-  const request = query().finally(() => pending.delete(id));
-  pending.set(id, request);
-  return request;
+function parseKimiQuotaOptions(options: Record<string, unknown>): KimiQuotaOptions {
+  const [command, ...args] = commandLine(options.command, KIMI_COMMAND);
+  const valid = !args.length || args.at(-1) === 'acp';
+  return {
+    command,
+    prefix: valid && args.length ? args.slice(0, -1) : args,
+    model: String(options.model ?? '').trim(),
+    valid,
+  };
+}
+
+export function kimiQuotaOptionsKey(options: Record<string, unknown>): unknown {
+  const { command, prefix, model, valid } = parseKimiQuotaOptions(options);
+  return { command: [command, ...prefix], model, valid };
 }
 
 export function kimiQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
   if (ctx?.key) {
     const { endpoint, apiKey } = ctx.key;
     const url = keyUsageUrl(endpoint);
-    return url ? share(['key', url, apiKey], () => queryKey(url, apiKey)) : Promise.resolve([]);
+    return url ? queryKey(url, apiKey) : Promise.resolve([]);
   }
-  const [command, ...args] = commandLine(ctx?.options?.command, KIMI_COMMAND);
-  if (args.length && args.at(-1) !== 'acp') return Promise.resolve([]);
+  const { command, prefix, model, valid } = parseKimiQuotaOptions(ctx?.options ?? {});
+  if (!valid) return Promise.resolve([]);
   // A wrapper can select the account before handing off to the Kimi subcommand.
-  const prefix = args.slice(0, -1);
-  const model = String(ctx?.options?.model ?? '').trim();
-  const env = quotaEnvironment(ctx);
-  const fingerprint = JSON.stringify(Object.entries(env ?? {}).sort());
-  return share(['oauth', command, ...prefix, model, fingerprint], () => queryOAuth(command, prefix, model, env));
+  return queryOAuth(command, prefix, model, quotaEnvironment(ctx));
 }
