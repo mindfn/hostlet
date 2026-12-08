@@ -381,6 +381,64 @@ test('file tree mutation respects archives, topic storage, reference roots, link
   assert.equal(readFileSync(external, 'utf8'), 'outside');
 });
 
+test('archived claims keep their original addresses while a replacement repository supplies new claims', async (test) => {
+  const home = testDirectory('works-archive-');
+  const working = join(home, 'project'), archive = join(home, 'archive');
+  const git = (dir: string, ...args: string[]) => execFileSync('git',
+    ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  function firstCommit(dir: string, value: string) {
+    mkdirSync(dir);
+    git(dir, 'init', '-q');
+    writeFileSync(join(dir, 'report.txt'), value + '\n');
+    git(dir, 'add', 'report.txt');
+    git(dir, 'commit', '-qm', value);
+    return git(dir, 'rev-parse', 'HEAD');
+  }
+  const old = firstCommit(archive, 'archived content');
+  const base = firstCommit(working, 'replacement root');
+  const seed = await testHost(home);
+  const source = seed.topics.create({ title: 'Source', refs: [{ path: working }] });
+  const child = seed.topics.create({ title: 'Inherited', parentId: source.id });
+  const outside = seed.topics.create({ title: 'Separate' });
+  const member = seed.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const ref = seed.topics.refsOf(source.id)[0]!.refId;
+  await seed.close(true);
+  const id = workResource(source.id, 'commit:' + old.slice(0, 12));
+  const record = { id, kind: 'commit', title: 'archived content', repo: ref, hash: old, by: member.id, at: 1234 };
+  writeFileSync(join(source.dir, 'works.json'), JSON.stringify({ items: [record], pinned: [], heads: { [ref]: old } }));
+  mkdirSync(join(home, 'data', 'works'), { recursive: true });
+  writeFileSync(join(home, 'data', 'works', 'commit-archives.json'), JSON.stringify({ [archive]: [ref + ':' + old] }));
+  const t = await testHost(home);
+  test.after(() => t.close());
+  const content = (topicId: string, resource: string) => fetch(t.host.url + '/api/topics/' + topicId + '/works/content?' + new URLSearchParams({ resource }));
+  const expected = git(archive, 'show', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', old);
+  for (const topicId of [source.id, child.id]) {
+    const response = await content(topicId, id);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).text, expected);
+    assert.deepEqual(t.topics.refsOf(topicId).map((item) => item.path), [working]);
+  }
+  assert.equal((await content(outside.id, id)).status, 404);
+  t.say(source.id, `${mention('ann')} change the current repository\n!ask`);
+  await until(() => t.a2a.live(source.id).length === 1, 'opening the turn in the replacement repository');
+  writeFileSync(join(working, 'report.txt'), 'new content\n');
+  git(working, 'commit', '-qam', 'new change');
+  const next = git(working, 'rev-parse', 'HEAD');
+  await t.a2a.stop(source.id, member.id, { force: true });
+  const book = JSON.parse(readFileSync(join(source.dir, 'works.json'), 'utf8'));
+  assert.deepEqual(book.items.map((item: Work) => item.hash), [old, next]);
+  assert.deepEqual(book.items[0], record);
+  assert.deepEqual(book.heads, { [ref]: next });
+  assert.notEqual(next, base);
+  const current = await content(child.id, workResource(source.id, 'commit:' + next.slice(0, 12)));
+  assert.equal((await current.json()).text, git(working, 'show', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', next));
+  const detached = await fetch(t.host.url + '/api/topics/' + source.id, {
+    method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ refs: [] }),
+  });
+  assert.equal(detached.status, 200);
+  assert.equal((await content(child.id, id)).status, 404, 'the archive cannot reopen a removed source reference');
+});
+
 test('reordering and moving a reference keep its file, preview and commit claim addresses', async () => {
   const changes: ResourceChange[] = [];
   const t = await testHost(undefined, [{

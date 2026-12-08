@@ -715,16 +715,38 @@ export default function worksPlugin(home: Home): Plugin {
       // ── commits: what was committed during this topic's turns, in the repositories it references ──
       mkdirSync(home.path('plugins', 'works'), { recursive: true });
       const claimedFile = home.path('plugins', 'works', 'claimed.json');
-      const git = (repo: string, args: string[]) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      // An archive is a source for individually verified claims. It is never a project root or a source of new claims.
+      const archivesFile = home.path('data', 'works', 'commit-archives.json');
+      const archives: Record<string, string[]> = existsSync(archivesFile) ? JSON.parse(readFileSync(archivesFile, 'utf8')) : {};
+      const archiveOf = new Map<string, string>();
+      for (const [directory, claims] of Object.entries(archives)) {
+        for (const claim of claims) archiveOf.set(claim, directory);
+      }
+      const git = (repo: string, args: string[], input?: string) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', input, timeout: 10_000, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
       const reposOf = (topicId: string) => topics.refsOf(topicId).filter(({ path }) => existsSync(join(path, '.git')));
-      const repoPath = (topicId: string, refId: string) => topics.refsOf(topicId).find((ref) => ref.refId === refId)?.path;
+      const repoPath = (topicId: string, work: Pick<Work, 'repo' | 'hash'>) => {
+        const ref = topics.refsOf(topicId).find((ref) => ref.refId === work.repo);
+        return ref && (archiveOf.get(`${work.repo}:${work.hash}`) ?? ref.path);
+      };
       const headOf = (repo: string) => { try { return git(repo, ['rev-parse', 'HEAD']); } catch { return ''; } };
+      const missingCommit = (repo: string, hash: string) =>
+        git(repo, ['--no-replace-objects', 'cat-file', '--batch-check=%(objecttype)'], hash + '\n') === `${hash} missing`;
       ctx.on('turn.started', ({ turn }) => {
         const topic = topics.get(turn.topicId);
         if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
         const book = bookOf(topic);
-        const unseen = reposOf(topic.id).filter(({ refId }) => !(refId in book.heads));
-        if (unseen.length) writeFileSync(join(topic.dir, 'works.json'), `${JSON.stringify({ ...book, heads: { ...book.heads, ...Object.fromEntries(unseen.map(({ refId, path }) => [refId, headOf(path)])) } }, null, 2)}\n`);
+        let changedHead = false;
+        for (const { refId, path } of reposOf(topic.id)) {
+          const old = book.heads[refId];
+          const head = headOf(path);
+          // A replacement clone can have no common objects with the repository that supplied the last checkpoint.
+          // Start at this turn's observed HEAD so an unrelated history is never attributed to this member.
+          if (old === undefined || (old && head && old !== head && missingCommit(path, old))) {
+            book.heads[refId] = head;
+            changedHead = true;
+          }
+        }
+        if (changedHead) writeFileSync(join(topic.dir, 'works.json'), `${JSON.stringify(book, null, 2)}\n`);
       });
       ctx.on('turn.ended', ({ turn }) => {
         const topic = topics.get(turn.topicId);
@@ -760,7 +782,7 @@ export default function worksPlugin(home: Home): Plugin {
 
       const workLine = (topic: Topic, w: Work) => {
         const detail = w.kind === 'file' ? `文件 ${w.path ?? w.resource}` : w.kind === 'link' ? `链接 ${w.url}` :
-          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} @ ${repoPath(sourceOf(topic, w).id, w.repo!) ?? w.repo}` : `结论：${w.text}`;
+          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} @ ${repoPath(sourceOf(topic, w).id, w) ?? w.repo}` : `结论：${w.text}`;
         return [
           `- ${w.title}（${w.id}）${detail}`,
           ...(w.kind === 'file' ? fileAuthors(w) : [nameOf(w.by)]),
@@ -770,7 +792,7 @@ export default function worksPlugin(home: Home): Plugin {
       const describeWork = (topic: Topic, w: Work) => {
         const path = w.kind === 'file' && w.path ? relativeFile(sourceOf(topic, w).dir, w.path) ?? w.path : w.resource;
         const detail = w.kind === 'file' ? `文件 ${path}` : w.kind === 'link' ? `链接 ${w.url}` :
-          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(sourceOf(topic, w).id, w.repo!) ?? w.repo!)}` : w.text;
+          w.kind === 'commit' ? `提交 ${w.hash!.slice(0, 8)} · ${basename(repoPath(sourceOf(topic, w).id, w) ?? w.repo!)}` : w.text;
         const target = workView(topic, w);
         const address = target && registry.open(target, { topicId: topic.id }).open;
         return {
@@ -946,10 +968,10 @@ export default function worksPlugin(home: Home): Plugin {
         const work = address && resolveResource(topic, address);
         if (!work) throw new HttpError(404, '没有这个资源');
         if (work.kind === 'commit') {
-          const repo = repoPath(work.from?.topicId ?? topic.id, work.repo!);
+          const repo = repoPath(work.from?.topicId ?? topic.id, work);
           if (!repo) throw new HttpError(404, '没有这个仓库引用');
           try {
-            return { text: git(repo, ['show', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', work.hash!]).slice(0, 400_000) };
+            return { text: git(repo, ['--no-replace-objects', 'show', '--no-ext-diff', '--no-textconv', '--stat', '--patch', '--format=%H%n%an  %ad%n%n%B', work.hash!, '--']).slice(0, 400_000) };
           } catch (error) {
             throw new HttpError(400, errorText(error));
           }
