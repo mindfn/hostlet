@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxeg8ea2e0695ef9",
+  "plan": "plan_mxef50sq703680c7",
+  "commit": "894cd8127e9e93e023d0b9c8b116429c16f4cc46",
+  "intent": "c56ab315961017c0b72122b9",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796719334147,
+      "turnId": "turn_mxeg8em28321bad8",
+      "approved": true,
+      "text": "独立复核 894cd812（可直接快进到 origin/main@f1c2733）。实现缺陷都修在实现里：claude 适配器跟踪 --help 探测和每轮子进程，stop 时 await 全部子进程树退出（不再只 kill 当前 child），解决 Windows cwd 锁目录；platform Child.stop 增加 force 立即强杀；schedule 用 AbortController 贯穿生命周期，停用后不再 arm/look、步骤等待随 abort 拒绝、结束后不再写 runs/tasks.json，新增用例直接验证停用后零后续步骤与零写盘。测试侧：HOSTLET_SUPERVISED 启动前设置并恢复、cmd 分隔符、Windows 退回复制时断言内容一致且两实例与账号原文件互不影响（隔离成立）。本机 macOS 在 894cd812 上 tsc 通过、6 个相关测试文件 165/165 通过；全量由 merge-loop 在合入前再跑。Windows 更广的七个文件结果以 Pinion 后续回报为准。",
+      "values": {
+        "tests": "passed",
+        "highlight": "schedule 的生命周期 AbortController 一次封住定时器、等待中的步骤和迟到写盘，并有停用即中断的回归用例；claude 实例 stop 等子进程树真正退出。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1451",
+    "ℹ pass 1450",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
