@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxeb1ctu34b19c56",
+  "plan": "plan_mxanq8myc1b63d50",
+  "commit": "fd59605e775922bea9827924ace25f21350b0382",
+  "intent": "918098473f120871cc0125a0",
+  "via": "quorum",
+  "approvedBy": "mem_mwprajiy9f984a88",
+  "signers": [
+    {
+      "by": "mem_mwprajiy9f984a88",
+      "at": 1796711043499,
+      "turnId": "turn_mxeb1d8g64f96c68",
+      "approved": true,
+      "text": "跨系列独立复核通过。在候选 fd59605 上自跑 typecheck、源码全量 1444 通过／1 跳过／0 失败、SDK 8/8，并用空数据目录另起 4299 端口试启动正常。逐字核对两行开场：登记带原消息出处、交办到结项沿用原编号、结项附回执、验收细节指向工具说明，语义完整；实测规划段中文与英文均为 62 字符／184 字节（原 143／427），与 verified.json 及 RFC 一致。测试改用 serialBy 按插件名取段，比原先按文本匹配更稳。不阻塞的观察：session.init 去掉了「纯问答/闲聊/临时排查/已知限制/明说不做/等人回答不记」的排除清单，目前保留在 plan_note 的 WHEN 描述里，符合「细则交给工具说明」的瘦身口径。",
+      "values": {
+        "tests": "passed",
+        "highlight": "少改而不丢语义：两行仍完整交代登记、沿用编号、回执结项与查工具说明的路径；测试改用 serialBy 按插件定位，去掉对具体文案的脆弱依赖。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1445",
+    "ℹ pass 1444",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
