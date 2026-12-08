@@ -3,7 +3,32 @@
 
 const CF_STATES = new Map();
 const CF_TRACK = typeof pdlTrack === 'function' ? pdlTrack({ rev: 0 }, 'CF') : { rev: 0 };
+let CF_INFLIGHT = 0;
 function cfTouch() { CF_TRACK.rev++; }
+function pcfSavingKeys(state) {
+  if (!state.savingKeys) state.savingKeys = new Set();
+  return state.savingKeys;
+}
+function pcfSaving(state, key) {
+  if (!state) return false;
+  if (key !== undefined) return !!state.savingKeys?.has(key);
+  return !!(state.savingKeys?.size || state.saving);
+}
+function pcfAnySaving() {
+  if (CF_INFLIGHT > 0) return true;
+  for (const state of CF_STATES.values()) {
+    if (pcfSaving(state)) return true;
+  }
+  return false;
+}
+function cfBeforeUnload(e) {
+  if (!pcfAnySaving()) return;
+  e.preventDefault();
+  e.returnValue = '';
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('beforeunload', cfBeforeUnload);
+}
 const pcfText = function (value) { return value == null ? '' : Array.isArray(value) ? JSON.stringify(value) : String(value); };
 const pcfId = function (name, key) { return 'pcf-' + name + '-' + key.replaceAll('#', '-'); };
 
@@ -55,7 +80,11 @@ formDraft('cf', {
   dirty: function () {
     return Array.from(document.querySelectorAll('form[data-form="cf"]')).some(function (form) { return pcfDirty(form.dataset.p || form.dataset.scope); });
   },
-  drop: function () { CF_STATES.clear(); }
+  drop: function () {
+    CF_STATES.forEach(function (state, key) {
+      if (!pcfSaving(state)) CF_STATES.delete(key);
+    });
+  }
 });
 
 function pcfRows(state, field) {
@@ -79,7 +108,7 @@ function pcfRow(state, field, key, raw, req) {
     ? pcfMapRows(state, key).map(function (r) { return { k: r.k, v: r.v, show: !!r.show }; })
     : undefined;
   return pcfControl({ key: key, id: pcfId(state.detail.name, key), kind: field.kind, label: field.label,
-    desc: field.description, req: req, readonly: !!field.readonly, err: state.errors[key] || field.error,
+    desc: field.description, req: req, readonly: !!field.readonly, saving: pcfSaving(state, key), err: state.errors[key] || field.error,
     refreshAction: field.refreshAction, refreshBusy: !!field.refreshBusy, refreshLabel: field.refreshLabel, refreshTip: field.refreshTip,
     hasSuggestions: Array.isArray(field.suggestions), placeholder: field.placeholder || pcfText(field.inherited) }, raw, field, mapItems);
 }
@@ -194,10 +223,11 @@ function pcfModel(input) {
   const name = detail.name;
   let state = CF_STATES.get(name);
   if (!state) {
-    state = { draft: Object.create(null), mapRows: new Map(), errors: {}, operations: new Map(), nextRowId: 1 };
+    state = { draft: Object.create(null), mapRows: new Map(), errors: {}, operations: new Map(), savingKeys: new Set(), nextRowId: 1 };
     CF_STATES.set(name, state);
   }
   if (!state.mapRows) state.mapRows = new Map();
+  if (!state.savingKeys) state.savingKeys = new Set();
   if (!state.nextRowId) state.nextRowId = 1;
   state.input = input;
   state.detail = detail;
@@ -253,7 +283,7 @@ function pcfModel(input) {
       row.placeholder = cfPercentDisplay(row.placeholder);
     }
   });
-  return { p: name, scope: detail.scope, title: detail.title, mode: commitMode, compact: commitMode === 'instant', external: commitMode === 'external', installed: true, steps: steps, rows: rows, fieldCount: detail.configFields.length, dirty: Object.keys(pcfUpdates(state)).length > 0 };
+  return { p: name, scope: detail.scope, title: detail.title, mode: commitMode, compact: commitMode === 'instant', external: commitMode === 'external', installed: true, steps: steps, rows: rows, fieldCount: detail.configFields.length, dirty: Object.keys(pcfUpdates(state)).length > 0, saving: pcfSaving(state) };
 }
 
 function pcfSet(state, key, value) {
@@ -280,8 +310,8 @@ function pcfGet(state, path) {
   return pcfText(pcfCell(pcfRows(state, field)[Number(index)], sf));
 }
 function pcfReadonly(state, path) {
-  const field = state.fields.get(path.split('#')[0]);
-  return field.readonly || (field.managedBy && !field.managedCall) || field.kind === 'operation';
+  const key = path.split('#')[0], field = state.fields.get(key);
+  return field.readonly || (field.managedBy && !field.managedCall) || field.kind === 'operation' || pcfSaving(state, key);
 }
 function pcfListChange(path, name, edit, redraw) {
   const state = CF_STATES.get(name);
@@ -360,15 +390,65 @@ function pcfCallManaged(field, value) {
 }
 async function pcfSaveManaged(name, key) {
   const state = CF_STATES.get(name), field = state && state.fields.get(key);
-  if (!state || !field?.managedCall || state.saving || !Object.hasOwn(state.draft, key)) return;
+  if (!state || !field?.managedCall || pcfSaving(state, key) || !Object.hasOwn(state.draft, key)) return;
   const submitted = pcfText(state.draft[key]);
+  const savingKeys = pcfSavingKeys(state);
+  savingKeys.add(key);
   state.saving = true;
+  delete state.errors[key];
+  CF_INFLIGHT++;
+  cfTouch();
+  render(true);
   try {
     await pcfCallManaged(field, submitted);
-    if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
     await hlConfigRefresh().catch(function () {});
+    if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
+  } catch (err) {
+    if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
+    throw err;
   } finally {
-    state.saving = false;
+    CF_INFLIGHT = Math.max(0, CF_INFLIGHT - 1);
+    savingKeys.delete(key);
+    state.saving = savingKeys.size > 0;
+    cfTouch();
+    render(true);
+  }
+}
+async function pcfSaveInstant(name, key) {
+  const state = CF_STATES.get(name), field = state && state.fields.get(key);
+  if (!state || !field || pcfSaving(state, key) || !Object.hasOwn(state.draft, key)) return;
+  const submitted = pcfText(state.draft[key]);
+  if (pcfTopRequired(state, field) && !submitted.trim()) {
+    state.errors[key] = tc('pcf.fill', field.label || key);
+    cfTouch();
+    render(true);
+    focusField(pcfId(name, key));
+    return;
+  }
+  if (submitted === pcfEffective(field, {})) {
+    delete state.draft[key];
+    cfTouch();
+    render(true);
+    return;
+  }
+  const savingKeys = pcfSavingKeys(state);
+  savingKeys.add(key);
+  state.saving = true;
+  delete state.errors[key];
+  CF_INFLIGHT++;
+  cfTouch();
+  render(true);
+  try {
+    await hlFetch('PUT', '/api/config', { scope: state.detail.scope, updates: { [key]: submitted || null } });
+    await hlConfigRefresh().catch(function () {});
+    if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
+  } catch (err) {
+    if (pcfText(state.draft[key]) === submitted) delete state.draft[key];
+    throw err;
+  } finally {
+    CF_INFLIGHT = Math.max(0, CF_INFLIGHT - 1);
+    savingKeys.delete(key);
+    state.saving = savingKeys.size > 0;
     cfTouch();
     render(true);
   }
@@ -378,7 +458,7 @@ function cfSaveInstant(name, key) {
   if (!state || !field || !cfInstantReady(state) || !cfInstantField(field) || !Object.hasOwn(state.draft, key)) return;
   if (state.draft[key] === '__custom__') return;
   if (field.managedCall) return pcfSaveManaged(name, key).catch(hlFail);
-  pcfSave(name).catch(hlFail);
+  return pcfSaveInstant(name, key).catch(hlFail);
 }
 INPUTS.pcfIn = INPUTS.pcfRecIn = function (e) {
   const t = e.target, state = CF_STATES.get(t.dataset.p);
@@ -467,7 +547,7 @@ A.pcfOp = function (d) {
     else rows.splice(Number(d.i), 1);
     pcfSet(state, d.k, JSON.stringify(rows));
   }
-  if (d.op === 'discard') pcfReset(d.p);
+  if (d.op === 'discard' && !pcfSaving(state)) pcfReset(d.p);
   cfTouch();
   render(true);
 };
@@ -502,9 +582,10 @@ async function pcfSave(name) {
     return;
   }
   if (!Object.keys(updates).length) return;
-  state.saving = true;
-  const submitted = { ...updates }, managed = {}, patch = {}, mapSnapshots = {};
-  Object.keys(submitted).forEach(function (key) {
+  const submitted = { ...updates }, submittedKeys = Object.keys(submitted), managed = {}, patch = {}, mapSnapshots = {};
+  const savingKeys = pcfSavingKeys(state);
+  submittedKeys.forEach(function (key) {
+    savingKeys.add(key);
     const value = submitted[key];
     if (state.fields.get(key)?.kind === 'map' && state.mapRows?.has(key)) {
       mapSnapshots[key] = JSON.stringify(state.mapRows.get(key));
@@ -512,25 +593,36 @@ async function pcfSave(name) {
     if (state.fields.get(key).managedCall) managed[key] = value;
     else patch[key] = value;
   });
+  state.saving = true;
+  CF_INFLIGHT++;
   cfTouch();
   render(true);
-  let savedAny = false;
+  const savedKeys = [];
   try {
-    if (Object.keys(patch).length) await hlFetch('PUT', '/api/config', { scope: state.detail.scope, updates: patch });
-    if (Object.keys(patch).length) savedAny = true;
-    for (const key of Object.keys(patch)) {
-      if (state.draft[key] === patch[key]) delete state.draft[key];
-      if (Object.hasOwn(mapSnapshots, key) && JSON.stringify(state.mapRows?.get(key)) === mapSnapshots[key]) state.mapRows.delete(key);
+    if (Object.keys(patch).length) {
+      await hlFetch('PUT', '/api/config', { scope: state.detail.scope, updates: patch });
+      savedKeys.push(...Object.keys(patch));
     }
     for (const key of Object.keys(managed)) {
       const val = pcfText(managed[key]);
       await pcfCallManaged(state.fields.get(key), val);
-      savedAny = true;
-      if (pcfText(state.draft[key]) === val) delete state.draft[key];
+      savedKeys.push(key);
     }
   } finally {
-    if (savedAny) await hlConfigRefresh().catch(function () {});
-    state.saving = false;
+    if (savedKeys.length) {
+      await hlConfigRefresh().catch(function () {});
+      for (const key of savedKeys) {
+        if (Object.hasOwn(patch, key)) {
+          if (pcfText(state.draft[key]) === pcfText(patch[key])) delete state.draft[key];
+          if (Object.hasOwn(mapSnapshots, key) && JSON.stringify(state.mapRows?.get(key)) === mapSnapshots[key]) state.mapRows.delete(key);
+        } else if (pcfText(state.draft[key]) === pcfText(managed[key])) {
+          delete state.draft[key];
+        }
+      }
+    }
+    CF_INFLIGHT = Math.max(0, CF_INFLIGHT - 1);
+    submittedKeys.forEach(function (key) { savingKeys.delete(key); });
+    state.saving = savingKeys.size > 0;
     cfTouch();
     render(true);
   }
@@ -726,7 +818,7 @@ A.cfCustomSave = function (d) {
   const v = String(d && d.v || '').trim();
   if (v === '') return;
   pcfPut(state, d.k, field.unit === 'percent' ? cfPercentStore(v) : v);
-  return field.managedCall ? pcfSaveManaged(d.p, d.k) : pcfSave(d.p);
+  return field.managedCall ? pcfSaveManaged(d.p, d.k) : pcfSaveInstant(d.p, d.k);
 };
 /* Unified config registry aliases. */
 const cfModel = pcfModel, cfDirty = pcfDirty, cfReset = pcfReset, cfResetPrefix = pcfResetPrefix;

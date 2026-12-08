@@ -13250,3 +13250,203 @@ test('pop head slot keeps hl.inbox and hl.pop headers fixed outside .float-body 
   assert.match(partsCss, /\.float-head > \.ws-dhead\s*\{[^}]*flex:\s*1 1 auto;[^}]*min-width:\s*0;[^}]*flex-wrap:\s*nowrap/);
   assert.match(partsCss, /\.float-head > \.ws-dhead > \.ws-acts\s*\{\s*flex:\s*none;\s*\}/);
 });
+
+test('instant config controls show saving state, guard beforeunload while in flight, and roll back failed drafts', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const winListeners = new Map();
+    globalThis.window = {
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      dispatch(type) {
+        const event = { defaultPrevented: false, returnValue: undefined, preventDefault() { this.defaultPrevented = true; } };
+        for (const fn of (winListeners.get(type) || [])) fn(event);
+        return event;
+      }
+    };
+  `);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    let renders = 0;
+    const errors = [];
+    render = () => { renders++; };
+    markDirty = () => {};
+    hlFail = (err) => { errors.push(err && err.message || String(err)); };
+    const pending = [];
+    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
+      pending.push({ method, path, body, resolve, reject });
+    });
+    const browserGroup = {
+      scope: 'plugin:console',
+      stateKey: 'plugin:console:browser',
+      fields: [{
+        key: 'browser',
+        kind: 'select',
+        label: '外部链接浏览器',
+        value: 'firefox',
+        default: 'system',
+        managedBy: 'console.browser_set',
+        managedCall: { method: 'POST', path: '/api/console/browser', key: 'browser' },
+        options: [
+          { value: 'system', label: '跟随系统' },
+          { value: 'firefox', label: 'Firefox' },
+          { value: 'chrome', label: 'Google Chrome' },
+        ],
+      }],
+    };
+    hlConfigRefresh = async () => {};
+    cfModel(browserGroup);
+    CHANGES.cfSel({ target: { value: 'chrome', dataset: { p: browserGroup.stateKey, k: 'browser' }, removeAttribute() {} } });
+    // Concurrent edit to the same saving field must be ignored while saving is in flight.
+    INPUTS.cfIn({ target: { value: 'system', dataset: { p: browserGroup.stateKey, k: 'browser' }, removeAttribute() {} } });
+    const midModel = cfModel(browserGroup);
+    const midHtml = configForm(midModel);
+    const unloadDuring = window.dispatch('beforeunload');
+    // Leaving a batch form must not drop an active instant save state.
+    DIRTY.find((d) => d.form === 'cf').drop();
+    const stillSavingAfterDrop = pcfAnySaving();
+    globalThis.__mid = {
+      renders,
+      rowSaving: midModel.rows[0].saving,
+      rowValue: midModel.rows[0].value,
+      midHtml,
+      unloadDuring,
+      stillSavingAfterDrop,
+      pendingCount: pending.length,
+    };
+  `);
+  const mid = JSON.parse(nav.run('JSON.stringify(globalThis.__mid)')) as any;
+  assert.ok(mid.renders >= 1);
+  assert.equal(mid.rowSaving, true);
+  assert.equal(mid.rowValue, 'chrome');
+  assert.match(mid.midHtml, /class="status" data-tone="info"><span class="status-t">正在保存…<\/span><\/span>/);
+  assert.match(mid.midHtml, /<button type="button" class="select"[^>]*disabled/);
+  assert.equal(mid.unloadDuring.defaultPrevented, true);
+  assert.equal(mid.unloadDuring.returnValue, '');
+  assert.equal(mid.stillSavingAfterDrop, true);
+  assert.equal(mid.pendingCount, 1);
+
+  // Rejecting the managed save clears saving, rolls back draft to persisted value, notifies error, and releases beforeunload.
+  nav.run(`pending.shift().reject(new Error('browser unavailable'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const afterFail = JSON.parse(nav.run(`JSON.stringify({
+    model: cfModel(browserGroup),
+    html: configForm(cfModel(browserGroup)),
+    draft: CF_STATES.get(browserGroup.stateKey).draft,
+    errors,
+    unloadAfter: window.dispatch('beforeunload'),
+  })`)) as any;
+  assert.equal(afterFail.model.rows[0].saving, false);
+  assert.equal(afterFail.model.rows[0].value, 'firefox');
+  assert.deepEqual(afterFail.draft, {});
+  assert.deepEqual(afterFail.errors, ['browser unavailable']);
+  assert.doesNotMatch(afterFail.html, /正在保存…/);
+  assert.doesNotMatch(afterFail.html, /<button type="button" class="select"[^>]*disabled/);
+  assert.equal(afterFail.unloadAfter.defaultPrevented, false);
+
+  // Multi-field instant group saves each field independently without dropping concurrent sibling edits.
+  nav.run(`
+    const multi = {
+      scope: 'settings',
+      fields: [
+        { key: 'autoFold', kind: 'boolean', label: '自动折叠', value: false },
+        { key: 'mode', kind: 'select', label: '模式', value: 'a', options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }] },
+      ],
+    };
+    cfModel(multi);
+    A.cfOp({ op: 'bool', p: 'settings', k: 'autoFold' });
+    CHANGES.cfSel({ target: { value: 'b', dataset: { p: 'settings', k: 'mode' }, removeAttribute() {} } });
+    globalThis.__multiMid = {
+      calls: pending.map((p) => [p.method, p.path, p.body]),
+      saving: cfModel(multi).rows.map((r) => [r.key, r.saving]),
+      html: configForm(cfModel(multi)),
+    };
+  `);
+  const multiMid = JSON.parse(nav.run('JSON.stringify(globalThis.__multiMid)')) as any;
+  assert.deepEqual(multiMid.calls, [
+    ['PUT', '/api/config', { scope: 'settings', updates: { autoFold: 'true' } }],
+    ['PUT', '/api/config', { scope: 'settings', updates: { mode: 'b' } }],
+  ]);
+  assert.deepEqual(multiMid.saving, [['autoFold', true], ['mode', true]]);
+  assert.match(multiMid.html, /<button disabled type="button" class="switch"/);
+
+  // First settles (still 1 in-flight -> beforeunload remains active), second fails -> rolls back only second field.
+  nav.run(`
+    hlConfigRefresh = async () => { multi.fields[0].value = true; };
+    pending.shift().resolve({ saved: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const between = JSON.parse(nav.run(`JSON.stringify({
+    saving: cfModel(multi).rows.map((r) => [r.key, r.saving]),
+    unloadBetween: window.dispatch('beforeunload'),
+  })`)) as any;
+  assert.deepEqual(between.saving, [['autoFold', false], ['mode', true]]);
+  assert.equal(between.unloadBetween.defaultPrevented, true);
+
+  nav.run(`pending.shift().reject(new Error('network error'));`);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const multiAfter = JSON.parse(nav.run(`JSON.stringify({
+    rows: cfModel(multi).rows.map((r) => [r.key, r.value, r.saving]),
+    unloadDone: window.dispatch('beforeunload'),
+  })`)) as any;
+  assert.deepEqual(multiAfter.rows, [['autoFold', true, false], ['mode', 'a', false]]);
+  assert.equal(multiAfter.unloadDone.defaultPrevented, false);
+
+  // Batch save keeps draft on failure and shows busy savebar while in flight.
+  nav.run(`
+    const batch = {
+      scope: 'plugin:batch-demo',
+      fields: [{ key: 'endpoint', kind: 'string', label: '地址', value: 'https://old.example' }],
+    };
+    cfModel(batch);
+    INPUTS.cfIn({ target: { value: 'https://new.example', dataset: { p: batch.scope, k: 'endpoint' }, removeAttribute() {} } });
+    globalThis.__batchPromise = pcfSave(batch.scope).catch(hlFail);
+    globalThis.__batchMid = {
+      html: configForm(cfModel(batch)),
+      unload: window.dispatch('beforeunload'),
+    };
+  `);
+  const batchMid = JSON.parse(nav.run('JSON.stringify(globalThis.__batchMid)')) as any;
+  assert.match(batchMid.html, /class="pcf-savebar"[\s\S]*?aria-busy="true"[\s\S]*?正在保存…/);
+  assert.equal(batchMid.unload.defaultPrevented, true);
+
+  nav.run(`pending.shift().reject(new Error('save failed'));`);
+  await nav.run('globalThis.__batchPromise');
+  const batchAfter = JSON.parse(nav.run(`JSON.stringify({
+    value: cfModel(batch).rows[0].value,
+    dirty: cfModel(batch).dirty,
+    saving: cfModel(batch).saving,
+    unload: window.dispatch('beforeunload'),
+  })`)) as any;
+  assert.equal(batchAfter.value, 'https://new.example');
+  assert.equal(batchAfter.dirty, true);
+  assert.equal(batchAfter.saving, false);
+  assert.equal(batchAfter.unload.defaultPrevented, false);
+});
+
+test('patchEl syncs controlled select value when re-rendered after programmatic mutation', () => {
+  const nav = consoleNav(true);
+  const res = JSON.parse(nav.run(`
+    const live = {
+      nodeType: 1, tagName: 'SELECT', multiple: false, value: 'chrome',
+      style: { cursor: '' }, dataset: {}, attributes: [], childNodes: [],
+      getAttribute() { return null; }, setAttribute() {}, removeAttribute() {},
+      hasAttribute() { return false; },
+    };
+    const next = {
+      nodeType: 1, tagName: 'SELECT', multiple: false, value: 'firefox',
+      style: { cursor: '' }, dataset: {}, attributes: [], childNodes: [],
+      getAttribute() { return null; }, hasAttribute() { return false; },
+    };
+    const ok = patchEl(live, next);
+    JSON.stringify({ ok, value: live.value });
+  `)) as { ok: boolean; value: string };
+  assert.equal(res.ok, true);
+  assert.equal(res.value, 'firefox');
+});

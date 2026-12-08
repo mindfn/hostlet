@@ -58,6 +58,7 @@ function pcfCombo(r) {
 }
 function pcfCtl(r, p) {
   const d = pcfData(p, r.key), label = r.label ? pv(r.label, r, r) : tc('pcf.fieldLabel', r.schemaKey || r.key);
+  const disabled = !!r.readonly || !!r.saving;
   if (r.kind === 'operation') return pcfOpHtml(r.operation);
   if (r.instant && r.kind === 'number' && Array.isArray(r.presets) && r.presets.length) {
     const customKey = 'cf-custom:' + p + ':' + r.key;
@@ -71,21 +72,21 @@ function pcfCtl(r, p) {
     const selected = match !== undefined && match !== null ? String(match) : String(r.value);
     if (match === undefined && r.value !== '') options.unshift({ v: selected, label: pcfPresetLabel(r.unit, r.value) });
     options.push({ v: '__custom__', label: tc('pcf.custom') });
-    return sel(r.id, options, selected, { change: 'cfSel', data: d, invalid: !!r.err, label: label, disabled: !!r.readonly });
+    return sel(r.id, options, selected, { change: 'cfSel', data: d, invalid: !!r.err, label: label, disabled: disabled });
   }
   if (r.kind === 'select') {
     const options = r.options.map(function (x) { return { v: x.value, label: pv(x.label, x, x) }; });
     const needChoose = r.value === '' && !options.some(function (x) { return x.v === ''; });
-    return sel(r.id, needChoose ? [{ v: '', label: tc('pcf.choose') }].concat(options) : options, r.value, { change: r.record ? 'cfRecSel' : 'cfSel', data: d, invalid: !!r.err, label: label, disabled: !!r.readonly });
+    return sel(r.id, needChoose ? [{ v: '', label: tc('pcf.choose') }].concat(options) : options, r.value, { change: r.record ? 'cfRecSel' : 'cfSel', data: d, invalid: !!r.err, label: label, disabled: disabled });
   }
-  if (r.kind === 'member') return memberPick({ id: r.id, pool: r.options, value: r.value, multi: r.multiple, none: tc('pcf.choose'), change: 'cfSel', data: d, label: label, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, disabled: !!r.readonly });
-  if (r.kind === 'thread') return sel(r.id, (r.multiple ? [] : [{ v: '', label: tc('pcf.choose') }]).concat(r.options.map(function (x) { return { v: x.value, label: x.label }; })), r.value, { change: 'cfSel', data: d, label: label, multi: r.multiple, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, key: 'id', none: tc('pcf.choose'), disabled: !!r.readonly });
-  if (r.kind === 'boolean') return sw(r.value, 'cfOp', d + ' data-op="' + (r.record ? 'recBool' : 'bool') + '"', label, !!r.readonly);
-  if (r.kind === 'list') return kvEditor({ key: p + '|' + r.key, rows: r.items.map(function (v) { return { v: v }; }), single: true, ro: !!r.readonly, input: 'cfListIn', del: 'cfOp', add: tc('pcf.addItem') });
-  if (r.kind === 'map') return kvEditor({ key: p + '|' + r.key, rows: r.items || [], single: false, ro: !!r.readonly, input: 'cfListIn', del: 'cfOp', eye: 'cfOp', add: tc('pcf.addItem') });
+  if (r.kind === 'member') return memberPick({ id: r.id, pool: r.options, value: r.value, multi: r.multiple, none: tc('pcf.choose'), change: 'cfSel', data: d, label: label, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, disabled: disabled });
+  if (r.kind === 'thread') return sel(r.id, (r.multiple ? [] : [{ v: '', label: tc('pcf.choose') }]).concat(r.options.map(function (x) { return { v: x.value, label: x.label }; })), r.value, { change: 'cfSel', data: d, label: label, multi: r.multiple, act: 'cfOp', args: { op: 'pick', p: p, k: r.key }, key: 'id', none: tc('pcf.choose'), disabled: disabled });
+  if (r.kind === 'boolean') return sw(r.value, 'cfOp', d + ' data-op="' + (r.record ? 'recBool' : 'bool') + '"', label, disabled);
+  if (r.kind === 'list') return kvEditor({ key: p + '|' + r.key, rows: r.items.map(function (v) { return { v: v }; }), single: true, ro: disabled, input: 'cfListIn', del: 'cfOp', add: tc('pcf.addItem') });
+  if (r.kind === 'map') return kvEditor({ key: p + '|' + r.key, rows: r.items || [], single: false, ro: disabled, input: 'cfListIn', del: 'cfOp', eye: 'cfOp', add: tc('pcf.addItem') });
   if (r.kind === 'records') return pcfRecordsHtml(r, p);
   const type = { secret: 'password', number: 'number', url: 'url' }[r.kind] || 'text';
-  const readonly = r.readonly || (r.defaultClient && (r.schemaKey === 'id' || r.schemaKey === 'name'));
+  const readonly = disabled || (r.defaultClient && (r.schemaKey === 'id' || r.schemaKey === 'name'));
   const suggestions = !r.record && Array.isArray(r.suggestions) && r.suggestions.length ? r.suggestions : [];
   const emptySuggestion = suggestions.find(function (one) { return one.value === ''; });
   const ph = r.record ? r.placeholder
@@ -132,7 +133,8 @@ function configForm(p) {
   if (p.compact) {
     const compactRows = p.rows.map(function (r) {
       const label = r.label ? pv(r.label, r, r) : tc('pcf.fieldLabel', r.key);
-      return srow(label, pcfCtl(r, p.p), { help: r.desc || '' });
+      const state = r.saving ? status('info', tc('common.saving')) : r.err ? status('danger', r.err) : '';
+      return srow(label, state + pcfCtl(r, p.p), { help: r.desc || '' });
     }).join('');
     if (PV.inGroup) return compactRows;
     return '<div class="group pcf compact" data-config-scope="' + h(p.scope || p.p) + '">' + compactRows + '</div>';
@@ -141,7 +143,7 @@ function configForm(p) {
     .concat(p.rows.map(function (r) {
       const current = (r.options || []).find(function (o) { return o.value === r.value; }), hint = current && current.hint;
       const refresh = r.refreshAction && !pcfCombo(r) ? btn(r.refreshLabel || tc('common.refresh'), { link: true, act: r.refreshAction, busy: !!r.refreshBusy }) : '';
-      const foot = (r.err ? status('danger', r.err) : '') + (hint ? '<span>' + h(hint) + '</span>' : '') +
+      const foot = (r.saving ? status('info', tc('common.saving')) : '') + (r.err ? status('danger', r.err) : '') + (hint ? '<span>' + h(hint) + '</span>' : '') +
         (r.canClear ? btn(tc('pcf.clear'), { link: true, act: 'cfOp', data: argAttrs({ op: 'clear', p: p.p, k: r.key }) }) : '') + refresh;
       return field({ label: r.label ? pv(r.label, r, r) : tc('pcf.fieldLabel', r.key), id: ['operation', 'list', 'boolean', 'records'].indexOf(r.kind) >= 0 ? '' : r.id, req: r.req, help: r.desc, control: pcfCtl(r, p.p), foot: foot });
     }));
@@ -156,7 +158,7 @@ function configForm(p) {
     return PV.inGroup ? rows.join('') : '<div class="group pcf" data-config-scope="' + h(p.scope || p.p) + '">' + rows.join('') + '</div>';
   }
   const body = '<div class="group pcf">' + rows.join('') + '</div>';
-  const bar = p.dirty ? '<div class="pcf-savebar">' + btn(tc('common.cancel'), { act: 'cfOp', data: argAttrs({ op: 'discard', p: p.p }) }) + btn(tc('common.save'), { submit: true, primary: true }) + '</div>' : '';
+  const bar = p.dirty || p.saving ? '<div class="pcf-savebar">' + btn(tc('common.cancel'), { act: 'cfOp', data: argAttrs({ op: 'discard', p: p.p }), disabled: !!p.saving }) + btn(p.saving ? tc('common.saving') : tc('common.save'), { submit: true, primary: true, busy: !!p.saving, disabled: !!p.saving }) + '</div>' : '';
   return '<form data-form="cf" data-scope="' + h(p.scope || p.p) + '" data-p="' + h(p.p) + '" data-config-scope="' + h(p.scope || p.p) + '">' + body + bar + '</form>';
 }
 /* 统一配置表单。PCF 样式类名保留，是因为它已经表达“配置字段卡片”这一种视觉角色。 */
