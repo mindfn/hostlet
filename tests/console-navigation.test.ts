@@ -13430,23 +13430,200 @@ test('instant config controls show saving state, guard beforeunload while in fli
   assert.equal(batchAfter.unload.defaultPrevented, false);
 });
 
-test('patchEl syncs controlled select value when re-rendered after programmatic mutation', () => {
+test('patchEl syncs controlled select value including newly added selected options moved during patchKids', () => {
   const nav = consoleNav(true);
   const res = JSON.parse(nav.run(`
-    const live = {
-      nodeType: 1, tagName: 'SELECT', multiple: false, value: 'chrome',
-      style: { cursor: '' }, dataset: {}, attributes: [], childNodes: [],
-      getAttribute() { return null; }, setAttribute() {}, removeAttribute() {},
-      hasAttribute() { return false; },
+    function makeOption(value, selected) {
+      const attrs = [{ name: 'value', value }];
+      if (selected) attrs.push({ name: 'selected', value: '' });
+      return {
+        nodeType: 1, tagName: 'OPTION', value, selected: !!selected,
+        style: { cursor: '' }, dataset: {},
+        get attributes() { return attrs; },
+        childNodes: [],
+        getAttribute(name) { const a = attrs.find((x) => x.name === name); return a ? a.value : null; },
+        setAttribute(name, val) { const a = attrs.find((x) => x.name === name); if (a) a.value = String(val); else attrs.push({ name, value: String(val) }); },
+        removeAttribute(name) { const i = attrs.findIndex((x) => x.name === name); if (i >= 0) attrs.splice(i, 1); },
+        hasAttribute(name) { return attrs.some((x) => x.name === name); },
+        matches() { return false; },
+        isEqualNode() { return false; },
+      };
+    }
+    function makeSelect(options, initialValue) {
+      let currentValue = initialValue;
+      const children = options.slice();
+      const sel = {
+        nodeType: 1, tagName: 'SELECT', multiple: false,
+        style: { cursor: '' }, dataset: {}, attributes: [],
+        childNodes: children,
+        get value() {
+          if (currentValue !== undefined) return currentValue;
+          const picked = children.find((o) => o.hasAttribute('selected')) || children[0];
+          return picked ? picked.value : '';
+        },
+        set value(v) {
+          currentValue = String(v);
+          children.forEach((o) => { o.selected = o.value === currentValue; });
+        },
+        getAttribute() { return null; }, setAttribute() {}, removeAttribute() {},
+        hasAttribute() { return false; },
+        appendChild(node) {
+          if (node.parentNode) {
+            const idx = node.parentNode.childNodes.indexOf(node);
+            if (idx >= 0) node.parentNode.childNodes.splice(idx, 1);
+          }
+          node.parentNode = sel;
+          children.push(node);
+          return node;
+        },
+        insertBefore(node, ref) {
+          if (node.parentNode) {
+            const idx = node.parentNode.childNodes.indexOf(node);
+            if (idx >= 0) node.parentNode.childNodes.splice(idx, 1);
+          }
+          node.parentNode = sel;
+          const at = ref ? children.indexOf(ref) : -1;
+          if (at >= 0) children.splice(at, 0, node);
+          else children.push(node);
+          return node;
+        },
+        removeChild(node) {
+          const idx = children.indexOf(node);
+          if (idx >= 0) children.splice(idx, 1);
+          node.parentNode = null;
+          return node;
+        },
+      };
+      children.forEach((c) => { c.parentNode = sel; });
+      return sel;
+    }
+
+    // Case 1: programmatic value mutation reverted on re-render
+    const live1 = makeSelect([makeOption('firefox', false), makeOption('chrome', true)], 'chrome');
+    const next1 = makeSelect([makeOption('firefox', true), makeOption('chrome', false)], undefined);
+    const ok1 = patchEl(live1, next1);
+
+    // Case 2: re-render keeps existing option and appends a newly selected option (moved out of next during patchKids)
+    const live2 = makeSelect([makeOption('current', true)], 'current');
+    const next2 = makeSelect([makeOption('current', false), makeOption('added', true)], undefined);
+    const ok2 = patchEl(live2, next2);
+
+    JSON.stringify({
+      ok1,
+      value1: live1.value,
+      ok2,
+      value2: live2.value,
+      next2ValueAfterMove: next2.value,
+      live2Options: live2.childNodes.map((o) => ({ value: o.value, selected: o.selected })),
+    });
+  `)) as any;
+  assert.equal(res.ok1, true);
+  assert.equal(res.value1, 'firefox');
+  assert.equal(res.ok2, true);
+  assert.equal(res.value2, 'added');
+  assert.equal(res.next2ValueAfterMove, 'current');
+  assert.deepEqual(res.live2Options, [
+    { value: 'current', selected: false },
+    { value: 'added', selected: true },
+  ]);
+});
+
+test('out-of-order /api/config reads never overwrite newer parallel instant config saves', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/plugin-form.js', 'app/config-form.js');
+  nav.run(`
+    render = () => {};
+    markDirty = () => {};
+    hlFail = (err) => { throw err; };
+    function makeConfig(foldAt, tail) {
+      return {
+        groups: [{
+          scope: 'settings',
+          title: '系统配置',
+          fields: [
+            { key: 'chat.floorFoldAt', kind: 'select', label: '楼内回复折叠条数', value: foldAt,
+              options: [{ value: '3', label: '3' }, { value: '6', label: '6' }, { value: '7', label: '7' }] },
+            { key: 'chat.floorTail', kind: 'select', label: '折叠后保留最新回复', value: tail,
+              options: [{ value: '2', label: '2' }, { value: '3', label: '3' }, { value: '4', label: '4' }] },
+          ],
+        }],
+      };
+    }
+    hlConfigApply(makeConfig('3', '2'));
+    const gets = [];
+    const puts = [];
+    hlFetch = (method, path, body) => new Promise((resolve, reject) => {
+      if (method === 'GET' && path === '/api/config') gets.push({ resolve, reject });
+      else if (method === 'PUT' && path === '/api/config') puts.push({ body, resolve, reject });
+      else resolve({});
+    });
+    const readValues = () => {
+      const m = cfModel(hlConfigGroup('settings'));
+      return Object.fromEntries(m.rows.map((r) => [r.key, { value: r.value, saving: r.saving }]));
     };
-    const next = {
-      nodeType: 1, tagName: 'SELECT', multiple: false, value: 'firefox',
-      style: { cursor: '' }, dataset: {}, attributes: [], childNodes: [],
-      getAttribute() { return null; }, hasAttribute() { return false; },
-    };
-    const ok = patchEl(live, next);
-    JSON.stringify({ ok, value: live.value });
-  `)) as { ok: boolean; value: string };
-  assert.equal(res.ok, true);
-  assert.equal(res.value, 'firefox');
+    cfModel(hlConfigGroup('settings'));
+
+    // Write 1: floorFoldAt 3 -> 6, then Write 2: floorTail 2 -> 3
+    CHANGES.cfSel({ target: { value: '6', dataset: { p: 'settings', k: 'chat.floorFoldAt' }, removeAttribute() {} } });
+    CHANGES.cfSel({ target: { value: '3', dataset: { p: 'settings', k: 'chat.floorTail' }, removeAttribute() {} } });
+    puts.shift().resolve({ saved: true });
+    puts.shift().resolve({ saved: true });
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  // Both PUTs completed and issued GET /api/config (#0 for write 1, #1 for write 2).
+  // Also simulate an earlier SSE config.changed read (#0b) vs newer read (#2).
+  assert.equal(nav.run('gets.length'), 2);
+  nav.run(`
+    const staleSseRead = hlConfigRefresh();
+    const freshSseRead = hlConfigRefresh();
+    globalThis.__sseReads = [staleSseRead, freshSseRead];
+    // Newest read (#3) resolves first with 6 / 3
+    gets[3].resolve(makeConfig('6', '3'));
+    gets[1].resolve(makeConfig('6', '3'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  // Now resolve the earlier delayed reads (#0 and #2) with stale snapshot 6 / 2
+  nav.run(`
+    gets[0].resolve(makeConfig('6', '2'));
+    gets[2].resolve(makeConfig('6', '2'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const afterLateReads = JSON.parse(nav.run(`JSON.stringify({
+    rows: readValues(),
+    configFoldAt: hlConfigField('settings', 'chat.floorFoldAt').value,
+    configTail: hlConfigField('settings', 'chat.floorTail').value,
+    draft: CF_STATES.get('settings').draft,
+    anySaving: pcfAnySaving(),
+  })`)) as any;
+  assert.deepEqual(afterLateReads.rows, {
+    'chat.floorFoldAt': { value: '6', saving: false },
+    'chat.floorTail': { value: '3', saving: false },
+  });
+  assert.equal(afterLateReads.configFoldAt, '6');
+  assert.equal(afterLateReads.configTail, '3');
+  assert.deepEqual(afterLateReads.draft, {});
+  assert.equal(afterLateReads.anySaving, false);
+
+  // Reverse order: earlier read resolves while a newer read is still pending -> earlier caller waits for newer snapshot.
+  nav.run(`
+    gets.length = 0;
+    let firstDone = null;
+    const r1 = hlConfigRefresh().then((cfg) => { firstDone = cfg.groups[0].fields[1].value; });
+    const r2 = hlConfigRefresh();
+    globalThis.__rev = { r1, r2, getFirstDone: () => firstDone };
+    gets[0].resolve(makeConfig('7', '3'));
+  `);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run('globalThis.__rev.getFirstDone()'), null);
+  assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '6');
+  nav.run(`gets[1].resolve(makeConfig('7', '4'));`);
+  await nav.run('Promise.all([globalThis.__rev.r1, globalThis.__rev.r2])');
+  assert.equal(nav.run('globalThis.__rev.getFirstDone()'), '4');
+  assert.equal(nav.run("hlConfigField('settings', 'chat.floorFoldAt').value"), '7');
+  assert.equal(nav.run("hlConfigField('settings', 'chat.floorTail').value"), '4');
 });

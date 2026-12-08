@@ -4735,9 +4735,9 @@ function hlAdaptersRead(afterChange) {
 }
 function hlReload(what) {
   const reads = {
-    members: function () { return Promise.all([hlAdaptersRead(), hlFetch('GET', '/api/config')]).then(function (r) { hlConfigApply(r[1]); }); },
+    members: function () { return Promise.all([hlAdaptersRead(), hlConfigRefresh()]); },
     instances: hlBusy,
-    settings: function () { return Promise.all([hlFetch('GET', '/api/config'), hlFetch('GET', '/api/plugins')]).then(function (r) { hlConfigApply(r[0]); HLP.plugins = r[1]; }); },
+    settings: function () { return Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/plugins')]).then(function (r) { HLP.plugins = r[1]; }); },
     about: function () {
       return hlFetch('GET', '/api/console/about').then(function (info) { HLP.hostAbout = info; }, function (error) {
         HLP.hostAbout = null;
@@ -4745,8 +4745,8 @@ function hlReload(what) {
       });
     },
     system: function () {
-      return Promise.all([hlFetch('GET', '/api/config'), hlFetch('GET', '/api/host/status'), hlFetch('GET', '/api/host/paths')]).then(function (r) {
-        hlConfigApply(r[0]); HLP.storage = r[1]; HLP.hostPaths = r[2];
+      return Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/host/status'), hlFetch('GET', '/api/host/paths')]).then(function (r) {
+        HLP.storage = r[1]; HLP.hostPaths = r[2];
       });
     },
     hooks: function () {

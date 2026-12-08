@@ -412,7 +412,7 @@ function patchEl(live, next) {
     return true;
   }
   if (live.tagName === 'INPUT') { syncAttrs(live, next); if (live.type === 'checkbox' || live.type === 'radio') { if (live.checked !== next.hasAttribute('checked')) live.checked = next.hasAttribute('checked'); } else if (live.type !== 'file' && live.value !== (next.getAttribute('value') || '')) live.value = next.getAttribute('value') || ''; return true; }
-  if (live.tagName === 'SELECT') { syncAttrs(live, next); patchKids(live, next); if (!live.multiple && live.value !== next.value) live.value = next.value; return true; }
+  if (live.tagName === 'SELECT') { const nextVal = next.value; syncAttrs(live, next); patchKids(live, next); if (!live.multiple && live.value !== nextVal) live.value = nextVal; return true; }
   syncAttrs(live, next);
   patchKids(live, next);
   return true;

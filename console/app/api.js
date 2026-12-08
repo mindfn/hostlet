@@ -247,8 +247,20 @@ function hlConfigApply(config) {
     });
   }
 }
+let HL_CONFIG_READ = 0;
+let HL_CONFIG_PROMISE = null;
 function hlConfigRefresh() {
-  return hlFetch('GET', '/api/config').then(function (config) { hlConfigApply(config); return config; });
+  const read = ++HL_CONFIG_READ;
+  const req = hlFetch('GET', '/api/config').then(function (config) {
+    if (read !== HL_CONFIG_READ) return HL_CONFIG_PROMISE;
+    hlConfigApply(config);
+    return config;
+  }, function (error) {
+    if (read !== HL_CONFIG_READ) return HL_CONFIG_PROMISE;
+    throw error;
+  });
+  HL_CONFIG_PROMISE = req;
+  return req;
 }
 let HL_APPROVAL_OPS_READ = 0;
 function hlApprovalOpsRead() {
@@ -297,8 +309,8 @@ function hlApplyI18n(data) {
   if (data.lang) hlApplyLang(data.lang);
 }
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlFetch('GET', '/api/config'), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
-    .then(function ([, members, config, owner, drafts, notices, mutedNotices, i18nData]) { Object.assign(HL, { members, drafts, notices, mutedNotices, ready: true }); hlSetOwner(owner); hlConfigApply(config); hlApplyI18n(i18nData); hlSyncLang(config); hlInboxSync(); return hlTrashRead(); });
+  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+    .then(function ([, members, config, owner, drafts, notices, mutedNotices, i18nData]) { Object.assign(HL, { members, drafts, notices, mutedNotices, ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); hlInboxSync(); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
