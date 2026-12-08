@@ -68,7 +68,7 @@ function consoleNav() {
   run('hlMentionSyntax = mentionSyntax;');
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
-  load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js', 'app/cards.js');
+  load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
   run('ENGINE_PARTS.md = mdLite');
   run('ENGINE_PARTS.openTab = () => {};');
   load('pdl/library/label-search.js');
