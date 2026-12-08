@@ -237,17 +237,31 @@ function hlPartPrimary(message) {
   const part = message?.parts?.[0];
   return part ? (hlPartHandler(part.type)?.primary?.(message, part) || null) : null;
 }
-function hlPartInlines(message, parts) {
+const HL_BUILTIN_PART_TYPES = new Set(['text', 'thinking', 'tool', 'reference', 'excerpt']);
+function hlPartFallbackSaid(part) {
+  if (typeof part.summary === 'string' && part.summary) return part.summary;
+  if (part.answer) {
+    const who = part.answer.by === 'owner' ? HL.owner.name : (hlMember(part.answer.by)?.name || part.answer.by || '');
+    const picked = (part.answer.picked || []).map(function (id) {
+      return (part.options || []).find(function (o) { return o.id === id; })?.label || id;
+    }).filter(Boolean).join(tc('hl.common.sepList'));
+    const detail = [picked, part.answer.text].filter(Boolean).join(tc('hl.common.colon'));
+    return [who, detail].filter(Boolean).join(tc('hl.common.colon'));
+  }
+  return part.note || '';
+}
+function hlPartInlines(message, parts, skipPrimaryFallback) {
   if (!Array.isArray(parts) || !parts.length) return [];
   const out = [];
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
     if (!part || !part.type) continue;
     const handler = hlPartHandler(part.type);
     if (handler?.inline) {
       const model = handler.inline(message, part);
       if (model) out.push(model);
-    } else if (!handler && part.ask !== undefined && part.answer?.by !== 'auto' && part.title) {
-      out.push({ kind: part.kind || part.type, title: part.title, said: part.answer?.text || part.note || '' });
+    } else if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && !(skipPrimaryFallback && i === 0) && part.answer?.by !== 'auto' && part.title) {
+      out.push({ kind: part.kind || part.type, title: part.title, said: hlPartFallbackSaid(part) });
     }
   }
   return out;
@@ -256,8 +270,9 @@ function hlPartTrajectory(message, part, key) {
   if (!part || !part.type) return null;
   const handler = hlPartHandler(part.type);
   if (handler?.trajectory) return handler.trajectory(message, part, key) || null;
-  if (!handler && part.ask !== undefined && part.title) {
-    return { key: key, kind: 'permission', icon: 'lock', title: part.title, sub: '', state: '', text: [part.title, part.note].filter(Boolean).join('\n') };
+  if (!handler && !HL_BUILTIN_PART_TYPES.has(part.type) && part.title) {
+    const said = hlPartFallbackSaid(part);
+    return { key: key, kind: 'permission', icon: 'lock', title: part.title, sub: '', state: '', text: [part.title, said].filter(Boolean).join('\n') };
   }
   return null;
 }
@@ -382,10 +397,12 @@ function hlPluginBind(pk, registration, module) {
       HL_PLUGIN_VER.touch(pk);
       if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
     },
-    touchMessage: function (topicId, mid) {
+    touchMessage: function (topicId, mid, draw) {
       if (controller.signal.aborted) return;
       hlTouchMsgPlugin(topicId, mid);
-      if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
+      if (draw !== false) {
+        if (typeof hlDrawSoon === 'function') hlDrawSoon(); else render(true);
+      }
     },
     toast: function (message, opts) { if (!controller.signal.aborted && typeof toast === 'function') toast(message, opts); },
     val: function (id, raw) { return typeof val === 'function' ? val(id, raw) : ''; },
@@ -411,10 +428,10 @@ function hlPluginBind(pk, registration, module) {
     actionArgs: function (el) { return typeof actionArgs === 'function' ? actionArgs(el) : {}; },
     syncInbox: function () { if (!controller.signal.aborted && typeof hlInboxSync === 'function') hlInboxSync(); },
     eventsConnected: function () { return plugEventsOpen; },
-    topicMessage: function (mid) { return (HL.topic && HL.topic.messages.find(function (m) { return m.id === mid; })) || null; },
+    topicMessage: function (mid) { return (HL.topic?.messages && HL.topic.messages.find(function (m) { return m.id === mid; })) || null; },
     updateTopicMessage: function (msg, shouldAccept) {
       const t = HL.topic;
-      if (!t || !msg || t.id !== msg.topicId) return false;
+      if (!t || !Array.isArray(t.messages) || !msg || t.id !== msg.topicId) return false;
       const at = t.messages.findIndex(function (x) { return x.id === msg.id; });
       if (at < 0) return false;
       const was = t.messages[at];

@@ -13289,22 +13289,26 @@ test('disabling cards plugin leaves console shell error-free with readable histo
       content: '已处理',
       parts: [
         { type: 'text', text: '已处理' },
-        { type: 'card', kind: 'choice.ask', ask: 'req1', title: '运行 ls', state: 'answered', rev: 1, answer: { by: 'owner', at: 2, picked: ['yes'], text: '已允许' } },
+        { type: 'card', kind: 'choice.ask', ask: 'req1', title: '运行 ls', state: 'answered', rev: 1,
+          options: [{ id: 'yes', label: '允许一次' }],
+          answer: { by: 'owner', at: 2, picked: ['yes'] } },
       ],
     };
     HL.topic = { id: 'top_1', messages: [choiceMsg, permMsg], live: {}, unread: [], turns: {}, attach: [], text: '' };
   `);
 
-  // Without cards plugin mounted: zero errors, choice falls back to markdown content, permission part keeps fallback text.
+  // Without cards plugin mounted: zero errors, choice falls back to markdown content, permission part keeps chosen decision.
   assert.equal(nav.run('hlInboxSourceItems().length'), 0);
   assert.equal(nav.run('BADGES.hlAsks()'), 0);
   assert.equal(nav.run('VM.hlInbox().groups[0].items.length'), 0);
   assert.equal(nav.run("hlNewsItems(HL.topic, id => id).length"), 0);
   assert.equal(nav.run("hlMemberState('top_1', HL.members[0]).tone"), '');
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card"), null);
+  assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').permissions.length"), 0);
   assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').segs[0].html") as string, /选哪一个/);
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_p1').permissions[0].title"), '运行 ls');
-  assert.equal(nav.run("VM.hlTraj().traj.find(g => g.mid === 'msg_p1').items.some(i => i.title.includes('运行 ls'))"), true);
+  assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_p1').permissions[0].said") as string, /允许一次/);
+  assert.equal(nav.run("VM.hlTraj().traj.find(g => g.mid === 'msg_p1').items.some(i => i.title.includes('运行 ls') && i.text.includes('允许一次'))"), true);
   assert.equal(nav.run("hlFloorNeedsOwner(HL.topic, { m: choiceMsg })"), false);
 
   // Mount cards plugin, feed pending card + permission ask, verify active projection & draft sync between channel and inbox.
@@ -13367,4 +13371,53 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
   await settlePanel();
   assert.equal(run("requested('/api/cards')"), 1, 're-mounting after SSE open hydrates pending cards once');
   assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), ['msg_hot']);
+
+  // Late hydration snapshot with rev 0 must not revive a card already answered to rev 1.
+  run(`
+    const delayed = Promise.withResolvers();
+    const race = {
+      id: 'msg_race', topicId: 'first', seq: 2, from: { kind: 'system', id: 'host-api' }, to: ['owner'],
+      replyTo: null, thread: null, attachments: [], content: 'Race', status: null, turnId: null, retryOf: null, note: null, read: [], createdAt: 2,
+      parts: [{ type: 'card', kind: 'choice', title: '晚到快照', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }] }],
+    };
+    const answered = { ...race, parts: [{ ...race.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', at: 3, picked: ['a'] } }] };
+    HL.topic = { id: 'first', messages: [race], live: {}, unread: [], turns: {} };
+    replies.set('/api/cards', () => delayed.promise);
+    hlPluginRemove('cards', true);
+    const reg3 = { name: 'cards', revision: 'v3', icon: '', routes: [] };
+    PLUG_INDEX.set('cards', reg3);
+    S.plugins.cards = { installed: true, on: true };
+    hlPluginBind('cards', reg3, { default: mountCards });
+    emit('message.changed', { message: answered });
+    delayed.resolve([race]);
+  `);
+  await settlePanel();
+  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), []);
+  assert.equal(run("HL_INBOX_ROW.get('c:msg_race')"), undefined);
+
+  // Inbox free-text edit overrides stale channel textarea and mirrors across both textareas.
+  run(`
+    const posted = [];
+    const freeMsg = {
+      id: 'msg_free', topicId: 'first', seq: 3, from: { kind: 'member', id: 'helper' }, to: ['owner'],
+      createdAt: 3, content: 'Free', parts: [{ type: 'card', kind: 'choice', title: '自由文本', rev: 0, state: 'pending', options: [{ id: 'a', label: '甲' }], other: true }],
+    };
+    HL.topic.messages.push(freeMsg);
+    emit('cards.changed', [freeMsg]);
+    const channelTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '频道初稿' };
+    const inboxTa = { tagName: 'TEXTAREA', dataset: { card: 'msg_free' }, value: '' };
+    const inboxBtn = { closest: () => ({ querySelector: () => inboxTa }) };
+    document.getElementById = () => channelTa;
+    document.querySelectorAll = () => [channelTa, inboxTa];
+    INPUTS['plugin:cards/type']({ target: channelTa });
+    inboxTa.value = '收件箱修订';
+    INPUTS['plugin:cards/type']({ target: inboxTa });
+    const prevFetch = hlFetch;
+    hlFetch = (method, path, body) => { posted.push({ method, path, body }); return Promise.resolve({ ...freeMsg, parts: [{ ...freeMsg.parts[0], rev: 1, state: 'answered', answer: { by: 'owner', at: 4, picked: [], text: body.text } }] }); };
+    A['plugin:cards/send']({ card: 'msg_free' }, inboxBtn);
+    hlFetch = prevFetch;
+    globalThis.__freeCheck = { channelVal: channelTa.value, inboxVal: inboxTa.value, postedText: posted[0]?.body?.text };
+  `);
+  await settlePanel();
+  assert.deepEqual(json('__freeCheck'), { channelVal: '收件箱修订', inboxVal: '收件箱修订', postedText: '收件箱修订' });
 });

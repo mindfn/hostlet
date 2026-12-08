@@ -228,20 +228,62 @@ export default function (ui) {
     };
   }
 
+  function liveCardPart(msg, ask) {
+    if (!msg?.parts) return null;
+    if (ask === undefined) return cardOf(msg);
+    return msg.parts.findLast((p) => p.type === 'card' && p.ask === ask) || null;
+  }
+
+  function isStaleCard(m, c) {
+    const key = cardKey(m.id, c.ask);
+    const seenRev = maxRev.get(key);
+    if (seenRev !== undefined && seenRev > c.rev) return true;
+    const existing = ui.topicMessage(m.id);
+    const existingCard = liveCardPart(existing, c.ask);
+    if (existingCard) {
+      if (existingCard.rev > c.rev) return true;
+      if (existingCard.rev === c.rev && existingCard.state !== 'pending' && c.state === 'pending') return true;
+    }
+    return false;
+  }
+
   function setPendingCards(list) {
+    const incoming = [];
+    for (const m of list || []) {
+      if (!m || ui.isMessageDeleted(m.id)) continue;
+      const c = cardOf(m);
+      if (!c || c.state !== 'pending' || isStaleCard(m, c)) continue;
+      incoming.push(m);
+    }
     for (const old of pendingCards) {
       const c = cardOf(old);
-      if (c?.items?.some((item) => item.inputs?.length) && !list?.some((m) => m.id === old.id && cardOf(m)?.rev === c.rev)) {
+      if (c?.items?.some((item) => item.inputs?.length) && !incoming.some((m) => m.id === old.id && cardOf(m)?.rev === c.rev)) {
         ui.config.resetPrefix('card-input:' + old.id + ':');
       }
     }
-    pendingCards = (list || []).filter((m) => m && !ui.isMessageDeleted(m.id));
+    pendingCards = incoming;
     for (const m of pendingCards) {
       const c = cardOf(m);
       if (c) maxRev.set(cardKey(m.id, c.ask), Math.max(maxRev.get(cardKey(m.id, c.ask)) ?? -1, c.rev));
     }
     ui.syncInbox();
     ui.drawSoon();
+  }
+
+  function hydratePendingCards(list) {
+    let changed = false;
+    for (const m of list || []) {
+      if (!m || ui.isMessageDeleted(m.id)) continue;
+      const c = cardOf(m);
+      if (!c || c.state !== 'pending' || isStaleCard(m, c)) continue;
+      const key = cardKey(m.id, c.ask);
+      const current = pendingCards.find((one) => cardKey(one.id, cardOf(one)?.ask) === key);
+      if (current && cardOf(current)?.rev >= c.rev) continue;
+      maxRev.set(key, Math.max(maxRev.get(key) ?? -1, c.rev));
+      projectCard(m, c);
+      changed = true;
+    }
+    if (changed) ui.drawSoon();
   }
 
   function projectCard(m, c) {
@@ -454,10 +496,28 @@ export default function (ui) {
     },
   });
 
+  function readCardText(card, triggerEl, choice) {
+    if (triggerEl && triggerEl.tagName === 'TEXTAREA') return String(triggerEl.value || '').trim();
+    const local = triggerEl?.closest?.('.vw-card, .box')?.querySelector?.('textarea');
+    if (local) return String(local.value || '').trim();
+    if (choice.touched) return String(choice.text || '').trim();
+    const el = typeof document !== 'undefined' ? document.getElementById('hl-card-' + card) : null;
+    return String(el?.value || choice.text || '').trim();
+  }
+
+  function mirrorCardText(card, value, sourceEl) {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
+    const escapedCard = card.replace(/["\\]/g, '\\$&');
+    const sel = 'textarea[data-input="' + ui.key('type') + '"][data-card="' + escapedCard + '"]';
+    for (const ta of document.querySelectorAll(sel)) {
+      if (ta !== sourceEl && ta.value !== value) ta.value = value;
+    }
+  }
+
   /* Hydrate once only when hot-reloaded or enabled after the SSE stream is already open. */
   if (ui.eventsConnected()) {
     ui.request('GET', '/api/cards').then((list) => {
-      if (!hydrated && !ui.signal.aborted) setPendingCards(list);
+      if (!hydrated && !ui.signal.aborted) hydratePendingCards(list);
     }, () => {});
   }
 
@@ -478,22 +538,20 @@ export default function (ui) {
         if (msg?.topicId) ui.touchMessage(msg.topicId, card);
         ui.render();
       },
-      send({ card }) {
+      send({ card }, triggerEl) {
         const source = cardOf(findMsg(card));
         if (!source || isApprovalKind(source.kind)) return;
         const choice = draftOf(card);
-        const el = document.getElementById('hl-card-' + card);
-        const text = (el?.value || choice.text || '').trim();
+        const text = readCardText(card, triggerEl, choice);
         if (!choice.picked.length && !text) {
           ui.toast(ui.t('emptyAnswer'));
           return;
         }
         return answerCard(card, source, { picked: choice.picked, ...(text ? { text } : {}) });
       },
-      approve({ card, yes, remember, rev }) {
+      approve({ card, yes, remember, rev }, triggerEl) {
         const choice = draftOf(card);
-        const el = document.getElementById('hl-card-' + card);
-        const text = (el?.value || choice.text || '').trim();
+        const text = readCardText(card, triggerEl, choice);
         const source = cardOf(findMsg(card));
         const approved = yes === true || yes === 'true';
         const picked = approved && source?.options ? choice.picked : undefined;
@@ -544,8 +602,17 @@ export default function (ui) {
     },
     inputs: {
       type(e) {
-        const card = ui.actionArgs(e.target).card;
-        if (card) draftOf(card).text = e.target.value;
+        const target = e?.target;
+        const card = ui.actionArgs(target).card;
+        if (!card) return;
+        const value = target.value;
+        const choice = draftOf(card);
+        choice.text = value;
+        choice.touched = true;
+        mirrorCardText(card, value, target);
+        ui.syncInbox();
+        const topicId = findMsg(card)?.topicId || ui.topic()?.id || '';
+        if (topicId) ui.touchMessage(topicId, card, false);
       },
     },
     events: {

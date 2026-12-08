@@ -358,10 +358,11 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
   });
   const card = !live && typeof hlPartPrimary === 'function' ? hlPartPrimary(m) : null;
   const via = hlRelay(parts.find(function (p) { return p.type === 'reference' && p.dir === 'in'; }));
-  if (!segs.some(function (s) { return s.html || s.via; }) && !card && !m.terminal && m.content?.trim()) {
+  const renderedContent = Boolean(!segs.some(function (s) { return s.html || s.via; }) && !card && !m.terminal && m.content?.trim());
+  if (renderedContent) {
     segs.unshift({ key: m.id + ':c', html: live ? hlMdFrom(m.content, m.from) : hlMdMsg(m) });
   }
-  const permissions = typeof hlPartInlines === 'function' ? hlPartInlines(m, parts) : [];
+  const permissions = typeof hlPartInlines === 'function' ? hlPartInlines(m, parts, renderedContent) : [];
   /* What this turn read (a turn that runs says so far; one that ended left the list on its reply). The message it answers
      says so on the quote; the others are capsules on the author's row, each going to the message. */
   const readIds = (live ? live.read : m.read) || [];
