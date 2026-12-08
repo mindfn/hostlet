@@ -263,8 +263,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const left = skipped
           ? (en
             ? floorHint
-              ? ` (${skipped.count} other message(s) omitted in floor ${floorHint.address}: seq ${skipped.from}–${skipped.to}, not addressed to you. Use hostlet topic_read if needed, e.g. ${floorHint.read}.)`
-              : ` (${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use hostlet topic_read if needed, e.g. after=${skipped.from - 1}.)`
+              ? `\n(${skipped.count} other message(s) omitted in floor ${floorHint.address}: seq ${skipped.from}–${skipped.to}, not addressed to you. Use hostlet topic_read if needed, e.g. ${floorHint.read}.)`
+              : `\n(${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use hostlet topic_read if needed, e.g. after=${skipped.from - 1}.)`
             : floorHint
               ? `\n（另有 ${skipped.count} 条没有给你：${floorHint.address} 那一楼的序号 ${skipped.from}–${skipped.to}，都不是发给你的。需要时用 hostlet 的 topic_read 按楼读，比如 ${floorHint.read}。）`
               : `\n（另有 ${skipped.count} 条没有给你：序号 ${skipped.from}–${skipped.to}，都不是发给你的。需要时用 hostlet 的 topic_read 按序号读，比如 after=${skipped.from - 1}。）`)
@@ -305,10 +305,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const own = items.filter((m) => floor(m) === key);
           const answered = new Set(own.map((m) => m.replyTo).filter(Boolean));
           const first = own[0]!.seq ?? 0;
-          const members = messages.filter((m) => !placed.has(m.id) && (mine.has(m.id) ? floor(m) === key
+          const shown = messages.filter((m) => !placed.has(m.id) && (mine.has(m.id) ? floor(m) === key
             : m.id === key || answered.has(m.id) || (key !== '' && floor(m) === key && (m.seq ?? 0) > first)));
-          for (const m of members) placed.add(m.id);
-          return { key, members };
+          for (const m of shown) placed.add(m.id);
+          return { key, shown };
         });
         const rest = messages.filter((m) => !placed.has(m.id));
         const sentByMe = (id: string) => referenceMessage(id)?.from.id === member.id;
@@ -325,7 +325,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             return en ? `${whose} was answered${by ? ` by ${by}` : ''}` : `${whose}有了答复${by ? `，${by} 作答` : ''}`;
           }
           if (m.terminal?.status === 'failed') return en ? `${nameOf(m, lang)} read your message, and that turn failed` : `${nameOf(m, lang)} 读了你发给它的消息，那一轮失败了`;
-          if (m.replyTo && sentByMe(m.replyTo)) return en ? `${nameOf(m, lang)} replied to your message` : `${nameOf(m, lang)} 引用了你的消息`;
+          if (m.replyTo && sentByMe(m.replyTo)) return en ? `${nameOf(m, lang)} replied to your message` : `${nameOf(m, lang)} 回复了你的消息`;
           return en ? `${nameOf(m, lang)} asks you` : `${nameOf(m, lang)} 找你`;
         };
         // Other messages the sender mentions, beyond the ones the reply already follows.
@@ -362,7 +362,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const label = `${mark} ${relation(m)}${en ? ` (${m.id}${answering(m)})` : `（${m.id}${answering(m)}）`}${referenceMark(m)}`;
           return [label, ...hints, said(m)].join('\n');
         };
-        const blocks = groups.map(({ key, members: list }) => {
+        const blocks = groups.map(({ key, shown: list }) => {
           const title = key ? (en ? `in the floor of ${named(key)}` : `${named(key)} 那一楼`) : (en ? 'main line' : '主线');
           return `[${en ? `For you · ${title}` : `给你的消息 · ${title}`}]\n${list.map((m) => (mine.has(m.id) ? item(m) : anchor(m))).join('\n\n')}`;
         });

@@ -1304,7 +1304,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   assert.deepEqual([inFloor.thread, inFloor.to], [asked.id, [b.id]], 'woken in the floor, ann answers in the floor');
   assert.equal(reply(inFloor.id).thread, asked.id, 'and so does bob, whom her answer there woke');
   const told = t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id)!.inputText;
-  assert.match(told, new RegExp(`\\[给你的消息 · .* 的 ${asked.id} 那一楼\\]\\n↳ Ann \\(${first.id} · ${asked.id}\\) [^\\n]+\\n\\n① [^\\n]*引用了你的消息（${under.message.id}，回复 Ann 的 ${first.id}`));
+  assert.match(told, new RegExp(`\\[给你的消息 · .* 的 ${asked.id} 那一楼\\]\\n↳ Ann \\(${first.id} · ${asked.id}\\) [^\\n]+\\n\\n① [^\\n]*回复了你的消息（${under.message.id}，回复 Ann 的 ${first.id}`));
 
   // A floor is flat: under a message that is in one is in the same one.
   assert.equal(t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 再问`, replyTo: inFloor.id }).message.thread, asked.id);

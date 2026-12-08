@@ -83,7 +83,7 @@ test('the relation shown is what the structure says: a hand-over from another to
   const me = t.members.owner().name;
   assert.ok(text.includes(`① ${me} 从「来源主题」交给你（${handed.id}）`), text);
   assert.ok(text.includes(`② ${me} 找你（${sameTopic.id}）`), 'a reference inside this topic is not a hand-over');
-  assert.ok(text.includes(`③ ${me} 引用了你的消息（${answer.id}，回复 Ann 的 ${mine.id}）`));
+  assert.ok(text.includes(`③ ${me} 回复了你的消息（${answer.id}，回复 Ann 的 ${mine.id}）`));
   assert.match(text, /\[本批 3 条给你\] 默认回复落在主线。/);
   for (const m of [handed, sameTopic, answer]) assert.ok(text.includes(`post_message(replyTo: ${m.id})`));
   assert.equal(text.match(/NO_REPLY/g)?.length, 1);
@@ -101,6 +101,15 @@ test('appended input lists only the new items, and English reads the same way', 
   assert.ok(appended.includes(`① ${t.members.owner().name} asks you (${one.id})\nReply separately: post_message(replyTo: ${one.id})`), appended);
   assert.ok(appended.split('[Background: only to know, no reply needed]')[1]!.includes(`→Bob ${t.members.owner().name} (${aside.id}`), 'what neither item needs is background, with whom it was for');
   assert.doesNotMatch(appended, /answers this batch/, 'an append keeps the running turn’s reply');
+  await t.close();
+});
+
+test('the omitted-messages hint starts on its own line under the English background header', async () => {
+  const { t, ann, owner, say, turn } = await scene();
+  t.host.runtime.get('i18n').setLang('en');
+  const ask = say({ from: owner, to: [ann.id], content: 'please handle this' });
+  const text = await turn({ messages: [ask], addressed: [ask], skipped: { count: 3, from: 4, to: 6 } });
+  assert.match(text, /\[Background: only to know, no reply needed\]\n\(3 other message\(s\) omitted: seq 4–6, not addressed to you\./, text);
   await t.close();
 });
 
