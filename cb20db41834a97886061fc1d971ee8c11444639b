@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxe31iyef56b699c",
+  "plan": "plan_mxe14vas70da222c",
+  "commit": "ab9d9a174e7fa5bae7d67280acc90e0ce35e8092",
+  "intent": "28749ea1c945881a14844276",
+  "via": "quorum",
+  "approvedBy": "mem_mwusjb570daf3894",
+  "signers": [
+    {
+      "by": "mem_mwusjb570daf3894",
+      "at": 1796697502249,
+      "turnId": "turn_mxe31jci200f2301",
+      "approved": true,
+      "text": "已独立复核 ab9d9a17。输入框 # 的主题列表抽成了共用的 VM.hlTopicPicker，用量筛选的主题条件通过 label-search 的 picker 使用同一份目录，支持分层浏览和左右方向键；「当前主题」「当前主题及子主题」放在根层快捷项。条件类型统一了前导图标，弹层选项改用 popEntry。没有改动核心代码。我把它合到最新 main@7fa63ec 上复跑：类型检查通过，宿主测试 1,427 项通过、跳过 1 项，SDK 测试 8 项通过。",
+      "values": {
+        "tests": "passed",
+        "highlight": "两处主题选择共用同一个视图模型 hlTopicPicker，筛选器通过通用的 picker 和 shortcuts 口径接入，没有另写一套。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1428",
+    "ℹ pass 1427",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
