@@ -199,6 +199,8 @@ PDL 引擎已有的机制（PR #1982，`pdl/engine/pdl.js`）：
 - 目录声明如 `console: console/`，指向包内的 `pdl.json` 与可选的 `view.mjs`。完整接口按需传递模块，浏览器在 `plugin:<id>/` 命名空间绑定模块提供的视图模型、动作、表单事件和 `conditions` 谓词。视图控件和工具条入口都可用 `when: "plugin:<id>/<条件名>"` 跟随插件状态。卸载时取消请求、撤回绑定并调用模块的 `dispose`。
 - 带模型目录的插件可用控制台组件 `modelInstallDialog` 展示设备环境、推荐选项和可选的自定义型号。组件负责选择与确认，插件提供候选模型、默认选择与安装操作。
 - `pdl.json` 用 `provides` 声明伴随模块登记的可选能力。成员表单读取凭据时，只加载声明了 `memberCredentials` 的片段。
+- `nav.settings` 是普通入口插槽；插件 insert 可向设置导航加入路由页。
+- `member.edit.fields` 是普通 source-list 插槽；来源声明 `vm` 后，成员编辑框以该框稳定的 `{ member }` 上下文调用它取得稳定的可变字段数组，字段可带 `save(value)`，父级成员保存成功后只写已改字段，成功写入更新 `original`，插件卸下来源撤出且不单独注册保存路径。
 - 控制台片段可用 `documentTools` 声明同源模块、选区动作及支持的引用类型。阅读、文件树和内置产物查看器提供当前文档的来源、范围定位、回跳和事件流。查看器在读取原文前，请已登记的模块按引用编号提供当前来源和定位。模块在离开文档、停用插件或更换版本时撤下。
 
 `list`、`tree`、`stream` 与 `ticks` 统一经引擎行级单元机制（`engine/units.js`）依据稳定键复用节点，行读取的依赖变化时可单独重算；需要首屏分批的列表通过 `progressive` 选项启用键级渐进补齐。声明式请求返回含唯一 `id` 的数组时，控制台自动登记各行的变更。视图模型也可用 `pdlKeyedList(keys, readItem)` 懒读各行，`readItem` 依赖的数据必须经 `pdlKeyed` 通知变更或已登记为可比较的读取。普通数组继续由视图模型比较兜底。新增键级来源的浏览器验收开启 `pdlUnitsVerify(true)`，逐行核对已挂载数据。Dex (@codex) / Pollux (@agy)

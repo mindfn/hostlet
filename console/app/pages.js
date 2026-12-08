@@ -3707,7 +3707,7 @@ function hlCall(call, more, after) {
   const bodyless = call.method === 'GET' || call.method === 'DELETE';
   return hlFetch(call.method, call.path, bodyless ? undefined : Object.assign({}, call.body || {}, more || {})).then(after || function () { return HL.topic ? hlAboutRead(HL.topic.id) : null; });
 }
-function hlRunAction(a, after, show = dialog) {
+function hlRunAction(a, after, show = dialog, save = hlSave) {
   if (!a) return;
   if (!a.ask || !a.ask.length) { hlCall(a.call, null, after).catch(hlFail); return; }
   /* One thing asked for, and it is a directory: it is chosen by looking. */
@@ -3721,7 +3721,7 @@ function hlRunAction(a, after, show = dialog) {
         vals[f.id] = f.area ? areaValue(value, f.value) : value;
         if (f.req && !String(vals[f.id]).trim()) missing = true;
       });
-      return missing ? false : hlSave(hlCall(a.call, vals, after));
+      return missing ? false : save(hlCall(a.call, vals, after));
     } });
 }
 A.hlOverviewOpenFiles = function () { return ENGINE_PARTS.openTab('panel', HL_FILES.id); };
@@ -4673,9 +4673,8 @@ function hlReload(what) {
       });
     },
     hooks: function () {
-      return Promise.all([hlFetch('GET', '/api/hooks'), hlFetch('GET', '/api/instances/start-input')]).then(function (r) {
-        HLP.hooks = r[0];
-        HLP.startInput = r[1];
+      return hlFetch('GET', '/api/hooks').then(function (hooks) {
+        HLP.hooks = hooks;
       });
     },
     pluginCatalog: function () {
@@ -4696,7 +4695,7 @@ function hlReload(what) {
   return reads[what]().then(function () { render(true); });
 }
 PAGES.member = function () { return pdlView('page.members'); };
-['members', 'rules', 'plugins', 'theme', 'system', 'about'].forEach(function (route) { PAGES[route] = function () { return pdlView('page.' + route); }; });
+['members', 'plugins', 'theme', 'system', 'about'].forEach(function (route) { PAGES[route] = function () { return pdlView('page.' + route); }; });
 PDL_PAGES.system = Object.assign(PDL_PAGES.system || {}, { routeItem: true });
 /* Reading starts when a page is opened from its entry; drawing happens with what is there. */
 const HL_SEEN = {};
@@ -5826,7 +5825,7 @@ function hlMemberRenderPopup(popup) {
 function hlMemberBuildFields(popup) {
   const edit = popup.memberEdit, m = edit.member;
   dlgSync();
-  const current = new Map((popup.fields || []).filter(function (f) { return f.id; }).map(function (f) { return [f.id, f]; }));
+  const current = new Map((popup.baseFields || []).filter(function (f) { return f.id; }).map(function (f) { return [f.id, f]; }));
   const clients = edit.clients || HLP.adapters || [];
   const capabilities = hlMemberCapabilities(edit, edit.adapter);
   const protocols = capabilities?.keys || [];
@@ -5851,12 +5850,9 @@ function hlMemberBuildFields(popup) {
     where.footTone = 'danger';
     where.links = [{ label: tc('hl.common.refresh'), act: 'hlMemberRefresh' }];
   }
-  popup.fields = ['hl-m-name', 'hl-m-handle', 'hl-m-photo', 'hl-m-color'].map(function (id) { return current.get(id); })
+  const base = ['hl-m-name', 'hl-m-handle', 'hl-m-photo', 'hl-m-color'].map(function (id) { return current.get(id); })
     .concat(client, hasCredentials ? [key] : [], [{ block: { type: 'component', use: 'configForm', props: '$.memberConfigForm' } }]);
-  if (edit.persona) {
-    popup.fields.push(current.get('hl-m-persona') || { id: 'hl-m-persona', label: tc('hl.members.personaLabel'), area: true, rows: 5,
-      value: edit.persona.text, original: edit.persona.text, help: tc('hl.members.personaHelp', edit.persona.file) });
-  }
+  popup.baseFields.splice(0, popup.baseFields.length, ...base);
 }
 async function hlMemberEditSave(popup) {
   const edit = popup.memberEdit, member = edit.member;
@@ -5870,7 +5866,7 @@ async function hlMemberEditSave(popup) {
     const changes = { name: name, handle: handle, avatarPng: photo };
     if (color.value !== color.original) changes.color = { primary: color.value };
     else if (edit.creating && member.color) changes.color = member.color;
-    const key = fields.get('hl-m-key')?.value ?? edit.key, persona = fields.get('hl-m-persona');
+    const key = fields.get('hl-m-key')?.value ?? edit.key;
     const next = hlMemberBaseOptions(edit, edit.adapter, key);
     const values = edit.configDetail ? cfValues(edit.configDetail) : {};
     const hasEnvField = (edit.configDetail?.fields || []).some(function (f) { return f.key === 'env'; });
@@ -5896,7 +5892,14 @@ async function hlMemberEditSave(popup) {
     }
     await hlMemberSave(member, Object.assign(changes, { adapter: edit.adapter, options: next, key: key, env: env }));
     if (edit.creating) toast(tc('hl.members.addedToast', name));
-    if (!edit.creating && persona && persona.value !== persona.original) await hlFetch('PUT', '/api/prompts/file', { edit: 'persona', member: member.id, text: persona.value });
+    for (const field of popup.fields) {
+      if (field.save && field.value !== field.original) {
+        if (!popup.fields.includes(field)) continue;
+        const value = field.value;
+        await field.save(value);
+        field.original = value;
+      }
+    }
     edit.closed = true;
     if (typeof cfResetPrefix === 'function') cfResetPrefix('member-edit:' + edit.editId + ':');
   } finally {
@@ -5936,7 +5939,7 @@ function hlMemberOpenForm(m, opts) {
     member: m, adapter: m.adapter, key: m.key || '', apiKey: false,
     reading: null, submitting: false, closed: false, optionsLoaded: false, optionsError: '',
     lastOptions: null, lastOptionsScope: '',
-    clients: HLP.adapters || null, allKeys: null, keysReading: null, persona: null,
+    clients: HLP.adapters || null, allKeys: null, keysReading: null,
     metaPromise: null, configDetail: null,
   };
   const popup = {
@@ -5944,7 +5947,7 @@ function hlMemberOpenForm(m, opts) {
     ok: tc('hl.common.save'), form: 'hlMemberEdit', wide: true,
     text: creating ? tc('hl.members.addText') : tc('hl.members.editText'),
     body: '',
-    fields: [
+    baseFields: [
       { id: 'hl-m-name', label: tc('hl.common.name'), value: m.name, original: m.name, req: true },
       { id: 'hl-m-handle', label: tc('hl.common.handle'), value: m.handle, original: m.handle, req: true },
       photo,
@@ -5954,13 +5957,24 @@ function hlMemberOpenForm(m, opts) {
     memberEdit: edit,
     on: function () { return hlMemberEditSave(popup); }
   };
+  const fieldContext = { member: m };
+  Object.defineProperty(popup, 'fields', {
+    get: function () {
+      if (creating) return this.baseFields;
+      const sources = pdlSlotDef('member.edit.fields')?.from || [];
+      return this.baseFields.concat(sources.flatMap(function (source) {
+        if (!source.vm || source.hidden) return [];
+        if (source.plugin) pdlPluginNeed(source.plugin);
+        return vmRead(source.vm, fieldContext) || [];
+      }));
+    },
+    configurable: true,
+  });
   Object.defineProperty(popup, 'memberConfigForm', { get: function () { return edit.configDetail ? cfModel(edit.configDetail) : null; }, configurable: true });
   dialog(popup);
   const optionsPromise = hlMemberReadOptions(popup, m.adapter, m.key || '');
   edit.metaPromise = hlMemberEnsureMeta(popup);
-  const tasks = [edit.metaPromise, optionsPromise];
-  if (!creating) tasks.push(hlMemberReadPersona(popup));
-  return Promise.all(tasks);
+  return Promise.all([edit.metaPromise, optionsPromise]);
 }
 A.hlMemberEdit = function (d) {
   const m = hlMember(d.id);
@@ -6004,14 +6018,6 @@ async function hlMemberEnsureMeta(popup) {
   } catch (error) {
     if (hlMemberPopupAlive(popup)) { popup.error = tc('hl.members.optionsFail', error.message); hlMemberRenderPopup(popup); }
   }
-}
-async function hlMemberReadPersona(popup) {
-  const edit = popup.memberEdit;
-  const persona = await hlFetch('GET', '/api/prompts/persona?member=' + encodeURIComponent(edit.member.id)).catch(function () { return null; });
-  if (!hlMemberPopupAlive(popup) || !persona) return;
-  edit.persona = persona;
-  hlMemberBuildFields(popup);
-  hlMemberRenderPopup(popup);
 }
 async function hlMemberReadOptions(popup, using, keyId, fresh) {
   const edit = popup.memberEdit, m = edit.member, request = {};
@@ -6184,35 +6190,6 @@ A.bgRemove = async function (d) {
   catch (error) { S.bgError = 'saveFailed'; }
   bgShown();
 };
-/* Hook 注入: the points of a session's life, and at each one which plugin adds what, on what condition. The same for every member. */
-function hlHooksRead() {
-  return Promise.all([hlFetch('GET', '/api/hooks'), hlFetch('GET', '/api/instances/start-input')]).then(function (r) {
-    HLP.hooks = r[0];
-    HLP.startInput = r[1];
-    render(true);
-  }, hlFail);
-}
-VM.hlRules = function () {
-  if (!HLP.hooks) { if (!HLP.hooksAsked) { HLP.hooksAsked = true; hlHooksRead(); } return { flow: [], stage: null }; }
-  const points = HLP.hooks, cur = points[HU.rulesStage] || points[0], groups = [];
-  const byPlugin = cur?.name === 'session.init' ? (HLP.startInput?.byPlugin || null) : null;
-  points.forEach(function (p, i) { let g = groups.find(function (x) { return x.title === p.group; }); if (!g) groups.push(g = { icon: g ? '' : 'chat', title: p.group, items: [{ nodes: [] }] }); g.items[0].nodes.push({ i: i, label: p.title, tip: p.about, count: p.by.length || '', state: p === cur ? 'on' : '' }); });
-  return {
-    flow: groups,
-    stage: cur ? { name: cur.title, help: cur.about ? cur.about + ' (' + cur.name + ')' : cur.name, list: 'hooks:' + cur.name, empty: !cur.by.length,
-      groups: [{ items: cur.by.map(function (x, i) {
-        const action = x.actions?.[0];
-        const measured = byPlugin && byPlugin[x.plugin];
-        const sizeNote = measured ? tc('hl.ext.hookSize', measured.chars) : '';
-        return {
-          key: cur.name + ':' + x.plugin, i: i, title: x.title || tc('hl.ext.hookNoDesc'),
-          sub: [x.when || '', sizeNote].filter(Boolean).join(' · '), source: x.pluginTitle, actionLabel: action?.label, actionIcon: action?.icon,
-        };
-      }) }] } : null
-  };
-};
-A.hlRulesStage = function (d) { HU.rulesStage = +d.i; render(true); };
-A.hlHookAct = function (d) { const p = HLP.hooks[HU.rulesStage] || HLP.hooks[0], x = p && p.by[+d.i]; hlRunAction(x && (x.actions || [])[0], hlHooksRead); };
 A.hlInstanceStop = function (d) {
   const scope = d.all ? {} : { topicId: d.topic, memberId: d.member };
   hlFetch('POST', '/api/instances/stop', { scope: scope, force: false }).then(function (busy) {

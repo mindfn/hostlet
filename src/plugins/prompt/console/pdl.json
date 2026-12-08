@@ -1,0 +1,127 @@
+{
+ "views": {
+  "prompt.rules": {
+   "vm": "plugin:prompt/rules",
+   "page": true,
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:prompt.title",
+     "help": "t:prompt.pageHelp"
+    },
+    {
+     "type": "section",
+     "blocks": [
+      {
+       "type": "steps",
+       "variant": "flow",
+       "from": "$.flow",
+       "act": "plugin:prompt/stage"
+      },
+      {
+       "type": "label",
+       "text": "$.stage.name",
+       "help": "$.stage.help",
+       "when": "$.stage"
+      },
+      {
+       "type": "empty",
+       "text": "t:prompt.empty",
+       "when": "$.stage.empty"
+      },
+      {
+       "type": "list",
+       "id": "$.stage.list",
+       "groups": "$.stage.groups",
+       "when": "$.stage",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cols": [
+         {
+          "v": "@source",
+          "w": "auto"
+         },
+         {
+          "control": {
+           "type": "button",
+           "label": "@actionLabel",
+           "act": "plugin:prompt/hookAction",
+           "args": {
+            "i": "@i"
+           }
+          },
+          "w": "ctl",
+          "when": [
+           "@actionLabel",
+           "!@actionIcon"
+          ]
+         }
+        ],
+        "acts": [
+         {
+          "when": "@actionIcon",
+          "label": "@actionLabel",
+          "icon": "@actionIcon",
+          "act": "plugin:prompt/hookAction",
+          "args": {
+           "i": "@i"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "route": "rules",
+   "space": "settings"
+  }
+ },
+ "inserts": [
+  {
+   "id": "rules",
+   "anchor": "nav.settings",
+   "at": "inside",
+   "after": "theme",
+   "node": {
+    "title": "t:prompt.title",
+    "icon": "rules",
+    "open": {
+     "page": "rules"
+    }
+   }
+  },
+  {
+   "id": "persona",
+   "anchor": "member.edit.fields",
+   "at": "inside",
+   "part": "from",
+   "node": {
+    "vm": "plugin:prompt/personaFields"
+   }
+  }
+ ],
+ "i18n": {
+  "zh": {
+   "title": "Hook 注入",
+   "pageHelp": "成员的上下文里有什么，都是在一段会话的这几个节点上由插件加进去的。点一个节点，看这个节点上有哪些插件、各加了什么、什么条件。对所有成员都一样；拿到之后具体怎么用，是各个客户端适配器的事。",
+   "empty": "这个节点上现在没有插件。",
+   "hookSize": "最近观测：{0} 字符",
+   "hookNoDesc": "（这个插件没有说明它在这里加了什么）",
+   "personaLabel": "人设",
+   "personaHelp": "只有这个成员在每段会话开头会收到：它的角色、说话方式、要守的规矩。保存后新开始的会话生效。文件：{0}"
+  },
+  "en": {
+   "title": "Hook Injection",
+   "pageHelp": "Everything injected into a member’s context comes from plugins at these session lifecycle hooks. Click a stage to inspect which plugins contribute and under what conditions.",
+   "empty": "No plugins are attached to this hook stage.",
+   "hookSize": "Last measured: {0} chars",
+   "hookNoDesc": "(this plugin did not describe what it adds here)",
+   "personaLabel": "Persona",
+   "personaHelp": "Sent only to this member at session start: role, style, and rules. Takes effect on new sessions. File: {0}"
+  }
+ }
+}

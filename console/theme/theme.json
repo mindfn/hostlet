@@ -586,7 +586,6 @@
      "s001": " · 只读参考 · 原位置 ",
      "s002": " 暂不可用。",
      "s003": "15（默认）",
-     "s005": "Hook 注入",
      "s006": "http://localhost:5173 或项目目录里的 index.html",
      "s008": "不再由这个主题自己定：跟随上级主题，上级也没说就用默认",
      "s009": "不带这个文件",
@@ -680,7 +679,6 @@
      "s101": "彻底删除",
      "s102": "恢复",
      "s103": "成员",
-     "s104": "成员的上下文里有什么，都是在一段会话的这几个节点上由插件加进去的。点一个节点，看这个节点上有哪些插件、各加了什么、什么条件。对所有成员都一样；拿到之后具体怎么用，是各个客户端适配器的事。",
      "s105": "我",
      "s106": "打开 view.json",
      "s107": "打开工作台",
@@ -790,7 +788,6 @@
      "s214": "这个主题的文件",
      "s215": "这个主题里正在跑的、后台的和结束的回合",
      "s216": "这个工具没有参数。",
-     "s217": "这个节点上现在没有插件。",
      "s218": "这里还没有东西。",
      "s219": "退出整页",
      "s221": "选了谁，就只有他们能在这个主题里干活，打 @ 时也只出现他们。一个都不选就是不限制。",
@@ -1198,8 +1195,6 @@
      "modelsListedKey": "这条密钥的 models 接口列出了 {0} 个",
      "modelsListedClient": "客户端列出了 {0} 个",
      "modelPlaceholder": "输入模型 ID",
-     "personaLabel": "人设",
-     "personaHelp": "只有这个成员在每段会话开头会收到：它的角色、说话方式、要守的规矩。保存后新开始的会话生效。文件：{0}",
      "editText": "改了选项后，展开成员行结束对应实例，下次拉起时生效。",
      "errNeedModel": "用密钥接入要填写模型 ID。",
      "invalidWindow": "上下文窗口应填写正整数，或留空沿用客户端默认。",
@@ -1577,8 +1572,6 @@
      "restoreBuiltin": "切回随包版",
      "restoreBuiltinTitle": "将「{0}」切回随包版？",
      "restoreBuiltinText": "移除覆盖代码并加载随包版本，保留配置、密钥和主题。",
-     "hookNoDesc": "（这个插件没有说明它在这里加了什么）",
-     "hookSize": "最近观测：{0} 字符",
      "disablePluginTitle": "关掉「{0}」？"
     },
     "keys": {
@@ -2181,7 +2174,6 @@
      "s001": " · Read-only reference · Original path ",
      "s002": " is currently unavailable.",
      "s003": "15 (Default)",
-     "s005": "Hook Injection",
      "s006": "http://localhost:5173 or index.html in the project directory",
      "s008": "Stop overriding on this topic: inherit from parent topic, or fall back to default",
      "s009": "Remove file",
@@ -2275,7 +2267,6 @@
      "s101": "Delete permanently",
      "s102": "Restore",
      "s103": "Members",
-     "s104": "Everything injected into a member’s context comes from plugins at these session lifecycle hooks. Click a stage to inspect which plugins contribute and under what conditions.",
      "s105": "Me",
      "s106": "Open view.json",
      "s107": "Open workbench",
@@ -2385,7 +2376,6 @@
      "s214": "Files in this topic and its referenced directories",
      "s215": "Active, background, and finished turns in this topic",
      "s216": "This tool takes no parameters.",
-     "s217": "No plugins are attached to this hook stage.",
      "s218": "Nothing here yet.",
      "s219": "Exit full width",
      "s221": "Only selected members can work in this topic and appear in @ mentions. Leave empty to allow everyone.",
@@ -2793,8 +2783,6 @@
      "modelsListedKey": "{0} models listed by this key’s endpoint",
      "modelsListedClient": "{0} models listed by client",
      "modelPlaceholder": "Enter a model ID",
-     "personaLabel": "Persona",
-     "personaHelp": "Sent only to this member at session start: role, style, and rules. Takes effect on new sessions. File: {0}",
      "editText": "After changing options, expand the member row and stop its instance to apply on next launch.",
      "errNeedModel": "Enter a model ID when using an API key.",
      "invalidWindow": "Enter a positive whole number, or leave blank to use the client default.",
@@ -3172,8 +3160,6 @@
      "restoreBuiltin": "Switch to bundled version",
      "restoreBuiltinTitle": "Switch \"{0}\" to the bundled version?",
      "restoreBuiltinText": "Remove the override and load the bundled version. Settings, secrets, and topics are kept.",
-     "hookNoDesc": "(this plugin did not describe what it adds here)",
-     "hookSize": "Last measured: {0} chars",
      "disablePluginTitle": "Disable \"{0}\"?"
     },
     "keys": {
@@ -3962,14 +3948,6 @@
       }
      },
      {
-      "id": "rules",
-      "title": "t:hl.pdl.s005",
-      "icon": "rules",
-      "open": {
-       "page": "rules"
-      }
-     },
-     {
       "id": "ext",
       "title": "t:hl.pdl.s110",
       "icon": "puzzle",
@@ -4133,6 +4111,9 @@
     "cardinality": "keyed",
     "label": "t:hl.pdl.s043",
     "scope": "page"
+   },
+   "member.edit.fields": {
+    "from": []
    }
   },
   "views": {
@@ -5674,83 +5655,6 @@
           {
            "v": "@value",
            "w": "auto"
-          }
-         ]
-        }
-       }
-      ]
-     }
-    ]
-   },
-   "page.rules": {
-    "vm": "hlRules",
-    "page": true,
-    "blocks": [
-     {
-      "type": "head",
-      "title": "t:hl.pdl.s005",
-      "help": "t:hl.pdl.s104"
-     },
-     {
-      "type": "section",
-      "blocks": [
-       {
-        "type": "steps",
-        "variant": "flow",
-        "from": "$.flow",
-        "act": "hlRulesStage"
-       },
-       {
-        "type": "label",
-        "text": "$.stage.name",
-        "help": "$.stage.help",
-        "when": "$.stage"
-       },
-       {
-        "type": "empty",
-        "text": "t:hl.pdl.s217",
-        "when": "$.stage.empty"
-       },
-       {
-        "type": "list",
-        "id": "$.stage.list",
-        "groups": "$.stage.groups",
-        "when": "$.stage",
-        "row": {
-         "layout": "two",
-         "key": "@key",
-         "title": "@title",
-         "sub": "@sub",
-         "cols": [
-          {
-           "v": "@source",
-           "w": "auto"
-          },
-          {
-           "control": {
-            "type": "button",
-            "label": "@actionLabel",
-            "act": "hlHookAct",
-            "args": {
-             "i": "@i"
-            }
-           },
-           "w": "ctl",
-           "when": [
-            "@actionLabel",
-            "!@actionIcon"
-           ]
-          }
-         ],
-         "acts": [
-          {
-           "when": "@actionIcon",
-           "label": "@actionLabel",
-           "icon": "@actionIcon",
-           "act": "hlHookAct",
-           "args": {
-            "i": "@i"
-           }
           }
          ]
         }

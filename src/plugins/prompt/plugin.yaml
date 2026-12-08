@@ -1,5 +1,6 @@
 pluginId: prompt
 foundation: true
+console: console/
 configuration:
   - key: floorWarnAt
     kind: number

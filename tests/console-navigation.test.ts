@@ -10,6 +10,7 @@ import * as mentionSyntax from '../console/sdk-browser/mentions.mjs';
 const read = (path: string) => readFileSync(new URL('../console/' + path, import.meta.url), 'utf8');
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
 const { pdl, i18n: themeI18n } = JSON.parse(read('theme/theme.json'));
+const promptPdl = JSON.parse(readPlugin('prompt/console/pdl.json'));
 const pdlSource = JSON.parse(JSON.stringify(pdl));
 const tZh = (v: unknown): unknown => {
   if (typeof v !== 'string' || !v.startsWith('t:')) return v;
@@ -94,7 +95,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>()) {
     Object.assign(PDL_LAYOUT, pdl.layout);
     Object.assign(PDL_SPACES, pdl.spaces);
     Object.assign(PDL_PAGES, pdl.pages);
-    Object.assign(PDL_SLOTS, JSON.parse(JSON.stringify({ 'nav.workspace': pdl.slots['nav.workspace'], 'nav.settings': pdl.slots['nav.settings'], 'ext.kinds': pdl.slots['ext.kinds'] })));
+    Object.assign(PDL_SLOTS, JSON.parse(JSON.stringify({ 'nav.workspace': pdl.slots['nav.workspace'], 'nav.settings': pdl.slots['nav.settings'], 'ext.kinds': pdl.slots['ext.kinds'], 'member.edit.fields': pdl.slots['member.edit.fields'] })));
     ['chat', 'system', 'plans', 'plugins', 'member'].forEach((route) => PAGES[route] = () => {});
     PLUG_ROUTES.set('plans', { space: 'workspace', item: true });
     if (!${withTopicViews}) ENGINE_PARTS.addressParam = (route, args) => route === 'chat' ? 'top_here' : args.p;
@@ -126,7 +127,6 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string) {
   nav.load('pdl/engine/pdl-doc.js');
   let mounted = consolePluginMounts.get(nav);
   if (!mounted) consolePluginMounts.set(nav, mounted = new Map());
-  const isNew = !mounted.has(id);
   mounted.set(id, {
     fragment: readPlugin(id + '/console/pdl.json'),
     factory: `(() => {\n${readPlugin(id + '/console/view.mjs').replace(/^export function /gm, 'function ').replace('export default ', 'return ')}\n})()`,
@@ -137,7 +137,7 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string) {
     const plugin = mounted.get(name)!;
     return `${JSON.stringify(name)}: Object.assign({ revision: 'test' }, ${plugin.fragment})`;
   }).join(',');
-  const binding = isNew ? `hlPluginBind(${JSON.stringify(id)}, PLUG_INDEX.get(${JSON.stringify(id)}), { default: (${mounted.get(id)!.factory}) });` : '';
+  const binding = `if (!PLUG_INDEX.get(${JSON.stringify(id)})?.ui) hlPluginBind(${JSON.stringify(id)}, PLUG_INDEX.get(${JSON.stringify(id)}), { default: (${mounted.get(id)!.factory}) });`;
   const loaded = ids.map((name) => `PDL_PLUGIN_LOADED[${JSON.stringify(name)}] = Promise.resolve();`).join('\n');
   nav.run(`
     ENGINE_PARTS.pluginLoad = () => Promise.resolve({});
@@ -456,6 +456,7 @@ test('config forms clear stored secrets and preserve member model linkages', () 
 test('member edit opens immediately, loads options asynchronously, preserves drafts, handles account races and saves while loading', async () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');
+  mountConsolePlugin(nav, 'prompt');
   nav.run(`
     render = () => {};
     markDirty = () => {};
@@ -668,6 +669,7 @@ test('member edit scopes retries to current account and settles credentials and 
 test('member edit keeps draft and settles in-flight options when persona save fails after member save', async () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');
+  mountConsolePlugin(nav, 'prompt');
   nav.run(`
     render = () => {};
     markDirty = () => {};
@@ -739,6 +741,147 @@ test('member edit keeps draft and settles in-flight options when persona save fa
   assert.equal(saved[1]!.options.model, 'private/with-persona');
   assert.equal(nav.run('globalThis.__personaCalls'), 2);
   assert.equal(nav.run("CF_STATES.has('member-edit:m_persona:devin')"), false);
+});
+
+
+test('prompt persona field saves once, disappears while disabled, and never crosses dialogs', async () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  mountConsolePlugin(nav, 'prompt');
+  nav.run(`
+    render = () => {
+      if (S.dialog?.fields?.some((f) => f.id === 'hl-m-persona') && globalThis.__shownResolve) {
+        const resolve = globalThis.__shownResolve;
+        globalThis.__shownResolve = null;
+        resolve(true);
+      }
+    };
+    markDirty = () => {};
+    hlEnsure = () => {};
+    getComputedStyle = () => ({ getPropertyValue: () => '#aabbcc' });
+    document.documentElement = {};
+    dialog = (spec) => { S.dialog = spec; };
+    HL.members = [
+      { id: 'm_a', kind: 'agent', name: 'A', handle: 'a', adapter: 'devin', key: '', enabled: true, options: {}, env: {} },
+      { id: 'm_b', kind: 'agent', name: 'B', handle: 'b', adapter: 'devin', key: '', enabled: true, options: {}, env: {} },
+    ];
+    HLP.adapters = [{ name: 'devin', title: 'Devin', capabilities: { keys: [], account: true, command: 'devin acp' } }];
+    ENGINE_PARTS.memberCredentials = async () => [];
+    globalThis.__personaReads = [];
+    globalThis.__personaPuts = [];
+    globalThis.__memberPosts = [];
+    globalThis.__shown = () => new Promise((resolve) => { globalThis.__shownResolve = resolve; });
+    hlFetch = (method, path, body) => {
+      if (method === 'GET' && path.startsWith('/api/prompts/persona')) {
+        return new Promise((resolve) => globalThis.__personaReads.push({ path, resolve }));
+      }
+      if (method === 'GET' && path.startsWith('/api/adapters/devin/options')) return Promise.resolve([]);
+      if (method === 'POST' && path === '/api/members') {
+        globalThis.__memberPosts.push(body);
+        return Promise.resolve(body);
+      }
+      if (method === 'PUT' && path === '/api/prompts/file') {
+        globalThis.__personaPuts.push(body);
+        return Promise.resolve({ ok: true });
+      }
+      return Promise.resolve(null);
+    };
+  `);
+
+  // Create mode never reads persona because the projected fields are just the stable base list.
+  await nav.run("A.hlMemberAdd({ name: 'devin' })");
+  nav.run('S.dialog.fields');
+  assert.equal(nav.run('globalThis.__personaReads.length'), 0);
+  nav.run('S.dialog = null');
+
+  // Edit mode reads once, keeps the same mutable field object, and an unchanged CRLF value has no PUT.
+  nav.run("globalThis.__openA = A.hlMemberEdit({ id: 'm_a' })");
+  nav.run('S.dialog.fields');
+  assert.equal(nav.run('globalThis.__personaReads.length'), 1);
+  nav.run(`
+    globalThis.__shownA = globalThis.__shown();
+    globalThis.__personaReads[0].resolve({ text: 'alpha\\r\\nbeta\\r\\n', file: 'personas/a.md' });
+  `);
+  await nav.run('globalThis.__shownA');
+  assert.equal(nav.run("S.dialog.fields.filter((f) => f && f.id === 'hl-m-persona').length"), 1);
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona') === S.dialog.fields.find((f) => f.id === 'hl-m-persona')"), true);
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'alpha\r\nbeta\r\n');
+  assert.match(String(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').help")), /personas\/a\.md/);
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null);
+  assert.equal(nav.run('globalThis.__personaPuts.length'), 0);
+
+  // A dirty persona goes through the parent save path and its original is updated after a successful write.
+  nav.run("globalThis.__openA2 = A.hlMemberEdit({ id: 'm_a' })");
+  nav.run('S.dialog.fields');
+  assert.equal(nav.run('globalThis.__personaReads.length'), 2);
+  nav.run(`
+    globalThis.__shownA2 = globalThis.__shown();
+    globalThis.__personaReads[1].resolve({ text: 'alpha\\r\\nbeta\\r\\n', file: 'personas/a.md' });
+  `);
+  await nav.run('globalThis.__shownA2');
+  nav.run(`
+    globalThis.__fieldA = S.dialog.fields.find((f) => f.id === 'hl-m-persona');
+    globalThis.__fieldA.value = 'changed\\npersona\\n';
+  `);
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__personaPuts)')), [
+    { edit: 'persona', member: 'm_a', text: 'changed\npersona\n' },
+  ]);
+  assert.equal(nav.run('globalThis.__fieldA.original'), 'changed\npersona\n');
+
+  // Disabling the plugin removes the projected field from the open form, so its value cannot make a stale PUT.
+  nav.run("globalThis.__openA3 = A.hlMemberEdit({ id: 'm_a' })");
+  nav.run('S.dialog.fields');
+  assert.equal(nav.run('globalThis.__personaReads.length'), 3);
+  nav.run(`
+    globalThis.__shownA3 = globalThis.__shown();
+    globalThis.__personaReads[2].resolve({ text: 'before disable', file: 'personas/a.md' });
+  `);
+  await nav.run('globalThis.__shownA3');
+  nav.run(`
+    S.dialog.fields.find((f) => f.id === 'hl-m-persona').value = 'stale write';
+    hlPluginRemove('prompt');
+  `);
+  assert.equal(nav.run("S.dialog.fields.some((f) => f && f.id === 'hl-m-persona')"), false);
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('globalThis.__personaPuts.length'), 1);
+
+  // Re-enabling registers the ordinary slot source again and reads through the fresh module instance.
+  mountConsolePlugin(nav, 'prompt');
+  nav.run("globalThis.__openA4 = A.hlMemberEdit({ id: 'm_a' })");
+  nav.run('S.dialog.fields');
+  assert.equal(nav.run('globalThis.__personaReads.length'), 4);
+  nav.run(`
+    globalThis.__shownA4 = globalThis.__shown();
+    globalThis.__personaReads[3].resolve({ text: 'after enable', file: 'personas/a.md' });
+  `);
+  await nav.run('globalThis.__shownA4');
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'after enable');
+
+  // A late read for a closed dialog is kept with that dialog's context and never appears in the replacement form.
+  nav.run(`
+    S.dialog = null;
+    globalThis.__openLate = A.hlMemberEdit({ id: 'm_a' });
+    S.dialog.fields;
+  `);
+  assert.equal(nav.run('globalThis.__personaReads.length'), 5);
+  nav.run(`
+    S.dialog = null;
+    globalThis.__openB = A.hlMemberEdit({ id: 'm_b' });
+    S.dialog.fields;
+  `);
+  assert.equal(nav.run('globalThis.__personaReads.length'), 6);
+  nav.run(`
+    globalThis.__shownB = globalThis.__shown();
+    globalThis.__personaReads[4].resolve({ text: 'late a', file: 'personas/a.md' });
+  `);
+  await nav.run('Promise.resolve()');
+  assert.equal(nav.run("S.dialog.fields.some((f) => f && f.id === 'hl-m-persona')"), false);
+  nav.run("globalThis.__personaReads[5].resolve({ text: 'current b', file: 'personas/b.md' })");
+  await nav.run('globalThis.__shownB');
+  assert.equal(nav.run("S.dialog.fields.find((f) => f.id === 'hl-m-persona').value"), 'current b');
 });
 
 test('managed config fields save through their declared business operation', async () => {
@@ -3286,12 +3429,16 @@ test('member breadcrumbs use the actual opening conversation and a declared pare
   assert.deepEqual(nav.state(), ['settings', '#members', ['members']]);
 });
 
-test('the settings sidebar puts keys before appearance, extensions after hooks, and About last', () => {
+test('the settings sidebar keeps hook injection in the prompt fragment after appearance, extensions after it, and About last', () => {
   const nav = consoleNav(true);
   nav.run('render = () => {};');
   mountConsolePlugin(nav, 'keys');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
-    'members', 'plugin:keys/settings', 'theme', 'rules', 'ext', 'approvals', 'system', 'about',
+    'members', 'plugin:keys/settings', 'theme', 'ext', 'approvals', 'system', 'about',
+  ]);
+  mountConsolePlugin(nav, 'prompt');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
+    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'about',
   ]);
 });
 
@@ -3332,10 +3479,195 @@ test('About opens in settings and uses the running host version and localized pr
   assert.equal(nav.run('VM.hlHostAbout().version'), '1.2.4');
 });
 
-test('hook rows use the action icon or the text supplied by the plugin', () => {
+
+test('prompt rules reads coalesce direct and selected reads, and post-save reads supersede older pending reads', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {};');
+  mountConsolePlugin(nav, 'prompt');
+  nav.run(`
+    const baseHooks = [{ name: 'session.init', group: 'Session', title: 'Old', by: [
+      { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Touch', call: { method: 'POST', path: '/api/hooks/touch' } }] },
+    ] }];
+    globalThis.__hookReads = [];
+    globalThis.__inputReads = [];
+    globalThis.__postReads = [];
+    globalThis.__readWaiters = [];
+    globalThis.__whenReads = (count) => new Promise((resolve) => {
+      if (globalThis.__hookReads.length >= count) resolve(true);
+      else globalThis.__readWaiters.push({ count, resolve });
+    });
+    function noteRead() {
+      globalThis.__readWaiters = globalThis.__readWaiters.filter((waiter) => {
+        if (globalThis.__hookReads.length >= waiter.count) { waiter.resolve(true); return false; }
+        return true;
+      });
+    }
+    globalThis.__settleRead = (index, hooks) => {
+      globalThis.__inputReads[index]({ byPlugin: {} });
+      globalThis.__hookReads[index](hooks);
+    };
+    globalThis.__freshSeen = new Promise((resolve) => { globalThis.__freshResolve = resolve; });
+    render = () => {
+      const stage = VM['plugin:prompt/rules']().stage;
+      if (stage && stage.name === 'Fresh') globalThis.__freshResolve(true);
+    };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') return new Promise((resolve) => { globalThis.__hookReads.push(resolve); noteRead(); });
+      if (method === 'GET' && path === '/api/instances/start-input') return new Promise((resolve) => { globalThis.__inputReads.push(resolve); });
+      if (method === 'POST' && path === '/api/hooks/touch') return new Promise((resolve) => { globalThis.__postReads.push(resolve); });
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+  `);
+
+  // Direct view evaluation and route selection share the same in-flight pair.
+  nav.run("globalThis.__selected = Promise.resolve(PLUG_INDEX.get('prompt').ui.select('rules')); VM['plugin:prompt/rules']();");
+  assert.equal(nav.run('globalThis.__hookReads.length'), 1);
+  assert.equal(nav.run('globalThis.__inputReads.length'), 1);
+  nav.run('globalThis.__settleRead(0, baseHooks)');
+  await nav.run('globalThis.__selected');
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Old');
+
+  // A newer post-save read supersedes an older pending select read.
+  nav.run("globalThis.__older = PLUG_INDEX.get('prompt').ui.select('rules')");
+  await nav.run('globalThis.__whenReads(2)');
+  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
+  assert.equal(nav.run('globalThis.__postReads.length'), 1);
+  nav.run('globalThis.__postReads[0]({ ok: true })');
+  await nav.run('globalThis.__whenReads(3)');
+  const staleHooks = [{ name: 'session.init', group: 'Session', title: 'Stale', by: [] }];
+  const freshHooks = [{ name: 'session.init', group: 'Session', title: 'Fresh', by: [] }];
+  nav.run(`
+    globalThis.__settleRead(1, ${JSON.stringify(staleHooks)});
+    globalThis.__settleRead(2, ${JSON.stringify(freshHooks)});
+  `);
+  await nav.run('globalThis.__freshSeen');
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Fresh');
+});
+
+test('prompt rules read failure is not retried by redraws, while a fresh select recovers', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {};');
+  mountConsolePlugin(nav, 'prompt');
+  nav.run(`
+    globalThis.__hookReads = [];
+    globalThis.__inputReads = [];
+    globalThis.__hookAttempts = 0;
+    globalThis.__errors = [];
+    globalThis.__failFirst = true;
+    globalThis.__firstError = new Promise((resolve) => { globalThis.__errorSeen = resolve; });
+    hlFail = (error) => { globalThis.__errors.push(String(error && error.message || error)); globalThis.__errorSeen(true); };
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') {
+        globalThis.__hookAttempts++;
+        if (globalThis.__failFirst) return Promise.reject(new Error('hooks offline'));
+        return new Promise((resolve) => { globalThis.__hookReads.push(resolve); });
+      }
+      if (method === 'GET' && path === '/api/instances/start-input') {
+        if (globalThis.__failFirst) return Promise.reject(new Error('measurements offline'));
+        return new Promise((resolve) => { globalThis.__inputReads.push(resolve); });
+      }
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+  `);
+  nav.run("VM['plugin:prompt/rules'](); VM['plugin:prompt/rules'](); render();");
+  await nav.run('globalThis.__firstError');
+  assert.equal(nav.run('globalThis.__errors.length'), 1);
+  assert.equal(nav.run('globalThis.__hookAttempts'), 1, 'direct evaluation and redraw share one failed attempt');
+  assert.equal(nav.run('globalThis.__hookReads.length'), 0, 'the failed initial read does not reach the controlled recovery queue');
+  nav.run(`
+    globalThis.__failFirst = false;
+    globalThis.__recovered = PLUG_INDEX.get('prompt').ui.select('rules');
+  `);
+  assert.equal(nav.run('globalThis.__hookAttempts'), 2);
+  assert.equal(nav.run('globalThis.__hookReads.length'), 1);
+  nav.run(`
+    globalThis.__inputReads[0]({ byPlugin: {} });
+    globalThis.__hookReads[0]([{ name: 'session.init', group: 'Session', title: 'Recovered', by: [] }]);
+  `);
+  await nav.run('globalThis.__recovered');
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.name"), 'Recovered');
+  nav.run("VM['plugin:prompt/rules'](); render();");
+  assert.equal(nav.run('globalThis.__hookAttempts'), 2, 'a populated cache is not read again by redraws');
+  assert.equal(nav.run('globalThis.__hookReads.length'), 1);
+});
+
+test('unmounting prompt removes the rules route, nav insert, and plugin-owned dialog', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {};');
+  mountConsolePlugin(nav, 'prompt');
+  assert.equal(nav.run("Boolean(PDL_VIEWS['prompt.rules'])"), true);
+  assert.equal(nav.run("Boolean(PLUG_ROUTES.get('rules'))"), true);
+  assert.ok((JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string) as string[]).includes('plugin:prompt/rules'));
+  nav.run(`
+    const hooks = [{ name: 'session.init', group: 'Session', title: 'Start', by: [
+      { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true }] }] },
+    ] }];
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') return Promise.resolve(hooks);
+      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+  `);
+  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
+  assert.ok(nav.run('S.dialog'));
+  nav.run("hlPluginRemove('prompt')");
+  assert.equal(nav.run("Boolean(PDL_VIEWS['prompt.rules'])"), false);
+  assert.equal(nav.run("Boolean(PLUG_ROUTES.get('rules'))"), false);
+  assert.equal(nav.run('S.dialog'), null);
+  assert.ok(!(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string) as string[]).includes('plugin:prompt/rules'));
+});
+
+
+test('a deferred plugin hook save cannot close a replacement dialog or refresh after disposal', async () => {
+  const nav = consoleNav(true);
+  nav.run('render = () => {}; areaValue = (value) => value;');
+  mountConsolePlugin(nav, 'prompt');
+  nav.run(`
+    const hooks = [{ name: 'session.init', group: 'Session', title: 'Start', by: [
+      { plugin: 'prompt', pluginTitle: 'Prompt', title: 'Rules', actions: [{ label: 'Edit rules', ask: [{ id: 'text', area: true }], call: { method: 'POST', path: '/api/hooks/save' } }] },
+    ] }];
+    globalThis.__hookGets = 0;
+    globalThis.__posts = [];
+    globalThis.__postResolve = null;
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') {
+        globalThis.__hookGets++;
+        return Promise.resolve(hooks);
+      }
+      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      if (method === 'POST' && path === '/api/hooks/save') {
+        globalThis.__posts.push(path);
+        return new Promise((resolve) => { globalThis.__postResolve = resolve; });
+      }
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+  `);
+  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  nav.run("PLUG_INDEX.get('prompt').ui.actions.hookAction({ i: 0 })");
+  assert.ok(nav.run('S.dialog'));
+  nav.run('dialogSubmit()');
+  assert.ok(nav.run('S.dialog'), 'the original save dialog stays open while the deferred write is pending');
+  assert.equal(nav.run('globalThis.__posts.length'), 1);
+
+  nav.run(`
+    hlPluginRemove('prompt');
+    dialog({ title: 'Replacement popup', ok: 'OK', on: () => false });
+  `);
+  assert.equal(nav.run('S.dialog.title'), 'Replacement popup');
+  nav.run('globalThis.__postResolve({ ok: true })');
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(nav.run('S.dialog.title'), 'Replacement popup');
+  assert.equal(nav.run('S.dialog.error || \"\"'), '');
+  assert.equal(nav.run('globalThis.__hookGets'), 1, 'disposal prevents the post-save refresh read');
+  assert.equal(nav.run('globalThis.__posts.length'), 1, 'disposal initiates no further write');
+});
+
+test('hook rows use the action icon or the text supplied by the plugin', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js',
     'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
+  mountConsolePlugin(nav, 'prompt');
   const call = { method: 'GET', path: '/api/hooks' };
   const hooks = [{
     name: 'session.init', group: 'Session', title: 'Start',
@@ -3346,20 +3678,28 @@ test('hook rows use the action icon or the text supplied by the plugin', () => {
       { plugin: 'note', pluginTitle: 'Note', title: 'Hook note', when: 'On start' },
     ],
   }];
+  const startInput = { latest: null, byPlugin: { note: { plugin: 'note', chars: 1234, bytes: 2400, at: 1 } } };
   nav.run(`
-    HLP.hooks = ${JSON.stringify(hooks)};
-    HLP.startInput = { latest: null, byPlugin: { note: { plugin: 'note', chars: 1234, bytes: 2400, at: 1 } } };
-    const model = VM.hlRules();
-    const list = pdl.views['page.rules'].blocks[1].blocks.find(block => block.type === 'list');
+    const hooks = ${JSON.stringify(hooks)}, startInput = ${JSON.stringify(startInput)};
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') return Promise.resolve(hooks);
+      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve(startInput);
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+  `);
+  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  nav.run(`
+    const model = VM['plugin:prompt/rules']();
+    const list = PDL_VIEWS['prompt.rules'].blocks[1].blocks.find(block => block.type === 'list');
     const hookRow = i => pvRowHtml(list.row, model.stage.groups[0].items[i], model, model.stage.list);
   `);
   const edit = nav.run('hookRow(0)') as string;
-  assert.match(edit, /class="lr-acts"><button[^>]*data-act="hlHookAct"[^>]*data-i="0"[^>]*aria-label="Edit shared rules"[^>]*data-tip="Edit shared rules"[^>]*><svg[^>]*data-i="pen"/);
+  assert.match(edit, /class="lr-acts"><button[^>]*data-act="plugin:prompt\/hookAction"[^>]*data-i="0"[^>]*aria-label="Edit shared rules"[^>]*data-tip="Edit shared rules"[^>]*><svg[^>]*data-i="pen"/);
   assert.doesNotMatch(edit, />Edit shared rules<\/button>/);
   assert.match(nav.run('hookRow(1)') as string, /class="lr-acts"><button[^>]*aria-label="Open details"[^>]*><svg[^>]*data-i="right"/);
-  assert.match(nav.run('hookRow(2)') as string, /class="lr-ctl[^"]*"[^>]*>.*<button[^>]*data-act="hlHookAct"[^>]*data-i="2"[^>]*>Check the status<\/button>/);
+  assert.match(nav.run('hookRow(2)') as string, /class="lr-ctl[^"]*"[^>]*>.*<button[^>]*data-act="plugin:prompt\/hookAction"[^>]*data-i="2"[^>]*>Check the status<\/button>/);
   const noteRow = nav.run('hookRow(3)') as string;
-  assert.doesNotMatch(noteRow, /data-act="hlHookAct"/);
+  assert.doesNotMatch(noteRow, /data-act="plugin:prompt\/hookAction"/);
   assert.match(noteRow, /1234/);
 });
 
@@ -11545,7 +11885,7 @@ test('ops panels omit explanatory prose and redundant filter labels, and align w
   assert.doesNotMatch(widgetsCss, /\.waterfall-label\s*\{[^}]*overflow-wrap:\s*anywhere/);
 });
 
-test('core pages fold instructional copy into help tips, keep section heads valid, and give standalone kv blocks the group surface', () => {
+test('core pages fold instructional copy into help tips, keep section heads valid, and give standalone kv blocks the group surface', async () => {
   // 1. Core views move instructional text(meta) into help tips rather than bare body copy.
   const systemDataDir = pdl.views['page.system'].blocks[2];
   const systemStorage = pdl.views['page.system'].blocks[3];
@@ -11554,7 +11894,7 @@ test('core pages fold instructional copy into help tips, keep section heads vali
   assert.equal(systemStorage.help, 't:hl.pdl.s115');
   assert.equal(systemStorage.blocks.some((b: { type?: string; variant?: string }) => b.type === 'text' && b.variant === 'meta'), false);
 
-  const rulesSection = pdl.views['page.rules'].blocks[1];
+  const rulesSection = promptPdl.views['prompt.rules'].blocks[1];
   const rulesLabel = rulesSection.blocks.find((b: { type?: string }) => b.type === 'label');
   assert.equal(rulesLabel.help, '$.stage.help');
   assert.equal(rulesSection.blocks.some((b: { type?: string; variant?: string }) => b.type === 'text' && b.variant === 'meta'), false);
@@ -11564,15 +11904,21 @@ test('core pages fold instructional copy into help tips, keep section heads vali
   assert.equal(pdl.views['dlg.hlMove'].help, 't:hl.move.hint');
   assert.equal(pdl.views['dlg.hlMove'].blocks.some((b: { type?: string; variant?: string }) => b.type === 'text' && b.variant === 'meta'), false);
 
-  // 2. VM.hlRules populates stage.help and dialogOf forwards help for dlg.hlClients / dlg.hlMove.
+  // 2. The prompt rules VM populates stage.help and dialogOf forwards help for dlg.hlClients / dlg.hlMove.
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'prompt');
   nav.run(`
     Object.assign(PDL_VIEWS, ${JSON.stringify({ 'dlg.hlClients': pdl.views['dlg.hlClients'], 'dlg.hlMove': pdl.views['dlg.hlMove'] })});
-    HLP.hooks = [{ name: 'session.init', group: '会话', title: '会话开始', about: '新会话首轮前注入', by: [] }];
-    HU.rulesStage = 0;
+    const hooks = [{ name: 'session.init', group: '会话', title: '会话开始', about: '新会话首轮前注入', by: [] }];
+    hlFetch = (method, path) => {
+      if (method === 'GET' && path === '/api/hooks') return Promise.resolve(hooks);
+      if (method === 'GET' && path === '/api/instances/start-input') return Promise.resolve({ byPlugin: {} });
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
   `);
-  assert.equal(nav.run('VM.hlRules().stage.help'), '新会话首轮前注入 (session.init)');
-  assert.equal(nav.run("'when' in VM.hlRules().stage || 'code' in VM.hlRules().stage"), false);
+  await nav.run("PLUG_INDEX.get('prompt').ui.select('rules')");
+  assert.equal(nav.run("VM['plugin:prompt/rules']().stage.help"), '新会话首轮前注入 (session.init)');
+  assert.equal(nav.run("'when' in VM['plugin:prompt/rules']().stage || 'code' in VM['plugin:prompt/rules']().stage"), false);
   assert.equal(nav.run("dialogOf({ kind: 'hlClients' }).help"), tZh('t:hl.pdl.s137'));
   assert.equal(nav.run("dialogOf({ kind: 'hlMove', title: '移动' }).help"), tZh('t:hl.move.hint'));
 

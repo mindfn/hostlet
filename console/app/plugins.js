@@ -558,7 +558,7 @@ function hlPluginBind(pk, registration, module) {
       model: function (spec) { return typeof cfModel === 'function' ? cfModel(spec) : null; },
       values: function (form) { return typeof cfValues === 'function' ? cfValues(form) : {}; },
       resetPrefix: function (prefix) { if (typeof cfResetPrefix === 'function') cfResetPrefix(prefix); },
-      runAction: function (action, after, show) { return typeof hlRunAction === 'function' ? hlRunAction(action, after, show) : undefined; },
+      runAction: function (action, after, show) { return typeof hlRunAction === 'function' ? hlRunAction(action, after, show, uiApi.save) : undefined; },
       modelInstallDialog: function (show, spec) { return typeof modelInstallDialog === 'function' ? modelInstallDialog(show, spec) : undefined; },
     },
     documents: {
