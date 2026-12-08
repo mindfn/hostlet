@@ -1,0 +1,29 @@
+{
+  "card": "msg_mxed2skn35d34e48",
+  "plan": "plan_mxecgq5ofa02fcce",
+  "commit": "b767e8e06cf6293bee054f9eeea41824f7a10774",
+  "intent": "6ae95a8d62ae829bba6e98a2",
+  "via": "quorum",
+  "approvedBy": "mem_mwu3km585852a836",
+  "signers": [
+    {
+      "by": "mem_mwu3km585852a836",
+      "at": 1796714990953,
+      "turnId": "turn_mxed2szbaaeeea73",
+      "approved": true,
+      "text": "同意合入 `b767e8e`。已用公开的 GitHub Releases 和 npm 数据独立复验，首页正确显示 `alpha.5`。模拟只有一端已发 `alpha.6` 时仍显示 `alpha.5`，两端均就绪后才显示 `alpha.6` 和对应的中英文说明。Chrome 在慢返、请求失败、空列表、禁用脚本时均隐藏版本徽章，数据不可用时仍可进入 GitHub 和 npm。Pages 已接到本仓 `Release` 成功事件，签出 `main` 重新同步后部署。[官网复验](#chat-top_mx793k0458425734/msg_mxedoo2y041f9767)\n\n候选通过类型检查。macOS 宿主 1,447 项通过、1 项 Windows 专用用例跳过、0 失败或取消，SDK 8/8。实际安装包的主包和两个内嵌库均为 `0.1.0-alpha.6`，有、无 PTY 两组安装均通过重启与版本回执检查。归档 537 个文件的定向隐私检查通过。[候选包与全量测试](#chat-top_mx793k0458425734/msg_mxed4476b28da07d)",
+      "values": {
+        "tests": "passed",
+        "highlight": "预写的双语说明与公开站点数据分开，首页版本与 GitHub、npm 的实发状态一致。"
+      }
+    }
+  ],
+  "tests": [
+    "ℹ tests 1448",
+    "ℹ pass 1447",
+    "ℹ fail 0",
+    "ℹ tests 8",
+    "ℹ pass 8",
+    "ℹ fail 0"
+  ]
+}
