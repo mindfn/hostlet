@@ -38,10 +38,19 @@ test('HTML preview serves a sandboxed bridge for the canonical file and keeps so
     assert.deepEqual(await fetch(query + ticket).then((r) => r.json()), { topicId: topic.id, path: url, title, resource });
     assert.equal((await fetch(query + ticket + 'changed')).status, 400);
     const target = base + '/api/topics/' + topic.id + '/works/resource?resource=' + encodeURIComponent(resource);
-    const view = async (mode: string) => fetch(target + '&locator=' + encodeURIComponent(JSON.stringify({ view: mode, text: 'term' })))
-      .then((r) => r.json()) as Promise<{ open: { url: string; inline?: string } }>;
-    assert.deepEqual((await view('preview')).open, { url: url.endsWith('/') ? url + 'index.html' : url, inline: 'web' });
-    assert.match((await view('source')).open.url, /^\/works\/view\.html\?/);
+    const view = async (locator: Locator) => fetch(target + '&locator=' + encodeURIComponent(JSON.stringify(locator)))
+      .then((r) => r.json()) as Promise<{ open: { url: string; inline?: string; previewUrl?: string } }>;
+    const previewUrl = url.endsWith('/') ? url + 'index.html' : url;
+    const anchor = { text: 'term' };
+    const defaultOpen = (await view(anchor)).open;
+    assert.equal(defaultOpen.previewUrl, previewUrl);
+    assert.match(defaultOpen.url, /^\/works\/view\.html\?/);
+    assert.deepEqual((await view({ ...anchor, view: 'preview' })).open, { url: previewUrl, inline: 'web' });
+    const sourceOpen = (await view({ ...anchor, view: 'source' })).open;
+    assert.match(sourceOpen.url, /^\/works\/view\.html\?/);
+    assert.equal(sourceOpen.previewUrl, undefined);
+    assert.equal((await view({ ...anchor, range: { start: 4, end: 8 } })).open.previewUrl, undefined);
+    assert.equal((await view({})).open.previewUrl, undefined);
     const contents = base + '/api/topics/' + topic.id + '/works/content?resource=' + encodeURIComponent(resource);
     assert.equal(await fetch(contents).then((r) => r.text()), original);
   }

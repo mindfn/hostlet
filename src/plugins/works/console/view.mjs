@@ -93,7 +93,7 @@ export default function (ui) {
 
   /* ── Preview frame bridge (former preview-tools.js) ── */
   const previewPages = new Map();
-  let previewSelection, pendingPreview;
+  let previewSelection, pendingPreview, previewLocationSerial = 0;
 
   function previewMount(value) {
     const url = URL.parse(value, location.origin);
@@ -181,9 +181,9 @@ export default function (ui) {
         page.source = { ...source, url: mounted.url.href };
         ui.syncDocuments();
         if (pendingPreview?.key === page.frame.dataset.frameKey) {
-          const pending = pendingPreview;
-          cancelPreviewLocation();
-          pending.finish(pending.resource === source.resource && await previewGoto(page, pending.locator));
+          const pending = takePendingPreview();
+          const found = pending.resource === source.resource && await previewGoto(page, pending.locator);
+          if (previewCurrentPage(page)) pending.finish(found);
         }
       } catch (error) { console.debug('Preview source was not accepted:', error.message); }
       return;
@@ -219,22 +219,35 @@ export default function (ui) {
       previewPost(page, 'preview.goto', { id, locator });
     });
   }
+  function takePendingPreview() {
+    const pending = pendingPreview;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingPreview = undefined;
+    }
+    return pending;
+  }
   function cancelPreviewLocation() {
-    if (!pendingPreview) return;
-    clearTimeout(pendingPreview.timer);
-    pendingPreview = undefined;
+    previewLocationSerial++;
+    takePendingPreview();
   }
   function openPreviewLocation(topicId, source, url, done, unavailable) {
+    cancelPreviewLocation();
+    const serial = previewLocationSerial;
     const finish = (found) => {
-      if (ui.topic()?.id !== topicId || ui.route().route !== 'chat') return;
+      if (serial !== previewLocationSerial || ui.topic()?.id !== topicId || ui.route().route !== 'chat') return;
       if (found) done?.();
+      else if (source.locator?.text) return ui.documents.openSource(topicId, { ...source, locator: { ...source.locator, view: 'source' } }, { after: done, unavailable });
       else unavailable(ui.tc('hl.selection.noSelection'));
     };
     const current = previewFor(topicId, source.resource);
-    if (current) return Promise.resolve(previewGoto(current, source.locator)).then(finish);
+    if (current) return Promise.resolve(previewGoto(current, source.locator)).then((found) => {
+      if (previewCurrentPage(current)) finish(found);
+    });
+    if (!previewMount(url)) return finish(false);
     const key = previewShow(url);
     if (!key) return finish(false);
-    const timer = setTimeout(() => { cancelPreviewLocation(); finish(false); }, 5000);
+    const timer = setTimeout(() => { takePendingPreview(); finish(false); }, 5000);
     pendingPreview = { key, timer, finish, resource: source.resource, locator: source.locator };
   }
   function previewAdapter(page) {
@@ -242,7 +255,7 @@ export default function (ui) {
     return {
       anchors: {
         set(items) {
-          const anchors = items.filter(({ locator }) => locator.view === 'preview');
+          const anchors = items.filter(({ locator }) => (locator.view === 'preview' || (!locator.view && !locator.range)) && typeof locator.text === 'string' && locator.text.trim());
           const key = JSON.stringify(anchors);
           if (key === page.paintKey) return;
           page.paintKey = key;
@@ -252,9 +265,7 @@ export default function (ui) {
         listen: (event, handler, signal) => page.anchors.addEventListener(event, (e) => handler(e.detail), { signal }),
       },
       go(locator) {
-        if (locator.view === 'preview') return previewGoto(page, locator);
-        ui.documents.openSource(topicId, { resource, locator });
-        return true;
+        return ui.documents.openSource(topicId, { resource, locator });
       },
     };
   }
@@ -809,7 +820,7 @@ export default function (ui) {
       if (!current || !file?.resource || !file.capabilities?.annotatable) return undefined;
       return {
         topicId: current.id, resource: file.resource, path,
-        title: file.path.split('/').pop(), markdown: file.renderer === 'markdown',
+        title: file.path.split('/').pop(), hasModes: file.renderer === 'markdown' || !!file.preview,
       };
     },
     restoreDocumentMode: function (path, locator) {

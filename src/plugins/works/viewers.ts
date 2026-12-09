@@ -31,8 +31,13 @@ const text = builtin('text', 'text');
 const formats: ViewerRegistration[] = [
   { id: 'image', match: { mime: ['image/*'] }, capabilities: opening, open: builtin('image', 'image') },
   { id: 'markdown', match: { exts: ['md', 'markdown'] }, capabilities: selecting, editor: textEditor, open: builtin('markdown', 'text') },
-  { id: 'html', match: { exts: ['html', 'htm'] }, capabilities: selecting, open: (r, ctx) =>
-    r.url && (!ctx.locator || ctx.locator.view === 'preview') ? { url: r.url, inline: 'web' } : text(r, ctx) },
+  { id: 'html', match: { exts: ['html', 'htm'] }, capabilities: selecting, open: (r, ctx) => {
+    const { locator } = ctx;
+    if (r.url && (!locator || locator.view === 'preview')) return { url: r.url, inline: 'web' };
+    const source = text(r, ctx);
+    return r.url?.startsWith('/p/') && !locator?.view && locator?.text?.trim() && !locator.range
+      ? { ...source, previewUrl: r.url } : source;
+  } },
   { id: 'text', match: { exts: ['txt', 'json'] }, capabilities: selecting, editor: textEditor, open: text },
   { id: 'pdf', match: { exts: ['pdf'] }, capabilities: selecting, open: builtin('pdf') },
   { id: 'audio', match: { exts: ['mp3', 'wav', 'm4a', 'ogg'] }, capabilities: media, open: builtin('audio') },

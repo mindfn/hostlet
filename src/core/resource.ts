@@ -43,6 +43,7 @@ export interface Locator extends Record<string, unknown> {
   text?: string;
   prefix?: string;
   suffix?: string;
+  view?: 'preview' | 'source' | 'rendered';
 }
 
 export const resourceField = { type: 'string', description: '资源的规范地址（res:…）' } as const;
@@ -50,6 +51,7 @@ export const locatorField = { type: 'object', properties: {
   page: { type: 'integer' }, time: { type: 'number' }, text: { type: 'string' },
   prefix: { type: 'string', description: '紧邻所选文字之前的上下文' },
   suffix: { type: 'string', description: '紧邻所选文字之后的上下文' },
+  view: { type: 'string', enum: ['preview', 'source', 'rendered'], description: '定位所在视图：HTML 预览为 preview，源码为 source，渲染后的 Markdown 为 rendered' },
   selector: { type: 'string' }, jsonPath: { type: 'string' },
 } } as const;
 

@@ -926,6 +926,15 @@ test('annotation cards keep one thread across files, the work viewer and member 
     'Note on the whole document');
   const noteFromMember = JSON.parse(await tool.say('annotations.create', { resource: file, locator: {}, body: 'Another document note' }));
   assert.equal(noteFromMember.locator, undefined);
+  const previewLocator = { view: 'preview', text: 'Same words' };
+  const previewCard = JSON.parse(await tool.say('annotations.create', { resource: file, locator: previewLocator, body: 'Preview anchor' }));
+  assert.deepEqual(previewCard.locator, previewLocator);
+  const sourceLocator = { view: 'source', text: 'Same words' };
+  const sourceCard = JSON.parse(await tool.say('annotations.create', { resource: file, locator: sourceLocator, body: 'Source anchor' }));
+  assert.deepEqual(sourceCard.locator, sourceLocator);
+  const badView = await tool.invoke('annotations.create', { resource: file, locator: { view: 'aside', text: 'Same words' }, body: 'Bad anchor' });
+  assert.equal(badView.isError, true);
+  assert.match(badView.text, /locator\.view/);
   const badReview = await fetch(t.host.url + path, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ resource: file, kind: 'review', body: 'Opinion without a source anchor' }),

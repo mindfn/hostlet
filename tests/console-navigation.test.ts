@@ -4550,18 +4550,22 @@ test('preview sources route to the live page and source locators retain the file
   const resource = 'res:ref/ref_project/demo/index.html';
   const preview = '/p/top_here/ref_project/demo/index.html';
   nav.run(`
-    const routes = [];
+    const routes = [], frameMessages = [];
+    let activeFrame = false;
+    const sourceFrame = { contentWindow: { postMessage(value) { frameMessages.push(value); } } };
     HL.topic = { id: 'top_here' };
     fixtureTopics([HL.topic]);
     A.hlTopic = ({ after }) => after();
     hlDocumentFor = () => null;
-    hlDocumentFrameFor = () => null;
+    hlDocumentFrameFor = () => activeFrame ? sourceFrame : null;
     hlFetch = (_method, url) => {
       if (url.endsWith('/roots')) return Promise.resolve([]);
       const { view } = JSON.parse(new URL(url, location.origin).searchParams.get('locator'));
+      activeFrame = !view;
+      const source = { url: '/works/view.html', frame: true };
       return Promise.resolve({ title: 'index.html', open: view === 'preview'
         ? { url: ${JSON.stringify(preview)}, inline: 'web' }
-        : { url: '/works/view.html', frame: true } });
+        : view ? source : { ...source, previewUrl: ${JSON.stringify(preview)} } });
     };
     render = () => {};
   `);
@@ -4570,12 +4574,39 @@ test('preview sources route to the live page and source locators retain the file
     HL_RESOURCE_PROVIDER.provider.openPreviewLocation = (topicId, source, url) => routes.push([topicId, source, url]);
     hlWorkbenchShow = (url, title, frame) => routes.push([url, title, frame]);
   `);
-  const locator = { view: 'preview', text: 'Term', prefix: 'Second ', suffix: ' only' };
+  const locator = { text: 'Term', prefix: 'Second ', suffix: ' only' };
+  const previewLocator = { ...locator, view: 'preview' };
+  const sourceLocator = { ...locator, view: 'source' };
   await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator })})`);
-  await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: { ...locator, view: 'source' } })})`);
+  await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: previewLocator })})`);
+  await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: sourceLocator })})`);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), [
-    ['top_here', { resource, locator }, preview], ['/works/view.html', 'index.html', true],
+    ['top_here', { resource, locator }, preview],
+    ['top_here', { resource, locator: previewLocator }, preview],
+    ['/works/view.html', 'index.html', true],
   ]);
+  assert.equal(nav.run('frameMessages.length'), 0);
+  nav.run(`
+    routes.length = 0;
+    let releaseOlder;
+    hlFetch = (_method, url) => {
+      if (url.endsWith('/roots')) return Promise.resolve([]);
+      const { view } = JSON.parse(new URL(url, location.origin).searchParams.get('locator'));
+      const source = { url: '/works/view.html', frame: true };
+      if (!view) return new Promise((resolve) => {
+        releaseOlder = () => resolve({ title: 'index.html', open: { ...source, previewUrl: ${JSON.stringify(preview)} } });
+      });
+      return Promise.resolve({ title: 'index.html', open: source });
+    };
+    HL_RESOURCE_PROVIDER.provider.openPreviewLocation = (topicId, source, url) => routes.push(['preview', url]);
+    hlWorkbenchShow = (url) => routes.push(['source', url]);
+  `);
+  const older = nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator })})`);
+  const newer = nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: sourceLocator })})`);
+  await newer;
+  nav.run('releaseOlder()');
+  await older;
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), [['source', '/works/view.html']]);
   // A cross-origin preview URL is rejected by the preview mount bridge.
   nav.run(`
     const badFrame = { src: 'http://localhost:4171' + ${JSON.stringify(preview)}, dataset: { frameKey: 'bad' }, matches: () => true, isConnected: true, contentWindow: { postMessage() { throw new Error('must not connect cross-origin'); } } };

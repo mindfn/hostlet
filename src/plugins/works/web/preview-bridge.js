@@ -88,7 +88,7 @@ function connectPreview(ticket) {
     if (!box(rect)) return false;
     CSS.highlights?.set('preview-location', new Highlight(range));
     const element = range.startContainer.parentElement;
-    element.scrollIntoView({ block: 'center', inline: 'nearest' });
+    element.scrollIntoView({ block: 'center', inline: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     return true;
   }
   const style = document.createElement('style');

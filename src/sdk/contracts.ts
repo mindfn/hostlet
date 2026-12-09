@@ -699,6 +699,8 @@ export interface ViewerCapabilities {
   actions?: readonly string[];
 }
 export interface OpenTarget {
+  /** Optional bridged web preview for the locator. The normal target remains available as the source viewer. */
+  previewUrl?: string;
   url: string;
   frame?: true;
   initialUrl?: string;

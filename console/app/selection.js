@@ -106,7 +106,7 @@ function hlSelectionObject(element, topic) {
   const mounted = documentBody && hlDocumentAt(documentBody);
   if (mounted) return {
     root: documentBody, block: documentBody, label: mounted.title, resource: mounted.resource,
-    mode: mounted.markdown ? hlDocumentMode(documentBody) : undefined
+    mode: mounted.hasModes ? hlDocumentMode(documentBody) : undefined
   };
   const stage = element.closest(HL_SELECTION_MAIN + ', ' + HL_SELECTION_PANEL);
   if (!stage) return null;
@@ -246,7 +246,9 @@ function hlOpenWorkbenchSource(topicId, source, unavailable, after) {
   return finish;
 }
 let hlCancelWorkbenchSource;
+let hlSelectionSourceTurn = 0;
 function hlOpenSelectionSource(topicId, source, opts = {}) {
+  const opening = ++hlSelectionSourceTurn;
   hlCancelWorkbenchSource?.();
   hlResourceProvider()?.cancelPreviewLocation?.();
   const unavailable = opts.unavailable || function (reason) { hlSelectionUnavailable(source, reason); };
@@ -262,26 +264,27 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
     if (source.resource) {
       const preview = source.locator?.view === 'preview';
       if (!preview && hlDocumentFor({ topicId, source })?.go(source.locator)) { opts.after?.(); return; }
-      const frame = !preview && hlDocumentFrameFor(topicId, source.resource);
-      if (frame) {
-        if (source.locator) frame.contentWindow.postMessage({
-          channel: 'hostlet-frame/v1', type: 'document.goto', resource: source.resource, locator: source.locator,
-        }, location.origin);
-        opts.after?.();
-        return;
-      }
       const provider = hlResourceProvider();
       if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
       return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
-        if (HL.topic?.id !== topicId || S.route !== 'chat') return;
-        if (preview && open.inline === 'web') {
+        if (opening !== hlSelectionSourceTurn || HL.topic?.id !== topicId || S.route !== 'chat') return;
+        const previewUrl = open.previewUrl ?? (preview && open.inline === 'web' ? open.url : undefined);
+        if (previewUrl) {
           if (!provider.openPreviewLocation) return unavailable(tc('hl.selection.noWorkbench'));
-          return provider.openPreviewLocation(topicId, source, open.url, opts.after, unavailable);
+          return provider.openPreviewLocation(topicId, source, previewUrl, opts.after, unavailable);
+        }
+        const frame = hlDocumentFrameFor(topicId, source.resource);
+        if (frame) {
+          if (source.locator) frame.contentWindow.postMessage({
+            channel: 'hostlet-frame/v1', type: 'document.goto', resource: source.resource, locator: source.locator,
+          }, location.origin);
+          opts.after?.();
+          return;
         }
         hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
         opts.after?.();
       }, function (error) {
-        if (HL.topic?.id === topicId) unavailable(error.message);
+        if (opening === hlSelectionSourceTurn && HL.topic?.id === topicId) unavailable(error.message);
       });
     }
     hlCancelWorkbenchSource = hlOpenWorkbenchSource(topicId, source, unavailable, opts.after);
