@@ -153,3 +153,29 @@ test('the stdio bridge answers every request and flushes large answers before it
   assert.match(byId.get(2)?.error?.message ?? '', /empty answer/);
   assert.equal(byId.get(3)?.result?.big.length, big.length);
 });
+
+test('one host per home, whether it listens on a port or a socket, until the first one stops or is killed', { skip: process.platform === 'win32' }, async (suite) => {
+  const home = testDirectory('lock-');
+  const previous = process.env.HOSTLET_LISTEN;
+  suite.after(() => { if (previous === undefined) delete process.env.HOSTLET_LISTEN; else process.env.HOSTLET_LISTEN = previous; });
+
+  delete process.env.HOSTLET_LISTEN;
+  const onPort = await testHost(home);
+  process.env.HOSTLET_LISTEN = socketIn(testDirectory('sock-'));
+  await assert.rejects(testHost(home), /already running/);
+  await onPort.close(true);
+  const onSocket = await testHost(home);
+  await onSocket.close(true);
+
+  // A host that is killed leaves no lock behind.
+  delete process.env.HOSTLET_LISTEN;
+  const killed = spawn(process.execPath, ['--conditions=source', '-e',
+    `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(${JSON.stringify(join(home, 'host.lock'))});`
+    + ` db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;'); console.log('held'); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
+  await new Promise((resolve) => killed.stdout!.once('data', resolve));
+  await assert.rejects(testHost(home), /already running/);
+  killed.kill('SIGKILL');
+  await new Promise((resolve) => killed.once('exit', resolve));
+  const after = await testHost(home);
+  await after.close();
+});

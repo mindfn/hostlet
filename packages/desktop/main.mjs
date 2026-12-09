@@ -34,6 +34,8 @@ let mainWindow;
 let browserWindow;
 let browserPage;
 let browserBar;
+/** In a smoke run: every forwarded request with the Origin it carried and the host's answer. */
+const forwarded = [];
 let tray;
 
 /** One private directory for the socket (the host refuses anything else). Holding the single-instance lock, a socket
@@ -98,6 +100,7 @@ async function forward(req) {
       for (const [name, value] of Object.entries(res.headers)) {
         for (const one of Array.isArray(value) ? value : [value]) if (one !== undefined) answer.append(name, one);
       }
+      if (SMOKE) forwarded.push({ method: req.method, path: url.pathname, origin: headers.origin ?? null, status: res.statusCode });
       const empty = req.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;
       resolve(new Response(empty ? null : Readable.toWeb(res), { status: res.statusCode, statusText: res.statusMessage, headers: answer }));
     });
@@ -172,7 +175,12 @@ function openView(address) {
     contents.setWindowOpenHandler(({ url }) => isWeb(url) ? { action: 'allow' } : { action: 'deny' });
     browserPage = contents;
     browserBar = toolbar.webContents;
-    browserWindow.on('closed', () => { browserWindow = browserPage = browserBar = undefined; });
+    // A view's page is not destroyed with its window.
+    browserWindow.on('closed', () => {
+      toolbar.webContents.close();
+      page.webContents.close();
+      browserWindow = browserPage = browserBar = undefined;
+    });
     void toolbar.webContents.loadFile(join(HERE, 'browser', 'toolbar.html'));
   }
   void browserPage.loadURL(address);
@@ -196,6 +204,20 @@ ipcMain.on('browser:command', (event, command, value) => {
     if (isWeb(address)) void contents.loadURL(address);
   } else if (command === 'external' && isWeb(contents.getURL())) void shell.openExternal(contents.getURL());
 });
+
+/**
+ * Permissions are refused unless listed: the console (only its own pages, not what its preview frames show) may notify,
+ * use the clipboard and go full screen; sites in the built-in browser may only go full screen and write to the
+ * clipboard. No camera, microphone, location, devices or anything else.
+ */
+const CONSOLE_PERMISSIONS = new Set(['notifications', 'clipboard-read', 'clipboard-sanitized-write', 'fullscreen']);
+const SITE_PERMISSIONS = new Set(['clipboard-sanitized-write', 'fullscreen']);
+function limitPermissions(target, allowed, fromHost) {
+  const may = (permission, origin) => allowed.has(permission) && (!fromHost || isHostPage(origin ?? ''));
+  target.setPermissionRequestHandler((_contents, permission, done, details) => done(may(permission, details.requestingUrl)));
+  target.setPermissionCheckHandler((_contents, permission, origin) => may(permission, origin));
+  target.setDevicePermissionHandler(() => false);
+}
 
 function makeTray() {
   const icon = nativeImage.createFromPath(join(HOSTLET_ROOT, 'console', 'apple-touch-icon.png')).resize({ width: 16, height: 16 });
@@ -230,7 +252,9 @@ async function smoke() {
   // Load the console hidden and check from the page: reads, an owner change, the event stream and the bridge work
   // through the socket; a page of another origin in a frame cannot change the host; the built-in browser opens.
   const { createServer } = await import('node:http');
-  const other = createServer((_req, res) => res.end(`<script>fetch('${ORIGIN}/api/console/browser', { method: 'PUT', mode: 'no-cors', body: '{"browser":"system"}' }).finally(() => { document.title = 'sent'; });</script>`));
+  // A page of another origin posts a JSON body to the host the classic way (a text/plain form that reaches it).
+  const other = createServer((_req, res) => res.writeHead(200, { 'content-type': 'text/html' }).end(`<form method="POST" action="${ORIGIN}/api/topics" enctype="text/plain">`
+    + `<input name='{"title":"from another origin","x":"' value='"}'></form>`));
   await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
   const otherUrl = `http://127.0.0.1:${other.address().port}/`;
   await new Promise((resolve) => mainWindow.webContents.once('did-finish-load', resolve));
@@ -240,13 +264,33 @@ async function smoke() {
     const change = await fetch('/api/console/browser', { method: 'PUT', headers: json, body: JSON.stringify({ browser: 'builtin' }) }).then((r) => r.status);
     const open = await fetch('/api/console/browser/open', { method: 'POST', headers: json, body: JSON.stringify({ url: 'https://example.com/' }) }).then((r) => r.json());
     const events = await new Promise((resolve) => { const s = new EventSource('/api/events'); s.onopen = () => { s.close(); resolve('open'); }; s.onerror = () => { s.close(); resolve('error'); }; });
-    await new Promise((resolve) => { const f = document.createElement('iframe'); f.src = ${JSON.stringify(otherUrl)}; f.onload = () => setTimeout(resolve, 1000); document.body.appendChild(f); });
-    const after = await fetch('/api/console/browser/options', { method: 'POST' }).then((r) => r.json());
+    await new Promise((resolve) => { const f = document.createElement('iframe'); f.src = ${JSON.stringify(otherUrl)}; f.onload = resolve; document.body.appendChild(f); });
     await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
-    return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, crossOriginKept: after.value };
+    return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events,
+    };
   })()`);
+  // Submitted as if the person clicked in that frame, so that it surely reaches the host.
+  const frame = mainWindow.webContents.mainFrame.frames.find((one) => one.origin === new URL(otherUrl).origin);
+  const framePermission = await frame?.executeJavaScript('Notification.permission');
+  await frame?.executeJavaScript('document.forms[0].submit()', true);
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  // Permissions: the console's own page may notify; a frame of another origin and a site in the built-in browser may not.
+  result.permissions = {
+    console: await mainWindow.webContents.executeJavaScript('Notification.permission'),
+    frame: framePermission,
+    site: await browserPage?.executeJavaScript(`navigator.permissions.query({ name: 'geolocation' }).then((p) => p.state)`),
+  };
+  result.crossOriginCreated = await mainWindow.webContents.executeJavaScript(
+    `fetch('/api/topics').then((r) => r.text()).then((text) => text.includes('from another origin'))`);
   await new Promise((resolve) => setTimeout(resolve, 1000));
   result.builtinBrowser = browserPage?.getURL() ?? null;
+  // Closing the built-in browser destroys its pages.
+  const pages = [browserPage, browserBar];
+  browserWindow?.close();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  result.browserPagesDestroyed = pages.every((one) => one?.isDestroyed());
+  // The post from the other origin reached the host with that origin, and the host refused it.
+  result.crossOrigin = forwarded.filter((one) => one.path === '/api/topics' && one.method === 'POST');
   // The host (bin/hostlet.js and the host it keeps) listens on no TCP port.
   const { execFileSync } = await import('node:child_process');
   const run = (command, args) => { try { return execFileSync(command, args, { encoding: 'utf8' }).trim(); } catch { return ''; } };
@@ -256,7 +300,9 @@ async function smoke() {
   other.close();
   console.log(`[desktop] smoke ${JSON.stringify(result)}`);
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
-    && result.bridge === 'object' && result.local === true && result.crossOriginKept === 'builtin' && result.builtinBrowser === otherUrl && result.hostProcesses === 2 && result.tcpListening === '';
+    && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
+    && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
+    && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.tcpListening === '';
   process.exitCode = ok ? 0 : 1;
   app.quit();
 }
@@ -275,10 +321,12 @@ app.whenReady().then(async () => {
     done({ requestHeaders: headers });
   });
   protocol.handle('hostlet', forward);
+  limitPermissions(session.defaultSession, CONSOLE_PERMISSIONS, true);
+  limitPermissions(session.fromPartition('persist:browser'), SITE_PERMISSIONS, false);
   startHost();
   try { await untilListening(); }
   catch (error) { return fail(error.message); }
   if (!SMOKE) makeTray();
   openConsole();
-  if (SMOKE) await smoke();
+  if (SMOKE) await smoke().catch((error) => { console.error(`[desktop] smoke failed: ${error.stack}`); process.exitCode = 1; app.quit(); });
 });
