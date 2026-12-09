@@ -4,6 +4,140 @@ function mdEscape(text) {
   return text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 }
 function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
+/* Canonical bare links shared by console and document viewer:
+   #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
+const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
+const MD_URL_NON_UNDER = '(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’_])';
+const MD_UNDER_PUNCT_END = '(?:$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]|[.,;:!?](?=$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]))';
+const MD_UNDER_HEAD = '(?:https?://|res:[a-z][a-z0-9_-]*/|#(?:chat-|member-|[a-z][a-z0-9_-]*/))';
+const MD_UNDER_URL = '(?=(?<underUrl>' + MD_UNDER_HEAD + '(?:' + MD_URL_NON_UNDER + '|_(?!_*' + MD_UNDER_PUNCT_END + '))+))\\k<underUrl>';
+const MD_EMPHASIS_SOURCE = [
+  '(?<star>\\*{2,3})(?=[^\\s*])(?<starBody>.+?)(?<=[^\\s*])\\k<star>',
+  '(?<![\\w*])(?<emStar>\\*)(?=[^\\s*])(?<emStarBody>.+?)(?<=[^\\s*])\\*(?![\\w*])',
+  '(?<![\\p{L}\\p{N}_])(?<underAddr>_{1,3})(?=' + MD_UNDER_HEAD + ')(?<underAddrBody>' + MD_UNDER_URL + ')\\k<underAddr>(?![\\p{L}\\p{N}_])',
+  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?!(?:' + MD_UNDER_HEAD + '))(?<underBody>(?:' + MD_UNDER_URL + '|(?!' + MD_UNDER_HEAD + ').)+?)(?<=[^\\s_])\\k<under>(?!\\w)',
+].join('|');
+const MD_INLINE_TOKEN_SOURCE = [
+  '\u0000(?<ph>\\d+)\u0000',
+  '(?<bare>' + MD_BARE_LINK_SOURCE + ')',
+  MD_EMPHASIS_SOURCE,
+].join('|');
+
+function mdBareAnchorAllowed(href, isPageRoute, isItemRoute) {
+  const addr = String(href || '').slice(1);
+  if (/^chat-[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?(?:\?[A-Za-z][\w-]*=[\w.%~-]+)?$/.test(addr)) return true;
+  if (/^member-[A-Za-z0-9_-]+(?:\?edit)?$/.test(addr)) return true;
+  const item = /^([a-z][a-z0-9_-]*)\/([^/?#\s]+)$/.exec(addr);
+  if (item) return !!(isItemRoute && isItemRoute(item[1]));
+  return /^[a-z][a-z0-9_-]*$/.test(addr) && !!(isPageRoute && isPageRoute(addr));
+}
+
+function mdTrimBareLink(raw) {
+  let value = raw;
+  while (value.length) {
+    const last = value[value.length - 1];
+    if (last === ';' && value.endsWith('&amp;')) break;
+    if (/[.,;:!?'"*~]/.test(last)) { value = value.slice(0, -1); continue; }
+    if (last === ')' || last === ']' || last === '}') {
+      const open = last === ')' ? '(' : last === ']' ? '[' : '{';
+      let opens = 0, closes = 0;
+      for (let i = 0; i < value.length; i++) {
+        if (value[i] === open) opens++;
+        else if (value[i] === last) closes++;
+      }
+      if (closes > opens) { value = value.slice(0, -1); continue; }
+    }
+    break;
+  }
+  return value;
+}
+
+/* Built-in canonical resource URI kinds and shared builder from /api/console/pdl fragments. */
+const MD_BUILTIN_RESOURCE_KINDS = {
+  topic: { owner: 'topic', lineSuffix: true, label: 'path' },
+  ref: { owner: 'active', lineSuffix: true, label: 'path' },
+  work: { owner: 'topic', singleSegment: true, label: 'address' },
+};
+function mdBuildResourceKinds(index, activeTopicId) {
+  const kinds = new Map();
+  const add = function (name, spec, plugin) {
+    if (!/^[a-z][a-z0-9_-]*$/.test(name) || !spec || typeof spec !== 'object') return;
+    if (kinds.has(name)) return;
+    const ownerMode = spec.owner === 'active' ? 'active' : 'topic';
+    const labelMode = spec.label === 'address' ? 'address' : 'path';
+    kinds.set(name, {
+      plugin: plugin || null,
+      owner: ownerMode,
+      lineSuffix: !!spec.lineSuffix,
+      singleSegment: !!spec.singleSegment,
+      labelMode: labelMode,
+      topicId: function (owner) { return ownerMode === 'active' ? (activeTopicId ? activeTopicId() : '') : owner; },
+      label: function (path, line) { return labelMode === 'address' ? '' : path + line; },
+    });
+  };
+  Object.entries(MD_BUILTIN_RESOURCE_KINDS).forEach(function ([name, spec]) { add(name, spec, null); });
+  Object.entries(index || {}).forEach(function ([pk, frag]) {
+    Object.entries(frag?.resources || {}).forEach(function ([name, spec]) { add(name, spec, pk); });
+  });
+  return kinds;
+}
+
+/* Parse canonical resource URIs (res:<kind>/<owner>/<path>) through caller-provided kind handlers. */
+function mdParseResourceUri(href, kinds) {
+  const head = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(href);
+  if (!head) return null;
+  const kind = head[1], owner = head[2], handler = kinds && kinds.get(kind);
+  if (!handler) return null;
+  const line = handler.lineSuffix ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(head[3])?.[0] || '' : '';
+  const tail = line ? head[3].slice(0, -line.length) : head[3];
+  const rest = tail.split('/');
+  if (!rest.length || (handler.singleSegment && rest.length !== 1)) return null;
+  let decoded;
+  try {
+    decoded = rest.map(decodeURIComponent);
+    if (decoded.some(function (part) { return !part || /[/\\\0]/.test(part) || part === '.' || part === '..'; })) return null;
+  } catch (e) { return null; }
+  const path = decoded.join('/');
+  const topicId = handler.topicId(owner);
+  return {
+    kind: kind,
+    owner: owner,
+    topicId: topicId,
+    path: path,
+    label: handler.label ? handler.label(path, line, owner) : '',
+    labelMode: handler.labelMode || 'path',
+    plugin: handler.plugin || null,
+    resource: ['res:' + kind, owner].concat(decoded.map(encodeURIComponent)).join('/'),
+  };
+}
+
+function mdInlineFormat(s, ph, keep, render, state) {
+  const expand = function (x) { return x.replace(/\u0000(\d+)\u0000/g, function (_, idx) { return keep[+idx]; }); };
+  const rx = new RegExp(MD_INLINE_TOKEN_SOURCE, 'gu');
+  return s.replace(rx, function (match) {
+    const groups = arguments[arguments.length - 1];
+    if (groups.ph !== undefined) {
+      const html = keep[+groups.ph] || '';
+      if (/^<(?:a|button)\b[^>]*>$/i.test(html)) state.depth++;
+      else if (/^<\/(?:a|button)>$/i.test(html) && state.depth > 0) state.depth--;
+      return match;
+    }
+    if (groups.bare !== undefined) {
+      if (state.depth > 0) return match;
+      const addr = mdTrimBareLink(groups.bare);
+      if (!addr) return match;
+      const link = render(addr, addr, ph, keep, true);
+      if (!link) return match;
+      return ph(expand(link)) + groups.bare.slice(addr.length);
+    }
+    const marker = groups.star || groups.emStar || groups.underAddr || groups.under;
+    const body = mdInlineFormat(groups.starBody ?? groups.emStarBody ?? groups.underAddrBody ?? groups.underBody, ph, keep, render, state);
+    if (marker.length === 1) return '<i>' + body + '</i>';
+    if (marker.length === 2) return '<b>' + body + '</b>';
+    return '<b><i>' + body + '</i></b>';
+  });
+}
+
 function mdTextInline(t, options, tokens) {
   const keep = [], ph = function (x) { keep.push(x); return '\u0000' + (keep.length - 1) + '\u0000'; };
   let s = mdEscape(t.replace(tokens?.pattern || /`([^`]+)`/g, function (mark, code) {
@@ -14,9 +148,9 @@ function mdTextInline(t, options, tokens) {
     return ph(tokens.render(mark));
   }));
   if (options.rich) s = s.replace(/(^|[^\w$])\$([^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])/g, function (m, p, c) { return p + ph(options.rich('math', mdUnesc(c), true)); });   /* 行内公式 $…$（不跨行；$5 这类价格不是公式：结尾不能紧跟空格或字母） */
-  s = mdTextLinks(s, ph, keep, options.link || mdWebLink);
-  s = s.replace(/\*\*([^*]+?)\*\*/g, '<b>$1</b>').replace(/(^|[^\w])__([^_]+?)__(?!\w)/g, '$1<b>$2</b>')
-    .replace(/(^|[^\w*])\*(?![\s*])([^*]+?)\*(?![\w*])/g, '$1<i>$2</i>').replace(/(^|[^\w])_(?![\s_])([^_]+?)_(?!\w)/g, '$1<i>$2</i>');
+  const linkRender = options.link || mdWebLink;
+  s = mdTextLinks(s, ph, keep, linkRender);
+  s = mdInlineFormat(s, ph, keep, linkRender, { depth: 0 });
   if (options.decorate) s = options.decorate(s);
   return s.replace(/\u0000(\d+)\u0000/g, function (m, i) { return keep[+i]; });
 }

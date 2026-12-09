@@ -440,6 +440,16 @@ export function membersPlugin(home: Home): Plugin {
         ctx.runtime.emit('members.changed', { id, removed: true });
       },
     };
+    ctx.hook('address.labels', ({ addresses }) => {
+      const labels: Record<string, string> = Object.create(null);
+      for (const href of addresses) {
+        const match = /^member[-/]([^/?]+)$/.exec(href);
+        if (!match) continue;
+        const member = get(match[1]!);
+        if (member?.name) labels[href] = member.name;
+      }
+      return labels;
+    });
     ctx.provide('members', service);
 
     const entry = ctx.get('entry');

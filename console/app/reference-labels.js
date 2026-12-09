@@ -4,17 +4,54 @@ const REFERENCE_LABEL_SELECTOR = '[data-reference-label]';
 const REFERENCE_LABEL_CACHE = new Map(), REFERENCE_LABEL_NODES = new WeakMap();
 let referenceLabelQueue = [];
 let referenceLabelFallback = () => '…';
+let referenceLabelResourceLookup = (kind) => (kind === 'work' ? { labelMode: 'address', singleSegment: true, lineSuffix: false } : null);
 
 function referenceLabelTarget(href, text) {
+  const label = text.trim().replace(/^`([^`]+)`$/, '$1');
+  const canonicalAddressResource = (raw) => {
+    const match = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(raw);
+    if (!match) return null;
+    const spec = referenceLabelResourceLookup(match[1]);
+    if (!spec || spec.labelMode !== 'address') return null;
+    const tail = spec.lineSuffix ? match[3].replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : match[3];
+    const parts = tail.split('/');
+    if (!parts.length || (spec.singleSegment && parts.length !== 1)) return null;
+    let decoded;
+    try {
+      decoded = parts.map(decodeURIComponent);
+      if (decoded.some((part) => !part || /[/\\\0]/.test(part) || part === '.' || part === '..')) return null;
+    } catch { return null; }
+    return {
+      canonical: ['res:' + match[1], match[2]].concat(decoded.map(encodeURIComponent)).join('/'),
+      path: decoded.join('/'),
+      rawPath: tail,
+    };
+  };
+  if (href.startsWith('res:')) {
+    const parsed = canonicalAddressResource(href);
+    if (!parsed) return '';
+    return label === parsed.rawPath || label === parsed.path || label === href || label === parsed.canonical ? parsed.canonical : '';
+  }
   let fragment = href;
   if (!href.startsWith('#')) {
     const url = URL.parse(href);
     if (!url || url.origin !== location.origin || url.pathname !== '/' || url.search) return '';
     fragment = url.hash;
   }
-  const match = /^#([\w-]+\/([^/?#\s]+))(?:\?source=[\w.%~-]+)?$/.exec(fragment);
-  const label = text.trim().replace(/^`([^`]+)`$/, '$1');
-  return match && (label === match[2] || label === fragment || label === href) ? match[1] : '';
+  const item = /^#([\w-]+\/([^/?#\s]+))(?:\?source=[\w.%~-]+)?$/.exec(fragment);
+  if (item) return label === item[2] || label === item[1] || label === fragment || label === href ? item[1] : '';
+  const member = /^#(member-([^/?#\s]+))(?:\?edit)?$/.exec(fragment);
+  if (member) return label === member[2] || label === member[1] || label === fragment || label === href ? member[1] : '';
+  const topic = /^#(chat-([^/?#\s]+))(?:\?source=([\w.%~-]+))?$/.exec(fragment);
+  if (!topic || !(label === topic[2] || label === topic[1] || label === fragment || label === href)) return '';
+  if (topic[3]) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(topic[3]));
+      const resAddr = typeof parsed?.resource === 'string' && parsed.resource.startsWith('res:') ? canonicalAddressResource(parsed.resource)?.canonical || '' : '';
+      if (resAddr) return resAddr;
+    } catch {}
+  }
+  return topic[1];
 }
 
 function referenceLabelFlush() {
@@ -105,10 +142,18 @@ function referenceLabelsListen(stream) {
     const changed = new Set(addresses || []);
     if (changed.size) referenceLabelsRefresh((href) => changed.has(href));
   });
+  on('members.changed', () => {
+    referenceLabelsRefresh((href) => /^member[-/]/.test(href));
+  });
   on('topic.updated', ({ topic, trashChanged }) => {
     if (!trashChanged) return;
-    const chats = new Set(trashChanged.map((id) => 'chat-' + id));
-    referenceLabelsRefresh((href) => chats.has(href.split('/', 1)[0]), topic.deletedAt !== null);
+    const ids = new Set(trashChanged);
+    referenceLabelsRefresh((href) => {
+      const chat = /^chat-([^/?]+)/.exec(href);
+      if (chat) return ids.has(chat[1]);
+      const res = /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href);
+      return !!res && ids.has(res[1]);
+    }, topic.deletedAt !== null);
   });
   let connected = false;
   stream.addEventListener('open', () => {

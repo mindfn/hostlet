@@ -15260,3 +15260,298 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.doesNotMatch(css, /\.msg-excerpt(?:\s*>\s*|\s+)blockquote\s*\{[^}]*white-space\s*:\s*pre-wrap/);
   assert.match(css, /\.msg-excerpt\s*>\s*blockquote\s*>\s*\.md\s*>\s*:last-child\s*\{\s*margin-bottom:\s*0;\s*\}/);
 });
+
+test('Markdown auto-links canonical bare references, resolves topic/work labels, trims punctuation, and keeps excerpts isolated', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
+  nav.run(`
+    defineI18n('zh', { host: { reference: { open: '查看引用' } } });
+    WHO_DATA.members = [{ id: 'mem_pollux', name: 'Pollux', handle: 'pollux', color: '#4c7ef3' }];
+    HL.topic = { id: 'top_here' };
+    PLUG_ROUTES.set('plans', { plugin: 'plans', space: 'workspace', item: true, panel: 'plans' });
+    PLUG_ROUTES.set('riga', { plugin: 'riga', space: 'workspace', item: true, panel: '' });
+  `);
+  const show = (md: string) => nav.run('mdHtml(' + JSON.stringify(md) + ')') as string;
+
+  const bare = show([
+    '详见（#chat-top_1）、#chat-top_1/msg_2、#plans/plan_3、#riga/abc-9、#plugins/github，以及 res:topic/top_1/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L10、res:ref/ref_docs/guide/索引.md、res:work/top_1/wrk_42。',
+    '加粗 **#chat-top_1** 与外链 (https://example.com/_a_(b)/@pollux?x=1&y=2). 以及 <https://example.org/angle> 和 **https://example.net/bold**。',
+    '自定义 [控制台](#chat-top_1) [RFC 文档](res:topic/top_1/artifacts/rfc.md) [含 #chat-top_1 和 https://example.com](#plans/plan_3)。',
+    '字面量 `#chat-top_1` `#plans/plan_3` `res:topic/top_1/summary.md` `https://example.com/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_1/../secret.md、res:other/top_1/a.md。',
+  ].join('\n'));
+
+  assert.match(bare, /详见（<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a>）、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1\/msg_2" data-act="hlGo" data-a="chat-top_1\/msg_2"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1\/msg_2">查看引用<\/span><\/a>、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*><span data-own="reference-label" data-reference-label="plans\/plan_3">查看引用<\/span><\/a>、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#riga\/abc-9" data-act="hlGo" data-a="riga\/abc-9"[^>]*><span data-own="reference-label" data-reference-label="riga\/abc-9">查看引用<\/span><\/a>、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plugins\/github" data-act="hlGo" data-a="plugins\/github"[^>]*><span data-own="reference-label" data-reference-label="plugins\/github">查看引用<\/span><\/a>，/);
+  assert.match(bare, /data-tip="artifacts\/rfc-控制台\.md">artifacts\/rfc-控制台\.md#L10<\/a>、/);
+  assert.match(bare, /data-tip="guide\/索引\.md">guide\/索引\.md<\/a>、/);
+  assert.match(bare, /<span data-own="reference-label" data-reference-label="res:work\/top_1\/wrk_42">查看引用<\/span><\/a>。/);
+  assert.match(bare, /<b><a class="pdl-inline-link" href="#chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a><\/b>/);
+  assert.match(bare, /\(<a class="md-ext" href="https:\/\/example\.com\/_a_\(b\)\/@pollux\?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/_a_\(b\)\/@pollux\?x=1&amp;y=2<\/a>\)\./);
+  assert.doesNotMatch(bare, /<i>a<\/i>|class="mention"/, 'underscores and @mentions inside bare URLs must not be decorated');
+  assert.match(bare, /&lt;<a class="md-ext" href="https:\/\/example\.org\/angle" target="_blank" rel="noopener noreferrer">https:\/\/example\.org\/angle<\/a>&gt;/);
+  assert.match(bare, /<b><a class="md-ext" href="https:\/\/example\.net\/bold" target="_blank" rel="noopener noreferrer">https:\/\/example\.net\/bold<\/a><\/b>/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*>控制台<\/a>/);
+  assert.match(bare, />RFC 文档<\/a>/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*>含 #chat-top_1 和 https:\/\/example\.com<\/a>/, 'must not create nested links inside explicit link labels');
+  assert.match(bare, /<code>#chat-top_1<\/code> <code>#plans\/plan_3<\/code> <code>res:topic\/top_1\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>、普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_1\/\.\.\/secret\.md、res:other\/top_1\/a\.md。/);
+
+  // Removing a plugin route stops bare auto-linking for that route; registering a real plugin resource kind connects
+  // Markdown rendering -> hlSelectionFromAddress -> lazy plugin load -> hlOpenSelectionSource -> plugin open() and teardown.
+  nav.run(`PLUG_ROUTES.delete('riga');`);
+  assert.doesNotMatch(show('旧路由 #riga/abc-9。'), /href="#riga\/abc-9"/);
+  const datasetFlow = await nav.run(`(async () => {
+    const opened = [];
+    const savedTopicAct = A.hlTopic, savedNeed = pdlPluginNeed;
+    globalThis.hlDocumentFor = () => null;
+    globalThis.hlDocumentFrameFor = () => null;
+    A.hlTopic = ({ id, after }) => { HL.topic = { id }; S.route = 'chat'; after?.(); };
+    pdlPluginNeed = async (pk) => {
+      if (pk !== 'dataset') return;
+      hlPluginBind('dataset', PLUG_INDEX.get('dataset'), {
+        default(ui) {
+          ui.registerResourceKind('dataset', {
+            owner: 'topic', singleSegment: true, label: 'address',
+            open(topicId, source, opts) { opened.push([topicId, source]); opts.after?.(); },
+          });
+          return {};
+        },
+      });
+    };
+    try {
+      hlPluginIndexApply(
+        [{ name: 'dataset', state: 'started' }],
+        { dataset: { revision: 'r1', resources: { dataset: { owner: 'topic', singleSegment: true, label: 'address' } } } },
+      );
+      const html = mdHtml('新资源 res:dataset/top_1/ds_9。');
+      const dataA = /data-a="([^"]+)"/.exec(html)?.[1] || '';
+      const parsed = hlSelectionFromAddress(dataA.split('?source=')[1] || '');
+      let afterDone = false;
+      await hlOpen('#' + dataA, () => { afterDone = true; });
+      await Promise.resolve();
+      await Promise.resolve();
+      hlPluginIndexApply([], {});
+      const afterDisableHtml = mdHtml('停用后 res:dataset/top_1/ds_9。');
+      const parsedAfterDisable = hlSelectionFromAddress(dataA.split('?source=')[1] || '');
+      return JSON.stringify({ html, parsed, opened, afterDone, afterDisableHtml, parsedAfterDisable });
+    } finally {
+      A.hlTopic = savedTopicAct;
+      pdlPluginNeed = savedNeed;
+    }
+  })()`) as string;
+  const ds = JSON.parse(datasetFlow);
+  assert.match(ds.html, /data-reference-label="res:dataset\/top_1\/ds_9"/);
+  assert.deepEqual(ds.parsed, { resource: 'res:dataset/top_1/ds_9' });
+  assert.deepEqual(ds.opened, [['top_1', { resource: 'res:dataset/top_1/ds_9' }]]);
+  assert.equal(ds.afterDone, true);
+  assert.doesNotMatch(ds.afterDisableHtml, /<a\b/);
+  assert.equal(ds.parsedAfterDisable, null);
+
+  // Multi-segment label:"address" paths honor singleSegment, and duplicate resource kind declarations keep owner spec + opener aligned through unload handover.
+  const dupFlow = await nav.run(`(async () => {
+    const opened = [];
+    const savedTopicAct = A.hlTopic, savedNeed = pdlPluginNeed;
+    globalThis.hlDocumentFor = () => null;
+    globalThis.hlDocumentFrameFor = () => null;
+    HL.topic = { id: 'top_active' };
+    A.hlTopic = ({ id, after }) => { HL.topic = { id }; S.route = 'chat'; after?.(); };
+    pdlPluginNeed = async (pk) => {
+      if (pk === 'alpha') {
+        hlPluginBind('alpha', PLUG_INDEX.get('alpha'), {
+          default(ui) {
+            ui.registerResourceKind('dataset', {
+              owner: 'topic', label: 'address',
+              open(topicId, source, opts) { opened.push(['alpha', topicId, source]); opts.after?.(); },
+            });
+            return {};
+          },
+        });
+      }
+      if (pk === 'beta') {
+        hlPluginBind('beta', PLUG_INDEX.get('beta'), {
+          default(ui) {
+            ui.registerResourceKind('dataset', {
+              owner: 'active', label: 'path',
+              open(topicId, source, opts) { opened.push(['beta', topicId, source]); opts.after?.(); },
+            });
+            return {};
+          },
+        });
+      }
+    };
+    try {
+      const alphaFrag = { revision: 'a1', resources: { dataset: { owner: 'topic', label: 'address' } } };
+      const betaFrag = { revision: 'b1', resources: { dataset: { owner: 'active', label: 'path' } } };
+      hlPluginIndexApply(
+        [{ name: 'alpha', state: 'started' }, { name: 'beta', state: 'started' }],
+        { alpha: alphaFrag, beta: betaFrag },
+      );
+      // Load beta BEFORE alpha: beta must not hijack alpha's declaration or opener slot.
+      await pdlPluginNeed('beta');
+      const specBeforeAlpha = HL_RESOURCE_KINDS.get('dataset');
+      const msg = { id: 'msg_dup', from: 'owner', content: '多段 res:dataset/top_1/reports/run-9.json。' };
+      const multiHtml = hlMdMsg(msg);
+      const dataA = /data-a="([^"]+)"/.exec(multiHtml)?.[1] || '';
+      await hlOpen('#' + dataA);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Unload alpha while keeping beta: dataset cleanly hands over both spec and opener to beta, and invalidates cached message HTML.
+      hlPluginIndexApply([{ name: 'beta', state: 'started' }], { beta: betaFrag });
+      HL.topic = { id: 'top_active' };
+      const specAfterUnloadAlpha = HL_RESOURCE_KINDS.get('dataset');
+      const cachedMsgAfterUnloadAlpha = hlMdMsg(msg);
+      const betaHtml = mdHtml('交接 res:dataset/bucket/reports/run-9.json。');
+      const betaDataA = /data-a="([^"]+)"/.exec(betaHtml)?.[1] || '';
+      await hlOpen('#' + betaDataA);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Unload beta too: resource kind disappears completely.
+      hlPluginIndexApply([], {});
+      const goneHtml = hlMdMsg(msg);
+      return JSON.stringify({
+        ownerBeforeAlpha: specBeforeAlpha?.plugin,
+        hasOpenBeforeAlpha: !!specBeforeAlpha?.open,
+        multiHtml,
+        ownerAfterUnloadAlpha: specAfterUnloadAlpha?.plugin,
+        cachedMsgAfterUnloadAlpha,
+        betaHtml,
+        goneHtml,
+        opened,
+      });
+    } finally {
+      A.hlTopic = savedTopicAct;
+      pdlPluginNeed = savedNeed;
+    }
+  })()`) as string;
+  const dup = JSON.parse(dupFlow);
+  assert.equal(dup.ownerBeforeAlpha, 'alpha');
+  assert.equal(dup.hasOpenBeforeAlpha, false, 'second plugin loading first must not bind its opener onto first plugin declaration');
+  assert.match(dup.multiHtml, /data-reference-label="res:dataset\/top_1\/reports\/run-9\.json"/, 'multi-segment address-labeled resource must mount reference-label span');
+  assert.equal(dup.ownerAfterUnloadAlpha, 'beta');
+  assert.match(dup.cachedMsgAfterUnloadAlpha, /href="#chat-top_active\?source=[^"]+"[^>]*>reports\/run-9\.json<\/a>/, 'cached message HTML must re-render under beta spec after unloading alpha');
+  assert.match(dup.betaHtml, /href="#chat-top_active\?source=[^"]+"[^>]*>reports\/run-9\.json<\/a>/, 'after unloading alpha, beta active-owner path-label spec takes over');
+  assert.doesNotMatch(dup.goneHtml, /<a\b/);
+  assert.deepEqual(dup.opened, [
+    ['alpha', 'top_1', { resource: 'res:dataset/top_1/reports/run-9.json' }],
+    ['beta', 'top_active', { resource: 'res:dataset/bucket/reports/run-9.json' }],
+  ]);
+
+  // Underscore and asterisk emphasis wrapping bare URLs, internal routes, and resource URIs must auto-link identically to view.html.
+  const emphSelObj = { resource: 'res:topic/top_1/artifacts/report_.md', locator: { text: '目标原句', view: 'rendered' } };
+  const emphSelAddr = nav.run(`hlSelectionAddress('top_1', ${JSON.stringify(emphSelObj)})`) as string;
+  const emphHtml = show([
+    '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
+    '普通 _提示_(待确认)、_one_(aside) and _two_、中文_斜体_文字；中文多下划线 _https://example.test/报告_内审_终稿.md_ 与 _res:topic/top_1/artifacts/报告.md_内审_终稿.md_。',
+    '相邻强调 *https://example.test/guide*的*发布说明*、**https://example.test/guide**的*发布说明*、*https://example.test/guide*的链接、_https://example.test/guide_ 的 _发布说明_、__https://example.test/guide__ 的 _发布说明_；无闭合保持字面 _https://example.test/guide_的链接 与 __https://example.test/guide__的_发布说明_。',
+    `强调选区 _${emphSelAddr}_。`,
+    '站内 _#chat-top_1_、__#system__、_res:topic/top_1/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
+  ].join('\n'));
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/italic" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/italic<\/a><\/i>/);
+  assert.match(emphHtml, /<b><a class="md-ext" href="https:\/\/example\.test\/strong" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/strong<\/a><\/b>/);
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/star" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/star<\/a><\/i>/);
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/a_b_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_b_c<\/a><\/i>/);
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/Foo_\(bar\)" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/Foo_\(bar\)<\/a><\/i>/);
+  assert.match(emphHtml, /\(<i><a class="md-ext" href="https:\/\/example\.test\/a_\(b\)_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_\(b\)_c<\/a><\/i>\)/);
+  assert.match(emphHtml, /普通 <i>提示<\/i>\(待确认\)、<i>one<\/i>\(aside\) and <i>two<\/i>、中文<i>斜体<\/i>文字；中文多下划线 <i><a class="md-ext" href="https:\/\/example\.test\/报告_内审_终稿\.md" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/报告_内审_终稿\.md<\/a><\/i> 与 <i><a class="pdl-inline-link" href="#chat-top_1\?source=[^"]+"[^>]*>artifacts\/报告\.md_内审_终稿\.md<\/a><\/i>。/);
+  assert.match(emphHtml, /相邻强调 <i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i>的<i>发布说明<\/i>、<b><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/b>的<i>发布说明<\/i>、<i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i>的链接、<i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i> 的 <i>发布说明<\/i>、<b><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/b> 的 <i>发布说明<\/i>；无闭合保持字面 _https:\/\/example\.test\/guide_的链接 与 __https:\/\/example\.test\/guide__的<i>发布说明<\/i>。/);
+  assert.match(emphHtml, new RegExp(`强调选区 <i><a class="pdl-inline-link" href="${emphSelAddr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\\/span><\\/a><\\/i>。`));
+  assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a><\/i>/);
+  assert.match(emphHtml, /<b><a class="pdl-inline-link" href="#system"[^>]*>#system<\/a><\/b>/);
+  assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1\?source=[^"]+"[^>]*>artifacts\/rfc\.md<\/a><\/i>/);
+  assert.match(emphHtml, /不误伤 foo_https:\/\/example\.test\/word 与 <a class="md-ext" href="https:\/\/example\.test\/outer" target="_blank" rel="noopener noreferrer"><i>https:\/\/example\.test\/inner<\/i><\/a>/);
+
+  // Registered page routes (#system, #trash), member routes (#member/owner, #member-owner), and bare pasted ?source= selection URLs work end-to-end.
+  const selObj = { surface: 'message', target: 'msg_2', locator: { text: 'selected text' } };
+  const docSelObj = { resource: 'res:topic/top_1/artifacts/guide.md', locator: { text: 'heading' } };
+  const bareMsgSel = nav.run(`hlSelectionAddress('top_1', ${JSON.stringify(selObj)})`) as string;
+  const bareDocSel = nav.run(`hlSelectionAddress('top_1', ${JSON.stringify(docSelObj)})`) as string;
+  const routeHtml = show(`页面 #system、#trash，成员 #member/owner 与 #member-owner，选区 ${bareMsgSel}、${bareDocSel}。普通 #todo #chat #home 保持纯文本。`);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#system" data-act="hlGo" data-a="system"[^>]*>#system<\/a>/);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#trash" data-act="hlGo" data-a="trash"[^>]*>#trash<\/a>/);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#member\/owner" data-act="hlGo" data-a="member\/owner"[^>]*><span data-own="reference-label" data-reference-label="member\/owner">查看引用<\/span><\/a>/);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#member-owner" data-act="hlGo" data-a="member-owner"[^>]*><span data-own="reference-label" data-reference-label="member-owner">查看引用<\/span><\/a>/);
+  assert.match(routeHtml, new RegExp(`href="${bareMsgSel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1\\/msg_2">查看引用<\\/span><\\/a>`));
+  assert.match(routeHtml, new RegExp(`href="${bareDocSel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\\/span><\\/a>`));
+  assert.doesNotMatch(routeHtml.replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, ''), /\?source=/, 'selection query must not leak as plain text');
+  assert.match(routeHtml, /普通 #todo #chat #home 保持纯文本。/);
+
+  // Clicking the bare pasted selection address dispatches hlOpenSelectionSource with the exact decoded locator, and #member/owner routes to member-owner.
+  const navActions = nav.run(`(() => {
+    const opened = [];
+    const prevSel = hlOpenSelectionSource, prevGo = go;
+    hlOpenSelectionSource = (tid, src) => { opened.push(['selection', tid, src]); };
+    go = (to) => { opened.push(['go', to]); };
+    try {
+      A.hlGo({ a: ${JSON.stringify(bareMsgSel.slice(1))} });
+      A.hlGo({ a: ${JSON.stringify(bareDocSel.slice(1))} });
+      A.hlGo({ a: 'member/owner' });
+      A.hlGo({ a: 'system' });
+    } finally {
+      hlOpenSelectionSource = prevSel;
+      go = prevGo;
+    }
+    return JSON.stringify(opened);
+  })()`) as string;
+  assert.deepEqual(JSON.parse(navActions), [
+    ['selection', 'top_1', selObj],
+    ['selection', 'top_1', docSelObj],
+    ['go', 'member-owner'],
+    ['go', 'system'],
+  ]);
+
+  // External excerpts auto-link bare http(s) URLs with plain mdWebLink (no md-ext) and keep internal refs inert.
+  const excerptHtml = nav.run(`PDL_COMPONENTS.messageExcerpt({
+    title: 'External',
+    text: 'Visit https://example.com/issue/3. Ignore #chat-top_1 #plans/plan_3 res:topic/top_1/a.md.'
+  })`) as string;
+  assert.match(excerptHtml, /<a href="https:\/\/example\.com\/issue\/3" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/issue\/3<\/a>\./);
+  assert.doesNotMatch(excerptHtml, /\bmd-ext\b|data-reference-label|data-act="hlGo"/);
+
+  // referenceLabelTarget supports pure topics and res:work (with encoding normalization), and trash/address.changed refresh them.
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', '#chat-top_1')"), 'chat-top_1');
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'top_1')"), 'chat-top_1');
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'chat-top_1')"), 'chat-top_1');
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', '控制台')"), '');
+  assert.equal(nav.run("referenceLabelTarget('#trash', '#trash')"), '');
+  assert.equal(nav.run("referenceLabelTarget('res:work/top_1/commit:abc', 'res:work/top_1/commit:abc')"), 'res:work/top_1/commit%3Aabc');
+  assert.equal(nav.run("referenceLabelTarget('res:work/top_1/wrk_42', '自定义')"), '');
+
+  const refreshResult = await nav.run(`
+    (async () => {
+      const topicAddr = 'chat-top_live', workAddr = 'res:work/top_live/wrk_42', otherAddr = 'chat-top_other';
+      const store = { [topicAddr]: '旧主题名', [workAddr]: '旧产物名', [otherAddr]: '别的主题' };
+      const nodes = [topicAddr, workAddr, otherAddr].map((address) => ({ dataset: { referenceLabel: address }, textContent: '' }));
+      const requests = [], handlers = new Map();
+      referenceLabelsListen({ addEventListener(name, fn) { handlers.set(name, fn); } });
+      referenceLabelFallback = () => '查看引用';
+      document.querySelectorAll = () => nodes;
+      globalThis.fetch = async (_path, { body }) => {
+        const { addresses } = JSON.parse(body);
+        requests.push(addresses);
+        return { ok: true, json: async () => Object.fromEntries(addresses.filter((a) => a in store).map((a) => [a, store[a]])) };
+      };
+      await referenceLabelsIn(document);
+      store[topicAddr] = '新主题名';
+      handlers.get('address.changed')({ data: JSON.stringify({ addresses: [topicAddr] }) });
+      await referenceLabelsIn(document);
+      const afterRename = nodes.map((n) => n.textContent);
+      delete store[topicAddr];
+      delete store[workAddr];
+      handlers.get('topic.updated')({ data: JSON.stringify({ topic: { id: 'top_live', deletedAt: 1 }, trashChanged: ['top_live'] }) });
+      await referenceLabelsIn(document);
+      const afterTrash = nodes.map((n) => n.textContent);
+      return JSON.stringify({ requests, afterRename, afterTrash });
+    })()
+  `);
+  assert.deepEqual(JSON.parse(refreshResult as string), {
+    requests: [
+      ['chat-top_live', 'res:work/top_live/wrk_42', 'chat-top_other'],
+      ['chat-top_live'],
+      ['chat-top_live', 'res:work/top_live/wrk_42'],
+    ],
+    afterRename: ['新主题名', '旧产物名', '别的主题'],
+    afterTrash: ['查看引用', '查看引用', '别的主题'],
+  });
+});

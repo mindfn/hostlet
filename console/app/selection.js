@@ -157,7 +157,10 @@ function hlReadSelection() {
 
 function hlSelectionSource(value) {
   let source;
-  if (typeof value?.resource === 'string' && /^res:(topic|ref|work)\//.test(value.resource)) source = { resource: value.resource };
+  const validResource = typeof value?.resource === 'string' && (
+    typeof hlParseResourceLink === 'function' ? !!hlParseResourceLink(value.resource) : /^res:(topic|ref|work)\//.test(value.resource)
+  );
+  if (validResource) source = { resource: value.resource };
   else if (typeof value?.surface === 'string' && value.surface && typeof value.target === 'string' && value.target) {
     source = { surface: value.surface, target: value.target };
   } else return null;
@@ -269,6 +272,30 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
         }, location.origin);
         opts.after?.();
         return;
+      }
+      const kindSpec = typeof hlResourceKindFor === 'function' ? hlResourceKindFor(source.resource) : null;
+      if (kindSpec?.plugin) {
+        const invokeOpener = function () {
+          if (HL.topic?.id !== topicId || S.route !== 'chat') return;
+          const live = hlResourceKindFor(source.resource);
+          if (live?.open) {
+            return Promise.resolve(live.open(topicId, source, { after: opts.after, unavailable: unavailable }))
+              .catch(function (error) { if (HL.topic?.id === topicId) unavailable(error?.message || String(error)); });
+          }
+          const provider = hlResourceProvider();
+          if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
+          return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
+            if (HL.topic?.id !== topicId || S.route !== 'chat') return;
+            hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
+            opts.after?.();
+          }, function (error) {
+            if (HL.topic?.id === topicId) unavailable(error.message);
+          });
+        };
+        if (kindSpec.open) return invokeOpener();
+        return Promise.resolve(typeof pdlPluginNeed === 'function' ? pdlPluginNeed(kindSpec.plugin) : null).then(invokeOpener, function (error) {
+          if (HL.topic?.id === topicId) unavailable(error?.message || String(error));
+        });
       }
       const provider = hlResourceProvider();
       if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
