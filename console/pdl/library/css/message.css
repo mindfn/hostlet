@@ -9,7 +9,8 @@
 .peer-bubble .msg-body p:last-child { margin-bottom: 0; }
 .msg-excerpt { margin: var(--sp-s) 0; padding: var(--sp-s) var(--sp-m); border-radius: var(--r-s); background: var(--bg-field); }
 .msg-excerpt figcaption { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 var(--sp-s); font-size: var(--fs-s); color: var(--fg-muted); }
-.msg-excerpt blockquote { margin: var(--sp-xs) 0 0; padding: 0; box-shadow: none; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-excerpt > blockquote { margin: var(--sp-xs) 0 0; padding: 0; box-shadow: none; overflow-wrap: anywhere; }
+.msg-excerpt > blockquote > .md > :last-child { margin-bottom: 0; }
 /* 执行记录里的工具列表：最多露出 10.5 条，提示还能往下滚 */
 /* 同一组连续发言：竖线连成一条，像同一条消息的不同段落 */
 /* 中间折叠（第二版）：没有横线、不占正文；开头和结尾几乎贴在一起，靠上下渐变暗示中间收起了；开关在消息右侧 */

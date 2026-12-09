@@ -15114,3 +15114,71 @@ test('disabling works hides files/preview/export-to-work with zero works request
   assert.match(previewHtml, /data-frame-key="preview:top_decouple:3"/);
   assert.match(previewHtml, /data-frame-on-message="pluginFrameMessage"/);
 });
+
+test('external message excerpts render safe Markdown without mentions, internal refs, raw HTML, or pre-wrap blockquote override', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
+  nav.run(`
+    WHO_DATA.members = [
+      { id: 'mem_pollux', name: 'Pollux', handle: 'pollux', color: '#4c7ef3' },
+      { id: 'mem_mindfn', name: 'Mindfn', handle: 'mindfn', color: '#10b981' },
+    ];
+  `);
+
+  const sampleText = [
+    '@mindfn @zts212653 @pollux 感谢逐项查清边界，针对 `#issuecomment-7501990828` 的口径确认如下（已同步更新进 `#2286` 主正文与仓内路线图）：',
+    '',
+    '1. **`workflow-sop` 与 `Thread.backlogItemId` 耦合 → 选 A，随旧 Mission Hub / Backlog 栈一并退役**：',
+    '   - 既然后续 `workflow-sop`（`routes/workflow-sop.ts`、`callbacks.ts`）强依赖旧 `BacklogStore`，全部纳入 **`S0-3`** 一并由 `@mindfn` 拆除…',
+  ].join('\n');
+
+  const sampleHtml = nav.run(`PDL_COMPONENTS.messageExcerpt(${JSON.stringify({
+    title: 'whutzefengxie-ops 发表了新评论',
+    author: 'whutzefengxie-ops',
+    url: 'https://github.com/zts212653/clowder-ai/issues/2286#issuecomment-7537986050',
+    text: sampleText,
+  })})`) as string;
+
+  assert.match(sampleHtml, /<figure class="msg-excerpt">/);
+  assert.match(sampleHtml, /<blockquote dir="auto"><div class="md">/);
+  assert.match(sampleHtml, /<code>#issuecomment-7501990828<\/code>/);
+  assert.match(sampleHtml, /<ol><li><b><code>workflow-sop<\/code> 与 <code>Thread\.backlogItemId<\/code>/);
+  assert.match(sampleHtml, /<ul><li>[\s\S]*<code>routes\/workflow-sop\.ts<\/code>[\s\S]*<b><code>S0-3<\/code><\/b>[\s\S]*<code>@mindfn<\/code>/);
+  assert.doesNotMatch(sampleHtml, /\*\*|`/);
+  assert.doesNotMatch(sampleHtml, /class="mention"/);
+  assert.doesNotMatch(sampleHtml, /data-act="fileOpen"|ref-chip|data-act="msgJump"|data-act="thread"/);
+
+  const securityText = [
+    'Safe [GitHub Issue](https://github.com/mindfn/hostlet/issues/3?a=1&b=2) and [**bold** http](http://example.com/a).',
+    'Blocked [js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:1) [file](file:///etc/passwd) [res](res:topic/top_1/a.md) [chat](#chat-top_1) [thread](/thread/top_1) [rel](src/main.ts).',
+    'Raw <script>alert(1)</script> and <img src=x onerror=alert(1)> and $a+b$.',
+    '> Nested quote with *italic* and `inline`.',
+    '```ts',
+    'const safe = "<tag>";',
+    '```',
+  ].join('\n');
+
+  const secHtml = nav.run(`PDL_COMPONENTS.messageExcerpt(${JSON.stringify({
+    title: 'Security test',
+    author: 'ext',
+    text: securityText,
+  })})`) as string;
+
+  assert.match(secHtml, /<a class="md-ext" href="https:\/\/github\.com\/mindfn\/hostlet\/issues\/3\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">GitHub Issue<\/a>/);
+  assert.match(secHtml, /<a class="md-ext" href="http:\/\/example\.com\/a" target="_blank" rel="noopener noreferrer"><b>bold<\/b> http<\/a>/);
+  assert.doesNotMatch(secHtml, /<script|<img/i);
+  assert.match(secHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(secHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
+  assert.doesNotMatch(secHtml, /href="(?:javascript|data|vbscript|file|res|#chat-|\/thread\/|src\/)/i);
+  assert.doesNotMatch(secHtml, /data-act="(?:fileOpen|msgJump|thread)"|md-rich/);
+  assert.match(secHtml, /<blockquote>Nested quote with <i>italic<\/i> and <code>inline<\/code>\.<\/blockquote>/);
+  assert.match(secHtml, /<pre><code>[\s\S]*&lt;tag&gt;[\s\S]*<\/code><\/pre>/);
+
+  const emptyHtml = nav.run(`PDL_COMPONENTS.messageExcerpt({ title: 'Empty', text: '   ' })`) as string;
+  assert.doesNotMatch(emptyHtml, /<blockquote/);
+
+  const css = readFileSync(new URL('../console/pdl/library/css/message.css', import.meta.url), 'utf8');
+  assert.match(css, /\.msg-excerpt\s*>\s*blockquote\s*\{[^}]*\}/);
+  assert.doesNotMatch(css, /\.msg-excerpt(?:\s*>\s*|\s+)blockquote\s*\{[^}]*white-space\s*:\s*pre-wrap/);
+  assert.match(css, /\.msg-excerpt\s*>\s*blockquote\s*>\s*\.md\s*>\s*:last-child\s*\{\s*margin-bottom:\s*0;\s*\}/);
+});

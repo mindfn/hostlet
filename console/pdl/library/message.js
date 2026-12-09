@@ -15,11 +15,18 @@ PDL_COMPONENTS.messageState = function (state) {
     '<span class="hl-working-t">' + h(state.text) + '</span>' + (state.since != null ?
       ' <span class="num" data-tick="elapsed" data-since="' + h(state.since) + '">' + elapsedClock(state.since) + '</span>' : '') + '</p>';
 };
+function msgExcerptLink(url, label, protect) {
+  if (!/^https?:\/\//i.test(url) || !URL.parse(mdUnesc(url))) return '';
+  return protect('<a class="md-ext" href="' + url + '" target="_blank" rel="noopener noreferrer">') + label + protect('</a>');
+}
 PDL_COMPONENTS.messageExcerpt = function (quote) {
   const caption = [tc('hl.msg.externalExcerpt'), quote.title, quote.author].filter(Boolean).join(' · ');
   const open = quote.url ? btn(tc('hl.msg.excerptOpen'), { link: true, sm: true, act: 'openUrl', data: argAttrs({ url: quote.url }) }) : '';
+  const body = typeof renderMarkdownText === 'function'
+    ? renderMarkdownText(quote.text, { link: msgExcerptLink })
+    : (String(quote.text ?? '').trim() ? h(quote.text) : '');
   return '<figure class="msg-excerpt"><figcaption><bdi>' + h(caption) + '</bdi>' + open +
-    '</figcaption><blockquote dir="auto">' + h(quote.text) + '</blockquote></figure>';
+    '</figcaption>' + (body ? '<blockquote dir="auto">' + body + '</blockquote>' : '') + '</figure>';
 };
 PDL_COMPONENTS.floorSummary = function (summary) {
   const t = summary.toggle;
