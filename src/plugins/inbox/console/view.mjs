@@ -1,0 +1,334 @@
+export default function (ui) {
+  let mentions = [], notices = [], mutedNotices = [], mentionHydrated = false, noticeRead = 0;
+  const ROW = ui.keyed('row'), EDIT = ui.keyed('edit'), SENDING = ui.keyed('sending'), SNAP = new Map();
+
+  function plain(text, n) {
+    return ui.line(String(text || '').replace(/^(?:@[^\s]+\s*)+/, '').replace(/[*`_#>]|\[([^\]]*)\]\([^)]*\)/g, '$1'), n);
+  }
+  function memberOf(from) {
+    return from?.kind === 'member' ? ui.member(from.id) : null;
+  }
+  function whoOf(from) {
+    const m = memberOf(from);
+    const sys = ui.tc('host.system') !== 'host.system' ? ui.tc('host.system') : ui.tc('hl.common.system');
+    return m ? m.name : from?.kind === 'system' ? sys : (from?.id || '');
+  }
+  function mentionItem(x) {
+    const who = whoOf(x.from);
+    return Object.assign({}, x, {
+      key: 'm:' + x.messageId, go: 'chat-' + x.topicId + '/' + x.messageId,
+      newsLabel: x.mentioned ? ui.tc('hl.chat.newsMentionWho', who) : who,
+      newsBody: x.excerpt || x.content, tone: 'info', readMessageId: x.messageId,
+      sig: [ui.lang(), who, x.excerpt, x.content, x.createdAt],
+    });
+  }
+  function draftSource(draft) {
+    if (!draft) return null;
+    return {
+      text: draft.text,
+      revision: draft.revision,
+      replyTo: draft.replyTo || null,
+      quote: draft.quote || null,
+      refs: Array.isArray(draft.refs) ? draft.refs.slice() : [],
+      attachments: ui.attachmentsInText(draft.cachedAttachments || [], draft.text),
+    };
+  }
+  function draftItem(d) {
+    const t = ui.topicRef(d.topicId);
+    return { ...d, key: 'd:' + d.topicId, sig: [ui.lang(), t?.title] };
+  }
+  function noticeItem(n) {
+    const text = n.i18n ? ui.tText(n.i18n, n.text) : n.text;
+    return { ...n, key: 'n:' + n.id, canMute: !!n.key, resolvedText: text, sig: [ui.lang(), whoOf(n.from)] };
+  }
+  function mentionItems() { return mentions.map(mentionItem); }
+  function draftItems() { return ui.drafts.entries().map(draftItem); }
+  function noticeItems() { return notices.map(noticeItem); }
+
+  ui.registerInboxSource({ id: 'mentions', title: () => ui.t('groupMentions'), order: 20, attention: true, items: mentionItems, project: mentionRow });
+  ui.registerInboxSource({ id: 'drafts', title: () => ui.t('groupDrafts'), order: 30, items: draftItems, project: draftRow });
+  ui.registerInboxSource({ id: 'notices', title: () => ui.t('groupNotices'), order: 40, items: noticeItems, project: noticeRow });
+
+  function syncRows(sections) {
+    const seen = new Set();
+    const put = function (key, entry, extra) {
+      if (!key || !entry) return;
+      seen.add(key);
+      const snap = JSON.stringify(extra !== undefined ? [entry, extra] : entry);
+      if (SNAP.get(key) !== snap) {
+        SNAP.set(key, snap);
+        if (!ROW.set(key, entry)) ROW.touch(key);
+      }
+    };
+    for (const section of sections || ui.inboxSections()) {
+      for (const item of section.items) put(item.key, item, item.sig);
+    }
+    for (const key of Array.from(SNAP.keys())) {
+      if (!seen.has(key)) { SNAP.delete(key); ROW.delete(key); }
+    }
+  }
+  function close() {
+    if (ui.popIsOpen('inbox.drawer')) ui.closePop('inbox.drawer', true);
+  }
+  const offOpened = ui.io('address.opened', close);
+  ui.beforeRender(() => { if (ui.popIsOpen('inbox.drawer')) syncRows(); });
+
+  function setMentions(list) {
+    mentionHydrated = true;
+    mentions = ui.visibleUnread(list || []);
+    syncRows();
+    ui.drawSoon();
+  }
+  function readNotices() {
+    const read = ++noticeRead;
+    let reading;
+    try { reading = Promise.all([ui.request('GET', '/api/notices'), ui.request('GET', '/api/notices/muted')]); } catch (error) { return; }
+    reading.then(function (result) {
+      if (read !== noticeRead || ui.signal.aborted) return;
+      notices = result[0] || [];
+      mutedNotices = result[1] || [];
+      syncRows();
+      ui.drawSoon();
+    }, function () {});
+  }
+  function refreshDrafts() {
+    let refreshing;
+    try { refreshing = ui.drafts.refresh(); } catch (error) { return Promise.resolve(); }
+    return refreshing.then(function () {
+      if (!ui.signal.aborted) {
+        syncRows();
+        ui.drawSoon();
+      }
+    }, function () {});
+  }
+  function draftSourceAt(el, key) {
+    if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
+    return draftSource(ROW.peek(key) || ui.drafts.entries().find(d => 'd:' + d.topicId === key));
+  }
+  function sub(what, topicId, at) {
+    return [what, ui.topicTitle(topicId), at ? ui.formatHm(Number(at)) : ''].filter(Boolean).join(' · ');
+  }
+  function sysLabel() {
+    return ui.tc('host.system') !== 'host.system' ? ui.tc('host.system') : ui.tc('hl.common.system');
+  }
+  function mentionRow(x) {
+    const key = x.key;
+    const m = memberOf(x.from), val = EDIT.get(key)?.text ?? '', sending = !!SENDING.get(key);
+    return { key: key, cardKind: 'mention', who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : x.from.kind === 'system' ? sysLabel() : x.from.id) + ' · ' + plain(x.excerpt, 48), sub: sub(m ? ui.t('forYou') : ui.t('notice'), x.topicId, x.createdAt), full: x.content, topicId: x.topicId, replyTo: x.messageId, seen: true,
+      hasInput: true, canReply: true, inputId: 'hl-inb-' + key, inputLabel: ui.t('replyInline'), inputPh: ui.t('replyPh', m ? ' ' + m.name : ''), inputVal: val, sending: sending,
+      go: 'chat-' + x.topicId + '/' + x.messageId, goLabel: ui.t('goMessage'), goMid: x.messageId };
+  }
+  function draftRow(d) {
+    const key = d.key;
+    const t = ui.topicRef(d.topicId), editing = EDIT.get(key);
+    const source = editing?.source || (ui.rowOpen('hl-inbox', key) ? draftSource(d) : null);
+    const val = editing?.text ?? d.text, sending = !!SENDING.get(key);
+    const where = d.replyTo ? ui.t('floorDraft') : ui.t('mainDraft');
+    const shown = source || d, preview = shown.text || shown.refs?.[0]?.label || '';
+    const targetMid = d.replyTo || d.quote || '';
+    return { key: key, cardKind: 'draft', who: '', icon: 'edit', title: (t ? t.title : d.topicId) + ' · ' + plain(preview, 40), sub: sub(where, d.topicId, d.updatedAt), topicId: d.topicId, replyTo: d.replyTo || '',
+      hasInput: true, isDraft: true, inputId: 'hl-inb-' + key, inputLabel: ui.t('editDraft'), inputPh: ui.t('editDraftPh'), inputVal: val, draftSource: source, sending: sending,
+      go: targetMid ? 'chat-' + d.topicId + '/' + targetMid : 'chat-' + d.topicId, goLabel: ui.t('continueEdit'), goReply: d.replyTo || '' };
+  }
+  function noticeRow(n) {
+    const key = n.key;
+    const m = memberOf(n.from), text = n.resolvedText ?? (n.i18n ? ui.tText(n.i18n, n.text) : n.text);
+    return { key: key, id: n.id, who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : n.from.kind === 'system' ? sysLabel() : n.from.id) + ' · ' + plain(text, 48), sub: [ui.t('notice'), ui.formatHm(n.at)].join(' · '), html: ui.markdown(text), clear: true,
+      canMute: n.canMute, canMuteCategory: !!n.muteCategory,
+      actions: n.actions?.map(function (action, i) { return { label: action.labelI18n ? ui.tText(action.labelI18n, action.label) : action.label, danger: action.danger, noticeId: n.id, i: i }; }),
+      go: n.open || '', goLabel: ui.t('goNotice'), goNotice: !n.actions?.length ? n.id : '', goAt: n.at };
+  }
+  function mutedRow(rule) {
+    const m = memberOf(rule.from), fromLabel = m ? m.name : rule.from.kind === 'system' ? sysLabel() : rule.from.id;
+    const text = rule.i18n ? ui.tText(rule.i18n, rule.label) : rule.label;
+    const scopeLabel = rule.scope === 'category' ? ui.t('mutedScopeCategory') : ui.t('mutedScopeItem');
+    return { key: 'm:' + rule.id, id: rule.id, who: m ? m.id : '', icon: m ? '' : 'mute',
+      title: fromLabel + (text ? ' · ' + plain(text, 44) : ''),
+      sub: [scopeLabel, rule.key, ui.formatHm(rule.at)].filter(Boolean).join(' · ') };
+  }
+  function drawer() {
+    const sections = ui.inboxSections();
+    syncRows(sections);
+    const groups = sections.map(function (section) {
+      const keys = section.items.map(function (item) { return item.key; });
+      return { key: section.id, title: section.title, items: ui.keyedList(keys, key => section.project(ROW.get(key))) };
+    });
+    const hasUnread = sections.some(section => section.items.some(item => item.readMessageId));
+    const manyNotices = notices.length > 1;
+    const none = sections.every(function (section) { return !section.items.length; });
+    const muted = mutedNotices.map(mutedRow);
+    return { title: ui.t('title'), none: none, hasUnread: hasUnread,
+      manyNotices: manyNotices, hasFooter: hasUnread || manyNotices,
+      hasMuted: muted.length > 0, mutedCount: muted.length, muted: muted,
+      groups: groups };
+  }
+  function badge() {
+    return ui.inboxSections().reduce(function (n, section) { return n + section.items.length; }, 0);
+  }
+
+  /* Hydrate once only when hot-reloaded or enabled after the SSE stream is already open. */
+  if (ui.eventsConnected()) {
+    ui.request('GET', '/api/inbox').then(function (list) {
+      if (!mentionHydrated && !ui.signal.aborted) setMentions(list);
+    }, function () {});
+  }
+  readNotices();
+  refreshDrafts();
+
+  function replySendAction(d) {
+    const key = d.key, topicId = d.topic, replyTo = d.replyto || '';
+    const el = document.getElementById('hl-inb-' + key);
+    const content = String((el ? el.value : EDIT.peek(key)?.text) || '').trim();
+    if (!content || SENDING.peek(key)) return;
+    SENDING.set(key, true); ui.render();
+    const body = { content: content }; if (replyTo) body.replyTo = replyTo;
+    return ui.request('POST', '/api/topics/' + topicId + '/messages', body).then(function () {
+      EDIT.delete(key);
+    }).catch(function (error) { ui.fail(error); }).then(function () {
+      SENDING.delete(key); ui.render();
+    });
+  }
+  function draftSendAction(d) {
+    const key = d.key, topicId = d.topic;
+    const editing = EDIT.peek(key);
+    const source = editing?.source || draftSourceAt(document.getElementById('hl-inb-' + key), key);
+    const raw = (editing?.text ?? source?.text ?? '').trim();
+    if (!source || (!raw && !(source.refs || []).length) || SENDING.peek(key)) return;
+    SENDING.set(key, true); ui.render();
+    return ui.drafts.send(topicId, source, raw, !!editing).then(function (sent) {
+      if (sent) EDIT.delete(key);
+    }).catch(ui.fail).finally(function () {
+      SENDING.delete(key); ui.render();
+    });
+  }
+
+  return {
+    models: { drawer: drawer, badge: badge },
+    inputs: {
+      type(e) {
+        const target = e?.target, key = target?.dataset?.key, kind = target?.dataset?.kind;
+        if (!key) return;
+        const source = EDIT.peek(key)?.source || (kind === 'draft' ? draftSourceAt(target, key) : undefined);
+        if (kind === 'draft' && !source) return;
+        EDIT.set(key, { text: target.value, source: source });
+      },
+    },
+    actions: {
+      go(d) {
+        if (/^https?:\/\//.test(d.a)) return void window.open(d.a, '_blank', 'noopener');
+        const after = function () {
+          if (ui.signal.aborted) return;
+          close();
+          if (d.mid) ui.readMessage(d.topic, d.mid);
+          if (d.notice) ui.request('DELETE', '/api/notices/' + d.notice + '?at=' + d.at).catch(function (error) { ui.fail(error); });
+        };
+        if (d.reply) {
+          const chat = /^chat-([^/]+)(?:\/(.+))?$/.exec(String(d.a || '').replace(/^#/, ''));
+          if (chat) return ui.openTopic(chat[1], { mid: chat[2] || d.reply, openReply: true, after: after });
+        }
+        return ui.go(d.a, after);
+      },
+      readAll() {
+        return ui.request('POST', '/api/inbox/read').then(function (result) {
+          if (result && result.read) ui.toast(ui.t('readAllDone', result.read));
+        }).catch(ui.fail);
+      },
+      readMessage(d) { return ui.readMessage(d.topic, d.mid); },
+      replySend: replySendAction,
+      submit(d) {
+        if (d.kind === 'draft') return draftSendAction(d);
+        return replySendAction(d);
+      },
+      draftSend: draftSendAction,
+      draftClear(d) {
+        EDIT.delete(d.key);
+        return ui.drafts.clear(d.topic);
+      },
+      noticeAct(d) {
+        const getAction = function () {
+          const notice = notices.find(function (n) { return n.id === d.id; });
+          return notice?.actions?.[d.i];
+        };
+        const action = getAction();
+        if (!action) return;
+        if (action.open) {
+          ui.go(action.open, close);
+          return;
+        }
+        const run = function (values) {
+          return ui.request(action.method, action.path, Object.assign({}, action.body, values)).then(function (result) {
+            if (typeof result?.feedback === 'string') ui.toast(result.feedback);
+          }).catch(function (error) { ui.fail(error); });
+        };
+        if (!action.confirm) return run();
+        const confirm = action.confirm;
+        const cTitle = confirm.titleI18n ? ui.tText(confirm.titleI18n, confirm.title) : confirm.title;
+        const cText = confirm.textI18n ? ui.tText(confirm.textI18n, confirm.text) : confirm.text;
+        const cOk = confirm.okI18n ? ui.tText(confirm.okI18n, confirm.ok || action.label) : (confirm.ok || (action.labelI18n ? ui.tText(action.labelI18n, action.label) : action.label));
+        const fields = (confirm.fields || []).map(function (field, index) {
+          const id = 'notice-field-' + index;
+          const label = field.labelI18n ? ui.tText(field.labelI18n, field.label) : field.label;
+          if (field.options) return { id: id, label: label, options: field.options.map(function (option) { return { v: option.value, label: option.label }; }), value: field.options[0]?.value };
+          return { id: id, check: label };
+        });
+        ui.dialog({ title: cTitle, text: { parts: String(cText || '').split('\n').flatMap(function (line, index) { return index ? [{ br: true }, { lit: line }] : [{ lit: line }]; }) },
+          ok: cOk, danger: action.danger, fields: fields.length ? fields : undefined, on: function () {
+            if (JSON.stringify(getAction()) !== JSON.stringify(action)) return ui.toast(ui.t('noticeUpdated'));
+            const values = {};
+            (confirm.fields || []).forEach(function (field, index) {
+              const id = 'notice-field-' + index;
+              values[field.name] = field.check ? !!document.getElementById(id)?.checked : ui.val(id);
+            });
+            return run(values);
+          }
+        });
+      },
+      noticeClear(d) { return ui.request('DELETE', d.id ? '/api/notices/' + d.id : '/api/notices').catch(function (error) { ui.fail(error); }); },
+      noticeMute(d) {
+        return ui.request('POST', '/api/notices/' + d.id + '/mute', d.scope ? { scope: d.scope } : {}).then(function (rule) {
+          ui.toast(rule?.scope === 'category' ? ui.t('mutedCategoryDone') : ui.t('mutedItemDone'));
+        }).catch(function (error) { ui.fail(error); });
+      },
+      noticeUnmute(d) {
+        return ui.request('DELETE', '/api/notices/muted/' + d.id).then(function () {
+          ui.toast(ui.t('unmutedDone'));
+        }).catch(function (error) { ui.fail(error); });
+      },
+      deleteMessage(d) { return ui.deleteMessage(d.mid); },
+    },
+    events: {
+      open() {
+        if (mentions.length) {
+          mentions = [];
+          mentionHydrated = false;
+          syncRows();
+          ui.drawSoon();
+        }
+        readNotices();
+        refreshDrafts();
+      },
+      'inbox.changed'(list) { setMentions(list); },
+      'notices.changed'() { readNotices(); },
+      'drafts.changed'() { refreshDrafts(); },
+      'message.deleted'(d) {
+        if (!d?.id) return;
+        const next = mentions.filter(item => item.messageId !== d.id);
+        if (next.length !== mentions.length) {
+          mentions = next;
+          syncRows();
+          ui.drawSoon();
+        }
+      },
+    },
+    dispose() {
+      offOpened();
+      mentions = [];
+      notices = [];
+      mutedNotices = [];
+      SNAP.clear();
+      ROW.clear();
+      EDIT.clear();
+      SENDING.clear();
+    },
+  };
+}

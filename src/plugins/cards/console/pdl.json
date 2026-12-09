@@ -48,7 +48,8 @@
    "permConfirm": "权限确认",
    "permWaiting": "等你确认",
    "permAnswered": "已答",
-   "waitingConfirm": "等你确认：{0}"
+   "waitingConfirm": "等你确认：{0}",
+   "inboxTitle": "等你确认"
   },
   "en": {
    "answer": "Confirm",
@@ -97,7 +98,8 @@
    "permConfirm": "Permission",
    "permWaiting": "Waiting for you",
    "permAnswered": "Answered",
-   "waitingConfirm": "Awaiting confirmation: {0}"
+   "waitingConfirm": "Awaiting confirmation: {0}",
+   "inboxTitle": "Waiting for you"
   }
  },
  "templates": [

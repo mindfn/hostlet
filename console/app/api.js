@@ -1,13 +1,13 @@
 /* Data layer: reads over fetch, pushes over server-sent events. Everything the pages show is in HL. */
 'use strict';
-const HL = { topics: new Map(), trash: [], members: [], adapters: [], mentions: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, busy: {}, drafts: [], notices: [], mutedNotices: [], topic: null, ready: false };
+const HL = { topics: new Map(), trash: [], members: [], adapters: [], owner: { id: 'owner', kind: 'person', name: '', handle: 'me', enabled: true }, busy: {}, drafts: [], topic: null, ready: false };
 /* What is open on screen (popups): kept where the engine watches, so opening and closing draws only what changed. */
-const HU = pdlTrack({ pop: null, inbox: false, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', topicTag: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
+const HU = pdlTrack({ pop: null, extQ: { plugins: '' }, extSel: { plugins: '' }, extCatalogLimit: 20, reply: null, quote: '', composeRefs: {}, topicQ: '', topicTag: '', newText: localStorage.getItem('hostlet.newDraft') || '', newSending: false, newParent: '', newFrom: null, mainTabs: {}, runSessionKey: '', runSessionTopic: '', hiddenViewNotices: {} }, 'HU');
 /* What a person sees fail here (a request refused, a script error) is told to the host, which writes it to its log:
    a member asked to look into it reads the same thing, and can call the same route again. */
 function hlReport(kind, message) { try { fetch('/api/console/report', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: kind, message: String(message).slice(0, 600), where: location.hash || '#' }) }).catch(function () {}); } catch (e) { /* telling the host must never be what breaks the page */ } }
 ENGINE_PARTS.report = hlReport;
-/* Keyed row stores for execution panel and inbox (strictly follow tracked-source invariant). */
+/* Keyed row stores for execution rows (strictly follow tracked-source invariant). */
 const HL_RUN_MEMBER_ROW = pdlKeyed('hlRunMember');
 const HL_RUN_MEMBER_SNAP = new Map();
 function hlRunTouchMember(memberId) { if (memberId) HL_RUN_MEMBER_ROW.touch('m:' + memberId); }
@@ -26,11 +26,6 @@ function hlRunSyncParticipants(participants) {
     if (!seen.has(k)) { HL_RUN_MEMBER_SNAP.delete(k); HL_RUN_MEMBER_ROW.touch(k); }
   }
 }
-const HL_INBOX_ROW = pdlKeyed('hlInboxRow');
-const HL_INBOX_EDIT = pdlKeyed('hlInboxEdit');
-const HL_INBOX_SENDING = pdlKeyed('hlInboxSending');
-const HL_INBOX_SNAP = new Map();
-function hlInboxTouchAll() { HL_INBOX_ROW.touchAll(); }
 const HL_STREAM_ROW = pdlKeyed('hlStreamRow');
 let HL_STREAM_FAST = false, HL_STREAM_DIRTY = false, HL_MEMBERS_VER = 0, HL_OWNER_VER = 0;
 function hlStreamMarkDirty() { HL_STREAM_DIRTY = true; HL_STREAM_FAST = false; }
@@ -45,32 +40,6 @@ function hlStreamTouchAll() {
 }
 function hlDraftHasContent(d) {
   return !!(d && typeof d !== 'string' && (String(d.text || '').trim() || (Array.isArray(d.refs) && d.refs.length)));
-}
-function hlInboxSync() {
-  const seen = new Set();
-  const put = function (k, entry, extra) {
-    seen.add(k);
-    const snap = JSON.stringify(extra !== undefined ? [entry, extra] : entry);
-    if (HL_INBOX_SNAP.get(k) !== snap) {
-      HL_INBOX_SNAP.set(k, snap);
-      if (!HL_INBOX_ROW.set(k, entry)) HL_INBOX_ROW.touch(k);
-    }
-  };
-  for (const item of (typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems() : [])) {
-    put(item.key, item, item.sig);
-  }
-  for (const m of (HL.mentions || [])) put('m:' + m.messageId, m);
-  for (const d of (HL.drafts || [])) {
-    if (!hlDraftHasContent(d)) continue;
-    const cachedAttachments = hlReadCachedAttachments(d.topicId).map(function (file) {
-      return { path: file.path };
-    });
-    put('d:' + d.topicId, { ...d, cachedAttachments: cachedAttachments });
-  }
-  for (const n of (HL.notices || [])) put('n:' + n.id, n);
-  for (const k of Array.from(HL_INBOX_SNAP.keys())) {
-    if (!seen.has(k)) { HL_INBOX_SNAP.delete(k); HL_INBOX_ROW.delete(k); }
-  }
 }
 function hlFetch(method, path, body, signal) {
   return hlRequest(method, path, { headers: body ? { 'content-type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined, signal: signal });
@@ -110,7 +79,6 @@ function hlSetOwner(owner) {
     HL_OWNER_VER++;
     hlMdInvalidate();
     if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
-    hlInboxTouchAll();
     hlStreamTouchAll();
   }
   Object.assign(HL.owner, { avatarPath: undefined }, owner);
@@ -182,8 +150,6 @@ function hlMsgRemoved(d) {
     if (typeof hlTrajForgetMid === 'function') hlTrajForgetMid(d.id);
     else { if (HU.trajFocus === d.id) { HU.trajFocus = ''; HU.trajPick = ''; } }
   }
-  HL.mentions = hlVisibleUnread(HL.mentions);
-  hlInboxSync();
 }
 function hlRunner(byTopic, topicId, memberId, running) {
   const ids = byTopic[topicId] || [];
@@ -360,8 +326,8 @@ function hlApplyI18n(data) {
   if (data.lang) hlApplyLang(data.lang);
 }
 function hlLoadShared() {
-  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/drafts'), hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
-    .then(function ([, members, config, owner, drafts, notices, mutedNotices, i18nData]) { Object.assign(HL, { members, drafts, notices, mutedNotices, ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); hlInboxSync(); return hlTrashRead(); });
+  return Promise.all([hlNavStart(), hlFetch('GET', '/api/members'), hlConfigRefresh(), hlFetch('GET', '/api/owner'), hlFetch('GET', '/api/i18n').catch(function () { return null; }), hlBusy(), hlPluginIndexStart()])
+    .then(function ([, members, config, owner, i18nData]) { Object.assign(HL, { members, ready: true }); hlSetOwner(owner); hlApplyI18n(i18nData); hlSyncLang(config); return hlTrashRead(); });
 }
 /* What a topic's page shows beyond its channel: its description, what it uses, and the directories that can be looked at. */
 function hlTopicViewAvailability(id) {
@@ -913,35 +879,12 @@ function hlPushStream(url) {
 let HL_EVENTS = null;
 function hlConnect() {
   if (HL_EVENTS) return;
-  let noticeRead = 0, membersRead = 0, stateRead = 0;
+  let membersRead = 0, stateRead = 0;
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
   referenceLabelsListen(es);
   hlNavListen(es);
-  es.addEventListener('open', function () {
-    if (HL.mentions.length) {
-      HL.mentions = [];
-      hlInboxSync();
-      hlDrawSoon();
-    }
-  });
   es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
-  on('inbox.changed', function (messages) {
-    HL.mentions = hlVisibleUnread(messages || []);
-    hlInboxSync();
-  });
-  const readNotices = function () {
-    const read = ++noticeRead;
-    Promise.all([hlFetch('GET', '/api/notices'), hlFetch('GET', '/api/notices/muted')]).then(function ([notices, mutedNotices]) {
-      if (read !== noticeRead) return;
-      HL.notices = notices;
-      HL.mutedNotices = mutedNotices;
-      hlInboxSync();
-      hlDrawSoon();
-    }, function () { /* The stream will refresh the inbox when it reconnects. */ });
-    return false;
-  };
-  es.addEventListener('open', readNotices);
   hlPluginListen(es);
   hlTopicViewListen(es);
   let trashRefresh;
@@ -983,7 +926,6 @@ function hlConnect() {
       hlAttachKeep(id, []);
     }
     HL.drafts = HL.drafts.filter(function (draft) { return !gone.has(draft.topicId); });
-    hlInboxSync();
     trashChanged();
   });
   /* A plugin asks for an address to be shown beside the topic it belongs to (a work a member opened): shown when that topic is the one open. */
@@ -991,8 +933,6 @@ function hlConnect() {
     if (HL.topic && HL.topic.id === d.topicId && S.route === 'chat') hlWorkbenchShow(d.url, d.title, d.frame, d.initialUrl);
     return false;
   });
-  on('notices.changed', readNotices);
-  on('drafts.changed', function () { hlFetch('GET', '/api/drafts').then(function (d) { HL.drafts = d; hlInboxSync(); hlDrawSoon(); }, function () {}); return false; });
   on('members.changed', function () {
     const reading = ++membersRead;
     hlFetch('GET', '/api/members').then(function (m) {
@@ -1001,8 +941,7 @@ function hlConnect() {
       HL_MEMBERS_VER++;
       if (typeof HL_NAV_ROW !== 'undefined') HL_NAV_ROW.touchAll();
       hlRunTouchAll();
-      hlInboxTouchAll();
-      hlStreamTouchAll();
+        hlStreamTouchAll();
       if (HL.topic) hlParticipantsRead(HL.topic);
       hlMdInvalidate();
       render(true);

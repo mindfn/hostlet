@@ -178,7 +178,7 @@ const RADIO_GROUPS = {};
 const BADGES = pdlReads('badge');
 const CHANGES = {};
 const FORMS = {};
-/* 区域可以替换的外壳部分：NAV_OVERRIDE[space]() 返回整个二级列表 HTML；OVERLAY_OVERRIDE.inbox() 返回待办浮窗 HTML；KEY_FNS 里的函数返回 true 表示已处理按键 */
+/* 区域可以替换的外壳部分：NAV_OVERRIDE[space]() 返回整个二级列表 HTML；KEY_FNS 里的函数返回 true 表示已处理按键 */
 const NAV_OVERRIDE = {};
 const OVERLAY_OVERRIDE = {};
 /* 弹窗登记：POPUPS[key]() 返回这个弹窗现在的内容（没开就返回 ''）；key 对应 PDL_POPUPS 里的声明。栈、层级、遮罩由引擎推导（frame.js） */
