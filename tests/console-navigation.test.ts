@@ -15116,8 +15116,23 @@ test('disabling works hides files/preview/export-to-work with zero works request
 });
 
 test('external message excerpts render safe Markdown without mentions, internal refs, raw HTML, or pre-wrap blockquote override', () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
+  const nav = consoleNav(false);
+  nav.run(`
+    globalThis.__docClicks = [];
+    document.addEventListener = (type, fn) => { if (type === 'click') __docClicks.push(fn); };
+  `);
+  nav.load(
+    'pdl/library/format.js',
+    'pdl/library/identity.js',
+    'pdl/library/markdown-text.js',
+    'pdl/library/markdown.js',
+    'pdl/library/charts.js',
+    'app/store.js',
+    'app/pages.js',
+    'pdl/library/icons.js',
+    'pdl/library/buttons.js',
+    'pdl/library/message.js',
+  );
   nav.run(`
     WHO_DATA.members = [
       { id: 'mem_pollux', name: 'Pollux', handle: 'pollux', color: '#4c7ef3' },
@@ -15149,7 +15164,7 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.doesNotMatch(sampleHtml, /data-act="fileOpen"|ref-chip|data-act="msgJump"|data-act="thread"/);
 
   const securityText = [
-    'Safe [GitHub Issue](https://github.com/mindfn/hostlet/issues/3?a=1&b=2) and [**bold** http](http://example.com/a).',
+    'Safe [GitHub Issue](https://github.com/mindfn/hostlet/issues/3?a=1&b=2) and [**bold** http](http://example.com/a) and [Preview](http://127.0.0.1:5173/demo).',
     'Blocked [js](javascript:alert(1)) [data](data:text/html,hi) [vb](vbscript:1) [file](file:///etc/passwd) [res](res:topic/top_1/a.md) [chat](#chat-top_1) [thread](/thread/top_1) [rel](src/main.ts).',
     'Raw <script>alert(1)</script> and <img src=x onerror=alert(1)> and $a+b$.',
     '> Nested quote with *italic* and `inline`.',
@@ -15164,8 +15179,10 @@ test('external message excerpts render safe Markdown without mentions, internal 
     text: securityText,
   })})`) as string;
 
-  assert.match(secHtml, /<a class="md-ext" href="https:\/\/github\.com\/mindfn\/hostlet\/issues\/3\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">GitHub Issue<\/a>/);
-  assert.match(secHtml, /<a class="md-ext" href="http:\/\/example\.com\/a" target="_blank" rel="noopener noreferrer"><b>bold<\/b> http<\/a>/);
+  assert.match(secHtml, /<a href="https:\/\/github\.com\/mindfn\/hostlet\/issues\/3\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">GitHub Issue<\/a>/);
+  assert.match(secHtml, /<a href="http:\/\/example\.com\/a" target="_blank" rel="noopener noreferrer"><b>bold<\/b> http<\/a>/);
+  assert.match(secHtml, /<a href="http:\/\/127\.0\.0\.1:5173\/demo" target="_blank" rel="noopener noreferrer">Preview<\/a>/);
+  assert.doesNotMatch(secHtml, /\bmd-ext\b/);
   assert.doesNotMatch(secHtml, /<script|<img/i);
   assert.match(secHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(secHtml, /&lt;img src=x onerror=alert\(1\)&gt;/);
@@ -15173,6 +15190,30 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.doesNotMatch(secHtml, /data-act="(?:fileOpen|msgJump|thread)"|md-rich/);
   assert.match(secHtml, /<blockquote>Nested quote with <i>italic<\/i> and <code>inline<\/code>\.<\/blockquote>/);
   assert.match(secHtml, /<pre><code>[\s\S]*&lt;tag&gt;[\s\S]*<\/code><\/pre>/);
+
+  // Clicking a body link from an external excerpt (even a preview-eligible localhost URL) must NOT be intercepted
+  // by the console's a.md-ext router, whereas a regular message link with class="md-ext" routes to the workbench preview.
+  const regularMsgHtml = nav.run(`mdLite('[Preview](http://127.0.0.1:5173/demo)')`) as string;
+  assert.match(regularMsgHtml, /<a class="md-ext" href="http:\/\/127\.0\.0\.1:5173\/demo" target="_blank" rel="noopener noreferrer">Preview<\/a>/);
+  const clickOutcome = nav.run(`(() => {
+    const routed = [];
+    HL.topic = { id: 'top_x' };
+    S.route = 'chat';
+    hlResourceProvider = () => ({ openPreview: (url) => { routed.push(['preview', url]); return 'preview:0'; } });
+    A.openUrl = (args) => { routed.push(['openUrl', args.url]); };
+    const dispatch = (href, hasMdExt) => {
+      const link = { href, closest: (sel) => (sel === 'a.md-ext' && hasMdExt ? link : null) };
+      const ev = { target: link, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      __docClicks.forEach((fn) => fn(ev));
+      return ev.defaultPrevented;
+    };
+    const excerptPrevented = dispatch('http://127.0.0.1:5173/demo', /class="[^"]*\\bmd-ext\\b/.test(${JSON.stringify(secHtml)}));
+    const regularPrevented = dispatch('http://127.0.0.1:5173/demo', /class="[^"]*\\bmd-ext\\b/.test(${JSON.stringify(regularMsgHtml)}));
+    return { excerptPrevented, regularPrevented, routed };
+  })()`) as { excerptPrevented: boolean; regularPrevented: boolean; routed: [string, string][] };
+  assert.equal(clickOutcome.excerptPrevented, false);
+  assert.equal(clickOutcome.regularPrevented, true);
+  assert.deepEqual(Array.from(clickOutcome.routed, (r) => Array.from(r)), [['preview', 'http://127.0.0.1:5173/demo']]);
 
   const emptyHtml = nav.run(`PDL_COMPONENTS.messageExcerpt({ title: 'Empty', text: '   ' })`) as string;
   assert.doesNotMatch(emptyHtml, /<blockquote/);
