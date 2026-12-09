@@ -1,7 +1,7 @@
 /* Start: the theme pack comes from two JSON files, the data from the host, then the first screen opens. */
 'use strict';
 referenceLabelFallback = () => tc('host.reference.open');
-referenceLabelResourceKinds = (kind) => typeof HL_RESOURCE_KINDS !== 'undefined' && HL_RESOURCE_KINDS.get(kind)?.labelMode === 'address';
+referenceLabelResourceLookup = (kind) => (typeof HL_RESOURCE_KINDS !== 'undefined' ? HL_RESOURCE_KINDS.get(kind) || null : null);
 MD_REF.label = function (href, text) {
   const address = referenceLabelTarget(href, text);
   return address ? { address, text: referenceLabelFallback() } : null;

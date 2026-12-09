@@ -57,7 +57,7 @@ function mdBuildResourceKinds(index, activeTopicId) {
   const kinds = new Map();
   const add = function (name, spec, plugin) {
     if (!/^[a-z][a-z0-9_-]*$/.test(name) || !spec || typeof spec !== 'object') return;
-    if (plugin && Object.hasOwn(MD_BUILTIN_RESOURCE_KINDS, name)) return;
+    if (kinds.has(name)) return;
     const ownerMode = spec.owner === 'active' ? 'active' : 'topic';
     const labelMode = spec.label === 'address' ? 'address' : 'path';
     kinds.set(name, {

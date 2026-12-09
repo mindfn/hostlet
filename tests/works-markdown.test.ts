@@ -290,15 +290,27 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const emphP1Text = emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
   assert.match(emphP1Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
 
-  // Plugin-declared custom resource kinds in /api/console/pdl auto-link, resolve address labels, and route via Console selection open.
+  // Plugin-declared custom resource kinds in /api/console/pdl auto-link, resolve single & multi-segment address labels, and route via Console selection open.
   const datasetIndex = {
     dataset: { resources: { dataset: { owner: 'topic', singleSegment: true, label: 'address' } } },
+    datasetMulti: { resources: { report: { owner: 'topic', label: 'address' } } },
   };
-  const { root: dsStandalone } = markdown('样本 res:dataset/top_docs/ds_9 与未知 res:other/top_docs/x。', undefined, true, datasetIndex);
+  const { root: dsStandalone } = markdown('样本 res:dataset/top_docs/ds_9、受限 res:dataset/top_docs/a/b、多段 res:report/top_docs/reports/run-9.json 与未知 res:other/top_docs/x。', undefined, true, datasetIndex);
   const dsStandaloneLinks = dsStandalone.find('a');
-  assert.equal(dsStandaloneLinks.length, 1);
+  assert.equal(dsStandaloneLinks.length, 2);
   assert.equal(dsStandaloneLinks[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_docs/ds_9');
   assert.match(dsStandaloneLinks[0]!.href, /^\/#chat-top_docs\?source=/);
+  assert.equal(dsStandaloneLinks[1]!.find('span')[0]?.dataset.referenceLabel, 'res:report/top_docs/reports/run-9.json');
+  assert.match(dsStandaloneLinks[1]!.href, /^\/#chat-top_docs\?source=/);
+
+  // Duplicate resource kind declarations follow first-plugin-wins consistently with Console.
+  const dupIndex = {
+    alpha: { resources: { dataset: { owner: 'topic', label: 'address' } } },
+    beta: { resources: { dataset: { owner: 'active', label: 'path' } } },
+  };
+  const { root: dupRoot } = markdown('冲突 res:dataset/top_docs/reports/run-9.json。', undefined, true, dupIndex);
+  assert.equal(dupRoot.find('a')[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_docs/reports/run-9.json');
+  assert.match(dupRoot.find('a')[0]!.href, /^\/#chat-top_docs\?source=/);
   const { root: dsEmbedded, messages: dsMsgs } = markdown('样本 res:dataset/top_docs/ds_9。', undefined, false, datasetIndex);
   const dsLink = dsEmbedded.find('a')[0]!;
   let dsPrevented = false;

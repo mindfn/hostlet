@@ -805,7 +805,8 @@ function hlPluginBind(pk, registration, module) {
       if (!spec || typeof spec.open !== 'function') {
         throw new Error('Resource kind registration must provide open()');
       }
-      if (HL_RESOURCE_OPENERS.has(kind)) throw new Error('Resource kind already registered: ' + kind);
+      let byPlugin = HL_RESOURCE_OPENERS.get(kind);
+      if (byPlugin?.has(pk)) throw new Error('Resource kind already registered by plugin: ' + kind);
       const entry = {
         plugin: pk,
         owner: spec.owner === 'active' ? 'active' : 'topic',
@@ -814,13 +815,16 @@ function hlPluginBind(pk, registration, module) {
         label: spec.label === 'address' ? 'address' : 'path',
         open: spec.open,
       };
-      HL_RESOURCE_OPENERS.set(kind, entry);
+      if (!byPlugin) { byPlugin = new Map(); HL_RESOURCE_OPENERS.set(kind, byPlugin); }
+      byPlugin.set(pk, entry);
       if (typeof hlSyncResourceKinds === 'function') hlSyncResourceKinds();
       HL_PLUGIN_MSG_EPOCH++;
       if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
       const release = function () {
-        if (HL_RESOURCE_OPENERS.get(kind) !== entry) return;
-        HL_RESOURCE_OPENERS.delete(kind);
+        const current = HL_RESOURCE_OPENERS.get(kind);
+        if (current?.get(pk) !== entry) return;
+        current.delete(pk);
+        if (!current.size) HL_RESOURCE_OPENERS.delete(kind);
         if (typeof hlSyncResourceKinds === 'function') hlSyncResourceKinds();
         HL_PLUGIN_MSG_EPOCH++;
         if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();

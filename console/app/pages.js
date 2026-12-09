@@ -45,30 +45,50 @@ MD_REF.bareAnchor = function (href) {
 /* Canonical resource URIs (res:<kind>/<owner>/<path>) build from built-ins + plugin fragments/openers. */
 let HL_RESOURCE_KINDS = mdBuildResourceKinds({}, function () { return HL.topic?.id || ''; });
 function hlSyncResourceKinds() {
+  const prev = HL_RESOURCE_KINDS;
   const kinds = mdBuildResourceKinds(typeof hlDocumentPlugins === 'object' ? hlDocumentPlugins : {}, function () { return HL.topic?.id || ''; });
   if (typeof HL_RESOURCE_OPENERS !== 'undefined') {
-    HL_RESOURCE_OPENERS.forEach(function (entry, name) {
+    HL_RESOURCE_OPENERS.forEach(function (byPlugin, name) {
       const existing = kinds.get(name);
       if (existing) {
-        existing.open = entry.open;
-        if (!existing.plugin) existing.plugin = entry.plugin;
+        const matched = existing.plugin ? byPlugin.get(existing.plugin) : null;
+        if (matched) existing.open = matched.open;
         return;
       }
-      const ownerMode = entry.owner === 'active' ? 'active' : 'topic';
-      const labelMode = entry.label === 'address' ? 'address' : 'path';
+      const first = byPlugin.values().next().value;
+      if (!first) return;
+      const ownerMode = first.owner === 'active' ? 'active' : 'topic';
+      const labelMode = first.label === 'address' ? 'address' : 'path';
       kinds.set(name, {
-        plugin: entry.plugin,
+        plugin: first.plugin,
         owner: ownerMode,
-        lineSuffix: !!entry.lineSuffix,
-        singleSegment: !!entry.singleSegment,
+        lineSuffix: !!first.lineSuffix,
+        singleSegment: !!first.singleSegment,
         labelMode: labelMode,
-        open: entry.open,
+        open: first.open,
         topicId: function (owner) { return ownerMode === 'active' ? (HL.topic?.id || '') : owner; },
         label: function (path, line) { return labelMode === 'address' ? '' : path + line; },
       });
     });
   }
   HL_RESOURCE_KINDS = kinds;
+  let changed = false;
+  const names = new Set([...prev.keys(), ...kinds.keys()]);
+  names.forEach(function (name) {
+    const before = prev.get(name), after = kinds.get(name);
+    if (before?.plugin !== after?.plugin || before?.owner !== after?.owner || before?.labelMode !== after?.labelMode
+        || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
+      changed = true;
+      if (typeof referenceLabelsRefresh === 'function') {
+        referenceLabelsRefresh(function (addr) { return addr.startsWith('res:' + name + '/'); }, true);
+      }
+    }
+  });
+  if (changed) {
+    if (typeof hlMdInvalidate === 'function') hlMdInvalidate();
+    if (typeof HL_PLUGIN_MSG_EPOCH !== 'undefined') HL_PLUGIN_MSG_EPOCH++;
+    if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+  }
 }
 function hlParseResourceLink(href) {
   return mdParseResourceUri(href, HL_RESOURCE_KINDS);

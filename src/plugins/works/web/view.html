@@ -256,8 +256,8 @@ function mdBareAllowed(addr) {
   return !addr.startsWith('#') || mdBareAnchorAllowed(addr, (route) => mdPageRoutes.has(route), (route) => mdItemRoutes.has(route));
 }
 let mdResourceKinds = mdBuildResourceKinds({}, () => topic);
-if (typeof referenceLabelResourceKinds !== 'undefined') {
-  referenceLabelResourceKinds = (kind) => mdResourceKinds.get(kind)?.labelMode === 'address';
+if (typeof referenceLabelResourceLookup !== 'undefined') {
+  referenceLabelResourceLookup = (kind) => mdResourceKinds.get(kind) || null;
 }
 const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
 const mdQuote = /^ {0,3}> ?/;

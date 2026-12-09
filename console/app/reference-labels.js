@@ -4,25 +4,33 @@ const REFERENCE_LABEL_SELECTOR = '[data-reference-label]';
 const REFERENCE_LABEL_CACHE = new Map(), REFERENCE_LABEL_NODES = new WeakMap();
 let referenceLabelQueue = [];
 let referenceLabelFallback = () => '…';
-let referenceLabelResourceKinds = (kind) => kind === 'work';
+let referenceLabelResourceLookup = (kind) => (kind === 'work' ? { labelMode: 'address', singleSegment: true, lineSuffix: false } : null);
 
 function referenceLabelTarget(href, text) {
   const label = text.trim().replace(/^`([^`]+)`$/, '$1');
   const canonicalAddressResource = (raw) => {
-    const match = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/([^/?#\s]+)$/.exec(raw);
-    if (!match || !referenceLabelResourceKinds(match[1])) return '';
+    const match = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(raw);
+    if (!match) return null;
+    const spec = referenceLabelResourceLookup(match[1]);
+    if (!spec || spec.labelMode !== 'address') return null;
+    const tail = spec.lineSuffix ? match[3].replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : match[3];
+    const parts = tail.split('/');
+    if (!parts.length || (spec.singleSegment && parts.length !== 1)) return null;
     let decoded;
-    try { decoded = decodeURIComponent(match[3]); } catch { return ''; }
-    if (!decoded || /[/\\\0]/.test(decoded) || decoded === '.' || decoded === '..') return '';
-    return 'res:' + match[1] + '/' + match[2] + '/' + encodeURIComponent(decoded);
+    try {
+      decoded = parts.map(decodeURIComponent);
+      if (decoded.some((part) => !part || /[/\\\0]/.test(part) || part === '.' || part === '..')) return null;
+    } catch { return null; }
+    return {
+      canonical: ['res:' + match[1], match[2]].concat(decoded.map(encodeURIComponent)).join('/'),
+      path: decoded.join('/'),
+      rawPath: tail,
+    };
   };
   if (href.startsWith('res:')) {
-    const canonical = canonicalAddressResource(href);
-    if (!canonical) return '';
-    const itemId = href.slice(href.lastIndexOf('/') + 1);
-    let decoded = itemId;
-    try { decoded = decodeURIComponent(itemId); } catch {}
-    return label === itemId || label === decoded || label === href || label === canonical ? canonical : '';
+    const parsed = canonicalAddressResource(href);
+    if (!parsed) return '';
+    return label === parsed.rawPath || label === parsed.path || label === href || label === parsed.canonical ? parsed.canonical : '';
   }
   let fragment = href;
   if (!href.startsWith('#')) {
@@ -39,7 +47,7 @@ function referenceLabelTarget(href, text) {
   if (topic[3]) {
     try {
       const parsed = JSON.parse(decodeURIComponent(topic[3]));
-      const resAddr = typeof parsed?.resource === 'string' && parsed.resource.startsWith('res:') ? canonicalAddressResource(parsed.resource) : '';
+      const resAddr = typeof parsed?.resource === 'string' && parsed.resource.startsWith('res:') ? canonicalAddressResource(parsed.resource)?.canonical || '' : '';
       if (resAddr) return resAddr;
     } catch {}
   }

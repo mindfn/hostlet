@@ -15349,6 +15349,95 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.doesNotMatch(ds.afterDisableHtml, /<a\b/);
   assert.equal(ds.parsedAfterDisable, null);
 
+  // Multi-segment label:"address" paths honor singleSegment, and duplicate resource kind declarations keep owner spec + opener aligned through unload handover.
+  const dupFlow = await nav.run(`(async () => {
+    const opened = [];
+    const savedTopicAct = A.hlTopic, savedNeed = pdlPluginNeed;
+    globalThis.hlDocumentFor = () => null;
+    globalThis.hlDocumentFrameFor = () => null;
+    HL.topic = { id: 'top_active' };
+    A.hlTopic = ({ id, after }) => { HL.topic = { id }; S.route = 'chat'; after?.(); };
+    pdlPluginNeed = async (pk) => {
+      if (pk === 'alpha') {
+        hlPluginBind('alpha', PLUG_INDEX.get('alpha'), {
+          default(ui) {
+            ui.registerResourceKind('dataset', {
+              owner: 'topic', label: 'address',
+              open(topicId, source, opts) { opened.push(['alpha', topicId, source]); opts.after?.(); },
+            });
+            return {};
+          },
+        });
+      }
+      if (pk === 'beta') {
+        hlPluginBind('beta', PLUG_INDEX.get('beta'), {
+          default(ui) {
+            ui.registerResourceKind('dataset', {
+              owner: 'active', label: 'path',
+              open(topicId, source, opts) { opened.push(['beta', topicId, source]); opts.after?.(); },
+            });
+            return {};
+          },
+        });
+      }
+    };
+    try {
+      const alphaFrag = { revision: 'a1', resources: { dataset: { owner: 'topic', label: 'address' } } };
+      const betaFrag = { revision: 'b1', resources: { dataset: { owner: 'active', label: 'path' } } };
+      hlPluginIndexApply(
+        [{ name: 'alpha', state: 'started' }, { name: 'beta', state: 'started' }],
+        { alpha: alphaFrag, beta: betaFrag },
+      );
+      // Load beta BEFORE alpha: beta must not hijack alpha's declaration or opener slot.
+      await pdlPluginNeed('beta');
+      const specBeforeAlpha = HL_RESOURCE_KINDS.get('dataset');
+      const msg = { id: 'msg_dup', from: 'owner', content: '多段 res:dataset/top_1/reports/run-9.json。' };
+      const multiHtml = hlMdMsg(msg);
+      const dataA = /data-a="([^"]+)"/.exec(multiHtml)?.[1] || '';
+      await hlOpen('#' + dataA);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Unload alpha while keeping beta: dataset cleanly hands over both spec and opener to beta, and invalidates cached message HTML.
+      hlPluginIndexApply([{ name: 'beta', state: 'started' }], { beta: betaFrag });
+      HL.topic = { id: 'top_active' };
+      const specAfterUnloadAlpha = HL_RESOURCE_KINDS.get('dataset');
+      const cachedMsgAfterUnloadAlpha = hlMdMsg(msg);
+      const betaHtml = mdHtml('交接 res:dataset/bucket/reports/run-9.json。');
+      const betaDataA = /data-a="([^"]+)"/.exec(betaHtml)?.[1] || '';
+      await hlOpen('#' + betaDataA);
+      await Promise.resolve();
+      await Promise.resolve();
+      // Unload beta too: resource kind disappears completely.
+      hlPluginIndexApply([], {});
+      const goneHtml = hlMdMsg(msg);
+      return JSON.stringify({
+        ownerBeforeAlpha: specBeforeAlpha?.plugin,
+        hasOpenBeforeAlpha: !!specBeforeAlpha?.open,
+        multiHtml,
+        ownerAfterUnloadAlpha: specAfterUnloadAlpha?.plugin,
+        cachedMsgAfterUnloadAlpha,
+        betaHtml,
+        goneHtml,
+        opened,
+      });
+    } finally {
+      A.hlTopic = savedTopicAct;
+      pdlPluginNeed = savedNeed;
+    }
+  })()`) as string;
+  const dup = JSON.parse(dupFlow);
+  assert.equal(dup.ownerBeforeAlpha, 'alpha');
+  assert.equal(dup.hasOpenBeforeAlpha, false, 'second plugin loading first must not bind its opener onto first plugin declaration');
+  assert.match(dup.multiHtml, /data-reference-label="res:dataset\/top_1\/reports\/run-9\.json"/, 'multi-segment address-labeled resource must mount reference-label span');
+  assert.equal(dup.ownerAfterUnloadAlpha, 'beta');
+  assert.match(dup.cachedMsgAfterUnloadAlpha, /href="#chat-top_active\?source=[^"]+"[^>]*>reports\/run-9\.json<\/a>/, 'cached message HTML must re-render under beta spec after unloading alpha');
+  assert.match(dup.betaHtml, /href="#chat-top_active\?source=[^"]+"[^>]*>reports\/run-9\.json<\/a>/, 'after unloading alpha, beta active-owner path-label spec takes over');
+  assert.doesNotMatch(dup.goneHtml, /<a\b/);
+  assert.deepEqual(dup.opened, [
+    ['alpha', 'top_1', { resource: 'res:dataset/top_1/reports/run-9.json' }],
+    ['beta', 'top_active', { resource: 'res:dataset/bucket/reports/run-9.json' }],
+  ]);
+
   // Underscore and asterisk emphasis wrapping bare URLs, internal routes, and resource URIs must auto-link identically to view.html.
   const emphHtml = show([
     '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_。',
