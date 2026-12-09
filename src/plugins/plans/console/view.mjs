@@ -299,7 +299,13 @@ export default function (ui) {
     const workSummary = stalled ? t('attentionIdle') : declared || activity;
     const attention = attentionMode ? hlPlanAttention(p, declared ? '' : detail, workSummary) : null;
     const conditions = [p.ready && !attention && t('dependencyReady'), p.due && !attention && t('due'), activity].filter(Boolean).join(' · ');
-    if (attention) sub.unshift(attention.summary);
+    const held = p.autoHold;
+    const holdText = held ? t('autoHold', [held.member ? t('autoHold_' + held.reason, rowReads.name(held.member)) : t('autoHoldNoMember'),
+      held.until ? t('autoHoldNext', hlPlanTime(held.until)) : ''].filter(Boolean).join(' · ')) : '';
+    if (attention) {
+      sub.unshift(attention.summary);
+      if (holdText) attention.facts.unshift(holdText);
+    } else if (holdText) sub.unshift(holdText);
     if (p.state === 'doing') {
       if (!attention && (detail || stalled)) sub.unshift([stalled && t('attentionIdle'), detail].filter(Boolean).join(' · '));
       if (p.responsible && !declared) sub.unshift(t('responsible', rowReads.name(p.responsible)));

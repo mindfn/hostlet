@@ -41,16 +41,27 @@ interface QuotaBurnReport {
 }
 type ReadQuotaBurn = () => Promise<QuotaBurnReport | undefined>;
 
-/** Use the measured rate for the current window and the provider's live remaining balance. */
-function runsOutBeforeReset(used: number, resetAt: number, burn: QuotaBurnWindow, now: number): boolean | undefined {
+/** Within this time a measured pace that empties the window holds an automatic start back. */
+const EXHAUST_SOON_MS = 2 * 3_600_000;
+/**
+ * Use the measured rate for the current window and the provider's live remaining balance. `safe` when it lasts until the
+ * reset, `soon` when it empties within {@link EXHAUST_SOON_MS} before the reset. A busy hour extrapolated over a window
+ * that resets days later says little, so anything in between is left to the usage threshold.
+ */
+function paceBeforeReset(used: number, resetAt: number, burn: QuotaBurnWindow, now: number): 'safe' | 'soon' | undefined {
   // Providers may round a reported reset time. A lower live percentage means the history is no longer comparable.
   if (burn.resetsAt == null || Math.abs(burn.resetsAt - resetAt) > 60_000 || (burn.currentPercent ?? 0) > used) return;
-  if (burn.predictionStatus === 'no_consumption') return burn.currentPercent === used ? false : undefined;
+  if (burn.predictionStatus === 'no_consumption') return burn.currentPercent === used ? 'safe' : undefined;
   if (burn.predictionStatus !== 'predicted' || !burn.rateBasis) return;
   const rate = burn[burn.rateBasis].ratePerHour;
   if (rate == null || rate <= 0) return;
-  return (100 - used) * 3_600_000 / rate < resetAt - now;
+  const lasts = (100 - used) * 3_600_000 / rate;
+  if (lasts >= resetAt - now) return 'safe';
+  return lasts < EXHAUST_SOON_MS ? 'soon' : undefined;
 }
+/** Why an automatic start waits: the member's quota, its slots, an account issue, an unavailable member or a failed try. */
+type AutoHold = { reason: 'quota' | 'busy' | 'memberIssue' | 'unavailable' | 'retry' | 'credential'; member?: string; until?: number };
+type AutoTurn = { home: Topic; plan: Plan; memberId: string; rule: 'ready' | 'due'; quotaPercent: number };
 type StartOptions = { topic?: string; title?: string; member?: string; parent?: string };
 type DocumentSource = { resource: string; section?: string };
 type Waiting = { on: string; why: string; since: number; after: number; requestAfter?: number; until?: number };
@@ -168,6 +179,13 @@ const planFields = {
   }, ['kind', 'reason']),
   place: object({ topicId: stringValue, title: stringValue, busy: { type: 'boolean' }, lastActiveAt: numberValue },
     ['topicId', 'title', 'busy', 'lastActiveAt']),
+  autoHold: {
+    ...object({
+      reason: { type: 'string', enum: ['quota', 'busy', 'memberIssue', 'unavailable', 'retry', 'credential'] },
+      member: stringValue, until: numberValue,
+    }, ['reason']),
+    description: '自动开工条件已满足但暂缓：quota 额度受限、busy 成员在做条数已满、memberIssue 成员账号或服务商异常、unavailable 成员不可用、retry 上次交办失败后退避、credential 凭据暂不可用；until 是下次复查时间',
+  },
 } satisfies Record<string, Schema>;
 const requiredPlan = ['id', 'title', 'from', 'state', 'trail', 'topicId', 'topic', 'source', 'jump', 'prerequisites'] as const;
 const planOutput = object(planFields, requiredPlan);
@@ -618,6 +636,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
         topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump: jumpTo(topic, plan, place, url, doc?.url, assignee, viewer),
         ...signals, ...(assignee ? { assignee } : {}),
+        ...(plan.state === 'later' && !plan.suspended && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
         // Who holds the plan now: the one it waits for, else whoever works on it.
         ...(plan.state === 'doing' && !plan.suspended && (plan.waiting?.on ?? assignee) ? { responsible: plan.waiting?.on ?? assignee } : {}),
         ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
@@ -1380,6 +1399,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const autoBackoffMs = 60 * 60_000;
     const autoFailed = new Map<string, number>();   // a start that failed waits an hour before it is tried again
     const autoQuotaWait = new Map<string, { until: number; memberId: string }>();   // plans deferred to a quota recheck
+    /** Why a plan that could start is held back, and when it is looked at again. The board reads it with the plan. */
+    const autoHeld = new Map<string, AutoHold>();
+    const holdAuto = (id: string, hold: AutoHold | undefined) => {
+      const before = autoHeld.get(id);
+      if (hold) autoHeld.set(id, hold);
+      else autoHeld.delete(id);
+      if (!isDeepStrictEqual(before, hold)) ctx.get('push').send('plans.progress', {});
+    };
     /** Wake for the earliest retry or quota reset, or soon while a receipt waits to be recorded. */
     const autoWake = () => {
       clearTimeout(autoClock);
@@ -1389,6 +1416,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         && !dispatchTargetArchived(topics, topic, plan.dispatch)).map(({ plan }) => plan.id));
       for (const id of autoFailed.keys()) if (!waiting.has(id)) autoFailed.delete(id);
       for (const id of autoQuotaWait.keys()) if (!waiting.has(id)) autoQuotaWait.delete(id);
+      for (const id of autoHeld.keys()) if (!waiting.has(id)) holdAuto(id, undefined);
       const due = [...autoFailed.values()].map((at) => at + autoBackoffMs).concat([...autoQuotaWait.values()].map((w) => w.until));
       if (receipts().length) due.push(Date.now() + 60_000);
       if (due.length) autoClock = setTimeout(() => void startReady(), Math.min(2 ** 31 - 1, Math.max(0, Math.min(...due) - Date.now()) + 1000)).unref();
@@ -1426,8 +1454,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const autoMember = (home: Topic, dispatch: Dispatch) => dispatch.member
       ?? (dispatch.mode === 'existing' ? topics.get(dispatch.topic ?? '')?.defaultMember : topics.get(dispatch.parent ?? home.id)?.defaultMember)
       ?? undefined;
-    /** The plan's turn, judged on what is current now: undefined when it should not start (yet). */
-    const autoTurn = (id: string) => {
+    /**
+     * The plan's turn, judged on what is current now. A plan whose conditions are met but which cannot go to its member
+     * yet comes back with the reason it is held; anything else that should not start (yet) is undefined.
+     */
+    const autoCheck = (id: string): { turn: AutoTurn } | { hold: AutoHold } | undefined => {
       const rules = autoStart();
       if (autoStopped || !rules.on) return undefined;
       const all = everywhere();
@@ -1435,11 +1466,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!found) return undefined;
       const { topic: home, plan } = found;
       if (planArchived(topics, home, plan) || plan.state !== 'later' || plan.suspended || !plan.dispatch || dispatchTargetArchived(topics, home, plan.dispatch)) return undefined;
-      const failed = autoFailed.get(plan.id);
-      if (failed !== undefined) {
-        if (failed > Date.now() - autoBackoffMs) return undefined;
-        autoFailed.delete(plan.id);   // its hour is up and the scheduler has looked at it
-      }
       if (receiptOf(plan)) return undefined;
       const refs = planRefs(plan.dependencies ?? '');
       const done = new Set(all.filter((item) => item.plan.state === 'done').map((item) => item.plan.id));
@@ -1449,13 +1475,22 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!refs.length && at === undefined) return undefined;
       const memberId = autoMember(home, plan.dispatch);
       const member = memberId ? members.get(memberId) : undefined;
-      if (!member || member.kind !== 'agent' || !member.enabled) return undefined;
-      if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').memberIssue(member.id, OWNER_ID)) return undefined;
+      const failed = autoFailed.get(plan.id);
+      if (failed !== undefined) {
+        if (failed > Date.now() - autoBackoffMs) return { hold: { reason: 'retry', ...(memberId ? { member: memberId } : {}), until: failed + autoBackoffMs } };
+        autoFailed.delete(plan.id);   // its hour is up and the scheduler has looked at it
+      }
+      if (!member || member.kind !== 'agent' || !member.enabled) return { hold: { reason: 'unavailable', ...(memberId ? { member: memberId } : {}) } };
+      if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').memberIssue(member.id, OWNER_ID)) return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
       const working = all.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
         + receipts().filter((item) => item.step?.assignee === member.id && all.some(({ plan: p }) => p.id === item.plan && p.state !== 'doing')).length;
-      if (working >= rules.perMember) return undefined;
-      return { home, plan, memberId: member.id, rule: refs.length ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent };
+      if (working >= rules.perMember) return { hold: { reason: 'busy', member: member.id } };
+      return { turn: { home, plan, memberId: member.id, rule: refs.length ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent } };
+    };
+    const autoTurn = (id: string) => {
+      const checked = autoCheck(id);
+      return checked && 'turn' in checked ? checked.turn : undefined;
     };
     /** An automatic start supplies measured burn history. A declared wait uses the provider's reset directly. */
     async function quotaStatus(memberId: string, percent: number, readBurn?: ReadQuotaBurn): Promise<{ limited: boolean; retryAt?: number; unknown?: true }> {
@@ -1478,11 +1513,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (used === undefined) continue;
           const resetAt = window.resetsAt && Number.isFinite(window.resetsAt) && window.resetsAt > now ? window.resetsAt : undefined;
           const history = burn?.[window.label];
-          const forecast = used < 100 && resetAt && history ? runsOutBeforeReset(used, resetAt, history, now) : undefined;
-          if (!(forecast ?? (used >= (readBurn ? Math.min(100, percent) : percent)))) continue;
+          const pace = used < 100 && resetAt && history ? paceBeforeReset(used, resetAt, history, now) : undefined;
+          const over = used >= (readBurn ? Math.min(100, percent) : percent);
+          if (pace === 'safe' || pace === undefined && !over) continue;
           limited = true;
           if (resetAt) {
-            const recheck = forecast === true ? Math.min(resetAt, now + autoBackoffMs) : resetAt;
+            const recheck = pace === 'soon' ? Math.min(resetAt, now + autoBackoffMs) : resetAt;
             retryAt = Math.max(retryAt ?? 0, recheck);
           }
         }
@@ -1729,10 +1765,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             }
           }
           for (const id of ids) {
-            const turn = autoTurn(id);
-            if (!turn) continue;
+            const checked = autoCheck(id);
+            if (!checked || 'hold' in checked) {
+              holdAuto(id, checked?.hold);
+              continue;
+            }
+            const { turn } = checked;
             const quotaWait = autoQuotaWait.get(id);
-            if (quotaWait && quotaWait.memberId === turn.memberId && quotaWait.until > Date.now()) continue;
+            if (quotaWait && quotaWait.memberId === turn.memberId && quotaWait.until > Date.now()) {
+              holdAuto(id, { reason: 'quota', member: turn.memberId, until: quotaWait.until });
+              continue;
+            }
             const read = credentials;
             // A credential that does not resolve now (a client account signed out) keeps this plan queued; others go on.
             const key = members.get(turn.memberId)?.key;
@@ -1740,6 +1783,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               try {
                 await ctx.runtime.serial('key.resolve', { id: key });
               } catch {
+                holdAuto(id, { reason: 'credential', member: turn.memberId });
                 continue;
               }
             }
@@ -1747,11 +1791,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             // A changed credential invalidates a queue decision as well as permission to hand off.
             if (credentials !== read) { autoAgain = true; continue; }
             if (quota.limited) {
-              autoQuotaWait.set(id, { until: quota.retryAt ?? Date.now() + autoBackoffMs, memberId: turn.memberId });
+              const until = quota.retryAt ?? Date.now() + autoBackoffMs;
+              autoQuotaWait.set(id, { until, memberId: turn.memberId });
+              holdAuto(id, { reason: 'quota', member: turn.memberId, until });
               autoWake();
               continue;
             }
             autoQuotaWait.delete(id);
+            holdAuto(id, undefined);
             // Nothing is awaited from here to the handoff: judge on what is current now, and hand off that version.
             const now = autoTurn(id);
             if (!now || now.memberId !== turn.memberId) continue;
@@ -1762,6 +1809,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
               handed = launch(now.home, next, {}, { member: now.memberId }, sender, { by: sender.id, why: autoRules[now.rule] });
             } catch (error) {
               autoFailed.set(id, Date.now());
+              holdAuto(id, { reason: 'retry', member: now.memberId, until: Date.now() + autoBackoffMs });
               autoWake();
               ctx.runtime.onError('plans auto start ' + id, error);
               continue;

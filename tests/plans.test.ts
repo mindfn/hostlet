@@ -1519,16 +1519,21 @@ test('a noted plan with an arrangement starts by itself when its prerequisites a
   assert.equal((await get(later)).state, 'later', 'a date still ahead holds it');
   assert.equal((await get(manual)).state, 'later', 'without an arrangement it waits for someone to start it');
   assert.equal((await get(queued)).state, 'later', 'the member already has as many plans as allowed');
+  assert.deepEqual((await get(queued)).autoHold, { reason: 'busy', member: ann.id }, 'the board says why it is held');
+  assert.equal((await get(later)).autoHold, undefined, 'a plan whose date is ahead is not held, just not due');
+  assert.equal((await get(manual)).autoHold, undefined);
 
   writePluginSettings(t.home, 'plans', { autoStart: false, autoStartPerMember: 3 });
   await api(t, 'PATCH', '/api/plans/' + manual, { title: 'Follows, without an arrangement (renamed)' });
   await new Promise((resolve) => setTimeout(resolve, 200));
   assert.equal((await get(queued)).state, 'later', 'switched off');
+  assert.equal((await get(queued)).autoHold, undefined, 'with automatic starts off nothing is held');
 
   writePluginSettings(t.home, 'plans', { autoStart: true });
   await api(t, 'PATCH', '/api/plans/' + manual, { title: 'Follows, without an arrangement' });
   for (let i = 0; i < 40 && (await get(queued)).state !== 'doing'; i++) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal((await get(queued)).state, 'doing', 'it starts once the member has room');
+  assert.equal((await get(queued)).autoHold, undefined);
 });
 
 test('an automatic start goes to the default member of the topic it goes to, and is judged again after the quota read', async (ctx) => {
@@ -2127,7 +2132,9 @@ test('auto-start uses the account’s measured quota pace with its live balance 
     'pace new window': { usedPercent: 65, resetsAt: now + 2 * hour, prior: 40 },
     'pace without samples': { usedPercent: 94, resetsAt: now + hour, prior: undefined },
     'pace reset only': { usedPercent: undefined, resetsAt: now + 3 * hour, prior: undefined },
-  };
+    // A busy hour on a weekly window would run it out days before the reset, but it is far from the threshold.
+    'pace weekly': { usedPercent: 37, resetsAt: now + 108 * hour, prior: 30, label: '7d' },
+  } as Record<string, { usedPercent?: number; resetsAt: number; prior?: number; label?: string }>;
   const t = await testHost(undefined, [{
     name: 'adapter-pace-fixture', needs: ['instances'],
     start(plugin) {
@@ -2140,7 +2147,7 @@ test('auto-start uses the account’s measured quota pace with its live balance 
             { label: '5h', resetsAt: account.resetsAt },
             { label: '7d', usedPercent: 2, resetsAt: now + 24 * hour },
           ];
-          return [{ label: '5h', usedPercent: account.usedPercent, resetsAt: account.resetsAt }];
+          return [{ label: account.label ?? '5h', usedPercent: account.usedPercent, resetsAt: account.resetsAt }];
         },
       }));
     },
@@ -2151,7 +2158,7 @@ test('auto-start uses the account’s measured quota pace with its live balance 
   const samples = Object.entries(accounts).flatMap(([command, account]) => {
     if (account.prior === undefined) return [];
     const resetsAt = command === 'pace new window' ? account.resetsAt - hour : account.resetsAt;
-    const window = { account: 'pace:' + command, window: '5h', resetsAt };
+    const window = { account: 'pace:' + command, window: account.label ?? '5h', resetsAt };
     return [
       { ...window, at: now - hour * 0.8, usedPercent: account.prior },
       { ...window, at: now - hour * 0.1, usedPercent: account.usedPercent },
@@ -2177,10 +2184,17 @@ test('auto-start uses the account’s measured quota pace with its live balance 
     ids[command] = note.body.id;
   }
   const state = (command: string) => kept(t, home.id).find((p) => p.id === ids[command])?.state;
-  const starts = ['pace slow', 'pace new window', 'pace reset only'];
+  const starts = ['pace slow', 'pace new window', 'pace reset only', 'pace weekly'];
   await until(() => starts.every((command) => state(command) === 'doing'), 'safe plans dispatched');
-  assert.equal(state('pace fast'), 'later', '65% can still run out before a distant reset');
+  assert.equal(state('pace fast'), 'later', '65% empties within two hours, before its reset');
   assert.equal(state('pace without samples'), 'later', 'the configured threshold covers missing samples');
+  // The board reads why each held plan waits and when it is checked again.
+  const listed = (await api(t, 'GET', '/api/plans')).body as (Plan & { autoHold?: { reason: string; member?: string; until?: number } })[];
+  const hold = (command: string) => listed.find((p) => p.id === ids[command])?.autoHold;
+  assert.equal(hold('pace fast')?.reason, 'quota');
+  assert.ok(hold('pace fast')!.until! <= now + 2 * hour && hold('pace fast')!.until! > Date.now(), 'a pace hold rechecks at the reset or within the hour');
+  assert.deepEqual(hold('pace without samples'), { reason: 'quota', member: t.members.list().find((m) => m.name === 'pace without samples')!.id, until: accounts['pace without samples']!.resetsAt });
+  assert.equal(hold('pace weekly'), undefined, 'a started plan carries no hold');
   assert.deepEqual(t.messages.page(work.id).filter((m) => m.from.id === 'plans' && m.to.length)
     .map((m) => m.content.match(/（(plan_[a-z0-9]+)）/)?.[1]).sort(), starts.map((command) => ids[command]).sort());
 });

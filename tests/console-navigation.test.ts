@@ -11781,6 +11781,22 @@ test('plans board renders disabled waiting targets, expected recovery times, and
         jump: { kind: 'source', url: 'chat-top_delivery/msg_source' }, prerequisites: [],
         trail: [{ at: 2500, by: 'mem_ann', what: 'noted' }],
       },
+      {
+        id: 'plan_auto', title: '额度暂缓', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
+        dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
+        autoHold: { reason: 'quota', member: 'mem_ann', until: ${waitUntil} },
+        jump: { kind: 'source', url: 'chat-top_p/msg_auto' }, prerequisites: [],
+        trail: [{ at: 2600, by: 'mem_ann', what: 'noted' }],
+      },
+      {
+        id: 'plan_busy', title: '并行已满', state: 'later', topicId: 'top_p', topic: '规划工作台',
+        from: { message: 'chat-top_p/msg_auto' }, source: '聊天原话', ready: true,
+        dispatch: { mode: 'existing', topic: 'top_delivery', member: 'mem_ann' },
+        autoHold: { reason: 'busy', member: 'mem_ann' },
+        jump: { kind: 'source', url: 'chat-top_p/msg_auto' }, prerequisites: [],
+        trail: [{ at: 2700, by: 'mem_ann', what: 'noted' }],
+      },
     ];
     globalThis.__plans = plans;
     hlFetch = (method, path, body) => {
@@ -11808,6 +11824,12 @@ test('plans board renders disabled waiting targets, expected recovery times, and
   const html = nav.run("pdlViewOf('hl.plans', VM['plugin:plans/hlPlans']())") as string;
   assert.match(html, /当前责任人：Pat（已停用） · 等额度重置后复核 · 预计 /);
   assert.match(html, /暂时挂起 · 预计 .* 恢复/);
+  assert.match(html, /自动开工暂缓：Ann 额度受限 · .* 复查/);
+  assert.match(html, /自动开工暂缓：Ann 在做的规划已满/);
+  nav.run("A['plugin:plans/hlPlansState']({v: 'attention'});");
+  const attentionFacts = JSON.parse(nav.run(`JSON.stringify(${model}.groups.flatMap((g) => g.items).find((r) => r.id === 'plan_auto')?.facts)`));
+  assert.match(String(attentionFacts?.[0]), /自动开工暂缓：Ann 额度受限/);
+  nav.run("A['plugin:plans/hlPlansState']({v: 'all'});");
 
   // Re-enabling Pat updates the row text to drop the disabled marker.
   nav.run("HL.members[1].enabled = true;");
