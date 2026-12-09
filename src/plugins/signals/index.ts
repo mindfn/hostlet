@@ -174,7 +174,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         const names = sourceMap(book);
         notifier.send({
           topicId, targets: [who.id],
-          content: `新到 ${fresh.length} 条信号。\n\n请按主题摘要里的关注点整理。用 host_invoke 调 signals.book 看清单，调 signals.mark 标记值得看的，调 signals.dismiss 划掉不相关的，调 signals.discuss 给值得展开的条目开主题。做完在行首 @ 机主，说这一批最该看哪几条、为什么。`,
+          content: `新到 ${fresh.length} 条信号。\n\n请按主题摘要里的关注点整理。用 host_invoke 调 signals.book 看清单，调 signals.mark 标记值得看的，调 signals.dismiss 划掉不相关的；不要默认调 signals.discuss 自动开主题，仅在机主明确要求展开某条时再开。做完在行首 @ 机主，说这一批最该看哪几条、为什么。`,
           parts: [{
             type: 'excerpt',
             text: fresh.slice(0, 20).map((i) => `- ${i.title}（${i.id}）· ${names.get(i.source)?.name ?? i.source}`).join('\n'),
@@ -502,7 +502,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
       text: (item: Item) => `已划掉「${item.title}」。`,
     }));
     ctx.effect(entry.op({
-      name: 'signals.discuss', about: '为条目开讨论主题，放在来源关联的主题下。全局条目开顶层主题。',
+      name: 'signals.discuss', about: '为条目开讨论主题，放在来源关联的主题下（全局条目开顶层主题）。仅在明确需要展开讨论时调用，自动整理信号时不要默认开主题。',
       input: object(itemArgs, ['id', 'item']),
       http: ['POST', '/api/plugins/signals/discuss'], topic: 'id', agent: true,
       run({ id, item }, { member }) {

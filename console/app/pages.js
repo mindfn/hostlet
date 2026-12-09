@@ -34,33 +34,77 @@ MD_REF.anchor = function (href) {
   const a = href.slice(1);
   return { act: 'hlGo', args: { a: a }, tip: a.includes('?source=') ? tc('hl.msg.jumpSourceTip') : '' };
 };
-/* Canonical resource links (res:topic/..., res:ref/..., res:work/...) open in the workbench viewer via selection source navigation. */
+/* Bare navigation anchors auto-link #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>, and registered #<route>[/<id>]. */
+MD_REF.bareAnchor = function (href) {
+  return mdBareAnchorAllowed(
+    href,
+    function (route) { return route !== 'chat' && route !== 'home' && route !== 'member' && !!PAGES[route]; },
+    function (route) { return !!(PLUG_ROUTES.get(route)?.item || PDL_PAGES[route]?.routeItem || route === 'plugins' || route === 'member'); },
+  );
+};
+/* Canonical resource URIs (res:<kind>/<owner>/<path>) build from built-ins + plugin fragments/openers. */
+let HL_RESOURCE_KINDS = mdBuildResourceKinds({}, function () { return HL.topic?.id || ''; });
+function hlSyncResourceKinds() {
+  const prev = HL_RESOURCE_KINDS;
+  const kinds = mdBuildResourceKinds(typeof hlDocumentPlugins === 'object' ? hlDocumentPlugins : {}, function () { return HL.topic?.id || ''; });
+  if (typeof HL_RESOURCE_OPENERS !== 'undefined') {
+    HL_RESOURCE_OPENERS.forEach(function (byPlugin, name) {
+      const existing = kinds.get(name);
+      if (existing) {
+        const matched = existing.plugin ? byPlugin.get(existing.plugin) : null;
+        if (matched) existing.open = matched.open;
+        return;
+      }
+      const first = byPlugin.values().next().value;
+      if (!first) return;
+      const ownerMode = first.owner === 'active' ? 'active' : 'topic';
+      const labelMode = first.label === 'address' ? 'address' : 'path';
+      kinds.set(name, {
+        plugin: first.plugin,
+        owner: ownerMode,
+        lineSuffix: !!first.lineSuffix,
+        singleSegment: !!first.singleSegment,
+        labelMode: labelMode,
+        open: first.open,
+        topicId: function (owner) { return ownerMode === 'active' ? (HL.topic?.id || '') : owner; },
+        label: function (path, line) { return labelMode === 'address' ? '' : path + line; },
+      });
+    });
+  }
+  HL_RESOURCE_KINDS = kinds;
+  let changed = false;
+  const names = new Set([...prev.keys(), ...kinds.keys()]);
+  names.forEach(function (name) {
+    const before = prev.get(name), after = kinds.get(name);
+    if (before?.plugin !== after?.plugin || before?.owner !== after?.owner || before?.labelMode !== after?.labelMode
+        || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
+      changed = true;
+      if (typeof referenceLabelsRefresh === 'function') {
+        referenceLabelsRefresh(function (addr) { return addr.startsWith('res:' + name + '/'); }, true);
+      }
+    }
+  });
+  if (changed) {
+    if (typeof hlMdInvalidate === 'function') hlMdInvalidate();
+    if (typeof HL_PLUGIN_MSG_EPOCH !== 'undefined') HL_PLUGIN_MSG_EPOCH++;
+    if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+  }
+}
 function hlParseResourceLink(href) {
-  const raw = /^res:(?:topic|ref)\//.test(href) ? href.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : href;
-  const parts = raw.split('/'), kind = parts[0], owner = parts[1], rest = parts.slice(2);
-  if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return null;
-  if (!owner || !/^[\w-]+$/.test(owner) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return null;
-  let decoded;
-  try {
-    decoded = rest.map(decodeURIComponent);
-    if (decoded.some(function (part) { return !part || /[/\\\0]/.test(part) || part === '.' || part === '..'; })) return null;
-  } catch (e) { return null; }
-  const resource = [kind, owner].concat(decoded.map(encodeURIComponent)).join('/');
-  return {
-    kind: kind.slice(4),
-    topicId: kind === 'res:ref' ? (HL.topic?.id || '') : owner,
-    path: decoded.join('/'),
-    resource: resource,
-  };
+  return mdParseResourceUri(href, HL_RESOURCE_KINDS);
+}
+function hlResourceKindFor(resource) {
+  const match = /^res:([a-z][a-z0-9_-]*)\//.exec(String(resource || ''));
+  return match ? HL_RESOURCE_KINDS.get(match[1]) || null : null;
 }
 MD_REF.link = function (href) {
   const parsed = hlParseResourceLink(href);
   if (!parsed) return null;
   if (parsed.topicId) {
     const addr = hlSelectionAddress(parsed.topicId, { resource: parsed.resource });
-    return { href: addr, act: 'hlGo', args: { a: addr.slice(1) }, tip: parsed.path || parsed.resource };
+    return { href: addr, act: 'hlGo', args: { a: addr.slice(1) }, tip: parsed.path || parsed.resource, label: parsed.label };
   }
-  return { act: 'hlResourceOpen', args: { resource: parsed.resource }, tip: parsed.path || parsed.resource };
+  return { act: 'hlResourceOpen', args: { resource: parsed.resource }, tip: parsed.path || parsed.resource, label: parsed.label };
 };
 A.hlResourceOpen = function (d) {
   if (!d.resource) return;

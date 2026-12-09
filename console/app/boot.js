@@ -1,6 +1,7 @@
 /* Start: the theme pack comes from two JSON files, the data from the host, then the first screen opens. */
 'use strict';
 referenceLabelFallback = () => tc('host.reference.open');
+referenceLabelResourceLookup = (kind) => (typeof HL_RESOURCE_KINDS !== 'undefined' ? HL_RESOURCE_KINDS.get(kind) || null : null);
 MD_REF.label = function (href, text) {
   const address = referenceLabelTarget(href, text);
   return address ? { address, text: referenceLabelFallback() } : null;
@@ -85,7 +86,7 @@ function hlOpen(address, after) {
     A.hlTopic({ id: chat[1], mid: chat[2], after: opened });
     return true;
   }
-  const member = /^member-([^/?]+)(\?edit)?$/.exec(t);
+  const member = /^member[-/]([^/?]+)(\?edit)?$/.exec(t);
   if (member) {
     HL_TOPIC_QUERY_SEQ++;
     const finish = function () {

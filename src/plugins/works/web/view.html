@@ -220,7 +220,117 @@ if (!standalone) {
 const draftOwner = canQuote ? window.parent : window;
 
 /* Render Markdown as text nodes and known elements. Local navigation uses the console bridge. */
-const mdTokens = /\\(?<escaped>[\\`*_[\]<>|$])|(?<ticks>`+)(?<code>[^`]+)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]+)\]\((?<href><[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+)\)|(?<![\w$])\$(?<formula>[^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])|(?<lineBreak><br[ \t]*\/?>)|(?<marker>\*{1,3}|(?<!\w)_{1,3})(?=\S)(?<emphasis>.+?)(?<=\S)\k<marker>/g;
+const mdTokens = new RegExp([
+  '\\\\(?<escaped>[\\\\`*_\\[\\]<>|$])',
+  '(?<ticks>`+)(?<code>[^`]+)\\k<ticks>',
+  '(?<image>!?)(?:\\[(?<label>[^\\]\\n]+)\\]\\((?<href><[^>\\n]+>|(?:[^\\s()]|\\([^\\s()]*\\))+)\\))',
+  '(?<![\\w$])\\$(?<formula>[^\\s$](?:[^$]*?[^\\s$])?)\\$(?![\\w$])',
+  '(?<lineBreak><br[ \\t]*\\/?>)',
+  '(?<bare>' + MD_BARE_LINK_SOURCE + ')',
+  MD_EMPHASIS_SOURCE,
+].join('|'), 'gu');
+const mdTokensInLink = new RegExp([
+  '\\\\(?<escaped>[\\\\`*_\\[\\]<>|$])',
+  '(?<ticks>`+)(?<code>[^`]+)\\k<ticks>',
+  '(?<![\\w$])\\$(?<formula>[^\\s$](?:[^$]*?[^\\s$])?)\\$(?![\\w$])',
+  '(?<lineBreak><br[ \\t]*\\/?>)',
+  MD_EMPHASIS_SOURCE,
+].join('|'), 'gu');
+const mdCorePageRoutes = ['trash', 'members', 'plugins', 'theme', 'system', 'about', 'approvals'];
+const mdCoreItemRoutes = ['plugins', 'system', 'member'];
+let mdPageRoutes = new Set(mdCorePageRoutes);
+let mdItemRoutes = new Set(mdCoreItemRoutes);
+function mdRoutesFromIndex(index) {
+  const pages = new Set(mdCorePageRoutes);
+  const items = new Set(mdCoreItemRoutes);
+  for (const frag of Object.values(index || {})) {
+    for (const view of Object.values(frag?.views || {})) {
+      if (!view?.route) continue;
+      pages.add(view.route);
+      if (view.item) items.add(view.route);
+    }
+  }
+  return { pages, items };
+}
+function mdBareAllowed(addr) {
+  return !addr.startsWith('#') || mdBareAnchorAllowed(addr, (route) => mdPageRoutes.has(route), (route) => mdItemRoutes.has(route));
+}
+let mdResourceKinds = mdBuildResourceKinds({}, () => topic);
+if (typeof referenceLabelResourceLookup !== 'undefined') {
+  referenceLabelResourceLookup = (kind) => mdResourceKinds.get(kind) || null;
+}
+let mdArticleState = null;
+let activeLocator = null;
+let mdLastIndexSig = '';
+function mdIndexSignature(routes, kinds) {
+  return JSON.stringify({
+    pages: [...routes.pages].sort(),
+    items: [...routes.items].sort(),
+    kinds: [...kinds].map(([name, spec]) => [name, spec.plugin, spec.owner, spec.labelMode, spec.singleSegment, spec.lineSuffix]),
+  });
+}
+function mdSyncDocumentIndex(index, rerender = false) {
+  const prevPages = mdPageRoutes, prevItems = mdItemRoutes, prevKinds = mdResourceKinds;
+  const routes = mdRoutesFromIndex(index);
+  const kinds = mdBuildResourceKinds(index, () => topic);
+  const sig = mdIndexSignature(routes, kinds);
+  mdPageRoutes = routes.pages;
+  mdItemRoutes = routes.items;
+  mdResourceKinds = kinds;
+  if (sig === mdLastIndexSig) return false;
+  mdLastIndexSig = sig;
+  const changedKinds = new Set();
+  const names = new Set([...prevKinds.keys(), ...kinds.keys()]);
+  for (const name of names) {
+    const before = prevKinds.get(name), after = kinds.get(name);
+    if (before?.plugin !== after?.plugin || before?.owner !== after?.owner || before?.labelMode !== after?.labelMode
+        || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
+      changedKinds.add(name);
+      if (typeof referenceLabelsRefresh === 'function') {
+        referenceLabelsRefresh((addr) => addr.startsWith('res:' + name + '/'), true);
+      }
+    }
+  }
+  const changedRoutes = new Set();
+  for (const r of new Set([...prevPages, ...routes.pages])) {
+    if (prevPages.has(r) !== routes.pages.has(r)) changedRoutes.add(r);
+  }
+  for (const r of new Set([...prevItems, ...routes.items])) {
+    if (prevItems.has(r) !== routes.items.has(r)) changedRoutes.add(r);
+  }
+  if (rerender && mdArticleState && mdArticleState.article.isConnected) {
+    const lower = mdArticleState.text.toLowerCase();
+    let affected = false;
+    for (const name of changedKinds) {
+      if (lower.includes('res:' + name + '/') || lower.includes('res%3a' + name + '%2f')) { affected = true; break; }
+    }
+    if (!affected) for (const r of changedRoutes) { if (lower.includes('#' + r)) { affected = true; break; } }
+    if (!affected) return false;
+    const hadHighlight = !!activeLocator && typeof CSS !== 'undefined' && !!CSS.highlights?.has('work-location');
+    const savedTop = typeof stage !== 'undefined' && stage ? stage.scrollTop : 0;
+    const savedLeft = typeof stage !== 'undefined' && stage ? stage.scrollLeft : 0;
+    const next = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    if (next) {
+      mdBlocks(next, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
+      mdArticleState.article.replaceChildren(next);
+    } else {
+      mdArticleState.article.replaceChildren();
+      mdBlocks(mdArticleState.article, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
+    }
+    if (typeof stage !== 'undefined' && stage) {
+      stage.scrollTop = savedTop;
+      stage.scrollLeft = savedLeft;
+    }
+    const pending = typeof referenceLabelsIn === 'function' ? referenceLabelsIn(mdArticleState.article) : Promise.resolve();
+    if (hadHighlight && typeof restoreLocator === 'function') {
+      const keepLocator = activeLocator;
+      void pending.then(() => { if (activeLocator === keepLocator) return restoreLocator(keepLocator, null, { scroll: false }); });
+    }
+    if (typeof documentTools !== 'undefined') documentTools?.update();
+    return true;
+  }
+  return false;
+}
 const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
 const mdQuote = /^ {0,3}> ?/;
 const mdRule = /^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
@@ -276,18 +386,8 @@ function mdRelativeFile(address, resource) {
 }
 
 function mdResourceLink(address) {
-  const raw = /^res:(?:topic|ref)\//.test(address) ? address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : address;
-  const [kind, id, ...rest] = raw.split('/');
-  if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return;
-  if (!id || !/^[\w-]+$/.test(id) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return;
-  let parts;
-  try {
-    parts = rest.map(decodeURIComponent);
-    if (parts.some((part) => !part || /[/\\\0]/.test(part) || part === '.' || part === '..')) return;
-  } catch { return; } // Malformed path escaping in the Markdown source.
-  const topicId = kind === 'res:ref' ? topic : id;
-  if (!topicId) return;
-  return { topicId, resource: [kind, id, ...parts.map(encodeURIComponent)].join('/') };
+  const parsed = mdParseResourceUri(address, mdResourceKinds);
+  return parsed?.topicId ? parsed : undefined;
 }
 
 function mdLink(parent, token, view) {
@@ -296,7 +396,7 @@ function mdLink(parent, token, view) {
   const path = image ? address : address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
   const relative = path && !/^(?:[a-z][a-z\d+.-]*:|[/\\#~])/i.test(path);
   let url, file;
-  if (!image && /^res:(?:topic|ref|work)\//.test(address)) file = mdResourceLink(address);
+  if (!image && /^res:[a-z][a-z0-9_-]*\//i.test(address)) file = mdResourceLink(address);
   else if (!relative) url = URL.parse(address, location.href);
   else if (image) url = mdRelativeImage(address, view.url);
   else file = mdRelativeFile(path, view.resource);
@@ -315,15 +415,17 @@ function mdLink(parent, token, view) {
   const reference = referenceLabelTarget(address, label);
   const link = element(parent, 'a');
   if (reference) element(link, 'span', referenceLabelFallback()).dataset.referenceLabel = reference;
-  else mdInline(link, label, view);
+  else if (file && file.label && label === address) { link.textContent = file.label; link.title = file.label; }
+  else if (token.groups.bareLink) link.textContent = label;
+  else mdInline(link, label, view, true);
   if (file) {
-    if (!embedded) {
-      link.href = '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
-      return;
-    }
     const source = encodeURIComponent(JSON.stringify({ resource: file.resource }))
       .replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
     const href = '#chat-' + file.topicId + '?source=' + source;
+    if (!embedded) {
+      link.href = file.plugin ? '/' + href : '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
+      return;
+    }
     link.href = '/' + href;
     link.onclick = (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -352,19 +454,30 @@ function mdLink(parent, token, view) {
   };
 }
 
-function mdInline(parent, text, view) {
+function mdInline(parent, text, view, inLink = false) {
   let at = 0;
-  for (const token of text.matchAll(mdTokens)) {
+  for (const token of text.matchAll(inLink ? mdTokensInLink : mdTokens)) {
     parent.append(text.slice(at, token.index));
-    const { escaped, code, href, formula, lineBreak, marker, emphasis } = token.groups;
+    const { escaped, code, href, bare, formula, lineBreak, star, starBody, emStar, emStarBody, underAddr, underAddrBody, under, underBody } = token.groups;
     if (escaped) parent.append(escaped);
     else if (code) element(parent, 'code', code);
     else if (formula) mdRich(parent, 'math', formula, token[0], true);
     else if (lineBreak) element(parent, 'br');
     else if (href) mdLink(parent, token, view);
+    else if (bare) {
+      const addr = mdTrimBareLink(bare);
+      if (addr && mdBareAllowed(addr)) {
+        mdLink(parent, { 0: addr, groups: { image: '', label: addr, href: addr, bareLink: true } }, view);
+        if (addr.length < bare.length) parent.append(bare.slice(addr.length));
+      } else {
+        parent.append(bare);
+      }
+    }
     else {
+      const marker = star || emStar || underAddr || under;
+      const emphasis = starBody ?? emStarBody ?? underAddrBody ?? underBody;
       const node = element(parent, marker.length === 1 ? 'em' : 'strong');
-      mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view);
+      mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view, inLink);
     }
     at = token.index + token[0].length;
   }
@@ -477,6 +590,7 @@ function sourceMode(rendered, text, renderedLabel, toggleVisible = true) {
     rendered.hidden = on;
     anchorRoot = on ? source : rendered;
     toggle.textContent = on ? renderedLabel : '源文件';
+    activeLocator = null;
     CSS.highlights?.delete('work-location');
     documentTools?.update();
   };
@@ -675,14 +789,20 @@ async function showPdf(content) {
 
 let mediaReady, sourceReady = false;
 async function renderViewer({ content, open: { renderer }, ...view }) {
+  mdArticleState = null;
   $('title').textContent = view.title;
   if (renderer === 'commit') element(stage, 'pre', (await (await fetch(content)).json()).text);
   else if (renderer === 'note') element(stage, 'pre', view.text);
   else if (renderer === 'markdown') {
-    const text = await (await fetch(content)).text();
+    const [text, index] = await Promise.all([
+      (await fetch(content)).text(),
+      readDocumentIndex().catch(() => ({})),
+    ]);
+    mdSyncDocumentIndex(index, false);
     const article = element(stage, 'article');
     article.className = 'markdown';
     mdBlocks(article, text.split(/\r\n?|\n/), view);
+    mdArticleState = { article, text, view };
     sourceMode(article, text, '渲染', false);
     await referenceLabelsIn(article);
   } else if (renderer === 'xlsx' || renderer === 'csv' || renderer === 'tsv') {
@@ -841,7 +961,7 @@ function locationLabel(locator) {
     typeof locator?.text === 'string' && locator.text && '「' + locator.text + '」',
   ].filter(Boolean).join(' · ');
 }
-async function restoreLocator(locator, status = $('reference-status')) {
+async function restoreLocator(locator, status = $('reference-status'), { scroll: move = true } = {}) {
   fileEditor?.read();
   const page = Number.isInteger(locator.page) && locator.page > 0 ? locator.page : undefined;
   const time = Number.isFinite(locator.time) && locator.time >= 0 ? locator.time : undefined;
@@ -852,8 +972,9 @@ async function restoreLocator(locator, status = $('reference-status')) {
   const pageFound = page === undefined || matchesPage(locator);
   if (hasText && pageFound && waitForPdfLayer) await waitForPdfLayer(page ?? shownPage);
   const range = pageFound && rangeFor(pdfLayer ? pdfLayer(page ?? shownPage) : anchorRoot, locator);
+  activeLocator = range ? locator : null;
   highlight('work-location', range ? [range] : []);
-  if (range) {
+  if (range && move) {
     const rect = range.getBoundingClientRect();
     const scroll = range.startContainer.parentElement.closest('.pdf-scroll') ?? stage;
     const box = scroll.getBoundingClientRect();
@@ -997,6 +1118,7 @@ async function syncDocumentTools(stream) {
   const request = ++toolsRevision;
   const index = await readDocumentIndex();
   if (stream !== viewerEvents || request !== toolsRevision) return;
+  mdSyncDocumentIndex(index, true);
   if (!documentTools && (sourceReady || annotationId) && Object.values(index).some((entry) => entry.documentTools)) {
     const { mountDocumentTools, documentRunAddress } = await import('/app/document-tools.mjs');
     if (stream !== viewerEvents || request !== toolsRevision) return;

@@ -21,7 +21,8 @@ description: 在 Hostlet 里查看、添加、移除 RSS 或 Atom 信号源，�
 | `signals.source_add` | `url` 为 RSS 或 Atom 地址，`name` 可选。添加时读取一次 |
 | `signals.source_remove` | `source` 为来源编号。停止跟踪，保留已收到的条目 |
 | `signals.refresh` | 立即查看当前分组的来源 |
-| `signals.mark` / `signals.dismiss` / `signals.discuss` | 用 `item` 指定条目，标记、划掉或开主题讨论 |
+| `signals.mark` / `signals.dismiss` | 用 `item` 指定条目，标记值得看的或划掉不相关的 |
+| `signals.discuss` | 用 `item` 为单条开讨论主题；仅在机主明确要求展开讨论时调用，自动整理信号时不默认开主题 |
 | `signals.read` | 用 `item` 按需获得已保存 Markdown 的主题与路径。摘要任务按通知携带 `request` |
 
-添加后告知关联主题或全局分组、来源和首轮读取结果。后续信号的收件箱提醒指向分组主题，并按该主题的整理成员或全局默认成员唤醒可用成员。
+添加后告知关联主题或全局分组、来源和首轮读取结果。后续信号的收件箱提醒指向分组主题，并按该主题的整理成员或全局默认成员唤醒可用成员。自动整理新信号时只做 `signals.mark` / `signals.dismiss` 并向机主汇报推荐清单，不要默认批量调 `signals.discuss` 开子主题。

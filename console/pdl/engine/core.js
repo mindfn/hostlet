@@ -1320,7 +1320,7 @@ Object.assign(A, {
 /* 行内 Markdown：`代码`、**粗体**、*斜体* / _斜体_、[文字](链接)（在外部打开）、@提及。代码和链接地址先换成占位，不参与其它格式 */
 /* 引用胶囊（文件 / PR / 提交）：正文里的链接和行内代码先问一下解析钩子（MD_REF.resolve(引用, 组件库认出的链接种类)，视图模型那边登记，结果是数据），认得的画成 图标 + 名字；
    只有出问题时才带色调（文件不在了、检查没过、PR 关了），说明在悬停里。认不得的照常是链接 / 代码 */
-const MD_REF = { resolve: null, anchor: null, label: null, link: null };   /* The app may supply navigation and labels for its own links. */
+const MD_REF = { resolve: null, anchor: null, bareAnchor: null, label: null, link: null };   /* The app may supply navigation and labels for its own links. */
 /* ───────── 控件自己声明按键和事件（组件库） ─────────
    输入控件写 data-on-<事件>="动作名"：enter（不带 Shift）、esc、tab（含光标在末尾按 →）、ctrl-r、blur、paste。
    全局只按声明把事件交给 A[动作](控件的 data, 控件, 事件)，动作返回 false 表示没处理；不按元素 id 认控件。 */

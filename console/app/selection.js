@@ -157,7 +157,10 @@ function hlReadSelection() {
 
 function hlSelectionSource(value) {
   let source;
-  if (typeof value?.resource === 'string' && /^res:(topic|ref|work)\//.test(value.resource)) source = { resource: value.resource };
+  const validResource = typeof value?.resource === 'string' && (
+    typeof hlParseResourceLink === 'function' ? !!hlParseResourceLink(value.resource) : /^res:(topic|ref|work)\//.test(value.resource)
+  );
+  if (validResource) source = { resource: value.resource };
   else if (typeof value?.surface === 'string' && value.surface && typeof value.target === 'string' && value.target) {
     source = { surface: value.surface, target: value.target };
   } else return null;
@@ -261,13 +264,42 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
       } });
   }
   return A.hlTopic({ id: topicId, after: function () {
+    if (opening !== hlSelectionSourceTurn) return;
     if (source.resource) {
+      const current = function () {
+        return opening === hlSelectionSourceTurn && HL.topic?.id === topicId && S.route === 'chat';
+      };
+      const failed = function (error) {
+        if (current()) unavailable(error?.message || String(error));
+      };
       const preview = source.locator?.view === 'preview';
       if (!preview && hlDocumentFor({ topicId, source })?.go(source.locator)) { opts.after?.(); return; }
+      const kindSpec = typeof hlResourceKindFor === 'function' ? hlResourceKindFor(source.resource) : null;
+      if (kindSpec?.plugin) {
+        const invokeOpener = function () {
+          if (!current()) return;
+          const live = hlResourceKindFor(source.resource);
+          if (live?.open) {
+            return Promise.resolve(live.open(topicId, source, {
+              after: opts.after && function () { if (current()) opts.after(); },
+              unavailable: function (reason) { if (current()) unavailable(reason); },
+            })).catch(failed);
+          }
+          const provider = hlResourceProvider();
+          if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
+          return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
+            if (!current()) return;
+            hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
+            opts.after?.();
+          }, failed);
+        };
+        if (kindSpec.open) return invokeOpener();
+        return Promise.resolve(typeof pdlPluginNeed === 'function' ? pdlPluginNeed(kindSpec.plugin) : null).then(invokeOpener, failed);
+      }
       const provider = hlResourceProvider();
       if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
       return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
-        if (opening !== hlSelectionSourceTurn || HL.topic?.id !== topicId || S.route !== 'chat') return;
+        if (!current()) return;
         const previewUrl = open.previewUrl ?? (preview && open.inline === 'web' ? open.url : undefined);
         if (previewUrl) {
           if (!provider.openPreviewLocation) return unavailable(tc('hl.selection.noWorkbench'));
@@ -283,9 +315,7 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
         }
         hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
         opts.after?.();
-      }, function (error) {
-        if (opening === hlSelectionSourceTurn && HL.topic?.id === topicId) unavailable(error.message);
-      });
+      }, failed);
     }
     hlCancelWorkbenchSource = hlOpenWorkbenchSource(topicId, source, unavailable, opts.after);
   } });

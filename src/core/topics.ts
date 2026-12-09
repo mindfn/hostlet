@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Plugin } from '../runtime/runtime.ts';
+import { address } from './address.ts';
 import { configOwnership } from './config.ts';
 import { HttpError } from './entry.ts';
 import type { Home } from './home.ts';
@@ -448,6 +449,7 @@ export function topicsPlugin(home: Home): Plugin {
           Object.assign(topic, after);
           const entry = record(topic.id, before, after, by);
           announce(topic, { before, prior });
+          if ('title' in after) ctx.runtime.emit('address.changed', { addresses: [address.topic(topic.id)] });
           return entry;
         };
         return after.parentId === undefined ? commit() : status.topology([], topic.id, commit);
@@ -941,6 +943,17 @@ export function topicsPlugin(home: Home): Plugin {
           if (!topic || topic.archivedAt === null) return undefined;
           return currentArchives().get(id)?.by;
         },
+      });
+      ctx.hook('address.labels', ({ addresses }) => {
+        const labels: Record<string, string> = Object.create(null);
+        for (const href of addresses) {
+          const match = /^chat-([^/?]+)$/.exec(href);
+          if (!match) continue;
+          const topic = all.get(match[1]!);
+          if (!topic || topic.deletedAt !== null) continue;
+          labels[href] = topic.title;
+        }
+        return labels;
       });
       ctx.provide('topics', topics);
       topicOps(ctx);

@@ -315,7 +315,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     });
     ctx.effect(ctx.get('push').forward('plans.changed'));
-    ctx.effect(ctx.get('push').forward('address.changed'));
     /**
      * Start receipts, kept apart from the books. An intent ({ plan, since }) is written before anything is created or sent;
      * if that write fails, nothing goes out. After the handoff, its record (topic and step) is added; once the plan's book

@@ -4,7 +4,7 @@ import { newId } from './util.ts';
 
 /** Forwards console updates as server-sent events. */
 const FORWARDED: (keyof Events & string)[] = [
-  'topic.updated', 'topic.purged', 'members.changed', 'config.changed', 'plugin.changed',
+  'topic.updated', 'topic.purged', 'members.changed', 'config.changed', 'plugin.changed', 'address.changed',
 ];
 
 /** Plugins name the events of their own that the console should hear about. */

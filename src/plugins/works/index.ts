@@ -76,7 +76,10 @@ export default function worksPlugin(home: Home): Plugin {
       const entry = ctx.get('entry');
       type FileTurns = { files: Map<ResourceRef, LocalFile>; active: Map<string, string> };
       const fileTurns = new Map<string, FileTurns>();
-      const changed = (change: ResourceChange) => queueMicrotask(() => ctx.runtime.emit('resource.changed', change));
+      const changed = (change: ResourceChange) => queueMicrotask(() => {
+        ctx.runtime.emit('resource.changed', change);
+        if (change.resource.startsWith('res:work/')) ctx.runtime.emit('address.changed', { addresses: [change.resource] });
+      });
       ctx.effect(ctx.get('push').forward('resource.changed'));
       const registry = viewers();
       let linkIndex: Map<string, string[]> | undefined;
@@ -101,6 +104,18 @@ export default function worksPlugin(home: Home): Plugin {
         for (const id of topicIds) linkIndex.delete(id);
       });
       ctx.effect(entry.group('works', '一个主题的产物、工作台观测和查看器操作'));
+      ctx.hook('address.labels', ({ addresses }) => {
+        const labels: Record<string, string> = Object.create(null);
+        for (const href of addresses) {
+          const parsed = parseResource(href);
+          if (parsed?.kind !== 'work') continue;
+          const topic = topics.get(parsed.topicId);
+          if (!topic || topic.deletedAt !== null) continue;
+          const item = bookOf(topic).items.find((entry) => entry.id === href);
+          if (item?.title) labels[href] = item.title;
+        }
+        return labels;
+      });
 
       const need = (id: string): Topic => {
         const topic = topics.get(id);

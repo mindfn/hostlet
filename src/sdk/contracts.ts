@@ -103,11 +103,24 @@ export interface TopicView {
   activeTopic?: true;
 }
 
+export interface ResourceKindSpec {
+  /** Owner segment names a topicId ('topic') or belongs to the current active topic ('active'). Default 'topic'. */
+  owner?: 'topic' | 'active';
+  /** Allow trailing #L... / :line suffix on the path. */
+  lineSuffix?: true;
+  /** Require exactly one path segment after <owner> (e.g. res:work/<topicId>/<workId>). */
+  singleSegment?: true;
+  /** Bare/self-titled display mode: decoded relative 'path' (default) or async 'address' via address.labels. */
+  label?: 'path' | 'address';
+}
+
 export interface ConsoleFragment {
   /** Load the companion module when enabled, before opening the initial route. */
   eager?: true;
   ns?: string;
   topicViews?: TopicView[];
+  /** Canonical res:<kind>/<owner>/<path> resource URI kinds contributed by this plugin. */
+  resources?: Record<string, ResourceKindSpec>;
   icons?: Record<string, unknown>;
   i18n?: Record<string, unknown>;
   rows?: Record<string, unknown>;
