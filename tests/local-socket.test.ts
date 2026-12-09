@@ -179,6 +179,17 @@ test('one host per home, whether it listens on a port or a socket, until the fir
   await running.close(true);
   rmSync(marker);
 
+  // A pending move to a home another host already runs on is refused before either home is touched.
+  const elsewhere = await testHost(target);
+  writeFileSync(marker, JSON.stringify({ requestedAt: Date.now(), home: target }));
+  await assert.rejects(testHost(home), new RegExp(`already running on ${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.equal(existsSync(marker), true);
+  assert.equal(existsSync(join(home, 'hostlet.db')), true);
+  await elsewhere.close(true);
+  rmSync(marker);
+  // Nothing of the lock lives inside the home: moving the home never moves a held file.
+  assert.equal(existsSync(join(home, 'host.lock')), false);
+
   // A start that fails gives the home back: the same process can start on it again.
   process.env.HOSTLET_LISTEN = 'relative.sock';
   await assert.rejects(testHost(home), /absolute path/);
@@ -189,7 +200,7 @@ test('one host per home, whether it listens on a port or a socket, until the fir
   // A host that is killed leaves no lock behind.
   delete process.env.HOSTLET_LISTEN;
   const killed = spawn(process.execPath, ['--conditions=source', '-e',
-    `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(${JSON.stringify(join(home, 'host.lock'))});`
+    `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(${JSON.stringify(`${home}.lock`)});`
     + ` db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;'); console.log('held'); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
   await new Promise((resolve) => killed.stdout!.once('data', resolve));
   await assert.rejects(testHost(home), /already running/);

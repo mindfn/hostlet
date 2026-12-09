@@ -4,7 +4,7 @@ import { Runtime, type Plugin } from './runtime/runtime.ts';
 import { a2aPlugin } from './core/a2a.ts';
 import { configPlugin } from './core/config.ts';
 import { entryPlugin } from './core/entry.ts';
-import { homeRoot, lockHome, prepareHome, type Home, type MigrationOptions } from './core/home.ts';
+import { homeRoots, lockHome, prepareHome, type Home, type MigrationOptions } from './core/home.ts';
 import { i18nPlugin } from './core/i18n.ts';
 import { instancesPlugin } from './core/instances.ts';
 import { membersPlugin } from './core/members.ts';
@@ -31,21 +31,20 @@ export interface Host {
 
 /** Start the host: the core first, then the selected plugin packages. Dependencies decide the actual start order. */
 export async function startHost(argv: readonly string[] = process.argv.slice(2), extra: Plugin[] = [], migrationOptions?: MigrationOptions): Promise<Host> {
-  // The home is taken before anything in it is touched, and given back if this start does not come up.
-  const root = homeRoot(argv);
-  let unlock = lockHome(root);
+  // The home, and the one a pending migration moves it to, are taken before anything in them is touched; the one the
+  // host does not end up on is given back, and both are if this start does not come up.
+  const held = new Map<string, () => void>();
+  const release = () => { for (const unlock of held.values()) unlock(); held.clear(); };
   try {
+    for (const root of homeRoots(argv)) held.set(root, lockHome(root));
     const home = await prepareHome(argv, migrationOptions);
-    if (home.root !== root) {
-      // A pending migration moved the home: hold the one it is now.
-      unlock();
-      unlock = lockHome(home.root);
-    }
+    for (const [root, unlock] of held) if (root !== home.root) { unlock(); held.delete(root); }
+    if (!held.size) held.set(home.root, lockHome(home.root));
     const host = await startOn(home, extra);
     const stop = host.stop;
-    return { ...host, stop: () => stop().finally(unlock) };
+    return { ...host, stop: () => stop().finally(release) };
   } catch (error) {
-    unlock();
+    release();
     throw error;
   }
 }

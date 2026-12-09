@@ -350,19 +350,24 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
 }
 
 /** Execute any scheduled directory migration before opening SQLite/plugins; failure or timeout never blocks startup. */
-/** The data root the arguments and environment point at, before any pending migration moves it. */
-export function homeRoot(argv: readonly string[] = process.argv.slice(2)): string {
-  return resolveRoots(argv).root;
+/**
+ * The data roots a start may touch: the one the arguments and environment point at and, when a migration is pending,
+ * the one it will move to. Both are locked before anything in either is touched.
+ */
+export function homeRoots(argv: readonly string[] = process.argv.slice(2)): string[] {
+  const initial = resolveRoots(argv);
+  const pending = argv.includes('--check') || initial.homeLocked ? null : readPending(initial.root);
+  return pending?.home && pending.home !== initial.root ? [initial.root, pending.home] : [initial.root];
 }
 
 /**
- * One host per home, however it was started (a port, a socket, a desktop shell): an exclusive SQLite lock on
- * `<root>/host.lock`, taken before anything in the home is touched (a pending migration included) and held until
- * `release`. The system releases it when the process ends, even when it is killed, so nothing is left behind.
+ * One host per home, however it was started (a port, a socket, a desktop shell): an exclusive SQLite lock on the file
+ * `<root>.lock` next to the home (outside it, so that moving the home never moves a held file), held until `release`.
+ * The system releases it when the process ends, even when it is killed, so nothing is left behind.
  */
 export function lockHome(root: string): () => void {
-  mkdirSync(root, { recursive: true });
-  const lock = new DatabaseSync(join(root, 'host.lock'));
+  mkdirSync(dirname(root), { recursive: true });
+  const lock = new DatabaseSync(`${root}.lock`);
   try {
     lock.exec('PRAGMA journal_mode = OFF; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;');
   } catch (error) {

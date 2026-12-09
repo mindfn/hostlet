@@ -810,10 +810,9 @@ manager.stop(scope, { force })
   logs/                  当前的 host.log 及其轮转卷
   uploads/
   hostlet.db             SQLite 索引、消息、回合、队列等
-  host.lock              一个数据目录只跑一个宿主：运行期间持有的 SQLite 独占锁
 ```
 
-- 一个数据目录同一时间只有一个宿主，无论它监听端口、socket，还是由桌面壳启动。宿主启动时先在 `host.lock` 上取 SQLite 独占锁，再动数据目录里的任何东西（含待执行的目录迁移），持有到退出；迁移搬走数据目录后改锁新目录；这次启动没起来就当场交还。进程被杀时由系统释放，不留残留。第二个宿主启动即报「已有一个 hostlet 在运行」，不消费迁移标记、不碰数据库。Clay (@claude)
+- 一个数据目录同一时间只有一个宿主，无论它监听端口、socket，还是由桌面壳启动。锁是数据目录旁边的文件 `<数据目录>.lock`（如 `~/.hostlet.lock`）上的 SQLite 独占锁，放在目录外，搬目录时不会移动被持有的文件。宿主启动时先锁住当前数据目录和待执行迁移的目标目录，再动其中任何东西；起来后只留下实际所在的那个，启动失败全部交还，退出时交还；进程被杀时由系统释放，不留残留。第二个宿主启动即报「已有一个 hostlet 在运行」，不消费迁移标记、不碰数据库。Clay (@claude)
 
 - 配置存成文件，不进数据库：能直接打开看、能手改、成员能 grep。`config` 是核心与插件共用的唯一注册表，唯一声明入口是 `config.declare(declaration)`，读写按 `(scope, key)`。核心在 `settings` scope 声明，内置和外部包的 `plugin.yaml` 随安装登记为 `plugin:<id>`，停用、等待依赖或启动失败时仍可读写；运行中插件也可经 `ext.config.declare` 动态声明，停用后注销。字段有效可见性为 `system` 时进入公共投影，`private` 仅归属插件可读，`hidden` 只控制界面显示。核心配置仍在 `settings.json`，插件普通配置在 `plugins/<id>/settings.json`，密钥在 `secrets/<id>.json`。各模块的私有 JSON 文档（如 `members.json`、`plugins.json`、`plugins/keys/keys.json`、`plugins/mcp/mcp.json`、`plugins/notices/notices.json`）仍由拥有它的模块直接读写。核心 `config.changed` 保持 `{ scope, key? }`，手改核心声明文件后重新读入并发出同一事件。
 - Hostlet 管理的密钥 JSON 文档（插件配置密钥、API 密钥、外部 MCP 凭据和平台 MCP 签名密钥）通过 `writeDocuments` 写入。POSIX 权限为 `0600`。Windows 在写入内容前为暂存文件及回滚副本禁用 ACL 继承，仅授予运行宿主的用户访问权。无法设置权限的卷会拒绝保存。已存在的密钥文档在下次保存时应用该权限。
