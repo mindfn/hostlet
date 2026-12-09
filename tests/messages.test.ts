@@ -471,11 +471,12 @@ test('a batch of reference labels follows message visibility and includes closed
   const topicRef = address.topic(first.id);
   const planRef = address.item('plans', plan.id);
   const other = address.message(second.id, original.id);
-  const addresses = [topicRef, ref(original), ref(sourceOnly), ref(onlyForAnn), ref(onlyForOwner), ref(deleted), planRef, work.resource, other, 'plans/plan_missing', 'chat-top_missing', ref(original)];
+  const addresses = [topicRef, ref(original), ref(sourceOnly), ref(onlyForAnn), ref(onlyForOwner), ref(deleted), planRef, work.resource, 'member/owner', `member-${member.id}`, other, 'plans/plan_missing', 'chat-top_missing', ref(original)];
   const labels = () => json<Record<string, string>>(t, '/api/console/reference-labels', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ addresses }),
   });
 
+  const ownerName = t.host.runtime.get('members').get('owner')!.name;
   assert.deepEqual(await labels(), {
     [topicRef]: 'Original review',
     [ref(original)]: 'Review the design and dispatch',
@@ -483,6 +484,8 @@ test('a batch of reference labels follows message visibility and includes closed
     [ref(onlyForOwner)]: 'Only the owner sees this',
     [planRef]: 'Approve <new> design',
     [work.resource]: 'Design note',
+    'member/owner': ownerName,
+    [`member-${member.id}`]: 'Ann',
   });
   const memberLabels = await t.host.runtime.serial('address.labels', { addresses: new Set(addresses), memberId: member.id });
   assert.deepEqual(Object.assign({}, ...memberLabels), {
@@ -492,6 +495,8 @@ test('a batch of reference labels follows message visibility and includes closed
     [ref(onlyForAnn)]: 'Only Ann sees this',
     [planRef]: 'Approve <new> design',
     [work.resource]: 'Design note',
+    'member/owner': ownerName,
+    [`member-${member.id}`]: 'Ann',
   });
   const changedAddresses: string[][] = [];
   t.host.runtime._listen('address.changed', (event) => {
@@ -505,9 +510,17 @@ test('a batch of reference labels follows message visibility and includes closed
   assert.equal((await labels())[ref(original)], 'Review the design and dispatch');
   assert.equal((await labels())[work.resource], 'Design note');
   t.topics.remove(first.id);
-  assert.deepEqual(await labels(), { [planRef]: 'Approve <new> design' });
+  assert.deepEqual(await labels(), {
+    [planRef]: 'Approve <new> design',
+    'member/owner': ownerName,
+    [`member-${member.id}`]: 'Ann',
+  });
   await entry.invoke('plans.set', { id: plan.id, state: 'dropped', title: 'Review archived', why: 'superseded' });
-  assert.deepEqual(await labels(), { [planRef]: 'Review archived' });
+  assert.deepEqual(await labels(), {
+    [planRef]: 'Review archived',
+    'member/owner': ownerName,
+    [`member-${member.id}`]: 'Ann',
+  });
 });
 
 test('forward range pagination fills consecutive visible history within the requested bounds', async () => {

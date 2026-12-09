@@ -40,7 +40,7 @@ function markdown(
   pdlIndex: Record<string, { views?: Record<string, { route?: string; item?: boolean }> }> = { plans: { views: { plans: { route: 'plans', item: true } } } },
 ) {
   const messages: unknown[] = [], root = new Element('article');
-  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nmdItemRoutes = mdItemRoutesFromIndex(pdlIndex);\nmdBlocks(root, source.split("\\n"), view);', {
+  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nconst __r = mdRoutesFromIndex(pdlIndex); mdPageRoutes = __r.pages; mdItemRoutes = __r.items;\nmdBlocks(root, source.split("\\n"), view);', {
     root, source, view, pdlIndex, URL, URLSearchParams,
     topic: 'top_reader', location: new URL('/works/view.html?topic=top_reader', origin),
     standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag) },
@@ -231,4 +231,40 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   ]);
   const p2Text = root.find('p')[2]!.children.filter((c) => typeof c === 'string').join('');
   assert.match(p2Text, /普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_docs\/\.\.\/secret\.md、res:other\/top_docs\/a\.md。/);
+
+  // Bare registered page routes (#system), member routes (#member/owner), and host-generated ?source= selection URLs stay intact.
+  const msgSource = encodeURIComponent(JSON.stringify({ surface: 'message', target: 'msg_beta', locator: { text: 'quoted phrase' } }));
+  const docSource = encodeURIComponent(JSON.stringify({ resource: topicResource('top_docs', 'guide.md'), locator: { text: 'section' } }));
+  const bareMsgSel = `#chat-top_alpha/msg_beta?source=${msgSource}`;
+  const bareDocSel = `#chat-top_alpha?source=${docSource}`;
+  const { root: routeRoot, messages: navEvents } = markdown(
+    `入口 #system、#member/owner、#member-owner，选区 ${bareMsgSel} 与 ${bareDocSel}。普通 #todo 保持文本。`,
+    undefined, false, pdlIndex,
+  );
+  const routeLinks = routeRoot.find('a');
+  assert.equal(routeLinks.length, 5);
+  assert.equal(routeLinks[0]!.href, '/#system');
+  assert.equal(routeLinks[0]!.find('span').length, 0);
+  assert.equal(routeLinks[1]!.href, '/#member/owner');
+  assert.equal(routeLinks[1]!.find('span')[0]?.dataset.referenceLabel, 'member/owner');
+  assert.equal(routeLinks[2]!.href, '/#member-owner');
+  assert.equal(routeLinks[2]!.find('span')[0]?.dataset.referenceLabel, 'member-owner');
+  assert.equal(routeLinks[3]!.href, '/' + bareMsgSel);
+  assert.equal(routeLinks[3]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha/msg_beta');
+  assert.equal(routeLinks[4]!.href, '/' + bareDocSel);
+  assert.equal(routeLinks[4]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  const routePlain = routeRoot.find('p')[0]!.children.filter((c) => typeof c === 'string').join('');
+  assert.doesNotMatch(routePlain, /\?source=/, 'selection query must not dangle outside the link');
+  assert.match(routePlain, /普通 #todo 保持文本。/);
+  for (const link of [routeLinks[0]!, routeLinks[1]!, routeLinks[3]!, routeLinks[4]!]) {
+    let prevented = false;
+    link.onclick!({ preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+  }
+  assert.deepEqual(navEvents, [
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: '#system' },
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: '#member/owner' },
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: bareMsgSel },
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: bareDocSel },
+  ]);
 });

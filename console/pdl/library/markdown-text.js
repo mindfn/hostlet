@@ -5,9 +5,18 @@ function mdEscape(text) {
 }
 function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
 /* Canonical bare links shared by console and document viewer:
-   #chat-<topic>, #chat-<topic>/<msg>, #<route>/<item>, res:<kind>/<owner>/<path>, and http(s)://... */
-const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?|[a-z][a-z0-9_-]*/[A-Za-z0-9_%~.-]+)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
+   #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
+const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
 const MD_BARE_LINK_RE = new RegExp(MD_BARE_LINK_SOURCE, 'g');
+
+function mdBareAnchorAllowed(href, isPageRoute, isItemRoute) {
+  const addr = String(href || '').slice(1);
+  if (/^chat-[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?(?:\?[A-Za-z][\w-]*=[\w.%~-]+)?$/.test(addr)) return true;
+  if (/^member-[A-Za-z0-9_-]+(?:\?edit)?$/.test(addr)) return true;
+  const item = /^([a-z][a-z0-9_-]*)\/([^/?#\s]+)$/.exec(addr);
+  if (item) return !!(isItemRoute && isItemRoute(item[1]));
+  return /^[a-z][a-z0-9_-]*$/.test(addr) && !!(isPageRoute && isPageRoute(addr));
+}
 
 function mdTrimBareLink(raw) {
   let value = raw;

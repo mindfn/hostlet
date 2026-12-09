@@ -230,22 +230,24 @@ const mdTokens = new RegExp([
   '(?<marker>\\*{1,3}|(?<!\\w)_{1,3})(?=\\S)(?<emphasis>.+?)(?<=\\S)\\k<marker>',
 ].join('|'), 'g');
 const mdTokensInLink = /\\(?<escaped>[\\`*_[\]<>|$])|(?<ticks>`+)(?<code>[^`]+)\k<ticks>|(?<![\w$])\$(?<formula>[^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])|(?<lineBreak><br[ \t]*\/?>)|(?<marker>\*{1,3}|(?<!\w)_{1,3})(?=\S)(?<emphasis>.+?)(?<=\S)\k<marker>/g;
-let mdItemRoutes = new Set(['plugins', 'system']);
-function mdItemRoutesFromIndex(index) {
-  const routes = new Set(['plugins', 'system']);
+const mdCorePageRoutes = ['trash', 'members', 'plugins', 'theme', 'system', 'about', 'approvals'];
+const mdCoreItemRoutes = ['plugins', 'system', 'member'];
+let mdPageRoutes = new Set(mdCorePageRoutes);
+let mdItemRoutes = new Set(mdCoreItemRoutes);
+function mdRoutesFromIndex(index) {
+  const pages = new Set(mdCorePageRoutes);
+  const items = new Set(mdCoreItemRoutes);
   for (const frag of Object.values(index || {})) {
     for (const view of Object.values(frag?.views || {})) {
-      if (view?.route && view?.item) routes.add(view.route);
+      if (!view?.route) continue;
+      pages.add(view.route);
+      if (view.item) items.add(view.route);
     }
   }
-  return routes;
+  return { pages, items };
 }
 function mdBareAllowed(addr) {
-  if (!addr.startsWith('#')) return true;
-  const target = addr.slice(1);
-  if (/^chat-[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?$/.test(target)) return true;
-  const match = /^([a-z][a-z0-9_-]*)\/([^/?#\s]+)$/.exec(target);
-  return !!match && mdItemRoutes.has(match[1]);
+  return !addr.startsWith('#') || mdBareAnchorAllowed(addr, (route) => mdPageRoutes.has(route), (route) => mdItemRoutes.has(route));
 }
 const mdResourceKinds = new Map([
   ['topic', { lineSuffix: true, topicId: (owner) => owner, label: (path, line) => path + line }],
@@ -714,7 +716,9 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
       (await fetch(content)).text(),
       readDocumentIndex().catch(() => ({})),
     ]);
-    mdItemRoutes = mdItemRoutesFromIndex(index);
+    const routes = mdRoutesFromIndex(index);
+    mdPageRoutes = routes.pages;
+    mdItemRoutes = routes.items;
     const article = element(stage, 'article');
     article.className = 'markdown';
     mdBlocks(article, text.split(/\r\n?|\n/), view);

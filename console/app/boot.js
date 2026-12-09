@@ -85,7 +85,7 @@ function hlOpen(address, after) {
     A.hlTopic({ id: chat[1], mid: chat[2], after: opened });
     return true;
   }
-  const member = /^member-([^/?]+)(\?edit)?$/.exec(t);
+  const member = /^member[-/]([^/?]+)(\?edit)?$/.exec(t);
   if (member) {
     HL_TOPIC_QUERY_SEQ++;
     const finish = function () {

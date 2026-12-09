@@ -34,14 +34,13 @@ MD_REF.anchor = function (href) {
   const a = href.slice(1);
   return { act: 'hlGo', args: { a: a }, tip: a.includes('?source=') ? tc('hl.msg.jumpSourceTip') : '' };
 };
-/* Bare navigation anchors auto-link #chat-<topic>[/<msg>] and any registered item route #<route>/<id>. */
+/* Bare navigation anchors auto-link #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>, and registered #<route>[/<id>]. */
 MD_REF.bareAnchor = function (href) {
-  const addr = String(href || '').slice(1);
-  if (/^chat-[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?$/.test(addr)) return true;
-  const match = /^([a-z][a-z0-9_-]*)\/([^/?#\s]+)$/.exec(addr);
-  if (!match) return false;
-  const route = match[1];
-  return !!(PLUG_ROUTES.get(route)?.item || PDL_PAGES[route]?.routeItem || route === 'plugins');
+  return mdBareAnchorAllowed(
+    href,
+    function (route) { return route !== 'chat' && route !== 'home' && route !== 'member' && !!PAGES[route]; },
+    function (route) { return !!(PLUG_ROUTES.get(route)?.item || PDL_PAGES[route]?.routeItem || route === 'plugins' || route === 'member'); },
+  );
 };
 /* Canonical resource URIs (res:<kind>/<owner>/<path>) parse generically and dispatch through extensible kind handlers. */
 const HL_RESOURCE_KINDS = new Map([

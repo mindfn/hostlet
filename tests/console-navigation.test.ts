@@ -15308,6 +15308,45 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(extHtml, /旧路由 #riga\/abc-9 与新资源 <a class="pdl-inline-link"[^>]*>ds:eval\/v1\.json<\/a>。/);
   nav.run("HL_RESOURCE_KINDS.delete('dataset');");
 
+  // Registered page routes (#system, #trash), member routes (#member/owner, #member-owner), and bare pasted ?source= selection URLs work end-to-end.
+  const selObj = { surface: 'message', target: 'msg_2', locator: { text: 'selected text' } };
+  const docSelObj = { resource: 'res:topic/top_1/artifacts/guide.md', locator: { text: 'heading' } };
+  const bareMsgSel = nav.run(`hlSelectionAddress('top_1', ${JSON.stringify(selObj)})`) as string;
+  const bareDocSel = nav.run(`hlSelectionAddress('top_1', ${JSON.stringify(docSelObj)})`) as string;
+  const routeHtml = show(`页面 #system、#trash，成员 #member/owner 与 #member-owner，选区 ${bareMsgSel}、${bareDocSel}。普通 #todo #chat #home 保持纯文本。`);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#system" data-act="hlGo" data-a="system"[^>]*>#system<\/a>/);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#trash" data-act="hlGo" data-a="trash"[^>]*>#trash<\/a>/);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#member\/owner" data-act="hlGo" data-a="member\/owner"[^>]*><span data-own="reference-label" data-reference-label="member\/owner">查看引用<\/span><\/a>/);
+  assert.match(routeHtml, /<a class="pdl-inline-link" href="#member-owner" data-act="hlGo" data-a="member-owner"[^>]*><span data-own="reference-label" data-reference-label="member-owner">查看引用<\/span><\/a>/);
+  assert.match(routeHtml, new RegExp(`href="${bareMsgSel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1\\/msg_2">查看引用<\\/span><\\/a>`));
+  assert.match(routeHtml, new RegExp(`href="${bareDocSel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\\/span><\\/a>`));
+  assert.doesNotMatch(routeHtml.replace(/<a\b[^>]*>[\s\S]*?<\/a>/g, ''), /\?source=/, 'selection query must not leak as plain text');
+  assert.match(routeHtml, /普通 #todo #chat #home 保持纯文本。/);
+
+  // Clicking the bare pasted selection address dispatches hlOpenSelectionSource with the exact decoded locator, and #member/owner routes to member-owner.
+  const navActions = nav.run(`(() => {
+    const opened = [];
+    const prevSel = hlOpenSelectionSource, prevGo = go;
+    hlOpenSelectionSource = (tid, src) => { opened.push(['selection', tid, src]); };
+    go = (to) => { opened.push(['go', to]); };
+    try {
+      A.hlGo({ a: ${JSON.stringify(bareMsgSel.slice(1))} });
+      A.hlGo({ a: ${JSON.stringify(bareDocSel.slice(1))} });
+      A.hlGo({ a: 'member/owner' });
+      A.hlGo({ a: 'system' });
+    } finally {
+      hlOpenSelectionSource = prevSel;
+      go = prevGo;
+    }
+    return JSON.stringify(opened);
+  })()`) as string;
+  assert.deepEqual(JSON.parse(navActions), [
+    ['selection', 'top_1', selObj],
+    ['selection', 'top_1', docSelObj],
+    ['go', 'member-owner'],
+    ['go', 'system'],
+  ]);
+
   // External excerpts auto-link bare http(s) URLs with plain mdWebLink (no md-ext) and keep internal refs inert.
   const excerptHtml = nav.run(`PDL_COMPONENTS.messageExcerpt({
     title: 'External',

@@ -7,14 +7,21 @@ let referenceLabelFallback = () => '…';
 
 function referenceLabelTarget(href, text) {
   const label = text.trim().replace(/^`([^`]+)`$/, '$1');
-  if (href.startsWith('res:work/')) {
-    const work = /^res:work\/([\w-]+)\/([^/?#\s]+)$/.exec(href);
+  const canonicalWork = (raw) => {
+    const work = /^res:work\/([\w-]+)\/([^/?#\s]+)$/.exec(raw);
     if (!work) return '';
     let decoded;
     try { decoded = decodeURIComponent(work[2]); } catch { return ''; }
     if (!decoded || /[/\\\0]/.test(decoded) || decoded === '.' || decoded === '..') return '';
-    const canonical = 'res:work/' + work[1] + '/' + encodeURIComponent(decoded);
-    return label === work[2] || label === decoded || label === href || label === canonical ? canonical : '';
+    return 'res:work/' + work[1] + '/' + encodeURIComponent(decoded);
+  };
+  if (href.startsWith('res:work/')) {
+    const canonical = canonicalWork(href);
+    if (!canonical) return '';
+    const workId = href.slice(href.lastIndexOf('/') + 1);
+    let decoded = workId;
+    try { decoded = decodeURIComponent(workId); } catch {}
+    return label === workId || label === decoded || label === href || label === canonical ? canonical : '';
   }
   let fragment = href;
   if (!href.startsWith('#')) {
@@ -24,8 +31,18 @@ function referenceLabelTarget(href, text) {
   }
   const item = /^#([\w-]+\/([^/?#\s]+))(?:\?source=[\w.%~-]+)?$/.exec(fragment);
   if (item) return label === item[2] || label === item[1] || label === fragment || label === href ? item[1] : '';
-  const topic = /^#(chat-([^/?#\s]+))$/.exec(fragment);
-  return topic && (label === topic[2] || label === topic[1] || label === fragment || label === href) ? topic[1] : '';
+  const member = /^#(member-([^/?#\s]+))(?:\?edit)?$/.exec(fragment);
+  if (member) return label === member[2] || label === member[1] || label === fragment || label === href ? member[1] : '';
+  const topic = /^#(chat-([^/?#\s]+))(?:\?source=([\w.%~-]+))?$/.exec(fragment);
+  if (!topic || !(label === topic[2] || label === topic[1] || label === fragment || label === href)) return '';
+  if (topic[3]) {
+    try {
+      const parsed = JSON.parse(decodeURIComponent(topic[3]));
+      const work = typeof parsed?.resource === 'string' && parsed.resource.startsWith('res:work/') ? canonicalWork(parsed.resource) : '';
+      if (work) return work;
+    } catch {}
+  }
+  return topic[1];
 }
 
 function referenceLabelFlush() {
@@ -115,6 +132,9 @@ function referenceLabelsListen(stream) {
   on('address.changed', ({ addresses }) => {
     const changed = new Set(addresses || []);
     if (changed.size) referenceLabelsRefresh((href) => changed.has(href));
+  });
+  on('members.changed', () => {
+    referenceLabelsRefresh((href) => /^member[-/]/.test(href));
   });
   on('topic.updated', ({ topic, trashChanged }) => {
     if (!trashChanged) return;
