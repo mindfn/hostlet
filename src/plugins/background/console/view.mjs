@@ -224,7 +224,7 @@ export default function (ui) {
               key: 'job:' + job.id,
               mid: job.messageId || '',
               label,
-              dot: job.status === 'starting' ? 'info' : 'run',
+              live: job.status === 'starting' ? 'spawning' : 'streaming',
               tip: ui.t(deleted ? 'jobInExecution' : 'jumpJob', label),
               address: deleted
                 ? 'chat-' + topicId + '?job=' + encodeURIComponent(job.id)

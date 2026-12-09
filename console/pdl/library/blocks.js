@@ -422,9 +422,8 @@ function pvControl(c, sc, root) {
           const state = t ? pvParts(t.state, x, r) : x.state, showClock = t ? pv(t.clockWhen, x, r) : !!x.clock;
           const ticking = t ? pv(t.ticking, x, r) : !!x.tick, time = t ? clockText(pv(t.seconds, x, r)) : x.clock;
           const st = state + (showClock ? ' · <span class="num"' + (ticking ? ' data-tick="run"' : '') + '>' + h(time) + '</span>' : ''), id = t ? pv(t.who, x, r) : x.who;
-          const cap = capWho({ who: id }, st, (t ? pv(t.cur, x, r) : x.cur) ? 'cur' : '', true, 'm');
-          const dot = t ? pv(t.dot, x, r) : x.dot;
-          if (dot) cap.lead += lrDot(dot);
+          const live = t ? (t.live !== undefined ? pv(t.live, x, r) : undefined) : x.live;
+          const cap = capWho(live !== undefined ? { who: id, live: live } : { who: id }, st, (t ? pv(t.cur, x, r) : x.cur) ? 'cur' : '', true, 'm');
           const opens = t ? t.open || [] : x.open ? [x.open] : [], open = opens.find(function (o) { return pvOk(o.when, x, r); }) || {};
           /* 一位成员有几条在跑（回复 + 后台命令）：展开时胶囊往上长高——底下一行是头像 + 名字，上面一条一行（同一个状态模板、各自的去向、各自的 @ / 停止）；只有一条照旧横着展开 */
           const rows = t && t.entries ? pvList(t.entries, x, r) : [], acts = function (e) {

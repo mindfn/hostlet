@@ -123,6 +123,7 @@
 /* 道的附着方式（PDL 声明 attach）：above 整个在输入框上沿之上；straddle 往下移自身高度的一半，骑在上沿上（画在输入框表面之上） */
 .lane[data-attach="straddle"] { translate: 0 50%; z-index: var(--z-raised); }
 .lane[data-attach="straddle"] .cap-lead { display: inline-flex; border-radius: 50%; background: var(--bg-raised); }
+.lane[data-attach="straddle"] .cap-lead:has(> .avatar[data-shape="square"]) { border-radius: var(--r-m); }
 .composer:has(.lane[data-attach="straddle"]) > :nth-child(1 of :not(.lanes)) textarea { padding-top: calc(var(--sp-m) + var(--sp-xs)); }   /* 只有首个内容行避让骑在上沿的元素；附件行已经占位时，后面的输入行用正常边距。 */
 .composer > :not(.lanes) + .toolbar textarea { padding-top: var(--sp-xs); }   /* 同一编辑区里已有内容行：行间只留一个网格单位，不重复四周内边距。 */
 /* 悬停展开升到的浮层（顶层）：本身透明、不接指针；里面的展开层按原位置摆 */

@@ -101,7 +101,7 @@
     "item": {
      "key": "@key",
      "who": "background",
-     "dot": "@dot",
+     "live": "@live",
      "state": [
       {
        "text": "@label"

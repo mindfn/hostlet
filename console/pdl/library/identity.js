@@ -113,9 +113,11 @@ const AV_STEP = { line: 'xs', sm: 's', md: 'm', base: 'm', lg: 'xl' };
 function whoAva(x, o) {
   o = o || {};
   const step = AV_STEP[o.size] || o.size || 'm';
-  const w = whoInfo(x, o.source), tip = o.tip || whoTip(w), fixed = o.live !== undefined, live = w.kind !== 'member' ? '' : fixed ? o.live || '' : WHO_DATA.live ? WHO_DATA.live(w.id, o.turn) : '',   /* live：调用的数据已经给出这个头像代表的那件事的执行状态（投递头像），组件只按它画，不再自己读 */   /* 执行状态只有一个来源：成员这一回合的状态（whoLive 给出 CatStatusType），调用方不能按位置传；所有位置的这只猫一起变 */
+  const w = whoInfo(x, o.source), tip = o.tip || whoTip(w), fixed = o.live !== undefined, live = fixed ? o.live || '' : w.kind === 'member' && WHO_DATA.live ? WHO_DATA.live(w.id, o.turn) : '',   /* live：调用的数据已经给出这个头像代表的那件事的执行状态（投递头像、运行中的插件胶囊等），组件只按它画，不再自己读 */
     cls = 'avatar av-' + step + (live ? ' run' : ''),
-    attrs = ' data-kind="' + w.kind + '" data-shape="' + w.shape + '"' + (w.kind === 'member' ? (fixed ? '' : ' data-live="' + h(w.id) + '"' + (o.turn != null ? ' data-turn="' + h(o.turn) + '"' : '')) + ' data-status="' + live + '"' : '') + (w.img ? ' data-img' : '') + whoHover(w, o.place), bg = '--av-bg:' + w.bg + ';--av-ink:' + w.ink + ';--c:' + (w.color || 'initial') + (w.img ? ';--av-img:url(&quot;' + h(w.img) + '&quot;)' : '');   /* 形状、底色、字色、头像图都来自 whoInfo 推出的属性；样式只认 data-shape / data-img（图盖在首字上，读不到图时首字露出来） */
+    liveAttrs = fixed ? (live || w.kind === 'member' ? ' data-status="' + h(live) + '"' : '')
+      : w.kind === 'member' ? ' data-live="' + h(w.id) + '"' + (o.turn != null ? ' data-turn="' + h(o.turn) + '"' : '') + ' data-status="' + h(live) + '"' : '',
+    attrs = ' data-kind="' + w.kind + '" data-shape="' + w.shape + '"' + liveAttrs + (w.img ? ' data-img' : '') + whoHover(w, o.place), bg = '--av-bg:' + w.bg + ';--av-ink:' + w.ink + ';--c:' + (w.color || 'initial') + (w.img ? ';--av-img:url(&quot;' + h(w.img) + '&quot;)' : '');   /* 形状、底色、字色、头像图都来自 whoInfo 推出的属性；样式只认 data-shape / data-img（图盖在首字上，读不到图时首字露出来） */
   const face = w.img ? '' : w.glyph;   /* 有图就只画图，首字和图二选一 */
   const hd = whoHealth(w, o), wrap = function (a) { return hd ? '<span class="av-wrap">' + a + hd + '</span>' : a; };
   if (o.click && w.act) return wrap('<button type="button" class="' + cls + '"' + attrs + ' style="' + bg + '" data-act="' + w.act + '"' + (w.data || ' data-id="' + w.id + '"') + ' data-tip="' + h((w.verb || tc('who.view')) + tip) + '" aria-label="' + h(tip) + '">' + face + '</button>');

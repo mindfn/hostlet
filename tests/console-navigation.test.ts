@@ -6479,8 +6479,11 @@ test('the composer discovers every running job without history and discards supe
 });
 
 test('service readiness stays live in the composer and execution history until the terminal push', async () => {
-  const { run, json } = runPanel();
+  const { run, json, load } = runPanel();
+  load('pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js',
+    'pdl/library/capsules.js', 'pdl/library/blocks.js');
   await run(`
+    HL.members = [{ id: 'background', kind: 'plugin', name: '后台任务', handle: 'background', icon: 'terminal', enabled: true }];
     const livePath = '/api/jobs?topic=first';
     let service = { id: 'preview', topicId: 'first', messageId: 'card', address: 'chat-first/card',
       command: 'serve', note: 'Preview', memberId: 'ann', service: true, startedAt: 1000, status: 'starting' };
@@ -6491,9 +6494,12 @@ test('service readiness stays live in the composer and execution history until t
   `);
   run("showPanel('overview')");
   await settlePanel();
-  assert.deepEqual(json('bgComposer().map(j => [j.mid, j.dot, j.label])'), [
-    ['card', 'info', run("tc('wsBackground.jStarting')") + ' · Preview'],
+  assert.deepEqual(json('bgComposer().map(j => [j.mid, j.live, j.label])'), [
+    ['card', 'spawning', run("tc('wsBackground.jStarting')") + ' · Preview'],
   ]);
+  const startingHtml = run(`pvControl({ type: 'capsules', from: [bgFrag.inserts[0].node] }, {}, {})`) as string;
+  assert.match(startingHtml, /class="avatar av-m run" data-kind="plugin" data-shape="square" data-status="spawning"/);
+  assert.doesNotMatch(startingHtml, /class="dot"/);
   assert.equal(run("requested(jobsPath('first'))"), 0);
   run("replies.set(jobsPath('first'), () => [service, ...done]); showPanel('run')");
   await settlePanel();
@@ -6502,7 +6508,14 @@ test('service readiness stays live in the composer and execution history until t
   assert.equal(run("bgRun().jobs[0].sub.includes(tc('wsBackground.jStarting')) && bgRun().jobs[0].canStop"), true);
   run("service = { ...service, status: 'running', readyAt: 3000 }; emit('background.changed', {topicId:'first', status:'running', readyAt:3000})");
   await settlePanel();
+  assert.equal(run("bgComposer()[0].live"), 'streaming');
   assert.equal(run("bgComposer()[0].label.includes(tc('wsBackground.jReady'))"), true);
+  const runningHtml = run(`pvControl({ type: 'capsules', from: [bgFrag.inserts[0].node] }, {}, {})`) as string;
+  assert.match(runningHtml, /class="avatar av-m run" data-kind="plugin" data-shape="square" data-status="streaming"/);
+  assert.doesNotMatch(runningHtml, /class="dot"/);
+  const staticPluginHtml = run(`whoAva('background', { size: 'm', tip: false })`) as string;
+  assert.match(staticPluginHtml, /class="avatar av-m" data-kind="plugin" data-shape="square"/);
+  assert.doesNotMatch(staticPluginHtml, /data-status=/);
   assert.equal(run("bgRun().jobs[0].sub.includes(tc('wsBackground.readyIn', hlTook(2000)))"), true);
   assert.equal(run("bgRun().jobs[0].go"), 'chat-first/card');
   run("service = { ...service, status: 'failed' }; emit('background.changed', {topicId:'first', status:'failed'})");
