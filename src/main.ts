@@ -4,7 +4,7 @@ import { Runtime, type Plugin } from './runtime/runtime.ts';
 import { a2aPlugin } from './core/a2a.ts';
 import { configPlugin } from './core/config.ts';
 import { entryPlugin } from './core/entry.ts';
-import { homeRoots, lockHome, prepareHome, type Home, type MigrationOptions } from './core/home.ts';
+import { prepareHome, type Home, type MigrationOptions } from './core/home.ts';
 import { i18nPlugin } from './core/i18n.ts';
 import { instancesPlugin } from './core/instances.ts';
 import { membersPlugin } from './core/members.ts';
@@ -31,25 +31,7 @@ export interface Host {
 
 /** Start the host: the core first, then the selected plugin packages. Dependencies decide the actual start order. */
 export async function startHost(argv: readonly string[] = process.argv.slice(2), extra: Plugin[] = [], migrationOptions?: MigrationOptions): Promise<Host> {
-  // The home, and the one a pending migration moves it to, are taken before anything in them is touched; the one the
-  // host does not end up on is given back, and both are if this start does not come up.
-  const held = new Map<string, () => void>();
-  const release = () => { for (const unlock of held.values()) unlock(); held.clear(); };
-  try {
-    for (const root of homeRoots(argv)) held.set(root, lockHome(root));
-    const home = await prepareHome(argv, migrationOptions);
-    for (const [root, unlock] of held) if (root !== home.root) { unlock(); held.delete(root); }
-    if (!held.size) held.set(home.root, lockHome(home.root));
-    const host = await startOn(home, extra);
-    const stop = host.stop;
-    return { ...host, stop: () => stop().finally(release) };
-  } catch (error) {
-    release();
-    throw error;
-  }
-}
-
-async function startOn(home: Home, extra: Plugin[]): Promise<Host> {
+  const home = await prepareHome(argv, migrationOptions);
   const stopLogging = setLogWriter(home.storage.writeLog);
   const runtime = new Runtime();
   // While the core comes up, a failure goes to the host log in full and to the terminal once, as the error startHost throws.
@@ -69,17 +51,9 @@ async function startOn(home: Home, extra: Plugin[]): Promise<Host> {
     stopLogging();
     throw new Error(`${broken.error ?? `${broken.name} did not start`}\n(details / 详细信息: ${join(home.root, 'logs', 'host.log')})`);
   }
-  let problems: string[];
-  try {
-    problems = await packages.load(extra);
-    runtime.get('topics').purgeExpired();
-    await runtime.finishStart();
-  } catch (error) {
-    // Nothing keeps running on a home this start gives back.
-    await runtime.shutdown(true).catch(() => {});
-    stopLogging();
-    throw error;
-  }
+  const problems = await packages.load(extra);
+  runtime.get('topics').purgeExpired();
+  await runtime.finishStart();
   const failed = runtime.list().filter((p) => p.state === 'failed' || p.state === 'waiting');
   for (const plugin of failed) {
     log('host', `plugin ${plugin.name} is ${plugin.state}`, plugin.error ?? `waiting for ${plugin.waitingFor.join(', ')}`);

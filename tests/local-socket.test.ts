@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -152,60 +152,4 @@ test('the stdio bridge answers every request and flushes large answers before it
   assert.match(byId.get(1)?.error?.message ?? '', /HTTP 503/);
   assert.match(byId.get(2)?.error?.message ?? '', /empty answer/);
   assert.equal(byId.get(3)?.result?.big.length, big.length);
-});
-
-test('one host per home, whether it listens on a port or a socket, until the first one stops or is killed', { skip: process.platform === 'win32' }, async (suite) => {
-  const home = testDirectory('lock-');
-  const previous = process.env.HOSTLET_LISTEN;
-  suite.after(() => { if (previous === undefined) delete process.env.HOSTLET_LISTEN; else process.env.HOSTLET_LISTEN = previous; });
-
-  delete process.env.HOSTLET_LISTEN;
-  const onPort = await testHost(home);
-  process.env.HOSTLET_LISTEN = socketIn(testDirectory('sock-'));
-  await assert.rejects(testHost(home), /already running/);
-  await onPort.close(true);
-  const onSocket = await testHost(home);
-  await onSocket.close(true);
-
-  // The second start is refused before it touches the home: a pending migration stays pending, the database stays.
-  const running = await testHost(home);
-  const marker = join(home, 'pending-migration.json');
-  const target = join(testDirectory('moved-'), 'home');
-  writeFileSync(marker, JSON.stringify({ requestedAt: Date.now(), home: target }));
-  await assert.rejects(testHost(home), /already running/);
-  assert.equal(existsSync(marker), true);
-  assert.equal(existsSync(join(home, 'hostlet.db')), true);
-  assert.equal(existsSync(target), false);
-  await running.close(true);
-  rmSync(marker);
-
-  // A pending move to a home another host already runs on is refused before either home is touched.
-  const elsewhere = await testHost(target);
-  writeFileSync(marker, JSON.stringify({ requestedAt: Date.now(), home: target }));
-  await assert.rejects(testHost(home), new RegExp(`already running on ${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
-  assert.equal(existsSync(marker), true);
-  assert.equal(existsSync(join(home, 'hostlet.db')), true);
-  await elsewhere.close(true);
-  rmSync(marker);
-  // Nothing of the lock lives inside the home: moving the home never moves a held file.
-  assert.equal(existsSync(join(home, 'host.lock')), false);
-
-  // A start that fails gives the home back: the same process can start on it again.
-  process.env.HOSTLET_LISTEN = 'relative.sock';
-  await assert.rejects(testHost(home), /absolute path/);
-  delete process.env.HOSTLET_LISTEN;
-  const retried = await testHost(home);
-  await retried.close(true);
-
-  // A host that is killed leaves no lock behind.
-  delete process.env.HOSTLET_LISTEN;
-  const killed = spawn(process.execPath, ['--conditions=source', '-e',
-    `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(${JSON.stringify(`${home}.lock`)});`
-    + ` db.exec('PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;'); console.log('held'); setInterval(() => {}, 1000);`], { stdio: ['ignore', 'pipe', 'inherit'] });
-  await new Promise((resolve) => killed.stdout!.once('data', resolve));
-  await assert.rejects(testHost(home), /already running/);
-  killed.kill('SIGKILL');
-  await new Promise((resolve) => killed.once('exit', resolve));
-  const after = await testHost(home);
-  await after.close();
 });

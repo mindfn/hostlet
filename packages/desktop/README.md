@@ -13,8 +13,8 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
   which keeps logins and never shares the console's. No response header is changed.
 - Closing the window keeps the host running in the tray; Quit stops it.
-- **One host per home.** The host itself holds an exclusive lock on `<home>/host.lock`, so the shell cannot start a
-  second host on a home a terminal host already serves (and the other way round).
+- **Its own home when run from source.** A host started from a terminal may already serve `~/.hostlet`, and two hosts
+  on one home are not yet refused by the host; a packaged app waits for that (one host per home) before using `~/.hostlet`.
 - **Permissions** are refused unless listed: the console's own pages may notify, use the clipboard and go full screen;
   sites in the built-in browser may only go full screen and write to the clipboard.
 

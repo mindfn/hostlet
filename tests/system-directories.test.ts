@@ -100,34 +100,6 @@ test('prepareHome migrates runtime data directory on startup while keeping boots
   }
 });
 
-test('while a start copies the home to its new place, no other host can start on either place', async () => {
-  const source = testDirectory('hostlet-lock-src-');
-  const target = testDirectory('hostlet-lock-dst-');
-  const first = await testHost(source);
-  for (let i = 0; i < 30; i++) writeFileSync(join(source, `file-${i}.txt`), `content ${i}`);
-  first.host.home.setLocation('home', target);
-  await first.host.stop();
-
-  // The copy takes a while (a delay per file); meanwhile both places are taken.
-  const moving = startHost(['--home', source], [], { forceCopy: true, copyDelayMs: 40, timeoutMs: 30_000 });
-  const deadline = Date.now() + 10_000;
-  while (!readdirSync(target).length && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
-  assert.ok(readdirSync(target).length > 0, 'the copy has started');
-  await assert.rejects(startHost(['--home', target]), /already running/);
-  await assert.rejects(startHost(['--home', source]), /already running/);
-
-  const moved = await moving;
-  try {
-    assert.equal(moved.home.root, resolve(target));
-    assert.equal(readFileSync(join(target, 'file-29.txt'), 'utf8'), 'content 29');
-    // Running on the new place, it holds that one and has let the old one go.
-    await assert.rejects(startHost(['--home', target]), /already running/);
-    assert.equal(existsSync(join(target, 'host.lock')), false);
-  } finally {
-    await moved.stop();
-  }
-});
-
 test('cross-device copy path succeeds and timeout aborts cleanly without blocking startup', async () => {
   // 1) Cross-device copy path succeeds cleanly.
   const okHome = testDirectory('hostlet-copy-ok-home-');

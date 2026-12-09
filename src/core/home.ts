@@ -5,7 +5,6 @@ import {
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
-import { DatabaseSync } from 'node:sqlite';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -350,37 +349,6 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
 }
 
 /** Execute any scheduled directory migration before opening SQLite/plugins; failure or timeout never blocks startup. */
-/**
- * The data roots a start may touch: the one the arguments and environment point at and, when a migration is pending,
- * the one it will move to. Both are locked before anything in either is touched.
- */
-export function homeRoots(argv: readonly string[] = process.argv.slice(2)): string[] {
-  const initial = resolveRoots(argv);
-  const pending = argv.includes('--check') || initial.homeLocked ? null : readPending(initial.root);
-  return pending?.home && pending.home !== initial.root ? [initial.root, pending.home] : [initial.root];
-}
-
-/**
- * One host per home, however it was started (a port, a socket, a desktop shell): an exclusive SQLite lock on the file
- * `<root>.lock` next to the home (outside it, so that moving the home never moves a held file), held until `release`.
- * The system releases it when the process ends, even when it is killed, so nothing is left behind.
- */
-export function lockHome(root: string): () => void {
-  mkdirSync(dirname(root), { recursive: true });
-  const lock = new DatabaseSync(`${root}.lock`);
-  try {
-    lock.exec('PRAGMA journal_mode = OFF; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;');
-  } catch (error) {
-    lock.close();
-    throw new Error(`another hostlet is already running on ${root} / ${root} 上已有一个 hostlet 在运行`, { cause: error });
-  }
-  let held = true;
-  return () => {
-    if (held) lock.close();
-    held = false;
-  };
-}
-
 export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}): Promise<Home> {
   if (argv.includes('--check')) return openHome(argv);
   const initial = resolveRoots(argv);
