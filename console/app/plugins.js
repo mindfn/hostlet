@@ -233,15 +233,19 @@ function hlExportDestinations(topic) {
   });
   return out;
 }
-function hlInboxSourceItems() {
-  if (!HL_INBOX_SOURCES.size) return [];
-  const out = [];
-  HL_INBOX_SOURCES.forEach(function (entry) {
-    if (!plugOn(entry.plugin)) return;
-    const list = entry.source.items?.();
-    if (Array.isArray(list)) for (const item of list) out.push(item);
-  });
-  return out;
+function hlInboxSources() {
+  return [...HL_INBOX_SOURCES].filter(entry => plugOn(entry.plugin)).map(entry => entry.source).sort((a, b) => a.order - b.order);
+}
+function hlInboxProjection(attentionOnly) {
+  const groups = hlInboxSources().filter(source => !attentionOnly || source.attention).map(source => ({ source, items: source.items() }));
+  const covered = new Set(groups.filter(g => g.source.attention).flatMap(g => g.items.filter(x => !x.readMessageId).map(x => x.messageId)));
+  return groups.map(g => g.source.attention ? { ...g, items: g.items.filter(x => !x.readMessageId || !covered.has(x.readMessageId)) } : g);
+}
+function hlAttentionItems() {
+  return hlInboxProjection(true).flatMap(g => g.items);
+}
+function hlInboxSections() {
+  return hlInboxProjection(false).map(({ source, items }) => ({ id: source.id, title: source.title(), project: source.project, items }));
 }
 function hlPartHandler(type) {
   const entry = type ? HL_MESSAGE_PARTS.get(type) : null;
@@ -457,8 +461,25 @@ function hlPluginBind(pk, registration, module) {
     escapeHtml: function (s) { return typeof h === 'function' ? h(s) : String(s ?? ''); },
     markdown: function (text) { return text && typeof mdHtml === 'function' ? mdHtml(text) : ''; },
     actionArgs: function (el) { return typeof actionArgs === 'function' ? actionArgs(el) : {}; },
-    syncInbox: function () { if (!controller.signal.aborted && typeof hlInboxSync === 'function') hlInboxSync(); },
     eventsConnected: function () { return plugEventsOpen; },
+    visibleUnread: hlVisibleUnread,
+    readMessage: function (topicId, mid) { if (!controller.signal.aborted) return hlReadMessage(topicId, mid); },
+    deleteMessage: function (mid) { if (!controller.signal.aborted) return A.hlMsgDelete({ mid: mid }); },
+    inboxSections: hlInboxSections,
+    beforeRender: function (fn) {
+      beforeRender(fn);
+      unbind.push(function () {
+        const at = RENDER_BEFORE.indexOf(fn);
+        if (at >= 0) RENDER_BEFORE.splice(at, 1);
+      });
+    },
+    drafts: {
+      entries: function () { return hlDraftEntries(); },
+      refresh: function () { return hlRefreshDraftEntries(controller.signal); },
+      send: function (topicId, source, text, edited) { return hlSendDraftSnapshot(topicId, source, text, edited); },
+      clear: function (topicId) { return hlDraftClearNow(topicId); },
+    },
+    attachmentsInText: function (files, text) { return hlAttachmentsInText(files, text); },
     topicMessage: function (mid) { return (HL.topic?.messages && HL.topic.messages.find(function (m) { return m.id === mid; })) || null; },
     updateTopicMessage: function (msg, shouldAccept) {
       const t = HL.topic;
@@ -723,14 +744,14 @@ function hlPluginBind(pk, registration, module) {
     },
     registerInboxSource: function (source) {
       if (controller.signal.aborted) return function () {};
-      if (!source || typeof source.items !== 'function') throw new Error('Inbox source must provide items()');
+      if (!source?.id || !Number.isFinite(source.order) || typeof source.title !== 'function' || typeof source.items !== 'function' || typeof source.project !== 'function') {
+        throw new Error('Inbox source must provide id, order, title(), items() and project()');
+      }
       const entry = { plugin: pk, source: source };
       HL_INBOX_SOURCES.add(entry);
-      if (typeof hlInboxSync === 'function') hlInboxSync();
       if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
       const release = function () {
         if (!HL_INBOX_SOURCES.delete(entry)) return;
-        if (typeof hlInboxSync === 'function') hlInboxSync();
         if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
       };
       unbind.push(release);
@@ -1016,6 +1037,7 @@ VM.plugin = function (pk, sources, input) {
   const out = { input: input, state: state, load: '', pending: PLUG_PENDING.has(JSON.stringify([pk, topicId])) };
   Object.entries(sources).forEach(function ([source, name]) {
     if (name.startsWith('host:')) { out[source] = plugHost(name.slice(5), input); return; }
+    if (name.startsWith('vm:')) { out[source] = vmRead('plugin:' + pk + '/' + name.slice(3), input); return; }
     const request = PDL_PLUGIN_REQ[pk]?.[name];
     if (!request || (request.method && request.method !== 'GET')) { out.load = 'error'; return; }
     const args = Object.values(request.query || {}).filter(function (v) { return typeof v === 'string' && v[0] === '@'; });

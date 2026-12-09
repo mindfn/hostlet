@@ -266,7 +266,6 @@ export default function (ui) {
       const c = cardOf(m);
       if (c) maxRev.set(cardKey(m.id, c.ask), Math.max(maxRev.get(cardKey(m.id, c.ask)) ?? -1, c.rev));
     }
-    ui.syncInbox();
     ui.drawSoon();
   }
 
@@ -302,7 +301,6 @@ export default function (ui) {
       delete drafts[key];
       delete busy[key];
     }
-    ui.syncInbox();
     if (m.topicId) ui.touchMessage(m.topicId, m.id);
   }
 
@@ -356,7 +354,6 @@ export default function (ui) {
     if (open) follow[mid] = { open, at: location.hash };
     const topicId = findMsg(mid)?.topicId || ui.topic()?.id || '';
     busy[key] = true;
-    ui.syncInbox();
     if (topicId) ui.touchMessage(topicId, mid);
     ui.render();
     return ui.request('POST', '/api/cards/' + mid + '/answer', Object.assign({ rev: c.rev, ask: c.ask }, answer)).then((now) => {
@@ -368,7 +365,6 @@ export default function (ui) {
     }, (error) => {
       delete follow[mid];
       delete busy[key];
-      ui.syncInbox();
       if (topicId) ui.touchMessage(topicId, mid);
       ui.fail(error);
       ui.render();
@@ -393,13 +389,21 @@ export default function (ui) {
       if (k === mid || k.startsWith(prefix)) maxRev.delete(k);
     }
     ui.config.resetPrefix('card-input:' + mid + ':');
-    if (changed) {
-      ui.syncInbox();
-      ui.drawSoon();
-    }
+    if (changed) ui.drawSoon();
   }
 
   ui.registerInboxSource({
+    id: 'cards',
+    title: function () { return ui.t('inboxTitle'); },
+    order: 10,
+    attention: true,
+    project(x) {
+      return {
+        key: x.key, who: x.who, icon: x.who ? '' : x.icon,
+        title: x.title, sub: [x.sub, ui.topicTitle(x.topicId), x.createdAt ? ui.formatHm(Number(x.createdAt)) : ''].filter(Boolean).join(' · '),
+        card: x.card, topicId: x.topicId, go: x.go, goLabel: x.goLabel, deleteMid: x.deleteMid,
+      };
+    },
     items() {
       const out = [];
       for (const m of pendingCards) {
@@ -534,7 +538,6 @@ export default function (ui) {
         } else {
           choice.picked = selected ? [] : [v];
         }
-        ui.syncInbox();
         if (msg?.topicId) ui.touchMessage(msg.topicId, card);
         ui.render();
       },
@@ -610,7 +613,6 @@ export default function (ui) {
         choice.text = value;
         choice.touched = true;
         mirrorCardText(card, value, target);
-        ui.syncInbox();
         const topicId = findMsg(card)?.topicId || ui.topic()?.id || '';
         if (topicId) ui.touchMessage(topicId, card, false);
       },
@@ -621,7 +623,6 @@ export default function (ui) {
         maxRev.clear();
         if (pendingCards.length) {
           pendingCards = [];
-          ui.syncInbox();
           ui.drawSoon();
         }
       },

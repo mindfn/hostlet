@@ -82,8 +82,16 @@ MD_REF.resolve = function (value, target) {
   if (path[0] !== '/') return null;
   return hlResourceProvider()?.canOpenPath?.(path) ? { file: { v: path } } : null;
 };
-A.hlGo = function (d) {
-  hlOpen(d.a, HU.inbox ? function () { HU.inbox = false; render(true); } : undefined);
+A.hlGo = function (d) { return hlOpen(d.a, function () { ioSend('address.opened'); }); };
+function hlReadMessage(topicId, mid) {
+  if (!topicId || !mid) return Promise.resolve(false);
+  return hlFetch('POST', '/api/topics/' + topicId + '/read', { messageId: mid }).catch(hlFail);
+}
+A.hlAttentionGo = function (d) {
+  return hlOpen(d.a, function () {
+    if (d.mid) hlReadMessage(d.topic, d.mid);
+    ioSend('address.opened');
+  });
 };
 /* Match the whole marked handle so that a short member name never owns the start of a longer one. */
 function hlMentionMarks(text) {
@@ -1885,7 +1893,7 @@ VM.hlComposer = function () {
       placeholder: parent && HU.newFrom ? tc('hl.composer.placeholderPromote', HU.newFrom.head)
         : parent ? tc('hl.composer.placeholderUnder', parent.title) : tc('hl.composer.placeholder')
     }), { compose: HL.members.length > 0, dockKey: 'hl-dock-full', running: false, showJump: false,
-      runners: [], notices: hlNewsItems(null, name) });
+      runners: [], notices: hlNewsItems(null) });
   }
   const archived = topic.archivedAt != null;
   const declared = hlTopicViewSpec(t.id);
@@ -1906,33 +1914,31 @@ VM.hlComposer = function () {
     placeholder: floor ? tc('hl.composer.floorPh', floor.head) : inOtherView ? tc('hl.composer.placeholderOther') : tc('hl.composer.placeholder')
   }), { compose: !archived && !noComposer, dockKey: compact ? 'hl-dock-compact' : 'hl-dock-full',
     showJump: !inOtherView && !archived && (t.messages.length > 0 || live.length > 0),
-    runners: hlRunners(live, name), notices: hlNewsItems(t, name) });
+    runners: hlRunners(live, name), notices: hlNewsItems(t) });
 };
 /* Combined projection kept for navigation/trajectory tests that inspect the whole chat state at once. */
 VM.hlChat = function () {
   return Object.assign({}, VM.hlTopicShell(), VM.hlTopicHead(), VM.hlStream(), VM.hlComposer(), VM.hlTraj());
 };
 HU.newsDismissed = new Set();
-function hlInboxPlain(text, n) { return hlLine(String(text || '').replace(/^(?:@\S+\s*)+/, '').replace(/[*`_#>]|\[([^\]]*)\]\([^)]*\)/g, '$1'), n); }
-function hlNewsItems(t, name) {
-  const pending = hlInboxAttention().filter(function (item) { return !HU.newsDismissed.has(item.key); });
+function hlAttentionPlain(text, n) { return hlLine(String(text || '').replace(/^(?:@\S+\s*)+/, '').replace(/[*`_#>]|\[([^\]]*)\]\([^)]*\)/g, '$1'), n); }
+function hlNewsItems(t) {
+  const pending = hlAttentionItems().filter(function (item) { return !HU.newsDismissed.has(item.key); });
   const here = pending.filter(function (item) { return item.topicId === t?.id; });
   return (here.length ? here : pending).map(function (x) {
     const topicTitle = hlTopic(x.topicId)?.title || '';
-    const who = x.from.kind === 'member' ? name(x.from.id) : x.from.kind === 'system' ? tc('hl.common.system') : x.from.id;
-    const label = x.attention ? x.newsLabel : x.mentioned ? tc('hl.chat.newsMentionWho', who) : who;
-    const body = x.attention ? x.newsBody : x.excerpt || x.content;
-    const brief = hlInboxPlain(body, 36);
+    const label = x.newsLabel || '';
+    const brief = hlAttentionPlain(x.newsBody, 36);
     return {
-      tone: x.attention ? (x.tone || 'warn') : 'info',
+      tone: x.tone || 'info',
       text: (topicTitle ? tc('hl.chat.newsTopicPrefix', hlLine(topicTitle, 14)) : '') + label + (brief ? tc('hl.common.colon') + brief : ''),
-      tip: [topicTitle, label, hlInboxPlain(body, 120)].filter(Boolean).join(' · '),
-      act: 'hlInboxGo', args: { a: x.go, topic: x.topicId, mid: x.attention ? '' : x.messageId },
-      dismiss: 'hlNewsDropInbox', dismissArgs: { k: x.key },
+      tip: [topicTitle, label, hlAttentionPlain(x.newsBody, 120)].filter(Boolean).join(' · '),
+      act: 'hlAttentionGo', args: { a: x.go, topic: x.topicId, mid: x.readMessageId || '' },
+      dismiss: 'hlNewsDismiss', dismissArgs: { k: x.key },
     };
   });
 }
-A.hlNewsDropInbox = function (d) { if (d && d.k) { HU.newsDismissed.add(d.k); render(true); } };
+A.hlNewsDismiss = function (d) { if (d && d.k) { HU.newsDismissed.add(d.k); render(true); } };
 PAGES.chat = function () { return pdlView('page.topic'); };
 PAGES.home = function () { return pdlView('page.topic'); };
 
@@ -2657,6 +2663,69 @@ async function hlSendDraftPayload(topicId, body, revision, directories) {
   if (revision === undefined) return {};
   const draft = await hlFetch('PUT', path + '/draft', { revision: revision });
   return draft.conflict ? {} : { draft: draft };
+}
+/* Send one already snapshotted draft through the same serialized revision transaction as the composer. */
+async function hlSendDraftSnapshot(topicId, source, text, edited) {
+  if (!source) return false;
+  const raw = String(text ?? source.text ?? '').trim();
+  const picked = hlTakeDirectories(raw);
+  const refs = source.refs || [];
+  if (!raw && !refs.length) return false;
+  const t = HL.topic?.id === topicId ? HL.topic : null, slot = t && hlDraftSlot(t);
+  const sameDraft = !!slot
+    && slot.text === source.text
+    && (slot.revision ?? 0) === source.revision
+    && (slot.replyTo || null) === (source.replyTo || null)
+    && (slot.quote || null) === (source.quote || null)
+    && JSON.stringify(slot.refs || []) === JSON.stringify(refs);
+  if (sameDraft && slot.sending) return false;
+  const edit = slot?.edit, scheduled = sameDraft && hlCancelDraftSave(topicId);
+  if (sameDraft) slot.sending = true;
+  const body = { content: hlComposeBody(picked.content.trim(), refs) };
+  const files = hlAttachmentsInText(source.attachments, raw);
+  if (files.length) body.attachments = files.map(function (file) { return file.path; });
+  if (source.replyTo) body.replyTo = source.replyTo;
+  else if (source.quote) body.quote = source.quote;
+  return hlDraftWrite(topicId, async function () {
+    let sent, revision;
+    try {
+      revision = sameDraft && !edited ? await hlDraftRevision(t, slot) : source.revision;
+      sent = await hlSendDraftPayload(topicId, body, revision, picked.directories);
+    } catch (error) {
+      if (scheduled && slot.edit === edit) scheduled();
+      throw error;
+    }
+    const sameRevision = slot && (slot.revision ?? 0) === (revision ?? 0);
+    if (sent.draft) {
+      hlRestoreDraftAttachments(topicId, sent.draft);
+      if (sameRevision) {
+        slot.revision = sent.draft.revision;
+        slot.replyTo = null;
+        slot.quote = null;
+        slot.refs = [];
+      }
+      if (!slot || slot.edit === edit) hlDraftUpsertLocal(topicId, '', sent.draft.revision, null, null, []);
+      if (!slot || (sameDraft && sameRevision && slot.edit === edit)) {
+        hlDropComposeRefs(topicId, refs.map(function (ref) { return ref.id; }));
+      }
+    } else if (sameDraft && sameRevision) {
+      delete slot.revision;
+    }
+    if (sameDraft && sameRevision && slot.edit === edit) {
+      slot.text = '';
+      t.text = '';
+      t.attach = [];
+      t.topicRefs?.clear();
+      if (HL.topic === t) {
+        HU.floor = null;
+        HU.quote = '';
+        hlComposerSyncInput();
+      }
+    }
+    return true;
+  }).finally(function () {
+    if (sameDraft) slot.sending = false;
+  });
 }
 function hlComposerSend(t, floor, quote, refs, source) {
   const slot = hlDraftSlot(t);
@@ -4018,9 +4087,7 @@ VM.hlRun = function () {
 /* What a member is doing in a topic, and how full its context is. One place decides the words. */
 function hlMemberState(tid, m) {
   const t = HL.topic && HL.topic.id === tid ? HL.topic : null, live = t ? Object.keys(t.live).map(function (k) { return t.live[k]; }).filter(function (x) { return x.memberId === m.id; })[0] : null;
-  const waiting = typeof hlInboxSourceItems === 'function'
-    ? hlInboxSourceItems().find(function (item) { return item.topicId === tid && item.memberWaiting?.memberId === m.id; })?.memberWaiting
-    : null;
+  const waiting = hlAttentionItems().find(function (item) { return item.topicId === tid && item.memberWaiting?.memberId === m.id; })?.memberWaiting || null;
   const unreadCount = t ? t.unread.filter(function (u) { return u.memberId === m.id; }).length : 0;
   const inst = HLP.instances.find(function (i) { return i.topicId === tid && i.memberId === m.id; });
   let last = null; if (t) Object.keys(t.turns).forEach(function (k) { const x = t.turns[k]; if (x.memberId === m.id && x.usage && x.usage.contextSize && (!last || x.startedAt > last.startedAt)) last = x; });
@@ -4273,6 +4340,7 @@ function hlDraftSchedule(topic, text, opts) {
   slot.refs = refs;
   const edit = slot.edit = (slot.edit || 0) + 1;
   const entry = hlDraftUpsertLocal(topic.id, stored, slot.revision ?? 0, replyTo, quote, refs);
+  if (entry) entry.pending = true;
   hlCancelDraftSave(topic.id);
   const save = function () {
     hlCancelDraftSave(topic.id);
@@ -4292,7 +4360,7 @@ function hlDraftSchedule(topic, text, opts) {
       slot.quote = saved.quote ?? null;
       slot.refs = Array.isArray(saved.refs) ? saved.refs.slice() : refs;
       if (entry) entry.revision = saved.revision;
-    }).catch(function () {});
+    }).finally(function () { if (entry) delete entry.pending; }).catch(function () {});
   };
   if (opts?.immediate) {
     save();
@@ -4305,6 +4373,30 @@ function hlDraftFlushTopic(topicId) {
 }
 function hlDraftFlush() {
   for (const { save } of hlDraftSaves.values()) save();
+}
+function hlDraftEntries() {
+  return HL.drafts.filter(hlDraftHasContent).map(function (draft) {
+    return Object.assign({}, draft, { cachedAttachments: hlReadCachedAttachments(draft.topicId).map(function (file) { return { path: file.path }; }) });
+  });
+}
+let HL_DRAFT_ENTRIES_READ = 0;
+function hlRefreshDraftEntries(signal) {
+  const read = ++HL_DRAFT_ENTRIES_READ;
+  const before = new Map(HL.drafts.map(d => [d.topicId, [d, d.revision]]));
+  const writing = new Set(hlDraftWrites.keys());
+  return hlFetch('GET', '/api/drafts', undefined, signal).then(function (drafts) {
+    if (read !== HL_DRAFT_ENTRIES_READ || signal.aborted) return;
+    const local = new Map(HL.drafts.map(d => [d.topicId, d]));
+    const byTopic = new Map(drafts.map(d => [d.topicId, d]));
+    for (const id of hlDraftWrites.keys()) writing.add(id);
+    // A list response may predate a local edit, send, or clear.
+    for (const id of new Set([...before.keys(), ...local.keys(), ...writing])) {
+      const old = before.get(id), d = local.get(id);
+      if (!writing.has(id) && !d?.pending && old?.[0] === d && old?.[1] === d?.revision) continue;
+      if (d) byTopic.set(id, d); else byTopic.delete(id);
+    }
+    HL.drafts = Array.from(byTopic.values());
+  });
 }
 function hlDraftClearNow(topicId) {
   hlCancelDraftSave(topicId);
@@ -4348,302 +4440,6 @@ function hlComposerTyped(e) {
   hlCheckComposerPicker(ta, e);
 }
 INPUTS.hlCompose = hlComposerTyped;
-
-/* ── the inbox: a floating window of expandable notice / action / choice / draft cards, actionable right in place ── */
-/* What is addressed to me and unread, without items already waiting for my action in registered inbox sources. */
-function hlMentions() {
-  const waiting = typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems() : [];
-  return HL.mentions.filter(function (x) { return !waiting.some(function (item) { return item.messageId === x.messageId; }); });
-}
-/* The inbox and composer use the same identities supplied by registered attention sources and unread mentions. */
-function hlInboxAttention() {
-  const waiting = (typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems() : []).map(function (item) {
-    return { ...item, attention: true };
-  });
-  return waiting.concat(hlMentions().map(function (m) {
-    return { ...m, key: 'm:' + m.messageId, go: 'chat-' + m.topicId + '/' + m.messageId };
-  }));
-}
-beforeRender(function () { if (HU.inbox) hlInboxSync(); });
-/* Keep the version shown by the card together with its delivery target, quoted refs, and referenced attachments. */
-function hlInboxDraftSource(draft) {
-  if (!draft) return;
-  const attachments = hlAttachmentsInText(draft.cachedAttachments || [], draft.text);
-  return {
-    text: draft.text,
-    revision: draft.revision,
-    replyTo: draft.replyTo || null,
-    quote: draft.quote || null,
-    refs: Array.isArray(draft.refs) ? draft.refs.slice() : [],
-    attachments: attachments,
-  };
-}
-function hlInboxDraftSourceAt(el, key) {
-  if (el?.dataset.draftSource) return JSON.parse(el.dataset.draftSource);
-  return hlInboxDraftSource(HL_INBOX_ROW.peek(key));
-}
-VM.hlInbox = function () {
-  const sub = function (what, topicId, at) { return [what, HL_TOPIC_LABEL.title(topicId), at ? hm(Number(at)) : ''].filter(Boolean).join(' · '); };
-  const sysLabel = typeof tc === 'function' && tc('host.system') !== 'host.system' ? tc('host.system') : tc('hl.common.system');
-  const attention = hlInboxAttention();
-  const cardByKey = new Map(), mentionByKey = new Map(), draftByKey = new Map(), noticeByKey = new Map();
-  const cardKeys = [], mentionKeys = [], draftKeys = [], noticeKeys = [];
-  for (const x of attention) {
-    if (x.attention) { cardKeys.push(x.key); cardByKey.set(x.key, x); }
-    else { mentionKeys.push(x.key); mentionByKey.set(x.key, x); }
-  }
-  const rawDrafts = HL.drafts.filter(hlDraftHasContent);
-  for (const d of rawDrafts) {
-    const key = 'd:' + d.topicId;
-    draftKeys.push(key);
-    draftByKey.set(key, d);
-  }
-  const rawNotices = HL.notices;
-  for (const n of rawNotices) {
-    const key = 'n:' + n.id;
-    noticeKeys.push(key);
-    noticeByKey.set(key, n);
-  }
-  const cards = pdlKeyedList(cardKeys, function (key) {
-    const raw = HL_INBOX_ROW.get(key);
-    const item = cardByKey.get(key) || raw;
-    if (!item) return null;
-    return {
-      key: key, who: item.who || '', icon: item.who ? '' : (item.icon || 'info'),
-      title: item.title, sub: sub(item.sub, item.topicId, item.createdAt),
-      card: item.card, topicId: item.topicId,
-      go: item.go, goLabel: item.goLabel, deleteMid: item.deleteMid || ''
-    };
-  });
-  const mentions = pdlKeyedList(mentionKeys, function (key) {
-    const raw = HL_INBOX_ROW.get(key);
-    const x = raw || mentionByKey.get(key);
-    if (!x) return null;
-    const m = x.from.kind === 'member' ? hlMember(x.from.id) : null;
-    const val = HL_INBOX_EDIT.get(key)?.text ?? '';
-    const sending = !!HL_INBOX_SENDING.get(key);
-    return { key: key, cardKind: 'mention', who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : x.from.kind === 'system' ? sysLabel : x.from.id) + ' · ' + hlInboxPlain(x.excerpt, 48), sub: sub(m ? tc('hl.inbox.forYou') : tc('hl.inbox.notice'), x.topicId, x.createdAt), full: x.content, topicId: x.topicId, replyTo: x.messageId, seen: true,
-      hasInput: true, canReply: true, inputId: 'hl-inb-' + key, inputLabel: tc('hl.inbox.replyInline'), inputPh: tc('hl.inbox.replyPh', m ? ' ' + m.name : ''), inputVal: val, sending: sending,
-      go: 'chat-' + x.topicId + '/' + x.messageId, goLabel: tc('hl.inbox.goMessage'), goMid: x.messageId };
-  });
-  const drafts = pdlKeyedList(draftKeys, function (key) {
-    const raw = HL_INBOX_ROW.get(key);
-    const d = raw || draftByKey.get(key);
-    if (!d) return null;
-    const t = hlTopicRef(d.topicId);
-    const editing = HL_INBOX_EDIT.get(key);
-    const source = editing?.source || (rowOpen('hl-inbox', key) ? hlInboxDraftSource(d) : null);
-    const val = editing?.text ?? d.text;
-    const sending = !!HL_INBOX_SENDING.get(key);
-    const where = d.replyTo ? tc('hl.inbox.floorDraft') : tc('hl.inbox.mainDraft');
-    const shown = source || d;
-    const preview = shown.text || shown.refs?.[0]?.label || '';
-    const targetMid = d.replyTo || d.quote || '';
-    return { key: key, cardKind: 'draft', who: '', icon: 'edit', title: (t ? t.title : d.topicId) + ' · ' + hlInboxPlain(preview, 40), sub: sub(where, d.topicId, d.updatedAt), topicId: d.topicId, replyTo: d.replyTo || '',
-      hasInput: true, isDraft: true, inputId: 'hl-inb-' + key, inputLabel: tc('hl.inbox.editDraft'), inputPh: tc('hl.inbox.editDraftPh'), inputVal: val, draftSource: source, sending: sending,
-      go: targetMid ? 'chat-' + d.topicId + '/' + targetMid : 'chat-' + d.topicId, goLabel: tc('hl.inbox.continueEdit'), goReply: d.replyTo || '' };
-  });
-  const notices = pdlKeyedList(noticeKeys, function (key) {
-    const raw = HL_INBOX_ROW.get(key);
-    const n = raw || noticeByKey.get(key);
-    if (!n) return null;
-    const m = n.from.kind === 'member' ? hlMember(n.from.id) : null;
-    const text = n.i18n && typeof tcText === 'function' ? tcText(n.i18n, n.text) : n.text;
-    return { key: key, id: n.id, who: m ? m.id : '', icon: m ? '' : 'info', title: (m ? m.name : n.from.kind === 'system' ? sysLabel : n.from.id) + ' · ' + hlInboxPlain(text, 48), sub: [tc('hl.inbox.notice'), hm(n.at)].join(' · '), html: mdHtml(text), clear: true,
-      canMute: !!n.key, canMuteCategory: !!n.muteCategory,
-      actions: n.actions?.map(function (action, i) { return { label: action.labelI18n && typeof tcText === 'function' ? tcText(action.labelI18n, action.label) : action.label, danger: action.danger, noticeId: n.id, i: i }; }),
-      go: n.open || '', goLabel: tc('hl.inbox.goNotice'), goNotice: !n.actions?.length ? n.id : '', goAt: n.at };
-  });
-  const muted = (HL.mutedNotices || []).map(function (rule) {
-    const m = rule.from.kind === 'member' ? hlMember(rule.from.id) : null;
-    const fromLabel = m ? m.name : rule.from.kind === 'system' ? sysLabel : rule.from.id;
-    const text = rule.i18n && typeof tcText === 'function' ? tcText(rule.i18n, rule.label) : rule.label;
-    const scopeLabel = rule.scope === 'category' ? tc('hl.inbox.mutedScopeCategory') : tc('hl.inbox.mutedScopeItem');
-    return { key: 'm:' + rule.id, id: rule.id, who: m ? m.id : '', icon: m ? '' : 'mute',
-      title: fromLabel + (text ? ' · ' + hlInboxPlain(text, 44) : ''),
-      sub: [scopeLabel, rule.key, hm(rule.at)].filter(Boolean).join(' · ') };
-  });
-  return { title: tc('hl.pdl.s119'), none: !cards.length && !mentions.length && !drafts.length && !notices.length, hasUnread: mentions.length > 0,
-    manyNotices: notices.length > 1, hasFooter: mentions.length > 0 || notices.length > 1,
-    hasMuted: muted.length > 0, mutedCount: muted.length, muted: muted,
-    groups: [{ key: 'cards', title: tc('hl.inbox.groupConfirm'), items: cards }, { key: 'mentions', title: tc('hl.inbox.groupMentions'), items: mentions }, { key: 'drafts', title: tc('hl.inbox.groupDrafts'), items: drafts }, { key: 'notices', title: tc('hl.inbox.groupNotices'), items: notices }] };
-};
-INPUTS.hlInboxType = function (e) {
-  const { key, kind } = e.target?.dataset || {};
-  if (!key) return;
-  const source = HL_INBOX_EDIT.peek(key)?.source || (kind === 'draft' ? hlInboxDraftSourceAt(e.target, key) : undefined);
-  if (kind === 'draft' && !source) return;
-  HL_INBOX_EDIT.set(key, { text: e.target.value, source: source });
-};
-A.hlInboxSubmit = function (d) {
-  if (d.kind === 'draft') return A.hlInboxDraftSend(d);
-  return A.hlInboxReplySend(d);
-};
-A.hlInboxReplySend = function (d) {
-  const key = d.key, topicId = d.topic, replyTo = d.replyto || '';
-  const el = document.getElementById('hl-inb-' + key);
-  const content = String((el ? el.value : HL_INBOX_EDIT.peek(key)?.text) || '').trim();
-  if (!content || HL_INBOX_SENDING.peek(key)) return;
-  HL_INBOX_SENDING.set(key, true); render(true);
-  const body = { content: content }; if (replyTo) body.replyTo = replyTo;
-  hlFetch('POST', '/api/topics/' + topicId + '/messages', body).then(function () {
-    HL_INBOX_EDIT.delete(key);
-  }).catch(hlFail).then(function () {
-    HL_INBOX_SENDING.delete(key); render(true);
-  });
-};
-A.hlInboxDraftSend = function (d) {
-  const key = d.key, topicId = d.topic;
-  const editing = HL_INBOX_EDIT.peek(key);
-  const source = editing?.source || hlInboxDraftSourceAt(document.getElementById('hl-inb-' + key), key);
-  const raw = (editing?.text ?? source?.text ?? '').trim();
-  const picked = hlTakeDirectories(raw);
-  const refs = source?.refs || [];
-  if (!source || (!raw && !refs.length) || HL_INBOX_SENDING.peek(key)) return;
-  const t = HL.topic?.id === topicId ? HL.topic : null, slot = t && hlDraftSlot(t);
-  const sameDraft = !!slot
-    && slot.text === source.text
-    && (slot.revision ?? 0) === source.revision
-    && (slot.replyTo || null) === (source.replyTo || null)
-    && (slot.quote || null) === (source.quote || null)
-    && JSON.stringify(slot.refs || []) === JSON.stringify(refs);
-  if (sameDraft && slot.sending) return;
-  const edit = slot?.edit, scheduled = sameDraft && hlCancelDraftSave(topicId);
-  if (sameDraft) slot.sending = true;
-  HL_INBOX_SENDING.set(key, true); render(true);
-  const body = { content: hlComposeBody(picked.content.trim(), refs) };
-  const files = hlAttachmentsInText(source.attachments, raw);
-  if (files.length) body.attachments = files.map(function (file) { return file.path; });
-  if (source.replyTo) body.replyTo = source.replyTo;
-  else if (source.quote) body.quote = source.quote;
-  return hlDraftWrite(topicId, async function () {
-    let sent, revision;
-    try {
-      revision = sameDraft && !editing ? await hlDraftRevision(t, slot) : source.revision;
-      sent = await hlSendDraftPayload(topicId, body, revision, picked.directories);
-    } catch (error) {
-      if (scheduled && slot.edit === edit) scheduled();
-      hlFail(error);
-      return;
-    }
-    HL_INBOX_EDIT.delete(key);
-    const sameRevision = slot && (slot.revision ?? 0) === (revision ?? 0);
-    if (sent.draft) {
-      hlRestoreDraftAttachments(topicId, sent.draft);
-      if (sameRevision) {
-        slot.revision = sent.draft.revision;
-        slot.replyTo = null;
-        slot.quote = null;
-        slot.refs = [];
-      }
-      if (!slot || slot.edit === edit) hlDraftUpsertLocal(topicId, '', sent.draft.revision, null, null, []);
-      if (!slot || (sameDraft && sameRevision && slot.edit === edit)) {
-        hlDropComposeRefs(topicId, refs.map(function (ref) { return ref.id; }));
-      }
-    } else if (sameDraft && sameRevision) {
-      delete slot.revision;
-    }
-    if (sameDraft && sameRevision && slot.edit === edit) {
-      slot.text = '';
-      t.text = '';
-      t.attach = [];
-      t.topicRefs?.clear();
-      if (HL.topic === t) {
-        HU.floor = null;
-        HU.quote = '';
-        hlComposerSyncInput();
-      }
-    }
-  }).finally(function () {
-    if (sameDraft) slot.sending = false;
-    HL_INBOX_SENDING.delete(key); render(true);
-  });
-};
-A.hlInboxDraftClear = function (d) {
-  const key = d.key, topicId = d.topic;
-  HL_INBOX_EDIT.delete(key);
-  if (HL.topic && HL.topic.id === topicId) {
-    HL.topic.text = '';
-    HL.topic.attach = [];
-    HL.topic.topicRefs?.clear();
-    HU.floor = null;
-    HU.quote = '';
-    hlComposerSyncInput();
-  }
-  hlDraftClearNow(topicId);
-};
-A.hlInbox = function (d, el) { if (HU.inbox === true) { HU.inbox = false; render(true); return; } popAnchor('hl.inbox', el); HU.inbox = true; render(true); };
-/* Only the opened message or informational notice is consumed. Both surfaces take this same path. */
-A.hlInboxGo = function (d) {
-  if (/^https?:\/\//.test(d.a)) return void window.open(d.a, '_blank', 'noopener');
-  const after = function () {
-    if (HU.inbox) { HU.inbox = false; render(true); }
-    if (d.mid) A.hlInboxSeen(d);
-    if (d.notice) hlFetch('DELETE', '/api/notices/' + d.notice + '?at=' + d.at).catch(hlFail);
-  };
-  if (d.reply) {
-    const chat = /^chat-([^/]+)(?:\/(.+))?$/.exec(String(d.a || '').replace(/^#/, ''));
-    if (chat) return A.hlTopic({ id: chat[1], mid: chat[2] || d.reply, openReply: true, after: after });
-  }
-  return hlOpen(d.a, after);
-};
-A.hlNoticeAct = function (d) {
-  const getAction = function () {
-    const notice = HL.notices.find(function (n) { return n.id === d.id; });
-    return notice?.actions?.[d.i];
-  };
-  const action = getAction();
-  if (!action) return;
-  if (action.open) {
-    if (hlOpen(action.open)) { HU.inbox = false; render(true); }
-    return;
-  }
-  const run = function (values) {
-    return hlFetch(action.method, action.path, Object.assign({}, action.body, values)).then(function (result) {
-      if (typeof result?.feedback === 'string') toast(result.feedback);
-    }).catch(hlFail);
-  };
-  if (!action.confirm) return run();
-  const confirm = action.confirm;
-  const cTitle = confirm.titleI18n && typeof tcText === 'function' ? tcText(confirm.titleI18n, confirm.title) : confirm.title;
-  const cText = confirm.textI18n && typeof tcText === 'function' ? tcText(confirm.textI18n, confirm.text) : confirm.text;
-  const cOk = confirm.okI18n && typeof tcText === 'function' ? tcText(confirm.okI18n, confirm.ok || action.label) : (confirm.ok || (action.labelI18n && typeof tcText === 'function' ? tcText(action.labelI18n, action.label) : action.label));
-  const fields = (confirm.fields || []).map(function (field, index) {
-    const id = 'notice-field-' + index;
-    const label = field.labelI18n && typeof tcText === 'function' ? tcText(field.labelI18n, field.label) : field.label;
-    if (field.options) return { id: id, label: label, options: field.options.map(function (option) { return { v: option.value, label: option.label }; }), value: field.options[0]?.value };
-    return { id: id, check: label };
-  });
-  dialog({ title: cTitle, text: { parts: cText.split('\n').flatMap(function (line, index) { return index ? [{ br: true }, { lit: line }] : [{ lit: line }]; }) },
-    ok: cOk, danger: action.danger, fields: fields.length ? fields : undefined, on: function () {
-      if (JSON.stringify(getAction()) !== JSON.stringify(action)) return toast(tc('hl.inbox.noticeUpdated'));
-      const values = {};
-      (confirm.fields || []).forEach(function (field, index) {
-        values[field.name] = field.check ? ticked('notice-field-' + index) : val('notice-field-' + index);
-      });
-      return run(values);
-    }
-  });
-};
-A.hlNoticeClear = function (d) { hlFetch('DELETE', d.id ? '/api/notices/' + d.id : '/api/notices').catch(hlFail); };
-A.hlNoticeMute = function (d) {
-  return hlFetch('POST', '/api/notices/' + d.id + '/mute', d.scope ? { scope: d.scope } : {}).then(function (rule) {
-    toast(rule?.scope === 'category' ? tc('hl.inbox.mutedCategoryDone') : tc('hl.inbox.mutedItemDone'));
-  }).catch(hlFail);
-};
-A.hlNoticeUnmute = function (d) {
-  return hlFetch('DELETE', '/api/notices/muted/' + d.id).then(function () {
-    toast(tc('hl.inbox.unmutedDone'));
-  }).catch(hlFail);
-};
-/* One host operation consumes what the inbox lists now; anything that arrives next still waits. */
-A.hlInboxReadAll = function () {
-  return hlFetch('POST', '/api/inbox/read').then(function (result) {
-    if (result && result.read) toast(tc('hl.inbox.readAllDone', result.read));
-  }).catch(hlFail);
-};
-/* The inbox gathers what waits for me; from an entry I go to that message in its topic. */
-A.hlInboxSeen = function (d) { return hlFetch('POST', '/api/topics/' + d.topic + '/read', { messageId: d.mid }).catch(hlFail); };
 
 /* ── other pages: each reads what it shows when it opens, and again after one of its actions ── */
 const HLP = { adapters: null, instances: [], config: null, plugins: [] };
@@ -4703,16 +4499,10 @@ PDL_PAGES.system = Object.assign(PDL_PAGES.system || {}, { routeItem: true });
 /* Reading starts when a page is opened from its entry; drawing happens with what is there. */
 const HL_SEEN = {};
 function hlEnsure(what) { if (HL_SEEN[what] === S.route + ':' + NAV.seq) return; HL_SEEN[what] = S.route + ':' + NAV.seq; setTimeout(function () { hlReload(what).catch(hlFail); }, 0); }
-BADGES.hlAsks = function () {
-  const waiting = typeof hlInboxSourceItems === 'function' ? hlInboxSourceItems().length : 0;
-  return waiting + hlMentions().length + HL.notices.length + HL.drafts.filter(hlDraftHasContent).length;
-};
 BADGES.hlPanelChat = function () {
   if (!HL.topic || hlStreamVisible(HL.topic.id)) return 0;
   const tid = HL.topic.id;
-  const waiting = typeof hlInboxSourceItems === 'function'
-    ? hlInboxSourceItems().filter(function (item) { return item.topicId === tid; }).length : 0;
-  const n = waiting + hlMentions().filter(function (m) { return m.topicId === tid; }).length;
+  const n = hlAttentionItems().filter(function (item) { return item.topicId === tid; }).length;
   return n || (hlNavUnread(tid));
 };
 function hlDefaultMemberId() { return hlConfigField('settings', 'a2a.defaultMember')?.value || ''; }

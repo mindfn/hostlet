@@ -150,13 +150,17 @@ function mountConsolePlugin(nav: ReturnType<typeof consoleNav>, id: string) {
     return `${JSON.stringify(name)}: Object.assign({ revision: 'test' }, ${plugin.fragment})`;
   }).join(',');
   const binding = `if (!PLUG_INDEX.get(${JSON.stringify(id)})?.ui) hlPluginBind(${JSON.stringify(id)}, PLUG_INDEX.get(${JSON.stringify(id)}), { default: (${mounted.get(id)!.factory}) });`;
-  const loaded = ids.map((name) => `PDL_PLUGIN_LOADED[${JSON.stringify(name)}] = Promise.resolve();`).join('\n');
+  const loaded = ids.map((name) => `PDL_PLUGIN_LOADED[${JSON.stringify(name)}] = Promise.resolve(); PDL_PLUGIN_FRAGS[${JSON.stringify(name)}].loaded = true;`).join('\n');
   nav.run(`
     ENGINE_PARTS.pluginLoad = () => Promise.resolve({});
     hlPluginIndexApply(${JSON.stringify(started)}, { ${indexSource} });
     ${binding}
     ${loaded}
   `);
+}
+
+function inboxEvent(nav: ReturnType<typeof consoleNav>, name: string, data?: unknown) {
+  nav.run(`PLUG_INDEX.get('inbox').ui.events[${JSON.stringify(name)}](${JSON.stringify(data)})`);
 }
 
 function openConsoleAddress(nav: ReturnType<typeof consoleNav>, address: string) {
@@ -1325,6 +1329,7 @@ function cardNav() {
     render = () => {};
   `);
   mountConsolePlugin(nav, 'cards');
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     delete ENGINE_PARTS.pluginLoad;
     const cardsEvents = PLUG_INDEX.get('cards').ui.events;
@@ -1576,7 +1581,7 @@ test('quorum approval cards show waiting signers with avatars and de-emphasize d
         parts: [{ ...base }] },
     ]);
   `);
-  const inboxSubs = run("VM.hlInbox().groups[0].items.map(item => item.sub)") as string[];
+  const inboxSubs = run("VM['plugin:inbox/drawer']().groups[0].items.map(item => item.sub)") as string[];
   assert.match(inboxSubs[0]!, /^等待 Vela 审批/);
   assert.match(inboxSubs[1]!, /^等你批准/);
   const newsTexts = run("hlNewsItems(HL.topic, id => hlIdentity(id)?.name || id).map(item => item.text)") as string[];
@@ -2159,6 +2164,7 @@ test('PDL upgrades both sides of a renamed layout without dropping the saved edi
   load('pdl/engine/pdl-doc.js');
   const result = JSON.parse(run(`
     Object.assign(PDL_VIEWS, { 'nav.workspace.shell': pdl.views['nav.workspace.shell'] });
+    PDL_SLOTS['nav.workspace'] = { ...PDL_SLOTS['nav.workspace'], kids: [...PDL_SLOTS['nav.workspace'].kids, { id: 'fixture-secondary', title: 'Secondary' }] };
     pdlBaseTake();
     const tree = pdlClone(PDL_LAYOUT.tree);
     pdlTreeFind(tree, 'nav').n.slots = ['nav.cafe'];
@@ -2189,7 +2195,7 @@ test('PDL upgrades both sides of a renamed layout without dropping the saved edi
     version: 5,
     nav: ['nav.workspace'],
     blur: 9,
-    entries: [['inbox', 'nav.cafe'], ['new', '新主题']],
+    entries: [['fixture-secondary', 'nav.cafe'], ['new', '新主题']],
     shell: 'nav.workspace',
     size: '18',
     oldNav: ['nav.cafe'],
@@ -2424,7 +2430,7 @@ test('following a different topic defaults on via host settings, waits for its t
   nav.run(`
     let jumped;
     hlJumpToMessage = (t, mid) => { jumped = [t.id, mid]; };
-    A.hlInboxGo({ a: 'chat-leaf/msg_here' });
+    A.hlAttentionGo({ a: 'chat-leaf/msg_here' });
     render(true);
   `);
   await nav.run('Promise.resolve()');
@@ -2435,7 +2441,7 @@ test('following a different topic defaults on via host settings, waits for its t
   await nav.run('A.hlTopic({ id: "start" })');
   assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', '设计', null, 0]);
 
-  nav.run("HU.topicQ = ''; HU.topicTag = ''; setFollow(false); sidebar.scrollTop = 0; A.hlInboxGo({ a: 'chat-leaf' })");
+  nav.run("HU.topicQ = ''; HU.topicTag = ''; setFollow(false); sidebar.scrollTop = 0; A.hlAttentionGo({ a: 'chat-leaf' })");
   await nav.run('HL_TOPIC_OPEN.promise');
   assert.equal(nav.run('location.hash'), '#chat-leaf');
   assert.equal(nav.run('HL_NAV_LOCATE'), null);
@@ -2643,6 +2649,7 @@ test('rendered tree arrows use the same collapsed hint for running and unread de
 
 test('opening an archived topic reveals its folder and leaves its original path available in the read-only chat', async () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     const parent = { id: 'parent', title: '项目', tags: [], archivedAt: 1 };
     const archived = { id: 'archived', title: '调研', tags: [], parentId: parent.id, archivedAt: 1 };
@@ -2935,8 +2942,28 @@ test('new-topic send still completes and unlocks when painting the sending state
   assert.equal(nav.run('posts.filter(p => p.method === "POST" && p.path === "/api/topics").length'), 2);
 });
 
+test('a draft list request started before a local clear cannot resurrect the draft', async () => {
+  const { run } = consoleNav(true);
+  const remaining = await run(`(async () => {
+    const cleared = { topicId: 'cleared', revision: 1, text: 'old draft' };
+    const remote = { topicId: 'elsewhere', revision: 2, text: 'new remote draft' };
+    HL.drafts = [cleared];
+    let answer;
+    hlFetch = (method, path) => path === '/api/drafts'
+      ? new Promise(resolve => { answer = resolve; })
+      : Promise.resolve({ revision: 2 });
+    const loading = hlRefreshDraftEntries(new AbortController().signal);
+    await hlDraftClearNow('cleared');
+    answer([cleared, remote]);
+    await loading;
+    return HL.drafts.map(d => d.topicId).join(',');
+  })()`);
+  assert.equal(remaining, 'elsewhere');
+});
+
 test('sending an inbox draft uses its edited attachment marks, target, and refs and only clears the composer after success', async () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     const keep = { name: 'notes [1].txt', path: 'attachments/notes [1].txt', size: 12 };
     const drop = { name: 'drop.txt', path: 'attachments/drop.txt', size: 8 };
@@ -2950,24 +2977,24 @@ test('sending an inbox draft uses its edited attachment marks, target, and refs 
     HU.floor = { thread: 'm_head', mid: 'm_floor' };
     HU.composeRefs.t = [ref];
     hlAttachKeep('t', [keep, drop, unrelated]);
-    hlInboxSync();
-    INPUTS.hlInboxType({ target: { dataset: { ...card, kind: 'draft' }, value: caption } });
+    INPUTS['plugin:inbox/type']({ target: { dataset: { ...card, kind: 'draft' }, value: caption } });
     render = hlComposerLoad = () => {};
     hlEffectiveMain = () => HL_CONVERSATION.id;
     const posts = [], errors = [];
     hlFail = error => errors.push(error.message);
     hlFetch = async (method, path, body) => {
+      if (path !== '/api/topics/t/messages') return [];
       posts.push(body);
       if (posts.length === 1) throw Error('send failed');
       return { draft: { revision: body.draftRevision + 1, text: '', replyTo: null, quote: null, refs: [] } };
     };
   `);
-  await nav.run('A.hlInboxDraftSend(card)');
-  assert.equal(nav.run("JSON.stringify([HL.topic.text, HL.topic.attach, hlReadCachedAttachments('t'), HL_INBOX_EDIT.peek(card.key).text, HU.floor.mid, hlComposeRefs('t').length])"),
+  await nav.run("A['plugin:inbox/draftSend'](card)");
+  assert.equal(nav.run("JSON.stringify([HL.topic.text, HL.topic.attach, hlReadCachedAttachments('t'), VM['plugin:inbox/drawer']().groups.find(g => g.key === 'drafts').items[0].inputVal, HU.floor.mid, hlComposeRefs('t').length])"),
     nav.run('JSON.stringify([entry.text, [keep, drop], [keep, drop, unrelated], caption, "m_floor", 1])'));
   assert.equal(nav.run('JSON.stringify(errors)'), '["send failed"]');
 
-  await nav.run('A.hlInboxDraftSend(card)');
+  await nav.run("A['plugin:inbox/draftSend'](card)");
   assert.equal(nav.run("JSON.stringify([HL.topic.text, HL.topic.attach, hlReadCachedAttachments('t'), HU.floor, hlComposeRefs('t')])"), '["",[],[],null,[]]');
   await nav.run("HL.topic.text = '只发文字'; A.send()");
   const sent = { content: '> 引用片段\n> 选中的句子\n\n改好的稿 [notes [1].txt] [literal.txt]', attachments: ['attachments/notes [1].txt'], replyTo: 'm_floor', draftRevision: 3 };
@@ -2976,6 +3003,7 @@ test('sending an inbox draft uses its edited attachment marks, target, and refs 
 
 test('an edited inbox card holds its attachment association, target, refs, and revision while a newer draft saves', async () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/library/rows.js');
   await nav.run(`
     fixtureTopics([{ id: 't', title: '收件箱草稿' }, { id: 'other', title: '另一个主题' }]);
@@ -2993,10 +3021,9 @@ test('an edited inbox card holds its attachment association, target, refs, and r
     HU.floor = { thread: 'msg_a', mid: 'msg_a' };
     HU.composeRefs.t = [oldRef];
     hlAttachKeep('t', [oldFile]);
-    hlInboxSync();
     render = () => {};
     foldRow({ l: 'hl-inbox', k: card.key });
-    const cards = VM.hlInbox().groups.find(group => group.key === 'drafts').items;
+    const cards = VM['plugin:inbox/drawer']().groups.find(group => group.key === 'drafts').items;
     const cardReads = new Set(), otherReads = new Set();
     READ_SCOPES.push(cardReads);
     const shown = cards[0];
@@ -3005,11 +3032,10 @@ test('an edited inbox card holds its attachment association, target, refs, and r
     const otherShown = cards[1];
     READ_SCOPES.pop();
     keyedChanged();
-    INPUTS.hlInboxType({ target: { dataset: { ...card, kind: 'draft', draftSource: JSON.stringify(shown.draftSource) }, value: caption } });
+    INPUTS['plugin:inbox/type']({ target: { dataset: { ...card, kind: 'draft', draftSource: JSON.stringify(shown.draftSource) }, value: caption } });
     const changedByEdit = keyedChanged();
     HL.drafts = [newer, other];
     hlAttachKeep('t', [newFile]);
-    hlInboxSync();
     const autosave = Promise.withResolvers();
     hlDraftWrite('t', async () => {
       await autosave.promise;
@@ -3024,7 +3050,7 @@ test('an edited inbox card holds its attachment association, target, refs, and r
       posts.push(body);
       return {};
     };
-    const sent = A.hlInboxDraftSend(card);
+    const sent = A['plugin:inbox/draftSend'](card);
     autosave.resolve();
     sent;
   `);
@@ -4413,6 +4439,7 @@ test('a topic paints before its execution summaries and late snapshots preserve 
 function messageNavigation(folding?: { at: number; tail: number }) {
   const nav = consoleNav(true);
   nav.load('pdl/library/tabs.js');
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     const scrolled = [], hints = [];
     const historyMessage = (seq, extra) => ({
@@ -4454,7 +4481,7 @@ test('a fixed message address reveals conversation, a folded floor and the origi
     HL.topic.openFloors.delete('msg_1');
     S.panelWide = true;
     
-    A.hlInboxGo({ a: '#chat-top_here/msg_2' });
+    A['plugin:inbox/go']({ a: '#chat-top_here/msg_2' });
   `);
   await run('Promise.resolve()');
   assert.equal(run('HL.topic.openFloors.has("msg_1")'), true);
@@ -4481,31 +4508,39 @@ test('inbox navigation acknowledges only the opened item and leaves an unavailab
       if (method === 'GET' && path.endsWith('/locate')) return { status: 'missing' };
       acknowledgements.push([method, path, body]);
     };
-    A.hlInboxGo({ a: 'chat-top_here/msg_missing', notice: 'notice_missing', at: 1 });
+    A['plugin:inbox/go']({ a: 'chat-top_here/msg_missing', notice: 'notice_missing', at: 1 });
   `);
   await run('Promise.resolve()');
   assert.equal(run('acknowledgements.length'), 0);
   assert.equal(run('hints.length'), 1);
-  run("A.hlInboxGo({ a: 'chat-top_here/msg_2', topic: 'top_here', mid: 'msg_2' });");
+  run("A['plugin:inbox/go']({ a: 'chat-top_here/msg_2', topic: 'top_here', mid: 'msg_2' });");
   await run('Promise.resolve()');
   assert.equal(run('JSON.stringify(acknowledgements)'), '[["POST","/api/topics/top_here/read",{"messageId":"msg_2"}]]');
-  run("A.hlInboxGo({ a: 'chat-top_here/msg_1', notice: 'notice_found', at: 2 });");
+  run("A['plugin:inbox/go']({ a: 'chat-top_here/msg_1', notice: 'notice_found', at: 2 });");
   await run('Promise.resolve()');
   assert.equal(run('JSON.stringify(acknowledgements[1])'), '["DELETE","/api/notices/notice_found?at=2",null]');
 });
 
 test('the inbox reads everything at once through one host operation and leaves notices alone', async () => {
-  const { run } = messageNavigation();
+  const nav = messageNavigation();
+  const { run } = nav;
   run(`
     const calls = [];
-    hlFetch = async (method, path) => { calls.push([method, path]); return path === '/api/inbox/read' ? { read: 3 } : []; };
-    HL.drafts = []; HL.notices = [{ id: 'notice_1', from: { kind: 'system', id: 'host' }, text: '提醒', at: 1 }];
-    HL.mentions = [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }];
+    const notice = { id: 'notice_1', from: { kind: 'system', id: 'host' }, text: '提醒', at: 1 };
+    hlFetch = async (method, path) => {
+      if (method === 'POST') calls.push([method, path]);
+      if (path === '/api/inbox/read') return { read: 3 };
+      if (path === '/api/notices') return [notice];
+      return [];
+    };
   `);
-  assert.equal(run('VM.hlInbox().hasUnread'), true);
-  assert.equal(run('VM.hlInbox().manyNotices'), false);
-  assert.equal(run('VM.hlInbox().hasFooter'), true);
-  await run('A.hlInboxReadAll()');
+  inboxEvent(nav, 'inbox.changed', [{ topicId: 'top_here', messageId: 'msg_1', from: { kind: 'member', id: 'owner' } }]);
+  inboxEvent(nav, 'notices.changed');
+  await flushConsolePromises();
+  assert.equal(run("VM['plugin:inbox/drawer']().hasUnread"), true);
+  assert.equal(run("VM['plugin:inbox/drawer']().manyNotices"), false);
+  assert.equal(run("VM['plugin:inbox/drawer']().hasFooter"), true);
+  await run("A['plugin:inbox/readAll']()");
   assert.equal(run('JSON.stringify(calls)'), '[["POST","/api/inbox/read"]]');
   assert.equal(run('hints[0]'), '已把 3 条标为已读');
 });
@@ -4767,7 +4802,7 @@ test('leaving the conversation cancels a pending location and its scroll', async
     let release, signal;
     hlFetch = (_, path, body, s) => path.endsWith('&detail=true') ? Promise.resolve([]) : new Promise(resolve => { release = resolve; signal = s; });
     const fromChat = A.msgJump({ mid: 'msg_1' });
-    A.hlInboxGo({ a: 'system' });
+    A['plugin:inbox/go']({ a: 'system' });
   `);
   run("release({ status: 'deleted' });");
   await run('fromChat');
@@ -5215,6 +5250,7 @@ function consoleTrajectory(withMessageFrame = false, withCards = false) {
   const nav = consoleNav(true);
   if (withMessageFrame) nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/message.js');
   if (withCards) mountConsolePlugin(nav, 'cards');
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     hlFetch = async () => [];
     fixtureTopics(['here', 'empty'].map(id => ({ id, title: id, archivedAt: null })));
@@ -5236,7 +5272,7 @@ function consoleTrajectory(withMessageFrame = false, withCards = false) {
   return nav.run;
 }
 
-test('plugin members use notice avatars unless they declare a conversational persona', () => {
+test('plugin members use notice avatars unless they declare a conversational persona', async () => {
   const run = consoleTrajectory(true);
   run(`
     globalThis.CSS = { supports: () => true };
@@ -5250,13 +5286,16 @@ test('plugin members use notice avatars unless they declare a conversational per
     );
     const noticeSender = { kind: 'member', id: 'background' };
     const personaSender = { kind: 'member', id: 'account:east' };
-    HL.notices = [
+    const noticeList = [
       { id: 'notice', from: noticeSender, text: '后台任务结束', at: 1 },
       { id: 'persona', from: personaSender, text: 'East replied', at: 2 }
     ];
+    hlFetch = async (method, path) => path === '/api/notices' ? noticeList : [];
+    PLUG_INDEX.get('inbox').ui.events['notices.changed']();
     const renderAuthor = from => msgFrame({ frame: 'msg', mid: 'posted', from, body: '<pre>output</pre>' });
-    const inboxAvatar = sender => who(VM.hlInbox().groups[3].items.find(item => item.who === sender.id).who, 'avatar');
+    const inboxAvatar = sender => who(VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items.find(item => item.who === sender.id).who, 'avatar');
   `);
+  await flushConsolePromises();
 
   const notice = run('renderAuthor(noticeSender)');
   assert.match(notice, /avatar av-l" data-kind="plugin" data-shape="square"[^>]*>\s*<svg[^>]*data-i="terminal"/);
@@ -5488,6 +5527,7 @@ function inboxNewsEvents() {
     });
     const news = (topic = HL.topic) => hlNewsItems(topic, id => hlIdentity(id)?.name || id);
     const newsTargets = (topic) => JSON.stringify(news(topic).map(n => n.args.a));
+    const inboxChanged = list => PLUG_INDEX.get('inbox').ui.events['inbox.changed'](list);
   `);
   return run;
 }
@@ -5503,16 +5543,16 @@ test('composer news uses only the current topic while it has inbox items, includ
     const pending = append('choice-card', { to: ['owner'], parts: [choice] });
     const current = ['old-floor', 'visible-at-tail', 'choice-card'].map(id => receipt(id));
     const others = ['a', 'b', 'c', 'd', 'e'].map(id => receipt(id, 'elsewhere'));
-    HL.mentions = [...current, ...others];
+    inboxChanged([...current, ...others]);
   `);
   assert.equal(run('newsTargets()'), '["chat-here/choice-card","chat-here/old-floor","chat-here/visible-at-tail"]');
   assert.equal(run('news({id:"elsewhere"}).length'), 5);
   assert.match(run('news()[1].text'), /帮手 @你/);
-  run("HL.mentions = HL.mentions.filter(m => m.messageId !== 'old-floor')");
+  run("inboxChanged(current.filter(m => m.messageId !== 'old-floor'))");
   assert.equal(run('newsTargets()'), '["chat-here/choice-card","chat-here/visible-at-tail"]');
-  run("HL.mentions = others; revise(pending, { ...choice, state: 'closed', rev: 1 })");
+  run("inboxChanged(others); revise(pending, { ...choice, state: 'closed', rev: 1 })");
   assert.equal(run('newsTargets()'), '["chat-elsewhere/a","chat-elsewhere/b","chat-elsewhere/c","chat-elsewhere/d","chat-elsewhere/e"]');
-  run("HL.mentions.push(receipt('new-item', 'here', { mentioned: false }))");
+  run("inboxChanged(others.concat(receipt('new-item', 'here', { mentioned: false })))");
   assert.equal(run('newsTargets()'), '["chat-here/new-item"]');
   assert.doesNotMatch(run('news()[0].text'), /@你/);
 });
@@ -5523,18 +5563,18 @@ test('dismissing a composer hint leaves the card waiting in the inbox through re
     const choice = { type: 'card', kind: 'choice.test', state: 'pending', rev: 0, title: '请确认', options: [] };
     append('someone-elses-card', { to: ['owner'], parts: [{ ...choice, to: ['guest'] }] });
     const pending = append('choice-card', { from: { kind: 'member', id: 'fixture' }, to: ['owner'], parts: [choice] });
-    HL.mentions = [receipt('elsewhere-message', 'elsewhere')];
+    inboxChanged([receipt('elsewhere-message', 'elsewhere')]);
   `);
   assert.equal(run('newsTargets()'), '["chat-here/choice-card"]');
 
   run(`
-    A.hlNewsDropInbox(news()[0].dismissArgs);
+    A.hlNewsDismiss(news()[0].dismissArgs);
     revise(pending, { ...choice, title: '更新后的问题', rev: 1 });
   `);
   assert.equal(run('newsTargets()'), '["chat-elsewhere/elsewhere-message"]');
-  assert.equal(run('hlInboxAttention()[0].key'), 'c:choice-card');
+  assert.equal(run('hlAttentionItems()[0].key'), 'c:choice-card');
   run("revise(pending, { ...choice, state: 'answered', rev: 2 }, { to: ['owner', 'helper'] }); revise(pending, choice)");
-  assert.equal(run('hlInboxSourceItems().length'), 0, 'an older revision does not revive the answered card');
+  assert.equal(run("hlAttentionItems().some(item => item.key === 'c:choice-card')"), false, 'an older revision does not revive the answered card');
 });
 
 test('composer news and inbox project running permission cards under the same ask identity', () => {
@@ -5549,10 +5589,10 @@ test('composer news and inbox project running permission cards under the same as
   `);
   assert.equal(run('newsTargets()'), '["chat-here/live"]');
   assert.equal(run('news()[0].dismissArgs.k'), 'c:live:ask');
-  assert.equal(run('hlInboxAttention()[0].key'), 'c:live:ask');
+  assert.equal(run('hlAttentionItems()[0].key'), 'c:live:ask');
   run("revise(live, { ...permission, state: 'answered', rev: 1 })");
   assert.equal(run('newsTargets()'), '[]');
-  run("append('live', { to: ['owner'], status: 'completed', content: '请查收结果', parts: HL.topic.live.live.parts }); HL.mentions = [receipt('live', 'here', { excerpt: '请查收结果' })]");
+  run("append('live', { to: ['owner'], status: 'completed', content: '请查收结果', parts: HL.topic.live.live.parts }); inboxChanged([receipt('live', 'here', { excerpt: '请查收结果' })])");
   assert.equal(run('newsTargets()'), '["chat-here/live"]');
   assert.match(run('news()[0].tip'), /请查收结果/);
 });
@@ -5772,6 +5812,7 @@ test('the trajectory is its own workbench view, and the conversation header hold
 
 function runPanel(withSchedule = false) {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/rows.js', 'pdl/library/tabs.js');
   if (withSchedule) nav.run(readPlugin('schedule/console/view.mjs').replace('export default function', 'function mountSchedule'));
   nav.run(`const mountBackground = (() => {\n${readPlugin('background/console/view.mjs').replace('export default ', 'return ')}\n})();`);
@@ -5956,8 +5997,12 @@ test('execution context gauge renders plugin-supplied threshold marks and refres
 });
 
 test('console loads and reconnects inbox and cards purely over SSE without GET /api/inbox or GET /api/cards', async () => {
-  const { run, json } = runPanel();
+  const nav = runPanel();
+  const { run, json } = nav;
+  mountConsolePlugin(nav, 'cards');
+  mountConsolePlugin(nav, 'inbox');
   run(`
+    const inboxFrag = ${readPlugin('inbox/console/pdl.json')};
     reply('/api/members', []);
     reply('/api/config', { entries: [] });
     reply('/api/owner', { id: 'owner', kind: 'person', name: 'Owner', handle: 'me', enabled: true });
@@ -5966,14 +6011,13 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     reply('/api/notices/muted', []);
     reply('/api/i18n', null);
     reply('/api/instances', []);
-    reply('/api/plugins', [{ name: 'cards', state: 'started' }]);
-    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag) });
+    reply('/api/plugins', [{ name: 'cards', state: 'started' }, { name: 'inbox', state: 'started' }]);
+    reply('/api/console/pdl', { cards: Object.assign({ revision: 'test' }, cardsFrag), inbox: Object.assign({ revision: 'test' }, inboxFrag) });
     reply('/api/topics/navigation', { epoch: 'e1', treeVersion: 1, ancestors: [], pages: [{ parent: '', items: [], next: null }], total: 0, archiveCount: 0 });
   `);
   await run('hlLoadShared()');
   run(`
     emit('open', {});
-    emit('plugin.changed', { name: 'inbox', kind: 'disabled' });
     emit('console.pdl.changed', { plugin: 'cards' });
     emit('channel.updated', { topicId: 'first', ownerUnread: 1 });
   `);
@@ -5989,20 +6033,19 @@ test('console loads and reconnects inbox and cards purely over SSE without GET /
     };
     const mention = { topicId: 'first', messageId: 'msg_inb_1', from: { kind: 'member', id: 'ann' }, mentioned: true, excerpt: 'hi', content: '@me hi', createdAt: 2 };
     emit('cards.changed', [card]);
-    emit('inbox.changed', [mention]);
+    emit('inbox.changed', [mention, { ...mention, messageId: card.id }]);
   `);
-  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), ['msg_card_1']);
-  assert.deepEqual(json('HL.mentions.map(m => m.messageId)'), ['msg_inb_1']);
-  assert.equal(run("HL_INBOX_ROW.get('c:msg_card_1')?.id"), 'msg_card_1');
-  assert.equal(run("HL_INBOX_ROW.get('m:msg_inb_1')?.messageId"), 'msg_inb_1');
+  assert.deepEqual(json('hlAttentionItems().map(c => c.messageId)'), ['msg_card_1', 'msg_inb_1']);
+  assert.deepEqual(json("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'mentions').items.map(m => m.replyTo)"), ['msg_inb_1']);
+  assert.equal(run("VM['plugin:inbox/drawer']().groups[0].items[0]?.deleteMid"), 'msg_card_1');
+  assert.equal(run("BADGES[pdlEntry('plugin:inbox/open').badge]()"), 2);
 
   // Reconnecting after plugins were disabled while offline clears stale state without any GET.
-  run("emit('open', {})");
+  run("reply('/api/plugins', []); reply('/api/console/pdl', {}); emit('open', {})");
   await settlePanel();
-  assert.deepEqual(json('hlInboxSourceItems()'), []);
-  assert.deepEqual(json('HL.mentions'), []);
-  assert.equal(run("HL_INBOX_ROW.get('c:msg_card_1')"), undefined);
-  assert.equal(run("HL_INBOX_ROW.get('m:msg_inb_1')"), undefined);
+  assert.deepEqual(json('hlAttentionItems()'), []);
+  assert.equal(run("typeof VM['plugin:inbox/drawer']"), 'undefined');
+  assert.equal(run("pdlEntry('plugin:inbox/open') == null"), true);
   assert.equal(run("requested('/api/inbox')"), 0);
   assert.equal(run("requested('/api/cards')"), 0);
   assert.equal(run("typeof hlOptionalList"), 'undefined');
@@ -7877,7 +7920,7 @@ test('the signal workbench fragment uses public actions and its own view model',
 test('plugins register workspace pages, workbench tabs, and a message action without adding to the sidebars', () => {
   assert.deepEqual(
     pdl.slots['nav.workspace'].kids.map((item: { id: string }) => item.id),
-    ['new', 'inbox'],
+    ['new'],
   );
   assert.equal(
     pdl.slots['nav.settings'].kids.some((item: { id: string }) => item.id === 'memory'),
@@ -9419,6 +9462,7 @@ test('Escape preserves reply and quote targets, and their remove buttons keep th
 
 test('opening a plugin route resolves through its canonical panel.tools entry and falls back when workbench is unavailable', () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/tabs.js');
   const memoryPdl = JSON.parse(readPlugin('memory/console/pdl.json'));
   nav.run(`
@@ -9426,30 +9470,30 @@ test('opening a plugin route resolves through its canonical panel.tools entry an
     ENGINE_PARTS.pluginLoad = () => Promise.resolve({});
     PDL_SLOTS['panel.tools'] = { ...pdl.slots['panel.tools'], kids: [] };
     pdlBaseTake();
-    hlPluginIndexApply([{ name: 'memory', state: 'started' }], { memory: ${JSON.stringify({ ...memoryPdl, revision: 'memory' })} });
+    hlPluginIndexApply([{ name: 'memory', state: 'started' }, { name: 'inbox', state: 'started' }], { memory: ${JSON.stringify({ ...memoryPdl, revision: 'memory' })}, inbox: PDL_PLUGIN_FRAGS.inbox });
     PLUG_INDEX.get('memory').ui = { select: id => selected.push(id) };
     fixtureTopics([{ id: 'top_here', title: '当前主题', archivedAt: null }]);
     HL.topic = { id: 'top_here', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set() };
     S.thread = 'top_here';
     go('chat', { p: 'top_here' });
-    HU.inbox = true;
+    S.popOn['inbox.drawer'] = true;
     hlPanelApplyTopic(HL.topic.id);
     S.panel = null; hlPanelRemember();
   `);
   assert.equal(nav.run("pdlPageDecl('memory')"), 'plugin:memory/panel.memory');
   assert.equal(nav.run("pdlOpenOf('plugin:memory/panel.memory').target"), 'panel');
 
-  nav.run("A.hlInboxGo({ a: 'memory' });");
+  nav.run("A['plugin:inbox/go']({ a: 'memory' });");
   assert.deepEqual(nav.state(), ['workspace', '#chat-top_here', ['chat']]);
   assert.equal(nav.run('S.panel'), 'memory');
-  assert.equal(nav.run('HU.inbox'), false);
+  assert.equal(nav.run("!!S.popOn['inbox.drawer']"), false);
   assert.equal(nav.run("hlPanelRemember(); hlPanelProfiles()[0].active"), 'memory');
 
   // If the topic already shows memory as its main view, stay on the topic and still run after().
-  nav.run("HU.mainTabs = {}; HU.mainTabs.top_here = { tabs: ['memory'], open: 'memory', declared: 'memory', picked: true }; S.panel = null; HU.inbox = true; A.hlInboxGo({ a: 'memory' });");
+  nav.run("HU.mainTabs = {}; HU.mainTabs.top_here = { tabs: ['memory'], open: 'memory', declared: 'memory', picked: true }; S.panel = null; S.popOn['inbox.drawer'] = true; A['plugin:inbox/go']({ a: 'memory' });");
   assert.deepEqual(nav.state(), ['workspace', '#chat-top_here', ['chat']]);
   assert.equal(nav.run('S.panel'), null);
-  assert.equal(nav.run('HU.inbox'), false);
+  assert.equal(nav.run("!!S.popOn['inbox.drawer']"), false);
 
   // Without an open topic, the canonical entry falls back to its standalone page.
   nav.run("HU.mainTabs = {}; A.hlNew(); hlOpen('#memory');");
@@ -10332,8 +10376,9 @@ test('a delayed reconnect cannot update a topic after clicking away and reopenin
   assert.equal(run('JSON.stringify(HL.topic.messages.map(m => m.seq))'), '[3]');
 });
 
-test('switching host.lang re-renders historical notices, inbox, composer, and plugin views live', () => {
+test('switching host.lang re-renders historical notices, inbox, composer, and plugin views live', async () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/tabs.js');
   const memoryPdl = JSON.parse(readPlugin('memory/console/pdl.json'));
   nav.run(`
@@ -10341,23 +10386,26 @@ test('switching host.lang re-renders historical notices, inbox, composer, and pl
     defineI18n('en', { host: { system: 'System', notice: { defaultMember: { changedTo: 'Switched to "{name}".' } } } });
     PDL_SLOTS['panel.tools'] = { ...pdl.slots['panel.tools'], kids: [] };
     pdlBaseTake();
-    hlPluginIndexApply([{ name: 'memory', state: 'started' }], { memory: ${JSON.stringify({ ...memoryPdl, revision: 'memory' })} });
-    HL.notices = [{
+    hlPluginIndexApply([{ name: 'memory', state: 'started' }, { name: 'inbox', state: 'started' }], { memory: ${JSON.stringify({ ...memoryPdl, revision: 'memory' })}, inbox: PDL_PLUGIN_FRAGS.inbox });
+    globalThis.__langNotice = {
       id: 'ntc_1', from: { kind: 'system', id: 'members' }, at: Date.now(),
       text: '已切换为「Sample」。',
       i18n: { key: 'host.notice.defaultMember.changedTo', args: { name: 'Sample' } },
       open: 'memory',
-    }];
+    };
+    hlFetch = (method, path) => Promise.resolve(path === '/api/notices' ? [globalThis.__langNotice] : []);
     fixtureTopics([{ id: 'top_1', title: 'Demo', archivedAt: null }]);
     HL.topic = { id: 'top_1', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set() };
   `);
-  assert.match(nav.run('VM.hlInbox().groups[3].items[0].title') as string, /系统 · 已切换为「Sample」/);
+  inboxEvent(nav, 'notices.changed');
+  await flushConsolePromises();
+  assert.match(nav.run("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items[0].title") as string, /系统 · 已切换为「Sample」/);
   assert.equal(nav.run("REGION_TABS.panel.title('memory')"), '记忆');
   assert.match(nav.run('VM.hlComposer().placeholder') as string, /写下你想做的事/);
 
   nav.run("hlApplyLang('en')");
-  assert.match(nav.run('VM.hlInbox().groups[3].items[0].title') as string, /System · Switched to "Sample"/);
-  assert.equal(nav.run('VM.hlInbox().groups[3].title'), 'Notices');
+  assert.match(nav.run("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').items[0].title") as string, /System · Switched to "Sample"/);
+  assert.equal(nav.run("VM['plugin:inbox/drawer']().groups.find(g => g.key === 'notices').title"), 'Notices');
   assert.equal(nav.run("REGION_TABS.panel.title('memory')"), 'Memory');
   assert.match(nav.run('VM.hlComposer().placeholder') as string, /Write what you want to work on/);
 });
@@ -13206,6 +13254,7 @@ test('plugin topicViews inherit plugin default named and image icons when omitte
 
 test('inbox exposes category/item mute actions only for keyed notices and lists muted rules for restore', async () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     globalThis.__muteCalls = [];
     globalThis.__muteToasts = [];
@@ -13213,19 +13262,22 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
     hlFetch = function (method, path, body) {
       globalThis.__muteCalls.push({ method: method, path: path, body: body });
       if (method === 'POST') return Promise.resolve({ id: 'nmt_1', key: body && body.scope === 'item' ? 'github:pr:r#1' : 'github:pr:', scope: body && body.scope === 'item' ? 'item' : 'category' });
+      if (path === '/api/notices') return Promise.resolve(globalThis.__notices);
+      if (path === '/api/notices/muted') return Promise.resolve(globalThis.__mutedNotices);
       return Promise.resolve({});
     };
-    HL.notices = [
+    globalThis.__notices = [
       { id: 'ntc_cat', key: 'github:pr:owner/repo#1', muteCategory: 'github:pr:', from: { kind: 'system', id: 'github' }, text: 'PR #1 updated', at: 1770000001000 },
       { id: 'ntc_single', key: 'recovery.outage', from: { kind: 'system', id: 'recovery' }, text: 'Outage detected', at: 1770000002000 },
       { id: 'ntc_plain', from: { kind: 'system', id: 'restart' }, text: 'Restart done', at: 1770000003000 },
     ];
-    HL.mutedNotices = [
+    globalThis.__mutedNotices = [
       { id: 'nmt_9', key: 'github:issue:', scope: 'category', from: { kind: 'system', id: 'github' }, label: 'Issue #5 opened', at: 1770000004000 },
     ];
-    hlInboxSync();
   `);
-  const vm = JSON.parse(nav.run('JSON.stringify(VM.hlInbox())') as string);
+  inboxEvent(nav, 'notices.changed');
+  await flushConsolePromises();
+  const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:inbox/drawer']())") as string);
   const items = vm.groups.find((g: { key: string }) => g.key === 'notices').items;
   assert.equal(items[0].canMute, true);
   assert.equal(items[0].canMuteCategory, true);
@@ -13237,9 +13289,9 @@ test('inbox exposes category/item mute actions only for keyed notices and lists 
   assert.equal(vm.muted[0].id, 'nmt_9');
   assert.match(vm.muted[0].sub, /github:issue:/);
 
-  await nav.run("A.hlNoticeMute({ id: 'ntc_cat', scope: 'category' })");
-  await nav.run("A.hlNoticeUnmute({ id: 'nmt_9' })");
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__muteCalls)') as string), [
+  await nav.run("A['plugin:inbox/noticeMute']({ id: 'ntc_cat', scope: 'category' })");
+  await nav.run("A['plugin:inbox/noticeUnmute']({ id: 'nmt_9' })");
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(globalThis.__muteCalls.filter(c => c.method !== 'GET'))") as string), [
     { method: 'POST', path: '/api/notices/ntc_cat/mute', body: { scope: 'category' } },
     { method: 'DELETE', path: '/api/notices/muted/nmt_9' },
   ]);
@@ -13955,24 +14007,24 @@ test('pop head slot keeps hl.inbox and hl.pop headers fixed outside .float-body 
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js', 'pdl/library/shell.js', 'pdl/library/blocks.js');
   assert.equal(nav.run('PDL_SCHEMA.pop.head'), 1);
 
-  const inboxPop = pdl.views['hl.inbox'].blocks[0];
+  const inboxPop = JSON.parse(readPlugin('inbox/console/pdl.json')).views['inbox.drawer'].blocks[0];
   const hlPop = pdl.views['hl.pop'].blocks[0];
   assert.equal(inboxPop.head?.[0]?.type, 'head');
-  assert.equal(inboxPop.head?.[0]?.close, 'hl.inbox');
+  assert.equal(inboxPop.head?.[0]?.close, 'inbox.drawer');
   assert.equal(inboxPop.blocks.some((b: { type?: string }) => b.type === 'head'), false);
   assert.equal(hlPop.head?.[0]?.type, 'head');
   assert.equal(hlPop.head?.[0]?.when, '$.heading');
   assert.equal(hlPop.blocks.some((b: { type?: string }) => b.type === 'head'), false);
 
   nav.run(`
-    Object.assign(PDL_VIEWS, ${JSON.stringify({ 'hl.inbox': pdl.views['hl.inbox'], 'hl.pop': pdl.views['hl.pop'] })});
-    PDL_POPUPS['hl.inbox'] = ${JSON.stringify(pdl.popups['hl.inbox'])};
-    VM.hlInbox = () => ({ title: '收件箱', none: true, groups: [], hasUnread: false, manyNotices: false, hasMuted: false, muted: [], mutedCount: 0 });
+    Object.assign(PDL_VIEWS, ${JSON.stringify({ 'inbox.drawer': JSON.parse(readPlugin('inbox/console/pdl.json')).views['inbox.drawer'], 'hl.pop': pdl.views['hl.pop'] })});
+    PDL_POPUPS['inbox.drawer'] = ${JSON.stringify(JSON.parse(readPlugin('inbox/console/pdl.json')).popups['inbox.drawer'])};
+    VM['plugin:inbox/drawer'] = () => ({ title: '收件箱', none: true, groups: [], hasUnread: false, manyNotices: false, hasMuted: false, muted: [], mutedCount: 0 });
     VM.hlPop = () => ({ label: '选择成员', heading: '发给谁', down: true, tags: false, empty: '无', items: [{ id: 'a', title: 'Dex', act: 'noop' }] });
   `);
 
-  const inboxHtml = nav.run("pdlViewDraw('hl.inbox')") as string;
-  assert.match(inboxHtml, /<div class="float-head" data-pop-handle><div class="ws-dhead">[\s\S]*?<h2 class="ws-h">收件箱<\/h2>[\s\S]*?data-act="close" data-popup="hl\.inbox"[\s\S]*?<\/div><\/div><div class="scroll float-body">/);
+  const inboxHtml = nav.run("pdlViewDraw('inbox.drawer')") as string;
+  assert.match(inboxHtml, /<div class="float-head" data-pop-handle><div class="ws-dhead">[\s\S]*?<h2 class="ws-h">收件箱<\/h2>[\s\S]*?data-act="close" data-popup="inbox\.drawer"[\s\S]*?<\/div><\/div><div class="scroll float-body">/);
   assert.doesNotMatch(inboxHtml, /<div class="scroll float-body">[\s\S]*?class="ws-dhead"/);
 
   const popWithHeadingHtml = nav.run("pdlViewDraw('hl.pop')") as string;
@@ -14762,6 +14814,7 @@ test('per-field local commit on failed refresh protects only its field while all
 
 test('disabling cards plugin leaves console shell error-free with readable historical cards and clean inbox teardown', () => {
   const nav = consoleNav(true);
+  mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
   nav.run(`
@@ -14790,9 +14843,9 @@ test('disabling cards plugin leaves console shell error-free with readable histo
   `);
 
   // Without cards plugin mounted: zero errors, choice keeps one say step (no bogus permission step), permission part keeps fields, command and chosen decision.
-  assert.equal(nav.run('hlInboxSourceItems().length'), 0);
-  assert.equal(nav.run('BADGES.hlAsks()'), 0);
-  assert.equal(nav.run('VM.hlInbox().groups[0].items.length'), 0);
+  assert.equal(nav.run('hlAttentionItems().length'), 0);
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 0);
+  assert.equal(nav.run("VM['plugin:inbox/drawer']().groups[0].items.length"), 0);
   assert.equal(nav.run("hlNewsItems(HL.topic, id => id).length"), 0);
   assert.equal(nav.run("hlMemberState('top_1', HL.members[0]).tone"), '');
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card"), null);
@@ -14816,24 +14869,25 @@ test('disabling cards plugin leaves console shell error-free with readable histo
 
   // Mount cards plugin, feed pending card + permission ask, verify active projection & draft sync between channel and inbox.
   mountConsolePlugin(nav, 'cards');
+  mountConsolePlugin(nav, 'inbox');
   nav.run(`
     const cardsEvents = PLUG_INDEX.get('cards').ui.events;
     cardsEvents['cards.changed']([choiceMsg]);
     A['plugin:cards/pick']({ card: 'msg_c1', v: 'a' });
     INPUTS['plugin:cards/type']({ target: { dataset: { card: 'msg_c1' }, value: '同步草稿' } });
   `);
-  assert.equal(nav.run('BADGES.hlAsks()'), 1);
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 1);
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card.cur"), 'a');
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card.text"), '同步草稿');
-  assert.equal(nav.run("VM.hlInbox().groups[0].items[0].card.cur"), 'a');
-  assert.equal(nav.run("VM.hlInbox().groups[0].items[0].card.text"), '同步草稿');
+  assert.equal(nav.run("VM['plugin:inbox/drawer']().groups[0].items[0].card.cur"), 'a');
+  assert.equal(nav.run("VM['plugin:inbox/drawer']().groups[0].items[0].card.text"), '同步草稿');
   assert.equal(nav.run("hlFloorNeedsOwner(HL.topic, { m: choiceMsg })"), true);
 
   // Disable cards plugin at runtime: registrations revoke cleanly and fallback resumes with zero errors.
   nav.run("hlPluginRemove('cards'); S.plugins.cards = { installed: true, on: false };");
-  assert.equal(nav.run('hlInboxSourceItems().length'), 0);
-  assert.equal(nav.run('BADGES.hlAsks()'), 0);
-  assert.equal(nav.run('VM.hlInbox().groups[0].items.length'), 0);
+  assert.equal(nav.run('hlAttentionItems().length'), 0);
+  assert.equal(nav.run("VM['plugin:inbox/badge']()"), 0);
+  assert.equal(nav.run("VM['plugin:inbox/drawer']().groups[0].items.length"), 0);
   assert.equal(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').card"), null);
   assert.match(nav.run("VM.hlStream().items.find(x => x.mid === 'msg_c1').segs[0].html") as string, /选哪一个/);
 });
@@ -14873,7 +14927,7 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
   `);
   await settlePanel();
   assert.equal(run("requested('/api/cards')"), 1, 're-mounting after SSE open hydrates pending cards once');
-  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), ['msg_hot']);
+  assert.deepEqual(json('hlAttentionItems().map(c => c.messageId)'), ['msg_hot']);
 
   // Late hydration snapshot with rev 0 must not revive a card already answered to rev 1.
   run(`
@@ -14895,8 +14949,8 @@ test('cards plugin hydrates via GET /api/cards only when mounted after SSE is al
     delayed.resolve([race]);
   `);
   await settlePanel();
-  assert.deepEqual(json('hlInboxSourceItems().map(c => c.messageId)'), []);
-  assert.equal(run("HL_INBOX_ROW.get('c:msg_race')"), undefined);
+  assert.deepEqual(json('hlAttentionItems().map(c => c.messageId)'), []);
+  assert.equal(run("hlAttentionItems().some(x => x.messageId === 'msg_race')"), false);
 
   // Inbox free-text edit overrides stale channel textarea and mirrors across both textareas.
   run(`

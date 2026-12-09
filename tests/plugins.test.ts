@@ -2408,6 +2408,9 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
     topicId: topic.id, from: { kind: 'member', id: ann.id }, content, targets: ['owner'],
   }).message;
 
+  const consolePdl = async (): Promise<Record<string, unknown>> => (await fetch(url + '/api/console/pdl')).json();
+  assert.ok((await consolePdl()).inbox, 'inbox PDL is published while enabled');
+
   const firstMsg = sendToOwner('@me first ping');
 
   const connect = async () => {
@@ -2454,6 +2457,7 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
   assert.deepEqual((await second())?.map((item) => item.messageId), [secondMsg.id]);
 
   await runtime.disable('inbox');
+  assert.equal((await consolePdl()).inbox, undefined, 'inbox PDL is withdrawn while disabled');
   assert.deepEqual(await first(), []);
   assert.deepEqual(await second(), []);
 
@@ -2464,6 +2468,7 @@ test('inbox pushes per-connection snapshots on push.connected, broadcasts change
   assert.equal(await second(), null);
 
   await runtime.enable('inbox');
+  assert.ok((await consolePdl()).inbox, 'inbox PDL is restored on enable');
   assert.deepEqual((await first())?.map((item) => item.messageId), [secondMsg.id]);
   assert.deepEqual((await second())?.map((item) => item.messageId), [secondMsg.id]);
   assert.deepEqual((await whileDisabled())?.map((item) => item.messageId), [secondMsg.id]);
