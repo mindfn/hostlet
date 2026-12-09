@@ -38,15 +38,26 @@ let browserBar;
 const forwarded = [];
 let tray;
 
-/** One private directory for the socket (the host refuses anything else). Holding the single-instance lock, a socket
- * left there by a run that did not stop is ours to clear. */
-function prepareSocket() {
+/** One private directory for the socket (the host refuses anything else). A socket left there by a run that did not
+ * stop is cleared only when nothing answers on it; one that answers is a host still running, and stays. */
+async function prepareSocket() {
   const dir = join(app.getPath('userData'), 'run');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const path = join(dir, 'host.sock');
-  rmSync(path, { force: true });
+  if (existsSync(path)) {
+    if (await answers(path)) throw new Error(`a hostlet is still running on ${path}`);
+    rmSync(path, { force: true });
+  }
   return path;
+}
+
+function answers(path) {
+  return new Promise((resolve) => {
+    const probe = connect(path);
+    probe.once('connect', () => { probe.destroy(); resolve(true); });
+    probe.once('error', () => resolve(false));
+  });
 }
 
 function startHost() {
@@ -77,12 +88,7 @@ async function untilListening(timeoutMs = 120_000) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
     if (!host) throw new Error('hostlet stopped while starting');
-    const ok = await new Promise((resolve) => {
-      const probe = connect(socket);
-      probe.once('connect', () => { probe.destroy(); resolve(true); });
-      probe.once('error', () => resolve(false));
-    });
-    if (ok) return;
+    if (await answers(socket)) return;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   throw new Error('hostlet did not start in time');
@@ -91,8 +97,13 @@ async function untilListening(timeoutMs = 120_000) {
 /** hostlet://app/<path> → the same request to the host over its socket, answered as a stream (server-sent events too). */
 async function forward(req) {
   const url = new URL(req.url);
+  if (url.host !== 'app') return new Response('not found', { status: 404 });
   const headers = Object.fromEntries(req.headers);
   headers.host = 'app';
+  // A request to a custom scheme carries no Origin, whoever sent it: a page in a preview frame could post to the host
+  // as if it were the console. Electron says which origin issued it; the host keeps taking changes only from its own.
+  delete headers.origin;
+  if (req.initiatorOrigin) headers.origin = req.initiatorOrigin;
   const body = req.body && req.method !== 'GET' && req.method !== 'HEAD' ? Readable.fromWeb(req.body) : undefined;
   return new Promise((resolve) => {
     const out = request({ socketPath: socket, method: req.method, path: url.pathname + url.search, headers }, (res) => {
@@ -284,6 +295,8 @@ async function smoke() {
     `fetch('/api/topics').then((r) => r.text()).then((text) => text.includes('from another origin'))`);
   await new Promise((resolve) => setTimeout(resolve, 1000));
   result.builtinBrowser = browserPage?.getURL() ?? null;
+  // Only hostlet://app is forwarded.
+  result.otherHost = (await forward(new Request('hostlet://other/api/openapi.json'))).status;
   // Closing the built-in browser destroys its pages.
   const pages = [browserPage, browserBar];
   browserWindow?.close();
@@ -302,24 +315,15 @@ async function smoke() {
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
-    && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.tcpListening === '';
+    && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.tcpListening === '';
   process.exitCode = ok ? 0 : 1;
   app.quit();
 }
 
 app.whenReady().then(async () => {
   if (SMOKE && process.platform === 'darwin') app.dock?.hide();
-  socket = prepareSocket();
-  // Requests to a custom scheme reach the handler without an Origin, whoever sent them: a page in a preview frame
-  // could post to the host as if it were the console. The shell knows the frame that asked and says so, and the host
-  // keeps taking changes only from its own origin, as it does from a browser.
-  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['hostlet://*/*'] }, (details, done) => {
-    const headers = { ...details.requestHeaders };
-    for (const name of Object.keys(headers)) if (name.toLowerCase() === 'origin') delete headers[name];
-    const origin = details.frame?.origin;
-    if (origin) headers.Origin = origin;
-    done({ requestHeaders: headers });
-  });
+  try { socket = await prepareSocket(); }
+  catch (error) { return fail(error.message); }
   protocol.handle('hostlet', forward);
   limitPermissions(session.defaultSession, CONSOLE_PERMISSIONS, true);
   limitPermissions(session.fromPartition('persist:browser'), SITE_PERMISSIONS, false);

@@ -6,7 +6,8 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   (`<userData>/run/host.sock`); no browser can reach it. Members reach the host's tools through the stdio bridge
   `bin/hostlet-mcp.js`, which the host hands out on its own.
 - **The console** is `hostlet://app/`, forwarded by the shell to the socket (server-sent events included). A request
-  to a custom scheme carries no `Origin`, so the shell sets it from the frame that sent the request; the host keeps
+  to a custom scheme carries no `Origin`, so the shell sets it from Electron's `request.initiatorOrigin` (the origin that
+  issued it, not controlled by the page); the host keeps
   taking changes only from `hostlet://app`, and a page of any other origin in a preview frame cannot change it.
 - **Built-in browser.** With the host on the shell's socket, Settings → External link browser offers “Built-in browser”.
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
