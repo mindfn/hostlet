@@ -70,14 +70,21 @@ function startHost() {
   delete env.ELECTRON_RUN_AS_NODE;
   // bin/hostlet.js keeps the host running and starts it again when it asks to be (`host.restart`).
   host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'] });
-  host.once('error', (error) => fail(`Could not start hostlet with ${NODE}: ${error.message}`));
+  // A process that never started emits no exit: forget it, so that quitting does not wait for one.
+  host.once('error', (error) => {
+    if (!host?.pid) host = undefined;
+    fail(`Could not start hostlet with ${NODE}: ${error.message}`);
+  });
   host.once('exit', (code, signal) => {
     host = undefined;
     if (!quitting) fail(`hostlet stopped (${signal ?? `exit code ${code}`}).`);
   });
 }
 
+let failed = false;
 function fail(text) {
+  if (failed) return;
+  failed = true;
   console.error(`[desktop] ${text}`);
   if (SMOKE) { process.exitCode = 1; return void app.quit(); }
   dialog.showErrorBox('Hostlet', text);
