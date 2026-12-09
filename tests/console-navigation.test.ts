@@ -2689,9 +2689,9 @@ test('markdown file links open in the workbench after normalizing file URLs and 
     S.route = 'chat';
     globalThis.hlFetch = function (_method, url) {
       if (url.endsWith('/roots')) return Promise.resolve([]);
-      if (url.includes('/locate?')) {
+      if (url.includes('/works/resource?')) {
         globalThis.located.push(url);
-        return Promise.resolve({ root: 0, path: 'artifacts/rfc.md' });
+        return Promise.resolve({ resource: 'res:topic/top_here/artifacts/rfc.md', reveal: true, open: {} });
       }
       if (url.includes('/file?')) return Promise.resolve({ kind: 'text', text: '' });
       return Promise.resolve({});
@@ -2705,11 +2705,12 @@ test('markdown file links open in the workbench after normalizing file URLs and 
   assert.equal(
     nav.run('JSON.stringify(located)'),
     JSON.stringify([
-      '/api/topics/top_here/locate?path=' + encodeURIComponent('/Users/me/.hostlet/topics/top_here/artifacts/rfc 1.md'),
-      '/api/topics/top_here/locate?path=' + encodeURIComponent('/Users/me/workspace/hostlet/docs/topic-design.md'),
+      '/api/topics/top_here/works/resource?' + new URLSearchParams({ path: '/Users/me/.hostlet/topics/top_here/artifacts/rfc 1.md' }),
+      '/api/topics/top_here/works/resource?' + new URLSearchParams({ path: '/Users/me/workspace/hostlet/docs/topic-design.md' }),
     ]),
   );
-  assert.equal(nav.run('JSON.stringify(opened)'), JSON.stringify(['0:artifacts/rfc.md', '0:artifacts/rfc.md', '0:artifacts/notes.md']));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(opened)')),
+    ['res:topic/top_here/artifacts/rfc.md', 'res:topic/top_here/artifacts/rfc.md', '0:artifacts/notes.md']);
 });
 
 test('an item route must match the plugin that registers it', () => {
@@ -3155,7 +3156,7 @@ test('Markdown keeps a multiline background report in literal command and output
     '</code></pre><p>输出（末尾部分）：</p><pre><code>' + output + '</code></pre></div>');
 });
 
-test('Markdown keeps link labels and opens a shared absolute path in the current topic', async () => {
+test('Markdown keeps link labels and follows the host topic for absolute paths and resource links', async () => {
   const nav = consoleNav(true);
   const address = 'chat-top_parent/msg_original';
   const inline = nav.run(`mdHtml('[原楼交付](#${address})')`) as string;
@@ -3167,25 +3168,36 @@ test('Markdown keeps link labels and opens a shared absolute path in the current
   nav.run(`
     fixtureTopics([{ id: 'parent', dir: '/topics/parent' }, { id: 'child', dir: '/topics/child' }]);
     HL.topic = fixtureTopicAt(1);
-    let readFrom, openedIn;
-    A.hlTopic = () => { throw new Error('The source topic should stay closed'); };
+    const openedIn = [], switches = [];
+    let readFrom, mayReadHere = true;
+    A.hlTopic = ({ id, after }) => { switches.push(id); HL.topic = hlTopic(id); return after(); };
     hlFetch = async (_method, path) => {
       if (path.endsWith('/roots')) return [];
-      if (path.includes('/locate?')) { readFrom = path; return { resource: 'res:topic/parent/artifacts/shared.md' }; }
+      if (path.includes('/works/resource?')) {
+        readFrom = path;
+        return { resource: 'res:topic/parent/artifacts/shared.md', reveal: true, open: {}, ...(mayReadHere ? {} : { topicId: 'parent' }) };
+      }
       if (path.includes('/file?')) {
-        const q = new URLSearchParams(path.slice(path.indexOf('?') + 1));
-        openedIn = [HL.topic.id, q.get('resource')];
         return { kind: 'text', text: '' };
       }
       return {};
     };
-    ENGINE_PARTS.openTab = () => {};
+    ENGINE_PARTS.openTab = (_region, key) => openedIn.push([HL.topic.id, key.slice('file:'.length)]);
     render = () => {};
   `);
   mountConsolePlugin(nav, 'works');
   await nav.run("A.fileOpen({ v: '/topics/parent/artifacts/shared.md' })");
-  assert.equal(nav.run('readFrom'), '/api/topics/child/locate?path=%2Ftopics%2Fparent%2Fartifacts%2Fshared.md');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), ['child', 'res:topic/parent/artifacts/shared.md']);
+  assert.equal(nav.run('readFrom'), '/api/topics/child/works/resource?path=%2Ftopics%2Fparent%2Fartifacts%2Fshared.md');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), [['child', 'res:topic/parent/artifacts/shared.md']]);
+  await nav.run("mayReadHere = false; A.fileOpen({ v: '/topics/parent/artifacts/shared.md' })");
+  await nav.run("HL.topic = hlTopic('child'); hlOpenSelectionSource('child', { resource: 'res:topic/parent/artifacts/shared.md' });");
+  assert.equal(nav.run('readFrom'), '/api/topics/child/works/resource?' + new URLSearchParams({
+    resource: 'res:topic/parent/artifacts/shared.md', sourceTopicId: 'child',
+  }));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(switches)')), ['parent', 'parent']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), [
+    ['child', 'res:topic/parent/artifacts/shared.md'], ['parent', 'res:topic/parent/artifacts/shared.md'], ['parent', 'res:topic/parent/artifacts/shared.md'],
+  ]);
 });
 
 test('file links and work rows follow Files and can return to the previous document', async () => {
@@ -3204,6 +3216,7 @@ test('file links and work rows follow Files and can return to the previous docum
     hlFetch = async (_method, url) => {
       if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
       if (url.endsWith('/works')) return [{ id: shared, resource: shared, kind: 'file', title: 'Original', current: true, open: { url: '/works/view.html', frame: true } }];
+      if (url.includes('/works/resource?')) return { reveal: true, open: {} };
       if (url.includes('/file?')) return url.includes('demo.html')
         ? { path: 'artifacts/demo.html', kind: 'text', text: '<button>Demo</button>', renderer: 'html', url: src }
         : { path: 'guide.md', kind: 'text', text: '# Guide', renderer: 'markdown' };
@@ -4641,7 +4654,7 @@ test('plugin resource openers keep their route and stale plugin loads cannot ove
     declareDataset();
     pdlPluginNeed = () => Promise.resolve().then(loadDataset);
     hlResourceProvider = () => ({
-      resolveResource(_topic, resource) {
+      resolveResource(_topic, { resource }) {
         resolved.push(resource);
         return Promise.resolve({ title: 'Index', reveal: true, open: { previewUrl: '/p/top_here/ref_project/demo/index.html' } });
       },

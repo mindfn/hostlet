@@ -665,25 +665,19 @@ export default function (ui) {
     return true;
   }
 
-  function openAbsoluteFile(p) {
-    const current = ui.topic();
-    if (!current) return;
-    const opening = ++fileOpenTurn;
-    return ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/locate?path=' + encodeURIComponent(p)).then(function (at) {
-      if (opening === fileOpenTurn && ui.topic()?.id === current.id && ui.route().route === 'chat') {
-        return actions.hlFileOpen({ p: at.root == null ? at.resource : at.root + ':' + at.path });
-      }
-    }, ui.fail);
+  function openMountedFile({ topicId, resource }) {
+    return ui.documents.openSource(topicId, { resource });
   }
 
   function openMarkdownPath(raw) {
-    if (!ui.topic() || !raw) return;
+    const current = ui.topic();
+    if (!current || !raw) return;
     const mounted = ui.parseFileMount(raw);
-    if (mounted) return actions.hlFileOpen({ p: mounted.resource });
+    if (mounted) return openMountedFile(mounted);
     let p = String(raw).trim().replace(/^file:/i, '').replace(/^\/\/localhost\//i, '/').replace(/^\/{2,}/, '/').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
     try { p = decodeURIComponent(p); } catch (_) {}
     if (!p) return;
-    if (p.startsWith('/')) return openAbsoluteFile(p);
+    if (p.startsWith('/')) return ui.documents.openSource(current.id, { path: p });
     return actions.hlFileOpen({ p: '0:' + p.replace(/^\.\//, '') });
   }
 
@@ -756,7 +750,7 @@ export default function (ui) {
   };
   actions.hlPreviewGo = function (d, el) {
     const mounted = ui.parseFileMount(el.value.trim());
-    if (mounted) return actions.hlFileOpen({ p: mounted.resource });
+    if (mounted) return openMountedFile(mounted);
     return previewShow(el.value, d.key);
   };
   actions.hlPreviewHistory = function (d) {
@@ -806,14 +800,16 @@ export default function (ui) {
 
   ui.registerResourceProvider({
     resetTopic,
-    resolveResource: function (topicId, resource, locator) {
-      const params = new URLSearchParams({ resource });
+    resolveResource: function (topicId, { resource, path, locator }, sourceTopicId = topicId) {
+      const params = new URLSearchParams(path !== undefined ? { path } : { resource, sourceTopicId });
       if (locator) params.set('locator', JSON.stringify(locator));
       return ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/works/resource?' + params);
     },
     parseViewerUrl: function (href) {
       const url = href && URL.parse(href, location.origin);
-      return url?.origin === location.origin && url.pathname === '/works/view.html' ? url.searchParams.get('resource') : null;
+      if (url?.origin !== location.origin || url.pathname !== '/works/view.html') return null;
+      const resource = url.searchParams.get('resource');
+      return resource ? { resource, topicId: url.searchParams.get('topic') || undefined } : null;
     },
     observe: function (topicId, payload) {
       return ui.request('POST', '/api/topics/' + encodeURIComponent(topicId) + '/works/events', payload);

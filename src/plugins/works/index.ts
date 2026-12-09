@@ -363,6 +363,25 @@ export default function worksPlugin(home: Home): Plugin {
         if (relativeFile(at.boundary, path) === undefined) return;
         return fileView(topic.id, address as ResourceRef, path, previewFile(topic.id, at.root, at.path));
       };
+      const workAtPath = (topic: Topic, file: string) => list(topic).find((work) => work.kind === 'file' && work.path &&
+        (work.path === file || existsSync(work.path) && realpathSync.native(work.path) === file));
+      const resolveFilePath = (topic: Topic, file: string) => {
+        const at = locateFile(rootsOf(topic), file);
+        if (at) return resolveResource(topic, fileResource(topic.id, at.root, at.path));
+        const work = workAtPath(topic, file);
+        return work && workView(topic, work);
+      };
+      const realTopicsDir = realpathSync.native(home.topicsDir);
+      const topicAtPath = (path: string, file: string) =>
+        (relativeFile(realTopicsDir, file) ?? relativeFile(home.topicsDir, resolve(path)))?.split('/', 1)[0];
+      const readingTarget = (topic: Topic, originalId: string | undefined, read: (from: Topic) => Openable | undefined) => {
+        const available = read(topic);
+        if (available) return { topic, resource: available };
+        const original = originalId && originalId !== topic.id ? topics.get(originalId) : undefined;
+        if (original?.deletedAt !== null) return;
+        const resource = read(original);
+        if (resource) return { topic: original, resource };
+      };
       const dataRoot = realpathSync.native(home.root);
       const editablePath = (topic: Topic, resource: Openable) => {
         if (topic.archivedAt !== null || resource.from || !resource.path) return;
@@ -394,8 +413,7 @@ export default function worksPlugin(home: Home): Plugin {
           const path = at?.kind === 'topic' || at?.kind === 'ref' ? at.path : basename(resource.path);
           return { file: resource.path, path, view: viewOf(topic, resource) };
         },
-        (topicId, file) => list(need(topicId)).find((work) => work.kind === 'file' && work.path &&
-          (work.path === file || existsSync(work.path) && realpathSync.native(work.path) === file))?.resource,
+        (topicId, file) => workAtPath(need(topicId), file)?.resource,
         (topicId) => retentionFor(need(topicId)));
       ctx.effect(entry.op({
         name: 'files.retain', about: '保留或取消保留主题 artifacts/、attachments/、tmp/ 内的原件。保留目录会保护里面的文件。',
@@ -490,10 +508,17 @@ export default function worksPlugin(home: Home): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'works.resource', about: '读取一个资源由哪种查看器打开、查看器能力及原件内容地址。',
-        input: object({ id: { type: 'string' }, resource: resourceField, locator: { type: 'string', description: 'JSON 编码的定位信息' } }, ['id', 'resource']),
+        name: 'works.resource', about: '读取资源的查看器、能力及原件内容地址。打开完整路径或提供链接来源主题时，需切题则返回目标主题编号。',
+        input: {
+          ...object({
+            id: { type: 'string' }, resource: resourceField, path: { type: 'string', description: '文件的完整路径' },
+            locator: { type: 'string', description: 'JSON 编码的定位信息' },
+            sourceTopicId: { type: 'string', description: '链接来源主题编号，允许打开当前主题无法读取的原件' },
+          }, ['id']),
+          anyOf: [{ required: ['resource'] }, { required: ['path'] }],
+        },
         http: ['GET', '/api/topics/:id/works/resource'],
-        run({ id, resource, locator }) {
+        run({ id, resource, path, locator, sourceTopicId }) {
           let location: Locator | undefined;
           if (locator) {
             try { location = JSON.parse(locator) as Locator; }
@@ -502,9 +527,20 @@ export default function worksPlugin(home: Home): Plugin {
             if (problem) throw new HttpError(400, problem);
             validateLocator(location);
           }
-          const view = open(need(id), resource, location);
-          if (!view) throw new HttpError(404, '找不到这份产物或文件');
-          return view;
+          const topic = need(id);
+          let target;
+          if (path !== undefined) {
+            if (!isAbsolute(path)) throw new HttpError(400, '请填写文件的完整路径');
+            const file = existsSync(path) ? realpathSync.native(path) : path;
+            target = readingTarget(topic, topicAtPath(path, file), (from) => resolveFilePath(from, file));
+          } else if (resource !== undefined) {
+            const address = sourceTopicId === undefined ? undefined : parseResource(resource);
+            const originalId = address?.kind === 'topic' || address?.kind === 'work' ? address.topicId : sourceTopicId;
+            target = readingTarget(topic, originalId, (from) => resolveResource(from, resource));
+          }
+          if (!target) throw new HttpError(404, '找不到这份产物或文件');
+          const view = viewOf(target.topic, target.resource, location);
+          return target.topic.id === id ? view : { ...view, topicId: target.topic.id };
         },
       }));
       const nameOf = (id: string) => (id ? members.get(id)?.name ?? id : '');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import type { Work } from 'hostlet/sdk';
 import { parseResource, refResource, topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
@@ -167,6 +167,32 @@ test('the file tree, reading and both work pools identify a topic file by its or
   }
   for (const query of [fileQuery, locateQuery]) assert.equal((await fetch(at(unrelated.id) + query)).status, 404);
   await t.close();
+});
+
+test('file navigation sends an unshared original to its owning topic without changing direct read access', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const original = t.topics.create({ title: 'Original' });
+  const reader = t.topics.create({ title: 'Reader' });
+  const at = `${t.host.url}/api/topics/${reader.id}`;
+  for (const path of ['artifacts/report.md', 'tmp/gate.md']) {
+    const file = join(original.dir, path), resource = topicPathResource(original.id, path);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '# Original');
+    const lookup = (params: Record<string, string>) => fetch(at + '/works/resource?' + new URLSearchParams(params));
+    const targets: Array<Record<string, string>> = [{ path: file }, { resource, sourceTopicId: reader.id }];
+    for (const params of targets) {
+      const response = await lookup(params);
+      assert.equal(response.status, 200);
+      const view = await response.json();
+      assert.equal(view.topicId, original.id);
+      assert.equal(view.resource, resource);
+      assert.equal(new URL(view.open.url, t.host.url).searchParams.get('topic'), original.id);
+      assert.equal(view.capabilities.editable, path.startsWith('artifacts/'));
+    }
+    assert.equal((await lookup({ resource })).status, 404);
+    assert.equal((await fetch(at + '/file?' + new URLSearchParams({ resource }))).status, 404);
+  }
 });
 
 test('file tree mutations update disk, registered works and annotations below a renamed folder', async (test) => {

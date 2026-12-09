@@ -647,7 +647,7 @@ function hlPluginBind(pk, registration, module) {
       openSource: function (topicId, source, opts) {
         if (typeof hlOpenSelectionSource !== 'function') return;
         const local = source.resource && S.route === 'chat' && !hlResourceKindFor(source.resource)?.plugin;
-        return hlOpenSelectionSource(local && HL.topic ? HL.topic.id : topicId, source, opts);
+        return hlOpenSelectionSource(local && HL.topic ? HL.topic.id : topicId, source, { ...opts, sourceTopicId: topicId });
       },
       location: function (locator) { return typeof hlSelectionLocation === 'function' ? hlSelectionLocation(locator) : ''; },
       runAddress: function (topicId, turn) { return typeof hlDocumentRunAddress === 'function' ? hlDocumentRunAddress(topicId, turn) : ''; },

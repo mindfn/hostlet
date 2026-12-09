@@ -6152,10 +6152,10 @@ function hlOpenWebLink(input, event) {
   const url = new URL(input, location.origin);
   const target = webLinkTarget(url);
   const provider = hlResourceProvider();
-  const resource = target === 'host' && provider?.parseViewerUrl?.(url.href);
-  if (resource && HL.topic && S.route === 'chat') {
+  const file = target === 'host' && provider?.parseViewerUrl?.(url.href);
+  if (file && HL.topic && S.route === 'chat') {
     event?.preventDefault();
-    return hlOpenSelectionSource(HL.topic.id, { resource });
+    return hlOpenSelectionSource(HL.topic.id, { resource: file.resource }, { sourceTopicId: file.topicId });
   }
   if (event && target === 'host') return;
   event?.preventDefault();
