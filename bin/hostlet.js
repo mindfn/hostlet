@@ -31,7 +31,7 @@ if (args.length === 1 && args[0] === 'doctor') {
   const home = mkdtempSync(join(tmpdir(), 'hostlet-doctor-'));
   try {
     const probe = spawnSync(process.execPath, [...nodeOptions, main, '--home', home, '--check'], {
-      stdio: 'inherit', env: { ...process.env, HOSTLET_HOST: '127.0.0.1', HOSTLET_PORT: '0', HOSTLET_TOPICS_DIR: '' },
+      stdio: 'inherit', env: { ...process.env, HOSTLET_HOST: '127.0.0.1', HOSTLET_PORT: '0', HOSTLET_LISTEN: '', HOSTLET_TOPICS_DIR: '' },
     });
     if (probe.error) throw probe.error;
     process.exitCode = probe.status ?? 1;

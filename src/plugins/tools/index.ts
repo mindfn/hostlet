@@ -1,7 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { request } from 'node:http';
 import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
-  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, referenceMark,
+  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, referenceMark, SOCKET_HOST,
   findMentions, messageGist, requireTopic, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type {
@@ -134,16 +136,11 @@ export function toolsPlugin(home: Home): Plugin {
           if (!names().includes(server)) throw new HttpError(404, '没有这个服务');
           const token = randomBytes(18).toString('base64url');
           probeTokens.add(token);
-          const url = `${entry.url}/mcp/${server}`;
           const call = async (method: string, params: unknown, id?: number) => {
-            const res = await fetch(url, {
-              method: 'POST', signal: AbortSignal.timeout(10_000),
-              headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-              body: JSON.stringify({ jsonrpc: '2.0', ...(id ? { id } : {}), method, params }),
-            });
-            if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+            const res = await postMcp(entry, server, token, JSON.stringify({ jsonrpc: '2.0', ...(id ? { id } : {}), method, params }));
+            if (res.status < 200 || res.status >= 300) throw new Error(`HTTP ${res.status}`);
             if (!id) return undefined;
-            const message = await res.json() as { error?: { message?: string }; result?: any };
+            const message = JSON.parse(res.text) as { error?: { message?: string }; result?: any };
             if (message.error) throw new Error(message.error.message ?? '服务报错');
             return message.result;
           };
@@ -195,8 +192,11 @@ export function toolsPlugin(home: Home): Plugin {
             ? mountedGroup.handler.eager
             : visible(groupOf(server, ops), topicId).flatMap(({ tool }) => tool.eager ? [tool.name] : []).sort();
           return {
-            name: server, url: `${entry.url}/mcp/${server}`,
-            headers: { Authorization: `Bearer ${issued.token}` },
+            name: server,
+            ...(entry.socket
+              // A host on a local socket has no URL to give: the client starts the stdio bridge, which posts to the socket.
+              ? { command: process.execPath, args: [BRIDGE, server], env: { HOSTLET_LISTEN: entry.socket, HOSTLET_MCP_TOKEN: issued.token } }
+              : { url: `${entry.url}/mcp/${server}`, headers: { Authorization: `Bearer ${issued.token}` } }),
             ...(eager === true || (Array.isArray(eager) && eager.length) ? { eager } : {}),
           };
         });
@@ -528,3 +528,30 @@ export function toolsPlugin(home: Home): Plugin {
 }
 
 export default toolsPlugin;
+
+/** `bin/hostlet-mcp.js`, the same relative place from the sources and from `dist/`. */
+const BRIDGE = fileURLToPath(new URL('../../../bin/hostlet-mcp.js', import.meta.url));
+
+/** Post one MCP message to the host's own `/mcp/<server>`, over TCP or the local socket it listens on. */
+async function postMcp(entry: { url: string; socket?: string }, server: string, token: string, body: string): Promise<{ status: number; text: string }> {
+  const path = `/mcp/${encodeURIComponent(server)}`;
+  const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
+  if (!entry.socket) {
+    const res = await fetch(`${entry.url}${path}`, { method: 'POST', signal: AbortSignal.timeout(10_000), headers, body });
+    return { status: res.status, text: await res.text() };
+  }
+  return new Promise((resolve, reject) => {
+    const req = request({
+      socketPath: entry.socket, path, method: 'POST', timeout: 10_000,
+      headers: { ...headers, host: SOCKET_HOST, 'content-length': Buffer.byteLength(body) },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on('data', (chunk: Buffer) => chunks.push(chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('timed out')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}

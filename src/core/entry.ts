@@ -1,5 +1,6 @@
-import { createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { chmodSync, createReadStream, existsSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { connect } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import { extname, join, normalize, sep } from 'node:path';
 import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
@@ -292,6 +293,8 @@ export interface Entry {
   /** Serve static files below a prefix. A resolver can choose the encoded path and append text to the selected file. */
   files(prefix: string, source: StaticSource, opts?: { userContent?: true }): Disposer;
   readonly url: string;
+  /** The local socket (Unix domain socket or Windows named pipe) the host listens on instead of a TCP port, if any. */
+  readonly socket?: string;
 }
 
 type StaticTarget = { dir: string; path: string; append?: (file: string, mime: string) => string | undefined };
@@ -388,6 +391,8 @@ export function entryPlugin(home: Home): Plugin {
       const mounts: { prefix: string; source: StaticSource; userContent?: true }[] = [];
       const host = process.env.HOSTLET_HOST ?? home.env.HOSTLET_HOST ?? '127.0.0.1';
       const port = Number(process.env.HOSTLET_PORT ?? home.env.HOSTLET_PORT ?? 4170);
+      // A desktop shell starts the host on a local socket: no TCP port at all, so no browser can reach it.
+      const socket = (process.env.HOSTLET_LISTEN ?? home.env.HOSTLET_LISTEN) || undefined;
 
       const match = (method: string, path: string) => {
         const segments = path.split('/').filter(Boolean);
@@ -440,10 +445,11 @@ export function entryPlugin(home: Home): Plugin {
       // Who the host is, as a browser names it: a request has to be meant for one of these (not a name that only
       // resolves here), and one that changes something has to come from a page of the host's own.
       const own = new Set<string>();
+      let ownOrigins = new Set<string>();
       server = createServer(async (raw, res) => {
         if (!own.has(raw.headers.host ?? '')) return refuse(res, `这个宿主不叫 ${raw.headers.host ?? '（没有 Host）'}`);
         const url = new URL(raw.url ?? '/', `http://${raw.headers.host}`);
-        if (url.pathname.startsWith('/api/') && raw.method !== 'GET' && raw.method !== 'HEAD' && !own.has(String(raw.headers.origin ?? '').replace(/^http:\/\//, ''))) {
+        if (url.pathname.startsWith('/api/') && raw.method !== 'GET' && raw.method !== 'HEAD' && !ownOrigins.has(String(raw.headers.origin ?? ''))) {
           return refuse(res, '改动宿主的请求只收它自己的页面发来的（Origin 要是宿主自己的地址）');
         }
         const found = match(raw.method ?? 'GET', url.pathname);
@@ -456,7 +462,10 @@ export function entryPlugin(home: Home): Plugin {
               res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not found' }));
               return;
             }
-            if (found.route.localPage) {
+            if (found.route.localPage && socket) {
+              // Whoever can open the socket file is on this machine; the page still has to be the host's own.
+              if (!ownOrigins.has(String(raw.headers.origin ?? ''))) return refuse(res, '只收本机同源控制台请求');
+            } else if (found.route.localPage) {
               const peer = raw.socket.remoteAddress?.replace(/^::ffff:/, '');
               const address = new URL(`http://${raw.headers.host}`);
               if ((peer !== '::1' && !peer?.startsWith('127.')) || !['127.0.0.1', 'localhost', '[::1]'].includes(address.hostname) || raw.headers.origin !== address.origin) {
@@ -479,21 +488,34 @@ export function entryPlugin(home: Home): Plugin {
           }
         }, typeof raw.headers.traceparent === 'string' ? raw.headers.traceparent : undefined);
       });
+      if (socket) await clearStaleSocket(socket);
       await new Promise<void>((resolve, reject) => {
         // A taken port is the usual first-run stumble: name it and the way out.
         server!.once('error', (error: NodeJS.ErrnoException) => {
           if (error.code !== 'EADDRINUSE') return reject(error);
+          if (socket) return reject(new Error(`${socket} is already in use (another hostlet is running on this home). / ${socket} 已被占用（这个数据目录上已有一个 hostlet 在运行）。`, { cause: error }));
           const env = join(home.root, '.env');
           reject(new Error(`${host}:${port} is already in use (another hostlet may be running). Start on another port with HOSTLET_PORT=<port>, or set it in ${env}. / 端口 ${port} 已被占用（可能已有一个 hostlet 在运行）。用 HOSTLET_PORT=<端口> 换一个端口启动，或写进 ${env}。`, { cause: error }));
         });
-        server!.listen(port, host, resolve);
+        if (socket) server!.listen(socket, resolve);
+        else server!.listen(port, host, resolve);
       });
-      const address = server.address();
-      const listening = typeof address === 'object' && address ? address.port : port;
-      const url = `http://${host}:${listening}`;
-      const everywhere = host === '0.0.0.0' || host === '::';
-      const names = ['127.0.0.1', 'localhost', '[::1]', host, ...(everywhere ? [hostname(), ...Object.values(networkInterfaces()).flatMap((list) => (list ?? []).filter((a) => a.family === 'IPv4').map((a) => a.address))] : [])];
-      for (const name of names) for (const one of listening === 80 ? [name, `${name}:80`] : [`${name}:${listening}`]) own.add(one.toLowerCase());
+      let url: string;
+      if (socket) {
+        // Requests over the socket name the host `app`, as the shell's `hostlet://app` pages do.
+        url = SOCKET_ORIGIN;
+        if (process.platform !== 'win32') chmodSync(socket, 0o600);
+        own.add(SOCKET_HOST);
+        ownOrigins = new Set([SOCKET_ORIGIN]);
+      } else {
+        const address = server.address();
+        const listening = typeof address === 'object' && address ? address.port : port;
+        url = `http://${host}:${listening}`;
+        const everywhere = host === '0.0.0.0' || host === '::';
+        const names = ['127.0.0.1', 'localhost', '[::1]', host, ...(everywhere ? [hostname(), ...Object.values(networkInterfaces()).flatMap((list) => (list ?? []).filter((a) => a.family === 'IPv4').map((a) => a.address))] : [])];
+        for (const name of names) for (const one of listening === 80 ? [name, `${name}:80`] : [`${name}:${listening}`]) own.add(one.toLowerCase());
+        ownOrigins = new Set([...own].map((one) => `http://${one}`));
+      }
 
       const groups = new Map<string, string>();
       const table = new Map<string, DeclaredOp>();
@@ -825,6 +847,7 @@ export function entryPlugin(home: Home): Plugin {
       let currentOpOwner: OpOwner | undefined;
       const entry: Entry = {
         url,
+        ...(socket ? { socket } : {}),
         route,
         group(name, about) {
           if (groups.has(name)) throw new Error(`group already declared: ${name}`);
@@ -945,6 +968,20 @@ export function entryPlugin(home: Home): Plugin {
 }
 
 const MAX_BODY = 100 * 1024 * 1024;
+/** How the host is named over a local socket: the Host header, and the origin of the shell's pages. */
+export const SOCKET_HOST = 'app';
+export const SOCKET_ORIGIN = 'hostlet://app';
+
+/** A socket file left by a host that did not stop cleanly blocks `listen`; one that still answers is a running host and stays. */
+async function clearStaleSocket(path: string): Promise<void> {
+  if (process.platform === 'win32' || !existsSync(path) || !statSync(path).isSocket()) return;
+  const answers = await new Promise<boolean>((resolve) => {
+    const probe = connect(path);
+    probe.once('connect', () => { probe.destroy(); resolve(true); });
+    probe.once('error', () => resolve(false));
+  });
+  if (!answers) unlinkSync(path);
+}
 
 /** JSON for everything except a file being given, which arrives as it is (`application/octet-stream`) and is handed over as a Buffer. */
 async function readBody(raw: IncomingMessage, limit = MAX_BODY): Promise<unknown> {
