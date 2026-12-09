@@ -294,6 +294,8 @@ test('global signal runs save centrally, notify associated topics and choose the
   assert.deepEqual(t.a2a.unread(named.restricted!.id), []);
   const [digest] = t.messages.page(named.standard!.id);
   assert.match(digest!.content, /请按主题摘要里的关注点整理/);
+  assert.match(digest!.content, /不要默认调 signals\.discuss 自动开主题/);
+  assert.doesNotMatch(digest!.content, /调 signals\.discuss 给值得展开的条目开主题/);
   assert.doesNotMatch(digest!.content, /Update \/standard/);
   assert.match(digest!.parts.find((part) => part.type === 'excerpt')!.text, /Update \/standard/);
   const notices = runtime.get('notices').list().filter(({ key }) => key?.startsWith('signals:'));
@@ -311,6 +313,7 @@ test('signal-sources is discovered and read through the skills service while the
   const text = await entry.invoke('skills.get', { name: 'signal-sources' }) as { text: string };
   assert.match(text.text, /topic_tree[\s\S]*host_invoke[\s\S]*signals\.source_add[\s\S]*signals\.source_remove/);
   assert.match(text.text, /通用来源默认归「信号」/);
+  assert.match(text.text, /不要默认批量调 `signals\.discuss` 开子主题/);
   await t.host.runtime.disable('signals');
   assert.ok(!(await list()).some(({ name }) => name === 'signal-sources'));
   await t.close();
