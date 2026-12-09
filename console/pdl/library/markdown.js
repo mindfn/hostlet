@@ -55,7 +55,7 @@ function mdLinkTarget(u) {
   const m = /^(file|thread):(.+)$/.exec(u);
   if (m) return { k: m[1], v: m[2] };
   if (/^\/thread\/[^/?#]+\/?([?#]|$)/.test(u)) { const a = new URL(u, 'https://pdl.invalid'); return { k: 'thread', v: decodeURIComponent(a.pathname.split('/')[2]), mid: a.searchParams.get('message') || a.searchParams.get('messageId') || '', block: a.searchParams.get('block') || '' }; }
-  if (/^https?:\/\//i.test(u)) return { k: 'url', v: u };
+  if (/^https?:\/\//i.test(u) && URL.parse(u)) return { k: 'url', v: u };
   if (/^(\/|\.{1,2}\/|~\/)/.test(u) || /^[\p{L}\p{N}_.@%-]+(\/[\p{L}\p{N}_.@%()-]+)*\.\w+(:\d+(-\d+)?)?$/u.test(u)) return { k: 'file', v: u };
   return null;
 }
@@ -65,10 +65,16 @@ function mdConsoleLink(url, tx, ph, keep) {
   if (!t) {
     const custom = MD_REF.link ? MD_REF.link(mdUnesc(url)) : null;
     if (!custom) return '';
+    let label = tx;
+    const rawUrl = mdUnesc(url);
+    const plain = mdUnesc(tx.replace(/^\u0000(\d+)\u0000$/, (token, index) => /^<code>([\s\S]*)<\/code>$/.exec(keep[+index])?.[1] ?? token));
+    const reference = MD_REF.label ? MD_REF.label(rawUrl, plain) : null;
+    if (reference) label = ph('<span data-own="reference-label" data-reference-label="' + h(reference.address) + '">' + h(reference.text) + '</span>');
+    else if (custom.label && plain.trim() === rawUrl) label = h(custom.label);
     const attrs = (custom.act ? actAttrs(custom.act, custom.args) : '') + (custom.tip ? ' data-tip="' + h(custom.tip) + '"' : '');
     return custom.href
-      ? ph('<a class="pdl-inline-link" href="' + h(custom.href) + '"' + attrs + '>') + tx + ph('</a>')
-      : ph('<button type="button" class="pdl-inline-link"' + attrs + '>') + tx + ph('</button>');
+      ? ph('<a class="pdl-inline-link" href="' + h(custom.href) + '"' + attrs + '>') + label + ph('</a>')
+      : ph('<button type="button" class="pdl-inline-link"' + attrs + '>') + label + ph('</button>');
   }
   const chip = mdRef(url);
   if (chip) return ph(chip);

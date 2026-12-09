@@ -6,6 +6,8 @@ import { refResource, topicResource, workResource } from '../src/core/resource.t
 import type { ResourceView } from 'hostlet/sdk';
 
 const html = readFileSync(new URL('../src/plugins/works/web/view.html', import.meta.url), 'utf8');
+const markdownText = readFileSync(new URL('../console/pdl/library/markdown-text.js', import.meta.url), 'utf8');
+const referenceLabels = readFileSync(new URL('../console/app/reference-labels.js', import.meta.url), 'utf8');
 const parser = html.slice(html.indexOf('const mdTokens ='), html.indexOf('const pageControls ='));
 const origin = 'http://127.0.0.1:4305';
 
@@ -16,6 +18,10 @@ class Element {
   href = '';
   src = '';
   alt = '';
+  title = '';
+  target = '';
+  rel = '';
+  dataset: Record<string, string> = {};
   onclick?: (event: { preventDefault(): void }) => void;
   constructor(tag: string) { this.tag = tag; }
   append(node: string | Element) { this.children.push(node); }
@@ -29,12 +35,12 @@ class Element {
 
 function markdown(source: string, view: Pick<ResourceView, 'resource' | 'url'> = { resource: topicResource('top_reader', 'chapter.md') }, standalone = true) {
   const messages: unknown[] = [], root = new Element('article');
-  runInNewContext(parser + '\nmdBlocks(root, source.split("\\n"), view);', {
+  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nmdBlocks(root, source.split("\\n"), view);', {
     root, source, view, URL, URLSearchParams,
     topic: 'top_reader', location: new URL('/works/view.html?topic=top_reader', origin),
     standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag) },
     window: { parent: { postMessage: (message: unknown) => messages.push(JSON.parse(JSON.stringify(message))) } },
-    referenceLabelTarget: () => undefined, webLinkTarget: () => 'browser',
+    webLinkTarget: () => 'browser',
   });
   return { root, messages };
 }
@@ -174,4 +180,44 @@ test('Markdown rejects malformed, traversing, unknown-kind, and image res: links
   assert.equal(root.find('a').length, 0);
   assert.equal(root.find('img').length, 0);
   assert.deepEqual(root.find('p').map((p) => p.children.join('')), rejected);
+});
+
+test('Markdown auto-links bare canonical references and external URLs while keeping code and punctuation intact', () => {
+  const topicDoc = 'res:topic/top_docs/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L12';
+  const refDoc = refResource('ref_docs', 'guide/索引.md');
+  const workDoc = workResource('top_docs', 'wrk_42');
+  const { root } = markdown([
+    `详见（#chat-top_alpha）、#chat-top_alpha/msg_beta、#plans/plan_gamma，以及 ${topicDoc}、${refDoc}、${workDoc}。`,
+    '外链 (https://example.test/a_(b)?x=1&y=2). 以及 [自定义 #chat-top_alpha](https://example.test/custom)。',
+    '字面量：`#chat-top_alpha` `res:topic/top_docs/summary.md` `https://example.test/code` 与非法 res:topic/top_docs/../secret.md。',
+  ].join('\n\n'));
+
+  const links = root.find('a');
+  assert.equal(links.length, 8);
+  assert.equal(links[0]!.href, '/#chat-top_alpha');
+  assert.equal(links[0]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(links[1]!.href, '/#chat-top_alpha/msg_beta');
+  assert.equal(links[1]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha/msg_beta');
+  assert.equal(links[2]!.href, '/#plans/plan_gamma');
+  assert.equal(links[2]!.find('span')[0]?.dataset.referenceLabel, 'plans/plan_gamma');
+  assert.equal(links[3]!.textContent, 'artifacts/rfc-控制台.md#L12');
+  assert.equal(links[4]!.textContent, 'guide/索引.md');
+  assert.equal(links[5]!.find('span')[0]?.dataset.referenceLabel, workDoc);
+  assert.equal(links[6]!.href, 'https://example.test/a_(b)?x=1&y=2');
+  assert.equal(links[6]!.target, '_blank');
+  assert.equal(links[6]!.rel, 'noopener noreferrer');
+  assert.equal(links[7]!.href, 'https://example.test/custom');
+  assert.equal(links[7]!.find('a').length, 1, 'must not nest bare links inside explicit link labels');
+
+  const p0Text = root.find('p')[0]!.children.filter((c) => typeof c === 'string').join('');
+  assert.equal(p0Text, '详见（）、、，以及 、、。');
+  const p1Text = root.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
+  assert.equal(p1Text, '外链 (). 以及 。');
+  assert.deepEqual(root.find('code').map((c) => c.textContent), [
+    '#chat-top_alpha',
+    'res:topic/top_docs/summary.md',
+    'https://example.test/code',
+  ]);
+  const p2Text = root.find('p')[2]!.children.filter((c) => typeof c === 'string').join('');
+  assert.match(p2Text, /res:topic\/top_docs\/\.\.\/secret\.md/);
 });

@@ -220,7 +220,16 @@ if (!standalone) {
 const draftOwner = canQuote ? window.parent : window;
 
 /* Render Markdown as text nodes and known elements. Local navigation uses the console bridge. */
-const mdTokens = /\\(?<escaped>[\\`*_[\]<>|$])|(?<ticks>`+)(?<code>[^`]+)\k<ticks>|(?<image>!?)\[(?<label>[^\]\n]+)\]\((?<href><[^>\n]+>|(?:[^\s()]|\([^\s()]*\))+)\)|(?<![\w$])\$(?<formula>[^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])|(?<lineBreak><br[ \t]*\/?>)|(?<marker>\*{1,3}|(?<!\w)_{1,3})(?=\S)(?<emphasis>.+?)(?<=\S)\k<marker>/g;
+const mdTokens = new RegExp([
+  '\\\\(?<escaped>[\\\\`*_\\[\\]<>|$])',
+  '(?<ticks>`+)(?<code>[^`]+)\\k<ticks>',
+  '(?<image>!?)(?:\\[(?<label>[^\\]\\n]+)\\]\\((?<href><[^>\\n]+>|(?:[^\\s()]|\\([^\\s()]*\\))+)\\))',
+  '(?<![\\w$])\\$(?<formula>[^\\s$](?:[^$]*?[^\\s$])?)\\$(?![\\w$])',
+  '(?<lineBreak><br[ \\t]*\\/?>)',
+  '(?<bare>' + MD_BARE_LINK_SOURCE + ')',
+  '(?<marker>\\*{1,3}|(?<!\\w)_{1,3})(?=\\S)(?<emphasis>.+?)(?<=\\S)\\k<marker>',
+].join('|'), 'g');
+const mdTokensInLink = /\\(?<escaped>[\\`*_[\]<>|$])|(?<ticks>`+)(?<code>[^`]+)\k<ticks>|(?<![\w$])\$(?<formula>[^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])|(?<lineBreak><br[ \t]*\/?>)|(?<marker>\*{1,3}|(?<!\w)_{1,3})(?=\S)(?<emphasis>.+?)(?<=\S)\k<marker>/g;
 const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
 const mdQuote = /^ {0,3}> ?/;
 const mdRule = /^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
@@ -276,7 +285,8 @@ function mdRelativeFile(address, resource) {
 }
 
 function mdResourceLink(address) {
-  const raw = /^res:(?:topic|ref)\//.test(address) ? address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : address;
+  const line = /^res:(?:topic|ref)\//.test(address) ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(address)?.[0] || '' : '';
+  const raw = line ? address.slice(0, -line.length) : address;
   const [kind, id, ...rest] = raw.split('/');
   if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return;
   if (!id || !/^[\w-]+$/.test(id) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return;
@@ -287,7 +297,11 @@ function mdResourceLink(address) {
   } catch { return; } // Malformed path escaping in the Markdown source.
   const topicId = kind === 'res:ref' ? topic : id;
   if (!topicId) return;
-  return { topicId, resource: [kind, id, ...parts.map(encodeURIComponent)].join('/') };
+  return {
+    topicId,
+    resource: [kind, id, ...parts.map(encodeURIComponent)].join('/'),
+    label: kind === 'res:work' ? '' : parts.join('/') + line,
+  };
 }
 
 function mdLink(parent, token, view) {
@@ -315,7 +329,8 @@ function mdLink(parent, token, view) {
   const reference = referenceLabelTarget(address, label);
   const link = element(parent, 'a');
   if (reference) element(link, 'span', referenceLabelFallback()).dataset.referenceLabel = reference;
-  else mdInline(link, label, view);
+  else if (file && file.label && label === address) { link.textContent = file.label; link.title = file.label; }
+  else mdInline(link, label, view, true);
   if (file) {
     if (!embedded) {
       link.href = '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
@@ -352,19 +367,28 @@ function mdLink(parent, token, view) {
   };
 }
 
-function mdInline(parent, text, view) {
+function mdInline(parent, text, view, inLink = false) {
   let at = 0;
-  for (const token of text.matchAll(mdTokens)) {
+  for (const token of text.matchAll(inLink ? mdTokensInLink : mdTokens)) {
     parent.append(text.slice(at, token.index));
-    const { escaped, code, href, formula, lineBreak, marker, emphasis } = token.groups;
+    const { escaped, code, href, bare, formula, lineBreak, marker, emphasis } = token.groups;
     if (escaped) parent.append(escaped);
     else if (code) element(parent, 'code', code);
     else if (formula) mdRich(parent, 'math', formula, token[0], true);
     else if (lineBreak) element(parent, 'br');
     else if (href) mdLink(parent, token, view);
+    else if (bare) {
+      const addr = mdTrimBareLink(bare);
+      if (addr) {
+        mdLink(parent, { 0: addr, groups: { image: '', label: addr, href: addr } }, view);
+        if (addr.length < bare.length) parent.append(bare.slice(addr.length));
+      } else {
+        parent.append(bare);
+      }
+    }
     else {
       const node = element(parent, marker.length === 1 ? 'em' : 'strong');
-      mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view);
+      mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view, inLink);
     }
     at = token.index + token[0].length;
   }

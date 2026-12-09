@@ -15260,3 +15260,92 @@ test('external message excerpts render safe Markdown without mentions, internal 
   assert.doesNotMatch(css, /\.msg-excerpt(?:\s*>\s*|\s+)blockquote\s*\{[^}]*white-space\s*:\s*pre-wrap/);
   assert.match(css, /\.msg-excerpt\s*>\s*blockquote\s*>\s*\.md\s*>\s*:last-child\s*\{\s*margin-bottom:\s*0;\s*\}/);
 });
+
+test('Markdown auto-links canonical bare references, resolves topic/work labels, trims punctuation, and keeps excerpts isolated', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
+  nav.run(`
+    defineI18n('zh', { host: { reference: { open: '查看引用' } } });
+    WHO_DATA.members = [{ id: 'mem_pollux', name: 'Pollux', handle: 'pollux', color: '#4c7ef3' }];
+    HL.topic = { id: 'top_here' };
+  `);
+  const show = (md: string) => nav.run('mdHtml(' + JSON.stringify(md) + ')') as string;
+
+  const bare = show([
+    '详见（#chat-top_1）、#chat-top_1/msg_2、#plans/plan_3，以及 res:topic/top_1/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L10、res:ref/ref_docs/guide/索引.md、res:work/top_1/wrk_42。',
+    '加粗 **#chat-top_1** 与外链 (https://example.com/_a_(b)/@pollux?x=1&y=2). 以及 <https://example.org/angle> 和 **https://example.net/bold**。',
+    '自定义 [控制台](#chat-top_1) [RFC 文档](res:topic/top_1/artifacts/rfc.md) [含 #chat-top_1 和 https://example.com](#plans/plan_3)。',
+    '字面量 `#chat-top_1` `#plans/plan_3` `res:topic/top_1/summary.md` `https://example.com/code` 与非法 res:topic/top_1/../secret.md。',
+  ].join('\n'));
+
+  assert.match(bare, /详见（<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a>）、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1\/msg_2" data-act="hlGo" data-a="chat-top_1\/msg_2"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1\/msg_2">查看引用<\/span><\/a>、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*><span data-own="reference-label" data-reference-label="plans\/plan_3">查看引用<\/span><\/a>，/);
+  assert.match(bare, /data-tip="artifacts\/rfc-控制台\.md">artifacts\/rfc-控制台\.md#L10<\/a>、/);
+  assert.match(bare, /data-tip="guide\/索引\.md">guide\/索引\.md<\/a>、/);
+  assert.match(bare, /<span data-own="reference-label" data-reference-label="res:work\/top_1\/wrk_42">查看引用<\/span><\/a>。/);
+  assert.match(bare, /<b><a class="pdl-inline-link" href="#chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a><\/b>/);
+  assert.match(bare, /\(<a class="md-ext" href="https:\/\/example\.com\/_a_\(b\)\/@pollux\?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/_a_\(b\)\/@pollux\?x=1&amp;y=2<\/a>\)\./);
+  assert.doesNotMatch(bare, /<i>a<\/i>|class="mention"/, 'underscores and @mentions inside bare URLs must not be decorated');
+  assert.match(bare, /&lt;<a class="md-ext" href="https:\/\/example\.org\/angle" target="_blank" rel="noopener noreferrer">https:\/\/example\.org\/angle<\/a>&gt;/);
+  assert.match(bare, /<b><a class="md-ext" href="https:\/\/example\.net\/bold" target="_blank" rel="noopener noreferrer">https:\/\/example\.net\/bold<\/a><\/b>/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*>控制台<\/a>/);
+  assert.match(bare, />RFC 文档<\/a>/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*>含 #chat-top_1 和 https:\/\/example\.com<\/a>/, 'must not create nested links inside explicit link labels');
+  assert.match(bare, /<code>#chat-top_1<\/code> <code>#plans\/plan_3<\/code> <code>res:topic\/top_1\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>/);
+  assert.match(bare, /与非法 res:topic\/top_1\/\.\.\/secret\.md。/);
+
+  // External excerpts auto-link bare http(s) URLs with plain mdWebLink (no md-ext) and keep internal refs inert.
+  const excerptHtml = nav.run(`PDL_COMPONENTS.messageExcerpt({
+    title: 'External',
+    text: 'Visit https://example.com/issue/3. Ignore #chat-top_1 #plans/plan_3 res:topic/top_1/a.md.'
+  })`) as string;
+  assert.match(excerptHtml, /<a href="https:\/\/example\.com\/issue\/3" target="_blank" rel="noopener noreferrer">https:\/\/example\.com\/issue\/3<\/a>\./);
+  assert.doesNotMatch(excerptHtml, /\bmd-ext\b|data-reference-label|data-act="hlGo"/);
+
+  // referenceLabelTarget supports pure topics and res:work (with encoding normalization), and trash/address.changed refresh them.
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', '#chat-top_1')"), 'chat-top_1');
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'top_1')"), 'chat-top_1');
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', 'chat-top_1')"), 'chat-top_1');
+  assert.equal(nav.run("referenceLabelTarget('#chat-top_1', '控制台')"), '');
+  assert.equal(nav.run("referenceLabelTarget('#trash', '#trash')"), '');
+  assert.equal(nav.run("referenceLabelTarget('res:work/top_1/commit:abc', 'res:work/top_1/commit:abc')"), 'res:work/top_1/commit%3Aabc');
+  assert.equal(nav.run("referenceLabelTarget('res:work/top_1/wrk_42', '自定义')"), '');
+
+  const refreshResult = await nav.run(`
+    (async () => {
+      const topicAddr = 'chat-top_live', workAddr = 'res:work/top_live/wrk_42', otherAddr = 'chat-top_other';
+      const store = { [topicAddr]: '旧主题名', [workAddr]: '旧产物名', [otherAddr]: '别的主题' };
+      const nodes = [topicAddr, workAddr, otherAddr].map((address) => ({ dataset: { referenceLabel: address }, textContent: '' }));
+      const requests = [], handlers = new Map();
+      referenceLabelsListen({ addEventListener(name, fn) { handlers.set(name, fn); } });
+      referenceLabelFallback = () => '查看引用';
+      document.querySelectorAll = () => nodes;
+      globalThis.fetch = async (_path, { body }) => {
+        const { addresses } = JSON.parse(body);
+        requests.push(addresses);
+        return { ok: true, json: async () => Object.fromEntries(addresses.filter((a) => a in store).map((a) => [a, store[a]])) };
+      };
+      await referenceLabelsIn(document);
+      store[topicAddr] = '新主题名';
+      handlers.get('address.changed')({ data: JSON.stringify({ addresses: [topicAddr] }) });
+      await referenceLabelsIn(document);
+      const afterRename = nodes.map((n) => n.textContent);
+      delete store[topicAddr];
+      delete store[workAddr];
+      handlers.get('topic.updated')({ data: JSON.stringify({ topic: { id: 'top_live', deletedAt: 1 }, trashChanged: ['top_live'] }) });
+      await referenceLabelsIn(document);
+      const afterTrash = nodes.map((n) => n.textContent);
+      return JSON.stringify({ requests, afterRename, afterTrash });
+    })()
+  `);
+  assert.deepEqual(JSON.parse(refreshResult as string), {
+    requests: [
+      ['chat-top_live', 'res:work/top_live/wrk_42', 'chat-top_other'],
+      ['chat-top_live'],
+      ['chat-top_live', 'res:work/top_live/wrk_42'],
+    ],
+    afterRename: ['新主题名', '旧产物名', '别的主题'],
+    afterTrash: ['查看引用', '查看引用', '别的主题'],
+  });
+});

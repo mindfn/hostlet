@@ -4,6 +4,52 @@ function mdEscape(text) {
   return text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 }
 function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
+/* Canonical bare links shared by console and document viewer: #chat-<topic>, #chat-<topic>/<msg>, #plans/<plan>, res:(topic|ref|work)/..., and http(s)://... */
+const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?|plans/[A-Za-z0-9_-]+)|(?<![A-Za-z0-9_/:])(?:https?://|res:(?:topic|ref|work)/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
+const MD_BARE_LINK_RE = new RegExp(MD_BARE_LINK_SOURCE, 'g');
+
+function mdTrimBareLink(raw) {
+  let value = raw;
+  while (value.length) {
+    const last = value[value.length - 1];
+    if (last === ';' && value.endsWith('&amp;')) break;
+    if (/[.,;:!?'"*~]/.test(last)) { value = value.slice(0, -1); continue; }
+    if (last === ')' || last === ']' || last === '}') {
+      const open = last === ')' ? '(' : last === ']' ? '[' : '{';
+      let opens = 0, closes = 0;
+      for (let i = 0; i < value.length; i++) {
+        if (value[i] === open) opens++;
+        else if (value[i] === last) closes++;
+      }
+      if (closes > opens) { value = value.slice(0, -1); continue; }
+    }
+    break;
+  }
+  return value;
+}
+
+function mdAutoLinks(s, ph, keep, render) {
+  const expand = function (x) { return x.replace(/\u0000(\d+)\u0000/g, function (_, idx) { return keep[+idx]; }); };
+  const parts = s.split(/(\u0000\d+\u0000)/);
+  let depth = 0;
+  return parts.map(function (part, i) {
+    if (i % 2) {
+      const html = keep[+part.slice(1, -1)] || '';
+      if (/^<(?:a|button)\b[^>]*>$/i.test(html)) depth++;
+      else if (/^<\/(?:a|button)>$/i.test(html) && depth > 0) depth--;
+      return part;
+    }
+    if (depth > 0 || !part) return part;
+    return part.replace(MD_BARE_LINK_RE, function (raw) {
+      const addr = mdTrimBareLink(raw);
+      if (!addr) return raw;
+      const link = render(addr, addr, ph, keep);
+      if (!link) return raw;
+      return ph(expand(link)) + raw.slice(addr.length);
+    });
+  }).join('');
+}
+
 function mdTextInline(t, options, tokens) {
   const keep = [], ph = function (x) { keep.push(x); return '\u0000' + (keep.length - 1) + '\u0000'; };
   let s = mdEscape(t.replace(tokens?.pattern || /`([^`]+)`/g, function (mark, code) {
@@ -14,7 +60,9 @@ function mdTextInline(t, options, tokens) {
     return ph(tokens.render(mark));
   }));
   if (options.rich) s = s.replace(/(^|[^\w$])\$([^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])/g, function (m, p, c) { return p + ph(options.rich('math', mdUnesc(c), true)); });   /* 行内公式 $…$（不跨行；$5 这类价格不是公式：结尾不能紧跟空格或字母） */
-  s = mdTextLinks(s, ph, keep, options.link || mdWebLink);
+  const linkRender = options.link || mdWebLink;
+  s = mdTextLinks(s, ph, keep, linkRender);
+  s = mdAutoLinks(s, ph, keep, linkRender);
   s = s.replace(/\*\*([^*]+?)\*\*/g, '<b>$1</b>').replace(/(^|[^\w])__([^_]+?)__(?!\w)/g, '$1<b>$2</b>')
     .replace(/(^|[^\w*])\*(?![\s*])([^*]+?)\*(?![\w*])/g, '$1<i>$2</i>').replace(/(^|[^\w])_(?![\s_])([^_]+?)_(?!\w)/g, '$1<i>$2</i>');
   if (options.decorate) s = options.decorate(s);

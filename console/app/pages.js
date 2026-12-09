@@ -36,7 +36,8 @@ MD_REF.anchor = function (href) {
 };
 /* Canonical resource links (res:topic/..., res:ref/..., res:work/...) open in the workbench viewer via selection source navigation. */
 function hlParseResourceLink(href) {
-  const raw = /^res:(?:topic|ref)\//.test(href) ? href.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '') : href;
+  const line = /^res:(?:topic|ref)\//.test(href) ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(href)?.[0] || '' : '';
+  const raw = line ? href.slice(0, -line.length) : href;
   const parts = raw.split('/'), kind = parts[0], owner = parts[1], rest = parts.slice(2);
   if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return null;
   if (!owner || !/^[\w-]+$/.test(owner) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return null;
@@ -46,10 +47,12 @@ function hlParseResourceLink(href) {
     if (decoded.some(function (part) { return !part || /[/\\\0]/.test(part) || part === '.' || part === '..'; })) return null;
   } catch (e) { return null; }
   const resource = [kind, owner].concat(decoded.map(encodeURIComponent)).join('/');
+  const path = decoded.join('/');
   return {
     kind: kind.slice(4),
     topicId: kind === 'res:ref' ? (HL.topic?.id || '') : owner,
-    path: decoded.join('/'),
+    path: path,
+    label: kind === 'res:work' ? '' : path + line,
     resource: resource,
   };
 }
@@ -58,9 +61,9 @@ MD_REF.link = function (href) {
   if (!parsed) return null;
   if (parsed.topicId) {
     const addr = hlSelectionAddress(parsed.topicId, { resource: parsed.resource });
-    return { href: addr, act: 'hlGo', args: { a: addr.slice(1) }, tip: parsed.path || parsed.resource };
+    return { href: addr, act: 'hlGo', args: { a: addr.slice(1) }, tip: parsed.path || parsed.resource, label: parsed.label };
   }
-  return { act: 'hlResourceOpen', args: { resource: parsed.resource }, tip: parsed.path || parsed.resource };
+  return { act: 'hlResourceOpen', args: { resource: parsed.resource }, tip: parsed.path || parsed.resource, label: parsed.label };
 };
 A.hlResourceOpen = function (d) {
   if (!d.resource) return;

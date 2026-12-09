@@ -6,15 +6,26 @@ let referenceLabelQueue = [];
 let referenceLabelFallback = () => '…';
 
 function referenceLabelTarget(href, text) {
+  const label = text.trim().replace(/^`([^`]+)`$/, '$1');
+  if (href.startsWith('res:work/')) {
+    const work = /^res:work\/([\w-]+)\/([^/?#\s]+)$/.exec(href);
+    if (!work) return '';
+    let decoded;
+    try { decoded = decodeURIComponent(work[2]); } catch { return ''; }
+    if (!decoded || /[/\\\0]/.test(decoded) || decoded === '.' || decoded === '..') return '';
+    const canonical = 'res:work/' + work[1] + '/' + encodeURIComponent(decoded);
+    return label === work[2] || label === decoded || label === href || label === canonical ? canonical : '';
+  }
   let fragment = href;
   if (!href.startsWith('#')) {
     const url = URL.parse(href);
     if (!url || url.origin !== location.origin || url.pathname !== '/' || url.search) return '';
     fragment = url.hash;
   }
-  const match = /^#([\w-]+\/([^/?#\s]+))(?:\?source=[\w.%~-]+)?$/.exec(fragment);
-  const label = text.trim().replace(/^`([^`]+)`$/, '$1');
-  return match && (label === match[2] || label === fragment || label === href) ? match[1] : '';
+  const item = /^#([\w-]+\/([^/?#\s]+))(?:\?source=[\w.%~-]+)?$/.exec(fragment);
+  if (item) return label === item[2] || label === item[1] || label === fragment || label === href ? item[1] : '';
+  const topic = /^#(chat-([^/?#\s]+))$/.exec(fragment);
+  return topic && (label === topic[2] || label === topic[1] || label === fragment || label === href) ? topic[1] : '';
 }
 
 function referenceLabelFlush() {
@@ -107,8 +118,13 @@ function referenceLabelsListen(stream) {
   });
   on('topic.updated', ({ topic, trashChanged }) => {
     if (!trashChanged) return;
-    const chats = new Set(trashChanged.map((id) => 'chat-' + id));
-    referenceLabelsRefresh((href) => chats.has(href.split('/', 1)[0]), topic.deletedAt !== null);
+    const ids = new Set(trashChanged);
+    referenceLabelsRefresh((href) => {
+      const chat = /^chat-([^/?]+)/.exec(href);
+      if (chat) return ids.has(chat[1]);
+      const work = /^res:work\/([^/?]+)\//.exec(href);
+      return !!work && ids.has(work[1]);
+    }, topic.deletedAt !== null);
   });
   let connected = false;
   stream.addEventListener('open', () => {

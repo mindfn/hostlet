@@ -466,29 +466,44 @@ test('a batch of reference labels follows message visibility and includes closed
     topic: second.id, title: 'Approve <new> design', doc: { resource: `res:topic/${second.id}/summary.md` },
   }) as { id: string };
   await entry.invoke('plans.set', { id: plan.id, state: 'done' });
+  const work = await entry.invoke('works.add', { id: first.id, title: 'Design note', text: 'Key findings' }) as { resource: string };
   const ref = (message: Message) => address.message(message.topicId, message.id);
+  const topicRef = address.topic(first.id);
   const planRef = address.item('plans', plan.id);
   const other = address.message(second.id, original.id);
-  const addresses = [ref(original), ref(sourceOnly), ref(onlyForAnn), ref(onlyForOwner), ref(deleted), planRef, other, 'plans/plan_missing', ref(original)];
+  const addresses = [topicRef, ref(original), ref(sourceOnly), ref(onlyForAnn), ref(onlyForOwner), ref(deleted), planRef, work.resource, other, 'plans/plan_missing', 'chat-top_missing', ref(original)];
   const labels = () => json<Record<string, string>>(t, '/api/console/reference-labels', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ addresses }),
   });
 
   assert.deepEqual(await labels(), {
+    [topicRef]: 'Original review',
     [ref(original)]: 'Review the design and dispatch',
     [ref(sourceOnly)]: 'Ann · Original review',
     [ref(onlyForOwner)]: 'Only the owner sees this',
     [planRef]: 'Approve <new> design',
+    [work.resource]: 'Design note',
   });
   const memberLabels = await t.host.runtime.serial('address.labels', { addresses: new Set(addresses), memberId: member.id });
   assert.deepEqual(Object.assign({}, ...memberLabels), {
+    [topicRef]: 'Original review',
     [ref(original)]: 'Review the design and dispatch',
     [ref(sourceOnly)]: 'Ann · Original review',
     [ref(onlyForAnn)]: 'Only Ann sees this',
     [planRef]: 'Approve <new> design',
+    [work.resource]: 'Design note',
   });
+  const changedAddresses: string[][] = [];
+  t.host.runtime._listen('address.changed', (event) => {
+    changedAddresses.push((event as { addresses: string[] }).addresses);
+  });
+  t.topics.update(first.id, { title: 'Renamed review' });
+  assert.deepEqual(changedAddresses, [[topicRef]]);
+  assert.equal((await labels())[topicRef], 'Renamed review');
   t.topics.archive(first.id);
+  assert.equal((await labels())[topicRef], 'Renamed review');
   assert.equal((await labels())[ref(original)], 'Review the design and dispatch');
+  assert.equal((await labels())[work.resource], 'Design note');
   t.topics.remove(first.id);
   assert.deepEqual(await labels(), { [planRef]: 'Approve <new> design' });
   await entry.invoke('plans.set', { id: plan.id, state: 'dropped', title: 'Review archived', why: 'superseded' });
