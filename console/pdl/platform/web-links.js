@@ -1,8 +1,13 @@
 'use strict';
 const WEB_LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
 
+/* The desktop shell's bridge (its preload): its pages are this machine's console, on hostlet://app. */
+function webDesktop() {
+  return window.top === window && typeof window.hostletDesktop === 'object' && window.hostletDesktop ? window.hostletDesktop : null;
+}
+
 function webLocalConsole() {
-  return window.top === window && WEB_LOOPBACK.has(location.hostname);
+  return window.top === window && (WEB_LOOPBACK.has(location.hostname) || !!webDesktop());
 }
 
 function webPreviewAddress(input) {
@@ -34,8 +39,8 @@ async function webOpenExternal(url) {
   const response = await fetch('/api/console/browser/open', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url: url.href }),
   });
-  if (!response.ok) {
-    const data = await response.json();
-    throw Object.assign(new Error(data.error), { i18n: data.i18n });
-  }
+  const data = await response.json();
+  if (!response.ok) throw Object.assign(new Error(data.error), { i18n: data.i18n });
+  /* The owner chose the built-in browser: the host leaves the opening to the shell. */
+  if (data && data.open === 'builtin' && webDesktop()) await webDesktop().openView(url.href);
 }

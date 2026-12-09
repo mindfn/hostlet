@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+  :root { color-scheme: light dark; font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  body { margin: 0; height: 44px; display: flex; align-items: center; gap: 6px; padding: 0 10px; box-sizing: border-box;
+         background: Canvas; border-bottom: 1px solid color-mix(in srgb, CanvasText 15%, transparent); }
+  button { border: 0; background: transparent; color: inherit; font-size: 16px; width: 30px; height: 30px; border-radius: 6px; cursor: pointer; }
+  button:hover:not(:disabled) { background: color-mix(in srgb, CanvasText 10%, transparent); }
+  button:disabled { opacity: .35; cursor: default; }
+  input { flex: 1; height: 28px; border-radius: 6px; border: 1px solid color-mix(in srgb, CanvasText 20%, transparent);
+          padding: 0 10px; background: color-mix(in srgb, CanvasText 4%, Canvas); color: inherit; font: inherit; }
+  #external { width: auto; font-size: 12px; padding: 0 10px; }
+</style>
+</head>
+<body>
+<button id="back" title="Back" disabled>‹</button>
+<button id="forward" title="Forward" disabled>›</button>
+<button id="reload" title="Reload">↻</button>
+<input id="address" spellcheck="false" autocomplete="off">
+<button id="external" title="Open in system browser">↗ System browser</button>
+<script>
+  const $ = (id) => document.getElementById(id);
+  for (const name of ['back', 'forward', 'reload', 'external']) $(name).onclick = () => browserBar.command(name);
+  $('address').onkeydown = (event) => { if (event.key === 'Enter') browserBar.command('go', $('address').value); };
+  browserBar.onState((state) => {
+    if (document.activeElement !== $('address')) $('address').value = state.url;
+    $('back').disabled = !state.back;
+    $('forward').disabled = !state.forward;
+    $('reload').textContent = state.loading ? '×' : '↻';
+    document.title = state.title || state.url;
+  });
+</script>
+</body>
+</html>

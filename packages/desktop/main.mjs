@@ -1,0 +1,284 @@
+// The Hostlet desktop shell. It starts the host on a local socket (no TCP port: no browser can reach it), shows the
+// console from hostlet://app through that socket, and opens external links in its own browser window when the owner
+// chose the built-in browser. Only Electron's standard APIs; nothing of the host is imported here.
+import { app, BaseWindow, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { request } from 'node:http';
+import { connect } from 'node:net';
+import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const ORIGIN = 'hostlet://app';
+const SMOKE = process.env.HOSTLET_DESKTOP_SMOKE === '1';
+/** The host's package: next to the app when packaged, the repository when run from source. */
+const HOSTLET_ROOT = process.env.HOSTLET_ROOT ?? (app.isPackaged ? join(process.resourcesPath, 'hostlet') : join(HERE, '..', '..'));
+/** Node 24 for the host: the one packaged with the app, or the one that ran `npm start`. */
+const NODE = process.env.HOSTLET_NODE
+  ?? (app.isPackaged ? join(process.resourcesPath, 'node', process.platform === 'win32' ? 'node.exe' : join('bin', 'node')) : process.env.npm_node_execpath ?? 'node');
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'hostlet', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } },
+]);
+
+// A smoke run (CI, review) keeps everything in a throwaway place and never shows a window.
+if (SMOKE && process.env.HOSTLET_DESKTOP_DATA) app.setPath('userData', process.env.HOSTLET_DESKTOP_DATA);
+if (!app.requestSingleInstanceLock()) app.quit();
+
+let socket = '';
+let host;
+let quitting = false;
+let mainWindow;
+let browserWindow;
+let browserPage;
+let browserBar;
+let tray;
+
+/** One private directory for the socket (the host refuses anything else). Holding the single-instance lock, a socket
+ * left there by a run that did not stop is ours to clear. */
+function prepareSocket() {
+  const dir = join(app.getPath('userData'), 'run');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const path = join(dir, 'host.sock');
+  rmSync(path, { force: true });
+  return path;
+}
+
+function startHost() {
+  const env = { ...process.env, HOSTLET_LISTEN: socket };
+  // Run from source, the shell keeps its own home: ~/.hostlet may already be served by a host started from a terminal.
+  if (!app.isPackaged && !env.HOSTLET_HOME) env.HOSTLET_HOME = join(app.getPath('userData'), 'home');
+  delete env.HOSTLET_HOST;
+  delete env.HOSTLET_PORT;
+  delete env.ELECTRON_RUN_AS_NODE;
+  // bin/hostlet.js keeps the host running and starts it again when it asks to be (`host.restart`).
+  host = spawn(NODE, [join(HOSTLET_ROOT, 'bin', 'hostlet.js')], { env, stdio: ['ignore', 'inherit', 'inherit'] });
+  host.once('error', (error) => fail(`Could not start hostlet with ${NODE}: ${error.message}`));
+  host.once('exit', (code, signal) => {
+    host = undefined;
+    if (!quitting) fail(`hostlet stopped (${signal ?? `exit code ${code}`}).`);
+  });
+}
+
+function fail(text) {
+  console.error(`[desktop] ${text}`);
+  if (SMOKE) { process.exitCode = 1; return void app.quit(); }
+  dialog.showErrorBox('Hostlet', text);
+  app.quit();
+}
+
+/** Ready when the socket answers. The first start of a home can take a while (database, plugins). */
+async function untilListening(timeoutMs = 120_000) {
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    if (!host) throw new Error('hostlet stopped while starting');
+    const ok = await new Promise((resolve) => {
+      const probe = connect(socket);
+      probe.once('connect', () => { probe.destroy(); resolve(true); });
+      probe.once('error', () => resolve(false));
+    });
+    if (ok) return;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw new Error('hostlet did not start in time');
+}
+
+/** hostlet://app/<path> → the same request to the host over its socket, answered as a stream (server-sent events too). */
+async function forward(req) {
+  const url = new URL(req.url);
+  const headers = Object.fromEntries(req.headers);
+  headers.host = 'app';
+  const body = req.body && req.method !== 'GET' && req.method !== 'HEAD' ? Readable.fromWeb(req.body) : undefined;
+  return new Promise((resolve) => {
+    const out = request({ socketPath: socket, method: req.method, path: url.pathname + url.search, headers }, (res) => {
+      const answer = new Headers();
+      for (const [name, value] of Object.entries(res.headers)) {
+        for (const one of Array.isArray(value) ? value : [value]) if (one !== undefined) answer.append(name, one);
+      }
+      const empty = req.method === 'HEAD' || res.statusCode === 204 || res.statusCode === 304;
+      resolve(new Response(empty ? null : Readable.toWeb(res), { status: res.statusCode, statusText: res.statusMessage, headers: answer }));
+    });
+    out.once('error', (error) => resolve(new Response(`hostlet is not reachable: ${error.message}`, { status: 502 })));
+    if (body) body.pipe(out);
+    else out.end();
+  });
+}
+
+// (Node's URL gives a custom scheme an opaque origin, so compare scheme and host.)
+const isHostPage = (address) => { try { const u = new URL(address); return u.protocol === 'hostlet:' && u.host === 'app'; } catch { return false; } };
+const isWeb = (address) => { try { return /^https?:$/.test(new URL(address).protocol); } catch { return false; } };
+
+/** Pages of the host stay in its windows; anything else leaves through the system browser. */
+function guard(contents) {
+  contents.on('will-navigate', (event, address) => {
+    if (isHostPage(address)) return;
+    event.preventDefault();
+    if (isWeb(address)) void shell.openExternal(address);
+  });
+  contents.setWindowOpenHandler(({ url }) => {
+    if (isHostPage(url)) return { action: 'allow', overrideBrowserWindowOptions: { webPreferences: consolePreferences() } };
+    if (isWeb(url)) void shell.openExternal(url);
+    return { action: 'deny' };
+  });
+}
+
+function consolePreferences() {
+  return { preload: join(HERE, 'preload.cjs'), contextIsolation: true, sandbox: true, nodeIntegration: false };
+}
+
+function openConsole() {
+  if (mainWindow) { mainWindow.show(); mainWindow.focus(); return; }
+  mainWindow = new BrowserWindow({ width: 1440, height: 920, show: !SMOKE, title: 'Hostlet', webPreferences: consolePreferences() });
+  guard(mainWindow.webContents);
+  mainWindow.webContents.on('did-create-window', (child) => guard(child.webContents));
+  // Closing the window keeps the host running; quitting from the tray or the menu stops it.
+  mainWindow.on('close', (event) => {
+    if (quitting) return;
+    event.preventDefault();
+    mainWindow.hide();
+  });
+  mainWindow.on('closed', () => { mainWindow = undefined; });
+  void mainWindow.loadURL(`${ORIGIN}/`);
+}
+
+/** The built-in browser: one window, a toolbar view and the page view, the page in its own persistent session so
+ * that logins are kept and never mix with the console's. Response headers are left as the sites send them. */
+function openView(address) {
+  if (!isWeb(address)) return;
+  if (!browserWindow) {
+    browserWindow = new BaseWindow({ width: 1280, height: 860, title: 'Hostlet', show: !SMOKE });
+    const toolbar = new WebContentsView({ webPreferences: { preload: join(HERE, 'browser', 'toolbar-preload.cjs'), contextIsolation: true, sandbox: true } });
+    const page = new WebContentsView({ webPreferences: { partition: 'persist:browser', contextIsolation: true, sandbox: true } });
+    browserWindow.contentView.addChildView(toolbar);
+    browserWindow.contentView.addChildView(page);
+    const BAR = 44;
+    const layout = () => {
+      const { width, height } = browserWindow.getContentBounds();
+      toolbar.setBounds({ x: 0, y: 0, width, height: BAR });
+      page.setBounds({ x: 0, y: BAR, width, height: Math.max(0, height - BAR) });
+    };
+    layout();
+    browserWindow.on('resize', layout);
+    const contents = page.webContents;
+    const state = () => toolbar.webContents.send('browser:state', {
+      url: contents.getURL(), title: contents.getTitle(), loading: contents.isLoading(),
+      back: contents.navigationHistory.canGoBack(), forward: contents.navigationHistory.canGoForward(),
+    });
+    for (const event of ['did-navigate', 'did-navigate-in-page', 'page-title-updated', 'did-start-loading', 'did-stop-loading']) contents.on(event, state);
+    // Pop-ups (sign-in windows) keep the page's session.
+    contents.setWindowOpenHandler(({ url }) => isWeb(url) ? { action: 'allow' } : { action: 'deny' });
+    browserPage = contents;
+    browserBar = toolbar.webContents;
+    browserWindow.on('closed', () => { browserWindow = browserPage = browserBar = undefined; });
+    void toolbar.webContents.loadFile(join(HERE, 'browser', 'toolbar.html'));
+  }
+  void browserPage.loadURL(address);
+  browserWindow.show();
+  browserWindow.focus();
+}
+
+ipcMain.handle('desktop:open-view', (event, address) => {
+  if (!isHostPage(event.senderFrame?.url ?? '')) return;
+  openView(String(address));
+});
+ipcMain.on('browser:command', (event, command, value) => {
+  if (!browserPage || event.sender !== browserBar) return;
+  const contents = browserPage;
+  if (command === 'back') contents.navigationHistory.goBack();
+  else if (command === 'forward') contents.navigationHistory.goForward();
+  else if (command === 'reload') { if (contents.isLoading()) contents.stop(); else contents.reload(); }
+  else if (command === 'go') {
+    const text = String(value ?? '').trim();
+    const address = /^[a-z]+:\/\//i.test(text) ? text : `https://${text}`;
+    if (isWeb(address)) void contents.loadURL(address);
+  } else if (command === 'external' && isWeb(contents.getURL())) void shell.openExternal(contents.getURL());
+});
+
+function makeTray() {
+  const icon = nativeImage.createFromPath(join(HOSTLET_ROOT, 'console', 'apple-touch-icon.png')).resize({ width: 16, height: 16 });
+  tray = new Tray(icon);
+  tray.setToolTip('Hostlet');
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: 'Open Hostlet', click: openConsole },
+    { type: 'separator' },
+    { label: 'Quit Hostlet', click: () => app.quit() },
+  ]));
+  tray.on('click', openConsole);
+}
+
+/** Stop the host before leaving; bin/hostlet.js passes the signal on and the host stops its members cleanly. */
+app.on('before-quit', (event) => {
+  if (quitting && !host) return;
+  quitting = true;
+  if (!host) return;
+  event.preventDefault();
+  const running = host;
+  const force = setTimeout(() => running.kill('SIGKILL'), 15_000);
+  running.once('exit', () => { clearTimeout(force); app.quit(); });
+  running.kill('SIGTERM');
+});
+// A smoke run reports through its exit code, once the host is gone.
+app.on('will-quit', () => { if (SMOKE) app.exit(process.exitCode ?? 0); });
+app.on('second-instance', openConsole);
+app.on('activate', openConsole);
+app.on('window-all-closed', () => { /* stays in the tray */ });
+
+async function smoke() {
+  // Load the console hidden and check from the page: reads, an owner change, the event stream and the bridge work
+  // through the socket; a page of another origin in a frame cannot change the host; the built-in browser opens.
+  const { createServer } = await import('node:http');
+  const other = createServer((_req, res) => res.end(`<script>fetch('${ORIGIN}/api/console/browser', { method: 'PUT', mode: 'no-cors', body: '{"browser":"system"}' }).finally(() => { document.title = 'sent'; });</script>`));
+  await new Promise((resolve) => other.listen(0, '127.0.0.1', resolve));
+  const otherUrl = `http://127.0.0.1:${other.address().port}/`;
+  await new Promise((resolve) => mainWindow.webContents.once('did-finish-load', resolve));
+  const result = await mainWindow.webContents.executeJavaScript(`(async () => {
+    const json = { 'content-type': 'application/json' };
+    const about = await fetch('/api/openapi.json').then((r) => r.status);
+    const change = await fetch('/api/console/browser', { method: 'PUT', headers: json, body: JSON.stringify({ browser: 'builtin' }) }).then((r) => r.status);
+    const open = await fetch('/api/console/browser/open', { method: 'POST', headers: json, body: JSON.stringify({ url: 'https://example.com/' }) }).then((r) => r.json());
+    const events = await new Promise((resolve) => { const s = new EventSource('/api/events'); s.onopen = () => { s.close(); resolve('open'); }; s.onerror = () => { s.close(); resolve('error'); }; });
+    await new Promise((resolve) => { const f = document.createElement('iframe'); f.src = ${JSON.stringify(otherUrl)}; f.onload = () => setTimeout(resolve, 1000); document.body.appendChild(f); });
+    const after = await fetch('/api/console/browser/options', { method: 'POST' }).then((r) => r.json());
+    await window.hostletDesktop.openView(${JSON.stringify(otherUrl)});
+    return { title: document.title, bridge: typeof window.hostletDesktop, local: webLocalConsole(), about, change, open, events, crossOriginKept: after.value };
+  })()`);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  result.builtinBrowser = browserPage?.getURL() ?? null;
+  // The host (bin/hostlet.js and the host it keeps) listens on no TCP port.
+  const { execFileSync } = await import('node:child_process');
+  const run = (command, args) => { try { return execFileSync(command, args, { encoding: 'utf8' }).trim(); } catch { return ''; } };
+  const pids = [String(host.pid), ...run('pgrep', ['-P', String(host.pid)]).split('\n').filter(Boolean)];
+  result.hostProcesses = pids.length;
+  result.tcpListening = run('lsof', ['-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', pids.join(',')]);
+  other.close();
+  console.log(`[desktop] smoke ${JSON.stringify(result)}`);
+  const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
+    && result.bridge === 'object' && result.local === true && result.crossOriginKept === 'builtin' && result.builtinBrowser === otherUrl && result.hostProcesses === 2 && result.tcpListening === '';
+  process.exitCode = ok ? 0 : 1;
+  app.quit();
+}
+
+app.whenReady().then(async () => {
+  if (SMOKE && process.platform === 'darwin') app.dock?.hide();
+  socket = prepareSocket();
+  // Requests to a custom scheme reach the handler without an Origin, whoever sent them: a page in a preview frame
+  // could post to the host as if it were the console. The shell knows the frame that asked and says so, and the host
+  // keeps taking changes only from its own origin, as it does from a browser.
+  session.defaultSession.webRequest.onBeforeSendHeaders({ urls: ['hostlet://*/*'] }, (details, done) => {
+    const headers = { ...details.requestHeaders };
+    for (const name of Object.keys(headers)) if (name.toLowerCase() === 'origin') delete headers[name];
+    const origin = details.frame?.origin;
+    if (origin) headers.Origin = origin;
+    done({ requestHeaders: headers });
+  });
+  protocol.handle('hostlet', forward);
+  startHost();
+  try { await untilListening(); }
+  catch (error) { return fail(error.message); }
+  if (!SMOKE) makeTray();
+  openConsole();
+  if (SMOKE) await smoke();
+});

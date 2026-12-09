@@ -4,6 +4,8 @@ import type { Browser, ConfigField, Ctx, Disposer, ExternalPluginContext } from 
 
 const SETTING = 'browser';
 const SYSTEM = 'system';
+/** The desktop shell's own browser window. It exists only when the shell started the host, on its local socket. */
+const BUILTIN = 'builtin';
 const PATH = '/api/console/browser';
 
 async function discover(): Promise<Map<string, Browser>> {
@@ -22,19 +24,23 @@ export function registerBrowserOpening(ctx: Ctx, config: ExternalPluginContext['
   const language = ctx.get('i18n');
   ctx.effect(language.register('host', {
     zh: {
-      config: { browser_system: '跟随系统' },
+      config: { browser_system: '跟随系统', browser_builtin: '内置浏览器' },
       err: { browserUrl: '浏览器地址需要是 HTTP 或 HTTPS。', browserOpen: '打不开浏览器。', browserUnavailable: '这个浏览器已不在可选列表里。' },
     },
     en: {
-      config: { browser_system: 'Follow system default' },
+      config: { browser_system: 'Follow system default', browser_builtin: 'Built-in browser' },
       err: { browserUrl: 'A browser address must use HTTP or HTTPS.', browserOpen: 'Could not open the browser.', browserUnavailable: 'This browser is no longer available.' },
     },
   }));
   const entry = ctx.get('entry');
+  const builtin = !!entry.socket;
   const systemOption = {
     value: SYSTEM,
     label: { default: '跟随系统', translations: { zh: '跟随系统', en: 'Follow system default' } },
   };
+  const builtinOptions = builtin
+    ? [{ value: BUILTIN, label: { default: '内置浏览器', translations: { zh: '内置浏览器', en: 'Built-in browser' } } }]
+    : [];
   let disposeDecl: Disposer | undefined;
   let declaredKey = '';
   const browserField = (browsers: Browser[]): ConfigField => ({
@@ -48,7 +54,7 @@ export function registerBrowserOpening(ctx: Ctx, config: ExternalPluginContext['
     default: SYSTEM,
     hidden: true, // The local console renders this device-specific preference in General.
     managedBy: 'console.browser_set',
-    options: [systemOption, ...browsers.map(({ id, label }) => ({ value: id, label }))],
+    options: [systemOption, ...builtinOptions, ...browsers.map(({ id, label }) => ({ value: id, label }))],
   });
   const syncDeclaration = (available: Map<string, Browser>) => {
     const browsers = [...available.values()].sort((a, b) => a.label.localeCompare(b.label));
@@ -75,9 +81,13 @@ export function registerBrowserOpening(ctx: Ctx, config: ExternalPluginContext['
     async run() {
       const available = await (catalogue = discoverAndSync());
       const selected = config.get(SETTING);
-      const value = typeof selected === 'string' && available.has(selected) ? selected : SYSTEM;
+      const value = typeof selected === 'string' && (available.has(selected) || (builtin && selected === BUILTIN)) ? selected : SYSTEM;
       const browsers = [...available.values()].sort((a, b) => a.label.localeCompare(b.label));
-      return { value, options: [[SYSTEM, language.t('host.config.browser_system')], ...browsers.map(({ id, label }) => [id, label])] };
+      return { value, options: [
+        [SYSTEM, language.t('host.config.browser_system')],
+        ...(builtin ? [[BUILTIN, language.t('host.config.browser_builtin')]] : []),
+        ...browsers.map(({ id, label }) => [id, label]),
+      ] };
     },
   }));
   ctx.effect(entry.op({
@@ -85,7 +95,7 @@ export function registerBrowserOpening(ctx: Ctx, config: ExternalPluginContext['
     input: object({ browser: { type: 'string' } }, ['browser']),
     http: ['PUT', PATH], localPage: true,
     async run({ browser }) {
-      if (browser !== SYSTEM && !(await installed()).has(browser)) {
+      if (browser !== SYSTEM && !(builtin && browser === BUILTIN) && !(await installed()).has(browser)) {
         throw new HttpError(400, language.t('host.err.browserUnavailable'), undefined, ltext('host.err.browserUnavailable'));
       }
       config.set(SETTING, browser === SYSTEM ? null : browser);
@@ -93,7 +103,7 @@ export function registerBrowserOpening(ctx: Ctx, config: ExternalPluginContext['
   }));
   ctx.effect(entry.op({
     name: 'console.open_browser',
-    about: '从本机控制台在浏览器中打开 HTTP 或 HTTPS 地址。',
+    about: '从本机控制台在浏览器中打开 HTTP 或 HTTPS 地址。选了内置浏览器时返回 { open: "builtin" }，由桌面壳打开。',
     input: object({ url: { type: 'string' } }, ['url']),
     http: ['POST', PATH + '/open'],
     localPage: true,
@@ -104,6 +114,8 @@ export function registerBrowserOpening(ctx: Ctx, config: ExternalPluginContext['
         throw new HttpError(400, language.t('host.err.browserUrl'), undefined, ltext('host.err.browserUrl'));
       }
       const choice = config.get(SETTING);
+      // The shell opens it in its own window: tell the page so; anywhere else the choice falls back to the system.
+      if (builtin && choice === BUILTIN) return { open: BUILTIN };
       const browser = typeof choice === 'string' && choice !== SYSTEM ? (await installed()).get(choice) : undefined;
       try {
         await openBrowser(address, browser?.target);

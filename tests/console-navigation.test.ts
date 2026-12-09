@@ -3339,7 +3339,7 @@ test('web links hand off external URLs, send loopback services to Preview and se
     window.top = window;
     navigator.userActivation = { isActive: true };
     window.open = (url, target) => opens.push(['tab', url, target]);
-    globalThis.fetch = async (path, {method, body}) => { opens.push([method, path, JSON.parse(body).url]); return {ok: true}; };
+    globalThis.fetch = async (path, {method, body}) => { opens.push([method, path, JSON.parse(body).url]); return {ok: true, json: async () => ({ ok: true })}; };
     hlResourceProvider = () => ({
       openPreview: (url) => { opens.push(['preview', url]); return 'preview:0'; },
       openPath: (path) => opens.push(['file', path]),
@@ -3355,6 +3355,29 @@ test('web links hand off external URLs, send loopback services to Preview and se
     ['file', '/p/top_here/0/page.html'],
     ['POST', '/api/console/browser/open', 'https://example.invalid/agent'],
     ['tab', 'https://example.invalid/remote', '_blank'],
+  ]);
+});
+
+test('on the desktop shell a link goes to its built-in browser only when the host says so', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const opens = [];
+    location.hostname = 'app';
+    window.top = window;
+    navigator.userActivation = { isActive: true };
+    window.open = (url) => opens.push(['tab', url]);
+    window.hostletDesktop = { openView: async (url) => { opens.push(['view', url]); } };
+    let answer = { open: 'builtin' };
+    globalThis.fetch = async (path, {method, body}) => { opens.push([method, path, JSON.parse(body).url]); return {ok: true, json: async () => answer}; };
+    globalThis.setAnswer = (next) => { answer = next; };
+  `);
+  assert.equal(nav.run('webLocalConsole()'), true);
+  await nav.run("webOpenExternal(new URL('https://example.invalid/a'))");
+  await nav.run("setAnswer({ ok: true }); webOpenExternal(new URL('https://example.invalid/b'))");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(opens)')), [
+    ['POST', '/api/console/browser/open', 'https://example.invalid/a'],
+    ['view', 'https://example.invalid/a'],
+    ['POST', '/api/console/browser/open', 'https://example.invalid/b'],
   ]);
 });
 

@@ -3,7 +3,7 @@ import childProcess from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { plainFetch, testHost } from './helpers.ts';
+import { plainFetch, testDirectory, testHost } from './helpers.ts';
 
 test('browser opening accepts only HTTP(S) from the same-origin loopback console', async () => {
   const t = await testHost();
@@ -64,4 +64,24 @@ test('macOS presents registered browser names and launches the stored choice wit
     assert.equal((await open()).status, 200);
     assert.deepEqual(calls.pop(), { command: '/usr/bin/open', args: [url] });
     await t.close();
+  });
+
+test('the built-in browser is a choice only on the desktop shell\'s local socket, where opening is left to the shell',
+  { skip: process.platform === 'win32' }, async (suite) => {
+    const previous = process.env.HOSTLET_LISTEN;
+    suite.after(() => { if (previous === undefined) delete process.env.HOSTLET_LISTEN; else process.env.HOSTLET_LISTEN = previous; });
+    const url = 'https://example.invalid/';
+
+    process.env.HOSTLET_LISTEN = join(testDirectory('sock-'), 'h.sock');
+    const shell = await testHost();
+    const onShell = shell.host.runtime.get('entry');
+    await onShell.invoke('console.browser_set', { browser: 'builtin' });
+    assert.deepEqual(JSON.parse(readFileSync(join(shell.home, 'plugins', 'console', 'settings.json'), 'utf8')), { browser: 'builtin' });
+    assert.deepEqual(await onShell.invoke('console.open_browser', { url }), { open: 'builtin' });
+    await shell.close();
+
+    delete process.env.HOSTLET_LISTEN;
+    const web = await testHost();
+    await assert.rejects(web.host.runtime.get('entry').invoke('console.browser_set', { browser: 'builtin' }), { status: 400 });
+    await web.close();
   });
