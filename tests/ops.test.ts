@@ -885,6 +885,18 @@ test('annotation cards keep one thread across files, the work viewer and member 
   });
   assert.equal(image.status, 400);
   assert.match((await image.json() as { error: string }).error, /未声明批注能力/);
+  for (const [name, renderer, time] of [['clip.webm', 'video', 4.25], ['voice.ogg', 'audio', 0]] as const) {
+    writeFileSync(join(topic.dir, 'artifacts', name), Buffer.from([0]));
+    const resource = topicResource(topic.id, name);
+    const mediaCard = JSON.parse(await tool.say('annotations.create', { resource, locator: { time }, body: 'At this time' }));
+    assert.deepEqual(mediaCard.locator, { time });
+    const view = await fetch(t.host.url + '/api/topics/' + topic.id + '/works/resource?' + new URLSearchParams({
+      resource, locator: JSON.stringify(mediaCard.locator),
+    })).then((response) => response.json()) as { open: { renderer: string; initialUrl: string }; capabilities: { annotatable: boolean } };
+    assert.equal(view.capabilities.annotatable, true);
+    assert.equal(view.open.renderer, renderer);
+    assert.equal(new URL(view.open.initialUrl, t.host.url).searchParams.get('locator'), JSON.stringify({ time }));
+  }
   const suffix = '/' + card.id;
   const ref = { annotationId: card.id };
   assert.deepEqual(JSON.parse(await tool.say('annotations.read', ref)), card);

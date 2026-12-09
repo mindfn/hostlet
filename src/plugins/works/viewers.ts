@@ -26,7 +26,7 @@ function builtin(renderer: string, inline?: OpenTarget['inline']): ViewerRegistr
 
 const opening = { actions: ['open'] };
 const selecting = { annotatable: true, actions: ['open', 'goto', 'select'] };
-const media = { actions: ['open', 'goto', 'play', 'pause'] };
+const media = { annotatable: true, actions: ['open', 'goto', 'play', 'pause'] };
 const text = builtin('text', 'text');
 const formats: ViewerRegistration[] = [
   { id: 'image', match: { mime: ['image/*'] }, capabilities: opening, open: builtin('image', 'image') },
