@@ -23,7 +23,7 @@
   "imports": {
     "#platform": { "source": "./packages/platform/src/index.ts", "default": "@hostlet/platform" }
   },
-  "files": ["bin/hostlet.js", "dist", "console", "README.md", "LICENSE"],
+  "files": ["bin/hostlet.js", "bin/hostlet-mcp.js", "dist", "console", "README.md", "LICENSE"],
   "bundleDependencies": ["@hostlet/adapter-kit", "@hostlet/platform"],
   "scripts": {
     "start": "node bin/hostlet.js",

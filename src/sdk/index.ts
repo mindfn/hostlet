@@ -62,7 +62,7 @@ export type * from './contracts.ts';
 export type { SourceConflict, SourceDecision, SourceDecisions, SourceState } from './source-choice.ts';
 export type { Condition, LeafCondition, PathSegment } from './condition.ts';
 
-export { fileMime, sandboxUserContent } from '../core/entry.ts';
+export { fileMime, sandboxUserContent, SOCKET_HOST } from '../core/entry.ts';
 export { findMentions } from '../core/mentions.ts';
 export { messageGist, relayBrief, visibleInTurn, visibleTo, withoutLeadingAttachments } from '../core/messages.ts';
 export { encodedPath } from '../core/resource.ts';

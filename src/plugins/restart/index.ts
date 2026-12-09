@@ -118,7 +118,7 @@ async function trial(home: Home): Promise<string | undefined> {
   try {
     const nodeOptions = extension === '.ts' ? ['--conditions=source'] : [];
     const start = await run([...nodeOptions, join(codeDir, `main${extension}`), '--home', temp.path, '--check'], {
-      HOSTLET_HOST: '127.0.0.1', HOSTLET_PORT: '0', HOSTLET_TOPICS_DIR: undefined, HOSTLET_LOG: 'silent', HOSTLET_SUPERVISED: undefined,
+      HOSTLET_HOST: '127.0.0.1', HOSTLET_PORT: '0', HOSTLET_LISTEN: undefined, HOSTLET_TOPICS_DIR: undefined, HOSTLET_LOG: 'silent', HOSTLET_SUPERVISED: undefined,
     }, temp);
     return start === undefined ? undefined : `新代码起不来：\n${start}`;
   } finally {
