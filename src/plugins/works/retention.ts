@@ -254,7 +254,6 @@ export async function removeVerifiedTarget(
   try { real = await realpath(file); }
   catch (error) { if (disappeared(error)) return; throw error; }
   if (real !== file) return;
-  if (await insideCheckout(base, file)) return;
 
   if (latest.isDirectory()) {
     if (zone === 'attachments') return;
@@ -265,7 +264,8 @@ export async function removeVerifiedTarget(
     if (parts[0] !== 'dir' || parts.length !== 7) return;
     const [dev, ino, mtimeMs, files, bytes, newest] = parts.slice(1).map(Number);
     if (latest.dev !== dev || latest.ino !== ino || latest.mtimeMs !== mtimeMs) return;
-    if (await isCheckout(file) || (await measureUnit(file, latest)).gitAny) return;
+    // Git is judged last, after the slow walk, so a repository made around the target meanwhile still stops removal.
+    if ((await measureUnit(file, latest)).gitAny || await isCheckout(file) || await insideCheckout(base, file)) return;
     try {
       await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
     } catch (error) {
@@ -280,6 +280,7 @@ export async function removeVerifiedTarget(
 
   if (latest.isFile()) {
     if (fileVersion(latest) !== target.version) return;
+    if (await insideCheckout(base, file)) return;
     try {
       await unlink(file);
     } catch (error) {
