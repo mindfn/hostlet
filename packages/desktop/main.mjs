@@ -3,7 +3,7 @@
 // chose the built-in browser. Only Electron's standard APIs; nothing of the host is imported here.
 import { app, BaseWindow, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
@@ -46,6 +46,7 @@ async function prepareSocket() {
   chmodSync(dir, 0o700);
   const path = join(dir, 'host.sock');
   if (existsSync(path)) {
+    if (!statSync(path).isSocket()) throw new Error(`${path} is not a socket; move it away and start again`);
     if (await answers(path)) throw new Error(`a hostlet is still running on ${path}`);
     rmSync(path, { force: true });
   }

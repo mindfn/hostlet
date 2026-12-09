@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpServer, request } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -166,6 +166,25 @@ test('one host per home, whether it listens on a port or a socket, until the fir
   await onPort.close(true);
   const onSocket = await testHost(home);
   await onSocket.close(true);
+
+  // The second start is refused before it touches the home: a pending migration stays pending, the database stays.
+  const running = await testHost(home);
+  const marker = join(home, 'pending-migration.json');
+  const target = join(testDirectory('moved-'), 'home');
+  writeFileSync(marker, JSON.stringify({ requestedAt: Date.now(), home: target }));
+  await assert.rejects(testHost(home), /already running/);
+  assert.equal(existsSync(marker), true);
+  assert.equal(existsSync(join(home, 'hostlet.db')), true);
+  assert.equal(existsSync(target), false);
+  await running.close(true);
+  rmSync(marker);
+
+  // A start that fails gives the home back: the same process can start on it again.
+  process.env.HOSTLET_LISTEN = 'relative.sock';
+  await assert.rejects(testHost(home), /absolute path/);
+  delete process.env.HOSTLET_LISTEN;
+  const retried = await testHost(home);
+  await retried.close(true);
 
   // A host that is killed leaves no lock behind.
   delete process.env.HOSTLET_LISTEN;

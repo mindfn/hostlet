@@ -4,7 +4,7 @@ import { Runtime, type Plugin } from './runtime/runtime.ts';
 import { a2aPlugin } from './core/a2a.ts';
 import { configPlugin } from './core/config.ts';
 import { entryPlugin } from './core/entry.ts';
-import { prepareHome, type Home, type MigrationOptions } from './core/home.ts';
+import { homeRoot, lockHome, prepareHome, type Home, type MigrationOptions } from './core/home.ts';
 import { i18nPlugin } from './core/i18n.ts';
 import { instancesPlugin } from './core/instances.ts';
 import { membersPlugin } from './core/members.ts';
@@ -31,7 +31,26 @@ export interface Host {
 
 /** Start the host: the core first, then the selected plugin packages. Dependencies decide the actual start order. */
 export async function startHost(argv: readonly string[] = process.argv.slice(2), extra: Plugin[] = [], migrationOptions?: MigrationOptions): Promise<Host> {
-  const home = await prepareHome(argv, migrationOptions);
+  // The home is taken before anything in it is touched, and given back if this start does not come up.
+  const root = homeRoot(argv);
+  let unlock = lockHome(root);
+  try {
+    const home = await prepareHome(argv, migrationOptions);
+    if (home.root !== root) {
+      // A pending migration moved the home: hold the one it is now.
+      unlock();
+      unlock = lockHome(home.root);
+    }
+    const host = await startOn(home, extra);
+    const stop = host.stop;
+    return { ...host, stop: () => stop().finally(unlock) };
+  } catch (error) {
+    unlock();
+    throw error;
+  }
+}
+
+async function startOn(home: Home, extra: Plugin[]): Promise<Host> {
   const stopLogging = setLogWriter(home.storage.writeLog);
   const runtime = new Runtime();
   // While the core comes up, a failure goes to the host log in full and to the terminal once, as the error startHost throws.
@@ -51,9 +70,17 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
     stopLogging();
     throw new Error(`${broken.error ?? `${broken.name} did not start`}\n(details / 详细信息: ${join(home.root, 'logs', 'host.log')})`);
   }
-  const problems = await packages.load(extra);
-  runtime.get('topics').purgeExpired();
-  await runtime.finishStart();
+  let problems: string[];
+  try {
+    problems = await packages.load(extra);
+    runtime.get('topics').purgeExpired();
+    await runtime.finishStart();
+  } catch (error) {
+    // Nothing keeps running on a home this start gives back.
+    await runtime.shutdown(true).catch(() => {});
+    stopLogging();
+    throw error;
+  }
   const failed = runtime.list().filter((p) => p.state === 'failed' || p.state === 'waiting');
   for (const plugin of failed) {
     log('host', `plugin ${plugin.name} is ${plugin.state}`, plugin.error ?? `waiting for ${plugin.waitingFor.join(', ')}`);

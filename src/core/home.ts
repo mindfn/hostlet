@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
@@ -349,6 +350,32 @@ async function migrateHome(from: string, to: string, bootstrapRoot: string, opts
 }
 
 /** Execute any scheduled directory migration before opening SQLite/plugins; failure or timeout never blocks startup. */
+/** The data root the arguments and environment point at, before any pending migration moves it. */
+export function homeRoot(argv: readonly string[] = process.argv.slice(2)): string {
+  return resolveRoots(argv).root;
+}
+
+/**
+ * One host per home, however it was started (a port, a socket, a desktop shell): an exclusive SQLite lock on
+ * `<root>/host.lock`, taken before anything in the home is touched (a pending migration included) and held until
+ * `release`. The system releases it when the process ends, even when it is killed, so nothing is left behind.
+ */
+export function lockHome(root: string): () => void {
+  mkdirSync(root, { recursive: true });
+  const lock = new DatabaseSync(join(root, 'host.lock'));
+  try {
+    lock.exec('PRAGMA journal_mode = OFF; PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;');
+  } catch (error) {
+    lock.close();
+    throw new Error(`another hostlet is already running on ${root} / ${root} 上已有一个 hostlet 在运行`, { cause: error });
+  }
+  let held = true;
+  return () => {
+    if (held) lock.close();
+    held = false;
+  };
+}
+
 export async function prepareHome(argv: readonly string[] = process.argv.slice(2), options: MigrationOptions = {}): Promise<Home> {
   if (argv.includes('--check')) return openHome(argv);
   const initial = resolveRoots(argv);
