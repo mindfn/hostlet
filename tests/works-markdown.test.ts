@@ -37,10 +37,10 @@ function markdown(
   source: string,
   view: Pick<ResourceView, 'resource' | 'url'> = { resource: topicResource('top_reader', 'chapter.md') },
   standalone = true,
-  pdlIndex: Record<string, { views?: Record<string, { route?: string; item?: boolean }> }> = { plans: { views: { plans: { route: 'plans', item: true } } } },
+  pdlIndex: Record<string, { views?: Record<string, { route?: string; item?: boolean }>; resources?: Record<string, Record<string, unknown>> }> = { plans: { views: { plans: { route: 'plans', item: true } } } },
 ) {
   const messages: unknown[] = [], root = new Element('article');
-  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nconst __r = mdRoutesFromIndex(pdlIndex); mdPageRoutes = __r.pages; mdItemRoutes = __r.items;\nmdBlocks(root, source.split("\\n"), view);', {
+  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nconst __r = mdRoutesFromIndex(pdlIndex); mdPageRoutes = __r.pages; mdItemRoutes = __r.items; mdResourceKinds = mdBuildResourceKinds(pdlIndex, () => topic);\nmdBlocks(root, source.split("\\n"), view);', {
     root, source, view, pdlIndex, URL, URLSearchParams,
     topic: 'top_reader', location: new URL('/works/view.html?topic=top_reader', origin),
     standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag) },
@@ -267,4 +267,22 @@ test('Markdown auto-links bare canonical references and external URLs while keep
     { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: bareMsgSel },
     { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: bareDocSel },
   ]);
+
+  // Plugin-declared custom resource kinds in /api/console/pdl auto-link, resolve address labels, and route via Console selection open.
+  const datasetIndex = {
+    dataset: { resources: { dataset: { owner: 'topic', singleSegment: true, label: 'address' } } },
+  };
+  const { root: dsStandalone } = markdown('样本 res:dataset/top_docs/ds_9 与未知 res:other/top_docs/x。', undefined, true, datasetIndex);
+  const dsStandaloneLinks = dsStandalone.find('a');
+  assert.equal(dsStandaloneLinks.length, 1);
+  assert.equal(dsStandaloneLinks[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_docs/ds_9');
+  assert.match(dsStandaloneLinks[0]!.href, /^\/#chat-top_docs\?source=/);
+  const { root: dsEmbedded, messages: dsMsgs } = markdown('样本 res:dataset/top_docs/ds_9。', undefined, false, datasetIndex);
+  const dsLink = dsEmbedded.find('a')[0]!;
+  let dsPrevented = false;
+  dsLink.onclick!({ preventDefault: () => { dsPrevented = true; } });
+  assert.equal(dsPrevented, true);
+  assert.equal(dsMsgs.length, 1);
+  const dsHref = (dsMsgs[0] as { href: string }).href;
+  assert.deepEqual(JSON.parse(decodeURIComponent(dsHref.split('?source=')[1]!)), { resource: 'res:dataset/top_docs/ds_9' });
 });

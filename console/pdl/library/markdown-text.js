@@ -38,6 +38,36 @@ function mdTrimBareLink(raw) {
   return value;
 }
 
+/* Built-in canonical resource URI kinds and shared builder from /api/console/pdl fragments. */
+const MD_BUILTIN_RESOURCE_KINDS = {
+  topic: { owner: 'topic', lineSuffix: true, label: 'path' },
+  ref: { owner: 'active', lineSuffix: true, label: 'path' },
+  work: { owner: 'topic', singleSegment: true, label: 'address' },
+};
+function mdBuildResourceKinds(index, activeTopicId) {
+  const kinds = new Map();
+  const add = function (name, spec, plugin) {
+    if (!/^[a-z][a-z0-9_-]*$/.test(name) || !spec || typeof spec !== 'object') return;
+    if (plugin && Object.hasOwn(MD_BUILTIN_RESOURCE_KINDS, name)) return;
+    const ownerMode = spec.owner === 'active' ? 'active' : 'topic';
+    const labelMode = spec.label === 'address' ? 'address' : 'path';
+    kinds.set(name, {
+      plugin: plugin || null,
+      owner: ownerMode,
+      lineSuffix: !!spec.lineSuffix,
+      singleSegment: !!spec.singleSegment,
+      labelMode: labelMode,
+      topicId: function (owner) { return ownerMode === 'active' ? (activeTopicId ? activeTopicId() : '') : owner; },
+      label: function (path, line) { return labelMode === 'address' ? '' : path + line; },
+    });
+  };
+  Object.entries(MD_BUILTIN_RESOURCE_KINDS).forEach(function ([name, spec]) { add(name, spec, null); });
+  Object.entries(index || {}).forEach(function ([pk, frag]) {
+    Object.entries(frag?.resources || {}).forEach(function ([name, spec]) { add(name, spec, pk); });
+  });
+  return kinds;
+}
+
 /* Parse canonical resource URIs (res:<kind>/<owner>/<path>) through caller-provided kind handlers. */
 function mdParseResourceUri(href, kinds) {
   const head = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(href);
@@ -61,6 +91,8 @@ function mdParseResourceUri(href, kinds) {
     topicId: topicId,
     path: path,
     label: handler.label ? handler.label(path, line, owner) : '',
+    labelMode: handler.labelMode || 'path',
+    plugin: handler.plugin || null,
     resource: ['res:' + kind, owner].concat(decoded.map(encodeURIComponent)).join('/'),
   };
 }

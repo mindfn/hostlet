@@ -15263,7 +15263,7 @@ test('external message excerpts render safe Markdown without mentions, internal 
 
 test('Markdown auto-links canonical bare references, resolves topic/work labels, trims punctuation, and keeps excerpts isolated', async () => {
   const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
   nav.run(`
     defineI18n('zh', { host: { reference: { open: '查看引用' } } });
     WHO_DATA.members = [{ id: 'mem_pollux', name: 'Pollux', handle: 'pollux', color: '#4c7ef3' }];
@@ -15298,15 +15298,56 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*>含 #chat-top_1 和 https:\/\/example\.com<\/a>/, 'must not create nested links inside explicit link labels');
   assert.match(bare, /<code>#chat-top_1<\/code> <code>#plans\/plan_3<\/code> <code>res:topic\/top_1\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>、普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_1\/\.\.\/secret\.md、res:other\/top_1\/a\.md。/);
 
-  // Removing a plugin route stops bare auto-linking for that route, and registering a new resource kind enables it without parser edits.
-  nav.run(`
-    PLUG_ROUTES.delete('riga');
-    HL_RESOURCE_KINDS.set('dataset', { topicId: (owner) => owner, label: (path) => 'ds:' + path });
-  `);
-  const extHtml = show('旧路由 #riga/abc-9 与新资源 res:dataset/top_1/eval/v1.json。');
-  assert.doesNotMatch(extHtml, /href="#riga\/abc-9"/);
-  assert.match(extHtml, /旧路由 #riga\/abc-9 与新资源 <a class="pdl-inline-link"[^>]*>ds:eval\/v1\.json<\/a>。/);
-  nav.run("HL_RESOURCE_KINDS.delete('dataset');");
+  // Removing a plugin route stops bare auto-linking for that route; registering a real plugin resource kind connects
+  // Markdown rendering -> hlSelectionFromAddress -> lazy plugin load -> hlOpenSelectionSource -> plugin open() and teardown.
+  nav.run(`PLUG_ROUTES.delete('riga');`);
+  assert.doesNotMatch(show('旧路由 #riga/abc-9。'), /href="#riga\/abc-9"/);
+  const datasetFlow = await nav.run(`(async () => {
+    const opened = [];
+    const savedTopicAct = A.hlTopic, savedNeed = pdlPluginNeed;
+    globalThis.hlDocumentFor = () => null;
+    globalThis.hlDocumentFrameFor = () => null;
+    A.hlTopic = ({ id, after }) => { HL.topic = { id }; S.route = 'chat'; after?.(); };
+    pdlPluginNeed = async (pk) => {
+      if (pk !== 'dataset') return;
+      hlPluginBind('dataset', PLUG_INDEX.get('dataset'), {
+        default(ui) {
+          ui.registerResourceKind('dataset', {
+            owner: 'topic', singleSegment: true, label: 'address',
+            open(topicId, source, opts) { opened.push([topicId, source]); opts.after?.(); },
+          });
+          return {};
+        },
+      });
+    };
+    try {
+      hlPluginIndexApply(
+        [{ name: 'dataset', state: 'started' }],
+        { dataset: { revision: 'r1', resources: { dataset: { owner: 'topic', singleSegment: true, label: 'address' } } } },
+      );
+      const html = mdHtml('新资源 res:dataset/top_1/ds_9。');
+      const dataA = /data-a="([^"]+)"/.exec(html)?.[1] || '';
+      const parsed = hlSelectionFromAddress(dataA.split('?source=')[1] || '');
+      let afterDone = false;
+      await hlOpen('#' + dataA, () => { afterDone = true; });
+      await Promise.resolve();
+      await Promise.resolve();
+      hlPluginIndexApply([], {});
+      const afterDisableHtml = mdHtml('停用后 res:dataset/top_1/ds_9。');
+      const parsedAfterDisable = hlSelectionFromAddress(dataA.split('?source=')[1] || '');
+      return JSON.stringify({ html, parsed, opened, afterDone, afterDisableHtml, parsedAfterDisable });
+    } finally {
+      A.hlTopic = savedTopicAct;
+      pdlPluginNeed = savedNeed;
+    }
+  })()`) as string;
+  const ds = JSON.parse(datasetFlow);
+  assert.match(ds.html, /data-reference-label="res:dataset\/top_1\/ds_9"/);
+  assert.deepEqual(ds.parsed, { resource: 'res:dataset/top_1/ds_9' });
+  assert.deepEqual(ds.opened, [['top_1', { resource: 'res:dataset/top_1/ds_9' }]]);
+  assert.equal(ds.afterDone, true);
+  assert.doesNotMatch(ds.afterDisableHtml, /<a\b/);
+  assert.equal(ds.parsedAfterDisable, null);
 
   // Registered page routes (#system, #trash), member routes (#member/owner, #member-owner), and bare pasted ?source= selection URLs work end-to-end.
   const selObj = { surface: 'message', target: 'msg_2', locator: { text: 'selected text' } };

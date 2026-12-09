@@ -249,11 +249,10 @@ function mdRoutesFromIndex(index) {
 function mdBareAllowed(addr) {
   return !addr.startsWith('#') || mdBareAnchorAllowed(addr, (route) => mdPageRoutes.has(route), (route) => mdItemRoutes.has(route));
 }
-const mdResourceKinds = new Map([
-  ['topic', { lineSuffix: true, topicId: (owner) => owner, label: (path, line) => path + line }],
-  ['ref', { lineSuffix: true, topicId: () => topic, label: (path, line) => path + line }],
-  ['work', { singleSegment: true, topicId: (owner) => owner, label: () => '' }],
-]);
+let mdResourceKinds = mdBuildResourceKinds({}, () => topic);
+if (typeof referenceLabelResourceKinds !== 'undefined') {
+  referenceLabelResourceKinds = (kind) => mdResourceKinds.get(kind)?.labelMode === 'address';
+}
 const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
 const mdQuote = /^ {0,3}> ?/;
 const mdRule = /^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
@@ -341,13 +340,13 @@ function mdLink(parent, token, view) {
   else if (file && file.label && label === address) { link.textContent = file.label; link.title = file.label; }
   else mdInline(link, label, view, true);
   if (file) {
-    if (!embedded) {
-      link.href = '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
-      return;
-    }
     const source = encodeURIComponent(JSON.stringify({ resource: file.resource }))
       .replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
     const href = '#chat-' + file.topicId + '?source=' + source;
+    if (!embedded) {
+      link.href = file.plugin ? '/' + href : '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
+      return;
+    }
     link.href = '/' + href;
     link.onclick = (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -719,6 +718,7 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
     const routes = mdRoutesFromIndex(index);
     mdPageRoutes = routes.pages;
     mdItemRoutes = routes.items;
+    mdResourceKinds = mdBuildResourceKinds(index, () => topic);
     const article = element(stage, 'article');
     article.className = 'markdown';
     mdBlocks(article, text.split(/\r\n?|\n/), view);

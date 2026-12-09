@@ -4,24 +4,25 @@ const REFERENCE_LABEL_SELECTOR = '[data-reference-label]';
 const REFERENCE_LABEL_CACHE = new Map(), REFERENCE_LABEL_NODES = new WeakMap();
 let referenceLabelQueue = [];
 let referenceLabelFallback = () => '…';
+let referenceLabelResourceKinds = (kind) => kind === 'work';
 
 function referenceLabelTarget(href, text) {
   const label = text.trim().replace(/^`([^`]+)`$/, '$1');
-  const canonicalWork = (raw) => {
-    const work = /^res:work\/([\w-]+)\/([^/?#\s]+)$/.exec(raw);
-    if (!work) return '';
+  const canonicalAddressResource = (raw) => {
+    const match = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/([^/?#\s]+)$/.exec(raw);
+    if (!match || !referenceLabelResourceKinds(match[1])) return '';
     let decoded;
-    try { decoded = decodeURIComponent(work[2]); } catch { return ''; }
+    try { decoded = decodeURIComponent(match[3]); } catch { return ''; }
     if (!decoded || /[/\\\0]/.test(decoded) || decoded === '.' || decoded === '..') return '';
-    return 'res:work/' + work[1] + '/' + encodeURIComponent(decoded);
+    return 'res:' + match[1] + '/' + match[2] + '/' + encodeURIComponent(decoded);
   };
-  if (href.startsWith('res:work/')) {
-    const canonical = canonicalWork(href);
+  if (href.startsWith('res:')) {
+    const canonical = canonicalAddressResource(href);
     if (!canonical) return '';
-    const workId = href.slice(href.lastIndexOf('/') + 1);
-    let decoded = workId;
-    try { decoded = decodeURIComponent(workId); } catch {}
-    return label === workId || label === decoded || label === href || label === canonical ? canonical : '';
+    const itemId = href.slice(href.lastIndexOf('/') + 1);
+    let decoded = itemId;
+    try { decoded = decodeURIComponent(itemId); } catch {}
+    return label === itemId || label === decoded || label === href || label === canonical ? canonical : '';
   }
   let fragment = href;
   if (!href.startsWith('#')) {
@@ -38,8 +39,8 @@ function referenceLabelTarget(href, text) {
   if (topic[3]) {
     try {
       const parsed = JSON.parse(decodeURIComponent(topic[3]));
-      const work = typeof parsed?.resource === 'string' && parsed.resource.startsWith('res:work/') ? canonicalWork(parsed.resource) : '';
-      if (work) return work;
+      const resAddr = typeof parsed?.resource === 'string' && parsed.resource.startsWith('res:') ? canonicalAddressResource(parsed.resource) : '';
+      if (resAddr) return resAddr;
     } catch {}
   }
   return topic[1];
@@ -142,8 +143,8 @@ function referenceLabelsListen(stream) {
     referenceLabelsRefresh((href) => {
       const chat = /^chat-([^/?]+)/.exec(href);
       if (chat) return ids.has(chat[1]);
-      const work = /^res:work\/([^/?]+)\//.exec(href);
-      return !!work && ids.has(work[1]);
+      const res = /^res:[a-z][a-z0-9_-]*\/([^/?]+)\//.exec(href);
+      return !!res && ids.has(res[1]);
     }, topic.deletedAt !== null);
   });
   let connected = false;

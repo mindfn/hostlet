@@ -15,6 +15,7 @@ const PLUG_INDEX = new Map(), PLUG_ROUTES = new Map(), PLUG_CACHE = new Map(), P
 ENGINE_PARTS.pluginRoute = function (route) { return PLUG_ROUTES.get(route); };
 let plugIndexRead = 0, plugBootIndex, plugReads = new Set(), plugProjected = new Set(), plugEvents, plugEventsOpen = false, plugIndexTimer = null;
 const PLUG_EVENTS = new Map();
+const HL_RESOURCE_OPENERS = new Map();
 let hlDocumentPlugins = {};
 
 function hlPluginIndexRead() {
@@ -84,6 +85,7 @@ function hlPluginRemove(pk, replacing) {
 function hlPluginIndexApply(plugins, index) {
   const starting = [], replacedPanel = [];
   hlDocumentPlugins = index;
+  if (typeof hlSyncResourceKinds === 'function') hlSyncResourceKinds();
   const main = HL.topic && hlEffectiveMain(), route = S.route;
   const panel = HL.topic && hlTopicViewSpec()?.panel, panelWasAvailable = panel && hlPanelViewAllowed(panel);
   const defaults = HL.topic && hlDefaultPanelTabs(HL.topic.id, main).join('\n');
@@ -788,6 +790,40 @@ function hlPluginBind(pk, registration, module) {
         HL_RESOURCE_PROVIDER = null;
         if (typeof hlDocumentSync === 'function') hlDocumentSync();
         if (typeof hlSelectionSchedule === 'function') hlSelectionSchedule();
+      };
+      unbind.push(release);
+      return release;
+    },
+    registerResourceKind: function (kind, spec) {
+      if (controller.signal.aborted) return function () {};
+      if (typeof kind !== 'string' || !/^[a-z][a-z0-9_-]*$/.test(kind)) {
+        throw new Error('Resource kind must be a lowercase identifier');
+      }
+      if (Object.hasOwn(MD_BUILTIN_RESOURCE_KINDS, kind)) {
+        throw new Error('Cannot override built-in resource kind: ' + kind);
+      }
+      if (!spec || typeof spec.open !== 'function') {
+        throw new Error('Resource kind registration must provide open()');
+      }
+      if (HL_RESOURCE_OPENERS.has(kind)) throw new Error('Resource kind already registered: ' + kind);
+      const entry = {
+        plugin: pk,
+        owner: spec.owner === 'active' ? 'active' : 'topic',
+        lineSuffix: !!spec.lineSuffix,
+        singleSegment: !!spec.singleSegment,
+        label: spec.label === 'address' ? 'address' : 'path',
+        open: spec.open,
+      };
+      HL_RESOURCE_OPENERS.set(kind, entry);
+      if (typeof hlSyncResourceKinds === 'function') hlSyncResourceKinds();
+      HL_PLUGIN_MSG_EPOCH++;
+      if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
+      const release = function () {
+        if (HL_RESOURCE_OPENERS.get(kind) !== entry) return;
+        HL_RESOURCE_OPENERS.delete(kind);
+        if (typeof hlSyncResourceKinds === 'function') hlSyncResourceKinds();
+        HL_PLUGIN_MSG_EPOCH++;
+        if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
       };
       unbind.push(release);
       return release;
