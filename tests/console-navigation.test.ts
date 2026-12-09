@@ -6925,6 +6925,8 @@ test('keys owns member quota fragments and execution insertion anchors', async (
   const detail = nav.run("pdlViewOf('keys.memberQuotaDetail', { id: 'm1' })") as string;
   assert.match(detail, /data-quota-member="m1"/);
   assert.match(detail, /账号额度/);
+  assert.doesNotMatch(detail, /class="toolbar"/);
+  assert.match(detail, /class="hl-quota-row".*class="btn btn-xs btn-icon"[^>]*data-act="plugin:keys\/refreshMemberQuota" data-id="m1"[^>]*aria-label="刷新额度"[^>]*data-tip="刷新额度"/);
 
   const memberData = `{ id: 'm1', name: 'Dex', instanceCounts: '1 个实例', sub: '@dex · Echo', on: true, instances: [] }`;
   const memberRow = () => nav.run(`(function () {
@@ -6945,8 +6947,30 @@ test('keys owns member quota fragments and execution insertion anchors', async (
     return pvRowHtml(list.row, { key: 'm:m1', id: 'm1', title: 'Dex', sessions: [], kv: [], gauge: null }, {}, 'hl-run-members');
   })()`) as string;
   const enabledExecutionRow = executionRow();
+  assert.match(enabledExecutionRow, /data-key="execution\.member\.details"><dl class="kvg hl-quotas"/);
+  assert.doesNotMatch(enabledExecutionRow, /class="toolbar"/);
   assert.match(enabledExecutionRow, /data-quota-member="m1"/);
   assert.match(enabledExecutionRow, /plugin:keys\/refreshMemberQuota/);
+
+  // Verify hlQuotas inline action omission (when action is absent), busy spinner, and multi-group layout + CSS alignment rules
+  const plainQuotas = nav.run(`PDL_COMPONENTS.hlQuotas({ groups: [{ title: '', items: [{ gauge: { num: 12 }, resetIn: '1 小时', tip: '12%' }] }], label: '账号额度', resetLabel: '重置' })`) as string;
+  assert.doesNotMatch(plainQuotas, /hl-quota-row|btn-icon/);
+  const groupedWithAction = nav.run(`PDL_COMPONENTS.hlQuotas({
+    groups: [{ title: 'Pro', items: [{ gauge: { num: 40 }, resetIn: '2 小时', tip: '40%' }] }],
+    label: '账号额度', resetLabel: '重置',
+    action: { icon: 'refresh', label: '刷新额度', act: 'plugin:keys/refreshMemberQuota', args: { id: 'm1' }, busy: true },
+  })`) as string;
+  assert.match(groupedWithAction, /<div class="hl-quota-row"><div class="hl-quota-list">.*hl-quota-gtitle.*<button[^>]*class="btn btn-xs btn-icon"[^>]*data-act="plugin:keys\/refreshMemberQuota"[^>]*aria-busy="true"/);
+
+  nav.run(`HL.members.push({ id: 'm2', name: 'NoQuota', handle: 'noq', adapter: 'plain', key: '', options: {}, enabled: true });`);
+  const noQuotaDetail = nav.run("pdlViewOf('keys.memberQuotaDetail', { id: 'm2' })") as string;
+  assert.match(noQuotaDetail, /账号额度/);
+  assert.doesNotMatch(noQuotaDetail, /hl-quota-row|plugin:keys\/refreshMemberQuota/);
+
+  const widgetsCss = read('pdl/library/css/widgets.css');
+  assert.match(widgetsCss, /\[data-view="ws\.run"\] \.lr-more > \.kvg,\s*\[data-view="ws\.run"\] \.lr-more > \.vw-box > \.kvg\s*\{\s*grid-template-columns:\s*calc\(16 \* var\(--unit\)\) minmax\(0, 1fr\);\s*\}/);
+  assert.match(widgetsCss, /\.hl-quota-row\s*\{\s*display:\s*flex;\s*align-items:\s*center;/);
+  assert.match(widgetsCss, /\.hl-quota-row:has\(\.hl-quota-gtitle\)\s*\{\s*align-items:\s*flex-start;\s*\}/);
 
   nav.run('hlPluginIndexApply([], {})');
   const disabledMemberRow = memberRow();

@@ -738,7 +738,18 @@ actions.hlKeyRemove = function (d) {
   models.memberQuota = function (input) {
     const member = ui.member(input && input.id);
     if (!member || input.removed) return {};
-    return { rings: quotaRings(member, member.id, true), quota: quotaDetails(member, member.id), canRefresh: quotaAllowed(member), quotaRefreshing: quotaLoading(member) };
+    const canRefresh = quotaAllowed(member), refreshing = quotaLoading(member);
+    const quota = quotaDetails(member, member.id);
+    if (canRefresh) {
+      quota.action = {
+        icon: 'refresh',
+        label: t('refreshQuota'),
+        act: 'plugin:keys/refreshMemberQuota',
+        args: { id: member.id },
+        busy: refreshing,
+      };
+    }
+    return { rings: quotaRings(member, member.id, true), quota: quota, canRefresh: canRefresh, quotaRefreshing: refreshing };
   };
   actions.refreshMemberQuota = function (d) {
     return refreshQuota(ui.member(d && d.id));
