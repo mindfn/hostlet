@@ -7,7 +7,16 @@ function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>
 /* Canonical bare links shared by console and document viewer:
    #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
 const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
-const MD_BARE_LINK_RE = new RegExp(MD_BARE_LINK_SOURCE, 'g');
+const MD_EMPHASIS_SOURCE = [
+  '(?<star>\\*{2,3})(?=[^\\s*])(?<starBody>.+?)(?<=[^\\s*])\\k<star>',
+  '(?<![\\w*])(?<emStar>\\*)(?=[^\\s*])(?<emStarBody>.+?)(?<=[^\\s*])\\*(?![\\w*])',
+  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?<underBody>.+?)(?<=[^\\s_])\\k<under>(?!\\w)',
+].join('|');
+const MD_INLINE_TOKEN_SOURCE = [
+  '\u0000(?<ph>\\d+)\u0000',
+  '(?<bare>' + MD_BARE_LINK_SOURCE + ')',
+  MD_EMPHASIS_SOURCE,
+].join('|');
 
 function mdBareAnchorAllowed(href, isPageRoute, isItemRoute) {
   const addr = String(href || '').slice(1);
@@ -97,26 +106,31 @@ function mdParseResourceUri(href, kinds) {
   };
 }
 
-function mdAutoLinks(s, ph, keep, render) {
+function mdInlineFormat(s, ph, keep, render, state) {
   const expand = function (x) { return x.replace(/\u0000(\d+)\u0000/g, function (_, idx) { return keep[+idx]; }); };
-  const parts = s.split(/(\u0000\d+\u0000)/);
-  let depth = 0;
-  return parts.map(function (part, i) {
-    if (i % 2) {
-      const html = keep[+part.slice(1, -1)] || '';
-      if (/^<(?:a|button)\b[^>]*>$/i.test(html)) depth++;
-      else if (/^<\/(?:a|button)>$/i.test(html) && depth > 0) depth--;
-      return part;
+  const rx = new RegExp(MD_INLINE_TOKEN_SOURCE, 'g');
+  return s.replace(rx, function (match) {
+    const groups = arguments[arguments.length - 1];
+    if (groups.ph !== undefined) {
+      const html = keep[+groups.ph] || '';
+      if (/^<(?:a|button)\b[^>]*>$/i.test(html)) state.depth++;
+      else if (/^<\/(?:a|button)>$/i.test(html) && state.depth > 0) state.depth--;
+      return match;
     }
-    if (depth > 0 || !part) return part;
-    return part.replace(MD_BARE_LINK_RE, function (raw) {
-      const addr = mdTrimBareLink(raw);
-      if (!addr) return raw;
+    if (groups.bare !== undefined) {
+      if (state.depth > 0) return match;
+      const addr = mdTrimBareLink(groups.bare);
+      if (!addr) return match;
       const link = render(addr, addr, ph, keep, true);
-      if (!link) return raw;
-      return ph(expand(link)) + raw.slice(addr.length);
-    });
-  }).join('');
+      if (!link) return match;
+      return ph(expand(link)) + groups.bare.slice(addr.length);
+    }
+    const marker = groups.star || groups.emStar || groups.under;
+    const body = mdInlineFormat(groups.starBody ?? groups.emStarBody ?? groups.underBody, ph, keep, render, state);
+    if (marker.length === 1) return '<i>' + body + '</i>';
+    if (marker.length === 2) return '<b>' + body + '</b>';
+    return '<b><i>' + body + '</i></b>';
+  });
 }
 
 function mdTextInline(t, options, tokens) {
@@ -131,9 +145,7 @@ function mdTextInline(t, options, tokens) {
   if (options.rich) s = s.replace(/(^|[^\w$])\$([^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])/g, function (m, p, c) { return p + ph(options.rich('math', mdUnesc(c), true)); });   /* 行内公式 $…$（不跨行；$5 这类价格不是公式：结尾不能紧跟空格或字母） */
   const linkRender = options.link || mdWebLink;
   s = mdTextLinks(s, ph, keep, linkRender);
-  s = mdAutoLinks(s, ph, keep, linkRender);
-  s = s.replace(/\*\*([^*]+?)\*\*/g, '<b>$1</b>').replace(/(^|[^\w])__([^_]+?)__(?!\w)/g, '$1<b>$2</b>')
-    .replace(/(^|[^\w*])\*(?![\s*])([^*]+?)\*(?![\w*])/g, '$1<i>$2</i>').replace(/(^|[^\w])_(?![\s_])([^_]+?)_(?!\w)/g, '$1<i>$2</i>');
+  s = mdInlineFormat(s, ph, keep, linkRender, { depth: 0 });
   if (options.decorate) s = options.decorate(s);
   return s.replace(/\u0000(\d+)\u0000/g, function (m, i) { return keep[+i]; });
 }

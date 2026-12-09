@@ -15349,6 +15349,20 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.doesNotMatch(ds.afterDisableHtml, /<a\b/);
   assert.equal(ds.parsedAfterDisable, null);
 
+  // Underscore and asterisk emphasis wrapping bare URLs, internal routes, and resource URIs must auto-link identically to view.html.
+  const emphHtml = show([
+    '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_。',
+    '站内 _#chat-top_1_、__#system__、_res:topic/top_1/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
+  ].join('\n'));
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/italic" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/italic<\/a><\/i>/);
+  assert.match(emphHtml, /<b><a class="md-ext" href="https:\/\/example\.test\/strong" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/strong<\/a><\/b>/);
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/star" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/star<\/a><\/i>/);
+  assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/a_b_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_b_c<\/a><\/i>/);
+  assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a><\/i>/);
+  assert.match(emphHtml, /<b><a class="pdl-inline-link" href="#system"[^>]*>#system<\/a><\/b>/);
+  assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1\?source=[^"]+"[^>]*>artifacts\/rfc\.md<\/a><\/i>/);
+  assert.match(emphHtml, /不误伤 foo_https:\/\/example\.test\/word 与 <a class="md-ext" href="https:\/\/example\.test\/outer" target="_blank" rel="noopener noreferrer"><i>https:\/\/example\.test\/inner<\/i><\/a>/);
+
   // Registered page routes (#system, #trash), member routes (#member/owner, #member-owner), and bare pasted ?source= selection URLs work end-to-end.
   const selObj = { surface: 'message', target: 'msg_2', locator: { text: 'selected text' } };
   const docSelObj = { resource: 'res:topic/top_1/artifacts/guide.md', locator: { text: 'heading' } };

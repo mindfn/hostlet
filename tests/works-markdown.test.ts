@@ -268,6 +268,28 @@ test('Markdown auto-links bare canonical references and external URLs while keep
     { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: bareDocSel },
   ]);
 
+  // Underscore and asterisk emphasis wrapping bare URLs (including internal underscores) and canonical references stay consistent with Console.
+  const { root: emphRoot } = markdown([
+    '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_。',
+    '站内 _#chat-top_alpha_、__#system__、_res:topic/top_docs/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
+  ].join('\n\n'), undefined, true, pdlIndex);
+  const emphLinks = emphRoot.find('a');
+  assert.equal(emphLinks.length, 8);
+  assert.equal(emphLinks[0]!.href, 'https://example.test/italic');
+  assert.equal(emphLinks[1]!.href, 'https://example.test/strong');
+  assert.equal(emphLinks[2]!.href, 'https://example.test/star');
+  assert.equal(emphLinks[3]!.href, 'https://example.test/a_b_c');
+  assert.equal(emphLinks[4]!.href, '/#chat-top_alpha');
+  assert.equal(emphLinks[4]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(emphLinks[5]!.href, '/#system');
+  assert.equal(emphLinks[6]!.textContent, 'artifacts/rfc.md');
+  assert.equal(emphLinks[7]!.href, 'https://example.test/outer');
+  assert.equal(emphLinks[7]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
+  assert.equal(emphRoot.find('em').length, 6);
+  assert.equal(emphRoot.find('strong').length, 2);
+  const emphP1Text = emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
+  assert.match(emphP1Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
+
   // Plugin-declared custom resource kinds in /api/console/pdl auto-link, resolve address labels, and route via Console selection open.
   const datasetIndex = {
     dataset: { resources: { dataset: { owner: 'topic', singleSegment: true, label: 'address' } } },
