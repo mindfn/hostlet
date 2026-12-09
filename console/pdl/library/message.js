@@ -18,8 +18,11 @@ PDL_COMPONENTS.messageState = function (state) {
 PDL_COMPONENTS.messageExcerpt = function (quote) {
   const caption = [tc('hl.msg.externalExcerpt'), quote.title, quote.author].filter(Boolean).join(' · ');
   const open = quote.url ? btn(tc('hl.msg.excerptOpen'), { link: true, sm: true, act: 'openUrl', data: argAttrs({ url: quote.url }) }) : '';
+  const body = typeof renderMarkdownText === 'function'
+    ? renderMarkdownText(quote.text)
+    : (String(quote.text ?? '').trim() ? h(quote.text) : '');
   return '<figure class="msg-excerpt"><figcaption><bdi>' + h(caption) + '</bdi>' + open +
-    '</figcaption><blockquote dir="auto">' + h(quote.text) + '</blockquote></figure>';
+    '</figcaption>' + (body ? '<blockquote dir="auto">' + body + '</blockquote>' : '') + '</figure>';
 };
 PDL_COMPONENTS.floorSummary = function (summary) {
   const t = summary.toggle;
