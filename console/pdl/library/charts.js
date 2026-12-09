@@ -269,21 +269,22 @@ PDL_COMPONENTS.hlQuotas = function (q) {
   const groups = Array.isArray(q) ? q : (q.groups || []);
   const qLabel = q.label || '';
   const demand = q.memberId ? ' data-quota-member="' + h(q.memberId) + '"' : '';
-  if (!groups.length) {
-    const tip = q.emptyTip || '';
-    return '<dl class="kvg hl-quotas"' + demand + '><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd><div class="hl-quota-items">' +
-      '<div class="hl-quota-item" data-tip="' + h(tip) + '">' +
-      ringHtml({ num: null, tip: tip, aria: tip }) + '</div></div></dd></dl>';
-  }
-  return '<dl class="kvg hl-quotas"' + demand + '><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd><div class="hl-quota-list">' +
-    groups.map(function (g) {
-      return '<div class="hl-quota-group">' +
-        (g.title ? '<div class="hl-quota-gtitle">' + h(g.title) + '</div>' : '') +
-        '<div class="hl-quota-items">' + g.items.map(function (it) {
-          const detail = it.resetIn ? '<span class="hl-quota-reset num">' + h(q.resetLabel + ': ' + it.resetIn) + '</span>' :
-            (it.name ? '<span class="hl-quota-reset">' + h(it.name) + '</span>' : '');
-          return '<div class="hl-quota-item" data-tip="' + h(it.tip) + '">' +
-            ringHtml(it.gauge) + detail + '</div>';
-        }).join('') + '</div></div>';
-    }).join('') + '</div></dd></dl>';
+  const action = q.action && q.action.act
+    ? btn(q.action.label || '', { iconOnly: true, size: 'xs', icon: q.action.icon || 'refresh', act: q.action.act, data: q.action.args ? argAttrs(q.action.args) : '', busy: !!q.action.busy })
+    : '';
+  const body = !groups.length
+    ? '<div class="hl-quota-items"><div class="hl-quota-item" data-tip="' + h(q.emptyTip || '') + '">' +
+      ringHtml({ num: null, tip: q.emptyTip || '', aria: q.emptyTip || '' }) + '</div></div>'
+    : '<div class="hl-quota-list">' + groups.map(function (g) {
+        return '<div class="hl-quota-group">' +
+          (g.title ? '<div class="hl-quota-gtitle">' + h(g.title) + '</div>' : '') +
+          '<div class="hl-quota-items">' + g.items.map(function (it) {
+            const detail = it.resetIn ? '<span class="hl-quota-reset num">' + h(q.resetLabel + ': ' + it.resetIn) + '</span>' :
+              (it.name ? '<span class="hl-quota-reset">' + h(it.name) + '</span>' : '');
+            return '<div class="hl-quota-item" data-tip="' + h(it.tip) + '">' +
+              ringHtml(it.gauge) + detail + '</div>';
+          }).join('') + '</div></div>';
+      }).join('') + '</div>';
+  return '<dl class="kvg hl-quotas"' + demand + '><dt data-tip="' + h(qLabel) + '">' + h(qLabel) + '</dt><dd>' +
+    (action ? '<div class="hl-quota-row">' + body + action + '</div>' : body) + '</dd></dl>';
 };
