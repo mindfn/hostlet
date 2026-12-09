@@ -301,16 +301,30 @@ function mdSyncDocumentIndex(index, rerender = false) {
   if (rerender && mdArticleState && mdArticleState.article.isConnected) {
     const lower = mdArticleState.text.toLowerCase();
     let affected = false;
-    for (const name of changedKinds) { if (lower.includes('res:' + name + '/')) { affected = true; break; } }
+    for (const name of changedKinds) {
+      if (lower.includes('res:' + name + '/') || lower.includes('res%3a' + name + '%2f')) { affected = true; break; }
+    }
     if (!affected) for (const r of changedRoutes) { if (lower.includes('#' + r)) { affected = true; break; } }
     if (!affected) return false;
     const hadHighlight = !!activeLocator && typeof CSS !== 'undefined' && !!CSS.highlights?.has('work-location');
-    mdArticleState.article.replaceChildren();
-    mdBlocks(mdArticleState.article, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
+    const savedTop = typeof stage !== 'undefined' && stage ? stage.scrollTop : 0;
+    const savedLeft = typeof stage !== 'undefined' && stage ? stage.scrollLeft : 0;
+    const next = typeof document.createDocumentFragment === 'function' ? document.createDocumentFragment() : null;
+    if (next) {
+      mdBlocks(next, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
+      mdArticleState.article.replaceChildren(next);
+    } else {
+      mdArticleState.article.replaceChildren();
+      mdBlocks(mdArticleState.article, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
+    }
+    if (typeof stage !== 'undefined' && stage) {
+      stage.scrollTop = savedTop;
+      stage.scrollLeft = savedLeft;
+    }
     const pending = typeof referenceLabelsIn === 'function' ? referenceLabelsIn(mdArticleState.article) : Promise.resolve();
     if (hadHighlight && typeof restoreLocator === 'function') {
       const keepLocator = activeLocator;
-      void pending.then(() => { if (activeLocator === keepLocator) return restoreLocator(keepLocator, null); });
+      void pending.then(() => { if (activeLocator === keepLocator) return restoreLocator(keepLocator, null, { scroll: false }); });
     }
     if (typeof documentTools !== 'undefined') documentTools?.update();
     return true;
@@ -946,7 +960,7 @@ function locationLabel(locator) {
     typeof locator?.text === 'string' && locator.text && '「' + locator.text + '」',
   ].filter(Boolean).join(' · ');
 }
-async function restoreLocator(locator, status = $('reference-status')) {
+async function restoreLocator(locator, status = $('reference-status'), { scroll: move = true } = {}) {
   fileEditor?.read();
   const page = Number.isInteger(locator.page) && locator.page > 0 ? locator.page : undefined;
   const time = Number.isFinite(locator.time) && locator.time >= 0 ? locator.time : undefined;
@@ -959,7 +973,7 @@ async function restoreLocator(locator, status = $('reference-status')) {
   const range = pageFound && rangeFor(pdfLayer ? pdfLayer(page ?? shownPage) : anchorRoot, locator);
   activeLocator = range ? locator : null;
   highlight('work-location', range ? [range] : []);
-  if (range) {
+  if (range && move) {
     const rect = range.getBoundingClientRect();
     const scroll = range.startContainer.parentElement.closest('.pdf-scroll') ?? stage;
     const box = scroll.getBoundingClientRect();

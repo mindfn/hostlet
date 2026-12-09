@@ -274,31 +274,38 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   ]);
 
   // Underscore and asterisk emphasis wrapping bare URLs (including internal underscores and balanced parens) stay consistent with Console.
+  const emphSelSource = encodeURIComponent(JSON.stringify({ resource: topicResource('top_docs', 'artifacts/report_.md'), locator: { text: '目标原句', view: 'rendered' } }));
+  const emphSelAddr = `#chat-top_alpha?source=${emphSelSource}`;
   const { root: emphRoot } = markdown([
     '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
-    '普通 _提示_(待确认) 与 _one_(aside) and _two_。',
+    '普通 _提示_(待确认) 与 _one_(aside) and _two_，紧接中文 _https://example.test/guide_的链接。',
+    `强调选区 _${emphSelAddr}_。`,
     '站内 _#chat-top_alpha_、__#system__、_res:topic/top_docs/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
   ].join('\n\n'), undefined, true, pdlIndex);
   const emphLinks = emphRoot.find('a');
-  assert.equal(emphLinks.length, 10);
+  assert.equal(emphLinks.length, 12);
   assert.equal(emphLinks[0]!.href, 'https://example.test/italic');
   assert.equal(emphLinks[1]!.href, 'https://example.test/strong');
   assert.equal(emphLinks[2]!.href, 'https://example.test/star');
   assert.equal(emphLinks[3]!.href, 'https://example.test/a_b_c');
   assert.equal(emphLinks[4]!.href, 'https://example.test/Foo_(bar)');
   assert.equal(emphLinks[5]!.href, 'https://example.test/a_(b)_c');
-  assert.equal(emphLinks[6]!.href, '/#chat-top_alpha');
-  assert.equal(emphLinks[6]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
-  assert.equal(emphLinks[7]!.href, '/#system');
-  assert.equal(emphLinks[8]!.textContent, 'artifacts/rfc.md');
-  assert.equal(emphLinks[9]!.href, 'https://example.test/outer');
-  assert.equal(emphLinks[9]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
-  assert.deepEqual(emphRoot.find('p')[1]!.find('em').map((el) => el.children.join('')), ['提示', 'one', 'two']);
-  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认) 与 (aside) and 。');
-  assert.equal(emphRoot.find('em').length, 11);
+  assert.equal(emphLinks[6]!.href, 'https://example.test/guide');
+  assert.equal(emphLinks[7]!.href, '/' + emphSelAddr);
+  assert.equal(emphLinks[7]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(emphLinks[8]!.href, '/#chat-top_alpha');
+  assert.equal(emphLinks[8]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(emphLinks[9]!.href, '/#system');
+  assert.equal(emphLinks[10]!.textContent, 'artifacts/rfc.md');
+  assert.equal(emphLinks[11]!.href, 'https://example.test/outer');
+  assert.equal(emphLinks[11]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
+  assert.deepEqual(emphRoot.find('p')[1]!.find('em').slice(0, 3).map((el) => el.children.join('')), ['提示', 'one', 'two']);
+  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认) 与 (aside) and ，紧接中文 的链接。');
+  assert.equal(emphRoot.find('p')[2]!.children.filter((c) => typeof c === 'string').join(''), '强调选区 。');
+  assert.equal(emphRoot.find('em').length, 13);
   assert.equal(emphRoot.find('strong').length, 2);
-  const emphP2Text = emphRoot.find('p')[2]!.children.filter((c) => typeof c === 'string').join('');
-  assert.match(emphP2Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
+  const emphP3Text = emphRoot.find('p')[3]!.children.filter((c) => typeof c === 'string').join('');
+  assert.match(emphP3Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
 
   // Plugin-declared custom resource kinds in /api/console/pdl auto-link, resolve single & multi-segment address labels, and route via Console selection open.
   const datasetIndex = {
@@ -334,6 +341,13 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   // Disabling beta too removes the link in place.
   assert.equal(dupSync({}), true);
   assert.equal(dupRoot.find('a').length, 0);
+
+  // URL-encoded ?source= references to a changed resource kind also re-render in place so label keys switch from res:<kind>/... to chat-<topic>.
+  const encodedSrc = encodeURIComponent(JSON.stringify({ resource: 'res:dataset/top_other/reports/run-9.json' }));
+  const { root: encodedRoot, syncIndex: encodedSync } = markdown(`间接 #chat-top_reader?source=${encodedSrc}。`, undefined, false, dupIndex);
+  assert.equal(encodedRoot.find('a')[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_other/reports/run-9.json');
+  assert.equal(encodedSync({ beta: dupIndex.beta }), true);
+  assert.equal(encodedRoot.find('a')[0]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_reader');
 
   // Unrelated Markdown documents must NOT re-render DOM nodes when an unrelated resource plugin changes (preserving active highlights/ranges).
   const { root: unrelatedRoot, syncIndex: unrelatedSync } = markdown('纯正文，不引用自定义资源。', undefined, false, dupIndex);

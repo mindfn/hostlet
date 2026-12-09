@@ -7,12 +7,13 @@ function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>
 /* Canonical bare links shared by console and document viewer:
    #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
 const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
-const MD_UNDER_END = '(?:$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]|[.,;:!?](?=$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]))';
-const MD_UNDER_URL = '(?=(?<underUrl>(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’_]|_(?!_*' + MD_UNDER_END + '))+))\\k<underUrl>';
+const MD_UNDER_END = '(?:$|[\\s\\u0000*)\\]}\'"]|[^\\x00-\\x7f]|[.,;:!?](?=$|[\\s\\u0000*)\\]}\'"]|[^\\x00-\\x7f]))';
+const MD_UNDER_HEAD = '(?:https?://|res:[a-z][a-z0-9_-]*/|#(?:chat-|member-|[a-z][a-z0-9_-]*/))';
+const MD_UNDER_URL = '(?=(?<underUrl>' + MD_UNDER_HEAD + '(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’_]|_(?!_*' + MD_UNDER_END + '))+))\\k<underUrl>';
 const MD_EMPHASIS_SOURCE = [
   '(?<star>\\*{2,3})(?=[^\\s*])(?<starBody>.+?)(?<=[^\\s*])\\k<star>',
   '(?<![\\w*])(?<emStar>\\*)(?=[^\\s*])(?<emStarBody>.+?)(?<=[^\\s*])\\*(?![\\w*])',
-  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?<underBody>(?:' + MD_UNDER_URL + '|(?!https?://|res:[a-z][a-z0-9_-]*/).)+?)(?<=[^\\s_])\\k<under>(?!\\w)',
+  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?<underBody>(?:' + MD_UNDER_URL + '|(?!' + MD_UNDER_HEAD + ').)+?)(?<=[^\\s_])\\k<under>(?!\\w)',
 ].join('|');
 const MD_INLINE_TOKEN_SOURCE = [
   '\u0000(?<ph>\\d+)\u0000',
