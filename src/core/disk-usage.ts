@@ -41,17 +41,19 @@ export function dirVersion(stat: Stats, files: number, bytes: number, newest: nu
 /**
  * Measure a directory tree asynchronously: never follows symbolic links, stats in small batches and yields the
  * event loop between them. `skip` holds absolute paths (inside the tree) left out of the count. With `marker`, the
- * same walk also reports which directories hold an entry of that name (of any kind).
+ * same walk also reports which directories hold an entry of that name (of any kind, compared case-insensitively so a
+ * case-insensitive volume's `.GIT` counts as `.git`).
  */
 export async function measureTree(dir: string, dirMtime: number, skip?: ReadonlySet<string>, marker?: string): Promise<TreeUsage> {
   let files = 0, bytes = 0, newest = dirMtime;
   const marked: string[] = [];
+  const wanted = marker?.toLowerCase();
   const queue: string[] = [dir];
   while (queue.length) {
     const current = queue.pop()!;
     const targets: string[] = [];
     for (const entry of await entries(current)) {
-      if (marker && entry.name === marker && marked.at(-1) !== current) marked.push(current);
+      if (wanted && entry.name.toLowerCase() === wanted && marked.at(-1) !== current) marked.push(current);
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
       const child = join(current, entry.name);
       if (!skip?.has(child)) targets.push(child);

@@ -62,12 +62,15 @@ function hasProtectedDescendant(resource: ResourceRef, { retained = [], pinned }
  */
 const GIT_MARKER = '.git';
 async function isCheckout(dir: string): Promise<boolean> {
-  return !!(await fileStat(join(dir, GIT_MARKER)));
+  if (await fileStat(join(dir, GIT_MARKER))) return true;
+  // A case-sensitive volume can still hold a `.GIT` Git accepts elsewhere; the name is matched without case either way.
+  return (await directoryEntries(dir)).some((entry) => entry.name.toLowerCase() === GIT_MARKER);
 }
-/** Some folder between the topic root (not included) and `file` (not included) is a checkout root. */
+/** Some folder from the topic root (included: a topic folder may itself be a checkout) up to `file` (not included) is a checkout root. */
 async function insideCheckout(base: string, file: string): Promise<boolean> {
-  for (let dir = dirname(file); dir !== base && relativeFile(base, dir) !== undefined; dir = dirname(dir)) {
+  for (let dir = dirname(file); relativeFile(base, dir) !== undefined; dir = dirname(dir)) {
     if (await isCheckout(dir)) return true;
+    if (dir === base) break;
   }
   return false;
 }
@@ -104,6 +107,8 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
   let base: string;
   try { base = await realpath(topic.dir); }
   catch (error) { if (disappeared(error)) return []; throw error; }
+  // A topic folder that is itself a checkout keeps everything in it: its tracked files are the repository's.
+  if (await isCheckout(base)) return [];
   const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
   const isMounted = (file: string) => mounted.some((root) => relativeFile(root, file) !== undefined);
   const containsMounted = (dir: string) => mounted.some((root) => relativeFile(dir, root) !== undefined);
@@ -307,6 +312,7 @@ export async function resourceProtection(
     mounted: mounted.some((root) => relativeFile(root, file) !== undefined),
     protectedDescendant: hasProtectedDescendant(address, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
     gitSelf: self || (file !== base && await insideCheckout(base, file)),
-    gitDescendant: directory && !self && (await measureUnit(file, stat!)).gitDescendant,
+    // Reported on its own: a checkout (or a folder inside one) may still hold another repository below it.
+    gitDescendant: directory && (await measureUnit(file, stat!)).gitDescendant,
   };
 }

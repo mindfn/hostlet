@@ -433,7 +433,44 @@ test('Git checkouts in a topic are never cleanup units, whole or by item, and pr
   assert.equal((await protection('tmp/sub/keep.txt'))?.retained, true);
   assert.equal((await protection('tmp/sub'))?.protectedDescendant, true);
   assert.equal((await scan()).items.some(({ path }) => path === 'tmp/sub/keep.txt'), false);
+  // A tracked folder in a clean worktree that holds its own repository: the worktree reports both.
+  const inner = join(top, 'vendor/lib');
+  mkdirSync(inner, { recursive: true });
+  git(inner, 'init', '-q', '-b', 'main');
+  writeFileSync(join(inner, 'c.txt'), 'c');
+  git(inner, 'add', '.');
+  git(inner, 'commit', '-qm', 'inner');
+  assert.deepEqual(await protection('tmp/wt'), { retained: false, pinned: false, mounted: false, protectedDescendant: false, gitSelf: true, gitDescendant: true });
+  assert.deepEqual({ ...await protection('tmp/wt/vendor') }, { retained: false, pinned: false, mounted: false, protectedDescendant: false, gitSelf: true, gitDescendant: true });
+  // An upper-case `.GIT` is a checkout too (case-insensitive volumes accept it).
+  mkdirSync(join(base, 'tmp/upper/repo/.GIT'), { recursive: true });
+  writeFileSync(join(base, 'tmp/upper/repo/.GIT/HEAD'), 'ref: refs/heads/main\n');
+  writeFileSync(join(base, 'tmp/upper/repo/d.txt'), 'd');
+  writeFileSync(join(base, 'tmp/upper/loose.txt'), 'loose');
+  const upper = await scan();
+  assert.deepEqual(upper.items.map(({ path }) => path).filter((path) => path.startsWith('tmp/upper')), ['tmp/upper/loose.txt']);
+  assert.equal((await protection('tmp/upper'))?.gitDescendant, true);
   for (const dir of [top, nested]) git(repo, 'worktree', 'unlock', dir);
+  await t.close();
+});
+
+test('a topic folder that is itself a Git checkout offers nothing to clean', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Repository topic' });
+  const base = realpathSync(topic.dir);
+  execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: base });
+  writeFileSync(join(base, 'tmp/tracked.txt'), 'tracked');
+  writeFileSync(join(base, 'stray.log'), 'stray');
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A'], { cwd: base });
+  execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'all'], { cwd: base });
+  const row = (await inventory(t.host.url)).topics.find(({ id }) => id === topic.id)!;
+  assert.deepEqual(row.items, []);
+  const resources = t.host.runtime.get('storage.topicResources');
+  const stat = lstatSync(join(base, 'stray.log'));
+  const version = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+  assert.deepEqual(await resources.clean(topic.id, [{ resource: topicPathResource(topic.id, 'stray.log'), version }]), []);
+  assert.ok(existsSync(join(base, 'stray.log')) && existsSync(join(base, 'tmp/tracked.txt')));
+  assert.equal((await resources.protection(topic.id, topicPathResource(topic.id, 'tmp/tracked.txt')))?.gitSelf, true);
   await t.close();
 });
 
