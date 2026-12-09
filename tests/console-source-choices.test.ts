@@ -37,7 +37,7 @@ function consoleRows() {
   return { run };
 }
 
-const appScriptPaths = ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/proj.js', 'pdl/engine/frame.js', 'pdl/engine/units.js', 'pdl/engine/pdl-view.js', 'pdl/engine/pdl.js', 'pdl/engine/tree.js', 'pdl/platform/web-links.js', 'app/views.js', 'app/api.js', 'app/topic-status.js', 'app/topic-nav.js', 'app/plugins.js', 'app/topic-local.js', 'app/text-anchor.js', 'app/preview-tools.js', 'app/selection.js', 'app/compose-quote.js', 'app/reference-labels.js', 'app/boot.js'];
+const appScriptPaths = ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/proj.js', 'pdl/engine/frame.js', 'pdl/engine/units.js', 'pdl/engine/pdl-view.js', 'pdl/engine/pdl.js', 'pdl/engine/tree.js', 'pdl/platform/web-links.js', 'app/views.js', 'app/api.js', 'app/topic-status.js', 'app/topic-nav.js', 'app/plugins.js', 'app/topic-local.js', 'app/text-anchor.js', 'app/selection.js', 'app/compose-quote.js', 'app/reference-labels.js', 'app/boot.js'];
 const appScripts = appScriptPaths.map((path) => new Script(read(path), { filename: path }));
 
 function consoleNav() {

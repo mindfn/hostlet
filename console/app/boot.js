@@ -65,7 +65,7 @@ function hlOpen(address, after) {
       const url = URL.parse(new URLSearchParams('preview=' + chat[4]).get('preview'));
       if (!url || !/^https?:$/.test(url.protocol) || webLinkTarget(url) !== 'preview') return false;
       HL_TOPIC_QUERY_SEQ++;
-      opened = function () { hlPreviewShow(url.href); after?.(); };
+      opened = function () { hlOpenPreview(url.href); after?.(); };
     } else if (chat[3]) {
       let value;
       try { value = decodeURIComponent(chat[4]); } catch (e) { return false; }

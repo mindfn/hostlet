@@ -201,7 +201,8 @@ function pdlFrameOf(b, sc, root) {
   const decl = PDL_VIEWS[node], frame = decl.type === 'frame' ? decl : b, data = node === PV.viewId ? root : pdlSourceOf(decl, sc), value = frame.html || frame.src;
   const content = value && value.request ? VM.pluginFrame(pk, value, sc, node) : { src: pv(frame.src, data, data), html: pv(frame.html, data, data) };
   if (content.src) content.src = ioFile(content.src) || content.src;
-  return Object.assign({}, b, content, { key: node, load: content.load || data.load || b.load, on: { message: 'pluginFrameMessage' } });
+  const explicitKey = b.key != null ? pv(b.key, sc, root) : null;
+  return Object.assign({}, b, content, { key: explicitKey || node, load: content.load || data.load || b.load, on: { message: 'pluginFrameMessage' } });
 }
 function pdlViewOf(id, root) {
   const v = pdlLoc(PDL_VIEWS[id]); if (!v || !root) return '';

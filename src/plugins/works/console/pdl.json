@@ -1,4 +1,32 @@
 {
+ "eager": true,
+ "topicViews": [
+  {
+   "id": "files",
+   "view": "ws.files",
+   "title": "t:hl.pdl.s232",
+   "about": "t:hl.pdl.s214",
+   "icon": "folder",
+   "group": "code",
+   "places": [
+    "main",
+    "panel"
+   ],
+   "collapseNavOnMain": true
+  },
+  {
+   "id": "preview",
+   "view": "ws.preview",
+   "title": "t:hl.pdl.s233",
+   "about": "t:hl.pdl.s114",
+   "icon": "globe",
+   "group": "code",
+   "places": [
+    "main",
+    "panel"
+   ]
+  }
+ ],
  "views": {
   "hl.works.overview": {
    "vm": "plugin:works/hlWorksOverview",
@@ -78,6 +106,364 @@
        ]
       }
      ]
+    }
+   ]
+  },
+  "ws.files": {
+   "vm": "plugin:works/hlFiles",
+   "blocks": [
+    {
+     "type": "empty",
+     "text": "$.problem",
+     "when": "$.problem",
+     "action": {
+      "type": "button",
+      "label": "t:hl.pdl.s195",
+      "act": "plugin:works/hlTopicSet"
+     }
+    },
+    {
+     "type": "panes",
+     "when": "!$.problem",
+     "panes": [
+      {
+       "key": "tree",
+       "title": "t:hl.files.tree",
+       "min": 220,
+       "max": 300,
+       "blocks": [
+        {
+         "type": "tree",
+         "id": "hl-files",
+         "nodes": "$.tree",
+         "row": {
+          "key": "@path",
+          "lead": [
+           {
+            "icon": "@icon",
+            "size": "s"
+           }
+          ],
+          "title": "@name",
+          "inlineEdit": {
+           "key": "@editKey",
+           "value": "@name",
+           "act": "plugin:works/hlFileRenameSave",
+           "args": {
+            "k": "@path"
+           },
+           "label": "t:common.rename",
+           "selectStem": "@selectStem",
+           "when": "@canEdit"
+          },
+          "cur": "@cur",
+          "cols": [
+           {
+            "v": "@size",
+            "w": "num",
+            "when": "@size"
+           }
+          ],
+          "acts": [
+           {
+            "icon": "more",
+            "label": "t:common.moreActions",
+            "when": "@hasActions",
+            "args": {
+             "k": "@path"
+            },
+            "items": [
+             {
+              "label": "t:hl.files.copyFullPath",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "copy"
+              }
+             },
+             {
+              "label": "@retainLabel",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "retain"
+              },
+              "when": "@canRetain"
+             },
+             {
+              "label": "t:common.rename",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "rename"
+              },
+              "when": "@canEdit"
+             },
+             {
+              "label": "t:hl.files.newFolder",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "mkdir"
+              },
+              "when": "@canMkdir"
+             },
+             {
+              "label": "t:common.delete",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "remove"
+              },
+              "when": "@canEdit",
+              "tone": "danger"
+             }
+            ]
+           }
+          ]
+         },
+         "fileAct": "plugin:works/hlFileOpen",
+         "fileArgs": {
+          "p": "@path",
+          "here": true
+         }
+        }
+       ]
+      },
+      {
+       "key": "file",
+       "title": "t:hl.files.file",
+       "min": 520,
+       "when": "$.picked",
+       "back": {
+        "act": "plugin:works/hlFilePickClose"
+       },
+       "blocks": [
+        {
+         "type": "view",
+         "id": "ws.file",
+         "data": "$.file",
+         "when": "$.picked"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "ws.file": {
+   "vm": "plugin:works/hlFile",
+   "blocks": [
+    {
+     "type": "toolbar",
+     "when": "!$.viewer",
+     "items": [
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.path"
+      },
+      {
+       "type": "grow"
+      },
+      {
+       "type": "seg",
+       "when": "$.canPreview",
+       "value": "$.mode",
+       "options": [
+        {
+         "v": "render",
+         "label": "t:hl.preview.rendered"
+        },
+        {
+         "v": "source",
+         "label": "t:hl.preview.source"
+        }
+       ],
+       "act": "plugin:works/hlFileMode",
+       "args": {
+        "p": "$.key"
+       }
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "more",
+       "label": "t:hl.pdl.s132",
+       "items": [
+        {
+         "label": "t:hl.pdl.s226",
+         "act": "plugin:works/hlFileReload",
+         "args": {
+          "p": "$.key"
+         }
+        },
+        {
+         "label": "$.revealLabel",
+         "act": "plugin:works/hlFileReveal",
+         "args": {
+          "p": "$.key"
+         }
+        }
+       ]
+      }
+     ]
+    },
+    {
+     "type": "empty",
+     "text": "$.problem",
+     "when": "$.problem"
+    },
+    {
+     "type": "frame",
+     "src": "$.viewer",
+     "key": "$.frameKey",
+     "tall": true,
+     "title": "$.path",
+     "on": {
+      "message": "pluginFrameMessage"
+     },
+     "when": "$.viewer"
+    },
+    {
+     "type": "view",
+     "id": "ws.preview",
+     "data": "$.preview",
+     "when": "$.preview"
+    },
+    {
+     "type": "component",
+     "use": "documentTools",
+     "props": "$.key",
+     "when": "$.canDocumentTools"
+    },
+    {
+     "type": "markdown",
+     "text": "$.text",
+     "when": "$.showMd"
+    },
+    {
+     "type": "pre",
+     "text": "$.text",
+     "when": "$.showText"
+    },
+    {
+     "type": "component",
+     "use": "inlineImage",
+     "props": "$.imageData",
+     "when": "$.image"
+    },
+    {
+     "type": "notice",
+     "tone": "warn",
+     "text": "t:hl.pdl.s126",
+     "when": "$.truncated"
+    }
+   ]
+  },
+  "ws.preview": {
+   "vm": "plugin:works/hlPreview",
+   "blocks": [
+    {
+     "type": "toolbar",
+     "when": "$.navigation",
+     "items": [
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "left",
+       "label": "t:hl.preview.back",
+       "act": "plugin:works/hlPreviewHistory",
+       "args": {
+        "key": "$.key",
+        "step": -1
+       },
+       "disabled": "$.noBack"
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "right",
+       "label": "t:hl.preview.forward",
+       "act": "plugin:works/hlPreviewHistory",
+       "args": {
+        "key": "$.key",
+        "step": 1
+       },
+       "disabled": "$.noForward"
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "refresh",
+       "label": "t:hl.pdl.s039",
+       "act": "plugin:works/hlPreviewReload",
+       "args": {
+        "key": "$.key"
+       },
+       "disabled": "$.empty"
+      },
+      {
+       "type": "input",
+       "grow": true,
+       "id": "$.inputId",
+       "label": "t:hl.pdl.s063",
+       "placeholder": "t:hl.pdl.s006",
+       "value": "$.input",
+       "args": {
+        "key": "$.key"
+       },
+       "on": {
+        "enter": "plugin:works/hlPreviewGo"
+       }
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "ext",
+       "label": "t:hl.pdl.s059",
+       "act": "plugin:works/hlPreviewExternal",
+       "args": {
+        "key": "$.key"
+       },
+       "disabled": "$.empty"
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "link",
+       "label": "t:hl.preview.quoteAddress",
+       "act": "plugin:works/hlPreviewQuote",
+       "args": {
+        "key": "$.key"
+       },
+       "disabled": "$.empty"
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "plus",
+       "label": "t:hl.preview.newTab",
+       "act": "plugin:works/hlPreviewNew"
+      }
+     ]
+    },
+    {
+     "type": "empty",
+     "text": "t:hl.pdl.s066",
+     "when": "!$.src"
+    },
+    {
+     "type": "component",
+     "use": "documentTools",
+     "props": "$.documentTools",
+     "when": "$.src"
+    },
+    {
+     "type": "frame",
+     "src": "$.src",
+     "key": "$.frameKey",
+     "tall": true,
+     "title": "$.title",
+     "on": {
+      "message": "pluginFrameMessage"
+     },
+     "when": "$.src"
     }
    ]
   }

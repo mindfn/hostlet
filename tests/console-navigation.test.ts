@@ -11,12 +11,13 @@ const read = (path: string) => readFileSync(new URL('../console/' + path, import
 const readPlugin = (path: string) => readFileSync(new URL('../src/plugins/' + path, import.meta.url), 'utf8');
 const { pdl, i18n: themeI18n } = JSON.parse(read('theme/theme.json'));
 const promptPdl = JSON.parse(readPlugin('prompt/console/pdl.json'));
+const worksPdl = JSON.parse(readPlugin('works/console/pdl.json'));
 const pdlSource = JSON.parse(JSON.stringify(pdl));
 const tZh = (v: unknown): unknown => {
   if (typeof v !== 'string' || !v.startsWith('t:')) return v;
   return v.slice(2).split('.').reduce((o: any, k) => o?.[k], themeI18n.zh) ?? v;
 };
-const scriptPaths = ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/proj.js', 'pdl/engine/frame.js', 'pdl/engine/units.js', 'pdl/engine/pdl-view.js', 'pdl/engine/pdl.js', 'pdl/engine/tree.js', 'pdl/platform/web-links.js', 'app/views.js', 'app/api.js', 'app/topic-status.js', 'app/topic-nav.js', 'app/plugins.js', 'app/topic-local.js', 'app/text-anchor.js', 'app/preview-tools.js', 'app/selection.js', 'app/compose-quote.js', 'app/reference-labels.js', 'app/boot.js'];
+const scriptPaths = ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/proj.js', 'pdl/engine/frame.js', 'pdl/engine/units.js', 'pdl/engine/pdl-view.js', 'pdl/engine/pdl.js', 'pdl/engine/tree.js', 'pdl/platform/web-links.js', 'app/views.js', 'app/api.js', 'app/topic-status.js', 'app/topic-nav.js', 'app/plugins.js', 'app/topic-local.js', 'app/text-anchor.js', 'app/selection.js', 'app/compose-quote.js', 'app/reference-labels.js', 'app/boot.js'];
 const scripts = scriptPaths.map((path) => new Script(read(path), { filename: path }));
 
 /** Run the console's navigation with its real page declarations, without mounting the views. */
@@ -26,6 +27,12 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>()) {
   const context = createContext({
     mentionSyntax,
     pdl, themeI18n, location, navigator: { platform: 'MacIntel' }, AbortController, AbortSignal, URL, URLSearchParams, setTimeout, clearTimeout, queueMicrotask, requestAnimationFrame() {},
+    EventTarget, CustomEvent, MessageChannel,
+    CSS: { escape: (s: string) => String(s).replace(/([^\w-])/g, '\\$1') },
+    DOMRect: class {
+      left: number; top: number; width: number; height: number; right: number; bottom: number;
+      constructor(x = 0, y = 0, w = 0, h = 0) { this.left = x; this.top = y; this.width = w; this.height = h; this.right = x + w; this.bottom = y + h; }
+    },
     localStorage: {
       getItem(key: string) { return prefs.get(key) ?? null; },
       setItem(key: string, value: string) { prefs.set(key, value); },
@@ -2661,14 +2668,29 @@ test('opening an archived topic reveals its folder and leaves its original path 
 test('markdown file links open in the workbench after normalizing file URLs and line suffixes', async () => {
   const nav = consoleNav(true);
   nav.run(`
-    HL.topic = { id: 'top_here' };
     globalThis.located = [];
     globalThis.opened = [];
     globalThis.hlFetch = function (_method, url) {
+      if (url.endsWith('/roots')) return Promise.resolve([]);
       globalThis.located.push(url);
       return Promise.resolve({ root: 0, path: 'artifacts/rfc.md' });
     };
-    A.hlFileOpen = function (d) { globalThis.opened.push(d.p); };
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    S.route = 'chat';
+    globalThis.hlFetch = function (_method, url) {
+      if (url.endsWith('/roots')) return Promise.resolve([]);
+      if (url.includes('/locate?')) {
+        globalThis.located.push(url);
+        return Promise.resolve({ root: 0, path: 'artifacts/rfc.md' });
+      }
+      if (url.includes('/file?')) return Promise.resolve({ kind: 'text', text: '' });
+      return Promise.resolve({});
+    };
+    ENGINE_PARTS.openTab = (_region, key) => { globalThis.opened.push(key.replace(/^file:/, '')); };
+    render = () => {};
   `);
   await nav.run("A.fileOpen({ v: '///Users/me/.hostlet/topics/top_here/artifacts/rfc%201.md#L10-L20' })");
   await nav.run("A.fileOpen({ v: '/Users/me/workspace/hostlet/docs/topic-design.md:34' })");
@@ -3052,13 +3074,18 @@ test('reopening a draft prunes sent attachments while a newer upload waits for i
   assert.equal(nav.run('JSON.stringify(HL.topic.attach)'), nav.run('JSON.stringify([keep])'));
 });
 
-test('Markdown accepts CommonMark angle targets and local paths in inline code', () => {
+test('Markdown accepts CommonMark angle targets and local paths in inline code', async () => {
   const nav = consoleNav(true);
   nav.run(`
     fixtureTopics([{ id: 't', dir: '/Users/me/topic' }]);
     HL.topic = fixtureTopicAt(0);
-    HL.about = { id: 't', roots: [{ root: '0', dir: '/Users/me/topic' }, { root: '1', dir: '/Users/me/ref' }, { root: '2', dir: '/Users/me/.hostlet/topics/top_reference' }] };
+    hlFetch = async (_method, url) => url.endsWith('/roots')
+      ? [{ root: '0', dir: '/Users/me/topic' }, { root: '1', dir: '/Users/me/ref' }, { root: '2', dir: '/Users/me/.hostlet/topics/top_reference' }]
+      : [];
+    render = () => {};
   `);
+  mountConsolePlugin(nav, 'works');
+  await flushConsolePromises();
   const show = (md: string) => nav.run('mdHtml(' + JSON.stringify(md) + ')') as string;
   const path = '/Users/me/.hostlet/topics/top_x/artifacts/rfc-SDK 示例.md';
   const angle = show('[这份 RFC](<' + path + '>)');
@@ -3116,9 +3143,20 @@ test('links in Markdown use their labels in summaries and resolve a file in its 
     HL.topic = fixtureTopicAt(1);
     let readFrom, openedIn;
     A.hlTopic = ({ id, after }) => { HL.topic = hlTopic(id); return after(); };
-    hlFetch = async (_method, path) => { readFrom = path; return { root: '0', path: 'summary.md' }; };
-    A.hlFileOpen = ({p}) => { openedIn = [HL.topic.id, p]; };
+    hlFetch = async (_method, path) => {
+      if (path.endsWith('/roots')) return [];
+      if (path.includes('/locate?')) { readFrom = path; return { root: '0', path: 'summary.md' }; }
+      if (path.includes('/file?')) {
+        const q = new URLSearchParams(path.slice(path.indexOf('?') + 1));
+        openedIn = [HL.topic.id, q.get('root') + ':' + q.get('path')];
+        return { kind: 'text', text: '' };
+      }
+      return {};
+    };
+    ENGINE_PARTS.openTab = () => {};
+    render = () => {};
   `);
+  mountConsolePlugin(nav, 'works');
   await nav.run("A.fileOpen({ v: '/topics/parent/summary.md' })");
   assert.equal(nav.run('readFrom'), '/api/topics/parent/locate?path=%2Ftopics%2Fparent%2Fsummary.md');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), ['parent', '0:summary.md']);
@@ -3129,21 +3167,26 @@ test('a webpage uses the file reader when picked there and the browser when open
   nav.run(`
     HL.topic = { id: 'top_here' };
     fixtureTopics([HL.topic]);
-    HLF.topic = HL.topic.id;
     hlEffectiveMain = () => 'files';
     render = () => {};
     const opened = [];
     ENGINE_PARTS.openTab = (_region, key) => opened.push(key);
     const file = '0:artifacts/demo.page', src = '/p/top_here/0/artifacts/demo.page';
-    HLF.files[file] = { kind: 'text', text: '<button>Demo</button>', preview: src };
+    hlFetch = async (_method, url) => {
+      if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
+      if (url.includes('/file?')) return { kind: 'text', text: '<button>Demo</button>', preview: src };
+      return [];
+    };
   `);
+  mountConsolePlugin(nav, 'works');
   const state = (expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
-  nav.run("A.hlFileOpen({ p: file, here: true })");
-  assert.deepEqual(state('[HLF.filesPick, hlFileModel(file, "top_here").preview.src, opened]'), ['0:artifacts/demo.page', '/p/top_here/0/artifacts/demo.page', []]);
-  nav.run("A.hlFileMode({ p: file, v: 'source' })");
-  assert.deepEqual(state('[(hlFileModel(file, "top_here").preview), hlFileModel(file, "top_here").showText]'), [null, true]);
-  await nav.run('A.hlFileOpen({ p: file })');
-  assert.deepEqual(state('[VM.hlPreview().src, opened]'), ['/p/top_here/0/artifacts/demo.page', ['preview']]);
+  nav.run("S.route = 'chat'; A['plugin:works/hlFileOpen']({ p: file, here: true }); VM['plugin:works/hlFiles']();");
+  await flushConsolePromises();
+  assert.deepEqual(state('[VM["plugin:works/hlFiles"]().file.key, hlResourceProvider().fileModel(file, "top_here").preview.src, opened]'), ['0:artifacts/demo.page', '/p/top_here/0/artifacts/demo.page', []]);
+  nav.run("A['plugin:works/hlFileMode']({ p: file, v: 'source' })");
+  assert.deepEqual(state('[hlResourceProvider().fileModel(file, "top_here").preview, hlResourceProvider().fileModel(file, "top_here").showText]'), [null, true]);
+  await nav.run("A['plugin:works/hlFileOpen']({ p: file })");
+  assert.deepEqual(state('[VM["plugin:works/hlPreview"]().src, opened]'), ['/p/top_here/0/artifacts/demo.page', ['preview']]);
   assert.match(nav.run("mdHtml('[看演示](files/交互演示.html)')"), /data-act="fileOpen"/);
 });
 
@@ -3154,6 +3197,11 @@ test('the workbench offers preview independently of the tabs a topic preopens', 
     const BUILTIN_PALETTES = [];
     pdlThemeLoad({ panelGroups: pdl.panelGroups, slots: { 'panel.tools': pdl.slots['panel.tools'] } }, {});
     pdlEntryReset();
+    hlFetch = async () => [];
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
     const topic = { id: 'top_preview', view: null };
     fixtureTopics([topic]);
     HL.topic = { id: topic.id };
@@ -3201,21 +3249,25 @@ test('web preview history belongs to its workbench tab and accepts local develop
   const nav = consoleNav(true);
   nav.run(`
     HL.topic = { id: 'top_here' };
-    HLF.topic = HL.topic.id;
+    fixtureTopics([HL.topic]);
+    hlFetch = async () => [];
     render = () => {};
     ENGINE_PARTS.openTab = () => {};
-    hlPreviewShow('localhost:5173');
-    hlPreviewShow('https://example.invalid/docs');
-    A.hlPreviewHistory({ key: 'preview', step: -1 });
   `);
-  assert.equal(nav.run('VM.hlPreview().src'), 'http://localhost:5173/');
-  assert.equal(nav.run('VM.hlPreview().noForward'), false);
-  nav.run('A.hlPreviewNew(); hlPreviewShow("http://localhost:3000/", "preview:1");');
-  assert.equal(nav.run('VM.hlPreview("preview:1").src'), 'http://localhost:3000/');
-  assert.equal(nav.run('VM.hlPreview().src'), 'http://localhost:5173/');
-  nav.run('hlPreviewShow("docs/index.html", "preview");');
-  assert.equal(nav.run('VM.hlPreview().src'), '/p/top_here/0/docs/index.html');
-  assert.equal(nav.run('VM.hlPreview().noForward'), true);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
+    hlOpenPreview('localhost:5173');
+    hlOpenPreview('https://example.invalid/docs');
+    A['plugin:works/hlPreviewHistory']({ key: 'preview', step: -1 });
+  `);
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://localhost:5173/');
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().noForward'), false);
+  nav.run('A["plugin:works/hlPreviewNew"](); hlOpenPreview("http://localhost:3000/", "preview:1");');
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]("preview:1").src'), 'http://localhost:3000/');
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://localhost:5173/');
+  nav.run('hlOpenPreview("docs/index.html", "preview");');
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), '/p/top_here/0/docs/index.html');
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().noForward'), true);
 });
 
 test('clicking browser links hands off only external URLs while automatic opens stay in the workbench', async () => {
@@ -3227,7 +3279,7 @@ test('clicking browser links hands off only external URLs while automatic opens 
     navigator.userActivation = { isActive: true };
     window.open = (url, target) => opens.push(['tab', url, target]);
     globalThis.fetch = async (path, {method, body}) => { opens.push([method, path, JSON.parse(body).url]); return {ok: true}; };
-    hlPreviewShow = (url) => opens.push(['preview', url]);
+    hlResourceProvider = () => ({ openPreview: (url) => { opens.push(['preview', url]); return 'preview:0'; } });
   `);
   await nav.run("hlOpenWebLink('https://example.invalid/page')");
   nav.run("hlOpenWebLink('http://127.0.0.1:5173'); hlOpenWebLink('/p/top_here/0/page.html'); hlWorkbenchShow('https://example.invalid/agent')");
@@ -4470,12 +4522,17 @@ test('preview sources route to the live page and source locators retain the file
     hlDocumentFor = () => null;
     hlDocumentFrameFor = () => null;
     hlFetch = (_method, url) => {
+      if (url.endsWith('/roots')) return Promise.resolve([]);
       const { view } = JSON.parse(new URL(url, location.origin).searchParams.get('locator'));
       return Promise.resolve({ title: 'index.html', open: view === 'preview'
         ? { url: ${JSON.stringify(preview)}, inline: 'web' }
         : { url: '/works/view.html', frame: true } });
     };
-    hlOpenPreviewLocation = (topicId, source, url) => routes.push([topicId, source, url]);
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
+    HL_RESOURCE_PROVIDER.provider.openPreviewLocation = (topicId, source, url) => routes.push([topicId, source, url]);
     hlWorkbenchShow = (url, title, frame) => routes.push([url, title, frame]);
   `);
   const locator = { view: 'preview', text: 'Term', prefix: 'Second ', suffix: ' only' };
@@ -4484,7 +4541,13 @@ test('preview sources route to the live page and source locators retain the file
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), [
     ['top_here', { resource, locator }, preview], ['/works/view.html', 'index.html', true],
   ]);
-  assert.equal(nav.run('hlPreviewMount("http://localhost:4171' + preview + '")'), null);
+  // A cross-origin preview URL is rejected by the preview mount bridge.
+  nav.run(`
+    const badFrame = { src: 'http://localhost:4171' + ${JSON.stringify(preview)}, dataset: { frameKey: 'bad' }, matches: () => true, isConnected: true, contentWindow: { postMessage() { throw new Error('must not connect cross-origin'); } } };
+    document.querySelector = () => ({});
+    HL_RESOURCE_PROVIDER.provider.previewDocument('bad');
+  `);
+  assert.equal(nav.run("HL_RESOURCE_PROVIDER.provider.previewDocument('bad')"), undefined);
 });
 
 test('a sent selection link reaches the real message inside a folded floor with its original locator', async () => {
@@ -4945,7 +5008,7 @@ test('signal tabs keep independent label searches and reuse the inbox read as co
 });
 
 test('the file tree carries no refresh button, roots caption or empty hint', () => {
-  const text = JSON.stringify(pdl.views['ws.files']);
+  const text = JSON.stringify(worksPdl.views['ws.files']);
   assert.doesNotMatch(text, /hlFilesRefresh/);
   assert.doesNotMatch(text, /rootsLabel/);
   assert.doesNotMatch(text, /hl\.files\.pick/);
@@ -4956,8 +5019,11 @@ test('the rendered project tree exposes the actions granted to each row', () => 
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js',
     'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
   nav.run(`
-    const BUILTIN_PALETTES = [], PDL_SYS_THEMES = [];
-    pdlThemeLoad({ frags: pdl.frags, views: { 'ws.files': pdl.views['ws.files'] } }, {});
+    hlFetch = async () => [];
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
     const files = PDL_VIEWS['ws.files'].blocks.find(b => b.type === 'panes').panes[0].blocks[0];
     const ops = node => {
       const vm = { tree: { '': [{ path: '0:artifacts/sample', name: 'sample', hasActions: true, ...node }] } };
@@ -7817,12 +7883,12 @@ test('plugins register workspace pages, workbench tabs, and a message action wit
     pdl.slots['nav.settings'].kids.some((item: { id: string }) => item.id === 'memory'),
     false,
   );
-  assert.deepEqual(JSON.parse(consoleNav().run("JSON.stringify(hlViewEntries('main').map((v) => v.id))")), ['chat', 'files', 'preview', 'run', 'overview']);
+  assert.deepEqual(JSON.parse(consoleNav().run("JSON.stringify(hlViewEntries('main').map((v) => v.id))")), ['chat', 'run', 'overview']);
   assert.deepEqual(pdl.spaces.workspace.routes, ['chat', 'home', 'trash']);
 
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js');
-  const index: Record<string, unknown> = Object.fromEntries(['schedule', 'plans', 'memory', 'ops'].map((id) => {
+  const index: Record<string, unknown> = Object.fromEntries(['works', 'schedule', 'plans', 'memory', 'ops'].map((id) => {
     const fragment = JSON.parse(readPlugin(id + '/console/pdl.json'));
     return [id, {
       ...fragment,
@@ -7862,7 +7928,7 @@ test('plugins register workspace pages, workbench tabs, and a message action wit
     hlPluginIndexApply(started, index);
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(REGION_TABS.panel.menu())')), [
-    'files', 'preview', 'run', 'schedule', 'plans', 'memory', 'ops.topic',
+    'run', 'files', 'preview', 'schedule', 'plans', 'memory', 'ops.topic',
   ]);
   assert.equal(nav.run("pdlSlotOf('plugin:ops/open-ops')"), null);
   assert.equal(nav.run("pdlSlotOf('plugin:plans/msg.plan')"), null);
@@ -7886,7 +7952,7 @@ test('plugins register workspace pages, workbench tabs, and a message action wit
   assert.equal(nav.run("pdlSlotOf('plugin:plans/panel.plans')"), null);
   assert.equal(nav.run("PAGES.memory"), undefined);
   assert.equal(nav.run("hlViewShown('memory')"), false);
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(REGION_TABS.panel.menu())')), ['files', 'preview', 'run']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(REGION_TABS.panel.menu())')), ['run']);
 });
 
 test('a reloaded plugin keeps its panel tabs, but removed views and disabled plugins close them', () => {
@@ -8206,7 +8272,10 @@ test('returning to a new topic closes the workbench consistently without disabli
 });
 
 test('registered default workbench tabs are available beside the homepage and respect the topic and browser choices', () => {
-  const { run } = consoleNav(true);
+  const nav = consoleNav(true);
+  nav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(nav, 'works');
+  const { run } = nav;
   run(`
     document.visibilityState = 'hidden';
     const topic = { id: 'top_a', view: null };
@@ -8234,6 +8303,8 @@ test('registered default workbench tabs are available beside the homepage and re
 function workbenchBrowser(prefs = new Map<string, string>()) {
   const nav = consoleNav(true, prefs);
   nav.load('pdl/library/tabs.js');
+  nav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(nav, 'works');
   nav.run(`
     hlViewChanged = () => {};
     REGION_TABS.panel.afterSwitch = hlViewChanged;
@@ -8243,7 +8314,7 @@ function workbenchBrowser(prefs = new Map<string, string>()) {
     function visit(id, view) {
       if (!hlTopic(id)) hlRememberTopic({ id, title: id, view });
       HL.topic = { id }; S.thread = id;
-      hlFilesFor(); hlPanelApplyTopic(id); render();
+      hlTopicVisitReset(); hlPanelApplyTopic(id); render();
     }
     function layout() {
       return { tabs: rtKeys('panel'), active: navTabCur('panel'), open: !!S.panel,
@@ -8333,6 +8404,8 @@ test('pinned workbench tabs persist across topics, stay active while carried ope
   // Reload restores pinned tab even when plugin view registers after initial visit.
   const reloadedNav = consoleNav(true, prefs);
   reloadedNav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js', 'pdl/library/tabs.js');
+  reloadedNav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(reloadedNav, 'works');
   reloadedNav.run(`
     hlViewChanged = () => {};
     REGION_TABS.panel.afterSwitch = hlViewChanged;
@@ -8342,7 +8415,7 @@ test('pinned workbench tabs persist across topics, stay active while carried ope
     function visit(id, view) {
       if (!hlTopic(id)) hlRememberTopic({ id, title: id, view });
       HL.topic = { id }; S.thread = id;
-      hlFilesFor(); hlPanelApplyTopic(id); render();
+      hlTopicVisitReset(); hlPanelApplyTopic(id); render();
     }
     function layout() {
       return { tabs: rtKeys('panel'), active: navTabCur('panel'), open: !!S.panel,
@@ -8368,7 +8441,7 @@ test('pinned workbench tabs persist across topics, stay active while carried ope
   const inactiveChip = reloaded("rtChip('panel', rtTab('panel', 'plans'))") as string;
   assert.match(inactiveChip, /data-pinned="true"/);
   assert.match(inactiveChip, /data-i="pin"/);
-  reloaded("const tmp = hlFileKey('0:notes.md'); S.panel = tmp; render();");
+  reloaded("const tmp = hlResourceProvider().panelContent('file', { p: '0:notes.md' }); S.panel = tmp; render();");
   const tmpChip = reloaded("rtChip('panel', rtTab('panel', 'file:0:notes.md'))") as string;
   assert.doesNotMatch(tmpChip, /data-op="pin"/);
   // Closing a pinned tab unpins it so it does not reappear on next topic switch.
@@ -8478,7 +8551,7 @@ test('temporary content and navigation histories stay in their own visit while u
     registerView({ id: 'lazy.panel', places: ['panel'], available: () => available });
     visit('alpha');
     S.panel = 'files'; S.panel = 'lazy.panel'; render();
-    const tab = hlFileKey('0:private.md');
+    const tab = hlResourceProvider().panelContent('file', { p: '0:private.md' });
     S.panel = tab;
     NAV.st[navTabKey('panel', tab)] = [navLayer('detail', { url: '/private' })];
     NAV.fwd[navTabKey('panel', 'preview')] = [navLayer('preview-detail')];
@@ -8504,7 +8577,10 @@ test('temporary content and navigation histories stay in their own visit while u
 });
 
 test('a declared workspace keeps focus and its temporary chat panel closes when chat is centered', () => {
-  const { run } = consoleNav(true);
+  const nav = consoleNav(true);
+  nav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(nav, 'works');
+  const { run } = nav;
   run(`
     document.visibilityState = 'hidden';
     const topic = { id: 'top_a', view: null };
@@ -9484,19 +9560,22 @@ test('the overview commits only a confirmed native folder to the topic that open
 });
 
 test('a remote console accepts a folder on the host', async () => {
-  const { run } = consoleNav(true);
-  run(`
+  const nav = consoleNav(true);
+  nav.run(`
     window.top = window;
     location.hostname = 'remote.example';
     HL.topic = { id: 'top_remote' };
     render = hlAboutRead = () => {};
     const requests = [];
     hlFetch = async (method, path, body) => {
+      if (path.endsWith('/roots')) return [];
       requests.push([method, path, body]);
       return { path: '/remote/目录' };
     };
-    A.hlOverviewAddDir();
   `);
+  mountConsolePlugin(nav, 'works');
+  const { run } = nav;
+  run(`A.hlOverviewAddDir();`);
   assert.equal(run('S.dialog.fields[0].label'), '宿主上的目录路径');
   assert.equal(run('requests.length'), 0);
   await run("document.getElementById = () => ({ value: '/remote/目录' }); S.dialog.on()");
@@ -9653,7 +9732,10 @@ test('the conversation selects a visible range and moves the selected messages i
 });
 
 test('the conversation is not repeated beside itself, and comes back as a side tab for another main view', () => {
-  const { run } = consoleNav(true);
+  const nav = consoleNav(true);
+  nav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(nav, 'works');
+  const { run } = nav;
   run(`
     const topic = { id: 'top_tabs', title: 't', view: null };
     fixtureTopics([topic, { id: 'top_other', title: 'o' }]);
@@ -9670,25 +9752,36 @@ test('the conversation is not repeated beside itself, and comes back as a side t
   assert.equal(run('S.panel'), 'chat');
 });
 
-test('files in the main pane opens the target directory and first file, and never overrides manual sidebar expansion', () => {
-  const { run } = consoleNav(true);
+test('files in the main pane opens the target directory and first file, and never overrides manual sidebar expansion', async () => {
+  const nav = consoleNav(true);
+  const { run } = nav;
   run(`
     const topic = { id: 'top_read', title: 't', view: { main: 'files', panel: 'chat', args: { dir: '0:artifacts/guide' } } };
     fixtureTopics([topic, { id: 'top_other', title: 'o' }]);
     HL.topic = { id: topic.id, text: 'draft' };
-    HLF.topic = topic.id;
-    HLF.dirs[''] = [{ root: '0', name: '主题目录', path: '0:', dir: true }];
-    HLF.dirs['0:'] = [{ name: 'artifacts', path: '0:artifacts', dir: true }];
-    HLF.dirs['0:artifacts'] = [{ name: 'guide', path: '0:artifacts/guide', dir: true }];
-    HLF.dirs['0:artifacts/guide'] = [
-      { name: '子目录', path: '0:artifacts/guide/子目录', dir: true, size: 0 },
-      { name: '01-第一次.md', path: '0:artifacts/guide/01-第一次.md', dir: false, size: 1024 },
-      { name: '02-第二次.md', path: '0:artifacts/guide/02-第二次.md', dir: false, size: 2048 },
-      { name: '附录.pdf', path: '0:artifacts/guide/附录.pdf', dir: false, size: 4096 }
-    ];
     ENGINE_PARTS.tabVisible = () => [];
-    hlFetch = () => Promise.resolve({ kind: 'text', text: '' });
-    hlPanelApplyTopic(topic.id);
+    hlFetch = async (_method, url) => {
+      if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
+      if (url.includes('/files?')) {
+        const dir = new URLSearchParams(url.slice(url.indexOf('?') + 1)).get('dir') || '';
+        if (dir === '') return [{ name: 'artifacts', path: 'artifacts', dir: true }];
+        if (dir === 'artifacts') return [{ name: 'guide', path: 'artifacts/guide', dir: true }];
+        if (dir === 'artifacts/guide') return [
+          { name: '子目录', path: 'artifacts/guide/子目录', dir: true, size: 0 },
+          { name: '01-第一次.md', path: 'artifacts/guide/01-第一次.md', dir: false, size: 1024 },
+          { name: '02-第二次.md', path: 'artifacts/guide/02-第二次.md', dir: false, size: 2048 },
+          { name: '附录.pdf', path: 'artifacts/guide/附录.pdf', dir: false, size: 4096 }
+        ];
+        return [];
+      }
+      return { kind: 'text', text: '' };
+    };
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  run(`
+    hlMainReset('top_read');
+    hlPanelApplyTopic('top_read');
     ENGINE_PARTS.deferRender(true);
   `);
   assert.equal(run('hlMainViewAllowed("reading")'), false, 'custom reading view is gone');
@@ -9696,18 +9789,21 @@ test('files in the main pane opens the target directory and first file, and neve
   assert.equal(run('hlView("files", "main").view'), 'ws.files');
   assert.equal(run('hlEffectiveMain()'), 'files');
   assert.equal(run('S.panel'), 'chat', 'the conversation stays at the side');
-  const model = JSON.parse(run('JSON.stringify(VM.hlFiles())')) as {
+  run("VM['plugin:works/hlFiles']()");
+  await flushConsolePromises();
+  const model = JSON.parse(run('JSON.stringify(VM["plugin:works/hlFiles"]())')) as {
     picked: boolean;
+    file: { key: string } | null;
     tree: Record<string, Array<{ path: string; cur?: boolean }>>;
   };
   assert.equal(run("!!S.folds['tree:hl-files']['0:'] && !!S.folds['tree:hl-files']['0:artifacts'] && !!S.folds['tree:hl-files']['0:artifacts/guide']"), true, 'target directory chain is expanded');
   assert.equal(model.picked, true);
-  assert.equal(run('HLF.filesPick'), '0:artifacts/guide/01-第一次.md', 'first file in target directory is opened');
+  assert.equal(model.file?.key, '0:artifacts/guide/01-第一次.md', 'first file in target directory is opened');
   assert.equal(model.tree['0:artifacts/guide'].find((item) => item.path === '0:artifacts/guide/01-第一次.md')?.cur, true, 'active file is marked current in tree');
-  run("A.hlFilePickClose()");
-  assert.equal(run('VM.hlFiles().picked'), false, 'closing the file returns to the tree without re-auto-picking');
-  run("A.hlFileOpen({ p: '0:artifacts/guide/附录.pdf', here: true })");
-  assert.equal(run('HLF.filesPick'), '0:artifacts/guide/附录.pdf');
+  run("A['plugin:works/hlFilePickClose']()");
+  assert.equal(run("VM['plugin:works/hlFiles']().picked"), false, 'closing the file returns to the tree without re-auto-picking');
+  run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/guide/附录.pdf', here: true })");
+  assert.equal(run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/guide/附录.pdf');
 
   // Entering files main view from chat performs one-shot normal collapse; manual expand persists across reloads and topic switches.
   run(`
@@ -9789,6 +9885,8 @@ test('view-backed draggable popups unwrap the display:contents vw-view shell to 
 test('a main window holds tabs: one has no strip, a second adds it, and the visit choice is not the topic default', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js');
+  nav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(nav, 'works');
   const { run } = nav;
   assert.equal(nav.run("REGION_TABS.panel.acts('files').icon"), 'panelLeft');
   run(`
@@ -9882,7 +9980,10 @@ test('reordering retargets sibling animation from its visible position and respe
 });
 
 test('a declared main view is entered once when it arrives, and leaving the topic starts from it again', () => {
-  const { run } = consoleNav(true);
+  const nav = consoleNav(true);
+  nav.run('hlFetch = async () => []; render = () => {};');
+  mountConsolePlugin(nav, 'works');
+  const { run } = nav;
   run(`
     const topic = { id: 'top_default', title: 't', view: null };
     fixtureTopics([topic, { id: 'top_other3', title: 'o' }]);
@@ -9901,55 +10002,65 @@ test('a declared main view is entered once when it arrives, and leaving the topi
 });
 
 test('the project file tree switches between side-by-side and taking turns by the room it has', async () => {
-  const { run } = consoleNav(true);
+  const nav = consoleNav(true);
+  const { run } = nav;
   run(`
     const topic = { id: 'top_rooms', title: 't', view: { main: 'files', panel: 'chat' } };
     fixtureTopics([topic, { id: 'top_other4', title: 'o' }]);
     HL.topic = { id: topic.id, text: '' };
-    HLF.topic = topic.id;
-    HLF.dirs[''] = [{ root: '0', name: '主题目录', path: '0:', dir: true }];
-    HLF.dirs['0:'] = [{ name: 'artifacts', path: '0:artifacts', dir: true }];
-    HLF.dirs['0:artifacts'] = [
-      { name: '01.md', path: '0:artifacts/01.md', dir: false, size: 10 },
-      { name: '02.pdf', path: '0:artifacts/02.pdf', dir: false, size: 20 }
-    ];
-    HLF.filesPick = '';
-    hlFetch = () => new Promise(function () {});
+    hlFetch = async (_method, url) => {
+      if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
+      if (url.includes('/files?')) {
+        const dir = new URLSearchParams(url.slice(url.indexOf('?') + 1)).get('dir') || '';
+        if (dir === '') return [{ name: 'artifacts', path: 'artifacts', dir: true }];
+        if (dir === 'artifacts') return [
+          { name: '01.md', path: 'artifacts/01.md', dir: false, size: 10 },
+          { name: '02.pdf', path: 'artifacts/02.pdf', dir: false, size: 20 }
+        ];
+        return [];
+      }
+      if (url.includes('/file?') && url.includes('02.pdf')) return { kind: 'viewer', viewer: '/example-pdf' };
+      return new Promise(function () {});
+    };
     ENGINE_PARTS.tabVisible = () => [];
-    hlMainReset(topic.id);
-    hlPanelApplyTopic(topic.id);
+    render = () => {};
   `);
-  run('VM.hlFiles()');
-  assert.equal(run('VM.hlFiles().picked'), true, 'opening files in main auto-picks the first file in 0:artifacts');
-  assert.equal(run('HLF.filesPick'), '0:artifacts/01.md');
-  const filesPanes = (pdl.views['ws.files'].blocks[1] as { panes: Array<any> }).panes;
+  mountConsolePlugin(nav, 'works');
+  run(`
+    hlMainReset('top_rooms');
+    hlPanelApplyTopic('top_rooms');
+    VM['plugin:works/hlFiles']();
+  `);
+  await flushConsolePromises();
+  assert.equal(run("VM['plugin:works/hlFiles']().picked"), true, 'opening files in main auto-picks the first file in 0:artifacts');
+  assert.equal(run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/01.md');
+  const filesPanes = (worksPdl.views['ws.files'].blocks[1] as { panes: Array<any> }).panes;
   assert.equal(filesPanes.length, 2);
   assert.equal(filesPanes[0].blocks.some((b: { id?: string }) => b.id === 'hl-files'), true);
   assert.equal(filesPanes[1].blocks.some((b: { id?: string }) => b.id === 'ws.file'), true);
   assert.deepEqual([filesPanes[0].max, filesPanes[1].min, !!filesPanes[1].fill], [300, 520, false]);
-  assert.deepEqual([filesPanes[1].when, filesPanes[1].back.act], ['$.picked', 'hlFilePickClose']);
-  run("A.hlFilePickClose()");
-  assert.equal(run('VM.hlFiles().picked'), false, 'back from the document returns to the tree');
-  run("A.hlFileOpen({ p: '0:artifacts/02.pdf', here: true })");
-  assert.equal(run('HLF.filesPick'), '0:artifacts/02.pdf');
+  assert.deepEqual([filesPanes[1].when, filesPanes[1].back.act], ['$.picked', 'plugin:works/hlFilePickClose']);
+  run("A['plugin:works/hlFilePickClose']()");
+  assert.equal(run("VM['plugin:works/hlFiles']().picked"), false, 'back from the document returns to the tree');
+  run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/02.pdf', here: true })");
+  assert.equal(run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/02.pdf');
 
   run(`
     S.panel = 'files';
-    A.hlFileOpen({ p: '0:artifacts/01.md', here: true });
+    A['plugin:works/hlFileOpen']({ p: '0:artifacts/01.md', here: true });
   `);
-  assert.equal(run('HLF.filesPick'), '0:artifacts/01.md', 'the project tree reads the file in place');
-  run('A.hlFileOpen({ p: "0:artifacts/02.pdf", here: true })');
-  assert.equal(run('HLF.filesPick'), '0:artifacts/02.pdf', 'another file takes the same pane');
+  assert.equal(run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/01.md', 'the project tree reads the file in place');
+  run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/02.pdf', here: true })");
+  assert.equal(run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/02.pdf', 'another file takes the same pane');
   await run(`
     A.hlMainPick({ v: 'chat' }); S.panel = 'overview';
     globalThis.opened = null;
-    HLF.files['0:artifacts/02.pdf'] = { kind: 'viewer', viewer: '/example-pdf' };
     ENGINE_PARTS.openTab = (r, k) => { opened = [r, k]; };
-    A.hlFileOpen({ p: '0:artifacts/02.pdf' });
+    A['plugin:works/hlFileOpen']({ p: '0:artifacts/02.pdf' });
   `);
   assert.equal(run('opened[1]'), 'file:0:artifacts/02.pdf', 'outside the files view a file still gets its tab');
-  const filePanes = (pdl.views['ws.files'].blocks.find((b: { type: string }) => b.type === 'panes') as { panes: Array<any> }).panes;
-  assert.deepEqual([filePanes[0].max, filePanes[1].min, !!filePanes[1].fill, filePanes[1].back.act], [300, 520, false, 'hlFilePickClose']);
+  const filePanes = (worksPdl.views['ws.files'].blocks.find((b: { type: string }) => b.type === 'panes') as { panes: Array<any> }).panes;
+  assert.deepEqual([filePanes[0].max, filePanes[1].min, !!filePanes[1].fill, filePanes[1].back.act], [300, 520, false, 'plugin:works/hlFilePickClose']);
 });
 
 test('the panes block works out columns from the components and stacks a trail when the room runs out', () => {
@@ -10867,6 +10978,11 @@ test('multi-tab main window renders tabs inside the single topic.header row with
   nav.run(`
     Object.assign(PDL_VIEWS, pdl.views);
     Object.assign(PDL_ROWS, pdl.rows);
+    hlFetch = async () => [];
+    globalThis.render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
     const topic = { id: 'top_hdr', title: 'hostlet 开发', view: null, archivedAt: null };
     fixtureTopics([topic]);
     HL.topic = { id: topic.id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
@@ -12130,24 +12246,30 @@ test('topic tree, file tree, custom theme and overview summary edit inline witho
     HL.topic = { id: topic.id, text: '', messages: [], live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
     hlMainReset(topic.id);
     HL.about = { id: topic.id, about: { summary: '旧摘要内容', topic: { refs: [] }, refs: [], topicRefs: [], referencedBy: [], above: [] } };
-    HLF.topic = topic.id;
-    HLF.dirs = {
-      '': [{ name: '主题目录', path: '0:', fullPath: '', dir: true, canEdit: false, canMkdir: true }],
-      '0:': [{ name: 'notes.md', path: '0:notes.md', fullPath: 'notes.md', dir: false, size: 42, canEdit: true, canMkdir: false },
-             { name: 'docs', path: '0:docs', fullPath: 'docs', dir: true, canEdit: true, canMkdir: true }]
-    };
-    treeFoldSet('hl-files', '0:', true);
-    S.treeLoaded['hl-files'] = { '0:': true };
     globalThis.render = () => {};
     globalThis.__calls = [];
     globalThis.__dialogs = [];
     dialog = (d) => { globalThis.__dialogs.push(d); };
     hlFetch = async (method, path, body) => {
+      if (method === 'GET' && path.endsWith('/roots')) {
+        return [{ root: '0', name: '主题目录', dir: '', canEdit: false, canMkdir: true }];
+      }
+      if (method === 'GET' && path.includes('/files?')) {
+        return [
+          { name: 'notes.md', path: 'notes.md', fullPath: 'notes.md', dir: false, size: 42, canEdit: true, canMkdir: false },
+          { name: 'docs', path: 'docs', fullPath: 'docs', dir: true, canEdit: true, canMkdir: true }
+        ];
+      }
       globalThis.__calls.push({ method, path, body });
       if (method === 'PUT' && path.endsWith('/summary')) HL.about.about.summary = body.text;
       return { ok: true };
     };
     hlAboutRead = async () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
+    treeFoldSet('hl-files', '0:', true);
+    S.treeLoaded['hl-files'] = { '0:': true };
   `);
 
   // 1. Topic tree row rename edits inline (no dialog).
@@ -12164,9 +12286,13 @@ test('topic tree, file tree, custom theme and overview summary edit inline witho
   // 2. File tree rename edits inline with selectStem for files and full select for folders; mkdir still opens dialog.
   nav.run(`
     const filesDecl = PDL_VIEWS['ws.files'].blocks.find(b => b.type === 'panes').panes[0].blocks[0];
-    globalThis.__filesHtml = () => { const vm = VM.hlFiles(); return PDL_BLOCKS.tree(filesDecl, vm, vm); };
+    globalThis.__filesHtml = () => { const vm = VM['plugin:works/hlFiles'](); return PDL_BLOCKS.tree(filesDecl, vm, vm); };
     globalThis.__filesHtml();
-    A.hlFileTreeAction({ op: 'rename', k: '0:notes.md' });
+  `);
+  await flushConsolePromises();
+  nav.run(`
+    globalThis.__filesHtml();
+    A['plugin:works/hlFileTreeAction']({ op: 'rename', k: '0:notes.md' });
   `);
   assert.equal(nav.run("globalThis.__dialogs.length"), 0);
   assert.equal(nav.run("inlineEditState('file:0:notes.md')?.selectStem"), true);
@@ -12176,10 +12302,10 @@ test('topic tree, file tree, custom theme and overview summary edit inline witho
     method: 'POST', path: '/api/topics/top_row/files/rename', body: { root: '0', path: 'notes.md', name: 'guide.md' }
   });
 
-  nav.run("A.hlFileTreeAction({ op: 'rename', k: '0:docs' });");
+  nav.run("A['plugin:works/hlFileTreeAction']({ op: 'rename', k: '0:docs' });");
   assert.equal(nav.run("inlineEditState('file:0:docs')?.selectStem"), false);
   nav.run("A.inlineEditCancel({ key: 'file:0:docs' });");
-  nav.run("A.hlFileTreeAction({ op: 'mkdir', k: '0:docs' });");
+  nav.run("A['plugin:works/hlFileTreeAction']({ op: 'mkdir', k: '0:docs' });");
   assert.equal(nav.run("globalThis.__dialogs.length"), 1, 'mkdir still opens a dialog');
 
   // 3. Overview summary edits inline in the summary section (no dialog).
@@ -13620,7 +13746,7 @@ test('all built-in plugin console/view.mjs modules use explicit ui contract with
     'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'requestAnimationFrame', 'cancelAnimationFrame', 'queueMicrotask',
     'fetch', 'EventSource', 'WebSocket', 'AbortController', 'AbortSignal', 'URL', 'URLSearchParams', 'Blob', 'File', 'FileReader',
     'FormData', 'Headers', 'Request', 'Response', 'TextEncoder', 'TextDecoder', 'ResizeObserver', 'MutationObserver', 'IntersectionObserver',
-    'CustomEvent', 'Event', 'KeyboardEvent', 'MouseEvent', 'CSS', 'DOMParser', 'HTMLElement', 'Node', 'Element', 'Range', 'Selection',
+    'CustomEvent', 'Event', 'EventTarget', 'MessageChannel', 'DOMRect', 'KeyboardEvent', 'MouseEvent', 'CSS', 'DOMParser', 'HTMLElement', 'Node', 'Element', 'Range', 'Selection',
     'getSelection', 'getComputedStyle', 'matchMedia', 'localStorage', 'sessionStorage', 'crypto', 'atob', 'btoa', 'structuredClone',
     'Object', 'Array', 'Map', 'Set', 'WeakMap', 'WeakSet', 'Promise', 'Symbol', 'Proxy', 'Reflect', 'Date', 'Math', 'JSON',
     'Number', 'String', 'Boolean', 'RegExp', 'Error', 'TypeError', 'RangeError', 'SyntaxError', 'Intl', 'Function', 'BigInt',
@@ -14796,4 +14922,119 @@ test('form fields expand wrapped labels across full width and avoid orphaned hel
   const pageCss = read('pdl/library/css/page.css');
   assert.match(pageCss, /\.field > :last-child\s*\{[^}]*flex:\s*9999 1 16em;/);
   assert.match(pageCss, /\.field > label,\s*\.field > \.label\s*\{[^}]*flex:\s*1 0 var\(--span-3\);[^}]*min-width:\s*0;[^}]*text-wrap:\s*pretty;/);
+});
+
+test('console shell keeps zero hardcoded works routes or views and works/console/pdl.json passes plugin validation', () => {
+  const nav = consoleNav(true);
+  assert.equal(nav.run(`pdlPluginRejects(${readPlugin('works/console/pdl.json')}, 'works').length`), 0);
+  assert.equal(pdl.views['ws.files'], undefined);
+  assert.equal(pdl.views['ws.file'], undefined);
+  assert.equal(pdl.views['ws.preview'], undefined);
+  assert.equal(pdl.frags.fileTreeRow, undefined);
+
+  const appDir = fileURLToPath(new URL('../console/app', import.meta.url));
+  const forbidden = /\b(HLF|HL_FILES|HL_PREVIEW|hlFilesFor|hlFileOpen|hlFileModel|hlPreviewShow|hlLocalWorkViewer|hlRestoreFileMode)\b|\/works\/|\/api\/fs\/dirs|\/roots\b|\/preview-source\b/;
+  for (const file of readdirSync(appDir).filter((name) => name.endsWith('.js'))) {
+    const code = readFileSync(new URL('../console/app/' + file, import.meta.url), 'utf8');
+    assert.doesNotMatch(code, forbidden, `console/app/${file} must not hardcode works plugin symbols or routes`);
+  }
+  assert.equal(existsSync(new URL('../console/app/preview-tools.js', import.meta.url)), false);
+  assert.doesNotMatch(read('index.html'), /preview-tools\.js/);
+});
+
+test('disabling works hides files/preview/export-to-work with zero works requests and re-enabling restores them', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/tabs.js', 'pdl/library/rows.js');
+  nav.run(`
+    const calls = [];
+    globalThis.__calls = calls;
+    globalThis.__unavailable = [];
+    globalThis.__dialogs = [];
+    const topic = { id: 'top_decouple', title: '解耦主题', dir: '/topics/top_decouple', archivedAt: null, view: null };
+    fixtureTopics([topic]);
+    HL.owner = { id: 'owner', name: '机主', handle: 'me', kind: 'person' };
+    HL.topic = { id: topic.id, text: '', messages: [
+      { id: 'msg_1', seq: 1, createdAt: 1, from: { kind: 'member', id: 'owner' }, to: [], content: '一段导出文本', parts: [] }
+    ], selection: { ids: new Set(['msg_1']) }, live: {}, turns: {}, unread: [], attach: [], openFloors: new Set(), expandedRetries: new Set() };
+    S.route = 'chat';
+    render = () => {};
+    dialog = (d) => { S.dialog = d; globalThis.__dialogs.push(d); };
+    A.hlTopic = ({ after }) => after?.();
+    hlDocumentFor = () => null;
+    hlDocumentFrameFor = () => null;
+    hlFetch = async (method, path, body) => {
+      calls.push([method, path]);
+      if (path.endsWith('/about')) return { topic, refs: [], topicRefs: [], referencedBy: [], above: [], children: [] };
+      if (path.endsWith('/caps')) return [];
+      if (path.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/topics/top_decouple' }];
+      if (path.includes('/file?')) return { kind: 'text', text: 'hello' };
+      return {};
+    };
+  `);
+
+  // 1. With works disabled (not mounted), topic about, selection observe, export, and resource jump fire zero works requests.
+  await nav.run("hlAboutRead('top_decouple')");
+  await nav.run("hlObserveSelection({ topicId: 'top_decouple', source: { surface: 'message', target: 'msg_1' } })");
+  await nav.run("hlOpenSelectionSource('top_decouple', { resource: 'res:topic/top_decouple/artifacts/a.md', locator: { text: 'x' } }, { unavailable: r => __unavailable.push(r) })");
+  nav.run('A.hlExport()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__calls)') as string), [
+    ['GET', '/api/topics/top_decouple/about'],
+    ['GET', '/api/topics/top_decouple/caps'],
+  ]);
+  assert.equal(nav.run("hlView('files', 'panel')"), null);
+  assert.equal(nav.run("hlView('preview', 'panel')"), null);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(S.dialog.fields[1].options.map(o => o[0]))') as string), ['download']);
+  assert.equal(nav.run('__unavailable.length'), 1);
+
+  // Remote directory pick works without calling /api/fs/dirs when works is disabled.
+  nav.run(`
+    window.top = window;
+    location.hostname = 'remote.example';
+    globalThis.__pickedDir = null;
+    hlDirPick('选择目录', p => { __pickedDir = p; });
+    document.getElementById = () => ({ value: '/srv/direct' });
+    S.dialog.on();
+  `);
+  assert.equal(nav.run('__pickedDir'), '/srv/direct');
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__calls)') as string).some(([, p]: [string, string]) => p.includes('/api/fs/dirs')), false);
+
+  // 2. Enable works: files, preview, export-to-work, temp tabs, and selection observe become available.
+  mountConsolePlugin(nav, 'works');
+  await flushConsolePromises();
+  assert.equal(nav.run("!!hlView('files', 'panel') && !!hlView('preview', 'panel')"), true);
+  nav.run('A.hlExport()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(S.dialog.fields[1].options.map(o => o[0]))') as string), ['download', 'work']);
+  nav.run(`
+    const fileTab = hlResourceProvider().panelContent('file', { p: '0:artifacts/a.md' });
+    rtOpen('panel', fileTab);
+    A['plugin:works/hlPreviewNew']();
+  `);
+  assert.equal(nav.run("rtHas('panel', 'file:0:artifacts/a.md') && rtHas('panel', 'preview:1')"), true);
+  await nav.run("hlObserveSelection({ topicId: 'top_decouple', source: { surface: 'message', target: 'msg_1' } })");
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__calls)') as string).some(([m, p]: [string, string]) => m === 'POST' && p === '/api/topics/top_decouple/works/events'), true);
+
+  // 3. Disable works at runtime: views, temp tabs, export destination, and resource provider are cleanly removed.
+  nav.run('__calls.length = 0; hlPluginIndexApply([], {});');
+  assert.equal(nav.run('hlResourceProvider()'), null);
+  assert.equal(nav.run("hlView('files', 'panel')"), null);
+  assert.equal(nav.run("hlView('preview', 'panel')"), null);
+  assert.equal(nav.run("rtHas('panel', 'file:0:artifacts/a.md') || rtHas('panel', 'preview:1')"), false);
+  nav.run('A.hlExport()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(S.dialog.fields[1].options.map(o => o[0]))') as string), ['download']);
+  await nav.run("hlObserveSelection({ topicId: 'top_decouple', source: { surface: 'message', target: 'msg_1' } })");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__calls)') as string), []);
+
+  // 4. Re-enable works: everything comes back cleanly.
+  mountConsolePlugin(nav, 'works');
+  await flushConsolePromises();
+  assert.equal(nav.run("!!hlResourceProvider() && !!hlView('files', 'panel') && !!hlView('preview', 'panel')"), true);
+  nav.run('A.hlExport()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(S.dialog.fields[1].options.map(o => o[0]))') as string), ['download', 'work']);
+
+  // 5. Plugin frame blocks with explicit key bindings preserve dynamic data-frame-key (for preview-tools & reload).
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js');
+  nav.run('PDL_PLUGIN_FRAGS.works.loaded = true;');
+  const previewHtml = nav.run("pdlViewOf('ws.preview', { src: '/p/top_decouple/0/demo.html', frameKey: 'preview:top_decouple:3', title: 'demo', documentTools: { frame: 'preview:top_decouple:3' } })") as string;
+  assert.match(previewHtml, /data-frame-key="preview:top_decouple:3"/);
+  assert.match(previewHtml, /data-frame-on-message="pluginFrameMessage"/);
 });

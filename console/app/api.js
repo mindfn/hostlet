@@ -370,14 +370,14 @@ function hlTopicViewAvailability(id) {
   return JSON.stringify([main, hlTopicViewSpec(id)?.panel, views]);
 }
 function hlAboutRead(id) {
-  const topic = HL.topic, none = function () { return []; };
+  const topic = HL.topic;
   if (topic?.id !== id) return Promise.resolve();
   const reading = topic.aboutReading = {};
-  return Promise.all([hlFetch('GET', '/api/topics/' + id + '/about'), hlFetch('GET', '/api/topics/' + id + '/caps'), hlFetch('GET', '/api/topics/' + id + '/roots').catch(none)])
+  return Promise.all([hlFetch('GET', '/api/topics/' + id + '/about'), hlFetch('GET', '/api/topics/' + id + '/caps')])
     .then(function (r) {
       if (HL.topic !== topic || topic.aboutReading !== reading) return;
       const views = hlTopicViewAvailability(id);
-      HL.about = { id: id, about: r[0], caps: r[1], roots: r[2] };
+      HL.about = { id: id, about: r[0], caps: r[1] };
       if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
       render(true);
     }, function () {});
@@ -709,7 +709,7 @@ function hlOpenTopic(id, signal) {
       else if (targetQuote && !messages.some(function (m) { return m.id === targetQuote; })) hlEnsureDraftTarget(HL.topic, targetQuote, 'quote');
       Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(HL.topic, turn.thread); });
       hlTopicLocalPrepare(HL.topic, localView);
-      hlFilesFor();
+      if (typeof hlTopicVisitReset === 'function') hlTopicVisitReset();
       hlAboutRead(id);
       hlRunTouchAll();
       hlStreamMarkDirty();
@@ -989,19 +989,6 @@ function hlConnect() {
   /* A plugin asks for an address to be shown beside the topic it belongs to (a work a member opened): shown when that topic is the one open. */
   on('console.open', function (d) {
     if (HL.topic && HL.topic.id === d.topicId && S.route === 'chat') hlWorkbenchShow(d.url, d.title, d.frame, d.initialUrl);
-    return false;
-  });
-  on('resource.changed', function (change) {
-    if (change.kind === 'moved') documentDraftStore(window).move(change);
-    return hlFileTreeChanged(change);
-  });
-  on('works.viewers', function () {
-    if (HL.topic && S.route === 'chat') {
-      HLF.files = {};
-      HLF.dirs = {};
-      hlAboutRead(HL.topic.id);
-      hlDrawSoon();
-    }
     return false;
   });
   on('notices.changed', readNotices);

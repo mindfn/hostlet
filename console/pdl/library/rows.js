@@ -260,7 +260,14 @@ function ltree(key, kids, o) {
 }
 /* 展开目录：已加载过的直接本地开合；第一次展开先画“加载中…”，接口返回后再画出下一级（数据变了才重画） */
 const TREE_FOLD_HOOKS = [];
-function onTreeFold(key, fn) { TREE_FOLD_HOOKS.push([key, fn]); }
+function onTreeFold(key, fn) {
+  const entry = [key, fn];
+  TREE_FOLD_HOOKS.push(entry);
+  return function () {
+    const i = TREE_FOLD_HOOKS.indexOf(entry);
+    if (i >= 0) TREE_FOLD_HOOKS.splice(i, 1);
+  };
+}
 function foldTree(d, el) {
   const loaded = S.treeLoaded[d.l] = S.treeLoaded[d.l] || {};
   const isOpen = !treeFoldIsOpen(d.l, d.p);

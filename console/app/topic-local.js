@@ -12,7 +12,7 @@ function hlTopicLocalProblem(id, archived) {
   const text = local.error || (!local.snapshot.exists ? tc('hl.chat.noViewJson') : '');
   if (!text) return null;
   const actions = [];
-  if (local.snapshot.exists) actions.push({ type: 'button', label: tc('hl.pdl.s106'), act: 'hlTopicViewFile' });
+  if (local.snapshot.exists && hlResourceProvider()?.openFile) actions.push({ type: 'button', label: tc('hl.pdl.s106'), act: 'hlTopicViewFile' });
   if (!archived && local.snapshot.canUndo) actions.push({ type: 'button', label: tc('hl.pdl.s055'), act: 'hlTopicViewUndo' });
   return { text: text, actions: actions };
 }
@@ -256,7 +256,7 @@ A.topicSet = function (d) {
   catch (error) { hlTopicLocalError(record, topic, error.message); hlPanelApplyTopic(topic.id); }
   render(true);
 };
-A.hlTopicViewFile = function () { if (hlTopicLocal()?.snapshot.exists) A.hlFileOpen({ p: '0:view.json' }); };
+A.hlTopicViewFile = function () { if (hlTopicLocal()?.snapshot.exists) hlResourceProvider()?.openFile?.({ p: '0:view.json' }); };
 A.hlTopicViewUndo = async function () {
   const topic = HL.topic, record = hlTopicLocal();
   if (!record?.snapshot.canUndo || hlTopic(topic.id)?.archivedAt != null) return;

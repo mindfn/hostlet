@@ -80,10 +80,7 @@ MD_REF.resolve = function (value, target) {
   if (!target || target.k !== 'file') return null;
   const path = String(target.v).replace(/:\d+(?:-\d+)?$/, '');
   if (path[0] !== '/') return null;
-  const roots = (HL.about?.id === HL.topic?.id ? HL.about.roots || [] : []).map(function (r) { return r.dir; })
-    .concat([...HL.topics.values()].map(function (t) { return t.dir; })).filter(Boolean);
-  return hlTopicIdAtPath(path) || roots.some(function (dir) { return path === dir || path.startsWith(dir + '/'); })
-    ? { file: { v: path } } : null;
+  return hlResourceProvider()?.canOpenPath?.(path) ? { file: { v: path } } : null;
 };
 A.hlGo = function (d) {
   hlOpen(d.a, HU.inbox ? function () { HU.inbox = false; render(true); } : undefined);
@@ -299,7 +296,11 @@ function hlThumbs(files) {
 }
 /* A picture opens large in a window over the page; any other file opens in the workbench. */
 A.hlFileShow = function (d) {
-  if (!HL_PIC.test(d.path)) return A.hlFileOpen({ p: '0:' + d.path, refresh: true });
+  if (!HL_PIC.test(d.path)) {
+    const provider = hlResourceProvider();
+    if (provider?.openFile) return provider.openFile({ p: '0:' + d.path, refresh: true });
+    return A.openUrl({ url: new URL(hlFileUrl(d.path), location.origin).href });
+  }
   dialog({ kind: 'hlMedia',
     args: { name: hlFileName(d.path), media: { id: 'att:' + d.path, kind: 'image', src: hlFileUrl(d.path), label: hlFileName(d.path), marks: [], zoom: true } } });
 };
@@ -2123,8 +2124,9 @@ function hlExportMessages(topic, messages, format) {
 A.hlExport = function () {
   const t = HL.topic;
   if (!hlSelectedMessages(t).length) return;
-  const destinations = [['download', tc('common.download')]];
-  if (hlTopic(t.id).archivedAt == null) destinations.push(['work', tc('hl.select.saveWork')]);
+  const topic = hlTopic(t.id);
+  const extra = hlExportDestinations(topic);
+  const destinations = [['download', tc('common.download')]].concat(extra.map(function (d) { return [d.id, d.label]; }));
   dialog({ title: tc('hl.select.export'), ok: tc('hl.pdl.s085'), fields: [
     { id: 'hl-export-format', label: tc('hl.select.format'), options: [['md', 'Markdown'], ['html', 'HTML']], value: 'md' },
     { id: 'hl-export-destination', label: tc('hl.select.destination'), options: destinations, value: 'download' }
@@ -2133,9 +2135,9 @@ A.hlExport = function () {
     if (!messages.length) return false;
     const format = val('hl-export-format'), content = hlExportMessages(t, messages, format);
     const name = 'messages-' + new Date().toISOString().replace(/[:.]/g, '-') + '.' + format;
-    if (val('hl-export-destination') === 'work') {
-      return hlFetch('POST', '/api/topics/' + t.id + '/works/write', { path: name, content }).then(() => toast(tc('hl.select.saved', name)));
-    }
+    const picked = val('hl-export-destination');
+    const custom = extra.find(function (d) { return d.id === picked; });
+    if (custom) return custom.write({ topicId: t.id, name: name, content: content, format: format });
     PLATFORM.download(name, content, format === 'html' ? 'text/html' : 'text/markdown');
     render(true);
   } });
@@ -3724,7 +3726,7 @@ function hlRunAction(a, after, show = dialog, save = hlSave) {
       return missing ? false : save(hlCall(a.call, vals, after));
     } });
 }
-A.hlOverviewOpenFiles = function () { return ENGINE_PARTS.openTab('panel', HL_FILES.id); };
+A.hlOverviewOpenFiles = function () { return hlResourceProvider()?.openBrowser?.(); };
 A.hlOverviewEditSummary = function () {
   const id = HL.topic?.id, topic = id && hlTopic(id);
   if (!id || !topic || topic.archivedAt != null) return;
@@ -3845,7 +3847,8 @@ async function hlDirPick(title, on) {
       on: function () {
         const path = val('hl-host-dir');
         if (!path) return false;
-        return hlFetch('GET', '/api/fs/dirs?path=' + encodeURIComponent(path)).then(function (dir) { return accept(dir.path); });
+        const resolve = hlResourceProvider()?.resolveDirectory;
+        return resolve ? resolve(path).then(function (resolved) { return accept(resolved); }) : accept(path);
       } });
     return;
   }
@@ -6214,12 +6217,6 @@ S.ws = { width: null, pop: null };
 S.wsQ = '';
 INPUTS.wsQ = liveInput('wsQ', 'ws-q', 'wsQ');
 Object.defineProperty(S, 'panel', { configurable: true, get: function () { return navTabs('panel').open ? navTabCur('panel') : null; }, set: function (v) { if (v == null) { navTabs('panel').open = false; return; } rtEnsure('panel', v); rtShow('panel', v); } });
-function hlFileKey(path) {
-  const id = 'file:' + path;
-  registerView({ id: id, view: 'ws.file', title: path.slice(path.indexOf(':') + 1).split('/').pop(), icon: 'file', temporary: true,
-    data: function () { return VM.hlFile(path, HLF.topic); } });
-  return id;
-}
 function hlWsWidth() { const de = document.documentElement; if (S.ws.width) de.style.setProperty('--ws-w', S.ws.width + 'px'); else de.style.removeProperty('--ws-w'); }
 rtBind('panel', {
   visible: function () { void S.thread; return S.route === 'chat' && !!HL.topic; },
@@ -6255,7 +6252,7 @@ rtBind('panel', {
     const main = hlEffectiveMain(), home = rtHome('panel');
     return hlViewEntries('panel').map(function (v) { return v.id; }).filter(function (k) { return k !== main && k !== home; });
   },
-  content: function (f, a) { return f === 'file' && a && a.p ? hlFileKey(a.p) : f; },
+  content: function (f, a) { return hlResourceProvider()?.panelContent?.(f, a) || f; },
   chromeVM: function () { return { width: S.ws.width, launcherOpen: S.ws.pop === 'launcher', wide: !!S.panelWide }; },
   files: function () { return []; },
   before: hlWsWidth,
@@ -6282,380 +6279,43 @@ A.wsTool = function (d) {
   S.ws.pop = null;
   ENGINE_PARTS.openTab('panel', d.k);
 };
-/* File contents and open directories belong to the current visit. Only the last pick is kept on this browser. */
-const HLF = { topic: null, dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, preview: hlPreviewState(), filesPick: '', filesResume: '', filesCleared: false, filesAutoDir: '' };
-function hlLastFileKey(id) { return 'reading-file:' + id; }
-function hlFilesFor() {
-  const t = HL.topic; if (!t || HLF.topic === t.id) return t;
-  HLF.topic = t.id; HLF.dirs = {}; HLF.files = {}; HLF.fileVer = {}; HLF.problem = ''; HLF.mode = {}; HLF.preview = hlPreviewState(); HLF.filesPick = ''; HLF.filesCleared = false; HLF.filesAutoDir = ''; S.folds['tree:hl-files'] = {}; S.treeLoaded['hl-files'] = {};
-  HLF.filesResume = store.get(hlLastFileKey(t.id), '');
+function hlSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' K' : (n / 1048576).toFixed(1) + ' M'; }
+let hlVisitTopic = '';
+function hlTopicVisitReset() {
+  const t = HL.topic;
+  if (!t || hlVisitTopic === t.id) return t;
+  hlVisitTopic = t.id;
   HU.runSessionKey = ''; HU.runSessionTopic = '';
   VIEW_ENTRIES.forEach(function (view) { if (view.temporary) VIEW_ENTRIES.delete(view.id); });
   HU.trajFocus = ''; HU.trajPick = ''; HU.trajPickOf = {}; HU.trajTarget = {};
+  hlResourceProvider()?.resetTopic?.(t.id);
   return t;
 }
-/* A key names a place in one of the topic's roots: "<root id>:<path inside it>". The empty key lists the roots themselves. */
-function hlAt(key) { const i = key.indexOf(':'); return { root: key.slice(0, i), path: key.slice(i + 1) }; }
-function hlTreeParent(key) {
-  const { root, path } = hlAt(key);
-  return path ? root + ':' + path.slice(0, Math.max(0, path.lastIndexOf('/'))) : '';
-}
-function hlDirRead(dir, quiet) {
-  const t = hlFilesFor(); if (!t || HLF.dirs[dir]) return;
-  const { root, path } = hlAt(dir), dirs = HLF.dirs;
-  const read = dir === '' ? hlFetch('GET', '/api/topics/' + t.id + '/roots').then(function (roots) { return roots.map(function (r) { return { ...r, path: r.root + ':', fullPath: r.dir, dir: true }; }); })
-    : hlFetch('GET', '/api/topics/' + t.id + '/files?' + new URLSearchParams({ root: root, dir: path })).then(function (list) { return list.map(function (e) { return { ...e, path: root + ':' + e.path }; }); });
-  dirs[dir] = read;
-  const current = function () { return HLF.dirs === dirs && dirs[dir] === read; };
-  read.then(function (list) { if (!current()) return; dirs[dir] = list; HLF.problem = ''; S.treeLoaded['hl-files'][dir] = true; render(true); },
-    function (e) {
-      if (!current()) return;
-      dirs[dir] = 'failed';
-      if (!dir) HLF.problem = String(e.message || e);
-      else if (quiet) { if (S.folds['tree:hl-files']) delete S.folds['tree:hl-files'][dir]; }
-      else hlFail(e);
-      render(true);
-    });   /* a failed read is not tried again until refresh */
-}
-/* Folding a directory away forgets what it showed; expanding reads it again, which is the refresh. */
-if (typeof onTreeFold === 'function') onTreeFold('hl-files', function (open, path, isOpen) {
-  if (isOpen) return;
-  delete HLF.dirs[path];
-  if (S.treeLoaded['hl-files']) delete S.treeLoaded['hl-files'][path];
-});
-function hlSize(n) { return n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' K' : (n / 1048576).toFixed(1) + ' M'; }
-function hlFilesTargetDir(id = HL.topic?.id) {
-  const raw = hlTopicViewSpec(id)?.args?.dir;
-  if (typeof raw !== 'string' || !raw.trim()) return '0:artifacts';
-  const clean = raw.trim().replace(/\/+$/, '');
-  return clean.includes(':') ? clean : '0:' + clean.replace(/^\/+/, '');
-}
-function hlFilesAncestors(dir) {
-  const { root, path } = hlAt(dir), out = [root + ':'];
-  if (!path) return out;
-  let cur = '';
-  for (const seg of path.split('/').filter(Boolean)) {
-    cur = cur ? cur + '/' + seg : seg;
-    out.push(root + ':' + cur);
-  }
-  return out;
-}
-function hlSetFilesPick(path) {
-  HLF.filesPick = path;
-  HLF.filesResume = '';
-  store.set(hlLastFileKey(HLF.topic), path);
-}
-VM.hlFiles = function () {
-  const t = hlFilesFor(); if (!t) return { problem: tc('hl.run.openTopicFirst') };
-  const topic = hlTopic(t.id); hlDirRead('');
-  const open = foldTreeEnsure('hl-files');
-  const resume = HLF.filesResume;
-  if (resume) {
-    const dir = hlTreeParent(resume);
-    hlFilesAncestors(dir).forEach(function (key) { open[key] = true; hlDirRead(key, true); });
-    const entries = HLF.dirs[dir];
-    if (Array.isArray(entries)) hlSetFilesPick(entries.some(function (e) { return !e.dir && e.path === resume; }) ? resume : '');
-    else if (entries === 'failed') hlSetFilesPick('');
-  }
-  if (hlEffectiveMain(t.id) === HL_FILES.id) {
-    const target = hlFilesTargetDir(t.id);
-    if (HLF.filesAutoDir !== target) {
-      HLF.filesAutoDir = target;
-      hlFilesAncestors(target).forEach(function (dir) { open[dir] = true; hlDirRead(dir, true); });
-    }
-    const entries = HLF.dirs[target];
-    if (Array.isArray(entries) && !HLF.filesPick && !HLF.filesResume && !HLF.filesCleared) {
-      const first = entries.find(function (e) { return !e.dir; });
-      if (first) hlSetFilesPick(first.path);
-    }
-  }
-  Object.keys(open).forEach(function (d) { if (open[d]) hlDirRead(d); });
-  const writable = topic?.archivedAt === null;
-  const tree = {};
-  for (const [directory, entries] of Object.entries(HLF.dirs)) {
-    if (!Array.isArray(entries)) continue;
-    tree[directory] = entries.map(function (e) {
-      const icon = e.dir ? 'folder' : /\.(png|jpe?g|gif|webp|svg)$/i.test(e.name) ? 'image' : /\.(md|txt)$/i.test(e.name) ? 'file' : 'code';
-      const retention = e.retention;
-      const detail = [e.dir ? '' : hlSize(e.size), retention?.protected && tc('hl.files.retained')].filter(Boolean).join(' · ');
-      return { name: e.name, path: e.path, editKey: 'file:' + e.path, selectStem: !e.dir, dir: e.dir, icon: icon, size: detail,
-        canRetain: writable && !!retention, retainLabel: tc(retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
-        cur: !e.dir && e.path === HLF.filesPick,
-        hasActions: true, canEdit: writable && e.canEdit, canMkdir: writable && e.canMkdir };
-    });
-  }
-  return { problem: HLF.problem, tree: tree,
-    picked: !!HLF.filesPick,
-    file: hlFileModel(HLF.filesPick, HLF.topic) };
-};
-A.hlFileTreeAction = function (d, el) {
-  const topic = hlFilesFor(), list = HLF.dirs[hlTreeParent(d.k)];
-  const row = Array.isArray(list) && list.find(function (one) { return one.path === d.k; });
-  if (!row) return;
-  if (d.op === 'copy') return copyText(row.fullPath, el);
-  const base = '/api/topics/' + topic.id + '/files', target = { root: hlAt(row.path).root, path: row.fullPath };
-  if (d.op === 'retain') {
-    return hlSave(hlFetch('PUT', base + '/retention', { resource: row.resource, on: !row.retention.retained }));
-  }
-  if (d.op === 'remove') {
-    dialog({ title: tc(row.dir ? 'hl.files.deleteFolder' : 'hl.files.deleteFile'),
-      text: h(tc(row.dir ? 'hl.files.deleteFolderText' : 'hl.files.deleteFileText', row.fullPath)),
-      ok: tc('common.delete'), danger: true, alert: true, focus: 'cancel',
-      on: function () { return hlSave(hlFetch('DELETE', base + '?' + new URLSearchParams(target))); } });
-    return;
-  }
-  if (d.op === 'rename') {
-    inlineEditOpen('file:' + row.path);
-    return;
-  }
-  if (d.op !== 'mkdir') return;
-  const label = tc('hl.files.newFolder'), field = 'hl-file-tree-name';
-  dialog({ title: label, ok: label, danger: false,
-    fields: [{ id: field, label: tc('hl.files.name'), value: '', req: true }], on: function () {
-      const name = val(field, true);
-      if (!name.trim()) { dlgError(tc('hl.files.nameRequired')); return false; }
-      return hlSave(hlFetch('POST', base + '/mkdir', { ...target, name: name }).then(function () {
-        if (HLF.topic === topic.id) S.folds['tree:hl-files'][row.path] = true;
-      }));
-    } });
-};
-A.hlFileRenameSave = function (d) {
-  const topic = hlFilesFor(), list = HLF.dirs[hlTreeParent(d.k)];
-  const row = Array.isArray(list) && list.find(function (one) { return one.path === d.k; });
-  const name = String(d && d.v || '').trim();
-  if (!topic || !row || !name) return;
-  const base = '/api/topics/' + topic.id + '/files', target = { root: hlAt(row.path).root, path: row.fullPath };
-  return hlFetch('POST', base + '/rename', { ...target, name: name });
-};
-/* Resource events carry the actual entry so two roots that show the same folder can both refresh. */
-function hlTreeKey(root, path) {
-  const sep = root.dir.startsWith('/') ? '/' : '\\', prefix = root.dir.endsWith(sep) ? root.dir : root.dir + sep;
-  if (path === root.dir) return root.root + ':';
-  if (path.startsWith(prefix)) return root.root + ':' + path.slice(prefix.length).split(sep).join('/');
-}
-function hlFileTreeChanged(change) {
-  const topic = HL.topic;
-  if (!change.entry || !topic || S.route !== 'chat') return false;
-  hlAboutRead(topic.id);
-  if (HLF.topic !== topic.id) return false;
-  const dirs = HLF.dirs, open = S.folds['tree:hl-files'], loaded = S.treeLoaded['hl-files'];
-  const roots = HL.about?.id === topic.id ? HL.about.roots : Array.isArray(dirs['']) ? dirs[''].map(function (r) { return { root: r.root, dir: r.fullPath }; }) : [];
-  const { path, nextPath } = change.entry;
-  const changed = roots.flatMap(function (root) {
-    const key = hlTreeKey(root, path);
-    return key ? [{ key: key, next: nextPath && hlTreeKey(root, nextPath) }] : [];
-  });
-  if (!changed.length) return false;
-  const parents = new Set(changed.map(function (move) { return hlTreeParent(move.key); }));
-  const affected = function (key) {
-    return changed.find(function (entry) { return key === entry.key || key.startsWith(entry.key + '/'); });
-  };
-  const relocate = function (key) {
-    if (change.kind !== 'moved' && change.kind !== 'deleted') return;
-    const match = affected(key);
-    if (match) return match.next ? match.next + key.slice(match.key.length) : '';
-  };
-  for (const key of Object.keys(dirs)) {
-    if (parents.has(key) || relocate(key) !== undefined || (change.kind === 'retention' && affected(key))) {
-      delete dirs[key]; delete loaded[key];
-    }
-  }
-  for (const key of Object.keys(open)) {
-    const next = relocate(key);
-    if (next === undefined) continue;
-    delete open[key];
-    if (next) open[next] = true;
-  }
-  for (const key of Object.keys(HLF.files)) {
-    const next = relocate(key);
-    if (next === undefined) continue;
-    delete HLF.files[key];
-    HLF.fileVer[key] = (HLF.fileVer[key] || 0) + 1;
-    if (next && HLF.mode[key]) HLF.mode[next] = HLF.mode[key];
-    delete HLF.mode[key];
-  }
-  const nextPick = relocate(HLF.filesResume || HLF.filesPick);
-  if (nextPick !== undefined) {
-    if (HLF.filesResume) {
-      HLF.filesResume = nextPick;
-      store.set(hlLastFileKey(topic.id), nextPick);
-    } else hlSetFilesPick(nextPick);
-  }
-  const panelOpen = navTabs('panel').open;
-  for (const tab of rtKeys('panel').filter(function (k) { return k.startsWith('file:'); })) {
-    const next = relocate(tab.slice(5));
-    if (next === undefined) continue;
-    if (next) {
-      const key = hlFileKey(next);
-      rtEnsure('panel', key);
-      if (navTabCur('panel') === tab) rtShow('panel', key);
-    }
-    rtClose('panel', tab);
-    VIEW_ENTRIES.delete(tab);
-  }
-  navTabs('panel').open = panelOpen;
+function hlOpenPreview(input, key) {
+  const provider = hlResourceProvider();
+  if (!provider?.openPreview) return false;
+  provider.openPreview(input, key);
   return true;
 }
-function hlFileRead(p, force) {
-  const t = hlFilesFor(); if (!t) return;
-  const cached = HLF.files[p];
-  if (cached && !force) return cached.reading || Promise.resolve(cached);
-  if (force) HLF.fileVer[p] = (HLF.fileVer[p] || 0) + 1;
-  const files = HLF.files, ver = HLF.fileVer[p];
-  const reading = hlFetch('GET', '/api/topics/' + t.id + '/file?' + new URLSearchParams(hlAt(p))).catch(function (e) { return { problem: String(e.message || e) }; }).then(function (f) {
-    if (HLF.files !== files || HLF.fileVer[p] !== ver) return;
-    files[p] = f; render(true);
-    return f;
-  });
-  files[p] = { ...(cached || { loading: true }), reading: reading };
-  return reading;
-}
-function hlFileModel(p, topic) {
-  if (!p || topic !== hlFilesFor()?.id) return null;
-  hlFileRead(p, false);
-  const f = HLF.files[p], path = hlAt(p).path, mode = HLF.mode[p] || 'render', rendered = mode === 'render';
-  const md = f.renderer === 'markdown', frameKey = 'file:' + topic + ':' + p + ':' + (HLF.fileVer[p] || 0);
-  const preview = rendered && f.preview ? { src: f.preview, frameKey: frameKey, title: path, documentTools: { frame: frameKey } } : null;
-  const text = !preview && !f.viewer && f.kind === 'text', image = !f.viewer && f.kind === 'image';
-  return { path: path, key: p, revealLabel: tc(navigator.platform.startsWith('Mac') ? 'hl.files.revealMac' : 'hl.files.revealOther'),
-    problem: f.problem || (!f.viewer && f.kind === 'binary' ? tc('hl.files.binaryNotice', hlSize(f.size)) : f.loading ? tc('hl.common.loading') : ''),
-    text: f.text || '', mode: mode, canPreview: !!f.preview, preview: preview,
-    viewer: f.viewer, frameKey: frameKey, canDocumentTools: text && f.capabilities?.annotatable,
-    showMd: text && md && rendered, showText: text && !(md && rendered), image, imageData: image ? { src: f.url + '?t=' + Math.round(f.modifiedAt), alt: p } : null, truncated: text && !!f.truncated };
-}
-VM.hlFile = function (p, topic) {
-  // The renderer compares the previous tab's model once more when a file tab is removed or renamed.
-  return p != null && VIEW_ENTRIES.has('file:' + p) ? hlFileModel(p, topic) : null;
-};
-function hlPickFile(p) {
-  hlSetFilesPick(p); HLF.filesCleared = false; render(true);
-}
-/* The Files pane hosts its own reader. Elsewhere, the viewer declaration decides if the target is a webpage. */
-let hlFileOpenTurn = 0;
-A.hlFileOpen = function (d, el) {
-  const p = d && d.p, t = hlFilesFor(); if (!p || !t) return;
-  const opening = ++hlFileOpenTurn;
-  if (d.here || el?.closest('[data-view="ws.files"]')) { hlPickFile(p); return; }
-  return hlFileRead(p, !!d.refresh).then(function (file) {
-    if (!file || opening !== hlFileOpenTurn || HL.topic !== t || S.route !== 'chat') return;
-    if (file.preview) return hlPreviewShow(file.preview);
-    if (hlViewOpen(HL_FILES.id)) return hlPickFile(p);
-    ENGINE_PARTS.openTab('panel', hlFileKey(p));
-  });
-};
-A.hlFilePickClose = function () { hlSetFilesPick(''); HLF.filesCleared = true; render(true); };
-/* Resolve a project file in the topic that owns it, using that topic’s ordinary file viewer. */
-function hlOpenAbsoluteFile(p, el) {
-  const ownerId = hlTopicIdAtPath(p) || [...HL.topics.values()].find(function (topic) { return p.startsWith(topic.dir + '/'); })?.id || HL.topic.id;
-  const locate = function () {
-    return hlFetch('GET', '/api/topics/' + ownerId + '/locate?path=' + encodeURIComponent(p)).then(function (at) {
-      if (HL.topic?.id === ownerId && S.route === 'chat') return A.hlFileOpen({ p: at.root + ':' + at.path }, el?.isConnected ? el : null);
-    }, hlFail);
-  };
-  return ownerId === HL.topic.id ? locate() : A.hlTopic({ id: ownerId, after: locate });
-}
-/* Markdown file links (`file:///…`, `/abs/path:12`, or relative paths) open in the workbench file viewer. */
 A.fileOpen = function (d, el) {
-  const t = HL.topic; if (!t || !d.v) return;
-  if (d.v.startsWith('/p/')) return hlPreviewShow(d.v);
-  let p = String(d.v).trim().replace(/^file:/i, '').replace(/^\/\/localhost\//i, '/').replace(/^\/{2,}/, '/').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
-  try { p = decodeURIComponent(p); } catch (_) {}
-  if (!p) return;
-  if (p.startsWith('/')) return hlOpenAbsoluteFile(p, el);
-  return A.hlFileOpen({ p: '0:' + p.replace(/^\.\//, '') }, el);
-};
-A.hlFileMode = function (d) { HLF.mode[d.p] = d.v; render(true); };
-A.hlFileReload = function (d) { hlFileRead(d.p, true); };
-A.hlFileReveal = function (d) {
-  const t = HL.topic;
-  if (t) return hlFetch('POST', '/api/topics/' + t.id + '/reveal', hlAt(d.p)).catch(hlFail);
+  if (!HL.topic || !d.v) return;
+  return hlResourceProvider()?.openPath?.(d.v, el);
 };
 function hlWorkbenchShow(url, title, frame, initialUrl, navigate) {
-  if (!frame) return hlPreviewShow(url);
+  if (!frame) {
+    if (hlOpenPreview(url)) return;
+    return A.openUrl({ url: new URL(url, location.origin).href });
+  }
   const k = 'frame:' + url;
   const src = !navigate && initialUrl && rtHas('panel', k) ? VIEW_ENTRIES.get(k)?.src || url : initialUrl || url;
   registerView({ id: k, view: 'ws.frame', title: title || url, icon: 'file', temporary: true, src: src,
     data: function () { return { src: src, title: title || url }; } });
   ENGINE_PARTS.openTab('panel', k, { from: null });
 }
-/* Web previews share a view with the file reader. A navigable preview uses the regular workbench tabs. */
-function hlPreviewState() { return { addresses: [], at: -1, version: 0 }; }
-function hlPreviewTab(key) { return key === HL_PREVIEW.id ? HLF.preview : VIEW_ENTRIES.get(key)?.preview; }
-function hlPreviewCurrent() { return VIEW_ENTRIES.get(S.panel)?.preview ? S.panel : HL_PREVIEW.id; }
-function hlPreviewFrameKey(key, tab) { return key + ':' + HLF.topic + ':' + tab.version; }
-VM.hlPreview = function (key = HL_PREVIEW.id) {
-  hlFilesFor();
-  const tab = hlPreviewTab(key);
-  if (!tab) return null;
-  const page = tab.addresses[tab.at], frameKey = hlPreviewFrameKey(key, tab);
-  return { key: key, navigation: true, inputId: key === HL_PREVIEW.id ? 'hl-preview-url' : 'hl-' + key.replace(':', '-') + '-url',
-    input: page?.input || '', src: page?.src || '', title: page?.input || tc('hl.pdl.s233'),
-    noBack: tab.at <= 0, noForward: tab.at >= tab.addresses.length - 1, empty: !page,
-    frameKey: frameKey, documentTools: { frame: frameKey } };
-};
-function hlPreviewAddress(input, topic) {
-  const address = /^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#]|$)/i.test(input) ? 'http://' + input : input;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(address)) {
-    const parsed = URL.parse(address);
-    if (parsed && /^https?:$/.test(parsed.protocol)) return parsed.href;
-    return '';
-  }
-  const root = (HL.about?.id === topic && HL.about.roots[1]?.root) || '0';
-  const prefix = input.startsWith('/p/') ? '/p/' : '/p/' + topic + '/' + root + '/';
-  const pathname = prefix === '/p/' ? input : prefix + input.replace(/^\.?\//, '');
-  const mount = new URL(pathname, location.origin);
-  return mount.pathname.startsWith(prefix) ? mount.pathname + mount.search + mount.hash : '';
-}
-function hlPreviewShow(input, key) {
-  const t = hlFilesFor(), value = String(input || '').trim();
-  if (!t || !value) return;
-  key ??= hlPreviewCurrent();
-  const tab = hlPreviewTab(key), src = hlPreviewAddress(value, t.id);
-  if (!src) return toast(tc('hl.preview.invalidAddress'));
-  hlFileOpenTurn++;
-  if (tab.addresses[tab.at]?.src !== src) {
-    tab.addresses.splice(tab.at + 1, Infinity, { input: value, src: src });
-    tab.at++;
-  }
-  tab.version++;
-  if (hlViewOpen(key)) render(true);
-  else ENGINE_PARTS.openTab('panel', key, { from: null });
-  return hlPreviewFrameKey(key, tab);
-}
-let hlPreviewId = 0;
-A.hlPreviewNew = function () {
-  hlFilesFor();
-  const key = 'preview:' + ++hlPreviewId;
-  const preview = hlPreviewState();
-  registerView({ id: key, view: HL_PREVIEW.view, title: 't:hl.preview.newTab', icon: HL_PREVIEW.icon, temporary: true, preview: preview,
-    panelTitle: function () { return preview.addresses[preview.at]?.input; },
-    data: function () { return VM.hlPreview(key); } });
-  ENGINE_PARTS.openTab('panel', key, { from: null, after: function () {
-    requestAnimationFrame(function () { focusField('hl-' + key.replace(':', '-') + '-url'); });
-  } });
-};
-A.hlPreviewGo = function (d, el) { hlPreviewShow(el.value, d.key); };
-A.hlPreviewHistory = function (d) {
-  const tab = hlPreviewTab(d.key), next = tab.at + d.step;
-  if (!tab.addresses[next]) return;
-  tab.at = next; tab.version++; render(true);
-};
-A.hlPreviewReload = function (d) { hlPreviewTab(d.key).version++; render(true); };
-A.hlPreviewExternal = function (d) {
-  const tab = hlPreviewTab(d.key);
-  return A.openUrl({ url: new URL(tab.addresses[tab.at].src, location.origin).href });
-};
-A.hlPreviewQuote = function (d) {
-  const tab = hlPreviewTab(d.key), address = tab?.addresses[tab.at]?.src;
-  if (!address) return;
-  const page = HL_PREVIEW_PAGES.get(hlPreviewFrame(hlPreviewFrameKey(d.key, tab)));
-  const url = page?.source?.url || new URL(address, location.origin).href;
-  A.composeQuote({ kind: 'item', label: url, source: { url } });
-};
 function hlOpenWebLink(input) {
   const url = new URL(input, location.origin);
   const target = webLinkTarget(url);
-  if (target === 'preview') return hlPreviewShow(url.href);
+  if (target === 'preview' && hlOpenPreview(url.href)) return;
   if (target === 'host' && url.pathname === '/' && url.hash && hlOpen(url.hash)) return;
   return A.openUrl({ url: url.href });
 }

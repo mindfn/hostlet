@@ -6,14 +6,6 @@ const HL_CONVERSATION = registerView({
   mainTitle: function (id) { return hlTopic(id)?.title || HL.topic?.title; },
   badge: function () { return BADGES.hlPanelChat(); }
 });
-const HL_FILES = registerView({
-  id: 'files', view: 'ws.files', title: 't:hl.pdl.s232', about: 't:hl.pdl.s214', icon: 'folder', group: 'code',
-  places: ['main', 'panel'], entry: true, enterMain: function () { hlNavCollapseOnce(); }
-});
-const HL_PREVIEW = registerView({
-  id: 'preview', view: 'ws.preview', title: 't:hl.pdl.s233', about: 't:hl.pdl.s114', icon: 'globe', group: 'code',
-  places: ['main', 'panel'], entry: true
-});
 const HL_EXECUTION = registerView({
   id: 'run', view: 'ws.run', title: 't:hl.pdl.s109', about: 't:hl.pdl.s215', icon: 'trace', group: 'code',
   places: ['main', 'panel'], entry: true

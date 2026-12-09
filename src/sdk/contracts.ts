@@ -97,6 +97,8 @@ export interface TopicView {
   defaultPanelTab?: true;
   cap?: string;
   group?: string;
+  /** Collapse the left navigation once when this view becomes the main stage. */
+  collapseNavOnMain?: true;
   localPage?: true;
   activeTopic?: true;
 }

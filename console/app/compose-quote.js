@@ -47,8 +47,7 @@ A.composeQuote = function (d) {
   const url = hlQuoteUrl(d.source?.url);
   let source = hlSelectionSource(d.source);
   if (!source) {
-    const viewer = hlLocalWorkViewer(url);
-    const resource = viewer?.searchParams.get('resource');
+    const resource = hlResourceProvider()?.parseViewerUrl?.(url);
     if (resource) {
       const { page, time } = d.source;
       const locator = {};
@@ -93,7 +92,9 @@ function hlFrameObserve(message, frame, origin, topicId) {
   if (!opaque) Object.assign(input, { locator: message.locator, payload: message.payload });
   const send = function () {
     if (S.route !== 'chat' || HL.topic?.id !== topicId || !hlFrameVisible(frame) || URL.parse(frame.src)?.href !== url?.href) return;
-    hlFetch('POST', '/api/topics/' + encodeURIComponent(topicId) + '/works/events', input).catch(function (error) {
+    const provider = hlResourceProvider();
+    if (!provider?.observe) return;
+    provider.observe(topicId, input).catch(function (error) {
       console.debug('Frame observation rejected:', error.message);
     });
   };
@@ -120,7 +121,9 @@ A.hlFrameMessage = A.pluginFrameMessage = function (message, frame, event) {
     hlOpenWebLink(message.href);
   } else if (message.type === 'nav.open') {
     if (typeof message.href === 'string' && message.href.startsWith('#')) hlOpen(message.href);
-    else if (typeof message.href === 'string' && /^https?:\/\//i.test(message.href)) hlPreviewShow(message.href);
+    else if (typeof message.href === 'string' && /^https?:\/\//i.test(message.href)) {
+      if (!hlOpenPreview(message.href)) A.openUrl({ url: message.href });
+    }
     else if (typeof message.file === 'string') A.fileOpen({ v: message.file }, frame);
     else if (message.args) A.openTopic(message.args);
   }

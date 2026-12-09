@@ -9,10 +9,8 @@ import('/app/document-tools.mjs').then(function (module) {
 });
 
 function hlDocumentTarget(el) {
-  const path = el.dataset.documentTools, file = HLF.files[path];
-  if (!file?.resource || !file.capabilities?.annotatable) return;
-  return { topicId: HL.topic.id, resource: file.resource, path: path,
-    title: file.path.split('/').pop(), markdown: file.renderer === 'markdown' };
+  const path = el.dataset.documentTools;
+  return hlResourceProvider()?.documentTarget?.(path) || undefined;
 }
 function hlDocumentKey(topicId, resource) { return topicId + ':' + resource; }
 function hlVisibleDocument(place) {
@@ -38,9 +36,10 @@ function hlDocumentAt(body) {
 }
 function hlDocumentFor({ topicId, sourceTopicId, source }) {
   const key = hlDocumentKey(sourceTopicId ?? topicId, source.resource), preview = source.locator?.view === 'preview';
+  const previewSelection = preview ? hlResourceProvider()?.activePreviewPage?.() : undefined;
   return Array.from(HL_DOCUMENT_MOUNTS).find(function ([el, mount]) {
     return mount.key === key && !!mount.page === preview && hlSelectionVisible(el) &&
-      (!preview || mount.page === hlPreviewSelection);
+      (!preview || mount.page === previewSelection);
   })?.[1].tools;
 }
 function hlDocumentFrameFor(topicId, resource) {
@@ -60,8 +59,9 @@ function hlDocumentSync() {
     document.querySelectorAll('[data-document-tools], [data-document-frame]').forEach(function (el) {
       if (!hlSelectionVisible(el)) return;
       const frame = el.dataset.documentFrame;
-      const page = frame ? HL_PREVIEW_PAGES.get(hlPreviewFrame(frame)) : undefined;
-      const context = frame ? page?.source : hlDocumentTarget(el);
+      const previewBinding = frame ? hlResourceProvider()?.previewDocument?.(frame) : undefined;
+      const page = previewBinding?.page;
+      const context = frame ? previewBinding?.context : hlDocumentTarget(el);
       const key = context && hlDocumentKey(context.topicId, context.resource);
       let mount = HL_DOCUMENT_MOUNTS.get(el);
       if (mount && (mount.key !== key || mount.page !== page)) {
@@ -69,7 +69,7 @@ function hlDocumentSync() {
       }
       if (!context || !hlMountDocumentTools) return;
       if (!mount) {
-        const placement = page ? hlPreviewAdapter(page) : {
+        const placement = previewBinding ? previewBinding.placement : {
           root: function () { return hlDocumentRoot(el); },
           range: function (locator) {
             const body = hlDocumentRoot(el);
@@ -77,7 +77,7 @@ function hlDocumentSync() {
             return hlSelectionRange(body, locator);
           },
           go: function (locator) {
-            hlRestoreFileMode(context.path, locator);
+            hlResourceProvider()?.restoreDocumentMode?.(context.path, locator);
             return hlLandSelection(hlDocumentRoot(el), locator);
           },
         };

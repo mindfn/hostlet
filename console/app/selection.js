@@ -94,12 +94,6 @@ function hlLandSelection(root, locator) {
 }
 
 function hlDocumentMode(root) { return root?.matches('.vw-md') ? 'rendered' : root ? 'source' : undefined; }
-function hlRestoreFileMode(path, locator) {
-  if (locator?.view !== 'rendered' && locator?.view !== 'source') return;
-  hlFilesFor();
-  const mode = locator.view === 'source' ? 'source' : 'render';
-  if ((HLF.mode[path] || 'render') !== mode) A.hlFileMode({ p: path, v: mode });
-}
 
 function hlSelectionObject(element, topic) {
   const message = element.closest(HL_SELECTION_MESSAGE);
@@ -130,7 +124,7 @@ function hlSelectionObject(element, topic) {
     detail: item?.hasAttribute('data-quote-target') || undefined };
 }
 function hlReadSelection() {
-  const topic = HL.topic, record = topic && hlTopic(topic.id), selection = document.getSelection();
+  const topic = HL.topic, record = topic && hlTopic(topic.id), selection = document.getSelection?.();
   if (S.route !== 'chat' || !record || record.archivedAt != null || !selection?.rangeCount || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
   const elementOf = function (node) { return node.nodeType === 1 ? node : node.parentElement; };
@@ -178,10 +172,6 @@ function hlSelectionAddress(topicId, source) {
 function hlSelectionFromAddress(value) {
   try { return hlSelectionSource(JSON.parse(decodeURIComponent(value))); }
   catch (error) { if (error.name !== 'SyntaxError' && error.name !== 'URIError') throw error; return null; }
-}
-function hlLocalWorkViewer(href) {
-  const url = href && URL.parse(href, location.origin);
-  return url?.origin === location.origin && url.pathname === '/works/view.html' ? url : null;
 }
 function hlSelectionLocation(locator) {
   const location = [];
@@ -258,7 +248,7 @@ function hlOpenWorkbenchSource(topicId, source, unavailable, after) {
 let hlCancelWorkbenchSource;
 function hlOpenSelectionSource(topicId, source, opts = {}) {
   hlCancelWorkbenchSource?.();
-  hlCancelPreviewLocation();
+  hlResourceProvider()?.cancelPreviewLocation?.();
   const unavailable = opts.unavailable || function (reason) { hlSelectionUnavailable(source, reason); };
   if (source.surface === 'message') {
     if (!/^msg_[\w-]+$/.test(source.target)) return unavailable(tc('hl.selection.noMessage'));
@@ -280,11 +270,14 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
         opts.after?.();
         return;
       }
-      const params = new URLSearchParams({ resource: source.resource });
-      if (source.locator) params.set('locator', JSON.stringify(source.locator));
-      return hlFetch('GET', '/api/topics/' + encodeURIComponent(topicId) + '/works/resource?' + params).then(function ({ title, open }) {
+      const provider = hlResourceProvider();
+      if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
+      return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
         if (HL.topic?.id !== topicId || S.route !== 'chat') return;
-        if (preview && open.inline === 'web') return hlOpenPreviewLocation(topicId, source, open.url, opts.after, unavailable);
+        if (preview && open.inline === 'web') {
+          if (!provider.openPreviewLocation) return unavailable(tc('hl.selection.noWorkbench'));
+          return provider.openPreviewLocation(topicId, source, open.url, opts.after, unavailable);
+        }
         hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
         opts.after?.();
       }, function (error) {
@@ -296,7 +289,9 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
 }
 
 function hlObserveSelection(ref) {
-  return hlFetch('POST', '/api/topics/' + ref.topicId + '/works/events', { event: 'select', ...ref.source });
+  const provider = hlResourceProvider();
+  if (!provider?.observe) return Promise.resolve();
+  return provider.observe(ref.topicId, { event: 'select', ...ref.source });
 }
 
 let hlSelectionTimer, hlSelectionLast, hlSelecting = false;
@@ -309,13 +304,13 @@ function hlSelectionTake() {
   const ref = HU.selectionQuote;
   hlSelectionClose();
   hlSelectionLast = null;
-  hlPreviewClearSelection();
+  hlResourceProvider()?.clearExternalSelection?.();
   document.getSelection()?.removeAllRanges();
   return ref;
 }
 function hlSelectionSync() {
   if (hlSelecting) return;
-  const selected = hlReadSelection() || hlPreviewReadSelection();
+  const selected = hlReadSelection() || hlResourceProvider()?.readExternalSelection?.();
   if (!selected) { hlSelectionLast = null; return hlSelectionClose(); }
   const ref = selected.ref, key = JSON.stringify([ref.topicId, ref.source, selected.external && selected.rect]);
   const canAnnotate = selected.canAnnotate && !!hlDocumentFor(ref)?.has('annotate');
@@ -356,7 +351,7 @@ function hlSelectionStart() {
   document.addEventListener('selectionchange', hlSelectionSchedule);
   document.addEventListener('pointerdown', function (event) {
     if (event.target.closest('[data-pop="' + HL_SELECTION_POP + '"] button')) event.preventDefault();
-    else if (event.button === 0) { hlSelecting = true; hlPreviewClearSelection(); }
+    else if (event.button === 0) { hlSelecting = true; hlResourceProvider()?.clearExternalSelection?.(); }
   });
   const end = function () { hlSelecting = false; hlSelectionSchedule(); };
   document.addEventListener('pointerup', end);

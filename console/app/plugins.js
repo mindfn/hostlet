@@ -5,7 +5,7 @@ const PLUG_HOST = {
   members: 'hlPluginMembers', composer: 'hlPluginComposer'
 };
 const PLUGIN_PUBLIC = {
-  acts: ['openTopic', 'openMessage', 'openTab', 'composeQuote', 'insert', 'toast', 'copy', 'openUrl', 'open', 'close', 'dialog', 'plugin', 'plugSet', 'hlGo', 'topicSet'],
+  acts: ['openTopic', 'openMessage', 'openTab', 'composeQuote', 'insert', 'toast', 'copy', 'openUrl', 'open', 'close', 'dialog', 'plugin', 'plugSet', 'hlGo', 'topicSet', 'pluginFrameMessage'],
   data: Object.keys(PLUG_HOST)
 };
 ENGINE_PARTS.pluginPublic = PLUGIN_PUBLIC;
@@ -143,6 +143,7 @@ function hlPluginIndexApply(plugins, index) {
       if (PDL_VIEWS[target]?.plugin !== pk) return;
       registerView({
         ...view, view: target, plugin: pk, icon: viewIcon(view), entry: true,
+        ...(view.collapseNavOnMain ? { enterMain: function () { hlNavCollapseOnce(); } } : {}),
         available: function (topicId) { return hlPluginViewAvailable(pk, view, topicId); },
         select: function (context) { return hlPluginSelect(view.id, context); }
       });
@@ -217,8 +218,21 @@ const HL_TOPIC_QUERY_RESERVED = new Set(['source', 'turn', 'preview', 'tab']);
 const HL_TOPIC_INDICATORS = new Map();
 const HL_INBOX_SOURCES = new Set();
 const HL_MESSAGE_PARTS = new Map();
+let HL_RESOURCE_PROVIDER = null;
+const HL_EXPORT_DESTINATIONS = new Map();
 let hlPluginLastTopicId = '';
 let HL_PLUGIN_MSG_EPOCH = 0;
+function hlResourceProvider() {
+  return HL_RESOURCE_PROVIDER && plugOn(HL_RESOURCE_PROVIDER.plugin) ? HL_RESOURCE_PROVIDER.provider : null;
+}
+function hlExportDestinations(topic) {
+  const out = [];
+  HL_EXPORT_DESTINATIONS.forEach(function (entry) {
+    if (!plugOn(entry.plugin)) return;
+    if (!entry.dest.available || entry.dest.available(topic)) out.push(entry.dest);
+  });
+  return out;
+}
 function hlInboxSourceItems() {
   if (!HL_INBOX_SOURCES.size) return [];
   const out = [];
@@ -519,9 +533,47 @@ function hlPluginBind(pk, registration, module) {
     openWorkbench: function (url, title, frame) { if (!controller.signal.aborted && typeof hlWorkbenchShow === 'function') return hlWorkbenchShow(url, title, frame); },
     openWebLink: function (url) { if (!controller.signal.aborted && typeof hlOpenWebLink === 'function') return hlOpenWebLink(url); },
     openUrl: function (url) { if (!controller.signal.aborted && typeof A.openUrl === 'function') return A.openUrl({ url: url }); },
-    openFile: function (path) { if (!controller.signal.aborted && typeof A.hlFileOpen === 'function') return A.hlFileOpen({ p: path }); },
-    fileModel: function (path, topicId) { return typeof hlFileModel === 'function' ? hlFileModel(path, topicId) : null; },
-    readFile: function (path, force) { if (!controller.signal.aborted && typeof hlFileRead === 'function') return hlFileRead(path, force); },
+    openFile: function (path, opts) { if (!controller.signal.aborted) return hlResourceProvider()?.openFile?.(Object.assign({ p: path }, opts)); },
+    fileModel: function (path, topicId) { return hlResourceProvider()?.fileModel?.(path, topicId) || null; },
+    readFile: function (path, force) { if (!controller.signal.aborted) return hlResourceProvider()?.readFile?.(path, force); },
+    registerTempView: function (spec) { if (controller.signal.aborted) return null; return registerView(Object.assign({}, spec, { plugin: pk, temporary: true })); },
+    hasView: function (id) { return VIEW_ENTRIES.has(id); },
+    getView: function (id) { return VIEW_ENTRIES.get(id) || null; },
+    deleteView: function (id) { const v = VIEW_ENTRIES.get(id); if (v && v.plugin === pk) VIEW_ENTRIES.delete(id); },
+    viewOpen: function (id) { return typeof hlViewOpen === 'function' && hlViewOpen(id); },
+    panel: {
+      openTab: function (id, opts) { if (!controller.signal.aborted && typeof ENGINE_PARTS.openTab === 'function') ENGINE_PARTS.openTab('panel', id, opts); },
+      closeTab: function (id) { if (!controller.signal.aborted && typeof rtClose === 'function') rtClose('panel', id); },
+      ensureTab: function (id) { if (!controller.signal.aborted && typeof rtEnsure === 'function') rtEnsure('panel', id); },
+      showTab: function (id) { if (!controller.signal.aborted && typeof rtShow === 'function') rtShow('panel', id); },
+      tabs: function () { return typeof rtKeys === 'function' ? rtKeys('panel') : []; },
+      active: function () { return typeof navTabCur === 'function' ? navTabCur('panel') : null; },
+      isOpen: function () { return typeof navTabs === 'function' && !!navTabs('panel').open; },
+      setOpen: function (open) { if (!controller.signal.aborted && typeof navTabs === 'function') navTabs('panel').open = !!open; },
+    },
+    tree: {
+      onFold: function (treeId, fn) {
+        if (controller.signal.aborted || typeof onTreeFold !== 'function') return function () {};
+        const off = onTreeFold(treeId, fn);
+        unbind.push(off);
+        return off;
+      },
+      folds: function (treeId) { return (S.folds ||= {})['tree:' + treeId] || null; },
+      ensureFolds: function (treeId) { return typeof foldTreeEnsure === 'function' ? foldTreeEnsure(treeId) : ((S.folds ||= {})['tree:' + treeId] ||= {}); },
+      loaded: function (treeId) { return (S.treeLoaded ||= {})[treeId] || null; },
+      reset: function (treeId) { (S.folds ||= {})['tree:' + treeId] = {}; (S.treeLoaded ||= {})[treeId] = {}; },
+    },
+    inlineEditOpen: function (editKey) { if (!controller.signal.aborted && typeof inlineEditOpen === 'function') inlineEditOpen(editKey); },
+    copyText: function (text, el) { if (!controller.signal.aborted && typeof copyText === 'function') return copyText(text, el); },
+    focusField: function (id) { if (!controller.signal.aborted && typeof focusField === 'function') focusField(id); },
+    openTopicSettings: function (args) { if (!controller.signal.aborted && typeof A.hlTopicSet === 'function') return A.hlTopicSet(args || {}); },
+    formatSize: function (n) { return typeof hlSize === 'function' ? hlSize(n) : String(n ?? ''); },
+    topicIdAtPath: function (path) { return typeof hlTopicIdAtPath === 'function' ? hlTopicIdAtPath(path) : undefined; },
+    frameVisible: function (frame) { return typeof hlFrameVisible === 'function' && hlFrameVisible(frame); },
+    syncDocuments: function () { if (!controller.signal.aborted && typeof hlDocumentSync === 'function') hlDocumentSync(); },
+    scheduleSelection: function () { if (!controller.signal.aborted && typeof hlSelectionSchedule === 'function') hlSelectionSchedule(); },
+    moveDocumentDrafts: function (change) { if (typeof documentDraftStore === 'function') documentDraftStore(window).move(change); },
+    dialogError: function (message) { if (!controller.signal.aborted && typeof dlgError === 'function') dlgError(message); },
     composeQuote: function (ref) { if (!controller.signal.aborted && typeof A.composeQuote === 'function') return A.composeQuote(ref); },
     refreshTopicAbout: function (topicId) { if (!controller.signal.aborted && typeof hlAboutRead === 'function') return hlAboutRead(topicId); },
     pickDirectory: function (title, cb) { if (!controller.signal.aborted && typeof hlDirPick === 'function') return hlDirPick(title, cb); },
@@ -699,6 +751,35 @@ function hlPluginBind(pk, registration, module) {
         HL_PLUGIN_MSG_EPOCH++;
         if (typeof hlStreamMarkDirty === 'function') hlStreamMarkDirty();
       };
+      unbind.push(release);
+      return release;
+    },
+    registerResourceProvider: function (provider) {
+      if (controller.signal.aborted) return function () {};
+      if (HL_RESOURCE_PROVIDER) throw new Error('A resource provider is already registered');
+      if (!provider || typeof provider !== 'object') throw new Error('Resource provider must be an object');
+      const entry = { plugin: pk, provider: provider };
+      HL_RESOURCE_PROVIDER = entry;
+      if (typeof hlDocumentSync === 'function') hlDocumentSync();
+      if (typeof hlSelectionSchedule === 'function') hlSelectionSchedule();
+      const release = function () {
+        if (HL_RESOURCE_PROVIDER !== entry) return;
+        HL_RESOURCE_PROVIDER = null;
+        if (typeof hlDocumentSync === 'function') hlDocumentSync();
+        if (typeof hlSelectionSchedule === 'function') hlSelectionSchedule();
+      };
+      unbind.push(release);
+      return release;
+    },
+    registerExportDestination: function (dest) {
+      if (controller.signal.aborted) return function () {};
+      if (!dest || typeof dest.id !== 'string' || !dest.id || typeof dest.write !== 'function') {
+        throw new Error('Export destination must provide id and write()');
+      }
+      if (HL_EXPORT_DESTINATIONS.has(dest.id)) throw new Error('Export destination already registered: ' + dest.id);
+      const entry = { plugin: pk, dest: dest };
+      HL_EXPORT_DESTINATIONS.set(dest.id, entry);
+      const release = function () { if (HL_EXPORT_DESTINATIONS.get(dest.id) === entry) HL_EXPORT_DESTINATIONS.delete(dest.id); };
       unbind.push(release);
       return release;
     },
