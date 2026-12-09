@@ -8,14 +8,23 @@ function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>
    #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
 const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
 const MD_URL_NON_UNDER = '(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’_])';
+const MD_TOK_END = '(?=$|[\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])';
 const MD_UNDER_PUNCT_END = '(?:$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]|[.,;:!?](?=$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]))';
-const MD_UNDER_END = '(?:' + MD_UNDER_PUNCT_END + '|[^\\x00-\\x7f](?!' + MD_URL_NON_UNDER + '*_))';
 const MD_UNDER_HEAD = '(?:https?://|res:[a-z][a-z0-9_-]*/|#(?:chat-|member-|[a-z][a-z0-9_-]*/))';
-const MD_UNDER_URL = '(?=(?<underUrl>' + MD_UNDER_HEAD + '(?:' + MD_URL_NON_UNDER + '|_(?!_*' + MD_UNDER_END + '))+))\\k<underUrl>';
+function mdUnderBranch(name, bodyName, urlName, count) {
+  const m = '_'.repeat(count);
+  const nonMarker = '(?:' + MD_URL_NON_UNDER + '|(?<!_)(?!' + m + '(?!_))_+)';
+  const evenRem = '(?:' + nonMarker + '*' + m + '(?!_)' + nonMarker + '*' + m + '(?!_))*' + nonMarker + '*' + MD_TOK_END;
+  const urlEnd = '(?:' + m + '(?=' + MD_UNDER_PUNCT_END + ')|' + m + '(?!_)(?=[^\\x00-\\x7f]' + evenRem + '))';
+  const url = '(?=(?<' + urlName + '>' + MD_UNDER_HEAD + '(?:' + MD_URL_NON_UNDER + '|(?!' + urlEnd + ')_)+))\\k<' + urlName + '>';
+  return '(?<!\\w)(?<' + name + '>' + m + ')(?=[^\\s_])(?<' + bodyName + '>(?:' + url + '|(?!' + MD_UNDER_HEAD + ').)+?)(?<=[^\\s_])' + m + '(?!\\w)';
+}
 const MD_EMPHASIS_SOURCE = [
   '(?<star>\\*{2,3})(?=[^\\s*])(?<starBody>.+?)(?<=[^\\s*])\\k<star>',
   '(?<![\\w*])(?<emStar>\\*)(?=[^\\s*])(?<emStarBody>.+?)(?<=[^\\s*])\\*(?![\\w*])',
-  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?<underBody>(?:' + MD_UNDER_URL + '|(?!' + MD_UNDER_HEAD + ').)+?)(?<=[^\\s_])\\k<under>(?!\\w)',
+  mdUnderBranch('under3', 'under3Body', 'under3Url', 3),
+  mdUnderBranch('under2', 'under2Body', 'under2Url', 2),
+  mdUnderBranch('under1', 'under1Body', 'under1Url', 1),
 ].join('|');
 const MD_INLINE_TOKEN_SOURCE = [
   '\u0000(?<ph>\\d+)\u0000',
@@ -130,8 +139,8 @@ function mdInlineFormat(s, ph, keep, render, state) {
       if (!link) return match;
       return ph(expand(link)) + groups.bare.slice(addr.length);
     }
-    const marker = groups.star || groups.emStar || groups.under;
-    const body = mdInlineFormat(groups.starBody ?? groups.emStarBody ?? groups.underBody, ph, keep, render, state);
+    const marker = groups.star || groups.emStar || groups.under3 || groups.under2 || groups.under1;
+    const body = mdInlineFormat(groups.starBody ?? groups.emStarBody ?? groups.under3Body ?? groups.under2Body ?? groups.under1Body, ph, keep, render, state);
     if (marker.length === 1) return '<i>' + body + '</i>';
     if (marker.length === 2) return '<b>' + body + '</b>';
     return '<b><i>' + body + '</i></b>';

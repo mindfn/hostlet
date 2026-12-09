@@ -457,7 +457,7 @@ function mdInline(parent, text, view, inLink = false) {
   let at = 0;
   for (const token of text.matchAll(inLink ? mdTokensInLink : mdTokens)) {
     parent.append(text.slice(at, token.index));
-    const { escaped, code, href, bare, formula, lineBreak, star, starBody, emStar, emStarBody, under, underBody } = token.groups;
+    const { escaped, code, href, bare, formula, lineBreak, star, starBody, emStar, emStarBody, under3, under3Body, under2, under2Body, under1, under1Body } = token.groups;
     if (escaped) parent.append(escaped);
     else if (code) element(parent, 'code', code);
     else if (formula) mdRich(parent, 'math', formula, token[0], true);
@@ -473,8 +473,8 @@ function mdInline(parent, text, view, inLink = false) {
       }
     }
     else {
-      const marker = star || emStar || under;
-      const emphasis = starBody ?? emStarBody ?? underBody;
+      const marker = star || emStar || under3 || under2 || under1;
+      const emphasis = starBody ?? emStarBody ?? under3Body ?? under2Body ?? under1Body;
       const node = element(parent, marker.length === 1 ? 'em' : 'strong');
       mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view, inLink);
     }
