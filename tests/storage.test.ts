@@ -450,6 +450,17 @@ test('Git checkouts in a topic are never cleanup units, whole or by item, and pr
   const upper = await scan();
   assert.deepEqual(upper.items.map(({ path }) => path).filter((path) => path.startsWith('tmp/upper')), ['tmp/upper/loose.txt']);
   assert.equal((await protection('tmp/upper'))?.gitDescendant, true);
+  // A folder scanned as plain scratch that becomes a worktree before removal is kept, even at the scanned identity.
+  const late = join(base, 'tmp/late');
+  mkdirSync(late);
+  writeFileSync(join(late, 'work.txt'), 'scratch');
+  const listed = (await scan()).items.find(({ path }) => path === 'tmp/late')!;
+  const { mtime, atime } = lstatSync(late);
+  git(repo, 'worktree', 'add', '-q', '-b', 'late', join(base, 'tmp/late-wt'));
+  writeFileSync(join(late, '.git'), readFileSync(join(base, 'tmp/late-wt/.git'), 'utf8'));
+  utimesSync(late, atime, mtime);
+  assert.deepEqual(await resources.clean(topic.id, [{ resource: listed.resource, version: listed.version }]), []);
+  assert.ok(existsSync(join(late, 'work.txt')));
   for (const dir of [top, nested]) git(repo, 'worktree', 'unlock', dir);
   await t.close();
 });

@@ -61,10 +61,9 @@ function hasProtectedDescendant(resource: ResourceRef, { retained = [], pinned }
  * `protection()` all ask here.
  */
 const GIT_MARKER = '.git';
+/** One lookup per folder: the volume's own case rules decide, as they do for Git (`.GIT` counts on a case-insensitive volume). */
 async function isCheckout(dir: string): Promise<boolean> {
-  if (await fileStat(join(dir, GIT_MARKER))) return true;
-  // A case-sensitive volume can still hold a `.GIT` Git accepts elsewhere; the name is matched without case either way.
-  return (await directoryEntries(dir)).some((entry) => entry.name.toLowerCase() === GIT_MARKER);
+  return !!(await fileStat(join(dir, GIT_MARKER)));
 }
 /** Some folder from the topic root (included: a topic folder may itself be a checkout) up to `file` (not included) is a checkout root. */
 async function insideCheckout(base: string, file: string): Promise<boolean> {
@@ -74,10 +73,15 @@ async function insideCheckout(base: string, file: string): Promise<boolean> {
   }
   return false;
 }
-/** Measure a folder whole, and say whether a checkout sits strictly below it. */
+/**
+ * Measure a folder whole and find checkouts in the same walk: `gitDescendant` strictly below it, `gitAny` including the
+ * folder itself. The walk matches the marker without case, a superset of `isCheckout` on any volume, so it only ever
+ * keeps more. Removal decides on `gitAny` from this last walk, so a checkout made after earlier checks still stops it.
+ */
 async function measureUnit(dir: string, stat: Stats) {
   const measured = await measureTree(dir, stat.mtimeMs, undefined, GIT_MARKER);
-  return { ...measured, gitDescendant: (measured.marked ?? []).some((path) => path !== dir) };
+  const marked = measured.marked ?? [];
+  return { ...measured, gitDescendant: marked.some((path) => path !== dir), gitAny: marked.length > 0 };
 }
 
 const disappeared = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
@@ -157,7 +161,8 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
     if (!stat.isDirectory() || await isCheckout(file)) return;
     const partial = hasProtectedDescendant(resource, policy.marks) || (zone === 'tmp' && containsMounted(file));
     const measured = partial ? undefined : await measureUnit(file, stat);
-    // A folder holding a checkout below it is split like one holding a mounted worktree.
+    // A folder holding a checkout below it is split like one holding a mounted worktree; one that became a checkout is kept.
+    if (measured?.gitAny && !measured.gitDescendant) return;
     if (measured && !measured.gitDescendant) {
       eligible.push({
         topicId: topic.id, resource, path, file, zone,
@@ -260,7 +265,7 @@ export async function removeVerifiedTarget(
     if (parts[0] !== 'dir' || parts.length !== 7) return;
     const [dev, ino, mtimeMs, files, bytes, newest] = parts.slice(1).map(Number);
     if (latest.dev !== dev || latest.ino !== ino || latest.mtimeMs !== mtimeMs) return;
-    if (await isCheckout(file) || (await measureUnit(file, latest)).gitDescendant) return;
+    if (await isCheckout(file) || (await measureUnit(file, latest)).gitAny) return;
     try {
       await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
     } catch (error) {
@@ -305,7 +310,9 @@ export async function resourceProtection(
   const { retained = [], pinned } = policy.marks;
   const stat = await fileStat(file);
   const directory = !!stat?.isDirectory() && file !== base;
-  const self = directory && await isCheckout(file);
+  const measured = directory ? await measureUnit(file, stat!) : undefined;
+  // The same answer cleanup gives: the folder's own marker, as the volume or the case-blind walk sees it.
+  const self = directory && (await isCheckout(file) || (!!measured?.gitAny && !measured.gitDescendant) || (measured?.marked ?? []).includes(file));
   return {
     retained: retained.some((root) => resourceWithin(address, root as ResourceRef)),
     pinned: pinned.includes(address),
@@ -313,6 +320,6 @@ export async function resourceProtection(
     protectedDescendant: hasProtectedDescendant(address, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
     gitSelf: self || (file !== base && await insideCheckout(base, file)),
     // Reported on its own: a checkout (or a folder inside one) may still hold another repository below it.
-    gitDescendant: directory && (await measureUnit(file, stat!)).gitDescendant,
+    gitDescendant: !!measured?.gitDescendant,
   };
 }
