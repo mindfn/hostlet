@@ -228,14 +228,14 @@ const mdTokens = new RegExp([
   '(?<lineBreak><br[ \\t]*\\/?>)',
   '(?<bare>' + MD_BARE_LINK_SOURCE + ')',
   MD_EMPHASIS_SOURCE,
-].join('|'), 'g');
+].join('|'), 'gu');
 const mdTokensInLink = new RegExp([
   '\\\\(?<escaped>[\\\\`*_\\[\\]<>|$])',
   '(?<ticks>`+)(?<code>[^`]+)\\k<ticks>',
   '(?<![\\w$])\\$(?<formula>[^\\s$](?:[^$]*?[^\\s$])?)\\$(?![\\w$])',
   '(?<lineBreak><br[ \\t]*\\/?>)',
   MD_EMPHASIS_SOURCE,
-].join('|'), 'g');
+].join('|'), 'gu');
 const mdCorePageRoutes = ['trash', 'members', 'plugins', 'theme', 'system', 'about', 'approvals'];
 const mdCoreItemRoutes = ['plugins', 'system', 'member'];
 let mdPageRoutes = new Set(mdCorePageRoutes);
@@ -416,6 +416,7 @@ function mdLink(parent, token, view) {
   const link = element(parent, 'a');
   if (reference) element(link, 'span', referenceLabelFallback()).dataset.referenceLabel = reference;
   else if (file && file.label && label === address) { link.textContent = file.label; link.title = file.label; }
+  else if (token.groups.bareLink) link.textContent = label;
   else mdInline(link, label, view, true);
   if (file) {
     const source = encodeURIComponent(JSON.stringify({ resource: file.resource }))
@@ -457,7 +458,7 @@ function mdInline(parent, text, view, inLink = false) {
   let at = 0;
   for (const token of text.matchAll(inLink ? mdTokensInLink : mdTokens)) {
     parent.append(text.slice(at, token.index));
-    const { escaped, code, href, bare, formula, lineBreak, star, starBody, emStar, emStarBody, under3, under3Body, under2, under2Body, under1, under1Body } = token.groups;
+    const { escaped, code, href, bare, formula, lineBreak, star, starBody, emStar, emStarBody, underAddr, underAddrBody, under, underBody } = token.groups;
     if (escaped) parent.append(escaped);
     else if (code) element(parent, 'code', code);
     else if (formula) mdRich(parent, 'math', formula, token[0], true);
@@ -466,15 +467,15 @@ function mdInline(parent, text, view, inLink = false) {
     else if (bare) {
       const addr = mdTrimBareLink(bare);
       if (addr && mdBareAllowed(addr)) {
-        mdLink(parent, { 0: addr, groups: { image: '', label: addr, href: addr } }, view);
+        mdLink(parent, { 0: addr, groups: { image: '', label: addr, href: addr, bareLink: true } }, view);
         if (addr.length < bare.length) parent.append(bare.slice(addr.length));
       } else {
         parent.append(bare);
       }
     }
     else {
-      const marker = star || emStar || under3 || under2 || under1;
-      const emphasis = starBody ?? emStarBody ?? under3Body ?? under2Body ?? under1Body;
+      const marker = star || emStar || underAddr || under;
+      const emphasis = starBody ?? emStarBody ?? underAddrBody ?? underBody;
       const node = element(parent, marker.length === 1 ? 'em' : 'strong');
       mdInline(marker.length === 3 ? element(node, 'em') : node, emphasis, view, inLink);
     }

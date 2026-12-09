@@ -278,8 +278,8 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const emphSelAddr = `#chat-top_alpha?source=${emphSelSource}`;
   const { root: emphRoot } = markdown([
     '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
-    '普通 _提示_(待确认) 与 _one_(aside) and _two_，紧接中文 _https://example.test/guide_的链接、中文路径 _https://example.test/报告_终稿.md_ 与 _res:topic/top_docs/artifacts/报告.md_终稿.md_的说明。',
-    '相邻强调 _https://example.test/guide_的_发布说明_、__https://example.test/guide__的_发布说明_、_https://example.test/guide_的__发布说明__、_https://example.test/报告_终稿.md_的_发布说明_。',
+    '普通 _提示_(待确认)、_one_(aside) and _two_、中文_斜体_文字；中文多下划线 _https://example.test/报告_内审_终稿.md_ 与 _res:topic/top_docs/artifacts/报告.md_内审_终稿.md_。',
+    '相邻强调 *https://example.test/guide*的*发布说明*、**https://example.test/guide**的*发布说明*、*https://example.test/guide*的链接、_https://example.test/guide_ 的 _发布说明_、__https://example.test/guide__ 的 _发布说明_；无闭合保持字面 _https://example.test/guide_的链接 与 __https://example.test/guide__的_发布说明_。',
     `强调选区 _${emphSelAddr}_。`,
     '站内 _#chat-top_alpha_、__#system__、_res:topic/top_docs/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
   ].join('\n\n'), undefined, true, pdlIndex);
@@ -291,18 +291,23 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   assert.equal(emphLinks[3]!.href, 'https://example.test/a_b_c');
   assert.equal(emphLinks[4]!.href, 'https://example.test/Foo_(bar)');
   assert.equal(emphLinks[5]!.href, 'https://example.test/a_(b)_c');
-  assert.equal(emphLinks[6]!.href, 'https://example.test/guide');
-  assert.equal(emphLinks[7]!.href, 'https://example.test/%E6%8A%A5%E5%91%8A_%E7%BB%88%E7%A8%BF.md');
-  assert.equal(emphLinks[8]!.textContent, 'artifacts/报告.md_终稿.md');
+  assert.equal(emphLinks[6]!.href, 'https://example.test/%E6%8A%A5%E5%91%8A_%E5%86%85%E5%AE%A1_%E7%BB%88%E7%A8%BF.md');
+  assert.equal(emphLinks[6]!.textContent, 'https://example.test/报告_内审_终稿.md');
+  assert.equal(emphLinks[6]!.find('em').length, 0, 'bare URL label text must stay literal without inner emphasis');
+  assert.equal(emphLinks[7]!.textContent, 'artifacts/报告.md_内审_终稿.md');
   assert.deepEqual(emphRoot.find('p')[2]!.find('a').map((a) => a.href), [
     'https://example.test/guide',
     'https://example.test/guide',
     'https://example.test/guide',
-    'https://example.test/%E6%8A%A5%E5%91%8A_%E7%BB%88%E7%A8%BF.md',
+    'https://example.test/guide',
+    'https://example.test/guide',
   ]);
-  assert.equal(emphRoot.find('p')[2]!.find('em').length, 6);
+  assert.equal(emphRoot.find('p')[2]!.find('em').length, 8);
   assert.equal(emphRoot.find('p')[2]!.find('strong').length, 2);
-  assert.equal(emphRoot.find('p')[2]!.children.filter((c) => typeof c === 'string').join(''), '相邻强调 的、的、的、的。');
+  assert.equal(
+    emphRoot.find('p')[2]!.children.filter((c) => typeof c === 'string').join(''),
+    '相邻强调 的、的、的链接、 的 、 的 ；无闭合保持字面 _https://example.test/guide_的链接 与 __https://example.test/guide__的。',
+  );
   assert.equal(emphLinks[13]!.href, '/' + emphSelAddr);
   assert.equal(emphLinks[13]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
   assert.equal(emphLinks[14]!.href, '/#chat-top_alpha');
@@ -311,10 +316,10 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   assert.equal(emphLinks[16]!.textContent, 'artifacts/rfc.md');
   assert.equal(emphLinks[17]!.href, 'https://example.test/outer');
   assert.equal(emphLinks[17]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
-  assert.deepEqual(emphRoot.find('p')[1]!.find('em').slice(0, 3).map((el) => el.children.join('')), ['提示', 'one', 'two']);
-  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认) 与 (aside) and ，紧接中文 的链接、中文路径  与 的说明。');
+  assert.deepEqual(emphRoot.find('p')[1]!.find('em').slice(0, 4).map((el) => el.children.join('')), ['提示', 'one', 'two', '斜体']);
+  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认)、(aside) and 、中文文字；中文多下划线  与 。');
   assert.equal(emphRoot.find('p')[3]!.children.filter((c) => typeof c === 'string').join(''), '强调选区 。');
-  assert.equal(emphRoot.find('em').length, 21);
+  assert.equal(emphRoot.find('em').length, 23);
   assert.equal(emphRoot.find('strong').length, 4);
   const emphP4Text = emphRoot.find('p')[4]!.children.filter((c) => typeof c === 'string').join('');
   assert.match(emphP4Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
