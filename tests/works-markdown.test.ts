@@ -22,9 +22,12 @@ class Element {
   target = '';
   rel = '';
   dataset: Record<string, string> = {};
+  isConnected = true;
   onclick?: (event: { preventDefault(): void }) => void;
   constructor(tag: string) { this.tag = tag; }
   append(node: string | Element) { this.children.push(node); }
+  replaceChildren() { this.children = []; }
+  querySelectorAll(): Element[] { return []; }
   find(tag: string): Element[] {
     return [
       ...(this.tag === tag ? [this] : []),
@@ -40,14 +43,16 @@ function markdown(
   pdlIndex: Record<string, { views?: Record<string, { route?: string; item?: boolean }>; resources?: Record<string, Record<string, unknown>> }> = { plans: { views: { plans: { route: 'plans', item: true } } } },
 ) {
   const messages: unknown[] = [], root = new Element('article');
-  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nconst __r = mdRoutesFromIndex(pdlIndex); mdPageRoutes = __r.pages; mdItemRoutes = __r.items; mdResourceKinds = mdBuildResourceKinds(pdlIndex, () => topic);\nmdBlocks(root, source.split("\\n"), view);', {
+  const ctx: Record<string, unknown> = {
     root, source, view, pdlIndex, URL, URLSearchParams,
     topic: 'top_reader', location: new URL('/works/view.html?topic=top_reader', origin),
-    standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag) },
+    standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag), querySelectorAll: () => [] },
     window: { parent: { postMessage: (message: unknown) => messages.push(JSON.parse(JSON.stringify(message))) } },
     webLinkTarget: () => 'browser',
-  });
-  return { root, messages };
+  };
+  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nmdSyncDocumentIndex(pdlIndex, false);\nmdBlocks(root, source.split("\\n"), view);\nmdArticleState = { article: root, text: source, view };', ctx);
+  const syncIndex = (nextIndex: Record<string, unknown>) => (ctx.mdSyncDocumentIndex as (i: Record<string, unknown>, r: boolean) => boolean)(nextIndex, true);
+  return { root, messages, syncIndex };
 }
 
 test('Markdown images read the original mount and reject paths outside the mount or with unsafe schemes', () => {
@@ -268,24 +273,26 @@ test('Markdown auto-links bare canonical references and external URLs while keep
     { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: bareDocSel },
   ]);
 
-  // Underscore and asterisk emphasis wrapping bare URLs (including internal underscores) and canonical references stay consistent with Console.
+  // Underscore and asterisk emphasis wrapping bare URLs (including internal underscores and balanced parens) stay consistent with Console.
   const { root: emphRoot } = markdown([
-    '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_。',
+    '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
     '站内 _#chat-top_alpha_、__#system__、_res:topic/top_docs/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
   ].join('\n\n'), undefined, true, pdlIndex);
   const emphLinks = emphRoot.find('a');
-  assert.equal(emphLinks.length, 8);
+  assert.equal(emphLinks.length, 10);
   assert.equal(emphLinks[0]!.href, 'https://example.test/italic');
   assert.equal(emphLinks[1]!.href, 'https://example.test/strong');
   assert.equal(emphLinks[2]!.href, 'https://example.test/star');
   assert.equal(emphLinks[3]!.href, 'https://example.test/a_b_c');
-  assert.equal(emphLinks[4]!.href, '/#chat-top_alpha');
-  assert.equal(emphLinks[4]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
-  assert.equal(emphLinks[5]!.href, '/#system');
-  assert.equal(emphLinks[6]!.textContent, 'artifacts/rfc.md');
-  assert.equal(emphLinks[7]!.href, 'https://example.test/outer');
-  assert.equal(emphLinks[7]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
-  assert.equal(emphRoot.find('em').length, 6);
+  assert.equal(emphLinks[4]!.href, 'https://example.test/Foo_(bar)');
+  assert.equal(emphLinks[5]!.href, 'https://example.test/a_(b)_c');
+  assert.equal(emphLinks[6]!.href, '/#chat-top_alpha');
+  assert.equal(emphLinks[6]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(emphLinks[7]!.href, '/#system');
+  assert.equal(emphLinks[8]!.textContent, 'artifacts/rfc.md');
+  assert.equal(emphLinks[9]!.href, 'https://example.test/outer');
+  assert.equal(emphLinks[9]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
+  assert.equal(emphRoot.find('em').length, 8);
   assert.equal(emphRoot.find('strong').length, 2);
   const emphP1Text = emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
   assert.match(emphP1Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
@@ -303,14 +310,27 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   assert.equal(dsStandaloneLinks[1]!.find('span')[0]?.dataset.referenceLabel, 'res:report/top_docs/reports/run-9.json');
   assert.match(dsStandaloneLinks[1]!.href, /^\/#chat-top_docs\?source=/);
 
-  // Duplicate resource kind declarations follow first-plugin-wins consistently with Console.
+  // Duplicate resource kind declarations follow first-plugin-wins, and an already-open viewer re-renders live when PDL changes.
   const dupIndex = {
     alpha: { resources: { dataset: { owner: 'topic', label: 'address' } } },
     beta: { resources: { dataset: { owner: 'active', label: 'path' } } },
   };
-  const { root: dupRoot } = markdown('冲突 res:dataset/top_docs/reports/run-9.json。', undefined, true, dupIndex);
-  assert.equal(dupRoot.find('a')[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_docs/reports/run-9.json');
-  assert.match(dupRoot.find('a')[0]!.href, /^\/#chat-top_docs\?source=/);
+  const { root: dupRoot, messages: dupMsgs, syncIndex: dupSync } = markdown('冲突 res:dataset/top_other/reports/run-9.json。', undefined, false, dupIndex);
+  assert.equal(dupRoot.find('a')[0]!.find('span')[0]?.dataset.referenceLabel, 'res:dataset/top_other/reports/run-9.json');
+  assert.match(dupRoot.find('a')[0]!.href, /^\/#chat-top_other\?source=/);
+  // Simulate console.pdl.changed after alpha is disabled without reloading the viewer: link hands over to beta (owner: active -> top_reader, label: path).
+  assert.equal(dupSync({ beta: dupIndex.beta }), true);
+  const handedLink = dupRoot.find('a')[0]!;
+  assert.equal(handedLink.textContent, 'reports/run-9.json');
+  assert.match(handedLink.href, /^\/#chat-top_reader\?source=/);
+  let handedPrevented = false;
+  handedLink.onclick!({ preventDefault: () => { handedPrevented = true; } });
+  assert.equal(handedPrevented, true);
+  assert.equal(dupMsgs.length, 1);
+  assert.match((dupMsgs[0] as { href: string }).href, /^#chat-top_reader\?source=/);
+  // Disabling beta too removes the link in place.
+  assert.equal(dupSync({}), true);
+  assert.equal(dupRoot.find('a').length, 0);
   const { root: dsEmbedded, messages: dsMsgs } = markdown('样本 res:dataset/top_docs/ds_9。', undefined, false, datasetIndex);
   const dsLink = dsEmbedded.find('a')[0]!;
   let dsPrevented = false;

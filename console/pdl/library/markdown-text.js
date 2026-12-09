@@ -10,7 +10,7 @@ const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za
 const MD_EMPHASIS_SOURCE = [
   '(?<star>\\*{2,3})(?=[^\\s*])(?<starBody>.+?)(?<=[^\\s*])\\k<star>',
   '(?<![\\w*])(?<emStar>\\*)(?=[^\\s*])(?<emStarBody>.+?)(?<=[^\\s*])\\*(?![\\w*])',
-  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?<underBody>.+?)(?<=[^\\s_])\\k<under>(?!\\w)',
+  '(?<!\\w)(?<under>_{1,3})(?=[^\\s_])(?<underBody>.+?)(?<=[^\\s_])\\k<under>(?![\\w(\\[/~@#%&+=-]|[.,;:!?][\\w(\\[/~@#%&+=-])',
 ].join('|');
 const MD_INLINE_TOKEN_SOURCE = [
   '\u0000(?<ph>\\d+)\u0000',

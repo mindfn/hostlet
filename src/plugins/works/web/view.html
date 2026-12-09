@@ -259,6 +259,44 @@ let mdResourceKinds = mdBuildResourceKinds({}, () => topic);
 if (typeof referenceLabelResourceLookup !== 'undefined') {
   referenceLabelResourceLookup = (kind) => mdResourceKinds.get(kind) || null;
 }
+let mdArticleState = null;
+let mdLastIndexSig = '';
+function mdIndexSignature(routes, kinds) {
+  return JSON.stringify({
+    pages: [...routes.pages].sort(),
+    items: [...routes.items].sort(),
+    kinds: [...kinds].map(([name, spec]) => [name, spec.plugin, spec.owner, spec.labelMode, spec.singleSegment, spec.lineSuffix]),
+  });
+}
+function mdSyncDocumentIndex(index, rerender = false) {
+  const prevKinds = mdResourceKinds;
+  const routes = mdRoutesFromIndex(index);
+  const kinds = mdBuildResourceKinds(index, () => topic);
+  const sig = mdIndexSignature(routes, kinds);
+  mdPageRoutes = routes.pages;
+  mdItemRoutes = routes.items;
+  mdResourceKinds = kinds;
+  if (sig === mdLastIndexSig) return false;
+  mdLastIndexSig = sig;
+  if (typeof referenceLabelsRefresh === 'function') {
+    const names = new Set([...prevKinds.keys(), ...kinds.keys()]);
+    for (const name of names) {
+      const before = prevKinds.get(name), after = kinds.get(name);
+      if (before?.plugin !== after?.plugin || before?.owner !== after?.owner || before?.labelMode !== after?.labelMode
+          || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
+        referenceLabelsRefresh((addr) => addr.startsWith('res:' + name + '/'), true);
+      }
+    }
+  }
+  if (rerender && mdArticleState && mdArticleState.article.isConnected) {
+    mdArticleState.article.replaceChildren();
+    mdBlocks(mdArticleState.article, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
+    if (typeof referenceLabelsIn === 'function') void referenceLabelsIn(mdArticleState.article);
+    if (typeof documentTools !== 'undefined') documentTools?.update();
+    return true;
+  }
+  return false;
+}
 const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
 const mdQuote = /^ {0,3}> ?/;
 const mdRule = /^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
@@ -715,6 +753,7 @@ async function showPdf(content) {
 
 let mediaReady, sourceReady = false;
 async function renderViewer({ content, open: { renderer }, ...view }) {
+  mdArticleState = null;
   $('title').textContent = view.title;
   if (renderer === 'commit') element(stage, 'pre', (await (await fetch(content)).json()).text);
   else if (renderer === 'note') element(stage, 'pre', view.text);
@@ -723,13 +762,11 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
       (await fetch(content)).text(),
       readDocumentIndex().catch(() => ({})),
     ]);
-    const routes = mdRoutesFromIndex(index);
-    mdPageRoutes = routes.pages;
-    mdItemRoutes = routes.items;
-    mdResourceKinds = mdBuildResourceKinds(index, () => topic);
+    mdSyncDocumentIndex(index, false);
     const article = element(stage, 'article');
     article.className = 'markdown';
     mdBlocks(article, text.split(/\r\n?|\n/), view);
+    mdArticleState = { article, text, view };
     sourceMode(article, text, '渲染', false);
     await referenceLabelsIn(article);
   } else if (renderer === 'xlsx' || renderer === 'csv' || renderer === 'tsv') {
@@ -1044,6 +1081,7 @@ async function syncDocumentTools(stream) {
   const request = ++toolsRevision;
   const index = await readDocumentIndex();
   if (stream !== viewerEvents || request !== toolsRevision) return;
+  mdSyncDocumentIndex(index, true);
   if (!documentTools && (sourceReady || annotationId) && Object.values(index).some((entry) => entry.documentTools)) {
     const { mountDocumentTools, documentRunAddress } = await import('/app/document-tools.mjs');
     if (stream !== viewerEvents || request !== toolsRevision) return;
