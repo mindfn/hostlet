@@ -38,7 +38,7 @@ configuration:
     minimum: 1
   - key: autoStartQuotaPercent
     kind: number
-    label: 额度预测缺失时的阈值（%）
-    description: 自动开工按消耗速度估算额度能否撑到重置。缺少估算时，任一窗口使用达到此比例即排队。声明等待成员时也用此比例识别额度卡点。
+    label: 自动开工的额度阈值（%）
+    description: 成员任一额度窗口用量达到此比例时，自动开工先排队，到该窗口重置时再查。消耗速度不参与判断，只供成员派活时参考。声明等待成员时也用此比例识别额度卡点。
     default: 90
     minimum: 1

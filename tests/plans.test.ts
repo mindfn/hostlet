@@ -2123,59 +2123,33 @@ test('auto-start schedules a wake at the adapter quota reset time and retries on
   assert.ok(calls >= 2, 'quota was rechecked after resetAt');
 });
 
-test('auto-start uses the account’s measured quota pace with its live balance and reset time', async (ctx) => {
+test('auto-start holds only at the quota threshold, ignores measured pace, and shows why a ready plan waits', async (ctx) => {
   const now = Date.now();
   const hour = 3_600_000;
-  const accounts = {
-    'pace fast': { usedPercent: 65, resetsAt: now + 2 * hour, prior: 40 },
-    'pace slow': { usedPercent: 94, resetsAt: now + hour / 2, prior: 93 },
-    'pace new window': { usedPercent: 65, resetsAt: now + 2 * hour, prior: 40 },
-    'pace without samples': { usedPercent: 94, resetsAt: now + hour, prior: undefined },
-    'pace reset only': { usedPercent: undefined, resetsAt: now + 3 * hour, prior: undefined },
-    // A busy hour on a weekly window would run it out days before the reset, but it is far from the threshold.
-    'pace weekly': { usedPercent: 37, resetsAt: now + 108 * hour, prior: 30, label: '7d' },
-  } as Record<string, { usedPercent?: number; resetsAt: number; prior?: number; label?: string }>;
+  const accounts: Record<string, { windows: { label: string; usedPercent?: number; resetsAt?: number }[] }> = {
+    // A busy hour would run these out before their reset if extrapolated. That is for people to read, not a gate.
+    'weekly busy hour': { windows: [{ label: '5h', usedPercent: 1, resetsAt: now + 3 * hour }, { label: '7d', usedPercent: 37, resetsAt: now + 108 * hour }] },
+    'fast short window': { windows: [{ label: '5h', usedPercent: 65, resetsAt: now + 2 * hour }] },
+    'reset only': { windows: [{ label: '5h', resetsAt: now + 3 * hour }] },
+    'over threshold': { windows: [{ label: '5h', usedPercent: 94, resetsAt: now + hour }, { label: '7d', usedPercent: 40, resetsAt: now + 50 * hour }] },
+    'over without reset': { windows: [{ label: '7d', usedPercent: 92 }] },
+  };
   const t = await testHost(undefined, [{
-    name: 'adapter-pace-fixture', needs: ['instances'],
+    name: 'adapter-threshold-fixture', needs: ['instances'],
     start(plugin) {
-      plugin.effect(plugin.get('instances').registerAdapter('pace', {
-        ...echoAdapter, command: 'pace',
-        async quota(context) {
-          const command = context?.options?.command as keyof typeof accounts;
-          const account = accounts[command];
-          if (command === 'pace reset only') return [
-            { label: '5h', resetsAt: account.resetsAt },
-            { label: '7d', usedPercent: 2, resetsAt: now + 24 * hour },
-          ];
-          return [{ label: account.label ?? '5h', usedPercent: account.usedPercent, resetsAt: account.resetsAt }];
-        },
+      plugin.effect(plugin.get('instances').registerAdapter('threshold', {
+        ...echoAdapter, command: 'threshold',
+        async quota(context) { return accounts[context?.options?.command as string]!.windows; },
       }));
     },
   }]);
   ctx.after(() => t.close());
   t.a2a.hold(true);
   const home = t.topics.create({ title: 'Goals' }), work = t.topics.create({ title: 'Delivery' });
-  const samples = Object.entries(accounts).flatMap(([command, account]) => {
-    if (account.prior === undefined) return [];
-    const resetsAt = command === 'pace new window' ? account.resetsAt - hour : account.resetsAt;
-    const window = { account: 'pace:' + command, window: account.label ?? '5h', resetsAt };
-    return [
-      { ...window, at: now - hour * 0.8, usedPercent: account.prior },
-      { ...window, at: now - hour * 0.1, usedPercent: account.usedPercent },
-    ];
-  });
-  const resetOnly = { account: 'pace:pace reset only', window: '5h' };
-  samples.push(
-    { ...resetOnly, at: now - 4 * hour, usedPercent: 20, resetsAt: now - 2 * hour },
-    { ...resetOnly, at: now - 2.5 * hour, usedPercent: 90, resetsAt: now - 2 * hour },
-    { ...resetOnly, at: now - 0.1 * hour, usedPercent: 0, resetsAt: accounts['pace reset only'].resetsAt },
-  );
-  const sampleDir = join(t.home, 'plugins', 'keys');
-  mkdirSync(sampleDir, { recursive: true });
-  writeFileSync(join(sampleDir, 'quota-samples.jsonl'), samples.map((s) => JSON.stringify(s)).join('\n') + '\n');
-  const ids: Record<string, string> = {};
+  const ids: Record<string, string> = {}, memberIds: Record<string, string> = {};
   for (const command of Object.keys(accounts)) {
-    const member = t.members.save({ name: command, adapter: 'pace', options: { command } });
+    const member = t.members.save({ name: command, adapter: 'threshold', options: { command } });
+    memberIds[command] = member.id;
     const note = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
       title: command, doc: summaryDoc(home), when: '2020-01-01T00:00',
       dispatch: { mode: 'existing', topic: work.id, member: member.id },
@@ -2184,19 +2158,16 @@ test('auto-start uses the account’s measured quota pace with its live balance 
     ids[command] = note.body.id;
   }
   const state = (command: string) => kept(t, home.id).find((p) => p.id === ids[command])?.state;
-  const starts = ['pace slow', 'pace new window', 'pace reset only', 'pace weekly'];
-  await until(() => starts.every((command) => state(command) === 'doing'), 'safe plans dispatched');
-  assert.equal(state('pace fast'), 'later', '65% empties within two hours, before its reset');
-  assert.equal(state('pace without samples'), 'later', 'the configured threshold covers missing samples');
-  // The board reads why each held plan waits and when it is checked again.
+  const starts = ['weekly busy hour', 'fast short window', 'reset only'];
+  await until(() => starts.every((command) => state(command) === 'doing'), 'plans below the threshold dispatched');
   const listed = (await api(t, 'GET', '/api/plans')).body as (Plan & { autoHold?: { reason: string; member?: string; until?: number } })[];
   const hold = (command: string) => listed.find((p) => p.id === ids[command])?.autoHold;
-  assert.equal(hold('pace fast')?.reason, 'quota');
-  assert.ok(hold('pace fast')!.until! <= now + 2 * hour && hold('pace fast')!.until! > Date.now(), 'a pace hold rechecks at the reset or within the hour');
-  assert.deepEqual(hold('pace without samples'), { reason: 'quota', member: t.members.list().find((m) => m.name === 'pace without samples')!.id, until: accounts['pace without samples']!.resetsAt });
-  assert.equal(hold('pace weekly'), undefined, 'a started plan carries no hold');
-  assert.deepEqual(t.messages.page(work.id).filter((m) => m.from.id === 'plans' && m.to.length)
-    .map((m) => m.content.match(/（(plan_[a-z0-9]+)）/)?.[1]).sort(), starts.map((command) => ids[command]).sort());
+  assert.equal(state('over threshold'), 'later');
+  assert.deepEqual(hold('over threshold'), { reason: 'quota', member: memberIds['over threshold'], until: now + hour }, 'held until the full window resets');
+  assert.equal(state('over without reset'), 'later');
+  assert.equal(hold('over without reset')?.reason, 'quota');
+  assert.ok(hold('over without reset')!.until! > now + hour / 2, 'an unknown reset is checked again in about an hour');
+  for (const command of starts) assert.equal(hold(command), undefined, 'a started plan carries no hold');
 });
 
 test('console acceptance hashes static files without git and decouples passes from hostHome.codeCommit', async (ctx) => {

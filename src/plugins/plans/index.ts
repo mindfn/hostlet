@@ -28,37 +28,6 @@ interface Dispatch {
   parent?: string;
   member?: string;
 }
-interface QuotaBurnWindow {
-  resetsAt: number | null;
-  currentPercent: number | null;
-  predictionStatus: string;
-  rateBasis: 'h1' | 'h24' | null;
-  h1: { ratePerHour: number | null };
-  h24: { ratePerHour: number | null };
-}
-interface QuotaBurnReport {
-  accounts: { adapter: string; members: string[]; windows: Record<string, QuotaBurnWindow> }[];
-}
-type ReadQuotaBurn = () => Promise<QuotaBurnReport | undefined>;
-
-/** Within this time a measured pace that empties the window holds an automatic start back. */
-const EXHAUST_SOON_MS = 2 * 3_600_000;
-/**
- * Use the measured rate for the current window and the provider's live remaining balance. `safe` when it lasts until the
- * reset, `soon` when it empties within {@link EXHAUST_SOON_MS} before the reset. A busy hour extrapolated over a window
- * that resets days later says little, so anything in between is left to the usage threshold.
- */
-function paceBeforeReset(used: number, resetAt: number, burn: QuotaBurnWindow, now: number): 'safe' | 'soon' | undefined {
-  // Providers may round a reported reset time. A lower live percentage means the history is no longer comparable.
-  if (burn.resetsAt == null || Math.abs(burn.resetsAt - resetAt) > 60_000 || (burn.currentPercent ?? 0) > used) return;
-  if (burn.predictionStatus === 'no_consumption') return burn.currentPercent === used ? 'safe' : undefined;
-  if (burn.predictionStatus !== 'predicted' || !burn.rateBasis) return;
-  const rate = burn[burn.rateBasis].ratePerHour;
-  if (rate == null || rate <= 0) return;
-  const lasts = (100 - used) * 3_600_000 / rate;
-  if (lasts >= resetAt - now) return 'safe';
-  return lasts < EXHAUST_SOON_MS ? 'soon' : undefined;
-}
 /** Why an automatic start waits: the member's quota, its slots, an account issue, an unavailable member or a failed try. */
 type AutoHold = { reason: 'quota' | 'busy' | 'memberIssue' | 'unavailable' | 'retry' | 'credential'; member?: string; until?: number };
 type AutoTurn = { home: Topic; plan: Plan; memberId: string; rule: 'ready' | 'due'; quotaPercent: number };
@@ -1492,8 +1461,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const checked = autoCheck(id);
       return checked && 'turn' in checked ? checked.turn : undefined;
     };
-    /** An automatic start supplies measured burn history. A declared wait uses the provider's reset directly. */
-    async function quotaStatus(memberId: string, percent: number, readBurn?: ReadQuotaBurn): Promise<{ limited: boolean; retryAt?: number; unknown?: true }> {
+    /** Whether any quota window of the member is at the threshold, and when it resets. Pace forecasts are for people to read. */
+    async function quotaStatus(memberId: string, percent: number): Promise<{ limited: boolean; retryAt?: number; unknown?: true }> {
       const member = members.get(memberId);
       if (!member || member.kind !== 'agent') return { limited: false };
       try {
@@ -1502,25 +1471,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           new Promise<never>((_, reject) => setTimeout(() => reject(new Error('quota timeout')), 15_000).unref()),
         ]);
         if (!Array.isArray(windows)) return { limited: false };
-        const burn = readBurn && windows.some((w) => w.label && w.resetsAt && w.usedPercent !== undefined && w.usedPercent < 100)
-          ? (await readBurn())?.accounts.find((account) => account.adapter === member.adapter && account.members.includes(member.id))?.windows
-          : undefined;
         const now = Date.now();
         let limited = false;
         let retryAt: number | undefined;
         for (const window of windows) {
-          const used = window.usedPercent;
-          if (used === undefined) continue;
-          const resetAt = window.resetsAt && Number.isFinite(window.resetsAt) && window.resetsAt > now ? window.resetsAt : undefined;
-          const history = burn?.[window.label];
-          const pace = used < 100 && resetAt && history ? paceBeforeReset(used, resetAt, history, now) : undefined;
-          const over = used >= (readBurn ? Math.min(100, percent) : percent);
-          if (pace === 'safe' || pace === undefined && !over) continue;
+          if (window.usedPercent === undefined || window.usedPercent < percent) continue;
           limited = true;
-          if (resetAt) {
-            const recheck = pace === 'soon' ? Math.min(resetAt, now + autoBackoffMs) : resetAt;
-            retryAt = Math.max(retryAt ?? 0, recheck);
-          }
+          if (window.resetsAt && Number.isFinite(window.resetsAt) && window.resetsAt > now) retryAt = Math.max(retryAt ?? 0, window.resetsAt);
         }
         return { limited, retryAt };
       } catch (error) {
@@ -1740,14 +1697,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       try {
         do {
           autoAgain = false;
-          let burn: { atCredentials: number; result: Promise<QuotaBurnReport | undefined> } | undefined;
-          const readBurn: ReadQuotaBurn = () => {
-            if (burn?.atCredentials !== credentials) {
-              const result = (entry.invoke('keys.quota_burn', { includeUsage: false }) as Promise<QuotaBurnReport>).catch(() => undefined);
-              burn = { atCredentials: credentials, result };
-            }
-            return burn.result;
-          };
           const ids = everywhere().filter(({ plan }) => plan.state === 'later' && plan.dispatch && !plan.suspended)
             .sort((a, b) => a.plan.trail[0]!.at - b.plan.trail[0]!.at).map(({ plan }) => plan.id);
           // Handoffs that went out but were not recorded: record them first, whoever started them.
@@ -1787,7 +1736,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
                 continue;
               }
             }
-            const quota = await quotaStatus(turn.memberId, turn.quotaPercent, readBurn);
+            const quota = await quotaStatus(turn.memberId, turn.quotaPercent);
             // A changed credential invalidates a queue decision as well as permission to hand off.
             if (credentials !== read) { autoAgain = true; continue; }
             if (quota.limited) {
