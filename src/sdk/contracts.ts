@@ -744,6 +744,21 @@ export interface ResourceRetention {
 export type TopicResourceZone = 'artifacts' | 'attachments' | 'tmp' | 'other';
 /** Content category exposed in Storage: image, rich media (audio/video), or file (including whole scratch directories). */
 export type StorageCategory = 'image' | 'media' | 'file';
+/** The keep rules that apply to one topic resource. Any true field means cleanup does not remove it whole. */
+export interface ResourceProtection {
+  /** Inside a folder or file marked kept (`files.retain`). */
+  retained: boolean;
+  /** Pinned itself. */
+  pinned: boolean;
+  /** Inside a worktree an active topic has mounted as a reference. */
+  mounted: boolean;
+  /** Holds something kept, pinned or mounted below it, so cleanup splits it instead of removing it whole. */
+  protectedDescendant: boolean;
+  /** A Git checkout (a folder holding `.git`) or inside one: never cleaned. */
+  gitSelf: boolean;
+  /** Holds a Git checkout below it, so cleanup splits it instead of removing it whole. */
+  gitDescendant: boolean;
+}
 export interface TopicCleanupEntry {
   topicId: string;
   resource: ResourceRef;
@@ -806,6 +821,8 @@ declare module '../runtime/runtime.ts' {
       candidates(topicIds: readonly string[]): Promise<TopicCleanupEntry[]>;
       /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */
       clean(topicId: string, entries: readonly { resource: string; version: string }[]): Promise<TopicCleanupEntry[]>;
+      /** Why cleanup keeps (or splits) one topic resource, judged by the same rules cleanup uses. Undefined outside a live topic. */
+      protection(topicId: string, resource: string): Promise<ResourceProtection | undefined>;
     };
     works: {
       list(topic: Topic): Work[];

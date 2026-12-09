@@ -1,8 +1,8 @@
 import { lstat, readdir, realpath, rm, unlink } from 'node:fs/promises';
 import type { Dirent, Stats } from 'node:fs';
-import { extname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import { dirVersion, fileVersion, measureTree, parseResource, resourceWithin, topicPathResource } from 'hostlet/sdk';
-import type { ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
+import type { ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
 /** The topic folders with a meaning of their own. Anything else at the topic root nobody declared is `other`. */
@@ -54,6 +54,29 @@ function hasProtectedDescendant(resource: ResourceRef, { retained = [], pinned }
     || retained.some((root) => resourceWithin(root, resource));
 }
 
+/**
+ * Git checkouts are never cleanup units: a worktree may hold unmerged, uncommitted or locked work, and removing its
+ * folder would leave the repository's registration behind. A checkout root is a folder holding `.git` (a directory, or
+ * the file a linked worktree has). This is the one place the rule is decided; scanning, verified removal and
+ * `protection()` all ask here.
+ */
+const GIT_MARKER = '.git';
+async function isCheckout(dir: string): Promise<boolean> {
+  return !!(await fileStat(join(dir, GIT_MARKER)));
+}
+/** Some folder between the topic root (not included) and `file` (not included) is a checkout root. */
+async function insideCheckout(base: string, file: string): Promise<boolean> {
+  for (let dir = dirname(file); dir !== base && relativeFile(base, dir) !== undefined; dir = dirname(dir)) {
+    if (await isCheckout(dir)) return true;
+  }
+  return false;
+}
+/** Measure a folder whole, and say whether a checkout sits strictly below it. */
+async function measureUnit(dir: string, stat: Stats) {
+  const measured = await measureTree(dir, stat.mtimeMs, undefined, GIT_MARKER);
+  return { ...measured, gitDescendant: (measured.marked ?? []).some((path) => path !== dir) };
+}
+
 const disappeared = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
 async function fileStat(path: string): Promise<Stats | undefined> {
   try { return await lstat(path); }
@@ -103,7 +126,7 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
       });
       return;
     }
-    if (!stat.isDirectory()) return;
+    if (!stat.isDirectory() || await isCheckout(file)) return;
     for (const entry of await directoryEntries(file)) {
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
       const child = path + '/' + entry.name;
@@ -126,10 +149,11 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
       });
       return;
     }
-    if (!stat.isDirectory()) return;
+    if (!stat.isDirectory() || await isCheckout(file)) return;
     const partial = hasProtectedDescendant(resource, policy.marks) || (zone === 'tmp' && containsMounted(file));
-    if (!partial) {
-      const measured = await measureTree(file, stat.mtimeMs);
+    const measured = partial ? undefined : await measureUnit(file, stat);
+    // A folder holding a checkout below it is split like one holding a mounted worktree.
+    if (measured && !measured.gitDescendant) {
       eligible.push({
         topicId: topic.id, resource, path, file, zone,
         category: 'file', isDir: true,
@@ -159,7 +183,7 @@ export async function cleanupCandidates(topic: Topic, policy: Policy): Promise<C
     const root = join(base, zone);
     if (zone === 'tmp' && policy.activeTmp) continue;
     const rootStat = await fileStat(root);
-    if (!rootStat?.isDirectory()) continue;
+    if (!rootStat?.isDirectory() || await isCheckout(root)) continue;
     if (resourceRetention(topicPathResource(topic.id, zone), policy.marks).protected) continue;
     if (zone === 'attachments') {
       await walkFiles(zone, 'attachments', rootStat);
@@ -220,6 +244,7 @@ export async function removeVerifiedTarget(
   try { real = await realpath(file); }
   catch (error) { if (disappeared(error)) return; throw error; }
   if (real !== file) return;
+  if (await insideCheckout(base, file)) return;
 
   if (latest.isDirectory()) {
     if (zone === 'attachments') return;
@@ -230,6 +255,7 @@ export async function removeVerifiedTarget(
     if (parts[0] !== 'dir' || parts.length !== 7) return;
     const [dev, ino, mtimeMs, files, bytes, newest] = parts.slice(1).map(Number);
     if (latest.dev !== dev || latest.ino !== ino || latest.mtimeMs !== mtimeMs) return;
+    if (await isCheckout(file) || (await measureUnit(file, latest)).gitDescendant) return;
     try {
       await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
     } catch (error) {
@@ -255,4 +281,32 @@ export async function removeVerifiedTarget(
       files: 1, bytes: latest.size, modifiedAt: latest.mtimeMs, version: target.version,
     };
   }
+}
+
+/** The keep rules for one resource of a live topic, judged as cleanup judges them. */
+export async function resourceProtection(
+  topic: Topic, resource: string, policy: Pick<Policy, 'marks' | 'mounted'>,
+): Promise<ResourceProtection | undefined> {
+  if (topic.deletedAt !== null || topic.archivedAt !== null) return;
+  const parsed = parseResource(resource);
+  if (parsed?.kind !== 'topic' || parsed.topicId !== topic.id) return;
+  const address = topicPathResource(topic.id, parsed.path);
+  let base: string;
+  try { base = await realpath(topic.dir); }
+  catch (error) { if (disappeared(error)) return; throw error; }
+  const file = parsed.path ? join(base, parsed.path) : base;
+  if (relativeFile(base, file) === undefined) return;
+  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+  const { retained = [], pinned } = policy.marks;
+  const stat = await fileStat(file);
+  const directory = !!stat?.isDirectory() && file !== base;
+  const self = directory && await isCheckout(file);
+  return {
+    retained: retained.some((root) => resourceWithin(address, root as ResourceRef)),
+    pinned: pinned.includes(address),
+    mounted: mounted.some((root) => relativeFile(root, file) !== undefined),
+    protectedDescendant: hasProtectedDescendant(address, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
+    gitSelf: self || (file !== base && await insideCheckout(base, file)),
+    gitDescendant: directory && !self && (await measureUnit(file, stat!)).gitDescendant,
+  };
 }

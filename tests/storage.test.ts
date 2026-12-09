@@ -214,7 +214,7 @@ test('inventory separates the configured topics root and groups host data into c
   await t.close();
 });
 
-test('topic cleanup groups by image/media/file, removes tmp directories whole (including .git/symlinks/empty dirs), never scans artifacts, and keeps protected files', async () => {
+test('topic cleanup groups by image/media/file, removes tmp directories whole (including hidden folders, symlinks and empty dirs), never scans artifacts, and keeps protected files', async () => {
   const t = await testHost();
   const url = t.host.url;
   const parent = t.topics.create({ title: 'Parent' });
@@ -223,7 +223,7 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   const changes: unknown[] = [];
   t.watchPush('resource.changed', (change) => changes.push(change));
   mkdirSync(join(topic.dir, 'attachments'), { recursive: true });
-  mkdirSync(join(topic.dir, 'tmp/worktree/.git'), { recursive: true });
+  mkdirSync(join(topic.dir, 'tmp/worktree/.cache'), { recursive: true });
   mkdirSync(join(topic.dir, 'tmp/worktree/empty-dir'), { recursive: true });
   mkdirSync(join(topic.dir, 'tmp/partial'), { recursive: true });
   const file = (dir: string, path: string, text: string, days: number) => {
@@ -238,7 +238,7 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   const kept = file(topic.dir, 'attachments/kept.png', '保留', 40);
   const rfc = file(topic.dir, 'artifacts/rfc.md', 'document', 40);
   const artifactImg = file(topic.dir, 'artifacts/old.png', 'a formal output', 40);
-  const wtGit = file(topic.dir, 'tmp/worktree/.git/HEAD', 'ref: refs/heads/main\n', 5);
+  const wtGit = file(topic.dir, 'tmp/worktree/.cache/state', 'cached build state..\n', 5);
   const wtCode = file(topic.dir, 'tmp/worktree/index.ts', 'export const ok = 1;\n', 5);
   symlinkSync(wtCode, join(topic.dir, 'tmp/worktree/link.ts'));
   const partialKeep = file(topic.dir, 'tmp/partial/keep.txt', 'stay', 5);
@@ -261,7 +261,7 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   // Categorized into image / media / file; artifacts/ and retained files are never offered.
   assert.equal(before.categories.image.files, 2);
   assert.equal(before.categories.media.files, 1);
-  // tmp/worktree collapses into 1 whole-directory unit (with 2 regular files including .git/HEAD) + tmp/partial/drop.txt.
+  // tmp/worktree collapses into 1 whole-directory unit (with 2 regular files including .cache/state) + tmp/partial/drop.txt.
   assert.equal(before.categories.file.units, 2);
   assert.equal(before.categories.file.files, 3);
   const wtItem = before.items.find((item) => item.path === 'tmp/worktree')!;
@@ -309,7 +309,7 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   assert.deepEqual(await mediaRes.json(), { removed: 1, files: 1, bytes: 11, failed: 0 });
   assert.equal(existsSync(clip), false);
 
-  // Batch clean of file category removes tmp/worktree whole (including .git, symlink, empty dir) and tmp/partial/drop.txt.
+  // Batch clean of file category removes tmp/worktree whole (including a hidden folder, symlink, empty dir) and tmp/partial/drop.txt.
   shown = await scan();
   const fileRes = await confirm(shown, ['file']);
   assert.equal(fileRes.status, 200);
@@ -319,7 +319,7 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
     bytes: Buffer.byteLength('ref: refs/heads/main\n') + Buffer.byteLength('export const ok = 1;\n') + Buffer.byteLength('remove'),
     failed: 0,
   });
-  assert.equal(existsSync(join(topic.dir, 'tmp/worktree')), false, 'whole directory including .git/symlinks/empty-dir is gone');
+  assert.equal(existsSync(join(topic.dir, 'tmp/worktree')), false, 'whole directory including hidden folder/symlinks/empty-dir is gone');
   assert.equal(existsSync(partialDrop), false);
   assert.ok([partialKeep, img, img2, kept, rfc, artifactImg, archivedFile].every(existsSync));
 
@@ -364,6 +364,76 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   assert.deepEqual(await multiRes.json(), { removed: 1, files: 1, bytes: 10, failed: 0, skippedTopics: 1 });
   assert.equal(existsSync(parentImg), false, 'unchanged topic is cleaned');
   assert.ok(existsSync(childImg) && existsSync(childExtra), 'changed topic is skipped untouched');
+  await t.close();
+});
+
+test('Git checkouts in a topic are never cleanup units, whole or by item, and protection() reports the same rules', async () => {
+  const t = await testHost();
+  const url = t.host.url;
+  const topic = t.topics.create({ title: 'Worktrees' });
+  const base = realpathSync(topic.dir);
+  const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdio: 'pipe' }).toString();
+  // A repository outside the topic, with two linked worktrees inside its tmp/: one at the top, one nested.
+  const repo = testDirectory('storage-git-repo-');
+  git(repo, 'init', '-q', '-b', 'main');
+  writeFileSync(join(repo, 'a.txt'), 'one');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'first');
+  const top = join(base, 'tmp/wt'), nested = join(base, 'tmp/sub/wt');
+  mkdirSync(join(base, 'tmp/sub'), { recursive: true });
+  for (const [dir, branch] of [[top, 'top'], [nested, 'nested']] as const) {
+    git(repo, 'worktree', 'add', '-q', '-b', branch, dir);
+    writeFileSync(join(dir, 'a.txt'), 'unmerged change');
+    git(repo, 'worktree', 'lock', dir);
+  }
+  // A tracked folder holding a nested repository with its own commit.
+  const vendored = join(base, 'tmp/sub/tracked/inner');
+  mkdirSync(vendored, { recursive: true });
+  git(vendored, 'init', '-q', '-b', 'main');
+  writeFileSync(join(vendored, 'b.txt'), 'own');
+  git(vendored, 'add', '.');
+  git(vendored, 'commit', '-qm', 'own');
+  // Plain scratch beside them still goes.
+  writeFileSync(join(base, 'tmp/sub/scratch.log'), 'drop');
+  writeFileSync(join(base, 'tmp/sub/tracked/notes.txt'), 'drop too');
+  mkdirSync(join(base, 'tmp/plain'));
+  writeFileSync(join(base, 'tmp/plain/x.txt'), 'drop whole');
+  const registered = () => git(repo, 'worktree', 'list', '--porcelain');
+  const before = registered();
+
+  const scan = async () => (await inventory(url)).topics.find(({ id }) => id === topic.id)!;
+  const row = await scan();
+  const paths = row.items.map(({ path }) => path).sort();
+  assert.deepEqual(paths, ['tmp/plain', 'tmp/sub/scratch.log', 'tmp/sub/tracked/notes.txt'],
+    'checkouts are not units; folders holding one are split down to what is not a checkout');
+
+  const clean = (body: object) => fetch(url + '/api/host/storage/clean', json('POST', body));
+  // Item by item: asking for the checkouts themselves (at any version) removes nothing.
+  const resources = t.host.runtime.get('storage.topicResources');
+  const forced = await resources.clean(topic.id, ['tmp/wt', 'tmp/sub/wt', 'tmp/sub', 'tmp/sub/tracked/inner', 'tmp/wt/a.txt']
+    .map((path) => ({ resource: topicPathResource(topic.id, path), version: 'dir:0:0:0:0:0:0' })));
+  assert.deepEqual(forced, []);
+  // The whole file category.
+  const response = await clean({ topics: [{ topicId: topic.id, category: 'file', revision: row.categories.file.revision }] });
+  assert.equal(response.status, 200, await response.text());
+  assert.ok([top, nested, vendored, join(top, '.git'), join(vendored, '.git')].every(existsSync));
+  assert.equal(readFileSync(join(top, 'a.txt'), 'utf8'), 'unmerged change');
+  assert.equal(registered(), before, 'the repository still knows both locked worktrees');
+  assert.ok(!existsSync(join(base, 'tmp/plain')) && !existsSync(join(base, 'tmp/sub/scratch.log')) && !existsSync(join(base, 'tmp/sub/tracked/notes.txt')));
+
+  const protection = (path: string) => resources.protection(topic.id, topicPathResource(topic.id, path));
+  assert.deepEqual(await protection('tmp/wt'), { retained: false, pinned: false, mounted: false, protectedDescendant: false, gitSelf: true, gitDescendant: false });
+  assert.equal((await protection('tmp/wt/a.txt'))?.gitSelf, true);
+  assert.deepEqual(await protection('tmp/sub'), { retained: false, pinned: false, mounted: false, protectedDescendant: false, gitSelf: false, gitDescendant: true });
+  assert.equal((await protection('tmp/sub/tracked'))?.gitDescendant, true);
+  // Kept and pinned rules answer the same way cleanup applies them.
+  writeFileSync(join(base, 'tmp/sub/keep.txt'), 'keep');
+  const kept = topicPathResource(topic.id, 'tmp/sub/keep.txt');
+  assert.equal((await fetch(`${url}/api/topics/${topic.id}/files/retention`, json('PUT', { resource: kept, on: true }))).status, 200);
+  assert.equal((await protection('tmp/sub/keep.txt'))?.retained, true);
+  assert.equal((await protection('tmp/sub'))?.protectedDescendant, true);
+  assert.equal((await scan()).items.some(({ path }) => path === 'tmp/sub/keep.txt'), false);
+  for (const dir of [top, nested]) git(repo, 'worktree', 'unlock', dir);
   await t.close();
 });
 

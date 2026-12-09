@@ -7,6 +7,8 @@ export interface TreeUsage {
   files: number;
   bytes: number;
   newest: number;
+  /** Directories in the tree (the root included) holding an entry with the `marker` name, when one was asked for. */
+  marked?: string[];
 }
 
 /** One cleanup unit as measured now: a regular file or a whole directory. */
@@ -38,15 +40,18 @@ export function dirVersion(stat: Stats, files: number, bytes: number, newest: nu
 
 /**
  * Measure a directory tree asynchronously: never follows symbolic links, stats in small batches and yields the
- * event loop between them. `skip` holds absolute paths (inside the tree) left out of the count.
+ * event loop between them. `skip` holds absolute paths (inside the tree) left out of the count. With `marker`, the
+ * same walk also reports which directories hold an entry of that name (of any kind).
  */
-export async function measureTree(dir: string, dirMtime: number, skip?: ReadonlySet<string>): Promise<TreeUsage> {
+export async function measureTree(dir: string, dirMtime: number, skip?: ReadonlySet<string>, marker?: string): Promise<TreeUsage> {
   let files = 0, bytes = 0, newest = dirMtime;
+  const marked: string[] = [];
   const queue: string[] = [dir];
   while (queue.length) {
     const current = queue.pop()!;
     const targets: string[] = [];
     for (const entry of await entries(current)) {
+      if (marker && entry.name === marker && marked.at(-1) !== current) marked.push(current);
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
       const child = join(current, entry.name);
       if (!skip?.has(child)) targets.push(child);
@@ -68,7 +73,7 @@ export async function measureTree(dir: string, dirMtime: number, skip?: Readonly
       await nextTick();
     }
   }
-  return { files, bytes, newest };
+  return marker ? { files, bytes, newest, marked } : { files, bytes, newest };
 }
 
 /**

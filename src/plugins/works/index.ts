@@ -19,7 +19,7 @@ import { registerProjectFiles } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import { viewers } from './viewers.ts';
 import { documentWords } from './document-words.ts';
-import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceRetention, storageZone } from './retention.ts';
+import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceProtection, resourceRetention, storageZone } from './retention.ts';
 
 type Stored = Omit<Work, 'resource' | 'pinned' | 'current' | 'from'>;
 
@@ -555,6 +555,10 @@ export default function worksPlugin(home: Home): Plugin {
             }
           }
           return removed;
+        },
+        async protection(id, resource) {
+          const topic = topics.get(id);
+          return topic ? resourceProtection(topic, resource, { marks: bookOf(topic), mounted: mountedRoots() }) : undefined;
         },
       });
 
