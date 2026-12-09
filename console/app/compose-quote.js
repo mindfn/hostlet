@@ -60,6 +60,9 @@ A.composeQuote = function (d) {
   const sourceTopicId = d.sourceTopicId || id;
   const href = source && source.surface !== 'frame' ? hlSelectionAddress(sourceTopicId, source) : url;
   HU.composeRefs[id] = hlComposeRefs(id).concat({ id: PLATFORM.uuid(), kind: d.kind, label: label, excerpt: excerpt, source: source, href: href });
+  if (!HU.floor && !HU.quote && d.kind === 'selection' && sourceTopicId === id && source?.surface === 'message') {
+    hlSetReplyTarget(source.target);
+  }
   if (typeof hlDraftSchedule === 'function') hlDraftSchedule(HL.topic, HL.topic.text, { immediate: true });
   render(true);
   focusField(HL_COMPOSE_INPUT);

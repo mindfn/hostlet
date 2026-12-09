@@ -3080,13 +3080,17 @@ function hlSyncDraftTarget(t) {
   if (!t.text && !refs.length && !slot.replyTo && !slot.quote) return;
   hlDraftSchedule(t, t.text, { immediate: true });
 }
-function hlOpenReply(mid) {
+function hlSetReplyTarget(mid) {
   const t = HL.topic, m = t && t.messages.find(function (x) { return x.id === mid; });
   if (!t || !m || hlTopicViewSpec(t.id)?.composer === false) return;
   hlComposerPickerClose();
   HU.quote = '';
-  const thread = m.thread && m.thread !== m.id ? m.thread : mid;
-  HU.floor = { thread: thread, mid: mid };
+  HU.floor = { thread: hlFloorKeyOf(m), mid: mid };
+  return t;
+}
+function hlOpenReply(mid) {
+  const t = hlSetReplyTarget(mid);
+  if (!t) return;
   hlSyncDraftTarget(t);
   render(true);
   focusField(HL_COMPOSE_INPUT);

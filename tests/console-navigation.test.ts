@@ -4656,6 +4656,53 @@ test('plugin resource openers keep their route and stale plugin loads cannot ove
   });
 });
 
+test('quoting a message passage saves its reply target with the draft without replacing explicit destinations', async () => {
+  const nav = messageNavigation();
+  nav.load('pdl/engine/platform.js');
+  const { run } = nav;
+  run(`
+    S.route = 'chat';
+    HL.topic.messages = [historyMessage(1), historyMessage(2, { thread: 'msg_1' }), historyMessage(3)];
+    HL.topic.draft = { revision: 0 };
+    let refId = 0;
+    PLATFORM.uuid = () => 'ref_' + ++refId;
+    render = () => {};
+    const writes = [];
+    hlFetch = async (method, path, body) => {
+      if (method !== 'PUT' || path !== '/api/topics/top_here/draft') throw Error('Unexpected request: ' + path);
+      writes.push(body);
+      return { ...body, revision: body.revision + 1 };
+    };
+    const quotePassage = (target, sourceTopicId = HL.topic.id, surface = 'message') => A.composeQuote({
+      topicId: HL.topic.id, sourceTopicId, kind: 'selection', label: 'Passage', excerpt: 'Selected text', source: { surface, target }
+    });
+  `);
+  const edit = async (action: string) => {
+    await run(`${action}; hlDraftWrites.get('top_here')`);
+    return JSON.parse(run('JSON.stringify(writes.at(-1))'));
+  };
+  const saved = await edit("quotePassage('msg_2')");
+  assert.equal(run('JSON.stringify(HU.floor)'), '{"thread":"msg_1","mid":"msg_2"}');
+  assert.equal(run('writes.length'), 1);
+  assert.equal(saved.replyTo, 'msg_2');
+  assert.equal(saved.text, '草稿');
+  assert.equal(saved.refs[0].excerpt, 'Selected text');
+
+  assert.equal((await edit("quotePassage('msg_3')")).replyTo, 'msg_2');
+  const cleared = await edit('A.hlFloorClear()');
+  assert.equal(cleared.replyTo, null);
+  assert.equal(cleared.refs.length, 2);
+  assert.equal((await edit("quotePassage('msg_3', 'top_other')")).replyTo, null);
+  assert.equal((await edit("quotePassage('msg_3', 'top_here', 'files')")).replyTo, null);
+  assert.equal((await edit("quotePassage('msg_missing')")).replyTo, null);
+  await edit("A.hlQuote({ mid: 'msg_1' })");
+  const explicit = await edit("quotePassage('msg_2')");
+  assert.equal(explicit.replyTo, null);
+  assert.equal(explicit.quote, 'msg_1');
+  await edit('A.hlQuoteClear()');
+  assert.equal((await edit("quotePassage('msg_3')")).replyTo, 'msg_3');
+});
+
 test('a sent selection link reaches the real message inside a folded floor with its original locator', async () => {
   const { run, state } = messageNavigation({ at: 1, tail: 0 });
   run(`
