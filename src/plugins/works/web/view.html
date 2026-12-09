@@ -260,6 +260,7 @@ if (typeof referenceLabelResourceLookup !== 'undefined') {
   referenceLabelResourceLookup = (kind) => mdResourceKinds.get(kind) || null;
 }
 let mdArticleState = null;
+let activeLocator = null;
 let mdLastIndexSig = '';
 function mdIndexSignature(routes, kinds) {
   return JSON.stringify({
@@ -269,7 +270,7 @@ function mdIndexSignature(routes, kinds) {
   });
 }
 function mdSyncDocumentIndex(index, rerender = false) {
-  const prevKinds = mdResourceKinds;
+  const prevPages = mdPageRoutes, prevItems = mdItemRoutes, prevKinds = mdResourceKinds;
   const routes = mdRoutesFromIndex(index);
   const kinds = mdBuildResourceKinds(index, () => topic);
   const sig = mdIndexSignature(routes, kinds);
@@ -278,20 +279,39 @@ function mdSyncDocumentIndex(index, rerender = false) {
   mdResourceKinds = kinds;
   if (sig === mdLastIndexSig) return false;
   mdLastIndexSig = sig;
-  if (typeof referenceLabelsRefresh === 'function') {
-    const names = new Set([...prevKinds.keys(), ...kinds.keys()]);
-    for (const name of names) {
-      const before = prevKinds.get(name), after = kinds.get(name);
-      if (before?.plugin !== after?.plugin || before?.owner !== after?.owner || before?.labelMode !== after?.labelMode
-          || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
+  const changedKinds = new Set();
+  const names = new Set([...prevKinds.keys(), ...kinds.keys()]);
+  for (const name of names) {
+    const before = prevKinds.get(name), after = kinds.get(name);
+    if (before?.plugin !== after?.plugin || before?.owner !== after?.owner || before?.labelMode !== after?.labelMode
+        || before?.singleSegment !== after?.singleSegment || before?.lineSuffix !== after?.lineSuffix) {
+      changedKinds.add(name);
+      if (typeof referenceLabelsRefresh === 'function') {
         referenceLabelsRefresh((addr) => addr.startsWith('res:' + name + '/'), true);
       }
     }
   }
+  const changedRoutes = new Set();
+  for (const r of new Set([...prevPages, ...routes.pages])) {
+    if (prevPages.has(r) !== routes.pages.has(r)) changedRoutes.add(r);
+  }
+  for (const r of new Set([...prevItems, ...routes.items])) {
+    if (prevItems.has(r) !== routes.items.has(r)) changedRoutes.add(r);
+  }
   if (rerender && mdArticleState && mdArticleState.article.isConnected) {
+    const lower = mdArticleState.text.toLowerCase();
+    let affected = false;
+    for (const name of changedKinds) { if (lower.includes('res:' + name + '/')) { affected = true; break; } }
+    if (!affected) for (const r of changedRoutes) { if (lower.includes('#' + r)) { affected = true; break; } }
+    if (!affected) return false;
+    const hadHighlight = !!activeLocator && typeof CSS !== 'undefined' && !!CSS.highlights?.has('work-location');
     mdArticleState.article.replaceChildren();
     mdBlocks(mdArticleState.article, mdArticleState.text.split(/\r\n?|\n/), mdArticleState.view);
-    if (typeof referenceLabelsIn === 'function') void referenceLabelsIn(mdArticleState.article);
+    const pending = typeof referenceLabelsIn === 'function' ? referenceLabelsIn(mdArticleState.article) : Promise.resolve();
+    if (hadHighlight && typeof restoreLocator === 'function') {
+      const keepLocator = activeLocator;
+      void pending.then(() => { if (activeLocator === keepLocator) return restoreLocator(keepLocator, null); });
+    }
     if (typeof documentTools !== 'undefined') documentTools?.update();
     return true;
   }
@@ -555,6 +575,7 @@ function sourceMode(rendered, text, renderedLabel, toggleVisible = true) {
     rendered.hidden = on;
     anchorRoot = on ? source : rendered;
     toggle.textContent = on ? renderedLabel : '源文件';
+    activeLocator = null;
     CSS.highlights?.delete('work-location');
     documentTools?.update();
   };
@@ -936,6 +957,7 @@ async function restoreLocator(locator, status = $('reference-status')) {
   const pageFound = page === undefined || matchesPage(locator);
   if (hasText && pageFound && waitForPdfLayer) await waitForPdfLayer(page ?? shownPage);
   const range = pageFound && rangeFor(pdfLayer ? pdfLayer(page ?? shownPage) : anchorRoot, locator);
+  activeLocator = range ? locator : null;
   highlight('work-location', range ? [range] : []);
   if (range) {
     const rect = range.getBoundingClientRect();

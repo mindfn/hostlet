@@ -276,6 +276,7 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   // Underscore and asterisk emphasis wrapping bare URLs (including internal underscores and balanced parens) stay consistent with Console.
   const { root: emphRoot } = markdown([
     '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
+    '普通 _提示_(待确认) 与 _one_(aside) and _two_。',
     '站内 _#chat-top_alpha_、__#system__、_res:topic/top_docs/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
   ].join('\n\n'), undefined, true, pdlIndex);
   const emphLinks = emphRoot.find('a');
@@ -292,10 +293,12 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   assert.equal(emphLinks[8]!.textContent, 'artifacts/rfc.md');
   assert.equal(emphLinks[9]!.href, 'https://example.test/outer');
   assert.equal(emphLinks[9]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
-  assert.equal(emphRoot.find('em').length, 8);
+  assert.deepEqual(emphRoot.find('p')[1]!.find('em').map((el) => el.children.join('')), ['提示', 'one', 'two']);
+  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认) 与 (aside) and 。');
+  assert.equal(emphRoot.find('em').length, 11);
   assert.equal(emphRoot.find('strong').length, 2);
-  const emphP1Text = emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
-  assert.match(emphP1Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
+  const emphP2Text = emphRoot.find('p')[2]!.children.filter((c) => typeof c === 'string').join('');
+  assert.match(emphP2Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
 
   // Plugin-declared custom resource kinds in /api/console/pdl auto-link, resolve single & multi-segment address labels, and route via Console selection open.
   const datasetIndex = {
@@ -331,6 +334,14 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   // Disabling beta too removes the link in place.
   assert.equal(dupSync({}), true);
   assert.equal(dupRoot.find('a').length, 0);
+
+  // Unrelated Markdown documents must NOT re-render DOM nodes when an unrelated resource plugin changes (preserving active highlights/ranges).
+  const { root: unrelatedRoot, syncIndex: unrelatedSync } = markdown('纯正文，不引用自定义资源。', undefined, false, dupIndex);
+  const originalParagraph = unrelatedRoot.children[0];
+  assert.equal(unrelatedSync({ beta: dupIndex.beta }), false);
+  assert.equal(unrelatedRoot.children[0], originalParagraph, 'unrelated document DOM nodes must stay untouched');
+  assert.equal(unrelatedSync({}), false);
+  assert.equal(unrelatedRoot.children[0], originalParagraph);
   const { root: dsEmbedded, messages: dsMsgs } = markdown('样本 res:dataset/top_docs/ds_9。', undefined, false, datasetIndex);
   const dsLink = dsEmbedded.find('a')[0]!;
   let dsPrevented = false;
