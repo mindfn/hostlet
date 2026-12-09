@@ -15443,7 +15443,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   const emphSelAddr = nav.run(`hlSelectionAddress('top_1', ${JSON.stringify(emphSelObj)})`) as string;
   const emphHtml = show([
     '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
-    '普通 _提示_(待确认) 与 _one_(aside) and _two_，紧接中文 _https://example.test/guide_的链接。',
+    '普通 _提示_(待确认) 与 _one_(aside) and _two_，紧接中文 _https://example.test/guide_的链接、中文路径 _https://example.test/报告_终稿.md_ 与 _res:topic/top_1/artifacts/报告.md_终稿.md_的说明。',
     `强调选区 _${emphSelAddr}_。`,
     '站内 _#chat-top_1_、__#system__、_res:topic/top_1/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
   ].join('\n'));
@@ -15453,7 +15453,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/a_b_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_b_c<\/a><\/i>/);
   assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/Foo_\(bar\)" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/Foo_\(bar\)<\/a><\/i>/);
   assert.match(emphHtml, /\(<i><a class="md-ext" href="https:\/\/example\.test\/a_\(b\)_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_\(b\)_c<\/a><\/i>\)/);
-  assert.match(emphHtml, /普通 <i>提示<\/i>\(待确认\) 与 <i>one<\/i>\(aside\) and <i>two<\/i>，紧接中文 <i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i>的链接。/);
+  assert.match(emphHtml, /普通 <i>提示<\/i>\(待确认\) 与 <i>one<\/i>\(aside\) and <i>two<\/i>，紧接中文 <i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i>的链接、中文路径 <i><a class="md-ext" href="https:\/\/example\.test\/报告_终稿\.md" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/报告_终稿\.md<\/a><\/i> 与 <i><a class="pdl-inline-link" href="#chat-top_1\?source=[^"]+"[^>]*>artifacts\/报告\.md_终稿\.md<\/a><\/i>的说明。/);
   assert.match(emphHtml, new RegExp(`强调选区 <i><a class="pdl-inline-link" href="${emphSelAddr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\\/span><\\/a><\\/i>。`));
   assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a><\/i>/);
   assert.match(emphHtml, /<b><a class="pdl-inline-link" href="#system"[^>]*>#system<\/a><\/b>/);

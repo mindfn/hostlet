@@ -278,12 +278,12 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const emphSelAddr = `#chat-top_alpha?source=${emphSelSource}`;
   const { root: emphRoot } = markdown([
     '强调 _https://example.test/italic_、__https://example.test/strong__、*https://example.test/star*、_https://example.test/a_b_c_、_https://example.test/Foo_(bar)_、(_https://example.test/a_(b)_c_)。',
-    '普通 _提示_(待确认) 与 _one_(aside) and _two_，紧接中文 _https://example.test/guide_的链接。',
+    '普通 _提示_(待确认) 与 _one_(aside) and _two_，紧接中文 _https://example.test/guide_的链接、中文路径 _https://example.test/报告_终稿.md_ 与 _res:topic/top_docs/artifacts/报告.md_终稿.md_的说明。',
     `强调选区 _${emphSelAddr}_。`,
     '站内 _#chat-top_alpha_、__#system__、_res:topic/top_docs/artifacts/rfc.md_；不误伤 foo_https://example.test/word 与 [_https://example.test/inner_](https://example.test/outer)。',
   ].join('\n\n'), undefined, true, pdlIndex);
   const emphLinks = emphRoot.find('a');
-  assert.equal(emphLinks.length, 12);
+  assert.equal(emphLinks.length, 14);
   assert.equal(emphLinks[0]!.href, 'https://example.test/italic');
   assert.equal(emphLinks[1]!.href, 'https://example.test/strong');
   assert.equal(emphLinks[2]!.href, 'https://example.test/star');
@@ -291,18 +291,20 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   assert.equal(emphLinks[4]!.href, 'https://example.test/Foo_(bar)');
   assert.equal(emphLinks[5]!.href, 'https://example.test/a_(b)_c');
   assert.equal(emphLinks[6]!.href, 'https://example.test/guide');
-  assert.equal(emphLinks[7]!.href, '/' + emphSelAddr);
-  assert.equal(emphLinks[7]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
-  assert.equal(emphLinks[8]!.href, '/#chat-top_alpha');
-  assert.equal(emphLinks[8]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
-  assert.equal(emphLinks[9]!.href, '/#system');
-  assert.equal(emphLinks[10]!.textContent, 'artifacts/rfc.md');
-  assert.equal(emphLinks[11]!.href, 'https://example.test/outer');
-  assert.equal(emphLinks[11]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
+  assert.equal(emphLinks[7]!.href, 'https://example.test/%E6%8A%A5%E5%91%8A_%E7%BB%88%E7%A8%BF.md');
+  assert.equal(emphLinks[8]!.textContent, 'artifacts/报告.md_终稿.md');
+  assert.equal(emphLinks[9]!.href, '/' + emphSelAddr);
+  assert.equal(emphLinks[9]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(emphLinks[10]!.href, '/#chat-top_alpha');
+  assert.equal(emphLinks[10]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(emphLinks[11]!.href, '/#system');
+  assert.equal(emphLinks[12]!.textContent, 'artifacts/rfc.md');
+  assert.equal(emphLinks[13]!.href, 'https://example.test/outer');
+  assert.equal(emphLinks[13]!.find('a').length, 1, 'must not nest bare link inside emphasized explicit link label');
   assert.deepEqual(emphRoot.find('p')[1]!.find('em').slice(0, 3).map((el) => el.children.join('')), ['提示', 'one', 'two']);
-  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认) 与 (aside) and ，紧接中文 的链接。');
+  assert.equal(emphRoot.find('p')[1]!.children.filter((c) => typeof c === 'string').join(''), '普通 (待确认) 与 (aside) and ，紧接中文 的链接、中文路径  与 的说明。');
   assert.equal(emphRoot.find('p')[2]!.children.filter((c) => typeof c === 'string').join(''), '强调选区 。');
-  assert.equal(emphRoot.find('em').length, 13);
+  assert.equal(emphRoot.find('em').length, 15);
   assert.equal(emphRoot.find('strong').length, 2);
   const emphP3Text = emphRoot.find('p')[3]!.children.filter((c) => typeof c === 'string').join('');
   assert.match(emphP3Text, /不误伤 foo_https:\/\/example\.test\/word 与 /);
