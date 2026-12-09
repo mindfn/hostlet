@@ -2689,9 +2689,9 @@ test('markdown file links open in the workbench after normalizing file URLs and 
     S.route = 'chat';
     globalThis.hlFetch = function (_method, url) {
       if (url.endsWith('/roots')) return Promise.resolve([]);
-      if (url.includes('/locate?')) {
+      if (url.includes('/works/resource?')) {
         globalThis.located.push(url);
-        return Promise.resolve({ root: 0, path: 'artifacts/rfc.md' });
+        return Promise.resolve({ resource: 'res:topic/top_here/artifacts/rfc.md', reveal: true, open: {} });
       }
       if (url.includes('/file?')) return Promise.resolve({ kind: 'text', text: '' });
       return Promise.resolve({});
@@ -2705,11 +2705,12 @@ test('markdown file links open in the workbench after normalizing file URLs and 
   assert.equal(
     nav.run('JSON.stringify(located)'),
     JSON.stringify([
-      '/api/topics/top_here/locate?path=' + encodeURIComponent('/Users/me/.hostlet/topics/top_here/artifacts/rfc 1.md'),
-      '/api/topics/top_here/locate?path=' + encodeURIComponent('/Users/me/workspace/hostlet/docs/topic-design.md'),
+      '/api/topics/top_here/works/resource?' + new URLSearchParams({ path: '/Users/me/.hostlet/topics/top_here/artifacts/rfc 1.md' }),
+      '/api/topics/top_here/works/resource?' + new URLSearchParams({ path: '/Users/me/workspace/hostlet/docs/topic-design.md' }),
     ]),
   );
-  assert.equal(nav.run('JSON.stringify(opened)'), JSON.stringify(['0:artifacts/rfc.md', '0:artifacts/rfc.md', '0:artifacts/notes.md']));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(opened)')),
+    ['res:topic/top_here/artifacts/rfc.md', 'res:topic/top_here/artifacts/rfc.md', '0:artifacts/notes.md']);
 });
 
 test('an item route must match the plugin that registers it', () => {
@@ -3155,7 +3156,7 @@ test('Markdown keeps a multiline background report in literal command and output
     '</code></pre><p>输出（末尾部分）：</p><pre><code>' + output + '</code></pre></div>');
 });
 
-test('links in Markdown use their labels in summaries and resolve a file in its owning topic', async () => {
+test('Markdown keeps link labels and follows the host topic for absolute paths and resource links', async () => {
   const nav = consoleNav(true);
   const address = 'chat-top_parent/msg_original';
   const inline = nav.run(`mdHtml('[原楼交付](#${address})')`) as string;
@@ -3167,53 +3168,78 @@ test('links in Markdown use their labels in summaries and resolve a file in its 
   nav.run(`
     fixtureTopics([{ id: 'parent', dir: '/topics/parent' }, { id: 'child', dir: '/topics/child' }]);
     HL.topic = fixtureTopicAt(1);
-    let readFrom, openedIn;
-    A.hlTopic = ({ id, after }) => { HL.topic = hlTopic(id); return after(); };
+    const openedIn = [], switches = [];
+    let readFrom, mayReadHere = true;
+    A.hlTopic = ({ id, after }) => { switches.push(id); HL.topic = hlTopic(id); return after(); };
     hlFetch = async (_method, path) => {
       if (path.endsWith('/roots')) return [];
-      if (path.includes('/locate?')) { readFrom = path; return { root: '0', path: 'summary.md' }; }
+      if (path.includes('/works/resource?')) {
+        readFrom = path;
+        return { resource: 'res:topic/parent/artifacts/shared.md', reveal: true, open: {}, ...(mayReadHere ? {} : { topicId: 'parent' }) };
+      }
       if (path.includes('/file?')) {
-        const q = new URLSearchParams(path.slice(path.indexOf('?') + 1));
-        openedIn = [HL.topic.id, q.get('root') + ':' + q.get('path')];
         return { kind: 'text', text: '' };
       }
       return {};
     };
-    ENGINE_PARTS.openTab = () => {};
+    ENGINE_PARTS.openTab = (_region, key) => openedIn.push([HL.topic.id, key.slice('file:'.length)]);
     render = () => {};
   `);
   mountConsolePlugin(nav, 'works');
-  await nav.run("A.fileOpen({ v: '/topics/parent/summary.md' })");
-  assert.equal(nav.run('readFrom'), '/api/topics/parent/locate?path=%2Ftopics%2Fparent%2Fsummary.md');
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), ['parent', '0:summary.md']);
+  await nav.run("A.fileOpen({ v: '/topics/parent/artifacts/shared.md' })");
+  assert.equal(nav.run('readFrom'), '/api/topics/child/works/resource?path=%2Ftopics%2Fparent%2Fartifacts%2Fshared.md');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), [['child', 'res:topic/parent/artifacts/shared.md']]);
+  await nav.run("mayReadHere = false; A.fileOpen({ v: '/topics/parent/artifacts/shared.md' })");
+  await nav.run("HL.topic = hlTopic('child'); hlOpenSelectionSource('child', { resource: 'res:topic/parent/artifacts/shared.md' });");
+  assert.equal(nav.run('readFrom'), '/api/topics/child/works/resource?' + new URLSearchParams({
+    resource: 'res:topic/parent/artifacts/shared.md', sourceTopicId: 'child',
+  }));
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(switches)')), ['parent', 'parent']);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(openedIn)')), [
+    ['child', 'res:topic/parent/artifacts/shared.md'], ['parent', 'res:topic/parent/artifacts/shared.md'], ['parent', 'res:topic/parent/artifacts/shared.md'],
+  ]);
 });
 
-test('a webpage uses the file reader when picked there and the browser when opened from elsewhere', async () => {
+test('file links and work rows follow Files and can return to the previous document', async () => {
   const nav = consoleNav(true);
   nav.run(`
     HL.topic = { id: 'top_here' };
     fixtureTopics([HL.topic]);
-    hlEffectiveMain = () => 'files';
+    let mainView = 'files';
+    hlEffectiveMain = () => mainView;
     render = () => {};
+    ENGINE_PARTS.tabVisible = () => [];
     const opened = [];
     ENGINE_PARTS.openTab = (_region, key) => opened.push(key);
-    const file = '0:artifacts/demo.page', src = '/p/top_here/0/artifacts/demo.page';
+    const guide = '0:artifacts/guide.md', file = '0:artifacts/demo.html', src = '/p/top_here/0/artifacts/demo.html';
+    const shared = 'res:topic/top_shared/artifacts/original.md';
     hlFetch = async (_method, url) => {
       if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
-      if (url.includes('/file?')) return { kind: 'text', text: '<button>Demo</button>', preview: src };
+      if (url.endsWith('/works')) return [{ id: shared, resource: shared, kind: 'file', title: 'Original', current: true, open: { url: '/works/view.html', frame: true } }];
+      if (url.includes('/works/resource?')) return { reveal: true, open: {} };
+      if (url.includes('/file?')) return url.includes('demo.html')
+        ? { path: 'artifacts/demo.html', kind: 'text', text: '<button>Demo</button>', renderer: 'html', url: src }
+        : { path: 'guide.md', kind: 'text', text: '# Guide', renderer: 'markdown' };
       return [];
     };
   `);
   mountConsolePlugin(nav, 'works');
   const state = (expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
-  nav.run("S.route = 'chat'; A['plugin:works/hlFileOpen']({ p: file, here: true }); VM['plugin:works/hlFiles']();");
-  await flushConsolePromises();
-  assert.deepEqual(state('[VM["plugin:works/hlFiles"]().file.key, hlResourceProvider().fileModel(file, "top_here").preview.src, opened]'), ['0:artifacts/demo.page', '/p/top_here/0/artifacts/demo.page', []]);
+  nav.run("S.route = 'chat'; S.panel = 'chat'; A['plugin:works/hlFileOpen']({ p: guide, here: true }); VM['plugin:works/hlFiles']();");
+  await nav.run("A.fileOpen({ v: './artifacts/demo.html' })");
+  assert.deepEqual(state('[VM["plugin:works/hlFiles"]().file.key, hlResourceProvider().fileModel(file, "top_here").preview, S.panel, opened]'),
+    ['0:artifacts/demo.html', '/p/top_here/0/artifacts/demo.html', 'chat', []]);
   nav.run("A['plugin:works/hlFileMode']({ p: file, v: 'source' })");
-  assert.deepEqual(state('[hlResourceProvider().fileModel(file, "top_here").preview, hlResourceProvider().fileModel(file, "top_here").showText]'), [null, true]);
-  await nav.run("A['plugin:works/hlFileOpen']({ p: file })");
-  assert.deepEqual(state('[VM["plugin:works/hlPreview"]().src, opened]'), ['/p/top_here/0/artifacts/demo.page', ['preview']]);
-  assert.match(nav.run("mdHtml('[看演示](files/交互演示.html)')"), /data-act="fileOpen"/);
+  assert.deepEqual(state('[hlResourceProvider().fileModel(file, "top_here").preview, hlResourceProvider().fileModel(file, "top_here").showText]'), ['', true]);
+  nav.run("A['plugin:works/hlFileBack'](); VM['plugin:works/hlWorksOverview']();");
+  assert.equal(nav.run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/guide.md');
+  await flushConsolePromises();
+  await nav.run("A['plugin:works/hlWorkOpen']({ id: shared })");
+  assert.deepEqual(state('[VM["plugin:works/hlFiles"]().file.key, S.panel, opened]'), ['res:topic/top_shared/artifacts/original.md', 'chat', []]);
+  await nav.run("mainView = 'chat'; S.panel = 'files'; hlOpenWebLink(src)");
+  assert.equal(nav.run("VM['plugin:works/hlFiles']().file.key"), 'res:topic/top_here/artifacts/demo.html');
+  await nav.run("S.panel = 'overview'; A.fileOpen({ v: './artifacts/demo.html' })");
+  assert.deepEqual(state('opened'), ['file:0:artifacts/demo.html']);
 });
 
 test('the workbench offers preview independently of the tabs a topic preopens', () => {
@@ -3271,7 +3297,7 @@ test('a registered view advertises only its allowed placements and is removed fr
   assert.equal(run("hlMainViewOptions().some(([id]) => id === 'fixture')"), false);
 });
 
-test('web preview history belongs to its workbench tab and accepts local development addresses', () => {
+test('web preview history is tab-local and only accepts loopback development addresses', () => {
   const nav = consoleNav(true);
   nav.run(`
     HL.topic = { id: 'top_here' };
@@ -3279,11 +3305,13 @@ test('web preview history belongs to its workbench tab and accepts local develop
     hlFetch = async () => [];
     render = () => {};
     ENGINE_PARTS.openTab = () => {};
+    const errors = [];
+    toast = (value) => errors.push(value);
   `);
   mountConsolePlugin(nav, 'works');
   nav.run(`
     hlOpenPreview('localhost:5173');
-    hlOpenPreview('https://example.invalid/docs');
+    hlOpenPreview('127.0.0.1:8765/docs');
     A['plugin:works/hlPreviewHistory']({ key: 'preview', step: -1 });
   `);
   assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://localhost:5173/');
@@ -3291,12 +3319,19 @@ test('web preview history belongs to its workbench tab and accepts local develop
   nav.run('A["plugin:works/hlPreviewNew"](); hlOpenPreview("http://localhost:3000/", "preview:1");');
   assert.equal(nav.run('VM["plugin:works/hlPreview"]("preview:1").src'), 'http://localhost:3000/');
   assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://localhost:5173/');
-  nav.run('hlOpenPreview("docs/index.html", "preview");');
-  assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), '/p/top_here/0/docs/index.html');
+  nav.run('hlOpenPreview("http://[::1]:8765/docs", "preview");');
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://[::1]:8765/docs');
   assert.equal(nav.run('VM["plugin:works/hlPreview"]().noForward'), true);
+  nav.run(`
+    for (const address of ['https://example.invalid/docs', 'docs/index.html', 'http://localhost/', 'http://127.0.0.1.example.invalid:8765']) {
+      A['plugin:works/hlPreviewGo']({ key: 'preview' }, { value: address });
+    }
+  `);
+  assert.equal(nav.run('errors.length'), 4);
+  assert.equal(nav.run('VM["plugin:works/hlPreview"]().src'), 'http://[::1]:8765/docs');
 });
 
-test('clicking browser links hands off only external URLs while automatic opens stay in the workbench', async () => {
+test('web links hand off external URLs, send loopback services to Preview and send mounts to Files', async () => {
   const nav = consoleNav(true);
   nav.run(`
     const opens = [];
@@ -3305,17 +3340,20 @@ test('clicking browser links hands off only external URLs while automatic opens 
     navigator.userActivation = { isActive: true };
     window.open = (url, target) => opens.push(['tab', url, target]);
     globalThis.fetch = async (path, {method, body}) => { opens.push([method, path, JSON.parse(body).url]); return {ok: true}; };
-    hlResourceProvider = () => ({ openPreview: (url) => { opens.push(['preview', url]); return 'preview:0'; } });
+    hlResourceProvider = () => ({
+      openPreview: (url) => { opens.push(['preview', url]); return 'preview:0'; },
+      openPath: (path) => opens.push(['file', path]),
+    });
   `);
   await nav.run("hlOpenWebLink('https://example.invalid/page')");
-  nav.run("hlOpenWebLink('http://127.0.0.1:5173'); hlOpenWebLink('/p/top_here/0/page.html'); hlWorkbenchShow('https://example.invalid/agent')");
+  await nav.run("hlOpenWebLink('http://127.0.0.1:5173'); hlOpenWebLink('/p/top_here/0/page.html'); hlWorkbenchShow('https://example.invalid/agent')");
   await nav.run("navigator.userActivation.isActive = false; hlOpenWebLink('https://example.invalid/automatic')");
   await nav.run("location.hostname = 'host.example'; hlOpenWebLink('https://example.invalid/remote')");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(opens)')), [
     ['POST', '/api/console/browser/open', 'https://example.invalid/page'],
     ['preview', 'http://127.0.0.1:5173/'],
-    ['preview', 'http://localhost:4170/p/top_here/0/page.html'],
-    ['preview', 'https://example.invalid/agent'],
+    ['file', '/p/top_here/0/page.html'],
+    ['POST', '/api/console/browser/open', 'https://example.invalid/agent'],
     ['tab', 'https://example.invalid/remote', '_blank'],
   ]);
 });
@@ -4545,34 +4583,27 @@ test('the inbox reads everything at once through one host operation and leaves n
   assert.equal(run('hints[0]'), '已把 3 条标为已读');
 });
 
-test('preview sources route to the live page and source locators retain the file viewer', async () => {
+test('rendered and source HTML locators share the file opening path', async () => {
   const nav = consoleNav(true);
   const resource = 'res:ref/ref_project/demo/index.html';
   const preview = '/p/top_here/ref_project/demo/index.html';
   nav.run(`
-    const routes = [], frameMessages = [];
-    let activeFrame = false;
-    const sourceFrame = { contentWindow: { postMessage(value) { frameMessages.push(value); } } };
+    const routes = [];
     HL.topic = { id: 'top_here' };
     fixtureTopics([HL.topic]);
-    A.hlTopic = ({ after }) => after();
-    hlDocumentFor = () => null;
-    hlDocumentFrameFor = () => activeFrame ? sourceFrame : null;
+    S.route = 'chat';
     hlFetch = (_method, url) => {
       if (url.endsWith('/roots')) return Promise.resolve([]);
       const { view } = JSON.parse(new URL(url, location.origin).searchParams.get('locator'));
-      activeFrame = !view;
       const source = { url: '/works/view.html', frame: true };
-      return Promise.resolve({ title: 'index.html', open: view === 'preview'
-        ? { url: ${JSON.stringify(preview)}, inline: 'web' }
-        : view ? source : { ...source, previewUrl: ${JSON.stringify(preview)} } });
+      return Promise.resolve({ title: 'index.html', reveal: true, open: view === 'source'
+        ? source : { ...source, previewUrl: ${JSON.stringify(preview)} } });
     };
     render = () => {};
   `);
   mountConsolePlugin(nav, 'works');
   nav.run(`
-    HL_RESOURCE_PROVIDER.provider.openPreviewLocation = (topicId, source, url) => routes.push([topicId, source, url]);
-    hlWorkbenchShow = (url, title, frame) => routes.push([url, title, frame]);
+    HL_RESOURCE_PROVIDER.provider.openResourceFile = (source, open) => routes.push([source, open.previewUrl || open.url]);
   `);
   const locator = { text: 'Term', prefix: 'Second ', suffix: ' only' };
   const previewLocator = { ...locator, view: 'preview' };
@@ -4581,11 +4612,10 @@ test('preview sources route to the live page and source locators retain the file
   await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: previewLocator })})`);
   await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: sourceLocator })})`);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), [
-    ['top_here', { resource, locator }, preview],
-    ['top_here', { resource, locator: previewLocator }, preview],
-    ['/works/view.html', 'index.html', true],
+    [{ resource, locator }, preview],
+    [{ resource, locator: previewLocator }, preview],
+    [{ resource, locator: sourceLocator }, '/works/view.html'],
   ]);
-  assert.equal(nav.run('frameMessages.length'), 0);
   nav.run(`
     routes.length = 0;
     let releaseOlder;
@@ -4594,26 +4624,18 @@ test('preview sources route to the live page and source locators retain the file
       const { view } = JSON.parse(new URL(url, location.origin).searchParams.get('locator'));
       const source = { url: '/works/view.html', frame: true };
       if (!view) return new Promise((resolve) => {
-        releaseOlder = () => resolve({ title: 'index.html', open: { ...source, previewUrl: ${JSON.stringify(preview)} } });
+        releaseOlder = () => resolve({ title: 'index.html', reveal: true, open: { ...source, previewUrl: ${JSON.stringify(preview)} } });
       });
-      return Promise.resolve({ title: 'index.html', open: source });
+      return Promise.resolve({ title: 'index.html', reveal: true, open: source });
     };
-    HL_RESOURCE_PROVIDER.provider.openPreviewLocation = (topicId, source, url) => routes.push(['preview', url]);
-    hlWorkbenchShow = (url) => routes.push(['source', url]);
+    HL_RESOURCE_PROVIDER.provider.openResourceFile = (_source, open) => routes.push(open.previewUrl || open.url);
   `);
   const older = nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator })})`);
   const newer = nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify({ resource, locator: sourceLocator })})`);
   await newer;
   nav.run('releaseOlder()');
   await older;
-  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), [['source', '/works/view.html']]);
-  // A cross-origin preview URL is rejected by the preview mount bridge.
-  nav.run(`
-    const badFrame = { src: 'http://localhost:4171' + ${JSON.stringify(preview)}, dataset: { frameKey: 'bad' }, matches: () => true, isConnected: true, contentWindow: { postMessage() { throw new Error('must not connect cross-origin'); } } };
-    document.querySelector = () => ({});
-    HL_RESOURCE_PROVIDER.provider.previewDocument('bad');
-  `);
-  assert.equal(nav.run("HL_RESOURCE_PROVIDER.provider.previewDocument('bad')"), undefined);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), ['/works/view.html']);
 });
 
 test('plugin resource openers keep their route and stale plugin loads cannot overtake HTML preview navigation', async () => {
@@ -4632,11 +4654,11 @@ test('plugin resource openers keep their route and stale plugin loads cannot ove
     declareDataset();
     pdlPluginNeed = () => Promise.resolve().then(loadDataset);
     hlResourceProvider = () => ({
-      resolveResource(_topic, resource) {
+      resolveResource(_topic, { resource }) {
         resolved.push(resource);
-        return Promise.resolve({ title: 'Index', open: { previewUrl: '/p/top_here/ref_project/demo/index.html' } });
+        return Promise.resolve({ title: 'Index', reveal: true, open: { previewUrl: '/p/top_here/ref_project/demo/index.html' } });
       },
-      openPreviewLocation(_topic, source) { opened.push(['preview', source.resource]); },
+      openResourceFile(source) { opened.push(['preview', source.resource]); },
     });
   `);
   await nav.run(`hlOpenSelectionSource('top_here', ${JSON.stringify(pluginSource)})`);
@@ -11439,15 +11461,15 @@ test('Markdown delegates unrecognized schemes through MD_REF.link and opens cano
   const msgHtml = nav.run('mdHtml(' + JSON.stringify(
     `已更新主题摘要和[研究文档](${researchDoc})开头的归属说明，另有[中文原文](${unencoded})、[引用笔记](${ref})、[产物条目](${work})与 \`${researchDoc}\`。`
   ) + ')') as string;
-  assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_research\?source=[^"]+" data-act="hlGo" data-a="chat-top_research\?source=[^"]+"[^>]* data-tip="artifacts\/sample-检索示例\.md">研究文档<\/a>/);
+  assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_here\?source=[^"]+" data-act="hlGo" data-a="chat-top_here\?source=[^"]+"[^>]* data-tip="artifacts\/sample-检索示例\.md">研究文档<\/a>/);
   assert.match(msgHtml, />中文原文<\/a>/);
   assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_here\?source=[^"]+" data-act="hlGo" data-a="chat-top_here\?source=[^"]+"[^>]* data-tip="guide\/索引\.md">引用笔记<\/a>/);
-  assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_other\?source=[^"]+" data-act="hlGo" data-a="chat-top_other\?source=[^"]+"[^>]* data-tip="work_123">产物条目<\/a>/);
+  assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_here\?source=[^"]+" data-act="hlGo" data-a="chat-top_here\?source=[^"]+"[^>]* data-tip="work_123">产物条目<\/a>/);
   assert.match(msgHtml, /<code>res:topic\/top_research\/artifacts\/sample-%E6%A3%80%E7%B4%A2%E7%A4%BA%E4%BE%8B\.md<\/code>/);
   assert.doesNotMatch(msgHtml.replace(/<code>[\s\S]*?<\/code>/g, '').replace(/<[^>]*>/g, ''), /res:topic|res:ref|res:work/);
 
   // Clicking the rendered res:topic link invokes hlOpenSelectionSource with the decoded canonical resource.
-  const dataA = /data-a="(chat-top_research\?source=[^"]+)"/.exec(msgHtml)?.[1];
+  const dataA = /data-a="(chat-top_here\?source=[^"]+)"/.exec(msgHtml)?.[1];
   assert.ok(dataA, 'captured data-a for res:topic link');
   nav.run(`{
     globalThis._openedRes = [];
@@ -11457,7 +11479,7 @@ test('Markdown delegates unrecognized schemes through MD_REF.link and opens cano
     hlOpenSelectionSource = prevOpenSource;
   }`);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(_openedRes)') as string), [
-    ['top_research', { resource: researchDoc }],
+    ['top_here', { resource: researchDoc }],
   ]);
 
   // res:ref rendered before any topic is open falls back to hlResourceOpen and resolves HL.topic at click time.
@@ -15265,7 +15287,7 @@ test('disabling works hides files/preview/export-to-work with zero works request
   // 5. Plugin frame blocks with explicit key bindings preserve dynamic data-frame-key (for preview-tools & reload).
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js');
   nav.run('PDL_PLUGIN_FRAGS.works.loaded = true;');
-  const previewHtml = nav.run("pdlViewOf('ws.preview', { src: '/p/top_decouple/0/demo.html', frameKey: 'preview:top_decouple:3', title: 'demo', documentTools: { frame: 'preview:top_decouple:3' } })") as string;
+  const previewHtml = nav.run("pdlViewOf('ws.preview', { inputId: 'hl-preview-url', input: 'http://localhost:5173', src: 'http://localhost:5173/', frameKey: 'preview:top_decouple:3', title: 'demo' })") as string;
   assert.match(previewHtml, /data-frame-key="preview:top_decouple:3"/);
   assert.match(previewHtml, /data-frame-on-message="pluginFrameMessage"/);
 });
@@ -15572,12 +15594,12 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/a_b_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_b_c<\/a><\/i>/);
   assert.match(emphHtml, /<i><a class="md-ext" href="https:\/\/example\.test\/Foo_\(bar\)" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/Foo_\(bar\)<\/a><\/i>/);
   assert.match(emphHtml, /\(<i><a class="md-ext" href="https:\/\/example\.test\/a_\(b\)_c" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/a_\(b\)_c<\/a><\/i>\)/);
-  assert.match(emphHtml, /普通 <i>提示<\/i>\(待确认\)、<i>one<\/i>\(aside\) and <i>two<\/i>、中文<i>斜体<\/i>文字；中文多下划线 <i><a class="md-ext" href="https:\/\/example\.test\/报告_内审_终稿\.md" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/报告_内审_终稿\.md<\/a><\/i> 与 <i><a class="pdl-inline-link" href="#chat-top_1\?source=[^"]+"[^>]*>artifacts\/报告\.md_内审_终稿\.md<\/a><\/i>。/);
+  assert.match(emphHtml, /普通 <i>提示<\/i>\(待确认\)、<i>one<\/i>\(aside\) and <i>two<\/i>、中文<i>斜体<\/i>文字；中文多下划线 <i><a class="md-ext" href="https:\/\/example\.test\/报告_内审_终稿\.md" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/报告_内审_终稿\.md<\/a><\/i> 与 <i><a class="pdl-inline-link" href="#chat-top_active\?source=[^"]+"[^>]*>artifacts\/报告\.md_内审_终稿\.md<\/a><\/i>。/);
   assert.match(emphHtml, /相邻强调 <i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i>的<i>发布说明<\/i>、<b><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/b>的<i>发布说明<\/i>、<i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i>的链接、<i><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/i> 的 <i>发布说明<\/i>、<b><a class="md-ext" href="https:\/\/example\.test\/guide" target="_blank" rel="noopener noreferrer">https:\/\/example\.test\/guide<\/a><\/b> 的 <i>发布说明<\/i>；无闭合保持字面 _https:\/\/example\.test\/guide_的链接 与 __https:\/\/example\.test\/guide__的<i>发布说明<\/i>。/);
   assert.match(emphHtml, new RegExp(`强调选区 <i><a class="pdl-inline-link" href="${emphSelAddr.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\\/span><\\/a><\\/i>。`));
   assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a><\/i>/);
   assert.match(emphHtml, /<b><a class="pdl-inline-link" href="#system"[^>]*>#system<\/a><\/b>/);
-  assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_1\?source=[^"]+"[^>]*>artifacts\/rfc\.md<\/a><\/i>/);
+  assert.match(emphHtml, /<i><a class="pdl-inline-link" href="#chat-top_active\?source=[^"]+"[^>]*>artifacts\/rfc\.md<\/a><\/i>/);
   assert.match(emphHtml, /不误伤 foo_https:\/\/example\.test\/word 与 <a class="md-ext" href="https:\/\/example\.test\/outer" target="_blank" rel="noopener noreferrer"><i>https:\/\/example\.test\/inner<\/i><\/a>/);
 
   // Registered page routes (#system, #trash), member routes (#member/owner, #member-owner), and bare pasted ?source= selection URLs work end-to-end.

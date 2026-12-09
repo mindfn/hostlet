@@ -746,32 +746,39 @@ test('works: section rows and member open use the same address and viewer mode',
   const rows = await (await fetch(base + '/works')).json() as { id: string; title: string; open?: { url: string; frame?: boolean } }[];
   const opened: unknown[] = [];
   const stop = t.watchPush('console.open', (d) => opened.push(d));
-  const addresses = [
-    ['guide.md', { url: `/works/view.html?topic=${topic.id}&resource=${encodeURIComponent(topicResource(topic.id, 'guide.md'))}`, frame: true }],
-    ['first #.html', { url: `/p/${topic.id}/0/artifacts/site%20folder/first%20%23.html` }],
-    ['second.htm', { url: `/p/${topic.id}/0/artifacts/site%20folder/second.htm` }],
-    ['Project page', { url: `/p/${topic.id}/${refId}/project%20%23.htm` }],
-    ['A website', { url: 'https://example.invalid/site' }],
+  const targets = [
+    ['guide.md', topicResource(topic.id, 'guide.md')],
+    ['first #.html', topicResource(topic.id, 'site folder/first #.html')],
+    ['second.htm', topicResource(topic.id, 'site folder/second.htm')],
+    ['Project page', refResource(refId, 'project #.htm')],
+    ['A website', undefined],
   ] as const;
-  for (const [title, address] of addresses) {
+  for (const [title, resource] of targets) {
     const row = rows.find((r) => r.title === title)!;
+    const address = resource
+      ? { url: '/works/view.html?' + new URLSearchParams({ topic: topic.id, resource }), frame: true }
+      : { url: 'https://example.invalid/site' };
     assert.deepEqual(row.open, address);
     assert.equal((await client.invoke('works.act', { event: 'open', resource: row.id })).isError, false);
     assert.deepEqual(opened.pop(), {
       topicId: topic.id, ...address,
-      ...('frame' in address ? { title, initialUrl: address.url + '#dispatched-open' } : {}),
+      ...(resource ? { source: { resource, locator: undefined }, title, initialUrl: address.url + '#dispatched-open' } : {}),
     });
   }
-  const html = await fetch(t.host.url + addresses[2][1].url);
+  const mounted = `/p/${topic.id}/0/artifacts/site%20folder/second.htm`;
+  const html = await fetch(t.host.url + mounted);
   assert.match(html.headers.get('content-type') ?? '', /^text\/html/);
   assert.match(await html.text(), /^<h1>Second<\/h1>\n<script>/);
   const inReader = await (await fetch(base + '/file?' + new URLSearchParams({ path: 'artifacts/site folder/second.htm' }))).json();
-  assert.equal(inReader.preview, addresses[2][1].url);
+  assert.equal(inReader.preview, undefined);
+  assert.equal(inReader.renderer, 'html');
+  assert.equal(inReader.url, mounted);
+  assert.equal(inReader.viewer, rows.find((r) => r.title === 'second.htm')!.open!.url);
   assert.equal(inReader.text, '<h1>Second</h1>');
   const source = await fetch(base + '/works/content?resource=' + encodeURIComponent(topicResource(topic.id, 'site folder/first #.html')));
   assert.equal(source.headers.get('content-type'), 'text/plain; charset=utf-8');
   assert.equal(await source.text(), '<h1>First</h1>');
-  const preview = await fetch(t.host.url + addresses[3][1].url);
+  const preview = await fetch(`${t.host.url}/p/${topic.id}/${refId}/project%20%23.htm`);
   assert.equal(preview.headers.get('content-type'), 'text/html; charset=utf-8');
   assert.match(preview.headers.get('content-security-policy') ?? '', /^sandbox /);
   assert.match(await preview.text(), /^<h1>Project<\/h1>\n<script>/);
@@ -846,8 +853,10 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   const sharedRows = await (await fetch(`${t.host.url}/api/topics/${leaf.id}/works?scope=shared`)).json() as { id: string; sub?: string; open?: { url: string; frame?: boolean } }[];
   assert.equal(sharedRows.length, 8);
   assert.match(sharedRows.find((r) => r.id === archived)?.sub ?? '', /引用自「Archived source」.*历史素材/);
-  assert.deepEqual(sharedRows.find((r) => r.id === archived)?.open, { url: `/p/${archive.id}/0/artifacts/archive.htm` });
-  assert.deepEqual(sharedRows.find((r) => r.id === pageId)?.open, { url: `/p/${parent.id}/${refId}/shared%20%23.html` });
+  for (const resource of [archived, pageId]) {
+    assert.deepEqual(sharedRows.find((r) => r.id === resource)?.open,
+      { url: '/works/view.html?' + new URLSearchParams({ topic: leaf.id, resource }), frame: true });
+  }
   const content = `${url(leaf.id)}/content?resource=${encodeURIComponent(inherited)}`;
   assert.equal(await (await fetch(content)).text(), 'source content');
   assert.equal((await fetch(`${url(leaf.id)}/content?resource=${encodeURIComponent(topicResource(behind.id, 'excluded.txt'))}`)).status, 404);
@@ -858,7 +867,8 @@ test('works shares ancestors and direct refs in order, with a read-only source a
   const stopOps = t.watchPush('works.op', (event) => ops.push(event as { topicId: string; op: WorkOp }));
   assert.equal((await client.invoke('works.act', { event: 'open', resource: inherited })).isError, false);
   const viewer = `/works/view.html?topic=${leaf.id}&resource=${encodeURIComponent(inherited)}`;
-  assert.deepEqual(opened, [{ topicId: leaf.id, url: viewer, frame: true, title: 'same.md', initialUrl: viewer + '#dispatched-open' }]);
+  assert.deepEqual(opened, [{ topicId: leaf.id, url: viewer, source: { resource: inherited, locator: undefined },
+    frame: true, title: 'same.md', initialUrl: viewer + '#dispatched-open' }]);
   assert.equal((await client.invoke('works.act', { event: 'select', resource: topicResource(leaf.id, 'same.md'), locator: { text: 'local' } })).isError, false);
   assert.deepEqual(ops.map(e => [e.topicId, e.op.resource]), [[leaf.id, inherited], [leaf.id, topicResource(leaf.id, 'same.md')]]);
   assert.equal(existsSync(join(parent.dir, 'works.jsonl')), false);

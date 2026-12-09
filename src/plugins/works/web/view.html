@@ -48,6 +48,7 @@
   #pos, #sheet-rows { white-space: nowrap; }
   #stage { flex: 1; min-height: 0; overflow: auto; padding: 12px; }
   #stage.pdf { position: relative; padding: 0; overflow: hidden; }
+  .html-preview { width: 100%; height: 100%; border: 0; }
   .pdf-scroll { position: absolute; inset: 0; overflow: auto; }
   #stage .docx-wrapper { background: transparent; }
   #stage .docx-wrapper > section.docx { color-scheme: light; color: #222; background: #fff; }
@@ -421,7 +422,7 @@ function mdLink(parent, token, view) {
   if (file) {
     const source = encodeURIComponent(JSON.stringify({ resource: file.resource }))
       .replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
-    const href = '#chat-' + file.topicId + '?source=' + source;
+    const href = '#chat-' + (embedded && !file.plugin ? topic : file.topicId) + '?source=' + source;
     if (!embedded) {
       link.href = file.plugin ? '/' + href : '/works/view.html?' + new URLSearchParams({ topic: file.topicId, resource: file.resource });
       return;
@@ -440,6 +441,10 @@ function mdLink(parent, token, view) {
     : embedded && (address.startsWith('#') || (target && target !== 'host')) ? { href: web ? url.href : address } : null;
   if (!localFile && web) {
     if (standalone && target === 'preview') link.href = '/#chat-' + topic + '?' + new URLSearchParams({ preview: url.href });
+    if (standalone && target === 'file') {
+      const mounted = webFileMount(url);
+      if (mounted) link.href = '/works/view.html?' + new URLSearchParams({ topic, resource: mounted.resource });
+    }
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
   }
@@ -805,6 +810,15 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
     mdArticleState = { article, text, view };
     sourceMode(article, text, '渲染', false);
     await referenceLabelsIn(article);
+  } else if (renderer === 'html') {
+    const response = await fetch(content);
+    if (!response.ok) throw new Error('读取文件失败（' + response.status + '）');
+    const frame = element(stage, 'iframe');
+    frame.className = 'html-preview';
+    frame.title = view.title;
+    frame.setAttribute('sandbox', 'allow-scripts allow-forms allow-downloads');
+    frame.src = view.url;
+    sourceMode(frame, await response.text(), '预览');
   } else if (renderer === 'xlsx' || renderer === 'csv' || renderer === 'tsv') {
     await showSpreadsheet(content, renderer);
   } else if (renderer === 'image') {

@@ -263,19 +263,18 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
         else unavailable(tc('hl.selection.noSelection'));
       } });
   }
-  return A.hlTopic({ id: topicId, after: function () {
+  const show = function () {
     if (opening !== hlSelectionSourceTurn) return;
-    if (source.resource) {
-      const current = function () {
-        return opening === hlSelectionSourceTurn && HL.topic?.id === topicId && S.route === 'chat';
+    if (source.resource || source.path) {
+      const current = function (id = topicId) {
+        return opening === hlSelectionSourceTurn && HL.topic?.id === id && S.route === 'chat';
       };
       const failed = function (error) {
         if (current()) unavailable(error?.message || String(error));
       };
-      const preview = source.locator?.view === 'preview';
-      if (!preview && hlDocumentFor({ topicId, source })?.go(source.locator)) { opts.after?.(); return; }
       const kindSpec = typeof hlResourceKindFor === 'function' ? hlResourceKindFor(source.resource) : null;
       if (kindSpec?.plugin) {
+        if (hlDocumentFor({ topicId, source })?.go(source.locator)) { opts.after?.(); return; }
         const invokeOpener = function () {
           if (!current()) return;
           const live = hlResourceKindFor(source.resource);
@@ -287,7 +286,7 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
           }
           const provider = hlResourceProvider();
           if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
-          return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
+          return provider.resolveResource(topicId, source).then(function ({ title, open }) {
             if (!current()) return;
             hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
             opts.after?.();
@@ -298,27 +297,29 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
       }
       const provider = hlResourceProvider();
       if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
-      return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
+      return provider.resolveResource(topicId, source, opts.sourceTopicId).then(function (view) {
         if (!current()) return;
-        const previewUrl = open.previewUrl ?? (preview && open.inline === 'web' ? open.url : undefined);
-        if (previewUrl) {
-          if (!provider.openPreviewLocation) return unavailable(tc('hl.selection.noWorkbench'));
-          return provider.openPreviewLocation(topicId, source, previewUrl, opts.after, unavailable);
-        }
-        const frame = hlDocumentFrameFor(topicId, source.resource);
-        if (frame) {
-          if (source.locator) frame.contentWindow.postMessage({
-            channel: 'hostlet-frame/v1', type: 'document.goto', resource: source.resource, locator: source.locator,
-          }, location.origin);
+        const resource = source.resource ?? view.resource, target = view.topicId ?? topicId;
+        const present = function () {
+          if (!current(target)) return;
+          const { title, open } = view;
+          if (view.reveal) return provider.openResourceFile({ resource, locator: source.locator }, open,
+            { ...opts, unavailable, current: function () { return current(target); } });
+          const frame = hlDocumentFrameFor(target, resource);
+          if (frame) {
+            if (source.locator) frame.contentWindow.postMessage({
+              channel: 'hostlet-frame/v1', type: 'document.goto', resource, locator: source.locator,
+            }, location.origin);
+          } else hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
           opts.after?.();
-          return;
-        }
-        hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
-        opts.after?.();
-      }, failed);
+        };
+        return target === topicId ? present() : A.hlTopic({ id: target, after: present });
+      }).catch(failed);
     }
     hlCancelWorkbenchSource = hlOpenWorkbenchSource(topicId, source, unavailable, opts.after);
-  } });
+  };
+  if (HL.topic?.id === topicId && S.route === 'chat') return show();
+  return A.hlTopic({ id: topicId, after: show });
 }
 
 function hlObserveSelection(ref) {

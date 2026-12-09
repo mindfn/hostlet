@@ -30,7 +30,7 @@ onStart('boot', function () {
      chat-<topic>              a topic
      chat-<topic>/<message>    a message in it
      chat-<topic>?turn=<id>    an execution trace in it
-     chat-<topic>?preview=<url>  a topic webpage or loopback service in its workbench
+     chat-<topic>?preview=<url>  a local development service or mounted file
      member-<id>               a member's details
      <route>/<item>            an item in a plugin page that declares one
      plugins/<name>            one extension
@@ -64,9 +64,9 @@ function hlOpen(address, after) {
       };
     } else if (chat[3] === 'preview') {
       const url = URL.parse(new URLSearchParams('preview=' + chat[4]).get('preview'));
-      if (!url || !/^https?:$/.test(url.protocol) || webLinkTarget(url) !== 'preview') return false;
+      if (!url || !['preview', 'file'].includes(webLinkTarget(url))) return false;
       HL_TOPIC_QUERY_SEQ++;
-      opened = function () { hlOpenPreview(url.href); after?.(); };
+      opened = function () { hlOpenWebLink(url); after?.(); };
     } else if (chat[3]) {
       let value;
       try { value = decodeURIComponent(chat[4]); } catch (e) { return false; }
