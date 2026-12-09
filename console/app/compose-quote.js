@@ -124,9 +124,7 @@ A.hlFrameMessage = A.pluginFrameMessage = function (message, frame, event) {
     hlOpenWebLink(message.href);
   } else if (message.type === 'nav.open') {
     if (typeof message.href === 'string' && message.href.startsWith('#')) hlOpen(message.href);
-    else if (typeof message.href === 'string' && /^https?:\/\//i.test(message.href)) {
-      if (!hlOpenPreview(message.href)) A.openUrl({ url: message.href });
-    }
+    else if (typeof message.href === 'string' && /^https?:\/\//i.test(message.href)) hlOpenWebLink(message.href);
     else if (typeof message.file === 'string') A.fileOpen({ v: message.file }, frame);
     else if (message.args) A.openTopic(message.args);
   }

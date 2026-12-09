@@ -263,7 +263,7 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
         else unavailable(tc('hl.selection.noSelection'));
       } });
   }
-  return A.hlTopic({ id: topicId, after: function () {
+  const show = function () {
     if (opening !== hlSelectionSourceTurn) return;
     if (source.resource) {
       const current = function () {
@@ -272,10 +272,9 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
       const failed = function (error) {
         if (current()) unavailable(error?.message || String(error));
       };
-      const preview = source.locator?.view === 'preview';
-      if (!preview && hlDocumentFor({ topicId, source })?.go(source.locator)) { opts.after?.(); return; }
       const kindSpec = typeof hlResourceKindFor === 'function' ? hlResourceKindFor(source.resource) : null;
       if (kindSpec?.plugin) {
+        if (hlDocumentFor({ topicId, source })?.go(source.locator)) { opts.after?.(); return; }
         const invokeOpener = function () {
           if (!current()) return;
           const live = hlResourceKindFor(source.resource);
@@ -298,13 +297,10 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
       }
       const provider = hlResourceProvider();
       if (!provider?.resolveResource) return unavailable(tc('hl.selection.noWorkbench'));
-      return provider.resolveResource(topicId, source.resource, source.locator).then(function ({ title, open }) {
+      return provider.resolveResource(topicId, source.resource, source.locator).then(function (view) {
         if (!current()) return;
-        const previewUrl = open.previewUrl ?? (preview && open.inline === 'web' ? open.url : undefined);
-        if (previewUrl) {
-          if (!provider.openPreviewLocation) return unavailable(tc('hl.selection.noWorkbench'));
-          return provider.openPreviewLocation(topicId, source, previewUrl, opts.after, unavailable);
-        }
+        if (view.reveal) return provider.openResourceFile(source, view.open, { ...opts, unavailable, current });
+        const { title, open } = view;
         const frame = hlDocumentFrameFor(topicId, source.resource);
         if (frame) {
           if (source.locator) frame.contentWindow.postMessage({
@@ -315,10 +311,12 @@ function hlOpenSelectionSource(topicId, source, opts = {}) {
         }
         hlWorkbenchShow(open.url, title, open.frame, open.initialUrl, true);
         opts.after?.();
-      }, failed);
+      }).catch(failed);
     }
     hlCancelWorkbenchSource = hlOpenWorkbenchSource(topicId, source, unavailable, opts.after);
-  } });
+  };
+  if (HL.topic?.id === topicId && S.route === 'chat') return show();
+  return A.hlTopic({ id: topicId, after: show });
 }
 
 function hlObserveSelection(ref) {

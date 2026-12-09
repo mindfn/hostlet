@@ -335,8 +335,10 @@ export default function worksPlugin(home: Home): Plugin {
         return authoredWrite(topic, book, topicResource(topic.id, rel), join(base, rel), file, existed, by);
       };
       const contentUrl = (id: string, resource: ResourceRef) => `/api/topics/${id}/works/content?` + new URLSearchParams({ resource });
-      const fileView = (id: string, resource: ResourceRef, path: string, url?: string, title = basename(path)): ResolvedResource =>
-        ({ resource, kind: 'file', path, title, url, content: contentUrl(id, resource) });
+      const fileView = (id: string, resource: ResourceRef, path: string, url?: string, title = basename(path)): ResolvedResource => {
+        const content = contentUrl(id, resource);
+        return { resource, kind: 'file', path, title, url: url ?? content + '&render=true', content };
+      };
       type Openable = ResolvedResource & { repo?: string; hash?: string; from?: WorkSource };
       const workView = (topic: Topic, work: Work): Openable | undefined => {
         const { resource, title, kind, path, url, text, repo, hash } = work;
@@ -385,7 +387,15 @@ export default function worksPlugin(home: Home): Plugin {
       registerProjectFiles(ctx, dataRoot,
         (topicId, resource, file, url) => viewOf(need(topicId), fileView(topicId, resource, file, url)),
         (path) => registry.match('file', path)?.capabilities, projectChanged,
-        (topicId, resource) => resolveResource(need(topicId), resource)?.path,
+        (topicId, address) => {
+          const topic = need(topicId), resource = resolveResource(topic, address);
+          if (resource?.kind !== 'file' || !resource.path) return;
+          const at = parseResource(address);
+          const path = at?.kind === 'topic' || at?.kind === 'ref' ? at.path : basename(resource.path);
+          return { file: resource.path, path, view: viewOf(topic, resource) };
+        },
+        (topicId, file) => list(need(topicId)).find((work) => work.kind === 'file' && work.path &&
+          (work.path === file || existsSync(work.path) && realpathSync.native(work.path) === file))?.resource,
         (topicId) => retentionFor(need(topicId)));
       ctx.effect(entry.op({
         name: 'files.retain', about: '保留或取消保留主题 artifacts/、attachments/、tmp/ 内的原件。保留目录会保护里面的文件。',
@@ -644,7 +654,9 @@ export default function worksPlugin(home: Home): Plugin {
         if (frame) ctx.get('push').send('works.op', { topicId: topic.id, op: written });
         if (op.event === 'open') {
           ctx.get('push').send('console.open', {
-            topicId: topic.id, url, ...(frame ? {
+            topicId: topic.id, url,
+            ...(view.reveal ? { source: { resource: view.resource, locator: op.locator } } : {}),
+            ...(frame ? {
               frame, title: view.title, initialUrl: renderer ? (initialUrl ?? url) + '#dispatched-open' : initialUrl,
             } : {}),
           });
@@ -997,7 +1009,7 @@ export default function worksPlugin(home: Home): Plugin {
         }
         if (work.kind !== 'file') throw new HttpError(404, '这个产物的文件不在了');
         const file = work.path!;
-        if (!fileMime(file).startsWith('text/html')) return sendUserFile(res, file, raw);
+        if (query.get('render') === 'true' || !fileMime(file).startsWith('text/html')) return sendUserFile(res, file, raw);
         sandboxUserContent(res);
         res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-cache', 'content-length': statSync(file).size });
         const stream = createReadStream(file);

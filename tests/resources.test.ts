@@ -45,7 +45,9 @@ test('HTML preview serves a sandboxed bridge for the canonical file and keeps so
     const defaultOpen = (await view(anchor)).open;
     assert.equal(defaultOpen.previewUrl, previewUrl);
     assert.match(defaultOpen.url, /^\/works\/view\.html\?/);
-    assert.deepEqual((await view({ ...anchor, view: 'preview' })).open, { url: previewUrl, inline: 'web' });
+    const renderedOpen = (await view({ ...anchor, view: 'preview' })).open;
+    assert.equal(renderedOpen.previewUrl, previewUrl);
+    assert.match(renderedOpen.url, /^\/works\/view\.html\?/);
     const sourceOpen = (await view({ ...anchor, view: 'source' })).open;
     assert.match(sourceOpen.url, /^\/works\/view\.html\?/);
     assert.equal(sourceOpen.previewUrl, undefined);
@@ -132,6 +134,7 @@ test('the file tree, reading and both work pools identify a topic file by its or
   const source = t.topics.create({ title: 'Author' });
   const child = t.topics.create({ title: 'Inherited', parentId: source.id });
   const linked = t.topics.create({ title: 'Linked', refs: [{ topicId: source.id }] });
+  const unrelated = t.topics.create({ title: 'Unrelated' });
   const at = (id: string) => `${t.host.url}/api/topics/${id}`;
   const json = async (path: string) => {
     const response = await fetch(path);
@@ -149,14 +152,20 @@ test('the file tree, reading and both work pools identify a topic file by its or
   assert.equal((await json(at(source.id) + '/file?path=' + encodeURIComponent(path))).resource, resource);
   assert.equal((await json(at(source.id) + '/locate?path=' + encodeURIComponent(join(source.dir, path)))).resource, resource);
   assert.deepEqual((await json(at(source.id) + '/works?scope=own')).map((w: Work) => w.resource), [resource]);
+  const fileQuery = '/file?' + new URLSearchParams({ resource });
+  const locateQuery = '/locate?' + new URLSearchParams({ path: join(source.dir, path) });
   for (const [reader, via] of [[child, 'ancestor'], [linked, 'ref']] as const) {
     const [work] = await json(at(reader.id) + '/works?scope=shared') as Work[];
     assert.deepEqual([work!.id, work!.resource, work!.from?.topicId, work!.from?.via], [resource, resource, source.id, via]);
     assert.equal(await fetch(at(reader.id) + '/works/content?resource=' + encodeURIComponent(resource)).then((res) => res.text()), '# Original');
     const view = await json(at(reader.id) + '/works/resource?resource=' + encodeURIComponent(resource));
     assert.equal(view.url, '/p/' + source.id + '/0/artifacts/read.md');
+    const file = await json(at(reader.id) + fileQuery);
+    assert.deepEqual([file.resource, file.capabilities.editable, file.viewer], [resource, false, view.open.url]);
+    assert.deepEqual(await json(at(reader.id) + locateQuery), { resource });
     await assert.rejects(entry.invoke('works.pin', { id: reader.id, work: resource, on: true }), /共享产物/);
   }
+  for (const query of [fileQuery, locateQuery]) assert.equal((await fetch(at(unrelated.id) + query)).status, 404);
   await t.close();
 });
 

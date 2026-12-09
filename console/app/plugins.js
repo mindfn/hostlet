@@ -555,6 +555,8 @@ function hlPluginBind(pk, registration, module) {
     viewVisible: function (id, region, topicId) { return typeof hlView === 'function' && hlView(id, region, topicId); },
     openWorkbench: function (url, title, frame) { if (!controller.signal.aborted && typeof hlWorkbenchShow === 'function') return hlWorkbenchShow(url, title, frame); },
     openWebLink: function (url) { if (!controller.signal.aborted && typeof hlOpenWebLink === 'function') return hlOpenWebLink(url); },
+    parseFileMount: webFileMount,
+    parsePreviewAddress: webPreviewAddress,
     openUrl: function (url) { if (!controller.signal.aborted && typeof A.openUrl === 'function') return A.openUrl({ url: url }); },
     openFile: function (path, opts) { if (!controller.signal.aborted) return hlResourceProvider()?.openFile?.(Object.assign({ p: path }, opts)); },
     fileModel: function (path, topicId) { return hlResourceProvider()?.fileModel?.(path, topicId) || null; },
@@ -642,7 +644,11 @@ function hlPluginBind(pk, registration, module) {
         const combined = sig ? AbortSignal.any([controller.signal, sig]) : controller.signal;
         return hlDocumentListen(event, fn, combined);
       },
-      openSource: function (topicId, source, opts) { return typeof hlOpenSelectionSource === 'function' ? hlOpenSelectionSource(topicId, source, opts) : undefined; },
+      openSource: function (topicId, source, opts) {
+        if (typeof hlOpenSelectionSource !== 'function') return;
+        const local = source.resource && S.route === 'chat' && !hlResourceKindFor(source.resource)?.plugin;
+        return hlOpenSelectionSource(local && HL.topic ? HL.topic.id : topicId, source, opts);
+      },
       location: function (locator) { return typeof hlSelectionLocation === 'function' ? hlSelectionLocation(locator) : ''; },
       runAddress: function (topicId, turn) { return typeof hlDocumentRunAddress === 'function' ? hlDocumentRunAddress(topicId, turn) : ''; },
     },

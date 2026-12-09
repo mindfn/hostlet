@@ -1,9 +1,10 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync } from 'node:fs';
+import type { Stats } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, posix, resolve } from 'node:path';
-import { fileMime, HttpError, isNativeFileName, object, revealFile } from 'hostlet/sdk';
+import { HttpError, isNativeFileName, object, resourceField, revealFile } from 'hostlet/sdk';
 import type { Ctx, ResourceChange, ResourceRef, ResourceRetention, ResourceView, ViewerCapabilities } from 'hostlet/sdk';
-import { fileResource, insideFileRoot, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
+import { fileResource, insideFileRoot, locateFile, previewFile, projectWriteAccess, relativeFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
 import type { FileRoot } from './resource.ts';
 import { readText, TEXT_LIMIT } from './viewers.ts';
 import { previewBridge } from './preview.ts';
@@ -24,7 +25,8 @@ export function registerProjectFiles(
   open: (topicId: string, resource: ResourceRef, file: string, url: string) => ResourceView,
   capabilities: (path: string) => ViewerCapabilities | undefined,
   changed: (change: ResourceChange) => void,
-  resolveFile: (topicId: string, resource: string) => string | undefined,
+  resolveFile: (topicId: string, resource: string) => { file: string; path: string; view: ResourceView } | undefined,
+  locateWorkFile: (topicId: string, file: string) => ResourceRef | undefined,
   retentionFor: (topicId: string) => (resource: ResourceRef) => ResourceRetention | undefined,
 ): void {
   const topics = ctx.get('topics'), entry = ctx.get('entry'), messages = ctx.get('messages');
@@ -115,8 +117,10 @@ export function registerProjectFiles(
       if (!isAbsolute(path)) throw new HttpError(400, '请填写文件的完整路径');
       const real = existsSync(path) ? realpathSync.native(path) : path;
       const at = locateFile(rootsOf(id), real);
-      if (!at) throw new HttpError(404, '这个文件不在主题目录和它引用的目录里');
-      return { root: at.root.root, path: at.path, resource: fileResource(id, at.root, at.path) };
+      if (at) return { root: at.root.root, path: at.path, resource: fileResource(id, at.root, at.path) };
+      const resource = locateWorkFile(id, real);
+      if (resource) return { resource };
+      throw new HttpError(404, '当前主题无法读取这个文件');
     },
   }));
   ctx.effect(entry.op({
@@ -191,34 +195,23 @@ export function registerProjectFiles(
     name: 'files.read', about: '查看文件类型、资源地址和预览地址，文本文件附带正文。',
     input: object({
       id, root: rootId, path: { type: 'string', description: '相对于根目录的文件路径' },
-      resource: { type: 'string', description: '直接按主题文件或目录引用的资源地址读取' },
+      resource: resourceField,
     }, ['id']),
     http: ['GET', '/api/topics/:id/file'],
     run({ id, root = TOPIC_ROOT, path = '', resource: address }) {
-      const roots = rootsOf(id);
-      const addressed = address === undefined ? undefined : resourceFile(id, roots, address);
-      if (address !== undefined && !addressed) throw new HttpError(404, '没有这个文件位置');
-      const directory = addressed?.root ?? requireRoot(roots, root);
-      const requested = addressed?.path ?? path;
-      const { file, attachment } = resolveInRoot(id, directory, requested);
-      if (!attachment && addressed && relativeFile(addressed.boundary, file) === undefined) throw new HttpError(400, '文件超出这个资源的目录');
+      if (address !== undefined) {
+        const target = resolveFile(id, address);
+        if (!target) throw new HttpError(404, '没有这个文件位置');
+        return readFile(target.file, target.path, statSync(target.file), target.view);
+      }
+      const roots = rootsOf(id), directory = requireRoot(roots, root);
+      const { file, attachment } = resolveInRoot(id, directory, path);
       const stat = statSync(file);
       if (!stat.isFile()) throw new HttpError(400, '这不是一个文件');
-      const at = attachment ? { root: directory, path: requested } : locateFile(roots, file)!;
+      const at = attachment ? { root: directory, path } : locateFile(roots, file)!;
       const resource = fileResource(id, at.root, at.path);
       const url = attachment ? attachment.url : previewFile(id, at.root, at.path);
-      const view = resource ? open(id, resource, file, url) : undefined;
-      const inline = view?.open.inline;
-      const base = { path: requested, resource, size: stat.size, modifiedAt: stat.mtimeMs, url,
-        capabilities: view?.capabilities, renderer: view?.open.renderer,
-        ...(view?.open.inline === 'web' ? { preview: view.open.url } : {}),
-        ...(view?.open.frame ? { viewer: view.open.url } : {}) };
-      if (view && !inline) return { ...base, kind: 'viewer', viewer: view.open.url };
-      if (inline === 'image' || (!view && fileMime(file).startsWith('image/'))) return { ...base, kind: 'image' };
-      if (inline === 'binary') return { ...base, kind: 'binary' };
-      const bytes = readText(file);
-      if (!view && bytes.includes(0)) return { ...base, kind: 'binary' };
-      return { ...base, kind: 'text', text: bytes.toString('utf8'), truncated: stat.size > TEXT_LIMIT };
+      return readFile(file, path, stat, open(id, resource, file, url));
     },
   }));
   ctx.effect(entry.op({
@@ -226,9 +219,18 @@ export function registerProjectFiles(
     input: object({ id, root: rootId, path: { type: 'string', description: '相对于根目录的路径，默认是根目录本身' }, resource: { type: 'string' } }, ['id']),
     http: ['POST', '/api/topics/:id/reveal'],
     async run({ id, root = TOPIC_ROOT, path = '', resource }) {
-      const target = resource ? resolveFile(id, resource) : resolveInRoot(id, requireRoot(rootsOf(id), root), path).file;
+      const target = resource ? resolveFile(id, resource)?.file : resolveInRoot(id, requireRoot(rootsOf(id), root), path).file;
       if (!target) throw new HttpError(404, '找不到这份文件');
       await revealFile(target, statSync(target).isDirectory());
     },
   }));
+}
+
+function readFile(file: string, path: string, stat: Stats, view: ResourceView) {
+  const { resource, url, capabilities, open } = view;
+  const base = { path, resource, size: stat.size, modifiedAt: stat.mtimeMs, url, capabilities, renderer: open.renderer,
+    ...(open.frame ? { viewer: open.url } : {}) };
+  if (!open.inline) return { ...base, kind: 'viewer', viewer: open.url };
+  if (open.inline === 'image' || open.inline === 'binary') return { ...base, kind: open.inline };
+  return { ...base, kind: 'text', text: readText(file).toString('utf8'), truncated: stat.size > TEXT_LIMIT };
 }

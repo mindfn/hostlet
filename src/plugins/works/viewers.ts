@@ -28,15 +28,15 @@ const opening = { actions: ['open'] };
 const selecting = { annotatable: true, actions: ['open', 'goto', 'select'] };
 const media = { annotatable: true, actions: ['open', 'goto', 'play', 'pause'] };
 const text = builtin('text', 'text');
+const html = builtin('html', 'text');
 const formats: ViewerRegistration[] = [
   { id: 'image', match: { mime: ['image/*'] }, capabilities: opening, open: builtin('image', 'image') },
   { id: 'markdown', match: { exts: ['md', 'markdown'] }, capabilities: selecting, editor: textEditor, open: builtin('markdown', 'text') },
   { id: 'html', match: { exts: ['html', 'htm'] }, capabilities: selecting, open: (r, ctx) => {
     const { locator } = ctx;
-    if (r.url && (!locator || locator.view === 'preview')) return { url: r.url, inline: 'web' };
-    const source = text(r, ctx);
-    return r.url?.startsWith('/p/') && !locator?.view && locator?.text?.trim() && !locator.range
-      ? { ...source, previewUrl: r.url } : source;
+    const target = html(r, ctx);
+    const renderedLocation = locator?.view === 'preview' || !locator?.view && locator?.text?.trim() && !locator.range;
+    return renderedLocation && r.url?.startsWith('/p/') ? { ...target, previewUrl: r.url } : target;
   } },
   { id: 'text', match: { exts: ['txt', 'json'] }, capabilities: selecting, editor: textEditor, open: text },
   { id: 'pdf', match: { exts: ['pdf'] }, capabilities: selecting, open: builtin('pdf') },

@@ -930,7 +930,9 @@ function hlConnect() {
   });
   /* A plugin asks for an address to be shown beside the topic it belongs to (a work a member opened): shown when that topic is the one open. */
   on('console.open', function (d) {
-    if (HL.topic && HL.topic.id === d.topicId && S.route === 'chat') hlWorkbenchShow(d.url, d.title, d.frame, d.initialUrl);
+    if (HL.topic?.id !== d.topicId || S.route !== 'chat') return false;
+    if (d.source) hlOpenSelectionSource(d.topicId, d.source, { dispatched: true });
+    else hlWorkbenchShow(d.url, d.title, d.frame, d.initialUrl);
     return false;
   });
   on('members.changed', function () {

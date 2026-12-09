@@ -717,7 +717,7 @@ export interface OpenTarget {
   url: string;
   frame?: true;
   initialUrl?: string;
-  inline?: 'image' | 'text' | 'binary' | 'web';
+  inline?: 'image' | 'text' | 'binary';
   renderer?: string;
 }
 export interface ViewerRegistration {

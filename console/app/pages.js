@@ -100,8 +100,9 @@ function hlResourceKindFor(resource) {
 MD_REF.link = function (href) {
   const parsed = hlParseResourceLink(href);
   if (!parsed) return null;
-  if (parsed.topicId) {
-    const addr = hlSelectionAddress(parsed.topicId, { resource: parsed.resource });
+  const topicId = parsed.plugin ? parsed.topicId : HL.topic?.id || parsed.topicId;
+  if (topicId) {
+    const addr = hlSelectionAddress(topicId, { resource: parsed.resource });
     return { href: addr, act: 'hlGo', args: { a: addr.slice(1) }, tip: parsed.path || parsed.resource, label: parsed.label };
   }
   return { act: 'hlResourceOpen', args: { resource: parsed.resource }, tip: parsed.path || parsed.resource, label: parsed.label };
@@ -6140,19 +6141,25 @@ A.fileOpen = function (d, el) {
   return hlResourceProvider()?.openPath?.(d.v, el);
 };
 function hlWorkbenchShow(url, title, frame, initialUrl, navigate) {
-  if (!frame) {
-    if (hlOpenPreview(url)) return;
-    return A.openUrl({ url: new URL(url, location.origin).href });
-  }
+  if (!frame) return hlOpenWebLink(url);
   const k = 'frame:' + url;
   const src = !navigate && initialUrl && rtHas('panel', k) ? VIEW_ENTRIES.get(k)?.src || url : initialUrl || url;
   registerView({ id: k, view: 'ws.frame', title: title || url, icon: 'file', temporary: true, src: src,
     data: function () { return { src: src, title: title || url }; } });
   ENGINE_PARTS.openTab('panel', k, { from: null });
 }
-function hlOpenWebLink(input) {
+function hlOpenWebLink(input, event) {
   const url = new URL(input, location.origin);
   const target = webLinkTarget(url);
+  const provider = hlResourceProvider();
+  const resource = target === 'host' && provider?.parseViewerUrl?.(url.href);
+  if (resource && HL.topic && S.route === 'chat') {
+    event?.preventDefault();
+    return hlOpenSelectionSource(HL.topic.id, { resource });
+  }
+  if (event && target === 'host') return;
+  event?.preventDefault();
+  if (target === 'file') return provider?.openPath?.(url.pathname);
   if (target === 'preview' && hlOpenPreview(url.href)) return;
   if (target === 'host' && url.pathname === '/' && url.hash && hlOpen(url.hash)) return;
   return A.openUrl({ url: url.href });
@@ -6160,10 +6167,7 @@ function hlOpenWebLink(input) {
 document.addEventListener('click', function (e) {
   const link = e.target.closest('a.md-ext');
   if (!link || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !HL.topic || S.route !== 'chat') return;
-  const url = new URL(link.href);
-  if (webLinkTarget(url) === 'host') return;
-  e.preventDefault();
-  hlOpenWebLink(url);
+  hlOpenWebLink(link.href, e);
 });
 
 

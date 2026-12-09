@@ -5,9 +5,24 @@ function webLocalConsole() {
   return window.top === window && WEB_LOOPBACK.has(location.hostname);
 }
 
+function webPreviewAddress(input) {
+  if (!/^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?=[/?#]|$)/i.test(input)) return null;
+  return URL.parse(/^https?:/i.test(input) ? input : 'http://' + input);
+}
+
+function webFileMount(value) {
+  const url = URL.parse(value, location.origin);
+  const match = url?.origin === location.origin && /^\/p\/([\w-]+)\/([\w-]+)\/(.*)$/.exec(url.pathname);
+  if (!match) return null;
+  const [, topicId, root, path] = match;
+  const file = !path || path.endsWith('/') ? path + 'index.html' : path;
+  const resource = root === '0' ? `res:topic/${topicId}/${file}` : `res:ref/${root}/${file}`;
+  return { url, topicId, resource };
+}
+
 function webLinkTarget(url) {
-  if (url.origin === location.origin) return url.pathname.startsWith('/p/') ? 'preview' : 'host';
-  return WEB_LOOPBACK.has(url.hostname) ? 'preview' : 'browser';
+  if (url.origin === location.origin) return url.pathname.startsWith('/p/') ? 'file' : 'host';
+  return webPreviewAddress(url.href) ? 'preview' : 'browser';
 }
 
 async function webOpenExternal(url) {

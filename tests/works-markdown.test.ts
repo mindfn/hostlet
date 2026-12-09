@@ -165,9 +165,9 @@ test('Markdown canonical resource links open via viewer routes across standalone
     return { chatPart, source: JSON.parse(decodeURIComponent(query!)), href };
   });
   assert.deepEqual(decoded.map(({ chatPart, source }) => [chatPart, source]), [
-    ['#chat-top_research', { resource: researchDoc }],
+    ['#chat-top_reader', { resource: researchDoc }],
     ['#chat-top_reader', { resource: ref }],
-    ['#chat-top_other', { resource: work }],
+    ['#chat-top_reader', { resource: work }],
   ]);
   assert.deepEqual(messages, decoded.map(({ href }) => ({
     channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href,

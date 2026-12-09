@@ -71,6 +71,7 @@ export default function (ui) {
     const item = Array.isArray(overviewState.items) && overviewState.items.find(function (w) { return w.id === d.id; });
     const o = item && item.open;
     if (!o || !o.url) return;
+    if (item.kind === 'file') return actions.hlFileOpen({ p: item.resource });
     if (o.frame) return ui.openWorkbench(o.url, item.title, o.frame);
     if (/^(https?:\/\/|\/p\/)/i.test(o.url)) return ui.openWebLink(o.url);
     return ui.go(o.url);
@@ -95,11 +96,6 @@ export default function (ui) {
   const previewPages = new Map();
   let previewSelection, pendingPreview, previewLocationSerial = 0;
 
-  function previewMount(value) {
-    const url = URL.parse(value, location.origin);
-    const route = url?.origin === location.origin && /^\/p\/([^/]+)\/[^/]+\//.exec(url.pathname);
-    return route ? { url, topicId: route[1] } : null;
-  }
   function previewFrame(key) {
     return document.querySelector('iframe[data-frame-key="' + CSS.escape(key) + '"]');
   }
@@ -108,7 +104,8 @@ export default function (ui) {
   }
   function previewCurrentPage(page) {
     const { frame } = page;
-    return previewPages.get(frame) === page && frame.src === page.src && ui.frameVisible(frame) && ui.route().route === 'chat';
+    return previewPages.get(frame) === page && frame.src === page.src && ui.frameVisible(frame) &&
+      ui.topic()?.id === page.topicId && ui.route().route === 'chat';
   }
   function previewRect(frame, rect) {
     if (!rect || ![rect.left, rect.top, rect.right, rect.bottom].every(Number.isFinite)) return null;
@@ -125,11 +122,11 @@ export default function (ui) {
     if (!topic || topic.archived || !page?.selection || !previewCurrentPage(page) || !page.source) return null;
     const { text, prefix, suffix, rect: box } = page.selection, rect = previewRect(page.frame, box);
     if (!rect) return null;
-    const { topicId, resource, title } = page.source;
+    const { resource, title } = page.source;
     return {
-      block: page.frame.parentElement, rect, external: true, canAnnotate: ui.topicById(topicId)?.archivedAt == null,
+      block: page.frame.parentElement, rect, external: true, canAnnotate: true,
       ref: {
-        topicId: topic.id, sourceTopicId: topicId, kind: 'selection', label: title, excerpt: text,
+        topicId: topic.id, kind: 'selection', label: title, excerpt: text,
         source: { resource, locator: { view: 'preview', text, prefix, suffix } },
       },
     };
@@ -162,9 +159,9 @@ export default function (ui) {
   }
   function previewConnect(frame) {
     previewDetach(frame);
-    if (!previewMount(frame.src)) { ui.syncDocuments(); return; }
+    if (!ui.parseFileMount(frame.src)) { ui.syncDocuments(); return; }
     const { port1, port2 } = new MessageChannel();
-    const page = { frame, src: frame.src, port: port1, anchors: new EventTarget(), serial: 0 };
+    const page = { frame, src: frame.src, topicId: ui.topic()?.id, port: port1, anchors: new EventTarget(), serial: 0 };
     previewPages.set(frame, page);
     port1.onmessage = ({ data }) => previewReceive(page, data);
     frame.contentWindow.postMessage({ channel: PREVIEW_CHANNEL, type: 'preview.connect' }, '*', [port2]);
@@ -173,7 +170,7 @@ export default function (ui) {
   async function previewReceive(page, data) {
     if (data?.channel !== PREVIEW_CHANNEL || previewPages.get(page.frame) !== page) return;
     if (data.type === 'preview.ready' && !page.source && typeof data.ticket === 'string' && data.ticket.length <= 8192 && typeof data.href === 'string') {
-      const mounted = previewMount(data.href);
+      const mounted = ui.parseFileMount(data.href);
       if (!mounted) return;
       try {
         const source = await ui.request('GET', '/api/topics/' + encodeURIComponent(mounted.topicId) + '/preview-source?ticket=' + encodeURIComponent(data.ticket));
@@ -204,10 +201,6 @@ export default function (ui) {
       page.locating.finish(data.found === true);
     }
   }
-  function previewFor(topicId, resource) {
-    return Array.from(previewPages.values()).find((page) => page.source?.topicId === topicId &&
-      page.source.resource === resource && previewCurrentPage(page));
-  }
   function previewGoto(page, locator) {
     if (!previewCurrentPage(page)) return false;
     page.locating?.finish(false);
@@ -231,27 +224,21 @@ export default function (ui) {
     previewLocationSerial++;
     takePendingPreview();
   }
-  function openPreviewLocation(topicId, source, url, done, unavailable) {
-    cancelPreviewLocation();
+  function openPreviewLocation(topicId, source, key, { after, unavailable, current }) {
     const serial = previewLocationSerial;
     const finish = (found) => {
-      if (serial !== previewLocationSerial || ui.topic()?.id !== topicId || ui.route().route !== 'chat') return;
-      if (found) done?.();
-      else if (source.locator?.text) return ui.documents.openSource(topicId, { ...source, locator: { ...source.locator, view: 'source' } }, { after: done, unavailable });
+      if (serial !== previewLocationSerial || !current()) return;
+      if (found) after?.();
+      else if (source.locator?.text) return ui.documents.openSource(topicId, { ...source, locator: { ...source.locator, view: 'source' } }, { after, unavailable });
       else unavailable(ui.tc('hl.selection.noSelection'));
     };
-    const current = previewFor(topicId, source.resource);
-    if (current) return Promise.resolve(previewGoto(current, source.locator)).then((found) => {
-      if (previewCurrentPage(current)) finish(found);
-    });
-    if (!previewMount(url)) return finish(false);
-    const key = previewShow(url);
-    if (!key) return finish(false);
+    const page = previewPages.get(previewFrame(key));
+    if (page?.source) return Promise.resolve(page.source.resource === source.resource && previewGoto(page, source.locator)).then(finish);
     const timer = setTimeout(() => { takePendingPreview(); finish(false); }, 5000);
     pendingPreview = { key, timer, finish, resource: source.resource, locator: source.locator };
   }
   function previewAdapter(page) {
-    const { topicId, resource } = page.source;
+    const { resource } = page.source;
     return {
       anchors: {
         set(items) {
@@ -265,7 +252,7 @@ export default function (ui) {
         listen: (event, handler, signal) => page.anchors.addEventListener(event, (e) => handler(e.detail), { signal }),
       },
       go(locator) {
-        return ui.documents.openSource(topicId, { resource, locator });
+        return ui.documents.openSource(page.topicId, { resource, locator });
       },
     };
   }
@@ -280,8 +267,8 @@ export default function (ui) {
 
   const filesState = {
     topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
-    dirs: {}, files: {}, fileVer: {}, problem: '', mode: {},
-    preview: previewState(), filesPick: '', filesResume: '', filesCleared: false, filesAutoDir: '',
+    dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
+    preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
   };
 
   function resetTopic(topicId) {
@@ -296,8 +283,10 @@ export default function (ui) {
     filesState.fileVer = {};
     filesState.problem = '';
     filesState.mode = {};
+    filesState.locations = {};
     filesState.preview = previewState();
     filesState.filesPick = '';
+    filesState.filesBack = [];
     filesState.filesCleared = false;
     filesState.filesAutoDir = '';
     ui.tree.reset('hl-files');
@@ -331,6 +320,7 @@ export default function (ui) {
   }
 
   function parseKey(key) { const i = key.indexOf(':'); return { root: key.slice(0, i), path: key.slice(i + 1) }; }
+  function fileParams(key) { return key.startsWith('res:') ? { resource: key } : parseKey(key); }
   function treeParent(key) {
     const { root, path } = parseKey(key);
     return path ? root + ':' + path.slice(0, Math.max(0, path.lastIndexOf('/'))) : '';
@@ -397,7 +387,7 @@ export default function (ui) {
   function fileKey(path) {
     const id = 'file:' + path;
     ui.registerTempView({
-      id, view: 'ws.file', title: path.slice(path.indexOf(':') + 1).split('/').pop(), icon: 'file',
+      id, view: 'ws.file', title: (filesState.files[path]?.path || parseKey(path).path).split('/').pop(), icon: 'file',
       data: function () { return models.hlFile(path, filesState.topic); },
     });
     return id;
@@ -410,7 +400,7 @@ export default function (ui) {
     if (cached && !force) return cached.reading || Promise.resolve(cached);
     if (force) filesState.fileVer[p] = (filesState.fileVer[p] || 0) + 1;
     const files = filesState.files, ver = filesState.fileVer[p];
-    const reading = ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/file?' + new URLSearchParams(parseKey(p)))
+    const reading = ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/file?' + new URLSearchParams(fileParams(p)))
       .catch(function (e) { return { problem: String(e.message || e) }; })
       .then(function (f) {
         if (filesState.files !== files || filesState.fileVer[p] !== ver) return;
@@ -422,20 +412,23 @@ export default function (ui) {
     return reading;
   }
 
-  function fileModel(p, topic) {
+  function fileFrameKey(p, topic) { return 'file:' + topic + ':' + p + ':' + (filesState.fileVer[p] || 0); }
+
+  function fileModel(p, topic, canGoBack = false) {
     if (!p || topic !== ensureTopic()?.id) return null;
     fileRead(p, false);
-    const f = filesState.files[p], path = parseKey(p).path, mode = filesState.mode[p] || 'render', rendered = mode === 'render';
-    const md = f.renderer === 'markdown', frameKey = 'file:' + topic + ':' + p + ':' + (filesState.fileVer[p] || 0);
-    const preview = rendered && f.preview ? { src: f.preview, frameKey, title: path, documentTools: { frame: frameKey } } : null;
-    const text = !preview && !f.viewer && f.kind === 'text', image = !f.viewer && f.kind === 'image';
+    const f = filesState.files[p], path = f.path || parseKey(p).path, mode = filesState.mode[p] || 'render';
+    const html = f.renderer === 'html', frameKey = fileFrameKey(p, topic);
+    const viewer = filesState.locations[p] || (!html && f.viewer);
+    const preview = html && !viewer && mode === 'render' ? f.url : '';
+    const text = !preview && !viewer && f.kind === 'text', image = !viewer && f.kind === 'image';
     return {
-      path, key: p,
+      path, key: p, canGoBack, toolbar: canGoBack || !viewer,
       revealLabel: ui.tc(navigator.platform.startsWith('Mac') ? 'hl.files.revealMac' : 'hl.files.revealOther'),
-      problem: f.problem || (!f.viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
-      text: f.text || '', mode, canPreview: !!f.preview, preview,
-      viewer: f.viewer, frameKey, canDocumentTools: text && f.capabilities?.annotatable,
-      showMd: text && md && rendered, showText: text && !(md && rendered),
+      problem: f.problem || (!viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
+      text: f.text || '', mode, canPreview: html && !viewer, preview,
+      previewTools: { frame: frameKey }, viewer, frameKey, canDocumentTools: text && f.capabilities?.annotatable,
+      showMd: text && f.renderer === 'markdown' && mode === 'render', showText: text && !(f.renderer === 'markdown' && mode === 'render'),
       image, imageData: image ? { src: f.url + '?t=' + Math.round(f.modifiedAt), alt: p } : null,
       truncated: text && !!f.truncated,
     };
@@ -448,7 +441,8 @@ export default function (ui) {
     dirRead('');
     const open = ui.tree.ensureFolds('hl-files');
     const resume = filesState.filesResume;
-    if (resume) {
+    if (resume.startsWith('res:')) setFilesPick(resume);
+    else if (resume) {
       const dir = treeParent(resume);
       filesAncestors(dir).forEach(function (key) { open[key] = true; dirRead(key, true); });
       const entries = filesState.dirs[dir];
@@ -479,7 +473,7 @@ export default function (ui) {
         return {
           name: e.name, path: e.path, editKey: 'file:' + e.path, selectStem: !e.dir, dir: e.dir, icon, size: detail,
           canRetain: writable && !!retention, retainLabel: ui.tc(retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
-          cur: !e.dir && e.path === filesState.filesPick,
+          cur: !e.dir && (e.path === filesState.filesPick || e.resource && e.resource === filesState.filesPick),
           hasActions: true, canEdit: writable && e.canEdit, canMkdir: writable && e.canMkdir,
         };
       });
@@ -487,7 +481,7 @@ export default function (ui) {
     return {
       problem: filesState.problem, tree,
       picked: !!filesState.filesPick,
-      file: fileModel(filesState.filesPick, filesState.topic),
+      file: fileModel(filesState.filesPick, filesState.topic, filesState.filesBack.length > 0),
     };
   };
 
@@ -495,7 +489,11 @@ export default function (ui) {
     return p != null && ui.hasView('file:' + p) ? fileModel(p, topic) : null;
   };
 
-  function pickFile(p) {
+  function pickFile(p, follow) {
+    if (follow) {
+      const previous = filesState.filesPick;
+      if (previous && previous !== p) filesState.filesBack.push(previous);
+    } else filesState.filesBack = [];
     setFilesPick(p);
     filesState.filesCleared = false;
     ui.render();
@@ -503,24 +501,44 @@ export default function (ui) {
 
   let fileOpenTurn = 0;
   actions.hlTopicSet = function () { return ui.openTopicSettings(); };
-  actions.hlFileOpen = function (d, el) {
-    const p = d && d.p, current = ensureTopic();
-    if (!p || !current) return;
+  actions.hlFileOpen = async function ({ p, here, refresh, initialUrl, rendered, current }) {
+    const topic = ensureTopic();
+    if (!p || !topic) return;
     const opening = ++fileOpenTurn;
-    if (d.here || el?.closest('[data-view="ws.files"]')) { pickFile(p); return; }
-    return fileRead(p, !!d.refresh).then(function (file) {
-      if (!file || opening !== fileOpenTurn || ui.topic()?.id !== current.id || ui.route().route !== 'chat') return;
-      if (file.preview) return previewShow(file.preview);
-      if (ui.viewOpen(FILES_VIEW_ID)) return pickFile(p);
-      ui.panel.openTab(fileKey(p));
-    });
+    cancelPreviewLocation();
+    if (here) {
+      delete filesState.locations[p];
+      pickFile(p, false);
+      return;
+    }
+    const file = await fileRead(p, !!refresh);
+    if (!file || opening !== fileOpenTurn || ui.topic()?.id !== topic.id || ui.route().route !== 'chat' || current?.() === false) return;
+    if (rendered) filesState.mode[p] = 'render';
+    if (initialUrl) filesState.locations[p] = initialUrl;
+    else delete filesState.locations[p];
+    if (ui.viewOpen(FILES_VIEW_ID)) pickFile(p, true);
+    else ui.panel.openTab(fileKey(p));
+    return file;
   };
-  actions.hlFilePickClose = function () { setFilesPick(''); filesState.filesCleared = true; ui.render(); };
-  actions.hlFileMode = function (d) { filesState.mode[d.p] = d.v; ui.render(); };
+  actions.hlFileBack = function () {
+    fileOpenTurn++;
+    cancelPreviewLocation();
+    setFilesPick(filesState.filesBack.pop());
+    ui.render();
+  };
+  actions.hlFilePickClose = function () {
+    fileOpenTurn++;
+    cancelPreviewLocation();
+    filesState.filesBack = [];
+    setFilesPick('');
+    filesState.filesCleared = true;
+    ui.render();
+  };
+  actions.hlFileMode = function (d) { cancelPreviewLocation(); filesState.mode[d.p] = d.v; ui.render(); };
   actions.hlFileReload = function (d) { fileRead(d.p, true); };
   actions.hlFileReveal = function (d) {
     const current = ui.topic();
-    if (current) return ui.request('POST', '/api/topics/' + encodeURIComponent(current.id) + '/reveal', parseKey(d.p)).catch(ui.fail);
+    if (current) return ui.request('POST', '/api/topics/' + encodeURIComponent(current.id) + '/reveal', fileParams(d.p)).catch(ui.fail);
   };
   actions.hlFileTreeAction = function (d, el) {
     const current = ensureTopic(), list = filesState.dirs[treeParent(d.k)];
@@ -588,16 +606,19 @@ export default function (ui) {
       const key = treeKey(root, path);
       return key ? [{ key, next: nextPath && treeKey(root, nextPath) }] : [];
     });
-    if (!changed.length) return false;
     const parents = new Set(changed.map(function (move) { return treeParent(move.key); }));
     const affected = function (key) {
       return changed.find(function (entry) { return key === entry.key || key.startsWith(entry.key + '/'); });
     };
     const relocate = function (key) {
       if (change.kind !== 'moved' && change.kind !== 'deleted') return;
+      if (key === change.resource || key.startsWith(change.resource + '/')) {
+        return change.nextResource ? change.nextResource + key.slice(change.resource.length) : '';
+      }
       const match = affected(key);
       if (match) return match.next ? match.next + key.slice(match.key.length) : '';
     };
+    if (!changed.length && !Object.keys(filesState.files).some((key) => relocate(key) !== undefined)) return false;
     for (const key of Object.keys(dirs)) {
       if (parents.has(key) || relocate(key) !== undefined || (change.kind === 'retention' && affected(key))) {
         delete dirs[key];
@@ -617,7 +638,9 @@ export default function (ui) {
       filesState.fileVer[key] = (filesState.fileVer[key] || 0) + 1;
       if (next && filesState.mode[key]) filesState.mode[next] = filesState.mode[key];
       delete filesState.mode[key];
+      delete filesState.locations[key];
     }
+    filesState.filesBack = filesState.filesBack.map((key) => relocate(key) ?? key).filter(Boolean);
     const nextPick = relocate(filesState.filesResume || filesState.filesPick);
     if (nextPick !== undefined) {
       if (filesState.filesResume) {
@@ -642,28 +665,39 @@ export default function (ui) {
     return true;
   }
 
-  function openAbsoluteFile(p, el) {
+  function openAbsoluteFile(p) {
     const current = ui.topic();
     if (!current) return;
-    const ownerId = ui.topicIdAtPath(p) || ui.topics().find(function (topic) { return topic.dir && p.startsWith(topic.dir + '/'); })?.id || current.id;
-    const locate = function () {
-      return ui.request('GET', '/api/topics/' + encodeURIComponent(ownerId) + '/locate?path=' + encodeURIComponent(p)).then(function (at) {
-        if (ui.topic()?.id === ownerId && ui.route().route === 'chat') {
-          return actions.hlFileOpen({ p: at.root + ':' + at.path }, el?.isConnected ? el : null);
-        }
-      }, ui.fail);
-    };
-    return ownerId === current.id ? locate() : ui.openTopic(ownerId, { after: locate });
+    const opening = ++fileOpenTurn;
+    return ui.request('GET', '/api/topics/' + encodeURIComponent(current.id) + '/locate?path=' + encodeURIComponent(p)).then(function (at) {
+      if (opening === fileOpenTurn && ui.topic()?.id === current.id && ui.route().route === 'chat') {
+        return actions.hlFileOpen({ p: at.root == null ? at.resource : at.root + ':' + at.path });
+      }
+    }, ui.fail);
   }
 
-  function openMarkdownPath(raw, el) {
+  function openMarkdownPath(raw) {
     if (!ui.topic() || !raw) return;
-    if (raw.startsWith('/p/')) return previewShow(raw);
+    const mounted = ui.parseFileMount(raw);
+    if (mounted) return actions.hlFileOpen({ p: mounted.resource });
     let p = String(raw).trim().replace(/^file:/i, '').replace(/^\/\/localhost\//i, '/').replace(/^\/{2,}/, '/').replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
     try { p = decodeURIComponent(p); } catch (_) {}
     if (!p) return;
-    if (p.startsWith('/')) return openAbsoluteFile(p, el);
-    return actions.hlFileOpen({ p: '0:' + p.replace(/^\.\//, '') }, el);
+    if (p.startsWith('/')) return openAbsoluteFile(p);
+    return actions.hlFileOpen({ p: '0:' + p.replace(/^\.\//, '') });
+  }
+
+  async function openResourceFile(source, open, opts) {
+    const p = source.resource, rendered = !!open.previewUrl;
+    let initialUrl = rendered ? undefined : open.initialUrl;
+    if (!rendered && opts.dispatched && (initialUrl || open.renderer !== 'html' && open.frame)) {
+      initialUrl = (initialUrl || open.url) + '#dispatched-open';
+    }
+    const file = await actions.hlFileOpen({ p, initialUrl, rendered, current: opts.current });
+    if (!file) return;
+    if (file.problem) return opts.unavailable(file.problem);
+    if (rendered) return openPreviewLocation(filesState.topic, source, fileFrameKey(p, filesState.topic), opts);
+    opts.after?.();
   }
 
   /* ── Web preview tabs ── */
@@ -680,33 +714,19 @@ export default function (ui) {
     if (!tab) return null;
     const page = tab.addresses[tab.at], frameKey = previewFrameKey(key, tab);
     return {
-      key, navigation: true,
+      key,
       inputId: key === PREVIEW_VIEW_ID ? 'hl-preview-url' : 'hl-' + key.replace(':', '-') + '-url',
       input: page?.input || '', src: page?.src || '', title: page?.input || ui.tc('hl.pdl.s233'),
       noBack: tab.at <= 0, noForward: tab.at >= tab.addresses.length - 1, empty: !page,
-      frameKey, documentTools: { frame: frameKey },
+      frameKey,
     };
   };
-
-  function previewAddress(input, topicId) {
-    const address = /^(?:localhost|127\.0\.0\.1|\[::1\]):\d+(?:[/?#]|$)/i.test(input) ? 'http://' + input : input;
-    if (/^[a-z][a-z0-9+.-]*:/i.test(address)) {
-      const parsed = URL.parse(address);
-      if (parsed && /^https?:$/.test(parsed.protocol)) return parsed.href;
-      return '';
-    }
-    const root = (filesState.topic === topicId && filesState.roots[1]?.root) || '0';
-    const prefix = input.startsWith('/p/') ? '/p/' : '/p/' + topicId + '/' + root + '/';
-    const pathname = prefix === '/p/' ? input : prefix + input.replace(/^\.?\//, '');
-    const mount = new URL(pathname, location.origin);
-    return mount.pathname.startsWith(prefix) ? mount.pathname + mount.search + mount.hash : '';
-  }
 
   function previewShow(input, key) {
     const current = ensureTopic(), value = String(input || '').trim();
     if (!current || !value) return;
     key ??= previewCurrent();
-    const tab = previewTab(key), src = previewAddress(value, current.id);
+    const tab = previewTab(key), src = ui.parsePreviewAddress(value)?.href;
     if (!src) return ui.toast(ui.tc('hl.preview.invalidAddress'));
     fileOpenTurn++;
     if (tab.addresses[tab.at]?.src !== src) {
@@ -734,7 +754,11 @@ export default function (ui) {
       after: function () { requestAnimationFrame(function () { ui.focusField('hl-' + key.replace(':', '-') + '-url'); }); },
     });
   };
-  actions.hlPreviewGo = function (d, el) { previewShow(el.value, d.key); };
+  actions.hlPreviewGo = function (d, el) {
+    const mounted = ui.parseFileMount(el.value.trim());
+    if (mounted) return actions.hlFileOpen({ p: mounted.resource });
+    return previewShow(el.value, d.key);
+  };
   actions.hlPreviewHistory = function (d) {
     const tab = previewTab(d.key), next = tab.at + d.step;
     if (!tab.addresses[next]) return;
@@ -750,9 +774,7 @@ export default function (ui) {
   actions.hlPreviewQuote = function (d) {
     const tab = previewTab(d.key), address = tab?.addresses[tab.at]?.src;
     if (!address) return;
-    const page = previewPages.get(previewFrame(previewFrameKey(d.key, tab)));
-    const url = page?.source?.url || new URL(address, location.origin).href;
-    ui.composeQuote({ kind: 'item', label: url, source: { url } });
+    ui.composeQuote({ kind: 'item', label: address, source: { url: address } });
   };
 
   function canOpenPath(path) {
@@ -799,20 +821,20 @@ export default function (ui) {
     openBrowser: function () {
       if (ui.viewVisible(FILES_VIEW_ID, 'panel')) ui.panel.openTab(FILES_VIEW_ID);
     },
-    openFile: function (d, el) { return actions.hlFileOpen(d, el); },
+    openFile: actions.hlFileOpen,
+    openResourceFile,
     openPath: openMarkdownPath,
     panelContent: function (f, a) { return f === 'file' && a && a.p ? fileKey(a.p) : null; },
     fileModel,
     readFile: fileRead,
     openPreview: previewShow,
-    openPreviewLocation,
     cancelPreviewLocation,
     readExternalSelection: previewReadSelection,
     clearExternalSelection: previewClearSelection,
     activePreviewPage: function () { return previewSelection; },
     previewDocument: function (frameKey) {
       const page = previewPages.get(previewFrame(frameKey));
-      return page?.source ? { page, context: page.source, placement: previewAdapter(page) } : undefined;
+      return page?.source ? { page, context: { ...page.source, topicId: page.topicId }, placement: previewAdapter(page) } : undefined;
     },
     documentTarget: function (path) {
       const current = ui.topic();
@@ -820,7 +842,7 @@ export default function (ui) {
       if (!current || !file?.resource || !file.capabilities?.annotatable) return undefined;
       return {
         topicId: current.id, resource: file.resource, path,
-        title: file.path.split('/').pop(), hasModes: file.renderer === 'markdown' || !!file.preview,
+        title: file.path.split('/').pop(), hasModes: file.renderer === 'markdown' || file.renderer === 'html',
       };
     },
     restoreDocumentMode: function (path, locator) {

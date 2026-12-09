@@ -251,12 +251,21 @@
    "blocks": [
     {
      "type": "toolbar",
-     "when": "!$.viewer",
+     "when": "$.toolbar",
      "items": [
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "left",
+       "label": "t:hl.files.previousFile",
+       "act": "plugin:works/hlFileBack",
+       "when": "$.canGoBack"
+      },
       {
        "type": "text",
        "variant": "meta",
-       "text": "$.path"
+       "text": "$.path",
+       "when": "!$.viewer"
       },
       {
        "type": "grow"
@@ -285,6 +294,7 @@
        "iconOnly": true,
        "icon": "more",
        "label": "t:hl.pdl.s132",
+       "when": "!$.viewer",
        "items": [
         {
          "label": "t:hl.pdl.s226",
@@ -321,9 +331,20 @@
      "when": "$.viewer"
     },
     {
-     "type": "view",
-     "id": "ws.preview",
-     "data": "$.preview",
+     "type": "component",
+     "use": "documentTools",
+     "props": "$.previewTools",
+     "when": "$.preview"
+    },
+    {
+     "type": "frame",
+     "src": "$.preview",
+     "key": "$.frameKey",
+     "tall": true,
+     "title": "$.path",
+     "on": {
+      "message": "pluginFrameMessage"
+     },
      "when": "$.preview"
     },
     {
@@ -361,7 +382,6 @@
    "blocks": [
     {
      "type": "toolbar",
-     "when": "$.navigation",
      "items": [
       {
        "type": "button",
@@ -447,12 +467,6 @@
      "type": "empty",
      "text": "t:hl.pdl.s066",
      "when": "!$.src"
-    },
-    {
-     "type": "component",
-     "use": "documentTools",
-     "props": "$.documentTools",
-     "when": "$.src"
     },
     {
      "type": "frame",

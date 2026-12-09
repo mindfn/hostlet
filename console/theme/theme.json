@@ -586,7 +586,7 @@
      "s001": " · 只读参考 · 原位置 ",
      "s002": " 暂不可用。",
      "s003": "15（默认）",
-     "s006": "http://localhost:5173 或项目目录里的 index.html",
+     "s006": "http://localhost:5173",
      "s008": "不再由这个主题自己定：跟随上级主题，上级也没说就用默认",
      "s009": "不带这个文件",
      "s010": "不引用了",
@@ -643,7 +643,7 @@
      "s063": "地址",
      "s064": "垃圾桶",
      "s065": "垃圾桶是空的。",
-     "s066": "填一个地址回车：本机开发服务器的地址，或者项目目录里一个网页的路径（比如 index.html）。在文件里打开一个 .html 也可以点眼睛送到这里。",
+     "s066": "输入本机开发服务的地址和端口，然后按回车。",
      "s067": "复制",
      "s068": "复制为新主题",
      "s069": "复制消息 ID",
@@ -688,7 +688,7 @@
      "s111": "批注",
      "s112": "找一找",
      "s113": "找主题",
-     "s114": "把项目目录里的网页或一个地址打开来看",
+     "s114": "预览本机开发服务",
      "s115": "查看 Hostlet 占用的空间，按类别清理暂存、缓存、日志，以及主题里的暂存、附件和其他文件。",
      "s116": "搜索对话或轨迹",
      "s117": "搜索消息",
@@ -1075,7 +1075,8 @@
      "revealOther": "在文件系统中打开",
      "binaryNotice": "这是一个二进制文件（{0}），不显示内容。",
      "tree": "目录",
-     "file": "正文"
+     "file": "正文",
+     "previousFile": "返回上一个文件"
     },
     "composer": {
      "label": "消息",
@@ -1554,7 +1555,7 @@
      "forward": "前进",
      "rendered": "预览",
      "source": "源码",
-     "invalidAddress": "请输入网页地址或项目里的文件路径。",
+     "invalidAddress": "请输入带端口的本机开发服务地址，例如 http://localhost:5173。",
      "quoteAddress": "引用当前地址"
     }
    }
@@ -2145,7 +2146,7 @@
      "s001": " · Read-only reference · Original path ",
      "s002": " is currently unavailable.",
      "s003": "15 (Default)",
-     "s006": "http://localhost:5173 or index.html in the project directory",
+     "s006": "http://localhost:5173",
      "s008": "Stop overriding on this topic: inherit from parent topic, or fall back to default",
      "s009": "Remove file",
      "s010": "Remove reference",
@@ -2202,7 +2203,7 @@
      "s063": "Address",
      "s064": "Trash",
      "s065": "Trash is empty.",
-     "s066": "Enter a local dev server URL or a relative HTML path (e.g. index.html) and press Enter. You can also send an .html file here from Files.",
+     "s066": "Enter a local development server address with its port, then press Enter.",
      "s067": "Copy",
      "s068": "Duplicate as new theme",
      "s069": "Copy message ID",
@@ -2247,7 +2248,7 @@
      "s111": "Annotations",
      "s112": "Search",
      "s113": "Find topics",
-     "s114": "Preview a local web page or dev server URL",
+     "s114": "Preview a local development server",
      "s115": "See how much space Hostlet uses and clean scratch, cache and logs, and topics' scratch, attachments and other files.",
      "s116": "Search messages or trajectory",
      "s117": "Search messages",
@@ -2634,7 +2635,8 @@
      "revealOther": "Open in file manager",
      "binaryNotice": "This is a binary file ({0}); preview is unavailable.",
      "tree": "Tree",
-     "file": "File"
+     "file": "File",
+     "previousFile": "Back to previous file"
     },
     "composer": {
      "label": "Message",
@@ -3113,7 +3115,7 @@
      "forward": "Go forward",
      "rendered": "Preview",
      "source": "Source",
-     "invalidAddress": "Enter a web address or a path inside the project.",
+     "invalidAddress": "Enter a local development server address with a port, such as http://localhost:5173.",
      "quoteAddress": "Quote current address"
     }
    }
