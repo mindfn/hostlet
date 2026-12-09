@@ -266,22 +266,6 @@
       "bare": true,
       "blocks": [
         {
-          "type": "toolbar",
-          "items": [
-            {
-              "type": "button",
-              "iconOnly": true,
-              "size": "xs",
-              "icon": "refresh",
-              "label": "t:keys.refreshQuota",
-              "act": "plugin:keys/refreshMemberQuota",
-              "args": { "id": "@id" },
-              "busy": "@quotaRefreshing",
-              "when": "@canRefresh"
-            }
-          ]
-        },
-        {
           "type": "component",
           "use": "hlQuotas",
           "props": "@quota",
