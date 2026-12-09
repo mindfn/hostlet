@@ -4661,6 +4661,86 @@ test('rendered and source HTML locators share the file opening path', async () =
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(routes)') as string), ['/works/view.html']);
 });
 
+test('directory-opened HTML preview is reused for annotation navigation', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    fixtureTopics([HL.topic]);
+    S.route = 'chat';
+    S.panel = 'chat';
+    hlEffectiveMain = () => 'files';
+    render = () => {};
+    ENGINE_PARTS.tabVisible = () => [];
+    const path = '0:artifacts/demo.html';
+    const resource = 'res:topic/top_here/artifacts/demo.html';
+    const src = '/p/top_here/0/artifacts/demo.html';
+    globalThis.testState = { path, resource, src, fileRequests: [], messages: [], afters: 0 };
+    let loadHandler;
+    document.addEventListener = (type, callback) => { if (type === 'load') loadHandler = callback; };
+    hlFetch = (_method, url) => {
+      if (url.endsWith('/roots')) return Promise.resolve([{ root: '0', name: '主题目录', dir: '/t' }]);
+      if (url.includes('/works/resource?')) return Promise.resolve({ resource, reveal: true, open: { url: '/works/view.html', frame: true, previewUrl: src } });
+      if (url.includes('/preview-source')) return Promise.resolve({ resource, path: src, title: 'demo.html' });
+      if (url.includes('/file?')) {
+        const q = new URL(url, location.origin).searchParams;
+        testState.fileRequests.push(q.get('resource') || q.get('root') + ':' + q.get('path'));
+        return Promise.resolve({ path: 'artifacts/demo.html', resource, kind: 'text', renderer: 'html', url: src });
+      }
+      return Promise.resolve([]);
+    };
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`
+    const messages = testState.messages;
+    const frameKey = 'file:top_here:' + testState.path + ':0';
+    const frame = {
+      src: new URL(testState.src, location.origin).href,
+      dataset: { frameKey },
+      isConnected: true,
+      closest: () => null,
+      getClientRects: () => [{}],
+      matches: (selector) => selector === 'iframe[data-frame-key]',
+      contentWindow: { postMessage(_message, _origin, transfer) { frame.port2 = transfer?.[0]; } },
+    };
+    document.querySelector = (selector) => selector.startsWith('iframe[data-frame-key=') ? frame : selector.startsWith('[data-document-frame=') ? {} : null;
+    document.querySelectorAll = () => [];
+    hlFrameVisible = () => true;
+    MessageChannel = function () {
+      const port1 = {
+        onmessage: null,
+        close() {},
+        postMessage(message) {
+          messages.push(message);
+          if (message.type === 'preview.goto') queueMicrotask(() => port1.onmessage?.({ data: { channel: 'hostlet-frame/v1', type: 'preview.located', id: message.id, found: true } }));
+        },
+      };
+      const port2 = { close() {}, postMessage() {} };
+      testState.channel = { port1, port2 };
+      return testState.channel;
+    };
+    testState.frame = frame;
+    testState.loadHandler = loadHandler;
+  `);
+  await nav.run(`A['plugin:works/hlFileOpen']({ p: testState.path, here: true }); VM['plugin:works/hlFiles'](); Promise.resolve()`);
+  await flushConsolePromises();
+  assert.equal(nav.run('JSON.stringify(testState.fileRequests)'), '["0:artifacts/demo.html"]');
+  nav.run(`
+    testState.loadHandler({ target: testState.frame });
+    testState.channel.port1.onmessage({ data: { channel: 'hostlet-frame/v1', type: 'preview.ready', ticket: 'ticket', href: testState.frame.src } });
+  `);
+  await flushConsolePromises();
+  await flushConsolePromises();
+  const locator = { text: 'Term', prefix: 'A ', suffix: ' B' };
+  await nav.run(`hlOpenSelectionSource('top_here', { resource: testState.resource, locator: ${JSON.stringify(locator)} }, { after: () => testState.afters++ })`);
+  await flushConsolePromises();
+  const gotos = JSON.parse(nav.run(`JSON.stringify(testState.messages.filter(m => m.type === 'preview.goto'))`) as string);
+  assert.deepEqual(gotos.map((message: { locator: unknown }) => message.locator), [locator]);
+  assert.equal(nav.run('testState.afters'), 1);
+  assert.equal(nav.run('JSON.stringify(testState.fileRequests)'), '["0:artifacts/demo.html"]');
+  const file = JSON.parse(nav.run(`JSON.stringify((() => { const file = VM['plugin:works/hlFiles']().file; return { key: file.key, frameKey: file.frameKey, canGoBack: file.canGoBack }; })())`) as string);
+  assert.deepEqual(file, { key: '0:artifacts/demo.html', frameKey: 'file:top_here:0:artifacts/demo.html:0', canGoBack: false });
+});
+
 test('plugin resource openers keep their route and stale plugin loads cannot overtake HTML preview navigation', async () => {
   const nav = consoleNav(true);
   const pluginSource = { resource: 'res:dataset/top_here/ds_9' };

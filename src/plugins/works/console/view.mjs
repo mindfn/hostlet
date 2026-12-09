@@ -224,7 +224,7 @@ export default function (ui) {
     previewLocationSerial++;
     takePendingPreview();
   }
-  function openPreviewLocation(topicId, source, key, { after, unavailable, current }) {
+  function openPreviewLocation(topicId, source, key, { after, unavailable, current }, page = previewPages.get(previewFrame(key))) {
     const serial = previewLocationSerial;
     const finish = (found) => {
       if (serial !== previewLocationSerial || !current()) return;
@@ -232,7 +232,6 @@ export default function (ui) {
       else if (source.locator?.text) return ui.documents.openSource(topicId, { ...source, locator: { ...source.locator, view: 'source' } }, { after, unavailable });
       else unavailable(ui.tc('hl.selection.noSelection'));
     };
-    const page = previewPages.get(previewFrame(key));
     if (page?.source) return Promise.resolve(page.source.resource === source.resource && previewGoto(page, source.locator)).then(finish);
     const timer = setTimeout(() => { takePendingPreview(); finish(false); }, 5000);
     pendingPreview = { key, timer, finish, resource: source.resource, locator: source.locator };
@@ -683,6 +682,10 @@ export default function (ui) {
 
   async function openResourceFile(source, open, opts) {
     const p = source.resource, rendered = !!open.previewUrl;
+    if (rendered) {
+      const page = Array.from(previewPages.values()).find((page) => page.source?.resource === p && previewCurrentPage(page));
+      if (page) return openPreviewLocation(page.topicId, source, page.frame.dataset.frameKey, opts, page);
+    }
     let initialUrl = rendered ? undefined : open.initialUrl;
     if (!rendered && opts.dispatched && (initialUrl || open.renderer !== 'html' && open.frame)) {
       initialUrl = (initialUrl || open.url) + '#dispatched-open';
