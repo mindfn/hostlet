@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { statSync, writeFileSync } from 'node:fs';
-import { request } from 'node:http';
-import { connect } from 'node:net';
+import { chmodSync, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpServer, request } from 'node:http';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import type { McpServer } from '../src/core/types.ts';
 import { testDirectory, testHost } from './helpers.ts';
+
+const BRIDGE = fileURLToPath(new URL('../bin/hostlet-mcp.js', import.meta.url));
 
 // One short path: a Unix socket path has to stay under ~100 bytes.
 const socketIn = (dir: string) => join(dir, 'h.sock');
@@ -77,7 +79,7 @@ test('a host on a local socket opens no TCP port, answers only as `app`, and giv
   bridge.stdin!.end();
 });
 
-test('a stale socket file is replaced, a live one is refused, and a plain file is never removed', { skip: process.platform === 'win32' }, async (suite) => {
+test('the host never removes what is at its socket path and needs a private absolute place for it', { skip: process.platform === 'win32' }, async (suite) => {
   const dir = testDirectory('sock-');
   const socket = socketIn(dir);
   const previous = process.env.HOSTLET_LISTEN;
@@ -85,23 +87,69 @@ test('a stale socket file is replaced, a live one is refused, and a plain file i
   process.env.HOSTLET_LISTEN = socket;
 
   const first = await testHost();
-  assert.equal(statSync(socket).isSocket(), true);
-  await assert.rejects(testHost(), /already in use/);
+  await assert.rejects(testHost(), /already exists/);
   await first.close();
 
-  // A socket file left behind by a host that did not stop (no listener now).
+  // A socket file left behind by a process that was killed: refused and kept, the shell that chose the path clears it.
   const killed = spawn(process.execPath, ['-e', `require('node:net').createServer().listen(${JSON.stringify(socket)}, () => process.kill(process.pid, 'SIGKILL'))`]);
   await new Promise((resolve) => killed.once('exit', resolve));
+  await assert.rejects(testHost(), /already exists/);
   assert.equal(statSync(socket).isSocket(), true);
-  const second = await testHost();
-  suite.after(() => second.close().catch(() => {}));
-  const reached = await new Promise<boolean>((resolve) => { const c = connect(socket); c.once('connect', () => { c.destroy(); resolve(true); }); c.once('error', () => resolve(false)); });
-  assert.equal(reached, true);
-  await second.close();
 
   const plain = join(dir, 'plain');
   writeFileSync(plain, 'keep me');
   process.env.HOSTLET_LISTEN = plain;
-  await assert.rejects(testHost());
+  await assert.rejects(testHost(), /already exists/);
   assert.equal(statSync(plain).isFile(), true);
+
+  process.env.HOSTLET_LISTEN = 'relative.sock';
+  await assert.rejects(testHost(), /absolute path/);
+  const open = join(dir, 'open');
+  mkdirSync(open, { mode: 0o755 });
+  chmodSync(open, 0o755);
+  process.env.HOSTLET_LISTEN = join(open, 'h.sock');
+  await assert.rejects(testHost(), /0700/);
+  assert.equal(existsSync(join(open, 'h.sock')), false);
+});
+
+test('an `/api/` change is held to the host Origin however its path is spelled', async (suite) => {
+  const t = await testHost();
+  suite.after(() => t.close().catch(() => {}));
+  const url = t.host.runtime.get('entry').url;
+  for (const path of ['/api/topics', '//api/topics', '/api//topics']) {
+    const res = await fetch(url + path, { method: 'POST', headers: { 'content-type': 'application/json', origin: 'https://elsewhere.example' }, body: '{"title":"x"}' });
+    assert.ok(res.status === 403 || res.status === 404, `${path}: ${res.status}`);
+  }
+  assert.equal(t.topics.list().filter((one) => one.title === 'x').length, 0);
+});
+
+test('the stdio bridge answers every request and flushes large answers before it leaves', { skip: process.platform === 'win32' }, async (suite) => {
+  const dir = testDirectory('sock-');
+  const socket = socketIn(dir);
+  const big = 'x'.repeat(1024 * 1024);
+  const fake = createHttpServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const message = JSON.parse(body);
+      if (message.method === 'empty') return void res.writeHead(503).end();
+      if (message.method === 'ok-empty') return void res.writeHead(200).end();
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { big } }));
+    });
+  });
+  await new Promise<void>((resolve) => fake.listen({ path: socket }, resolve));
+  suite.after(() => { fake.close(); });
+
+  const bridge = spawn(process.execPath, [BRIDGE, 'hostlet'], { env: { ...process.env, HOSTLET_LISTEN: socket, HOSTLET_MCP_TOKEN: 't' }, stdio: ['pipe', 'pipe', 'inherit'] });
+  const chunks: Buffer[] = [];
+  bridge.stdout!.on('data', (chunk: Buffer) => chunks.push(chunk));
+  const exited = new Promise((resolve) => bridge.once('exit', resolve));
+  for (const [id, method] of [[1, 'empty'], [2, 'ok-empty'], [3, 'big']] as const) bridge.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id, method })}\n`);
+  bridge.stdin!.end();
+  assert.equal(await exited, 0);
+  const answers = Buffer.concat(chunks).toString('utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const byId = new Map(answers.map((one) => [one.id, one]));
+  assert.match(byId.get(1)?.error?.message ?? '', /HTTP 503/);
+  assert.match(byId.get(2)?.error?.message ?? '', /empty answer/);
+  assert.equal(byId.get(3)?.result?.big.length, big.length);
 });

@@ -46,15 +46,17 @@ lines.on('line', (line) => {
   try { message = JSON.parse(line); }
   catch { return write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }); }
   const job = post(line).then(({ status, text }) => {
-    if (status === 202 || !text.trim()) return;
     if (status < 200 || status >= 300) {
       let error = `HTTP ${status}`;
       try { error = JSON.parse(text).error ?? error; } catch { /* not JSON */ }
       return fail(message, error);
     }
+    // Accepted notifications have no answer; a request that got none is still answered, with an error.
+    if (!text.trim()) return fail(message, `empty answer from hostlet (HTTP ${status})`);
     write(JSON.parse(text)); // one line per message, whatever the host's formatting
   }, (error) => fail(message, `hostlet is not reachable: ${error.message}`)).catch((error) => fail(message, `bad answer from hostlet: ${error.message}`));
   pending.add(job);
   void job.finally(() => pending.delete(job));
 });
-lines.on('close', () => { void Promise.allSettled([...pending]).then(() => process.exit(0)); });
+// Leave only after every answer is out: the write callback runs once everything queued before it has been flushed.
+lines.on('close', () => { void Promise.allSettled([...pending]).then(() => process.stdout.write('', () => process.exit(0))); });
