@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -42,14 +42,18 @@ test('a worktree made at the target while it is measured for removal is kept', a
   mkdirSync(target, { recursive: true });
   const [listed] = await cleanupCandidates(topic, policy());
   assert.equal(listed?.file, target);
+  // Compare Git's own listing before and after rather than a path spelling (Git for Windows writes `/`).
+  let registered = '';
   during = { path: target, run: () => {
     git(repo, 'worktree', 'add', '-qb', 'late', target);
     git(repo, 'worktree', 'lock', target);
     writeFileSync(join(target, 'a.txt'), 'draft');
+    registered = git(repo, 'worktree', 'list', '--porcelain');
   } };
   assert.equal(await removeVerifiedTarget(topic, listed!, policy()), undefined);
-  assert.ok(existsSync(join(target, 'a.txt')));
-  assert.ok(git(repo, 'worktree', 'list', '--porcelain').includes(`worktree ${target}\n`));
+  assert.notEqual(registered, '');
+  assert.equal(git(repo, 'worktree', 'list', '--porcelain'), registered);
+  assert.equal(readFileSync(join(target, 'a.txt'), 'utf8'), 'draft');
   git(repo, 'worktree', 'unlock', target);
 });
 
@@ -70,5 +74,6 @@ test('a target whose parent becomes a repository while it is measured for remova
     writeFileSync(file, 'draft');
   } };
   assert.equal(await removeVerifiedTarget(topic, listed!, retain), undefined);
-  assert.equal(existsSync(file) && existsSync(join(parent, '.git')), true);
+  assert.ok(existsSync(join(parent, '.git')));
+  assert.equal(readFileSync(file, 'utf8'), 'draft');
 });
