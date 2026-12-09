@@ -230,6 +230,28 @@ const mdTokens = new RegExp([
   '(?<marker>\\*{1,3}|(?<!\\w)_{1,3})(?=\\S)(?<emphasis>.+?)(?<=\\S)\\k<marker>',
 ].join('|'), 'g');
 const mdTokensInLink = /\\(?<escaped>[\\`*_[\]<>|$])|(?<ticks>`+)(?<code>[^`]+)\k<ticks>|(?<![\w$])\$(?<formula>[^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])|(?<lineBreak><br[ \t]*\/?>)|(?<marker>\*{1,3}|(?<!\w)_{1,3})(?=\S)(?<emphasis>.+?)(?<=\S)\k<marker>/g;
+let mdItemRoutes = new Set(['plugins', 'system']);
+function mdItemRoutesFromIndex(index) {
+  const routes = new Set(['plugins', 'system']);
+  for (const frag of Object.values(index || {})) {
+    for (const view of Object.values(frag?.views || {})) {
+      if (view?.route && view?.item) routes.add(view.route);
+    }
+  }
+  return routes;
+}
+function mdBareAllowed(addr) {
+  if (!addr.startsWith('#')) return true;
+  const target = addr.slice(1);
+  if (/^chat-[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?$/.test(target)) return true;
+  const match = /^([a-z][a-z0-9_-]*)\/([^/?#\s]+)$/.exec(target);
+  return !!match && mdItemRoutes.has(match[1]);
+}
+const mdResourceKinds = new Map([
+  ['topic', { lineSuffix: true, topicId: (owner) => owner, label: (path, line) => path + line }],
+  ['ref', { lineSuffix: true, topicId: () => topic, label: (path, line) => path + line }],
+  ['work', { singleSegment: true, topicId: (owner) => owner, label: () => '' }],
+]);
 const mdItem = /^( {0,3})([-+*]|\d{1,9}[.)])([ \t]+)(.*)$/;
 const mdQuote = /^ {0,3}> ?/;
 const mdRule = /^ {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})$/;
@@ -285,23 +307,8 @@ function mdRelativeFile(address, resource) {
 }
 
 function mdResourceLink(address) {
-  const line = /^res:(?:topic|ref)\//.test(address) ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(address)?.[0] || '' : '';
-  const raw = line ? address.slice(0, -line.length) : address;
-  const [kind, id, ...rest] = raw.split('/');
-  if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return;
-  if (!id || !/^[\w-]+$/.test(id) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return;
-  let parts;
-  try {
-    parts = rest.map(decodeURIComponent);
-    if (parts.some((part) => !part || /[/\\\0]/.test(part) || part === '.' || part === '..')) return;
-  } catch { return; } // Malformed path escaping in the Markdown source.
-  const topicId = kind === 'res:ref' ? topic : id;
-  if (!topicId) return;
-  return {
-    topicId,
-    resource: [kind, id, ...parts.map(encodeURIComponent)].join('/'),
-    label: kind === 'res:work' ? '' : parts.join('/') + line,
-  };
+  const parsed = mdParseResourceUri(address, mdResourceKinds);
+  return parsed?.topicId ? parsed : undefined;
 }
 
 function mdLink(parent, token, view) {
@@ -310,7 +317,7 @@ function mdLink(parent, token, view) {
   const path = image ? address : address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
   const relative = path && !/^(?:[a-z][a-z\d+.-]*:|[/\\#~])/i.test(path);
   let url, file;
-  if (!image && /^res:(?:topic|ref|work)\//.test(address)) file = mdResourceLink(address);
+  if (!image && /^res:[a-z][a-z0-9_-]*\//i.test(address)) file = mdResourceLink(address);
   else if (!relative) url = URL.parse(address, location.href);
   else if (image) url = mdRelativeImage(address, view.url);
   else file = mdRelativeFile(path, view.resource);
@@ -379,7 +386,7 @@ function mdInline(parent, text, view, inLink = false) {
     else if (href) mdLink(parent, token, view);
     else if (bare) {
       const addr = mdTrimBareLink(bare);
-      if (addr) {
+      if (addr && mdBareAllowed(addr)) {
         mdLink(parent, { 0: addr, groups: { image: '', label: addr, href: addr } }, view);
         if (addr.length < bare.length) parent.append(bare.slice(addr.length));
       } else {
@@ -703,7 +710,11 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
   if (renderer === 'commit') element(stage, 'pre', (await (await fetch(content)).json()).text);
   else if (renderer === 'note') element(stage, 'pre', view.text);
   else if (renderer === 'markdown') {
-    const text = await (await fetch(content)).text();
+    const [text, index] = await Promise.all([
+      (await fetch(content)).text(),
+      readDocumentIndex().catch(() => ({})),
+    ]);
+    mdItemRoutes = mdItemRoutesFromIndex(index);
     const article = element(stage, 'article');
     article.className = 'markdown';
     mdBlocks(article, text.split(/\r\n?|\n/), view);

@@ -34,27 +34,23 @@ MD_REF.anchor = function (href) {
   const a = href.slice(1);
   return { act: 'hlGo', args: { a: a }, tip: a.includes('?source=') ? tc('hl.msg.jumpSourceTip') : '' };
 };
-/* Canonical resource links (res:topic/..., res:ref/..., res:work/...) open in the workbench viewer via selection source navigation. */
+/* Bare navigation anchors auto-link #chat-<topic>[/<msg>] and any registered item route #<route>/<id>. */
+MD_REF.bareAnchor = function (href) {
+  const addr = String(href || '').slice(1);
+  if (/^chat-[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)?$/.test(addr)) return true;
+  const match = /^([a-z][a-z0-9_-]*)\/([^/?#\s]+)$/.exec(addr);
+  if (!match) return false;
+  const route = match[1];
+  return !!(PLUG_ROUTES.get(route)?.item || PDL_PAGES[route]?.routeItem || route === 'plugins');
+};
+/* Canonical resource URIs (res:<kind>/<owner>/<path>) parse generically and dispatch through extensible kind handlers. */
+const HL_RESOURCE_KINDS = new Map([
+  ['topic', { lineSuffix: true, topicId: function (owner) { return owner; }, label: function (path, line) { return path + line; } }],
+  ['ref', { lineSuffix: true, topicId: function () { return HL.topic?.id || ''; }, label: function (path, line) { return path + line; } }],
+  ['work', { singleSegment: true, topicId: function (owner) { return owner; }, label: function () { return ''; } }],
+]);
 function hlParseResourceLink(href) {
-  const line = /^res:(?:topic|ref)\//.test(href) ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(href)?.[0] || '' : '';
-  const raw = line ? href.slice(0, -line.length) : href;
-  const parts = raw.split('/'), kind = parts[0], owner = parts[1], rest = parts.slice(2);
-  if (kind !== 'res:topic' && kind !== 'res:ref' && kind !== 'res:work') return null;
-  if (!owner || !/^[\w-]+$/.test(owner) || !rest.length || (kind === 'res:work' && rest.length !== 1)) return null;
-  let decoded;
-  try {
-    decoded = rest.map(decodeURIComponent);
-    if (decoded.some(function (part) { return !part || /[/\\\0]/.test(part) || part === '.' || part === '..'; })) return null;
-  } catch (e) { return null; }
-  const resource = [kind, owner].concat(decoded.map(encodeURIComponent)).join('/');
-  const path = decoded.join('/');
-  return {
-    kind: kind.slice(4),
-    topicId: kind === 'res:ref' ? (HL.topic?.id || '') : owner,
-    path: path,
-    label: kind === 'res:work' ? '' : path + line,
-    resource: resource,
-  };
+  return mdParseResourceUri(href, HL_RESOURCE_KINDS);
 }
 MD_REF.link = function (href) {
   const parsed = hlParseResourceLink(href);

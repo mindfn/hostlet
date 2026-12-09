@@ -4,8 +4,9 @@ function mdEscape(text) {
   return text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 }
 function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
-/* Canonical bare links shared by console and document viewer: #chat-<topic>, #chat-<topic>/<msg>, #plans/<plan>, res:(topic|ref|work)/..., and http(s)://... */
-const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?|plans/[A-Za-z0-9_-]+)|(?<![A-Za-z0-9_/:])(?:https?://|res:(?:topic|ref|work)/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
+/* Canonical bare links shared by console and document viewer:
+   #chat-<topic>, #chat-<topic>/<msg>, #<route>/<item>, res:<kind>/<owner>/<path>, and http(s)://... */
+const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?|[a-z][a-z0-9_-]*/[A-Za-z0-9_%~.-]+)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
 const MD_BARE_LINK_RE = new RegExp(MD_BARE_LINK_SOURCE, 'g');
 
 function mdTrimBareLink(raw) {
@@ -28,6 +29,33 @@ function mdTrimBareLink(raw) {
   return value;
 }
 
+/* Parse canonical resource URIs (res:<kind>/<owner>/<path>) through caller-provided kind handlers. */
+function mdParseResourceUri(href, kinds) {
+  const head = /^res:([a-z][a-z0-9_-]*)\/([\w-]+)\/(.+)$/.exec(href);
+  if (!head) return null;
+  const kind = head[1], owner = head[2], handler = kinds && kinds.get(kind);
+  if (!handler) return null;
+  const line = handler.lineSuffix ? /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/.exec(head[3])?.[0] || '' : '';
+  const tail = line ? head[3].slice(0, -line.length) : head[3];
+  const rest = tail.split('/');
+  if (!rest.length || (handler.singleSegment && rest.length !== 1)) return null;
+  let decoded;
+  try {
+    decoded = rest.map(decodeURIComponent);
+    if (decoded.some(function (part) { return !part || /[/\\\0]/.test(part) || part === '.' || part === '..'; })) return null;
+  } catch (e) { return null; }
+  const path = decoded.join('/');
+  const topicId = handler.topicId(owner);
+  return {
+    kind: kind,
+    owner: owner,
+    topicId: topicId,
+    path: path,
+    label: handler.label ? handler.label(path, line, owner) : '',
+    resource: ['res:' + kind, owner].concat(decoded.map(encodeURIComponent)).join('/'),
+  };
+}
+
 function mdAutoLinks(s, ph, keep, render) {
   const expand = function (x) { return x.replace(/\u0000(\d+)\u0000/g, function (_, idx) { return keep[+idx]; }); };
   const parts = s.split(/(\u0000\d+\u0000)/);
@@ -43,7 +71,7 @@ function mdAutoLinks(s, ph, keep, render) {
     return part.replace(MD_BARE_LINK_RE, function (raw) {
       const addr = mdTrimBareLink(raw);
       if (!addr) return raw;
-      const link = render(addr, addr, ph, keep);
+      const link = render(addr, addr, ph, keep, true);
       if (!link) return raw;
       return ph(expand(link)) + raw.slice(addr.length);
     });

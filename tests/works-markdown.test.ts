@@ -33,10 +33,15 @@ class Element {
   }
 }
 
-function markdown(source: string, view: Pick<ResourceView, 'resource' | 'url'> = { resource: topicResource('top_reader', 'chapter.md') }, standalone = true) {
+function markdown(
+  source: string,
+  view: Pick<ResourceView, 'resource' | 'url'> = { resource: topicResource('top_reader', 'chapter.md') },
+  standalone = true,
+  pdlIndex: Record<string, { views?: Record<string, { route?: string; item?: boolean }> }> = { plans: { views: { plans: { route: 'plans', item: true } } } },
+) {
   const messages: unknown[] = [], root = new Element('article');
-  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nmdBlocks(root, source.split("\\n"), view);', {
-    root, source, view, URL, URLSearchParams,
+  runInNewContext(markdownText + '\n' + referenceLabels + '\n' + parser + '\nmdItemRoutes = mdItemRoutesFromIndex(pdlIndex);\nmdBlocks(root, source.split("\\n"), view);', {
+    root, source, view, pdlIndex, URL, URLSearchParams,
     topic: 'top_reader', location: new URL('/works/view.html?topic=top_reader', origin),
     standalone, canQuote: true, document: { createElement: (tag: string) => new Element(tag) },
     window: { parent: { postMessage: (message: unknown) => messages.push(JSON.parse(JSON.stringify(message))) } },
@@ -186,31 +191,37 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const topicDoc = 'res:topic/top_docs/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L12';
   const refDoc = refResource('ref_docs', 'guide/索引.md');
   const workDoc = workResource('top_docs', 'wrk_42');
+  const pdlIndex = {
+    plans: { views: { plans: { route: 'plans', item: true } } },
+    riga: { views: { riga: { route: 'riga', item: true } } },
+  };
   const { root } = markdown([
-    `详见（#chat-top_alpha）、#chat-top_alpha/msg_beta、#plans/plan_gamma，以及 ${topicDoc}、${refDoc}、${workDoc}。`,
+    `详见（#chat-top_alpha）、#chat-top_alpha/msg_beta、#plans/plan_gamma、#riga/item-9，以及 ${topicDoc}、${refDoc}、${workDoc}。`,
     '外链 (https://example.test/a_(b)?x=1&y=2). 以及 [自定义 #chat-top_alpha](https://example.test/custom)。',
-    '字面量：`#chat-top_alpha` `res:topic/top_docs/summary.md` `https://example.test/code` 与非法 res:topic/top_docs/../secret.md。',
-  ].join('\n\n'));
+    '字面量：`#chat-top_alpha` `res:topic/top_docs/summary.md` `https://example.test/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_docs/../secret.md、res:other/top_docs/a.md。',
+  ].join('\n\n'), undefined, true, pdlIndex);
 
   const links = root.find('a');
-  assert.equal(links.length, 8);
+  assert.equal(links.length, 9);
   assert.equal(links[0]!.href, '/#chat-top_alpha');
   assert.equal(links[0]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
   assert.equal(links[1]!.href, '/#chat-top_alpha/msg_beta');
   assert.equal(links[1]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha/msg_beta');
   assert.equal(links[2]!.href, '/#plans/plan_gamma');
   assert.equal(links[2]!.find('span')[0]?.dataset.referenceLabel, 'plans/plan_gamma');
-  assert.equal(links[3]!.textContent, 'artifacts/rfc-控制台.md#L12');
-  assert.equal(links[4]!.textContent, 'guide/索引.md');
-  assert.equal(links[5]!.find('span')[0]?.dataset.referenceLabel, workDoc);
-  assert.equal(links[6]!.href, 'https://example.test/a_(b)?x=1&y=2');
-  assert.equal(links[6]!.target, '_blank');
-  assert.equal(links[6]!.rel, 'noopener noreferrer');
-  assert.equal(links[7]!.href, 'https://example.test/custom');
-  assert.equal(links[7]!.find('a').length, 1, 'must not nest bare links inside explicit link labels');
+  assert.equal(links[3]!.href, '/#riga/item-9');
+  assert.equal(links[3]!.find('span')[0]?.dataset.referenceLabel, 'riga/item-9');
+  assert.equal(links[4]!.textContent, 'artifacts/rfc-控制台.md#L12');
+  assert.equal(links[5]!.textContent, 'guide/索引.md');
+  assert.equal(links[6]!.find('span')[0]?.dataset.referenceLabel, workDoc);
+  assert.equal(links[7]!.href, 'https://example.test/a_(b)?x=1&y=2');
+  assert.equal(links[7]!.target, '_blank');
+  assert.equal(links[7]!.rel, 'noopener noreferrer');
+  assert.equal(links[8]!.href, 'https://example.test/custom');
+  assert.equal(links[8]!.find('a').length, 1, 'must not nest bare links inside explicit link labels');
 
   const p0Text = root.find('p')[0]!.children.filter((c) => typeof c === 'string').join('');
-  assert.equal(p0Text, '详见（）、、，以及 、、。');
+  assert.equal(p0Text, '详见（）、、、，以及 、、。');
   const p1Text = root.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
   assert.equal(p1Text, '外链 (). 以及 。');
   assert.deepEqual(root.find('code').map((c) => c.textContent), [
@@ -219,5 +230,5 @@ test('Markdown auto-links bare canonical references and external URLs while keep
     'https://example.test/code',
   ]);
   const p2Text = root.find('p')[2]!.children.filter((c) => typeof c === 'string').join('');
-  assert.match(p2Text, /res:topic\/top_docs\/\.\.\/secret\.md/);
+  assert.match(p2Text, /普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_docs\/\.\.\/secret\.md、res:other\/top_docs\/a\.md。/);
 });

@@ -15268,19 +15268,23 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
     defineI18n('zh', { host: { reference: { open: '查看引用' } } });
     WHO_DATA.members = [{ id: 'mem_pollux', name: 'Pollux', handle: 'pollux', color: '#4c7ef3' }];
     HL.topic = { id: 'top_here' };
+    PLUG_ROUTES.set('plans', { plugin: 'plans', space: 'workspace', item: true, panel: 'plans' });
+    PLUG_ROUTES.set('riga', { plugin: 'riga', space: 'workspace', item: true, panel: '' });
   `);
   const show = (md: string) => nav.run('mdHtml(' + JSON.stringify(md) + ')') as string;
 
   const bare = show([
-    '详见（#chat-top_1）、#chat-top_1/msg_2、#plans/plan_3，以及 res:topic/top_1/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L10、res:ref/ref_docs/guide/索引.md、res:work/top_1/wrk_42。',
+    '详见（#chat-top_1）、#chat-top_1/msg_2、#plans/plan_3、#riga/abc-9、#plugins/github，以及 res:topic/top_1/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L10、res:ref/ref_docs/guide/索引.md、res:work/top_1/wrk_42。',
     '加粗 **#chat-top_1** 与外链 (https://example.com/_a_(b)/@pollux?x=1&y=2). 以及 <https://example.org/angle> 和 **https://example.net/bold**。',
     '自定义 [控制台](#chat-top_1) [RFC 文档](res:topic/top_1/artifacts/rfc.md) [含 #chat-top_1 和 https://example.com](#plans/plan_3)。',
-    '字面量 `#chat-top_1` `#plans/plan_3` `res:topic/top_1/summary.md` `https://example.com/code` 与非法 res:topic/top_1/../secret.md。',
+    '字面量 `#chat-top_1` `#plans/plan_3` `res:topic/top_1/summary.md` `https://example.com/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_1/../secret.md、res:other/top_1/a.md。',
   ].join('\n'));
 
   assert.match(bare, /详见（<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a>）、/);
   assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1\/msg_2" data-act="hlGo" data-a="chat-top_1\/msg_2"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1\/msg_2">查看引用<\/span><\/a>、/);
-  assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*><span data-own="reference-label" data-reference-label="plans\/plan_3">查看引用<\/span><\/a>，/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*><span data-own="reference-label" data-reference-label="plans\/plan_3">查看引用<\/span><\/a>、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#riga\/abc-9" data-act="hlGo" data-a="riga\/abc-9"[^>]*><span data-own="reference-label" data-reference-label="riga\/abc-9">查看引用<\/span><\/a>、/);
+  assert.match(bare, /<a class="pdl-inline-link" href="#plugins\/github" data-act="hlGo" data-a="plugins\/github"[^>]*><span data-own="reference-label" data-reference-label="plugins\/github">查看引用<\/span><\/a>，/);
   assert.match(bare, /data-tip="artifacts\/rfc-控制台\.md">artifacts\/rfc-控制台\.md#L10<\/a>、/);
   assert.match(bare, /data-tip="guide\/索引\.md">guide\/索引\.md<\/a>、/);
   assert.match(bare, /<span data-own="reference-label" data-reference-label="res:work\/top_1\/wrk_42">查看引用<\/span><\/a>。/);
@@ -15292,8 +15296,17 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*>控制台<\/a>/);
   assert.match(bare, />RFC 文档<\/a>/);
   assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*>含 #chat-top_1 和 https:\/\/example\.com<\/a>/, 'must not create nested links inside explicit link labels');
-  assert.match(bare, /<code>#chat-top_1<\/code> <code>#plans\/plan_3<\/code> <code>res:topic\/top_1\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>/);
-  assert.match(bare, /与非法 res:topic\/top_1\/\.\.\/secret\.md。/);
+  assert.match(bare, /<code>#chat-top_1<\/code> <code>#plans\/plan_3<\/code> <code>res:topic\/top_1\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>、普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_1\/\.\.\/secret\.md、res:other\/top_1\/a\.md。/);
+
+  // Removing a plugin route stops bare auto-linking for that route, and registering a new resource kind enables it without parser edits.
+  nav.run(`
+    PLUG_ROUTES.delete('riga');
+    HL_RESOURCE_KINDS.set('dataset', { topicId: (owner) => owner, label: (path) => 'ds:' + path });
+  `);
+  const extHtml = show('旧路由 #riga/abc-9 与新资源 res:dataset/top_1/eval/v1.json。');
+  assert.doesNotMatch(extHtml, /href="#riga\/abc-9"/);
+  assert.match(extHtml, /旧路由 #riga\/abc-9 与新资源 <a class="pdl-inline-link"[^>]*>ds:eval\/v1\.json<\/a>。/);
+  nav.run("HL_RESOURCE_KINDS.delete('dataset');");
 
   // External excerpts auto-link bare http(s) URLs with plain mdWebLink (no md-ext) and keep internal refs inert.
   const excerptHtml = nav.run(`PDL_COMPONENTS.messageExcerpt({

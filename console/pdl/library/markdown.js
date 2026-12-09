@@ -60,7 +60,7 @@ function mdLinkTarget(u) {
   return null;
 }
 
-function mdConsoleLink(url, tx, ph, keep) {
+function mdConsoleLink(url, tx, ph, keep, bare) {
   const t = mdLinkTarget(url.replace(/&amp;/g, '&'));
   if (!t) {
     const custom = MD_REF.link ? MD_REF.link(mdUnesc(url)) : null;
@@ -76,6 +76,7 @@ function mdConsoleLink(url, tx, ph, keep) {
       ? ph('<a class="pdl-inline-link" href="' + h(custom.href) + '"' + attrs + '>') + label + ph('</a>')
       : ph('<button type="button" class="pdl-inline-link"' + attrs + '>') + label + ph('</button>');
   }
+  if (bare && t.k === 'anchor' && MD_REF.bareAnchor && !MD_REF.bareAnchor(mdUnesc(t.v))) return '';
   const chip = mdRef(url);
   if (chip) return ph(chip);
   let label = tx;
