@@ -23,6 +23,8 @@ const pending = new Map<string, (result: any) => void>();
 let nextPermission = 0;
 const argv = process.argv.slice(2);
 const isAgy = argv.includes('--fixture-agy');
+// Like dsh: greets with only sessionCapabilities.resume and has no session/load.
+const resumeOnly = argv.includes('--fixture-resume-only');
 const logOptions = argv.flatMap((arg, index) => {
   const flag = /^(--log-file|--cli_log_file)(?:=(.*))?$/.exec(arg);
   return flag ? [flag[2] ?? argv[index + 1]!] : [];
@@ -163,6 +165,7 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
         }
       }
     }
+    if (resumeOnly) return { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { list: {}, resume: {} } } };
     return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { list: {} } } };
   },
   'session/new'({ cwd }) {
@@ -180,6 +183,7 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
     return { sessionId };
   },
   'session/load'({ sessionId, cwd }) {
+    if (resumeOnly) throw { code: -32601, message: '"Method not found": session/load', data: { method: 'session/load' } };
     const kept = sessions.read()[sessionId];
     if (!kept || (!process.env.FAKE_ACP_LOAD_EMPTY && !kept.heard.length)) throw { code: -32016, message: 'Session not found', data: { 'cognition.ai/errorKind': 'session_not_found' } };
     if (kept.loadError) throw { code: -32603, message: kept.loadError };
@@ -189,7 +193,16 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
     }
     for (const text of kept.heard) update(sessionId, 'user_message_chunk', text);   // what was said before is played back
     send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 4200, size: 10000 } } });
-    sessions.set(sessionId, { ...kept, cwd });
+    sessions.set(sessionId, { ...kept, cwd, reopened: 'session/load' });
+    return {};
+  },
+  // dsh 0.2.2-rc.5: no history replay, and both refusals are -32602 without data.
+  'session/resume'({ sessionId, cwd }) {
+    if (!resumeOnly) throw { code: -32601, message: '"Method not found": session/resume' };
+    const kept = sessions.read()[sessionId];
+    if (!kept) throw { code: -32602, message: `Invalid params: session is not resumable: ${sessionId}` };
+    if (kept.cwd !== cwd) throw { code: -32602, message: `Invalid params: session cwd does not match: ${cwd}` };
+    sessions.set(sessionId, { ...kept, reopened: 'session/resume' });
     return {};
   },
   'session/list'({ cwd, cursor }) {

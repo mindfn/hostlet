@@ -339,6 +339,58 @@ test('session/load transient errors keep the session and SessionGoneError ends i
 });
 
 
+test('a client that greets with only session resume is reopened by session/resume and keeps load clients on session/load', async (test) => {
+  const { acpClientPlugin } = await import('@hostlet/adapter-kit');
+  const envelopes: unknown[] = [];
+  const resumable = acpClientPlugin(sdk, {
+    id: 'fake-resume', title: 'Resume ACP', command: process.execPath, args: [fakeScript, '--fixture-resume-only'],
+    // Only the client knows its message for a missing session; the cwd refusal shares the same code and has no data.
+    loadError(data, error) {
+      envelopes.push({ data, error });
+      if (error?.code === -32602 && /session is not resumable/.test(error.message ?? '')) return new sdk.SessionGoneError('session is gone');
+      return undefined;
+    },
+  } as AcpClient, 'model');
+  const outside = scene();
+  const t = await testHost(undefined, [resumable, await fake()]);
+  test.after(() => t.close());
+  test.after(() => rmSync(outside.dir, { recursive: true, force: true }));
+  const topic = t.topics.create({ title: 'resume' });
+  const member = t.members.save({ name: 'Deep', handle: 'deep', adapter: 'fake-resume' });
+  const loader = t.members.save({ name: 'Loader', handle: 'loader', adapter: 'fake' });
+
+  const first = await sendTurn(t, topic.id, 'deep', 'START\n!acp-no-usage');
+  const s1 = first.sessionId!;
+  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
+  await sendTurn(t, topic.id, 'deep', 'AGAIN\n!acp-no-usage');
+  assert.equal(t.instances.session(topic.id, member.id), s1);
+  assert.equal(outside.read()[s1]!.reopened, 'session/resume');
+  assert.equal(outside.heard(s1).length, 2);
+
+  // A cwd mismatch is a -32602 the client does not call gone: the turn fails and the session is kept.
+  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
+  const cwd = outside.read()[s1]!.cwd;
+  outside.set(s1, { cwd: `${cwd}-elsewhere` });
+  await sendTurn(t, topic.id, 'deep', 'MOVED\n!acp-no-usage', 'failed');
+  assert.equal(t.instances.session(topic.id, member.id), s1);
+  assert.deepEqual(envelopes.at(-1), {
+    data: {}, error: { code: -32602, message: `Invalid params: session cwd does not match: ${cwd}`, data: undefined },
+  });
+
+  // A missing session is recognized from the envelope alone and replaced by a new one.
+  outside.remove(s1);
+  const replacement = await sendTurn(t, topic.id, 'deep', 'NEW SESSION\n!acp-no-usage');
+  assert.notEqual(replacement.sessionId, s1);
+  assert.deepEqual(t.instances.sessionEnds(topic.id).filter((end) => end.memberId === member.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: s1, reason: 'gone' }]);
+
+  // A client that declares loadSession keeps session/load.
+  const loaded = await sendTurn(t, topic.id, 'loader', 'START\n!acp-no-usage');
+  await t.instances.stop({ topicId: topic.id, memberId: loader.id }, { force: false });
+  await sendTurn(t, topic.id, 'loader', 'AGAIN\n!acp-no-usage');
+  assert.equal(t.instances.session(topic.id, loader.id), loaded.sessionId);
+  assert.equal(outside.read()[loaded.sessionId!]!.reopened, 'session/load');
+});
+
 test('session ends distinguish sealed, prompt, gone, adopted, adapter and legacy history', async (test) => {
   const client = controlledSessions();
   const t = await testHost(undefined, [client.plugin, await fake()]);
