@@ -76,14 +76,19 @@ function parsePlanCredential(stdout: string): { signedIn: boolean; credentialId?
   return credentialId ? { signedIn: true, credentialId } : { signedIn: false };
 }
 
-/** The credential id logout needs; shares the exact validation the status check uses. */
-function planCredentialId(stdout: string): string | undefined {
-  return parsePlanCredential(stdout).credentialId;
-}
-
 /** Whether the plan has a stored credential. A list that is not well-formed is unknown, not signed out. */
 export function planSignedIn(stdout: string): boolean {
   return parsePlanCredential(stdout).signedIn;
+}
+
+/**
+ * The logout command for an execution-time list: nothing when the account is already signed out, the command with
+ * the unique credential id otherwise. Unknown shapes and several credentials throw, so no CLI logout runs.
+ */
+export function planLogout(stdout: string): [string, ...string[]] | undefined {
+  const parsed = parsePlanCredential(stdout);
+  if (!parsed.signedIn) return undefined;
+  return ['opencode', '--standalone', 'auth', 'logout', 'google-ai-plan', parsed.credentialId!];
 }
 
 /**
@@ -162,12 +167,14 @@ export function opencodeAdapterPlugin(home: Home) {
               return planSignedIn(stdout);
             },
             login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
-            // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.
+            // v2 needs the credential id or label when no terminal is attached; decide from the list at execution time.
             logout: (env) => {
-              // Uses the same validated list as the status check: a bad shape throws and the logout op reports failure.
               const credentials = { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' as const };
-              const id = planCredentialId(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials))) ?? '';
-              return ['opencode', '--standalone', 'auth', 'logout', 'google-ai-plan', ...(id ? [id] : [])];
+              try {
+                return planLogout(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials)));
+              } catch (error) {
+                throw new sdk.HttpError(409, error instanceof Error ? error.message : '无法确定要注销的凭据');
+              }
             },
             loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },
           }],

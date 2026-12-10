@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { ApiKey, ClientAccount, ClientLoginCommand, ClientLoginMethod, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
+import type { ApiKey, ClientAccount, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
@@ -20,11 +20,14 @@ interface Listed {
 const runCommand = promisify(execFile);
 const PROTOCOLS: ApiKey['protocol'][] = ['openai', 'openai-responses', 'anthropic', 'gemini'];
 
-async function runLogout(logout: ClientLoginCommand, directory: string, env: NodeJS.ProcessEnv) {
+async function runLogout(logout: ClientLogoutCommand, directory: string, env: NodeJS.ProcessEnv) {
   try {
-    const [command, ...args] = typeof logout === 'function' ? logout(env) : logout;
+    const result = typeof logout === 'function' ? logout(env) : logout;
+    if (!result) return; // already signed out when the command is built
+    const [command, ...args] = result;
     await runCommand(command, args, { cwd: directory, env: { ...process.env, ...env }, timeout: 15_000 });
-  } catch {
+  } catch (error) {
+    if (error instanceof HttpError) throw error;
     throw new HttpError(400, '客户端注销失败，请检查客户端后重试');
   }
 }
@@ -162,6 +165,9 @@ export default function keysPlugin(home: Home): Plugin {
         creating = run.then(() => {}, () => {});
         return run;
       }
+      // Stop taking new operations first (their disposers run earlier), then let accepted creations finish on unload,
+      // so a reload cannot start a fresh creation alongside an old one that is still initializing.
+      ctx.effect(async () => { await creating; });
       async function change<T>(id: string, work: () => Promise<T>): Promise<T> {
         if (changing.has(id) || cleaning.has(id)) throw new HttpError(409, '这个账号正在处理另一项操作');
         changing.add(id);

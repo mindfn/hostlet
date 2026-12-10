@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { planSignedIn } from '../src/plugins/adapter-opencode/index.ts';
+import { planLogout, planSignedIn } from '../src/plugins/adapter-opencode/index.ts';
 
 test('the plan sign-in reads only a well-formed auth list', () => {
   const list = (connections: object[]) => JSON.stringify([{ id: 'google-ai-plan', connections }]);
@@ -24,4 +24,19 @@ test('the plan sign-in reads only a well-formed auth list', () => {
   assert.throws(() => planSignedIn(list([{ type: 'wellknown', name: 'x' }])), /无法识别的连接类型/);
   assert.throws(() => planSignedIn(list([{ type: 'credential', id: 'a' }, { type: 'credential', id: 'b' }])), /无法唯一确定/);
   assert.equal(planSignedIn(list([{ type: 'env', name: 'GOOGLE_KEY' }, { type: 'credential', id: 'only' }])), true);
+});
+
+test('logout decides from the list at execution time', () => {
+  const list = (connections: object[]) => JSON.stringify([{ id: 'google-ai-plan', connections }]);
+  // A signed-out list yields no command, so the caller ends the logout as success without running a CLI logout.
+  assert.equal(planLogout('[]'), undefined);
+  assert.equal(planLogout(list([])), undefined);
+  assert.equal(planLogout(list([{ type: 'env', name: 'GOOGLE_KEY' }])), undefined);
+  // A single credential yields the command with its id.
+  assert.deepEqual(planLogout(list([{ type: 'credential', id: 'cred_1' }])),
+    ['opencode', '--standalone', 'auth', 'logout', 'google-ai-plan', 'cred_1']);
+  // Unknown shapes and several credentials refuse before any CLI logout.
+  assert.throws(() => planLogout('{}'), /不是列表/);
+  assert.throws(() => planLogout(list([{ type: 'wellknown', name: 'x' }])), /无法识别的连接类型/);
+  assert.throws(() => planLogout(list([{ type: 'credential', id: 'a' }, { type: 'credential', id: 'b' }])), /无法唯一确定/);
 });

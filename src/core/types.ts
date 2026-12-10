@@ -40,8 +40,11 @@ export interface ClientAccountToken {
   env(dir: string, token: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
 }
 
-/** A command that signs in or out, built from the account's resolved environment. */
+/** A command that signs in, built from the account's resolved environment. */
 export type ClientLoginCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]]);
+
+/** A logout command; a function may return nothing when the account is already signed out at execution time. */
+export type ClientLogoutCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]] | undefined);
 
 /** One way to sign in to a client: an interactive login, or a pasted subscription token. */
 export interface ClientLoginMethod {
@@ -50,7 +53,7 @@ export interface ClientLoginMethod {
   /** What the owner sees, e.g. "Google AI Ultra" or "长效订阅 Token". */
   name: string;
   login?: ClientLoginCommand;
-  logout?: ClientLoginCommand;
+  logout?: ClientLogoutCommand;
   credentialFile?(dir: string): string;
   /** Optional sign-in check when credentials live outside a single file (e.g. OS keychain). */
   checkLogin?(dir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
