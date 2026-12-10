@@ -361,6 +361,12 @@ test('noting a plan in progress and explicitly assigning it use the chosen recip
   const retopic = await note('换主题开工', { dispatch: newChild });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: retopic, topic: work.id });
   assert.deepEqual(await delivery(retopic), [work.id, [pat.id]]);
+  // A title on an arrangement for an existing topic still opens a new topic under the plan's home, for the arranged member.
+  const titledExisting = await note('已有主题安排带标题', { dispatch: existing });
+  await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: titledExisting, title: '另开子题' });
+  const [titledExistingAt, titledExistingTo] = await delivery(titledExisting);
+  assert.deepEqual([t.topics.get(titledExistingAt)!.title, t.topics.get(titledExistingAt)!.parentId, t.topics.get(titledExistingAt)!.defaultMember, titledExistingTo],
+    ['另开子题', home.id, pat.id, [pat.id]]);
   const overridden = await note('标题和成员都指定', { dispatch: newChild });
   await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: overridden, title: '指定成员', member: 'ann' });
   const [overriddenAt, overriddenTo] = await delivery(overridden);
@@ -371,7 +377,7 @@ test('noting a plan in progress and explicitly assigning it use the chosen recip
   assert.deepEqual(await delivery(fourth), [work.id, [pat.id]]);
   assert.equal((await api(t, 'PATCH', path, { at: home.id, dispatch: { mode: 'existing', topic: home.id, member: ann.id } })).status, 200);
   assert.deepEqual(await delivery(fourth), [home.id, [ann.id]]);
-  assert.equal(t.topics.list().length, topicCount + 4);
+  assert.equal(t.topics.list().length, topicCount + 5);
 });
 
 test('one edit starts a plan on the selected arrangement and a new child links back to the plan', async (ctx) => {
