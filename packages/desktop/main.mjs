@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ORIGIN = 'hostlet://app';
 const SMOKE = process.env.HOSTLET_DESKTOP_SMOKE === '1';
-/** The host's package: next to the app when packaged, the repository when run from source. */
-const HOSTLET_ROOT = process.env.HOSTLET_ROOT ?? (app.isPackaged ? join(process.resourcesPath, 'hostlet') : join(HERE, '..', '..'));
+/** The host's package: installed next to the app when packaged (as `npm i hostlet` lays it out), the repository from source. */
+const HOSTLET_ROOT = process.env.HOSTLET_ROOT ?? (app.isPackaged ? join(process.resourcesPath, 'hostlet', 'node_modules', 'hostlet') : join(HERE, '..', '..'));
 /** Node 24 for the host: the one packaged with the app, or the one that ran `npm start`. */
 const NODE = process.env.HOSTLET_NODE
   ?? (app.isPackaged ? join(process.resourcesPath, 'node', process.platform === 'win32' ? 'node.exe' : join('bin', 'node')) : process.env.npm_node_execpath ?? 'node');
@@ -63,8 +63,9 @@ function answers(path) {
 
 function startHost() {
   const env = { ...process.env, HOSTLET_LISTEN: socket };
-  // Run from source, the shell keeps its own home: ~/.hostlet may already be served by a host started from a terminal.
-  if (!app.isPackaged && !env.HOSTLET_HOME) env.HOSTLET_HOME = join(app.getPath('userData'), 'home');
+  // The shell keeps its own home (<userData>/home): ~/.hostlet may already be served by a host started from a terminal,
+  // and the host does not refuse a second one on the same home yet (plan_mxgahqepa74ff68e). HOSTLET_HOME overrides it.
+  if (!env.HOSTLET_HOME) env.HOSTLET_HOME = join(app.getPath('userData'), 'home');
   delete env.HOSTLET_HOST;
   delete env.HOSTLET_PORT;
   delete env.ELECTRON_RUN_AS_NODE;

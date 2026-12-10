@@ -72,3 +72,39 @@ jobs:
       - name: Test the host
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run test:host
+
+  # The macOS desktop app (packages/desktop): built from the same tarball, for Apple silicon and Intel, ad-hoc signed
+  # (not notarized). The Apple silicon app is opened hidden and checked end to end before the images are kept.
+  desktop:
+    needs: pack
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: packages/desktop
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/desktop/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: hostlet-package
+          path: artifacts
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - name: Stage the host and Node 24 for each architecture
+        run: npm run stage -- "$GITHUB_WORKSPACE/artifacts/hostlet.tgz"
+      - name: Build the disk images
+        run: npm run dist
+      - name: Open the app hidden and check it end to end
+        run: |
+          data=$(mktemp -d)
+          HOSTLET_DESKTOP_SMOKE=1 HOSTLET_DESKTOP_DATA="$data" dist/mac-arm64/Hostlet.app/Contents/MacOS/Hostlet
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hostlet-desktop-mac
+          path: packages/desktop/dist/*.dmg
+          if-no-files-found: error

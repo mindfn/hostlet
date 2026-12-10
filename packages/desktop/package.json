@@ -8,9 +8,38 @@
   "main": "main.mjs",
   "scripts": {
     "start": "electron .",
-    "smoke": "HOSTLET_DESKTOP_SMOKE=1 electron ."
+    "smoke": "HOSTLET_DESKTOP_SMOKE=1 electron .",
+    "stage": "node scripts/stage.mjs",
+    "dist": "electron-builder --mac dmg --arm64 --x64 -c.extraMetadata.version=$(cat stage/version)"
   },
   "devDependencies": {
-    "electron": "45.6.2"
+    "electron": "45.6.2",
+    "electron-builder": "26.18.0"
+  },
+  "productName": "Hostlet",
+  "build": {
+    "appId": "dev.hostlet.desktop",
+    "productName": "Hostlet",
+    "artifactName": "Hostlet-${version}-${arch}.${ext}",
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "browser/**"
+    ],
+    "mac": {
+      "target": [
+        "dmg"
+      ],
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.png",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false
+    },
+    "dmg": {
+      "writeUpdateInfo": false
+    },
+    "publish": null,
+    "afterPack": "scripts/after-pack.cjs"
   }
 }
