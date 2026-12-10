@@ -1074,9 +1074,12 @@ test('a watch deadline preempts a hanging probe before the next cadence', async 
     await spinUntil(() => background.get(id)?.child === undefined, 'the first unmet probe to finish');
     writeFileSync(join(topic.dir, 'hang'), '');
     mock.timers.tick(120_000);
-    assert.ok(background.get(id)?.child);
+    const hanging = background.get(id)?.child;
+    assert.ok(hanging);
     await spinUntil(() => background.get(id)!.output.includes('partial deadline output'), 'the hanging probe output');
     mock.timers.tick(60_000);
+    // Let the killed probe clear its timer before resetting this test's mock clock.
+    await hanging.exited;
     await spinUntil(() => !background.get(id), 'the deadline to settle the hanging watch');
 
     const [row] = await jobs(t, topic.id, true);
@@ -1124,7 +1127,9 @@ test('a resumed watch keeps its original deadline while a recovery probe is hang
     await entry.invoke('host.plugin_switch', { name: 'background', action: 'enable' });
     await spinUntil(() => background().get(id)?.output.includes('resumed partial error') === true,
       'the resumed hanging probe output');
+    const hanging = background().get(id)!.child!;
     mock.timers.tick(25_000);
+    await hanging.exited;
     await spinUntil(() => !background().get(id), 'the original deadline to settle the resumed watch');
 
     const [row] = await jobs(t, topic.id, true);
@@ -1203,8 +1208,10 @@ test('a hung watch probe is killed as unmet and the next probe is re-armed', asy
     assert.ok(timerOf(background.get(id)));
 
     mock.timers.tick(60_000);
-    assert.ok(background.get(id)?.child);
+    const rearmed = background.get(id)?.child;
+    assert.ok(rearmed);
     await entry.invoke('instances.job_stop', { id });
+    await rearmed.exited;
     await spinUntil(() => !background.get(id), 'the re-armed watch to stop');
     assert.deepEqual(openJobs(t), []);
     assert.equal((await watchTasks(t, topic.id, id)).length, 0);

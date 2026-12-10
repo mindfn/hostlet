@@ -21,8 +21,24 @@ function groups(): Set<number> {
   return new Set(pids.filter(([, state]) => state && !state.startsWith('Z')).map(([id]) => Number(id)));
 }
 
+function liveProcess(pid: number): { parent: number; group: number } | undefined {
+  const { stdout } = spawnSync('ps', ['-p', String(pid), '-o', 'ppid=,pgid=,stat='], { encoding: 'utf8' });
+  const [parent, group, state] = stdout.trim().split(/\s+/);
+  if (state && !state.startsWith('Z')) return { parent: Number(parent), group: Number(group) };
+}
+
+async function detachedLeaf(record: string, parent: number): Promise<number> {
+  let pid = 0;
+  await until(() => {
+    pid = pidFrom(record + '.detached');
+    const status = pid && liveProcess(pid);
+    return !!status && status.parent === parent && status.group === pid;
+  }, 'a live descendant in its own process group');
+  return pid;
+}
+
 function reapFixture(record: string) {
-  for (const part of ['leader', 'leaf']) {
+  for (const part of ['leader', 'leaf', 'detached-parent', 'detached']) {
     const pid = pidFrom(record + '.' + part);
     if (!pid) continue;
     const args = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout;
@@ -49,7 +65,7 @@ function isolated(t: TestContext, home: string, mode: string, port = '0') {
   return { proc, exited };
 }
 
-test('a killed host loses its ACP and job_start process groups while another host keeps its own', { skip: windows }, async (t) => {
+test('a killed host loses ACP and job_start groups and their detached orphans while another host keeps its own', { skip: windows }, async (t) => {
   const home = testDirectory('watchdog-host-');
   const siblingHome = testDirectory('watchdog-sibling-');
   const target = isolated(t, home, 'host', process.env.HOSTLET_WATCHDOG_TEST_PORT);
@@ -62,6 +78,8 @@ test('a killed host loses its ACP and job_start process groups while another hos
   const homeGroups = (dir: string) => ['acp', 'job'].map((role) => pidFrom(join(dir, role + '.leader')));
   const leaves = (dir: string) => ['acp', 'job'].map((role) => pidFrom(join(dir, role + '.leaf')));
   await until(() => [home, siblingHome].every((dir) => [...homeGroups(dir), ...leaves(dir)].every(Boolean)), 'CLI and background descendants to be ready', 10_000);
+  const orphans = (dir: string) => Promise.all(['acp', 'job'].map((role) => detachedLeaf(join(dir, role), 1)));
+  const [ownedOrphans, siblingOrphans] = await Promise.all([orphans(home), orphans(siblingHome)]);
   const owned = homeGroups(home);
   const running = groups();
   assert.ok([...owned, ...homeGroups(siblingHome)].every((pid) => running.has(pid)));
@@ -74,13 +92,13 @@ test('a killed host loses its ACP and job_start process groups while another hos
   assert.deepEqual(await target.exited, [null, 'SIGKILL']);
   await until(() => {
     const live = groups();
-    return owned.every((pid) => !live.has(pid));
-  }, 'the two killed host groups to disappear');
+    return [...owned, ...ownedOrphans].every((pid) => !live.has(pid));
+  }, 'the killed host groups and detached orphans to disappear');
   for (const role of ['acp', 'job']) assert.ok(existsSync(join(home, role + '.term')), role + ' descendant received TERM before KILL');
   assert.equal(sibling.proc.exitCode, null);
   assert.equal((await fetch(siblingReady.url + '/api/jobs')).status, 200);
   const after = groups();
-  assert.ok(homeGroups(siblingHome).every((pid) => after.has(pid)));
+  assert.ok([...homeGroups(siblingHome), ...siblingOrphans].every((pid) => after.has(pid)));
 });
 
 test('a host can die as soon as the launcher is spawned or just before the first RPC request', { skip: windows }, async (t) => {
@@ -94,23 +112,77 @@ test('a host can die as soon as the launcher is spawned or just before the first
   }
 });
 
-test('leader exit also retires same-group descendants that closed their stdio', { skip: windows }, async () => {
+test('leader exit retires same-group descendants and detached orphans with closed stdio', { skip: windows }, async () => {
   const dir = testDirectory('watchdog-leader-');
   const record = join(dir, 'job');
   const child = startChild(process.execPath, [worker, 'job', record], { cwd: dir, onLine() {} });
   try {
     await until(() => pidFrom(record + '.leaf') > 0, 'the descendant to be ready');
+    const orphan = await detachedLeaf(record, 1);
     assert.equal(child.pid, pidFrom(record + '.leader'));
     assert.equal(child.proc.pid, child.pid);
     process.kill(child.pid!, 'SIGTERM'); // The group remains until the watchdog retires it.
     assert.equal((await child.exited).signal, 'SIGTERM');
-    await until(() => !groups().has(child.pid!), 'the group of the exited leader to disappear');
+    await until(() => !groups().has(child.pid!) && !liveProcess(orphan), 'the exited leader group and orphan to disappear');
     assert.ok(existsSync(record + '.term'));
   } finally {
     child.kill(true);
     await child.stop();
     reapFixture(record);
   }
+});
+
+test('kill and stop reclaim detached, SIGTERM-resistant orphans while the leader is alive', { skip: windows }, async (t) => {
+  const cwd = testDirectory('watchdog-orphan-');
+  for (const mode of ['kill', 'stop']) {
+    const record = join(cwd, mode);
+    const child = startChild(process.execPath, [worker, 'job', record], { cwd, onLine() {} });
+    t.after(async () => {
+      child.kill(true);
+      reapFixture(record);
+      await child.stop(true);
+    });
+    const orphan = await detachedLeaf(record, 1);
+    if (mode === 'kill') child.kill(true);
+    else await child.stop();
+    await until(() => !liveProcess(orphan), `the detached orphan to be reaped by ${mode}`);
+    await child.stop();
+  }
+});
+
+test('a descendant found by ancestry at TERM stays in scope after it is reparented', { skip: windows }, async (t) => {
+  const cwd = testDirectory('watchdog-unmarked-');
+  const record = join(cwd, 'unmarked');
+  const child = startChild(process.execPath, [worker, 'unmarked', record], { cwd, onLine() {} });
+  t.after(async () => {
+    child.kill(true);
+    reapFixture(record);
+    await child.stop(true);
+  });
+  await until(() => pidFrom(record + '.detached-parent') > 0, 'the unmarked intermediate parent to be ready');
+  const unmarked = await detachedLeaf(record, pidFrom(record + '.detached-parent'));
+  child.kill();
+  assert.equal((await child.exited).signal, 'SIGTERM');
+  await until(() => liveProcess(unmarked)?.parent === 1, 'the surviving descendant to be reparented');
+  await until(() => !liveProcess(unmarked), 'KILL to reach the previously discovered descendant');
+});
+
+test('a nested managed host loses its own detached orphans when its outer host stops', { skip: windows }, async (t) => {
+  const cwd = testDirectory('watchdog-nested-');
+  const record = join(cwd, 'nested');
+  const child = startChild(process.execPath, ['--conditions=source', worker, 'nested-host', record], { cwd, onLine() {} });
+  t.after(async () => {
+    child.kill(true);
+    reapFixture(record);
+    await child.stop(true);
+  });
+  const orphan = await detachedLeaf(record, 1);
+  await until(() => pidFrom(record + '.leaf') > 0, 'the nested same-group leaf to be ready');
+  const inner = pidFrom(record + '.leader');
+  assert.ok(inner > 0 && groups().has(inner));
+  await child.stop(true);
+  await until(() => !groups().has(inner) && !liveProcess(orphan), 'the nested watchdog to clean up on EOF');
+  assert.ok(existsSync(record + '.term'), 'the inner watchdog sent TERM before KILL');
 });
 
 test('startChild reports command launch failures through the launcher exit and stderr', { skip: windows }, async () => {
@@ -234,7 +306,7 @@ test('startChild settles exited promptly and on kill when a detached descendant 
     "import { writeFileSync } from 'node:fs';",
     'const [pidFile, mode] = process.argv.slice(2);',
     "const body = mode === 'noisy' ? 'setInterval(() => console.log(\"tick\"), 80);' : 'setInterval(() => {}, 1000);';",
-    "const child = spawn(process.execPath, ['-e', body], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });",
+    "const child = spawn(process.execPath, ['-e', body, pidFile], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });",
     'writeFileSync(pidFile, String(child.pid));',
     'child.unref();',
     "console.log('leader-done');",
@@ -242,6 +314,10 @@ test('startChild settles exited promptly and on kill when a detached descendant 
   const reap = (pidFile: string) => {
     const pid = pidFrom(pidFile);
     if (!pid) return;
+    if (!windows) {
+      const { stdout } = spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8' });
+      if (!stdout.includes(pidFile)) return;
+    }
     try { process.kill(pid, 'SIGKILL'); } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
     }
@@ -261,9 +337,14 @@ test('startChild settles exited promptly and on kill when a detached descendant 
       const elapsed = Date.now() - startedAt;
       assert.deepEqual(ended, { code: 0, signal: null, stderr: '' });
       assert.ok(lines.includes('leader-done'), mode);
-      assert.doesNotThrow(() => process.kill(detachedPid, 0), `${mode}: detached descendant is still holding stdio`);
       if (mode === 'kill') assert.ok(elapsed < 200, `kill after exit should settle immediately, took ${elapsed}ms`);
       else assert.ok(elapsed < 2500, `${mode} should settle before long hang, took ${elapsed}ms`);
+      if (windows) {
+        assert.doesNotThrow(() => process.kill(detachedPid, 0), 'taskkill still requires a live root PID');
+      } else {
+        if (mode !== 'kill') await child.stop();
+        await until(() => !liveProcess(detachedPid), `${mode}: the detached descendant to exit`);
+      }
     } finally {
       reap(pidFile);
       await child.stop();
