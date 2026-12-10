@@ -45,9 +45,9 @@ export interface AcpClient {
   sessions?: boolean;
   /** Extra facts from a session/list item's metadata, or false when this client cannot load the item. */
   sessionMeta?(meta: AcpMeta): Pick<ClientSession, 'held'> | false;
-  /** An explanation of a session/load RPC error the client recognizes from its data. */
-  loadError?(data: AcpMeta): string | SessionGoneError | undefined;
-  /** A provider failure from this client's structured ACP error data, optionally with its RPC envelope. */
+  /** An explanation of a session/load or session/resume RPC error the client recognizes from its data or RPC envelope. */
+  loadError?(data: AcpMeta, error?: AcpRpcError): string | SessionGoneError | undefined;
+  /** A provider failure from this client's ACP error data (empty when the error has none), with its RPC envelope. */
   failure?(data: AcpMeta, error?: AcpRpcError): TurnFailure | undefined;
   /** Earliest retry time from this client's structured ACP error data. */
   retryAt?(error: AcpRpcError, now: number): number | undefined;
@@ -121,6 +121,13 @@ async function connect(
   }
 }
 
+/**
+ * How an existing session is reopened. `session/load` (replays history) stays the default; a client that greets with
+ * only `sessionCapabilities.resume` is reopened with `session/resume` (same params and result, no replay).
+ */
+const continueMethod = (can: any) =>
+  !can?.loadSession && can?.sessionCapabilities?.resume ? 'session/resume' : 'session/load';
+
 const isBusy = (error: unknown) =>
   error instanceof RpcFailure && (error.data?.code === 'turn.agent_busy' || /already in progress/i.test(error.message));
 
@@ -132,7 +139,7 @@ export function acpFailure(client: AcpClient, error: WireError): TurnFailure | u
   if (error.code === -32000) return 'account'; // ACP AuthRequired
   const data = error.data;
   if (data?.service === 'command') return;
-  return (data && client.failure?.(data, clientError(error))) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status)
+  return client.failure?.(data ?? {}, clientError(error)) ?? upstreamCode(data?.code) ?? upstreamCode(data?.type) ?? upstreamStatus(data?.status)
     ?? (upstreamRateLimited(data) ? 'account' : undefined);
 }
 
@@ -576,18 +583,22 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           ? { type: 'http', name: server.name, url: server.url, headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })) }
           : { name: server.name, command: server.command ?? '', args: server.args ?? [], env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })) },
       );
+      const reopen = continueMethod(started.can);
       const opened = await (input.sessionId
-        ? started.request('session/load', { sessionId: input.sessionId, cwd: input.cwd, mcpServers }, 120_000).catch((error) => {
+        ? started.request(reopen, { sessionId: input.sessionId, cwd: input.cwd, mcpServers }, 120_000).catch((error) => {
             if (error instanceof RpcFailure && acpFailure(client, error)) throw error;
-            const mapped = error instanceof RpcFailure ? client.loadError?.(error.data ?? {}) : undefined;
+            const mapped = error instanceof RpcFailure ? client.loadError?.(error.data ?? {}, clientError(error)) : undefined;
             if (mapped instanceof Error) throw mapped;
             if (typeof mapped === 'string') throw new Error(mapped);
-            if (error instanceof RpcFailure && (
+            // ACP v1 names an unknown session with -32002 and its ID in data, for either method.
+            const unknown = error instanceof RpcFailure && error.code === -32002 && error.data?.sessionId === input.sessionId;
+            // The older signs were seen on session/load; a resume refusal can quote a path, so only the client reads its text.
+            if (error instanceof RpcFailure && (unknown || reopen === 'session/load' && (
               error.code === -32002
               || error.data?.code === 'session_not_found'
               || error.data?.errorKind === 'session_not_found'
               || /\bsession\b.*\bnot found\b|\bno such session\b|\bunknown session\b/i.test(error.message)
-            )) throw new host.SessionGoneError(error.message, { cause: error });
+            ))) throw new host.SessionGoneError(error.message, { cause: error });
             throw error;
           })
         : started.request('session/new', { cwd: input.cwd, mcpServers }, 120_000)).catch(classify);

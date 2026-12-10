@@ -67,14 +67,16 @@ test('ACP failure hooks can inspect the sanitized RPC envelope while legacy hook
   const client: AcpClient = {
     id: 'fixture', title: 'fixture', command: 'fixture', args: [],
     failure(data, error) {
-      assert.strictEqual(data, error?.data);
+      if (error?.data) assert.strictEqual(data, error.data);
+      else assert.deepEqual(data, {});
       return error?.code === -32001 && error.message === 'Model window is full' ? 'account' : 'provider';
     },
   };
   assert.equal(acpFailure(client, limited), 'account');
   assert.equal(acpFailure(client, unavailable), 'provider');
   assert.equal(acpFailure(client, { ...limited, data: { ...data, service: 'command' } }), undefined);
-  assert.equal(acpFailure(client, { code: -32001, message: 'Model window is full' }), undefined);
+  assert.equal(acpFailure(client, { code: -32001, message: 'Model window is full' }), 'account',
+    'an error without data still reaches the client hook, with an empty data object and its envelope');
   assert.equal(acpFailure(client, { code: -32000, message: 'Upstream down', data }), 'account');
   assert.equal(acpFailure({ ...client, failure: () => undefined }, { code: -32603, message: 'Too many requests', data: { status: 429 } }), 'account',
     'an empty client result still falls back to generic upstream classification');
@@ -97,4 +99,16 @@ test('ACP failure hooks can inspect the sanitized RPC envelope while legacy hook
     },
   };
   assert.equal(acpFailure(legacy, { code: -32001, message: 'legacy', data: { kind: 'fixture-limit' } }), 'account');
+  assert.equal(acpFailure(legacy, { code: -32603, message: 'Internal error' }), undefined,
+    'a one-argument hook sees an empty object for an error without data, and generic classification stays empty');
+
+  // dsh: a missing credential is a bare -32603 that only the client can read from its message.
+  const signedOut: AcpClient = {
+    id: 'signed-out', title: 'signed-out', command: 'signed-out', args: [],
+    failure: (_data, error) => (error?.code === -32603 && /api key/i.test(error.message ?? '') ? 'account' : undefined),
+  };
+  assert.equal(acpFailure(signedOut, { code: -32603, message: 'Missing API key' }), 'account');
+  assert.equal(acpFailure(signedOut, { code: -32603, message: 'Internal error' }), undefined);
+  assert.equal(acpFailure(signedOut, { code: -32603, message: 'Overloaded', data: { status: 503 } }), 'provider',
+    'standard classification still applies when the client hook is silent');
 });
