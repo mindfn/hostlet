@@ -308,6 +308,28 @@ test('a conflicting concurrent create is rejected without touching the successfu
   assert.ok(existsSync(winner.dir), 'the rejected request does not remove the winner directory');
 });
 
+test('reloading the keys plugin waits for an accepted account creation', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('slow-init', {
+    ...echo, account: {
+      env: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return {}; },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  const creation = entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'Slow', id: 'account_reload1' }) as Promise<{ id: string; dir: string }>;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await entry.invoke('host.plugin_reload', { name: 'keys' });
+  const account = await creation;
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string }[];
+  assert.ok(listed.some((item) => item.id === 'account_reload1'), 'the old creation registered before the reload finished');
+  assert.ok(existsSync(account.dir));
+  // The reloaded plugin sees the finished account, so the same id is now a duplicate rather than a second create.
+  await assert.rejects(entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'Again', id: 'account_reload1' }), /已被使用/);
+});
+
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());
