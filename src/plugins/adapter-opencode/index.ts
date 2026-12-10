@@ -1,7 +1,7 @@
 import { existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { acpClientPlugin, windowTokens, upstreamCode } from '@hostlet/adapter-kit';
 import type { Home } from 'hostlet/sdk';
@@ -10,17 +10,34 @@ import * as sdk from 'hostlet/sdk';
 const runOpencode = promisify(execFile);
 
 /**
- * Whether this opencode exposes the Google AI Ultra plan sign-in. It is a v2 integration (`google-ai-plan`); an
- * older client has no such sign-in, so the account entry must not be offered there. Detected once at load, so an
- * in-place client upgrade is picked up when the plugin is reloaded.
+ * Whether this opencode exposes the Google AI Ultra plan sign-in. It is a v2 integration (`google-ai-plan`) that also
+ * shipped disabled behind a flag in an earlier v2 patch, so the version alone is not enough: ask the client itself,
+ * non-interactively, which methods the integration offers. Runs in its own data dir so the probe never creates a
+ * database in the owner's opencode data. Detected once at load, so an in-place upgrade is picked up on plugin reload.
  */
-function hasPlanSignIn(): boolean {
+function supportsPlanSignIn(home: Home): boolean {
   try {
     const out = execFileSync('opencode', ['--version'], { encoding: 'utf8', timeout: 5_000 });
     const major = Number(/(\d+)\./.exec(out)?.[1]);
-    return Number.isFinite(major) && major >= 2;
+    if (!Number.isFinite(major) || major < 2) return false; // v1 has no such integration; skip the probe.
   } catch {
     return false;
+  }
+  const temp = home.storage.temporary('opencode-plan-probe');
+  try {
+    const probe = spawnSync('opencode', ['auth', 'login', 'google-ai-plan', '--method', '__hostlet_probe'], {
+      encoding: 'utf8', timeout: 10_000, input: '',
+      env: {
+        ...process.env,
+        OPENCODE_CONFIG: undefined, OPENCODE_DB: undefined, OPENCODE_CONFIG_DIR: undefined,
+        XDG_DATA_HOME: join(temp.path, 'data'), XDG_CONFIG_HOME: join(temp.path, 'config'), XDG_CACHE_HOME: join(temp.path, 'cache'),
+      },
+    });
+    return /Available:\s*google\b/.test(`${probe.stdout ?? ''}\n${probe.stderr ?? ''}`);
+  } catch {
+    return false;
+  } finally {
+    temp.release();
   }
 }
 
@@ -45,6 +62,7 @@ function planCredentialId(stdout: string): string | undefined {
  * picks another. Appending during a turn has not been measured, so it is not declared.
  */
 export function opencodeAdapterPlugin(home: Home) {
+  const planSignIn = supportsPlanSignIn(home);
   return acpClientPlugin(
     sdk,
     {
@@ -79,7 +97,7 @@ export function opencodeAdapterPlugin(home: Home) {
       // The account directory isolates the data dir, database and config, and each account gets its own private
       // service, so it never reads the owner's login, legacy auth.json or another account's; HOME and XDG_CONFIG_HOME
       // stay untouched so the member's tools keep their usual git/gh environment.
-      ...(hasPlanSignIn() ? {
+      ...(planSignIn ? {
         account: {
           env: (dir) => ({
             XDG_DATA_HOME: join(dir, 'data'),
