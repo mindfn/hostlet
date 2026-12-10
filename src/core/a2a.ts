@@ -127,6 +127,8 @@ export interface TurnRecord {
   endedAt: number | null;
   dispatchedAt: number | null;
   sessionId: string | null;
+  /** The previous host stopped this attempt before settlement. */
+  interrupted?: true;
   followUpOf?: string;
   /** Compact summary populated by summary reads without loading disk traces. */
   preview?: TurnPreview & { silent: boolean };
@@ -215,6 +217,8 @@ type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
   requireRecipient?: boolean;
   quote?: boolean; thread?: string; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
 };
+type SendOptions = { recordChange?: (message: Message) => void };
+type WakeGate = (topicId: string, memberId: string, waiting: readonly Message[]) => readonly string[];
 type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
 type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'>;
 type MessageReceiver = NonNullable<PluginMemberRegistration['receive']>;
@@ -240,7 +244,7 @@ export interface A2A extends HandoffConsumer {
    * Plugin members use explicit targets. Identities declared as conversation input share the
    * person's recipient fallback when their target list is empty.
    */
-  send(input: SendInput): { message: Message; targets: string[] };
+  send(input: SendInput, options?: SendOptions): { message: Message; targets: string[] };
   /** Called by a registered plugin member handle. Destination and sender are taken from the grant. */
   replyToDelivery(sender: PluginMember['sender'], credential: string, content: string, targets?: PluginMemberReply['targets'], attachments?: PluginMemberReply['attachments']): Message;
   checkTargets(topicId: string, targets: string[]): void;
@@ -266,6 +270,12 @@ export interface A2A extends HandoffConsumer {
   turnModel(turnId: string): string | null;
   /** Unread delivery receipts, including those for a member who cannot currently be woken. */
   pending(filter: { topicId?: string; memberId?: string }): Pick<Unread, 'messageId' | 'memberId'>[];
+  /** Keep the returned message IDs unread until they are eligible for automatic turn delivery. */
+  registerWakeGate(gate: WakeGate): () => void;
+  /** Ask the ordinary delivery scheduler to check this topic again. */
+  wake(topicId: string): Promise<void>;
+  /** Close these pending receipts without adding input to a running turn. May join a send transaction. */
+  settle(memberId: string, messageIds: readonly string[]): number;
   /**
    * While held, normal delivery pauses. New messages are stored unread until delivery resumes.
    */
@@ -687,6 +697,7 @@ export const a2aPlugin: Plugin = {
         ...(meta.failure ? { failure: meta.failure } : {}),
         ...(meta.retryAt ? { retryAt: meta.retryAt } : {}),
         ...(meta.modelMismatch ? { modelMismatch: meta.modelMismatch } : {}),
+        ...(row.status === 'interrupted' ? { interrupted: true as const } : {}),
         ...(meta.followUpOf ? { followUpOf: meta.followUpOf } : {}),
         topicId: row.topic_id as string,
         memberId: row.member_id as string,
@@ -1066,8 +1077,17 @@ export const a2aPlugin: Plugin = {
     };
     const waiting = (topicId: string, memberId: string) => pending({ topicId, memberId })
       .map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);
+    const wakeGates = new Set<WakeGate>();
+    const dispatchable = (topicId: string, memberId: string, batch = waiting(topicId, memberId)) => {
+      if (!wakeGates.size || !batch.length) return batch;
+      const heldIds = new Set<string>();
+      for (const gate of wakeGates) {
+        for (const id of gate(topicId, memberId, batch)) heldIds.add(id);
+      }
+      return batch.filter((message) => !heldIds.has(message.id));
+    };
     /** Marks them read; gives back the ones that were unread until now. */
-    const read = (memberId: string, ids: string[]) => {
+    const read = (memberId: string, ids: readonly string[]) => {
       const mark = db.prepare('UPDATE a2a_addressed SET read_at = ? WHERE member_id = ? AND message_id = ? AND read_at IS NULL');
       return ids.filter((id) => mark.run(Date.now(), memberId, id).changes > 0);
     };
@@ -1691,7 +1711,12 @@ export const a2aPlugin: Plugin = {
         topicId: live.topicId, turnId: live.turnId, member, messages: givenMessages, skipped, append: true,
         reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] },
       }, batch);
-      return appendInput(live, batch, await prepare(), floor === null ? cutoff : undefined, givenMessages, omitted);
+      const text = await prepare();
+      if (wakeGates.size) {
+        const eligible = new Set(dispatchable(live.topicId, member.id).map(({ id }) => id));
+        if (batch.some(({ id }) => !eligible.has(id))) return false;
+      }
+      return appendInput(live, batch, text, floor === null ? cutoff : undefined, givenMessages, omitted);
     };
 
     /** Resume interrupted or queued work before a fresh batch. A busy client may accept an append. */
@@ -1709,10 +1734,10 @@ export const a2aPlugin: Plugin = {
           deliver(topicId, member, retry);
           return;
         }
-        const addressed = waiting(topicId, member.id);
+        const addressed = dispatchable(topicId, member.id);
         if (addressed.length) deliver(topicId, member, addressed);
       } else if (!live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
-        const addressed = waiting(topicId, member.id).filter((m) => !live[deferred].has(m.id));
+        const addressed = dispatchable(topicId, member.id).filter((m) => !live[deferred].has(m.id));
         if (addressed.length) return appendTo(live, member, addressed);
       }
     };
@@ -1941,9 +1966,8 @@ export const a2aPlugin: Plugin = {
       return JSON.stringify(preparing);
     };
 
-    const send = (input: SendInput, { returning, recordChange }: {
+    const send = (input: SendInput, { returning, recordChange }: SendOptions & {
       returning?: { source: Message; replyId: string };
-      recordChange?: (message: Message) => void;
     } = {}): { message: Message; targets: string[] } => {
       const { topicId, from, replyTo, quote, thread, attachments, fromTopic, fromThread, summary, visibility: requested } = input;
       const given = resolveTargets(input.targets);
@@ -2115,7 +2139,12 @@ export const a2aPlugin: Plugin = {
       blockedHandoffs: handoffs.blockedHandoffs, claimBlockedHandoff: handoffs.claimBlockedHandoff,
       returnBlockedHandoff: handoffs.returnBlockedHandoff, resolveBlockedHandoff: handoffs.resolveBlockedHandoff,
       worksIn: (topicId, memberId) => worksIn(topicId)(memberId),
-      recentContacts, pending,
+      recentContacts, pending, wake,
+      registerWakeGate(gate) {
+        wakeGates.add(gate);
+        return () => { wakeGates.delete(gate); };
+      },
+      settle: (memberId, messageIds) => read(memberId, messageIds).length,
       *turnSummaries(topicId) {
         const rows = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
           FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);

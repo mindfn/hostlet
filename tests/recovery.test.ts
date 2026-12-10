@@ -709,6 +709,8 @@ test('a rate-limit cooldown survives reload and restart, retries once at retryAt
   closeCurrent = async () => { await t.close(); };
   await until(() => calls.length === 2, 'the cooled-down attempt to retry after restart', 8000);
   assert.equal(t.a2a.live(topic.id)[0]?.messageId, live.messageId);
+  assert.equal(t.host.runtime.get('recovery').gaveUp(live.messageId, live.turnId), false);
+  const retried = t.a2a.live(topic.id)[0]!;
   await until(() => !notice(t, 'member-health:' + ann.id), 'member-health card to clear when the retry starts');
 
   failTurn(calls[1]!, 'account', 'quota still exhausted', Date.now() + 100);
@@ -716,6 +718,7 @@ test('a rate-limit cooldown survives reload and restart, retries once at retryAt
   await sleep(150);
   assert.equal(calls.length, 2, 'the exhausted automatic retry count does not loop');
   assert.deepEqual((await status(t)).cooldowns, []);
+  assert.equal(t.host.runtime.get('recovery').gaveUp(retried.messageId, retried.turnId), true);
 });
 
 test('rate-limit cooldown is skipped beyond maxWaitMinutes, when timed waits are off, or when autoRetry is off', async (ctx) => {
@@ -804,6 +807,7 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   await untilStatus(t, (value) => value.items.some((item) => item.replyId === network.messageId), 'network failure to enter outage recovery');
   t.messages.publish({ topicId: networkTopic.id, from: owner, content: 'handled in the floor', thread: network.root.id });
   await untilStatus(t, (value) => value.items.length === 0, 'floor progress to prune outage pending');
+  assert.equal(t.host.runtime.get('recovery').gaveUp(network.messageId, network.turnId), true);
   reachable = true;
   await api(t, 'POST', '/api/recovery/probe');
   await sleep(80);
@@ -996,6 +1000,7 @@ test('floor progress during a delivery hold cancels the cooldown across restart'
   t = await testHost(home, [controlled(calls)]);
   closeCurrent = async () => { await t.close(); };
   assert.equal(t.messages.stored(progress.id)?.thread, first.root.id);
+  assert.equal(t.host.runtime.get('recovery').gaveUp(first.messageId, first.turnId), true);
   assert.equal(t.a2a.queuedRetries(topic.id, owner.id).some((retry) => retry.replyId === first.messageId), false,
     'no durable retry is restored for the stale floor');
   await until(() => t.a2a.live(other.id).some((turn) => turn.messageId === busy.messageId), 'startup catch-up resumes the unrelated turn', 8000);
@@ -1071,6 +1076,7 @@ test('an expired cooldown after restart is skipped instead of retried', async (c
   await sleep(80);
   assert.equal(calls.length, 0, 'the expired cooldown does not retry');
   assert.deepEqual((await status(t)).cooldowns, []);
+  assert.equal(t.host.runtime.get('recovery').gaveUp(first.messageId, first.turnId), true);
 });
 
 test('a restored non-account cooldown is dropped instead of retried', async (ctx) => {
