@@ -1,6 +1,32 @@
 {
   "releases": [
     {
+      "tag": "v0.1.0-alpha.7",
+      "date": "2026-12-09",
+      "title": {
+        "en": "macOS desktop app (DMG), in-place HTML/media annotations & follow-tab reading",
+        "zh": "macOS 桌面安装包（DMG）、HTML/音视频原位批注与阅读随主窗口打开"
+      },
+      "summary": {
+        "en": "Ships the first Electron macOS desktop installers (arm64 & x64 DMGs, zero TCP listeners with a built-in WebContentsView browser), in-place HTML preview & audio/video timestamp annotations, follow-tab file opening, auto-reply on message quote selections, quieter signal triage, and full console plugin decoupling.",
+        "zh": "首发 Electron macOS 桌面安装包（arm64 与 x64 双架构未公证 DMG，零 TCP 监听并内置 WebContentsView 浏览器），同步升级 HTML 正文与音视频时间点原位批注、文件随主窗口打开、楼内划选自动带回复、信号整理不再误开空子主题，以及控制台插件彻底解耦。"
+      },
+      "highlights": {
+        "en": [
+          "First macOS desktop installers (`Hostlet-0.1.0-alpha.7-arm64.dmg` & `-x64.dmg`, ad-hoc signed / unnotarized, separate desktop home): runs Hostlet on a local Unix socket with zero TCP listeners, stdio MCP bridge, and a startup-gated built-in `WebContentsView` browser",
+          "In-place HTML & media annotations: Agent-created HTML annotations highlight and jump smoothly inside the rendered `/p/` preview without reloading or dropping to raw source; audio and video viewers now support timestamp annotations and click-to-seek",
+          "Follow-tab reading & smarter everyday ergonomics: local files (including `.html`) open inside the active file view instead of jumping to the side workbench; quoting a message selection sets `replyTo` by default; automatic signal triage no longer spawns empty discussion subtopics",
+          "Platform & console hardening: unified canonical bare reference rendering across console and viewers, Git checkout cleanup protection, instant config save feedback & rollback, and full PDL decoupling for `cards`, `works`, `inbox`, `keys` quota, and `prompt`"
+        ],
+        "zh": [
+          "首发 macOS 桌面安装包（`Hostlet-0.1.0-alpha.7-arm64.dmg` 与 `-x64.dmg`，ad-hoc 签名未公证、首包采用独立数据目录）：通过本机 socket 与 stdio MCP 桥实现零 TCP 监听，并按启动形态门控原生 `WebContentsView` 内置浏览器",
+          "HTML 正文与音视频原位批注升级：Agent 写入的 HTML 批注直接在 `/p/` 富文本渲染正文内高亮并平滑回跳、不重载不跳源码；音频与视频查看器新增时间点批注与点击回跳 `seek`",
+          "阅读与协作手感打磨：本地文件（含 `.html`）随「文件」主窗口就地打开不再挤占右栏；楼内划选消息文字引用默认自动带上回复目标；信号自动整理只做标记与简报、不再误开空壳子主题",
+          "底座与控制台加固：统一站内裸引用渲染与标题回填、存储清理永不误删 Git 仓库保护、配置即时保存反馈与回滚，以及 `cards`、`works`、`inbox`、`keys` 额度与 `prompt` 全面解耦至 PDL 锚点"
+        ]
+      }
+    },
+    {
       "tag": "v0.1.0-alpha.6",
       "date": "2026-12-08",
       "title": {
