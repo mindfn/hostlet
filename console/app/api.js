@@ -240,9 +240,14 @@ function hlMsgRemoved(d) {
     let targetCleared = false;
     if (HU.quote === d.id) { HU.quote = ''; targetCleared = true; }
     if (HU.floor && (HU.floor.mid === d.id || HU.floor.thread === d.id)) { HU.floor = null; targetCleared = true; }
-    if (targetCleared && typeof hlSyncDraftTarget === 'function') hlSyncDraftTarget(t);
+    if (targetCleared) {
+      if (typeof hlDropDeletedDraftTarget === 'function') hlDropDeletedDraftTarget(t, d.id);
+      else if (typeof hlSyncDraftTarget === 'function') hlSyncDraftTarget(t);
+    }
     if (typeof hlTrajForgetMid === 'function') hlTrajForgetMid(d.id);
     else { if (HU.trajFocus === d.id) { HU.trajFocus = ''; HU.trajPick = ''; } }
+  } else if (typeof hlDropDeletedDraftTarget === 'function' && hlDraftWrites.has(d.topicId)) {
+    hlDropDeletedDraftTarget(d.topicId, d.id);
   }
 }
 function hlRunner(byTopic, topicId, memberId, running) {
@@ -659,8 +664,10 @@ function hlViewChanged() {
 }
 onRender(hlViewChanged);
 const hlDraftWrites = new Map();
+const hlDraftWriteSeq = new Map();
 /* A draft save and a send for the same topic use each other's acknowledged revision. */
 function hlDraftWrite(topicId, write) {
+  hlDraftWriteSeq.set(topicId, (hlDraftWriteSeq.get(topicId) || 0) + 1);
   const pending = (hlDraftWrites.get(topicId) || Promise.resolve()).then(write, write);
   hlDraftWrites.set(topicId, pending);
   const release = function () { if (hlDraftWrites.get(topicId) === pending) hlDraftWrites.delete(topicId); };
@@ -780,59 +787,81 @@ function hlOpenTopic(id, signal) {
   const chatView = hlChatViewMode(id);
   const view = hlTopicLocalRead(id, signal).catch(function () { return { exists: false, canUndo: false }; });
   const record = hlNavEnsure(id, signal);
-  if (typeof hlDraftFlushTopic === 'function') hlDraftFlushTopic(id);
-  const readChannel = function () {
+  const draftDirty = function (seq) {
+    return (hlDraftWriteSeq.get(id) || 0) !== seq
+      || hlDraftWrites.has(id)
+      || (typeof hlDraftHasPendingSave === 'function' && hlDraftHasPendingSave(id));
+  };
+  const drainDraft = bindSpan(function (next) {
+    if (signal?.aborted) return Promise.resolve(null);
+    if (typeof hlDraftFlushTopic === 'function') hlDraftFlushTopic(id);
+    const pendingWrite = hlDraftWrites.get(id);
+    if (pendingWrite) {
+      const again = bindSpan(function () { return drainDraft(next); });
+      return pendingWrite.then(again, again);
+    }
+    return next();
+  });
+  const readChannel = bindSpan(function () {
+    if (signal?.aborted) return Promise.resolve(null);
+    const writeSeq = hlDraftWriteSeq.get(id) || 0;
     return Promise.all(['messages?view=' + chatView + '&summary=true', 'state', 'draft'].map(function (name) {
       return hlFetch('GET', '/api/topics/' + id + '/' + name, undefined, signal);
+    })).then(bindSpan(function (res) {
+      return { res: res, writeSeq: writeSeq };
     }));
-  };
-  const pendingWrite = hlDraftWrites.get(id);
-  const channel = pendingWrite ? pendingWrite.then(bindSpan(readChannel), bindSpan(readChannel)) : readChannel();
+  });
+  const channel = drainDraft(readChannel);
   return Promise.all([channel, view, record])
-    .then(bindSpan(function ([r, localView]) {
-      if (signal?.aborted) return null;
-      const live = {}, rawDraft = r[2] || { revision: 0, text: '', replyTo: null, quote: null, refs: [] }, messages = hlVisibleMessages(r[0]);
-      const refs = Array.isArray(rawDraft.refs) ? rawDraft.refs.slice() : [];
-      const draft = { revision: rawDraft.revision ?? 0, text: rawDraft.text || '', replyTo: rawDraft.replyTo || null, quote: rawDraft.quote || null, refs: refs };
-      const topicRefs = new Map();
-      const text = typeof hlHydrateTopicMarks === 'function' ? hlHydrateTopicMarks(draft.text, { topicRefs: topicRefs }) : draft.text;
-      const finished = new Set(messages.filter(function (m) { return m.status !== 'processing'; }).map(function (m) { return m.turnId; }).filter(Boolean));
-      r[1].live.forEach(function (t) { if (!finished.has(t.turnId) && !HL_DELETED.has(t.messageId)) live[t.messageId] = hlMarkDeletedRefs(t); });
-      hlPanelRemember();
-      hlDraftFlush();
-      const targetReply = draft.replyTo;
-      const targetQuote = !targetReply && draft.quote ? draft.quote : '';
-      let floor = null;
-      if (targetReply) {
-        const msg = messages.find(function (m) { return m.id === targetReply; });
-        const thread = msg && msg.thread && msg.thread !== msg.id ? msg.thread : targetReply;
-        floor = { thread: thread, mid: targetReply };
-      }
-      HU.floor = floor;
-      HU.quote = targetQuote;
-      if (refs.length) HU.composeRefs[id] = refs;
-      else delete HU.composeRefs[id];
-      HU.trajFocus = '';
-      HU.trajPick = '';
-      HU.trajPickOf = {};
-      HU.trajTarget = {};
-      HU.runSessionKey = '';
-      HU.runSessionTopic = '';
-      S.thread = id;
-      const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
-        openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
-        foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
-      if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
-      else if (floor && !messages.some(function (m) { return m.id === floor.thread; })) hlEnsureFloor(HL.topic, floor.thread);
-      else if (targetQuote && !messages.some(function (m) { return m.id === targetQuote; })) hlEnsureDraftTarget(HL.topic, targetQuote, 'quote');
-      Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(HL.topic, turn.thread); });
-      hlTopicLocalPrepare(HL.topic, localView);
-      if (typeof hlTopicVisitReset === 'function') hlTopicVisitReset();
-      hlRunTouchAll();
-      hlStreamMarkDirty();
-      hlPanelApplyTopic(id);
-      hlQueueTopicDetails(topic);
-      return topic;
+    .then(bindSpan(function ([loaded, localView]) {
+      const installWhenClean = bindSpan(function (current) {
+        if (signal?.aborted || !current) return null;
+        if (draftDirty(current.writeSeq)) return drainDraft(readChannel).then(installWhenClean);
+        const r = current.res;
+        const live = {}, rawDraft = r[2] || { revision: 0, text: '', replyTo: null, quote: null, refs: [] }, messages = hlVisibleMessages(r[0]);
+        const refs = Array.isArray(rawDraft.refs) ? rawDraft.refs.slice() : [];
+        const draft = { revision: rawDraft.revision ?? 0, text: rawDraft.text || '', replyTo: rawDraft.replyTo || null, quote: rawDraft.quote || null, refs: refs };
+        const topicRefs = new Map();
+        const text = typeof hlHydrateTopicMarks === 'function' ? hlHydrateTopicMarks(draft.text, { topicRefs: topicRefs }) : draft.text;
+        const finished = new Set(messages.filter(function (m) { return m.status !== 'processing'; }).map(function (m) { return m.turnId; }).filter(Boolean));
+        r[1].live.forEach(function (t) { if (!finished.has(t.turnId) && !HL_DELETED.has(t.messageId)) live[t.messageId] = hlMarkDeletedRefs(t); });
+        hlPanelRemember();
+        hlDraftFlush();
+        const targetReply = draft.replyTo;
+        const targetQuote = !targetReply && draft.quote ? draft.quote : '';
+        let floor = null;
+        if (targetReply) {
+          const msg = messages.find(function (m) { return m.id === targetReply; });
+          const thread = msg && msg.thread && msg.thread !== msg.id ? msg.thread : targetReply;
+          floor = { thread: thread, mid: targetReply };
+        }
+        HU.floor = floor;
+        HU.quote = targetQuote;
+        if (refs.length) HU.composeRefs[id] = refs;
+        else delete HU.composeRefs[id];
+        HU.trajFocus = '';
+        HU.trajPick = '';
+        HU.trajPickOf = {};
+        HU.trajTarget = {};
+        HU.runSessionKey = '';
+        HU.runSessionTopic = '';
+        S.thread = id;
+        const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
+          openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
+          foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
+        if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
+        else if (floor && !messages.some(function (m) { return m.id === floor.thread; })) hlEnsureFloor(HL.topic, floor.thread);
+        else if (targetQuote && !messages.some(function (m) { return m.id === targetQuote; })) hlEnsureDraftTarget(HL.topic, targetQuote, 'quote');
+        Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(HL.topic, turn.thread); });
+        hlTopicLocalPrepare(HL.topic, localView);
+        if (typeof hlTopicVisitReset === 'function') hlTopicVisitReset();
+        hlRunTouchAll();
+        hlStreamMarkDirty();
+        hlPanelApplyTopic(id);
+        hlQueueTopicDetails(topic);
+        return topic;
+      });
+      return installWhenClean(loaded);
     }));
 }
 function hlSyncChanged(t) { if (t?.resync) t.resync.changed = true; }
