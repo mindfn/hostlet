@@ -344,12 +344,15 @@ export default function keysPlugin(home: Home): Plugin {
           }
           const env = await client.env(directory);
           const currentlySignedIn = await accountSignedIn(account, client, directory, env);
+          if (currentlySignedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
           if (client.logout && currentlySignedIn) {
             await runLogout(client.logout, directory, env);
           } else if (client.credentialFile) {
             rmSync(client.credentialFile(directory), { force: true });
           }
-          if (await accountSignedIn(account, client, directory, env)) throw new HttpError(409, '客户端仍保存着这个账号的登录凭据');
+          const after = await accountSignedIn(account, client, directory, env);
+          if (after === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
+          if (after) throw new HttpError(409, '客户端仍保存着这个账号的登录凭据');
           ctx.runtime.emit('key.changed', { id });
           push.send('keys.login_changed', { id });
           return await publicItem(account);
