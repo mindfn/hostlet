@@ -288,20 +288,23 @@ test('a conflicting concurrent create is rejected without touching the successfu
   t.after(h.instances.registerAdapter('slow-init', {
     ...echo, account: {
       env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
-      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+      methods: [
+        { id: 'login', name: 'Login', login: [process.execPath] },
+        { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, TOKEN: token }) } },
+      ],
     },
   }));
-  const results = await Promise.allSettled([
-    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'A', id: 'account_same1' }),
-    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'B', id: 'account_same1' }),
-  ]);
+  const create = (name: string) => entry.invoke('keys.account_add', { adapter: 'slow-init', name, id: 'account_same1', method: 'token', token: 'secret-1' });
+  const results = await Promise.allSettled([create('A'), create('B')]);
   const fulfilled = results.filter((result) => result.status === 'fulfilled');
   const rejected = results.filter((result) => result.status === 'rejected');
   assert.equal(fulfilled.length, 1, 'exactly one create wins the id');
   assert.equal(rejected.length, 1, 'the conflicting create is rejected');
   const winner = fulfilled[0]!.value as { id: string; dir: string };
-  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string }[];
-  assert.ok(listed.some((item) => item.id === 'account_same1'));
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; dir: string; loggedIn: boolean }[];
+  const kept = listed.find((item) => item.id === 'account_same1');
+  assert.ok(kept, 'the winner registration stays');
+  assert.equal(kept!.loggedIn, true, 'the winner token is not cleared by the rejected request');
   assert.ok(existsSync(winner.dir), 'the rejected request does not remove the winner directory');
 });
 
