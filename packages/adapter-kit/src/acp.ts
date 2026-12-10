@@ -583,13 +583,15 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           ? { type: 'http', name: server.name, url: server.url, headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ name, value })) }
           : { name: server.name, command: server.command ?? '', args: server.args ?? [], env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })) },
       );
+      const reopen = continueMethod(started.can);
       const opened = await (input.sessionId
-        ? started.request(continueMethod(started.can), { sessionId: input.sessionId, cwd: input.cwd, mcpServers }, 120_000).catch((error) => {
+        ? started.request(reopen, { sessionId: input.sessionId, cwd: input.cwd, mcpServers }, 120_000).catch((error) => {
             if (error instanceof RpcFailure && acpFailure(client, error)) throw error;
             const mapped = error instanceof RpcFailure ? client.loadError?.(error.data ?? {}, clientError(error)) : undefined;
             if (mapped instanceof Error) throw mapped;
             if (typeof mapped === 'string') throw new Error(mapped);
-            if (error instanceof RpcFailure && (
+            // These generic signs were seen on session/load; a resume error can quote a path, so only the client reads it.
+            if (reopen === 'session/load' && error instanceof RpcFailure && (
               error.code === -32002
               || error.data?.code === 'session_not_found'
               || error.data?.errorKind === 'session_not_found'

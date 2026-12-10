@@ -11,7 +11,7 @@ import * as sdk from '../src/sdk/index.ts';
 import type { AcpClient } from '@hostlet/adapter-kit';
 import type { Adapter, InstanceContext } from '../src/core/types.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { mention, testHost, until } from './helpers.ts';
+import { mention, testDirectory, testHost, until } from './helpers.ts';
 
 const fakeScript = fileURLToPath(new URL('./fake-acp.ts', import.meta.url));
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -352,7 +352,8 @@ test('a client that greets with only session resume is reopened by session/resum
     },
   } as AcpClient, 'model');
   const outside = scene();
-  const t = await testHost(undefined, [resumable, await fake()]);
+  // dsh quotes the requested cwd; a home whose path reads like "session not found" must not end the session.
+  const t = await testHost(testDirectory('hostlet session not found '), [resumable, await fake()]);
   test.after(() => t.close());
   test.after(() => rmSync(outside.dir, { recursive: true, force: true }));
   const topic = t.topics.create({ title: 'resume' });
@@ -367,7 +368,8 @@ test('a client that greets with only session resume is reopened by session/resum
   assert.equal(outside.read()[s1]!.reopened, 'session/resume');
   assert.equal(outside.heard(s1).length, 2);
 
-  // A cwd mismatch is a -32602 the client does not call gone: the turn fails and the session is kept.
+  // A cwd mismatch is a -32602 the client does not call gone, even though the quoted path reads like "not found":
+  // the turn fails and the session is kept.
   await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
   const cwd = outside.read()[s1]!.cwd;
   outside.set(s1, { cwd: `${cwd}-elsewhere` });
@@ -376,6 +378,13 @@ test('a client that greets with only session resume is reopened by session/resum
   assert.deepEqual(envelopes.at(-1), {
     data: {}, error: { code: -32602, message: `Invalid params: session cwd does not match: ${cwd}`, data: undefined },
   });
+  assert.equal(t.instances.sessionEnds(topic.id).filter((end) => end.memberId === member.id).length, 0);
+
+  // Back in its own directory the same session resumes.
+  outside.set(s1, { cwd });
+  await sendTurn(t, topic.id, 'deep', 'BACK\n!acp-no-usage');
+  assert.equal(t.instances.session(topic.id, member.id), s1);
+  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
 
   // A missing session is recognized from the envelope alone and replaced by a new one.
   outside.remove(s1);
