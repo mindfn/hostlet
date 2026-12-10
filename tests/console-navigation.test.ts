@@ -11031,8 +11031,8 @@ test('keys page switches add-account dialog between terminal login and subscript
     globalThis.__setField = (id, v) => { fieldValues[id] = v; };
     globalThis.val = (id) => fieldValues[id] ?? dlgFieldById(id)?.value ?? '';
     const storedKeys = [
-      { id: 'account_tok_on', name: 'Claude Sub 1', adapter: 'claude', authMode: 'token', dir: '/tmp/a1', managedDir: true, loggedIn: true },
-      { id: 'account_tok_off', name: 'Claude Sub 2', adapter: 'claude', authMode: 'token', dir: '/tmp/a2', managedDir: false, loggedIn: false },
+      { id: 'account_tok_on', name: 'Claude Sub 1', adapter: 'claude', method: 'token', dir: '/tmp/a1', managedDir: true, loggedIn: true },
+      { id: 'account_tok_off', name: 'Claude Sub 2', adapter: 'claude', method: 'token', dir: '/tmp/a2', managedDir: false, loggedIn: false },
     ];
     globalThis.hlFetch = (method, path, body) => {
       if (method === 'POST') __posts.push({ path, body });
@@ -11041,12 +11041,12 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path === '/api/keys/tiers') return Promise.resolve({});
       if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
       if (path === '/api/adapters') return Promise.resolve([
-        { name: 'codex', title: 'Codex', capabilities: { account: true, quota: true, detect: true, keys: ['openai-responses'] }, detected: { installed: true } },
-        { name: 'claude', title: 'Claude Code', capabilities: { account: true, accountToken: { label: '长效订阅 Token（claude setup-token）', placeholder: 'sk-ant-oat01-…', help: 'help' }, quota: false, detect: true, keys: ['anthropic'] }, detected: { installed: true } },
+        { name: 'codex', title: 'Codex', capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }], quota: true, detect: true, keys: ['openai-responses'] }, detected: { installed: true } },
+        { name: 'claude', title: 'Claude Code', capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: { label: '长效订阅 Token（claude setup-token）', placeholder: 'sk-ant-oat01-…', help: 'help' } }], quota: false, detect: true, keys: ['anthropic'] }, detected: { installed: true } },
       ]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new1', dir: '/tmp/account_new1' });
       if (path === '/api/keys/accounts') {
-        const created = { id: body.id, name: body.name, adapter: body.adapter, ...(body.authMode ? { authMode: body.authMode } : {}), dir: body.dir, managedDir: true, loggedIn: body.authMode === 'token' };
+        const created = { id: body.id, name: body.name, adapter: body.adapter, ...(body.method ? { method: body.method } : {}), dir: body.dir, managedDir: true, loggedIn: body.method === 'token' };
         storedKeys.push(created);
         return Promise.resolve(created);
       }
@@ -11068,24 +11068,27 @@ test('keys page switches add-account dialog between terminal login and subscript
   assert.equal(vm.accounts[1].clearToken, false);
 
   await nav.run("A['plugin:keys/hlAccountAdd']()");
-  // Default first client is Codex (no accountToken) -> no mode field, button is 登录
-  assert.equal(nav.run('!!dlgFieldById("hl-account-mode")'), false);
+  // Default first client is Codex (one method) -> no method field, button is 登录, name follows the choice
+  assert.equal(nav.run('!!dlgFieldById("hl-account-method")'), false);
   assert.equal(nav.run('S.dialog.ok'), '登录');
+  assert.equal(nav.run('dlgFieldById("hl-account-name").value'), 'Codex · 浏览器登录');
 
-  // Switch client to Claude -> mode field appears; switch mode to token -> token field appears and button becomes 保存
+  // Switch client to Claude -> method field appears and the default name follows; switching method updates it too
   nav.run("CHANGES['plugin:keys/hlAccountAddClient']({ target: { value: 'claude' } })");
-  assert.equal(nav.run('!!dlgFieldById("hl-account-mode")'), true);
+  assert.equal(nav.run('!!dlgFieldById("hl-account-method")'), true);
   assert.equal(nav.run('!!dlgFieldById("hl-account-token")'), false);
-  nav.run("CHANGES['plugin:keys/hlAccountAddMode']({ target: { value: 'token' } })");
+  assert.equal(nav.run('dlgFieldById("hl-account-name").value'), 'Claude Code · 浏览器登录');
+  nav.run("CHANGES['plugin:keys/hlAccountAddMethod']({ target: { value: 'token' } })");
   assert.equal(nav.run('!!dlgFieldById("hl-account-token")'), true);
   assert.equal(nav.run('S.dialog.ok'), '保存');
+  assert.equal(nav.run('dlgFieldById("hl-account-name").value'), 'Claude Code · 长效订阅 Token（claude setup-token）');
 
-  // Submit token account -> posts authMode=token + token even after dialogSubmit clears S.dialog, and does NOT call /login terminal endpoint
+  // Submit token account -> posts method=token + token even after dialogSubmit clears S.dialog, and does NOT call /login terminal endpoint
   nav.run('__setField("hl-account-name", "Claude New"); __setField("hl-account-client", "claude"); __setField("hl-account-token", "sk-ant-oat01-ui"); __setField("hl-account-dir", "/tmp/account_new1");');
   await nav.run('(() => { const on = S.dialog.on; S.dialog = null; return on(); })()');
   const posts = JSON.parse(nav.run('JSON.stringify(__posts)') as string);
   const createdPost = posts.find((p: any) => p.path === '/api/keys/accounts');
-  assert.deepEqual(createdPost.body, { id: 'account_new1', name: 'Claude New', adapter: 'claude', dir: '/tmp/account_new1', authMode: 'token', token: 'sk-ant-oat01-ui' });
+  assert.deepEqual(createdPost.body, { id: 'account_new1', name: 'Claude New', adapter: 'claude', dir: '/tmp/account_new1', method: 'token', token: 'sk-ant-oat01-ui' });
   assert.equal(posts.some((p: any) => p.path.endsWith('/login')), false);
 
   // Set token on cleared token account via hlAccountToken

@@ -398,8 +398,10 @@ function burnFixture(state: BurnState): Plugin {
         }),
         account: {
           env: (dir) => ({ PROFILE: dir }),
-          login: [process.execPath, '-e', ''],
-          token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) },
+          methods: [
+            { id: 'login', name: 'Login', login: [process.execPath, '-e', ''] },
+            { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) } },
+          ],
         },
         async quota(context) {
           state.calls.push(context);
@@ -486,8 +488,8 @@ test('keys quota burn operations sample accounts, expose member-readable burn da
   const keyed = h.members.save({ name: 'Keyed', handle: 'keyedburn', adapter: 'burnfix', key: keyId });
   const caller = { member: local, topicId: topic.id };
 
-  const signedIn = await entry.invoke('keys.account_add', { adapter: 'burnfix', name: 'Signed in', authMode: 'token', token: 'in-token' }) as { id: string };
-  const signedOut = await entry.invoke('keys.account_add', { adapter: 'burnfix', name: 'Signed out', authMode: 'token', token: 'out-token' }) as { id: string };
+  const signedIn = await entry.invoke('keys.account_add', { adapter: 'burnfix', name: 'Signed in', method: 'token', token: 'in-token' }) as { id: string };
+  const signedOut = await entry.invoke('keys.account_add', { adapter: 'burnfix', name: 'Signed out', method: 'token', token: 'out-token' }) as { id: string };
   await entry.invoke('keys.account_logout', { id: signedOut.id });
 
   await assert.rejects(entry.invoke('keys.tier_set', { key: signedIn.id, tier: '5x' }, caller), /不给成员|控制台/);
@@ -629,7 +631,7 @@ test('keys quota burn compares Hostlet usage only at client scope and refuses mu
   assert.equal(local.hostletUsage.inputTokens, 200);
   assert.equal(local.hostletUsage.coverage.any, 2);
 
-  const secondAccount = await entry.invoke('keys.account_add', { adapter: 'burnfix', name: 'Second', authMode: 'token', token: 'second-token' }) as { id: string };
+  const secondAccount = await entry.invoke('keys.account_add', { adapter: 'burnfix', name: 'Second', method: 'token', token: 'second-token' }) as { id: string };
   const multi = await entry.invoke('keys.quota_burn', {}) as any;
   assert.equal(multi.hostletUsage.byClient.burnfix.turns, 2, 'the client aggregate remains visible');
   assert.equal(multi.hostletUsage.byClient.burnfix.attribution, 'unattributed_multi_account');

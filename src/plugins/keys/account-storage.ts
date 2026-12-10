@@ -14,10 +14,12 @@ const within = (parent: string, child: string) => child === parent || child.star
  * that neither hold nor sit inside its credentials or another offered path. `sessions` only when allowed.
  */
 function declared(dir: string, client: ClientAccount | undefined, sessions: boolean): ClientAccountStorage[] {
-  let credential: string | undefined;
-  if (client?.credentialFile) {
-    const rel = relative(dir, client.credentialFile(dir));
-    if (rel && !isAbsolute(rel) && !rel.startsWith('..')) credential = rel.split(sep).join('/');
+  const credentials: string[] = [];
+  for (const method of client?.methods ?? []) {
+    const file = method.credentialFile?.(dir);
+    if (!file) continue;
+    const rel = relative(dir, file);
+    if (rel && !isAbsolute(rel) && !rel.startsWith('..')) credentials.push(rel.split(sep).join('/'));
   }
   const out: ClientAccountStorage[] = [];
   for (const item of [OS_CACHE, ...(client?.storage?.(dir) ?? [])]) {
@@ -25,7 +27,7 @@ function declared(dir: string, client: ClientAccount | undefined, sessions: bool
     if (typeof item.path !== 'string' || !item.path || item.path.includes('\\') || posix.isAbsolute(item.path)) continue;
     const path = posix.normalize(item.path).replace(/\/+$/, '');
     if (!path || path === '.' || path === '..' || path.startsWith('../')) continue;
-    if (credential && (within(path, credential) || within(credential, path))) continue;
+    if (credentials.some((credential) => within(path, credential) || within(credential, path))) continue;
     if (out.some((other) => within(other.path, path) || within(path, other.path))) continue;
     out.push({ path, kind: item.kind });
   }

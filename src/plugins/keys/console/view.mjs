@@ -39,6 +39,11 @@ export default function (ui) {
   let running = 0, observer = null;
   function quotaFingerprint(rep) { return JSON.stringify([rep.adapter, rep.key, rep.options, rep.env, rep.loggedIn]); }
   function adapterOf(rep) { return (adapterRows || []).find(function (a) { return a.name === rep?.adapter; }); }
+  function accountMethodsOf(a) { return (a && a.capabilities && a.capabilities.accountMethods) || []; }
+  function accountMethodOf(a, account) {
+    const methods = accountMethodsOf(a);
+    return (account && account.method && methods.find(function (m) { return m.id === account.method; })) || null;
+  }
   function quotaAllowed(rep) { return !!rep && (!('loggedIn' in rep) || !!rep.loggedIn) && !!adapterOf(rep)?.capabilities?.quota; }
   function quotaState(rep) {
     if (!rep) return null;
@@ -371,12 +376,14 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     const clientState = !a ? '' : !a.capabilities?.detect ? ui.tc('hl.members.clientRegistered') :
       a.detected?.installed ? [ui.tc('hl.members.clientDetected'), a.detected.version || a.detected.note].filter(Boolean).join(' · ') :
       [ui.tc('hl.members.clientMissing'), a.detected?.note].filter(Boolean).join(' · ');
-    const isToken = account?.authMode === 'token';
-    const tokenCap = a?.capabilities?.accountToken;
+    const methods = accountMethodsOf(a);
+    const method = accountMethodOf(a, account);
+    const tokenMethod = method && method.token ? method : null;
+    const isToken = !!tokenMethod;
     const tier = allTiers[g.key] || account?.tier || '';
     const kv = [{ k: t('kvClient'), v: [client, clientState].filter(Boolean).join(' · ') }];
     if (tier) kv.push({ k: t('setTier'), v: tier });
-    if (isToken) kv.push({ k: t('authMode'), v: tokenCap?.label || t('authToken') });
+    if (account && method && (methods.length > 1 || method.name)) kv.push({ k: t('authMode'), v: method.name || (isToken ? t('authToken') : t('authLogin')) });
     if (account) kv.push({ k: t('accountDir'), v: account.dir, copy: true });
     kv.push({ k: t('kvMembers'), v: g.members.map(function (m) {
       return m.name + ' (@' + m.handle + ')' + (m.enabled ? '' : ui.tc('hl.members.disabledTag'));
@@ -391,6 +398,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
       key: g.key, id: account?.id, title: account ? account.name : client,
       identity: { name: client, avatarPath: a?.icon, color: a?.memberTemplate?.color },
       sub: [account ? client : t(g.configured ? 'configuredAccount' : 'localAccount'),
+        method && methods.length > 1 ? method.name : '',
         isToken ? t('authToken') : '',
         tier,
         account ? t(stateKey) : '',
@@ -399,10 +407,10 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
       supportsQuota: hasQuota, quota: hasQuota ? quotaRings(rep, null, true) : null, quotaRefreshing: hasQuota && quotaLoading(rep),
       quotaNote: adaptersLoaded && !a?.capabilities?.quota ? t('noQuota') : '',
       quotas: quotas, kv: kv,
-      login: canManage && !isToken && !!a?.capabilities.account && !account.loggedIn,
-      setToken: canManage && isToken && !!tokenCap && !account.loggedIn,
-      updateToken: canManage && isToken && !!tokenCap && !!account.loggedIn,
-      logout: canManage && !isToken && !!account.loggedIn,
+      login: canManage && !!method && !isToken && !account.loggedIn,
+      setToken: canManage && isToken && !!tokenMethod && !account.loggedIn,
+      updateToken: canManage && isToken && !!tokenMethod && !!account.loggedIn,
+      logout: canManage && !!method && !isToken && !!account.loggedIn,
       clearToken: canManage && isToken && !!account.loggedIn,
       remove: canManage && !g.members.length,
       canEditTier: !readOnly,
@@ -559,28 +567,30 @@ async function hlAccountTerminal(account) {
   ui.dialog({ title: title, layout: 'viewport', text: account.dir && t('loginDir', account.dir),
     commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
 }
-function hlAccountAddFields(clients, adapterName, mode, values) {
+function hlAccountAddFields(clients, adapterName, methodId, values) {
   const selected = clients.find(function (a) { return a.name === adapterName; }) || clients[0];
-  const tokenCap = selected?.capabilities?.accountToken;
-  const authMode = tokenCap && mode === 'token' ? 'token' : 'login';
+  const methods = accountMethodsOf(selected);
+  const method = (methodId && methods.find(function (m) { return m.id === methodId; })) || methods[0] || null;
+  const defaultName = method ? (selected.title + ' · ' + method.name) : '';
   const fields = [
-    { id: 'hl-account-name', label: ui.tc('hl.common.name'), value: values.name || '', req: true },
+    { id: 'hl-account-name', label: ui.tc('hl.common.name'), value: values.name || defaultName, req: true },
     { id: 'hl-account-client', label: t('kvClient'), value: selected.name,
       options: clients.map(function (a) { return [a.name, a.title]; }), change: ui.key('hlAccountAddClient') }
   ];
+  if (methods.length > 1) {
+    fields.push({ id: 'hl-account-method', label: t('authMode'), value: method ? method.id : '',
+      options: methods.map(function (m) { return [m.id, m.name]; }), change: ui.key('hlAccountAddMethod') });
+  }
+  const tokenCap = method && method.token;
   if (tokenCap) {
-    fields.push({ id: 'hl-account-mode', label: t('authMode'), value: authMode,
-      options: [['login', t('authLogin')], ['token', tokenCap.label]], change: ui.key('hlAccountAddMode') });
-    if (authMode === 'token') {
-      fields.push({ id: 'hl-account-token', label: t('tokenLabel'), value: values.token || '', req: true,
-        placeholder: tokenCap.placeholder || '', help: tokenCap.help || '' });
-    }
+    fields.push({ id: 'hl-account-token', label: t('tokenLabel'), value: values.token || '', req: true,
+      placeholder: tokenCap.placeholder || '', help: tokenCap.help || '' });
   }
   fields.push({ id: 'hl-account-dir', label: t('accountDir'), value: values.dir || '', req: true,
     foot: t('accountDirHelp'), links: [{ label: t('chooseDir'), act: ui.key('hlAccountPickDir') }] });
-  return { fields: fields, authMode: authMode };
+  return { fields: fields, method: method, defaultName: defaultName };
 }
-function hlAccountAddSync(adapterName, mode) {
+function hlAccountAddSync(adapterName, methodId) {
   const form = ui.dialogState();
   if (!form?.accountAdd) return;
   ui.syncDialog();
@@ -589,44 +599,56 @@ function hlAccountAddSync(adapterName, mode) {
     token: ui.dialogField('hl-account-token')?.value || '',
     dir: ui.dialogField('hl-account-dir')?.value || form.accountAdd.draft.dir
   };
-  const next = hlAccountAddFields(form.accountAdd.clients, adapterName, mode, values);
+  const autoName = !values.name || values.name === (form.accountAdd.nameDefault || '');
+  const next = hlAccountAddFields(form.accountAdd.clients, adapterName, methodId,
+    { name: autoName ? '' : values.name, token: values.token, dir: values.dir });
   form.accountAdd.adapter = adapterName;
-  form.accountAdd.mode = next.authMode;
+  form.accountAdd.method = next.method ? next.method.id : '';
+  form.accountAdd.nameDefault = next.defaultName;
   form.fields = next.fields;
-  form.ok = next.authMode === 'token' ? ui.tc('hl.common.save') : t('login');
+  form.ok = next.method && next.method.token ? ui.tc('hl.common.save') : t('login');
   ui.render();
+  // The engine keeps an untouched text input's value across a field refresh; when the name is still the default,
+  // write the new default straight into the input so the browser shows the client/method that will be saved.
+  if (autoName) {
+    const input = typeof document !== 'undefined' ? document.getElementById('hl-account-name') : null;
+    if (input) input.value = next.defaultName;
+  }
 }
-changes.hlAccountAddClient = function (e) { hlAccountAddSync(e.target.value, 'login'); };
-changes.hlAccountAddMode = function (e) { hlAccountAddSync(ui.dialogState()?.accountAdd?.adapter, e.target.value); };
+changes.hlAccountAddClient = function (e) { hlAccountAddSync(e.target.value, ''); };
+changes.hlAccountAddMethod = function (e) { hlAccountAddSync(ui.dialogState()?.accountAdd?.adapter, e.target.value); };
 actions.hlAccountAdd = async function () {
   const previous = ui.dialogState(), route = ui.route().route;
   const draft = await ui.request('POST', '/api/keys/accounts/draft', {}).catch(ui.fail);
   if (!draft || ui.dialogState() !== previous || ui.route().route !== route) return;
-  const clients = (adapterRows || []).filter(function (a) { return a.capabilities.account; });
-  const initial = hlAccountAddFields(clients, clients[0].name, 'login', { dir: draft.dir });
-  const state = { draft: draft, clients: clients, adapter: clients[0].name, mode: initial.authMode };
-  ui.dialog({ title: t('addAccount'), ok: initial.authMode === 'token' ? ui.tc('hl.common.save') : t('login'),
+  const clients = (adapterRows || []).filter(function (a) { return accountMethodsOf(a).length; });
+  if (!clients.length) return;
+  const initial = hlAccountAddFields(clients, clients[0].name, '', { dir: draft.dir });
+  const state = { draft: draft, clients: clients, adapter: clients[0].name, method: initial.method ? initial.method.id : '', nameDefault: initial.defaultName };
+  ui.dialog({ title: t('addAccount'), ok: initial.method && initial.method.token ? ui.tc('hl.common.save') : t('login'),
     accountAdd: state, fields: initial.fields, on: function () {
       const name = ui.val('hl-account-name'), adapter = ui.val('hl-account-client'), dir = ui.val('hl-account-dir');
-      const mode = state.mode === 'token' ? 'token' : 'login';
-      const token = mode === 'token' ? ui.val('hl-account-token') : '';
-      if (!name || !dir || (mode === 'token' && !token)) return false;
+      const methods = accountMethodsOf((adapterRows || []).find(function (a) { return a.name === adapter; }));
+      const methodId = state.method || (methods[0] && methods[0].id);
+      const method = methods.find(function (m) { return m.id === methodId; });
+      const token = method && method.token ? ui.val('hl-account-token') : '';
+      if (!name || !dir || (method && method.token && !token)) return false;
       const body = { id: draft.id, name: name, adapter: adapter, dir: dir };
-      if (mode === 'token') {
-        body.authMode = 'token';
-        body.token = token;
-      }
+      if (method) body.method = method.id;
+      if (token) body.token = token;
       return (async function () {
         const account = await ui.request('POST', '/api/keys/accounts', body);
         await readKeys();
-        if (mode === 'token') ui.toast(t('tokenSaved', account.name));
+        if (method && method.token) ui.toast(t('tokenSaved', account.name));
         else await hlAccountTerminal(account).catch(ui.fail);
       })();
     } });
 };
 actions.hlAccountToken = function (d) {
   const account = keys.find(function (k) { return k.id === d.id; });
-  const tokenCap = adapterRows?.find(function (a) { return a.name === account?.adapter; })?.capabilities?.accountToken;
+  const a = adapterRows?.find(function (x) { return x.name === account?.adapter; });
+  const method = accountMethodOf(a, account);
+  const tokenCap = method && method.token;
   if (!account || !tokenCap) return;
   ui.dialog({ title: t('tokenTitle', account.name), ok: ui.tc('hl.common.save'), fields: [
     { id: 'hl-account-token', label: t('tokenLabel'), value: '', req: true,
@@ -652,7 +674,9 @@ actions.hlAccountPickDir = async function () {
 actions.hlAccountLogin = function (d) { return hlAccountTerminal(keys.find(function (k) { return k.id === d.id; })).catch(ui.fail); };
 actions.hlAccountLogout = function (d) {
   const account = keys.find(function (k) { return k.id === d.id; });
-  const isToken = account?.authMode === 'token';
+  const a = adapterRows?.find(function (x) { return x.name === account?.adapter; });
+  const method = accountMethodOf(a, account);
+  const isToken = !!(method && method.token);
   ui.dialog({ title: t(isToken ? 'tokenClearTitle' : 'logoutTitle', account.name),
     text: t(isToken ? 'tokenClearText' : 'logoutText'),
     ok: t(isToken ? 'tokenClear' : 'logout'), danger: true,

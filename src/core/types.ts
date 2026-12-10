@@ -40,17 +40,34 @@ export interface ClientAccountToken {
   env(dir: string, token: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
 }
 
-/** A client-owned login. Only the adapter knows how to place its native credentials in this directory. */
-export interface ClientAccount {
-  env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+/** A command that signs in, built from the account's resolved environment. */
+export type ClientLoginCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]]);
+
+/** A logout command; a function may return nothing when the account is already signed out at execution time. */
+export type ClientLogoutCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]] | undefined);
+
+/** One way to sign in to a client: an interactive login, or a pasted subscription token. */
+export interface ClientLoginMethod {
+  /** Stable id stored on the account, e.g. `google-ai-plan` or `token`. */
+  id: string;
+  /** What the owner sees, e.g. "Google AI Ultra" or "长效订阅 Token". */
+  name: string;
+  login?: ClientLoginCommand;
+  logout?: ClientLogoutCommand;
   credentialFile?(dir: string): string;
   /** Optional sign-in check when credentials live outside a single file (e.g. OS keychain). */
   checkLogin?(dir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
-  /** Native account commands may be built from the account's resolved environment. */
-  login: [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]]);
-  logout?: ClientAccount['login'];
-  /** Optional pasted subscription token mode (e.g. Claude setup-token), sharing the same account directory. */
+  /** The authorization page printed by this CLI and any environment needed to suppress its own browser launch. */
+  loginBrowser?: { endpoint: string; env?: NodeJS.ProcessEnv };
+  /** Pasted subscription token mode, sharing the account directory. */
   token?: ClientAccountToken;
+}
+
+/** A client-owned login. Only the adapter knows how to place its native credentials in this directory. */
+export interface ClientAccount {
+  env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+  /** The ways this client can sign in. One account uses one of them. */
+  methods: ClientLoginMethod[];
   /**
    * What the client keeps in this directory that the owner may clean from Storage, as paths relative to it:
    * rebuildable `cache`, its own `log`s, and `sessions` (conversation history; the next turn opens a new session).

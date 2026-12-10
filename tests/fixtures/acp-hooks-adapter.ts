@@ -24,7 +24,6 @@ export function acpHooksAdapterPlugin(id = 'devin') {
           DEVIN_SESSIONS_DIR: undefined, DEVIN_SESSION_STORE: undefined, CHISEL_SESSION_DB: undefined,
           DEVIN_API_KEY: undefined, WINDSURF_API_KEY: undefined,
         }),
-        credentialFile: (dir) => join(dir, 'data', 'devin', 'credentials.toml'),
         storage: () => [
           { path: 'data/devin/cli/sessions.db', kind: 'sessions' },
           { path: 'data/devin/cli/sessions.db-wal', kind: 'sessions' },
@@ -33,9 +32,13 @@ export function acpHooksAdapterPlugin(id = 'devin') {
           { path: 'data/devin/cli/logs', kind: 'log' },
           { path: 'cache/devin', kind: 'cache' },
         ],
-        login: (env) => accountCommand(env, 'auth', 'login', '--force-manual-token-flow'),
-        logout: (env) => accountCommand(env, 'auth', 'logout'),
-        loginBrowser: { endpoint: 'https://app.devin.ai/auth/cli/continue' },
+        methods: [{
+          id: 'login', name: 'Devin 登录',
+          credentialFile: (dir) => join(dir, 'data', 'devin', 'credentials.toml'),
+          login: (env) => accountCommand(env, 'auth', 'login', '--force-manual-token-flow'),
+          logout: (env) => accountCommand(env, 'auth', 'logout'),
+          loginBrowser: { endpoint: 'https://app.devin.ai/auth/cli/continue' },
+        }],
       },
       accountArgs(env, args) {
         const subcommand = Math.max(args.indexOf('acp'), 0);

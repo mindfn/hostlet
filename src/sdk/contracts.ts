@@ -147,13 +147,6 @@ export interface CommandTerminal {
 /** Receives the command's current replay buffer, including records split across PTY reads. */
 export type CommandOutput = (output: string) => Promise<unknown> | void;
 
-declare module '../core/types.ts' {
-  interface ClientAccount {
-    /** The authorization page printed by this CLI and any environment needed to suppress its own browser launch. */
-    loginBrowser?: { endpoint: string; env?: NodeJS.ProcessEnv };
-  }
-}
-
 declare module '../runtime/runtime.ts' {
   interface Services {
     console: ConsoleRegistry;

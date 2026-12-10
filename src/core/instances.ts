@@ -1330,12 +1330,18 @@ export const instancesPlugin = (home: Home): Plugin => ({
         capabilities: {
           detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
           keys: adapter.protocols ?? [], account: !!adapter.account,
-          ...(adapter.account?.token ? {
-            accountToken: {
-              label: adapter.account.token.label,
-              ...(adapter.account.token.placeholder ? { placeholder: adapter.account.token.placeholder } : {}),
-              ...(adapter.account.token.help ? { help: adapter.account.token.help } : {}),
-            },
+          ...(adapter.account ? {
+            accountMethods: adapter.account.methods.map((method) => ({
+              id: method.id,
+              name: method.name,
+              ...(method.token ? {
+                token: {
+                  label: method.token.label,
+                  ...(method.token.placeholder ? { placeholder: method.token.placeholder } : {}),
+                  ...(method.token.help ? { help: method.token.help } : {}),
+                },
+              } : {}),
+            })),
           } : {}),
           command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
         },

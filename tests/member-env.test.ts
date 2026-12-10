@@ -265,7 +265,7 @@ test('Claude account token and API key auth override same-named member env while
 
   const accountResponse = await fetch(`${host.host.url}/api/keys/accounts`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ name: 'Claude token account', adapter: 'claude', authMode: 'token', token: 'account-token-secret' }),
+    body: JSON.stringify({ name: 'Claude token account', adapter: 'claude', method: 'token', token: 'account-token-secret' }),
   });
   if (accountResponse.status !== 200) assert.fail(await accountResponse.text());
   const account = await accountResponse.json() as { id: string };

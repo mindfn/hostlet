@@ -27,13 +27,16 @@ export const kimiAdapterPlugin = acpClientPlugin(
     icon: '/clients/kimi.svg',
     account: {
       env: (dir) => ({ ...KIMI_CLEAN_AUTH_ENV, KIMI_CODE_HOME: join(dir, '.kimi-code') }),
-      credentialFile: (dir) => join(dir, '.kimi-code', 'credentials', 'kimi-code.json'),
       // Its own cache and logs under KIMI_CODE_HOME. Sessions are not offered: losing one is not known to read as a gone session here.
       storage: () => [
         { path: '.kimi-code/cache', kind: 'cache' },
         { path: '.kimi-code/logs', kind: 'log' },
       ],
-      login: [KIMI_COMMAND, 'login'],
+      methods: [{
+        id: 'login', name: 'Kimi 登录',
+        credentialFile: (dir) => join(dir, '.kimi-code', 'credentials', 'kimi-code.json'),
+        login: [KIMI_COMMAND, 'login'],
+      }],
     },
     quota: kimiQuota,
     // Kimi's documented way to run on a key without touching its config: the KIMI_MODEL_* variables make a

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -122,13 +122,15 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
   t.after(h.instances.registerAdapter('removal-test', {
     ...echo, account: {
-      env: (dir) => ({ PROFILE: dir }), login: [process.execPath],
-      token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) },
-      logout: [process.execPath, '-e', program, control, trace, metadata],
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [
+        { id: 'login', name: 'Login', login: [process.execPath], logout: [process.execPath, '-e', program, control, trace, metadata] },
+        { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) }, logout: [process.execPath, '-e', program, control, trace, metadata] },
+      ],
     },
   }));
   const account = await entry.invoke('keys.account_add', {
-    adapter: 'removal-test', name: 'Removal', authMode: 'token', token: 'fixture',
+    adapter: 'removal-test', name: 'Removal', method: 'token', token: 'fixture',
   }) as { id: string; dir: string };
   const remove = () => entry.invoke('keys.remove', { id: account.id });
   const secret = () => JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[account.id];
@@ -160,11 +162,201 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
   assert.equal(secret(), undefined);
   assert.equal(JSON.parse(readFileSync(metadata, 'utf8')).length, 0);
 
-  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal' }) as { id: string; dir: string };
+  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal', method: 'login' }) as { id: string; dir: string };
   rmSync(empty.dir, { recursive: true });
   await entry.invoke('keys.remove', { id: empty.id });
   assert.equal(existsSync(empty.dir), false);
-  assert.ok(readFileSync(trace, 'utf8').endsWith('[false,false]\n'), 'logout also runs for an already signed-out profile');
+  assert.ok(!readFileSync(trace, 'utf8').includes('[false,false]'), 'a confirmed signed-out profile is removed without a logout');
+});
+
+test('a confirmed signed-out account is removed without logout, and an unknown state is reported', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const control = join(h.home, 'login-state');
+  const trace = join(h.home, 'logout-unknown-trace');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('flaky-login', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{
+        id: 'login', name: 'Login', login: [process.execPath],
+        logout: [process.execPath, '-e', `require('fs').appendFileSync(${JSON.stringify(trace)}, 'x')`],
+        checkLogin() {
+          const state = statSync(control, { throwIfNoEntry: false }) ? readFileSync(control, 'utf8').trim() : 'false';
+          if (state === 'throw') throw new Error('cannot read the login state');
+          return state === 'true';
+        },
+      }],
+    },
+  }));
+  const unknown = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'Unknown' }) as { id: string };
+  writeFileSync(control, 'throw');
+  await assert.rejects(entry.invoke('keys.account_logout', { id: unknown.id }), /无法确认/);
+  await assert.rejects(entry.invoke('keys.remove', { id: unknown.id }), /无法确认/);
+  assert.equal(existsSync(trace), false);
+
+  writeFileSync(control, 'false');
+  await entry.invoke('keys.remove', { id: unknown.id });
+  assert.equal(existsSync(trace), false, 'a confirmed signed-out profile needs no logout');
+
+  const signedIn = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'SignedIn' }) as { id: string };
+  writeFileSync(control, 'true');
+  await entry.invoke('keys.remove', { id: signedIn.id });
+  assert.equal(readFileSync(trace, 'utf8'), 'x', 'a signed-in profile logs out before removal');
+});
+
+test('an account whose method the client dropped is unavailable, refuses operations, and can still be removed', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  const two = h.instances.registerAdapter('shrink-method', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [
+        { id: 'login', name: 'Login', login: [process.execPath] },
+        { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) } },
+      ],
+    },
+  });
+  const account = await entry.invoke('keys.account_add', { adapter: 'shrink-method', name: 'Shrink', method: 'token', token: 'secret' }) as { id: string };
+  two();
+  h.instances.registerAdapter('shrink-method', { ...echo, account: { env: (dir) => ({ PROFILE: dir }), methods: [{ id: 'login', name: 'Login', login: [process.execPath] }] } });
+  const url = h.host.url;
+  const list = await (await fetch(url + '/api/keys')).json() as { id: string; loggedIn: unknown }[];
+  assert.equal(list.find((item) => item.id === account.id)?.loggedIn, null, 'an unavailable method shows as unknown, not signed in');
+  for (const action of ['login', 'logout', 'token']) {
+    const body = action === 'token' ? { token: 'x' } : {};
+    const res = await fetch(`${url}/api/keys/${account.id}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(res.status, 409, action + ' is refused for a missing method');
+  }
+  assert.equal((await fetch(`${url}/api/keys/${account.id}`, { method: 'DELETE' })).status, 200);
+});
+
+test('an account whose client cannot initialize its directory is not reported created', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('bad-init', {
+    ...echo, account: {
+      env: () => { throw new Error('cannot create the private database'); },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad' }), /初始化失败/);
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { adapter?: string }[];
+  assert.equal(listed.some((item) => item.adapter === 'bad-init'), false);
+
+  // A directory the owner picked is kept, empty, with its original mode; only a directory this call created is removed.
+  const chosen = realpathSync(mkdtempSync(join(tmpdir(), 'hostlet-init-fail-')));
+  t.after(() => rmSync(chosen, { recursive: true, force: true }));
+  chmodSync(chosen, 0o750);
+  await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad again', dir: chosen }), /初始化失败/);
+  assert.ok(existsSync(chosen), 'the pre-existing directory stays');
+  assert.equal(statSync(chosen).mode & 0o777, 0o750);
+  assert.deepEqual(readdirSync(chosen), []);
+});
+
+test('concurrent account creation keeps both registrations', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('slow-init', {
+    ...echo, account: {
+      env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  const [a, b] = await Promise.all([
+    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'A' }) as Promise<{ id: string }>,
+    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'B' }) as Promise<{ id: string }>,
+  ]);
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; adapter?: string }[];
+  assert.ok(listed.some((item) => item.id === a.id), 'the first account is registered');
+  assert.ok(listed.some((item) => item.id === b.id), 'the second account is registered');
+  assert.equal(listed.filter((item) => item.adapter === 'slow-init').length, 2);
+});
+
+test('a conflicting concurrent create is rejected without touching the successful account', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('slow-init', {
+    ...echo, account: {
+      env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
+      methods: [
+        { id: 'login', name: 'Login', login: [process.execPath] },
+        { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, TOKEN: token }) } },
+      ],
+    },
+  }));
+  const post = (name: string, token: string) => fetch(h.host.url + '/api/keys/accounts', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ adapter: 'slow-init', name, id: 'account_same1', method: 'token', token }),
+  });
+  const [first, second] = await Promise.all([post('A', 'token-a'), post('B', 'token-b')]);
+  assert.deepEqual([first.status, second.status].sort((a, b) => a - b), [200, 409], 'one create succeeds and the conflicting one is 409');
+  const winnerToken = first.status === 200 ? 'token-a' : 'token-b';
+  const secrets = JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8')) as Record<string, string>;
+  assert.equal(secrets['account_same1'], winnerToken, 'the stored token is the one from the winning request');
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; dir: string; loggedIn: boolean }[];
+  const kept = listed.find((item) => item.id === 'account_same1');
+  assert.ok(kept, 'the winner registration stays');
+  assert.equal(kept!.loggedIn, true, 'the winner token is not cleared by the rejected request');
+  assert.ok(existsSync(kept!.dir), 'the rejected request does not remove the winner directory');
+});
+
+test('reloading the keys plugin waits for an accepted account creation', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('slow-init', {
+    ...echo, account: {
+      env: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return {}; },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  const creation = entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'Slow', id: 'account_reload1' }) as Promise<{ id: string; dir: string }>;
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  const reload = entry.invoke('host.plugin_reload', { name: 'keys' });
+  // The reload must not return while an accepted creation is still initializing.
+  const first = await Promise.race([creation.then(() => 'creation'), reload.then(() => 'reload')]);
+  assert.equal(first, 'creation', 'the reload waits until the in-flight creation finishes');
+  const account = await creation;
+  await reload;
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string }[];
+  assert.ok(listed.some((item) => item.id === 'account_reload1'), 'the old creation registered before the reload finished');
+  assert.ok(existsSync(account.dir));
+  // The reloaded plugin sees the finished account, so the same id is now a duplicate rather than a second create.
+  await assert.rejects(entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'Again', id: 'account_reload1' }), /已被使用/);
+});
+
+test('logout reports the status it decided, not a later re-read', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  // signed in before, signed out after the logout, and a later re-read would claim signed in again.
+  const outcomes = ['true', 'false', 'true'];
+  let queries = 0;
+  t.after(h.instances.registerAdapter('racy-login', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{
+        id: 'login', name: 'Login', login: [process.execPath], logout: [process.execPath, '-e', ''],
+        checkLogin() { return outcomes[Math.min(queries++, outcomes.length - 1)] === 'true'; },
+      }],
+    },
+  }));
+  const account = await entry.invoke('keys.account_add', { adapter: 'racy-login', name: 'Racy' }) as { id: string };
+  queries = 0;
+  const result = await entry.invoke('keys.account_logout', { id: account.id }) as { loggedIn: boolean };
+  assert.equal(result.loggedIn, false, 'the response uses the decided signed-out status');
 });
 
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
@@ -253,7 +445,7 @@ test('native logins stay separate through terminal login, model discovery, turns
     const accounts = await Promise.all(['North', 'South'].map((name) =>
       json<Account>('/api/keys/accounts', { name: adapter + '-' + name, adapter })));
     for (const account of accounts) {
-      assert.deepEqual(Object.keys(account).sort(), ['adapter', 'dir', 'id', 'loggedIn', 'managedDir', 'name']);
+      assert.deepEqual(Object.keys(account).sort(), ['adapter', 'dir', 'id', 'loggedIn', 'managedDir', 'method', 'name']);
       assert.equal(account.loggedIn, false);
       assert.equal(statSync(join(h.home, 'secrets', 'accounts', account.id)).mode & 0o777, 0o700);
       if (adapter === 'devin') {
@@ -400,26 +592,28 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   }
 
   // Adapter capabilities: claude, codex, kimi all declare account; only claude declares accountToken.
-  const adapters = await json<{ name: string; capabilities: { account: boolean; accountToken?: { label: string } } }[]>('/api/adapters');
+  const adapters = await json<{ name: string; capabilities: { account: boolean; accountMethods?: { id: string; name: string; token?: { label: string } }[] } }[]>('/api/adapters');
   for (const name of ['claude', 'codex', 'kimi']) {
     assert.equal(adapters.find((a) => a.name === name)?.capabilities.account, true);
   }
-  assert.ok(adapters.find((a) => a.name === 'claude')?.capabilities.accountToken?.label);
-  assert.equal(adapters.find((a) => a.name === 'codex')?.capabilities.accountToken, undefined);
-  assert.equal(adapters.find((a) => a.name === 'kimi')?.capabilities.accountToken, undefined);
+  const claudeMethods = adapters.find((a) => a.name === 'claude')?.capabilities.accountMethods ?? [];
+  assert.ok(claudeMethods.some((m) => m.token?.label));
+  assert.ok(claudeMethods.some((m) => !m.token));
+  assert.equal((adapters.find((a) => a.name === 'codex')?.capabilities.accountMethods ?? []).some((m) => m.token), false);
+  assert.equal((adapters.find((a) => a.name === 'kimi')?.capabilities.accountMethods ?? []).some((m) => m.token), false);
 
   // Token mode validation: rejected on non-token adapters and rejected when empty.
-  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Bad', adapter: 'codex', authMode: 'token', token: 'tok' })).status, 409);
-  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Empty', adapter: 'claude', authMode: 'token', token: '   ' })).status, 400);
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Bad', adapter: 'codex', method: 'token', token: 'tok' })).status, 409);
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Empty', adapter: 'claude', method: 'token', token: '   ' })).status, 400);
 
   // 1. Claude: two long-lived token accounts + one interactive login account + one API key + one local default.
-  const claudeTokA = await json<{ id: string; authMode: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
-    name: 'Claude-A', adapter: 'claude', authMode: 'token', token: 'sk-ant-oat01-token-A',
+  const claudeTokA = await json<{ id: string; method: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
+    name: 'Claude-A', adapter: 'claude', method: 'token', token: 'sk-ant-oat01-token-A',
   });
-  const claudeTokB = await json<{ id: string; authMode: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
-    name: 'Claude-B', adapter: 'claude', authMode: 'token', token: 'sk-ant-oat01-token-B',
+  const claudeTokB = await json<{ id: string; method: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
+    name: 'Claude-B', adapter: 'claude', method: 'token', token: 'sk-ant-oat01-token-B',
   });
-  assert.equal(claudeTokA.authMode, 'token');
+  assert.equal(claudeTokA.method, 'token');
   assert.equal(claudeTokA.loggedIn, true);
   assert.equal((await request(`/api/keys/${claudeTokA.id}/login`, 'POST', {})).status, 409);
 
@@ -428,7 +622,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.ok(!readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
   assert.ok(!(await (await request('/api/keys')).text()).includes('sk-ant-oat01-token-A'));
 
-  const claudeLogin = await json<{ id: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', { name: 'Claude-OAuth', adapter: 'claude' });
+  const claudeLogin = await json<{ id: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', { name: 'Claude-OAuth', adapter: 'claude', method: 'login' });
   assert.equal(claudeLogin.loggedIn, false);
   await terminalLogin(claudeLogin.id, 'Claude-OAuth');
   assert.ok(opened.some((u) => u.startsWith(`https://claude.com/cai/oauth/authorize?state=${claudeLogin.id}`)));
@@ -471,7 +665,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.equal((await ask(mLogin, 'failed')).failure, 'account');
 
   // Remove unused token account cleans secret entry from secrets/keys.json.
-  const tempTok = await json<{ id: string }>('/api/keys/accounts', { name: 'TempTok', adapter: 'claude', authMode: 'token', token: 'sk-ant-temp-delete' });
+  const tempTok = await json<{ id: string }>('/api/keys/accounts', { name: 'TempTok', adapter: 'claude', method: 'token', token: 'sk-ant-temp-delete' });
   assert.equal(JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[tempTok.id], 'sk-ant-temp-delete');
   assert.equal((await request(`/api/keys/${tempTok.id}`, 'DELETE')).status, 200);
   assert.equal(JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[tempTok.id], undefined);
