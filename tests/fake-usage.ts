@@ -5,6 +5,14 @@ const sessionId = `fixture-${client}`;
 let resumed = false;
 let firstPrompt: number | undefined;
 let codexTurns = 0;
+let replayed = false;
+type Counts = { inputTokens: number; cachedInputTokens: number; outputTokens: number; reasoningOutputTokens: number; totalTokens: number };
+const sum = (a: Counts, b: Counts) => Object.fromEntries(Object.keys(a).map((key) => [key, a[key as keyof Counts] + b[key as keyof Counts]])) as Counts;
+const first: Counts = { inputTokens: 100, cachedInputTokens: 80, outputTokens: 20, reasoningOutputTokens: 5, totalTokens: 120 };
+const second: Counts = { inputTokens: 300, cachedInputTokens: 250, outputTokens: 7, reasoningOutputTokens: 0, totalTokens: 307 };
+const other: Counts = { inputTokens: 9_000, cachedInputTokens: 0, outputTokens: 900, reasoningOutputTokens: 0, totalTokens: 9_900 };
+const history: Counts = { inputTokens: 50_000, cachedInputTokens: 40_000, outputTokens: 500, reasoningOutputTokens: 0, totalTokens: 50_500 };
+let codexTotal: Counts = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };
 
 const send = (message: object) => process.stdout.write(`${JSON.stringify(message)}\n`);
 const reply = (id: number, result: object) => send({ id, result });
@@ -78,19 +86,33 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       }
       return;
     case 'thread/start':
+    case 'thread/resume':
+      // A resumed thread already carries the history of earlier processes.
+      if (method === 'thread/resume') { resumed = true; codexTotal = { ...history }; }
       reply(id, { thread: { id: sessionId } });
       return;
     case 'turn/start': {
       const turnId = 'codex-turn-' + ++codexTurns;
+      // A resumed thread replays the report of its previous turn; it can reach the adapter before the turn's ID.
+      if (resumed && !replayed) {
+        replayed = true;
+        notify('thread/tokenUsage/updated', { threadId: sessionId, turnId: 'previous-turn', tokenUsage: { last: second, total: codexTotal } });
+      }
       reply(id, { turn: { id: turnId } });
       notify('turn/started', { threadId: sessionId, turn: { id: turnId } });
-      const last = { inputTokens: 100, cachedInputTokens: 80, outputTokens: 20, totalTokens: 123 };
-      notify('thread/tokenUsage/updated', { threadId: sessionId, turnId: 'another-turn', tokenUsage: {
-        last, total: { totalTokens: 200, outputTokens: 9_000 },
-      } });
-      notify('thread/tokenUsage/updated', { threadId: sessionId, turnId, tokenUsage: {
-        last, total: { totalTokens: 200, outputTokens: 20 * codexTurns },
-      } });
+      const report = (thread: string, turn: string, last: typeof first) => {
+        if (thread === sessionId) codexTotal = sum(codexTotal, last);
+        notify('thread/tokenUsage/updated', { threadId: thread, turnId: turn, tokenUsage: {
+          last, total: thread === sessionId ? codexTotal : sum(history, history), modelContextWindow: 2000,
+        } });
+      };
+      // A sub-agent's thread, then (on a fresh process) another turn of this thread, then two requests of this
+      // turn with the first one's snapshot repeated.
+      report('sub-agent-thread', 'sub-agent-turn', other);
+      if (!resumed) report(sessionId, 'another-turn', other);
+      report(sessionId, turnId, first);
+      notify('thread/tokenUsage/updated', { threadId: sessionId, turnId, tokenUsage: { last: first, total: codexTotal } });
+      report(sessionId, turnId, second);
       notify('item/agentMessage/delta', { itemId: 'answer', delta: 'Fixture reply' });
       notify('turn/completed', { turn: { status: 'completed' } });
       return;

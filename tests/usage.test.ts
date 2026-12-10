@@ -120,7 +120,7 @@ test('only adapters declaring tokenFromMeta read metadata for missing token coun
   }
 });
 
-test('Codex keeps the original usage and reports verified output attributable to each turn', async () => {
+test('Codex bills every model request of a turn once, including the first turn of a resumed thread', async () => {
   const t = await testHost();
   try {
     const topic = t.topics.create({ title: 'Saved usage' });
@@ -130,14 +130,24 @@ test('Codex keeps the original usage and reports verified output attributable to
       const { memberId, event } = payload as Events['instance.event'];
       if (memberId === member.id && event.type === 'usage' && event.turnOutputTokens !== undefined) liveOutput.push(event.turnOutputTokens);
     });
+    // Two requests: 100 + 300 input, 80 + 250 cached, 20 + 7 output. The repeated snapshot, the other turn and
+    // the sub-agent's thread add nothing. The context is the latest request.
+    const spent = { inputTokens: 400, outputTokens: 27, cachedReadTokens: 330, contextUsed: 307, contextSize: 2000 };
+    const done = (count: number) => until(() => t.a2a.turns(topic.id).filter((turn) => turn.status === 'completed').length === count, 'the fake Codex to finish');
     t.say(topic.id, `${mention('codex')} first`);
-    await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the fake Codex to finish');
-    const collision = { inputTokens: 100, outputTokens: 20, cachedReadTokens: 80, totalTokens: 200 };
-    // The session total coincides with the old exclusive-input sum, even though input is already inclusive.
-    await checkUsage(t, topic.id, member.id, { ...collision, contextUsed: 123 });
+    await done(1);
+    // The thread total: another turn's 9,900 and this turn's 427.
+    await checkUsage(t, topic.id, member.id, { ...spent, totalTokens: 10_327 });
     t.say(topic.id, mention('codex') + ' second');
-    await until(() => t.a2a.turns(topic.id).filter((turn) => turn.status === 'completed').length === 2, 'the second Codex turn to finish');
-    assert.deepEqual(liveOutput, [20, 20]);
+    await done(2);
+    await checkUsage(t, topic.id, member.id, { ...spent, totalTokens: 20_654 });
+    // A new process resumes the thread: its first report is the first request of the turn.
+    await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
+    t.say(topic.id, mention('codex') + ' third');
+    await done(3);
+    await checkUsage(t, topic.id, member.id, { ...spent, totalTokens: 50_927 });
+    // Each turn: the first request, its repeated snapshot, the second request.
+    assert.deepEqual(liveOutput, [20, 20, 27, 20, 20, 27, 20, 20, 27]);
   } finally {
     await t.close();
   }

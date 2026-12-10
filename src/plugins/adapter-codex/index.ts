@@ -162,7 +162,17 @@ interface CodexTurn {
   replyItems: Set<string>;
   messages: Map<string, AgentMessage>;
   reportedWindow?: number;
-  outputBaseline?: number;
+  /** Tokens of every model request in this turn, summed from the thread's cumulative counts. */
+  spent?: TokenCounts;
+}
+
+const TOKEN_FIELDS = ['inputTokens', 'outputTokens', 'cachedInputTokens'] as const;
+type TokenCounts = Record<(typeof TOKEN_FIELDS)[number], number>;
+
+/** The counts of a `TokenUsageBreakdown`, or nothing when one is missing or not a count. */
+function tokenCounts(breakdown: any): TokenCounts | undefined {
+  const counts = Object.fromEntries(TOKEN_FIELDS.map((field) => [field, breakdown?.[field]]));
+  return TOKEN_FIELDS.every((field) => Number.isSafeInteger(counts[field]) && counts[field] >= 0) ? counts as TokenCounts : undefined;
 }
 
 function messageType(phase: unknown): AgentMessage['type'] {
@@ -179,7 +189,8 @@ function agentMessage(turn: CodexTurn, id: string): AgentMessage {
 function open(ctx: InstanceContext): Instance {
   let peer: RpcPeer | undefined;
   let threadId = '';
-  let threadOutputTokens: number | undefined;
+  // The thread's cumulative counts at its last report. Unknown on a resumed thread until it first reports.
+  let threadTotal: TokenCounts | undefined;
   let configuredModel: string | undefined;
   let alias: Promise<string | undefined> | undefined;
   const observed = new ResponsesModels();
@@ -312,8 +323,7 @@ function open(ctx: InstanceContext): Instance {
       if (turn) {
         if (!turn.codexId) identifyTurn(turn, codexId);
       } else {
-        turn = { id: `codex:${codexId}`, codexId, startedAt: receivedAt, replyItems: new Set(), messages: new Map(), outputBaseline: threadOutputTokens };
-        threadOutputTokens = undefined;
+        turn = { id: `codex:${codexId}`, codexId, startedAt: receivedAt, replyItems: new Set(), messages: new Map() };
         ctx.emit({ type: 'turn_start', turn: turn.id, origin: 'self' });
       }
       return;
@@ -330,25 +340,40 @@ function open(ctx: InstanceContext): Instance {
       return;
     }
     if (method === 'thread/tokenUsage/updated') {
+      // Another thread (a sub-agent's) is billed on its own.
+      if (!threadId || params.threadId !== threadId) return;
       const last = params.tokenUsage?.last ?? {};
       const reportedWindow = windowTokens(params.tokenUsage?.modelContextWindow);
       if (turn && reportedWindow !== undefined) turn.reportedWindow = reportedWindow;
-      let turnOutputTokens: number | undefined;
-      const totalOutput = params.tokenUsage?.total?.outputTokens;
-      if (turn?.codexId && params.turnId === turn.codexId && params.threadId === threadId
-        && Number.isSafeInteger(totalOutput) && totalOutput >= 0) {
-        threadOutputTokens = Math.max(threadOutputTokens ?? totalOutput, totalOutput);
-        if (turn.outputBaseline !== undefined && totalOutput >= turn.outputBaseline) {
-          turnOutputTokens = threadOutputTokens - turn.outputBaseline;
-        }
+      // `last` is only the latest model request; a turn makes many. The growth of the thread's total since its
+      // previous report is what this report adds, so a repeated snapshot adds nothing. Without a previous total
+      // (a resumed thread's first report) or after the total went down, the latest request is all that is known.
+      const total = tokenCounts(params.tokenUsage?.total);
+      const latest = tokenCounts(last);
+      let added: TokenCounts | undefined;
+      if (total) {
+        const grew = threadTotal && TOKEN_FIELDS.every((field) => total[field] >= threadTotal![field]);
+        added = grew ? Object.fromEntries(TOKEN_FIELDS.map((field) => [field, total[field] - threadTotal![field]])) as TokenCounts : latest;
+        threadTotal = total;
       }
+      const context: Usage = { contextSize: reportedWindow ?? turn?.reportedWindow ?? windowOverride, contextUsed: last.totalTokens };
+      if (!turn) {
+        ctx.emit({ type: 'usage', usage: context });
+        return;
+      }
+      // A report for another turn of this thread moves the thread's total but is not this turn's spending. That
+      // includes the report a resumed thread replays for its previous turn, which can arrive after the host has
+      // sent a turn but before Codex named it; a request's own report always comes after the turn is named.
+      if (!turn.codexId || params.turnId !== turn.codexId) {
+        ctx.emit({ type: 'usage', turn: turn.id, usage: context });
+        return;
+      }
+      if (added) turn.spent = Object.fromEntries(TOKEN_FIELDS.map((field) => [field, (turn!.spent?.[field] ?? 0) + added![field]])) as TokenCounts;
       const usage: Usage = {
-        inputTokens: last.inputTokens, outputTokens: last.outputTokens, cachedReadTokens: last.cachedInputTokens,
-        totalTokens: params.tokenUsage?.total?.totalTokens,
-        contextSize: reportedWindow ?? turn?.reportedWindow ?? windowOverride, contextUsed: last.totalTokens,
+        ...(turn.spent ? { inputTokens: turn.spent.inputTokens, outputTokens: turn.spent.outputTokens, cachedReadTokens: turn.spent.cachedInputTokens } : {}),
+        totalTokens: params.tokenUsage?.total?.totalTokens, ...context,
       };
-      ctx.emit({ type: 'usage', ...(turn ? { turn: turn.id } : {}), usage,
-        ...(turnOutputTokens === undefined ? {} : { turnOutputTokens }) });
+      ctx.emit({ type: 'usage', turn: turn.id, usage, ...(turn.spent ? { turnOutputTokens: turn.spent.outputTokens } : {}) });
       return;
     }
     if (!turn) return;
@@ -489,7 +514,7 @@ function open(ctx: InstanceContext): Instance {
           })
         : started.request('thread/start', params, 60_000)).catch(classify);
       threadId = result.thread.id;
-      threadOutputTokens = input.sessionId ? undefined : 0;
+      threadTotal = input.sessionId ? undefined : { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0 };
       if (input.sessionId && (input.opening || input.changed?.includes('prompt'))) {
         // A resumed Codex thread replays its original developer message. Install the current
         // Hostlet instructions in model-visible history before the next turn can start.
@@ -506,9 +531,8 @@ function open(ctx: InstanceContext): Instance {
     send(input) {
       observed.beginDispatch();
       const current: CodexTurn = {
-        id: input.turnId, startedAt: Date.now(), replyItems: new Set(), messages: new Map(), outputBaseline: threadOutputTokens,
+        id: input.turnId, startedAt: Date.now(), replyItems: new Set(), messages: new Map(),
       };
-      threadOutputTokens = undefined;
       turn = current;
       peer!.request('turn/start', {
         threadId, input: text(input.text), ...turnSettings,
