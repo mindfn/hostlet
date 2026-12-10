@@ -608,6 +608,12 @@ function hlAccountAddSync(adapterName, methodId) {
   form.fields = next.fields;
   form.ok = next.method && next.method.token ? ui.tc('hl.common.save') : t('login');
   ui.render();
+  // The engine keeps an untouched text input's value across a field refresh; when the name is still the default,
+  // write the new default straight into the input so the browser shows the client/method that will be saved.
+  if (autoName) {
+    const input = typeof document !== 'undefined' ? document.getElementById('hl-account-name') : null;
+    if (input) input.value = next.defaultName;
+  }
 }
 changes.hlAccountAddClient = function (e) { hlAccountAddSync(e.target.value, ''); };
 changes.hlAccountAddMethod = function (e) { hlAccountAddSync(ui.dialogState()?.accountAdd?.adapter, e.target.value); };

@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
+import { accountLoginMethods, address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { ApiKey, ClientAccount, ClientLoginCommand, ClientLoginMethod, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -117,7 +117,7 @@ export default function keysPlugin(home: Home): Plugin {
       const adapterTitle = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter.title ?? name;
       /** The method an account uses. Never fall back to another method: an account whose method the client no longer offers is unavailable. */
       const methodOf = (account: Account, client: ClientAccount): ClientLoginMethod | undefined =>
-        account.method ? client.methods.find((method) => method.id === account.method) : undefined;
+        account.method ? accountLoginMethods(client, adapterTitle(account.adapter)).find((method) => method.id === account.method) : undefined;
       const signedIn = (file: string) => {
         try {
           const stat = statSync(file, { throwIfNoEntry: false });
@@ -267,7 +267,7 @@ export default function keysPlugin(home: Home): Plugin {
         async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, token }) {
           const probe: Account = { id, name: '', adapter };
           const client = clientOf(probe);
-          const methods = client.methods;
+          const methods = accountLoginMethods(client, adapterTitle(adapter));
           if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
           const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
           if (!method) {

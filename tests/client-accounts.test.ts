@@ -250,6 +250,27 @@ test('an account whose client cannot initialize its directory is not reported cr
   assert.equal(listed.some((item) => item.adapter === 'bad-init'), false);
 });
 
+test('an adapter built before methods keeps one implicit login and does not break the adapter list', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('legacy-account', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      credentialFile: (dir) => join(dir, 'creds'),
+      login: [process.execPath],
+    },
+  }));
+  const res = await fetch(h.host.url + '/api/adapters');
+  assert.equal(res.status, 200, 'a legacy account shape must not break the adapter list');
+  const adapters = await res.json() as { name: string; capabilities: { accountMethods?: { id: string; name: string }[] } }[];
+  const legacy = adapters.find((a) => a.name === 'legacy-account')!;
+  assert.deepEqual(legacy.capabilities.accountMethods?.map((m) => m.id), ['login']);
+  const account = await entry.invoke('keys.account_add', { adapter: 'legacy-account', name: 'Legacy' }) as { id: string; method: string };
+  assert.equal(account.method, 'login');
+});
+
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());
