@@ -16,7 +16,7 @@ export type WatchFailure = (sessionId: string) => (() => WatchedFailure | undefi
 export type AcpMeta = Record<string, unknown>;
 export type AcpRpcError = { code?: unknown; message?: string; data?: AcpMeta };
 type WireError = Omit<AcpRpcError, 'message'> & { message?: unknown };
-export type TokenField = 'inputTokens' | 'outputTokens' | 'cachedReadTokens' | 'cachedWriteTokens';
+export type TokenField = 'inputTokens' | 'outputTokens' | 'thoughtTokens' | 'cachedReadTokens' | 'cachedWriteTokens';
 
 /** How to start an ACP client, which capabilities it supports and how to read its protocol extensions. */
 export interface AcpClient {
@@ -38,6 +38,8 @@ export interface AcpClient {
   requireModelConfirmation?: boolean;
   /** The client counts cache reads and writes separately from inputTokens. The default is inclusive input. */
   inputExcludesCache?: boolean;
+  /** The client counts thoughtTokens separately from outputTokens. The default is inclusive output. */
+  outputExcludesThought?: boolean;
   /**
    * The client lists the sessions it has under a directory (`session/list`) and loads one that was made in another
    * directory and outside the host (verified per client: ACP says nothing about where a session may be loaded).
@@ -81,7 +83,7 @@ export interface AcpClient {
 
 const CLIENT_INFO = { name: 'hostlet', version: '0.1.0' };
 const BUSY_RETRY_MS = [2000, 5000, 15_000, 30_000];
-const tokenCounts = ['inputTokens', 'outputTokens', 'cachedReadTokens', 'cachedWriteTokens', 'totalTokens'] as const;
+const tokenCounts = ['inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens', 'totalTokens'] as const;
 const prompt = (text: string) => [{ type: 'text', text }];
 
 function clientCommand(client: AcpClient, stated?: unknown, env?: NodeJS.ProcessEnv): AcpCommand {
@@ -180,13 +182,14 @@ type PendingAppend = {
   resolve: () => void;
   reject: (error: unknown) => void;
 };
+type RawUsage = Usage & { thoughtTokens?: number };
 type SupersedePrompts = {
   sent: number;
   owner: number;
   pending: number;
   ownerOutcome?: PromptOutcome;
   appending?: PendingAppend;
-  tokens: Usage;
+  tokens: RawUsage;
 };
 type ActiveTurn = {
   id: string;
@@ -194,7 +197,7 @@ type ActiveTurn = {
   interrupting?: boolean;
   said?: boolean;
   reply?: BufferedReply;
-  rawUsage?: Usage;
+  rawUsage?: RawUsage;
   checkFailure?: ReturnType<WatchFailure>;
   prompts?: SupersedePrompts;
 };
@@ -279,12 +282,13 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     });
   };
 
-  const usageOf = (source: any): Usage | undefined => {
+  const usageOf = (source: any): RawUsage | undefined => {
     if (!source) return undefined;
     const tokenCount = (field: TokenField) => source[field] ?? client.tokenFromMeta?.(source._meta ?? {}, field);
-    const usage: Usage = {
+    const usage: RawUsage = {
       inputTokens: tokenCount('inputTokens'),
       outputTokens: tokenCount('outputTokens'),
+      thoughtTokens: tokenCount('thoughtTokens'),
       cachedReadTokens: tokenCount('cachedReadTokens'),
       cachedWriteTokens: tokenCount('cachedWriteTokens'),
       totalTokens: source.totalTokens,
@@ -292,26 +296,34 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       contextSize: windowTokens(source.size),
     };
     const fields = Object.entries(usage).filter(([, value]) => typeof value === 'number');
-    return fields.length ? Object.fromEntries(fields) as Usage : undefined;
+    return fields.length ? Object.fromEntries(fields) as RawUsage : undefined;
   };
 
   const isGeneric = !client.command.trim();
   const appendMode = isGeneric ? (ctx.member.options.append === true ? true : undefined) : client.append;
   const excludesCache = isGeneric ? ctx.member.options.inputExcludesCache === true : client.inputExcludesCache === true;
+  const excludesThought = isGeneric ? ctx.member.options.outputExcludesThought === true : client.outputExcludesThought === true;
 
-  const normalizeUsage = (snapshot: Usage): Usage => {
-    const raw = snapshot.contextSize === undefined && snapshot.contextUsed !== undefined && windowOverride !== undefined
-      ? { ...snapshot, contextSize: windowOverride } : snapshot;
-    const { inputTokens, cachedReadTokens = 0, cachedWriteTokens = 0 } = raw;
-    if (inputTokens === undefined) return raw;
-    if (excludesCache) {
-      return { ...raw, inputTokens: inputTokens + cachedReadTokens + cachedWriteTokens };
+  const normalizeUsage = (snapshot: RawUsage): Usage | undefined => {
+    const { thoughtTokens, ...rest } = snapshot;
+    let normalized: Usage = rest.contextSize === undefined && rest.contextUsed !== undefined && windowOverride !== undefined
+      ? { ...rest, contextSize: windowOverride } : rest;
+    const { inputTokens, cachedReadTokens = 0, cachedWriteTokens = 0 } = normalized;
+    if (inputTokens !== undefined) {
+      if (excludesCache) {
+        normalized = { ...normalized, inputTokens: inputTokens + cachedReadTokens + cachedWriteTokens };
+      } else if (Math.max(cachedReadTokens, cachedWriteTokens) > inputTokens) {
+        // Explicitly clear the denominator in the host's merged snapshot until the client reports a valid one.
+        normalized = { ...normalized, inputTokens: undefined };
+      }
     }
-    // Explicitly clear the denominator in the host's merged snapshot until the client reports a valid one.
-    return Math.max(cachedReadTokens, cachedWriteTokens) > inputTokens ? { ...raw, inputTokens: undefined } : raw;
+    if (excludesThought && thoughtTokens !== undefined) {
+      normalized = { ...normalized, outputTokens: (normalized.outputTokens ?? 0) + thoughtTokens };
+    }
+    return Object.keys(normalized).length ? normalized : undefined;
   };
 
-  const recordUsage = (current: ActiveTurn, snapshot: Usage | undefined, fromPrompt = false) => {
+  const recordUsage = (current: ActiveTurn, snapshot: RawUsage | undefined, fromPrompt = false) => {
     if (snapshot) {
       const tokens = current.prompts?.tokens;
       if (tokens && fromPrompt) {
@@ -352,7 +364,8 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     if (!turn) {
       // Played back while a session loads, or output outside a turn: what was said is not said again, but how full the session's context is, is told.
       const usage = update.sessionUpdate === 'usage_update' ? usageOf(update) : undefined;
-      if (usage) ctx.emit({ type: 'usage', usage: normalizeUsage(usage) });
+      const normalized = usage && normalizeUsage(usage);
+      if (normalized) ctx.emit({ type: 'usage', usage: normalized });
       return;
     }
     const id = turn.id;
@@ -818,7 +831,20 @@ export function acpAdapter(host: AcpHost, client: AcpClient): Adapter {
           kind: 'boolean',
           default: false,
         };
-        return [commandField, modelField, contextWindowOption(false), appendField, cacheField];
+        const thoughtField: ConfigField = {
+          key: 'outputExcludesThought',
+          label: { default: 'outputTokens 不含思考', translations: { zh: 'outputTokens 不含思考', en: 'outputTokens excludes thinking' } },
+          description: {
+            default: '仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。',
+            translations: {
+              zh: '仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。',
+              en: 'Enable only when the client’s reported outputTokens exclude thoughtTokens.',
+            },
+          },
+          kind: 'boolean',
+          default: false,
+        };
+        return [commandField, modelField, contextWindowOption(false), appendField, cacheField, thoughtField];
       }
       if (!key || !client.keys) {
         const window = contextWindowOption(false);

@@ -2512,6 +2512,7 @@ test('adapter-acp always exposes generic acp alongside configured custom clients
   assert.ok(emptyOpts.some((f) => f.key === 'model'));
   assert.ok(emptyOpts.some((f) => f.key === 'append'));
   assert.ok(emptyOpts.some((f) => f.key === 'inputExcludesCache'));
+  assert.ok(emptyOpts.some((f) => f.key === 'outputExcludesThought'));
   assert.ok(emptyOpts.some((f) => f.key === 'handoffAt'));
   assert.ok(emptyOpts.some((f) => f.key === 'env'));
 
@@ -2529,25 +2530,25 @@ test('adapter-acp always exposes generic acp alongside configured custom clients
   assert.ok(withLegacyAcp.some((one) => one.name === 'acp-generic' && one.title === '通用 ACP' && one.capabilities.requiresCommand === true));
   assert.ok(withLegacyAcp.some((one) => one.name === 'custom-acp' && one.title === 'Custom ACP'));
 
-  // A generic acp member runs with per-member command, append, and inputExcludesCache options; a named client ignores member-level append/cache overrides.
+  // A generic acp member runs with per-member command, append, inputExcludesCache, and outputExcludesThought options; a named client ignores member-level overrides.
   const genericMember = t.members.save({
     name: 'Generic ACP Member',
     handle: 'genacp',
     adapter: 'acp-generic',
-    options: { command: `"${process.execPath}" "${usageScript}" custom`, append: true, inputExcludesCache: true },
+    options: { command: `"${process.execPath}" "${usageScript}" custom`, append: true, inputExcludesCache: true, outputExcludesThought: true },
   });
   const namedMember = t.members.save({
     name: 'Named ACP Member',
     handle: 'namedacp',
     adapter: 'custom-acp',
-    options: { append: true, inputExcludesCache: true },
+    options: { append: true, inputExcludesCache: true, outputExcludesThought: true },
   });
   const topic = t.topics.create({ title: 'Generic vs Named ACP run' });
   t.say(topic.id, `${mention(genericMember.handle)} hello`);
   await until(() => t.a2a.turns(topic.id, { memberId: genericMember.id }).some((turn) => turn.status !== 'running'), 'generic acp turn to settle');
   const genericTurn = t.a2a.turns(topic.id, { memberId: genericMember.id })[0]!;
   assert.equal(genericTurn.status, 'completed', genericTurn.error ?? undefined);
-  assert.deepEqual(genericTurn.usage, { inputTokens: 3, cachedReadTokens: 0, cachedWriteTokens: 3, outputTokens: 0 });
+  assert.deepEqual(genericTurn.usage, { inputTokens: 3, cachedReadTokens: 0, cachedWriteTokens: 3, outputTokens: 9 });
   assert.equal(t.instances.canAppend(topic.id, genericMember.id), true);
 
   t.say(topic.id, `${mention(namedMember.handle)} hello`);

@@ -690,7 +690,7 @@ manager.stop(scope, { force })
 
 `models` 通过 `familiesOf` 返回模型所属系列列表（复合模型可返回多个系列），数据完全来自 `model-profiles` 通过 `registerFamilyResolver` 提供的已核实画像标签，代码内不硬编码模型前缀规则；缺少模型 ID 或尚无已核实标签时返回空列表。`memberModel` 与 `turnModel` 严格读取回合记录，客户端名称和成员配置的别名不能代替回合记录，供模型画像使用。`effectiveModel(memberId, turnId?)` 供会签与代码复核统一解析校验模型，按「当前回合已上报实测模型 → 成员配置的 `options.model` → 该成员最近回合上报模型」依次回退。会签与代码复核在双方系列均非空时严格要求集合互不相交，任一方暂时拿不到系列时降级为不同成员即放行（仍禁止自签与被操作对象签名）。成员在画像初始化或修订时可经 `profiles.write` 传入 `families` 打标：机主提交立即生效；非机主提交须经两位彼此不同系列且不与目标系列重叠的已核实成员确认后生效（全新宿主尚未产生两个互不重叠的已核实系列前，冷启动阶段允许两位使用不同模型的其他成员确认首批模型）。
 
-`Usage.inputTokens` 是同一份报告中的总输入，包含缓存读取和写入。ACP 客户端可在自己的声明或 `adapter-acp` 的 `clients` 配置中设 `inputExcludesCache: true`，由适配器合并同轮原始快照后加上缓存读取和写入。按含缓存口径上报的输入若小于任一缓存分项，适配器保留分项并清空总输入，等有效快照再恢复。命中率用已知的 `cachedReadTokens` 除以大于零的总输入。`totalTokens` 沿用 CLI 的统计范围，`contextUsed` 和 `contextSize` 单独描述上下文。
+`Usage.inputTokens` 是同一份报告中的总输入，包含缓存读取和写入；`Usage.outputTokens` 是同一份报告中的总输出，包含思考/推理 token。ACP 客户端可在自己的声明、`adapter-acp` 的 `clients` 配置或通用 ACP 成员选项中设 `inputExcludesCache: true` / `outputExcludesThought: true`，由适配器合并同轮原始快照后分别加上缓存读写或 `thoughtTokens`（默认均按已包含口径处理，不重复累加）。按含缓存口径上报的输入若小于任一缓存分项，适配器保留分项并清空总输入，等有效快照再恢复。命中率用已知的 `cachedReadTokens` 除以大于零的总输入。`totalTokens` 沿用 CLI 的统计范围，`contextUsed` 和 `contextSize` 单独描述上下文。
 
 新账单的用量 JSON 带内部格式标识。没有标识的旧账单只在历史读取时识别并换算。缓存读取或写入单项超过输入就换算。否则，旧总数等于输入、缓存读写与输出之和时才换算，已有上下文用量等于输入加输出的记录保留原输入。回合与参与者接口都返回统一口径的公开用量字段。
 

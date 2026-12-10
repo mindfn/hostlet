@@ -20,6 +20,7 @@ export function opencodeAdapterPlugin(home: Home) {
       memberTemplate: { name: 'Tilde', color: { primary: '#3DD6D0' }, avatarPath: '/avatars/opencode.svg', options: { handoffAt: 0.85 } },
       icon: '/clients/opencode.svg',
       inputExcludesCache: true,
+      outputExcludesThought: true,
       failure: (data) => upstreamCode(data.errorName),
       async modelWindows() {
         // The CLI prints each provider/model ID followed by one JSON object.
