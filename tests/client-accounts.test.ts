@@ -332,6 +332,29 @@ test('reloading the keys plugin waits for an accepted account creation', async (
   await assert.rejects(entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'Again', id: 'account_reload1' }), /已被使用/);
 });
 
+test('logout reports the status it decided, not a later re-read', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  // signed in before, signed out after the logout, and a later re-read would claim signed in again.
+  const outcomes = ['true', 'false', 'true'];
+  let queries = 0;
+  t.after(h.instances.registerAdapter('racy-login', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{
+        id: 'login', name: 'Login', login: [process.execPath], logout: [process.execPath, '-e', ''],
+        checkLogin() { return outcomes[Math.min(queries++, outcomes.length - 1)] === 'true'; },
+      }],
+    },
+  }));
+  const account = await entry.invoke('keys.account_add', { adapter: 'racy-login', name: 'Racy' }) as { id: string };
+  queries = 0;
+  const result = await entry.invoke('keys.account_logout', { id: account.id }) as { loggedIn: boolean };
+  assert.equal(result.loggedIn, false, 'the response uses the decided signed-out status');
+});
+
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());

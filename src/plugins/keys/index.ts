@@ -153,6 +153,11 @@ export default function keysPlugin(home: Home): Plugin {
         const tier = readTiers()[item.id] || '';
         return { ...item, dir: dir(item), managedDir: directories.managed(item), loggedIn, ...(tier ? { tier } : {}) };
       };
+      /** The account as the owner sees it with an already-decided status, without querying the client again. */
+      const accountState = (account: Account, loggedIn: boolean | null) => {
+        const tier = readTiers()[account.id] || '';
+        return { ...account, dir: dir(account), managedDir: directories.managed(account), loggedIn, ...(tier ? { tier } : {}) };
+      };
       const terminals = new Map<string, CommandTerminal>();
       ctx.effect(async () => { await Promise.all([...terminals.values()].map((terminal) => terminal.close())); });
       const changing = new Set<string>();
@@ -388,7 +393,7 @@ export default function keysPlugin(home: Home): Plugin {
             clearSecret(id);
             ctx.runtime.emit('key.changed', { id });
             push.send('keys.login_changed', { id });
-            return await publicItem(account);
+            return accountState(account, false);
           }
           const env = await client.env(directory);
           const currentlySignedIn = await accountSignedIn(account, client, directory, env);
@@ -403,7 +408,8 @@ export default function keysPlugin(home: Home): Plugin {
           if (after) throw new HttpError(409, '客户端仍保存着这个账号的登录凭据');
           ctx.runtime.emit('key.changed', { id });
           push.send('keys.login_changed', { id });
-          return await publicItem(account);
+          // The status decided here is the response's status; do not query the client again for the returned item.
+          return accountState(account, false);
         }),
       }));
       ctx.effect(entry.op({
