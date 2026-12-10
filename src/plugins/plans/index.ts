@@ -905,10 +905,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         // A later decision outranks the old handoff: it joins the record, and this start goes ahead.
       }
       if (options.topic && options.parent) throw new Error('topic 与 parent 只能选一个');
-      const preset = options.topic || options.title || options.parent ? undefined : plan.dispatch;
-      const existing = options.topic || preset?.topic;
+      // The arrangement fills what this start leaves open. Its member always does. A title asks for a new topic, under the
+      // arranged parent if there is one; a named topic or parent replaces the arranged destination.
+      const preset = plan.dispatch;
+      const existing = options.topic || (options.parent || options.title ? undefined : preset?.topic);
       const memberId = options.member || preset?.member;
-      const parentId = options.parent ?? preset?.parent;
+      const parentId = options.parent ?? (options.topic ? undefined : preset?.parent);
       // The intent goes down before anything is created or sent: where it goes and why. If it cannot be written, nothing goes out.
       writeReceipts([...receipts().filter((item) => item.plan !== plan.id), {
         plan: plan.id, since: Date.now(), ...(existing ? { topic: existing } : { parent: parentId ?? home.id }), ...(stamp ? { stamp } : {}),

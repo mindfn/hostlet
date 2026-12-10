@@ -347,13 +347,37 @@ test('noting a plan in progress and explicitly assigning it use the chosen recip
   const third = await note('只换成员开工', { dispatch: existing });
   assert.match(await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: third, member: 'ann' }), /叫了 Ann/);
   assert.deepEqual(await delivery(third), [work.id, [ann.id]]);
+  // A start that names a title or another destination still goes to the arranged member, unless it names one itself.
+  const newChild = { mode: 'new', parent: parent.id, member: 'pat' };
+  const titled = await note('带标题开工', { dispatch: newChild });
+  await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: titled, title: '另起的标题' });
+  const [titledAt, titledTo] = await delivery(titled);
+  assert.deepEqual([t.topics.get(titledAt)!.title, t.topics.get(titledAt)!.parentId, t.topics.get(titledAt)!.defaultMember, titledTo],
+    ['另起的标题', parent.id, pat.id, [pat.id]]);
+  const reparented = await note('换父题开工', { dispatch: newChild });
+  await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: reparented, parent: home.id });
+  const [reparentedAt, reparentedTo] = await delivery(reparented);
+  assert.deepEqual([t.topics.get(reparentedAt)!.parentId, t.topics.get(reparentedAt)!.defaultMember, reparentedTo], [home.id, pat.id, [pat.id]]);
+  const retopic = await note('换主题开工', { dispatch: newChild });
+  await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: retopic, topic: work.id });
+  assert.deepEqual(await delivery(retopic), [work.id, [pat.id]]);
+  // A title on an arrangement for an existing topic still opens a new topic under the plan's home, for the arranged member.
+  const titledExisting = await note('已有主题安排带标题', { dispatch: existing });
+  await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: titledExisting, title: '另开子题' });
+  const [titledExistingAt, titledExistingTo] = await delivery(titledExisting);
+  assert.deepEqual([t.topics.get(titledExistingAt)!.title, t.topics.get(titledExistingAt)!.parentId, t.topics.get(titledExistingAt)!.defaultMember, titledExistingTo],
+    ['另开子题', home.id, pat.id, [pat.id]]);
+  const overridden = await note('标题和成员都指定', { dispatch: newChild });
+  await tool(t, home.id, ann.id, 'plans', 'plan_start', { id: overridden, title: '指定成员', member: 'ann' });
+  const [overriddenAt, overriddenTo] = await delivery(overridden);
+  assert.deepEqual([t.topics.get(overriddenAt)!.parentId, t.topics.get(overriddenAt)!.defaultMember, overriddenTo], [parent.id, ann.id, [ann.id]]);
   const fourth = await note('编辑时改派', { dispatch: existing });
   const path = `/api/plans/${fourth}`;
   assert.equal((await api(t, 'PATCH', path, { state: 'doing', at: work.id })).status, 200);
   assert.deepEqual(await delivery(fourth), [work.id, [pat.id]]);
   assert.equal((await api(t, 'PATCH', path, { at: home.id, dispatch: { mode: 'existing', topic: home.id, member: ann.id } })).status, 200);
   assert.deepEqual(await delivery(fourth), [home.id, [ann.id]]);
-  assert.equal(t.topics.list().length, topicCount + 1);
+  assert.equal(t.topics.list().length, topicCount + 5);
 });
 
 test('one edit starts a plan on the selected arrangement and a new child links back to the plan', async (ctx) => {
