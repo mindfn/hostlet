@@ -1049,6 +1049,11 @@ onRender(function () {
     read.events.forEach(function (event) { events.add(event); });
     if (!plugProjected.has(key) || read.dirty || read.sent !== JSON.stringify(read.query)) plugRead(read);
   });
+  PLUG_CACHE.forEach(function (read, key) {
+    if (current.has(key)) return;
+    read.controller?.abort();
+    PLUG_CACHE.delete(key);
+  });
   plugProjected = current;
   if (!plugEvents) return;
   PLUG_EVENTS.forEach(function (listener, event) {

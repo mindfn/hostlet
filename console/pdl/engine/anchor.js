@@ -37,14 +37,24 @@ function anchorStamp(nodes) {
   });
   scopes.forEach(function (s) {
     if (!s.isConnected) return;
-    const base = anchorBase(s), seen = {};
-    s.querySelectorAll(ANCHOR_SEL).forEach(function (el) {
-      if (anchorScope(el) !== s) return;
-      const sig = anchorSig(el), i = seen[sig] = (seen[sig] || 0) + 1, name = base + '_2f_' + anchorEsc(sig + (i > 1 ? '~' + i : ''));
-      if (el.getAttribute('data-aname') === name) return;
-      el.setAttribute('data-aname', name);
-      if (anchorIdent(el)) scopes.add(el);
-    });
+    const base = anchorBase(s), seen = new Map();
+    // An identity starts its own scope. Walk only the members of this scope in DOM order.
+    const stamp = function (parent) {
+      for (let el = parent.firstElementChild; el; el = el.nextElementSibling) {
+        const identity = anchorIdent(el);
+        if (el.matches(ANCHOR_SEL)) {
+          const sig = anchorSig(el), i = (seen.get(sig) || 0) + 1;
+          seen.set(sig, i);
+          const name = base + '_2f_' + anchorEsc(sig + (i > 1 ? '~' + i : ''));
+          if (el.getAttribute('data-aname') !== name) {
+            el.setAttribute('data-aname', name);
+            if (identity) scopes.add(el);
+          }
+        }
+        if (!identity) stamp(el);
+      }
+    };
+    stamp(s);
   });
 }
 /* 写名字只有一个钩子：挂在引擎的进树通知上（frame.js treeIn）——收到“加进来的子树”就给它们所在的作用域写名字（整页重画、弹窗局部更新、只重画一条消息、输入框孤岛、

@@ -15,22 +15,38 @@ function tickVisMark(mid) {
   if (on) TICK_VIS.add(mid); else TICK_VIS.delete(mid);
   document.querySelectorAll('.stream-tick[data-mid="' + CSS.escape(mid) + '"]').forEach(function (t) { t.toggleAttribute('data-vis', on); });
 }
+function tickVisStop(s) {
+  if (TICK_IO.root !== s) return;
+  TICK_IO.io.disconnect();
+  TICK_IO.root = TICK_IO.io = null;
+  TICK_IO.inter.clear();
+  TICK_VIS.clear();
+}
 function tickVisRoot(s) {
   if (!s || TICK_IO.root === s) return;
-  if (TICK_IO.io) TICK_IO.io.disconnect();
-  TICK_IO.root = s; TICK_IO.inter.clear(); TICK_VIS.clear();
-  TICK_IO.io = new IntersectionObserver(function (es) {
+  if (TICK_IO.root) tickVisStop(TICK_IO.root);
+  TICK_IO.root = s;
+  TICK_IO.io = new IntersectionObserver(function (es, io) {
+    if (TICK_IO.io !== io) return;
     const mids = {};
     es.forEach(function (e) { if (e.isIntersecting && e.target.isConnected) TICK_IO.inter.add(e.target); else TICK_IO.inter.delete(e.target); mids[e.target.dataset.mid] = 1; });
     Object.keys(mids).forEach(tickVisMark);
   }, { root: s });
-  s.querySelectorAll('[data-stream] > .stream-message[data-mid]').forEach(function (m) { TICK_IO.io.observe(m); });
+  treeDispose(s, tickVisStop);
 }
 /* 重画之后按记下的可见消息重新标刻度：可见性只改这一个属性、不写进 HTML——写进去的话，切一个工作台标签让消息流变窄一格，
    视口里的消息就换了，下一次画出来的刻度 HTML 和上一次不同，整块主区跟着重画，滚一下就冒滚动条 */
 PAINT_SYNC.push(function () { document.querySelectorAll('.stream-tick[data-mid]').forEach(function (t) { t.toggleAttribute('data-vis', TICK_VIS.has(t.dataset.mid)); }); });
 treeMatch('#stream', tickVisRoot);
-treeMatch('#stream [data-stream] > .stream-message[data-mid]', function (m) { const s = m.closest('#stream'); if (s !== TICK_IO.root) tickVisRoot(s); else TICK_IO.io.observe(m); });
+function tickVisUnwatch(m) {
+  TICK_IO.io?.unobserve(m);
+  if (TICK_IO.inter.delete(m)) tickVisMark(m.dataset.mid);
+}
+treeMatch('#stream [data-stream] > .stream-message[data-mid]', function (m) {
+  tickVisRoot(m.closest('#stream'));
+  TICK_IO.io.observe(m);
+  treeDispose(m, tickVisUnwatch);
+});
 /* 视图引擎经组件库画的入口（PV_DRAW，见 engine/pdl-view.js） */
 /* 同一条回复在流式输出和落定时沿用消息编号，保持 DOM 位置。 */
 function streamUnitKey(it) { return it && it.mid != null ? String(it.mid) : null; }

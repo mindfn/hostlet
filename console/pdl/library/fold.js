@@ -170,26 +170,46 @@ function foldLines(el) {
 }
 /* 量折叠（折叠组件自己的事）：只在折叠块出现或尺寸变化时量（ResizeObserver），不插 DOM、不每次渲染全局扫。
    新出现的折叠块由引擎的进树通知交过来（frame.js treeMatch），不扫页面。middle 量出切口位置写成 CSS 变量；bottom 只判断够不够长 */
-function foldMeasure(el) {
+function foldMeasureRead(el) {
   if (el.dataset.fold === 'middle') {
     const head = el.querySelector(':scope > .fold-head'); if (!head) return;
     const lh = parseFloat(getComputedStyle(head).lineHeight) || 26, ls = foldLines(head), n = ls.length;
-    if (n < FOLD_HEAD + FOLD_TAIL + FOLD_MIN_HIDDEN) { el.dataset.foldable = '0'; return; }
+    if (n < FOLD_HEAD + FOLD_TAIL + FOLD_MIN_HIDDEN) return function () { el.dataset.foldable = '0'; };
     const cut = ls[FOLD_HEAD - 1] + lh / 2, from = ls[n - FOLD_TAIL] - lh / 2, end = ls[n - 1] + lh / 2;
-    el.style.setProperty('--flh', lh + 'px'); el.style.setProperty('--fh', Math.round(cut) + 'px'); el.style.setProperty('--fs', Math.round(from) + 'px'); el.style.setProperty('--ft', Math.round(end - from) + 'px');
     const tg = el.querySelector(':scope > .fold-tg'), hid = n - FOLD_HEAD - FOLD_TAIL, lab = el.dataset.open === 'true' ? tc('fold.collapseMiddle') : tc('fold.expandMiddleN', hid);
-    if (tg && tg.getAttribute('aria-label') !== lab) { tg.setAttribute('aria-label', lab); tg.dataset.tip = lab; }
-    el.dataset.foldable = '1'; return;
+    return function () {
+      el.style.setProperty('--flh', lh + 'px'); el.style.setProperty('--fh', Math.round(cut) + 'px'); el.style.setProperty('--fs', Math.round(from) + 'px'); el.style.setProperty('--ft', Math.round(end - from) + 'px');
+      if (tg && tg.getAttribute('aria-label') !== lab) { tg.setAttribute('aria-label', lab); tg.dataset.tip = lab; }
+      if (el.dataset.foldable !== '1') el.dataset.foldable = '1';
+    };
   }
   if (el.dataset.unit === 'item') return;   /* 列表：折不折在画的时候按项数定好了，不量 */
   const inner = el.querySelector(':scope > .fold-in'); if (!inner) return;
   /* bottom 正文：截断本身就是尺子——套上 line-clamp（k+1 行）后还溢出，才有东西被藏起来；不按行高算。展开着的时候临时套上截断量一次（同一轮里，不绘制） */
-  const tmp = el.dataset.open === 'true'; if (tmp) el.setAttribute('data-measure', '');
   const f = inner.scrollHeight > inner.clientHeight + 1 ? '1' : '0';
-  if (tmp) el.removeAttribute('data-measure');
-  if (el.dataset.foldable !== f) el.dataset.foldable = f;
+  return function () { if (el.dataset.foldable !== f) el.dataset.foldable = f; };
 }
-treeMatch('[data-fold]', foldMeasure, true);   /* 进树通知：折叠块进了文档、或尺寸变了，量一次 */
+function foldMeasureBatch(els) {
+  const measure = els.filter(function (el) { return el.dataset.fold === 'bottom' && el.dataset.unit !== 'item' && el.dataset.open === 'true'; });
+  measure.forEach(function (el) { el.setAttribute('data-measure', ''); });
+  let writes;
+  try { writes = els.map(foldMeasureRead); }
+  finally { measure.forEach(function (el) { el.removeAttribute('data-measure'); }); }
+  writes.forEach(function (write) { if (write) write(); });
+}
+function foldMeasureAll(els) {
+  const levels = [], measured = new Set(els);
+  els.forEach(function (el) {
+    let depth = 0;
+    for (let p = el.parentElement?.closest('[data-fold]'); p; p = p.parentElement?.closest('[data-fold]')) {
+      if (measured.has(p)) depth++;
+    }
+    (levels[depth] ||= []).push(el);
+  });
+  levels.forEach(foldMeasureBatch);   /* 先测外层，内层临时截断不会改变外层的尺子。 */
+}
+function foldMeasure(el) { foldMeasureAll([el]); }
+treeMatches('[data-fold]', foldMeasureAll, true);   /* 进树和尺寸观察共用一批读写：先读布局，再落定折叠尺寸。 */
 /* 本地更新记版本时：把折叠块上的测量结果去掉、开关换回刚画出来的样子 */
 LOCAL_NORM.push(function (root) {
   root.querySelectorAll('[data-fold]').forEach(function (f) {

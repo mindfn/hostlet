@@ -42,15 +42,15 @@ function unitsHeldKeys(id, keys, wasUnits, first) {
   const entry = { keys: new Set(keys.slice(0, n)), batch: first };
   UNITS_HELD_MAP.set(id, entry);
   if (typeof settleHold === 'function' && typeof requestAnimationFrame === 'function') {
-    settleHold(new Promise(function (done) { unitsFill(id, done); }));
+    settleHold(new Promise(function (done) { unitsFill(id, entry, done); }));
   }
   return entry.keys;
 }
 
-function unitsFill(id, done) {
-  requestAnimationFrame(function () {
+function unitsFill(id, entry, done) {
+  pdlAfterPaint(function () {
     const held = UNITS_HELD_MAP.get(id);
-    if (!held) { done(); return; }
+    if (held !== entry) { done(); return; }
     const keys = Array.from(held.keys);
     held.batch *= 2;
     keys.slice(Math.max(0, keys.length - held.batch)).forEach(function (k) { held.keys.delete(k); });
@@ -58,7 +58,7 @@ function unitsFill(id, done) {
     UNITS_HELD.touch(id);
     UNITS_FILLING = true;
     try { render(true); } finally { UNITS_FILLING = false; }
-    if (UNITS_HELD_MAP.has(id)) unitsFill(id, done); else done();
+    if (UNITS_HELD_MAP.get(id) === entry) unitsFill(id, entry, done); else done();
   });
 }
 
@@ -98,7 +98,7 @@ function pdlUnitsVerifyLog(clear) {
 
 /* A block can occur under multiple layers or nested in another repeated block. */
 function pdlUnitScope(kind, id) {
-  return JSON.stringify([PV.region, PV.tabKey, NAV_CTX?.id, PV.viewId, PV.path, UNIT_STACK.at(-1), kind, id]);
+  return JSON.stringify([PV.region, PV.tabKey, NAV_CTX?.l.id, PV.viewId, PV.path, UNIT_STACK.at(-1), kind, id]);
 }
 
 const VOID_TAGS = { area: 1, base: 1, br: 1, col: 1, embed: 1, hr: 1, img: 1, input: 1, link: 1, meta: 1, param: 1, source: 1, track: 1, wbr: 1 };
@@ -216,7 +216,7 @@ function drawUnitIsolated(container, rowKey, rawItem, isKeyedList, root, parentU
     READ_SCOPES.pop();
     READ_OWN = prevOwn;
   }
-  /* 仅向上传播到外层 READ_SCOPES（保障 SHELL_READS / CT_PIECE.reads / vmPrune / 数据订阅完整），绝不写入 prevOwn */
+  /* 只把行依赖传给外层的失效检查。该行持有自己的订阅。 */
   rowReads.forEach(function (r) {
     for (let i = 0; i < READ_SCOPES.length; i++) READ_SCOPES[i].add(r);
   });
@@ -312,7 +312,7 @@ function pdlUnits(spec) {
     if (u && !u.dirty && RENDER_CHANGED && u.gen === RENDER_GEN && (u.singleRoot || container.cacheOnly) && u.reusable && sameItem && u.version === spec.version?.(key) &&
         (!spec.indexed || u.index === i) && !readsHit(u.reads, RENDER_CHANGED) && u.rootReads.every(rootSame)) {
       /* 未变行：mine = false，绝不冒泡到外层容器 READ_OWN */
-      readsReplay(u.reads, false);
+      readsReplay(u.reads);
       if (UNITS_KEPT) UNITS_KEPT.add(u.unitKey);
       u.parentUnit = parentUnit;
       container.units.set(key, u);
@@ -454,11 +454,7 @@ function renderRows(patches) {
     const html = nextUnit.html;
     nextUnit.html = keptExpand(html);
     container.units.set(u.key, nextUnit);
-    nextUnit.reads.forEach(function (r) {
-      if (SHELL_READS) SHELL_READS.add(r);
-      container.up.forEach(function (key) { CT_PIECE[key]?.reads.add(r); });
-      if (container.ownerPop && POP_READS[container.ownerPop] && POP_READS[container.ownerPop].reads) POP_READS[container.ownerPop].reads.add(r);
-    });
+    container.up.forEach(function (key) { if (CT_PIECE[key]) CT_PIECE[key].sig = null; });
     if (tickless(nextUnit.html) === tickless(u.html)) continue;
     const tpl = document.createElement('template');
     tpl.innerHTML = html;
@@ -469,8 +465,6 @@ function renderRows(patches) {
     if (!patched) el.replaceWith(tpl.content);
     if (ver && typeof NODE_HTML !== 'undefined') NODE_HTML.set(patched ? el : node, ver);
     if (container.onRowPatch) container.onRowPatch(parentEl, container, nextUnit, u.meta);
-    if (container.ownerView && CT_PIECE[container.ownerView]) CT_PIECE[container.ownerView].sig = null;
-    container.up.forEach(function (upKey) { if (CT_PIECE[upKey]) CT_PIECE[upKey].sig = null; });
     if (container.ownerPop) SHELL.ov = null;
     /* 外行的 HTML 快照含内部的节点。下一次使用它时须重建这份快照。 */
     if (container.ctx.units.length) {
@@ -506,7 +500,7 @@ function unitsPrunePop(popKey) {
 }
 function unitsLiveReads(add) {
   ROW_UNITS.forEach(function (container) {
-    container.units.forEach(function (u) { add(u.reads); });
+    container.units.forEach(function (u) { add(u.own); });
   });
 }
 

@@ -53,7 +53,7 @@ function createPdlHarness() {
   run(`
     pdlUnitsVerify(true);
     patchEl = patch;
-    SHELL_READS = new Set();
+    SHELL_OWN = new Set();
     ENGINE_PARTS.pluginPublic = {
       acts: ['openTopic', 'openMessage', 'openTab', 'composeQuote', 'insert', 'toast', 'copy', 'openUrl', 'open', 'close', 'dialog', 'plugin', 'plugSet', 'hlGo', 'topicSet'],
       data: [],

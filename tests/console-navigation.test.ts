@@ -1898,15 +1898,15 @@ test('a long message covering the viewport keeps its reading position as output 
   assert.deepEqual(result, { scroll: -743, drift: 0.5, saved: { mid: 'msg_long', off: -400 } });
 });
 
-test('a restored message remains the anchor through successive height changes', () => {
+test('a restored message stays anchored when the first scroll is clamped and the layout grows', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
     globalThis.CSS = { escape: String };
-    let targetGrowth = 0, nextGrowth = 0, targetVisible = false, arriving = true, measured = false, scrollTop = 0;
+    let targetGrowth = -1100, nextGrowth = 0, targetVisible = false, arriving = true, measured = false, scrollTop = 0;
     const scroll = {
       id: 'stream', isConnected: true,
-      get scrollTop() { return scrollTop; },
-      set scrollTop(value) { scrollTop = Math.min(0, Math.round(value)); },
+      get scrollTop() { return Math.min(targetVisible ? 1 : 0, scrollTop); },
+      set scrollTop(value) { scrollTop = Math.min(targetVisible ? 1 : 0, Math.round(value)); },
       classList: { contains: key => key === 'stick-end' },
       getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
       contains: node => node === target || node === next, querySelectorAll: () => [target, next],
@@ -1932,14 +1932,15 @@ test('a restored message remains the anchor through successive height changes', 
     streamRoot = () => scroll;
     streamMessage = () => target;
     streamScrollTo({ mid: 'msg_target', off: -500 });
+    const clamped = scroll.scrollTop;
     targetGrowth = nextGrowth = 20; anchorKeep(scroll);
     targetGrowth += 60; anchorKeep(scroll);
     const offset = target.getBoundingClientRect().top - 100;
     streamScrollTo(null);
     targetGrowth += 30; anchorKeep(scroll);
-    JSON.stringify({ offset, latest: scroll.scrollTop, measured, targetVisible, arriving });
+    JSON.stringify({ clamped, offset, latest: scroll.scrollTop, measured, targetVisible, arriving });
   `));
-  assert.deepEqual(result, { offset: -500, latest: 0, measured: true, targetVisible: false, arriving: false });
+  assert.deepEqual(result, { clamped: 0, offset: -500, latest: 0, measured: true, targetVisible: false, arriving: false });
 });
 
 test('trash has a workspace address and shows one row per batch with the full topic count in the footer', () => {
@@ -4445,10 +4446,10 @@ test('topic opening is observed once and completes only after the target convers
   assert.equal(nav.run('frames.size + tasks.size'), 0);
 });
 
-test('a topic paints before its execution summaries and late snapshots preserve newer events', async () => {
+test('a topic paints before its auxiliary reads and late summaries preserve newer events', async () => {
   const nav = consoleNav();
   nav.run(`
-    const frames = [], tasks = [], turnReads = [], shown = [];
+    const frames = [], tasks = [], detailReads = [], turnReads = [], shown = [];
     const responses = new Map();
     requestAnimationFrame = fn => { frames.push(fn); };
     setTimeout = fn => { tasks.push(fn); };
@@ -4458,7 +4459,9 @@ test('a topic paints before its execution summaries and late snapshots preserve 
     function hlFilesFor() {}
     function hlPanelApplyTopic() {}
     function hlPanelRemember() {}
-    hlAboutRead = hlParticipantsRead = hlDrawSoon = () => {};
+    hlAboutRead = id => detailReads.push('about:' + id);
+    hlParticipantsRead = topic => detailReads.push('participants:' + topic.id);
+    hlDrawSoon = () => {};
     hlFetch = async (method, path) => {
       const [, , , id, part] = path.split('/');
       if (part === 'turns?summary=true') {
@@ -4478,11 +4481,13 @@ test('a topic paints before its execution summaries and late snapshots preserve 
   assert.equal(nav.run('HL.topic.text'), 'first draft');
   assert.equal(nav.run('shown[0]'), 'first');
   assert.equal(nav.run('turnReads.length'), 0);
+  assert.equal(nav.run('detailReads.length'), 0);
   nav.run(`
     frame();
     HL.topic.turns.active = { id: 'active', endedAt: 30, status: 'completed' };
     responses.get('first').resolve([{ id: 'active', endedAt: null }, { id: 'settled', endedAt: 20 }]);
   `);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(detailReads)')), ['about:first', 'participants:first']);
   await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(nav.run('HL.topic.turns.active.endedAt'), 30);
   assert.equal(nav.run('HL.topic.turns.settled.endedAt'), 20);

@@ -1149,7 +1149,8 @@ function paneResize(entries) {
   });
 }
 const PANE_OBSERVER = new ResizeObserver(function (entries) { paneResize(entries); });
-treeMatch('[data-panes]', function (el) { PANE_OBSERVER.observe(el); });
+function paneUnobserve(el) { PANE_OBSERVER.unobserve(el); PANE_MODE_CHANGES.delete(el); }
+treeMatch('[data-panes]', function (el) { PANE_OBSERVER.observe(el); treeDispose(el, paneUnobserve); });
 OWN.panes = function (live, next) {
   patchKids(live, next);
   const room = PANE_ROOMS.get(live);

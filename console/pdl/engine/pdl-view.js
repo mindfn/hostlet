@@ -262,9 +262,11 @@ function pdlView(id, siteKey) {
     while (CT_SEEN.has(key)) key = base + '~' + (++n);
   }
   if (typeof ctLeaf !== 'function' || CT_UP.some(function (u) { return u === base || u.indexOf(base + '~') === 0; })) return pdlViewDraw(id, load0);
-  const sig = (S.route || '') + '|' + (S.thread || '') + '|' + load0 + '|' + (NAV_CTX ? NAV_CTX.id : '') + '|' + (PV.inGroup ? 1 : 0);
+  const sig = (S.route || '') + '|' + (S.thread || '') + '|' + load0 + '|' + (NAV_CTX?.l.id || '') + '|' + (PV.inGroup ? 1 : 0);
+  const view = PDL_VIEWS[id];
+  const wrapped = view?.bare || view?.type === 'frame' ? false : undefined;
   return ctLeaf(key, sig, () => ENGINE_PARTS.spans || ENGINE_PARTS.measurements
-    ? span('pdl.container', { route: S.route, container: id }, () => pdlViewDraw(id, load0)) : pdlViewDraw(id, load0));
+    ? span('pdl.container', { route: S.route, container: id }, () => pdlViewDraw(id, load0)) : pdlViewDraw(id, load0), wrapped);
 }
 
 /* ───────── 视图树：导出和按层级查询（agent 不看前端代码也能知道页面长什么样） ─────────

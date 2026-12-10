@@ -602,10 +602,12 @@ function hlEnsureDraftTarget(t, mid, kind) {
     hlDrawSoon();
   }, function () {});
 }
-/* Recent execution summaries can follow the first conversation frame. */
-function hlQueueRecentTurns(topic) {
+/* Only the view, channel, active turns and draft block the first topic frame. */
+function hlQueueTopicDetails(topic) {
   const read = bindSpan(function () {
     if (HL.topic !== topic) return;
+    if (!topic.aboutReading) hlAboutRead(topic.id);
+    if (topic.participants === undefined && !topic.participantsReading) hlParticipantsRead(topic);
     hlFetch('GET', '/api/topics/' + topic.id + '/turns?summary=true').then(function (recent) {
       if (HL.topic !== topic || !recent.length) return;
       const historical = Object.fromEntries(recent.map(function (turn) { return [hlTurnId(turn), turn]; }));
@@ -622,7 +624,7 @@ function hlQueueRecentTurns(topic) {
     });
   });
   if (document.visibilityState !== 'visible') queueMicrotask(read);
-  else requestAnimationFrame(function () { setTimeout(read, 0); });
+  else pdlAfterPaint(read);
 }
 function hlOpenTopic(id, signal) {
   const chatView = hlChatViewMode(id);
@@ -676,12 +678,10 @@ function hlOpenTopic(id, signal) {
       Object.values(live).forEach(function (turn) { if (turn.thread && turn.thread !== turn.messageId && !turn.threadDeleted) hlEnsureFloor(HL.topic, turn.thread); });
       hlTopicLocalPrepare(HL.topic, localView);
       if (typeof hlTopicVisitReset === 'function') hlTopicVisitReset();
-      hlAboutRead(id);
       hlRunTouchAll();
       hlStreamMarkDirty();
-      hlParticipantsRead(HL.topic);
       hlPanelApplyTopic(id);
-      hlQueueRecentTurns(topic);
+      hlQueueTopicDetails(topic);
       return topic;
     }));
 }

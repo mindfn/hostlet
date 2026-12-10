@@ -1530,7 +1530,7 @@ function hlMainState(id = HL.topic?.id) {
 /* Back to the topic's default: entering or returning to a topic starts from what it declares, not from last visit. */
 function hlMainReset(id = HL.topic?.id) {
   if (!id) return;
-  delete HU.mainTabs[id];
+  HU.mainTabs = {};
   hlMainState(id);
 }
 /* What sits beside a main view: a side conversation only stays while the main view is not the conversation. */
@@ -1567,7 +1567,8 @@ function hlMainOpen(id, next) {
 }
 function hlEffectiveMain(topicId) {
   const id = topicId || (HL.topic && HL.topic.id);
-  return id ? hlMainState(id).open : HL_CONVERSATION.id;
+  if (!id) return HL_CONVERSATION.id;
+  return id === HL.topic?.id ? hlMainState(id).open : hlDeclaredMain(id);
 }
 ENGINE_PARTS.deferRender = function (keep, skipTransition) {
   const topic = S.route === 'chat' ? HL.topic : null;
@@ -3745,7 +3746,8 @@ function hlPanelApplyTopic(id) {
     hlMainReset(id);
     const profile = hlPanelProfiles().find(function (p) { return p.id === id; }) || null;
     hlPanelVisit = { topic: HL.topic, profile: profile, saved: null, shown: null, pending: [], carry: carry };
-    rtReset('panel');
+    const mounted = carry && carry !== hlEffectiveMain(id) && hlPersistentPanel(carry) && hlPanelViewAllowed(carry, id) ? carry : null;
+    rtReset('panel', mounted);
     S.ws.pop = null; S.wsQ = '';
     S.ws.width = Number.isFinite(profile?.width) && profile.width > 0 ? profile.width : null;
     S.panelWide = profile?.wide === true;

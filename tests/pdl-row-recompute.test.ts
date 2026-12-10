@@ -40,7 +40,7 @@ function consoleRows() {
   run(`
     pdlUnitsVerify(true);
     patchEl = patch;
-    SHELL_READS = new Set();
+    SHELL_OWN = new Set();
     function mountUnits(output) {
       for (const unit of output.units.units.values()) mount(unit.unitKey, unit.html);
       return output;
@@ -422,8 +422,9 @@ test('paged lists replace their 20 rows, reset on a new filter and clamp after r
 test('progressive units hold leading items, batch fill via keyed signal, and support fill-all and forget', () => {
   const { run, value } = consoleRows();
   run(`
-    const rafQueue = [];
+    const rafQueue = [], paintTasks = [];
     requestAnimationFrame = (fn) => { rafQueue.push(fn); return rafQueue.length; };
+    globalThis.setTimeout = fn => { paintTasks.push(fn); };
     PV_DRAW.state = () => '<span class="loading"></span>';
     const items = pdlKeyed('progItems');
     const keys = [];
@@ -459,6 +460,8 @@ test('progressive units hold leading items, batch fill via keyed signal, and sup
     };
     const nextRaf = rafQueue.shift();
     nextRaf();
+    if (renderedInFill) throw new Error('Progressive work must follow presentation');
+    paintTasks.shift()();
     const afterBatchCount = ROW_UNITS.get('prog-list').units.size;
     const afterBatchHeld = UNITS_HELD_MAP.has('prog-list');
 
@@ -602,6 +605,33 @@ test('OWN.stream arrive hook marks new messages, skips progressive fills, and ke
 test('engine/units.js stays free of stream and message-specific identifiers', () => {
   const source = readFileSync(new URL('../console/pdl/engine/units.js', import.meta.url), 'utf8');
   assert.equal(/\b(stream|mid|ticks)\b/i.test(source), false, 'engine/units.js must not reference stream, mid, or ticks');
+});
+
+test('a view retires its old model and source reads when its rendered text stays the same', () => {
+  const { run, value } = consoleRows();
+  run(`
+    RENDER_AFTER.length = 0;
+    const keys = pdlTrack({ current: 'old', unused: { toJSON() { throw new Error('unread state'); } } }, 'visit');
+    const sources = pdlReadSet();
+    const models = pdlReads('visits', { read(key) { sources.add(key); return 'same'; } });
+    function paint() {
+      ctBegin();
+      ctLeaf('view:owner', '', () => '<div>' + models.read(keys.current) + '</div>');
+      ctEnd();
+      renderAfter(true);
+    }
+    paint();
+    const previous = Array.from(VM_SEEN.keys());
+    keys.current = 'new';
+    paint();
+    const result = {
+      released: previous.every(key => !VM_SEEN.has(key)),
+      models: VM_SEEN.size,
+      sources: Array.from(sources),
+      state: Array.from(stateSnap(STATE_READS).keys()),
+    };
+  `);
+  assert.deepEqual(value('result'), { released: true, models: 1, sources: ['new'], state: ['visit.current'] });
 });
 
 test('partial redraw preserves container projection markers, drops inner view attributes, and falls back on container-root overlap', () => {
@@ -750,6 +780,24 @@ test('partial redraw preserves container projection markers, drops inner view at
     customArgs = true;
     const customAddLocal = renderLocal(true, ['~s.custom']);
 
+    // The empty fragment reappears inside its mounted view without shell projection.
+    const extraKey = 'view:extra@:', hostKey = 'view:extra.host@:';
+    const extraEl = makeEl({ 'data-pv': hostKey, 'data-local': 'empty' });
+    pvNodes.set(hostKey, extraEl);
+    let extra = false;
+    const drawWithExtra = () => ctLeaf(hostKey, '', () => {
+      const content = ctLeaf(extraKey, '', () => {
+        readNote('~s.extra');
+        return extra ? '<p>new</p><p>more</p>' : '';
+      }, false);
+      return '<aside data-local="' + (content ? 'present' : 'empty') + '">' + content + '</aside>';
+    });
+    ctBegin();
+    drawWithExtra();
+    ctEnd();
+    extra = true;
+    const mountedExtra = renderLocal(true, ['~s.extra']) && extraEl.getAttribute('data-local') === 'present';
+
     document.createElement = origCreate;
     document.querySelectorAll = origQsa;
   `);
@@ -776,4 +824,5 @@ test('partial redraw preserves container projection markers, drops inner view at
   assert.equal(run('customLeafInvalidated'), true);
   assert.doesNotMatch(run('customRedrawn.html') as string, /data-c="/);
   assert.equal(run('customAddLocal'), false);
+  assert.equal(run('mountedExtra'), true);
 });

@@ -506,30 +506,49 @@ function anchorTake(sc) {
 }
 /* 节点还在（只是挪了）就是它；被换成了新节点再按身份找 */
 function anchorFind(sc, ref) { return ref.el.isConnected && sc.contains(ref.el) ? ref.el : keyedIn(sc, ref)[ref.i] || null; }
-function anchorApply(sc, a) {
-  if (!a?.refs || !sc.isConnected) return false;
+function anchorMeasure(sc, a) {
+  if (!a?.refs || !sc.isConnected) return null;
   for (let i = 0; i < a.refs.length; i++) {
     const ref = a.refs[i], n = anchorFind(sc, ref), r = n?.getBoundingClientRect();
     if (!r?.height) continue;
     const d = r.top - sc.getBoundingClientRect().top - (ref.y ?? a.y);
-    if (Math.abs(d) >= 0.5) { const st = sc.scrollTop; sc.scrollTop += d; if (sc.scrollTop !== st) ANCHOR_SELF.set(sc, sc.scrollTop); }
     ref.el = n;
     if (i) a.refs = a.refs.slice(i);
-    a.st = sc.scrollTop;
-    return true;
+    return { scroll: sc, anchor: a, top: sc.scrollTop, delta: d };
   }
-  return false;
+  return null;
 }
 const ANCHOR_SELF = new WeakMap();
+function anchorCommit(plans) {
+  plans.forEach(function (p) { if (Math.abs(p.delta) >= 0.5) p.scroll.scrollTop = p.top + p.delta; });
+  plans.forEach(function (p) {
+    const st = p.anchor.st = p.scroll.scrollTop;
+    if (st !== p.top) ANCHOR_SELF.set(p.scroll, st);
+  });
+}
+function anchorApply(sc, a) {
+  const plan = anchorMeasure(sc, a);
+  if (!plan) return false;
+  anchorCommit([plan]);
+  return true;
+}
 /* 内容变了（进树、尺寸变化：引擎唯一的进树通知 treeMatch 交过来）：按变化前取的锚点还原。
    一次布局的多个尺寸通知沿用同一个锚点；滚动之后才换到另一个单位。
    取锚点之后滚动位置被别人改过（脚本滚动还没来得及取）：那是新的位置，不按旧锚点挪，重新取 */
-function anchorKeep(sc) {
-  if (!sc || !sc.isConnected || (JUMP_WAIT && JUMP_WAIT.stream === sc)) return;
+function anchorKeepAll(scrolls, previous = function (sc) {
   const a = ANCHOR.get(sc);
-  const previous = a && sc.scrollTop === a.st ? a : undefined;
-  if (!anchorApply(sc, previous)) ANCHOR.set(sc, anchorTake(sc));
+  return a && sc.scrollTop === a.st ? a : undefined;
+}) {
+  const plans = [];
+  scrolls.forEach(function (sc) {
+    if (!sc || !sc.isConnected || (JUMP_WAIT && JUMP_WAIT.stream === sc)) return;
+    const old = previous(sc), plan = anchorMeasure(sc, old);
+    if (plan) plans.push(plan);
+    ANCHOR.set(sc, plan ? old : anchorTake(sc));
+  });
+  anchorCommit(plans);
 }
+function anchorKeep(sc) { anchorKeepAll([sc]); }
 /* 用户点了一个东西（展开、打开、收起……）就是用户在操作这个区：和用户滚动一样，贴底的区不再跟着往下走，被点的节点是锚点——它不动，变化往它下面长。
    锚点是它所在滚动区里它和它带身份的祖先（它没了就由祖先接着）；用户再滚动时重新按窗口取（滚回底部就又跟着往下） */
 function anchorPin(el) {
@@ -568,12 +587,16 @@ function streamPrepareTarget(el) {
   el.classList.remove('arrive');
   el.setAttribute('data-scroll-target', '');
 }
-function streamAnchorAt(s, el, y) {
+function streamAnchorAt(s, el, y, restore) {
   const a = { st: s.scrollTop, y: y, refs: [anchorRef(s, el)] };
   anchorApply(s, a);
+  if (restore) el.removeAttribute('data-scroll-target');
   // scrollIntoView also queues a scroll event when the target was already centered before the correction.
-  ANCHOR_SELF.set(s, s.scrollTop);
-  ANCHOR.set(s, s.scrollTop >= -1 ? anchorTake(s) : a);
+  a.st = s.scrollTop;
+  ANCHOR_SELF.set(s, a.st);
+  // A restored offset may be unreachable while surrounding rows still have placeholder heights.
+  // Keep the requested row so the next layout can restore it as the scroll range grows.
+  ANCHOR.set(s, !restore && a.st >= -1 ? anchorTake(s) : a);
 }
 function streamScrollTo(top) {
   /* top：数字 = scrollTop；null = 到底；{ mid, off } = 让这条消息离视口顶 off */
@@ -581,8 +604,7 @@ function streamScrollTo(top) {
   const el = top && typeof top === 'object' ? streamMessage(s, top.mid) : null;
   if (el) {
     streamPrepareTarget(el);
-    streamAnchorAt(s, el, top.off);
-    el.removeAttribute('data-scroll-target');
+    streamAnchorAt(s, el, top.off, true);
     return;
   }
   s.scrollTop = top == null ? 0 : typeof top === 'object' ? top.top : top;
