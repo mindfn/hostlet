@@ -16,7 +16,6 @@
     "electron": "45.6.2",
     "electron-builder": "26.18.0"
   },
-  "productName": "Hostlet",
   "build": {
     "appId": "dev.hostlet.desktop",
     "productName": "Hostlet",
@@ -40,6 +39,9 @@
       "writeUpdateInfo": false
     },
     "publish": null,
-    "afterPack": "scripts/after-pack.cjs"
+    "afterPack": "scripts/after-pack.cjs",
+    "extraMetadata": {
+      "productName": "Hostlet"
+    }
   }
 }

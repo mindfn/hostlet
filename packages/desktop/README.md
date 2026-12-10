@@ -13,7 +13,8 @@ The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm packag
   Links then open in a window of the shell: a toolbar and the page in its own persistent session (`persist:browser`),
   which keeps logins and never shares the console's. No response header is changed.
 - Closing the window keeps the host running in the tray; Quit stops it.
-- **Its own home** (`~/Library/Application Support/Hostlet/home`), from source and packaged alike, unless
+- **Its own home** (`<userData>/home`: `~/Library/Application Support/Hostlet/home` for the app,
+  `~/Library/Application Support/@hostlet/desktop/home` from source), unless
   `HOSTLET_HOME` is set: a host started from a terminal may already serve `~/.hostlet`, and the host does not refuse a
   second one on the same home yet. The app moves to `~/.hostlet` once it does.
 - **Permissions** are refused unless listed: the console's own pages may notify, use the clipboard and go full screen;
