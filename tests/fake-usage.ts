@@ -53,9 +53,35 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         usage({ inputTokens: 358157, used: 1200 });
         usage({ inputTokens: 358157, cachedReadTokens: 6612742 });
         usage({ size: 2000 });
-        end(id, { inputTokens: 358157, outputTokens: 20, cachedWriteTokens: 0, totalTokens: 6970919 });
+        end(id, { inputTokens: 358157, outputTokens: 20, thoughtTokens: 15, cachedWriteTokens: 0, totalTokens: 6970919 });
       } else if (client === 'opencode') {
-        end(id, { inputTokens: 21301, cachedReadTokens: 1792, outputTokens: 50, totalTokens: 23169 });
+        end(id, { inputTokens: 21301, cachedReadTokens: 1792, outputTokens: 50, thoughtTokens: 120, totalTokens: 23263 });
+      } else if (client === 'thought') {
+        const batch = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0].trimEnd();
+        if (batch.endsWith('!thought-only')) {
+          end(id, { inputTokens: 10, outputTokens: 0, thoughtTokens: 60 });
+        } else if (batch.endsWith('!thought-zero')) {
+          end(id, { inputTokens: 10, outputTokens: 0, thoughtTokens: 0 });
+        } else if (batch.endsWith('!thought-absent')) {
+          end(id, { inputTokens: 10, outputTokens: 30 });
+        } else if (batch.endsWith('!thought-meta')) {
+          end(id, { inputTokens: 10, outputTokens: 5, _meta: { 'cognition.ai/thoughtTokens': 35 } });
+        } else if (batch.endsWith('!thought-meta-zero')) {
+          end(id, { inputTokens: 10, outputTokens: 5, thoughtTokens: 0, _meta: { 'cognition.ai/thoughtTokens': 35 } });
+        } else {
+          usage({ thoughtTokens: 40 });
+          end(id, { inputTokens: 100, outputTokens: 25, thoughtTokens: 80, totalTokens: 205 });
+        }
+      } else if (client === 'thought-supersede') {
+        if (firstPrompt === undefined) {
+          firstPrompt = id;
+          usage({ inputTokens: 100, outputTokens: 10, thoughtTokens: 30 });
+          return;
+        }
+        const previous = firstPrompt;
+        firstPrompt = undefined;
+        end(previous, { inputTokens: 100, outputTokens: 10, thoughtTokens: 30, totalTokens: 140 });
+        setTimeout(() => end(id, { inputTokens: 200, outputTokens: 20, thoughtTokens: 50, totalTokens: 270 }), 20);
       } else if (client === 'devin') {
         const snapshot = { inputTokens: 100, cachedReadTokens: 80, cachedWriteTokens: 5, outputTokens: 20, totalTokens: 120 };
         end(id, snapshot);
@@ -75,14 +101,14 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       } else if (client === 'custom') {
         usage({ inputTokens: 0, cachedReadTokens: 5, cachedWriteTokens: 2 });
         usage({ cachedReadTokens: 0, _meta: { 'cognition.ai/cachedReadTokens': 5 } });
-        end(id, { cachedWriteTokens: 3, outputTokens: 0 });
+        end(id, { cachedWriteTokens: 3, outputTokens: 0, thoughtTokens: 9 });
       } else if (client === 'existing') {
         usage({ inputTokens: 100, cachedReadTokens: 30 });
         usage({ cachedReadTokens: 150 });
         usage({ inputTokens: 200 });
         usage({ cachedWriteTokens: 250 });
         usage({ cachedWriteTokens: 0 });
-        end(id, { cachedReadTokens: 300, outputTokens: 20 });
+        end(id, { cachedReadTokens: 300, outputTokens: 20, thoughtTokens: 9 });
       }
       return;
     case 'thread/start':

@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { acpClientPlugin } from '@hostlet/adapter-kit';
 import type { TopicParticipant } from '../src/plugins/sessions/participants.ts';
 import type { TurnRecord } from '../src/core/a2a.ts';
 import type { Usage } from '../src/core/types.ts';
 import type { Events } from '../src/runtime/runtime.ts';
+import * as sdk from '../src/sdk/index.ts';
 import { mention, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
@@ -73,7 +75,7 @@ test('ACP merges raw usage within a turn and converts input according to each cl
       { inputTokens: 15, cachedReadTokens: 7, cachedWriteTokens: 5, contextUsed: 42, contextSize: 2000 },
     ]);
 
-    await expectTurn(send('opencode'), { inputTokens: 23093, cachedReadTokens: 1792, outputTokens: 50, totalTokens: 23169 });
+    await expectTurn(send('opencode'), { inputTokens: 23093, cachedReadTokens: 1792, outputTokens: 170, totalTokens: 23263 });
     await expectTurn(send('kimi'), { contextUsed: 0, contextSize: 2000 });
     const devinMember = t.members.save({ name: 'devin', adapter: 'devin', options: { command: command('devin') } });
     const devin = devinMember.id;
@@ -148,6 +150,86 @@ test('Codex bills every model request of a turn once, including the first turn o
     await checkUsage(t, topic.id, member.id, { ...spent, totalTokens: 50_927 });
     // Each turn: the first request, its repeated snapshot, the second request.
     assert.deepEqual(liveOutput, [20, 20, 27, 20, 20, 27, 20, 20, 27]);
+  } finally {
+    await t.close();
+  }
+});
+
+test('ACP normalizes thoughtTokens into outputTokens only when outputExcludesThought is enabled', async () => {
+  const thoughtMeta = acpClientPlugin(sdk, {
+    id: 'thought-meta',
+    title: 'Thought Meta',
+    command: process.execPath,
+    args: [script, 'thought'],
+    outputExcludesThought: true,
+    tokenFromMeta: (meta, field) => meta[`cognition.ai/${field}`],
+  }, 'fixture ACP client reading thoughtTokens from metadata');
+  const thoughtSupersede = acpClientPlugin(sdk, {
+    id: 'thought-supersede',
+    title: 'Thought Supersede',
+    command: process.execPath,
+    args: [script, 'thought-supersede'],
+    append: 'supersede',
+    outputExcludesThought: true,
+  }, 'fixture superseding ACP client with separate thoughtTokens');
+
+  const t = await testHost(undefined, [thoughtMeta, thoughtSupersede]);
+  try {
+    const res = await fetch(`${t.host.url}/api/config`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        scope: 'plugin:adapter-acp',
+        updates: {
+          clients: JSON.stringify([
+            { id: 'split-thought', title: 'Split Thought', command: process.execPath, args: [script, 'thought'], outputExcludesThought: true },
+            { id: 'inclusive-thought', title: 'Inclusive Thought', command: process.execPath, args: [script, 'thought'] },
+          ]),
+        },
+      }),
+    });
+    assert.equal(res.status, 200);
+
+    const topic = t.topics.create({ title: 'Thought token normalization' });
+    const events: { memberId: string; usage: Usage }[] = [];
+    t.host.runtime._listen('instance.event', (payload) => {
+      const { topicId, memberId, event } = payload as Events['instance.event'];
+      if (topicId === topic.id && event.type === 'usage') events.push({ memberId, usage: event.usage });
+    });
+    const reports = (memberId: string) => events.filter((event) => event.memberId === memberId).map((event) => event.usage);
+    const runTurn = async (member: { id: string; handle: string }, text: string, count: number, expected: Usage) => {
+      t.say(topic.id, `${mention(member.handle)} ${text}`);
+      await until(() => t.a2a.turns(topic.id, { memberId: member.id }).filter((turn) => turn.status !== 'running').length === count, `${member.handle} turn ${count}`);
+      const turn = await checkUsage(t, topic.id, member.id, expected);
+      assert.equal('thoughtTokens' in (turn.usage ?? {}), false, 'thoughtTokens is normalized into outputTokens and not leaked onto Usage');
+    };
+
+    const split = t.members.save({ name: 'Split', handle: 'split', adapter: 'split-thought' });
+    await runTurn(split, 'normal', 1, { inputTokens: 100, outputTokens: 105, totalTokens: 205 });
+    assert.deepEqual(reports(split.id), [
+      { outputTokens: 40 },
+      { inputTokens: 100, outputTokens: 105, totalTokens: 205 },
+    ], 'live thoughtTokens snapshot merges without double-counting when the final reply arrives');
+    await runTurn(split, '!thought-only', 2, { inputTokens: 10, outputTokens: 60 });
+    await runTurn(split, '!thought-zero', 3, { inputTokens: 10, outputTokens: 0 });
+    await runTurn(split, '!thought-absent', 4, { inputTokens: 10, outputTokens: 30 });
+
+    const inclusive = t.members.save({ name: 'Inclusive', handle: 'inclusive', adapter: 'inclusive-thought' });
+    await runTurn(inclusive, 'normal', 1, { inputTokens: 100, outputTokens: 25, totalTokens: 205 });
+    assert.deepEqual(reports(inclusive.id), [
+      { inputTokens: 100, outputTokens: 25, totalTokens: 205 },
+    ], 'thought-only intermediate report on an inclusive client does not emit an empty usage event');
+
+    const meta = t.members.save({ name: 'Meta', handle: 'meta', adapter: 'thought-meta' });
+    await runTurn(meta, '!thought-meta', 1, { inputTokens: 10, outputTokens: 40 });
+    await runTurn(meta, '!thought-meta-zero', 2, { inputTokens: 10, outputTokens: 5 });
+
+    const superMember = t.members.save({ name: 'Sup', handle: 'sup', adapter: 'thought-supersede' });
+    const first = t.say(topic.id, `${mention(superMember.handle)} first`).message;
+    await until(() => reports(superMember.id).length > 0, 'first supersede segment live usage');
+    assert.deepEqual(reports(superMember.id)[0], { inputTokens: 100, outputTokens: 40 });
+    t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: `${mention(superMember.handle)} second`, replyTo: first.id });
+    await until(() => t.a2a.turns(topic.id, { memberId: superMember.id }).filter((turn) => turn.status !== 'running').length === 1, 'supersede turn to finish');
+    await checkUsage(t, topic.id, superMember.id, { inputTokens: 300, outputTokens: 110, totalTokens: 410 });
   } finally {
     await t.close();
   }

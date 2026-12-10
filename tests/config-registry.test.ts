@@ -483,7 +483,8 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.deepEqual(field('plugin:console', 'browser')?.managedCall, { method: 'PUT', path: '/api/console/browser', key: 'browser' });
   const pagesSource = readFileSync(new URL('../console/app/pages.js', import.meta.url), 'utf8');
   assert.doesNotMatch(pagesSource, /plugin:console|browserForm|\/api\/console\/browser/);
-  assert.equal(field('plugin:adapter-acp', 'clients')?.recordFields?.length, 6);
+  assert.equal(field('plugin:adapter-acp', 'clients')?.recordFields?.length, 7);
+  assert.ok(field('plugin:adapter-acp', 'clients')?.recordFields?.some((one: Record<string, any>) => one.key === 'outputExcludesThought'));
   assert.equal(field('settings', 'topics.maxDepth')?.section, 'runtime');
   assert.equal(field('settings', 'topics.locateFollow')?.section, 'general');
   assert.equal(field('settings', 'topics.locateFollow')?.default, true);
@@ -512,6 +513,7 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.match(metrics.description, /^Record host request/);
   const enAdapter = await projection('plugin:adapter-acp');
   assert.equal(enAdapter.groups[0]!.fields[0]!.recordFields?.find((one: Record<string, any>) => one.key === 'title')?.label, 'Display name');
+  assert.equal(enAdapter.groups[0]!.fields[0]!.recordFields?.find((one: Record<string, any>) => one.key === 'outputExcludesThought')?.label, 'outputTokens excludes thinking');
   await t.close();
 });
 

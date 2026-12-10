@@ -14,10 +14,10 @@ configuration:
         zh: 自定义 ACP 客户端
         en: Custom ACP clients
     description:
-      default: 另外的 ACP 客户端。每项填写 id、title、command、args，以及 append（回合进行中再发 prompt 是否并入当前轮——要实测过再写 true）。仅当客户端的 inputTokens 不含缓存读取和写入时，设 inputExcludesCache 为 true。
+      default: 另外的 ACP 客户端。每项填写 id、title、command、args，以及 append（回合进行中再发 prompt 是否并入当前轮——要实测过再写 true）。仅当客户端的 inputTokens 不含缓存读取和写入时设 inputExcludesCache 为 true；仅当 outputTokens 不含 thoughtTokens 时设 outputExcludesThought 为 true。
       translations:
-        zh: 另外的 ACP 客户端。每项填写 id、title、command、args，以及 append（回合进行中再发 prompt 是否并入当前轮——要实测过再写 true）。仅当客户端的 inputTokens 不含缓存读取和写入时，设 inputExcludesCache 为 true。
-        en: Additional ACP clients. Each record has id, title, command, args, and append (whether a prompt sent during a turn joins it—set true only after verifying). Set inputExcludesCache only when the client's inputTokens exclude cache reads and writes.
+        zh: 另外的 ACP 客户端。每项填写 id、title、command、args，以及 append（回合进行中再发 prompt 是否并入当前轮——要实测过再写 true）。仅当客户端的 inputTokens 不含缓存读取和写入时设 inputExcludesCache 为 true；仅当 outputTokens 不含 thoughtTokens 时设 outputExcludesThought 为 true。
+        en: Additional ACP clients. Each record has id, title, command, args, and append (whether a prompt sent during a turn joins it—set true only after verifying). Set inputExcludesCache only when inputTokens exclude cache reads and writes, and outputExcludesThought only when outputTokens exclude thoughtTokens.
     default: []
     recordFields:
       - key: id
@@ -97,4 +97,17 @@ configuration:
           translations:
             zh: 仅当客户端报告的 inputTokens 不含缓存读取和写入时开启。
             en: Enable only when the client's reported inputTokens exclude cache reads and writes.
+        default: false
+      - key: outputExcludesThought
+        kind: boolean
+        label:
+          default: outputTokens 不含思考
+          translations:
+            zh: outputTokens 不含思考
+            en: outputTokens excludes thinking
+        description:
+          default: 仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。
+          translations:
+            zh: 仅当客户端报告的 outputTokens 不含 thoughtTokens 时开启。
+            en: Enable only when the client's reported outputTokens exclude thoughtTokens.
         default: false
