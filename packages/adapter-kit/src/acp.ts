@@ -590,13 +590,15 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
             const mapped = error instanceof RpcFailure ? client.loadError?.(error.data ?? {}, clientError(error)) : undefined;
             if (mapped instanceof Error) throw mapped;
             if (typeof mapped === 'string') throw new Error(mapped);
-            // These generic signs were seen on session/load; a resume error can quote a path, so only the client reads it.
-            if (reopen === 'session/load' && error instanceof RpcFailure && (
+            // ACP v1 names an unknown session with -32002 and its ID in data, for either method.
+            const unknown = error instanceof RpcFailure && error.code === -32002 && error.data?.sessionId === input.sessionId;
+            // The older signs were seen on session/load; a resume refusal can quote a path, so only the client reads its text.
+            if (error instanceof RpcFailure && (unknown || reopen === 'session/load' && (
               error.code === -32002
               || error.data?.code === 'session_not_found'
               || error.data?.errorKind === 'session_not_found'
               || /\bsession\b.*\bnot found\b|\bno such session\b|\bunknown session\b/i.test(error.message)
-            )) throw new host.SessionGoneError(error.message, { cause: error });
+            ))) throw new host.SessionGoneError(error.message, { cause: error });
             throw error;
           })
         : started.request('session/new', { cwd: input.cwd, mcpServers }, 120_000)).catch(classify);

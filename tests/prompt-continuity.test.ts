@@ -351,9 +351,14 @@ test('a client that greets with only session resume is reopened by session/resum
       return undefined;
     },
   } as AcpClient, 'model');
+  // A resume client without its own hooks still ends a session the client names as unknown in the ACP v1 shape.
+  const standard = acpClientPlugin(sdk, {
+    id: 'fake-resume-standard', title: 'Standard resume ACP', command: process.execPath,
+    args: [fakeScript, '--fixture-resume-only', '--fixture-v1-unknown'],
+  } as AcpClient, 'model');
   const outside = scene();
   // dsh quotes the requested cwd; a home whose path reads like "session not found" must not end the session.
-  const t = await testHost(testDirectory('hostlet session not found '), [resumable, await fake()]);
+  const t = await testHost(testDirectory('hostlet session not found '), [resumable, standard, await fake()]);
   test.after(() => t.close());
   test.after(() => rmSync(outside.dir, { recursive: true, force: true }));
   const topic = t.topics.create({ title: 'resume' });
@@ -391,6 +396,14 @@ test('a client that greets with only session resume is reopened by session/resum
   const replacement = await sendTurn(t, topic.id, 'deep', 'NEW SESSION\n!acp-no-usage');
   assert.notEqual(replacement.sessionId, s1);
   assert.deepEqual(t.instances.sessionEnds(topic.id).filter((end) => end.memberId === member.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: s1, reason: 'gone' }]);
+
+  const plain = t.members.save({ name: 'Plain', handle: 'plain', adapter: 'fake-resume-standard' });
+  const kept = await sendTurn(t, topic.id, 'plain', 'START\n!acp-no-usage');
+  await t.instances.stop({ topicId: topic.id, memberId: plain.id }, { force: false });
+  outside.remove(kept.sessionId!);
+  const fresh = await sendTurn(t, topic.id, 'plain', 'NEW SESSION\n!acp-no-usage');
+  assert.notEqual(fresh.sessionId, kept.sessionId);
+  assert.deepEqual(t.instances.sessionEnds(topic.id).filter((end) => end.memberId === plain.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: kept.sessionId, reason: 'gone' }]);
 
   // A client that declares loadSession keeps session/load.
   const loaded = await sendTurn(t, topic.id, 'loader', 'START\n!acp-no-usage');

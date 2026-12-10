@@ -25,6 +25,8 @@ const argv = process.argv.slice(2);
 const isAgy = argv.includes('--fixture-agy');
 // Like dsh: greets with only sessionCapabilities.resume and has no session/load.
 const resumeOnly = argv.includes('--fixture-resume-only');
+// Answers an unknown session the ACP v1 way instead of dsh's -32602.
+const v1Unknown = argv.includes('--fixture-v1-unknown');
 const logOptions = argv.flatMap((arg, index) => {
   const flag = /^(--log-file|--cli_log_file)(?:=(.*))?$/.exec(arg);
   return flag ? [flag[2] ?? argv[index + 1]!] : [];
@@ -200,6 +202,7 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
   'session/resume'({ sessionId, cwd }) {
     if (!resumeOnly) throw { code: -32601, message: '"Method not found": session/resume' };
     const kept = sessions.read()[sessionId];
+    if (!kept && v1Unknown) throw { code: -32002, message: 'Resource not found', data: { sessionId } };
     if (!kept) throw { code: -32602, message: `Invalid params: session is not resumable: ${sessionId}` };
     if (kept.cwd !== cwd) throw { code: -32602, message: `Invalid params: session cwd does not match: ${cwd}` };
     sessions.set(sessionId, { ...kept, reopened: 'session/resume' });
