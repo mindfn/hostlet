@@ -55,6 +55,7 @@ interface SavedRecovery {
   outageDismissed?: boolean;
   lastProbeAt: number | null;
   items: Failure[];
+  candidates?: Failure[];
   cooldowns?: Cooldown[];
   retryCounts: Record<string, number>;
 }
@@ -75,7 +76,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
     title: '异常恢复',
     about: '提醒机主回复失败，网络恢复后在原回复重试。',
     group: '宿主',
-    needs: ['a2a', 'entry', 'i18n', 'members', 'messages', 'notices', 'push', 'topics'],
+    needs: ['a2a', 'entry', 'i18n', 'members', 'messages', 'notices', 'push', 'store', 'topics'],
     start(ctx) {
       ctx.effect(plugin.config.declare([
         {
@@ -138,7 +139,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       const pending = new Map(saved.items.map((item) => [item.replyId, item]));
       const cooldowns = new Map((saved.cooldowns ?? []).map((item) => [item.replyId, item]));
       const retryCounts = new Map(Object.entries(saved.retryCounts));
-      const candidates = new Map<string, Failure>();
+      const candidates = new Map((saved.candidates ?? []).map((item) => [item.replyId, item]));
       let { outage, lastProbeAt, outageDismissed = false } = saved;
       let nextProbeAt: number | null = null;
       let step = 0, poll: NodeJS.Timeout | undefined;
@@ -148,13 +149,22 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       let flushing: { control: AbortController; task: Promise<void> } | undefined;
       let stopped = false;
 
+      const { db } = ctx.get('store');
+      db.exec(`CREATE TABLE IF NOT EXISTS recovery_gave_up (
+        turn_id TEXT PRIMARY KEY, reply_id TEXT NOT NULL
+      )`);
+      const gaveUpQuery = db.prepare('SELECT 1 FROM recovery_gave_up WHERE turn_id = ? AND reply_id = ?');
+      const recordGiveUp = db.prepare('INSERT OR IGNORE INTO recovery_gave_up (turn_id, reply_id) VALUES (?, ?)');
+      const gaveUp = (replyId: string, turnId: string) => !!gaveUpQuery.get(turnId, replyId);
       ctx.provide('recovery', {
         waiting: (replyId, turnId) => (pending.get(replyId) ?? candidates.get(replyId) ?? cooldowns.get(replyId))?.turnId === turnId,
+        gaveUp,
       });
       const save = () => {
         if (home.checkOnly) return;
         writeDocuments(home, [{ path: file, value: {
           outage, ...(outageDismissed ? { outageDismissed: true } : {}), lastProbeAt, items: [...pending.values()],
+          ...(candidates.size ? { candidates: [...candidates.values()] } : {}),
           ...(cooldowns.size ? { cooldowns: [...cooldowns.values()] } : {}), retryCounts: Object.fromEntries(retryCounts),
         } satisfies SavedRecovery }]);
         ctx.runtime.emit('recovery.changed', {});
@@ -205,11 +215,16 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       };
       const hasQueuedRetry = (topicId: string, replyId: string, turnId: string) =>
         a2a.queuedRetries(topicId, OWNER_ID).some((retry) => retry.replyId === replyId && retry.turnId === turnId);
+      const abandon = ({ topicId, memberId, replyId, turnId }: Failure) => {
+        const retrying = a2a.live(topicId).some((turn) => turn.messageId === replyId && turn.turnId !== turnId);
+        if (retrying || hasQueuedRetry(topicId, replyId, turnId) || !recordGiveUp.run(turnId, replyId).changes) return;
+        queueMicrotask(() => { if (!stopped) ctx.runtime.emit('recovery.gaveUp', { topicId, memberId, replyId, turnId }); });
+      };
       const current = (item: Failure) => failedReply(item.replyId)?.turnId === item.turnId
-        && a2a.turns(item.topicId, { turnId: item.turnId })[0]?.failure === 'network';
+        && !gaveUp(item.replyId, item.turnId) && a2a.turns(item.topicId, { turnId: item.turnId })[0]?.failure === 'network';
       const currentCooldown = (item: Cooldown) => {
         const reply = failedReply(item.replyId);
-        return item.failure === 'account' && reply?.turnId === item.turnId
+        return item.failure === 'account' && reply?.turnId === item.turnId && !gaveUp(item.replyId, item.turnId)
           && !hasQueuedRetry(item.topicId, item.replyId, item.turnId) && !floorAdvanced(reply, item.afterSeq);
       };
       const pairBusy = (item: Cooldown) => a2a.held()
@@ -265,16 +280,17 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         checking?.control.abort();
         checking = undefined;
       };
-      const forget = (replyId: string, removeCount: boolean) => {
+      const forget = (replyId: string, removeCount: boolean, deleted = false) => {
+        const item = pending.get(replyId) ?? candidates.get(replyId) ?? cooldowns.get(replyId);
         const probing = candidates.delete(replyId);
         notices.removeKey(failureKey(replyId));
         const removed = pending.delete(replyId);
         const cooling = cooldowns.delete(replyId);
         const cleared = removeCount && retryCounts.delete(replyId);
+        if (deleted && item) abandon(item);
         if (cooling) scheduleCooldown();
         if (removed || cleared) persistPending();
-        else if (cooling) save();
-        else if (probing) ctx.runtime.emit('recovery.changed', {});
+        else if (cooling || probing) save();
       };
       const prune = () => {
         let changed = false;
@@ -284,6 +300,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           const reply = failedReply(item.replyId);
           if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
             candidates.delete(replyId);
+            abandon(item);
             candidatesChanged = true;
           }
         }
@@ -291,12 +308,14 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           const reply = failedReply(item.replyId);
           if (!current(item) || (reply && floorAdvanced(reply, item.afterSeq))) {
             pending.delete(replyId);
+            abandon(item);
             changed = true;
           }
         }
         for (const [replyId, item] of cooldowns) {
           if (!currentCooldown(item)) {
             cooldowns.delete(replyId);
+            abandon(item);
             coolingChanged = true;
           }
         }
@@ -309,8 +328,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         }
         if (coolingChanged) scheduleCooldown();
         if (changed) persistPending();
-        else if (coolingChanged) save();
-        else if (candidatesChanged) ctx.runtime.emit('recovery.changed', {});
+        else if (coolingChanged || candidatesChanged) save();
       };
       const background = (task: Promise<unknown>) => {
         void task.catch((error: unknown) => log(id, errorText(error)));
@@ -354,7 +372,9 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
               if (pairBusy(item)) continue;
               cooldowns.delete(item.replyId);
               const reply = failedReply(item.replyId);
-              if (reply?.turnId === item.turnId && !hasQueuedRetry(item.topicId, item.replyId, item.turnId) && mayCooldown(item.replyId)) {
+              let handedOff = false;
+              if (reply?.turnId === item.turnId && !gaveUp(item.replyId, item.turnId)
+                && !hasQueuedRetry(item.topicId, item.replyId, item.turnId) && mayCooldown(item.replyId)) {
                 if (floorAdvanced(reply, item.afterSeq)) {
                   log(id, 'skipped cooldown retry because the floor advanced: ' + item.replyId);
                 } else if (cooldownExpired(item)) {
@@ -362,12 +382,14 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
                 } else {
                   try {
                     a2a.retry(item.topicId, item.replyId, item.turnId);
+                    handedOff = true;
                     retryCounts.set(item.replyId, (retryCounts.get(item.replyId) ?? 0) + 1);
                   } catch (error) {
                     log(id, 'could not retry cooled down reply ' + item.replyId, errorText(error));
                   }
                 }
               }
+              if (!handedOff) abandon(item);
               save();
             }
           }
@@ -412,9 +434,11 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
               const reply = failedReply(item.replyId);
               const advanced = !!reply && floorAdvanced(reply, item.afterSeq);
               const valid = current(item);
+              let handedOff = false;
               if (valid && (!automatic || (!advanced && !outageExpired(item)))) {
                 try {
                   a2a.retry(item.topicId, item.replyId, item.turnId);
+                  handedOff = true;
                   retryCounts.set(item.replyId, (retryCounts.get(item.replyId) ?? 0) + 1);
                 } catch (error) {
                   log(id, 'could not retry ' + item.replyId, errorText(error));
@@ -424,6 +448,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
                 individual(item);
               }
               pending.delete(item.replyId);
+              if (!handedOff) abandon(item);
               save();
             }
           }
@@ -447,14 +472,17 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
           if (signal.aborted) return null;
           lastProbeAt = Date.now();
           for (const item of candidates.values()) {
-            if (!current(item)) continue;
+            if (!current(item)) {
+              abandon(item);
+              continue;
+            }
             if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
             pending.set(item.replyId, item);
           }
           candidates.clear();
           if (reachable) {
+            save();
             if (pending.size) background(retryAll(true));
-            else save();
           } else {
             outage = pending.size > 0;
             if (outage) schedule(backoffMs[Math.min(step++, backoffMs.length - 1)]!);
@@ -479,9 +507,13 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         abortProbe();
         dispatching?.control.abort();
         dispatching = undefined;
+        for (const item of candidates.values()) abandon(item);
         candidates.clear();
         leaveOutage();
-        for (const item of pending.values()) if (current(item)) individual(item);
+        for (const item of pending.values()) {
+          if (current(item)) individual(item);
+          abandon(item);
+        }
         pending.clear();
         save();
       };
@@ -550,12 +582,11 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
             return;
           }
         }
-        if (turn.failure === undefined) {
-          if (failedReply(item.replyId)?.turnId !== item.turnId) return;
-          individual(item);
+        if (turn.failure === undefined && failedReply(item.replyId)?.turnId === item.turnId) individual(item);
+        if (turn.failure !== 'network' || !current(item)) {
+          abandon(item);
           return;
         }
-        if (turn.failure !== 'network' || !current(item)) return;
         const eligible = mayRetry(item.replyId);
         if (outage && eligible) {
           if (pending.get(item.replyId)?.turnId !== item.turnId) outageDismissed = false;
@@ -565,7 +596,9 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
         }
         if (eligible) {
           candidates.set(item.replyId, item);
-          ctx.runtime.emit('recovery.changed', {});
+          save();
+        } else {
+          abandon(item);
         }
         if (detects && (eligible || maxRetries === 0) && !dispatching) background(check());
       });
@@ -579,7 +612,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       ctx.on('a2a.holdChanged', ({ held }) => { if (!held) background(flushCooldowns()); });
       ctx.on('turn.retryQueued', ({ replyId }) => forget(replyId, false));
       ctx.on('turn.started', ({ turn }) => forget(turn.messageId, false));
-      ctx.on('message.deleted', ({ id: replyId }) => forget(replyId, true));
+      ctx.on('message.deleted', ({ id: replyId }) => forget(replyId, true, true));
       ctx.on('message.appended', ({ message }) => {
         if (!isFloorProgress(message)) return;
         if ([...candidates.values(), ...pending.values(), ...cooldowns.values()].some((item) => item.topicId === message.topicId)) prune();
@@ -596,21 +629,28 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
 
       const restore = () => {
         prune();
+        for (const [replyId, item] of candidates) {
+          if (mayRetry(replyId) && !outageExpired(item)) continue;
+          candidates.delete(replyId);
+          abandon(item);
+        }
         for (const [replyId, item] of cooldowns) {
           if (mayCooldown(replyId) && !cooldownExpired(item)) continue;
           cooldowns.delete(replyId);
+          abandon(item);
         }
         for (const [replyId, item] of pending) {
           if (mayRetry(replyId) && !outageExpired(item)) continue;
           individual(item);
           pending.delete(replyId);
+          abandon(item);
         }
         if (pending.size) {
           if (outage) schedule(Math.min(1000, backoffMs[0]!));
           else background(retryAll(true));
-        }
+        } else if (candidates.size) background(check());
         scheduleCooldown();
-        if (saved.items.length || saved.outage || saved.cooldowns?.length || cooldowns.size) persistPending();
+        if (saved.items.length || saved.candidates?.length || saved.outage || saved.cooldowns?.length || cooldowns.size) persistPending();
       };
       if (ctx.runtime.ready) restore();
       else ctx.hook('host.ready', restore);

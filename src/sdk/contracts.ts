@@ -429,10 +429,20 @@ declare module '../runtime/runtime.ts' {
 // Recovery progress.
 declare module '../runtime/runtime.ts' {
   interface Services {
-    recovery: { waiting(replyId: string, turnId: string): boolean };
+    recovery: {
+      waiting(replyId: string, turnId: string): boolean;
+      gaveUp(replyId: string, turnId: string): boolean;
+    };
   }
   interface Events {
     'recovery.changed': Record<string, never>;
+    'recovery.gaveUp': { topicId: string; memberId: string; replyId: string; turnId: string };
+  }
+}
+
+declare module '../runtime/runtime.ts' {
+  interface Services {
+    gather: { register(source: Message): void };
   }
 }
 
