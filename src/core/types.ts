@@ -337,9 +337,20 @@ export interface SessionRefresh {
   mcpChanged: string[];
 }
 
+export interface TurnAttachment {
+  kind: 'image' | 'file';
+  /** Absolute path to the stored attachment or its selected original. */
+  path: string;
+  name: string;
+  mimeType: string;
+  size: number;
+}
+
 export interface TurnInput {
   turnId: string;
   text: string;
+  /** Attachments delivered alongside the prompt text for this send or append. */
+  attachments?: TurnAttachment[];
 }
 
 export type TurnFailure = 'network' | 'account' | 'provider';

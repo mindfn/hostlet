@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Plugin } from '../runtime/runtime.ts';
 import { address } from './address.ts';
-import { MAX_ATTACHMENT_BYTES } from './attachments.ts';
+import { MAX_ATTACHMENT_BYTES, turnAttachments } from './attachments.ts';
 import { blockedHandoffs, type HandoffConsumer } from './blocked-handoffs.ts';
 import { configOwnership } from './config.ts';
 import { ArgsError, HttpError } from './entry.ts';
@@ -19,7 +19,7 @@ import { draftSchema, requireTopic, type Draft } from './topics.ts';
 import { turnClientsSchema } from './turn-clients.ts';
 import { TRACE_DIR, readTurnTrace, writeTurnTrace } from './turn-traces.ts';
 import { TurnFailureError, partsSchema, senderSchema, usageSchema } from './types.ts';
-import type { InstanceEvent, Member, Message, Part, Sender, SessionRefresh, Topic, TurnFailure, Usage } from './types.ts';
+import type { InstanceEvent, Member, Message, Part, Sender, SessionRefresh, Topic, TurnFailure, TurnInput, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -176,6 +176,7 @@ export interface QueuedRetry extends RetryRequest {
 }
 type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: QueuedRetry; mode: 'replay' };
 type PriorAttempt = { turn: TurnRecord; reply: Message };
+type PreparedInput = { text: string; attachmentPaths?: string[] };
 type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
   turnId?: string; client?: string; read?: () => string[]; previous?: PriorAttempt; followUpOf?: string;
 };
@@ -1000,7 +1001,7 @@ export const a2aPlugin: Plugin = {
       }
       if (init.reply?.thread) ids.add(init.reply.thread);
       let version = -1, deletedCount = -1;
-      let text: string | undefined;
+      let input: PreparedInput | undefined;
       return async (refreshed?: SessionRefresh) => {
         if (refreshed) {
           version = -1;
@@ -1012,14 +1013,17 @@ export const a2aPlugin: Plugin = {
           if (deleted.size === deletedCount && init.recent === undefined) continue;
           deletedCount = deleted.size;
           const visible = (m: Message) => !deleted.has(m.id);
-          const trigger = addressed.findLast(visible);
+          const delivered = addressed.filter(visible);
+          const trigger = delivered.at(-1);
           if (!trigger && !init.note) {
-            text = undefined;
+            input = undefined;
             break;
           }
-          text = await compose({ ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible), addressed: addressed.filter(visible).map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}) });
+          const text = await compose({ ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible), addressed: delivered.map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}) });
+          const attachmentPaths = delivered.filter((m) => deliveryVisible(m, init.member.id)).flatMap((m) => m.attachments);
+          input = { text, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
         }
-        return text;
+        return input;
       };
     };
 
@@ -1417,7 +1421,7 @@ export const a2aPlugin: Plugin = {
         const next = openTurn(topicId, memberId, 'host', live.depth, {
           replyTo: turn.replyId, thread: live.thread, visibility, followUpOf: turnId,
         });
-        sendTurn(next, async () => input);
+        sendTurn(next, async () => ({ text: input }));
       }
     };
 
@@ -1448,22 +1452,27 @@ export const a2aPlugin: Plugin = {
           JSON.stringify(savedMetaOf(live)), live.turnId);
       ctx.runtime.emit('turn.dispatched', { topicId: live.topicId, memberId: live.memberId, turnId: live.turnId, dispatchedAt: live.dispatchedAt });
     };
-    const sendTurn = (live: RunningTurn, prepare: (refreshed?: SessionRefresh) => Promise<string | undefined>) => {
+    const adapterInput = ({ topicId, turnId }: RunningTurn, { text, attachmentPaths }: PreparedInput): TurnInput => {
+      const attachments = attachmentPaths ? turnAttachments(topics.get(topicId)!.dir, attachmentPaths) : [];
+      return { turnId, text, ...(attachments.length ? { attachments } : {}) };
+    };
+    const sendTurn = (live: RunningTurn, prepare: (refreshed?: SessionRefresh) => Promise<PreparedInput | undefined>) => {
       const { topicId, memberId, turnId } = live;
       const current = () => !stopped && running.get(key(topicId, memberId)) === live;
       const ready = async (refreshed?: SessionRefresh) => {
-        const text = await prepare(refreshed);
+        const input = await prepare(refreshed);
         if (!current()) return;
-        if (text === undefined) finalize(live, 'canceled', '唤醒这轮的消息已删除');
-        else return { turnId, text };
+        if (!input) finalize(live, 'canceled', '唤醒这轮的消息已删除');
+        return input;
       };
       void (async () => {
         const input = await ready();
         if (!input) return;
-        await instances.send(topicId, memberId, input, current, async (refreshed) => {
+        await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
           const input = await ready(refreshed);
-          if (input) db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
-          return input;
+          if (!input) return;
+          db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
+          return adapterInput(live, input);
         }, adapter => { saveTurnClient.run(turnId, adapter); });
         if (current()) markDispatched(live);
       })().catch((error) => {
@@ -1635,9 +1644,9 @@ export const a2aPlugin: Plugin = {
         const changed = instances.session(topicId, member.id) !== sessionId || instances.opening(topicId, member.id) !== opening;
         if (mode === 'continue' && !changed) {
           const note = instruction('，请接着刚才中断的地方继续完成，不要重复已经完成的部分。');
-          if (!refreshed) return note;
-          return compose({ topicId, turnId: live.turnId, member, messages: [], addressed: [], opening: false, append: false,
-            reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] }, note, refreshed });
+          const text = refreshed ? await compose({ topicId, turnId: live.turnId, member, messages: [], addressed: [], opening: false, append: false,
+            reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] }, note, refreshed }) : note;
+          return { text };
         }
         const sceneNeeded = opening || changed;
         if (!prepare || withScene !== sceneNeeded) {
@@ -1666,14 +1675,14 @@ export const a2aPlugin: Plugin = {
       return { live, mode };
     };
 
-    const appendInput = async (live: RunningTurn, batch: Message[], text: string | undefined, cutoff?: number,
+    const appendInput = async (live: RunningTurn, batch: Message[], input: PreparedInput | undefined, cutoff?: number,
       givenMessages: readonly Message[] = batch, omitted?: readonly Message[]): Promise<boolean> => {
       const { topicId, memberId, turnId } = live;
-      if (stopped || text === undefined || running.get(key(topicId, memberId)) !== live) return false;
+      if (stopped || !input || running.get(key(topicId, memberId)) !== live) return false;
       const member = members.get(memberId)!;
       if (!worksIn(topicId)(memberId)) return false;
       try {
-        await instances.append(topicId, memberId, { turnId, text });
+        await instances.append(topicId, memberId, adapterInput(live, input));
       } catch (error) {
         log('a2a', `append to ${member.name} refused`, errorText(error));
         return false;
@@ -1692,7 +1701,7 @@ export const a2aPlugin: Plugin = {
             }
           }
         }
-        db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${text}`, turnId);
+        db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${input.text}`, turnId);
       });
       return true;
     };
@@ -1711,12 +1720,12 @@ export const a2aPlugin: Plugin = {
         topicId: live.topicId, turnId: live.turnId, member, messages: givenMessages, skipped, append: true,
         reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] },
       }, batch);
-      const text = await prepare();
+      const input = await prepare();
       if (wakeGates.size) {
         const eligible = new Set(dispatchable(live.topicId, member.id).map(({ id }) => id));
         if (batch.some(({ id }) => !eligible.has(id))) return false;
       }
-      return appendInput(live, batch, text, floor === null ? cutoff : undefined, givenMessages, omitted);
+      return appendInput(live, batch, input, floor === null ? cutoff : undefined, givenMessages, omitted);
     };
 
     /** Resume interrupted or queued work before a fresh batch. A busy client may accept an append. */
@@ -2237,7 +2246,7 @@ export const a2aPlugin: Plugin = {
       async appendNote({ topicId, memberId, turnId }, text) {
         const live = running.get(key(topicId, memberId));
         if (held || live?.turnId !== turnId || live.stopping || !instances.canAppend(topicId, memberId)) return false;
-        return appendInput(live, [], text);
+        return appendInput(live, [], { text });
       },
       reserveFollowUp({ topicId, memberId, id }, text) {
         const settlement = settling.get(key(topicId, memberId));
@@ -2251,9 +2260,9 @@ export const a2aPlugin: Plugin = {
         const batch = [message];
         const member = members.get(memberId)!;
         const prepare = prepareInput({ topicId, turnId, member, messages: batch, append: true }, batch);
-        void prepare().then(async (text) => {
+        void prepare().then(async (input) => {
           if (held && pending({ topicId, memberId }).some(({ messageId }) => messageId === message.id)
-            && await appendInput(live, batch, text)) channelUpdated(topicId);
+            && await appendInput(live, batch, input)) channelUpdated(topicId);
         }).catch((error) => log('a2a', `append to ${member.name} failed`, errorText(error)));
         return message;
       },

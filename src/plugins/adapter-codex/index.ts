@@ -9,7 +9,7 @@ import {
 import { errorText, firstLine, onPath, SessionGoneError, startChild, TurnFailureError } from 'hostlet/sdk';
 import type {
   Adapter, ApiKey, AskOption, ClientSession, Instance, InstanceContext, McpServer, ConfigField, Plugin, QuotaContext,
-  QuotaWindow, TurnFailure, Usage,
+  QuotaWindow, TurnFailure, TurnInput, Usage,
 } from 'hostlet/sdk';
 import { ResponsesModels, responsesTracing } from './responses-model.ts';
 
@@ -54,7 +54,10 @@ const APPROVAL_OPTIONS: AskOption[] = [
   { id: 'acceptForSession', label: '本次会话都允许', kind: 'allow_always' },
   { id: 'decline', label: '拒绝', kind: 'reject_once' },
 ];
-const text = (value: string) => [{ type: 'text', text: value, text_elements: [] }];
+const turnItems = ({ text, attachments }: TurnInput) => [
+  { type: 'text', text, text_elements: [] },
+  ...(attachments ?? []).filter(({ kind }) => kind === 'image').map(({ path }) => ({ type: 'localImage', path })),
+];
 
 const COMMAND = 'codex app-server';
 const RESUME_INSTRUCTIONS_METHOD = 'thread/inject_items';
@@ -535,7 +538,7 @@ function open(ctx: InstanceContext): Instance {
       };
       turn = current;
       peer!.request('turn/start', {
-        threadId, input: text(input.text), ...turnSettings,
+        threadId, input: turnItems(input), ...turnSettings,
       }).then(
         (result) => {
           if (turn === current && typeof result.turn?.id === 'string') identifyTurn(current, result.turn.id);
@@ -547,7 +550,7 @@ function open(ctx: InstanceContext): Instance {
     },
     async append(input) {
       if (!turn?.codexId) throw new Error('这一轮还没开始，不能追加');
-      await peer!.request('turn/steer', { threadId, expectedTurnId: turn.codexId, input: text(input.text) }, 15_000);
+      await peer!.request('turn/steer', { threadId, expectedTurnId: turn.codexId, input: turnItems(input) }, 15_000);
     },
     async interrupt() {
       if (!turn) return;

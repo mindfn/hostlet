@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { promisify } from 'node:util';
 import {
-  commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens,
+  commandLine, detectCommand, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, readTurnImages, windowTokens,
   upstreamCode, upstreamRetryAt, upstreamStatus,
 } from '@hostlet/adapter-kit';
 import { firstLine, onPath, startChild } from 'hostlet/sdk';
@@ -391,6 +391,17 @@ function open(ctx: InstanceContext): Instance {
     },
     send(input) {
       const { cwd, options } = setup!;
+      const images = readTurnImages(input.attachments);
+      const stdin = images.length ? JSON.stringify({
+        type: 'user', session_id: sessionId, parent_tool_use_id: null,
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: input.text },
+            ...images.map(({ mimeType, data }) => ({ type: 'image', source: { type: 'base64', media_type: mimeType, data } })),
+          ],
+        },
+      }) + '\n' : input.text;
       const id = input.turnId;
       turn = id;
       stopped = false;
@@ -398,6 +409,7 @@ function open(ctx: InstanceContext): Instance {
       const model = configuredModel(options);
       let alias: string | undefined;
       const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
+      if (images.length) args.push('--input-format', 'stream-json');
       const [command, ...before] = commandLine(options.command, claudeAdapter.command!);
       const started = track(startChild(command, [...before, ...args], {
         cwd,
@@ -429,7 +441,7 @@ function open(ctx: InstanceContext): Instance {
       }));
       child = started;
       if (model) ctx.emit({ type: 'model', turn: id, model });
-      started.proc.stdin!.end(input.text);
+      started.proc.stdin!.end(stdin);
       void started.exited.then(({ code, stderr }) => {
         if (child === started) child = undefined;
         if (turn !== id) return;

@@ -1,7 +1,8 @@
 import { existsSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import type { Adapter, ApiKey, ClientSession, Instance, InstanceContext, ConfigField, Plugin, QuotaContext, QuotaWindow, SessionGoneError, TempDirectory, TurnFailure, Usage } from 'hostlet/sdk';
+import type { Adapter, ApiKey, ClientSession, Instance, InstanceContext, ConfigField, Plugin, QuotaContext, QuotaWindow, SessionGoneError, TempDirectory, TurnFailure, TurnInput, Usage } from 'hostlet/sdk';
 import { commandLine, commandText, detectCommand } from './command.ts';
+import { readTurnImages } from './images.ts';
 import { configuredContextWindow, contextWindowOption, keyedModel, keyedOptions, modelWindowFill, windowTokens } from './models.ts';
 import { RpcFailure, startRpc, stopRpc, type RpcPeer } from './rpc.ts';
 import { classifiedError, upstreamCode, upstreamRateLimited, upstreamRetryAt, upstreamStatus } from './upstream-failure.ts';
@@ -84,7 +85,6 @@ export interface AcpClient {
 const CLIENT_INFO = { name: 'hostlet', version: '0.1.0' };
 const BUSY_RETRY_MS = [2000, 5000, 15_000, 30_000];
 const tokenCounts = ['inputTokens', 'outputTokens', 'thoughtTokens', 'cachedReadTokens', 'cachedWriteTokens', 'totalTokens'] as const;
-const prompt = (text: string) => [{ type: 'text', text }];
 
 function clientCommand(client: AcpClient, stated?: unknown, env?: NodeJS.ProcessEnv): AcpCommand {
   const override = String(stated ?? '').trim();
@@ -246,7 +246,7 @@ class BufferedReply {
 }
 
 function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance {
-  let peer: RpcPeer | undefined;
+  let peer: (RpcPeer & { can?: { promptCapabilities?: { image?: boolean } } }) | undefined;
   let sessionId = '';
   let sessionModel: { name: string } | undefined;
   let configuredModel: string | undefined;
@@ -472,7 +472,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     }
   };
 
-  const run = (current: ActiveTurn, text: string, attempt?: number, pendingAppend?: PromiseWithResolvers<void>) => {
+  const run = (current: ActiveTurn, input: TurnInput, attempt?: number, pendingAppend?: PromiseWithResolvers<void>) => {
     if (stopping) {
       pendingAppend?.reject(new Error('这一轮现在不能追加'));
       return;
@@ -501,7 +501,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           prompts.sent === sequence && isBusy(outcome.error)) {
           current.retry = setTimeout(() => {
             current.retry = undefined;
-            run(current, text, attempt + 1);
+            run(current, input, attempt + 1);
           }, BUSY_RETRY_MS[attempt]);
           return;
         }
@@ -536,7 +536,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       if ('error' in outcome && attempt !== undefined && attempt < BUSY_RETRY_MS.length && isBusy(outcome.error)) {
         current.retry = setTimeout(() => {
           current.retry = undefined;
-          run(current, text, attempt + 1);
+          run(current, input, attempt + 1);
         }, BUSY_RETRY_MS[attempt]);
         return;
       }
@@ -545,10 +545,15 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       else if ('error' in outcome) ctx.log(`append failed: ${host.errorText(outcome.error)}`);
     };
 
-    void peer!.request<PromptResult>('session/prompt', { sessionId, prompt: prompt(text) }).then(
-      (result) => settle({ result }),
-      (error) => settle({ error }),
-    );
+    try {
+      const images = peer!.can?.promptCapabilities?.image === true ? readTurnImages(input.attachments) : [];
+      void peer!.request<PromptResult>('session/prompt', { sessionId, prompt: [{ type: 'text', text: input.text }, ...images] }).then(
+        (result) => settle({ result }),
+        (error) => settle({ error }),
+      );
+    } catch (error) {
+      settle({ error });
+    }
   };
 
   return {
@@ -654,11 +659,11 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       turn = current;
       const text = preface ? `${preface}\n\n---\n\n${input.text}` : input.text;
       preface = undefined;
-      run(current, text, 0);
+      run(current, { ...input, text }, 0);
     },
     ...(appendMode
       ? {
-          async append(input: { turnId: string; text: string }) {
+          async append(input: TurnInput) {
             const current = turn;
             if (!current || current.id !== input.turnId || stopping || current.interrupting) throw new Error('这一轮现在不能追加');
             if (current.retry) throw new Error('这一轮正在等待重试');
@@ -667,10 +672,10 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
               if (current.prompts.ownerOutcome || current.prompts.pending === 0) throw new Error('这一轮现在不能追加');
               if (current.prompts.appending) throw new Error('上一条追加尚未确认');
               const pending = Promise.withResolvers<void>();
-              run(current, input.text, undefined, pending);
+              run(current, input, undefined, pending);
               return pending.promise;
             }
-            run(current, input.text);
+            run(current, input);
           },
         }
       : {}),

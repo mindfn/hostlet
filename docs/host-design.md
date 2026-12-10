@@ -403,6 +403,20 @@ interface StartInput {
   options: Record<string, unknown>   // 模型、思考强度等
 }
 
+interface TurnInput {
+  turnId: string
+  text: string                        // 完整回合提示词，含附件路径文本
+  attachments?: TurnAttachment[]       // 本次实际投递的附件
+}
+
+interface TurnAttachment {
+  kind: 'image' | 'file'
+  path: string                         // 宿主可读的绝对路径
+  name: string
+  mimeType: string
+  size: number                        // 字节数
+}
+
 type TurnFailure = 'network' | 'account' | 'provider'
 
 type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实例时绑定一次
@@ -419,6 +433,10 @@ type InstanceEvent =            // 实例 → 宿主，唯一出口，创建实�
 ```
 
 实例启动时已经确认的客户端失败可用 `TurnFailureError` 附相同类别、原错误和可选 `retryAt`。宿主按未投递的失败落定。
+
+宿主只从这次发起或追加实际投递、对成员可见的消息提取附件，跳过不可用的原件。PNG、JPEG、GIF、WebP 的文件头匹配且大小不超过 20 MiB 时标为 `image`，其余标为 `file`。开场和历史上下文继续按原提示词格式提供。续接重试只发继续指令，重放从可恢复的原投递批次重组输入。回合记录仍保存完整提示词。
+
+实例按客户端协议使用图片。Codex 传本地图片路径，Claude 在有图片时以流式 JSON 传入文本和图片，ACP 按握手的图片能力选择是否附加图片。普通文件继续随提示词提供路径。
 
 ### 6.2 约定
 

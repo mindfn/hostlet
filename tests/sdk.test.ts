@@ -124,7 +124,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
       createClient, address, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
       conditionSchema, readCondition, evaluateCondition, describeCondition, readConditionPath,
       type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
-      type InstanceEvent, type TurnInput, type Op, type Caller, type Schema,
+      type InstanceEvent, type TurnAttachment, type TurnInput, type Op, type Caller, type Schema,
       type ConsoleFragment, type Sender, type Topic, type Message, type Member, type MentionParse,
       type TopicsCreateOutput, type TopicsAboutOutput, type PlansNoteInput,
       type PluginDelivery, type PluginMember, type PluginMemberAttachment, type PluginMemberRegistration, type SavedAttachment,
@@ -134,6 +134,10 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     void acpClientPlugin;
     void quotaEnvironment;
     void contextWindowOption;
+
+    const attachment: TurnAttachment = { kind: 'image', path: '/topic/attachments/demo.png', name: 'demo.png', mimeType: 'image/png', size: 13 };
+    const turnInput: TurnInput = { turnId: 'turn_demo', text: 'See the attachment.', attachments: [attachment] };
+    void turnInput;
 
     const engine: MemoryEngine = {
       id: 'external', title: 'External engine', about: 'SDK contract fixture',

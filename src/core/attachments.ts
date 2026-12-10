@@ -1,7 +1,9 @@
-import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, writeSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { HttpError } from './entry.ts';
+import { openNoFollow } from '#platform';
+import { fileMime, HttpError } from './entry.ts';
+import type { TurnAttachment } from './types.ts';
 
 export interface SavedAttachment {
   path: string;
@@ -16,6 +18,7 @@ export interface AttachmentLocation {
 
 export const MAX_ATTACHMENT_BYTES = 100 * 1024 * 1024;
 export const ATTACHMENT_RECORDS = '.attachment-refs';
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 const files = 'attachments';
 
 function entry(path: string) { return lstatSync(path, { throwIfNoEntry: false }); }
@@ -44,6 +47,8 @@ function originalOf(dir: string, name: string): string | undefined {
   if (typeof original === 'string' && isAbsolute(original)) return original;
 }
 
+const unavailable = (error: unknown) => ['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '');
+
 function originalStat(file: string) {
   try {
     const stat = entry(file);
@@ -52,7 +57,7 @@ function originalStat(file: string) {
     accessSync(file, constants.R_OK);
     return stat;
   } catch (error) {
-    if (['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')) return;
+    if (unavailable(error)) return;
     throw error;
   }
 }
@@ -70,6 +75,44 @@ export function attachmentInputPath(dir: string, path: string): string {
   const original = name && originalOf(dir, name);
   if (!original) return join(dir, path);
   return originalStat(original) ? original : '原件不可用';
+}
+
+const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const jpegHeader = Buffer.from([0xff, 0xd8, 0xff]);
+
+function imageMime(fd: number): string | undefined {
+  const bytes = Buffer.alloc(12);
+  const head = bytes.subarray(0, readSync(fd, bytes));
+  if (head.subarray(0, 8).equals(pngHeader)) return 'image/png';
+  if (head.subarray(0, 3).equals(jpegHeader)) return 'image/jpeg';
+  const tag = head.toString('latin1');
+  if (tag.startsWith('GIF87a') || tag.startsWith('GIF89a')) return 'image/gif';
+  if (tag.startsWith('RIFF') && tag.slice(8, 12) === 'WEBP') return 'image/webp';
+}
+
+/** Resolve delivered attachments using the same original as the prompt's path text. */
+export function turnAttachments(dir: string, paths: readonly string[]): TurnAttachment[] {
+  const attachments: TurnAttachment[] = [];
+  for (const path of new Set(paths)) {
+    const name = nameOf(path);
+    if (!name) continue;
+    try {
+      const file = attachmentInputPath(dir, path);
+      if (!isAbsolute(file) || (file === join(dir, path) && !byName(dir, files, name))) continue;
+      const fd = openNoFollow(file, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const stat = fstatSync(fd);
+        if (!stat.isFile()) continue;
+        const image = stat.size <= MAX_IMAGE_BYTES ? imageMime(fd) : undefined;
+        attachments.push({ kind: image ? 'image' : 'file', path: file, name, mimeType: image ?? fileMime(name), size: stat.size });
+      } finally {
+        closeSync(fd);
+      }
+    } catch (error) {
+      if (!unavailable(error)) throw error;
+    }
+  }
+  return attachments;
 }
 
 /** Create a unique file exclusively, also reserving names already used by the other attachment source. */
