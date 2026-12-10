@@ -303,7 +303,7 @@ test('native logins stay separate through terminal login, model discovery, turns
     assert.match(failed.error!, /未登录或登录已失效/);
     const survivor = await ask(members[1], 'completed');
     assert.equal(h.messages.get(survivor.replyId)!.content, two.name);
-    if (adapter === 'agy') assert.equal((await quota('key=' + two.id))[0].usedPercent, 2);
+    if (adapter === 'agy') assert.equal((await quota('key=' + two.id))[0].usedPercent, 1, 'logging out the first account preserves the second account’s snapshot');
     await login(one);
     assert.equal((await ask(members[0], 'completed')).memberId, members[0].id);
     if (adapter === 'devin') assert.equal(h.instances.session(topic.id, members[0].id), 'old-' + one.id);

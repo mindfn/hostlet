@@ -6071,7 +6071,7 @@ function runPanel(withSchedule = false) {
     const topicPath = (id, part) => '/api/topics/' + id + '/' + part;
     const jobsPath = (id, before) => '/api/jobs?topic=' + id + '&history=true&limit=21' + (before ? '&before=' + before : '');
     const tasksPath = (id) => '/api/schedule/tasks?topic=' + id;
-    const quotaPath = (id) => '/api/adapters/echo/quota?member=' + id;
+    const quotaPath = (id) => '/api/adapters/echo/quota/state?member=' + id;
     const participant = (id, extra) => Object.assign({
       memberId: id, enabled: true, eligible: true, adopted: false, state: 'ended', sessionId: null,
       instance: null, turnCount: 0, unreadCount: 0, usage: null, sessions: [],
@@ -6995,7 +6995,7 @@ test('keys quota pump caps visible member reads, aborts them on route exit, and 
     globalThis.hlFetch = (method, path, body, signal) => {
       __allRequests.push(method + ' ' + path);
       if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
-      if (path.includes('/quota?member=')) {
+      if (path.includes('/quota/state?member=')) {
         __quotaRequests.push(path);
         __signals.push(signal);
         return new Promise((resolve, reject) => {
@@ -7037,7 +7037,7 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
     globalThis.__aborted = [];
     globalThis.hlFetch = (method, path, body, signal) => {
       if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
-      if (path.includes('/quota?member=')) {
+      if (path.includes('/quota/state?member=')) {
         const call = { path, signal };
         __quotaCalls.push(call);
         return new Promise((resolve) => {
@@ -7052,13 +7052,13 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   nav.run("PAGES.members = PAGES.members || (() => {}); go('members')");
   await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 10)))");
   assert.equal(nav.run('__quotaCalls.length'), 1);
-  assert.equal(nav.run('__quotaCalls[0].path'), '/api/adapters/echo/quota?member=m0');
+  assert.equal(nav.run('__quotaCalls[0].path'), '/api/adapters/echo/quota/state?member=m0');
 
   nav.run("HL.members[0] = { ...HL.members[0], key: 'k1' }; PLUG_INDEX.get('keys').ui.update()");
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   assert.equal(nav.run('__quotaCalls.length'), 2);
   assert.equal(nav.run('__aborted.length'), 1);
-  nav.run(`__quotaCalls[0].resolve([{ label: 'Stale identity', usedPercent: 77 }])`);
+  nav.run(`__quotaCalls[0].resolve({ windows: [{ label: 'Stale identity', usedPercent: 77 }] })`);
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   let modelText = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
   assert.doesNotMatch(modelText, /Stale identity/);
@@ -7072,10 +7072,10 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   assert.equal(nav.run(`__quotaCalls.filter((c) => c.path.includes('fresh=true')).length`), 1);
   assert.equal(nav.run('__aborted.length'), 2);
 
-  nav.run(`__quotaCalls.find((c) => c.path.includes('fresh=true')).resolve([
+  nav.run(`__quotaCalls.find((c) => c.path.includes('fresh=true')).resolve({ id: 'acct0', windows: [
     { label: 'Group · Zero', usedPercent: 0, resetsAt: null, cachedAt: 1000 },
     { label: 'Group · Reset only', usedPercent: null, resetsAt: Date.now() + 3600000, cachedAt: 1000 },
-  ])`);
+  ] })`);
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   modelText = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
   const model = JSON.parse(modelText);
@@ -7085,11 +7085,28 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   assert.match(model.quota.groups[0].items[0].tip, /最近成功采样/);
   assert.equal(model.quotaRefreshing, false);
 
-  nav.run(`__quotaCalls[1].resolve([{ label: 'Replaced ordinary read', usedPercent: 88 }])`);
+  nav.run(`__quotaCalls[1].resolve({ windows: [{ label: 'Replaced ordinary read', usedPercent: 88 }] })`);
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   modelText = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
   assert.doesNotMatch(modelText, /Replaced ordinary read/);
   assert.match(modelText, /Zero/);
+
+  const event = "PLUG_INDEX.get('keys').ui.events['members.quota_changed']";
+  nav.run(event + "({ name: 'echo', id: 'other-account' })");
+  assert.equal(nav.run('__quotaCalls.length'), 3, 'an unrelated account does not make the row reload');
+  nav.run(event + "({ name: 'echo', id: 'acct0' })");
+  assert.equal(nav.run('__quotaCalls[3].path'), '/api/adapters/echo/quota/state?member=m0');
+  nav.run(event + "({ name: 'echo', id: 'acct0' })");
+  nav.run("__quotaCalls[3].resolve({ id:'acct0', windows: [], refreshing:true })");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  assert.equal(nav.run('__quotaCalls.length'), 5, 'a notification during a state read is reconciled once');
+  nav.run("__quotaCalls[4].resolve({ id:'acct0', windows:[{label:'Week',usedPercent:12}], updatedAt:1000, refreshing:false, failure:{message:'Provider unavailable',retryAt:Date.now()+30000} })");
+  await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
+  const failed = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string);
+  assert.equal(failed.quotaRefreshing, false);
+  assert.equal(failed.rings.rings[0].num, 12);
+  assert.match(failed.rings.rings[0].tip, /Provider unavailable/);
+  assert.match(failed.rings.rings[0].tip, /可重试/);
 })
 
 test('keys explicit quota refresh stays in demand before the first IO delivery', async () => {
@@ -7110,7 +7127,7 @@ test('keys explicit quota refresh stays in demand before the first IO delivery',
     globalThis.__quotaCalls = [];
     globalThis.hlFetch = (method, path, body, signal) => {
       if (path === '/api/adapters') return Promise.resolve([{ name: 'echo', capabilities: { quota: true } }]);
-      if (path.includes('/quota?member=')) {
+      if (path.includes('/quota/state?member=')) {
         const call = { path, signal };
         __quotaCalls.push(call);
         return new Promise((resolve) => { call.resolve = resolve; });
@@ -7126,8 +7143,8 @@ test('keys explicit quota refresh stays in demand before the first IO delivery',
   nav.run("PLUG_INDEX.get('keys').ui.actions.refreshMemberQuota({ id: 'm0' })");
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   assert.equal(nav.run('__quotaCalls.length'), 1);
-  assert.equal(nav.run('__quotaCalls[0].path'), '/api/adapters/echo/quota?member=m0&fresh=true');
-  nav.run(`__quotaCalls[0].resolve([{ label: 'Week', usedPercent: 25, resetsAt: Date.now() + 604800000 }])`);
+  assert.equal(nav.run('__quotaCalls[0].path'), '/api/adapters/echo/quota/state?member=m0&fresh=true');
+  nav.run(`__quotaCalls[0].resolve({ windows: [{ label: 'Week', usedPercent: 25, resetsAt: Date.now() + 604800000 }] })`);
   await nav.run('new Promise(resolve => setTimeout(resolve, 10))');
   const shown = nav.run("JSON.stringify(VM['plugin:keys/memberQuota']({ id: 'm0' }))") as string;
   assert.match(shown, /Week/);
@@ -10853,25 +10870,25 @@ test('keys page shows local defaults and managed accounts together with deduplic
           { name: 'echo', title: 'Echo', capabilities: { detect: true, quota: false, command: '', keys: [] }, detected: { installed: true } },
         ]);
       }
-      if (path === '/api/adapters/codex/quota?member=m_codex_on') {
-        return Promise.resolve([
+      if (path === '/api/adapters/codex/quota/state?member=m_codex_on') {
+        return Promise.resolve({ windows: [
           { label: '5 小时窗口', usedPercent: codexPct, resetsAt: Date.now() + 3600_000 },
           { label: '7 天窗口', usedPercent: 42, resetsAt: Date.now() + 3 * 86400_000 },
-        ]);
+        ] });
       }
-      if (path === '/api/adapters/codex/quota?member=m_codex_custom') {
-        return Promise.resolve([{ label: '5 小时窗口', usedPercent: 7, resetsAt: Date.now() + 1800_000 }]);
+      if (path === '/api/adapters/codex/quota/state?member=m_codex_custom') {
+        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 7, resetsAt: Date.now() + 1800_000 }] });
       }
-      if (path === '/api/adapters/codex/quota?member=m_codex_env') {
-        return Promise.resolve([{ label: '5 小时窗口', usedPercent: 63 }]);
+      if (path === '/api/adapters/codex/quota/state?member=m_codex_env') {
+        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 63 }] });
       }
-      if (path === '/api/adapters/kimi/quota?member=m_kimi_key') {
-        return Promise.resolve([{ label: '5 小时窗口', usedPercent: 25, resetsAt: Date.now() + 7200_000 }]);
+      if (path === '/api/adapters/kimi/quota/state?member=m_kimi_key') {
+        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 25, resetsAt: Date.now() + 7200_000 }] });
       }
-      if (path === '/api/adapters/codex/quota?member=m_codex_key') {
-        return Promise.resolve([]);
+      if (path === '/api/adapters/codex/quota/state?member=m_codex_key') {
+        return Promise.resolve({ windows: [] });
       }
-      if (path === '/api/adapters/codex/quota?key=account_c') return Promise.resolve([]);
+      if (path === '/api/adapters/codex/quota/state?key=account_c') return Promise.resolve({ windows: [] });
       return Promise.reject(new Error('unexpected ' + path));
     };
     globalThis.__bumpCodex = () => { codexPct = 33; };
@@ -10908,7 +10925,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
   // Verify Claude never triggered a quota probe
   const reqs = JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[];
   assert.equal(reqs.some((r) => r.includes('/adapters/claude/quota')), false);
-  assert.equal(reqs.filter((r) => r === 'GET /api/adapters/codex/quota?member=m_codex_on').length, 1);
+  assert.equal(reqs.filter((r) => r === 'GET /api/adapters/codex/quota/state?member=m_codex_on').length, 1);
 
   // Expand Codex row and verify full rendered HTML includes hlMemberQuotas, Reset detail, and no-quota note for Claude
   nav.run("S.folds[FOLD_ROW + 'hl-accounts'] = 'codex'");
@@ -10925,24 +10942,24 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.doesNotMatch(htmlZh, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="key_openai"/);
   assert.match(htmlZh, /data-act="plugin:keys\/hlKeyTry" data-id="key_kimi"[^>]*><svg[^>]*data-i="bolt"/);
 
-  // Per-row refresh bypasses the 30s TTL only for the requested target, marks that row busy, and updates its rings
+  // Per-row refresh requests a background probe only for the requested target, marks that row busy, and updates its rings
   nav.run('__bumpCodex()');
   const beforeRowRefresh = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'codex' })");
   const afterRowRefresh = (JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[]).slice(beforeRowRefresh);
-  assert.deepEqual(afterRowRefresh, ['GET /api/adapters/codex/quota?member=m_codex_on&fresh=true']);
+  assert.deepEqual(afterRowRefresh, ['GET /api/adapters/codex/quota/state?member=m_codex_on&fresh=true']);
   const refreshed = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.deepEqual(refreshed.accounts[0].quota.rings.map((r: any) => r.num), [33, 42]);
   const beforeConfigured = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'local-env:fixture' })");
   assert.deepEqual(JSON.parse(nav.run(`JSON.stringify(__requests.slice(${beforeConfigured}))`) as string),
-    ['GET /api/adapters/codex/quota?member=m_codex_env&fresh=true']);
+    ['GET /api/adapters/codex/quota/state?member=m_codex_env&fresh=true']);
 
   // API key row refresh targets only that key's quota representative
   const beforeKeyRefresh = JSON.parse(nav.run('JSON.stringify(__requests)') as string).length;
   await nav.run("A['plugin:keys/hlKeyQuotaRefresh']({ key: 'key_kimi' })");
   const afterKeyRefresh = (JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[]).slice(beforeKeyRefresh);
-  assert.deepEqual(afterKeyRefresh, ['GET /api/adapters/kimi/quota?member=m_kimi_key&fresh=true']);
+  assert.deepEqual(afterKeyRefresh, ['GET /api/adapters/kimi/quota/state?member=m_kimi_key&fresh=true']);
 
   // Verify English i18n rendering and managed account per-row refresh + busy state
   nav.run("hlApplyLang('en')");
@@ -10968,9 +10985,9 @@ test('keys page shows local defaults and managed accounts together with deduplic
     let releaseManaged;
     const prevFetch = globalThis.hlFetch;
     globalThis.hlFetch = (method, path) => {
-      if (path === '/api/adapters/codex/quota?key=account_c&fresh=true') {
+      if (path === '/api/adapters/codex/quota/state?key=account_c&fresh=true') {
         __requests.push(method + ' ' + path);
-        return new Promise((resolve) => { releaseManaged = () => resolve([{ label: '5h', usedPercent: 55 }]); });
+        return new Promise((resolve) => { releaseManaged = () => resolve({ windows: [{ label: '5h', usedPercent: 55 }] }); });
       }
       return prevFetch(method, path);
     };

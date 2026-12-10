@@ -2,12 +2,13 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import type { Disposer, Plugin } from '../runtime/runtime.ts';
 import { HttpError } from './entry.ts';
+import { createReadCache } from './read-cache.ts';
 import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
 import { SessionGoneError } from './types.ts';
-import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
+import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
 
 const stringValue = { type: 'string' } as const;
@@ -682,15 +683,14 @@ export const instancesPlugin = (home: Home): Plugin => ({
       };
     };
 
-    const quotaCacheKey = (args: { name: string; member?: string; key?: string }): string => {
-      const target = quotaTarget(args);
+    const quotaCacheKey = (name: string, target: QuotaTarget): string => {
       const options = target.options ?? {};
       const probeOptions = target.adapter.quotaOptionsKey?.(options) ?? options;
       // Member variables can select a login even when the adapter does not list them. Variables merely repeating
       // the process environment do not fragment the identity.
       const env = Object.fromEntries(Object.entries(target.memberEnv ?? {})
         .filter(([name, value]) => value !== process.env[name]));
-      return digest([args.name, target.credential ?? null, probeOptions, env]);
+      return JSON.stringify([name, target.credential ?? null, digest([probeOptions, env])]);
     };
 
     /** The key a member names, for its client; a member naming a key that is gone is not started without it. */
@@ -1423,24 +1423,41 @@ export const instancesPlugin = (home: Home): Plugin => ({
         ].map(localized);
       },
     }));
-    ctx.effect(entry.op({
-      name: 'members.adapter_quota', workload: 'external', about: '查看支持额度查询的客户端还剩多少用量、何时重置。',
-      input: object({
-        name: { type: 'string', description: '适配器的名字' },
-        member: { ...memberId, description: '成员编号或 @ 名，省略时查询客户端默认账号' },
-        key: { type: 'string', description: '从密钥页按指定凭据查询' },
-      }, ['name']),
-      http: ['GET', '/api/adapters/:name/quota'], agent: true,
-      cache: {
-        ttlMs: 60_000,
-        staleWhileRevalidate: 60_000,
-        invalidateOn: ['key.changed', 'members.changed', 'adapter.changed', 'plugin.changed'],
-        key: (args) => quotaCacheKey(args),
-      },
-      async run({ name, member, key }) {
-        const target = quotaTarget({ name, member, key });
-        const { adapter } = target;
-        let quota: QuotaContext | undefined;
+    const quotaFields = {
+      name: { type: 'string', description: '适配器的名字' },
+      member: { ...memberId, description: '成员编号或 @ 名，省略时查询客户端默认账号' },
+      key: { type: 'string', description: '从密钥页按指定凭据查询' },
+    } as const;
+    // A console can match aliases without receiving the cache key or a reusable digest of the login environment.
+    const quotaNotificationsKey = randomBytes(32);
+    const quotaId = (key: string) => createHmac('sha256', quotaNotificationsKey).update(key).digest('base64url');
+    const notifyQuota = (name?: string, id?: string) => push.send('members.quota_changed', { name, id });
+    const quotaReads = createReadCache({
+      ttlMs: 60_000, staleWhileRevalidate: 60_000,
+      backoff: { initialMs: 30_000, maxMs: 600_000 },
+      onSettled: (key) => notifyQuota(JSON.parse(key)[0], quotaId(key)),
+    });
+    // Member changes resolve to the new identity on the next read. Only an in-place edit of a credential or
+    // replacement of its provider can make a result for the same identity unsafe to share.
+    ctx.on('key.changed', ({ id }) => {
+      quotaReads.invalidate(key => JSON.parse(key)[1] === id);
+      notifyQuota();
+    });
+    ctx.on('adapter.changed', ({ name }) => {
+      quotaReads.invalidate(key => JSON.parse(key)[0] === name);
+      notifyQuota(name);
+    });
+    ctx.on('plugin.changed', () => {
+      // A plugin can replace the credentials returned by the key.resolve hook.
+      quotaReads.invalidate(key => JSON.parse(key)[1] !== null);
+      notifyQuota();
+    });
+    ctx.effect(() => quotaReads.clear());
+
+    async function probeQuota(name: string, target: QuotaTarget): Promise<QuotaWindow[]> {
+      const { adapter } = target;
+      let quota: QuotaContext | undefined;
+      try {
         if (target.memberSupplied) {
           quota = {
             ...await keyOf(name, target.credential, 'quota'),
@@ -1448,17 +1465,39 @@ export const instancesPlugin = (home: Home): Plugin => ({
             ...(target.memberEnv && { memberEnv: target.memberEnv }),
           };
         } else if (target.credential) quota = await keyOf(name, target.credential, 'quota');
-        try {
-          return await (quota ? adapter.quota!(quota) : adapter.quota!());
-        } catch (error) {
-          const accountValues = (adapter.quotaAccountEnv ?? []).flatMap((name) => {
-            const value = quota?.env?.[name] ?? quota?.memberEnv?.[name];
-            return value ? [value] : [];
-          });
-          const message = redactText(errorText(error), [...target.redactions, ...accountValues]);
-          const apiKey = quota?.key?.apiKey;
-          throw new HttpError(400, apiKey ? message.replaceAll(apiKey, '[已隐藏]') : message);
+        return await (quota ? adapter.quota!(quota) : adapter.quota!());
+      } catch (error) {
+        const accountValues = (adapter.quotaAccountEnv ?? []).flatMap((name) => {
+          const value = quota?.env?.[name] ?? target.memberEnv?.[name];
+          return value ? [value] : [];
+        });
+        const message = redactText(errorText(error), [...target.redactions, ...accountValues]);
+        const apiKey = quota?.key?.apiKey;
+        throw new HttpError(error instanceof HttpError ? error.status : 400, apiKey ? message.replaceAll(apiKey, '[已隐藏]') : message);
+      }
+    }
+    ctx.effect(entry.op({
+      name: 'members.adapter_quota', workload: 'external', about: '查询客户端账号额度。需要探测时等待真实结果，失败退避期间返回最近错误。',
+      input: object({ ...quotaFields, fresh: { type: 'boolean', description: '跳过成功缓存，等待同一账号的探测结果。' } }, ['name']),
+      http: ['GET', '/api/adapters/:name/quota'], agent: true,
+      run(args) {
+        const target = quotaTarget(args);
+        return quotaReads.read(quotaCacheKey(args.name, target), args.fresh === true, () => probeQuota(args.name, target));
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'members.adapter_quota_state', workload: 'local', about: '立即读取最近的额度、采样时间、探测状态与最近错误。',
+      input: object({ ...quotaFields, fresh: { type: 'boolean', description: '请求后台刷新并立即返回状态。退避期间沿用最近错误。' } }, ['name']),
+      http: ['GET', '/api/adapters/:name/quota/state'], agent: true,
+      run(args) {
+        const target = quotaTarget(args);
+        const key = quotaCacheKey(args.name, target);
+        if (args.fresh) {
+          // The cache records the redacted failure and notifies consoles on settlement.
+          void quotaReads.read(key, true, () => probeQuota(args.name, target)).catch(() => {});
         }
+        const { value, ...status } = quotaReads.peek<QuotaWindow[]>(key);
+        return { id: quotaId(key), windows: value ?? [], ...status };
       },
     }));
 
