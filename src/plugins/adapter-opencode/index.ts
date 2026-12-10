@@ -1,8 +1,12 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { acpClientPlugin, catalogOutput, windowTokens, upstreamCode } from '@hostlet/adapter-kit';
 import type { Home } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
+
+const runOpencode = promisify(execFile);
 
 /**
  * opencode over ACP (measured with opencode 1.17.3). It takes MCP servers from `session/new` like the others.
@@ -22,9 +26,16 @@ export function opencodeAdapterPlugin(home: Home) {
       inputExcludesCache: true,
       outputExcludesThought: true,
       failure: (data) => upstreamCode(data.errorName),
-      async modelWindows() {
-        // The CLI prints each provider/model ID followed by one JSON object.
-        const entries = (await catalogOutput('opencode', ['models', '--verbose'])).split(/^(\S+\/\S+)\r?$/m);
+      async modelWindows(env) {
+        // The CLI prints each provider/model ID followed by one JSON object. v2 removed `--verbose`; without it only
+        // the IDs are left, so its windows stay unknown rather than the whole catalog failing.
+        let raw: string;
+        try {
+          raw = await catalogOutput('opencode', ['models', '--verbose'], env);
+        } catch {
+          return new Map<string, number | undefined>();
+        }
+        const entries = raw.split(/^(\S+\/\S+)\r?$/m);
         if (entries.length === 1 && entries[0]?.trim()) throw new Error('OpenCode 未返回可识别的模型目录');
         const windows = new Map<string, number | undefined>();
         for (let i = 1; i < entries.length; i += 2) {
@@ -32,6 +43,24 @@ export function opencodeAdapterPlugin(home: Home) {
           windows.set(entries[i]!, windowTokens(model.limit?.context));
         }
         return windows;
+      },
+      // Without an API key: the client's own Google AI Ultra plan sign-in (opencode v2 integration `google-ai-plan`).
+      // The account directory isolates the client's database and config, so a member never reads the owner's own
+      // opencode login; HOME and XDG stay untouched so the member's tools keep their usual git/gh environment.
+      account: {
+        env: (dir) => ({ OPENCODE_DB: join(dir, 'opencode.db'), OPENCODE_CONFIG_DIR: dir }),
+        async checkLogin(dir, env) {
+          if (!existsSync(join(dir, 'opencode.db'))) return false;
+          try {
+            const { stdout } = await runOpencode('opencode', ['auth', 'list'], { cwd: dir, env: { ...process.env, ...env }, timeout: 10_000 });
+            return /Google AI Ultra plan|google-ai-plan/i.test(stdout);
+          } catch {
+            return false;
+          }
+        },
+        login: ['opencode', 'auth', 'login', 'google-ai-plan'],
+        logout: ['opencode', 'auth', 'logout', 'google-ai-plan'],
+        loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },
       },
       // With an API key: a provider of its own in the config file (which SDK adapter speaks the key's protocol, the
       // address, the key), holding the one model the member chose. Its model option then takes `hostlet/<model>`.
