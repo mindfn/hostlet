@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { array, object, OWNER_ID } from 'hostlet/sdk';
 import type { Schema } from 'hostlet/sdk';
@@ -34,6 +35,38 @@ export function directoryDigest(dir: string, length = 12): string | undefined {
   };
   try {
     walk(dir, '');
+  } catch {
+    return undefined;
+  }
+  return count ? hash.digest('hex').slice(0, length) : undefined;
+}
+
+/** Async equivalent of `directoryDigest`, avoiding event-loop stalls on background/startup reads. */
+export async function directoryDigestAsync(dir: string, length = 12): Promise<string | undefined> {
+  if (!existsSync(dir)) return undefined;
+  const hash = createHash('sha256');
+  let count = 0;
+  const walk = async (current: string, prefix: string) => {
+    const entries = (await readdir(current, { withFileTypes: true })).sort(byName);
+    for (const ent of entries) {
+      if (ent.name === '.DS_Store') continue;
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = join(current, ent.name);
+      if (ent.isDirectory()) await walk(full, rel);
+      else if (ent.isFile()) {
+        const content = await readFile(full);
+        hash.update(rel);
+        hash.update('\0');
+        hash.update(String(content.length));
+        hash.update('\0');
+        hash.update(content);
+        hash.update('\0');
+        count++;
+      }
+    }
+  };
+  try {
+    await walk(dir, '');
   } catch {
     return undefined;
   }

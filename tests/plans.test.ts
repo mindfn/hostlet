@@ -9,6 +9,7 @@ import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Plan } from '../src/plugins/plans/index.ts';
 import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.ts';
 import { planProgress } from '../src/plugins/plans/progress.ts';
+import { directoryDigest, directoryDigestAsync } from '../src/plugins/plans/acceptance.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
 import { pauseTurnInput, testHost, until, writePluginSettings } from './helpers.ts';
 
@@ -2955,4 +2956,147 @@ test('archiving home or dispatch target stops auto-start and clears quota retrie
   t.topics.unarchive(archivedHome.id);
   await until(() => kept(t, archivedHome.id).find((p) => p.id === homePlan.id)?.state === 'doing',
     'unarchiving home restores auto-start');
+});
+
+test('summary listing compacts closed/detail payloads while GET /api/plans/:id serves full detail and default listing stays intact', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: '主控主题' });
+  const moved = t.topics.create({ title: '迁移目标' });
+  const byOwner = { kind: 'member' as const, id: 'owner' };
+  const msg = t.messages.publish({ topicId: home.id, from: byOwner, content: '需求原文' });
+
+  // Open plan with description, acceptance and multiple mentions.
+  const openRes = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: '进行中规划',
+    message: msg.id,
+    description: '完整交付说明：第一阶段与第二阶段验收条件',
+    acceptance: [{ entry: 'cli', action: 'run', result: 'ok', by: 'self' }],
+  });
+  assert.equal(openRes.status, 200);
+  const openId = openRes.body.id as string;
+  await api(t, 'POST', `/api/plans/${openId}/start`, { topic: home.id, member: ann.id });
+  t.messages.publish({ topicId: home.id, from: byOwner, content: `第一次提到 ${openId}` });
+  t.messages.publish({ topicId: home.id, from: byOwner, content: `第二次提到 ${openId}` });
+
+  // Closed plan with description, acceptance, mentions, and moved home topic.
+  const closedRes = await api(t, 'POST', `/api/topics/${home.id}/plans`, {
+    title: '已结项规划',
+    message: msg.id,
+    description: '历史结项正文，不应出现在摘要列表',
+    acceptance: [{ entry: 'ui', action: 'click', result: 'done', by: 'owner' }],
+  });
+  assert.equal(closedRes.status, 200);
+  const closedId = closedRes.body.id as string;
+  t.messages.publish({ topicId: home.id, from: byOwner, content: `提及已结项 ${closedId}` });
+  await api(t, 'PATCH', `/api/plans/${closedId}`, { topic: moved.id, state: 'done', why: '验收完成' });
+
+  // Trash & restore moved topic to verify ledger projection stays synchronized across trash lifecycle.
+  t.topics.remove(moved.id);
+  const whileTrashed = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as { id: string }[];
+  assert.equal(whileTrashed.some((p) => p.id === closedId), false);
+  t.topics.restore(moved.id);
+
+  // Summary listing omits description & closed acceptance, compacts trail, keeps open acceptance & exact jump.
+  const summaryList = (await api(t, 'GET', '/api/plans?closed=true&summary=true')).body as Record<string, unknown>[];
+  const fullList = (await api(t, 'GET', '/api/plans?closed=true')).body as Record<string, unknown>[];
+  const openSummary = summaryList.find((p) => p.id === openId) as {
+    summary?: boolean; description?: string; acceptance?: unknown[]; trail: { what: string }[]; jump: unknown;
+  };
+  const openFull = fullList.find((p) => p.id === openId) as {
+    summary?: boolean; description?: string; acceptance?: unknown[]; trail: { what: string }[]; jump: unknown;
+  };
+  const closedSummary = summaryList.find((p) => p.id === closedId) as {
+    summary?: boolean; description?: string; acceptance?: unknown[]; trail: { what: string }[]; jump: unknown; topicId: string;
+  };
+  const closedFull = fullList.find((p) => p.id === closedId) as {
+    summary?: boolean; description?: string; acceptance?: unknown[]; trail: { what: string }[]; jump: unknown; topicId: string;
+  };
+
+  assert.equal(openSummary.summary, true);
+  assert.equal(openSummary.description, undefined);
+  assert.equal(openSummary.acceptance?.length, 1, 'open plans retain acceptance in summary mode');
+  assert.equal(openSummary.trail.some((s) => s.what === 'mentioned'), false, 'mentions are compacted out of summary trail');
+  assert.deepEqual(openSummary.jump, openFull.jump, 'summary jump matches full jump');
+
+  assert.equal(closedSummary.summary, true);
+  assert.equal(closedSummary.topicId, moved.id);
+  assert.equal(closedSummary.description, undefined);
+  assert.equal(closedSummary.acceptance, undefined, 'closed plans omit acceptance in summary mode');
+  assert.equal(closedSummary.trail.some((s) => s.what === 'mentioned'), false);
+  assert.equal(closedSummary.trail.at(-1)?.what, 'done');
+  assert.deepEqual(closedSummary.jump, closedFull.jump);
+
+  // Default listing stays unchanged (full description, full trail, no summary flag).
+  assert.equal(openFull.summary, undefined);
+  assert.equal(openFull.description, '完整交付说明：第一阶段与第二阶段验收条件');
+  assert.equal(openFull.trail.filter((s) => s.what === 'mentioned').length, 2);
+  assert.equal(closedFull.description, '历史结项正文，不应出现在摘要列表');
+  assert.equal(closedFull.acceptance?.length, 1);
+
+  // GET /api/plans/:id returns the full plan detail (matching full listing).
+  const detailOpen = await api(t, 'GET', `/api/plans/${openId}`);
+  assert.equal(detailOpen.status, 200);
+  assert.equal(detailOpen.body.summary, undefined);
+  assert.equal(detailOpen.body.description, openFull.description);
+  assert.equal(detailOpen.body.trail.length, openFull.trail.length);
+
+  const detailClosed = await api(t, 'GET', `/api/plans/${closedId}`);
+  assert.equal(detailClosed.status, 200);
+  assert.equal(detailClosed.body.description, closedFull.description);
+  assert.equal(detailClosed.body.acceptance?.length, 1);
+  assert.equal(detailClosed.body.trail.some((s: { what: string }) => s.what === 'mentioned'), true);
+});
+
+test('scoped progress evaluation ignores unrelated topic read/touch churn and async directory digest matches sync digest', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const home = t.topics.create({ title: '有规划的主题' });
+  const unrelated = t.topics.create({ title: '无规划的聊天主题' });
+  const byOwner = { kind: 'member' as const, id: 'owner' };
+
+  const created = (await api(t, 'POST', `/api/topics/${home.id}/plans`, { title: '增量进度跟踪', doc: summaryDoc(home) })).body;
+  await api(t, 'POST', `/api/plans/${created.id}/start`, { topic: home.id, member: ann.id });
+
+  // Wait for initial progress observation to settle.
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const initial = (await api(t, 'GET', `/api/plans/${created.id}`)).body;
+  assert.equal(initial.activity?.kind, 'advancing');
+  assert.equal(initial.activity?.reason, 'unread');
+
+  let progressBroadcasts = 0;
+  const origSend = t.host.runtime.get('push').send.bind(t.host.runtime.get('push'));
+  t.host.runtime.get('push').send = ((event: string, payload: unknown) => {
+    if (event === 'plans.progress') progressBroadcasts++;
+    return origSend(event, payload);
+  }) as typeof origSend;
+
+  // Unrelated topic message, mark-read, and touch must not broadcast plans.progress.
+  const chat = t.messages.publish({ topicId: unrelated.id, from: byOwner, content: '普通消息' });
+  assert.ok(chat.id);
+  const readRes = await api(t, 'POST', `/api/topics/${unrelated.id}/read`, {});
+  assert.equal(readRes.status, 200);
+  t.topics.touch(unrelated.id);
+  t.topics.touch(home.id);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(progressBroadcasts, 0, 'unrelated channel/touch events must not emit redundant plans.progress');
+
+  // Marking the work topic message read by Ann changes the work topic's unread state -> incremental evaluation updates immediately.
+  t.a2a.markRead(home.id, ann.id);
+  await until(() => progressBroadcasts >= 1, 'work topic unread change broadcasts plans.progress incrementally');
+  const updated = (await api(t, 'GET', `/api/plans/${created.id}`)).body;
+  assert.notEqual(updated.activity?.reason, 'unread', 'GET /api/plans/:id reflects updated live signals');
+
+  // directoryDigestAsync produces the exact same digest as directoryDigest.
+  const sampleDir = join(t.home, 'digest-parity');
+  mkdirSync(join(sampleDir, 'sub'), { recursive: true });
+  writeFileSync(join(sampleDir, 'a.txt'), 'alpha');
+  writeFileSync(join(sampleDir, 'sub', 'b.txt'), 'beta');
+  writeFileSync(join(sampleDir, '.DS_Store'), 'ignored');
+  assert.equal(await directoryDigestAsync(sampleDir, 12), directoryDigest(sampleDir, 12));
+  assert.equal(await directoryDigestAsync(join(t.home, 'does-not-exist'), 12), undefined);
 });

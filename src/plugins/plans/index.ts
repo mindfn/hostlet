@@ -1,14 +1,18 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { execFile, execFileSync } from 'node:child_process';
+import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
-import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
+import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
+import { PlanLedger, readBookFile } from './ledger.ts';
+
+const execFileAsync = promisify(execFile);
+const CLEAN_COMMIT = /^[0-9a-f]{7,40}$/;
 
 const stepKinds = ['noted', 'started', 'done', 'dropped', 'reopened', 'retitled', 'moved', 'mentioned', 'suspended', 'resumed', 'waiting', 'continued', 'reminded', 'checked', 'acceptanceAsked', 'sourceCorrected'] as const;
 /** One thing that happened to a plan: who, when, where it was said (the address of a message) and, in words, why. */
@@ -155,6 +159,7 @@ const planFields = {
     }, ['reason']),
     description: '自动开工条件已满足但暂缓：quota 额度受限、busy 成员在做条数已满、memberIssue 成员账号或服务商异常、unavailable 成员不可用、retry 上次交办失败后退避、credential 凭据暂不可用；until 是下次复查时间',
   },
+  summary: { type: 'boolean', description: '列表摘要视图标记：精简经过并省去详细正文，展开或编辑时按单条接口读取全文' },
 } satisfies Record<string, Schema>;
 const requiredPlan = ['id', 'title', 'from', 'state', 'trail', 'topicId', 'topic', 'source', 'jump', 'prerequisites'] as const;
 const planOutput = object(planFields, requiredPlan);
@@ -203,10 +208,43 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     // its version tracks the served console assets plus its loaded server plugin digest, independent of hostHome.codeCommit.
     const repoDir = fileURLToPath(new URL('../../..', import.meta.url));
     const hasGitRepo = existsSync(join(repoDir, '.git'));
+    const ancestorsByTip = new Map<string, Map<string, string[]>>();
+    const inflightAncestors = new Map<string, Promise<void>>();
+    const prewarmAncestors = (tip: string): Promise<void> => {
+      if (!hasGitRepo || !CLEAN_COMMIT.test(tip) || ancestorsByTip.has(tip)) return Promise.resolve();
+      const pending = inflightAncestors.get(tip);
+      if (pending) return pending;
+      const job = execFileAsync('git', ['--no-optional-locks', 'rev-list', tip], {
+        cwd: repoDir, maxBuffer: 16 * 1024 * 1024, timeout: 10_000,
+      }).then(({ stdout }) => {
+        const byPrefix7 = new Map<string, string[]>();
+        for (const line of stdout.split('\n')) {
+          const sha = line.trim();
+          if (sha.length < 7) continue;
+          const prefix = sha.slice(0, 7);
+          const list = byPrefix7.get(prefix);
+          if (list) list.push(sha);
+          else byPrefix7.set(prefix, [sha]);
+        }
+        if (ancestorsByTip.size >= 32) ancestorsByTip.clear();
+        ancestorsByTip.set(tip, byPrefix7);
+      }).catch(() => {
+        // Non-git or unknown tip: fall back to on-demand check if ever queried.
+      }).finally(() => {
+        inflightAncestors.delete(tip);
+      });
+      inflightAncestors.set(tip, job);
+      return job;
+    };
     const ancestryCache = new Map<string, boolean>();
     const isAncestor = (older: string, newer: string): boolean => {
       if (older === newer) return true;
       if (!hasGitRepo) return false;
+      const indexed = ancestorsByTip.get(newer);
+      if (indexed) {
+        if (older.length < 7) return false;
+        return !!indexed.get(older.slice(0, 7))?.some((sha) => sha.startsWith(older));
+      }
       const key = `${older}..${newer}`;
       const cached = ancestryCache.get(key);
       if (cached !== undefined) return cached;
@@ -226,31 +264,101 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const localConsoleServerDir = fileURLToPath(new URL('../console', import.meta.url));
     let consoleStarted = false;
     let consoleServerHash: string | undefined;
+    let consoleWatcher: FSWatcher | undefined;
+    let consoleWatchTimer: NodeJS.Timeout | undefined;
+    let consoleDigestRunning = false;
+    let consoleDigestAgain = false;
+    const stopConsoleWatcher = () => {
+      clearTimeout(consoleWatchTimer);
+      consoleWatchTimer = undefined;
+      consoleWatcher?.close();
+      consoleWatcher = undefined;
+    };
+    const refreshConsoleAssetsAsync = async () => {
+      if (cardsStopped || !consoleStarted) return;
+      if (consoleDigestRunning) {
+        consoleDigestAgain = true;
+        return;
+      }
+      consoleDigestRunning = true;
+      try {
+        do {
+          consoleDigestAgain = false;
+          const assetsHash = await directoryDigestAsync(localConsoleAssetsDir, 12);
+          if (cardsStopped || !consoleStarted) return;
+          const live = consoleVersion(assetsHash, consoleServerHash);
+          if (!live || live === running.plugins[CONSOLE_PLUGIN]) continue;
+          running.plugins[CONSOLE_PLUGIN] = live;
+          resetStale();
+          queueAcceptanceCards(ledger.bookIds());
+        } while (consoleDigestAgain && !cardsStopped && consoleStarted);
+      } catch (error) {
+        ctx.runtime.onError('plans console assets watch', error);
+      } finally {
+        consoleDigestRunning = false;
+      }
+    };
+    const ensureConsoleWatcher = () => {
+      if (cardsStopped || hostHome.checkOnly || !consoleStarted || consoleWatcher || !existsSync(localConsoleAssetsDir)) return;
+      try {
+        consoleWatcher = watch(localConsoleAssetsDir, { recursive: true }, (_event, filename) => {
+          if (cardsStopped || !consoleStarted) return;
+          if (filename && basename(String(filename)) === '.DS_Store') return;
+          clearTimeout(consoleWatchTimer);
+          consoleWatchTimer = setTimeout(() => {
+            consoleWatchTimer = undefined;
+            void refreshConsoleAssetsAsync();
+          }, 50).unref();
+        });
+        consoleWatcher.on('error', () => stopConsoleWatcher());
+      } catch {
+        stopConsoleWatcher();
+      }
+    };
     const readLocalConsoleVersion = (): string | undefined =>
       consoleVersion(directoryDigest(localConsoleAssetsDir, 12), consoleServerHash);
     const readRunning = async (consoleReloaded = false) => {
       if (cardsStopped) return;
       try {
         const list = await entry.invoke('host.plugins', {}) as { name: string; state: string; version?: string | null; external?: boolean; code?: string }[];
+        if (cardsStopped) return;
         // While plans itself is starting during a hot reload, runtime still reports its state as 'waiting' until start() settles.
         const started = list.filter((one) => one.state === 'started' || (one.name === 'plans' && one.state === 'waiting'));
         const consoleInfo = started.find((one) => one.name === CONSOLE_PLUGIN);
         const becameStarted = !!consoleInfo && !consoleStarted;
         consoleStarted = !!consoleInfo;
-        if (!consoleStarted) consoleServerHash = undefined;
-        else if (becameStarted || consoleReloaded) consoleServerHash = directoryDigest(localConsoleServerDir, 8);
+        if (!consoleStarted) {
+          consoleServerHash = undefined;
+          stopConsoleWatcher();
+        }
         // A built-in plugin is the host's code as it was last read (the start commit until it is reloaded); an external
         // one has its own version; console tracks its live served assets independently of hostHome.codeCommit.
         const plugins: Record<string, string | undefined> = {};
+        const cleanTips = new Set<string>();
+        if (running.commit && CLEAN_COMMIT.test(running.commit)) cleanTips.add(running.commit);
         for (const one of started) {
           if (one.name === CONSOLE_PLUGIN) {
-            const live = readLocalConsoleVersion() ?? consoleVersion(await fetchConsoleAssetsDigest(entry.url));
-            plugins[one.name] = live ?? (one.code ? `host@${one.code}` : undefined);
+            if (running.plugins[CONSOLE_PLUGIN]) plugins[CONSOLE_PLUGIN] = running.plugins[CONSOLE_PLUGIN];
             continue;
           }
-          plugins[one.name] = one.external ? one.version ?? undefined : one.code ? `host@${one.code}` : undefined;
+          const ver = one.external ? one.version ?? undefined : one.code ? `host@${one.code}` : undefined;
+          plugins[one.name] = ver;
+          if (!one.external && one.code && CLEAN_COMMIT.test(one.code)) cleanTips.add(one.code);
         }
         running.plugins = plugins;
+        if (cleanTips.size) void Promise.all([...cleanTips].map(prewarmAncestors));
+        if (consoleStarted && (becameStarted || consoleReloaded || !running.plugins[CONSOLE_PLUGIN])) {
+          if (becameStarted || consoleReloaded) {
+            consoleServerHash = await directoryDigestAsync(localConsoleServerDir, 8);
+            if (cardsStopped || !consoleStarted) return;
+          }
+          const assetsHash = await directoryDigestAsync(localConsoleAssetsDir, 12);
+          if (cardsStopped || !consoleStarted) return;
+          const live = consoleVersion(assetsHash, consoleServerHash) ?? consoleVersion(await fetchConsoleAssetsDigest(entry.url));
+          if (cardsStopped || !consoleStarted) return;
+          running.plugins[CONSOLE_PLUGIN] = live ?? (consoleInfo?.code ? `host@${consoleInfo.code}` : undefined);
+        }
+        if (consoleStarted) ensureConsoleWatcher();
       } catch (error) {
         ctx.runtime.onError('plans running versions', error);
       }
@@ -263,7 +371,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!live || live === running.plugins[CONSOLE_PLUGIN]) return false;
       running.plugins[CONSOLE_PLUGIN] = live;
       resetStale();
-      queueAcceptanceCards((placesByBook ?? locateBooks()).keys());
+      queueAcceptanceCards(ledger.bookIds());
       return true;
     };
 
@@ -293,26 +401,56 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
       return dispatch;
     };
-    const file = (topic: Topic) => join(topic.dir, 'plans.json');
-    const bookOf = (topic: Topic): Plan[] => (existsSync(file(topic)) ? (JSON.parse(readFileSync(file(topic), 'utf8')) as { items: Plan[] }).items : []);
-    // Only the locations are cached. Section text is always read from the contributing books.
-    let placesByBook: Map<string, Set<string>> | undefined;
-    function locateBook(id: string, items: Plan[]): void {
-      if (!placesByBook) return;
-      if (items.length) placesByBook.set(id, new Set([id, ...items.flatMap((plan) => plan.at ? [plan.at] : [])]));
-      else placesByBook.delete(id);
-    }
-    function locateBooks(): Map<string, Set<string>> {
-      placesByBook = new Map();
-      for (const topic of topics.list()) locateBook(topic.id, bookOf(topic));
-      return placesByBook;
-    }
-    ctx.on('topic.updated', ({ trashChanged }) => {
-      if (!placesByBook || !trashChanged) return;
-      for (const id of trashChanged) {
-        const topic = topics.get(id)!;
-        locateBook(id, topic.deletedAt === null ? bookOf(topic) : []);
+    const ledger = new PlanLedger(topics, hostHome.path('plugins', 'plans', 'starts.json'));
+    const bookOf = (topic: Topic) => ledger.bookOf(topic);
+    const everywhere = () => ledger.all();
+    const receipts = () => ledger.receipts();
+    const writeReceipts = (items: Parameters<PlanLedger['writeReceipts']>[0]) => ledger.writeReceipts(items);
+    type Receipt = ReturnType<typeof receipts>[number];
+    type MessageMeta = {
+      topicId: string;
+      from: Sender;
+      excerpt: string;
+      visibility: Message['visibility'];
+      deleted: boolean;
+      pendingAcceptance: boolean;
+    };
+    const routingCache = new Map<string, { visibility: Message['visibility'] } | null>();
+    const messageMetaCache = new Map<string, MessageMeta | null>();
+    const docSourceCache = new Map<string, { resource: string; topicId: string; valid: boolean }>();
+    const evictDocResource = (resource?: string) => {
+      if (!resource) return;
+      for (const [key, entry] of docSourceCache) {
+        if (entry.resource === resource || works.resourceWithin(entry.resource, resource as Parameters<typeof works.resourceWithin>[1])) docSourceCache.delete(key);
       }
+    };
+    ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
+      if (trashChanged?.length) {
+        ledger.syncTrash(trashChanged);
+        const set = new Set(trashChanged);
+        for (const [key, entry] of docSourceCache) if (set.has(entry.topicId)) docSourceCache.delete(key);
+      }
+      if (tree?.archiveDelta) {
+        for (const [key, entry] of docSourceCache) if (entry.topicId === topic.id) docSourceCache.delete(key);
+      }
+    });
+    ctx.on('topic.purged', ({ topicIds }) => {
+      ledger.purgeTopics(topicIds);
+      routingCache.clear();
+      messageMetaCache.clear();
+      docSourceCache.clear();
+    });
+    ctx.on('message.appended', ({ message }) => {
+      routingCache.delete(message.id);
+      messageMetaCache.delete(message.id);
+    });
+    ctx.on('message.changed', ({ message }) => {
+      routingCache.delete(message.id);
+      messageMetaCache.delete(message.id);
+    });
+    ctx.on('message.deleted', ({ id }) => {
+      routingCache.delete(id);
+      messageMetaCache.delete(id);
     });
     ctx.effect(ctx.get('push').forward('plans.changed'));
     /**
@@ -322,14 +460,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
      * plan; an intent without a record is resolved from the messages since — the handoff found there is recorded, and when
      * there is none the intent is dropped. So a handoff that went out is recorded, never sent again.
      */
-    type Receipt = { plan: string; since: number; topic?: string; parent?: string; stamp?: Pick<Step, 'by' | 'why'>; at?: string; step?: Step };
-    const receiptsFile = hostHome.path('plugins', 'plans', 'starts.json');
-    const receipts = (): Receipt[] => existsSync(receiptsFile) ? (JSON.parse(readFileSync(receiptsFile, 'utf8')) as Receipt[]) : [];
-    const writeReceipts = (items: Receipt[]) => {
-      if (!items.length && !existsSync(receiptsFile)) return;
-      mkdirSync(dirname(receiptsFile), { recursive: true });
-      writeFileSync(receiptsFile, `${JSON.stringify(items, null, 2)}\n`);
-    };
     const receiptOf = (plan: Plan) => receipts().find((item) => item.plan === plan.id);
     const dropReceipt = (id: string) => {
       try { writeReceipts(receipts().filter((item) => item.plan !== id)); } catch (error) { ctx.runtime.onError('plans start receipt ' + id, error); }
@@ -386,11 +516,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const save = (books: [Topic, Plan[]][], workTopics: (string | undefined)[] = []) => {
       const affected = new Set(workTopics.filter((id): id is string => !!id));
-      for (const [topic, items] of books) {
-        writeFileSync(file(topic), `${JSON.stringify({ items }, null, 2)}\n`);
-        locateBook(topic.id, items);
-        affected.add(topic.id);
-      }
+      ledger.writeBooks(books);
+      for (const [topic] of books) affected.add(topic.id);
       const pending = receipts();
       if (pending.length) {
         const kept = pending.filter((item) => !item.step || !books.some(([, items]) => items.some((plan) => plan.id === item.plan
@@ -409,7 +536,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         ctx.runtime.emit('address.changed', { addresses: [address.item('plans', next.id)] });
       }
     };
-    const everywhere = () => topics.list().flatMap((topic) => bookOf(topic).map((plan) => ({ topic, plan })));
     function editPrerequisites(plan: Plan, args: Details, before?: Plan) {
       if (args.dependencies === undefined && args.prerequisites === undefined) return;
       const text = plan.dependencies ?? '';
@@ -417,7 +543,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const current = new Set(planRefs(before?.dependencies ?? ''));
       const added = [...new Set(refs)].filter((id) => !current.has(id));
       if (added.length) {
-        const plans = new Map(everywhere().map(({ plan }) => [plan.id, plan]));
+        const plans = ledger.planMap();
         for (const id of added) {
           const path = prerequisitePath(plans, id, plan.id);
           if (path) {
@@ -434,7 +560,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     }
     ctx.provide('plans', {
       source(id) {
-        const found = everywhere().find(({ plan }) => plan.id === id);
+        const found = ledger.get(id);
         if (!found) return;
         const { plan } = found;
         const assignment = plan.trail.findLast((step) => step.what === 'started' && step.where)?.where;
@@ -443,32 +569,30 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       affectedWork(turn, reply) {
         const history = messages.forMember(OWNER_ID);
         const getMessage = (id: string) => history.get(id, { includeDeleted: true });
-        return [...(placesByBook ?? locateBooks())].flatMap(([id, places]) => {
-          const home = topics.get(id);
-          if (!places.has(turn.topicId) || !home || home.archivedAt !== null) return [];
-          return bookOf(home).flatMap((plan) => {
-            if (plan.suspended || plan.at !== turn.topicId || assigneeOf(ctx.runtime, plan) !== turn.memberId) return [];
-            const { since, related, unanchored } = assignmentContext(plan, turn.memberId, getMessage);
-            if (turn.endedAt === null || turn.endedAt < since || (!related(reply.id) && !related(reply.thread) && !related(reply.replyTo)
-              && !(turn.trace?.read ?? reply.read).some(related) && !unanchored(turn.startedAt, turn.memberId))) return [];
-            const sourceMessageId = sourceId(plan.from);
-            return [{ id: plan.id, title: plan.title, ...(sourceMessageId ? { sourceMessageId } : {}) }];
-          });
+        return ledger.forTopic(turn.topicId).flatMap(({ topic: home, plan }) => {
+          if (home.archivedAt !== null || plan.suspended || plan.at !== turn.topicId || assigneeOf(ctx.runtime, plan) !== turn.memberId) return [];
+          const { since, related, unanchored } = assignmentContext(plan, turn.memberId, getMessage);
+          if (turn.endedAt === null || turn.endedAt < since || (!related(reply.id) && !related(reply.thread) && !related(reply.replyTo)
+            && !(turn.trace?.read ?? reply.read).some(related) && !unanchored(turn.startedAt, turn.memberId))) return [];
+          const sourceMessageId = sourceId(plan.from);
+          return [{ id: plan.id, title: plan.title, ...(sourceMessageId ? { sourceMessageId } : {}) }];
         });
       },
     });
     ctx.hook('address.labels', ({ addresses }) => {
       const prefix = address.page('plans') + '/';
-      if (![...addresses].some((href) => href.startsWith(prefix))) return;
       const labels: Record<string, string> = {};
-      for (const { plan } of everywhere()) {
-        const href = address.item('plans', plan.id);
-        if (addresses.has(href)) labels[href] = plan.title;
+      let matched = false;
+      for (const href of addresses) {
+        if (!href.startsWith(prefix)) continue;
+        matched = true;
+        const found = ledger.get(href.slice(prefix.length));
+        if (found) labels[href] = found.plan.title;
       }
-      return labels;
+      return matched ? labels : undefined;
     });
     const find = (id: unknown) => {
-      const found = everywhere().find(({ plan }) => plan.id === id);
+      const found = ledger.get(String(id));
       if (!found) throw new HttpError(404, `没有这条规划：${String(id)}`);
       return found;
     };
@@ -513,10 +637,45 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const id = sourceId(from);
       return id ? messages.get(id, { includeDeleted: true }) : undefined;
     };
+    const messageMeta = (id: string): MessageMeta | null => {
+      if (messageMetaCache.has(id)) return messageMetaCache.get(id)!;
+      const msg = messages.stored(id, { includeDeleted: true });
+      if (!msg) {
+        if (messageMetaCache.size >= 50_000) messageMetaCache.clear();
+        messageMetaCache.set(id, null);
+        return null;
+      }
+      const words = msg.content.replace(/\s+/g, ' ').trim();
+      const meta: MessageMeta = {
+        topicId: msg.topicId,
+        from: msg.from,
+        excerpt: words.length > 40 ? `${words.slice(0, 40)}…` : words,
+        visibility: msg.visibility,
+        deleted: msg.deletedAt !== undefined,
+        pendingAcceptance: acceptancePart(msg)?.state === 'pending',
+      };
+      if (messageMetaCache.size >= 50_000) messageMetaCache.clear();
+      messageMetaCache.set(id, meta);
+      if (routingCache.size >= 50_000) routingCache.clear();
+      routingCache.set(id, { visibility: msg.visibility });
+      return meta;
+    };
+    const storedVisibility = (id: string): { visibility: Message['visibility'] } | null => {
+      if (routingCache.has(id)) return routingCache.get(id)!;
+      const found = messages.storedRouting(id);
+      const entry = found ? { visibility: found.visibility } : null;
+      if (routingCache.size >= 50_000) routingCache.clear();
+      routingCache.set(id, entry);
+      return entry;
+    };
     const messageLabel = (message: ReturnType<typeof sourceMessage>) => {
       if (!message || message.deletedAt !== undefined) return '（原消息已删除）';
       const words = message.content.replace(/\s+/g, ' ').trim();
       return `${message.from.kind === 'member' ? nameOf(message.from.id) : message.from.id}：「${words.length > 40 ? `${words.slice(0, 40)}…` : words}」`;
+    };
+    const messageMetaLabel = (meta: MessageMeta | undefined) => {
+      if (!meta || meta.deleted) return '（原消息已删除）';
+      return `${meta.from.kind === 'member' ? nameOf(meta.from.id) : meta.from.id}：「${meta.excerpt}」`;
     };
     const documentSource = ({ resource, section }: DocumentSource) => {
       const ref = works.parseResource(resource);
@@ -524,7 +683,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const place = ref?.kind === 'topic' ? `${topic?.title ?? ref.topicId} › ${ref.path}` : resource;
       const label = place + (section ? `「${section}」` : '');
       const locator = section ? { text: section } : undefined;
-      if (topic?.deletedAt !== null || !works.open(topic, resource, locator)) return { label: `${label}（原件不可用）` };
+      if (!topic || topic.deletedAt !== null) return { label: `${label}（原件不可用）` };
+      const cacheKey = `${resource}\0${section ?? ''}`;
+      let cached = docSourceCache.get(cacheKey);
+      if (!cached || cached.topicId !== topic.id) {
+        const valid = !!works.open(topic, resource, locator);
+        if (docSourceCache.size >= 5_000) docSourceCache.clear();
+        cached = { resource, topicId: topic.id, valid };
+        docSourceCache.set(cacheKey, cached);
+      }
+      if (!cached.valid) return { label: `${label}（原件不可用）` };
       const source = encodeURIComponent(JSON.stringify({ resource, locator })).replace(/[!'()*]/g, (c) => '%' + c.charCodeAt(0).toString(16));
       return { label, url: `${address.topic(topic.id)}?source=${source}` };
     };
@@ -533,7 +701,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const availableMessage = (url?: string, viewer?: string) => {
       if (!url) return false;
       const [chat, id] = url.split('/');
-      return topics.get(chat!.slice(5))?.deletedAt === null && admitted(chat!.slice(5), viewer) && !!readerFor(viewer).get(id!);
+      const topicId = chat!.slice(5);
+      if (topics.get(topicId)?.deletedAt !== null || !admitted(topicId, viewer) || !id) return false;
+      const meta = messageMeta(id);
+      return !!meta && !meta.deleted && visibleTo(meta.visibility, viewer ?? null);
     };
     /**
      * Where the plan stands now: the latest message on it by whoever holds it (the assignee, or the one it waits for),
@@ -557,8 +728,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const receipt = plan.state === 'done' && plan.trail.findLast((s) => s.what === 'done')?.where;
       if (receipt && receipt === card && availableMessage(receipt, viewer)) return { kind: 'acceptance', url: receipt };
       if (plan.state === 'doing' && working?.deletedAt === null) {
+        const cardId = card?.split('/')[1];
+        const cardMeta = cardId ? messageMeta(cardId) : null;
         if (!plan.suspended && plan.waiting?.on === OWNER_ID && card?.startsWith(address.topic(working.id) + '/')
-          && availableMessage(card, viewer) && acceptancePart(readerFor(viewer).get(card.split('/')[1]!))?.state === 'pending') return { kind: 'acceptance', url: card };
+          && availableMessage(card, viewer) && cardMeta?.pendingAcceptance) return { kind: 'acceptance', url: card };
         const now = currentPlace(plan, working, assignee, viewer);
         if (now && now.what !== 'started') return { kind: now.where === card ? 'acceptance' : 'current', url: now.where! };
       }
@@ -569,49 +742,95 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return working?.deletedAt === null ? { kind: 'work', url: address.topic(working.id) } : { kind: 'home', url: address.topic(home.id) };
     };
     const noted = (plan: Plan) => plan.trail[0]!;
+    const summaryProgressSteps = new Set<Step['what']>(['noted', 'started', 'done', 'dropped', 'reopened']);
+    const compactTrail = (trail: Step[], state: Plan['state']): Step[] => {
+      if (trail.length <= 2) return trail;
+      const keep = new Set<number>([0]);
+      const addLast = (pred: (step: Step) => boolean) => {
+        for (let i = trail.length - 1; i >= 0; i--) {
+          if (pred(trail[i]!)) { keep.add(i); break; }
+        }
+      };
+      addLast((s) => summaryProgressSteps.has(s.what));
+      addLast((s) => s.what === state);
+      addLast((s) => s.what === 'sourceCorrected');
+      addLast((s) => s.what === 'suspended');
+      addLast((s) => s.what === 'waiting');
+      return [...keep].sort((a, b) => a - b).map((i) => trail[i]!);
+    };
     /** A plan as it is listed: with the topic it is kept in, its source in a few words, and how the topic that does it stands. */
-    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string) => {
+    const view = (topic: Topic, stored: Plan, signals?: PlanSignals, viewer?: string, opts?: { summary?: boolean }) => {
+      const summary = !!opts?.summary;
       // A shared plan may point at a smaller review audience. Its history and jump use that same audience.
       const scopes = new Map<string, boolean>();
       const permits = (where: string) => {
         if (!scopes.has(where)) {
           const [chat, id] = where.split('/');
-          const routing = id ? messages.storedRouting(id) : undefined;
+          const routing = id ? storedVisibility(id) : null;
           scopes.set(where, !!routing && admitted(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
         }
         return scopes.get(where)!;
       };
-      const plan: Plan = { ...stored, trail: stored.trail.map((step) => {
+      const filterStep = (step: Step): Step => {
         if (!step.where || permits(step.where)) return step;
         const { where, why, waitingOn, ...publicStep } = step;
         return publicStep;
-      }) };
+      };
+      // In summary mode for non-doing plans, jumpTo only needs started/acceptanceAsked/done, so skip routing checks on old mentions.
+      const trailSource = summary && stored.state !== 'doing'
+        ? (() => {
+            const keep = new Set<number>([0]);
+            const addLast = (pred: (s: Step) => boolean) => {
+              for (let i = stored.trail.length - 1; i >= 0; i--) {
+                if (pred(stored.trail[i]!)) { keep.add(i); break; }
+              }
+            };
+            addLast((s) => summaryProgressSteps.has(s.what));
+            addLast((s) => s.what === stored.state);
+            addLast((s) => s.what === 'started');
+            addLast((s) => s.what === 'acceptanceAsked');
+            addLast((s) => s.what === 'done');
+            addLast((s) => s.what === 'sourceCorrected');
+            addLast((s) => s.what === 'suspended');
+            addLast((s) => s.what === 'waiting');
+            return [...keep].sort((a, b) => a - b).map((i) => stored.trail[i]!);
+          })()
+        : stored.trail;
+      const plan: Plan = { ...stored, trail: trailSource.map(filterStep) };
       if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
       if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
       if (plan.from.message && !permits(plan.from.message)) plan.from = { doc: plan.from.doc };
       const place = plan.at ? topics.get(plan.at) : undefined;
       const source = sourceId(plan.from);
-      const message = source ? readerFor(viewer).get(source, { includeDeleted: true }) : undefined;
-      const label = plan.from.message && messageLabel(message);
-      const url = message && message.deletedAt === undefined && topics.get(message.topicId)?.deletedAt === null ? plan.from.message : undefined;
+      const rawMeta = source ? messageMeta(source) : null;
+      const visibleSource = rawMeta && visibleTo(rawMeta.visibility, viewer ?? null) ? rawMeta : undefined;
+      const label = plan.from.message && messageMetaLabel(visibleSource);
+      const url = visibleSource && !visibleSource.deleted && topics.get(visibleSource.topicId)?.deletedAt === null ? plan.from.message : undefined;
       const doc = plan.from.doc && documentSource(plan.from.doc);
       const assignee = signals ? signals.assignee : assigneeOf(ctx.runtime, plan);
-      const { waiting, acceptance, ...saved } = plan;
+      const jump = jumpTo(topic, plan, place, url, doc?.url, assignee, viewer);
+      const { waiting, acceptance, description, ...savedBase } = plan;
+      const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
+      const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
       return {
-        ...saved, prerequisites: planRefs(plan.dependencies ?? ''),
+        ...savedBase,
+        ...(description !== undefined && !summary ? { description } : {}),
+        trail: exposedTrail,
+        prerequisites: planRefs(plan.dependencies ?? ''),
         // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
-        ...(acceptance ? { acceptance: acceptance.map((item) => ({ ...item, effective: effective(item, running) })) } : {}),
+        ...(exposeAcceptance ? { acceptance: acceptance.map((item) => ({ ...item, effective: effective(item, running) })) } : {}),
         ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
-        topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump: jumpTo(topic, plan, place, url, doc?.url, assignee, viewer),
+        topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
         ...signals, ...(assignee ? { assignee } : {}),
         ...(plan.state === 'later' && !plan.suspended && autoHeld.has(plan.id) ? { autoHold: { ...autoHeld.get(plan.id)! } } : {}),
         // Who holds the plan now: the one it waits for, else whoever works on it.
         ...(plan.state === 'doing' && !plan.suspended && (plan.waiting?.on ?? assignee) ? { responsible: plan.waiting?.on ?? assignee } : {}),
         ...(label ? { messageSource: { label, ...(url ? { url } : {}) } } : {}),
-        ...(plan.from.message && (!message || message.deletedAt !== undefined) ? { sourceDeleted: true } : {}),
+        ...(plan.from.message && (!visibleSource || visibleSource.deleted) ? { sourceDeleted: true } : {}),
         ...(doc ? { documentSource: doc } : {}),
         ...(plan.statement ? { statementSource: documentSource({ resource: plan.statement }) } : {}),
         ...(place ? { place: { topicId: place.id, title: place.title, busy: a2a.live(place.id).length > 0, lastActiveAt: place.lastActiveAt } } : {}),
+        ...(summary ? { summary: true } : {}),
       };
     };
     type View = ReturnType<typeof view>;
@@ -654,7 +873,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const sameAcceptanceCard = (card: AcceptancePart, next: NewCard) =>
       card.title === next.title && card.body === next.body && card.by === next.by
       && isDeepStrictEqual(card.data, next.data) && isDeepStrictEqual(card.items, next.items);
-    const cardPlan = (card: AcceptancePart) => everywhere().find(({ plan }) => plan.id === card.data?.plan);
+    const cardPlan = (card: AcceptancePart) => typeof card.data?.plan === 'string' ? ledger.get(card.data.plan) : undefined;
     const acceptanceResult = (approved?: boolean) => ({ ok: true, text: approved ? '验收通过，规划已结项' : '已退回，规划继续进行' });
     const useAcceptanceAnswer = ({ message, answer }: Answered) => {
       syncConsoleVersion();
@@ -752,12 +971,15 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
       });
     };
-    ctx.effect(() => { cardsStopped = true; });
+    ctx.effect(() => {
+      cardsStopped = true;
+      stopConsoleWatcher();
+    });
     ctx.on('plans.changed', ({ topicIds }) => queueAcceptanceCards(topicIds));
     ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
       if (!tree?.archiveDelta && !trashChanged?.length) return;
       const changed = trashChanged ?? [topic.id];
-      const related = [...(placesByBook ?? locateBooks())].filter(([, places]) => changed.some((id) => places.has(id))).map(([id]) => id);
+      const related = ledger.booksTouching(changed);
       queueAcceptanceCards([...changed, ...related]);
     });
     /** The topic that raised a plan knows what became of it: a change made from elsewhere leaves a line in its channel, which wakes nobody. */
@@ -779,37 +1001,52 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const named = new Set(message.content.match(/plan_[a-z0-9]+/g) ?? []);
       if (!named.size) return;
       const where = address.message(message.topicId, message.id);
-      const books: [Topic, Plan[]][] = [];
+      const byTopic = new Map<string, { topic: Topic; hits: Set<string> }>();
       const workTopics: (string | undefined)[] = [];
-      for (const topic of topics.list()) {
-        const items = bookOf(topic);
-        const hit = items.filter((plan) => named.has(plan.id) && !plan.trail.some((step) => step.where === where));
-        if (!hit.length) continue;
-        for (const plan of hit) plan.trail.push({ at: Date.now(), by: message.from.id, what: 'mentioned', where });   // now: a reply is made before it is written
-        books.push([topic, items]);
-        workTopics.push(...hit.map((plan) => plan.at));
+      for (const id of named) {
+        const found = ledger.get(id);
+        if (!found || found.plan.trail.some((step) => step.where === where)) continue;
+        let bucket = byTopic.get(found.topic.id);
+        if (!bucket) {
+          bucket = { topic: found.topic, hits: new Set() };
+          byTopic.set(found.topic.id, bucket);
+        }
+        bucket.hits.add(id);
+        workTopics.push(found.plan.at);
+      }
+      if (!byTopic.size) return;
+      const at = Date.now();
+      const books: [Topic, Plan[]][] = [];
+      for (const { topic, hits } of byTopic.values()) {
+        const nextItems = bookOf(topic).map((plan) => hits.has(plan.id)
+          ? { ...plan, trail: [...plan.trail, { at, by: message.from.id, what: 'mentioned' as const, where }] }
+          : plan);
+        books.push([topic, nextItems]);
       }
       if (books.length) save(books, workTopics);
     });
 
     ctx.on('resource.changed', (change) => {
+      evictDocResource(change.resource);
+      if (change.kind === 'moved') evictDocResource(change.nextResource);
       if (change.kind === 'updated') return;
       const books: [Topic, Plan[]][] = [];
       const affected = new Set<string>();
       for (const topic of topics.all()) {
-        const items = bookOf(topic);
+        const items = topic.deletedAt === null ? bookOf(topic) : readBookFile(topic);
         let moved = false;
-        for (const plan of items) {
+        const nextItems = items.map((plan) => {
           const doc = plan.from.doc;
-          if (!doc || !works.resourceWithin(doc.resource, change.resource)) continue;
+          if (!doc || !works.resourceWithin(doc.resource, change.resource)) return plan;
           affected.add(topic.id);
           if (plan.at) affected.add(plan.at);
           if (change.kind === 'moved') {
-            doc.resource = change.nextResource + doc.resource.slice(change.resource.length);
             moved = true;
+            return { ...plan, from: { ...plan.from, doc: { ...doc, resource: change.nextResource + doc.resource.slice(change.resource.length) } } };
           }
-        }
-        if (moved) books.push([topic, items]);
+          return plan;
+        });
+        if (moved) books.push([topic, nextItems]);
       }
       if (books.length) save(books, [...affected]);
       else if (affected.size) ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
@@ -961,7 +1198,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const plan: Plan = { id: newId('plan'), title, from: sourceOf(args, caller), state: 'later', trail: [{ at: Date.now(), by: who(caller), what: 'noted' }] };
         if (hasConsoleTarget(args.acceptance)) syncConsoleVersion();
         if (args.acceptance?.length) plan.acceptance = withAcceptance([], args.acceptance, () => newId('acc'), running).items;
-        if (args.statement?.trim()) plan.statement = checkedStatement(args.statement);
+        if (args.doc?.resource) evictDocResource(args.doc.resource);
+        if (args.statement?.trim()) {
+          plan.statement = checkedStatement(args.statement);
+          evictDocResource(plan.statement);
+        }
         editDetails(plan, args);
         if (args.resumeAt?.trim() && !plan.suspended) throw new HttpError(400, '恢复时间只能配合暂挂的未了结规划使用');
         editPrerequisites(plan, args);
@@ -979,6 +1220,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       },
       text: (plan: View) => `记下了：「${plan.title}」，编号 ${plan.id}，在主题「${plan.topic}」里。`,
     });
+    let progressTracker: ProgressTracker | undefined;
+    const signalsForView = (home: Topic, plan: Plan, viewer: string, read?: ReturnType<typeof planProgress>) => {
+      if (planArchived(topics, home, plan)) return undefined;
+      if (read) return read(plan).signals;
+      return progressTracker?.signalsFor(plan);
+    };
     op({
       name: 'plans.list',
       about: '所有主题的规划：每条的标题、状态、记在哪个主题、出处、在哪做。不带参数是还没了结的（记着的和在做的）。',
@@ -986,18 +1233,29 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         topic: { type: 'string', description: '只要这个主题提的和在这个主题里做的' },
         state: { type: 'string', enum: Object.keys(LABEL), description: 'later 记着 / doing 在做 / done 做完 / dropped 不做了' },
         closed: { type: 'boolean', description: 'true：做完的和不做了的也要' },
+        summary: { type: 'boolean', description: 'true：仅返回看板摘要字段（精简经过、省去详细正文），展开或编辑时按单条接口读全文' },
       }),
       output: array(planOutput), sdk: true,
       http: ['GET', '/api/plans'], agent: true, tool: { server: 'plans', name: 'plan_list', plugin: 'plans', eager: true },
-      run({ topic, state, closed }: { topic?: string; state?: Plan['state']; closed?: boolean }, caller) {
-        let all = everywhere();
-        if (all.some(({ plan }) => OPEN.includes(plan.state) && hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) {
-          all = everywhere();
+      run({ topic, state, closed, summary }: { topic?: string; state?: Plan['state']; closed?: boolean; summary?: boolean }, caller) {
+        const viewer = who(caller);
+        const useTracker = viewer === OWNER_ID && !!progressTracker;
+        if (useTracker) progressTracker!.flush();
+        const needClosed = !!closed || (state !== undefined && !OPEN.includes(state));
+        const pool = topic ? ledger.forTopic(topic) : needClosed ? ledger.all() : ledger.openEntries();
+        const filtered = pool
+          .filter(({ topic: home, plan }) => (!topic || home.id === topic || plan.at === topic)
+            && (state ? plan.state === state : closed || OPEN.includes(plan.state)))
+          .sort((a, b) => order(a.plan, b.plan));
+        let read: ReturnType<typeof planProgress> | undefined;
+        if (!useTracker || !progressTracker!.initialized()) {
+          const openPlans = filtered
+            .filter(({ topic: home, plan }) => OPEN.includes(plan.state) && !planArchived(topics, home, plan))
+            .map(({ plan }) => plan);
+          read = planProgress(ctx.runtime, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
         }
-        const read = planProgress(ctx.runtime, all.map(({ plan }) => plan), attentionMs, Date.now(), who(caller));
-        return all.filter(({ topic: home, plan }) => (!topic || home.id === topic || plan.at === topic) && (state ? plan.state === state : closed || OPEN.includes(plan.state)))
-          .sort((a, b) => order(a.plan, b.plan))
-          .map(({ topic: home, plan }) => view(home, plan, planArchived(topics, home, plan) ? undefined : read(plan).signals, who(caller)));
+        const opts = summary ? { summary: true } : undefined;
+        return filtered.map(({ topic: home, plan }) => view(home, plan, signalsForView(home, plan, viewer, read), viewer, opts));
       },
       text(list: View[]) {
         const groups = new Map<string, View[]>();
@@ -1025,6 +1283,28 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           `「${plans[0]!.topic}」（${topicId}）`,
           ...plans.map(describe),
         ].join('\n')).join('\n\n') || '（没有）';
+      },
+    });
+    op({
+      name: 'plans.get',
+      about: '按编号读取单条规划的完整信息（含完整经过、详细正文与验收清单）。',
+      input: object({ id: { type: 'string', description: '规划的编号（plan_…）' } }, ['id']),
+      output: planOutput, sdk: true,
+      http: ['GET', '/api/plans/:id'],
+      run({ id }: { id: string }, caller) {
+        const viewer = who(caller);
+        const useTracker = viewer === OWNER_ID && !!progressTracker;
+        if (useTracker) progressTracker!.flush();
+        const { topic: home, plan } = find(id);
+        let signals: PlanSignals | undefined;
+        if (!planArchived(topics, home, plan)) {
+          if (useTracker && progressTracker!.initialized()) {
+            signals = progressTracker!.signalsFor(plan);
+          } else if (OPEN.includes(plan.state)) {
+            signals = planProgress(ctx.runtime, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() })(plan).signals;
+          }
+        }
+        return view(home, plan, signals, viewer);
       },
     });
     op({
@@ -1074,8 +1354,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           }
         }
         if (args.statement !== undefined) {
-          if (args.statement.trim()) next.statement = checkedStatement(args.statement);
-          else delete next.statement;
+          if (args.statement.trim()) {
+            next.statement = checkedStatement(args.statement);
+            evictDocResource(next.statement);
+          } else delete next.statement;
         }
         if (args.check) {
           if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要重新验收，先改回记着或在做');
@@ -1100,8 +1382,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         if (args.doc !== undefined) {
           next.from = { ...next.from };
-          if (args.doc) next.from.doc = checkedDoc(args.doc);
-          else delete next.from.doc;
+          if (args.doc) {
+            next.from.doc = checkedDoc(args.doc);
+            evictDocResource(next.from.doc.resource);
+          } else delete next.from.doc;
           if (!next.from.message && !next.from.doc) throw new HttpError(400, '规划需要有消息或文档出处');
         }
         const title = args.title?.trim();
@@ -1281,11 +1565,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     // Each turn of a member on a plan it follows here lists the acceptance items not passed yet.
     ctx.hook('turn.init', ({ topicId, member, append }) => {
       if (append) return undefined;
-      const activePlans = () => [...(placesByBook ?? locateBooks())].flatMap(([id, places]) => {
-        const home = places.has(topicId) ? topics.get(id) : undefined;
-        if (!home || home.archivedAt !== null) return [];
-        return bookOf(home).filter((plan) => plan.state === 'doing' && plan.at === topicId && !plan.suspended && assigneeOf(ctx.runtime, plan) === member.id);
-      });
+      const activePlans = () => ledger.forTopic(topicId)
+        .filter(({ topic: home, plan }) => home.archivedAt === null && plan.state === 'doing' && plan.at === topicId && !plan.suspended && assigneeOf(ctx.runtime, plan) === member.id)
+        .map(({ plan }) => plan);
       let mine = activePlans();
       if (mine.some((plan) => hasConsoleTarget(plan.acceptance)) && syncConsoleVersion()) mine = activePlans();
       const lines = mine.flatMap((plan) => {
@@ -1311,11 +1593,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           fallbackText: seen.messageSource?.url || seen.documentSource?.url ? '' : (seen.documentSource?.label ?? ''),
         };
       };
-      const mine = [...(placesByBook ?? locateBooks())].flatMap(([id, places]) => {
-        if (!places.has(topicId)) return [];
-        const home = topics.get(id)!;
-        return bookOf(home).filter((plan) => id === topicId || plan.at === topicId).map((plan) => ({ topic: home, plan }));
-      }).sort((a, b) => order(a.plan, b.plan));
+      const mine = ledger.forTopic(topicId).sort((a, b) => order(a.plan, b.plan));
       const open = mine.filter(({ plan }) => OPEN.includes(plan.state));
       const closed = mine.filter(({ plan }) => !OPEN.includes(plan.state));
       return {
@@ -1337,7 +1615,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     });
     ctx.hook('memory.sources', () => ({
       event: 'plans.changed' as const,
-      topics: () => new Set([...locateBooks().values()].flatMap((ids) => [...ids])),
+      topics: () => ledger.allPlaces(),
       docs(topicId: string) {
         const entries = entriesFor(topicId);
         if (!entries) return [];
@@ -1381,7 +1659,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const autoWake = () => {
       clearTimeout(autoClock);
       // Only plans still waiting for their turn keep a retry: a plan held, started, closed, archived or gone leaves the queue.
-      const waiting = new Set(everywhere().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
+      const waiting = new Set(ledger.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
         && plan.state === 'later' && !plan.suspended && plan.dispatch
         && !dispatchTargetArchived(topics, topic, plan.dispatch)).map(({ plan }) => plan.id));
       for (const id of autoFailed.keys()) if (!waiting.has(id)) autoFailed.delete(id);
@@ -1403,7 +1681,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (nowEnabled) enabledAgents.add(id);
       else enabledAgents.delete(id);
       if (!hostHome.checkOnly && reenabled) {
-        for (const { topic, plan } of everywhere()) {
+        for (const { topic, plan } of ledger.openEntries()) {
           if (planArchived(topics, topic, plan) || plan.state !== 'doing' || plan.suspended || plan.waiting?.on !== id || plan.reminder !== undefined) continue;
           void handleWaitingWake(plan.id, 'enabled');
         }
@@ -1431,14 +1709,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const autoCheck = (id: string): { turn: AutoTurn } | { hold: AutoHold } | undefined => {
       const rules = autoStart();
       if (autoStopped || !rules.on) return undefined;
-      const all = everywhere();
-      const found = all.find(({ plan }) => plan.id === id);
+      const found = ledger.get(id);
       if (!found) return undefined;
       const { topic: home, plan } = found;
       if (planArchived(topics, home, plan) || plan.state !== 'later' || plan.suspended || !plan.dispatch || dispatchTargetArchived(topics, home, plan.dispatch)) return undefined;
       if (receiptOf(plan)) return undefined;
       const refs = planRefs(plan.dependencies ?? '');
-      const done = new Set(all.filter((item) => item.plan.state === 'done').map((item) => item.plan.id));
+      const done = ledger.doneIds();
       if (refs.some((ref) => !done.has(ref))) return undefined;
       const at = parseIsoTime(plan.when);
       if (at !== undefined && at > Date.now()) return undefined;
@@ -1453,8 +1730,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!member || member.kind !== 'agent' || !member.enabled) return { hold: { reason: 'unavailable', ...(memberId ? { member: memberId } : {}) } };
       if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').memberIssue(member.id, OWNER_ID)) return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
-      const working = all.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
-        + receipts().filter((item) => item.step?.assignee === member.id && all.some(({ plan: p }) => p.id === item.plan && p.state !== 'doing')).length;
+      const open = ledger.openEntries();
+      const working = open.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
+        + receipts().filter((item) => {
+          if (item.step?.assignee !== member.id) return false;
+          const hit = ledger.get(item.plan);
+          return !!hit && hit.plan.state !== 'doing';
+        }).length;
       if (working >= rules.perMember) return { hold: { reason: 'busy', member: member.id } };
       return { turn: { home, plan, memberId: member.id, rule: refs.length ? 'ready' as const : 'due' as const, quotaPercent: rules.quotaPercent } };
     };
@@ -1497,7 +1779,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       pendingWaitQuota.add(token);
       void quotaStatus(memberId, autoStart().quotaPercent).then((status) => {
         if (autoStopped || !status.limited || !status.retryAt) return;
-        const found = everywhere().find(({ plan }) => plan.id === planId);
+        const found = ledger.get(planId);
         if (!found) return;
         const { topic: home, plan } = found;
         if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting) return;
@@ -1518,7 +1800,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     function returnUndelivered(planId: string, { fact, step }: BlockedWait) {
       const receipt = a2a.returnBlockedHandoff(fact.id, step.by);
       if (!receipt) return;
-      const current = everywhere().find(({ plan }) => plan.id === planId);
+      const current = ledger.get(planId);
       if (!current || current.plan.suspended || current.plan.waiting?.since !== step.at || current.plan.waiting.on !== step.waitingOn) return;
       const assignee = assigneeOf(ctx.runtime, current.plan);
       const returned = assignee && messages.forMember(assignee).get(receipt.messageId);
@@ -1574,7 +1856,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (autoStopped || handlingWait.has(planId)) return;
       handlingWait.add(planId);
       try {
-        const initial = everywhere().find(({ plan }) => plan.id === planId);
+        const initial = ledger.get(planId);
         if (!initial) return;
         const { topic: initialHome, plan: snap } = initial;
         if (planArchived(topics, initialHome, snap) || snap.state !== 'doing' || snap.suspended || !snap.waiting || !snap.at) return;
@@ -1583,7 +1865,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (deliveryPlace(snap, on)) {
           const status = await quotaStatus(on, autoStart().quotaPercent);
           if (autoStopped) return;
-          const fresh = everywhere().find(({ plan }) => plan.id === planId);
+          const fresh = ledger.get(planId);
           if (!fresh) return;
           const { topic: home, plan } = fresh;
           if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
@@ -1605,7 +1887,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           } else {
             const place = deliveryPlace(plan, on);
             if (place) {
-              if (evidence && planProgress(ctx.runtime, [plan], attentionMs, Date.now(), on)(plan).answered) {
+              if (evidence && planProgress(ctx.runtime, [plan], attentionMs, Date.now(), on, { doneIds: ledger.doneIds() })(plan).answered) {
                 blockedWaits.resolve(evidence);
                 return;
               }
@@ -1616,7 +1898,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           }
         }
         if (mode === 'enabled') return;
-        const fresh = everywhere().find(({ plan }) => plan.id === planId);
+        const fresh = ledger.get(planId);
         if (!fresh) return;
         const { topic: home, plan } = fresh;
         if (planArchived(topics, home, plan) || plan.state !== 'doing' || plan.suspended || !plan.waiting || plan.waiting.on !== on || plan.waiting.since !== since || plan.waiting.until !== until || !plan.at) return;
@@ -1660,7 +1942,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     }
     const resumeHeld = (planId: string) => {
-      const fresh = everywhere().find(({ plan }) => plan.id === planId);
+      const fresh = ledger.get(planId);
       if (!fresh) return;
       const { topic: home, plan } = fresh;
       if (planArchived(topics, home, plan) || !plan.suspended || !plan.resumeAt) return;
@@ -1698,11 +1980,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       try {
         do {
           autoAgain = false;
-          const ids = everywhere().filter(({ plan }) => plan.state === 'later' && plan.dispatch && !plan.suspended)
+          const ids = ledger.openEntries().filter(({ plan }) => plan.state === 'later' && plan.dispatch && !plan.suspended)
             .sort((a, b) => a.plan.trail[0]!.at - b.plan.trail[0]!.at).map(({ plan }) => plan.id);
           // Handoffs that went out but were not recorded: record them first, whoever started them.
           for (const receipt of receipts()) {
-            const current = everywhere().find(({ plan }) => plan.id === receipt.plan);
+            const current = ledger.get(receipt.plan);
             if (!current) { dropReceipt(receipt.plan); continue; }
             try {
               const sent = pendingStart(current.plan);
@@ -1788,7 +2070,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     // back to pending. Checked once the running versions are read, and again whenever a plugin changes.
     function resetStale() {
       const books: [Topic, Plan[]][] = [];
-      for (const topic of topics.list()) {
+      for (const topicId of ledger.bookIds()) {
+        const topic = topics.get(topicId);
+        if (!topic || topic.deletedAt !== null) continue;
         let changed = false;
         const items = bookOf(topic).map((plan) => {
           if (plan.state === 'done' || plan.state === 'dropped') return plan;
@@ -1816,7 +2100,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (cardsStopped) return;
           resetStale();
           versionsRead = true;
-          queueAcceptanceCards((placesByBook ?? locateBooks()).keys());
+          queueAcceptanceCards(ledger.bookIds());
         });
         return reading;
       };
@@ -1881,7 +2165,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
       });
     }
-    if (!hostHome.checkOnly) watchPlanProgress(ctx, sender, everywhere, planLink, attentionMs, {
+    if (!hostHome.checkOnly) progressTracker = watchPlanProgress(ctx, sender, ledger, planLink, attentionMs, {
       ready() { void startReady(); },
       resume(_home, plan) { resumeHeld(plan.id); },
       waitDue(_home, plan) { void handleWaitingWake(plan.id, 'due'); },
