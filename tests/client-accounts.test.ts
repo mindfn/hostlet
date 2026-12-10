@@ -294,18 +294,20 @@ test('a conflicting concurrent create is rejected without touching the successfu
       ],
     },
   }));
-  const create = (name: string) => entry.invoke('keys.account_add', { adapter: 'slow-init', name, id: 'account_same1', method: 'token', token: 'secret-1' });
-  const results = await Promise.allSettled([create('A'), create('B')]);
-  const fulfilled = results.filter((result) => result.status === 'fulfilled');
-  const rejected = results.filter((result) => result.status === 'rejected');
-  assert.equal(fulfilled.length, 1, 'exactly one create wins the id');
-  assert.equal(rejected.length, 1, 'the conflicting create is rejected');
-  const winner = fulfilled[0]!.value as { id: string; dir: string };
+  const post = (name: string, token: string) => fetch(h.host.url + '/api/keys/accounts', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ adapter: 'slow-init', name, id: 'account_same1', method: 'token', token }),
+  });
+  const [first, second] = await Promise.all([post('A', 'token-a'), post('B', 'token-b')]);
+  assert.deepEqual([first.status, second.status].sort((a, b) => a - b), [200, 409], 'one create succeeds and the conflicting one is 409');
+  const winnerToken = first.status === 200 ? 'token-a' : 'token-b';
+  const secrets = JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8')) as Record<string, string>;
+  assert.equal(secrets['account_same1'], winnerToken, 'the stored token is the one from the winning request');
   const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; dir: string; loggedIn: boolean }[];
   const kept = listed.find((item) => item.id === 'account_same1');
   assert.ok(kept, 'the winner registration stays');
   assert.equal(kept!.loggedIn, true, 'the winner token is not cleared by the rejected request');
-  assert.ok(existsSync(winner.dir), 'the rejected request does not remove the winner directory');
+  assert.ok(existsSync(kept!.dir), 'the rejected request does not remove the winner directory');
 });
 
 test('reloading the keys plugin waits for an accepted account creation', async (t) => {
