@@ -65,9 +65,12 @@ function parsePlanCredential(stdout: string): { signedIn: boolean; credentialId?
     const { type, id, name } = connection as { type: string; id?: unknown; name?: unknown };
     if (type === 'credential') {
       if (typeof id !== 'string' || !id) throw new Error('OpenCode 凭据缺少 ID');
+      if (credentialId !== undefined) throw new Error('OpenCode 有多条凭据，无法唯一确定注销对象');
       credentialId = id;
-    } else if (type === 'env' && (typeof name !== 'string' || !name)) {
-      throw new Error('OpenCode 环境连接缺少变量名');
+    } else if (type === 'env') {
+      if (typeof name !== 'string' || !name) throw new Error('OpenCode 环境连接缺少变量名');
+    } else {
+      throw new Error('OpenCode auth list 含无法识别的连接类型');
     }
   }
   return credentialId ? { signedIn: true, credentialId } : { signedIn: false };

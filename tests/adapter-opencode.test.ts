@@ -20,4 +20,8 @@ test('the plan sign-in reads only a well-formed auth list', () => {
   assert.throws(() => planSignedIn(list([{}])), /无效连接/);
   assert.throws(() => planSignedIn(list([{ type: 'credential' }])), /缺少 ID/);
   assert.throws(() => planSignedIn(list([{ type: 'env' }])), /缺少变量名/);
+  // An unknown connection type, or more than one credential, leaves no unique target: unknown, not signed out.
+  assert.throws(() => planSignedIn(list([{ type: 'wellknown', name: 'x' }])), /无法识别的连接类型/);
+  assert.throws(() => planSignedIn(list([{ type: 'credential', id: 'a' }, { type: 'credential', id: 'b' }])), /无法唯一确定/);
+  assert.equal(planSignedIn(list([{ type: 'env', name: 'GOOGLE_KEY' }, { type: 'credential', id: 'only' }])), true);
 });

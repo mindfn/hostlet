@@ -280,6 +280,31 @@ test('concurrent account creation keeps both registrations', async (t) => {
   assert.equal(listed.filter((item) => item.adapter === 'slow-init').length, 2);
 });
 
+test('a conflicting concurrent create is rejected without touching the successful account', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('slow-init', {
+    ...echo, account: {
+      env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  const results = await Promise.allSettled([
+    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'A', id: 'account_same1' }),
+    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'B', id: 'account_same1' }),
+  ]);
+  const fulfilled = results.filter((result) => result.status === 'fulfilled');
+  const rejected = results.filter((result) => result.status === 'rejected');
+  assert.equal(fulfilled.length, 1, 'exactly one create wins the id');
+  assert.equal(rejected.length, 1, 'the conflicting create is rejected');
+  const winner = fulfilled[0]!.value as { id: string; dir: string };
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string }[];
+  assert.ok(listed.some((item) => item.id === 'account_same1'));
+  assert.ok(existsSync(winner.dir), 'the rejected request does not remove the winner directory');
+});
+
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());

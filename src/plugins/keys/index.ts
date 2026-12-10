@@ -155,6 +155,13 @@ export default function keysPlugin(home: Home): Plugin {
       const changing = new Set<string>();
       /** Accounts whose directory Storage is cleaning: a turn that needs one waits until it is done. */
       const cleaning = new Map<string, Promise<void>>();
+      /** Account creation runs one at a time: checking the id and directory and then registering must not interleave. */
+      let creating: Promise<unknown> = Promise.resolve();
+      function serialCreation<T>(work: () => Promise<T>): Promise<T> {
+        const run = creating.then(work, work);
+        creating = run.then(() => {}, () => {});
+        return run;
+      }
       async function change<T>(id: string, work: () => Promise<T>): Promise<T> {
         if (changing.has(id) || cleaning.has(id)) throw new HttpError(409, '这个账号正在处理另一项操作');
         changing.add(id);
@@ -266,49 +273,51 @@ export default function keysPlugin(home: Home): Plugin {
         }, ['adapter']),
         http: ['POST', '/api/keys/accounts'], localPage: true,
         async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, token }) {
-          const probe: Account = { id, name: '', adapter };
-          const client = clientOf(probe);
-          const methods = client.methods;
-          if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
-          const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
-          if (!method) {
-            if (methodId === 'token') throw new HttpError(409, `${adapter} 不支持订阅 Token 账号`);
-            throw new HttpError(400, '请选择登录方式');
-          }
-          const account: Account = { id, name: (name ?? '').trim() || `${adapterTitle(adapter)} · ${method.name}`, adapter, method: method.id };
-          if (!/^account_[a-z0-9]{1,40}$/.test(id)) throw new HttpError(400, '账号编号无效');
-          const secret = method.token ? (token ?? '').trim() : '';
-          if (method.token && !secret) throw new HttpError(400, '请填写订阅 Token');
-          const all = list();
-          if (all.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
-          const outcome = directories.create(account, requested, all.filter((item) => 'adapter' in item));
-          const rollback = () => {
-            if (outcome.created) rmSync(dir(account), { recursive: true, force: true });
-            else {
-              // A pre-existing empty directory stays: drop what initialization wrote and restore its original mode.
-              for (const entry of readdirSync(dir(account))) rmSync(join(dir(account), entry), { recursive: true, force: true });
-              if (outcome.mode !== undefined) chmodSync(dir(account), outcome.mode);
+          return serialCreation(async () => {
+            const probe: Account = { id, name: '', adapter };
+            const client = clientOf(probe);
+            const methods = client.methods;
+            if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
+            const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
+            if (!method) {
+              if (methodId === 'token') throw new HttpError(409, `${adapter} 不支持订阅 Token 账号`);
+              throw new HttpError(400, '请选择登录方式');
             }
-            clearSecret(account.id);
-          };
-          try {
-            // A client that needs its own database first (e.g. opencode) must succeed before the account is registered.
-            await client.env(dir(account));
-          } catch (error) {
-            rollback();
-            throw new HttpError(409, `账号目录初始化失败：${errorText(error)}`);
-          }
-          try {
-            if (method.token) writeSecrets({ ...secrets(), [account.id]: secret });
-            // Re-read after the await so a concurrent create is not overwritten; the read and write stay in one tick.
-            const current = list();
-            if (current.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
-            writeJson(listFile, [...current, account]);
-          } catch (error) {
-            rollback();
-            throw error;
-          }
-          return await publicItem(account);
+            const account: Account = { id, name: (name ?? '').trim() || `${adapterTitle(adapter)} · ${method.name}`, adapter, method: method.id };
+            if (!/^account_[a-z0-9]{1,40}$/.test(id)) throw new HttpError(400, '账号编号无效');
+            const secret = method.token ? (token ?? '').trim() : '';
+            if (method.token && !secret) throw new HttpError(400, '请填写订阅 Token');
+            const all = list();
+            if (all.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
+            const outcome = directories.create(account, requested, all.filter((item) => 'adapter' in item));
+            const rollback = () => {
+              if (outcome.created) rmSync(dir(account), { recursive: true, force: true });
+              else {
+                // A pre-existing empty directory stays: drop what initialization wrote and restore its original mode.
+                for (const entry of readdirSync(dir(account))) rmSync(join(dir(account), entry), { recursive: true, force: true });
+                if (outcome.mode !== undefined) chmodSync(dir(account), outcome.mode);
+              }
+              clearSecret(account.id);
+            };
+            try {
+              // A client that needs its own database first (e.g. opencode) must succeed before the account is registered.
+              await client.env(dir(account));
+            } catch (error) {
+              rollback();
+              throw new HttpError(409, `账号目录初始化失败：${errorText(error)}`);
+            }
+            try {
+              // Re-read against the latest registrations before touching the secret or the list.
+              const current = list();
+              if (current.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
+              if (method.token) writeSecrets({ ...secrets(), [account.id]: secret });
+              writeJson(listFile, [...current, account]);
+            } catch (error) {
+              rollback();
+              throw error;
+            }
+            return await publicItem(account);
+          });
         },
       }));
       ctx.effect(entry.op({
