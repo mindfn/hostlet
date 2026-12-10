@@ -774,6 +774,8 @@ export interface ResourceProtection {
   /** Holds a Git checkout below it, so cleanup splits it instead of removing it whole. */
   gitDescendant: boolean;
 }
+/** The recorded keep marks on one resource, without the Git checkout checks: see `storage.topicResources.marks`. */
+export type ResourceMarks = Pick<ResourceProtection, 'retained' | 'pinned' | 'mounted' | 'protectedDescendant'>;
 export interface TopicCleanupEntry {
   topicId: string;
   resource: ResourceRef;
@@ -838,6 +840,11 @@ declare module '../runtime/runtime.ts' {
       clean(topicId: string, entries: readonly { resource: string; version: string }[]): Promise<TopicCleanupEntry[]>;
       /** Why cleanup keeps (or splits) one topic resource, judged by the same rules cleanup uses. Undefined outside a live topic. */
       protection(topicId: string, resource: string): Promise<ResourceProtection | undefined>;
+      /**
+       * The recorded keep marks on one topic resource (kept, pinned, mounted, or any of those below it), read
+       * synchronously so a caller can check and act without yielding. Undefined outside a live topic.
+       */
+      marks(topicId: string, resource: string): ResourceMarks | undefined;
     };
     works: {
       list(topic: Topic): Work[];

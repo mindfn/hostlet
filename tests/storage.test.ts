@@ -433,6 +433,19 @@ test('Git checkouts in a topic are never cleanup units, whole or by item, and pr
   assert.equal((await protection('tmp/sub/keep.txt'))?.retained, true);
   assert.equal((await protection('tmp/sub'))?.protectedDescendant, true);
   assert.equal((await scan()).items.some(({ path }) => path === 'tmp/sub/keep.txt'), false);
+  // The synchronous marks read agrees, and sees a mark the moment it is saved, including one on a parent.
+  const marks = (path: string) => resources.marks(topic.id, topicPathResource(topic.id, path));
+  for (const path of ['tmp/sub/keep.txt', 'tmp/sub', 'tmp/wt']) {
+    const { gitSelf: _self, gitDescendant: _below, ...same } = (await protection(path))!;
+    assert.deepEqual(marks(path), same, path);
+  }
+  assert.equal(marks('tmp/sub')?.protectedDescendant, true);
+  assert.equal((await fetch(`${url}/api/topics/${topic.id}/files/retention`, json('PUT', { resource: topicPathResource(topic.id, 'tmp'), on: true }))).status, 200);
+  assert.equal(marks('tmp/wt')?.retained, true);
+  assert.equal(marks('tmp/missing/anything')?.retained, true, 'marks are read from the record, the path need not exist');
+  assert.equal((await fetch(`${url}/api/topics/${topic.id}/files/retention`, json('PUT', { resource: topicPathResource(topic.id, 'tmp'), on: false }))).status, 200);
+  assert.equal(marks('tmp/wt')?.retained, false);
+  assert.equal(resources.marks('top_missing', 'res:topic/top_missing/tmp'), undefined);
   // A tracked folder in a clean worktree that holds its own repository: the worktree reports both.
   const inner = join(top, 'vendor/lib');
   mkdirSync(inner, { recursive: true });

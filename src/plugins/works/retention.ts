@@ -1,8 +1,8 @@
 import { lstat, readdir, realpath, rm, unlink } from 'node:fs/promises';
-import type { Dirent, Stats } from 'node:fs';
+import { realpathSync, type Dirent, type Stats } from 'node:fs';
 import { dirname, extname, join } from 'node:path';
 import { dirVersion, fileVersion, measureTree, parseResource, resourceWithin, topicPathResource } from 'hostlet/sdk';
-import type { ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
+import type { ResourceMarks, ResourceProtection, ResourceRetention, ResourceRef, StorageCategory, Topic, TopicCleanupEntry, TopicResourceZone } from 'hostlet/sdk';
 import { relativeFile } from './resource.ts';
 
 /** The topic folders with a meaning of their own. Anything else at the topic root nobody declared is `other`. */
@@ -295,6 +295,30 @@ export async function removeVerifiedTarget(
 }
 
 /** The keep rules for one resource of a live topic, judged as cleanup judges them. */
+/**
+ * The keep marks on one topic resource, read synchronously from what is recorded now: kept, pinned, mounted, or holding
+ * any of those below it. For a caller that must decide and act without yielding (removing a folder right after).
+ * Undefined outside a live topic or a path outside it. Says nothing about Git checkouts; `resourceProtection` does.
+ */
+export function resourceMarks(topic: Topic, resource: string, policy: Pick<Policy, 'marks' | 'mounted'>): ResourceMarks | undefined {
+  if (topic.deletedAt !== null || topic.archivedAt !== null) return;
+  const parsed = parseResource(resource);
+  if (parsed?.kind !== 'topic' || parsed.topicId !== topic.id) return;
+  const address = topicPathResource(topic.id, parsed.path);
+  let base: string;
+  try { base = realpathSync.native(topic.dir); } catch { return; }
+  const file = parsed.path ? join(base, parsed.path) : base;
+  if (relativeFile(base, file) === undefined) return;
+  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+  const { retained = [], pinned } = policy.marks;
+  return {
+    retained: retained.some((root) => resourceWithin(address, root as ResourceRef)),
+    pinned: pinned.includes(address),
+    mounted: mounted.some((root) => relativeFile(root, file) !== undefined),
+    protectedDescendant: hasProtectedDescendant(address, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
+  };
+}
+
 export async function resourceProtection(
   topic: Topic, resource: string, policy: Pick<Policy, 'marks' | 'mounted'>,
 ): Promise<ResourceProtection | undefined> {
