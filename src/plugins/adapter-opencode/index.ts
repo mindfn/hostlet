@@ -80,8 +80,10 @@ export function opencodeAdapterPlugin(home: Home) {
         try {
           ({ stdout: raw } = await runOpencode('opencode', ['models', '--verbose'], options));
         } catch (error) {
-          const text = `${(error as { stderr?: unknown }).stderr ?? ''}\n${(error as { stdout?: unknown }).stdout ?? ''}\n${(error as Error).message ?? ''}`;
-          if (!/unrecognized flag|unknown (argument|option)|--verbose/i.test(text)) throw error;
+          // Only the client's own rejection of `--verbose` means "no windows". Do not look at the exec error message,
+          // which repeats the command line and would make any other failure look like the flag being unknown.
+          const text = `${(error as { stderr?: unknown }).stderr ?? ''}\n${(error as { stdout?: unknown }).stdout ?? ''}`;
+          if (!/unrecognized flag[^\n]*--verbose|unknown (?:argument|option)[^\n]*--verbose|unexpected argument[^\n]*--verbose/i.test(text)) throw error;
           return new Map<string, number | undefined>();
         }
         const entries = raw.split(/^(\S+\/\S+)\r?$/m);
@@ -99,19 +101,33 @@ export function opencodeAdapterPlugin(home: Home) {
       // stay untouched so the member's tools keep their usual git/gh environment.
       ...(planSignIn ? {
         account: {
-          env: (dir) => ({
-            XDG_DATA_HOME: join(dir, 'data'),
-            OPENCODE_DB: join(dir, 'data', 'opencode', 'opencode.db'),
-            OPENCODE_CONFIG_DIR: join(dir, 'config'),
-          }),
+          // The account directory holds only the client database. Prime it once with an isolated data dir so v2's
+          // legacy credential import reads nothing from the owner's data; after that the member runs with its real
+          // HOME/XDG and this database, so its tools keep their usual git/gh environment.
+          async env(dir) {
+            const db = join(dir, 'opencode.db');
+            if (!existsSync(db)) {
+              await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], {
+                cwd: dir, timeout: 30_000, encoding: 'utf8',
+                env: {
+                  ...process.env,
+                  OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_DB: db,
+                  XDG_DATA_HOME: join(dir, 'prime', 'data'), XDG_CONFIG_HOME: join(dir, 'prime', 'config'), XDG_CACHE_HOME: join(dir, 'prime', 'cache'),
+                },
+              }).catch(() => {});
+            }
+            return { OPENCODE_DB: db };
+          },
           methods: [{
             id: 'google-ai-plan', name: 'Google AI Ultra',
             async checkLogin(dir, env) {
-              if (!existsSync(join(dir, 'data', 'opencode', 'opencode.db'))) return false;
-              // A failed query throws, so the caller can tell "cannot check" from a confirmed signed-out state.
+              const db = join(dir, 'opencode.db');
+              if (!existsSync(db)) return false;
+              // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
               const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
                 { cwd: dir, env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' });
-              return planCredentialId(stdout) !== undefined;
+              const list = JSON.parse(stdout) as { id?: string; connections?: { type?: string; id?: string }[] }[];
+              return Array.isArray(list) && list.some((item) => item.id === 'google-ai-plan' && item.connections?.some((c) => c.type === 'credential'));
             },
             login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
             // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.

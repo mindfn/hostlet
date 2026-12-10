@@ -164,7 +164,42 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
   rmSync(empty.dir, { recursive: true });
   await entry.invoke('keys.remove', { id: empty.id });
   assert.equal(existsSync(empty.dir), false);
-  assert.ok(readFileSync(trace, 'utf8').endsWith('[false,false]\n'), 'logout also runs for an already signed-out profile');
+  assert.ok(!readFileSync(trace, 'utf8').includes('[false,false]'), 'a confirmed signed-out profile is removed without a logout');
+});
+
+test('a confirmed signed-out account is removed without logout, and an unknown state is reported', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const control = join(h.home, 'login-state');
+  const trace = join(h.home, 'logout-unknown-trace');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('flaky-login', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      checkLogin() {
+        const state = statSync(control, { throwIfNoEntry: false }) ? readFileSync(control, 'utf8').trim() : 'false';
+        if (state === 'throw') throw new Error('cannot read the login state');
+        return state === 'true';
+      },
+      login: [process.execPath],
+      logout: [process.execPath, '-e', `require('fs').appendFileSync(${JSON.stringify(trace)}, 'x')`],
+    },
+  }));
+  const unknown = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'Unknown' }) as { id: string };
+  writeFileSync(control, 'throw');
+  await assert.rejects(entry.invoke('keys.account_logout', { id: unknown.id }), /无法确认/);
+  await assert.rejects(entry.invoke('keys.remove', { id: unknown.id }), /无法确认/);
+  assert.equal(existsSync(trace), false);
+
+  writeFileSync(control, 'false');
+  await entry.invoke('keys.remove', { id: unknown.id });
+  assert.equal(existsSync(trace), false, 'a confirmed signed-out profile needs no logout');
+
+  const signedIn = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'SignedIn' }) as { id: string };
+  writeFileSync(control, 'true');
+  await entry.invoke('keys.remove', { id: signedIn.id });
+  assert.equal(readFileSync(trace, 'utf8'), 'x', 'a signed-in profile logs out before removal');
 });
 
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {

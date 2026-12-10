@@ -418,7 +418,9 @@ export default function keysPlugin(home: Home): Plugin {
               const client = clientOf(item);
               const method = methodOf(item, client);
               await terminals.get(id)?.close();
-              if (method.logout) {
+              const signedIn = await accountSignedIn(item, client, directory);
+              if (signedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
+              if (method.logout && signedIn) {
                 const token = method.token ? secrets()[id] : undefined;
                 const env = method.token && token ? await method.token.env(directory, token) : await client.env(directory);
                 removalDirectory(item, directory);
