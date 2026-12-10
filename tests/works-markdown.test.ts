@@ -203,7 +203,7 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const { root } = markdown([
     `详见（#chat-top_alpha）、#chat-top_alpha/msg_beta、#plans/plan_gamma、#riga/item-9，以及 ${topicDoc}、${refDoc}、${workDoc}。`,
     '外链 (https://example.test/a_(b)?x=1&y=2). 以及 [自定义 #chat-top_alpha](https://example.test/custom)。',
-    '字面量：`#chat-top_alpha` `res:topic/top_docs/summary.md` `https://example.test/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_docs/../secret.md、res:other/top_docs/a.md。',
+    '字面量：`见 #chat-top_alpha` `res:topic/<id>/summary.md` `https://example.test/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_docs/../secret.md、res:other/top_docs/a.md。',
   ].join('\n\n'), undefined, true, pdlIndex);
 
   const links = root.find('a');
@@ -230,8 +230,8 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   const p1Text = root.find('p')[1]!.children.filter((c) => typeof c === 'string').join('');
   assert.equal(p1Text, '外链 (). 以及 。');
   assert.deepEqual(root.find('code').map((c) => c.textContent), [
-    '#chat-top_alpha',
-    'res:topic/top_docs/summary.md',
+    '见 #chat-top_alpha',
+    'res:topic/<id>/summary.md',
     'https://example.test/code',
   ]);
   const p2Text = root.find('p')[2]!.children.filter((c) => typeof c === 'string').join('');
@@ -381,4 +381,107 @@ test('Markdown auto-links bare canonical references and external URLs while keep
   assert.equal(dsMsgs.length, 1);
   const dsHref = (dsMsgs[0] as { href: string }).href;
   assert.deepEqual(JSON.parse(decodeURIComponent(dsHref.split('?source=')[1]!)), { resource: 'res:dataset/top_docs/ds_9' });
+});
+
+
+test('Markdown viewer links only whole internal addresses in inline code', () => {
+  const pdlIndex = {
+    plans: { views: { plans: { route: 'plans', item: true } } },
+  };
+  const positive = [
+    '`#chat-top_alpha`',
+    '`#chat-top_alpha/msg_beta`',
+    '`#plans/plan_gamma`',
+    '`#member-owner`',
+    '`res:work/top_alpha/wrk_42`',
+    '`res:topic/top_alpha/artifacts/guide%20notes.md`',
+  ].join('\n\n');
+
+  const { root: standaloneRoot } = markdown(positive, undefined, true, pdlIndex);
+  const standaloneLinks = standaloneRoot.find('a');
+  assert.equal(standaloneLinks.length, 6);
+  assert.equal(standaloneLinks[0]!.href, '/#chat-top_alpha');
+  assert.equal(standaloneLinks[0]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha');
+  assert.equal(standaloneLinks[1]!.href, '/#chat-top_alpha/msg_beta');
+  assert.equal(standaloneLinks[1]!.find('span')[0]?.dataset.referenceLabel, 'chat-top_alpha/msg_beta');
+  assert.equal(standaloneLinks[2]!.href, '/#plans/plan_gamma');
+  assert.equal(standaloneLinks[2]!.find('span')[0]?.dataset.referenceLabel, 'plans/plan_gamma');
+  assert.equal(standaloneLinks[3]!.href, '/#member-owner');
+  assert.equal(standaloneLinks[3]!.find('span')[0]?.dataset.referenceLabel, 'member-owner');
+  assert.equal(standaloneLinks[4]!.find('span')[0]?.dataset.referenceLabel, 'res:work/top_alpha/wrk_42');
+  assert.deepEqual(Object.fromEntries(new URL(standaloneLinks[4]!.href, origin).searchParams), {
+    topic: 'top_alpha', resource: 'res:work/top_alpha/wrk_42',
+  });
+  assert.equal(standaloneLinks[5]!.textContent, 'artifacts/guide notes.md');
+  assert.deepEqual(Object.fromEntries(new URL(standaloneLinks[5]!.href, origin).searchParams), {
+    topic: 'top_alpha', resource: 'res:topic/top_alpha/artifacts/guide%20notes.md',
+  });
+  assert.equal(standaloneRoot.find('code').length, 0);
+
+  const { root: embeddedRoot, messages } = markdown(positive, undefined, false, pdlIndex);
+  const embeddedLinks = embeddedRoot.find('a');
+  assert.equal(embeddedLinks.length, 6);
+  assert.equal(embeddedLinks[1]!.href, '/#chat-top_alpha/msg_beta');
+  assert.equal(embeddedLinks[2]!.href, '/#plans/plan_gamma');
+  assert.equal(embeddedLinks[4]!.find('span')[0]?.dataset.referenceLabel, 'res:work/top_alpha/wrk_42');
+  assert.equal(embeddedLinks[5]!.textContent, 'artifacts/guide notes.md');
+  for (const link of embeddedLinks) {
+    let prevented = false;
+    link.onclick!({ preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+  }
+  assert.deepEqual(messages.slice(0, 4), [
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: '#chat-top_alpha' },
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: '#chat-top_alpha/msg_beta' },
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: '#plans/plan_gamma' },
+    { channel: 'hostlet-frame/v1', type: 'nav.open', topicId: 'top_reader', href: '#member-owner' },
+  ]);
+  assert.equal(messages.length, 6);
+  const workHref = (messages[4] as { href: string }).href;
+  assert.match(workHref, /^#chat-top_reader\?source=/);
+  assert.deepEqual(JSON.parse(decodeURIComponent(workHref.split('?source=')[1]!)), { resource: 'res:work/top_alpha/wrk_42' });
+  const docHref = (messages[5] as { href: string }).href;
+  assert.deepEqual(JSON.parse(decodeURIComponent(docHref.split('?source=')[1]!)), { resource: 'res:topic/top_alpha/artifacts/guide%20notes.md' });
+
+  const { root: explicitRoot } = markdown([
+    '[自拟](#chat-top_alpha/msg_beta)',
+    '[`#chat-top_alpha/msg_beta`](#chat-top_other/msg_other)',
+  ].join('\n\n'), undefined, true, pdlIndex);
+  const explicitLinks = explicitRoot.find('a');
+  assert.equal(explicitLinks.length, 2);
+  assert.equal(explicitLinks[0]!.href, '/#chat-top_alpha/msg_beta');
+  assert.deepEqual(explicitLinks[0]!.children, ['自拟']);
+  assert.equal(explicitLinks[0]!.find('span').length, 0);
+  assert.equal(explicitLinks[1]!.href, '/#chat-top_other/msg_other');
+  const nestedCodes = explicitLinks[1]!.find('code');
+  assert.equal(nestedCodes.length, 1);
+  assert.equal(nestedCodes[0]!.textContent, '#chat-top_alpha/msg_beta');
+  assert.equal(explicitLinks[1]!.find('span').length, 0);
+
+  const { root: literalRoot } = markdown([
+    '`#chat-<topic>/<message>`',
+    '`#plans/<plan>`',
+    '`#unknown/item`',
+    '`res:other/top_alpha/a.md`',
+    '`res:topic/top_alpha/artifacts/%2e%2e/secret.md`',
+    '`#chat-top_alpha/msg_beta extra`',
+    '`#chat-top_alpha/msg_beta.`',
+    '`https://example.test/a`',
+    '`prefix #chat-top_alpha/msg_beta`',
+    '``x`#chat-top_alpha/msg_beta`y``',
+  ].join('\n\n') + '\n\n```text\n`#chat-top_alpha/msg_beta`\n```', undefined, true, pdlIndex);
+  assert.equal(literalRoot.find('a').length, 0);
+  assert.deepEqual(literalRoot.find('code').map((node) => node.textContent), [
+    '#chat-<topic>/<message>',
+    '#plans/<plan>',
+    '#unknown/item',
+    'res:other/top_alpha/a.md',
+    'res:topic/top_alpha/artifacts/%2e%2e/secret.md',
+    '#chat-top_alpha/msg_beta extra',
+    '#chat-top_alpha/msg_beta.',
+    'https://example.test/a',
+    'prefix #chat-top_alpha/msg_beta',
+    'x`#chat-top_alpha/msg_beta`y',
+    '`#chat-top_alpha/msg_beta`',
+  ]);
 });

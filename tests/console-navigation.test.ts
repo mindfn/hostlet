@@ -11562,13 +11562,13 @@ test('Markdown delegates unrecognized schemes through MD_REF.link and opens cano
   `);
 
   const msgHtml = nav.run('mdHtml(' + JSON.stringify(
-    `已更新主题摘要和[研究文档](${researchDoc})开头的归属说明，另有[中文原文](${unencoded})、[引用笔记](${ref})、[产物条目](${work})与 \`${researchDoc}\`。`
+    `已更新主题摘要和[研究文档](${researchDoc})开头的归属说明，另有[中文原文](${unencoded})、[引用笔记](${ref})、[产物条目](${work})与 \`res:topic/<id>/summary.md\`。`
   ) + ')') as string;
   assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_here\?source=[^"]+" data-act="hlGo" data-a="chat-top_here\?source=[^"]+"[^>]* data-tip="artifacts\/sample-检索示例\.md">研究文档<\/a>/);
   assert.match(msgHtml, />中文原文<\/a>/);
   assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_here\?source=[^"]+" data-act="hlGo" data-a="chat-top_here\?source=[^"]+"[^>]* data-tip="guide\/索引\.md">引用笔记<\/a>/);
   assert.match(msgHtml, /<a class="pdl-inline-link" href="#chat-top_here\?source=[^"]+" data-act="hlGo" data-a="chat-top_here\?source=[^"]+"[^>]* data-tip="work_123">产物条目<\/a>/);
-  assert.match(msgHtml, /<code>res:topic\/top_research\/artifacts\/sample-%E6%A3%80%E7%B4%A2%E7%A4%BA%E4%BE%8B\.md<\/code>/);
+  assert.match(msgHtml, /<code>res:topic\/&lt;id&gt;\/summary\.md<\/code>/);
   assert.doesNotMatch(msgHtml.replace(/<code>[\s\S]*?<\/code>/g, '').replace(/<[^>]*>/g, ''), /res:topic|res:ref|res:work/);
 
   // Clicking the rendered res:topic link invokes hlOpenSelectionSource with the decoded canonical resource.
@@ -15520,7 +15520,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
     '详见（#chat-top_1）、#chat-top_1/msg_2、#plans/plan_3、#riga/abc-9、#plugins/github，以及 res:topic/top_1/artifacts/rfc-%E6%8E%A7%E5%88%B6%E5%8F%B0.md#L10、res:ref/ref_docs/guide/索引.md、res:work/top_1/wrk_42。',
     '加粗 **#chat-top_1** 与外链 (https://example.com/_a_(b)/@pollux?x=1&y=2). 以及 <https://example.org/angle> 和 **https://example.net/bold**。',
     '自定义 [控制台](#chat-top_1) [RFC 文档](res:topic/top_1/artifacts/rfc.md) [含 #chat-top_1 和 https://example.com](#plans/plan_3)。',
-    '字面量 `#chat-top_1` `#plans/plan_3` `res:topic/top_1/summary.md` `https://example.com/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_1/../secret.md、res:other/top_1/a.md。',
+    '字面量 `见 #chat-top_1` `#plans/<plan>` `res:topic/<id>/summary.md` `https://example.com/code`、普通 #标签、未注册 #unknown/x 与非法 res:topic/top_1/../secret.md、res:other/top_1/a.md。',
   ].join('\n'));
 
   assert.match(bare, /详见（<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*><span data-own="reference-label" data-reference-label="chat-top_1">查看引用<\/span><\/a>）、/);
@@ -15539,7 +15539,7 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
   assert.match(bare, /<a class="pdl-inline-link" href="#chat-top_1" data-act="hlGo" data-a="chat-top_1"[^>]*>控制台<\/a>/);
   assert.match(bare, />RFC 文档<\/a>/);
   assert.match(bare, /<a class="pdl-inline-link" href="#plans\/plan_3" data-act="hlGo" data-a="plans\/plan_3"[^>]*>含 #chat-top_1 和 https:\/\/example\.com<\/a>/, 'must not create nested links inside explicit link labels');
-  assert.match(bare, /<code>#chat-top_1<\/code> <code>#plans\/plan_3<\/code> <code>res:topic\/top_1\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>、普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_1\/\.\.\/secret\.md、res:other\/top_1\/a\.md。/);
+  assert.match(bare, /<code>见 #chat-top_1<\/code> <code>#plans\/&lt;plan&gt;<\/code> <code>res:topic\/&lt;id&gt;\/summary\.md<\/code> <code>https:\/\/example\.com\/code<\/code>、普通 #标签、未注册 #unknown\/x 与非法 res:topic\/top_1\/\.\.\/secret\.md、res:other\/top_1\/a\.md。/);
 
   // Removing a plugin route stops bare auto-linking for that route; registering a real plugin resource kind connects
   // Markdown rendering -> hlSelectionFromAddress -> lazy plugin load -> hlOpenSelectionSource -> plugin open() and teardown.
@@ -15797,4 +15797,88 @@ test('Markdown auto-links canonical bare references, resolves topic/work labels,
     afterRename: ['新主题名', '旧产物名', '别的主题'],
     afterTrash: ['查看引用', '查看引用', '别的主题'],
   });
+});
+
+
+test('Historical Markdown links only whole internal addresses in inline code', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/message.js');
+  mountConsolePlugin(nav, 'plans');
+  nav.run(`
+    defineI18n('zh', { host: { reference: { open: '查看引用' } } });
+    HL.topic = { id: 'top_here' };
+  `);
+  let serial = 0;
+  const render = (content: string) => nav.run('hlMdMsg({ id: ' + JSON.stringify('msg_inline_' + ++serial) + ', from: { kind: \'member\', id: \'owner\' }, content: ' + JSON.stringify(content) + ' })') as string;
+  const anchors = (html: string) => html.match(/<a\b/g)?.length || 0;
+
+  const positive = [
+    '#chat-top_alpha',
+    '#chat-top_alpha/msg_beta',
+    '#plans/plan_gamma',
+    '#member-owner',
+    'res:work/top_alpha/wrk_42',
+    'res:topic/top_alpha/artifacts/guide%20notes.md',
+  ];
+  for (const address of positive) {
+    assert.equal(render('`' + address + '`'), render(address), address + ' must render exactly like the bare canonical address');
+  }
+
+  const topicHtml = render('`#chat-top_alpha`');
+  assert.match(topicHtml, /href="#chat-top_alpha" data-act="hlGo" data-a="chat-top_alpha"/);
+  assert.match(topicHtml, /data-reference-label="chat-top_alpha"/);
+  const messageHtml = render('`#chat-top_alpha/msg_beta`');
+  assert.match(messageHtml, /href="#chat-top_alpha\/msg_beta" data-act="hlGo" data-a="chat-top_alpha\/msg_beta"/);
+  assert.match(messageHtml, /data-reference-label="chat-top_alpha\/msg_beta"/);
+  const planHtml = render('`#plans/plan_gamma`');
+  assert.match(planHtml, /href="#plans\/plan_gamma" data-act="hlGo" data-a="plans\/plan_gamma"/);
+  assert.match(planHtml, /data-reference-label="plans\/plan_gamma"/);
+  const memberHtml = render('`#member-owner`');
+  assert.match(memberHtml, /href="#member-owner" data-act="hlGo" data-a="member-owner"/);
+  assert.match(memberHtml, /data-reference-label="member-owner"/);
+  const workHtml = render('`res:work/top_alpha/wrk_42`');
+  assert.match(workHtml, /href="#chat-top_here\?source=[^"]+" data-act="hlGo"/);
+  assert.match(workHtml, /data-reference-label="res:work\/top_alpha\/wrk_42"/);
+  const topicDocHtml = render('`res:topic/top_alpha/artifacts/guide%20notes.md`');
+  assert.match(topicDocHtml, /href="#chat-top_here\?source=[^"]+" data-act="hlGo"/);
+  assert.match(topicDocHtml, />artifacts\/guide notes\.md<\/a>/);
+
+  const literalHtml = render([
+    '`#chat-<topic>/<message>`',
+    '`#plans/<plan>`',
+    '`#unknown/item`',
+    '`res:other/top_alpha/a.md`',
+    '`res:topic/top_alpha/artifacts/%2e%2e/secret.md`',
+    '`#chat-top_alpha/msg_beta extra`',
+    '`#chat-top_alpha/msg_beta.`',
+    '`https://example.test/a`',
+    '`prefix #chat-top_alpha/msg_beta`',
+    '``x`#chat-top_alpha/msg_beta`y``',
+  ].join('\n'));
+  assert.equal(anchors(literalHtml), 0);
+  assert.deepEqual([...literalHtml.matchAll(/<code>([\s\S]*?)<\/code>/g)].map((match) => match[1]), [
+    '#chat-&lt;topic&gt;/&lt;message&gt;',
+    '#plans/&lt;plan&gt;',
+    '#unknown/item',
+    'res:other/top_alpha/a.md',
+    'res:topic/top_alpha/artifacts/%2e%2e/secret.md',
+    '#chat-top_alpha/msg_beta extra',
+    '#chat-top_alpha/msg_beta.',
+    'https://example.test/a',
+    'prefix #chat-top_alpha/msg_beta',
+    'x`#chat-top_alpha/msg_beta`y',
+  ]);
+
+  const customHtml = render('[自拟](#chat-top_alpha/msg_beta)');
+  assert.equal(anchors(customHtml), 1);
+  assert.match(customHtml, /href="#chat-top_alpha\/msg_beta"[^>]*>自拟<\/a>/);
+  assert.doesNotMatch(customHtml, /data-reference-label/);
+  const outerHtml = render('[`#chat-top_alpha/msg_beta`](#chat-top_other/msg_other)');
+  assert.equal(anchors(outerHtml), 1);
+  assert.match(outerHtml, /<a class="pdl-inline-link" href="#chat-top_other\/msg_other"[^>]*><code>#chat-top_alpha\/msg_beta<\/code><\/a>/);
+  assert.doesNotMatch(outerHtml, /data-reference-label/);
+
+  const fencedHtml = render('```text\n`#chat-top_alpha/msg_beta`\n```');
+  assert.equal(anchors(fencedHtml), 0);
+  assert.match(fencedHtml, /<pre><code>`#chat-top_alpha\/msg_beta`<\/code><\/pre>/);
 });

@@ -7,6 +7,11 @@ function mdUnesc(x) { return String(x).replace(/&lt;/g, '<').replace(/&gt;/g, '>
 /* Canonical bare links shared by console and document viewer:
    #chat-<topic>[/<msg>][?<k>=<v>], #member-<id>[?edit], #<route>[/<item>], res:<kind>/<owner>/<path>, and http(s)://... */
 const MD_BARE_LINK_SOURCE = '(?<![A-Za-z0-9_/#])#(?:chat-[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)?(?:\\?[A-Za-z][\\w-]*=[\\w.%~-]+)?|member-[A-Za-z0-9_-]+(?:\\?edit)?|[a-z][a-z0-9_-]*(?:/[A-Za-z0-9_%~.-]+)?)|(?<![A-Za-z0-9_/:])(?:https?://|res:[a-z][a-z0-9_-]*/)(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’])+';
+const MD_CODE_SPAN_SOURCE = '(?<!`)(?<ticks>`+)(?!`)(?<code>[^\\n]+?)(?<!`)\\k<ticks>(?!`)';
+const MD_WHOLE_BARE_LINK = new RegExp('^(?:' + MD_BARE_LINK_SOURCE + ')$', 'u');
+function mdCodeAddress(text) {
+  return /^(?:#|res:)/.test(text) && !/\s|%(?![0-9a-f]{2})/i.test(text) && MD_WHOLE_BARE_LINK.test(text);
+}
 const MD_URL_NON_UNDER = '(?:&amp;|(?!&(?:lt|gt|quot);)[^\\s\\u0000<>"`「」『』（）【】《》，。、；：！？“”‘’_])';
 const MD_UNDER_PUNCT_END = '(?:$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]|[.,;:!?](?=$|[\\s\\u0000*)\\]}\'"「」『』（）【】《》，。、；：！？“”‘’]))';
 const MD_UNDER_HEAD = '(?:https?://|res:[a-z][a-z0-9_-]*/|#(?:chat-|member-|[a-z][a-z0-9_-]*/))';
@@ -120,6 +125,11 @@ function mdInlineFormat(s, ph, keep, render, state) {
       const html = keep[+groups.ph] || '';
       if (/^<(?:a|button)\b[^>]*>$/i.test(html)) state.depth++;
       else if (/^<\/(?:a|button)>$/i.test(html) && state.depth > 0) state.depth--;
+      const address = state.depth === 0 && state.codeAddresses.get(match);
+      if (address) {
+        const link = render(address, address, ph, keep, true);
+        if (link) return ph(expand(link));
+      }
       return match;
     }
     if (groups.bare !== undefined) {
@@ -140,17 +150,21 @@ function mdInlineFormat(s, ph, keep, render, state) {
 
 function mdTextInline(t, options, tokens) {
   const keep = [], ph = function (x) { keep.push(x); return '\u0000' + (keep.length - 1) + '\u0000'; };
-  let s = mdEscape(t.replace(tokens?.pattern || /`([^`]+)`/g, function (mark, code) {
+  const codeAddresses = new Map();
+  let s = mdEscape(t.replace(tokens?.pattern || new RegExp(MD_CODE_SPAN_SOURCE, 'g'), function (mark, ...args) {
+    const { code } = args[args.length - 1];
     if (code !== undefined) {
       const literal = mdEscape(code);
-      return ph(options.code?.(literal) || '<code>' + literal + '</code>');
+      const token = ph(options.code?.(literal) || '<code>' + literal + '</code>');
+      if (mdCodeAddress(code)) codeAddresses.set(token, literal);
+      return token;
     }
     return ph(tokens.render(mark));
   }));
   if (options.rich) s = s.replace(/(^|[^\w$])\$([^\s$](?:[^$]*?[^\s$])?)\$(?![\w$])/g, function (m, p, c) { return p + ph(options.rich('math', mdUnesc(c), true)); });   /* 行内公式 $…$（不跨行；$5 这类价格不是公式：结尾不能紧跟空格或字母） */
   const linkRender = options.link || mdWebLink;
   s = mdTextLinks(s, ph, keep, linkRender);
-  s = mdInlineFormat(s, ph, keep, linkRender, { depth: 0 });
+  s = mdInlineFormat(s, ph, keep, linkRender, { depth: 0, codeAddresses });
   if (options.decorate) s = options.decorate(s);
   return s.replace(/\u0000(\d+)\u0000/g, function (m, i) { return keep[+i]; });
 }
@@ -187,7 +201,7 @@ function renderMarkdownText(src, options = {}) {
   if (!body.trim()) return '';   /* 没有正文就什么都不画（调用方据此不画空的正文块） */
   /* Literal links share the inline code pass so the earlier token wins. Link labels can contain Markdown punctuation. */
   const links = options.tokens;
-  const tokens = links && { pattern: new RegExp('`([^`]+)`|' + links.pattern, 'g'), render: links.render };
+  const tokens = links && { pattern: new RegExp(MD_CODE_SPAN_SOURCE + '|' + links.pattern, 'g'), render: links.render };
   const inline = (text) => mdTextInline(text, options, tokens);
   const m = /^---\n([\s\S]*?)\n---\n?/.exec(body);
   if (m) { fm = '<pre class="cap-fm mono">' + mdEscape(m[1]) + '</pre>'; body = body.slice(m[0].length); }

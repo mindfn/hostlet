@@ -223,7 +223,7 @@ const draftOwner = canQuote ? window.parent : window;
 /* Render Markdown as text nodes and known elements. Local navigation uses the console bridge. */
 const mdTokens = new RegExp([
   '\\\\(?<escaped>[\\\\`*_\\[\\]<>|$])',
-  '(?<ticks>`+)(?<code>[^`]+)\\k<ticks>',
+  MD_CODE_SPAN_SOURCE,
   '(?<image>!?)(?:\\[(?<label>[^\\]\\n]+)\\]\\((?<href><[^>\\n]+>|(?:[^\\s()]|\\([^\\s()]*\\))+)\\))',
   '(?<![\\w$])\\$(?<formula>[^\\s$](?:[^$]*?[^\\s$])?)\\$(?![\\w$])',
   '(?<lineBreak><br[ \\t]*\\/?>)',
@@ -232,7 +232,7 @@ const mdTokens = new RegExp([
 ].join('|'), 'gu');
 const mdTokensInLink = new RegExp([
   '\\\\(?<escaped>[\\\\`*_\\[\\]<>|$])',
-  '(?<ticks>`+)(?<code>[^`]+)\\k<ticks>',
+  MD_CODE_SPAN_SOURCE,
   '(?<![\\w$])\\$(?<formula>[^\\s$](?:[^$]*?[^\\s$])?)\\$(?![\\w$])',
   '(?<lineBreak><br[ \\t]*\\/?>)',
   MD_EMPHASIS_SOURCE,
@@ -392,7 +392,7 @@ function mdResourceLink(address) {
 }
 
 function mdLink(parent, token, view) {
-  const { image, label, href } = token.groups;
+  const { image, label, href, inlineCode } = token.groups;
   const address = href.replace(/^<|>$/g, '');
   const path = image ? address : address.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/, '');
   const relative = path && !/^(?:[a-z][a-z\d+.-]*:|[/\\#~])/i.test(path);
@@ -401,7 +401,10 @@ function mdLink(parent, token, view) {
   else if (!relative) url = URL.parse(address, location.href);
   else if (image) url = mdRelativeImage(address, view.url);
   else file = mdRelativeFile(path, view.resource);
-  if (!url && !file) return parent.append(token[0]);
+  if (!url && !file) {
+    if (inlineCode) return element(parent, 'code', token[0]);
+    return parent.append(token[0]);
+  }
   const web = url && !address.startsWith('#') && /^https?:$/.test(url.protocol);
   if (image) {
     if (!web || url.origin === location.origin && !url.pathname.startsWith('/p/')) return parent.append(token[0]);
@@ -465,7 +468,11 @@ function mdInline(parent, text, view, inLink = false) {
     parent.append(text.slice(at, token.index));
     const { escaped, code, href, bare, formula, lineBreak, star, starBody, emStar, emStarBody, underAddr, underAddrBody, under, underBody } = token.groups;
     if (escaped) parent.append(escaped);
-    else if (code) element(parent, 'code', code);
+    else if (code) {
+      if (!inLink && mdCodeAddress(code) && mdBareAllowed(code)) {
+        mdLink(parent, { 0: code, groups: { image: '', label: code, href: code, bareLink: true, inlineCode: true } }, view);
+      } else element(parent, 'code', code);
+    }
     else if (formula) mdRich(parent, 'math', formula, token[0], true);
     else if (lineBreak) element(parent, 'br');
     else if (href) mdLink(parent, token, view);
