@@ -550,7 +550,7 @@ test('keys quota burn operations sample accounts, expose member-readable burn da
     entry.invoke('keys.quota_sample', {}, caller),
   ]) as [{ writtenSamples: number }, { writtenSamples: number }];
   assert.equal(one, two, 'concurrent samples share one in-flight result');
-  assert.equal(state.calls.length - callsBefore, 4, 'the four reachable targets are queried once, not twice');
+  assert.equal(state.calls.length - callsBefore, 3, 'the three healthy accounts are sampled once each; the failed account is in backoff');
   state.delay = 0;
 
   await entry.invoke('host.plugin_switch', { name: 'schedule', action: 'disable' });
@@ -700,19 +700,19 @@ test('adapter quota cache shares stable account identities and invalidates on me
   at = calls();
   h.members.save({ name: 'Unrelated echo', adapter: 'echo' });
   await quota({ name: 'burnfix', key: keyA });
-  assert.equal(calls(), at + 1, 'saving a member invalidates even an unchanged cached identity');
+  assert.equal(calls(), at, 'saving an unrelated member preserves an unchanged account snapshot');
 
   at = calls();
   h.members.save({ id: keyedB.id, key: keyB });
   await quota({ name: 'burnfix', key: keyA });
-  assert.equal(calls(), at + 1, 'rebinding a member invalidates unrelated cached reads for that adapter state');
+  assert.equal(calls(), at, 'rebinding a member preserves the old account for its other users');
 
   at = calls();
-  await quota({ name: 'burnfix', key: keyB });
-  assert.equal(calls(), at + 1);
+  await quota({ name: 'burnfix', member: keyedB.id });
+  assert.equal(calls(), at, 'the rebound member now uses the second account’s existing snapshot');
   await entry.invoke('keys.save', { id: keyB, apiKey: 'changed-secret' });
   await quota({ name: 'burnfix', key: keyB });
-  assert.equal(calls(), at + 2, 'mutating a credential invalidates its cached quota');
+  assert.equal(calls(), at + 1, 'mutating a credential invalidates its cached quota');
   assert.equal(state.calls.at(-1)?.key?.apiKey, 'changed-secret');
 
   at = calls();

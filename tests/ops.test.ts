@@ -435,6 +435,7 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'GET /api/adapters': ['members.adapters', true],
     'GET /api/adapters/{name}/options': ['members.adapter_options', true],
     'GET /api/adapters/{name}/quota': ['members.adapter_quota', true],
+    'GET /api/adapters/{name}/quota/state': ['members.adapter_quota_state', true],
     'GET /api/prompts/persona': ['members.persona', true],
     'PUT /api/prompts/file': ['members.prompt_set', 'approve'],
     'GET /api/keys': ['keys.list', null],

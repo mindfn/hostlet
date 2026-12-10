@@ -45,8 +45,10 @@ export default function (ui) {
     const entry = quotaStore.get(rep.id);
     return entry && entry.fingerprint === quotaFingerprint(rep) ? entry : null;
   }
-  function quotaWindows(rep) { return quotaState(rep)?.windows || []; }
-  function quotaLoading(rep) { return !!quotaState(rep)?.pending; }
+  function quotaLoading(rep) {
+    const entry = quotaState(rep);
+    return !!(entry?.pending || entry?.refreshing);
+  }
   function setQuotaEntry(rep, fingerprint, patch) {
     const previous = quotaStore.peek(rep.id);
     const base = previous?.fingerprint === fingerprint ? previous : { fingerprint: fingerprint, windows: [], pending: false };
@@ -89,23 +91,39 @@ export default function (ui) {
   async function readQuotaJob(job) {
     const rep = job.rep;
     try {
-      const path = '/api/adapters/' + encodeURIComponent(rep.adapter) + '/quota?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id) + (job.force ? '&fresh=true' : '');
-      const windows = await ui.request('GET', path, undefined, job.controller.signal);
+      const path = '/api/adapters/' + encodeURIComponent(rep.adapter) + '/quota/state?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id) + (job.force ? '&fresh=true' : '');
+      const snapshot = await ui.request('GET', path, undefined, job.controller.signal);
       const target = wanted.get(rep.id);
-      if (pending.get(rep.id) === job && !job.controller.signal.aborted && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) setQuotaEntry(rep, job.fingerprint, { windows: windows, pending: false });
-      settleJob(job, windows);
+      if (!job.changed && pending.get(rep.id) === job && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) {
+        setQuotaEntry(rep, job.fingerprint, { id: snapshot.id, windows: snapshot.windows, updatedAt: snapshot.updatedAt, failure: snapshot.failure, refreshing: snapshot.refreshing, pending: false });
+      }
+      settleJob(job, snapshot.windows);
     } catch (error) {
+      if (!job.changed && pending.get(rep.id) === job && !job.controller.signal.aborted) {
+        setQuotaEntry(rep, job.fingerprint, { refreshing: false, failure: { message: error.message } });
+      }
       settleJob(job, []);
     } finally {
       if (pending.get(rep.id) === job) {
         pending.delete(rep.id);
         const entry = quotaStore.peek(rep.id);
         if (entry) quotaStore.set(rep.id, Object.assign({}, entry, { pending: false }));
+        if (job.changed && wanted.has(rep.id)) enqueueQuota(rep, false);
       }
       running--;
       ui.drawSoon();
       pumpQuota();
     }
+  }
+  function quotaChanged(data) {
+    wanted.forEach(function (target, id) {
+      if (data?.name && data.name !== target.rep.adapter) return;
+      const known = quotaState(target.rep);
+      if (data?.id && known?.id && data.id !== known.id) return;
+      const job = pending.get(id);
+      if (job) job.changed = job.started;
+      else enqueueQuota(target.rep, false);
+    });
   }
   function clearQuota(id) { quotaStore.delete(id); wanted.delete(id); cancelJob(pending.get(id)); }
   function clearPending(id) {
@@ -190,7 +208,7 @@ export default function (ui) {
     return t('durMins', mins);
   }
   const quotaText = ui.reads('quotaText', { remaining: hlResetIn });
-  function hlRunQuotaGroups(windows) {
+  function hlRunQuotaGroups(windows, updatedAt, errorNote) {
     if (!windows || !windows.length) return [];
     const groups = [], byName = new Map();
     windows.forEach(function (w) {
@@ -198,7 +216,8 @@ export default function (ui) {
       const group = parts.length > 1 ? parts[0] : '', name = parts.length > 1 ? parts.slice(1).join(' · ') : raw;
       const pct = w.usedPercent != null ? Math.min(100, Math.max(0, Math.round(w.usedPercent))) : null;
       const resetIn = quotaText.remaining(w.resetsAt);
-      const tip = [raw, pct != null ? t('usedPercent', pct) : '', w.resetsAt != null ? t('windowResetsAt', ui.formatTime(w.resetsAt)) : '', w.cachedAt != null ? t('quotaCachedAt', ui.formatTime(w.cachedAt)) : ''].filter(Boolean).join(' · ');
+      const observedAt = w.cachedAt ?? updatedAt;
+      const tip = [raw, pct != null ? t('usedPercent', pct) : '', w.resetsAt != null ? t('windowResetsAt', ui.formatTime(w.resetsAt)) : '', observedAt != null ? t('quotaCachedAt', ui.formatTime(observedAt)) : '', errorNote].filter(Boolean).join(' · ');
       const item = { label: raw, group: group, name: name, usedPercent: pct, resetsAt: w.resetsAt, resetIn: resetIn, tip: tip, gauge: { num: pct, tip: tip, aria: tip } };
       let entry = byName.get(group);
       if (!entry) { entry = { title: group, items: [] }; byName.set(group, entry); groups.push(entry); }
@@ -207,8 +226,12 @@ export default function (ui) {
     return groups;
   }
   function quotaDetails(rep, memberId) {
-    const groups = hlRunQuotaGroups(quotaWindows(rep)), loading = quotaLoading(rep);
-    return { groups: groups, loading: !groups.length && loading, label: t('quotaLabel'), emptyTip: t(loading ? 'quotaLoading' : 'quotaUnavailable'), resetLabel: t('resetLabel'), memberId: memberId };
+    const state = quotaState(rep), loading = quotaLoading(rep);
+    const failure = state?.failure;
+    const errorNote = failure && [failure.message, failure.retryAt > Date.now() ? t('quotaRetryAt', ui.formatTime(failure.retryAt)) : ''].filter(Boolean).join(' · ');
+    const groups = hlRunQuotaGroups(state?.windows, state?.updatedAt, errorNote);
+    const emptyTip = errorNote || t(loading ? 'quotaLoading' : state?.updatedAt == null ? 'quotaUnsampled' : 'quotaUnavailable');
+    return { groups: groups, loading: !groups.length && loading, label: t('quotaLabel'), emptyTip: emptyTip, resetLabel: t('resetLabel'), memberId: memberId };
   }
   function quotaRings(rep, memberId, placeholder) {
     const details = quotaDetails(rep, memberId);
@@ -835,6 +858,8 @@ actions.hlKeyRemove = function (d) {
       Array.from(pending.values()).forEach(cancelJob);
     },
     events: {
+      'members.quota_changed': quotaChanged,
+      'push.connected': () => quotaChanged(),
       'config.changed': () => void refreshLocalAccounts().catch(ui.fail),
       'plugin.changed': function () {
         invalidateAdapters();

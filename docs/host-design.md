@@ -506,6 +506,10 @@ Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。新增
 
 账号额度按需经 `members.adapter_quota`（`GET /api/adapters/:name/quota`）查询。传 `member` 时使用成员选用的凭据、选项和解析后的专属环境。托管凭据的环境覆盖成员专属环境。密钥页可传 `key` 直接查账号，两者都省略时查本机默认账号。未声明额度能力时返回 404，没有可查的额度时返回空数组。各窗口带名称 `label`、可选的已用百分比 `usedPercent`（0–100）与 Unix 毫秒重置时间 `resetsAt`。
 
+成员、密钥和工作台展示读取 `members.adapter_quota_state`（`GET /api/adapters/:name/quota/state`）。普通读取完全在本地完成，返回同一账号最近成功的 `windows`、成功时间 `updatedAt`、是否正在探测 `refreshing` 和最近失败的 `failure: {message, at, retryAt}`。进程初次读取时没有成功时间，成功取得空窗口时有成功时间。点击刷新给该接口传 `fresh=true`，立即取得状态。探测结束的 `members.quota_changed` 只带适配器名和进程内的账号标识，显示这个账号的行再读快照。控制台重连也重新读取可见行。
+
+需要窗口数组的调度、采样与成员工具沿用 `members.adapter_quota`，与后台刷新共用一次在途探测。成功读数可复用 60 秒，随后 60 秒内普通查询可用旧值并启动一次刷新。显式探测失败时保留最后一次成功窗口，返回脱敏错误。连续失败的重试间隔从 30 秒翻倍至最多 10 分钟，定时采样与手动刷新均遵守此间隔。窗口自身的 `cachedAt` 表示客户端上报的上次观测时间，采样历史继续只写真实新读数。成员重新绑定时按新身份取数，凭据就地变更或适配器更换会丢弃相应快照，在途旧结果不能回填。
+
 本机账号行和采样共用 `keys.local_accounts` 的分组。客户端和启动命令相同的成员，按适配器声明的认证环境变量的实际解析值区分登录。沿用宿主默认认证环境时保留原账号编号。成员配置的认证环境用宿主保存的 HMAC 密钥生成稳定编号，账号列表和采样均只记录编号。托管账号沿用登记编号。
 
 密钥插件把同一能力沉淀为趋势数据。`keys.quota_sample`（`POST /api/keys/quotas/sample`，默认每 10 分钟）遍历支持额度的本机登录、托管账号及已绑定的 API 密钥，把有效窗口写入 `plugins/keys/quota-samples.jsonl`，留存 14 天。一条样本至少带 `usedPercent` 或正的 `resetsAt` 之一；仅知重置时间的窗口也保留为样本。同一窗口按时间序统一合并只含百分比或只含重置时刻的部分观测，当前读数、速度、预测与曲线共用同一组重置边界。机主用 `keys.tiers` / `keys.tier_set`（`GET/POST /api/keys/tiers`）登记订阅档位说明，其中 `5x`、`20x` 这类倍数只用于同服务商同窗口的 1x 基准换算。`keys.quota_burn`（`GET /api/keys/quotas/burn`）汇总各窗口近 1 小时和 24 小时速度、当前读数、重置时间、预计用完时间和曲线点，成员可读作调度参考。
