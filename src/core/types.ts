@@ -64,44 +64,13 @@ export interface ClientLoginMethod {
 export interface ClientAccount {
   env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
   /** The ways this client can sign in. One account uses one of them. */
-  methods?: ClientLoginMethod[];
-  /*
-   * Legacy single-login fields, kept so an installed external adapter built before `methods` still loads. They become
-   * one implicit login method through `accountLoginMethods`; new and migrated adapters declare `methods` instead.
-   */
-  credentialFile?(dir: string): string;
-  checkLogin?(dir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
-  login?: ClientLoginCommand;
-  logout?: ClientLoginCommand;
-  loginBrowser?: { endpoint: string; env?: NodeJS.ProcessEnv };
-  token?: ClientAccountToken;
+  methods: ClientLoginMethod[];
   /**
    * What the client keeps in this directory that the owner may clean from Storage, as paths relative to it:
    * rebuildable `cache`, its own `log`s, and `sessions` (conversation history; the next turn opens a new session).
    * Never credentials, configuration or skills.
    */
   storage?(dir: string): ClientAccountStorage[];
-}
-
-/**
- * The methods a client exposes. Adapters that declare `methods` use them; an unmigrated external adapter's legacy
- * single login becomes one implicit method, so the host never reads an undefined list.
- */
-export function accountLoginMethods(account: ClientAccount, clientName = ''): ClientLoginMethod[] {
-  if (account.methods?.length) return account.methods;
-  const methods: ClientLoginMethod[] = [];
-  if (account.login || account.checkLogin || account.credentialFile) {
-    methods.push({
-      id: 'login', name: clientName,
-      ...(account.login ? { login: account.login } : {}),
-      ...(account.logout ? { logout: account.logout } : {}),
-      ...(account.credentialFile ? { credentialFile: account.credentialFile } : {}),
-      ...(account.checkLogin ? { checkLogin: account.checkLogin } : {}),
-      ...(account.loginBrowser ? { loginBrowser: account.loginBrowser } : {}),
-    });
-  }
-  if (account.token) methods.push({ id: 'token', name: account.token.label, token: account.token, ...(account.logout ? { logout: account.logout } : {}) });
-  return methods;
 }
 
 /** One path inside a client account directory that Storage may offer for cleanup. */

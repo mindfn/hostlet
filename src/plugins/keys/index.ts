@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { accountLoginMethods, address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { ApiKey, ClientAccount, ClientLoginCommand, ClientLoginMethod, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -117,7 +118,7 @@ export default function keysPlugin(home: Home): Plugin {
       const adapterTitle = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter.title ?? name;
       /** The method an account uses. Never fall back to another method: an account whose method the client no longer offers is unavailable. */
       const methodOf = (account: Account, client: ClientAccount): ClientLoginMethod | undefined =>
-        account.method ? accountLoginMethods(client, adapterTitle(account.adapter)).find((method) => method.id === account.method) : undefined;
+        account.method ? client.methods.find((method) => method.id === account.method) : undefined;
       const signedIn = (file: string) => {
         try {
           const stat = statSync(file, { throwIfNoEntry: false });
@@ -267,7 +268,7 @@ export default function keysPlugin(home: Home): Plugin {
         async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, token }) {
           const probe: Account = { id, name: '', adapter };
           const client = clientOf(probe);
-          const methods = accountLoginMethods(client, adapterTitle(adapter));
+          const methods = client.methods;
           if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
           const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
           if (!method) {
@@ -280,21 +281,29 @@ export default function keysPlugin(home: Home): Plugin {
           if (method.token && !secret) throw new HttpError(400, '请填写订阅 Token');
           const all = list();
           if (all.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
-          directories.create(account, requested, all.filter((item) => 'adapter' in item), () => {
-            if (method.token) writeSecrets({ ...secrets(), [account.id]: secret });
-            try { writeJson(listFile, [...all, account]); }
-            catch (error) {
-              if (method.token) clearSecret(account.id);
-              throw error;
+          const outcome = directories.create(account, requested, all.filter((item) => 'adapter' in item));
+          const rollback = () => {
+            if (outcome.created) rmSync(dir(account), { recursive: true, force: true });
+            else {
+              // A pre-existing empty directory stays: drop what initialization wrote and restore its original mode.
+              for (const entry of readdirSync(dir(account))) rmSync(join(dir(account), entry), { recursive: true, force: true });
+              if (outcome.mode !== undefined) chmodSync(dir(account), outcome.mode);
             }
-          });
+            clearSecret(account.id);
+          };
           try {
-            // A client that needs its own database first (e.g. opencode) must succeed before the account is reported ready.
+            // A client that needs its own database first (e.g. opencode) must succeed before the account is registered.
             await client.env(dir(account));
           } catch (error) {
-            unregister(account.id);
-            rmSync(dir(account), { recursive: true, force: true });
+            rollback();
             throw new HttpError(409, `账号目录初始化失败：${errorText(error)}`);
+          }
+          try {
+            if (method.token) writeSecrets({ ...secrets(), [account.id]: secret });
+            writeJson(listFile, [...all, account]);
+          } catch (error) {
+            rollback();
+            throw error;
           }
           return await publicItem(account);
         },

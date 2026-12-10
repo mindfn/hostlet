@@ -12,4 +12,8 @@ test('the plan sign-in reads only a well-formed auth list', () => {
   // A body that is not a list is an unknown state: callers must not read it as signed out.
   assert.throws(() => planSignedIn('{}'), /不是列表/);
   assert.throws(() => planSignedIn('not json'));
+  // A list with a non-object row, or a plan row without connections, is also unknown rather than signed out.
+  assert.throws(() => planSignedIn('["google-ai-plan"]'), /无效条目/);
+  assert.throws(() => planSignedIn(JSON.stringify([{ connections: [] }])), /无效条目/);
+  assert.throws(() => planSignedIn(JSON.stringify([{ id: 'google-ai-plan' }])), /缺少 connections/);
 });

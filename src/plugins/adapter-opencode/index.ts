@@ -41,24 +41,32 @@ function supportsPlanSignIn(home: Home): boolean {
   }
 }
 
-/** The stored credential of the plan integration from `auth list --format json`, which logout needs non-interactively. */
-function planCredentialId(stdout: string): string | undefined {
-  try {
-    const list = JSON.parse(stdout) as { id?: string; connections?: { type?: string; id?: string }[] }[];
-    if (!Array.isArray(list)) return undefined;
-    const plan = list.find((item) => item?.id === 'google-ai-plan');
-    return plan?.connections?.find((c) => c.type === 'credential' && typeof c.id === 'string')?.id;
-  } catch {
-    return undefined;
-  }
-}
+type PlanAuthRow = { id: string; connections?: { type?: string; id?: string }[] };
 
-/** Whether the auth list holds a plan credential. A list that is not an array is an unknown state, not signed out. */
-export function planSignedIn(stdout: string): boolean {
+/** Validate the official `auth list --format json` shape; a body that is not a list of rows is an unknown state. */
+function parsePlanAuthList(stdout: string): PlanAuthRow[] {
   const list = JSON.parse(stdout) as unknown;
   if (!Array.isArray(list)) throw new Error('OpenCode auth list 不是列表');
-  return (list as { id?: string; connections?: { type?: string }[] }[])
-    .some((item) => item.id === 'google-ai-plan' && item.connections?.some((connection) => connection.type === 'credential'));
+  for (const row of list) {
+    if (!row || typeof row !== 'object' || typeof (row as { id?: unknown }).id !== 'string') {
+      throw new Error('OpenCode auth list 含无效条目');
+    }
+  }
+  const plan = (list as { id: string; connections?: unknown }[]).find((row) => row.id === 'google-ai-plan');
+  if (plan && !Array.isArray(plan.connections)) throw new Error('OpenCode auth list 的 google-ai-plan 缺少 connections');
+  return list as PlanAuthRow[];
+}
+
+/** The stored credential of the plan integration; logout needs it to sign out non-interactively. */
+function planCredentialId(stdout: string): string | undefined {
+  const plan = parsePlanAuthList(stdout).find((row) => row.id === 'google-ai-plan');
+  return plan?.connections?.find((c) => c.type === 'credential' && typeof c.id === 'string')?.id;
+}
+
+/** Whether the plan has a stored credential. A list that is not a well-formed array is unknown, not signed out. */
+export function planSignedIn(stdout: string): boolean {
+  const plan = parsePlanAuthList(stdout).find((row) => row.id === 'google-ai-plan');
+  return plan?.connections?.some((connection) => connection.type === 'credential') === true;
 }
 
 /**
@@ -139,11 +147,9 @@ export function opencodeAdapterPlugin(home: Home) {
             login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
             // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.
             logout: (env) => {
+              // Uses the same validated list as the status check: a bad shape throws and the logout op reports failure.
               const credentials = { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' as const };
-              let id = '';
-              try {
-                id = planCredentialId(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials))) ?? '';
-              } catch { /* logged out or unreadable: a bare logout reports it */ }
+              const id = planCredentialId(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials))) ?? '';
               return ['opencode', '--standalone', 'auth', 'logout', 'google-ai-plan', ...(id ? [id] : [])];
             },
             loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },

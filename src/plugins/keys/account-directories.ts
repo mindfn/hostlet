@@ -52,7 +52,12 @@ export function accountDirectories(home: Home) {
       checkExclusive(dir, accounts.filter((other) => other.id !== account.id));
       return dir;
     },
-    create(account: Account, requested: string | undefined, accounts: Account[], save: () => void) {
+    /**
+     * Prepare the account directory but do not register anything yet: the caller initializes the client first and
+     * commits the registration only after that succeeds. Returns whether this call created the directory and, for a
+     * pre-existing empty directory, its original mode so a failed initialization can restore it.
+     */
+    create(account: Account, requested: string | undefined, accounts: Account[]): { created: boolean; mode?: number } {
       const input = requested?.trim().replace(/^~(?=\/|$)/, () => homedir()) || join(root, account.id);
       if (!isAbsolute(input)) throw new HttpError(400, '请填写完整的账号目录路径');
       const dir = physical(resolve(input));
@@ -68,12 +73,7 @@ export function accountDirectories(home: Home) {
         mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
         mkdirSync(dir, { mode: 0o700 });
       }
-      try { save(); }
-      catch (error) {
-        if (existing) chmodSync(dir, existing.mode & 0o777);
-        else rmdirSync(dir);
-        throw error;
-      }
+      return { created: !existing, ...(existing ? { mode: existing.mode & 0o777 } : {}) };
     },
   };
 }

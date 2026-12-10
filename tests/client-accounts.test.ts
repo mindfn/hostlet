@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
@@ -248,27 +248,15 @@ test('an account whose client cannot initialize its directory is not reported cr
   await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad' }), /初始化失败/);
   const listed = await (await fetch(h.host.url + '/api/keys')).json() as { adapter?: string }[];
   assert.equal(listed.some((item) => item.adapter === 'bad-init'), false);
-});
 
-test('an adapter built before methods keeps one implicit login and does not break the adapter list', async (t) => {
-  const h = await testHost();
-  t.after(() => h.close());
-  const entry = h.host.runtime.get('entry');
-  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  t.after(h.instances.registerAdapter('legacy-account', {
-    ...echo, account: {
-      env: (dir) => ({ PROFILE: dir }),
-      credentialFile: (dir) => join(dir, 'creds'),
-      login: [process.execPath],
-    },
-  }));
-  const res = await fetch(h.host.url + '/api/adapters');
-  assert.equal(res.status, 200, 'a legacy account shape must not break the adapter list');
-  const adapters = await res.json() as { name: string; capabilities: { accountMethods?: { id: string; name: string }[] } }[];
-  const legacy = adapters.find((a) => a.name === 'legacy-account')!;
-  assert.deepEqual(legacy.capabilities.accountMethods?.map((m) => m.id), ['login']);
-  const account = await entry.invoke('keys.account_add', { adapter: 'legacy-account', name: 'Legacy' }) as { id: string; method: string };
-  assert.equal(account.method, 'login');
+  // A directory the owner picked is kept, empty, with its original mode; only a directory this call created is removed.
+  const chosen = realpathSync(mkdtempSync(join(tmpdir(), 'hostlet-init-fail-')));
+  t.after(() => rmSync(chosen, { recursive: true, force: true }));
+  chmodSync(chosen, 0o750);
+  await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad again', dir: chosen }), /初始化失败/);
+  assert.ok(existsSync(chosen), 'the pre-existing directory stays');
+  assert.equal(statSync(chosen).mode & 0o777, 0o750);
+  assert.deepEqual(readdirSync(chosen), []);
 });
 
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
