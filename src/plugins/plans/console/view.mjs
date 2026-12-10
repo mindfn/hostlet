@@ -27,23 +27,57 @@ export default function (ui) {
   const models = {}, actions = {}, inputs = {}, changes = {};
   const t = ui.t;
   /* What the topics have put off, on its own page or beside a conversation. */
-  const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'topic', lineage: false, seen: '', dirty: true, jump: null };
+  const HL_PLANS_PAGE_SIZE = 20;
+  const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'topic', lineage: false, seen: '', dirty: true, jump: null, limit: HL_PLANS_PAGE_SIZE, filterKey: '', revealId: '', expandedByJump: false };
   const HL_PLAN_LIST = 'hl-plans';
   const HL_OVERVIEW_LIST = 'hl-sec-plans';
   const HL_OVERVIEW = { topicId: '', items: null, dirty: true, seq: 0, timer: null };
   const HL_PLAN_ROW = ui.keyed('hlPlansRow');
   const HL_OVERVIEW_ROW = ui.keyed('hlPlansOverviewRow');
+  const HL_PLAN_FULL = new Map();
+  const HL_PLAN_FULL_MARK = new Map();
+  const HL_PLAN_FULL_INFLIGHT = new Map();
+  const HL_PLAN_FULL_FAILED = new Map();
+  const HL_TOPIC_TITLES = new Map();
+  const rowSigs = new WeakMap();
+  function syncTopicTitles() {
+    HL_TOPIC_TITLES.clear();
+    for (const tp of ui.topicCatalog()) HL_TOPIC_TITLES.set(tp.id, tp.title);
+  }
+  syncTopicTitles();
   const rowReads = ui.reads('plansRow', {
     name: hlPlanName, path: hlPlanPath,
     enabled: function (id) { return id === 'owner' ? true : ui.member(id)?.enabled !== false; },
   });
+  function hlPlanFullFresh(id) { return HL_PLAN_FULL.has(id) && HL_PLAN_FULL_MARK.get(id) === HL_PLANS_CHANGES; }
+  function hlPlanResolved(p) { return p && p.summary && hlPlanFullFresh(p.id) ? HL_PLAN_FULL.get(p.id) : p; }
+  function rowSigMap(store) {
+    let map = rowSigs.get(store);
+    if (!map) { map = new Map(); rowSigs.set(store, map); }
+    return map;
+  }
+  function syncOneRow(store, p) {
+    const val = store === HL_PLAN_ROW ? hlPlanResolved(p) : p;
+    const sigs = rowSigMap(store);
+    const sig = JSON.stringify(val);
+    if (sigs.get(val.id) !== sig) {
+      sigs.set(val.id, sig);
+      store.set(val.id, val);
+    }
+  }
   function syncRows(store, items) {
     const seen = new Set();
+    const sigs = rowSigMap(store);
     for (const p of (items || [])) {
       seen.add(p.id);
-      if (JSON.stringify(store.peek(p.id)) !== JSON.stringify(p)) store.set(p.id, p);
+      syncOneRow(store, p);
     }
-    for (const id of store.keys()) if (!seen.has(id)) store.delete(id);
+    for (const id of store.keys()) {
+      if (!seen.has(id)) {
+        sigs.delete(id);
+        store.delete(id);
+      }
+    }
   }
   const HL_PLAN_STATE_KEYS = { later: 'stLater', doing: 'stDoing', done: 'stDone', dropped: 'stDropped' };
   const HL_PLAN_FILTER_KEYS = [['later', 'fltPlanned'], ['doing', 'fltDoing'], ['closed', 'fltClosed'], ['all', 'fltAll']];
@@ -52,7 +86,7 @@ export default function (ui) {
   function hlPlan(id) {
     const board = HL_PLANS.items?.find(function (p) { return p.id === id; });
     const overview = HL_OVERVIEW.items?.find(function (p) { return p.id === id; });
-    return (hlPlansFresh() ? board || overview : overview || board);
+    return hlPlanResolved(hlPlansFresh() ? board || overview : overview || board);
   }
   function canIntervene(p) { return p.activity?.kind === 'stalled' || p.activity?.kind === 'blocked'; }
   function hlPlanState(p, state) {
@@ -77,12 +111,19 @@ export default function (ui) {
   function hlPlansRead() {
     if (HL_PLANS_INFLIGHT && HL_PLANS_INFLIGHT.mark === HL_PLANS_CHANGES) return HL_PLANS_INFLIGHT.promise;
     const mark = HL_PLANS_CHANGES, read = ++HL_PLANS_READ;
-    const promise = ui.request('GET', '/api/plans?closed=true').then(function (items) {
+    const promise = ui.request('GET', '/api/plans?closed=true&summary=true').then(function (items) {
       if (HL_PLANS_INFLIGHT?.promise === promise) HL_PLANS_INFLIGHT = null;
       if (read === HL_PLANS_READ) {
         HL_PLANS.items = items;
         HL_PLANS_SNAPSHOT = mark;
+        for (const [id, cachedMark] of HL_PLAN_FULL_MARK) {
+          if (cachedMark !== mark) {
+            HL_PLAN_FULL.delete(id);
+            HL_PLAN_FULL_MARK.delete(id);
+          }
+        }
         syncRows(HL_PLAN_ROW, items);
+        syncTopicTitles();
       }
       return HL_PLANS.items;
     }, function (error) {
@@ -91,6 +132,44 @@ export default function (ui) {
     });
     HL_PLANS_INFLIGHT = { mark: mark, promise: promise };
     return promise;
+  }
+  function hlPlanEnsureFull(id, { render = false } = {}) {
+    const current = HL_PLANS.items?.find(function (p) { return p.id === id; }) || hlPlan(id);
+    if (!current) return Promise.resolve(null);
+    if (!current.summary) return Promise.resolve(current);
+    if (hlPlanFullFresh(id)) return Promise.resolve(HL_PLAN_FULL.get(id));
+    const mark = HL_PLANS_CHANGES;
+    const inflight = HL_PLAN_FULL_INFLIGHT.get(id);
+    if (inflight && inflight.mark === mark) return inflight.promise;
+    const promise = ui.request('GET', '/api/plans/' + encodeURIComponent(id)).then(function (full) {
+      if (HL_PLAN_FULL_INFLIGHT.get(id)?.promise === promise) HL_PLAN_FULL_INFLIGHT.delete(id);
+      if (mark === HL_PLANS_CHANGES) {
+        HL_PLAN_FULL.set(id, full);
+        HL_PLAN_FULL_MARK.set(id, mark);
+        HL_PLAN_FULL_FAILED.delete(id);
+        if (HL_PLAN_ROW.peek(id)) syncOneRow(HL_PLAN_ROW, full);
+        if (render) ui.render();
+      }
+      return full;
+    }, function (error) {
+      if (HL_PLAN_FULL_INFLIGHT.get(id)?.promise === promise) HL_PLAN_FULL_INFLIGHT.delete(id);
+      HL_PLAN_FULL_FAILED.set(id, mark);
+      throw error;
+    });
+    HL_PLAN_FULL_INFLIGHT.set(id, { mark: mark, promise: promise });
+    return promise;
+  }
+  function scheduleJumpScroll(jump) {
+    if (!jump || typeof requestAnimationFrame !== 'function') return;
+    requestAnimationFrame(function () {
+      if (!ui.shown('plans')) return;
+      if (jump.id !== 'attention') {
+        const el = document.querySelector('[data-l="' + HL_PLAN_LIST + '"][data-k="' + CSS.escape(jump.id) + '"]');
+        if (!el) return;
+        el.scrollIntoView({ block: 'center' });
+      }
+      jump.after?.();
+    });
   }
   /* The whole list as it is now, for the editor and prerequisite titles outside the board: waits for the read under way,
      and reads once more if a change came during it. */
@@ -115,15 +194,7 @@ export default function (ui) {
         if (!hlPlansFresh()) return;
         const jump = hlPlansReveal();
         ui.render();
-        if (jump) requestAnimationFrame(function () {
-          if (!ui.shown('plans')) return;
-          if (jump.id !== 'attention') {
-            const el = document.querySelector('[data-l="' + HL_PLAN_LIST + '"][data-k="' + CSS.escape(jump.id) + '"]');
-            if (!el) return;
-            el.scrollIntoView({ block: 'center' });
-          }
-          jump.after?.();
-        });
+        scheduleJumpScroll(jump);
       }, ui.fail);
     }, delay);
   }
@@ -164,14 +235,28 @@ export default function (ui) {
     hlPlansExpandedRefresh();
   }
   /* A topic moved into or out of the trash, archived or moved changes which plans are listed: the snapshot is outdated and
-     expanded rows read again. Plain activity (a message, a title) only refreshes what is shown; the snapshot still holds. */
+     expanded rows read again. A title rename refreshes what is shown. Plain activity (topics.touch) does nothing. */
   function hlTopicsChanged(d) {
-    const visibility = !!(d?.trashChanged?.length || d?.tree);
-    hlListsChanged(visibility);
-    if (visibility) hlPlansExpandedRefresh();
+    if (!d) { hlListsChanged(false); return; }
+    const visibility = !!(d.trashChanged?.length || d.tree);
+    if (visibility) {
+      syncTopicTitles();
+      hlListsChanged(true);
+      hlPlansExpandedRefresh();
+      return;
+    }
+    if (d.topic?.id) {
+      if (!HL_TOPIC_TITLES.size) syncTopicTitles();
+      const prev = HL_TOPIC_TITLES.get(d.topic.id);
+      HL_TOPIC_TITLES.set(d.topic.id, d.topic.title);
+      if (prev !== undefined && prev !== d.topic.title) hlListsChanged(false);
+    }
   }
   function hlListsChanged(outdated) {
-    if (outdated) HL_PLANS_CHANGES++;
+    if (outdated) {
+      HL_PLANS_CHANGES++;
+      HL_PLAN_FULL_FAILED.clear();
+    }
     HL_PLANS.dirty = true;
     HL_OVERVIEW.dirty = true;
     if (ui.shown('plans')) hlPlansQueue(200);
@@ -206,6 +291,7 @@ export default function (ui) {
       ls.conds = ls.conds.filter(function (c) { return c.type !== 'scope'; });
     }
     ui.openRow(HL_PLAN_LIST, id);
+    HL_PLANS.revealId = id;
     return jump;
   }
 
@@ -279,6 +365,11 @@ export default function (ui) {
     }).map(function (member) { return member.id; });
   }
   function hlPlanRow(p, listId = HL_PLAN_LIST, attentionMode = HL_PLANS.state === 'attention') {
+    const open = ui.rowOpen(listId, p.id);
+    if (open && p.summary) {
+      if (hlPlanFullFresh(p.id)) p = HL_PLAN_FULL.get(p.id);
+      else if (HL_PLAN_FULL_FAILED.get(p.id) !== HL_PLANS_CHANGES) hlPlanEnsureFull(p.id, { render: true }).catch(ui.fail);
+    }
     const progress = p.trail.filter(function (step) { return progressSteps.has(step.what); });
     const latest = progress.at(-1), place = ui.topicTitle(p.at) ?? p.place?.title;
     const source = p.messageSource?.url || p.documentSource?.url, corrected = p.trail.some(function (step) { return step.what === 'sourceCorrected'; });
@@ -316,7 +407,6 @@ export default function (ui) {
       sub.unshift(hlPlanReason(latest.why));
       sub.push(t(HL_PLAN_STATE_KEYS[p.state]) + ' ' + hlPlanTime(latest.at));
     }
-    const open = ui.rowOpen(listId, p.id);
     const facts = attention?.facts.concat(declared || []) ?? [stalled && t('attentionIdle'), detail].filter(Boolean);
     if (open && p.dependencies) facts.unshift({ parts: [t('dependencies'), hlPlanReason(p.dependencies, p.prerequisites)], sep: ' · ' });
     function record(step) {
@@ -478,18 +568,29 @@ export default function (ui) {
   }
 
   models.hlPlans = function () {
+    if (!HL_TOPIC_TITLES.size) syncTopicTitles();
     const curRoute = ui.route();
     const topic = curRoute.route === 'chat' && ui.topic(), ls = ui.search.value('plans', { defaultScope: false });
-    const q = (ls.q || '').trim().toLowerCase();
-    const scope = hlPlanScope(ls, topic);
     const detail = curRoute.route === 'plans' ? curRoute.param : null;
     const seen = curRoute.route + ':' + curRoute.navSeq + ':' + (topic ? topic.id : '') + ':' + (detail || '');
     const moved = HL_PLANS.seen !== seen;
-    if (moved || (HL_PLANS.dirty && HL_PLANS_TIMER === null)) {
+    if (moved) {
       HL_PLANS.seen = seen;
-      if (moved && curRoute.route === 'plans' && HL_PLANS.jump?.id !== detail) HL_PLANS.jump = detail ? { id: detail } : null;
-      hlPlansQueue(0);
+      if (curRoute.route === 'plans' && HL_PLANS.jump?.id !== detail) HL_PLANS.jump = detail ? { id: detail } : null;
+      if (!HL_PLANS.jump && HL_PLANS.expandedByJump) {
+        HL_PLANS.limit = HL_PLANS_PAGE_SIZE;
+        HL_PLANS.expandedByJump = false;
+      }
     }
+    const needRead = !hlPlansFresh() || HL_PLANS.dirty;
+    if (needRead && (moved || HL_PLANS_TIMER === null)) {
+      hlPlansQueue(0);
+    } else if (!needRead && HL_PLANS.jump) {
+      const jump = hlPlansReveal();
+      scheduleJumpScroll(jump);
+    }
+    const q = (ls.q || '').trim().toLowerCase();
+    const scope = hlPlanScope(ls, topic);
     const sections = {
       sections: [{ v: 'items', label: t('sectionItems') }, { v: 'settings', label: t('sectionSettings') }],
       section: HL_PLANS.section, itemsShown: HL_PLANS.section === 'items', settingsShown: HL_PLANS.section === 'settings'
@@ -510,16 +611,55 @@ export default function (ui) {
       const pin = byDocument ? Number(!!b.pinned) - Number(!!a.pinned) : 0;
       return pin || (closed ? decided(b) - decided(a) : a.trail[0].at - b.trail[0].at);
     });
+    const scopeId = ls.conds.find(function (c) { return c.type === 'scope'; })?.id || 'all';
+    const filterKey = [HL_PLANS.state, HL_PLANS.groupBy, q, scopeId, scope.limited && topic ? topic.id : ''].join('\0');
+    if (HL_PLANS.filterKey !== filterKey) {
+      HL_PLANS.filterKey = filterKey;
+      HL_PLANS.limit = HL_PLANS_PAGE_SIZE;
+      HL_PLANS.expandedByJump = false;
+    }
     const groups = byDocument ? hlPlanDocumentGroups(plans, ordered) : hlPlanTopicGroups(ordered);
+    if (HL_PLANS.revealId) {
+      let pos = 0, foundPos = 0;
+      for (const g of groups) {
+        const idx = g.ids.indexOf(HL_PLANS.revealId);
+        if (idx >= 0) { foundPos = pos + idx + 1; break; }
+        pos += g.ids.length;
+      }
+      if (foundPos > HL_PLANS.limit) {
+        HL_PLANS.limit = Math.ceil(foundPos / HL_PLANS_PAGE_SIZE) * HL_PLANS_PAGE_SIZE;
+        HL_PLANS.expandedByJump = true;
+      }
+      HL_PLANS.revealId = '';
+    }
+    let shownCount = 0;
+    const pagedGroups = [];
+    for (const { ids, ...group } of groups) {
+      if (shownCount >= HL_PLANS.limit) break;
+      const remain = HL_PLANS.limit - shownCount;
+      const slice = ids.length > remain ? ids.slice(0, remain) : ids;
+      shownCount += slice.length;
+      const count = group.count != null ? group.count : ids.length;
+      pagedGroups.push({ ...group, count, items: ui.keyedList(slice, readPlanRow) });
+    }
+    const remaining = Math.max(0, ordered.length - shownCount);
+    const counts = { later: 0, doing: 0, closed: 0, all: plans.length };
+    for (const p of plans) {
+      if (p.state === 'later') counts.later++;
+      else if (p.state === 'doing') counts.doing++;
+      else counts.closed++;
+    }
     const groupByOptions = [['topic', t('groupByTopic')], ['document', t('groupByDocument')]];
     return {
       ...sections,
       search: { key: 'plans', inputId: 'hl-plans-q', placeholder: t('s05'), types: [], defaultScope: false },
-      state: HL_PLANS.state, groups: groups.map(function ({ ids, ...group }) { return { ...group, items: ui.keyedList(ids, readPlanRow) }; }),
+      state: HL_PLANS.state, groups: pagedGroups,
+      hasMore: !HL_PLANS.lineage && remaining > 0,
+      moreLabel: remaining > 0 ? t('showMore', remaining) : '',
       attention: HL_PLANS.state === 'attention', groupBy: HL_PLANS.groupBy, groupByOptions: groupByOptions,
       list: !HL_PLANS.lineage, switchView: t(HL_PLANS.lineage ? 'listView' : 'lineageView'),
       graph: HL_PLANS.lineage ? hlPlanLineage(all, visible, !!q || scope.limited || HL_PLANS.state !== 'all') : null,
-      filters: HL_PLAN_FILTER_KEYS.map(function (f) { return { v: f[0], label: t(f[1]), count: plans.filter(function (p) { return hlPlanState(p, f[0]); }).length }; }),
+      filters: HL_PLAN_FILTER_KEYS.map(function (f) { return { v: f[0], label: t(f[1]), count: counts[f[0]] }; }),
       empty: HL_PLANS.items === null ? t('loading') : HL_PLANS.items.length ? t('emptyFiltered') : t('emptyAll')
     };
   };
@@ -549,11 +689,18 @@ export default function (ui) {
   changes.hlPlansGroupBy = function (e) { HL_PLANS.groupBy = e.target.value; ui.render(); };
   actions.hlPlansState = function (d) { if (HL_PLANS.state !== d.v) HL_PLAN_ROW.touchAll(); HL_PLANS.state = d.v; ui.render(); };
   actions.hlPlansToggleView = function () { HL_PLANS.lineage = !HL_PLANS.lineage; ui.render(); };
+  actions.hlPlansMore = function () { HL_PLANS.limit += HL_PLANS_PAGE_SIZE; ui.render(); };
   actions.hlPlanOpenNode = function ({ id }) {
     const curRoute = ui.route();
     if (curRoute.route === 'plans' && curRoute.param === id) {
       HL_PLANS.jump = { id };
-      hlPlansQueue(0);
+      if (hlPlansFresh() && !HL_PLANS.dirty && hlPlan(id)) {
+        const jump = hlPlansReveal();
+        ui.render();
+        scheduleJumpScroll(jump);
+      } else {
+        hlPlansQueue(0);
+      }
       return;
     }
     ui.go('plans/' + id);
@@ -713,23 +860,41 @@ export default function (ui) {
     ui.render();
   };
   actions.hlPlanEdit = function ({ id }) {
+    const start = ui.route();
+    const from = { route: start.route, nav: start.navSeq, topic: ui.topic()?.id };
+    const stillHere = function () {
+      const now = ui.route();
+      return now.route === from.route && now.navSeq === from.nav && ui.topic()?.id === from.topic;
+    };
+    const finish = function () {
+      if (!stillHere()) return;
+      if (!hlPlansFresh()) { ui.toast(t('stillRefreshing')); return; }
+      const base = HL_PLANS.items.find(function (p) { return p.id === id; });
+      if (!base) { ui.toast(t('notFound')); return; }
+      if (base.summary && !hlPlanFullFresh(id)) {
+        return hlPlanEnsureFull(id).then(function () {
+          if (!stillHere()) return;
+          if (!hlPlansFresh()) { ui.toast(t('stillRefreshing')); return; }
+          openPlanEditor(id);
+        }, ui.fail);
+      }
+      openPlanEditor(id);
+    };
     if (!hlPlansFresh()) {
       // Opened from the overview: read the list first, then open only if the reader is still where it asked.
-      const start = ui.route();
-      const from = { route: start.route, nav: start.navSeq, topic: ui.topic()?.id };
       return hlPlansEnsureAll().then(function (items) {
-        const now = ui.route();
-        if (now.route !== from.route || now.navSeq !== from.nav || ui.topic()?.id !== from.topic) return;
+        if (!stillHere()) return;
         // Still changing after every read: say so rather than open an editor on an outdated plan.
         if (!items || !hlPlansFresh()) { ui.toast(t('stillRefreshing')); return; }
-        openPlanEditor(id);
+        return finish();
       }, ui.fail);
     }
-    openPlanEditor(id);
+    return finish();
   };
   function openPlanEditor(id) {
     // A current whole list is the answer: a plan it does not hold is gone, whatever an older read still shows.
-    const plan = hlPlansFresh() ? HL_PLANS.items.find(function (p) { return p.id === id; }) : hlPlan(id);
+    const base = hlPlansFresh() ? HL_PLANS.items.find(function (p) { return p.id === id; }) : hlPlan(id);
+    const plan = base ? hlPlanResolved(base) : null;
     if (!plan) { ui.toast(t('notFound')); return; }
     const when = hlPlanLocalTime(plan.when);
     const resumeAt = hlPlanLocalTime(plan.resumeAt);
@@ -841,7 +1006,16 @@ export default function (ui) {
       const item = context && context.item;
       if (!item) return;
       HL_PLANS.jump = { id: item, after: context.after };
-      hlPlansChanged();
+      if (hlPlansFresh() && !HL_PLANS.dirty && (item === 'attention' || hlPlan(item))) {
+        if (ui.shown('plans')) {
+          const jump = hlPlansReveal();
+          ui.render();
+          scheduleJumpScroll(jump);
+        }
+        return;
+      }
+      HL_PLANS.dirty = true;
+      if (ui.shown('plans')) hlPlansQueue(0);
     },
     update() {
       const id = ui.topic()?.id || '';
@@ -863,6 +1037,7 @@ export default function (ui) {
     dispose() {
       clearTimeout(HL_PLANS_TIMER);
       clearTimeout(HL_OVERVIEW.timer);
+      clearTimeout(HL_PLANS_EXPANDED_TIMER);
     }
   };
 }

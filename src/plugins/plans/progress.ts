@@ -165,7 +165,12 @@ export function assignmentContext(plan: Plan, assignee: string | undefined, getM
  * messages — what the viewer cannot see does not count. The board and the handoff point at the same progress. For a
  * plan not currently doing, the last started step's assignee stands in for the assignee.
  */
-export function latestWork(runtime: Ctx['runtime'], plan: Plan, viewer: string): { memberId: string; turn: TurnSummary; reply: Message | undefined; attempt: { read: string[] } | undefined } | undefined {
+export function latestWork(
+  runtime: Ctx['runtime'],
+  plan: Plan,
+  viewer: string,
+  summariesOf?: (topicId: string) => Iterable<{ memberId: string; turn: TurnSummary }>,
+): { memberId: string; turn: TurnSummary; reply: Message | undefined; attempt: { read: string[] } | undefined } | undefined {
   const a2a = runtime.get('a2a');
   const topicId = plan.at;
   if (!topicId) return undefined;
@@ -175,7 +180,7 @@ export function latestWork(runtime: Ctx['runtime'], plan: Plan, viewer: string):
   const { since, unanchored, related } = assignmentContext(plan, assignee, getMessage);
   const reminderId = assignmentMessageId(plan, plan.reminder ?? undefined);
   const matchesMember = (memberId: string) => !assignee || assignee === memberId;
-  for (const { memberId, turn } of a2a.turnSummaries(topicId)) {
+  for (const { memberId, turn } of summariesOf ? summariesOf(topicId) : a2a.turnSummaries(topicId)) {
     if (!matchesMember(memberId) || turn.endedAt === null) continue;
     if (turn.endedAt < since) {
       if (assignee) break;   // A member has one turn at a time in this topic.
@@ -195,7 +200,14 @@ export function latestWork(runtime: Ctx['runtime'], plan: Plan, viewer: string):
 }
 
 /** One live read of the board. Reuse topic facts within this read, never store a derived condition in the book. */
-export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], attentionMs: number, now = Date.now(), viewer?: string): (plan: Plan) => Observation {
+export function planProgress(
+  runtime: Ctx['runtime'],
+  plans: readonly Plan[],
+  attentionMs: number,
+  now = Date.now(),
+  viewer?: string,
+  opts?: { doneIds?: ReadonlySet<string> },
+): (plan: Plan) => Observation {
   const viewerId = viewer ?? OWNER_ID;
   const a2a = runtime.get('a2a'), topics = runtime.get('topics'), members = runtime.get('members');
   const history = runtime.get('messages').forMember(viewerId);
@@ -203,11 +215,20 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
   const health = runtime.has('memberHealth') ? runtime.get('memberHealth') : undefined;
   const background = runtime.has('background') ? runtime.get('background') : undefined;
   const i18n = runtime.get('i18n');
-  const done = new Set(plans.filter((plan) => plan.state === 'done').map((plan) => plan.id));
+  const done = opts?.doneIds ?? new Set(plans.filter((plan) => plan.state === 'done').map((plan) => plan.id));
   const messages = new Map<string, Message | undefined>();
   const getMessage = (id: string) => {
     if (!messages.has(id)) messages.set(id, history.get(id, { includeDeleted: true }));
     return messages.get(id);
+  };
+  const turnSummaries = new Map<string, { memberId: string; turn: TurnSummary }[]>();
+  const summariesOf = (topicId: string) => {
+    let list = turnSummaries.get(topicId);
+    if (!list) {
+      list = [...a2a.turnSummaries(topicId)];
+      turnSummaries.set(topicId, list);
+    }
+    return list;
   };
   const startedAt = (plan: Plan) => plan.trail.findLast(({ what }) => what === 'started')?.at ?? plan.trail[0]!.at;
   const floors = new Map<string, MessageHead[]>();
@@ -247,6 +268,7 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
   };
   const readTopic = (id: string) => ({
     live: a2a.live(id), unread: a2a.unread(id), jobs: background?.running(id) ?? [],
+    retries: a2a.queuedRetries(id, viewerId),
   });
   const topicFacts = new Map<string, ReturnType<typeof readTopic>>();
   const factsFor = (topicId: string) => {
@@ -399,7 +421,7 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
       return from && nextAt > now ? { ...advancing('unread'), nextAt } : undefined;
     };
     let silent = false, worked: { memberId: string; turn: TurnSummary } | undefined;
-    const found = latestWork(runtime, plan, viewerId);
+    const found = latestWork(runtime, plan, viewerId, summariesOf);
     if (found) {
       const { turn } = found;
       const endedAt = turn.endedAt!;
@@ -409,7 +431,7 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
         if (recovery?.waiting(turn.replyId, turn.id)) {
           return { signals: { ...signals, activity: { kind: 'recovering', reason: 'recovery' } } };
         }
-        if (a2a.queuedRetries(topic.id, viewerId).some((retry) => retry.turnId === turn.id)) return advancing('retry');
+        if (facts.retries.some((retry) => retry.turnId === turn.id)) return advancing('retry');
         const issue = health?.issue(topic.id, turn.replyId, turn.id, viewerId);
         if (issue) {
           const { signals: state } = blocked('failure', issue.reason ?? undefined);
@@ -461,8 +483,23 @@ export function planProgress(runtime: Ctx['runtime'], plans: readonly Plan[], at
   };
 }
 
+export interface ProgressBooks {
+  openEntries(): { topic: Topic; plan: Plan }[];
+  doneIds(): ReadonlySet<string>;
+  doneVersion(): number;
+}
+
+export interface ProgressTracker {
+  /** Synchronously flush any queued updates or due timers before reading signals. */
+  flush(now?: number): void;
+  /** Return live OWNER_ID signals for a plan from the incremental projection. */
+  signalsFor(plan: Plan): PlanSignals | undefined;
+  /** True once the tracker has populated its initial snapshot. */
+  initialized(): boolean;
+}
+
 /** The inbox receives only this plugin's keyed summary. Time wakes the same projection as an incoming change. */
-export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic: Topic; plan: Plan }[], link: (plan: Plan) => string,
+export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks, link: (plan: Plan) => string,
   attentionMs: number, update: {
     remind(home: Topic, plan: Plan, reminder: Reminder): void;
     answered(home: Topic, plan: Plan, reply: PlanAnswer): void;
@@ -474,25 +511,96 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
     hasSeparateNotice?(plan: Plan): boolean;
     /** Plans whose turn has come: noted, not held, with an arrangement, and ready or due. */
     ready?(plans: { topic: Topic; plan: Plan; rule: 'ready' | 'due' }[]): void;
-  }): void {
+  }): ProgressTracker {
   const notices = ctx.get('notices'), push = ctx.get('push'), i18n = ctx.get('i18n');
-  const members = ctx.get('members'), topics = ctx.get('topics');
+  const members = ctx.get('members'), topics = ctx.get('topics'), a2a = ctx.get('a2a');
   ctx.effect(i18n.register('plansAttention', noticePacks));
+
   let workTopics = new Set<string>();
+  const observations = new Map<string, { topic: Topic; plan: Plan; obs: Observation }>();
+  const topicMembersSig = new Map<string, string>();
+  const topicChannelSig = new Map<string, string>();
   let clock: NodeJS.Timeout | undefined;
   let lastSignals: string | undefined, lastNotice: string | undefined;
-  let pending = false, stopped = false;
+  let lastDoneVersion = -1;
+  let dirtyAll = true;
+  const dirtyTopics = new Set<string>();
+  let dirtyTimer = false;
+  let pending = false, stopped = false, hasInitialized = false;
 
-  function refresh() {
-    const all = books(), now = Date.now();
-    const read = planProgress(ctx.runtime, all.map(({ plan }) => plan), attentionMs, now);
-    const active = all.filter(({ topic, plan }) => !planArchived(topics, topic, plan)
-      && (plan.state === 'later' || plan.state === 'doing')
+  const membersSig = (topicId: string) => JSON.stringify(topics.get(topicId)?.members ?? null);
+  const channelSig = (topicId: string) => JSON.stringify([
+    a2a.unread(topicId).map((u) => `${u.memberId}:${u.messageId}`).sort(),
+    a2a.queuedRetries(topicId, OWNER_ID).map((r) => r.turnId).sort(),
+    a2a.live(topicId).map((t) => `${t.turnId}:${t.messageId}`).sort(),
+  ]);
+
+  const planTopicsOf = (home: Topic, plan: Plan): string[] => {
+    const ids = [home.id];
+    if (plan.at) ids.push(plan.at);
+    const waitTopic = requestTopic(waitRequest(plan));
+    if (waitTopic) ids.push(waitTopic);
+    const remTopic = requestTopic(plan.reminder ?? undefined);
+    if (remTopic) ids.push(remTopic);
+    return ids;
+  };
+
+  function refresh(now = Date.now()) {
+    const evalAll = dirtyAll || !hasInitialized;
+    const topicsChanged = new Set(dirtyTopics);
+    const evalTimer = dirtyTimer;
+    dirtyAll = false;
+    dirtyTopics.clear();
+    dirtyTimer = false;
+
+    const active = books.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan)
       && (!plan.suspended || !!plan.resumeAt))
       .sort((a, b) => a.plan.id.localeCompare(b.plan.id));
-    workTopics = new Set(active.flatMap(({ plan }) => !plan.suspended && plan.state === 'doing' && plan.at
-      ? [plan.at, requestTopic(waitRequest(plan)) ?? plan.at, requestTopic(plan.reminder ?? undefined) ?? plan.at] : []));
-    const items = active.map(({ topic, plan }) => ({ topic, plan, ...read(plan) }));
+    const activeIds = new Set(active.map(({ plan }) => plan.id));
+    for (const id of observations.keys()) if (!activeIds.has(id)) observations.delete(id);
+
+    const nextWorkTopics = new Set<string>();
+    for (const { plan } of active) {
+      if (plan.suspended || plan.state !== 'doing' || !plan.at) continue;
+      nextWorkTopics.add(plan.at);
+      const waitTopic = requestTopic(waitRequest(plan));
+      if (waitTopic) nextWorkTopics.add(waitTopic);
+      const remTopic = requestTopic(plan.reminder ?? undefined);
+      if (remTopic) nextWorkTopics.add(remTopic);
+    }
+    workTopics = nextWorkTopics;
+    for (const id of topicMembersSig.keys()) if (!workTopics.has(id)) topicMembersSig.delete(id);
+    for (const id of topicChannelSig.keys()) if (!workTopics.has(id)) topicChannelSig.delete(id);
+    for (const id of workTopics) {
+      if (!topicMembersSig.has(id)) topicMembersSig.set(id, membersSig(id));
+      if (!topicChannelSig.has(id)) topicChannelSig.set(id, channelSig(id));
+    }
+
+    const doneVer = books.doneVersion();
+    const doneChanged = doneVer !== lastDoneVersion;
+    lastDoneVersion = doneVer;
+
+    const toEval = evalAll ? active : active.filter(({ topic, plan }) => {
+      const prev = observations.get(plan.id);
+      if (!prev || prev.plan !== plan || prev.topic.id !== topic.id) return true;
+      if (doneChanged && plan.state === 'later' && !plan.suspended && planRefs(plan.dependencies ?? '').length > 0) return true;
+      if (evalTimer && prev.obs.nextAt !== undefined && prev.obs.nextAt <= now) return true;
+      return planTopicsOf(topic, plan).some((id) => topicsChanged.has(id));
+    });
+
+    if (toEval.length) {
+      const read = planProgress(ctx.runtime, toEval.map(({ plan }) => plan), attentionMs, now, undefined, { doneIds: books.doneIds() });
+      for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan) });
+      const syncTopics = evalAll ? workTopics : topicsChanged;
+      for (const id of syncTopics) {
+        if (!workTopics.has(id)) continue;
+        topicMembersSig.set(id, membersSig(id));
+        topicChannelSig.set(id, channelSig(id));
+      }
+    }
+
+    const items = active.map(({ topic, plan }) => ({ topic, plan, ...observations.get(plan.id)!.obs }));
+    hasInitialized = true;
     const signals = JSON.stringify(items.map(({ plan, signals }) => [plan.id, signals]));
     if (signals !== lastSignals) {
       lastSignals = signals;
@@ -526,7 +634,9 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
     }
     clearTimeout(clock);
     const next = items.reduce((at, item) => Math.min(at, item.nextAt ?? Infinity), Infinity);
-    if (Number.isFinite(next)) clock = setTimeout(schedule, Math.min(2 ** 31 - 1, Math.max(1, next - Date.now()))).unref();
+    if (Number.isFinite(next)) {
+      clock = setTimeout(() => { dirtyTimer = true; schedule(); }, Math.min(2 ** 31 - 1, Math.max(1, next - Date.now()))).unref();
+    }
   }
 
   function schedule() {
@@ -539,20 +649,48 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
     });
   }
 
-  const changed = (topicId: string) => { if (workTopics.has(topicId)) schedule(); };
-  ctx.on('plans.changed', schedule);
-  ctx.on('topic.updated', schedule);
-  ctx.on('plugin.changed', schedule);
-  ctx.on('members.changed', schedule);
-  ctx.on('recovery.changed', schedule);
-  ctx.on('memberHealth.changed', schedule);
-  ctx.on('channel.updated', ({ topicId }) => changed(topicId));
-  ctx.on('message.appended', ({ message }) => changed(message.topicId));
-  ctx.on('message.deleted', ({ topicId }) => changed(topicId));
-  ctx.on('turn.started', ({ turn }) => changed(turn.topicId));
-  ctx.on('turn.ended', ({ turn }) => changed(turn.topicId));
-  ctx.on('background.started', ({ topicId }) => changed(topicId));
-  ctx.on('background.finished', ({ topicId }) => changed(topicId));
+  const markAll = () => { dirtyAll = true; schedule(); };
+  const changedTopic = (topicId: string) => {
+    if (!workTopics.has(topicId)) return;
+    dirtyTopics.add(topicId);
+    schedule();
+  };
+  ctx.on('plans.changed', ({ topicIds }) => {
+    for (const id of topicIds) dirtyTopics.add(id);
+    schedule();
+  });
+  ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
+    if (tree?.archiveDelta || trashChanged?.length) {
+      markAll();
+      return;
+    }
+    if (!workTopics.has(topic.id)) return;
+    const sig = JSON.stringify(topic.members ?? null);
+    if (sig === topicMembersSig.get(topic.id)) return;
+    topicMembersSig.set(topic.id, sig);
+    dirtyTopics.add(topic.id);
+    schedule();
+  });
+  ctx.on('topic.purged', markAll);
+  ctx.on('plugin.changed', markAll);
+  ctx.on('members.changed', markAll);
+  ctx.on('recovery.changed', markAll);
+  ctx.on('memberHealth.changed', markAll);
+  ctx.on('channel.updated', ({ topicId }) => {
+    if (!workTopics.has(topicId)) return;
+    const sig = channelSig(topicId);
+    if (sig === topicChannelSig.get(topicId)) return;
+    topicChannelSig.set(topicId, sig);
+    dirtyTopics.add(topicId);
+    schedule();
+  });
+  ctx.on('message.appended', ({ message }) => changedTopic(message.topicId));
+  ctx.on('message.changed', ({ message }) => changedTopic(message.topicId));
+  ctx.on('message.deleted', ({ topicId }) => changedTopic(topicId));
+  ctx.on('turn.started', ({ turn }) => changedTopic(turn.topicId));
+  ctx.on('turn.ended', ({ turn }) => changedTopic(turn.topicId));
+  ctx.on('background.started', ({ topicId }) => changedTopic(topicId));
+  ctx.on('background.finished', ({ topicId }) => changedTopic(topicId));
   const stop = () => {
     if (stopped) return;
     stopped = true;
@@ -561,6 +699,31 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: () => { topic
   };
   ctx.on('host.stopping', stop);
   ctx.effect(stop);
-  if (ctx.runtime.ready) schedule();
-  else ctx.hook('host.ready', schedule);
+  if (ctx.runtime.ready) markAll();
+  else ctx.hook('host.ready', markAll);
+
+  return {
+    flush(now = Date.now()) {
+      if (stopped || !ctx.runtime.ready) return;
+      let hasDue = false;
+      if (hasInitialized && !pending && !dirtyAll && !dirtyTopics.size && !dirtyTimer) {
+        for (const { obs } of observations.values()) {
+          if (obs.nextAt !== undefined && obs.nextAt <= now) {
+            hasDue = true;
+            break;
+          }
+        }
+      }
+      if (!hasInitialized || pending || dirtyAll || dirtyTopics.size || dirtyTimer || hasDue) {
+        if (hasDue) dirtyTimer = true;
+        pending = false;
+        try { refresh(now); } catch (error) { ctx.runtime.onError('plans progress', error); }
+      }
+    },
+    signalsFor(plan) {
+      if (stopped || !hasInitialized) return undefined;
+      return observations.get(plan.id)?.obs.signals;
+    },
+    initialized: () => hasInitialized && !stopped,
+  };
 }

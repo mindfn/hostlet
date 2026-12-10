@@ -317,7 +317,7 @@ test('the public SDK operations describe their actual successful JSON responses'
     'topics.remove', 'topics.about', 'topics.caps', 'topics.cap_set', 'topics.ref_add',
     'topics.ref_update', 'topics.ref_remove', 'topics.summary_set', 'topics.log', 'topics.undo',
     'channel.messages', 'channel.send', 'channel.state', 'members.list', 'members.owner', 'host.status',
-    'plans.note', 'plans.list', 'plans.set', 'plans.start',
+    'plans.note', 'plans.list', 'plans.get', 'plans.set', 'plans.start',
   ].sort();
   type Operation = {
     operationId: string;
@@ -412,7 +412,9 @@ test('the public SDK operations describe their actual successful JSON responses'
   assert.equal(status.you.instance.memberId, ann.id);
 
   const plan = await call<{ id: string }>('plans.note', topic + '/plans', { title: 'Try a client', message: followup.message.id });
+  await call('plans.get', '/api/plans/' + plan.id);
   await call('plans.list');
+  await call('plans.list', '/api/plans?closed=true&summary=true');
   await call('plans.start', `/api/plans/${plan.id}/start`, { topic: child.id, member: ann.id });
   await call('plans.set', `/api/plans/${plan.id}`, { state: 'done', pinned: true, why: 'Verified' });
   assert.deepEqual([...checked].sort(), expected);
@@ -1598,7 +1600,7 @@ test('plan_note is generated from the declaration, with the topic filled in cent
   const { result } = await listed.json() as { result: { tools: { name: string; inputSchema: { properties: object; required: string[] } }[] } };
   assert.deepEqual(result.tools.map((one) => [one.name, Object.keys(one.inputSchema.properties), one.inputSchema.required]), [
     ['plan_note', ['description', 'trigger', 'when', 'dependencies', 'prerequisites', 'suspended', 'resumeAt', 'dispatch', 'state', 'at', 'title', 'message', 'doc', 'acceptance', 'statement'], ['title']],
-    ['plan_list', ['topic', 'state', 'closed'], []],
+    ['plan_list', ['topic', 'state', 'closed', 'summary'], []],
     ['plan_set', ['id', 'description', 'trigger', 'when', 'dependencies', 'prerequisites', 'suspended', 'resumeAt', 'dispatch', 'waiting', 'acceptance', 'check', 'statement', 'message', 'doc', 'state', 'at', 'member', 'why', 'where', 'title', 'pinned', 'topic'], ['id']],
     ['plan_start', ['id', 'topic', 'title', 'member', 'parent'], ['id']],
   ]);
