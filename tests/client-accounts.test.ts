@@ -323,8 +323,12 @@ test('reloading the keys plugin waits for an accepted account creation', async (
   }));
   const creation = entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'Slow', id: 'account_reload1' }) as Promise<{ id: string; dir: string }>;
   await new Promise((resolve) => setTimeout(resolve, 60));
-  await entry.invoke('host.plugin_reload', { name: 'keys' });
+  const reload = entry.invoke('host.plugin_reload', { name: 'keys' });
+  // The reload must not return while an accepted creation is still initializing.
+  const first = await Promise.race([creation.then(() => 'creation'), reload.then(() => 'reload')]);
+  assert.equal(first, 'creation', 'the reload waits until the in-flight creation finishes');
   const account = await creation;
+  await reload;
   const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string }[];
   assert.ok(listed.some((item) => item.id === 'account_reload1'), 'the old creation registered before the reload finished');
   assert.ok(existsSync(account.dir));
