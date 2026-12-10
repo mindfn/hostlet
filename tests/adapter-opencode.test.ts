@@ -1,0 +1,15 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { planSignedIn } from '../src/plugins/adapter-opencode/index.ts';
+
+test('the plan sign-in reads only a well-formed auth list', () => {
+  const list = (connections: object[]) => JSON.stringify([{ id: 'google-ai-plan', connections }]);
+  assert.equal(planSignedIn(list([{ type: 'credential', id: 'cred_1' }])), true);
+  assert.equal(planSignedIn(list([{ type: 'env', name: 'GOOGLE_KEY' }])), false);
+  assert.equal(planSignedIn(list([])), false);
+  assert.equal(planSignedIn('[]'), false);
+  assert.equal(planSignedIn(JSON.stringify([{ id: 'other', connections: [{ type: 'credential', id: 'x' }] }])), false);
+  // A body that is not a list is an unknown state: callers must not read it as signed out.
+  assert.throws(() => planSignedIn('{}'), /不是列表/);
+  assert.throws(() => planSignedIn('not json'));
+});

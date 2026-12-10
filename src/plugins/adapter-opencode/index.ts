@@ -53,6 +53,14 @@ function planCredentialId(stdout: string): string | undefined {
   }
 }
 
+/** Whether the auth list holds a plan credential. A list that is not an array is an unknown state, not signed out. */
+export function planSignedIn(stdout: string): boolean {
+  const list = JSON.parse(stdout) as unknown;
+  if (!Array.isArray(list)) throw new Error('OpenCode auth list 不是列表');
+  return (list as { id?: string; connections?: { type?: string }[] }[])
+    .some((item) => item.id === 'google-ai-plan' && item.connections?.some((connection) => connection.type === 'credential'));
+}
+
 /**
  * opencode over ACP (measured with opencode 1.17.3). It takes MCP servers from `session/new` like the others.
  * What is its own: the member-level text goes in through a config file — `OPENCODE_CONFIG` names an
@@ -126,10 +134,7 @@ export function opencodeAdapterPlugin(home: Home) {
               // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
               const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
                 { cwd: dir, env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' });
-              const list = JSON.parse(stdout) as unknown;
-              if (!Array.isArray(list)) throw new Error('OpenCode auth list 不是列表');
-              return (list as { id?: string; connections?: { type?: string }[] }[])
-                .some((item) => item.id === 'google-ai-plan' && item.connections?.some((c) => c.type === 'credential'));
+              return planSignedIn(stdout);
             },
             login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
             // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.
