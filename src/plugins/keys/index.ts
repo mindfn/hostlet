@@ -288,6 +288,14 @@ export default function keysPlugin(home: Home): Plugin {
               throw error;
             }
           });
+          try {
+            // A client that needs its own database first (e.g. opencode) must succeed before the account is reported ready.
+            await client.env(dir(account));
+          } catch (error) {
+            unregister(account.id);
+            rmSync(dir(account), { recursive: true, force: true });
+            throw new HttpError(409, `账号目录初始化失败：${errorText(error)}`);
+          }
           return await publicItem(account);
         },
       }));

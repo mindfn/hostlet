@@ -234,6 +234,22 @@ test('an account whose method the client dropped is unavailable, refuses operati
   assert.equal((await fetch(`${url}/api/keys/${account.id}`, { method: 'DELETE' })).status, 200);
 });
 
+test('an account whose client cannot initialize its directory is not reported created', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('bad-init', {
+    ...echo, account: {
+      env: () => { throw new Error('cannot create the private database'); },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad' }), /初始化失败/);
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { adapter?: string }[];
+  assert.equal(listed.some((item) => item.adapter === 'bad-init'), false);
+});
+
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());

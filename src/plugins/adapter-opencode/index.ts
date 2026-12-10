@@ -114,7 +114,7 @@ export function opencodeAdapterPlugin(home: Home) {
                   OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_DB: db,
                   XDG_DATA_HOME: join(dir, 'prime', 'data'), XDG_CONFIG_HOME: join(dir, 'prime', 'config'), XDG_CACHE_HOME: join(dir, 'prime', 'cache'),
                 },
-              }).catch(() => {});
+              });
             }
             return { OPENCODE_DB: db };
           },
@@ -126,8 +126,10 @@ export function opencodeAdapterPlugin(home: Home) {
               // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
               const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
                 { cwd: dir, env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' });
-              const list = JSON.parse(stdout) as { id?: string; connections?: { type?: string; id?: string }[] }[];
-              return Array.isArray(list) && list.some((item) => item.id === 'google-ai-plan' && item.connections?.some((c) => c.type === 'credential'));
+              const list = JSON.parse(stdout) as unknown;
+              if (!Array.isArray(list)) throw new Error('OpenCode auth list 不是列表');
+              return (list as { id?: string; connections?: { type?: string }[] }[])
+                .some((item) => item.id === 'google-ai-plan' && item.connections?.some((c) => c.type === 'credential'));
             },
             login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
             // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.
