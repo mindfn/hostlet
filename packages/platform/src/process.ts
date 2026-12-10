@@ -1,4 +1,5 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -24,25 +25,102 @@ const STOP_GRACE_MS = 2000;
 const EXIT_DRAIN_IDLE_MS = 300;
 const EXIT_DRAIN_MAX_MS = 1500;
 
+// Scan only on shutdown, in the watchdog. A process can leave the group but still carry the
+// spawn ID. Ancestry also finds descendants launched with a clean environment. Match their start
+// times before reusing PID hints after the TERM grace period.
+const POSIX_SWEEP = String.raw`
+  export PATH=/usr/bin:/bin LC_ALL=C
+  seen=
+  snapshot() {
+    if [ -r /proc/self/stat ]; then
+      ps -ax -o pid=,ppid=,pgid=,lstart=
+      printf '%s\0' /proc/[0-9]*/environ |
+        xargs -0 grep -aHzEm1 '^HOSTLET_SPAWN_ID=[0-9a-f-]{36}$' 2>/dev/null | tr '\000' '\n'
+    else
+      ps axeww -o pid=,ppid=,pgid=,lstart=,command=
+    fi
+  }
+  sweep() {
+    targets=$(
+      { snapshot; printf '%s\n' "$seen"; } | awk -v root="$$" '
+        BEGIN { marker = ENVIRON["HOSTLET_SPAWN_ID"] }
+        /^\/proc\/[0-9]+\/environ:/ {
+          split($0, path, "/");
+          owner[path[3]] = substr($0, index($0, "=") + 1);
+          next;
+        }
+        $1 == "seen" { prior[$2] = $3 " " $4 " " $5 " " $6 " " $7; next }
+        $1 ~ /^[0-9]+$/ && $1 > 1 && NF >= 8 {
+          pid = $1;
+          group[pid] = $3;
+          started[pid] = $4 " " $5 " " $6 " " $7 " " $8;
+          children[$2] = children[$2] " " pid;
+          if (match($0, /[[:blank:]]HOSTLET_SPAWN_ID=[0-9a-f-]+([[:blank:]]|$)/)) {
+            env = substr($0, RSTART, RLENGTH);
+            sub(/^[[:blank:]]HOSTLET_SPAWN_ID=/, "", env);
+            sub(/[[:blank:]]$/, "", env);
+            if (length(env) == 36) owner[pid] = env;
+          }
+        }
+        function add(pid) {
+          if (!(pid in tree)) {
+            tree[pid] = 1;
+            queue[++tail] = pid;
+          }
+        }
+        END {
+          # Leave nested managed groups to their own watchdog when their host loses fd 3.
+          for (pid in group) {
+            if (group[pid] != root && owner[pid] != "" && owner[pid] != marker) nested[group[pid]] = 1;
+          }
+          for (pid in group) {
+            if (!(group[pid] in nested) && (group[pid] == root || owner[pid] == marker || started[pid] == prior[pid])) add(pid);
+          }
+          for (i = 1; i <= tail; i++) {
+            count = split(children[queue[i]], descendants, " ");
+            for (j = 1; j <= count; j++) {
+              pid = descendants[j];
+              if (!(group[pid] in nested)) add(pid);
+            }
+          }
+          for (pid in tree) if (group[pid] != root) print "seen", pid, started[pid];
+        }
+      '
+    )
+    while read -r label pid started; do
+      if [ -n "$pid" ]; then kill -s "$1" "$pid"; fi
+    done <<EOF
+$targets
+EOF
+    seen=$targets
+  }
+  signal_tree() {
+    sweep "$1"
+    kill -s "$1" 0
+  }
+`;
+
 // The launcher execs the actual command in place, retaining its PID and stdio. A shell in that
-// same group owns the read end of fd 3. It can signal its own group even after the leader exits.
+// same group owns the read end of fd 3 and can clean up after the leader or the host exits.
 const POSIX_LAUNCH = String.raw`
 set +m
+shift
 (
   trap '' TERM
+${POSIX_SWEEP}
   grace=0.3
   term_sent=
   while IFS= read -r action <&3; do
     case "$action" in
-      term) kill -s TERM 0; term_sent=yes ;;
-      kill) kill -s KILL 0 ;;
+      term) signal_tree TERM; term_sent=yes ;;
+      kill) signal_tree KILL ;;
       retire) grace=${STOP_GRACE_MS / 1000}; break ;;
     esac
   done
   exec 3<&-
-  if [ "$action" != retire ] || [ -z "$term_sent" ]; then kill -s TERM 0; fi
+  if [ "$action" != retire ] || [ -z "$term_sent" ]; then signal_tree TERM; fi
   /bin/sleep "$grace"
-  kill -s KILL 0
+  signal_tree KILL
 ) </dev/null >/dev/null 2>&1 &
 exec 3<&-
 if [ -n "$BASH_VERSION" ]; then
@@ -127,8 +205,12 @@ export function startChild(command: string, args: readonly string[], opts: Child
         : spawn([command, ...args].map(quoteWindowsCommandArg).join(' '), [], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'], shell: true });
     }
   } else {
-    proc = spawn('/bin/sh', ['-c', POSIX_LAUNCH, 'hostlet', ...(opts.shell ? ['/bin/sh', '-c', command, ...args] : [command, ...args])], {
-      cwd, env, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true,
+    const spawnId = randomUUID();
+    const argv = opts.shell ? ['/bin/sh', '-c', command, ...args] : [command, ...args];
+    // macOS hides environment data for protected system binaries such as /bin/sh.
+    // The watchdog also exposes its spawn ID in its args so outer watchdogs can spot it.
+    proc = spawn('/bin/sh', ['-c', POSIX_LAUNCH, 'hostlet', `HOSTLET_SPAWN_ID=${spawnId}`, ...argv], {
+      cwd, env: { ...env, HOSTLET_SPAWN_ID: spawnId }, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true,
     });
   }
   const watchdog = proc.stdio[3] as Duplex | undefined;
@@ -162,6 +244,7 @@ export function startChild(command: string, args: readonly string[], opts: Child
     if (watchdog?.writable) {
       watchdog.write(force ? 'kill\n' : 'term\n');
     } else if (windows && proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
+      // Once the root exits, taskkill cannot identify its original tree by PID.
       spawnSync('taskkill', ['/pid', String(proc.pid), '/T', ...(force ? ['/F'] : [])]);
     }
   };
