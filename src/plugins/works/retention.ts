@@ -295,6 +295,27 @@ export async function removeVerifiedTarget(
 }
 
 /** The keep rules for one resource of a live topic, judged as cleanup judges them. */
+/** The four keep rules on one resource, judged from the record: shared by the synchronous and the full query. */
+function marksAt(address: string, file: string, base: string, policy: Pick<Policy, 'marks' | 'mounted'>): ResourceMarks {
+  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
+  const { retained = [], pinned } = policy.marks;
+  return {
+    retained: retained.some((root) => resourceWithin(address, root as ResourceRef)),
+    pinned: pinned.includes(address),
+    mounted: mounted.some((root) => relativeFile(root, file) !== undefined),
+    protectedDescendant: hasProtectedDescendant(address as ResourceRef, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
+  };
+}
+
+/** Where a topic resource is on disk: its canonical address and file inside the topic's real folder. */
+function located(topic: Topic, resource: string, base: string) {
+  const parsed = parseResource(resource);
+  if (parsed?.kind !== 'topic' || parsed.topicId !== topic.id) return;
+  const file = parsed.path ? join(base, parsed.path) : base;
+  if (relativeFile(base, file) === undefined) return;
+  return { address: topicPathResource(topic.id, parsed.path), file };
+}
+
 /**
  * The keep marks on one topic resource, read synchronously from what is recorded now: kept, pinned, mounted, or holding
  * any of those below it. For a caller that must decide and act without yielding (removing a folder right after).
@@ -302,47 +323,29 @@ export async function removeVerifiedTarget(
  */
 export function resourceMarks(topic: Topic, resource: string, policy: Pick<Policy, 'marks' | 'mounted'>): ResourceMarks | undefined {
   if (topic.deletedAt !== null || topic.archivedAt !== null) return;
-  const parsed = parseResource(resource);
-  if (parsed?.kind !== 'topic' || parsed.topicId !== topic.id) return;
-  const address = topicPathResource(topic.id, parsed.path);
   let base: string;
   try { base = realpathSync.native(topic.dir); } catch { return; }
-  const file = parsed.path ? join(base, parsed.path) : base;
-  if (relativeFile(base, file) === undefined) return;
-  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
-  const { retained = [], pinned } = policy.marks;
-  return {
-    retained: retained.some((root) => resourceWithin(address, root as ResourceRef)),
-    pinned: pinned.includes(address),
-    mounted: mounted.some((root) => relativeFile(root, file) !== undefined),
-    protectedDescendant: hasProtectedDescendant(address, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
-  };
+  const at = located(topic, resource, base);
+  return at && marksAt(at.address, at.file, base, policy);
 }
 
 export async function resourceProtection(
   topic: Topic, resource: string, policy: Pick<Policy, 'marks' | 'mounted'>,
 ): Promise<ResourceProtection | undefined> {
   if (topic.deletedAt !== null || topic.archivedAt !== null) return;
-  const parsed = parseResource(resource);
-  if (parsed?.kind !== 'topic' || parsed.topicId !== topic.id) return;
-  const address = topicPathResource(topic.id, parsed.path);
   let base: string;
   try { base = await realpath(topic.dir); }
   catch (error) { if (disappeared(error)) return; throw error; }
-  const file = parsed.path ? join(base, parsed.path) : base;
-  if (relativeFile(base, file) === undefined) return;
-  const mounted = policy.mounted.filter((root) => relativeFile(join(base, 'tmp'), root) !== undefined);
-  const { retained = [], pinned } = policy.marks;
+  const at = located(topic, resource, base);
+  if (!at) return;
+  const { file } = at;
   const stat = await fileStat(file);
   const directory = !!stat?.isDirectory() && file !== base;
   const measured = directory ? await measureUnit(file, stat!) : undefined;
   // The same answer cleanup gives: the folder's own marker, as the volume or the case-blind walk sees it.
   const self = directory && (await isCheckout(file) || (!!measured?.gitAny && !measured.gitDescendant) || (measured?.marked ?? []).includes(file));
   return {
-    retained: retained.some((root) => resourceWithin(address, root as ResourceRef)),
-    pinned: pinned.includes(address),
-    mounted: mounted.some((root) => relativeFile(root, file) !== undefined),
-    protectedDescendant: hasProtectedDescendant(address, policy.marks) || mounted.some((root) => root !== file && relativeFile(file, root) !== undefined),
+    ...marksAt(at.address, file, base, policy),
     gitSelf: self || (file !== base && await insideCheckout(base, file)),
     // Reported on its own: a checkout (or a folder inside one) may still hold another repository below it.
     gitDescendant: !!measured?.gitDescendant,
