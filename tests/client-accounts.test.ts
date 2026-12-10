@@ -253,7 +253,7 @@ test('native logins stay separate through terminal login, model discovery, turns
     const accounts = await Promise.all(['North', 'South'].map((name) =>
       json<Account>('/api/keys/accounts', { name: adapter + '-' + name, adapter })));
     for (const account of accounts) {
-      assert.deepEqual(Object.keys(account).sort(), ['adapter', 'dir', 'id', 'loggedIn', 'managedDir', 'name']);
+      assert.deepEqual(Object.keys(account).sort(), ['adapter', 'dir', 'id', 'loggedIn', 'managedDir', 'method', 'name']);
       assert.equal(account.loggedIn, false);
       assert.equal(statSync(join(h.home, 'secrets', 'accounts', account.id)).mode & 0o777, 0o700);
       if (adapter === 'devin') {
@@ -400,13 +400,15 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   }
 
   // Adapter capabilities: claude, codex, kimi all declare account; only claude declares accountToken.
-  const adapters = await json<{ name: string; capabilities: { account: boolean; accountToken?: { label: string } } }[]>('/api/adapters');
+  const adapters = await json<{ name: string; capabilities: { account: boolean; accountMethods?: { id: string; name: string; token?: { label: string } }[] } }[]>('/api/adapters');
   for (const name of ['claude', 'codex', 'kimi']) {
     assert.equal(adapters.find((a) => a.name === name)?.capabilities.account, true);
   }
-  assert.ok(adapters.find((a) => a.name === 'claude')?.capabilities.accountToken?.label);
-  assert.equal(adapters.find((a) => a.name === 'codex')?.capabilities.accountToken, undefined);
-  assert.equal(adapters.find((a) => a.name === 'kimi')?.capabilities.accountToken, undefined);
+  const claudeMethods = adapters.find((a) => a.name === 'claude')?.capabilities.accountMethods ?? [];
+  assert.ok(claudeMethods.some((m) => m.token?.label));
+  assert.ok(claudeMethods.some((m) => !m.token));
+  assert.equal((adapters.find((a) => a.name === 'codex')?.capabilities.accountMethods ?? []).some((m) => m.token), false);
+  assert.equal((adapters.find((a) => a.name === 'kimi')?.capabilities.accountMethods ?? []).some((m) => m.token), false);
 
   // Token mode validation: rejected on non-token adapters and rejected when empty.
   assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Bad', adapter: 'codex', authMode: 'token', token: 'tok' })).status, 409);

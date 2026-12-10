@@ -7,7 +7,7 @@ import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
-import { SessionGoneError } from './types.ts';
+import { clientLoginMethods, SessionGoneError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
 
@@ -1330,12 +1330,18 @@ export const instancesPlugin = (home: Home): Plugin => ({
         capabilities: {
           detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
           keys: adapter.protocols ?? [], account: !!adapter.account,
-          ...(adapter.account?.token ? {
-            accountToken: {
-              label: adapter.account.token.label,
-              ...(adapter.account.token.placeholder ? { placeholder: adapter.account.token.placeholder } : {}),
-              ...(adapter.account.token.help ? { help: adapter.account.token.help } : {}),
-            },
+          ...(adapter.account ? {
+            accountMethods: clientLoginMethods(adapter.account, adapter.title).map((method) => ({
+              id: method.id,
+              name: method.name,
+              ...(method.token ? {
+                token: {
+                  label: method.token.label,
+                  ...(method.token.placeholder ? { placeholder: method.token.placeholder } : {}),
+                  ...(method.token.help ? { help: method.token.help } : {}),
+                },
+              } : {}),
+            })),
           } : {}),
           command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
         },

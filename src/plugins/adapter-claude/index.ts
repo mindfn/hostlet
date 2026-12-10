@@ -461,27 +461,35 @@ export const claudeAdapter: Adapter = {
   protocols: ['anthropic'],
   account: {
     env: (dir) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir }),
-    async checkLogin(dir, env) {
-      let stdout = '';
-      try {
-        ({ stdout } = await runClaude('claude', ['auth', 'status', '--json'], {
-          cwd: dir, env: { ...process.env, ...env }, timeout: 10_000,
-        }));
-      } catch (error: any) {
-        if (typeof error?.stdout === 'string' && error.stdout.trim()) stdout = error.stdout;
-        else throw error;
-      }
-      return (JSON.parse(stdout) as { loggedIn?: unknown }).loggedIn === true;
-    },
-    login: ['claude', 'auth', 'login'],
-    logout: ['claude', 'auth', 'logout'],
-    loginBrowser: { endpoint: 'https://claude.com/cai/oauth/authorize', env: { BROWSER: 'none' } },
-    token: {
-      label: '长效订阅 Token（claude setup-token）',
-      placeholder: 'sk-ant-oat01-…',
-      help: '在终端运行 claude setup-token 获取一年期订阅 Token，明文仅存在数据目录的 secrets/ 里，界面不再回显。',
-      env: (dir, token) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: token }),
-    },
+    methods: [
+      {
+        id: 'login', name: '浏览器登录',
+        async checkLogin(dir, env) {
+          let stdout = '';
+          try {
+            ({ stdout } = await runClaude('claude', ['auth', 'status', '--json'], {
+              cwd: dir, env: { ...process.env, ...env }, timeout: 10_000,
+            }));
+          } catch (error: any) {
+            if (typeof error?.stdout === 'string' && error.stdout.trim()) stdout = error.stdout;
+            else throw error;
+          }
+          return (JSON.parse(stdout) as { loggedIn?: unknown }).loggedIn === true;
+        },
+        login: ['claude', 'auth', 'login'],
+        logout: ['claude', 'auth', 'logout'],
+        loginBrowser: { endpoint: 'https://claude.com/cai/oauth/authorize', env: { BROWSER: 'none' } },
+      },
+      {
+        id: 'token', name: '长效订阅 Token（claude setup-token）',
+        token: {
+          label: '长效订阅 Token（claude setup-token）',
+          placeholder: 'sk-ant-oat01-…',
+          help: '在终端运行 claude setup-token 获取一年期订阅 Token，明文仅存在数据目录的 secrets/ 里，界面不再回显。',
+          env: (dir, token) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir, CLAUDE_CODE_OAUTH_TOKEN: token }),
+        },
+      },
+    ],
   },
   async options(_fresh, key) {
     const window = contextWindowOption(false);

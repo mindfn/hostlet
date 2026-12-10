@@ -76,30 +76,37 @@ export function opencodeAdapterPlugin(home: Home) {
         return windows;
       },
       // Without an API key: the client's own Google AI Ultra plan sign-in (opencode v2 integration `google-ai-plan`).
-      // The account directory isolates the client's database and config (OPENCODE_DB/OPENCODE_CONFIG_DIR), and each
-      // account's own private service is used, so it never reads the owner's login or another account's; HOME and XDG
+      // The account directory isolates the data dir, database and config, and each account gets its own private
+      // service, so it never reads the owner's login, legacy auth.json or another account's; HOME and XDG_CONFIG_HOME
       // stay untouched so the member's tools keep their usual git/gh environment.
       ...(hasPlanSignIn() ? {
         account: {
-          env: (dir) => ({ OPENCODE_DB: join(dir, 'opencode.db'), OPENCODE_CONFIG_DIR: dir }),
-          async checkLogin(dir, env) {
-            if (!existsSync(join(dir, 'opencode.db'))) return false;
-            // A failed query throws, so the caller can tell "cannot check" from a confirmed signed-out state.
-            const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
-              { cwd: dir, env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' });
-            return planCredentialId(stdout) !== undefined;
-          },
-          login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
-          // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.
-          logout: (env) => {
-            const credentials = { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' as const };
-            let id = '';
-            try {
-              id = planCredentialId(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials))) ?? '';
-            } catch { /* logged out or unreadable: a bare logout reports it */ }
-            return ['opencode', '--standalone', 'auth', 'logout', 'google-ai-plan', ...(id ? [id] : [])];
-          },
-          loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },
+          env: (dir) => ({
+            XDG_DATA_HOME: join(dir, 'data'),
+            OPENCODE_DB: join(dir, 'data', 'opencode', 'opencode.db'),
+            OPENCODE_CONFIG_DIR: join(dir, 'config'),
+          }),
+          methods: [{
+            id: 'google-ai-plan', name: 'Google AI Ultra',
+            async checkLogin(dir, env) {
+              if (!existsSync(join(dir, 'data', 'opencode', 'opencode.db'))) return false;
+              // A failed query throws, so the caller can tell "cannot check" from a confirmed signed-out state.
+              const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
+                { cwd: dir, env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' });
+              return planCredentialId(stdout) !== undefined;
+            },
+            login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
+            // v2 needs the credential id or label when no terminal is attached; look it up from the same private service.
+            logout: (env) => {
+              const credentials = { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' as const };
+              let id = '';
+              try {
+                id = planCredentialId(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials))) ?? '';
+              } catch { /* logged out or unreadable: a bare logout reports it */ }
+              return ['opencode', '--standalone', 'auth', 'logout', 'google-ai-plan', ...(id ? [id] : [])];
+            },
+            loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },
+          }],
         },
       } : {}),
       // With an API key: a provider of its own in the config file (which SDK adapter speaks the key's protocol, the

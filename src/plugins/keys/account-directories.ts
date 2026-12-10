@@ -4,7 +4,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { HttpError, newId } from 'hostlet/sdk';
 import type { Home } from 'hostlet/sdk';
 
-export interface Account { id: string; name: string; adapter: string; dir?: string; authMode?: 'login' | 'token' }
+export interface Account { id: string; name: string; adapter: string; dir?: string; authMode?: 'login' | 'token'; method?: string }
 
 /** Resolve existing ancestors too, so two spellings of the same folder cannot hold separate accounts. */
 function physical(path: string): string {
