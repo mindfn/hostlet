@@ -284,7 +284,7 @@ test('adapter options cache per credential, deduplicate in-flight probes, skip e
         protocols: ['openai'],
         account: {
           env: (dir) => ({ ACCOUNT: dir }),
-          login: ['true'],
+          methods: [{ id: 'login', name: 'Login', login: ['true'] }],
         },
         applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
         async options(_fresh, key, env) {
@@ -382,7 +382,7 @@ test('concurrent cold reads for two different accounts share the same adapter ca
       });
       ctx.effect(ctx.get('instances').registerAdapter('cold-probe', {
         title: 'Cold Probe',
-        account: { env: (dir) => ({ ACCOUNT: dir }), login: ['true'] },
+        account: { env: (dir) => ({ ACCOUNT: dir }), methods: [{ id: 'login', name: 'Login', login: ['true'] }] },
         applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
         async options(_fresh, _key, env) {
           const account = env?.ACCOUNT ?? 'default';

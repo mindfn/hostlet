@@ -24,7 +24,7 @@ export {
 } from '../core/resource.ts';
 export { firstLine, firstLineSync, onPath, startChild } from '../core/spawn.ts';
 export { requireTopic } from '../core/topics.ts';
-export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef, clientLoginMethods } from '../core/types.ts';
+export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
 export { topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
@@ -53,7 +53,7 @@ export type { TempDirectory } from '../core/storage.ts';
 export type { Store } from '../core/store.ts';
 export type { Topics } from '../core/topics.ts';
 export type {
-  Adapter, ApiKey, AskOption, Card, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginMethod, ClientSession, ResolvedKey, Instance, InstanceContext,
+  Adapter, ApiKey, AskOption, Card, CardItem, CardResult, ClientAccount, ClientAccountStorage, ClientAccountToken, ClientLoginCommand, ClientLoginMethod, ClientSession, ResolvedKey, Instance, InstanceContext,
   InstanceEvent, McpServer, Member, MemberQuotaSummary, MemberQuotaWindow, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
   StartInput, Topic, TurnFailure, TurnInput, Usage,
 } from '../core/types.ts';

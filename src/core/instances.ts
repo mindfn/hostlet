@@ -7,7 +7,7 @@ import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
-import { clientLoginMethods, SessionGoneError } from './types.ts';
+import { SessionGoneError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
 
@@ -1331,7 +1331,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
           keys: adapter.protocols ?? [], account: !!adapter.account,
           ...(adapter.account ? {
-            accountMethods: clientLoginMethods(adapter.account, adapter.title).map((method) => ({
+            accountMethods: adapter.account.methods.map((method) => ({
               id: method.id,
               name: method.name,
               ...(method.token ? {

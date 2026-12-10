@@ -31,16 +31,19 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
         GEMINI_HOME: join(dir, '.gemini'), AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
         ...AGY_CLEAN_AUTH_ENV,
       }),
-      credentialFile: (dir) => join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
       // Layout under GEMINI_HOME as agy 1.x writes it: conversations and per-conversation artifacts, and its own logs.
       storage: () => [
         { path: '.gemini/antigravity-cli/conversations', kind: 'sessions' },
         { path: '.gemini/antigravity-cli/brain', kind: 'sessions' },
         { path: '.gemini/antigravity-cli/log', kind: 'log' },
       ],
-      login: (env) => ['agy', 'acp', '--login', ...agyAccountArgs(env)],
-      // The native CLI checks for a remote terminal before launching the OS opener; it still prints the full OAuth link.
-      loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/auth', env: { SSH_TTY: 'hostlet' } },
+      methods: [{
+        id: 'login', name: 'Antigravity 登录',
+        credentialFile: (dir) => join(dir, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+        login: (env) => ['agy', 'acp', '--login', ...agyAccountArgs(env)],
+        // The native CLI checks for a remote terminal before launching the OS opener; it still prints the full OAuth link.
+        loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/auth', env: { SSH_TTY: 'hostlet' } },
+      }],
     },
     inputExcludesCache: true,
     quota: createAgyQuota(home.storage.temporary),

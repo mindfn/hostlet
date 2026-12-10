@@ -11031,8 +11031,8 @@ test('keys page switches add-account dialog between terminal login and subscript
     globalThis.__setField = (id, v) => { fieldValues[id] = v; };
     globalThis.val = (id) => fieldValues[id] ?? dlgFieldById(id)?.value ?? '';
     const storedKeys = [
-      { id: 'account_tok_on', name: 'Claude Sub 1', adapter: 'claude', authMode: 'token', dir: '/tmp/a1', managedDir: true, loggedIn: true },
-      { id: 'account_tok_off', name: 'Claude Sub 2', adapter: 'claude', authMode: 'token', dir: '/tmp/a2', managedDir: false, loggedIn: false },
+      { id: 'account_tok_on', name: 'Claude Sub 1', adapter: 'claude', method: 'token', dir: '/tmp/a1', managedDir: true, loggedIn: true },
+      { id: 'account_tok_off', name: 'Claude Sub 2', adapter: 'claude', method: 'token', dir: '/tmp/a2', managedDir: false, loggedIn: false },
     ];
     globalThis.hlFetch = (method, path, body) => {
       if (method === 'POST') __posts.push({ path, body });
@@ -11068,19 +11068,22 @@ test('keys page switches add-account dialog between terminal login and subscript
   assert.equal(vm.accounts[1].clearToken, false);
 
   await nav.run("A['plugin:keys/hlAccountAdd']()");
-  // Default first client is Codex (one method) -> no method field, button is 登录
+  // Default first client is Codex (one method) -> no method field, button is 登录, name follows the choice
   assert.equal(nav.run('!!dlgFieldById("hl-account-method")'), false);
   assert.equal(nav.run('S.dialog.ok'), '登录');
+  assert.equal(nav.run('dlgFieldById("hl-account-name").value'), 'Codex · 浏览器登录');
 
-  // Switch client to Claude -> method field appears; switch method to token -> token field appears and button becomes 保存
+  // Switch client to Claude -> method field appears and the default name follows; switching method updates it too
   nav.run("CHANGES['plugin:keys/hlAccountAddClient']({ target: { value: 'claude' } })");
   assert.equal(nav.run('!!dlgFieldById("hl-account-method")'), true);
   assert.equal(nav.run('!!dlgFieldById("hl-account-token")'), false);
+  assert.equal(nav.run('dlgFieldById("hl-account-name").value'), 'Claude Code · 浏览器登录');
   nav.run("CHANGES['plugin:keys/hlAccountAddMethod']({ target: { value: 'token' } })");
   assert.equal(nav.run('!!dlgFieldById("hl-account-token")'), true);
   assert.equal(nav.run('S.dialog.ok'), '保存');
+  assert.equal(nav.run('dlgFieldById("hl-account-name").value'), 'Claude Code · 长效订阅 Token（claude setup-token）');
 
-  // Submit token account -> posts authMode=token + token even after dialogSubmit clears S.dialog, and does NOT call /login terminal endpoint
+  // Submit token account -> posts method=token + token even after dialogSubmit clears S.dialog, and does NOT call /login terminal endpoint
   nav.run('__setField("hl-account-name", "Claude New"); __setField("hl-account-client", "claude"); __setField("hl-account-token", "sk-ant-oat01-ui"); __setField("hl-account-dir", "/tmp/account_new1");');
   await nav.run('(() => { const on = S.dialog.on; S.dialog = null; return on(); })()');
   const posts = JSON.parse(nav.run('JSON.stringify(__posts)') as string);

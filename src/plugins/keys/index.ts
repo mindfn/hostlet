@@ -2,8 +2,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, clientLoginMethods, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { ApiKey, ClientAccount, ClientLoginMethod, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
+import type { ApiKey, ClientAccount, ClientLoginCommand, ClientLoginMethod, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
@@ -19,7 +19,7 @@ interface Listed {
 const runCommand = promisify(execFile);
 const PROTOCOLS: ApiKey['protocol'][] = ['openai', 'openai-responses', 'anthropic', 'gemini'];
 
-async function runLogout(logout: NonNullable<ClientAccount['logout']>, directory: string, env: NodeJS.ProcessEnv) {
+async function runLogout(logout: ClientLoginCommand, directory: string, env: NodeJS.ProcessEnv) {
   try {
     const [command, ...args] = typeof logout === 'function' ? logout(env) : logout;
     await runCommand(command, args, { cwd: directory, env: { ...process.env, ...env }, timeout: 15_000 });
@@ -115,13 +115,9 @@ export default function keysPlugin(home: Home): Plugin {
         return client;
       };
       const adapterTitle = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter.title ?? name;
-      const methodsOf = (account: Account, client: ClientAccount): ClientLoginMethod[] => clientLoginMethods(client, adapterTitle(account.adapter));
-      /** The method this account uses: new accounts store it, older ones derive it from the former authMode. */
-      const methodOf = (account: Account, client: ClientAccount): ClientLoginMethod => {
-        const methods = methodsOf(account, client);
-        const wanted = account.method ?? (account.authMode === 'token' ? 'token' : undefined);
-        return (wanted ? methods.find((method) => method.id === wanted) : undefined) ?? methods[0]!;
-      };
+      /** The method an account uses. Never fall back to another method: an account whose method the client no longer offers is unavailable. */
+      const methodOf = (account: Account, client: ClientAccount): ClientLoginMethod | undefined =>
+        account.method ? client.methods.find((method) => method.id === account.method) : undefined;
       const signedIn = (file: string) => {
         try {
           const stat = statSync(file, { throwIfNoEntry: false });
@@ -134,6 +130,7 @@ export default function keysPlugin(home: Home): Plugin {
       };
       const accountSignedIn = async (account: Account, client: ClientAccount, directory: string, precomputedEnv?: NodeJS.ProcessEnv): Promise<boolean | null> => {
         const method = methodOf(account, client);
+        if (!method) return null;
         if (method.token) return Boolean(secrets()[account.id]);
         if (method.checkLogin) {
           try {
@@ -171,6 +168,7 @@ export default function keysPlugin(home: Home): Plugin {
         const client = clientOf(item);
         const directory = dir(item);
         const method = methodOf(item, client);
+        if (!method) throw new TurnFailureError('account', new Error(`账号「${item.name}」使用的登录方式已不可用，请重新创建账号`));
         if (method.token) {
           const token = secrets()[item.id];
           if (changing.has(id) || !token) {
@@ -263,22 +261,20 @@ export default function keysPlugin(home: Home): Plugin {
         input: object({
           name: { type: 'string' }, adapter: { type: 'string' }, id, dir: { type: 'string' },
           method: { type: 'string' },
-          authMode: { type: 'string', enum: ['login', 'token'] },
           token: { type: 'string' },
         }, ['adapter']),
         http: ['POST', '/api/keys/accounts'], localPage: true,
-        async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, authMode, token }) {
+        async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, token }) {
           const probe: Account = { id, name: '', adapter };
           const client = clientOf(probe);
-          const methods = methodsOf(probe, client);
+          const methods = client.methods;
           if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
-          const wanted = methodId ?? (authMode === 'token' ? 'token' : undefined);
-          const method = wanted ? methods.find((item) => item.id === wanted) : methods[0];
+          const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
           if (!method) {
-            if (wanted === 'token') throw new HttpError(409, `${adapter} 不支持订阅 Token 账号`);
+            if (methodId === 'token') throw new HttpError(409, `${adapter} 不支持订阅 Token 账号`);
             throw new HttpError(400, '请选择登录方式');
           }
-          const account: Account = { id, name: (name ?? '').trim() || `${adapterTitle(adapter)} · ${method.name}`, adapter, method: method.id, ...(method.token ? { authMode: 'token' } : {}) };
+          const account: Account = { id, name: (name ?? '').trim() || `${adapterTitle(adapter)} · ${method.name}`, adapter, method: method.id };
           if (!/^account_[a-z0-9]{1,40}$/.test(id)) throw new HttpError(400, '账号编号无效');
           const secret = method.token ? (token ?? '').trim() : '';
           if (method.token && !secret) throw new HttpError(400, '请填写订阅 Token');
@@ -303,6 +299,7 @@ export default function keysPlugin(home: Home): Plugin {
           const account = getAccount(id);
           const client = clientOf(account);
           const method = methodOf(account, client);
+          if (!method) throw new HttpError(409, '该账号使用的登录方式已不可用，请重新创建账号');
           if (!method.token) throw new HttpError(409, '该账号不使用订阅 Token，请打开登录终端操作');
           const secret = token.trim();
           if (!secret) throw new HttpError(400, '请填写订阅 Token');
@@ -320,6 +317,7 @@ export default function keysPlugin(home: Home): Plugin {
           const account = getAccount(id);
           const client = clientOf(account);
           const method = methodOf(account, client);
+          if (!method) throw new HttpError(409, '该账号使用的登录方式已不可用，请重新创建账号');
           if (method.token) throw new HttpError(409, '该账号使用订阅 Token，请在密钥页直接更新 Token');
           if (!method.login) throw new HttpError(409, '这种登录方式没有终端登录');
           const prior = terminals.get(id);
@@ -346,6 +344,7 @@ export default function keysPlugin(home: Home): Plugin {
           const account = getAccount(id);
           const client = clientOf(account);
           const method = methodOf(account, client);
+          if (!method) throw new HttpError(409, '该账号使用的登录方式已不可用，请重新创建账号');
           const directory = dir(account);
           ctx.runtime.emit('key.changed', { id });   // signing out starts now: reads for this account no longer hold
           await terminals.get(id)?.close();
@@ -418,14 +417,17 @@ export default function keysPlugin(home: Home): Plugin {
               const client = clientOf(item);
               const method = methodOf(item, client);
               await terminals.get(id)?.close();
-              const signedIn = await accountSignedIn(item, client, directory);
-              if (signedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
-              if (method.logout && signedIn) {
-                const token = method.token ? secrets()[id] : undefined;
-                const env = method.token && token ? await method.token.env(directory, token) : await client.env(directory);
-                removalDirectory(item, directory);
-                mkdirSync(directory, { recursive: true, mode: 0o700 });
-                await runLogout(method.logout, directory, env);
+              // An account whose method the client no longer offers has nothing to sign out of; it can still be removed.
+              if (method) {
+                const signedIn = await accountSignedIn(item, client, directory);
+                if (signedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
+                if (method.logout && signedIn) {
+                  const token = method.token ? secrets()[id] : undefined;
+                  const env = method.token && token ? await method.token.env(directory, token) : await client.env(directory);
+                  removalDirectory(item, directory);
+                  mkdirSync(directory, { recursive: true, mode: 0o700 });
+                  await runLogout(method.logout, directory, env);
+                }
               }
               rmSync(removalDirectory(item, directory), { recursive: true, force: true });
               unregister(id);

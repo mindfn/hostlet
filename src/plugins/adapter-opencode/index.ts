@@ -25,7 +25,7 @@ function supportsPlanSignIn(home: Home): boolean {
   }
   const temp = home.storage.temporary('opencode-plan-probe');
   try {
-    const probe = spawnSync('opencode', ['auth', 'login', 'google-ai-plan', '--method', '__hostlet_probe'], {
+    const probe = spawnSync('opencode', ['--standalone', 'auth', 'login', 'google-ai-plan', '--method', '__hostlet_probe'], {
       encoding: 'utf8', timeout: 10_000, input: '',
       env: {
         ...process.env,

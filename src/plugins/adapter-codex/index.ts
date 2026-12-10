@@ -694,10 +694,13 @@ export const codexAdapter: Adapter = {
   protocols: ['openai-responses'],
   account: {
     env: (dir) => ({ ...CODEX_CLEAN_AUTH_ENV, CODEX_HOME: dir }),
-    credentialFile: (dir) => join(dir, 'auth.json'),
-    login: ['codex', ...CODEX_FILE_STORE_ARGS, 'login'],
-    logout: ['codex', ...CODEX_FILE_STORE_ARGS, 'logout'],
-    loginBrowser: { endpoint: 'https://auth.openai.com/oauth/authorize', env: { BROWSER: 'none' } },
+    methods: [{
+      id: 'login', name: '浏览器登录',
+      credentialFile: (dir) => join(dir, 'auth.json'),
+      login: ['codex', ...CODEX_FILE_STORE_ARGS, 'login'],
+      logout: ['codex', ...CODEX_FILE_STORE_ARGS, 'logout'],
+      loginBrowser: { endpoint: 'https://auth.openai.com/oauth/authorize', env: { BROWSER: 'none' } },
+    }],
   },
   async sessions(cwd, options, env) {
     const real = realpathSync(cwd);

@@ -40,27 +40,8 @@ export interface ClientAccountToken {
   env(dir: string, token: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
 }
 
-/** A client-owned login. Only the adapter knows how to place its native credentials in this directory. */
-export interface ClientAccount {
-  env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
-  credentialFile?(dir: string): string;
-  /** Optional sign-in check when credentials live outside a single file (e.g. OS keychain). */
-  checkLogin?(dir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
-  /** Native account commands may be built from the account's resolved environment. */
-  login?: [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]]);
-  logout?: ClientAccount['login'];
-  /** Optional pasted subscription token mode alongside interactive login, sharing the account directory. */
-  token?: ClientAccountToken;
-  /** The login methods this client offers. One account uses one of them. Older adapters keep declaring a single
-   *  login through the fields above; `clientLoginMethods` turns those into one implicit method. */
-  methods?: ClientLoginMethod[];
-  /**
-   * What the client keeps in this directory that the owner may clean from Storage, as paths relative to it:
-   * rebuildable `cache`, its own `log`s, and `sessions` (conversation history; the next turn opens a new session).
-   * Never credentials, configuration or skills.
-   */
-  storage?(dir: string): ClientAccountStorage[];
-}
+/** A command that signs in or out, built from the account's resolved environment. */
+export type ClientLoginCommand = [string, ...string[]] | ((env: NodeJS.ProcessEnv) => [string, ...string[]]);
 
 /** One way to sign in to a client: an interactive login, or a pasted subscription token. */
 export interface ClientLoginMethod {
@@ -68,33 +49,28 @@ export interface ClientLoginMethod {
   id: string;
   /** What the owner sees, e.g. "Google AI Ultra" or "长效订阅 Token". */
   name: string;
-  login?: ClientAccount['login'];
-  logout?: ClientAccount['login'];
-  credentialFile?: ClientAccount['credentialFile'];
-  checkLogin?: ClientAccount['checkLogin'];
+  login?: ClientLoginCommand;
+  logout?: ClientLoginCommand;
+  credentialFile?(dir: string): string;
+  /** Optional sign-in check when credentials live outside a single file (e.g. OS keychain). */
+  checkLogin?(dir: string, env: NodeJS.ProcessEnv): boolean | Promise<boolean>;
+  /** The authorization page printed by this CLI and any environment needed to suppress its own browser launch. */
   loginBrowser?: { endpoint: string; env?: NodeJS.ProcessEnv };
+  /** Pasted subscription token mode, sharing the account directory. */
   token?: ClientAccountToken;
 }
 
-/**
- * The login methods a client exposes, one per account. An adapter that lists none is a single implicit method from
- * its top-level login fields, so single-method clients keep working unchanged.
- */
-export function clientLoginMethods(account: ClientAccount, clientName = ''): ClientLoginMethod[] {
-  if (account.methods?.length) return account.methods;
-  const methods: ClientLoginMethod[] = [];
-  if (account.login || account.checkLogin || account.credentialFile) {
-    methods.push({
-      id: 'login', name: clientName,
-      ...(account.login ? { login: account.login } : {}),
-      ...(account.logout ? { logout: account.logout } : {}),
-      ...(account.credentialFile ? { credentialFile: account.credentialFile } : {}),
-      ...(account.checkLogin ? { checkLogin: account.checkLogin } : {}),
-      ...(account.loginBrowser ? { loginBrowser: account.loginBrowser } : {}),
-    });
-  }
-  if (account.token) methods.push({ id: 'token', name: account.token.label, token: account.token, ...(account.logout ? { logout: account.logout } : {}) });
-  return methods;
+/** A client-owned login. Only the adapter knows how to place its native credentials in this directory. */
+export interface ClientAccount {
+  env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
+  /** The ways this client can sign in. One account uses one of them. */
+  methods: ClientLoginMethod[];
+  /**
+   * What the client keeps in this directory that the owner may clean from Storage, as paths relative to it:
+   * rebuildable `cache`, its own `log`s, and `sessions` (conversation history; the next turn opens a new session).
+   * Never credentials, configuration or skills.
+   */
+  storage?(dir: string): ClientAccountStorage[];
 }
 
 /** One path inside a client account directory that Storage may offer for cleanup. */

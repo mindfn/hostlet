@@ -122,13 +122,15 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
   t.after(h.instances.registerAdapter('removal-test', {
     ...echo, account: {
-      env: (dir) => ({ PROFILE: dir }), login: [process.execPath],
-      token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) },
-      logout: [process.execPath, '-e', program, control, trace, metadata],
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [
+        { id: 'login', name: 'Login', login: [process.execPath], logout: [process.execPath, '-e', program, control, trace, metadata] },
+        { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) }, logout: [process.execPath, '-e', program, control, trace, metadata] },
+      ],
     },
   }));
   const account = await entry.invoke('keys.account_add', {
-    adapter: 'removal-test', name: 'Removal', authMode: 'token', token: 'fixture',
+    adapter: 'removal-test', name: 'Removal', method: 'token', token: 'fixture',
   }) as { id: string; dir: string };
   const remove = () => entry.invoke('keys.remove', { id: account.id });
   const secret = () => JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[account.id];
@@ -160,7 +162,7 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
   assert.equal(secret(), undefined);
   assert.equal(JSON.parse(readFileSync(metadata, 'utf8')).length, 0);
 
-  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal' }) as { id: string; dir: string };
+  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal', method: 'login' }) as { id: string; dir: string };
   rmSync(empty.dir, { recursive: true });
   await entry.invoke('keys.remove', { id: empty.id });
   assert.equal(existsSync(empty.dir), false);
@@ -177,13 +179,15 @@ test('a confirmed signed-out account is removed without logout, and an unknown s
   t.after(h.instances.registerAdapter('flaky-login', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
-      checkLogin() {
-        const state = statSync(control, { throwIfNoEntry: false }) ? readFileSync(control, 'utf8').trim() : 'false';
-        if (state === 'throw') throw new Error('cannot read the login state');
-        return state === 'true';
-      },
-      login: [process.execPath],
-      logout: [process.execPath, '-e', `require('fs').appendFileSync(${JSON.stringify(trace)}, 'x')`],
+      methods: [{
+        id: 'login', name: 'Login', login: [process.execPath],
+        logout: [process.execPath, '-e', `require('fs').appendFileSync(${JSON.stringify(trace)}, 'x')`],
+        checkLogin() {
+          const state = statSync(control, { throwIfNoEntry: false }) ? readFileSync(control, 'utf8').trim() : 'false';
+          if (state === 'throw') throw new Error('cannot read the login state');
+          return state === 'true';
+        },
+      }],
     },
   }));
   const unknown = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'Unknown' }) as { id: string };
@@ -200,6 +204,34 @@ test('a confirmed signed-out account is removed without logout, and an unknown s
   writeFileSync(control, 'true');
   await entry.invoke('keys.remove', { id: signedIn.id });
   assert.equal(readFileSync(trace, 'utf8'), 'x', 'a signed-in profile logs out before removal');
+});
+
+test('an account whose method the client dropped is unavailable, refuses operations, and can still be removed', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  const two = h.instances.registerAdapter('shrink-method', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [
+        { id: 'login', name: 'Login', login: [process.execPath] },
+        { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) } },
+      ],
+    },
+  });
+  const account = await entry.invoke('keys.account_add', { adapter: 'shrink-method', name: 'Shrink', method: 'token', token: 'secret' }) as { id: string };
+  two();
+  h.instances.registerAdapter('shrink-method', { ...echo, account: { env: (dir) => ({ PROFILE: dir }), methods: [{ id: 'login', name: 'Login', login: [process.execPath] }] } });
+  const url = h.host.url;
+  const list = await (await fetch(url + '/api/keys')).json() as { id: string; loggedIn: unknown }[];
+  assert.equal(list.find((item) => item.id === account.id)?.loggedIn, null, 'an unavailable method shows as unknown, not signed in');
+  for (const action of ['login', 'logout', 'token']) {
+    const body = action === 'token' ? { token: 'x' } : {};
+    const res = await fetch(`${url}/api/keys/${account.id}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(res.status, 409, action + ' is refused for a missing method');
+  }
+  assert.equal((await fetch(`${url}/api/keys/${account.id}`, { method: 'DELETE' })).status, 200);
 });
 
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
@@ -446,17 +478,17 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.equal((adapters.find((a) => a.name === 'kimi')?.capabilities.accountMethods ?? []).some((m) => m.token), false);
 
   // Token mode validation: rejected on non-token adapters and rejected when empty.
-  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Bad', adapter: 'codex', authMode: 'token', token: 'tok' })).status, 409);
-  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Empty', adapter: 'claude', authMode: 'token', token: '   ' })).status, 400);
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Bad', adapter: 'codex', method: 'token', token: 'tok' })).status, 409);
+  assert.equal((await request('/api/keys/accounts', 'POST', { name: 'Empty', adapter: 'claude', method: 'token', token: '   ' })).status, 400);
 
   // 1. Claude: two long-lived token accounts + one interactive login account + one API key + one local default.
-  const claudeTokA = await json<{ id: string; authMode: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
-    name: 'Claude-A', adapter: 'claude', authMode: 'token', token: 'sk-ant-oat01-token-A',
+  const claudeTokA = await json<{ id: string; method: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
+    name: 'Claude-A', adapter: 'claude', method: 'token', token: 'sk-ant-oat01-token-A',
   });
-  const claudeTokB = await json<{ id: string; authMode: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
-    name: 'Claude-B', adapter: 'claude', authMode: 'token', token: 'sk-ant-oat01-token-B',
+  const claudeTokB = await json<{ id: string; method: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', {
+    name: 'Claude-B', adapter: 'claude', method: 'token', token: 'sk-ant-oat01-token-B',
   });
-  assert.equal(claudeTokA.authMode, 'token');
+  assert.equal(claudeTokA.method, 'token');
   assert.equal(claudeTokA.loggedIn, true);
   assert.equal((await request(`/api/keys/${claudeTokA.id}/login`, 'POST', {})).status, 409);
 
@@ -465,7 +497,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.ok(!readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8').includes('sk-ant-oat01-token-A'));
   assert.ok(!(await (await request('/api/keys')).text()).includes('sk-ant-oat01-token-A'));
 
-  const claudeLogin = await json<{ id: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', { name: 'Claude-OAuth', adapter: 'claude' });
+  const claudeLogin = await json<{ id: string; loggedIn: boolean; dir: string }>('/api/keys/accounts', { name: 'Claude-OAuth', adapter: 'claude', method: 'login' });
   assert.equal(claudeLogin.loggedIn, false);
   await terminalLogin(claudeLogin.id, 'Claude-OAuth');
   assert.ok(opened.some((u) => u.startsWith(`https://claude.com/cai/oauth/authorize?state=${claudeLogin.id}`)));
@@ -508,7 +540,7 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   assert.equal((await ask(mLogin, 'failed')).failure, 'account');
 
   // Remove unused token account cleans secret entry from secrets/keys.json.
-  const tempTok = await json<{ id: string }>('/api/keys/accounts', { name: 'TempTok', adapter: 'claude', authMode: 'token', token: 'sk-ant-temp-delete' });
+  const tempTok = await json<{ id: string }>('/api/keys/accounts', { name: 'TempTok', adapter: 'claude', method: 'token', token: 'sk-ant-temp-delete' });
   assert.equal(JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[tempTok.id], 'sk-ant-temp-delete');
   assert.equal((await request(`/api/keys/${tempTok.id}`, 'DELETE')).status, 200);
   assert.equal(JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[tempTok.id], undefined);

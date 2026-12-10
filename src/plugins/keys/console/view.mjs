@@ -42,8 +42,7 @@ export default function (ui) {
   function accountMethodsOf(a) { return (a && a.capabilities && a.capabilities.accountMethods) || []; }
   function accountMethodOf(a, account) {
     const methods = accountMethodsOf(a);
-    const wanted = (account && (account.method || (account.authMode === 'token' ? 'token' : ''))) || '';
-    return (wanted && methods.find(function (m) { return m.id === wanted; })) || methods[0] || null;
+    return (account && account.method && methods.find(function (m) { return m.id === account.method; })) || null;
   }
   function quotaAllowed(rep) { return !!rep && (!('loggedIn' in rep) || !!rep.loggedIn) && !!adapterOf(rep)?.capabilities?.quota; }
   function quotaState(rep) {
@@ -408,10 +407,10 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
       supportsQuota: hasQuota, quota: hasQuota ? quotaRings(rep, null, true) : null, quotaRefreshing: hasQuota && quotaLoading(rep),
       quotaNote: adaptersLoaded && !a?.capabilities?.quota ? t('noQuota') : '',
       quotas: quotas, kv: kv,
-      login: canManage && !isToken && !!account && !account.loggedIn,
+      login: canManage && !!method && !isToken && !account.loggedIn,
       setToken: canManage && isToken && !!tokenMethod && !account.loggedIn,
       updateToken: canManage && isToken && !!tokenMethod && !!account.loggedIn,
-      logout: canManage && !isToken && !!account.loggedIn,
+      logout: canManage && !!method && !isToken && !!account.loggedIn,
       clearToken: canManage && isToken && !!account.loggedIn,
       remove: canManage && !g.members.length,
       canEditTier: !readOnly,
@@ -572,8 +571,9 @@ function hlAccountAddFields(clients, adapterName, methodId, values) {
   const selected = clients.find(function (a) { return a.name === adapterName; }) || clients[0];
   const methods = accountMethodsOf(selected);
   const method = (methodId && methods.find(function (m) { return m.id === methodId; })) || methods[0] || null;
+  const defaultName = method ? (selected.title + ' · ' + method.name) : '';
   const fields = [
-    { id: 'hl-account-name', label: ui.tc('hl.common.name'), value: values.name || (method ? (selected.title + ' · ' + method.name) : ''), req: true },
+    { id: 'hl-account-name', label: ui.tc('hl.common.name'), value: values.name || defaultName, req: true },
     { id: 'hl-account-client', label: t('kvClient'), value: selected.name,
       options: clients.map(function (a) { return [a.name, a.title]; }), change: ui.key('hlAccountAddClient') }
   ];
@@ -588,7 +588,7 @@ function hlAccountAddFields(clients, adapterName, methodId, values) {
   }
   fields.push({ id: 'hl-account-dir', label: t('accountDir'), value: values.dir || '', req: true,
     foot: t('accountDirHelp'), links: [{ label: t('chooseDir'), act: ui.key('hlAccountPickDir') }] });
-  return { fields: fields, method: method };
+  return { fields: fields, method: method, defaultName: defaultName };
 }
 function hlAccountAddSync(adapterName, methodId) {
   const form = ui.dialogState();
@@ -599,9 +599,12 @@ function hlAccountAddSync(adapterName, methodId) {
     token: ui.dialogField('hl-account-token')?.value || '',
     dir: ui.dialogField('hl-account-dir')?.value || form.accountAdd.draft.dir
   };
-  const next = hlAccountAddFields(form.accountAdd.clients, adapterName, methodId, values);
+  const autoName = !values.name || values.name === (form.accountAdd.nameDefault || '');
+  const next = hlAccountAddFields(form.accountAdd.clients, adapterName, methodId,
+    { name: autoName ? '' : values.name, token: values.token, dir: values.dir });
   form.accountAdd.adapter = adapterName;
   form.accountAdd.method = next.method ? next.method.id : '';
+  form.accountAdd.nameDefault = next.defaultName;
   form.fields = next.fields;
   form.ok = next.method && next.method.token ? ui.tc('hl.common.save') : t('login');
   ui.render();
@@ -615,7 +618,7 @@ actions.hlAccountAdd = async function () {
   const clients = (adapterRows || []).filter(function (a) { return accountMethodsOf(a).length; });
   if (!clients.length) return;
   const initial = hlAccountAddFields(clients, clients[0].name, '', { dir: draft.dir });
-  const state = { draft: draft, clients: clients, adapter: clients[0].name, method: initial.method ? initial.method.id : '' };
+  const state = { draft: draft, clients: clients, adapter: clients[0].name, method: initial.method ? initial.method.id : '', nameDefault: initial.defaultName };
   ui.dialog({ title: t('addAccount'), ok: initial.method && initial.method.token ? ui.tc('hl.common.save') : t('login'),
     accountAdd: state, fields: initial.fields, on: function () {
       const name = ui.val('hl-account-name'), adapter = ui.val('hl-account-client'), dir = ui.val('hl-account-dir');

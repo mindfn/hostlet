@@ -634,8 +634,6 @@ test('account directories offer cache, logs and sessions their client declares, 
     ...echo, title: 'Stored', sessions: async () => [],
     account: {
       env: () => ({}),
-      credentialFile: (dir: string) => join(dir, 'auth', 'token'),
-      login: ['true'] as [string],
       storage: () => [
         { path: 'client/log', kind: 'log' as const },
         { path: 'client/sessions', kind: 'sessions' as const },
@@ -644,6 +642,7 @@ test('account directories offer cache, logs and sessions their client declares, 
         { path: '../escape', kind: 'log' as const },
         { path: 'linked', kind: 'cache' as const },
       ],
+      methods: [{ id: 'login', name: 'Login', credentialFile: (dir: string) => join(dir, 'auth', 'token'), login: ['true'] as [string] }],
     },
   };
   const t = await testHost(undefined, [{
