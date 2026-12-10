@@ -16,4 +16,8 @@ test('the plan sign-in reads only a well-formed auth list', () => {
   assert.throws(() => planSignedIn('["google-ai-plan"]'), /无效条目/);
   assert.throws(() => planSignedIn(JSON.stringify([{ connections: [] }])), /无效条目/);
   assert.throws(() => planSignedIn(JSON.stringify([{ id: 'google-ai-plan' }])), /缺少 connections/);
+  // Malformed connections are unknown too: no type, a credential without an id, or an env entry without a name.
+  assert.throws(() => planSignedIn(list([{}])), /无效连接/);
+  assert.throws(() => planSignedIn(list([{ type: 'credential' }])), /缺少 ID/);
+  assert.throws(() => planSignedIn(list([{ type: 'env' }])), /缺少变量名/);
 });

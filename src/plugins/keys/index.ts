@@ -300,7 +300,10 @@ export default function keysPlugin(home: Home): Plugin {
           }
           try {
             if (method.token) writeSecrets({ ...secrets(), [account.id]: secret });
-            writeJson(listFile, [...all, account]);
+            // Re-read after the await so a concurrent create is not overwritten; the read and write stay in one tick.
+            const current = list();
+            if (current.some((item) => item.id === id)) throw new HttpError(409, '账号编号已被使用');
+            writeJson(listFile, [...current, account]);
           } catch (error) {
             rollback();
             throw error;

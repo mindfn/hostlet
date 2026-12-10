@@ -41,10 +41,12 @@ function supportsPlanSignIn(home: Home): boolean {
   }
 }
 
-type PlanAuthRow = { id: string; connections?: { type?: string; id?: string }[] };
-
-/** Validate the official `auth list --format json` shape; a body that is not a list of rows is an unknown state. */
-function parsePlanAuthList(stdout: string): PlanAuthRow[] {
+/**
+ * Validate the official `auth list --format json` shape and return the plan credential. Status and logout share this
+ * one result: a row that is not a list of identified integrations, a plan row without a connections array, or a
+ * connection that is malformed (a credential without an id, an env entry without a name) is an unknown state.
+ */
+function parsePlanCredential(stdout: string): { signedIn: boolean; credentialId?: string } {
   const list = JSON.parse(stdout) as unknown;
   if (!Array.isArray(list)) throw new Error('OpenCode auth list 不是列表');
   for (const row of list) {
@@ -53,20 +55,32 @@ function parsePlanAuthList(stdout: string): PlanAuthRow[] {
     }
   }
   const plan = (list as { id: string; connections?: unknown }[]).find((row) => row.id === 'google-ai-plan');
-  if (plan && !Array.isArray(plan.connections)) throw new Error('OpenCode auth list 的 google-ai-plan 缺少 connections');
-  return list as PlanAuthRow[];
+  if (!plan) return { signedIn: false };
+  if (!Array.isArray(plan.connections)) throw new Error('OpenCode auth list 的 google-ai-plan 缺少 connections');
+  let credentialId: string | undefined;
+  for (const connection of plan.connections as unknown[]) {
+    if (!connection || typeof connection !== 'object' || typeof (connection as { type?: unknown }).type !== 'string') {
+      throw new Error('OpenCode auth list 含无效连接');
+    }
+    const { type, id, name } = connection as { type: string; id?: unknown; name?: unknown };
+    if (type === 'credential') {
+      if (typeof id !== 'string' || !id) throw new Error('OpenCode 凭据缺少 ID');
+      credentialId = id;
+    } else if (type === 'env' && (typeof name !== 'string' || !name)) {
+      throw new Error('OpenCode 环境连接缺少变量名');
+    }
+  }
+  return credentialId ? { signedIn: true, credentialId } : { signedIn: false };
 }
 
-/** The stored credential of the plan integration; logout needs it to sign out non-interactively. */
+/** The credential id logout needs; shares the exact validation the status check uses. */
 function planCredentialId(stdout: string): string | undefined {
-  const plan = parsePlanAuthList(stdout).find((row) => row.id === 'google-ai-plan');
-  return plan?.connections?.find((c) => c.type === 'credential' && typeof c.id === 'string')?.id;
+  return parsePlanCredential(stdout).credentialId;
 }
 
-/** Whether the plan has a stored credential. A list that is not a well-formed array is unknown, not signed out. */
+/** Whether the plan has a stored credential. A list that is not well-formed is unknown, not signed out. */
 export function planSignedIn(stdout: string): boolean {
-  const plan = parsePlanAuthList(stdout).find((row) => row.id === 'google-ai-plan');
-  return plan?.connections?.some((connection) => connection.type === 'credential') === true;
+  return parsePlanCredential(stdout).signedIn;
 }
 
 /**

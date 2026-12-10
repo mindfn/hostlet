@@ -259,6 +259,27 @@ test('an account whose client cannot initialize its directory is not reported cr
   assert.deepEqual(readdirSync(chosen), []);
 });
 
+test('concurrent account creation keeps both registrations', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  t.after(h.instances.registerAdapter('slow-init', {
+    ...echo, account: {
+      env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
+    },
+  }));
+  const [a, b] = await Promise.all([
+    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'A' }) as Promise<{ id: string }>,
+    entry.invoke('keys.account_add', { adapter: 'slow-init', name: 'B' }) as Promise<{ id: string }>,
+  ]);
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; adapter?: string }[];
+  assert.ok(listed.some((item) => item.id === a.id), 'the first account is registered');
+  assert.ok(listed.some((item) => item.id === b.id), 'the second account is registered');
+  assert.equal(listed.filter((item) => item.adapter === 'slow-init').length, 2);
+});
+
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
   const h = await testHost(undefined, [acpHooksAdapterPlugin()]);
   t.after(() => h.close());
