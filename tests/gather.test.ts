@@ -83,12 +83,72 @@ async function fixture(home = testDirectory('gather-')) {
     return wakeups(target)[nth - 1]!;
   };
   const summaries = (floor: Message, viewer = a.id) => lab.messages.forMember(viewer)
-    .page(topic.id).filter((message) => message.from.id === gather.id
-      && message.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.thread ?? floor.id}`));
+    .page(topic.id).filter((message) => message.from.id === gather.id && message.thread === (floor.thread ?? floor.id));
+  const ownerFloor = async (head: Message) => {
+    const response = await fetch(`${lab.host.url}/api/topics/${topic.id}/messages?thread=${head.id}`);
+    assert.equal(response.status, 200);
+    return await response.json() as Message[];
+  };
   const addressed = (member: Member) => lab.a2a.pending({ topicId: topic.id, memberId: member.id }).map(({ messageId }) => messageId);
   const turns = (member: Member) => lab.a2a.turns(topic.id, { memberId: member.id });
-  return { lab, runtime, topic, a, b, c, d, connector: connector!, deliveries, send, post, call, next, wakeups, appends, summaries, addressed, turns };
+  return { lab, runtime, topic, a, b, c, d, connector: connector!, deliveries, send, post, call, next, wakeups, appends, summaries, ownerFloor, addressed, turns };
 }
+
+test('the owner console sees a public gather and receives its final @lang reply in the original floor', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.lab.members.setOwner({ name: 'lang', handle: 'lang' });
+  const head = f.send('owner asks on a public floor');
+  await f.post('get the participants’ replies first', [f.b.id, f.c.id], head.id);
+  const [b, c] = await Promise.all([f.next(f.b), f.next(f.c)]);
+  b.finish('@ann first completed answer');
+  c.finish('another completed answer');
+  const a = await f.next(f.a);
+  const [notice] = f.summaries(head);
+  assert.ok(notice);
+  const ownerSummary = (await f.ownerFloor(head)).find(({ id }) => id === notice.id);
+  assert.deepEqual(ownerSummary?.to, [f.a.id]);
+  assert.equal(f.summaries(head, f.b.id)[0]?.content, ownerSummary!.content);
+  assert.ok(a.input.text.includes('收件人均已处理完'));
+  const running = f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.a.id)!;
+  assert.equal(running.thread, head.id);
+
+  const content = 'Here is the final synthesis.\n\n@lang';
+  a.finish(content);
+  const floor = await f.ownerFloor(head);
+  const reply = floor.at(-1)!;
+  assert.deepEqual([reply.id, reply.thread, reply.replyTo, reply.content, reply.to], [running.messageId, head.id, notice.id, content, [owner.id]]);
+  const response = await fetch(`${f.lab.host.url}/api/inbox`);
+  assert.equal(response.status, 200);
+  const inbox = await response.json() as { messageId: string; mentioned: boolean }[];
+  assert.ok(inbox.some((item) => item.messageId === reply.id && item.mentioned));
+  assert.equal(f.wakeups().length, 1);
+  assert.equal(f.wakeups(f.b).length, 1);
+  assert.equal(f.wakeups(f.c).length, 1);
+});
+
+test('a limited gather inside a public floor keeps its summary and final reply limited', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.lab.members.setOwner({ name: 'lang', handle: 'lang' });
+  const head = f.send('public floor with a limited exchange');
+  const audience = [f.a.id, f.b.id];
+  f.lab.a2a.send({ topicId: f.topic.id, from: from(f.a), thread: head.id, content: 'limited gather',
+    targets: [f.b.id], visibility: audience }, { recordChange: f.runtime.get('gather').register });
+  (await f.next(f.b)).finish('limited answer');
+  const a = await f.next(f.a);
+  const [notice] = f.summaries(head, f.b.id);
+  assert.deepEqual(notice?.visibility, audience);
+  assert.deepEqual(notice?.to, [f.a.id]);
+  a.finish('@lang\nlimited synthesis');
+  const reply = f.lab.messages.forMember(f.b.id).page(f.topic.id).at(-1)!;
+  assert.deepEqual([reply.thread, reply.replyTo, reply.visibility, reply.to], [head.id, notice!.id, audience, []]);
+  assert.deepEqual((await f.ownerFloor(head)).map(({ id }) => id), [head.id]);
+  const history = await f.call(f.b, 'topic_read', { thread: head.id });
+  assert.match(history.text, new RegExp(`${notice!.id}[^）]*仅 ANN、BEN 可见`));
+  const detail = await f.call(f.b, 'message_get', { ids: [reply.id] });
+  assert.match(detail.text, new RegExp(`${reply.id}[^）]*仅 ANN、BEN 可见`));
+});
 
 test('three recipients wake the sender once after a directed answer, silence, and cooldown retry', async (t) => {
   const f = await fixture();
@@ -113,9 +173,9 @@ test('three recipients wake the sender once after a directed answer, silence, an
   assert.match(a.input.text, /CY：静默/);
   assert.match(a.input.text, /DEE：已回复/);
   assert.deepEqual(f.summaries(s).map(({ thread, to, visibility, read, replyTo }) => ({ thread, to, visibility, read, replyTo })),
-    [{ thread: null, to: [f.a.id], visibility: [f.a.id], read: [], replyTo: null }]);
+    [{ thread: s.id, to: [f.a.id], visibility: undefined, read: [], replyTo: null }]);
   assert.deepEqual(f.addressed(f.a), []);
-  assert.deepEqual(f.summaries(s, owner.id), []);
+  assert.deepEqual(f.summaries(s, owner.id), f.summaries(s));
   a.finish('NO_REPLY');
   await turnOfLoop();
   assert.equal(f.wakeups().length, 1);
@@ -202,13 +262,15 @@ test('the append gate protects an active sender and settlement leaves its curren
   b.finish('NO_REPLY');
   c.finish('NO_REPLY');
   await until(() => f.summaries(head).length > 0, 'summary publication');
+  const [summary] = f.summaries(head);
+  const reading = () => f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.a.id)?.read;
+  await until(() => reading()?.includes(summary!.id) === true, 'same-floor summary append');
   assert.equal(f.wakeups().length, 1);
-  assert.deepEqual(f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.a.id)?.read, [trigger.id, ordinary.id]);
+  assert.deepEqual(reading(), [trigger.id, ordinary.id, summary!.id]);
   assert.ok(!f.addressed(f.a).includes(held.id));
   a.finish('NO_REPLY');
-  const summaryTurn = await f.next(f.a, 2);
-  assert.ok(summaryTurn.input.text.includes(f.summaries(head)[0]!.id));
-  assert.deepEqual(f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.a.id)?.read, [f.summaries(head)[0]!.id]);
+  await turnOfLoop();
+  assert.equal(f.wakeups().length, 1);
 });
 
 test('reading or postponing a source does not stand in for its matching completed attempt', async (t) => {
@@ -322,7 +384,7 @@ test('recipient preflight rolls back the channel and tracks only clients on a re
   const [summary] = f.summaries(head);
   assert.ok(summary?.content.includes('BEN：已回复'));
   assert.ok(!summary.content.includes('Connector'));
-  assert.equal(f.lab.messages.forMember(f.b.id).get(summary.id), undefined);
+  assert.deepEqual(f.lab.messages.forMember(f.b.id).get(summary.id)?.visibility, s.visibility);
   assert.equal(f.lab.messages.forMember(owner.id).get(summary.id), undefined);
 });
 
@@ -341,28 +403,21 @@ test('the summary uses an independent claim and omits an inaccessible result add
   assert.ok(!visible.includes(unrelated.id));
   a.finish('NO_REPLY');
 
-  const hiddenSource = f.lab.a2a.send({ topicId: f.topic.id, from: from(f.a), content: 'restricted to B',
-    visibility: [f.b.id], targets: [f.b.id] }, { recordChange: f.runtime.get('gather').register }).message;
-  const next = await f.next(f.b, 2);
-  const hiddenReply = f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.b.id)!.messageId;
-  next.finish('answer A cannot read');
-  await f.next(f.a, 2);
-  const [summary] = f.summaries(hiddenSource);
-  assert.match(summary!.content, /BEN：已回复/);
-  assert.ok(!summary!.content.includes(hiddenReply));
-  assert.equal(f.lab.messages.forMember(f.a.id).get(hiddenReply), undefined);
-
-  f.wakeups()[1]!.finish('NO_REPLY');
+  const before = f.lab.messages.lastSeq(f.topic.id);
+  assert.throws(() => f.lab.a2a.send({ topicId: f.topic.id, from: from(f.a), content: 'restricted to B',
+    visibility: [f.b.id], targets: [f.b.id] }, { recordChange: f.runtime.get('gather').register }), /发起人须能查看交单/);
+  assert.equal(f.lab.messages.lastSeq(f.topic.id), before);
   const publicSource = await f.post('public source with a restricted result', [f.b.id]);
   assert.ok(f.lab.messages.forMember(owner.id).get(publicSource.id));
-  const third = await f.next(f.b, 3);
+  const next = await f.next(f.b, 2);
   const restricted = f.lab.messages.publish({ topicId: f.topic.id, from: from(f.b), content: 'only A can read this result',
     visibility: [f.a.id, f.b.id], thread: publicSource.id, replyTo: publicSource.id, read: [publicSource.id] });
-  third.finish('NO_REPLY');
-  await f.next(f.a, 3);
-  assert.ok(f.summaries(publicSource)[0]?.content.includes(restricted.id));
+  next.finish('NO_REPLY');
+  await f.next(f.a, 2);
+  const [summary] = f.summaries(publicSource, owner.id);
+  assert.match(summary!.content, /BEN：已回复/);
+  assert.ok(!summary!.content.includes(restricted.id));
   assert.equal(f.lab.messages.forMember(owner.id).get(restricted.id), undefined);
-  assert.deepEqual(f.summaries(publicSource, owner.id), []);
 });
 
 test('an unread recipient does not become silent through unrelated history and an eligible member can disappear', async (t) => {

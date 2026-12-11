@@ -1,4 +1,4 @@
-import { address, addressLink, HttpError } from 'hostlet/sdk';
+import { address, addressLink, HttpError, visibleInTurn, visibleTo } from 'hostlet/sdk';
 import type { Message, Plugin, TurnRecord } from 'hostlet/sdk';
 
 const name = 'gather';
@@ -106,21 +106,26 @@ export default function gatherPlugin(): Plugin {
         finish.run('aborted', null, group.source, target.member);
       };
 
-      const summarize = (group: Group, settled: SettledTarget[]) => {
+      const floorFor = (source: Message) => source.thread === null ? source
+        : messages.forMember(source.from.id).get(source.thread, { includeDeleted: true });
+
+      const summarize = (group: Group, source: Message, floor: Message, settled: SettledTarget[]) => {
         const history = messages.forMember(group.author);
+        const visibility = Array.isArray(floor.visibility)
+          ? floor.visibility.filter((id) => visibleTo(source.visibility, id)) : source.visibility;
         const held = [...unread(group.topic, group.author)].filter((id) => {
           const message = messages.stored(id);
           return settled.some(({ member }) => isFrom(message, group.floor, member));
         });
         const rows = settled.map(({ member, state, result }) => {
           const shown = result ? history.get(result) : undefined;
-          const link = shown?.seq != null ? ` · ${addressLink(address.message(group.topic, shown.id), '查看回复')}` : '';
+          const link = shown?.seq != null && visibleInTurn(shown.visibility, group.author, visibility)
+            ? ` · ${addressLink(address.message(group.topic, shown.id), '查看回复')}` : '';
           return `- ${members.get(member)?.name ?? member}：${labels[state]}${link}`;
         });
-        const source = history.get(group.source);
-        const heading = source?.seq != null ? addressLink(address.message(group.topic, group.source), '本次交单') : '本次交单';
-        a2a.send({ topicId: group.topic, fromThread: group.floor, from: sender, targets: [group.author],
-          visibility: [group.author], requireRecipient: true, content: `${heading}的收件人均已处理完。\n\n${rows.join('\n')}` }, {
+        const heading = addressLink(address.message(group.topic, source.id), '本次交单');
+        a2a.send({ topicId: group.topic, thread: floor.id, from: sender, targets: [group.author],
+          visibility, requireRecipient: true, content: `${heading}的收件人均已处理完。\n\n${rows.join('\n')}` }, {
           recordChange(message) {
             if (!done.run(message.id, group.source).changes) throw new Error('汇聚已经结清');
             a2a.settle(group.author, held);
@@ -130,7 +135,9 @@ export default function gatherPlugin(): Plugin {
 
       const reconcile = (group: Group) => {
         const topic = topics.get(group.topic);
-        if (!topic || topic.deletedAt || topic.archivedAt !== null || !available(group.topic, group.author) || !messages.stored(group.source)) {
+        const source = messages.forMember(group.author).get(group.source);
+        const floor = source && floorFor(source);
+        if (!topic || topic.deletedAt || topic.archivedAt !== null || !available(group.topic, group.author) || !source || !floor) {
           cancel.run(group.source);
           void a2a.wake(group.topic);
           return;
@@ -141,7 +148,7 @@ export default function gatherPlugin(): Plugin {
           settleTarget(group, target, turn);
         }
         const settled = of(group.source);
-        if (settled.every((target): target is SettledTarget => target.state !== 'pending')) summarize(group, settled);
+        if (settled.every((target): target is SettledTarget => target.state !== 'pending')) summarize(group, source, floor, settled);
       };
 
       let stopped = false;
@@ -165,7 +172,9 @@ export default function gatherPlugin(): Plugin {
           if (source.to.includes(author)) throw new HttpError(400, '汇聚收件人不能包含发起人自己');
           const participants = source.to.filter((id) => available(source.topicId, id));
           if (!participants.length) throw new HttpError(400, '汇聚至少需要一位可接话的客户端成员');
-          addGroup.run(source.id, source.topicId, author, source.thread ?? source.id);
+          const floor = floorFor(source);
+          if (!floor || !visibleTo(source.visibility, author)) throw new HttpError(400, '汇聚发起人须能查看交单及所在楼');
+          addGroup.run(source.id, source.topicId, author, floor.id);
           for (const id of participants) addTarget.run(source.id, id);
         },
       });
