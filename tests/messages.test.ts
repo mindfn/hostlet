@@ -1617,3 +1617,106 @@ test('withPart and cards.pending keep insertion order for same-millisecond write
   assert.deepEqual(t.messages.withPart({ type: 'card', topicId: topic.id }).map((m) => m.id), ['msg_z_first', 'msg_a_second']);
   assert.deepEqual(t.host.runtime.get('cards').pending({ topicId: topic.id }).map((m) => m.id), ['msg_z_first', 'msg_a_second']);
 });
+
+const NARRATION = "I've checked the progress on each item and am confirming the version now.";
+
+/** A client that says a line, then works quietly, then ends: the shape Claude Code has between its tool calls. */
+function narratingAdapter(t: Host) {
+  const ready = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<'completed' | 'failed'>();
+  t.instances.registerAdapter('narrating', {
+    title: 'Narrating',
+    applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
+    detect: async () => ({ installed: true }),
+    open: (ctx) => ({
+      start: async () => 'sess_narrating',
+      async send(input) {
+        for (const chunk of NARRATION.match(/[\s\S]{1,8}/g) ?? []) ctx.emit({ type: 'text', turn: input.turnId, delta: chunk });
+        ctx.emit({ type: 'tool', turn: input.turnId, id: 'tu1', phase: 'start', name: 'Bash', input: 'ls' });
+        ready.resolve();
+        const outcome = await gate.promise;
+        ctx.emit({ type: 'tool', turn: input.turnId, id: 'tu1', phase: 'end', output: 'a.txt' });
+        ctx.emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'failed' ? { error: '按要求失败' } : {}) });
+      },
+      answer() {},
+      interrupt: async () => {},
+      stop: async () => {},
+    }),
+  });
+  return { ready: ready.promise, finish: (outcome: 'completed' | 'failed' = 'completed') => gate.resolve(outcome) };
+}
+
+test('a fully claimed turn keeps the client narration in the trace and gives the address to the independent post', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const narrate = narratingAdapter(host);
+  t.after(() => narrate.finish());
+  const member = host.members.save({ name: 'Pat', handle: 'pat', adapter: 'narrating' });
+  const topic = host.topics.create({ title: '过程旁白' });
+  const input = host.say(topic.id, `${mention('pat')} 现在进展如何`).message;
+  await narrate.ready;
+  await until(() => host.a2a.live(topic.id)[0]?.parts.some((part) => part.type === 'text' && part.text.length > 0), 'narration to stream');
+  const live = host.a2a.live(topic.id)[0]!;
+  const tool = await memberTool(host, topic.id, member);
+
+  const sent = await tool('post_message', { content: '已经在 4170 上确认为 a955b0d。', replyTo: input.id });
+  assert.equal(sent.isError, false, sent.text);
+  narrate.finish();
+  await until(() => host.a2a.live(topic.id).length === 0, 'the claimed turn to settle');
+
+  const [turn] = host.a2a.turns(topic.id);
+  const page = host.messages.page(topic.id);
+  const posted = page.find(({ replyTo }) => replyTo === input.id)!;
+  assert.deepEqual(page.map(({ content }) => content), [input.content, '已经在 4170 上确认为 a955b0d。'],
+    'the narration never becomes a channel message of its own');
+  assert.equal(turn!.replyId, posted.id, 'the independent post takes the turn address');
+  assert.deepEqual([posted.turnId, posted.read], [turn!.id, [input.id]]);
+  assert.equal(host.messages.get(live.messageId), undefined);
+  assert.ok(turn!.trace?.parts.some((part) => part.type === 'text' && part.text === NARRATION),
+    'what the client said stays in the turn trace');
+  assert.ok(turn!.trace?.parts.some((part) => part.type === 'tool' && part.name === 'Bash'));
+});
+
+test('a claim that leaves another addressed message keeps the client answer', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const narrate = narratingAdapter(host);
+  t.after(() => narrate.finish());
+  const member = host.members.save({ name: 'Pat', handle: 'pat', adapter: 'narrating' });
+  const topic = host.topics.create({ title: '还有待回答' });
+  host.a2a.hold(true);
+  const first = host.a2a.send({ topicId: topic.id, from: owner, content: '问题一', targets: [member.id] }).message;
+  const second = host.a2a.send({ topicId: topic.id, from: owner, content: '问题二也请回答', targets: [member.id] }).message;
+  host.a2a.hold(false);
+  await narrate.ready;
+  const tool = await memberTool(host, topic.id, member);
+  const sent = await tool('post_message', { content: '问题一的答复。', replyTo: first.id });
+  assert.equal(sent.isError, false, sent.text);
+  narrate.finish();
+  await until(() => host.a2a.live(topic.id).length === 0, 'the partly claimed turn to settle');
+
+  const [turn] = host.a2a.turns(topic.id);
+  const reply = host.messages.get(turn!.replyId)!;
+  assert.equal(reply.content, NARRATION, 'the unanswered message still gets the client answer');
+  assert.deepEqual(reply.read, [second.id]);
+  const posted = host.messages.page(topic.id).find(({ content }) => content === '问题一的答复。')!;
+  assert.deepEqual(posted.read, [first.id]);
+});
+
+test('a claimed turn that fails keeps the client narration', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const narrate = narratingAdapter(host);
+  t.after(() => narrate.finish());
+  const member = host.members.save({ name: 'Pat', handle: 'pat', adapter: 'narrating' });
+  const topic = host.topics.create({ title: '失败保留' });
+  const input = host.say(topic.id, `${mention('pat')} 现在进展如何`).message;
+  await narrate.ready;
+  const tool = await memberTool(host, topic.id, member);
+  assert.equal((await tool('post_message', { content: '中间回执。', replyTo: input.id })).isError, false);
+  narrate.finish('failed');
+  await until(() => host.a2a.live(topic.id).length === 0, 'the failed turn to settle');
+  const [turn] = host.a2a.turns(topic.id);
+  assert.equal(turn!.status, 'failed');
+  assert.equal(host.messages.get(turn!.replyId)?.content, NARRATION);
+});

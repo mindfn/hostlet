@@ -1383,10 +1383,18 @@ export const a2aPlugin: Plugin = {
       const last = live[textMessage];
       const completed = outcome === 'completed';
       const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
+      const allClaimed = completed && fullyClaimed && live[deferred].size === 0;
       const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
-        fullyClaimed && live[deferred].size === 0) : undefined;
-      const parts = settleParts(controlled ?? live.parts, completed);
-      const text = textOf(parts);
+        allClaimed) : undefined;
+      const settled = controlled ?? live.parts;
+      // The client's last word never came after its last tool call, so its text is only the narration between
+      // those calls: keep it in the trace, but not in the reply body or the message that reply names.
+      const tail = settled.filter((part) => part.type !== 'thinking').at(-1);
+      const narration = allClaimed && tail !== undefined && tail.type !== 'text'
+        && settled.some((part) => part.type === 'text' && part.text.trim());
+      const parts = settleParts(settled, completed);
+      const spoken = narration ? settleParts(settled.filter((part) => part.type !== 'text'), completed) : parts;
+      const text = textOf(spoken);
       const previous = live[priorReply];
       const visibility = live[replyVisibility];
       const postedId = live[independent].posted.at(-1);
@@ -1394,12 +1402,12 @@ export const a2aPlugin: Plugin = {
       // A positioned reply and a reply with a durable card both keep their address.
       const durable = quiet && (previous || live[revisedReply]);
       const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
-      const empty = quiet && !durable && !postedId && !controlled && !parts.some((part) => part.type !== 'thinking');
+      const empty = quiet && !durable && !postedId && !controlled && !spoken.some((part) => part.type !== 'thinking');
       if (empty) {
         outcome = 'failed';
         error = '客户端这一轮没有产出任何内容';
       }
-      const discard = !!target || (quiet && !!controlled && !durable);
+      const discard = !!target || (quiet && (!!controlled || narration) && !durable);
       const expected = live[configuredModel];
       const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
       const closeTurn = (replyId: string, trace: TurnTrace) =>
@@ -1432,8 +1440,8 @@ export const a2aPlugin: Plugin = {
           closeTurn(target.id, traceOf(live, finalTurnParts));
           return messages.attachTurn(target.id, {
             turnId: live.turnId,
-            parts: [...target.parts, ...dialogueParts(parts)],
-            steps: addStepSummary(target.steps, stepSummary(parts)),
+            parts: [...target.parts, ...dialogueParts(spoken)],
+            steps: addStepSummary(target.steps, stepSummary(spoken)),
             read: [...new Set([...target.read, ...live.read])],
           });
         });
@@ -1454,7 +1462,7 @@ export const a2aPlugin: Plugin = {
         const content = [previous?.content, text].filter(Boolean).join('\n\n');
         saveTurnParts(live.topicId, live.turnId, finalTurnParts);
         message = messages.closeReply(live.messageId, {
-          content, parts: replyParts(live, dialogueParts(parts)), steps: addStepSummary(previous?.steps, stepSummary(parts)), status: outcome,
+          content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
           to: previous ? [...new Set([...previous.to, ...to])] : to, read: live.read, reason: error,
         }, (message) => {
           setDepth(message.id, handover.depth);
