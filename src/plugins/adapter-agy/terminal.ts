@@ -6,6 +6,10 @@ import type { WatchedFailure } from '@hostlet/adapter-kit';
 import type { Adapter, Instance, InstanceContext, InstanceEvent, TurnFailure } from 'hostlet/sdk';
 
 const executorReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (agent executor error: .+|failed to construct executor(?:: .+)?)$/;
+const oauthReady = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server_oauth\.go:\d+\] OAuth: authenticated successfully\b/m;
+const experimentsReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] Failed to poll ListExperiments: ([^\r\n]+)/gm;
+const experimentsRequest = /^Post "https?:\/\/[^"\r\n]+\/v1internal:listExperiments(?:\?[^"\r\n]*)?": (.+)$/;
+const transportFailure = /^(?:unexpected )?EOF\b|\b(?:i\/o timeout|TLS handshake timeout|context deadline exceeded|connection (?:refused|reset|timed out)|no such host)\b/i;
 const unrecoverableModelState = /^failed to construct executor: (?:plan model not specified\b|unknown model key\b)/;
 const transportError = /^agent executor error:(?: generating and executing:)? transport error \(([^,)]+),\s*HTTP (\d{3})\):/;
 const dataDirectory = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ launcher\.go:\d+\] ACP app data directory: (.+) \(cliDir=.*\)$/;
@@ -32,7 +36,7 @@ function logSize(path: string): number | undefined {
   }
 }
 
-function readTurnLog(path: string, offset: number): string {
+function readLogTail(path: string, offset: number): string {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
@@ -53,10 +57,25 @@ function readTurnLog(path: string, offset: number): string {
   }
 }
 
+/** After OAuth, a failed feature fetch can leave a resumed session with MCP servers but no model tools. */
+export function agyExperimentsUnavailable(privateLog: string): boolean {
+  const log = readLogTail(privateLog, 0);
+  const auth = oauthReady.exec(log);
+  if (!auth) return false;
+  const afterAuth = log.slice(auth.index + auth[0].length);
+  for (const match of afterAuth.matchAll(experimentsReport)) {
+    const report = match[1]!;
+    if (/\b(?:code|HTTP) 5\d\d\b/.test(report)) return true;
+    const transport = experimentsRequest.exec(report)?.[1];
+    if (transport && transportFailure.test(transport)) return true;
+  }
+  return false;
+}
+
 function findSessionDatabase(log: string, sessionId: string): string | undefined {
   if (!sessionUuid.test(sessionId)) return;
   const paths = new Set<string>();
-  for (const line of readTurnLog(log, 0).split(/[\r\n\0]+/)) {
+  for (const line of readLogTail(log, 0).split(/[\r\n\0]+/)) {
     const dir = dataDirectory.exec(line)?.[1];
     if (!dir || !isAbsolute(dir)) continue;
     const file = join(dir, 'conversations', `${sessionId}.db`);
@@ -86,7 +105,7 @@ function lastStep(file: string): Step | null | undefined {
 
 function loggedFailure(path: string, offset: number | undefined): string | undefined {
   if (offset === undefined) return;
-  return readTurnLog(path, offset).split(/\r?\n/).map((line) => executorReport.exec(line)?.[1]).findLast(Boolean);
+  return readLogTail(path, offset).split(/\r?\n/).map((line) => executorReport.exec(line)?.[1]).findLast(Boolean);
 }
 
 const resetsIn = /\bResets in\s+(?:(?<d>\d+)d)?(?:(?<h>\d+)h)?(?:(?<m>\d+)m)?(?:(?<s>\d+)s)?\b/i;
