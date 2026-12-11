@@ -22,6 +22,22 @@
     "keys.credentials": {
       "blocks": [
         {
+          "type": "empty",
+          "text": "t:keys.loading",
+          "when": "$.keysLoading"
+        },
+        {
+          "type": "notice",
+          "tone": "warn",
+          "text": "$.keysError",
+          "when": "$.keysError",
+          "action": {
+            "type": "button",
+            "label": "t:keys.reload",
+            "act": "plugin:keys/readQuotaAccounts"
+          }
+        },
+        {
           "type": "section",
           "title": "t:keys.accounts",
           "actions": [
@@ -194,12 +210,19 @@
                 "sub": "@sub",
                 "cols": [
                   {
-                    "v": {
-                      "use": "hlMemberQuotas",
-                      "props": "@quota"
-                    },
-                    "w": "auto",
-                    "when": "@quota"
+                    "v": [
+                      {
+                        "use": "hlMemberQuotas",
+                        "props": "@quota",
+                        "when": "@quota"
+                      },
+                      {
+                        "text": "@quotaNote",
+                        "variant": "meta",
+                        "when": "@quotaNote"
+                      }
+                    ],
+                    "w": "auto"
                   }
                 ],
                 "acts": [
@@ -531,6 +554,10 @@
       "signedIn": "已保存登录",
       "signedOut": "未登录",
       "clientUnavailable": "无法读取登录状态",
+      "statusChecking": "正在检查登录状态",
+      "statusTimeout": "读取登录状态超时",
+      "rowUnavailable": "这一行暂不可用：{0}",
+      "noAccountClients": "当前没有可新建账号的客户端。",
       "emptyAccounts": "还没有客户端账号。",
       "loginSaved": "已登录「{0}」",
       "accountDir": "账号目录",
@@ -671,6 +698,10 @@
       "signedIn": "Sign-in saved",
       "signedOut": "Signed out",
       "clientUnavailable": "Sign-in status unavailable",
+      "statusChecking": "Checking sign-in status",
+      "statusTimeout": "Timed out while reading sign-in status",
+      "rowUnavailable": "This row is unavailable: {0}",
+      "noAccountClients": "No client can currently be added as an account.",
       "emptyAccounts": "No client accounts yet.",
       "loginSaved": "Signed in to {0}",
       "accountDir": "Account directory",

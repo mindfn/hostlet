@@ -8,7 +8,7 @@ export default function (ui) {
   let range = '24h', historyAccount = '', historyWindow = '';
   let burn = null, burnLoading = true, burnError = '', sampling = false, sampleMessage = '', burnRequest = 0;
 
-  let adapterRows = null, keys = [], tiers = {}, adaptersRead = null, adaptersReadGen = -1, adaptersGen = 0, adaptersFailed = false;
+  let adapterRows = null, keys = [], tiers = null, adaptersRead = null, adaptersReadGen = -1, adaptersGen = 0, adaptersFailed = false;
   function loadAdapters() {
     if (adapterRows) return Promise.resolve(adapterRows);
     if (!adaptersRead || adaptersReadGen !== adaptersGen) {
@@ -39,14 +39,118 @@ export default function (ui) {
   let running = 0, observer = null;
   function quotaFingerprint(rep) { return JSON.stringify([rep.adapter, rep.key, rep.options, rep.env, rep.loggedIn]); }
   function adapterOf(rep) { return (adapterRows || []).find(function (a) { return a.name === rep?.adapter; }); }
-  function accountMethodsOf(a) { return (a && a.capabilities && a.capabilities.accountMethods) || []; }
-  function accountMethodOf(a, account) {
-    const methods = accountMethodsOf(a);
-    if (!account) return null;
-    if (account.method) return methods.find(function (m) { return m.id === account.method; }) || null;
-    return methods.length === 1 ? methods[0] : null;
+  function accountMethodsOf(a) { return (a && a.methods) || []; }
+  function quotaAllowed(rep) { return !!rep && (!('loggedIn' in rep) || !!rep.loggedIn) && (rep.quotaCapable ?? !!adapterOf(rep)?.capabilities?.quota); }
+
+  const statusStore = ui.keyed('credentialStatus'), statusJobs = new Map(), statusQueue = [], actionErrors = new Map();
+  let statusRunning = 0;
+  function removeQueuedStatus(job) {
+    const at = statusQueue.indexOf(job);
+    if (at >= 0) statusQueue.splice(at, 1);
   }
-  function quotaAllowed(rep) { return !!rep && (!('loggedIn' in rep) || !!rep.loggedIn) && !!adapterOf(rep)?.capabilities?.quota; }
+  function cancelCredentialStatus(id, clear) {
+    const job = statusJobs.get(id);
+    if (job) {
+      removeQueuedStatus(job);
+      job.controller.abort();
+      job.resolve(null);
+      statusJobs.delete(id);
+    }
+    if (clear) statusStore.delete(id);
+  }
+  function cancelAllCredentialStatuses(clear) {
+    Array.from(statusJobs.keys()).forEach(function (id) { cancelCredentialStatus(id, false); });
+    statusQueue.splice(0).forEach(function (job) { job.controller.abort(); });
+    if (clear) statusStore.clear();
+  }
+  function requestCredentialStatus(id, force) {
+    if (!id || ui.signal.aborted || !showingAccounts()) return Promise.resolve(null);
+    if (force) {
+      cancelCredentialStatus(id, true);
+      syncQuotaTargets();
+    } else {
+      const existing = statusJobs.get(id);
+      if (existing) return existing.promise;
+      if (statusStore.peek(id)) return Promise.resolve(statusStore.peek(id));
+    }
+    const controller = new AbortController();
+    const job = { id: id, controller: controller };
+    job.promise = new Promise(function (resolve) { job.resolve = resolve; });
+    statusJobs.set(id, job);
+    statusQueue.push(job);
+    statusStore.set(id, { pending: true });
+    ui.drawSoon();
+    pumpCredentialStatuses();
+    return job.promise;
+  }
+  function pumpCredentialStatuses() {
+    if (ui.signal.aborted) return;
+    while (statusRunning < 2 && statusQueue.length) {
+      const job = statusQueue.shift();
+      if (statusJobs.get(job.id) !== job) continue;
+      statusRunning++;
+      void readCredentialStatus(job);
+    }
+  }
+  async function readCredentialStatus(job) {
+    const id = job.id, controller = job.controller, timeout = AbortSignal.timeout(15_000);
+    try {
+      const result = await ui.request('GET', '/api/keys/' + encodeURIComponent(id) + '/status', undefined,
+        AbortSignal.any([controller.signal, timeout]));
+      const current = statusJobs.get(id) === job && !controller.signal.aborted && !timeout.aborted;
+      if (current) {
+        statusStore.set(id, Object.assign({ ready: true }, result));
+        syncQuotaTargets();
+      }
+      job.resolve(current ? result : null);
+    } catch (error) {
+      if (statusJobs.get(id) === job && !controller.signal.aborted) {
+        statusStore.set(id, { error: timeout.aborted ? t('statusTimeout') : error.message });
+      }
+      job.resolve(null);
+    } finally {
+      if (statusJobs.get(id) === job) statusJobs.delete(id);
+      statusRunning--;
+      ui.drawSoon();
+      pumpCredentialStatuses();
+    }
+  }
+  function startCredentialStatuses() {
+    const valid = new Set(keys.filter(function (k) { return k.adapter || apiKeyHasAgent(k.id); }).map(function (k) { return k.id; }));
+    Array.from(statusJobs.keys()).forEach(function (id) { if (!valid.has(id)) cancelCredentialStatus(id, true); });
+    statusStore.keys().forEach(function (id) { if (!valid.has(id)) statusStore.delete(id); });
+    keys.forEach(function (k) { if (k.adapter || apiKeyHasAgent(k.id)) void requestCredentialStatus(k.id, false); });
+  }
+  function credentialStatus(id) { return statusStore.get(id); }
+  function credentialStatusPeek(id) { return statusStore.peek(id); }
+  function managedQuotaRep(account) {
+    const status = credentialStatusPeek(account?.id);
+    return status?.loggedIn ? Object.assign({}, account, { loggedIn: true, quotaCapable: status.quota }) : null;
+  }
+  function apiKeyQuotaRep(keyId) {
+    const memberId = credentialStatusPeek(keyId)?.quotaMember;
+    const member = ui.member(memberId || '');
+    return member ? Object.assign({}, member, { quotaCapable: true }) : null;
+  }
+  function apiKeyHasAgent(keyId) {
+    return ui.members().some(function (member) { return member.kind === 'agent' && member.key === keyId; });
+  }
+  function rowError(id) { return actionErrors.get(id) || ''; }
+  function setRowError(id, message) {
+    if (!id) return;
+    if (message) actionErrors.set(id, message);
+    else actionErrors.delete(id);
+    ui.render();
+  }
+  async function rowAction(id, work) {
+    setRowError(id, '');
+    try {
+      return await work();
+    } catch (error) {
+      setRowError(id, error.message);
+      return null;
+    }
+  }
   function quotaState(rep) {
     if (!rep) return null;
     const entry = quotaStore.get(rep.id);
@@ -166,8 +270,7 @@ export default function (ui) {
     if (!showingAccounts()) return;
     hlLocalAccountGroups().forEach(function (group) { quotaTargetAdd(map, group.rep); });
     keys.forEach(function (k) {
-      const rep = k.adapter ? (k.loggedIn ? k : null) : ui.member(hlKeyQuotaRep(k.id)?.id || '');
-      quotaTargetAdd(map, rep);
+      quotaTargetAdd(map, k.adapter ? managedQuotaRep(k) : apiKeyQuotaRep(k.id));
     });
   }
   function syncQuotaTargets(explicitId) {
@@ -272,10 +375,29 @@ export default function (ui) {
     }
   }
 
-  async function readKeys() {
-    await Promise.all([hlKeysRead(ui.request), readLocalAccounts()]);
-    if (showingAccounts() && !ui.signal.aborted) syncQuotaTargets();
+  async function readStaticKeys() {
+    const rows = await ui.request('GET', '/api/keys');
+    if (ui.signal.aborted) return;
+    keys = rows;
+    startCredentialStatuses();
+    if (showingAccounts()) syncQuotaTargets();
     ui.render();
+  }
+  async function readTiers() {
+    const rows = await ui.request('GET', '/api/keys/tiers');
+    if (ui.signal.aborted) return;
+    tiers = rows || {};
+    ui.render();
+  }
+  async function readKeys() {
+    void readTiers().catch(function () {});
+    void readLocalAccounts().then(function (changed) {
+      if (changed && showingAccounts() && !ui.signal.aborted) {
+        syncQuotaTargets();
+        ui.render();
+      }
+    }).catch(function () {});
+    await readStaticKeys();
   }
 
   async function readBurn(tab, quiet = false) {
@@ -331,21 +453,16 @@ export default function (ui) {
 
 function hlProtocols() { return [['openai', t('protoOpenai')], ['openai-responses', t('protoResponses')], ['anthropic', 'Anthropic'], ['gemini', 'Gemini']]; }
 function hlLocalAccountGroups() {
-  const adapters = adapterRows;
   return localAccounts.map(function (group) {
-    const adapter = adapters?.find(function (item) { return item.name === group.adapter; });
     const members = group.members.map(ui.member).filter(function (m) {
       return m && !m.key && m.adapter === group.adapter;
     });
-    return { ...group, adapterName: group.adapter, adapter, members, rep: members.find(function (m) { return m.id === group.rep; }) };
+    const repMember = members.find(function (m) { return m.id === group.rep; });
+    return { ...group, adapterName: group.adapter, members, rep: repMember ? Object.assign({}, repMember, { quotaCapable: group.quota }) : null };
   }).filter(function (group) { return group.members.length > 0; });
 }
 function hlKeyQuotaRep(keyId) {
-  const adapters = adapterRows || [];
-  const users = ui.members().filter(function (m) {
-    return m.key === keyId && adapters.find(function (a) { return a.name === m.adapter; })?.capabilities.quota;
-  });
-  return users.find(function (m) { return m.enabled; }) || users[0] || null;
+  return apiKeyQuotaRep(keyId);
 }
 function hlKeyQuotaRings(member) {
   return quotaRings(member, null, false);
@@ -353,39 +470,33 @@ function hlKeyQuotaRings(member) {
 function hlKeyQuotaDetails(member) {
   return quotaDetails(member, null);
 }
-function hlKeysRead(request = ui.request) {
-  return Promise.all([request('GET', '/api/keys'), request('GET', '/api/keys/tiers'), loadAdapters()]).then(function (result) {
-    keys = result[0];
-    tiers = result[1] || {};
-  });
+function hlKeysRead() {
+  return readKeys();
 }
 function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
-  const adapters = adapterRows;
-  const adaptersLoaded = Array.isArray(adapters);
   const sep = ui.tc('hl.common.sepList');
   const allKeys = keys;
   const allMembers = ui.members();
   const allTiers = tiers;
   const managed = allKeys.filter(function (key) { return key.adapter; }).map(function (account) {
-    return { key: account.id, adapterName: account.adapter, adapter: adapters?.find(function (a) { return a.name === account.adapter; }),
-      members: allMembers.filter(function (m) { return m.key === account.id; }), rep: account.loggedIn ? account : null, account: account };
+    const status = credentialStatus(account.id);
+    const rep = status?.loggedIn ? Object.assign({}, account, { loggedIn: true, quotaCapable: status.quota }) : null;
+    return { key: account.id, adapterName: account.adapter, members: allMembers.filter(function (m) { return m.key === account.id; }),
+      rep: rep, account: account, status: status };
   });
   const accounts = managed.concat(hlLocalAccountGroups()).map(function (g) {
-    const a = g.adapter, account = g.account, rep = g.rep;
-    const client = a?.title || g.adapterName;
-    const hasQuota = !!a?.capabilities?.quota && !!rep;
+    const account = g.account, rep = g.rep, status = g.status;
+    const localGroup = !account;
+    const client = account ? (account.adapterTitle || account.adapter) : (g.adapterTitle || g.adapterName);
+    const statusPending = !!account && (!status || status.pending);
+    const statusError = account ? status?.error || '' : '';
+    const isToken = !!status?.token;
+    const hasQuota = !!rep && quotaAllowed(rep);
     const usage = g.members.length ? t('usedBy', g.members.map(function (m) { return m.name; }).join(sep)) : t('notUsed');
-    const clientState = !a ? '' : !a.capabilities?.detect ? ui.tc('hl.members.clientRegistered') :
-      a.detected?.installed ? [ui.tc('hl.members.clientDetected'), a.detected.version || a.detected.note].filter(Boolean).join(' · ') :
-      [ui.tc('hl.members.clientMissing'), a.detected?.note].filter(Boolean).join(' · ');
-    const methods = accountMethodsOf(a);
-    const method = accountMethodOf(a, account);
-    const tokenMethod = method && method.token ? method : null;
-    const isToken = !!tokenMethod;
-    const tier = allTiers[g.key] || account?.tier || '';
-    const kv = [{ k: t('kvClient'), v: [client, clientState].filter(Boolean).join(' · ') }];
+    const tier = allTiers ? (allTiers[g.key] || '') : (account?.tier || '');
+    const kv = [{ k: t('kvClient'), v: client }];
     if (tier) kv.push({ k: t('setTier'), v: tier });
-    if (account && method && (methods.length > 1 || method.name)) kv.push({ k: t('authMode'), v: method.name || (isToken ? t('authToken') : t('authLogin')) });
+    if (account?.methodName) kv.push({ k: t('authMode'), v: account.methodName });
     if (account) kv.push({ k: t('accountDir'), v: account.dir, copy: true });
     kv.push({ k: t('kvMembers'), v: g.members.map(function (m) {
       return m.name + ' (@' + m.handle + ')' + (m.enabled ? '' : ui.tc('hl.members.disabledTag'));
@@ -393,35 +504,40 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     if (g.customCmd) kv.push({ k: t('kvCommand'), v: g.customCmd });
     const quotas = hasQuota ? hlKeyQuotaDetails(rep) : null;
     const canManage = !readOnly && !!account && ui.isLocalConsole();
-    const stateKey = isToken
-      ? (account.loggedIn === null ? 'clientUnavailable' : account.loggedIn ? 'tokenConfigured' : 'tokenMissing')
-      : (account?.loggedIn === null ? 'clientUnavailable' : account?.loggedIn ? 'signedIn' : 'signedOut');
+    const stateKey = isToken ? (status?.loggedIn ? 'tokenConfigured' : 'tokenMissing') : (status?.loggedIn ? 'signedIn' : 'signedOut');
+    const stateText = statusPending ? t('statusChecking') : statusError ? '' : account ? t(stateKey) : '';
+    const quotaFailure = rep ? quotaState(rep)?.failure?.message || '' : '';
+    const unavailable = account ? rowError(account.id) : rowError(g.key);
+    const note = statusError ? t('rowUnavailable', statusError) :
+      unavailable || quotaFailure || (account && status?.quota === false ? t('noQuota') : localGroup && g.quota === false ? t('noQuota') : '');
     return {
       key: g.key, id: account?.id, title: account ? account.name : client,
-      identity: { name: client, avatarPath: a?.icon, color: a?.memberTemplate?.color },
+      identity: { name: client, avatarPath: account?.icon || g.icon, color: account?.color || g.color },
       sub: [account ? client : t(g.configured ? 'configuredAccount' : 'localAccount'),
-        method && methods.length > 1 ? method.name : '',
+        account?.methodName || '',
         isToken ? t('authToken') : '',
         tier,
-        account ? t(stateKey) : '',
-        a?.detected?.installed === false ? ui.tc('hl.members.clientMissing') : '', g.customCmd, usage,
+        stateText,
+        g.customCmd, usage,
         g.members.length && g.members.every(function (m) { return !m.enabled; }) ? ui.tc('hl.common.disabled') : ''].filter(Boolean).join(' · '),
       supportsQuota: hasQuota, quota: hasQuota ? quotaRings(rep, null, true) : null, quotaRefreshing: hasQuota && quotaLoading(rep),
-      quotaNote: adaptersLoaded && !a?.capabilities?.quota ? t('noQuota') : '',
+      quotaNote: note,
       quotas: quotas, kv: kv,
-      login: canManage && !!method && !isToken && !account.loggedIn,
-      setToken: canManage && isToken && !!tokenMethod && !account.loggedIn,
-      updateToken: canManage && isToken && !!tokenMethod && !!account.loggedIn,
-      logout: canManage && !!method && !isToken && !!account.loggedIn,
-      clearToken: canManage && isToken && !!account.loggedIn,
+      login: canManage && !statusPending && !statusError && !isToken && !!status?.canLogin && !status?.loggedIn,
+      setToken: canManage && !statusPending && !statusError && isToken && !!status?.token && !status?.loggedIn,
+      updateToken: canManage && !statusPending && !statusError && isToken && !!status?.token && !!status?.loggedIn,
+      logout: canManage && !statusPending && !statusError && !isToken && !!status?.loggedIn,
+      clearToken: canManage && !statusPending && !statusError && isToken && !!status?.loggedIn,
       remove: canManage && !g.members.length,
       canEditTier: !readOnly,
     };
   });
   const keyItems = allKeys.filter(function (k) { return k.protocol; }).map(function (k) {
     const users = allMembers.filter(function (m) { return m.key === k.id; });
+    const status = credentialStatus(k.id);
     const quotaRep = hlKeyQuotaRep(k.id);
     const quotas = quotaRep ? hlKeyQuotaDetails(quotaRep) : null;
+    const failure = rowError(k.id) || (status?.error ? t('rowUnavailable', status.error) : quotaRep ? quotaState(quotaRep)?.failure?.message || '' : '');
     return {
       id: k.id,
       name: k.name,
@@ -429,6 +545,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
       quota: quotas ? hlKeyQuotaRings(quotaRep, quotas.groups) : null,
       quotas: quotas, client: quotaRep?.adapter,
       quotaRefreshing: !!quotaRep && quotaLoading(quotaRep),
+      quotaNote: failure,
     };
   }).filter(function (key) { return !readOnly || key.quotas; });
   return {
@@ -437,7 +554,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     keyListId: prefix + '-keys',
     manageKeys: !readOnly,
     showKeys: !readOnly || keyItems.length > 0,
-    canAddAccount: !readOnly && ui.isLocalConsole() && adapters?.some(function (a) { return a.capabilities.account; }),
+    canAddAccount: !readOnly && ui.isLocalConsole(),
     keys: keyItems,
   };
 }
@@ -537,7 +654,7 @@ function hlKeyQuotaTarget(key) {
   if (!key) return null;
   const item = keys.find(function (k) { return k.id === key; });
   if (item) {
-    if (item.adapter) return quotaAllowed(item) ? item : null;
+    if (item.adapter) return managedQuotaRep(item);
     return hlKeyQuotaRep(item.id);
   }
   const local = hlLocalAccountGroups().find(function (g) { return g.key === key; });
@@ -546,23 +663,24 @@ function hlKeyQuotaTarget(key) {
 actions.hlKeyQuotaRefresh = function (d) {
   const rep = hlKeyQuotaTarget(d?.key);
   if (!rep) return;
-  const req = refreshQuota(ui.member(rep.id) || rep);
+  const req = refreshQuota(rep);
   ui.render();
   return req;
 };
 function hlAccountRefresh(id) {
   clearQuota(id);
   ui.members().forEach(function (m) { if (m.key === id) clearQuota(m.id); });
-  return showingAccounts() ? readKeys() : Promise.resolve(syncQuotaTargets());
+  if (!showingAccounts() || !id) return Promise.resolve(syncQuotaTargets());
+  return requestCredentialStatus(id, true).then(function () { syncQuotaTargets(); });
 }
 async function hlAccountTerminal(account) {
   const terminal = await ui.request('POST', '/api/keys/' + account.id + '/login', {});
   const title = t('loginTitle', account.name);
   const command = { path: terminal.path, title: title, onExit: async function (frame) {
     if (frame.code !== 0 || frame.signal) return;
-    const nextKeys = await ui.request('GET', '/api/keys');
-    if (ui.dialogState()?.commandTerminal !== command || !nextKeys.some(function (k) { return k.id === account.id && k.loggedIn; })) return;
-    keys = nextKeys;
+    const status = await requestCredentialStatus(account.id, true);
+    if (!status?.loggedIn) return;
+    if (ui.dialogState()?.commandTerminal !== command) return;
     ui.closeDialog();
     ui.toast(t('loginSaved', account.name));
   } };
@@ -621,16 +739,21 @@ changes.hlAccountAddClient = function (e) { hlAccountAddSync(e.target.value, '')
 changes.hlAccountAddMethod = function (e) { hlAccountAddSync(ui.dialogState()?.accountAdd?.adapter, e.target.value); };
 actions.hlAccountAdd = async function () {
   const previous = ui.dialogState(), route = ui.route().route;
-  const draft = await ui.request('POST', '/api/keys/accounts/draft', {}).catch(ui.fail);
-  if (!draft || ui.dialogState() !== previous || ui.route().route !== route) return;
-  const clients = (adapterRows || []).filter(function (a) { return accountMethodsOf(a).length; });
-  if (!clients.length) return;
+  const [draft, clients] = await Promise.all([
+    ui.request('POST', '/api/keys/accounts/draft', {}),
+    ui.request('GET', '/api/keys/accounts/clients'),
+  ]).catch(function (error) { ui.fail(error); return []; });
+  if (!draft || !clients || ui.dialogState() !== previous || ui.route().route !== route) return;
+  if (!clients.length) {
+    ui.toast(t('noAccountClients'));
+    return;
+  }
   const initial = hlAccountAddFields(clients, clients[0].name, '', { dir: draft.dir });
   const state = { draft: draft, clients: clients, adapter: clients[0].name, method: initial.method ? initial.method.id : '', nameDefault: initial.defaultName };
   ui.dialog({ title: t('addAccount'), ok: initial.method && initial.method.token ? ui.tc('hl.common.save') : t('login'),
     accountAdd: state, fields: initial.fields, on: function () {
       const name = ui.val('hl-account-name'), adapter = ui.val('hl-account-client'), dir = ui.val('hl-account-dir');
-      const methods = accountMethodsOf((adapterRows || []).find(function (a) { return a.name === adapter; }));
+      const methods = accountMethodsOf(state.clients.find(function (a) { return a.name === adapter; }));
       const methodId = state.method || (methods[0] && methods[0].id);
       const method = methods.find(function (m) { return m.id === methodId; });
       const token = method && method.token ? ui.val('hl-account-token') : '';
@@ -648,9 +771,7 @@ actions.hlAccountAdd = async function () {
 };
 actions.hlAccountToken = function (d) {
   const account = keys.find(function (k) { return k.id === d.id; });
-  const a = adapterRows?.find(function (x) { return x.name === account?.adapter; });
-  const method = accountMethodOf(a, account);
-  const tokenCap = method && method.token;
+  const tokenCap = credentialStatusPeek(account?.id)?.token;
   if (!account || !tokenCap) return;
   ui.dialog({ title: t('tokenTitle', account.name), ok: ui.tc('hl.common.save'), fields: [
     { id: 'hl-account-token', label: t('tokenLabel'), value: '', req: true,
@@ -659,9 +780,12 @@ actions.hlAccountToken = function (d) {
     const token = ui.val('hl-account-token');
     if (!token) return false;
     return (async function () {
-      await ui.request('POST', '/api/keys/' + account.id + '/token', { token: token });
-      await readKeys();
-      ui.toast(t('tokenSaved', account.name));
+      const done = await rowAction(account.id, async function () {
+        await ui.request('POST', '/api/keys/' + account.id + '/token', { token: token });
+        await requestCredentialStatus(account.id, true);
+        return true;
+      });
+      if (done) ui.toast(t('tokenSaved', account.name));
     })();
   } });
 };
@@ -673,20 +797,29 @@ actions.hlAccountPickDir = async function () {
   field.value = picked.path;
   document.getElementById(field.id).value = picked.path;
 };
-actions.hlAccountLogin = function (d) { return hlAccountTerminal(keys.find(function (k) { return k.id === d.id; })).catch(ui.fail); };
+actions.hlAccountLogin = function (d) {
+  return rowAction(d?.id, function () {
+    const account = keys.find(function (k) { return k.id === d.id; });
+    if (!account) throw new Error(t('clientUnavailable'));
+    return hlAccountTerminal(account);
+  });
+};
 actions.hlAccountLogout = function (d) {
   const account = keys.find(function (k) { return k.id === d.id; });
-  const a = adapterRows?.find(function (x) { return x.name === account?.adapter; });
-  const method = accountMethodOf(a, account);
-  const isToken = !!(method && method.token);
+  const isToken = !!credentialStatusPeek(account?.id)?.token;
   ui.dialog({ title: t(isToken ? 'tokenClearTitle' : 'logoutTitle', account.name),
     text: t(isToken ? 'tokenClearText' : 'logoutText'),
     ok: t(isToken ? 'tokenClear' : 'logout'), danger: true,
-    on: function () { return ui.request('POST', '/api/keys/' + account.id + '/logout', {}); } });
+    on: function () {
+      return rowAction(account.id, async function () {
+        await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
+        await requestCredentialStatus(account.id, true);
+      });
+    } });
 };
 actions.hlAccountTier = function (d) {
   if (!d?.key) return;
-  const current = tiers[d.key] || '';
+  const current = tiers ? (tiers[d.key] || '') : (keys.find(function (key) { return key.id === d.key; })?.tier || '');
   ui.dialog({ title: t('tierTitle', d.title || d.key), ok: ui.tc('hl.common.save'), fields: [
     { id: 'hl-account-tier', label: t('setTier'), value: current, help: t('tierHelp') }
   ], on: function () {
@@ -722,19 +855,25 @@ actions.hlKeyEdit = function (d) {
 };
 actions.hlKeyTry = function (d) {
   const k = keys.find(function (x) { return x.id === d.id; }), size = function (n) { const u = n % 1024 === 0 ? 1024 : 1000; return n >= u * u ? +(n / (u * u)).toFixed(1) + 'M' : Math.round(n / u) + 'K'; };
-  ui.request('GET', '/api/keys/' + d.id + '/models').then(function (r) {
+  return rowAction(d?.id, async function () {
+    const r = await ui.request('GET', '/api/keys/' + d.id + '/models');
     const lines = r.models.map(function (m) { return m.id + (m.name ? ' (' + m.name + ')' : '') + (m.contextWindow ? t('modelCtx', size(m.contextWindow)) : '') + (m.maxOutput ? t('modelOut', size(m.maxOutput)) : ''); });
     ui.dialog({ kind: 'hlText', title: t('tryTitle', k.name, r.models.length), wide: true, args: { text: lines.join('\n') || t('tryEmpty') } });
-  }, ui.fail);
+  });
 };
 actions.hlKeyRemove = function (d) {
   const k = keys.find(function (x) { return x.id === d.id; });
   const text = k.adapter ? t('delAccount', k.dir) : t('delText');
   ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'),
-    on: function () { return ui.save(ui.request('DELETE', '/api/keys/' + d.id).then(function () { return readKeys(); })); } });
+    on: function () {
+      return rowAction(d.id, async function () {
+        await ui.request('DELETE', '/api/keys/' + d.id);
+        await readKeys();
+      });
+    } });
 };
 
-  models.page = function () { return hlKeysView(); };
+  models.page = function () { return { ...hlKeysView(), keysLoading, keysError }; };
   models.quotas = function () {
     const topicId = ui.shown('ops.topic') ? ui.topic()?.id : '';
     const base = !keysLoading && !keysError ? hlKeysView({ prefix: topicId ? 'ops-' + topicId : 'ops', readOnly: true }) : null;
@@ -867,8 +1006,15 @@ actions.hlKeyRemove = function (d) {
     accountsActive = accountsOpen;
     burnView = nextBurn;
     memberSurfaceActive = memberOpen;
+    if (!accountsOpen) cancelAllCredentialStatuses(true);
     if (opening) void readQuotaAccounts().catch(ui.fail);
-    else if (membersChanged && accountsOpen) void refreshLocalAccounts().catch(ui.fail);
+    else if (membersChanged && accountsOpen) {
+      void refreshLocalAccounts().catch(ui.fail);
+      keys.forEach(function (k) { if (k.protocol) {
+        if (apiKeyHasAgent(k.id)) void requestCredentialStatus(k.id, true);
+        else cancelCredentialStatus(k.id, true);
+      } });
+    }
     if (burnChanged) {
       if (burnView) void readBurn(burnView);
       else burnRequest++;
@@ -882,6 +1028,7 @@ actions.hlKeyRemove = function (d) {
       observer?.disconnect();
       observed.clear();
       Array.from(pending.values()).forEach(cancelJob);
+      cancelAllCredentialStatuses(true);
     },
     events: {
       'members.quota_changed': quotaChanged,
@@ -889,6 +1036,7 @@ actions.hlKeyRemove = function (d) {
       'config.changed': () => void refreshLocalAccounts().catch(ui.fail),
       'plugin.changed': function () {
         invalidateAdapters();
+        cancelAllCredentialStatuses(true);
         if (showingAccounts()) void readKeys().catch(ui.fail);
         else syncQuotaTargets();
       },

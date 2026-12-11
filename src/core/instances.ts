@@ -716,9 +716,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
     };
 
     /** The key a member names, for its client; a member naming a key that is gone is not started without it. */
+    const resolveKey = async (id: string) => (await ctx.runtime.serial('key.resolve', { id }))[0];
     const keyOf = async (adapter: string, id?: string, purpose: 'client' | 'quota' = 'client'): Promise<Pick<QuotaContext, 'key' | 'env'>> => {
       if (!id) return {};
-      const [key] = await ctx.runtime.serial('key.resolve', { id });
+      const key = await resolveKey(id);
       if (!key) throw new HttpError(404, '所选密钥或账号不在了，到成员的「编辑」里重新选择');
       // Quota probes decide which API keys have a subscription. A native login always belongs to one client.
       if ('adapter' in key || purpose === 'client') instances.accepts(adapter, key);
@@ -929,7 +930,11 @@ export const instancesPlugin = (home: Home): Plugin => ({
         if (!member) throw new Error(`没有这个成员：${memberId}`);
         const open = async (sessionId: string | undefined, opening: boolean): Promise<Handle> => {
           const adapter = adapterOf(member.adapter);
-          if (!adapter) throw new Error(`成员 ${member.name} 用的适配器 ${member.adapter} 没有加载`);
+          if (!adapter) {
+            // A missing member adapter can hide the credential's own classified failure; resolve a named credential first.
+            if (member.key) await resolveKey(member.key);
+            throw new Error(`成员 ${member.name} 用的适配器 ${member.adapter} 没有加载`);
+          }
           const handle: Handle = {
             topicId, memberId, adapter: member.adapter, startedAt: Date.now(), lastUsedAt: Date.now(),
             canAppend: adapter.append === true,

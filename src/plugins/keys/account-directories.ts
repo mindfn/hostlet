@@ -5,7 +5,18 @@ import { HttpError, newId } from 'hostlet/sdk';
 import type { Home } from 'hostlet/sdk';
 
 /** The chosen login method id. Absent means the client's only method; a client with several methods requires choosing one. */
-export interface Account { id: string; name: string; adapter: string; dir?: string; method?: string }
+export interface Account {
+  id: string;
+  name: string;
+  adapter: string;
+  adapterTitle?: string;
+  method?: string;
+  methodName?: string;
+  /** Defaults to the account's directory under the Hostlet home. */
+  dir?: string;
+  icon?: string;
+  color?: string;
+}
 
 /** Resolve existing ancestors too, so two spellings of the same folder cannot hold separate accounts. */
 function physical(path: string): string {
@@ -59,7 +70,7 @@ export function accountDirectories(home: Home) {
      * pre-existing empty directory, its original mode so a failed initialization can restore it.
      */
     create(account: Account, requested: string | undefined, accounts: Account[]): { created: boolean; mode?: number } {
-      const input = requested?.trim().replace(/^~(?=\/|$)/, () => homedir()) || join(root, account.id);
+      const input = requested?.trim().replace(/^~(?=\/|$)/, () => homedir()) || path(account);
       if (!isAbsolute(input)) throw new HttpError(400, '请填写完整的账号目录路径');
       const dir = physical(resolve(input));
       checkExclusive(dir, accounts);

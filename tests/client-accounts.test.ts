@@ -50,7 +50,7 @@ test('new accounts own their default or selected empty directory until removal',
   const renamed = await (await create({ dir: join(h.home, 'secrets', 'accounts', 'Second profile') })).json();
   assert.equal(renamed.managedDir, true);
   const metadata = JSON.parse(readFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), 'utf8'));
-  assert.equal(metadata.find((item: { id: string }) => item.id === account.id).dir, undefined);
+  assert.equal(metadata.find((item: { id: string }) => item.id === account.id).dir, join('secrets', 'accounts', account.id));
   assert.equal(metadata.find((item: { id: string }) => item.id === renamed.id).dir, join('secrets', 'accounts', 'Second profile'));
   writeFileSync(join(external, 'existing.txt'), 'pre-existing');
   assert.equal((await create({ dir: external })).status, 409);
@@ -66,7 +66,9 @@ test('new accounts own their default or selected empty directory until removal',
   mkdirSync(join(custom.dir, '.kimi-code', 'credentials'), { recursive: true });
   writeFileSync(join(custom.dir, '.kimi-code', 'credentials', 'kimi-code.json'), 'fixture');
   const listed = await (await fetch(h.host.url + '/api/keys')).json();
-  assert.equal(listed.find((item: { id: string }) => item.id === custom.id).loggedIn, true);
+  assert.equal(listed.find((item: { id: string }) => item.id === custom.id).loggedIn, undefined);
+  const customStatus = await (await fetch(h.host.url + '/api/keys/' + custom.id + '/status')).json();
+  assert.equal(customStatus.loggedIn, true);
   assert.equal((await remove(custom.id)).status, 200);
   assert.equal(existsSync(external), false);
   assert.equal(existsSync(renamed.dir), true);
@@ -90,7 +92,9 @@ test('removal refuses overlapping or redirected account directories before touch
   const alternateCase = join(h.home, 'secrets', 'accounts', account.id.toUpperCase());
   if (existsSync(alternateCase)) otherPaths.push(alternateCase);
   for (const dir of otherPaths) {
-    writeFileSync(metadata, JSON.stringify([...records, { id: 'account_other', adapter: 'kimi', name: 'Other', dir }]));
+    writeFileSync(metadata, JSON.stringify([...records, {
+      id: 'account_other', adapter: 'kimi', adapterTitle: 'Kimi', name: 'Other', method: 'login', methodName: '浏览器登录', dir,
+    }]));
     await assert.rejects(remove, /重合、嵌套/);
     assert.equal(readFileSync(history, 'utf8'), 'own data');
   }
@@ -224,8 +228,12 @@ test('an account whose method the client dropped is unavailable, refuses operati
   two();
   h.instances.registerAdapter('shrink-method', { ...echo, account: { env: (dir) => ({ PROFILE: dir }), methods: [{ id: 'login', name: 'Login', login: [process.execPath] }] } });
   const url = h.host.url;
-  const list = await (await fetch(url + '/api/keys')).json() as { id: string; loggedIn: unknown }[];
-  assert.equal(list.find((item) => item.id === account.id)?.loggedIn, null, 'an unavailable method shows as unknown, not signed in');
+  const list = await (await fetch(url + '/api/keys')).json() as { id: string; loggedIn?: unknown; adapterTitle?: string; methodName?: string }[];
+  const listed = list.find((item) => item.id === account.id);
+  assert.equal(listed?.loggedIn, undefined, 'the static list never probes or carries login status');
+  assert.equal(listed?.adapterTitle, '回声（不调用模型，用来试用和测试）');
+  assert.equal(listed?.methodName, 'Token');
+  assert.equal((await fetch(`${url}/api/keys/${account.id}/status`)).status, 409, 'an unavailable method fails only its row status');
   for (const action of ['login', 'logout', 'token']) {
     const body = action === 'token' ? { token: 'x' } : {};
     const res = await fetch(`${url}/api/keys/${account.id}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -256,12 +264,22 @@ test('an account without a stored method uses the client\'s only method, and sta
   mkdirSync(join(h.home, 'plugins', 'keys'), { recursive: true });
   writeFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), `${JSON.stringify([
     { id: 'account_single1', name: 'Single', adapter: 'single-method' },
-    { id: 'account_two1', name: 'Two', adapter: 'two-methods' },
+    { id: 'account_two1', name: 'Two', adapter: 'two-methods', adapterTitle: 'Two client', dir: two },
   ], null, 2)}\n`, { mode: 0o600 });
 
-  const list = await (await fetch(`${h.host.url}/api/keys`)).json() as { id: string; loggedIn: unknown }[];
-  assert.equal(list.find((item) => item.id === 'account_single1')?.loggedIn, true, 'the client\'s only method is the default');
-  assert.equal(list.find((item) => item.id === 'account_two1')?.loggedIn, null, 'several methods without a choice stay unknown');
+  const records = await fetch(`${h.host.url}/api/keys`);
+  assert.equal(records.status, 200);
+  const rows = await records.json() as { id: string; dir?: string; adapterTitle?: string }[];
+  const singleRecord = rows.find((row) => row.id === 'account_single1');
+  assert.equal(singleRecord?.dir, single);
+  assert.equal(singleRecord?.adapterTitle, 'single-method');
+
+  const singleStatus = await fetch(`${h.host.url}/api/keys/account_single1/status`);
+  assert.equal(singleStatus.status, 200);
+  assert.equal((await singleStatus.json()).loggedIn, true, 'the client\'s only method is the default');
+  const twoStatus = await fetch(`${h.host.url}/api/keys/account_two1/status`);
+  assert.equal(twoStatus.status, 409, 'several methods without a choice stay unavailable');
+  assert.match(await twoStatus.text(), /请选择登录方式/);
 
   const login = await fetch(`${h.host.url}/api/keys/account_two1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
   assert.equal(login.status, 409);
@@ -338,10 +356,12 @@ test('a conflicting concurrent create is rejected without touching the successfu
   const winnerToken = first.status === 200 ? 'token-a' : 'token-b';
   const secrets = JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8')) as Record<string, string>;
   assert.equal(secrets['account_same1'], winnerToken, 'the stored token is the one from the winning request');
-  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; dir: string; loggedIn: boolean }[];
+  const listed = await (await fetch(h.host.url + '/api/keys')).json() as { id: string; dir: string; loggedIn?: boolean }[];
   const kept = listed.find((item) => item.id === 'account_same1');
   assert.ok(kept, 'the winner registration stays');
-  assert.equal(kept!.loggedIn, true, 'the winner token is not cleared by the rejected request');
+  assert.equal(kept!.loggedIn, undefined, 'the list does not probe status');
+  const keptStatus = await (await fetch(h.host.url + '/api/keys/account_same1/status')).json() as { loggedIn: boolean };
+  assert.equal(keptStatus.loggedIn, true, 'the winner token is not cleared by the rejected request');
   assert.ok(existsSync(kept!.dir), 'the rejected request does not remove the winner directory');
 });
 
@@ -392,6 +412,112 @@ test('logout reports the status it decided, not a later re-read', async (t) => {
   queries = 0;
   const result = await entry.invoke('keys.account_logout', { id: account.id }) as { loggedIn: boolean };
   assert.equal(result.loggedIn, false, 'the response uses the decided signed-out status');
+});
+
+test('credential status is row-local while the static account list keeps its registered display snapshot', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const entry = h.host.runtime.get('entry');
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  let releaseBroken: (value: boolean) => void = () => {};
+  let brokenChecks = 0;
+  let brokenMode: 'hang' | 'throw' = 'hang';
+  const unregisterSnapshot = h.instances.registerAdapter('snapshot-check', {
+    ...echo,
+    title: 'Snapshot Client',
+    icon: '/clients/snapshot.svg',
+    memberTemplate: { ...echo.memberTemplate, name: 'Snapshot', color: { primary: '#112233' } },
+    account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{
+        id: 'login', name: 'Plan login', login: [process.execPath],
+        checkLogin() {
+          brokenChecks++;
+          if (brokenChecks === 1) return false;
+          if (brokenMode === 'throw') throw new Error('raw secret probe detail');
+          return new Promise<boolean>((resolve) => { releaseBroken = resolve; });
+        },
+      }],
+    },
+  });
+  t.after(h.instances.registerAdapter('healthy-check', {
+    ...echo,
+    title: 'Healthy Client',
+    quota: async () => [],
+    account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{ id: 'login', name: 'Login', login: [process.execPath], checkLogin: () => true }],
+    },
+  }));
+  const broken = await entry.invoke('keys.account_add', { adapter: 'snapshot-check', name: 'Broken', method: 'login' }) as { id: string };
+  const healthy = await entry.invoke('keys.account_add', { adapter: 'healthy-check', name: 'Healthy', method: 'login' }) as { id: string };
+  const key = await entry.invoke('keys.save', { name: 'Gateway', protocol: 'openai', apiKey: 'sk-static-list-secret' }) as { id: string };
+  h.members.save({ name: 'Gateway user', adapter: 'healthy-check', key: key.id });
+
+  const list = await (await fetch(h.host.url + '/api/keys')).json() as Record<string, unknown>[];
+  const brokenRow = list.find((item) => item.id === broken.id)!;
+  assert.equal(brokenRow.adapterTitle, 'Snapshot Client');
+  assert.equal(brokenRow.methodName, 'Plan login');
+  assert.equal(brokenRow.icon, '/clients/snapshot.svg');
+  assert.equal(brokenRow.color, '#112233');
+  assert.equal(brokenRow.loggedIn, undefined);
+  assert.equal(brokenRow.managedDir, undefined);
+  assert.equal(JSON.stringify(list).includes('sk-static-list-secret'), false);
+  assert.equal(brokenChecks, 1, 'the static list does not probe after registration');
+
+  const pendingBroken = fetch(h.host.url + `/api/keys/${broken.id}/status`);
+  await until(() => brokenChecks >= 2, 'broken row probe started');
+  const [healthyStatus, keyStatus] = await Promise.all([
+    fetch(h.host.url + `/api/keys/${healthy.id}/status`).then((res) => res.json()),
+    fetch(h.host.url + `/api/keys/${key.id}/status`).then((res) => res.json()),
+  ]);
+  assert.equal(healthyStatus.loggedIn, true);
+  assert.equal(healthyStatus.quota, true);
+  assert.equal(keyStatus.quotaMember, h.members.list().find((member) => member.key === key.id)?.id);
+  releaseBroken(false);
+  assert.equal((await pendingBroken).status, 200);
+
+  brokenMode = 'throw';
+  const failed = await fetch(h.host.url + `/api/keys/${broken.id}/status`);
+  assert.equal(failed.status, 409);
+  const failure = await failed.json() as { error?: string; message?: string };
+  assert.doesNotMatch(JSON.stringify(failure), /raw secret probe detail/);
+
+  unregisterSnapshot();
+  const afterMissing = await fetch(h.host.url + `/api/keys/${broken.id}/status`);
+  assert.equal(afterMissing.status, 409);
+  const stillStatic = await (await fetch(h.host.url + '/api/keys')).json() as Record<string, unknown>[];
+  const stillBroken = stillStatic.find((item) => item.id === broken.id)!;
+  assert.equal(stillBroken.adapterTitle, 'Snapshot Client');
+  assert.equal(stillBroken.methodName, 'Plan login');
+  assert.equal(stillBroken.icon, '/clients/snapshot.svg');
+});
+
+test('account client catalog isolates unhealthy adapters and projects only public method fields', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  const account = {
+    env: (dir: string) => ({ PROFILE: dir }),
+    methods: [
+      { id: 'login', name: 'Login', login: [process.execPath] as [string] },
+      { id: 'token', name: 'Token', token: { label: 'Token label', placeholder: 'tok…', help: 'safe help', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) } },
+    ],
+  };
+  t.after(h.instances.registerAdapter('catalog-healthy', { ...echo, title: 'Catalog Healthy', account, detect: async () => ({ installed: true }) }));
+  t.after(h.instances.registerAdapter('catalog-not-installed', { ...echo, title: 'Catalog Missing', account, detect: async () => ({ installed: false }) }));
+  t.after(h.instances.registerAdapter('catalog-throws', { ...echo, title: 'Catalog Throws', account, detect: async () => { throw new Error('raw detect detail'); } }));
+  const rows = await (await fetch(h.host.url + '/api/keys/accounts/clients')).json() as any[];
+  const row = rows.find((item) => item.name === 'catalog-healthy');
+  assert.ok(row, 'the healthy adapter is listed');
+  assert.deepEqual(row.methods, [
+    { id: 'login', name: 'Login' },
+    { id: 'token', name: 'Token', token: { label: 'Token label', placeholder: 'tok…', help: 'safe help' } },
+  ]);
+  assert.equal(JSON.stringify(row).includes('env'), false);
+  for (const name of ['catalog-not-installed', 'catalog-throws']) {
+    assert.equal(rows.some((item) => item.name === name), false, name + ' is excluded');
+  }
 });
 
 test('native logins stay separate through terminal login, model discovery, turns, quotas and logout', { skip: process.platform === 'win32' }, async (t) => {
@@ -480,7 +606,9 @@ test('native logins stay separate through terminal login, model discovery, turns
     const accounts = await Promise.all(['North', 'South'].map((name) =>
       json<Account>('/api/keys/accounts', { name: adapter + '-' + name, adapter })));
     for (const account of accounts) {
-      assert.deepEqual(Object.keys(account).sort(), ['adapter', 'dir', 'id', 'loggedIn', 'managedDir', 'method', 'name']);
+      for (const field of ['adapter', 'adapterTitle', 'dir', 'id', 'loggedIn', 'managedDir', 'method', 'methodName', 'name']) {
+        assert.ok(Object.hasOwn(account, field), field + ' is projected');
+      }
       assert.equal(account.loggedIn, false);
       assert.equal(statSync(join(h.home, 'secrets', 'accounts', account.id)).mode & 0o777, 0o700);
       if (adapter === 'devin') {
@@ -491,8 +619,10 @@ test('native logins stay separate through terminal login, model discovery, turns
     }
     await Promise.all(accounts.map(login));
     const [one, two] = accounts;
-    const list = await json<Account[]>('/api/keys');
-    assert.ok(accounts.every((a) => list.find((b) => a.id === b.id)?.loggedIn));
+    const list = await json<(Account & { loggedIn?: boolean })[]>('/api/keys');
+    assert.ok(accounts.every((a) => list.find((b) => a.id === b.id)?.loggedIn === undefined), 'the list stays static');
+    const statuses = await Promise.all(accounts.map((a) => json<{ loggedIn: boolean }>(`/api/keys/${a.id}/status`)));
+    assert.ok(statuses.every((status) => status.loggedIn));
     const members = accounts.map((a) => h.members.save({
       name: a.name, adapter, key: a.id,
       options: a === one ? { command: `${adapter} acp --` } : {},
@@ -749,7 +879,8 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   mkdirSync(join(kimiLegacy.dir, '.kimi-code', 'credentials'), { recursive: true });
   writeFileSync(join(kimiLegacy.dir, '.kimi-code', 'credentials', 'kimi-code.json'), JSON.stringify({ label: 'kimi-Legacy' }), { mode: 0o600 });
   const keysAfterLegacy = await json<{ id: string; loggedIn?: boolean }[]>('/api/keys');
-  assert.equal(keysAfterLegacy.find((k) => k.id === kimiLegacy.id)?.loggedIn, true);
+  assert.equal(keysAfterLegacy.find((k) => k.id === kimiLegacy.id)?.loggedIn, undefined);
+  assert.equal((await json<{ loggedIn: boolean }>(`/api/keys/${kimiLegacy.id}/status`)).loggedIn, true);
 
   const mKimiN = h.members.save({ name: 'UmbraN', adapter: 'kimi', key: kimiN.id });
   const mKimiS = h.members.save({ name: 'UmbraS', adapter: 'kimi', key: kimiS.id });

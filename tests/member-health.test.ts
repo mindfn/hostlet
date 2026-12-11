@@ -38,6 +38,43 @@ const say = (t: Host, topic: Topic, user: Member, input: { visibility?: Message[
   t.a2a.send({ topicId: topic.id, from: owner, content: 'Original task in ' + topic.title, targets: [user.id], ...input }).message;
 const noProbes = (t: Host) => api(t, 'PUT', '/api/config', { scope: 'plugin:recovery', updates: { endpoints: '[]' } });
 
+test('a managed account whose adapter was unloaded reports the account remedy on the member health card', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const echo = t.instances.adapters().find((adapter) => adapter.name === 'echo')!.adapter;
+  const account = {
+    env: (dir: string) => ({ PROFILE: dir }),
+    methods: [{
+      id: 'token', name: 'Token',
+      token: { label: 'Token', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) },
+    }],
+  };
+  const unloadMissing = t.instances.registerAdapter('missing-credential-client', { ...echo, title: 'Missing credential client', account });
+  t.instances.registerAdapter('healthy-credential-client', { ...echo, title: 'Healthy credential client', account });
+  const missingAccount = await entry.invoke('keys.account_add', { adapter: 'missing-credential-client', name: 'Missing account', method: 'token', token: 'secret' }) as { id: string };
+  const healthyAccount = await entry.invoke('keys.account_add', { adapter: 'healthy-credential-client', name: 'Healthy account', method: 'token', token: 'secret' }) as { id: string };
+  const missing = t.members.save({ name: 'Missing', adapter: 'missing-credential-client', key: missingAccount.id });
+  const healthy = t.members.save({ name: 'Healthy', adapter: 'healthy-credential-client', key: healthyAccount.id });
+  const topic = t.topics.create({ title: 'Credential health' });
+  unloadMissing();
+
+  say(t, topic, missing);
+  const failedTurn = await failure(t, topic, missing);
+  assert.equal(failedTurn.failure, 'account');
+  assert.match(failedTurn.error || '', /Missing account/);
+  assert.match(failedTurn.error || '', /启用适配器|换用账号/);
+  const card = healthCard(t, missing);
+  assert.ok(card, 'the classified credential failure creates a member health card');
+  assert.match(card!.text, /Missing account/);
+  assert.match(card!.text, /启用适配器|换用账号/);
+
+  say(t, topic, healthy);
+  const healthyTurn = await failure(t, topic, healthy, 'completed');
+  assert.equal(healthyTurn.failure, undefined);
+  assert.equal(healthCard(t, healthy), undefined, 'an unrelated healthy account is unaffected');
+});
+
 test('real adapter pipes report structured network, account and provider failures including before dispatch', async (ctx) => {
   const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
   ctx.after(() => t.close());

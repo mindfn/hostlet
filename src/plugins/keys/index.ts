@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { ApiKey, ClientAccount, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
+import type { ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
@@ -107,7 +107,8 @@ export default function keysPlugin(home: Home): Plugin {
         unloading = true;
         if (inFlightSample) await inFlightSample.catch(() => {});
       });
-      const capability = (adapter: string) => instances.adapters().find((item) => item.name === adapter)?.adapter.account;
+      const adapterEntry = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter;
+      const capability = (adapter: string) => adapterEntry(adapter)?.account;
       const getAccount = (id: string) => {
         const found = list().find((item) => item.id === id);
         if (!found || !('adapter' in found)) throw new HttpError(404, '没有这个客户端账号');
@@ -118,7 +119,10 @@ export default function keysPlugin(home: Home): Plugin {
         if (!client) throw new HttpError(409, `${account.adapter} 的账号管理不可用`);
         return client;
       };
-      const adapterTitle = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter.title ?? name;
+      const adapterColor = (name: string) => {
+        const color = adapterEntry(name)?.memberTemplate?.color;
+        return typeof color === 'string' ? color : color?.primary;
+      };
       /**
        * The method an account uses. `method` is optional and defaults to the client's only method; a client that offers
        * several methods cannot be guessed, so the account is unavailable until one is chosen. A stored id the client no
@@ -155,18 +159,19 @@ export default function keysPlugin(home: Home): Plugin {
         }
         return method.credentialFile ? signedIn(method.credentialFile(directory)) : false;
       };
-      const publicItem = async (item: Listed | Account) => {
-        if (!('adapter' in item)) return item;
-        const client = capability(item.adapter);
-        const loggedIn = client ? await accountSignedIn(item, client, dir(item)) : null;
-        const tier = readTiers()[item.id] || '';
-        return { ...item, dir: dir(item), managedDir: directories.managed(item), loggedIn, ...(tier ? { tier } : {}) };
-      };
-      /** The account as the owner sees it with an already-decided status, without querying the client again. */
-      const accountState = (account: Account, loggedIn: boolean | null) => {
-        const tier = readTiers()[account.id] || '';
-        return { ...account, dir: dir(account), managedDir: directories.managed(account), loggedIn, ...(tier ? { tier } : {}) };
-      };
+      /** The registered account facts every reader may see; status is read separately per row. When display fields are absent, use the stable client id and account directory without consulting adapters. */
+      const accountRecord = (account: Account, tiers = readTiers()) => ({
+        ...account,
+        adapterTitle: account.adapterTitle || account.adapter,
+        dir: dir(account),
+        ...(tiers[account.id] ? { tier: tiers[account.id] } : {}),
+      });
+      /** The mutation response carries the status that operation itself decided. */
+      const accountState = (account: Account, loggedIn: boolean | null) => ({
+        ...accountRecord(account),
+        managedDir: directories.managed(account),
+        loggedIn,
+      });
       const terminals = new Map<string, CommandTerminal>();
       ctx.effect(async () => { await Promise.all([...terminals.values()].map((terminal) => terminal.close())); });
       const changing = new Set<string>();
@@ -193,7 +198,8 @@ export default function keysPlugin(home: Home): Plugin {
         const item = list().find((k) => k.id === id);
         if (!item) return;
         if (!('adapter' in item)) return apiKeyOf(item);
-        const client = clientOf(item);
+        const client = capability(item.adapter);
+        if (!client) throw new TurnFailureError('account', new Error(`账号「${item.name}」的客户端「${item.adapterTitle || item.adapter}」未加载账号支持，请启用适配器或到成员设置换用账号`));
         const directory = dir(item);
         const method = methodOf(item, client);
         if (!method) throw new TurnFailureError('account', new Error(`账号「${item.name}」${methodProblem(item, client)}`));
@@ -230,9 +236,8 @@ export default function keysPlugin(home: Home): Plugin {
             const usage = await accountUsage(dir(account), capability(account.adapter), sessionsAllowed(account.id));
             if (!usage) continue;
             const busy = cleaning.has(account.id) || busyAccount(account.id);
-            const title = instances.adapters().find((item) => item.name === account.adapter)?.adapter.title || account.adapter;
             out.push({
-              accountId: account.id, name: account.name, adapter: account.adapter, adapterTitle: title,
+              accountId: account.id, name: account.name, adapter: account.adapter, adapterTitle: account.adapterTitle || account.adapter,
               files: usage.files, bytes: usage.bytes, busy, sessionsKept: !sessionsAllowed(account.id), items: busy ? [] : usage.items,
             });
           }
@@ -253,7 +258,13 @@ export default function keysPlugin(home: Home): Plugin {
       });
       ctx.effect(entry.group('keys', 'API 密钥、客户端账号与额度消耗'));
       const id = { type: 'string' as const, description: '密钥的编号' };
-      ctx.effect(entry.op({ name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登录状态。', http: ['GET', '/api/keys'], run: () => Promise.all(list().map(publicItem)) }));
+      ctx.effect(entry.op({
+        name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登记信息。', http: ['GET', '/api/keys'],
+        run: () => {
+          const tiers = readTiers();
+          return list().map((item) => 'adapter' in item ? accountRecord(item, tiers) : item);
+        },
+      }));
       function listLocalAccounts() {
         const order = new Map(instances.adapters().map(({ name }, index) => [name, index]));
         const groups = new Map<string, { key: string; adapter: string; customCmd: string; configured: boolean; members: Member[] }>();
@@ -270,15 +281,103 @@ export default function keysPlugin(home: Home): Plugin {
         return [...groups.values()].sort((a, b) =>
           (order.get(a.adapter) ?? order.size) - (order.get(b.adapter) ?? order.size) ||
           a.adapter.localeCompare(b.adapter) || Number(a.configured) - Number(b.configured) || a.customCmd.localeCompare(b.customCmd)
-        ).map((group) => ({
-          ...group,
-          rep: (group.members.find((member) => member.enabled) ?? group.members[0]!).id,
-          members: group.members.map((member) => member.id),
-        }));
+        ).map((group) => {
+          const adapter = adapterEntry(group.adapter);
+          const color = adapter?.memberTemplate?.color;
+          return {
+            ...group,
+            adapterTitle: adapter?.title || group.adapter,
+            ...(adapter?.icon ? { icon: adapter.icon } : {}),
+            ...(typeof color === 'string' ? { color } : color?.primary ? { color: color.primary } : {}),
+            quota: !!adapter?.quota,
+            rep: (group.members.find((member) => member.enabled) ?? group.members[0]!).id,
+            members: group.members.map((member) => member.id),
+          };
+        });
       }
       ctx.effect(entry.op({
         name: 'keys.local_accounts', about: '列出成员使用的本机客户端登录及对应成员。',
         http: ['GET', '/api/keys/accounts/local'], workload: 'local', run: listLocalAccounts,
+      }));
+      const apiKeyRepresentative = (keyId: string) => {
+        const adapterEntries = instances.adapters();
+        const usersOfKey = members.list().filter((member) => member.kind === 'agent' && member.key === keyId)
+          .filter((member) => adapterEntries.find((item) => item.name === member.adapter)?.adapter.quota);
+        const rep = usersOfKey.find((member) => member.enabled) ?? usersOfKey[0];
+        return rep ? { rep, usersOfKey, adapterEntries } : null;
+      };
+      const publicToken = (token: ClientAccountToken) => ({
+        label: token.label,
+        ...(token.placeholder ? { placeholder: token.placeholder } : {}),
+        ...(token.help ? { help: token.help } : {}),
+      });
+      ctx.effect(entry.op({
+        name: 'keys.credential_status', about: '读取一条凭据当前的登录状态或可读取额度的成员。',
+        input: object({ id }, ['id']), http: ['GET', '/api/keys/:id/status'], workload: 'local',
+        async run({ id }) {
+          const item = list().find((key) => key.id === id);
+          if (!item) throw new HttpError(404, '没有这条凭据');
+          if (!('adapter' in item)) {
+            const target = apiKeyRepresentative(id);
+            return target ? { quotaMember: target.rep.id } : {};
+          }
+          const adapter = adapterEntry(item.adapter);
+          if (!adapter?.account) throw new HttpError(409, `客户端「${item.adapterTitle || item.adapter}」当前不可用，请检查客户端适配器后重试`);
+          const method = methodOf(item, adapter.account);
+          if (!method) throw new HttpError(409, `该账号${methodProblem(item, adapter.account)}`);
+          let loggedIn: boolean | null;
+          try {
+            loggedIn = await accountSignedIn(item, adapter.account, dir(item));
+          } catch {
+            throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端安装或账号目录权限');
+          }
+          if (loggedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端安装或账号目录权限');
+          return {
+            loggedIn,
+            quota: !!adapter.quota,
+            canLogin: !!method.login,
+            ...(method.token ? { token: publicToken(method.token) } : {}),
+          };
+        },
+      }));
+      const validCatalogMethod = (method: ClientLoginMethod) => {
+        const login = typeof method.login === 'function' || (Array.isArray(method.login) && method.login.length > 0);
+        const token = method.token;
+        const usableToken = !!token && typeof token.label === 'string' && !!token.label.trim() && typeof token.env === 'function';
+        return login || usableToken;
+      };
+      const withTimeout = async <T>(work: Promise<T>, ms: number): Promise<T> => {
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          return await Promise.race([
+            work,
+            new Promise<T>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      };
+      ctx.effect(entry.op({
+        name: 'keys.account_clients', about: '列出可新建账号的健康客户端及登录方式。',
+        http: ['GET', '/api/keys/accounts/clients'], workload: 'external',
+        run: async () => {
+          const rows = await Promise.allSettled(instances.adapters().map(async ({ name, adapter }) => {
+            const account = adapter.account;
+            if (!account || typeof account.env !== 'function') return null;
+            const methods = account.methods.filter(validCatalogMethod).map((method) => ({
+              id: method.id,
+              name: method.name,
+              ...(method.token ? { token: publicToken(method.token) } : {}),
+            }));
+            if (!methods.length) return null;
+            if (adapter.detect) {
+              const detected = await withTimeout(adapter.detect(), 10_000);
+              if (!detected?.installed) return null;
+            }
+            return { name, title: adapter.title || name, methods };
+          }));
+          return rows.flatMap((row) => row.status === 'fulfilled' && row.value ? [row.value] : []);
+        },
       }));
       ctx.effect(entry.op({
         name: 'keys.account_draft', about: '按当前数据目录预览新账号的编号和目录。',
@@ -294,8 +393,9 @@ export default function keysPlugin(home: Home): Plugin {
         http: ['POST', '/api/keys/accounts'], localPage: true,
         async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, token }) {
           return serialCreation(async () => {
-            const probe: Account = { id, name: '', adapter };
-            const client = clientOf(probe);
+            const adapterInfo = adapterEntry(adapter);
+            const client = adapterInfo?.account;
+            if (!client) throw new HttpError(409, `${adapter} 的账号管理不可用`);
             const methods = client.methods;
             if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
             const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
@@ -303,7 +403,18 @@ export default function keysPlugin(home: Home): Plugin {
               if (methodId === 'token') throw new HttpError(409, `${adapter} 不支持订阅 Token 账号`);
               throw new HttpError(400, '请选择登录方式');
             }
-            const account: Account = { id, name: (name ?? '').trim() || `${adapterTitle(adapter)} · ${method.name}`, adapter, method: method.id };
+            const color = adapterColor(adapter);
+            const account: Account = {
+              id,
+              name: (name ?? '').trim() || `${adapterInfo.title} · ${method.name}`,
+              adapter,
+              adapterTitle: adapterInfo?.title || adapter,
+              method: method.id,
+              methodName: method.name,
+              dir: join('secrets', 'accounts', id),
+              ...(adapterInfo?.icon ? { icon: adapterInfo.icon } : {}),
+              ...(color ? { color } : {}),
+            };
             if (!/^account_[a-z0-9]{1,40}$/.test(id)) throw new HttpError(400, '账号编号无效');
             const secret = method.token ? (token ?? '').trim() : '';
             if (method.token && !secret) throw new HttpError(400, '请填写订阅 Token');
@@ -336,7 +447,8 @@ export default function keysPlugin(home: Home): Plugin {
               rollback();
               throw error;
             }
-            return await publicItem(account);
+            const loggedIn = method.token ? true : await accountSignedIn(account, client, dir(account));
+            return accountState(account, loggedIn);
           });
         },
       }));
@@ -356,7 +468,7 @@ export default function keysPlugin(home: Home): Plugin {
           ctx.runtime.emit('key.changed', { id });   // as soon as it is written: what was read for the old token no longer holds
           await Promise.all(users(id).map((member) => instances.stop({ memberId: member.id }, { force: false, reason: `账号「${account.name}」的订阅 Token 已更新` })));
           push.send('keys.login_changed', { id });
-          return await publicItem(account);
+          return accountState(account, true);
         }),
       }));
       ctx.effect(entry.op({
@@ -511,7 +623,7 @@ export default function keysPlugin(home: Home): Plugin {
             id: account.id,
             name: account.name,
             adapter: account.adapter,
-            adapterTitle: entry.adapter.title || account.adapter,
+            adapterTitle: account.adapterTitle || account.adapter,
             local: false,
             members: users(account.id).map((member) => member.id),
             account,
@@ -535,10 +647,9 @@ export default function keysPlugin(home: Home): Plugin {
         }
 
         for (const key of list().filter((item): item is Listed => !('adapter' in item))) {
-          const usersOfKey = members.list().filter((member) => member.kind === 'agent' && member.key === key.id)
-            .filter((member) => adapterEntries.find((item) => item.name === member.adapter)?.adapter.quota);
-          const rep = usersOfKey.find((member) => member.enabled) ?? usersOfKey[0];
-          if (!rep) continue;
+          const target = apiKeyRepresentative(key.id);
+          if (!target) continue;
+          const { rep, usersOfKey } = target;
           const entry = adapterEntries.find((item) => item.name === rep.adapter);
           out.push({
             key: key.id,

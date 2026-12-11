@@ -4236,7 +4236,7 @@ test('plugin identities keep their authorship and delivery roles outside member 
     render = () => {};
     hlFetch = async (_method, path) => {
       if (path === '/api/adapters') return HLP.adapters;
-      if (path === '/api/keys/accounts/local') return [{ key: 'echo', adapter: 'echo', members: ['agent', 'offline'], rep: 'agent' }];
+      if (path === '/api/keys/accounts/local') return [{ key: 'echo', adapter: 'echo', adapterTitle: 'Echo', members: ['agent', 'offline'], rep: 'agent' }];
       return [];
     };
   `);
@@ -10805,8 +10805,16 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
   const nav = consoleNav(true);
   nav.run(`globalThis.render = () => {}; globalThis.toast = () => {};
     let saved = false;
-    globalThis.hlFetch = async (method) => method === 'POST' ? { path: '/api/terminals/fixture' } : [{ id: 'account_a', name: 'Work', dir: '/profiles/work', loggedIn: saved }];`);
+    const account = { id: 'account_a', name: 'Work', adapter: 'work', adapterTitle: 'Work client', method: 'login', methodName: 'Login', dir: '/profiles/work' };
+    globalThis.hlFetch = async (method, path) => {
+      if (method === 'POST') return { path: '/api/terminals/fixture' };
+      if (path === '/api/keys') return [account];
+      if (path === '/api/keys/account_a/status') return { loggedIn: saved, quota: false, canLogin: true };
+      if (path === '/api/keys/accounts/local' || path === '/api/keys/tiers') return [];
+      return [];
+    };`);
   mountConsolePlugin(nav, 'keys');
+  nav.run("go('keys')");
   await nav.run("A['plugin:keys/readQuotaAccounts']()");
   await nav.run("A['plugin:keys/hlAccountLogin']({ id: 'account_a' })");
   assert.equal(nav.run('S.dialog.commandTerminal.path'), '/api/terminals/fixture');
@@ -10855,12 +10863,16 @@ test('keys page shows local defaults and managed accounts together with deduplic
         ].concat(extraKeys));
       }
       if (path === '/api/keys/accounts/local') return Promise.resolve([
-        { key: 'codex', adapter: 'codex', customCmd: '', members: ['m_codex_off', 'm_codex_on'], rep: 'm_codex_on' },
-        { key: 'codex:/opt/codex-work', adapter: 'codex', customCmd: '/opt/codex-work', members: ['m_codex_custom'], rep: 'm_codex_custom' },
-        { key: 'local-env:fixture', adapter: 'codex', configured: true, customCmd: '', members: ['m_codex_env'], rep: 'm_codex_env' },
-        { key: 'claude', adapter: 'claude', customCmd: '', members: ['m_claude'], rep: 'm_claude' },
+        { key: 'codex', adapter: 'codex', adapterTitle: 'Codex', icon: '/clients/codex.svg', color: '#123C34', quota: true, customCmd: '', members: ['m_codex_off', 'm_codex_on'], rep: 'm_codex_on' },
+        { key: 'codex:/opt/codex-work', adapter: 'codex', adapterTitle: 'Codex', icon: '/clients/codex.svg', color: '#123C34', quota: true, customCmd: '/opt/codex-work', members: ['m_codex_custom'], rep: 'm_codex_custom' },
+        { key: 'local-env:fixture', adapter: 'codex', adapterTitle: 'Codex', icon: '/clients/codex.svg', color: '#123C34', quota: true, configured: true, customCmd: '', members: ['m_codex_env'], rep: 'm_codex_env' },
+        { key: 'claude', adapter: 'claude', adapterTitle: 'Claude', icon: '/clients/claude.svg', color: '#C96A4B', quota: false, customCmd: '', members: ['m_claude'], rep: 'm_claude' },
       ]);
-      if (path === '/api/keys/tiers') return Promise.resolve({});
+      if (path === '/api/keys/key_kimi/status') return Promise.resolve({ quotaMember: 'm_kimi_key' });
+      if (path === '/api/keys/key_openai/status') return Promise.resolve({ quotaMember: 'm_codex_key' });
+      if (path === '/api/keys/account_w/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: true });
+      if (path === '/api/keys/account_c/status') return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
+      if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
       if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
       if (path === '/api/adapters') {
         return Promise.resolve([
@@ -10970,11 +10982,12 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.match(htmlEn, /No quota data/);
   assert.match(htmlEn, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="codex"[^>]*aria-label="Refresh quota"/);
   nav.run(`__extraKeys.push(
-      { id: 'account_w', name: 'Work', adapter: 'claude', dir: '/profiles/work', loggedIn: true },
-      { id: 'account_c', name: 'Codex Work', adapter: 'codex', dir: '/profiles/codex-work', loggedIn: true }
+      { id: 'account_w', name: 'Work', adapter: 'claude', adapterTitle: 'Claude', method: 'login', methodName: '浏览器登录', dir: '/profiles/work', icon: '/clients/claude.svg', color: '#C96A4B' },
+      { id: 'account_c', name: 'Codex Work', adapter: 'codex', adapterTitle: 'Codex', method: 'login', methodName: '浏览器登录', dir: '/profiles/codex-work', icon: '/clients/codex.svg', color: '#123C34' }
     );
     S.folds[FOLD_ROW + 'hl-accounts'] = 'account_w';`);
   await nav.run("A['plugin:keys/readQuotaAccounts']()");
+  await new Promise((r) => setTimeout(r, 10));
   const together = nav.run("pdlView('page.keys')") as string;
   assert.match(together, /Work/);
   assert.match(together, /Local default/);
@@ -11003,7 +11016,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.equal(managedAccount.quotaRefreshing, false);
   assert.deepEqual(managedAccount.quota.rings.map((r: any) => r.num), [55]);
   assert.deepEqual(JSON.parse(nav.run("JSON.stringify(PDL_VIEWS['keys.credentials'].blocks.map(b=>(b.actions||[]).map(a=>a.act)))") as string),
-    [['plugin:keys/hlAccountAdd'], ['plugin:keys/hlKeyEdit']]);
+    [[], [], ['plugin:keys/hlAccountAdd'], ['plugin:keys/hlKeyEdit']]);
   const quotaHtml = nav.run("pdlViewOf('keys.credentials', VM['plugin:keys/quotas']())") as string;
   assert.match(quotaHtml, /Client accounts/);
   assert.match(quotaHtml, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="account_c"/);
@@ -11030,35 +11043,44 @@ test('keys page switches add-account dialog between terminal login and subscript
     const fieldValues = {};
     globalThis.__setField = (id, v) => { fieldValues[id] = v; };
     globalThis.val = (id) => fieldValues[id] ?? dlgFieldById(id)?.value ?? '';
+    const tokenInfo = { label: '长效订阅 Token（claude setup-token）', placeholder: 'sk-ant-oat01-…', help: 'help' };
     const storedKeys = [
-      { id: 'account_tok_on', name: 'Claude Sub 1', adapter: 'claude', method: 'token', dir: '/tmp/a1', managedDir: true, loggedIn: true },
-      { id: 'account_tok_off', name: 'Claude Sub 2', adapter: 'claude', method: 'token', dir: '/tmp/a2', managedDir: false, loggedIn: false },
+      { id: 'account_tok_on', name: 'Claude Sub 1', adapter: 'claude', adapterTitle: 'Claude Code', method: 'token', methodName: tokenInfo.label, dir: '/tmp/a1', icon: '/clients/claude.svg', color: '#C96A4B' },
+      { id: 'account_tok_off', name: 'Claude Sub 2', adapter: 'claude', adapterTitle: 'Claude Code', method: 'token', methodName: tokenInfo.label, dir: '/tmp/a2', icon: '/clients/claude.svg', color: '#C96A4B' },
     ];
+    const statusRows = {
+      account_tok_on: { loggedIn: true, quota: false, canLogin: false, token: tokenInfo },
+      account_tok_off: { loggedIn: false, quota: false, canLogin: false, token: tokenInfo },
+    };
     globalThis.hlFetch = (method, path, body) => {
       if (method === 'POST') __posts.push({ path, body });
       if (path === '/api/keys') return Promise.resolve(storedKeys.slice());
+      if (path.endsWith('/status') && statusRows[path.split('/')[3]]) return Promise.resolve({ ...statusRows[path.split('/')[3]] });
+      if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve({});
       if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
-      if (path === '/api/adapters') return Promise.resolve([
-        { name: 'codex', title: 'Codex', capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }], quota: true, detect: true, keys: ['openai-responses'] }, detected: { installed: true } },
-        { name: 'claude', title: 'Claude Code', capabilities: { account: true, accountMethods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: { label: '长效订阅 Token（claude setup-token）', placeholder: 'sk-ant-oat01-…', help: 'help' } }], quota: false, detect: true, keys: ['anthropic'] }, detected: { installed: true } },
+      if (path === '/api/keys/accounts/clients') return Promise.resolve([
+        { name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] },
+        { name: 'claude', title: 'Claude Code', methods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] },
       ]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new1', dir: '/tmp/account_new1' });
       if (path === '/api/keys/accounts') {
-        const created = { id: body.id, name: body.name, adapter: body.adapter, ...(body.method ? { method: body.method } : {}), dir: body.dir, managedDir: true, loggedIn: body.method === 'token' };
+        const created = { id: body.id, name: body.name, adapter: body.adapter, adapterTitle: 'Claude Code', method: body.method, methodName: tokenInfo.label, dir: body.dir, icon: '/clients/claude.svg', color: '#C96A4B' };
         storedKeys.push(created);
         return Promise.resolve(created);
       }
       if (path === '/api/keys/account_tok_off/token') {
-        storedKeys[1].loggedIn = true;
-        return Promise.resolve(storedKeys[1]);
+        statusRows.account_tok_off.loggedIn = true;
+        return Promise.resolve({});
       }
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
   mountConsolePlugin(nav, 'keys');
+  nav.run("go('keys')");
   await nav.run("A['plugin:keys/readQuotaAccounts']()");
+  await new Promise((r) => setTimeout(r, 10));
   const vm = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.equal(vm.accounts[0].login, false);
   assert.equal(vm.accounts[0].updateToken, true);
@@ -11102,6 +11124,81 @@ test('keys page switches add-account dialog between terminal login and subscript
     assert.ok(text.includes(dir));
     assert.match(text, /整个目录.*登录凭据.*本地数据/);
   }
+});
+
+test('keys page keeps static rows independent of aggregate adapters and scopes slow or failed statuses to their rows', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/engine/pdl-doc.js', 'pdl/library/icons.js', 'pdl/library/identity.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
+    'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  nav.run(`
+    Object.assign(PDL_VIEWS, pdl.views);
+    Object.assign(PDL_ROWS, pdl.rows);
+    S.route = 'keys';
+    HL.members = [
+      { id: 'm_qiniu', name: 'Qiniu', handle: 'qiniu', kind: 'agent', adapter: 'qiniu', key: 'key_qiniu', enabled: true, options: {} },
+    ];
+    globalThis.render = () => {};
+    globalThis.hlDrawSoon = () => {};
+    globalThis.webLocalConsole = () => true;
+    globalThis.__requests = [];
+    let releaseGood;
+    globalThis.__releaseGood = () => releaseGood && releaseGood();
+    const keys = [
+      { id: 'account_good', name: 'Healthy', adapter: 'codex', adapterTitle: 'Codex', method: 'login', methodName: '浏览器登录', dir: '/tmp/good', icon: '/clients/codex.svg', color: '#123C34', tier: 'Pro' },
+      { id: 'account_bad', name: 'Broken', adapter: 'broken', adapterTitle: 'Broken client', method: 'login', methodName: '登录', dir: '/tmp/bad' },
+      { id: 'key_qiniu', name: 'Qiniu key', protocol: 'openai' },
+    ];
+    globalThis.hlFetch = (method, path) => {
+      __requests.push(method + ' ' + path);
+      if (path === '/api/adapters') return Promise.reject(new Error('aggregate unavailable'));
+      if (path === '/api/keys') return Promise.resolve(keys.slice());
+      if (path === '/api/keys/accounts/local') return Promise.resolve([]);
+      if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
+      if (path === '/api/keys/account_good/status') return new Promise((resolve) => { releaseGood = () => resolve({ loggedIn: true, quota: true, canLogin: true }); });
+      if (path === '/api/keys/account_bad/status') return Promise.reject(new Error('bad probe'));
+      if (path === '/api/keys/key_qiniu/status') return Promise.resolve({ quotaMember: 'm_qiniu' });
+      if (path === '/api/keys/key_qiniu/models') return Promise.reject(new Error('try failed'));
+      if (path === '/api/keys/accounts/clients') return Promise.resolve([{ name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] }]);
+      if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new', dir: '/tmp/account_new' });
+      if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
+      if (path === '/api/adapters/qiniu/quota/state?member=m_qiniu') return Promise.resolve({ windows: [] });
+      return Promise.reject(new Error('unexpected ' + method + ' ' + path));
+    };
+  `);
+  mountConsolePlugin(nav, 'keys');
+  nav.run("go('keys')");
+  await nav.run("A['plugin:keys/readQuotaAccounts']()");
+  await new Promise((r) => setTimeout(r, 10));
+
+  const early = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
+  assert.deepEqual(early.accounts.map((row: any) => row.key), ['account_good', 'account_bad']);
+  assert.equal(early.keys[0].id, 'key_qiniu');
+  assert.match(early.accounts[0].sub, /正在检查登录状态/);
+  assert.equal(early.accounts[0].quotaNote, '');
+  assert.equal(early.accounts[1].quotaNote, '这一行暂不可用：bad probe');
+  assert.equal(early.keys[0].quotaNote, '');
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__requests)') as string).some((r: string) => r === 'GET /api/adapters'), false);
+
+  await nav.run('__releaseGood()');
+  await new Promise((r) => setTimeout(r, 10));
+  const ready = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
+  assert.match(ready.accounts[0].sub, /已保存登录/);
+  assert.equal(ready.accounts[0].login, false);
+  assert.equal(ready.accounts[1].quotaNote, '这一行暂不可用：bad probe');
+  assert.match(ready.accounts[0].sub, /Pro/);
+  nav.run(`PLUG_INDEX.get('keys').ui.events['keys.tiers_changed']({ key: 'account_good', tier: '' })`);
+  const clearedTier = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
+  assert.doesNotMatch(clearedTier.accounts[0].sub, /Pro/);
+
+  await nav.run("A['plugin:keys/hlAccountAdd']()");
+  assert.equal(nav.run('S.dialog.accountAdd.clients.length'), 1);
+  assert.equal(nav.run('S.dialog.accountAdd.clients[0].name'), 'codex');
+  nav.run('S.dialog = null');
+
+  await nav.run("A['plugin:keys/hlKeyTry']({ id: 'key_qiniu' })");
+  const afterTry = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
+  assert.equal(afterTry.keys[0].quotaNote, 'try failed');
+  assert.equal(afterTry.accounts[1].quotaNote, '这一行暂不可用：bad probe');
 });
 
 test('ops puts credential sources in quotas and renders one selectable reset-aware history in usage', async () => {
