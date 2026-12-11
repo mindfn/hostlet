@@ -75,7 +75,9 @@ test('Codex starts and steers with only the images from each delivered message b
     visibility: [owner.id], attachments: [hidden.path],
   });
   const first = send('Hold this turn for an append', [current.path], head.id);
-  await until(() => host.a2a.live(topic.id)[0]?.dispatchedAt !== undefined && prompts().length === 2, 'Codex to start');
+  await until(() => prompts().length === 2 && !!host.a2a.live(topic.id)[0]?.parts.some(
+    (part) => part.type === 'thinking' && part.text === 'Ready for append',
+  ), 'Codex to acknowledge the turn');
   const second = send('Current extra image', [next.path], first.id);
   await until(() => prompts().length === 3 && host.a2a.live(topic.id)[0]?.read.includes(second.id), 'Codex to accept the append');
 

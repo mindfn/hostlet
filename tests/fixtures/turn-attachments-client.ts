@@ -40,7 +40,11 @@ if (client === 'claude') {
       case 'turn/start':
         record({ method, input: params.input });
         reply({ turn: { id: codexTurnId } });
-        if (!params.input[0].text.includes('Hold this turn for an append')) {
+        if (params.input[0].text.includes('Hold this turn for an append')) {
+          rpc({ method: 'item/reasoning/summaryTextDelta', params: {
+            threadId: sessionId, turnId: codexTurnId, delta: 'Ready for append',
+          } });
+        } else {
           rpc({ method: 'item/completed', params: {
             threadId: sessionId, turnId: codexTurnId, item: { id: 'm', type: 'agentMessage', phase: 'final_answer', text: 'ok' },
           } });
