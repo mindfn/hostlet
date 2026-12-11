@@ -420,8 +420,8 @@ function open(ctx: InstanceContext): Instance {
       turn = id;
       stopped = false;
       const state: ClaudeOutput = {};
-      // What this turn has shown so far, and the last empty result frame, settled only if the process exits without more.
-      let produced = false;
+      // Content this turn has shown of its own, and the last quiet result frame, settled only on a clean exit without more.
+      let answered = false;
       let prelude: Extract<InstanceEvent, { type: 'turn_end' }> | undefined;
       const model = configuredModel(options);
       let alias: string | undefined;
@@ -443,18 +443,24 @@ function open(ctx: InstanceContext): Instance {
             const startupModel = reportedModel(line.model);
             if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
           }
-          const preludeFrame = isPreludeResult(line);
+          // A quiet frame before this turn has shown anything is the notification `--resume` replays, not the answer.
+          const quiet = isPreludeResult(line) && !answered;
           for (const event of readClaudeLine(line, id, state)) {
             if (event.type === 'session') sessionId = event.id;
             if (event.type === 'turn_end') {
               if (turn !== id) continue;
               if (stopped) end('canceled');
-              // A quiet frame only ends the turn once the turn has shown something; otherwise the process is still
-              // working on our prompt and the real result follows.
-              else if (preludeFrame && !produced) prelude = event;
+              else if (quiet) prelude = event;
               else end(event.outcome, event.error, event.failure, event.retryAt);
-            } else if (turn === id || event.type === 'session') {
-              if (event.type === 'text' || event.type === 'thinking' || event.type === 'tool') produced = true;
+              continue;
+            }
+            // The held frame's zero usage does not belong to this turn; keep only what a real result reports.
+            if (event.type === 'usage' && quiet) continue;
+            if (turn === id || event.type === 'session') {
+              // A message boundary names the message with an empty delta; only text, thinking and tools are content.
+              if (event.type === 'tool' || ((event.type === 'text' || event.type === 'thinking') && event.delta !== '')) {
+                answered = true;
+              }
               ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);
             }
           }
@@ -467,8 +473,9 @@ function open(ctx: InstanceContext): Instance {
         if (child === started) child = undefined;
         if (turn !== id) return;
         if (stopped) end('canceled');
-        // Only an empty frame arrived: settle it, so the host still reports the turn as one that produced nothing.
-        else if (prelude) end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+        // A clean exit that never got past the replayed notification is the empty turn it looks like.
+        else if (prelude && code === 0 && !answered) end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+        // Anything else lost the rest of the answer: keep the partial text, the exit code and the diagnostic.
         else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
       });
     },
