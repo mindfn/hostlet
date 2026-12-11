@@ -1391,7 +1391,7 @@ export const a2aPlugin: Plugin = {
       // A client that claimed every addressed message speaks for itself only after its last tool call: what it wrote
       // between tool calls is process narration. Keep all of it in the trace, publish only the last words.
       const lastTool = allClaimed ? settled.map((part) => part.type).lastIndexOf('tool') : -1;
-      const narration = lastTool >= 0 && settled.some((part) => part.type === 'text');
+      const narration = !controlled && lastTool >= 0 && settled.some((part) => part.type === 'text');
       const spoken = narration ? parts.filter((part, index) => index > lastTool || part.type !== 'text') : parts;
       const text = textOf(spoken);
       const previous = live[priorReply];
