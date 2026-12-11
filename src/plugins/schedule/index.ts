@@ -38,6 +38,9 @@ export interface Task extends Operation {
   enabled: boolean;
   next: number;
   createdAt: number;
+  /** Set only when a member explicitly passes `replyTo` to `wake_later`. */
+  replyTo?: string;
+  replyThread?: string;
 }
 
 export interface Run extends Operation {
@@ -129,7 +132,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
     about: '到点调用宿主操作。人在「日程」页定任务，成员也能给自己约叫醒。',
     group: '给成员的工具',
     icon: 'clock',
-    needs: ['tools', 'members', 'topics', 'a2a', 'entry', 'push', 'notices'],
+    needs: ['tools', 'members', 'topics', 'messages', 'a2a', 'entry', 'push', 'notices'],
     start(ctx) {
       const members = ctx.get('members');
       const { sender } = members.register(ctx, { name: '日程', handle: 'schedule', icon: 'clock', color: { primary: '#b58242' } });
@@ -139,6 +142,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const topics = ctx.get('topics');
       const a2a = ctx.get('a2a');
       const entry = ctx.get('entry');
+      const messages = ctx.get('messages');
       const notices = ctx.get('notices');
       const push = ctx.get('push');
 
@@ -427,6 +431,24 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             finished.stepsResult = stepsResult;
             if (lastOpen) finished.open = lastOpen;
             result = aggregated;
+          } else if (task.op === 'schedule.remind' && (task.replyTo || task.replyThread)) {
+            const id = String(task.args?.id ?? task.topicId ?? '');
+            const content = String(task.args?.content ?? '');
+            const targets = Array.isArray(task.args?.targets) ? task.args.targets.map(String) : undefined;
+            topicFor(id);
+            if (targets) checkTargetsPermanent(id, targets);
+            const targetReply = task.replyTo && messages.stored(task.replyTo);
+            const replyTo = targetReply && targetReply.topicId === id && targetReply.deletedAt === undefined
+              && (!task.replyThread || targetReply.id === task.replyThread || targetReply.thread === task.replyThread)
+              ? targetReply.id : undefined;
+            const { message } = reminder.send({
+              topicId: id, content, targets,
+              ...(task.replyThread ? { thread: task.replyThread } : {}),
+              ...(replyTo ? { replyTo } : {}),
+            });
+            const single = { open: address.message(id, message.id) };
+            finished.open = single.open;
+            result = single;
           } else {
             const single = await invokeOp(task.op!, task.args ?? {}, task) as { open?: unknown } | undefined;
             signal.throwIfAborted();
@@ -445,11 +467,12 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                 || (task.about?.trim() ? `定时任务命中通知条件：${task.about.trim()}` : `定时任务 ${label} 命中通知条件`);
               const excerpt = task.notify.includeResult !== false ? formatResultExcerpt(result) : '';
               const parts = excerpt ? [{ type: 'excerpt' as const, title: label, text: excerpt }] : undefined;
+              const fromThread = task.notify.fromThread;
               const { message } = reminder.send({
                 topicId: task.topicId,
                 content: body,
                 targets: task.notify.targets,
-                thread: task.notify.thread,
+                ...(fromThread ? { fromThread } : {}),
                 parts,
               });
               finished.open = address.message(task.topicId, message.id);
@@ -527,7 +550,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const { topicId, args, notify } = runRow;
         const label = operationLabel(runRow);
         if (topicId === undefined) return `${addressLink(address.page('schedule'), '日程')} · ${label}`;
-        const thread = (typeof args?.thread === 'string' && args.thread) || notify?.thread || undefined;
+        const thread = (typeof args?.fromThread === 'string' && args.fromThread) || notify?.fromThread || undefined;
         const target = thread ? address.message(topicId, thread) : address.topic(topicId);
         return `日程 · ${addressLink(target, topics.get(topicId)?.title ?? topicId)} · ${label}`;
       }));
@@ -568,7 +591,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (removedEvents.size) eventsChanged();
       });
 
-      const add = (input: Operation & { when: When; key?: string }, now: number): Task => {
+      const add = (input: Operation & { when: When; key?: string; replyTo?: string; replyThread?: string }, now: number): Task => {
         const task: Task = { ...input, id: newId('task'), enabled: true, next: nextAfter(input.when, now - 1)!, createdAt: now };
         tasks.push(task);
         changed();
@@ -583,16 +606,16 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(entry.group('schedule', '定时任务、日历和执行记录'));
 
       ctx.effect(entry.op({
-        name: 'schedule.remind', about: '在指定主题和楼里发提醒，未指定收件人时按主题接话规则投递。',
+        name: 'schedule.remind', about: '在指定主题主线发提醒，可选挂来源楼胶囊，未指定收件人时按主题接话规则投递。',
         http: ['POST', '/api/schedule/remind'],
         input: object({
           id: { type: 'string' }, content: { type: 'string', minLength: 1 },
-          targets: { type: 'array', items: { type: 'string', member: true } }, thread: { type: 'string' },
+          targets: { type: 'array', items: { type: 'string', member: true } }, fromThread: { type: 'string' },
         }, ['id', 'content']),
-        run({ id, content, targets, thread }) {
+        run({ id, content, targets, fromThread }) {
           topicFor(id);
           if (targets) checkTargetsPermanent(id, targets);
-          const { message } = reminder.send({ topicId: id, content, targets, thread });
+          const { message } = reminder.send({ topicId: id, content, targets, ...(fromThread ? { fromThread } : {}) });
           return { open: address.message(id, message.id) };
         },
       }));
@@ -600,18 +623,38 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       ctx.effect(ctx.get('tools').register('hostlet', {
         name: 'wake_later',
         plugin: 'schedule',
-        description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。',
-        input: { type: 'object', properties: { minutes: { type: 'number' }, note: { type: 'string', description: '到时候要做什么，会原样带回给你' } }, required: ['minutes'], additionalProperties: false },
-        run({ minutes, note = '' }, { topicId, member }) {
+        description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。',
+        input: {
+          type: 'object',
+          properties: {
+            minutes: { type: 'number' },
+            note: { type: 'string', description: '到时候要做什么，会原样带回给你' },
+            replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）' },
+          },
+          required: ['minutes'],
+          additionalProperties: false,
+        },
+        run({ minutes, note = '', replyTo }, { topicId, member }) {
           if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
           const now = Date.now();
-          const thread = a2a.live(topicId).find((turn) => turn.memberId === member.id)?.thread;
+          const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
+          let targetReply: string | undefined;
+          let targetThread: string | undefined;
+          if (explicitReply) {
+            const answered = messages.forMember(member.id).get(explicitReply);
+            if (!answered || answered.topicId !== topicId) throw new HttpError(400, `这个主题里没有这条消息：${explicitReply}`);
+            targetReply = answered.id;
+            targetThread = answered.thread ?? ((answered.threadable ?? answered.from.kind === 'member') ? answered.id : undefined);
+          }
+          const fromThread = explicitReply ? undefined : a2a.live(topicId).find((turn) => turn.memberId === member.id)?.thread;
           const task = add({
             when: { kind: 'once', at: now + Math.max(0, Number(minutes)) * 60_000 }, op: 'schedule.remind',
             args: {
               id: topicId, content: '到你约定的时间了。' + (note ? '当时的备注：' + note : ''),
-              targets: [member.id], ...(thread ? { thread } : {}),
+              targets: [member.id], ...(fromThread ? { fromThread } : {}),
             },
+            ...(targetReply ? { replyTo: targetReply } : {}),
+            ...(targetThread ? { replyThread: targetThread } : {}),
             about: String(note).trim().split('\n')[0]?.slice(0, 60) || '定时提醒', ref: address.topic(topicId), topicId, by: member.id,
           }, now);
           return '已约定在 ' + new Date(task.next).toLocaleString() + ' 叫你，编号 ' + task.id + '。';
@@ -643,7 +686,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const taskFields = {
         when: rule,
         op: { type: 'string', description: '宿主声明的操作名（发定时提醒用 schedule.remind；与 steps 二选一）' },
-        args: { type: 'object', description: '调用操作的参数，缺省为空对象（仅与 op 搭配）。调用 schedule.remind 时需带 id（主题编号）和 content（提醒内容），可选 targets（成员 @ 名或编号）和 thread' },
+        args: { type: 'object', description: '调用操作的参数，缺省为空对象（仅与 op 搭配）。调用 schedule.remind 时需带 id（主题编号）和 content（提醒内容），可选 targets（成员 @ 名或编号）和 fromThread（来源楼编号）' },
         steps: taskStepsSchema,
         about: { type: 'string', description: '任务说明' },
         ref: { type: 'string', description: '平台地址或网页链接' },

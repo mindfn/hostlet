@@ -244,7 +244,8 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
   }
   assert.equal(notices.find(({ to }) => to[0] === ann.id)?.thread, null);
   const floorNotice = notices.find(({ to }) => to[0] === bob.id)!;
-  assert.equal(floorNotice.thread, floor.id);
+  assert.equal(floorNotice.thread, null);
+  assert.ok(floorNotice.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
   assert.deepEqual(floorNotice.visibility, visibility);
 
   const held = await call('GET');

@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import {
-  address, errorText, HttpError, log, object, OWNER_ID, sendUserFile, visibleTo, messageGist,
+  address, errorText, HttpError, log, object, OWNER_ID, sendUserFile, visibleTo,
 } from 'hostlet/sdk';
 import type {
   Answered, Card, CardAnswer, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
@@ -352,16 +352,15 @@ const cardsPlugin: Plugin = {
       return signed(put(message, { ...card, signs }), signature);
     };
 
-    const floorExcerpt = (message?: Message) => {
-      const clean = message ? messageGist(message).replace(/\s+/g, ' ') : '';
-      const chars = [...clean];
-      return chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : clean || '原楼';
-    };
     const cards: Cards = {
-      send({ topicId, from, card, to = [OWNER_ID], replyTo, inbox }) {
+      send({ topicId, from, card, to = [OWNER_ID], replyTo, fromThread, inbox }) {
         if (!to.length || !to.every(isPerson)) throw new Error('卡是发给人的');
         const asker = askerOf(from, card.by);
-        const sourceThread = replyTo === undefined && asker ? a2a.live(topicId).find((turn) => turn.memberId === asker)?.thread : undefined;
+        const liveThread = asker ? a2a.live(topicId).find((turn) => turn.memberId === asker)?.thread : undefined;
+        const explicitMain = replyTo === null || (typeof replyTo === 'string' && !replyTo.trim());
+        const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
+        const thread = !explicitMain && !explicitReply ? liveThread : undefined;
+        const sourceThread = explicitMain ? (fromThread ?? liveThread) : !explicitReply && !thread ? fromThread : undefined;
         const made: Card = { ...asked(card), rev: 0, state: 'pending' };
         // Who may answer as a person is fixed here: members told about the card later never become one.
         if (made.quorum) made.to = to;
@@ -369,10 +368,11 @@ const cardsPlugin: Plugin = {
         const invited = made.quorum?.openedAt !== undefined ? made.quorum.who : [];
         if (invited.some(isPerson)) throw new Error('quorum.who 是成员，不是人');
         const parts: Part[] = [{ type: 'card', ...made }];
-        if (sourceThread) {
-          parts.push({ type: 'reference', dir: 'in', address: address.message(topicId, sourceThread), title: floorExcerpt(messages.stored(sourceThread)) });
-        }
-        return a2a.send({ topicId, from, content: cardText(made, name), targets: [...(inbox === false ? [] : to), ...invited], parts, replyTo, threadable: true }).message;
+        return a2a.send({
+          topicId, from, content: cardText(made, name), targets: [...(inbox === false ? [] : to), ...invited], parts,
+          ...(explicitReply ? { replyTo: explicitReply } : thread ? { thread } : sourceThread ? { fromThread: sourceThread } : {}),
+          threadable: true,
+        }).message;
       },
       update(id, patch) {
         const { message, card } = need(id);

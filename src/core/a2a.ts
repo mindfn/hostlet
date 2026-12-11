@@ -12,7 +12,7 @@ import type { StopScope } from './instances.ts';
 import { OWNER_ID } from './members.ts';
 import type { PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberReply } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
-import { deletedReferences, messageOutput, messagePreview, messagesOut, relayBrief, visibleInTurn, visibleTo, withDeletedRefs, type Messages } from './messages.ts';
+import { deletedReferences, messageGist, messageOutput, messagePreview, messagesOut, relayBrief, visibleInTurn, visibleTo, withDeletedRefs, type Messages } from './messages.ts';
 import { array, object } from './ops.ts';
 import { cleanExternalText, cleanIncomingParts, dialogueParts, foldEvent, isStepPart, stepSummary, textOf, withExcerpts, addStepSummary, type StepSummary } from './parts.ts';
 import { draftSchema, requireTopic, type Draft } from './topics.ts';
@@ -210,6 +210,11 @@ function sameVisibility(a: Message['visibility'], b: Message['visibility']): boo
 
 const opensFloor = (message: Message) => message.threadable ?? message.from.kind === 'member';
 const floorOf = (message: Message): string | undefined => message.thread ?? (opensFloor(message) ? message.id : undefined);
+const floorExcerpt = (message?: Message) => {
+  const clean = message ? messageGist(message).replace(/\s+/g, ' ') : '';
+  const chars = [...clean];
+  return chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : clean || '原楼';
+};
 
 /** How much room, in Unicode characters, the bystander background of one turn may take. */
 const BACKGROUND_BUDGET = 6000;
@@ -1144,6 +1149,19 @@ export const a2aPlugin: Plugin = {
       setCursor(message.topicId, memberId, message.seq!);
       channelUpdated(message.topicId);
     };
+    const sourceFloorRef = (topicId: string, threadId: string, existing?: readonly Part[], strict = false): Extract<Part, { type: 'reference' }> | undefined => {
+      const head = messages.stored(threadId, { includeDeleted: true });
+      if (head?.topicId !== topicId || head.thread !== null) {
+        if (strict) throw new HttpError(400, `这个主题里没有这栋楼：${threadId}`);
+        return undefined;
+      }
+      const refAddress = address.message(topicId, threadId);
+      if (existing?.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === refAddress)) return undefined;
+      return {
+        type: 'reference', dir: 'in', address: refAddress,
+        title: floorExcerpt(head.deletedAt === undefined ? head : undefined),
+      };
+    };
     /** Notices from the system or a non-conversational plugin are operational noise for anyone but their recipients. */
     const isOperationalNotice = (m: Message) => {
       if (m.from.kind === 'system') return true;
@@ -1473,7 +1491,13 @@ export const a2aPlugin: Plugin = {
       ctx.runtime.emit('turn.ended', event);
       delete settlement.registerFollowUp;
       if (target || previous) channelUpdated(live.topicId);
-      if (tooDeep) messages.publish({ topicId: live.topicId, from: { kind: 'system', id: 'a2a' }, content: '接力深度已达上限，没有继续往下交。', visibility, ...(live.thread ? { thread: live.thread } : {}) });
+      if (tooDeep) {
+        const ref = live.thread ? sourceFloorRef(live.topicId, live.thread) : undefined;
+        messages.publish({
+          topicId: live.topicId, from: { kind: 'system', id: 'a2a' }, content: '接力深度已达上限，没有继续往下交。',
+          visibility, threadable: false, ...(ref ? { parts: [ref] } : {}),
+        });
+      }
       for (const wakeUp of idleWaiters.get(k) ?? []) wakeUp();
       idleWaiters.delete(k);
       if (nextInput !== undefined && available()) {
@@ -1731,7 +1755,11 @@ export const a2aPlugin: Plugin = {
       });
       if (notice) {
         try {
-          messages.publish({ topicId, ...notice, to: [], thread: live.thread, visibility: live[replyVisibility] });
+          const ref = live.thread ? sourceFloorRef(topicId, live.thread) : undefined;
+          messages.publish({
+            topicId, ...notice, to: [], threadable: false, visibility: live[replyVisibility],
+            ...(ref ? { parts: [ref] } : {}),
+          });
         } catch (error) {
           log('a2a', 'could not publish the recovery notice', errorText(error));
         }
@@ -2080,11 +2108,14 @@ export const a2aPlugin: Plugin = {
         const head = messages.stored(fromThread);
         if (head?.topicId !== source.id || head.thread !== null) throw new HttpError(400, `来源主题里没有这栋楼：${fromThread}`);
       }
+      const sameTopicSourceRef = !source && fromThread !== undefined ? sourceFloorRef(topicId, fromThread, parts, true) : undefined;
       const liveScope = live?.[replyVisibility];
       const answered = returning?.source ?? (replyTo === undefined ? undefined
         : messages.forMember(from.id).get(replyTo)
           ?? ((live?.read.includes(replyTo) || live?.[independent].claimed.has(replyTo)) ? messages.stored(replyTo) : undefined));
-      const threadable = input.threadable ?? (plugin && !members.acceptsDelivery(from.id) ? false : undefined);
+      const hasCard = Boolean(parts?.some((part) => part.type === 'card'));
+      const conversational = from.kind === 'member' && (sender?.kind === 'person' || sender?.kind === 'agent' || (plugin && members.acceptsDelivery(from.id)));
+      const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
       if (replyTo !== undefined && answered?.topicId !== topicId) throw new Error(`这个主题里没有这条消息：${replyTo}`);
       const floor = quote ? undefined : answered ? floorOf(answered) : thread;
       if (floor !== undefined && !answered) {
@@ -2162,7 +2193,7 @@ export const a2aPlugin: Plugin = {
           ...(threadable !== undefined ? { threadable } : {}), ...(storedAttachments ? { attachments: storedAttachments } : {}),
           parts: relay ? [...(parts ?? []), {
             type: 'reference', dir: 'in', address: address.message(relay.topic.id, relay.receiptId), title: relay.topic.title,
-          }] : parts,
+          }] : sameTopicSourceRef ? [...(parts ?? []), sameTopicSourceRef] : parts,
           ...(note ? { note } : {}), ...(returning ? { read: [returning.source.id] } : claim ? { read: [claim] } : {}),
         }, publishChange);
       } catch (error) {
@@ -2319,7 +2350,11 @@ export const a2aPlugin: Plugin = {
       appendDuringHold({ topicId, memberId, turnId }, input) {
         const live = running.get(key(topicId, memberId));
         if (stopped || !held || live?.turnId !== turnId || !instances.canAppend(topicId, memberId)) return;
-        const { message, targets } = send({ ...input, topicId, targets: [memberId], thread: live.thread, visibility: live[replyVisibility] });
+        const { message, targets } = send({
+          ...input, topicId, targets: [memberId],
+          ...(live.thread ? { fromThread: live.thread } : {}),
+          visibility: live[replyVisibility],
+        });
         if (!targets.includes(memberId)) return;
         const batch = [message];
         const member = members.get(memberId)!;

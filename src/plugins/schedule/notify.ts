@@ -25,7 +25,7 @@ export interface TaskNotify {
   when: Condition;
   content?: string;
   targets?: string[];
-  thread?: string;
+  fromThread?: string;
   includeResult?: false;
 }
 
@@ -33,7 +33,7 @@ export interface TaskNotifyInput {
   when?: Condition;
   content?: string;
   targets?: string[];
-  thread?: string;
+  fromThread?: string;
   includeResult?: boolean;
 }
 
@@ -67,7 +67,7 @@ export const taskNotifySchema = {
     when: conditionSchema,
     content: { type: 'string' as const, description: '命中条件时发往归属主题的消息正文（选填，省略时自动生成摘要）' },
     targets: { type: 'array' as const, items: { type: 'string' as const }, description: '命中条件时的收件人（成员 @ 名或编号，仅限任务归属主题内成员）' },
-    thread: { type: 'string' as const, description: '命中条件时回复到归属主题的指定楼（楼主消息编号）' },
+    fromThread: { type: 'string' as const, description: '命中条件时在主线通知上挂来源楼胶囊（楼主消息编号）' },
     includeResult: { type: 'boolean' as const, description: '是否附带裁剪后的返回值摘录（默认 true）' },
   },
   required: ['when'] as const,
@@ -110,7 +110,7 @@ export function readTaskNotify(raw: TaskNotifyInput | null | undefined): TaskNot
   if (!isRecord(raw)) throw new ArgsError('notify 需要是对象或 null');
   const when = readCondition(raw.when, 'notify.when');
   const content = typeof raw.content === 'string' && raw.content.trim() ? raw.content.trim() : undefined;
-  const thread = typeof raw.thread === 'string' && raw.thread.trim() ? raw.thread.trim() : undefined;
+  const fromThread = typeof raw.fromThread === 'string' && raw.fromThread.trim() ? raw.fromThread.trim() : undefined;
   let targets: string[] | undefined;
   if (raw.targets !== undefined) {
     if (!Array.isArray(raw.targets) || !raw.targets.every((one) => typeof one === 'string')) {
@@ -125,7 +125,7 @@ export function readTaskNotify(raw: TaskNotifyInput | null | undefined): TaskNot
     when,
     ...(content ? { content } : {}),
     ...(targets ? { targets } : {}),
-    ...(thread ? { thread } : {}),
+    ...(fromThread ? { fromThread } : {}),
     ...(includeResult === false ? { includeResult: false } : {}),
   };
 }

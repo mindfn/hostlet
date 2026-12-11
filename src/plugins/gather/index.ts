@@ -119,7 +119,7 @@ export default function gatherPlugin(): Plugin {
         });
         const source = history.get(group.source);
         const heading = source?.seq != null ? addressLink(address.message(group.topic, group.source), '本次交单') : '本次交单';
-        a2a.send({ topicId: group.topic, thread: group.floor, from: sender, targets: [group.author],
+        a2a.send({ topicId: group.topic, fromThread: group.floor, from: sender, targets: [group.author],
           visibility: [group.author], requireRecipient: true, content: `${heading}的收件人均已处理完。\n\n${rows.join('\n')}` }, {
           recordChange(message) {
             if (!done.run(message.id, group.source).changes) throw new Error('汇聚已经结清');

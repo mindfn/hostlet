@@ -14,6 +14,7 @@ const fill = array(fillRequestSchema);
 const invokeInput = object({
   name: string, args: argsObject, fill,
   why: { ...string, description: '要批准时，写一句给人看的理由' },
+  replyTo: { type: ['string', 'null'], description: 'replyTo 决定生成的审批卡放在哪个楼（msg_…），省略时按默认；传空字符串或 null 显式落主线' },
   title: { ...string, description: '提供 options 时，概括希望机主决定的事项' },
   options: array(object({
     label: string, detail: string,
@@ -118,6 +119,7 @@ export default function hostApiPlugin(home: Home): Plugin {
           },
           ...(signed ? { quorum: signed.quorum, expiresAt: signed.expiresAt } : {}),
         },
+        ...(caller.replyTo !== undefined ? { replyTo: caller.replyTo } : {}),
         ...(signed?.inbox === false ? { inbox: false as const } : {}),
       });
       if (signed) signer.arm();
@@ -258,14 +260,14 @@ export default function hostApiPlugin(home: Home): Plugin {
     });
     tool({
       name: 'host_invoke', eager: true,
-      description: `调一个宿主接口时传 name 和 args，要批准时带 why。机主补填的文本或密钥用 fill: [{path, label?, description?, required?}]，如 /env。只填已知 args，机主在卡上补全后批准。方案用 title、why 和 options，每个选项的 steps 可各带 fill，空步骤表示保留原样。用 host_apis 查操作，用 host_api_info 查参数。调用始终沿用你在当前主题的身份。${withdrawHint}`,
+      description: `调一个宿主接口时传 name 和 args，要批准时带 why。机主补填的文本或密钥用 fill: [{path, label?, description?, required?}]，如 /env。只填已知 args，机主在卡上补全后批准。方案用 title、why 和 options，每个选项的 steps 可各带 fill，空步骤表示保留原样。生成审批卡时，replyTo 决定放在哪个楼，省略时按默认（楼内回合当场发出跟当前楼，主线回合落主线）；传空字符串或 null 显式落主线。用 host_apis 查操作，用 host_api_info 查参数。调用始终沿用你在当前主题的身份。${withdrawHint}`,
       input: invokeInput,
       async run(input: FromSchema<typeof invokeInput>, caller) {
-        const { name, args, fill, why, title, options } = input;
+        const { name, args, fill, why, replyTo, title, options } = input;
         if (options !== undefined) {
           if (name !== undefined || args !== undefined || fill !== undefined) throw new ArgsError('提请方案用 options，字段声明随具体步骤填写');
           if (!title?.trim() || !options.length) throw new ArgsError('提请方案需要标题（title）和选项（options）');
-          const requester = { ...caller, why };
+          const requester = { ...caller, why, ...(replyTo !== undefined ? { replyTo } : {}) };
           const body = reason(requester);
           const stepsByOption: Record<string, Step[]> = {};
           const items: Omit<CardItem, 'id' | 'result'>[] = [];
@@ -283,12 +285,13 @@ export default function hostApiPlugin(home: Home): Plugin {
           const message = cards.send({
             topicId: caller.topicId, from: sender,
             card: { kind: 'approval', title, by: caller.member.id, body, options: offered, items, data: { options: stepsByOption } },
+            ...(replyTo !== undefined ? { replyTo } : {}),
           });
           return receipt(message.id);
         }
         if (!name) throw new ArgsError('缺少 name');
         try {
-          return await entry.say(name, args ?? {}, { ...caller, why }, { fill });
+          return await entry.say(name, args ?? {}, { ...caller, why, ...(replyTo !== undefined ? { replyTo } : {}) }, { fill });
         } catch (error) {
           // Said so that it need not ask again: no such name, what there is; wrong arguments, what it takes. Anything
           // else (not for members, cannot be done now) is said by whoever refused.

@@ -49,7 +49,7 @@ type Attempt = Omit<BlockedHandoff, 'id' | 'createdAt' | 'state' | 'receipt' | '
 type Row = { id: string; data: string; state: State; receipt: string | null; remaining: string };
 type Delivery = {
   from: Sender; topicId: string; content: string; targets: string[]; visibility?: Visibility;
-  thread?: string; replyTo?: string; parts?: Part[]; requireRecipient: true;
+  thread?: string; fromThread?: string; replyTo?: string; parts?: Part[]; requireRecipient: true;
 };
 export interface HandoffConsumer {
   blockedHandoffs(topicId: string, viewerId: string): BlockedHandoff[];
@@ -236,7 +236,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
       : '接力深度已达上限，' + names + ' 没有收到交办。请接回这项工作，安排接续或说明需要机主决定的事项。' + link;
     const recipient = escalate ? OWNER_ID : responsible;
     ops.send({ from: sender, topicId: h.sourceTopicId, targets: [recipient], content: content + '\n' + relayBrief(h.content), requireRecipient: true,
-      thread: h.sourceThread, visibility: h.visibility,
+      ...(h.sourceThread ? { fromThread: h.sourceThread } : {}), visibility: h.visibility,
     }, (m) => recordDelivery(h, escalate ? 'owner' : 'return', escalate ? 'escalated' : 'returned', m));
   }
   function returnBlockedHandoff(id: string, viewerId: string) {

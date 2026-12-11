@@ -86,6 +86,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
     needs: ['a2a', 'entry', 'i18n', 'members', 'messages', 'notices', 'push', 'topics'],
     start(ctx) {
       const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
+      const notifier = members.register(ctx, { name: '成员异常', handle: 'member-health', icon: 'alert', color: { primary: '#b55a4a' }, needsHandling: true, suggest: false });
       const ownerHistory = messages.forMember(OWNER_ID);
       const notices = ctx.get('notices'), entry = ctx.get('entry'), i18n = ctx.get('i18n');
       ctx.effect(i18n.register(id, packs));
@@ -271,8 +272,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
           }
           lines.push('接手后请用 `plan_set` 把关联规划的承接成员改成自己。');
           const { message } = a2a.send({
-            topicId: group.topicId, from: { kind: 'member', id: OWNER_ID },
-            ...(group.thread ? { thread: group.thread } : {}),
+            topicId: group.topicId, from: notifier.sender,
+            ...(group.thread ? { fromThread: group.thread } : {}),
             ...(group.visibility !== undefined ? { visibility: group.visibility } : {}),
             content: lines.join('\n'),
           });
@@ -361,8 +362,8 @@ export default function memberHealthPlugin(home: Home): Plugin {
               } else {
                 const sources = sourceFor(active, to);
                 a2a.send({
-                  topicId: active.ref.topicId, from: { kind: 'member', id: OWNER_ID }, targets: [to], requireRecipient: true,
-                  thread: active.reply.thread ?? undefined,
+                  topicId: active.ref.topicId, from: notifier.sender, targets: [to], requireRecipient: true,
+                  ...(active.reply.thread ? { fromThread: active.reply.thread } : {}),
                   visibility: sources.every((source) => source.visibility === undefined || source.visibility === 'all')
                     && (active.reply.visibility === undefined || active.reply.visibility === 'all') ? 'all' : [OWNER_ID, to],
                   content: '请从原楼接手这项未完成的工作。\n\n' + sources.map((source) => '- ' + link(text('original'), address.message(source.topicId, source.id))).join('\n'),

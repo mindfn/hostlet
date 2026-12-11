@@ -83,7 +83,8 @@ async function fixture(home = testDirectory('gather-')) {
     return wakeups(target)[nth - 1]!;
   };
   const summaries = (floor: Message, viewer = a.id) => lab.messages.forMember(viewer)
-    .page(topic.id, { thread: floor.id }).filter((message) => message.from.id === gather.id);
+    .page(topic.id).filter((message) => message.from.id === gather.id
+      && message.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.thread ?? floor.id}`));
   const addressed = (member: Member) => lab.a2a.pending({ topicId: topic.id, memberId: member.id }).map(({ messageId }) => messageId);
   const turns = (member: Member) => lab.a2a.turns(topic.id, { memberId: member.id });
   return { lab, runtime, topic, a, b, c, d, connector: connector!, deliveries, send, post, call, next, wakeups, appends, summaries, addressed, turns };
@@ -112,7 +113,7 @@ test('three recipients wake the sender once after a directed answer, silence, an
   assert.match(a.input.text, /CY：静默/);
   assert.match(a.input.text, /DEE：已回复/);
   assert.deepEqual(f.summaries(s).map(({ thread, to, visibility, read, replyTo }) => ({ thread, to, visibility, read, replyTo })),
-    [{ thread: s.id, to: [f.a.id], visibility: [f.a.id], read: [], replyTo: null }]);
+    [{ thread: null, to: [f.a.id], visibility: [f.a.id], read: [], replyTo: null }]);
   assert.deepEqual(f.addressed(f.a), []);
   assert.deepEqual(f.summaries(s, owner.id), []);
   a.finish('NO_REPLY');

@@ -929,8 +929,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const work = plan.at!;
       const reply = plan.trail.findLast((step) => (step.what === 'waiting' || step.what === 'started')
         && step.where?.startsWith(address.topic(work) + '/') && availableMessage(step.where))?.where?.split('/')[1];
+      const replyMessage = reply ? messages.stored(reply) : undefined;
+      const fromThread = replyMessage && replyMessage.topicId === work ? (replyMessage.thread ?? replyMessage.id) : undefined;
       const sent = cards.pending({ topicId: work, from: sender }).find((one) => acceptancePart(one)?.data?.plan === plan.id)
-        ?? quietly(() => cards.send({ topicId: work, from: sender, to: [OWNER_ID], card: wanted, ...(reply ? { replyTo: reply } : {}) }));
+        ?? quietly(() => cards.send({ topicId: work, from: sender, to: [OWNER_ID], card: wanted, ...(fromThread ? { fromThread } : {}) }));
       const where = address.message(work, sent.id);
       replace(home, plan, { ...plan, trail: [...plan.trail, { what: 'acceptanceAsked', by: sender.id, at: sent.createdAt, where }] });
     };

@@ -156,7 +156,7 @@ test('wake_later uses a built-in message operation and reaches the requesting me
   await t.close();
 });
 
-test('wake_later keeps the floor of its originating turn across a host restart', async (test) => {
+test('wake_later lands on main line with source floor link by default, breaks chain inheritance, and supports explicit replyTo', async (test) => {
   const t = await testHost();
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Floor reminder' });
@@ -164,7 +164,22 @@ test('wake_later keeps the floor of its originating turn across a host restart',
   test.after(resume);
   const root = t.say(topic.id, `${mention('ann')} 之后继续\n!say NO_REPLY`).message;
   const id = await wake(t, topic.id, member.id, 60);
-  assert.equal(readTasks(t.home).find((task) => task.id === id)?.args?.thread, root.id);
+  const defaultTask = readTasks(t.home).find((task) => task.id === id);
+  assert.equal(defaultTask?.args?.thread, undefined);
+  assert.equal(defaultTask?.args?.fromThread, root.id);
+  // Explicit replyTo puts the reminder inside the target floor.
+  const server = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(member.id)! })).flat().find((s) => s.name === 'hostlet')!;
+  const callWake = async (args: Record<string, unknown>) => {
+    const res = await fetch(server.url!, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...server.headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'wake_later', arguments: args } }),
+    });
+    const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    assert.notEqual(result.isError, true, result.content[0]?.text);
+    return result.content[0]!.text.match(/task_[a-z0-9]+/)![0];
+  };
+  const explicitId = await callWake({ minutes: 60, note: '回原楼汇报', replyTo: root.id });
   resume();
   await until(() => t.a2a.live(topic.id).length === 0, 'the originating turn to finish');
   await t.close(true);
@@ -173,10 +188,30 @@ test('wake_later keeps the floor of its originating turn across a host restart',
   const run = await api(restarted, 'POST', taskURL + '/' + id + '/run');
   assert.equal(run.status, 200, JSON.stringify(run.body));
   const reminder = restarted.messages.page(topic.id).find((m) => m.from.id === 'schedule:reminder');
-  assert.deepEqual([reminder?.thread, reminder?.to], [root.id, [member.id]]);
+  assert.deepEqual([reminder?.thread, reminder?.to, reminder?.threadable], [null, [member.id], false]);
+  assert.ok(reminder?.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
   await until(() => restarted.a2a.live(topic.id).length === 0, 'the reminder turn to finish');
   const reply = restarted.messages.page(topic.id).at(-1)!;
-  assert.deepEqual([reply.thread, reply.replyTo], [root.id, reminder!.id]);
+  assert.deepEqual([reply.thread, reply.replyTo], [null, reminder!.id]);
+
+  // Re-scheduling from a main-line reminder turn does NOT inherit any source floor.
+  const resumeSecond = pauseTurnInput(restarted);
+  test.after(resumeSecond);
+  const secondRun = await api(restarted, 'POST', taskURL + '/' + id + '/run');
+  assert.equal(secondRun.status, 200);
+  const secondId = await wake(restarted, topic.id, member.id, 60);
+  assert.equal(readTasks(restarted.home).find((task) => task.id === secondId)?.args?.fromThread, undefined);
+  resumeSecond();
+  await until(() => restarted.a2a.live(topic.id).length === 0, 'second reminder turn to finish');
+
+  // Explicit replyTo task delivers into the requested floor.
+  const explicitRun = await api(restarted, 'POST', taskURL + '/' + explicitId + '/run');
+  assert.equal(explicitRun.status, 200, JSON.stringify(explicitRun.body));
+  const explicitReminder = restarted.messages.page(topic.id).find((m) => m.from.id === 'schedule:reminder' && m.content.includes('回原楼汇报'));
+  assert.deepEqual([explicitReminder?.thread, explicitReminder?.to], [root.id, [member.id]]);
+  await until(() => restarted.a2a.live(topic.id).length === 0, 'explicit reminder turn to finish');
+  const explicitReply = restarted.messages.page(topic.id).at(-1)!;
+  assert.deepEqual([explicitReply.thread, explicitReply.replyTo], [root.id, explicitReminder!.id]);
   await restarted.close();
 });
 
@@ -1514,13 +1549,13 @@ test('notify condition parsing, safe path evaluation, and formatting handle leaf
     when: { path: ' json.unreadCount ', gt: 0 },
     content: '  有未读评论  ',
     targets: [' @ann '],
-    thread: ' msg_head ',
+    fromThread: ' msg_head ',
   })!;
   assert.deepEqual(simple, {
     when: { path: 'json.unreadCount', gt: 0 },
     content: '有未读评论',
     targets: ['@ann'],
-    thread: 'msg_head',
+    fromThread: 'msg_head',
   });
   assert.equal(describeCondition(simple.when), 'json.unreadCount > 0');
 
@@ -1632,7 +1667,7 @@ test('conditional notify stays silent when unmatched and delivers topic message 
       when: { path: 'json.unreadCount', gt: 0 },
       content: '发现新的未读评论，请跟进',
       targets: ['@ann'],
-      thread: head.id,
+      fromThread: head.id,
     },
   });
   assert.equal((task as Task & { notifySummary?: string }).notifySummary, 'json.unreadCount > 0');
@@ -1663,12 +1698,15 @@ test('conditional notify stays silent when unmatched and delivers topic message 
   assert.equal(messages.length, 2);
   const delivered = messages[1]!;
   assert.equal(delivered.from.id, 'schedule:reminder');
-  assert.equal(delivered.thread, head.id);
+  assert.equal(delivered.thread, null);
   assert.deepEqual(delivered.to, [ann.id]);
   assert.equal(delivered.content, '发现新的未读评论，请跟进');
-  assert.equal(delivered.parts.length, 1);
+  assert.equal(delivered.parts.length, 2);
   assert.equal(delivered.parts[0]!.type, 'excerpt');
   assert.match((delivered.parts[0] as { text: string }).text, /disc-1/);
+  assert.deepEqual(delivered.parts[1], {
+    type: 'reference', dir: 'in', address: `chat-${topic.id}/${head.id}`, title: '巡检原楼',
+  });
 
   // 3. includeResult: false sends content without excerpt parts.
   const noExcerpt = await api(t, 'PATCH', `${taskURL}/${task.id}`, {
@@ -2313,5 +2351,70 @@ test('permanent configuration or permission errors disable immediately while tem
   } finally {
     mock.timers.reset();
     await t.close();
+  }
+});
+
+test('migrateScheduleFromThread converts legacy args.thread and notify.thread offline so tasks fire cleanly after upgrade', async (suite) => {
+  const { migrateScheduleFromThread } = await import('../scripts/migrate-schedule-from-thread.ts');
+  const probe: Plugin = {
+    name: 'migrate_probe',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('migrate_probe', '迁移测试'));
+      ctx.effect(entry.op({
+        name: 'migrate_probe.check', about: '返回命中对象', input: object({}), http: ['POST', '/api/migrate_probe/check'], agent: true,
+        run: () => ({ ok: true, count: 1 }),
+      }));
+    },
+  };
+  const t = await testHost(undefined, [probe]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Migration topic', defaultMember: ann.id });
+  const floor = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '原楼头', to: [] });
+  const remindTask = await create(t, {
+    topicId: topic.id, op: 'schedule.remind', args: { id: topic.id, content: '历史提醒', targets: [ann.id] }, about: '历史提醒任务',
+  });
+  const notifyTask = await create(t, {
+    topicId: topic.id, op: 'migrate_probe.check', args: {}, about: '历史条件通知',
+    notify: { when: { path: 'count', gt: 0 }, content: '命中通知', targets: [ann.id] },
+  });
+  const home = t.home;
+  await t.close(true);
+
+  // Inject legacy `args.thread` and `notify.thread` directly into persisted tasks.json as pre-Step-A hosts wrote them.
+  const tasksPath = join(home, 'plugins', 'schedule', 'tasks.json');
+  const raw = JSON.parse(readFileSync(tasksPath, 'utf8')) as Record<string, unknown>[];
+  for (const row of raw) {
+    if (row.id === remindTask.id) (row.args as Record<string, unknown>).thread = floor.id;
+    if (row.id === notifyTask.id) (row.notify as Record<string, unknown>).thread = floor.id;
+  }
+  writeFileSync(tasksPath, JSON.stringify(raw, null, 2));
+
+  const preview = migrateScheduleFromThread(home, false);
+  assert.deepEqual(preview.changes, [
+    { id: remindTask.id, fields: ['args.thread -> args.fromThread'] },
+    { id: notifyTask.id, fields: ['notify.thread -> notify.fromThread'] },
+  ]);
+  assert.equal(preview.backup, undefined);
+
+  const applied = migrateScheduleFromThread(home, true);
+  assert.equal(applied.changes.length, 2);
+  assert.ok(applied.backup && existsSync(applied.backup));
+  assert.deepEqual(migrateScheduleFromThread(home, true).changes, [], 'second run is a no-op');
+
+  const restarted = await testHost(home, [probe]);
+  suite.after(() => restarted.close());
+  restarted.a2a.hold(true);
+  const runRemind = await api(restarted, 'POST', `${taskURL}/${remindTask.id}/run`);
+  assert.equal(runRemind.status, 200, JSON.stringify(runRemind.body));
+  const runNotify = await api(restarted, 'POST', `${taskURL}/${notifyTask.id}/run`);
+  assert.equal(runNotify.status, 200, JSON.stringify(runNotify.body));
+
+  const messages = restarted.messages.page(topic.id).filter((m) => m.from.id === 'schedule:reminder');
+  assert.equal(messages.length, 2);
+  for (const m of messages) {
+    assert.equal(m.thread, null);
+    assert.ok(m.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
   }
 });
