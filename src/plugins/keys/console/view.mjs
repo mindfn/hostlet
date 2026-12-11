@@ -3,10 +3,8 @@ export default function (ui) {
   const t = ui.t;
   const models = {}, actions = {}, inputs = {}, changes = {};
   const membersSig = () => JSON.stringify(ui.members().map((m) => [m.id, m.adapter, m.key, m.options, m.env, m.enabled]));
-  let accountsActive = false, burnView = '', memberSurfaceActive = false, keysLoading = true, keysError = '';
+  let accountsActive = false, memberSurfaceActive = false, keysLoading = true, keysError = '';
   let localAccounts = [], localRead = 0, listedMembers = membersSig();
-  let range = '24h', historyAccount = '', historyWindow = '';
-  let burn = null, burnLoading = true, burnError = '', sampling = false, sampleMessage = '', burnRequest = 0;
 
   let adapterRows = null, keys = [], tiers = null, adaptersRead = null, adaptersReadGen = -1, adaptersGen = 0, adaptersFailed = false;
   function loadAdapters() {
@@ -183,7 +181,7 @@ export default function (ui) {
       void readQuotaJob(job);
     }
   }
-  function enqueueQuota(rep, force) {
+  function enqueueQuota(rep, { force = false, warm = false } = {}) {
     if (!rep || !quotaAllowed(rep)) return Promise.resolve([]);
     const fingerprint = quotaFingerprint(rep), old = pending.get(rep.id);
     if (old) {
@@ -191,7 +189,7 @@ export default function (ui) {
       cancelJob(old);
     }
     const controller = new AbortController();
-    const job = { rep: rep, fingerprint: fingerprint, force: !!force, controller: controller, started: false, done: false };
+    const job = { rep: rep, fingerprint: fingerprint, force: force, warm: warm, controller: controller, started: false, done: false };
     job.promise = new Promise(function (resolve) { job.resolve = resolve; });
     pending.set(rep.id, job);
     setQuotaEntry(rep, fingerprint, { pending: true });
@@ -202,8 +200,18 @@ export default function (ui) {
   async function readQuotaJob(job) {
     const rep = job.rep;
     try {
-      const path = '/api/adapters/' + encodeURIComponent(rep.adapter) + '/quota/state?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id) + (job.force ? '&fresh=true' : '');
-      const snapshot = await ui.request('GET', path, undefined, job.controller.signal);
+      const resource = '/api/adapters/' + encodeURIComponent(rep.adapter) + '/quota';
+      const query = '?' + ('loggedIn' in rep ? 'key=' : 'member=') + encodeURIComponent(rep.id);
+      const statePath = resource + '/state' + query + (job.force ? '&fresh=true' : '');
+      const request = (path) => ui.request('GET', path, undefined, job.controller.signal);
+      let snapshot = await request(statePath);
+      // Hold the queue slot while the cold probe runs. Ordinary quota reads share the existing
+      // flight and backoff. A successful empty snapshot is still an answer.
+      const cold = !snapshot.windows.length && snapshot.updatedAt == null && !snapshot.failure && !snapshot.refreshing;
+      if (cold && job.warm && wanted.get(rep.id)?.warm && !job.done && !job.changed) {
+        await request(resource + query).catch(() => {});
+        snapshot = await request(statePath);
+      }
       const target = wanted.get(rep.id);
       if (!job.changed && pending.get(rep.id) === job && target?.fingerprint === job.fingerprint && quotaFingerprint(rep) === job.fingerprint) {
         setQuotaEntry(rep, job.fingerprint, { id: snapshot.id, windows: snapshot.windows, updatedAt: snapshot.updatedAt, failure: snapshot.failure, refreshing: snapshot.refreshing, pending: false });
@@ -219,7 +227,8 @@ export default function (ui) {
         pending.delete(rep.id);
         const entry = quotaStore.peek(rep.id);
         if (entry) quotaStore.set(rep.id, Object.assign({}, entry, { pending: false }));
-        if (job.changed && wanted.has(rep.id)) enqueueQuota(rep, false);
+        const target = wanted.get(rep.id);
+        if (job.changed && target) enqueueQuota(target.rep, { warm: job.warm && target.warm });
       }
       running--;
       ui.drawSoon();
@@ -233,7 +242,7 @@ export default function (ui) {
       if (data?.id && known?.id && data.id !== known.id) return;
       const job = pending.get(id);
       if (job) job.changed = job.started;
-      else enqueueQuota(target.rep, false);
+      else enqueueQuota(target.rep);
     });
   }
   function clearQuota(id) { quotaStore.delete(id); wanted.delete(id); cancelJob(pending.get(id)); }
@@ -241,13 +250,14 @@ export default function (ui) {
     const entry = quotaStore.peek(id);
     if (entry?.pending) quotaStore.set(id, Object.assign({}, entry, { pending: false }));
   }
-  function quotaTargetAdd(map, rep) { if (rep && quotaAllowed(rep)) map.set(rep.id, { rep: rep, fingerprint: quotaFingerprint(rep) }); }
+  function quotaTargetAdd(map, rep, warm = false) {
+    if (rep && quotaAllowed(rep)) map.set(rep.id, { rep: rep, fingerprint: quotaFingerprint(rep), warm: warm });
+  }
   function quotaElementVisible(note) {
     if (document.visibilityState === 'hidden') return false;
     return Array.from(document.querySelectorAll('[data-note="' + note + '"]')).some(function (el) { return el.getClientRects().length > 0; });
   }
   function quotaPanelShown() { return quotaElementVisible('keys-quota-panel'); }
-  function quotaHistoryShown() { return quotaElementVisible('keys-quota-history'); }
   function memberSurfaceShown() { return document.visibilityState !== 'hidden' && (ui.shown('members') || ui.shown('member') || ui.shown('run')); }
   function scanMemberTargets(map, explicitId) {
     const live = new Set();
@@ -268,17 +278,17 @@ export default function (ui) {
   }
   function accountQuotaTargets(map) {
     if (!showingAccounts()) return;
-    hlLocalAccountGroups().forEach(function (group) { quotaTargetAdd(map, group.rep); });
+    hlLocalAccountGroups().forEach(function (group) { quotaTargetAdd(map, group.rep, true); });
     keys.forEach(function (k) {
-      quotaTargetAdd(map, k.adapter ? managedQuotaRep(k) : apiKeyQuotaRep(k.id));
+      quotaTargetAdd(map, k.adapter ? managedQuotaRep(k) : apiKeyQuotaRep(k.id), true);
     });
   }
   function syncQuotaTargets(explicitId) {
     if (ui.signal.aborted) return;
     const memberDemand = memberSurfaceShown() && document.querySelectorAll('[data-quota-member]').length > 0;
     const next = new Map();
-    accountQuotaTargets(next);
     scanMemberTargets(next, explicitId);
+    accountQuotaTargets(next);
 
     Array.from(wanted.keys()).forEach(function (id) {
       const target = next.get(id), job = pending.get(id);
@@ -293,8 +303,14 @@ export default function (ui) {
       const before = wanted.get(id);
       wanted.set(id, target);
       const entry = quotaStore.peek(id), job = pending.get(id);
-      if (job) return;
-      if (id !== explicitId && (!before || before.fingerprint !== target.fingerprint || !entry || entry.fingerprint !== target.fingerprint)) enqueueQuota(target.rep, false);
+      const openingAccount = target.warm && !before?.warm;
+      if (job) {
+        if (openingAccount && !job.force) job.warm = true;
+        return;
+      }
+      if (id !== explicitId && (!before || before.fingerprint !== target.fingerprint || !entry || entry.fingerprint !== target.fingerprint || openingAccount)) {
+        enqueueQuota(target.rep, { warm: target.warm });
+      }
     });
     if (!adapterRows && !adaptersFailed && memberDemand) {
       void loadAdapters().then(function () { if (!ui.signal.aborted) syncQuotaTargets(); }, function () {});
@@ -304,7 +320,7 @@ export default function (ui) {
     if (!rep) return Promise.resolve([]);
     syncQuotaTargets(rep.id);
     const target = wanted.get(rep.id);
-    if (target?.fingerprint === quotaFingerprint(rep)) return enqueueQuota(rep, true);
+    if (target?.fingerprint === quotaFingerprint(rep)) return enqueueQuota(rep, { force: true });
     return Promise.resolve([]);
   }
 
@@ -340,7 +356,7 @@ export default function (ui) {
     const failure = state?.failure;
     const errorNote = failure && [failure.message, failure.retryAt > Date.now() ? t('quotaRetryAt', ui.formatTime(failure.retryAt)) : ''].filter(Boolean).join(' · ');
     const groups = hlRunQuotaGroups(state?.windows, state?.updatedAt, errorNote);
-    const emptyTip = errorNote || t(loading ? 'quotaLoading' : state?.updatedAt == null ? 'quotaUnsampled' : 'quotaUnavailable');
+    const emptyTip = errorNote || t(loading ? 'quotaLoading' : state?.updatedAt == null ? 'quotaNoSnapshot' : 'quotaUnavailable');
     return { groups: groups, loading: !groups.length && loading, label: t('quotaLabel'), emptyTip: emptyTip, resetLabel: t('resetLabel'), memberId: memberId };
   }
   function quotaRings(rep, memberId, placeholder) {
@@ -398,41 +414,6 @@ export default function (ui) {
       }
     }).catch(function () {});
     await readStaticKeys();
-  }
-
-  async function readBurn(tab, quiet = false) {
-    const reading = ++burnRequest;
-    const query = new URLSearchParams({ includeUsage: 'false' });
-    if (tab === 'usage') {
-      query.set('range', range);
-      query.set('includePoints', 'true');
-    }
-    burnError = '';
-    if (!quiet) {
-      burnLoading = true;
-      ui.render();
-    }
-    try {
-      const result = await ui.request('GET', '/api/keys/quotas/burn?' + query);
-      if (reading !== burnRequest || ui.signal.aborted) return;
-      burn = result;
-      if (tab === 'usage' && !historyAccount) {
-        const firstPlottable = result.accounts.find(account => Object.values(account.windows)
-          .some(window => window.points?.some(point => point.usedPercent != null)));
-        if (firstPlottable) historyAccount = firstPlottable.key;
-      }
-    } catch (failure) {
-      if (reading === burnRequest && !ui.signal.aborted) burnError = failure.message;
-    } finally {
-      if (reading === burnRequest && !ui.signal.aborted) {
-        burnLoading = false;
-        ui.render();
-      }
-    }
-  }
-
-  function refreshBurn() {
-    if (burnView) return readBurn(burnView, true);
   }
 
   async function readQuotaAccounts() {
@@ -558,98 +539,6 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     keys: keyItems,
   };
 }
-function hlBurnRateText(value) {
-  if (value == null) return '—';
-  if (value === 0) return '0%/h';
-  return (Math.abs(value) < 10 ? value.toFixed(1) : String(Math.round(value))).replace(/\.0$/, '') + '%/h';
-}
-function hlBurnDuration(ms) {
-  if (ms == null || !Number.isFinite(ms)) return '—';
-  if (ms <= 0) return t('depleted');
-  if (ms < 60_000) return t('lessThanMinute');
-  if (ms < 3_600_000) return t('minutesOnly', Math.max(1, Math.round(ms / 60_000)));
-  const hours = ms / 3_600_000;
-  if (hours < 48) return t('hoursOnly', String(Math.round(hours * 10) / 10).replace(/\.0$/, ''));
-  let days = Math.floor(hours / 24);
-  let rest = Math.round(hours - days * 24);
-  if (rest === 24) { days += 1; rest = 0; }
-  return rest === 0 ? t('daysOnly', days) : t('daysHours', days, rest);
-}
-function hlBurnTime(at) {
-  return at == null ? '' : new Date(at).toLocaleString(ui.lang());
-}
-function hlBurnDepletionText(w) {
-  if (w.predictionStatus === 'depleted') return t('depleted');
-  if (w.predictionStatus === 'predicted' && w.hoursToDeplete != null) {
-    const text = hlBurnDuration(w.hoursToDeplete * 3_600_000);
-    return w.beforeReset === true ? t('depleteBeforeReset', text) : text;
-  }
-  if (w.predictionStatus === 'no_consumption') return t('noConsumption');
-  if (w.predictionStatus === 'awaiting_sample') return t('awaitingSample');
-  return t('insufficientSamples');
-}
-function hlBurnSource(account) {
-  const client = account.adapterTitle || account.adapter;
-  if (!client) return t('sourceUnknown');
-  const source = account.local ? 'sourceLocal' : account.apiKey ? 'sourceApiKey' : 'sourceManaged';
-  return client + ' · ' + t(source);
-}
-function hlBurnAccountTitle(account) {
-  return account.name + (account.tier ? ' (' + account.tier + ')' : '');
-}
-function hlBurnRow(account, label, w) {
-  const normalized = w.rateBasis === 'h1' ? w.h1.normalizedRatePerHour : w.rateBasis === 'h24' ? w.h24.normalizedRatePerHour : null;
-  const depletionTip = w.depletesAt ? t('depletesAt', hlBurnTime(w.depletesAt)) + (w.beforeReset === true ? '\n' + t('beforeResetTip') : '') : '';
-  return {
-    label: hlBurnAccountTitle(account) + ' · ' + label,
-    cells: [
-      { text: hlBurnSource(account) },
-      { text: w.currentPercent == null ? '—' : Math.round(w.currentPercent) + '%', tip: w.lastSampleAt ? t('sampledAt', hlBurnTime(w.lastSampleAt)) : '' },
-      { text: hlBurnRateText(w.h1.ratePerHour), tip: t('rateTip', w.h1.samples, Math.round(w.h1.elapsedMs / 60000)) },
-      { text: hlBurnRateText(w.h24.ratePerHour), tip: t('rateTip', w.h24.samples, Math.round(w.h24.elapsedMs / 60000)) },
-      { text: account.multiplier == null ? '—' : hlBurnRateText(normalized), tip: t('normalizedTip', hlBurnRateText(w.h1.normalizedRatePerHour), hlBurnRateText(w.h24.normalizedRatePerHour)) },
-      { text: hlBurnDepletionText(w), tip: depletionTip },
-      { text: w.resetInMs != null ? hlBurnDuration(w.resetInMs) : '—', tip: w.resetsAt ? t('resetsAt', hlBurnTime(w.resetsAt)) : '' },
-      { text: String(w.sampleCount), tip: t('samplesTip', w.sampleCount, w.lastSampleAt ? hlBurnTime(w.lastSampleAt) : '—') },
-    ],
-  };
-}
-
-function hlBurnChart(account, windowLabel, now, range) {
-  const span = range === '24h' ? 86_400_000 : range === '7d' ? 7 * 86_400_000 : 14 * 86_400_000;
-  const windows = windowLabel ? [[windowLabel, account.windows[windowLabel]]] : Object.entries(account.windows);
-  return {
-    label: hlBurnAccountTitle(account) + ' · ' + hlBurnSource(account),
-    min: 0,
-    max: 100,
-    xMin: now - span,
-    xMax: now,
-    xLabels: range === '24h'
-      ? [t('range24Start'), t('range24Mid'), t('rangeNow')]
-      : range === '7d'
-        ? [t('range7Start'), t('range7Mid'), t('rangeNow')]
-        : [t('range14Start'), t('range14Mid'), t('rangeNow')],
-    empty: t('chartEmpty'),
-    series: windows.map(function ([label, w]) {
-      let pendingReset = false;
-      const points = [];
-      for (const point of w.points || []) {
-        if (point.reset) pendingReset = true;
-        if (point.usedPercent == null) continue;
-        const reset = pendingReset;
-        pendingReset = false;
-        points.push({
-          x: point.at,
-          y: point.usedPercent,
-          reset,
-          tip: label + ' · ' + Math.round(point.usedPercent) + '% · ' + hlBurnTime(point.at) + (reset ? ' · ' + t('resetMark') : ''),
-        });
-      }
-      return { name: label, points };
-    }).filter(function (series) { return series.points.length > 0; }),
-  };
-}
-
 function hlKeyQuotaTarget(key) {
   if (!key) return null;
   const item = keys.find(function (k) { return k.id === key; });
@@ -879,51 +768,7 @@ actions.hlKeyRemove = function (d) {
   models.quotas = function () {
     const topicId = ui.shown('ops.topic') ? ui.topic()?.id : '';
     const base = !keysLoading && !keysError ? hlKeysView({ prefix: topicId ? 'ops-' + topicId : 'ops', readOnly: true }) : null;
-    const data = !burnLoading && !burnError ? burn : null;
-    const rows = (data?.accounts || []).flatMap(account =>
-      Object.entries(account.windows).map(([label, window]) => hlBurnRow(account, label, window)));
-    const schedule = data?.schedule;
-    const meta = !data ? '' : !schedule ? t('scheduleMissing') : !schedule.enabled ? t('scheduleDisabled') : '';
-    return {
-      ...base,
-      keysLoading,
-      keysError,
-      burnLoading,
-      sampling,
-      sampleMessage,
-      meta,
-      burnError,
-      empty: Boolean(data && !rows.length),
-      rateTable: rows.length ? {
-        label: t('tableLabel'),
-        compact: true,
-        columns: [
-          { label: t('colAccount') }, { label: t('colSource') }, { label: t('colCurrent'), numeric: true }, { label: t('colH1'), numeric: true },
-          { label: t('colH24'), numeric: true }, { label: t('colNormalized'), numeric: true }, { label: t('colDeplete') },
-          { label: t('colReset') }, { label: t('colSamples'), numeric: true },
-        ],
-        rows,
-      } : null,
-    };
-  };
-  models.history = function () {
-    const accounts = (burn?.accounts || []).filter(account => Object.keys(account.windows).length);
-    const account = accounts.find(account => account.key === historyAccount) || accounts[0];
-    const windows = Object.keys(account?.windows || {});
-    const window = windows.includes(historyWindow) ? historyWindow : '';
-    const ready = !burnLoading && !burnError;
-    return {
-      account: account?.key,
-      accountOptions: accounts.map(account => ({ v: account.key, label: hlBurnAccountTitle(account), sub: hlBurnSource(account) })),
-      source: account && hlBurnSource(account),
-      noAccount: !account,
-      window, windowOptions: [['', t('allWindows')], ...windows.map(label => [label, label])],
-      range, rangeOptions: [['24h', t('range24')], ['7d', t('range7')], ['14d', t('range14')]],
-      burnLoading,
-      burnError,
-      chart: account && ready && hlBurnChart(account, window, burn.now, burn.range),
-      empty: !account && ready,
-    };
+    return { ...base, keysLoading, keysError };
   };
   models.memberQuota = function (input) {
     const member = ui.member(input && input.id);
@@ -945,42 +790,6 @@ actions.hlKeyRemove = function (d) {
     return refreshQuota(ui.member(d && d.id));
   };
   actions.readQuotaAccounts = readQuotaAccounts;
-  actions.readQuotas = () => readBurn('quota');
-  actions.readHistory = () => readBurn('usage');
-  actions.sampleNow = async function () {
-    if (sampling) return;
-    sampling = true;
-    sampleMessage = '';
-    ui.render();
-    try {
-      const result = await ui.request('POST', '/api/keys/quotas/sample', {});
-      sampleMessage = result.errors?.length
-        ? t('samplePartial', result.sampledAccounts, result.writtenSamples, result.errors.length)
-        : t('sampleDone', result.sampledAccounts, result.writtenSamples);
-      await refreshBurn();
-    } catch (failure) {
-      sampleMessage = failure.message;
-    } finally {
-      if (!ui.signal.aborted) {
-        sampling = false;
-        ui.render();
-      }
-    }
-  };
-  changes.range = function (event) {
-    range = event.target.value;
-    return readBurn('usage');
-  };
-  changes.historyAccount = function (event) {
-    historyAccount = event.target.value;
-    historyWindow = '';
-    ui.render();
-  };
-  changes.historyWindow = function (event) {
-    historyWindow = event.target.value;
-    ui.render();
-  };
-
   if (typeof IntersectionObserver === 'function') {
     observer = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) { if (observed.has(entry.target)) observed.set(entry.target, !!entry.isIntersecting); });
@@ -997,13 +806,10 @@ actions.hlKeyRemove = function (d) {
     const membersChanged = listedMembers !== curMembers;
     listedMembers = curMembers;
     const accountsOpen = showingAccounts();
-    const nextBurn = quotaHistoryShown() ? 'usage' : quotaPanelShown() ? 'quota' : '';
     const opening = accountsOpen && !accountsActive;
-    const burnChanged = burnView !== nextBurn;
     const memberOpen = memberSurfaceShown();
     if ((opening || (memberOpen && !memberSurfaceActive)) && adaptersFailed) adaptersFailed = false;
     accountsActive = accountsOpen;
-    burnView = nextBurn;
     memberSurfaceActive = memberOpen;
     if (!accountsOpen) cancelAllCredentialStatuses(true);
     if (opening) void readQuotaAccounts().catch(ui.fail);
@@ -1013,10 +819,6 @@ actions.hlKeyRemove = function (d) {
         if (apiKeyHasAgent(k.id)) void requestCredentialStatus(k.id, true);
         else cancelCredentialStatus(k.id, true);
       } });
-    }
-    if (burnChanged) {
-      if (burnView) void readBurn(burnView);
-      else burnRequest++;
     }
     syncQuotaTargets();
   }
@@ -1042,14 +844,12 @@ actions.hlKeyRemove = function (d) {
       'keys.login_changed': function (d) {
         void hlAccountRefresh(d?.id).catch(ui.fail);
       },
-      'keys.quota_changed': refreshBurn,
       'keys.tiers_changed': function (d) {
         const next = { ...tiers };
         if (d?.tier) next[d.key] = d.tier;
         else if (d?.key) delete next[d.key];
         tiers = next;
         ui.render();
-        void refreshBurn();
       }
     },
     actions, inputs, changes, models,

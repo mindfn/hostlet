@@ -446,8 +446,6 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'GET /api/keys/{id}/status': ['keys.credential_status', null],
     'GET /api/keys/tiers': ['keys.tiers', true],
     'POST /api/keys/tiers': ['keys.tier_set', null],
-    'POST /api/keys/quotas/sample': ['keys.quota_sample', true],
-    'GET /api/keys/quotas/burn': ['keys.quota_burn', true],
     'POST /api/keys': ['keys.save', null],
     'POST /api/keys/accounts': ['keys.account_add', null],
     'POST /api/keys/accounts/draft': ['keys.account_draft', null],

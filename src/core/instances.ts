@@ -212,6 +212,8 @@ export interface Instances {
   adapters(): { name: string; adapter: Adapter }[];
   /** The opaque identity and launch command of a member's unregistered client login. */
   localQuotaAccount(memberId: string): { key: string; customCmd: string; configured: boolean } | undefined;
+  /** Read the member's latest successful account snapshot from the quota cache. */
+  cachedQuota(memberId: string): { windows: QuotaWindow[]; updatedAt?: number } | undefined;
   /** Hand a turn to the pair's instance, reporting the resolved adapter before the client can emit turn events. */
   send(topicId: string, memberId: string, input: TurnInput, current: () => boolean, prepare?: (refreshed?: SessionRefresh) => Promise<TurnInput | undefined>,
     onDispatch?: (adapter: string) => void): Promise<void>;
@@ -1118,6 +1120,13 @@ export const instancesPlugin = (home: Home): Plugin => ({
           : customCmd ? `${member.adapter}:${customCmd}` : member.adapter;
         return { key, customCmd, configured };
       },
+      cachedQuota(memberId) {
+        const member = members.get(memberId);
+        if (member?.kind !== 'agent' || !adapterOf(member.adapter)?.quota) return;
+        const target = quotaTarget({ name: member.adapter, member: memberId });
+        const { value: windows, updatedAt } = quotaReads.peek<QuotaWindow[]>(quotaCacheKey(member.adapter, target));
+        if (windows?.length) return { windows, updatedAt };
+      },
       registerAdapter(name, adapter) {
         if (adapter.account) {
           const problem = adapterAccountProblem(adapter.account);
@@ -1484,8 +1493,18 @@ export const instancesPlugin = (home: Home): Plugin => ({
       quotaReads.invalidate(key => JSON.parse(key)[0] === name);
       notifyQuota(name);
     });
-    ctx.on('plugin.changed', () => {
-      // A plugin can replace the credentials returned by the key.resolve hook.
+    const quotaResolvers = () => new Set(ctx.runtime.list()
+      .filter(({ name }) => ctx.runtime.hasHook('key.resolve', name))
+      .map(({ name }) => name));
+    let previousResolvers = quotaResolvers();
+    ctx.hook('host.ready', () => { previousResolvers = quotaResolvers(); });
+    ctx.on('plugin.changed', ({ name }) => {
+      const currentResolvers = quotaResolvers();
+      const changed = previousResolvers.has(name) || currentResolvers.has(name)
+        || currentResolvers.size !== previousResolvers.size
+        || [...currentResolvers].some((resolver) => !previousResolvers.has(resolver));
+      previousResolvers = currentResolvers;
+      if (!changed) return;
       quotaReads.invalidate(key => JSON.parse(key)[1] !== null);
       notifyQuota();
     });
@@ -1523,7 +1542,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
       },
     }));
     ctx.effect(entry.op({
-      name: 'members.adapter_quota_state', workload: 'local', about: '立即读取最近的额度、采样时间、探测状态与最近错误。',
+      name: 'members.adapter_quota_state', workload: 'local', about: '立即读取最近的额度、读取时间、探测状态与最近错误。',
       input: object({ ...quotaFields, fresh: { type: 'boolean', description: '请求后台刷新并立即返回状态。退避期间沿用最近错误。' } }, ['name']),
       http: ['GET', '/api/adapters/:name/quota/state'], agent: true,
       run(args) {

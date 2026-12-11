@@ -589,8 +589,9 @@ export function pluginPackages(home: Home, runtime: Runtime) {
     if (!before) throw new HttpError(404, `没有这个插件：${name}`);
     if (before.core) throw new HttpError(400, `core plugin cannot be switched off: ${name}`);
     if (before.state !== 'started') throw new HttpError(400, `${name} 现在没在运行（${before.state}），重新读不了：要启用它用 host.plugin_switch`);
-    await runtime.reload(name);
+    const restarted = await runtime.reload(name);
     runtime.emit('plugin.changed', { name, kind: 'reloaded' });
+    for (const dependent of restarted) runtime.emit('plugin.changed', { name: dependent, kind: 'reloaded' });
     return runtime.list().filter((plugin) => plugin.name === name);
   }
 
