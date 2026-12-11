@@ -16067,3 +16067,99 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   await new Promise((resolve) => setTimeout(resolve, 260));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
 });
+
+test('silentHandled notices fold into an expandable single line, auto-expand on explicit jump, and update live over SSE', async () => {
+  const { run } = messageNavigation();
+  listenForTurnEvents(run);
+  run(`
+    HL.members = [
+      { id: 'mem_ann', kind: 'agent', name: 'Ann', handle: 'ann', enabled: true, canReceive: true },
+      { id: 'plugin:schedule', kind: 'plugin', name: '定时提醒', handle: 'schedule', enabled: true, canReceive: false },
+    ];
+    hlParticipantsRead = () => {};
+    const notice = {
+      id: 'msg_notice', topicId: 'top_here', seq: 1,
+      from: { kind: 'member', id: 'plugin:schedule' }, to: ['mem_ann'],
+      thread: null, threadable: false,
+      content: '到你约定的时间了。当时的备注：每小时巡检\\n第二行详细内容',
+      gist: '到你约定的时间了。当时的备注：每小时巡检',
+      parts: [{ type: 'text', text: '到你约定的时间了。当时的备注：每小时巡检\\n第二行详细内容' }],
+      attachments: [], read: [], createdAt: 1000,
+      silentHandled: true,
+    };
+    const normal = {
+      id: 'msg_normal', topicId: 'top_here', seq: 2,
+      from: { kind: 'member', id: 'owner' }, to: ['mem_ann'],
+      thread: null, content: '正常对话消息', gist: '正常对话消息',
+      parts: [], attachments: [], read: [], createdAt: 2000,
+    };
+    const pendingNotice = {
+      id: 'msg_pending', topicId: 'top_here', seq: 3,
+      from: { kind: 'member', id: 'plugin:schedule' }, to: ['mem_ann'],
+      thread: null, threadable: false,
+      content: '刚到达的巡检提醒', gist: '刚到达的巡检提醒',
+      parts: [], attachments: [], read: [], createdAt: 3000,
+    };
+    HL.topic = channel('top_here', [notice, normal, pendingNotice]);
+    HL.topic.expandedSilent = new Set();
+    HL.topic.unread = [{ messageId: 'msg_pending', memberId: 'mem_ann' }];
+    hlStreamMarkDirty();
+  `);
+
+  // 1. Collapsed by default for silentHandled notice; normal and unread notices render as full peer bubbles.
+  const initial = JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => ({ mid: i.mid, kind: i.kind, summary: i.summary, expandedSilent: i.expandedSilent })))'));
+  assert.equal(initial[0].mid, 'msg_notice');
+  assert.equal(initial[0].kind, 'silent');
+  assert.match(initial[0].summary, /定时提醒 · 已读无回复 · 到你约定的时间了/);
+  assert.equal(initial[1].kind, 'peer');
+  assert.equal(initial[2].kind, 'peer');
+
+  // 2. Clicking hlSilentToggle expands in place with full bubble + collapse control, and clicking again folds it back.
+  run("A.hlSilentToggle({ mid: 'msg_notice' });");
+  const expanded = JSON.parse(run("JSON.stringify(VM.hlStream().items.find(i => i.mid === 'msg_notice'))"));
+  assert.equal(expanded.kind, 'peer');
+  assert.equal(expanded.expandedSilent, true);
+  assert.match(expanded.text, /第二行详细内容/);
+
+  run("A.hlSilentToggle({ mid: 'msg_notice' });");
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'silent');
+
+  // 3. Timeline view also folds silentHandled notices identically.
+  run("HL.topic.chatView = 'timeline'; hlStreamMarkDirty();");
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'silent');
+  run("HL.topic.chatView = 'floors'; hlStreamMarkDirty();");
+
+  // 4. Automatic reading-position restore (off != null) keeps it collapsed; explicit jump (off == null) expands it.
+  await run("hlJumpToMessage(HL.topic, 'msg_notice', { off: -12 })");
+  assert.equal(run("HL.topic.expandedSilent.has('msg_notice')"), false, 'automatic restore does not expand silent notice');
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'silent');
+
+  await run("hlJumpToMessage(HL.topic, 'msg_notice')");
+  assert.equal(run("HL.topic.expandedSilent.has('msg_notice')"), true, 'explicit jump expands silent notice');
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'peer');
+
+  // 5. Live SSE turn.ended with silentHandled folds msg_pending immediately; a later reply un-folds it immediately.
+  run(`
+    HL.topic.unread = [];
+    emit('turn.ended', {
+      turn: { id: 'turn_silent', topicId: 'top_here', memberId: 'mem_ann', replyId: 'msg_discard', startedAt: 3100, endedAt: 3200, status: 'completed', silent: { read: ['msg_pending'] } },
+      discardedReplyId: 'msg_discard',
+      silentHandled: ['msg_pending'],
+    });
+  `);
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'silent', 'live silent turn.ended collapses notice');
+
+  run(`
+    emit('message.appended', {
+      message: {
+        id: 'msg_followup', topicId: 'top_here', seq: 4,
+        from: { kind: 'member', id: 'owner' }, to: ['mem_ann'],
+        replyTo: 'msg_pending', thread: null,
+        content: '跟进这条提醒', gist: '跟进这条提醒',
+        parts: [], attachments: [], read: [], createdAt: 4000,
+      }
+    });
+  `);
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'peer', 'a reply immediately unfolds a previously silent notice');
+  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').expandedSilent"), false);
+});

@@ -21,7 +21,7 @@ const stringValue = { type: 'string' } as const;
 const booleanValue = { type: 'boolean' } as const;
 export const deletedReferences = { replyToDeleted: booleanValue, threadDeleted: booleanValue };
 const countValue = { type: 'integer', minimum: 0 } as const;
-export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, gist: stringValue, model: stringValue, modelMismatch: stringValue } };
+export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, gist: stringValue, model: stringValue, modelMismatch: stringValue, silentHandled: booleanValue } };
 
 export function messagePreview<T extends Message>(message: T): T & { steps?: StepSummary } {
   const inline = stepSummary(message.parts);
@@ -131,6 +131,8 @@ export interface Messages extends MessageReader {
    */
   move(id: string, thread: string | null, by: string): Message;
   deletedIds(ids: Iterable<string>): Set<string>;
+  /** Subset of `ids` in `topicId` that have any visible positioned reply (`reply_to`, `thread`, or `read_ids`), including failed/canceled replies. */
+  claimedIds(topicId: string, ids: readonly string[], scope: string | { memberId: string; visibility: Message['visibility'] }): Set<string>;
   /** The latest published reply that accounts for this message on its `read` list. */
   readBy(id: string): Message | undefined;
   /** Context after `seq`, through `cutoff`, that `memberId` did not write. `floor` and `visibility` scope it; `latest` keeps only the last N matches. */
@@ -529,7 +531,9 @@ export const messagesPlugin: Plugin = {
       return message;
     };
     const revised = (message: Message, tell: string[] = []) => {
-      const event = { message: messagesOut(messages, [message])[0]!, tell };
+      const out = messagesOut(messages, [message]);
+      const payload = !tell.length && ctx.runtime.has('a2a') ? ctx.get('a2a').withSilentHandled(out, OWNER_ID)[0]! : out[0]!;
+      const event = { message: payload, tell };
       if (visibleTo(message.visibility, OWNER_ID)) push.send('message.changed', event);
       ctx.runtime.emit('message.changed', event);
       return message;
@@ -542,6 +546,18 @@ export const messagesPlugin: Plugin = {
     const floorThreadRows = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL AND (id = ? OR thread = ?) ORDER BY seq`);
     const floorBatchRows = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
       AND (id IN (SELECT value FROM json_each(?)) OR thread IN (SELECT value FROM json_each(?))) ORDER BY seq`);
+    const claimedByIds = db.prepare(`
+      SELECT DISTINCT target.value AS id, m.to_members AS to_members
+      FROM messages AS m, json_each(?) AS target
+      WHERE m.topic_id = ? AND m.seq IS NOT NULL AND m.deleted_at IS NULL
+        AND (
+          m.reply_to = target.value
+          OR m.thread = target.value
+          OR (m.read_ids != '[]' AND instr(m.read_ids, target.value) > 0
+              AND EXISTS (SELECT 1 FROM json_each(m.read_ids) AS r WHERE r.value = target.value))
+        )
+        AND message_visible(m.to_members, ?)
+    `);
     const floorsBackward = db.prepare(`SELECT COALESCE(thread, id) AS floor_id, MAX(seq) AS last_seq, COUNT(*) AS count
       FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY COALESCE(thread, id) HAVING MAX(seq) < ? ORDER BY last_seq DESC LIMIT ?`);
@@ -741,6 +757,20 @@ export const messagesPlugin: Plugin = {
         const rows = db.prepare('SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NOT NULL').all(JSON.stringify(list)) as { id: string }[];
         return new Set(rows.map((row) => row.id));
       },
+      claimedIds(topicId, ids, scope) {
+        if (!ids.length) return new Set();
+        const reader = typeof scope === 'string'
+          ? scope
+          : (scope.visibility === undefined || scope.visibility === 'all' ? null : scope.memberId);
+        const rows = claimedByIds.all(JSON.stringify(ids), topicId, reader) as { id: string; to_members: string }[];
+        const claimed = new Set<string>();
+        for (const row of rows) {
+          if (typeof scope === 'string' || visibleInTurn(routing(row.to_members).visibility, scope.memberId, scope.visibility)) {
+            claimed.add(row.id);
+          }
+        }
+        return claimed;
+      },
       readBy(id) {
         const message = stored(id);
         if (!message || message.deletedAt !== undefined) return undefined;
@@ -888,7 +918,12 @@ export const messagesPlugin: Plugin = {
     const entry = ctx.get('entry');
     const topicId = { type: 'string', description: '主题编号' } as const;
     const memberKey = { type: 'string', description: '成员编号' } as const;
-    const withReplyModels = <T extends Message>(items: T[]) => ctx.runtime.has('a2a') ? ctx.get('a2a').withReplyModels(items) : items;
+    const enrichOut = <T extends Message>(items: T[], viewerId: string) => {
+      const out = messagesOut(messages, items);
+      if (!ctx.runtime.has('a2a')) return out;
+      const a2a = ctx.get('a2a');
+      return a2a.withSilentHandled(a2a.withReplyModels(out), viewerId);
+    };
     ctx.effect(entry.op({
       name: 'channel.messages', workload: 'local', about: '分页读一个主题的历史消息，可指定读取的条数、起点和视图。',
       input: object({
@@ -902,8 +937,8 @@ export const messagesPlugin: Plugin = {
       output: array(messageOutput), sdk: true,
       http: ['GET', '/api/topics/:id/messages'], agent: true, topic: 'id', reach: 'any',
       run({ id, before, from, limit, view: mode, thread, summary }, caller) {
-        const page = messagesOut(messages, messages.forMember(caller.member?.id ?? OWNER_ID).page(requireTopic(topics, id).id, { before, from, limit, view: mode, thread }));
-        const replies = withReplyModels(page);
+        const viewerId = caller.member?.id ?? OWNER_ID;
+        const replies = enrichOut(messages.forMember(viewerId).page(requireTopic(topics, id).id, { before, from, limit, view: mode, thread }), viewerId);
         return summary ? replies.map(messagePreview) : replies;
       },
     }));
@@ -914,10 +949,11 @@ export const messagesPlugin: Plugin = {
       http: ['GET', '/api/topics/:id/messages/:messageId'],
       run({ id, messageId }, caller) {
         requireTopic(topics, id);
-        const message = messages.forMember(caller.member?.id ?? OWNER_ID).get(messageId);
+        const viewerId = caller.member?.id ?? OWNER_ID;
+        const message = messages.forMember(viewerId).get(messageId);
         if (message?.topicId !== id) throw new HttpError(404, '消息不存在');
         const detailed = ctx.runtime.has('a2a') ? ctx.get('a2a').withReplyDetail(message) : message;
-        return withReplyModels(messagesOut(messages, [detailed]))[0]!;
+        return enrichOut([detailed], viewerId)[0]!;
       },
     }));
     ctx.hook('address.labels', ({ addresses, memberId }) => {
@@ -974,7 +1010,8 @@ export const messagesPlugin: Plugin = {
       output: { oneOf: [messageOutput, array(messageOutput)] },
       http: ['POST', '/api/messages/:id/move'],
       run({ id, ids, thread }, caller) {
-        const moved = messagesOut(messages, moveBatch([id, ...(ids ?? [])], thread, caller.member?.id ?? OWNER_ID));
+        const viewerId = caller.member?.id ?? OWNER_ID;
+        const moved = enrichOut(moveBatch([id, ...(ids ?? [])], thread, viewerId), viewerId);
         return ids ? moved : moved[0]!;
       },
     }));

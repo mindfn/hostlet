@@ -308,6 +308,8 @@ export interface A2A extends HandoffConsumer {
   reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]): Message | undefined;
   turns(topicId: string, opts?: number | TurnFilters): TurnRecord[];
   withReplyModels<T extends Message>(messages: T[]): (T & { model?: string; modelMismatch?: string })[];
+  /** Mark main-line operational notices that every recipient has read without any visible saved reply. */
+  withSilentHandled<T extends Message>(messages: T[], viewerId: string): (T & { silentHandled?: true })[];
   /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
   withReplyDetail(message: Message): Message;
   /**
@@ -376,7 +378,7 @@ declare module '../runtime/runtime.ts' {
     a2a: A2A;
   }
   interface Events {
-    'channel.updated': { topicId: string; ownerUnread: number };
+    'channel.updated': { topicId: string; ownerUnread: number; silentHandled?: string[] };
     /** A retry was accepted for a reply whose failed or canceled turn is still current. */
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };
@@ -384,7 +386,7 @@ declare module '../runtime/runtime.ts' {
     'turn.dispatched': { topicId: string; memberId: string; turnId: string; dispatchedAt: number };
     /** The last synchronous changes to a processing reply before it is settled. */
     'turn.closing': { turn: LiveTurn };
-    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string };
+    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string; silentHandled?: string[] };
   }
   interface Hooks {
     /** Text for one turn's input; the pieces are joined in order. */
@@ -518,9 +520,12 @@ export const a2aPlugin: Plugin = {
     };
     const unreadCount = (topicId: string, memberId: string) => messages.countAfter(topicId, cursorOf(topicId, memberId), memberId);
     ctx.effect(push.forward('channel.updated'));
-    const channelUpdated = (topicId: string) => {
+    const channelUpdated = (topicId: string, silentHandled?: string[]) => {
       const ownerUnread = unreadCount(topicId, OWNER_ID);
-      ctx.runtime.emit('channel.updated', { topicId, ownerUnread });
+      ctx.runtime.emit('channel.updated', {
+        topicId, ownerUnread,
+        ...(silentHandled?.length ? { silentHandled } : {}),
+      });
       topics.status.set('unread', topicId, ownerUnread);
     };
     const queuedRetry = (request: RetryRequest, viewerId: string): QueuedRetry => {
@@ -1167,12 +1172,85 @@ export const a2aPlugin: Plugin = {
         title: floorExcerpt(head.deletedAt === undefined ? head : undefined),
       };
     };
+    /** People, agents, persona plugins and bidirectional connectors (e.g. IM bridges) participate in dialogue. */
+    const isConversationalSender = (from: Sender): boolean => {
+      if (from.kind !== 'member') return false;
+      const sender = members.get(from.id);
+      if (!sender) return false;
+      return sender.kind === 'person' || sender.kind === 'agent'
+        || (sender.kind === 'plugin' && (!!sender.persona || members.acceptsDelivery(from.id)));
+    };
     /** Notices from the system or a non-conversational plugin are operational noise for anyone but their recipients. */
-    const isOperationalNotice = (m: Message) => {
+    const isOperationalNotice = (m: Message): boolean => {
       if (m.from.kind === 'system') return true;
       if (m.from.kind !== 'member') return false;
       const sender = members.get(m.from.id);
-      return sender?.kind === 'plugin' && !sender.persona && !members.canReceive(m.from.id);
+      return sender ? !isConversationalSender(m.from) : m.threadable === false;
+    };
+    const unreadInTopic = db.prepare(`
+      SELECT DISTINCT message_id AS id FROM a2a_addressed
+      WHERE topic_id = ? AND read_at IS NULL AND message_id IN (SELECT value FROM json_each(?))
+    `);
+    const unreadForMemberInTopic = db.prepare(`
+      SELECT DISTINCT message_id AS id FROM a2a_addressed
+      WHERE topic_id = ? AND member_id = ? AND read_at IS NULL AND message_id IN (SELECT value FROM json_each(?))
+    `);
+    /**
+     * Single generic rule shared by message output (`silentHandled`) and `openingContext`:
+     * main-line, non-conversational, non-card notices with explicit recipients where the relevant recipient(s)
+     * have read them (neither unread nor in a running turn) and no visible positioned reply claims them.
+     * Normal dialogue and in-floor messages never hit SQLite.
+     */
+    const silentlyHandledIds = (
+      items: readonly Message[],
+      scope: string | { memberId: string; visibility: Message['visibility'] },
+    ): Set<string> => {
+      const byTopic = new Map<string, string[]>();
+      const recipientId = typeof scope === 'object' ? scope.memberId : undefined;
+      for (const m of items) {
+        if (m.seq === null || m.deletedAt !== undefined || m.thread !== null || !m.to.length) continue;
+        if (recipientId !== undefined && !m.to.includes(recipientId)) continue;
+        if (!isOperationalNotice(m) || m.parts.some((part) => part.type === 'card')) continue;
+        let ids = byTopic.get(m.topicId);
+        if (!ids) {
+          ids = [];
+          byTopic.set(m.topicId, ids);
+        }
+        ids.push(m.id);
+      }
+      if (!byTopic.size) return new Set();
+      const result = new Set<string>();
+      for (const [topicId, ids] of byTopic) {
+        const active = new Set<string>();
+        if (recipientId !== undefined) {
+          const live = running.get(key(topicId, recipientId));
+          if (live) for (const id of live.read) active.add(id);
+        } else {
+          for (const live of running.values()) {
+            if (live.topicId !== topicId) continue;
+            for (const id of live.read) active.add(id);
+          }
+        }
+        const remaining = ids.filter((id) => !active.has(id));
+        if (!remaining.length) continue;
+        const json = JSON.stringify(remaining);
+        const unreadRows = (recipientId !== undefined
+          ? unreadForMemberInTopic.all(topicId, recipientId, json)
+          : unreadInTopic.all(topicId, json)) as { id: string }[];
+        const unread = new Set(unreadRows.map((row) => row.id));
+        const readOnly = remaining.filter((id) => !unread.has(id));
+        if (!readOnly.length) continue;
+        const claimed = messages.claimedIds(topicId, readOnly, scope);
+        for (const id of readOnly) {
+          if (!claimed.has(id)) result.add(id);
+        }
+      }
+      return result;
+    };
+    const withSilentHandled: A2A['withSilentHandled'] = (items, viewerId) => {
+      const silent = silentlyHandledIds(items, viewerId);
+      if (!silent.size) return items;
+      return items.map((message) => silent.has(message.id) ? { ...message, silentHandled: true as const } : message);
     };
     /** An empty message whose only payload is outgoing cross-topic references. */
     const isPureOutgoingReceipt = (m: Message) => !m.content.trim() && !m.attachments.length
@@ -1495,10 +1573,14 @@ export const a2aPlugin: Plugin = {
       }
       const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
       if (outcome === 'failed') logFailed(turn);
+      const silentHandled = discard && !target && live.read.length
+        ? [...silentlyHandledIds(live.read.map((id) => messages.stored(id)).filter((m): m is Message => !!m && visibleTo(m.visibility, OWNER_ID)), OWNER_ID)]
+        : [];
       const event = {
         turn,
         ...(message ? { message: withReplyModels(messagesOut(messages, [message]))[0]! } : {}),
         ...(discard ? { discardedReplyId: live.messageId } : {}),
+        ...(silentHandled.length ? { silentHandled } : {}),
       };
       pushTurn(live, 'turn.ended', event);
       const settlement = settling.get(k)!;
@@ -1592,8 +1674,10 @@ export const a2aPlugin: Plugin = {
     /** A session opening here also gets the recent history of the same floor from before what the member was last given. */
     const openingContext = (topicId: string, memberId: string, before: number, floor: string | null, visibility: Message['visibility'],
       excludeIds: ReadonlySet<string>, usedSlots: number, usedChars: number, reservedHead?: Message): Pick<TurnInit, 'recent' | 'earlier'> & { omitted?: Message[] } => {
-      const candidates = messages.floorBefore(topicId, before, memberId, floor, visibility)
+      const visible = messages.floorBefore(topicId, before, memberId, floor, visibility)
         .filter((m) => visibleInTurn(m.visibility, memberId, visibility) && !excludeIds.has(m.id) && !isFilteredBystander(m, memberId));
+      const silent = floor === null ? silentlyHandledIds(visible, { memberId, visibility }) : undefined;
+      const candidates = silent?.size ? visible.filter((m) => !silent.has(m.id)) : visible;
       const slotRoom = Math.max(0, config.get<number>('settings', 'a2a.recent') - usedSlots);
       const charRoom = Math.max(0, BACKGROUND_BUDGET - usedChars);
       const recent: Message[] = [];
@@ -2139,7 +2223,7 @@ export const a2aPlugin: Plugin = {
         : messages.forMember(from.id).get(replyTo)
           ?? ((live?.read.includes(replyTo) || live?.[independent].claimed.has(replyTo)) ? messages.stored(replyTo) : undefined));
       const hasCard = Boolean(parts?.some((part) => part.type === 'card'));
-      const conversational = from.kind === 'member' && (sender?.kind === 'person' || sender?.kind === 'agent' || (plugin && members.acceptsDelivery(from.id)));
+      const conversational = isConversationalSender(from);
       const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
       if (replyTo !== undefined && answered?.topicId !== topicId) throw new Error(`这个主题里没有这条消息：${replyTo}`);
       const floor = quote ? undefined : answered ? floorOf(answered) : thread;
@@ -2473,12 +2557,11 @@ export const a2aPlugin: Plugin = {
       markRead(topicId, memberId, messageId) {
         const live = running.get(key(topicId, memberId));
         if (live?.followUpOf) return 0;
-        let count = 0;
+        let taken: string[] = [];
         store.tx(() => {
           const ids = messageId === undefined ? waiting(topicId, memberId).map((m) => m.id)
             : typeof messageId === 'string' ? [messageId] : messageId;
-          const taken = read(memberId, ids);
-          count = taken.length;
+          taken = read(memberId, ids);
           if (messageId === undefined) setCursor(topicId, memberId, messages.lastSeq(topicId));
           if (live) {
             const visibility = live[replyVisibility];
@@ -2492,8 +2575,11 @@ export const a2aPlugin: Plugin = {
             alsoRead(live, sameFloor);
           }
         });
-        channelUpdated(topicId);
-        return count;
+        const silentHandled = taken.length
+          ? [...silentlyHandledIds(taken.map((id) => messages.stored(id)).filter((m): m is Message => !!m && visibleTo(m.visibility, OWNER_ID)), OWNER_ID)]
+          : [];
+        channelUpdated(topicId, silentHandled);
+        return taken.length;
       },
       markCovered(topicId, memberId, floor, shown) {
         const live = running.get(key(topicId, memberId));
@@ -2533,6 +2619,7 @@ export const a2aPlugin: Plugin = {
         return { deferred: ids, remaining: live.read.length };
       },
       withReplyModels,
+      withSilentHandled,
       withReplyDetail,
       turns(topicId, opts = {}) {
         const { memberId = null, turnId = null, sessionId, withoutSession, limit = 50, summary = false } = typeof opts === 'number' ? { limit: opts } : opts;
@@ -2635,7 +2722,7 @@ export const a2aPlugin: Plugin = {
           unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
-            messages: withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))).map((message) => summary ? messagePreview(message) : message),
+            messages: withSilentHandled(withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))), memberId).map((message) => summary ? messagePreview(message) : message),
             through: messages.lastSeq(topic.id),
             turns: visibleTurns(a2a.turns(topic.id, { summary }), memberId, summary),
           }),

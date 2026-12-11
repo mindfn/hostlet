@@ -1271,6 +1271,7 @@
      "subagentPrefix": "子代理 · ",
      "unfinished": "没完成",
      "retriedSummary": "{0} · {1}{2} · 已重试",
+     "silentSummary": "{0} · 已读无回复{1}",
      "retryQueued": "{0} · 重试已排队，成员空闲或宿主恢复后自动开始",
      "retryWaitingOn": "查看进行中的回复",
      "received": "收到",
@@ -2831,6 +2832,7 @@
      "subagentPrefix": "Subagent · ",
      "unfinished": "Incomplete",
      "retriedSummary": "{0} · {1}{2} · Retried",
+     "silentSummary": "{0} · Read, no reply{1}",
      "retryQueued": "{0} · Retry queued. It starts when the member is free or the host resumes.",
      "retryWaitingOn": "View active reply",
      "received": "Input",
@@ -8356,6 +8358,22 @@
         }
        }
       ]
+     },
+     {
+      "type": "toolbar",
+      "when": "@expandedSilent",
+      "items": [
+       {
+        "type": "button",
+        "variant": "meta",
+        "label": "t:hl.pdl.s120",
+        "expanded": true,
+        "act": "hlSilentToggle",
+        "args": {
+         "mid": "@mid"
+        }
+       }
+      ]
      }
     ],
     "quote": {
@@ -8414,6 +8432,27 @@
       "tone": "warn",
       "text": "@modelWarning",
       "when": "@modelWarning"
+     }
+    ]
+   },
+   "chat.node/silent": {
+    "frame": "plain",
+    "nested": "@inFloor",
+    "body": [
+     {
+      "type": "toolbar",
+      "items": [
+       {
+        "type": "button",
+        "variant": "meta",
+        "label": "@summary",
+        "expanded": false,
+        "act": "hlSilentToggle",
+        "args": {
+         "mid": "@mid"
+        }
+       }
+      ]
      }
     ]
    },
