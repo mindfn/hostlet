@@ -287,7 +287,7 @@ test('a choice card of a member: what can be answered follows the card, and the 
   await t.close();
 });
 
-test('ask_choice sends a card on the main line linked to its source floor and returns before it is answered', async (test) => {
+test('ask_choice follows its floor turn by default and allows replyTo null/empty to land on main line with source floor link', async (test) => {
   const t = await testHost();
   const { a, topic, cards, idle, card } = setup(t);
   // The tool, called as the member's client would: at the address and with the headers the host hands over.
@@ -306,16 +306,22 @@ test('ask_choice sends a card on the main line linked to its source floor and re
   const [message] = cards.pending({ topicId: topic.id });
   assert.deepEqual([sent.isError, sent.text], [false, `卡发出去了（${message!.id}）。答了之后这张卡会带着答复交回给你，不用等。`]);
   assert.deepEqual([message!.from, message!.to, card(message).kind, card(message).multi, card(message).options], [{ kind: 'member', id: a.id }, ['owner'], 'choice', true, [{ label: 'A', detail: '快', id: '1' }, { label: 'B', id: '2' }]]);
-  assert.deepEqual([message!.thread, message!.replyTo, message!.threadable], [null, null, true]);
-  assert.deepEqual(message!.parts[1], {
+  assert.deepEqual([message!.thread, message!.replyTo, message!.threadable], [root.id, null, true]);
+  // Explicit replyTo: null forces main line and keeps a source-floor capsule.
+  const mainSent = await tool('ask_choice', { title: '另一个主线决定', options: [{ label: 'X' }, { label: 'Y' }], replyTo: null });
+  assert.equal(mainSent.isError, false);
+  const mainCard = cards.pending({ topicId: topic.id }).find((m) => m.id !== message!.id)!;
+  assert.deepEqual([mainCard.thread, mainCard.replyTo, mainCard.threadable], [null, null, true]);
+  assert.deepEqual(mainCard.parts[1], {
     type: 'reference', dir: 'in', address: `chat-${topic.id}/${root.id}`, title: '@ann 选个做法 !say N…',
   });
+  cards.close(mainCard.id, '清理主线测试卡');
   resume();
   await until(idle, 'the originating turn to finish');
   cards.answer(message!.id, 'owner', { rev: 0, picked: ['2'] });
-  await until(() => t.messages.page(topic.id).length === 3 && idle(), 'ann to read the answer');
+  await until(() => t.messages.page(topic.id).length === 4 && idle(), 'ann to read the answer');
   const reply = t.messages.page(topic.id).at(-1)!;
-  assert.deepEqual([reply.thread, reply.replyTo], [message!.id, message!.id]);
+  assert.deepEqual([reply.thread, reply.replyTo], [root.id, message!.id]);
   await t.close();
 });
 
@@ -558,4 +564,36 @@ test('cards pushes per-connection snapshots on push.connected, clears on disable
   assert.deepEqual((await first())?.map((m) => m.id), [pending.id]);
   assert.deepEqual((await second())?.map((m) => m.id), [pending.id]);
   assert.deepEqual((await whileDisabled())?.map((m) => m.id), [pending.id]);
+});
+
+test('host_invoke approval cards follow their floor turn by default and allow replyTo null to land on main line', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { a, topic, cards, idle } = setup(t);
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(a.id)! })).flat();
+  const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
+  const tool = async (name: string, args: unknown) => {
+    const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }) });
+    const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    return { text: result.content[0]!.text, isError: result.isError === true };
+  };
+  const resume = pauseTurnInput(t);
+  ctx.after(resume);
+  const root = t.say(topic.id, `${mention('ann')} 申请修改配置\n!say NO_REPLY`).message;
+  const inFloor = await tool('host_invoke', {
+    name: 'host.config_set', args: { scope: 'settings', updates: { 'a2a.maxDepth': '5' } }, why: '调整接力上限',
+  });
+  assert.equal(inFloor.isError, false, inFloor.text);
+  const floorCard = cards.pending({ topicId: topic.id })[0]!;
+  assert.deepEqual([floorCard.thread, floorCard.threadable], [root.id, true]);
+
+  const onMain = await tool('host_invoke', {
+    name: 'host.config_set', args: { scope: 'settings', updates: { 'a2a.maxDepth': '6' } }, why: '另一件事改配置', replyTo: null,
+  });
+  assert.equal(onMain.isError, false, onMain.text);
+  const mainCard = cards.pending({ topicId: topic.id }).find((m) => m.id !== floorCard.id)!;
+  assert.deepEqual([mainCard.thread, mainCard.threadable], [null, true]);
+  assert.ok(mainCard.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
+  resume();
+  await until(idle, 'turn to finish');
 });

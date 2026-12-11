@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { Events } from '../src/runtime/runtime.ts';
 import { JobHistory } from '../src/plugins/background/history.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
-import { testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { mention, pauseTurnInput, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type JobRow = {
@@ -1527,4 +1527,43 @@ test('watch validation rejects services and readiness probes', async () => {
   assert.match((await ready.json()).error, /就绪探测只适用于常驻服务/);
   assert.deepEqual(await jobs(t, topic.id, true), []);
   await t.close();
+});
+
+test('job_start from a floor turn lands on main line with source floor link by default and honors explicit replyTo', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'job_start floor routing' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const background = t.host.runtime.get('background');
+  const resume = pauseTurnInput(t);
+  ctx.after(resume);
+  const root = t.say(topic.id, `${mention('ann')} 跑个后台命令\n!say NO_REPLY`).message;
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: t.members.get(ann.id)! })).flat();
+  const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
+  const callJobStart = async (args: Record<string, unknown>) => {
+    const res = await fetch(url!, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'job_start', arguments: args } }),
+    });
+    const { result } = (await res.json()) as { result: { content: { text: string }[]; isError?: boolean } };
+    assert.notEqual(result.isError, true, result.content[0]?.text);
+    return result.content[0]!.text.match(/job_[a-z0-9]+/)![0];
+  };
+
+  // Default: lands on main line with source floor capsule, and preserves the capsule after completion revision.
+  const defaultId = await callJobStart({ command: 'echo main-ok', note: '默认落主线' });
+  assert.equal(background.running(topic.id).some((item) => item.memberId === ann.id && item.thread === root.id), true);
+  // Explicit replyTo: lands inside the requested floor.
+  const floorId = await callJobStart({ command: 'echo floor-ok', note: '显式进楼', replyTo: root.id });
+  resume();
+  await until(() => !background.get(defaultId) && !background.get(floorId), 'both jobs to finish');
+  const history = await jobs(t, topic.id, true);
+  const defaultCard = t.messages.get(history.find((row) => row.id === defaultId)!.messageId!)!;
+  assert.deepEqual([defaultCard.thread, defaultCard.replyTo, defaultCard.threadable], [null, null, false]);
+  assert.ok(defaultCard.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
+  assert.match(defaultCard.content, /main-ok/);
+
+  const floorCard = t.messages.get(history.find((row) => row.id === floorId)!.messageId!)!;
+  assert.deepEqual([floorCard.thread, floorCard.replyTo, floorCard.threadable], [root.id, root.id, false]);
+  assert.match(floorCard.content, /floor-ok/);
 });

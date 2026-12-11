@@ -954,7 +954,8 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   assert.equal(overdue.waitingOn, undefined);
   const [nudge] = nudges();
   assert.ok(nudge);
-  assert.equal(nudge.thread, root);
+  assert.equal(nudge.thread, null);
+  assert.ok(nudge.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === address.message(work.id, root)));
   assert.deepEqual(nudge.to, [pat.id]);
   assert.match(nudge.content, /@pat.*#plans\/plan_.*\n待复核合入/);
   assert.equal(overdue.reminder, address.message(work.id, nudge.id));
@@ -1063,7 +1064,8 @@ test('declared review reminders stay with the actual request and its audience, i
   await Promise.resolve();
   const [nudge] = seen(pat.id);
   assert.ok(nudge);
-  assert.deepEqual([nudge.thread, nudge.to, nudge.visibility], [floor.id, [pat.id], visibility]);
+  assert.deepEqual([nudge.thread, nudge.to, nudge.visibility], [null, [pat.id], visibility]);
+  assert.ok(nudge.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === address.message(review.id, floor.id)));
   assert.ok(nudge.content.includes('11c272f') && nudge.content.includes('](#' + where + ')'));
   assert.deepEqual(seen('owner'), []);
   assert.deepEqual(seen(third.id), []);
@@ -1377,7 +1379,8 @@ test('owner waits use one aggregate card, while a stalled assignment reminds its
   assert.equal(cards()[0]!.open, 'plans/attention');
   assert.equal(nudges().length, 1);
   assert.deepEqual(nudges()[0]!.to, [ann.id]);
-  assert.equal(nudges()[0]!.thread, idle.jump.url.split('/')[1]);
+  assert.equal(nudges()[0]!.thread, null);
+  assert.ok(nudges()[0]!.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === idle.jump.url));
   assert.match(nudges()[0]!.content, /无人推进/);
   assert.equal(body.find((p: Plan) => p.id === idle.id).activity.kind, 'stalled');
   mock.timers.tick(60_000);
@@ -1709,7 +1712,8 @@ test('the closeout card carries the statement, returns work to the assignee and 
   await until(() => pending().length === 1, 'the closeout card');
   const first = currentCard();
   assert.deepEqual(first.message.to, ['owner']);
-  assert.equal(first.message.thread, handoff.body.jump.url.split('/')[1]);
+  assert.equal(first.message.thread, null);
+  assert.ok(first.message.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === handoff.body.jump.url));
   assert.match(first.part.body!, /打开验收声明/);
   assert.ok(decodeURIComponent(first.part.body!).includes(statement));
   assert.equal(first.part.items?.[0]?.title, 'shows the assignee');

@@ -65,6 +65,8 @@ export interface Caller {
   topicId?: string;
   /** Why this member is asking for the operation. */
   why?: string;
+  /** Optional floor destination override passed by a member tool call (`""` or `null` means main line). */
+  replyTo?: string | null;
   /** The person who approved this step. Set by the approval handler. */
   approved?: string;
   /** The source card of the approved step, when it came from an approval card. */

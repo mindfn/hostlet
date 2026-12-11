@@ -201,8 +201,11 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.equal((await board()).assignee, pat.id);
   const sent = t.messages.page(b.id).find((message) => message.content.includes('请从原楼接手') && message.to.includes(pat.id))!;
   assert.ok(sent);
+  assert.equal(sent.from.id, 'member-health');
   assert.deepEqual(sent.to, [pat.id]);
-  assert.equal(sent.thread, originalFloor.id);
+  assert.equal(sent.thread, null);
+  assert.equal(sent.threadable, false);
+  assert.ok(sent.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${b.id}/${originalFloor.id}`));
   assert.match(sent.content, new RegExp(originalFloor.id));
   assert.equal(healthCard(t, ann), undefined);
   const repeated = await api<{ handed: string[]; skipped: { replyId: string; reason: string }[] }>(t, 'POST', workPath(ann) + '/handoff', request);
@@ -428,9 +431,15 @@ test('handoff with pause leaves no pause message on handed work and routes the r
   assert.equal(t.messages.page(handedTopic.id).some((message) => message.content.includes('Ann 已暂停')), false);
   const pauseMessage = t.messages.page(remainingTopic.id).find((message) => message.content.includes('Ann 已暂停'))!;
   assert.ok(pauseMessage);
+  assert.equal(pauseMessage.from.id, 'member-health');
   assert.deepEqual(pauseMessage.to, [next.id]);
-  assert.equal(pauseMessage.thread, remainingFloor.id);
+  assert.equal(pauseMessage.thread, null);
+  assert.equal(pauseMessage.threadable, false);
+  assert.ok(pauseMessage.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${remainingTopic.id}/${remainingFloor.id}`));
   assert.match(pauseMessage.content, /plan_set/);
+  // Replying to a member-health notice stays on the main line rather than opening a floor under it.
+  const followUp = t.a2a.send({ topicId: remainingTopic.id, from: { kind: 'member', id: next.id }, content: '我来接手', replyTo: pauseMessage.id }).message;
+  assert.equal(followUp.thread, null);
 });
 
 test('a stale handoff with pause cannot disable the member or cancel a queued retry', async (ctx) => {
@@ -519,7 +528,8 @@ test('pause handoffs split visibility so restricted sources stay restricted', as
   assert.match(result.feedback, /没有成员接手/);
 
   const handoffs = (reader: Pick<typeof t.messages, 'page'>) => reader.page(topic.id, { limit: 100 }).filter((message) =>
-    message.from.id === owner.id && message.thread === floor.id && message.content.includes('已暂停'));
+    message.from.id === 'member-health' && message.thread === null && message.content.includes('已暂停')
+    && message.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${floor.id}`));
   const visibleToPat = handoffs(t.messages.forMember(pat.id));
   assert.equal(visibleToPat.length, 1);
   assert.equal(visibleToPat[0]!.visibility, 'all');

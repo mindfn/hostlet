@@ -1,9 +1,9 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, addressLink, cleanExternalText, errorText, HttpError, log, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
+  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
 } from 'hostlet/sdk';
-import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Plugin } from 'hostlet/sdk';
+import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Message, Part, Plugin } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
 import { MAX_READY_SECONDS, serviceReadiness, watchReadiness, type ReadinessInput } from './readiness.ts';
 
@@ -183,10 +183,25 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const message = messages.get(messageId, { includeDeleted: true });
         return message?.topicId === topicId && message.deletedAt === undefined;
       };
-      const jobChatTarget = ({ topicId, startedMessageId, thread }: Pick<JobStart, 'topicId' | 'startedMessageId' | 'thread'>) =>
+      const floorExcerpt = (message?: Message) => {
+        const clean = message ? messageGist(message).replace(/\s+/g, ' ') : '';
+        const chars = [...clean];
+        return chars.length > 16 ? `${chars.slice(0, 16).join('')}…` : clean || '原楼';
+      };
+      const sourceFloorParts = (topicId: string, fromThread?: string): Part[] => {
+        if (!fromThread) return [];
+        const head = messages.stored(fromThread, { includeDeleted: true });
+        if (head?.topicId !== topicId || head.thread !== null) return [];
+        return [{
+          type: 'reference', dir: 'in', address: address.message(topicId, fromThread),
+          title: floorExcerpt(head.deletedAt === undefined ? head : undefined),
+        }];
+      };
+      const jobChatTarget = ({ topicId, startedMessageId, thread, fromThread }: Pick<JobStart, 'topicId' | 'startedMessageId' | 'thread' | 'fromThread'>) =>
         visibleMessage(topicId, startedMessageId) ? startedMessageId
           : visibleMessage(topicId, thread) ? thread
-            : undefined;
+            : visibleMessage(topicId, fromThread) ? fromThread
+              : undefined;
       const runningView = ({ child, output: _output, stopped: _stopped, cancelReadiness: _cancel, timer: _timer, deadline: _deadline, ...record }: LiveJob) => {
         const target = record.messageId ? visibleMessage(record.topicId, record.messageId) && record.messageId : jobChatTarget(record);
         return {
@@ -227,13 +242,20 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         if (original && original.deletedAt === undefined && topic) {
           const live = topic.archivedAt === null && topic.deletedAt === null;
           const tell = live && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
-          return messages.revise(original.id, { content: cleanExternalText(content), parts: [], tell }).id;
+          const keptRefs = original.parts.filter((part) => part.type === 'reference' && part.dir === 'in');
+          const parts = keptRefs.length ? keptRefs : (!job.thread ? sourceFloorParts(job.topicId, job.fromThread) : []);
+          return messages.revise(original.id, { content: cleanExternalText(content), parts, tell }).id;
         }
-        const source = triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
+        const source = job.replyTo
+          ? triggerMessage(job.topicId, job.replyTo)
+          : job.fromThread && !job.thread ? undefined : triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
         // The source can be moved after launch. A replacement still belongs to the original floor.
         const replyTo = source && (!job.thread || source.thread === job.thread || source.id === job.thread) ? source.id : undefined;
-        return a2a.send({ from: notifier.sender, topicId: job.topicId, targets: [job.memberId], thread: job.thread,
-          replyTo, quote: !!replyTo && !job.thread, content }).message.id;
+        return a2a.send({
+          from: notifier.sender, topicId: job.topicId, targets: [job.memberId],
+          ...(job.thread ? { thread: job.thread } : job.fromThread ? { fromThread: job.fromThread } : {}),
+          replyTo, quote: !!replyTo && !job.thread, content,
+        }).message.id;
       };
 
       const forget = ({ jobId }: OpenJob) => {
@@ -447,7 +469,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       };
 
       const background = {
-        start({ topicId, memberId, command, note = '', thread, startedMessageId, startedBy, checkEvery, timeout, service, watch, ...probeInput }: StartInput) {
+        start({ topicId, memberId, command, note = '', thread, fromThread, replyTo: explicitReplyTo, startedMessageId, startedBy, checkEvery, timeout, service, watch, ...probeInput }: StartInput) {
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
           if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
@@ -458,6 +480,10 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           if (thread) {
             const head = messages.stored(thread, { includeDeleted: true });
             if (head?.topicId !== topicId || head.thread !== null) throw new HttpError(400, `这个主题里没有这栋楼：${thread}`);
+          }
+          if (fromThread) {
+            const head = messages.stored(fromThread, { includeDeleted: true });
+            if (head?.topicId !== topicId || head.thread !== null) throw new HttpError(400, `这个主题里没有这栋楼：${fromThread}`);
           }
           const readiness = serviceReadiness(service, probeInput);
           if (watch && service) throw new HttpError(400, '外部等待不能与 service 同传');
@@ -478,6 +504,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             ...(readiness ? { readyTimeout: readiness.seconds } : {}),
             ...(startedBy ? { startedBy } : {}),
             ...(thread ? { thread } : {}),
+            ...(!thread && fromThread ? { fromThread } : {}),
+            ...(explicitReplyTo ? { replyTo: explicitReplyTo } : {}),
             ...(startedMessageId ? { startedMessageId } : {}),
           };
           const history = historyFor(topic.dir);
@@ -494,8 +522,11 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             const state = readiness ? '常驻服务启动中' : job.service ? '常驻服务运行中'
               : job.watch ? `外部等待中（每 ${checkMinutes(job)} 分钟探测）` : '后台命令运行中';
             const content = cardText(record, commandLine(state, commandSummary(command)));
-            const replyTo = triggerMessage(topicId, startedMessageId)?.id;
-            messages.publish({ topicId, from: notifier.sender, to: [], thread, threadable: false, replyTo, content: cleanExternalText(content) }, (message) => {
+            const replyTo = explicitReplyTo
+              ? triggerMessage(topicId, explicitReplyTo)?.id
+              : (!thread && fromThread ? undefined : triggerMessage(topicId, startedMessageId)?.id);
+            const parts = !thread ? sourceFloorParts(topicId, fromThread) : [];
+            messages.publish({ topicId, from: notifier.sender, to: [], thread, threadable: false, replyTo, parts, content: cleanExternalText(content) }, (message) => {
               job.messageId = record.messageId = message.id;
               history.append(record);
               openJobs.set(job.id, open);
@@ -555,7 +586,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         },
         get: (id) => jobs.get(id),
         running: (topicId) => [...jobs.values()].filter((job) => job.topicId === topicId && !job.stopped)
-          .map(({ memberId, thread, startedAt }) => ({ memberId, thread, startedAt })),
+          .map(({ memberId, thread, fromThread, startedAt }) => ({ memberId, thread: thread ?? fromThread, startedAt })),
       } satisfies Background;
       ctx.provide('background', background);
       const stop = (job: LiveJob) => {
@@ -575,12 +606,13 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       });
 
       ctx.effect(entry.op({
-        name: 'instances.job_start', about: '在主题目录启动耗时后台命令、常驻服务或外部等待。启动后可直接结束本轮，宿主会在任务结束、外部条件满足或超时停止时通知指定成员。配置了启动就绪探测的服务在就绪时也会通知。CLI 自带的后台任务无法通知主题。',
+        name: 'instances.job_start', about: '在主题目录启动耗时后台命令、常驻服务或外部等待。启动后可直接结束本轮，宿主会在任务结束、外部条件满足或超时停止时通知指定成员。配置了启动就绪探测的服务在就绪时也会通知。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。CLI 自带的后台任务无法通知主题。',
         input: object({
           topicId: { type: 'string', description: '命令运行的主题编号' },
           memberId: { type: 'string', member: true, description: '接收就绪及终态通知的成员，省略时通知调用者' },
           command: { type: 'string' },
           note: { type: 'string', description: '随完成消息附上的备注' },
+          replyTo: { type: 'string', description: 'replyTo 决定放在哪个楼（msg_…），省略时按默认（落主线，楼内发起时挂来源楼胶囊）' },
           checkEvery: { type: 'number', minimum: 1, description: '检查间隔（分钟），省略时沿用插件配置' },
           timeout: { type: 'number', minimum: 0, description: '超时上限（分钟），0 为不限，省略时沿用插件配置' },
           service: { type: 'boolean', description: '托管常驻服务，可声明启动就绪探测，不阻塞宿主重启，不能与 checkEvery 或 timeout 同传' },
@@ -591,11 +623,22 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         }, ['topicId', 'command']),
         http: ['POST', '/api/jobs'], topic: 'topicId', agent: true,
         tool: { server: JOB_SERVER, name: 'job_start', plugin: ctx.name, eager: true },
-        run({ topicId, memberId, ...options }, { member }) {
+        run({ topicId, memberId, replyTo, ...options }, { member }) {
           const live = member && a2a.live(topicId).find((turn) => turn.memberId === member.id);
+          const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
+          let targetReply: string | undefined;
+          let targetThread: string | undefined;
+          if (explicitReply) {
+            if (!member) throw new HttpError(400, '只有成员在回合内调用 job_start 时才能指定 replyTo');
+            const answered = messages.forMember(member.id).get(explicitReply);
+            if (!answered || answered.topicId !== topicId) throw new HttpError(400, `这个主题里没有这条消息：${explicitReply}`);
+            targetReply = answered.id;
+            targetThread = answered.thread ?? ((answered.threadable ?? answered.from.kind === 'member') ? answered.id : undefined);
+          }
           const id = background.start({
             ...options, topicId, memberId: memberId ?? member?.id ?? OWNER_ID, startedBy: member?.id ?? OWNER_ID,
-            ...(live?.thread ? { thread: live.thread } : {}),
+            ...(targetThread ? { thread: targetThread } : !explicitReply && live?.thread ? { fromThread: live.thread } : {}),
+            ...(targetReply ? { replyTo: targetReply } : {}),
             ...(live?.messageId ? { startedMessageId: live.messageId } : {}),
           });
           return {

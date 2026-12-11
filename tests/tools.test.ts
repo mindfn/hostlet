@@ -204,7 +204,7 @@ test('the member tools refuse a2a.retry', async () => {
   await t.close();
 });
 
-test('a background job outlives the turn and wakes the member in the floor that started it', async (test) => {
+test('a background job outlives the turn and wakes the member on the main line linked to its source floor', async (test) => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
@@ -224,7 +224,8 @@ const timer = setInterval(() => {
   const started = await client.tool('hostlet', 'job_start', { command, note: '然后汇报' });
   assert.match(started.text, /已启动/);
   const positioned = t.messages.page(topic.id).find((message) => message.from.id === 'background')!;
-  assert.equal(positioned.replyTo, root.id);
+  assert.deepEqual([positioned.thread, positioned.replyTo], [null, null]);
+  assert.ok(positioned.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
   assert.deepEqual(positioned.to, []);
   assert.match(positioned.content, /^@ann 触发了后台命令\n\n备注：然后汇报\n\n后台命令运行中/);
   assert.equal(JSON.parse((await client.tool('hostlet', 'host_invoke', { name: 'instances.jobs' })).text).length, 1);
@@ -234,11 +235,12 @@ const timer = setInterval(() => {
   await until(() => t.history(topic.id).length === 3 && t.a2a.live(topic.id).length === 0, 'the result and the reply to it');
   const [, result, reply] = t.messages.page(topic.id);
   assert.equal(result!.id, positioned.id);
-  assert.equal(result!.replyTo, root.id);
+  assert.equal(result!.replyTo, null);
+  assert.ok(result!.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
   assert.match(result!.content, /后台任务结束.*退出码 0/);
   assert.match(result!.content, /输出（末尾部分）：\n```\njob-output/);
   assert.match(result!.content, /然后汇报/);
-  assert.deepEqual([result!.thread, result!.to, reply!.thread, reply!.replyTo], [root.id, [ann.id], root.id, result!.id]);
+  assert.deepEqual([result!.thread, result!.to, reply!.thread, reply!.replyTo], [null, [ann.id], null, result!.id]);
   await t.close();
 });
 

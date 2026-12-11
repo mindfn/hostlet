@@ -32,7 +32,7 @@ interface Observation {
   waitDue?: true;
 }
 
-type ReminderPlace = { topicId: string; thread?: string; visibility?: Message['visibility'] };
+type ReminderPlace = { topicId: string; fromThread?: string; visibility?: Message['visibility'] };
 export type Reminder = ReminderPlace & { targets: string[]; content: string };
 type MessageHead = Pick<Message, 'id' | 'seq' | 'from' | 'to' | 'replyTo' | 'thread' | 'content' | 'status' | 'createdAt'>;
 type PlanAnswer = Pick<Message, 'topicId' | 'id' | 'from' | 'createdAt'>;
@@ -118,7 +118,7 @@ export function reminderPlace(runtime: Ctx['runtime'], plan: Plan, recipient: st
   const scopes = [assignmentMessage.visibility, head.visibility, source.visibility];
   if (plan.at !== source.topicId) scopes.push(topicAudience(runtime, plan.at), topicAudience(runtime, source.topicId));
   const visibility = sharedVisibility(scopes);
-  return { topicId: source.topicId, thread: head.id, ...(visibility && { visibility }) };
+  return { topicId: source.topicId, fromThread: head.id, ...(visibility && { visibility }) };
 }
 
 export function planNudge(runtime: Ctx['runtime'], plan: Plan, recipient: { id: string; handle: string }, why: string, place: ReminderPlace): Reminder {
@@ -258,13 +258,13 @@ export function planProgress(
       && head.from.kind === 'member' && speaker(head.from.id)
       && head.status !== 'failed' && head.status !== 'canceled'
       && (!reminderId || head.replyTo !== reminderId || head.to.some(known))
-      && (on(head) || unanchored(head.createdAt, head.from.id)));
+      && (on(head) || (reminderId !== undefined && head.replyTo === reminderId) || unanchored(head.createdAt, head.from.id)));
     if (!last || last.id === anchor || last.from.id !== assignee || !last.content.trim()) return undefined;
     const named = last.to.find(known);
     // A plain reply to the assignment records progress. An addressed reply can still pass the work on.
     const answered = !named && last.replyTo && last.replyTo !== anchor ? getMessage(last.replyTo) : undefined;
     const memberId = named ?? (answered?.from.kind === 'member' && known(answered.from.id) ? answered.from.id : undefined);
-    return memberId ? { memberId, since: last.createdAt, named: !!named } : undefined;
+    return memberId ? { memberId, since: last.createdAt, named: !!named, messageId: last.id } : undefined;
   };
   const readTopic = (id: string) => ({
     live: a2a.live(id), unread: a2a.unread(id), jobs: background?.running(id) ?? [],
@@ -345,7 +345,7 @@ export function planProgress(
       const receipt = plan.reminder?.split('/')[1];
       const inReminder = (message: Pick<MessageHead, 'replyTo' | 'thread'>) =>
         receipt !== undefined && (message.replyTo === receipt || message.thread === receipt)
-        || askedId !== undefined && (message.replyTo === askedId || message.thread === place?.thread);
+        || askedId !== undefined && (message.replyTo === askedId || message.thread === place?.fromThread);
       // Sequences belong to a topic. A declaration made elsewhere keeps that topic's watermark as well.
       const after = askedTopic === topic.id ? waiting.after : waiting.requestAfter;
       const answers = (head: MessageHead) => head.from.kind === 'member' && head.from.id === waiting.on
@@ -357,13 +357,13 @@ export function planProgress(
       // A refused cross-topic tool send can have its addressed receipt in a different destination floor.
       const sent = place && receipt ? runtime.get('messages').forMember(reader).get(receipt) : undefined;
       if (sent && sent.seq !== null && sent.to.includes(waiting.on) && a2a.worksIn(sent.topicId, reader)
-        && (sent.topicId !== askedTopic || sent.thread !== place?.thread)) {
+        && (sent.topicId !== askedTopic || sent.thread !== place?.fromThread)) {
         const answer = headsOf(sent.topicId, reader).find((head) => head.seq !== null && head.seq > sent.seq! && answers(head)
           && (head.replyTo === sent.id || head.thread === sent.id || !!sent.thread && head.thread === sent.thread && planRefs(head.content).includes(plan.id)));
         if (answer) return { signals, answered: { ...answer, topicId: sent.topicId } };
       }
       const reviewing = (id?: string | null) => {
-        if (!askedId && related(id) || (id && (id === receipt || id === askedId || id === place?.thread))) return true;
+        if (!askedId && related(id) || (id && (id === receipt || id === askedId || id === place?.fromThread))) return true;
         const message = id && (receipt || askedId) ? runtime.get('messages').forMember(reader).get(id) : undefined;
         return !!message && inReminder(message);
       };
@@ -459,9 +459,9 @@ export function planProgress(
       return { signals: state };
     }
     if (inferred) {
-      const { memberId } = inferred;
-      if (facts.live.some((turn) => turn.memberId === memberId && readsPlan(turn))) return advancing('turn');
-      if (facts.unread.some((item) => item.memberId === memberId && related(item.messageId))) {
+      const { memberId, messageId } = inferred;
+      if (facts.live.some((turn) => turn.memberId === memberId && (readsPlan(turn) || turn.replyTo === messageId || turn.read.includes(messageId)))) return advancing('turn');
+      if (facts.unread.some((item) => item.memberId === memberId && (related(item.messageId) || item.messageId === messageId))) {
         const queued = pending(inferred.since);
         if (queued) return queued;
       }

@@ -181,14 +181,15 @@ test('only public floors enter the three-row directory, including conversation r
   const middleActivity = f.send('one visible message', { replyTo: middle.id });
   f.send('private reply in a public floor', { thread: middle.id, visibility: [owner.id] });
   const main = f.send('ordinary activity on the main line');
+  const recentActivity = f.send('recent visible reply', { replyTo: recent.id });
   const noise = f.lab.messages.publish({ topicId: f.topic.id, from: system, content: 'addressed operational noise', to: [owner.id], thread: middle.id });
   const response = await fetch(`${f.lab.host.url}/api/schedule/remind`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ id: f.topic.id, content: 'public reminder', thread: recent.id, targets: [owner.id] }),
+    body: JSON.stringify({ id: f.topic.id, content: 'public reminder', fromThread: recent.id, targets: [owner.id] }),
   });
   assert.equal(response.status, 200);
-  const reminder = f.lab.messages.forMember(f.member.id).page(f.topic.id, { thread: recent.id }).at(-1)!;
-  assert.equal(reminder.content, 'public reminder');
+  const reminder = f.lab.messages.forMember(f.member.id).page(f.topic.id).find((m) => m.content === 'public reminder')!;
+  assert.equal(reminder.thread, null);
   const hidden = f.send('public message under an invisible head', { thread: secret.id });
   await nextTick();
   assert.equal(f.attempts.length, 1, 'cross-floor activity is not a wake-up');
@@ -196,8 +197,8 @@ test('only public floors enter the three-row directory, including conversation r
   const second = await f.next(2);
   const directory = block(second.text);
   assert.equal(directory.split('\n').filter((line) => line.startsWith('- ')).length, 3);
-  assert.ok(directory.includes(`#${recent.seq} (${recent.id}) · 定时提醒 · 1 条可见 · #${reminder.seq}`));
-  assert.ok(directory.includes(`主线 · ${f.lab.members.owner().name} · 1 条可见 · #${main.seq} · topic_read(after=${main.seq! - 1})`));
+  assert.ok(directory.includes(`主线 · ${f.lab.members.owner().name}、定时提醒 · 2 条可见 · #${main.seq}–#${reminder.seq} · topic_read(after=${main.seq! - 1})`));
+  assert.ok(directory.includes(`#${recent.seq} (${recent.id}) · ${f.lab.members.owner().name} · 1 条可见 · #${recentActivity.seq}`));
   assert.ok(directory.includes(`1 条可见 · #${middleActivity.seq} · topic_read(thread="${middle.id}", after=${middleActivity.seq! - 1})`));
   assert.ok(directory.includes(`另有 1 处活动省略，最早 #${earliest.seq}。全题可用 topic_read(after=${earliest.seq! - 1}) 回查。`));
   assert.ok(!directory.includes(secret.id));

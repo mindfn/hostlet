@@ -117,7 +117,9 @@ test('unplanned refusals return to the sender first and surface one owner inbox 
   const second = next('next attempt');
   await until(() => t.inbox('owner').length === 1, 'one owner decision');
   const entry = t.inbox('owner')[0]!;
-  assert.equal(t.messages.get(entry.messageId)!.thread, root.id);
+  const escalated = t.messages.get(entry.messageId)!;
+  assert.equal(escalated.thread, null);
+  assert.ok(escalated.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
   assert.ok(entry.content.includes(second.id));
   next('third attempt');
   await new Promise<void>((resolve) => setImmediate(resolve));
@@ -258,7 +260,8 @@ test('a human contact about other work returns the outstanding task to its assig
   assert.equal(t.a2a.claimBlockedHandoff(fact().id, { from: plugin.sender, viewerId: bob.id, memberId: pat.id }), undefined);
   const back = t.a2a.returnBlockedHandoff(fact().id, bob.id)!;
   const notice = t.messages.get(back.messageId)!;
-  assert.deepEqual([notice.to, notice.thread], [[ann.id], root.id]);
+  assert.deepEqual([notice.to, notice.thread], [[ann.id], null]);
+  assert.ok(notice.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
   assert.match(notice.content, /核对/);
   assert.deepEqual(t.inbox('owner'), []);
   assert.equal(t.messages.page(topic.id).filter((m) => m.to.includes(pat.id)).length, 1);

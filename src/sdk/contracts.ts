@@ -166,6 +166,8 @@ export interface JobStart {
   topicId: string;
   memberId: string;
   thread?: string;
+  fromThread?: string;
+  replyTo?: string;
   startedMessageId?: string;
   command: string;
   note: string;
@@ -185,7 +187,7 @@ export interface Job extends JobStart {
 }
 
 export interface Background {
-  start(input: { topicId: string; memberId: string; command: string; note?: string; thread?: string; startedMessageId?: string }): string;
+  start(input: { topicId: string; memberId: string; command: string; note?: string; thread?: string; fromThread?: string; replyTo?: string; startedMessageId?: string }): string;
   get(id: string): Job | undefined;
   running(topicId: string): Pick<JobStart, 'memberId' | 'thread' | 'startedAt'>[];
 }
@@ -230,7 +232,7 @@ export interface Answered {
  */
 export interface Cards {
   /** Put a card in a topic's channel, for the people it asks (the owner, when nobody is named). */
-  send(input: { topicId: string; from: Sender; card: NewCard; to?: string[]; replyTo?: string; inbox?: false }): Message;
+  send(input: { topicId: string; from: Sender; card: NewCard; to?: string[]; replyTo?: string | null; fromThread?: string; inbox?: false }): Message;
   /** Change what is asked (one more thing to approve, other words). Only while it waits for its answer. */
   update(id: string, patch: Partial<NewCard>): Message;
   /** Once it is answered: write on the card what was done about it. `tell`: hand the card to these members to read. */

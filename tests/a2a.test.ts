@@ -1529,3 +1529,41 @@ test('turn_end retryAt is validated once when the host persists the failed turn'
   assert.deepEqual(turns.map((turn) => turn.retryAt), [undefined, undefined, undefined, undefined, 1200]);
   await t.close();
 });
+
+test('external human connectors with receive open floors while non-receiving mechanical plugins stay on the main line', async () => {
+  let connector!: ReturnType<import('../src/core/members.ts').Members['register']>;
+  let notifier!: ReturnType<import('../src/core/members.ts').Members['register']>;
+  const plugin: import('../src/runtime/runtime.ts').Plugin = {
+    name: 'connector-vs-notifier',
+    needs: ['members'],
+    start(ctx) {
+      connector = ctx.get('members').register(ctx, {
+        namespace: 'bridge', name: '飞书桥', handle: 'feishu-bridge', needsHandling: true,
+        receive: () => {},
+      });
+      notifier = ctx.get('members').register(ctx, {
+        namespace: 'notify', name: '机械通知', handle: 'mech-notify', needsHandling: true,
+      });
+    },
+  };
+  const t = await testHost(undefined, [plugin]);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Connector boundary', defaultMember: ann.id });
+
+  const fromHumanBridge = connector.send({ topicId: topic.id, content: '外部真人提问' }).message;
+  assert.equal(fromHumanBridge.thread, null);
+  assert.notEqual(fromHumanBridge.threadable, false);
+  const ownerReplyToBridge = t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '我来跟进这条外部消息', replyTo: fromHumanBridge.id, targets: [],
+  }).message;
+  assert.equal(ownerReplyToBridge.thread, fromHumanBridge.id);
+
+  const fromMech = notifier.send({ topicId: topic.id, content: '定时巡检通知', targets: [ann.id] }).message;
+  assert.equal(fromMech.thread, null);
+  assert.equal(fromMech.threadable, false);
+  const replyToMech = t.a2a.send({
+    topicId: topic.id, from: { kind: 'member', id: ann.id }, content: '主线汇报', replyTo: fromMech.id, targets: [],
+  }).message;
+  assert.equal(replyToMech.thread, null);
+  await t.close();
+});
