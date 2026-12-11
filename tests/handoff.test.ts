@@ -298,6 +298,8 @@ test('switching adapter silently seals and writes structured handoff injected on
   assert.match(openingTurn.inputText, /\[本主题上次记录的进度和下一步\]/);
   assert.match(openingTurn.inputText, new RegExp(`上一轮客户端会话：${oldSession}`));
   assert.match(openingTurn.inputText, /切换 adapter 自动交接/);
+  assert.match(openingTurn.inputText, /\[宿主自动结构化交接\]\n- 以下是封存时记录，仅供回顾；当前约束以 summary\.md 为准。/);
+  assert.match(openingTurn.inputText, /### 主题摘要节选（\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z，仅供回顾；当前以 summary\.md 为准）\n负责跨客户端切换时的会话交接验证。/);
 });
 
 test('switching member account/key silently seals and generates structured handoff without repeating on rename', async (tCtx) => {

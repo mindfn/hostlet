@@ -254,7 +254,8 @@ test('sessions older than 15 days open a fresh session with handoff context on n
   assert.notEqual(s2, s1, 'session older than 15 days automatically opens a fresh session');
   assert.equal(rec.starts.at(-1)!.sessionId, undefined);
   assert.equal(rec.starts.at(-1)!.opening, true);
-  assert.match(turn3.inputText, /主题最新摘要：用于验证 15 天自动交接重开。/, 'opening turn injects latest topic summary');
+  assert.match(turn3.inputText, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`), 'opening turn injects the current topic summary pointer');
+  assert.doesNotMatch(turn3.inputText.split('[本主题上次记录的进度和下一步]')[0]!, /主题最新摘要：用于验证 15 天自动交接重开。/, 'opening topic context does not inject the summary body');
   assert.match(turn3.inputText, /\[本主题上次记录的进度和下一步\]\n上次进度：已完成第一阶段，下一步做第二阶段。/, 'opening turn injects handoff notes');
   assert.deepEqual(
     t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })),

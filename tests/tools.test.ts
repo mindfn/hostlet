@@ -449,7 +449,10 @@ test('a member is told which topic it is in and can move it, write the summary a
   assert.equal(t.topics.log(1)[0]?.by, ann.id, 'the change log says who did it');
   const now = await told();
   assert.match(now, /hostlet 开发 › 从哪看产物/);
-  assert.match(now, /做一个以主题为第一对象的宿主/, 'the summaries of the topics above it');
+  assert.ok(now.includes(`res:topic/${dev.id}/summary.md`), 'the opening points to the parent summary');
+  assert.doesNotMatch(now, /做一个以主题为第一对象的宿主/, 'the opening does not inline the parent summary');
+  const parentAbout = (await client.tool('hostlet', 'topic_about', { id: dev.id })).text;
+  assert.match(parentAbout, /做一个以主题为第一对象的宿主/, 'the parent summary remains available on demand');
   assert.ok(now.includes(repo), 'and the directories it references, inherited ones included');
   assert.match(now, /层级：第 2 层/);
   const viaHttp = (await (await fetch(`${t.host.runtime.get('entry').url}/api/topics/${top.id}/about`)).json()) as { level: number; maxDepth: number; path: { title: string }[] };
