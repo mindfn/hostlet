@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, watch, type FSWatcher } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, isAbsolute, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
@@ -8,7 +8,7 @@ import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, O
 import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
-import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, withAcceptance, type Acceptance, type AcceptanceEnv, type Running } from './acceptance.ts';
+import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
 import { PlanLedger, readBookFile } from './ledger.ts';
 
 const execFileAsync = promisify(execFile);
@@ -24,6 +24,7 @@ export interface Step {
   waitingOn?: string;
   where?: string;
   why?: string;
+  check?: CheckReceipt;
 }
 
 interface Dispatch {
@@ -611,13 +612,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const text = section?.trim();
       return { resource, ...(text ? { section: text } : {}) };
     };
-    const checkedStatement = (resource: string) => {
-      let value = resource.trim();
+    const canonicalResource = (resource: string) => {
+      const value = resource.trim();
       // A path written as it reads (with spaces or Chinese) is taken in its canonical, encoded form.
-      if (!works.parseResource(value)) {
-        const [prefix, owner, ...rest] = value.split('/');
-        value = [prefix, owner, ...rest.map((part) => encodeURIComponent(part))].join('/');
-      }
+      if (works.parseResource(value)) return value;
+      const [prefix, owner, ...rest] = value.split('/');
+      try { return [prefix, owner, ...rest.map(encodeURIComponent)].join('/'); }
+      catch { return value; }
+    };
+    const checkedStatement = (resource: string) => {
+      const value = canonicalResource(resource);
       if (works.parseResource(value)?.kind !== 'topic') throw new HttpError(400, '验收声明要填写主题文件的资源地址，如 res:topic/top_…/tmp/验收声明.md');
       return value;
     };
@@ -698,13 +702,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const readerFor = (viewer?: string) => viewer ? messages.forMember(viewer) : messages;
     const admitted = (topicId: string, viewer?: string) => viewer ? a2a.worksIn(topicId, viewer) : !topics.get(topicId)?.members?.length;
+    const readableTopic = (id: string, viewer?: string) => topics.get(id)?.deletedAt === null && admitted(id, viewer);
     const availableMessage = (url?: string, viewer?: string) => {
       if (!url) return false;
       const [chat, id] = url.split('/');
       const topicId = chat!.slice(5);
-      if (topics.get(topicId)?.deletedAt !== null || !admitted(topicId, viewer) || !id) return false;
+      if (!id || !readableTopic(topicId, viewer)) return false;
       const meta = messageMeta(id);
-      return !!meta && !meta.deleted && visibleTo(meta.visibility, viewer ?? null);
+      return meta?.topicId === topicId && !meta.deleted && visibleTo(meta.visibility, viewer ?? null);
     };
     /**
      * Where the plan stands now: the latest message on it by whoever holds it (the assignee, or the one it waits for),
@@ -767,14 +772,18 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         if (!scopes.has(where)) {
           const [chat, id] = where.split('/');
           const routing = id ? storedVisibility(id) : null;
-          scopes.set(where, !!routing && admitted(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
+          scopes.set(where, !!routing && readableTopic(chat!.slice(5), viewer) && visibleTo(routing.visibility, viewer));
         }
         return scopes.get(where)!;
       };
       const filterStep = (step: Step): Step => {
-        if (!step.where || permits(step.where)) return step;
-        const { where, why, waitingOn, ...publicStep } = step;
-        return publicStep;
+        if (step.where && !permits(step.where)) {
+          const { check, where, why, waitingOn, ...metadata } = step;
+          return metadata;
+        }
+        if (!step.check) return step;
+        const { check, ...visible } = step;
+        return visible;
       };
       // In summary mode for non-doing plans, jumpTo only needs started/acceptanceAsked/done, so skip routing checks on old mentions.
       const trailSource = summary && stored.state !== 'doing'
@@ -799,7 +808,17 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const plan: Plan = { ...stored, trail: trailSource.map(filterStep) };
       if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
       if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
-      if (plan.from.message && !permits(plan.from.message)) plan.from = { doc: plan.from.doc };
+      const visibleResource = (resource: string) => {
+        const ref = works.parseResource(resource);
+        if (!ref) return false;
+        if (ref.kind !== 'ref') return readableTopic(ref.topicId, viewer);
+        return [topic.id, plan.at].some((id) => id && readableTopic(id, viewer) && topics.refsOf(id).some((dir) => dir.refId === ref.refId));
+      };
+      plan.from = {
+        ...(stored.from.message && permits(stored.from.message) ? { message: stored.from.message } : {}),
+        ...(stored.from.doc && visibleResource(stored.from.doc.resource) ? { doc: stored.from.doc } : {}),
+      };
+      if (plan.statement && !visibleResource(plan.statement)) delete plan.statement;
       const place = plan.at ? topics.get(plan.at) : undefined;
       const source = sourceId(plan.from);
       const rawMeta = source ? messageMeta(source) : null;
@@ -812,13 +831,55 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const { waiting, acceptance, description, ...savedBase } = plan;
       const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
       const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
+      const visibleEvidence = (value: string) => {
+        // Text and external links inherit their check's audience. Hostlet references also require access to the original.
+        let target = /^\[[^\]]*\]\(<?([^>]+?)>?\)$/.exec(value)?.[1] ?? value;
+        if (/^https?:\/\//i.test(target) || target.startsWith('/api/') || target.startsWith('/works/')) {
+          const url = URL.parse(target, entry.url);
+          if (!url) return false;
+          if (url.origin !== new URL(entry.url).origin) return true;
+          const [, , group, topicId, part, messageId] = url.pathname.split('/');
+          if (group === 'topics' && topicId) {
+            if (!readableTopic(topicId, viewer)) return false;
+            if (part === 'messages' && messageId && !availableMessage(address.message(topicId, messageId), viewer)) return false;
+          }
+          const resource = url.searchParams.get('resource');
+          if (resource && !visibleResource(canonicalResource(resource))) return false;
+          const sourceTopic = url.searchParams.get('topic');
+          if (sourceTopic && !readableTopic(sourceTopic, viewer)) return false;
+          if (!url.hash.startsWith('#chat-')) return true;
+          target = url.hash;
+        }
+        target = target.replace(/^#/, '');
+        if (target.startsWith('res:')) return visibleResource(canonicalResource(target));
+        if (target.startsWith('chat-')) {
+          const [location, query] = target.split('?', 2);
+          const [chat, message] = location!.split('/');
+          if (!readableTopic(chat!.slice(5), viewer) || (message && !availableMessage(location, viewer))) return false;
+          const source = new URLSearchParams(query).get('source');
+          if (source === null) return true;
+          try {
+            const resource = JSON.parse(source)?.resource;
+            return typeof resource === 'string' && visibleResource(canonicalResource(resource));
+          } catch { return false; }
+        }
+        if (target.startsWith('msg_')) {
+          const msg = messageMeta(target);
+          return !!msg && availableMessage(address.message(msg.topicId, target), viewer);
+        }
+        if (isAbsolute(target)) {
+          const path = relative(hostHome.topicsDir, target);
+          if (path && !isAbsolute(path) && path !== '..' && !path.startsWith('..' + sep)) return readableTopic(path.split(sep)[0]!, viewer);
+        }
+        return true;
+      };
       return {
         ...savedBase,
         ...(description !== undefined && !summary ? { description } : {}),
         trail: exposedTrail,
         prerequisites: planRefs(plan.dependencies ?? ''),
         // One judgment everywhere: the board, the handoff, the turn and done read the same effective state.
-        ...(exposeAcceptance ? { acceptance: acceptance.map((item) => ({ ...item, effective: effective(item, running) })) } : {}),
+        ...(exposeAcceptance ? { acceptance: visibleAcceptance(acceptance, stored.trail, running, permits, visibleEvidence) } : {}),
         ...(waiting ? { waiting: { on: waiting.on, why: waiting.why, since: waiting.since, ...(waiting.until !== undefined ? { until: waiting.until } : {}) } } : {}),
         topicId: topic.id, topic: pathText(topic.id), source: [label, doc?.label].filter(Boolean).join('　'), jump,
         ...signals, ...(assignee ? { assignee } : {}),
@@ -891,10 +952,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const next: Plan = { ...plan, trail: [...plan.trail] };
       const step = { at: answer.at, by: answer.by, where };
       for (const { id } of asked.items!) {
-        const { items, item } = checkAcceptance(next.acceptance!, { id: id!, state: answer.approved ? 'passed' : 'failed', note: answer.text },
+        const { items, item, receipt } = checkAcceptance(next.acceptance!, { id: id!, state: answer.approved ? 'passed' : 'failed', note: answer.text },
           { id: answer.by, owner: true }, running, answer.at);
         next.acceptance = items;
-        next.trail.push({ ...step, what: 'checked', why: acceptanceLine(item) });
+        next.trail.push({ ...step, what: 'checked', check: receipt, why: acceptanceLine(item) });
       }
       if (answer.approved && unmet(next.acceptance, running).length) return { ok: false, text: '还有待验收项，请查看当前的结项验收' };
       delete next.waiting;
@@ -1230,7 +1291,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     op({
       name: 'plans.list',
-      about: '所有主题的规划：每条的标题、状态、记在哪个主题、出处、在哪做。不带参数是还没了结的（记着的和在做的）。',
+      about: '列出规划的标题、状态、归属、出处和承接主题。不带参数只列未了结项。用 host_invoke 调 plans.get，传 id 可读单条详情。',
       input: object({
         topic: { type: 'string', description: '只要这个主题提的和在这个主题里做的' },
         state: { type: 'string', enum: Object.keys(LABEL), description: 'later 记着 / doing 在做 / done 做完 / dropped 不做了' },
@@ -1278,7 +1339,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
             status?.kind === 'stalled' && ['idle', 'unstarted', 'reply'].includes(status.reason) ? '无人推进' : '',
             plan.waitingOn ? `推断：等 ${nameOf(plan.waitingOn)} 回应` : '',
             status?.reason === 'unstarted' ? '登记在做后没有新的工作' : '',
-            `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${plan.source}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
+            plan.source && `出处：${plan.from.message ? `#${plan.from.message} ` : ''}${plan.source}${plan.from.doc ? `（${plan.from.doc.resource}）` : ''}`,
           ].filter(Boolean).join(' · ');
         };
         return [...groups].map(([topicId, plans]) => [
@@ -1289,10 +1350,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     });
     op({
       name: 'plans.get',
-      about: '按编号读取单条规划的完整信息（含完整经过、详细正文与验收清单）。',
+      about: '按编号读取规划正文、完整经过与验收清单。出处、验收资料与核验备注按读者可见范围返回，归档后仍可读。',
       input: object({ id: { type: 'string', description: '规划的编号（plan_…）' } }, ['id']),
       output: planOutput, sdk: true,
-      http: ['GET', '/api/plans/:id'],
+      http: ['GET', '/api/plans/:id'], agent: true,
       run({ id }: { id: string }, caller) {
         const viewer = who(caller);
         const useTracker = viewer === OWNER_ID && !!progressTracker;
@@ -1363,11 +1424,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         if (args.check) {
           if (plan.state === 'done' || plan.state === 'dropped') throw new HttpError(409, '规划已了结；要重新验收，先改回记着或在做');
-          const { items, item } = checkAcceptance(next.acceptance ?? [], args.check,
-            { id: step.by, owner: step.by === OWNER_ID, assignee: assigneeOf(ctx.runtime, plan) }, running);
+          const { items, item, receipt } = checkAcceptance(next.acceptance ?? [], args.check,
+            { id: step.by, owner: step.by === OWNER_ID, assignee: assigneeOf(ctx.runtime, plan) }, running, step.at);
           next.acceptance = items;
           const where = decidedAt(args.where, caller);
-          next.trail.push({ ...step, what: 'checked', why: acceptanceLine(item) + (item.checked?.note ? `：${item.checked.note}` : ''), ...(where ? { where } : {}) });
+          next.trail.push({ ...step, what: 'checked', check: receipt, why: acceptanceLine(item) + (item.checked?.note ? `：${item.checked.note}` : ''), ...(where ? { where } : {}) });
         }
         editDetails(next, args);
         editPrerequisites(next, args, plan);

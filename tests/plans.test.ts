@@ -455,6 +455,108 @@ test('a corrected message and a locatable document remain references without cha
   assert.equal((await api(t, 'PATCH', path, { when: '' })).body.when, undefined);
 });
 
+test('members get public plan details by id with the same source and receipt visibility as their full list', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const reader = t.members.save({ name: 'Reader', handle: 'reader', adapter: 'echo' });
+  const guest = t.members.save({ name: 'Guest', handle: 'guest', adapter: 'echo' });
+  const home = t.topics.create({ title: 'Public ledger', summary: 'Published plan' });
+  const room = t.topics.create({ title: 'Source room' });
+  t.topics.update(room.id, { members: [reader.id] });
+  const author = { kind: 'member' as const, id: 'owner' };
+  const publicReceipt = t.messages.publish({ topicId: home.id, from: author, content: 'Public receipt' });
+  const origin = t.messages.publish({ topicId: room.id, from: author, content: 'Scoped origin excerpt' });
+  const receipt = t.messages.publish({ topicId: home.id, from: author, content: 'Check details', visibility: ['owner', reader.id] });
+  const doc = { resource: topicPathResource(room.id, 'summary.md'), section: 'Scoped section' };
+  const statement = topicPathResource(room.id, 'tmp/statement.md');
+  mkdirSync(join(room.dir, 'tmp'), { recursive: true });
+  writeFileSync(join(room.dir, 'tmp', 'statement.md'), 'Acceptance steps');
+  const criterion = { entry: 'Details', action: 'Open by id', result: 'Read the ledger', by: 'member' };
+  const { body: plan } = await api(t, 'POST', '/api/topics/' + home.id + '/plans', {
+    title: 'Public goal', description: 'Full public body', message: origin.id, doc, statement, acceptance: [criterion],
+  });
+  const path = '/api/plans/' + plan.id;
+  const publicLink = '#' + address.message(home.id, publicReceipt.id);
+  const scopedLink = '#' + address.message(home.id, receipt.id);
+  const docLink = (resource: string) => '#' + address.topic(home.id) + '?source=' + encodeURIComponent(JSON.stringify({ resource }));
+  const publicEvidence = ['Build passed', '#' + address.topic(home.id), publicLink, docLink(topicPathResource(home.id, 'summary.md'))];
+  const scopedOrigins = [docLink(doc.resource), `[Review](${t.host.url}/api/topics/${home.id}/messages/${receipt.id})`];
+  const checkId = plan.acceptance[0].id;
+  assert.equal((await api(t, 'PATCH', path, { where: publicReceipt.id, check: { id: checkId, state: 'passed', evidence: [...publicEvidence, ...scopedOrigins] } })).status, 200);
+  const scopedEvidence = ['Scoped result', '#' + address.topic(room.id), scopedLink, doc.resource];
+  const check = { id: checkId, state: 'passed', note: 'Scoped observation', evidence: [publicLink, ...scopedEvidence] };
+  assert.equal((await api(t, 'PATCH', path, { where: receipt.id, check })).status, 200);
+
+  for (const member of [reader, guest]) {
+    const caller = { topicId: home.id, member };
+    const entry = t.host.runtime.get('entry');
+    const full = await entry.invoke('plans.get', { id: plan.id }, caller);
+    const listed = await entry.invoke('plans.list', { topic: home.id, closed: true }, caller) as Plan[];
+    assert.deepEqual(full, listed.find((item) => item.id === plan.id));
+  }
+  const get = async (member: typeof reader) => JSON.parse(await invoke(t, home.id, member.id, 'plans.get', { id: plan.id }));
+  const asOwner = (await api(t, 'GET', path)).body;
+  const asReader = await get(reader);
+  const asGuest = await get(guest);
+  assert.equal(asOwner.description, asGuest.description);
+  assert.equal(asGuest.description, 'Full public body');
+  assert.equal(asReader.source, asOwner.source);
+  assert.deepEqual(asReader.from.doc, doc);
+  assert.deepEqual(asReader.documentSource, asOwner.documentSource);
+  assert.deepEqual(asReader.statementSource, asOwner.statementSource);
+  assert.deepEqual(asReader.acceptance[0].evidence, [...publicEvidence, ...scopedOrigins, ...scopedEvidence]);
+  assert.equal(asReader.acceptance[0].checked.note, check.note);
+  assert.deepEqual(asGuest.from, {});
+  assert.deepEqual(asGuest.acceptance[0].evidence, publicEvidence);
+  assert.equal(asGuest.acceptance[0].effective, 'passed');
+  assert.ok(asGuest.acceptance[0].checked.at);
+  for (const hidden of [origin.id, receipt.id, doc.resource, doc.section, statement, origin.content, check.note]) {
+    assert.ok(!JSON.stringify(asGuest).includes(hidden), hidden);
+  }
+  const summary = await tool(t, home.id, guest.id, 'plans', 'plan_list');
+  assert.ok(summary.includes(plan.id));
+  assert.ok(!summary.includes(asGuest.description) && !summary.includes(doc.section));
+  assert.ok(!summary.includes('出处：'));
+  assert.match(await invoke(t, home.id, guest.id, 'plans.get', { id: 'plan_missing' }), /没有这条规划/);
+
+  await api(t, 'PATCH', path, { state: 'done' });
+  t.topics.archive(home.id);
+  const archived = JSON.parse(await invoke(t, room.id, reader.id, 'plans.get', { id: plan.id }));
+  assert.equal(archived.state, 'done');
+  assert.equal(archived.description, 'Full public body');
+  assert.equal(archived.acceptance[0].checked.note, check.note);
+  assert.equal(archived.activity, undefined);
+});
+
+test('each check grants access only to its own evidence, including a repeated value and a later public check', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'Checks' });
+  const author = { kind: 'member' as const, id: 'owner' };
+  const at = (member: string) => t.messages.publish({ topicId: topic.id, from: author, content: 'Review', visibility: ['owner', member] }).id;
+  const first = at(ann.id), second = at(bob.id);
+  const { body: plan } = await api(t, 'POST', '/api/topics/' + topic.id + '/plans', {
+    title: 'Ledger', doc: summaryDoc(topic), acceptance: [{ entry: 'E', action: 'A', result: 'R', by: 'member' }],
+  });
+  const check = async (where: string | undefined, values: string[], note: string) => assert.equal((await api(t, 'PATCH', '/api/plans/' + plan.id, {
+    where, check: { id: plan.acceptance[0].id, state: 'passed', evidence: values, note },
+  })).status, 200);
+  const get = async (m: typeof ann) => JSON.parse(await invoke(t, topic.id, m.id, 'plans.get', { id: plan.id })).acceptance[0];
+  await check(first, ['A only', 'Same'], 'First note');
+  await check(second, ['B only', 'Same'], 'Second note');
+  assert.deepEqual((await get(ann)).evidence, ['A only', 'Same']);
+  assert.equal((await get(ann)).checked.note, undefined);
+  assert.deepEqual((await get(bob)).evidence, ['Same', 'B only']);
+  assert.equal((await get(bob)).checked.note, 'Second note');
+  const publicText = 'Final public result';
+  await check(undefined, [publicText], 'Public note');
+  assert.deepEqual((await get(ann)).evidence, ['A only', 'Same', publicText]);
+  assert.deepEqual((await get(bob)).evidence, ['Same', 'B only', publicText]);
+  assert.equal((await get(ann)).checked.note, 'Public note');
+});
+
 test('a document reference follows its resource across topic and file changes and opens its section in works', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());

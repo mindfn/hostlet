@@ -1,3 +1,4 @@
+import type { Step } from './index.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
@@ -168,6 +169,41 @@ export interface Acceptance {
   checked?: AcceptanceEnv & { by: string; at: number; note?: string };
 }
 
+/** The check event identifies its item and the entries it attested in the item's append-only evidence list. */
+export interface CheckReceipt {
+  item: string;
+  previousEvidence: number;
+  evidence: number[];
+}
+
+/** Project material from actual checks. The ledger, receipts and original documents each keep their own audience. */
+export function visibleAcceptance(items: Acceptance[], trail: Step[], running: Running,
+  permits: (where: string) => boolean, visibleEvidence: (value: string) => boolean) {
+  const checks = trail.filter((s) => s.what === 'checked');
+  const unlinked = checks.filter((s) => !s.check);
+  const canRead = (s: Step) => !s.where || permits(s.where);
+  return items.map((item) => {
+    const { evidence: recorded, checked, ...criterion } = item;
+    const receipts = checks.filter((s) => s.check?.item === item.id);
+    const seen = new Set(receipts.filter(canRead).flatMap((s) => s.check!.evidence));
+    // A book may contain material with no per-check attribution. It is safe to retain it when all its
+    // possible receipts are visible. Later checks cannot publish or conceal that original text by accident.
+    const unlinkedCount = receipts[0]?.check?.previousEvidence ?? recorded?.length ?? 0;
+    const inherited = unlinkedCount > 0 && unlinked.every(canRead);
+    const evidence = recorded?.filter((value, i) => (seen.has(i) || (i < unlinkedCount && inherited)) && visibleEvidence(value));
+    let metadata = checked;
+    if (checked?.note) {
+      const origin = receipts.findLast((s) => s.at === checked.at && s.by === checked.by);
+      const permitted = origin ? canRead(origin) : unlinked.filter((s) => s.by === checked.by && s.at <= checked.at).every(canRead);
+      if (!permitted) {
+        const { note, ...stamp } = checked;
+        metadata = stamp;
+      }
+    }
+    return { ...criterion, ...(evidence?.length ? { evidence } : {}), ...(metadata ? { checked: metadata } : {}), effective: effective(item, running) };
+  });
+}
+
 const text = { type: 'string' } as const;
 const acceptanceFields = {
   entry: { type: 'string', description: '入口（页面、命令、主题）' },
@@ -251,13 +287,22 @@ export function withAcceptance(current: readonly Acceptance[] = [], items: reado
 export function checkAcceptance(
   items: readonly Acceptance[], input: { id: string; state: AcceptanceState; evidence?: string[]; note?: string; on?: AcceptanceEnv },
   who: { id: string; owner: boolean; assignee?: string }, running: Running, at = Date.now(),
-): { items: Acceptance[]; item: Acceptance } {
+): { items: Acceptance[]; item: Acceptance; receipt: CheckReceipt } {
   const before = items.find((item) => item.id === input.id);
   if (!before) throw new Error(`没有这一项验收：${input.id}`);
   if (input.state === 'passed' && before.by === 'owner' && !who.owner) throw new Error('机主验的项只有机主能记为通过');
   if (input.state === 'passed' && before.by === 'member' && !who.owner && who.id === who.assignee) throw new Error('成员验的项要由跟进成员以外的成员验');
   if (!who.owner && ownerPassed(before)) throw new Error(OWNER_PASSED_GUARD);
-  const evidence = [...new Set([...(before.evidence ?? []), ...(input.evidence ?? []).map((one) => one.trim()).filter(Boolean)])];
+  const positions = new Map((before.evidence ?? []).map((value, index) => [value, index]));
+  const previousEvidence = positions.size;
+  const submitted = new Set<number>();
+  for (const value of input.evidence ?? []) {
+    const text = value.trim();
+    if (!text) continue;
+    if (!positions.has(text)) positions.set(text, positions.size);
+    submitted.add(positions.get(text)!);
+  }
+  const evidence = [...positions.keys()];
   const note = input.note?.trim();
   const item: Acceptance = {
     ...before, state: input.state, ...(evidence.length ? { evidence } : {}),
@@ -267,7 +312,8 @@ export function checkAcceptance(
   if (input.state !== 'pending' && before.target && input.on && !current(item, running)) {
     throw new Error(`验收环境与 ${targetText(before.target)} 当前运行版本不符。期望 on 为 ${JSON.stringify(runningFor(running, before.target))}；省略 on 会自动填写。在别处验的结果请写进 evidence 或 note`);
   }
-  return { items: items.map((one) => one.id === item.id ? item : one), item };
+  return { items: items.map((one) => one.id === item.id ? item : one), item,
+    receipt: { item: item.id, previousEvidence, evidence: [...submitted] } };
 }
 
 /**
