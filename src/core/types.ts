@@ -382,7 +382,8 @@ export type InstanceEvent =
   /** A different ID starts a new public reply, even with an empty delta. Without IDs the turn has one reply. */
   | { type: 'text'; turn: string; delta: string; message?: string }
   | { type: 'thinking'; turn: string; delta: string }
-  | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean }
+  /** `message` names the client's own message the call belongs to, when it says: that message's text is process. */
+  | { type: 'tool'; turn: string; id: string; phase: 'start' | 'end'; name?: string; input?: string; output?: string; failed?: boolean; agent?: boolean; message?: string }
   | { type: 'ask'; turn: string; askId: string; title: string; options: AskOption[]; details?: Pick<CardItem, 'fields' | 'code'> }
   | { type: 'usage'; turn?: string; usage: Usage; turnOutputTokens?: number }
   | { type: 'turn_end'; turn: string; outcome: 'completed' | 'failed' | 'canceled'; error?: string; failure?: TurnFailure; retryAt?: number }
