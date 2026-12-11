@@ -119,9 +119,18 @@ export default function keysPlugin(home: Home): Plugin {
         return client;
       };
       const adapterTitle = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter.title ?? name;
-      /** The method an account uses. Never fall back to another method: an account whose method the client no longer offers is unavailable. */
+      /**
+       * The method an account uses. `method` is optional and defaults to the client's only method; a client that offers
+       * several methods cannot be guessed, so the account is unavailable until one is chosen. A stored id the client no
+       * longer offers stays unavailable instead of falling back to another method.
+       */
       const methodOf = (account: Account, client: ClientAccount): ClientLoginMethod | undefined =>
-        account.method ? client.methods.find((method) => method.id === account.method) : undefined;
+        account.method ? client.methods.find((method) => method.id === account.method) : (client.methods.length === 1 ? client.methods[0] : undefined);
+      /** Why an account has no usable method, for the owner or the member exception card. */
+      const methodProblem = (account: Account, client: ClientAccount) =>
+        account.method ? '使用的登录方式已不可用，请重新创建账号'
+          : client.methods.length ? '未选择登录方式，请选择登录方式'
+            : '所在客户端没有可用的登录方式';
       const signedIn = (file: string) => {
         try {
           const stat = statSync(file, { throwIfNoEntry: false });
@@ -187,7 +196,7 @@ export default function keysPlugin(home: Home): Plugin {
         const client = clientOf(item);
         const directory = dir(item);
         const method = methodOf(item, client);
-        if (!method) throw new TurnFailureError('account', new Error(`账号「${item.name}」使用的登录方式已不可用，请重新创建账号`));
+        if (!method) throw new TurnFailureError('account', new Error(`账号「${item.name}」${methodProblem(item, client)}`));
         if (method.token) {
           const token = secrets()[item.id];
           if (changing.has(id) || !token) {
@@ -279,7 +288,7 @@ export default function keysPlugin(home: Home): Plugin {
         name: 'keys.account_add', about: '为客户端创建一个独立的登录目录。',
         input: object({
           name: { type: 'string' }, adapter: { type: 'string' }, id, dir: { type: 'string' },
-          method: { type: 'string' },
+          method: { type: 'string', description: '登录方式编号；客户端只有一种时可省略，默认用它；多种方式时必须选择' },
           token: { type: 'string' },
         }, ['adapter']),
         http: ['POST', '/api/keys/accounts'], localPage: true,
@@ -339,7 +348,7 @@ export default function keysPlugin(home: Home): Plugin {
           const account = getAccount(id);
           const client = clientOf(account);
           const method = methodOf(account, client);
-          if (!method) throw new HttpError(409, '该账号使用的登录方式已不可用，请重新创建账号');
+          if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           if (!method.token) throw new HttpError(409, '该账号不使用订阅 Token，请打开登录终端操作');
           const secret = token.trim();
           if (!secret) throw new HttpError(400, '请填写订阅 Token');
@@ -357,7 +366,7 @@ export default function keysPlugin(home: Home): Plugin {
           const account = getAccount(id);
           const client = clientOf(account);
           const method = methodOf(account, client);
-          if (!method) throw new HttpError(409, '该账号使用的登录方式已不可用，请重新创建账号');
+          if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           if (method.token) throw new HttpError(409, '该账号使用订阅 Token，请在密钥页直接更新 Token');
           if (!method.login) throw new HttpError(409, '这种登录方式没有终端登录');
           const prior = terminals.get(id);
@@ -384,7 +393,7 @@ export default function keysPlugin(home: Home): Plugin {
           const account = getAccount(id);
           const client = clientOf(account);
           const method = methodOf(account, client);
-          if (!method) throw new HttpError(409, '该账号使用的登录方式已不可用，请重新创建账号');
+          if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           const directory = dir(account);
           ctx.runtime.emit('key.changed', { id });   // signing out starts now: reads for this account no longer hold
           await terminals.get(id)?.close();

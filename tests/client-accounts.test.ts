@@ -234,6 +234,41 @@ test('an account whose method the client dropped is unavailable, refuses operati
   assert.equal((await fetch(`${url}/api/keys/${account.id}`, { method: 'DELETE' })).status, 200);
 });
 
+test('an account without a stored method uses the client\'s only method, and stays blocked when the client offers several', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  h.instances.registerAdapter('single-method', { ...echo, account: {
+    env: (dir) => ({ PROFILE: dir }),
+    methods: [{ id: 'login', name: 'Login', credentialFile: (dir) => join(dir, 'credential') }],
+  } });
+  h.instances.registerAdapter('two-methods', { ...echo, account: {
+    env: (dir) => ({ PROFILE: dir }),
+    methods: [
+      { id: 'login', name: 'Login', credentialFile: (dir) => join(dir, 'credential') },
+      { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) } },
+    ],
+  } });
+  const single = join(h.home, 'secrets', 'accounts', 'account_single1');
+  const two = join(h.home, 'secrets', 'accounts', 'account_two1');
+  for (const dir of [single, two]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(single, 'credential'), 'signed in', { mode: 0o600 });
+  mkdirSync(join(h.home, 'plugins', 'keys'), { recursive: true });
+  writeFileSync(join(h.home, 'plugins', 'keys', 'keys.json'), `${JSON.stringify([
+    { id: 'account_single1', name: 'Single', adapter: 'single-method' },
+    { id: 'account_two1', name: 'Two', adapter: 'two-methods' },
+  ], null, 2)}\n`, { mode: 0o600 });
+
+  const list = await (await fetch(`${h.host.url}/api/keys`)).json() as { id: string; loggedIn: unknown }[];
+  assert.equal(list.find((item) => item.id === 'account_single1')?.loggedIn, true, 'the client\'s only method is the default');
+  assert.equal(list.find((item) => item.id === 'account_two1')?.loggedIn, null, 'several methods without a choice stay unknown');
+
+  const login = await fetch(`${h.host.url}/api/keys/account_two1/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+  assert.equal(login.status, 409);
+  assert.match(await login.text(), /请选择登录方式/);
+  await assert.rejects(() => h.host.runtime.serial('key.resolve', { id: 'account_two1' }), /请选择登录方式/);
+});
+
 test('an account whose client cannot initialize its directory is not reported created', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
