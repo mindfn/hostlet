@@ -6,8 +6,8 @@ import * as sdk from 'hostlet/sdk';
 import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
+import { openAgyWithMcpRecovery } from './mcp-recovery.ts';
 import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
-import { openAgyWithResumeRecovery } from './resume.ts';
 import { agyExperimentsUnavailable, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
 const AGY_CLEAN_AUTH_ENV = {
@@ -52,7 +52,7 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
   const adapter = {
     ...acpAdapter(sdk, client),
     open(ctx: sdk.InstanceContext) {
-      return openAgyWithResumeRecovery(ctx, () => {
+      return openAgyWithMcpRecovery(ctx, () => {
         let privateLog: string | undefined;
         const attempt = acpAdapter(sdk, {
           ...client,

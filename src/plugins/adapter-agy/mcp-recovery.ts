@@ -5,7 +5,7 @@ interface AgyAttempt {
   experimentsUnavailable(): boolean;
 }
 
-export function openAgyWithResumeRecovery(ctx: InstanceContext, open: () => AgyAttempt): Instance {
+export function openAgyWithMcpRecovery(ctx: InstanceContext, open: () => AgyAttempt): Instance {
   let attempt = open();
   let stopping = false;
 
@@ -13,19 +13,19 @@ export function openAgyWithResumeRecovery(ctx: InstanceContext, open: () => AgyA
     get pid() { return attempt.instance.pid; },
     async start(input) {
       const sessionId = await attempt.instance.start(input);
-      if (stopping || !input.sessionId || !input.mcpServers.length || !attempt.experimentsUnavailable()) return sessionId;
+      if (stopping || !input.mcpServers.length || !attempt.experimentsUnavailable()) return sessionId;
 
-      // No prompt has been sent. A fresh agy process can reload discovery flags and the same saved session.
-      ctx.log('Gemini 工具发现配置未能加载，重新拉起实例续接原会话');
+      // Repeat the original session/new or session/load before any prompt has been sent.
+      ctx.log('Gemini 工具发现配置未能加载，重新拉起实例');
       await attempt.instance.stop({ force: false });
       if (stopping) return sessionId;
 
       attempt = open();
-      const resumed = await attempt.instance.start(input);
+      const restarted = await attempt.instance.start(input);
       if (!stopping && attempt.experimentsUnavailable()) {
-        throw new TurnFailureError('provider', new Error('Gemini 未能加载工具发现配置，可重试以续接原会话'));
+        throw new TurnFailureError('provider', new Error('Gemini 未能加载工具发现配置，可重试本轮'));
       }
-      return resumed;
+      return restarted;
     },
     send: (input) => attempt.instance.send(input),
     ...(attempt.instance.append ? { append: (input) => attempt.instance.append!(input) } : {}),

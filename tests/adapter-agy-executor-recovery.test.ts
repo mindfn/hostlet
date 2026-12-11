@@ -21,6 +21,11 @@ function fakeAgyCommand(...fixtureArgs: string[]) {
   return `"${path}" acp`;
 }
 
+function agyStartups(storeFile: string) {
+  return readFileSync(`${storeFile}.startups`, 'utf8').trim().split('\n')
+    .map((line) => JSON.parse(line) as { method: string; sessionId: string; pid: number });
+}
+
 test('agy distinguishes OAuth experiment transport failures during startup from other log errors', () => {
   const log = join(testDirectory('hostlet-agy-experiments-log-'), 'agy.log');
   const oauth = 'I1126 04:50:05.051528     384 server_oauth.go:226] OAuth: authenticated successfully as fixture\n';
@@ -54,8 +59,7 @@ test('agy retries an experiment fetch failure before dispatch and keeps an origi
     const topic = host.topics.create({ title: 'Gemini MCP resume' });
     const scope = { topicId: topic.id, memberId: member.id };
     const turns = () => host.a2a.turns(topic.id);
-    const loads = () => readFileSync(`${storeFile}.loads`, 'utf8').trim().split('\n')
-      .map((line) => JSON.parse(line) as { sessionId: string; pid: number });
+    const loads = () => agyStartups(storeFile).filter((attempt) => attempt.method === 'session/load');
     const say = (text: string) => host.say(topic.id, `${mention(member.handle)} ${text}`);
     const stop = () => host.instances.stop(scope, { force: false, reason: 'exercise a saved session' });
 
@@ -94,6 +98,61 @@ test('agy retries an experiment fetch failure before dispatch and keeps an origi
     assert.equal(turns()[0]!.sessionId, sessionId);
     assert.equal(store.read()[sessionId]!.heard.length, 3);
     assert.match(store.read()[sessionId]!.heard[2]!, /retry-this-turn/);
+  } finally {
+    await host.close();
+    delete process.env.FAKE_ACP_STORE;
+  }
+});
+
+test('agy retries MCP discovery before the first prompt of a new session', async () => {
+  const storeFile = join(testDirectory('hostlet-agy-opening-store-'), 'sessions.db');
+  const store = sessionStore(storeFile);
+  const faultFile = `${storeFile}.experiments-unavailable`;
+  writeFileSync(faultFile, '1');
+  process.env.FAKE_ACP_STORE = storeFile;
+  const host = await testHost();
+  try {
+    const member = host.members.save({
+      name: 'Gemini MCP', handle: 'gemini-mcp', adapter: 'agy', options: { command: fakeAgyCommand('--fixture-agy-experiments') },
+    });
+    const topic = host.topics.create({ title: 'Gemini MCP opening' });
+    const turns = () => host.a2a.turns(topic.id);
+    const say = (text: string) => host.say(topic.id, `${mention(member.handle)} ${text}`);
+
+    say('first-prompt');
+    await until(() => turns()[0]?.status === 'completed', 'first prompt on a fresh process');
+    const attempts = agyStartups(storeFile);
+    assert.deepEqual(attempts.map((attempt) => attempt.method), ['session/new', 'session/new']);
+    const [discarded, opened] = attempts;
+    assert.notEqual(discarded!.pid, opened!.pid);
+    assert.notEqual(discarded!.sessionId, opened!.sessionId);
+    assert.equal(turns()[0]!.sessionId, opened!.sessionId);
+    assert.equal(host.instances.session(topic.id, member.id), opened!.sessionId);
+    assert.deepEqual(store.read()[discarded!.sessionId]!.heard, []);
+    assert.equal(store.read()[opened!.sessionId]!.heard.length, 1);
+
+    await host.instances.seal(topic.id, member.id);
+    writeFileSync(faultFile, '2');
+    say('first-prompt-after-handoff');
+    await until(() => turns().length === 2 && turns()[0]?.status === 'failed', 'two failed starts after sealing');
+    const [failed] = turns();
+    assert.equal(failed!.failure, 'provider');
+    assert.equal(failed!.dispatchedAt, null);
+    assert.equal(host.instances.session(topic.id, member.id), undefined);
+    const failedStarts = agyStartups(storeFile).slice(2);
+    assert.deepEqual(failedStarts.map((attempt) => attempt.method), ['session/new', 'session/new']);
+    for (const attempt of failedStarts) assert.deepEqual(store.read()[attempt.sessionId]!.heard, []);
+
+    host.a2a.retry(topic.id, failed!.replyId, failed!.id);
+    await until(() => turns()[0]?.status === 'completed', 'first prompt after service recovery');
+    const resumed = turns()[0]!;
+    const latest = agyStartups(storeFile).at(-1)!;
+    assert.equal(resumed.replyId, failed!.replyId);
+    assert.equal(resumed.sessionId, latest.sessionId);
+    assert.equal(latest.method, 'session/new');
+    assert.notEqual(resumed.sessionId, opened!.sessionId);
+    assert.equal(store.read()[latest.sessionId]!.heard.length, 1);
+    assert.match(store.read()[latest.sessionId]!.heard[0]!, /first-prompt-after-handoff/);
   } finally {
     await host.close();
     delete process.env.FAKE_ACP_STORE;
