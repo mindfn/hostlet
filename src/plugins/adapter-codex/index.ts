@@ -698,7 +698,7 @@ export const codexAdapter: Adapter = {
   account: {
     env: (dir) => ({ ...CODEX_CLEAN_AUTH_ENV, CODEX_HOME: dir }),
     methods: [{
-      id: 'login', name: '浏览器登录',
+      id: 'login', name: '客户端登录（codex login）',
       credentialFile: (dir) => join(dir, 'auth.json'),
       login: ['codex', ...CODEX_FILE_STORE_ARGS, 'login'],
       logout: ['codex', ...CODEX_FILE_STORE_ARGS, 'logout'],

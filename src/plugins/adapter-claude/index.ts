@@ -475,7 +475,7 @@ export const claudeAdapter: Adapter = {
     env: (dir) => ({ ...CLAUDE_CLEAN_AUTH_ENV, CLAUDE_CONFIG_DIR: dir }),
     methods: [
       {
-        id: 'login', name: '浏览器登录',
+        id: 'login', name: '客户端登录（claude auth login）',
         async checkLogin(dir, env) {
           let stdout = '';
           try {
