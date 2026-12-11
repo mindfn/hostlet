@@ -55,6 +55,14 @@ test('Codex starts and steers with only the images from each delivered message b
   t.after(() => host.close());
   const topic = host.topics.create({ title: 'Codex images' });
   const file = join(topic.dir, 'codex-inputs.jsonl');
+  const startGate = file + '.append';
+  const append = host.instances.append.bind(host.instances);
+  t.mock.method(host.instances, 'append', (...args: Parameters<typeof append>) => {
+    const delivery = append(...args);
+    // The fixture withholds the native turn ID until the adapter has received the append.
+    writeFileSync(startGate, '');
+    return delivery;
+  });
   const member = host.members.save({ name: 'Image Codex', adapter: 'codex', options: { command: command('codex', file) } });
   const send = (content: string, paths: string[] = [], replyTo?: string, targets = [member.id]) =>
     host.a2a.send({ topicId: topic.id, from: owner, targets, content, attachments: paths, ...(replyTo ? { replyTo } : {}) }).message;
@@ -75,9 +83,7 @@ test('Codex starts and steers with only the images from each delivered message b
     visibility: [owner.id], attachments: [hidden.path],
   });
   const first = send('Hold this turn for an append', [current.path], head.id);
-  await until(() => prompts().length === 2 && !!host.a2a.live(topic.id)[0]?.parts.some(
-    (part) => part.type === 'thinking' && part.text === 'Ready for append',
-  ), 'Codex to acknowledge the turn');
+  await until(() => host.a2a.live(topic.id)[0]?.dispatchedAt !== undefined && prompts().length === 2, 'Codex to start');
   const second = send('Current extra image', [next.path], first.id);
   await until(() => prompts().length === 3 && host.a2a.live(topic.id)[0]?.read.includes(second.id), 'Codex to accept the append');
 

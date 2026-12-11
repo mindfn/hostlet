@@ -478,9 +478,10 @@ test('an existing member instance receives linked summary changes on its next tu
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const project = join(t.home, 'project');
   mkdirSync(project);
+  const path = (id: string) => `res:topic/${id}/summary.md`;
   const parent = t.topics.create({ title: '项目', summary: '上级的摘要', refs: [{ path: project }] });
   const reference = t.topics.create({ title: '背景', summary: '会话起点的参考摘要' });
-  const source = t.topics.create({ title: '实施', parentId: parent.id, refs: [{ topicId: reference.id }] });
+  const source = t.topics.create({ title: '实施', parentId: parent.id, refs: [{ topicId: reference.id }, { topicId: parent.id }] });
   const target = t.topics.create({ title: '决定', summary: '第一项决定' });
   const instance = () => t.instances.list().find((one) => one.topicId === source.id && one.memberId === ann.id);
   const say = async (content: string) => {
@@ -492,24 +493,28 @@ test('an existing member instance receives linked summary changes on its next tu
     return t.a2a.turns(source.id)[0]!.inputText;
   };
   const opening = await say('开始');
-  assert.match(opening, /^上级主题「项目」.*上级的摘要/m);
+  assert.ok(opening.includes(`上级主题「项目」（${parent.id}）：${path(parent.id)}\n  主题目录：${parent.dir}`), opening);
   assert.match(opening, /^引用的目录：/m);
-  assert.match(opening, /^引用的主题：\n- 「背景」/m);
-  for (const once of ['上级的摘要', project, '会话起点的参考摘要']) assert.equal(opening.split(once).length, 2, once);
-  assert.doesNotMatch(opening, /^父主题：|第一项决定/m);
+  assert.ok(opening.includes(project), opening);
+  assert.ok(opening.includes(`- 「背景」（${reference.id}） · ${path(reference.id)}`), opening);
+  assert.ok(opening.includes(`- 「项目」（${parent.id}） · ${path(parent.id)}`), opening);
+  for (const summary of ['上级的摘要', '会话起点的参考摘要', '第一项决定']) {
+    assert.equal(opening.includes(summary), false, `${summary}\n${opening}`);
+  }
+  assert.doesNotMatch(opening, /^父主题：/m);
   const startedAt = instance()!.startedAt;
+
   t.topics.update(source.id, { refs: [{ topicId: target.id, note: '依据' }] });
   const changed = await say('继续');
-  assert.match(changed, /引用的主题有变化（未列出的与之前相同）：\n- 「决定」/);
-  assert.match(changed, /依据[\s\S]*第一项决定/);
-  assert.match(changed, new RegExp(`- 已不再引用：「背景」（${reference.id}）`));
-  assert.doesNotMatch(changed, /引用的主题：|会话起点的参考摘要/);
+  assert.match(changed, new RegExp(`主题上下文有变化：新增：「决定」（${target.id}） · 依据 · ${path(target.id)}；已不再引用：「背景」（${reference.id}）；已不再引用：「项目」（${parent.id}）`), changed);
+  assert.doesNotMatch(changed, /引用的主题：|会话起点的参考摘要|第一项决定/);
+  assert.equal(changed.includes(project), false, 'an ordinary refresh does not repeat the retained inherited directory');
+
   t.topics.setSummary(target.id, '最新的决定');
   t.topics.archive(target.id);
   const changedAgain = await say('再继续');
-  assert.match(changedAgain, /引用的主题有变化（未列出的与之前相同）：\n- 「决定」/);
-  assert.match(changedAgain, /已归档[\s\S]*最新的决定/);
-  assert.doesNotMatch(changedAgain, /引用的主题：|第一项决定/);
+  assert.match(changedAgain, new RegExp(`主题上下文有变化：更新：「决定」（${target.id}）（已归档） · 依据 · ${path(target.id)}`), changedAgain);
+  assert.doesNotMatch(changedAgain, /引用的主题：|第一项决定|最新的决定/);
   assert.equal(instance()!.startedAt, startedAt);
   await t.close();
 });

@@ -158,6 +158,7 @@ interface AgentMessage {
 interface CodexTurn {
   id: string;
   codexId?: string;
+  starting?: PromiseWithResolvers<void>;
   startedAt: number;
   afterEnd?: [method: string, params: any, receivedAt: number][];
   reroutedModel?: string;
@@ -263,6 +264,7 @@ function open(ctx: InstanceContext): Instance {
     const current = turn;
     if (!current || current.afterEnd) return;
     current.afterEnd = [];
+    current.starting?.resolve();
     const model = await waitForModel(current);
     if (turn !== current) return;
     if (model) {
@@ -302,6 +304,7 @@ function open(ctx: InstanceContext): Instance {
     current.codexId = codexId;
     current.reroutedModel = current.reroutes?.get(codexId);
     delete current.reroutes;
+    current.starting?.resolve();
   };
 
   const onNotification = (method: string, params: any, receivedAt = Date.now()) => {
@@ -492,6 +495,7 @@ function open(ctx: InstanceContext): Instance {
         if (turn) {
           const current = turn;
           turn = undefined;
+          current.starting?.resolve();
           const model = modelOf(current);
           if (model) reportModel(current, model);
           flushMessages(current);
@@ -534,14 +538,17 @@ function open(ctx: InstanceContext): Instance {
     send(input) {
       observed.beginDispatch();
       const current: CodexTurn = {
-        id: input.turnId, startedAt: Date.now(), replyItems: new Set(), messages: new Map(),
+        id: input.turnId, starting: Promise.withResolvers<void>(), startedAt: Date.now(), replyItems: new Set(), messages: new Map(),
       };
       turn = current;
       peer!.request('turn/start', {
         threadId, input: turnItems(input), ...turnSettings,
-      }).then(
+      }, 60_000).then(
         (result) => {
-          if (turn === current && typeof result.turn?.id === 'string') identifyTurn(current, result.turn.id);
+          if (turn !== current) return;
+          const codexId = result?.turn?.id;
+          if (typeof codexId === 'string' && codexId) identifyTurn(current, codexId);
+          else if (!current.codexId) void end('failed', 'Codex 没有返回回合编号');
         },
         (error) => {
           if (turn === current) void end('failed', errorText(error), rpcFailure(error));
@@ -549,8 +556,13 @@ function open(ctx: InstanceContext): Instance {
       );
     },
     async append(input) {
-      if (!turn?.codexId) throw new Error('这一轮还没开始，不能追加');
-      await peer!.request('turn/steer', { threadId, expectedTurnId: turn.codexId, input: turnItems(input) }, 15_000);
+      const current = turn;
+      if (current?.id !== input.turnId) throw new Error('Codex 回合已切换，不能追加');
+      // The host can dispatch an append before the client reports its turn ID.
+      if (!current.codexId) await current.starting?.promise;
+      const expectedTurnId = current.codexId;
+      if (!expectedTurnId || turn !== current || current.afterEnd || stopping) throw new Error('Codex 回合当前不能追加');
+      await peer!.request('turn/steer', { threadId, expectedTurnId, input: turnItems(input) }, 15_000);
     },
     async interrupt() {
       if (!turn) return;
