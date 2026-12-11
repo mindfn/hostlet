@@ -218,19 +218,19 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         const kind = job.service ? '常驻服务' : job.watch ? '外部等待' : '后台命令';
         return [who && `${who} 触发了${kind}`, note && `备注：${note}`, ...details].filter(Boolean).join('\n\n');
       };
-      const report = (job: JobRecord, title: string, result: string, output: string, hint = '', reviseId?: string) => {
+      const report = (job: JobRecord, title: string, result: string, output: string, hint = '') => {
         const tail = output.trim();
         const content = cardText(job, commandLine(`${title}（${result}）`, job.command),
           tail ? `输出（末尾部分）：\n${fencedBlock(tail)}` : '没有输出。', hint);
         const topic = topics.get(job.topicId);
         const original = job.messageId ? messages.get(job.messageId, { includeDeleted: true }) : undefined;
-        if (reviseId && original && original.deletedAt === undefined && topic) {
+        if (original && original.deletedAt === undefined && topic) {
           const live = topic.archivedAt === null && topic.deletedAt === null;
           const tell = live && members.canReceive(job.memberId) && a2a.worksIn(job.topicId, job.memberId) ? [job.memberId] : [];
-          return messages.revise(reviseId, { content: cleanExternalText(content), parts: [], tell }).id;
+          return messages.revise(original.id, { content: cleanExternalText(content), parts: [], tell }).id;
         }
         const source = triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
-        // The source can be moved after launch. A replacement or reminder still belongs to the original floor.
+        // The source can be moved after launch. A replacement still belongs to the original floor.
         const replyTo = source && (!job.thread || source.thread === job.thread || source.id === job.thread) ? source.id : undefined;
         return a2a.send({ from: notifier.sender, topicId: job.topicId, targets: [job.memberId], thread: job.thread,
           replyTo, quote: !!replyTo && !job.thread, content }).message.id;
@@ -267,7 +267,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           : code === null ? `信号 ${signal}` : `退出码 ${code}`);
         try {
           const deadline = record.service && timedOut ? `就绪期限 ${record.readyTimeout} 秒，` : '';
-          finished.messageId = report(record, title, `${deadline}${reason}，用时 ${seconds} 秒`, output, hint, record.messageId);
+          finished.messageId = report(record, title, `${deadline}${reason}，用时 ${seconds} 秒`, output, hint);
         } catch (error) {
           finished.error ??= errorText(error);
         }
@@ -412,7 +412,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           return;
         }
         if (job.watch) probe(job);
-        else report(job, '后台任务仍在运行', `已运行 ${Math.round(elapsed / 1000)} 秒`, job.output);
+        else push.send('background.changed', { jobId: job.id, topicId: job.topicId, memberId: job.memberId, status: 'running' });
       };
 
       const reconcile = async (open: OpenJob) => {
@@ -520,7 +520,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
               const seconds = Math.round((readyAt - job.startedAt) / 1000);
               try {
                 history.append({ ...record });
-                const mid = report(record, '常驻服务运行中', `已就绪，启动用时 ${seconds} 秒`, job.output, '', record.messageId);
+                const mid = report(record, '常驻服务运行中', `已就绪，启动用时 ${seconds} 秒`, job.output);
                 if (mid !== record.messageId) {
                   job.messageId = record.messageId = mid;
                   history.append({ ...record });
@@ -610,7 +610,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             : `已启动，任务号 ${id}。现在可以结束这一轮，结束后会有消息叫你。`,
       }));
       ctx.effect(entry.op({
-        name: 'instances.job_check', about: '日程检查后台命令，提醒发起成员、停止已超时的任务或补报中断。',
+        name: 'instances.job_check', about: '日程检查后台命令，刷新执行面板、停止已超时的任务或补报中断。',
         input: object({ jobId: { type: 'string', description: '任务编号' } }, ['jobId']),
         http: ['POST', '/api/jobs/:jobId/check'],
         async run({ jobId }) {

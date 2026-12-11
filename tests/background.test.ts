@@ -699,13 +699,15 @@ test('readiness restart reconciliation distinguishes startup from a ready servic
   assert.deepEqual(openJobs(next), []);
 });
 
-test('a recurring check reports in the job thread and stops a job at its timeout', async ({ mock }) => {
+test('a recurring check refreshes job progress silently and reports the timeout on the original card', async ({ mock }) => {
   const t = await testHost();
   const topic = t.topics.create({ title: 'scheduled checks' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const { runtime } = t.host;
   const entry = runtime.get('entry');
   const background = runtime.get('background');
+  const changes: unknown[] = [];
+  t.watchPush('background.changed', (payload) => changes.push(payload));
   t.a2a.hold(true);
   writePluginSettings(t.home, 'background', { checkEvery: 1, timeout: 0 });
   const thread = t.messages.publish({
@@ -716,6 +718,13 @@ test('a recurring check reports in the job thread and stops a job at its timeout
   try {
     const jobId = background.start({ topicId: topic.id, memberId: ann.id, thread: thread.id, command, note: 'check the build' });
     const job = background.get(jobId)!;
+    const running = { jobId, topicId: topic.id, memberId: ann.id, status: 'running' };
+    const [start] = await jobs(t, topic.id);
+    const initial = structuredClone(t.messages.page(topic.id));
+    const card = initial.find(({ id }) => id === start?.messageId);
+    assert.equal(card?.thread, thread.id);
+    assert.deepEqual(card?.to, []);
+    assert.deepEqual(changes, [running]);
     const [task] = await checks(t, topic.id);
     assert.equal(task?.op, 'instances.job_check');
     assert.deepEqual(task?.args, { jobId });
@@ -728,13 +737,12 @@ test('a recurring check reports in the job thread and stops a job at its timeout
     for (let n = 1; n <= 2; n++) {
       mock.timers.tick(60_000);
       await checks(t, topic.id);
-      const reminders = t.messages.page(topic.id).filter(({ content }) => content.includes('后台任务仍在运行'));
-      assert.equal(reminders.length, n);
-      assert.equal(reminders.at(-1)?.thread, thread.id);
-      assert.deepEqual(reminders.at(-1)?.to, [ann.id]);
-      assert.match(reminders.at(-1)!.content, new RegExp(`已运行 ${60 * n} 秒`));
-      assert.match(reminders.at(-1)!.content, /^备注：check the build\n\n后台任务仍在运行/);
-      assert.ok(reminders.at(-1)!.content.endsWith('输出（末尾部分）：\n```\ntail-123\n```'));
+      assert.equal(changes.length, n + 1);
+      assert.deepEqual(changes.at(-1), running);
+      assert.deepEqual(t.messages.page(topic.id), initial);
+      assert.deepEqual(t.inbox(ann.id), []);
+      const [row] = await jobs(t, topic.id);
+      assert.equal(row?.runningFor, `${60 * n}s`);
     }
     const limited = await entry.invoke('instances.job_start', {
       topicId: topic.id, memberId: ann.id, command: longCommand, checkEvery: 30, timeout: 1,
@@ -742,18 +750,24 @@ test('a recurring check reports in the job thread and stops a job at its timeout
     const limitedTask = (await checks(t, topic.id)).find(({ args }) => args?.jobId === limited.id)!;
     assert.equal(limitedTask.when.kind === 'every' && limitedTask.when.minutes, 1);
     const child = background.get(limited.id)!.child!;
+    const limitedStart = (await jobs(t, topic.id)).find(({ id }) => id === limited.id);
+    assert.ok(limitedStart?.messageId);
     mock.timers.tick(60_000);
     // The scheduler reached the deadline. Let process exit, pipe draining and HTTP use real timers.
     const deadline = Date.now();
     mock.timers.reset();
     mock.timers.enable({ apis: ['Date'], now: deadline });
     await child.exited;
+    await until(() => openJobs(t).every(({ jobId }) => jobId !== limited.id), 'the timed-out job to settle');
     const row = (await jobs(t, topic.id, true)).find(({ id }) => id === limited.id)!;
     assert.equal(row.checkEvery, 30);
     assert.equal(row.timeout, 1);
     assert.equal(row.status, 'failed');
     assert.equal(row.timedOut, true);
-    assert.match(t.messages.get(row.messageId!)!.content, /^@me 触发了后台命令\n\n后台任务超时/);
+    assert.equal(row.messageId, limitedStart.messageId);
+    const report = t.messages.get(row.messageId!)!;
+    assert.match(report.content, /^@me 触发了后台命令\n\n后台任务超时/);
+    assert.deepEqual(report.to, [ann.id]);
     assert.deepEqual((await checks(t, topic.id)).map(({ id }) => id), [task.id]);
     assert.deepEqual(openJobs(t).map(({ jobId }) => jobId), [jobId]);
   } finally {
