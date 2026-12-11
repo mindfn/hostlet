@@ -40,6 +40,7 @@
         {
           "type": "section",
           "title": "t:keys.accounts",
+          "when": ["!$.keysLoading", "!$.keysError"],
           "actions": [
             {
               "type": "button",
@@ -186,7 +187,7 @@
         {
           "type": "section",
           "title": "t:keys.apiTitle",
-          "when": "$.showKeys",
+          "when": ["$.showKeys", "!$.keysLoading", "!$.keysError"],
           "actions": [
             {
               "type": "button",
@@ -300,26 +301,9 @@
       "vm": "plugin:keys/quotas",
       "blocks": [
         {
-          "type": "empty",
-          "text": "t:keys.loading",
-          "when": "$.keysLoading"
-        },
-        {
-          "type": "notice",
-          "tone": "warn",
-          "text": "$.keysError",
-          "when": "$.keysError",
-          "action": {
-            "type": "button",
-            "label": "t:keys.reload",
-            "act": "plugin:keys/readQuotaAccounts"
-          }
-        },
-        {
           "type": "view",
           "id": "keys.credentials",
-          "data": "@",
-          "when": ["!$.keysLoading", "!$.keysError"]
+          "data": "@"
         },
         {
           "type": "section",

@@ -92,11 +92,11 @@ export default function (ui) {
       void readCredentialStatus(job);
     }
   }
+  function readCredentialStatusAt(id, signal) { return ui.request('GET', '/api/keys/' + encodeURIComponent(id) + '/status', undefined, signal); }
   async function readCredentialStatus(job) {
     const id = job.id, controller = job.controller, timeout = AbortSignal.timeout(15_000);
     try {
-      const result = await ui.request('GET', '/api/keys/' + encodeURIComponent(id) + '/status', undefined,
-        AbortSignal.any([controller.signal, timeout]));
+      const result = await readCredentialStatusAt(id, AbortSignal.any([controller.signal, timeout]));
       const current = statusJobs.get(id) === job && !controller.signal.aborted && !timeout.aborted;
       if (current) {
         statusStore.set(id, Object.assign({ ready: true }, result));
@@ -508,8 +508,8 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     const stateText = statusPending ? t('statusChecking') : statusError ? '' : account ? t(stateKey) : '';
     const quotaFailure = rep ? quotaState(rep)?.failure?.message || '' : '';
     const unavailable = account ? rowError(account.id) : rowError(g.key);
-    const note = statusError ? t('rowUnavailable', statusError) :
-      unavailable || quotaFailure || (account && status?.quota === false ? t('noQuota') : localGroup && g.quota === false ? t('noQuota') : '');
+    const note = unavailable || (statusError ? t('rowUnavailable', statusError) :
+      quotaFailure || (account && status?.quota === false ? t('noQuota') : localGroup && g.quota === false ? t('noQuota') : ''));
     return {
       key: g.key, id: account?.id, title: account ? account.name : client,
       identity: { name: client, avatarPath: account?.icon || g.icon, color: account?.color || g.color },
@@ -677,12 +677,14 @@ async function hlAccountTerminal(account) {
   const terminal = await ui.request('POST', '/api/keys/' + account.id + '/login', {});
   const title = t('loginTitle', account.name);
   const command = { path: terminal.path, title: title, onExit: async function (frame) {
-    if (frame.code !== 0 || frame.signal) return;
-    const status = await requestCredentialStatus(account.id, true);
-    if (!status?.loggedIn) return;
-    if (ui.dialogState()?.commandTerminal !== command) return;
+    if (frame.code !== 0 || frame.signal || ui.dialogState()?.commandTerminal !== command) return;
+    // Verifying a finished login belongs to the terminal, not the visibility-scoped row queue.
+    const status = await readCredentialStatusAt(account.id, AbortSignal.timeout(15_000)).catch(function () { return null; });
+    if (!status?.loggedIn || ui.signal.aborted || ui.dialogState()?.commandTerminal !== command) return;
     ui.closeDialog();
     ui.toast(t('loginSaved', account.name));
+    // A concurrent login-change push may already be refreshing this row.
+    if (!statusJobs.has(account.id)) void hlAccountRefresh(account.id).catch(ui.fail);
   } };
   ui.dialog({ title: title, layout: 'viewport', text: account.dir && t('loginDir', account.dir),
     commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
@@ -986,11 +988,8 @@ actions.hlKeyRemove = function (d) {
     });
   }
   document.addEventListener('visibilitychange', function () {
-    syncQuotaTargets();
-    if (document.visibilityState !== 'hidden') {
-      update();
-      ui.render();
-    }
+    update();
+    if (document.visibilityState !== 'hidden') ui.render();
   }, { signal: ui.signal });
 
   function update() {

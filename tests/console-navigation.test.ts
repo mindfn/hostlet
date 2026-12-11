@@ -10803,13 +10803,22 @@ test('a queued retry shows the original reason and an active reply link until it
 
 test('login directly from Keys mounts the command terminal even on a fresh console page', async () => {
   const nav = consoleNav(true);
-  nav.run(`globalThis.render = () => {}; globalThis.toast = () => {};
-    let saved = false;
+  nav.run(`globalThis.render = () => {};
+    const loginToasts = [];
+    globalThis.__loginToasts = loginToasts;
+    globalThis.toast = (text) => loginToasts.push(text);
+    let saved = false, deferStatus = false, pendingStatus = null, statusCalls = 0;
+    globalThis.__statusCalls = () => statusCalls;
+    document.addEventListener = function (name, fn) { if (name === 'visibilitychange') globalThis.__visibilityChanged = fn; };
     const account = { id: 'account_a', name: 'Work', adapter: 'work', adapterTitle: 'Work client', method: 'login', methodName: 'Login', dir: '/profiles/work' };
-    globalThis.hlFetch = async (method, path) => {
+    globalThis.hlFetch = async (method, path, body, signal) => {
       if (method === 'POST') return { path: '/api/terminals/fixture' };
       if (path === '/api/keys') return [account];
-      if (path === '/api/keys/account_a/status') return { loggedIn: saved, quota: false, canLogin: true };
+      if (path === '/api/keys/account_a/status') {
+        statusCalls++;
+        if (deferStatus) return new Promise((resolve) => { pendingStatus = { resolve, signal }; });
+        return { loggedIn: saved, quota: false, canLogin: true };
+      }
       if (path === '/api/keys/accounts/local' || path === '/api/keys/tiers') return [];
       return [];
     };`);
@@ -10825,8 +10834,49 @@ test('login directly from Keys mounts the command terminal even on a fresh conso
   assert.ok(nav.run('S.dialog'), 'an exit without a saved credential keeps its terminal');
   await nav.run('saved = true; S.dialog.commandTerminal.onExit({code: 1})');
   assert.ok(nav.run('S.dialog'), 'an error exit remains visible');
-  await nav.run('S.dialog.commandTerminal.onExit({code: 0})');
+
+  await nav.run(`(async () => {
+    deferStatus = true;
+    const done = S.dialog.commandTerminal.onExit({ code: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (!pendingStatus) throw new Error('terminal confirmation did not read status');
+    if (pendingStatus.signal?.aborted) throw new Error('terminal confirmation was tied to the row queue');
+    const confirmation = pendingStatus;
+    pendingStatus = null;
+    deferStatus = false;
+    PLUG_INDEX.get('keys').ui.events['keys.login_changed']({ id: 'account_a' });
+    confirmation.resolve({ loggedIn: true, quota: false, canLogin: true });
+    await done;
+  })()`);
   assert.equal(nav.run('S.dialog'), null);
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__loginToasts)') as string), ['已登录「Work」']);
+
+  await nav.run("A['plugin:keys/hlAccountLogin']({ id: 'account_a' })");
+  assert.ok(nav.run('S.dialog.commandTerminal'));
+  await new Promise((r) => setTimeout(r, 10));
+  const beforeHidden = Number(nav.run('__statusCalls()'));
+  await nav.run(`(async () => {
+    document.visibilityState = 'hidden';
+    __visibilityChanged();
+    deferStatus = true;
+    const done = S.dialog.commandTerminal.onExit({ code: 0 });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    if (!pendingStatus) throw new Error('hidden terminal confirmation did not read status');
+    const confirmation = pendingStatus;
+    pendingStatus = null;
+    deferStatus = false;
+    confirmation.resolve({ loggedIn: true, quota: false, canLogin: true });
+    await done;
+  })()`);
+  assert.equal(Number(nav.run('__statusCalls()')) - beforeHidden, 1, 'hidden completion uses one independent status read');
+  assert.equal(nav.run('S.dialog'), null);
+  assert.equal(JSON.parse(nav.run('JSON.stringify(__loginToasts)') as string).length, 2);
+  await nav.run(`(async () => {
+    document.visibilityState = 'visible';
+    __visibilityChanged();
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  })()`);
+  assert.match(nav.run("VM['plugin:keys/page']().accounts[0].sub") as string, /已保存登录/);
 });
 
 test('keys page shows local defaults and managed accounts together with deduplicated quotas, expands details, and refreshes on demand', async () => {
@@ -11158,6 +11208,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (path === '/api/keys/account_bad/status') return Promise.reject(new Error('bad probe'));
       if (path === '/api/keys/key_qiniu/status') return Promise.resolve({ quotaMember: 'm_qiniu' });
       if (path === '/api/keys/key_qiniu/models') return Promise.reject(new Error('try failed'));
+      if (method === 'DELETE' && path === '/api/keys/account_bad') return Promise.reject(new Error('directory deletion blocked'));
       if (path === '/api/keys/accounts/clients') return Promise.resolve([{ name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] }]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new', dir: '/tmp/account_new' });
       if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
@@ -11199,6 +11250,35 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   const afterTry = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.equal(afterTry.keys[0].quotaNote, 'try failed');
   assert.equal(afterTry.accounts[1].quotaNote, '这一行暂不可用：bad probe');
+
+  nav.run("A['plugin:keys/hlKeyRemove']({ id: 'account_bad' })");
+  await nav.run('S.dialog.on()');
+  const afterRemove = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
+  assert.equal(afterRemove.accounts[1].quotaNote, 'directory deletion blocked');
+  assert.match(afterRemove.accounts[0].sub, /已保存登录/);
+  assert.equal(afterRemove.keys[0].quotaNote, 'try failed');
+
+  const gated = JSON.parse(nav.run(`(() => {
+    const normal = VM['plugin:keys/page']();
+    const loading = pdlViewOf('keys.credentials', { ...normal, keysLoading: true, keysError: '' });
+    const failed = pdlViewOf('keys.credentials', { ...normal, keysLoading: false, keysError: 'list failed' });
+    const opsLoading = pdlViewOf('ops.quotas', { ...VM['plugin:keys/quotas'](), keysLoading: true, keysError: '' });
+    const opsFailed = pdlViewOf('ops.quotas', { ...VM['plugin:keys/quotas'](), keysLoading: false, keysError: 'list failed' });
+    const normalHtml = pdlViewOf('keys.credentials', normal);
+    return JSON.stringify({ loading, failed, opsLoading, opsFailed, normalHtml });
+  })()`) as string);
+  for (const html of [gated.loading, gated.opsLoading]) {
+    assert.equal((html.match(/正在读取账号/g) || []).length, 1);
+    assert.doesNotMatch(html, /list failed|重新读取/);
+    assert.doesNotMatch(html, /客户端账号|API 密钥/);
+  }
+  for (const html of [gated.failed, gated.opsFailed]) {
+    assert.equal((html.match(/list failed/g) || []).length, 1);
+    assert.equal((html.match(/重新读取/g) || []).length, 1);
+    assert.doesNotMatch(html, /客户端账号|API 密钥/);
+  }
+  assert.match(gated.normalHtml, /客户端账号/);
+  assert.match(gated.normalHtml, /API 密钥/);
 });
 
 test('ops puts credential sources in quotas and renders one selectable reset-aware history in usage', async () => {
