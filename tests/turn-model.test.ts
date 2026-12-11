@@ -139,6 +139,15 @@ test('Claude settles on the real result after a resumed session\'s empty notific
     assert.match(cutTurn.error ?? '', /Fixture interrupted transport/);
     assert.doesNotMatch(cutTurn.error ?? '', /没有产出任何内容/);
     assert.equal(t.messages.page(cutTopic).filter((message) => message.from.id === cut.id).at(-1)?.content, 'Fixture partial');
+
+    // A real turn that answered nothing keeps its own usage; the replayed notification's zero does not win.
+    const silentTopic = t.topics.create({ title: 'Claude silent answer' }).id;
+    const silent = member(t, 'Silent', 'claude', command('claude', 'notification-empty-answer'));
+    const silentTurn = await say(t, silentTopic, silent);
+    assert.equal(silentTurn.status, 'failed');
+    assert.match(silentTurn.error ?? '', /没有产出任何内容/);
+    assert.deepEqual(silentTurn.usage && { inputTokens: silentTurn.usage.inputTokens, outputTokens: silentTurn.usage.outputTokens },
+      { inputTokens: 24, outputTokens: 6 });
   } finally {
     await t.close();
   }

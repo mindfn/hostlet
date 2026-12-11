@@ -420,9 +420,10 @@ function open(ctx: InstanceContext): Instance {
       turn = id;
       stopped = false;
       const state: ClaudeOutput = {};
-      // Content this turn has shown of its own, and the last quiet result frame, settled only on a clean exit without more.
+      // Content this turn has shown of its own, and the last quiet result frame with its usage, settled on a clean exit.
       let answered = false;
       let prelude: Extract<InstanceEvent, { type: 'turn_end' }> | undefined;
+      let preludeUsage: Extract<InstanceEvent, { type: 'usage' }> | undefined;
       const model = configuredModel(options);
       let alias: string | undefined;
       const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
@@ -454,8 +455,11 @@ function open(ctx: InstanceContext): Instance {
               else end(event.outcome, event.error, event.failure, event.retryAt);
               continue;
             }
-            // The held frame's zero usage does not belong to this turn; keep only what a real result reports.
-            if (event.type === 'usage' && quiet) continue;
+            // The held frame's usage belongs to the turn only if it turns out to be the answer; keep it for that.
+            if (event.type === 'usage' && quiet) {
+              preludeUsage = event;
+              continue;
+            }
             if (turn === id || event.type === 'session') {
               // A message boundary names the message with an empty delta; only text, thinking and tools are content.
               if (event.type === 'tool' || ((event.type === 'text' || event.type === 'thinking') && event.delta !== '')) {
@@ -473,8 +477,11 @@ function open(ctx: InstanceContext): Instance {
         if (child === started) child = undefined;
         if (turn !== id) return;
         if (stopped) end('canceled');
-        // A clean exit that never got past the replayed notification is the empty turn it looks like.
-        else if (prelude && code === 0 && !answered) end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+        // A clean exit that never got past the replayed notification is the empty turn it looks like; its usage is real.
+        else if (prelude && code === 0 && !answered) {
+          if (preludeUsage) ctx.emit(preludeUsage);
+          end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+        }
         // Anything else lost the rest of the answer: keep the partial text, the exit code and the diagnostic.
         else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
       });

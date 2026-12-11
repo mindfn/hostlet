@@ -56,6 +56,14 @@ if (protocol === 'claude') {
       }, 25);
       return;
     }
+    // A turn that really ran and answered nothing reports its own usage, not the replayed notification's.
+    if (scenario === 'notification-empty-answer') {
+      send({ type: 'result', subtype: 'success', result: '', usage: { input_tokens: 0, output_tokens: 0 } });
+      setTimeout(() => {
+        send({ type: 'result', subtype: 'success', result: '', usage: { input_tokens: 24, output_tokens: 6 } });
+      }, 25);
+      return;
+    }
     send({ type: 'assistant', message: { model: scenario === 'explicit' ? '<synthetic>' : 'claude-main', content: [{ type: 'text', text: 'Fixture reply' }] } });
     send({ type: 'assistant', parent_tool_use_id: 'helper', message: { model: 'claude-helper', content: [] } });
     send({ type: 'assistant', message: { model: '<synthetic>', content: [] } });
