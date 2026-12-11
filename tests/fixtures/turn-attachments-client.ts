@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { text } from 'node:stream/consumers';
 
@@ -39,13 +39,19 @@ if (client === 'claude') {
         break;
       case 'turn/start':
         record({ method, input: params.input });
-        reply({ turn: { id: codexTurnId } });
-        if (!params.input[0].text.includes('Hold this turn for an append')) {
-          rpc({ method: 'item/completed', params: {
-            threadId: sessionId, turnId: codexTurnId, item: { id: 'm', type: 'agentMessage', phase: 'final_answer', text: 'ok' },
-          } });
-          rpc({ method: 'turn/completed', params: { threadId: sessionId, turn: { id: codexTurnId, status: 'completed' } } });
+        if (params.input[0].text.includes('Hold this turn for an append')) {
+          const gate = setInterval(() => {
+            if (!existsSync(output + '.append')) return;
+            clearInterval(gate);
+            reply({ turn: { id: codexTurnId } });
+          }, 10).unref();
+          break;
         }
+        reply({ turn: { id: codexTurnId } });
+        rpc({ method: 'item/completed', params: {
+          threadId: sessionId, turnId: codexTurnId, item: { id: 'm', type: 'agentMessage', phase: 'final_answer', text: 'ok' },
+        } });
+        rpc({ method: 'turn/completed', params: { threadId: sessionId, turn: { id: codexTurnId, status: 'completed' } } });
         break;
       case 'turn/steer':
         record({ method, input: params.input, expectedTurnId: params.expectedTurnId });

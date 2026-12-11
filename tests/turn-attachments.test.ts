@@ -55,6 +55,14 @@ test('Codex starts and steers with only the images from each delivered message b
   t.after(() => host.close());
   const topic = host.topics.create({ title: 'Codex images' });
   const file = join(topic.dir, 'codex-inputs.jsonl');
+  const startGate = file + '.append';
+  const append = host.instances.append.bind(host.instances);
+  t.mock.method(host.instances, 'append', (...args: Parameters<typeof append>) => {
+    const delivery = append(...args);
+    // The fixture withholds the native turn ID until the adapter has received the append.
+    writeFileSync(startGate, '');
+    return delivery;
+  });
   const member = host.members.save({ name: 'Image Codex', adapter: 'codex', options: { command: command('codex', file) } });
   const send = (content: string, paths: string[] = [], replyTo?: string, targets = [member.id]) =>
     host.a2a.send({ topicId: topic.id, from: owner, targets, content, attachments: paths, ...(replyTo ? { replyTo } : {}) }).message;
