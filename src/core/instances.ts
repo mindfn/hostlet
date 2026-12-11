@@ -185,7 +185,7 @@ export interface TopicSessionInfo {
   instance?: InstanceInfo & { context?: { used: number; size: number } };
 }
 
-export type SessionEndReason = 'sealed' | 'prompt' | 'gone' | 'adopted' | 'adapter' | 'account' | 'expired';
+export type SessionEndReason = 'sealed' | 'threshold' | 'prompt' | 'gone' | 'adopted' | 'adapter' | 'account' | 'expired';
 export interface SessionEndInfo {
   memberId: string;
   sessionId: string;
@@ -245,8 +245,8 @@ export interface Instances {
   opening(topicId: string, memberId: string): boolean;
   /** Whether any topic holds a session the member's client made outside the host, taken in and not yet given a turn. */
   hasAdopted(memberId: string): boolean;
-  /** Forget the pair's session: the next instance opens a new one. */
-  seal(topicId: string, memberId: string): Promise<void>;
+  /** Forget the pair's session: the next instance opens a new one. `threshold` when its context filled up, else `sealed`. */
+  seal(topicId: string, memberId: string, reason?: 'sealed' | 'threshold'): Promise<void>;
   /**
    * The sessions the member's client already has under a directory, as its adapter lists them; `topicId` on one that
    * is some pair's session here already. Throws when the client cannot say.
@@ -1249,7 +1249,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           sessions.set(row.member_id, {
             topicId, memberId: row.member_id, updatedAt: row.updated_at, sessionId,
             adopted: sessionId !== null && row.adopted === 1,
-            sealed: row.session_id === null && latestSessionEnd(topicId, row.member_id) === 'sealed',
+            sealed: row.session_id === null && ['sealed', 'threshold'].includes(latestSessionEnd(topicId, row.member_id) ?? ''),
           });
         }
         for (const handle of handles.values()) {
@@ -1324,7 +1324,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
             : `${adapter?.title ?? adapterName} 不支持用密钥，只能用它自己登录的账号：到成员的「编辑」里去掉密钥`);
         }
       },
-      async seal(topicId, memberId) {
+      async seal(topicId, memberId, reason = 'sealed') {
         const prev = sessionRow(topicId, memberId);
         const live = handles.get(key(topicId, memberId));
         const endedId = prev?.session_id ?? live?.sessionId;
@@ -1333,7 +1333,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
         // stop removes idle handles synchronously and marks any busy handle to retire once settled.
         const stopped = instances.stop({ topicId, memberId }, { force: false, retire: true, reason: '会话已封存' });
         clearSession(topicId, memberId);
-        recordSessionEnd(topicId, memberId, endedId, 'sealed', endedAdapter);
+        recordSessionEnd(topicId, memberId, endedId, reason, endedAdapter);
         await stopped;
       },
     };

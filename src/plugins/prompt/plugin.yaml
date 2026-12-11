@@ -48,3 +48,19 @@ configuration:
         zh: 留空使用内置默认中英文提醒模板；支持 {count} 占位符代入当前楼内回复数。
         en: Leave empty to use the built-in reminder template. Supports {count} for the current reply count in this floor.
     default: ''
+  - key: openingBudget
+    kind: number
+    label:
+      default: 开场字数上限
+      translations:
+        zh: 开场字数上限
+        en: Opening length budget
+    description:
+      default: 新会话首轮里「接手点、主题、续接」三节合计的字数上限，按实际渲染后的文字计。超出时先删续接，再删主题的末尾条目，最后才动接手点，被删处留「另有 N 项」和查询入口。设为 0 不裁剪。
+      translations:
+        zh: 新会话首轮里「接手点、主题、续接」三节合计的字数上限，按实际渲染后的文字计。超出时先删续接，再删主题的末尾条目，最后才动接手点，被删处留「另有 N 项」和查询入口。设为 0 不裁剪。
+        en: Character budget for the pick-up, topic and resume sections of a new session's first turn, measured on the rendered text. Over budget, resume goes first, then the topic's last entries, then pick-up; each cut leaves a count and where to look. Set 0 to never trim.
+    default: 6000
+    minimum: 0
+    unit: chars
+    integer: true

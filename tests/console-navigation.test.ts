@@ -6955,17 +6955,14 @@ test('expanded execution rows fetch member history, retain real reply addresses,
   assert.equal(run('HU.runSessionKey'), sess);
   assert.equal(run("rtTabs('panel').filter(t => t.k.indexOf('sess:') === 0).length"), 0, 'opening it again still makes no session tab');
 
-  run("globalThis.__toasts = []; toast = (msg) => __toasts.push(msg); reply(topicPath('first', 'seal'), { mode: 'requested', requestId: 'req_1' })");
+  run("globalThis.__toasts = []; toast = (msg) => __toasts.push(msg); reply(topicPath('first', 'seal'), { sessionId: 's_1' })");
   await run("A.hlSeal({ id: 'recent' })");
   assert.equal(run('S.dialog'), null, 'sealing from the execution panel does not open a confirmation dialog');
   assert.deepEqual(
     json("requests.filter(r => r.method === 'POST' && r.path === topicPath('first', 'seal')).map(r => r.body)"),
     [{ memberId: 'recent' }],
   );
-  assert.deepEqual(json('__toasts'), ['正在后台记录 recent 的进度并封存会话']);
-  run("reply(topicPath('first', 'seal'), { mode: 'silent', sessionId: 's_1' })");
-  await run("A.hlSeal({ id: 'recent' })");
-  assert.deepEqual(json('__toasts'), ['正在后台记录 recent 的进度并封存会话', '已静默封存 recent 的会话']);
+  assert.deepEqual(json('__toasts'), ['已封存 recent 的会话']);
   run("fixtureTopicAt(0).archivedAt = 1");
   assert.equal(run("rows('recent').canStop || rows('recent').canSeal"), false);
 });

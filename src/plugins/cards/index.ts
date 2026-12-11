@@ -1,7 +1,7 @@
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import {
-  address, errorText, HttpError, log, object, OWNER_ID, sendUserFile, visibleTo,
+  address, errorText, HttpError, log, object, OWNER_ID, sendUserFile, visibleInTurn, visibleTo,
 } from 'hostlet/sdk';
 import type {
   Answered, Card, CardAnswer, CardResult, Cards, Consumer, InputConsumer, InputValues, Message, NewCard, Part, Plugin, Quorum, Sender, SignField, Signature,
@@ -481,6 +481,22 @@ const cardsPlugin: Plugin = {
       }
     }
 
+    ctx.note('topic.context', { title: '② 和我有关、还没了结的卡片：我发起的待答卡片，邀我会签而我还没签的卡片', when: '新会话首轮' });
+    ctx.hook('topic.context', ({ topicId, member, opening, visibility }) => {
+      if (opening !== true || !member) return undefined;
+      const lines = cards.pending({ topicId }).flatMap((message) => {
+        const card = cardOf(message);
+        if (!card || message.status === 'processing' || !visibleInTurn(message.visibility, member.id, visibility)) return [];
+        const at = `#${address.message(topicId, message.id)}`;
+        if (askerOf(message.from, card.by) === member.id) return [`- 我发起的「${card.title}」，等 ${(card.to ?? message.to).map(name).join('、') || '机主'} 答复：${at}`];
+        const quorum = card.quorum;
+        if (quorum?.openedAt !== undefined && !quorum.blocked && quorum.who.includes(member.id) && !card.signs?.some((one) => one.by === member.id)) {
+          return [`- 「${card.title}」邀我会签，还没签（已签 ${card.signs?.length ?? 0}，需 ${quorum.need} 票通过）：${at}`];
+        }
+        return [];
+      });
+      return lines.length ? { section: 'pickup' as const, title: '和我有关的卡片', lines, more: '用 topic_read 在频道里查看' } : undefined;
+    });
     const pendingForOwner = (topicId?: string) => cards.pending(topicId ? { topicId } : {})
       .filter((m) => m.to.includes(OWNER_ID) && visibleTo(m.visibility, OWNER_ID));
     ctx.on('push.connected', ({ id }) => push.send('cards.changed', pendingForOwner(), id));

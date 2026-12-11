@@ -1,16 +1,24 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
+import { rm } from 'node:fs/promises';
+import { DatabaseSync } from 'node:sqlite';
 import { SessionGoneError } from '../src/core/types.ts';
 import type { Adapter, InstanceEvent } from '../src/core/types.ts';
+import type { ContextBlock } from '../src/core/topics.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { mention, pauseTurnInput, testHost, until } from './helpers.ts';
+import { fitOpening, openingText } from '../src/plugins/prompt/opening.ts';
+import { registerMessageSearchText } from '../src/core/message-search.ts';
+import { dropAutoHandoff, memberNotes } from '../scripts/drop-auto-handoff.ts';
+import { mention, testHost, until } from './helpers.ts';
 
-async function callMemberTool(t: Awaited<ReturnType<typeof testHost>>, topicId: string, memberId: string, name: string, args: unknown) {
+type T = Awaited<ReturnType<typeof testHost>>;
+
+async function callMemberTool(t: T, topicId: string, memberId: string, name: string, args: unknown, server = 'hostlet') {
   const member = t.members.get(memberId)!;
   const servers = (await t.host.runtime.serial('session.mcp', { topicId, member })).flat();
-  const { url, headers } = servers.find((s) => s.name === 'hostlet')!;
+  const { url, headers } = servers.find((s) => s.name === server)!;
   const res = await fetch(url!, {
     method: 'POST',
     headers: { 'content-type': 'application/json', ...headers },
@@ -33,74 +41,51 @@ async function fixture(adapter = 'echo', plugins: Plugin[] = []) {
     });
     const text = await response.text();
     assert.equal(response.status, 200, text);
-    return JSON.parse(text) as { mode: 'requested' | 'silent'; requestId?: string; sessionId?: string };
+    return JSON.parse(text) as { sessionId?: string; mode?: string };
   };
-  return { t, member, topic, file, seal };
+  const turns = (n: number, what: string) => until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === n, what);
+  return { t, member, topic, file, seal, turns };
 }
 
 function controlledPlugin(name = 'handoff-controlled') {
   let seq = 0;
-  let nextTurnError: { error: string; failure?: 'account' | 'provider' } | undefined;
-  let nextTurnOutcome: 'completed' | 'failed' | 'silent' = 'completed';
-  let nextReply = '成员进度记录';
-  let goneSessions = new Set<string>();
-  let hold: { emit: (event: InstanceEvent) => void; turnId: string } | undefined;
+  let nextUsage: { contextUsed: number; contextSize: number } | undefined;
+  const goneSessions = new Set<string>();
+  let hold: { emit: (event: InstanceEvent) => void; turnId: string } | null | undefined;
   let startGate: PromiseWithResolvers<void> | undefined;
   let startEntered = 0;
-  const startedInputs: { sessionId?: string; opening?: boolean; text?: string }[] = [];
-
   const adapter: Adapter = {
     title: name,
     protocols: ['openai'],
     applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
     open({ emit }) {
-      let currentSession = '';
       let activeTurn: string | undefined;
       return {
         async start(input) {
           startEntered++;
           if (startGate) await startGate.promise;
-          if (input.sessionId && goneSessions.has(input.sessionId)) {
-            throw new SessionGoneError(`session ${input.sessionId} gone`);
-          }
-          currentSession = input.sessionId ?? `${name}-${++seq}`;
-          startedInputs.push({ sessionId: currentSession, opening: input.opening });
-          emit({ type: 'session', id: currentSession });
-          return currentSession;
+          if (input.sessionId && goneSessions.has(input.sessionId)) throw new SessionGoneError(`session ${input.sessionId} gone`);
+          const session = input.sessionId ?? `${name}-${++seq}`;
+          emit({ type: 'session', id: session });
+          return session;
         },
         send(input) {
-          const last = startedInputs.at(-1);
-          if (last && last.sessionId === currentSession && last.text === undefined) last.text = input.text;
           activeTurn = input.turnId;
           if (hold === null) {
             hold = { emit, turnId: input.turnId };
             return;
           }
-          if (nextTurnError) {
-            const fail = nextTurnError;
-            nextTurnError = undefined;
-            activeTurn = undefined;
-            emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: fail.error, ...(fail.failure ? { failure: fail.failure } : {}) });
-            return;
-          }
-          if (nextTurnOutcome === 'failed') {
-            nextTurnOutcome = 'completed';
-            activeTurn = undefined;
-            emit({ type: 'turn_end', turn: input.turnId, outcome: 'failed', error: '总结阶段上下文溢出' });
-            return;
-          }
-          const text = nextTurnOutcome === 'silent' ? 'NO_REPLY' : nextReply;
-          nextTurnOutcome = 'completed';
-          emit({ type: 'text', turn: input.turnId, delta: text });
+          emit({ type: 'text', turn: input.turnId, delta: '好的' });
+          if (nextUsage) emit({ type: 'usage', turn: input.turnId, usage: nextUsage });
+          nextUsage = undefined;
           activeTurn = undefined;
           emit({ type: 'turn_end', turn: input.turnId, outcome: 'completed' });
         },
         async interrupt() {
-          if (activeTurn) {
-            const turn = activeTurn;
-            activeTurn = undefined;
-            emit({ type: 'turn_end', turn, outcome: 'canceled', error: '用户取消' });
-          }
+          if (!activeTurn) return;
+          const turn = activeTurn;
+          activeTurn = undefined;
+          emit({ type: 'turn_end', turn, outcome: 'canceled', error: '用户取消' });
         },
         answer() {},
         async stop() {},
@@ -116,667 +101,658 @@ function controlledPlugin(name = 'handoff-controlled') {
   };
   return {
     plugin,
-    startedInputs,
     goneSessions,
-    setNextReply(text: string) { nextReply = text; },
-    setNextOutcome(outcome: 'completed' | 'failed' | 'silent') { nextTurnOutcome = outcome; },
-    setNextError(error: string, failure?: 'account' | 'provider') { nextTurnError = { error, failure }; },
-    holdNext() { hold = null as unknown as undefined; },
+    useNext(usage: { contextUsed: number; contextSize: number }) { nextUsage = usage; },
+    holdNext() { hold = null; },
     waiting: () => hold,
     pauseStart() { startGate = Promise.withResolvers<void>(); },
     releaseStart() { startGate?.resolve(); startGate = undefined; },
     startCount: () => startEntered,
-    releaseHold(outcome: 'completed' | 'canceled', text = '') {
+    releaseHold(text = '', usage?: { contextUsed: number; contextSize: number }) {
       const current = hold;
       assert.ok(current);
       hold = undefined;
       if (text) current.emit({ type: 'text', turn: current.turnId, delta: text });
-      current.emit({ type: 'turn_end', turn: current.turnId, outcome, ...(outcome === 'canceled' ? { error: '已取消' } : {}) });
+      if (usage) current.emit({ type: 'usage', turn: current.turnId, usage });
+      current.emit({ type: 'turn_end', turn: current.turnId, outcome: 'completed' });
     },
   };
 }
 
-test('shadow handoff requests keep the public channel quiet and deduplicate outstanding requests', async (tCtx) => {
-  const { t, member, topic, file, seal } = await fixture('plain');
-  tCtx.after(() => t.close());
-
-  const first = await seal();
-  assert.equal(first.mode, 'requested');
-  assert.ok(first.requestId);
-  await until(() => existsSync(file), 'the first handoff');
-  assert.equal(t.messages.page(topic.id).length, 0, 'shadow handoff leaves the public channel untouched');
-
-  const resume = pauseTurnInput(t);
-  tCtx.after(resume);
-  const ordinary = t.say(topic.id, `${mention('ann')} 继续原工作\n!say 普通回合的答复`).message;
-  const next = await seal();
-  assert.equal(next.mode, 'requested');
-  assert.ok(next.requestId);
-  assert.notEqual(next.requestId, first.requestId);
-  assert.equal((await seal()).requestId, next.requestId, 'there is only one outstanding request');
-  resume();
-
-  await until(() => !!t.messages.readBy(next.requestId!) && t.instances.session(topic.id, member.id) === undefined, 'shadow reply and seal');
-  const earlierReply = t.messages.readBy(ordinary.id)!;
-  assert.deepEqual(earlierReply.read, [ordinary.id]);
-  assert.equal(earlierReply.content, '普通回合的答复');
-  assert.equal(readFileSync(file, 'utf8').trim(), t.messages.readBy(next.requestId!)!.content);
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.deepEqual(t.messages.page(topic.id).map((m) => m.id), [ordinary.id, earlierReply.id], 'public channel only shows ordinary messages');
+/** Where each part of an opening starts, -1 when it is not there. */
+const sections = (text: string) => ({
+  pickup: text.indexOf('[接手点'),
+  topic: text.indexOf('[你所在的主题]'),
+  resume: text.indexOf('[续接'),
 });
 
-test('the latest independent shadow answer to a handoff supplies the notes', async (tCtx) => {
-  const client = controlledPlugin();
-  const { t, member, topic, file, seal } = await fixture('handoff-controlled', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  client.holdNext();
-  const asked = await seal();
-  assert.equal(asked.mode, 'requested');
-  assert.ok(asked.requestId);
-  await until(() => !!client.waiting(), 'shadow handoff turn to open');
-
-  const post = (replyTo: string, content: string) => t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: member.id }, replyTo, content,
-  }).message;
-  post(asked.requestId, '草稿');
-  const notes = post(asked.requestId, '完成第一步，下次从第二步继续。');
-  assert.equal(notes.visibility, 'shadow');
-  assert.equal(existsSync(file), false, 'wait for a successful turn end');
-  client.releaseHold('completed', 'NO_REPLY');
-
-  await until(() => !t.a2a.live(topic.id).length && existsSync(file), 'shadow handoff turn to settle');
-  assert.equal(t.messages.readBy(asked.requestId)?.id, notes.id);
-  assert.equal(readFileSync(file, 'utf8').trim(), notes.content);
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(t.messages.page(topic.id).length, 0);
-});
-
-for (const outcome of ['silent', 'canceled'] as const) {
-  test(`a ${outcome} shadow handoff keeps the session and allows a fresh request`, async (tCtx) => {
-    const client = controlledPlugin();
-    const { t, member, topic, file, seal } = await fixture('handoff-controlled', [client.plugin]);
-    tCtx.after(() => t.close());
-
-    client.setNextReply('已完成初始调研');
-    t.say(topic.id, `${mention('ann')} 开始任务`);
-    await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-    const sessionBefore = t.instances.session(topic.id, member.id);
-    assert.ok(sessionBefore);
-
-    if (outcome === 'silent') client.setNextOutcome('silent');
-    else client.holdNext();
-
-    const asked = await seal();
-    assert.equal(asked.mode, 'requested');
-    if (outcome === 'canceled') {
-      await until(() => !!client.waiting(), 'shadow request to reach client');
-      await t.a2a.stop(topic.id, member.id);
-    }
-    await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'shadow turn to settle');
-    assert.equal(existsSync(file), false);
-    assert.equal(t.instances.session(topic.id, member.id), sessionBefore);
-
-    client.setNextReply('目标：补齐测试。下一步：提交复核。');
-    const retry = await seal();
-    assert.equal(retry.mode, 'requested');
-    assert.notEqual(retry.requestId, asked.requestId);
-    await until(() => existsSync(file) && t.instances.session(topic.id, member.id) === undefined, 'retry seal');
-    assert.equal(readFileSync(file, 'utf8').trim(), '目标：补齐测试。下一步：提交复核。');
-  });
-}
-
-test('a failed shadow handoff falls back to silent structured handoff and seals the session', async (tCtx) => {
-  const client = controlledPlugin();
-  const { t, member, topic, file, seal } = await fixture('handoff-controlled', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  t.topics.setSummary(topic.id, '本主题负责验证静默兜底交接。');
-  const origin = t.say(topic.id, `${mention('ann')} 请先分析现状`).message;
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-  await t.host.runtime.get('entry').invoke('plans.note', {
-    title: '补齐宿主侧静默兜底',
-    topic: topic.id,
-    state: 'doing',
-    message: origin.id,
-  });
-  const oldSession = t.instances.session(topic.id, member.id)!;
-  assert.ok(oldSession);
-
-  client.setNextOutcome('failed');
-  const asked = await seal();
-  assert.equal(asked.mode, 'requested');
-  await until(() => existsSync(file) && t.instances.session(topic.id, member.id) === undefined, 'fallback seal after failed summary');
-
-  const content = readFileSync(file, 'utf8');
-  assert.match(content, /\[宿主自动结构化交接\]/);
-  assert.match(content, new RegExp(`上一轮客户端会话：${oldSession}`));
-  assert.doesNotMatch(content, /总结阶段上下文溢出/, 'shadow turn raw error body is redacted before persistence');
-  assert.match(content, /原会话进度总结失败，由宿主静默封存/);
-  assert.match(content, /本主题负责验证静默兜底交接/);
-  assert.match(content, /补齐宿主侧静默兜底/);
-  assert.match(content, /请先分析现状/);
-  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: oldSession, reason: 'sealed' }]);
-});
-
-test('switching adapter silently seals and writes structured handoff injected on next opening', async (tCtx) => {
-  const clientA = controlledPlugin('adapter-a');
-  const clientB = controlledPlugin('adapter-b');
-  const { t, member, topic, file } = await fixture('adapter-a', [clientA.plugin, clientB.plugin]);
-  tCtx.after(() => t.close());
-
-  t.topics.setSummary(topic.id, '负责跨客户端切换时的会话交接验证。');
-  const firstMsg = t.say(topic.id, `${mention('ann')} 先做一轮设计讨论`).message;
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'first turn on adapter-a');
-  await t.host.runtime.get('entry').invoke('plans.note', {
-    title: '切换 adapter 自动交接',
-    topic: topic.id,
-    state: 'doing',
-    message: firstMsg.id,
-  });
-  const oldSession = t.instances.session(topic.id, member.id)!;
-  assert.ok(oldSession);
-  const publicCountBefore = t.messages.page(topic.id).length;
-
-  t.members.save({ ...member, adapter: 'adapter-b' });
-  await until(() => existsSync(file), 'structured handoff file written on adapter switch');
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(t.messages.page(topic.id).length, publicCountBefore, 'adapter switch does not spam public channel');
-  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: oldSession, reason: 'adapter' }]);
-
-  const notes = readFileSync(file, 'utf8');
-  assert.match(notes, /切换客户端（adapter）/);
-  assert.match(notes, new RegExp(`上一轮客户端会话：${oldSession}（适配器：adapter-a）`));
-  assert.match(notes, /负责跨客户端切换时的会话交接验证/);
-  assert.match(notes, /切换 adapter 自动交接/);
-  assert.match(notes, /先做一轮设计讨论/);
-
-  t.say(topic.id, `${mention('ann')} 用新客户端继续`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'opening turn on adapter-b');
-  const openingTurn = t.a2a.turns(topic.id)[0]!;
-  assert.notEqual(openingTurn.sessionId, oldSession);
-  assert.match(openingTurn.inputText, /\[本主题上次记录的进度和下一步\]/);
-  assert.match(openingTurn.inputText, new RegExp(`上一轮客户端会话：${oldSession}`));
-  assert.match(openingTurn.inputText, /切换 adapter 自动交接/);
-  assert.match(openingTurn.inputText, /\[宿主自动结构化交接\]\n- 以下是封存时记录，仅供回顾；当前约束以 summary\.md 为准。/);
-  assert.match(openingTurn.inputText, /### 主题摘要节选（\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z，仅供回顾；当前以 summary\.md 为准）\n负责跨客户端切换时的会话交接验证。/);
-});
-
-test('switching member account/key silently seals and generates structured handoff without repeating on rename', async (tCtx) => {
-  const client = controlledPlugin('account-client');
-  const { t, member, topic, file } = await fixture('account-client', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  const entry = t.host.runtime.get('entry');
-  const keyA = (await entry.invoke('keys.save', { name: 'Key A', protocol: 'openai', apiKey: 'sk-a' })) as { id: string };
-  const keyB = (await entry.invoke('keys.save', { name: 'Key B', protocol: 'openai', apiKey: 'sk-b' })) as { id: string };
-  t.members.save({ ...member, key: keyA.id });
-  t.topics.setSummary(topic.id, '账号切换交接摘要。');
-
-  t.say(topic.id, `${mention('ann')} 用账号 A 工作`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'turn on key A');
-  const oldSession = t.instances.session(topic.id, member.id)!;
-  assert.ok(oldSession);
-
-  // Renaming without changing key must keep the session.
-  t.members.save({ ...t.members.get(member.id)!, name: 'Ann Renamed' });
-  assert.equal(t.instances.session(topic.id, member.id), oldSession);
-  assert.equal(existsSync(file), false);
-
-  // Switching to key B silently seals the old session and generates structured handoff.
-  t.members.save({ ...t.members.get(member.id)!, key: keyB.id });
-  await until(() => existsSync(file), 'structured handoff file written on account switch');
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: oldSession, reason: 'account' }]);
-  const participant = t.participants(topic.id).find((item) => item.memberId === member.id)!;
-  assert.notEqual(participant.state, 'sealed');
-  assert.equal(participant.sessions.find((s) => s.sessionId === oldSession)?.reason, 'account');
-
-  const notes = readFileSync(file, 'utf8');
-  assert.match(notes, /切换账号（account）/);
-  assert.match(notes, new RegExp(`上一轮客户端会话：${oldSession}`));
-  assert.match(notes, /账号切换交接摘要/);
-
-  t.say(topic.id, `${mention('ann')} 用账号 B 续接`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'opening turn on key B');
-  const openingTurn = t.a2a.turns(topic.id)[0]!;
-  assert.notEqual(openingTurn.sessionId, oldSession);
-  assert.match(openingTurn.inputText, new RegExp(`上一轮客户端会话：${oldSession}`));
-});
-
-test('manual seal falls back immediately when the previous turn failed with account quota or when immediate is set', async (tCtx) => {
-  const client = controlledPlugin('quota-client');
-  const { t, member, topic, file, seal } = await fixture('quota-client', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  t.say(topic.id, `${mention('ann')} 第一轮成功`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-  const oldSession = t.instances.session(topic.id, member.id)!;
-
-  client.setNextError('额度已耗尽', 'account');
-  t.say(topic.id, `${mention('ann')} 第二轮撞额度`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'quota failed turn');
-  assert.equal(t.a2a.turns(topic.id)[0]!.failure, 'account');
-
-  const result = await seal();
-  assert.equal(result.mode, 'silent');
-  assert.equal(result.sessionId, oldSession);
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(t.a2a.turns(topic.id).length, 2, 'no extra doomed turn was sent');
-  const notes = readFileSync(file, 'utf8');
-  assert.match(notes, /额度已耗尽/);
-  assert.match(notes, new RegExp(`上一轮客户端会话：${oldSession}`));
-
-  // Next session works, then explicit immediate: true seals silently without running a summary turn.
-  t.say(topic.id, `${mention('ann')} 恢复后继续`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 3, 'recovered turn');
-  const secondSession = t.instances.session(topic.id, member.id)!;
-  const immediateResult = await seal({ immediate: true });
-  assert.equal(immediateResult.mode, 'silent');
-  assert.equal(immediateResult.sessionId, secondSession);
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(t.a2a.turns(topic.id).length, 3);
-  assert.match(readFileSync(file, 'utf8'), new RegExp(`上一轮客户端会话：${secondSession}`));
-});
-
-test('a missing session (SessionGoneError) writes structured handoff before the replacement opening turn reads topic.context', async (tCtx) => {
-  const client = controlledPlugin('gone-client');
-  const { t, member, topic, file } = await fixture('gone-client', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  t.topics.setSummary(topic.id, '会话丢失自动交接验证。');
-  t.say(topic.id, `${mention('ann')} 首轮上下文`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-  const oldSession = t.instances.session(topic.id, member.id)!;
-  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
-
-  client.goneSessions.add(oldSession);
-  t.say(topic.id, `${mention('ann')} 续接丢失的会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'replacement opening turn');
-
-  assert.equal(existsSync(file), true);
-  const openingTurn = t.a2a.turns(topic.id)[0]!;
-  assert.notEqual(openingTurn.sessionId, oldSession);
-  assert.match(openingTurn.inputText, /\[宿主自动结构化交接\]/);
-  assert.match(openingTurn.inputText, /原会话已不存在（gone）/);
-  assert.match(openingTurn.inputText, new RegExp(`上一轮客户端会话：${oldSession}`));
-});
-
-test('handoff_now keeps member-written notes intact when sealing on turn end', async (tCtx) => {
-  const { t, member, topic, file } = await fixture('echo');
-  tCtx.after(() => t.close());
-
-  t.say(topic.id, `${mention('ann')} 先建立会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'first turn');
-  const oldSession = t.instances.session(topic.id, member.id)!;
-  assert.ok(oldSession);
-
-  const { message } = t.say(topic.id, `${mention('ann')} 本轮结束前主动交接\n!slow 80`);
-  await until(() => t.a2a.live(topic.id).length === 1, 'turn running');
-  const customNotes = '目标：完成发布。\n已完成：单测全绿。\n下一步：等待复核合入。';
-  const result = await callMemberTool(t, topic.id, member.id, 'handoff_now', { notes: customNotes });
-  assert.equal(result.isError, false);
-  await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, member.id) === undefined, 'handoff_now seal');
-
-  assert.equal(readFileSync(file, 'utf8').trim(), customNotes, 'member-written notes are not overwritten by structured fallback');
-  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: oldSession, reason: 'sealed' }]);
-  assert.ok(t.messages.page(topic.id).some((m) => m.id === message.id));
-  assert.equal(t.messages.page(topic.id).some((m) => m.from.kind === 'system'), false, 'handoff_now seal does not spam public system message');
-});
-
-test('structured handoff preserves prior member-written notes and replaces only the auto section on repeated fallback', async (tCtx) => {
-  const clientA = controlledPlugin('preserve-a');
-  const clientB = controlledPlugin('preserve-b');
-  const { t, member, topic, file, seal } = await fixture('preserve-a', [clientA.plugin, clientB.plugin]);
+test('a manual seal ends the session directly and the next opening says when, why and how to look it up', async (tCtx) => {
+  const { t, member, topic, seal, turns } = await fixture('echo');
   tCtx.after(() => t.close());
 
   t.say(topic.id, `${mention('ann')} 第一轮`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'first turn');
-  clientA.setNextReply('成员手写核心结论：方案已定稿。');
-  await seal();
-  await until(() => existsSync(file) && t.instances.session(topic.id, member.id) === undefined, 'member summary sealed');
-  assert.equal(readFileSync(file, 'utf8').trim(), '成员手写核心结论：方案已定稿。');
+  await turns(1, 'first turn');
+  const s1 = t.instances.session(topic.id, member.id)!;
+  assert.ok(s1);
+  const first = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.equal(sections(first).resume, -1, 'a member new to the topic has no resume section');
+  assert.equal(sections(first).pickup, -1, 'nor anything to pick up');
+  assert.ok(sections(first).topic >= 0);
+  const publicBefore = t.messages.page(topic.id).length;
 
-  t.say(topic.id, `${mention('ann')} 第二轮`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 3, 'second session turn');
-  const secondSession = t.instances.session(topic.id, member.id)!;
-  t.members.save({ ...member, adapter: 'preserve-b' });
-  await until(() => readFileSync(file, 'utf8').includes('[宿主自动结构化交接]'), 'structured section appended');
-  const afterSwitch = readFileSync(file, 'utf8');
-  assert.match(afterSwitch, /^成员手写核心结论：方案已定稿。\n\n---\n\n\[宿主自动结构化交接\]/);
-  assert.match(afterSwitch, new RegExp(`上一轮客户端会话：${secondSession}`));
+  assert.deepEqual(await seal(), { sessionId: s1 });
+  assert.equal(t.instances.session(topic.id, member.id), undefined);
+  assert.equal(t.a2a.turns(topic.id).length, 1, 'sealing runs no extra turn');
+  assert.equal(t.messages.page(topic.id).length, publicBefore, 'and posts nothing');
+  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: s1, reason: 'sealed' }]);
+  assert.equal(t.participants(topic.id).find((item) => item.memberId === member.id)!.state, 'sealed');
 
-  t.say(topic.id, `${mention('ann')} 第三轮`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 4, 'third session turn');
-  const thirdSession = t.instances.session(topic.id, member.id)!;
-  await seal({ immediate: true });
-  const afterSecondFallback = readFileSync(file, 'utf8');
-  assert.equal(afterSecondFallback.split('[宿主自动结构化交接]').length - 1, 1, 'auto section is replaced rather than duplicated');
-  assert.match(afterSecondFallback, /^成员手写核心结论：方案已定稿。/);
-  assert.match(afterSecondFallback, new RegExp(`上一轮客户端会话：${thirdSession}`));
+  t.say(topic.id, `${mention('ann')} 继续`);
+  await turns(2, 'opening turn');
+  const opening = t.a2a.turns(topic.id)[0]!;
+  assert.notEqual(opening.sessionId, s1);
+  const at = sections(opening.inputText);
+  assert.ok(at.topic > 0 && at.resume > at.topic, opening.inputText);
+  assert.match(opening.inputText.slice(0, at.topic), /在主线找你/, '① comes before the scene');
+  assert.match(opening.inputText, /原因：手动封存或成员交接（sealed）/);
+  assert.ok(opening.inputText.includes(`channel.turns({ id: "${topic.id}", memberId: "${member.id}", sessionId: "${s1}", summary: true })`));
 });
 
-test('switching back to the original adapter or account does not revive an ended session', async (tCtx) => {
-  const clientA = controlledPlugin('back-a');
-  const clientB = controlledPlugin('back-b');
-  const { t, member, topic } = await fixture('back-a', [clientA.plugin, clientB.plugin]);
+test('the context threshold seals the session the turn used, and only while it is still current', async (tCtx) => {
+  const client = controlledPlugin('threshold-client');
+  const { t, member, topic, seal, turns } = await fixture('threshold-client', [client.plugin]);
   tCtx.after(() => t.close());
 
-  const entry = t.host.runtime.get('entry');
-  const keyA = (await entry.invoke('keys.save', { name: 'Back A', protocol: 'openai', apiKey: 'sk-back-a' })) as { id: string };
-  const keyB = (await entry.invoke('keys.save', { name: 'Back B', protocol: 'openai', apiKey: 'sk-back-b' })) as { id: string };
-  t.members.save({ ...member, key: keyA.id });
-
-  t.say(topic.id, `${mention('ann')} 第一轮`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'first turn');
+  client.useNext({ contextUsed: 50, contextSize: 100 });
+  t.say(topic.id, `${mention('ann')} 未到阈值`);
+  await turns(1, 'first turn');
   const s1 = t.instances.session(topic.id, member.id)!;
   assert.ok(s1);
 
-  // Switch adapter away and right back without running a turn on back-b.
-  t.members.save({ ...t.members.get(member.id)!, adapter: 'back-b' });
-  t.members.save({ ...t.members.get(member.id)!, adapter: 'back-a' });
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(t.instances.opening(topic.id, member.id), true);
+  client.useNext({ contextUsed: 90, contextSize: 100 });
+  t.say(topic.id, `${mention('ann')} 到阈值`);
+  await turns(2, 'threshold turn');
+  await until(() => t.instances.session(topic.id, member.id) === undefined, 'threshold seal');
+  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: s1, reason: 'threshold' }]);
+  assert.equal(t.participants(topic.id).find((item) => item.memberId === member.id)!.state, 'sealed', 'threshold counts as sealed');
 
-  t.say(topic.id, `${mention('ann')} 切回原客户端后继续`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'turn after adapter round-trip');
+  t.say(topic.id, `${mention('ann')} 新会话`);
+  await turns(3, 'opening after threshold');
   const s2 = t.instances.session(topic.id, member.id)!;
-  assert.notEqual(s2, s1, 'ended session must not be revived when switching back to original adapter');
+  assert.notEqual(s2, s1);
+  assert.match(t.a2a.turns(topic.id)[0]!.inputText, /原因：上下文到达封存阈值（threshold）/);
 
-  // Switch account away and right back without running a turn on keyB.
-  t.members.save({ ...t.members.get(member.id)!, key: keyB.id });
-  t.members.save({ ...t.members.get(member.id)!, key: keyA.id });
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(t.instances.opening(topic.id, member.id), true);
-
-  t.say(topic.id, `${mention('ann')} 切回原账号后继续`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 3, 'turn after account round-trip');
-  const s3 = t.instances.session(topic.id, member.id)!;
-  assert.notEqual(s3, s2, 'ended session must not be revived when switching back to original account');
+  // Sealed by hand while the turn runs: the turn's own session is no longer current, so the threshold leaves it.
+  client.holdNext();
+  t.say(topic.id, `${mention('ann')} 长任务`);
+  await until(() => !!client.waiting(), 'held turn');
+  await seal();
+  client.releaseHold('收尾', { contextUsed: 95, contextSize: 100 });
+  await turns(4, 'held turn ends');
+  assert.deepEqual(t.instances.sessionEnds(topic.id).filter((end) => end.sessionId === s2).map((end) => end.reason), ['sealed']);
 });
 
-test('immediate seal during an active turn retires the live instance so the next turn opens a fresh session', async (tCtx) => {
-  const client = controlledPlugin('active-immediate');
-  const { t, member, topic, file, seal } = await fixture('active-immediate', [client.plugin]);
+test('sealing during an active turn retires the instance and the next turn opens a fresh session', async (tCtx) => {
+  const client = controlledPlugin('active-seal');
+  const { t, member, topic, seal, turns } = await fixture('active-seal', [client.plugin]);
   tCtx.after(() => t.close());
 
   client.holdNext();
   t.say(topic.id, `${mention('ann')} 活动中的长任务`);
   await until(() => !!client.waiting(), 'active turn running');
-  const liveSession = t.instances.session(topic.id, member.id)!;
-  assert.ok(liveSession);
-
-  const res = await seal({ immediate: true });
-  assert.equal(res.mode, 'silent');
-  assert.equal(res.sessionId, liveSession);
+  const live = t.instances.session(topic.id, member.id)!;
+  assert.deepEqual(await seal(), { sessionId: live });
   assert.equal(t.instances.session(topic.id, member.id), undefined);
 
-  // Release the running turn; the retired instance must stop and never write back the old session.
-  client.releaseHold('completed', '活动回合收尾');
+  client.releaseHold('活动回合收尾');
   await until(() => !t.a2a.live(topic.id).length && t.instances.list().length === 0, 'retired instance stopped after turn end');
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
-  assert.equal(existsSync(file), true);
+  assert.equal(t.instances.session(topic.id, member.id), undefined, 'the old session is not written back');
 
   t.say(topic.id, `${mention('ann')} 封存后的下一轮`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'next turn on fresh session');
-  const nextTurn = t.a2a.turns(topic.id)[0]!;
-  assert.notEqual(nextTurn.sessionId, liveSession, 'next turn must open a brand new session instead of reusing the sealed instance');
-  assert.match(nextTurn.inputText, new RegExp(`上一轮客户端会话：${liveSession}`));
+  await turns(2, 'next turn');
+  const next = t.a2a.turns(topic.id)[0]!;
+  assert.notEqual(next.sessionId, live);
+  assert.ok(next.inputText.includes(`会话 ${live}`));
 });
 
-test('a queued shadow handoff request is discarded on adapter/account switch and does not fire in the replacement session', async (tCtx) => {
-  const clientA = controlledPlugin('queue-a');
-  const clientB = controlledPlugin('queue-b');
-  const { t, member, topic, seal } = await fixture('queue-a', [clientA.plugin, clientB.plugin]);
+test('switching adapter or account ends the session with that reason and writes no file', async (tCtx) => {
+  const clientA = controlledPlugin('adapter-a');
+  const clientB = controlledPlugin('adapter-b');
+  const { t, member, topic, file, turns } = await fixture('adapter-a', [clientA.plugin, clientB.plugin]);
   tCtx.after(() => t.close());
 
-  t.say(topic.id, `${mention('ann')} 首轮建会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-
-  // Hold a running public turn so the shadow handoff request stays queued.
-  clientA.holdNext();
-  t.say(topic.id, `${mention('ann')} 占住当前回合`);
-  await until(() => !!clientA.waiting(), 'second turn held');
-  const queued = await seal();
-  assert.equal(queued.mode, 'requested');
-  assert.ok(queued.requestId);
-  assert.ok(t.a2a.pending({ topicId: topic.id, memberId: member.id }).some((u) => u.messageId === queued.requestId));
-
-  // Switch adapter before the queued shadow request can run.
-  t.members.save({ ...t.members.get(member.id)!, adapter: 'queue-b' });
-  await until(() => !t.a2a.live(topic.id).length, 'old turn canceled on adapter switch');
-  assert.equal(t.a2a.pending({ topicId: topic.id, memberId: member.id }).length, 0, 'queued shadow request was cleared');
-  assert.ok(t.messages.stored(queued.requestId, { includeDeleted: true })?.deletedAt !== undefined);
-
-  // Give the replacement session a real prompt and ensure no extra shadow handoff turn runs.
-  const turnsBefore = t.a2a.turns(topic.id).length;
-  t.say(topic.id, `${mention('ann')} 替换客户端后的正常消息`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === turnsBefore + 1, 'exactly one turn in replacement session');
-  assert.equal(t.a2a.turns(topic.id)[0]!.inputText.includes('当前客户端会话即将封存'), false);
-  assert.equal(t.a2a.turns(topic.id).length, turnsBefore + 1);
-});
-
-test('structured handoff respects floor isolation and message visibility on disk and on opening injection', async (tCtx) => {
-  const clientA = controlledPlugin('scope-a');
-  const clientB = controlledPlugin('scope-b');
-  const { t, member, topic, file } = await fixture('scope-a', [clientA.plugin, clientB.plugin]);
-  tCtx.after(() => t.close());
-
-  const mainMsg = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id], content: '@ann 主线公开任务' }).message;
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'main turn');
-
-  const floorA = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '楼A主题' });
-  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id], replyTo: floorA.id, content: '@ann 楼A公开任务' });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'floor A turn');
-
-  const floorB = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '楼B主题' });
-  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id], replyTo: floorB.id, content: '@ann 楼B机密细节' });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 3, 'floor B turn');
-
-  const scopedPrivate = t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id],
-    visibility: [member.id, 'owner'], content: '@ann 仅成员可见私密指令',
-  }).message;
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 4, 'scoped private turn');
-
-  // Switch adapter to trigger structured handoff.
-  t.members.save({ ...t.members.get(member.id)!, adapter: 'scope-b' });
-  await until(() => existsSync(file), 'structured handoff written');
-  const persisted = readFileSync(file, 'utf8');
-  assert.doesNotMatch(persisted, /仅成员可见私密指令/, 'scoped private messages are never persisted to the shared handoff file');
-  assert.match(persisted, /主线公开任务/);
-
-  // Reopen in public Floor A: must include Floor A, must NOT leak Floor B or private scoped message.
-  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id], replyTo: floorA.id, content: '@ann 楼A继续' });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 5, 'reopen in floor A');
-  const floorAInput = t.a2a.turns(topic.id)[0]!.inputText;
-  assert.match(floorAInput, /\[宿主自动结构化交接\]/);
-  assert.match(floorAInput, /楼A公开任务/);
-  assert.doesNotMatch(floorAInput, /楼B机密细节/, 'floor B must not leak into floor A opening');
-  assert.doesNotMatch(floorAInput, /仅成员可见私密指令/, 'private message must not leak into public floor A opening');
-
-  // Switch back to scope-a, then reopen on the public main line: must include main line, must NOT leak Floor B or private message.
-  t.members.save({ ...t.members.get(member.id)!, adapter: 'scope-a' });
-  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id], content: '@ann 主线继续' });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 6, 'reopen on main line');
-  const mainInput = t.a2a.turns(topic.id)[0]!.inputText;
-  assert.match(mainInput, new RegExp(mainMsg.id));
-  assert.doesNotMatch(mainInput, /楼B机密细节/, 'floor B must not leak into main line opening');
-  assert.doesNotMatch(mainInput, /仅成员可见私密指令/, 'private message must not leak into public main line opening');
-
-  // Switch again and reopen inside the same private-scoped floor: private message is allowed in its own visibility scope.
-  t.members.save({ ...t.members.get(member.id)!, adapter: 'scope-b' });
-  t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id],
-    replyTo: scopedPrivate.id, visibility: [member.id, 'owner'], content: '@ann 私密楼继续',
-  });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 7, 'reopen in scoped private floor');
-  const privateInput = t.a2a.turns(topic.id)[0]!.inputText;
-  assert.match(privateInput, /仅成员可见私密指令/, 'same-floor same-visibility private message is available inside its own scoped turn');
-  assert.doesNotMatch(privateInput, /楼B机密细节/, 'floor B still does not leak into the private floor');
-});
-
-test('manual seal hitting SessionGoneError does not register an empty replacement session and next turn gets handoff notes', async (tCtx) => {
-  const client = controlledPlugin('seal-gone');
-  const { t, member, topic, file, seal } = await fixture('seal-gone', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  t.topics.setSummary(topic.id, '验证手动封存撞 SessionGoneError 不落空会话。');
-  t.say(topic.id, `${mention('ann')} 第一轮建会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
+  t.say(topic.id, `${mention('ann')} 先做一轮`);
+  await turns(1, 'first turn');
   const s1 = t.instances.session(topic.id, member.id)!;
-  assert.ok(s1);
-  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
+  t.members.save({ ...member, adapter: 'adapter-b' });
+  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: s1, reason: 'adapter' }]);
+  assert.equal(existsSync(file), false);
+  assert.notEqual(t.participants(topic.id).find((item) => item.memberId === member.id)!.state, 'sealed');
 
+  t.say(topic.id, `${mention('ann')} 用新客户端继续`);
+  await turns(2, 'opening on adapter-b');
+  const opening = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.match(opening, /原因：切换客户端（adapter）/);
+  assert.ok(opening.includes(`会话 ${s1}`));
+
+  const entry = t.host.runtime.get('entry');
+  const key = (await entry.invoke('keys.save', { name: 'Key B', protocol: 'openai', apiKey: 'sk-b' })) as { id: string };
+  const s2 = t.instances.session(topic.id, member.id)!;
+  t.members.save({ ...t.members.get(member.id)!, key: key.id });
+  t.say(topic.id, `${mention('ann')} 换账号继续`);
+  await turns(3, 'opening on the new key');
+  assert.match(t.a2a.turns(topic.id)[0]!.inputText, new RegExp(`原因：切换账号（account），会话 ${s2}`));
+});
+
+test('a session that is gone opens a replacement whose resume section says so', async (tCtx) => {
+  const client = controlledPlugin('gone-client');
+  const { t, member, topic, turns } = await fixture('gone-client', [client.plugin]);
+  tCtx.after(() => t.close());
+
+  t.say(topic.id, `${mention('ann')} 首轮`);
+  await turns(1, 'first turn');
+  const s1 = t.instances.session(topic.id, member.id)!;
+  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
   client.goneSessions.add(s1);
-  const res = await seal();
-  assert.equal(res.mode, 'requested');
-  assert.ok(res.requestId);
-  await until(() => existsSync(file) && !t.a2a.live(topic.id).length, 'gone handoff written and shadow turn settled');
-
-  assert.equal(t.instances.session(topic.id, member.id), undefined, 'no empty replacement session is registered');
-  assert.equal(t.instances.opening(topic.id, member.id), true, 'next normal delivery will open fresh');
-  assert.equal(t.instances.list().length, 0, 'no idle empty instance left running');
-  assert.ok(t.messages.stored(res.requestId, { includeDeleted: true })?.deletedAt !== undefined, 'shadow request was withdrawn');
-  assert.equal(client.startedInputs.length, 1, 'did not start an extra empty session for the canceled shadow request');
-
-  t.say(topic.id, `${mention('ann')} 下一条正常消息`);
-  await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, member.id) !== undefined, 'normal turn opens fresh session');
-  const nextTurn = t.a2a.turns(topic.id)[0]!;
-  assert.notEqual(nextTurn.sessionId, s1);
-  assert.match(nextTurn.inputText, /\[本主题上次记录的进度和下一步\]/);
-  assert.match(nextTurn.inputText, new RegExp(`上一轮客户端会话：${s1}`));
-  assert.match(nextTurn.inputText, /原会话已不存在（gone）/);
+  t.say(topic.id, `${mention('ann')} 续接丢失的会话`);
+  await turns(2, 'replacement opening');
+  const opening = t.a2a.turns(topic.id)[0]!;
+  assert.notEqual(opening.sessionId, s1);
+  assert.match(opening.inputText, new RegExp(`原因：原会话已不存在（gone），会话 ${s1}`));
 });
 
-test('silent fallback redacts scoped failure notes on disk and filters public failure notes by floor on opening', async (tCtx) => {
-  const client = controlledPlugin('fail-scope');
-  const { t, member, topic, file, seal } = await fixture('fail-scope', [client.plugin]);
+test('handoff_now notes reach the next opening only, and go when a later session ends without notes', async (tCtx) => {
+  const { t, member, topic, file, seal, turns } = await fixture('echo');
   tCtx.after(() => t.close());
 
-  t.say(topic.id, `${mention('ann')} 首轮建会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-
-  // 1. Account failure on a scoped private turn: error body must not be persisted or leaked to public opening.
-  client.setNextError('SECRET_SCOPED_QUOTA_ERR', 'account');
-  t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id],
-    visibility: [member.id, 'owner'], content: '@ann 私密回合撞额度',
-  });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'scoped failed turn');
-
-  const resScoped = await seal();
-  assert.equal(resScoped.mode, 'silent');
-  const persistedScoped = readFileSync(file, 'utf8');
-  assert.doesNotMatch(persistedScoped, /SECRET_SCOPED_QUOTA_ERR/, 'scoped turn error body must never be persisted');
-  assert.match(persistedScoped, /原会话账号或额度不可用/);
-
-  t.say(topic.id, `${mention('ann')} 公开主线重开`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 3, 'public reopen');
-  assert.doesNotMatch(t.a2a.turns(topic.id)[0]!.inputText, /SECRET_SCOPED_QUOTA_ERR/);
-
-  // 2. Account failure on public Floor A: must not leak into public Floor B opening, while allowed in Floor A.
-  const floorA = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '楼A主题' });
-  const floorB = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '楼B主题' });
-  client.setNextError('FLOOR_A_ACCOUNT_ERR', 'account');
-  t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id],
-    replyTo: floorA.id, content: '@ann 楼A撞额度',
-  });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 4, 'floor A failed turn');
-
-  const resFloorA = await seal();
-  assert.equal(resFloorA.mode, 'silent');
-  assert.match(readFileSync(file, 'utf8'), /FLOOR_A_ACCOUNT_ERR/);
-
-  t.a2a.send({
-    topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [member.id],
-    replyTo: floorB.id, content: '@ann 楼B重开',
-  });
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 5, 'floor B reopen');
-  assert.doesNotMatch(t.a2a.turns(topic.id)[0]!.inputText, /FLOOR_A_ACCOUNT_ERR/, 'Floor A failure note must not leak into Floor B opening');
-});
-
-test('deleting the trigger during opening start hands the shared instance cleanly to a waiting next delivery with opening context', async (tCtx) => {
-  const client = controlledPlugin('concurrent-open');
-  const { t, member, topic, seal } = await fixture('concurrent-open', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  t.topics.setSummary(topic.id, '并发首轮交接验证摘要。');
-  t.say(topic.id, `${mention('ann')} 首轮建会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
+  t.say(topic.id, `${mention('ann')} 先建立会话`);
+  await turns(1, 'first turn');
   const s1 = t.instances.session(topic.id, member.id)!;
-  await seal({ immediate: true });
-  assert.equal(t.instances.session(topic.id, member.id), undefined);
+  t.say(topic.id, `${mention('ann')} 本轮结束前留笔记\n!slow 80`);
+  await until(() => t.a2a.live(topic.id).length === 1, 'turn running');
+  const notes = '目标：完成发布。\n下一步：等待复核合入。';
+  assert.equal((await callMemberTool(t, topic.id, member.id, 'handoff_now', { notes })).isError, false);
+  assert.equal(readFileSync(file, 'utf8'), `session: ${s1}\n${notes}\n`);
+  await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, member.id) === undefined, 'sealed after the turn');
+  assert.deepEqual(t.instances.sessionEnds(topic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: s1, reason: 'sealed' }]);
+  assert.ok(existsSync(file), 'the notes stay with the session they were written in');
 
-  // Pause the fresh instance start, delete m1 while starting, then enqueue m2 waiting on the same starting handle.
-  client.pauseStart();
-  const m1 = t.say(topic.id, `${mention('ann')} 第一条待删消息`).message;
-  await until(() => client.startCount() === 2, 'opening start in flight');
-  t.messages.remove(m1.id, 'owner');
-  await until(() => !t.a2a.live(topic.id).length, 'm1 turn canceled synchronously');
+  t.say(topic.id, `${mention('ann')} 第二段`);
+  await turns(3, 'second session');
+  const second = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.ok(second.includes(notes), second);
+  assert.ok(second.indexOf(notes) > sections(second).resume);
 
-  t.say(topic.id, `${mention('ann')} 第二条紧随消息`);
-  await until(() => t.a2a.live(topic.id).length === 1, 'm2 turn waiting on the same starting instance');
-  client.releaseStart();
-
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).some((turn) => turn.inputText.includes('第二条紧随消息') && turn.status !== 'running'), 'm2 turn settled');
-  const m2Turn = t.a2a.turns(topic.id).find((turn) => turn.inputText.includes('第二条紧随消息'))!;
-  assert.equal(m2Turn.status, 'completed', m2Turn.error ?? undefined);
-  assert.notEqual(m2Turn.sessionId, s1);
-  assert.match(m2Turn.inputText, /\[本主题上次记录的进度和下一步\]/, 'waiting delivery still receives opening handoff context');
-  assert.match(m2Turn.inputText, new RegExp(`上一轮客户端会话：${s1}`));
-});
-
-test('deleting every source message of a multi-message preparing turn cancels it synchronously and leaves no empty session', async (tCtx) => {
-  const client = controlledPlugin('multi-delete');
-  const { t, member, topic } = await fixture('multi-delete', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  client.pauseStart();
-  t.a2a.hold(true);
-  const m1 = t.say(topic.id, `${mention('ann')} 批消息一`).message;
-  const m2 = t.say(topic.id, `${mention('ann')} 批消息二`).message;
-  t.a2a.hold(false);
-  await until(() => client.startCount() === 1 && t.a2a.live(topic.id).length === 1, 'batched opening start in flight');
-
-  t.messages.remove(m1.id, 'owner');
-  assert.equal(t.a2a.live(topic.id).length, 1, 'deleting only one of two triggers keeps the preparing turn alive');
-
-  t.messages.remove(m2.id, 'owner');
-  assert.equal(t.a2a.live(topic.id).length, 0, 'deleting the last remaining trigger cancels the preparing turn synchronously');
-
-  client.releaseStart();
-  await until(() => t.instances.list().length === 0, 'unused opening instance reclaimed');
-  assert.equal(t.instances.session(topic.id, member.id), undefined, 'no empty session left registered');
-  assert.equal(t.instances.opening(topic.id, member.id), true);
-});
-
-test('a waiting normal delivery still opens a fresh session with handoff notes when a canceled shadow seal hits SessionGoneError', async (tCtx) => {
-  const client = controlledPlugin('gone-concurrent');
-  const { t, member, topic, seal } = await fixture('gone-concurrent', [client.plugin]);
-  tCtx.after(() => t.close());
-
-  t.topics.setSummary(topic.id, '并发 SessionGone 交接摘要。');
-  t.say(topic.id, `${mention('ann')} 首轮建会话`);
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'initial turn');
-  const oldSession = t.instances.session(topic.id, member.id)!;
-  await t.instances.stop({ topicId: topic.id, memberId: member.id }, { force: false });
-
-  client.goneSessions.add(oldSession);
-  client.pauseStart();
   await seal();
-  await until(() => client.startCount() === 2, 'shadow resume start in flight');
+  assert.equal(existsSync(file), false, 'the second session ended without notes: the old ones go');
+  t.say(topic.id, `${mention('ann')} 第三段`);
+  await turns(4, 'third session');
+  assert.ok(!t.a2a.turns(topic.id)[0]!.inputText.includes('目标：完成发布'));
+});
 
-  // Enqueue a normal user turn while the shadow resume is in flight; when SessionGoneError cancels the shadow turn,
-  // the waiting normal delivery must still proceed to open a fresh session with structured handoff notes.
-  t.say(topic.id, `${mention('ann')} 并发到达的正常消息`);
-  client.releaseStart();
+test('the opening puts this batch first, then what the member has open here, the topic, and the last session', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '开场' });
+  const other = t.topics.create({ title: '别处' });
+  const entry = t.host.runtime.get('entry');
+  const cards = t.host.runtime.get('cards');
+  const idle = (n: number) => until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === n, `turn ${n}`);
 
-  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).some((turn) => turn.inputText.includes('并发到达的正常消息') && turn.status !== 'running'), 'waiting normal delivery settled');
-  const normalTurn = t.a2a.turns(topic.id).find((turn) => turn.inputText.includes('并发到达的正常消息'))!;
-  assert.equal(normalTurn.status, 'completed', normalTurn.error ?? undefined);
-  assert.notEqual(normalTurn.sessionId, oldSession);
-  assert.match(normalTurn.inputText, /\[本主题上次记录的进度和下一步\]/);
-  assert.match(normalTurn.inputText, new RegExp(`上一轮客户端会话：${oldSession}`));
+  t.say(topic.id, `${mention('ann')} 第一轮`);
+  await idle(1);
+  const s1 = t.instances.session(topic.id, ann.id)!;
+  await entry.invoke('instances.seal', { id: topic.id, memberId: ann.id });
+  t.say(other.id, `${mention('ann')} 别处的一轮`);
+  await until(() => !t.a2a.live(other.id).length && t.a2a.turns(other.id).length === 1, 'turn elsewhere');
+  await entry.invoke('instances.seal', { id: other.id, memberId: ann.id });
+
+  t.a2a.hold(true);
+  const asked = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '做这件事' });
+  assert.match((await callMemberTool(t, topic.id, ann.id, 'plan_note', { title: '我名下的活', state: 'doing', message: asked.id }, 'plans')).text, /我名下的活/);
+  const plans = await entry.invoke('plans.list', { topic: topic.id }) as { id: string; title: string }[];
+  const mine = plans.find((plan) => plan.title === '我名下的活')!;
+  await callMemberTool(t, topic.id, ann.id, 'plan_set', { id: mine.id, waiting: { on: '@bob', why: '等复核' } }, 'plans');
+  await entry.invoke('plans.note', { title: '别人的活', topic: topic.id, state: 'later', message: asked.id });
+  // The owner is asked, through a virtual sender: the card's `by` says who asked.
+  const approval = cards.send({ topicId: topic.id, from: { kind: 'system', id: 'tester' }, card: { kind: 'approval', title: '我提请的审批', by: ann.id, items: [{ title: '改一项' }] } });
+  const unrelated = cards.send({ topicId: topic.id, from: { kind: 'system', id: 'tester' }, card: { kind: 'approval', title: 'Bob 提请的审批', by: bob.id, items: [{ title: '改一项' }] } });
+  const quorum = cards.send({ topicId: topic.id, from: { kind: 'system', id: 'tester' }, card: { kind: 'approval', title: '邀我会签', items: [{ title: '签' }], quorum: { need: 1, who: [ann.id], openedAt: Date.now() } } });
+  const longCommand = `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`;
+  const { id: jobId } = await entry.invoke('instances.job_start', { topicId: topic.id, command: longCommand, memberId: ann.id }) as { id: string };
+  tCtx.after(() => entry.invoke('instances.job_stop', { id: jobId }).catch(() => {}));
+  t.a2a.hold(false);
+
+  t.say(topic.id, `${mention('ann')} 继续`);
+  await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, ann.id) !== undefined, 'ann opening');
+  const all = t.a2a.turns(topic.id, { memberId: ann.id });
+  // The quorum card wakes ann as soon as delivery resumes: that turn is the opening.
+  const text = all.find((turn) => turn.sessionId !== all.at(-1)!.sessionId && turn.inputText.includes('[你所在的主题]'))!.inputText;
+  const at = sections(text);
+  assert.ok(at.pickup > 0 && at.topic > at.pickup && at.resume > at.topic, text);
+  assert.match(text.slice(0, at.pickup), /本批|找你/, '① comes first');
+  const pickup = text.slice(at.pickup, at.topic);
+  const scene = text.slice(at.topic, at.resume);
+  const resume = text.slice(at.resume, text.indexOf('\n---\n', at.resume));
+  assert.ok(pickup.includes(mine.id) && pickup.includes('在等 Bob：等复核'), pickup);
+  assert.ok(pickup.includes(`#chat-${topic.id}/${approval.id}`) && pickup.includes('我发起的「我提请的审批」'), 'the asker is read from card.by');
+  assert.ok(!pickup.includes(unrelated.id));
+  assert.ok(pickup.includes(`「邀我会签」邀我会签`) && pickup.includes(quorum.id));
+  assert.ok(pickup.includes(jobId), 'a job that tells ann is ann’s to pick up');
+  assert.ok(!scene.includes(mine.id), 'my plans are not listed again under the topic');
+  assert.ok(scene.includes('别人的活') && scene.includes('另有我名下 1 条见接手点'));
+  assert.ok(resume.includes(`会话 ${s1}`), 'the resume section is this topic’s last session');
+  assert.ok(!resume.includes(t.instances.sessionEnds(other.id)[0]!.sessionId), 'not another topic’s');
+
+  t.say(topic.id, `${mention('bob')} 你也来`);
+  await until(() => !t.a2a.live(topic.id).length && t.instances.session(topic.id, bob.id) !== undefined, 'bob opening');
+  const bobText = t.a2a.turns(topic.id, { memberId: bob.id })[0]!.inputText;
+  assert.equal(sections(bobText).resume, -1, 'another member’s ended session is not bob’s to resume');
+  assert.ok(!bobText.slice(0, sections(bobText).topic).includes(approval.id));
+});
+
+test('an opening over budget drops resume, then the end of the topic, then pick-up, saying what was left out', () => {
+  const heads = { pickup: '[接手点]', topic: '[你所在的主题]', resume: '[续接]' };
+  const long = (text: string) => `- ${text}${'。'.repeat(40)}`;
+  const plans: ContextBlock = { section: 'pickup', title: '我名下的规划', lines: [long('规划一')], keep: true };
+  const cards: ContextBlock = { section: 'pickup', title: '卡片', lines: [long('卡一'), long('卡二')], more: '用 topic_read 查' };
+  const head: ContextBlock = { section: 'topic', lines: ['主题：「开场」\n主题目录：/x'], keep: true };
+  const refs: ContextBlock = { section: 'topic', title: '引用的主题', lines: [long('引用一'), long('引用二')], more: '用 topic_about 查' };
+  const works: ContextBlock = { section: 'topic', title: '产物', lines: [long('产物一'), long('产物二'), long('产物三')], more: '用 works.list 查' };
+  const resume: ContextBlock = { section: 'resume', title: '上一段会话', lines: [long('结束于某时'), long('回查写法')], more: '用 channel.turns 回查' };
+  const blocks = [plans, cards, head, refs, works, resume];
+  const cuts = (budget: number) => fitOpening(blocks, heads, budget).map((item) => item.cut);
+  const full = [...openingText(fitOpening(blocks, heads, Infinity), heads)].length;
+
+  assert.deepEqual(cuts(full), [0, 0, 0, 0, 0, 0]);
+  assert.deepEqual(cuts(full - 1), [0, 0, 0, 0, 0, 1], 'resume goes first');
+  const noResume = [...openingText(blocks.map((block) => ({ block, cut: block === resume ? 2 : 0 })), heads)].length;
+  const tail = cuts(noResume - 1);
+  assert.equal(tail[5], 2);
+  assert.ok(tail[4]! > 0, 'then the end of the topic');
+  assert.deepEqual([tail[0], tail[1], tail[2], tail[3]], [0, 0, 0, 0]);
+  const all = fitOpening(blocks, heads, 1);
+  assert.deepEqual(all.map((item) => item.cut), [0, 2, 0, 2, 3, 2], 'pick-up last; kept blocks stay whole');
+  const text = openingText(all, heads);
+  assert.ok(text.includes(long('规划一')) && text.includes('主题目录：/x'));
+  assert.ok(text.includes('产物：\n（另有 3 项，用 works.list 查）'));
+  assert.ok(text.includes('卡片：\n（另有 2 项，用 topic_read 查）'));
+  assert.ok(text.includes('上一段会话：\n（另有 2 项，用 channel.turns 回查）'));
+});
+
+test('referenced topics cut from an opening are not counted as sent, so the next turn sends them', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const ref = t.topics.create({ title: 'Source', summary: 'REF_CUT_SUMMARY' });
+  const topic = t.topics.create({ title: 'Target', refs: [{ topicId: ref.id }] });
+  const res = await fetch(`${t.host.url}/api/config`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'plugin:prompt', updates: { openingBudget: '1' } }),
+  });
+  assert.equal(res.status, 200, await res.text());
+
+  t.say(topic.id, `${mention('ann')} 第一轮`);
+  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 1, 'opening');
+  const opening = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.ok(!opening.includes(`（${ref.id}）`), opening);
+  assert.ok(opening.includes('引用的主题（需要时可按编号用 topic_about 读摘要）：\n（另有 1 项，用 topic_about 查看各主题）'), opening);
+  assert.ok(opening.includes(`主题目录：${topic.dir}`), 'the topic location is kept');
+
+  t.say(topic.id, `${mention('ann')} 第二轮`);
+  await until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === 2, 'next turn');
+  const next = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.ok(next.includes('主题上下文有变化') && next.includes(`新增：「Source」（${ref.id}）`), next);
+});
+
+test('topic_about renders only the topic section of the shared context', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '说明' });
+  await t.host.runtime.load({
+    name: 'blocks', start(ctx) {
+      ctx.hook('topic.context', (): ContextBlock[] => [
+        { section: 'topic', title: '结构化', lines: ['- 第一条', '- 第二条'], more: '用 x 查' },
+        { section: 'pickup', lines: ['PICKUP_ONLY'] },
+        { section: 'resume', lines: ['RESUME_ONLY'] },
+      ]);
+    },
+  });
+  const { text: rendered } = await callMemberTool(t, topic.id, ann.id, 'topic_about', { id: topic.id });
+  assert.ok(rendered.includes('结构化：\n- 第一条\n- 第二条'), rendered);
+  assert.ok(!rendered.includes('PICKUP_ONLY') && !rendered.includes('RESUME_ONLY'));
+});
+
+test('the offline script strips automatic handoff parts and withdraws undelivered seal requests', async () => {
+  assert.equal(memberNotes('[宿主自动结构化交接]\n- 原因'), '');
+  assert.equal(memberNotes('手写\n\n---\n\n[宿主自动结构化交接]\n- 原因'), '手写');
+  assert.equal(memberNotes('只有手写'), '只有手写');
+
+  const t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '旧数据' });
+  t.a2a.hold(true);
+  const notice = t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, content: 'Ann 已记录本主题的进度并封存客户端会话。' });
+  const request = t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id], visibility: 'shadow', content: '当前客户端会话即将封存。' }).message;
+  assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some((u) => u.messageId === request.id));
+  mkdirSync(join(topic.dir, 'handoff'), { recursive: true });
+  writeFileSync(join(topic.dir, 'handoff', 'ann.md'), '手写\n\n---\n\n[宿主自动结构化交接]\n- 原因\n');
+  writeFileSync(join(topic.dir, 'handoff', 'bob.md'), '[宿主自动结构化交接]\n- 原因\n');
+  const home = t.home;
+  const topicsDir = join(topic.dir, '..');
+  await t.close(true);
+  after(() => rm(home, { recursive: true, force: true }));
+
+  const preview = dropAutoHandoff(home, topicsDir);
+  assert.deepEqual(preview, { requests: [request.id], stripped: 1, removed: 1 });
+  assert.ok(existsSync(join(topic.dir, 'handoff', 'bob.md')), 'a preview changes nothing');
+  const applied = dropAutoHandoff(home, topicsDir, { apply: true });
+  assert.deepEqual(applied.requests, [request.id]);
+  assert.equal(readFileSync(join(topic.dir, 'handoff', 'ann.md'), 'utf8'), '手写\n');
+  assert.equal(existsSync(join(topic.dir, 'handoff', 'bob.md')), false);
+  const db = new DatabaseSync(join(home, 'hostlet.db'), { readOnly: true });
+  assert.deepEqual({ ...db.prepare('SELECT deleted_by FROM messages WHERE id = ?').get(request.id) }, { deleted_by: 'handoff' });
+  assert.deepEqual({ ...db.prepare('SELECT deleted_by FROM messages WHERE id = ?').get(notice.id) }, { deleted_by: null }, 'historical notices without addressees are untouched');
+  assert.equal(db.prepare('SELECT 1 FROM a2a_addressed WHERE message_id = ? AND read_at IS NULL').get(request.id), undefined);
+  db.close();
+  assert.ok(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').includes(`"op":"delete","id":"${request.id}"`));
+  assert.deepEqual(dropAutoHandoff(home, topicsDir), { requests: [], stripped: 0, removed: 0 }, 'a second run finds nothing');
+
+  // Reopen the host on the cleaned home: the withdrawn shadow request must not fire; only the next real delivery opens a session.
+  const reopened = await testHost(home);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(reopened.a2a.turns(topic.id).length, 0, 'withdrawn shadow seal request does not run after restart');
+    assert.equal(reopened.instances.session(topic.id, ann.id), undefined);
+    reopened.say(topic.id, `${mention('ann')} 重启后首轮真实投递`);
+    await until(() => !reopened.a2a.live(topic.id).length && reopened.a2a.turns(topic.id).length === 1, 'first real delivery opens a session');
+    assert.ok(reopened.instances.session(topic.id, ann.id));
+  } finally {
+    await reopened.close(true);
+  }
+});
+
+test('opening in another floor omits earlier floor replies and hides scoped background jobs from public turns', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '隔离' });
+  const entry = t.host.runtime.get('entry');
+  const idle = (n: number) => until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === n, `turn ${n}`);
+
+  const floorA = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'A楼话题' });
+  const floorB = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'B楼话题' });
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], replyTo: floorA.id, content: '@ann FLOOR_A_SECRET_REPLY' });
+  await idle(1);
+
+  const scopedMsg = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, visibility: [ann.id], content: '私密任务起点' });
+  const longCommand = `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`;
+  const scopedJobId = t.host.runtime.get('background').start({ topicId: topic.id, command: longCommand, memberId: ann.id, startedMessageId: scopedMsg.id });
+  tCtx.after(() => entry.invoke('instances.job_stop', { id: scopedJobId }).catch(() => {}));
+
+  await entry.invoke('instances.seal', { id: topic.id, memberId: ann.id });
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], replyTo: floorB.id, content: '@ann B楼新开' });
+  await idle(2);
+
+  const opening = t.a2a.turns(topic.id)[0]!.inputText;
+  assert.ok(!opening.includes('FLOOR_A_SECRET_REPLY'), 'Floor A reply body must not appear in Floor B opening');
+  assert.ok(!opening.includes(scopedJobId), 'a background job started from a scoped message must not leak into a public opening');
+});
+
+test('the default opening budget holds with many ordinary assigned plans', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '开场预算' });
+  const source = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '待验项目' });
+  const entry = t.host.runtime.get('entry');
+  const caller = { member: ann, topicId: topic.id };
+  for (let index = 1; index <= 48; index++) {
+    const title = `待验 ${index} ${'检查任务边界与回执'.repeat(8)}`;
+    await entry.invoke('plans.note', { title, state: 'doing', message: source.id }, caller);
+  }
+  t.say(topic.id, `${mention('ann')} 继续`);
+  await until(() => t.a2a.turns(topic.id).some(({ status }) => status === 'completed'), 'first delivered turn');
+  const input = t.a2a.turns(topic.id).find(({ status }) => status === 'completed')!.inputText;
+  const start = input.indexOf('[接手点');
+  const end = input.indexOf('\n\n---\n\n', start);
+  assert.ok(start >= 0 && end > start);
+  const body = input.slice(start, end);
+  const characters = [...body].length;
+  assert.ok(characters <= 6000, `sections ②③④ measure ${characters} characters against a 6000-character budget`);
+  assert.ok(body.includes('我名下的规划：\n- 待验 1 '), 'keeps leading assigned plans as pick-up clues');
+  assert.match(body, /（另有 \d+ 项，用 plan_list\(topic: "top_[a-z0-9]+"\) 查看）/);
+  assert.ok(body.includes(`主题目录：${topic.dir}`), 'preserves topic locator');
+});
+
+test('an interrupted offline withdrawal heals both channel.jsonl and SQLite on retry', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => rm(t.home, { recursive: true, force: true }));
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '迁移续跑' });
+  t.a2a.hold(true);
+  const req1 = t.a2a.send({
+    topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
+    visibility: 'shadow', content: '当前客户端会话即将封存。',
+  }).message;
+  const req2 = t.a2a.send({
+    topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
+    visibility: 'shadow', content: '当前客户端会话即将封存。',
+  }).message;
+  await t.close(true);
+  const topicsDir = join(topic.dir, '..');
+  const channel = join(topic.dir, 'channel.jsonl');
+
+  // Simulate req2 already marked deleted in SQLite by an earlier interrupted run without a channel tombstone.
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  registerMessageSearchText(db);
+  db.prepare('UPDATE a2a_addressed SET read_at = ? WHERE message_id = ?').run(Date.now(), req2.id);
+  db.prepare('UPDATE messages SET deleted_at = ?, deleted_by = ? WHERE id = ?').run(Date.now(), 'handoff', req2.id);
+  db.close();
+
+  renameSync(channel, channel + '.fixture');
+  mkdirSync(channel);
+  try {
+    assert.throws(() => dropAutoHandoff(t.home, topicsDir, { apply: true }), { code: 'EISDIR' });
+  } finally {
+    rmdirSync(channel);
+    renameSync(channel + '.fixture', channel);
+  }
+
+  const applied = dropAutoHandoff(t.home, topicsDir, { apply: true });
+  assert.deepEqual(new Set(applied.requests), new Set([req1.id, req2.id]));
+  const events = readFileSync(channel, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+  assert.equal(events.filter((e) => e.op === 'delete' && e.id === req1.id).length, 1);
+  assert.equal(events.filter((e) => e.op === 'delete' && e.id === req2.id).length, 1);
+  assert.deepEqual(dropAutoHandoff(t.home, topicsDir), { requests: [], stripped: 0, removed: 0 }, 'clean after retry');
+});
+
+test('a background job from a discarded scoped turn stays hidden, and a vanished origin omits the command', async (tCtx) => {
+  const secretCmd = `sleep 30 # SECRET_SCOPED_CMD`;
+  const vanishedCmd = `sleep 30 # SECRET_VANISHED_CMD`;
+  const client = controlledPlugin('job-noreply');
+  const t = await testHost(undefined, [client.plugin]);
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'job-noreply' });
+  const topic = t.topics.create({ title: '后台来源隔离' });
+  const entry = t.host.runtime.get('entry');
+  const idle = (n: number) => until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === n, `turn ${n}`);
+
+  // Turn 1: scoped turn launches a job via job_start and finishes NO_REPLY, discarding its placeholder reply message.
+  client.holdNext();
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], visibility: [ann.id, 'owner'], content: '@ann 秘密后台任务' });
+  await until(() => !!client.waiting(), 'scoped turn running');
+  const livePlaceholder = t.a2a.live(topic.id)[0]!.messageId;
+  const started = await callMemberTool(t, topic.id, ann.id, 'job_start', { command: secretCmd });
+  assert.equal(started.isError, false, started.text);
+  const scopedJobId = started.text.match(/job_[a-z0-9]+/)?.[0];
+  assert.ok(scopedJobId, started.text);
+  tCtx.after(() => entry.invoke('instances.job_stop', { id: scopedJobId }).catch(() => {}));
+  client.releaseHold('NO_REPLY');
+  await idle(1);
+  assert.equal(t.messages.stored(livePlaceholder, { includeDeleted: true }), undefined, 'NO_REPLY discards the placeholder reply');
+
+  // Also start a job whose startedMessageId does not resolve to any stored message (vanished/unknown origin).
+  const vanishedJobId = t.host.runtime.get('background').start({
+    topicId: topic.id, command: vanishedCmd, memberId: ann.id, startedMessageId: 'msg_vanished_placeholder',
+  });
+  tCtx.after(() => entry.invoke('instances.job_stop', { id: vanishedJobId }).catch(() => {}));
+
+  await entry.invoke('instances.seal', { id: topic.id, memberId: ann.id });
+  t.say(topic.id, `${mention('ann')} 公开开场`);
+  await idle(2);
+  const publicOpening = t.a2a.turns(topic.id)[0]!.inputText;
+  const publicScene = publicOpening.slice(0, publicOpening.indexOf('\n\n---\n\n'));
+  assert.ok(!publicScene.includes(scopedJobId) && !publicScene.includes('SECRET_SCOPED_CMD'),
+    'job started in a NO_REPLY scoped turn must stay hidden in a public opening');
+  assert.ok(publicScene.includes(vanishedJobId), 'unknown-origin job still lists its job id');
+  assert.ok(!publicScene.includes('SECRET_VANISHED_CMD'), 'unknown-origin job must omit its command text');
+
+  // Opening again inside the same restricted scope does include the scoped job.
+  await entry.invoke('instances.seal', { id: topic.id, memberId: ann.id });
+  t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], visibility: [ann.id, 'owner'], content: '@ann 同范围再开' });
+  await idle(3);
+  const scopedOpening = t.a2a.turns(topic.id)[0]!.inputText;
+  const scopedScene = scopedOpening.slice(0, scopedOpening.indexOf('\n\n---\n\n'));
+  assert.ok(scopedScene.includes(scopedJobId) && scopedScene.includes('SECRET_SCOPED_CMD'),
+    'same-scope opening retains the scoped job');
+});
+
+test('a single overlong keep line or waiting reason stays within budget while preserving locatable prefixes', async (tCtx) => {
+  // Direct fitOpening unit check: an overlong single keep line is shortened from its tail while keeping its locatable prefix.
+  const heads = { pickup: '[接手点]', topic: '[你所在的主题]', resume: '[续接]' };
+  const keepLine = `- 核心规划（plan_keep123）：在做 · 在等 Bob：${'说明'.repeat(4000)}`;
+  const fitted = fitOpening([
+    { section: 'pickup', title: '我名下的规划', lines: [keepLine], keep: true },
+    { section: 'topic', lines: ['主题：「开场」\n主题目录：/x'], keep: true },
+  ], heads, 600);
+  const rendered = openingText(fitted, heads);
+  assert.ok([...rendered].length <= 600, `expected <= 600 chars, got ${[...rendered].length}`);
+  assert.ok(rendered.includes('plan_keep123') && rendered.includes('在等 Bob') && rendered.includes('…'));
+  assert.ok(rendered.includes('主题目录：/x'));
+
+  // End-to-end check with a single plan carrying a very long waiting reason.
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.create({ title: '开场预算' });
+  const source = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '待确认事项' });
+  const entry = t.host.runtime.get('entry');
+  const caller = { member: ann, topicId: topic.id };
+  const plan = await entry.invoke('plans.note', { title: '等复核验收清单', state: 'doing', message: source.id }, caller) as { id: string };
+  const why = '等待复核验收清单中待确认项目，'.repeat(480) + '完成后继续。';
+  await entry.invoke('plans.set', { id: plan.id, waiting: { on: bob.id, why } }, caller);
+
+  t.say(topic.id, `${mention('ann')} 继续`);
+  await until(() => t.a2a.turns(topic.id).some(({ status }) => status === 'completed'), 'first delivered turn');
+  const turn = t.a2a.turns(topic.id).find(({ status }) => status === 'completed')!;
+  const start = turn.inputText.indexOf('[接手点');
+  const end = turn.inputText.indexOf('\n\n---\n\n', start);
+  assert.ok(start >= 0 && end > start);
+  const opening = turn.inputText.slice(start, end);
+  assert.ok(opening.includes(plan.id) && opening.includes('在等 Bob'), 'keeps plan id and waiting target');
+  assert.ok([...opening].length <= 6000, `one plan produced ${[...opening].length} chars against 6000 budget`);
+});
+
+test('offline withdrawal refuses missing channel logs, repairs truncated appends, and holds across SQLite index rebuild', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => rm(t.home, { recursive: true, force: true }));
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: '权威日志与重建' });
+  t.a2a.hold(true);
+  const notice = t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: '会话续接' }, content: 'Ann 已记录本主题的进度并封存客户端会话。' });
+  const request = t.a2a.send({
+    topicId: topic.id, from: { kind: 'system', id: '会话续接' }, targets: [ann.id],
+    visibility: 'shadow', content: '当前客户端会话即将封存。',
+  }).message;
+  await t.close(true);
+
+  const topicsDir = join(topic.dir, '..');
+  const channel = join(topic.dir, 'channel.jsonl');
+
+  // 1. Missing channel.jsonl must throw and leave SQLite untouched.
+  renameSync(channel, `${channel}.missing`);
+  try {
+    assert.throws(() => dropAutoHandoff(t.home, topicsDir, { apply: true }), { code: 'ENOENT' });
+  } finally {
+    renameSync(`${channel}.missing`, channel);
+  }
+  const dbBefore = new DatabaseSync(join(t.home, 'hostlet.db'), { readOnly: true });
+  try {
+    assert.equal(dbBefore.prepare('SELECT deleted_at FROM messages WHERE id = ?').get(request.id)?.deleted_at, null);
+  } finally {
+    dbBefore.close();
+  }
+
+  // 2. Truncated partial tombstone at EOF is healed cleanly into valid JSONL on retry.
+  const partial = JSON.stringify({ op: 'delete', id: request.id, by: 'handoff', at: Date.now() }).slice(0, -5);
+  appendFileSync(channel, partial);
+  const applied = dropAutoHandoff(t.home, topicsDir, { apply: true });
+  assert.deepEqual(applied.requests, [request.id]);
+  const events = readFileSync(channel, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
+  assert.equal(events.filter((event) => event.op === 'delete' && event.id === request.id).length, 1);
+  assert.deepEqual(dropAutoHandoff(t.home, topicsDir, { apply: true }).requests, []);
+
+  // 3. Rebuilding hostlet.db from channel.jsonl keeps the withdrawn request deleted and preserves the historical notice.
+  for (const suffix of ['', '-wal', '-shm']) rmSync(join(t.home, `hostlet.db${suffix}`), { force: true });
+  const rebuilt = await testHost(t.home);
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(rebuilt.messages.get(request.id), undefined, 'withdrawn shadow request stays deleted after index rebuild');
+    assert.ok(rebuilt.messages.get(notice.id), 'historical public notice survives index rebuild');
+    assert.equal(rebuilt.a2a.turns(topic.id).length, 0, 'withdrawn shadow request does not trigger after index rebuild');
+    assert.equal(rebuilt.a2a.pending({ topicId: topic.id, memberId: ann.id }).length, 0);
+  } finally {
+    await rebuilt.close(true);
+  }
+});
+
+test('many child topics trim into the default budget, and a tight budget keeps the plan id and waiting target', async (tCtx) => {
+  const t = await testHost();
+  tCtx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const parent = t.topics.create({ title: '成员与适配器' });
+  for (let index = 1; index <= 120; index++) {
+    t.topics.create({
+      parentId: parent.id,
+      title: `第 ${index} 组 · 会话导入与执行面板检索及封存恢复交接日志验收记录汇总`,
+    });
+  }
+  t.say(parent.id, `${mention('ann')} 继续`);
+  await until(() => t.a2a.turns(parent.id).some(({ status }) => status === 'completed'), 'parent opening');
+  const parentInput = t.a2a.turns(parent.id).find(({ status }) => status === 'completed')!.inputText;
+  const pStart = parentInput.indexOf('[你所在的主题');
+  const pEnd = parentInput.indexOf('\n\n---\n\n', pStart);
+  const parentOpening = parentInput.slice(pStart, pEnd);
+  assert.ok(parentOpening.includes(parent.id) && parentOpening.includes(`主题目录：${parent.dir}`), 'keeps topic locator');
+  assert.ok([...parentOpening].length <= 6000, `120 child topics produced ${[...parentOpening].length} chars against 6000 budget`);
+  assert.match(parentOpening, new RegExp(`（另有 \\d+ 项，用 topic_about\\(\\{id: "${parent.id}"\\}\\) 查看）`));
+
+  // Tight budget with a long plan title: compact locatable form keeps plan id and waiting member intact.
+  const tight = t.topics.create({ title: '预算与原规划定位' });
+  const source = t.messages.publish({ topicId: tight.id, from: { kind: 'member', id: 'owner' }, content: '下周的验收安排' });
+  const entry = t.host.runtime.get('entry');
+  const caller = { member: ann, topicId: tight.id };
+  const title = '整合导入、续接、切换客户端与原位恢复的验收记录'.repeat(7);
+  const plan = await entry.invoke('plans.note', { title, state: 'doing', message: source.id }, caller) as { id: string };
+  await entry.invoke('plans.set', { id: plan.id, waiting: { on: bob.id, why: '等复核并反馈' } }, caller);
+  const res = await fetch(`${t.host.url}/api/config`, {
+    method: 'PUT', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ scope: 'plugin:prompt', updates: { openingBudget: '360' } }),
+  });
+  assert.equal(res.status, 200, await res.text());
+  t.say(tight.id, `${mention('ann')} 继续`);
+  await until(() => t.a2a.turns(tight.id).some(({ status }) => status === 'completed'), 'tight opening');
+  const tightInput = t.a2a.turns(tight.id).find(({ status }) => status === 'completed')!.inputText;
+  const tStart = tightInput.indexOf('[接手点');
+  const tEnd = tightInput.indexOf('\n\n---\n\n', tStart);
+  const tightOpening = tightInput.slice(tStart, tEnd);
+  assert.ok(tightOpening.includes(`主题目录：${tight.dir}`), 'keeps topic locator under tight budget');
+  assert.ok(tightOpening.includes(plan.id), 'keeps plan id under tight budget');
+  assert.ok(tightOpening.includes('在等 Bob'), 'keeps waiting member under tight budget');
 });

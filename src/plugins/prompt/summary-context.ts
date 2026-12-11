@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { topicPathResource } from 'hostlet/sdk';
-import type { Lang, Topics } from 'hostlet/sdk';
+import type { ContextBlock, Lang, Topics } from 'hostlet/sdk';
 
 type About = ReturnType<Topics['describe']>;
 type Ref = About['topicRefs'][number];
@@ -34,23 +34,60 @@ export function summarySnapshot(id: string, summary: string, refs: Ref[], lang: 
 
 const refEntries = (snapshot: SummarySnapshot, id: string) => [...snapshot].flatMap(([key, entry]) => key === id ? [] : [entry.pointer]);
 
-export function openingTopicText(about: About, snapshot: SummarySnapshot, extras: string[], lang: Lang): string {
+export function openingTopicBlocks(about: About, snapshot: SummarySnapshot, lang: Lang): {
+  blocks: ContextBlock[];
+  linkedBlock?: ContextBlock;
+  refItems: [string, Entry][];
+} {
   const en = lang === 'en';
   const { topic } = about;
-  const refs = refEntries(snapshot, topic.id);
-  return [
+  const aboutHint = en ? `inspect this topic with topic_about({id: "${topic.id}"})` : `用 topic_about({id: "${topic.id}"}) 查看`;
+  const headText = [
     `主题：「${about.path.map((p) => p.title).join(' › ')}」（编号 ${topic.id}）${topic.tags.length ? `，标签 ${topic.tags.join('、')}` : ''}`,
     `层级：第 ${about.level} 层（主题树最多 ${about.maxDepth} 层）`,
     `主题目录：${topic.dir}`,
     ...(topic.archivedAt !== null ? ['状态：已归档（只读）'] : []),
     ...about.above.slice().reverse().map((t) => `上级主题「${t.title}」（${t.id}）：${summaryAddress(t.id)}\n  主题目录：${t.dir}`),
-    about.refs.length ? `引用的目录：${about.refs.map((r) => r.path).join('、')}` : '引用的目录：没有',
-    ...(refs.length ? [en ? 'Referenced topics (open the summary by ID via topic_about if needed):' : '引用的主题（需要时可按编号用 topic_about 读摘要）：', ...refs.map((ref) => `- ${ref}`)] : []),
-    ...(about.referencedBy.length ? [`被以下主题引用：${about.referencedBy.map((ref) => refLabel(ref, en)).join('、')}`] : []),
-    ...(about.children.length ? [`子主题：${about.children.map((c) => `「${c.title}」（${c.id}）`).join('、')}`] : []),
+    ...(about.refs.length ? [] : ['引用的目录：没有']),
     snapshot.get(topic.id)!.pointer,
-    ...extras.map((part) => part.trim()).filter(Boolean),
   ].join('\n');
+  const blocks: ContextBlock[] = [{ section: 'topic', lines: [headText], keep: true }];
+  if (about.refs.length) {
+    blocks.push({
+      section: 'topic',
+      title: '引用的目录',
+      lines: about.refs.map((r) => `- ${r.path}`),
+      more: aboutHint,
+    });
+  }
+  const refItems = [...snapshot].filter(([key]) => key !== topic.id);
+  let linkedBlock: ContextBlock | undefined;
+  if (refItems.length) {
+    linkedBlock = {
+      section: 'topic',
+      title: en ? 'Referenced topics (open the summary by ID via topic_about if needed)' : '引用的主题（需要时可按编号用 topic_about 读摘要）',
+      lines: refItems.map(([, refEntry]) => `- ${refEntry.pointer}`),
+      more: en ? 'inspect each topic with topic_about' : '用 topic_about 查看各主题',
+    };
+    blocks.push(linkedBlock);
+  }
+  if (about.referencedBy.length) {
+    blocks.push({
+      section: 'topic',
+      title: '被以下主题引用',
+      lines: about.referencedBy.map((ref) => `- ${refLabel(ref, en)}`),
+      more: aboutHint,
+    });
+  }
+  if (about.children.length) {
+    blocks.push({
+      section: 'topic',
+      title: '子主题',
+      lines: about.children.map((c) => `- 「${c.title}」（${c.id}）`),
+      more: aboutHint,
+    });
+  }
+  return { blocks, linkedBlock, refItems };
 }
 
 export function summaryRefresh(id: string, snapshot: SummarySnapshot, baseline: SummarySnapshot | undefined, lang: Lang): { text: string; touched: Set<string> | 'all' } {

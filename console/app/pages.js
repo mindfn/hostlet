@@ -2590,8 +2590,8 @@ A.hlTrashEmpty = function () {
 };
 A.hlSeal = function (d) {
   const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
-  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function (res) {
-    toast(tc(res && res.mode === 'silent' ? 'hl.chat.sealedSilent' : 'hl.chat.sealRequested', m.name));
+  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function () {
+    toast(tc('hl.chat.sealed', m.name));
     render(true);
   }, hlFail);
 };
@@ -4014,11 +4014,11 @@ function hlRunTurn(topic, turn, message) {
 }
 const HL_RUN_SESSION_LABEL_KEYS = { current: 'hl.run.sessCurrent', previous: 'hl.run.sessPrevious', unknown: 'hl.run.sessUnknown' };
 const HL_RUN_SESSION_REASON_KEYS = {
-  sealed: 'hl.run.sessReasonSealed', prompt: 'hl.run.sessReasonPrompt', gone: 'hl.run.sessReasonGone',
+  sealed: 'hl.run.sessReasonSealed', threshold: 'hl.run.sessReasonThreshold', prompt: 'hl.run.sessReasonPrompt', gone: 'hl.run.sessReasonGone',
   adopted: 'hl.run.sessReasonAdopted', adapter: 'hl.run.sessReasonAdapter', account: 'hl.run.sessReasonAccount', expired: 'hl.run.sessReasonExpired',
 };
 function hlSessionTitle(session, number) {
-  const sealed = session.kind === 'previous' && session.reason === 'sealed';
+  const sealed = session.kind === 'previous' && (session.reason === 'sealed' || session.reason === 'threshold');
   const full = session.kind === 'previous' && sealed ? 'hl.run.sessSealed' : HL_RUN_SESSION_LABEL_KEYS[session.kind] || 'hl.run.sessUnknown';
   if (number == null) return tc(full);
   const short = session.kind === 'current' ? 'hl.run.sessCurShort' : sealed ? 'hl.run.sessSealedShort' : 'hl.run.sessPrevShort';

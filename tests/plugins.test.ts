@@ -761,28 +761,26 @@ test('the host loads an installed plugin at start', async () => {
   await t.close();
 });
 
-test('handing off when asked: what the member writes is kept in the topic\'s folder, its session is closed quietly, the next one opens with it', async () => {
+test('sealing on request: the session is closed quietly and the next one opens with where the last one ended', async () => {
   const t = await testHost();
-  const { existsSync, readFileSync } = await import('node:fs');
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
   t.say(topic.id, `${mention('ann')} hi`);
   await until(() => t.history(topic.id).length === 2, 'reply');
-  const before = t.instances.session(topic.id, ann.id);
-  const handoffFile = join(topic.dir, 'handoff', 'ann.md');
-  await fetch(`${t.host.url}/api/topics/${topic.id}/seal`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: ann.id }) });
-  await until(() => existsSync(handoffFile) && t.instances.session(topic.id, ann.id) === undefined, 'handed off');
-  assert.equal(t.history(topic.id).length, 2, 'shadow handoff does not add noise to public history');
+  const before = t.instances.session(topic.id, ann.id)!;
+  const res = await fetch(`${t.host.url}/api/topics/${topic.id}/seal`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: ann.id }) });
+  assert.deepEqual(await res.json(), { sessionId: before });
+  assert.equal(t.instances.session(topic.id, ann.id), undefined);
+  assert.equal(t.history(topic.id).length, 2, 'sealing adds nothing to public history');
   assert.equal(t.instances.list().length, 0);
-  assert.match(readFileSync(handoffFile, 'utf8'), /Ann 收到/, 'what it wrote is a file in the topic');
   const told = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
   assert.match(told, /各主题中使用同一个成员身份/, 'the member works under one identity across topics');
   assert.doesNotMatch(told, /post_to_topic 写成交办/, 'self-handoff details belong in the tool description');
-  assert.doesNotMatch(told, /\[本主题上次记录的进度和下一步\]/, 'handoff progress moves out of static session.init');
+  assert.doesNotMatch(told, /\[续接/, 'the last session is not part of static session.init');
   t.say(topic.id, `${mention('ann')} continue`);
-  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).length === 4 && t.history(topic.id).at(-1)!.startsWith('ann: Ann 收到'), 'reply in the new session');
+  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).length === 4, 'reply in the new session');
   const nextInput = t.a2a.turns(topic.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
-  assert.match(nextInput, /\[本主题上次记录的进度和下一步\]\nAnn 收到[\s\S]*\n---\n\n@ann continue[\s\S]*\[旁观背景：只需知道，不用回\][\s\S]*hi/, 'the new session opens with topic progress, then the new message, with recent context as background');
+  assert.match(nextInput, new RegExp(`^用户 在主线找你。\\n\\n\\[你所在的主题\\][\\s\\S]*\\[续接[\\s\\S]*会话 ${before}[\\s\\S]*\\n---\\n\\n@ann continue[\\s\\S]*\\[旁观背景：只需知道，不用回\\][\\s\\S]*hi`), 'the new session opens with who asks, the topic and the last session, then the new message, with recent context as background');
   assert.doesNotMatch(nextInput, /最近聊了什么/);
   assert.notEqual(t.instances.session(topic.id, ann.id), before);
   await t.close();
@@ -2153,16 +2151,15 @@ test('a member\'s form: how its client is started when it is a command, what plu
   assert.ok(!(await form('echo')).some((o) => o.key === 'command'), 'a client that is not a command has none to state');
 
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo', options: { handoffAt: '0.5' } });
-  t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const asked = () => t.a2a.turns(topic.id).filter((turn) => turn.inputText.includes('当前客户端会话即将封存')).length;
   t.say(topic.id, `${mention('bob')} 干活\n!context 60 100`);
   await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).some((l) => l.startsWith('bob:')), 'bob to answer');
-  assert.equal(asked(), 0, '60% is under the threshold for everyone');
+  assert.ok(t.instances.session(topic.id, bob.id), '60% is under the threshold for everyone');
   t.say(topic.id, `${mention('ann')} 干活\n!context 60 100`);
-  await until(() => asked() === 1, 'ann, whose own threshold is lower, to be asked to hand off');
-  await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) === undefined, 'the handoff to finish');
-  assert.equal(t.history(topic.id).some((l) => l.includes('当前客户端会话即将封存')), false, 'threshold handoff runs over shadow without spamming public history');
+  await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) === undefined, 'ann, whose own threshold is lower, to be sealed directly');
+  assert.equal(t.a2a.turns(topic.id, { memberId: ann.id }).length, 1, 'threshold seals directly without running an extra handoff turn');
+  assert.deepEqual(t.instances.sessionEnds(topic.id).map((end) => end.reason), ['threshold']);
 
   t.say(topic.id, `${mention('ann')} 再来`);
   await until(() => t.a2a.live(topic.id).length === 0 && t.instances.session(topic.id, ann.id) !== undefined, 'a session under echo');

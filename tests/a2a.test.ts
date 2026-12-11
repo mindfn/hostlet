@@ -1238,7 +1238,7 @@ test('a member new to a topic, or back after a handoff, is given what was said l
   t.say(topic.id, `${mention('bob')} 你怎么看`);
   await until(idle, 'bob to answer');
   const first = input(b.id)[0]!;
-  assert.match(first, /你所在的主题[\s\S]*\[本批 1 条给你\][\s\S]*① [^\n]*找你[\s\S]*你怎么看[\s\S]*旁观背景[\s\S]*第四件事/, 'the new message comes before the most recent same-location history');
+  assert.match(first, /^\[本批 1 条给你\][\s\S]*你所在的主题[\s\S]*① [^\n]*找你[\s\S]*你怎么看[\s\S]*旁观背景[\s\S]*第四件事/, 'the batch header comes first, and the new message before the most recent same-location history');
   assert.doesNotMatch(first, /第一件事/, 'not the whole history');
   assert.match(first, /另有 \d+ 条/, 'and how many were left out');
   t.say(topic.id, `${mention('bob')} 再补一句`);

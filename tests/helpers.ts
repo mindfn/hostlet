@@ -5,7 +5,8 @@ import { after } from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import type { Events, Plugin } from '../src/runtime/runtime.ts';
+import type { Events, Hooks, Plugin, Runtime } from '../src/runtime/runtime.ts';
+import { blockText, contextBlocks } from '../src/sdk/topic-text.ts';
 import type { Adapter } from '../src/core/types.ts';
 import type { TurnRecord } from '../src/core/a2a.ts';
 import type { PluginMember } from '../src/core/members.ts';
@@ -199,4 +200,9 @@ export async function until(check: () => boolean, what: string, timeoutMs = 10_0
     if (Date.now() - start > timeoutMs) throw new Error(`timed out waiting for: ${what}`);
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
+}
+
+/** What `topic.context` contributors return, each block in words. */
+export async function topicContext(runtime: Runtime, input: Hooks['topic.context'][0]): Promise<string[]> {
+  return contextBlocks(await runtime.serial('topic.context', input)).map((block) => blockText(block));
 }

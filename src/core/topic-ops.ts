@@ -5,7 +5,7 @@ import { ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { stripMentionMarks } from './mentions.ts';
 import { array, object, type Schema } from './ops.ts';
-import { topicText } from '../sdk/topic-text.ts';
+import { blockText, contextBlocks, topicText } from '../sdk/topic-text.ts';
 import { draftRefSchema, refKey, requireTopic, SUMMARY_MAX_CHARS, type TopicAbout, type TreeChange } from './topics.ts';
 import { dirRefSchema as dirRef, isDirRef, isTopicRef, topicRefSchema as topicRef, topicSchema } from './types.ts';
 import type { Topic, TopicRef, TopicRefInput, TopicView } from './types.ts';
@@ -472,7 +472,8 @@ export function topicOps(ctx: Ctx): void {
     output: topicAboutOutput, sdk: true,
     http: ['GET', '/api/topics/:id/about'], agent: true, topic: 'id', reach: 'any', tool: tool('topic_about', true),
     run: (args: { id: string }) => topics.describe(need(args.id).id),
-    text: async (about: TopicAbout) => topicText(about, await ctx.runtime.serial('topic.context', { topicId: about.topic.id })),
+    text: async (about: TopicAbout) => topicText(about, contextBlocks(await ctx.runtime.serial('topic.context', { topicId: about.topic.id }))
+      .filter((block) => block.section === 'topic').map((block) => blockText(block))),
   });
   op({
     name: 'topics.caps', about: '一个主题可以启用或停用的东西（skill、MCP 服务、工具组和主题能力）：每一项现在开没开（on），和这个主题自己说的（own，没说过是 null，跟着上面的主题）。query 按名称、用途或 labels 过滤，并附 installed 与启用入口；目录中的未安装包也可查到。',

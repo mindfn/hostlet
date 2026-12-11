@@ -1,4 +1,4 @@
-import type { DescribedTopicRef, TopicAbout } from '../core/topics.ts';
+import type { ContextBlock, DescribedTopicRef, TopicAbout } from '../core/topics.ts';
 
 const label = (ref: DescribedTopicRef) => `「${ref.title}」（${ref.topicId}）${ref.archivedAt !== null ? '（已归档）' : ''}`;
 
@@ -10,6 +10,21 @@ export function topicRefEntry(ref: DescribedTopicRef): string {
 export function topicRefsText(refs: DescribedTopicRef[]): string {
   if (!refs.length) return '';
   return ['引用的主题：', ...refs.map(topicRefEntry)].join('\n');
+}
+
+/** What `topic.context` contributors returned, as blocks: a string is one `topic` block of one line. */
+export function contextBlocks(values: (string | ContextBlock | ContextBlock[] | undefined)[]): ContextBlock[] {
+  return values.flatMap((value) => typeof value === 'string'
+    ? (value.trim() ? [{ section: 'topic' as const, lines: [value.trim()] }] : [])
+    : value ?? []);
+}
+
+/** A block in words, with its last `cut` lines replaced by how many were left out and where to read them. */
+export function blockText(block: ContextBlock, cut = 0): string {
+  const lines = block.lines.slice(0, block.lines.length - cut);
+  if (cut) lines.push(`（另有 ${cut} 项${block.more ? `，${block.more}` : ''}）`);
+  if (!block.title) return lines.join('\n');
+  return lines.length ? `${block.title}：\n${lines.join('\n')}` : `${block.title}：（还没有）`;
 }
 
 /** What a topic is, in words for a member: its description, summary, and any plugin-provided context blocks. */

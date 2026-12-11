@@ -342,7 +342,10 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           : undefined;
         return { active, conflicts, decisions, plan, signature };
       };
-      const openingText = (on: Skill[]) => on.length ? `可以用的 skill（要用哪个，先用 hostlet 的 skill_read 读它的全文再照着做；后续新增可用 skills.list 查看）：\n${on.map((s) => `- ${s.name}：${s.description}`).join('\n')}` : undefined;
+      const openingText = (on: Skill[]) => on.length ? {
+        section: 'topic' as const, title: '可以用的 skill（要用哪个，先用 hostlet 的 skill_read 读它的全文再照着做；后续新增可用 skills.list 查看）',
+        lines: on.map((s) => `- ${s.name}：${s.description}`), more: '用 host_invoke 调 skills.list 查看',
+      } : undefined;
       ctx.note('topic.context', { title: '未声明客户端原生 Skill 目录时，在开场主题上下文提供可用 Skill 清单', when: '新会话首轮（纯只读）' });
       ctx.hook('topic.context', async ({ topicId, member, opening }) => {
         if (opening !== true || !member || placeOf(member.adapter)) return undefined;

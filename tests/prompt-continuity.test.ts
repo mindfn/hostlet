@@ -418,7 +418,7 @@ test('session ends distinguish sealed, prompt, gone, adopted, adapter and legacy
   const t = await testHost(undefined, [client.plugin, await fake()]);
   test.after(() => t.close());
 
-  // A canceled handoff answer leaves the live session alone; a successful progress note seals it.
+  // A manual seal ends the session directly without running an extra client turn.
   const handoffMember = t.members.save({ name: 'Handy', handle: 'handy', adapter: 'continuity-controlled' });
   const handoffTopic = t.topics.create({ title: 'handoff outcome' });
   const initial = await controlledTurn(client, t, handoffTopic.id, 'handy', 'START');
@@ -426,19 +426,10 @@ test('session ends distinguish sealed, prompt, gone, adopted, adapter and legacy
   const sealRequest = () => fetch(`${t.host.url}/api/topics/${handoffTopic.id}/seal`, {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: handoffMember.id }),
   });
-  let before = new Set(t.a2a.turns(handoffTopic.id).map((turn) => turn.id));
   assert.equal((await sealRequest()).status, 200);
-  await until(() => client.waiting(handoffTopic.id) !== undefined, 'the canceled handoff request to reach the client');
-  client.finish(handoffTopic.id, 'canceled', '');
-  await waitNewTurn(t, handoffTopic.id, before, 'canceled');
-  assert.equal(t.instances.session(handoffTopic.id, handoffMember.id), handoffSession);
-  assert.equal(t.instances.sessionEnds(handoffTopic.id).length, 0);
-  before = new Set(t.a2a.turns(handoffTopic.id).map((turn) => turn.id));
-  assert.equal((await sealRequest()).status, 200);
-  await until(() => client.waiting(handoffTopic.id) !== undefined, 'the successful handoff request to reach the client');
-  client.finish(handoffTopic.id, 'completed', 'progress notes');
-  await waitNewTurn(t, handoffTopic.id, before);
-  await until(() => t.instances.sessionEnds(handoffTopic.id).some((end) => end.sessionId === handoffSession), 'the handoff seal');
+  assert.equal(client.waiting(handoffTopic.id), undefined);
+  assert.equal(t.a2a.turns(handoffTopic.id).length, 1);
+  assert.equal(t.instances.session(handoffTopic.id, handoffMember.id), undefined);
   assert.deepEqual(t.instances.sessionEnds(handoffTopic.id).map(({ sessionId, reason }) => ({ sessionId, reason })), [{ sessionId: handoffSession, reason: 'sealed' }]);
   const sealedParticipant = t.participants(handoffTopic.id).find((item) => item.memberId === handoffMember.id)!;
   assert.equal(sealedParticipant.state, 'sealed');

@@ -257,9 +257,28 @@ declare module '../runtime/runtime.ts' {
   interface Hooks {
     /** What a plugin has that a topic can use or not. */
     'topic.caps': [{ topicId: string; query?: string }, TopicCap[]];
-    /** Plain-text topic context contributed by plugins for `topic_about` and new-session opening turns. */
-    'topic.context': [{ topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }, string];
+    /**
+     * Topic context contributed by plugins for `topic_about` and new-session opening turns. A string is one `topic`
+     * block that can only be dropped whole; `pickup` and `resume` blocks are read on opening turns only.
+     */
+    'topic.context': [{ topicId: string; member?: Member; opening?: boolean; floor?: string | null; visibility?: Message['visibility'] }, string | ContextBlock | ContextBlock[]];
   }
+}
+
+/**
+ * One block of an opening: ② `pickup` (what this member still has open here), ③ `topic`, ④ `resume` (the member's last
+ * session here). `lines` are the smallest units an over-long opening drops from the end; `more` says where to read what
+ * was dropped. `keep` blocks stay ahead of other blocks and only trim trailing lines or switch to `compact` lines when
+ * `keep` blocks alone still exceed the budget.
+ */
+export interface ContextBlock {
+  section: 'pickup' | 'topic' | 'resume';
+  title?: string;
+  lines: string[];
+  /** Optional compact locatable form per line (same index as `lines`), keeping IDs and waiting targets intact under tight budgets. */
+  compact?: string[];
+  more?: string;
+  keep?: boolean;
 }
 
 type Row = Record<string, string | number | null>;

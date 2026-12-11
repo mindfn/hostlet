@@ -54,7 +54,7 @@
   attachments/    聊天截图和附件
   channel.jsonl   这个主题的历史对话消息（正文、卡片、引用、外部引文与步骤摘要），只追加
   traces/         各回合的执行轨迹（工具调用与思考过程），按 turnId 存放，按需读取
-  handoff/        成员封存会话时留下的续接说明
+  handoff/        成员用 handoff_now 为当前会话留的笔记（只带到下一段会话开场）
   plans.json      规划
   works.json      产物登记
   works.jsonl     产物操作记录

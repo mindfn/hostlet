@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, readJson, startChild, writeDocuments,
+  address, addressLink, cleanExternalText, errorText, HttpError, log, messageGist, newId, object, OWNER_ID, readJson, startChild, visibleInTurn, writeDocuments,
 } from 'hostlet/sdk';
 import type { Background, Events, ExternalPluginContext, Home, Job, JobStart, Message, Part, Plugin } from 'hostlet/sdk';
 import { JobHistory, type JobRecord } from './history.ts';
@@ -20,9 +20,9 @@ interface OpenJob {
 
 type Completion = Pick<Events['background.finished'], 'code' | 'signal' | 'stopped' | 'error'> & { timedOut?: true };
 type JobMode = { service: true; watch?: undefined } | (CheckSettings & { watch?: true; service?: undefined });
-type JobMetadata = Pick<JobRecord, 'checkTaskId' | 'messageId' | 'startedBy' | 'readyTimeout' | 'readyAt'>;
+type JobMetadata = Pick<JobRecord, 'checkTaskId' | 'messageId' | 'startedBy' | 'originMessageId' | 'visibility' | 'readyTimeout' | 'readyAt'>;
 type LiveJob = Job & JobMode & JobMetadata & { timedOut?: true; cancelReadiness?: () => void; timer?: NodeJS.Timeout; deadline?: NodeJS.Timeout };
-type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & { service?: boolean; watch?: boolean; startedBy?: string };
+type StartInput = Parameters<Background['start']>[0] & Partial<CheckSettings> & ReadinessInput & { service?: boolean; watch?: boolean; startedBy?: string; originMessageId?: string; visibility?: Message['visibility'] };
 
 const RESTARTED = '宿主重启，命令中断';
 const MINUTE = 60_000;
@@ -211,6 +211,34 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
           ...(target ? { address: address.message(record.topicId, target) } : {}),
         };
       };
+      ctx.note('topic.context', { title: '② 和我有关的在跑后台任务（我启动的，或通知我的）', when: '新会话首轮' });
+      ctx.hook('topic.context', ({ topicId, member, opening, visibility }) => {
+        if (opening !== true || !member) return undefined;
+        const lines = [...jobs.values()].filter((job) => job.topicId === topicId && !job.stopped && (job.memberId === member.id || job.startedBy === member.id))
+          .flatMap((job) => {
+            if (job.visibility !== undefined && !visibleInTurn(job.visibility, member.id, visibility)) return [];
+            const originIds = [job.originMessageId, job.startedMessageId, job.replyTo, job.thread, job.fromThread].filter((id): id is string => !!id);
+            const target = job.messageId ? (visibleMessage(topicId, job.messageId) ? job.messageId : undefined) : jobChatTarget(job);
+            let resolvedOrigin = false;
+            for (const id of new Set([...originIds, ...(job.messageId ? [job.messageId] : [])])) {
+              const stored = messages.stored(id, { includeDeleted: true });
+              if (!stored) continue;
+              if (originIds.includes(id)) resolvedOrigin = true;
+              if (!visibleInTurn(stored.visibility, member.id, visibility)) return [];
+            }
+            // If the originating turn/message vanished before visibility was persisted, omit the command text.
+            const primaryOrigin = job.originMessageId ?? job.startedMessageId;
+            const primaryKnown = !primaryOrigin || messages.stored(primaryOrigin, { includeDeleted: true }) !== undefined;
+            const originKnown = job.visibility !== undefined || (primaryKnown && (originIds.length === 0 || resolvedOrigin));
+            const command = job.command.replace(/\s+/g, ' ');
+            const label = originKnown
+              ? ([...command].length > 80 ? `${[...command].slice(0, 80).join('')}…` : command)
+              : '后台任务';
+            const minutes = Math.max(1, Math.round((Date.now() - job.startedAt) / 60_000));
+            return [`- ${label}（${job.id}，已跑 ${minutes} 分钟${job.memberId !== member.id ? `，通知 ${members.get(job.memberId)?.name ?? job.memberId}` : ''}）${target ? ` #${address.message(topicId, target)}` : ''}`];
+          });
+        return lines.length ? { section: 'pickup' as const, title: '在跑的后台任务', lines, more: `用 host_invoke 调 instances.jobs(topic: "${topicId}") 查看` } : undefined;
+      });
       const historyView = (record: JobRecord) => {
         if (record.endedAt === undefined) return { ...record, status: 'failed' as const, error: RESTARTED };
         const view = { ...record, status: resultStatus(record), durationMs: record.endedAt - record.startedAt };
@@ -469,7 +497,7 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
       };
 
       const background = {
-        start({ topicId, memberId, command, note = '', thread, fromThread, replyTo: explicitReplyTo, startedMessageId, startedBy, checkEvery, timeout, service, watch, ...probeInput }: StartInput) {
+        start({ topicId, memberId, command, note = '', thread, fromThread, replyTo: explicitReplyTo, startedMessageId, startedBy, originMessageId, visibility: explicitVisibility, checkEvery, timeout, service, watch, ...probeInput }: StartInput) {
           const topic = topics.get(topicId);
           if (!topic || topic.deletedAt) throw new HttpError(404, '没有这个主题');
           if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
@@ -498,11 +526,25 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             if (checkEvery < 1 || timeout < 0) throw new HttpError(400, '检查间隔至少 1 分钟，超时上限不能为负数');
             mode = { checkEvery, timeout, ...(watch ? { watch: true as const } : {}) };
           }
+          const startedMsg = startedMessageId ? messages.stored(startedMessageId, { includeDeleted: true }) : undefined;
+          const resolvedOriginId = explicitReplyTo
+            ?? originMessageId
+            ?? (startedMessageId
+              ? (startedMsg && startedMsg.topicId === topicId
+                ? (startedMsg.seq !== null && startedMsg.status !== 'processing' ? startedMsg.id
+                  : startedMsg.replyTo && messages.stored(startedMsg.replyTo, { includeDeleted: true })?.topicId === topicId ? startedMsg.replyTo : undefined)
+                : undefined)
+              : thread ?? fromThread);
+          const resolvedVisibility = explicitVisibility ?? [startedMessageId, startedMsg?.replyTo, resolvedOriginId, explicitReplyTo, thread, fromThread]
+            .map((id) => id ? messages.stored(id, { includeDeleted: true }) : undefined)
+            .find((msg) => msg?.topicId === topicId && msg.visibility !== undefined)?.visibility;
           const record: JobStart & JobMode & JobMetadata = {
             id: newId('job'), topicId, memberId, command, note, startedAt: Date.now(),
             ...mode,
             ...(readiness ? { readyTimeout: readiness.seconds } : {}),
             ...(startedBy ? { startedBy } : {}),
+            ...(resolvedOriginId ? { originMessageId: resolvedOriginId } : {}),
+            ...(resolvedVisibility !== undefined ? { visibility: resolvedVisibility } : {}),
             ...(thread ? { thread } : {}),
             ...(!thread && fromThread ? { fromThread } : {}),
             ...(explicitReplyTo ? { replyTo: explicitReplyTo } : {}),
@@ -635,11 +677,13 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
             targetReply = answered.id;
             targetThread = answered.thread ?? ((answered.threadable ?? answered.from.kind === 'member') ? answered.id : undefined);
           }
+          const liveOrigin = live?.replyTo ?? live?.read[0];
           const id = background.start({
             ...options, topicId, memberId: memberId ?? member?.id ?? OWNER_ID, startedBy: member?.id ?? OWNER_ID,
             ...(targetThread ? { thread: targetThread } : !explicitReply && live?.thread ? { fromThread: live.thread } : {}),
             ...(targetReply ? { replyTo: targetReply } : {}),
             ...(live?.messageId ? { startedMessageId: live.messageId } : {}),
+            ...(!targetReply && liveOrigin ? { originMessageId: liveOrigin } : {}),
           });
           return {
             id, open: address.topic(topicId),
