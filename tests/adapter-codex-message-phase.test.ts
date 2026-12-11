@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Part } from '../src/core/types.ts';
@@ -127,6 +130,34 @@ test('Codex keeps partial, final and unphased answers including literal NO_REPLY
   const emptyFinal = await run(host, 'empty-final');
   assert.deepEqual(emptyFinal.textDeltas, ['NO_REPLY']);
   assert.equal(emptyFinal.channel.at(-1)?.content, 'NO_REPLY');
+});
+
+test('Codex keeps a public partial answer when the turn claimed its input and ended quietly', async (t) => {
+  const host = await testHost();
+  t.after(() => host.close());
+  const scratch = mkdtempSync(join(tmpdir(), 'codex-claim-'));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const idFile = join(scratch, 'input-id');
+  const partial = '首项已有结果。';
+  const topic = host.topics.create({ title: 'partial claimed' });
+  const command = `"${process.execPath}" "${fixture}" partial-claimed-silent-tools "${idFile}"`;
+  const member = host.members.save({ name: 'Codex partial claimed', adapter: 'codex', options: { command } });
+  host.a2a.hold(true);
+  const input = host.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: 'Fixture input', targets: [member.id] }).message;
+  writeFileSync(idFile, input.id);
+  host.a2a.hold(false);
+  await until(() => host.a2a.turns(topic.id).some((turn) => turn.endedAt != null), 'the claimed turn to end');
+
+  const [turn] = host.a2a.turns(topic.id);
+  assert.equal(turn!.status, 'completed', turn!.error ?? undefined);
+  const channel = host.messages.page(topic.id).filter((message) => message.from.id === member.id);
+  const reply = channel.find((message) => message.content === partial);
+  assert.ok(reply, 'the explicitly public partial answer still reaches the channel');
+  assert.deepEqual(reply!.parts.map((part) => part.type), ['text']);
+  assert.ok(channel.some((message) => message.content === '夹具独立答复' && message.read.includes(input.id)),
+    'the claim still answers its message');
+  assert.deepEqual(turn!.trace?.parts.map((part) => part.type), ['tool', 'text', 'tool'],
+    'the trace keeps the claim, the partial answer and the tool, without the NO_REPLY item');
 });
 
 test('Codex keeps a partial answer and hides the final control item on successful turns', async (t) => {

@@ -455,6 +455,10 @@ export const a2aPlugin: Plugin = {
 
     const independent = Symbol('independent replies');
     const textMessage = Symbol('current client text message');
+    /** Client messages that ran a tool: what they said is the process around it, not an answer. */
+    const processMessages = Symbol('client messages that ran tools');
+    /** Which client message each text part came from, told apart even after a reply revision. */
+    const textMessageOf = new WeakMap<Part, string>();
     const configuredModel = Symbol('configured model');
     const replyVisibility = Symbol('reply visibility');
     const priorReply = Symbol('prior reply');
@@ -468,6 +472,7 @@ export const a2aPlugin: Plugin = {
     type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
       [independent]: { posted: string[]; claimed: Set<string>; outsideRead: Set<string> };
       [textMessage]?: TextMessage;
+      [processMessages]: Set<string>;
       [configuredModel]?: string;
       [replyVisibility]: Message['visibility'];
       [priorReply]?: Message;
@@ -1347,6 +1352,7 @@ export const a2aPlugin: Plugin = {
           [replyVisibility]: reply.visibility,
           [sources]: new Set(previous ? previous.turn.trace!.read : read),
           [deferred]: new Set(),
+          [processMessages]: new Set(),
           [independent]: { posted: [], claimed: new Set(), outsideRead: new Set() },
         };
         db.prepare('INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
@@ -1375,6 +1381,17 @@ export const a2aPlugin: Plugin = {
       void wake(live.topicId);
     };
 
+    /** The text parts a client wrote in the same message as a tool call: its process, not its answer. */
+    const processText = (live: RunningTurn): Set<Part> => {
+      const found = new Set<Part>();
+      if (!live[processMessages].size) return found;
+      for (const part of live.parts) {
+        const message = textMessageOf.get(part);
+        if (part.type === 'text' && message !== undefined && live[processMessages].has(message)) found.add(part);
+      }
+      return found;
+    };
+
     const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
       const { topicId, memberId, turnId } = live;
       const k = key(topicId, memberId);
@@ -1383,10 +1400,16 @@ export const a2aPlugin: Plugin = {
       const last = live[textMessage];
       const completed = outcome === 'completed';
       const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
+      const allClaimed = completed && fullyClaimed && live[deferred].size === 0;
       const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
-        fullyClaimed && live[deferred].size === 0) : undefined;
-      const parts = settleParts(controlled ?? live.parts, completed);
-      const text = textOf(parts);
+        allClaimed) : undefined;
+      const settled = controlled ?? live.parts;
+      const parts = settleParts(settled, completed);
+      // A client that claimed every addressed message speaks with the text of its answer, not with what it wrote in
+      // the messages that ran tools. Keep that in the trace; the reply carries only the text of answer messages.
+      const narration = allClaimed ? processText(live) : new Set<Part>();
+      const spoken = narration.size ? parts.filter((part) => !(part.type === 'text' && narration.has(part))) : parts;
+      const text = textOf(spoken);
       const previous = live[priorReply];
       const visibility = live[replyVisibility];
       const postedId = live[independent].posted.at(-1);
@@ -1394,12 +1417,12 @@ export const a2aPlugin: Plugin = {
       // A positioned reply and a reply with a durable card both keep their address.
       const durable = quiet && (previous || live[revisedReply]);
       const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
-      const empty = quiet && !durable && !postedId && !controlled && !parts.some((part) => part.type !== 'thinking');
+      const empty = quiet && !durable && !postedId && !controlled && !spoken.some((part) => part.type !== 'thinking');
       if (empty) {
         outcome = 'failed';
         error = '客户端这一轮没有产出任何内容';
       }
-      const discard = !!target || (quiet && !!controlled && !durable);
+      const discard = !!target || (quiet && (!!controlled || narration.size > 0) && !durable);
       const expected = live[configuredModel];
       const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
       const closeTurn = (replyId: string, trace: TurnTrace) =>
@@ -1432,8 +1455,8 @@ export const a2aPlugin: Plugin = {
           closeTurn(target.id, traceOf(live, finalTurnParts));
           return messages.attachTurn(target.id, {
             turnId: live.turnId,
-            parts: [...target.parts, ...dialogueParts(parts)],
-            steps: addStepSummary(target.steps, stepSummary(parts)),
+            parts: [...target.parts, ...dialogueParts(spoken)],
+            steps: addStepSummary(target.steps, stepSummary(spoken)),
             read: [...new Set([...target.read, ...live.read])],
           });
         });
@@ -1454,7 +1477,7 @@ export const a2aPlugin: Plugin = {
         const content = [previous?.content, text].filter(Boolean).join('\n\n');
         saveTurnParts(live.topicId, live.turnId, finalTurnParts);
         message = messages.closeReply(live.messageId, {
-          content, parts: replyParts(live, dialogueParts(parts)), steps: addStepSummary(previous?.steps, stepSummary(parts)), status: outcome,
+          content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
           to: previous ? [...new Set([...previous.to, ...to])] : to, read: live.read, reason: error,
         }, (message) => {
           setDepth(message.id, handover.depth);
@@ -2017,6 +2040,7 @@ export const a2aPlugin: Plugin = {
         message = live[textMessage] = { id: event.message, start: before, prefix: '' };
       }
       const changed = foldEvent(live.parts, event, event.type === 'text' && message?.start === before);
+      if (event.type === 'tool' && event.message !== undefined) live[processMessages].add(event.message);
       let revealedFrom: number | undefined;
       if (event.type === 'text' && message?.prefix !== undefined) {
         // Unnumbered clients still match the turn's text projection, with paragraph breaks between its parts.
@@ -2029,6 +2053,7 @@ export const a2aPlugin: Plugin = {
       }
       if (!changed) return;
       const part = live.parts[changed.index]!;
+      if (part.type === 'text' && message?.id !== undefined) textMessageOf.set(part, message.id);
       if (event.type === 'tool' && (changed.index === before || event.phase === 'end')) {
         checkpoint(live);
       } else if (part.type === 'text' || part.type === 'thinking') {

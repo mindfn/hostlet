@@ -76,7 +76,13 @@ test('Claude reports the original main message IDs across text blocks, native th
   assert.deepEqual(assistant('message-last', [text('NO_REPLY'), tool]), [
     boundary('message-last'),
     { type: 'text', turn: 't1', message: 'message-last', delta: 'NO_REPLY' },
-    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt' },
+    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', message: 'message-last' },
+  ]);
+  // A tool block can come before the words of the same top-level message; both carry that message's id.
+  assert.deepEqual(assistant('message-tool-first', [tool, text('Checking.')]), [
+    boundary('message-tool-first'),
+    { type: 'tool', turn: 't1', id: 'child-tool', phase: 'start', name: 'Read', input: 'fixture.txt', message: 'message-tool-first' },
+    { type: 'text', turn: 't1', message: 'message-tool-first', delta: 'Checking.' },
   ]);
   assert.deepEqual(stream({ type: 'message_start', message: { id: 'message-empty', content: [] } }),
     [boundary('message-empty')]);

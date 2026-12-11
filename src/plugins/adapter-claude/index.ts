@@ -172,7 +172,7 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
       const block = event.content_block;
       if (block?.type === 'tool_use') {
         message.tools.set(event.index, { id: block.id, name: block.name, json: '' });
-        out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name });
+        out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, ...(message.id === undefined ? {} : { message: message.id }) });
       } else if (block?.type === 'text' || block?.type === 'thinking') {
         writeStream(message, event.index, block.type, block[block.type] ?? '');
       }
@@ -189,7 +189,8 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
     } else if (event.type === 'content_block_stop') {
       const tool = message.tools.get(event.index);
       if (tool) {
-        out.push({ type: 'tool', turn, id: tool.id, phase: 'start', name: tool.name, input: toolInput(tool.json) });
+        out.push({ type: 'tool', turn, id: tool.id, phase: 'start', name: tool.name, input: toolInput(tool.json),
+          ...(message.id === undefined ? {} : { message: message.id }) });
       }
     }
   } else if (line.type === 'assistant') {
@@ -217,7 +218,8 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
       } else if (block.type === 'tool_use') {
         const tool = message && [...message.tools.values()].find(({ id }) => id === block.id);
         if (tool) tool.json ||= JSON.stringify(block.input);
-        else out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, input: toolInput(JSON.stringify(block.input)) });
+        else out.push({ type: 'tool', turn, id: block.id, phase: 'start', name: block.name, input: toolInput(JSON.stringify(block.input)),
+          ...(message?.id === undefined ? {} : { message: message.id }) });
       }
     }
   } else if (line.type === 'user') {

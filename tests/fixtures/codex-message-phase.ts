@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 
 const [scenario, destination, ...args] = process.argv.slice(2);
@@ -86,6 +87,12 @@ async function run() {
       return;
     }
     case 'partial-silent-tools':
+      agentMessage(['首项', '已有结果。'], 'partial_answer');
+      shell();
+      agentMessage([' NO', '_RE', 'PLY\n'], 'final_answer');
+      return;
+    case 'partial-claimed-silent-tools':
+      await post('post_message', { content: '夹具独立答复', replyTo: readFileSync(destination, 'utf8').trim() });
       agentMessage(['首项', '已有结果。'], 'partial_answer');
       shell();
       agentMessage([' NO', '_RE', 'PLY\n'], 'final_answer');
