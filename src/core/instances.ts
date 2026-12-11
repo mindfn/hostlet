@@ -63,6 +63,28 @@ function canonical(value: unknown): unknown {
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 
+const ACCOUNT_LEGACY_KEYS = ['login', 'logout', 'credentialFile', 'checkLogin', 'loginBrowser', 'token'] as const;
+
+function adapterAccountProblem(account: unknown): string | undefined {
+  const methods = (account as { methods?: unknown } | null | undefined)?.methods;
+  if (!Array.isArray(methods) || methods.length === 0) {
+    const legacy = !!account && typeof account === 'object' && ACCOUNT_LEGACY_KEYS.some((key) => key in account);
+    return legacy
+      ? 'account 仍是旧的单登录写法，请改为 methods: [{ id, name, login, ... }]'
+      : 'account.methods 必须是非空数组';
+  }
+  const seen = new Set<string>();
+  for (const method of methods) {
+    const id = (method as { id?: unknown } | null | undefined)?.id;
+    const name = (method as { name?: unknown } | null | undefined)?.name;
+    if (typeof id !== 'string' || !id.trim()) return '每个登录方式都必须有非空的 id';
+    if (seen.has(id)) return `登录方式 id 重复：${id}`;
+    if (typeof name !== 'string' || !name.trim()) return `登录方式 ${id} 缺少 name`;
+    seen.add(id);
+  }
+  return undefined;
+}
+
 function redactionPatterns(redactions: readonly string[]): string[] {
   return [...new Set(redactions.flatMap((secret) => {
     if (!secret) return [];
@@ -1092,6 +1114,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
         return { key, customCmd, configured };
       },
       registerAdapter(name, adapter) {
+        if (adapter.account) {
+          const problem = adapterAccountProblem(adapter.account);
+          if (problem) throw new Error(`${adapter.title ?? name} 的账号声明不合契约：${problem}`);
+        }
         const stack = adapters.get(name) ?? [];
         const replacing = stack.length > 0;
         const registration = { adapter };

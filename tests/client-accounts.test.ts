@@ -762,3 +762,52 @@ test('claude, codex and kimi isolate managed accounts, support claude long-lived
   // Host process.env itself was never modified.
   for (const [k, v] of Object.entries(polluted)) assert.equal(process.env[k], v);
 });
+
+test('an adapter whose account declaration breaks the contract is rejected at registration', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
+  assert.throws(
+    () => h.instances.registerAdapter('legacy-account', {
+      ...echoAdapter, account: { env: () => ({}), credentialFile: () => '', login: ['true'] },
+    } as never),
+    /旧的单登录写法/,
+  );
+  assert.throws(
+    () => h.instances.registerAdapter('empty-methods', {
+      ...echoAdapter, account: { env: () => ({}), methods: [] },
+    }),
+    /非空数组/,
+  );
+  assert.throws(
+    () => h.instances.registerAdapter('duplicate-methods', {
+      ...echoAdapter,
+      account: { env: () => ({}), methods: [{ id: 'login', name: 'A', login: ['true'] }, { id: 'login', name: 'B', login: ['true'] }] },
+    }),
+    /id 重复：login/,
+  );
+  assert.ok(!h.instances.adapters().some(({ name }) => ['legacy-account', 'empty-methods', 'duplicate-methods'].includes(name)));
+  const dispose = h.instances.registerAdapter('valid-account', {
+    ...echoAdapter, account: { env: () => ({}), methods: [{ id: 'login', name: 'Login', login: ['true'] }] },
+  });
+  assert.ok(h.instances.adapters().some(({ name }) => name === 'valid-account'));
+  dispose();
+});
+
+test('a plugin that declares an account outside the contract fails to start with the reason', async (t) => {
+  const h = await testHost();
+  t.after(() => h.close());
+  const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
+  await h.host.runtime.load({
+    name: 'legacy-account-plugin', needs: ['instances'],
+    start(ctx) {
+      ctx.effect(ctx.get('instances').registerAdapter('legacy-account', {
+        ...echoAdapter, account: { env: () => ({}), credentialFile: () => '' },
+      } as never));
+    },
+  });
+  const info = h.host.runtime.list().find(({ name }) => name === 'legacy-account-plugin');
+  assert.equal(info?.state, 'failed');
+  assert.match(info?.error ?? '', /账号声明不合契约.*旧的单登录写法/);
+  assert.ok(!h.instances.adapters().some(({ name }) => name === 'legacy-account'));
+});
