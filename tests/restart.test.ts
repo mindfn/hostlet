@@ -410,7 +410,7 @@ test('restart: each running background job and scheduled operation counts and li
       ctx.effect(entry.group('busy_fixture', 'restart fixture'));
       ctx.effect(entry.op({
         name: 'busy_fixture.run', about: 'Run a long operation', http: ['POST', '/api/plugins/busy_fixture/run'],
-        input: { type: 'object', properties: { thread: { type: 'string' } }, additionalProperties: false },
+        input: { type: 'object', properties: { fromThread: { type: 'string' } }, additionalProperties: false },
         run() { invoked++; return work.promise; },
       }));
       ctx.hook('restart.busy', () => 'A single plugin item');
@@ -433,7 +433,7 @@ test('restart: each running background job and scheduled operation counts and li
   const entry = runtime.get('entry');
   const when = { kind: 'once', at: Date.now() + 3_600_000 };
   const task = (args = {}) => entry.invoke('schedule.create', { op: 'busy_fixture.run', when, ...args }) as Promise<Task>;
-  const scoped = await task({ topicId: second.id, about: 'Check\n daily reports', args: { thread: secondThread.id } });
+  const scoped = await task({ topicId: second.id, about: 'Check\n daily reports', args: { fromThread: secondThread.id } });
   const global = await task();
   const pending = Promise.all([scoped, global].map(({ id }) => entry.invoke('schedule.run', { id })));
   await until(() => invoked === 2, 'both scheduled operations start');
