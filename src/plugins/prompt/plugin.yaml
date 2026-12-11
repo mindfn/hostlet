@@ -2,6 +2,22 @@ pluginId: prompt
 foundation: true
 console: console/
 configuration:
+  - key: crossFloorLimit
+    kind: number
+    label:
+      default: 跨楼动态条目上限
+      translations:
+        en: Other-floor activity limit
+    description:
+      default: 普通回合最多列出几处同主题其他位置的公开动态，设为 0 关闭。
+      translations:
+        en: Maximum number of other locations with public activity shown in a regular turn. Set to 0 to disable.
+    default: 3
+    minimum: 0
+    maximum: 3
+    unit: items
+    integer: true
+    presets: [0, 1, 2, 3]
   - key: floorWarnAt
     kind: number
     label:

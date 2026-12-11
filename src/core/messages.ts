@@ -133,8 +133,8 @@ export interface Messages extends MessageReader {
   deletedIds(ids: Iterable<string>): Set<string>;
   /** The latest published reply that accounts for this message on its `read` list. */
   readBy(id: string): Message | undefined;
-  /** Context after `seq`, through `cutoff`, that `memberId` did not write. `floor` scopes it to the main line or one floor; `visibility` widens it past the public record for a scoped turn. */
-  after(topicId: string, seq: number, memberId: string, cutoff?: number, opts?: { floor?: string | null; visibility?: Message['visibility'] }): Message[];
+  /** Context after `seq`, through `cutoff`, that `memberId` did not write. `floor` and `visibility` scope it; `latest` keeps only the last N matches. */
+  after(topicId: string, seq: number, memberId: string, cutoff?: number, opts?: { floor?: string | null; visibility?: Message['visibility']; latest?: number }): Message[];
   /** Positioned visible messages before `before` on the main line or in one floor, oldest first. */
   floorBefore(topicId: string, before: number, memberId: string, floor: string | null, visibility?: Message['visibility']): Message[];
   /** Visible messages after a read position, excluding what the reader wrote. */
@@ -844,15 +844,18 @@ export const messagesPlugin: Plugin = {
         return message;
       },
       after(topicId, seq, memberId, cutoff = Number.MAX_SAFE_INTEGER, opts) {
-        const floor = opts?.floor;
+        const { floor, latest } = opts ?? {};
         const reader = opts?.visibility === undefined || opts.visibility === 'all' ? null : memberId;
         const scope = floor === null ? 'AND thread IS NULL' : typeof floor === 'string' ? 'AND (id = ? OR thread = ?)' : '';
         const args: (string | number | null)[] = [topicId, seq, cutoff, reader, memberId];
         if (typeof floor === 'string') args.push(floor, floor);
+        if (latest !== undefined) args.push(latest);
         const rows = db.prepare(
           `SELECT * FROM messages WHERE topic_id = ? AND seq > ? AND seq <= ? AND deleted_at IS NULL AND message_visible(to_members, ?)
-             AND (status IS NULL OR status = 'completed') AND NOT (from_kind = 'member' AND from_id = ?) ${scope} ORDER BY seq`,
+             AND (status IS NULL OR status = 'completed') AND NOT (from_kind = 'member' AND from_id = ?) ${scope}
+             ORDER BY seq ${latest === undefined ? 'ASC' : 'DESC LIMIT ?'}`,
         ).all(...args) as Row[];
+        if (latest !== undefined) rows.reverse();
         return rows.map(read);
       },
       floorBefore(topicId, before, memberId, floor, visibility) {
