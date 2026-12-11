@@ -42,7 +42,9 @@ export default function (ui) {
   function accountMethodsOf(a) { return (a && a.capabilities && a.capabilities.accountMethods) || []; }
   function accountMethodOf(a, account) {
     const methods = accountMethodsOf(a);
-    return (account && account.method && methods.find(function (m) { return m.id === account.method; })) || null;
+    if (!account) return null;
+    if (account.method) return methods.find(function (m) { return m.id === account.method; }) || null;
+    return methods.length === 1 ? methods[0] : null;
   }
   function quotaAllowed(rep) { return !!rep && (!('loggedIn' in rep) || !!rep.loggedIn) && !!adapterOf(rep)?.capabilities?.quota; }
   function quotaState(rep) {
