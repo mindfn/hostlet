@@ -98,7 +98,8 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     const promptZh = zhParts.find(p => p.plugin === 'prompt')!.value;
     assert.match(String(promptZh), /默认用简体中文/);
     assert.match(String(promptZh), /环境锚点：/);
-    assert.match(String(promptZh), /先读归属主题的摘要和现行设计或约定/);
+    assert.match(String(promptZh), /先读归属主题的 summary\.md（无本地文件工具用 topic_about\(\{id\}\)）和现行设计或约定/);
+    assert.match(String(promptZh), /共享状态与预期不符时，先用 topic_read 查本主题近期消息/);
     assert.match(String(promptZh), /回到归属主题.*沿用原楼.*按职责分别交办.*在各自主题内修改/);
     assert.match(String(promptZh), /阶段结论、现行约定和产物留在归属主题.*在用户发起请求的那一楼回复结果/);
 
@@ -118,7 +119,8 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
     assert.match(String(promptEn), /Default to English/);
     assert.match(String(promptEn), /Environment:/);
     assert.match(String(promptEn), /Platform Guide:/);
-    assert.match(String(promptEn), /read the owning topic's summary and its current design or agreements/);
+    assert.match(String(promptEn), /read the owning topic's summary\.md \(use topic_about\(\{id\}\) without local file tools\) and current design or agreements/);
+    assert.match(String(promptEn), /first use topic_read to check recent messages across this topic/);
     assert.match(String(promptEn), /in the owning topic.*existing thread.*hand each part to the responsible topic and make the changes there/);
     assert.match(String(promptEn), /deliverables in the owning topic.*in the thread where the user made the request/);
     for (const [pieces, wording] of [[zhParts, /当前状态的快照/], [enParts, /snapshot/i]] as const) {
@@ -131,9 +133,15 @@ test('host.lang config drives /api/i18n, structured notice i18n, HttpError i18n,
       assert.doesNotMatch(contract, /node_modules|worktree|存储清理|storage cleanup/i);
     }
 
-    // Verify turn.init framing switches to English too
+    // Verify turn.init framing and context refresh switch to English too
     t.say(topic.id, `${mention('beta')} hello`);
     await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'echo turn');
+    t.topics.setSummary(topic.id, 'English summary body');
+    t.say(topic.id, `${mention('beta')} again`);
+    await until(() => t.a2a.turns(topic.id).length === 2 && t.a2a.turns(topic.id)[0]?.status === 'completed', 'second echo turn');
+    const refreshed = t.a2a.turns(topic.id)[0]!.inputText;
+    assert.match(refreshed, /Topic context changed: Updated Current topic summary/, refreshed);
+    assert.doesNotMatch(refreshed, /English summary body/);
   } finally {
     await t.close();
   }

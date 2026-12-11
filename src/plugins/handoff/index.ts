@@ -257,6 +257,7 @@ export default function handoffPlugin(): Plugin {
                 && inTurnFloor(refMsg, floor)
                 && visibleInTurn(refMsg.visibility, memberId, visibility);
             });
+            lines.splice(1, 0, '- 以下是封存时记录，仅供回顾；当前约束以 summary.md 为准。');
             filteredSections.push(lines.join('\n'));
           } else {
             filteredSections.push(section);
@@ -284,6 +285,7 @@ export default function handoffPlugin(): Plugin {
         const member = members.get(opts.memberId);
         if (!topic || topic.deletedAt || topics.isArchived(opts.topicId) || !member) return undefined;
         const about = topics.describe(opts.topicId);
+        const summaryAt = new Date().toISOString();
         const lastTurn = latestTurnOf(opts.topicId, opts.memberId);
         const lastReply = lastTurn ? messages.stored(lastTurn.replyId) : undefined;
         const sessionPointer = opts.sessionId ?? lastTurn?.sessionId ?? undefined;
@@ -313,7 +315,7 @@ export default function handoffPlugin(): Plugin {
 
         const sections: string[] = [meta.join('\n')];
         if (about?.summary?.trim()) {
-          sections.push(`### 主题摘要\n${clipBlock(about.summary, SUMMARY_LIMIT)}`);
+          sections.push(`### 主题摘要节选（${summaryAt}，仅供回顾；当前以 summary.md 为准）\n${clipBlock(about.summary, SUMMARY_LIMIT)}`);
         }
         const plans = await collectOpenPlans(opts.topicId, member);
         if (plans.length) {

@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark, topicRefEntry, topicRefsText, topicText,
+  address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark,
   visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
+import { openingTopicText, summaryRefresh, summarySnapshot, type SummarySnapshot } from './summary-context.ts';
 
 /**
  * What members are told. Member-level text is put together once per session from plain files under
@@ -68,10 +69,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const nameOf = (message: Message, lang: Lang = currentLang()) =>
         message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? message.from.id)
             : message.from.kind === 'system' ? (lang === 'en' ? 'System' : '系统') : message.from.id;
-      const sent = new Map<string, Map<string, { title: string; entry: string | null }>>();
+      const sent = new Map<string, SummarySnapshot>();
       const carried = new Map<string, {
         pair: string;
-        snapshot: Map<string, { title: string; entry: string }>;
+        snapshot: SummarySnapshot;
         touched: Set<string> | 'all';
       }>();
       const pairOf = (topicId: string, memberId: string) => `${topicId}\0${memberId}`;
@@ -81,19 +82,16 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const pair = pairOf(turn.topicId, turn.memberId);
         const found = carried.get(turn.id);
         for (const [turnId, item] of carried) if (item.pair === pair) carried.delete(turnId);
-        if (!found) return;
+        if (!found || turn.dispatchedAt === null) return;
         if (turn.status === 'completed') {
           sent.set(found.pair, found.snapshot);
-        } else if (turn.dispatchedAt === null) {
-          // Nothing was shown.
         } else if (found.touched === 'all') {
           sent.delete(found.pair);
         } else {
-          const base = sent.get(found.pair) ?? new Map<string, { title: string; entry: string | null }>();
+          const base = sent.get(found.pair)!;
           for (const id of found.touched) {
-            base.set(id, { title: (found.snapshot.get(id) ?? base.get(id))!.title, entry: null });
+            base.set(id, { ...(found.snapshot.get(id) ?? base.get(id))!, version: null });
           }
-          sent.set(found.pair, base);
         }
       });
 
@@ -126,7 +124,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             text: (en ? [
               'Platform Guide:',
               '- Use the stated reply destination. Reply separately to independent items. Start a new thread for a new matter.',
-              "- Before taking on work, read the owning topic's summary and its current design or agreements.",
+              "- Before taking on work, taking over, or changing shared state, read the owning topic's summary.md (use topic_about({id}) without local file tools) and current design or agreements. For a short reply, read only as needed.",
+              '- If shared state differs from what you expected, first use topic_read to check recent messages across this topic before drawing conclusions or asking someone to confirm.',
               '- Work in the owning topic, continuing the existing thread if there is one. When work spans topics, hand each part to the responsible topic and make the changes there.',
               '- Keep stage conclusions, current agreements, and deliverables in the owning topic. Report the result in the thread where the user made the request.',
               ...attribution,
@@ -139,7 +138,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             ] : [
               '平台说明：',
               '- 默认按本批标明的落点回复，独立事项分条回，新事项另开主线。',
-              '- 接手前，先读归属主题的摘要和现行设计或约定。',
+              '- 接手、接管或改变共享状态前，先读归属主题的 summary.md（无本地文件工具用 topic_about({id})）和现行设计或约定；普通短答按需读。',
+              '- 共享状态与预期不符时，先用 topic_read 查本主题近期消息，再判断原因或请人确认。',
               '- 工作回到归属主题，已有讨论就沿用原楼。跨主题的工作按职责分别交办，在各自主题内修改。',
               '- 阶段结论、现行约定和产物留在归属主题，在用户发起请求的那一楼回复结果。',
               ...attribution,
@@ -202,45 +202,23 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         // The first turn of a session that starts now (first time in the topic, or after a handoff): what the topic
         // is and where its channel stands, read from the topics service, then a line, then what is new.
         const turnFloor = trigger ? trigger.thread : (reply?.thread && reply.thread !== reply.replyTo ? reply.thread : null);
-        const existing = topics.get(topicId);
-        const about = isOpening && existing ? topics.describe(topicId) : undefined;
-        const refs = !append && existing ? (about?.topicRefs ?? topics.topicRefsOf(topicId)) : [];
-        const scene = about
-          ? `${en ? '[Current topic]' : '[你所在的主题]'}\n${topicText(about, await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility }))}\n\n---\n\n`
-          : '';
-        const pair = pairOf(topicId, member.id);
-        let linked = '';
-        if (!append && existing) {
-          const snapshot = new Map(refs.map((ref) => [ref.topicId, { title: ref.title, entry: topicRefEntry(ref) }]));
-          if (scene) {
+        let scene = '';
+        let refresh = '';
+        if (!append && topics.get(topicId)) {
+          const about = isOpening ? topics.describe(topicId) : undefined;
+          const snapshot = summarySnapshot(topicId, about?.summary ?? topics.summary(topicId), about?.topicRefs ?? topics.topicRefsOf(topicId), lang);
+          const pair = pairOf(topicId, member.id);
+          if (about) {
             carried.set(turnId, { pair, snapshot, touched: 'all' });
-          } else if (!sent.has(pair)) {
-            linked = refs.length ? topicRefsText(refs) : (en ? 'Referenced topics: none' : '引用的主题：没有');
-            carried.set(turnId, { pair, snapshot, touched: 'all' });
+            const extras = await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility });
+            scene = `${en ? '[Current topic]' : '[你所在的主题]'}\n${openingTopicText(about, snapshot, extras, lang)}\n\n---\n\n`;
           } else {
-            const baseline = sent.get(pair)!;
-            const lines: string[] = [];
-            const touched = new Set<string>();
-            for (const [id, ref] of snapshot) {
-              if (baseline.get(id)?.entry !== ref.entry) {
-                lines.push(ref.entry);
-                touched.add(id);
-              }
-            }
-            for (const [id, ref] of baseline) {
-              if (!snapshot.has(id)) {
-                lines.push(en ? `- No longer referenced: "${ref.title}" (${id})` : `- 已不再引用：「${ref.title}」（${id}）`);
-                touched.add(id);
-              }
-            }
-            if (lines.length) {
-              const header = en ? 'Referenced topics changed (others unchanged):' : '引用的主题有变化（未列出的与之前相同）：';
-              linked = [header, ...lines].join('\n');
-            }
+            const { text, touched } = summaryRefresh(topicId, snapshot, sent.get(pair), lang);
+            refresh = text;
             carried.set(turnId, { pair, snapshot, touched });
           }
         }
-        const before = scene + (linked ? `${linked}\n\n` : '') + (note ? `${note}\n\n` : '');
+        const before = scene + (refresh ? `${refresh}\n\n` : '') + (note ? `${note}\n\n` : '');
         const lookup = en ? 'Read originals by ID with message_get.' : '按编号用 message_get 查原文。';
         const anchor = (m: Message) => {
           const recipients = m.to.map((id) => members.get(id)?.name ?? id);
@@ -403,7 +381,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。引用主题摘要在首轮随主题说明给出，之后只在引用增删或摘要变化时补变化的那几条。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。首轮给本主题摘要和引用主题的查阅入口；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',
