@@ -193,6 +193,16 @@ const handle: Record<string, (params: any) => unknown | Promise<unknown>> = {
       const holder = kept.held === null ? '' : ` (PID ${kept.held})`;
       throw { code: -32015, message: `Session '${sessionId}' is already open in another process${holder}.`, data: { 'cognition.ai/errorKind': 'session_locked', 'cognition.ai/lockHolderPid': kept.held } };
     }
+    if (isAgy && logFile && argv.includes('--fixture-agy-experiments')) {
+      const faultFile = `${file}.experiments-unavailable`;
+      const failures = Number(readFileSync(faultFile, 'utf8'));
+      appendFileSync(`${file}.loads`, `${JSON.stringify({ sessionId, pid: process.pid })}\n`);
+      appendFileSync(logFile, 'I1126 04:50:05.051528     384 server_oauth.go:226] OAuth: authenticated successfully as fixture\n');
+      if (failures > 0) {
+        writeFileSync(faultFile, String(failures - 1));
+        appendFileSync(logFile, 'E1126 04:50:05.051529     384 errorreport.go:282] Failed to poll ListExperiments: UNAVAILABLE (code 503): service unavailable\n');
+      }
+    }
     for (const text of kept.heard) update(sessionId, 'user_message_chunk', text);   // what was said before is played back
     send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: 4200, size: 10000 } } });
     sessions.set(sessionId, { ...kept, cwd, reopened: 'session/load' });

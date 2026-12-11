@@ -7,7 +7,8 @@ import { withAgyAppendSilence } from './append-silence.ts';
 import { agyAccountArgs } from './command.ts';
 import { withAgyMcpLoading } from './mcp-loading.ts';
 import { agyQuotaOptionsKey, createAgyQuota } from './quota.ts';
-import { configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
+import { openAgyWithResumeRecovery } from './resume.ts';
+import { agyExperimentsUnavailable, configuredLog, watchAgyFailure, withAgyExecutorRecovery } from './terminal.ts';
 
 const AGY_CLEAN_AUTH_ENV = {
   ANTIGRAVITY_GEMINI_DIR: undefined, ANTIGRAVITY_APP_DATA_DIR: undefined, ANTIGRAVITY_CONFIG_REL_DIR: undefined,
@@ -47,27 +48,43 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
     },
     inputExcludesCache: true,
     quota: createAgyQuota(home.storage.temporary),
-    prepare({ command, cwd }) {
-      const [, ...args] = command;
-      const configured = configuredLog(args);
-      if (configured !== undefined) {
-        return configured ? { watchFailure: watchAgyFailure(resolve(cwd, configured), false) } : {};
-      }
-      const launchesAgy = args.includes('acp') && /^agy(?:\.exe|\.cmd)?$/i.test(basename(command[0]));
-      if (!launchesAgy || args.includes('--')) return {};
-      const temp = home.storage.temporary('agy-acp');
-      const log = join(temp.path, 'acp.log');
-      try {
-        writeFileSync(log, '', { flag: 'wx', mode: 0o600 });
-      } catch (error) {
-        temp.release();
-        throw error;
-      }
-      return {
-        command: [...command, '--log-file', log],
-        temp,
-        watchFailure: watchAgyFailure(log, true),
-      };
+  };
+  const adapter = {
+    ...acpAdapter(sdk, client),
+    open(ctx: sdk.InstanceContext) {
+      return openAgyWithResumeRecovery(ctx, () => {
+        let privateLog: string | undefined;
+        const attempt = acpAdapter(sdk, {
+          ...client,
+          prepare({ command, cwd }) {
+            const [, ...args] = command;
+            const configured = configuredLog(args);
+            if (configured !== undefined) {
+              return configured ? { watchFailure: watchAgyFailure(resolve(cwd, configured), false) } : {};
+            }
+            const launchesAgy = args.includes('acp') && /^agy(?:\.exe|\.cmd)?$/i.test(basename(command[0]));
+            if (!launchesAgy || args.includes('--')) return {};
+            const temp = home.storage.temporary('agy-acp');
+            const log = join(temp.path, 'acp.log');
+            try {
+              writeFileSync(log, '', { flag: 'wx', mode: 0o600 });
+            } catch (error) {
+              temp.release();
+              throw error;
+            }
+            privateLog = log;
+            return {
+              command: [...command, '--log-file', log],
+              temp,
+              watchFailure: watchAgyFailure(log, true),
+            };
+          },
+        });
+        return {
+          instance: withAgyMcpLoading(attempt, home.storage.temporary).open(ctx),
+          experimentsUnavailable: () => privateLog !== undefined && agyExperimentsUnavailable(privateLog),
+        };
+      });
     },
   };
   const plugin = acpClientPlugin(
@@ -83,7 +100,7 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
         instances.registerAdapter(
           client.id,
           withAgyExecutorRecovery(
-            withAgyAppendSilence(withAgyMcpLoading(acpAdapter(sdk, client), home.storage.temporary)),
+            withAgyAppendSilence(adapter),
             (scope, reason) => instances.stop(scope, { force: false, reason }),
           ),
         ),
