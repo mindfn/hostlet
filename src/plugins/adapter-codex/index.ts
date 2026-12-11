@@ -68,7 +68,12 @@ const FOLLOW_DEFAULT = { value: '', label: '跟随默认' };
 const SESSION_LIMIT = 200;
 type Command = ReturnType<typeof commandLine>;
 
-function codexFailure(info: unknown): TurnFailure | undefined {
+// OpenAI's workspace route discovery can fail or time out while the upstream is briefly unreachable:
+// the turn dies after ~150s with no work done and succeeds when retried, but Codex reports it as the
+// generic `other` envelope, so the prose is the only thing that tells it apart from a hard failure.
+const ROUTING_DISCOVERY_FAILURE = /workspace routing discovery (?:failed|timed out)/i;
+
+export function codexFailure(info: unknown, message?: unknown): TurnFailure | undefined {
   switch (info) {
     case 'usageLimitExceeded': case 'apiKeySpendLimitExceeded': case 'projectSpendLimitExceeded':
     case 'organizationSpendLimitExceeded': case 'unauthorized':
@@ -76,7 +81,9 @@ function codexFailure(info: unknown): TurnFailure | undefined {
     case 'serverOverloaded': case 'internalServerError': case 'modelNotFound': case 'flexUnavailable':
       return 'provider';
   }
-  if (!info || typeof info !== 'object') return;
+  if (!info || typeof info !== 'object') {
+    return typeof message === 'string' && ROUTING_DISCOVERY_FAILURE.test(message) ? 'network' : undefined;
+  }
   const variants = info as Record<string, { httpStatusCode?: unknown }>;
   for (const name of ['httpConnectionFailed', 'responseStreamConnectionFailed', 'responseStreamDisconnected']) {
     const detail = variants[name];
@@ -84,12 +91,14 @@ function codexFailure(info: unknown): TurnFailure | undefined {
       return upstreamStatus(detail.httpStatusCode) ?? (detail.httpStatusCode == null ? 'network' : undefined);
     }
   }
-  return upstreamStatus(variants.responseTooManyFailedAttempts?.httpStatusCode);
+  return upstreamStatus(variants.responseTooManyFailedAttempts?.httpStatusCode)
+    ?? (typeof message === 'string' && ROUTING_DISCOVERY_FAILURE.test(message) ? 'network' : undefined);
 }
 
-function rpcFailure(error: unknown): TurnFailure | undefined {
+export function rpcFailure(error: unknown): TurnFailure | undefined {
   if (error instanceof RpcFailure) {
-    return codexFailure(error.data?.codexErrorInfo) ?? upstreamCode(error.data?.code) ?? upstreamStatus(error.data?.httpStatusCode);
+    return codexFailure(error.data?.codexErrorInfo, error.data?.message ?? error.message)
+      ?? upstreamCode(error.data?.code) ?? upstreamStatus(error.data?.httpStatusCode);
   }
 }
 
@@ -436,7 +445,7 @@ function open(ctx: InstanceContext): Instance {
           || (current.codexId && params.turn?.id && params.turn.id !== current.codexId)) return;
         const error = params.turn?.error;
         void end(status === 'completed' ? 'completed' : status === 'interrupted' ? 'canceled' : 'failed',
-          error?.message, status === 'failed' ? codexFailure(error?.codexErrorInfo) : undefined,
+          error?.message, status === 'failed' ? codexFailure(error?.codexErrorInfo, error?.message) : undefined,
           status === 'failed' ? codexRetryAt(error) : undefined);
         return;
       }

@@ -69,8 +69,13 @@ if (args[0] === 'debug') {
       const contextWindow = args.find((arg) => arg.startsWith('model_context_window='));
       appendFileSync(traceFile!, JSON.stringify({ method, keyed, threadId: resumeId, model, config, effort, serviceTier, contextWindow, ...(state.recordDesktop && method !== 'turn/start' ? { desktop } : {}) }) + '\n');
       if (method === 'turn/start') {
-        const turn = { id: 'fixture-codex-turn', status: 'completed' };
-        reply(id, { turn });
+        const failed = state.turnError ? { id: 'fixture-codex-turn', status: 'failed', error: state.turnError } : undefined;
+        const turn = failed ?? { id: 'fixture-codex-turn', status: 'completed' };
+        reply(id, { turn: { id: turn.id, status: failed ? 'inProgress' : turn.status } });
+        if (failed) {
+          send({ method: 'turn/completed', params: { threadId, turn: failed } });
+          break;
+        }
         send({ method: 'thread/tokenUsage/updated', params: {
           threadId, tokenUsage: { last: { inputTokens: 100, totalTokens: 100 }, modelContextWindow: state.usageWindow },
         } });
