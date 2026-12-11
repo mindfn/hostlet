@@ -1387,13 +1387,12 @@ export const a2aPlugin: Plugin = {
       const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
         allClaimed) : undefined;
       const settled = controlled ?? live.parts;
-      // The client's last word never came after its last tool call, so its text is only the narration between
-      // those calls: keep it in the trace, but not in the reply body or the message that reply names.
-      const tail = settled.filter((part) => part.type !== 'thinking').at(-1);
-      const narration = allClaimed && tail !== undefined && tail.type !== 'text'
-        && settled.some((part) => part.type === 'text' && part.text.trim());
       const parts = settleParts(settled, completed);
-      const spoken = narration ? settleParts(settled.filter((part) => part.type !== 'text'), completed) : parts;
+      // A client that claimed every addressed message speaks for itself only after its last tool call: what it wrote
+      // between tool calls is process narration. Keep all of it in the trace, publish only the last words.
+      const lastTool = allClaimed ? settled.map((part) => part.type).lastIndexOf('tool') : -1;
+      const narration = lastTool >= 0 && settled.some((part) => part.type === 'text');
+      const spoken = narration ? parts.filter((part, index) => index > lastTool || part.type !== 'text') : parts;
       const text = textOf(spoken);
       const previous = live[priorReply];
       const visibility = live[replyVisibility];
