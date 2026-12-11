@@ -1,0 +1,972 @@
+/** Turn execution: the lifecycle, persistence and client-event flow of a2a turns. Who is woken, what they are
+ * given and where replies go is delivery, in a2a-delivery.ts; this module never touches delivery tables or state. */
+import type { Ctx } from '../runtime/runtime.ts';
+import { turnAttachments } from './attachments.ts';
+import { HttpError } from './entry.ts';
+import type { StopScope } from './instances.ts';
+import { OWNER_ID } from './members.ts';
+import { messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
+import { addStepSummary, dialogueParts, foldEvent, isStepPart, stepSummary, textOf } from './parts.ts';
+import { turnClientsSchema } from './turn-clients.ts';
+import { readTurnTrace, writeTurnTrace } from './turn-traces.ts';
+import { TurnFailureError } from './types.ts';
+import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInput, Usage } from './types.ts';
+import { errorText, log, newId } from './util.ts';
+import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSummary, TurnTrace } from './a2a-types.ts';
+import {
+  NO_REPLY, activityCutoff, configuredModel, deferred, deliveredFloor, independent, pairKey, priorReply,
+  processMessages, replyVisibility, revisedReply, sources, stopReason, textMessage, validRetryAt,
+} from './a2a-types.ts';
+
+function paragraphEnd(text: string, from: number): number {
+  let end = text.lastIndexOf('\n');
+  while (end >= from && end > 0) {
+    const previous = text.lastIndexOf('\n', end - 1);
+    if (previous < 0) break;
+    if (!text.slice(previous + 1, end).trim()) return end + 1;
+    end = previous;
+  }
+  return 0;
+}
+
+/** Strip a terminal control line from the last client reply without dropping its tool or card parts. */
+function silentTail(parts: Part[], start: number, separator: string, allClaimed: boolean): Part[] | undefined {
+  const tail = parts.slice(start);
+  const text = tail.flatMap((part) => part.type === 'text' ? [part.text] : []).join(separator).trimEnd();
+  const line = text.lastIndexOf('\n') + 1;
+  if (text.slice(line).trimStart() !== NO_REPLY) return;
+
+  let remain = allClaimed ? 0 : text.slice(0, line).trimEnd().length;
+  return [...parts.slice(0, start), ...tail.flatMap<Part>((part) => {
+    if (part.type !== 'text') return [part];
+    if (remain <= 0) return [];
+    const clipped = remain < part.text.length ? { ...part, text: part.text.slice(0, remain) } : part;
+    remain -= part.text.length + separator.length;
+    return [clipped];
+  })];
+}
+
+export type TurnKernel = ReturnType<typeof createTurnKernel>;
+
+export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
+  const store = ctx.get('store');
+  const { db } = store;
+  const members = ctx.get('members');
+  const topics = ctx.get('topics');
+  const messages = ctx.get('messages');
+  const instances = ctx.get('instances');
+  const push = ctx.get('push');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS a2a_turns (
+      id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, member_id TEXT NOT NULL, status TEXT NOT NULL, origin TEXT NOT NULL,
+      reply_id TEXT NOT NULL, input_text TEXT NOT NULL DEFAULT '', usage TEXT, error TEXT, depth INTEGER NOT NULL DEFAULT 0,
+      started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
+    );
+    CREATE INDEX IF NOT EXISTS a2a_turns_topic ON a2a_turns (topic_id, started_at);
+    CREATE INDEX IF NOT EXISTS a2a_turns_ended ON a2a_turns (ended_at) WHERE ended_at IS NOT NULL;
+    ${turnClientsSchema}
+  `);
+  const key = pairKey;
+  const saveTurnModel = db.prepare('UPDATE a2a_turns SET model = ? WHERE id = ?');
+  const saveTurnClient = db.prepare('INSERT INTO a2a_turn_clients (turn_id, client) VALUES (?, ?)');
+
+  const running = new Map<string, RunningTurn>();
+  const settling = new Map<string, { turnId: string; registerFollowUp?: (text: string) => boolean }>();
+  const preparedFloorDelivery = new WeakMap<RunningTurn, { floor: string; seq: number }>();
+  const idleWaiters = new Map<string, (() => void)[]>();
+  const textMessageOf = new WeakMap<Part, string>();
+  // Once the host is stopping nothing new is started: the store may already be closed.
+  let stopped = false;
+
+  const readTurnSummary = (row: Row): TurnSummary => ({
+    id: row.id as string,
+    status: row.status === 'interrupted' ? 'failed' : row.status as TurnRecord['status'],
+    replyId: row.reply_id as string,
+    error: row.error as string | null,
+    startedAt: row.started_at as number,
+    endedAt: row.ended_at as number | null,
+    sessionId: row.session_id as string | null,
+  });
+  const readUsage = (row: Row): Usage | null => {
+    const saved = row.usage ? JSON.parse(row.usage as string) as (Usage & { _inputFormat: 'inclusive' }) | null : null;
+    if (!saved) return null;
+    const { _inputFormat, ...usage } = saved;
+    return usage;
+  };
+  const settledBills = db.prepare(`SELECT t.id, t.topic_id, t.member_id, t.session_id,
+    COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
+    t.status, t.reply_id, t.started_at, t.ended_at, t.usage,
+    json_extract(t.trace, '$.failure') AS trace_failure,
+    json_extract(t.trace, '$.modelMismatch') AS trace_model_mismatch,
+    c.client
+    FROM a2a_turns t LEFT JOIN a2a_turn_clients c ON c.turn_id = t.id
+    WHERE t.ended_at >= ? AND t.ended_at < ?`);
+  const latestMemberModel = db.prepare(`SELECT id, COALESCE(model, json_extract(usage, '$.model')) AS model,
+    COALESCE(ended_at, started_at) AS at
+    FROM a2a_turns
+    WHERE member_id = ? AND COALESCE(model, json_extract(usage, '$.model')) IS NOT NULL
+      AND COALESCE(model, json_extract(usage, '$.model')) != ''
+    ORDER BY started_at DESC, rowid DESC LIMIT 1`);
+  const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
+  const readMeta = (row: Row): SavedTurnMeta => {
+    const parsed = row.trace ? JSON.parse(row.trace as string) as Partial<SavedTurnMeta> : {};
+    return {
+      read: Array.isArray(parsed.read) ? parsed.read : [],
+      ...(parsed.preview ? { preview: parsed.preview } : {}),
+      ...(parsed.failure ? { failure: parsed.failure } : {}),
+      ...(validRetryAt(parsed.retryAt) ? { retryAt: validRetryAt(parsed.retryAt) } : {}),
+      ...(parsed.modelMismatch ? { modelMismatch: parsed.modelMismatch } : {}),
+      ...(parsed.delivered ? { delivered: parsed.delivered } : {}),
+      ...(parsed.prior ? { prior: parsed.prior } : {}),
+      ...(parsed.followUpOf ? { followUpOf: parsed.followUpOf } : {}),
+    };
+  };
+  const saveTurnParts = (topicId: string, turnId: string, parts: readonly Part[]) => {
+    const topic = topics.get(topicId);
+    if (topic) writeTurnTrace(topic.dir, turnId, parts);
+  };
+  const loadTurnParts = (topicId: string, turnId: string): Part[] | undefined => {
+    const topic = topics.get(topicId);
+    return topic ? readTurnTrace(topic.dir, turnId) : undefined;
+  };
+  const saveTrace = db.prepare('UPDATE a2a_turns SET trace = ? WHERE id = ?');
+  const turnById = db.prepare('SELECT * FROM a2a_turns WHERE id = ?');
+  const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
+  const turnInput = db.prepare('SELECT input_text FROM a2a_turns WHERE topic_id = ? AND id = ?');
+  const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
+  const latestActivityCutoff = db.prepare(`SELECT json_extract(trace, '$.cutoff') AS cutoff FROM a2a_turns
+    WHERE topic_id = ? AND member_id = ? AND status = 'completed' AND dispatched_at IS NOT NULL
+      AND json_extract(trace, '$.cutoff') IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1`);
+  const completedFloorDelivery = db.prepare(`SELECT MAX(CAST(json_extract(trace, '$.delivered.seq') AS INTEGER)) AS seq
+    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND status = 'completed' AND dispatched_at IS NOT NULL
+      AND json_extract(trace, '$.delivered.floor') = ?`);
+  const replyModels = db.prepare(`
+    SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
+      json_extract(t.trace, '$.modelMismatch') AS model_mismatch
+      FROM json_each(?) AS wanted JOIN a2a_turns AS t ON t.id = wanted.value
+  `);
+  const withReplyModels: A2A['withReplyModels'] = (items) => {
+    const ids = items.flatMap(({ turnId }) => turnId ? [turnId] : []);
+    if (!ids.length) return items;
+    const rows = replyModels.all(JSON.stringify([...new Set(ids)])) as Row[];
+    const byTurn = new Map(rows.map((row) => [row.id, row]));
+    return items.map((message) => {
+      const row = byTurn.get(message.turnId ?? '');
+      if (!row || row.reply_id !== message.id || typeof row.model !== 'string' || !row.model) return message;
+      return { ...message, model: row.model, ...(row.model_mismatch ? { modelMismatch: row.model_mismatch as string } : {}) };
+    });
+  };
+  const sameDialoguePart = (a: Part, b: Part): boolean => {
+    if (a.type !== b.type) return false;
+    if (a.type === 'text' && b.type === 'text') return a.text === b.text;
+    if (a.type === 'card' && b.type === 'card') return a.ask === b.ask && a.kind === b.kind;
+    if (a.type === 'reference' && b.type === 'reference') return a.dir === b.dir && a.address === b.address;
+    if (a.type === 'excerpt' && b.type === 'excerpt') return a.text === b.text && a.url === b.url;
+    return false;
+  };
+  const alignDialogue = (authoritative: readonly Part[], from: number, attemptDialogue: readonly Part[]): number => {
+    if (!attemptDialogue.length) return from;
+    for (let i = from; i <= authoritative.length - attemptDialogue.length; i++) {
+      if (attemptDialogue.every((part, offset) => sameDialoguePart(authoritative[i + offset]!, part))) return i;
+    }
+    for (let i = from; i < authoritative.length; i++) {
+      if (sameDialoguePart(authoritative[i]!, attemptDialogue[0]!)) return i;
+    }
+    return -1;
+  };
+  const withReplyDetail: A2A['withReplyDetail'] = (message) => {
+    const rows = replyTurns.all(message.id) as Row[];
+    const persisted = messages.turnsOf(message.id);
+    const rowByTurn = new Map<string, { active?: RunningTurn; priorParts?: number }>();
+    for (const row of rows) {
+      const turnId = row.id as string;
+      const active = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
+      const priorParts = row.trace ? readMeta(row).prior?.parts : undefined;
+      rowByTurn.set(turnId, { active: active?.turnId === turnId ? active : undefined, priorParts });
+    }
+    // Persisted channel order (rebuilt into message_turns) is the durable attempt chain; enrich with live/a2a_turns state
+    // and append any turns recorded only in a2a_turns (e.g. not yet flushed to channel.jsonl).
+    const sources: { turnId: string; active?: RunningTurn; priorParts?: number }[] = [];
+    const seen = new Set<string>();
+    for (const item of persisted) {
+      const liveInfo = rowByTurn.get(item.turnId);
+      sources.push({
+        turnId: item.turnId,
+        active: liveInfo?.active,
+        priorParts: liveInfo?.priorParts ?? item.priorParts,
+      });
+      seen.add(item.turnId);
+    }
+    for (const row of rows) {
+      const turnId = row.id as string;
+      if (seen.has(turnId)) continue;
+      const liveInfo = rowByTurn.get(turnId);
+      sources.push({ turnId, active: liveInfo?.active, priorParts: liveInfo?.priorParts });
+      seen.add(turnId);
+    }
+    if (!sources.length) return message;
+    const { steps: _steps, ...base } = message;
+    const authoritative = message.parts;
+    const merged: Part[] = [];
+    let authIndex = 0;
+    for (const source of sources) {
+      const attempt = source.active ? publishedParts(source.active) : loadTurnParts(message.topicId, source.turnId);
+      if (!attempt?.length) continue;
+      if (source.priorParts !== undefined) {
+        const floor = Math.min(source.priorParts, authoritative.length);
+        if (floor > authIndex) {
+          merged.push(...authoritative.slice(authIndex, floor));
+          authIndex = floor;
+        }
+      }
+      const aligned = alignDialogue(authoritative, authIndex, dialogueParts(attempt));
+      if (aligned > authIndex) {
+        merged.push(...authoritative.slice(authIndex, aligned));
+        authIndex = aligned;
+      }
+      for (const part of attempt) {
+        if (isStepPart(part)) {
+          merged.push(part);
+          continue;
+        }
+        if (authIndex < authoritative.length && sameDialoguePart(authoritative[authIndex]!, part)) {
+          merged.push(authoritative[authIndex++]!);
+        }
+      }
+    }
+    if (authIndex < authoritative.length) merged.push(...authoritative.slice(authIndex));
+    return { ...base, parts: merged };
+  };
+  const pendingText: Part = { type: 'text', text: '' };
+  const pendingFrom = (live: RunningTurn) => {
+    const message = live[textMessage];
+    return message?.prefix === undefined ? undefined : message.start;
+  };
+  const publishedParts = (live: RunningTurn, parts = live.parts) => {
+    const from = pendingFrom(live);
+    // Keep the same part positions in snapshots and the stream, even when tools split a candidate.
+    return from === undefined ? parts : parts.map((part, i) => i >= from && part.type === 'text' ? pendingText : part);
+  };
+  const buildTurnRecord = (row: Row, meta: SavedTurnMeta, parts: Part[], compact = false): TurnRecord => {
+    const live = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
+    const effectiveParts = live?.turnId === row.id ? publishedParts(live) : parts;
+    const reply = messages.storedRouting(row.reply_id as string);
+    const silent = !reply;
+    const trace: TurnTrace = { parts: effectiveParts, read: meta.read };
+    const preview = compact
+      ? {
+          ...(live?.turnId === row.id
+            ? { content: textOf(effectiveParts).slice(0, 120), steps: stepSummary(effectiveParts) }
+            : meta.preview ?? { content: '', steps: { count: 0, tools: 0, failed: 0 } }),
+          silent,
+        }
+      : undefined;
+    return {
+      ...readTurnSummary(row),
+      ...(meta.failure ? { failure: meta.failure } : {}),
+      ...(meta.retryAt ? { retryAt: meta.retryAt } : {}),
+      ...(meta.modelMismatch ? { modelMismatch: meta.modelMismatch } : {}),
+      ...(row.status === 'interrupted' ? { interrupted: true as const } : {}),
+      ...(meta.followUpOf ? { followUpOf: meta.followUpOf } : {}),
+      topicId: row.topic_id as string,
+      memberId: row.member_id as string,
+      origin: row.origin as TurnRecord['origin'],
+      inputText: row.input_text as string,
+      model: row.model as string | null,
+      usage: readUsage(row),
+      depth: row.depth as number,
+      dispatchedAt: row.dispatched_at as number | null,
+      ...(preview ? { preview } : {}),
+      ...(silent ? { silent: trace } : { trace }),
+    };
+  };
+  const readTurn = (row: Row, loadedParts?: Part[]): TurnRecord => {
+    const meta = readMeta(row);
+    const live = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
+    const parts = loadedParts ?? (live?.turnId === row.id ? publishedParts(live) : (loadTurnParts(row.topic_id as string, row.id as string) ?? []));
+    return buildTurnRecord(row, meta, parts, false);
+  };
+  const readTurnPreview = (row: Row): TurnRecord => buildTurnRecord(row, readMeta(row), [], true);
+  const traceOf = (live: RunningTurn, parts = live.parts): TurnTrace => ({ parts, read: [...live[sources]] });
+  const savedMetaOf = (live: RunningTurn, parts = live.parts, extra: Partial<SavedTurnMeta> = {}): SavedTurnMeta => ({
+    read: [...live[sources]],
+    preview: { content: textOf(parts).slice(0, 120), steps: stepSummary(parts) },
+    ...(live[deliveredFloor] ? { delivered: live[deliveredFloor] } : {}),
+    ...(live.followUpOf ? { followUpOf: live.followUpOf } : {}),
+    ...(live[priorReply] ? { prior: { parts: live[priorReply].parts.length, ...(live[priorReply].steps ? { steps: live[priorReply].steps } : {}) } } : {}),
+    ...extra,
+  });
+  const replyParts = (live: RunningTurn, parts = live.parts) =>
+    live[priorReply] ? [...live[priorReply].parts, ...parts] : parts;
+  // Save the accumulated public reply together with the raw output of this attempt.
+  const checkpoint = (live: RunningTurn, parts = live.parts) => {
+    saveTurnParts(live.topicId, live.turnId, parts);
+    const publicParts = replyParts(live, dialogueParts(publishedParts(live, parts)));
+    const publicSteps = addStepSummary(live[priorReply]?.steps, stepSummary(parts));
+    store.tx(() => {
+      messages.checkpointReply(live.messageId, publicParts, publicSteps);
+      saveTrace.run(JSON.stringify(savedMetaOf(live, parts)), live.turnId);
+    });
+  };
+  const settleParts = (parts: Part[], completed: boolean): Part[] =>
+    parts.map((part) =>
+      part.type === 'tool' && part.status === 'running' ? { ...part, status: completed ? 'done' : 'failed' } : part);
+  const turnFilters = `
+    FROM a2a_turns AS t LEFT JOIN json_each(?) AS preparing ON preparing.key = t.id
+    WHERE t.topic_id = ? AND (? IS NULL OR t.member_id = ?)
+      AND (? IS NULL OR t.id = ?)
+      AND (? IS NULL OR COALESCE(NULLIF(t.session_id, ''), preparing.value) = ?)
+      AND (? = 0 OR COALESCE(NULLIF(t.session_id, ''), preparing.value) IS NULL)
+    ORDER BY t.started_at DESC, t.rowid DESC LIMIT ?
+  `;
+  const filteredTurns = db.prepare(`SELECT t.* ${turnFilters}`);
+  const filteredTurnPreviews = db.prepare(`
+    SELECT t.id, t.topic_id, t.member_id, t.status, t.origin, t.reply_id,
+      substr(t.input_text, 1, 240) AS input_text, t.usage, t.error, t.depth,
+      t.started_at, t.ended_at, t.dispatched_at, t.session_id, t.model, t.trace
+    ${turnFilters}
+  `);
+  const logFailed = (turn: TurnRecord) =>
+    log('a2a', `turn failed: topic=${turn.topicId} member=${members.get(turn.memberId)?.name ?? turn.memberId} reply=${turn.replyId} dispatched=${turn.dispatchedAt !== null} reason=${turn.error ?? 'unknown'}`);
+
+  // Close replies left open by the previous host. Other startup handlers can claim their turns before catch-up.
+  const reconcileInterrupted = (): { turn: TurnRecord }[] => {
+    const interruptedReason = '宿主停止时这一轮还在进行';
+    const failInterrupted = db.prepare("UPDATE a2a_turns SET status = 'interrupted', error = ?, ended_at = ?, trace = ? WHERE id = ?");
+    for (const open of messages.openReplies()) {
+      const row = open.turnId ? turnById.get(open.turnId) as Row | undefined : undefined;
+      const savedMeta = row?.status === 'running' ? readMeta(row) : undefined;
+      const savedParts = row?.status === 'running' ? loadTurnParts(open.topicId, open.turnId!) : undefined;
+      const settledAttempt = savedParts ? settleParts(savedParts, false) : undefined;
+      const priorParts = savedMeta?.prior ? open.parts.slice(0, savedMeta.prior.parts) : [];
+      const finalParts = settledAttempt ? [...priorParts, ...dialogueParts(settledAttempt)] : dialogueParts(open.parts);
+      const finalSteps = settledAttempt
+        ? addStepSummary(savedMeta?.prior?.steps, stepSummary(settledAttempt))
+        : open.steps;
+      if (settledAttempt && open.turnId) saveTurnParts(open.topicId, open.turnId, settledAttempt);
+      messages.closeReply(open.id, {
+        content: textOf(finalParts), parts: finalParts, steps: finalSteps, status: 'failed', reason: interruptedReason, read: open.read,
+      }, () => {
+        if (!savedMeta || !open.turnId) return;
+        const fallbackParts = open.parts.slice(savedMeta.prior?.parts ?? 0);
+        const preview = settledAttempt
+          ? { content: textOf(settledAttempt).slice(0, 120), steps: stepSummary(settledAttempt) }
+          : savedMeta.preview ?? { content: textOf(fallbackParts).slice(0, 120), steps: stepSummary(fallbackParts) };
+        const meta: SavedTurnMeta = {
+          read: savedMeta.read,
+          preview,
+          ...(savedMeta.delivered ? { delivered: savedMeta.delivered } : {}),
+          ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
+          ...(savedMeta.followUpOf ? { followUpOf: savedMeta.followUpOf } : {}),
+        };
+        failInterrupted.run(interruptedReason, Date.now(), JSON.stringify(meta), open.turnId);
+      });
+      if (row?.status === 'running') logFailed({ ...readTurn(row, settledAttempt), error: interruptedReason });
+    }
+    db.prepare("UPDATE a2a_turns SET status = 'failed', error = ?, ended_at = ? WHERE status = 'running'").run(interruptedReason, Date.now());
+    const recoverable = db.prepare("SELECT * FROM a2a_turns WHERE status = 'interrupted' ORDER BY started_at DESC, rowid DESC");
+    const found: { turn: TurnRecord }[] = [];
+    for (const row of recoverable.all() as Row[]) {
+      if (messages.stored(row.reply_id as string)?.turnId !== row.id) continue;
+      const turn = readTurn(row);
+      if (turn.followUpOf) continue;
+      if (!found.some((item) => item.turn.topicId === turn.topicId && item.turn.memberId === turn.memberId)) found.push({ turn });
+    }
+    return found;
+  };
+
+  const pushTurn = (live: RunningTurn, event: string, payload: unknown) => {
+    if (visibleTo(live[replyVisibility], OWNER_ID)) push.send(event, payload);
+  };
+
+  const openTurn = (topicId: string, memberId: string, origin: 'host' | 'self', depth: number,
+    opts: OpenTurnOptions = {}): RunningTurn => {
+    const turnId = opts.turnId ?? newId('turn');
+    const { replyTo, thread, previous } = opts;
+    const startedAt = Date.now();
+    const model = members.get(memberId)?.options.model;
+    const live = store.tx((): RunningTurn => {
+      const read = previous ? [...previous.reply.read] : opts.read?.() ?? [];
+      const reply = previous ? messages.reopenReply(previous.reply.id, turnId)
+        : messages.openReply({ topicId, memberId, turnId, replyTo, thread, read, visibility: opts.visibility });
+      const attempt: RunningTurn = {
+        turnId, topicId, memberId, messageId: reply.id, origin, depth, parts: [], startedAt, replyTo, thread, read,
+        ...(opts.followUpOf ? { followUpOf: opts.followUpOf } : {}),
+        ...(previous ? { [priorReply]: reply, seq: reply.seq! } : {}),
+        [configuredModel]: typeof model === 'string' ? model.trim() : undefined,
+        [replyVisibility]: reply.visibility,
+        [sources]: new Set(previous ? previous.turn.trace!.read : read),
+        [deferred]: new Set(),
+        [processMessages]: new Set(),
+        [independent]: { posted: [], claimed: new Set(), outsideRead: new Set() },
+      };
+      db.prepare('INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(turnId, topicId, memberId, 'running', origin, reply.id, depth, startedAt, JSON.stringify(savedMetaOf(attempt)));
+      opts.onOpened?.();
+      if (opts.client !== undefined) saveTurnClient.run(turnId, opts.client);
+      return attempt;
+    });
+    running.set(key(topicId, memberId), live);
+    const event = { turn: withDeletedRefs(messages, [liveView(live)])[0]! };
+    pushTurn(live, 'turn.started', event);
+    ctx.runtime.emit('turn.started', event);
+    return live;
+  };
+
+  const finalize = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+    const k = key(live.topicId, live.memberId);
+    if (stopped || running.get(k) !== live || settling.has(k)) return;
+    settling.set(k, { turnId: live.turnId });
+    try {
+      settleTurn(live, outcome, error, failure, retryAt);
+    } finally {
+      settling.delete(k);
+    }
+    hooks.onTurnIdle(live.topicId);
+  };
+
+  const processText = (live: RunningTurn): Set<Part> => {
+    const found = new Set<Part>();
+    if (!live[processMessages].size) return found;
+    for (const part of live.parts) {
+      const message = textMessageOf.get(part);
+      if (part.type === 'text' && message !== undefined && live[processMessages].has(message)) found.add(part);
+    }
+    return found;
+  };
+
+  const settleTurn = (live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', error?: string, failure?: TurnFailure, retryAt?: number) => {
+    const { topicId, memberId, turnId } = live;
+    const k = key(topicId, memberId);
+    ctx.runtime.emit('turn.closing', { turn: live });
+    running.delete(k);
+    const last = live[textMessage];
+    const completed = outcome === 'completed';
+    const fullyClaimed = live[independent].claimed.size > 0 && live.read.length === 0;
+    const allClaimed = completed && fullyClaimed && live[deferred].size === 0;
+    const controlled = completed && last ? silentTail(live.parts, last.start, last.id === undefined ? '\n\n' : '',
+      allClaimed) : undefined;
+    const settled = controlled ?? live.parts;
+    const parts = settleParts(settled, completed);
+    // A client that claimed every addressed message speaks with the text of its answer, not with what it wrote in
+    // the messages that ran tools. Keep that in the trace; the reply carries only the text of answer messages.
+    const narration = allClaimed ? processText(live) : new Set<Part>();
+    const spoken = narration.size ? parts.filter((part) => !(part.type === 'text' && narration.has(part))) : parts;
+    const text = textOf(spoken);
+    const previous = live[priorReply];
+    const visibility = live[replyVisibility];
+    const postedId = live[independent].posted.at(-1);
+    const quiet = outcome === 'completed' && !text;
+    // A positioned reply and a reply with a durable card both keep their address.
+    const durable = quiet && (previous || live[revisedReply]);
+    const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
+    const empty = quiet && !durable && !postedId && !controlled && !spoken.some((part) => part.type !== 'thinking');
+    if (empty) {
+      outcome = 'failed';
+      error = '客户端这一轮没有产出任何内容';
+    }
+    const discard = !!target || (quiet && (!!controlled || narration.size > 0) && !durable);
+    const expected = live[configuredModel];
+    const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
+    const closeTurn = (replyId: string, trace: TurnTrace) =>
+      db.prepare('UPDATE a2a_turns SET reply_id = ?, status = ?, usage = ?, error = ?, ended_at = ?, session_id = COALESCE(session_id, ?), trace = ? WHERE id = ?')
+        .run(replyId, outcome, live.usage ? JSON.stringify({ ...live.usage, _inputFormat: 'inclusive' }) : null, error ?? null, Date.now(),
+          instances.session(live.topicId, live.memberId) ?? null,
+          JSON.stringify(savedMetaOf(live, trace.parts, {
+            read: trace.read,
+            modelMismatch,
+            ...(outcome === 'completed' && live.dispatchedAt !== undefined ? { cutoff: live[activityCutoff] } : {}),
+            ...(outcome === 'failed' && failure ? { failure } : {}),
+            ...(outcome === 'failed' && validRetryAt(retryAt) ? { retryAt: validRetryAt(retryAt) } : {}),
+          })), live.turnId);
+    let message: Message | undefined;
+    let tooDeep = false;
+    let finalTurnParts: Part[] = parts;
+    if (discard) {
+      if (target) {
+        const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
+          ? [{ type: 'text' as const, text: target.content }, ...target.parts] : target.parts;
+        finalTurnParts = [...postedParts, ...parts];
+      }
+      saveTurnParts(live.topicId, live.turnId, finalTurnParts);
+      message = store.tx(() => {
+        messages.discardReply(live.messageId);
+        if (!target) {
+          closeTurn(live.messageId, traceOf(live, finalTurnParts));
+          return;
+        }
+        closeTurn(target.id, traceOf(live, finalTurnParts));
+        return messages.attachTurn(target.id, {
+          turnId: live.turnId,
+          parts: [...target.parts, ...dialogueParts(spoken)],
+          steps: addStepSummary(target.steps, stepSummary(spoken)),
+          read: [...new Set([...target.read, ...live.read])],
+        });
+      });
+    } else {
+      // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
+      // except the writers of failed replies: two members that fail do not go on telling each other.
+      const relay = hooks.resolveReplyRelay(live, { outcome, text, fullyClaimed, visibility, previous });
+      tooDeep = relay.tooDeep;
+      const content = [previous?.content, text].filter(Boolean).join('\n\n');
+      saveTurnParts(live.topicId, live.turnId, finalTurnParts);
+      message = messages.closeReply(live.messageId, {
+        content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
+        to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to, read: live.read, reason: error,
+      }, (message) => {
+        hooks.onReplyClosed(live, message, relay);
+        closeTurn(message.id, traceOf(live, finalTurnParts));
+      });
+    }
+    const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
+    if (outcome === 'failed') logFailed(turn);
+    const event = {
+      turn,
+      ...(message ? { message: withReplyModels(messagesOut(messages, [message]))[0]! } : {}),
+      ...(discard ? { discardedReplyId: live.messageId } : {}),
+    };
+    pushTurn(live, 'turn.ended', event);
+    const settlement = settling.get(k)!;
+    let nextInput: string | undefined;
+    const available = () => !stopped && hooks.canFollowUp(topicId, memberId);
+    if (outcome === 'canceled' && !live.followUpOf) {
+      settlement.registerFollowUp = (text) => {
+        if (nextInput !== undefined || !available()) return false;
+        nextInput = text;
+        return true;
+      };
+    }
+    ctx.runtime.emit('turn.ended', event);
+    delete settlement.registerFollowUp;
+    if (target || previous) hooks.onChannelUpdated(live.topicId);
+    if (tooDeep) hooks.onReplyTooDeep(live, visibility);
+    for (const wakeUp of idleWaiters.get(k) ?? []) wakeUp();
+    idleWaiters.delete(k);
+    if (nextInput !== undefined && available()) {
+      const input = nextInput;
+      settling.delete(k);
+      const next = openTurn(topicId, memberId, 'host', live.depth, {
+        replyTo: turn.replyId, thread: live.thread, visibility, followUpOf: turnId,
+      });
+      sendTurn(next, async () => ({ text: input }));
+    }
+  };
+
+  const cancel = (scope: Pick<StopScope, 'topicId' | 'memberId'>, reason: string, startingOnly = false) => {
+    for (const live of [...running.values()]) {
+      if (scope.topicId && live.topicId !== scope.topicId) continue;
+      if (scope.memberId && live.memberId !== scope.memberId) continue;
+      finalize(live, 'canceled', reason);
+    }
+    return instances.stop(scope, { force: true, reason, startingOnly });
+  };
+
+  const markDispatched = (live: RunningTurn) => {
+    if (live.origin !== 'host' || live.dispatchedAt !== undefined) return;
+    live.dispatchedAt = Date.now();
+    const prepared = preparedFloorDelivery.get(live);
+    if (live.thread && prepared?.floor === live.thread && prepared.seq > 0) {
+      live[deliveredFloor] = {
+        floor: live.thread,
+        seq: Math.max(live[deliveredFloor]?.seq ?? 0, prepared.seq),
+      };
+    }
+    db.prepare('UPDATE a2a_turns SET dispatched_at = ?, session_id = ?, trace = ? WHERE id = ?')
+      .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
+        JSON.stringify(savedMetaOf(live)), live.turnId);
+    ctx.runtime.emit('turn.dispatched', { topicId: live.topicId, memberId: live.memberId, turnId: live.turnId, dispatchedAt: live.dispatchedAt });
+  };
+  const adapterInput = ({ topicId, turnId }: RunningTurn, { text, attachmentPaths }: PreparedInput): TurnInput => {
+    const attachments = attachmentPaths ? turnAttachments(topics.get(topicId)!.dir, attachmentPaths) : [];
+    return { turnId, text, ...(attachments.length ? { attachments } : {}) };
+  };
+  const sendTurn = (live: RunningTurn, prepare: (refreshed?: SessionRefresh) => Promise<PreparedInput | undefined>) => {
+    const { topicId, memberId, turnId } = live;
+    const current = () => !stopped && running.get(key(topicId, memberId)) === live;
+    const ready = async (refreshed?: SessionRefresh) => {
+      const input = await prepare(refreshed);
+      if (!current()) return;
+      if (!input) finalize(live, 'canceled', '唤醒这轮的消息已删除');
+      return input;
+    };
+    void (async () => {
+      const input = await ready();
+      if (!input) return;
+      await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
+        const input = await ready(refreshed);
+        if (!input) return;
+        live[activityCutoff] = input.cutoff;
+        db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
+        return adapterInput(live, input);
+      }, adapter => { saveTurnClient.run(turnId, adapter); });
+      if (current()) markDispatched(live);
+    })().catch((error) => {
+      if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined, error instanceof TurnFailureError ? error.retryAt : undefined);
+    });
+  };
+
+
+  const stream = (live: RunningTurn, index: number, delta?: string) => {
+    const raw = live.parts[index]!;
+    const pending = raw.type === 'text' && index >= (pendingFrom(live) ?? Infinity);
+    if (pending && delta !== undefined) return;
+    const part = pending ? pendingText : raw;
+    pushTurn(live, 'turn.stream', {
+      topicId: live.topicId, turnId: live.turnId, messageId: live.messageId, index: (live[priorReply]?.parts.length ?? 0) + index,
+      ...(delta !== undefined && 'text' in part ? { delta, offset: part.text.length - delta.length } : { part }),
+    });
+  };
+  const revealText = (live: RunningTurn, message: TextMessage) => {
+    delete message.prefix;
+    for (let i = message.start; i < live.parts.length; i++) {
+      if (live.parts[i]!.type === 'text') stream(live, i);
+    }
+  };
+
+  const liveView = (live: RunningTurn): LiveTurn => {
+    const previous = live[priorReply];
+    const parts = publishedParts(live);
+    if (parts === live.parts && !previous) return live;
+    return { ...live, parts: replyParts(live, parts), priorParts: previous?.parts.length };
+  };
+
+  const onEvent = (topicId: string, memberId: string, event: InstanceEvent, adapter?: string) => {
+    if (stopped) return;
+    const k = key(topicId, memberId);
+    if (event.type === 'turn_start') {
+      if (hooks.canAcceptSelfTurn(topicId, memberId) && !running.has(k) && !settling.has(k) && !turnById.get(event.turn)) {
+        openTurn(topicId, memberId, 'self', 0, { turnId: event.turn, client: adapter });
+      }
+      return;
+    }
+    const live = running.get(k);
+    // Some clients only tell us their session after accepting the prompt. A replacement starts its own usage.
+    if (event.type === 'session' && live) {
+      const { session_id: previous } = db.prepare('SELECT session_id FROM a2a_turns WHERE id = ?').get(live.turnId) as Row;
+      if (previous !== event.id) {
+        if (previous) {
+          delete live.usage;
+          db.prepare('UPDATE a2a_turns SET session_id = ?, usage = NULL WHERE id = ?').run(event.id, live.turnId);
+        } else db.prepare('UPDATE a2a_turns SET session_id = ? WHERE id = ?').run(event.id, live.turnId);
+      }
+      return;
+    }
+    if (!live || !('turn' in event) || (event.turn !== undefined && event.turn !== live.turnId)) return;
+    if (event.turn !== undefined) markDispatched(live);
+    if (event.type === 'model') {
+      const alias = event.configuredModel?.trim();
+      if (alias && live[configuredModel]) live[configuredModel] = alias;
+      const model = event.model.trim();
+      if (!model || live.model === model) return;
+      saveTurnModel.run(model, live.turnId);
+      live.model = model;
+      pushTurn(live, 'turn.model', { topicId, turnId: live.turnId, messageId: live.messageId, model });
+      return;
+    }
+    if (event.type === 'usage') {
+      // Usage reported while a session loads belongs to the instance, before it has a turn.
+      if (event.turn === undefined && live.origin === 'host' && live.dispatchedAt === undefined) return;
+      live.usage = { ...live.usage, ...event.usage };
+      db.prepare('UPDATE a2a_turns SET usage = ? WHERE id = ?').run(JSON.stringify({ ...live.usage, _inputFormat: 'inclusive' }), live.turnId);
+      return;
+    }
+    if (event.type === 'turn_end') {
+      const outcome = live.stopping && event.outcome === 'failed' ? 'canceled' : event.outcome;
+      const reason = (outcome === 'canceled' ? live[stopReason] : undefined)
+        ?? event.error ?? (live.stopping && outcome === 'canceled' ? '被手动停止' : undefined);
+      finalize(live, outcome, reason, event.failure, event.retryAt);
+      return;
+    }
+    const before = live.parts.length;
+    let message = live[textMessage];
+    const newMessage = event.type === 'text' && (!message || event.message !== message.id);
+    const closesMessage = newMessage && !!message;
+    if (event.type === 'text' && newMessage) {
+      if (message) {
+        if (message.prefix !== undefined) revealText(live, message);
+        checkpoint(live);
+      }
+      message = live[textMessage] = { id: event.message, start: before, prefix: '' };
+    }
+    const changed = foldEvent(live.parts, event, event.type === 'text' && message?.start === before);
+    if (event.type === 'tool' && event.message !== undefined) live[processMessages].add(event.message);
+    let revealedFrom: number | undefined;
+    if (event.type === 'text' && message?.prefix !== undefined) {
+      // Unnumbered clients still match the turn's text projection, with paragraph breaks between its parts.
+      if (message.id === undefined && changed && changed.delta === undefined && message.prefix) message.prefix += '\n\n';
+      message.prefix = (message.prefix + event.delta).trimStart();
+      if (!NO_REPLY.startsWith(message.prefix.trimEnd())) {
+        revealText(live, message);
+        revealedFrom = message.start;
+      }
+    }
+    if (!changed) return;
+    const part = live.parts[changed.index]!;
+    if (part.type === 'text' && message?.id !== undefined) textMessageOf.set(part, message.id);
+    if (event.type === 'tool' && (changed.index === before || event.phase === 'end')) {
+      checkpoint(live);
+    } else if (part.type === 'text' || part.type === 'thinking') {
+      // Keep the unfinished tail in memory. A blank line can straddle two deltas.
+      const added = changed.delta ?? part.text;
+      const end = added.includes('\n') ? paragraphEnd(part.text, part.text.length - added.length) : 0;
+      if (end) {
+        checkpoint(live, [...live.parts.slice(0, -1), { ...part, text: part.text.slice(0, end) }]);
+      } else if (changed.index === before && !closesMessage) {
+        const previous = live.parts[before - 1];
+        if (previous?.type === 'text' || previous?.type === 'thinking' || (revealedFrom ?? before) < before) {
+          checkpoint(live, live.parts.slice(0, -1));
+        }
+      }
+    }
+    if (revealedFrom === undefined) stream(live, changed.index, changed.delta);
+  };
+
+  const whenIdle = (topicId: string, memberId: string, timeoutMs: number) =>
+    new Promise<boolean>((resolve) => {
+      const k = key(topicId, memberId);
+      if (!running.has(k)) return resolve(true);
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      idleWaiters.set(k, [...(idleWaiters.get(k) ?? []), () => (clearTimeout(timer), resolve(true))]);
+    });
+
+  // A turn is recorded before dispatch. Group and filter it with the current session while its session ID is still pending.
+  const preparingSessions = (topicId: string) => {
+    const preparing: Record<string, string> = {};
+    for (const live of running.values()) {
+      if (live.topicId !== topicId) continue;
+      const sessionId = instances.session(topicId, live.memberId);
+      if (sessionId) preparing[live.turnId] = sessionId;
+    }
+    return JSON.stringify(preparing);
+  };
+
+  /** Append more input to a running turn: the client accepts it, then cursor evidence and the input text commit in one transaction. */
+  const appendToTurn = async (live: RunningTurn, input: PreparedInput | undefined, onCommitted?: (live: RunningTurn) => void): Promise<boolean> => {
+    const { topicId, memberId, turnId } = live;
+    if (stopped || !input || running.get(key(topicId, memberId)) !== live) return false;
+    const member = members.get(memberId)!;
+    if (!hooks.worksIn(topicId, memberId)) return false;
+    try {
+      await instances.append(topicId, memberId, adapterInput(live, input));
+    } catch (error) {
+      log('a2a', `append to ${member.name} refused`, errorText(error));
+      return false;
+    }
+    if (stopped || running.get(key(topicId, memberId)) !== live) return false;
+    store.tx(() => {
+      onCommitted?.(live);
+      db.prepare("UPDATE a2a_turns SET input_text = input_text || ? WHERE id = ?").run(`\n\n— 追加 —\n${input.text}`, turnId);
+    });
+    return true;
+  };
+
+  /** A running turn has read these too. Its unquoted hand-overs count from the deepest of all the messages it read. */
+  const recordReads = (live: RunningTurn, ids: string[], depths: number[]) => {
+    if (!ids.length) return;
+    live.read.push(...ids);
+    for (const id of ids) live[sources].add(id);
+    live.depth = Math.max(live.depth, ...depths);
+    messages.setReplyRead(live.messageId, live.read);
+    db.prepare("UPDATE a2a_turns SET depth = ?, trace = json_set(trace, '$.read', json(?)) WHERE id = ?")
+      .run(live.depth, JSON.stringify([...live[sources]]), live.turnId);
+  };
+
+  const updateDeliveredFloor = (live: RunningTurn, floor: string, seq: number) => {
+    if (seq <= (live[deliveredFloor]?.seq ?? 0)) return;
+    live[deliveredFloor] = { floor, seq };
+    saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId);
+  };
+
+  const cancelIfAllDeleted = (topicId: string, messageId: string) => {
+    for (const live of [...running.values()]) {
+      if (live.topicId !== topicId || live.dispatchedAt !== undefined) continue;
+      const isGone = (mid: string) => {
+        const msg = messages.stored(mid, { includeDeleted: true });
+        return !msg || msg.deletedAt !== undefined;
+      };
+      if (live.read.includes(messageId) && live.read.every((mid) => mid === messageId || isGone(mid))) {
+        finalize(live, 'canceled', '唤醒这轮的消息已删除');
+      }
+    }
+  };
+
+  const isSettling = (topicId: string, memberId: string) => settling.has(key(topicId, memberId));
+  const isBusy = (topicId: string, memberId: string) => {
+    const k = key(topicId, memberId);
+    return running.has(k) || settling.has(k);
+  };
+
+  const a2aQueries = {
+    *turnSummaries(topicId: string) {
+      const rows = db.prepare(`SELECT id, member_id, status, reply_id, error, started_at, ended_at, session_id, usage
+        FROM a2a_turns WHERE topic_id = ? ORDER BY started_at DESC, rowid DESC`);
+      for (const row of rows.iterate(topicId) as Iterable<Row>) {
+        yield { memberId: row.member_id as string, turn: readTurnSummary(row), usage: readUsage(row) };
+      }
+    },
+    *settledUsage(from: number, until: number) {
+      for (const row of settledBills.iterate(from, until) as Iterable<Row>) {
+        const failure = row.trace_failure as TurnFailure | null;
+        const modelMismatch = row.trace_model_mismatch as string | null;
+        yield {
+          id: row.id as string, topicId: row.topic_id as string, memberId: row.member_id as string,
+          sessionId: row.session_id as string | null, model: (row.model as string | null) ?? null,
+          status: row.status === 'interrupted' ? 'failed' : row.status as TurnRecord['status'],
+          replyId: row.reply_id as string, startedAt: row.started_at as number,
+          endedAt: row.ended_at as number, usage: readUsage(row), client: row.client as string | null,
+          ...(failure ? { failure } : {}),
+          ...(modelMismatch ? { modelMismatch } : {}),
+        };
+      }
+    },
+    lastModel(memberId: string) {
+      const row = latestMemberModel.get(memberId) as Row | undefined;
+      const model = typeof row?.model === 'string' && row.model.trim() ? row.model.trim() : null;
+      return model ? { model, turnId: row!.id as string, at: row!.at as number } : null;
+    },
+    turnModel(turnId: string) {
+      const row = modelOfTurn.get(turnId) as Row | undefined;
+      return typeof row?.model === 'string' && row.model.trim() ? row.model.trim() : null;
+    },
+  };
+
+  const shutdown = () => {
+    if (stopped) return;
+    for (const live of running.values()) checkpoint(live);
+    stopped = true;
+  };
+
+  const kernel = {
+    ...a2aQueries,
+    live: (topicId: string) => [...running.values()].filter((t) => t.topicId === topicId).map(liveView),
+    liveSlot: (topicId: string, memberId: string) => running.get(key(topicId, memberId)),
+    liveView,
+    isBusy,
+    isSettling,
+    isStopped: () => stopped,
+    isRunningTurn: (turnId: string) => [...running.values()].some((turn) => turn.turnId === turnId),
+    runningValues: () => running.values(),
+    openTurn,
+    sendTurn,
+    appendToTurn,
+    cancel,
+    whenIdle,
+    reconcileInterrupted,
+    withReplyModels,
+    withReplyDetail,
+    async appendNote({ topicId, memberId, turnId }: { topicId: string; memberId: string; turnId: string }, text: string) {
+      const live = running.get(key(topicId, memberId));
+      if (hooks.isHeld() || live?.turnId !== turnId || live.stopping || !instances.canAppend(topicId, memberId)) return false;
+      return appendToTurn(live, { text });
+    },
+    reserveFollowUp({ topicId, memberId, id }: { topicId: string; memberId: string; id: string }, text: string) {
+      const settlement = settling.get(key(topicId, memberId));
+      return settlement?.turnId === id && settlement.registerFollowUp?.(text) === true;
+    },
+    reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]) {
+      const live = running.get(key(topicId, memberId));
+      if (!live || live.turnId !== turnId) return;
+      live.parts = revise(live.parts);
+      live[revisedReply] = true;
+      saveTurnParts(live.topicId, live.turnId, live.parts);
+      const snapshot = replyParts(live, dialogueParts(publishedParts(live)));
+      const steps = addStepSummary(live[priorReply]?.steps, stepSummary(live.parts));
+      return messages.revise(live.messageId, { content: textOf(snapshot), parts: snapshot, steps },
+        () => saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId));
+    },
+    async stop(topicId: string, memberId?: string, { force = false, expectedTurnId, reason }: { force?: boolean; expectedTurnId?: string; reason?: string } = {}) {
+      const targets = memberId === undefined
+        ? [...new Set([...running.values()].filter((turn) => turn.topicId === topicId).map((turn) => turn.memberId))]
+        : [memberId];
+      const stops: Promise<unknown>[] = [];
+      for (const target of targets) {
+        const live = running.get(key(topicId, target));
+        if (expectedTurnId !== undefined && live?.turnId !== expectedTurnId) continue;
+        if (live) {
+          live.stopping = true;
+          live[stopReason] = reason;
+        }
+        if (force && expectedTurnId !== undefined && live?.dispatchedAt !== undefined) {
+          stops.push(instances.stop({ topicId, memberId: target }, { force, reason, expectedTurnId }));
+          continue;
+        }
+        if (!force) {
+          const interrupted = instances.interrupt(topicId, target, expectedTurnId);
+          if (interrupted) {
+            if (live && running.get(key(topicId, target)) === live) checkpoint(live);
+            stops.push(interrupted);
+            continue;
+          }
+          if (!live) continue;
+          if (expectedTurnId !== undefined && live.dispatchedAt !== undefined) continue;
+        }
+        stops.push(cancel({ topicId, memberId: target }, reason ?? (force ? '被手动强制结束' : '被手动停止'), !force));
+      }
+      await Promise.all(stops);
+    },
+    turns(topicId: string, opts: Parameters<NonNullable<A2A['turns']>>[1] = {}) {
+      const { memberId = null, turnId = null, sessionId, withoutSession, limit = 50, summary = false } = typeof opts === 'number' ? { limit: opts } : opts;
+      if (sessionId !== undefined) {
+        if (withoutSession) throw new HttpError(400, 'sessionId 与 withoutSession 不能同时使用');
+        if (!sessionId.trim()) throw new HttpError(400, 'sessionId 不能为空');
+      }
+      const preparing = sessionId !== undefined || withoutSession ? preparingSessions(topicId) : '{}';
+      const rows = (summary ? filteredTurnPreviews : filteredTurns).all(preparing, topicId, memberId, memberId, turnId, turnId,
+        sessionId ?? null, sessionId ?? null, withoutSession ? 1 : 0, limit) as Row[];
+      return rows.map((row) => (summary ? readTurnPreview(row) : readTurn(row)));
+    },
+    // Narrow reads and slot mutations for delivery.
+    recordReads,
+    updateDeliveredFloor,
+    setPreparedFloorDelivery: (live: RunningTurn, delivered: { floor: string; seq: number }) => { preparedFloorDelivery.set(live, delivered); },
+    cancelIfAllDeleted,
+    latestTurnId: (topicId: string, memberId: string) => latestTurn.get(topicId, memberId)?.id as string | undefined,
+    turnForReply: (turnId: string, replyId: string) => {
+      const row = db.prepare('SELECT * FROM a2a_turns WHERE id = ? AND reply_id = ?').get(turnId, replyId) as Row | undefined;
+      return row ? readTurn(row) : undefined;
+    },
+    recentHostTurnMembers: (topicId: string) => {
+      const rows = db.prepare(`
+        SELECT member_id FROM a2a_turns WHERE topic_id = ? AND origin = 'host' AND depth = 0
+        GROUP BY member_id ORDER BY MAX(started_at) DESC
+      `).all(topicId) as { member_id: string }[];
+      return rows.map((row) => row.member_id);
+    },
+    latestActivityCutoff: (topicId: string, memberId: string) => {
+      const row = latestActivityCutoff.get(topicId, memberId) as { cutoff: number | null } | undefined;
+      return row?.cutoff ?? undefined;
+    },
+    completedFloorSeq: (topicId: string, memberId: string, floor: string) => {
+      const row = completedFloorDelivery.get(topicId, memberId, floor) as { seq: number | null } | undefined;
+      return row?.seq ?? null;
+    },
+    turnInputText: (topicId: string, turnId: string) => (turnInput.get(topicId, turnId) as { input_text: string } | undefined)?.input_text,
+    firstSourceOf: (live: RunningTurn) => live[sources].values().next().value as string | undefined,
+    sourcesOf: (live: RunningTurn) => [...live[sources]],
+    visibilityOf: (live: RunningTurn) => live[replyVisibility],
+    deferredOf: (live: RunningTurn): ReadonlySet<string> => live[deferred],
+    deliveredSeqOf: (live: RunningTurn, floor: string) =>
+      live.dispatchedAt !== undefined && live[deliveredFloor]?.floor === floor ? live[deliveredFloor]!.seq : 0,
+    hasIndependentClaim: (live: RunningTurn, id: string) => live[independent].claimed.has(id),
+    hasOutsideRead: (live: RunningTurn, id: string) => live[independent].outsideRead.has(id),
+    recordIndependentPost: (live: RunningTurn, id: string) => { live[independent].posted.push(id); },
+    recordIndependentClaim: (live: RunningTurn, id: string) => {
+      live[independent].claimed.add(id);
+      live.read = live.read.filter((read) => read !== id);
+      messages.setReplyRead(live.messageId, live.read);
+    },
+    recordOutsideRead: (live: RunningTurn, id: string) => { live[independent].outsideRead.add(id); },
+    recordDeferred: (live: RunningTurn, id: string) => { live[deferred].add(id); },
+    setReplyRead: (live: RunningTurn, ids: string[]) => {
+      live.read = ids;
+      messages.setReplyRead(live.messageId, live.read);
+    },
+    start() {
+      ctx.on('host.stopping', shutdown);
+      ctx.effect(shutdown);
+      ctx.on('instance.event', ({ topicId, memberId, event, adapter }) => onEvent(topicId, memberId, event, adapter));
+    },
+  };
+
+  return kernel;
+};
