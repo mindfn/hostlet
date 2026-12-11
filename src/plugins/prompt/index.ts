@@ -31,6 +31,7 @@ const NO_REPLY_RULE: Record<Lang, string> = {
 };
 
 const DEFAULT_FLOOR_WARN_AT = 25;
+const DEFAULT_CROSS_FLOOR_LIMIT = 3;
 const DEFAULT_FLOOR_WARN: Record<Lang, string> = {
   zh: '[长楼提醒] 本楼已有 {count} 条回复。主线承担近期话题目录：高度相关的继续留在本楼；若已切入不同实验/方向，或需拉成员处理与当前楼关联度不高的事项，请用不带 replyTo 的 post_message 在主线新开一楼（可附原楼链接并点名相关成员）；阶段结论或报告按上下文自行判断，不做硬切。',
   en: '[Long floor] This floor already has {count} replies. The main line serves as the recent topic index: stay here for closely related discussion; if shifting to a different experiment/direction or involving members on a loosely related matter, start a new main-line thread with post_message without replyTo (link this floor and address relevant members); use your judgment for stage conclusions or reports without a hard split.',
@@ -66,7 +67,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       if (!existsSync(rulesFile)) writeFileSync(rulesFile, DEFAULT_RULES);
       const readText = (file: string) => existsSync(file) ? readFileSync(file, 'utf8') : '';
       const readPrompt = (file: string) => readText(file).trim();
-      const nameOf = (message: Message, lang: Lang = currentLang()) =>
+      const nameOf = (message: Pick<Message, 'from'>, lang: Lang = currentLang()) =>
         message.from.kind === 'member' ? (members.get(message.from.id)?.name ?? message.from.id)
             : message.from.kind === 'system' ? (lang === 'en' ? 'System' : '系统') : message.from.id;
       const sent = new Map<string, SummarySnapshot>();
@@ -157,7 +158,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.hook('session.init', ({ topicId, member }) =>
         parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'));
-      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply }) => {
+      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply, otherFloorActivity }) => {
         const lang = currentLang();
         const en = lang === 'en';
         const isOpening = opening === true || recent !== undefined;
@@ -262,11 +263,31 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (!base) return undefined;
           return recent?.length || earlier ? `${base}\n\n${backgroundBlock(recent ?? [])}` : base;
         }
+        const activityBlock = (() => {
+          const limit = Number(ext.config.get('crossFloorLimit') ?? DEFAULT_CROSS_FLOOR_LIMIT);
+          const activity = limit > 0 ? otherFloorActivity?.(limit) : undefined;
+          if (!activity?.floors.length) return '';
+          const title = en
+            ? `[${activity.recent ? 'Recent' : 'New'} activity elsewhere in this topic. It may affect this floor. Use topic_read as needed and reply only at the destination stated for this batch.]`
+            : `[同主题其他楼${activity.recent ? '近期动态' : '新增动态'} · 可能影响本楼工作，按需用 topic_read 查原文。回复仍按本批落点，不要跨楼回复。]`;
+          const rows = activity.floors.map(({ thread, headSeq, authors, count, from, to }) => {
+            const place = thread ? `#${headSeq} (${thread})` : en ? 'main line' : '主线';
+            const names = authors.map((sender) => nameOf({ from: sender }, lang).replace(/\s+/g, ' ')).join(en ? ', ' : '、');
+            const read = `topic_read(${thread ? `thread="${thread}", ` : ''}after=${from - 1})`;
+            const range = from === to ? `#${from}` : `#${from}–#${to}`;
+            return `- ${place} · ${names} · ${en ? `${count} visible` : `${count} 条可见`} · ${range} · ${read}`;
+          });
+          const omitted = activity.omitted;
+          if (omitted) rows.push(en
+            ? `Other locations omitted: ${omitted.count}, starting at #${omitted.from}. Search the whole topic with topic_read(after=${omitted.from - 1}).`
+            : `另有 ${omitted.count} 处活动省略，最早 #${omitted.from}。全题可用 topic_read(after=${omitted.from - 1}) 回查。`);
+          return [title, ...rows].join('\n');
+        })();
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
         if (only && byPerson(only) && !append && !only.thread && !only.replyTo) {
           const base = before + said(only);   // said on the main line to nothing in particular: just what was said
           const background = recent?.filter((m) => m.id !== only.id) ?? [];
-          return background.length || earlier ? `${base}\n\n${backgroundBlock(background)}` : base;
+          return [base, background.length || earlier ? backgroundBlock(background) : '', activityBlock].filter(Boolean).join('\n\n');
         }
         if (only && byPerson(only) && append) {
           const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${said(only)}`;
@@ -348,6 +369,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const bg = [...(recent ?? []).filter((m) => !placed.has(m.id) && !restIds.has(m.id)), ...rest];
         if (bg.length || left || earlierHint) blocks.push(backgroundBlock(bg));
         if (!bg.length && (messages.length > items.length || expanded.size)) blocks.push(lookup);
+        if (activityBlock) blocks.push(activityBlock);
         const head = append
           ? (en ? `[Appended for you: ${items.length}]` : `[追加给你 ${items.length} 条]`)
           : !reply?.thread
