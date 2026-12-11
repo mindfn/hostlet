@@ -256,6 +256,18 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
   return out;
 }
 
+/**
+ * A `result` frame that carries no answer of its own. `--resume` replays a background-task notification left in the
+ * session: the CLI flushes an empty success result for it, then reads this turn's prompt and keeps working, so that
+ * frame is not the turn's end and the real answer follows as another `result`. A turn that only ran tools and then
+ * stayed silent looks the same, so `open` only holds it while the turn has shown nothing yet.
+ */
+export function isPreludeResult(line: any): boolean {
+  if (line?.type !== 'result' || line?.parent_tool_use_id != null) return false;
+  if (line?.subtype !== 'success' || line?.is_error === true) return false;
+  return !String(line?.result ?? '').trim();
+}
+
 function toolInput(json: string): string {
   try {
     const parsed = JSON.parse(json || '{}');
@@ -408,6 +420,9 @@ function open(ctx: InstanceContext): Instance {
       turn = id;
       stopped = false;
       const state: ClaudeOutput = {};
+      // What this turn has shown so far, and the last empty result frame, settled only if the process exits without more.
+      let produced = false;
+      let prelude: Extract<InstanceEvent, { type: 'turn_end' }> | undefined;
       const model = configuredModel(options);
       let alias: string | undefined;
       const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
@@ -428,14 +443,18 @@ function open(ctx: InstanceContext): Instance {
             const startupModel = reportedModel(line.model);
             if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
           }
+          const preludeFrame = isPreludeResult(line);
           for (const event of readClaudeLine(line, id, state)) {
             if (event.type === 'session') sessionId = event.id;
             if (event.type === 'turn_end') {
-              if (turn === id) {
-                if (stopped) end('canceled');
-                else end(event.outcome, event.error, event.failure, event.retryAt);
-              }
+              if (turn !== id) continue;
+              if (stopped) end('canceled');
+              // A quiet frame only ends the turn once the turn has shown something; otherwise the process is still
+              // working on our prompt and the real result follows.
+              else if (preludeFrame && !produced) prelude = event;
+              else end(event.outcome, event.error, event.failure, event.retryAt);
             } else if (turn === id || event.type === 'session') {
+              if (event.type === 'text' || event.type === 'thinking' || event.type === 'tool') produced = true;
               ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);
             }
           }
@@ -447,7 +466,10 @@ function open(ctx: InstanceContext): Instance {
       void started.exited.then(({ code, stderr }) => {
         if (child === started) child = undefined;
         if (turn !== id) return;
-        end(stopped ? 'canceled' : 'failed', stopped ? undefined : `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
+        if (stopped) end('canceled');
+        // Only an empty frame arrived: settle it, so the host still reports the turn as one that produced nothing.
+        else if (prelude) end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+        else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
       });
     },
     async interrupt() {

@@ -107,6 +107,26 @@ test('Claude records the main model and uses only a configuration actually passe
   }
 });
 
+test('Claude settles on the real result after a resumed session\'s empty notification frame', async () => {
+  const t = await testHost();
+  try {
+    const topic = t.topics.create({ title: 'Claude notification prelude' }).id;
+    const clay = member(t, 'Clay', 'claude', command('claude', 'notification-prelude'));
+    const turn = await say(t, topic, clay);
+    assert.equal(turn.status, 'completed', turn.error ?? undefined);
+    assert.equal(turn.usage?.inputTokens, 12, 'the empty frame does not leave zero usage behind');
+    assert.equal(t.messages.page(topic).filter((message) => message.from.id === clay.id).at(-1)?.content, 'Fixture reply');
+
+    const quietTopic = t.topics.create({ title: 'Claude notification only' }).id;
+    const quiet = member(t, 'Quiet', 'claude', command('claude', 'notification-only'));
+    const empty = await say(t, quietTopic, quiet);
+    assert.equal(empty.status, 'failed');
+    assert.match(empty.error ?? '', /没有产出任何内容/, 'an empty turn is still reported as one that produced nothing');
+  } finally {
+    await t.close();
+  }
+});
+
 test('multiline response diagnostics are consumed and same-thread item evidence is preferred', () => {
   const observed = new ResponsesModels();
   const now = Date.now();

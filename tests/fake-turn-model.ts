@@ -22,6 +22,19 @@ if (protocol === 'claude') {
     const at = process.argv.indexOf('--model');
     if (scenario === 'explicit' && at < 0) process.exit(2);
     send({ type: 'system', subtype: 'init', session_id: sessionId, ...(scenario === 'explicit' ? {} : { model: 'claude-init' }) });
+    // A resumed session can first flush the empty result of a leftover background-task notification.
+    if (scenario === 'notification-only') {
+      send({ type: 'result', subtype: 'success', result: '', usage: { input_tokens: 0, output_tokens: 0 } });
+      return;
+    }
+    if (scenario === 'notification-prelude') {
+      send({ type: 'result', subtype: 'success', result: '', usage: { input_tokens: 0, output_tokens: 0 } });
+      setTimeout(() => {
+        send({ type: 'assistant', message: { model: 'claude-main', content: [{ type: 'text', text: 'Fixture reply' }] } });
+        send({ type: 'result', subtype: 'success', result: 'Fixture reply', usage: { input_tokens: 12, output_tokens: 3 } });
+      }, 25);
+      return;
+    }
     send({ type: 'assistant', message: { model: scenario === 'explicit' ? '<synthetic>' : 'claude-main', content: [{ type: 'text', text: 'Fixture reply' }] } });
     send({ type: 'assistant', parent_tool_use_id: 'helper', message: { model: 'claude-helper', content: [] } });
     send({ type: 'assistant', message: { model: '<synthetic>', content: [] } });

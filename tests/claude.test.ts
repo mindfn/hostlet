@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { tmpdir } from 'node:os';
-import { claudeArgs, parseClaudeResetTime, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
+import { claudeArgs, isPreludeResult, parseClaudeResetTime, readClaudeLine, toolSearchHint } from '../src/plugins/adapter-claude/index.ts';
 
 test('claude stream-json lines become instance events', () => {
   const state = {};
@@ -20,6 +20,19 @@ test('claude stream-json lines become instance events', () => {
   assert.deepEqual(done.at(-1), { type: 'turn_end', turn: 't1', outcome: 'completed' });
   assert.deepEqual(done[0], { type: 'usage', turn: 't1', usage: { inputTokens: 120, cachedReadTokens: 90, cachedWriteTokens: 20, outputTokens: 5 } });
   assert.deepEqual(read({ type: 'result', subtype: 'error_during_execution', is_error: true }).at(-1), { type: 'turn_end', turn: 't1', outcome: 'failed', error: 'error_during_execution' });
+});
+
+test('a success result that carries no answer is the one a resumed notification flushes', () => {
+  const result = (extra: object = {}) => ({ type: 'result', subtype: 'success', ...extra });
+  assert.equal(isPreludeResult(result({ result: '' })), true);
+  assert.equal(isPreludeResult(result({ result: '   ' })), true, 'whitespace is not an answer');
+  assert.equal(isPreludeResult(result({ usage: { input_tokens: 0, output_tokens: 0 } })), true);
+  assert.equal(isPreludeResult(result({ result: 'Fixture reply' })), false, 'text is the answer');
+  assert.equal(isPreludeResult(result({ result: '', is_error: true })), false);
+  assert.equal(isPreludeResult({ type: 'result', subtype: 'error_during_execution', is_error: true }), false);
+  assert.equal(isPreludeResult(result({ result: '', parent_tool_use_id: 'tool-call' })), false, 'a subagent result is not the turn');
+  assert.equal(isPreludeResult({ type: 'assistant', message: { content: [] } }), false);
+  assert.equal(isPreludeResult(null), false);
 });
 
 test('Claude ignores synthetic and subagent models and only uses unambiguous result models', () => {
