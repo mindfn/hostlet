@@ -7082,7 +7082,7 @@ test('keys quota ignores stale identity responses and dedupes a manual fresh ref
   assert.equal(model.quota.groups.length, 1);
   assert.equal(model.quota.groups[0].items[0].gauge.num, 0);
   assert.equal(Boolean(model.quota.groups[0].items[1].resetIn), true);
-  assert.match(model.quota.groups[0].items[0].tip, /最近成功采样/);
+  assert.match(model.quota.groups[0].items[0].tip, /最近成功读取/);
   assert.equal(model.quotaRefreshing, false);
 
   nav.run(`__quotaCalls[1].resolve({ windows: [{ label: 'Replaced ordinary read', usedPercent: 88 }] })`);
@@ -10897,6 +10897,8 @@ test('keys page shows local defaults and managed accounts together with deduplic
       { id: 'm_codex_key', name: 'Dex Key', handle: 'codex_key', kind: 'agent', adapter: 'codex', key: 'key_openai', enabled: true, options: {} },
     ];
     let codexPct = 18;
+    let managedSnapshot;
+    let finishColdProbe;
     const extraKeys = [];
     globalThis.__extraKeys = extraKeys;
     const requests = [];
@@ -10923,7 +10925,6 @@ test('keys page shows local defaults and managed accounts together with deduplic
       if (path === '/api/keys/account_w/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: true });
       if (path === '/api/keys/account_c/status') return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
       if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
-      if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
       if (path === '/api/adapters') {
         return Promise.resolve([
           { name: 'codex', title: 'Codex', memberTemplate: { name: 'Dex', avatarPath: '/avatars/codex.svg' }, capabilities: { detect: true, quota: true, command: 'codex', keys: ['openai-responses'] }, detected: { installed: true, version: 'codex-cli 0.42.0' } },
@@ -10948,12 +10949,23 @@ test('keys page shows local defaults and managed accounts together with deduplic
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 25, resetsAt: Date.now() + 7200_000 }] });
       }
       if (path === '/api/adapters/codex/quota/state?member=m_codex_key') {
-        return Promise.resolve({ windows: [] });
+        return Promise.resolve({ windows: [], updatedAt: 1000 });
       }
-      if (path === '/api/adapters/codex/quota/state?key=account_c') return Promise.resolve({ windows: [] });
+      if (path === '/api/adapters/codex/quota/state?key=account_c') {
+        return Promise.resolve(managedSnapshot || { windows: [], refreshing: false });
+      }
+      if (path === '/api/adapters/codex/quota?key=account_c') {
+        return new Promise((resolve) => {
+          finishColdProbe = () => {
+            managedSnapshot = { windows: [{ label: '5h', usedPercent: 31 }], updatedAt: 1000, refreshing: false };
+            resolve(managedSnapshot.windows);
+          };
+        });
+      }
       return Promise.reject(new Error('unexpected ' + path));
     };
     globalThis.__bumpCodex = () => { codexPct = 33; };
+    globalThis.__finishColdProbe = () => finishColdProbe?.();
   `);
 
   mountConsolePlugin(nav, 'keys');
@@ -10988,6 +11000,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
   const reqs = JSON.parse(nav.run('JSON.stringify(__requests)') as string) as string[];
   assert.equal(reqs.some((r) => r.includes('/adapters/claude/quota')), false);
   assert.equal(reqs.filter((r) => r === 'GET /api/adapters/codex/quota/state?member=m_codex_on').length, 1);
+  assert.equal(reqs.includes('GET /api/adapters/codex/quota?member=m_codex_key'), false, 'a successful empty snapshot is warm');
 
   // Expand Codex row and verify full rendered HTML includes hlMemberQuotas, Reset detail, and no-quota note for Claude
   nav.run("S.folds[FOLD_ROW + 'hl-accounts'] = 'codex'");
@@ -11044,6 +11057,12 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.match(together, /\/profiles\/work/);
   assert.doesNotMatch(together, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="account_w"/);
   assert.match(together, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="account_c"/);
+  assert.match(together, /data-act="plugin:keys\/hlKeyQuotaRefresh" data-key="account_c"[^>]*aria-busy="true"/);
+  assert.equal(nav.run("__requests.filter(path => path === 'GET /api/adapters/codex/quota?key=account_c').length"), 1);
+  nav.run('__finishColdProbe()');
+  await new Promise((r) => setTimeout(r, 10));
+  const warmed = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']().accounts.find(a => a.key === 'account_c'))") as string);
+  assert.deepEqual(warmed.quota.rings.map((r: any) => r.num), [31]);
   nav.run(`
     let releaseManaged;
     const prevFetch = globalThis.hlFetch;
@@ -11109,7 +11128,6 @@ test('keys page switches add-account dialog between terminal login and subscript
       if (path === '/api/keys/account_new1/status') return Promise.resolve({ loggedIn: true, quota: false, canLogin: false, token: tokenInfo });
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve({});
-      if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
       if (path === '/api/keys/accounts/clients') return Promise.resolve([
         { name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] },
         { name: 'claude', title: 'Claude Code', methods: [{ id: 'login', name: '浏览器登录' }, { id: 'token', name: '长效订阅 Token（claude setup-token）', token: tokenInfo }] },
@@ -11211,7 +11229,6 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (method === 'DELETE' && path === '/api/keys/account_bad') return Promise.reject(new Error('directory deletion blocked'));
       if (path === '/api/keys/accounts/clients') return Promise.resolve([{ name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] }]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new', dir: '/tmp/account_new' });
-      if (path.startsWith('/api/keys/quotas/burn')) return Promise.resolve({ range: '24h', now: Date.now(), samples: { count: 0, lastAt: null }, schedule: null, accounts: [] });
       if (path === '/api/adapters/qiniu/quota/state?member=m_qiniu') return Promise.resolve({ windows: [] });
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
@@ -11281,7 +11298,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.match(gated.normalHtml, /API 密钥/);
 });
 
-test('ops puts credential sources in quotas and renders one selectable reset-aware history in usage', async () => {
+test('ops quotas uses the credential list and keeps editable subscription notes', async () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
     'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
@@ -11297,197 +11314,26 @@ test('ops puts credential sources in quotas and renders one selectable reset-awa
     globalThis.dlgSync = () => {};
     globalThis.webLocalConsole = () => true;
     globalThis.__posts = [];
-    globalThis.__burnPaths = [];
     const fieldValues = {};
     globalThis.__setField = (id, v) => { fieldValues[id] = v; };
     globalThis.val = (id) => fieldValues[id] ?? '';
-    let activeTab = 'quota';
-    document.querySelectorAll = (selector) => {
-      const note = selector.includes('keys-quota-history') ? 'usage' : selector.includes('keys-quota-panel') ? 'quota' : '';
-      return note && activeTab === note ? [{ getClientRects: () => [{}] }] : [];
-    };
-    var burnNow = Date.now();
-    const burn = {
-      range: '24h', now: burnNow,
-      normalizationScope: 'same-provider-window', externalConsumption: 'cannot_isolate',
-      samples: { count: 7, lastAt: burnNow },
-      schedule: { id: 'task_quota', enabled: true, rule: { kind: 'every', minutes: 10 }, next: burnNow + 600000 },
-      hostletUsage: {
-        range: '24h', since: burnNow - 86400000, until: burnNow, attributionScope: 'client_only', externalConsumption: 'cannot_isolate',
-        total: { turns: 2, inputTokens: 120, outputTokens: 30, cachedReadTokens: 45, cachedWriteTokens: 6, cacheHitRate: 0.375,
-          coverage: { any: 2, inputTokens: 2, outputTokens: 2, cachedReadTokens: 2, cachedWriteTokens: 2, cacheHitRate: 2 } },
-        unrecordedClient: { turns: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, cacheHitRate: null,
-          coverage: { any: 0, inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cachedWriteTokens: 0, cacheHitRate: 0 } },
-        byClient: {
-          codex: { turns: 2, inputTokens: 120, outputTokens: 30, cachedReadTokens: 45, cachedWriteTokens: 6, cacheHitRate: 0.375,
-            coverage: { any: 2, inputTokens: 2, outputTokens: 2, cachedReadTokens: 2, cachedWriteTokens: 2, cacheHitRate: 2 },
-            adapter: 'codex', adapterTitle: 'Codex', accounts: ['codex'], attribution: 'client_single_account' },
-        },
-      },
-      accounts: [
-        {
-          key: 'codex', id: 'codex', name: 'Codex 本机', adapter: 'codex', adapterTitle: 'Codex', local: true, apiKey: false,
-          members: ['mem_codex'], tier: '5x', multiplier: 5,
-          windows: {
-            '5 小时窗口': {
-              currentPercent: 42, lastSampleAt: burnNow, sampleCount: 3, resetsAt: burnNow + 7200000, resetInMs: 7200000,
-              h1: { deltaPercent: 12, elapsedMs: 3600000, ratePerHour: 12, normalizedRatePerHour: 60, samples: 3, sufficient: true },
-              h24: { deltaPercent: 20, elapsedMs: 7200000, ratePerHour: 2.8, normalizedRatePerHour: 14, samples: 3, sufficient: true },
-              rateBasis: 'h1', predictionStatus: 'predicted', hoursToDeplete: 4.8, depletesAt: burnNow + 17280000,
-              beforeReset: true, marginMs: 1000000,
-              points: [
-                { at: burnNow - 7200000, usedPercent: 80 },
-                { at: burnNow - 3600000, usedPercent: 4, reset: true },
-                { at: burnNow, usedPercent: 42 },
-              ],
-            },
-            '已重置窗口': {
-              currentPercent: null, lastSampleAt: burnNow - 60000, sampleCount: 2, resetsAt: burnNow - 60000, resetInMs: null,
-              h1: { deltaPercent: 20, elapsedMs: 600000, ratePerHour: 120, normalizedRatePerHour: 600, samples: 2, sufficient: true },
-              h24: { deltaPercent: 20, elapsedMs: 600000, ratePerHour: 120, normalizedRatePerHour: 600, samples: 2, sufficient: true },
-              rateBasis: null, predictionStatus: 'awaiting_sample', hoursToDeplete: null, depletesAt: null,
-              beforeReset: null, marginMs: null,
-              points: [
-                { at: burnNow - 700000, usedPercent: 80, resetsAt: burnNow - 60000 },
-                { at: burnNow - 600000, usedPercent: 100, resetsAt: burnNow - 60000 },
-              ],
-            },
-            '仅重置窗口': {
-              currentPercent: null, lastSampleAt: burnNow, sampleCount: 1, resetsAt: burnNow + 3600000, resetInMs: 3600000,
-              h1: { deltaPercent: null, elapsedMs: 0, ratePerHour: null, normalizedRatePerHour: null, samples: 0, sufficient: false },
-              h24: { deltaPercent: null, elapsedMs: 0, ratePerHour: null, normalizedRatePerHour: null, samples: 0, sufficient: false },
-              rateBasis: null, predictionStatus: 'insufficient_samples', hoursToDeplete: null, depletesAt: null,
-              beforeReset: null, marginMs: null,
-              points: [{ at: burnNow, resetsAt: burnNow + 3600000 }],
-            },
-            '跨仅重置点窗口': {
-              currentPercent: 10, lastSampleAt: burnNow, sampleCount: 3, resetsAt: burnNow + 6000000, resetInMs: 6000000,
-              h1: { deltaPercent: 10, elapsedMs: 1200000, ratePerHour: 30, normalizedRatePerHour: 150, samples: 2, sufficient: true },
-              h24: { deltaPercent: 10, elapsedMs: 1200000, ratePerHour: 30, normalizedRatePerHour: 150, samples: 2, sufficient: true },
-              rateBasis: 'h1', predictionStatus: 'predicted', hoursToDeplete: 3, depletesAt: burnNow + 10800000,
-              beforeReset: false, marginMs: -1000000,
-              points: [
-                { at: burnNow - 3000000, usedPercent: 90 },
-                { at: burnNow - 600000, resetsAt: burnNow + 6000000, reset: true },
-                { at: burnNow, usedPercent: 10, resetsAt: burnNow + 6000000 },
-              ],
-            },
-            '晚报归窗曲线': {
-              currentPercent: 30, lastSampleAt: burnNow, sampleCount: 4, resetsAt: burnNow + 6000000, resetInMs: 6000000,
-              h1: { deltaPercent: 30, elapsedMs: 3600000, ratePerHour: 30, normalizedRatePerHour: 150, samples: 3, sufficient: true },
-              h24: { deltaPercent: 30, elapsedMs: 3600000, ratePerHour: 30, normalizedRatePerHour: 150, samples: 3, sufficient: true },
-              rateBasis: 'h1', predictionStatus: 'predicted', hoursToDeplete: 2.3, depletesAt: burnNow + 8280000,
-              beforeReset: false, marginMs: -2280000,
-              points: [
-                { at: burnNow - 3600000, usedPercent: 90, resetsAt: burnNow - 1800000 },
-                { at: burnNow - 1800000, usedPercent: 90, resetsAt: burnNow - 1800000 },
-                { at: burnNow - 1200000, usedPercent: 10, resetsAt: burnNow + 6000000, reset: true },
-                { at: burnNow, usedPercent: 30, resetsAt: burnNow + 6000000 },
-              ],
-            },
-          },
-        },
-        {
-          key: 'account_kimi', id: 'account_kimi', name: 'Codex 本机', adapter: 'kimi', adapterTitle: 'Kimi', local: false, apiKey: false,
-          members: [], multiplier: null,
-          windows: {
-            '周窗口': {
-              currentPercent: 9, lastSampleAt: burnNow, sampleCount: 1, resetsAt: null, resetInMs: null,
-              h1: { deltaPercent: null, elapsedMs: 0, ratePerHour: null, normalizedRatePerHour: null, samples: 1, sufficient: false },
-              h24: { deltaPercent: null, elapsedMs: 0, ratePerHour: null, normalizedRatePerHour: null, samples: 1, sufficient: false },
-              rateBasis: null, predictionStatus: 'insufficient_samples', hoursToDeplete: null, depletesAt: null,
-              beforeReset: null, marginMs: null, points: [{ at: burnNow, usedPercent: 9 }],
-            },
-          },
-        },
-      ],
-    };
-    const weeklyWindow = burn.accounts[1].windows['周窗口'];
-    const resetOnly = burn.accounts[0].windows['仅重置窗口'];
-    burn.accounts.unshift(
-      { key: 'account_reset', name: 'Reset only', adapter: 'codex', adapterTitle: 'Codex', local: false, apiKey: false, windows: { '仅重置窗口': resetOnly } },
-    );
-    burn.accounts.push(
-      { key: 'key_kimi', name: 'Gateway', adapter: 'kimi', adapterTitle: 'Kimi', local: false, apiKey: true, windows: { '周窗口': weeklyWindow } },
-      { key: 'account_old', name: 'account_old', adapter: '', adapterTitle: '', local: false, apiKey: false, windows: { '周窗口': weeklyWindow } },
-    );
+    document.querySelectorAll = (selector) =>
+      selector.includes('keys-quota-panel') ? [{ getClientRects: () => [{}] }] : [];
     globalThis.hlFetch = (method, path, body) => {
       if (method === 'POST') __posts.push({ path, body });
       if (path === '/api/keys') return Promise.resolve([]);
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
-      if (path === '/api/keys/tiers') return Promise.resolve(method === 'POST' ? { key: body.key, tier: body.tier, multiplier: 20 } : { codex: '5x' });
-      if (path === '/api/adapters') return Promise.resolve([
-        { name: 'codex', title: 'Codex', capabilities: { quota: true, keys: [] } },
-        { name: 'kimi', title: 'Kimi', capabilities: { quota: true, keys: [] } },
-      ]);
-      if (path.startsWith('/api/keys/quotas/burn')) {
-        if (method === 'GET') __burnPaths.push(path);
-        return Promise.resolve({ ...burn, range: new URL(path, location.origin).searchParams.get('range') || '24h' });
-      }
-      if (path === '/api/keys/quotas/sample') return Promise.resolve({ at: burnNow, sampledAccounts: 2, writtenSamples: 2, errors: [] });
+      if (path === '/api/keys/tiers') return Promise.resolve(method === 'POST' ? { key: body.key, tier: body.tier } : { codex: '5x' });
       return Promise.reject(new Error('unexpected ' + method + ' ' + path));
     };
   `);
   mountConsolePlugin(nav, 'keys');
   await nav.run("(PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 5)))");
   const quotaHtml = nav.run("pdlViewOf('ops.quotas', VM['plugin:keys/quotas']())") as string;
-  assert.match(quotaHtml, /客户端账号[\s\S]*额度消耗速度/);
-  assert.match(quotaHtml, /Codex · 客户端本机登录/);
-  assert.match(quotaHtml, /Kimi · Hostlet 托管/);
-  assert.match(quotaHtml, /Kimi · Hostlet API 密钥/);
-  assert.match(quotaHtml, /来源未记录/);
-  assert.match(quotaHtml, /1x 基准/);
-  assert.match(quotaHtml, /12%\/h/);
-  assert.match(quotaHtml, /60%\/h/);
-  assert.match(quotaHtml, /早于重置/);
-  assert.match(quotaHtml, /样本不足/);
-  assert.match(quotaHtml, /重置后待采样/);
-  assert.doesNotMatch(quotaHtml, /Hostlet 实记对照|<svg class="lchart-svg"|口径：|留存样本：|定时采样：启用/);
-  assert.equal(nav.run('__burnPaths.at(-1)'), '/api/keys/quotas/burn?includeUsage=false');
-  assert.doesNotMatch(quotaHtml, /NaN%|>NaN</);
-  const quotaVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/quotas']())") as string);
-  assert.equal(quotaVm.rateTable.rows.some((row: any) => row.label.includes('仅重置窗口')), true);
-  assert.equal(quotaVm.meta, '');
-
-  await nav.run("(activeTab = 'usage', PLUG_INDEX.get('keys').ui.update(), new Promise(resolve => setTimeout(resolve, 5)))");
-  const history = () => nav.run("pdlViewOf('ops.quotaHistory', VM['plugin:keys/history']())") as string;
-  const historyHtml = history();
-  assert.equal((historyHtml.match(/<svg class="lchart-svg"/g) ?? []).length, 1);
-  assert.match(historyHtml, /class="lchart-reset"/);
-  assert.match(historyHtml, /data-sub="Kimi · Hostlet 托管"/);
-  assert.doesNotMatch(historyHtml, /Hostlet 实记对照/);
-  const historyVm = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/history']())") as string);
-  assert.equal(historyVm.account, 'codex', 'default to an account that recorded percentages');
-  assert.equal(historyVm.chart.series.some((series: any) => series.name === '仅重置窗口'), false);
-  const rolloverSeries = historyVm.chart.series.find((series: any) => series.name === '跨仅重置点窗口');
-  assert.equal(rolloverSeries.points.length, 2);
-  assert.equal(rolloverSeries.points[1].reset, true, 'the reset-only point carries the dashed transition to the next percent point');
-  const lateSeries = historyVm.chart.series.find((series: any) => series.name === '晚报归窗曲线');
-  const burnNowValue = Number(nav.run('burnNow'));
-  assert.deepEqual(lateSeries.points.map((point: any) => [Math.round((point.x - burnNowValue) / 60000), point.y, point.reset === true]), [
-    [-60, 90, false],
-    [-30, 90, false],
-    [-20, 10, true],
-    [0, 30, false],
-  ]);
-  const lateSvg = nav.run('PDL_COMPONENTS.lineChart({ label: "late", min: 0, max: 100, xMin: burnNow - 3600000, xMax: burnNow, series: [{ name: "late", points: ' + JSON.stringify(lateSeries.points) + ' }] })') as string;
-  assert.equal((lateSvg.match(/class="lchart-line"/g) || []).length, 2);
-  assert.match(lateSvg, /<line class="lchart-reset" x1="314\.00" y1="24\.00" x2="405\.33" y2="136\.00"\/>/);
-  assert.match(lateSvg, /points="405\.33,136\.00 588\.00,108\.00"/);
-
-  nav.run("CHANGES['plugin:keys/historyWindow']({ target: { value: '晚报归窗曲线' } })");
-  assert.equal(nav.run("VM['plugin:keys/history']().chart.series.map(series => series.name).join(',')"), '晚报归窗曲线');
-  nav.run("CHANGES['plugin:keys/historyAccount']({ target: { value: 'account_kimi' } })");
-  assert.equal(nav.run("VM['plugin:keys/history']().window"), '');
-  assert.match(history(), /<svg class="lchart-svg"[^>]*aria-label="Codex 本机 · Kimi · Hostlet 托管"/);
-  await nav.run("CHANGES['plugin:keys/range']({ target: { value: '7d' } })");
-  assert.equal(nav.run('__burnPaths.at(-1)'), '/api/keys/quotas/burn?includeUsage=false&range=7d&includePoints=true');
-  assert.match(history(), /<option value="7d" selected>/);
-  assert.match(history(), /<option value="account_kimi" selected/);
-
-  nav.run("activeTab = 'quota'; PLUG_INDEX.get('keys').ui.update();");
-  await nav.run("(async () => { await A['plugin:keys/sampleNow'](); await new Promise((resolve) => setTimeout(resolve, 5)); })()");
-  assert.equal(nav.run("__posts.some((post) => post.path === '/api/keys/quotas/sample')"), true);
+  assert.match(quotaHtml, /客户端账号/);
+  assert.match(quotaHtml, /还没有客户端账号/);
+  assert.doesNotMatch(quotaHtml, /额度消耗速度|立即采样/);
+  assert.equal(nav.run("PDL_VIEWS['ops.quotaHistory']"), undefined);
 
   nav.run("A['plugin:keys/hlAccountTier']({ key: 'codex', title: 'Codex 本机' })");
   assert.equal(nav.run('S.dialog.fields[0].id'), 'hl-account-tier');

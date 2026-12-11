@@ -462,7 +462,7 @@ export function membersPlugin(home: Home): Plugin {
     };
     type MemberRow = Member & { canReceive: boolean; busy?: boolean; quota?: QuotaSummary };
     ctx.effect(entry.op({
-      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回忙闲和额度摘要（额度只读已有的采样快照，不现场拉适配器，所以不会拖慢）。',
+      name: 'members.list', workload: 'local', about: '列出成员的 @ 名、名字、适配器和启用状态。includeQuota 时一并返回忙闲和现有额度快照。',
       input: object({ includeQuota: { type: 'boolean', description: '一并返回忙闲和额度摘要，默认否' } }),
       output: array(memberOutput), sdk: true,
       http: ['GET', '/api/members'], agent: true,

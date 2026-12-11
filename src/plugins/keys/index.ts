@@ -4,11 +4,10 @@ import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
 import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
-import type { ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Disposer, Home, Member, MemberQuotaSummary, Plugin, Services } from 'hostlet/sdk';
+import type { ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
 import { accountUsage, cleanAccount } from './account-storage.ts';
-import { addUsageTotals, computeWindowBurn, emptyUsageTotals, finalizeUsageTotals, parseTierMultiplier, quotaSampleStore, RANGE_MS, RETENTION_DAYS, RETENTION_MS, sanitizeQuotaSample, type QuotaRange, type QuotaSample, type UsageTotals } from './quota-history.ts';
 
 /** A key as it is listed: its name, the protocol it speaks and where. The key itself is kept apart and never sent back. */
 interface Listed {
@@ -43,10 +42,9 @@ export default function keysPlugin(home: Home): Plugin {
     title: '密钥',
     about: '集中管理 API 密钥和客户端登录账号。成员选择凭据，适配器负责接入、模型和额度。',
     group: '客户端',
-    needs: ['entry', 'a2a', 'members', 'instances', 'push'],
+    needs: ['entry', 'members', 'instances', 'push'],
     start(ctx) {
       const entry = ctx.get('entry');
-      const a2a = ctx.get('a2a');
       const members = ctx.get('members');
       const instances = ctx.get('instances');
       const push = ctx.get('push');
@@ -100,13 +98,6 @@ export default function keysPlugin(home: Home): Plugin {
       const tiersFile = home.path('plugins', 'keys', 'account-tiers.json');
       const readTiers = () => readJson<Record<string, string>>(tiersFile, {});
       const writeTiers = (tiers: Record<string, string>) => writeJson(tiersFile, tiers);
-      const sampleStore = quotaSampleStore(home.path('plugins', 'keys', 'quota-samples.jsonl'));
-      let inFlightSample: Promise<unknown> | null = null;
-      let unloading = false;
-      ctx.effect(async () => {
-        unloading = true;
-        if (inFlightSample) await inFlightSample.catch(() => {});
-      });
       const adapterEntry = (name: string) => instances.adapters().find((item) => item.name === name)?.adapter;
       const capability = (adapter: string) => adapterEntry(adapter)?.account;
       const getAccount = (id: string) => {
@@ -256,7 +247,28 @@ export default function keysPlugin(home: Home): Plugin {
           }
         },
       });
-      ctx.effect(entry.group('keys', 'API 密钥、客户端账号与额度消耗'));
+      ctx.effect(entry.group('keys', 'API 密钥、客户端账号与当前额度'));
+      ctx.hook('member.quota', ({ memberIds }) => {
+        const summaries: Record<string, MemberQuotaSummary> = {};
+        const now = Date.now();
+        for (const id of memberIds) {
+          try {
+            const snapshot = instances.cachedQuota(id);
+            if (!snapshot) continue;
+            const windows = snapshot.windows.map((window) => ({
+              label: window.label,
+              usedPercent: window.resetsAt != null && window.resetsAt <= now ? null : window.usedPercent ?? null,
+              resetsAt: window.resetsAt ?? null,
+              observedAt: window.cachedAt ?? snapshot.updatedAt ?? null,
+            }));
+            const current = windows.flatMap(({ usedPercent }) => usedPercent === null ? [] : [usedPercent]);
+            summaries[id] = { status: current.some((value) => value >= 90) ? 'low' : current.length ? 'ok' : 'unknown', windows };
+          } catch {
+            // Invalid member environment or options leave only that member's summary unknown.
+          }
+        }
+        return summaries;
+      });
       const id = { type: 'string' as const, description: '密钥的编号' };
       ctx.effect(entry.op({
         name: 'keys.list', about: '列出 API 密钥的协议和地址，以及客户端账号的登记信息。', http: ['GET', '/api/keys'],
@@ -599,145 +611,13 @@ export default function keysPlugin(home: Home): Plugin {
           unregister(id);
         },
       }));
-      interface ClientAccountTarget {
-        key: string;
-        id?: string;
-        name: string;
-        adapter: string;
-        adapterTitle: string;
-        local: boolean;
-        apiKey?: boolean;
-        members: string[];
-        account?: Account;
-        rep?: string;
-      }
-
-      function listClientAccounts(locals = listLocalAccounts()): ClientAccountTarget[] {
-        const adapterEntries = instances.adapters();
-        const out: ClientAccountTarget[] = [];
-        for (const account of list().filter((item): item is Account => 'adapter' in item)) {
-          const entry = adapterEntries.find((item) => item.name === account.adapter);
-          if (!entry?.adapter.quota) continue;
-          out.push({
-            key: account.id,
-            id: account.id,
-            name: account.name,
-            adapter: account.adapter,
-            adapterTitle: account.adapterTitle || account.adapter,
-            local: false,
-            members: users(account.id).map((member) => member.id),
-            account,
-          });
-        }
-
-        for (const group of locals) {
-          const entry = adapterEntries.find((item) => item.name === group.adapter);
-          if (!entry?.adapter.quota) continue;
-          const title = entry.adapter.title || group.adapter;
-          const label = group.configured ? members.get(group.rep)?.name : group.customCmd;
-          out.push({
-            key: group.key,
-            name: label ? `${title} · ${label}` : title,
-            adapter: group.adapter,
-            adapterTitle: title,
-            local: true,
-            members: group.members,
-            rep: group.rep,
-          });
-        }
-
-        for (const key of list().filter((item): item is Listed => !('adapter' in item))) {
-          const target = apiKeyRepresentative(key.id);
-          if (!target) continue;
-          const { rep, usersOfKey } = target;
-          const entry = adapterEntries.find((item) => item.name === rep.adapter);
-          out.push({
-            key: key.id,
-            id: key.id,
-            name: key.name,
-            adapter: rep.adapter,
-            adapterTitle: entry?.adapter.title || rep.adapter,
-            local: false,
-            apiKey: true,
-            members: usersOfKey.map((member) => member.id),
-            rep: rep.id,
-          });
-        }
-        return out;
-      }
-
-      async function sampleQuotas() {
-        if (inFlightSample) return inFlightSample;
-        const work = (async () => {
-          const at = Date.now();
-          const accounts = listClientAccounts();
-          const errors: { account: string; name: string; error: string }[] = [];
-          const settled = await Promise.allSettled(accounts.map(async (target) => {
-            try {
-              const adapterEntry = instances.adapters().find((item) => item.name === target.adapter);
-              if (!adapterEntry?.adapter.quota) return { target, windows: [] };
-              if (target.account) {
-                const client = clientOf(target.account);
-                const signed = await accountSignedIn(target.account, client, dir(target.account));
-                if (signed !== true) return { target, windows: [] };
-                const windows = await entry.invoke('members.adapter_quota', { name: target.adapter, key: target.account.id, fresh: true });
-                return { target, windows };
-              }
-              if (!target.rep) return { target, windows: [] };
-              const windows = await entry.invoke('members.adapter_quota', { name: target.adapter, member: target.rep, fresh: true });
-              return { target, windows };
-            } catch (error) {
-              return { target, error: errorText(error) };
-            }
-          }));
-          const samples: QuotaSample[] = [];
-          let sampledAccounts = 0;
-          for (const result of settled) {
-            if (result.status === 'rejected') {
-              errors.push({ account: '', name: '', error: errorText(result.reason) });
-              continue;
-            }
-            const { target, windows, error } = result.value as { target: ClientAccountTarget; windows?: unknown; error?: string };
-            if (error) {
-              errors.push({ account: target.key, name: target.name, error });
-              continue;
-            }
-            if (!Array.isArray(windows)) continue;
-            const fresh = windows.filter(window => window.cachedAt === undefined);
-            if (!fresh.length) continue;
-            sampledAccounts++;
-            for (const window of fresh as { label?: unknown; usedPercent?: unknown; resetsAt?: unknown }[]) {
-              if (typeof window.label !== 'string' || !window.label) continue;
-              const hasPercent = typeof window.usedPercent === 'number' && Number.isFinite(window.usedPercent);
-              const hasReset = typeof window.resetsAt === 'number' && Number.isFinite(window.resetsAt) && window.resetsAt > 0;
-              if (!hasPercent && !hasReset) continue;
-              const usedPercent = window.usedPercent as number | undefined;
-              const resetsAt = window.resetsAt as number | undefined;
-              samples.push({
-                at,
-                account: target.key,
-                window: window.label,
-                ...(hasPercent ? { usedPercent: usedPercent! } : {}),
-                ...(hasReset ? { resetsAt: resetsAt! } : {}),
-              });
-            }
-          }
-          const cleanSamples = samples.map(sanitizeQuotaSample).filter((sample): sample is QuotaSample => !!sample);
-          const writtenSamples = sampleStore.append(cleanSamples, at);
-          if (writtenSamples > 0 && !unloading) push.send('keys.quota_changed', { at, samples: cleanSamples });
-          return { at, sampledAccounts, writtenSamples, errors };
-        })();
-        inFlightSample = work;
-        try { return await work; } finally { inFlightSample = null; }
-      }
-
       ctx.effect(entry.op({
         name: 'keys.tiers', about: '查看各账号手工登记的订阅档位。',
         http: ['GET', '/api/keys/tiers'], agent: true, workload: 'local',
         run: () => readTiers(),
       }));
       ctx.effect(entry.op({
-        name: 'keys.tier_set', about: '设置或清除一个账号的订阅档位，用于换算 1x 基准消耗速度。',
+        name: 'keys.tier_set', about: '设置或清除一个账号的订阅档位说明。',
         input: object({ key: { type: 'string', minLength: 1 }, tier: { type: 'string' } }, ['key', 'tier']),
         http: ['POST', '/api/keys/tiers'],
         run({ key: rawKey, tier: rawTier }) {
@@ -750,261 +630,9 @@ export default function keysPlugin(home: Home): Plugin {
           else delete tiers[key];
           writeTiers(tiers);
           push.send('keys.tiers_changed', { key, tier: clean || null });
-          return { key, tier: clean || null, multiplier: parseTierMultiplier(clean) };
+          return { key, tier: clean || null };
         },
       }));
-      ctx.effect(entry.op({
-        name: 'keys.quota_sample', about: '立即采样所有支持额度查询的账号，并保存消耗速度历史。',
-        input: object({}),
-        http: ['POST', '/api/keys/quotas/sample'], agent: true, workload: 'external',
-        run: () => sampleQuotas(),
-      }));
-      function quotaUsage(accounts: ClientAccountTarget[], locals: ReturnType<typeof listLocalAccounts>, quotaRange: QuotaRange, now: number) {
-        const since = now - RANGE_MS[quotaRange];
-        const adapterAccountBuckets = new Map<string, Set<string>>();
-        const addBucket = (adapter: string, bucket: string) => {
-          if (!adapter || !bucket) return;
-          let buckets = adapterAccountBuckets.get(adapter);
-          if (!buckets) adapterAccountBuckets.set(adapter, buckets = new Set());
-          buckets.add(bucket);
-        };
-        for (const item of list()) {
-          if ('adapter' in item) addBucket(item.adapter, item.id);
-        }
-        for (const member of members.list()) {
-          if (member.kind !== 'agent') continue;
-          if (member.key) addBucket(member.adapter, member.key);
-        }
-        for (const account of locals) addBucket(account.adapter, account.key);
-        for (const account of accounts) addBucket(account.adapter, account.key);
-
-        const totalUsage = emptyUsageTotals();
-        const unrecordedClient = emptyUsageTotals();
-        const usageByClient = new Map<string, UsageTotals>();
-        for (const turn of a2a.settledUsage(since, now + 1)) {
-          let client = turn.client;
-          if (client == null && turn.sessionId) client = instances.storedSessionAdapter(turn.topicId, turn.memberId, turn.sessionId) ?? null;
-          addUsageTotals(totalUsage, turn.usage);
-          if (!client) {
-            addUsageTotals(unrecordedClient, turn.usage);
-            continue;
-          }
-          let totals = usageByClient.get(client);
-          if (!totals) usageByClient.set(client, totals = emptyUsageTotals());
-          addUsageTotals(totals, turn.usage);
-        }
-        finalizeUsageTotals(totalUsage);
-        finalizeUsageTotals(unrecordedClient);
-        for (const totals of usageByClient.values()) finalizeUsageTotals(totals);
-
-        const accountKeysByClient = new Map<string, string[]>();
-        for (const account of accounts) {
-          if (!account.adapter) continue;
-          const keys = accountKeysByClient.get(account.adapter) ?? [];
-          if (!keys.includes(account.key)) keys.push(account.key);
-          accountKeysByClient.set(account.adapter, keys);
-        }
-        const clientNames = new Set([...usageByClient.keys(), ...accountKeysByClient.keys()]);
-        const byClient: Record<string, UsageTotals & {
-          adapter: string;
-          adapterTitle: string;
-          accounts: string[];
-          attribution: 'client_single_account' | 'unattributed_multi_account' | 'client_only';
-        }> = {};
-        for (const client of [...clientNames].sort()) {
-          const totals = usageByClient.get(client) ?? emptyUsageTotals();
-          const bucketCount = adapterAccountBuckets.get(client)?.size ?? 0;
-          const adapterEntry = instances.adapters().find((item) => item.name === client);
-          byClient[client] = {
-            ...totals,
-            coverage: { ...totals.coverage },
-            adapter: client,
-            adapterTitle: adapterEntry?.adapter.title || client,
-            accounts: accountKeysByClient.get(client) ?? [],
-            attribution: bucketCount === 1 ? 'client_single_account' : bucketCount > 1 ? 'unattributed_multi_account' : 'client_only',
-          };
-        }
-        const unattributedUsage = (attribution: 'unattributed' | 'unattributed_multi_account', client: string | null, clientAccountCount: number) => ({
-          attribution,
-          scope: 'client_only' as const,
-          client,
-          clientAccountCount,
-          turns: null,
-          inputTokens: null,
-          outputTokens: null,
-          cachedReadTokens: null,
-          cachedWriteTokens: null,
-          cacheHitRate: null,
-          coverage: null,
-        });
-        const accountUsage = (account: { adapter: string }) => {
-          if (!account.adapter) return unattributedUsage('unattributed', null, 0);
-          const clientAccountCount = adapterAccountBuckets.get(account.adapter)?.size ?? 0;
-          if (clientAccountCount !== 1) return unattributedUsage('unattributed_multi_account', account.adapter, clientAccountCount);
-          const totals = byClient[account.adapter];
-          return {
-            attribution: 'client_single_account' as const,
-            scope: 'client_only' as const,
-            client: account.adapter,
-            clientAccountCount,
-            turns: totals?.turns ?? 0,
-            inputTokens: totals?.inputTokens ?? null,
-            outputTokens: totals?.outputTokens ?? null,
-            cachedReadTokens: totals?.cachedReadTokens ?? null,
-            cachedWriteTokens: totals?.cachedWriteTokens ?? null,
-            cacheHitRate: totals?.cacheHitRate ?? null,
-            coverage: totals ? { ...totals.coverage } : emptyUsageTotals().coverage,
-          };
-        };
-        return {
-          accountUsage,
-          summary: {
-            range: quotaRange,
-            since,
-            until: now,
-            attributionScope: 'client_only',
-            externalConsumption: 'cannot_isolate',
-            total: totalUsage,
-            unrecordedClient,
-            byClient,
-          },
-        };
-      }
-
-      /** Latest persisted quota windows per member, read from the sample history. Never pulls an adapter. */
-      function memberQuotaSnapshots(memberIds: string[]): Record<string, MemberQuotaSummary> {
-        const wanted = new Set(memberIds);
-        const result: Record<string, MemberQuotaSummary> = {};
-        const now = Date.now();
-        const histories = new Map<string, Map<string, QuotaSample[]>>();
-        for (const sample of sampleStore.samples(now - RETENTION_MS, now)) {
-          let windows = histories.get(sample.account);
-          if (!windows) histories.set(sample.account, windows = new Map());
-          const rows = windows.get(sample.window) ?? [];
-          rows.push(sample);
-          windows.set(sample.window, rows);
-        }
-        for (const account of listClientAccounts()) {
-          const windows = histories.get(account.key);
-          const members = account.members.filter((id) => wanted.has(id));
-          if (!windows?.size || !members.length) continue;
-          const summary: MemberQuotaSummary = {
-            status: 'unknown',
-            windows: [...windows].map(([label, samples]) => {
-              const burn = computeWindowBurn(samples, '24h', null, now, false);
-              return { label, usedPercent: burn.currentPercent, resetsAt: burn.resetsAt, observedAt: burn.lastSampleAt };
-            }),
-          };
-          summary.status = summary.windows.length
-            ? (summary.windows.some((window) => (window.usedPercent ?? 0) >= 90) ? 'low' : 'ok')
-            : 'unknown';
-          for (const id of members) result[id] = summary;
-        }
-        return result;
-      }
-      ctx.hook('member.quota', ({ memberIds }) => memberQuotaSnapshots(memberIds));
-
-      ctx.effect(entry.op({
-        name: 'keys.quota_burn',
-        about: '按账号汇总额度消耗速度、同服务同窗口 1x 基准速度、预计用完与离重置余量，可附同时间范围的 Hostlet 客户端实记对照供成员调度参考。',
-        input: object({
-          range: { type: 'string', enum: ['24h', '7d', '14d'], description: 'Hostlet 实记账单对照的时间范围（以及 includePoints 为 true 时曲线点的时间范围），默认 24h。' },
-          includePoints: { type: 'boolean', description: '是否返回时间序列曲线点，默认 false。' },
-          includeUsage: { type: 'boolean', description: '是否汇总并返回 Hostlet 实记账单对照，默认 true。' },
-          now: { type: 'integer', description: '查询基准时间（Unix 毫秒），默认当前时间。' },
-        }),
-        http: ['GET', '/api/keys/quotas/burn'], agent: true, workload: 'local',
-        async run({ range = '24h', includePoints = false, includeUsage = true, now = Date.now() }) {
-          const quotaRange = range as QuotaRange;
-          const locals = listLocalAccounts();
-          const accounts = listClientAccounts(locals);
-          const tiers = readTiers();
-          const cutoff = now - RETENTION_MS;
-          const histories = new Map<string, Map<string, QuotaSample[]>>();
-          for (const sample of sampleStore.samples(cutoff, now)) {
-            let windows = histories.get(sample.account);
-            if (!windows) histories.set(sample.account, windows = new Map());
-            const rows = windows.get(sample.window) ?? [];
-            rows.push(sample);
-            windows.set(sample.window, rows);
-          }
-          for (const key of histories.keys()) {
-            if (!accounts.some((account) => account.key === key)) accounts.push({ key, name: key, adapter: '', adapterTitle: '', local: false, members: [] });
-          }
-
-          const usage = includeUsage ? quotaUsage(accounts, locals, quotaRange, now) : undefined;
-          const rows = accounts.map((account) => {
-            const tier = tiers[account.key] || '';
-            const multiplier = parseTierMultiplier(tier);
-            const windows: Record<string, ReturnType<typeof computeWindowBurn>> = {};
-            for (const [label, samples] of histories.get(account.key) ?? new Map<string, QuotaSample[]>()) {
-              windows[label] = computeWindowBurn(samples, quotaRange, multiplier, now, includePoints === true);
-            }
-            return {
-              key: account.key,
-              id: account.id,
-              name: account.name,
-              adapter: account.adapter,
-              adapterTitle: account.adapterTitle,
-              local: account.local,
-              apiKey: account.apiKey === true,
-              members: account.members,
-              ...(tier ? { tier } : {}),
-              multiplier,
-              windows,
-              ...(usage ? { hostletUsage: usage.accountUsage(account) } : {}),
-            };
-          });
-          let schedule: { id: string; enabled: boolean; rule: string; next: number } | null = null;
-          if (ctx.runtime.has('schedule')) {
-            try {
-              const tasks = await entry.invoke('schedule.tasks', {}) as { id: string; key?: string; enabled: boolean; rule: string; next: number }[];
-              const task = tasks.find((item) => item.key === 'keys.quota_sample');
-              if (task) schedule = { id: task.id, enabled: task.enabled, rule: task.rule, next: task.next };
-            } catch {
-              schedule = null;
-            }
-          }
-          return {
-            range: quotaRange,
-            now,
-            retentionDays: RETENTION_DAYS,
-            normalizationScope: 'same-provider-window',
-            externalConsumption: 'cannot_isolate',
-            ...(usage ? { hostletUsage: usage.summary } : {}),
-            samples: sampleStore.stats(now),
-            schedule,
-            accounts: rows,
-          };
-        },
-      }));
-
-      let scheduleService: Services['schedule'] | null = null;
-      let disposeSchedule: Disposer | null = null;
-      const syncSchedule = () => {
-        if (!ctx.runtime.has('schedule')) {
-          scheduleService = null;
-          disposeSchedule = null;
-          return;
-        }
-        const svc = ctx.get('schedule');
-        if (svc === scheduleService) return;
-        void disposeSchedule?.();
-        disposeSchedule = svc.register({
-          key: 'keys.quota_sample',
-          when: { kind: 'every', minutes: 10 },
-          op: 'keys.quota_sample',
-          args: {},
-          about: '定时采样各账号额度',
-          ref: address.page('ops'),
-        }, 'plugin:keys');
-        scheduleService = svc;
-      };
-      syncSchedule();
-      ctx.hook('host.ready', syncSchedule);
-      ctx.on('plugin.changed', ({ name }) => { if (name === 'schedule') syncSchedule(); });
-      ctx.effect(() => { void disposeSchedule?.(); });
-
       // Trying a key: the models its endpoint answers with.
       ctx.effect(entry.op({
         name: 'keys.models', about: '向密钥的服务查询可用模型。',

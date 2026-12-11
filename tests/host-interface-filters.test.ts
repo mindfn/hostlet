@@ -137,9 +137,9 @@ test('members.list(includeQuota) returns enabled, busy and the cached quota snap
   host.members.save({ name: 'Quota B', handle: 'quota-b', adapter: 'quota-echo' });
   host.members.save({ name: 'Off', handle: 'off', adapter: 'echo', enabled: false });
 
-  await host.host.runtime.get('entry').invoke('keys.quota_sample', {});
-  const afterSample = quotaCalls.count;
-  assert.ok(afterSample > 0, 'the scheduled sample populated the snapshot');
+  await host.host.runtime.get('entry').invoke('members.adapter_quota', { name: 'quota-echo', member: a.id });
+  const afterProbe = quotaCalls.count;
+  assert.ok(afterProbe > 0, 'the direct query populated the snapshot');
 
   const listed = await get(host, '/api/members?includeQuota=true');
   assert.equal(listed.status, 200);
@@ -154,7 +154,7 @@ test('members.list(includeQuota) returns enabled, busy and the cached quota snap
   const off = listed.body.find((member: { handle: string }) => member.handle === 'off');
   assert.equal(off.enabled, false);
   assert.equal(off.quota.status, 'unknown');
-  assert.equal(quotaCalls.count, afterSample, 'reading the summary never pulls the adapters again');
+  assert.equal(quotaCalls.count, afterProbe, 'reading the summary never pulls the adapters again');
 
   const topic = host.topics.create({ title: 'Quota summary' });
   const tool = await hostletTool(host, topic.id, a.id);

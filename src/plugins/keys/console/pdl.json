@@ -304,141 +304,7 @@
           "type": "view",
           "id": "keys.credentials",
           "data": "@"
-        },
-        {
-          "type": "section",
-          "title": "t:keys.tableLabel",
-          "blocks": [
-            {
-              "type": "toolbar",
-              "items": [
-                {
-                  "type": "button",
-                  "icon": "refresh",
-                  "label": "t:keys.sampleNow",
-                  "act": "plugin:keys/sampleNow",
-                  "busy": "$.sampling"
-                }
-              ]
-            },
-            {
-              "type": "empty",
-              "text": "t:keys.loadingSamples",
-              "when": "$.burnLoading"
-            },
-            {
-              "type": "text",
-              "variant": "meta",
-              "text": "$.meta",
-              "when": "$.meta"
-            },
-            {
-              "type": "text",
-              "variant": "meta",
-              "text": "$.sampleMessage",
-              "when": "$.sampleMessage"
-            },
-            {
-              "type": "notice",
-              "tone": "warn",
-              "text": "$.burnError",
-              "when": "$.burnError",
-              "action": {
-                "type": "button",
-                "label": "t:keys.reload",
-                "act": "plugin:keys/readQuotas"
-              }
-            },
-            {
-              "type": "empty",
-              "text": "t:keys.emptySamples",
-              "when": "$.empty"
-            },
-            {
-              "type": "component",
-              "use": "dataTable",
-              "props": "$.rateTable",
-              "when": "$.rateTable"
-            }
-          ]
-        }
-      ]
-    },
-    "ops.quotaHistory": {
-      "vm": "plugin:keys/history",
-      "blocks": [
-        {
-          "type": "section",
-          "title": "t:keys.historyTitle",
-          "blocks": [
-            {
-              "type": "toolbar",
-              "items": [
-                {
-                  "type": "select",
-                  "id": "quota-history-account",
-                  "label": "t:keys.historyAccount",
-                  "prefix": { "t": "keys.historyFilterPrefix", "args": ["t:keys.historyAccount"] },
-                  "options": "$.accountOptions",
-                  "value": "$.account",
-                  "change": "plugin:keys/historyAccount",
-                  "disabled": "$.noAccount"
-                },
-                {
-                  "type": "select",
-                  "id": "quota-history-window",
-                  "label": "t:keys.historyWindow",
-                  "prefix": { "t": "keys.historyFilterPrefix", "args": ["t:keys.historyWindow"] },
-                  "options": "$.windowOptions",
-                  "value": "$.window",
-                  "change": "plugin:keys/historyWindow",
-                  "disabled": "$.noAccount"
-                },
-                {
-                  "type": "select",
-                  "id": "quota-range",
-                  "label": "t:keys.range",
-                  "prefix": { "t": "keys.historyFilterPrefix", "args": ["t:keys.range"] },
-                  "options": "$.rangeOptions",
-                  "value": "$.range",
-                  "change": "plugin:keys/range"
-                }
-              ]
-            },
-            {
-              "type": "text",
-              "variant": "meta",
-              "text": "$.source",
-              "when": "$.source"
-            },
-            {
-              "type": "empty",
-              "text": "t:keys.loadingSamples",
-              "when": "$.burnLoading"
-            },
-            {
-              "type": "notice",
-              "tone": "warn",
-              "text": "$.burnError",
-              "when": "$.burnError",
-              "action": {
-                "type": "button",
-                "label": "t:keys.reload",
-                "act": "plugin:keys/readHistory"
-              }
-            },
-            {
-              "type": "empty",
-              "text": "t:keys.chartEmpty",
-              "when": "$.empty"
-            },
-            {
-              "type": "component",
-              "use": "lineChart",
-              "props": "$.chart",
-              "when": "$.chart"
-            }
-          ]
+
         }
       ]
     }
@@ -491,22 +357,6 @@
           {
             "type": "view",
             "id": "ops.quotas"
-          }
-        ]
-      }
-    },
-    {
-      "id": "quota-history",
-      "anchor": "ops.panels.usage",
-      "at": "inside",
-      "priority": 20,
-      "node": {
-        "type": "box",
-        "note": "keys-quota-history",
-        "blocks": [
-          {
-            "type": "view",
-            "id": "ops.quotaHistory"
           }
         ]
       }
@@ -576,10 +426,10 @@
       "refreshQuota": "刷新额度",
       "quotaLabel": "账号额度",
       "quotaLoading": "正在读取账号额度",
-      "quotaUnsampled": "尚无额度快照，可手动刷新",
+      "quotaNoSnapshot": "尚无额度快照，可手动刷新",
       "quotaRetryAt": "{0} 后可重试",
       "quotaUnavailable": "当前接入方式未提供账号额度",
-      "quotaCachedAt": "最近成功采样 {0}",
+      "quotaCachedAt": "最近成功读取 {0}",
       "resetSoon": "即将重置",
       "resetLabel": "重置",
       "durDays": "{0} 天",
@@ -598,65 +448,9 @@
       "reload": "重新读取",
       "setTier": "订阅档位",
       "tierTitle": "订阅档位：{0}",
-      "tierHelp": "填写订阅档位说明；识别到 5x、20x 这类倍数时，用于同服务商同窗口的 1x 基准换算。留空清除。",
+      "tierHelp": "填写订阅档位说明，留空清除。",
       "tierSaved": "已保存订阅档位",
-      "tierCleared": "已清除订阅档位",
-      "historyTitle": "账号额度趋势",
-      "historyAccount": "账号",
-      "historyWindow": "额度窗口",
-      "historyFilterPrefix": "{0}\u00a0",
-      "allWindows": "全部窗口",
-      "loadingSamples": "正在读取额度采样",
-      "range": "时间范围",
-      "range24": "近 24 小时",
-      "range7": "近 7 天",
-      "range14": "近 14 天",
-      "sampleNow": "立即采样",
-      "emptySamples": "还没有额度采样记录。点击「立即采样」留下第一个点。",
-      "tableLabel": "额度消耗速度",
-      "colAccount": "账号 · 窗口",
-      "colSource": "客户端 · 接入方式",
-      "sourceLocal": "客户端本机登录",
-      "sourceManaged": "Hostlet 托管",
-      "sourceApiKey": "Hostlet API 密钥",
-      "sourceUnknown": "来源未记录",
-      "colCurrent": "当前",
-      "colH1": "近 1h",
-      "colH24": "近 24h",
-      "colNormalized": "1x 基准",
-      "colDeplete": "预计用完",
-      "colReset": "离重置",
-      "colSamples": "样本",
-      "depleted": "已用完",
-      "lessThanMinute": "< 1 分钟",
-      "minutesOnly": "{0} 分钟",
-      "hoursOnly": "{0} 小时",
-      "daysOnly": "{0} 天",
-      "daysHours": "{0} 天 {1} 时",
-      "depleteBeforeReset": "{0}·早于重置",
-      "noConsumption": "无消耗",
-      "insufficientSamples": "样本不足",
-      "awaitingSample": "重置后待采样",
-      "sampledAt": "采样时间：{0}",
-      "rateTip": "{0} 个样本 · 有效跨度 {1} 分钟",
-      "normalizedTip": "同服务商同窗口 1x 基准，仅用于同服务商同类窗口比较\n近 1h：{0}\n近 24h：{1}",
-      "depletesAt": "预计用完时间：{0}",
-      "beforeResetTip": "按当前速度会在窗口重置前用完。",
-      "resetsAt": "重置时间：{0}",
-      "samplesTip": "共 {0} 个样本 · 最近 {1}",
-      "range24Start": "24h 前",
-      "range24Mid": "12h 前",
-      "range7Start": "7 天前",
-      "range7Mid": "3.5 天前",
-      "range14Start": "14 天前",
-      "range14Mid": "7 天前",
-      "rangeNow": "现在",
-      "chartEmpty": "这个范围内没有额度百分比记录。",
-      "resetMark": "窗口重置",
-      "scheduleDisabled": "定时采样已停用。",
-      "scheduleMissing": "定时采样未登记：启用日程插件后每 10 分钟自动采样。",
-      "sampleDone": "已采样 {0} 个账号，写入 {1} 条记录。",
-      "samplePartial": "已采样 {0} 个账号，写入 {1} 条记录；{2} 个账号失败。"
+      "tierCleared": "已清除订阅档位"
     },
     "en": {
       "accounts": "Client accounts",
@@ -720,10 +514,10 @@
       "refreshQuota": "Refresh quota",
       "quotaLabel": "Account quota",
       "quotaLoading": "Loading account quota",
-      "quotaUnsampled": "No quota sample yet. Refresh to check.",
+      "quotaNoSnapshot": "No quota snapshot yet. Refresh to check.",
       "quotaRetryAt": "Retry after {0}",
       "quotaUnavailable": "Quota is not provided by this adapter",
-      "quotaCachedAt": "Last successful sample {0}",
+      "quotaCachedAt": "Last checked {0}",
       "resetSoon": "Resets soon",
       "resetLabel": "Reset",
       "durDays": "{0}d",
@@ -742,65 +536,9 @@
       "reload": "Reload",
       "setTier": "Subscription tier",
       "tierTitle": "Subscription tier: {0}",
-      "tierHelp": "Enter a subscription tier note. A multiplier such as 5x or 20x normalizes burn to a 1x baseline for the same provider and window. Leave blank to clear.",
+      "tierHelp": "Enter a subscription tier note. Leave blank to clear.",
       "tierSaved": "Subscription tier saved",
-      "tierCleared": "Subscription tier cleared",
-      "historyTitle": "Account quota trends",
-      "historyAccount": "Account",
-      "historyWindow": "Quota window",
-      "historyFilterPrefix": "{0}\u00a0",
-      "allWindows": "All windows",
-      "loadingSamples": "Loading quota samples",
-      "range": "Range",
-      "range24": "Last 24 hours",
-      "range7": "Last 7 days",
-      "range14": "Last 14 days",
-      "sampleNow": "Sample now",
-      "emptySamples": "No quota samples yet. Choose “Sample now” to record the first point.",
-      "tableLabel": "Quota burn rate",
-      "colAccount": "Account · window",
-      "colSource": "Client · credential source",
-      "sourceLocal": "Local client sign-in",
-      "sourceManaged": "Hostlet-managed account",
-      "sourceApiKey": "Hostlet API key",
-      "sourceUnknown": "Source not recorded",
-      "colCurrent": "Current",
-      "colH1": "1h",
-      "colH24": "24h",
-      "colNormalized": "1x baseline",
-      "colDeplete": "Depletes in",
-      "colReset": "Reset in",
-      "colSamples": "Samples",
-      "depleted": "Depleted",
-      "lessThanMinute": "< 1m",
-      "minutesOnly": "{0}m",
-      "hoursOnly": "{0}h",
-      "daysOnly": "{0}d",
-      "daysHours": "{0}d {1}h",
-      "depleteBeforeReset": "{0}·before reset",
-      "noConsumption": "No consumption",
-      "insufficientSamples": "Insufficient samples",
-      "awaitingSample": "Awaiting sample",
-      "sampledAt": "Sampled at {0}",
-      "rateTip": "{0} samples · effective span {1} minutes",
-      "normalizedTip": "Same-provider same-window 1x baseline; compare only like windows within one provider\n1h: {0}\n24h: {1}",
-      "depletesAt": "Estimated depletion at {0}",
-      "beforeResetTip": "At the current rate the window depletes before it resets.",
-      "resetsAt": "Resets at {0}",
-      "samplesTip": "{0} samples · latest {1}",
-      "range24Start": "24h ago",
-      "range24Mid": "12h ago",
-      "range7Start": "7d ago",
-      "range7Mid": "3.5d ago",
-      "range14Start": "14d ago",
-      "range14Mid": "7d ago",
-      "rangeNow": "Now",
-      "chartEmpty": "No quota percentages recorded in this range.",
-      "resetMark": "window reset",
-      "scheduleDisabled": "Scheduled sampling is disabled.",
-      "scheduleMissing": "Scheduled sampling is not registered. Enable the schedule plugin for automatic sampling every 10 minutes.",
-      "sampleDone": "Sampled {0} accounts and wrote {1} records.",
-      "samplePartial": "Sampled {0} accounts and wrote {1} records; {2} accounts failed."
+      "tierCleared": "Subscription tier cleared"
     }
   }
 }
