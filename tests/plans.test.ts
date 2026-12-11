@@ -479,8 +479,10 @@ test('members get public plan details by id with the same source and receipt vis
   const publicLink = '#' + address.message(home.id, publicReceipt.id);
   const scopedLink = '#' + address.message(home.id, receipt.id);
   const docLink = (resource: string) => '#' + address.topic(home.id) + '?source=' + encodeURIComponent(JSON.stringify({ resource }));
-  const publicEvidence = ['Build passed', '#' + address.topic(home.id), publicLink, docLink(topicPathResource(home.id, 'summary.md'))];
-  const scopedOrigins = [docLink(doc.resource), `[Review](${t.host.url}/api/topics/${home.id}/messages/${receipt.id})`];
+  const local = new URL(t.host.url);
+  local.hostname = 'localhost';
+  const publicEvidence = ['Build passed', '#' + address.topic(home.id), publicLink, docLink(topicPathResource(home.id, 'summary.md')), local.origin + '/' + publicLink];
+  const scopedOrigins = [docLink(doc.resource), `[Review](${t.host.url}/api/topics/${home.id}/messages/${receipt.id})`, local.origin + '/' + scopedLink];
   const checkId = plan.acceptance[0].id;
   assert.equal((await api(t, 'PATCH', path, { where: publicReceipt.id, check: { id: checkId, state: 'passed', evidence: [...publicEvidence, ...scopedOrigins] } })).status, 200);
   const scopedEvidence = ['Scoped result', '#' + address.topic(room.id), scopedLink, doc.resource];

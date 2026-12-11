@@ -835,9 +835,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         // Text and external links inherit their check's audience. Hostlet references also require access to the original.
         let target = /^\[[^\]]*\]\(<?([^>]+?)>?\)$/.exec(value)?.[1] ?? value;
         if (/^https?:\/\//i.test(target) || target.startsWith('/api/') || target.startsWith('/works/')) {
-          const url = URL.parse(target, entry.url);
+          const hostUrl = new URL(entry.url);
+          const url = URL.parse(target, hostUrl);
           if (!url) return false;
-          if (url.origin !== new URL(entry.url).origin) return true;
+          const localName = url.hostname === hostUrl.hostname || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+          if (!localName || url.protocol !== hostUrl.protocol || url.port !== hostUrl.port) return true;
           const [, , group, topicId, part, messageId] = url.pathname.split('/');
           if (group === 'topics' && topicId) {
             if (!readableTopic(topicId, viewer)) return false;
