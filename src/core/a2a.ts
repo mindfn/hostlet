@@ -95,6 +95,7 @@ type SavedTurnMeta = {
   retryAt?: number;
   modelMismatch?: string;
   delivered?: DeliveredFloor;
+  cutoff?: number;
   prior?: PriorBaseline;
   followUpOf?: string;
 };
@@ -176,7 +177,7 @@ export interface QueuedRetry extends RetryRequest {
 }
 type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: QueuedRetry; mode: 'replay' };
 type PriorAttempt = { turn: TurnRecord; reply: Message };
-type PreparedInput = { text: string; attachmentPaths?: string[] };
+type PreparedInput = { text: string; attachmentPaths?: string[]; cutoff?: number };
 type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
   turnId?: string; client?: string; read?: () => string[]; previous?: PriorAttempt; followUpOf?: string;
 };
@@ -316,6 +317,21 @@ export interface A2A extends HandoffConsumer {
   defer(topicId: string, memberId: string, messageIds: string[]): { deferred: string[]; remaining: number };
 }
 
+type FloorActivity = {
+  thread: string | null;
+  headSeq?: number;
+  authors: Sender[];
+  count: number;
+  from: number;
+  to: number;
+};
+
+type OtherFloorActivity = {
+  recent: boolean;
+  floors: FloorActivity[];
+  omitted?: { count: number; from: number };
+};
+
 export interface TurnInit {
   topicId: string;
   /** The turn this input is composed for. */
@@ -342,6 +358,8 @@ export interface TurnInit {
   earlier?: number;
   /** Messages since the member was last given the channel that are not handed over now: not addressed to it, and before the last few. */
   skipped?: { count: number; from: number; to: number };
+  /** Read-only public activity through this ordinary batch's frozen boundary. Call only when rendering it. */
+  otherFloorActivity?: (limit: number) => OtherFloorActivity | undefined;
   /** True when this input joins a turn that is already running. */
   append: boolean;
   /** System instruction before the messages being replayed. */
@@ -439,6 +457,7 @@ export const a2aPlugin: Plugin = {
     const sources = Symbol('input sources');
     const deferred = Symbol('deferred messages');
     const deliveredFloor = Symbol('delivered floor seq');
+    const activityCutoff = Symbol('activity scan cutoff');
     const stopReason = Symbol('stop reason');
     type TextMessage = { id: string | undefined; start: number; prefix?: string };
     type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
@@ -451,6 +470,7 @@ export const a2aPlugin: Plugin = {
       [sources]: Set<string>;
       [deferred]: Set<string>;
       [deliveredFloor]?: DeliveredFloor;
+      [activityCutoff]?: number;
       [stopReason]?: string;
     };
     const running = new Map<string, RunningTurn>();
@@ -572,6 +592,9 @@ export const a2aPlugin: Plugin = {
     const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
     const turnInput = db.prepare('SELECT input_text FROM a2a_turns WHERE topic_id = ? AND id = ?');
     const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
+    const latestActivityCutoff = db.prepare(`SELECT json_extract(trace, '$.cutoff') AS cutoff FROM a2a_turns
+      WHERE topic_id = ? AND member_id = ? AND status = 'completed' AND dispatched_at IS NOT NULL
+        AND json_extract(trace, '$.cutoff') IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1`);
     const replyModels = db.prepare(`
       SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
         json_extract(t.trace, '$.modelMismatch') AS model_mismatch
@@ -992,7 +1015,7 @@ export const a2aPlugin: Plugin = {
     };
     let deletionVersion = 0;
     /** A prompt assembled before a deletion may still be waiting for a hook or for the client to start. */
-    const prepareInput = (init: Omit<TurnInit, 'addressed'>, addressed: Message[]) => {
+    const prepareInput = (init: Omit<TurnInit, 'addressed' | 'otherFloorActivity'>, addressed: Message[], scanThrough?: number) => {
       const ids = new Set(addressed.map((m) => m.id));
       for (const m of [...init.messages, ...(init.recent ?? [])]) {
         ids.add(m.id);
@@ -1010,7 +1033,7 @@ export const a2aPlugin: Plugin = {
         while (version !== deletionVersion) {
           version = deletionVersion;
           const deleted = messages.deletedIds(ids);
-          if (deleted.size === deletedCount && init.recent === undefined) continue;
+          if (deleted.size === deletedCount && init.recent === undefined && input?.cutoff === undefined) continue;
           deletedCount = deleted.size;
           const visible = (m: Message) => !deleted.has(m.id);
           const delivered = addressed.filter(visible);
@@ -1019,9 +1042,15 @@ export const a2aPlugin: Plugin = {
             input = undefined;
             break;
           }
-          const text = await compose({ ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible), addressed: delivered.map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}) });
+          let cutoff: number | undefined;
+          const otherFloorActivity = trigger && scanThrough !== undefined ? (limit: number) => {
+            const activity = scanOtherFloors(init.topicId, init.member.id, trigger.thread, init.reply?.thread, scanThrough, limit);
+            if (activity) cutoff = scanThrough;
+            return activity;
+          } : undefined;
+          const text = await compose({ ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible), addressed: delivered.map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}), otherFloorActivity });
           const attachmentPaths = delivered.filter((m) => deliveryVisible(m, init.member.id)).flatMap((m) => m.attachments);
-          input = { text, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
+          input = { text, cutoff, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
         }
         return input;
       };
@@ -1127,8 +1156,39 @@ export const a2aPlugin: Plugin = {
       && m.parts.some((part) => part.type === 'reference' && part.dir === 'out')
       && !m.parts.some((part) => part.type === 'card' || part.type === 'excerpt'
         || (part.type === 'reference' && part.dir !== 'out') || (part.type === 'text' && part.text.trim()));
-    const isFilteredBystander = (m: Message, memberId: string) =>
-      !m.to.includes(memberId) && ((isOperationalNotice(m) && m.to.length > 0) || isPureOutgoingReceipt(m));
+    const isFilteredBystander = (m: Message, memberId: string, { includeConversationInputs = false } = {}) =>
+      !m.to.includes(memberId) && (isPureOutgoingReceipt(m) || (m.to.length > 0 && isOperationalNotice(m)
+        && !(includeConversationInputs && m.from.kind === 'member' && members.get(m.from.id)?.needsHandling)));
+
+    const scanOtherFloors = (topicId: string, memberId: string, inputThread: string | null, replyThread: string | undefined,
+      cutoff: number, limit: number): OtherFloorActivity | undefined => {
+      const previous = (latestActivityCutoff.get(topicId, memberId) as { cutoff: number } | undefined)?.cutoff;
+      if (previous !== undefined && previous >= cutoff) return;
+      // Without a confirmed scan, use one ordinary history page without claiming it is an exact delta.
+      const recent = previous === undefined;
+      const candidates = messages.after(topicId, previous ?? 0, memberId, cutoff, recent ? { latest: 50 } : undefined);
+      const groups = new Map<string | null, FloorActivity | null>();
+      for (const m of candidates) {
+        if (m.thread === inputThread || m.thread === replyThread || m.id === inputThread || m.id === replyThread
+          || m.to.includes(memberId) || isFilteredBystander(m, memberId, { includeConversationInputs: true })) continue;
+        const seq = m.seq!;
+        let group = groups.get(m.thread);
+        if (group === undefined) {
+          const head = m.thread ? messages.stored(m.thread) : undefined;
+          group = m.thread && (head?.seq == null || !visibleTo(head.visibility)) ? null
+            : { thread: m.thread, headSeq: head?.seq ?? undefined, authors: [], count: 0, from: seq, to: seq };
+          groups.set(m.thread, group);
+        }
+        if (!group) continue;
+        group.count++;
+        group.to = seq;
+        if (!group.authors.some(({ id, kind }) => id === m.from.id && kind === m.from.kind)) group.authors.push(m.from);
+      }
+      const ranked = [...groups.values()].filter((group) => group !== null).sort((a, b) => b.to - a.to);
+      const remaining = ranked.slice(limit);
+      const omitted = remaining.length ? { count: remaining.length, from: remaining.reduce((first, group) => Math.min(first, group.from), cutoff) } : undefined;
+      return { recent, floors: ranked.slice(0, limit), omitted };
+    };
     const backgroundChars = (m: Message) => [...withExcerpts(m, m.content)].length;
     const highestFloorSeq = (floor: string, given: readonly Message[]) => given.reduce((highest, m) =>
       m.seq !== null && (m.id === floor || m.thread === floor) ? Math.max(highest, m.seq) : highest, 0);
@@ -1331,6 +1391,7 @@ export const a2aPlugin: Plugin = {
             JSON.stringify(savedMetaOf(live, trace.parts, {
               read: trace.read,
               modelMismatch,
+              ...(outcome === 'completed' && live.dispatchedAt !== undefined ? { cutoff: live[activityCutoff] } : {}),
               ...(outcome === 'failed' && failure ? { failure } : {}),
               ...(outcome === 'failed' && validRetryAt(retryAt) ? { retryAt: validRetryAt(retryAt) } : {}),
             })), live.turnId);
@@ -1471,6 +1532,7 @@ export const a2aPlugin: Plugin = {
         await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
           const input = await ready(refreshed);
           if (!input) return;
+          live[activityCutoff] = input.cutoff;
           db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
           return adapterInput(live, input);
         }, adapter => { saveTurnClient.run(turnId, adapter); });
@@ -1562,6 +1624,7 @@ export const a2aPlugin: Plugin = {
       const opening = instances.opening(topicId, member.id);
       let depth: number;
       let options: OpenTurnOptions;
+      let scanThrough: number | undefined;
       let window: (sceneNeeded: boolean) => Pick<TurnInit, 'messages' | 'skipped'> & {
         batch: Message[]; before: number; floor: string | null; usedSlots: number; usedChars: number; openingHead?: Message; omitted?: Message[];
       };
@@ -1571,6 +1634,7 @@ export const a2aPlugin: Plugin = {
           || (first.thread === null && !opensFloor(first) && opensFloor(m)));
         const batch = split < 0 ? input : input.slice(0, split);
         const cutoff = split < 0 ? messages.lastSeq(topicId) : input[split]!.seq! - 1;
+        scanThrough = cutoff;
         const floor = first.thread;
         const progressSeq = floor === null ? cursorOf(topicId, member.id) : floorProgress(topicId, member.id, floor);
         const before = Math.min(progressSeq + 1, first.seq!);
@@ -1660,7 +1724,7 @@ export const a2aPlugin: Plugin = {
             if (seq > progress) preparedFloorDelivery.set(live, { floor: live.thread, seq });
           }
           prepare = prepareInput({ topicId, turnId: live.turnId, member, ...given, ...scene, opening: sceneNeeded, append: false, reply: { replyTo: live.replyTo, thread: live.thread, visibility: live[replyVisibility] },
-            ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}) }, batch);
+            ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}) }, batch, scanThrough);
           withScene = sceneNeeded;
         }
         return prepare(refreshed);
