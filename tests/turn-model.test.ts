@@ -107,6 +107,52 @@ test('Claude records the main model and uses only a configuration actually passe
   }
 });
 
+test('Claude settles on the real result after a resumed session\'s empty notification frame', async () => {
+  const t = await testHost();
+  try {
+    const topic = t.topics.create({ title: 'Claude notification prelude' }).id;
+    const clay = member(t, 'Clay', 'claude', command('claude', 'notification-prelude'));
+    const turn = await say(t, topic, clay);
+    assert.equal(turn.status, 'completed', turn.error ?? undefined);
+    assert.equal(turn.usage?.inputTokens, 12, 'the empty frame does not leave zero usage behind');
+    assert.equal(t.messages.page(topic).filter((message) => message.from.id === clay.id).at(-1)?.content, 'Fixture reply');
+
+    const quietTopic = t.topics.create({ title: 'Claude notification only' }).id;
+    const quiet = member(t, 'Quiet', 'claude', command('claude', 'notification-only'));
+    const empty = await say(t, quietTopic, quiet);
+    assert.equal(empty.status, 'failed');
+    assert.match(empty.error ?? '', /没有产出任何内容/, 'an empty turn is still reported as one that produced nothing');
+
+    // A message boundary alone (id with no text) is not an answer, so the replayed frame is still held.
+    const namedTopic = t.topics.create({ title: 'Claude empty message' }).id;
+    const named = member(t, 'Named', 'claude', command('claude', 'notification-empty-message'));
+    const namedTurn = await say(t, namedTopic, named);
+    assert.equal(namedTurn.status, 'completed', namedTurn.error ?? undefined);
+    assert.equal(t.messages.page(namedTopic).filter((message) => message.from.id === named.id).at(-1)?.content, 'Fixture reply');
+
+    // The answer is cut off after the replayed frame: partial text and the exit stay, it is not an empty turn.
+    const cutTopic = t.topics.create({ title: 'Claude partial exit' }).id;
+    const cut = member(t, 'Cut', 'claude', command('claude', 'notification-partial-exit'));
+    const cutTurn = await say(t, cutTopic, cut);
+    assert.equal(cutTurn.status, 'failed');
+    assert.match(cutTurn.error ?? '', /code 17/);
+    assert.match(cutTurn.error ?? '', /Fixture interrupted transport/);
+    assert.doesNotMatch(cutTurn.error ?? '', /没有产出任何内容/);
+    assert.equal(t.messages.page(cutTopic).filter((message) => message.from.id === cut.id).at(-1)?.content, 'Fixture partial');
+
+    // A real turn that answered nothing keeps its own usage; the replayed notification's zero does not win.
+    const silentTopic = t.topics.create({ title: 'Claude silent answer' }).id;
+    const silent = member(t, 'Silent', 'claude', command('claude', 'notification-empty-answer'));
+    const silentTurn = await say(t, silentTopic, silent);
+    assert.equal(silentTurn.status, 'failed');
+    assert.match(silentTurn.error ?? '', /没有产出任何内容/);
+    assert.deepEqual(silentTurn.usage && { inputTokens: silentTurn.usage.inputTokens, outputTokens: silentTurn.usage.outputTokens },
+      { inputTokens: 24, outputTokens: 6 });
+  } finally {
+    await t.close();
+  }
+});
+
 test('multiline response diagnostics are consumed and same-thread item evidence is preferred', () => {
   const observed = new ResponsesModels();
   const now = Date.now();
