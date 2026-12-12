@@ -592,7 +592,7 @@ test('a progress note in the floor does not settle intervening background', asyn
   await t.close();
 });
 
-test('a tail-only topic_read settles what it shows but does not cover the floor', async () => {
+test('a same-floor topic_read during a turn shows the late message but leaves it for its own delivery', async () => {
   const t = await testHost();
   t.config.set('settings', 'a2a.autoAllow', false);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
@@ -614,20 +614,20 @@ test('a tail-only topic_read settles what it shows but does not cover the floor'
   assert.equal(read.isError, false);
   assert.match(read.text, new RegExp(tailInput.id), 'the tail read returns the tail');
   assert.doesNotMatch(read.text, new RegExp(marker), 'the tail read does not reach the earlier background');
-  assert.equal(pending(tailInput.id), false, 'the addressed tail is settled by being shown');
+  assert.equal(pending(tailInput.id), true, 'reading the addressed tail does not claim it');
   assert.equal(pending(bg.id), false, 'unaddressed background is never pending');
 
   const card = cards.pending({ topicId })[0]!;
   const ask = card.parts[0] as { ask: string; rev: number };
   cards.answer(card.id, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
-  await until(() => turns().length === 1 && idleIn(t, topicId), 'the primary turn to finish');
-  send('Follow up after a partial history read', { replyTo: root.id });
-  await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up turn to finish');
+  await until(() => turns().length === 2 && idleIn(t, topicId), 'the unclaimed tail to open one more turn');
 
   const next = turns()[1]!.inputText;
+  assert.match(next, new RegExp(tailInput.id), 'the tail that was only read is handed over as a task');
   assert.match(next, new RegExp(marker), 'a short tail read does not advance floor progress over uncovered background');
-  assert.doesNotMatch(next, new RegExp(`#${tailInput.seq}（`), 'the settled tail is not handed over again as a task');
-  assert.equal(turns().length, 2, 'the settled tail does not open a turn of its own');
+  assert.equal(pending(tailInput.id), false, 'the turn that receives it settles it');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(turns().length, 2, 'reading it earlier costs exactly one extra turn, not a loop');
   await t.close();
 });
 
@@ -655,11 +655,11 @@ test('a continuous topic_read of the floor advances progress past covered backgr
   const card = cards.pending({ topicId })[0]!;
   const ask = card.parts[0] as { ask: string; rev: number };
   cards.answer(card.id, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
-  await until(() => turns().length === 1 && idleIn(t, topicId), 'the primary turn to finish');
+  await until(() => turns().length === 2 && idleIn(t, topicId), 'the primary turn and the read-but-unclaimed tail to finish');
   send('Follow up after a continuous read', { replyTo: root.id });
-  await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up turn to finish');
+  await until(() => turns().length === 3 && idleIn(t, topicId), 'the follow-up turn to finish');
 
-  const next = turns()[1]!.inputText;
+  const next = turns()[2]!.inputText;
   assert.doesNotMatch(next, new RegExp(marker), 'covered background is not repeated');
   assert.match(next, /Follow up after a continuous read/);
   await t.close();
@@ -854,11 +854,11 @@ test('a sealed replay that showed only the addressed tail does not cover the gap
   await t.instances.seal(topicId, ann.id);
   assert.equal(t.a2a.retry(topicId, initial.replyId, initial.id).mode, 'replay');
   (await decide('yes'))();
-  await until(() => turns().length === 2 && idleIn(t, topicId), 'the replay to finish');
-  send('Please continue\n!say done', { replyTo: head.id });
-  await until(() => turns().length === 3 && idleIn(t, topicId), 'the follow-up to finish');
+  await until(() => turns().length === 3 && idleIn(t, topicId), 'the replay and the read-but-unclaimed tail to finish');
 
-  assert.match(turns()[2]!.inputText, new RegExp(marker), 'the replay delivery of 1, 2, 4 did not cover the unread third message');
+  const later3 = turns().slice(1);
+  assert.ok(later3.some((turn) => turn.inputText.includes(tail.id)), 'the tail that was only read gets a delivery of its own');
+  assert.ok(later3.some((turn) => turn.inputText.includes(marker)), 'reading the tail did not cover the unread third message');
 
   const later = send('NEW_TOPIC_NOTE_AFTER_CATCH_UP', { targets: [], replyTo: head.id });
   send('Review the next week\n!say ok', { replyTo: head.id });

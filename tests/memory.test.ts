@@ -669,7 +669,7 @@ test('memory MCP results are bounded and link to current sources without advanci
   assert.ok(t.a2a.unread(child.id).some(({ messageId }) => messageId === asked.id), 'message_get from another topic is read-only');
   const childRpc = await mcp(t, child.id, ann);
   await childRpc('tools/call', { name: 'message_get', arguments: { ids: [asked.id] } });
-  assert.ok(!t.a2a.unread(child.id).some(({ messageId }) => messageId === asked.id), 'the same address via message_get in its own topic does mark it read');
+  assert.ok(t.a2a.unread(child.id).some(({ messageId }) => messageId === asked.id), 'message_get in its own topic does not claim it either');
 
   const file = (await memory.search('latekeyword')).hits[0]!;
   assert.equal(file.where.file, 'artifacts/案卷.md');

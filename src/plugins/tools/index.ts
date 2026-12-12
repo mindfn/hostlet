@@ -368,12 +368,11 @@ export function toolsPlugin(home: Home): Plugin {
         const scope = Array.isArray(m.visibility) ? `，仅 ${m.visibility.map((id) => nameOf({ kind: 'member', id })).join('、')} 可见` : '';
         return `#${m.seq}（${m.id}${m.thread ? `，在 ${m.thread} 那一楼里` : ''}${m.replyTo ? `，回复 ${m.replyTo}` : ''}${scope}）[${new Date(m.createdAt).toLocaleString()}] ${nameOf(m.from)}${referenceMark(m)}: ${withExcerpts(m, withFiles(m, topics.get(m.topicId)?.dir ?? '') + terminalNote(m))}`;
       };
-      const floorOf = (m: Message) => m.thread ?? ((m.threadable ?? m.from.kind === 'member') ? m.id : undefined);
       const core = (tool: Tool) => ctx.effect(tools.register('hostlet', { ...tool, plugin: 'tools' }));
 
       core({
         name: 'topic_read', eager: true,
-        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读到的消息里发给你的，只有属于当前楼（或当前没有回合）才算你读过。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
+        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读取只用来查阅，不会认领发给你的待办；要处理其中某条，用 post_message(replyTo) 回复它，否则它会在之后的回合交给你。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
         input: object({
           limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
           thread: { type: 'string', description: '只读指定楼（楼主消息编号 msg_…）' },
@@ -392,17 +391,13 @@ export function toolsPlugin(home: Home): Plugin {
             ...(thread !== undefined ? { thread } : {}),
             ...(after !== undefined ? { after } : before !== undefined ? { before } : {}),
           });
-          if (target === here) {
-            const live = a2a.live(here).find((turn) => turn.memberId === member.id);
-            for (const message of page) if (message.to.includes(member.id) && (!live || floorOf(message) === live.thread)) a2a.markRead(here, member.id, message.id);
-            if (thread !== undefined) a2a.markCovered(here, member.id, thread, page);
-          }
+          if (target === here && thread !== undefined) a2a.markCovered(here, member.id, thread, page);
           return page.map(line).join('\n\n') || '（没有消息）';
         },
       });
       core({
         name: 'message_get',
-        description: '按编号读消息的全文，一次可以读几条（任何主题的都行）。其他主题的消息只读、不消耗待读；当前主题里读了的每一条，只有属于当前楼（或当前没有回合）才算你读过。',
+        description: '按编号读消息的全文，一次可以读几条（任何主题的都行）。读取只用来查阅，不会认领发给你的待办；要处理其中某条，用 post_message(replyTo) 回复它，否则它会在之后的回合交给你。',
         input: object({ ids: { type: 'array', items: { type: 'string' } } }, ['ids']),
         run({ ids }: { ids: string[] }, { topicId, member }) {
           const history = messages.forMember(member.id);
@@ -410,8 +405,6 @@ export function toolsPlugin(home: Home): Plugin {
             const message = history.get(id, { includeDeleted: true });
             if (!message || message.seq === null) return `${id}：没有这条消息`;
             if (message.deletedAt !== undefined) return `${message.id}：这条消息已删除`;
-            const live = message.topicId === topicId ? a2a.live(topicId).find((turn) => turn.memberId === member.id) : undefined;
-            if (message.topicId === topicId && (!live || floorOf(message) === live.thread)) a2a.markRead(topicId, member.id, message.id);
             return line(message);
           }).join('\n\n');
         },

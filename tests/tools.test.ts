@@ -183,9 +183,9 @@ test('reading the topic through the tool settles what waited for the member to r
   assert.equal(t.a2a.unread(topic.id).length, 1, 'an invoke waits for pat');
   const client = await mcp(t, topic.id, pat.id);
   assert.match((await client.tool('hostlet', 'topic_read')).text, /看一下这个/);
-  assert.equal(t.a2a.unread(topic.id).length, 0, 'pat has read it: nothing waits');
-  await until(() => t.a2a.live(topic.id).length === 0, 'turn to end');
-  assert.equal(t.a2a.turns(topic.id).length, 1, 'no second turn was needed');
+  assert.equal(t.a2a.unread(topic.id).length, 1, 'reading it does not claim it: it still waits for pat');
+  await until(() => t.a2a.turns(topic.id).length === 2 && t.a2a.live(topic.id).length === 0, 'the waiting message to get its own turn');
+  assert.equal(t.a2a.unread(topic.id).length, 0, 'the turn that receives it settles it');
   await t.close();
 });
 
@@ -651,7 +651,7 @@ test('several messages can be read by id at once; what a person saw fail in the 
   const pat = await mcp(t, topic.id, p.id);
   const read = await pat.tool('hostlet', 'message_get', { ids: [one.message.id, two.message.id, 'msg_nope'] });
   assert.match(read.text, /@pat one[\s\S]*@pat two[\s\S]*msg_nope：没有这条消息/);
-  assert.deepEqual(t.a2a.unread(topic.id), [], 'each one read is read');
+  assert.equal(t.a2a.unread(topic.id).length, 2, 'reading by id does not claim them');
 
   // The log is a file whose path the member is told; there is no tool or route for reading it.
   const { paths } = JSON.parse((await pat.tool('hostlet', 'host_invoke', { name: 'host.status' })).text) as { paths: { hostLog: string } };
@@ -1137,7 +1137,7 @@ test('a member reads on from a position by itself, and what it is given that was
   assert.doesNotMatch(some.text, /#6（/);
   assert.equal(t.a2a.unread(topic.id).length, 1, 'reading elsewhere leaves what is for him unread');
   assert.match((await client.tool('hostlet', 'topic_read', { after: 6 })).text, /等你读/);
-  assert.equal(t.a2a.unread(topic.id).length, 0, 'handed to him by the tool: read');
+  assert.equal(t.a2a.unread(topic.id).length, 1, 'shown by the tool but not claimed');
   await until(() => t.a2a.live(topic.id).length === 0, 'the turn to end', 10_000);
   await t.close();
 });
@@ -1737,7 +1737,7 @@ test('registered MCP tools validate arguments against their schema instead of co
   const omittedArgs = await client.call('hostlet', 'tools/call', { name: 'topic_read' });
   assert.notEqual(omittedArgs.isError, true);
   assert.match(omittedArgs.content[0].text, new RegExp(waiting.id));
-  assert.equal(isUnread(), false, 'valid call with omitted arguments reads and settles unread messages');
+  assert.equal(isUnread(), true, 'a valid read shows unread messages without claiming them');
 
   // Registered SDK tool instances keep their `this` receiver and prototype getters.
   const label = await client.tool('sdk-fixture', 'label', {});
@@ -1819,8 +1819,7 @@ test('post_message follows the message it answers and unquoted hand-overs stop a
   assert.equal((await post(asBob!, { content: '@pat 接力补充', replyTo: firstForPat.id })).isError, false);
   assert.equal(turnOf(pat.id).read.length, 1, 'pat\'s client takes nothing during a turn: bob\'s messages wait');
   await asPat!.tool('hostlet', 'topic_read');
-  assert.equal(turnOf(pat.id).read.length, 3, 'until pat reads the channel by itself');
-  assert.equal((await post(asPat!, { content: '@ann 轮到你' })).isError, true, 'which makes its turn as deep as what it read');
+  assert.equal(turnOf(pat.id).read.length, 1, 'reading the channel shows them but does not take them into the turn');
 
   for (const message of cards.pending({ topicId: topic.id })) {
     const [card] = message.parts;
@@ -1828,7 +1827,7 @@ test('post_message follows the message it answers and unquoted hand-overs stop a
     cards.answer(message.id, 'owner', { ask: card.ask, rev: card.rev, picked: ['yes'] });
   }
   await until(() => t.a2a.live(topic.id).length === 0, 'the turns to end');
-  assert.ok(!t.history(topic.id).some((line) => /再看一下|轮到你/.test(line)), 'what was refused is not in the channel');
+  assert.ok(!t.history(topic.id).some((line) => /再看一下/.test(line)), 'what was refused is not in the channel');
   await t.close();
 });
 
