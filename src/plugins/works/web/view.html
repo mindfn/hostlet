@@ -189,6 +189,8 @@ async function annotationReference(id) {
 }
 const script = (src) => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('读不到 ' + src)); document.head.append(s); });
 let goPage, shownPage, media, showSource, mode, anchorRoot = stage, pdfLayer, waitForPdfLayer;
+/* Each loaded page is a separate media instance, so a page that follows another can tell a reload apart. */
+const mediaViewer = Date.now().toString(36) + Math.random().toString(36).slice(2);
 const mediaCommands = new Set();
 const standalone = window.parent === window;
 let canQuote = standalone;
@@ -800,6 +802,25 @@ async function showPdf(content) {
 }
 
 let mediaReady, sourceReady = false;
+/* A side-by-side page can drive this media to follow the other side. Commands that arrive
+   before the media element exists wait for it, so the first click on sync always counts. */
+const mediaWaiting = [];
+function mediaControl(command) {
+  if (!media) { mediaWaiting.push(command); return; }
+  if (command.report) {
+    mediaReady.then(() => mediaChanged('report', { report: command.report }));
+    return;
+  }
+  if (typeof command.muted === 'boolean') media.muted = command.muted;
+  (Number.isFinite(command.time) ? seek(command.time) : Promise.resolve()).then(() => mediaAct(command.event))
+    .catch((error) => { $('notice').textContent = error.message; });
+}
+if (!standalone) window.addEventListener('message', (event) => {
+  const command = event.data;
+  if (event.source !== window.parent || event.origin !== location.origin ||
+      command?.channel !== 'hostlet-frame/v1' || command.type !== 'media.control' || command.resource !== resource) return;
+  mediaControl(command);
+});
 async function renderViewer({ content, open: { renderer }, ...view }) {
   mdArticleState = null;
   $('title').textContent = view.title;
@@ -854,9 +875,13 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
     stage.append(media);
     for (const [name, action] of [['play', 'play'], ['pause', 'pause'], ['seeked', 'goto']]) {
       media.addEventListener(name, () => {
-        if (!mediaCommands.delete(action)) say(action, { time: media.currentTime });
+        if (mediaCommands.delete(action)) return;
+        say(action, { time: media.currentTime });
+        mediaChanged(action);
       });
     }
+    mediaReady.then((ready) => { if (ready) mediaChanged('ready'); });
+    for (const command of mediaWaiting.splice(0)) mediaControl(command);
   } else if (renderer === 'pdf') {
     await showPdf(content);
   } else if (renderer === 'docx') {
@@ -966,6 +991,22 @@ function documentRange(locator) {
   if (locator.view && locator.view !== mode) return null;
   if (!pdfLayer && !matchesPage(locator)) return null;
   return rangeFor(pdfLayer ? pdfLayer(locator.page ?? shownPage) : anchorRoot, locator);
+}
+function mediaChanged(event, fields) {
+  if (!standalone) window.parent.postMessage({
+    channel: 'hostlet-frame/v1', type: 'media.changed', resource, viewer: mediaViewer, event, time: media.currentTime, ...fields,
+  }, location.origin);
+}
+async function mediaAct(event) {
+  if (event === 'play' && media?.paused) {
+    mediaCommands.add('play');
+    try { await media.play(); }
+    catch (error) { mediaCommands.delete('play'); throw error; }
+  }
+  if (event === 'pause' && media && !media.paused) {
+    mediaCommands.add('pause');
+    media.pause();
+  }
 }
 async function seek(time) {
   if (!media || !Number.isFinite(time) || time < 0 || !await mediaReady) return false;
@@ -1110,15 +1151,7 @@ if (sourceReady) {
         find(locator.text);
       }
     }
-    if (op.event === 'play' && media?.paused) {
-      mediaCommands.add('play');
-      try { await media.play(); }
-      catch (error) { mediaCommands.delete('play'); throw error; }
-    }
-    if (op.event === 'pause' && media && !media.paused) {
-      mediaCommands.add('pause');
-      media.pause();
-    }
+    await mediaAct(op.event);
     $('notice').textContent = '执行 ' + op.event + (locationLabel(locator) ? ' · ' + locationLabel(locator) : '');
   };
   let commands = Promise.resolve();

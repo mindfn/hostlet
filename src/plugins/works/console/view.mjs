@@ -268,6 +268,7 @@ export default function (ui) {
     topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
     dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
     preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
+    filesLast: '', compare: '', compareBack: [], side: 'left', sync: false, syncOffset: 0, syncViewers: {},
   };
 
   function resetTopic(topicId) {
@@ -286,6 +287,8 @@ export default function (ui) {
     filesState.preview = previewState();
     filesState.filesPick = '';
     filesState.filesBack = [];
+    filesState.filesLast = '';
+    closeCompare();
     filesState.filesCleared = false;
     filesState.filesAutoDir = '';
     ui.tree.reset('hl-files');
@@ -413,7 +416,7 @@ export default function (ui) {
 
   function fileFrameKey(p, topic) { return 'file:' + topic + ':' + p + ':' + (filesState.fileVer[p] || 0); }
 
-  function fileModel(p, topic, canGoBack = false) {
+  function fileModel(p, topic, canGoBack = false, slot) {
     if (!p || topic !== ensureTopic()?.id) return null;
     fileRead(p, false);
     const f = filesState.files[p], path = f.path || parseKey(p).path, mode = filesState.mode[p] || 'render';
@@ -422,7 +425,8 @@ export default function (ui) {
     const preview = html && !viewer && mode === 'render' ? f.url : '';
     const text = !preview && !viewer && f.kind === 'text', image = !viewer && f.kind === 'image';
     return {
-      path, key: p, canGoBack, toolbar: canGoBack || !viewer,
+      path, key: p, canGoBack, toolbar: canGoBack || !viewer || !!slot,
+      side: slot?.side || 'left', canClose: !!slot, canSync: slot?.canSync, syncLabel: ui.tc(filesState.sync ? 'hl.files.syncOff' : 'hl.files.syncOn'),
       revealLabel: ui.tc(navigator.platform.startsWith('Mac') ? 'hl.files.revealMac' : 'hl.files.revealOther'),
       problem: f.problem || (!viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
       text: f.text || '', mode, canPreview: html && !viewer, preview,
@@ -472,15 +476,15 @@ export default function (ui) {
         return {
           name: e.name, path: e.path, editKey: 'file:' + e.path, selectStem: !e.dir, dir: e.dir, icon, size: detail,
           canRetain: writable && !!retention, retainLabel: ui.tc(retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
-          cur: !e.dir && (e.path === filesState.filesPick || e.resource && e.resource === filesState.filesPick),
-          hasActions: true, canEdit: writable && e.canEdit, canMkdir: writable && e.canMkdir,
+          cur: !e.dir && [filesState.filesPick, filesState.compare].some(function (pick) { return pick && (e.path === pick || e.resource === pick); }),
+          canCompare: !e.dir, hasActions: true, canEdit: writable && e.canEdit, canMkdir: writable && e.canMkdir,
         };
       });
     }
     return {
       problem: filesState.problem, tree,
-      picked: !!filesState.filesPick,
-      file: fileModel(filesState.filesPick, filesState.topic, filesState.filesBack.length > 0),
+      picked: !!filesState.filesPick, comparing: !!filesState.compare,
+      ...filePanes(),
     };
   };
 
@@ -488,12 +492,72 @@ export default function (ui) {
     return p != null && ui.hasView('file:' + p) ? fileModel(p, topic) : null;
   };
 
-  function pickFile(p, follow) {
-    if (follow) {
-      const previous = filesState.filesPick;
-      if (previous && previous !== p) filesState.filesBack.push(previous);
-    } else filesState.filesBack = [];
-    setFilesPick(p);
+  /* Files shows one document, or two side by side. Opening replaces the side last used.
+     The two sides always hold different originals, and a right side never stands without a left one. */
+  function filePanes() {
+    const topic = filesState.topic;
+    if (!filesState.compare) return { file: fileModel(filesState.filesPick, topic, backTarget('left') >= 0) };
+    if (filesState.sync && filesState.sync.join() !== sideFrameKeys().join()) stopSync();
+    const media = function (p) {
+      const actions = filesState.files[p]?.capabilities?.actions || [];
+      return ['play', 'pause', 'goto'].every(function (action) { return actions.includes(action); });
+    };
+    const canSync = media(filesState.filesPick) && media(filesState.compare);
+    return {
+      file: fileModel(filesState.filesPick, topic, backTarget('left') >= 0, { side: 'left', canSync }),
+      compare: fileModel(filesState.compare, topic, backTarget('right') >= 0, { side: 'right' }),
+    };
+  }
+  /* A tree path and a resource address can name the same original. */
+  function originalOf(key) {
+    if (!key || key.startsWith('res:')) return key;
+    const listed = filesState.dirs[treeParent(key)];
+    return filesState.files[key]?.resource || (Array.isArray(listed) && listed.find(function (e) { return e.path === key; })?.resource) || key;
+  }
+  function sameOriginal(a, b) { return !!a && !!b && originalOf(a) === originalOf(b); }
+  /* Each side keeps its browsing order. Going back lands on the latest entry the other side is not showing. */
+  function backTarget(side) {
+    const { pick, back } = slotOf(side), other = slotOf(side === 'right' ? 'left' : 'right').pick;
+    for (let i = back.length - 1; i >= 0; i--) if (!sameOriginal(back[i], other) && !sameOriginal(back[i], pick)) return i;
+    return -1;
+  }
+  function slotOf(side) {
+    return side === 'right' ? { pick: filesState.compare, back: filesState.compareBack } : { pick: filesState.filesPick, back: filesState.filesBack };
+  }
+  function stopSync() { filesState.sync = false; mediaAsk++; }
+  function closeCompare() {
+    filesState.compare = '';
+    filesState.compareBack = [];
+    filesState.side = 'left';
+    stopSync();
+  }
+  function showOn(side, p, back) {
+    if (side === 'right') {
+      filesState.compare = p;
+      filesState.compareBack = back;
+    } else {
+      filesState.filesBack = back;
+      setFilesPick(p);
+    }
+    filesState.side = side;
+    settleSides();
+  }
+  function settleSides() {
+    if (!filesState.compare) return;
+    if (!filesState.filesPick) {
+      const { compare, compareBack } = filesState;
+      closeCompare();
+      showOn('left', compare, compareBack);
+    } else if (sameOriginal(filesState.filesPick, filesState.compare)) closeCompare();
+  }
+
+  function pickFile(p, follow, side = filesState.compare ? filesState.side : 'left') {
+    const { pick, back } = slotOf(side), other = slotOf(side === 'right' ? 'left' : 'right').pick;
+    if (sameOriginal(p, other)) filesState.side = side === 'right' ? 'left' : 'right';
+    else if (p !== pick) {
+      stopSync();
+      showOn(side, p, follow && pick ? back.concat(pick) : follow ? back : []);
+    }
     filesState.filesCleared = false;
     ui.render();
   }
@@ -510,6 +574,7 @@ export default function (ui) {
       pickFile(p, false);
       return;
     }
+    if (ui.viewOpen(FILES_VIEW_ID)) p = [filesState.filesPick, filesState.compare].find(function (shown) { return sameOriginal(shown, p); }) || p;
     const file = await fileRead(p, !!refresh);
     if (!file || opening !== fileOpenTurn || ui.topic()?.id !== topic.id || ui.route().route !== 'chat' || current?.() === false) return;
     if (rendered) filesState.mode[p] = 'render';
@@ -519,16 +584,108 @@ export default function (ui) {
     else ui.panel.openTab(fileKey(p));
     return file;
   };
-  actions.hlFileBack = function () {
+  actions.hlFileBack = function (d) {
     fileOpenTurn++;
     cancelPreviewLocation();
-    setFilesPick(filesState.filesBack.pop());
+    const side = d?.side === 'right' ? 'right' : 'left', at = backTarget(side), back = slotOf(side).back;
+    if (at < 0) return;
+    stopSync();
+    showOn(side, back[at], back.slice(0, at));
     ui.render();
   };
+  actions.hlFileCompareClose = function (d) {
+    fileOpenTurn++;
+    if (d.side === 'left') setFilesPick('');
+    else closeCompare();
+    settleSides();
+    ui.render();
+  };
+  /* Sync starts from where both media actually are, asked fresh from each viewer. */
+  let mediaAsk = 0;
+  const mediaReports = new Map();
+  actions.hlFileSync = function () {
+    if (filesState.sync) { stopSync(); ui.render(); return; }
+    const ask = ++mediaAsk, frames = sideFrameKeys();
+    const report = function (side) {
+      return new Promise(function (resolve) {
+        mediaReports.set(side, resolve);
+        mediaControl(side, { report: ask });
+      });
+    };
+    return Promise.all([report('left'), report('right')]).then(function ([left, right]) {
+      if (ask !== mediaAsk || frames.join() !== sideFrameKeys().join()) return;
+      filesState.syncOffset = right.time - left.time;
+      filesState.syncViewers = { left: left.viewer, right: right.viewer };
+      filesState.sync = frames;
+      mediaControl('right', { muted: true });
+      ui.render();
+    });
+  };
+  /* Beside the file being read, or the one just closed when Files is too narrow to show the tree beside it. */
+  function openCompare(p) {
+    const left = filesState.filesPick || filesState.filesLast;
+    if (!left || sameOriginal(left, p)) return pickFile(left || p, false, 'left');
+    fileOpenTurn++;
+    cancelPreviewLocation();
+    stopSync();
+    if (left !== filesState.filesPick) showOn('left', left, []);
+    showOn('right', p, []);
+    fileRead(p, false);
+    ui.render();
+  }
+
+  /* Which side is in use: the side of the element or frame just used, or of the viewer that sent a link. */
+  function sideFrameKeys() {
+    return ['left', 'right'].map(function (side) { return fileFrameKey(slotOf(side).pick, filesState.topic); });
+  }
+  function sideFrame(side) {
+    const pick = slotOf(side).pick;
+    return pick && document.querySelector('iframe[data-frame-key="' + CSS.escape(fileFrameKey(pick, filesState.topic)) + '"]');
+  }
+  function sideOfWindow(source) {
+    return ['left', 'right'].find(function (side) { return sideFrame(side)?.contentWindow === source; });
+  }
+  function useSide(element) {
+    const section = filesState.compare && element?.closest?.('.vw-split-compare > section');
+    if (section) filesState.side = section.previousElementSibling ? 'right' : 'left';
+    return !!section;
+  }
+  document.addEventListener('pointerdown', function (event) {
+    if (!useSide(event.target)) useSide(document.activeElement);
+  }, { capture: true, signal: ui.signal });
+  window.addEventListener('blur', function () {
+    setTimeout(function () { useSide(document.activeElement); });
+  }, { signal: ui.signal });
+
+  function mediaControl(side, command) {
+    const resource = filesState.files[slotOf(side).pick]?.resource;
+    sideFrame(side)?.contentWindow?.postMessage({ channel: 'hostlet-frame/v1', type: 'media.control', resource, ...command }, location.origin);
+  }
+  window.addEventListener('message', function (event) {
+    const data = event.data;
+    if (event.origin !== location.origin || data?.channel !== 'hostlet-frame/v1' || !filesState.compare) return;
+    const side = sideOfWindow(event.source);
+    if (!side) return;
+    if (data.type === 'nav.open') filesState.side = side;
+    if (data.type !== 'media.changed') return;
+    if (data.event === 'report') {
+      if (data.report === mediaAsk) mediaReports.get(side)?.(data);
+      return;
+    }
+    if (!filesState.sync) return;
+    /* A reloaded viewer is a new page: it no longer follows, and is no longer muted. */
+    if (data.viewer !== filesState.syncViewers[side]) { stopSync(); ui.render(); return; }
+    if (data.event === 'ready') return;
+    const offset = side === 'left' ? filesState.syncOffset : -filesState.syncOffset;
+    mediaControl(side === 'left' ? 'right' : 'left', { event: data.event, time: Math.max(0, data.time + offset) });
+  }, { signal: ui.signal });
+
   actions.hlFilePickClose = function () {
     fileOpenTurn++;
     cancelPreviewLocation();
     filesState.filesBack = [];
+    filesState.filesLast = filesState.filesPick;
+    closeCompare();
     setFilesPick('');
     filesState.filesCleared = true;
     ui.render();
@@ -544,6 +701,7 @@ export default function (ui) {
     const row = Array.isArray(list) && list.find(function (one) { return one.path === d.k; });
     if (!current || !row) return;
     if (d.op === 'copy') return ui.copyText(row.fullPath, el);
+    if (d.op === 'compare') return openCompare(row.path);
     const base = '/api/topics/' + encodeURIComponent(current.id) + '/files', target = { root: parseKey(row.path).root, path: row.fullPath };
     if (d.op === 'retain') {
       return ui.request('PUT', base + '/retention', { resource: row.resource, on: !row.retention.retained }).catch(ui.fail);
@@ -640,6 +798,11 @@ export default function (ui) {
       delete filesState.locations[key];
     }
     filesState.filesBack = filesState.filesBack.map((key) => relocate(key) ?? key).filter(Boolean);
+    filesState.compareBack = filesState.compareBack.map((key) => relocate(key) ?? key).filter(Boolean);
+    filesState.filesLast = filesState.filesLast && (relocate(filesState.filesLast) ?? filesState.filesLast);
+    const nextCompare = filesState.compare && relocate(filesState.compare);
+    if (nextCompare) filesState.compare = nextCompare;
+    else if (nextCompare === '') closeCompare();
     const nextPick = relocate(filesState.filesResume || filesState.filesPick);
     if (nextPick !== undefined) {
       if (filesState.filesResume) {
@@ -647,6 +810,7 @@ export default function (ui) {
         ui.store.set(lastFileKey(current.id), nextPick);
       } else setFilesPick(nextPick);
     }
+    settleSides();
     const panelOpen = ui.panel.isOpen();
     for (const tab of ui.panel.tabs().filter(function (k) { return k.startsWith('file:'); })) {
       const next = relocate(tab.slice(5));

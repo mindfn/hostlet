@@ -3201,6 +3201,128 @@ test('Markdown keeps link labels and follows the host topic for absolute paths a
   ]);
 });
 
+test('Files shows a second document side by side, opens into the side last used and syncs media between sides', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    fixtureTopics([HL.topic]);
+    hlEffectiveMain = () => 'files';
+    render = () => {};
+    ENGINE_PARTS.tabVisible = () => [];
+    const opened = [];
+    ENGINE_PARTS.openTab = (_region, key) => opened.push(key);
+    const media = { capabilities: { actions: ['open', 'goto', 'play', 'pause'] }, kind: 'viewer', viewer: '/works/view.html' };
+    const windowListeners = {}, sent = [], frames = {};
+    window.addEventListener = (type, listener) => (windowListeners[type] ||= []).push(listener);
+    for (const side of ['a', 'b', 'c']) frames[side] = { contentWindow: { postMessage: (message) => sent.push([side, message]) } };
+    document.querySelector = (selector) => frames[['a', 'b', 'c'].find((side) => selector.replace(/[^a-z0-9]/gi, '').includes('artifacts' + side + 'mp4'))] || null;
+    const post = (side, data) => windowListeners.message.forEach((listener) => listener({ origin: location.origin,
+      source: frames[side].contentWindow, data: { channel: 'hostlet-frame/v1', ...data } }));
+    const viewers = { a: 'va', b: 'vb', c: 'vc' };
+    const ask = () => sent.filter(([, m]) => m.report).at(-1)[1].report;
+    const changed = (side, event, time, report) => post(side, { type: 'media.changed', viewer: viewers[side], event, time, report });
+    const entry = (name) => ({ name, path: 'artifacts/' + name, dir: false, resource: 'res:topic/top_here/artifacts/' + name });
+    hlFetch = async (_method, url) => {
+      if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
+      if (url.includes('/files?')) return ['a.mp4', 'b.mp4', 'c.mp4', 'd.md'].map(entry);
+      if (url.includes('/file?')) {
+        const query = new URLSearchParams(url.split('?')[1]);
+        const path = query.get('path') || query.get('resource').replace('res:topic/top_here/', '');
+        const resource = 'res:topic/top_here/' + path;
+        return path.endsWith('.mp4') ? { ...media, path, resource } : { path, resource, kind: 'text', text: '# D', renderer: 'markdown' };
+      }
+      return [];
+    };
+  `);
+  mountConsolePlugin(nav, 'works');
+  const state = (expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
+  const files = "VM['plugin:works/hlFiles']()";
+  const sides = () => state(`[${files}.file?.key, ${files}.compare?.key]`);
+  nav.run(`S.route = 'chat'; S.panel = 'chat'; A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true }); ${files};`);
+  await flushConsolePromises();
+  nav.run(`${files}; A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/a.mp4' })`);
+  assert.equal(nav.run(`${files}.comparing`), false, 'the file already on the left does not open twice');
+  nav.run(`A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' })`);
+  await flushConsolePromises();
+  assert.deepEqual(state(`[${files}.comparing, ${files}.file?.key, ${files}.compare?.key, ${files}.file.canSync, ${files}.compare.canClose]`),
+    [true, '0:artifacts/a.mp4', '0:artifacts/b.mp4', true, true]);
+
+  await nav.run("A['plugin:works/hlFileOpen']({ p: 'res:topic/top_here/artifacts/a.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/b.mp4'], 'a resource address names the same original as its tree path');
+
+  nav.run("post('a', { type: 'nav.open', href: '#chat-top_here' })");
+  await nav.run("A.fileOpen({ v: './artifacts/d.md' })");
+  assert.deepEqual(sides(), ['0:artifacts/d.md', '0:artifacts/b.mp4'], 'a link replaces the side whose viewer sent it');
+  nav.run("post('b', { type: 'nav.open', href: '#chat-top_here' })");
+  await nav.run("A.fileOpen({ v: './artifacts/c.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/d.md', '0:artifacts/c.mp4']);
+  nav.run(`A['plugin:works/hlFileBack']({ side: 'left' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/b.mp4', here: true }); A['plugin:works/hlFileBack']({ side: 'right' })`);
+  assert.deepEqual(sides(), ['0:artifacts/b.mp4', '0:artifacts/c.mp4'], 'going back skips the original already shown on the other side');
+  nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/c.mp4']);
+
+  nav.run("changed('a', 'pause', 2); changed('c', 'pause', 12); A['plugin:works/hlFileSync']()");
+  assert.deepEqual(state("sent.map(([side, m]) => [side, m.type, m.report === ask()])"), [['a', 'media.control', true], ['c', 'media.control', true]]);
+  nav.run("const first = ask(); sent.splice(0); changed('a', 'report', 2, first); changed('c', 'report', 12, first)");
+  await flushConsolePromises();
+  nav.run("changed('a', 'goto', 5)");
+  assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.resource, m.event, m.time, m.muted])"), [
+    ['c', 'res:topic/top_here/artifacts/c.mp4', null, null, true],
+    ['c', 'res:topic/top_here/artifacts/c.mp4', 'goto', 15, null],
+  ], 'sync mutes the right side, then the right follows with the offset both sides had');
+  nav.run("A['plugin:works/hlFileSync'](); A['plugin:works/hlFileSync'](); changed('a', 'report', 5, ask()); changed('c', 'report', 15, ask())");
+  await flushConsolePromises();
+  nav.run("sent.splice(0); changed('a', 'goto', 6)");
+  assert.deepEqual(state("sent.map(([side, m]) => [side, m.event, m.time])"), [['c', 'goto', 16]], 'turning sync off and on asks both sides where they are again');
+  nav.run("viewers.c = 'vc2'; sent.splice(0); changed('c', 'ready', 0); changed('a', 'goto', 7)");
+  assert.deepEqual(state(`[${files}.file.syncLabel, sent.length]`), ['同步播放', 0], 'a viewer reloaded from its own menu leaves sync');
+  nav.run("A['plugin:works/hlFileSync'](); changed('a', 'report', 7, ask()); changed('c', 'report', 0, ask())");
+  await flushConsolePromises();
+  assert.equal(state(`${files}.file.syncLabel`), '取消同步');
+  nav.run("A['plugin:works/hlFileReload']({ p: '0:artifacts/c.mp4' })");
+  assert.equal(state(`${files}.file.syncLabel`), '同步播放', 'reloading from Files leaves sync too');
+
+  nav.run("post('c', { type: 'nav.open', href: '#chat-top_here' })");
+  await nav.run("A['plugin:works/hlFileOpen']({ p: 'res:topic/top_here/artifacts/a.mp4', initialUrl: '/works/view.html?resource=a&locator=23' })");
+  assert.deepEqual(state(`[${files}.file.key, ${files}.file.viewer, ${files}.compare.key]`),
+    ['0:artifacts/a.mp4', '/works/view.html?resource=a&locator=23', '0:artifacts/c.mp4'], 'a location in an original already open goes to its own side at once');
+
+  nav.run("post('c', { type: 'nav.open', href: '#chat-top_here' })");
+  await nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/b.mp4' })");
+  nav.run("post('a', { type: 'nav.open', href: '#chat-top_here' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/c.mp4', here: true })");
+  assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.compare.canGoBack]`), ['0:artifacts/c.mp4', '0:artifacts/b.mp4', false],
+    'no back button when the only earlier file is shown on the other side');
+  nav.run("A['plugin:works/hlFileCompareClose']({ side: 'right' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true }); A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/c.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/c.mp4']);
+
+  nav.run(`S.route = 'chat'; const changedListener = PLUG_INDEX.get('works').events.find(([event]) => event === 'resource.changed')[1];
+    changedListener({ data: JSON.stringify({ kind: 'deleted', topicId: 'top_here', resource: 'res:topic/top_here/artifacts/a.mp4', entry: { path: '/t/artifacts/a.mp4' } }) })`);
+  assert.deepEqual(state(`[${files}.picked, ${files}.comparing, ${files}.file?.key]`), [true, false, '0:artifacts/c.mp4'], 'deleting the left original moves the right file over');
+  nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md', here: true })");
+  assert.equal(nav.run(`${files}.file?.key`), '0:artifacts/d.md', 'after a side goes away, the tree opens into the one that is left');
+  nav.run(files);
+  await flushConsolePromises();
+  nav.run(`${files}; A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/c.mp4' })`);
+  assert.deepEqual(sides(), ['0:artifacts/d.md', '0:artifacts/c.mp4']);
+  nav.run("A['plugin:works/hlFileCompareClose']({ side: 'left' })");
+  assert.deepEqual(state(`[${files}.comparing, ${files}.file?.key]`), [false, '0:artifacts/c.mp4'], 'closing the left keeps the right file');
+
+  nav.run("A['plugin:works/hlFilePickClose'](); A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/c.mp4', '0:artifacts/b.mp4'], 'when narrow Files went back to the tree, the file just closed comes back on the left');
+
+  nav.run("A['plugin:works/hlFileCompareClose']({ side: 'right' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true })");
+  await nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md' })");
+  await nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4' })");
+  nav.run("A['plugin:works/hlFileBack']({ side: 'left' })");
+  assert.deepEqual(state(`[${files}.file.key, ${files}.file.canGoBack]`), ['0:artifacts/d.md', true], 'a single side keeps its browsing order');
+  nav.run("A['plugin:works/hlFileBack']({ side: 'left' })");
+  assert.deepEqual(state(`[${files}.file.key, ${files}.file.canGoBack]`), ['0:artifacts/a.mp4', false]);
+
+  nav.run("A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' }); post('a', { type: 'document.source', resource: 'res:topic/top_here/artifacts/a.mp4' })");
+  nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md', here: true })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/d.md'], 'a viewer reporting itself on load does not choose the side');
+});
+
 test('file links and work rows follow Files and can return to the previous document', async () => {
   const nav = consoleNav(true);
   nav.run(`

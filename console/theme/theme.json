@@ -1079,7 +1079,11 @@
      "binaryNotice": "这是一个二进制文件（{0}），不显示内容。",
      "tree": "目录",
      "file": "正文",
-     "previousFile": "返回上一个文件"
+     "previousFile": "返回上一个文件",
+     "compareOpen": "在右侧并排打开",
+     "compareClose": "关闭这一侧",
+     "syncOn": "同步播放",
+     "syncOff": "取消同步"
     },
     "composer": {
      "label": "消息",
@@ -2643,7 +2647,11 @@
      "binaryNotice": "This is a binary file ({0}); preview is unavailable.",
      "tree": "Tree",
      "file": "File",
-     "previousFile": "Back to previous file"
+     "previousFile": "Back to previous file",
+     "compareOpen": "Open side by side",
+     "compareClose": "Close this side",
+     "syncOn": "Sync playback",
+     "syncOff": "Stop syncing"
     },
     "composer": {
      "label": "Message",
