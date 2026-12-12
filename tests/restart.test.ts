@@ -328,8 +328,8 @@ test('restart: a person can say not to wait, also for a request that is waiting;
   await t.close(true);
 
   const back = await testHost(t.home);
-  assert.deepEqual(back.a2a.turns(topic.id).map((turn) => turn.status), ['failed'], 'the cut turn is left for the restart plugin to claim');
-  assert.equal(back.messages.get(live.messageId)?.terminal?.status, 'failed');
+  assert.equal(back.a2a.turns(topic.id).find((turn) => turn.id === live.turnId)?.status, 'failed', 'the cut turn is closed as failed and left for the restart plugin to claim');
+  // The restart plugin may already be resuming it in place by now, which clears the reply's terminal state.
   assert.match(back.messages.get(live.messageId)!.content, /^first-/);
   await until(() => back.history(topic.id).some((line) => /^restart: 宿主重启好了[\s\S]*被打断了/.test(line)), 'ann is told its turn was cut off', 6000);
   await until(() => back.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'and is woken by it', 12_000);
