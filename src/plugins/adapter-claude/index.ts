@@ -341,8 +341,9 @@ function openingText(systemPrompt: string | undefined, mcpServers: McpServer[]):
  * What one `claude` process is started with. The topic's referenced directories are handed over with `--add-dir`,
  * since Claude Code otherwise only looks in its working directory. The host's own MCP servers are pre-approved, so
  * that a tool call is not a permission prompt nobody can answer; servers the owner added are left to the mode.
- * The owner can name more calls a member runs without being asked or checked (`allowedCommands`, Claude Code's own
- * permission rules), such as a step a review gate has already authorized.
+ * The owner can name more calls a member runs without being asked (`allowedCommands`, Claude Code's own permission
+ * rules), such as a step a review gate has already authorized. They go in as settings JSON (`permissions.allow`),
+ * never as arguments of their own, so a rule is only ever read as a rule, whatever it looks like.
  *
  * The host's opening is handed over on every turn, with a line naming the tools a session loads first. A CLI that
  * records the opening once (`freshPrompt`, see `takesFreshPrompt`) is told to render the one it is given; the
@@ -354,11 +355,9 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
   const permissionMode = typeof options.permissionMode === 'string' && options.permissionMode ? options.permissionMode : 'auto';
   const servers = Object.fromEntries(mcpServers.map((s) => [s.name, s.url ? { type: 'http', url: s.url, headers: s.headers ?? {} } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }]));
   const allowed = [...new Set(dirs ?? [])].filter((dir) => dir !== cwd && existsSync(dir));
-  const mayUse = [
-    ...mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`),
-    ...(Array.isArray(options.allowedCommands) ? options.allowedCommands : [])
-      .filter((rule): rule is string => typeof rule === 'string').map((rule) => rule.trim()).filter(Boolean),
-  ];
+  const mayUse = mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`);
+  const ownerRules = (Array.isArray(options.allowedCommands) ? options.allowedCommands : [])
+    .filter((rule): rule is string => typeof rule === 'string').map((rule) => rule.trim()).filter(Boolean);
   const opening = openingText(systemPrompt, mcpServers);
   return [
     '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
@@ -369,6 +368,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
     ...(mayUse.length ? ['--allowedTools', ...mayUse] : []),
     ...(opening && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
     ...(opening ? ['--append-system-prompt', opening] : []),
+    ...(ownerRules.length ? ['--settings', JSON.stringify({ permissions: { allow: ownerRules } })] : []),
     ...(Object.keys(servers).length ? ['--mcp-config', JSON.stringify({ mcpServers: servers })] : []),
   ];
 }
