@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { kimiFailure, kimiHome, watchKimiFailure } from '../src/plugins/adapter-kimi/failure.ts';
+import { kimiHome, watchKimiFailure } from '../src/plugins/adapter-kimi/failure.ts';
 
 const sessionId = 'session_9cdec242-aaea-46a4-ba28-5c49709481b5';
 const quotaMessage = "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota";
@@ -28,14 +28,14 @@ function kimiSession(t: TestContext) {
   return { env: { KIMI_CODE_HOME: home }, wire };
 }
 
-test('Kimi: a spent quota reported as end_turn is an account failure in Kimi\'s own words', async (t) => {
+test('Kimi: a spent quota reported as end_turn fails in Kimi\'s own words', async (t) => {
   const { env, wire } = kimiSession(t);
   const watch = watchKimiFailure();
   // A failure from an earlier turn is not this turn's.
   appendFileSync(wire, line(quotaEnded));
   const check = watch(sessionId, env)!;
   appendFileSync(wire, line({ type: 'turn.prompt', agentId: 'main', turnId: 1 }) + line({ ...quotaEnded, turnId: 1 }));
-  assert.deepEqual(await check(), { error: quotaMessage, failure: 'account' });
+  assert.deepEqual(await check(), quotaMessage);
 
   const next = watch(sessionId, env)!;
   appendFileSync(wire, line({ type: 'turn.ended', agentId: 'main', turnId: 2, reason: 'completed' }));
@@ -46,7 +46,7 @@ test('Kimi: the turn record lands after end_turn; without one the turn stands as
   const { env, wire } = kimiSession(t);
   const check = watchKimiFailure()(sessionId, env)!;
   setTimeout(() => appendFileSync(wire, line(quotaEnded)), 120);
-  assert.deepEqual(await check(), { error: quotaMessage, failure: 'account' });
+  assert.deepEqual(await check(), quotaMessage);
 
   const quiet = watchKimiFailure(100)(sessionId, env)!;
   assert.equal(await quiet(), undefined);
@@ -63,25 +63,13 @@ test('Kimi: the session record is found under the KIMI_CODE_HOME the process was
   const started = watch(sessionId, env)!;
   appendFileSync(wire, line(quotaEnded));
   assert.equal(await other(), undefined);
-  assert.deepEqual(await started(), { error: quotaMessage, failure: 'account' });
+  assert.deepEqual(await started(), quotaMessage);
 
   assert.equal(kimiHome({ KIMI_CODE_HOME: '/accounts/a/.kimi-code', HOME: '/home/lang' }), '/accounts/a/.kimi-code');
   assert.equal(kimiHome({ KIMI_CODE_HOME: undefined, HOME: '/home/lang' }), join('/home/lang', '.kimi-code'));
 });
 
-test('Kimi: failure records are classified by their code, name, status and wrapped cause', () => {
-  assert.equal(kimiFailure(quotaEnded.error), 'account');
-  assert.equal(kimiFailure({ code: 'compaction.failed', name: 'Error2', message: `APIProviderQuotaExhaustedError: ${quotaMessage}`,
-    cause: { code: 'provider.api_error', name: 'APIProviderQuotaExhaustedError', details: { statusCode: 429 } } }), 'account');
-  assert.equal(kimiFailure({ code: 'provider.api_error', name: 'APIStatusError', details: { statusCode: 429 } }), 'account');
-  assert.equal(kimiFailure({ code: 'provider.auth_error', name: 'APIStatusError', details: { statusCode: 403 } }), 'account');
-  assert.equal(kimiFailure({ code: 'provider.connection_error', name: 'APIConnectionError' }), 'network');
-  assert.equal(kimiFailure({ code: 'internal', name: 'OAuthConnectionError' }), 'network');
-  assert.equal(kimiFailure({ code: 'provider.api_error', name: 'APIStatusError', details: { statusCode: 503 } }), 'provider');
-  assert.equal(kimiFailure({ code: 'provider.api_error', name: 'ChatProviderError', message: 'Mixed JSON Schema enum or const types are not supported' }), undefined);
-});
-
-test('Kimi: an unclassified failed turn still fails with its own message', async (t) => {
+test('Kimi: any failed turn fails with Kimi\'s own message', async (t) => {
   const { env, wire } = kimiSession(t);
   const check = watchKimiFailure()(sessionId, env)!;
   const message = 'Mixed JSON Schema enum or const types are not supported by Kimi tool schemas.';

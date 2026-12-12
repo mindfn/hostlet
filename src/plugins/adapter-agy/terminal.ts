@@ -108,21 +108,6 @@ function loggedFailure(path: string, offset: number | undefined): string | undef
   return readLogTail(path, offset).split(/\r?\n/).map((line) => executorReport.exec(line)?.[1]).findLast(Boolean);
 }
 
-const resetsIn = /\bResets in\s+(?:(?<d>\d+)d)?(?:(?<h>\d+)h)?(?:(?<m>\d+)m)?(?:(?<s>\d+)s)?\b/i;
-
-/** Parse the structured resource-exhausted report's own reset duration. */
-export function parseAgyRetryAt(report: string, now = Date.now()): number | undefined {
-  const transport = transportError.exec(report);
-  if (!transport || transport[1] !== 'ResourceExhausted') return undefined;
-  const match = resetsIn.exec(report);
-  if (!match?.groups) return undefined;
-  const parts = ['d', 'h', 'm', 's'].map((key) => Number(match.groups![key] ?? 0));
-  if (parts.every((part) => part === 0)) return undefined;
-  const [d, h, m, s] = parts as [number, number, number, number];
-  const ms = (((d * 24 + h) * 60 + m) * 60 + s) * 1000;
-  return ms > 0 ? now + ms : undefined;
-}
-
 export function classifyAgyFailure(report: string): TurnFailure | undefined {
   if (/^failed to construct executor(?::|$)/.test(report)) return 'provider';
   const transport = transportError.exec(report);
@@ -215,8 +200,7 @@ export function watchAgyFailure(log: string, privateLog: boolean) {
       const report = loggedFailure(log, offset);
       if (!report) return 'Gemini 本轮执行失败';
       const failure = classifyAgyFailure(report);
-      const retryAt = failure === 'account' ? parseAgyRetryAt(report) : undefined;
-      return failure ? { error: report, failure, ...(retryAt !== undefined ? { retryAt } : {}) } : report;
+      return failure ? { error: report, failure } : report;
     };
   };
 }

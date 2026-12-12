@@ -1,8 +1,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { upstreamStatus, type WatchedFailure, type WatchFailure } from '@hostlet/adapter-kit';
-import type { TurnFailure } from 'hostlet/sdk';
+import type { WatchedFailure, WatchFailure } from '@hostlet/adapter-kit';
 
 /** How long a turn's own record may trail its `end_turn` before the turn is taken as it was reported. */
 const RECORD_WAIT_MS = 1000;
@@ -14,18 +13,7 @@ export function kimiHome(started: NodeJS.ProcessEnv): string {
   return env.KIMI_CODE_HOME || join(env.HOME || env.USERPROFILE || homedir(), '.kimi-code');
 }
 
-type KimiError = { code?: unknown; name?: unknown; message?: unknown; details?: { statusCode?: unknown }; cause?: KimiError };
-type TurnEnded = { type: 'turn.ended'; agentId?: unknown; reason?: unknown; error?: KimiError };
-
-/** A failed turn's record, as Kimi 2.8.1 writes it (`code`, `name`, `details.statusCode`, and the error it wraps in `cause`). */
-export function kimiFailure(error: KimiError | undefined): TurnFailure | undefined {
-  for (let at = error; at; at = at.cause) {
-    if (at.name === 'APIProviderQuotaExhaustedError' || at.details?.statusCode === 429 || at.code === 'provider.auth_error') return 'account';
-    if (at.code === 'provider.connection_error' || at.name === 'OAuthConnectionError') return 'network';
-    const status = upstreamStatus(at.details?.statusCode);
-    if (status) return status;
-  }
-}
+type TurnEnded = { type: 'turn.ended'; agentId?: unknown; reason?: unknown; error?: { message?: unknown } };
 
 function wireOf(home: string, sessionId: string): string | undefined {
   if (!/^[\w.-]+$/.test(sessionId) || sessionId.startsWith('.')) return;
@@ -82,9 +70,10 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
  * Kimi 2.8.1 reports a turn that failed upstream (a spent quota among them) as a plain `end_turn` over ACP, with no
- * error and nothing on stderr. Its session record keeps the error, in its own words (which window is spent, for a
- * limit): the turn's `turn.ended` in `<home>/sessions/<workspace>/<session>/agents/main/wire.jsonl`. That line is
- * written after `end_turn` is answered (measured 7-13 ms later), so the check waits for it.
+ * error and nothing on stderr. Its session record keeps the error in its own words (for a limit, which window is
+ * spent): the turn's `turn.ended` in `<home>/sessions/<workspace>/<session>/agents/main/wire.jsonl`. The turn fails
+ * with those words as they are. That line is written after `end_turn` is answered (measured 7-13 ms later), so the
+ * check waits for it.
  */
 export function watchKimiFailure(wait = RECORD_WAIT_MS): WatchFailure {
   const wires = new Map<string, string>();
@@ -106,9 +95,7 @@ export function watchKimiFailure(wait = RECORD_WAIT_MS): WatchFailure {
         ended = lastEnded(wire, offset);
       }
       if (ended?.reason !== 'failed') return;
-      const error = typeof ended.error?.message === 'string' && ended.error.message ? ended.error.message : 'Kimi 本轮执行失败';
-      const failure = kimiFailure(ended.error);
-      return failure ? { error, failure } : error;
+      return typeof ended.error?.message === 'string' && ended.error.message ? ended.error.message : 'Kimi 本轮执行失败';
     };
   };
 }

@@ -11,26 +11,15 @@ import { mention, testDirectory, testHost, until } from './helpers.ts';
 type Host = Awaited<ReturnType<typeof testHost>>;
 const script = fileURLToPath(new URL('./fake-codex-options.ts', import.meta.url));
 const ROUTING_FAILED = 'workspace routing discovery failed';
-const ROUTING_TIMEOUT = 'workspace routing discovery timed out';
 
-test('Codex classifies route discovery failures as a transient network failure', () => {
-  for (const message of [
-    ROUTING_FAILED,
-    ROUTING_TIMEOUT,
-    `Error running remote compact task: ${ROUTING_FAILED}`,
-  ]) {
-    assert.equal(codexFailure('other', message), 'network', message);
-    assert.equal(codexFailure({ other: {} }, message), 'network', message);
-    assert.equal(codexFailure(undefined, message), 'network', message);
-  }
-  assert.equal(codexFailure('other', 'stream closed before response.completed'), undefined);
-  assert.equal(codexFailure('other', undefined), undefined);
-  assert.equal(codexFailure(undefined, ROUTING_FAILED), 'network');
-  assert.equal(codexFailure('serverOverloaded', ROUTING_FAILED), 'provider');
-  assert.equal(codexFailure({ httpConnectionFailed: { httpStatusCode: 503 } }, ROUTING_FAILED), 'provider');
-  // The same failure can come back as the JSON-RPC message itself, with no `data.message`.
-  assert.equal(rpcFailure(new RpcFailure({ code: -32603, message: ROUTING_FAILED, data: { codexErrorInfo: 'other' } })), 'network');
-  assert.equal(rpcFailure(new RpcFailure({ code: -32603, message: 'something else', data: { codexErrorInfo: 'other' } })), undefined);
+test('Codex classifies only by its structured error info, never by the message text', () => {
+  assert.equal(codexFailure('other'), undefined);
+  assert.equal(codexFailure(undefined), undefined);
+  assert.equal(codexFailure({ other: {} }), undefined);
+  assert.equal(codexFailure('serverOverloaded'), 'provider');
+  assert.equal(codexFailure({ httpConnectionFailed: { httpStatusCode: 503 } }), 'provider');
+  assert.equal(codexFailure({ httpConnectionFailed: {} }), 'network');
+  assert.equal(rpcFailure(new RpcFailure({ code: -32603, message: ROUTING_FAILED, data: { codexErrorInfo: 'other' } })), undefined);
 });
 
 function fixture(t: TestContext, turnError: object) {
@@ -49,7 +38,7 @@ async function sendTurn(host: Host, topicId: string, member: Member) {
   return turns()[0]!;
 }
 
-test('a failed Codex turn reports the route discovery failure as network', async (t) => {
+test('a failed Codex turn keeps the route discovery message as its reason, unclassified', async (t) => {
   const client = fixture(t, { message: `Error running remote compact task: ${ROUTING_FAILED}`, codexErrorInfo: 'other' });
   const host = await testHost();
   t.after(() => host.close());
@@ -57,11 +46,11 @@ test('a failed Codex turn reports the route discovery failure as network', async
   const member = host.members.save({ name: 'Codex', handle: 'codex', adapter: 'codex', options: { command: client.command } });
   const turn = await sendTurn(host, topic.id, member);
   assert.equal(turn.status, 'failed');
-  assert.equal(turn.failure, 'network');
+  assert.equal(turn.failure, undefined);
   assert.match(turn.error ?? '', /workspace routing discovery failed/);
 });
 
-test('a Codex failure without the route discovery prose stays unclassified', async (t) => {
+test('a Codex failure with generic error info stays unclassified', async (t) => {
   const client = fixture(t, { message: 'the model returned an unexpected response', codexErrorInfo: 'other' });
   const host = await testHost();
   t.after(() => host.close());

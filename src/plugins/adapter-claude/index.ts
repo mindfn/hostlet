@@ -47,52 +47,6 @@ interface ClaudeOutput {
   retryAt?: number;
 }
 
-const claudeReset = /\bresets\s+(?:(?<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+(?<day>\d{1,2})(?:,\s*|\s+at\s+|\s+))?(?<hour>\d{1,2})(?::(?<minute>\d{2}))?\s*(?<ampm>am|pm)\s*\((?<tz>[^)]+)\)/i;
-const monthIndex = (name: string) => ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'].indexOf(name.slice(0, 3).toLowerCase());
-const zoneFormat = (tz: string) => new Intl.DateTimeFormat('en-US', {
-  timeZone: tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23',
-});
-const zoneParts = (format: Intl.DateTimeFormat, ts: number) => {
-  const parts = Object.fromEntries(format.formatToParts(ts).filter(({ type }) => type !== 'literal').map(({ type, value }) => [type, Number(value)]));
-  return { year: parts.year!, month: parts.month!, day: parts.day!, hour: parts.hour!, minute: parts.minute!, second: parts.second! };
-};
-const wallUtc = ({ year, month, day, hour, minute, second = 0 }: ReturnType<typeof zoneParts>) => Date.UTC(year, month - 1, day, hour, minute, second);
-function zonedTimeUtc(format: Intl.DateTimeFormat, year: number, month: number, day: number, hour: number, minute: number): number | undefined {
-  const wanted = Date.UTC(year, month - 1, day, hour, minute, 0);
-  let ts = wanted;
-  for (let pass = 0; pass < 2; pass++) ts += wanted - wallUtc(zoneParts(format, ts));
-  const actual = zoneParts(format, ts);
-  return actual.year === year && actual.month === month && actual.day === day && actual.hour === hour && actual.minute === minute ? Math.trunc(ts) : undefined;
-}
-
-/** Parse Claude's own rate-limit diagnostic wall clock in its reported IANA zone. */
-export function parseClaudeResetTime(text: string, now = Date.now()): number | undefined {
-  const match = claudeReset.exec(text);
-  if (!match?.groups) return undefined;
-  const { month, day, hour: hourText, minute: minuteText, ampm, tz } = match.groups;
-  const rawHour = Number(hourText), minute = minuteText === undefined ? 0 : Number(minuteText);
-  if (rawHour < 1 || rawHour > 12 || minute < 0 || minute > 59) return undefined;
-  const hour = rawHour % 12 + (ampm!.toLowerCase() === 'pm' ? 12 : 0);
-  let format: Intl.DateTimeFormat;
-  try {
-    format = zoneFormat(tz!);
-    format.format(now);
-  } catch {
-    return undefined;
-  }
-  const today = zoneParts(format, now);
-  let year = today.year, monthNumber = month ? monthIndex(month) + 1 : today.month, dayNumber = day ? Number(day) : today.day;
-  if (dayNumber < 1 || dayNumber > 31 || (month && monthNumber < 1)) return undefined;
-  let ts = zonedTimeUtc(format, year, monthNumber, dayNumber, hour, minute);
-  if (month) {
-    if (ts === undefined || ts < now - 180 * 86_400_000) ts = zonedTimeUtc(format, year + 1, monthNumber, dayNumber, hour, minute);
-  } else if (ts !== undefined && ts <= now) {
-    const next = new Date(Date.UTC(year, monthNumber - 1, dayNumber + 1));
-    ts = zonedTimeUtc(format, next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), hour, minute);
-  }
-  return ts !== undefined && ts > now ? ts : undefined;
-}
-
 function claudeFailure(frame: { api_error?: unknown; api_error_status?: unknown; error?: unknown; startup_failure_reason?: unknown }): TurnFailure | undefined {
   if (frame.api_error === 'connection_failed' || frame.api_error === 'connection_timeout') return 'network';
   switch (frame.startup_failure_reason) {
@@ -248,7 +202,7 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
     const reason = line.result ?? (Array.isArray(line.errors) ? line.errors.join('\n') : line.subtype);
     const rateLimited = line.error === 'rate_limit' || state.rateLimited === true;
     const retryAt = failed && rateLimited
-      ? upstreamRetryAt(line, now) ?? state.retryAt ?? parseClaudeResetTime(String(reason ?? ''), now)
+      ? upstreamRetryAt(line, now) ?? state.retryAt
       : undefined;
     out.push({ type: 'turn_end', turn, outcome: failed ? 'failed' : 'completed',
       ...(failed ? { error: String(reason) } : {}), ...(failure ? { failure } : {}), ...(retryAt !== undefined ? { retryAt } : {}) });
