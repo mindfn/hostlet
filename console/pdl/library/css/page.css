@@ -82,6 +82,9 @@ body, [data-grid] > *, .chat > .stream, .chat > .composer-wrap, .vw-view[data-vi
 .field { display: flex; flex-wrap: wrap; gap: var(--field-gap); padding: var(--sp-s) var(--sp-m); align-items: start; }   /* 字段：名字一列 + 控件；放不下时控件自己换到下一行（按字段自己的宽度，不看在对话框还是工作台里） */
 .field > :last-child { flex: 9999 1 16em; min-width: 0; overflow-wrap: anywhere; }   /* 值的一列从不溢出：长的值（命令、路径、文件名）在列里换行；同排时吸收多余宽度保持标签列对齐 --span-3 */
 .field > label, .field > .label { flex: 1 0 var(--span-3); min-width: 0; max-width: 100%; padding-top: var(--sp-xs); text-wrap: pretty; }   /* 折行独占一行时铺满整宽，不再锁死 --span-3；两列换行时由 text-wrap: pretty 避免 ? 孤立落单 */
+/* 单个输入框和紧邻的操作共用一行。窄屏缩短输入框，操作仍在右侧。 */
+.field > :last-child:has(> input.input:first-child + .btn:last-child) { display: flex; align-items: center; gap: var(--sp-s); }
+.field > :last-child > input.input:first-child:has(+ .btn:last-child) { flex: 1; min-width: 0; }
 .field-stack > label, .field-stack > .label { flex-basis: 100%; padding-top: 0; }   /* 多行正文的名字单独占一行，不与正文抢宽度 */
 .field-stack > :last-child { flex-basis: 100%; }   /* 控件占满字段宽度 */
 .field-stack textarea { width: 100%; }

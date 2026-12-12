@@ -382,7 +382,7 @@ test('reloading an adapter lets a running turn finish, then retires the instance
   await t.host.runtime.reload('adapter-echo');
   assert.equal(t.instances.list().length, 1, 'the running instance is left alone while the adapter reloads');
   await until(() => t.messages.page(topic.id).at(-1)?.status === 'completed', 'the running turn to finish');
-  assert.match(t.messages.page(topic.id).at(-1)!.content, /Ann 收到：@ann slow work$/, 'the reply is complete, nothing of it lost');
+  assert.match(t.messages.page(topic.id).at(-1)!.content, /Ann 收到：@ann slow work  未展开 0 条。$/, 'the reply is complete, nothing of it lost');
   await until(() => t.instances.list().length === 0, 'the retired instance to stop once the turn ends');
   t.say(topic.id, '@ann again');
   await until(() => t.messages.page(topic.id).at(-1)!.content.startsWith('Ann 收到'), 'the reloaded adapter to answer');
@@ -765,7 +765,7 @@ test('sealing on request: the session is closed quietly and the next one opens w
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  t.say(topic.id, `${mention('ann')} hi`);
+  const first = t.say(topic.id, `${mention('ann')} hi`).message;
   await until(() => t.history(topic.id).length === 2, 'reply');
   const before = t.instances.session(topic.id, ann.id)!;
   const res = await fetch(`${t.host.url}/api/topics/${topic.id}/seal`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ memberId: ann.id }) });
@@ -777,10 +777,12 @@ test('sealing on request: the session is closed quietly and the next one opens w
   assert.match(told, /各主题中使用同一个成员身份/, 'the member works under one identity across topics');
   assert.doesNotMatch(told, /post_to_topic 写成交办/, 'self-handoff details belong in the tool description');
   assert.doesNotMatch(told, /\[续接/, 'the last session is not part of static session.init');
-  t.say(topic.id, `${mention('ann')} continue`);
-  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).length === 4, 'reply in the new session');
+  const background = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [], content: 'recent public note' }).message;
+  const question = t.say(topic.id, `${mention('ann')} continue`).message;
+  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).length === 5, 'reply in the new session');
   const nextInput = t.a2a.turns(topic.id).sort((x, y) => y.startedAt - x.startedAt)[0]!.inputText;
-  assert.match(nextInput, new RegExp(`^用户 在主线找你。\\n\\n\\[你所在的主题\\][\\s\\S]*\\[续接[\\s\\S]*会话 ${before}[\\s\\S]*\\n---\\n\\n@ann continue[\\s\\S]*\\[旁观背景：只需知道，不用回\\][\\s\\S]*hi`), 'the new session opens with who asks, the topic and the last session, then the new message, with recent context as background');
+  assert.match(nextInput, new RegExp(`^\\[本批 1 条给你\\] 默认回复会在用户 的 ${question.id} 下开楼。\\n\\n\\[你所在的主题\\][\\s\\S]*\\[续接[\\s\\S]*会话 ${before}[\\s\\S]*\\n---\\n\\n\\[给你的消息\\][\\s\\S]*@ann continue[\\s\\S]*\\[旁观背景：只需知道，不用回\\][\\s\\S]*${background.id}.*recent public note`));
+  assert.ok(!nextInput.includes(first.id), 'a new session keeps the last scan and does not repeat the previous addressed input');
   assert.doesNotMatch(nextInput, /最近聊了什么/);
   assert.notEqual(t.instances.session(topic.id, ann.id), before);
   await t.close();
@@ -2287,7 +2289,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
     const configRes = (await (await fetch(`${t.host.url}/api/config`)).json()) as { groups: { scope: string; fields: { key: string }[] }[] };
     const coreKeys = new Set([
       'plugins.disabled', 'plugins.registries',
-      'a2a.recent', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
+      'a2a.inputBudget', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
       'a2a.autoAllow', 'instances.keepAlive', 'instances.idleMinutes', 'instances.max',
       'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars', 'topics.locateFollow',
       'owner.name', 'owner.handle',

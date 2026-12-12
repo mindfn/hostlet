@@ -29,12 +29,10 @@ export default function (ui) {
       return { type: 'button', label: a.label, icon: a.icon, iconOnly: !!a.icon, danger: a.danger, disabled: busy,
         act: ui.key('hlMemoryAct'), args: { engine: m.engineId, group: group, i: i } };
     });
-    const toggle = e?.toggle, canConfigure = !!(settingsShown(toggle) && e.configure);
+    const toggle = e?.toggle;
     const toggleControls = toggle && [
       { type: 'switch', label: toggle.label, value: toggle.on, disabled: busy || toggle.busy,
         act: ui.key('hlMemoryToggle'), args: { engine: m.engineId } },
-      ...(canConfigure ? [{ type: 'button', label: e.configure.label, icon: 'gear', iconOnly: true, disabled: busy,
-        act: ui.key('hlMemoryConfigure'), args: { engine: m.engineId } }] : []),
       ...(settingsShown(toggle) ? buttons('whenDisabled') : []),
     ];
     const counts = m?.counts, states = { syncing: t('syncSyncing'), ready: t('syncReady'), error: t('syncError') };
@@ -46,7 +44,7 @@ export default function (ui) {
       return { key: x.id, title: x.title || ui.line(x.text, 120), text: x.text,
         sub: [x.path, x.who === x.where.file ? '' : x.who, ui.formatTime(x.createdAt), x.where.label].filter(Boolean).join(' · '),
         score: x.score == null ? '' : Math.round(x.score * 100) + '%',
-        url: x.where.url === '#memory' ? '' : x.where.url, file: x.where.file || '' };
+        url: x.where.url === '#memory' ? '' : x.where.url };
     });
     const notes = m?.notes.filter(function (x) { return !x.topicId || ui.topicRef(x.topicId); }).map(function (x) {
       return { key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: !x.archived,
@@ -68,7 +66,7 @@ export default function (ui) {
       loaded: !!m, engineId: unavailable ? '' : selected?.id || '', activeEngine: m?.engineId,
       chooseEngine: m?.engines.length > 1, singleEngine: m?.engines.length === 1, engineForm: engineForm,
       saveFallback: unavailable && m?.engines.length === 1, bookmarkNotice: bookmarkNotice(m), enginePanel: m?.panel,
-      engines: engines,
+      panelInput: { engine: e, busy, sync: m?.sync }, engines: engines,
       counts: countsText, sync: m ? states[m.sync.state] : t('loading'), syncTone: m?.sync.state === 'error' ? 'danger' : m?.sync.state === 'syncing' ? 'warn' : '',
       fallback: unavailable && t('fallback', unavailable, selected.title),
       syncedAt: syncedAt, rebuiltAt: rebuiltAt,
@@ -126,34 +124,7 @@ export default function (ui) {
   actions.hlMemoryToggle = function (d) {
     const m = state.status, toggle = m?.engineId === d.engine && m.engine?.toggle;
     if (!toggle || toggle.busy) return;
-    const action = toggle.on ? toggle.disable : toggle.enable;
-    return action === 'configure' ? actions.hlMemoryConfigure(d) : runEngineAction(action);
-  };
-  actions.hlMemoryConfigure = function (d) {
-    const m = state.status;
-    if (m?.engineId !== d.engine || !settingsShown(m.engine?.toggle) || !m.engine.configure) return;
-    const configure = m.engine.configure;
-    return ui.request('GET', configure.previewPath).then(function (preview) {
-      if (!ui.shown('memory') || state.status.engineId !== d.engine || !settingsShown(state.status.engine?.toggle)) return;
-      const env = preview.environment;
-      const tools = [env.uv ? 'uv' : '', env.python3 ? 'python3' : ''].filter(Boolean).join(ui.lang() === 'en' ? ', ' : '、');
-      const selected = preview.models.find(function (option) { return option.current; });
-      const items = preview.models.map(function (option) {
-        return { v: option.id, title: option.id + (option.recommended ? t('recommended') : '') + (option.current ? t('current') : ''),
-          sub: [option.about, t('modelSpec', option.sizeGB, option.dimensions, option.contextTokens),
-            t('modelReq', option.memoryGB, option.diskGB), option.hint].join(' · ') };
-      });
-      items.push({ v: 'custom', title: t('customModel'), sub: preview.customHint });
-      const environment = [
-        ({ darwin: 'macOS', win32: 'Windows', linux: 'Linux' })[env.os] || env.os, env.arch,
-        t('envRam', env.memoryGB), t('envDisk', env.diskGB), tools || t('needPython'),
-      ].join(' · ');
-      ui.config.modelInstallDialog(engineDialog, { id: 'hl-mem-model', title: configure.title || configure.label,
-        ok: configure.submitLabel || t('save'), environment, items, selected: selected?.id || 'custom',
-        custom: { id: 'hl-mem-custom-model', value: selected ? '' : preview.model, placeholder: t('customPlaceholder') },
-        missing: t('errModelId'), install: chosen => ui.request('POST', configure.applyPath, { model: chosen, install: true }).then(readMemory)
-      });
-    }).catch(ui.fail);
+    return runEngineAction(toggle.on ? toggle.disable : toggle.enable);
   };
   function hlMemoryFind(q) {
     state.submitted = q;
@@ -187,7 +158,7 @@ export default function (ui) {
   };
   actions.hlMemoryGo = function (d) {
     if (ui.route().panelWide) ui.setPanelWide(false);
-    return ui.go(d.url, d.file ? function () { ui.openFile('0:' + d.file); } : undefined);
+    return ui.go(d.url);
   };
   actions.hlMemoryNote = function (d = {}) {
     const note = d.id && state.status?.notes.find(function (x) { return x.id === d.id; });
@@ -245,6 +216,7 @@ export default function (ui) {
   return {
     models, actions, inputs, changes,
     events: { 'memory.changed': changed },
+    dispose() { dismissEngineDialog?.(); },
     update() {
       const shown = ui.shown('memory');
       if (shown && !visible) changed();

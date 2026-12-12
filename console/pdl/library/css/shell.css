@@ -56,4 +56,6 @@
 .edge-handle .ic { position: absolute; left: 50%; top: 50%; translate: -50% -50%; }
 .edge-handle--end { right: 0; border-radius: var(--r-m) 0 0 var(--r-m); }
 .edge-handle:hover, .edge-handle:focus-visible { width: calc(5 * var(--unit)); color: var(--accent); }
-@media (max-width: 960px) { .edge-handle { display: none; } }
+@media (max-width: 960px) {
+  .edge-handle.edge-handle--end { width: var(--ctl-xs); height: var(--g-mod); touch-action: pan-y pinch-zoom; }
+}

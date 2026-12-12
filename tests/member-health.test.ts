@@ -437,9 +437,9 @@ test('handoff with pause leaves no pause message on handed work and routes the r
   assert.equal(pauseMessage.threadable, false);
   assert.ok(pauseMessage.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${remainingTopic.id}/${remainingFloor.id}`));
   assert.match(pauseMessage.content, /plan_set/);
-  // Replying to a member-health notice stays on the main line rather than opening a floor under it.
+  // An explicit reply always follows the selected notice.
   const followUp = t.a2a.send({ topicId: remainingTopic.id, from: { kind: 'member', id: next.id }, content: '我来接手', replyTo: pauseMessage.id }).message;
-  assert.equal(followUp.thread, null);
+  assert.equal(followUp.thread, pauseMessage.id);
 });
 
 test('a stale handoff with pause cannot disable the member or cancel a queued retry', async (ctx) => {
@@ -509,8 +509,10 @@ test('pause handoffs split visibility so restricted sources stay restricted', as
     t.a2a.send({ topicId: topic.id, from: owner, content, targets: [ann.id], ...input }).message;
   const failed = async (source: { id: string }) => {
     const latest = () => t.a2a.turns(topic.id, { memberId: ann.id })[0];
-    await until(() => latest()?.status === 'failed' && t.messages.forMember(owner.id).get(latest()!.replyId)?.read.includes(source.id) === true,
+    await until(() => latest()?.status === 'failed' && latest()?.trace?.delivered.includes(source.id) === true,
       'the fixture failure for ' + source.id, 8000);
+    assert.deepEqual(t.messages.forMember(owner.id).get(latest()!.replyId)?.read, []);
+    assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some(({ messageId }) => messageId === source.id));
     return latest()!;
   };
   const floor = send('Public floor', { targets: [] });

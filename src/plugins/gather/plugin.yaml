@@ -1,3 +1,0 @@
-pluginId: gather
-name: 汇聚唤醒
-description: 等同楼交单的客户端收件人全部到终态，再向发起人发送一条汇总。

@@ -240,7 +240,7 @@ const timer = setInterval(() => {
   assert.match(result!.content, /后台任务结束.*退出码 0/);
   assert.match(result!.content, /输出（末尾部分）：\n```\njob-output/);
   assert.match(result!.content, /然后汇报/);
-  assert.deepEqual([result!.thread, result!.to, reply!.thread, reply!.replyTo], [null, [ann.id], null, result!.id]);
+  assert.deepEqual([result!.thread, result!.to, reply!.thread, reply!.replyTo, reply!.read], [null, [ann.id], null, null, [result!.id]]);
   await t.close();
 });
 
@@ -435,7 +435,7 @@ test('a member is told which topic it is in and can move it, write the summary a
   const top = t.topics.create({});
   // What a topic is reaches a member with the first turn of a new session, not with the session's opening text.
   const seed = t.messages.publish({ topicId: top.id, from: { kind: 'member', id: 'owner' }, content: '开始' });
-  const told = async () => (await t.host.runtime.serial('turn.init', { topicId: top.id, turnId: 'turn_tools_prompt', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], recent: [], earlier: 0, append: false })).join('\n\n');
+  const told = async () => (await t.host.runtime.serial('turn.init', { topicId: top.id, turnId: 'turn_tools_prompt', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false })).join('\n\n');
   const opening = (await t.host.runtime.serial('session.init', { topicId: top.id, member: ann })).join('\n');
   assert.ok(opening.includes(top.dir), 'the environment anchor states the current topic directory');
   assert.match(opening, /topic-tidy/);
@@ -593,7 +593,7 @@ test('a member hands itself off: its notes are kept, and its session starts over
   const staticInit = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
   assert.doesNotMatch(staticInit, /未完成：2024/, 'handoff notes are injected on opening turns rather than static session.init');
   const seed = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '继续' });
-  const openingTurn = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_tools_opening', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], recent: [], earlier: 0, append: false })).join('\n');
+  const openingTurn = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_tools_opening', member: ann, opening: true, trigger: seed, messages: [seed], addressed: [seed.id], append: false })).join('\n');
   assert.match(openingTurn, /未完成：2024/);
   await t.close();
 });
@@ -1861,7 +1861,11 @@ test('independent replies claim the addressed message while the turn keeps its d
   assert.deepEqual(replies.map(({ replyTo, read }) => [replyTo, read]), [[deep.id, [deep.id]], [deep.id, [deep.id]]]);
   assert.equal(t.messages.readBy(deep.id)?.id, replies[1]!.id);
   assert.deepEqual(live.read, [shallow.id]);
-  assert.deepEqual(t.messages.get(live.messageId)?.read, [shallow.id]);
+  assert.deepEqual(t.messages.get(live.messageId)?.read, []);
+  assert.deepEqual(live.unclaimed, [shallow.id]);
+  assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.read, [deep.id]);
+  const expected = replies.map(({ id, replyTo }) => ({ kind: 'post', messageId: id, replyTo }));
+  assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.replies, expected);
   assert.equal(live.depth, 1);
   const extra = await post('@bob 继续交接');
   assert.equal(extra.isError, true);
@@ -1876,6 +1880,7 @@ test('independent replies claim the addressed message while the turn keeps its d
   assert.deepEqual([tail.id, tail.content, tail.read, turn.depth], [live.messageId, '默认答复的正文', [shallow.id], 1]);
   assert.equal(t.messages.readBy(deep.id)?.id, replies[1]!.id);
   assert.equal(t.messages.readBy(shallow.id)?.id, tail.id);
+  assert.deepEqual(turn.trace?.replies, [...expected, { kind: 'default', messageId: tail.id, replyTo: shallow.id }]);
   await t.close();
 });
 
@@ -1968,7 +1973,7 @@ test('defer_message postpones an appended message until after the current turn w
   assert.equal(bad.isError, true);
   assert.match(bad.text, /触发消息/);
 
-  // Defer m2: removed from live.read, marked deferred in unread (in memory; no deferred_turn DB column).
+  // Defer m2: removed from live.read, marked deferred in unread and persisted in the attempt only.
   const cols = (t.host.runtime.get('store').db.prepare('PRAGMA table_info(a2a_addressed)').all() as { name: string }[]).map((r) => r.name);
   assert.ok(!cols.includes('deferred_turn'), 'a2a_addressed does not carry a deferred_turn column');
   const deferred = await client.tool('hostlet', 'defer_message', { ids: [m2.id] });
@@ -2011,9 +2016,10 @@ test('a main-line turn triggered by a system or plugin message does not absorb l
   await until(() => cards.pending({ topicId: topic.id }).length === 1, 'ann waiting on restart turn');
 
   const ownerMsg = t.say(topic.id, `${mention('ann')} 规划工作台的新需求\n!say 规划答复`).message;
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.deepEqual(t.a2a.live(topic.id)[0]!.read, [sysMsg.id], 'owner main-line message is not absorbed into the restart turn');
-  assert.deepEqual(t.a2a.unread(topic.id).map((u) => u.messageId), [ownerMsg.id]);
+  await until(() => t.a2a.live(topic.id)[0]?.delivered.includes(ownerMsg.id) === true, 'owner input appended');
+  assert.deepEqual(t.a2a.live(topic.id)[0]!.read, [sysMsg.id], 'the system response cannot settle the owner request');
+  assert.deepEqual(t.a2a.unread(topic.id), []);
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).map((u) => u.messageId), [sysMsg.id, ownerMsg.id]);
 
   const ask = cards.pending({ topicId: topic.id })[0]!.parts[0] as { ask: string; rev: number };
   cards.answer(t.a2a.live(topic.id)[0]!.messageId, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
@@ -2021,13 +2027,13 @@ test('a main-line turn triggered by a system or plugin message does not absorb l
 
   const replies = t.messages.page(topic.id).filter((m) => m.from.id === ann.id);
   assert.equal(replies.length, 2);
-  assert.deepEqual([replies[0]!.thread, replies[0]!.replyTo, replies[0]!.read], [null, sysMsg.id, [sysMsg.id]], 'reply to main-line system/plugin notice stays on main line without opening a floor under it');
+  assert.deepEqual([replies[0]!.thread, replies[0]!.replyTo, replies[0]!.read], [null, null, [sysMsg.id]], 'reply to main-line system/plugin notice stays on main line without opening a floor under it');
   assert.deepEqual([replies[1]!.thread, replies[1]!.replyTo, replies[1]!.read], [ownerMsg.id, ownerMsg.id, [ownerMsg.id]]);
 
   // An in-floor plugin notice still keeps replies inside its existing floor.
   t.config.set('settings', 'a2a.autoAllow', true);
   const inFloorNotice = notice.send({
-    topicId: topic.id, targets: [ann.id], thread: ownerMsg.id,
+    topicId: topic.id, targets: [ann.id], replyTo: ownerMsg.id,
     content: '楼内后台任务完成\n!say 楼内跟进',
   }).message;
   await until(() => t.a2a.turns(topic.id).length === 3 && idle(), 'in-floor plugin notice reply');

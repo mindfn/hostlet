@@ -276,13 +276,13 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
         }
         const source = job.replyTo
           ? triggerMessage(job.topicId, job.replyTo)
-          : job.fromThread && !job.thread ? undefined : triggerMessage(job.topicId, original ? original.replyTo : job.startedMessageId);
+          : job.fromThread && !job.thread ? undefined : triggerMessage(job.topicId, original?.replyTo ?? job.originMessageId ?? job.startedMessageId);
         // The source can be moved after launch. A replacement still belongs to the original floor.
         const replyTo = source && (!job.thread || source.thread === job.thread || source.id === job.thread) ? source.id : undefined;
         return a2a.send({
           from: notifier.sender, topicId: job.topicId, targets: [job.memberId],
-          ...(job.thread ? { thread: job.thread } : job.fromThread ? { fromThread: job.fromThread } : {}),
-          replyTo, quote: !!replyTo && !job.thread, content,
+          ...(!job.thread && job.fromThread ? { fromThread: job.fromThread } : {}),
+          replyTo: replyTo ?? job.thread, quote: !!replyTo && !job.thread, content,
         }).message.id;
       };
 
@@ -568,7 +568,8 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
               ? triggerMessage(topicId, explicitReplyTo)?.id
               : (!thread && fromThread ? undefined : triggerMessage(topicId, startedMessageId)?.id);
             const parts = !thread ? sourceFloorParts(topicId, fromThread) : [];
-            messages.publish({ topicId, from: notifier.sender, to: [], thread, threadable: false, replyTo, parts, content: cleanExternalText(content) }, (message) => {
+            messages.publish({ topicId, from: notifier.sender, to: [], threadable: false, replyTo: thread ? replyTo ?? thread : undefined,
+              parts: !thread && replyTo ? [...parts, { type: 'reference', dir: 'in', address: address.message(topicId, replyTo), title: topic.title }] : parts, content: cleanExternalText(content) }, (message) => {
               job.messageId = record.messageId = message.id;
               history.append(record);
               openJobs.set(job.id, open);

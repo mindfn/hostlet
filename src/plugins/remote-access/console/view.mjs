@@ -2,6 +2,13 @@ export default function (ui) {
   const t = ui.t;
   let status, list, pairing, visible = false, working = false;
   let expiry, poll, revision = 0;
+  let portDraft, domainDraft, keyDraft = '';
+  let domain, checked, checking = false, attempt = 0;
+  function resetCheck() {
+    attempt++;
+    checking = false;
+    checked = null;
+  }
 
   function clearPair() {
     clearTimeout(expiry);
@@ -15,6 +22,9 @@ export default function (ui) {
       const [next, devices] = await Promise.all([ui.request('GET', '/api/remote'), ui.request('GET', '/api/devices')]);
       if (reading !== revision || ui.signal.aborted) return;
       if (next.origin !== status?.origin || (list && devices.devices.some(d => !list.devices.some(old => old.id === d.id)))) clearPair();
+      if (next.port !== status?.port) portDraft = undefined;
+      if (domain == null) domain = next.channel?.hostname || '';
+      if (next.active) { domainDraft = undefined; resetCheck(); }
       status = next;
       list = devices;
       ui.render();
@@ -24,21 +34,55 @@ export default function (ui) {
       if (reading === revision && status?.channel?.kind === 'quick' && status.active) poll = setTimeout(refresh, 4000);
     }
   }
+  function isBusy() {
+    return !status || working || checking || status.busy;
+  }
+  // goField handles submission and cancellation but doesn't forward native input options.
+  function syncFields() {
+    const busy = isBusy();
+    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-host', 253]]) {
+      const input = document.getElementById(id);
+      if (!input) continue;
+      if (id === 'remote-key') {
+        input.type = 'password';
+        input.autocomplete = 'new-password';
+        // Device events can redraw a focused field. Keep the draft out of PDL and HTML.
+        if (keyDraft && input === document.activeElement && !input.value) input.value = keyDraft;
+      }
+      if (id === 'remote-port') input.inputMode = 'numeric';
+      input.maxLength = max;
+      input.disabled = busy;
+      const submit = input.parentElement.querySelector('button');
+      if (submit) submit.disabled = busy;
+    }
+  }
   function main() {
-    const active = status?.active;
-    const busy = working || status?.busy;
+    const busy = isBusy();
+    const active = !!status?.active;
+    const canCheck = !!status && !active;
     const code = pairing?.expiresAt > Date.now() ? pairing : null;
-    const channel = status?.channel;
+    const result = domainDraft == null ? checked : null;
+    const ready = result?.status === 'ready';
+    const login = result?.status === 'login' || result?.status === 'authorize';
+    const hint = ready ? ({ create: 'newTunnel', bind: 'retryDns', reuse: 'found' })[result.mode] : result?.status;
     return {
-      status: t(busy ? 'busy' : !active ? 'off' : status.origin ? 'on' : 'starting'),
-      ready: status && !busy, active: active && !busy, canStart: status && !active && !busy, saved: channel && !active && !busy,
-      quick: active && channel?.kind === 'quick', address: status?.origin,
-      dns: channel?.needsDns, id: channel?.id, error: status?.error,
-      gateway: status && '127.0.0.1:' + status.port,
-      protected: status?.protected, keyStatus: t(status?.protected ? 'keyOn' : 'keyOff'),
-      code: code?.code, qr: code?.qr,
-      scan: code && t('scan', status.origin, new Date(code.expiresAt).toLocaleTimeString()),
-      empty: list && !list.devices.length,
+      method: 'cloudflare',
+      methods: [
+        { v: 'cloudflare', label: 'Cloudflare' },
+        { v: 'lan', label: t('lan'), why: t('later') },
+        { v: 'server', label: t('server'), why: t('later') },
+      ],
+      busy, active, canCheck, domain: domainDraft ?? domain, ready, login,
+      port: portDraft ?? status?.port,
+      protected: status?.protected, keyLabel: t(status?.protected ? 'modify' : 'set'),
+      loginLabel: t(result?.status === 'authorize' ? 'grant' : 'signIn'),
+      startLabel: t(result?.mode === 'create' ? 'create' : 'reuse'),
+      hint: checking ? t('checking') : hint && t(hint),
+      status: t(!status || working || status.busy ? 'busy' : !active ? 'off' : status.origin ? 'on' : 'starting'),
+      quick: active && status.channel?.kind === 'quick', address: status?.origin,
+      error: status?.error,
+      code: code?.code, qr: code?.qr, pairLabel: t(code ? 'replace' : 'generate'),
+      scan: code && t('scan', code.url, new Date(code.expiresAt).toLocaleTimeString()),
       rows: (list?.devices || []).map(d => ({
         id: d.id, name: d.name + (list.current === d.id ? t('here') : ''),
         detail: t('lastSeen', new Date(d.lastSeenAt).toLocaleString()) + ' · ' + d.origin,
@@ -47,39 +91,92 @@ export default function (ui) {
   }
   async function channel(action, body) {
     if (working) return;
+    resetCheck();
     working = true;
     ui.drawSoon();
     try { await ui.request('POST', '/api/remote/' + action, body); }
     finally { working = false; await refresh(); }
   }
-  function choose(mode) {
-    const create = mode === 'create';
+  async function check({ v = domain } = {}) {
+    if (checking || working || status?.active) return;
+    domain = v;
+    domainDraft = undefined;
+    const current = ++attempt;
+    checked = null;
+    checking = true;
+    ui.drawSoon();
+    try {
+      const result = await ui.request('POST', '/api/remote/check', { hostname: domain.trim() });
+      if (current !== attempt || ui.signal.aborted) return;
+      checked = result;
+      domain = result.hostname;
+    } catch (error) {
+      if (current === attempt) ui.fail(error);
+    } finally {
+      if (current === attempt) { checking = false; ui.drawSoon(); }
+    }
+  }
+  function start() {
+    if (checked?.status !== 'ready' || working) return;
+    const result = checked;
+    const title = t(result.mode === 'create' ? 'create' : 'reuse');
+    const prompt = { create: 'confirmCreate', bind: 'confirmDns', reuse: 'confirmReuse' }[result.mode];
     ui.dialog({
-      title: t(mode), text: t(create ? 'confirmCreate' : 'confirmAdopt'), ok: t('start'),
-      fields: [{ id: 'remote-name', label: t(create ? 'name' : 'id'), mono: true, value: create ? '' : status?.channel?.id || '' },
-        { id: 'remote-host', label: t('domain'), mono: true, placeholder: 'host.example.org', value: status?.channel?.hostname || '' }],
-      on() {
-        return channel('start', { mode, [create ? 'name' : 'id']: ui.val('remote-name').trim(), hostname: ui.val('remote-host').trim() });
+      title, text: t(prompt, result.hostname),
+      ok: title, on() {
+        if (result === checked) return channel('start', { mode: result.mode, hostname: result.hostname });
       },
     });
   }
   async function login() {
     const result = await ui.request('POST', '/api/remote/login', {});
-    const title = t('login');
-    ui.dialog({ title, layout: 'viewport', commandTerminal: { path: result.path, title }, body: { type: 'view', id: 'ws.terminal' } });
+    if (!visible || ui.signal.aborted) return;
+    const title = t('loginTitle');
+    const command = { path: result.path, title, async onExit(frame) {
+      if (frame.code !== 0 || frame.signal || ui.dialogState()?.commandTerminal !== command || ui.signal.aborted) return;
+      ui.closeDialog();
+      await check();
+    } };
+    ui.dialog({ title, layout: 'viewport', commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
   }
-  function changeKey() {
-    ui.dialog({ title: t('key'), text: t('secretHelp'), ok: t('save'), body: { type: 'view', id: 'remote.secret' },
-      on() {
-        const key = ui.val('remote-key');
-        if (!key || !key.trim()) throw new Error(t('needKey'));
-        return saveKey(key);
-      } });
+  async function configure(method, path, body) {
+    if (working) return;
+    working = true;
+    ui.drawSoon();
+    try {
+      await ui.request(method, '/api/remote/' + path, body);
+      if (path === 'port') portDraft = undefined;
+      clearPair();
+      ui.toast(t('saved'));
+    } finally { working = false; await refresh(); }
   }
-  async function saveKey(accessKey) {
-    await ui.request('PUT', '/api/config', { scope: 'plugin:remote-access', updates: { accessKey } });
-    clearPair();
-    await refresh();
+  function cancelPort() {
+    portDraft = undefined;
+    const input = document.getElementById('remote-port');
+    if (input) input.value = status?.port ?? '';
+  }
+  function savePort({ v }) {
+    const port = Number(v);
+    if (!/^\d+$/.test(v) || port < 1 || port > 65535) return ui.fail(t('badPort'));
+    if (port === status?.port) return cancelPort();
+    const on = () => configure('PUT', 'port', { port });
+    if (!status?.active) return on().catch(ui.fail);
+    cancelPort();
+    ui.dialog({ title: t('port'), text: t('changePort'), ok: t('save'), on });
+  }
+  function cancelDomain(_, input) {
+    domainDraft = undefined;
+    input.value = domain ?? '';
+    if (checked) ui.drawSoon();
+  }
+  function cancelKey() {
+    keyDraft = '';
+    const input = document.getElementById('remote-key');
+    if (input) input.value = '';
+  }
+  function setKey({ v }) {
+    cancelKey();
+    return configure('PUT', 'key', { key: v }).catch(ui.fail);
   }
   async function pair() {
     if (working) return;
@@ -103,23 +200,35 @@ export default function (ui) {
   }
   function leave() {
     revision++;
+    resetCheck();
+    cancelKey();
+    domain = domainDraft = portDraft = undefined;
     clearTimeout(poll);
     clearPair();
     list = status = null;
   }
   return {
     models: { main },
+    inputs: {
+      port(e) { portDraft = e.target.value; },
+      key(e) { keyDraft = e.target.value; },
+      domain(e) {
+        domainDraft = e.target.value;
+        if (checked) ui.drawSoon();
+      },
+    },
     actions: {
-      login, refresh, pair, replace: pair, revoke, set: changeKey, modify: changeKey,
-      create: () => choose('create'), adopt: () => choose('adopt'),
-      resume: () => channel('start', { mode: 'resume' }),
+      login, refresh, pair, revoke, check, start, savePort, setKey,
+      cancelPort, cancelDomain, cancelKey,
+      clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
+      method: refresh,
       quick: () => ui.dialog({ title: t('quick'), text: t('quickHint'), ok: t('start'), on: () => channel('start', { mode: 'quick' }) }),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
-      clear: () => ui.dialog({ title: t('clear'), text: t('keyInfo'), ok: t('clear'), danger: true, on: () => saveKey(null) }),
     },
     events: { 'remote.changed': function (change) { if (pairing && change.pairingEnded === pairing.id) clearPair(); return refresh(); } },
     update() {
       const shown = ui.shown('remote-access');
+      if (shown) syncFields();
       if (shown === visible) return;
       visible = shown;
       if (shown) return refresh();

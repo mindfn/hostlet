@@ -85,7 +85,6 @@ export type OwnerWords = true | { binding?: string; event?: string; at?: number 
 export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility' | 'threadable'> & {
   targets?: string[];
   replyTo?: string;
-  thread?: string;
   fromThread?: string;
   attachments?: readonly PluginMemberAttachment[];
   parts?: Message['parts'];
@@ -445,9 +444,9 @@ export function membersPlugin(home: Home): Plugin {
         };
         return Object.freeze<PluginMember>({
           id, sender,
-          send({ topicId, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable, owner }) {
+          send({ topicId, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable, owner }) {
             checkOwner(owner);
-            const sent = plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable });
+            const sent = plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable });
             ownerSaid(owner, sent.message);
             return sent;
           },

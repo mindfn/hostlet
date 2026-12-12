@@ -1,0 +1,181 @@
+/** Part of delivery. A reply is either ordinary work for its addressee or a result of a request they are waiting on. */
+import type { Ctx } from '../runtime/runtime.ts';
+import type { TurnKernel } from './a2a-kernel.ts';
+import type { RunningTurn } from './a2a-types.ts';
+import type { Message } from './types.ts';
+import { HttpError } from './entry.ts';
+import { visibleInTurn, visibleTo } from './messages.ts';
+
+const labels = { replied: '已回复', silent: '静默', aborted: '异常中止', unavailable: '不可用' };
+type Outcome = keyof typeof labels;
+type Request = { source: string; topic: string; author: string };
+type Target = Request & {
+  member: string; state: 'pending' | Outcome; attempt: string | null; result: string | null;
+};
+
+export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
+  available(topic: string, member: string): boolean;
+  retrying(topic: string, member: string, reply: string): boolean;
+  wake(topic: string): Promise<void>;
+}) {
+  const { db } = ctx.get('store');
+  const messages = ctx.get('messages'), members = ctx.get('members'), topics = ctx.get('topics');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS a2a_waits (
+      source TEXT NOT NULL, topic TEXT NOT NULL, author TEXT NOT NULL, member TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'pending', attempt TEXT, result TEXT, receipt TEXT,
+      PRIMARY KEY (source, member)
+    );
+    CREATE INDEX IF NOT EXISTS a2a_waits_open ON a2a_waits(topic, member, author) WHERE receipt IS NULL;
+    CREATE INDEX IF NOT EXISTS a2a_waits_receipt ON a2a_waits(receipt) WHERE receipt IS NOT NULL;
+  `);
+  const add = db.prepare('INSERT INTO a2a_waits (source, topic, author, member) VALUES (?, ?, ?, ?)');
+  const open = db.prepare('SELECT DISTINCT topic FROM a2a_waits WHERE receipt IS NULL');
+  const requests = db.prepare('SELECT DISTINCT source, topic, author FROM a2a_waits WHERE topic = ? AND receipt IS NULL');
+  const targets = db.prepare('SELECT * FROM a2a_waits WHERE source = ? ORDER BY rowid');
+  const bySender = db.prepare('SELECT * FROM a2a_waits WHERE topic = ? AND member = ? AND author = ? AND receipt IS NULL');
+  const bind = db.prepare("UPDATE a2a_waits SET attempt = ? WHERE source = ? AND member = ? AND state = 'pending' AND result IS NULL");
+  const claim = db.prepare("UPDATE a2a_waits SET attempt = ?, result = ? WHERE source = ? AND member = ? AND state = 'pending'");
+  const finish = db.prepare("UPDATE a2a_waits SET state = ?, result = ? WHERE source = ? AND member = ? AND state = 'pending'");
+  const complete = db.prepare('UPDATE a2a_waits SET receipt = ? WHERE source = ? AND receipt IS NULL');
+  const results = db.prepare('SELECT * FROM a2a_waits WHERE receipt = ? AND author = ? ORDER BY rowid');
+  const drop = db.prepare('DELETE FROM a2a_waits WHERE source = ?');
+  const enqueue = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
+
+  function register(source: Message) {
+    const author = source.from.id;
+    if (source.to.includes(author)) throw new HttpError(400, '汇聚收件人不能包含发起人自己');
+    const clients = source.to.filter((member) => ops.available(source.topicId, member));
+    if (!clients.length) throw new HttpError(400, '汇聚至少需要一位可接话的客户端成员');
+    if (!visibleTo(source.visibility, author) || !floor(source, author)) throw new HttpError(400, '汇聚发起人须能查看交单及所在楼');
+    for (const member of clients) add.run(source.id, source.topicId, author, member);
+  }
+
+  function floor(source: Message, author: string) {
+    return source.thread ? messages.forMember(author).get(source.thread, { includeDeleted: true }) : source;
+  }
+
+  // No pending receipt is created for the requester. Unrelated mentions, even on this floor, are ordinary work.
+  const related = (message: Message, target: Target) => message.from.kind === 'member' && message.from.id === target.member
+    && (message.replyTo === target.source || message.read.includes(target.source) || message.id === target.result
+      || (message.status === 'failed' && message.turnId !== null && message.turnId === target.attempt));
+  const isResult = (message: Message, to: string) => message.from.kind === 'member'
+    && (bySender.all(message.topicId, message.from.id, to) as Target[]).some((t) => related(message, t));
+
+  function recordClaim(message: Message) {
+    if (message.turnId || !message.replyTo || !message.read.includes(message.replyTo) || message.from.kind !== 'member') return;
+    const live = kernel.liveSlot(message.topicId, message.from.id);
+    if (live && !live.followUpOf) claim.run(live.turnId, message.id, message.replyTo, live.memberId);
+  }
+
+  function settled(live: RunningTurn) {
+    if (live.followUpOf) return;
+    const returned = kernel.deferredOf(live);
+    for (const id of live.delivered) bind.run(returned.has(id) ? null : live.turnId, id, live.memberId);
+  }
+
+  function outcome(t: Target) {
+    if (!ops.available(t.topic, t.member)) return { state: 'unavailable' as const, result: null };
+    if (!t.attempt) return;
+    const turn = kernel.turns(t.topic, { turnId: t.attempt })[0];
+    if (!turn || turn.status === 'running') return;
+    if (t.result) return { state: 'replied' as const, result: t.result };
+    const live = kernel.liveSlot(t.topic, t.member);
+    if (turn.interrupted || live?.followUpOf === turn.id || live?.messageId === turn.replyId
+      || ops.retrying(t.topic, t.member, turn.replyId)) return;
+    if (turn.status === 'completed') {
+      const trace = turn.trace ?? turn.silent;
+      if (!trace?.read.includes(t.source)) return;
+      const output = trace.parts.some((part) => part.type === 'text' ? !!part.text.trim() : part.type !== 'thinking' && part.type !== 'tool');
+      const result = output && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;
+      return { state: result ? 'replied' as const : 'silent' as const, result };
+    }
+    const recovery = ctx.runtime.has('recovery') ? ctx.get('recovery') : undefined;
+    if (recovery?.waiting(turn.replyId, turn.id) && !recovery.gaveUp(turn.replyId, turn.id)) return;
+    return { state: 'aborted' as const, result: null };
+  }
+
+  function reconcile(request: Request) {
+    const { source, topic, author } = request;
+    const current = topics.get(topic);
+    const history = messages.forMember(author);
+    const original = history.get(source);
+    const head = original && floor(original, author);
+    const rows = targets.all(source) as Target[];
+    if (!original || !head || !current || current.deletedAt || current.archivedAt !== null || !ops.available(topic, author)) {
+      // Cancellation restores only actual, visible mentions. Replies sent to nobody stay informational.
+      ctx.get('store').tx(() => {
+        drop.run(source);
+        for (const m of history.range(topic, 0)) {
+          if (m.to.includes(author) && rows.some((t) => related(m, t)) && !isResult(m, author))
+            enqueue.run(topic, m.id, author, m.seq);
+        }
+      });
+      void ops.wake(topic);
+      return;
+    }
+    let pending = false;
+    for (const t of rows) {
+      if (t.state !== 'pending') continue;
+      const answer = outcome(t);
+      if (!answer) pending = true;
+      else finish.run(answer.state, answer.result, source, t.member);
+    }
+    if (pending) return;
+    const visibility = Array.isArray(head.visibility)
+      ? head.visibility.filter((id) => visibleTo(original.visibility, id)) : original.visibility;
+    messages.publish({
+      topicId: topic, from: { kind: 'system', id: 'a2a' }, replyTo: source,
+      content: '本次交单的收件人均已处理完。', to: [author], visibility,
+    }, (notice) => {
+      if (!complete.run(notice.id, source).changes) throw new Error('交单已经结清');
+      enqueue.run(topic, notice.id, author, notice.seq);
+    });
+    void ops.wake(topic);
+  }
+
+  // Resolve after turn.ended listeners have reserved cleanup or requested recovery.
+  const scheduled = new Set<string>();
+  function schedule(topic: string) {
+    if (scheduled.has(topic) || !ctx.runtime.ready) return;
+    scheduled.add(topic);
+    queueMicrotask(() => {
+      scheduled.delete(topic);
+      if (kernel.isStopped()) return;
+      for (const request of requests.all(topic) as Request[]) {
+        try { reconcile(request); }
+        catch (error) { ctx.runtime.onError('a2a.wait', error); }
+      }
+    });
+  }
+  const refresh = () => { for (const row of open.all()) schedule(row.topic as string); };
+  ctx.on('host.started', refresh);
+  ctx.on('turn.ended', ({ turn }) => schedule(turn.topicId));
+  ctx.on('recovery.gaveUp', ({ topicId }) => schedule(topicId));
+  ctx.on('message.deleted', ({ topicId, id }) => {
+    db.prepare('DELETE FROM a2a_waits WHERE receipt = ?').run(id);
+    schedule(topicId);
+  });
+  ctx.on('members.changed', refresh);
+  ctx.on('topic.updated', ({ topic, trashChanged }) => {
+    schedule(topic.id);
+    for (const id of trashChanged ?? []) schedule(id);
+  });
+  ctx.on('topic.purged', ({ topicIds }) => {
+    for (const id of topicIds) db.prepare('DELETE FROM a2a_waits WHERE topic = ?').run(id);
+  });
+
+  // Re-check visibility at dispatch and replay. Never persist the per-recipient details in the public message.
+  function input(message: Message, member: string) {
+    if (message.from.kind !== 'system') return message;
+    const rows = results.all(message.id, member) as Target[];
+    if (!rows.length) return message;
+    const lines = rows.map((t) => {
+      const m = t.result && messages.forMember(member).get(t.result);
+      const id = m && visibleInTurn(m.visibility, member, message.visibility) ? ' · ' + m.id : '';
+      return '- ' + (members.get(t.member)?.name ?? t.member) + '：' + labels[t.state as Outcome] + id;
+    });
+    return { ...message, content: [message.content, ...lines].join('\n') };
+  }
+  return { register, recordClaim, isResult, settled, input };
+}

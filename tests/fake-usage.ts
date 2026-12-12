@@ -1,3 +1,4 @@
+import { turnCommand } from './fixtures/turn-command.ts';
 import { createInterface } from 'node:readline';
 
 const client = process.argv[2]!;
@@ -57,7 +58,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       } else if (client === 'opencode') {
         end(id, { inputTokens: 21301, cachedReadTokens: 1792, outputTokens: 50, thoughtTokens: 120, totalTokens: 23263 });
       } else if (client === 'thought') {
-        const batch = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0].trimEnd();
+        const batch = turnCommand(params.prompt[0].text);
         if (batch.endsWith('!thought-only')) {
           end(id, { inputTokens: 10, outputTokens: 0, thoughtTokens: 60 });
         } else if (batch.endsWith('!thought-zero')) {
@@ -88,7 +89,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
         end(firstPrompt!, snapshot);
         firstPrompt = undefined;
       } else if (client === 'metadata') {
-        const batch = params.prompt[0].text.split(/\n\n\[(?:旁观背景|Background)/)[0];
+        const batch = turnCommand(params.prompt[0].text);
         const zero = batch.trimEnd().endsWith('!standard-zero');
         usage({
           used: 42, size: 2000, ...(zero ? { inputTokens: 0, cachedReadTokens: 0 } : {}),

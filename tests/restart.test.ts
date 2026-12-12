@@ -223,7 +223,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
   t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: 'Continue after the previous restart.', targets: [ann.id], threadable: false });
   const floor = t.a2a.send({ topicId: topic.id, from: owner, content: 'A different floor', targets: [], threadable: true }).message;
   const visibility = [owner.id, bob.id];
-  t.a2a.send({ topicId: topic.id, from: owner, content: 'A private turn in this floor', thread: floor.id, targets: [bob.id], visibility });
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'A private turn in this floor', replyTo: floor.id, targets: [bob.id], visibility });
   await until(() => t.a2a.live(topic.id).filter(({ parts }) => parts.some(({ type }) => type === 'tool')).length === 2, 'both Codex clients to start their native turn');
   const running = new Map(t.a2a.live(topic.id).map(({ memberId, turnId }) => [memberId, turnId]));
   assert.equal((await call('POST', { check: false })).body.now, false);
@@ -231,19 +231,20 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
 
   const instructions = () => t.messages.forMember(owner.id).page(topic.id).filter(({ content }) => content.startsWith('宿主要重启'));
   const records = () => t.a2a.turns(topic.id);
-  const read = ({ trace, silent }: ReturnType<typeof records>[number]) => (trace ?? silent)?.read ?? [];
+  const delivered = ({ trace, silent }: ReturnType<typeof records>[number]) => (trace ?? silent)?.delivered ?? [];
   await until(() => {
     const notices = instructions();
-    return notices.length === 2 && notices.every(({ id, to }) => records().some((attempt) => attempt.memberId === to[0] && read(attempt).includes(id)));
+    return notices.length === 2 && notices.every(({ id, to }) => records().some((attempt) => attempt.memberId === to[0] && delivered(attempt).includes(id)));
   }, 'both steers to be acknowledged in their own attempt', 8000);
   const notices = instructions();
   for (const { id, to, content } of notices) {
     assert.equal(to.length, 1);
     const attempt = records().find(({ id }) => id === running.get(to[0]!))!;
-    assert.ok(read(attempt).includes(id));
+    assert.ok(delivered(attempt).includes(id));
+    assert.deepEqual(attempt.trace?.read, []);
     assert.match(attempt.inputText, /— 追加 —/);
     assert.ok(attempt.inputText.includes(content.split('\n')[0]!));
-    assert.ok(notices.filter((notice) => notice.id !== id).every(({ id }) => !read(attempt).includes(id)));
+    assert.ok(notices.filter((notice) => notice.id !== id).every(({ id }) => !delivered(attempt).includes(id)));
   }
   assert.equal(notices.find(({ to }) => to[0] === ann.id)?.thread, null);
   const floorNotice = notices.find(({ to }) => to[0] === bob.id)!;
@@ -253,7 +254,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
 
   const held = await call('GET');
   assert.equal(held.body.waiting.holding, true);
-  const ordinary = t.a2a.send({ topicId: topic.id, from: owner, targets: [bob.id], thread: floor.id, content: 'Ordinary follow-up while held', visibility }).message;
+  const ordinary = t.a2a.send({ topicId: topic.id, from: owner, targets: [bob.id], replyTo: floor.id, content: 'Ordinary follow-up while held', visibility }).message;
   assert.ok(t.a2a.unread(topic.id).some(({ messageId }) => messageId === ordinary.id));
   assert.ok(records().every(({ inputText }) => !inputText.includes(ordinary.content)));
   assert.equal(t.a2a.live(topic.id).length, 2);

@@ -105,7 +105,7 @@ test('a message with a mention wakes that member; its reply enters the history',
   assert.deepEqual([saved.id, saved.content], [sent.message.id, '@ann hello']);
   await until(idle, 'turn to end');
   assert.ok(!t.a2a.turns(topic.id)[0]!.inputText.includes(MENTION_MARK));
-  assert.deepEqual(t.history(topic.id), ['user: @ann hello', 'ann: Ann 收到：@ann hello']);
+  assert.deepEqual(t.history(topic.id), ['user: @ann hello', 'ann: Ann 收到：@ann hello  未展开 0 条。']);
   await t.close();
 });
 
@@ -115,12 +115,12 @@ test('no mention follows the latest conversation or the configured default in a 
   t.config.set('settings', 'a2a.defaultMember', b.id);
   t.say(topic.id, 'now?');
   await until(idle, 'default member to reply');
-  assert.equal(t.history(topic.id).at(-1), 'bob: Bob 收到：now?');
+  assert.equal(t.history(topic.id).at(-1), 'bob: Bob 收到：now?  未展开 0 条。');
   t.say(topic.id, `${mention('ann')} you`);
   await until(idle, 'ann to reply');
-  t.say(topic.id, 'and again');
+  const again = t.say(topic.id, 'and again').message;
   await until(idle, 'last addressed to reply');
-  assert.equal(t.history(topic.id).at(-1), 'ann: Ann 收到：and again');
+  assert.equal(t.history(topic.id).at(-1), `ann: Ann 收到：用户 在主线找你。（replyTo=${again.id}）  and again  未展开 0 条。`);
   await t.close();
 });
 
@@ -456,7 +456,6 @@ test('a member can name three recipients in both a separate post and a completed
   const t = await testHost();
   const { a, b, p, topic, idle } = setup(t);
   const sender = t.members.save({ name: 'Sender', handle: 'sender', adapter: 'echo' });
-  t.config.set('settings', 'a2a.recent', 1);
   const post = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: sender.id }, content: '@pat @bob @ann @pat please check' });
   assert.deepEqual(post.targets, [p.id, b.id, a.id]);
   await until(idle, 'the members to answer the post');
@@ -604,9 +603,8 @@ test('several invokes for one member are covered by a single turn', async () => 
   await t.close();
 });
 
-test('waiting messages start consecutive batches on the main line and on each floor', async () => {
+test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own default turns', async () => {
   const t = await testHost();
-  // A member that can append may take later messages from the active floor while this test runs.
   const { p, topic, idle } = setup(t);
   const topicId = topic.id;
   const from = { kind: 'member', id: 'owner' } as const;
@@ -624,27 +622,34 @@ test('waiting messages start consecutive batches on the main line and on each fl
   const other = ask('第二楼的问题', secondFloor.id);
   const last = ask('回到第一楼的问题', firstFloor.id);
   t.a2a.hold(false);
-  assert.deepEqual(t.a2a.live(topicId)[0]!.read, [first.id, next.id]);
-  await until(idle, 'the queued batches to complete');
-
+  const live = t.a2a.live(topicId)[0]!;
+  const ordered = [first, next, main, more, other, last];
+  assert.deepEqual(live.delivered, ordered.map((m) => m.id));
+  assert.deepEqual(live.unclaimed, live.delivered);
+  assert.deepEqual(live.read, [first.id, next.id, last.id]);
+  await until(idle, 'the remaining floors to complete');
   const turns = t.a2a.turns(topicId).reverse();
   const replies = turns.map((turn) => t.messages.get(turn.replyId)!);
   assert.deepEqual(replies.map(({ thread, replyTo, read }) => [thread, replyTo, read]), [
-    [firstFloor.id, next.id, [first.id, next.id]], [main.id, main.id, [main.id, more.id]],
-    [secondFloor.id, other.id, [other.id]], [firstFloor.id, last.id, [last.id]],
+    [firstFloor.id, first.id, [first.id, next.id, last.id]], [main.id, main.id, [main.id, more.id]],
+    [secondFloor.id, other.id, [other.id]],
   ]);
-  assert.doesNotMatch(turns[0]!.inputText, /主线未读之前的旁观消息|主线的问题|主线待处理期间的旁观消息|第二楼的问题|回到第一楼的问题/, 'a floor turn stays inside its floor');
-  assert.match(turns[1]!.inputText, /主线未读之前的旁观消息/);
-  assert.match(turns[1]!.inputText, /主线待处理期间的旁观消息/);
-  assert.match(turns[1]!.inputText, new RegExp(`\\[本批 2 条给你\\] 默认回复会在.*${main.id} 下开楼。[\\s\\S]*① [^\\n]*找你[\\s\\S]*② [^\\n]*找你`));
-  for (const message of [main, more]) assert.ok(turns[1]!.inputText.includes(`post_message(replyTo: ${message.id})`));
-  assert.equal(turns[1]!.inputText.match(/NO_REPLY/g)?.length, 1);
-  assert.doesNotMatch(turns[1]!.inputText, /第二楼的问题|回到第一楼的问题/);
-  assert.doesNotMatch(turns[2]!.inputText, /回到第一楼的问题/);
+  const text = turns[0]!.inputText;
+  // Tree order follows latest activity while the trigger and settlement stay in channel order.
+  const offsets = ordered.toReversed().map((m) => text.indexOf('\n' + m.content));
+  assert.ok(offsets.every((value, index) => value >= 0 && (!index || value > offsets[index - 1]!)), text);
+  assert.match(text, /主线待处理期间的旁观消息[\s\S]*主线未读之前的旁观消息/);
+  assert.equal(text.match(/defer_message/g)?.length, 1);
+  assert.equal(text.match(/NO_REPLY/g)?.length, 1);
+  for (const message of ordered) assert.ok(text.includes(`post_message(replyTo=${message.id})`));
+  assert.deepEqual(turns[1]!.trace?.delivered, [main.id, more.id, other.id]);
+  assert.doesNotMatch(turns[1]!.inputText, /回到第一楼的问题|主线待处理期间的旁观消息/);
+  assert.deepEqual(turns[2]!.trace?.delivered, [other.id]);
+  assert.doesNotMatch(turns[2]!.inputText, /回到第一楼的问题|defer_message/);
   await t.close();
 });
 
-test('a running floor turn does not jump over an earlier main-line message to append a same-floor one', async () => {
+test('an append keeps the original reply position and delivers other floors in order', async () => {
   const t = await testHost();
   const { a, topic, idle } = setup(t);
   const topicId = topic.id;
@@ -659,26 +664,28 @@ test('a running floor turn does not jump over an earlier main-line message to ap
   const main = t.say(topicId, `${mention('ann')} 独立的主线问题`).message;
   t.messages.publish({ topicId, from, content: '主线问题之后的旁观消息' });
   const same = ask('楼里再补一句');
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.deepEqual(live.read, [first.id], 'strict seq order: the different-floor main-line message blocks the same-floor one');
-  assert.deepEqual(t.a2a.unread(topicId).map(({ messageId }) => messageId), [main.id, same.id]);
+  await until(() => live.delivered.includes(same.id), 'A2 confirmed after B1');
+  assert.deepEqual(live.delivered, [first.id, main.id, same.id]);
+  assert.deepEqual(live.read, [first.id, same.id]);
+  assert.deepEqual(t.a2a.unread(topicId), []);
+  assert.deepEqual(t.a2a.pending({ topicId, memberId: a.id }).map(({ messageId }) => messageId), live.delivered);
 
   const [card] = cards.pending({ topicId })[0]!.parts;
   assert.ok(card?.type === 'card');
   cards.answer(live.messageId, 'owner', { ask: card.ask, rev: card.rev, picked: ['yes'] });
   await until(idle, 'the floor, main-line and queued floor turns to finish');
   const turns = t.a2a.turns(topicId).slice().reverse();
-  assert.equal(turns.length, 3);
-  const [firstTurn, mainTurn, sameTurn] = turns;
+  assert.equal(turns.length, 2);
+  const [firstTurn, mainTurn] = turns;
   const firstReply = t.messages.get(firstTurn!.replyId)!;
   const mainReply = t.messages.get(mainTurn!.replyId)!;
-  const sameReply = t.messages.get(sameTurn!.replyId)!;
-  assert.deepEqual([firstReply.thread, firstReply.replyTo, firstReply.read], [head.id, first.id, [first.id]]);
+  assert.deepEqual([firstReply.thread, firstReply.replyTo, firstReply.read], [head.id, first.id, [first.id, same.id]]);
   assert.deepEqual([mainReply.thread, mainReply.replyTo, mainReply.read], [main.id, main.id, [main.id]]);
-  assert.deepEqual([sameReply.thread, sameReply.replyTo, sameReply.read], [head.id, same.id, [same.id]]);
+  assert.match(firstTurn!.inputText, /独立的主线问题[\s\S]*楼里再补一句/);
+  assert.match(firstTurn!.inputText, /defer_message/);
+  assert.doesNotMatch(firstTurn!.inputText, /主线问题之后的旁观消息/);
   assert.match(mainTurn!.inputText, /主线问题之后的旁观消息/);
-  assert.doesNotMatch(mainTurn!.inputText, /楼里再补一句/);
-  assert.match(sameTurn!.inputText, /楼里再补一句/);
+  assert.doesNotMatch(mainTurn!.inputText, /楼里再补一句|defer_message/);
   await t.close();
 });
 
@@ -813,14 +820,16 @@ test('stopping a turn during preparation keeps the instance from the previous tu
 test('read now: the running turn is interrupted and the member reads everything that waits for it', async () => {
   const t = await testHost();
   const { p, topic, idle } = setup(t);
-  t.say(topic.id, `${mention('pat')} first\n!slow 80`);
+  const start = t.say(topic.id, `${mention('pat')} first\n!slow 80`).message;
   await until(() => t.a2a.live(topic.id).length === 1, 'turn to start');
   t.say(topic.id, `${mention('pat')} second`);
   t.say(topic.id, `${mention('pat')} third`);
   await t.a2a.readNow(topic.id, p.id);
   await until(idle, 'all turns to end');
   const lines = t.history(topic.id);
-  assert.equal(lines.length, 5, 'three messages, the interrupted reply, and one reply that covers the two that waited');
+  assert.equal(lines.length, 5, 'the canceled input and two waiting inputs are handed over together');
+  assert.deepEqual(t.a2a.turns(topic.id)[0]!.trace?.delivered[0], start.id);
+  assert.equal(t.a2a.pending({ topicId: topic.id }).length, 0);
   assert.match(lines[3]!, /^pat\(canceled\)/);
   assert.match(lines[4]!, /^pat: /);
   await t.close();
@@ -889,7 +898,7 @@ test('a reply that fails does not address a member who left the topic list', asy
   assert.throws(() => cards.answer(pending!.id, 'owner', { ask: 'a1', rev: 1, picked: ['yes'] }), { status: 409 });
   await until(idle, 'Pat to fail');
   const reply = t.messages.page(topic.id).find((m) => m.replyTo === message.id)!;
-  assert.deepEqual([reply.status, reply.to, reply.read], ['failed', [], [message.id]]);
+  assert.deepEqual([reply.status, reply.to, reply.read], ['failed', [], []]);
   assert.equal(t.a2a.turns(topic.id, { memberId: a.id }).length, 0);
   await t.close();
 });
@@ -1011,7 +1020,7 @@ test('auto-allow answers directly and keeps only ordinary output with or without
     t.say(topic.id, `${mention('ann')} do it\n!ask\n!tool\n!say finished`);
     await until(() => idle() && t.a2a.turns(topic.id)[0]?.status === 'completed', 'auto-allowed turn to end');
     const channel = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Message);
-    assert.deepEqual(channel, t.messages.page(topic.id), 'there are no processing snapshots for auto-allow');
+    assert.deepEqual(channel, t.messages.page(topic.id).map(({ thread: _floor, ...record }) => record), 'there are no processing snapshots for auto-allow');
     assert.deepEqual(channel.at(-1)?.parts.map((part) => part.type), ['text']);
     assert.deepEqual(channel.at(-1)?.steps, { count: 1, tools: 1, failed: 0 });
     assert.deepEqual(t.a2a.turns(topic.id)[0]?.trace?.parts.map((part) => part.type), ['tool', 'text']);
@@ -1228,8 +1237,8 @@ test('a topic started from a sentence is called by that sentence, without the na
 
 test('a member new to a topic, or back after a handoff, is given what was said lately once; later turns only what is new', async () => {
   const t = await testHost();
+  t.config.set('settings', 'a2a.inputBudget', 370);
   const { a, b, topic, idle } = setup(t);
-  t.config.set('settings', 'a2a.recent', 3);
   for (const text of ['第一件事', '第二件事', '第三件事', '第四件事']) {
     t.say(topic.id, `${mention('ann')} ${text}`);
     await until(idle, 'ann to answer');
@@ -1240,10 +1249,11 @@ test('a member new to a topic, or back after a handoff, is given what was said l
   const first = input(b.id)[0]!;
   assert.match(first, /^\[本批 1 条给你\][\s\S]*你所在的主题[\s\S]*① [^\n]*找你[\s\S]*你怎么看[\s\S]*旁观背景[\s\S]*第四件事/, 'the batch header comes first, and the new message before the most recent same-location history');
   assert.doesNotMatch(first, /第一件事/, 'not the whole history');
-  assert.match(first, /另有 \d+ 条/, 'and how many were left out');
+  assert.match(first, /共 \d+ 条未读没有展开/, 'and how many were left out');
   t.say(topic.id, `${mention('bob')} 再补一句`);
   await until(idle, 'bob again');
-  assert.equal(input(b.id)[1], '@bob 再补一句', 'a session that goes on gets only what is new');
+  assert.match(input(b.id)[1]!, /@bob 再补一句/);
+  assert.doesNotMatch(input(b.id)[1]!, /第四件事/);
 
   await t.instances.seal(topic.id, a.id);
   t.say(topic.id, `${mention('ann')} 交接之后接着来`);
@@ -1255,8 +1265,8 @@ test('a member new to a topic, or back after a handoff, is given what was said l
 
 test('read or unread is kept per message and per member; the position only says where the next window starts', async () => {
   const t = await testHost();
+  t.config.set('settings', 'a2a.inputBudget', 780);
   const { a, b, topic, idle } = setup(t);
-  t.config.set('settings', 'a2a.recent', 5);
   t.say(topic.id, `${mention('ann')} 开个头`);
   await until(idle, 'ann to answer');
   // bob has never been here. Forty messages go by that are not for him, one early on that is.
@@ -1274,7 +1284,7 @@ test('read or unread is kept per message and per member; the position only says 
   assert.match(input, /给 bob 的，夹在中间/, 'everything addressed to him is handed over, however far back');
   assert.match(input, /路过的第 50 条/, 'with the last few of the rest');
   assert.doesNotMatch(input, /路过的第 7 条/, 'not all fifty');
-  assert.match(input, /另有 \d+ 条[\s\S]*topic_read/, 'and he is told how many were left out and how to read them');
+  assert.match(input, /共 \d+ 条未读没有展开[\s\S]*topic_read/, 'and he is told how many were left out and how to read them');
   assert.deepEqual(t.a2a.unread(topic.id), [], 'what was handed over is read');
   assert.ok(forBob.message.seq);
 
@@ -1304,14 +1314,15 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   assert.deepEqual([inFloor.thread, inFloor.to], [asked.id, [b.id]], 'woken in the floor, ann answers in the floor');
   assert.equal(reply(inFloor.id).thread, asked.id, 'and so does bob, whom her answer there woke');
   const told = t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id)!.inputText;
-  assert.match(told, new RegExp(`\\[给你的消息 · .* 的 ${asked.id} 那一楼\\]\\n↳ Ann \\(${first.id} · ${asked.id}\\) [^\\n]+\\n\\n① [^\\n]*回复了你的消息（${under.message.id}，回复 Ann 的 ${first.id}`));
+  assert.match(told, new RegExp(`\\[给你的消息\\]\\ntopic_read\\(thread=${under.message.id}\\)\\n↳ [^\\n]*@ann go\\n  ↳ Ann [^\\n]*\\n    ① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
 
   // A floor is flat: under a message that is in one is in the same one.
   assert.equal(t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 再问`, replyTo: inFloor.id }).message.thread, asked.id);
   await until(idle, 'ann to answer again');
   // Quoting is not the same thing: the person says it on the main line, whatever it quotes.
   const quoted = t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 单说这句`, replyTo: inFloor.id, quote: true }).message;
-  assert.deepEqual([quoted.thread, quoted.replyTo], [null, inFloor.id]);
+  assert.deepEqual([quoted.thread, quoted.replyTo], [null, null]);
+  assert.ok(quoted.parts.some((p) => p.type === 'reference' && p.dir === 'in' && p.address.endsWith('/' + inFloor.id)));
   await until(idle, 'ann to answer the quote');
   assert.equal(reply(quoted.id).thread, quoted.id, 'the citation can start its own floor');
 
@@ -1334,7 +1345,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   const below = (await post({ content: '在它下面', replyTo: asked.id })).message!;
   assert.deepEqual([below.thread, below.replyTo], [asked.id, asked.id]);
   const cited = (await post({ content: '只是引用', quote: under.message.id })).message!;
-  assert.deepEqual([cited.thread, cited.replyTo], [null, under.message.id]);
+  assert.deepEqual([cited.thread, cited.replyTo], [null, null]);
   assert.equal((await post({ content: '没有的', replyTo: 'msg_nope' })).status, 400);
   await t.close();
 });
@@ -1348,14 +1359,19 @@ test('a turn says which messages it read, while it runs and on its reply once it
   const second = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '@ann second', replyTo: first.id }).message;
   await until(() => t.a2a.unread(topic.id).length === 0, 'second input to be read within the running turn');
   assert.deepEqual(t.a2a.live(topic.id)[0]!.read, [first.id, second.id], 'what joins the turn is read by it');
-  const appendedInput = t.a2a.turns(topic.id)[0]!.inputText;
+  const active = t.a2a.turns(topic.id)[0]!;
+  assert.deepEqual(active.trace?.delivered, [first.id, second.id]);
+  assert.deepEqual(active.trace?.read, []);
+  assert.deepEqual(t.messages.get(active.replyId)!.read, []);
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: a.id }).map(({ messageId }) => messageId), [first.id, second.id]);
+  const appendedInput = active.inputText;
   assert.ok(appendedInput.includes(second.id), 'and is handed over with its id, to be answered by itself');
   assert.match(appendedInput, /@ann second/);
   await until(idle, 'turn to end');
   const reply = t.messages.page(topic.id).at(-1)!;
   assert.deepEqual([reply.replyTo, reply.read], [first.id, [first.id, second.id]], 'one reply, under the message that started the turn; the other is found through what the reply read');
   const line = JSON.parse(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n').at(-1)!);
-  assert.deepEqual([line.id, line.read, line.thread], [reply.id, [first.id, second.id], first.id], 'the record says so');
+  assert.deepEqual([line.id, line.read, line.replyTo, line.thread], [reply.id, [first.id, second.id], first.id, undefined], 'the record says so');
 
   // A direct cross-floor read marks the delivery receipt, but does not merge that input into the running floor turn.
   const patStart = t.say(topic.id, `${mention('pat')} busy\n!slow 60`).message;
@@ -1367,10 +1383,10 @@ test('a turn says which messages it read, while it runs and on its reply once it
   assert.deepEqual(t.a2a.unread(topic.id), [], 'the receipt itself is still settled');
   const sameFloor = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '@pat same floor', replyTo: patStart.id }).message;
   t.a2a.markRead(topic.id, p.id, sameFloor.id);
-  assert.equal(t.a2a.live(topic.id)[0]!.read.filter((id) => id === sameFloor.id).length, 1, 'a same-floor direct read does merge');
+  assert.deepEqual(t.a2a.live(topic.id)[0]!.delivered, [patStart.id], 'a receipt alone cannot manufacture an accepted append');
   await until(idle, 'pat to finish');
   const patReply = t.messages.page(topic.id).filter((m) => m.from.id === p.id).at(-1)!;
-  assert.ok(patReply.read.includes(sameFloor.id));
+  assert.ok(!patReply.read.includes(sameFloor.id));
   assert.ok(!patReply.read.includes(later.id));
   await t.close();
 });
@@ -1564,6 +1580,6 @@ test('external human connectors with receive open floors while non-receiving mec
   const replyToMech = t.a2a.send({
     topicId: topic.id, from: { kind: 'member', id: ann.id }, content: '主线汇报', replyTo: fromMech.id, targets: [],
   }).message;
-  assert.equal(replyToMech.thread, null);
+  assert.deepEqual([replyToMech.replyTo, replyToMech.thread], [fromMech.id, fromMech.id]);
   await t.close();
 });

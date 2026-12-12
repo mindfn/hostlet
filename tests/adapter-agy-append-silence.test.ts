@@ -286,7 +286,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   const m1 = host.say(topic1, `${mention(member.handle)} first`).message;
   await until(() => !!host.a2a.turns(topic1)[0]?.trace?.parts.some((p) => p.type === 'thinking' && p.text.includes('Initial silent thought')), 'prompt 1 thought');
   const m2 = host.a2a.send({ topicId: topic1, from: { kind: 'member', id: 'owner' }, replyTo: m1.id, content: `${mention(member.handle)} !second-silent` }).message;
-  await until(() => !!host.a2a.turns(topic1)[0]?.trace?.read?.includes(m2.id)
+  await until(() => !!host.a2a.turns(topic1)[0]?.trace?.delivered.includes(m2.id)
     && !!host.a2a.turns(topic1)[0]?.trace?.parts.some((p) => p.type === 'thinking' && p.text.includes('Still waiting')), 'prompt 2 accepted and thought');
   const m3 = host.a2a.send({ topicId: topic1, from: { kind: 'member', id: 'owner' }, replyTo: m1.id, content: `${mention(member.handle)} !final-public` }).message;
   await until(() => !!host.a2a.turns(topic1)[0]?.endedAt, 'topic1 turn to finish');

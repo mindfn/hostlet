@@ -50,7 +50,7 @@ async function fixture(home = testDirectory('gather-')) {
   };
   const lab = await testHost(home, [plugin]);
   const { runtime } = lab.host;
-  const gather = lab.members.resolve('gather')!;
+  assert.equal(lab.members.resolve('gather') == null, true);
   const topic = lab.topics.list().find(({ title }) => title === 'Gather floor') ?? lab.topics.create({ title: 'Gather floor' });
   const member = (handle: string) => lab.members.list().find((m) => m.handle === handle)
     ?? lab.members.save({ name: handle.toUpperCase(), handle, adapter: 'gather-fixture' });
@@ -82,16 +82,16 @@ async function fixture(home = testDirectory('gather-')) {
     await until(() => wakeups(target).length >= nth, `${target.handle} attempt ${nth}`);
     return wakeups(target)[nth - 1]!;
   };
-  const summaries = (floor: Message, viewer = a.id) => lab.messages.forMember(viewer)
-    .page(topic.id).filter((message) => message.from.id === gather.id && message.thread === (floor.thread ?? floor.id));
+  const receipts = (floor: Message, viewer = a.id) => lab.messages.forMember(viewer)
+    .page(topic.id).filter((message) => message.from.kind === 'system' && message.from.id === 'a2a' && message.content === '本次交单的收件人均已处理完。' && message.thread === (floor.thread ?? floor.id));
   const ownerFloor = async (head: Message) => {
-    const response = await fetch(`${lab.host.url}/api/topics/${topic.id}/messages?thread=${head.id}`);
+    const response = await fetch(`${lab.host.url}/api/topics/${topic.id}/messages?after=0&thread=${head.id}`);
     assert.equal(response.status, 200);
     return await response.json() as Message[];
   };
   const addressed = (member: Member) => lab.a2a.pending({ topicId: topic.id, memberId: member.id }).map(({ messageId }) => messageId);
   const turns = (member: Member) => lab.a2a.turns(topic.id, { memberId: member.id });
-  return { lab, runtime, topic, a, b, c, d, connector: connector!, deliveries, send, post, call, next, wakeups, appends, summaries, ownerFloor, addressed, turns };
+  return { lab, runtime, topic, a, b, c, d, connector: connector!, deliveries, send, post, call, next, wakeups, appends, receipts, ownerFloor, addressed, turns };
 }
 
 test('the owner console sees a public gather and receives its final @lang reply in the original floor', async (t) => {
@@ -104,11 +104,11 @@ test('the owner console sees a public gather and receives its final @lang reply 
   b.finish('@ann first completed answer');
   c.finish('another completed answer');
   const a = await f.next(f.a);
-  const [notice] = f.summaries(head);
+  const [notice] = f.receipts(head);
   assert.ok(notice);
   const ownerSummary = (await f.ownerFloor(head)).find(({ id }) => id === notice.id);
   assert.deepEqual(ownerSummary?.to, [f.a.id]);
-  assert.equal(f.summaries(head, f.b.id)[0]?.content, ownerSummary!.content);
+  assert.equal(f.receipts(head, f.b.id)[0]?.content, ownerSummary!.content);
   assert.ok(a.input.text.includes('收件人均已处理完'));
   const running = f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.a.id)!;
   assert.equal(running.thread, head.id);
@@ -133,18 +133,18 @@ test('a limited gather inside a public floor keeps its summary and final reply l
   f.lab.members.setOwner({ name: 'lang', handle: 'lang' });
   const head = f.send('public floor with a limited exchange');
   const audience = [f.a.id, f.b.id];
-  f.lab.a2a.send({ topicId: f.topic.id, from: from(f.a), thread: head.id, content: 'limited gather',
-    targets: [f.b.id], visibility: audience }, { recordChange: f.runtime.get('gather').register });
+  f.lab.a2a.send({ topicId: f.topic.id, from: from(f.a), replyTo: head.id, content: 'limited gather',
+    targets: [f.b.id], visibility: audience, gather: true });
   (await f.next(f.b)).finish('limited answer');
   const a = await f.next(f.a);
-  const [notice] = f.summaries(head, f.b.id);
+  const [notice] = f.receipts(head, f.b.id);
   assert.deepEqual(notice?.visibility, audience);
   assert.deepEqual(notice?.to, [f.a.id]);
   a.finish('@lang\nlimited synthesis');
   const reply = f.lab.messages.forMember(f.b.id).page(f.topic.id).at(-1)!;
   assert.deepEqual([reply.thread, reply.replyTo, reply.visibility, reply.to], [head.id, notice!.id, audience, []]);
   assert.deepEqual((await f.ownerFloor(head)).map(({ id }) => id), [head.id]);
-  const history = await f.call(f.b, 'topic_read', { thread: head.id });
+  const history = await f.call(f.b, 'topic_read', { thread: reply.id });
   assert.match(history.text, new RegExp(`${notice!.id}[^）]*仅 ANN、BEN 可见`));
   const detail = await f.call(f.b, 'message_get', { ids: [reply.id] });
   assert.match(detail.text, new RegExp(`${reply.id}[^）]*仅 ANN、BEN 可见`));
@@ -162,8 +162,8 @@ test('three recipients wake the sender once after a directed answer, silence, an
   assert.ok(f.runtime.get('recovery').waiting(dReply, d.input.turnId));
   await turnOfLoop();
   assert.equal(f.wakeups().length, 0);
-  assert.equal(f.summaries(s).length, 0);
-  assert.ok(f.addressed(f.a).includes(f.turns(f.b)[0]!.replyId));
+  assert.equal(f.receipts(s).length, 0);
+  assert.ok(!f.addressed(f.a).includes(f.turns(f.b)[0]!.replyId));
   const retry = await f.next(f.d, 2);
   assert.equal(f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.d.id)?.messageId, dReply);
   assert.equal(f.wakeups().length, 0);
@@ -172,11 +172,12 @@ test('three recipients wake the sender once after a directed answer, silence, an
   assert.match(a.input.text, /BEN：已回复/);
   assert.match(a.input.text, /CY：静默/);
   assert.match(a.input.text, /DEE：已回复/);
-  assert.deepEqual(f.summaries(s).map(({ thread, to, visibility, read, replyTo }) => ({ thread, to, visibility, read, replyTo })),
-    [{ thread: s.id, to: [f.a.id], visibility: undefined, read: [], replyTo: null }]);
-  assert.deepEqual(f.addressed(f.a), []);
-  assert.deepEqual(f.summaries(s, owner.id), f.summaries(s));
+  assert.deepEqual(f.receipts(s).map(({ thread, to, visibility, read, replyTo }) => ({ thread, to, visibility, read, replyTo })),
+    [{ thread: s.id, to: [f.a.id], visibility: undefined, read: [], replyTo: s.id }]);
+  assert.deepEqual(f.addressed(f.a), [f.receipts(s)[0]!.id]);
+  assert.deepEqual(f.receipts(s, owner.id), f.receipts(s));
   a.finish('NO_REPLY');
+  assert.deepEqual(f.addressed(f.a), []);
   await turnOfLoop();
   assert.equal(f.wakeups().length, 1);
 });
@@ -200,14 +201,14 @@ test('recovery abandonment is durable and the canceled attempt waits for its res
   const [failed] = f.turns(f.b);
   assert.deepEqual(abandoned.map(({ turnId }) => turnId), [b.input.turnId]);
   assert.equal(f.runtime.get('recovery').gaveUp(failed!.replyId, failed!.id), true);
-  assert.equal(f.summaries(s).length, 0);
+  assert.equal(f.receipts(s).length, 0);
   cleanup.finish('cleanup finished');
   await f.next(f.a);
-  assert.match(f.summaries(s)[0]!.content, /BEN：异常中止\n- CY：异常中止/);
-  assert.doesNotMatch(f.summaries(s)[0]!.content, /cleanup finished|查看回复/);
+  assert.match(f.wakeups().at(-1)!.input.text, /BEN：异常中止\n- CY：异常中止/);
+  assert.doesNotMatch(f.receipts(s)[0]!.content, /cleanup finished|查看回复/);
 });
 
-test('two same-floor gathers hold target posts but let another floor deliver normally', async (t) => {
+test('two same-floor gathers hold only related callbacks and deliver unrelated posts on both floors', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
   const head = f.send('floor');
@@ -216,37 +217,44 @@ test('two same-floor gathers hold target posts but let another floor deliver nor
   const second = await f.post('second gather', [f.b.id, f.d.id], head.id);
   const [b, c, d] = await Promise.all([f.next(f.b), f.next(f.c), f.next(f.d)]);
   await until(() => f.appends.some(({ member, input }) => member === f.b.id && input.text.includes('second gather')), 'second input appended to B');
-  const held = f.send('ordinary words from B in this floor', { from: from(f.b), targets: [f.a.id], replyTo: head.id });
+  f.lab.a2a.hold(true);
+  const unrelated = f.send('ordinary words from B in this floor', { from: from(f.b), targets: [f.a.id], replyTo: head.id });
   const otherFloor = f.send('ordinary work elsewhere', { from: from(f.b), targets: [f.a.id], replyTo: elsewhere.id });
+  f.lab.a2a.hold(false);
   const ordinary = await f.next(f.a);
   assert.ok(ordinary.input.text.includes(otherFloor.content));
-  assert.ok(!ordinary.input.text.includes(held.content));
+  assert.ok(ordinary.input.text.includes(unrelated.content));
+  assert.deepEqual(f.turns(f.a)[0]!.trace?.delivered, [unrelated.id, otherFloor.id]);
+  f.send('handled separately', { from: from(f.a), replyTo: otherFloor.id, targets: [] });
   ordinary.finish('NO_REPLY');
+  assert.deepEqual(f.turns(f.a)[0]!.trace?.read, [unrelated.id, otherFloor.id]);
   b.finish(undefined, 'failed');
   const old = f.turns(f.b)[0]!;
-  assert.deepEqual(old.trace?.read, [first.id, second.id]);
+  assert.deepEqual(old.trace?.delivered, [first.id, second.id]);
+  assert.deepEqual(old.trace?.read, []);
   c.finish('NO_REPLY');
   const one = await f.next(f.a, 2);
   assert.ok(one.input.text.includes(first.id));
-  assert.equal(f.summaries(head).length, 1);
-  assert.ok(!f.turns(f.a)[0]!.trace?.read.includes(held.id));
+  assert.equal(f.receipts(head).length, 1);
+  assert.ok(!f.turns(f.a)[0]!.trace?.delivered.includes(old.replyId));
   one.finish('NO_REPLY');
   f.lab.a2a.retry(f.topic.id, old.replyId, old.id);
   const rerun = await f.next(f.b, 2);
   rerun.finish('@ann a new result at the same address');
   await turnOfLoop();
   assert.equal(f.turns(f.b)[0]!.replyId, old.replyId);
-  assert.ok(f.addressed(f.a).includes(old.replyId));
+  assert.ok(!f.addressed(f.a).includes(old.replyId));
   assert.equal(f.wakeups().length, 2);
   d.finish('second answer');
   const two = await f.next(f.a, 3);
   assert.ok(two.input.text.includes(second.id));
-  assert.equal(f.summaries(head).length, 2);
-  assert.deepEqual(f.addressed(f.a), []);
+  assert.equal(f.receipts(head).length, 2);
+  assert.deepEqual(f.addressed(f.a), [f.receipts(head)[1]!.id]);
   two.finish('NO_REPLY');
+  assert.deepEqual(f.addressed(f.a), []);
 });
 
-test('the append gate protects an active sender and settlement leaves its current read untouched', async (t) => {
+test('native wait routing protects an active sender and settlement leaves its current read untouched', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
   const head = f.send('floor');
@@ -258,11 +266,11 @@ test('the append gate protects an active sender and settlement leaves its curren
   const ordinary = f.send('normal same-floor input', { replyTo: head.id, targets: [f.a.id] });
   await until(() => f.appends.some(({ member, input }) => member === f.a.id && input.text.includes(ordinary.content)), 'ordinary same-floor append');
   assert.ok(!f.appends.some(({ member, input }) => member === f.a.id && input.text.includes(held.content)));
-  assert.ok(f.addressed(f.a).includes(held.id));
+  assert.ok(!f.addressed(f.a).includes(held.id));
   b.finish('NO_REPLY');
   c.finish('NO_REPLY');
-  await until(() => f.summaries(head).length > 0, 'summary publication');
-  const [summary] = f.summaries(head);
+  await until(() => f.receipts(head).length > 0, 'summary publication');
+  const [summary] = f.receipts(head);
   const reading = () => f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.a.id)?.read;
   await until(() => reading()?.includes(summary!.id) === true, 'same-floor summary append');
   assert.equal(f.wakeups().length, 1);
@@ -285,11 +293,13 @@ test('reading or postponing a source does not stand in for its matching complete
   assert.equal(deferred.error, undefined, deferred.text);
   b.finish('only the original answer');
   const later = await f.next(f.b, 2);
-  assert.deepEqual(f.turns(f.b).find(({ id }) => id === b.input.turnId)?.trace?.read, [unrelated.id, s.id]);
-  assert.equal(f.summaries(head).length, 0);
+  const trace = f.turns(f.b).find(({ id }) => id === b.input.turnId)?.trace;
+  assert.deepEqual(trace?.delivered, [unrelated.id, s.id]);
+  assert.deepEqual(trace?.read, [unrelated.id]);
+  assert.equal(f.receipts(head).length, 0);
   later.finish('now handled');
   await f.next(f.a);
-  assert.match(f.summaries(head)[0]!.content, /BEN：已回复/);
+  assert.match(f.wakeups().at(-1)!.input.text, /BEN：已回复/);
 });
 
 test('a source appended to an in-place retry belongs to that attempt', async (t) => {
@@ -311,7 +321,7 @@ test('a source appended to an in-place retry belongs to that attempt', async (t)
   assert.equal(f.turns(f.b)[0]!.replyId, original.replyId);
   c.finish('NO_REPLY');
   await f.next(f.a);
-  assert.ok(f.summaries(head)[0]!.content.includes(original.replyId));
+  assert.ok(f.wakeups().at(-1)!.input.text.includes(original.replyId));
 });
 
 test('a restart completes a saved group and never emits the committed summary twice', async (t) => {
@@ -321,26 +331,27 @@ test('a restart completes a saved group and never emits the committed summary tw
   const s = await first.post('settle before restart', [first.b.id]);
   const b = await first.next(first.b);
   const db = first.runtime.get('store').db;
-  db.exec("CREATE TRIGGER fixture_stop_summary BEFORE UPDATE OF summary ON gather_groups BEGIN SELECT RAISE(ABORT, 'fixture interrupted the summary'); END");
+  db.exec("CREATE TRIGGER fixture_stop_summary BEFORE UPDATE OF receipt ON a2a_waits BEGIN SELECT RAISE(ABORT, 'fixture interrupted the summary'); END");
   b.finish('@ann finished before the restart');
-  await until(() => (db.prepare('SELECT state FROM gather_targets WHERE source = ?').get(s.id) as { state: string }).state === 'replied', 'durable completed target');
-  assert.equal(first.summaries(s).length, 0);
-  assert.deepEqual(first.addressed(first.a), [first.turns(first.b)[0]!.replyId]);
+  await until(() => (db.prepare('SELECT state FROM a2a_waits WHERE source = ?').get(s.id) as { state: string }).state === 'replied', 'durable completed target');
+  assert.equal(first.receipts(s).length, 0);
+  assert.deepEqual(first.addressed(first.a), []);
   assert.doesNotMatch(readFileSync(join(first.topic.dir, 'channel.jsonl'), 'utf8'), /的收件人均已处理完/);
   db.exec('DROP TRIGGER fixture_stop_summary');
   await first.lab.close(true);
   const second = await fixture(home);
   t.after(() => second.lab.close());
   const a = await second.next(second.a);
-  const [summary] = second.summaries(s);
+  const [summary] = second.receipts(s);
   assert.ok(summary);
-  assert.deepEqual(second.addressed(second.a), []);
+  assert.deepEqual(second.addressed(second.a), [summary.id]);
   a.finish('NO_REPLY');
+  assert.deepEqual(second.addressed(second.a), []);
   await second.lab.close(true);
   const third = await fixture(home);
   t.after(() => third.lab.close());
   await turnOfLoop();
-  assert.deepEqual(third.summaries(s).map(({ id }) => id), [summary.id]);
+  assert.deepEqual(third.receipts(s).map(({ id }) => id), [summary.id]);
   assert.deepEqual(third.wakeups(), []);
 });
 
@@ -358,10 +369,10 @@ test('a committed interrupted attempt resumes before a group can declare it abor
   assert.notEqual(resumed.input.turnId, original.input.turnId);
   assert.equal(second.lab.a2a.live(second.topic.id)[0]!.messageId, originalReply);
   assert.equal(second.turns(second.b).find(({ id }) => id === original.input.turnId)?.interrupted, true);
-  assert.deepEqual(second.summaries(source), []);
+  assert.deepEqual(second.receipts(source), []);
   resumed.finish('resumed successfully');
   await second.next(second.a);
-  assert.match(second.summaries(source)[0]!.content, /BEN：已回复/);
+  assert.match(second.wakeups()[0]!.input.text, /BEN：已回复/);
 });
 
 test('recipient preflight rolls back the channel and tracks only clients on a restricted floor', async (t) => {
@@ -375,14 +386,17 @@ test('recipient preflight rolls back the channel and tracks only clients on a re
     assert.match(bad.text, /汇聚/);
   }
   assert.equal(readFileSync(join(f.topic.dir, 'channel.jsonl'), 'utf8'), before);
-  assert.equal(f.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM gather_groups').get()?.count, 0);
+  assert.equal(f.runtime.get('store').db.prepare('SELECT COUNT(*) AS count FROM a2a_waits').get()?.count, 0);
   const s = await f.post('restricted source', [f.b.id, f.connector], head.id);
   assert.deepEqual(s.visibility, [f.a.id, f.b.id, f.connector]);
   const b = await f.next(f.b);
   b.finish('restricted answer');
   await f.next(f.a);
-  const [summary] = f.summaries(head);
-  assert.ok(summary?.content.includes('BEN：已回复'));
+  const [summary] = f.receipts(head);
+  assert.ok(summary);
+  assert.equal(summary.replyTo, s.id);
+  assert.match(f.wakeups()[0]!.input.text, /BEN：已回复/);
+  assert.doesNotMatch(summary.content, /BEN|Connector/);
   assert.ok(!summary.content.includes('Connector'));
   assert.deepEqual(f.lab.messages.forMember(f.b.id).get(summary.id)?.visibility, s.visibility);
   assert.equal(f.lab.messages.forMember(owner.id).get(summary.id), undefined);
@@ -398,24 +412,27 @@ test('the summary uses an independent claim and omits an inaccessible result add
   b.finish('NO_REPLY');
   const a = await f.next(f.a);
   assert.equal(f.turns(f.b)[0]!.replyId, unrelated.id);
-  const visible = f.summaries(source)[0]!.content;
+  const visible = a.input.text.split('\n').find((line) => line.includes('BEN：已回复'))!;
+  assert.ok(visible);
+  assert.ok(!f.receipts(source)[0]!.content.includes(direct.id));
   assert.ok(visible.includes(direct.id));
   assert.ok(!visible.includes(unrelated.id));
   a.finish('NO_REPLY');
 
   const before = f.lab.messages.lastSeq(f.topic.id);
   assert.throws(() => f.lab.a2a.send({ topicId: f.topic.id, from: from(f.a), content: 'restricted to B',
-    visibility: [f.b.id], targets: [f.b.id] }, { recordChange: f.runtime.get('gather').register }), /发起人须能查看交单/);
+    visibility: [f.b.id], targets: [f.b.id], gather: true }), /发起人须能查看交单/);
   assert.equal(f.lab.messages.lastSeq(f.topic.id), before);
   const publicSource = await f.post('public source with a restricted result', [f.b.id]);
   assert.ok(f.lab.messages.forMember(owner.id).get(publicSource.id));
   const next = await f.next(f.b, 2);
   const restricted = f.lab.messages.publish({ topicId: f.topic.id, from: from(f.b), content: 'only A can read this result',
-    visibility: [f.a.id, f.b.id], thread: publicSource.id, replyTo: publicSource.id, read: [publicSource.id] });
+    visibility: [f.a.id, f.b.id], replyTo: publicSource.id, read: [publicSource.id] });
   next.finish('NO_REPLY');
   await f.next(f.a, 2);
-  const [summary] = f.summaries(publicSource, owner.id);
-  assert.match(summary!.content, /BEN：已回复/);
+  const [summary] = f.receipts(publicSource, owner.id);
+  assert.match(f.wakeups()[1]!.input.text, /BEN：已回复/);
+  assert.ok(!f.wakeups()[1]!.input.text.includes(restricted.id));
   assert.ok(!summary!.content.includes(restricted.id));
   assert.equal(f.lab.messages.forMember(owner.id).get(restricted.id), undefined);
 });
@@ -433,10 +450,10 @@ test('an unread recipient does not become silent through unrelated history and a
   current.finish('unrelated success');
   c.finish('NO_REPLY');
   await turnOfLoop();
-  assert.equal(f.summaries(s).length, 0);
+  assert.equal(f.receipts(s).length, 0);
   f.lab.members.save({ id: f.b.id, enabled: false });
   await f.next(f.a);
-  assert.match(f.summaries(s)[0]!.content, /BEN：不可用\n- CY：静默/);
+  assert.match(f.wakeups().at(-1)!.input.text, /BEN：不可用\n- CY：静默/);
 });
 
 test('source deletion releases held work while ordinary failed posts keep the existing callback', async (t) => {
@@ -446,7 +463,7 @@ test('source deletion releases held work while ordinary failed posts keep the ex
   const s = await f.post('will be deleted', [f.b.id], head.id);
   const b = await f.next(f.b);
   const work = f.send('held work', { from: from(f.b), replyTo: s.id, targets: [f.a.id] });
-  assert.ok(f.addressed(f.a).includes(work.id));
+  assert.ok(!f.addressed(f.a).includes(work.id));
   f.lab.messages.remove(s.id, owner.id);
   const a = await f.next(f.a);
   assert.ok(a.input.text.includes(work.content));
@@ -458,5 +475,123 @@ test('source deletion releases held work while ordinary failed posts keep the ex
   retry.finish('ordinary error', 'failed');
   const callback = await f.next(f.a, 2);
   assert.ok(callback.input.text.includes('ordinary error'));
-  assert.deepEqual(f.summaries(head), []);
+  assert.deepEqual(f.receipts(head), []);
+});
+
+test('moving a gather changes the summary location while exact claims survive a different failure', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const old = f.send('previous head');
+  const destination = f.send('new head');
+  const first = f.send('default work', { replyTo: old.id, targets: [f.b.id] });
+  const b = await f.next(f.b);
+  const source = await f.post('move this request', [f.b.id, f.c.id], old.id);
+  const c = await f.next(f.c);
+  await until(() => !!f.turns(f.b)[0]?.trace?.delivered.includes(source.id), 'source delivered');
+  f.lab.messages.move(source.id, destination.id, owner.id);
+  const claim = f.send('exact answer after moving', { from: from(f.b), replyTo: source.id, targets: [f.a.id] });
+  assert.equal(claim.thread, destination.id);
+  b.finish(undefined, 'failed');
+  await turnOfLoop();
+  assert.equal(f.wakeups().length, 0);
+  assert.deepEqual(f.addressed(f.b), [first.id]);
+  assert.deepEqual(f.addressed(f.a), []);
+  c.finish('NO_REPLY');
+  const a = await f.next(f.a);
+  assert.equal(f.receipts(old).length, 0);
+  const [summary] = f.receipts(destination);
+  assert.match(a.input.text, /BEN：已回复/);
+  assert.ok(a.input.text.includes(claim.id));
+  assert.equal(summary!.replyTo, source.id);
+  assert.deepEqual(f.turns(f.a)[0]!.trace?.delivered, [summary!.id]);
+  assert.deepEqual(f.addressed(f.a), [summary!.id]);
+  a.finish('NO_REPLY');
+});
+
+test('an unsolicited mention wakes the author immediately while an unanswered cross-floor gather waits', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const first = f.send('default work', { targets: [f.b.id] });
+  const b = await f.next(f.b);
+  const head = f.send('other floor');
+  const source = await f.post('other task', [f.b.id], head.id);
+  await until(() => !!f.turns(f.b)[0]?.trace?.delivered.includes(source.id), 'other task appended');
+  const proactive = await f.call(f.b, 'post_message', { content: 'a separate question', targets: [f.a.id] });
+  assert.equal(proactive.error, undefined);
+  const early = await f.next(f.a);
+  assert.match(early.input.text, /a separate question/);
+  early.finish('NO_REPLY');
+  b.finish('first task only');
+  const later = await f.next(f.b, 2);
+  assert.deepEqual(f.turns(f.b).find(({ id }) => id === b.input.turnId)?.trace?.read, [first.id]);
+  assert.equal(f.receipts(head).length, 0);
+  assert.equal(f.lab.a2a.live(f.topic.id).find(({ memberId }) => memberId === f.b.id)?.replyTo, source.id);
+  later.finish('@ann task complete');
+  const a = await f.next(f.a, 2);
+  assert.deepEqual(f.turns(f.a)[0]!.trace?.delivered, [f.receipts(head)[0]!.id]);
+  a.finish('NO_REPLY');
+  assert.deepEqual(f.addressed(f.a), []);
+});
+
+test('a failed callback to another trigger stays held until the gathered source recovers', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const first = f.send('trigger', { targets: [f.b.id] });
+  const b = await f.next(f.b);
+  const s = await f.post('gather on another floor', [f.b.id], f.send('second head').id);
+  await until(() => !!f.turns(f.b)[0]?.trace?.delivered.includes(s.id), 'source appended');
+  b.finish(undefined, 'failed', 'account', Date.now() + 250);
+  const failed = f.turns(f.b)[0]!;
+  const callback = f.lab.messages.get(failed.replyId)!;
+  assert.equal(callback.replyTo, first.id);
+  assert.deepEqual(callback.read, []);
+  assert.deepEqual(f.addressed(f.a), []);
+  const retry = await f.next(f.b, 2);
+  assert.equal(f.wakeups().length, 0);
+  f.send('exact result', { from: from(f.b), replyTo: s.id, targets: [f.a.id] });
+  retry.finish('first task done');
+  const a = await f.next(f.a);
+  assert.deepEqual(f.addressed(f.a), [f.receipts(s)[0]!.id]);
+  assert.deepEqual(f.turns(f.a)[0]!.trace?.delivered, f.addressed(f.a));
+  a.finish('NO_REPLY');
+});
+
+test('reopening an ordinary reply withdraws an in-flight failure callback even without a gather', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.send('ordinary request', { from: from(f.a), targets: [f.b.id] });
+  (await f.next(f.b)).finish(undefined, 'failed');
+  const stale = f.turns(f.b)[0]!;
+  const author = await f.next(f.a);
+  assert.deepEqual(f.addressed(f.a), [stale.replyId]);
+  assert.deepEqual(f.turns(f.a)[0]!.trace?.delivered, [stale.replyId]);
+  f.lab.a2a.retry(f.topic.id, stale.replyId, stale.id);
+  const retry = await f.next(f.b, 2);
+  assert.deepEqual(f.addressed(f.a), []);
+  retry.finish('fixed without calling the author');
+  author.finish('NO_REPLY');
+  await turnOfLoop();
+  assert.deepEqual(f.addressed(f.a), []);
+  assert.equal(f.wakeups().length, 1);
+});
+
+test('an explicit deferral keeps the group pending even if the other task fails', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const first = f.send('default task', { targets: [f.b.id] });
+  const b = await f.next(f.b);
+  const head = f.send('other floor');
+  const source = await f.post('do this later', [f.b.id], head.id);
+  await until(() => !!f.turns(f.b)[0]?.trace?.delivered.includes(source.id), 'source appended');
+  f.lab.a2a.defer(f.topic.id, f.b.id, [source.id]);
+  b.finish(undefined, 'failed');
+  const later = await f.next(f.b, 2);
+  assert.deepEqual(f.turns(f.b)[0]!.trace?.delivered, [source.id]);
+  assert.equal(f.receipts(head).length, 0);
+  assert.equal(f.wakeups().length, 0);
+  later.finish('@ann finished separately');
+  const a = await f.next(f.a);
+  assert.match(f.wakeups().at(-1)!.input.text, /BEN：已回复/);
+  assert.deepEqual(f.addressed(f.b), [first.id]);
+  a.finish('NO_REPLY');
 });

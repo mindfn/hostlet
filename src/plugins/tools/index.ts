@@ -372,10 +372,10 @@ export function toolsPlugin(home: Home): Plugin {
 
       core({
         name: 'topic_read', eager: true,
-        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读取只用来查阅，不会认领发给你的待办；要处理其中某条，用 post_message(replyTo) 回复它，否则它会在之后的回合交给你。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
+        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 从指定消息向前读本楼，包含该条，默认 20 条，用 before 或 after 续翻；topicId 只读别的主题（只读，不改变待读）。读取只用来查阅，不会认领发给你的待办；要处理其中某条，用 post_message(replyTo) 回复它，否则它会在之后的回合交给你。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
         input: object({
           limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
-          thread: { type: 'string', description: '只读指定楼（楼主消息编号 msg_…）' },
+          thread: { type: 'string', description: '从这条消息往前读同一楼（任意消息编号 msg_…，含本条）' },
           topicId: { type: 'string', description: '读这个主题而不是当前主题（只读，不改变待读）' },
         }),
         run({ limit = 20, after, before, thread, topicId }: { limit?: number; after?: number; before?: number; thread?: string; topicId?: string }, { topicId: here, member }) {
@@ -393,9 +393,14 @@ export function toolsPlugin(home: Home): Plugin {
           });
           if (target === here) {
             a2a.markSeen(here, member.id, page.map(({ id }) => id));
-            if (thread !== undefined) a2a.markCovered(here, member.id, thread, page);
           }
-          return page.map(line).join('\n\n') || '（没有消息）';
+          const first = page[0], last = page.at(-1);
+          if (!first || !last) return '（没有消息）';
+          const hint = thread ? [
+            first.floorEarlier ? '更早还有 ' + first.floorEarlier + ' 条，用 before=' + first.seq + ' 继续。' : '',
+            '往后翻用 after=' + last.seq + '。保留 thread=' + thread + '。',
+          ].filter(Boolean).join('') : '';
+          return [page.map(line).join('\n\n'), hint].filter(Boolean).join('\n\n');
         },
       });
       core({
@@ -416,26 +421,24 @@ export function toolsPlugin(home: Home): Plugin {
       const calls = (sent: { targets: string[] }) => (sent.targets.length ? `，并叫了 ${sent.targets.map((id) => members.get(id)?.name ?? id).join('、')}` : '');
       core({
         name: 'post_message', eager: true,
-        description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。gather: true 时，等本次收件的客户端成员全部处理完，再在原楼发一条汇总叫醒你。单纯知会可直接写在本轮正文。本轮应给出的答复都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
+        description: '在当前主题里另发一条消息。带 replyTo 时进被回消息的楼，若它在主线就以它开楼。若本轮已读过这条，就由这次回复认领它。省略 replyTo 时在主线平级新开话题。需要另一位成员继续处理或请机主确认时，用 targets 指定收件人，正文写清要求。省略 targets 时兼容行首 @；空名单只留知会。gather: true 时，等本次收件的客户端成员全部处理完，再以一条完成回执唤醒你，逐人结果随回合输入送达。单纯知会可直接写在本轮正文。本轮应给出的答复都已发出时，最终只输出一行 NO_REPLY。叫另一位成员算一层接力，配置了深度上限且超出时返回错误。要发到别的主题，用 post_to_topic。',
         input: object({
           content: { type: 'string' },
           replyTo: { type: 'string', description: '要回复的消息编号（当前主题里的 msg_…）。省略时在主线平级发新话题' },
           targets: { type: 'array', items: { type: 'string' }, description: '收件人的成员 ID 或句柄，句柄可带 @。填空数组时只发知会，省略时按正文行首 @ 投递。显式指定但无人可接收时会报错。' },
-          gather: { type: 'boolean', description: '等所有客户端收件人到终态。汇总沿用原交单和所在楼的可见范围，只唤醒发起人。' },
+          gather: { type: 'boolean', description: '等所有客户端收件人到终态。完成回执沿用原交单和所在楼的共同可见范围，只唤醒发起人。' },
         }, ['content']),
         run({ content, replyTo, targets, gather }: { content: string; replyTo?: string; targets?: string[]; gather?: boolean }, { topicId: here, member }) {
-          if (gather && !ctx.runtime.has('gather')) throw new HttpError(409, '汇聚唤醒插件未运行');
-          const registration = gather ? ctx.get('gather') : undefined;
           const sent = a2a.send({
-            topicId: here, from: { kind: 'member', id: member.id }, content, replyTo, targets,
+            topicId: here, from: { kind: 'member', id: member.id }, content, replyTo, targets, gather,
             requireRecipient: Boolean(targets?.length),
-          }, registration && { recordChange: registration.register });
+          });
           const { id, thread, read } = sent.message;
           if (!thread) return `已在主线平级发出（${id}）${calls(sent)}。不影响本轮原楼回复。`;
           const head = messages.forMember(member.id).get(thread);
           const excerpt = head && messageGist(head).replace(/\s+/g, ' ').trim().slice(0, 60);
           const floor = excerpt ? `「${excerpt}」那一楼（${thread}）` : `${thread} 那一楼`;
-          const remaining = a2a.live(here).find((turn) => turn.memberId === member.id)?.read.length;
+          const remaining = a2a.live(here).find((turn) => turn.memberId === member.id)?.unclaimed.length;
           return `已发到${floor}，消息 ${id}${calls(sent)}。` +
             (read.length ? `已认领 ${read[0]}。` : '') +
             (remaining === undefined ? '' : `本轮剩余未认领消息 ${remaining} 条。`) +
@@ -496,7 +499,7 @@ export function toolsPlugin(home: Home): Plugin {
       }));
       core({
         name: 'defer_message',
-        description: '把本轮附带或中途追加进来、但与当前话题无关的消息标为「已读，等本轮结束后再处理」。宿主会把它们从本轮回复的已读列表中移出，当前回合结束后再按正常流程为你开新回合、在各自的原楼里处理。本轮的触发消息本身不能延后。',
+        description: '把本轮收到且尚未认领的消息留到后续回合处理。本轮默认回复不会结清它们。触发本轮的第一条消息不能延后。',
         input: object({
           ids: { type: 'array', items: { type: 'string' }, description: '要延后到本轮结束后处理的消息编号（msg_…）' },
         }, ['ids']),

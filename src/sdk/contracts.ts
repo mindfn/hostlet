@@ -437,12 +437,6 @@ declare module '../runtime/runtime.ts' {
   }
 }
 
-declare module '../runtime/runtime.ts' {
-  interface Services {
-    gather: { register(source: Message): void };
-  }
-}
-
 // External MCP sources.
 export type McpChange =
   | { name: string; topicId?: string; kind: 'added' | 'updated' | 'removed' }
@@ -892,7 +886,16 @@ export interface NoteSource {
   doc?: string;
 }
 
+/** Canonical target supplied by the corpus. A page can also address individual rows. */
+export interface MemoryOrigin extends NoteSource {
+  url: string;
+  resource?: ResourceRef;
+  range?: MemoryRange;
+  rowAddresses?: Record<string, string>;
+}
+
 export interface MemoryDoc {
+  origin: MemoryOrigin;
   id: string;
   kind: MemoryKind;
   topicId: string | null;
@@ -916,18 +919,23 @@ export interface MemoryDoc {
     replyTo?: string | null;
     read?: string[];
     source?: NoteSource;
-    relPath?: string;
     mtimeMs?: number;
     size?: number;
     sectionPlugin?: string;
     rowIds?: string[];
-    rowAddresses?: Record<string, string>;
     rowMessages?: string[];
   };
 }
 
+export interface MemoryRange {
+  line: number;
+  endLine: number;
+  heading?: string;
+}
+
 export interface MemoryWhere {
   url: string;
+  resource?: ResourceRef;
   label: string;
   topicId?: string;
   messageId?: string;
@@ -1001,8 +1009,8 @@ export interface MemoryEngineScope {
 }
 
 export interface MemoryEngineCapabilities {
-  /** A native PDL view contributed by this engine. */
-  panel?: string;
+  /** Mounted under the provider's plugin ID only while active. The view receives { engine, busy, sync }. */
+  panel?: { view: string; fragment: ConsoleFragment };
   /** Absolute directory containing the engine's bundled Skill folders. */
   skillsDir?: string;
   register?(scope: MemoryEngineScope): void;
@@ -1018,16 +1026,8 @@ export interface MemoryEngineToggle {
   on: boolean;
   busy?: boolean;
   label: string;
-  enable: Action | 'configure';
+  enable: Action;
   disable: Action;
-}
-
-export interface MemoryEngineConfigure {
-  label: string;
-  title?: string;
-  submitLabel?: string;
-  previewPath: string;
-  applyPath: string;
 }
 
 export interface MemoryEngineStatus {
@@ -1036,7 +1036,6 @@ export interface MemoryEngineStatus {
   tone?: 'ok' | 'warn' | 'danger';
   rows?: { label: string; value: string }[];
   toggle?: MemoryEngineToggle;
-  configure?: MemoryEngineConfigure;
   whenDisabled?: Action[];
   actions?: Action[];
   log?: string[];
@@ -1115,6 +1114,10 @@ export interface MemoryStatus {
 }
 
 export interface MemoryService {
+  /** Point to the original, optionally at the passage matched by an engine. */
+  where(origin: MemoryOrigin, range?: MemoryRange): MemoryWhere;
+  /** Normalize an explicit citation. The caller must still match it against a live document in this topic. */
+  resolveSource(source: NoteSource): { id: string; origin: MemoryOrigin } | undefined;
   /** Advertise a candidate for the lifetime of its provider. Mount its capabilities only while selected. */
   registerEngine(owner: Ctx, engine: MemoryEngine, capabilities?: MemoryEngineCapabilities): void;
   search(query: string, opts?: MemorySearchOpts): Promise<MemorySearchResult>;

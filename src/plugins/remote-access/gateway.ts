@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { HttpError, log, packageRoot, type Entry, type Home } from 'hostlet/sdk';
-import { matchesKey, openDevices, renewCookie } from './devices.ts';
+import type { accessKey } from './access-key.ts';
+import { openDevices, renewCookie } from './devices.ts';
 
 // Only explicit, public PWA assets can be read without dispatching an authenticated request.
 const shell = new Map([
@@ -32,11 +33,12 @@ async function input(raw: IncomingMessage) {
 }
 
 export function createGateway(home: Home, dir: string, entry: Entry, options: {
-  deviceFile: string; accessKey(): string | undefined; changed(ended?: string): void;
+  deviceFile: string; key: ReturnType<typeof accessKey>; changed(ended?: string): void;
 }) {
   const current = new AsyncLocalStorage<string>();
   const streams = new Map<string, Set<ServerResponse>>();
-  const assets = join(packageRoot('hostlet/sdk', import.meta.url), 'console');
+  // An override lives outside the host package. Resolve the SDK through the plugin loader first.
+  const assets = join(packageRoot('hostlet/sdk', import.meta.resolve('hostlet/sdk')), 'console');
   let origin: string | undefined;
   function disconnect(id: string) {
     for (const res of streams.get(id) ?? []) res.end();
@@ -69,7 +71,7 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       const content = readFileSync(join(dir, 'public', script ? 'pair.js' : 'pair.html'), 'utf8');
       res.setHeader('content-type', script ? 'text/javascript' : 'text/html; charset=utf-8');
       res.setHeader('content-security-policy', "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
-      res.end(script ? content : content.replace('KEY_REQUIRED', options.accessKey() ? 'true' : 'false'));
+      res.end(script ? content : content.replace('KEY_REQUIRED', options.key.enabled() ? 'true' : 'false'));
       return;
     }
     const key = raw.headers['x-hostlet-access-key'];
@@ -78,7 +80,7 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       if (address !== origin) return json(res, 403, { error: '入口已变更' });
       const supplied = typeof key === 'string' ? key : typeof data.key === 'string' ? data.key : '';
       const name = typeof data.name === 'string' ? data.name : raw.headers['user-agent']?.match(/\(([^;)]+)/)?.[1] ?? '';
-      const paired = devices.pair(address, data.code, name, matchesKey(options.accessKey(), supplied));
+      const paired = await devices.pair(address, data.code, name, () => options.key.matchesKey(supplied));
       if (!paired) return json(res, 400, { error: '配对信息无效或已过期' });
       renewCookie(res, paired.credential);
       return json(res, 200, { ok: true, deviceId: paired.id });
@@ -86,8 +88,10 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
     const header = raw.headers['x-hostlet-device'];
     const credential = header === undefined
       ? /(?:^|;\s*)hostlet_session=([^;]+)/.exec(raw.headers.cookie ?? '')?.[1]
-      : typeof header === 'string' && matchesKey(options.accessKey(), typeof key === 'string' ? key : '') ? header : undefined;
-    const id = credential && devices.authenticate(address, credential);
+      : header;
+    const verifyKey = header === undefined ? undefined : async () =>
+      await options.key.matchesKey(typeof key === 'string' ? key : '') && address === origin;
+    const id = typeof credential === 'string' && await devices.authenticate(address, credential, verifyKey);
     if (!id) {
       if (read && path === '/') { res.writeHead(302, { location: '/pair' }).end(); return; }
       const mime = shell.get(path);
@@ -98,7 +102,7 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       }
       return json(res, 401, { error: '请先配对设备', redirect: '/' });
     }
-    if (header === undefined) renewCookie(res, credential!);
+    if (header === undefined) renewCookie(res, credential);
     // Transport credentials never become input to a downstream plugin.
     delete raw.headers['x-hostlet-access-key'];
     delete raw.headers['x-hostlet-device'];
@@ -116,37 +120,44 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       });
     }
   }
-  const server = createServer((raw, res) => {
-    void handle(raw, res).catch(error => {
-      if (res.headersSent) return res.destroy();
-      if (error instanceof HttpError) return json(res, error.status, { error: error.message });
-      log('remote-access', 'Gateway request failed', error);
-      json(res, 500, { error: '网关处理失败' });
-    });
-  });
+  let server: ReturnType<typeof createServer> | undefined;
+  function unlisten() {
+    publish();
+    // A stop or port change from a paired device can finish its own response.
+    server?.close();
+    server = undefined;
+  }
   return {
-    devices, publish,
-    // Let a stop request made through this listener finish its own response.
-    unlisten() {
-      publish();
-      if (server.listening) server.close();
-    },
+    devices, publish, unlisten,
     current: () => current.getStore(),
     origin: () => origin,
-    async listen(port: number) {
-      if (!server.listening) await new Promise<void>((resolve, reject) => {
-        server.once('error', reject);
-        server.listen(port, '127.0.0.1', () => { server.off('error', reject); resolve(); });
+    async listen(port: number, beforeSwitch?: () => void) {
+      const next = createServer((raw, res) => {
+        if (server !== next) return json(res, 503, { error: '入口已变更' });
+        void handle(raw, res).catch(error => {
+          if (res.headersSent) return res.destroy();
+          if (error instanceof HttpError) return json(res, error.status, { error: error.message });
+          log('remote-access', 'Gateway request failed', error);
+          json(res, 500, { error: '网关处理失败' });
+        });
       });
-      const bound = server.address();
-      if (!bound || typeof bound === 'string') throw new Error('未能启动网关');
-      return 'http://127.0.0.1:' + bound.port;
+      await new Promise<void>((resolve, reject) => {
+        next.once('error', reject);
+        next.listen(port, '127.0.0.1', () => { next.off('error', reject); resolve(); });
+      });
+      // Keep the previous listener on bind or persistence failure.
+      try { beforeSwitch?.(); }
+      catch (error) { next.close(); throw error; }
+      unlisten();
+      server = next;
+      return 'http://127.0.0.1:' + port;
     },
     async close() {
       publish();
-      if (server.listening) await new Promise<void>(resolve => {
-        server.close(() => resolve());
-        server.closeAllConnections();
+      const active = server;
+      if (active?.listening) await new Promise<void>(resolve => {
+        active.close(() => resolve());
+        active.closeAllConnections();
       });
       devices.flush();
     },

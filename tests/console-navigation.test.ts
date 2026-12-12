@@ -8673,17 +8673,16 @@ test('memory renders an independent engine by its capabilities and reruns a sear
   `);
   nav.run(readPlugin('memory/console/view.mjs').replace('export default', 'globalThis.mountMemory ='));
   nav.run(`
-    let running = false, installed = false, opened, busy = false;
+    let running = false, opened, busy = false;
     const calls = [];
     const action = (label, path) => ({label, call: {method: 'POST', path}});
     const engineStatus = () => ({
-      engineId: 'other', engines: [{id: 'other', title: 'Independent engine'}],
+      panel: 'independent.controls', engineId: 'other', engines: [{id: 'other', title: 'Independent engine'}],
       sync: {state: 'ready', syncedAt: 1735740000000, rebuiltAt: 1735736400000}, notes: [],
       modes: (running ? ['hybrid', 'semantic', 'lexical'] : ['lexical']).map(id => ({id, label: id})),
       engine: {
         rows: [{ label: 'Index', value: '42 docs' }],
-        toggle: {label: 'Model', on: running, busy, enable: installed ? action('Start', '/fixture/start') : 'configure', disable: action('Stop', '/fixture/stop')},
-        configure: {label: 'Configure', previewPath: '/fixture/preview', applyPath: '/fixture/apply'},
+        toggle: {label: 'Indexing', on: running, busy, enable: action('Start', '/fixture/start'), disable: action('Stop', '/fixture/stop')},
         whenDisabled: [{...action('Uninstall', '/fixture/uninstall'), danger: true, icon: 'delete'}],
         log: ['startup', 'latest log']
       },
@@ -8706,18 +8705,12 @@ test('memory renders an independent engine by its capabilities and reruns a sear
         model: typeof cfModel === 'function' ? cfModel : () => null,
         values: typeof cfValues === 'function' ? cfValues : () => ({}),
         runAction: typeof hlRunAction === 'function' ? hlRunAction : () => {},
-        modelInstallDialog: typeof modelInstallDialog === 'function' ? modelInstallDialog : () => {},
       },
       val,
       async request(method, path, body) {
         calls.push({method, path, body});
         if (path === '/api/memory') return engineStatus();
-        if (path === '/fixture/preview') return {
-          model: 'fixture/model', customHint: 'Custom help', environment: {os: 'linux', arch: 'x64', memoryGB: 16, diskGB: 20, uv: true},
-          models: [{id: 'fixture/model', current: true, recommended: true, sizeGB: 0.2, dimensions: 384, contextTokens: 512, memoryGB: 2, diskGB: 1}],
-        };
-        if (path === '/fixture/apply' || path === '/fixture/start') {
-          installed = true;
+        if (path === '/fixture/start') {
           running = true;
         } else if (path === '/fixture/stop') running = false;
         else if (path.startsWith('/api/memory/search?')) {
@@ -8736,19 +8729,15 @@ test('memory renders an independent engine by its capabilities and reruns a sear
   assert.equal(vm().hasModes, false);
   assert.ok(vm().syncedAt && vm().syncedAt !== '—');
   assert.ok(vm().rebuiltAt && vm().rebuiltAt !== '—');
-  assert.deepEqual(vm().engineRows.map((row: { label: string; value?: string; ctls?: unknown[] }) => [row.label, row.value ?? row.ctls?.length]), [['Model', 3], ['Index', '42 docs']]);
-  assert.deepEqual(toggleControls().map((part) => part.icon ?? part.type), ['switch', 'gear', 'delete']);
+  assert.deepEqual(vm().engineRows.map((row: { label: string; value?: string; ctls?: unknown[] }) => [row.label, row.value ?? row.ctls?.length]), [['Indexing', 2], ['Index', '42 docs']]);
+  assert.deepEqual(toggleControls().map((part) => part.icon ?? part.type), ['switch', 'delete']);
   assert.equal(vm().logLast, 'latest log');
   await toggle();
-  const dialog = JSON.parse(nav.run('JSON.stringify(opened)'));
-  assert.equal(dialog.wide, undefined);
-  assert.equal(dialog.text.data.environment, 'Linux · x64 · 16 GB 内存 · 可用磁盘 20 GB · uv');
-  assert.equal(dialog.fields.length, 1);
-  assert.equal(dialog.fields[0].label, undefined);
-  assert.equal(dialog.fields[0].opts.cur, 'fixture/model');
-  assert.equal(dialog.fields[0].opts.items[1].sub, 'Custom help');
-  await nav.run('opened.on()');
-  assert.match(nav.run('JSON.stringify(calls)'), /"path":"\/fixture\/apply","body":\{"model":"fixture\/model","install":true\}/);
+  assert.equal(vm().enginePanel, 'independent.controls');
+  assert.equal(vm().panelInput.engine.toggle.on, true);
+  assert.equal(vm().panelInput.busy, false);
+  assert.equal(vm().panelInput.sync.state, 'ready');
+  assert.equal(nav.run('calls.some(call => call.path === "/fixture/start")'), true);
   assert.equal(vm().mode, 'hybrid');
   assert.equal(vm().hasModes, true);
   assert.equal(toggleControls().length, 1);
@@ -8880,6 +8869,79 @@ function workbenchBrowser(prefs = new Map<string, string>()) {
   `);
   return nav.run;
 }
+
+test('the narrow workbench starts closed, reopens the selected tab and keeps desktop visibility independent', () => {
+  const run = workbenchBrowser();
+  run(`
+    function resizeDrawer(narrow) { DRAWER_MEDIA.matches = narrow; hlDrawerLayoutChanged(); }
+    visit('alpha'); S.panel = 'run'; render();
+    visit('beta'); A.hlPanel();
+    resizeDrawer(true); visit('new');
+  `);
+  assert.equal(run('S.panel'), null);
+  assert.equal(run('VM.hlTopicShell().panelClosed'), true);
+  assert.equal(run('A.hlPanel(); S.panel'), 'overview');
+  assert.equal(run("A.hlPanel(); hlPanelProfiles().some(p => p.id === 'new')"), false);
+  assert.equal(run("visit('alpha'); S.panel"), null);
+  assert.equal(run('A.hlPanel(); S.panel'), 'run');
+  assert.equal(run('A.hlPanel(); A.hlPanel(); S.panel'), 'run');
+  assert.equal(run("hlPanelApplyTopic('alpha'); S.panel"), 'run', 'reconciling a visible drawer keeps it open');
+  assert.equal(run("A.hlPanel(); hlPanelApplyTopic('alpha'); S.panel"), null);
+  assert.equal(run('resizeDrawer(false); S.panel'), 'run');
+  assert.equal(run('resizeDrawer(true); S.panel'), null);
+  run("visit('beta'); A.hlPanel(); S.panel = 'files'; render(); resizeDrawer(false)");
+  assert.equal(run('S.panel'), null, 'choosing a tab in the drawer preserves a closed desktop layout');
+  assert.equal(run("navTabCur('panel')"), 'files');
+});
+
+test('a narrow message link reveals the conversation even with a pinned tab or a different main view', () => {
+  const run = workbenchBrowser();
+  run(`
+    DRAWER_MEDIA.matches = true;
+    visit('alpha'); S.panel = 'run'; render(); TAB_OPS.pin({ k: 'run' }, 'panel');
+    visit('beta');
+    let jumped;
+    hlJumpToMessage = (topic, mid) => { jumped = [topic.id, mid, hlEffectiveMain(), S.panel]; };
+  `);
+  assert.equal(run('S.panel'), null);
+  assert.equal(run("navTabCur('panel')"), 'run');
+  run("A.hlPanel(); hlOpen('chat-beta/msg_1')");
+  assert.deepEqual(JSON.parse(run('JSON.stringify(jumped)')), ['beta', 'msg_1', 'chat', null]);
+  assert.equal(run("S.navOpen = true; hlOpen('chat-beta/msg_1'); S.navOpen"), false, 'inbox navigation within a topic dismisses the left drawer');
+  assert.equal(run("hlOpen('chat-beta?tab=run'); S.panel"), 'run', 'an explicit workbench link still opens the tab');
+  run("visit('docs', { main: 'files', panel: 'chat' }); hlOpen('chat-docs/msg_2')");
+  assert.deepEqual(JSON.parse(run('JSON.stringify(jumped)')), ['docs', 'msg_2', 'chat', null]);
+  assert.equal(run("visit('docs'); hlEffectiveMain()"), 'files', 'the declared main view survives the jump');
+  assert.equal(run('S.panel'), null);
+});
+
+test('only a deliberate single-touch swipe from the right edge clicks the visible drawer handle', () => {
+  const nav = consoleNav(true);
+  nav.run('const shellBoot = START.boot.length');
+  nav.load('pdl/library/shell.js');
+  const { run } = nav;
+  run(`
+    const listeners = {};
+    document.addEventListener = (type, fn) => { listeners[type] = fn; };
+    START.boot.slice(shellBoot).forEach(fn => fn());
+    window.innerWidth = 390;
+    window.getSelection = () => ({ isCollapsed: true });
+    let clicks = 0;
+    const handle = { offsetWidth: 24, click() { clicks++; }, parentElement: { contains: () => true } };
+    const column = { querySelector: () => handle };
+    const target = { parentElement: handle.parentElement, closest: sel => sel === '.main-col' ? column : null };
+    function swipe(x, dx, dy, fingers = 1) {
+      listeners.touchstart({ target, touches: Array(fingers).fill({ clientX: x, clientY: 250 }) });
+      listeners.touchend({ touches: [], changedTouches: [{ clientX: x + dx, clientY: 250 + dy }] });
+    }
+    swipe(370, -150, 0);
+    DRAWER_MEDIA.matches = true;
+    swipe(180, -150, 0); swipe(370, -60, 180); swipe(370, -20, 0); swipe(370, -150, 0, 2);
+    handle.offsetWidth = 0; swipe(370, -150, 0);
+  `);
+  assert.equal(run('clicks'), 0);
+  assert.equal(run('handle.offsetWidth = 24; swipe(370, -110, 8); clicks'), 1);
+});
 
 test('workbench profiles restore tab order, selection, split, width and visibility independently across topics and reload', () => {
   const prefs = new Map<string, string>();
@@ -9458,6 +9520,31 @@ test('a floor folds from three replies by default, keeps two, and always shows w
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items.map(i => i.mid))')), ['m1', 'r1']);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(VM.hlStream().items[0].floor)')),
     { label: '1 条回复 · 收起', open: true, toggle: false, alert: true });
+});
+
+test('a long floor loads one older slice at a time without changing the main list cursor', async () => {
+  const { run } = messageNavigation();
+  run(`
+    const slice = (start, size) => Array.from({length:size}, (_, i) => historyMessage(start+i,
+      {thread:'msg_1', replyTo:'msg_1', floorEarlier:i ? undefined : start-1}));
+    HL.topic = channel('top_here', [historyMessage(1), ...slice(32,20)]);
+    HL.topic.foldSeq=51;
+    HL.topic.before=51;
+    HL.topic.openFloors.add('msg_1');
+    const requested=[];
+    hlFetch=async (method,url)=>{ requested.push(url); return slice(12,20); };
+    hlStreamMarkDirty();
+  `);
+  const earlier = () => JSON.parse(run("JSON.stringify(VM.hlStream().items.find(x=>x.floorSummary?.toggle?.act==='hlFloorEarlier').floorSummary.toggle)"));
+  assert.equal(earlier().args.before, 32);
+  assert.match(earlier().text, /30/);
+  await run("A.hlFloorEarlier(" + JSON.stringify(earlier().args) + ")");
+  assert.equal(run('requested.length'),1);
+  assert.match(run('requested[0]'),/thread=msg_32&before=32&limit=20/);
+  assert.equal(run('HL.topic.before'),51);
+  assert.equal(run('HL.topic.messages.length'),41);
+  assert.equal(earlier().args.before,12);
+  assert.match(earlier().text, /10/);
 });
 
 test('a long floor jumps to a local window, expands omitted runs in 10-item steps, and collapses in one click', async () => {
@@ -10285,7 +10372,7 @@ test('the conversation selects a visible range and moves the selected messages i
     A.hlMoveTo({ thread: 'S' });
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify([calls, jumped, HL.topic.messages.filter(m => m.thread === "S").map(m => m.id)])')),
-    [[['POST', '/api/messages/R/move', { thread: 'S', ids: ['R2'] }]], ['R'], ['R', 'R2']]);
+    [[['POST', '/api/messages/R/move', { replyTo: 'S', ids: ['R2'] }]], ['R'], ['R', 'R2']]);
   assert.equal(nav.run('VM.hlStream().selection'), null);
 });
 
@@ -11953,7 +12040,8 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   await run(`
     const oldHead = { id: 'msg_old', seq: 0, createdAt: 500, from: { kind: 'member', id: 'owner' }, content: '更早的楼', parts: [] };
     const newReply = { id: 'msg_6', topicId: 'first', seq: 6, createdAt: 6000, from: { kind: 'member', id: 'a' }, thread: 'msg_old', replyTo: 'msg_old', content: '旧楼新回复', parts: [] };
-    reply(topicPath('first', 'messages?thread=msg_old&summary=true'), [oldHead, newReply]);
+    reply(topicPath('first', 'messages?thread=msg_old&limit=1&summary=true'), [oldHead]);
+    reply(topicPath('first', 'messages?thread=msg_old&before=9007199254740991&limit=20&summary=true'), [oldHead, newReply]);
     emit('message.appended', { message: newReply });
   `);
   await settlePanel();
@@ -11961,6 +12049,22 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
     json('VM.hlStream().items.slice(-2).map(x => [x.mid, !!x.inFloor])'),
     [['msg_old', false], ['msg_6', true]],
   );
+});
+
+test('a plugin card links to its settings page without a manifest configuration form', () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  mountConsolePlugin(nav, 'remote-access');
+  nav.run(`
+    HLP.plugins = [{name:'remote-access',title:'Remote',state:'started',needs:[],provides:[]}];
+    HLP.config = {env:{},groups:[]};
+    HLP.hooks = []; hlEnsure = () => {}; HU.extSel.plugins = 'p:remote-access';
+  `);
+  assert.equal(nav.run('VM.hlExt().sel.configAddress'), 'remote-access');
+  assert.equal(nav.run('VM.hlExt().sel.configGroup'), null);
+  nav.run("hlPluginIndexApply(HLP.plugins.map(p => ({...p, state:'disabled'})), {})");
+  assert.equal(nav.run('VM.hlExt().sel.configAddress'), '');
+  assert.equal(nav.run('VM.hlExt().sel.configGroup'), null);
 });
 
 test('plugin details and system settings show their registered fields independently of package source', () => {

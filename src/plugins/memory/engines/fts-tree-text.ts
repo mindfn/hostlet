@@ -5,7 +5,7 @@ const stopwords = new Set((
   'a an and are as at be by for from how i in is it me of on or that the this to was were what with you ' +
   '的 了 与 和 及 在 把 为 是 有 用 请 我 你 它 这 那 这个 那个 什么 怎么 如何 是否 可以'
 ).split(' '));
-const identifiers = /artifacts\/[^\s/\x60<>"#?[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
+const identifiers = /[\w.-]+\/[^\s/\x60<>"#?[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
 
 function words(text: string): string[] {
   const result: string[] = [];
@@ -54,7 +54,7 @@ export function passagesOf(doc: MemoryDoc): Passage[] {
     if (end > start) passages.push({ heading, line: start + 1, endLine: end, body: lines.slice(start, end).join('\n') });
   }
 
-  if (doc.kind === 'file' && /\.md$/i.test(doc.meta?.relPath ?? '')) {
+  if (doc.kind === 'file' && /\.md$/i.test(doc.origin.doc ?? '')) {
     let fence = '';
     for (const [i, line] of lines.entries()) {
       const marker = line.match(/^ {0,3}(\x60{3,}|~{3,})(.*)$/);

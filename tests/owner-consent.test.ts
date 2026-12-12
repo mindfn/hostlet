@@ -85,7 +85,7 @@ async function consentHost(home?: string) {
     return found.id;
   };
   /** The owner says something in the console, replying to a message. */
-  const say = async (content: string, place: { replyTo?: string; quote?: string; thread?: string; targets?: string[] } = {}) => {
+  const say = async (content: string, place: { replyTo?: string; quote?: string; targets?: string[] } = {}) => {
     const res = await fetch(`${t.host.url}/api/topics/${topic.id}/messages`, {
       method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
       body: JSON.stringify({ content, targets: [], ...place }),
@@ -143,7 +143,8 @@ test('only the owner\'s direct reply to the unchanged card, by its requester, co
   assert.match(await t.consent(id), /不是宿主核实过的机主原话/);
   // A main-line quote, or words merely put in the card's floor, are not a reply to it.
   assert.match(await t.consent((await t.say('好', { quote: id })).id), /不是直接回复/);
-  assert.match(await t.consent((await t.say('好', { thread: id })).id), /不是直接回复/);
+  const sibling = await t.say('补充', { replyTo: id });
+  assert.match(await t.consent((await t.say('好', { replyTo: sibling.id })).id), /不是直接回复/);
   const words = (await t.say('好', { replyTo: id })).id;
   assert.match(await t.consent(words, t.bob), /提请成员/);
   state.version = 2;
@@ -201,7 +202,7 @@ test('cards that need a fill, change who approves, or have no snapshot stay for 
   assert.match(await tryCard(await t.ask('demo.loose', { what: 'x' })), /没有记下当时的对象快照/);
   const config = t.entry.ops().ops.find((one) => one.name === 'host.config_set')!;
   assert.match(config.consent!({ scope: 'settings', updates: { 'approval.rules': [] } } as never)!, /approval\.rules/);
-  assert.equal(config.consent!({ scope: 'settings', updates: { 'a2a.recent': 5 } } as never), undefined);
+  assert.equal(config.consent!({ scope: 'settings', updates: { 'a2a.inputBudget': 5 } } as never), undefined);
   assert.deepEqual(state.runs, []);
 });
 

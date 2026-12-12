@@ -1,3 +1,4 @@
+import { turnCommand } from './fixtures/turn-command.ts';
 import { createInterface } from 'node:readline';
 
 const [protocol, scenario] = process.argv.slice(2);
@@ -120,7 +121,7 @@ if (protocol === 'claude') {
         } else reply(id, { configOptions: config('acp-confirmed') });
         break;
       case 'session/prompt': {
-        const last = String(params.prompt.at(-1).text).split(/\n\n\[(?:旁观背景|Background)/)[0]!.trim().split('\n').at(-1);
+        const last = turnCommand(String(params.prompt.at(-1).text));
         if (last === 'hold') {
           pending = id;
           break;
@@ -139,7 +140,7 @@ if (protocol === 'claude') {
         break;
       case 'turn/start': {
         const remoteId = `turn-${++sequence}`;
-        const last = String(params.input.at(-1).text).split(/\n\n\[(?:旁观背景|Background)/)[0]!.trim().split('\n').at(-1);
+        const last = turnCommand(String(params.input.at(-1).text));
         if (last === 'reroute') {
           rerouted('old-turn', 'stale');
           rerouted(remoteId, 'codex-rerouted');

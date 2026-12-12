@@ -394,7 +394,7 @@ test('the public SDK operations describe their actual successful JSON responses'
   t.a2a.hold(true);
   const posted = await call<{ message: { id: string } }>('channel.send', topic + '/messages', { content: 'First message' });
   const followup = await call<{ message: { id: string } }>('channel.send', topic + '/messages', {
-    content: `${mention(ann.handle)} Follow-up for the contract test\n!slow 450`, quote: posted.message.id,
+    content: `${mention(ann.handle)} Follow-up for the contract test\n!slow 450`, replyTo: posted.message.id,
   });
   t.messages.remove(posted.message.id, 'owner');
   const history = await call<{ id: string; replyToDeleted?: boolean }[]>('channel.messages', topic + '/messages');
@@ -1140,11 +1140,21 @@ test('annotation follow-ups are shadow turns with writeback, terminal status and
   const failed = await run('read', failureRef);
   assert.equal(failed.delivery.status, 'failed');
   assert.equal(failed.delivery.targets[0].error, '按要求失败');
+  const originalAttempt = t.a2a.turns(topic.id, { memberId: second.id })[0]!;
+  const outstanding = () => t.a2a.pending({ topicId: topic.id, memberId: second.id }).map(({ messageId }) => messageId);
+  assert.deepEqual(outstanding(), originalAttempt.trace!.delivered);
+  assert.deepEqual(originalAttempt.trace!.read, []);
+  await t.instances.seal(topic.id, second.id); // Force replay of the same failing input.
   const retry = await run('ask', { ...failureRef, to: [second.id] });
   assert.deepEqual(retry.entries, failed.entries);
+  assert.deepEqual(outstanding(), originalAttempt.trace!.delivered);
   await until(() => t.a2a.turns(topic.id, { memberId: second.id })[0]?.status === 'failed' &&
     t.a2a.turns(topic.id, { memberId: second.id })[0]?.id !== failed.delivery.targets[0].turnId, 'new retry turn');
   assert.equal((await run('read', failureRef)).delivery.status, 'failed');
+  const replay = t.a2a.turns(topic.id, { memberId: second.id })[0]!;
+  assert.equal(replay.replyId, originalAttempt.replyId);
+  assert.deepEqual(replay.trace!.delivered, originalAttempt.trace!.delivered);
+  assert.deepEqual(outstanding(), replay.trace!.delivered);
   assert.deepEqual(await fetch(t.host.url + '/api/topics/' + topic.id + '/messages').then((response) => response.json()), []);
 });
 

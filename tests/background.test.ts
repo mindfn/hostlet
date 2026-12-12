@@ -369,17 +369,22 @@ test('background cards link only to a positioned public source and keep it when 
     return { id, card: t.messages.page(here.id).at(-1)! };
   };
   for (const [source, expected] of [[origin.id, origin.id], [foreign.id, null], [privateSource.id, null], [deleted.id, null], [unpositioned.id, null]] as const) {
-    assert.equal(start(source).card.replyTo, expected);
+    const shown = start(source).card;
+    assert.equal(shown.replyTo, null);
+    const ref = shown.parts.find((p) => p.type === 'reference');
+    assert.equal(ref?.type === 'reference' ? ref.address : null, expected ? 'chat-' + here.id + '/' + expected : null);
   }
   const { id, card } = start(silent.id);
-  assert.equal(card.replyTo, origin.id);
+  assert.equal(card.replyTo, null);
+  assert.ok(card.parts.some((p) => p.type === 'reference' && p.address.endsWith(origin.id)));
   t.messages.discardReply(silent.id);
   t.messages.remove(card.id, actor.id);
   await until(() => !background.get(id), 'deleted card to be replaced');
   const job = (await jobs(t, here.id, true)).find(row => row.id === id)!;
   assert.notEqual(job.messageId, card.id);
   const replacement = t.messages.get(job.messageId!)!;
-  assert.deepEqual([replacement.replyTo, replacement.thread, replacement.to], [origin.id, null, [actor.id]]);
+  assert.deepEqual([replacement.replyTo, replacement.thread, replacement.to], [null, null, [actor.id]]);
+  assert.ok(replacement.parts.some((p) => p.type === 'reference' && p.address.endsWith(origin.id)));
 });
 
 test('restart reconciles only open jobs, reports in the original thread, and wakes the recipient', async () => {

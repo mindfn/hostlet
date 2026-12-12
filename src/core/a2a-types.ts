@@ -31,8 +31,12 @@ export interface LiveTurn {
   seq?: number;
   /** Number of parts that were already in the reply before this attempt. */
   priorParts?: number;
-  /** The messages read by this turn that its default reply still accounts for. */
+  /** Every addressed message handed to this turn, at its start or by an accepted append. Only grows. */
+  delivered: string[];
+  /** Delivered messages at the default reply's position that its successful end settles: not claimed or deferred. */
   read: string[];
+  /** Delivered messages not yet claimed by an exact reply and not deferred, on any floor. */
+  unclaimed: string[];
   dispatchedAt?: number;
   model?: string;
   usage?: Usage;
@@ -41,23 +45,31 @@ export interface LiveTurn {
   followUpOf?: string;
 }
 
+// Snapshot at publication. A later edit to a message's replyTo must not rewrite the turn.
+export type TurnReply = { kind: 'post' | 'default' | 'relay'; messageId: string; replyTo: string | null };
+
 export interface TurnTrace {
   parts: Part[];
-  /** All input sources, including reads later accounted for by a separate post. */
+  /** What this attempt actually settled: its successful default reply and its exact independent replies. */
   read: string[];
+  /** Every addressed message handed to this attempt, settled or not. */
+  delivered: string[];
+  /** Given back to ordinary delivery even if this attempt failed or was canceled. */
+  deferred: string[];
+  replies?: TurnReply[];
 }
 
-export type DeliveredFloor = { floor: string; seq: number };
 export type TurnPreview = { content: string; steps: StepSummary };
 export type PriorBaseline = { parts: number; steps?: StepSummary };
 export type SavedTurnMeta = {
   read: string[];
+  delivered: string[];
+  deferred: string[];
+  replies?: TurnReply[];
   preview?: TurnPreview;
   failure?: TurnFailure;
   retryAt?: number;
   modelMismatch?: string;
-  delivered?: DeliveredFloor;
-  cutoff?: number;
   prior?: PriorBaseline;
   followUpOf?: string;
 };
@@ -139,12 +151,15 @@ export interface QueuedRetry extends RetryRequest {
 }
 export type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: QueuedRetry; mode: 'replay' };
 export type PriorAttempt = { turn: TurnRecord; reply: Message };
-export type PreparedInput = { text: string; attachmentPaths?: string[]; cutoff?: number };
+export type PreparedInput = { text: string; attachmentPaths?: string[] };
 export type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
-  turnId?: string; client?: string; read?: () => string[]; previous?: PriorAttempt; followUpOf?: string;
+  turnId?: string; client?: string; previous?: PriorAttempt; followUpOf?: string;
+  /** What this attempt is handed, and which of it its default reply can settle. */
+  inputs?: TurnInputs;
   /** Runs inside the opening transaction so delivery can clear the retried row in the same commit. */
   onOpened?: () => void;
 };
+export type TurnInputs = { delivered: string[]; read: string[] };
 export type InterruptedTurn = Pick<TurnRecord, 'id' | 'topicId' | 'memberId'>;
 export type RecoveryNotice = { from: Sender; content: string };
 
@@ -166,10 +181,9 @@ export const floorExcerpt = (message?: Message) => {
 export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
   topicId: string; from: Sender; content: string; targets?: string[]; replyTo?: string;
   requireRecipient?: boolean;
-  quote?: boolean; thread?: string; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
+  quote?: boolean; gather?: boolean; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
 };
 export type SendOptions = { recordChange?: (message: Message) => void };
-export type WakeGate = (topicId: string, memberId: string, waiting: readonly Message[]) => readonly string[];
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
 export type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'>;
 export type MessageReceiver = NonNullable<PluginMemberRegistration['receive']>;
@@ -188,8 +202,7 @@ export interface A2A extends HandoffConsumer {
    * on the floor `fromThread` heads there; without one, on the floor of the member's running turn, else the main line.
    *
    * `replyTo`: the message this one answers. The reply joins that floor or starts a floor under that message.
-   * `quote` keeps a citation on the main line. Without an answer or citation, `thread` lets a plugin put a
-   * message under an existing floor head.
+   * `quote` keeps a citation on the main line. `gather` asks for a single completion once all clients finish.
    *
    * `parts`: structured content such as a card or an external excerpt. Excerpts carry their own original text.
    * Plugin members use explicit targets. Identities declared as conversation input share the
@@ -205,9 +218,9 @@ export interface A2A extends HandoffConsumer {
   worksIn(topicId: string, memberId: string): boolean;
   /** Most recent people-to-agent conversations, then other published repliers. */
   recentContacts(topicId: string): Iterable<string>;
-  /** Who has not yet read what was addressed to them. There is no queue: a message is in the channel, read or unread. */
+  /** Waiting for delivery, including deferred items, excluding live inputs and failed/canceled attempts awaiting retry. */
   unread(topicId: string): Unread[];
-  /** All visible messages from others since this member's read position. */
+  /** Channel browsing counts since the viewer's cursor, independent of addressed receipts. */
   unreadCount(topicId: string, memberId: string): number;
   unreadCounts(memberId: string): Map<string, number>;
   live(topicId: string): LiveTurn[];
@@ -219,14 +232,8 @@ export interface A2A extends HandoffConsumer {
   lastModel(memberId: string): { model: string; turnId: string; at: number } | null;
   /** The actual model reported for one turn, if any. */
   turnModel(turnId: string): string | null;
-  /** Unread delivery receipts, including those for a member who cannot currently be woken. */
+  /** All unsettled addressed receipts, including in-flight, failed, canceled and currently ineligible inputs. */
   pending(filter: { topicId?: string; memberId?: string }): Pick<Unread, 'messageId' | 'memberId'>[];
-  /** Keep the returned message IDs unread until they are eligible for automatic turn delivery. */
-  registerWakeGate(gate: WakeGate): () => void;
-  /** Ask the ordinary delivery scheduler to check this topic again. */
-  wake(topicId: string): Promise<void>;
-  /** Close these pending receipts without adding input to a running turn. May join a send transaction. */
-  settle(memberId: string, messageIds: readonly string[]): number;
   /**
    * While held, normal delivery pauses. New messages are stored unread until delivery resumes.
    */
@@ -257,34 +264,16 @@ export interface A2A extends HandoffConsumer {
   /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
   withReplyDetail(message: Message): Message;
   /**
-   * The member has read by itself: the whole topic up to now, or the messages named. A member reads what the
-   * host hands it at a turn, what it pulls or greps and then marks, and what it asks for by id.
-   * Returns how many were waiting and are now read.
+   * Explicitly settle a receipt (for example, a card answer) or all outstanding receipts.
+   * This does not add to a live turn's delivery list. Looking up a message alone does not settle it.
    */
   markRead(topicId: string, memberId: string, messageId?: string | string[]): number;
   /** The member looked these up in its running turn without answering them. Those still waiting for it, on the same floor
    * and in the turn's visibility, deepen the turn as a hand-over would; they stay waiting. Handled ones do not count. */
   markSeen(topicId: string, memberId: string, messageIds: readonly string[]): void;
-  /** A page of one floor the member read in its running turn. Moves the floor's delivered position to the page's end when the page reaches back to the first message past it. */
-  markCovered(topicId: string, memberId: string, floor: string, shown: readonly Message[]): void;
   /** Defer extra/appended messages in the current running turn until after this turn finishes. */
   defer(topicId: string, memberId: string, messageIds: string[]): { deferred: string[]; remaining: number };
 }
-
-export type FloorActivity = {
-  thread: string | null;
-  headSeq?: number;
-  authors: Sender[];
-  count: number;
-  from: number;
-  to: number;
-};
-
-export type OtherFloorActivity = {
-  recent: boolean;
-  floors: FloorActivity[];
-  omitted?: { count: number; from: number };
-};
 
 export interface TurnInit {
   topicId: string;
@@ -299,21 +288,23 @@ export interface TurnInit {
   trigger?: Message;
   /** Where the turn's default reply will appear. */
   reply?: Pick<LiveTurn, 'replyTo' | 'thread'> & { visibility?: Message['visibility'] };
-  /** Everything in the topic the member has not been given yet, oldest first. */
+  /** Addressed inputs in channel order followed by the selected public background. */
   messages: Message[];
   /**
    * The ids among `messages` that this batch hands to the member: what it is to deal with now. The rest is context.
    * `Message.to` is not the same thing: a revision can add recipients to a message that was said before.
    */
   addressed: string[];
-  /** For the first turn a session has here only (a new one, or one made outside the host and taken in): what was said just before, so the member knows where the channel stands. */
-  recent?: Message[];
-  /** How many older messages were left out (they are in the topic's channel file). */
-  earlier?: number;
-  /** Messages since the member was last given the channel that are not handed over now: not addressed to it, and before the last few. */
-  skipped?: { count: number; from: number; to: number };
-  /** Read-only public activity through this ordinary batch's frozen boundary. Call only when rendering it. */
-  otherFloorActivity?: (limit: number) => OtherFloorActivity | undefined;
+  /** Other members actually executing in this topic, with only anchors the turn is allowed to cite. */
+  running?: Pick<LiveTurn, 'memberId' | 'replyTo'>[];
+  /** Selected paths in newest-activity order. Presentation never decides which work is settled. */
+  trees?: { anchor?: string; ids: string[] }[];
+  /** Related context shown in full, never a receipt or an attachment grant. */
+  full?: ReadonlySet<string>;
+  /** Visible unread nodes omitted by the projection. Omitted requests remain pending. */
+  skipped?: { count: number; from: number; to: number; addressed?: number };
+  /** Some addressed item in this delivery needs an independent reply away from the default position. */
+  crossFloor?: boolean;
   /** True when this input joins a turn that is already running. */
   append: boolean;
   /** System instruction before the messages being replayed. */
@@ -322,6 +313,9 @@ export interface TurnInit {
 
 declare module '../runtime/runtime.ts' {
   interface Services {
+    /** Optional synchronous projection of the code-point cost of a message block. */
+    turnBlocks: (topicId: string, member: Member, scope: Message['visibility'], count: number) =>
+      (message: Message, kind: import('./a2a-window.ts').BlockKind, lookup?: string) => number;
     a2a: A2A;
   }
   interface Events {
@@ -363,24 +357,18 @@ export const configuredModel = Symbol('configured model');
 export const replyVisibility = Symbol('reply visibility');
 export const priorReply = Symbol('prior reply');
 export const revisedReply = Symbol('revised reply');
-export const sources = Symbol('input sources');
 export const deferred = Symbol('deferred messages');
-export const deliveredFloor = Symbol('delivered floor seq');
-export const activityCutoff = Symbol('activity scan cutoff');
 export const stopReason = Symbol('stop reason');
 export type TextMessage = { id: string | undefined; start: number; prefix?: string };
 export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
-  [independent]: { posted: string[]; claimed: Set<string>; outsideRead: Set<string> };
+  [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string> };
   [textMessage]?: TextMessage;
   [processMessages]: Set<string>;
   [configuredModel]?: string;
   [replyVisibility]: Message['visibility'];
   [priorReply]?: Message;
   [revisedReply]?: true;
-  [sources]: Set<string>;
   [deferred]: Set<string>;
-  [deliveredFloor]?: DeliveredFloor;
-  [activityCutoff]?: number;
   [stopReason]?: string;
 };
 
@@ -410,6 +398,11 @@ export interface TurnKernelHooks {
   onChannelUpdated(topicId: string): void;
   silentHandledForOwner(read: readonly string[]): string[];
   onTurnIdle(topicId: string): void;
+  /**
+   * Runs inside the closing transaction, before `turn.ended`: write what the attempt settled. `settled` is the
+   * default reply's share on success and empty otherwise; exact independent replies settled when they were posted.
+   */
+  onTurnSettled(live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', settled: readonly string[]): void;
   isHeld(): boolean;
   canAcceptSelfTurn(topicId: string, memberId: string): boolean;
   canFollowUp(topicId: string, memberId: string): boolean;

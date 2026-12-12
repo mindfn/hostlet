@@ -171,7 +171,7 @@
       }
      ]
     },
-    { "type": "view", "id": "$.enginePanel", "when": "$.enginePanel" },
+    { "type": "view", "id": "$.enginePanel", "data": "$.panelInput", "when": "$.enginePanel" },
     {
      "type": "section",
      "title": "t:wsMemory.s10",
@@ -225,8 +225,7 @@
           "icon": "jump",
           "act": "plugin:memory/hlMemoryGo",
           "args": {
-           "url": "@url",
-           "file": "@file"
+           "url": "@url"
           },
           "when": "@url"
          }
@@ -353,17 +352,7 @@
    "searchPartial": "{0} · 至少 {1} 条，显示 {2} 条，可收窄查询",
    "searchStats": "{0} · 共 {1} 条，显示 {2} 条",
    "confirmSuffix": "{0}？",
-   "recommended": " · 推荐",
-   "current": " · 当前",
-   "modelSpec": "{0} GB · {1} 维 · {2} tokens",
-   "modelReq": "建议内存 {0} GB、磁盘 {1} GB",
-   "customModel": "自定义模型",
-   "customPlaceholder": "组织名/模型名",
-   "envRam": "{0} GB 内存",
-   "envDisk": "可用磁盘 {0} GB",
-   "needPython": "需要 uv 或 python3",
    "save": "保存",
-   "errModelId": "请填写模型 ID",
    "noteTitle": "标题",
    "noteContent": "内容",
    "noteTags": "标签",
@@ -431,17 +420,7 @@
    "searchPartial": "{0} · at least {1} found, showing {2}. Narrow the search for more.",
    "searchStats": "{0} · {1} total, showing {2}",
    "confirmSuffix": "{0}?",
-   "recommended": " · Recommended",
-   "current": " · Current",
-   "modelSpec": "{0} GB · {1}d · {2} tokens",
-   "modelReq": "Recommended: {0} GB RAM, {1} GB disk",
-   "customModel": "Custom model",
-   "customPlaceholder": "org/model-name",
-   "envRam": "{0} GB RAM",
-   "envDisk": "{0} GB free disk",
-   "needPython": "Requires uv or python3",
    "save": "Save",
-   "errModelId": "Please enter a model ID",
    "noteTitle": "Title",
    "noteContent": "Content",
    "noteTags": "Tags",

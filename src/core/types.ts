@@ -261,7 +261,7 @@ export const stepsSchema = object({ count: countValue, tools: countValue, failed
 
 export const messageSchema = object({
   id: stringValue, topicId: stringValue, seq: { type: ['integer', 'null'] },
-  from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, threadable: booleanValue, attachments: strings,
+  from: senderSchema, to: strings, replyTo: nullableString, thread: nullableString, floorEarlier: countValue, threadable: booleanValue, attachments: strings,
   content: stringValue, parts: partsSchema, steps: stepsSchema,
   visibility: { oneOf: [{ type: 'string', enum: ['all', 'shadow'] }, strings] },
   status: { type: ['string', 'null'], enum: [...messageStatusSchema.enum, null] },

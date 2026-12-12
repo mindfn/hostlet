@@ -1,3 +1,4 @@
+import { turnCommand } from './fixtures/turn-command.ts';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -48,7 +49,7 @@ function probePlugin(state: {
         send(input) {
           state.sends?.push(`${ctx.member.handle}:${input.turnId}`);
           const env = last?.memberEnv ?? {};
-          const fresh = input.text.trimEnd().split(/\r?\n/).pop() ?? input.text;
+          const fresh = turnCommand(input.text);
           if (fresh.includes('!hold')) {
             let release!: () => void;
             const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -314,7 +315,7 @@ test('turn trajectory redacts member env secrets across split chunks, thinking, 
           return input.sessionId ?? 'traj-session';
         },
         send(input) {
-          const cmd = input.text.trimEnd().split(/\r?\n/).pop() ?? '';
+          const cmd = turnCommand(input.text);
           if (cmd.includes('!throw-send')) {
             throw new Error(`send boom ${env.REG ?? ''} / ${env.PROC ?? ''}`);
           }

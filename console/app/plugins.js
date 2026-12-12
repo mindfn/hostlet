@@ -139,6 +139,7 @@ function hlPluginIndexApply(plugins, index) {
       PLUG_ROUTES.set(view.route, { plugin: pk, space: view.space || 'workspace', item: !!view.item, panel: view.panel || '' });
       PAGES[view.route] = function () { return pdlView(id); };
       registration.routes.push(view.route);
+      if (view.configPage && view.space === 'settings' && !view.item) registration.configAddress = view.route;
     });
     (frag.topicViews || []).forEach(function (view) {
       const target = view.view || view.id;

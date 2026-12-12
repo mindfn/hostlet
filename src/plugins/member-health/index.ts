@@ -129,7 +129,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
       function sourceFor(active: Active, replacement: string) {
         const seen = messages.forMember(replacement);
         if (active.reply.thread && !seen.get(active.reply.thread)) return [];
-        const ids = new Set(active.turn.trace?.read ?? active.reply.read);
+        const ids = new Set(active.turn.trace?.delivered ?? active.turn.trace?.read ?? active.reply.read);
         if (active.reply.replyTo) ids.add(active.reply.replyTo);
         return [...ids].flatMap((id) => {
           const message = seen.get(id);

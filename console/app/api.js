@@ -584,7 +584,10 @@ function hlEnsureFloor(t, thread) {
   const reads = t.floorReads ??= new Set();
   if (reads.has(thread)) return;
   reads.add(thread);
-  hlFetch('GET', '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(thread) + '&summary=true').then(function (page) {
+  const path = '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(thread);
+  Promise.all([hlFetch('GET', path + '&limit=1&summary=true'),
+    hlFetch('GET', path + '&before=' + Number.MAX_SAFE_INTEGER + '&limit=20&summary=true')]).then(function (pages) {
+    const page = pages.flat();
     if (HL.topic !== t || (t.chatView || 'floors') !== 'floors') return;
     if (!page.length) return;
     const byId = new Map(hlVisibleMessages(page).map(function (m) { return [m.id, m]; }));
@@ -1123,7 +1126,7 @@ function hlConnect() {
         t.queuedRetries = hlQueuedRetries(s.queuedRetries, t.live);
         s.live.forEach(function (turn) {
           const live = t.live[turn.messageId];
-          if (live && live.turnId === turn.turnId) live.read = turn.read;
+          if (live && live.turnId === turn.turnId) { live.delivered = turn.delivered; live.read = turn.read; live.unclaimed = turn.unclaimed; }
         });
         hlStreamMarkDirty();
         render(true);

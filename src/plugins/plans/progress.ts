@@ -187,11 +187,14 @@ export function latestWork(
       continue;
     }
     const reply = getMessage(turn.replyId);
-    const attempt = !reply ? a2a.turns(topicId, { turnId: turn.id })[0]?.silent : undefined;
+    const detail = !reply || turn.status === 'failed' ? a2a.turns(topicId, { turnId: turn.id })[0] : undefined;
+    const attempt = !reply ? detail?.silent : undefined;
     const read = reply?.read ?? attempt?.read ?? [];
     const independent = read.some((id) => id !== reminderId && related(id));
     if (reminderId && (reply?.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
-    if (!related(turn.replyId) && !independent && !related(reply?.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
+    // A failed flat answer has no settlement. Only its trigger identifies the failed reminder.
+    const failedReminder = turn.status === 'failed' && reminderId && (detail?.trace ?? detail?.silent)?.delivered[0] === reminderId;
+    if (!failedReminder && !related(turn.replyId) && !independent && !related(reply?.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
     if (!reply && !attempt) continue;
     if (turn.status === 'failed' && !history.get(turn.replyId) && !attempt) continue;
     return { memberId, turn, reply, attempt };
@@ -334,7 +337,7 @@ export function planProgress(
       signals: { ...signals, activity: { kind: 'advancing', reason } },
     });
     const readsPlan = (turn: ReturnType<typeof a2a.live>[number], inScope = related) =>
-      inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.read.some(inScope);
+      inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.delivered.some(inScope);
     if (plan.waiting) {
       const waiting = plan.waiting;
       const request = waitRequest(plan);
@@ -343,6 +346,8 @@ export function planProgress(
       const place = reminderPlace(runtime, plan, reader);
       const askedTopic = requestTopic(request) ?? topic.id;
       const receipt = plan.reminder?.split('/')[1];
+      const settled = (id: string, source: string | undefined) =>
+        !!source && runtime.get('messages').forMember(reader).get(id)?.read.includes(source);
       const inReminder = (message: Pick<MessageHead, 'replyTo' | 'thread'>) =>
         receipt !== undefined && (message.replyTo === receipt || message.thread === receipt)
         || askedId !== undefined && (message.replyTo === askedId || message.thread === place?.fromThread);
@@ -352,14 +357,14 @@ export function planProgress(
         && head.status !== 'failed' && head.status !== 'canceled' && head.content.trim();
       const answered = place && headsOf(askedTopic, reader).find((head) => head.seq !== null
         && (after === undefined ? head.createdAt > waiting.since : head.seq > after) && answers(head)
-        && (inReminder(head) || !askedId && (floor ? head.thread === floor : on(head))));
+        && (inReminder(head) || settled(head.id, receipt) || settled(head.id, askedId) || !askedId && (floor ? head.thread === floor : on(head))));
       if (answered) return { signals, answered: { ...answered, topicId: askedTopic } };
       // A refused cross-topic tool send can have its addressed receipt in a different destination floor.
       const sent = place && receipt ? runtime.get('messages').forMember(reader).get(receipt) : undefined;
       if (sent && sent.seq !== null && sent.to.includes(waiting.on) && a2a.worksIn(sent.topicId, reader)
         && (sent.topicId !== askedTopic || sent.thread !== place?.fromThread)) {
         const answer = headsOf(sent.topicId, reader).find((head) => head.seq !== null && head.seq > sent.seq! && answers(head)
-          && (head.replyTo === sent.id || head.thread === sent.id || !!sent.thread && head.thread === sent.thread && planRefs(head.content).includes(plan.id)));
+          && (head.replyTo === sent.id || head.thread === sent.id || settled(head.id, sent.id) || !!sent.thread && head.thread === sent.thread && planRefs(head.content).includes(plan.id)));
         if (answer) return { signals, answered: { ...answer, topicId: sent.topicId } };
       }
       const reviewing = (id?: string | null) => {
@@ -460,7 +465,7 @@ export function planProgress(
     }
     if (inferred) {
       const { memberId, messageId } = inferred;
-      if (facts.live.some((turn) => turn.memberId === memberId && (readsPlan(turn) || turn.replyTo === messageId || turn.read.includes(messageId)))) return advancing('turn');
+      if (facts.live.some((turn) => turn.memberId === memberId && (readsPlan(turn) || turn.replyTo === messageId || turn.delivered.includes(messageId)))) return advancing('turn');
       if (facts.unread.some((item) => item.memberId === memberId && (related(item.messageId) || item.messageId === messageId))) {
         const queued = pending(inferred.since);
         if (queued) return queued;

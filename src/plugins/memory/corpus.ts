@@ -2,12 +2,13 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { address, isDirRef, isTopicRef, referenceMark, withExcerpts } from 'hostlet/sdk';
+import { isDirRef, isTopicRef, referenceMark, withExcerpts } from 'hostlet/sdk';
 import type {
-  Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult, MemoryWhere,
+  Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult,
   Message, Topic,
 } from 'hostlet/sdk';
-import { CANDIDATE_LIMIT, documentKey } from './engines/search.ts';
+import { CANDIDATE_LIMIT } from './engines/search.ts';
+import { artifact, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
 import type { NoteStore } from './notes.ts';
 
 const BATCH = 200;
@@ -49,7 +50,8 @@ class Catalogue extends Map<string | null, Map<string, Stamp>> {
     const file = doc.kind === 'file' ? { mtimeMs: doc.meta!.mtimeMs!, size: doc.meta!.size! } : undefined;
     let page: PageLinks | undefined;
     if (doc.kind === 'page') {
-      const { sectionPlugin, rowAddresses, rowMessages } = doc.meta!;
+      const { sectionPlugin, rowMessages } = doc.meta!;
+      const { rowAddresses } = doc.origin;
       const items = Object.keys(rowAddresses ?? {}).map((id) => 'item:' + id);
       page = { plugin: sectionPlugin!, topicId: doc.topicId!, keys: ['plugin:' + sectionPlugin, ...items, ...(rowMessages ?? [])],
         addressed: rowAddresses ? doc : undefined };
@@ -60,10 +62,6 @@ class Catalogue extends Map<string | null, Map<string, Stamp>> {
   }
 }
 
-function documentFile(name: string): boolean {
-  return !name.startsWith('.') && /^[^/\\]+\.(md|txt)$/i.test(name);
-}
-
 async function missing<T>(read: Promise<T>): Promise<T | undefined> {
   try {
     return await read;
@@ -71,20 +69,6 @@ async function missing<T>(read: Promise<T>): Promise<T | undefined> {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return undefined;
   }
-}
-
-export function whereOf(doc: MemoryDoc, query?: string, range?: { line: number; endLine: number; heading?: string }): MemoryWhere {
-  const addresses = doc.meta?.rowAddresses;
-  if (query && addresses && Object.hasOwn(addresses, query)) {
-    return { url: '#' + addresses[query], label: query };
-  }
-  const topicId = doc.meta?.source?.topicId ?? doc.topicId;
-  const messageId = doc.kind === 'message' ? doc.id : doc.meta?.source?.messageId;
-  const url = topicId ? `#${messageId ? address.message(topicId, messageId) : address.topic(topicId)}` : '#memory';
-  const file = doc.meta?.relPath;
-  const label = file ? `${file}${range?.heading ? ` §${range.heading}` : ''} L${range?.line ?? 1}${range && range.endLine !== range.line ? `–L${range.endLine}` : ''}`
-    : doc.meta?.source?.doc ?? url;
-  return { url, label, ...(topicId ? { topicId } : {}), ...(messageId ? { messageId } : {}), ...(file ? { file, line: 1, ...range } : {}) };
 }
 
 export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: CorpusChange) => void) {
@@ -100,7 +84,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
   const placeOf = (topic: Topic): Place => ({ topicId: topic.id, topicPath: topics.path(topic.id).map((node) => node.title), tags: topic.tags });
 
   const topicDoc = (topic: Topic, place = placeOf(topic)) => fingerprint({
-    ...place, id: `topic:${topic.id}`, kind: 'topic', title: topic.title, who: '主题', text: topic.title, state: 'active',
+    ...place, origin: originOf({ topicId: topic.id }), id: `topic:${topic.id}`, kind: 'topic', title: topic.title, who: '主题', text: topic.title, state: 'active',
     createdAt: topic.createdAt, updatedAt: topic.createdAt,
     meta: { parentId: topic.parentId, dirRefs: topics.refsOf(topic.id).map((ref) => ref.path), topicRefs: topic.refs.filter(isTopicRef).map((ref) => ref.topicId), archivedAt: topic.archivedAt },
   });
@@ -108,12 +92,13 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     const text = withExcerpts(item, [referenceMark(item).trimStart(), item.content].filter(Boolean).join('\n\n'));
     if (item.from.kind === 'system' || item.seq === null || !text.trim()) return undefined;
     return fingerprint({
-      ...place, id: item.id, kind: 'message', title: '', who: members.get(item.from.id)?.name ?? item.from.id, text,
+      ...place, origin: originOf({ topicId: item.topicId, messageId: item.id }), id: item.id, kind: 'message', title: '', who: members.get(item.from.id)?.name ?? item.from.id, text,
       state: 'active', createdAt: item.createdAt, updatedAt: item.createdAt,
       meta: { authorId: item.from.id, thread: item.thread, replyTo: item.replyTo, read: item.read },
     }, item.parts);
   };
   const noteDoc = (note: MemoryNote): MemoryDoc => fingerprint({
+    origin: (note.source && resolveSource(note.source)?.origin) ?? originOf({ topicId: note.source?.topicId ?? note.topicId }),
     id: note.id, kind: 'note', topicId: note.topicId, topicPath: note.topicId ? topics.path(note.topicId).map((node) => node.title) : [],
     tags: note.tags, title: note.title ?? '', who: note.who, text: note.text, state: note.state, version: note.version,
     createdAt: note.at, updatedAt: note.updatedAt, meta: { authorId: note.authorId, source: note.source },
@@ -123,7 +108,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const summary = topics.summary(topic.id).trim();
       if (summary) {
         yield fingerprint({
-          ...place, id: `page:${topic.id}:summary`, kind: 'page', title: '摘要', who: '摘要', text: summary, state: 'active',
+          ...place, origin: originOf({ topicId: topic.id, doc: 'summary.md' }), id: summaryId(topic.id), kind: 'page', title: '摘要', who: '摘要', text: summary, state: 'active',
           createdAt: topic.createdAt, updatedAt: topic.createdAt, meta: { sectionPlugin: 'topics' },
         });
       }
@@ -135,11 +120,10 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
         const addresses = item.rowAddresses && Object.keys(item.rowAddresses).length ? item.rowAddresses : undefined;
         const messages = item.rowMessages?.length ? [...new Set(item.rowMessages)] : undefined;
         yield fingerprint({
-          ...place, id: `page:${topic.id}:${item.id}`, kind: 'page', title: item.title, who: item.title, text, state: 'active',
+          ...place, origin: originOf({ topicId: topic.id }, addresses), id: `page:${topic.id}:${item.id}`, kind: 'page', title: item.title, who: item.title, text, state: 'active',
           createdAt: topic.createdAt, updatedAt: topic.createdAt, meta: {
             sectionPlugin: owner,
             ...(item.rowIds ? { rowIds: item.rowIds } : {}),
-            ...(addresses ? { rowAddresses: addresses } : {}),
             ...(messages ? { rowMessages: messages } : {}),
           },
         });
@@ -157,7 +141,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const path = join(root, name);
       const stat = await missing(lstat(path));
       if (!stat?.isFile() || stat.size > FILE_BYTES) continue;
-      const id = `file:${topic.id}:${relPath}`;
+      const id = fileId(topic.id, relPath);
       const previous = keepCached && known.get(topic.id)?.get(id)?.file;
       if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) {
         keepCached(id);
@@ -166,8 +150,8 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const text = await missing(readFile(path, 'utf8'));
       if (text === undefined || Buffer.byteLength(text) > FILE_BYTES) continue;
       yield fingerprint({
-        ...place, id, kind: 'file', title: name, who: relPath, text, state: 'active',
-        createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { relPath, mtimeMs: stat.mtimeMs, size: stat.size },
+        ...place, origin: originOf({ topicId: topic.id, doc: relPath }), id, kind: 'file', title: name, who: relPath, text, state: 'active',
+        createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { mtimeMs: stat.mtimeMs, size: stat.size },
       });
     }
   }
@@ -432,21 +416,21 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const place = placeOf(topic);
       const doc = messageDoc(message, place);
       if (!doc) return undefined;
-      return { ...doc, where: whereOf(doc), ...(context ? { context: { before: neighbour(message, 'before', place), after: neighbour(message, 'after', place) } } : {}) };
+      return { ...doc, where: whereOf(doc.origin), ...(context ? { context: { before: neighbour(message, 'before', place), after: neighbour(message, 'after', place) } } : {}) };
     }
     const match = /^(topic|page|file):([^:]+)(?::(.+))?$/.exec(id);
     const topic = match && live(match[2]!);
     if (!topic || !match) return undefined;
     if (match[1] === 'topic') {
       const doc = topicDoc(topic);
-      return { ...doc, where: whereOf(doc) };
+      return { ...doc, where: whereOf(doc.origin) };
     }
     const place = placeOf(topic);
     const file = match[3];
-    if (match[1] === 'file' && (!file || !file.startsWith('artifacts/') || basename(file) !== file.slice('artifacts/'.length))) return undefined;
+    if (match[1] === 'file' && (!file || !artifact(file))) return undefined;
     const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, basename(file!)) : pageDocs(topic, place);
     for await (const doc of docs) {
-      if (doc.id === id && live(topic.id)) return { ...doc, where: whereOf(doc) };
+      if (doc.id === id && live(topic.id)) return { ...doc, where: whereOf(doc.origin) };
     }
     return undefined;
   }
@@ -505,7 +489,8 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const entries = known.get(topicId);
       if (!entries) continue;
       if (key) {
-        const id = 'id' in key ? key.id : `file:${topicId}:${key.path}`;
+        const id = 'id' in key ? key.id : topicId ? fileId(topicId, key.path) : undefined;
+        if (!id) continue;
         const stamp = entries.get(id);
         if (stamp) consider(id, stamp);
         continue;
@@ -532,11 +517,10 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
   }
 
   async function searchExact(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>> {
-    const key = documentKey(query);
-    if (key || !query || (opts.kinds && !opts.kinds.includes('message'))) return exactSources(query, opts, key);
+    if (!query || (opts.kinds && !opts.kinds.includes('message'))) return exactSources(query, opts, undefined);
     const messages = await exactMessages(query, opts);
     if (opts.kinds?.length === 1) return messages;
-    const other = await exactSources(query, opts, key);
+    const other = await exactSources(query, opts, undefined);
     const hits = [...messages.hits, ...other.hits].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     return { by: 'exact', total: messages.total + other.total, hits: hits.slice(0, opts.limit),
       ...(messages.partial || other.partial ? { partial: true } : {}) };
@@ -548,9 +532,12 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       for (const subscriptions of listeners.values()) for (const release of subscriptions) await release();
       listeners.clear();
     },
-    exactRows(query: string, opts: MemorySearchFilters) {
+    direct(query: string, opts: MemorySearchFilters) {
       const pages = known.linked.get('item:' + query);
-      if (!pages) return undefined;
+      if (!pages) {
+        const key = documentKey(query);
+        return key && exactSources(query, opts, key);
+      }
       const matches = Array.from(pages, (page) => page.addressed!).filter((page) => (!opts.topicIds || opts.topicIds.includes(page.topicId!))
         && opts.authorId === undefined && (!opts.kinds || opts.kinds.includes('page'))
         && (opts.since === undefined || page.createdAt >= opts.since)

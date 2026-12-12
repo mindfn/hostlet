@@ -26,9 +26,9 @@ const channelStateOutput = object({
     turnId: stringValue, topicId: stringValue, memberId: stringValue, messageId: stringValue,
     origin: { type: 'string', enum: ['host', 'self'] }, depth: numberValue, parts: partsSchema, startedAt: numberValue,
     replyTo: stringValue, thread: stringValue, seq: numberValue, priorParts: numberValue, ...deletedReferences,
-    read: strings, dispatchedAt: numberValue, model: stringValue, stopping: booleanValue, followUpOf: stringValue,
+    delivered: strings, read: strings, unclaimed: strings, dispatchedAt: numberValue, model: stringValue, stopping: booleanValue, followUpOf: stringValue,
     usage: usageSchema,
-  }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'read'])),
+  }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'delivered', 'read', 'unclaimed'])),
   unread: array(object({ messageId: stringValue, memberId: stringValue, from: senderSchema, deferred: booleanValue }, ['messageId', 'memberId', 'from'])),
   queuedRetries: array(object({
     topicId: stringValue, memberId: stringValue, replyId: stringValue, turnId: stringValue,
@@ -51,7 +51,9 @@ export const a2aPlugin: Plugin = {
     for (const declaration of [
       { key: 'chat.floorFoldAt', kind: 'number' as const, default: 3, minimum: 1, maximum: 100, unit: 'items' as const, presets: [1, 3, 4, 6, 8, 10, 15, 20], section: 'general', label: { default: '楼内回复折叠条数', translations: { zh: '楼内回复折叠条数', en: 'Fold floors at' } }, description: { default: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', translations: { zh: '打开主题时，一栋楼的回复达到这个条数就收起（手动展开或收起只留在当前浏览会话中，切题或刷新后重新按此规则收起）。看着主题时新来的回复不会让楼折叠。', en: 'When a topic opens, a floor with at least this many replies starts folded (manual expand/collapse stays in memory for the current visit and resets when switching topics or refreshing). Replies that arrive while you are reading never fold it.' } } },
       { key: 'chat.floorTail', kind: 'number' as const, default: 2, minimum: 0, maximum: 50, unit: 'items' as const, presets: [0, 1, 2, 3, 5, 8], section: 'general', label: { default: '折叠后保留最新回复', translations: { zh: '折叠后保留最新回复', en: 'Replies kept when folded' } }, description: { default: '楼收起后，楼主下面默认仍然显示的最新回复条数；设为 0 表示默认全收起（待你处理和进行中的回复仍会露出）。', translations: { zh: '楼收起后，楼主下面默认仍然显示的最新回复条数；设为 0 表示默认全收起（待你处理和进行中的回复仍会露出）。', en: 'How many of the newest replies stay visible under a folded floor head; 0 folds ordinary replies away by default while keeping replies waiting for you or still streaming visible.' } } },
-      { key: 'a2a.recent', kind: 'number' as const, default: 20, minimum: 0, maximum: 200, unit: 'items' as const, presets: [0, 5, 10, 20, 30, 50, 100], section: 'runtime', label: { default: '新会话附带消息', translations: { zh: '新会话附带消息', en: 'Recent context messages' } }, description: { default: '新进主题或交接后重开会话时，默认带给成员的最近消息条数。', translations: { zh: '新进主题或交接后重开会话时，默认带给成员的最近消息条数。', en: 'Number of recent messages included in the first turn of a new session.' } } },
+      { key: 'a2a.inputBudget', kind: 'number' as const, default: 6000, minimum: 1, integer: true, presets: [4000, 6000, 8000], section: 'runtime',
+        label: { default: '每批消息字数', translations: { zh: '每批消息字数', en: 'Message budget per batch' } },
+        description: { default: '定向全文优先，最早一条必投。其余依次给相关路径、上文和旁观，未展开的点名留待后续投递。', translations: { zh: '定向全文优先，最早一条必投。其余依次给相关路径、上文和旁观，未展开的点名留待后续投递。', en: 'Budget in Unicode code points. Always include the oldest request. Unshown requests stay pending.' } } },
       { key: 'a2a.maxDepth', kind: 'number' as const, default: 0, minimum: 0, integer: true, unit: 'levels' as const, presets: [0, 5, 10, 20, 50], section: 'runtime', label: { default: '成员接力上限', translations: { zh: '成员接力上限', en: 'Max member relay depth' } }, description: { default: '成员之间连续 @ 接力的最大深度；0 表示不限，找人不受此限制。', translations: { zh: '成员之间连续 @ 接力的最大深度；0 表示不限，找人不受此限制。', en: 'Maximum relay depth between members; 0 means unlimited, and mentioning the owner is not limited.' } } },
       { key: 'a2a.defaultMember', kind: 'member' as const, default: '', section: 'members', label: { default: '默认回复成员', translations: { zh: '默认回复成员', en: 'Default member' } }, description: { default: '新主题里没有指定成员时默认回复的成员。', translations: { zh: '新主题里没有指定成员时默认回复的成员。', en: 'Default member that replies when a new topic does not mention anyone.' } } },
     ]) ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [declaration] }));
@@ -65,6 +67,7 @@ export const a2aPlugin: Plugin = {
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
       silentHandledForOwner: (ids) => delivery.kernelHooks.silentHandledForOwner(ids),
       onTurnIdle: (topicId) => delivery.kernelHooks.onTurnIdle(topicId),
+      onTurnSettled: (live, outcome, settled) => delivery.kernelHooks.onTurnSettled(live, outcome, settled),
       isHeld: () => delivery.kernelHooks.isHeld(),
       canAcceptSelfTurn: (topicId, memberId) => delivery.kernelHooks.canAcceptSelfTurn(topicId, memberId),
       canFollowUp: (topicId, memberId) => delivery.kernelHooks.canFollowUp(topicId, memberId),
@@ -85,9 +88,6 @@ export const a2aPlugin: Plugin = {
       worksIn: (topicId, memberId) => delivery.worksIn(topicId, memberId),
       recentContacts: delivery.recentContacts,
       pending: delivery.pending,
-      wake: delivery.wake,
-      registerWakeGate: (gate) => delivery.registerWakeGate(gate),
-      settle: delivery.settle,
       turnSummaries: kernel.turnSummaries,
       settledUsage: kernel.settledUsage,
       lastModel: kernel.lastModel,
@@ -117,7 +117,6 @@ export const a2aPlugin: Plugin = {
       claimInterrupted: delivery.claimInterrupted,
       markRead: delivery.markRead,
       markSeen: delivery.markSeen,
-      markCovered: delivery.markCovered,
       defer: delivery.defer,
     };
     ctx.hook('topic.records', () => TRACE_DIR);
@@ -144,7 +143,7 @@ export const a2aPlugin: Plugin = {
     ctx.provide('a2a', a2a);
 
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => (turn.silent?.read ?? [turn.replyId]).every((id) => {
+      .filter((turn) => (turn.silent ? [...turn.silent.delivered, ...turn.silent.read] : [turn.replyId]).every((id) => {
         const audience = messages.storedRouting(id);
         return audience && visibleTo(audience.visibility, memberId);
       }))
@@ -164,7 +163,6 @@ export const a2aPlugin: Plugin = {
         attachments: { type: 'array', items: { type: 'string' }, description: '当前主题已上传或登记原件的附件路径' },
         replyTo: { type: 'string', description: '要在楼内回复的消息编号' },
         quote: { type: 'string', description: '要在主线上引用的消息编号' },
-        thread: { type: 'string', description: '所属楼的楼主编号' },
         targets: { type: 'array', items: { type: 'string', member: true }, description: '显式指定的收件成员' },
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
       }, ['id']),
@@ -173,12 +171,12 @@ export const a2aPlugin: Plugin = {
         draft: draftSchema,
       }, ['message', 'targets']), sdk: true,
       http: ['POST', '/api/topics/:id/messages'],
-      run({ id, content: words = '', attachments = [], replyTo, quote, thread, targets, draftRevision }) {
+      run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision }) {
         const content = words.trim();
         const found = requireTopic(topics, id);
         if (!content && !attachments.length) throw new Error('消息不能为空');
         if (targets) a2a.checkTargets(id, targets);
-        const place = replyTo !== undefined ? { replyTo } : quote !== undefined ? { replyTo: quote, quote: true } : { thread };
+        const place = replyTo !== undefined ? { replyTo } : quote !== undefined ? { replyTo: quote, quote: true } : {};
         let draft: Draft | undefined, notifyDraft: (() => void) | undefined;
         const recordChange = draftRevision === undefined ? undefined : () => {
           const saved = topics.saveDraft(id, draftRevision, '', { afterCommit: (notify) => { notifyDraft = notify; } });

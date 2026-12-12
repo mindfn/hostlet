@@ -103,7 +103,7 @@ test('a file given with a message is kept in the topic\'s folder and named to wh
   const message = t.messages.get(pointed.message.id)!;
   const said = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_topics_message', member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).join('\n');
   assert.ok(said.includes(`对比 [${again.name}：${join(topic.dir, again.path)}] 和 [图片9]`), 'the mark is said with the path; a mark for no file stays as written');
-  assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）`), 'the file the text does not point at follows');
+  assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）\n\n未展开 0 条。`), 'the unreferenced file follows the body before the unread count');
 
   t.topics.saveDraft(topic.id, 0, '没发出去的话');
   const listedDrafts = (await (await fetch(`${base}/api/drafts`)).json()) as { topicId: string; replyTo: string | null; quote: string | null; refs: unknown[]; text: string }[];
@@ -193,7 +193,7 @@ test('sending clears the channel draft only when draftRevision matches and leave
   const quoted = await send({ content: newer.text, quote: other.id, draftRevision: newer.revision });
   assert.ok(quoted.ok);
   const quotedBody = await quoted.json() as { message: { replyTo: string; thread: string | null }; draft: object };
-  assert.equal(quotedBody.message.replyTo, other.id);
+  assert.equal(quotedBody.message.replyTo, null);
   assert.equal(quotedBody.message.thread, null);
   assert.deepEqual(quotedBody.draft, { revision: 5, text: '', replyTo: null, quote: null, refs: [] });
   assert.deepEqual(t.topics.draft(topic.id), quotedBody.draft);
@@ -246,8 +246,8 @@ test('the message index is rebuilt from the topics\' channel files when it is mi
   const { DatabaseSync } = await import('node:sqlite');
   const topic = t.topics.create({ title: 't' });
   const first = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '第一条', to: ['mem_a'] });
-  const second = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'mem_a' }, content: '第二条', replyTo: first.id, thread: first.id });
-  const open = t.messages.openReply({ topicId: topic.id, memberId: 'mem_b', turnId: 'turn_x', replyTo: second.id, thread: first.id });
+  const second = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'mem_a' }, content: '第二条', replyTo: first.id });
+  const open = t.messages.openReply({ topicId: topic.id, memberId: 'mem_b', turnId: 'turn_x', replyTo: second.id });
   t.messages.closeReply(open.id, { content: '第三条', parts: [], status: 'completed', read: [first.id] });
   await t.close(true);
 

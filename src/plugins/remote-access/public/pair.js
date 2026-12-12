@@ -12,11 +12,8 @@
     for (const element of document.querySelectorAll('[data-en]')) element.textContent = element.dataset.en;
   }
   form.querySelector('#destination').textContent = location.origin;
-  if (location.hash) {
-    const code = location.hash.slice(1);
-    history.replaceState(null, '', location.pathname);
-    if (/^[a-z2-9]{8}$/i.test(code)) input.value = code;
-  }
+  // Discard fragments from older links. Only the user can fill the code field.
+  if (location.hash) history.replaceState(null, '', location.pathname);
   const install = form.querySelector('#install'), redeem = form.querySelector('#redeem');
   const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
@@ -24,17 +21,6 @@
     install.hidden = false;
     redeem.hidden = true;
     input.disabled = key.disabled = true;
-    if (input.value) {
-      const preview = form.querySelector('#preview'), copy = form.querySelector('#copy');
-      preview.value = input.value;
-      form.querySelector('#transfer').hidden = false;
-      copy.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(preview.value);
-          copy.textContent = zh ? copy.dataset.copiedZh : copy.dataset.copiedEn;
-        } catch { preview.focus(); preview.select(); }
-      };
-    }
     form.querySelector('#browser').onclick = () => {
       install.hidden = true;
       redeem.hidden = false;

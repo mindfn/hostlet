@@ -1,22 +1,24 @@
 import { mkdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { HttpError, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
+import { checkZone, credentials, hostname, uuid } from './cloudflare-zone.ts';
 
-const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
-const hostLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const hostname = (text: string) => text.length <= 253 && text.includes('.') && text.split('.').every(label => hostLabel.test(label));
 type Named = { kind: 'named'; id: string; hostname: string; needsDns: boolean };
 type Channel = Named | { kind: 'quick' };
-type State = { channel?: Channel; enabled: boolean };
-type Gateway = { listen(port: number): Promise<string>; publish(origin?: string): void; unlisten(): void };
-type Selection = { mode: string; name?: string; hostname?: string; id?: string };
+type State = { port?: number; channel?: Channel; enabled: boolean };
+type Gateway = { listen(port: number, beforeSwitch?: () => void): Promise<string>; publish(origin?: string): void; unlisten(): void };
+type Selection = { mode: string; hostname?: string };
+function action(result: { id?: string; needsDns: boolean }) {
+  return !result.id ? 'create' : result.needsDns ? 'bind' : 'reuse';
+}
 
-export function cloudflare(home: Home, dir: string, gateway: Gateway, port: number, changed: () => void) {
+export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: () => void) {
   const stateFile = join(dir, 'channel.json');
   const config = join(dir, 'ingress.yml');
   const empty = join(dir, 'empty.yml');
   const state = readJson<State>(stateFile, { enabled: false });
+  const port = () => state.port ?? 4180;
   const persist = () => writeDocuments(home, [{ path: stateFile, value: state, mode: 0o600 }]);
   const args = (file: string) => ['tunnel', '--config', file, '--no-autoupdate'];
   let task: Child | undefined;
@@ -29,11 +31,12 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
     if (disposed) throw new HttpError(409, '网关正在关闭');
   }
   // Do not pass a shell command or expose the CLI output in the console: it can include credentials.
-  async function command(action: string, argv: string[]) {
+  async function command(action: string, cert: string, argv: string[]) {
     assertActive();
     let output = '';
-    const child = task = startChild('cloudflared', [...args(empty), ...argv], {
-      cwd: dir, onLine(line) { if (output.length < 65536) output += line; },
+    const child = task = startChild('cloudflared', [...args(empty), '--origincert', cert, ...argv], {
+      cwd: dir, env: { TUNNEL_FORCE_PROVISIONING_DNS: undefined, TUNNEL_CRED_FILE: undefined },
+      onLine(line) { if (output.length < 65536) output += line; },
     });
     const timeout = setTimeout(() => child.kill(), 60_000);
     try {
@@ -47,34 +50,54 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
     }
   }
 
+  function inspect(domain: string) {
+    const saved = state.channel;
+    return checkZone(dir, domain, saved?.kind === 'named' && saved.hostname === domain ? saved.id : undefined);
+  }
+
+  async function check(input: string) {
+    const domain = hostname(input);
+    const result = await inspect(domain);
+    if (result.status !== 'ready') return { hostname: domain, status: result.status };
+    return { hostname: domain, status: 'ready', mode: action(result) };
+  }
+
   async function select(input: Selection): Promise<Channel> {
-    if (input.mode === 'resume' && state.channel) return state.channel;
     if (input.mode === 'quick') return { kind: 'quick' };
-    const domain = input.hostname?.trim().toLowerCase() ?? '';
-    if (!hostname(domain)) throw new HttpError(400, '请输入完整域名，不含协议、端口或路径');
-    if (input.mode === 'adopt') {
-      const id = input.id?.trim() ?? '';
-      if (!uuid.test(id)) throw new HttpError(400, '请输入已有隧道的完整 UUID');
-      return { kind: 'named', id, hostname: domain, needsDns: false };
+    const domain = hostname(input.hostname || '');
+    const result = await inspect(domain);
+    assertActive();
+    if (result.status !== 'ready' || input.mode !== action(result)) {
+      throw new HttpError(409, '域名或授权状态已变化，请重新检查');
     }
-    const name = input.name?.trim() ?? '';
-    if (input.mode !== 'create' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$/.test(name)) {
-      throw new HttpError(400, '请输入隧道名');
+    let id = result.id;
+    if (!id) {
+      const name = domain.length <= 63 ? domain : 'hostlet-' + createHash('sha256').update(domain).digest('hex').slice(0, 24);
+      const created = await command('创建隧道', result.cert, ['create', '--output', 'json', name]);
+      try { id = JSON.parse(created)?.id; } catch { /* A successful create may already have reserved the name. */ }
+      if (typeof id !== 'string' || !uuid.test(id)) throw new HttpError(502, '未取得新隧道 UUID，请检查 Cloudflare 中的隧道');
     }
-    const created = await command('创建隧道', ['create', '--output', 'json', name]);
-    let id: unknown;
-    try { id = JSON.parse(created)?.id; } catch { /* A successful create may have already reserved the name. */ }
-    if (typeof id !== 'string' || !uuid.test(id)) throw new HttpError(502, '未取得新隧道 UUID。请检查 Cloudflare 中的隧道后选择接管。');
-    return { kind: 'named', id, hostname: domain, needsDns: true };
+    const channel: Named = { kind: 'named', id, hostname: domain, needsDns: result.needsDns };
+    if (channel.needsDns) {
+      // A failed DNS change can be retried without creating another tunnel.
+      state.channel = channel;
+      state.enabled = false;
+      persist();
+      await command('添加 DNS 路由', result.cert, ['route', 'dns', id, domain]);
+      channel.needsDns = false;
+    }
+    return channel;
   }
 
   function launch(channel: Channel, target: string) {
     assertActive();
     if (channel.kind === 'named') {
-      if (!uuid.test(channel.id) || !hostname(channel.hostname)) throw new HttpError(400, '无效的隧道配置');
+      hostname(channel.hostname);
+      const file = credentials(dir, channel.id);
+      if (!file) throw new HttpError(409, '本机缺少该隧道的凭据文件');
       // JSON is valid YAML. Use a private config, independent of any existing cloudflared service.
       writeDocuments(home, [{ path: config, mode: 0o600, value: {
-        tunnel: channel.id, 'credentials-file': join(homedir(), '.cloudflared', channel.id + '.json'),
+        tunnel: channel.id, 'credentials-file': file,
         ingress: [{ hostname: channel.hostname, service: target }, { service: 'http_status:404' }],
       } }]);
     }
@@ -102,7 +125,7 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
     });
   }
 
-  async function start(input: Selection) {
+  async function start(input?: Selection) {
     if (busy || running) throw new HttpError(409, '请先停止当前通道');
     assertActive();
     busy = true;
@@ -111,19 +134,14 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
       if (!await onPath('cloudflared')) throw new HttpError(409, '未找到 cloudflared，请先安装并加入 PATH');
       assertActive();
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const target = await gateway.listen(port);
+      const target = await gateway.listen(port(), assertActive);
       assertActive();
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
-      const channel = await select(input);
+      // Restore from the known local credentials even when the management API is unavailable.
+      const channel = input ? await select(input) : state.channel;
+      if (!channel) throw new HttpError(409, '没有可恢复的通道');
       assertActive();
       state.channel = channel;
-      if (channel.kind === 'named' && channel.needsDns) {
-        // Persist the created UUID first. A DNS failure can be retried without another create.
-        state.enabled = false;
-        persist();
-        await command('添加 DNS 路由', ['route', 'dns', channel.id, channel.hostname]);
-        channel.needsDns = false;
-      }
       state.enabled = true;
       persist();
       launch(channel, target);
@@ -135,6 +153,32 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
       busy = false;
       changed();
     }
+  }
+
+  async function configure(next: number) {
+    if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
+    if (next === port()) return;
+    const save = () => {
+      assertActive();
+      writeDocuments(home, [{ path: stateFile, value: { ...state, port: next }, mode: 0o600 }]);
+      state.port = next;
+    };
+    if (!running || !state.channel) { save(); changed(); return; }
+    busy = true;
+    try {
+      const target = await gateway.listen(next, save);
+      const previous = running;
+      running = undefined;
+      await previous?.stop();
+      assertActive();
+      launch(state.channel, target);
+      error = '';
+    } catch (cause) {
+      if (!running) gateway.unlisten();
+      error = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
+        ? '该网关端口已被占用，请换一个端口' : '未能切换网关端口，请检查通道状态';
+      throw new HttpError(409, error);
+    } finally { busy = false; changed(); }
   }
 
   async function stop(unload = false) {
@@ -152,8 +196,8 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
     finally { busy = false; error = ''; if (!unload) changed(); }
   }
   return {
-    start, stop,
-    restore: () => state.enabled && !home.checkOnly ? start({ mode: 'resume' }) : Promise.resolve(),
-    status: () => ({ channel: state.channel, active: !!running, busy, error, port }),
+    start, stop, check, configure,
+    restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
+    status: () => ({ channel: state.channel, active: !!running, busy, error, port: port() }),
   };
 }

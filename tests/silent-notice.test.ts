@@ -117,7 +117,7 @@ test('main-line operational notices become silentHandled only after all recipien
     targets: [ann.id],
     content: '!fail\n失败巡检',
   });
-  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && m.read.includes(nFailed.id)), 'failed reply to nFailed');
+  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && !m.read.length && t.a2a.turns(topic.id).some((turn) => turn.replyId === m.id && turn.trace?.delivered.includes(nFailed.id))), 'failed reply to nFailed');
   assert.equal((await fetchDetail(nFailed.id)).silentHandled, undefined, 'failed reply never collapses notice');
 
   // 4. Cards, conversational senders (owner, external IM connector) and in-floor notices never collapse.
@@ -145,7 +145,7 @@ test('main-line operational notices become silentHandled only after all recipien
     topicId: topic.id,
     from: fixtures.notifier().sender,
     to: [ann.id],
-    thread: mOwner.id,
+    replyTo: mOwner.id,
     content: '!say NO_REPLY\n历史楼内通知',
   });
   const specialIds = [nCard.id, mOwner.id, mBridge.id, nInFloor.id];
@@ -186,7 +186,7 @@ test('main-line operational notices become silentHandled only after all recipien
   await t.close();
 });
 
-test('openingContext skips read-and-silent operational notices for the member while keeping dialogue, failed notices, and connector inputs', async () => {
+test('a new session keeps the single background position and separates failed notices from silent receipts', async () => {
   const fixtures = testPlugins();
   const seenInits: TurnInit[] = [];
   const spyPlugin: Plugin = {
@@ -199,11 +199,10 @@ test('openingContext skips read-and-silent operational notices for the member wh
     },
   };
   const t = await testHost(undefined, [fixtures.plugin, spyPlugin]);
-  t.config.set('settings', 'a2a.recent', 3);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'opening-context-clean' });
 
-  // 1. Earlier human message (should survive in openingContext instead of being evicted by silent notices).
+  // An earlier public post accompanies the first connector input once.
   const earlyOwner = t.messages.publish({
     topicId: topic.id,
     from: owner,
@@ -211,7 +210,7 @@ test('openingContext skips read-and-silent operational notices for the member wh
     content: '早期背景：关键锚点 ALPHA',
   });
 
-  // 2. External human connector message answered with NO_REPLY (must stay in openingContext).
+  // 2. External human connector message answered with NO_REPLY.
   const { message: bridgeMsg } = t.a2a.send({
     topicId: topic.id,
     from: fixtures.bridge().sender,
@@ -244,15 +243,18 @@ test('openingContext skips read-and-silent operational notices for the member wh
   const ownerView = await getJson<WireMessage[]>(`${t.host.url}/api/topics/${topic.id}/messages`);
   assert.equal(ownerView.find((m) => m.id === multiWithOwner.id)?.silentHandled, undefined, 'owner has not marked multiWithOwner read yet');
 
-  // 5. Operational notice whose turn failed (must NOT be skipped from openingContext).
+  // A failed operational input stays unsettled without becoming background.
   const { message: failedNotice } = t.a2a.send({
     topicId: topic.id,
     from: fixtures.notifier().sender,
     targets: [ann.id],
     content: '!fail\n异常巡检 GAMMA',
   });
-  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && m.read.includes(failedNotice.id)), 'failed notice turn');
+  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && !m.read.length && t.a2a.turns(topic.id).some((turn) => turn.replyId === m.id && turn.trace?.delivered.includes(failedNotice.id))), 'failed notice turn');
 
+  assert.ok(seenInits.some((init) => init.addressed.includes(bridgeMsg.id) && init.messages.some(({ id }) => id === earlyOwner.id)));
+  assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some(({ messageId }) => messageId === failedNotice.id));
+  const newPublic = t.messages.publish({ topicId: topic.id, from: owner, to: [], content: 'current public background' });
   // Seal/reset ann's session so the next message starts a brand-new opening session.
   await t.instances.seal(topic.id, ann.id);
   seenInits.length = 0;
@@ -267,13 +269,11 @@ test('openingContext skips read-and-silent operational notices for the member wh
 
   const openingInit = seenInits.find((init) => init.opening);
   assert.ok(openingInit, 'expected an opening turn.init');
-  const recentIds = (openingInit.recent ?? []).map((m) => m.id);
+  const recentIds = openingInit.messages.map((m) => m.id).filter((id) => !openingInit.addressed.includes(id));
   for (const id of [...silentNoticeIds, multiWithOwner.id]) {
     assert.equal(recentIds.includes(id), false, `silent notice ${id} should be skipped from openingContext`);
   }
-  assert.deepEqual(recentIds, [earlyOwner.id, bridgeMsg.id, failedNotice.id],
-    'openingContext preserves early owner message, connector message, and failed notice within a2a.recent=3');
-  assert.equal(openingInit.earlier, 0, 'skipped silent notices do not inflate earlier count');
-
+  assert.deepEqual(recentIds, [newPublic.id], 'old background and attempted deliveries stay out of the current public window');
+  assert.equal(openingInit.skipped, undefined);
   await t.close();
 });

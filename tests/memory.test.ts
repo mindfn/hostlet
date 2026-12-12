@@ -90,7 +90,7 @@ type TreeDiagnostic = {
   };
 };
 const inspectTree = (t: Host, q?: string) => json<TreeDiagnostic>(t, inspectPath + (q ? '?' + new URLSearchParams({ q }) : ''));
-const selectMemory = (t: Host, id: 'fts-tree') => json(t, '/api/memory/engine', 'POST', { id });
+const selectMemory = (t: Host, id: string) => json(t, '/api/memory/engine', 'POST', { id });
 
 declare module '../src/runtime/runtime.ts' {
   interface Events { 'fixture.sections.changed': { topicIds: string[] } }
@@ -220,7 +220,7 @@ test('switching publishes and revokes an engine’s operations, member tools and
     name: 'dedicated', needs: ['memory'],
     start(ctx) {
       const memory = ctx.get('memory');
-      memory.registerEngine(ctx, fixture, { panel: 'alternate.view', skillsDir: source, register(scope) {
+      memory.registerEngine(ctx, fixture, { panel: { view: 'alternate.view', fragment: { views: { 'alternate.view': { blocks: [] } } } }, skillsDir: source, register(scope) {
         scope.group('alternate', 'Alternate engine');
         scope.op({ name: 'alternate.inspect', about: 'Inspect using the shared service', http: ['GET', route],
           agent: true, tool: { server: 'dedicated', name: 'alternate_inspect', plugin: 'dedicated' },
@@ -256,7 +256,12 @@ test('switching publishes and revokes an engine’s operations, member tools and
   assert.equal((await schema())[route], undefined);
   assert.equal((await readSkill()).isError, true);
   const firstTools = await memberTools();
+  const fragments = () => json<Record<string, { views: Record<string, unknown> }>>(t, '/api/console/pdl');
+  assert.equal((await fragments()).dedicated, undefined);
   await select('alternate');
+  assert.ok((await fragments()).dedicated?.views['alternate.view']);
+  await json(t, '/api/plugins/console/reload', 'POST');
+  assert.ok((await fragments()).dedicated?.views['alternate.view']);
   assert.deepEqual(notices, [{ kind: 'sources' }]);
   assert.equal((await rt.get('memory').status()).panel, 'alternate.view');
   assert.equal((await request(t, inspect)).status, 404);
@@ -274,6 +279,7 @@ test('switching publishes and revokes an engine’s operations, member tools and
   assert.ok(existsSync(nativeSkill));
   const old = entry.prepare('alternate.inspect', {}, {}).op;
   await select('fts-tree');
+  assert.equal((await fragments()).dedicated, undefined);
   assert.deepEqual(notices, [{ kind: 'sources' }, { kind: 'sources' }]);
   assert.equal((await request(t, route)).status, 404);
   assert.equal((await schema())[route], undefined);
@@ -295,6 +301,49 @@ test('switching publishes and revokes an engine’s operations, member tools and
   assert.equal(entry.ops().groups.some((g) => g.name === 'broken'), false);
   assert.equal(await entry.invoke('alternate.inspect', {}), 'alternate');
   assert.equal(entered, 2);
+});
+
+test('memory discovers candidate owners on changes, ignoring unrelated plugins and configuration writes', async (test) => {
+  let reads = 0;
+  const t = await testHost(undefined, [{
+    name: 'engine-provider', needs: ['memory'],
+    start(ctx) {
+      ctx.hook('memory.engines', () => {
+        reads++;
+        return {
+          id: 'alternate', title: 'Alternate', about: 'Direct engine hook',
+          open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+          async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+          modes: () => [{ id: 'custom', label: 'Custom' }],
+          search: async () => ({ by: 'custom', total: 0, hits: [] }),
+          status: () => ({ state: 'ready', label: 'Ready' }),
+        };
+      });
+    },
+  }]);
+  test.after(() => t.close());
+  const rt = t.host.runtime;
+  const memory = rt.get('memory');
+  await selectMemory(t, 'alternate');
+  const baseline = reads;
+  assert.ok(baseline > 0);
+  const changes: unknown[] = [];
+  test.after(t.watchPush('memory.changed', (event) => changes.push(event)));
+  await json(t, '/api/plugins/adapter-echo/reload', 'POST');
+  rt.emit('plugin.changed', { name: 'engine-provider', kind: 'configured' });
+  await memory.status();
+  await memory.search('lookup');
+  assert.equal(reads, baseline);
+  assert.deepEqual(changes, []);
+  await json(t, '/api/plugins/engine-provider/switch', 'POST', { action: 'disable' });
+  assert.equal((await memory.status()).unavailableEngineId, 'alternate');
+  assert.equal((await memory.search('lookup')).by, 'graph');
+  await json(t, '/api/plugins/engine-provider/switch', 'POST', { action: 'enable' });
+  assert.equal((await memory.search('lookup')).by, 'custom');
+  assert.equal(reads, baseline + 1);
+  await json(t, '/api/plugins/engine-provider/reload', 'POST');
+  assert.equal((await memory.search('lookup')).by, 'custom');
+  assert.equal(reads, baseline + 2);
 });
 
 test('fts-tree segments mixed text and locates the matching Markdown section with original line numbers', async () => {
@@ -325,11 +374,28 @@ test('fts-tree segments mixed text and locates the matching Markdown section wit
   assert.equal(hit.id, id);
   assert.match(hit.text, /cloud_queue\.v2-run/);
   assert.ok(hit.text.length <= 300);
+  const resource = 'res:topic/' + topic.id + '/artifacts/' + encodeURIComponent('手册.md');
   assert.deepEqual(hit.where, {
-    url: '#chat-' + topic.id, label: 'artifacts/手册.md §回滚说明 L8–L11', topicId: topic.id,
+    url: '#chat-' + topic.id + '?source=' + encodeURIComponent(JSON.stringify({ resource, locator: { text: '回滚说明' } })),
+    resource, label: 'artifacts/手册.md §回滚说明 L8–L11', topicId: topic.id,
     file: 'artifacts/手册.md', heading: '回滚说明', line: 8, endLine: 11,
   });
-  assert.equal((await memory.get(id))?.text, file);
+  const original = await memory.get(id);
+  assert.equal(original?.text, file);
+  assert.equal(original?.origin.resource, resource);
+  assert.deepEqual((await memory.search(resource)).hits.map((hit) => hit.id), [id]);
+  assert.equal((await memory.search(resource, { kinds: ['message'] })).total, 0);
+  assert.equal((await memory.search(resource, { author: 'nobody' })).total, 0);
+  assert.deepEqual((await inspectTree(t, resource)).query?.seedIds, [id]);
+  const source = memory.resolveSource({ topicId: topic.id, doc: hit.where.label });
+  assert.equal(source?.id, id);
+  assert.equal(source?.origin.url, hit.where.url);
+  assert.equal(memory.resolveSource({ topicId: topic.id, doc: resource })?.id, id);
+  assert.equal(memory.resolveSource({ topicId: 'top_elsewhere', doc: resource }), undefined);
+  for (const doc of ['files/手册.md', 'missing.md', 'summary.md.bak', 'artifacts/../x.md', 'artifacts/手册.md L8–L2']) {
+    assert.equal(memory.resolveSource({ topicId: topic.id, doc }), undefined);
+  }
+  assert.equal(memory.resolveSource({ topicId: topic.id, doc: 'summary.md', messageId: unrelated.id }), undefined);
   assert.equal((await search(t, '围栏内假标题', { kinds: 'file', mode: 'lexical' })).hits[0]?.where.heading, '概况');
   assert.equal((await search(t, '校准 序列', { mode: 'lexical' })).hits[0]?.id, 'topic:' + titled.id);
   assert.deepEqual((await search(t, 'cloud_queue.v2-run', { mode: 'lexical' })).hits.map(({ id }) => id), [id]);
@@ -360,11 +426,11 @@ test('fts-tree expands exactly one explicit hop and maintains all four edge type
   const floor = t.topics.create({ title: 'Conversation' });
   const from = { topicId: floor.id, from: owner };
   const root = t.messages.publish({ ...from, content: 'Opening message' });
-  const secondHop = t.messages.publish({ ...from, content: 'Unrelated sibling reply', thread: root.id, replyTo: root.id });
+  const secondHop = t.messages.publish({ ...from, content: 'Unrelated sibling reply', replyTo: root.id });
   const linked = t.messages.publish({ topicId: other.id, from: owner, content: 'Also see the external post' });
   const seed = t.messages.publish({
     ...from, content: `edgetrigger #chat-${other.id}/${linked.id} and #chat-${other.id}`,
-    thread: root.id, replyTo: root.id,
+    replyTo: root.id,
   });
   await selectMemory(t, 'fts-tree');
   const counts = { parent: baselineParents + 1, topic_ref: 1, thread: 2, chat_link: 2 };
@@ -632,12 +698,12 @@ test('memory MCP results are bounded and link to current sources without advanci
   const child = t.topics.create({ title: 'Child', parentId: root.id });
   const other = t.topics.create({ title: 'Elsewhere' });
   const thread = t.messages.publish({ topicId: child.id, from: owner, content: 'Floor opening' });
-  const before = t.messages.publish({ topicId: child.id, from: owner, content: 'Before in this floor', thread: thread.id });
+  const before = t.messages.publish({ topicId: child.id, from: owner, content: 'Before in this floor', replyTo: thread.id });
   const long = '找得到 ' + '证'.repeat(400);
   const asked = t.a2a.send({ topicId: child.id, from: owner, content: long, replyTo: before.id, targets: [ann.id] }).message;
   assert.equal(asked.thread, thread.id);
   t.messages.publish({ topicId: child.id, from: owner, content: 'Interleaving main line' });
-  const after = t.messages.publish({ topicId: child.id, from: owner, content: 'After in this floor', thread: thread.id });
+  const after = t.messages.publish({ topicId: child.id, from: owner, content: 'After in this floor', replyTo: thread.id });
   t.messages.publish({ topicId: other.id, from: owner, content: '找得到 elsewhere' });
   writeFileSync(join(child.dir, 'artifacts', '案卷.md'), 'line\n'.repeat(110) + 'latekeyword');
   const plan = await t.host.runtime.get('entry').invoke('plans.note', {
@@ -707,6 +773,15 @@ test('memory MCP results are bounded and link to current sources without advanci
   const reply = await inChild('tools/call', { name: 'memory_note', arguments: { text: 'A note taken during the turn' } });
   const noted = await memory.get(reply.content![0]!.text.match(/note_[\w-]+/)![0]);
   assert.deepEqual(noted?.note?.source, { topicId: child.id, messageId: prompt.id });
+  const source = t.messages.publish({ topicId: child.id, from: owner, content: 'another source' });
+  const saveFrom = (message: string) => inChild('tools/call', { name: 'memory_note', arguments: { text: 'An explicit source', message } });
+  const explicit = await saveFrom(source.id);
+  const savedNote = await memory.get(explicit.content![0]!.text.match(/note_[\w-]+/)![0]);
+  assert.deepEqual(savedNote?.note?.source, { topicId: child.id, messageId: source.id });
+  const hidden = t.messages.publish({ topicId: child.id, from: owner, visibility: [owner.id], content: 'private' });
+  assert.equal((await saveFrom(hidden.id)).isError, true);
+  const elsewhere = t.messages.publish({ topicId: root.id, from: owner, content: 'different topic' });
+  assert.equal((await saveFrom(elsewhere.id)).isError, true);
   await t.close();
 });
 
@@ -808,7 +883,7 @@ test('member author and topic filters apply before ranking, including an explici
   const bob = t.members.save({ name: 'Same Name', handle: 'bob', adapter: 'echo' });
   const from = (id: string) => ({ kind: 'member' as const, id });
   const own = t.messages.publish({ topicId: child.id, from: from(ann.id), content: 'Needle author history' });
-  const reply = t.messages.publish({ topicId: child.id, from: from(bob.id), thread: own.id, replyTo: own.id, content: 'Only a graph neighbor' });
+  const reply = t.messages.publish({ topicId: child.id, from: from(bob.id), replyTo: own.id, content: 'Only a graph neighbor' });
   const outside = t.messages.publish({ topicId: root.id, from: from(ann.id), content: 'Needle elsewhere' });
   for (let i = 0; i < 25; i++) {
     t.messages.publish({ topicId: child.id, from: from(bob.id), content: `Needle Needle mentions @ann ${i}` });
@@ -853,7 +928,7 @@ test('a broad tree recall falls back before graph ranking and finds an old liter
   }
   for (let i = 0; i < 4; i++) {
     const seed = t.messages.publish({ topicId: topic.id, from: owner, content: 'graphbudget graphbudget graphbudget' });
-    t.messages.publish({ topicId: topic.id, from: owner, replyTo: seed.id, thread: seed.id, content: 'Linked evidence' });
+    t.messages.publish({ topicId: topic.id, from: owner, replyTo: seed.id, content: 'Linked evidence' });
   }
   const lexical = await search(t, 'graphbudget', { topicId: topic.id, kinds: 'message', mode: 'lexical' });
   assert.equal(lexical.total, 511);

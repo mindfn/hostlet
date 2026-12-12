@@ -380,7 +380,7 @@ function hlReadBy(t, live) {
     if (m.from.kind !== 'member' || t.live[m.id] || m.status === 'processing') return;
     (m.read || []).forEach(function (mid) { put(mid, { memberId: m.from.id, reply: m.id, state: m.status === 'failed' ? 'failed' : m.status === 'canceled' ? 'canceled' : 'answered' }); });
   });
-  live.forEach(function (turn) { (turn.read || []).forEach(function (mid) { put(mid, { memberId: turn.memberId, reply: turn.messageId, state: 'working' }); }); });
+  live.forEach(function (turn) { (turn.unclaimed || []).forEach(function (mid) { put(mid, { memberId: turn.memberId, reply: turn.messageId, state: 'working' }); }); });
   return by;
 }
 /* A reply as a post: what the member said. How it got there (what it was given, thinking, tools) is the trajectory's to show.
@@ -826,13 +826,20 @@ VM.hlNavTop = function () {
   return { q: HU.topicQ, tagLabel: HU.topicTag ? '#' + HU.topicTag : '', filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
-const HL_NAV_DRAWER = matchMedia('(max-width: 960px)');
 function hlNavCanHide() { return S.route === 'chat' || S.route === 'home'; }
-HL_NAV_DRAWER.addEventListener('change', function () {
-  const closed = !HL_NAV_DRAWER.matches && S.navOpen;
+function hlDrawerLayoutChanged() {
+  const closed = !DRAWER_MEDIA.matches && S.navOpen;
   if (closed) S.navOpen = false;
-  if (closed || (!HL.topic && hlNavCanHide())) render(true);
-});
+  const visit = hlPanelVisit;
+  if (HL.topic && visit?.topic === HL.topic) {
+    // The overlay lasts only for this visit. Restore the desktop layout when the columns fit again.
+    navTabs('panel').open = !DRAWER_MEDIA.matches && (!!visit.carry || visit.saved.open);
+    S.ws.pop = null;
+    visit.shown = hlPanelShown();
+  }
+  if (closed || hlNavCanHide()) render(true);
+}
+DRAWER_MEDIA.addEventListener('change', hlDrawerLayoutChanged);
 function hlNavHidden() {
   if (!hlNavCanHide()) return false;
   if (HU.navCollapsed === true) return true;
@@ -1227,7 +1234,22 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       : { kind: 'msg', mid: mid, x: x, viaReader: viaReader, head: heads.has(mid) };
     pushEntry(entry);
     if (!replies) continue;
-    const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies), count = tc('hl.chat.replyCount', replies.length);
+    const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies);
+    // A page's first row tells how much earlier history is visible. Account for a pinned head and overlapping jumps.
+    let prior = 0, missing = 0;
+    const gaps = new Map();
+    for (const r of replies) {
+      if (r.m.seq == null) continue;
+      const pinned = !x.inFloor && x.m.seq < r.m.seq ? 1 : 0;
+      const gap = (r.m.floorEarlier || 0) - pinned - prior;
+      if (gap > 0) {
+        gaps.set(r.m.id, gap);
+        missing += gap;
+        prior += gap;
+      }
+      prior++;
+    }
+    const count = tc('hl.chat.replyCount', replies.length + missing);
     const headOpen = open || hlFloorHasExtraReveal(t, mid, replies);
     if (x.inFloor) {
       entry.floorSummary = {
@@ -1239,11 +1261,20 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       const alert = replies.some(function (reply) { return hlFloorNeedsOwner(t, reply); });
       if (long || alert) entry.floor = { label: tc(headOpen ? 'hl.chat.floorCollapse' : 'hl.chat.floorExpand', count), open: headOpen, toggle: long && !filtering, alert: alert };
     }
-    for (const replyEntry of hlFloorPlanEntries(t, mid, replies, filtering, open)) pushEntry(replyEntry);
+    for (const replyEntry of hlFloorPlanEntries(t, mid, replies, filtering, open)) {
+      const gap = gaps.get(replyEntry.mid);
+      if (gap && open && !filtering) pushEntry({ kind: 'earlier', mid: 'floor:earlier:' + replyEntry.mid,
+        floorMid: mid, anchor: replyEntry.mid, before: replyEntry.x.m.seq, count: gap });
+      pushEntry(replyEntry);
+    }
   }
   return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, readBy: readBy, entries: entries, byMid: byMid, keys: keys };
 }
 function hlStreamBuildEntry(plan, entry) {
+  if (entry.kind === 'earlier') return { kind: 'floor', mid: entry.mid, floorSummary: { toggle: {
+    act: 'hlFloorEarlier', args: { mid: entry.floorMid, anchor: entry.anchor, before: entry.before },
+    text: tc('hl.chat.loadEarlier') + ' · ' + tc('hl.chat.replyCount', entry.count)
+  } } };
   if (entry.kind === 'omit') return hlFloorOmit(entry.floorMid, entry.count, entry.run, entry.start, entry.end);
   if (entry.kind === 'deleted-head') {
     const out = { kind: 'floor', mid: entry.mid };
@@ -1290,6 +1321,7 @@ function hlObjId(o) {
 let HL_STREAM_PLAN = null, HL_STREAM_USE_PLAN = null, HL_STREAM_FP_TOPIC = null;
 const HL_STREAM_FP = new Map();
 function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
+  if (entry.kind === 'earlier') return 'earlier|' + S.lang + '|' + entry.count + '|' + entry.before;
   if (entry.kind === 'omit') return 'om|' + S.lang + '|' + entry.count + '|' + entry.floorMid + '|' + entry.start + '|' + entry.end;
   if (entry.kind === 'deleted-head') {
     const tg = entry.floorSummary?.toggle;
@@ -1433,6 +1465,21 @@ function hlRevealFloorWindow(t, mid, targetMid) {
   }
   hlRevealFloorIndices(t, mid, replies, indices);
 }
+A.hlFloorEarlier = async function (d) {
+  const t = HL.topic;
+  if (!t || (t.chatView || 'floors') !== 'floors') return;
+  const pending = t.floorPaging ??= new Set();
+  if (pending.has(d.anchor)) return;
+  pending.add(d.anchor);
+  try {
+    const page = await hlFetch('GET', '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(d.anchor) +
+      '&before=' + d.before + '&limit=20&summary=true');
+    if (HL.topic !== t || (t.chatView || 'floors') !== 'floors') return;
+    hlMergeMessageRange(t, page, t.before ?? 1);
+    hlSetFloorOpen(t, d.mid, true);
+    render(true);
+  } finally { pending.delete(d.anchor); }
+};
 A.hlFloorToggle = function (d) {
   const t = HL.topic, mid = d.mid;
   const replies = hlFloorReplies(t, mid);
@@ -1557,7 +1604,13 @@ function hlMainReset(id = HL.topic?.id) {
 function hlMainPanel(id, prev, next) {
   const cur = S.panel, conversation = HL_CONVERSATION.id;
   const visit = hlPanelVisit?.topic === HL.topic ? hlPanelVisit : null;
-  if (next === conversation) {
+  if (DRAWER_MEDIA.matches) {
+    // Selecting a main view must leave it visible, even when it came from the drawer.
+    const other = navTabCur('panel') === next && hlPanelViewAllowed(prev, id) ? prev : hlPanelFallback(next, id);
+    rtEnsure('panel', other);
+    rtShow('panel', other, false);
+    S.ws.pop = null;
+  } else if (next === conversation) {
     if (cur !== conversation) return;
     const saved = visit?.profile;
     const previous = visit?.beforeMain !== undefined ? visit.beforeMain : saved?.open && saved.active;
@@ -1618,10 +1671,15 @@ ENGINE_PARTS.deferRender = function (keep, skipTransition) {
 function hlMainViewOptions(id) {
   return hlViewEntries('main', id).map(function (v) { return [v.id, hlMainViewLabel(v.id, id)]; });
 }
+function hlShowConversation(id) {
+  if (hlEffectiveMain(id) === HL_CONVERSATION.id) return;
+  if (DRAWER_MEDIA.matches) hlMainOpen(id, HL_CONVERSATION.id);
+  else ENGINE_PARTS.openTab('panel', HL_CONVERSATION.id);
+}
 function hlRevealStream(topicId, mid, openReply) {
   const id = topicId || (HL.topic && HL.topic.id); if (!id) return;
   if (!HL.topic || HL.topic.id !== id || S.route !== 'chat') return A.hlTopic({ id: id, mid: mid, openReply: !!openReply });
-  if (hlEffectiveMain(id) !== HL_CONVERSATION.id) ENGINE_PARTS.openTab('panel', HL_CONVERSATION.id);
+  hlShowConversation(id);
   if (mid) {
     hlJumpToMessage(HL.topic, mid);
     if (openReply) hlOpenReply(mid);
@@ -1862,13 +1920,13 @@ VM.hlTopicShell = function () {
     archived: archived,
     archivePath: archived ? hlTopicPath(t.id).map(function (x) { return x.title; }).join(' › ') : '',
     mainIsConversation: main === HL_CONVERSATION.id,
-    panelClosed: !S.panel,
+    panelClosed: !!t && !S.panel,
   };
 };
 VM.hlTopicHead = function () {
   const t = HL.topic, topic = t && hlTopic(t.id);
   const navHidden = hlNavHidden();
-  if (!topic) return { navHidden: navHidden, showHeader: navHidden || HL_NAV_DRAWER.matches };
+  if (!topic) return { navHidden: navHidden, showHeader: navHidden || DRAWER_MEDIA.matches };
   const tabs = hlMainState(t.id), archived = topic.archivedAt != null;
   return {
     navHidden: navHidden, showHeader: true, hasTopic: true, panelClosed: !S.panel,
@@ -2016,7 +2074,7 @@ A.hlTopic = function (d) {
   return hlSelectTopic(d.id, function (topic, switched) {
     const show = function () {
       if (d.mid) {
-        if (hlEffectiveMain(topic.id) !== HL_CONVERSATION.id) ENGINE_PARTS.openTab('panel', HL_CONVERSATION.id);
+        hlShowConversation(topic.id);
         hlJumpToMessage(topic, d.mid, { instant: switched, unavailable: d.messageUnavailable, after: function (element) {
           d.afterMessage?.(element);
           if (d.openReply) hlOpenReply(d.mid);
@@ -2035,6 +2093,12 @@ A.hlTopic = function (d) {
       }
       go('chat', { p: d.id, after: show });
       return;
+    }
+    // Staying in this topic skips both the navigation reset and the new workbench visit.
+    if (DRAWER_MEDIA.matches && (S.navOpen || S.panel)) {
+      S.navOpen = false;
+      if (S.panel) A.hlPanel();
+      else render(true);
     }
     if (hlTopic(d.id)?.archivedAt != null && !S.folds[HL_TOPIC_FOLD]?.[HL_ARCHIVE_NODE]) {
       hlRevealTopic(d.id);
@@ -2293,7 +2357,7 @@ A.hlMoveTo = function (d) {
   if (!p || t?.id !== p.topic || p.pending) return;
   const [id, ...ids] = p.ids;
   p.pending = true;
-  return hlFetch('POST', '/api/messages/' + id + '/move', { thread: d.thread || null, ids }).then(function (moved) {
+  return hlFetch('POST', '/api/messages/' + id + '/move', { replyTo: d.thread || null, ids }).then(function (moved) {
     if (HL.topic !== t) return;
     moved.forEach((message) => hlUpdateMessage(t, message));
     hlSyncChanged(t); hlStreamMarkDirty();
@@ -3252,6 +3316,11 @@ async function hlJumpToMessage(t, mid, opts) {
         const history = await hlReadMessageRange(t.id, from, before, signal, view);
         if (!hlJumpCurrent(job)) return;
         hlMergeMessageRange(t, history, from);
+        if (view === 'floors' && !hlMessageIn(t, mid) && loc.seq != null) {
+          const page = await hlFetch('GET', path + '/messages?thread=' + encodeURIComponent(mid) + '&limit=20&summary=true', undefined, signal);
+          if (!hlJumpCurrent(job)) return;
+          hlMergeMessageRange(t, page, t.before ?? from);
+        }
       }
       message = hlMessageIn(t, mid);
     }
@@ -3623,7 +3692,10 @@ function hlPanelTogglePin(k) {
     if (hlPanelVisit?.saved && rtHas('panel', k) && !hlPanelVisit.saved.tabs.includes(k)) {
       const next = Object.assign({}, hlPanelVisit.saved, { tabs: hlPanelVisit.saved.tabs.slice() });
       next.tabs.unshift(k);
-      if (navTabCur('panel') === k) { next.active = k; next.open = !!navTabs('panel').open; }
+      if (navTabCur('panel') === k) {
+        next.active = k;
+        if (!DRAWER_MEDIA.matches) next.open = !!navTabs('panel').open;
+      }
       hlPanelSaveProfile(hlPanelNormalizeSaved(next, hlPanelFallback(hlEffectiveMain())));
     }
     if (hlPanelVisit) hlPanelVisit.shown = hlPanelShown();
@@ -3650,7 +3722,7 @@ function hlPanelUnpin(k) {
   if (wasCarried) visit.carry = null;
   if (visit.saved && !visit.saved.tabs.includes(k)) {
     const targetActive = rtHas('panel', visit.saved.active) ? visit.saved.active : hlPanelFallback(hlEffectiveMain());
-    const targetOpen = wasCarried ? visit.saved.open : !!navTabs('panel').open;
+    const targetOpen = wasCarried && !DRAWER_MEDIA.matches ? visit.saved.open : !!navTabs('panel').open;
     rtShow('panel', targetActive, targetOpen);
     const pair = visit.saved.split;
     navTabs('panel').split = pair && pair.left !== pair.right && [pair.left, pair.right].every(function (x) { return rtHas('panel', x); }) &&
@@ -3742,11 +3814,9 @@ function hlPanelRemember() {
     added.forEach(function (k) { if (!next.tabs.includes(k)) next.tabs.push(k); });
   }
   const owned = function (k) { return k === home || next.tabs.includes(k); };
-  if (activeChanged && owned(now.active)) {
-    next.active = now.active;
-    if (now.open) next.open = true;
-  }
-  if (openChanged) next.open = now.open;
+  const selected = activeChanged && owned(now.active);
+  if (selected) next.active = now.active;
+  if (!DRAWER_MEDIA.matches && (openChanged || (selected && now.open))) next.open = now.open;
   if (widthChanged) next.width = now.width;
   if (wideChanged) next.wide = now.wide;
   if (splitChanged) next.split = now.split;
@@ -3781,6 +3851,8 @@ function hlPanelApplyTopic(id) {
   const pendingPinned = pinnedAll.filter(function (k) { return typeof k === 'string' && k !== main && !allowed(k); });
   pinned.forEach(function (k) { rtEnsure('panel', k); });
   const carryActive = visit.carry && pinned.includes(visit.carry) ? visit.carry : null;
+  // rtReset starts each drawer closed. Late view registration keeps the user's current choice.
+  const open = DRAWER_MEDIA.matches ? navTabs('panel').open : !!carryActive || (profile?.open ?? true);
   if (profile) {
     const tabs = profile.tabs.filter(allowed);
     tabs.forEach(function (k) { rtEnsure('panel', k); });
@@ -3798,7 +3870,6 @@ function hlPanelApplyTopic(id) {
     }));
     const active = carryActive || (available(profile.active) && (profile.active === rtHome('panel') || tabs.includes(profile.active) || pinned.includes(profile.active))
       ? profile.active : fallback);
-    const open = carryActive ? true : profile.open;
     rtEnsure('panel', active);
     rtShow('panel', active, open);
     const pair = profile.split;
@@ -3824,7 +3895,7 @@ function hlPanelApplyTopic(id) {
     visit.pending = pendingPinned;
     rtEnsure('panel', fallback);
     if (fallback !== rtHome('panel') && hlPersistentPanel(fallback) && !ownDefaults.includes(fallback)) ownDefaults.push(fallback);
-    S.panel = carryActive || fallback;
+    rtShow('panel', carryActive || fallback, open);
     visit.saved = { id: id, tabs: ownDefaults, active: fallback, open: true, width: null, wide: false, split: null };
   }
   visit.shown = hlPanelShown();
@@ -4836,6 +4907,7 @@ VM.hlExt = function () {
   let sel = null;
   if (installedSel) {
     const group = hlConfigGroup('plugin:' + installedSel.name);
+    const page = PLUG_INDEX.get(installedSel.name)?.configAddress;
     const manifest = hlRegistrationGroup(group, 'manifest');
     const hosted = hlRegistrationGroup(group, 'runtime');
     const catalogMatch = catalog.byId.get(installedSel.name) || null;
@@ -4848,7 +4920,7 @@ VM.hlExt = function () {
       switchNpmPackage: switchNpmPackage,
       catalogMeta: [],
       configGroup: manifest,
-      configAddress: hosted ? 'system/' + encodeURIComponent(installedSel.name) : '',
+      configAddress: page || (hosted ? 'system/' + encodeURIComponent(installedSel.name) : ''),
       parts: (installedSel.parts || []).map(function (p, i) {
         return {
           title: p.title,

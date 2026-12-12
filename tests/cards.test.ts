@@ -80,7 +80,7 @@ test('an approval card of a plugin: more is added while it waits, it is answered
   assert.deepEqual([original!.id, reply!.from.id, reply!.replyTo, reply!.read], [sent.id, a.id, sent.id, [sent.id]], 'the requester replies to the original card');
   const turns = t.a2a.turns(topic.id);
   assert.deepEqual(turns.map((turn) => turn.replyId), [reply!.id]);
-  assert.match(turns[0]!.inputText, new RegExp(`① tester 的卡片有了答复，${t.members.owner().name} 作答（${sent.id}）\\n`), 'the requester is told whose card was answered and by whom');
+  assert.match(turns[0]!.inputText, new RegExp(`① tester 的卡片有了答复，${t.members.owner().name} 作答（${sent.id}） · replyTo=${sent.id}\\n`), 'the requester is told whose card was answered and by whom');
   assert.ok(turns[0]!.inputText.includes(now.content), 'the requester sees the same order in the delivered text');
 
   // A card whose sender is not there now cannot be answered: nobody would act on the answer.
@@ -255,7 +255,7 @@ test('a choice card of a member: what can be answered follows the card, and the 
   await until(() => t.messages.page(topic.id).length === 2 && idle(), 'ann to read the answer and reply');
   const [first, reply] = t.messages.page(topic.id);
   assert.deepEqual([first!.id, first!.from.id, reply!.from.id, reply!.replyTo, reply!.read], [one.id, a.id, a.id, one.id, [one.id]], 'no message was said for the person: the member\'s reply answers the card itself');
-  assert.match(t.a2a.turns(topic.id)[0]!.inputText, new RegExp(`① 你发的卡片有了答复，${t.members.owner().name} 作答（${one.id}）\\n［选项卡 · 单选 · 已答］部署到哪个环境？\\n1\\. 预发\\n   先跑一天\\n2\\. 生产\\n${t.members.owner().name}：选了「预发」`), 'the turn was given the card with its answer');
+  assert.match(t.a2a.turns(topic.id)[0]!.inputText, new RegExp(`① 你发的卡片有了答复，${t.members.owner().name} 作答（${one.id}） · replyTo=${one.id}\\n［选项卡 · 单选 · 已答］部署到哪个环境？\\n1\\. 预发\\n   先跑一天\\n2\\. 生产\\n${t.members.owner().name}：选了「预发」`), 'the turn was given the card with its answer');
   assert.deepEqual(t.inbox('owner'), [], 'and the person has nothing left to read of it');
 
   // More than one, and words of one's own: beside what is picked, or instead of it.
@@ -306,7 +306,7 @@ test('ask_choice follows its floor turn by default and allows replyTo null/empty
   const [message] = cards.pending({ topicId: topic.id });
   assert.deepEqual([sent.isError, sent.text], [false, `卡发出去了（${message!.id}）。答了之后这张卡会带着答复交回给你，不用等。`]);
   assert.deepEqual([message!.from, message!.to, card(message).kind, card(message).multi, card(message).options], [{ kind: 'member', id: a.id }, ['owner'], 'choice', true, [{ label: 'A', detail: '快', id: '1' }, { label: 'B', id: '2' }]]);
-  assert.deepEqual([message!.thread, message!.replyTo, message!.threadable], [root.id, null, true]);
+  assert.deepEqual([message!.thread, message!.replyTo, message!.threadable], [root.id, root.id, true]);
   // Explicit replyTo: null forces main line and keeps a source-floor capsule.
   const mainSent = await tool('ask_choice', { title: '另一个主线决定', options: [{ label: 'X' }, { label: 'Y' }], replyTo: null });
   assert.equal(mainSent.isError, false);
