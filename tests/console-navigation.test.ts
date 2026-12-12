@@ -8870,6 +8870,79 @@ function workbenchBrowser(prefs = new Map<string, string>()) {
   return nav.run;
 }
 
+test('the narrow workbench starts closed, reopens the selected tab and keeps desktop visibility independent', () => {
+  const run = workbenchBrowser();
+  run(`
+    function resizeDrawer(narrow) { DRAWER_MEDIA.matches = narrow; hlDrawerLayoutChanged(); }
+    visit('alpha'); S.panel = 'run'; render();
+    visit('beta'); A.hlPanel();
+    resizeDrawer(true); visit('new');
+  `);
+  assert.equal(run('S.panel'), null);
+  assert.equal(run('VM.hlTopicShell().panelClosed'), true);
+  assert.equal(run('A.hlPanel(); S.panel'), 'overview');
+  assert.equal(run("A.hlPanel(); hlPanelProfiles().some(p => p.id === 'new')"), false);
+  assert.equal(run("visit('alpha'); S.panel"), null);
+  assert.equal(run('A.hlPanel(); S.panel'), 'run');
+  assert.equal(run('A.hlPanel(); A.hlPanel(); S.panel'), 'run');
+  assert.equal(run("hlPanelApplyTopic('alpha'); S.panel"), 'run', 'reconciling a visible drawer keeps it open');
+  assert.equal(run("A.hlPanel(); hlPanelApplyTopic('alpha'); S.panel"), null);
+  assert.equal(run('resizeDrawer(false); S.panel'), 'run');
+  assert.equal(run('resizeDrawer(true); S.panel'), null);
+  run("visit('beta'); A.hlPanel(); S.panel = 'files'; render(); resizeDrawer(false)");
+  assert.equal(run('S.panel'), null, 'choosing a tab in the drawer preserves a closed desktop layout');
+  assert.equal(run("navTabCur('panel')"), 'files');
+});
+
+test('a narrow message link reveals the conversation even with a pinned tab or a different main view', () => {
+  const run = workbenchBrowser();
+  run(`
+    DRAWER_MEDIA.matches = true;
+    visit('alpha'); S.panel = 'run'; render(); TAB_OPS.pin({ k: 'run' }, 'panel');
+    visit('beta');
+    let jumped;
+    hlJumpToMessage = (topic, mid) => { jumped = [topic.id, mid, hlEffectiveMain(), S.panel]; };
+  `);
+  assert.equal(run('S.panel'), null);
+  assert.equal(run("navTabCur('panel')"), 'run');
+  run("A.hlPanel(); hlOpen('chat-beta/msg_1')");
+  assert.deepEqual(JSON.parse(run('JSON.stringify(jumped)')), ['beta', 'msg_1', 'chat', null]);
+  assert.equal(run("S.navOpen = true; hlOpen('chat-beta/msg_1'); S.navOpen"), false, 'inbox navigation within a topic dismisses the left drawer');
+  assert.equal(run("hlOpen('chat-beta?tab=run'); S.panel"), 'run', 'an explicit workbench link still opens the tab');
+  run("visit('docs', { main: 'files', panel: 'chat' }); hlOpen('chat-docs/msg_2')");
+  assert.deepEqual(JSON.parse(run('JSON.stringify(jumped)')), ['docs', 'msg_2', 'chat', null]);
+  assert.equal(run("visit('docs'); hlEffectiveMain()"), 'files', 'the declared main view survives the jump');
+  assert.equal(run('S.panel'), null);
+});
+
+test('only a deliberate single-touch swipe from the right edge clicks the visible drawer handle', () => {
+  const nav = consoleNav(true);
+  nav.run('const shellBoot = START.boot.length');
+  nav.load('pdl/library/shell.js');
+  const { run } = nav;
+  run(`
+    const listeners = {};
+    document.addEventListener = (type, fn) => { listeners[type] = fn; };
+    START.boot.slice(shellBoot).forEach(fn => fn());
+    window.innerWidth = 390;
+    window.getSelection = () => ({ isCollapsed: true });
+    let clicks = 0;
+    const handle = { offsetWidth: 24, click() { clicks++; }, parentElement: { contains: () => true } };
+    const column = { querySelector: () => handle };
+    const target = { parentElement: handle.parentElement, closest: sel => sel === '.main-col' ? column : null };
+    function swipe(x, dx, dy, fingers = 1) {
+      listeners.touchstart({ target, touches: Array(fingers).fill({ clientX: x, clientY: 250 }) });
+      listeners.touchend({ touches: [], changedTouches: [{ clientX: x + dx, clientY: 250 + dy }] });
+    }
+    swipe(370, -150, 0);
+    DRAWER_MEDIA.matches = true;
+    swipe(180, -150, 0); swipe(370, -60, 180); swipe(370, -20, 0); swipe(370, -150, 0, 2);
+    handle.offsetWidth = 0; swipe(370, -150, 0);
+  `);
+  assert.equal(run('clicks'), 0);
+  assert.equal(run('handle.offsetWidth = 24; swipe(370, -110, 8); clicks'), 1);
+});
+
 test('workbench profiles restore tab order, selection, split, width and visibility independently across topics and reload', () => {
   const prefs = new Map<string, string>();
   const run = workbenchBrowser(prefs);
