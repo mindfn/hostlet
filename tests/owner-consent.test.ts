@@ -315,3 +315,52 @@ test('said first, proposed after: only the member the words were delivered to, o
   assert.match(await propose(words.id), /不再重复.*不再重复/);
   assert.deepEqual(state.runs, ['flip c', 'flip d']);
 });
+
+test('a scheduled step that needs approval is approved with the task, runs as approved at its time, and stops when its object changed', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const when = { kind: 'once', at: Date.now() + 3_600_000 };
+  assert.match(await t.call('schedule.create', { when, op: 'demo.loose', args: { what: 'x' } }), /没有可核对的对象快照/);
+  const id = await t.ask('schedule.create', { when, op: 'demo.flip', args: { what: 'a' }, about: '翻 a' });
+  const impact = t.card(id).items![0]!.fields!.find((one) => one.label === '影响')!.value;
+  assert.match(impact, /需要机主批准的下游操作/);
+  assert.match(impact, /到点执行/);
+  // The owner approves the task in words, replying to its card.
+  const words = (await t.say('可以', { replyTo: id })).id;
+  assert.match(await t.consent(words), /已按机主原话批准/);
+  assert.equal((await t.outcome(id)).ok, true);
+  const tasks = (await (await fetch(`${t.host.url}/api/schedule/tasks`)).json()) as { id: string; approval?: { by: string; card?: string; grants: (string | null)[] } }[];
+  const task = tasks.find((one) => one.approval)!;
+  assert.deepEqual(task.approval, { by: 'owner', card: id, grants: ['a|v1'] });
+  const run = () => fetch(`${t.host.url}/api/schedule/tasks/${task.id}/run`, { method: 'POST', headers: { origin: t.host.url } });
+  assert.equal((await run()).status, 200);
+  await until(() => state.runs.length === 1, 'the approved step to run');
+  assert.deepEqual(state.runs, ['flip a']);
+  assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 0, 'no new card is asked at run time');
+  // The object changed: the step does not run, and the run says why.
+  state.version = 2;
+  await run();
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const after = (await (await fetch(`${t.host.url}/api/schedule/tasks`)).json()) as { id: string; last?: { error?: string } }[];
+  assert.match(after.find((one) => one.id === task.id)!.last?.error ?? '', /批准的对象已经变了/);
+  assert.deepEqual(state.runs, ['flip a']);
+});
+
+test('changing what a pre-approved task runs retires the approval', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const when = { kind: 'once', at: Date.now() + 3_600_000 };
+  const id = await t.ask('schedule.create', { when, op: 'demo.flip', args: { what: 'a' } });
+  const answer = await fetch(`${t.host.url}/api/cards/${id}/answer`, {
+    method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url }, body: JSON.stringify({ rev: 0, approved: true }),
+  });
+  assert.equal(answer.status, 200);
+  await t.outcome(id);
+  const list = async () => (await (await fetch(`${t.host.url}/api/schedule/tasks`)).json()) as { id: string; approval?: unknown }[];
+  const task = (await list()).find((one) => one.approval)!;
+  const patch = await fetch(`${t.host.url}/api/schedule/tasks/${task.id}`, {
+    method: 'PATCH', headers: { 'content-type': 'application/json', origin: t.host.url }, body: JSON.stringify({ args: { what: 'b' } }),
+  });
+  assert.equal(patch.status, 200, await patch.text());
+  assert.equal((await list()).find((one) => one.id === task.id)!.approval, undefined);
+});

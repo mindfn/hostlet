@@ -835,12 +835,12 @@ test('schedule approval cards bind task meaning and resolved recipients via bind
   //    conversely, a normally free op tightened to owner is refused upfront.
   await assert.rejects(
     ask('schedule.create', { when: { kind: 'daily', time: '06:00' }, op: 'topics.restore', args: { id: topic.id } }),
-    /当前需要审批/,
+    /需要审批/,
   );
   await setRules([{ op: 'topics.restore', tier: 'free' }, { op: 'instances.job_start', tier: 'owner' }]);
   await assert.rejects(
     ask('schedule.create', { when: { kind: 'daily', time: '06:00' }, op: 'instances.job_start', args: { command: 'echo hi' } }),
-    /当前需要审批/,
+    /需要审批/,
   );
   await ask('schedule.create', { when: { kind: 'daily', time: '06:00' }, op: 'topics.restore', args: { id: topic.id }, about: '恢复主题' });
   const restoreCard = cards.pending({ topicId: topic.id }).at(-1)!;
@@ -848,7 +848,7 @@ test('schedule approval cards bind task meaning and resolved recipients via bind
   await setRules([]);
   const revokedOutcome = await approveCard(restoreCard.id);
   assert.equal(revokedOutcome.ok, false);
-  assert.match(revokedOutcome.text!, /当前需要审批/);
+  assert.match(revokedOutcome.text!, /需要审批/);
 
   // 2. Reassigning a reminder @handle while schedule.create is pending invalidates the card via once grant.
   await ask('schedule.create', {
@@ -912,7 +912,7 @@ test('schedule approval cards bind task meaning and resolved recipients via bind
   assert.match(outside, /已提请审批/);
   await assert.rejects(
     ask('schedule.create', { when: { kind: 'daily', time: '09:30' }, op: 'topics.restore', args: { id: topic.id } }),
-    /当前需要审批/,
+    /需要审批/,
   );
 });
 
@@ -2092,7 +2092,7 @@ test('multi-step schedule tasks compose multiple ops sequentially, evaluate cros
       when: { kind: 'every', minutes: 10 },
       steps: [{ as: 'ok', op: 'steps_fixture.channel' }, { as: 'bad', op: 'topics.restore', args: { id: topic.id } }],
     }),
-    /当前需要审批/,
+    /需要审批/,
   );
 
   await ask(ann, 'schedule.create', {
