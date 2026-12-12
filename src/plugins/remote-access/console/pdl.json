@@ -19,43 +19,30 @@
        "kind": "field",
        "id": "remote-port",
        "label": "t:remote-access.port",
-       "control": [
-        {
-         "type": "input",
-         "num": true,
-         "id": "remote-port",
-         "value": "$.port",
-         "label": "t:remote-access.port",
-         "input": "plugin:remote-access/port",
-         "max": 5,
-         "disabled": "$.busy"
-        },
-        {
-         "type": "button",
-         "act": "plugin:remote-access/savePort",
-         "label": "t:remote-access.save",
-         "disabled": "$.saveDisabled"
-        }
-       ]
+       "control": {
+        "type": "input",
+        "num": true,
+        "id": "remote-port",
+        "value": "$.port",
+        "label": "t:remote-access.port",
+        "input": "plugin:remote-access/port",
+        "max": 5,
+        "disabled": "$.busy",
+        "go": "plugin:remote-access/savePort",
+        "goLabel": "t:remote-access.savePort",
+        "cancel": "plugin:remote-access/cancelPort"
+       }
       },
       {
+       "kind": "field",
+       "id": "remote-key",
        "label": "t:remote-access.key",
        "help": "t:remote-access.keyHelp",
-       "ctls": [
-        {
-         "type": "button",
-         "act": "plugin:remote-access/setKey",
-         "label": "$.keyLabel",
-         "disabled": "$.busy"
-        },
-        {
-         "type": "button",
-         "act": "plugin:remote-access/clearKey",
-         "label": "t:remote-access.clear",
-         "disabled": "$.busy",
-         "when": "$.protected"
-        }
-       ]
+       "control": {
+        "type": "view",
+        "id": "remote.secret",
+        "data": "@"
+       }
       }
      ]
     },
@@ -84,7 +71,9 @@
        "label": "t:remote-access.stop",
        "act": "plugin:remote-access/stop",
        "when": "$.active",
-       "disabled": "$.busy"
+       "disabled": "$.busy",
+       "icon": "unlink",
+       "iconOnly": true
       }
      ],
      "blocks": [
@@ -102,24 +91,20 @@
          "when": "$.canCheck",
          "kind": "field",
          "id": "remote-host",
-         "control": [
-          {
-           "type": "input",
-           "id": "remote-host",
-           "input": "plugin:remote-access/domain",
-           "label": "t:remote-access.domain",
-           "value": "$.domain",
-           "placeholder": "host.example.com",
-           "max": 253,
-           "mono": true
-          },
-          {
-           "type": "button",
-           "label": "t:remote-access.check",
-           "act": "plugin:remote-access/check",
-           "disabled": "$.busy"
-          }
-         ]
+         "control": {
+          "type": "input",
+          "id": "remote-host",
+          "input": "plugin:remote-access/domain",
+          "label": "t:remote-access.domain",
+          "value": "$.domain",
+          "placeholder": "host.example.com",
+          "max": 253,
+          "mono": true,
+          "disabled": "$.busy",
+          "go": "plugin:remote-access/check",
+          "goLabel": "t:remote-access.check",
+          "cancel": "plugin:remote-access/cancelDomain"
+         }
         },
         {
          "label": "t:remote-access.result",
@@ -241,7 +226,9 @@
       {
        "type": "button",
        "label": "t:remote-access.refresh",
-       "act": "plugin:remote-access/refresh"
+       "act": "plugin:remote-access/refresh",
+       "icon": "refresh",
+       "iconOnly": true
       }
      ],
      "blocks": [
@@ -262,7 +249,9 @@
            "args": {
             "id": "@id"
            },
-           "label": "t:remote-access.revoke"
+           "label": "t:remote-access.revoke",
+           "icon": "close",
+           "iconOnly": true
           }
          }
         ],
@@ -278,19 +267,30 @@
   "remote.secret": {
    "blocks": [
     {
-     "type": "settings",
-     "rows": [
+     "type": "toolbar",
+     "items": [
       {
-       "kind": "field",
+       "type": "input",
+       "id": "remote-key",
+       "value": "",
+       "secret": true,
+       "max": 512,
        "label": "t:remote-access.key",
-       "control": {
-        "type": "input",
-        "id": "remote-key",
-        "value": "",
-        "secret": true,
-        "max": 512,
-        "label": "t:remote-access.key"
-       }
+       "placeholder": "$.keyLabel",
+       "input": "plugin:remote-access/key",
+       "disabled": "$.busy",
+       "go": "plugin:remote-access/setKey",
+       "goLabel": "$.keyLabel",
+       "cancel": "plugin:remote-access/cancelKey"
+      },
+      {
+       "type": "button",
+       "act": "plugin:remote-access/clearKey",
+       "label": "t:remote-access.clear",
+       "disabled": "$.busy",
+       "when": "$.protected",
+       "icon": "close",
+       "iconOnly": true
       }
      ]
     }
@@ -325,7 +325,7 @@
    "later": "暂未开放",
    "guide": "① 安装 cloudflared　② 登录授权　③ 检查域名　④ 连接隧道",
    "domain": "接入域名",
-   "check": "检查",
+   "check": "检查域名",
    "result": "检查结果",
    "checking": "正在检查…",
    "account": "Cloudflare 账号",
@@ -386,7 +386,7 @@
    "clear": "清除口令",
    "keyHelp": "配对时需同时输入配对码和口令。使用设备凭据头的客户端每次请求都需提供口令。更改后当前配对码失效。",
    "clearHint": "清除后只需输入配对码，当前配对码会失效。",
-   "emptyKey": "请输入接入口令。"
+   "savePort": "保存端口"
   },
   "en": {
    "title": "Remote access",
@@ -399,7 +399,7 @@
    "later": "Coming later",
    "guide": "① Install cloudflared　② Authorize　③ Check hostname　④ Connect tunnel",
    "domain": "Hostname",
-   "check": "Check",
+   "check": "Check hostname",
    "result": "Result",
    "checking": "Checking…",
    "account": "Cloudflare account",
@@ -426,7 +426,7 @@
    "quickHint": "No domain required. Creates a public temporary address without live updates. The address expires when stopped.",
    "temporary": "Temporary addresses change and lack live SSE updates. Use only for testing.",
    "start": "Start",
-   "stop": "Disconnect",
+   "stop": "Disconnect tunnel",
    "stopHint": "Remote devices will disconnect. Reconnect from the computer. Cloudflare keeps the tunnel and DNS records.",
    "starting": "Waiting for the temporary address…",
    "busy": "Updating…",
@@ -460,7 +460,7 @@
    "clear": "Clear passphrase",
    "keyHelp": "Pairing requires both the code and the passphrase. Clients using device headers must send the passphrase with each request. Changes cancel the current pairing code.",
    "clearHint": "New devices will only need a pairing code. The current code will expire.",
-   "emptyKey": "Enter a passphrase."
+   "savePort": "Save port"
   }
  }
 }
