@@ -4,7 +4,7 @@ import type { Message, Plugin, TurnRecord } from 'hostlet/sdk';
 const name = 'gather';
 const labels = { replied: '已回复', silent: '静默', aborted: '异常中止', unavailable: '不可用' };
 type Outcome = keyof typeof labels;
-type Group = { source: string; topic: string; author: string; floor: string };
+type Group = { source: string; topic: string; author: string };
 type Target = {
   source: string;
   member: string;
@@ -27,7 +27,7 @@ export default function gatherPlugin(): Plugin {
   return {
     name,
     title: '汇聚唤醒',
-    about: '等一条交单的客户端收件人全部处理完，再在原楼唤醒发起人一次。',
+    about: '等一条交单的客户端收件人全部处理完，再在交单当前所在楼唤醒发起人一次。',
     group: '宿主',
     needs: ['a2a', 'members', 'messages', 'store', 'topics'],
     start(ctx) {
@@ -47,12 +47,12 @@ export default function gatherPlugin(): Plugin {
           PRIMARY KEY (source, member)
         );
       `);
-      const waiting = db.prepare("SELECT source, topic, author, floor FROM gather_groups WHERE state = 'waiting'");
-      const inTopic = db.prepare("SELECT source, topic, author, floor FROM gather_groups WHERE state = 'waiting' AND topic = ?");
-      const matching = db.prepare(`SELECT g.source, g.topic, g.author, g.floor, t.member, t.state,
+      const waiting = db.prepare("SELECT source, topic, author FROM gather_groups WHERE state = 'waiting'");
+      const inTopic = db.prepare("SELECT source, topic, author FROM gather_groups WHERE state = 'waiting' AND topic = ?");
+      const matching = db.prepare(`SELECT g.source, g.topic, g.author, t.member, t.state,
         t.turn, t.reply, t.claim, t.deferred, t.result FROM gather_groups g JOIN gather_targets t USING (source)
         WHERE g.state = 'waiting' AND t.state = 'pending' AND g.topic = ? AND t.member = ?`);
-      const heldSenders = db.prepare(`SELECT g.floor, t.member FROM gather_groups g JOIN gather_targets t USING (source)
+      const heldTargets = db.prepare(`SELECT g.source, t.member, t.turn, t.claim FROM gather_groups g JOIN gather_targets t USING (source)
         WHERE g.state = 'waiting' AND g.topic = ? AND g.author = ?`);
       const targets = db.prepare('SELECT * FROM gather_targets WHERE source = ? ORDER BY rowid');
       const addGroup = db.prepare('INSERT INTO gather_groups (source, topic, author, floor) VALUES (?, ?, ?, ?)');
@@ -68,12 +68,22 @@ export default function gatherPlugin(): Plugin {
       const of = (source: string) => targets.all(source) as Target[];
       const forMember = (topic: string, member: string) => matching.all(topic, member) as (Group & Target)[];
 
-      const isFrom = (message: Message | undefined, floor: string, member: string) =>
-        message?.thread === floor && message.from.kind === 'member' && message.from.id === member;
+      type Binding = Pick<Target, 'source' | 'member' | 'turn' | 'claim'>;
+      // Use the same causal edges when holding a callback and when consuming it with the summary.
+      const belongs = (message: Message | undefined, bindings: Binding[]) => {
+        if (!message || message.from.kind !== 'member') return false;
+        const related = bindings.filter(({ member }) => message.from.id === member);
+        if (!related.length) return false;
+        if (related.some(({ source, claim }) => message.replyTo === source || message.read.includes(source) || message.id === claim)) return true;
+        if (message.status !== 'failed' || !message.turnId) return false;
+        if (related.some(({ turn }) => turn === message.turnId)) return true;
+        // An appended source can fail before turn.ended has bound it to this attempt.
+        const attempt = a2a.turns(message.topicId, { turnId: message.turnId, summary: true })[0];
+        return !!attempt && related.some(({ source }) => evidence(attempt)?.delivered.includes(source));
+      };
       const unregisterGate = a2a.registerWakeGate((topic, author, unread) => {
-        const held = heldSenders.all(topic, author) as { floor: string; member: string }[];
-        if (!held.length) return [];
-        return unread.filter((message) => held.some(({ floor, member }) => isFrom(message, floor, member))).map(({ id }) => id);
+        const held = heldTargets.all(topic, author) as Binding[];
+        return held.length ? unread.filter((message) => belongs(message, held)).map(({ id }) => id) : [];
       });
 
       const available = (topic: string, id: string) => {
@@ -102,8 +112,10 @@ export default function gatherPlugin(): Plugin {
         }
         if (turn.interrupted || activeRetry(group, turn)) return;
         if (turn.status === 'completed') {
+          // Marking a receipt outside the attempt cannot turn an unrelated answer into a result.
+          if (!evidence(turn)?.read.includes(group.source)) return;
           const published = messages.stored(turn.replyId);
-          const result = target.claim ?? (published?.seq != null && publicOutput(turn) ? published.id : null);
+          const result = published?.seq != null && publicOutput(turn) ? published.id : null;
           finish.run(result ? 'replied' : 'silent', result, group.source, target.member);
           return;
         }
@@ -119,10 +131,7 @@ export default function gatherPlugin(): Plugin {
         const history = messages.forMember(group.author);
         const visibility = Array.isArray(floor.visibility)
           ? floor.visibility.filter((id) => visibleTo(source.visibility, id)) : source.visibility;
-        const held = [...unread(group.topic, group.author)].filter((id) => {
-          const message = messages.stored(id);
-          return settled.some(({ member }) => isFrom(message, group.floor, member));
-        });
+        const held = [...unread(group.topic, group.author)].filter((id) => belongs(messages.stored(id), settled));
         const rows = settled.map(({ member, state, result }) => {
           const shown = result ? history.get(result) : undefined;
           const link = shown?.seq != null && visibleInTurn(shown.visibility, group.author, visibility)
@@ -197,7 +206,7 @@ export default function gatherPlugin(): Plugin {
       ctx.on('turn.started', ({ turn }) => {
         if (turn.followUpOf) return;
         for (const target of forMember(turn.topicId, turn.memberId)) {
-          if (turn.messageId === target.reply || turn.delivered.includes(target.source)) rememberAttempt(target, turn.turnId, turn.messageId);
+          if (turn.delivered.includes(target.source)) rememberAttempt(target, turn.turnId, turn.messageId);
         }
       });
       ctx.on('turn.ended', ({ turn }) => {
@@ -206,8 +215,8 @@ export default function gatherPlugin(): Plugin {
           const remaining = unread(turn.topicId, turn.memberId);
           for (const target of forMember(turn.topicId, turn.memberId)) {
             if (target.turn !== turn.id && !sources.includes(target.source)) continue;
-            // A completed attempt that left the source waiting deferred it; a failed one is settled by recovery or gives up.
-            rememberAttempt(target, turn.id, turn.replyId, turn.status === 'completed' && remaining.has(target.source));
+            // Explicit deferral survives any outcome. An implicit omission waits only after a successful turn.
+            rememberAttempt(target, turn.id, turn.replyId, evidence(turn)?.deferred.includes(target.source) || (turn.status === 'completed' && remaining.has(target.source)));
           }
         }
         // Recovery claims the attempt and any reserved cleanup opens before this check runs.
@@ -237,7 +246,7 @@ export default function gatherPlugin(): Plugin {
             const turn = a2a.turns(group.topic, { memberId: target.member, summary: true, limit: -1 })
               .find((turn) => !turn.followUpOf && (turn.id === target.turn || evidence(turn)?.delivered.includes(group.source)));
             if (!turn) continue;
-            const wasDeferred = turn.id === target.turn && target.deferred === 1;
+            const wasDeferred = evidence(turn)?.deferred.includes(group.source) || (turn.id === target.turn && target.deferred === 1);
             rememberAttempt(target, turn.id, turn.replyId, wasDeferred || (turn.status === 'completed' && unread(group.topic, target.member).has(group.source)));
           }
           schedule(group.topic);

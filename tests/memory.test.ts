@@ -773,6 +773,15 @@ test('memory MCP results are bounded and link to current sources without advanci
   const reply = await inChild('tools/call', { name: 'memory_note', arguments: { text: 'A note taken during the turn' } });
   const noted = await memory.get(reply.content![0]!.text.match(/note_[\w-]+/)![0]);
   assert.deepEqual(noted?.note?.source, { topicId: child.id, messageId: prompt.id });
+  const source = t.messages.publish({ topicId: child.id, from: owner, content: 'another source' });
+  const saveFrom = (message: string) => inChild('tools/call', { name: 'memory_note', arguments: { text: 'An explicit source', message } });
+  const explicit = await saveFrom(source.id);
+  const savedNote = await memory.get(explicit.content![0]!.text.match(/note_[\w-]+/)![0]);
+  assert.deepEqual(savedNote?.note?.source, { topicId: child.id, messageId: source.id });
+  const hidden = t.messages.publish({ topicId: child.id, from: owner, visibility: [owner.id], content: 'private' });
+  assert.equal((await saveFrom(hidden.id)).isError, true);
+  const elsewhere = t.messages.publish({ topicId: root.id, from: owner, content: 'different topic' });
+  assert.equal((await saveFrom(elsewhere.id)).isError, true);
   await t.close();
 });
 

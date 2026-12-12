@@ -51,6 +51,8 @@ export interface TurnTrace {
   read: string[];
   /** Every addressed message handed to this attempt, settled or not. */
   delivered: string[];
+  /** Given back to ordinary delivery even if this attempt failed or was canceled. */
+  deferred: string[];
 }
 
 export type TurnPreview = { content: string; steps: StepSummary };
@@ -58,6 +60,7 @@ export type PriorBaseline = { parts: number; steps?: StepSummary };
 export type SavedTurnMeta = {
   read: string[];
   delivered: string[];
+  deferred: string[];
   preview?: TurnPreview;
   failure?: TurnFailure;
   retryAt?: number;
@@ -264,9 +267,8 @@ export interface A2A extends HandoffConsumer {
   /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
   withReplyDetail(message: Message): Message;
   /**
-   * The member has read by itself: the whole topic up to now, or the messages named. A member reads what the
-   * host hands it at a turn, what it pulls or greps and then marks, and what it asks for by id.
-   * Returns how many were waiting and are now read.
+   * Explicitly settle a receipt (for example, a card answer) or all outstanding receipts.
+   * This does not add to a live turn's delivery list. Looking up a message alone does not settle it.
    */
   markRead(topicId: string, memberId: string, messageId?: string | string[]): number;
   /** The member looked these up in its running turn without answering them. Those still waiting for it, on the same floor

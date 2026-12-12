@@ -627,7 +627,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     };
     const sourceOf = (args: { message?: string; doc?: DocumentSource }, caller: Caller): Plan['from'] => {
       const live = liveOf(caller);
-      const answered = args.message ?? (args.doc ? undefined : live?.replyTo ?? live?.read.at(-1));
+      const answered = args.message ?? (args.doc ? undefined : live?.replyTo);
       if (!answered && !args.doc) throw new Error('要说出处：message 填消息编号，或 doc 填文档资源地址和可选章节');
       return { ...(answered ? { message: messageAt(answered) } : {}), ...(args.doc ? { doc: checkedDoc(args.doc) } : {}) };
     };

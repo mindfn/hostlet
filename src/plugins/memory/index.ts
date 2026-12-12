@@ -436,11 +436,14 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const { fingerprint: _fingerprint, note, history, ...doc } = result;
           return note ? { ...note, where: doc.where, history } : doc;
         });
-      register('memory_note', '记下以后用得上的决定、约定或踩过的坑。global 为 true 时存为全局笔记。',
-        object({ ...noteFields, global: boolean }, ['text']),
-        async ({ global, ...input }: NoteInput & { global?: boolean }, { topicId, member }) => {
+      register('memory_note', '记下以后用得上的决定、约定或踩过的坑。global 为 true 时存为全局笔记。message 可指定本主题的出处消息编号，省略时取本轮触发消息。',
+        object({ ...noteFields, global: boolean, message: string }, ['text']),
+        async ({ global, message, ...input }: NoteInput & { global?: boolean; message?: string }, { topicId, member }) => {
           const turn = a2a.live(topicId).find((turn) => turn.memberId === member.id);
-          const messageId = turn?.replyTo ?? turn?.read.at(-1);
+          if (message !== undefined && ctx.get('messages').forMember(member.id).get(message)?.topicId !== topicId) {
+            throw new Error('本主题没有这条可见的出处消息');
+          }
+          const messageId = message ?? turn?.replyTo;
           const note = await service.saveNote({ ...input, topicId: global ? null : topicId, who: member.name, authorId: member.id, source: { topicId, messageId } });
           return `记下了（${note.id}，v${note.version}）`;
         });

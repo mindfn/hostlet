@@ -318,6 +318,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     };
   };
 
+  const withdrawSuperseded = db.prepare('DELETE FROM a2a_addressed WHERE message_id = ? AND read_at IS NULL');
   const handAgain = db.prepare('INSERT INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?) ON CONFLICT (message_id, member_id) DO UPDATE SET read_at = NULL');
   const redeliver = (message: Message, to: string[]) => {
     for (const memberId of to) {
@@ -537,7 +538,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
 
-  const deliver = (topicId: string, member: Member, input: Message[] | PriorAttempt) => {
+  // Explicitly returned inputs belong to their own ordinary turn, even across restart or an immediate retry.
+  const returned = new WeakMap<RunningTurn, ReadonlySet<string>>();
+  const deliver = (topicId: string, member: Member, input: Message[] | PriorAttempt, postponed: ReadonlySet<string> = new Set()) => {
     const sessionId = instances.session(topicId, member.id);
     const opening = instances.opening(topicId, member.id);
     let depth: number;
@@ -553,9 +556,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       options = { replyTo: first.id, thread: floorOf(first), visibility: first.visibility };
     } else {
       const { turn, reply } = input;
-      const sources = (turn.trace ?? turn.silent)!.delivered;
+      const attempt = (turn.trace ?? turn.silent)!;
+      const sources = attempt.delivered;
+      postponed = new Set(attempt.deferred);
       const again = sources.length || !reply.replyTo ? sources : [reply.replyTo];
-      batch = again.filter((id) => isUnreadAddressed.get(topicId, member.id, id))
+      batch = again.filter((id) => !postponed.has(id) && isUnreadAddressed.get(topicId, member.id, id))
         .map((id) => messages.stored(id)).filter((m): m is Message => !!m);
       options = {
         replyTo: reply.replyTo ?? undefined, thread: reply.thread ?? undefined, visibility: reply.visibility, previous: input,
@@ -576,9 +581,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const prior = options.previous;
     const live = kernel.openTurn(topicId, member.id, 'host', depth, {
       ...options, inputs: { delivered: ids, read: own },
-      ...(prior ? { onOpened: () => deleteRetryRow.run(prior.reply.id) } : {}),
+      ...(prior ? { onOpened: () => {
+        // Reopening replaces the old attempt. Withdraw outstanding callbacks in the same transaction.
+        withdrawSuperseded.run(prior.reply.id);
+        deleteRetryRow.run(prior.reply.id);
+      } } : {}),
     });
     for (const id of live.delivered) stalled.get(pair)?.delete(id);
+    if (postponed.size) returned.set(live, postponed);
     if (cutoff !== undefined) scanned.set(live, cutoff);
     if (prior) consumeQueuedRetry(topicId, member.id, prior.reply.id);
     if (resuming) interrupted.delete(pair);
@@ -646,10 +656,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return appendInput(live, batch, input);
   };
 
-  const readingNow = new Set<string>();
+  const readingNow = new Map<string, Set<string> | null>();
   const dispatchTurn = (topicId: string, member: Member) => {
     const pair = key(topicId, member.id);
-    if (readingNow.has(pair) || kernel.isSettling(topicId, member.id)) return;
+    if (readingNow.get(pair) === null || kernel.isSettling(topicId, member.id)) return;
     if (interrupted.has(pair)) {
       recover(pair);
       if (interrupted.has(pair)) return;
@@ -662,9 +672,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         return;
       }
       const addressed = dispatchable(topicId, member.id);
-      if (addressed.length) deliver(topicId, member, addressed);
+      const postponed = readingNow.get(pair);
+      readingNow.delete(pair);
+      const batch = postponed?.size ? addressed.filter(({ id }) => !postponed.has(id)) : addressed;
+      if (batch.length) deliver(topicId, member, batch, postponed ?? undefined);
+      else if (addressed.length) deliver(topicId, member, addressed);
     } else if (!live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
-      const addressed = dispatchable(topicId, member.id).filter((m) => !live.delivered.includes(m.id));
+      const addressed = dispatchable(topicId, member.id).filter((m) => !live.delivered.includes(m.id) && !returned.get(live)?.has(m.id));
       if (addressed.length) return appendTo(live, member, addressed);
     }
   };
@@ -975,7 +989,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       FROM a2a_addressed WHERE read_at IS NULL GROUP BY topic_id, member_id`);
     for (const row of outstanding.all() as { topic_id: string; member_id: string; ids: string }[]) {
       if (isPerson(row.member_id)) continue;
-      const failed = kernel.failedInputs(row.topic_id, row.member_id, new Set(JSON.parse(row.ids)));
+      const { failed } = kernel.failedInputs(row.topic_id, row.member_id, new Set(JSON.parse(row.ids)));
       if (failed.size) stalled.set(key(row.topic_id, row.member_id), failed);
     }
     for (const { turn } of interruptedTurns) {
@@ -1181,15 +1195,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (!worksIn(topicId)(memberId)) throw new HttpError(409, '这个成员不在这个主题的成员名单里');
     const pair = key(topicId, memberId);
     if (readingNow.has(pair)) return;
-    readingNow.add(pair);
+    readingNow.set(pair, null);
     try {
       if (kernel.liveSlot(topicId, memberId)) {
         await kernel.stop(topicId, memberId);
         if (!(await kernel.whenIdle(topicId, memberId, 10_000))) await kernel.stop(topicId, memberId, { force: true });
       }
+      const outstanding = new Set(pending({ topicId, memberId }).map(({ messageId }) => messageId));
+      const { postponed } = kernel.failedInputs(topicId, memberId, outstanding);
+      readingNow.set(pair, postponed);
       stalled.delete(pair);
     } finally {
-      readingNow.delete(pair);
+      if (readingNow.get(pair) === null) readingNow.delete(pair);
     }
     await wake(topicId);
   },
@@ -1262,8 +1279,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (id === live.replyTo) throw new Error(`${id} 是唤醒本轮的触发消息，不能延后；请先完成本轮处理`);
       if (!live.delivered.includes(id) || kernel.hasIndependentClaim(live, id)) throw new Error(`本轮未读到这条消息，不能延后：${id}`);
     }
-    // Delivery never settled them, so nothing is written: they stay waiting and are not appended again this turn.
-    for (const id of ids) if (live.unclaimed.includes(id)) kernel.recordDeferred(live, id);
+    // The receipts stay pending. Persist the decision with the attempt before returning to the client.
+    kernel.recordDeferred(live, ids.filter((id) => live.unclaimed.includes(id)));
     channelUpdated(topicId);
     return { deferred: ids, remaining: live.unclaimed.length };
   },

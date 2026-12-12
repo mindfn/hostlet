@@ -33,12 +33,12 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
   const defaultTarget = (entries: Comment[], { eligible, fallback }: ReturnType<typeof candidates>) =>
     entries.findLast(({ by, role }) => role === 'agent' && eligible.has(by))?.by ?? fallback;
 
-  function forInputs(topicId: string, memberId: string, read: string[], update: (attempt: Attempt) => Attempt) {
+  function forInputs(topicId: string, memberId: string, ids: string[], update: (attempt: Attempt) => Attempt) {
     let changed = false;
     for (const { topicId: owner, attempts } of deliveries.values()) {
       if (owner !== topicId) continue;
       const attempt = attempts.get(memberId);
-      if (!attempt?.messageId || !read.includes(attempt.messageId)) continue;
+      if (!attempt?.messageId || !ids.includes(attempt.messageId)) continue;
       attempts.set(memberId, update(attempt));
       changed = true;
     }
@@ -55,13 +55,17 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
     const evidence = turn.trace ?? turn.silent;
     const settled = new Set([...(evidence?.read ?? []), ...(message?.read ?? [])]);
     const waiting = new Set(a2a.pending({ topicId: turn.topicId, memberId: turn.memberId }).map(({ messageId }) => messageId));
-    // Only what this attempt settled ends here; what it was handed and left waiting goes back to waiting for a turn.
-    forInputs(turn.topicId, turn.memberId, [...new Set([...(evidence?.delivered ?? []), ...settled])], (attempt) =>
-      settled.has(attempt.messageId!) && !waiting.has(attempt.messageId!) ? {
+    // The card reports a failed attempt even when its addressed input is still outstanding.
+    forInputs(turn.topicId, turn.memberId, [...new Set([...(evidence?.delivered ?? []), ...settled])], ({ messageId }) => {
+      if (evidence?.deferred.includes(messageId!) || (turn.status === 'completed' && (!settled.has(messageId!) || waiting.has(messageId!)))) {
+        return { status: 'pending', messageId };
+      }
+      return {
         status: turn.status === 'completed' ? 'unwritten' : 'failed',
-        messageId: attempt.messageId, turnId: turn.id,
+        messageId, turnId: turn.id,
         ...(turn.error ? { error: turn.error } : {}),
-      } : { status: 'pending', messageId: attempt.messageId });
+      };
+    });
   });
   ctx.on('topic.purged', ({ topicIds }) => {
     for (const [id, delivery] of deliveries) if (topicIds.includes(delivery.topicId)) deliveries.delete(id);
@@ -90,6 +94,20 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
     if (unavailable.length) throw new HttpError(400, '当前主题无法追问：' + unavailable.map(name).join('、'));
     const delivery = deliveries.get(card.id) ?? { topicId: topic.id, attempts: new Map<string, Attempt>() };
     if (targets.some((id) => active(delivery.attempts.get(id)))) throw new HttpError(409, '这张批注已有发给该成员的追问');
+    const fresh: string[] = [];
+    for (const id of targets) {
+      const attempt = delivery.attempts.get(id);
+      if (attempt?.status !== 'failed' || !attempt.turnId || !attempt.messageId ||
+          !a2a.pending({ topicId: topic.id, memberId: id }).some(({ messageId }) => messageId === attempt.messageId)) {
+        fresh.push(id);
+        continue;
+      }
+      const previous = a2a.turns(topic.id, { turnId: attempt.turnId, summary: true })[0];
+      if (!previous) throw new HttpError(409, '找不到上次追问的回合');
+      const result = a2a.retry(topic.id, previous.replyId, previous.id);
+      if ('queued' in result) delivery.attempts.set(id, { status: 'pending', messageId: attempt.messageId });
+    }
+    if (!fresh.length) return publish(topic.id);
     const content = [
       `批注追问 · ${card.title}`,
       `资源 ${card.resource}\n批注编号 ${card.id}\n原文摘录：${card.excerpt}`,
@@ -98,16 +116,16 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
     ].join('\n\n');
     try {
       const { message } = a2a.send({
-        topicId: topic.id, from: { kind: 'member', id: actor.id }, targets, visibility: 'shadow', content,
+        topicId: topic.id, from: { kind: 'member', id: actor.id }, targets: fresh, visibility: 'shadow', content,
       });
       const live = a2a.live(topic.id);
-      for (const id of targets) {
+      for (const id of fresh) {
         const turn = live.find((one) => one.memberId === id && one.delivered.includes(message.id));
         const attempt: Attempt = { status: 'pending', messageId: message.id };
         delivery.attempts.set(id, turn ? running(attempt, turn) : attempt);
       }
     } catch (error) {
-      for (const id of targets) delivery.attempts.set(id, { status: 'failed', error: errorText(error) });
+      for (const id of fresh) delivery.attempts.set(id, { status: 'failed', error: errorText(error) });
     }
     deliveries.set(card.id, delivery);
     publish(topic.id);

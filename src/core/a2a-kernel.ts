@@ -102,17 +102,21 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     FROM a2a_turns t LEFT JOIN a2a_turn_clients c ON c.turn_id = t.id
     WHERE t.ended_at >= ? AND t.ended_at < ?`);
   // The most recent attempt for each input wins, including after an in-place retry or a manual read-now.
-  const inputAttempts = db.prepare(`SELECT status, json_extract(trace, '$.delivered') AS inputs
+  const inputAttempts = db.prepare(`SELECT status, json_extract(trace, '$.delivered') AS inputs, json_extract(trace, '$.deferred') AS postponed
     FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND origin = 'host' ORDER BY rowid DESC`);
   const failedInputs = (topicId: string, memberId: string, ids: Set<string>) => {
-    const failed = new Set<string>();
+    const failed = new Set<string>(), postponed = new Set<string>();
+    if (!ids.size) return { failed, postponed };
     for (const row of inputAttempts.iterate(topicId, memberId) as Iterable<Row>) {
+      const returned = new Set<string>(JSON.parse(row.postponed as string));
       for (const id of JSON.parse(row.inputs as string) as string[]) {
-        if (ids.delete(id) && (row.status === 'failed' || row.status === 'canceled')) failed.add(id);
+        if (!ids.delete(id)) continue;
+        if (returned.has(id)) postponed.add(id);
+        else if (row.status === 'failed' || row.status === 'canceled') failed.add(id);
       }
       if (!ids.size) break;
     }
-    return failed;
+    return { failed, postponed };
   };
   const latestMemberModel = db.prepare(`SELECT id, COALESCE(model, json_extract(usage, '$.model')) AS model,
     COALESCE(ended_at, started_at) AS at
@@ -126,6 +130,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return {
       read: parsed.read,
       delivered: parsed.delivered,
+      deferred: parsed.deferred,
       ...(parsed.preview ? { preview: parsed.preview } : {}),
       ...(parsed.failure ? { failure: parsed.failure } : {}),
       ...(validRetryAt(parsed.retryAt) ? { retryAt: validRetryAt(parsed.retryAt) } : {}),
@@ -259,7 +264,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const effectiveParts = live?.turnId === row.id ? publishedParts(live) : parts;
     const reply = messages.storedRouting(row.reply_id as string);
     const silent = !reply;
-    const trace: TurnTrace = { parts: effectiveParts, read: meta.read, delivered: meta.delivered };
+    const trace: TurnTrace = { parts: effectiveParts, read: meta.read, delivered: meta.delivered, deferred: meta.deferred };
     const preview = compact
       ? {
           ...(live?.turnId === row.id
@@ -301,10 +306,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return [...ordered, ...ids];
   };
   const traceOf = (live: RunningTurn, parts: Part[], completed: boolean): TurnTrace =>
-    ({ parts, read: settledBy(live, completed), delivered: [...live.delivered] });
+    ({ parts, read: settledBy(live, completed), delivered: [...live.delivered], deferred: [...live[deferred]] });
   const savedMetaOf = (live: RunningTurn, parts = live.parts, extra: Partial<SavedTurnMeta> = {}): SavedTurnMeta => ({
     read: settledBy(live, false),
     delivered: [...live.delivered],
+    deferred: [...live[deferred]],
     preview: { content: textOf(parts).slice(0, 120), steps: stepSummary(parts) },
     ...(live.followUpOf ? { followUpOf: live.followUpOf } : {}),
     ...(live[priorReply] ? { prior: { parts: live[priorReply].parts.length, ...(live[priorReply].steps ? { steps: live[priorReply].steps } : {}) } } : {}),
@@ -369,6 +375,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         const meta: SavedTurnMeta = {
           read: savedMeta.read,
           delivered: savedMeta.delivered,
+          deferred: savedMeta.deferred,
           preview,
           ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
           ...(savedMeta.followUpOf ? { followUpOf: savedMeta.followUpOf } : {}),
@@ -777,8 +784,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   };
 
   const saveInputs = (live: RunningTurn) => {
-    db.prepare("UPDATE a2a_turns SET depth = ?, trace = json_set(trace, '$.read', json(?), '$.delivered', json(?)) WHERE id = ?")
-      .run(live.depth, JSON.stringify(settledBy(live, false)), JSON.stringify(live.delivered), live.turnId);
+    db.prepare("UPDATE a2a_turns SET depth = ?, trace = json_set(trace, '$.read', json(?), '$.delivered', json(?), '$.deferred', json(?)) WHERE id = ?")
+      .run(live.depth, JSON.stringify(settledBy(live, false)), JSON.stringify(live.delivered), JSON.stringify([...live[deferred]]), live.turnId);
   };
   /** A running turn has been handed these too; `read` are those its default reply takes. Its unquoted hand-overs
    * count from the deepest of all the messages it was handed. */
@@ -967,12 +974,15 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     recordOutsideRead: (live: RunningTurn, id: string) => {
       live[independent].outsideRead.add(id);
-      live[deferred].delete(id);
+      if (live[deferred].delete(id)) saveInputs(live);
       withdraw(live, id);
     },
-    recordDeferred: (live: RunningTurn, id: string) => {
-      live[deferred].add(id);
-      withdraw(live, id);
+    recordDeferred: (live: RunningTurn, ids: string[]) => {
+      for (const id of ids) {
+        live[deferred].add(id);
+        withdraw(live, id);
+      }
+      saveInputs(live);
     },
     start() {
       ctx.on('host.stopping', shutdown);

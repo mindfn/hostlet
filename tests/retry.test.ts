@@ -91,6 +91,54 @@ test('a failed mixed batch retains both items and a partial replay never repeats
   assert.equal(messages.readBy(two.id)?.id, claim.id);
 });
 
+for (const mode of ['ordinary', 'restart', 'retry', 'read now'] as const) {
+  test(`explicit deferral survives another input failing and returns only to ordinary delivery (${mode})`, async (t) => {
+    const calls: ControlledCall[] = [];
+    let lab = await testHost(undefined, [controlledTurns(calls)]);
+    t.after(() => lab.close());
+    const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+    const topicId = lab.topics.create({ title: 'defer then fail' }).id;
+    const send = (content: string, thread?: string) => lab.a2a.send({
+      topicId, from: owner, content, thread, targets: thread ? [member.id] : [],
+    }).message;
+    lab.a2a.hold(true);
+    const a = send('work A', send('head A').id);
+    const b = send('work B', send('head B').id);
+    lab.a2a.hold(false);
+    await until(() => calls.length === 1, 'mixed batch');
+    lab.a2a.defer(topicId, member.id, [b.id]);
+    assert.deepEqual(lab.a2a.turns(topicId)[0]!.trace?.deferred, [b.id]);
+    if (mode !== 'ordinary') lab.a2a.hold(true);
+    endTurn(calls[0]!, mode === 'read now' ? 'canceled' : 'failed', 'did not finish A');
+    const first = lab.a2a.turns(topicId).find(({ id }) => id === calls[0]!.input.turnId)!;
+    assert.deepEqual(first.trace?.delivered, [a.id, b.id]);
+    assert.deepEqual(first.trace?.deferred, [b.id]);
+    assert.deepEqual(first.trace?.read, []);
+    if (mode === 'restart') {
+      const home = lab.home;
+      await lab.close(true);
+      lab = await testHost(home, [controlledTurns(calls)]);
+    }
+    if (mode === 'retry' || mode === 'read now') {
+      if (mode === 'retry') lab.a2a.retry(topicId, first.replyId, first.id);
+      else await lab.a2a.readNow(topicId, member.id);
+      lab.a2a.hold(false);
+      await until(() => calls.length === 2, 'recover A alone');
+      assert.deepEqual(lab.a2a.live(topicId)[0]!.delivered, [a.id]);
+      assert.ok(!calls[1]!.input.text.includes('work B'));
+      endTurn(calls[1]!, 'completed', 'A done');
+    }
+    const count = mode === 'retry' || mode === 'read now' ? 3 : 2;
+    await until(() => calls.length === count, 'ordinary turn for B');
+    const next = lab.a2a.live(topicId)[0]!;
+    assert.deepEqual(next.delivered, [b.id]);
+    assert.equal(next.replyTo, b.id);
+    assert.notEqual(next.messageId, first.replyId);
+    endTurn(calls.at(-1)!, 'completed', 'B done');
+    assert.deepEqual(lab.a2a.pending({ topicId, memberId: member.id }).map(({ messageId }) => messageId), count === 2 ? [a.id] : []);
+  });
+}
+
 test('Echo emits retry text in order when the event loop is delayed', async () => {
   const chunks: string[] = [];
   const finished = Promise.withResolvers<void>();
