@@ -1074,6 +1074,8 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     assert.deepEqual(posted.read, [original.id]);
     const later = t.a2a.send({ topicId, from: { kind: 'member', id: 'owner' }, content: '@pat 再读一条', targets: [member.id], replyTo: original.id }).message;
     assert.equal((await tool('message_get', { ids: [later.id] })).isError, false);
+    assert.ok(t.a2a.pending({ topicId, memberId: member.id }).some(({ messageId }) => messageId === later.id), 'reading it does not claim it');
+    t.a2a.markRead(topicId, member.id, later.id);
     const channel = join(topic.dir, 'channel.jsonl');
     const before = readFileSync(channel, 'utf8');
     const ended: unknown[] = [];
