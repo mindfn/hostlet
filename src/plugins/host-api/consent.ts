@@ -94,9 +94,18 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
     save();
     return undefined;
   });
+  /** Whether a delivered message is still something waiting for the owner: a pending card of ours, or an unsettled list. */
+  const stillWaiting = (id: string) => {
+    const card = ours(id);
+    if (card) return (card.parts[0] as Card).state === 'pending';
+    const list = state.lists?.[id];
+    return !!list && !list.words && list.cards.some((one) => !one);
+  };
+  // Only what waits for the owner is kept, for as long as it waits: ordinary chat never pushes a pending item out.
   ctx.on('owner.delivered', ({ via, message, at, binding, rev }) => {
-    const list = [...(state.delivered?.[via] ?? []), { message, at, ...(binding ? { binding } : {}), ...(rev !== undefined ? { rev } : {}) }];
-    state.delivered = { ...state.delivered, [via]: list.slice(-200) };
+    if (!stillWaiting(message)) return;
+    const kept = (state.delivered?.[via] ?? []).filter((one) => stillWaiting(one.message));
+    state.delivered = { ...state.delivered, [via]: [...kept, { message, at, ...(binding ? { binding } : {}), ...(rev !== undefined ? { rev } : {}) }] };
     save();
   });
   /**

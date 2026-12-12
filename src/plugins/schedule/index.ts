@@ -1201,7 +1201,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                 : previous.notify;
           // Changing what runs, when or where retires the owner's approval of it: it has to be asked again.
           // Switching it off revokes it too; switching it back on does not bring the old approval back.
-          if (op !== undefined || args !== undefined || steps !== undefined || newRule !== undefined || destination !== undefined || on === false) delete rest.approval;
+          if (rest.approval && (op !== undefined || args !== undefined || steps !== undefined || newRule !== undefined || destination !== undefined || on === false)) {
+            if (rest.approval.card) {
+              ctx.runtime.emit('schedule.revoked', { taskId: id, card: rest.approval.card, at: Date.now(),
+                reason: on === false ? '定时任务已停用' : '定时任务已改动' });
+            }
+            delete rest.approval;
+          }
           const task: Task = {
             ...rest, ...bindingFields, topicId, about: about ?? previous.about,
             ref: ref ?? previous.ref, when, enabled, next,
@@ -1273,6 +1279,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           failures.delete(id);
           notices.removeKey('schedule:' + id);
           changed();
+          if (task.approval?.card) ctx.runtime.emit('schedule.revoked', { taskId: id, card: task.approval.card, reason: '定时任务已删除', at: Date.now() });
         },
         text: () => '已取消。',
       }));

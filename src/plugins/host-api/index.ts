@@ -148,6 +148,14 @@ export default function hostApiPlugin(home: Home): Plugin {
       const how = manual ? '手动提前执行' : '到点执行';
       cards.report(id, { outcome: { ok, text: `定时任务已创建；${when} ${how}${ok ? '成功' : `未完成：${error ?? '原因未知'}`}` } });
     });
+    // A task whose approval was withdrawn before its time no longer waits: the card says it will not run, and why.
+    ctx.on('schedule.revoked', ({ card: id, reason, at }) => {
+      const message = cards.get(id);
+      const part = message?.parts[0] as Card | undefined;
+      if (!message || !part || message.from.id !== sender.id || part.state !== 'answered' || !part.outcome?.pending) return;
+      const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
+      cards.report(id, { outcome: { ok: false, text: `已批准，未执行：${when} ${reason}，批准随之撤销` } });
+    });
     // The owner's own words as their answer to a card (RFC §十).
     consent(ctx, home, sender, (request, extra) => {
       const sent = sendApproval(request, extra);

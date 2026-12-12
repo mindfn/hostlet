@@ -550,6 +550,8 @@ declare module '../runtime/runtime.ts' {
   interface Events {
     /** A task approved on a card ran (or did not), at its time or by hand: the card that approved it says how it went. */
     'schedule.ran': { taskId: string; card: string; ok: boolean; error?: string; manual?: boolean; at: number };
+    /** The owner's approval of a task was withdrawn before it ran (switched off, removed or changed). */
+    'schedule.revoked': { taskId: string; card: string; reason: string; at: number };
   }
 }
 
