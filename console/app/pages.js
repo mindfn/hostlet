@@ -2722,21 +2722,17 @@ async function hlSaveDraftDirectories(topicId, directories) {
     }
   }
 }
-/* Replying to a card (or in its floor): say which version of it the owner was looking at, so the reply can count as
-   their answer to that version only. */
-function hlRepliedCardRev(body) {
-  const answered = body.replyTo || body.quote;
-  for (const id of answered ? [answered] : [body.thread].filter(Boolean)) {
-    const m = HL.topic?.messages && HL.topic.messages.find(function (one) { return one.id === id; });
-    const part = m && m.parts && m.parts[0];
-    if (part && part.type === 'card' && typeof part.rev === 'number') return { cardRev: part.rev };
-  }
-  return {};
+/* What the owner saw of the message they reply to: kept when the reply target was chosen, or read now, before
+   anything is awaited, so a later change to that message does not change what is sent. */
+function hlReplyContext(t, floor) {
+  if (floor.reply !== undefined) return floor.reply || {};
+  const m = t.messages && t.messages.find(function (one) { return one.id === (floor.mid || floor.thread); });
+  return (m && hlPartReplyContext(m)) || {};
 }
 async function hlSendDraftPayload(topicId, body, revision, directories) {
   if (directories.length) await hlSaveDraftDirectories(topicId, directories);
   const path = '/api/topics/' + topicId;
-  if (body.content || body.attachments?.length) return hlFetch('POST', path + '/messages', { ...body, ...hlRepliedCardRev(body), draftRevision: revision });
+  if (body.content || body.attachments?.length) return hlFetch('POST', path + '/messages', { ...body, draftRevision: revision });
   if (revision === undefined) return {};
   const draft = await hlFetch('PUT', path + '/draft', { revision: revision });
   return draft.conflict ? {} : { draft: draft };
@@ -2815,7 +2811,7 @@ function hlComposerSend(t, floor, quote, refs, source) {
   if (!content && !files.length && !refs.length && !picked.directories.length) return;
   const body = { content: hlComposeBody(content, refs) };
   if (files.length) body.attachments = files;
-  if (floor) body.replyTo = floor.mid || floor.thread;
+  if (floor) Object.assign(body, { replyTo: floor.mid || floor.thread }, hlReplyContext(t, floor));
   else if (quote) body.quote = quote;
   hlComposerPickerClose(HL_COMPOSE_INPUT);
   const edit = slot.edit, scheduled = hlCancelDraftSave(t.id);
@@ -3118,7 +3114,8 @@ function hlSetReplyTarget(mid) {
   if (!t || !m || hlTopicViewSpec(t.id)?.composer === false) return;
   hlComposerPickerClose();
   HU.quote = '';
-  HU.floor = { thread: hlFloorKeyOf(m), mid: mid };
+  const reply = hlPartReplyContext(m);
+  HU.floor = { thread: hlFloorKeyOf(m), mid: mid, ...(reply ? { reply: reply } : {}) };
   return t;
 }
 function hlOpenReply(mid) {

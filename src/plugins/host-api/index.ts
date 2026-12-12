@@ -8,7 +8,7 @@ import { signing } from './signing.ts';
 
 type Declared = ReturnType<Entry['ops']>['ops'][number];
 /** `grant`: the key the approver was shown, checked again before the step runs. */
-type Step = { op: string; args: unknown; targets?: string[]; grant?: string | null };
+type Step = { op: string; args: unknown; targets?: string[]; subjects?: string[]; grant?: string | null };
 const string = { type: 'string' } as const;
 const argsObject = { type: 'object', description: '操作的参数，形式与单独调用相同' } as const;
 const fill = array(fillRequestSchema);
@@ -47,8 +47,11 @@ function secretFields(schema: Schema, prefix = ''): string[] {
 }
 
 /** An operation that binds what it acts on always carries its snapshot, `null` when there was nothing to bind to. */
-function approvalStep({ op, args, targets, grant, binding }: PreparedOp): Step {
-  return { op: op.name, args, ...(targets ? { targets } : {}), ...(op.grant || op.bind ? { grant: binding ?? grant?.key ?? null } : {}) };
+function approvalStep({ op, args, targets, subjects, grant, binding }: PreparedOp): Step {
+  return {
+    op: op.name, args, ...(targets ? { targets } : {}), ...(subjects ? { subjects } : {}),
+    ...(op.grant || op.bind ? { grant: binding ?? grant?.key ?? null } : {}),
+  };
 }
 
 /**
@@ -90,16 +93,15 @@ export default function hostApiPlugin(home: Home): Plugin {
     const withdrawHint = '要发新卡取代自己之前还没答的卡时，先用 host_invoke 调 cards.withdraw 撤回旧卡。';
     const receipt = (id: string) => `已提请审批（消息 ${id}）。批准后宿主会自动执行。无论批准还是不批准，都会把审批卡结果交回给你。可以接着做别的。${withdrawHint}`;
     const signer = signing(ctx, home, sender);
-    ctx.effect(entry.approver((request) => {
+    /** One approval card for one prepared step; an equal card still waiting to be signed is returned instead. */
+    const sendApproval = (request: PreparedOp & { caller: Caller }): Message | { existing: string } => {
       const { op, caller } = request;
       const member = caller.member!;
       const topicId = caller.topicId!;
       const step = approvalStep(request);
       const why = reason(caller);
       const signed = signer.prepare(request);
-      if (signed && 'existing' in signed) {
-        return `同一件事已经有一张待签卡（消息 ${signed.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
-      }
+      if (signed && 'existing' in signed) return { existing: signed.existing! };
       const { title, ...item } = approvalItem(request, caller, why);
       const { fields } = item;
       if (signed) fields.push({ label: '会签', value: signed.note });
@@ -127,23 +129,21 @@ export default function hostApiPlugin(home: Home): Plugin {
       ctx.runtime.emit('approval.requested', {
         card: message.id, topicId, op: op.name, args: step.args, by: member.id, ...(turnId ? { turnId } : {}),
       });
-      return receipt(message.id);
+      return message;
+    };
+    ctx.effect(entry.approver((request) => {
+      const sent = sendApproval(request);
+      if ('existing' in sent) {
+        return `同一件事已经有一张待签卡（消息 ${sent.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
+      }
+      return receipt(sent.id);
     }));
-    // A list of steps asked for at once: one card the owner can click, or answer in their own words.
+    // The owner's own words as their answer to a card (RFC §十).
     consent(ctx, home, sender, {
-      proposal(requester, prepared, why) {
-        const items = prepared.map((one) => { const { title, ...item } = approvalItem(one, requester); return { ...item, title }; });
-        const title = items.length === 1 ? items[0]!.title : `${items.length} 项操作：${items.map((one) => one.title).join('、')}`;
-        const turnId = signer.turnOf(requester.topicId!, requester.member.id);
-        return cards.send({
-          topicId: requester.topicId!, from: sender,
-          card: {
-            kind: 'approval', title, by: requester.member.id, body: why,
-            items: items.length === 1 ? [{ ...items[0]!, title: undefined }] : items,
-            approve: '批准并执行', reject: '不批准',
-            data: { steps: prepared.map(approvalStep), ...(turnId ? { turnId } : {}) },
-          },
-        });
+      card(request) {
+        const sent = sendApproval(request);
+        if ('existing' in sent) throw new HttpError(409, `同一件事已经有一张待签卡（消息 ${sent.existing}），请在原卡处理`);
+        return sent;
       },
     });
     const selection = (card: Card, answer: CardAnswer) => {

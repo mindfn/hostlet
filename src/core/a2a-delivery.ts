@@ -204,6 +204,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
     const mentioned = connector === undefined ? namedIn(content, from, (id) => id !== from.id) : [];
     let specified = mentioned;
+    // A card asked on a member's behalf (its `by`) is that member's question: a reply to it goes to that member.
+    const head = answered?.parts[0];
+    const onBehalf = head?.type === 'card' && !head.ask ? head.by : undefined;
+    if (!specified.length && onBehalf && onBehalf !== from.id) specified = [onBehalf];
     if (!specified.length && answered?.from.kind === 'member'
       && (members.get(answered.from.id)?.kind !== 'plugin' || members.acceptsDelivery(answered.from.id))) {
       specified = answered.from.id === from.id ? answered.to.filter((id) => id !== connector) : [answered.from.id];

@@ -253,6 +253,12 @@ function hlPartHandler(type) {
   const entry = type ? HL_MESSAGE_PARTS.get(type) : null;
   return entry && plugOn(entry.plugin) ? entry.handler : null;
 }
+/* What a reply to this message should carry about what the owner saw, from the plugin that owns its first part. */
+function hlPartReplyContext(message) {
+  const part = message?.parts?.[0];
+  const context = part ? hlPartHandler(part.type)?.replyContext?.(message, part) : null;
+  return context && typeof context === 'object' ? context : null;
+}
 function hlPartPrimary(message) {
   const part = message?.parts?.[0];
   return part ? (hlPartHandler(part.type)?.primary?.(message, part) || null) : null;

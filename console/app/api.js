@@ -593,7 +593,7 @@ function hlEnsureDraftTarget(t, mid, kind) {
     (t.draftTargets ||= {})[msg.id] = msg;
     if (kind === 'reply' && HU.floor?.mid === mid) {
       const thread = msg.thread && msg.thread !== msg.id ? msg.thread : msg.id;
-      HU.floor = { thread: thread, mid: msg.id };
+      HU.floor = { thread: thread, mid: msg.id, ...(HU.floor.reply ? { reply: HU.floor.reply } : hlPartReplyContext(msg) ? { reply: null } : {}) };
       if (!t.messages.some(function (m) { return m.id === thread; })) {
         if (thread !== msg.id) hlEnsureDraftTarget(t, thread, 'head');
         hlEnsureFloor(t, thread);
