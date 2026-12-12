@@ -298,5 +298,6 @@ function pdlQuery(f) {
 /* 轮换的一行：节点重新生成时（重画、缓存的 HTML）按开始时刻把相位接上，不从头滚 */
 
 /* 窄屏布局状态变了：分栏换模式，重画 */
+const DRAWER_MEDIA = matchMedia('(max-width: 960px)');   /* 外壳两侧收成抽屉，和 responsive.css 同步 */
 const VIEWPORT = pdlTrack({ narrow: matchMedia('(max-width: 900px)').matches }, 'VIEWPORT');   /* 窗口是不是窄屏：界面状态（读过它的块在它变了时重画） */
 matchMedia('(max-width: 900px)').addEventListener('change', function (e) { VIEWPORT.narrow = e.matches; render(true); });

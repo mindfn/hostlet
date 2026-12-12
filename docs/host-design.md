@@ -499,7 +499,9 @@ client 拒绝新一轮输入并说明自己正忙时（Kimi 的 `turn.agent_busy
 
 ACP 适配器允许客户端在投递前开始收集该轮的执行证据，从而确认报作 `end_turn` 的执行错误。实例立即报告已确认的失败，宿主保留本轮输出、步骤和用量。用户可通过原回复的「重试」入口续接。实例管理器按现有的进程保留和回收规则选择继续使用实例或重新加载会话。
 
-Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。新增的 17 类错误步确认失败。具体原因来自宿主独占日志的本轮新增记录；其中执行器与模型构造失败（`failed to construct executor`）及主错误中的传输状态错误（仅归 `account` 或 `provider`：`ResourceExhausted`/`Unauthenticated`/`PermissionDenied` 及 401/402 归 `account`，`Unavailable`/`Internal` 及 5xx 归 `provider`）一并附带结构化失败类别进入成员异常卡，不产出 `network` 分类。共用或来源不明的日志只能用于定位会话，失败原因显示「Gemini 本轮执行失败」且不附带类别。会话末步不可读时沿用 ACP 结果。
+Gemini 只读比较该会话投递前后末步的 `idx` 和 `step_type`。末步是本轮新增的 17 类错误步时，适配器确认失败，从实例独占日志的本轮新增记录中取出执行器错误原文，不附加失败类别或重试时间。共用日志只能用于定位会话。取不到本轮原文时显示「Gemini 本轮执行失败」。会话末步不可读时沿用 ACP 结果。
+
+带 MCP 工具启动 Gemini 时，若实例独占日志在 OAuth 成功后记录了 `listExperiments` 请求失败或明确的 5xx 响应，适配器在投递第一条提示前重开一次进程。新会话重做 `session/new`，续接会话用原 ID 重做 `session/load`。再次失败时，原回复保留第二次请求的报错原文。Vela (@astra)。
 
 ### 6.4 变更如何生效
 

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Adapter, Instance, InstanceContext, InstanceEvent, Member } from 'hostlet/sdk';
-import { agyExperimentsUnavailable, needsAgyInstanceRestart, withAgyExecutorRecovery } from '../src/plugins/adapter-agy/terminal.ts';
+import { agyExperimentsFailure, needsAgyInstanceRestart, withAgyExecutorRecovery } from '../src/plugins/adapter-agy/terminal.ts';
 import { sessionStore } from './fixtures/acp-sessions.ts';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
 
@@ -26,30 +26,39 @@ function agyStartups(storeFile: string) {
     .map((line) => JSON.parse(line) as { method: string; sessionId: string; pid: number });
 }
 
-test('agy distinguishes OAuth experiment transport failures during startup from other log errors', () => {
+const unavailable = 'Failed to poll ListExperiments: UNAVAILABLE (code 503): service unavailable';
+const requestFailure = (host: string, detail: string) =>
+  `Failed to poll ListExperiments: Post "https://${host}/v1internal:listExperiments": ${detail}`;
+
+test('agy reads the last post-login discovery request error without interpreting its cause', () => {
   const log = join(testDirectory('hostlet-agy-experiments-log-'), 'agy.log');
   const oauth = 'I1126 04:50:05.051528     384 server_oauth.go:226] OAuth: authenticated successfully as fixture\n';
-  const error = 'E1126 04:50:05.051529     384 errorreport.go:282] Failed to poll ListExperiments: ';
-  const network = `${error}Post "https://code.example/v1internal:listExperiments": EOF\n`;
-  const unavailable = `${error}UNAVAILABLE (code 503): unavailable\n`;
-
-  for (const text of [network, unavailable + oauth, `${oauth}${error}error getting token source: You are not logged into Antigravity.\n`,
-    `${oauth}${error}PERMISSION_DENIED (code 403): denied\n`, `${oauth}${error}RESOURCE_EXHAUSTED (code 429): limited\n`,
-    `${oauth}${network.replace('listExperiments', 'fetchAvailableModels')}`]) {
+  const line = (message: string) => `E1126 04:50:05.051529     384 errorreport.go:282] ${message}\n`;
+  const request = requestFailure('code.example', 'request failed');
+  for (const text of [
+    line(request), line(unavailable) + oauth,
+    oauth + line('Failed to poll ListExperiments: error getting token source: You are not logged into Antigravity.'),
+    oauth + line('Failed to poll ListExperiments: PERMISSION_DENIED (code 403): denied'),
+    oauth + line('Failed to poll ListExperiments: PERMISSION_DENIED (code 403): example HTTP 503'),
+    oauth + line('Failed to poll ListExperiments: RESOURCE_EXHAUSTED (code 429): limited'),
+    oauth + line(request.replace('listExperiments', 'fetchAvailableModels')),
+  ]) {
     writeFileSync(log, text);
-    assert.equal(agyExperimentsUnavailable(log), false, text);
+    assert.equal(agyExperimentsFailure(log), undefined, text);
   }
-  for (const text of [oauth + network, oauth + unavailable]) {
-    writeFileSync(log, text);
-    assert.equal(agyExperimentsUnavailable(log), true, text);
+  for (const message of [unavailable, 'Failed to poll ListExperiments: HTTP 502: bad gateway']) {
+    writeFileSync(log, oauth + line(message));
+    assert.equal(agyExperimentsFailure(log), message);
   }
+  writeFileSync(log, oauth + line(unavailable) + line(request));
+  assert.equal(agyExperimentsFailure(log), request);
 });
 
-test('agy retries an experiment fetch failure before dispatch and keeps an original-session retry available', async () => {
+test('agy reloads the same session once and reports the second EOF before dispatch', async () => {
   const storeFile = join(testDirectory('hostlet-agy-resume-store-'), 'sessions.db');
   const store = sessionStore(storeFile);
   const faultFile = `${storeFile}.experiments-unavailable`;
-  writeFileSync(faultFile, '0');
+  writeFileSync(faultFile, '[]');
   process.env.FAKE_ACP_STORE = storeFile;
   const host = await testHost();
   try {
@@ -69,7 +78,7 @@ test('agy retries an experiment fetch failure before dispatch and keeps an origi
     assert.ok(sessionId);
     await stop();
 
-    writeFileSync(faultFile, '1');
+    writeFileSync(faultFile, JSON.stringify([unavailable]));
     say('restored-turn');
     await until(() => turns().length === 2 && turns()[0]?.status === 'completed', 'automatic resume recovery');
     const attempts = loads();
@@ -81,13 +90,15 @@ test('agy retries an experiment fetch failure before dispatch and keeps an origi
     assert.match(store.read()[sessionId]!.heard[1]!, /restored-turn/);
     await stop();
 
-    writeFileSync(faultFile, '2');
+    const second = requestFailure('second.example', 'EOF');
+    writeFileSync(faultFile, JSON.stringify([requestFailure('first.example', 'EOF'), second]));
     say('retry-this-turn');
     await until(() => turns().length === 3 && turns()[0]?.status === 'failed', 'bounded startup retries');
     const [failed] = turns();
-    assert.equal(failed!.failure, 'provider');
+    assert.equal(failed!.error, second);
+    assert.equal(failed!.failure, undefined);
+    assert.equal(failed!.retryAt, undefined);
     assert.equal(failed!.dispatchedAt, null);
-    assert.match(failed!.error!, /未能加载工具发现配置/);
     assert.equal(host.instances.session(topic.id, member.id), sessionId);
     assert.equal(store.read()[sessionId]!.heard.length, 2);
     assert.deepEqual(loads().map((attempt) => attempt.sessionId), Array(4).fill(sessionId));
@@ -104,11 +115,11 @@ test('agy retries an experiment fetch failure before dispatch and keeps an origi
   }
 });
 
-test('agy retries MCP discovery before the first prompt of a new session', async () => {
+test('agy retries MCP discovery once for a new session and reports the second i/o timeout', async () => {
   const storeFile = join(testDirectory('hostlet-agy-opening-store-'), 'sessions.db');
   const store = sessionStore(storeFile);
   const faultFile = `${storeFile}.experiments-unavailable`;
-  writeFileSync(faultFile, '1');
+  writeFileSync(faultFile, JSON.stringify([unavailable]));
   process.env.FAKE_ACP_STORE = storeFile;
   const host = await testHost();
   try {
@@ -132,11 +143,14 @@ test('agy retries MCP discovery before the first prompt of a new session', async
     assert.equal(store.read()[opened!.sessionId]!.heard.length, 1);
 
     await host.instances.seal(topic.id, member.id);
-    writeFileSync(faultFile, '2');
+    const second = requestFailure('second.example', 'i/o timeout');
+    writeFileSync(faultFile, JSON.stringify([requestFailure('first.example', 'i/o timeout'), second]));
     say('first-prompt-after-handoff');
     await until(() => turns().length === 2 && turns()[0]?.status === 'failed', 'two failed starts after sealing');
     const [failed] = turns();
-    assert.equal(failed!.failure, 'provider');
+    assert.equal(failed!.error, second);
+    assert.equal(failed!.failure, undefined);
+    assert.equal(failed!.retryAt, undefined);
     assert.equal(failed!.dispatchedAt, null);
     assert.equal(host.instances.session(topic.id, member.id), undefined);
     const failedStarts = agyStartups(storeFile).slice(2);
@@ -241,8 +255,8 @@ test('withAgyExecutorRecovery recycles the instance after turn_end settles and i
 
   // Ordinary failures and completed turns do not trigger instance recycling.
   emit({ type: 'turn_end', turn: 't1', outcome: 'completed' });
-  emit({ type: 'turn_end', turn: 't2', outcome: 'failed', error: 'agent executor error: transport error (Unavailable, HTTP 503): Service unavailable.', failure: 'provider' });
-  emit({ type: 'turn_end', turn: 't3', outcome: 'failed', error: 'failed to construct executor', failure: 'provider' });
+  emit({ type: 'turn_end', turn: 't2', outcome: 'failed', error: 'agent executor error: transport error (Unavailable, HTTP 503): Service unavailable.' });
+  emit({ type: 'turn_end', turn: 't3', outcome: 'failed', error: 'failed to construct executor' });
   assert.equal(recycled.length, 0);
 
   // Unrecoverable model-state executor failure emits turn_end first, then recycles the instance once.
@@ -251,7 +265,6 @@ test('withAgyExecutorRecovery recycles the instance after turn_end settles and i
     turn: 't4',
     outcome: 'failed',
     error: 'failed to construct executor: plan model not specified; you must specify a valid model',
-    failure: 'provider',
   });
   assert.equal(recycled.length, 1);
   assert.deepEqual(recycled[0]!.scope, { topicId: 'top_test', memberId: 'mem_test' });
@@ -263,7 +276,6 @@ test('withAgyExecutorRecovery recycles the instance after turn_end settles and i
     turn: 't5',
     outcome: 'failed',
     error: 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found',
-    failure: 'provider',
   });
   assert.equal(recycled.length, 1);
 
@@ -279,7 +291,6 @@ test('withAgyExecutorRecovery recycles the instance after turn_end settles and i
     turn: 't6',
     outcome: 'failed',
     error: 'failed to construct executor: plan model not specified; you must specify a valid model',
-    failure: 'provider',
   });
   await until(() => failLogs.length === 1, 'stop error to be logged');
   assert.match(failLogs[0]!, /stop boom/);
@@ -309,7 +320,7 @@ test('agy recycles the process on plan-model-missing and mid-session unknown-mod
     await until(() => t.a2a.turns(firstTopic.id)[0]?.status === 'failed', 'first turn to fail');
     const [failedFirst] = t.a2a.turns(firstTopic.id);
     assert.equal(failedFirst!.error, planError);
-    assert.equal(failedFirst!.failure, 'provider');
+    assert.equal(failedFirst!.failure, undefined);
     assert.ok(failedFirst!.sessionId);
 
     // The broken process is automatically stopped, while the saved session ID stays intact for resume.
@@ -340,7 +351,8 @@ test('agy recycles the process on plan-model-missing and mid-session unknown-mod
     await until(() => t.a2a.turns(midTopic.id).length === 2 && t.a2a.turns(midTopic.id)[0]?.status === 'failed', 'turn 2 to fail');
     const [failedMid] = t.a2a.turns(midTopic.id);
     assert.equal(failedMid!.sessionId, turn1!.sessionId);
-    assert.equal(failedMid!.failure, 'provider');
+    assert.equal(failedMid!.error, unknownModelError);
+    assert.equal(failedMid!.failure, undefined);
 
     await until(() => pidOf(midTopic.id, midMember.id) === undefined, 'mid-session broken process to be recycled');
     assert.equal(t.instances.session(midTopic.id, midMember.id), turn1!.sessionId);
@@ -376,7 +388,8 @@ test('agy recycles the process on plan-model-missing and mid-session unknown-mod
     t.say(midTopic.id, `${mention(midMember.handle)} transient 503\n!agy-report ${JSON.stringify(transportError)}`);
     await until(() => t.a2a.turns(midTopic.id).length === 6 && t.a2a.turns(midTopic.id)[0]?.status === 'failed', 'transient 503 turn to fail');
     const [failed503] = t.a2a.turns(midTopic.id);
-    assert.equal(failed503!.failure, 'provider');
+    assert.equal(failed503!.error, transportError);
+    assert.equal(failed503!.failure, undefined);
     assert.equal(pidOf(midTopic.id, midMember.id), pidAfterRepeat);
     assert.equal(t.a2a.retry(midTopic.id, failed503!.replyId, failed503!.id).mode, 'continue');
     await until(() => t.a2a.turns(midTopic.id).length === 7 && t.a2a.turns(midTopic.id)[0]?.status === 'completed', 'transient 503 retry to complete');

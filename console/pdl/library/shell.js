@@ -62,6 +62,30 @@ PDL_COMPONENTS.navShell = function (p, sc, root) {
     body: (p.slot ? pdlSlot(P(p.slot)) : '') + (bar ? listBar({ key: bar.key, note: P(bar.note), items: bar.items.filter(function (x) { return pvOk(x.when, sc, root); }).map(function (x) { return { key: x.key, html: pvControl(x.control, sc, root), span: x.span || 's', anchor: x.anchor || 'start' }; }) }) : '') + (p.body ? listWrap(pvBlocks(p.body, sc, root)) : ''),
     foot: p.foot && pvOk(p.foot.when, sc, root) ? navItem(P(p.foot.to), P(p.foot.icon), P(p.foot.label), P(p.foot.trail), p.foot.key) : '' });
 };
+/* 右边缘向左滑与轻点拉手共用同一个动作。只观察触摸，不拦截滚动和缩放。 */
+onStart('boot', function () {
+  let swipe;
+  document.addEventListener('touchstart', function (e) {
+    swipe = null;
+    if (!DRAWER_MEDIA.matches || S.navOpen || e.touches.length !== 1) return;
+    const point = e.touches[0], target = e.target;
+    if (point.clientX < window.innerWidth - 48 || target.closest('input, textarea, select, [contenteditable], a, button:not(.edge-handle)')) return;
+    const handle = target.closest('.main-col')?.querySelector('.edge-handle--end');
+    if (!handle?.offsetWidth || !handle.parentElement.contains(target)) return;
+    for (let el = target; el !== handle.parentElement; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth && /auto|scroll/.test(getComputedStyle(el).overflowX)) return;
+    }
+    swipe = { handle: handle, x: point.clientX, y: point.clientY };
+  }, { passive: true });
+  document.addEventListener('touchcancel', function () { swipe = null; }, { passive: true });
+  document.addEventListener('touchend', function (e) {
+    const start = swipe;
+    swipe = null;
+    if (!start || e.touches.length || !DRAWER_MEDIA.matches || !start.handle.offsetWidth || window.getSelection()?.isCollapsed === false) return;
+    const end = e.changedTouches[0], dx = start.x - end.clientX;
+    if (dx >= 48 && dx > 2 * Math.abs(start.y - end.clientY)) start.handle.click();
+  }, { passive: true });
+});
 /* 边缘把手：收起的一栏在内容边上留一个竖向小把手（左栏向左、工作台向右），点一下放回来。
    和抽屉标签同一种面、阴影和悬停展宽；放在页面里，位置贴着主窗口的边。 */
 PDL_COMPONENTS.edgeHandle = function (p, sc, root) {

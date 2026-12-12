@@ -13,8 +13,12 @@ type AcpHost = Pick<typeof import('hostlet/sdk'), 'startChild' | 'firstLine' | '
 // ACP adapter creation.
 export type AcpCommand = ReturnType<typeof commandLine>;
 export type WatchedFailure = string | { error: string; failure?: TurnFailure; retryAt?: number };
-/** Armed before a turn's first prompt; asked once the client reports `end_turn`. The turn stays open while an answer is pending. */
-export type WatchFailure = (sessionId: string) => (() => WatchedFailure | undefined | Promise<WatchedFailure | undefined>) | undefined;
+/**
+ * Armed before a turn's first prompt with the variables the client process was started with (over the host's own);
+ * asked once the client reports `end_turn`. An answer may be pending while the client's own record of the turn is
+ * still being written; the turn stays open until it settles.
+ */
+export type WatchFailure = (sessionId: string, env: NodeJS.ProcessEnv) => (() => WatchedFailure | undefined | Promise<WatchedFailure | undefined>) | undefined;
 export type AcpMeta = Record<string, unknown>;
 export type AcpRpcError = { code?: unknown; message?: string; data?: AcpMeta };
 type WireError = Omit<AcpRpcError, 'message'> & { message?: unknown };
@@ -65,9 +69,8 @@ export interface AcpClient {
    * What this client needs before its process starts, beyond ACP: launch flags, environment variables and files.
    * `system: true` says the client was given the member-level text here, so it is not put in front of the first turn.
    * `model` is the explicit selection passed to the client by this setup, when it sets one.
-   * `env` and `memberEnv` are the selected login's and the member's environment the process will also be given.
    */
-  prepare?(setup: { topicId: string; memberId: string; cwd: string; command: AcpCommand; systemPrompt?: string; key?: ApiKey; model?: string; contextWindow?: number; env?: NodeJS.ProcessEnv; memberEnv?: NodeJS.ProcessEnv; options: Record<string, unknown> }): {
+  prepare?(setup: { topicId: string; memberId: string; cwd: string; command: AcpCommand; systemPrompt?: string; key?: ApiKey; model?: string; contextWindow?: number; options: Record<string, unknown> }): {
     command?: AcpCommand;
     env?: NodeJS.ProcessEnv;
     system?: boolean;
@@ -255,6 +258,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
   let windowOverride: number | undefined;
   let stopping = false;
   let watchFailure: WatchFailure | undefined;
+  let processEnv: NodeJS.ProcessEnv = {};
   /** Member-level text waiting for the first turn: ACP has no system channel. */
   let preface: string | undefined;
   let turn: ActiveTurn | undefined;
@@ -459,9 +463,9 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
           else end('failed', observed.error, observed.failure, observed.retryAt);
           return;
         }
-        // Ended at once with nothing said and nothing spent: the client did not reach a model at all.
+        // Ended with nothing said, nothing spent and no reason given. Nothing here says why.
         if (!current.said && !usage?.inputTokens && !usage?.outputTokens) {
-          end('failed', '客户端这一轮什么都没有输出，也没有用量——多半是它当前的模型用不了。到这个成员的「编辑」里换一个模型再试。');
+          end('failed', '客户端这一轮结束了，但没有任何输出，也没有用量，它也没有说明原因。');
           return;
         }
         end('completed');
@@ -491,7 +495,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     }
     if (attempt !== undefined) {
       if (sessionModel) ctx.emit({ type: 'model', turn: current.id, model: sessionModel.name, ...(configuredModel ? { configuredModel } : {}) });
-      current.checkFailure = watchFailure?.(sessionId);
+      current.checkFailure = watchFailure?.(sessionId, processEnv);
     }
     const prompts = current.prompts;
     const sequence = prompts ? ++prompts.sent : 0;
@@ -585,16 +589,16 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       windowOverride = selected?.contextWindow;
       const prepared = client.prepare?.({
         topicId: ctx.topicId, memberId: ctx.member.id, cwd: input.cwd, command, options: input.options,
-        ...(input.env ? { env: input.env } : {}), ...(input.memberEnv ? { memberEnv: input.memberEnv } : {}),
         ...(input.key ? { key: input.key, ...selected } : {}),
         ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
       });
       temp = prepared?.temp;
       watchFailure = prepared?.watchFailure;
+      processEnv = { ...input.memberEnv, ...prepared?.env, ...input.env };
       if (prepared?.model) sessionModel = { name: prepared.model };
       if (selected) configuredModel = prepared?.model ?? selected.model;
       const started = await connect(host.startChild, prepared?.command ?? command, input.cwd, {
-        onNotification, onRequest, env: { ...input.memberEnv, ...prepared?.env, ...input.env }, member: ctx.member,
+        onNotification, onRequest, env: processEnv, member: ctx.member,
       }, (spawned) => {
         peer = spawned;
         if (temp) {

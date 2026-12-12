@@ -440,7 +440,15 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
   type Evidence = WatchedFailure | undefined | (() => Promise<WatchedFailure | undefined>);
   let evidence: Evidence;
   scene(() => ({}));
-  const t = await testHost(undefined, [fake(() => ({ watchFailure: () => () => typeof evidence === 'function' ? evidence() : evidence }))]);
+  // The check is armed with the variables the client process was started with.
+  const armedWith: (string | undefined)[] = [];
+  const t = await testHost(undefined, [fake(() => ({
+    env: { HOSTLET_TEST_STARTED: 'prepared' },
+    watchFailure: (_sessionId, env) => {
+      armedWith.push(env.HOSTLET_TEST_STARTED);
+      return () => typeof evidence === 'function' ? evidence() : evidence;
+    },
+  }))]);
   const agent = t.members.save({ name: 'Fake', adapter: 'fake' });
   const topic = t.topics.create({ title: 'Turn outcome' }).id;
   const finished: Events['turn.ended'][] = [];
@@ -475,6 +483,8 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
       assert.deepEqual(message?.terminal, status === 'completed' ? undefined : { status, reason: error }, input);
       assert.deepEqual(reported, {}, input);
     }
+    assert.ok(armedWith.length >= cases.length - 1);
+    assert.deepEqual(new Set(armedWith), new Set(['prepared']));
   } finally {
     off();
     await t.close();
@@ -1054,44 +1064,40 @@ test('sessions found cache scopes in-flight lookups and adoption cleanup to the 
   }
 });
 
-test('agy classifies executor construction and structured transport errors into member-health cards', async () => {
+test('agy preserves executor reports on the failed turn and offers a retry without a member-health card', async () => {
   scene(() => ({}));
   const t = await testHost();
   t.members.save({ name: 'Backup', handle: 'backup', adapter: 'echo' });
   const notices = t.host.runtime.get('notices');
   const healthCard = (memberId: string) => notices.list().find((notice) => notice.key === `member-health:${memberId}`);
-  const cases: readonly (readonly [string, string, sdk.TurnFailure | undefined, boolean])[] = [
-    ['plan-missing', 'failed to construct executor: plan model not specified; you must specify a valid model', 'provider', true],
-    ['unknown-model', 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found', 'provider', true],
-    ['quota-429', 'agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached.', 'account', true],
-    ['auth-401', 'agent executor error: generating and executing: transport error (Unauthenticated, HTTP 401): Request had invalid authentication credentials.', 'account', true],
-    ['unavailable-503', 'agent executor error: generating and executing: transport error (Unavailable, HTTP 503): Service unavailable.', 'provider', true],
-    ['not-found-404', 'agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.', undefined, false],
-    ['quoted-429-in-404', 'agent executor error: generating and executing: Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: ["Example: transport error (ResourceExhausted, HTTP 429)"]', undefined, false],
-    ['proxy-407', 'agent executor error: generating and executing: transport error (Unknown, HTTP 407): Proxy Authentication Required', undefined, false],
-  ];
+  const cases = [
+    ['executor', 'failed to construct executor: local fixture invalid'],
+    ['plan-missing', 'failed to construct executor: plan model not specified; you must specify a valid model'],
+    ['unknown-model', 'failed to construct executor: unknown model key MODEL_PLACEHOLDER_M532: model not found'],
+    ['quota-429', 'agent executor error: generating and executing: transport error (ResourceExhausted, HTTP 429): Individual quota reached. Resets in 3h'],
+    ['auth-401', 'agent executor error: generating and executing: transport error (Unauthenticated, HTTP 401): Request had invalid authentication credentials.'],
+    ['unavailable-503', 'agent executor error: generating and executing: transport error (Unavailable, HTTP 503): Service unavailable.'],
+    ['not-found-404', 'agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.'],
+    ['quoted-429-in-404', 'agent executor error: generating and executing: Error 404, Message: Requested entity was not found., Status: NOT_FOUND, Details: ["Example: transport error (ResourceExhausted, HTTP 429)"]'],
+    ['proxy-407', 'agent executor error: generating and executing: transport error (Unknown, HTTP 407): Proxy Authentication Required'],
+  ] as const;
   try {
-    for (const [label, report, expectedFailure, expectsCard] of cases) {
+    for (const [label, report] of cases) {
       const member = t.members.save({ name: `Gemini ${label}`, handle: `gemini-${label}`, adapter: 'agy', options: { command: fakeAgyCommand() } });
       const topic = t.topics.create({ title: `agy failure ${label}` });
       t.say(topic.id, `${mention(member.handle)}\n!agy-report ${JSON.stringify(report)}`);
       await until(() => t.a2a.turns(topic.id)[0]?.status === 'failed', `${label} to fail`);
       const [turn] = t.a2a.turns(topic.id);
       assert.equal(turn!.error, report, label);
-      assert.equal(turn!.failure, expectedFailure, label);
+      assert.equal(turn!.failure, undefined, label);
+      assert.equal(turn!.retryAt, undefined, label);
+      assert.equal(t.messages.get(turn!.replyId)!.terminal?.reason, report, label);
       assert.equal(t.a2a.turns(topic.id).length, 1, label);
       assert.equal(t.host.runtime.get('recovery').waiting(turn!.replyId, turn!.id), false, label);
-      const card = healthCard(member.id);
-      assert.equal(!!card, expectsCard, label);
+      assert.equal(healthCard(member.id), undefined, label);
       const recoveryCard = notices.list().find((notice) => notice.key === `recovery.fail:${turn!.replyId}`);
-      assert.equal(!!recoveryCard, !expectsCard, label);
-      if (expectsCard) {
-        assert.ok(card!.text.includes(report.replaceAll('_', '\\_')), label);
-        assert.deepEqual(card!.actions!.map(({ label: actionLabel }) => actionLabel), ['暂停这个成员', '换成员接手', '再试一次']);
-      } else {
-        assert.equal(recoveryCard!.open, `chat-${topic.id}/${turn!.replyId}`, label);
-        assert.deepEqual(recoveryCard!.actions?.[0]?.body, { turnId: turn!.id }, label);
-      }
+      assert.equal(recoveryCard?.open, `chat-${topic.id}/${turn!.replyId}`, label);
+      assert.deepEqual(recoveryCard?.actions?.[0]?.body, { turnId: turn!.id }, label);
     }
     assert.equal(notices.list().some((notice) => notice.key === 'recovery.outage'), false);
 
