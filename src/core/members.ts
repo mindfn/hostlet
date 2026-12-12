@@ -165,6 +165,8 @@ export interface Members {
   canReceive(id: string): boolean;
   receiver(id: string): PluginMemberRegistration['receive'];
   isRegisteredSender(sender: Sender): boolean;
+  /** The plugin members registered now as the owner's own channel (unbinding or rebinding retires the old one). */
+  ownerChannels(): string[];
   /** The active plugin context which registered this channel identity may receive its private submission. */
   ownsSender(plugin: Ctx, id: string): boolean;
   register(ctx: Ctx, declaration: PluginMemberRegistration): PluginMember;
@@ -202,7 +204,7 @@ export function membersPlugin(home: Home): Plugin {
         withPicture({ ...member, kind: 'agent' }, avatarPng ? profilePicture(avatarPng) : undefined));
       let profiles = readAll();
       const find = (id: string) => profiles.find(({ member }) => member.id === id);
-      const registered = new Map<string, { plugin: Ctx; sender: PluginMember['sender']; receive?: PluginMemberRegistration['receive'] }>();
+      const registered = new Map<string, { plugin: Ctx; sender: PluginMember['sender']; receive?: PluginMemberRegistration['receive']; ownerChannel?: true }>();
       const pluginProfile = (stored: StoredPluginMember, enabled = registered.has(stored.id)): PluginProfile => {
         const { avatarPng, ...override } = stored.override ?? {};
         const member: MemberProfile = {
@@ -385,6 +387,7 @@ export function membersPlugin(home: Home): Plugin {
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
       receiver: (id) => registered.get(id)?.receive,
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
+      ownerChannels: () => [...registered].filter(([, one]) => one.ownerChannel).map(([id]) => id),
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
       register(plugin, { namespace, receive, needsHandling, ownerChannel, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest }) {
         const owner = ctx.runtime.ownerOf(plugin);
@@ -409,7 +412,7 @@ export function membersPlugin(home: Home): Plugin {
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
         const sender = Object.freeze({ kind: 'member' as const, id });
         // Each registration gets a fresh callback, even if plugin code reuses the same function after reload.
-        const active = { plugin, sender, receive: receive && ((input: PluginDelivery) => receive(input)) };
+        const active = { plugin, sender, receive: receive && ((input: PluginDelivery) => receive(input)), ...(ownerChannel === true ? { ownerChannel } : {}) };
         writePlugin({ id, identity, receives: receive !== undefined, override: previous?.override }, true);
         registered.set(id, active);
         plugin.effect(() => {

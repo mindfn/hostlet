@@ -547,6 +547,10 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     schedule: { register(input: ScheduledOp, by: string): Disposer };
   }
+  interface Events {
+    /** A task approved on a card ran (or did not), at its time or by hand: the card that approved it says how it went. */
+    'schedule.ran': { taskId: string; card: string; ok: boolean; error?: string; manual?: boolean; at: number };
+  }
 }
 
 // Member context.

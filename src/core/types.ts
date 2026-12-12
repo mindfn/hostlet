@@ -227,7 +227,8 @@ const partSchema = {
   properties: { type: { type: 'string', enum: ['text', 'thinking', 'tool', 'card', 'reference', 'excerpt'] } },
   required: ['type'],
   oneOf: [
-    object({ type: { type: 'string', enum: ['text', 'thinking'] }, text: stringValue }, ['type', 'text']),
+    // `answerTo`: a reply to the message goes to this member (text a plugin says on a member's behalf).
+    object({ type: { type: 'string', enum: ['text', 'thinking'] }, text: stringValue, answerTo: stringValue }, ['type', 'text']),
     object({
       type: { type: 'string', enum: ['tool'] }, id: stringValue, name: stringValue, input: stringValue, output: stringValue,
       status: { type: 'string', enum: ['running', 'done', 'failed'] }, agent: booleanValue,

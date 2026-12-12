@@ -500,6 +500,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (signal.aborted) return { ...finished, error: RESTARTED };
         if (!running.delete(ran.id)) return finished;
         record(finished);
+        // The card that approved the task says how its time went, not only that the task was made.
+        if (task.approval?.card) {
+          ctx.runtime.emit('schedule.ran', {
+            taskId: task.id, card: task.approval.card, ok: !!finished.ok, at: finished.at,
+            ...(finished.error ? { error: finished.error } : {}), ...(manual ? { manual: true } : {}),
+          });
+        }
         if (finished.ok) {
           failures.delete(task.id);
           notices.removeKey('schedule:' + task.id);
@@ -510,6 +517,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const disable = recurring && (permanent || count >= MAX_CONSECUTIVE_FAILURES);
           if (disable) {
             next.enabled = false;
+            delete next.approval;
             failures.delete(task.id);
           } else if (recurring) {
             failures.set(task.id, count);
@@ -943,7 +951,18 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const payload = binding.kind === 'steps'
             ? { op: null, args: null, steps: normalizeStepsArgs(binding.steps) }
             : { op: binding.op, args: normalizeOpArgs(binding.op, binding.args), steps: null };
-          return `create:${digest({ when, topicId: topicId ?? null, ...payload, about: about ?? null, ref: ref ?? null, notify: resolvedNotify })}`;
+          // The downstream objects as they are now: approving this card approves those, and a change before
+          // approval or before the task is made means asking again.
+          const downstream = (binding.kind === 'steps' ? binding.steps : [{ op: binding.op, args: binding.args }]).map(({ op, args: raw }) => {
+            const target = declared(op);
+            try {
+              const normalized = normalizeOpArgs(op, raw);
+              return target?.bind?.(normalized as never) ?? target?.grant?.(normalized as never)?.key ?? null;
+            } catch {
+              return null;
+            }
+          });
+          return `create:${digest({ when, topicId: topicId ?? null, ...payload, about: about ?? null, ref: ref ?? null, notify: resolvedNotify, downstream })}`;
         },
         approval({ when, topicId, op, args, steps, about, notify }, _asked, caller) {
           const ruleText = describe(readWhen(when, Date.now()));
@@ -1179,7 +1198,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
                 ? normalizeTaskNotify(previous.notify, nextOps, topicId, { resolvedOnly: true })
                 : previous.notify;
           // Changing what runs, when or where retires the owner's approval of it: it has to be asked again.
-          if (op !== undefined || args !== undefined || steps !== undefined || newRule !== undefined || destination !== undefined) delete rest.approval;
+          // Switching it off revokes it too; switching it back on does not bring the old approval back.
+          if (op !== undefined || args !== undefined || steps !== undefined || newRule !== undefined || destination !== undefined || on === false) delete rest.approval;
           const task: Task = {
             ...rest, ...bindingFields, topicId, about: about ?? previous.about,
             ref: ref ?? previous.ref, when, enabled, next,

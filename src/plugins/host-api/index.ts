@@ -139,6 +139,15 @@ export default function hostApiPlugin(home: Home): Plugin {
       }
       return receipt(sent.id);
     }));
+    // A task approved on one of these cards reports each run back to the card: made, then how its time went.
+    ctx.on('schedule.ran', ({ card: id, ok, error, manual, at }) => {
+      const message = cards.get(id);
+      const part = message?.parts[0] as Card | undefined;
+      if (!message || !part || message.from.id !== sender.id || part.state !== 'answered') return;
+      const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
+      const how = manual ? '手动提前执行' : '到点执行';
+      cards.report(id, { outcome: { ok, text: `定时任务已创建；${when} ${how}${ok ? '成功' : `未完成：${error ?? '原因未知'}`}` } });
+    });
     // The owner's own words as their answer to a card (RFC §十).
     consent(ctx, home, sender, (request, extra) => {
       const sent = sendApproval(request, extra);

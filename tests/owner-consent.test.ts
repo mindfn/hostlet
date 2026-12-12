@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { object } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
@@ -51,7 +54,7 @@ const im: Plugin = {
   needs: ['members', 'a2a'],
   start(ctx) {
     const members = ctx.get('members');
-    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerChannel: true });
+    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerChannel: true, receive: () => {} });
     channels.group = members.register(ctx, { namespace: 'group', name: '群聊', handle: 'group-im' });
   },
 };
@@ -251,31 +254,37 @@ test('the owner\'s own channel: marked words settle the card they reply to; unma
   const send = (content: string, extra: object = {}) => channels.mine!.send({ topicId: t.topic.id, content, targets: [], ...extra }).message.id;
   assert.throws(() => channels.group!.send({ topicId: t.topic.id, content: '好', replyTo: id, targets: [], owner: true }), /机主本人渠道/);
   assert.match(await t.consent(send('好', { replyTo: id })), /不是宿主核实过的机主原话/);
-  const old = send('好', { replyTo: id, owner: { binding: 'b1', event: 'e1', at: 123 } });
-  send('别的话', { owner: { binding: 'b2' } });
+  const old = send('好', { replyTo: id, owner: { binding: 'b1', event: 'e1', at: Date.now() } });
+  assert.match(await t.consent(send('好', { replyTo: id, owner: { binding: 'b1' } })), /原始时间/);
+  send('别的话', { owner: { binding: 'b2', at: Date.now() } });
   assert.match(await t.consent(old), /已更换的渠道绑定/);
-  const words = send('可以', { replyTo: id, owner: { binding: 'b2' } });
+  const words = send('可以', { replyTo: id, owner: { binding: 'b2', at: Date.now() } });
   assert.match(await t.consent(words), /已按机主原话批准/);
   assert.equal((await t.outcome(id)).ok, true);
   assert.equal(t.card(id).answer?.evidence, words);
   assert.deepEqual(state.runs, ['flip a']);
 });
 
-test('an unquoted short reply in the owner\'s chat answers the one card waiting when it arrives, and none when there are two', async (suite) => {
+test('an unquoted short reply in the owner\'s chat answers the one list delivered there; a console-only card or two lists, none', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
-  const first = await t.ask('demo.flip', { what: 'a' });
-  const yes = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: true }).message.id;
-  // A second card asked after the words does not change what they answered.
-  const second = await t.ask('demo.flip', { what: 'b' });
-  const both = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: true }).message.id;
-  assert.match(await t.consent(yes), /已按机主原话批准/);
-  await t.outcome(first);
-  assert.match(await t.consent(both), /不是直接回复/);
-  assert.equal(t.card(second).state, 'pending');
+  const owner = () => ({ binding: 'b', at: Date.now() });
+  // A card shown only in the console was not delivered to the chat: an unquoted yes there does not answer it.
+  const card = await t.ask('demo.flip', { what: 'x' });
+  assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
+  assert.equal(t.card(card).state, 'pending');
+  const proposed = await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'a' } }], why: '一项' });
+  const list = proposed.match(/msg_[a-z0-9]+/)![0];
+  assert.ok(t.host.runtime.get('messages').get(list)!.to.includes(channels.mine!.id), 'the list goes to the owner\'s chat too');
+  const yes = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id;
+  const settled = await t.consent(yes);
+  assert.match(settled, /已按原话批准/);
+  await t.outcome(settled.match(/msg_[a-z0-9]+/)![0]);
+  await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'b' } }], why: '二' });
+  await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'c' } }], why: '三' });
+  assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
   assert.deepEqual(state.runs, ['flip a']);
 });
-
 test('said first, proposed after: only the member the words were delivered to, one card per item, continued after an interruption and a restart', async (suite) => {
   let t = await consentHost();
   const home = t.home;
@@ -306,13 +315,13 @@ test('said first, proposed after: only the member the words were delivered to, o
   suite.after(() => t.close());
   state.runs = ['flip c'];
   const again = await propose(words.id);
-  assert.match(again, /不再重复.*已按原话批准/);
+  assert.match(again, /保留原决定.*已按原话批准/);
   const ids = again.match(/msg_[a-z0-9]+/g)!;
   assert.equal(ids.length, 2);
   await t.outcome(ids[1]!);
   assert.deepEqual(state.runs, ['flip c', 'flip d']);
   assert.match(await propose(words.id, [items[0]!]), /另一份清单/);
-  assert.match(await propose(words.id), /不再重复.*不再重复/);
+  assert.match(await propose(words.id), /保留原决定.*保留原决定/);
   assert.deepEqual(state.runs, ['flip c', 'flip d']);
 });
 
@@ -363,4 +372,101 @@ test('changing what a pre-approved task runs retires the approval', async (suite
   });
   assert.equal(patch.status, 200, await patch.text());
   assert.equal((await list()).find((one) => one.id === task.id)!.approval, undefined);
+});
+
+// Review acceptance (Dex, review of 3f73cc3): backlog, delivery, frozen lists, resume, downstream snapshot, revoke, run receipts.
+type DemoHost = Awaited<ReturnType<typeof consentHost>>;
+const tasks = async (t:DemoHost) => (await (await fetch(t.host.url+'/api/schedule/tasks')).json()) as any[];
+const request = (t:DemoHost, ms=3600000) => t.ask('schedule.create', { when:{ kind:'once',at:Date.now()+ms },op:'demo.flip',args:{what:'a'} });
+async function accept(t:DemoHost, id:string){
+  const result = await t.consent((await t.say('可以',{replyTo:id})).id);
+  assert.match(result,/已按机主原话批准/);
+  assert.equal((await t.outcome(id)).ok,true);
+  const task=(await tasks(t)).find(task=>task.approval?.card===id);
+  assert.deepEqual(task.approval.grants,['a|v1']);
+  return task;
+}
+test('IM: do not refresh platform words after 31 minutes of backlog',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const id=await t.ask('demo.flip',{what:'a'});
+  const now=Date.now;
+  const platform=now()+1000;
+  try {
+    Date.now=()=>platform+31*60000;
+    const words=channels.mine!.send({topicId:t.topic.id,content:'可以',targets:[],replyTo:id,owner:{binding:'mine',event:'m1',at:platform}}).message;
+    const result=await t.consent(words.id);
+    assert.equal(t.card(id).state,'pending');
+  } finally {Date.now=now}
+});
+test('IM: an undelivered console card is not a proposal sent to this chat',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const id=await t.ask('demo.flip',{what:'a'});
+  const words=channels.mine!.send({topicId:t.topic.id,content:'好',targets:[],owner:{binding:'mine',event:'m2',at:Date.now()}}).message;
+  const result=await t.consent(words.id);
+  assert.equal(t.card(id).state,'pending');
+});
+test('proposal: one frozen list can be replied to before per-item cards are made',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const items=['a','b'].map(what=>({name:'demo.flip',args:{what}}));
+  const result=await t.call('host.approval_propose',{items,why:'列出两项演示'});
+  const ids=t.cards.pending({topicId:t.topic.id}).map(one=>one.id);
+  assert.doesNotMatch(result,/^ERR/);
+  assert.equal(ids.length,0);
+});
+test('proposal: a click while interrupted leaves only one receipt and one run',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const items=['a','b'].map(what=>({name:'demo.flip',args:{what}}));
+  const words=await t.say('翻 a 和 b\n!slow 4000',{targets:[t.ann.id]});
+  await until(()=>t.a2a.live(t.topic.id).some(turn=>turn.memberId===t.ann.id && turn.dispatchedAt),'working');
+  const propose=()=>t.call('host.approval_propose',{items,why:'翻两项',consent:words.id});
+  const send=t.cards.send;
+  let n=0;
+  t.cards.send=((input:Parameters<typeof send>[0])=>{
+    const sent=send(input);
+    if(++n===2){t.cards.send=send;throw new Error('interrupted');}
+    return sent;
+  }) as typeof send;
+  assert.match(await propose(),/interrupted/);
+  const second=t.cards.pending({topicId:t.topic.id})[0]!.id;
+  const answer=await fetch(t.host.url+'/api/cards/'+second+'/answer',{method:'POST',headers:{'content-type':'application/json',origin:t.host.url},body:JSON.stringify({rev:0,approved:true})});
+  assert.equal(answer.status,200);
+  assert.equal((await t.outcome(second)).ok,true);
+  await until(()=>state.runs.length===2,'both items run');
+  const result=await propose();
+  const ids=result.match(/msg_[a-z0-9]+/g)??[];
+  if(ids.length>1)await t.outcome(ids[1]!);
+  assert.deepEqual(state.runs,['flip a','flip b']);
+  assert.ok(result.includes(second));
+});
+test('schedule: keep the downstream version shown when the card was sent',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const id=await request(t);
+  state.version=2;
+  const result=await t.consent((await t.say('可以',{replyTo:id})).id);
+  if(t.card(id).state==='answered')await t.outcome(id);
+  const grants=(await tasks(t)).find(task=>task.approval?.card===id)?.approval.grants;
+  assert.equal(grants,undefined);
+});
+test('schedule: disabling a task revokes its downstream approval',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const task=await accept(t,await request(t));
+  const response=await fetch(t.host.url+'/api/schedule/tasks/'+task.id,{method:'PATCH',headers:{'content-type':'application/json',origin:t.host.url},body:JSON.stringify({enabled:false})});
+  assert.equal(response.status,200,await response.text());
+  const edited=(await tasks(t)).find(one=>one.id===task.id);
+  assert.equal(edited.enabled,false);
+  assert.equal(edited.approval,undefined);
+});
+test('schedule: the source card shows an actual timer failure as well as the schedule',async suite=>{
+  const t=await consentHost(); suite.after(()=>t.close());
+  const id=await request(t,3000);
+  const task=await accept(t,id);
+  const before=JSON.stringify(t.card(id));
+  state.version=2;
+  const path=join(t.home,'plugins','schedule','runs.jsonl');
+  const last=()=>existsSync(path) ? readFileSync(path,'utf8').trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(it=>it.taskId===task.id).at(-1) : undefined;
+  await until(()=>Boolean(last()?.error||last()?.ok),'timer result',15000);
+  await delay(500);
+  assert.match(last()?.error??'',/批准的对象已经变了/);
+  assert.deepEqual(state.runs,[]);
+  assert.ok(JSON.stringify(t.card(id)).includes('对象已经变了'),'card should show why the operation stopped');
 });
