@@ -149,7 +149,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(groups, /^annotations — .*\n {2}list · read · create · append · ask · edit_entry · remove_entry · decide · remove$/m);
   const hostOps = groups.match(/^host — .*\n {2}(.+)$/m)?.[1]?.split(' · ');
   assert.deepEqual(hostOps?.sort(), [
-    'approval_consent', 'approval_ops', 'hooks', 'status', 'storage', 'config', 'config_set（要批准）', 'plugins', 'plugin_catalog', 'plugin_detail', 'plugin_reload',
+    'approval_consent', 'approval_ops', 'approval_propose', 'hooks', 'status', 'storage', 'config', 'config_set（要批准）', 'plugins', 'plugin_catalog', 'plugin_detail', 'plugin_reload',
     'plugin_switch（要批准）', 'plugin_install（要批准）', 'plugin_check_update', 'plugin_update（要批准）', 'plugin_uninstall（要批准）',
     'events', 'tools', 'restart_status', 'restart',
   ].sort());

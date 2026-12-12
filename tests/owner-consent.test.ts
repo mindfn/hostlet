@@ -56,13 +56,13 @@ const im: Plugin = {
   },
 };
 
-async function consentHost() {
+async function consentHost(home?: string) {
   state.runs = [];
   state.version = 1;
-  const t = await testHost(undefined, [demo, im]);
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
-  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
-  const topic = t.topics.create({ title: 't' });
+  const t = await testHost(home, [demo, im]);
+  const ann = t.members.list().find((one) => one.handle === 'ann') ?? t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.list().find((one) => one.handle === 'bob') ?? t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topic = t.topics.list().find((one) => one.title === 't') ?? t.topics.create({ title: 't' });
   const entry = t.host.runtime.get('entry');
   const cards = t.host.runtime.get('cards');
   const card = (id: string) => cards.get(id)!.parts[0] as Card;
@@ -274,4 +274,44 @@ test('an unquoted short reply in the owner\'s chat answers the one card waiting 
   assert.match(await t.consent(both), /不是直接回复/);
   assert.equal(t.card(second).state, 'pending');
   assert.deepEqual(state.runs, ['flip a']);
+});
+
+test('said first, proposed after: only the member the words were delivered to, one card per item, continued after an interruption and a restart', async (suite) => {
+  let t = await consentHost();
+  const home = t.home;
+  const items = [{ name: 'demo.flip', args: { what: 'c' } }, { name: 'demo.flip', args: { what: 'd' } }];
+  const propose = (consent: string, list = items) => t.call('host.approval_propose', { items: list, why: '按原话', consent });
+  // Said in the topic but not delivered to Ann: refused.
+  const unsent = await t.say('把 a 翻一下');
+  assert.match(await propose(unsent.id), /不是投递给你/);
+  // Delivered to Ann's running turn.
+  const words = await t.say('把 c 和 d 都翻一下\n!slow 4000', { targets: [t.ann.id] });
+  await until(() => t.a2a.live(t.topic.id).some((turn) => turn.memberId === t.ann.id && turn.dispatchedAt), 'Ann to be working on it');
+  assert.match(await t.call('host.approval_propose', { items, why: 'x', consent: words.id }, t.bob), /不是投递给你/);
+  // Interrupted right after the second card is sent, before it is written down.
+  const cards = t.host.runtime.get('cards');
+  const send = cards.send;
+  let sent = 0;
+  cards.send = ((input: Parameters<typeof send>[0]) => {
+    const message = send(input);
+    if (++sent === 2) { cards.send = send; throw new Error('interrupted'); }
+    return message;
+  }) as typeof send;
+  assert.match(await propose(words.id), /interrupted/);
+  assert.equal(t.cards.pending({ topicId: t.topic.id }).length, 1, 'the first card was settled, the second waits');
+  await until(() => state.runs.length === 1, 'the first step to run');
+  // A restart: the turn is gone; the same words and list continue in a later call.
+  await t.close(true);
+  t = await consentHost(home);
+  suite.after(() => t.close());
+  state.runs = ['flip c'];
+  const again = await propose(words.id);
+  assert.match(again, /不再重复.*已按原话批准/);
+  const ids = again.match(/msg_[a-z0-9]+/g)!;
+  assert.equal(ids.length, 2);
+  await t.outcome(ids[1]!);
+  assert.deepEqual(state.runs, ['flip c', 'flip d']);
+  assert.match(await propose(words.id, [items[0]!]), /另一份清单/);
+  assert.match(await propose(words.id), /不再重复.*不再重复/);
+  assert.deepEqual(state.runs, ['flip c', 'flip d']);
 });
