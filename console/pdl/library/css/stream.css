@@ -155,8 +155,8 @@
 [data-fold="middle"][data-foldable="1"][data-open="false"] > .fold-head { max-height: var(--fh); overflow: hidden; -webkit-mask-image: linear-gradient(black calc(100% - var(--flh)), transparent); mask-image: linear-gradient(black calc(100% - var(--flh)), transparent); }
 [data-fold="middle"] > .fold-tail { height: var(--ft); margin-top: var(--fgap); overflow: hidden; -webkit-mask-image: linear-gradient(transparent, black var(--flh)); mask-image: linear-gradient(transparent, black var(--flh)); }
 .fold-tail-in { transform: translateY(calc(-1 * var(--fs))); }
-/* 开关在右侧：收起时竖直居中在两段渐隐行之间（切口 + 间隙的一半），展开时留在原来切口的位置 */
-[data-fold="middle"] > .fold-tg { position: absolute; right: calc(-1 * var(--sp-xs)); min-width: var(--ic-m); padding: 0; top: calc(var(--fh) + var(--fgap) / 2 - var(--ic-m) / 2); }
+/* 开关在右侧：收起时竖直居中在两段渐隐行之间（切口 + 间隙的一半），展开时留在原来切口的位置。没空时右缘与正文对齐，不伸出正文、不与右侧刻度条重叠 */
+[data-fold="middle"] > .fold-tg { position: absolute; right: 0; min-width: var(--ic-m); padding: 0; top: calc(var(--fh) + var(--fgap) / 2 - var(--ic-m) / 2); }
 @container style(--g-back: 1) { [data-fold="middle"] > .fold-tg { right: calc(-1 * var(--sp-xl) - var(--sp-s)); } }   /* 内容栏两边有空（容器网格推出，不按屏幕宽）才挂到正文右边的空白里；没空时贴在正文里，不伸出消息流 */
 [data-fold="middle"][data-open="true"] > .fold-tg { top: calc(var(--fh) - var(--ic-m) / 2); color: var(--fg-disabled); }
 .stream-message:hover [data-fold="middle"][data-open="true"] > .fold-tg, [data-fold="middle"][data-open="true"] > .fold-tg:focus-visible { color: var(--fg-faint); }

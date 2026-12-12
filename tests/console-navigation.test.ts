@@ -16203,4 +16203,7 @@ test('chat stream and composer widen to 13 grid columns while preserving non-cha
 
   assert.match(streamCss, /\.vw-card\s*\{[^}]*max-width:\s*min\(var\(--g-w\),\s*100%\);/);
   assert.match(streamCss, /\.panel\.ws \[data-view="view\.stream"\] \.stream-inner\s*\{[^}]*--g-back:\s*0;/);
+  // Without side room the middle-fold toggle stays inside the body, clear of the ruler beside it.
+  assert.match(streamCss, /\[data-fold="middle"\] > \.fold-tg\s*\{\s*position:\s*absolute;\s*right:\s*0;/);
+  assert.match(streamCss, /@container style\(--g-back: 1\)\s*\{\s*\[data-fold="middle"\] > \.fold-tg\s*\{\s*right:\s*calc\(-1 \* var\(--sp-xl\) - var\(--sp-s\)\);/);
 });
