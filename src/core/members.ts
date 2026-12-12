@@ -106,6 +106,11 @@ export interface PluginMember {
   readonly sender: { readonly kind: 'member'; readonly id: string };
   send(input: PluginMemberSend): { message: Message; targets: string[] };
   reply(input: PluginMemberReply): Message;
+  /**
+   * The platform confirmed it showed this message to the owner in their own chat (only for an `ownerChannel`
+   * identity): what an unquoted short reply there can answer. `binding` names the account binding it went through.
+   */
+  delivered(input: { message: string; binding?: string; rev?: number }): void;
 }
 
 const iconSuffix = /\.(?:png|svg|jpe?g|gif|webp|avif|ico)$/;
@@ -446,6 +451,13 @@ export function membersPlugin(home: Home): Plugin {
             ownerSaid(owner, sent.message);
             return sent;
           },
+          delivered({ message, binding, rev }) {
+            if (ownerChannel !== true) throw new HttpError(403, '只有声明为机主本人渠道的插件成员才能登记送达');
+            if (typeof message !== 'string' || !message) throw new HttpError(400, '需要送达的消息编号');
+            ctx.runtime.emit('owner.delivered', {
+              via: id, message, at: Date.now(), ...(typeof binding === 'string' ? { binding } : {}), ...(typeof rev === 'number' ? { rev } : {}),
+            });
+          },
           reply({ credential, content, targets, attachments, owner }) {
             checkOwner(owner);
             const message = plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
@@ -555,11 +567,19 @@ export function membersPlugin(home: Home): Plugin {
         const current = id ? service.get(id) : undefined;
         return current ? 'member:' + createHash('sha256').update(JSON.stringify(current)).digest('hex').slice(0, 24) : undefined;
       },
-      approval: ({ id, name, adapter, enabled }) => ({
-        title: id ? '修改成员设置' : '添加成员',
-        target: id ? memberLabel(id) : name,
-        ...(adapter ? { impact: `使用适配器 ${adapter}` } : enabled !== undefined ? { impact: enabled ? '启用成员' : '停用成员' } : {}),
-      }),
+      approval: ({ id, name, handle, adapter, enabled, options, env, key }) => {
+        // The fields this call changes, with their values; environment and keys only say that they change.
+        const changes = [
+          ...(adapter ? [`适配器 ${adapter}`] : []),
+          ...(name && id ? [`名字 ${name}`] : []),
+          ...(handle ? [`@ 名 ${handle}`] : []),
+          ...(options ? Object.entries(options).map(([field, value]) => `options.${field}=${JSON.stringify(value)}`) : []),
+          ...(env !== undefined ? ['环境变量已改'] : []),
+          ...(key !== undefined ? ['密钥或账号已改'] : []),
+          ...(enabled !== undefined ? [enabled ? '启用成员' : '停用成员'] : []),
+        ];
+        return { title: id ? '修改成员设置' : '添加成员', target: id ? memberLabel(id) : name, ...(changes.length ? { impact: changes.join('，') } : {}) };
+      },
       run: (args) => service.save({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit),
     }));
     ctx.effect(entry.route('GET', '/api/members/:id/avatar/:file', ({ params, res }) => {

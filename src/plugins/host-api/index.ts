@@ -176,15 +176,21 @@ export default function hostApiPlugin(home: Home): Plugin {
         const item = items[i]!;
         const { id } = item;
         let result: CardResult;
+        let awaiting: string | undefined;
         try {
-          await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
+          const value = await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
+          // An operation that accepted the work and finishes it later says so (`awaiting`): the card waits too.
+          const said = value && typeof value === 'object' ? (value as { awaiting?: unknown }).awaiting : undefined;
+          if (typeof said === 'string' && said) awaiting = said;
           result = { ok: true };
         } catch (error) {
           result = { ok: false, text: errorText(error) };
         }
         const outcome = !result.ok
           ? (steps.length === 1 ? result : { ok: false, text: `第 ${i + 1} 步「${items[i]!.title ?? step.op}」失败：${result.text}` })
-          : i + 1 === steps.length ? { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` } : undefined;
+          : i + 1 === steps.length
+            ? awaiting && steps.length === 1 ? { ok: true, pending: true, text: awaiting } : { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` }
+            : undefined;
         if (result.ok && outcome && answer.remember && answer.by === OWNER_ID) {
           // Only the key shown on the card and checked just now is kept: nothing is worked out again afterwards.
           const standing = card.data!.standing as { key?: string; label: string } | undefined;

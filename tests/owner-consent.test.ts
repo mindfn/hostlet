@@ -276,12 +276,18 @@ test('an unquoted short reply in the owner\'s chat answers the one list delivere
   const proposed = await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'a' } }], why: '一项' });
   const list = proposed.match(/msg_[a-z0-9]+/)![0];
   assert.ok(t.host.runtime.get('messages').get(list)!.to.includes(channels.mine!.id), 'the list goes to the owner\'s chat too');
+  // Addressed is not shown: until the channel confirms the platform showed it, an unquoted yes answers nothing.
+  assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
+  assert.throws(() => channels.group!.delivered({ message: list, binding: 'b' }), /机主本人渠道/);
+  channels.mine!.delivered({ message: list, binding: 'b' });
   const yes = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id;
   const settled = await t.consent(yes);
   assert.match(settled, /已按原话批准/);
   await t.outcome(settled.match(/msg_[a-z0-9]+/)![0]);
-  await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'b' } }], why: '二' });
-  await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'c' } }], why: '三' });
+  for (const [what, why] of [['b', '二'], ['c', '三']]) {
+    const sent = (await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what } }], why })).match(/msg_[a-z0-9]+/)![0];
+    channels.mine!.delivered({ message: sent, binding: 'b' });
+  }
   assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
   assert.deepEqual(state.runs, ['flip a']);
 });
@@ -469,4 +475,74 @@ test('schedule: the source card shows an actual timer failure as well as the sch
   assert.match(last()?.error??'',/批准的对象已经变了/);
   assert.deepEqual(state.runs,[]);
   assert.ok(JSON.stringify(t.card(id)).includes('对象已经变了'),'card should show why the operation stopped');
+});
+
+test('the owner can tell two lists apart by what they change, and a pre-approved task waits on its card until it runs', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const preview = async (effort: string) => {
+    const result = await t.call('host.approval_propose', { items: [{ name: 'members.save', args: { id: '@bob', options: { effort } } }], why: '调整 Bob' });
+    return t.host.runtime.get('messages').get(result.match(/msg_[a-z0-9]+/)![0])!.content;
+  };
+  const high = await preview('high');
+  assert.match(high, /options\.effort="high"/);
+  assert.notEqual(high, await preview('medium'));
+  const id = await t.ask('schedule.create', { when: { kind: 'once', at: Date.now() + 3_600_000 }, op: 'demo.flip', args: { what: 'a' } });
+  await t.consent((await t.say('可以', { replyTo: id })).id);
+  const waiting = await t.outcome(id);
+  assert.equal(waiting.pending, true);
+  assert.match(waiting.text!, /等待执行/);
+  assert.match(t.cards.get(id)!.content, /已批准，等待执行/);
+  assert.deepEqual(state.runs, []);
+});
+
+// Review acceptance (Dex, review of 0834d92): distinguishable lists, console list replies, waiting tasks across a restart.
+test('two different effort requests are distinguishable in the message answered by the owner',async suite=>{
+  const t=await consentHost();suite.after(()=>t.close());
+  const preview=async(effort:string)=>{
+    const result=await t.call('host.approval_propose',{items:[{name:'members.save',args:{id:'@bob',options:{effort}}}],why:'调整 Bob 的推理强度'});
+    const id=result.match(/msg_[a-z0-9]+/)?.[0];
+    assert.ok(id,result);
+    const proposal=t.host.runtime.get('messages').get(id)!;
+    return proposal.content;
+  };
+  const high=await preview('high');
+  const medium=await preview('medium');
+  assert.notEqual(high,medium);
+});
+test('reply to a two-item console list, repeat once, retain both receipts',async suite=>{
+  const t=await consentHost();suite.after(()=>t.close());
+  const items=['a','b'].map(what=>({name:'demo.flip',args:{what}}));
+  const proposal=await t.call('host.approval_propose',{items,why:'演示 a 和 b'});
+  const id=proposal.match(/msg_[a-z0-9]+/)?.[0];assert.ok(id,proposal);
+  const reply=await t.say('同意两项',{replyTo:id,targets:undefined});
+  assert.deepEqual(reply.to,[t.ann.id]);
+  const result=await t.consent(reply.id);
+  const cards=result.match(/msg_[a-z0-9]+/g)??[];
+  assert.equal(cards.length,2,result);
+  for(const c of cards)assert.equal((await t.outcome(c)).ok,true);
+  const again=await t.consent(reply.id);
+  assert.deepEqual(again.match(/msg_[a-z0-9]+/g),cards);
+  assert.deepEqual(state.runs,['flip a','flip b']);
+});
+test('preapproved one-off survives restart before due and reports success on source card',async suite=>{
+  let t=await consentHost();const home=t.home;
+  suite.after(()=>t.close());
+  const at=Date.now()+5500;
+  const id=await t.ask('schedule.create',{when:{kind:'once',at},op:'demo.flip',args:{what:'a'}});
+  const words=await t.say('可以',{replyTo:id});
+  assert.match(await t.consent(words.id),/已按机主原话批准/);
+  assert.equal((await t.outcome(id)).ok,true);
+  const before=JSON.stringify(t.card(id).outcome);
+  await t.close(true);
+  t=await consentHost(home);
+  assert.ok(Date.now()<at,'should restart before due');
+  assert.deepEqual(state.runs,[]);
+  await until(()=>state.runs.length>0,'automatic trigger',12500);
+  await delay(300);
+  const after=JSON.stringify(t.card(id).outcome);
+  assert.deepEqual(state.runs,['flip a']);
+  assert.notEqual(before,after);
+  assert.match(after,/到点执行成功/);
+  assert.match(before,/待执行|等待执行|等候执行/,'card should distinguish approval from execution');
 });

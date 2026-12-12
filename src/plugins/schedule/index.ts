@@ -1010,15 +1010,17 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               ? validateMemberSteps(binding.steps, topicId, member, false, true)
               : [validateMemberBinding(binding.op, binding.args, topicId, member, false, true)], caller)
             : undefined;
+          const waiting = (task: Task) => approved
+            ? { ...taskView(task), awaiting: `任务已创建，等待执行：${describe(task.when)}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）到点运行` } : taskView(task);
           if (binding.kind === 'steps') {
             const storedSteps = isAgentTask(by) ? normalizeStepsArgs(binding.steps) : binding.steps;
-            return taskView(add({
+            return waiting(add({
               when: readWhen(when, now), steps: storedSteps, about, ref,
               topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}), ...(approved ? { approval: approved } : {}),
             }, now));
           }
           const storedArgs = isAgentTask(by) ? normalizeOpArgs(binding.op, binding.args) : binding.args;
-          return taskView(add({
+          return waiting(add({
             when: readWhen(when, now), op: binding.op, args: storedArgs, about, ref,
             topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}), ...(approved ? { approval: approved } : {}),
           }, now));

@@ -333,6 +333,8 @@ declare module '../runtime/runtime.ts' {
      * may add the binding it came through, the platform event id and the platform's own time.
      */
     'owner.said': { message: Message; answered?: string; via?: string; binding?: string; event?: string; at?: number };
+    /** The owner's own channel confirmed the platform showed this message there (a card at version `rev`). */
+    'owner.delivered': { via: string; message: string; at: number; binding?: string; rev?: number };
     /** A retry was accepted for a reply whose failed or canceled turn is still current. */
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };

@@ -32,9 +32,17 @@ interface State {
   lists?: Record<string, List>;
   /** The latest binding each owner channel has said words under: words under an earlier one no longer count. */
   bindings?: Record<string, string>;
+  /** What each owner channel confirmed the platform showed in the owner's chat, in order. */
+  delivered?: Record<string, { message: string; at: number; binding?: string; rev?: number }[]>;
 }
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+/** The arguments as the owner may see them: a field the schema marks secret says only that it changes. */
+function shown(schema: { properties?: Record<string, unknown>; secret?: boolean } | undefined, value: unknown): unknown {
+  if (schema?.secret) return '（已改，内容不显示）';
+  if (!value || typeof value !== 'object' || Array.isArray(value) || !schema?.properties) return value;
+  return Object.fromEntries(Object.entries(value).map(([key, one]) => [key, shown(schema.properties![key] as typeof schema, one)]));
+}
 const sameSet = (a: readonly string[] = [], b: readonly string[] = []) => a.length === b.length && a.every((one) => b.includes(one));
 
 /**
@@ -69,7 +77,7 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
   ctx.on('owner.said', ({ message, answered, via, binding, event, at }) => {
     // An unquoted short reply in the owner's private chat answers the one card waiting there when it arrives, if
     // there is exactly one; otherwise it answers none. This is decided now, not when someone settles later.
-    const reply = answered ?? (via ? only(message, via) : undefined);
+    const reply = answered ?? (via ? only(message, via, binding) : undefined);
     state.said[message.id] = {
       at: message.createdAt, topicId: message.topicId, ...(reply ? { answered: reply } : {}),
       ...(via ? { via } : {}), ...(binding ? { binding } : {}), ...(event ? { event } : {}), ...(at !== undefined ? { platformAt: at } : {}),
@@ -86,18 +94,30 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
     save();
     return undefined;
   });
+  ctx.on('owner.delivered', ({ via, message, at, binding, rev }) => {
+    const list = [...(state.delivered?.[via] ?? []), { message, at, ...(binding ? { binding } : {}), ...(rev !== undefined ? { rev } : {}) }];
+    state.delivered = { ...state.delivered, [via]: list.slice(-200) };
+    save();
+  });
   /**
-   * What an unquoted reply in the owner's chat answers: the one thing waiting that was delivered to that chat
-   * before the words arrived (a card or a proposed list addressed to the channel), unchanged since; else nothing.
+   * What an unquoted reply in the owner's chat answers: the one thing still waiting that the channel confirmed the
+   * platform showed in that chat, under the same binding, before the words arrived (a card still at the version
+   * shown, or a list not yet settled); else nothing. Being on a recipient list is not being shown.
    */
-  const only = (message: Message, via: string) => {
-    const before = (one: Message) => one.seq !== null && message.seq !== null && one.seq < message.seq && one.to.includes(via);
-    const waitingCards = cards.pending({ topicId: message.topicId, from: sender })
-      .filter((one) => (one.parts[0] as Card).rev === 0 && before(one)).map((one) => one.id);
-    const waitingLists = Object.entries(state.lists ?? {}).filter(([id, list]) => !list.words && list.topicId === message.topicId
-      && list.cards.some((card) => !card) && (() => { const sent = messages.get(id); return !!sent && before(sent); })()).map(([id]) => id);
-    const waiting = [...waitingCards, ...waitingLists];
-    return waiting.length === 1 ? waiting[0] : undefined;
+  const only = (message: Message, via: string, binding: string | undefined) => {
+    const shownThere = (state.delivered?.[via] ?? []).filter((one) => one.at <= message.createdAt && one.binding === binding);
+    const waiting = new Set<string>();
+    for (const one of shownThere) {
+      const card = ours(one.message);
+      if (card) {
+        const part = card.parts[0] as Card;
+        if (card.topicId === message.topicId && part.state === 'pending' && part.rev === 0 && (one.rev ?? 0) === part.rev) waiting.add(card.id);
+        continue;
+      }
+      const list = state.lists?.[one.message];
+      if (list && !list.words && list.topicId === message.topicId && list.cards.some((id) => !id)) waiting.add(one.message);
+    }
+    return waiting.size === 1 ? [...waiting][0] : undefined;
   };
 
   const windowMs = () => Math.max(1, Number(config.get('settings', 'approval.consentWindow') ?? 30)) * 60_000;
@@ -273,7 +293,9 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
         const lines = frozen.map((item, i) => {
           const op = entry.ops().ops.find((one) => one.name === item.op);
           const summary = op?.approval?.(item.args as never, item.args, requester) ?? {};
-          return `${i + 1}. ${summary.title ?? item.op}${summary.target ? `：${summary.target}` : ''}${summary.impact ? `（${summary.impact}）` : ''}`;
+          // What exactly changes, so two lists that differ only in a value read differently.
+          const args = JSON.stringify(shown(op?.input as never, item.args));
+          return `${i + 1}. ${summary.title ?? item.op}${summary.target ? `：${summary.target}` : ''}${summary.impact ? `（${summary.impact}）` : ''}\n   ${item.op} ${args}`;
         });
         const content = `${member.name} 请你批准以下 ${frozen.length} 项（理由：${why.trim()}）。直接回复这条消息表示同意即可：\n${lines.join('\n')}`;
         // Sent to the owner, and through the owner's own channels that work here, so a reply there can answer it.
