@@ -478,9 +478,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       ? ctx.get('turnBlocks')(topicId, members.get(memberId)!, scope, batch.length) : undefined;
     const reader = messages.forMember(memberId);
     return deliveryWindow(batch, candidates, start, config.get<number>('settings', 'a2a.inputBudget'),
-      (m, kind, first) => {
+      (m, kind, lookup) => {
         const input = kind === 'request' ? waits.input(m, memberId) : m;
-        return measure ? measure(input, kind, first) : [...withExcerpts(input, input.content)].length + 2;
+        return measure ? measure(input, kind, lookup) : [...withExcerpts(input, input.content)].length + 2;
       }, (id) => {
         const m = reader.get(id);
         return m?.topicId === topicId && visibleInTurn(m.visibility, memberId, scope) ? m : undefined;

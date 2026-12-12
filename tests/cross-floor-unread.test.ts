@@ -376,3 +376,21 @@ test('requests consume the shared Unicode budget before paths or observers and n
   assert.ok(two.text.includes(middle.content));
   two.finish();
 });
+
+test('adding the first child of a main-line request must fit the floor lookup too', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.lab.a2a.hold(true);
+  const request = f.say('ROOT_REQUEST');
+  const child = f.send('NEAR_CHILD', { replyTo: request.id });
+  const price = f.lab.host.runtime.get('turnBlocks')(f.topic.id, f.member, request.visibility, 1);
+  // Both message bodies fit, but the floor link that appears when grouping them does not.
+  const budget = price(request, 'request') + price(child, 'related');
+  f.lab.config.set('settings', 'a2a.inputBudget', budget);
+  f.lab.a2a.hold(false);
+  const input = await f.next(1);
+  assert.ok(input.text.includes('replyTo=' + request.id));
+  assert.doesNotMatch(input.text, /NEAR_CHILD/);
+  assert.match(input.text, /还有 0 条 @ 你、共 1 条未读没有展开/);
+  input.finish();
+});

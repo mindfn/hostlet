@@ -263,10 +263,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.provide('turnBlocks', (topicId, member, scope, count) => {
         const { request, anchor } = format(topicId, member, scope, true);
-        return (m, kind, first) => {
+        return (m, kind, lookup) => {
           const block = kind === 'request' ? request(m, count - 1, count > 1) : anchor(m, kind === 'related');
-          const link = first && (m.thread || kind !== 'request') ? 'topic_read(thread=' + m.id + ')\n' : '';
-          // Include the separator and the maximum indentation that the selected edges may require.
+          const link = lookup ? 'topic_read(thread=' + lookup + ')\n' : '';
+          // Reserve six spaces per reply. A gap uses the same six characters (a line of ellipsis and depth one).
           return [...(link + block)].length + 2 + (m.replyTo ? 6 : 0);
         };
       });
@@ -337,7 +337,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           for (const m of group) {
             const depth = m.replyTo ? Math.min(3, 1 + (levels.get(m.replyTo) ?? 0)) : 0;
             if (key && levels.has(key) && m.replyTo && !given.has(m.replyTo) && !levels.has(m.replyTo))
-              lines.push(en ? '  … intermediate replies omitted' : '  … 中间回复已省略');
+              lines.push('  …');
             levels.set(m.id, depth);
             lines.push('  '.repeat(depth) + render(m));
           }

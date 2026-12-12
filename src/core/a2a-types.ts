@@ -315,7 +315,7 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     /** Optional synchronous projection of the code-point cost of a message block. */
     turnBlocks: (topicId: string, member: Member, scope: Message['visibility'], count: number) =>
-      (message: Message, kind: import('./a2a-window.ts').BlockKind, firstInTree: boolean) => number;
+      (message: Message, kind: import('./a2a-window.ts').BlockKind, lookup?: string) => number;
     a2a: A2A;
   }
   interface Events {

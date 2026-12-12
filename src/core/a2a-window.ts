@@ -2,7 +2,7 @@
 import type { Message } from './types.ts';
 
 export type BlockKind = 'request' | 'related' | 'anchor';
-type Cost = (m: Message, kind: BlockKind, firstInTree: boolean) => number;
+type Cost = (m: Message, kind: BlockKind, lookup?: string) => number;
 type Tree = { anchor?: string; ids: string[]; latest: number };
 export function deliveryWindow(requests: Message[], background: Message[], cursor: number, budget: number,
   cost: Cost, parentOf: (id: string) => Message | undefined) {
@@ -16,7 +16,10 @@ export function deliveryWindow(requests: Message[], background: Message[], curso
     if (selection.has(m.id)) return true;
     const key = anchor ? 'ask/' + anchor : 'floor/' + (m.thread ?? m.id);
     const group = groups.get(key);
-    const size = cost(m, kind, !group);
+    // A root on its own has no lookup. The first child introduces it, exactly once.
+    const first = group?.ids.length === 1 ? selection.get(group.ids[0]!) : undefined;
+    const lookup = group ? (first && !first.thread ? first.id : undefined) : (m.thread ? m.id : undefined);
+    const size = cost(m, kind, lookup);
     if (!required && size > remaining) return false;
     remaining -= size;
     selection.set(m.id, m);
