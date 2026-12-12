@@ -509,6 +509,12 @@ export function membersPlugin(home: Home): Plugin {
       },
       http: ['POST', '/api/members'], agent: 'approve', loosen: 'owner', maxBody: avatarBodyLimit,
       validate: (args) => { prepareSave({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit); },
+      // What was approved is a change to the member as it was then: `options` is replaced as a whole, so a member
+      // changed since then is not overwritten with the old baseline.
+      bind: ({ id }) => {
+        const current = id ? service.get(id) : undefined;
+        return current ? 'member:' + createHash('sha256').update(JSON.stringify(current)).digest('hex').slice(0, 24) : undefined;
+      },
       approval: ({ id, name, adapter, enabled }) => ({
         title: id ? '修改成员设置' : '添加成员',
         target: id ? memberLabel(id) : name,

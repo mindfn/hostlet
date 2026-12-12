@@ -16426,3 +16426,27 @@ test('chat stream and composer widen to 13 grid columns while preserving non-cha
   assert.match(streamCss, /\[data-fold="middle"\] > \.fold-tg\s*\{\s*position:\s*absolute;\s*right:\s*0;/);
   assert.match(streamCss, /@container style\(--g-back: 1\)\s*\{\s*\[data-fold="middle"\] > \.fold-tg\s*\{\s*right:\s*calc\(-1 \* var\(--sp-xl\) - var\(--sp-s\)\);/);
 });
+
+test('a card asked on a member\'s behalf offers Reply even though its sender does not receive messages', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent', canReceive: true },
+      { id: 'host-api', name: '审批', handle: 'approval', enabled: true, kind: 'plugin', canReceive: false },
+    ];
+    fixtureTopics([{ id: 'top_a', title: '归属', archivedAt: null }]);
+    HL.topic = { id: 'top_a', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), expandedRetries: new Set(),
+      draft: { revision: 1, text: '', replyTo: null, quote: null, refs: [] },
+      messages: [
+        { id: 'c1', createdAt: 1, from: { kind: 'member', id: 'host-api' }, content: '审批卡', parts: [{ type: 'card', kind: 'approval', title: '改设置', by: 'agy', answerTo: 'agy', rev: 0, state: 'pending' }] },
+        { id: 'n1', createdAt: 2, from: { kind: 'member', id: 'host-api' }, content: '通知', parts: [] }
+      ] };
+    HL.drafts = [];
+    hlDraftSchedule = () => {};
+  `);
+  assert.equal(nav.run("VM.hlStream().items.find(i => i.mid === 'c1').actx.canReply"), true);
+  assert.equal(nav.run("VM.hlStream().items.find(i => i.mid === 'n1').actx.canReply"), false, 'a plain notice still cannot be replied to');
+  nav.run("A.hlReply({ mid: 'c1' })");
+  assert.equal(nav.run('HU.floor.mid'), 'c1');
+});

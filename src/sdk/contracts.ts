@@ -213,7 +213,7 @@ declare module '../runtime/runtime.ts' {
 
 // Card producers and consumers.
 /** A card as its sender gives it: what is asked. Options and items given without an id are numbered. */
-export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'signs' | 'options' | 'items'> & {
+export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'signs' | 'options' | 'items' | 'answerTo'> & {
   options?: (Omit<NonNullable<Card['options']>[number], 'id'> & { id?: string })[];
   items?: (Omit<CardItem, 'id' | 'result'> & { id?: string })[];
 };
@@ -247,6 +247,8 @@ export interface Cards {
   answer(id: string, by: string, answer: {
     rev: number; picked?: string[]; text?: string; approved?: boolean; remember?: boolean; ask?: string;
     values?: Record<string, string>; turnId?: string; inputs?: InputValues;
+    /** The owner's answer is their own words in a message, brought by a member (see host-api `host.approval_consent`). */
+    consent?: { evidence: string; relayedBy: string };
   }): Message;
   /** Approved cards that have no outcome written yet: what was approved may not have been done. */
   awaitingOutcome(filter?: { from?: Sender }): Message[];
@@ -271,7 +273,7 @@ export interface ApprovalRequestedEvent {
 
 export interface ApprovalSettledEvent extends ApprovalRequestedEvent {
   resolution: 'approved' | 'rejected' | 'withdrawn' | 'expired';
-  via?: 'owner' | 'quorum';
+  via?: 'owner' | 'quorum' | 'consent';
   answer?: CardAnswer;
   note?: string;
 }

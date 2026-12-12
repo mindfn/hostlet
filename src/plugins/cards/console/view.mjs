@@ -121,6 +121,8 @@ export default function (ui) {
     let said = '';
     if (a && a.via === 'quorum') {
       said = ui.t(a.approved ? 'quorumApproved' : 'quorumRejected');
+    } else if (a && a.via === 'consent') {
+      said = ui.t('consentApproved', nameOf(a.by), a.relayedBy ? nameOf(a.relayedBy) : '');
     } else if (a && decision) {
       const decisionText = ui.t(decision === 'approved' ? 'approved' : 'rejected');
       said = nameOf(a.by, permission) + decisionText

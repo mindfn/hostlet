@@ -189,6 +189,8 @@ export const a2aPlugin: Plugin = {
           content, targets, ...(attachments.length ? { attachments } : {}), ...place,
         }, { recordChange });
         notifyDraft?.();
+        // What the owner answered directly, as sent: a main-line quote or a floor is not an answer to that message.
+        ctx.runtime.emit('owner.said', { message: result.message, ...(replyTo !== undefined ? { answered: replyTo } : {}) });
         return { ...result, ...(draft && { draft }), open: address.message(id, result.message.id) };
       },
     }));

@@ -72,7 +72,12 @@ export function cardText(card: Card, name: (memberId: string) => string): string
       lines.push(under(`- values.${field.key}：${field.label}${field.options ? `（${field.options.join(' / ')}）` : ''}，${whenWords[field.when]}${field.required ? '必填' : '可填'}`));
     }
   }
-  if (card.answer) lines.push(card.answer.via === 'quorum' ? `成员会签：${card.answer.approved ? '通过' : '未通过'}` : `${name(card.answer.by)}：${answerText(card)}`);
+  if (card.answer) {
+    const { via, by, relayedBy, evidence } = card.answer;
+    lines.push(via === 'quorum' ? `成员会签：${card.answer.approved ? '通过' : '未通过'}`
+      : via === 'consent' ? `${name(by)}：已按原话批准（${relayedBy ? `${name(relayedBy)} 代办，` : ''}原话 ${evidence}）`
+      : `${name(by)}：${answerText(card)}`);
+  }
   const outcome = card.outcome ?? (items.length === 1 ? items[0]?.result : undefined);
   if (outcome) lines.push(`执行：${done(outcome)}`);
   if (items.length > 1) {
@@ -104,7 +109,8 @@ function asked(input: NewCard): Omit<Card, 'rev' | 'state'> {
   }
   const common = {
     kind, title: title.trim(), ...(body ? { body } : {}), ...(input.i18n ? { i18n: input.i18n } : {}),
-    ...(by ? { by } : {}), ...(data ? { data } : {}), ...(options ? { options } : {}),
+    // Asked on a member's behalf: replying to the card is replying to that member.
+    ...(by ? { by, answerTo: by } : {}), ...(data ? { data } : {}), ...(options ? { options } : {}),
     ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
   };
   if (choice) {
@@ -405,7 +411,7 @@ const cardsPlugin: Plugin = {
         ctx.runtime.emit('card.closed', { message: now, card: cardOf(now)!, ...(note ? { note } : {}) });
         return now;
       },
-      answer(id, by, { rev, ask, values, turnId, inputs, ...said }) {
+      answer(id, by, { rev, ask, values, turnId, inputs, consent, ...said }) {
         const { message, card } = need(id, ask);
         const person = isPerson(by) && (card.to ?? message.to).includes(by);
         const signer = !isPerson(by) && card.quorum?.openedAt !== undefined && card.quorum.who.includes(by);
@@ -421,7 +427,9 @@ const cardsPlugin: Plugin = {
           return sign(message, card, by, said, values, turnId);
         }
         if (values !== undefined) throw new Error('values 是成员签名时填的');
-        const answer: CardAnswer = { by, at: Date.now(), ...given(card, said), ...(card.quorum ? { via: 'owner' as const } : {}) };
+        if (consent && (by !== OWNER_ID || inputs || said.remember)) throw new HttpError(403, '凭原话只能结算机主本人的批准，不能补填或以后都允许');
+        const via = consent ? { via: 'consent' as const, evidence: consent.evidence, relayedBy: consent.relayedBy } : card.quorum ? { via: 'owner' as const } : {};
+        const answer: CardAnswer = { by, at: Date.now(), ...given(card, said), ...via };
         const result = settle(message, card, answer, ask, inputs);
         if ('refused' in result) throw new Error('人的答复不能被拒收');
         return result;

@@ -464,7 +464,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     segs: segs, inFloor: x.inFloor, text: m.content || '', running: !!live, memberId: m.from.id,
     actx: {
       mid: m.id, archived: archived, running: !!live, memberId: m.from.id,
-      canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!member?.canReceive),
+      canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!member?.canReceive || (m.parts || []).some(function (part) { return !!part.answerTo; })),
       canStop: !!live && !archived && m.from.kind === 'member' && m.from.id !== HL.owner.id,
     },
     thumbs: hlThumbs(m.attachments || []), files: (function (fs) { return fs.length ? fs : null; })((m.attachments || []).filter(function (path) { return !HL_PIC.test(path); }).map(function (path) { return { name: hlFileName(path), path: path }; })),

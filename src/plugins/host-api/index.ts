@@ -3,11 +3,12 @@ import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput,
 import type {
   Answered, Caller, Card, CardAnswer, CardItem, CardResult, Entry, FromSchema, Home, InputValues, Message, Plugin, PreparedOp, Schema, Tool,
 } from 'hostlet/sdk';
+import { consent } from './consent.ts';
 import { signing } from './signing.ts';
 
 type Declared = ReturnType<Entry['ops']>['ops'][number];
 /** `grant`: the key the approver was shown, checked again before the step runs. */
-type Step = { op: string; args: unknown; targets?: string[]; grant?: string | null };
+type Step = { op: string; args: unknown; targets?: string[]; subjects?: string[]; grant?: string | null };
 const string = { type: 'string' } as const;
 const argsObject = { type: 'object', description: '操作的参数，形式与单独调用相同' } as const;
 const fill = array(fillRequestSchema);
@@ -46,8 +47,11 @@ function secretFields(schema: Schema, prefix = ''): string[] {
 }
 
 /** An operation that binds what it acts on always carries its snapshot, `null` when there was nothing to bind to. */
-function approvalStep({ op, args, targets, grant, binding }: PreparedOp): Step {
-  return { op: op.name, args, ...(targets ? { targets } : {}), ...(op.grant || op.bind ? { grant: binding ?? grant?.key ?? null } : {}) };
+function approvalStep({ op, args, targets, subjects, grant, binding }: PreparedOp): Step {
+  return {
+    op: op.name, args, ...(targets ? { targets } : {}), ...(subjects ? { subjects } : {}),
+    ...(op.grant || op.bind ? { grant: binding ?? grant?.key ?? null } : {}),
+  };
 }
 
 /**
@@ -61,7 +65,7 @@ export default function hostApiPlugin(home: Home): Plugin {
   title: '宿主接口',
   about: '成员查和改宿主本身的入口：host_apis 看有哪些接口，host_api_info 看一个接口的参数，host_invoke 调。接口和控制台用的是同一份声明。',
   group: '给成员的工具',
-  needs: ['entry', 'config', 'tools', 'cards', 'members', 'models', 'a2a', 'instances', 'notices'],
+  needs: ['entry', 'config', 'tools', 'cards', 'members', 'messages', 'models', 'a2a', 'instances', 'notices'],
   start(ctx) {
     const { sender } = ctx.get('members').register(ctx, { name: '审批', handle: 'approval', icon: 'shieldCheck', color: { primary: '#626f9c' } });
     const entry = ctx.get('entry');
@@ -128,6 +132,8 @@ export default function hostApiPlugin(home: Home): Plugin {
       });
       return receipt(message.id);
     }));
+    // The owner's own words as their answer to a card (RFC §十).
+    consent(ctx, home, sender);
     const selection = (card: Card, answer: CardAnswer) => {
       const choice = answer.picked?.[0];
       const steps = choice === undefined ? card.data!.steps as Step[] : (card.data!.options as Record<string, Step[]>)[choice]!;
