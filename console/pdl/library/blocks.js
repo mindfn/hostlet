@@ -134,6 +134,7 @@ Object.assign(PDL_SCHEMA, {
     /* 列表总是画出来（没有数据时是组件库的空状态，文字是 empty）；label / count = 列表自己的组标签；optional = 只在有项时才有的子组：没有项时连组标签一起不画 */
   markdown: { annotations: 1, clamp: 1, empty: 1, from: 1, more: 1, text: 1, when: 1 },
   more: { args: 1, items: 1, k: 1, label: 1, menu: 1, size: ['s', 'm'], variant: R('more'), when: 1 },   /* items：菜单项在这里声明（pvMenu）；menu：老的按名字登记的菜单 */
+  picture: { alt: 1, src: 1, when: 1 },
   notice: { action: 1, each: 1, from: 1, items: 1, note: 1, num: 1, parts: 1, strong: 1, text: 1, tone: ['$', 'info', 'ok', 'warn', 'danger'], when: 1 },
   ordered: { blocks: 1, order: 1, when: 1 },
   picker: { act: 1, args: 1, items: 1, auto: 1, autoTip: 1, check: 1, disabled: 1, icon: 1, label: 1, parts: 1, prefix: 1, tip: 1, when: 1, who: 1 },
@@ -217,6 +218,7 @@ const PDL_CATALOG = {
   list: { g: 'rows', ex: [{ type: 'list', from: '$.rows', row: { layout: 'two', title: '@title', sub: '@sub' } }] },
   markdown: { g: 'message', ex: [{ type: 'markdown', text: '$.md' }] },
   more: { g: 'basics', ex: [{ type: 'more', menu: 'work', label: '$.more' }] },
+  picture: { g: 'basics', ex: [{ type: 'picture', src: '$.lightbox.src', alt: '$.label' }] },
   notice: { g: 'alerts', ex: [{ type: 'notice', text: '$.sub' }, { type: 'notice', tone: 'warn', text: '$.toneText.warn' }],
     tones: [{ type: 'notice', tone: '%tone', text: '$.toneText.%tone' }],
     banner: [{ type: 'notice', tone: '%tone', strong: '$.bannerStrong.%tone', text: '$.toneText.%tone', action: [{ type: 'button', sm: true, label: '$.more', act: 'noop' }, { type: 'button', sm: true, label: '$.save', act: 'noop' }] }] },
@@ -1157,7 +1159,16 @@ OWN.panes = function (live, next) {
   if (room) paneApplyRoom(live, room);   /* 缓存的视图 HTML 也沿用节点最新的列宽 */
 };
 
+/* uqr 0.1.3, MIT, https://registry.npmjs.org/uqr/-/uqr-0.1.3.tgz (see vendor/uqr.LICENSE). */
+async function qrImage(value) {
+  const { renderSVG } = await import('./vendor/uqr.mjs');
+  return 'data:image/svg+xml,' + encodeURIComponent(renderSVG(value, { border: 4 }));
+}
+
 Object.assign(PDL_BLOCKS, {
+  picture: function (b, sc, root) {
+    return '<img class="vw-picture" src="' + h(pv(b.src, sc, root)) + '" alt="' + h(pvText(b.alt, sc, root)) + '">';
+  },
   head: pvHead,
   /* 一排控件：items；或 left / right；foot 还可以带片段 parts */
   /* 分道的一行（组件库）：几条道按 share 分宽度（比如 1:3:1），每条道是横向滚动原件（scroll-x，溢出那边渐隐 = 还有内容）；

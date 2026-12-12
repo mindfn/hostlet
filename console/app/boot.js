@@ -15,6 +15,7 @@ THEME_PACKS = {
   },
   list: function () { return Promise.resolve([{ id: 'default', name: 'hostlet', version: '1', contractVersion: '0.4.0', builtin: true }]); }
 };
+A.hlRefreshShell = function () { location.reload(); };
 let hlMentionSyntax;
 onStart('data', hlLoadShared);
 onStart('data', function () {
@@ -24,6 +25,11 @@ onStart('boot', function () {
   applyThemeVals();
   applyAssets();
   hlListen();
+  if (typeof hlInstallShell === 'function') hlInstallShell().catch(hlFail);
+  if (location.search === '?paired') {
+    history.replaceState(null, '', '/' + location.hash);
+    toast(tc('hl.devices.installed'));
+  }
   openAddress(location.hash.slice(1), hlTakeViewerQuote());
 });
 /* Everything that can be referred to has an address, and it is what the address bar shows after `#`:

@@ -4532,6 +4532,7 @@ function hlReload(what) {
     members: function () { return Promise.all([hlAdaptersRead(), hlConfigRefresh()]); },
     instances: hlBusy,
     settings: function () { return Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/plugins')]).then(function (r) { HLP.plugins = r[1]; }); },
+    devices: hlDevicesRead,
     about: function () {
       return hlFetch('GET', '/api/console/about').then(function (info) { HLP.hostAbout = info; }, function (error) {
         HLP.hostAbout = null;
@@ -4566,7 +4567,7 @@ function hlReload(what) {
   return reads[what]().then(function () { render(true); });
 }
 PAGES.member = function () { return pdlView('page.members'); };
-['members', 'plugins', 'theme', 'system', 'about'].forEach(function (route) { PAGES[route] = function () { return pdlView('page.' + route); }; });
+['members', 'plugins', 'theme', 'system', 'devices', 'about'].forEach(function (route) { PAGES[route] = function () { return pdlView('page.' + route); }; });
 PDL_PAGES.system = Object.assign(PDL_PAGES.system || {}, { routeItem: true });
 /* Reading starts when a page is opened from its entry; drawing happens with what is there. */
 const HL_SEEN = {};
@@ -5035,6 +5036,70 @@ A.hlPluginUninstall = function (d) {
     } });
 };
 A.hlExtToggle = function (d, el) { return A.hlPluginToggle({ name: d.k.slice(2) }, el); };
+/* The server supplies pairing destinations only to a local console. Keep the one-time URL in memory. */
+let HL_PAIR_TIMEOUT;
+function hlDevicesRead() {
+  const read = HLP.deviceRead = hlFetch('GET', '/api/devices');
+  return read.then(function (list) {
+    if (HLP.deviceRead !== read) return;
+    HLP.deviceList = list;
+    if (!list.origins?.includes(HLP.deviceOrigin)) HLP.deviceOrigin = list.origins?.[0];
+  });
+}
+VM.hlDevices = function () {
+  hlEnsure('devices');
+  const list = HLP.deviceList, origin = HLP.deviceOrigin;
+  const active = HLP.pairing;
+  const pair = active?.expiresAt > Date.now() && active.origin === origin ? active : null;
+  return {
+    setup: list?.origins?.length === 0 && location.protocol !== 'hostlet:',
+    canPair: !!origin, remote: !!list?.current, plain: origin?.startsWith('http:'),
+    origin, origins: list?.origins, busy: !!HLP.pairBusy,
+    pair, action: tc(pair ? 'hl.devices.replace' : 'hl.devices.start'),
+    code: pair?.code, qr: pair?.qr,
+    instructions: pair && tc('hl.devices.scan', origin + '/pair', new Date(pair.expiresAt).toLocaleTimeString()),
+    empty: list && !list.devices.length,
+    rows: (list?.devices || []).map(function (device) {
+      return { id: device.id, name: device.name + (list.current === device.id ? tc('hl.devices.current') : ''),
+        detail: tc('hl.devices.active', hlMsgTime(device.lastSeenAt)) + ' · ' + device.lastOrigin };
+    }),
+  };
+};
+CHANGES.hlDeviceOrigin = function (e) {
+  HLP.deviceOrigin = e.target.value;
+  HLP.pairing = null;
+  render(true);
+};
+A.hlPairStart = async function () {
+  const origin = HLP.deviceOrigin;
+  if (!origin || HLP.pairBusy) return;
+  HLP.pairBusy = true;
+  HLP.pairing = null;
+  render(true);
+  try {
+    const data = await hlFetch('POST', '/api/devices/pair-start', { origin });
+    if (origin !== HLP.deviceOrigin) return;
+    const pair = HLP.pairing = { origin, code: data.code, expiresAt: data.expiresAt };
+    clearTimeout(HL_PAIR_TIMEOUT);
+    HL_PAIR_TIMEOUT = setTimeout(function () {
+      HLP.pairing = null;
+      if (S.route === 'devices') render(true);
+    }, Math.max(0, data.expiresAt - Date.now()));
+    pair.qr = await qrImage(data.url);
+  } catch (error) { hlFail(error); }
+  finally { HLP.pairBusy = false; render(true); }
+};
+A.hlDeviceRevoke = function (d) {
+  const device = HLP.deviceList?.devices.find(item => item.id === d.id);
+  if (!device) return;
+  dialog({ title: tc('hl.devices.confirm', device.name), text: tc('hl.devices.disconnect'), danger: true,
+    ok: tc('hl.devices.revoke'), on: function () {
+      return hlSave(hlFetch('DELETE', '/api/devices/' + encodeURIComponent(device.id)).then(function () {
+        if (HLP.deviceList.current === device.id) location.replace('/pair');
+        else return hlReload('devices');
+      }));
+    } });
+};
 VM.hlHostAbout = function () {
   hlEnsure('about');
   const info = HLP.hostAbout;

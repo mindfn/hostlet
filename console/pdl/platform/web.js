@@ -78,3 +78,21 @@ platformProvide({
   },
   window: function () { /* 网页里没有窗口控制 */ }
 });
+
+/* Mobile keyboards shrink the visual viewport without necessarily resizing the layout viewport. */
+if (window.visualViewport) {
+  const viewport = window.visualViewport;
+  function fitViewport() {
+    const style = document.documentElement.style;
+    if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches) {
+      style.removeProperty('--visual-height');
+      style.removeProperty('--visual-top');
+      return;
+    }
+    style.setProperty('--visual-height', viewport.height + 'px');
+    style.setProperty('--visual-top', viewport.offsetTop + 'px');
+  }
+  viewport.addEventListener('resize', fitViewport);
+  viewport.addEventListener('scroll', fitViewport);
+  fitViewport();
+}

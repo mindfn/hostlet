@@ -66,7 +66,17 @@ function hlRequest(method, path, request) {
     }
     return fetch(path, { ...request, method })
       .then(function (res) {
-        return res.json().catch(function () { return {}; }).then(function (data) { if (!res.ok) { const msg = data.i18n && typeof tcText === 'function' ? tcText(data.i18n, data.error || res.statusText) : (data.error || res.statusText); hlReport('request', method + ' ' + path + ' → ' + res.status + ' ' + (data.error || res.statusText)); throw Object.assign(new Error(msg), { status: res.status, i18n: data.i18n }); } return data; }); },
+        return res.json().catch(function () { return {}; }).then(function (data) {
+          if (res.ok) return data;
+          if (res.status === 401 && data.pair) {
+            location.replace('/pair');
+            throw Object.assign(new Error(data.error), { status: 401 });
+          }
+          const msg = data.i18n && typeof tcText === 'function' ? tcText(data.i18n, data.error || res.statusText) : (data.error || res.statusText);
+          hlReport('request', method + ' ' + path + ' → ' + res.status + ' ' + (data.error || res.statusText));
+          throw Object.assign(new Error(msg), { status: res.status, i18n: data.i18n });
+        });
+      },
         function (e) { if (!request.signal?.aborted) hlReport('request', method + ' ' + path + ' → ' + tc('hl.common.networkFail', (e && e.message) || e)); throw e; });
   });
 }
@@ -882,6 +892,15 @@ function hlConnect() {
   let membersRead = 0, stateRead = 0;
   /* A handler that returns false says nothing on this page can have changed (a stream in a topic that is not the open one): no redraw. */
   const es = HL_EVENTS = hlPushStream('/api/events'), on = function (name, fn) { es.addEventListener(name, function (e) { if (fn(JSON.parse(e.data)) !== false) hlDrawSoon(); }); };
+  es.addEventListener('error', function () {
+    // EventSource hides HTTP status. Check the session even if this page is otherwise idle.
+    if (HL_EVENTS === es && navigator.onLine) hlFetch('GET', '/api/console/about').catch(function () {});
+  });
+  on('devices.changed', function (change) {
+    if (change.pairingEnded) HLP.pairing = null;
+    if (S.route === 'devices') hlReload('devices').catch(hlFail);
+    return false;
+  });
   referenceLabelsListen(es);
   hlNavListen(es);
   es.addEventListener('open', hlResyncTopic);   /* a reconnect replaces what was last seen with the host's live state */
@@ -1119,17 +1138,27 @@ function hlConnect() {
 }
 
 function hlListen() {
+  let resume;
+  function disconnect() {
+    clearTimeout(resume);
+    HL_EVENTS?.close();
+    HL_EVENTS = null;
+  }
+  function reconnect() {
+    if (document.visibilityState === 'hidden') return;
+    disconnect();
+    // pageshow, visibilitychange and online may arrive together. The new stream's open handler resyncs once.
+    resume = setTimeout(hlConnect, 50);
+  }
   document.addEventListener('visibilitychange', function () {
     hlViewChanged();
-    if (document.visibilityState === 'visible') hlDrawSoon();
+    if (document.visibilityState === 'visible') { hlDrawSoon(); reconnect(); }
   });
   setInterval(function () {
     if (document.visibilityState === 'visible' && S.space === 'workspace') hlDrawSoon();
   }, 60_000);
-  window.addEventListener('pagehide', function () {
-    HL_EVENTS?.close();
-    HL_EVENTS = null;
-  });
-  window.addEventListener('pageshow', hlConnect);
+  window.addEventListener('pagehide', disconnect);
+  window.addEventListener('pageshow', function (event) { if (event.persisted || !HL_EVENTS) reconnect(); });
+  window.addEventListener('online', reconnect);
   hlConnect();
 }
