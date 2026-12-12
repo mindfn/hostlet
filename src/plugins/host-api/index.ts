@@ -93,16 +93,15 @@ export default function hostApiPlugin(home: Home): Plugin {
     const withdrawHint = '要发新卡取代自己之前还没答的卡时，先用 host_invoke 调 cards.withdraw 撤回旧卡。';
     const receipt = (id: string) => `已提请审批（消息 ${id}）。批准后宿主会自动执行。无论批准还是不批准，都会把审批卡结果交回给你。可以接着做别的。${withdrawHint}`;
     const signer = signing(ctx, home, sender);
-    ctx.effect(entry.approver((request) => {
+    /** One approval card for one prepared step (`data` is kept on it as well); an equal card waiting to be signed instead. */
+    const sendApproval = (request: PreparedOp & { caller: Caller }, extra?: Record<string, unknown>): Message | { existing: string } => {
       const { op, caller } = request;
       const member = caller.member!;
       const topicId = caller.topicId!;
       const step = approvalStep(request);
       const why = reason(caller);
       const signed = signer.prepare(request);
-      if (signed && 'existing' in signed) {
-        return `同一件事已经有一张待签卡（消息 ${signed.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
-      }
+      if (signed && 'existing' in signed) return { existing: signed.existing! };
       const { title, ...item } = approvalItem(request, caller, why);
       const { fields } = item;
       if (signed) fields.push({ label: '会签', value: signed.note });
@@ -120,6 +119,7 @@ export default function hostApiPlugin(home: Home): Plugin {
             ...(standing ? { standing: { ...(standing.key === undefined ? {} : { key: standing.key }), label: standing.label } } : {}),
             ...(signed ? { sign: signed.sign } : {}),
             ...(turnId ? { turnId } : {}),
+            ...extra,
           },
           ...(signed ? { quorum: signed.quorum, expiresAt: signed.expiresAt } : {}),
         },
@@ -130,10 +130,45 @@ export default function hostApiPlugin(home: Home): Plugin {
       ctx.runtime.emit('approval.requested', {
         card: message.id, topicId, op: op.name, args: step.args, by: member.id, ...(turnId ? { turnId } : {}),
       });
-      return receipt(message.id);
+      return message;
+    };
+    ctx.effect(entry.approver((request) => {
+      const sent = sendApproval(request);
+      if ('existing' in sent) {
+        return `同一件事已经有一张待签卡（消息 ${sent.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
+      }
+      return receipt(sent.id);
     }));
+    // A task approved on one of these cards reports each run back to the card: made, then how its time went.
+    ctx.on('schedule.ran', ({ card: id, ok, error, manual, at, unconfirmed }) => {
+      const message = cards.get(id);
+      const part = message?.parts[0] as Card | undefined;
+      if (!message || !part || message.from.id !== sender.id || part.state !== 'answered') return;
+      const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
+      const how = manual ? '手动提前执行' : '到点执行';
+      if (unconfirmed) {
+        const text = `${when} ${how}期间宿主重启，结果待核实。请核对后再决定是否重新执行。`;
+        if (!part.outcome?.unconfirmed || part.outcome.text !== text) {
+          cards.report(id, { outcome: { ok: false, unconfirmed: true, text } });
+        }
+        return;
+      }
+      cards.report(id, { outcome: { ok, text: `定时任务已创建；${when} ${how}${ok ? '成功' : `未完成：${error ?? '原因未知'}`}` } });
+    });
+    // A task whose approval was withdrawn before its time no longer waits: the card says it will not run, and why.
+    ctx.on('schedule.revoked', ({ card: id, reason, at }) => {
+      const message = cards.get(id);
+      const part = message?.parts[0] as Card | undefined;
+      if (!message || !part || message.from.id !== sender.id || part.state !== 'answered' || !part.outcome?.pending) return;
+      const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
+      cards.report(id, { outcome: { ok: false, text: `已批准，未执行：${when} ${reason}，批准随之撤销` } });
+    });
     // The owner's own words as their answer to a card (RFC §十).
-    consent(ctx, home, sender);
+    consent(ctx, home, sender, (request, extra) => {
+      const sent = sendApproval(request, extra);
+      if ('existing' in sent) throw new HttpError(409, `同一件事已经有一张待签卡（消息 ${sent.existing}），请在原卡处理`);
+      return sent;
+    });
     const selection = (card: Card, answer: CardAnswer) => {
       const choice = answer.picked?.[0];
       const steps = choice === undefined ? card.data!.steps as Step[] : (card.data!.options as Record<string, Step[]>)[choice]!;
@@ -156,15 +191,21 @@ export default function hostApiPlugin(home: Home): Plugin {
         const item = items[i]!;
         const { id } = item;
         let result: CardResult;
+        let awaiting: string | undefined;
         try {
-          await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
+          const value = await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
+          // An operation that accepted the work and finishes it later says so (`awaiting`): the card waits too.
+          const said = value && typeof value === 'object' ? (value as { awaiting?: unknown }).awaiting : undefined;
+          if (typeof said === 'string' && said) awaiting = said;
           result = { ok: true };
         } catch (error) {
           result = { ok: false, text: errorText(error) };
         }
         const outcome = !result.ok
           ? (steps.length === 1 ? result : { ok: false, text: `第 ${i + 1} 步「${items[i]!.title ?? step.op}」失败：${result.text}` })
-          : i + 1 === steps.length ? { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` } : undefined;
+          : i + 1 === steps.length
+            ? awaiting && steps.length === 1 ? { ok: true, pending: true, text: awaiting } : { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` }
+            : undefined;
         if (result.ok && outcome && answer.remember && answer.by === OWNER_ID) {
           // Only the key shown on the card and checked just now is kept: nothing is worked out again afterwards.
           const standing = card.data!.standing as { key?: string; label: string } | undefined;

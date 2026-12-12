@@ -143,7 +143,8 @@ export interface AskOption {
 }
 
 /** Whether something was done, and what is to be said about it. `unconfirmed`: it may or may not have been done. */
-const cardResultSchema = object({ ok: booleanValue, text: stringValue, unconfirmed: booleanValue }, ['ok']);
+/** `pending`: accepted, and finishing later (a task waiting for its time); the result replaces it when it is known. */
+const cardResultSchema = object({ ok: booleanValue, text: stringValue, unconfirmed: booleanValue, pending: booleanValue }, ['ok']);
 export type CardResult = FromSchema<typeof cardResultSchema>;
 
 /** An unfilled operation argument requested by a member, then described by the target declaration. */
@@ -227,7 +228,8 @@ const partSchema = {
   properties: { type: { type: 'string', enum: ['text', 'thinking', 'tool', 'card', 'reference', 'excerpt'] } },
   required: ['type'],
   oneOf: [
-    object({ type: { type: 'string', enum: ['text', 'thinking'] }, text: stringValue }, ['type', 'text']),
+    // `answerTo`: a reply to the message goes to this member (text a plugin says on a member's behalf).
+    object({ type: { type: 'string', enum: ['text', 'thinking'] }, text: stringValue, answerTo: stringValue }, ['type', 'text']),
     object({
       type: { type: 'string', enum: ['tool'] }, id: stringValue, name: stringValue, input: stringValue, output: stringValue,
       status: { type: 'string', enum: ['running', 'done', 'failed'] }, agent: booleanValue,

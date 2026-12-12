@@ -18,7 +18,7 @@ const pendingAsk = (part: Part): part is CardPart => part.type === 'card' && par
 const closedAsk = (part: Part): Part => pendingAsk(part)
   ? { ...part, state: 'closed', rev: part.rev + 1, note: '这一轮结束了' }
   : part;
-const done = (result: CardResult) => `${result.unconfirmed ? '执行结果待确认' : result.ok ? '已完成' : '失败'}${result.text ? `：${result.text}` : ''}`;
+const done = (result: CardResult) => `${result.unconfirmed ? '执行结果待确认' : result.pending ? '已批准，等待执行' : result.ok ? '已完成' : '失败'}${result.text ? `：${result.text}` : ''}`;
 const whenWords: Record<SignField['when'], string> = { approve: '赞成时', reject: '反对时', always: '每票' };
 const under = (text: string) => text.split('\n').map((line) => `   ${line}`).join('\n');
 

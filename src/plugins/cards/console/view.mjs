@@ -225,8 +225,8 @@ export default function (ui) {
       quorumSigned: qw.approvedCount,
       quorumNeed: qw.need,
       quorumWaitText: qw.text,
-      outcome: exec ? ui.t(exec.unconfirmed ? 'execUnconfirmed' : exec.ok ? 'execOk' : 'execFail') + (exec.text ? colon + exec.text : '') : '',
-      outcomeTone: exec ? (exec.unconfirmed ? 'warn' : exec.ok ? 'ok' : 'danger') : '',
+      outcome: exec ? ui.t(exec.unconfirmed ? 'execUnconfirmed' : exec.pending ? 'execPending' : exec.ok ? 'execOk' : 'execFail') + (exec.text ? colon + exec.text : '') : '',
+      outcomeTone: exec ? (exec.unconfirmed || exec.pending ? 'warn' : exec.ok ? 'ok' : 'danger') : '',
     };
   }
 

@@ -31,8 +31,19 @@ interface Operation {
   notify?: TaskNotify;
 }
 
+/**
+ * The owner approved, on the card that made or changed this task, the steps that need approval: each such step is
+ * run with that approval and the object snapshot it was approved for (`null` for steps that need none).
+ */
+export interface TaskApproval {
+  by: string;
+  card?: string;
+  grants: (string | null)[];
+}
+
 export interface Task extends Operation {
   id: string;
+  approval?: TaskApproval;
   when: When;
   key?: string;
   enabled: boolean;
@@ -46,6 +57,8 @@ export interface Task extends Operation {
 export interface Run extends Operation {
   id: string;
   taskId: string;
+  /** A one-off task has already left the task list when this run starts. Keep only its source card. */
+  approvalCard?: string;
   due: number;
   at: number;
   missed?: number;
@@ -192,9 +205,24 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const task = tasks.find((one) => one.id === run.taskId && visible(one));
         return task?.key !== undefined && task.ref !== undefined ? task.ref : run.ref;
       };
+      const interrupted = (run: Run) => !run.ok && run.error === undefined && !running.has(run.id);
       const runView = (run: Run) => {
-        const error = run.error ?? (run.ok || running.has(run.id) ? undefined : RESTARTED);
+        const error = interrupted(run) ? RESTARTED : run.error;
         return { ...run, ref: liveRef(run), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
+      };
+      // Both live completion and recovery describe the recorded run. Recovery never invokes the operation.
+      const reportRun = (run: Run) => {
+        if (!run.approvalCard) return;
+        ctx.runtime.emit('schedule.ran', {
+          taskId: run.taskId, card: run.approvalCard, ok: !!run.ok, at: run.at,
+          error: run.error, manual: run.manual, unconfirmed: interrupted(run),
+        });
+      };
+      const restoreReports = () => {
+        // A later manual or recurring run supersedes any earlier interruption on the same card.
+        const latest = new Map<string, Run>();
+        for (const run of runs.values()) if (run.approvalCard) latest.set(run.approvalCard, run);
+        for (const run of latest.values()) if (interrupted(run)) reportRun(run);
       };
       const taskView = (task: Task) => {
         const last = [...runs.values()].findLast((run) => run.taskId === task.id && !running.has(run.id));
@@ -232,7 +260,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const needOp = (name: string) => {
         if (!declared(name)) throw new Error('没有 ' + name + ' 这个接口');
       };
-      const invokeOp = (opName: string, opArgs: Record<string, unknown>, task: Task) => {
+      const invokeOp = (opName: string, opArgs: Record<string, unknown>, task: Task, index = 0) => {
         const topic = task.topicId === undefined ? undefined : topicFor(task.topicId);
         const caller: Caller = topic ? { topicId: topic.id } : {};
         if (task.by !== OWNER_ID && !task.by.startsWith('plugin:')) {
@@ -246,6 +274,9 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               if (opArgs.id !== topic.id) throw new PermanentTaskError('成员创建的提醒任务只能发到任务所属主题');
             } else {
               caller.member = author;
+              // A step the owner approved on the task's card runs with that approval, held to the snapshot then.
+              const grant = task.approval?.grants[index];
+              if (grant) Object.assign(caller, { approved: task.approval!.by, approvalCard: task.approval!.card, grant });
             }
           }
         }
@@ -289,14 +320,19 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
 
       const archived = ({ topicId }: { topicId?: string }) => topicId !== undefined && topics.isArchived(topicId);
+      const reportRevoked = (task: Task, reason: string) => {
+        const card = task.approval?.card;
+        if (card) ctx.runtime.emit('schedule.revoked', { taskId: task.id, card, reason, at: Date.now() });
+      };
       const clearPending = (matches: (row: Pick<Operation, 'topicId' | 'by'>) => boolean) => {
-        const before = tasks.length;
+        const removed: Task[] = [];
         tasks = tasks.filter((task) => {
           if (!matches(task)) return true;
           if (!task.enabled) {
             if (archived(task)) notices.removeKey('schedule:' + task.id);
             return true;
           }
+          removed.push(task);
           failures.delete(task.id);
           held.delete(task.id);
           notices.removeKey('schedule:' + task.id);
@@ -317,10 +353,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           notices.removeKey('schedule:event:' + event.id);
           reminders++;
         }
-        const removed = before - tasks.length;
-        if (removed) changed();
+        if (removed.length) changed();
         if (reminders) eventsChanged();
-        return { tasks: removed, reminders };
+        for (const task of removed) reportRevoked(task, archived(task) ? '主题已归档' : '定时任务已取消');
+        return { tasks: removed.length, reminders };
       };
 
       ctx.on('topic.updated', ({ topic, tree }) => {
@@ -381,6 +417,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const { due, missed } = manual ? { due: now, missed: 0 } : lastDue(task.when, task.next, now);
         const ran: Run = {
           ...operation(task), id: newId('run'), taskId: task.id, due, at: now,
+          ...(task.approval?.card ? { approvalCard: task.approval.card } : {}),
           ...(missed ? { missed } : {}), ...(manual ? { manual: true } : {}),
         };
         record(ran);
@@ -408,7 +445,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               }
               try {
                 const stepResult = await withStepTimeout(
-                  Promise.resolve(invokeOp(step.op, step.args, task)),
+                  Promise.resolve(invokeOp(step.op, step.args, task, i)),
                   remaining,
                   stepLabel,
                   signal,
@@ -485,6 +522,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (signal.aborted) return { ...finished, error: RESTARTED };
         if (!running.delete(ran.id)) return finished;
         record(finished);
+        reportRun(finished);
         if (finished.ok) {
           failures.delete(task.id);
           notices.removeKey('schedule:' + task.id);
@@ -495,6 +533,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const disable = recurring && (permanent || count >= MAX_CONSECUTIVE_FAILURES);
           if (disable) {
             next.enabled = false;
+            delete next.approval;
             failures.delete(task.id);
           } else if (recurring) {
             failures.set(task.id, count);
@@ -812,7 +851,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         topicId: string | undefined,
         member: NonNullable<Caller['member']>,
         alreadyResolved = false,
-      ) => {
+        preauth = false,
+      ): string | null => {
         const targetOp = declared(opName);
         if (!targetOp) throw new ArgsError('没有 ' + opName + ' 这个接口');
         if (!topicId) throw new ArgsError('成员创建的定时任务必须归属一个主题（不能为全局任务）');
@@ -820,17 +860,26 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (!a2a.worksIn(topicId, member.id)) throw new ArgsError('你不在该主题的成员里，不能为该主题创建定时任务');
         if (opName === 'schedule.remind') {
           validateRemindArgs(rawArgs, topicId, alreadyResolved);
-          return;
+          return null;
         }
         if (!targetOp.agent) throw new ArgsError('成员不能创建调用 ' + opName + ' 的定时任务（该操作只能由人在控制台执行）');
         const normalized = alreadyResolved ? rawArgs : normalizeOpArgs(opName, rawArgs);
         const prepared = entry.prepare(opName, normalized, { member, topicId }, { resolvedMembers: true });
         if (prepared.outside) throw new ArgsError('定时任务调用的目标超出该主题的直接操作范围');
-        if (prepared.needsApproval) {
+        if (!prepared.needsApproval) return null;
+        if (!preauth) {
           throw new ArgsError(
-            `操作 ${opName} 当前需要审批，定时任务到点以你的身份调用时无法通过审批。请改用免审批操作或 schedule.remind，或先由机主在审批例外中放行该操作`,
+            `操作 ${opName} 当前需要审批。改动定时任务不会带上下游批准，请新建一项定时任务，由机主在新建卡上一并批准`,
           );
         }
+        // Approving the task's card approves this step at its time, if it can be held to what was approved.
+        const binding = prepared.binding ?? prepared.grant?.key;
+        const refused = prepared.inputs?.length ? '需要机主补填'
+          : prepared.op.signers ? '指定了签名人'
+          : prepared.op.consent?.(prepared.args as never)
+            ?? (!binding ? '没有可核对的对象快照' : undefined);
+        if (refused) throw new ArgsError(`操作 ${opName} 需要审批且${refused}，不能在定时任务里预先批准，请到点时单独提请`);
+        return binding!;
       };
       const remindSummary = (raw: Record<string, unknown>) => {
         const content = typeof raw.content === 'string' ? raw.content.replace(/\s+/g, ' ').trim() : '';
@@ -856,10 +905,31 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         topicId: string | undefined,
         member: NonNullable<Caller['member']>,
         alreadyResolved = false,
-      ) => {
-        for (const step of steps) {
-          validateMemberBinding(step.op, step.args, topicId, member, alreadyResolved);
-        }
+        preauth = false,
+      ) => steps.map((step) => validateMemberBinding(step.op, step.args, topicId, member, alreadyResolved, preauth));
+      /** What the steps that need approval are, said on the card that approves them, with their time and time zone. */
+      const downstreamSummary = (ops: { op: string; args: Record<string, unknown> }[], member: NonNullable<Caller['member']> | undefined, topicId: string | null | undefined, rule: string) => {
+        if (!member || !topicId) return '';
+        const lines = ops.flatMap(({ op, args }) => {
+          if (op === 'schedule.remind') return [];
+          try {
+            const prepared = entry.prepare(op, normalizeOpArgs(op, args), { member, topicId }, { resolvedMembers: true });
+            if (!prepared.needsApproval) return [];
+            const summary = prepared.op.approval?.(prepared.args as never, args, { member, topicId }) ?? {};
+            return [[summary.title ?? op, summary.target, summary.impact].filter(Boolean).join('：')];
+          } catch {
+            return [];
+          }
+        });
+        if (!lines.length) return '';
+        const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        return `；其中需要机主批准的下游操作：${lines.join('；')}。批准这张卡即同意按 ${rule}（${zone}）到点执行，每次执行前核对对象没有变化`;
+      };
+      /** The owner's approval of a member's task on its card, for the steps that need it; none when none do. */
+      const taskApproval = (grants: (string | null)[], caller: Caller): TaskApproval | undefined => {
+        if (!grants.some(Boolean)) return undefined;
+        if (caller.approved !== OWNER_ID) throw new ArgsError('下游操作需要机主批准，请由机主在新建定时任务的卡上批准');
+        return { by: OWNER_ID, ...(caller.approvalCard ? { card: caller.approvalCard } : {}), grants };
       };
 
       ctx.effect(entry.op({
@@ -884,10 +954,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           readWhen(when, Date.now());
           const binding = resolveCreateBinding({ op, args, steps: steps as TaskStepInput[] | undefined });
           if (binding.kind === 'steps') {
-            validateMemberSteps(binding.steps, topicId ?? undefined, member);
+            validateMemberSteps(binding.steps, topicId ?? undefined, member, false, true);
             normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, binding.steps.map((s) => s.op), topicId ?? undefined);
           } else {
-            validateMemberBinding(binding.op, binding.args, topicId ?? undefined, member);
+            validateMemberBinding(binding.op, binding.args, topicId ?? undefined, member, false, true);
             normalizeTaskNotify(notify as TaskNotifyInput | null | undefined, [binding.op], topicId ?? undefined);
           }
         },
@@ -897,9 +967,20 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const payload = binding.kind === 'steps'
             ? { op: null, args: null, steps: normalizeStepsArgs(binding.steps) }
             : { op: binding.op, args: normalizeOpArgs(binding.op, binding.args), steps: null };
-          return `create:${digest({ when, topicId: topicId ?? null, ...payload, about: about ?? null, ref: ref ?? null, notify: resolvedNotify })}`;
+          // The downstream objects as they are now: approving this card approves those, and a change before
+          // approval or before the task is made means asking again.
+          const downstream = (binding.kind === 'steps' ? binding.steps : [{ op: binding.op, args: binding.args }]).map(({ op, args: raw }) => {
+            const target = declared(op);
+            try {
+              const normalized = normalizeOpArgs(op, raw);
+              return target?.bind?.(normalized as never) ?? target?.grant?.(normalized as never)?.key ?? null;
+            } catch {
+              return null;
+            }
+          });
+          return `create:${digest({ when, topicId: topicId ?? null, ...payload, about: about ?? null, ref: ref ?? null, notify: resolvedNotify, downstream })}`;
         },
-        approval({ when, topicId, op, args, steps, about, notify }) {
+        approval({ when, topicId, op, args, steps, about, notify }, _asked, caller) {
           const ruleText = describe(readWhen(when, Date.now()));
           const binding = resolveCreateBinding({ op, args, steps: steps as TaskStepInput[] | undefined });
           let impact: string;
@@ -915,6 +996,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             const notifyPart = notify ? `；${notifySummary(notify as TaskNotifyInput)}` : '';
             impact = callPart + notifyPart;
           }
+          impact += downstreamSummary(binding.kind === 'steps' ? binding.steps : [{ op: binding.op, args: binding.args }], caller.member, topicId, ruleText);
           const targetLabel = about?.trim()
             || (binding.kind === 'steps' ? binding.steps.map((s) => s.op).join(' → ') : binding.op);
           return {
@@ -923,7 +1005,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             impact,
           };
         },
-        run({ when, topicId, op, args, steps, about, ref, notify }, { member }) {
+        run({ when, topicId, op, args, steps, about, ref, notify }, caller) {
+          const { member } = caller;
           const binding = resolveCreateBinding({ op, args, steps: steps as TaskStepInput[] | undefined });
           if (binding.kind === 'steps') {
             for (const step of binding.steps) needOp(step.op);
@@ -938,17 +1021,24 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             binding.kind === 'steps' ? binding.steps.map((s) => s.op) : [binding.op],
             topicId ?? undefined,
           );
+          const approved = member && isAgentTask(by) && topicId
+            ? taskApproval(binding.kind === 'steps'
+              ? validateMemberSteps(binding.steps, topicId, member, false, true)
+              : [validateMemberBinding(binding.op, binding.args, topicId, member, false, true)], caller)
+            : undefined;
+          const waiting = (task: Task) => approved
+            ? { ...taskView(task), awaiting: `任务已创建，等待执行：${describe(task.when)}（${Intl.DateTimeFormat().resolvedOptions().timeZone}）到点运行` } : taskView(task);
           if (binding.kind === 'steps') {
             const storedSteps = isAgentTask(by) ? normalizeStepsArgs(binding.steps) : binding.steps;
-            return taskView(add({
+            return waiting(add({
               when: readWhen(when, now), steps: storedSteps, about, ref,
-              topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
+              topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}), ...(approved ? { approval: approved } : {}),
             }, now));
           }
           const storedArgs = isAgentTask(by) ? normalizeOpArgs(binding.op, binding.args) : binding.args;
-          return taskView(add({
+          return waiting(add({
             when: readWhen(when, now), op: binding.op, args: storedArgs, about, ref,
-            topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}),
+            topicId: topicId ?? undefined, by, ...(storedNotify ? { notify: storedNotify } : {}), ...(approved ? { approval: approved } : {}),
           }, now));
         },
       }));
@@ -985,6 +1075,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             throw new ArgsError('多步任务请通过 steps 修改各步参数');
           }
           const nextTopicId = destination === undefined ? previous.topicId : destination ?? undefined;
+          // Only a task whose steps, time and place stay as approved keeps the owner's approval (re-enabling it).
+          const keeps = !bindingChanged && newRule === undefined && !!previous.approval;
           const now = Date.now();
           const nextWhen = newRule === undefined ? previous.when : readWhen(newRule, now);
           const nextEnabled = on ?? previous.enabled;
@@ -1002,13 +1094,13 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
             const nextArgs = args ?? (op !== undefined && !previous.op ? {} : previous.args ?? {});
             nextOps = [nextOp];
             if (previous.by === member.id && (bindingChanged || nextEnabled)) {
-              validateMemberBinding(nextOp, nextArgs, nextTopicId, member, args === undefined && previous.op !== undefined);
+              validateMemberBinding(nextOp, nextArgs, nextTopicId, member, args === undefined && previous.op !== undefined, keeps);
             }
           } else {
             const keptSteps = previous.steps!;
             nextOps = keptSteps.map((s) => s.op);
             if (previous.by === member.id && (bindingChanged || nextEnabled)) {
-              validateMemberSteps(keptSteps, nextTopicId, member, true);
+              validateMemberSteps(keptSteps, nextTopicId, member, true, keeps);
             }
           }
           if (notify === null) {
@@ -1123,6 +1215,11 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               : previous.notify && (destination !== undefined || op !== undefined || steps !== undefined || enabled)
                 ? normalizeTaskNotify(previous.notify, nextOps, topicId, { resolvedOnly: true })
                 : previous.notify;
+          // Changing what runs, when or where retires the owner's approval of it: it has to be asked again.
+          // Switching it off revokes it too; switching it back on does not bring the old approval back.
+          if (rest.approval && (op !== undefined || args !== undefined || steps !== undefined || newRule !== undefined || destination !== undefined || on === false)) {
+            delete rest.approval;
+          }
           const task: Task = {
             ...rest, ...bindingFields, topicId, about: about ?? previous.about,
             ref: ref ?? previous.ref, when, enabled, next,
@@ -1132,6 +1229,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           failures.delete(id);
           if (enabled) notices.removeKey('schedule:' + id);
           changed();
+          if (previous.approval && !task.approval) reportRevoked(previous, on === false ? '定时任务已停用' : '定时任务已改动');
           return taskView(task);
         },
       }));
@@ -1194,6 +1292,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           failures.delete(id);
           notices.removeKey('schedule:' + id);
           changed();
+          reportRevoked(task, '定时任务已删除');
         },
         text: () => '已取消。',
       }));
@@ -1660,6 +1759,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.provide('schedule', schedule);
       purgeExpiredRuns();
+      if (ctx.runtime.ready) restoreReports();
+      else ctx.hook('host.ready', restoreReports);
       ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:schedule' && key === 'runKeepDays') purgeExpiredRuns(); });
       const sweep = setInterval(() => purgeExpiredRuns(), 15 * 60_000).unref();
       ctx.effect(() => {
