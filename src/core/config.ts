@@ -117,7 +117,7 @@ function managedCall(entry: Entry | undefined, ops: Operations, group: ConfigDec
   if (setting.kind === 'list' && field?.type === 'array' && field.items?.type === 'string') return { ...call, inputType: 'list' };
 }
 
-const ENV_PUBLIC = ['HOSTLET_HOST', 'HOSTLET_PORT', 'HOSTLET_LISTEN', 'HOSTLET_HOME', 'HOSTLET_TOPICS_DIR', 'HOSTLET_LOG'];
+const ENV_PUBLIC = ['HOSTLET_HOST', 'HOSTLET_PORT', 'HOSTLET_ORIGINS', 'HOSTLET_LISTEN', 'HOSTLET_HOME', 'HOSTLET_TOPICS_DIR', 'HOSTLET_LOG'];
 const documentText = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
 const own = <T,>(data: Record<string, T>, key: string): T | undefined => Object.hasOwn(data, key) ? data[key] : undefined;
 

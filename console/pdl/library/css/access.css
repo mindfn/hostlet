@@ -1,0 +1,33 @@
+/* Public startup and sign-in surfaces are available before theme and account data load. */
+.access {
+  color-scheme: light dark;
+  --paper: light-dark(#f5f1ea, #191816);
+  --ink: light-dark(#252421, #fefaf3);
+  --accent: light-dark(#a9624a, #c07358);
+  margin: 0;
+  box-sizing: border-box;
+  min-height: 100dvh;
+  display: grid;
+  align-items: center;
+  justify-items: center;
+  padding: max(28px, env(safe-area-inset-top)) max(24px, env(safe-area-inset-right)) max(28px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+  color: var(--ink);
+  background: var(--paper);
+  font: 16px/1.55 system-ui, sans-serif;
+}
+.access[hidden], .access [role="alert"]:empty { display: none; }
+body:has(> .access) { margin: 0; }
+.access form { width: min(100%, 23rem); min-width: 0; }
+.access header { display: flex; align-items: center; gap: 12px; font-size: 21px; font-weight: 650; }
+.access img { border-radius: 11px; }
+.access h1 { font-size: 27px; line-height: 1.3; margin: 36px 0 12px; }
+.access p { margin: 0 0 12px; }
+.access output { display: block; font: 14px/1.5 ui-monospace, monospace; overflow-wrap: anywhere; color: var(--accent); }
+.access label { display: block; font-size: 14px; font-weight: 600; margin: 28px 0 8px; }
+.access input, .access button { box-sizing: border-box; width: 100%; border-radius: 12px; font: inherit; }
+.access input { letter-spacing: .22em; text-transform: uppercase; text-align: center; font: 600 22px/1.6 ui-monospace, monospace; padding: 12px; color: var(--ink); background: light-dark(#fefaf3, #252421); border: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.access :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.access button { margin-top: 16px; padding: 13px; background: #965038; color: white; font-weight: 600; border: none; cursor: pointer; }
+.access button:disabled { opacity: .6; }
+.access small { display: block; margin-top: 18px; font-size: 14px; opacity: .75; }
+.access [role="alert"] { color: light-dark(#9d3019, #ffb59f); margin-top: 12px; }

@@ -4,6 +4,7 @@
    一个含义只对应一个图形；同一个图形不登记两个名字 */
 'use strict';
 const ICONS = {
+  phone: '<rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M10.5 18.5h3"/>',
   markupArrow: '<path d="M5 19 19 5M9 5h10v10"/>',
   markupText: '<path d="M4 5h16M12 5v14M8 19h8M4 5v3M20 5v3"/>',
   copy: "<rect x=\"9\" y=\"9\" width=\"12\" height=\"12\" rx=\"2\"/><path d=\"M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1\"/>",

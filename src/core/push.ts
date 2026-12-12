@@ -12,7 +12,8 @@ export interface Push {
   /** Send to all consoles, or to one connection identified by push.connected. */
   send(event: string, payload: unknown, client?: string): void;
   forward(event: keyof Events & string): Disposer;
-  connect(res: ServerResponse): void;
+  connect(res: ServerResponse, deviceId?: string): void;
+  disconnect(deviceId: string): void;
   /** Associate work with a live browser connection. Replacing it or disconnecting releases it. */
   follow(client: string, key: string, acquire?: () => Disposer): boolean;
 }
@@ -30,7 +31,7 @@ export const pushPlugin: Plugin = {
   name: 'push',
   core: true,
   start(ctx) {
-    const clients = new Map<string, { res: ServerResponse; held: Map<string, Disposer> }>();
+    const clients = new Map<string, { res: ServerResponse; deviceId?: string; held: Map<string, Disposer> }>();
     const send = (name: string, payload: unknown, client?: string) => {
       if (!clients.size) return;
       const frame = `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -47,10 +48,10 @@ export const pushPlugin: Plugin = {
     const push: Push = {
       send,
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),
-      connect(res) {
+      connect(res, deviceId) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         const id = newId('sse'), held = new Map<string, Disposer>();
-        clients.set(id, { res, held });
+        clients.set(id, { res, deviceId, held });
         res.once('close', () => {
           clients.delete(id);
           for (const release of held.values()) release();
@@ -58,6 +59,13 @@ export const pushPlugin: Plugin = {
         res.write(': connected\n\n');
         send('push.connected', { id }, id);
         ctx.runtime.emit('push.connected', { id });
+      },
+      disconnect(deviceId) {
+        for (const [id, client] of clients) {
+          if (client.deviceId !== deviceId) continue;
+          clients.delete(id);
+          client.res.end();
+        }
       },
       follow(client, key, acquire) {
         const held = clients.get(client)?.held;

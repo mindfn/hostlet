@@ -179,10 +179,25 @@ Want to build your own plugin? See [hostlet.dev](https://hostlet.dev) and [CONTR
 
 ---
 
+## Access from a phone
+
+Edit `.env` in the data directory (normally `~/.hostlet/`) and restart Hostlet. Choose a connection that your phone can reach.
+
+| Connection | Configuration on the computer |
+| --- | --- |
+| Trusted LAN or encrypted virtual network | Set `HOSTLET_HOST` to the interface IP. To listen on all IPv4 interfaces, set `HOSTLET_HOST=0.0.0.0`. |
+| Trusted HTTPS reverse proxy or tunnel | Keep the loopback listener. Forward the site to `http://127.0.0.1:4170`, preserve the original Host, include forwarding headers and support SSE. Set `HOSTLET_ORIGINS=https://host.example.com` using your actual origin. Separate multiple origins with commas. |
+
+1. Open the [local console](http://127.0.0.1:4170/) on the computer. Under **Settings → Devices**, select the address and choose **Pair a phone**.
+2. Scan the QR code or open `/pair` at that address and enter the eight-character code. Confirm pairing, then use your browser’s Add to Home Screen option. If the installed app has separate browser storage, pair again from that window.
+3. **Settings → Devices** shows activity and origin. Revoking a device ends its event streams and requires a new pairing.
+
+**A paired device acts as the host owner.** Pair only your own devices. Plain HTTP over an unencrypted network exposes the code and session to interception. Prefer an encrypted virtual network or HTTPS. The remote offline reconnect screen requires HTTPS. Topic content is unavailable offline.
+
 ## Security & Control Boundaries
 
-Hostlet has **no built-in login** and binds to `127.0.0.1:4170` by default.
-- Keep it on loopback—do not expose it directly on a LAN or the public internet.
+- Hostlet listens on `127.0.0.1:4170` by default. Local loopback consoles need no pairing. Keep the host port off the public internet.
+- Remote access requires a device session. Pairing another device, opening a terminal and starting client logins remain local-only.
 - Every mutating `/api/` request enforces the host's own `Origin` header.
 - Sensitive host operations requested by members or agents require explicit human approval cards or cross-family verification.
 - External plugins run as trusted local Node.js code inside the host process (not an OS sandbox)—install only plugins you trust.

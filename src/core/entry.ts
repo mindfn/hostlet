@@ -1,5 +1,6 @@
 import { chmodSync, createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { isIP } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
 import { dirname, extname, isAbsolute, join, normalize, sep } from 'node:path';
 import type { Disposer, Events, Plugin } from '../runtime/runtime.ts';
@@ -10,9 +11,11 @@ import { check, httpArgs, memberArgs, object, openapi, type FromSchema, type Htt
 import { prepareInputs } from './approval-inputs.ts';
 import type { ApprovalInput, FillRequest, Member, SignField, Topic } from './types.ts';
 import { errorText, log } from './util.ts';
+import { openDevices } from './devices.ts';
 import { createReadCache } from './read-cache.ts';
 
 export interface Request {
+  deviceId?: string;
   params: Record<string, string>;
   query: URLSearchParams;
   body: any;
@@ -61,6 +64,8 @@ export const operationErrorCause = (error: unknown): unknown =>
 
 /** Who asks for an operation: a member in a topic (known by the token its tools carry), or a person (neither). */
 export interface Caller {
+  /** Paired console, set only by the HTTP entry. */
+  deviceId?: string;
   member?: Member;
   topicId?: string;
   /** Why this member is asking for the operation. */
@@ -292,10 +297,16 @@ export interface Entry {
   /** What is declared, in the order it was. With a topic, omit operations contributed by plugins off there. */
   ops(topicId?: string): { groups: { name: string; about: string }[]; ops: DeclaredOp[] };
   /** Serve static files below a prefix. A resolver can choose the encoded path and append text to the selected file. */
-  files(prefix: string, source: StaticSource, opts?: { userContent?: true }): Disposer;
+  files(prefix: string, source: StaticSource, opts?: StaticOptions): Disposer;
   readonly url: string;
   /** The local socket (Unix domain socket or Windows named pipe) the host listens on instead of a TCP port, if any. */
   readonly socket?: string;
+}
+
+interface StaticOptions {
+  userContent?: true;
+  /** The public root shell needed to pair a browser. Never set on mounts containing user files. */
+  shell?: true;
 }
 
 type StaticTarget = { dir: string; path: string; append?: (file: string, mime: string) => string | undefined };
@@ -317,6 +328,7 @@ declare module '../runtime/runtime.ts' {
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.webmanifest': 'application/manifest+json',
   '.json': 'application/json; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp',
   '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.yaml': 'text/yaml; charset=utf-8', '.md': 'text/markdown; charset=utf-8',
   '.wasm': 'application/wasm', '.mjs': 'text/javascript; charset=utf-8',
@@ -381,20 +393,63 @@ interface Route extends RouteLimits {
 const said = (error: unknown): error is Error => error instanceof Error && Object.getPrototypeOf(error) === Error.prototype && !('code' in error);
 const refuse = (res: ServerResponse, text: string) => void res.writeHead(403, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: text }));
 
+const LOCAL_NAMES = ['127.0.0.1', 'localhost', '[::1]'];
+const loopback = (ip: string) => ip === '::1' || (isIP(ip) === 4 && ip.startsWith('127.'));
+const authority = (host: string) => isIP(host) === 6 ? `[${host}]` : host.toLowerCase();
+
+function externalOrigins(value: string): Set<string> {
+  const origins = new Set<string>();
+  if (!value.trim()) return origins;
+  for (const item of value.split(',')) {
+    const text = item.trim();
+    const url = URL.parse(text);
+    if (!url || !/^https:\/\/[^/?#@\\\s]+\/?$/i.test(text) || url.hostname.includes('*') || LOCAL_NAMES.includes(url.hostname)
+      || loopback(url.hostname) || url.hostname === '0.0.0.0' || url.hostname === '[::]') {
+      throw new Error('HOSTLET_ORIGINS 只接受逗号分隔的外部 HTTPS 源地址，例如 https://host.example.com');
+    }
+    origins.add(url.origin);
+  }
+  return origins;
+}
+
+// A proxy may connect over loopback. Forwarding headers can take away local access, never grant it.
+function localRequest(raw: IncomingMessage, origin: string, localOrigins: Set<string>): boolean {
+  if (origin === SOCKET_ORIGIN) return true;
+  return localOrigins.has(origin) && loopback(raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '') &&
+    !Object.keys(raw.headers).some(key => key === 'forwarded' || key.startsWith('x-forwarded-') ||
+      key === 'x-real-ip' || key.endsWith('-connecting-ip') || key.endsWith('-user-login'));
+}
+
 export function entryPlugin(home: Home): Plugin {
-  let server: Server | undefined;
+  const servers: Server[] = [];
   return {
     name: 'entry',
     core: true,
     needs: ['push'],
     async start(ctx) {
       const routes: Route[] = [];
-      const mounts: { prefix: string; source: StaticSource; userContent?: true }[] = [];
+      const mounts: (StaticOptions & { prefix: string; source: StaticSource })[] = [];
       const host = process.env.HOSTLET_HOST ?? home.env.HOSTLET_HOST ?? '127.0.0.1';
       const port = Number(process.env.HOSTLET_PORT ?? home.env.HOSTLET_PORT ?? 4170);
       // A desktop shell starts the host on a local socket: no TCP port at all, so no browser can reach it.
       const socket = (process.env.HOSTLET_LISTEN ?? home.env.HOSTLET_LISTEN) || undefined;
       if (socket) checkSocketPath(socket);
+      const origins = externalOrigins(socket ? '' : process.env.HOSTLET_ORIGINS ?? home.env.HOSTLET_ORIGINS ?? '');
+      const localOrigins = new Set<string>();
+      const addresses = new Map<string, string>();
+      for (const origin of origins) {
+        const { host: name, port } = new URL(origin);
+        addresses.set(name, origin);
+        if (!port) addresses.set(name + ':443', origin);
+      }
+      const push = ctx.get('push');
+      const devices = openDevices(home, origins, push);
+      // Coalesce activity writes across a page load. Pairing and revocation persist synchronously.
+      const timer = setInterval(() => {
+        try { devices.flush(); } catch (error) { log('entry', 'Cannot save device activity', error); }
+      }, 60_000);
+      timer.unref();
+      ctx.effect(() => { clearInterval(timer); devices.flush(); });
 
       const match = (method: string, path: string) => {
         const segments = path.split('/').filter(Boolean);
@@ -408,9 +463,10 @@ export function entryPlugin(home: Home): Plugin {
         return undefined;
       };
 
-      const serveStatic = (path: string, res: ServerResponse, raw: IncomingMessage): boolean => {
+      const serveStatic = (path: string, res: ServerResponse, raw: IncomingMessage, shellOnly: boolean): boolean => {
         for (const mount of [...mounts].sort((a, b) => b.prefix.length - a.prefix.length)) {
           if (!path.startsWith(mount.prefix)) continue;
+          if (shellOnly && (!mount.shell || mount.prefix !== '/' || mount.userContent)) return false;
           const suffix = path.slice(mount.prefix.length);
           const target = typeof mount.source === 'string' ? { dir: mount.source, path: suffix } : mount.source(suffix);
           if (!target) continue;
@@ -444,40 +500,51 @@ export function entryPlugin(home: Home): Plugin {
         return false;
       };
 
-      // Who the host is, as a browser names it: a request has to be meant for one of these (not a name that only
-      // resolves here), and one that changes something has to come from a page of the host's own.
-      const own = new Set<string>();
-      let ownOrigins = new Set<string>();
-      server = createServer(async (raw, res) => {
-        if (!own.has(raw.headers.host ?? '')) return refuse(res, `这个宿主不叫 ${raw.headers.host ?? '（没有 Host）'}`);
-        const url = new URL(raw.url ?? '/', `http://${raw.headers.host}`);
-        // The same segments the routes are matched on: `//api/x` is an `/api/` request too.
+      const pair = ({ raw, body, res }: Request) => {
+        const origin = raw.headers.origin!;
+        if (check(object({ code: { type: 'string' }, name: { type: 'string' } }, ['code']), body)) {
+          throw new HttpError(400, '请填写配对码');
+        }
+        const name = body.name || raw.headers['user-agent']?.match(/\(([^;)]+)/)?.[1] || 'Browser';
+        if (!devices.pair(body.code, name, origin, res)) throw new HttpError(400, '配对码无效或已过期，请核对地址和配对码');
+        return { ok: true };
+      };
+      const handle = async (raw: IncomingMessage, res: ServerResponse) => {
+        const origin = addresses.get(raw.headers.host?.toLowerCase() ?? '');
+        if (!origin) return refuse(res, `这个宿主不叫 ${raw.headers.host ?? '（没有 Host）'}`);
+        const local = localRequest(raw, origin, localOrigins);
+        if (!local && /^Bearer\s/i.test(raw.headers.authorization ?? '')) return refuse(res, '成员令牌只限本机');
+        const url = URL.parse(raw.url ?? '/', 'http://localhost');
+        if (!url) return refuse(res, '无效地址');
         const api = url.pathname.split('/').find(Boolean) === 'api';
-        if (api && raw.method !== 'GET' && raw.method !== 'HEAD' && !ownOrigins.has(String(raw.headers.origin ?? ''))) {
+        if (api && raw.method !== 'GET' && raw.method !== 'HEAD' &&
+            !(local ? localOrigins.has(raw.headers.origin ?? '') : raw.headers.origin === origin)) {
           return refuse(res, '改动宿主的请求只收它自己的页面发来的（Origin 要是宿主自己的地址）');
         }
-        const found = match(raw.method ?? 'GET', url.pathname);
+        const deviceId = local ? undefined : devices.authenticate(raw.headers.cookie, origin, res);
+        const unpaired = !local && !deviceId;
+        let found;
+        try { found = match(raw.method ?? 'GET', url.pathname); }
+        catch { return refuse(res, '无效路径'); }
+        if (api || !local) res.setHeader('cache-control', 'no-store');
         const attributes = { method: raw.method ?? 'GET', route: found?.route.pattern ?? '(unmatched)',
           workload: found?.route.workload ?? 'unclassified', status: 0 };
         return ctx.runtime.span('http.server', attributes, async () => {
           try {
+            if (!found && raw.method === 'GET' && !api && serveStatic(url.pathname, res, raw, unpaired)) return;
+            if (unpaired && found?.route.handler !== pair) {
+              res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ error: '请先配对设备', pair: true }));
+              return;
+            }
             if (!found) {
-              if (raw.method === 'GET' && !api && serveStatic(url.pathname, res, raw)) return;
               res.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'not found' }));
               return;
             }
-            if (found.route.localPage && socket) {
-              // Whoever can open the socket file is on this machine; the page still has to be the host's own.
-              if (!ownOrigins.has(String(raw.headers.origin ?? ''))) return refuse(res, '只收本机同源控制台请求');
-            } else if (found.route.localPage) {
-              const peer = raw.socket.remoteAddress?.replace(/^::ffff:/, '');
-              const address = new URL(`http://${raw.headers.host}`);
-              if ((peer !== '::1' && !peer?.startsWith('127.')) || !['127.0.0.1', 'localhost', '[::1]'].includes(address.hostname) || raw.headers.origin !== address.origin) {
-                return refuse(res, '只收本机回环地址的同源控制台请求');
-              }
+            if (found.route.localPage && (!local || raw.headers.origin !== origin)) {
+              return refuse(res, '只收本机回环地址的同源控制台请求');
             }
             const body = raw.method === 'GET' || raw.method === 'DELETE' ? undefined : await readBody(raw, found.route.maxBody);
-            const result = await found.route.handler({ params: found.params, query: url.searchParams, body, raw, res });
+            const result = await found.route.handler({ params: found.params, query: url.searchParams, body, raw, res, deviceId });
             if (result === HANDLED) return;
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify(result ?? { ok: true }));
           } catch (error) {
@@ -491,38 +558,61 @@ export function entryPlugin(home: Home): Plugin {
             attributes.status = res.statusCode;
           }
         }, typeof raw.headers.traceparent === 'string' ? raw.headers.traceparent : undefined);
-      });
-      await new Promise<void>((resolve, reject) => {
-        // A taken port is the usual first-run stumble: name it and the way out.
-        server!.once('error', (error: NodeJS.ErrnoException) => {
-          if (error.code !== 'EADDRINUSE') return reject(error);
-          // Nothing is removed here: whoever chose the path (the desktop shell) clears what its own last run left.
-          if (socket) return reject(new Error(`${socket} already exists: another hostlet is running there, or a previous one left it. / ${socket} 已存在：另一个 hostlet 正在使用，或是上次没有清理。`, { cause: error }));
-          const env = join(home.root, '.env');
-          reject(new Error(`${host}:${port} is already in use (another hostlet may be running). Start on another port with HOSTLET_PORT=<port>, or set it in ${env}. / 端口 ${port} 已被占用（可能已有一个 hostlet 在运行）。用 HOSTLET_PORT=<端口> 换一个端口启动，或写进 ${env}。`, { cause: error }));
+      };
+
+      const listen = async (bind: string, requested: number) => {
+        const server = createServer(handle);
+        servers.push(server);
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', (error: NodeJS.ErrnoException) => {
+            if (error.code !== 'EADDRINUSE') return reject(error);
+            if (socket) return reject(new Error(`${socket} already exists: another hostlet is running there, or a previous one left it. / ${socket} 已存在：另一个 hostlet 正在使用，或是上次没有清理。`, { cause: error }));
+            const env = join(home.root, '.env');
+            reject(new Error(`${bind}:${requested} is already in use (another hostlet may be running). Start on another port with HOSTLET_PORT=<port>, or set it in ${env}. / 端口 ${requested} 已被占用（可能已有一个 hostlet 在运行）。用 HOSTLET_PORT=<端口> 换一个端口启动，或写进 ${env}。`, { cause: error }));
+          });
+          if (socket) server.listen({ path: socket }, resolve);
+          else server.listen(requested, bind, resolve);
         });
-        if (socket) server!.listen({ path: socket }, resolve);
-        else server!.listen(port, host, resolve);
-      });
+        return server.address();
+      };
       let url: string;
-      if (socket) {
-        // Requests over the socket name the host `app`, as the shell's `hostlet://app` pages do.
-        url = SOCKET_ORIGIN;
-        try { chmodSync(socket, 0o600); }
-        catch (error) {
-          await new Promise<void>((resolve) => server!.close(() => resolve()));
-          throw error;
+      try {
+        const address = await listen(host, port);
+        if (socket) {
+          chmodSync(socket, 0o600);
+          url = SOCKET_ORIGIN;
+          addresses.set(SOCKET_HOST, url);
+          localOrigins.add(url);
+        } else {
+          if (!address || typeof address === 'string') throw new Error('Missing TCP address');
+          const { port: listening, address: ip } = address;
+          const everywhere = ip === '0.0.0.0' || ip === '::';
+          // Keep a local console and the member tools reachable even on a single named interface.
+          if (!everywhere && ip !== '127.0.0.1' && ip !== '::1') await listen('127.0.0.1', listening);
+          const add = (name: string, local: boolean) => {
+            const { origin, host: key } = new URL(`http://${authority(name)}:${listening}`);
+            if (addresses.has(key) && addresses.get(key) !== origin) throw new Error(`HOSTLET_ORIGINS 与监听地址冲突：${key}`);
+            addresses.set(key, origin);
+            if (listening === 80) addresses.set(key + ':80', origin);
+            if (local) localOrigins.add(origin);
+            else if (!localOrigins.has(origin)) origins.add(origin);
+          };
+          for (const name of LOCAL_NAMES) add(name, true);
+          const localName = ip === '::' || ip === '::1' ? '[::1]' : '127.0.0.1';
+          url = addresses.get(`${localName}:${listening}`)!;
+          if (everywhere) {
+            add(hostname(), false);
+            for (const list of Object.values(networkInterfaces())) for (const iface of list ?? []) {
+              if (!iface.internal && (iface.family === 'IPv4' || (ip === '::' && !iface.scopeid))) add(iface.address, false);
+            }
+          } else if (!loopback(ip)) {
+            add(ip, false);
+            add(host, false);
+          }
         }
-        own.add(SOCKET_HOST);
-        ownOrigins = new Set([SOCKET_ORIGIN]);
-      } else {
-        const address = server.address();
-        const listening = typeof address === 'object' && address ? address.port : port;
-        url = `http://${host}:${listening}`;
-        const everywhere = host === '0.0.0.0' || host === '::';
-        const names = ['127.0.0.1', 'localhost', '[::1]', host, ...(everywhere ? [hostname(), ...Object.values(networkInterfaces()).flatMap((list) => (list ?? []).filter((a) => a.family === 'IPv4').map((a) => a.address))] : [])];
-        for (const name of names) for (const one of listening === 80 ? [name, `${name}:80`] : [`${name}:${listening}`]) own.add(one.toLowerCase());
-        ownOrigins = new Set([...own].map((one) => `http://${one}`));
+      } catch (error) {
+        for (const server of servers) if (server.listening) server.close();
+        throw error;
       }
 
       const groups = new Map<string, string>();
@@ -831,10 +921,10 @@ export function entryPlugin(home: Home): Plugin {
         table.set(op.name, op);
         if (owner) opOwners.set(op.name, owner);
         const [method, pattern] = op.http;
-        const undo = route(method, pattern, async ({ params, query, body }) => {
+        const undo = route(method, pattern, async ({ params, query, body, deviceId }) => {
           try {
             const args = httpArgs(op.input, params, query, body);
-            return await invoke(op.name, memberArgs(op.input, args, (ref) => ctx.get('members').resolve(ref)?.id ?? ref));
+            return await invoke(op.name, memberArgs(op.input, args, (ref) => ctx.get('members').resolve(ref)?.id ?? ref), deviceId ? { deviceId } : {});
           } catch (error) {
             if (op.errorSuffix) {
               const status = error instanceof HttpError ? error.status : 500;
@@ -960,17 +1050,20 @@ export function entryPlugin(home: Home): Plugin {
         }),
       }, { plugin: 'entry', core: true }));
       const { version } = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version: string };
-      const push = ctx.get('push');
-      route('GET', '/api/events', ({ res }) => {
-        push.connect(res);
+      devices.register(entry);
+      route('POST', '/api/pair', pair, { maxBody: 2048 });
+      route('GET', '/api/events', ({ res, deviceId }) => {
+        push.connect(res, deviceId);
         return HANDLED;
       });
       route('GET', '/api/openapi.json', () => openapi([...groups].map(([name, about]) => ({ name, about })), [...table.values()], { title: 'hostlet', version }));
       log('entry', `listening on ${url}`);
     },
     async stop() {
-      server?.closeAllConnections();
-      await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
+      await Promise.all(servers.splice(0).map(server => new Promise<void>(resolve => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      })));
     },
   };
 }
