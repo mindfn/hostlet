@@ -268,7 +268,7 @@ export default function (ui) {
     topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
     dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
     preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
-    filesLast: '', compare: '', compareBack: [], side: 'left', sync: false, syncOffset: 0, mediaTimes: {},
+    filesLast: '', compare: '', compareBack: [], side: 'left', sync: false, syncOffset: 0,
   };
 
   function resetTopic(topicId) {
@@ -492,10 +492,12 @@ export default function (ui) {
     return p != null && ui.hasView('file:' + p) ? fileModel(p, topic) : null;
   };
 
-  /* Files shows one document, or two side by side. Opening replaces the side last used. */
+  /* Files shows one document, or two side by side. Opening replaces the side last used.
+     The two sides always hold different originals, and a right side never stands without a left one. */
   function filePanes() {
     const topic = filesState.topic;
     if (!filesState.compare) return { file: fileModel(filesState.filesPick, topic, filesState.filesBack.length > 0) };
+    if (filesState.sync && filesState.sync.join() !== sideFrameKeys().join()) stopSync();
     const media = function (p) {
       const actions = filesState.files[p]?.capabilities?.actions || [];
       return ['play', 'pause', 'goto'].every(function (action) { return actions.includes(action); });
@@ -506,13 +508,17 @@ export default function (ui) {
       compare: fileModel(filesState.compare, topic, filesState.compareBack.length > 0, { side: 'right' }),
     };
   }
+  /* A tree path and a resource address can name the same original. */
+  function originalOf(key) {
+    if (!key || key.startsWith('res:')) return key;
+    const listed = filesState.dirs[treeParent(key)];
+    return filesState.files[key]?.resource || (Array.isArray(listed) && listed.find(function (e) { return e.path === key; })?.resource) || key;
+  }
+  function sameOriginal(a, b) { return !!a && !!b && originalOf(a) === originalOf(b); }
   function slotOf(side) {
     return side === 'right' ? { pick: filesState.compare, back: filesState.compareBack } : { pick: filesState.filesPick, back: filesState.filesBack };
   }
-  function stopSync() {
-    filesState.sync = false;
-    filesState.mediaTimes = {};
-  }
+  function stopSync() { filesState.sync = false; }
   function closeCompare() {
     filesState.compare = '';
     filesState.compareBack = [];
@@ -520,6 +526,8 @@ export default function (ui) {
     stopSync();
   }
   function showOn(side, p, back) {
+    const other = slotOf(side === 'right' ? 'left' : 'right').pick;
+    back = back.filter(function (key) { return !sameOriginal(key, other) && !sameOriginal(key, p); });
     if (side === 'right') {
       filesState.compare = p;
       filesState.compareBack = back;
@@ -528,14 +536,23 @@ export default function (ui) {
       setFilesPick(p);
     }
     filesState.side = side;
+    settleSides();
+  }
+  function settleSides() {
+    if (!filesState.compare) return;
+    if (!filesState.filesPick) {
+      const { compare, compareBack } = filesState;
+      closeCompare();
+      showOn('left', compare, compareBack);
+    } else if (sameOriginal(filesState.filesPick, filesState.compare)) closeCompare();
   }
 
   function pickFile(p, follow, side = filesState.compare ? filesState.side : 'left') {
     const { pick, back } = slotOf(side), other = slotOf(side === 'right' ? 'left' : 'right').pick;
-    if (p === other) filesState.side = side === 'right' ? 'left' : 'right';
+    if (sameOriginal(p, other)) filesState.side = side === 'right' ? 'left' : 'right';
     else if (p !== pick) {
-      if (filesState.compare) stopSync();
-      showOn(side, p, follow ? (pick ? back.concat(pick) : back) : []);
+      stopSync();
+      showOn(side, p, follow && pick ? back.concat(pick) : follow ? back : []);
     }
     filesState.filesCleared = false;
     ui.render();
@@ -565,40 +582,57 @@ export default function (ui) {
   actions.hlFileBack = function (d) {
     fileOpenTurn++;
     cancelPreviewLocation();
-    const side = d?.side === 'right' ? 'right' : 'left', back = slotOf(side).back.slice();
-    if (filesState.compare) stopSync();
+    const side = d?.side === 'right' ? 'right' : 'left', other = slotOf(side === 'right' ? 'left' : 'right').pick;
+    const back = slotOf(side).back.filter(function (key) { return !sameOriginal(key, other); });
+    if (!back.length) return;
+    stopSync();
     showOn(side, back.pop(), back);
     ui.render();
   };
   actions.hlFileCompareClose = function (d) {
     fileOpenTurn++;
-    if (d.side === 'left') showOn('left', filesState.compare, filesState.compareBack);
-    closeCompare();
+    if (d.side === 'left') setFilesPick('');
+    else closeCompare();
+    settleSides();
     ui.render();
   };
+  /* Sync starts from where both media actually are, asked fresh from each viewer. */
+  let mediaAsk = 0;
+  const mediaReports = new Map();
   actions.hlFileSync = function () {
-    filesState.sync = !filesState.sync;
-    if (filesState.sync) {
-      const times = filesState.mediaTimes;
-      filesState.syncOffset = (times.right ?? 0) - (times.left ?? 0);
+    if (filesState.sync) { stopSync(); ui.render(); return; }
+    const ask = ++mediaAsk, frames = sideFrameKeys();
+    const report = function (side) {
+      return new Promise(function (resolve) {
+        mediaReports.set(side, resolve);
+        mediaControl(side, { report: ask });
+      });
+    };
+    return Promise.all([report('left'), report('right')]).then(function ([left, right]) {
+      if (ask !== mediaAsk || frames.join() !== sideFrameKeys().join()) return;
+      filesState.syncOffset = right - left;
+      filesState.sync = frames;
       mediaControl('right', { muted: true });
-    }
-    ui.render();
+      ui.render();
+    });
   };
   /* Beside the file being read, or the one just closed when Files is too narrow to show the tree beside it. */
   function openCompare(p) {
     const left = filesState.filesPick || filesState.filesLast;
-    if (!left || left === p) return pickFile(p, false, 'left');
-    if (left !== filesState.filesPick) showOn('left', left, []);
+    if (!left || sameOriginal(left, p)) return pickFile(left || p, false, 'left');
     fileOpenTurn++;
     cancelPreviewLocation();
     stopSync();
+    if (left !== filesState.filesPick) showOn('left', left, []);
     showOn('right', p, []);
     fileRead(p, false);
     ui.render();
   }
 
-  /* Which side a document belongs to: the side of the frame it runs in, or of the element just used. */
+  /* Which side is in use: the side of the element or frame just used, or of the viewer that sent a link. */
+  function sideFrameKeys() {
+    return ['left', 'right'].map(function (side) { return fileFrameKey(slotOf(side).pick, filesState.topic); });
+  }
   function sideFrame(side) {
     const pick = slotOf(side).pick;
     return pick && document.querySelector('iframe[data-frame-key="' + CSS.escape(fileFrameKey(pick, filesState.topic)) + '"]');
@@ -609,8 +643,11 @@ export default function (ui) {
   function useSide(element) {
     const section = filesState.compare && element?.closest?.('.vw-split-compare > section');
     if (section) filesState.side = section.previousElementSibling ? 'right' : 'left';
+    return !!section;
   }
-  document.addEventListener('pointerdown', function (event) { useSide(event.target); }, { capture: true, signal: ui.signal });
+  document.addEventListener('pointerdown', function (event) {
+    if (!useSide(event.target)) useSide(document.activeElement);
+  }, { capture: true, signal: ui.signal });
   window.addEventListener('blur', function () {
     setTimeout(function () { useSide(document.activeElement); });
   }, { signal: ui.signal });
@@ -621,10 +658,14 @@ export default function (ui) {
   }
   window.addEventListener('message', function (event) {
     const data = event.data;
-    if (event.origin !== location.origin || data?.channel !== 'hostlet-frame/v1' || data.type !== 'media.changed' || !filesState.compare) return;
+    if (event.origin !== location.origin || data?.channel !== 'hostlet-frame/v1' || !filesState.compare) return;
     const side = sideOfWindow(event.source);
     if (!side) return;
-    filesState.mediaTimes[side] = data.time;
+    if (data.type !== 'media.changed') { filesState.side = side; return; }
+    if (data.event === 'report') {
+      if (data.report === mediaAsk) mediaReports.get(side)?.(data.time);
+      return;
+    }
     if (!filesState.sync) return;
     const offset = side === 'left' ? filesState.syncOffset : -filesState.syncOffset;
     mediaControl(side === 'left' ? 'right' : 'left', { event: data.event, time: Math.max(0, data.time + offset) });
@@ -760,6 +801,7 @@ export default function (ui) {
         ui.store.set(lastFileKey(current.id), nextPick);
       } else setFilesPick(nextPick);
     }
+    settleSides();
     const panelOpen = ui.panel.isOpen();
     for (const tab of ui.panel.tabs().filter(function (k) { return k.startsWith('file:'); })) {
       const next = relocate(tab.slice(5));

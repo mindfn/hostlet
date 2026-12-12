@@ -3214,19 +3214,20 @@ test('Files shows a second document side by side, opens into the side last used 
     const media = { capabilities: { actions: ['open', 'goto', 'play', 'pause'] }, kind: 'viewer', viewer: '/works/view.html' };
     const windowListeners = {}, sent = [], frames = {};
     window.addEventListener = (type, listener) => (windowListeners[type] ||= []).push(listener);
-    for (const side of ['a', 'b']) frames[side] = { contentWindow: { postMessage: (message) => sent.push([side, message]) } };
-    document.querySelector = (selector) => frames[['a', 'b'].find((side) => selector.replace(/[^a-z0-9]/gi, '').includes('artifacts' + side + 'mp4'))] || null;
-    const changed = (side, event, time) => windowListeners.message.forEach((listener) => listener({ origin: location.origin,
-      source: frames[side].contentWindow, data: { channel: 'hostlet-frame/v1', type: 'media.changed', event, time } }));
+    for (const side of ['a', 'b', 'c']) frames[side] = { contentWindow: { postMessage: (message) => sent.push([side, message]) } };
+    document.querySelector = (selector) => frames[['a', 'b', 'c'].find((side) => selector.replace(/[^a-z0-9]/gi, '').includes('artifacts' + side + 'mp4'))] || null;
+    const post = (side, data) => windowListeners.message.forEach((listener) => listener({ origin: location.origin,
+      source: frames[side].contentWindow, data: { channel: 'hostlet-frame/v1', ...data } }));
+    const changed = (side, event, time, report) => post(side, { type: 'media.changed', event, time, report });
+    const entry = (name) => ({ name, path: 'artifacts/' + name, dir: false, resource: 'res:topic/top_here/artifacts/' + name });
     hlFetch = async (_method, url) => {
       if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
-      if (url.includes('/files?')) return [
-        { name: 'a.mp4', path: 'artifacts/a.mp4', dir: false }, { name: 'b.mp4', path: 'artifacts/b.mp4', dir: false },
-        { name: 'c.md', path: 'artifacts/c.md', dir: false },
-      ];
+      if (url.includes('/files?')) return ['a.mp4', 'b.mp4', 'c.mp4', 'd.md'].map(entry);
       if (url.includes('/file?')) {
-        const path = new URLSearchParams(url.split('?')[1]).get('path');
-        return path.endsWith('.mp4') ? { ...media, path, resource: 'res:topic/top_here/' + path } : { path, kind: 'text', text: '# C', renderer: 'markdown' };
+        const query = new URLSearchParams(url.split('?')[1]);
+        const path = query.get('path') || query.get('resource').replace('res:topic/top_here/', '');
+        const resource = 'res:topic/top_here/' + path;
+        return path.endsWith('.mp4') ? { ...media, path, resource } : { path, resource, kind: 'text', text: '# D', renderer: 'markdown' };
       }
       return [];
     };
@@ -3234,33 +3235,60 @@ test('Files shows a second document side by side, opens into the side last used 
   mountConsolePlugin(nav, 'works');
   const state = (expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
   const files = "VM['plugin:works/hlFiles']()";
+  const sides = () => state(`[${files}.file?.key, ${files}.compare?.key]`);
   nav.run(`S.route = 'chat'; S.panel = 'chat'; A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true }); ${files};`);
   await flushConsolePromises();
   nav.run(`${files}; A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/a.mp4' })`);
   assert.equal(nav.run(`${files}.comparing`), false, 'the file already on the left does not open twice');
   nav.run(`A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' })`);
   await flushConsolePromises();
-  assert.deepEqual(state(`[${files}.comparing, ${files}.file.key, ${files}.compare.key, ${files}.file.canSync, ${files}.compare.canClose]`),
+  assert.deepEqual(state(`[${files}.comparing, ${files}.file?.key, ${files}.compare?.key, ${files}.file.canSync, ${files}.compare.canClose]`),
     [true, '0:artifacts/a.mp4', '0:artifacts/b.mp4', true, true]);
 
-  await nav.run("A.fileOpen({ v: './artifacts/c.md' })");
-  assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.compare.canGoBack, ${files}.file.canSync, opened]`),
-    ['0:artifacts/a.mp4', '0:artifacts/c.md', true, false, []], 'a link replaces the side last used and keeps its way back');
-  nav.run("A['plugin:works/hlFileBack']({ side: 'right' })");
-  assert.equal(nav.run(`${files}.compare.key`), '0:artifacts/b.mp4');
+  await nav.run("A['plugin:works/hlFileOpen']({ p: 'res:topic/top_here/artifacts/a.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/b.mp4'], 'a resource address names the same original as its tree path');
 
-  nav.run("changed('b', 'pause', 12); A['plugin:works/hlFileSync'](); changed('a', 'play', 3)");
-  assert.deepEqual(state('sent.map(([side, m]) => [side, m.type, m.resource, m.event, m.time, m.muted])'), [
-    ['b', 'media.control', 'res:topic/top_here/artifacts/b.mp4', null, null, true],
-    ['b', 'media.control', 'res:topic/top_here/artifacts/b.mp4', 'play', 15, null],
-  ], 'turning sync on mutes the right side, then the right follows with the offset it had');
+  nav.run("post('a', { type: 'nav.open', href: '#chat-top_here' })");
+  await nav.run("A.fileOpen({ v: './artifacts/d.md' })");
+  assert.deepEqual(sides(), ['0:artifacts/d.md', '0:artifacts/b.mp4'], 'a link replaces the side whose viewer sent it');
+  nav.run("post('b', { type: 'nav.open', href: '#chat-top_here' })");
+  await nav.run("A.fileOpen({ v: './artifacts/c.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/d.md', '0:artifacts/c.mp4']);
+  nav.run(`A['plugin:works/hlFileBack']({ side: 'left' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/b.mp4', here: true }); A['plugin:works/hlFileBack']({ side: 'right' })`);
+  assert.deepEqual(sides(), ['0:artifacts/b.mp4', '0:artifacts/c.mp4'], 'going back skips the original already shown on the other side');
+  nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/c.mp4']);
 
+  nav.run("changed('a', 'pause', 2); changed('c', 'pause', 12); A['plugin:works/hlFileSync']()");
+  assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.type, m.report])"), [['a', 'media.control', 1], ['c', 'media.control', 1]]);
+  nav.run("changed('a', 'report', 2, 1); changed('c', 'report', 12, 1)");
+  await flushConsolePromises();
+  nav.run("changed('a', 'goto', 5)");
+  assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.resource, m.event, m.time, m.muted])"), [
+    ['c', 'res:topic/top_here/artifacts/c.mp4', null, null, true],
+    ['c', 'res:topic/top_here/artifacts/c.mp4', 'goto', 15, null],
+  ], 'sync mutes the right side, then the right follows with the offset both sides had');
+  nav.run("A['plugin:works/hlFileSync'](); A['plugin:works/hlFileSync'](); changed('a', 'report', 5, 2); changed('c', 'report', 15, 2)");
+  await flushConsolePromises();
+  nav.run("sent.splice(0); changed('a', 'goto', 6)");
+  assert.deepEqual(state("sent.map(([side, m]) => [side, m.event, m.time])"), [['c', 'goto', 16]], 'turning sync off and on asks both sides where they are again');
+  nav.run("A['plugin:works/hlFileReload']({ p: '0:artifacts/c.mp4' })");
+  assert.equal(state(`${files}.file.syncLabel`), '同步播放', 'a rebuilt viewer leaves sync');
+
+  nav.run(`S.route = 'chat'; const changedListener = PLUG_INDEX.get('works').events.find(([event]) => event === 'resource.changed')[1];
+    changedListener({ data: JSON.stringify({ kind: 'deleted', topicId: 'top_here', resource: 'res:topic/top_here/artifacts/a.mp4', entry: { path: '/t/artifacts/a.mp4' } }) })`);
+  assert.deepEqual(state(`[${files}.picked, ${files}.comparing, ${files}.file?.key]`), [true, false, '0:artifacts/c.mp4'], 'deleting the left original moves the right file over');
+  nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md', here: true })");
+  assert.equal(nav.run(`${files}.file?.key`), '0:artifacts/d.md', 'after a side goes away, the tree opens into the one that is left');
+  nav.run(files);
+  await flushConsolePromises();
+  nav.run(`${files}; A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/c.mp4' })`);
+  assert.deepEqual(sides(), ['0:artifacts/d.md', '0:artifacts/c.mp4']);
   nav.run("A['plugin:works/hlFileCompareClose']({ side: 'left' })");
-  assert.deepEqual(state(`[${files}.comparing, ${files}.file.key]`), [false, '0:artifacts/b.mp4'], 'closing the left keeps the right file');
+  assert.deepEqual(state(`[${files}.comparing, ${files}.file?.key]`), [false, '0:artifacts/c.mp4'], 'closing the left keeps the right file');
 
-  nav.run("A['plugin:works/hlFilePickClose'](); A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/c.md' })");
-  assert.deepEqual(state(`[${files}.comparing, ${files}.file.key, ${files}.compare.key]`), [true, '0:artifacts/b.mp4', '0:artifacts/c.md'],
-    'when narrow Files went back to the tree, the file just closed comes back on the left');
+  nav.run("A['plugin:works/hlFilePickClose'](); A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' })");
+  assert.deepEqual(sides(), ['0:artifacts/c.mp4', '0:artifacts/b.mp4'], 'when narrow Files went back to the tree, the file just closed comes back on the left');
 });
 
 test('file links and work rows follow Files and can return to the previous document', async () => {
