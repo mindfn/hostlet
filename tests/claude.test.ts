@@ -128,6 +128,9 @@ test('a Claude process is given the topic\'s referenced directories and the host
   assert.equal(args[args.indexOf('--resume') + 1], 's-1', 'a continued session is started the same way');
   assert.equal(JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.github.url, 'https://example.test/mcp');
 
+  const owned = claudeArgs({ cwd: '/work', sessionId: '', options: { allowedCommands: [' Bash(HOSTLET_REVIEW_TOKEN=* scripts/merge-loop.sh --apply *) ', '', 7] }, mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp' }] });
+  assert.deepEqual(owned.slice(owned.indexOf('--allowedTools') + 1, owned.indexOf('--allowedTools') + 3),
+    ['mcp__hostlet', 'Bash(HOSTLET_REVIEW_TOKEN=* scripts/merge-loop.sh --apply *)'], 'the owner\'s rules join the host\'s own servers, trimmed');
   const bare = claudeArgs({ cwd: '/work', sessionId: '', options: {}, mcpServers: [] });
   assert.ok(!bare.includes('--add-dir') && !bare.includes('--allowedTools') && !bare.includes('--resume'));
   assert.ok(!bare.includes('--system-prompt-snapshot'), 'without a host opening the CLI keeps its own prompt as recorded');
