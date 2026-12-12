@@ -1,17 +1,14 @@
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { upstreamStatus } from '@hostlet/adapter-kit';
-import type { WatchedFailure } from '@hostlet/adapter-kit';
-import type { Adapter, Instance, InstanceContext, InstanceEvent, TurnFailure } from 'hostlet/sdk';
+import type { Adapter, Instance, InstanceContext, InstanceEvent } from 'hostlet/sdk';
 
 const executorReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (agent executor error: .+|failed to construct executor(?:: .+)?)$/;
 const oauthReady = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ server_oauth\.go:\d+\] OAuth: authenticated successfully\b/m;
-const experimentsReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] Failed to poll ListExperiments: ([^\r\n]+)/gm;
-const experimentsRequest = /^Post "https?:\/\/[^"\r\n]+\/v1internal:listExperiments(?:\?[^"\r\n]*)?": (.+)$/;
-const transportFailure = /^(?:unexpected )?EOF\b|\b(?:i\/o timeout|TLS handshake timeout|context deadline exceeded|connection (?:refused|reset|timed out)|no such host)\b/i;
+const experimentsReport = /^E\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ errorreport\.go:\d+\] (Failed to poll ListExperiments: (.+))$/gm;
+const experimentsRequest = /^Post "https?:\/\/[^"\r\n]+\/v1internal:listExperiments(?:\?[^"\r\n]*)?": /;
+const experimentsServerStatus = /^(?:[A-Z_]+ \(code 5\d\d\)|HTTP 5\d\d)(?:[: ]|$)/;
 const unrecoverableModelState = /^failed to construct executor: (?:plan model not specified\b|unknown model key\b)/;
-const transportError = /^agent executor error:(?: generating and executing:)? transport error \(([^,)]+),\s*HTTP (\d{3})\):/;
 const dataDirectory = /^I\d{4} \d\d:\d\d:\d\d\.\d+ +\d+ launcher\.go:\d+\] ACP app data directory: (.+) \(cliDir=.*\)$/;
 const sessionUuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const errorMessageStep = 17;
@@ -57,19 +54,17 @@ function readLogTail(path: string, offset: number): string {
   }
 }
 
-/** After OAuth, a failed feature fetch can leave a resumed session with MCP servers but no model tools. */
-export function agyExperimentsUnavailable(privateLog: string): boolean {
+/** Only the instance's own post-login discovery request can justify restarting before the first prompt. */
+export function agyExperimentsFailure(privateLog: string): string | undefined {
   const log = readLogTail(privateLog, 0);
   const auth = oauthReady.exec(log);
-  if (!auth) return false;
+  if (!auth) return;
   const afterAuth = log.slice(auth.index + auth[0].length);
-  for (const match of afterAuth.matchAll(experimentsReport)) {
-    const report = match[1]!;
-    if (/\b(?:code|HTTP) 5\d\d\b/.test(report)) return true;
-    const transport = experimentsRequest.exec(report)?.[1];
-    if (transport && transportFailure.test(transport)) return true;
-  }
-  return false;
+  const report = [...afterAuth.matchAll(experimentsReport)].at(-1);
+  if (!report) return;
+  // Match the request or its explicit 5xx status, never the diagnostic text that follows.
+  const request = report[2]!;
+  if (experimentsRequest.test(request) || experimentsServerStatus.test(request)) return report[1];
 }
 
 function findSessionDatabase(log: string, sessionId: string): string | undefined {
@@ -106,17 +101,6 @@ function lastStep(file: string): Step | null | undefined {
 function loggedFailure(path: string, offset: number | undefined): string | undefined {
   if (offset === undefined) return;
   return readLogTail(path, offset).split(/\r?\n/).map((line) => executorReport.exec(line)?.[1]).findLast(Boolean);
-}
-
-export function classifyAgyFailure(report: string): TurnFailure | undefined {
-  if (/^failed to construct executor(?::|$)/.test(report)) return 'provider';
-  const transport = transportError.exec(report);
-  if (!transport) return;
-  const [, status, http] = transport;
-  if (status === 'Unauthenticated' || status === 'PermissionDenied' || status === 'ResourceExhausted') return 'account';
-  if (status === 'Unavailable' || status === 'Internal') return 'provider';
-  const fallback = upstreamStatus(Number(http));
-  return fallback === 'account' || fallback === 'provider' ? fallback : undefined;
 }
 
 /**
@@ -194,13 +178,10 @@ export function watchAgyFailure(log: string, privateLog: boolean) {
     const before = lastStep(file);
     if (before === undefined) return;
     const offset = privateLog ? logSize(log) : undefined;
-    return (): WatchedFailure | undefined => {
+    return (): string | undefined => {
       const after = lastStep(file);
       if (after?.step_type !== errorMessageStep || after.idx <= (before?.idx ?? -1)) return;
-      const report = loggedFailure(log, offset);
-      if (!report) return 'Gemini 本轮执行失败';
-      const failure = classifyAgyFailure(report);
-      return failure ? { error: report, failure } : report;
+      return loggedFailure(log, offset) ?? 'Gemini 本轮执行失败';
     };
   };
 }
