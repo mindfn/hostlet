@@ -660,6 +660,12 @@ export default function (ui) {
   function openCompare(p) {
     const left = filesState.filesPick || filesState.filesLast;
     if (!left || sameOriginal(left, p)) return pickFile(left || p, false, 'left');
+    /* Already on the right beside the same left: nothing changes, so a link stays. */
+    if (left === filesState.filesPick && sameOriginal(filesState.compare, p)) {
+      filesState.side = 'right';
+      ui.render();
+      return;
+    }
     fileOpenTurn++;
     cancelPreviewLocation();
     stopLink();

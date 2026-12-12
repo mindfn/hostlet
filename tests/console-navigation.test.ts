@@ -3390,6 +3390,8 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
   nav.run("changed('d.md', { event: 'scroll', scroll: 0.95 })");
   assert.deepEqual(state("sent.splice(0).map(([name, m]) => [name, m.scroll])"), [['e.md', 1]], 'the follower stops at the end');
   assert.equal(state(`${files}.file.linkLabel`), '取消联动');
+  nav.run(`A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/e.md' }); ${files}`);
+  assert.deepEqual(state(`[${files}.file.linkLabel, sent.length]`), ['取消联动', 0], 'opening the right file beside the same left again keeps the link');
 
   nav.run(`A['plugin:works/hlFileLink'](); changed('e.md', { event: 'ready', scroll: 0, viewer: 'v-e-reloaded' }); ${files}`);
   assert.deepEqual(state(`[${files}.file.linkLabel, sent.length]`), ['联动', 0], 'an unlinked pair stays unlinked when a viewer reloads');
