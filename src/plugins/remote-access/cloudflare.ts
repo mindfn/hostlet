@@ -6,18 +6,19 @@ import { checkZone, credentials, hostname, uuid } from './cloudflare-zone.ts';
 
 type Named = { kind: 'named'; id: string; hostname: string; needsDns: boolean };
 type Channel = Named | { kind: 'quick' };
-type State = { channel?: Channel; enabled: boolean };
-type Gateway = { listen(port: number): Promise<string>; publish(origin?: string): void; unlisten(): void };
+type State = { port?: number; channel?: Channel; enabled: boolean };
+type Gateway = { listen(port: number, beforeSwitch?: () => void): Promise<string>; publish(origin?: string): void; unlisten(): void };
 type Selection = { mode: string; hostname?: string };
 function action(result: { id?: string; needsDns: boolean }) {
   return !result.id ? 'create' : result.needsDns ? 'bind' : 'reuse';
 }
 
-export function cloudflare(home: Home, dir: string, gateway: Gateway, port: number, changed: () => void) {
+export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: () => void) {
   const stateFile = join(dir, 'channel.json');
   const config = join(dir, 'ingress.yml');
   const empty = join(dir, 'empty.yml');
   const state = readJson<State>(stateFile, { enabled: false });
+  const port = () => state.port ?? 4180;
   const persist = () => writeDocuments(home, [{ path: stateFile, value: state, mode: 0o600 }]);
   const args = (file: string) => ['tunnel', '--config', file, '--no-autoupdate'];
   let task: Child | undefined;
@@ -133,7 +134,7 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
       if (!await onPath('cloudflared')) throw new HttpError(409, '未找到 cloudflared，请先安装并加入 PATH');
       assertActive();
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const target = await gateway.listen(port);
+      const target = await gateway.listen(port(), assertActive);
       assertActive();
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
       // Restore from the known local credentials even when the management API is unavailable.
@@ -154,6 +155,32 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
     }
   }
 
+  async function configure(next: number) {
+    if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
+    if (next === port()) return;
+    const save = () => {
+      assertActive();
+      writeDocuments(home, [{ path: stateFile, value: { ...state, port: next }, mode: 0o600 }]);
+      state.port = next;
+    };
+    if (!running || !state.channel) { save(); changed(); return; }
+    busy = true;
+    try {
+      const target = await gateway.listen(next, save);
+      const previous = running;
+      running = undefined;
+      await previous?.stop();
+      assertActive();
+      launch(state.channel, target);
+      error = '';
+    } catch (cause) {
+      if (!running) gateway.unlisten();
+      error = cause instanceof Error && 'code' in cause && cause.code === 'EADDRINUSE'
+        ? '该网关端口已被占用，请换一个端口' : '未能切换网关端口，请检查通道状态';
+      throw new HttpError(409, error);
+    } finally { busy = false; changed(); }
+  }
+
   async function stop(unload = false) {
     if (!unload) {
       if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
@@ -169,8 +196,8 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, port: numb
     finally { busy = false; error = ''; if (!unload) changed(); }
   }
   return {
-    start, stop, check,
+    start, stop, check, configure,
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
-    status: () => ({ channel: state.channel, active: !!running, busy, error, port }),
+    status: () => ({ channel: state.channel, active: !!running, busy, error, port: port() }),
   };
 }

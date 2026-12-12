@@ -4837,7 +4837,7 @@ VM.hlExt = function () {
   if (installedSel) {
     const group = hlConfigGroup('plugin:' + installedSel.name);
     const page = PLUG_INDEX.get(installedSel.name)?.configAddress;
-    const manifest = page ? null : hlRegistrationGroup(group, 'manifest');
+    const manifest = hlRegistrationGroup(group, 'manifest');
     const hosted = hlRegistrationGroup(group, 'runtime');
     const catalogMatch = catalog.byId.get(installedSel.name) || null;
     const switchNpmPackage = installedSel.external && !installedSel.package && catalogMatch ? catalogMatch.package : '';

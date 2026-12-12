@@ -14,13 +14,48 @@
     {
      "type": "section",
      "title": "t:remote-access.service",
-     "blocks": [
+     "rows": [
       {
-       "type": "view",
-       "id": "config.group",
-       "data": {
-        "scope": "plugin:remote-access"
-       }
+       "kind": "field",
+       "id": "remote-port",
+       "label": "t:remote-access.port",
+       "control": [
+        {
+         "type": "input",
+         "num": true,
+         "id": "remote-port",
+         "value": "$.port",
+         "label": "t:remote-access.port",
+         "input": "plugin:remote-access/port",
+         "max": 5,
+         "disabled": "$.busy"
+        },
+        {
+         "type": "button",
+         "act": "plugin:remote-access/savePort",
+         "label": "t:remote-access.save",
+         "disabled": "$.saveDisabled"
+        }
+       ]
+      },
+      {
+       "label": "t:remote-access.key",
+       "help": "t:remote-access.keyHelp",
+       "ctls": [
+        {
+         "type": "button",
+         "act": "plugin:remote-access/setKey",
+         "label": "$.keyLabel",
+         "disabled": "$.busy"
+        },
+        {
+         "type": "button",
+         "act": "plugin:remote-access/clearKey",
+         "label": "t:remote-access.clear",
+         "disabled": "$.busy",
+         "when": "$.protected"
+        }
+       ]
       }
      ]
     },
@@ -239,6 +274,27 @@
     }
    ],
    "configPage": true
+  },
+  "remote.secret": {
+   "blocks": [
+    {
+     "type": "settings",
+     "rows": [
+      {
+       "kind": "field",
+       "label": "t:remote-access.key",
+       "control": {
+        "type": "input",
+        "id": "remote-key",
+        "value": "",
+        "secret": true,
+        "max": 512,
+        "label": "t:remote-access.key"
+       }
+      }
+     ]
+    }
+   ]
   }
  },
  "inserts": [
@@ -318,7 +374,19 @@
    "revoke": "吊销",
    "confirm": "吊销「{0}」的访问权限？",
    "disconnect": "这台设备会立即断开，之后须重新配对。",
-   "refresh": "刷新"
+   "refresh": "刷新",
+   "port": "网关端口",
+   "key": "接入口令（可选）",
+   "save": "保存",
+   "saved": "已保存",
+   "badPort": "请输入 1 到 65535 之间的整数。",
+   "changePort": "切换端口会重新连接隧道，当前配对码将失效。临时地址会改变。",
+   "set": "设置口令",
+   "modify": "更改口令",
+   "clear": "清除口令",
+   "keyHelp": "配对时需同时输入配对码和口令。使用设备凭据头的客户端每次请求都需提供口令。更改后当前配对码失效。",
+   "clearHint": "清除后只需输入配对码，当前配对码会失效。",
+   "emptyKey": "请输入接入口令。"
   },
   "en": {
    "title": "Remote access",
@@ -380,7 +448,19 @@
    "revoke": "Revoke",
    "confirm": "Revoke access for {0}?",
    "disconnect": "This device will disconnect and must pair again.",
-   "refresh": "Refresh"
+   "refresh": "Refresh",
+   "port": "Gateway port",
+   "key": "Access passphrase (optional)",
+   "save": "Save",
+   "saved": "Saved",
+   "badPort": "Enter a whole number from 1 to 65535.",
+   "changePort": "Switching ports reconnects the tunnel and cancels the current code. Quick tunnels will get a new address.",
+   "set": "Set passphrase",
+   "modify": "Change passphrase",
+   "clear": "Clear passphrase",
+   "keyHelp": "Pairing requires both the code and the passphrase. Clients using device headers must send the passphrase with each request. Changes cancel the current pairing code.",
+   "clearHint": "New devices will only need a pairing code. The current code will expire.",
+   "emptyKey": "Enter a passphrase."
   }
  }
 }

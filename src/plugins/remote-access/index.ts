@@ -1,9 +1,12 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, log, object, type CommandTerminal, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
+import { accessKey } from './access-key.ts';
 import { certificate } from './cloudflare-zone.ts';
 import { cloudflare } from './cloudflare.ts';
 import { createGateway } from './gateway.ts';
+
+const portField = { type: 'integer', minimum: 1, maximum: 65535 } as const;
 
 export default (home: Home, ext: ExternalPluginContext): Plugin => ({
   name: ext.id,
@@ -15,11 +18,11 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
     const entry = ctx.get('entry');
     const dir = home.path('data', ext.id);
     const changed = (pairingEnded?: string) => ctx.get('push').send('remote.changed', { pairingEnded });
-    const accessKey = () => ext.secrets.get('accessKey');
+    const key = accessKey(home, join(dir, 'access-key.json'));
     const gateway = createGateway(home, ext.dir, entry, {
-      accessKey, changed, deviceFile: join(dir, 'devices.json'),
+      key, changed, deviceFile: join(dir, 'devices.json'),
     });
-    const driver = cloudflare(home, dir, gateway, Number(ext.config.get('port') ?? 4180), changed);
+    const driver = cloudflare(home, dir, gateway, changed);
     const { devices } = gateway;
     let login: CommandTerminal | undefined;
     const flush = setInterval(() => {
@@ -31,18 +34,39 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       try { await Promise.all([login?.close(), driver.stop(true)]); }
       finally { await gateway.close(); }
     });
-    ctx.on('config.changed', ({ scope, key }) => {
-      if (scope !== 'plugin:' + ext.id) return;
-      if (key === 'port' || !key) ext.reload();
-      if (key === 'accessKey') { devices.cancel(); changed(); }
-    });
+    async function changeKey(value?: string) {
+      await key.update(value);
+      devices.cancel();
+      changed();
+    }
 
     ctx.effect(entry.group('remote', '远程接入通道'));
     ctx.effect(entry.group('devices', '远程设备与一次性配对码'));
     ctx.effect(entry.op({
       name: 'remote.status', about: '查看 Cloudflare 通道、入口和网关状态。',
       http: ['GET', '/api/remote'],
-      run: () => ({ ...driver.status(), origin: gateway.origin(), protected: !!accessKey() }),
+      run: () => ({ ...driver.status(), origin: gateway.origin(), protected: key.enabled() }),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.configure', about: '设置回环端口，已启动时切换网关和隧道并作废配对码。',
+      input: object({ port: portField }, ['port']),
+      http: ['PUT', '/api/remote/port'], localPage: true,
+      run({ port }) {
+        // entry.op validates the integer type. The plugin enforces its declared bounds.
+        if (port < portField.minimum || port > portField.maximum) throw new HttpError(400, '端口范围是 1–65535');
+        return driver.configure(port);
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.set_key', about: '设置或更换接入口令，作废进行中的配对码。',
+      input: object({ key: { type: 'string', secret: true, minLength: 1, maxLength: 512 } }, ['key']),
+      http: ['PUT', '/api/remote/key'], localPage: true,
+      run: ({ key }) => changeKey(key),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.clear_key', about: '清除接入口令，作废进行中的配对码。',
+      http: ['DELETE', '/api/remote/key'], localPage: true,
+      run: () => changeKey(),
     }));
     ctx.effect(entry.op({
       name: 'remote.check', about: '检查本机 cloudflared 和接入域名的授权、DNS 与本机隧道凭据。',

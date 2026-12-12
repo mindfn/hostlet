@@ -1,4 +1,4 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { HttpError, newId, readJson, writeDocuments, type Home } from 'hostlet/sdk';
 import { renderSVG } from './vendor/uqr.mjs';
@@ -6,8 +6,6 @@ import { renderSVG } from './vendor/uqr.mjs';
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const MAX_AGE = 90 * 24 * 60 * 60;
 const digest = (input: string) => createHash('sha256').update(input).digest();
-export const matchesKey = (expected: string | undefined, supplied: string) =>
-  !expected || timingSafeEqual(digest(expected), digest(supplied));
 
 interface Device {
   id: string;
@@ -53,11 +51,15 @@ export function openDevices(home: Home, file: string, changed: (ended?: string) 
       pending = { id: newId('pair'), code, origin, expiresAt, remaining: 5 };
       return { id: pending.id, code, url, expiresAt, qr };
     },
-    pair(origin: string, code: string, name: string, extraValid: boolean) {
+    async pair(origin: string, code: string, name: string, verify: () => Promise<boolean>) {
+      const attempt = pending;
+      if (!attempt || attempt.origin !== origin || Date.now() >= attempt.expiresAt) return;
+      const valid = code.trim().toUpperCase() === attempt.code && await verify();
       const now = Date.now();
-      if (!pending || pending.origin !== origin || now >= pending.expiresAt) return;
-      if (!extraValid || code.trim().toUpperCase() !== pending.code) {
-        if (--pending.remaining === 0) cancel();
+      // A new code, a settings change or another redemption may have intervened during scrypt.
+      if (attempt !== pending || now >= attempt.expiresAt) return;
+      if (!valid) {
+        if (--attempt.remaining === 0) cancel();
         return;
       }
       const token = randomBytes(32).toString('base64url');

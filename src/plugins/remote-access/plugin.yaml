@@ -1,23 +1,2 @@
 pluginId: remote-access
 console: console/
-configuration:
-  - key: port
-    kind: number
-    label:
-      default: 网关端口
-      translations:
-        en: Gateway port
-    default: 4180
-    minimum: 1
-    maximum: 65535
-    integer: true
-  - key: accessKey
-    kind: secret
-    label:
-      default: 接入口令或密钥（可选）
-      translations:
-        en: Optional access passphrase or key
-    description:
-      default: 设置后，配对时还须输入口令。使用设备凭据头的客户端每次请求还须带接入密钥。
-      translations:
-        en: Require this in addition to the pairing code. Clients using the device header must also send it on each request.

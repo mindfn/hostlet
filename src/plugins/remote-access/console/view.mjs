@@ -2,6 +2,7 @@ export default function (ui) {
   const t = ui.t;
   let status, list, pairing, visible = false, working = false;
   let expiry, poll, revision = 0;
+  let portDraft;
   let domain, checked, checking = false, attempt = 0;
   function resetCheck() {
     attempt++;
@@ -21,6 +22,7 @@ export default function (ui) {
       const [next, devices] = await Promise.all([ui.request('GET', '/api/remote'), ui.request('GET', '/api/devices')]);
       if (reading !== revision || ui.signal.aborted) return;
       if (next.origin !== status?.origin || (list && devices.devices.some(d => !list.devices.some(old => old.id === d.id)))) clearPair();
+      if (next.port !== status?.port) portDraft = undefined;
       if (domain == null) domain = next.channel?.hostname || '';
       if (next.active) resetCheck();
       status = next;
@@ -48,6 +50,8 @@ export default function (ui) {
         { v: 'server', label: t('server'), why: t('later') },
       ],
       busy, active, canCheck, domain, ready, login,
+      port: portDraft ?? status?.port, saveDisabled: busy || portDraft == null || String(status?.port) === portDraft,
+      protected: status?.protected, keyLabel: t(status?.protected ? 'modify' : 'set'),
       loginLabel: t(checked?.status === 'authorize' ? 'grant' : 'signIn'),
       startLabel: t(checked?.mode === 'create' ? 'create' : 'reuse'),
       hint: checking ? t('checking') : hint && t(hint),
@@ -108,6 +112,32 @@ export default function (ui) {
     } };
     ui.dialog({ title, layout: 'viewport', commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
   }
+  async function configure(method, path, body) {
+    if (working) return;
+    working = true;
+    ui.drawSoon();
+    try {
+      await ui.request(method, '/api/remote/' + path, body);
+      if (path === 'port') portDraft = undefined;
+      clearPair();
+      ui.toast(t('saved'));
+    } finally { working = false; await refresh(); }
+  }
+  function savePort() {
+    if (!/^\d+$/.test(portDraft || '')) throw new Error(t('badPort'));
+    const port = Number(portDraft);
+    const on = () => configure('PUT', 'port', { port });
+    if (!status?.active) return on();
+    ui.dialog({ title: t('port'), text: t('changePort'), ok: t('save'), on });
+  }
+  function setKey() {
+    ui.dialog({ title: t(status?.protected ? 'modify' : 'set'), text: t('keyHelp'), ok: t('save'),
+      body: { type: 'view', id: 'remote.secret' }, on() {
+        const key = ui.val('remote-key');
+        if (!key.trim()) throw new Error(t('emptyKey'));
+        return configure('PUT', 'key', { key });
+      } });
+  }
   async function pair() {
     if (working) return;
     working = true;
@@ -131,7 +161,7 @@ export default function (ui) {
   function leave() {
     revision++;
     resetCheck();
-    domain = undefined;
+    domain = portDraft = undefined;
     clearTimeout(poll);
     clearPair();
     list = status = null;
@@ -139,13 +169,15 @@ export default function (ui) {
   return {
     models: { main },
     inputs: {
+      port(e) { portDraft = e.target.value; ui.drawSoon(); },
       domain(e) {
         domain = e.target.value;
         if (checked || checking) { resetCheck(); ui.drawSoon(); }
       },
     },
     actions: {
-      login, refresh, pair, revoke, check, start,
+      login, refresh, pair, revoke, check, start, savePort, setKey,
+      clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
       method: refresh,
       quick: () => ui.dialog({ title: t('quick'), text: t('quickHint'), ok: t('start'), on: () => channel('start', { mode: 'quick' }) }),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),

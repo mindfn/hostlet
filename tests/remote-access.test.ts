@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { statSync, existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
-import { testDirectory, testHost, writePluginSettings } from './helpers.ts';
+import { testDirectory, testHost } from './helpers.ts';
 
 const remote = 'https://pair.test';
 const uuid = '22222222-3333-4444-8555-666666666666';
@@ -63,7 +64,8 @@ else {
   assert.ok(address && typeof address !== 'string');
   const port = address.port;
   await new Promise<void>(resolve => server.close(() => resolve()));
-  writePluginSettings(home, 'remote-access', { port });
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'channel.json'), JSON.stringify({ port, enabled: false }));
   return { home, dir, cf, api, bin, url: 'http://127.0.0.1:' + port };
 }
 
@@ -223,11 +225,26 @@ test('revocation ends only the selected device streams and persists', integratio
 });
 
 test('the optional key supplements pairing and native device credentials', integration, async t => {
-  const { f, local, phone, url } = await started(t);
+  const { f, local, phone, url, dir } = await started(t);
   t.after(() => f.close());
+  const pending = await local.start();
   const accessKey = 'test-only';
-  const updated = await local.read('/api/config', 'PUT', { scope: 'plugin:remote-access', updates: { accessKey } });
+  const updated = await local.read('/api/remote/key', 'PUT', { key: accessKey });
   assert.equal(updated.status, 200, updated.text);
+  assert.equal((await phone.pair(pending.code, accessKey)).status, 400);
+  const file = join(dir, 'access-key.json');
+  const secret = () => JSON.parse(readFileSync(file, 'utf8'));
+  const saved = secret();
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(Object.keys(saved).sort(), ['digest', 'salt']);
+  assert.match(saved.salt, /^[a-f0-9]{32}$/);
+  assert.match(saved.digest, /^[a-f0-9]{64}$/);
+  assert.ok(!readFileSync(file, 'utf8').includes(accessKey));
+  assert.equal((await local.read('/api/remote/key', 'PUT', { key: accessKey })).status, 200);
+  assert.notEqual(secret().salt, saved.salt);
+  assert.notEqual(secret().digest, saved.digest);
+  assert.equal((await local.read('/api/remote/key', 'PUT', { key: '   ' })).status, 400);
+  assert.equal((await local.read('/api/remote/key', 'PUT', { key: 'a'.repeat(513) })).status, 400);
   assert.match((await phone.read('/pair')).text, /data-key="true"/);
   assert.ok(!(await local.read('/api/remote')).text.includes(accessKey));
   const { code } = await local.start();
@@ -247,9 +264,76 @@ test('the optional key supplements pairing and native device credentials', integ
   assert.equal(second.status, 200);
   const mismatched = second.json().deviceId + '.' + auth['x-hostlet-device'].split('.')[1];
   assert.equal((await devices({ ...key, 'x-hostlet-device': mismatched })).status, 401);
+  const old = await local.start();
+  assert.equal((await local.read('/api/remote/key', 'DELETE')).status, 200);
+  assert.equal(existsSync(file), false);
+  assert.equal((await phone.pair(old.code)).status, 400);
+  assert.equal((await devices(auth)).status, 200);
+  assert.equal((await phone.pair((await local.start()).code)).status, 200);
   assert.equal((await local.read(stop, 'POST', {})).status, 200);
   assert.equal((await local.read(channel, 'POST', { ...reuse, hostname: 'second.test' })).status, 200);
   assert.equal((await client(url, 'https://second.test', cookie).read('/api/devices')).status, 401);
+});
+
+test('the gateway owns its port, rebinds only after a successful listen and restores its own settings', integration, async t => {
+  const { api, home, dir, url } = await fixture(t);
+  mkdirSync(join(home, 'secrets'), { recursive: true });
+  writeFileSync(join(home, 'secrets', 'remote-access.json'), '{"accessKey":"retired"}');
+  let f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  assert.equal((await local.read('/api/remote')).json().protected, false);
+  const setPort = (port: number) => local.read('/api/remote/port', 'PUT', { port });
+  for (const port of [0, -1, 1.5, 65536]) assert.equal((await setPort(port)).status, 400);
+  const from = Number(new URL(url).port);
+  for (const port of [1, 65535, from]) assert.equal((await setPort(port)).status, 200);
+  await assert.rejects(client(url).read('/pair'));
+  assert.equal((await local.read(channel, 'POST', reuse)).status, 200);
+  const occupied = createServer();
+  await new Promise<void>(resolve => occupied.listen(0, '127.0.0.1', resolve));
+  const address = occupied.address();
+  assert.ok(address && typeof address !== 'string');
+  const port = address.port;
+  const old = await local.start();
+  try {
+    assert.equal((await setPort(port)).status, 409);
+    assert.equal((await local.read('/api/remote')).json().port, from);
+    assert.equal((await client(url).read('/pair')).status, 200);
+  } finally { await new Promise<void>(resolve => occupied.close(() => resolve())); }
+  const next = 'http://127.0.0.1:' + port;
+  assert.equal((await setPort(port)).status, 200);
+  await assert.rejects(client(url).read('/pair'));
+  assert.equal((await client(next).pair(old.code)).status, 400);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'ingress.yml'), 'utf8')).ingress[0].service, next);
+  const key = 'test-only';
+  assert.equal((await local.read('/api/remote/key', 'PUT', { key })).status, 200);
+  await f.close(true);
+  api.http = 503;
+  f = await testHost(home);
+  const restarted = client(f.host.url, f.host.url);
+  const status = (await restarted.read('/api/remote')).json();
+  assert.equal(status.port, port);
+  assert.equal(status.protected, true);
+  const { code } = await restarted.start();
+  const pair = () => client(next).pair(code, key);
+  assert.deepEqual((await Promise.all([pair(), pair()])).map(r => r.status).sort(), [200, 400]);
+});
+
+test('the offline legacy key cleanup is explicit, idempotent and scoped to one field', () => {
+  const home = testDirectory('old-gateway-');
+  const dir = join(home, 'secrets');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'remote-access.json');
+  const cleanup = (...args: string[]) => execFileSync(process.execPath, ['scripts/drop-remote-access-key.ts', home, ...args], { encoding: 'utf8' });
+  writeFileSync(path, '{"accessKey":"old-test-value","keep":true}');
+  assert.ok(!cleanup().includes('old-test-value'));
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).accessKey, 'old-test-value');
+  assert.ok(!cleanup('--apply').includes('old-test-value'));
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { keep: true });
+  writeFileSync(path, '{"accessKey":"old-test-value"}');
+  cleanup('--apply');
+  assert.equal(existsSync(path), false);
+  cleanup('--apply');
 });
 
 test('domain check is read-only, distinguishes authorization and never replaces existing DNS', integration, async t => {
