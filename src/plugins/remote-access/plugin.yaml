@@ -4,9 +4,9 @@ configuration:
   - key: port
     kind: number
     label:
-      default: 远程接入网关的回环端口
+      default: 网关端口
       translations:
-        en: Remote gateway loopback port
+        en: Gateway port
     default: 4180
     minimum: 1
     maximum: 65535

@@ -11952,6 +11952,24 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   );
 });
 
+test('a plugin settings page owns the manifest form and the plugin card links to it', () => {
+  const nav = consoleNav(true);
+  nav.load('app/config-form.js');
+  mountConsolePlugin(nav, 'remote-access');
+  nav.run(`
+    HLP.plugins = [{name:'remote-access',title:'Remote',state:'started',needs:[],provides:[]}];
+    HLP.config = {env:{},groups:[{scope:'plugin:remote-access',owner:'remote-access',source:'builtin',
+      fields:[{key:'port',kind:'number',registration:'manifest'},{key:'accessKey',kind:'secret',registration:'manifest'}]}]};
+    HLP.hooks = []; hlEnsure = () => {}; HU.extSel.plugins = 'p:remote-access';
+  `);
+  assert.equal(nav.run('VM.hlExt().sel.configAddress'), 'remote-access');
+  assert.equal(nav.run('VM.hlExt().sel.configGroup'), null);
+  assert.ok(nav.run("VM.hlConfigGroupView({scope:'plugin:remote-access'}).form"));
+  nav.run("hlPluginIndexApply(HLP.plugins.map(p => ({...p, state:'disabled'})), {})");
+  assert.equal(nav.run('VM.hlExt().sel.configAddress'), '');
+  assert.equal(nav.run('VM.hlExt().sel.configGroup.fields.length'), 2);
+});
+
 test('plugin details and system settings show their registered fields independently of package source', () => {
   const nav = consoleNav(true);
   nav.load('app/config-form.js');

@@ -47,7 +47,7 @@ export function openDevices(home: Home, file: string, changed: (ended?: string) 
     start(origin: string) {
       const code = Array.from(randomBytes(8), byte => ALPHABET[byte & 31]).join('');
       const expiresAt = Date.now() + 5 * 60_000;
-      const url = origin + '/pair#' + code;
+      const url = origin + '/pair';
       const qr = 'data:image/svg+xml,' + encodeURIComponent(renderSVG(url, { border: 4 }));
       cancel();
       pending = { id: newId('pair'), code, origin, expiresAt, remaining: 5 };

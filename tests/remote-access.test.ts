@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
@@ -9,7 +9,7 @@ import { testDirectory, testHost, writePluginSettings } from './helpers.ts';
 
 const remote = 'https://pair.test';
 const uuid = '22222222-3333-4444-8555-666666666666';
-const adopt = { mode: 'adopt', id: uuid, hostname: 'pair.test' };
+const reuse = { mode: 'reuse', hostname: 'pair.test' };
 const channel = '/api/remote/start';
 const stop = '/api/remote/stop';
 
@@ -19,6 +19,30 @@ async function fixture(t: TestContext) {
   const home = testDirectory('gw-');
   const dir = join(home, 'data', 'remote-access');
   const previous = process.env.PATH;
+  const originalHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+  });
+  const cf = join(home, '.cloudflared');
+  mkdirSync(cf);
+  const token = Buffer.from(JSON.stringify({ zoneID: 'a'.repeat(32), apiToken: 'fixture-only' })).toString('base64');
+  const pem = '-----BEGIN ARGO TUNNEL TOKEN-----\n' + token + '\n-----END ARGO TUNNEL TOKEN-----';
+  writeFileSync(join(cf, 'cert.pem'), pem);
+  writeFileSync(join(cf, uuid + '.json'), '{}');
+  const api = { dns: uuid + '.cfargotunnel.com', zone: 'test', http: 200, reads: 0 };
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (!String(input).startsWith('https://api.cloudflare.com/')) return original(input, init);
+    api.reads++;
+    assert.equal(init?.method ?? 'GET', 'GET');
+    assert.equal(init?.redirect, 'error');
+    assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-only');
+    const name = new URL(input).searchParams.get('name');
+    const result = !name ? { name: api.zone } : api.dns ? [{ name, type: 'CNAME', content: api.dns }] : [];
+    return Response.json({ result }, { status: api.http });
+  });
   const bin = testDirectory('cf-');
   writeFileSync(join(bin, 'cloudflared'), `#!/usr/bin/env node
 const fs = require('node:fs');
@@ -40,14 +64,14 @@ else {
   const port = address.port;
   await new Promise<void>(resolve => server.close(() => resolve()));
   writePluginSettings(home, 'remote-access', { port });
-  return { home, dir, url: 'http://127.0.0.1:' + port };
+  return { home, dir, cf, api, bin, url: 'http://127.0.0.1:' + port };
 }
 
 async function started(t: TestContext) {
   const lab = await fixture(t);
   const f = await testHost(lab.home);
   const local = client(f.host.url, f.host.url);
-  const result = await local.read(channel, 'POST', adopt);
+  const result = await local.read(channel, 'POST', reuse);
   assert.equal(result.status, 200, result.text);
   return { ...lab, f, local, phone: client(lab.url) };
 }
@@ -114,7 +138,7 @@ test('core only accepts its local transport, gateway dispatches a paired device 
   const { code, expiresAt, url: link, qr } = await local.start();
   assert.match(qr, /^data:image\/svg\+xml,/);
   assert.match(code, /^[A-HJ-NP-Z2-9]{8}$/);
-  assert.equal(link, remote + '/pair#' + code);
+  assert.equal(link, remote + '/pair');
   assert.ok(expiresAt > Date.now());
   const res = await phone.pair(code);
   assert.equal(res.status, 200, res.text);
@@ -145,6 +169,7 @@ test('replacement, five errors, timeout, sliding expiry, and a restart', integra
   let f = lab.f;
   t.after(() => f.close());
   const first = await local.start(), next = await local.start();
+  assert.equal(first.qr, next.qr, 'the QR encodes only the fixed pairing address');
   assert.equal((await phone.pair(first.code)).status, 400);
   for (let i = 0; i < 4; i++) assert.equal((await phone.pair('INVALID!')).status, 400);
   assert.equal((await phone.pair(next.code)).status, 400);
@@ -223,31 +248,72 @@ test('the optional key supplements pairing and native device credentials', integ
   const mismatched = second.json().deviceId + '.' + auth['x-hostlet-device'].split('.')[1];
   assert.equal((await devices({ ...key, 'x-hostlet-device': mismatched })).status, 401);
   assert.equal((await local.read(stop, 'POST', {})).status, 200);
-  assert.equal((await local.read(channel, 'POST', { ...adopt, hostname: 'second.test' })).status, 200);
+  assert.equal((await local.read(channel, 'POST', { ...reuse, hostname: 'second.test' })).status, 200);
   assert.equal((await client(url, 'https://second.test', cookie).read('/api/devices')).status, 401);
 });
 
+test('domain check is read-only, distinguishes authorization and never replaces existing DNS', integration, async t => {
+  const { api, home, cf, dir } = await fixture(t);
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const read = (hostname = 'Pair.Test') => local.read('/api/remote/check', 'POST', { hostname });
+  const check = async () => (await read()).json().status;
+  for (const invalid of ['https://pair.test', 'pair.test:443', 'pair.test/', '127.0.0.1', 'only', 'bad..host']) {
+    assert.equal((await read(invalid)).status, 400);
+  }
+  const path = process.env.PATH;
+  process.env.PATH = dir;
+  try { assert.equal(await check(), 'install'); }
+  finally { process.env.PATH = path; }
+  assert.equal(api.reads, 0);
+  api.zone = 'air.test';
+  assert.equal(await check(), 'authorize');
+  api.zone = 'test';
+  api.http = 403;
+  assert.equal(await check(), 'authorize');
+  api.http = 503;
+  assert.equal(await check(), 'unavailable');
+  api.http = 200;
+  assert.deepEqual((await read()).json(), { hostname: 'pair.test', status: 'ready', mode: 'reuse' });
+  api.dns = '';
+  assert.deepEqual((await read()).json(), { hostname: 'pair.test', status: 'ready', mode: 'create' });
+  api.dns = 'other.example';
+  assert.equal((await local.read(channel, 'POST', { ...reuse, mode: 'create' })).status, 409);
+  assert.equal(await check(), 'conflict');
+  api.dns = uuid + '.cfargotunnel.com';
+  unlinkSync(join(cf, uuid + '.json'));
+  assert.equal(await check(), 'missingCredentials');
+  unlinkSync(join(cf, 'cert.pem'));
+  assert.equal(await check(), 'login');
+  assert.equal(existsSync(join(dir, 'calls')), false);
+});
+
 test('DNS retry reuses the created tunnel, quick uses its own domain and stops cleanly', integration, async t => {
-  const { home, dir, url } = await fixture(t);
+  const { home, dir, url, api } = await fixture(t);
+  api.dns = '';
   const f = await testHost(home);
   t.after(() => f.close());
   const local = client(f.host.url, f.host.url);
   const status = async () => (await local.read('/api/remote')).json();
   assert.equal((await status()).active, false);
   assert.equal((await local.read('/api/devices/pair-start', 'POST', {})).status, 409);
-  assert.equal((await local.read(channel, 'POST', { ...adopt, hostname: 'https://pair.test' })).status, 400);
+  assert.equal((await local.read(channel, 'POST', { ...reuse, hostname: 'https://pair.test' })).status, 400);
   writeFileSync(join(dir, 'fail-dns'), '');
-  const create = { mode: 'create', hostname: 'pair.test', name: 'lab' };
+  const create = { mode: 'create', hostname: 'pair.test' };
   assert.equal((await local.read(channel, 'POST', create)).status, 502);
   assert.equal((await status()).channel.needsDns, true);
   unlinkSync(join(dir, 'fail-dns'));
-  assert.equal((await local.read(channel, 'POST', { mode: 'resume' })).status, 200);
+  const checked = (await local.read('/api/remote/check', 'POST', { hostname: 'pair.test' })).json();
+  assert.equal(checked.mode, 'bind');
+  assert.equal((await local.read(channel, 'POST', reuse)).status, 409, 'connecting alone must not change DNS');
+  assert.equal((await local.read(channel, 'POST', { ...reuse, mode: 'bind' })).status, 200);
   const ingress = JSON.parse(readFileSync(join(dir, 'ingress.yml'), 'utf8'));
   assert.equal(ingress.tunnel, uuid);
   assert.deepEqual(ingress.ingress, [{ hostname: 'pair.test', service: url }, { service: 'http_status:404' }]);
   assert.equal((await local.read(channel, 'POST', create)).status, 409);
   const calls = readFileSync(join(dir, 'calls'), 'utf8');
-  assert.equal(calls.match(/create --output json lab/g)?.length, 1);
+  assert.equal(calls.match(/create --output json pair\.test/g)?.length, 1);
   assert.equal(calls.split('route dns ' + uuid + ' pair.test').length, 3);
   assert.equal((await local.read(stop, 'POST', {})).status, 200);
   assert.equal((await local.read(channel, 'POST', { mode: 'quick' })).status, 200);
@@ -271,7 +337,7 @@ test('a socket-only core serves the gateway in process', integration, async t =>
   t.after(() => f.close());
   const entry = f.host.runtime.get('entry');
   assert.equal(entry.url, 'hostlet://app');
-  await entry.invoke('remote.start', adopt, {});
+  await entry.invoke('remote.start', reuse, {});
   const { code } = await entry.invoke('devices.pair_start', {}, {}) as { code: string };
   const res = await client(url).pair(code);
   const paired = client(url, remote, res.cookie!.split(';')[0]);

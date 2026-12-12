@@ -7,7 +7,7 @@ const script = readFileSync(new URL('../src/plugins/remote-access/public/pair.js
 
 function openPage(standalone: boolean, hash = '') {
   const calls: unknown[] = [];
-  let copied = '', cleared = false, home = false;
+  let cleared = false, home = false;
   let submit: () => Promise<void>;
   function element() {
     return {
@@ -24,7 +24,7 @@ function openPage(standalone: boolean, hash = '') {
     return nodes.get(selector)!;
   }
   runInNewContext(script, {
-    navigator: { standalone, language: 'zh-CN', userAgent: 'iPhone', clipboard: { writeText(value: string) { copied = value; } } },
+    navigator: { standalone, language: 'zh-CN', userAgent: 'iPhone' },
     document: { querySelector: find }, matchMedia: () => ({ matches: false }),
     history: { replaceState(_s: unknown, _t: string, value: string) { cleared = value === '/pair'; } },
     location: { hash, origin: 'https://pair.test', pathname: '/pair', replace(value: string) { home = value === '/'; } },
@@ -33,19 +33,20 @@ function openPage(standalone: boolean, hash = '') {
       return { ok: true };
     },
   });
-  return { find, calls, submit: () => submit(), copied: () => copied, cleared: () => cleared, home: () => home };
+  return { find, calls, submit: () => submit(), cleared: () => cleared, home: () => home };
 }
 
 test('Safari installs before redemption and standalone accepts the original code once', async () => {
   const safari = openPage(false, '#ABCDEFGH');
   assert.ok(safari.find('#redeem').hidden && safari.cleared());
-  await safari.find('#copy').onclick();
+  assert.equal(safari.find('#code').value, '');
   await safari.submit();
-  assert.equal(safari.copied(), 'ABCDEFGH');
   assert.deepEqual(safari.calls, []);
-  const app = openPage(true);
+  const app = openPage(true, '#ZZZZZZZZ');
+  assert.equal(app.find('#code').value, '');
+  assert.ok(app.cleared());
   assert.equal(app.find('#code').disabled, false);
-  app.find('#code').value = safari.copied();
+  app.find('#code').value = 'ABCDEFGH';
   await Promise.all([app.submit(), app.submit()]);
   assert.deepEqual(app.calls, [['/api/pair', { code: 'ABCDEFGH', key: '' }]]);
   assert.ok(app.home());

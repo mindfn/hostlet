@@ -14,20 +14,16 @@
     <header><img src="/apple-touch-icon.png" width="44" height="44" alt="">Hostlet</header>
     <section id="install" hidden>
       <h1 data-en="Add Hostlet to your Home Screen">先添加到主屏幕</h1>
-      <p data-en="Copy the code if shown. Tap Share → Add to Home Screen. Leave Open as Web App on, then tap Add.">如有配对码，先复制。轻点「分享 → 添加到主屏幕」，保持「作为网页 App 打开」开启，再点「添加」。</p>
-      <p data-en="Open the new icon and paste or enter the same code within five minutes of generation. Pair only there.">从新图标打开 Hostlet，粘贴或手输同一码。请在生成后 5 分钟内完成，只需在主屏应用中配对一次。</p>
-      <div id="transfer" hidden>
-        <input readonly id="preview" aria-label="Pairing code" autocomplete="off">
-        <button type="button" id="copy" data-en="Copy pairing code" data-copied-zh="已复制配对码" data-copied-en="Code copied">复制配对码</button>
-      </div>
+      <p data-en="Tap Share → Add to Home Screen. Leave Open as Web App on, then tap Add.">轻点「分享 → 添加到主屏幕」，保持「作为网页 App 打开」开启，再点「添加」。</p>
+      <p data-en="Open Hostlet from the new icon and enter the 8-character code shown on your computer within five minutes.">从主屏幕图标打开 Hostlet，手动输入电脑上显示的 8 位配对码。请在生成后 5 分钟内完成。</p>
       <button id="browser" class="secondary" type="button" data-en="Pair in this browser instead">只在当前浏览器中配对</button>
     </section>
     <section id="redeem">
     <h1 data-en="Pair this device">配对这台设备</h1>
-    <p id="instructions" data-en="In an authorized console, open Settings → Remote access and generate a code for this address.">在已接入的控制台打开「设置 → 远程接入」，为下方地址生成配对码。</p>
+    <p id="instructions" data-en="Enter the code shown in Settings → Remote access on your computer. It is valid for five minutes.">手动输入电脑「设置 → 远程接入」里显示的 8 位配对码，有效期 5 分钟。</p>
     <output id="destination"></output>
     <label for="code" data-en="8-character code">8 位配对码</label>
-    <input id="code" type="text" maxlength="8" required pattern="[A-Za-z2-9]{8}" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="········" aria-describedby="error">
+    <input id="code" type="text" maxlength="8" required pattern="[A-Za-z2-9]{8}" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="········" aria-describedby="error">
     <div id="extra" hidden>
       <label for="key" data-en="Access passphrase or key">接入口令或密钥</label>
       <input id="key" type="password" autocomplete="current-password" maxlength="512">

@@ -4836,7 +4836,8 @@ VM.hlExt = function () {
   let sel = null;
   if (installedSel) {
     const group = hlConfigGroup('plugin:' + installedSel.name);
-    const manifest = hlRegistrationGroup(group, 'manifest');
+    const page = PLUG_INDEX.get(installedSel.name)?.configAddress;
+    const manifest = page ? null : hlRegistrationGroup(group, 'manifest');
     const hosted = hlRegistrationGroup(group, 'runtime');
     const catalogMatch = catalog.byId.get(installedSel.name) || null;
     const switchNpmPackage = installedSel.external && !installedSel.package && catalogMatch ? catalogMatch.package : '';
@@ -4848,7 +4849,7 @@ VM.hlExt = function () {
       switchNpmPackage: switchNpmPackage,
       catalogMeta: [],
       configGroup: manifest,
-      configAddress: hosted ? 'system/' + encodeURIComponent(installedSel.name) : '',
+      configAddress: page || (hosted ? 'system/' + encodeURIComponent(installedSel.name) : ''),
       parts: (installedSel.parts || []).map(function (p, i) {
         return {
           title: p.title,

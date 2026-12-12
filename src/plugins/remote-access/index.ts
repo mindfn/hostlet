@@ -1,5 +1,7 @@
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { HttpError, log, object, type CommandTerminal, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
+import { certificate } from './cloudflare-zone.ts';
 import { cloudflare } from './cloudflare.ts';
 import { createGateway } from './gateway.ts';
 
@@ -43,22 +45,41 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: () => ({ ...driver.status(), origin: gateway.origin(), protected: !!accessKey() }),
     }));
     ctx.effect(entry.op({
+      name: 'remote.check', about: '检查本机 cloudflared 和接入域名的授权、DNS 与本机隧道凭据。',
+      input: object({ hostname: { type: 'string' } }, ['hostname']),
+      http: ['POST', '/api/remote/check'], localPage: true, workload: 'external',
+      run: ({ hostname }) => driver.check(hostname),
+    }));
+    ctx.effect(entry.op({
       name: 'remote.login', about: '在工作台终端登录 Cloudflare。',
       http: ['POST', '/api/remote/login'], localPage: true,
       run() {
         if (!ctx.runtime.has('terminal')) throw new HttpError(409, '请先启用工作台终端插件');
         if (!login) {
-          const command = login = ctx.get('terminal').command(['cloudflared', 'tunnel', 'login'], home.root, {});
-          void command.exited.then(() => { if (login === command) login = undefined; });
+          // cloudflared login refuses to overwrite a cert. Keep the user's default account untouched.
+          mkdirSync(dir, { recursive: true, mode: 0o700 });
+          const staging = mkdtempSync(join(dir, 'login-'));
+          const command = login = ctx.get('terminal').command(['cloudflared', 'tunnel', 'login'], staging,
+            { HOME: staging, USERPROFILE: staging, TUNNEL_ORIGIN_CERT: undefined });
+          void command.exited.then(() => {
+            if (login === command) login = undefined;
+            const file = join(staging, '.cloudflared', 'cert.pem');
+            if (existsSync(file) && certificate(file)) {
+              chmodSync(file, 0o600);
+              mkdirSync(join(dir, '.cloudflared'), { recursive: true, mode: 0o700 });
+              renameSync(file, join(dir, '.cloudflared', 'cert.pem'));
+            }
+          }).finally(() => rmSync(staging, { recursive: true, force: true }))
+            .catch(() => log(ext.id, 'Cloudflare 登录结果保存或清理失败'));
         }
         return { path: login.path };
       },
     }));
     ctx.effect(entry.op({
-      name: 'remote.start', about: '创建和绑定域名、接管已有隧道、启用临时地址或重启上次的通道。',
+      name: 'remote.start', about: '根据已检查的域名创建或沿用隧道，或启动临时地址。',
       input: object({
-        mode: { type: 'string', enum: ['create', 'adopt', 'quick', 'resume'] },
-        hostname: { type: 'string' }, name: { type: 'string' }, id: { type: 'string' },
+        mode: { type: 'string', enum: ['create', 'reuse', 'bind', 'quick'] },
+        hostname: { type: 'string' },
       }, ['mode']),
       http: ['POST', '/api/remote/start'], localPage: true, workload: 'external',
       run: args => driver.start(args),
