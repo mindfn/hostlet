@@ -87,8 +87,10 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
     const header = raw.headers['x-hostlet-device'];
     const credential = header === undefined
       ? /(?:^|;\s*)hostlet_session=([^;]+)/.exec(raw.headers.cookie ?? '')?.[1]
-      : typeof header === 'string' && await options.key.matchesKey(typeof key === 'string' ? key : '') ? header : undefined;
-    const id = address === origin && credential && devices.authenticate(address, credential);
+      : header;
+    const verifyKey = header === undefined ? undefined : async () =>
+      await options.key.matchesKey(typeof key === 'string' ? key : '') && address === origin;
+    const id = typeof credential === 'string' && await devices.authenticate(address, credential, verifyKey);
     if (!id) {
       if (read && path === '/') { res.writeHead(302, { location: '/pair' }).end(); return; }
       const mime = shell.get(path);
@@ -99,7 +101,7 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       }
       return json(res, 401, { error: '请先配对设备', redirect: '/' });
     }
-    if (header === undefined) renewCookie(res, credential!);
+    if (header === undefined) renewCookie(res, credential);
     // Transport credentials never become input to a downstream plugin.
     delete raw.headers['x-hostlet-access-key'];
     delete raw.headers['x-hostlet-device'];
