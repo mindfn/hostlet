@@ -2722,10 +2722,21 @@ async function hlSaveDraftDirectories(topicId, directories) {
     }
   }
 }
+/* Replying to a card (or in its floor): say which version of it the owner was looking at, so the reply can count as
+   their answer to that version only. */
+function hlRepliedCardRev(body) {
+  const answered = body.replyTo || body.quote;
+  for (const id of answered ? [answered] : [body.thread].filter(Boolean)) {
+    const m = HL.topic?.messages && HL.topic.messages.find(function (one) { return one.id === id; });
+    const part = m && m.parts && m.parts[0];
+    if (part && part.type === 'card' && typeof part.rev === 'number') return { cardRev: part.rev };
+  }
+  return {};
+}
 async function hlSendDraftPayload(topicId, body, revision, directories) {
   if (directories.length) await hlSaveDraftDirectories(topicId, directories);
   const path = '/api/topics/' + topicId;
-  if (body.content || body.attachments?.length) return hlFetch('POST', path + '/messages', { ...body, draftRevision: revision });
+  if (body.content || body.attachments?.length) return hlFetch('POST', path + '/messages', { ...body, ...hlRepliedCardRev(body), draftRevision: revision });
   if (revision === undefined) return {};
   const draft = await hlFetch('PUT', path + '/draft', { revision: revision });
   return draft.conflict ? {} : { draft: draft };

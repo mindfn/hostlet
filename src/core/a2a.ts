@@ -167,13 +167,14 @@ export const a2aPlugin: Plugin = {
         thread: { type: 'string', description: '所属楼的楼主编号' },
         targets: { type: 'array', items: { type: 'string', member: true }, description: '显式指定的收件成员' },
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
+        cardRev: { type: 'integer', minimum: 0, description: '回复卡片时，机主当时看到的卡片版本' },
       }, ['id']),
       output: object({
         message: messageOutput, targets: strings, open: stringValue,
         draft: draftSchema,
       }, ['message', 'targets']), sdk: true,
       http: ['POST', '/api/topics/:id/messages'],
-      run({ id, content: words = '', attachments = [], replyTo, quote, thread, targets, draftRevision }) {
+      run({ id, content: words = '', attachments = [], replyTo, quote, thread, targets, draftRevision, cardRev }) {
         const content = words.trim();
         const found = requireTopic(topics, id);
         if (!content && !attachments.length) throw new Error('消息不能为空');
@@ -189,6 +190,7 @@ export const a2aPlugin: Plugin = {
           content, targets, ...(attachments.length ? { attachments } : {}), ...place,
         }, { recordChange });
         notifyDraft?.();
+        ctx.runtime.emit('owner.said', { message: result.message, ...(cardRev !== undefined ? { cardRev } : {}) });
         return { ...result, ...(draft && { draft }), open: address.message(id, result.message.id) };
       },
     }));

@@ -3,6 +3,7 @@ import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput,
 import type {
   Answered, Caller, Card, CardAnswer, CardItem, CardResult, Entry, FromSchema, Home, InputValues, Message, Plugin, PreparedOp, Schema, Tool,
 } from 'hostlet/sdk';
+import { consent } from './consent.ts';
 import { signing } from './signing.ts';
 
 type Declared = ReturnType<Entry['ops']>['ops'][number];
@@ -61,7 +62,7 @@ export default function hostApiPlugin(home: Home): Plugin {
   title: '宿主接口',
   about: '成员查和改宿主本身的入口：host_apis 看有哪些接口，host_api_info 看一个接口的参数，host_invoke 调。接口和控制台用的是同一份声明。',
   group: '给成员的工具',
-  needs: ['entry', 'config', 'tools', 'cards', 'members', 'models', 'a2a', 'instances', 'notices'],
+  needs: ['entry', 'config', 'tools', 'cards', 'members', 'messages', 'models', 'a2a', 'instances', 'notices'],
   start(ctx) {
     const { sender } = ctx.get('members').register(ctx, { name: '审批', handle: 'approval', icon: 'shieldCheck', color: { primary: '#626f9c' } });
     const entry = ctx.get('entry');
@@ -128,6 +129,23 @@ export default function hostApiPlugin(home: Home): Plugin {
       });
       return receipt(message.id);
     }));
+    // A list of steps asked for at once: one card the owner can click, or answer in their own words.
+    consent(ctx, home, sender, {
+      proposal(requester, prepared, why) {
+        const items = prepared.map((one) => { const { title, ...item } = approvalItem(one, requester); return { ...item, title }; });
+        const title = items.length === 1 ? items[0]!.title : `${items.length} 项操作：${items.map((one) => one.title).join('、')}`;
+        const turnId = signer.turnOf(requester.topicId!, requester.member.id);
+        return cards.send({
+          topicId: requester.topicId!, from: sender,
+          card: {
+            kind: 'approval', title, by: requester.member.id, body: why,
+            items: items.length === 1 ? [{ ...items[0]!, title: undefined }] : items,
+            approve: '批准并执行', reject: '不批准',
+            data: { steps: prepared.map(approvalStep), ...(turnId ? { turnId } : {}) },
+          },
+        });
+      },
+    });
     const selection = (card: Card, answer: CardAnswer) => {
       const choice = answer.picked?.[0];
       const steps = choice === undefined ? card.data!.steps as Step[] : (card.data!.options as Record<string, Step[]>)[choice]!;

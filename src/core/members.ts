@@ -70,6 +70,11 @@ export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
   needsHandling?: boolean;
   /** Resolving acknowledges delivery. Keep the credential to reply after the receive call. */
   receive?: (delivery: PluginDelivery) => void | Promise<void>;
+  /**
+   * This identity is a channel bound to the owner (their own private chat): messages it brings in may say
+   * `owner: true` when the plugin has checked the platform sender is the owner themself.
+   */
+  ownerChannel?: true;
 };
 export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility' | 'threadable'> & {
   targets?: string[];
@@ -78,6 +83,8 @@ export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility
   fromThread?: string;
   attachments?: readonly PluginMemberAttachment[];
   parts?: Message['parts'];
+  /** The owner themself wrote this, in their own words (only for an `ownerChannel` identity). */
+  owner?: true;
 };
 export type PluginMemberReply = {
   credential: string;
@@ -85,6 +92,8 @@ export type PluginMemberReply = {
   /** Supply the parsed recipients of an incoming reply, including an empty list when nobody was mentioned. */
   targets?: string[];
   attachments?: readonly PluginMemberAttachment[];
+  /** The owner themself wrote this, in their own words (only for an `ownerChannel` identity). */
+  owner?: true;
 };
 export interface PluginMember {
   readonly id: string;
@@ -371,7 +380,7 @@ export function membersPlugin(home: Home): Plugin {
       receiver: (id) => registered.get(id)?.receive,
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
-      register(plugin, { namespace, receive, needsHandling, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest }) {
+      register(plugin, { namespace, receive, needsHandling, ownerChannel, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest }) {
         const owner = ctx.runtime.ownerOf(plugin);
         if (namespace !== undefined && !/^[\p{L}\p{N}._-]+$/u.test(namespace)) throw new Error('插件成员 namespace 需要使用字母、数字、点、下划线或连字符');
         const id = namespace === undefined ? owner.name : owner.name + ':' + namespace;
@@ -404,13 +413,27 @@ export function membersPlugin(home: Home): Plugin {
           ctx.runtime.emit('members.changed', { id });
         });
         ctx.runtime.emit('members.changed', { id });
+        // Only a channel the plugin declared as the owner's own may say the owner wrote a message; a member cannot.
+        const ownerSaid = (owner: true | undefined, message: Message) => {
+          if (!owner) return;
+          ctx.runtime.emit('owner.said', { message, via: id });
+        };
+        const checkOwner = (owner: unknown) => {
+          if (owner !== undefined && (owner !== true || ownerChannel !== true)) throw new HttpError(403, '只有声明为机主本人渠道的插件成员才能标记机主原话');
+        };
         return Object.freeze<PluginMember>({
           id, sender,
-          send({ topicId, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable }) {
-            return plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable });
+          send({ topicId, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable, owner }) {
+            checkOwner(owner);
+            const sent = plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable });
+            ownerSaid(owner, sent.message);
+            return sent;
           },
-          reply({ credential, content, targets, attachments }) {
-            return plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
+          reply({ credential, content, targets, attachments, owner }) {
+            checkOwner(owner);
+            const message = plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
+            ownerSaid(owner, message);
+            return message;
           },
         });
       },
@@ -509,6 +532,12 @@ export function membersPlugin(home: Home): Plugin {
       },
       http: ['POST', '/api/members'], agent: 'approve', loosen: 'owner', maxBody: avatarBodyLimit,
       validate: (args) => { prepareSave({ ...args, env: args.env as Record<string, string> | null | undefined } as MemberEdit); },
+      // What was approved is a change to the member as it was then: `options` is replaced as a whole, so a member
+      // changed since then is not overwritten with the old baseline.
+      bind: ({ id }) => {
+        const current = id ? service.get(id) : undefined;
+        return current ? 'member:' + createHash('sha256').update(JSON.stringify(current)).digest('hex').slice(0, 24) : undefined;
+      },
       approval: ({ id, name, adapter, enabled }) => ({
         title: id ? '修改成员设置' : '添加成员',
         target: id ? memberLabel(id) : name,
