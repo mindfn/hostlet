@@ -268,7 +268,7 @@ export default function (ui) {
     topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
     dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
     preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
-    filesLast: '', compare: '', compareBack: [], side: 'left', link: false, linkOffset: {}, linkViewers: {}, linkReady: {}, linkDeclined: '',
+    filesLast: '', compare: '', compareBack: [], side: 'left', link: false, linkOffset: {}, linkViewers: {}, linkReady: {}, linkMuted: null, linkDeclined: false,
   };
 
   function resetTopic(topicId) {
@@ -521,11 +521,19 @@ export default function (ui) {
   function slotOf(side) {
     return side === 'right' ? { pick: filesState.compare, back: filesState.compareBack } : { pick: filesState.filesPick, back: filesState.filesBack };
   }
-  function stopLink() { filesState.link = false; linkAsk++; }
+  /* Ending a link gives back the sound it took, on the page it muted, wherever that page is now shown. */
+  function stopLink() {
+    const muted = filesState.link && filesState.linkMuted;
+    if (muted) frameOf(muted.frame)?.contentWindow?.postMessage({ channel: 'hostlet-frame/v1', type: 'link.control', resource: muted.resource, muted: false }, location.origin);
+    filesState.link = false;
+    filesState.linkMuted = null;
+    linkAsk++;
+  }
   function closeCompare() {
     filesState.compare = '';
     filesState.compareBack = [];
     filesState.side = 'left';
+    filesState.linkDeclined = false;
     stopLink();
   }
   function showOn(side, p, back) {
@@ -537,6 +545,7 @@ export default function (ui) {
       setFilesPick(p);
     }
     filesState.side = side;
+    filesState.linkDeclined = false;
     settleSides();
   }
   function settleSides() {
@@ -614,7 +623,7 @@ export default function (ui) {
   }
   function autoLink() {
     const frames = sideFrameKeys(), ready = filesState.linkReady;
-    if (filesState.link || filesState.linkDeclined === frames.join() || ready.left?.frame !== frames[0] || ready.right?.frame !== frames[1]) return;
+    if (filesState.link || filesState.linkDeclined || ready.left?.frame !== frames[0] || ready.right?.frame !== frames[1]) return;
     const pair = ready.left.viewer + ' ' + ready.right.viewer;
     if (linkAsked === pair) return;
     linkAsked = pair;
@@ -634,19 +643,17 @@ export default function (ui) {
       filesState.linkOffset = { time: right.time - left.time, scroll: right.scroll - left.scroll, page: right.page - left.page };
       filesState.linkViewers = { left: left.viewer, right: right.viewer };
       filesState.link = frames;
-      if (aspects.includes('playback')) linkControl('right', { muted: true });
+      if (aspects.includes('playback')) {
+        filesState.linkMuted = { frame: frames[1], resource: filesState.files[filesState.compare].resource };
+        linkControl('right', { muted: true });
+      }
       ui.render();
     });
   }
   actions.hlFileLink = function () {
-    const frames = sideFrameKeys().join();
-    if (!filesState.link) {
-      filesState.linkDeclined = '';
-      return startLink();
-    }
-    if (linkAspects().includes('playback')) linkControl('right', { muted: false });
+    filesState.linkDeclined = !!filesState.link;
+    if (!filesState.link) return startLink();
     stopLink();
-    filesState.linkDeclined = frames;
     ui.render();
   };
   /* Beside the file being read, or the one just closed when Files is too narrow to show the tree beside it. */
@@ -668,7 +675,10 @@ export default function (ui) {
   }
   function sideFrame(side) {
     const pick = slotOf(side).pick;
-    return pick && document.querySelector('iframe[data-frame-key="' + CSS.escape(fileFrameKey(pick, filesState.topic)) + '"]');
+    return pick && frameOf(fileFrameKey(pick, filesState.topic));
+  }
+  function frameOf(key) {
+    return document.querySelector('iframe[data-frame-key="' + CSS.escape(key) + '"]');
   }
   function sideOfWindow(source) {
     return ['left', 'right'].find(function (side) { return sideFrame(side)?.contentWindow === source; });

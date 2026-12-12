@@ -807,10 +807,12 @@ async function showPdf(content) {
 let mediaReady, sourceReady = false;
 /* A side-by-side page can link this viewer to the other side: playback, scroll position and page.
    Commands that arrive before the document is shown wait for it, so the first link always counts. */
-let linkShown, scrollCommand, scrollFrame = 0;
+let linkShown, linkMuted = false, scrollCommand, scrollFrame = 0;
 const linkWaiting = [];
+/* Text is edited in a textarea that scrolls by itself; Word's runs scroll with the editor around them. */
 function linkScroller() {
-  return fileEditor?.active ? $('file-editor') : stage.querySelector(':scope > .pdf-scroll') ?? stage;
+  if (fileEditor?.active) return $('file-editor').querySelector(':scope > textarea') ?? $('file-editor');
+  return stage.querySelector(':scope > .pdf-scroll') ?? stage;
 }
 function scrollRatio() {
   const scroller = linkScroller(), room = scroller.scrollHeight - scroller.clientHeight;
@@ -837,7 +839,15 @@ function linkControl(command) {
   }
   if (Number.isInteger(command.page) && goPage) void goPage(command.page, true);
   if (!media) return;
-  if (typeof command.muted === 'boolean') media.muted = command.muted;
+  /* The link only takes back the mute it set; a sound the user turned on in between stays on. */
+  if (command.muted === true && !media.muted) {
+    media.muted = true;
+    linkMuted = true;
+  }
+  if (command.muted === false) {
+    if (linkMuted) media.muted = false;
+    linkMuted = false;
+  }
   (Number.isFinite(command.time) ? seek(command.time) : Promise.resolve()).then(() => mediaAct(command.event))
     .catch((error) => { $('notice').textContent = error.message; });
 }
@@ -917,6 +927,7 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
     });
     media.src = content;
     stage.append(media);
+    media.addEventListener('volumechange', () => { if (!media.muted) linkMuted = false; });
     for (const [name, action] of [['play', 'play'], ['pause', 'pause'], ['seeked', 'goto']]) {
       media.addEventListener(name, () => {
         if (mediaCommands.delete(action)) return;

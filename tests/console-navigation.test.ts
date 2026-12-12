@@ -3283,7 +3283,8 @@ test('Files shows a second document side by side, opens into the side last used 
   nav.run("sent.splice(0); changed('a', 'goto', 6)");
   assert.deepEqual(state("sent.map(([side, m]) => [side, m.event, m.time])"), [['c', 'goto', 16]], 'linking again asks both sides where they are again');
   nav.run("viewers.c = 'vc2'; sent.splice(0); changed('c', 'ready', 0); changed('a', 'goto', 7)");
-  assert.equal(state('sent.length'), 0, 'a viewer reloaded from its own menu ends the link');
+  assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.event ?? null, m.muted])"), [['c', null, false]],
+    'a viewer reloaded from its own menu ends the link: nothing follows, and the mute is given back');
   assert.equal(state(`${files}.file.linkLabel`), '联动');
   nav.run('var fresh = ask()');
   assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.report === fresh])"), [['a', true], ['c', true]], 'a fresh link starts from both pages');
@@ -3291,7 +3292,8 @@ test('Files shows a second document side by side, opens into the side last used 
   await flushConsolePromises();
   assert.deepEqual(state(`[${files}.file.linkLabel, sent.splice(0).map(([side, m]) => [side, m.muted])]`), ['取消联动', [['c', true]]]);
   nav.run("A['plugin:works/hlFileReload']({ p: '0:artifacts/c.mp4' })");
-  assert.deepEqual(state(`[${files}.file.linkLabel, sent.length]`), ['联动', 0], 'reloading from Files ends the link until the new page is ready');
+  assert.deepEqual(state(`[${files}.file.linkLabel, sent.map(([side, m]) => [side, m.muted])]`), ['联动', [['c', false]]],
+    'reloading from Files ends the link until the new page is ready');
 
   nav.run("post('c', { type: 'nav.open', href: '#chat-top_here' })");
   await nav.run("A['plugin:works/hlFileOpen']({ p: 'res:topic/top_here/artifacts/a.mp4', initialUrl: '/works/view.html?resource=a&locator=23' })");
@@ -3346,7 +3348,7 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
     ENGINE_PARTS.openTab = () => {};
     const windowListeners = {}, sent = [], frames = {};
     window.addEventListener = (type, listener) => (windowListeners[type] ||= []).push(listener);
-    const names = ['d.md', 'e.md', 'v.mp4'];
+    const names = ['d.md', 'e.md', 'f.md', 'v.mp4', 'w.mp4'];
     for (const name of names) frames[name] = { contentWindow: { postMessage: (message) => sent.push([name, message]) } };
     document.querySelector = (selector) => frames[names.find((name) => selector.replace(/[^a-z0-9]/gi, '').includes('artifacts' + name.replace('.', '')))] || null;
     const changed = (name, data) => windowListeners.message.forEach((listener) => listener({ origin: location.origin,
@@ -3388,6 +3390,27 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
   nav.run("changed('d.md', { event: 'scroll', scroll: 0.95 })");
   assert.deepEqual(state("sent.splice(0).map(([name, m]) => [name, m.scroll])"), [['e.md', 1]], 'the follower stops at the end');
   assert.equal(state(`${files}.file.linkLabel`), '取消联动');
+
+  nav.run(`A['plugin:works/hlFileLink'](); changed('e.md', { event: 'ready', scroll: 0, viewer: 'v-e-reloaded' }); ${files}`);
+  assert.deepEqual(state(`[${files}.file.linkLabel, sent.length]`), ['联动', 0], 'an unlinked pair stays unlinked when a viewer reloads');
+  nav.run(`changed('e.md', { type: 'nav.open', href: '#chat-top_here', viewer: 'v-e-reloaded' })`);
+  await nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/f.md' })");
+  nav.run(`sent.splice(0); changed('f.md', { event: 'ready', scroll: 0 }); ${files}`);
+  assert.deepEqual(state("sent.map(([name, m]) => [name, !!m.report])"), [['d.md', true], ['f.md', true]], 'showing another file ends the unlink');
+  nav.run(`A['plugin:works/hlFileLink'](); A['plugin:works/hlFileBack']({ side: 'right' }); sent.splice(0); changed('e.md', { event: 'ready', scroll: 0, viewer: 'v-e2' }); ${files}`);
+  assert.deepEqual(state("sent.map(([name, m]) => [name, !!m.report])"), [['d.md', true], ['e.md', true]], 'going back to a file shown before links again');
+
+  nav.run(`A['plugin:works/hlFileCompareClose']({ side: 'right' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/v.mp4', here: true }); ${files}`);
+  await flushConsolePromises();
+  nav.run(`changed('v.mp4', { event: 'ready', time: 0 }); A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/w.mp4' })`);
+  await flushConsolePromises();
+  nav.run(`sent.splice(0); changed('w.mp4', { event: 'ready', time: 0 }); ${files}`);
+  nav.run("const media = ask(); changed('v.mp4', { event: 'report', time: 0, report: media }); changed('w.mp4', { event: 'report', time: 0, report: media })");
+  await flushConsolePromises();
+  assert.deepEqual(state("sent.splice(0).filter(([, m]) => !m.report).map(([name, m]) => [name, m.muted])"), [['w.mp4', true]]);
+  nav.run(`changed('v.mp4', { type: 'nav.open', href: '#chat-top_here' }); A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md', here: true })`);
+  assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.file.canLink, sent.map(([name, m]) => [name, m.muted])]`),
+    ['0:artifacts/d.md', '0:artifacts/w.mp4', false, [['w.mp4', false]]], 'when the link ends, the video it muted gets its sound back');
 });
 test('file links and work rows follow Files and can return to the previous document', async () => {
   const nav = consoleNav(true);
