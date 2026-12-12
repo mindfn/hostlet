@@ -103,7 +103,7 @@ test('a file given with a message is kept in the topic\'s folder and named to wh
   const message = t.messages.get(pointed.message.id)!;
   const said = (await t.host.runtime.serial('turn.init', { topicId: topic.id, turnId: 'turn_topics_message', member: ann, trigger: message, messages: [message], addressed: [message.id], append: false })).join('\n');
   assert.ok(said.includes(`对比 [${again.name}：${join(topic.dir, again.path)}] 和 [图片9]`), 'the mark is said with the path; a mark for no file stays as written');
-  assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）`), 'the file the text does not point at follows');
+  assert.ok(said.endsWith(`（附件：${join(topic.dir, first.path)}）\n\n未展开 0 条。`), 'the unreferenced file follows the body before the unread count');
 
   t.topics.saveDraft(topic.id, 0, '没发出去的话');
   const listedDrafts = (await (await fetch(`${base}/api/drafts`)).json()) as { topicId: string; replyTo: string | null; quote: string | null; refs: unknown[]; text: string }[];
