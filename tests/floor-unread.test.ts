@@ -656,6 +656,7 @@ test('a continuous topic_read of the floor advances progress past covered backgr
   const ask = card.parts[0] as { ask: string; rev: number };
   cards.answer(card.id, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the primary turn and the read-but-unclaimed tail to finish');
+  assert.doesNotMatch(turns()[1]!.inputText, new RegExp(marker), 'the very next turn does not repeat background the continuous read covered');
   send('Follow up after a continuous read', { replyTo: root.id });
   await until(() => turns().length === 3 && idleIn(t, topicId), 'the follow-up turn to finish');
 
@@ -888,5 +889,33 @@ test('an omission notice lets coverage pass over the omitted background', async 
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up to finish');
   assert.doesNotMatch(turns()[1]!.inputText, /First agenda note/, 'the omitted note counts as covered and is not repeated');
   assert.doesNotMatch(turns()[1]!.inputText, /Latest agenda note/, 'delivered background is not repeated either');
+  await t.close();
+});
+
+test('a turn resumed after a restart can read a later same-floor message without swallowing it', async () => {
+  let t = await testHost();
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'plain' });
+  const topicId = t.topics.create({ title: 'restart resume read' }).id;
+  const send = (host: typeof t, content: string, args: Record<string, unknown> = {}) =>
+    host.a2a.send({ topicId, from: owner, targets: [ann.id], content, ...args }).message;
+  const turns = (host: typeof t) => host.a2a.turns(topicId).filter((turn) => turn.memberId === ann.id).sort((a, b) => a.startedAt - b.startedAt);
+  const pending = (host: typeof t, id: string) => host.a2a.pending({ topicId, memberId: ann.id }).some((item) => item.messageId === id);
+
+  const root = send(t, 'Floor root', { targets: [] });
+  send(t, 'Work through the release\n!slow 3000', { replyTo: root.id });
+  await until(() => t.a2a.live(topicId).length === 1, 'the turn to be running before the restart');
+  const home = t.home;
+  await t.close(true);
+  t = await testHost(home);
+  const interrupted = turns(t)[0]!;
+  t.a2a.retry(topicId, interrupted.replyId, interrupted.id);
+  await until(() => t.a2a.live(topicId).length === 1, 'the recovery turn to run');
+  const late = send(t, 'One more thing in this floor', { replyTo: root.id });
+  const client = await mcp(t, topicId, ann.id);
+  const read = await client.tool('hostlet', 'topic_read', { thread: root.id, limit: 1 });
+  assert.match(read.text, new RegExp(late.id), 'the recovery turn sees the late message');
+  assert.equal(pending(t, late.id), true, 'seeing it does not claim it');
+  await until(() => !pending(t, late.id) && idleIn(t, topicId), 'the late message to be delivered after the recovery turn', 15_000);
+  assert.ok(turns(t).at(-1)!.inputText.includes(late.id), 'it arrives in a turn of its own');
   await t.close();
 });

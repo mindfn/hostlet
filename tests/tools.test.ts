@@ -1820,6 +1820,7 @@ test('post_message follows the message it answers and unquoted hand-overs stop a
   assert.equal(turnOf(pat.id).read.length, 1, 'pat\'s client takes nothing during a turn: bob\'s messages wait');
   await asPat!.tool('hostlet', 'topic_read');
   assert.equal(turnOf(pat.id).read.length, 1, 'reading the channel shows them but does not take them into the turn');
+  assert.equal((await post(asPat!, { content: '@ann 轮到你' })).isError, true, 'what it saw still makes its turn as deep as a hand-over');
 
   for (const message of cards.pending({ topicId: topic.id })) {
     const [card] = message.parts;
@@ -1827,7 +1828,7 @@ test('post_message follows the message it answers and unquoted hand-overs stop a
     cards.answer(message.id, 'owner', { ask: card.ask, rev: card.rev, picked: ['yes'] });
   }
   await until(() => t.a2a.live(topic.id).length === 0, 'the turns to end');
-  assert.ok(!t.history(topic.id).some((line) => /再看一下/.test(line)), 'what was refused is not in the channel');
+  assert.ok(!t.history(topic.id).some((line) => /再看一下|轮到你/.test(line)), 'what was refused is not in the channel');
   await t.close();
 });
 

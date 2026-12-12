@@ -391,7 +391,10 @@ export function toolsPlugin(home: Home): Plugin {
             ...(thread !== undefined ? { thread } : {}),
             ...(after !== undefined ? { after } : before !== undefined ? { before } : {}),
           });
-          if (target === here && thread !== undefined) a2a.markCovered(here, member.id, thread, page);
+          if (target === here) {
+            a2a.markSeen(here, member.id, page.map(({ id }) => id));
+            if (thread !== undefined) a2a.markCovered(here, member.id, thread, page);
+          }
           return page.map(line).join('\n\n') || '（没有消息）';
         },
       });
@@ -405,6 +408,7 @@ export function toolsPlugin(home: Home): Plugin {
             const message = history.get(id, { includeDeleted: true });
             if (!message || message.seq === null) return `${id}：没有这条消息`;
             if (message.deletedAt !== undefined) return `${message.id}：这条消息已删除`;
+            if (message.topicId === topicId) a2a.markSeen(topicId, member.id, [message.id]);
             return line(message);
           }).join('\n\n');
         },

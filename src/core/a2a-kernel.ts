@@ -762,6 +762,14 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     return true;
   };
 
+  /** The turn has seen messages this deep without claiming them: its unquoted hand-overs count from them too. */
+  const raiseDepth = (live: RunningTurn, depths: number[]) => {
+    const next = Math.max(live.depth, ...depths);
+    if (next === live.depth) return;
+    live.depth = next;
+    db.prepare('UPDATE a2a_turns SET depth = ? WHERE id = ?').run(next, live.turnId);
+  };
+
   /** A running turn has read these too. Its unquoted hand-overs count from the deepest of all the messages it read. */
   const recordReads = (live: RunningTurn, ids: string[], depths: number[]) => {
     if (!ids.length) return;
@@ -919,6 +927,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     },
     // Narrow reads and slot mutations for delivery.
     recordReads,
+    raiseDepth,
     updateDeliveredFloor,
     setPreparedFloorDelivery: (live: RunningTurn, delivered: { floor: string; seq: number }) => { preparedFloorDelivery.set(live, delivered); },
     cancelIfAllDeleted,

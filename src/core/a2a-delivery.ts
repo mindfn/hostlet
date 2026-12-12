@@ -1275,7 +1275,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const methods: Pick<A2A, 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
-    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'markCovered' | 'defer'> = {
+    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'markSeen' | 'markCovered' | 'defer'> = {
   checkNewTopicSend(input, defaultMember) {
     const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
     const { to } = sendRecipients({ defaultMember }, { ...input, targets: resolveTargets(input.targets) },
@@ -1414,6 +1414,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     });
     channelUpdated(topicId, silentHandledForOwner(taken));
     return taken.length;
+  },
+  markSeen(topicId, memberId, messageIds) {
+    const live = kernel.liveSlot(topicId, memberId);
+    if (!live || live.followUpOf) return;
+    const visibility = kernel.visibilityOf(live);
+    const depths = messageIds.flatMap((id) => {
+      const m = messages.stored(id);
+      return m && m.to.includes(memberId) && floorOf(m) === live.thread && sameVisibility(m.visibility, visibility) ? [depthOf(id)] : [];
+    });
+    if (depths.length) kernel.raiseDepth(live, depths);
   },
   markCovered(topicId, memberId, floor, shown) {
     const live = kernel.liveSlot(topicId, memberId);
