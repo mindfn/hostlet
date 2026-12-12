@@ -690,7 +690,7 @@ test('works, signals and schedule declare the console routes and member access',
   await t.close();
 });
 
-test('direct route registrations serve streams, files, MCP and the OpenAPI document', () => {
+test('direct route registrations serve streams, files, pairing cookies, MCP and the OpenAPI document', () => {
   const src = new URL('../src/', import.meta.url);
   const routes = readdirSync(src, { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.ts')).flatMap((file) =>
     [...readFileSync(new URL(file, src), 'utf8').matchAll(/\broute\(\s*['"]([A-Z]+)['"],\s*['"]([^'"]+)['"]/g)]
@@ -709,6 +709,7 @@ test('direct route registrations serve streams, files, MCP and the OpenAPI docum
     'GET /api/topics/:id/view/files/:path',
     'GET /api/topics/:id/works/content',
     'GET /mcp/:server',
+    'POST /api/pair',
     'POST /api/plugins/install/archive',
     'POST /api/topics/:id/attachments',
     'POST /mcp/:server',

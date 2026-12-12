@@ -38,3 +38,14 @@
 .chat > .vw-float { position: absolute; top: 56px; left: 50%; translate: -50% 0; z-index: var(--z-sticky); max-width: calc(100% - 2 * var(--sp-l)); }
 .vw-float { display: inline-flex; align-items: center; gap: var(--sp-xs); height: var(--ctl-s); padding: 0 var(--sp-xs) 0 var(--sp-xs); border-radius: var(--r-full); background: var(--bg-raised); box-shadow: var(--shadow-raised); font-size: var(--fs-m); color: var(--fg-strong); white-space: nowrap; animation: arrive var(--dur-med) ease-out both; }
 .composer { width: 100%; max-width: var(--g-w); margin: 0 auto; padding: 0 var(--sp-s) var(--sp-s); background: var(--surf-anchor); border-radius: var(--r-xl); box-shadow: var(--shadow-low); position: relative; }
+
+@media (pointer: coarse) {
+  #app {
+    position: relative;
+    top: var(--visual-top, 0);
+    height: var(--visual-height, 100dvh);
+    padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
+  }
+  #app :is(input, textarea, select, [contenteditable="true"]) { font-size: max(16px, var(--fs-l)); }
+  .nav, .split.has-panel .panel { padding-bottom: env(safe-area-inset-bottom, 0); }
+}

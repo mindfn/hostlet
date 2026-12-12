@@ -3629,12 +3629,40 @@ test('the settings sidebar keeps hook injection in the prompt fragment after app
   nav.run('render = () => {};');
   mountConsolePlugin(nav, 'keys');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
-    'members', 'plugin:keys/settings', 'theme', 'ext', 'approvals', 'system', 'about',
+    'members', 'plugin:keys/settings', 'theme', 'ext', 'approvals', 'system', 'devices', 'about',
   ]);
   mountConsolePlugin(nav, 'prompt');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
-    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'about',
+    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'devices', 'about',
   ]);
+});
+
+test('Devices offers pairing only on the local console and shows revocation on a paired phone', async () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
+  nav.run(`
+    PDL_VIEWS['page.devices'] = pdl.views['page.devices'];
+    render = () => {};
+    hlEnsure = () => {};
+    const phone = { id: 'device_1', name: 'Phone', lastSeenAt: Date.now(), lastOrigin: 'https://phone.test' };
+    let deviceList = { devices: [], origins: ['http://home.test:4170', 'https://phone.test'] };
+    hlFetch = async () => deviceList;
+  `);
+  nav.click("pdlOpenSpec({ page: 'devices', address: true })");
+  assert.deepEqual(nav.state(), ['settings', '#devices', ['devices']]);
+  const page = () => nav.run('PAGES.devices()') as string;
+  await nav.run("hlReload('devices')");
+  assert.match(page(), /hlPairStart/);
+  assert.match(page(), /此地址使用 HTTP/);
+  nav.run("CHANGES.hlDeviceOrigin({ target: { value: 'https://phone.test' } })");
+  assert.doesNotMatch(page(), /此地址使用 HTTP/);
+  await nav.run("deviceList = { devices: [phone], current: phone.id }; hlReload('devices')");
+  assert.doesNotMatch(page(), /hlPairStart|id="hl-origin"/);
+  assert.match(page(), /Phone（当前设备）/);
+  assert.match(page(), /hlDeviceRevoke/);
+  nav.run("S.lang = 'en'");
+  assert.match(page(), /Revoke/);
 });
 
 test('About opens in settings and uses the running host version and localized project links', async () => {
@@ -16162,6 +16190,50 @@ test('silentHandled notices fold into an expandable single line, auto-expand on 
   `);
   assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'peer', 'a reply immediately unfolds a previously silent notice');
   assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').expandedSilent"), false);
+});
+
+test('chat stream and composer widen to 13 grid columns while preserving non-chat grid and ruler clearance', () => {
+  const tokens = JSON.parse(read('theme/tokens.json'));
+  const theme = JSON.parse(read('theme/theme.json'));
+  const pageCss = read('pdl/library/css/page.css');
+  const chatCss = read('pdl/library/css/chat.css');
+  const messageCss = read('pdl/library/css/message.css');
+  const streamCss = read('pdl/library/css/stream.css');
+
+  assert.equal(tokens.tokens.base['--chat-g-n'], '13');
+  const findNode = (node: any, key: string): any => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.key === key) return node;
+    for (const kid of node.kids ?? []) {
+      const hit = findNode(kid, key);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  assert.equal(findNode(theme.pdl.layout.tree, 'main')?.grid?.cols, 11, 'non-chat main grid remains 11 columns');
+
+  assert.match(
+    chatCss,
+    /\.chat > \.stream,\s*\.chat > \.composer-wrap,\s*\.vw-view\[data-view="page\.topic"\]:has\(> \[data-key="hl-stage-chat"\]\) > \.vw-view\[data-view="view\.composer"\]\s*\{\s*--g-n:\s*var\(--chat-g-n,\s*13\);\s*\}/,
+  );
+  assert.match(
+    pageCss,
+    /body,\s*\[data-grid\] > \*,\s*\.chat > \.stream,\s*\.chat > \.composer-wrap,\s*\.vw-view\[data-view="page\.topic"\]:has\(> \[data-key="hl-stage-chat"\]\) > \.vw-view\[data-view="view\.composer"\]\s*\{/,
+  );
+  assert.match(
+    pageCss,
+    /--g-back:\s*clamp\(0,\s*sign\(\(100cqi - var\(--g-w\)\) \/ 2 - max\(var\(--g-pad\),\s*var\(--g-edge,\s*0px\)\) - var\(--ctl-s\) - var\(--sp-s\)\),\s*1\);/,
+  );
+
+  assert.match(messageCss, /\.msg\.peer-msg\s*\{[^}]*max-width:\s*100%;/);
+  assert.match(messageCss, /\.msg\.peer-msg:not\(\[data-surface="none"\]\)\s*\{\s*width:\s*100%;\s*\}/);
+  assert.doesNotMatch(messageCss, /--span-10/);
+
+  assert.match(streamCss, /\.vw-card\s*\{[^}]*max-width:\s*min\(var\(--g-w\),\s*100%\);/);
+  assert.match(streamCss, /\.panel\.ws \[data-view="view\.stream"\] \.stream-inner\s*\{[^}]*--g-back:\s*0;/);
+  // Without side room the middle-fold toggle stays inside the body, clear of the ruler beside it.
+  assert.match(streamCss, /\[data-fold="middle"\] > \.fold-tg\s*\{\s*position:\s*absolute;\s*right:\s*0;/);
+  assert.match(streamCss, /@container style\(--g-back: 1\)\s*\{\s*\[data-fold="middle"\] > \.fold-tg\s*\{\s*right:\s*calc\(-1 \* var\(--sp-xl\) - var\(--sp-s\)\);/);
 });
 
 test('a card asked on a member\'s behalf offers Reply even though its sender does not receive messages', () => {

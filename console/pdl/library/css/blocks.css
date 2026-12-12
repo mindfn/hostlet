@@ -104,3 +104,5 @@
 
 .panel-body:has(.vw-panes) { overflow: hidden; padding-bottom: var(--sp-m); }   /* 分栏各自滚动，工作台外层不滚；收紧底内边距，不在分栏下方留出死空白 */
 [data-key="hl-stage-view"]:has(.vw-panes) { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }   /* 任何主栏视图用 panes 都填满并各自滚 */
+
+.vw-picture { display: block; inline-size: min(100%, 14rem); block-size: auto; border-radius: var(--r-m); }
