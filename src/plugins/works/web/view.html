@@ -189,6 +189,8 @@ async function annotationReference(id) {
 }
 const script = (src) => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('读不到 ' + src)); document.head.append(s); });
 let goPage, shownPage, media, showSource, mode, anchorRoot = stage, pdfLayer, waitForPdfLayer;
+/* Each loaded page is a separate media instance, so a page that follows another can tell a reload apart. */
+const mediaViewer = Date.now().toString(36) + Math.random().toString(36).slice(2);
 const mediaCommands = new Set();
 const standalone = window.parent === window;
 let canQuote = standalone;
@@ -970,8 +972,6 @@ function documentRange(locator) {
   if (!pdfLayer && !matchesPage(locator)) return null;
   return rangeFor(pdfLayer ? pdfLayer(locator.page ?? shownPage) : anchorRoot, locator);
 }
-/* Each loaded page is a separate media instance, so a page that follows another can tell a reload apart. */
-const mediaViewer = Date.now().toString(36) + Math.random().toString(36).slice(2);
 function mediaChanged(event, fields) {
   if (!standalone) window.parent.postMessage({
     channel: 'hostlet-frame/v1', type: 'media.changed', resource, viewer: mediaViewer, event, time: media.currentTime, ...fields,
