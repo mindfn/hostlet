@@ -12,6 +12,8 @@ export type Measurement = <T>(attributes: SpanAttributes, run: () => T, tracepar
 export interface Services { spans: Span; measurements: Readonly<Partial<Record<string, Measurement>>> }
 /** Observed events: name → payload. Listeners cannot change the outcome. */
 export interface Events {
+  /** All initial host.ready callbacks have settled. */
+  'host.started': Record<string, never>;
   /** The host is closing, before plugin teardown can stop their instances. */
   'host.stopping': Record<string, never>;
 }
@@ -181,6 +183,7 @@ export class Runtime {
         this.onError(`host.ready in ${this.hookOwners.get(fn)?.plugin.name}`, error);
       }
     }
+    this.emit('host.started', {});
   }
 
   /** Register a plugin and start every plugin whose needs are now met. `stopped` registers it switched off. */

@@ -1269,12 +1269,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }
     });
     reconcileGlobalDefault();
-    // Recover interrupted turns before handing over what was still unread, once the adapters have loaded.
-    const catchUp = setTimeout(() => {
-      catchUpReady = true;
-      wakeAll();
-    }, 1500);
-    catchUp.unref();
+    // Let every initial host.ready callback finish before counting the grace period for interrupted turns.
+    let catchUp: NodeJS.Timeout | undefined;
+    const startCatchUp = () => {
+      catchUp = setTimeout(() => {
+        catchUpReady = true;
+        wakeAll();
+      }, 1500);
+      catchUp.unref();
+    };
+    if (ctx.runtime.ready) startCatchUp();
+    else ctx.on('host.started', startCatchUp);
     ctx.effect(() => clearTimeout(catchUp));
   };
 

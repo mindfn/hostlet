@@ -846,6 +846,45 @@ test('a client that reports a manual cancellation without a reason gets the host
   await t.close();
 });
 
+test('startup recovery leaves an interrupted turn claimable through the last host.ready hook', async () => {
+  const calls: ControlledCall[] = [];
+  const adapter = controlledTurns(calls);
+  const before = await testHost(undefined, [adapter]);
+  const ann = before.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const { id: topicId } = before.topics.create({ title: 'Late restart receipt' });
+  before.say(topicId, `${mention('ann')} INTERRUPTED INPUT`);
+  await until(() => calls.length === 1, 'first delivery');
+  const { turnId, messageId } = before.a2a.live(topicId)[0]!;
+  await before.close(true);
+
+  let claimed: string[] = [];
+  const slowRestore: Plugin = {
+    name: 'test-slow-restore', needs: ['a2a'],
+    start(ctx) {
+      ctx.hook('host.ready', async () => {
+        // Model an asynchronous restore lasting longer than the catch-up delay.
+        await new Promise((resolve) => setTimeout(resolve, 2100));
+        const turns = ctx.get('a2a').claimInterrupted([{ topicId, memberId: ann.id, turnId }], () => ({
+          from: { kind: 'system', id: 'fixture' }, content: 'LATE RESTART RECEIPT',
+        }));
+        claimed = turns.map((turn) => turn.id);
+      });
+    },
+  };
+  const back = await testHost(before.home, [adapter, slowRestore]);
+  try {
+    assert.deepEqual(claimed, [turnId], 'recovery must not preempt a startup receipt');
+    await until(() => calls.length === 2, 'resume with the restart receipt');
+    assert.equal(back.a2a.live(topicId)[0]!.messageId, messageId);
+    assert.match(calls[1]!.input.text, /LATE RESTART RECEIPT/);
+    endTurn(calls[1]!, 'completed', 'done');
+    await until(() => back.a2a.live(topicId).length === 0, 'completion');
+    assert.equal(calls.length, 2);
+  } finally {
+    await back.close();
+  }
+});
+
 test('retrying an older reply during startup preserves the other interrupted turn', async () => {
   const calls: ControlledCall[] = [];
   const adapter = controlledTurns(calls);

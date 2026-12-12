@@ -974,8 +974,9 @@ test('a turn resumed after a restart can read a later same-floor message without
   const home = t.home;
   await t.close(true);
   t = await testHost(home);
+  // Recovery of the cut turn is the host's: it may already have started by the time the host is back.
   const interrupted = turns(t)[0]!;
-  t.a2a.retry(topicId, interrupted.replyId, interrupted.id);
+  if (!t.a2a.live(topicId).length && turns(t).length === 1) t.a2a.retry(topicId, interrupted.replyId, interrupted.id);
   await until(() => t.a2a.live(topicId).length === 1, 'the recovery turn to run');
   const late = send(t, 'One more thing in this floor', { replyTo: root.id });
   const client = await mcp(t, topicId, ann.id);

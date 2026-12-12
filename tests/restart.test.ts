@@ -138,14 +138,17 @@ test('restart: receipts split wait time from actual restart time in both languag
   record.askers[0]!.askedAt = stoppedAt - 125_000;
   writeFileSync(pending, JSON.stringify(record));
 
+  const startingAt = Date.now();
   const back = await testHost(before.home);
+  const startup = (Date.now() - startingAt) / 1000;
   const notices = () => back.host.runtime.get('notices').list();
   await until(() => notices().some((n) => n.text.includes('timing check')), 'receipt arrives', 6000);
   const receipt = notices().find((n) => n.text.includes('timing check'))!;
   const zhMatch = receipt.text.match(/^宿主重启好了。重启等待耗时：2 分 5 秒，实际重启耗时：(\d+(?:\.\d+)?) 秒。/);
   assert.ok(zhMatch, receipt.text);
   const actualSec = Number(zhMatch[1]);
-  assert.ok(actualSec >= 1.5 && actualSec < 3, `expected actual restart time excluding 2s receipt delay, got ${actualSec}s`);
+  // The 1.5 s before the stop plus however long this host took to start, without the receipt's own delay.
+  assert.ok(actualSec >= 1.5 && actualSec < 1.5 + startup + 0.5, `expected actual restart time excluding 2s receipt delay, got ${actualSec}s (startup ${startup}s)`);
   const i18n = back.host.runtime.get('i18n');
   assert.match(i18n.render(receipt.i18n, '', 'en'), new RegExp(`^Host restart completed\\. Wait time: 2m 5s, actual restart: ${zhMatch[1]}s\\.`));
   await back.close();
@@ -328,8 +331,8 @@ test('restart: a person can say not to wait, also for a request that is waiting;
   await t.close(true);
 
   const back = await testHost(t.home);
-  assert.deepEqual(back.a2a.turns(topic.id).map((turn) => turn.status), ['failed'], 'the cut turn is left for the restart plugin to claim');
-  assert.equal(back.messages.get(live.messageId)?.terminal?.status, 'failed');
+  assert.equal(back.a2a.turns(topic.id).find((turn) => turn.id === live.turnId)?.status, 'failed', 'the cut turn is closed as failed and left for the restart plugin to claim');
+  // The restart plugin may already be resuming it in place by now, which clears the reply's terminal state.
   assert.match(back.messages.get(live.messageId)!.content, /^first-/);
   await until(() => back.history(topic.id).some((line) => /^restart: 宿主重启好了[\s\S]*被打断了/.test(line)), 'ann is told its turn was cut off', 6000);
   await until(() => back.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'and is woken by it', 12_000);
