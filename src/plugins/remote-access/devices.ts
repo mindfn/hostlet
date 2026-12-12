@@ -70,11 +70,13 @@ export function openDevices(home: Home, file: string, changed: (ended?: string) 
       cancel();
       return { id, credential: id + '.' + token };
     },
-    authenticate(origin: string, credential: string) {
+    async authenticate(origin: string, credential: string, verifyKey?: () => Promise<boolean>) {
       const parts = /^([a-z0-9_-]+)\.([\w-]{43})$/i.exec(credential);
       if (!parts) return;
       const device = devices.find(d => d.id === parts[1] && d.origin === origin);
       if (!device || !alive(device) || digest(parts[2]!).toString('hex') !== device.hash) return;
+      // Only a valid device may start scrypt. It can be revoked or expire while the key is checked.
+      if (verifyKey && (!await verifyKey() || !devices.includes(device) || !alive(device))) return;
       device.lastSeenAt = Date.now();
       dirty = true;
       return device.id;

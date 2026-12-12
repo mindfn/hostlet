@@ -6,6 +6,8 @@ import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as wait } from 'node:timers/promises';
+import { accessKey } from '../src/plugins/remote-access/access-key.ts';
+import { createGateway } from '../src/plugins/remote-access/gateway.ts';
 import { testDirectory, testHost } from './helpers.ts';
 
 const remote = 'https://pair.test';
@@ -273,6 +275,76 @@ test('the optional key supplements pairing and native device credentials', integ
   assert.equal((await local.read(stop, 'POST', {})).status, 200);
   assert.equal((await local.read(channel, 'POST', { ...reuse, hostname: 'second.test' })).status, 200);
   assert.equal((await client(url, 'https://second.test', cookie).read('/api/devices')).status, 401);
+});
+
+test('native requests verify the device before the key and renew only after both checks', integration, async t => {
+  const { home, dir, url } = await fixture(t);
+  const f = await testHost(home);
+  const key = accessKey(f.host.home, join(dir, 'test-key.json'));
+  const gateway = createGateway(f.host.home, dir, f.host.runtime.get('entry'), {
+    deviceFile: join(dir, 'test-devices.json'), key, changed() {},
+  });
+  t.after(async () => { await gateway.close(); await f.close(); });
+  await key.update('test-only');
+  await gateway.listen(Number(new URL(url).port));
+  gateway.publish(remote);
+  const phone = client(url);
+  async function pair() {
+    const paired = await phone.pair(gateway.devices.start(remote).code, 'test-only');
+    assert.equal(paired.status, 200);
+    const cookie = paired.cookie!.split(';')[0]!;
+    return { cookie, id: paired.json().deviceId, credential: cookie.slice(cookie.indexOf('=') + 1) };
+  }
+  const { cookie, id, credential } = await pair();
+  const other = await pair();
+  // An explicit device header takes priority even when the request also carries a valid cookie.
+  const read = (device: string, supplied = 'test-only') => phone.read('/api/remote', 'GET', undefined, {
+    cookie, 'x-hostlet-device': device, 'x-hostlet-access-key': supplied,
+  });
+  const verify = t.mock.method(key, 'matchesKey');
+  const seen = () => gateway.devices.list()[0]!.lastSeenAt;
+  const initial = seen();
+  let now = Date.now() + 1000;
+  t.mock.method(Date, 'now', () => now);
+  assert.equal((await read('invalid')).status, 401);
+  assert.equal((await read(id + '.' + other.credential.split('.')[1])).status, 401);
+  assert.equal(verify.mock.callCount(), 0);
+  assert.equal((await read(credential, 'wrong')).status, 401);
+  assert.equal(seen(), initial);
+  assert.equal((await read(credential)).status, 200);
+  assert.equal(verify.mock.callCount(), 2);
+  const renewed = seen();
+  assert.equal(renewed, now);
+
+  now += 1000;
+  verify.mock.mockImplementationOnce(async () => { gateway.publish('https://other.test'); return true; });
+  assert.equal((await read(credential)).status, 401);
+  assert.equal(seen(), renewed);
+  gateway.publish(remote);
+  verify.mock.mockImplementationOnce(async () => { gateway.devices.revoke(id); return true; });
+  assert.equal((await read(credential)).status, 401);
+  verify.mock.mockImplementationOnce(async () => { now += 90 * 86_400_000; return true; });
+  assert.equal((await read(other.credential)).status, 401);
+  assert.deepEqual(gateway.devices.list(), []);
+});
+
+test('a gateway override serves the same bundled PWA manifest outside the host package', integration, async t => {
+  const { f, local, phone } = await started(t);
+  t.after(() => f.close());
+  const entry = f.host.runtime.get('entry');
+  const manifest = () => phone.read('/manifest.webmanifest');
+  const original = await manifest();
+  assert.equal(original.status, 200);
+  const source = { kind: 'local-directory', path: join(import.meta.dirname, '../src/plugins/remote-access') };
+  await entry.invoke('host.plugin_install', { source, replace: true }, {});
+  const plugin = async () => (await local.read('/api/plugins/remote-access')).json();
+  const installed = await plugin();
+  assert.equal(installed.overrides, 'builtin');
+  assert.equal(installed.state, 'started', installed.error);
+  assert.equal((await manifest()).text, original.text);
+  await entry.invoke('host.plugin_uninstall', { name: 'remote-access' }, {});
+  assert.equal((await plugin()).overrides, undefined);
+  assert.equal((await manifest()).text, original.text);
 });
 
 test('the gateway owns its port, rebinds only after a successful listen and restores its own settings', integration, async t => {
