@@ -438,7 +438,15 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
   type Evidence = WatchedFailure | undefined | (() => Promise<WatchedFailure | undefined>);
   let evidence: Evidence;
   scene(() => ({}));
-  const t = await testHost(undefined, [fake(() => ({ watchFailure: () => () => typeof evidence === 'function' ? evidence() : evidence }))]);
+  // The check is armed with the variables the client process was started with.
+  const armedWith: (string | undefined)[] = [];
+  const t = await testHost(undefined, [fake(() => ({
+    env: { HOSTLET_TEST_STARTED: 'prepared' },
+    watchFailure: (_sessionId, env) => {
+      armedWith.push(env.HOSTLET_TEST_STARTED);
+      return () => typeof evidence === 'function' ? evidence() : evidence;
+    },
+  }))]);
   const agent = t.members.save({ name: 'Fake', adapter: 'fake' });
   const topic = t.topics.create({ title: 'Turn outcome' }).id;
   const finished: Events['turn.ended'][] = [];
@@ -473,6 +481,8 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
       assert.deepEqual(message?.terminal, status === 'completed' ? undefined : { status, reason: error }, input);
       assert.deepEqual(reported, {}, input);
     }
+    assert.ok(armedWith.length >= cases.length - 1);
+    assert.deepEqual(new Set(armedWith), new Set(['prepared']));
   } finally {
     off();
     await t.close();
