@@ -856,11 +856,10 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
       media.addEventListener(name, () => {
         if (mediaCommands.delete(action)) return;
         say(action, { time: media.currentTime });
-        if (!standalone) window.parent.postMessage({
-          channel: 'hostlet-frame/v1', type: 'media.changed', resource, event: action, time: media.currentTime,
-        }, location.origin);
+        mediaChanged(action);
       });
     }
+    mediaReady.then((ready) => { if (ready) mediaChanged('ready'); });
   } else if (renderer === 'pdf') {
     await showPdf(content);
   } else if (renderer === 'docx') {
@@ -970,6 +969,13 @@ function documentRange(locator) {
   if (locator.view && locator.view !== mode) return null;
   if (!pdfLayer && !matchesPage(locator)) return null;
   return rangeFor(pdfLayer ? pdfLayer(locator.page ?? shownPage) : anchorRoot, locator);
+}
+/* Each loaded page is a separate media instance, so a page that follows another can tell a reload apart. */
+const mediaViewer = Date.now().toString(36) + Math.random().toString(36).slice(2);
+function mediaChanged(event, fields) {
+  if (!standalone) window.parent.postMessage({
+    channel: 'hostlet-frame/v1', type: 'media.changed', resource, viewer: mediaViewer, event, time: media.currentTime, ...fields,
+  }, location.origin);
 }
 async function mediaAct(event) {
   if (event === 'play' && media?.paused) {
@@ -1250,9 +1256,7 @@ if (sourceReady || (resource && annotationId)) {
     if (event.source !== window.parent || event.origin !== location.origin || !media ||
         command?.channel !== 'hostlet-frame/v1' || command.type !== 'media.control' || command.resource !== resource) return;
     if (command.report) {
-      mediaReady.then(() => window.parent.postMessage({
-        channel: 'hostlet-frame/v1', type: 'media.changed', resource, event: 'report', report: command.report, time: media.currentTime,
-      }, location.origin));
+      mediaReady.then(() => mediaChanged('report', { report: command.report }));
       return;
     }
     if (typeof command.muted === 'boolean') media.muted = command.muted;
