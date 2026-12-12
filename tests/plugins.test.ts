@@ -2289,7 +2289,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
     const configRes = (await (await fetch(`${t.host.url}/api/config`)).json()) as { groups: { scope: string; fields: { key: string }[] }[] };
     const coreKeys = new Set([
       'plugins.disabled', 'plugins.registries',
-      'a2a.recent', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
+      'a2a.inputBudget', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
       'a2a.autoAllow', 'instances.keepAlive', 'instances.idleMinutes', 'instances.max',
       'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars', 'topics.locateFollow',
       'owner.name', 'owner.handle',

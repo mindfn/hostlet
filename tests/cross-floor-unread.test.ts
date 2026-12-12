@@ -166,7 +166,7 @@ test('only an ordinary success confirms the scan, and launch reuses it across re
   unchanged.finish();
 });
 
-test('only public anchors count toward the configured tail, including conversation reminders', async (t) => {
+test('the visible tail includes the trigger, public replies and conversation reminders', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
   const current = f.send('current floor');
@@ -177,7 +177,6 @@ test('only public anchors count toward the configured tail, including conversati
   f.say('establish waterline', current);
   const first = await f.next(1);
   first.finish();
-  f.lab.config.set('settings', 'a2a.recent', 4);
   const earliest = f.send('omitted entry', { replyTo: oldest.id });
   const middleActivity = f.send('one visible message', { replyTo: middle.id });
   f.send('private reply in a public floor', { replyTo: middle.id, visibility: [owner.id] });
@@ -197,22 +196,22 @@ test('only public anchors count toward the configured tail, including conversati
   const wake = f.say('same floor wake-up', current);
   const second = await f.next(2);
   const directory = block(second.text);
-  assert.equal(directory.split('\n').filter((line) => line.startsWith('↳')).length, 4);
-  for (const m of [middleActivity, main, recentActivity, reminder]) assert.ok(directory.includes(`${m.id} · #${m.seq}`), directory);
+  assert.equal(directory.split('\n').filter((line) => line.trimStart().startsWith('↳')).length, 5);
+  for (const m of [earliest, middleActivity, main, recentActivity, reminder]) assert.ok(directory.includes(`${m.id} · #${m.seq}`), directory);
   assert.ok(directory.includes('定时提醒') && directory.includes('public reminder'));
-  assert.ok(directory.includes(`另有 1 条旁观消息省略，序号 ${earliest.seq}–${earliest.seq}，用 topic_read(after=${earliest.seq! - 1})`));
+  assert.match(second.text, /未展开 0 条。$/);
   assert.ok(!directory.includes(secret.id));
   assert.ok(!directory.includes(`#${hidden.seq}`));
   assert.ok(!directory.includes(`#${noise.seq}`));
-  assert.ok(!directory.includes(oldest.id));
+  assert.ok(directory.includes(oldest.id));
   assert.deepEqual(f.lab.a2a.live(f.topic.id)[0]?.read, [wake.id]);
   second.finish();
 });
 
-test('zero anchors still reports an omission and confirms only the completed scan', async (t) => {
+test('a minimal budget still reports an omission and confirms only the completed scan', async (t) => {
   const home = testDirectory('cross-floor-off-');
   const f = await fixture(home);
-  f.lab.config.set('settings', 'a2a.recent', 0);
+  f.lab.config.set('settings', 'a2a.inputBudget', 1);
   t.after(() => f.lab.close());
   const other = f.send('other floor');
   f.say('start session');
@@ -223,45 +222,34 @@ test('zero anchors still reports an omission and confirms only the completed sca
   const second = await f.next(2);
   assert.match(second.text, /just this sentence/);
   assert.doesNotMatch(second.text, /elsewhere while disabled|↳/);
-  assert.match(second.text, /另有 1 条旁观消息省略/);
+  assert.match(second.text, /共 1 条未读没有展开/);
   assert.equal(f.cutoff(), 2);
   second.finish();
   assert.equal(f.cutoff(), 4);
 });
 
-test('the default public tail has six 60-code-point anchors and exactly counts omissions across directed gaps', async (t) => {
+test('public excerpts respect the shared budget and count Unicode code points', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
+  f.lab.config.set('settings', 'a2a.inputBudget', 800);
   f.lab.a2a.hold(true);
-  const oldest = f.send('omit one');
   const body = '🧭'.repeat(121) + ' full instruction';
-  const first = f.say(body);
-  const lastOmitted = f.send('omit two');
-  const anchors = Array.from({ length: 6 }, (_, i) => f.send(String(i) + '🙂'.repeat(80)));
+  f.say(body);
+  const anchors = Array.from({ length: 18 }, (_, i) => f.send(i.toString().padStart(2,'0') + '🙂'.repeat(80)));
   f.lab.a2a.hold(false);
   const attempt = await f.next(1);
   assert.ok(attempt.text.includes(body));
-  const bg = block(attempt.text);
-  assert.ok(bg.includes(`另有 2 条旁观消息省略，序号 ${oldest.seq}–${lastOmitted.seq}，用 topic_read(after=0)`), bg);
-  assert.ok(!bg.includes(first.id) && !bg.includes('omit'));
-  const lines = bg.split('\n').filter((line) => line.startsWith('↳'));
-  assert.equal(lines.length, 6);
-  for (const [index, m] of anchors.entries()) {
-    const line = lines[index]!;
-    assert.ok(line.includes(`${m.id} · #${m.seq}`));
+  const lines = block(attempt.text).split('\n').filter((line) => line.startsWith('↳'));
+  assert.ok(lines.length >= 2 && lines.length < anchors.length);
+  for (const [index, line] of lines.entries()) {
+    assert.ok(line.includes(anchors.at(-1 - index)!.id));
     const excerpt = line.slice(line.lastIndexOf(') ') + 2);
     assert.equal([...excerpt].length, 60);
-    assert.equal(excerpt, String(index) + '🙂'.repeat(58) + '…');
+    assert.ok(excerpt.endsWith('🙂'.repeat(57) + '…'));
   }
-  assert.doesNotMatch(attempt.text, /defer_message|同主题其他楼|处理中：/);
+  assert.ok(attempt.text.includes('共 ' + (anchors.length - lines.length) + ' 条未读没有展开'));
+  assert.ok(attempt.text.endsWith('topic_read(after=1)'));
   attempt.finish();
-  f.lab.config.set('settings', 'a2a.recent', 10);
-  for (let i = 0; i < 11; i++) f.send(`new background ${i}`);
-  f.say('second ordinary batch');
-  const second = await f.next(2);
-  assert.equal(block(second.text).match(/^↳/gm)?.length, 10);
-  assert.match(block(second.text), /另有 1 条旁观消息省略/);
-  second.finish();
 });
 
 test('running peers are current, on-topic and visible to the whole receiving audience', async (t) => {
@@ -285,4 +273,102 @@ test('running peers are current, on-topic and visible to the whole receiving aud
   assert.doesNotMatch(next.text, /处理中：/);
   next.finish();
   privateTurn.finish();
+});
+
+test('a fifty-message tail traces deep replies back to two different requests including a forwarded floor', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const other = f.lab.topics.create({ title: 'Source' });
+  f.lab.a2a.hold(true);
+  const head = f.send('A_TOO_FAR');
+  const why = f.send('A_REASON', { replyTo: head.id });
+  const near = f.send('A_PARENT', { replyTo: why.id });
+  const first = f.say('A_REQUEST', near);
+  let latestA = first;
+  for (let i = 1; i <= 21; i++) latestA = f.send('A_NODE_' + i + (i === 21 || i === 12 ? ' ' + '界'.repeat(100) + 'A_END_' + i : ''), { replyTo: latestA.id });
+  const forwarded = f.lab.messages.publish({ topicId: f.topic.id, from: owner, content: 'B_FORWARD',
+    parts: [{ type: 'reference', dir: 'in', title: other.title, address: 'chat-' + other.id }] });
+  const second = f.say('B_REQUEST', forwarded);
+  let latestB = second;
+  for (let i = 1; i <= 21; i++) latestB = f.send('B_NODE_' + i, { replyTo: latestB.id });
+  latestA = f.send('LATEST_A', { replyTo: latestA.id });
+  latestB = f.send('LATEST_B', { replyTo: latestB.id });
+  assert.equal(latestB.seq, 50);
+  f.lab.a2a.hold(false);
+  const input = await f.next(1);
+  const [live] = f.lab.a2a.live(f.topic.id);
+  assert.deepEqual(live!.delivered, [first.id, second.id]);
+  assert.deepEqual(live!.read, [first.id]);
+  assert.equal(live!.replyTo, first.id);
+  assert.match(input.text, /B_FORWARD[\s\S]*B_REQUEST[\s\S]*LATEST_B[\s\S]*A_REASON[\s\S]*A_PARENT[\s\S]*A_REQUEST[\s\S]*LATEST_A/);
+  assert.match(input.text, /A_END_21/, 'the two most recent descendants are supplied in full');
+  assert.match(input.text, /A_NODE_12/, 'middle nodes retain short anchors');
+  assert.doesNotMatch(input.text, /A_TOO_FAR|A_END_12/);
+  for (const item of [first, second]) assert.ok(input.text.includes('topic_read(thread=' + item.id + ')'));
+  input.finish();
+  const next = await f.next(2);
+  assert.deepEqual(f.lab.a2a.live(f.topic.id)[0]!.delivered, [second.id]);
+  next.finish();
+});
+
+test('an oversized oldest request retains its full body, and hidden tasks wait through new activity', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.lab.a2a.hold(true);
+  const long = 'FIRST_REQUEST' + '🌊'.repeat(6100) + 'COMPLETE_END';
+  const first = f.say(long);
+  const missing = [f.say('QUEUED_TWO'), f.say('QUEUED_THREE')];
+  f.send('old activity');
+  f.send('recent activity');
+  f.lab.a2a.hold(false);
+  const one = await f.next(1);
+  const live = () => f.lab.a2a.live(f.topic.id)[0]!;
+  const pending = () => f.lab.a2a.pending({ topicId: f.topic.id, memberId: f.member.id }).map((m) => m.messageId);
+  assert.deepEqual(live().delivered, [first.id]);
+  assert.deepEqual(live().read, [first.id]);
+  assert.match(one.text, /还有 2 条 @ 你、共 4 条未读没有展开。topic_read/);
+  assert.ok(one.text.includes(long));
+  assert.doesNotMatch(one.text, /QUEUED_TWO|QUEUED_THREE/);
+  f.lab.a2a.hold(true);
+  one.finish();
+  await until(() => !f.lab.a2a.live(f.topic.id).length, 'first receipt committed');
+  assert.deepEqual(pending(), missing.map((m) => m.id));
+  f.lab.config.set('settings', 'a2a.inputBudget', 1);
+  for (const [i, request] of missing.entries()) {
+    f.send('new post ' + i);
+    f.send('newer post ' + i);
+    f.lab.a2a.hold(false);
+    const input = await f.next(i + 2);
+    assert.equal(live().replyTo, request.id);
+    assert.deepEqual(live().delivered, [request.id]);
+    assert.ok(input.text.includes(request.content));
+    f.lab.a2a.hold(true);
+    input.finish();
+    await until(() => !f.lab.a2a.live(f.topic.id).length, 'next receipt committed');
+    assert.deepEqual(pending(), missing.slice(i + 1).map((m) => m.id));
+  }
+});
+
+test('requests consume the shared Unicode budget before paths or observers and newest requests fill the remaining room', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.lab.config.set('settings', 'a2a.inputBudget', 780);
+  f.lab.a2a.hold(true);
+  const oldest = f.say('FIRST ' + '🌕'.repeat(250));
+  const middle = f.say('MIDDLE ' + 'm'.repeat(250));
+  const newest = f.say('LAST ' + '🌑'.repeat(250));
+  f.send('Observer ' + 'x'.repeat(120));
+  f.lab.a2a.hold(false);
+  const one = await f.next(1);
+  const live = () => f.lab.a2a.live(f.topic.id)[0]!;
+  assert.deepEqual(live().delivered, [oldest.id, newest.id]);
+  assert.deepEqual(live().read, [oldest.id, newest.id]);
+  assert.ok(one.text.includes(oldest.content) && one.text.includes(newest.content));
+  assert.doesNotMatch(one.text, /MIDDLE/);
+  assert.match(one.text, /还有 1 条 @ 你、共 \d+ 条未读没有展开。topic_read/);
+  one.finish();
+  const two = await f.next(2);
+  assert.deepEqual(live().delivered, [middle.id]);
+  assert.ok(two.text.includes(middle.content));
+  two.finish();
 });

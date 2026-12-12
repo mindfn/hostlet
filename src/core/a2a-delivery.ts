@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Ctx } from '../runtime/runtime.ts';
+import { deliveryWindow } from './a2a-window.ts';
 import { deliveryWaits } from './a2a-waits.ts';
 import { address } from './address.ts';
 import { MAX_ATTACHMENT_BYTES } from './attachments.ts';
@@ -455,7 +456,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       || (part.type === 'reference' && part.dir !== 'out') || (part.type === 'text' && part.text.trim()));
   // Freeze the public background independently of receipts. Do the audience check before counting omissions.
   const background = (topicId: string, memberId: string, cutoff: number, batch: Message[]) => {
-    const floors = new Set(batch.map((m) => m.thread ?? m.id));
     const start = cursorOf(topicId, memberId);
     const publicRefs = new Map<string, boolean>();
     const isPublic = (id: string) => {
@@ -470,23 +470,21 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if ((m.thread && !isPublic(m.thread)) || (m.replyTo && !isPublic(m.replyTo))) return false;
       return !m.to.length || !isOperationalNotice(m) || (m.from.kind === 'member' && members.get(m.from.id)?.needsHandling);
     });
-    // Anchor a few recent roots, then fit the newest related nodes in the same public window.
-    const limit = config.get<number>('settings', 'a2a.recent');
-    const selected = new Set<string>();
-    const roots = limit ? candidates.filter((m) => !m.thread).slice(-Math.min(3, Math.ceil(limit / 2))) : [];
-    for (const m of roots) {
-      floors.add(m.id);
-      selected.add(m.id);
-    }
-    for (let i = candidates.length - 1; i >= 0 && selected.size < limit; i--) {
-      const m = candidates[i]!;
-      if (!m.thread || floors.has(m.thread)) selected.add(m.id);
-    }
-    const omitted = candidates.filter((m) => !selected.has(m.id));
-    return {
-      messages: candidates.filter((m) => selected.has(m.id)),
-      skipped: omitted.length ? { count: omitted.length, from: omitted[0]!.seq!, to: omitted.at(-1)!.seq! } : undefined,
-    };
+    return project(topicId, memberId, batch, candidates, start);
+  };
+  const project = (topicId: string, memberId: string, batch: Message[], candidates: Message[], start: number) => {
+    const scope = batch[0]!.visibility;
+    const measure = ctx.runtime.has('turnBlocks')
+      ? ctx.get('turnBlocks')(topicId, members.get(memberId)!, scope, batch.length) : undefined;
+    const reader = messages.forMember(memberId);
+    return deliveryWindow(batch, candidates, start, config.get<number>('settings', 'a2a.inputBudget'),
+      (m, kind, first) => {
+        const input = kind === 'request' ? waits.input(m, memberId) : m;
+        return measure ? measure(input, kind, first) : [...withExcerpts(input, input.content)].length + 2;
+      }, (id) => {
+        const m = reader.get(id);
+        return m?.topicId === topicId && visibleInTurn(m.visibility, memberId, scope) ? m : undefined;
+      });
   };
 
   /**
@@ -554,12 +552,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     let depth: number;
     let options: OpenTurnOptions;
     let cutoff: number | undefined;
+    let context: ReturnType<typeof deliveryWindow> | undefined;
     let batch: Message[];
     if (Array.isArray(input)) {
       const first = input[0]!;
       const split = input.findIndex((m) => !sameVisibility(m.visibility, first.visibility));
       batch = split < 0 ? input : input.slice(0, split);
       cutoff = messages.lastSeq(topicId);
+      context = background(topicId, member.id, cutoff, batch);
+      batch = context.requests;
+      if (context.excluded.length) postponed = new Set([...postponed, ...context.excluded]);
       depth = Math.max(...batch.map((m) => depthOf(m.id)));
       options = { replyTo: first.id, thread: floorOf(first), visibility: first.visibility };
     } else {
@@ -577,7 +579,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     }
     const ids = batch.map((m) => m.id);
     const own = ids.filter(atDefault(options.replyTo, options.thread, options.visibility));
-    const context = cutoff === undefined ? undefined : background(topicId, member.id, cutoff, batch);
     const previous = options.previous?.turn;
     const mode: RetryMode = previous && previous.dispatchedAt !== null && previous.sessionId && previous.sessionId === sessionId
       && !opening && kernel.latestTurnId(topicId, member.id) === previous.id
@@ -617,7 +618,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (!prepare || withScene !== sceneNeeded) {
         prepare = prepareInput({
           topicId, turnId: live.turnId, member, opening: sceneNeeded, append: false, crossFloor: own.length !== ids.length,
-          messages: [...batch, ...(context?.messages ?? [])], skipped: context?.skipped,
+          messages: [...batch, ...(context?.messages ?? [])], skipped: context?.skipped, trees: context?.trees, full: context?.full,
           reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
           ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}),
         }, batch);
@@ -650,18 +651,21 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const appendTo = async (live: RunningTurn, member: Member, addressed: Message[]): Promise<boolean> => {
     const visibility = kernel.visibilityOf(live);
     const split = addressed.findIndex((m) => !sameVisibility(m.visibility, visibility));
-    const batch = split < 0 ? addressed : addressed.slice(0, split);
-    if (!batch.length) return false;
+    if (!addressed.length || split === 0) return false;
+    const context = project(live.topicId, member.id, split < 0 ? addressed : addressed.slice(0, split), [], cursorOf(live.topicId, member.id));
+    const batch = context.requests;
     const own = atDefault(live.replyTo, live.thread, visibility);
     const prepare = prepareInput({
-      topicId: live.topicId, turnId: live.turnId, member, messages: batch, append: true,
+      topicId: live.topicId, turnId: live.turnId, member, messages: [...batch, ...context.messages], append: true, trees: context.trees, full: context.full, skipped: context.skipped,
       crossFloor: batch.some(({ id }) => !own(id)),
       reply: { replyTo: live.replyTo, thread: live.thread, visibility },
     }, batch);
     const input = await prepare();
     const eligible = new Set(awaitingDelivery(live.topicId, member.id).map(({ id }) => id));
     if (batch.some(({ id }) => !eligible.has(id) || live.delivered.includes(id))) return false;
-    return appendInput(live, batch, input);
+    const appended = await appendInput(live, batch, input);
+    if (appended && context.excluded.length) returned.set(live, new Set([...(returned.get(live) ?? []), ...context.excluded]));
+    return appended;
   };
 
   const readingNow = new Map<string, Set<string> | null>();

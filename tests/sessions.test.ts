@@ -921,7 +921,7 @@ test('a session made outside the host is taken into a topic: it remembers, and i
 
   const followup = t.say(topic.id, `${mention('dev')} and again`).message;
   await until(() => outside.kept().terminal!.heard.length === 3, 'the second turn');
-  assert.equal(outside.kept().terminal!.heard[2], `用户 在主线找你。（${followup.id}）\n\n@dev and again`, 'told once: later turns carry only what is new');
+  assert.equal(outside.kept().terminal!.heard[2], `用户 在主线找你。（${followup.id}）\n\n@dev and again\n\n未展开 0 条。`, 'told once: later turns carry only what is new');
 
   // A pair's session is its own: not taken twice, not by another topic.
   assert.match(((await (await post('adopt', { memberId: dev.id, sessionId: 'terminal' })).json()) as { error: string }).error, /已经是这个会话/);

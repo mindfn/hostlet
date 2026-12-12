@@ -188,7 +188,7 @@ test('cards that need a fill, change who approves, or have no snapshot stay for 
   assert.match(await tryCard(await t.ask('demo.loose', { what: 'x' })), /没有记下当时的对象快照/);
   const config = t.entry.ops().ops.find((one) => one.name === 'host.config_set')!;
   assert.match(config.consent!({ scope: 'settings', updates: { 'approval.rules': [] } } as never)!, /approval\.rules/);
-  assert.equal(config.consent!({ scope: 'settings', updates: { 'a2a.recent': 5 } } as never), undefined);
+  assert.equal(config.consent!({ scope: 'settings', updates: { 'a2a.inputBudget': 5 } } as never), undefined);
   assert.deepEqual(state.runs, []);
 });
 

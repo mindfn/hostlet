@@ -164,10 +164,9 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.hook('session.init', ({ topicId, member }) =>
         parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'));
-      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, running = [], skipped, append, note, reply, crossFloor }) => {
-        const lang = currentLang();
-        const en = lang === 'en';
-        const isOpening = opening === true;
+      // Admission and rendering share the exact same message blocks. The host owns ordering and receipts.
+      const format = (topicId: string, member: Member, turnVisibility: Message['visibility'], bounded: boolean, messages: Message[] = []) => {
+        const lang = currentLang(), en = lang === 'en';
         // A reply that failed says so in place of what it did not get to say: whoever asked for it is woken to read it.
         const said = (m: Message) => {
           const reason = m.terminal?.reason?.slice(0, 300);
@@ -183,7 +182,6 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const roots = new Set(messages.flatMap((m) => m.thread ? [m.thread] : []));
         const expanded = new Set<string>();
         const reader = history.forMember(member.id);
-        const turnVisibility = reply?.visibility ?? trigger?.visibility;
         const referenceMessage = (id: string) => {
           const m = reader.get(id, { includeDeleted: true });
           return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility) ? m : undefined;
@@ -199,7 +197,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const m = referenceMessage(id);
           if (!m) return en ? '(unavailable)' : '（不可见）';
           if (m.deletedAt !== undefined) return en ? `${id} (deleted)` : `${id}（已删除）`;
-          const excerpt = given.has(id) || expanded.has(id) || (!parent && roots.has(id)) ? '' : preview(m);
+          const excerpt = bounded || given.has(id) || expanded.has(id) || (!parent && roots.has(id)) ? '' : preview(m);
           if (excerpt) expanded.add(id);
           return en
             ? `${nameOf(m, lang)}'s ${id}${excerpt ? ` "${excerpt}"` : ''}`
@@ -208,6 +206,77 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const where = (m: Message) => en
           ? ` (${[m.id, ...(m.thread ? [`in floor of ${named(m.thread)}`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`replying to ${named(m.replyTo)}`] : [])].join(', ')})`
           : `（${[m.id, ...(m.thread ? [`在 ${named(m.thread)} 那一楼里`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`回复 ${named(m.replyTo)}`] : [])].join('，')}）`;
+        const anchor = (m: Message, full = false) => {
+          const recipients = m.to.map((id) => members.get(id)?.name ?? id);
+          const location = [m.id, `#${m.seq}`, m.thread ?? (en ? 'main line' : '主线')];
+          if (m.replyTo) location.push(`↩ ${m.replyTo}`);
+          const gist = m.deletedAt === undefined ? full ? said(m) : preview(m) : (en ? '(deleted)' : '（已删除）');
+          const who = `${recipients.length ? '→' + recipients.join(en ? ', ' : '、') + ' ' : ''}${nameOf(m, lang)}`.replace(/\s+/g, ' ');
+          return `↳ ${who} (${location.join(' · ')})${gist ? ' ' + gist : ''}`;
+        };
+        const sentByMe = (id: string) => referenceMessage(id)?.from.id === member.id;
+        // Only what the structure of a message says about it and this member, never a guess from its words.
+        const relation = (m: Message) => {
+          const handed = m.parts.find((p): p is Extract<Part, { type: 'reference' }> => p.type === 'reference' && p.dir === 'in'
+            && p.address !== `chat-${topicId}` && !p.address.startsWith(`chat-${topicId}/`));
+          if (handed) return en ? `${nameOf(m, lang)} handed this to you from "${handed.title}"` : `${nameOf(m, lang)} 从「${handed.title}」交给你`;
+          const card = m.parts.find((p): p is Extract<Part, { type: 'card' }> => p.type === 'card' && p.state === 'answered');
+          if (card) {
+            const whose = m.from.kind === 'member' && m.from.id === member.id ? (en ? 'Your card' : '你发的卡片') : (en ? `${nameOf(m, lang)}'s card` : `${nameOf(m, lang)} 的卡片`);
+            const by = card.answer ? members.get(card.answer.by)?.name ?? card.answer.by : '';
+            return en ? `${whose} was answered${by ? ` by ${by}` : ''}` : `${whose}有了答复${by ? `，${by} 作答` : ''}`;
+          }
+          if (m.terminal?.status === 'failed') return en ? `${nameOf(m, lang)} read your message, and that turn failed` : `${nameOf(m, lang)} 读了你发给它的消息，那一轮失败了`;
+          if (m.replyTo && sentByMe(m.replyTo)) return en ? `${nameOf(m, lang)} replied to your message` : `${nameOf(m, lang)} 回复了你的消息`;
+          return en ? `${nameOf(m, lang)} asks you` : `${nameOf(m, lang)} 找你`;
+        };
+        // Other messages the sender mentions, beyond the ones the reply already follows.
+        const pointedAt = (m: Message) => {
+          const seen = new Set<string>();
+          const pointed: string[] = [];
+          for (const [, targetTopic, id] of m.content.matchAll(/(?:#chat-(top_[0-9a-z]+)\/)?\b(msg_[0-9a-z]+)\b/g)) {
+            if (pointed.length >= 3) break;
+            const key = `${targetTopic ?? topicId}/${id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            if (!targetTopic || targetTopic === topicId) {
+              const target = referenceMessage(id);
+              if (id !== m.id && id !== m.thread && id !== m.replyTo && target && target.deletedAt === undefined) pointed.push(named(id));
+            } else {
+              const other = topics.get(targetTopic);
+              if (other) pointed.push(en ? `"${other.title}" #chat-${targetTopic}/${id}` : `「${other.title}」#chat-${targetTopic}/${id}`);
+            }
+          }
+          return pointed.slice(0, 3);
+        };
+        const request = (m: Message, n: number, multi: boolean, chain = '') => {
+          const marks = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
+          const mark = marks[n] ?? `(${n + 1})`;
+          const pointed = pointedAt(m);
+          const hints = [];
+          if (multi) hints.push(en ? `Reply separately: post_message(replyTo: ${m.id})` : `单独回复用 post_message(replyTo: ${m.id})`);
+          if (pointed.length) hints.push(en ? `Referenced: ${pointed.join(', ')}` : `原文提到 ${pointed.join('、')}`);
+          const label = `${mark} ${relation(m)}${where(m)}${referenceMark(m)}`;
+          return [label, ...hints, chain, said(m)].filter(Boolean).join('\n');
+        };
+        return { said, byPerson, given, reader, expanded, referenceMessage, named, where, anchor, request };
+      };
+      ctx.provide('turnBlocks', (topicId, member, scope, count) => {
+        const { request, anchor } = format(topicId, member, scope, true);
+        return (m, kind, first) => {
+          const block = kind === 'request' ? request(m, count - 1, count > 1) : anchor(m, kind === 'related');
+          const link = first && (m.thread || kind !== 'request') ? 'topic_read(thread=' + m.id + ')\n' : '';
+          // Include the separator and the maximum indentation that the selected edges may require.
+          return [...(link + block)].length + 2 + (m.replyTo ? 6 : 0);
+        };
+      });
+      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, trees, full, running = [], skipped, append, note, reply, crossFloor }) => {
+        const lang = currentLang();
+        const en = lang === 'en';
+        const isOpening = opening === true;
+        const turnVisibility = reply?.visibility ?? trigger?.visibility;
+        const { said, byPerson, given, reader, expanded, referenceMessage, named, where, anchor, request } =
+          format(topicId, member, turnVisibility, !!trees, messages);
         // The first turn of a session that starts now (first time in the topic, or after a handoff): after this batch's
         // header, ② what the member still has open here, ③ the topic, ④ its last session here, fitted into the budget;
         // then a line, then what is new.
@@ -254,45 +323,28 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return scene ? `${header}\n\n${before}` : `${before}${header}\n\n`;
         };
         const lookup = en ? 'Read originals by ID with message_get.' : '按编号用 message_get 查原文。';
-        const anchor = (m: Message) => {
-          const recipients = m.to.map((id) => members.get(id)?.name ?? id);
-          const location = [m.id, `#${m.seq}`, m.thread ?? (en ? 'main line' : '主线')];
-          if (m.replyTo) location.push(`↩ ${m.replyTo}`);
-          const gist = m.deletedAt === undefined ? preview(m) : (en ? '(deleted)' : '（已删除）');
-          const who = `${recipients.length ? '→' + recipients.join(en ? ', ' : '、') + ' ' : ''}${nameOf(m, lang)}`.replace(/\s+/g, ' ');
-          return `↳ ${who} (${location.join(' · ')})${gist ? ' ' + gist : ''}`;
-        };
         const left = skipped
           ? (en
-            ? `\n(${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use topic_read(after=${skipped.from - 1}).)`
-            : `\n（另有 ${skipped.count} 条旁观消息省略，序号 ${skipped.from}–${skipped.to}，用 topic_read(after=${skipped.from - 1}) 回查。）`)
-          : '';
-        const byFloor = (nodes: Message[], render: (m: Message) => string) => {
-          const groups = new Map<string, Message[]>();
-          for (const m of nodes) {
-            const root = m.thread ?? m.id;
-            if (!groups.has(root)) groups.set(root, []);
-            groups.get(root)!.push(m);
-          }
+            ? 'Omitted ' + skipped.count + ' unread messages, including ' + (skipped.addressed ?? 0) + ' for you. '
+            : '还有 ' + (skipped.addressed ?? 0) + ' 条 @ 你、共 ' + skipped.count + ' 条未读没有展开。') + 'topic_read(after=' + (skipped.from - 1) + ')'
+          : en ? 'No unread messages omitted.' : '未展开 0 条。';
+        const renderTree = (group: Message[], render: (m: Message) => string, key?: string) => {
           const lines: string[] = [];
-          for (const [root, group] of groups) {
-            const visible = referenceMessage(root);
-            if (group.length > 1 || group[0]!.thread) {
-              const id = visible ? root : group[0]!.id;
-              lines.push((en ? 'Floor ' : '楼 ') + id + ' · topic_read(thread=' + group[0]!.id + ')');
-            }
-            // Indent only visible edges between selected nodes. No traversal of the intervening history.
-            const levels = new Map<string, number>();
-            for (const m of group) {
-              const depth = m.replyTo ? Math.min(3, 1 + (levels.get(m.replyTo) ?? 0)) : 0;
-              levels.set(m.id, depth);
-              lines.push('  '.repeat(depth) + render(m));
-            }
+          if (!group.length) return '';
+          const entry = key ?? group[0]!.id;
+          if (group.length > 1 || group[0]!.thread) lines.push('topic_read(thread=' + entry + ')');
+          const levels = new Map<string, number>();
+          for (const m of group) {
+            const depth = m.replyTo ? Math.min(3, 1 + (levels.get(m.replyTo) ?? 0)) : 0;
+            if (key && levels.has(key) && m.replyTo && !given.has(m.replyTo) && !levels.has(m.replyTo))
+              lines.push(en ? '  … intermediate replies omitted' : '  … 中间回复已省略');
+            levels.set(m.id, depth);
+            lines.push('  '.repeat(depth) + render(m));
           }
-          return lines;
+          return lines.join('\n');
         };
-        const backgroundBlock = (bg: Message[]) =>
-          `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${left}${bg.length ? ` ${lookup}\n${byFloor(bg, anchor).join('\n')}` : ''}`;
+        const backgroundBlock = (text: string) =>
+          `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${text ? ` ${lookup}\n${text}` : ''}`;
         if (!messages.length) {
           const base = trigger ? lead(en ? `${nameOf(trigger, lang)} asked you to check the latest updates in this topic.` : `${nameOf(trigger, lang)} 叫你看一下主题里的最新情况。`).trimEnd() : note ? before.trimEnd() : undefined;
           if (!base) return undefined;
@@ -308,6 +360,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           for (let depth = 0; id && depth < 2; depth++) {
             const parent = referenceMessage(id);
             if (!parent || parent.deletedAt !== undefined) break;
+            if (!given.has(id) && skipped?.addressed && parent.to.includes(member.id)) break;
             if (!given.has(id) && !expanded.has(id)) lines.unshift('↳ ' + named(id, true));
             id = parent.replyTo;
           }
@@ -317,72 +370,41 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
           const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (${only.id})` : `${nameOf(only, lang)} 在主线找你。（${only.id}）`) + said(only);
-          return base;
+          return base + '\n\n' + left;
         }
         if (only && byPerson(only) && append) {
           const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${[contextFor(only), said(only)].filter(Boolean).join('\n')}`;
-          return [text, state(), deferHint, expanded.size ? lookup : ''].filter(Boolean).join('\n\n');
+          return [text, state(), deferHint, expanded.size ? lookup : '', left].filter(Boolean).join('\n\n');
         }
         // Group for presentation only. The first addressed id still decides the default reply.
         const mine = new Set(addressed);
         const items = messages.filter((m) => mine.has(m.id));
         const rest = messages.filter((m) => !mine.has(m.id));
-        const sentByMe = (id: string) => referenceMessage(id)?.from.id === member.id;
-        // Only what the structure of a message says about it and this member, never a guess from its words.
-        const relation = (m: Message) => {
-          const handed = m.parts.find((p): p is Extract<Part, { type: 'reference' }> => p.type === 'reference' && p.dir === 'in'
-            && p.address !== `chat-${topicId}` && !p.address.startsWith(`chat-${topicId}/`));
-          if (handed) return en ? `${nameOf(m, lang)} handed this to you from "${handed.title}"` : `${nameOf(m, lang)} 从「${handed.title}」交给你`;
-          const card = m.parts.find((p): p is Extract<Part, { type: 'card' }> => p.type === 'card' && p.state === 'answered');
-          if (card) {
-            const whose = m.from.kind === 'member' && m.from.id === member.id ? (en ? 'Your card' : '你发的卡片') : (en ? `${nameOf(m, lang)}'s card` : `${nameOf(m, lang)} 的卡片`);
-            const by = card.answer ? members.get(card.answer.by)?.name ?? card.answer.by : '';
-            return en ? `${whose} was answered${by ? ` by ${by}` : ''}` : `${whose}有了答复${by ? `，${by} 作答` : ''}`;
-          }
-          if (m.terminal?.status === 'failed') return en ? `${nameOf(m, lang)} read your message, and that turn failed` : `${nameOf(m, lang)} 读了你发给它的消息，那一轮失败了`;
-          if (m.replyTo && sentByMe(m.replyTo)) return en ? `${nameOf(m, lang)} replied to your message` : `${nameOf(m, lang)} 回复了你的消息`;
-          return en ? `${nameOf(m, lang)} asks you` : `${nameOf(m, lang)} 找你`;
-        };
-        // Other messages the sender mentions, beyond the ones the reply already follows.
-        const pointedAt = (m: Message) => {
-          const seen = new Set<string>();
-          const pointed: string[] = [];
-          for (const [, targetTopic, id] of m.content.matchAll(/(?:#chat-(top_[0-9a-z]+)\/)?\b(msg_[0-9a-z]+)\b/g)) {
-            if (pointed.length >= 3) break;
-            const key = `${targetTopic ?? topicId}/${id}`;
-            if (seen.has(key)) continue;
-            seen.add(key);
-            if (!targetTopic || targetTopic === topicId) {
-              const target = referenceMessage(id);
-              if (id !== m.id && id !== m.thread && id !== m.replyTo && target && target.deletedAt === undefined) pointed.push(named(id));
-            } else {
-              const other = topics.get(targetTopic);
-              if (other) pointed.push(en ? `"${other.title}" #chat-${targetTopic}/${id}` : `「${other.title}」#chat-${targetTopic}/${id}`);
-            }
-          }
-          return pointed.slice(0, 3);
-        };
         const opensFloor = Boolean(reply?.thread && reply.replyTo === reply.thread && !messages.some((m) => m.thread === reply.thread)
           && items.some((m) => m.id === reply.thread && !m.thread));
         const replyHead = !append && reply?.thread ? named(reply.thread) : '';
-        let n = 0;
-        const item = (m: Message) => {
-          const marks = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧', '⑨', '⑩'];
-          const mark = marks[n] ?? `(${n + 1})`;
-          n++;
-          const pointed = pointedAt(m);
-          const hints = [];
-          if (items.length > 1 || crossFloor) hints.push(en ? `Reply separately: post_message(replyTo: ${m.id})` : `单独回复用 post_message(replyTo: ${m.id})`);
-          if (pointed.length) hints.push(en ? `Referenced: ${pointed.join(', ')}` : `原文提到 ${pointed.join('、')}`);
-          const chain = contextFor(m);
-          const label = `${mark} ${relation(m)}${where(m)}${referenceMark(m)}`;
-          return [label, ...hints, chain, said(m)].filter(Boolean).join('\n');
-        };
-        const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${byFloor(items, item).join('\n\n')}`];
+        let index = 0;
+        const item = (m: Message) => request(m, index++, items.length > 1 || !!crossFloor, trees ? '' : contextFor(m));
+        const directed: string[] = [], background: string[] = [];
+        if (trees) {
+          const byId = new Map(messages.map((m) => [m.id, m]));
+          for (const tree of trees) {
+            const nodes = tree.ids.map((id) => byId.get(id)).filter((m): m is Message => !!m)
+              .sort((a, b) => a.seq! - b.seq!);
+            if (!nodes.length) continue;
+            const target = tree.anchor && mine.has(tree.anchor) ? tree.anchor : undefined;
+            if (target) directed.push(renderTree(nodes, (m) => mine.has(m.id) ? item(m) : anchor(m, full?.has(m.id)), target));
+            else background.push(renderTree(nodes, anchor));
+          }
+        } else {
+          // A replay or a single control steer carries its recorded inputs without rescanning the channel.
+          directed.push(...items.map(item));
+          background.push(...rest.map((m) => anchor(m)));
+        }
+        const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${directed.join('\n\n')}`];
         if (deferHint) blocks.push(deferHint);
-        const bg = rest;
-        if (bg.length || left) blocks.push(backgroundBlock(bg));
-        if (!bg.length && expanded.size) blocks.push(lookup);
+        if (background.length) blocks.push(backgroundBlock(background.join('\n')));
+        if (!background.length && (expanded.size || rest.length)) blocks.push(lookup);
         const head = append
           ? (en ? `[Appended for you: ${items.length}]` : `[追加给你 ${items.length} 条]`)
           : !reply?.thread
@@ -402,6 +424,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const header = floorWarn ? `${head}\n${floorWarn}` : head;
         const memberTriggered = trigger?.from.kind === 'member' && trigger.from.id !== member.id && !byPerson(trigger) && members.acceptsDelivery(trigger.from.id);
         if ((!append && items.length > 1) || memberTriggered) blocks.push(NO_REPLY_RULE[lang]);
+        blocks.push(left);
         return `${lead(header)}${blocks.join('\n\n')}`;
       });
 
@@ -414,7 +437,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按楼分组列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。父消息最多上溯两层，未读旁观消息只给短锚点，可按楼内任一编号查询整楼。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '从未读尾窗沿回复链找最近的点名，按树列出定向消息全文与默认回复落点（长楼按配置动态附分流提醒）。相关路径最近两条给全文，点名上方最多带两层缘由，其余消息给短锚点，可按楼内任一编号前后翻页。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。按 a2a.inputBudget 的总字数依次放入定向全文、相关路径、上文和旁观短摘。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',

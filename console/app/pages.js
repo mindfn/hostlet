@@ -1234,7 +1234,22 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       : { kind: 'msg', mid: mid, x: x, viaReader: viaReader, head: heads.has(mid) };
     pushEntry(entry);
     if (!replies) continue;
-    const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies), count = tc('hl.chat.replyCount', replies.length);
+    const long = hlFloorCanFold(t, replies), open = filtering || !long || !hlFloorFolded(t, mid, replies);
+    // A page's first row tells how much earlier history is visible. Account for a pinned head and overlapping jumps.
+    let prior = 0, missing = 0;
+    const gaps = new Map();
+    for (const r of replies) {
+      if (r.m.seq == null) continue;
+      const pinned = !x.inFloor && x.m.seq < r.m.seq ? 1 : 0;
+      const gap = (r.m.floorEarlier || 0) - pinned - prior;
+      if (gap > 0) {
+        gaps.set(r.m.id, gap);
+        missing += gap;
+        prior += gap;
+      }
+      prior++;
+    }
+    const count = tc('hl.chat.replyCount', replies.length + missing);
     const headOpen = open || hlFloorHasExtraReveal(t, mid, replies);
     if (x.inFloor) {
       entry.floorSummary = {
@@ -1246,11 +1261,20 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
       const alert = replies.some(function (reply) { return hlFloorNeedsOwner(t, reply); });
       if (long || alert) entry.floor = { label: tc(headOpen ? 'hl.chat.floorCollapse' : 'hl.chat.floorExpand', count), open: headOpen, toggle: long && !filtering, alert: alert };
     }
-    for (const replyEntry of hlFloorPlanEntries(t, mid, replies, filtering, open)) pushEntry(replyEntry);
+    for (const replyEntry of hlFloorPlanEntries(t, mid, replies, filtering, open)) {
+      const gap = gaps.get(replyEntry.mid);
+      if (gap && open && !filtering) pushEntry({ kind: 'earlier', mid: 'floor:earlier:' + replyEntry.mid,
+        floorMid: mid, anchor: replyEntry.mid, before: replyEntry.x.m.seq, count: gap });
+      pushEntry(replyEntry);
+    }
   }
   return { topic: t, all: all, live: live, archived: archived, canCompose: canCompose, byId: byId, savedById: savedById, readBy: readBy, entries: entries, byMid: byMid, keys: keys };
 }
 function hlStreamBuildEntry(plan, entry) {
+  if (entry.kind === 'earlier') return { kind: 'floor', mid: entry.mid, floorSummary: { toggle: {
+    act: 'hlFloorEarlier', args: { mid: entry.floorMid, anchor: entry.anchor, before: entry.before },
+    text: tc('hl.chat.loadEarlier') + ' · ' + tc('hl.chat.replyCount', entry.count)
+  } } };
   if (entry.kind === 'omit') return hlFloorOmit(entry.floorMid, entry.count, entry.run, entry.start, entry.end);
   if (entry.kind === 'deleted-head') {
     const out = { kind: 'floor', mid: entry.mid };
@@ -1297,6 +1321,7 @@ function hlObjId(o) {
 let HL_STREAM_PLAN = null, HL_STREAM_USE_PLAN = null, HL_STREAM_FP_TOPIC = null;
 const HL_STREAM_FP = new Map();
 function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
+  if (entry.kind === 'earlier') return 'earlier|' + S.lang + '|' + entry.count + '|' + entry.before;
   if (entry.kind === 'omit') return 'om|' + S.lang + '|' + entry.count + '|' + entry.floorMid + '|' + entry.start + '|' + entry.end;
   if (entry.kind === 'deleted-head') {
     const tg = entry.floorSummary?.toggle;
@@ -1440,6 +1465,21 @@ function hlRevealFloorWindow(t, mid, targetMid) {
   }
   hlRevealFloorIndices(t, mid, replies, indices);
 }
+A.hlFloorEarlier = async function (d) {
+  const t = HL.topic;
+  if (!t || (t.chatView || 'floors') !== 'floors') return;
+  const pending = t.floorPaging ??= new Set();
+  if (pending.has(d.anchor)) return;
+  pending.add(d.anchor);
+  try {
+    const page = await hlFetch('GET', '/api/topics/' + t.id + '/messages?thread=' + encodeURIComponent(d.anchor) +
+      '&before=' + d.before + '&limit=20&summary=true');
+    if (HL.topic !== t || (t.chatView || 'floors') !== 'floors') return;
+    hlMergeMessageRange(t, page, t.before ?? 1);
+    hlSetFloorOpen(t, d.mid, true);
+    render(true);
+  } finally { pending.delete(d.anchor); }
+};
 A.hlFloorToggle = function (d) {
   const t = HL.topic, mid = d.mid;
   const replies = hlFloorReplies(t, mid);
@@ -3276,6 +3316,11 @@ async function hlJumpToMessage(t, mid, opts) {
         const history = await hlReadMessageRange(t.id, from, before, signal, view);
         if (!hlJumpCurrent(job)) return;
         hlMergeMessageRange(t, history, from);
+        if (view === 'floors' && !hlMessageIn(t, mid) && loc.seq != null) {
+          const page = await hlFetch('GET', path + '/messages?thread=' + encodeURIComponent(mid) + '&limit=20&summary=true', undefined, signal);
+          if (!hlJumpCurrent(job)) return;
+          hlMergeMessageRange(t, page, t.before ?? from);
+        }
       }
       message = hlMessageIn(t, mid);
     }

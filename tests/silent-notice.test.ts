@@ -199,7 +199,6 @@ test('a new session keeps the single background position and separates failed no
     },
   };
   const t = await testHost(undefined, [fixtures.plugin, spyPlugin]);
-  t.config.set('settings', 'a2a.recent', 3);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'opening-context-clean' });
 

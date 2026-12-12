@@ -105,7 +105,7 @@ test('a message with a mention wakes that member; its reply enters the history',
   assert.deepEqual([saved.id, saved.content], [sent.message.id, '@ann hello']);
   await until(idle, 'turn to end');
   assert.ok(!t.a2a.turns(topic.id)[0]!.inputText.includes(MENTION_MARK));
-  assert.deepEqual(t.history(topic.id), ['user: @ann hello', 'ann: Ann 收到：@ann hello']);
+  assert.deepEqual(t.history(topic.id), ['user: @ann hello', 'ann: Ann 收到：@ann hello  未展开 0 条。']);
   await t.close();
 });
 
@@ -115,12 +115,12 @@ test('no mention follows the latest conversation or the configured default in a 
   t.config.set('settings', 'a2a.defaultMember', b.id);
   t.say(topic.id, 'now?');
   await until(idle, 'default member to reply');
-  assert.equal(t.history(topic.id).at(-1), 'bob: Bob 收到：now?');
+  assert.equal(t.history(topic.id).at(-1), 'bob: Bob 收到：now?  未展开 0 条。');
   t.say(topic.id, `${mention('ann')} you`);
   await until(idle, 'ann to reply');
   const again = t.say(topic.id, 'and again').message;
   await until(idle, 'last addressed to reply');
-  assert.equal(t.history(topic.id).at(-1), `ann: Ann 收到：用户 在主线找你。（${again.id}）  and again`);
+  assert.equal(t.history(topic.id).at(-1), `ann: Ann 收到：用户 在主线找你。（${again.id}）  and again  未展开 0 条。`);
   await t.close();
 });
 
@@ -456,7 +456,6 @@ test('a member can name three recipients in both a separate post and a completed
   const t = await testHost();
   const { a, b, p, topic, idle } = setup(t);
   const sender = t.members.save({ name: 'Sender', handle: 'sender', adapter: 'echo' });
-  t.config.set('settings', 'a2a.recent', 1);
   const post = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: sender.id }, content: '@pat @bob @ann @pat please check' });
   assert.deepEqual(post.targets, [p.id, b.id, a.id]);
   await until(idle, 'the members to answer the post');
@@ -636,10 +635,10 @@ test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own 
     [secondFloor.id, other.id, [other.id]],
   ]);
   const text = turns[0]!.inputText;
-  // The projection groups by first floor occurrence without reordering delivered or read.
-  const offsets = [first, next, last, main, more, other].map((m) => text.indexOf(m.content));
+  // Tree order follows latest activity while the trigger and settlement stay in channel order.
+  const offsets = ordered.toReversed().map((m) => text.indexOf('\n' + m.content));
   assert.ok(offsets.every((value, index) => value >= 0 && (!index || value > offsets[index - 1]!)), text);
-  assert.match(text, /主线未读之前的旁观消息[\s\S]*主线待处理期间的旁观消息/);
+  assert.match(text, /主线待处理期间的旁观消息[\s\S]*主线未读之前的旁观消息/);
   assert.equal(text.match(/defer_message/g)?.length, 1);
   assert.equal(text.match(/NO_REPLY/g)?.length, 1);
   for (const message of ordered) assert.ok(text.includes(`post_message(replyTo: ${message.id})`));
@@ -1021,7 +1020,7 @@ test('auto-allow answers directly and keeps only ordinary output with or without
     t.say(topic.id, `${mention('ann')} do it\n!ask\n!tool\n!say finished`);
     await until(() => idle() && t.a2a.turns(topic.id)[0]?.status === 'completed', 'auto-allowed turn to end');
     const channel = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n').map((line) => JSON.parse(line) as Message);
-    assert.deepEqual(channel, t.messages.page(topic.id), 'there are no processing snapshots for auto-allow');
+    assert.deepEqual(channel, t.messages.page(topic.id).map(({ thread: _floor, ...record }) => record), 'there are no processing snapshots for auto-allow');
     assert.deepEqual(channel.at(-1)?.parts.map((part) => part.type), ['text']);
     assert.deepEqual(channel.at(-1)?.steps, { count: 1, tools: 1, failed: 0 });
     assert.deepEqual(t.a2a.turns(topic.id)[0]?.trace?.parts.map((part) => part.type), ['tool', 'text']);
@@ -1238,8 +1237,8 @@ test('a topic started from a sentence is called by that sentence, without the na
 
 test('a member new to a topic, or back after a handoff, is given what was said lately once; later turns only what is new', async () => {
   const t = await testHost();
+  t.config.set('settings', 'a2a.inputBudget', 370);
   const { a, b, topic, idle } = setup(t);
-  t.config.set('settings', 'a2a.recent', 3);
   for (const text of ['第一件事', '第二件事', '第三件事', '第四件事']) {
     t.say(topic.id, `${mention('ann')} ${text}`);
     await until(idle, 'ann to answer');
@@ -1250,7 +1249,7 @@ test('a member new to a topic, or back after a handoff, is given what was said l
   const first = input(b.id)[0]!;
   assert.match(first, /^\[本批 1 条给你\][\s\S]*你所在的主题[\s\S]*① [^\n]*找你[\s\S]*你怎么看[\s\S]*旁观背景[\s\S]*第四件事/, 'the batch header comes first, and the new message before the most recent same-location history');
   assert.doesNotMatch(first, /第一件事/, 'not the whole history');
-  assert.match(first, /另有 \d+ 条/, 'and how many were left out');
+  assert.match(first, /共 \d+ 条未读没有展开/, 'and how many were left out');
   t.say(topic.id, `${mention('bob')} 再补一句`);
   await until(idle, 'bob again');
   assert.match(input(b.id)[1]!, /@bob 再补一句/);
@@ -1266,8 +1265,8 @@ test('a member new to a topic, or back after a handoff, is given what was said l
 
 test('read or unread is kept per message and per member; the position only says where the next window starts', async () => {
   const t = await testHost();
+  t.config.set('settings', 'a2a.inputBudget', 780);
   const { a, b, topic, idle } = setup(t);
-  t.config.set('settings', 'a2a.recent', 5);
   t.say(topic.id, `${mention('ann')} 开个头`);
   await until(idle, 'ann to answer');
   // bob has never been here. Forty messages go by that are not for him, one early on that is.
@@ -1285,7 +1284,7 @@ test('read or unread is kept per message and per member; the position only says 
   assert.match(input, /给 bob 的，夹在中间/, 'everything addressed to him is handed over, however far back');
   assert.match(input, /路过的第 50 条/, 'with the last few of the rest');
   assert.doesNotMatch(input, /路过的第 7 条/, 'not all fifty');
-  assert.match(input, /另有 \d+ 条[\s\S]*topic_read/, 'and he is told how many were left out and how to read them');
+  assert.match(input, /共 \d+ 条未读没有展开[\s\S]*topic_read/, 'and he is told how many were left out and how to read them');
   assert.deepEqual(t.a2a.unread(topic.id), [], 'what was handed over is read');
   assert.ok(forBob.message.seq);
 
@@ -1315,7 +1314,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   assert.deepEqual([inFloor.thread, inFloor.to], [asked.id, [b.id]], 'woken in the floor, ann answers in the floor');
   assert.equal(reply(inFloor.id).thread, asked.id, 'and so does bob, whom her answer there woke');
   const told = t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id)!.inputText;
-  assert.match(told, new RegExp(`\\[给你的消息\\]\\n① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
+  assert.match(told, new RegExp(`\\[给你的消息\\]\\ntopic_read\\(thread=${under.message.id}\\)\\n↳ [^\\n]*@ann go\\n  ↳ Ann [^\\n]*\\n    ① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
 
   // A floor is flat: under a message that is in one is in the same one.
   assert.equal(t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 再问`, replyTo: inFloor.id }).message.thread, asked.id);
@@ -1372,7 +1371,7 @@ test('a turn says which messages it read, while it runs and on its reply once it
   const reply = t.messages.page(topic.id).at(-1)!;
   assert.deepEqual([reply.replyTo, reply.read], [first.id, [first.id, second.id]], 'one reply, under the message that started the turn; the other is found through what the reply read');
   const line = JSON.parse(readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trim().split('\n').at(-1)!);
-  assert.deepEqual([line.id, line.read, line.thread], [reply.id, [first.id, second.id], first.id], 'the record says so');
+  assert.deepEqual([line.id, line.read, line.replyTo, line.thread], [reply.id, [first.id, second.id], first.id, undefined], 'the record says so');
 
   // A direct cross-floor read marks the delivery receipt, but does not merge that input into the running floor turn.
   const patStart = t.say(topic.id, `${mention('pat')} busy\n!slow 60`).message;

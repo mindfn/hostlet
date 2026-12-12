@@ -70,7 +70,7 @@ interface MessageReader {
   get(id: string, opts?: { includeDeleted?: boolean }): Message | undefined;
   locate(topicId: string, messageId: string): MessageLocation;
   floorCount(topicId: string, root: string, scope: Message['visibility']): number;
-  /** A page of the history, oldest first. With `from`, begin at that sequence and page forward up to `before`. With `thread`, read that floor's head and visible replies. */
+  /** A page of the history, oldest first. With `from`, begin at that sequence and page forward up to `before`. With a thread anchor, read back from that message, inclusive. */
   page(topicId: string, opts?: { before?: number; after?: number; from?: number; limit?: number; view?: MessageView; thread?: string }): Message[];
   /** All visible messages from the start of an already loaded range, including its revisions. */
   range(topicId: string, from: number, view?: MessageView): Message[];
@@ -555,9 +555,20 @@ export const messagesPlugin: Plugin = {
       WHERE ${visibleHistory} AND seq IS NOT NULL AND created_at >= ? ORDER BY seq`);
     const forward = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
     const floorLastSeq = db.prepare(`SELECT MAX(seq) AS seq FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL AND root = ?`);
-    const floorThreadRows = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL AND root = ? ORDER BY seq`);
-    const floorBatchRows = db.prepare(`SELECT * FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
-      AND root IN (SELECT value FROM json_each(?)) ORDER BY seq`);
+    const floorScope = `${visibleHistory} AND root = ? AND seq IS NOT NULL`;
+    const older = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq < ? ORDER BY seq DESC LIMIT ?`);
+    const newer = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq >= ? AND seq < ? ORDER BY seq LIMIT ?`);
+    const remaining = db.prepare(`SELECT COUNT(*) AS n FROM messages WHERE ${floorScope} AND seq < ?`);
+    const floorPage = (topic: string, viewer: string | null, root: string, before: number, cap: number, from?: number) => {
+      const rows = from === undefined ? older.all(topic, viewer, root, before, cap).reverse()
+        : newer.all(topic, viewer, root, from, before, cap);
+      const page = (rows as Row[]).map(read);
+      if (page.length) {
+        const n = remaining.get(topic, viewer, root, page[0]!.seq!)!.n as number;
+        if (n) page[0]!.floorEarlier = n;
+      }
+      return page;
+    };
     const claimedByIds = db.prepare(`
       SELECT DISTINCT target.value AS id, m.to_members AS to_members
       FROM messages AS m, json_each(?) AS target
@@ -583,16 +594,23 @@ export const messagesPlugin: Plugin = {
       FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY root HAVING MAX(seq) >= ?`);
     const loadFloors = (topicId: string, memberId: string | null, floorIds: string[]) => {
-      if (!floorIds.length) return [];
-      const ids = JSON.stringify(floorIds);
-      return (floorBatchRows.all(topicId, memberId, ids) as Row[]).map(read);
+      const page: Message[] = [];
+      for (const root of floorIds) {
+        const tail = floorPage(topicId, memberId, root, Number.MAX_SAFE_INTEGER, 20);
+        if (tail[0]?.floorEarlier && !tail.some((m) => m.id === root)) {
+          const head = stored(root);
+          if (head && visibleTo(head.visibility, memberId)) page.push(head);
+        }
+        page.push(...tail);
+      }
+      return page.sort((a, b) => a.seq! - b.seq!);
     };
     const pickFloors = (rows: { floor_id: string; count: number }[], cap: number) => {
       const picked: string[] = [];
       let total = 0;
       for (const row of rows) {
         picked.push(row.floor_id);
-        total += row.count;
+        total += Math.min(20, row.count);
         if (total >= cap) break;
       }
       return picked;
@@ -627,25 +645,10 @@ export const messagesPlugin: Plugin = {
           const anchor = view(memberId).get(thread, { includeDeleted: true });
           if (anchor?.topicId !== topicId) return [];
           const root = anchor.thread ?? anchor.id;
-          if (before === undefined && after === undefined && from === undefined && limit === undefined) {
-            return (floorThreadRows.all(topicId, memberId, root) as Row[]).map(read);
-          }
-          const floorScope = `${visibleHistory} AND seq IS NOT NULL AND root = ?`;
-          const cap = Math.max(0, Math.min(limit ?? 50, 200));
-          if (cap === 0) return [];
-          if (from !== undefined) {
-            const rows = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq >= ? ORDER BY seq LIMIT ?`)
-              .all(topicId, memberId, root, from, cap) as Row[];
-            return rows.map(read);
-          }
-          if (after !== undefined) {
-            const rows = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq > ? ORDER BY seq LIMIT ?`)
-              .all(topicId, memberId, root, after, cap) as Row[];
-            return rows.map(read);
-          }
-          const rows = db.prepare(`SELECT * FROM messages WHERE ${floorScope} AND seq < ? ORDER BY seq DESC LIMIT ?`)
-            .all(topicId, memberId, root, before ?? Number.MAX_SAFE_INTEGER, cap) as Row[];
-          return rows.reverse().map(read);
+          const cap = Math.max(0, Math.min(limit ?? 20, 200));
+          const start = from ?? (after === undefined ? undefined : after + 1);
+          const end = before ?? (start === undefined && anchor.seq !== null ? anchor.seq + 1 : Number.MAX_SAFE_INTEGER);
+          return floorPage(topicId, memberId, root, end, cap, start);
         }
         const cap = limit ?? 50;
         if (mode === 'floors') {
@@ -953,17 +956,18 @@ export const messagesPlugin: Plugin = {
       name: 'channel.messages', workload: 'local', about: '分页读一个主题的历史消息，可指定读取的条数、起点和视图。',
       input: object({
         id: topicId, before: { type: 'integer', description: '只读这个序号之前的消息（floors 视图下为楼最新序号游标）' },
+        after: { type: 'integer', description: '只读这个序号之后的消息' },
         from: { type: 'integer', description: '从这个序号开始往后读，单批最多 200 条' },
         limit: { type: 'integer', description: '最多读几条，默认 50' },
-        view: { type: 'string', enum: ['timeline', 'floors'], description: 'timeline：按原始消息序号排序（默认）；floors：按楼内最新消息序号聚合分页，每楼返回完整楼主与回复' },
-        thread: { type: 'string', description: '用楼内任意消息编号读取整楼的可见消息' },
+        view: { type: 'string', enum: ['timeline', 'floors'], description: 'timeline：按原始消息序号排序（默认）；floors：按楼内最新消息序号聚合分页，每楼带楼主与最近一页' },
+        thread: { type: 'string', description: '从楼内任意消息编号往前读，含该条，默认 20 条。用 before 或 after 续翻' },
         summary: { type: 'boolean', description: '只读可显示的正文和步骤计数，工具输入、结果与思考按单条消息读取' },
       }, ['id']),
       output: array(messageOutput), sdk: true,
       http: ['GET', '/api/topics/:id/messages'], agent: true, topic: 'id', reach: 'any',
-      run({ id, before, from, limit, view: mode, thread, summary }, caller) {
+      run({ id, before, after, from, limit, view: mode, thread, summary }, caller) {
         const viewerId = caller.member?.id ?? OWNER_ID;
-        const replies = enrichOut(messages.forMember(viewerId).page(requireTopic(topics, id).id, { before, from, limit, view: mode, thread }), viewerId);
+        const replies = enrichOut(messages.forMember(viewerId).page(requireTopic(topics, id).id, { before, after, from, limit, view: mode, thread }), viewerId);
         return summary ? replies.map(messagePreview) : replies;
       },
     }));

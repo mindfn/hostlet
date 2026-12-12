@@ -9522,6 +9522,31 @@ test('a floor folds from three replies by default, keeps two, and always shows w
     { label: '1 条回复 · 收起', open: true, toggle: false, alert: true });
 });
 
+test('a long floor loads one older slice at a time without changing the main list cursor', async () => {
+  const { run } = messageNavigation();
+  run(`
+    const slice = (start, size) => Array.from({length:size}, (_, i) => historyMessage(start+i,
+      {thread:'msg_1', replyTo:'msg_1', floorEarlier:i ? undefined : start-1}));
+    HL.topic = channel('top_here', [historyMessage(1), ...slice(32,20)]);
+    HL.topic.foldSeq=51;
+    HL.topic.before=51;
+    HL.topic.openFloors.add('msg_1');
+    const requested=[];
+    hlFetch=async (method,url)=>{ requested.push(url); return slice(12,20); };
+    hlStreamMarkDirty();
+  `);
+  const earlier = () => JSON.parse(run("JSON.stringify(VM.hlStream().items.find(x=>x.floorSummary?.toggle?.act==='hlFloorEarlier').floorSummary.toggle)"));
+  assert.equal(earlier().args.before, 32);
+  assert.match(earlier().text, /30/);
+  await run("A.hlFloorEarlier(" + JSON.stringify(earlier().args) + ")");
+  assert.equal(run('requested.length'),1);
+  assert.match(run('requested[0]'),/thread=msg_32&before=32&limit=20/);
+  assert.equal(run('HL.topic.before'),51);
+  assert.equal(run('HL.topic.messages.length'),41);
+  assert.equal(earlier().args.before,12);
+  assert.match(earlier().text, /10/);
+});
+
 test('a long floor jumps to a local window, expands omitted runs in 10-item steps, and collapses in one click', async () => {
   const { run } = messageNavigation();
   run(`
@@ -12015,7 +12040,8 @@ test('floors sort by latest activity by default and the topic menu toggles betwe
   await run(`
     const oldHead = { id: 'msg_old', seq: 0, createdAt: 500, from: { kind: 'member', id: 'owner' }, content: '更早的楼', parts: [] };
     const newReply = { id: 'msg_6', topicId: 'first', seq: 6, createdAt: 6000, from: { kind: 'member', id: 'a' }, thread: 'msg_old', replyTo: 'msg_old', content: '旧楼新回复', parts: [] };
-    reply(topicPath('first', 'messages?thread=msg_old&summary=true'), [oldHead, newReply]);
+    reply(topicPath('first', 'messages?thread=msg_old&limit=1&summary=true'), [oldHead]);
+    reply(topicPath('first', 'messages?thread=msg_old&before=9007199254740991&limit=20&summary=true'), [oldHead, newReply]);
     emit('message.appended', { message: newReply });
   `);
   await settlePanel();

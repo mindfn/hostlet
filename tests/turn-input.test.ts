@@ -108,7 +108,7 @@ test('the omitted-messages hint starts on its own line under the English backgro
   t.host.runtime.get('i18n').setLang('en');
   const ask = say({ from: owner, to: [ann.id], content: 'please handle this' });
   const text = await turn({ messages: [ask], addressed: [ask], skipped: { count: 3, from: 4, to: 6 } });
-  assert.match(text, /\[Background: only to know, no reply needed\]\n\(3 other message\(s\) omitted: seq 4–6, not addressed to you\./, text);
+  assert.match(text, /Omitted 3 unread messages, including 0 for you\. topic_read\(after=3\)$/, text);
   await t.close();
 });
 
@@ -206,7 +206,7 @@ test('opening recent messages join the no-reply background instead of a separate
   assert.ok(text.indexOf('[你所在的主题]') < text.indexOf('[给你的消息]'), text);
   assert.ok(text.indexOf('[给你的消息]') < text.indexOf('[旁观背景：只需知道，不用回]'), text);
   const background = text.split('[旁观背景：只需知道，不用回]')[1]!;
-  assert.ok(background.includes('另有 5 条旁观消息省略，序号 1–5，用 topic_read(after=0)'), background);
+  assert.ok(text.endsWith('还有 0 条 @ 你、共 5 条未读没有展开。topic_read(after=0)'), background);
   assert.ok(background.includes('早前第一件事') && background.includes('早前第二件事'), background);
   assert.doesNotMatch(text, /最近聊了什么/);
   await t.close();

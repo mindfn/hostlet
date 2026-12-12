@@ -292,8 +292,12 @@ export interface TurnInit {
   addressed: string[];
   /** Other members actually executing in this topic, with only anchors the turn is allowed to cite. */
   running?: Pick<LiveTurn, 'memberId' | 'replyTo'>[];
-  /** Messages since the member was last given the channel that are not handed over now: not addressed to it, and before the last few. */
-  skipped?: { count: number; from: number; to: number };
+  /** Selected paths in newest-activity order. Presentation never decides which work is settled. */
+  trees?: { anchor?: string; ids: string[] }[];
+  /** Related context shown in full, never a receipt or an attachment grant. */
+  full?: ReadonlySet<string>;
+  /** Visible unread nodes omitted by the projection. Omitted requests remain pending. */
+  skipped?: { count: number; from: number; to: number; addressed?: number };
   /** Some addressed item in this delivery needs an independent reply away from the default position. */
   crossFloor?: boolean;
   /** True when this input joins a turn that is already running. */
@@ -304,6 +308,9 @@ export interface TurnInit {
 
 declare module '../runtime/runtime.ts' {
   interface Services {
+    /** Optional synchronous projection of the code-point cost of a message block. */
+    turnBlocks: (topicId: string, member: Member, scope: Message['visibility'], count: number) =>
+      (message: Message, kind: import('./a2a-window.ts').BlockKind, firstInTree: boolean) => number;
     a2a: A2A;
   }
   interface Events {

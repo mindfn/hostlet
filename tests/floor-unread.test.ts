@@ -70,7 +70,7 @@ for(const limit of [0,1]) for(const tool of ['topic_read','message_get']) {
       const patClient=await mcp(t,topicId,pat.id);
       const before=live().depth;
       assert.equal(before,0);
-      const lookup=await patClient.tool('hostlet',tool,tool==='topic_read'?{thread:root.id}:{ids:[old.id]});
+      const lookup=await patClient.tool('hostlet',tool,tool==='topic_read'?{thread:old.id}:{ids:[old.id]});
       assert.equal(lookup.isError,false,lookup.text);
       assert.ok(lookup.text.includes(old.id));
       const after=live().depth;
@@ -140,7 +140,7 @@ test('all floors scan a single background window even when the next input is on 
   const a2Input = inputOf(t, topicId, ann.id);
   assert.match(a2Input, /A2/);
   assert.match(inputOf(t, topicId, ann.id, 0), /A middle context/);
-  assert.doesNotMatch(inputOf(t, topicId, ann.id, 1), /A postscript after the first answer/, "the old unrelated floor has no unread root");
+  assert.match(inputOf(t, topicId, ann.id, 1), /A postscript after the first answer/, 'a recent reply is a starting point even with a read root');
   assert.doesNotMatch(a2Input, /A postscript after the first answer|A middle context/);
   assert.match(a2Input, /mainline during in-floor work/);
   assert.doesNotMatch(a2Input, /floor-b-response/, 'own replies stay out of the window');
@@ -159,12 +159,11 @@ test('all floors scan a single background window even when the next input is on 
   await t.close();
 });
 
-test('first visit to an old floor gets the unread head, related nodes and bounded parent excerpts', async () => {
+test('first visit to an old floor uses the nearest two parent excerpts without traversing to the head', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'old floor' });
   const topicId = topic.id;
-  t.config.set('settings', 'a2a.recent', 3);
   const head = t.messages.publish({ topicId, from: owner, content: 'old floor head' });
   const x1 = t.messages.publish({ topicId, from: owner, content: 'floor background one', replyTo: head.id });
   const x2 = t.messages.publish({ topicId, from: owner, content: 'floor background two', replyTo: x1.id });
@@ -176,10 +175,10 @@ test('first visit to an old floor gets the unread head, related nodes and bounde
   await waitIdle(t, topicId, 'first floor visit');
 
   const input = inputOf(t, topicId, ann.id);
-  for (const text of ['old floor head', 'floor background four', 'directly answered background', 'please answer the floor']) assert.match(input, new RegExp(text));
-  assert.doesNotMatch(input, /floor background one|floor background two/, 'oldest background is omitted first');
+  for (const text of ['floor background four', 'directly answered background', 'please answer the floor']) assert.match(input, new RegExp(text));
+  assert.doesNotMatch(input, /old floor head|floor background one|floor background two|floor background three/, 'oldest background is omitted first');
   assert.doesNotMatch(input, /scoped floor secret/, 'a public turn does not receive scoped floor messages');
-  assert.match(input, /3 条旁观消息省略/);
+  assert.match(input, /共 4 条未读没有展开/);
   assert.ok(input.includes(`topic_read(thread=${direct.id})`));
   assert.equal((input.match(/directly answered background/g) ?? []).length, 1, 'a direct target is deduplicated');
 
@@ -197,7 +196,6 @@ test('a long background item costs just one clipped anchor beside a full directe
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'budget' });
   const topicId = topic.id;
-  t.config.set('settings', 'a2a.recent', 8);
   const head = t.messages.publish({ topicId, from: owner, content: 'budget floor head' });
   const hugeText = `huge-${'好'.repeat(6200)}`;
   t.messages.publish({ topicId, from: owner, content: hugeText });
@@ -218,7 +216,6 @@ test('an oversized floor head has a short anchor while the directed item stays i
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'oversized floor head' });
   const topicId = topic.id;
-  t.config.set('settings', 'a2a.recent', 5);
   const tail = 'OVERSIZED_HEAD_TAIL';
   const head = t.messages.publish({ topicId, from: owner, content: `${'🙂'.repeat(6100)}${tail}` });
   const target = t.messages.publish({ topicId, from: owner, content: 'small direct target under an oversized head', replyTo: head.id });
@@ -514,7 +511,7 @@ test('an explicit cross-floor post_message answer settles a message read in that
   assert.equal(pending(request.id), true, 'cross-floor message_get is read-only while floor A is live');
   await client.tool('hostlet', 'post_message', { replyTo: request.id, targets: [], content: 'B explicit answer' });
   assert.equal(pending(request.id), false, 'the explicit answer settles the unread question');
-  const published = t.messages.page(topicId, { thread: bRoot.id }).find((m) => m.content === 'B explicit answer');
+  const published = t.messages.page(topicId, { thread: bRoot.id, after: 0 }).find((m) => m.content === 'B explicit answer');
   assert.deepEqual(published?.read, [request.id]);
 
   const card = cards.pending({ topicId })[0]!;
@@ -546,7 +543,6 @@ test('message_get in another topic does not consume that topic pending input', a
 
 test('sealed replay retains a lookup anchor for the complete directly answered original', async () => {
   const t = await testHost();
-  t.config.set('settings', 'a2a.recent', 2);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'sealed replay direct original' }).id;
   const head = t.a2a.send({ topicId, from: owner, content: 'Long running discussion', targets: [] }).message;
@@ -570,7 +566,6 @@ test('sealed replay retains a lookup anchor for the complete directly answered o
 
 test('a fresh session returning to a floor reserves its head before newer background', async () => {
   const t = await testHost();
-  t.config.set('settings', 'a2a.recent', 2);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'fresh session floor head' }).id;
   const tail = 'FLOOR_HEAD_TAIL';
@@ -655,7 +650,7 @@ test('a progress note in the floor does not settle intervening background', asyn
   send(marker, { targets: [], replyTo: root.id });
   const client = await mcp(t, topicId, ann.id);
   await client.tool('hostlet', 'post_message', { replyTo: root.id, targets: [], content: 'Progress update on the original question' });
-  const posted = t.messages.page(topicId, { thread: root.id }).find((m) => m.content === 'Progress update on the original question');
+  const posted = t.messages.page(topicId, { thread: root.id, after: 0 }).find((m) => m.content === 'Progress update on the original question');
   assert.deepEqual(posted?.read, [], 'a progress note claims nothing');
 
   const card = cards.pending({ topicId })[0]!;
@@ -688,7 +683,7 @@ test('a same-floor topic_read during a turn shows the late message but leaves it
   const bg = send(marker, { targets: [], replyTo: root.id });
   const tailInput = send('Addressed supplement at the tail', { replyTo: root.id });
   const client = await mcp(t, topicId, ann.id);
-  const read = await client.tool('hostlet', 'topic_read', { thread: root.id, limit: 1 });
+  const read = await client.tool('hostlet', 'topic_read', { thread: tailInput.id, limit: 1 });
   assert.equal(read.isError, false);
   assert.match(read.text, new RegExp(tailInput.id), 'the tail read returns the tail');
   assert.doesNotMatch(read.text, new RegExp(marker), 'the tail read does not reach the earlier background');
@@ -748,7 +743,6 @@ test('a missing public cursor starts a bounded window without changing delivery 
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'legacy floor revisit' }).id;
-  t.config.set('settings', 'a2a.recent', 3);
   const head = t.messages.publish({ topicId, from: owner, content: 'legacy floor head' });
   t.messages.publish({ topicId, from: owner, content: 'legacy background one', replyTo: head.id });
   const x2 = t.messages.publish({ topicId, from: owner, content: 'legacy background two', replyTo: head.id });
@@ -846,7 +840,7 @@ test('a short public page cannot reveal scoped background', async () => {
   send(marker, { targets: [], replyTo: root.id, visibility: scope });
   const tail = send('Public calendar update', { targets: [], replyTo: root.id });
   const client = await mcp(t, topicId, ann.id);
-  const page = await client.tool('hostlet', 'topic_read', { thread: root.id, limit: 1 });
+  const page = await client.tool('hostlet', 'topic_read', { thread: tail.id, limit: 1 });
   assert.equal(page.isError, false);
   assert.match(page.text, new RegExp(tail.id), 'the tail read returns the public tail');
   assert.doesNotMatch(page.text, new RegExp(marker), 'the public page cannot show the scoped note');
@@ -928,7 +922,7 @@ test('a sealed replay that showed only the addressed tail does not cover the gap
   send(marker, { targets: [], replyTo: head.id });
   const tail = send('Please also check the location', { replyTo: head.id });
   const client = await mcp(t, topicId, ann.id);
-  const page = await client.tool('hostlet', 'topic_read', { thread: head.id, limit: 1 });
+  const page = await client.tool('hostlet', 'topic_read', { thread: tail.id, limit: 1 });
   assert.match(page.text, new RegExp(tail.id), 'the tail read returns the addressed tail');
   assert.doesNotMatch(page.text, new RegExp(marker), 'the tail read does not cover the background');
   settle();
@@ -956,9 +950,9 @@ test('a sealed replay that showed only the addressed tail does not cover the gap
 
 test('an omission notice lets coverage pass over the omitted background', async () => {
   const t = await testHost();
-  t.config.set('settings', 'a2a.recent', 1);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'omission notice coverage' }).id;
+  t.config.set('settings','a2a.inputBudget',245);
   const send = (content: string, args: Record<string, unknown> = {}) =>
     t.a2a.send({ topicId, from: owner, targets: [ann.id], content, ...args }).message;
   const turns = () => t.a2a.turns(topicId).filter((turn) => turn.memberId === ann.id).sort((a, b) => a.startedAt - b.startedAt);
@@ -967,7 +961,7 @@ test('an omission notice lets coverage pass over the omitted background', async 
   send('Latest agenda note', { targets: [], replyTo: head.id });
   send('Read this agenda\n!say ready', { replyTo: head.id });
   await until(() => turns().length === 1 && idleIn(t, topicId), 'the first turn to finish');
-  assert.match(turns()[0]!.inputText, /另有 2 条旁观消息省略，序号 2–3/, 'the head anchors the tree and the sibling notes exceed the budget');
+  assert.match(turns()[0]!.inputText, /共 2 条未读没有展开。topic_read\(after=1\)/, 'the head anchors the tree and the sibling notes exceed the budget');
   send('Proceed with the agenda\n!say done', { replyTo: head.id });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up to finish');
   assert.doesNotMatch(turns()[1]!.inputText, /First agenda note/, 'the omitted note counts as covered and is not repeated');
@@ -996,7 +990,7 @@ test('a turn resumed after a restart can read a later same-floor message without
   await until(() => t.a2a.live(topicId).length === 1, 'the recovery turn to run');
   const late = send(t, 'One more thing in this floor', { replyTo: root.id });
   const client = await mcp(t, topicId, ann.id);
-  const read = await client.tool('hostlet', 'topic_read', { thread: root.id, limit: 1 });
+  const read = await client.tool('hostlet', 'topic_read', { thread: late.id, limit: 1 });
   assert.match(read.text, new RegExp(late.id), 'the recovery turn sees the late message');
   assert.equal(pending(t, late.id), true, 'seeing it does not claim it');
   await until(() => !pending(t, late.id) && idleIn(t, topicId), 'the late message to be delivered after the recovery turn', 15_000);
@@ -1009,6 +1003,7 @@ test('fifty unread nodes: directed trees come first and only two old parent exce
   ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = t.topics.create({ title: 'bounded trees' }).id;
+  t.config.set('settings','a2a.inputBudget',1600);
   const note = (content: string, replyTo?: string) => t.messages.publish({ topicId, from: owner, content, replyTo });
   const head = note('OLD_ROOT_SECRET');
   const prior = note('OLD_GRAND', head.id);
@@ -1035,10 +1030,10 @@ test('fifty unread nodes: directed trees come first and only two old parent exce
   assert.deepEqual(turns.map((turn) => turn.trace!.delivered), [[a.id, other.id], [other.id]]);
   assert.deepEqual(turns.map((turn) => turn.trace!.read), [[a.id], [other.id]]);
   for (const id of [a.id, other.id, b.id, parent.id, prior.id]) assert.ok(input.includes(id));
-  assert.match(input, /OLD_GRAND[\s\S]*OLD_PARENT[\s\S]*QUESTION_A[\s\S]*QUESTION_B[\s\S]*旁观背景[\s\S]*HEAD_B[\s\S]*LATEST_B/);
+  assert.match(input, /HEAD_B[\s\S]*QUESTION_B[\s\S]*OLD_GRAND[\s\S]*OLD_PARENT[\s\S]*QUESTION_A[\s\S]*旁观背景[\s\S]*LATEST_B/);
   assert.match(input, /LATEST_A/);
   assert.doesNotMatch(input, /OLD_ROOT_SECRET|UNCLIPPED|DETAIL_0\b/);
-  assert.match(input, /条旁观消息省略/);
+  assert.match(input, /条未读没有展开/);
   assert.equal(input.split('OLD_PARENT').length, 2);
 });
 
@@ -1060,10 +1055,18 @@ test('one hundred reply edges cost a fixed number of short anchors and any child
   assert.match(text, /DEPTH_99/);
   assert.match(text, /DEPTH_100/);
   assert.doesNotMatch(text, /DEPTH_50|y{61}/);
-  assert.ok((text.match(/DEPTH_/g) ?? []).length <= 6);
+  assert.ok((text.match(/DEPTH_/g) ?? []).length <= 5 + 3, 'five recent replies plus at most three earlier nodes');
   const reader = t.messages.forMember(ann.id);
-  assert.deepEqual(reader.page(topicId, { thread: last.id }), reader.page(topicId, { thread: head.id }));
-  assert.equal(reader.page(topicId, { thread: ask.id }).length, 103);
+  const page = reader.page(topicId, { thread: ask.id });
+  assert.equal(page.length, 20);
+  assert.equal(page.at(-1)!.id, ask.id);
+  assert.equal(page[0]!.floorEarlier, 82);
+  assert.deepEqual(reader.page(topicId, { thread: head.id, before: ask.seq! + 1 }), page);
+  const tool = await mcp(t, topicId, ann.id);
+  const found = await tool.tool('hostlet','topic_read',{ thread: ask.id });
+  assert.ok(found.text.includes('更早还有 82 条，用 before=' + page[0]!.seq));
+  assert.ok(found.text.includes('after=' + ask.seq));
+  assert.doesNotMatch(found.text, /DEPTH_50|ROOT_NODE/);
   const plan = t.host.runtime.get('store').db.prepare('EXPLAIN QUERY PLAN SELECT id FROM messages WHERE topic_id = ? AND root = ? ORDER BY seq');
   assert.match(JSON.stringify(plan.all(topicId, head.id)), /messages_topic_root_seq/);
 });

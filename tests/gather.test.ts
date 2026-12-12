@@ -85,7 +85,7 @@ async function fixture(home = testDirectory('gather-')) {
   const receipts = (floor: Message, viewer = a.id) => lab.messages.forMember(viewer)
     .page(topic.id).filter((message) => message.from.kind === 'system' && message.from.id === 'a2a' && message.content === '本次交单的收件人均已处理完。' && message.thread === (floor.thread ?? floor.id));
   const ownerFloor = async (head: Message) => {
-    const response = await fetch(`${lab.host.url}/api/topics/${topic.id}/messages?thread=${head.id}`);
+    const response = await fetch(`${lab.host.url}/api/topics/${topic.id}/messages?after=0&thread=${head.id}`);
     assert.equal(response.status, 200);
     return await response.json() as Message[];
   };
@@ -144,7 +144,7 @@ test('a limited gather inside a public floor keeps its summary and final reply l
   const reply = f.lab.messages.forMember(f.b.id).page(f.topic.id).at(-1)!;
   assert.deepEqual([reply.thread, reply.replyTo, reply.visibility, reply.to], [head.id, notice!.id, audience, []]);
   assert.deepEqual((await f.ownerFloor(head)).map(({ id }) => id), [head.id]);
-  const history = await f.call(f.b, 'topic_read', { thread: head.id });
+  const history = await f.call(f.b, 'topic_read', { thread: reply.id });
   assert.match(history.text, new RegExp(`${notice!.id}[^）]*仅 ANN、BEN 可见`));
   const detail = await f.call(f.b, 'message_get', { ids: [reply.id] });
   assert.match(detail.text, new RegExp(`${reply.id}[^）]*仅 ANN、BEN 可见`));
