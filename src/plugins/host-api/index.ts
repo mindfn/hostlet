@@ -140,12 +140,19 @@ export default function hostApiPlugin(home: Home): Plugin {
       return receipt(sent.id);
     }));
     // A task approved on one of these cards reports each run back to the card: made, then how its time went.
-    ctx.on('schedule.ran', ({ card: id, ok, error, manual, at }) => {
+    ctx.on('schedule.ran', ({ card: id, ok, error, manual, at, unconfirmed }) => {
       const message = cards.get(id);
       const part = message?.parts[0] as Card | undefined;
       if (!message || !part || message.from.id !== sender.id || part.state !== 'answered') return;
       const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
       const how = manual ? '手动提前执行' : '到点执行';
+      if (unconfirmed) {
+        const text = `${when} ${how}期间宿主重启，结果待核实。请核对后再决定是否重新执行。`;
+        if (!part.outcome?.unconfirmed || part.outcome.text !== text) {
+          cards.report(id, { outcome: { ok: false, unconfirmed: true, text } });
+        }
+        return;
+      }
       cards.report(id, { outcome: { ok, text: `定时任务已创建；${when} ${how}${ok ? '成功' : `未完成：${error ?? '原因未知'}`}` } });
     });
     // A task whose approval was withdrawn before its time no longer waits: the card says it will not run, and why.

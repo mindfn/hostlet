@@ -57,6 +57,8 @@ export interface Task extends Operation {
 export interface Run extends Operation {
   id: string;
   taskId: string;
+  /** A one-off task has already left the task list when this run starts. Keep only its source card. */
+  approvalCard?: string;
   due: number;
   at: number;
   missed?: number;
@@ -203,9 +205,24 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const task = tasks.find((one) => one.id === run.taskId && visible(one));
         return task?.key !== undefined && task.ref !== undefined ? task.ref : run.ref;
       };
+      const interrupted = (run: Run) => !run.ok && run.error === undefined && !running.has(run.id);
       const runView = (run: Run) => {
-        const error = run.error ?? (run.ok || running.has(run.id) ? undefined : RESTARTED);
+        const error = interrupted(run) ? RESTARTED : run.error;
         return { ...run, ref: liveRef(run), error, late: run.at - run.due > LATE, outcome: error !== undefined ? 'failed' : run.ok ? 'completed' : 'running' };
+      };
+      // Both live completion and recovery describe the recorded run. Recovery never invokes the operation.
+      const reportRun = (run: Run) => {
+        if (!run.approvalCard) return;
+        ctx.runtime.emit('schedule.ran', {
+          taskId: run.taskId, card: run.approvalCard, ok: !!run.ok, at: run.at,
+          error: run.error, manual: run.manual, unconfirmed: interrupted(run),
+        });
+      };
+      const restoreReports = () => {
+        // A later manual or recurring run supersedes any earlier interruption on the same card.
+        const latest = new Map<string, Run>();
+        for (const run of runs.values()) if (run.approvalCard) latest.set(run.approvalCard, run);
+        for (const run of latest.values()) if (interrupted(run)) reportRun(run);
       };
       const taskView = (task: Task) => {
         const last = [...runs.values()].findLast((run) => run.taskId === task.id && !running.has(run.id));
@@ -400,6 +417,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const { due, missed } = manual ? { due: now, missed: 0 } : lastDue(task.when, task.next, now);
         const ran: Run = {
           ...operation(task), id: newId('run'), taskId: task.id, due, at: now,
+          ...(task.approval?.card ? { approvalCard: task.approval.card } : {}),
           ...(missed ? { missed } : {}), ...(manual ? { manual: true } : {}),
         };
         record(ran);
@@ -504,13 +522,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (signal.aborted) return { ...finished, error: RESTARTED };
         if (!running.delete(ran.id)) return finished;
         record(finished);
-        // The card that approved the task says how its time went, not only that the task was made.
-        if (task.approval?.card) {
-          ctx.runtime.emit('schedule.ran', {
-            taskId: task.id, card: task.approval.card, ok: !!finished.ok, at: finished.at,
-            ...(finished.error ? { error: finished.error } : {}), ...(manual ? { manual: true } : {}),
-          });
-        }
+        reportRun(finished);
         if (finished.ok) {
           failures.delete(task.id);
           notices.removeKey('schedule:' + task.id);
@@ -1747,6 +1759,8 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.provide('schedule', schedule);
       purgeExpiredRuns();
+      if (ctx.runtime.ready) restoreReports();
+      else ctx.hook('host.ready', restoreReports);
       ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:schedule' && key === 'runKeepDays') purgeExpiredRuns(); });
       const sweep = setInterval(() => purgeExpiredRuns(), 15 * 60_000).unref();
       ctx.effect(() => {

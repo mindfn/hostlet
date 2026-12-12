@@ -8,7 +8,7 @@ import { object } from '../src/core/ops.ts';
 import type { Card } from '../src/core/types.ts';
 import { testHost, until } from './helpers.ts';
 
-const state = { runs: [] as string[], version: 1 };
+const state: { runs: string[]; version: number; pendingFlip?: Promise<string> } = { runs: [], version: 1 };
 
 const demo: Plugin = {
   name: 'consent-demo',
@@ -20,7 +20,7 @@ const demo: Plugin = {
     ctx.effect(entry.op({
       name: 'demo.flip', about: 'flip', input: what, http: ['POST', '/api/demo/flip'], agent: 'approve',
       bind: ({ what }) => `${what}|v${state.version}`,
-      run: ({ what }) => { state.runs.push(`flip ${what}`); return 'flipped'; },
+      run: ({ what }) => { state.runs.push(`flip ${what}`); return state.pendingFlip ?? 'flipped'; },
     }));
     ctx.effect(entry.op({
       name: 'demo.label', about: 'label this topic', input: object({ topicId: { type: 'string' }, label: { type: 'string' } }, ['topicId', 'label']),
@@ -175,3 +175,61 @@ for(const action of ['edit','clear','archive'])test('a waiting card shows the fi
   assert.notEqual(outcome?.pending,true,'source card should stop waiting once the approval has been withdrawn');
   assert.match(outcome?.text??'',/撤销|取消|未执行/);
 });
+
+for (const kind of ['once', 'every'] as const) {
+  test(`interrupted ${kind} run is unconfirmed on its card until superseded`, async (suite) => {
+    let t = await consentHost();
+    const home = t.home;
+    const finish = Promise.withResolvers<string>();
+    suite.after(async () => {
+      delete state.pendingFlip;
+      finish.resolve('release');
+      await t.close();
+    });
+    state.pendingFlip = finish.promise;
+    const at = Date.now() + 2500;
+    const when = kind === 'once' ? { kind, at } : { kind, minutes: 1, from: at - 60_000 };
+    const id = await t.ask('schedule.create', { when, op: 'demo.flip', args: { what: 'a' } });
+    assert.match(await t.consent((await t.say('同意', { replyTo: id })).id), /已按机主原话批准/);
+    assert.equal((await t.outcome(id)).pending, true);
+    const current = async () => {
+      const rows = await (await fetch(t.host.url + '/api/schedule/tasks')).json() as { id: string; next: number; approval?: { card: string } }[];
+      return rows.find((row) => row.approval?.card === id);
+    };
+    const task = await current();
+    assert.ok(task);
+    await until(() => state.runs.length === 1, 'first scheduled invocation');
+    assert.deepEqual(state.runs, ['flip a']);
+    await t.close(true);
+    finish.resolve('closed');
+    delete state.pendingFlip;
+    t = await consentHost(home);
+    await delay(2400); // Also wait through the schedule's startup catch-up.
+    const day = new Date(at);
+    const date = [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-');
+    const view = await (await fetch(t.host.url + '/api/schedule/day?date=' + date)).json() as { ran: { taskId: string; error?: string }[] };
+    const rows = view.ran.filter((one) => one.taskId === task.id);
+    assert.equal(rows.length, 1);
+    assert.match(rows[0]!.error ?? '', /中断/);
+    assert.deepEqual(state.runs, []);
+    const outcome = t.card(id).outcome;
+    assert.notEqual(outcome?.pending, true);
+    assert.equal(outcome?.unconfirmed, true);
+    assert.match(outcome?.text ?? '', /核实|核对|确认/);
+    if (kind === 'every') {
+      assert.equal((await current())?.next, at + 60_000);
+      const res = await fetch(t.host.url + '/api/schedule/tasks/' + task.id + '/run', { method: 'POST', headers: { origin: t.host.url } });
+      assert.equal(res.status, 200, await res.text());
+      assert.match(t.card(id).outcome?.text ?? '', /手动提前执行成功/);
+      assert.deepEqual(state.runs, ['flip a']);
+    } else {
+      assert.equal(await current(), undefined);
+    }
+    const latest = t.card(id);
+    await t.close(true);
+    t = await consentHost(home);
+    assert.equal(t.card(id).rev, latest.rev, 'recovery must not rewrite a settled result');
+    assert.deepEqual(t.card(id).outcome, latest.outcome);
+    assert.deepEqual(state.runs, []);
+  });
+}
