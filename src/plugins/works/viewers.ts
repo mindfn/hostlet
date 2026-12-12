@@ -26,33 +26,34 @@ function builtin(renderer: string, inline?: OpenTarget['inline']): ViewerRegistr
 
 const opening = { actions: ['open'] };
 const selecting = { annotatable: true, actions: ['open', 'goto', 'select'] };
-const media = { annotatable: true, actions: ['open', 'goto', 'play', 'pause'] };
+const reading = { ...selecting, link: ['scroll'] };
+const media = { annotatable: true, actions: ['open', 'goto', 'play', 'pause'], link: ['playback'] };
 const text = builtin('text', 'text');
 const html = builtin('html', 'text');
 const formats: ViewerRegistration[] = [
   { id: 'image', match: { mime: ['image/*'] }, capabilities: opening, open: builtin('image', 'image') },
-  { id: 'markdown', match: { exts: ['md', 'markdown'] }, capabilities: selecting, editor: textEditor, open: builtin('markdown', 'text') },
+  { id: 'markdown', match: { exts: ['md', 'markdown'] }, capabilities: reading, editor: textEditor, open: builtin('markdown', 'text') },
   { id: 'html', match: { exts: ['html', 'htm'] }, capabilities: selecting, open: (r, ctx) => {
     const { locator } = ctx;
     const target = html(r, ctx);
     const renderedLocation = locator?.view === 'preview' || !locator?.view && locator?.text?.trim() && !locator.range;
     return renderedLocation && r.url?.startsWith('/p/') ? { ...target, previewUrl: r.url } : target;
   } },
-  { id: 'text', match: { exts: ['txt', 'json'] }, capabilities: selecting, editor: textEditor, open: text },
-  { id: 'pdf', match: { exts: ['pdf'] }, capabilities: selecting, open: builtin('pdf') },
+  { id: 'text', match: { exts: ['txt', 'json'] }, capabilities: reading, editor: textEditor, open: text },
+  { id: 'pdf', match: { exts: ['pdf'] }, capabilities: reading, open: builtin('pdf') },
   { id: 'audio', match: { exts: ['mp3', 'wav', 'm4a', 'ogg'] }, capabilities: media, open: builtin('audio') },
   { id: 'video', match: { exts: ['mp4', 'webm', 'mov'] }, capabilities: media, open: builtin('video') },
-  { id: 'word', match: { exts: ['docx'] }, capabilities: selecting, editor: wordEditor, open: builtin('docx') },
-  { id: 'presentation', match: { exts: ['pptx'] }, capabilities: selecting, open: builtin('pptx') },
-  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: selecting, open: builtin('xlsx') },
-  { id: 'csv', match: { exts: ['csv'] }, capabilities: selecting, open: builtin('csv') },
-  { id: 'tsv', match: { exts: ['tsv'] }, capabilities: selecting, open: builtin('tsv') },
-  { id: 'commit', match: { kinds: ['commit'] }, capabilities: selecting, open: builtin('commit') },
-  { id: 'note', match: { kinds: ['note'] }, capabilities: selecting, open: builtin('note') },
+  { id: 'word', match: { exts: ['docx'] }, capabilities: reading, editor: wordEditor, open: builtin('docx') },
+  { id: 'presentation', match: { exts: ['pptx'] }, capabilities: { ...selecting, link: ['page'] }, open: builtin('pptx') },
+  { id: 'excel', match: { exts: ['xlsx'] }, capabilities: reading, open: builtin('xlsx') },
+  { id: 'csv', match: { exts: ['csv'] }, capabilities: reading, open: builtin('csv') },
+  { id: 'tsv', match: { exts: ['tsv'] }, capabilities: reading, open: builtin('tsv') },
+  { id: 'commit', match: { kinds: ['commit'] }, capabilities: reading, open: builtin('commit') },
+  { id: 'note', match: { kinds: ['note'] }, capabilities: reading, open: builtin('note') },
   { id: 'link', match: { kinds: ['link'] }, capabilities: opening, open: (r) => ({ url: r.url! }) },
 ];
 const binary = builtin('binary', 'binary');
-const fallbackText: ViewerRegistration = { id: 'text', match: {}, capabilities: selecting, editor: textEditor, open: text };
+const fallbackText: ViewerRegistration = { id: 'text', match: {}, capabilities: reading, editor: textEditor, open: text };
 const fallbackBinary: ViewerRegistration = { id: 'binary', match: {}, capabilities: opening, open: binary };
 
 export function viewers() {

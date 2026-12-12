@@ -715,6 +715,12 @@ export interface ViewerCapabilities {
   editable?: boolean;
   annotatable?: boolean;
   actions?: readonly string[];
+  /**
+   * What the viewer page can follow when two viewers of the same kind are side by side:
+   * `playback` (play, pause, time), `scroll` (scroll ratio) or `page`. The page takes
+   * `link.control` and reports `link.changed` on the `hostlet-frame/v1` channel.
+   */
+  link?: readonly string[];
 }
 export interface OpenTarget {
   /** Optional bridged web preview for the locator. The normal target remains available as the source viewer. */

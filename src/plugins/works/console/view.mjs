@@ -268,7 +268,7 @@ export default function (ui) {
     topic: null, roots: [], rootsTopic: '', rootsPromise: null, rootsSeq: 0,
     dirs: {}, files: {}, fileVer: {}, problem: '', mode: {}, locations: {},
     preview: previewState(), filesPick: '', filesBack: [], filesResume: '', filesCleared: false, filesAutoDir: '',
-    filesLast: '', compare: '', compareBack: [], side: 'left', sync: false, syncOffset: 0, syncViewers: {},
+    filesLast: '', compare: '', compareBack: [], side: 'left', link: false, linkOffset: {}, linkViewers: {}, linkReady: {}, linkDeclined: '',
   };
 
   function resetTopic(topicId) {
@@ -426,7 +426,7 @@ export default function (ui) {
     const text = !preview && !viewer && f.kind === 'text', image = !viewer && f.kind === 'image';
     return {
       path, key: p, canGoBack, toolbar: canGoBack || !viewer || !!slot,
-      side: slot?.side || 'left', canClose: !!slot, canSync: slot?.canSync, syncLabel: ui.tc(filesState.sync ? 'hl.files.syncOff' : 'hl.files.syncOn'),
+      side: slot?.side || 'left', canClose: !!slot, canLink: slot?.canLink, linkLabel: ui.tc(filesState.link ? 'hl.files.linkOff' : 'hl.files.linkOn'),
       revealLabel: ui.tc(navigator.platform.startsWith('Mac') ? 'hl.files.revealMac' : 'hl.files.revealOther'),
       problem: f.problem || (!viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
       text: f.text || '', mode, canPreview: html && !viewer, preview,
@@ -497,14 +497,11 @@ export default function (ui) {
   function filePanes() {
     const topic = filesState.topic;
     if (!filesState.compare) return { file: fileModel(filesState.filesPick, topic, backTarget('left') >= 0) };
-    if (filesState.sync && filesState.sync.join() !== sideFrameKeys().join()) stopSync();
-    const media = function (p) {
-      const actions = filesState.files[p]?.capabilities?.actions || [];
-      return ['play', 'pause', 'goto'].every(function (action) { return actions.includes(action); });
-    };
-    const canSync = media(filesState.filesPick) && media(filesState.compare);
+    if (filesState.link && filesState.link.join() !== sideFrameKeys().join()) stopLink();
+    const canLink = linkAspects().length > 0;
+    if (canLink) autoLink();
     return {
-      file: fileModel(filesState.filesPick, topic, backTarget('left') >= 0, { side: 'left', canSync }),
+      file: fileModel(filesState.filesPick, topic, backTarget('left') >= 0, { side: 'left', canLink }),
       compare: fileModel(filesState.compare, topic, backTarget('right') >= 0, { side: 'right' }),
     };
   }
@@ -524,12 +521,12 @@ export default function (ui) {
   function slotOf(side) {
     return side === 'right' ? { pick: filesState.compare, back: filesState.compareBack } : { pick: filesState.filesPick, back: filesState.filesBack };
   }
-  function stopSync() { filesState.sync = false; mediaAsk++; }
+  function stopLink() { filesState.link = false; linkAsk++; }
   function closeCompare() {
     filesState.compare = '';
     filesState.compareBack = [];
     filesState.side = 'left';
-    stopSync();
+    stopLink();
   }
   function showOn(side, p, back) {
     if (side === 'right') {
@@ -555,7 +552,7 @@ export default function (ui) {
     const { pick, back } = slotOf(side), other = slotOf(side === 'right' ? 'left' : 'right').pick;
     if (sameOriginal(p, other)) filesState.side = side === 'right' ? 'left' : 'right';
     else if (p !== pick) {
-      stopSync();
+      stopLink();
       showOn(side, p, follow && pick ? back.concat(pick) : follow ? back : []);
     }
     filesState.filesCleared = false;
@@ -589,7 +586,7 @@ export default function (ui) {
     cancelPreviewLocation();
     const side = d?.side === 'right' ? 'right' : 'left', at = backTarget(side), back = slotOf(side).back;
     if (at < 0) return;
-    stopSync();
+    stopLink();
     showOn(side, back[at], back.slice(0, at));
     ui.render();
   };
@@ -600,26 +597,57 @@ export default function (ui) {
     settleSides();
     ui.render();
   };
-  /* Sync starts from where both media actually are, asked fresh from each viewer. */
-  let mediaAsk = 0;
-  const mediaReports = new Map();
-  actions.hlFileSync = function () {
-    if (filesState.sync) { stopSync(); ui.render(); return; }
-    const ask = ++mediaAsk, frames = sideFrameKeys();
+  /* Two viewers of the same kind link what both declare. Linking starts by itself once both pages are ready,
+     from where both actually are, asked fresh from each viewer. A side the user unlinked stays unlinked
+     until either side shows another file. A reloaded viewer ends the link; a new one starts from both new pages. */
+  let linkAsk = 0, linkAsked = '';
+  const linkReports = new Map();
+  function linkKind(p) {
+    const f = filesState.files[p];
+    return f?.capabilities?.link?.length ? String(f.viewer || '').split('?')[0] + '#' + (f.renderer || '') : '';
+  }
+  function linkAspects() {
+    const left = filesState.filesPick, right = filesState.compare, kind = linkKind(left);
+    if (!right || !kind || kind !== linkKind(right)) return [];
+    const theirs = filesState.files[right].capabilities.link;
+    return filesState.files[left].capabilities.link.filter(function (aspect) { return theirs.includes(aspect); });
+  }
+  function autoLink() {
+    const frames = sideFrameKeys(), ready = filesState.linkReady;
+    if (filesState.link || filesState.linkDeclined === frames.join() || ready.left?.frame !== frames[0] || ready.right?.frame !== frames[1]) return;
+    const pair = ready.left.viewer + ' ' + ready.right.viewer;
+    if (linkAsked === pair) return;
+    linkAsked = pair;
+    startLink();
+  }
+  function startLink() {
+    const ask = ++linkAsk, frames = sideFrameKeys();
     const report = function (side) {
       return new Promise(function (resolve) {
-        mediaReports.set(side, resolve);
-        mediaControl(side, { report: ask });
+        linkReports.set(side, resolve);
+        linkControl(side, { report: ask });
       });
     };
     return Promise.all([report('left'), report('right')]).then(function ([left, right]) {
-      if (ask !== mediaAsk || frames.join() !== sideFrameKeys().join()) return;
-      filesState.syncOffset = right.time - left.time;
-      filesState.syncViewers = { left: left.viewer, right: right.viewer };
-      filesState.sync = frames;
-      mediaControl('right', { muted: true });
+      const aspects = linkAspects();
+      if (ask !== linkAsk || frames.join() !== sideFrameKeys().join() || !aspects.length) return;
+      filesState.linkOffset = { time: right.time - left.time, scroll: right.scroll - left.scroll, page: right.page - left.page };
+      filesState.linkViewers = { left: left.viewer, right: right.viewer };
+      filesState.link = frames;
+      if (aspects.includes('playback')) linkControl('right', { muted: true });
       ui.render();
     });
+  }
+  actions.hlFileLink = function () {
+    const frames = sideFrameKeys().join();
+    if (!filesState.link) {
+      filesState.linkDeclined = '';
+      return startLink();
+    }
+    if (linkAspects().includes('playback')) linkControl('right', { muted: false });
+    stopLink();
+    filesState.linkDeclined = frames;
+    ui.render();
   };
   /* Beside the file being read, or the one just closed when Files is too narrow to show the tree beside it. */
   function openCompare(p) {
@@ -627,7 +655,7 @@ export default function (ui) {
     if (!left || sameOriginal(left, p)) return pickFile(left || p, false, 'left');
     fileOpenTurn++;
     cancelPreviewLocation();
-    stopSync();
+    stopLink();
     if (left !== filesState.filesPick) showOn('left', left, []);
     showOn('right', p, []);
     fileRead(p, false);
@@ -657,27 +685,45 @@ export default function (ui) {
     setTimeout(function () { useSide(document.activeElement); });
   }, { signal: ui.signal });
 
-  function mediaControl(side, command) {
+  function linkControl(side, command) {
     const resource = filesState.files[slotOf(side).pick]?.resource;
-    sideFrame(side)?.contentWindow?.postMessage({ channel: 'hostlet-frame/v1', type: 'media.control', resource, ...command }, location.origin);
+    sideFrame(side)?.contentWindow?.postMessage({ channel: 'hostlet-frame/v1', type: 'link.control', resource, ...command }, location.origin);
   }
+  const follow = {
+    playback: function (data, offset) {
+      return ['play', 'pause', 'goto'].includes(data.event) && { event: data.event, time: Math.max(0, data.time + offset.time) };
+    },
+    scroll: function (data, offset) {
+      return data.event === 'scroll' && { scroll: Math.min(1, Math.max(0, data.scroll + offset.scroll)) };
+    },
+    page: function (data, offset) {
+      return data.event === 'page' && { page: Math.max(1, data.page + offset.page) };
+    },
+  };
   window.addEventListener('message', function (event) {
     const data = event.data;
-    if (event.origin !== location.origin || data?.channel !== 'hostlet-frame/v1' || !filesState.compare) return;
+    if (event.origin !== location.origin || data?.channel !== 'hostlet-frame/v1') return;
     const side = sideOfWindow(event.source);
     if (!side) return;
-    if (data.type === 'nav.open') filesState.side = side;
-    if (data.type !== 'media.changed') return;
+    if (data.type === 'nav.open' && filesState.compare) filesState.side = side;
+    if (data.type !== 'link.changed') return;
     if (data.event === 'report') {
-      if (data.report === mediaAsk) mediaReports.get(side)?.(data);
+      if (data.report === linkAsk) linkReports.get(side)?.(data);
       return;
     }
-    if (!filesState.sync) return;
+    if (data.event === 'ready') {
+      filesState.linkReady[side] = { frame: fileFrameKey(slotOf(side).pick, filesState.topic), viewer: data.viewer };
+      if (filesState.compare) ui.render();
+    }
+    if (!filesState.link) return;
     /* A reloaded viewer is a new page: it no longer follows, and is no longer muted. */
-    if (data.viewer !== filesState.syncViewers[side]) { stopSync(); ui.render(); return; }
-    if (data.event === 'ready') return;
-    const offset = side === 'left' ? filesState.syncOffset : -filesState.syncOffset;
-    mediaControl(side === 'left' ? 'right' : 'left', { event: data.event, time: Math.max(0, data.time + offset) });
+    if (data.viewer !== filesState.linkViewers[side]) { stopLink(); ui.render(); return; }
+    const other = side === 'left' ? 'right' : 'left', sign = side === 'left' ? 1 : -1, offset = filesState.linkOffset;
+    const signed = { time: sign * offset.time, scroll: sign * offset.scroll, page: sign * offset.page };
+    for (const aspect of linkAspects()) {
+      const command = follow[aspect]?.(data, signed);
+      if (command) linkControl(other, command);
+    }
   }, { signal: ui.signal });
 
   actions.hlFilePickClose = function () {

@@ -306,9 +306,9 @@
       {
        "type": "button",
        "icon": "link",
-       "label": "$.syncLabel",
-       "act": "plugin:works/hlFileSync",
-       "when": "$.canSync"
+       "label": "$.linkLabel",
+       "act": "plugin:works/hlFileLink",
+       "when": "$.canLink"
       },
       {
        "type": "button",

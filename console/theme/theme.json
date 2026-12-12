@@ -1082,8 +1082,8 @@
      "previousFile": "返回上一个文件",
      "compareOpen": "在右侧并排打开",
      "compareClose": "关闭这一侧",
-     "syncOn": "同步播放",
-     "syncOff": "取消同步"
+     "linkOn": "联动",
+     "linkOff": "取消联动"
     },
     "composer": {
      "label": "消息",
@@ -2650,8 +2650,8 @@
      "previousFile": "Back to previous file",
      "compareOpen": "Open side by side",
      "compareClose": "Close this side",
-     "syncOn": "Sync playback",
-     "syncOff": "Stop syncing"
+     "linkOn": "Link sides",
+     "linkOff": "Unlink sides"
     },
     "composer": {
      "label": "Message",

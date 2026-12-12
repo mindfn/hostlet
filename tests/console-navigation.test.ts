@@ -3201,7 +3201,7 @@ test('Markdown keeps link labels and follows the host topic for absolute paths a
   ]);
 });
 
-test('Files shows a second document side by side, opens into the side last used and syncs media between sides', async () => {
+test('Files shows a second document side by side, opens into the side last used and links media of the same kind', async () => {
   const nav = consoleNav(true);
   nav.run(`
     HL.topic = { id: 'top_here' };
@@ -3211,7 +3211,7 @@ test('Files shows a second document side by side, opens into the side last used 
     ENGINE_PARTS.tabVisible = () => [];
     const opened = [];
     ENGINE_PARTS.openTab = (_region, key) => opened.push(key);
-    const media = { capabilities: { actions: ['open', 'goto', 'play', 'pause'] }, kind: 'viewer', viewer: '/works/view.html' };
+    const media = { capabilities: { actions: ['open', 'goto', 'play', 'pause'], link: ['playback'] }, kind: 'viewer', viewer: '/works/view.html', renderer: 'video' };
     const windowListeners = {}, sent = [], frames = {};
     window.addEventListener = (type, listener) => (windowListeners[type] ||= []).push(listener);
     for (const side of ['a', 'b', 'c']) frames[side] = { contentWindow: { postMessage: (message) => sent.push([side, message]) } };
@@ -3220,7 +3220,7 @@ test('Files shows a second document side by side, opens into the side last used 
       source: frames[side].contentWindow, data: { channel: 'hostlet-frame/v1', ...data } }));
     const viewers = { a: 'va', b: 'vb', c: 'vc' };
     const ask = () => sent.filter(([, m]) => m.report).at(-1)[1].report;
-    const changed = (side, event, time, report) => post(side, { type: 'media.changed', viewer: viewers[side], event, time, report });
+    const changed = (side, event, time, report) => post(side, { type: 'link.changed', viewer: viewers[side], event, time, scroll: 0, report });
     const entry = (name) => ({ name, path: 'artifacts/' + name, dir: false, resource: 'res:topic/top_here/artifacts/' + name });
     hlFetch = async (_method, url) => {
       if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
@@ -3244,7 +3244,7 @@ test('Files shows a second document side by side, opens into the side last used 
   assert.equal(nav.run(`${files}.comparing`), false, 'the file already on the left does not open twice');
   nav.run(`A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' })`);
   await flushConsolePromises();
-  assert.deepEqual(state(`[${files}.comparing, ${files}.file?.key, ${files}.compare?.key, ${files}.file.canSync, ${files}.compare.canClose]`),
+  assert.deepEqual(state(`[${files}.comparing, ${files}.file?.key, ${files}.compare?.key, ${files}.file.canLink, ${files}.compare.canClose]`),
     [true, '0:artifacts/a.mp4', '0:artifacts/b.mp4', true, true]);
 
   await nav.run("A['plugin:works/hlFileOpen']({ p: 'res:topic/top_here/artifacts/a.mp4' })");
@@ -3261,26 +3261,37 @@ test('Files shows a second document side by side, opens into the side last used 
   nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/a.mp4', here: true })");
   assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/c.mp4']);
 
-  nav.run("changed('a', 'pause', 2); changed('c', 'pause', 12); A['plugin:works/hlFileSync']()");
-  assert.deepEqual(state("sent.map(([side, m]) => [side, m.type, m.report === ask()])"), [['a', 'media.control', true], ['c', 'media.control', true]]);
+  assert.equal(state(`${files}.file.canLink`), true);
+  nav.run(`sent.splice(0); changed('a', 'ready', 2); changed('c', 'ready', 12); ${files}`);
+  assert.deepEqual(state("sent.map(([side, m]) => [side, m.type, m.report === ask()])"), [['a', 'link.control', true], ['c', 'link.control', true]],
+    'two viewers of the same kind link by themselves once both pages are ready');
   nav.run("const first = ask(); sent.splice(0); changed('a', 'report', 2, first); changed('c', 'report', 12, first)");
   await flushConsolePromises();
-  nav.run("changed('a', 'goto', 5)");
+  nav.run(`${files}; changed('a', 'goto', 5)`);
   assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.resource, m.event, m.time, m.muted])"), [
     ['c', 'res:topic/top_here/artifacts/c.mp4', null, null, true],
     ['c', 'res:topic/top_here/artifacts/c.mp4', 'goto', 15, null],
-  ], 'sync mutes the right side, then the right follows with the offset both sides had');
-  nav.run("A['plugin:works/hlFileSync'](); A['plugin:works/hlFileSync'](); changed('a', 'report', 5, ask()); changed('c', 'report', 15, ask())");
+  ], 'linking mutes the right side, then the right follows with the offset both sides had');
+  nav.run("changed('a', 'scroll', 5)");
+  assert.equal(state('sent.length'), 0, 'only what both viewers declare is linked');
+  nav.run("A['plugin:works/hlFileLink']()");
+  assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.muted])"), [['c', false]], 'unlinking gives the right side its sound back');
+  nav.run(`changed('a', 'goto', 6); ${files}`);
+  assert.deepEqual(state(`[${files}.file.linkLabel, sent.length]`), ['联动', 0], 'an unlinked pair stays unlinked');
+  nav.run("A['plugin:works/hlFileLink'](); changed('a', 'report', 5, ask()); changed('c', 'report', 15, ask())");
   await flushConsolePromises();
   nav.run("sent.splice(0); changed('a', 'goto', 6)");
-  assert.deepEqual(state("sent.map(([side, m]) => [side, m.event, m.time])"), [['c', 'goto', 16]], 'turning sync off and on asks both sides where they are again');
+  assert.deepEqual(state("sent.map(([side, m]) => [side, m.event, m.time])"), [['c', 'goto', 16]], 'linking again asks both sides where they are again');
   nav.run("viewers.c = 'vc2'; sent.splice(0); changed('c', 'ready', 0); changed('a', 'goto', 7)");
-  assert.deepEqual(state(`[${files}.file.syncLabel, sent.length]`), ['同步播放', 0], 'a viewer reloaded from its own menu leaves sync');
-  nav.run("A['plugin:works/hlFileSync'](); changed('a', 'report', 7, ask()); changed('c', 'report', 0, ask())");
+  assert.equal(state('sent.length'), 0, 'a viewer reloaded from its own menu ends the link');
+  assert.equal(state(`${files}.file.linkLabel`), '联动');
+  nav.run('var fresh = ask()');
+  assert.deepEqual(state("sent.splice(0).map(([side, m]) => [side, m.report === fresh])"), [['a', true], ['c', true]], 'a fresh link starts from both pages');
+  nav.run("changed('a', 'report', 7, fresh); changed('c', 'report', 0, fresh)");
   await flushConsolePromises();
-  assert.equal(state(`${files}.file.syncLabel`), '取消同步');
+  assert.deepEqual(state(`[${files}.file.linkLabel, sent.splice(0).map(([side, m]) => [side, m.muted])]`), ['取消联动', [['c', true]]]);
   nav.run("A['plugin:works/hlFileReload']({ p: '0:artifacts/c.mp4' })");
-  assert.equal(state(`${files}.file.syncLabel`), '同步播放', 'reloading from Files leaves sync too');
+  assert.deepEqual(state(`[${files}.file.linkLabel, sent.length]`), ['联动', 0], 'reloading from Files ends the link until the new page is ready');
 
   nav.run("post('c', { type: 'nav.open', href: '#chat-top_here' })");
   await nav.run("A['plugin:works/hlFileOpen']({ p: 'res:topic/top_here/artifacts/a.mp4', initialUrl: '/works/view.html?resource=a&locator=23' })");
@@ -3323,6 +3334,61 @@ test('Files shows a second document side by side, opens into the side last used 
   assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/d.md'], 'a viewer reporting itself on load does not choose the side');
 });
 
+
+test('Files links the scroll of two documents of the same kind and nothing between different kinds', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    fixtureTopics([HL.topic]);
+    hlEffectiveMain = () => 'files';
+    render = () => {};
+    ENGINE_PARTS.tabVisible = () => [];
+    ENGINE_PARTS.openTab = () => {};
+    const windowListeners = {}, sent = [], frames = {};
+    window.addEventListener = (type, listener) => (windowListeners[type] ||= []).push(listener);
+    const names = ['d.md', 'e.md', 'v.mp4'];
+    for (const name of names) frames[name] = { contentWindow: { postMessage: (message) => sent.push([name, message]) } };
+    document.querySelector = (selector) => frames[names.find((name) => selector.replace(/[^a-z0-9]/gi, '').includes('artifacts' + name.replace('.', '')))] || null;
+    const changed = (name, data) => windowListeners.message.forEach((listener) => listener({ origin: location.origin,
+      source: frames[name].contentWindow, data: { channel: 'hostlet-frame/v1', type: 'link.changed', viewer: 'v-' + name, ...data } }));
+    const ask = () => sent.filter(([, m]) => m.report).at(-1)[1].report;
+    hlFetch = async (_method, url) => {
+      if (url.endsWith('/roots')) return [{ root: '0', name: '主题目录', dir: '/t' }];
+      if (url.includes('/files?')) return names.map((name) => ({ name, path: 'artifacts/' + name, dir: false, resource: 'res:topic/top_here/artifacts/' + name }));
+      if (url.includes('/file?')) {
+        const path = new URLSearchParams(url.split('?')[1]).get('path'), resource = 'res:topic/top_here/' + path;
+        const video = path.endsWith('.mp4');
+        return { path, resource, kind: 'viewer', viewer: '/works/view.html?resource=' + resource, renderer: video ? 'video' : 'markdown',
+          capabilities: { link: [video ? 'playback' : 'scroll'] } };
+      }
+      return [];
+    };
+  `);
+  mountConsolePlugin(nav, 'works');
+  const state = (expression: string) => JSON.parse(nav.run('JSON.stringify(' + expression + ')'));
+  const files = "VM['plugin:works/hlFiles']()";
+  nav.run(`S.route = 'chat'; S.panel = 'chat'; A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md', here: true }); ${files};`);
+  await flushConsolePromises();
+  nav.run(`${files}; changed('d.md', { event: 'ready', scroll: 0 }); A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/v.mp4' })`);
+  await flushConsolePromises();
+  nav.run(`changed('v.mp4', { event: 'ready', time: 0, scroll: 0 }); ${files}`);
+  assert.deepEqual(state(`[${files}.comparing, ${files}.file.canLink, sent.length]`), [true, false, 0], 'a document and a video do not link');
+
+  nav.run(`A['plugin:works/hlFileOpen']({ p: '0:artifacts/e.md', here: true }); ${files}`);
+  await flushConsolePromises();
+  nav.run(`changed('e.md', { event: 'ready', scroll: 0 }); ${files}`);
+  assert.equal(state(`${files}.file.canLink`), true);
+  assert.deepEqual(state("sent.map(([name, m]) => [name, m.report === ask()])"), [['d.md', true], ['e.md', true]]);
+  nav.run("const first = ask(); sent.splice(0); changed('d.md', { event: 'report', scroll: 0.1, report: first }); changed('e.md', { event: 'report', scroll: 0.3, report: first })");
+  await flushConsolePromises();
+  nav.run("changed('d.md', { event: 'scroll', scroll: 0.5 }); changed('e.md', { event: 'scroll', scroll: 0.9 })");
+  assert.deepEqual(state("sent.splice(0).map(([name, m]) => [name, m.type, Math.round(m.scroll * 100) / 100, m.muted ?? null])"), [
+    ['e.md', 'link.control', 0.7, null], ['d.md', 'link.control', 0.7, null],
+  ], 'each side follows the other by scroll ratio, keeping the offset both had, and nothing is muted');
+  nav.run("changed('d.md', { event: 'scroll', scroll: 0.95 })");
+  assert.deepEqual(state("sent.splice(0).map(([name, m]) => [name, m.scroll])"), [['e.md', 1]], 'the follower stops at the end');
+  assert.equal(state(`${files}.file.linkLabel`), '取消联动');
+});
 test('file links and work rows follow Files and can return to the previous document', async () => {
   const nav = consoleNav(true);
   nav.run(`
