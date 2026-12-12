@@ -5,7 +5,8 @@
 .chat-title { flex: 1; min-width: 0; overflow: clip; white-space: nowrap; text-overflow: ellipsis; }
 .stream { flex: 1; min-height: 0; }
 /* 消息导航（刻度条）占对话主窗口最右的一个网格单位：它在的时候，消息流右边的边距至少是一个单位（--g-edge），内容不伸进这一格（刻度不压住胶囊）。
-   消息流在自己身上按容器宽重算网格（见上面的容器网格）；内容放得下就居中（--g-r = 两边各剩的一半），放不下时右边留出这一格、左边是容器的边距 */
+   对话页（消息流与输入框）在主区网格上放宽上限到 --chat-g-n（13 列 = 912px），窄屏与分屏仍按容器可用宽自适应收缩；非对话页保持主区原列数，不挤占旁注与悬浮返回 */
+.chat > .stream, .chat > .composer-wrap, .vw-view[data-view="page.topic"]:has(> [data-key="hl-stage-chat"]) > .vw-view[data-view="view.composer"] { --g-n: var(--chat-g-n, 13); }
 .chat:has(> .stream-ruler, > .vw-view > .stream-ruler) > .stream { --g-edge: var(--g-mod); }
 .stream-inner { --g-r: max(var(--g-pad), var(--g-edge, 0px), (100cqi - var(--g-w)) / 2); padding: var(--sp-l) var(--g-r) var(--msg-gap) calc(100cqi - var(--g-w) - var(--g-r)); display: flex; flex-direction: column; gap: var(--msg-gap); }
 /* 消息流：消息之间的间距属于流本身，不管画在对话区还是剧场 */

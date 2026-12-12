@@ -16163,3 +16163,44 @@ test('silentHandled notices fold into an expandable single line, auto-expand on 
   assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'peer', 'a reply immediately unfolds a previously silent notice');
   assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').expandedSilent"), false);
 });
+
+test('chat stream and composer widen to 13 grid columns while preserving non-chat grid and ruler clearance', () => {
+  const tokens = JSON.parse(read('theme/tokens.json'));
+  const theme = JSON.parse(read('theme/theme.json'));
+  const pageCss = read('pdl/library/css/page.css');
+  const chatCss = read('pdl/library/css/chat.css');
+  const messageCss = read('pdl/library/css/message.css');
+  const streamCss = read('pdl/library/css/stream.css');
+
+  assert.equal(tokens.tokens.base['--chat-g-n'], '13');
+  const findNode = (node: any, key: string): any => {
+    if (!node || typeof node !== 'object') return null;
+    if (node.key === key) return node;
+    for (const kid of node.kids ?? []) {
+      const hit = findNode(kid, key);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  assert.equal(findNode(theme.pdl.layout.tree, 'main')?.grid?.cols, 11, 'non-chat main grid remains 11 columns');
+
+  assert.match(
+    chatCss,
+    /\.chat > \.stream,\s*\.chat > \.composer-wrap,\s*\.vw-view\[data-view="page\.topic"\]:has\(> \[data-key="hl-stage-chat"\]\) > \.vw-view\[data-view="view\.composer"\]\s*\{\s*--g-n:\s*var\(--chat-g-n,\s*13\);\s*\}/,
+  );
+  assert.match(
+    pageCss,
+    /body,\s*\[data-grid\] > \*,\s*\.chat > \.stream,\s*\.chat > \.composer-wrap,\s*\.vw-view\[data-view="page\.topic"\]:has\(> \[data-key="hl-stage-chat"\]\) > \.vw-view\[data-view="view\.composer"\]\s*\{/,
+  );
+  assert.match(
+    pageCss,
+    /--g-back:\s*clamp\(0,\s*sign\(\(100cqi - var\(--g-w\)\) \/ 2 - max\(var\(--g-pad\),\s*var\(--g-edge,\s*0px\)\) - var\(--ctl-s\) - var\(--sp-s\)\),\s*1\);/,
+  );
+
+  assert.match(messageCss, /\.msg\.peer-msg\s*\{[^}]*max-width:\s*100%;/);
+  assert.match(messageCss, /\.msg\.peer-msg:not\(\[data-surface="none"\]\)\s*\{\s*width:\s*100%;\s*\}/);
+  assert.doesNotMatch(messageCss, /--span-10/);
+
+  assert.match(streamCss, /\.vw-card\s*\{[^}]*max-width:\s*min\(var\(--g-w\),\s*100%\);/);
+  assert.match(streamCss, /\.panel\.ws \[data-view="view\.stream"\] \.stream-inner\s*\{[^}]*--g-back:\s*0;/);
+});

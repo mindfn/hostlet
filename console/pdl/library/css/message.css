@@ -1,8 +1,8 @@
 /* 边界：一个含义一个组件、不为接口定制、不按位置推导样式 */
 /* 对话消息：作者行、气泡、过程记录 */
 /* ── 对话消息：作者行 · 气泡 · 过程记录（按 issue4 视觉稿） ── */
-.msg.peer-msg { display: flex; flex-direction: column; align-items: stretch; width: fit-content; max-width: min(var(--span-10), 100%); }
-.msg.peer-msg:not([data-surface="none"]) { width: var(--span-10); }
+.msg.peer-msg { display: flex; flex-direction: column; align-items: stretch; width: fit-content; max-width: 100%; }
+.msg.peer-msg:not([data-surface="none"]) { width: 100%; }
 .peer-bubble .msg-body code.cmd { background: var(--bg-code); padding: var(--sp-hairline) var(--sp-xs); border-radius: var(--r-xs); color: var(--fg-strong); }
 /* 过程记录贴近正文；组内连续发言之间留小一点的间隔 */
 .msg.peer-msg > .msg-meta { grid-column: auto; justify-content: flex-start; margin-top: 0; padding-top: var(--sp-hair); }
