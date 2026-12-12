@@ -11,7 +11,7 @@ import { planRefs, withPrerequisites } from '../src/plugins/plans/dependencies.t
 import { planProgress } from '../src/plugins/plans/progress.ts';
 import { directoryDigest, directoryDigestAsync } from '../src/plugins/plans/acceptance.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
-import { pauseTurnInput, testHost, until, writePluginSettings } from './helpers.ts';
+import { pauseTurnInput, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 
@@ -1194,7 +1194,7 @@ test('declared review reminders stay with the actual request and its audience, i
   await tool(t, review.id, ann.id, 'plans', 'plan_set', { id: plan.id, state: 'done', where: request.id, why: result });
   assert.ok(t.messages.forMember(ann.id).page(work.id).some((m) => m.content.includes(result)));
   assert.ok(!t.messages.forMember('owner').page(work.id).some((m) => m.content.includes(result)));
-  const context = (member: typeof ann) => t.host.runtime.serial('topic.context', { topicId: work.id, member });
+  const context = (member: typeof ann) => topicContext(t.host.runtime, { topicId: work.id, member });
   assert.match((await context(ann)).join('\n'), new RegExp(`已了结的规划：1 条（需要时用 plan_list\\(topic: "${work.id}", closed: true\\) 查看）`));
   assert.ok(!(await context(ann)).join('\n').includes(result));
   assert.ok(!(await context(third)).join('\n').includes(result));

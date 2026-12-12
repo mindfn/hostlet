@@ -520,10 +520,12 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     }
     const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
     if (outcome === 'failed') logFailed(turn);
+    const silentHandled = discard && !target && live.read.length ? hooks.silentHandledForOwner(live.read) : [];
     const event = {
       turn,
       ...(message ? { message: withReplyModels(messagesOut(messages, [message]))[0]! } : {}),
       ...(discard ? { discardedReplyId: live.messageId } : {}),
+      ...(silentHandled.length ? { silentHandled } : {}),
     };
     pushTurn(live, 'turn.ended', event);
     const settlement = settling.get(k)!;

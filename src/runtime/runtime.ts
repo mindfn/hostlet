@@ -216,27 +216,32 @@ export class Runtime {
     await this.settle();
   }
 
-  private readonly reloading = new Set<Promise<void>>();
+  private readonly reloading = new Set<Promise<string[]>>();
 
   /**
    * Read the plugin's code again, then stop it and start the new code: the window without it is only the
    * stop-and-start in between. A plugin whose new code cannot be read keeps running as it is.
+   * Return the dependents whose registrations were torn down and started again.
    */
-  async reload(name: string): Promise<void> {
+  async reload(name: string): Promise<string[]> {
     const doing = (async () => {
       const entry = this.entries.get(name);
       if (!entry) throw new Error(`no such plugin: ${name}`);
       if (entry.plugin.core) throw new Error(`core plugin cannot be switched off: ${name}`);
       const fresh = entry.source ? await entry.source() : entry.plugin;
       if (fresh.name !== name) throw new Error(`the code now names itself ${fresh.name}, not ${name}`);
-      await this.stopEntry(entry, true);
+      const stopped: Entry[] = [];
+      await this.stopEntry(entry, true, stopped);
       entry.plugin = fresh;
       delete entry.error;
       await this.settle();
+      return stopped.reverse()
+        .filter((other) => other !== entry && other.state === 'started')
+        .map((other) => other.plugin.name);
     })();
     this.reloading.add(doing);
     try {
-      await doing;
+      return await doing;
     } finally {
       this.reloading.delete(doing);
     }
@@ -410,12 +415,12 @@ export class Runtime {
     }
   }
 
-  private async stopEntry(entry: Entry, force: boolean): Promise<void> {
+  private async stopEntry(entry: Entry, force: boolean, stopped?: Entry[]): Promise<void> {
     if (entry.state !== 'started') return;
     for (const other of [...this.entries.values()].reverse()) {
       if (other === entry || other.state !== 'started') continue;
       if ((other.plugin.needs ?? []).some((n) => entry.provides.includes(n))) {
-        await this.stopEntry(other, force);
+        await this.stopEntry(other, force, stopped);
         other.state = 'waiting';
       }
     }
@@ -426,6 +431,7 @@ export class Runtime {
     }
     await this.undo(entry);
     entry.state = 'waiting';
+    stopped?.push(entry);
   }
 
   private async undo(entry: Entry): Promise<void> {

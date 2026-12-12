@@ -671,7 +671,7 @@ function hlOpenTopic(id, signal) {
       S.thread = id;
       const topic = HL.topic = { id: id, chatView: chatView, messages: messages, live: live, unread: hlVisibleUnread(r[1].unread), queuedRetries: hlQueuedRetries(r[1].queuedRetries, live), turns: {}, draft: draft, draftTargets: {}, text: text, topicRefs: topicRefs, attach: hlRestoreDraftAttachments(id, draft), before: hlPageCursor(r[0], chatView), more: r[0].length >= 50,
         openFloors: new Set(), closedFloors: new Set(), revealedFloors: new Map(),
-        foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), floorReads: new Set() };
+        foldSeq: messages.reduce(function (n, m) { return Math.max(n, m.seq || 0); }, 0), expandedRetries: new Set(), expandedSilent: new Set(), floorReads: new Set() };
       if (floor && !messages.some(function (m) { return m.id === floor.mid; })) hlEnsureDraftTarget(HL.topic, floor.mid, 'reply');
       else if (floor && !messages.some(function (m) { return m.id === floor.thread; })) hlEnsureFloor(HL.topic, floor.thread);
       else if (targetQuote && !messages.some(function (m) { return m.id === targetQuote; })) hlEnsureDraftTarget(HL.topic, targetQuote, 'quote');
@@ -1013,6 +1013,26 @@ function hlConnect() {
     if (d.part && d.part.type !== 'text' && d.part.type !== 'thinking' && d.part.type !== 'tool') { hlStreamMarkDirty(); hlStreamTouch(d.messageId); }
     else hlStreamTouchFast(d.messageId);
   });
+  const hlMarkSilentHandled = function (t, ids) {
+    if (!t || !Array.isArray(ids) || !ids.length) return false;
+    const set = new Set(ids);
+    let changed = false;
+    t.messages.forEach(function (m) {
+      if (set.has(m.id) && !m.silentHandled) { m.silentHandled = true; changed = true; }
+    });
+    return changed;
+  };
+  const hlClearSilentHandled = function (t, m) {
+    if (!t || !m) return;
+    const claimed = new Set();
+    if (m.replyTo) claimed.add(m.replyTo);
+    if (m.thread) claimed.add(m.thread);
+    (m.read || []).forEach(function (id) { claimed.add(id); });
+    if (!claimed.size) return;
+    t.messages.forEach(function (was) {
+      if (claimed.has(was.id) && was.silentHandled) delete was.silentHandled;
+    });
+  };
   on('turn.ended', function (d) {
     HL_TURN_N++;
     const t = HL.topic?.id === d.turn.topicId ? HL.topic : null;
@@ -1023,7 +1043,8 @@ function hlConnect() {
     }
     if (t) {
       hlSyncChanged(t);
-      if (d.message) hlUpdateMessage(t, d.message);
+      if (d.message) { hlUpdateMessage(t, d.message); hlClearSilentHandled(t, d.message); }
+      if (d.silentHandled) hlMarkSilentHandled(t, d.silentHandled);
       if (hlTurnId(active) === tid) delete t.live[mid];
       if (d.discardedReplyId) {
         if (HU.trajFocus === d.discardedReplyId) HU.trajFocus = id;
@@ -1048,6 +1069,7 @@ function hlConnect() {
         hlSyncChanged(t);
       }
       if (!t.messages.some(function (x) { return x.id === m.id; })) t.messages.push(m);
+      hlClearSilentHandled(t, m);
       hlStreamMarkDirty();
       if (m.thread && m.thread !== m.id && !m.threadDeleted) hlEnsureFloor(t, m.thread);
     }
@@ -1078,6 +1100,7 @@ function hlConnect() {
   on('channel.updated', function (d) {
     const t = HL.topic;
     if (t?.id === d.topicId) {
+      if (hlMarkSilentHandled(t, d.silentHandled)) hlStreamMarkDirty();
       hlParticipantsRead(t);
       const read = ++stateRead;
       hlFetch('GET', '/api/topics/' + d.topicId + '/state').then(function (s) {

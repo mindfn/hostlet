@@ -86,7 +86,7 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
   assert.equal(calls, 4);
 });
 
-test('probe failures back off exponentially, cap at the sampling interval and reset on success', async (t) => {
+test('probe failures back off exponentially, cap at ten minutes and reset on success', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: 1000 });
   const cache = createReadCache({ ttlMs: 60_000, backoff: { initialMs: 30_000, maxMs: 600_000 } });
   let calls = 0;

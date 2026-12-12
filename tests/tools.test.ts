@@ -10,7 +10,7 @@ import { referenceMark } from '../src/core/messages.ts';
 import { refResource, topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
 import type { Message, Work, WorkOp } from 'hostlet/sdk';
 import type { MemoryStatus } from 'hostlet/sdk';
-import { pauseTurnInput, plainFetch, mention, registerTestNotifier, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { pauseTurnInput, plainFetch, mention, registerTestNotifier, testDirectory, testHost, until, writePluginSettings, topicContext } from './helpers.ts';
 
 /** Call the MCP address the host would hand to this member's CLI. */
 async function mcp(t: Awaited<ReturnType<typeof testHost>>, topicId: string, memberId: string) {
@@ -254,7 +254,7 @@ test('skills are listed to a member in opening topic context and read in full th
   }
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
-  const context = async (opening?: boolean) => (await t.host.runtime.serial('topic.context', { topicId: topic.id, member: ann, ...(opening === undefined ? {} : { opening }) })).join('\n');
+  const context = async (opening?: boolean) => (await topicContext(t.host.runtime, { topicId: topic.id, member: ann, ...(opening === undefined ? {} : { opening }) })).join('\n');
   const init = (await t.host.runtime.serial('session.init', { topicId: topic.id, member: ann })).join('\n');
   assert.doesNotMatch(init, /- release：how to release/);
   assert.doesNotMatch(init, /- review：how to review/);
@@ -611,7 +611,7 @@ test('a topic says what it uses: skills, tool groups and page sections follow th
   const caps = async (id: string) => (await (await fetch(`${base}/api/topics/${id}/caps`)).json()) as { id: string; on: boolean; own: boolean | null }[];
   const cap = async (id: string, name: string) => (await caps(id)).find((c) => c.id === name);
   const set = (id: string, name: string, on: boolean | null) => fetch(`${base}/api/topics/${id}/caps`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: name, on }) });
-  const opening = async (id: string) => (await t.host.runtime.serial('topic.context', { topicId: id, member: ann, opening: true })).join('\n');
+  const opening = async (id: string) => (await topicContext(t.host.runtime, { topicId: id, member: ann, opening: true })).join('\n');
   const init = async (id: string) => (await t.host.runtime.serial('session.init', { topicId: id, member: ann })).join('\n');
   const servers = async (id: string) => (await t.host.runtime.serial('session.mcp', { topicId: id, member: ann })).flat().map((s) => s.name);
   const aboutText = (id: string) => t.host.runtime.get('entry').say('topics.about', { id }, {}).then(String);
@@ -1296,7 +1296,7 @@ test('when a session opens, the skills its topic uses are put where that member\
   const topic = t.topics.create({ title: 't', refs: [{ path: project }] });
   mkdirSync(join(topic.dir, '.plain', 'skills', 'release'), { recursive: true }); // something by that name is already there, and is not the host's
   const init = async (member: typeof pat) => (await t.host.runtime.serial('session.init', { topicId: topic.id, member })).join('\n');
-  const opening = async (member: typeof pat) => (await t.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true })).join('\n');
+  const opening = async (member: typeof pat) => (await topicContext(t.host.runtime, { topicId: topic.id, member, opening: true })).join('\n');
   const prepare = async (member: typeof pat) => { await t.host.runtime.serial('session.prepare', { topicId: topic.id, member }); };
   const at = (name: string) => join(topic.dir, '.plain', 'skills', name);
 

@@ -252,6 +252,8 @@ export interface A2A extends HandoffConsumer {
   reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]): Message | undefined;
   turns(topicId: string, opts?: number | TurnFilters): TurnRecord[];
   withReplyModels<T extends Message>(messages: T[]): (T & { model?: string; modelMismatch?: string })[];
+  /** Mark main-line operational notices that every recipient has read without any visible saved reply. */
+  withSilentHandled<T extends Message>(messages: T[], viewerId: string): (T & { silentHandled?: true })[];
   /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
   withReplyDetail(message: Message): Message;
   /**
@@ -320,7 +322,7 @@ declare module '../runtime/runtime.ts' {
     a2a: A2A;
   }
   interface Events {
-    'channel.updated': { topicId: string; ownerUnread: number };
+    'channel.updated': { topicId: string; ownerUnread: number; silentHandled?: string[] };
     /** A retry was accepted for a reply whose failed or canceled turn is still current. */
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };
@@ -328,7 +330,7 @@ declare module '../runtime/runtime.ts' {
     'turn.dispatched': { topicId: string; memberId: string; turnId: string; dispatchedAt: number };
     /** The last synchronous changes to a processing reply before it is settled. */
     'turn.closing': { turn: LiveTurn };
-    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string };
+    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string; silentHandled?: string[] };
   }
   interface Hooks {
     /** Text for one turn's input; the pieces are joined in order. */
@@ -394,6 +396,7 @@ export interface TurnKernelHooks {
   onReplyClosed(live: RunningTurn, message: Message, relay: ReplyRelay): void;
   onReplyTooDeep(live: RunningTurn, visibility: Message['visibility']): void;
   onChannelUpdated(topicId: string): void;
+  silentHandledForOwner(read: readonly string[]): string[];
   onTurnIdle(topicId: string): void;
   isHeld(): boolean;
   canAcceptSelfTurn(topicId: string, memberId: string): boolean;

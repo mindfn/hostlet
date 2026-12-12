@@ -103,7 +103,7 @@ async function referenceDeliveryFixture() {
 test('opening turns carry referenced summaries only inside the topic scene', async () => {
   const { t, refs, topic, compose } = await fixture({ Alpha: 'alpha opening summary', Beta: 'beta opening summary' });
   const text = await compose({ opening: true });
-  assert.ok(text.startsWith('[你所在的主题]'), text);
+  assert.match(text, /^用户 在主线找你。\n\n\[你所在的主题\]/, text);
   assert.equal(count(text, '引用的主题（需要时可按编号用 topic_about 读摘要）：'), 1, text);
   assert.ok(text.includes(`- ${refPointer('Alpha', refs[0]!.id)}`), text);
   assert.ok(text.includes(`- ${refPointer('Beta', refs[1]!.id)}`), text);

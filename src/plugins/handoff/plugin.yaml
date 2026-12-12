@@ -2,7 +2,7 @@ pluginId: handoff
 foundation: true
 name: 会话续接
 description:
-  default: 记录主题进度并封存当前客户端会话。正常阈值或手动封存通过侧带请求避免刷屏；切换客户端、切换账号或原会话不可用时由宿主静默生成结构化交接。
+  default: 封存成员在主题里的客户端会话（手动或上下文到阈值），并在下一段会话开场给出上一段会话的结束原因、回查方式和成员留的笔记。
   translations:
-    zh: 记录主题进度并封存当前客户端会话。正常阈值或手动封存通过侧带请求避免刷屏；切换客户端、切换账号或原会话不可用时由宿主静默生成结构化交接。
-    en: Record topic progress and seal client sessions via quiet sideband requests, with automatic structured handoff fallback when switching adapters/accounts or when the previous session is unavailable.
+    zh: 封存成员在主题里的客户端会话（手动或上下文到阈值），并在下一段会话开场给出上一段会话的结束原因、回查方式和成员留的笔记。
+    en: Seal a member's client session in a topic (manually or at the context threshold), and open the next session with when and why the last one ended, how to look it up, and any notes the member left.

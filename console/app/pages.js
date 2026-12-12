@@ -397,6 +397,11 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     const reason = m.terminal?.reason;
     return { mid: m.id, kind: 'retried', inFloor: x.inFloor, modelWarning, foot: model, summary: tc('hl.msg.retriedSummary', member?.name || m.from.id, result, reason ? tc('hl.common.colon') + hlLine(reason, 64) : '') };
   }
+  if (x.silent && !HL.topic.expandedSilent?.has(m.id)) {
+    const senderName = m.from.kind === 'system' ? tc('hl.common.system') : (member?.name || m.from.id);
+    const excerpt = hlLine(m.gist || m.content, 64);
+    return { mid: m.id, kind: 'silent', inFloor: x.inFloor, summary: tc('hl.msg.silentSummary', senderName, excerpt ? ' · ' + excerpt : '') };
+  }
   const parts = live ? live.parts : m.parts || [], u = turn && turn.usage, segs = [], trace = [];
   let hidden = live ? 0 : m.steps?.count || 0;
   const received = x.retried && hlReceived(HL.topic, turn, m.id + ':in');
@@ -479,6 +484,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     canRetry: !!terminal && !archived && !!member?.enabled && !x.retried && !queued && !!m.turnId,
     turnId: m.turnId,
     expandedRetry: !!x.retried,
+    expandedSilent: !!x.silent,
     permissions: permissions,
     modelWarning: modelWarning,
     foot: foot.join(' · '),
@@ -1153,20 +1159,25 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
   const ordered = hlRetryOrder(all, byId);
   const mode = t.chatView || 'floors';
   /* A message read by a reply on another floor: it has no floor of its own, so the reply says where it was answered. */
-  const answered = new Set(), readIn = new Map();
+  const answered = new Set(), repliedTo = new Set(), readIn = new Map();
   for (const x of all) {
     const m = x.m;
+    if (m.replyTo) repliedTo.add(m.replyTo);
     if (m.from.kind !== 'member' || m.from.id === 'owner') continue;
     ((x.turn ? x.turn.read : m.read) || []).forEach(function (id) { if (id !== m.replyTo) readIn.set(id, x); });
     if (m.replyTo) answered.add(m.replyTo);
     if (m.thread && m.thread !== m.id) answered.add(m.thread);
   }
-  const readBy = hlReadBy(t, live), entries = [], byMid = new Map(), keys = [];
+  const readBy = hlReadBy(t, live), unreadIds = new Set((t.unread || []).map(function (u) { return u.messageId; })), entries = [], byMid = new Map(), keys = [];
   const pushEntry = function (e) { entries.push(e); byMid.set(e.mid, e); keys.push(e.mid); };
   const canCompose = hlTopicViewSpec(t.id)?.composer !== false;
   /* A message others reply under heads a floor, and a floor can become a subtopic. */
   const heads = new Set();
   for (const x of ordered) if (x.m.thread && x.m.thread !== x.m.id) heads.add(x.m.thread);
+  for (const x of ordered) {
+    const m = x.m;
+    x.silent = !filtering && !x.turn && !m.thread && !!m.silentHandled && !heads.has(m.id) && !repliedTo.has(m.id) && !readBy.get(m.id)?.size && !unreadIds.has(m.id);
+  }
   if (mode === 'timeline') {
     let mainLast = null;
     for (const x of ordered) {
@@ -1309,7 +1320,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
-    !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,
+    !!x.inFloor, !!x.adjacent, !!x.retried, !!m.silentHandled, !!x.silent, !!t.expandedSilent?.has(m.id), hlObjId(queued), waitingOnMid,
     waitingFor, rb, hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
     !!t.selection, t.selection?.ids.has(m.id)
   ].join('\u0001');
@@ -1489,6 +1500,15 @@ A.hlRetryToggle = function (d) {
     if (topic.turnInputs?.get(message?.turnId)?.failed) topic.turnInputs.delete(message.turnId);
     expanded.add(d.mid);
   }
+  hlStreamMarkDirty();
+  render(true);
+};
+A.hlSilentToggle = function (d) {
+  const topic = HL.topic;
+  if (!topic) return;
+  const expanded = topic.expandedSilent || (topic.expandedSilent = new Set());
+  if (expanded.has(d.mid)) expanded.delete(d.mid);
+  else expanded.add(d.mid);
   hlStreamMarkDirty();
   render(true);
 };
@@ -2590,8 +2610,8 @@ A.hlTrashEmpty = function () {
 };
 A.hlSeal = function (d) {
   const t = HL.topic, m = hlMember(d.id); if (!t || !m) return;
-  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function (res) {
-    toast(tc(res && res.mode === 'silent' ? 'hl.chat.sealedSilent' : 'hl.chat.sealRequested', m.name));
+  return hlFetch('POST', '/api/topics/' + t.id + '/seal', { memberId: m.id }).then(function () {
+    toast(tc('hl.chat.sealed', m.name));
     render(true);
   }, hlFail);
 };
@@ -3241,6 +3261,7 @@ async function hlJumpToMessage(t, mid, opts) {
       if (floorHead) { hlRevealFloorWindow(t, floorHead, mid); hlStreamMarkDirty(); }
       const retriesTarget = function (m) { return m.retryOf === mid; };
       if (t.messages.some(retriesTarget) || Object.values(t.live).some(retriesTarget)) t.expandedRetries.add(mid);
+      if (message.silentHandled) { (t.expandedSilent || (t.expandedSilent = new Set())).add(mid); hlStreamMarkDirty(); }
       if (S.panelWide) S.panelWide = false;
     } else {
       const target = hlVisibleRestoreTarget(t, mid, job.off);
@@ -4014,11 +4035,11 @@ function hlRunTurn(topic, turn, message) {
 }
 const HL_RUN_SESSION_LABEL_KEYS = { current: 'hl.run.sessCurrent', previous: 'hl.run.sessPrevious', unknown: 'hl.run.sessUnknown' };
 const HL_RUN_SESSION_REASON_KEYS = {
-  sealed: 'hl.run.sessReasonSealed', prompt: 'hl.run.sessReasonPrompt', gone: 'hl.run.sessReasonGone',
+  sealed: 'hl.run.sessReasonSealed', threshold: 'hl.run.sessReasonThreshold', prompt: 'hl.run.sessReasonPrompt', gone: 'hl.run.sessReasonGone',
   adopted: 'hl.run.sessReasonAdopted', adapter: 'hl.run.sessReasonAdapter', account: 'hl.run.sessReasonAccount', expired: 'hl.run.sessReasonExpired',
 };
 function hlSessionTitle(session, number) {
-  const sealed = session.kind === 'previous' && session.reason === 'sealed';
+  const sealed = session.kind === 'previous' && (session.reason === 'sealed' || session.reason === 'threshold');
   const full = session.kind === 'previous' && sealed ? 'hl.run.sessSealed' : HL_RUN_SESSION_LABEL_KEYS[session.kind] || 'hl.run.sessUnknown';
   if (number == null) return tc(full);
   const short = session.kind === 'current' ? 'hl.run.sessCurShort' : sealed ? 'hl.run.sessSealedShort' : 'hl.run.sessPrevShort';

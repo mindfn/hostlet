@@ -239,10 +239,10 @@ test('handoff inherits the selected client template, with a fixed fallback and a
   };
   const thresholdReached = async (expected: boolean, expectedMark?: { at: number; note: string }) => {
     const topic = (await reply(host, member, '!context 60 100')).id;
-    const asked = () => host.a2a.turns(topic).some((turn) => turn.inputText.includes('当前客户端会话即将封存'));
-    if (expected) await until(asked, 'an inherited threshold to request a handoff');
-    else assert.equal(asked(), false);
-    assert.equal(host.history(topic).some((line) => line.includes('当前客户端会话即将封存')), false);
+    const sealed = () => host.instances.sessionEnds(topic).some((end) => end.memberId === member.id && end.reason === 'threshold');
+    if (expected) await until(sealed, 'an inherited threshold to seal the session');
+    else assert.equal(sealed(), false);
+    assert.equal(host.a2a.turns(topic).length, 1, 'sealing runs no extra turn');
     assert.deepEqual(await participantMark(topic, member.id), expectedMark);
     return topic;
   };
@@ -250,17 +250,17 @@ test('handoff inherits the selected client template, with a fixed fallback and a
   member = await save(host, { ...member, options: { handoffAt: '0' } });
   await thresholdReached(false, undefined);
   member = await save(host, { ...member, options: { handoffAt: '' } });
-  await thresholdReached(true, { at: 50, note: '（到 50% 提醒记录进度）' });
+  await thresholdReached(true, { at: 50, note: '（到 50% 自动封存）' });
   member = await save(host, { ...member, options: {} });
-  const activeTopic = await thresholdReached(true, { at: 50, note: '（到 50% 提醒记录进度）' });
+  const activeTopic = await thresholdReached(true, { at: 50, note: '（到 50% 自动封存）' });
   host.config.set('settings', 'host.lang', 'en');
-  assert.deepEqual(await participantMark(activeTopic, member.id), { at: 50, note: ' (handoff reminder at 50%)' });
+  assert.deepEqual(await participantMark(activeTopic, member.id), { at: 50, note: ' (auto-seal at 50%)' });
   host.config.set('settings', 'host.lang', 'zh');
   const releaseDisabled = setTemplate(0);
   assert.equal((await clientThreshold()).inherited, 0);
   await thresholdReached(false, undefined);
   releaseDisabled();
-  assert.deepEqual(await participantMark(activeTopic, member.id), { at: 50, note: '（到 50% 提醒记录进度）' });
+  assert.deepEqual(await participantMark(activeTopic, member.id), { at: 50, note: '（到 50% 自动封存）' });
   assert.equal((await fetch(`${host.host.url}/api/plugins/handoff/switch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }) })).status, 200);
   assert.equal(await participantMark(activeTopic, member.id), undefined);
   release();

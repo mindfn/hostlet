@@ -1,11 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  address, ArgsError, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark,
+  address, ArgsError, contextBlocks, defaultI18n, EXCERPT_MARK, HttpError, messageGist, object, referenceMark,
   visibleInTurn, withExcerpts, withFiles,
 } from 'hostlet/sdk';
-import type { ExternalPluginContext, Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
-import { openingTopicText, summaryRefresh, summarySnapshot, type SummarySnapshot } from './summary-context.ts';
+import type { ContextBlock, ExternalPluginContext, Home, Lang, Member, Message, Part, Plugin } from 'hostlet/sdk';
+import { fitOpening, openingText } from './opening.ts';
+import type { Section } from './opening.ts';
+import { openingTopicBlocks, summaryRefresh, summarySnapshot, type SummarySnapshot } from './summary-context.ts';
 
 /**
  * What members are told. Member-level text is put together once per session from plain files under
@@ -32,6 +34,11 @@ const NO_REPLY_RULE: Record<Lang, string> = {
 
 const DEFAULT_FLOOR_WARN_AT = 25;
 const DEFAULT_CROSS_FLOOR_LIMIT = 3;
+const DEFAULT_OPENING_BUDGET = 6000;
+const OPENING_HEADS: Record<Lang, Record<Section, string>> = {
+  zh: { pickup: '[接手点：你在本主题还挂着的事]', topic: '[你所在的主题]', resume: '[续接：你在本主题的上一段会话]' },
+  en: { pickup: '[Pick up: what you still have open here]', topic: '[Current topic]', resume: '[Resume: your last session in this topic]' },
+};
 const DEFAULT_FLOOR_WARN: Record<Lang, string> = {
   zh: '[长楼提醒] 本楼已有 {count} 条回复。主线承担近期话题目录：高度相关的继续留在本楼；若已切入不同实验/方向，或需拉成员处理与当前楼关联度不高的事项，请用不带 replyTo 的 post_message 在主线新开一楼（可附原楼链接并点名相关成员）；阶段结论或报告按上下文自行判断，不做硬切。',
   en: '[Long floor] This floor already has {count} replies. The main line serves as the recent topic index: stay here for closely related discussion; if shifting to a different experiment/direction or involving members on a loosely related matter, start a new main-line thread with post_message without replyTo (link this floor and address relevant members); use your judgment for stage conclusions or reports without a hard split.',
@@ -200,8 +207,9 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const where = (m: Message) => en
           ? ` (${[m.id, ...(m.thread ? [`in floor of ${named(m.thread)}`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`replying to ${named(m.replyTo)}`] : [])].join(', ')})`
           : `（${[m.id, ...(m.thread ? [`在 ${named(m.thread)} 那一楼里`] : []), ...(m.replyTo && m.replyTo !== m.thread ? [`回复 ${named(m.replyTo)}`] : [])].join('，')}）`;
-        // The first turn of a session that starts now (first time in the topic, or after a handoff): what the topic
-        // is and where its channel stands, read from the topics service, then a line, then what is new.
+        // The first turn of a session that starts now (first time in the topic, or after a handoff): after this batch's
+        // header, ② what the member still has open here, ③ the topic, ④ its last session here, fitted into the budget;
+        // then a line, then what is new.
         const turnFloor = trigger ? trigger.thread : (reply?.thread && reply.thread !== reply.replyTo ? reply.thread : null);
         let scene = '';
         let refresh = '';
@@ -210,9 +218,18 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const snapshot = summarySnapshot(topicId, about?.summary ?? topics.summary(topicId), about?.topicRefs ?? topics.topicRefsOf(topicId), lang);
           const pair = pairOf(topicId, member.id);
           if (about) {
-            carried.set(turnId, { pair, snapshot, touched: 'all' });
-            const extras = await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility });
-            scene = `${en ? '[Current topic]' : '[你所在的主题]'}\n${openingTopicText(about, snapshot, extras, lang)}\n\n---\n\n`;
+            const { blocks: topicBlocks, linkedBlock, refItems } = openingTopicBlocks(about, snapshot, lang);
+            const contributed = contextBlocks(await ctx.runtime.serial('topic.context', { topicId, member, opening: true, floor: turnFloor, visibility: turnVisibility }));
+            const budget = Number(ext.config.get('openingBudget') ?? DEFAULT_OPENING_BUDGET);
+            const placed = fitOpening([...topicBlocks, ...contributed], OPENING_HEADS[lang], budget > 0 ? budget : Infinity);
+            // Only the references actually sent count as carried; later turns send the rest as changes.
+            const cutRefs = linkedBlock ? (placed.find((item) => item.block === linkedBlock)?.cut ?? 0) : 0;
+            const sentSnapshot: SummarySnapshot = new Map([
+              [topicId, snapshot.get(topicId)!],
+              ...refItems.slice(0, refItems.length - cutRefs),
+            ]);
+            carried.set(turnId, { pair, snapshot: sentSnapshot, touched: 'all' });
+            scene = `${openingText(placed, OPENING_HEADS[lang])}\n\n---\n\n`;
           } else {
             const { text, touched } = summaryRefresh(topicId, snapshot, sent.get(pair), lang);
             refresh = text;
@@ -220,6 +237,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           }
         }
         const before = scene + (refresh ? `${refresh}\n\n` : '') + (note ? `${note}\n\n` : '');
+        // ① What this batch is and where the reply goes comes first; on an opening turn the scene follows it.
+        const lead = (first: string) => scene ? `${first}\n\n${before}` : `${before}${first}\n\n`;
         const lookup = en ? 'Read originals by ID with message_get.' : '按编号用 message_get 查原文。';
         const anchor = (m: Message) => {
           const recipients = m.to.map((id) => members.get(id)?.name ?? id);
@@ -259,7 +278,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${earlierHint}${left}${unique.length ? ` ${lookup}\n${unique.map(anchor).join('\n')}` : ''}`;
         };
         if (!messages.length) {
-          const base = trigger ? `${before}${en ? `${nameOf(trigger, lang)} asked you to check the latest updates in this topic.` : `${nameOf(trigger, lang)} 叫你看一下主题里的最新情况。`}` : note ? before.trimEnd() : undefined;
+          const base = trigger ? lead(en ? `${nameOf(trigger, lang)} asked you to check the latest updates in this topic.` : `${nameOf(trigger, lang)} 叫你看一下主题里的最新情况。`).trimEnd() : note ? before.trimEnd() : undefined;
           if (!base) return undefined;
           return recent?.length || earlier ? `${base}\n\n${backgroundBlock(recent ?? [])}` : base;
         }
@@ -285,7 +304,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         })();
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
         if (only && byPerson(only) && !append && !only.thread && !only.replyTo) {
-          const base = before + said(only);   // said on the main line to nothing in particular: just what was said
+          // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
+          const base = (scene ? lead(en ? `${nameOf(only, lang)} is asking you on the main line.` : `${nameOf(only, lang)} 在主线找你。`) : before) + said(only);
           const background = recent?.filter((m) => m.id !== only.id) ?? [];
           return [base, background.length || earlier ? backgroundBlock(background) : '', activityBlock].filter(Boolean).join('\n\n');
         }
@@ -391,7 +411,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const header = floorWarn ? `${head}\n${floorWarn}` : head;
         const memberTriggered = trigger?.from.kind === 'member' && trigger.from.id !== member.id && !byPerson(trigger) && members.acceptsDelivery(trigger.from.id);
         if ((!append && items.length > 1) || memberTriggered) blocks.push(NO_REPLY_RULE[lang]);
-        return `${before}${header}\n\n${blocks.join('\n\n')}`;
+        return `${lead(header)}${blocks.join('\n\n')}`;
       });
 
       ctx.note('session.init', () => ({
@@ -403,7 +423,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。首轮附主题说明。首轮给本主题摘要和引用主题的查阅入口；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',

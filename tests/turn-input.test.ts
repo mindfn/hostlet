@@ -203,8 +203,8 @@ test('opening recent messages join the no-reply background instead of a separate
   const one = say({ from: owner, to: [ann.id], content: '现在第一件事' });
   const two = say({ from: owner, to: [ann.id], content: '现在第二件事' });
   const text = await turn({ messages: [one, two], addressed: [one, two], opening: true, recent: [oldOne, oldTwo], earlier: 5 });
-  assert.ok(text.indexOf('[你所在的主题]') < text.indexOf('[本批 2 条给你]'), text);
-  assert.ok(text.indexOf('[本批 2 条给你]') < text.indexOf('[给你的消息 · 主线]'), text);
+  assert.ok(text.indexOf('[本批 2 条给你]') < text.indexOf('[你所在的主题]'), text);
+  assert.ok(text.indexOf('[你所在的主题]') < text.indexOf('[给你的消息 · 主线]'), text);
   assert.ok(text.indexOf('[给你的消息 · 主线]') < text.indexOf('[旁观背景：只需知道，不用回]'), text);
   const background = text.split('[旁观背景：只需知道，不用回]')[1]!;
   assert.ok(background.startsWith('（更早 5 条可用 topic_read 查阅）'), background);
@@ -216,7 +216,7 @@ test('opening recent messages join the no-reply background instead of a separate
   const singleOld = singleScene.say({ from: singleScene.owner, content: '单条前的背景' });
   const single = singleScene.say({ from: singleScene.owner, to: [singleScene.ann.id], content: '主线上一句 directly' });
   const singleText = await singleScene.turn({ messages: [single], addressed: [single], opening: true, recent: [singleOld], earlier: 5 });
-  assert.ok(singleText.startsWith('[你所在的主题]'), singleText);
+  assert.match(singleText, /^用户 在主线找你。\n\n\[你所在的主题\]/, singleText);
   assert.ok(singleText.includes('主线上一句 directly\n\n[旁观背景：只需知道，不用回]'), singleText);
   assert.ok(singleText.includes('单条前的背景'), singleText);
   assert.doesNotMatch(singleText, /最近聊了什么/);

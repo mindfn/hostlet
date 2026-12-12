@@ -63,6 +63,7 @@ export const a2aPlugin: Plugin = {
       onReplyClosed: (live, message, relay) => delivery.kernelHooks.onReplyClosed(live, message, relay),
       onReplyTooDeep: (live, visibility) => delivery.kernelHooks.onReplyTooDeep(live, visibility),
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
+      silentHandledForOwner: (ids) => delivery.kernelHooks.silentHandledForOwner(ids),
       onTurnIdle: (topicId) => delivery.kernelHooks.onTurnIdle(topicId),
       isHeld: () => delivery.kernelHooks.isHeld(),
       canAcceptSelfTurn: (topicId, memberId) => delivery.kernelHooks.canAcceptSelfTurn(topicId, memberId),
@@ -97,6 +98,7 @@ export const a2aPlugin: Plugin = {
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
       reviseReply: (topicId, memberId, turnId, revise) => kernel.reviseReply(topicId, memberId, turnId, revise),
       withReplyModels: kernel.withReplyModels,
+      withSilentHandled: delivery.withSilentHandled,
       withReplyDetail: kernel.withReplyDetail,
       turns: kernel.turns,
       checkNewTopicSend: delivery.checkNewTopicSend,
@@ -206,7 +208,9 @@ export const a2aPlugin: Plugin = {
           unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
-            messages: kernel.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))).map((message) => summary ? messagePreview(message) : message),
+            messages: a2a.withSilentHandled(
+              a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))), memberId,
+            ).map((message) => summary ? messagePreview(message) : message),
             through: messages.lastSeq(topic.id),
             turns: visibleTurns(a2a.turns(topic.id, { summary }), memberId, summary),
           }),

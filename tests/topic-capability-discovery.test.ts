@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { object } from 'hostlet/sdk';
-import { testDirectory, testHost } from './helpers.ts';
+import { testDirectory, testHost, topicContext } from './helpers.ts';
 
 type Cap = {
   id: string;
@@ -45,7 +45,7 @@ test('topic capability declarations drive default-off discovery, inheritance and
   const caller = { topicId: child.id, member };
   const entry = lab.host.runtime.get('entry');
   const caps = async (query?: string) => await entry.invoke('topics.caps', { id: child.id, ...(query ? { query } : {}) }, caller) as Cap[];
-  const opening = async () => (await lab.host.runtime.serial('topic.context', { topicId: child.id, member, opening: true })).join('\n');
+  const opening = async () => (await topicContext(lab.host.runtime, { topicId: child.id, member, opening: true })).join('\n');
   const servers = async () => (await lab.host.runtime.serial('session.mcp', caller)).flat().map((server) => server.name);
   const callSkill = async () => {
     const hostlet = (await lab.host.runtime.serial('session.mcp', caller)).flat().find((server) => server.name === 'hostlet')!;
@@ -107,7 +107,7 @@ test('opening capability index stays on one bounded line and folds the remainder
       })));
     },
   });
-  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });
   const line = context.join('\n').split('\n').find((text) => text.startsWith('已装未启用：'))!;
   assert.ok(line);
   assert.equal(line.includes('\n'), false);
@@ -126,7 +126,7 @@ test('opening capability index bounds long titles and their lookup example', asy
   await lab.host.runtime.load({
     name: 'fixture-long-title', title: '长'.repeat(400), topicSwitch: { default: false }, start() {},
   });
-  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });
   const line = context.find((part) => part.startsWith('已装未启用：'))!;
   assert.ok(line);
   assert.ok([...line].length <= 360, `opening index has ${[...line].length} characters`);
@@ -142,7 +142,7 @@ test('opening capability index keeps long MCP names searchable within the charac
   const entry = lab.host.runtime.get('entry');
   await entry.invoke('mcp.save', { name, target: 'https://example.test/mcp' }, {});
   lab.topics.update(topic.id, { caps: { [`mcp:${name}`]: false } });
-  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });
   const line = context.find((part) => part.startsWith('已装未启用：'))!;
   assert.ok(line);
   assert.ok([...line].length <= 360, `opening index has ${[...line].length} characters`);
@@ -164,7 +164,7 @@ test('opening capability index folds whitespace in display text', async (t) => {
   await lab.host.runtime.load({
     name: 'fixture-multiline', title: '旅行规划', topicSwitch: { default: false, labels: ['行程\n路线', '地图'] }, start() {},
   });
-  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });
   const line = context.find((part) => part.startsWith('已装未启用：'))!;
   assert.ok(line);
   assert.equal(line.split('\n').length, 1);
@@ -181,7 +181,7 @@ test('opening capability lookup matches truncated Greek titles', async (t) => {
   await lab.host.runtime.load({
     name: 'fixture-greek', title, topicSwitch: { default: false, labels: ['行程', '地图'] }, start() {},
   });
-  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });
   const line = context.find((part) => part.startsWith('已装未启用：'))!;
   assert.ok(line);
   const match = line.match(/topics\.caps\(\{query:("(?:[^"\\]|\\.)*")\}\)/);
@@ -202,7 +202,7 @@ test('opening capability lookup normalizes before truncating combining character
   await lab.host.runtime.load({
     name: 'fixture-combining', title, topicSwitch: { default: false, labels: ['行程', '地图'] }, start() {},
   });
-  const context = await lab.host.runtime.serial('topic.context', { topicId: topic.id, member, opening: true });
+  const context = await topicContext(lab.host.runtime, { topicId: topic.id, member, opening: true });
   const line = context.find((part) => part.startsWith('已装未启用：'))!;
   assert.ok(line);
   const match = line.match(/topics\.caps\(\{query:("(?:[^"\\]|\\.)*")\}\)/);

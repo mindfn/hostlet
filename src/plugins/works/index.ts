@@ -9,7 +9,7 @@ import {
   sendUserFile, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
 import type {
-  Caller, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
+  Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
   ResourceRef, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
@@ -1005,13 +1005,22 @@ export default function worksPlugin(home: Home): Plugin {
       ctx.hook('topic.context', ({ topicId }) => {
         const topic = topics.get(topicId);
         if (!topic) return;
-        return groupsFor(topic).flatMap(({ id, title, rows, scope }) => {
+        const line = (w: Work) => `- ${w.title}（${w.id}）：${describeWork(topic, w).sub}`;
+        return groupsFor(topic).flatMap(({ id, title, rows, scope }): ContextBlock[] => {
           if (id === 'works') {
-            const lines = rows.map((w) => `- ${w.title}（${w.id}）：${describeWork(topic, w).sub}`);
-            return [`${title}：${lines.length ? '\n' + lines.join('\n') : '（还没有）'}`];
+            // The topic's standard documents (artifacts/rfc-*.md) are where its design is read: never trimmed.
+            const rfc = rows.filter((w) => w.kind === 'file' && /^rfc-.*\.md$/i.test(basename(w.path ?? '')));
+            const compactRfc = (w: Work) => {
+              const chars = [...w.title.replace(/\s+/g, ' ').trim()];
+              return `- ${w.id}　· ${chars.length > 40 ? `${chars.slice(0, 39).join('')}…` : chars.join('')}`;
+            };
+            return [
+              ...(rfc.length ? [{ section: 'topic' as const, title: '正式 RFC', lines: rfc.map(line), compact: rfc.map(compactRfc), keep: true, more: `用 host_invoke 调 works.list(id: "${topicId}", scope: "own") 查看` }] : []),
+              ...(rows.length > rfc.length || !rfc.length ? [{ section: 'topic' as const, title, lines: rows.filter((w) => !rfc.includes(w)).map(line), more: `用 host_invoke 调 works.list(id: "${topicId}", scope: "own") 查看` }] : []),
+            ];
           }
-          return rows.length ? [`${title}：${rows.length} 份（需要时用 host_invoke 调 works.list(scope: "${scope}") 查看）`] : [];
-        }).join('\n');
+          return rows.length ? [{ section: 'topic', lines: [`${title}：${rows.length} 份（需要时用 host_invoke 调 works.list(scope: "${scope}") 查看）`] }] : [];
+        });
       });
       ctx.hook('memory.sources', () => ({
         event: 'resource.changed' as const,

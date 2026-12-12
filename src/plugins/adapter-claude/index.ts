@@ -256,6 +256,18 @@ export function readClaudeLine(line: any, turn: string, state: ClaudeOutput, now
   return out;
 }
 
+/**
+ * A `result` frame that carries no answer of its own. `--resume` replays a background-task notification left in the
+ * session: the CLI flushes an empty success result for it, then reads this turn's prompt and keeps working, so that
+ * frame is not the turn's end and the real answer follows as another `result`. A turn that only ran tools and then
+ * stayed silent looks the same, so `open` only holds it while the turn has shown nothing yet.
+ */
+export function isPreludeResult(line: any): boolean {
+  if (line?.type !== 'result' || line?.parent_tool_use_id != null) return false;
+  if (line?.subtype !== 'success' || line?.is_error === true) return false;
+  return !String(line?.result ?? '').trim();
+}
+
 function toolInput(json: string): string {
   try {
     const parsed = JSON.parse(json || '{}');
@@ -408,6 +420,10 @@ function open(ctx: InstanceContext): Instance {
       turn = id;
       stopped = false;
       const state: ClaudeOutput = {};
+      // Content this turn has shown of its own, and the last quiet result frame with its usage, settled on a clean exit.
+      let answered = false;
+      let prelude: Extract<InstanceEvent, { type: 'turn_end' }> | undefined;
+      let preludeUsage: Extract<InstanceEvent, { type: 'usage' }> | undefined;
       const model = configuredModel(options);
       let alias: string | undefined;
       const args = claudeArgs({ ...setup!, cwd, sessionId, freshPrompt: fresh });
@@ -428,14 +444,27 @@ function open(ctx: InstanceContext): Instance {
             const startupModel = reportedModel(line.model);
             if (startupModel?.startsWith('claude-' + model + '-')) alias = startupModel;
           }
+          // A quiet frame before this turn has shown anything is the notification `--resume` replays, not the answer.
+          const quiet = isPreludeResult(line) && !answered;
           for (const event of readClaudeLine(line, id, state)) {
             if (event.type === 'session') sessionId = event.id;
             if (event.type === 'turn_end') {
-              if (turn === id) {
-                if (stopped) end('canceled');
-                else end(event.outcome, event.error, event.failure, event.retryAt);
+              if (turn !== id) continue;
+              if (stopped) end('canceled');
+              else if (quiet) prelude = event;
+              else end(event.outcome, event.error, event.failure, event.retryAt);
+              continue;
+            }
+            // The held frame's usage belongs to the turn only if it turns out to be the answer; keep it for that.
+            if (event.type === 'usage' && quiet) {
+              preludeUsage = event;
+              continue;
+            }
+            if (turn === id || event.type === 'session') {
+              // A message boundary names the message with an empty delta; only text, thinking and tools are content.
+              if (event.type === 'tool' || ((event.type === 'text' || event.type === 'thinking') && event.delta !== '')) {
+                answered = true;
               }
-            } else if (turn === id || event.type === 'session') {
               ctx.emit(event.type === 'model' && alias ? { ...event, configuredModel: alias } : event);
             }
           }
@@ -447,7 +476,14 @@ function open(ctx: InstanceContext): Instance {
       void started.exited.then(({ code, stderr }) => {
         if (child === started) child = undefined;
         if (turn !== id) return;
-        end(stopped ? 'canceled' : 'failed', stopped ? undefined : `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
+        if (stopped) end('canceled');
+        // A clean exit that never got past the replayed notification is the empty turn it looks like; its usage is real.
+        else if (prelude && code === 0 && !answered) {
+          if (preludeUsage) ctx.emit(preludeUsage);
+          end(prelude.outcome, prelude.error, prelude.failure, prelude.retryAt);
+        }
+        // Anything else lost the rest of the answer: keep the partial text, the exit code and the diagnostic.
+        else end('failed', `claude 退出（code ${code}）${stderr ? ` ${stderr.trim().split('\n').at(-1)}` : ''}`);
       });
     },
     async interrupt() {

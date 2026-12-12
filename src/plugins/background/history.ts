@@ -1,10 +1,12 @@
 import { appendFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { newId } from 'hostlet/sdk';
-import type { JobStart } from 'hostlet/sdk';
+import type { JobStart, Message } from 'hostlet/sdk';
 
 export interface JobRecord extends JobStart {
   startedBy?: string;
+  originMessageId?: string;
+  visibility?: Message['visibility'];
   checkEvery?: number;
   timeout?: number;
   checkTaskId?: string;

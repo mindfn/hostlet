@@ -6,7 +6,7 @@ import type { Plugin } from '../src/runtime/runtime.ts';
 import type { Adapter, ApplyMode, StartInput } from '../src/core/types.ts';
 import { SessionGoneError } from '../src/core/types.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
-import { mention, testDirectory, testHost, until } from './helpers.ts';
+import { mention, testDirectory, testHost, until, topicContext } from './helpers.ts';
 
 async function fixture(skillsDir?: string) {
   const starts: StartInput[] = [];
@@ -525,7 +525,7 @@ for (const skillsDir of [undefined, '.recording/skills']) {
       writeFileSync(join(skill, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\n\nExample\n`);
       return skill;
     };
-    const openingContext = async () => (await t.host.runtime.serial('topic.context', { topicId: child.id, member: t.member, opening: true })).join('\n');
+    const openingContext = async () => (await topicContext(t.host.runtime, { topicId: child.id, member: t.member, opening: true })).join('\n');
     const skillText = async (name: string) => {
       const servers = (await t.host.runtime.serial('session.mcp', { topicId: child.id, member: t.member })).flat();
       const hostlet = servers.find((server) => server.name === 'hostlet')!;
@@ -557,7 +557,7 @@ for (const skillsDir of [undefined, '.recording/skills']) {
       assert.match(openingTurn.inputText, /- project-guide：how to use project-guide/);
       assert.match(openingTurn.inputText, /- global-guide：how to use global-guide/);
       assert.doesNotMatch(openingTurn.inputText, /- other-guide：/);
-      assert.doesNotMatch((await t.host.runtime.serial('topic.context', { topicId: child.id, member: t.member })).join('\n'), /project-guide/, 'the skill list is opening context only');
+      assert.doesNotMatch((await topicContext(t.host.runtime, { topicId: child.id, member: t.member })).join('\n'), /project-guide/, 'the skill list is opening context only');
     }
     await assertSkill('project-guide', above);
     await assertSkill('global-guide', global);
@@ -717,7 +717,7 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
 
   // Prompt change: rules.md edit triggers new-session for ACP (with fresh summary + handoff notes) and restart for restart-adapter.
   mkdirSync(join(topic.dir, 'handoff'), { recursive: true });
-  writeFileSync(join(topic.dir, 'handoff', 'acpsim.md'), 'Carry forward: finish B6 verification.\n');
+  writeFileSync(join(topic.dir, 'handoff', 'acpsim.md'), `session: ${acpS1}\nCarry forward: finish B6 verification.\n`);
   writeFileSync(join(home, 'prompts', 'rules.md'), '# Rules\n\n- Rule alpha.\n');
 
   const acpNewTurn = await runTurn(aMember, 'after rules change');
@@ -726,8 +726,8 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
   assert.equal(acp.starts.at(-1)!.opening, true);
   assert.equal(acp.starts.at(-1)!.sessionId, undefined);
   assert.match(acp.starts.at(-1)!.systemPrompt ?? '', /Rule alpha\./);
-  assert.match(acpNewTurn.inputText, /Updated summary v2 for handoff\./, 'new session receives latest summary.md');
-  assert.match(acpNewTurn.inputText, /\[本主题上次记录的进度和下一步\]\nCarry forward: finish B6 verification\.[\s\S]*\n---\n\n/, 'new session receives handoff notes before separator');
+  assert.match(acpNewTurn.inputText, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`), 'new session receives current topic summary pointer');
+  assert.match(acpNewTurn.inputText, /原因：规则变化重开（prompt）[\s\S]*你为那段会话留的笔记：\nCarry forward: finish B6 verification\.[\s\S]*\n---\n\n/, 'new session receives the last session and its notes before separator');
 
   await runTurn(rMember, 'after rules change');
   assert.equal(t.instances.session(topic.id, rMember.id), liveS1, 'prompt: restart keeps sessionId');
@@ -747,7 +747,9 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
   assert.notEqual(acpS3, acpS2, 'persisted fingerprint detects prompt change after host restart and opens a new session');
   assert.equal(acp.starts[0]!.opening, true);
   assert.equal(acp.starts[0]!.sessionId, undefined);
-  assert.match(postRestartTurn.inputText, /Updated summary v2 for handoff\./);
+  assert.match(postRestartTurn.inputText, new RegExp(`本主题摘要：summary\\.md \\(res:topic/${topic.id}/summary\\.md`));
+  assert.match(postRestartTurn.inputText, new RegExp(`原因：规则变化重开（prompt），会话 ${acpS2}`));
+  assert.doesNotMatch(postRestartTurn.inputText, /Carry forward: finish B6 verification\./, 'notes from s1 are dropped once s2 ends without notes');
 
   await runTurn(reloadedLive, 'after host restart');
   assert.equal(t.instances.session(topic.id, reloadedLive.id), liveS1, 'prompt: restart still resumes saved session after host restart');

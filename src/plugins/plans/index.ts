@@ -1651,6 +1651,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const why = OPEN.includes(plan.state) ? undefined : seen.trail.findLast((step) => step.what === plan.state)?.why;
         return {
           id: plan.id, title: plan.title, address: planAddress(plan), sourceMessageId: sourceId(seen.from),
+          assignee: seen.assignee, waiting: seen.waiting, suspended: !!plan.suspended,
           sub: [
             `${LABEL[plan.state]}${why ? `（${why}）` : ''}`, home.id !== topicId ? `记在「${home.title}」` : '', seen.place && seen.place.topicId !== topicId ? `在「${seen.place.title}」做` : '',
             `出处：${seen.source}`, `${nameOf(noted(plan).by)} 记的`, new Date(noted(plan).at).toLocaleString(),
@@ -1667,16 +1668,35 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         closedCount: closed.length,
       };
     };
-    ctx.note('topic.context', { title: '当前未了结的规划清单，及已了结规划的数量提示', when: '成员查看主题说明或进入主题首轮时（已了结规划明细按需用 plan_list(closed: true) 查）' });
-    ctx.hook('topic.context', ({ topicId, member }) => {
+    ctx.note('topic.context', { title: '② 我名下未挂起的未了结规划（附在等谁）；③ 其余未了结规划，及已了结规划的数量提示', when: '成员查看主题说明或进入主题首轮时；② 只在首轮（已了结规划明细按需用 plan_list(closed: true) 查）' });
+    ctx.hook('topic.context', ({ topicId, member, opening }) => {
       const entries = entriesFor(topicId, member?.id, false);
       if (!entries) return undefined;
-      const format = (title: string, rows: typeof entries.open) =>
-        `${title}：${rows.length ? `\n${rows.map((r) => `- ${r.title}（${r.id}）：${r.sub}`).join('\n')}` : '（还没有）'}`;
-      return [
-        format('规划', entries.open),
+      const me = opening === true ? member?.id : undefined;
+      const mine = entries.open.filter((row) => me && row.assignee === me && !row.suspended);
+      const rest = entries.open.filter((row) => !mine.includes(row));
+      const clip = (text: string, max: number) => {
+        const compact = text.replace(/\s+/g, ' ').trim();
+        const chars = [...compact];
+        return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : compact;
+      };
+      const line = (row: typeof rest[number]) => `- ${clip(row.title, 120)}（${row.id}）：${row.sub}`;
+      const notes = [
+        ...(mine.length ? [`另有我名下 ${mine.length} 条见接手点`] : []),
         ...(entries.closedCount ? [`已了结的规划：${entries.closedCount} 条（需要时用 plan_list(topic: "${topicId}", closed: true) 查看）`] : []),
-      ].join('\n');
+      ];
+      return [
+        ...(mine.length ? [{
+          section: 'pickup' as const, title: '我名下的规划', keep: true, more: `用 plan_list(topic: "${topicId}") 查看`,
+          lines: mine.map((row) => `${line(row)}${row.waiting ? `　· 在等 ${nameOf(row.waiting.on)}：${clip(row.waiting.why, 160)}` : ''}`),
+          compact: mine.map((row) => {
+            const wait = row.waiting ? `　· 在等 ${nameOf(row.waiting.on)}${row.waiting.why.trim() ? `：${clip(row.waiting.why, 24)}` : ''}` : '';
+            return `- ${row.id}${wait}　· ${clip(row.title, 24)}`;
+          }),
+        }] : []),
+        ...(rest.length || !mine.length ? [{ section: 'topic' as const, title: '规划', lines: rest.map(line), more: `用 plan_list(topic: "${topicId}") 查看` }] : []),
+        ...(notes.length ? [{ section: 'topic' as const, lines: notes, keep: true, more: `用 plan_list(topic: "${topicId}", closed: true) 查看` }] : []),
+      ];
     });
     ctx.hook('memory.sources', () => ({
       event: 'plans.changed' as const,
