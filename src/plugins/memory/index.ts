@@ -8,7 +8,8 @@ import type {
   MemorySearchFilters, MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NoteInput, NotePatch, NoteQuery,
   Plugin, RankedDoc, Schema, ToolCaller as Caller,
 } from 'hostlet/sdk';
-import { createCorpus, whereOf } from './corpus.ts';
+import { createCorpus } from './corpus.ts';
+import { resolveSource, whereOf } from './origin.ts';
 import { engineCapabilities } from './capabilities.ts';
 import type { CorpusChange } from './corpus.ts';
 import { registerFtsTree } from './engines/fts-tree.ts';
@@ -58,14 +59,14 @@ function hitOf(doc: RankedDoc, query: string): MemoryHit {
   const length = 300 - from.length;
   const more = start + length < text.length;
   const excerpt = text.slice(start, start + length - Number(more)).replace(/[\uD800-\uDBFF]$/, '');
-  const range = doc.kind === 'file' ? {
+  const range = doc.origin.range ?? (doc.kind === 'file' && !doc.meta?.source ? {
     line: doc.match?.line ?? lineAt(text, start),
     endLine: doc.match?.endLine ?? lineAt(text, start + Math.max(0, excerpt.length - 1)),
     heading: doc.match?.heading,
-  } : undefined;
+  } : undefined);
   return {
     id: doc.id, kind: doc.kind, topicId: doc.topicId, path: doc.topicPath.join(' › '), who: doc.who, title: doc.title,
-    text: from + excerpt + (more ? '…' : ''), createdAt: doc.createdAt, where: whereOf(doc, query, range), score: doc.score,
+    text: from + excerpt + (more ? '…' : ''), createdAt: doc.createdAt, where: whereOf(doc.origin, range, query), score: doc.score,
   };
 }
 
@@ -288,7 +289,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
 
       let searches = 0;
       async function searchIndex(engine: MemoryEngine, query: string, filters: MemorySearchFilters, busy: boolean): Promise<MemorySearchResult<RankedDoc>> {
-        const row = corpus.exactRows(query, filters);
+        const row = await corpus.direct(query, filters);
         if (row) return row;
         if (!query) return corpus.searchExact(query, filters);
         const fallback = async (reason: NonNullable<MemorySearchResult['degraded']>) =>
@@ -304,6 +305,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }
 
       const service: MemoryService = {
+        where: whereOf, resolveSource,
         registerEngine: capabilities.registerEngine,
         async search(query, opts = {}) {
           const q = query.trim();
@@ -336,7 +338,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const note = findNote(id);
           if (!note) return undefined;
           const doc = corpus.noteDoc(note);
-          return { ...doc, note, where: whereOf(doc), ...(history ? { history: notes.history(note) } : {}) };
+          return { ...doc, note, where: whereOf(doc.origin), ...(history ? { history: notes.history(note) } : {}) };
         },
         listNotes(opts = {}) {
           const ids = scopeIds(opts.scope, opts.topicId) ?? [null, ...topics.list().map((topic) => topic.id)];
@@ -346,7 +348,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             .slice(0, Math.max(0, opts.limit ?? 100))
             .map((note) => {
               const doc = corpus.noteDoc(note);
-              return { ...note, where: whereOf(doc), path: doc.topicPath.join(' › '), archived: !!note.topicId && topics.isArchived(note.topicId) };
+              return { ...note, where: whereOf(doc.origin), path: doc.topicPath.join(' › '), archived: !!note.topicId && topics.isArchived(note.topicId) };
             });
         },
         async saveNote(input) {

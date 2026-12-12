@@ -33,19 +33,4 @@ export function filters(opts: MemorySearchFilters): Filter {
   return { sql: clauses.map((clause) => ' AND ' + clause).join(''), args };
 }
 
-export function documentKey(query: string): { id: string } | { path: string } | undefined {
-  if (/^top_[\w-]+$/.test(query)) return { id: 'topic:' + query };
-  if (/^(msg|note)_[\w-]+$/.test(query) || /^(topic|page|file):/.test(query)) return { id: query };
-  const path = query.replace(/^\.\//, '');
-  if (/^artifacts\/[^/]+\.(md|txt)$/i.test(path)) return { path };
-  return undefined;
-}
-
-export function exact(query: string): Filter | undefined {
-  const key = documentKey(query);
-  if (!key) return undefined;
-  return 'id' in key ? { sql: 'm.id = ?', args: [key.id] }
-    : { sql: "m.kind = 'file' AND json_extract(m.doc, '$.meta.relPath') = ?", args: [key.path] };
-}
-
 export const ftsPhrase = (text: string): string => '"' + text.replace(/"/g, '""') + '"';

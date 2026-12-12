@@ -9,7 +9,7 @@ import { diversify, tfIdf } from './fts-tree-diversity.ts';
 import { entitiesOf, excerptNear, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
 import type { Passage } from './fts-tree-text.ts';
 import type { createCorpus } from '../corpus.ts';
-import { CANDIDATE_LIMIT, exact, filters, ftsPhrase } from './search.ts';
+import { CANDIDATE_LIMIT, filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 
 const SCHEMA_VERSION = 1;
@@ -98,7 +98,7 @@ function edgesOf(doc: MemoryDoc): Edge[] {
 const indexText = (text: string) => tokenize(text, true).join(' ');
 const idf = (documents: number, frequency: number) => Math.log1p((documents - frequency + 0.5) / (frequency + 0.5));
 
-export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createCorpus>, 'exactRows' | 'searchExact'>, register: MemoryService['registerEngine']): MemoryEngine {
+export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createCorpus>, 'direct' | 'searchExact'>, register: MemoryService['registerEngine']): MemoryEngine {
   let db: DatabaseSync;
   let filename: string;
 
@@ -162,14 +162,6 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
       `).run(ids, ids);
       pruneEntities();
     });
-  }
-
-  function exactHits(selected: Filter, scope: Filter, limit: number) {
-    const where = ` FROM docs m WHERE (${selected.sql})${scope.sql}`;
-    const args = [...selected.args, ...scope.args];
-    const { n: total } = db.prepare('SELECT count(*) AS n' + where).get(...args) as { n: number };
-    const rows = db.prepare('SELECT m.doc' + where + ' ORDER BY m.created_at DESC, m.id LIMIT ?').all(...args, limit) as Indexed[];
-    return { by: 'exact', total, hits: rows.map(({ doc }) => JSON.parse(doc) as MemoryDoc) };
   }
 
   function lexical(match: string, scope: Filter, limit = CANDIDATE_LIMIT, exclude: string[] = []): LexicalRow[] | undefined {
@@ -300,12 +292,11 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
     return { documents, passages, entities, edges: { total: rows.reduce((sum, { n }) => sum + n, 0), byKind }, indexBytes: statSync(filename).size };
   }
 
-  function inspect(q = '') {
+  async function inspect(q = '') {
     const summary = stats();
     if (!q.trim()) return summary;
     const scope = filters({ limit: SEED_LIMIT });
-    const key = q.trim(), direct = exact(key);
-    const exactDocs = corpus.exactRows(key, { limit: SEED_LIMIT }) ?? (direct && exactHits(direct, scope, SEED_LIMIT));
+    const exactDocs = await corpus.direct(q.trim(), { limit: SEED_LIMIT });
     const query = exactDocs ? { tokens: tokenize(q), candidates: [], edges: [], bridges: [] } : queryIndex(q, scope, true);
     const seedIds = exactDocs ? exactDocs.hits.map(({ id }) => id)
       : query.candidates.slice(0, SEED_LIMIT).map(({ id }) => id);
@@ -361,8 +352,6 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
     modes: () => MODES,
     async search(query, opts: MemorySearchFilters) {
       const scope = filters(opts);
-      const direct = exact(query);
-      if (direct) return exactHits(direct, scope, opts.limit);
       const mode = opts.mode ?? MODES[0]!.id;
       const graph = mode === 'graph';
       const { tokens, candidates, edges, bridges, broad } = queryIndex(query, scope, graph);
