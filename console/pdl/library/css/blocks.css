@@ -55,6 +55,7 @@
   .vw-box:has(> .vw-scroll) { gap: var(--sp-s); }
   :is(.section, .vw-box):has(> .vw-scroll) > :not(.vw-scroll) { flex-shrink: 0; }
   :is(.section, .vw-box):has(> .vw-scroll) > .vw-scroll { flex: 0 1 auto; min-height: 0; }
+  .vw-box:has(.vw-scroll):not(:has(> .vw-scroll, .vw-split, .vw-panes)) { flex: 0 1 auto; min-height: 0; overflow: hidden; }   /* 视图经插入点套进几层 box 时，高度链穿过中间的 box 接到列表（box 本身已是竖排 flex） */
   :is(.page, .panel-body, .dialog-body, .vw-pane-scroll, [data-key="hl-stage-view"]):not(:has(.vw-split, .vw-panes)) .vw-scroll { flex: 0 1 auto; min-height: 0; }
   .page:not(:has(.vw-split)):has(.vw-scroll) { height: 100%; padding-bottom: var(--page-gap); }
   :is(.main, .main-col, .cover-in):not(:has(> .page .vw-split, > .layer:not(.layer-covered) .vw-split)):has(> .page .vw-scroll, > .layer:not(.layer-covered) > .page .vw-scroll) { overflow: hidden; }

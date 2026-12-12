@@ -11545,6 +11545,9 @@ test('ops quotas uses the credential list and keeps editable subscription notes'
   assert.match(quotaHtml, /客户端账号/);
   assert.match(quotaHtml, /还没有客户端账号/);
   assert.doesNotMatch(quotaHtml, /额度消耗速度|立即采样/);
+  assert.match(quotaHtml, /class="group lr-list vw-scroll scroll"/, 'quota panel with only accounts lets the account list fill the panel');
+  const keysPageHtml = nav.run("pdlViewOf('keys.credentials', VM['plugin:keys/page']())") as string;
+  assert.doesNotMatch(keysPageHtml, /vw-scroll/, 'keys settings page keeps flowing with the page');
   assert.equal(nav.run("PDL_VIEWS['ops.quotaHistory']"), undefined);
 
   nav.run("A['plugin:keys/hlAccountTier']({ key: 'codex', title: 'Codex 本机' })");
@@ -11757,6 +11760,7 @@ test('primary list views declare inner list scrolling backed by shared container
   assert.match(blocksCss, /\.vw-scroll\s*\{[^}]*overscroll-behavior:\s*contain/);
   assert.match(blocksCss, /:is\(\.page, \.panel-body, \.dialog-body, \.vw-pane-scroll, \[data-key="hl-stage-view"\]\):not\(:has\(\.vw-split, \.vw-panes\)\):has\(\.vw-scroll\)/);
   assert.match(blocksCss, /:is\(\.section, \.vw-box\):has\(> \.vw-scroll\)/);
+  assert.match(blocksCss, /\.vw-box:has\(\.vw-scroll\):not\(:has\(> \.vw-scroll, \.vw-split, \.vw-panes\)\)\s*\{[^}]*flex:\s*0 1 auto;[^}]*min-height:\s*0;[^}]*overflow:\s*hidden/);
   assert.match(blocksCss, /:is\(\.panel-body, \.vw-pane-scroll\):not\(:has\(\.vw-scroll, \.vw-split, \.vw-panes, \.stream-list\)\)\s+\.group\.lr-list:not\(\.vw-scroll, \[data-rows\], \.lr-tree\)\s*\{[^}]*max-height:\s*min\(52dvh,\s*460px\)[^}]*overflow-y:\s*auto[^}]*overscroll-behavior:\s*auto/);
   assert.match(blocksCss, /:is\(\.panel-body, \.vw-pane-scroll\):not\(:has\(\.vw-scroll, \.vw-split, \.vw-panes, \.stream-list\)\)\s+\.lr-more\s+\.group\.lr-list:not\(\.vw-scroll, \[data-rows\], \.lr-tree\)\s*\{[^}]*max-height:\s*none[^}]*overflow-y:\s*visible/);
   assert.match(blocksCss, /@media \(height < 540px\)\s*\{[\s\S]*:is\(\.page, \.panel-body, \.dialog-body, \.vw-pane-scroll, \[data-key="hl-stage-view"\]\):not\(:has\(\.vw-split, \.vw-panes\)\)\s+\.vw-scroll:not\(\[data-rows\], \.g-scroll\)\s*\{\s*flex:\s*none;\s*overflow:\s*visible;\s*\}/);
