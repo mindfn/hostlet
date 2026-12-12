@@ -144,3 +144,34 @@ test('two confirmed pending proposals stay ambiguous after routine chat traffic'
   assert.deepEqual(state.runs,[]);
   assert.match(after,/不是直接回复/);
 });
+
+for(const action of ['edit','clear','archive'])test('a waiting card shows the final state after '+action,async suite=>{
+  const t=await consentHost();suite.after(()=>t.close());
+  const id=await t.ask('schedule.create',{when:{kind:'once',at:Date.now()+3600000},op:'demo.flip',args:{what:'a'}});
+  await t.consent((await t.say('可以',{replyTo:id})).id);
+  assert.equal((await t.outcome(id)).pending,true);
+  const base=t.host.url+'/api/schedule';
+  const list=async()=>await (await fetch(base+'/tasks')).json() as any[];
+  const task=(await list()).find(one=>one.approval?.card===id);
+  assert.ok(task);assert.equal(task.topicId,t.topic.id);
+  if(action==='archive'){
+    t.topics.archive(t.topic.id);
+    t.topics.unarchive(t.topic.id);
+  }else{
+    const res=action==='clear'
+      ?await fetch(base+'/topics/'+t.topic.id+'/pending',{method:'DELETE',headers:{origin:t.host.url}})
+      :await fetch(base+'/tasks/'+task.id,{method:'PATCH',headers:{origin:t.host.url,'content-type':'application/json'},body:JSON.stringify({args:{what:'b'}})});
+    const result=await res.text();
+    assert.equal(res.status,200,result);
+    if(action==='clear')assert.equal(JSON.parse(result).tasks,1);
+  }
+  await delay(350);
+  const current=(await list()).find(one=>one.id===task.id);
+  const outcome=t.card(id).outcome;
+  console.log('FINAL',JSON.stringify({action,taskPresent:!!current,approval:!!current?.approval,outcome,runs:state.runs}));
+  assert.equal(!!current,action==='edit');
+  assert.equal(current?.approval,undefined);
+  assert.deepEqual(state.runs,[]);
+  assert.notEqual(outcome?.pending,true,'source card should stop waiting once the approval has been withdrawn');
+  assert.match(outcome?.text??'',/撤销|取消|未执行/);
+});

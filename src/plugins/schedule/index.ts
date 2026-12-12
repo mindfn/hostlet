@@ -303,14 +303,19 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
 
       const archived = ({ topicId }: { topicId?: string }) => topicId !== undefined && topics.isArchived(topicId);
+      const reportRevoked = (task: Task, reason: string) => {
+        const card = task.approval?.card;
+        if (card) ctx.runtime.emit('schedule.revoked', { taskId: task.id, card, reason, at: Date.now() });
+      };
       const clearPending = (matches: (row: Pick<Operation, 'topicId' | 'by'>) => boolean) => {
-        const before = tasks.length;
+        const removed: Task[] = [];
         tasks = tasks.filter((task) => {
           if (!matches(task)) return true;
           if (!task.enabled) {
             if (archived(task)) notices.removeKey('schedule:' + task.id);
             return true;
           }
+          removed.push(task);
           failures.delete(task.id);
           held.delete(task.id);
           notices.removeKey('schedule:' + task.id);
@@ -331,10 +336,10 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           notices.removeKey('schedule:event:' + event.id);
           reminders++;
         }
-        const removed = before - tasks.length;
-        if (removed) changed();
+        if (removed.length) changed();
         if (reminders) eventsChanged();
-        return { tasks: removed, reminders };
+        for (const task of removed) reportRevoked(task, archived(task) ? '主题已归档' : '定时任务已取消');
+        return { tasks: removed.length, reminders };
       };
 
       ctx.on('topic.updated', ({ topic, tree }) => {
@@ -1201,10 +1206,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           // Changing what runs, when or where retires the owner's approval of it: it has to be asked again.
           // Switching it off revokes it too; switching it back on does not bring the old approval back.
           if (rest.approval && (op !== undefined || args !== undefined || steps !== undefined || newRule !== undefined || destination !== undefined || on === false)) {
-            if (rest.approval.card) {
-              ctx.runtime.emit('schedule.revoked', { taskId: id, card: rest.approval.card, at: Date.now(),
-                reason: on === false ? '定时任务已停用' : '定时任务已改动' });
-            }
             delete rest.approval;
           }
           const task: Task = {
@@ -1216,6 +1217,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           failures.delete(id);
           if (enabled) notices.removeKey('schedule:' + id);
           changed();
+          if (previous.approval && !task.approval) reportRevoked(previous, on === false ? '定时任务已停用' : '定时任务已改动');
           return taskView(task);
         },
       }));
@@ -1278,7 +1280,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
           failures.delete(id);
           notices.removeKey('schedule:' + id);
           changed();
-          if (task.approval?.card) ctx.runtime.emit('schedule.revoked', { taskId: id, card: task.approval.card, reason: '定时任务已删除', at: Date.now() });
+          reportRevoked(task, '定时任务已删除');
         },
         text: () => '已取消。',
       }));
