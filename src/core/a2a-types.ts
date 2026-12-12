@@ -262,8 +262,8 @@ export interface A2A extends HandoffConsumer {
    * Returns how many were waiting and are now read.
    */
   markRead(topicId: string, memberId: string, messageId?: string | string[]): number;
-  /** The member looked these up in its running turn without answering them. Same-floor messages addressed to it in the
-   * turn's visibility deepen the turn as a hand-over would; they stay waiting. */
+  /** The member looked these up in its running turn without answering them. Those still waiting for it, on the same floor
+   * and in the turn's visibility, deepen the turn as a hand-over would; they stay waiting. Handled ones do not count. */
   markSeen(topicId: string, memberId: string, messageIds: readonly string[]): void;
   /** A page of one floor the member read in its running turn. Moves the floor's delivered position to the page's end when the page reaches back to the first message past it. */
   markCovered(topicId: string, memberId: string, floor: string, shown: readonly Message[]): void;

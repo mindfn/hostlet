@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
+import type { Member } from '../src/core/types.ts';
 import { mention, registerTestNotifier, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -28,6 +29,72 @@ async function mcp(t: Host, topicId: string, memberId: string) {
     return { text: result.content[0].text as string, isError: result.isError === true };
   };
   return { call, tool };
+}
+
+
+// Regression by Vela (@astra): looking up an already-handled hand-over must not deepen a new turn.
+for(const limit of [0,1]) for(const tool of ['topic_read','message_get']) {
+  test('a new owner request in the old floor can be handed on after '+tool+' maxDepth='+limit, async () => {
+    const t=await testHost();
+    try {
+      t.config.set('settings','a2a.autoAllow',false);
+      t.config.set('settings','a2a.maxDepth',limit);
+      const [bob,pat,ann]=['bob','pat','ann'].map(handle=>t.members.save({name:handle,handle,adapter:'plain'})) as [Member, Member, Member];
+      const topicId=t.topics.create({title:'review: new request'}).id;
+      const cards=t.host.runtime.get('cards');
+      const find=(content: string)=>t.messages.page(topicId,{limit:50}).find(m=>m.content===content);
+      const live=()=>t.a2a.live(topicId).find(x=>x.memberId===pat.id)!;
+      const turns=()=>t.a2a.turns(topicId).filter(x=>x.memberId===pat.id);
+      const waiting=()=>t.a2a.pending({topicId,memberId:pat.id});
+      const gate=async ()=>{
+        await until(()=>cards.pending({topicId}).length===1,'turn to be waiting for permission');
+        const c=cards.pending({topicId})[0]!, v=c.parts[0] as unknown as { ask: string; rev: number };
+        return ()=>cards.answer(c.id,'owner',{ask:v.ask,rev:v.rev,picked:['yes']});
+      };
+      const root=t.a2a.send({topicId,from:owner,targets:[bob.id],content:'old job\n!ask\n!say NO_REPLY'}).message;
+      const finishBob=await gate();
+      const bobClient=await mcp(t,topicId,bob.id);
+      const oldBody='first request to Pat\n!say OLD_JOB_DONE';
+      const first=await bobClient.tool('hostlet','post_message',{content:oldBody,replyTo:root.id,targets:[pat.id]});
+      assert.equal(first.isError,false,first.text);
+      const old=find(oldBody)!;
+      finishBob();
+      await waitIdle(t,topicId);
+      assert.equal(turns().length,1);
+      const oldDepth=turns()[0]!.depth;
+      assert.equal(oldDepth,1);
+      assert.ok(find('OLD_JOB_DONE'));
+      assert.equal(waiting().length,0);
+      const fresh=t.a2a.send({topicId,from:owner,targets:[pat.id],content:'new owner request\n!ask\n!say NO_REPLY',replyTo:root.id}).message;
+      const finishPat=await gate();
+      const patClient=await mcp(t,topicId,pat.id);
+      const before=live().depth;
+      assert.equal(before,0);
+      const lookup=await patClient.tool('hostlet',tool,tool==='topic_read'?{thread:root.id}:{ids:[old.id]});
+      assert.equal(lookup.isError,false,lookup.text);
+      assert.ok(lookup.text.includes(old.id));
+      const after=live().depth;
+      assert.deepEqual(live().read,[fresh.id]);
+      assert.equal(waiting().length,0);
+      if(!limit) {
+        finishPat();
+        await waitIdle(t,topicId);
+        const next=t.a2a.send({topicId,from:owner,content:'please continue'}).message;
+        const target=next.to.map(id=>t.members.get(id)?.handle);
+        await waitIdle(t,topicId);
+        assert.deepEqual(target,['pat'],'the last owner contact should stay Pat');
+        assert.equal(after,0);
+        return;
+      }
+      const next='a new task for Ann';
+      const sent=await patClient.tool('hostlet','post_message',{content:next,targets:[ann.id]});
+      const delivered=find(next)?.to.includes(ann.id)??false;
+      finishPat();
+      await waitIdle(t,topicId);
+      assert.equal(delivered,true,'a completed request in the same floor must not exhaust a new hand-over');
+      assert.equal(after,0);
+    } finally {await t.close()}
+  });
 }
 
 function refusingAppendPlugin(attempts: unknown[]): Plugin {

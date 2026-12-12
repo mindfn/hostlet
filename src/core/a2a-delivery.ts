@@ -1421,7 +1421,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const visibility = kernel.visibilityOf(live);
     const depths = messageIds.flatMap((id) => {
       const m = messages.stored(id);
-      return m && m.to.includes(memberId) && floorOf(m) === live.thread && sameVisibility(m.visibility, visibility) ? [depthOf(id)] : [];
+      return m && isUnreadAddressed.get(topicId, memberId, id) && floorOf(m) === live.thread && sameVisibility(m.visibility, visibility) ? [depthOf(id)] : [];
     });
     if (depths.length) kernel.raiseDepth(live, depths);
   },
