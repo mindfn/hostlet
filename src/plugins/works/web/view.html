@@ -854,7 +854,11 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
     stage.append(media);
     for (const [name, action] of [['play', 'play'], ['pause', 'pause'], ['seeked', 'goto']]) {
       media.addEventListener(name, () => {
-        if (!mediaCommands.delete(action)) say(action, { time: media.currentTime });
+        if (mediaCommands.delete(action)) return;
+        say(action, { time: media.currentTime });
+        if (!standalone) window.parent.postMessage({
+          channel: 'hostlet-frame/v1', type: 'media.changed', resource, event: action, time: media.currentTime,
+        }, location.origin);
       });
     }
   } else if (renderer === 'pdf') {
@@ -966,6 +970,17 @@ function documentRange(locator) {
   if (locator.view && locator.view !== mode) return null;
   if (!pdfLayer && !matchesPage(locator)) return null;
   return rangeFor(pdfLayer ? pdfLayer(locator.page ?? shownPage) : anchorRoot, locator);
+}
+async function mediaAct(event) {
+  if (event === 'play' && media?.paused) {
+    mediaCommands.add('play');
+    try { await media.play(); }
+    catch (error) { mediaCommands.delete('play'); throw error; }
+  }
+  if (event === 'pause' && media && !media.paused) {
+    mediaCommands.add('pause');
+    media.pause();
+  }
 }
 async function seek(time) {
   if (!media || !Number.isFinite(time) || time < 0 || !await mediaReady) return false;
@@ -1110,15 +1125,7 @@ if (sourceReady) {
         find(locator.text);
       }
     }
-    if (op.event === 'play' && media?.paused) {
-      mediaCommands.add('play');
-      try { await media.play(); }
-      catch (error) { mediaCommands.delete('play'); throw error; }
-    }
-    if (op.event === 'pause' && media && !media.paused) {
-      mediaCommands.add('pause');
-      media.pause();
-    }
+    await mediaAct(op.event);
     $('notice').textContent = '执行 ' + op.event + (locationLabel(locator) ? ' · ' + locationLabel(locator) : '');
   };
   let commands = Promise.resolve();
@@ -1236,6 +1243,15 @@ if (sourceReady || (resource && annotationId)) {
     if (event.source !== window.parent || event.origin !== location.origin ||
         command?.channel !== 'hostlet-frame/v1' || command.type !== 'document.goto' || command.resource !== resource) return;
     restoreLocator(command.locator ?? {}).catch((error) => { $('notice').textContent = error.message; });
+  });
+  /* A side-by-side page can drive this media to follow the other side. */
+  if (!standalone) window.addEventListener('message', (event) => {
+    const command = event.data;
+    if (event.source !== window.parent || event.origin !== location.origin || !media ||
+        command?.channel !== 'hostlet-frame/v1' || command.type !== 'media.control' || command.resource !== resource) return;
+    if (typeof command.muted === 'boolean') media.muted = command.muted;
+    (Number.isFinite(command.time) ? seek(command.time) : Promise.resolve()).then(() => mediaAct(command.event))
+      .catch((error) => { $('notice').textContent = error.message; });
   });
   window.addEventListener('pagehide', () => {
     documentTools?.dispose();

@@ -181,6 +181,14 @@
               }
              },
              {
+              "label": "t:hl.files.compareOpen",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "compare"
+              },
+              "when": "@canCompare"
+             },
+             {
               "label": "@retainLabel",
               "act": "plugin:works/hlFileTreeAction",
               "args": {
@@ -238,7 +246,29 @@
          "type": "view",
          "id": "ws.file",
          "data": "$.file",
-         "when": "$.picked"
+         "when": [
+          "$.picked",
+          "!$.comparing"
+         ]
+        },
+        {
+         "type": "split",
+         "variant": "compare",
+         "when": "$.comparing",
+         "left": [
+          {
+           "type": "view",
+           "id": "ws.file",
+           "data": "$.file"
+          }
+         ],
+         "right": [
+          {
+           "type": "view",
+           "id": "ws.file",
+           "data": "$.compare"
+          }
+         ]
         }
        ]
       }
@@ -259,7 +289,10 @@
        "icon": "left",
        "label": "t:hl.files.previousFile",
        "act": "plugin:works/hlFileBack",
-       "when": "$.canGoBack"
+       "when": "$.canGoBack",
+       "args": {
+        "side": "$.side"
+       }
       },
       {
        "type": "text",
@@ -269,6 +302,24 @@
       },
       {
        "type": "grow"
+      },
+      {
+       "type": "button",
+       "icon": "link",
+       "label": "$.syncLabel",
+       "act": "plugin:works/hlFileSync",
+       "when": "$.canSync"
+      },
+      {
+       "type": "button",
+       "iconOnly": true,
+       "icon": "close",
+       "label": "t:hl.files.compareClose",
+       "act": "plugin:works/hlFileCompareClose",
+       "args": {
+        "side": "$.side"
+       },
+       "when": "$.canClose"
       },
       {
        "type": "seg",
