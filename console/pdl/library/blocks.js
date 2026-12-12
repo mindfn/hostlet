@@ -783,7 +783,7 @@ function pvListBody(b, sc, root) {
   const useUnits = typeof pdlUnits === 'function';
   if (b.groups) {   /* 分组：组标题和行在同一个列表底里，均接入行级单元 */
     const gs = pvList(b.groups, sc, root).filter(function (g) { return g.items.length || g.keep; });   /* keep：没有行的组也画组标题（比如一段还没有运行的会话） */
-    const cls = 'group lr-list' + (b.scroll ? ' vw-scroll scroll' : ''), gid = pv(b.id, sc, root);
+    const cls = 'group lr-list' + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : ''), gid = pv(b.id, sc, root);
     if (!gs.length) return '<div class="' + cls + '">' + emptyState({ html: pvText(b.empty, sc, root) }) + '</div>';
     const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; return { title: pv(t.title, g, r), count: t.count != null ? pv(t.count, g, r) : null, act: pv(t.act, g, r), args: pvArgsObj(t.args, g, r), more: m, who: g.who, meta: g.meta, items: g.items }; };
     const drawHead = function (g0, r) {
@@ -896,7 +896,7 @@ function pvListBody(b, sc, root) {
   const orderAct = b.order ? pv(b.order, sc, root) : null;
   if (!items.length) {
     if (b.inline) return emptyState({ text: pvText(b.empty, sc, root) || tc('list.empty') });
-    return lrList(id, [], { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (b.scroll ? 'vw-scroll scroll' : '') }) + more;
+    return lrList(id, [], { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + more;
   }
   if (useUnits) {
     const rowListId = b.inline || (tpl && tpl.moreAfter) ? null : id;
@@ -924,14 +924,14 @@ function pvListBody(b, sc, root) {
     const tr = b.rows ? lrColTracksFromSigs(sigs) : '';
     const attrs = b.rows ? (tr ? ' data-cols' : '') + scrollRows(b.rows, compact ? '--row-h-sm' : '--row-h', tr || null) : lrColsFromSigs(sigs);
     const ord = orderAct ? ' data-ocontainer="list:' + h(id) + '" data-order-act="' + h(orderAct) + '"' : '';
-    return '<div class="group lr-list' + (b.rows ? ' scroll' : '') + (b.scroll ? ' vw-scroll scroll' : '') + '"' + attrs + ord + ownAttr + '>' + uRes.html + '</div>' + more;
+    return '<div class="group lr-list' + (b.rows ? ' scroll' : '') + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : '') + '"' + attrs + ord + ownAttr + '>' + uRes.html + '</div>' + more;
   }
   if (tpl && tpl.moreAfter) {
     const rows = items.map(function (it) { return pvRowHtml(b.row, it, root, null); }).join('');
     return b.inline ? '<div class="lr-inline"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' : '<div class="group lr-list"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' + more;
   }
   if (b.inline) { const rs = items.map(function (it) { return pvRow(b.row, it, root, null); }); return '<div class="lr-inline"' + lrCols(rs) + '>' + rs.map(lrow).join('') + '</div>'; }
-  return lrList(id, items.map(function (it) { return pvRow(b.row, it, root, id); }), { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (b.scroll ? 'vw-scroll scroll' : '') }) + more;
+  return lrList(id, items.map(function (it) { return pvRow(b.row, it, root, id); }), { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + more;
 }
 /* 按 pane 的 min / max / fill 分配宽度：先满足 min；只有一栏时铺满；有 fill 时剩余给 fill，
    否则按各栏 min 的比例分，每个不超过 max，封顶后的余量再分给还能变宽的那几栏。

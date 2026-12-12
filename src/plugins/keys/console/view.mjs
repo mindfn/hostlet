@@ -768,7 +768,7 @@ actions.hlKeyRemove = function (d) {
   models.quotas = function () {
     const topicId = ui.shown('ops.topic') ? ui.topic()?.id : '';
     const base = !keysLoading && !keysError ? hlKeysView({ prefix: topicId ? 'ops-' + topicId : 'ops', readOnly: true }) : null;
-    return { ...base, keysLoading, keysError };
+    return { ...base, fillAccounts: !!base && !base.showKeys, keysLoading, keysError };   /* 额度面板只有账号列表时，列表撑满面板、在自己里面滚 */
   };
   models.memberQuota = function (input) {
     const member = ui.member(input && input.id);
