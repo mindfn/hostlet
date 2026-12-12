@@ -90,7 +90,7 @@ type TreeDiagnostic = {
   };
 };
 const inspectTree = (t: Host, q?: string) => json<TreeDiagnostic>(t, inspectPath + (q ? '?' + new URLSearchParams({ q }) : ''));
-const selectMemory = (t: Host, id: 'fts-tree') => json(t, '/api/memory/engine', 'POST', { id });
+const selectMemory = (t: Host, id: string) => json(t, '/api/memory/engine', 'POST', { id });
 
 declare module '../src/runtime/runtime.ts' {
   interface Events { 'fixture.sections.changed': { topicIds: string[] } }
@@ -220,7 +220,7 @@ test('switching publishes and revokes an engine’s operations, member tools and
     name: 'dedicated', needs: ['memory'],
     start(ctx) {
       const memory = ctx.get('memory');
-      memory.registerEngine(ctx, fixture, { panel: 'alternate.view', skillsDir: source, register(scope) {
+      memory.registerEngine(ctx, fixture, { panel: { view: 'alternate.view', fragment: { views: { 'alternate.view': { blocks: [] } } } }, skillsDir: source, register(scope) {
         scope.group('alternate', 'Alternate engine');
         scope.op({ name: 'alternate.inspect', about: 'Inspect using the shared service', http: ['GET', route],
           agent: true, tool: { server: 'dedicated', name: 'alternate_inspect', plugin: 'dedicated' },
@@ -256,7 +256,12 @@ test('switching publishes and revokes an engine’s operations, member tools and
   assert.equal((await schema())[route], undefined);
   assert.equal((await readSkill()).isError, true);
   const firstTools = await memberTools();
+  const fragments = () => json<Record<string, { views: Record<string, unknown> }>>(t, '/api/console/pdl');
+  assert.equal((await fragments()).dedicated, undefined);
   await select('alternate');
+  assert.ok((await fragments()).dedicated?.views['alternate.view']);
+  await json(t, '/api/plugins/console/reload', 'POST');
+  assert.ok((await fragments()).dedicated?.views['alternate.view']);
   assert.deepEqual(notices, [{ kind: 'sources' }]);
   assert.equal((await rt.get('memory').status()).panel, 'alternate.view');
   assert.equal((await request(t, inspect)).status, 404);
@@ -274,6 +279,7 @@ test('switching publishes and revokes an engine’s operations, member tools and
   assert.ok(existsSync(nativeSkill));
   const old = entry.prepare('alternate.inspect', {}, {}).op;
   await select('fts-tree');
+  assert.equal((await fragments()).dedicated, undefined);
   assert.deepEqual(notices, [{ kind: 'sources' }, { kind: 'sources' }]);
   assert.equal((await request(t, route)).status, 404);
   assert.equal((await schema())[route], undefined);
@@ -295,6 +301,49 @@ test('switching publishes and revokes an engine’s operations, member tools and
   assert.equal(entry.ops().groups.some((g) => g.name === 'broken'), false);
   assert.equal(await entry.invoke('alternate.inspect', {}), 'alternate');
   assert.equal(entered, 2);
+});
+
+test('memory discovers candidate owners on changes, ignoring unrelated plugins and configuration writes', async (test) => {
+  let reads = 0;
+  const t = await testHost(undefined, [{
+    name: 'engine-provider', needs: ['memory'],
+    start(ctx) {
+      ctx.hook('memory.engines', () => {
+        reads++;
+        return {
+          id: 'alternate', title: 'Alternate', about: 'Direct engine hook',
+          open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+          async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+          modes: () => [{ id: 'custom', label: 'Custom' }],
+          search: async () => ({ by: 'custom', total: 0, hits: [] }),
+          status: () => ({ state: 'ready', label: 'Ready' }),
+        };
+      });
+    },
+  }]);
+  test.after(() => t.close());
+  const rt = t.host.runtime;
+  const memory = rt.get('memory');
+  await selectMemory(t, 'alternate');
+  const baseline = reads;
+  assert.ok(baseline > 0);
+  const changes: unknown[] = [];
+  test.after(t.watchPush('memory.changed', (event) => changes.push(event)));
+  await json(t, '/api/plugins/adapter-echo/reload', 'POST');
+  rt.emit('plugin.changed', { name: 'engine-provider', kind: 'configured' });
+  await memory.status();
+  await memory.search('lookup');
+  assert.equal(reads, baseline);
+  assert.deepEqual(changes, []);
+  await json(t, '/api/plugins/engine-provider/switch', 'POST', { action: 'disable' });
+  assert.equal((await memory.status()).unavailableEngineId, 'alternate');
+  assert.equal((await memory.search('lookup')).by, 'graph');
+  await json(t, '/api/plugins/engine-provider/switch', 'POST', { action: 'enable' });
+  assert.equal((await memory.search('lookup')).by, 'custom');
+  assert.equal(reads, baseline + 1);
+  await json(t, '/api/plugins/engine-provider/reload', 'POST');
+  assert.equal((await memory.search('lookup')).by, 'custom');
+  assert.equal(reads, baseline + 2);
 });
 
 test('fts-tree segments mixed text and locates the matching Markdown section with original line numbers', async () => {

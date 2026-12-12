@@ -6,8 +6,9 @@ type WhileActive = <T>(engine: MemoryEngine, run: () => T) => Promise<T>;
 /** The engine hook lists candidates. Only a synchronized candidate owns registrations. */
 export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
   const entry = ctx.get('entry');
-  const declarations = new WeakMap<MemoryEngine, MemoryEngineCapabilities>();
-  let mounted: { engine: MemoryEngine; skillsDir?: string; disposers: Disposer[] } | undefined;
+  const declarations = new WeakMap<MemoryEngine, MemoryEngineCapabilities & { owner: string }>();
+  let mounted: { engine: MemoryEngine; skillsDir?: string; disposers: Disposer[]; mountPanel?: () => void } | undefined;
+  ctx.on('console.ready', () => mounted?.mountPanel?.());
   let releasing: Promise<void> | undefined;
 
   async function dispose(disposers: Disposer[]): Promise<void> {
@@ -29,7 +30,7 @@ export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
   }
 
   function registerEngine(owner: Ctx, engine: MemoryEngine, caps: MemoryEngineCapabilities = {}) {
-    declarations.set(engine, caps);
+    declarations.set(engine, { ...caps, owner: owner.name });
     owner.effect(() => {
       declarations.delete(engine);
       if (mounted?.engine === engine) return withdraw();
@@ -42,7 +43,7 @@ export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
     await releasing;
     const caps = declarations.get(engine);
     if (!caps || mounted?.engine === engine) return;
-    const activation = { engine, skillsDir: caps.skillsDir, disposers: [] as Disposer[] };
+    const activation: NonNullable<typeof mounted> = { engine, skillsDir: caps.skillsDir, disposers: [] };
     const effect = (release: Disposer) => { activation.disposers.push(release); };
     try {
       caps.register?.({
@@ -53,6 +54,15 @@ export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
           return decl.run(args, caller);
         }) })),
       });
+      const panel = caps.panel;
+      if (panel) {
+        let unmount: Disposer | undefined;
+        activation.mountPanel = () => {
+          unmount = ctx.get('console').register(caps.owner, panel.fragment);
+        };
+        effect(() => unmount?.());
+        if (ctx.runtime.has('console')) activation.mountPanel();
+      }
       mounted = activation;
       if (caps.skillsDir) ctx.runtime.emit('skills.changed', { kind: 'sources' });
     } catch (error) {
@@ -62,7 +72,7 @@ export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
   }
 
   function panel(engine: MemoryEngine) {
-    return mounted?.engine === engine ? declarations.get(engine)?.panel : undefined;
+    return mounted?.engine === engine ? declarations.get(engine)?.panel?.view : undefined;
   }
   return { registerEngine, publish, withdraw, panel };
 }

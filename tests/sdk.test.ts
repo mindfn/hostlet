@@ -178,7 +178,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
         void forward;
         const memory: MemoryService = ctx.get('memory');
         memory.registerEngine(ctx, engine, {
-          panel: 'example.panel',
+          panel: { view: 'example.panel', fragment: { views: { 'example.panel': { blocks: [] } } } },
           register(scope) {
             scope.group('example', 'External memory engine');
             scope.op({ name: 'example.inspect', about: 'Inspect the active index', http: ['GET', '/api/example/inspect'],
