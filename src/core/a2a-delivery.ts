@@ -190,7 +190,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   }
 
   /** Resolve a participant's mentions, reply and fallback in that order. An incoming connector cannot answer itself. */
-  const conversationTargets = (topic: Topic, from: Sender, content: string, answered: Message | undefined): { to: string[]; note?: string } => {
+  const conversationTargets = (topic: Topic, from: Sender, content: string, answered: Message | undefined, quoted = false): { to: string[]; note?: string } => {
     const here = admittedTo(topic);
     const connector = isPerson(from.id) ? undefined : from.id;
     const available = (id: string) => id !== connector && usable(id) && here(id);
@@ -204,8 +204,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
     const mentioned = connector === undefined ? namedIn(content, from, (id) => id !== from.id) : [];
     let specified = mentioned;
-    // The part a message carries may say who a reply to it goes to (the member a card was asked on behalf of).
-    const answerTo = answered?.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string');
+    // The part a message carries may say who a direct reply to it goes to (the member a card was asked on behalf of).
+    // A main-line quote keeps the ordinary routing.
+    const answerTo = quoted ? undefined : answered?.parts.map((part) => 'answerTo' in part ? part.answerTo : undefined).find((id) => typeof id === 'string');
     if (!specified.length && answerTo && answerTo !== from.id) specified = [answerTo];
     if (!specified.length && answered?.from.kind === 'member'
       && (members.get(answered.from.id)?.kind !== 'plugin' || members.acceptsDelivery(answered.from.id))) {
@@ -1024,7 +1025,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const explicit = given ?? (explicitOnly && !findNext ? [] : undefined);
     const targets = replyScope && visibility === 'shadow' ? explicit?.filter((id) => replyScope.includes(id)) : explicit;
     const { to, note: routingNote } = sendRecipients(topic, { ...input, targets }, visibility, !!source,
-      findNext ? () => conversationTargets(topic, from, content, answered) : undefined);
+      findNext ? () => conversationTargets(topic, from, content, answered, quote !== undefined) : undefined);
     const note = routingNote ?? (person && !to.length && given?.length !== 0 ? '没有可投递的成员。请先添加成员，或从 @ 菜单选择成员。' : undefined);
     // An unquoted message counts from the turn running in the topic the agent says it in.
     const relayDepth = agent || returning ? handOver(live, to, replyTo) : undefined;

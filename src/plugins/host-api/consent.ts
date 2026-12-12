@@ -35,7 +35,8 @@ export function consent(ctx: Ctx, home: Home, sender: Sender) {
   const file = home.path('plugins', 'host-api', 'consent.json');
   const state: State = home.checkOnly ? { said: {} } : readJson<State>(file, { said: {} });
   const save = () => {
-    const cutoff = Date.now() - KEEP_MS;
+    // Kept at least as long as the configured window allows the words to be used.
+    const cutoff = Date.now() - Math.max(KEEP_MS, windowMs());
     for (const [id, one] of Object.entries(state.said)) if (one.at < cutoff) delete state.said[id];
     if (!home.checkOnly) writeDocuments(home, [{ path: file, value: state }]);
   };

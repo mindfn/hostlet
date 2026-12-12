@@ -232,4 +232,3 @@ test('members.save binds the member as it was: an unchanged member is updated, a
   assert.match(await t.consent((await t.say('好', { replyTo: changed })).id), /对象已经变了/);
   assert.equal((t.members.get(t.bob.id)!.options as { effort?: string }).effort, 'newer');
 });
-
