@@ -213,7 +213,7 @@ declare module '../runtime/runtime.ts' {
 
 // Card producers and consumers.
 /** A card as its sender gives it: what is asked. Options and items given without an id are numbered. */
-export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'signs' | 'options' | 'items'> & {
+export type NewCard = Omit<Card, 'ask' | 'to' | 'rev' | 'state' | 'answer' | 'outcome' | 'note' | 'signs' | 'options' | 'items' | 'answerTo'> & {
   options?: (Omit<NonNullable<Card['options']>[number], 'id'> & { id?: string })[];
   items?: (Omit<CardItem, 'id' | 'result'> & { id?: string })[];
 };

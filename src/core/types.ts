@@ -206,6 +206,8 @@ export type CardAnswer = FromSchema<typeof cardAnswerSchema>;
 /** A question whose answer and outcome are kept on the same card. */
 const cardSchema = object({
   kind: stringValue, ask: stringValue, to: strings, title: stringValue, body: stringValue, by: stringValue, data: record,
+  /** A part may say who a reply to its message goes to: the member it was asked on behalf of. */
+  answerTo: stringValue,
   options: array(object({ id: stringValue, label: stringValue, detail: stringValue, image: stringValue, open: stringValue }, ['id', 'label'])),
   multi: booleanValue, other: booleanValue, items: array(cardItemSchema),
   approve: stringValue, reject: stringValue, remember: stringValue, rev: { type: 'integer' },

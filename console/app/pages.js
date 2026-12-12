@@ -464,7 +464,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     segs: segs, inFloor: x.inFloor, text: m.content || '', running: !!live, memberId: m.from.id,
     actx: {
       mid: m.id, archived: archived, running: !!live, memberId: m.from.id,
-      canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!member?.canReceive),
+      canReply: !live && !archived && hlTopicViewSpec(HL.topic?.id)?.composer !== false && m.from.kind === 'member' && (m.from.id === HL.owner.id || !!member?.canReceive || (m.parts || []).some(function (part) { return !!part.answerTo; })),
       canStop: !!live && !archived && m.from.kind === 'member' && m.from.id !== HL.owner.id,
     },
     thumbs: hlThumbs(m.attachments || []), files: (function (fs) { return fs.length ? fs : null; })((m.attachments || []).filter(function (path) { return !HL_PIC.test(path); }).map(function (path) { return { name: hlFileName(path), path: path }; })),
@@ -2722,13 +2722,6 @@ async function hlSaveDraftDirectories(topicId, directories) {
     }
   }
 }
-/* What the owner saw of the message they reply to: kept when the reply target was chosen, or read now, before
-   anything is awaited, so a later change to that message does not change what is sent. */
-function hlReplyContext(t, floor) {
-  if (floor.reply !== undefined) return floor.reply || {};
-  const m = t.messages && t.messages.find(function (one) { return one.id === (floor.mid || floor.thread); });
-  return (m && hlPartReplyContext(m)) || {};
-}
 async function hlSendDraftPayload(topicId, body, revision, directories) {
   if (directories.length) await hlSaveDraftDirectories(topicId, directories);
   const path = '/api/topics/' + topicId;
@@ -2811,7 +2804,7 @@ function hlComposerSend(t, floor, quote, refs, source) {
   if (!content && !files.length && !refs.length && !picked.directories.length) return;
   const body = { content: hlComposeBody(content, refs) };
   if (files.length) body.attachments = files;
-  if (floor) Object.assign(body, { replyTo: floor.mid || floor.thread }, hlReplyContext(t, floor));
+  if (floor) body.replyTo = floor.mid || floor.thread;
   else if (quote) body.quote = quote;
   hlComposerPickerClose(HL_COMPOSE_INPUT);
   const edit = slot.edit, scheduled = hlCancelDraftSave(t.id);
@@ -3114,8 +3107,7 @@ function hlSetReplyTarget(mid) {
   if (!t || !m || hlTopicViewSpec(t.id)?.composer === false) return;
   hlComposerPickerClose();
   HU.quote = '';
-  const reply = hlPartReplyContext(m);
-  HU.floor = { thread: hlFloorKeyOf(m), mid: mid, ...(reply ? { reply: reply } : {}) };
+  HU.floor = { thread: hlFloorKeyOf(m), mid: mid };
   return t;
 }
 function hlOpenReply(mid) {

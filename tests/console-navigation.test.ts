@@ -16163,3 +16163,27 @@ test('silentHandled notices fold into an expandable single line, auto-expand on 
   assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'peer', 'a reply immediately unfolds a previously silent notice');
   assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').expandedSilent"), false);
 });
+
+test('a card asked on a member\'s behalf offers Reply even though its sender does not receive messages', () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HL.owner = { id: 'owner', name: '我', handle: 'me', kind: 'person' };
+    HL.members = [
+      { id: 'agy', name: 'Gemini', handle: 'agy', enabled: true, kind: 'agent', canReceive: true },
+      { id: 'host-api', name: '审批', handle: 'approval', enabled: true, kind: 'plugin', canReceive: false },
+    ];
+    fixtureTopics([{ id: 'top_a', title: '归属', archivedAt: null }]);
+    HL.topic = { id: 'top_a', text: '', attach: [], live: {}, turns: {}, unread: [], openFloors: new Set(), expandedRetries: new Set(),
+      draft: { revision: 1, text: '', replyTo: null, quote: null, refs: [] },
+      messages: [
+        { id: 'c1', createdAt: 1, from: { kind: 'member', id: 'host-api' }, content: '审批卡', parts: [{ type: 'card', kind: 'approval', title: '改设置', by: 'agy', answerTo: 'agy', rev: 0, state: 'pending' }] },
+        { id: 'n1', createdAt: 2, from: { kind: 'member', id: 'host-api' }, content: '通知', parts: [] }
+      ] };
+    HL.drafts = [];
+    hlDraftSchedule = () => {};
+  `);
+  assert.equal(nav.run("VM.hlStream().items.find(i => i.mid === 'c1').actx.canReply"), true);
+  assert.equal(nav.run("VM.hlStream().items.find(i => i.mid === 'n1').actx.canReply"), false, 'a plain notice still cannot be replied to');
+  nav.run("A.hlReply({ mid: 'c1' })");
+  assert.equal(nav.run('HU.floor.mid'), 'c1');
+});

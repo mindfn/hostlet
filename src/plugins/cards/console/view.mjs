@@ -452,10 +452,6 @@ export default function (ui) {
   });
 
   ui.registerMessagePart('card', {
-    // A reply to a card says which version of it the owner saw when choosing to reply.
-    replyContext(message, part) {
-      return part.ask === undefined && typeof part.rev === 'number' ? { cardRev: part.rev } : null;
-    },
     primary(message, part) {
       return part.ask === undefined ? buildCard(message, part) : null;
     },

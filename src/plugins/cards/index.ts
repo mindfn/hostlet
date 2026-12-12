@@ -109,7 +109,8 @@ function asked(input: NewCard): Omit<Card, 'rev' | 'state'> {
   }
   const common = {
     kind, title: title.trim(), ...(body ? { body } : {}), ...(input.i18n ? { i18n: input.i18n } : {}),
-    ...(by ? { by } : {}), ...(data ? { data } : {}), ...(options ? { options } : {}),
+    // Asked on a member's behalf: replying to the card is replying to that member.
+    ...(by ? { by, answerTo: by } : {}), ...(data ? { data } : {}), ...(options ? { options } : {}),
     ...(input.expiresAt !== undefined ? { expiresAt: input.expiresAt } : {}),
   };
   if (choice) {
