@@ -1265,8 +1265,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }
     });
     reconcileGlobalDefault();
-    // Recover interrupted turns before handing over what was still unread. The grace period starts once every
-    // plugin, adapters included, has started: counted from a2a's own start, a slow startup used it up before the host listened.
+    // Let every initial host.ready callback finish before counting the grace period for interrupted turns.
     let catchUp: NodeJS.Timeout | undefined;
     const startCatchUp = () => {
       catchUp = setTimeout(() => {
@@ -1276,7 +1275,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       catchUp.unref();
     };
     if (ctx.runtime.ready) startCatchUp();
-    else ctx.hook('host.ready', startCatchUp);
+    else ctx.on('host.started', startCatchUp);
     ctx.effect(() => clearTimeout(catchUp));
   };
 
