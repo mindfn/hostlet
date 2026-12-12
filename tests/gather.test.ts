@@ -174,9 +174,10 @@ test('three recipients wake the sender once after a directed answer, silence, an
   assert.match(a.input.text, /DEE：已回复/);
   assert.deepEqual(f.summaries(s).map(({ thread, to, visibility, read, replyTo }) => ({ thread, to, visibility, read, replyTo })),
     [{ thread: s.id, to: [f.a.id], visibility: undefined, read: [], replyTo: null }]);
-  assert.deepEqual(f.addressed(f.a), []);
+  assert.deepEqual(f.addressed(f.a), [f.summaries(s)[0]!.id]);
   assert.deepEqual(f.summaries(s, owner.id), f.summaries(s));
   a.finish('NO_REPLY');
+  assert.deepEqual(f.addressed(f.a), []);
   await turnOfLoop();
   assert.equal(f.wakeups().length, 1);
 });
@@ -224,7 +225,8 @@ test('two same-floor gathers hold target posts but let another floor deliver nor
   ordinary.finish('NO_REPLY');
   b.finish(undefined, 'failed');
   const old = f.turns(f.b)[0]!;
-  assert.deepEqual(old.trace?.read, [first.id, second.id]);
+  assert.deepEqual(old.trace?.delivered, [first.id, second.id]);
+  assert.deepEqual(old.trace?.read, []);
   c.finish('NO_REPLY');
   const one = await f.next(f.a, 2);
   assert.ok(one.input.text.includes(first.id));
@@ -242,8 +244,9 @@ test('two same-floor gathers hold target posts but let another floor deliver nor
   const two = await f.next(f.a, 3);
   assert.ok(two.input.text.includes(second.id));
   assert.equal(f.summaries(head).length, 2);
-  assert.deepEqual(f.addressed(f.a), []);
+  assert.deepEqual(f.addressed(f.a), [f.summaries(head)[1]!.id]);
   two.finish('NO_REPLY');
+  assert.deepEqual(f.addressed(f.a), []);
 });
 
 test('the append gate protects an active sender and settlement leaves its current read untouched', async (t) => {
@@ -285,7 +288,9 @@ test('reading or postponing a source does not stand in for its matching complete
   assert.equal(deferred.error, undefined, deferred.text);
   b.finish('only the original answer');
   const later = await f.next(f.b, 2);
-  assert.deepEqual(f.turns(f.b).find(({ id }) => id === b.input.turnId)?.trace?.read, [unrelated.id, s.id]);
+  const trace = f.turns(f.b).find(({ id }) => id === b.input.turnId)?.trace;
+  assert.deepEqual(trace?.delivered, [unrelated.id, s.id]);
+  assert.deepEqual(trace?.read, [unrelated.id]);
   assert.equal(f.summaries(head).length, 0);
   later.finish('now handled');
   await f.next(f.a);
@@ -334,8 +339,9 @@ test('a restart completes a saved group and never emits the committed summary tw
   const a = await second.next(second.a);
   const [summary] = second.summaries(s);
   assert.ok(summary);
-  assert.deepEqual(second.addressed(second.a), []);
+  assert.deepEqual(second.addressed(second.a), [summary.id]);
   a.finish('NO_REPLY');
+  assert.deepEqual(second.addressed(second.a), []);
   await second.lab.close(true);
   const third = await fixture(home);
   t.after(() => third.lab.close());

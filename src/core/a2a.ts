@@ -26,9 +26,9 @@ const channelStateOutput = object({
     turnId: stringValue, topicId: stringValue, memberId: stringValue, messageId: stringValue,
     origin: { type: 'string', enum: ['host', 'self'] }, depth: numberValue, parts: partsSchema, startedAt: numberValue,
     replyTo: stringValue, thread: stringValue, seq: numberValue, priorParts: numberValue, ...deletedReferences,
-    read: strings, dispatchedAt: numberValue, model: stringValue, stopping: booleanValue, followUpOf: stringValue,
+    delivered: strings, read: strings, unclaimed: strings, dispatchedAt: numberValue, model: stringValue, stopping: booleanValue, followUpOf: stringValue,
     usage: usageSchema,
-  }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'read'])),
+  }, ['turnId', 'topicId', 'memberId', 'messageId', 'origin', 'depth', 'parts', 'startedAt', 'delivered', 'read', 'unclaimed'])),
   unread: array(object({ messageId: stringValue, memberId: stringValue, from: senderSchema, deferred: booleanValue }, ['messageId', 'memberId', 'from'])),
   queuedRetries: array(object({
     topicId: stringValue, memberId: stringValue, replyId: stringValue, turnId: stringValue,
@@ -65,6 +65,7 @@ export const a2aPlugin: Plugin = {
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
       silentHandledForOwner: (ids) => delivery.kernelHooks.silentHandledForOwner(ids),
       onTurnIdle: (topicId) => delivery.kernelHooks.onTurnIdle(topicId),
+      onTurnSettled: (live, outcome, settled) => delivery.kernelHooks.onTurnSettled(live, outcome, settled),
       isHeld: () => delivery.kernelHooks.isHeld(),
       canAcceptSelfTurn: (topicId, memberId) => delivery.kernelHooks.canAcceptSelfTurn(topicId, memberId),
       canFollowUp: (topicId, memberId) => delivery.kernelHooks.canFollowUp(topicId, memberId),
@@ -144,7 +145,7 @@ export const a2aPlugin: Plugin = {
     ctx.provide('a2a', a2a);
 
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => (turn.silent?.read ?? [turn.replyId]).every((id) => {
+      .filter((turn) => (turn.silent ? [...turn.silent.delivered, ...turn.silent.read] : [turn.replyId]).every((id) => {
         const audience = messages.storedRouting(id);
         return audience && visibleTo(audience.visibility, memberId);
       }))

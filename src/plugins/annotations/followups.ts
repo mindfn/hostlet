@@ -48,15 +48,20 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
     ({ status: 'running', messageId: attempt.messageId, turnId: turn.turnId });
 
   ctx.on('turn.started', ({ turn }) => {
-    forInputs(turn.topicId, turn.memberId, turn.read, (attempt) => running(attempt, turn));
+    forInputs(turn.topicId, turn.memberId, turn.delivered, (attempt) => running(attempt, turn));
   });
   ctx.on('turn.ended', ({ turn, message }) => {
-    const read = turn.trace?.read ?? turn.silent?.read ?? message?.read ?? [];
-    forInputs(turn.topicId, turn.memberId, read, (attempt) => ({
-      status: turn.status === 'completed' ? 'unwritten' : 'failed',
-      messageId: attempt.messageId, turnId: turn.id,
-      ...(turn.error ? { error: turn.error } : {}),
-    }));
+    if (!deliveries.size) return;
+    const evidence = turn.trace ?? turn.silent;
+    const settled = new Set([...(evidence?.read ?? []), ...(message?.read ?? [])]);
+    const waiting = new Set(a2a.pending({ topicId: turn.topicId, memberId: turn.memberId }).map(({ messageId }) => messageId));
+    // Only what this attempt settled ends here; what it was handed and left waiting goes back to waiting for a turn.
+    forInputs(turn.topicId, turn.memberId, [...new Set([...(evidence?.delivered ?? []), ...settled])], (attempt) =>
+      settled.has(attempt.messageId!) && !waiting.has(attempt.messageId!) ? {
+        status: turn.status === 'completed' ? 'unwritten' : 'failed',
+        messageId: attempt.messageId, turnId: turn.id,
+        ...(turn.error ? { error: turn.error } : {}),
+      } : { status: 'pending', messageId: attempt.messageId });
   });
   ctx.on('topic.purged', ({ topicIds }) => {
     for (const [id, delivery] of deliveries) if (topicIds.includes(delivery.topicId)) deliveries.delete(id);
@@ -69,7 +74,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
     const targets = [...delivery.attempts].map(([memberId, attempt]) => {
       // An appendable client can take this input in an already running shadow turn.
       const input = attempt.messageId;
-      const turn = attempt.status === 'pending' && input && live.find((one) => one.memberId === memberId && one.read.includes(input));
+      const turn = attempt.status === 'pending' && input && live.find((one) => one.memberId === memberId && one.delivered.includes(input));
       const { messageId: _input, ...state } = turn ? running(attempt, turn) : attempt;
       return { memberId, name: name(memberId), ...state };
     });
@@ -97,7 +102,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
       });
       const live = a2a.live(topic.id);
       for (const id of targets) {
-        const turn = live.find((one) => one.memberId === id && one.read.includes(message.id));
+        const turn = live.find((one) => one.memberId === id && one.delivered.includes(message.id));
         const attempt: Attempt = { status: 'pending', messageId: message.id };
         delivery.attempts.set(id, turn ? running(attempt, turn) : attempt);
       }

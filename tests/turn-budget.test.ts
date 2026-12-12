@@ -387,7 +387,9 @@ test('restart keeps an interrupted follow-up record and delivers the queued ordi
     const followUp = restarted.a2a.turns(f.topic.id, { turnId: next.input.turnId })[0];
     assert.equal(followUp?.followUpOf, active.input.turnId);
     assert.equal(followUp?.status, 'failed');
-    assert.ok(restarted.a2a.turns(f.topic.id).some((turn) => turn.trace?.read.includes(queued.id)));
+    const attempt = restarted.a2a.turns(f.topic.id)[0]!.trace!;
+    assert.ok(attempt.delivered.includes(queued.id));
+    assert.deepEqual(attempt.read, []);
   } finally {
     if (restarted) await restarted.close();
     else await f.lab.close();

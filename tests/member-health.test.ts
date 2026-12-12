@@ -509,8 +509,10 @@ test('pause handoffs split visibility so restricted sources stay restricted', as
     t.a2a.send({ topicId: topic.id, from: owner, content, targets: [ann.id], ...input }).message;
   const failed = async (source: { id: string }) => {
     const latest = () => t.a2a.turns(topic.id, { memberId: ann.id })[0];
-    await until(() => latest()?.status === 'failed' && t.messages.forMember(owner.id).get(latest()!.replyId)?.read.includes(source.id) === true,
+    await until(() => latest()?.status === 'failed' && latest()?.trace?.delivered.includes(source.id) === true,
       'the fixture failure for ' + source.id, 8000);
+    assert.deepEqual(t.messages.forMember(owner.id).get(latest()!.replyId)?.read, []);
+    assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some(({ messageId }) => messageId === source.id));
     return latest()!;
   };
   const floor = send('Public floor', { targets: [] });

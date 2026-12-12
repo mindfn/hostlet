@@ -380,7 +380,7 @@ function hlReadBy(t, live) {
     if (m.from.kind !== 'member' || t.live[m.id] || m.status === 'processing') return;
     (m.read || []).forEach(function (mid) { put(mid, { memberId: m.from.id, reply: m.id, state: m.status === 'failed' ? 'failed' : m.status === 'canceled' ? 'canceled' : 'answered' }); });
   });
-  live.forEach(function (turn) { (turn.read || []).forEach(function (mid) { put(mid, { memberId: turn.memberId, reply: turn.messageId, state: 'working' }); }); });
+  live.forEach(function (turn) { (turn.unclaimed || []).forEach(function (mid) { put(mid, { memberId: turn.memberId, reply: turn.messageId, state: 'working' }); }); });
   return by;
 }
 /* A reply as a post: what the member said. How it got there (what it was given, thinking, tools) is the trajectory's to show.

@@ -75,7 +75,7 @@ for(const limit of [0,1]) for(const tool of ['topic_read','message_get']) {
       assert.ok(lookup.text.includes(old.id));
       const after=live().depth;
       assert.deepEqual(live().read,[fresh.id]);
-      assert.equal(waiting().length,0);
+      assert.deepEqual(waiting().map(({messageId})=>messageId),[fresh.id]);
       if(!limit) {
         finishPat();
         await waitIdle(t,topicId);

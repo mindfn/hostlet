@@ -1861,7 +1861,9 @@ test('independent replies claim the addressed message while the turn keeps its d
   assert.deepEqual(replies.map(({ replyTo, read }) => [replyTo, read]), [[deep.id, [deep.id]], [deep.id, [deep.id]]]);
   assert.equal(t.messages.readBy(deep.id)?.id, replies[1]!.id);
   assert.deepEqual(live.read, [shallow.id]);
-  assert.deepEqual(t.messages.get(live.messageId)?.read, [shallow.id]);
+  assert.deepEqual(t.messages.get(live.messageId)?.read, []);
+  assert.deepEqual(live.unclaimed, [shallow.id]);
+  assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.read, [deep.id]);
   assert.equal(live.depth, 1);
   const extra = await post('@bob 继续交接');
   assert.equal(extra.isError, true);

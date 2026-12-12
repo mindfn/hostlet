@@ -171,9 +171,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return { agent, source, live };
   };
 
-  /** A running turn has read these too. Its unquoted hand-overs count from the deepest of all the messages it read. */
-  const alsoRead = (live: RunningTurn, ids: string[]) => {
-    kernel.recordReads(live, ids, ids.map((id) => depthOf(id)));
+  /** A running turn is handed these too; `read` are the ones its default reply takes. */
+  const handTo = (live: RunningTurn, ids: string[], read: readonly string[] = ids) => {
+    kernel.recordDelivered(live, ids, read, ids.map((id) => depthOf(id)));
   };
 
   const namedIn = (content: string, by: Sender, include?: (id: string) => boolean) => {
@@ -311,7 +311,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
 
   const handAgain = db.prepare('INSERT INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?) ON CONFLICT (message_id, member_id) DO UPDATE SET read_at = NULL');
   const redeliver = (message: Message, to: string[]) => {
-    for (const memberId of to) handAgain.run(message.topicId, message.id, memberId, message.seq ?? 0);
+    for (const memberId of to) {
+      handAgain.run(message.topicId, message.id, memberId, message.seq ?? 0);
+      stalled.get(key(message.topicId, memberId))?.delete(message.id);
+    }
   };
 
   const pending: A2A['pending'] = ({ topicId, memberId }) => {
@@ -323,7 +326,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const waiting = (topicId: string, memberId: string) => pending({ topicId, memberId })
     .map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);
   const wakeGates = new Set<WakeGate>();
-  const dispatchable = (topicId: string, memberId: string, batch = waiting(topicId, memberId)) => {
+  // Rebuild only for pairs with outstanding receipts. This cache never decides whether an item was settled.
+  const stalled = new Map<string, Set<string>>();
+  const awaitingDelivery = (topicId: string, memberId: string) => {
+    const failed = stalled.get(key(topicId, memberId));
+    return waiting(topicId, memberId).filter(({ id }) => !failed?.has(id));
+  };
+  /** The channel position through which an ordinary batch scanned the member's background. */
+  const scanned = new WeakMap<RunningTurn, number>();
+  const dispatchable = (topicId: string, memberId: string, batch = awaitingDelivery(topicId, memberId)) => {
     if (!wakeGates.size || !batch.length) return batch;
     const heldIds = new Set<string>();
     for (const gate of wakeGates) {
@@ -420,11 +431,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const active = new Set<string>();
       if (recipientId !== undefined) {
         const live = kernel.liveSlot(topicId, recipientId);
-        if (live) for (const id of live.read) active.add(id);
+        if (live) for (const id of live.unclaimed) active.add(id);
       } else {
         for (const live of kernel.runningValues()) {
           if (live.topicId !== topicId) continue;
-          for (const id of live.read) active.add(id);
+          for (const id of live.unclaimed) active.add(id);
         }
       }
       const remaining = ids.filter((id) => !active.has(id));
@@ -639,6 +650,20 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return { recent, earlier, ...(earlier ? { omitted: candidates.filter((m) => !chosen.has(m.id)) } : {}) };
   };
 
+  /**
+   * Which addressed messages a turn's default reply takes: those in the scope of the message it answers (the main
+   * line counts as one, as a batch does) and those in the floor the reply goes to, in the reply's visibility.
+   */
+  const atDefault = (replyTo: string | undefined, thread: string | undefined, visibility: Message['visibility']) => {
+    const anchor = replyTo ? messages.stored(replyTo) : undefined;
+    return (id: string) => {
+      const m = messages.stored(id);
+      if (!m || !sameVisibility(m.visibility, visibility)) return false;
+      if (m.id === replyTo || (thread !== undefined && floorOf(m) === thread)) return true;
+      return !!anchor && m.thread === anchor.thread && !(anchor.thread === null && !opensFloor(anchor) && opensFloor(m));
+    };
+  };
+
   const retryTarget = (topicId: string, replyId: string, turnId: string) => {
     const topic = topics.get(topicId);
     if (!topic || topic.deletedAt) return new HttpError(404, '没有这个主题', undefined, ltext('host.err.topicNotFound'));
@@ -688,6 +713,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     let depth: number;
     let options: OpenTurnOptions;
     let scanThrough: number | undefined;
+    let cursorThrough: number | undefined;
     let window: (sceneNeeded: boolean) => Pick<TurnInit, 'messages' | 'skipped'> & {
       batch: Message[]; before: number; floor: string | null; usedSlots: number; usedChars: number; openingHead?: Message; omitted?: Message[];
     };
@@ -699,6 +725,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const cutoff = split < 0 ? messages.lastSeq(topicId) : input[split]!.seq! - 1;
       scanThrough = cutoff;
       const floor = first.thread;
+      if (floor === null) cursorThrough = cutoff;
       const progressSeq = floor === null ? cursorOf(topicId, member.id) : floorProgress(topicId, member.id, floor);
       const before = Math.min(progressSeq + 1, first.seq!);
       window = (sceneNeeded: boolean) => {
@@ -706,21 +733,25 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         return { ...given, batch, before, floor, usedSlots, usedChars };
       };
       depth = Math.max(...batch.map((m) => depthOf(m.id)));
+      const ids = batch.map((m) => m.id);
       options = {
         replyTo: first.thread === null ? first.id : batch.at(-1)!.id, thread: floorOf(first), visibility: first.visibility,
-        read: () => {
-          if (floor === null) setCursor(topicId, member.id, cutoff);
-          return read(member.id, batch.map((m) => m.id));
-        },
+        inputs: () => ({ delivered: ids, read: ids }),
       };
     } else {
       const { turn, reply } = input;
-      options = { replyTo: reply.replyTo ?? undefined, thread: reply.thread ?? undefined, previous: input };
+      // Hand again only what the attempt was given and nothing has settled since; with nothing left, what it answers.
+      const sources = (turn.trace ?? turn.silent)!.delivered;
+      const again = (sources.length || !reply.replyTo ? sources : [reply.replyTo])
+        .filter((id) => isUnreadAddressed.get(topicId, member.id, id));
+      const own = atDefault(reply.replyTo ?? undefined, reply.thread ?? undefined, reply.visibility);
+      options = {
+        replyTo: reply.replyTo ?? undefined, thread: reply.thread ?? undefined, previous: input,
+        inputs: () => ({ delivered: again, read: again.filter(own) }),
+      };
       depth = turn.depth;
       window = (sceneNeeded: boolean) => {
-        const ids = kernel.sourcesOf(live);
-        if (!ids.length && reply.replyTo) ids.push(reply.replyTo);
-        const batch = ids.map((id) => messages.stored(id)).filter((m): m is Message => !!m).sort((a, b) => a.seq! - b.seq!);
+        const batch = live.delivered.map((id) => messages.stored(id)).filter((m): m is Message => !!m).sort((a, b) => a.seq! - b.seq!);
         const floor = batch[0]?.thread ?? (reply.thread && reply.thread !== batch[0]?.id ? reply.thread : null);
         const before = batch[0]?.seq ?? messages.lastSeq(topicId) + 1;
         if (!batch.length) return { batch, messages: batch, before, floor, usedSlots: 0, usedChars: 0 };
@@ -765,6 +796,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       ...options,
       ...(prior ? { onOpened: () => deleteRetryRow.run(prior.reply.id) } : {}),
     });
+    for (const id of live.delivered) stalled.get(pair)?.delete(id);
+    if (cursorThrough !== undefined) scanned.set(live, cursorThrough);
     if (prior) consumeQueuedRetry(topicId, member.id, prior.reply.id);
     if (resuming) interrupted.delete(pair);
     const reason = previous?.error ? `（原因：${previous.error}）` : '';
@@ -816,8 +849,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     givenMessages: readonly Message[] = batch, omitted?: readonly Message[]): Promise<boolean> => {
     return kernel.appendToTurn(live, input, (committed) => {
       if (!batch.length) return;
-      if (cutoff !== undefined) setCursor(committed.topicId, committed.memberId, cutoff);
-      alsoRead(committed, read(committed.memberId, batch.map((m) => m.id)));
+      const ids = batch.map((m) => m.id);
+      handTo(committed, ids, ids.filter(atDefault(committed.replyTo, committed.thread, kernel.visibilityOf(committed))));
       if (committed.thread) {
         const progress = floorProgress(committed.topicId, committed.memberId, committed.thread);
         const seq = coveredThrough(committed.topicId, committed.memberId, committed.thread, progress, givenMessages, omitted);
@@ -840,17 +873,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
     }, batch);
     const input = await prepare();
-    if (wakeGates.size) {
+    {
       const eligible = new Set(dispatchable(live.topicId, member.id).map(({ id }) => id));
-      if (batch.some(({ id }) => !eligible.has(id))) return false;
+      if (batch.some(({ id }) => !eligible.has(id) || live.delivered.includes(id))) return false;
     }
     return appendInput(live, batch, input, floor === null ? cutoff : undefined, givenMessages, omitted);
   };
 
 
+  const readingNow = new Set<string>();
   const dispatchTurn = (topicId: string, member: Member) => {
     const pair = key(topicId, member.id);
-    if (kernel.isSettling(topicId, member.id)) return;
+    if (readingNow.has(pair) || kernel.isSettling(topicId, member.id)) return;
     if (interrupted.has(pair)) {
       recover(pair);
       if (interrupted.has(pair)) return;
@@ -865,7 +899,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const addressed = dispatchable(topicId, member.id);
       if (addressed.length) deliver(topicId, member, addressed);
     } else if (!live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
-      const addressed = dispatchable(topicId, member.id).filter((m) => !kernel.deferredOf(live).has(m.id));
+      const addressed = dispatchable(topicId, member.id).filter((m) => !live.delivered.includes(m.id));
       if (addressed.length) return appendTo(live, member, addressed);
     }
   };
@@ -1002,7 +1036,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const liveScope = live ? kernel.visibilityOf(live) : undefined;
     const answered = returning?.source ?? (replyTo === undefined ? undefined
       : messages.forMember(from.id).get(replyTo)
-        ?? ((live?.read.includes(replyTo) || (live !== undefined && kernel.hasIndependentClaim(live, replyTo))) ? messages.stored(replyTo) : undefined));
+        ?? ((live?.delivered.includes(replyTo) || (live !== undefined && kernel.hasIndependentClaim(live, replyTo))) ? messages.stored(replyTo) : undefined));
     const hasCard = Boolean(parts?.some((part) => part.type === 'card'));
     const conversational = isConversationalSender(from);
     const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
@@ -1054,7 +1088,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const settleUnread = !!(agent && !relay && !quote && replyTo && answered && sameVisibility(answered.visibility, visibility)
       && isUnreadAddressed.get(topicId, from.id, replyTo) !== undefined);
     const claim = !relay && !quote && replyTo
-      && (current?.read.includes(replyTo) || (current !== undefined && kernel.hasIndependentClaim(current, replyTo))
+      && ((current !== undefined && kernel.hasIndependentClaim(current, replyTo))
         || (current !== undefined && kernel.hasOutsideRead(current, replyTo)) || settleUnread) ? replyTo : undefined;
     const publishChange = (published: Message) => {
       if (relayDepth) {
@@ -1063,6 +1097,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }
       if (settleUnread) read(from.id, [replyTo!]);
       recordChange?.(published);
+      if (current && claim) kernel.recordIndependentClaim(current, claim);
     };
     const written: string[] = [];
     let message: Message;
@@ -1104,13 +1139,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         });
       }
     }
-    if (settleUnread) {
-      if (current) kernel.recordOutsideRead(current, replyTo!);
-      channelUpdated(topicId);
-    }
+    if (settleUnread) channelUpdated(topicId);
     if (current) {
       if (local) kernel.recordIndependentPost(current, local.id);
-      if (claim && current.read.includes(claim)) kernel.recordIndependentClaim(current, claim);
     }
     void wake(topicId);
     return { message, targets: to };
@@ -1123,7 +1154,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       // A completed reply can call the agents it names. A failure goes back to agents still awaiting a reply,
       // except the writers of failed replies: two members that fail do not go on telling each other.
       const here = worksIn(live.topicId);
-      const asked = () => [...new Set(live.read.map((id) => messages.stored(id)).filter((m) => m?.from.kind === 'member' && m.status !== 'failed').map((m) => m!.from.id))]
+      const asked = () => [...new Set(live.unclaimed.map((id) => messages.stored(id)).filter((m) => m?.from.kind === 'member' && m.status !== 'failed').map((m) => m!.from.id))]
         .filter((id) => id !== live.memberId && !isPerson(id) && usable(id) && here(id));
       const canRelay = outcome === 'completed' && text && !fullyClaimed && !live.followUpOf;
       let to = outcome === 'failed' ? asked() : canRelay ? namedIn(text, { kind: 'member', id: live.memberId },
@@ -1156,6 +1187,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     onChannelUpdated: (topicId) => channelUpdated(topicId),
     silentHandledForOwner,
     onTurnIdle: (topicId) => { void wake(topicId); },
+    onTurnSettled(live, outcome, settled) {
+      read(live.memberId, settled);
+      const through = scanned.get(live);
+      if (outcome === 'completed' && live.dispatchedAt !== undefined && through !== undefined) setCursor(live.topicId, live.memberId, through);
+      if (live.origin !== 'host' || live.followUpOf) return;
+      const pair = key(live.topicId, live.memberId);
+      const failed = stalled.get(pair) ?? new Set<string>();
+      for (const id of live.delivered) failed.delete(id);
+      if (outcome !== 'completed') for (const id of live.unclaimed) failed.add(id);
+      if (failed.size) stalled.set(pair, failed);
+      else stalled.delete(pair);
+    },
     isHeld: () => held,
     canAcceptSelfTurn: (topicId, memberId) => canWake(topicId) && !held && !interrupted.has(key(topicId, memberId)),
     canFollowUp: (topicId, memberId) => !held && canWake(topicId) && usable(memberId) && worksIn(topicId)(memberId),
@@ -1163,6 +1206,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const start = (interruptedTurns: { turn: TurnRecord }[]) => {
+    const outstanding = db.prepare(`SELECT topic_id, member_id, json_group_array(message_id) AS ids
+      FROM a2a_addressed WHERE read_at IS NULL GROUP BY topic_id, member_id`);
+    for (const row of outstanding.all() as { topic_id: string; member_id: string; ids: string }[]) {
+      if (isPerson(row.member_id)) continue;
+      const failed = kernel.failedInputs(row.topic_id, row.member_id, new Set(JSON.parse(row.ids)));
+      if (failed.size) stalled.set(key(row.topic_id, row.member_id), failed);
+    }
     for (const { turn } of interruptedTurns) {
       const pair = key(turn.topicId, turn.memberId);
       if (!interrupted.has(pair)) interrupted.set(pair, { turn });
@@ -1323,8 +1373,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   },
   unread: (topicId) => everyone().flatMap((m) => {
     const live = kernel.liveSlot(topicId, m.id);
-      const postponed = live ? kernel.deferredOf(live) : undefined;
-    return waiting(topicId, m.id).map((message) => ({
+    const postponed = live ? kernel.deferredOf(live) : undefined;
+    return awaitingDelivery(topicId, m.id).filter(({ id }) => !live?.unclaimed.includes(id)).map((message) => ({
       messageId: message.id, memberId: m.id, from: message.from, ...(postponed?.has(message.id) ? { deferred: true } : {}),
     }));
   }),
@@ -1364,9 +1414,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   async readNow(topicId, memberId) {
     if (topics.isArchived(topicId)) throw new HttpError(409, '主题已归档');
     if (!worksIn(topicId)(memberId)) throw new HttpError(409, '这个成员不在这个主题的成员名单里');
-    if (kernel.liveSlot(topicId, memberId)) {
-      await kernel.stop(topicId, memberId);
-      if (!(await kernel.whenIdle(topicId, memberId, 10_000))) await kernel.stop(topicId, memberId, { force: true });
+    const pair = key(topicId, memberId);
+    if (readingNow.has(pair)) return;
+    readingNow.add(pair);
+    try {
+      if (kernel.liveSlot(topicId, memberId)) {
+        await kernel.stop(topicId, memberId);
+        if (!(await kernel.whenIdle(topicId, memberId, 10_000))) await kernel.stop(topicId, memberId, { force: true });
+      }
+      stalled.delete(pair);
+    } finally {
+      readingNow.delete(pair);
     }
     await wake(topicId);
   },
@@ -1408,7 +1466,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       const ids = messageId === undefined ? waiting(topicId, memberId).map((m) => m.id)
         : typeof messageId === 'string' ? [messageId] : messageId;
       taken = read(memberId, ids);
-      if (messageId === undefined) setCursor(topicId, memberId, messages.lastSeq(topicId));
+      if (messageId === undefined && isPerson(memberId)) setCursor(topicId, memberId, messages.lastSeq(topicId));
       if (live) {
         const visibility = kernel.visibilityOf(live);
         const sameFloor: string[] = [];
@@ -1418,7 +1476,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
           if (floorOf(m) === live.thread) sameFloor.push(id);
           else kernel.recordOutsideRead(live, id);
         }
-        alsoRead(live, sameFloor);
+        handTo(live, sameFloor);
       }
     });
     channelUpdated(topicId, silentHandledForOwner(taken));
@@ -1448,24 +1506,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     if (!ids.length) throw new Error('至少传一条要延后的消息编号');
     for (const id of ids) {
       if (id === live.replyTo) throw new Error(`${id} 是唤醒本轮的触发消息，不能延后；请先完成本轮处理`);
-      if (!live.read.includes(id) && !kernel.deferredOf(live).has(id)) throw new Error(`本轮未读到这条消息，不能延后：${id}`);
+      if (!live.delivered.includes(id) || kernel.hasIndependentClaim(live, id)) throw new Error(`本轮未读到这条消息，不能延后：${id}`);
     }
-    const toDefer = ids.filter((id) => live.read.includes(id));
-    if (toDefer.length) {
-      const markUnread = db.prepare('UPDATE a2a_addressed SET read_at = NULL WHERE topic_id = ? AND message_id = ? AND member_id = ?');
-      const insertRow = db.prepare('INSERT OR REPLACE INTO a2a_addressed (topic_id, message_id, member_id, seq, read_at) VALUES (?, ?, ?, ?, NULL)');
-      store.tx(() => {
-        for (const id of toDefer) {
-          if (markUnread.run(topicId, id, memberId).changes === 0) {
-            insertRow.run(topicId, id, memberId, messages.stored(id)?.seq ?? 0);
-          }
-        }
-        kernel.setReplyRead(live, live.read.filter((id) => !toDefer.includes(id)));
-      });
-      for (const id of toDefer) kernel.recordDeferred(live, id);
-      channelUpdated(topicId);
-    }
-    return { deferred: ids, remaining: live.read.length };
+    // Delivery never settled them, so nothing is written: they stay waiting and are not appended again this turn.
+    for (const id of ids) if (live.unclaimed.includes(id)) kernel.recordDeferred(live, id);
+    channelUpdated(topicId);
+    return { deferred: ids, remaining: live.unclaimed.length };
   },
   };
 

@@ -435,7 +435,7 @@ export function toolsPlugin(home: Home): Plugin {
           const head = messages.forMember(member.id).get(thread);
           const excerpt = head && messageGist(head).replace(/\s+/g, ' ').trim().slice(0, 60);
           const floor = excerpt ? `「${excerpt}」那一楼（${thread}）` : `${thread} 那一楼`;
-          const remaining = a2a.live(here).find((turn) => turn.memberId === member.id)?.read.length;
+          const remaining = a2a.live(here).find((turn) => turn.memberId === member.id)?.unclaimed.length;
           return `已发到${floor}，消息 ${id}${calls(sent)}。` +
             (read.length ? `已认领 ${read[0]}。` : '') +
             (remaining === undefined ? '' : `本轮剩余未认领消息 ${remaining} 条。`) +
@@ -496,7 +496,7 @@ export function toolsPlugin(home: Home): Plugin {
       }));
       core({
         name: 'defer_message',
-        description: '把本轮附带或中途追加进来、但与当前话题无关的消息标为「已读，等本轮结束后再处理」。宿主会把它们从本轮回复的已读列表中移出，当前回合结束后再按正常流程为你开新回合、在各自的原楼里处理。本轮的触发消息本身不能延后。',
+        description: '把本轮收到且尚未认领的消息留到后续回合处理。本轮默认回复不会结清它们。触发本轮的第一条消息不能延后。',
         input: object({
           ids: { type: 'array', items: { type: 'string' }, description: '要延后到本轮结束后处理的消息编号（msg_…）' },
         }, ['ids']),

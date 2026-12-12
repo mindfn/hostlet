@@ -94,7 +94,13 @@ export default function gatherPlugin(): Plugin {
           finish.run('unavailable', null, group.source, target.member);
           return;
         }
-        if (!turn || target.deferred || turn.interrupted || turn.status === 'running' || activeRetry(group, turn)) return;
+        if (!turn || target.deferred || turn.status === 'running') return;
+        // A reply on disk that exactly claimed the source stands, whatever else the same attempt did afterwards.
+        if (target.claim) {
+          finish.run('replied', target.claim, group.source, target.member);
+          return;
+        }
+        if (turn.interrupted || activeRetry(group, turn)) return;
         if (turn.status === 'completed') {
           const published = messages.stored(turn.replyId);
           const result = target.claim ?? (published?.seq != null && publicOutput(turn) ? published.id : null);
@@ -191,16 +197,17 @@ export default function gatherPlugin(): Plugin {
       ctx.on('turn.started', ({ turn }) => {
         if (turn.followUpOf) return;
         for (const target of forMember(turn.topicId, turn.memberId)) {
-          if (turn.messageId === target.reply || turn.read.includes(target.source)) rememberAttempt(target, turn.turnId, turn.messageId);
+          if (turn.messageId === target.reply || turn.delivered.includes(target.source)) rememberAttempt(target, turn.turnId, turn.messageId);
         }
       });
       ctx.on('turn.ended', ({ turn }) => {
         if (!turn.followUpOf) {
-          const sources = evidence(turn)?.read ?? [];
+          const sources = evidence(turn)?.delivered ?? [];
           const remaining = unread(turn.topicId, turn.memberId);
           for (const target of forMember(turn.topicId, turn.memberId)) {
             if (target.turn !== turn.id && !sources.includes(target.source)) continue;
-            rememberAttempt(target, turn.id, turn.replyId, remaining.has(target.source));
+            // A completed attempt that left the source waiting deferred it; a failed one is settled by recovery or gives up.
+            rememberAttempt(target, turn.id, turn.replyId, turn.status === 'completed' && remaining.has(target.source));
           }
         }
         // Recovery claims the attempt and any reserved cleanup opens before this check runs.
@@ -228,10 +235,10 @@ export default function gatherPlugin(): Plugin {
             if (target.state !== 'pending') continue;
             // A committed attempt can precede the last process's turn.ended listener.
             const turn = a2a.turns(group.topic, { memberId: target.member, summary: true, limit: -1 })
-              .find((turn) => !turn.followUpOf && (turn.id === target.turn || evidence(turn)?.read.includes(group.source)));
+              .find((turn) => !turn.followUpOf && (turn.id === target.turn || evidence(turn)?.delivered.includes(group.source)));
             if (!turn) continue;
             const wasDeferred = turn.id === target.turn && target.deferred === 1;
-            rememberAttempt(target, turn.id, turn.replyId, wasDeferred || unread(group.topic, target.member).has(group.source));
+            rememberAttempt(target, turn.id, turn.replyId, wasDeferred || (turn.status === 'completed' && unread(group.topic, target.member).has(group.source)));
           }
           schedule(group.topic);
         }

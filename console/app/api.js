@@ -1123,7 +1123,7 @@ function hlConnect() {
         t.queuedRetries = hlQueuedRetries(s.queuedRetries, t.live);
         s.live.forEach(function (turn) {
           const live = t.live[turn.messageId];
-          if (live && live.turnId === turn.turnId) live.read = turn.read;
+          if (live && live.turnId === turn.turnId) { live.delivered = turn.delivered; live.read = turn.read; live.unclaimed = turn.unclaimed; }
         });
         hlStreamMarkDirty();
         render(true);

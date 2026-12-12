@@ -813,14 +813,16 @@ test('stopping a turn during preparation keeps the instance from the previous tu
 test('read now: the running turn is interrupted and the member reads everything that waits for it', async () => {
   const t = await testHost();
   const { p, topic, idle } = setup(t);
-  t.say(topic.id, `${mention('pat')} first\n!slow 80`);
+  const start = t.say(topic.id, `${mention('pat')} first\n!slow 80`).message;
   await until(() => t.a2a.live(topic.id).length === 1, 'turn to start');
   t.say(topic.id, `${mention('pat')} second`);
   t.say(topic.id, `${mention('pat')} third`);
   await t.a2a.readNow(topic.id, p.id);
   await until(idle, 'all turns to end');
   const lines = t.history(topic.id);
-  assert.equal(lines.length, 5, 'three messages, the interrupted reply, and one reply that covers the two that waited');
+  assert.equal(lines.length, 5, 'the canceled input and two waiting inputs are handed over together');
+  assert.deepEqual(t.a2a.turns(topic.id)[0]!.trace?.delivered[0], start.id);
+  assert.equal(t.a2a.pending({ topicId: topic.id }).length, 0);
   assert.match(lines[3]!, /^pat\(canceled\)/);
   assert.match(lines[4]!, /^pat: /);
   await t.close();
@@ -889,7 +891,7 @@ test('a reply that fails does not address a member who left the topic list', asy
   assert.throws(() => cards.answer(pending!.id, 'owner', { ask: 'a1', rev: 1, picked: ['yes'] }), { status: 409 });
   await until(idle, 'Pat to fail');
   const reply = t.messages.page(topic.id).find((m) => m.replyTo === message.id)!;
-  assert.deepEqual([reply.status, reply.to, reply.read], ['failed', [], [message.id]]);
+  assert.deepEqual([reply.status, reply.to, reply.read], ['failed', [], []]);
   assert.equal(t.a2a.turns(topic.id, { memberId: a.id }).length, 0);
   await t.close();
 });
@@ -1348,7 +1350,12 @@ test('a turn says which messages it read, while it runs and on its reply once it
   const second = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '@ann second', replyTo: first.id }).message;
   await until(() => t.a2a.unread(topic.id).length === 0, 'second input to be read within the running turn');
   assert.deepEqual(t.a2a.live(topic.id)[0]!.read, [first.id, second.id], 'what joins the turn is read by it');
-  const appendedInput = t.a2a.turns(topic.id)[0]!.inputText;
+  const active = t.a2a.turns(topic.id)[0]!;
+  assert.deepEqual(active.trace?.delivered, [first.id, second.id]);
+  assert.deepEqual(active.trace?.read, []);
+  assert.deepEqual(t.messages.get(active.replyId)!.read, []);
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: a.id }).map(({ messageId }) => messageId), [first.id, second.id]);
+  const appendedInput = active.inputText;
   assert.ok(appendedInput.includes(second.id), 'and is handed over with its id, to be answered by itself');
   assert.match(appendedInput, /@ann second/);
   await until(idle, 'turn to end');

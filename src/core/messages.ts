@@ -110,13 +110,11 @@ export interface Messages extends MessageReader {
   /** Messages containing a matching structured part, oldest first. Includes replies being processed. */
   withPart(filter: { type: Part['type']; state?: string; topicId?: string }): Message[];
   /** Open the bubble a turn will fill. */
-  openReply(input: Pick<Message, 'visibility'> & { topicId: string; memberId: string; turnId: string; replyTo?: string; thread?: string; read?: string[] }): Message;
+  openReply(input: Pick<Message, 'visibility'> & { topicId: string; memberId: string; turnId: string; replyTo?: string; thread?: string }): Message;
   /** Start a new attempt on a positioned reply, keeping its existing content and address. */
   reopenReply(id: string, turnId: string): Message;
   /** Save the accumulated reply at an output boundary without publishing a message revision. */
   checkpointReply(id: string, parts: Part[], steps?: StepSummary): void;
-  /** Keep the open reply's read list across a host stop. */
-  setReplyRead(id: string, read: string[]): void;
   /** Close a reply: store what was produced and give it its position. */
   closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
   /** Remove an unfinished reply that never had a channel position. */
@@ -823,11 +821,11 @@ export const messagesPlugin: Plugin = {
           return rows.map(read);
         });
       },
-      openReply({ topicId, memberId, turnId, visibility, replyTo, thread, read = [] }) {
+      openReply({ topicId, memberId, turnId, visibility, replyTo, thread }) {
         const id = newId('msg');
         db.prepare(`INSERT INTO messages (id, topic_id, from_kind, from_id, to_members, reply_to, thread, content, status, turn_id, read_ids, created_at)
           VALUES (?, ?, 'member', ?, ?, ?, ?, '', 'processing', ?, ?, ?)`)
-          .run(id, topicId, memberId, pack([], visibility), replyTo ?? null, thread ?? null, turnId, JSON.stringify(read), Date.now());
+          .run(id, topicId, memberId, pack([], visibility), replyTo ?? null, thread ?? null, turnId, '[]', Date.now());
         recordMessageTurn(id, topicId, turnId, 0);
         return stored(id)!;
       },
@@ -841,9 +839,6 @@ export const messagesPlugin: Plugin = {
       checkpointReply(id, parts, steps) {
         const packed = packParts(parts, steps);
         saveReplyParts.run(packed.parts, packed.steps, id);
-      },
-      setReplyRead(id, read) {
-        db.prepare("UPDATE messages SET read_ids = ? WHERE id = ? AND status = 'processing'").run(JSON.stringify(read), id);
       },
       closeReply(id, { content, parts, steps, status, to, reason, read = [] }, settle) {
         const open = stored(id);

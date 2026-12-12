@@ -31,8 +31,12 @@ export interface LiveTurn {
   seq?: number;
   /** Number of parts that were already in the reply before this attempt. */
   priorParts?: number;
-  /** The messages read by this turn that its default reply still accounts for. */
+  /** Every addressed message handed to this turn, at its start or by an accepted append. Only grows. */
+  delivered: string[];
+  /** Delivered messages at the default reply's position that its successful end settles: not claimed or deferred. */
   read: string[];
+  /** Delivered messages not yet claimed by an exact reply and not deferred, on any floor. */
+  unclaimed: string[];
   dispatchedAt?: number;
   model?: string;
   usage?: Usage;
@@ -43,8 +47,10 @@ export interface LiveTurn {
 
 export interface TurnTrace {
   parts: Part[];
-  /** All input sources, including reads later accounted for by a separate post. */
+  /** What this attempt actually settled: its successful default reply and its exact independent replies. */
   read: string[];
+  /** Every addressed message handed to this attempt, settled or not. */
+  delivered: string[];
 }
 
 export type DeliveredFloor = { floor: string; seq: number };
@@ -52,11 +58,12 @@ export type TurnPreview = { content: string; steps: StepSummary };
 export type PriorBaseline = { parts: number; steps?: StepSummary };
 export type SavedTurnMeta = {
   read: string[];
+  delivered: string[];
   preview?: TurnPreview;
   failure?: TurnFailure;
   retryAt?: number;
   modelMismatch?: string;
-  delivered?: DeliveredFloor;
+  floor?: DeliveredFloor;
   cutoff?: number;
   prior?: PriorBaseline;
   followUpOf?: string;
@@ -141,10 +148,13 @@ export type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: Queued
 export type PriorAttempt = { turn: TurnRecord; reply: Message };
 export type PreparedInput = { text: string; attachmentPaths?: string[]; cutoff?: number };
 export type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
-  turnId?: string; client?: string; read?: () => string[]; previous?: PriorAttempt; followUpOf?: string;
+  turnId?: string; client?: string; previous?: PriorAttempt; followUpOf?: string;
+  /** Runs inside the opening transaction: what this attempt is handed, and which of it its default reply settles. */
+  inputs?: () => TurnInputs;
   /** Runs inside the opening transaction so delivery can clear the retried row in the same commit. */
   onOpened?: () => void;
 };
+export type TurnInputs = { delivered: string[]; read: string[] };
 export type InterruptedTurn = Pick<TurnRecord, 'id' | 'topicId' | 'memberId'>;
 export type RecoveryNotice = { from: Sender; content: string };
 
@@ -205,9 +215,9 @@ export interface A2A extends HandoffConsumer {
   worksIn(topicId: string, memberId: string): boolean;
   /** Most recent people-to-agent conversations, then other published repliers. */
   recentContacts(topicId: string): Iterable<string>;
-  /** Who has not yet read what was addressed to them. There is no queue: a message is in the channel, read or unread. */
+  /** Waiting for delivery, including deferred items, excluding live inputs and failed/canceled attempts awaiting retry. */
   unread(topicId: string): Unread[];
-  /** All visible messages from others since this member's read position. */
+  /** Channel browsing counts since the viewer's cursor, independent of addressed receipts. */
   unreadCount(topicId: string, memberId: string): number;
   unreadCounts(memberId: string): Map<string, number>;
   live(topicId: string): LiveTurn[];
@@ -219,7 +229,7 @@ export interface A2A extends HandoffConsumer {
   lastModel(memberId: string): { model: string; turnId: string; at: number } | null;
   /** The actual model reported for one turn, if any. */
   turnModel(turnId: string): string | null;
-  /** Unread delivery receipts, including those for a member who cannot currently be woken. */
+  /** All unsettled addressed receipts, including in-flight, failed, canceled and currently ineligible inputs. */
   pending(filter: { topicId?: string; memberId?: string }): Pick<Unread, 'messageId' | 'memberId'>[];
   /** Keep the returned message IDs unread until they are eligible for automatic turn delivery. */
   registerWakeGate(gate: WakeGate): () => void;
@@ -359,7 +369,6 @@ export const configuredModel = Symbol('configured model');
 export const replyVisibility = Symbol('reply visibility');
 export const priorReply = Symbol('prior reply');
 export const revisedReply = Symbol('revised reply');
-export const sources = Symbol('input sources');
 export const deferred = Symbol('deferred messages');
 export const deliveredFloor = Symbol('delivered floor seq');
 export const activityCutoff = Symbol('activity scan cutoff');
@@ -373,7 +382,6 @@ export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
   [replyVisibility]: Message['visibility'];
   [priorReply]?: Message;
   [revisedReply]?: true;
-  [sources]: Set<string>;
   [deferred]: Set<string>;
   [deliveredFloor]?: DeliveredFloor;
   [activityCutoff]?: number;
@@ -406,6 +414,11 @@ export interface TurnKernelHooks {
   onChannelUpdated(topicId: string): void;
   silentHandledForOwner(read: readonly string[]): string[];
   onTurnIdle(topicId: string): void;
+  /**
+   * Runs inside the closing transaction, before `turn.ended`: write what the attempt settled. `settled` is the
+   * default reply's share on success and empty otherwise; exact independent replies settled when they were posted.
+   */
+  onTurnSettled(live: RunningTurn, outcome: 'completed' | 'failed' | 'canceled', settled: readonly string[]): void;
   isHeld(): boolean;
   canAcceptSelfTurn(topicId: string, memberId: string): boolean;
   canFollowUp(topicId: string, memberId: string): boolean;

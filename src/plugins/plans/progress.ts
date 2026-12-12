@@ -334,7 +334,7 @@ export function planProgress(
       signals: { ...signals, activity: { kind: 'advancing', reason } },
     });
     const readsPlan = (turn: ReturnType<typeof a2a.live>[number], inScope = related) =>
-      inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.read.some(inScope);
+      inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.delivered.some(inScope);
     if (plan.waiting) {
       const waiting = plan.waiting;
       const request = waitRequest(plan);
@@ -460,7 +460,7 @@ export function planProgress(
     }
     if (inferred) {
       const { memberId, messageId } = inferred;
-      if (facts.live.some((turn) => turn.memberId === memberId && (readsPlan(turn) || turn.replyTo === messageId || turn.read.includes(messageId)))) return advancing('turn');
+      if (facts.live.some((turn) => turn.memberId === memberId && (readsPlan(turn) || turn.replyTo === messageId || turn.delivered.includes(messageId)))) return advancing('turn');
       if (facts.unread.some((item) => item.memberId === memberId && (related(item.messageId) || item.messageId === messageId))) {
         const queued = pending(inferred.since);
         if (queued) return queued;

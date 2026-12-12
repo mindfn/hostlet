@@ -177,7 +177,11 @@ test('before dispatch, retry replays all the original read messages in order', a
   assert.equal(failed!.dispatchedAt, null);
   assert.equal(failed!.sessionId, null);
   assert.equal(t.instances.session(topic.id, ann.id), undefined);
-  assert.deepEqual(t.messages.get(failed!.replyId)!.read, [one.id, two.id]);
+  assert.deepEqual(t.messages.get(failed!.replyId)!.read, []);
+  assert.deepEqual(failed!.trace?.delivered, [one.id, two.id]);
+  assert.deepEqual(failed!.trace?.read, []);
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).map(({ messageId }) => messageId), [one.id, two.id]);
+  assert.deepEqual(t.a2a.unread(topic.id), []);
   assert.equal(t.a2a.retry(topic.id, failed!.replyId, failed!.id).mode, 'replay');
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the replay to finish');
   const [replayed] = t.a2a.turns(topic.id);
@@ -204,7 +208,8 @@ test('after sealing a session, retry replays the original request into a new one
   assert.ok(retried!.dispatchedAt);
   assert.notEqual(retried!.sessionId, failed!.sessionId);
   assert.match(retried!.inputText, /\[你所在的主题\][\s\S]*\n---\n\n\[系统\] 上一轮未能完成[\s\S]*REPEAT THIS REQUEST/);
-  assert.deepEqual(t.messages.get(retried!.replyId)!.read, [message.id]);
+  assert.deepEqual(t.messages.get(retried!.replyId)!.read, []);
+  assert.deepEqual(retried!.trace?.delivered, [message.id]);
   assert.equal(retried!.replyId, failed!.replyId);
   assert.deepEqual(t.messages.page(topic.id).map((m) => m.id), [message.id, failed!.replyId]);
   const reply = t.messages.get(retried!.replyId)!;
@@ -303,7 +308,7 @@ test('the last native message, the turn outcome and legacy text presentation dec
     const saved = t.messages.page(topic.id).at(-1)!;
     assert.equal(saved.status, outcome, title);
     assert.equal(saved.content, expected, title);
-    assert.deepEqual(saved.read, [input.id], title);
+    assert.deepEqual(saved.read, outcome === 'completed' ? [input.id] : [], title);
     const traceParts = t.a2a.turns(topic.id)[0]?.trace?.parts ?? [];
     assert.deepEqual(traceParts.filter((part) => part.type !== 'thinking' && part.type !== 'tool'), saved.parts, title);
     if (split) assert.deepEqual(saved.steps, { count: 1, tools: 0, failed: 0 }, title);
@@ -552,13 +557,13 @@ test('queued retries are removed when their reply, topic or member becomes ineli
   }
 });
 
-test('replay includes inputs whose read receipt was claimed by an independent reply', async () => {
+test('replay omits inputs settled by an independent reply before a failure', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'replay a claimed input' });
   t.a2a.hold(true);
-  const first = t.say(topic.id, `${mention('ann')} ORIGINAL FIRST\n!ask\n!say output\n!fail`).message;
-  const second = t.say(topic.id, `${mention('ann')} ORIGINAL SECOND`).message;
+  const first = t.say(topic.id, `${mention('ann')} ORIGINAL FIRST`).message;
+  const second = t.say(topic.id, `${mention('ann')} ORIGINAL SECOND\n!ask\n!say output\n!fail`).message;
   t.config.set('settings', 'a2a.autoAllow', false);
   t.a2a.hold(false);
   const cards = t.host.runtime.get('cards');
@@ -567,22 +572,25 @@ test('replay includes inputs whose read receipt was claimed by an independent re
   const independent = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: ann.id }, content: 'independent reply', replyTo: first.id }).message;
   cards.answer(live.messageId, owner.id, { ask: 'a1', rev: 0, picked: ['yes'] });
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'failed', 'first attempt fails');
-  assert.deepEqual(t.messages.get(live.messageId)!.read, [second.id]);
+  assert.deepEqual(t.messages.get(live.messageId)!.read, []);
   assert.deepEqual(t.messages.get(independent.id)!.read, [first.id]);
-  assert.deepEqual(t.a2a.turns(topic.id)[0]!.trace?.read, [first.id, second.id]);
+  assert.deepEqual(t.a2a.turns(topic.id)[0]!.trace?.read, [first.id]);
+  assert.deepEqual(t.a2a.turns(topic.id)[0]!.trace?.delivered, [first.id, second.id]);
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).map(({ messageId }) => messageId), [second.id]);
 
   await t.instances.seal(topic.id, ann.id);
   assert.equal(t.a2a.retry(topic.id, live.messageId, live.turnId).mode, 'replay');
   await until(() => cards.pending({ topicId: topic.id }).length === 1, 'permission for the replay');
   const [replay] = t.a2a.turns(topic.id);
-  assert.match(replay!.inputText, /ORIGINAL FIRST[\s\S]*ORIGINAL SECOND/);
+  assert.match(replay!.inputText, /ORIGINAL SECOND/);
+  assert.deepEqual(replay!.trace?.delivered, [second.id]);
   const permission = t.messages.get(live.messageId)!.parts.findLast((part) => part.type === 'card');
   assert.ok(permission?.type === 'card' && permission.rev > 0);
   assert.throws(() => cards.answer(live.messageId, owner.id, { ask: 'a1', rev: 0, picked: ['yes'] }));
   cards.answer(live.messageId, owner.id, { ask: 'a1', rev: permission.rev, picked: ['yes'] });
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'failed', 'replay fails too');
-  assert.deepEqual(t.messages.get(live.messageId)!.read, [second.id]);
-  assert.deepEqual(t.a2a.turns(topic.id).map((turn) => turn.trace?.read), [[first.id, second.id], [first.id, second.id]]);
+  assert.deepEqual(t.messages.get(live.messageId)!.read, []);
+  assert.deepEqual(t.a2a.turns(topic.id).map((turn) => turn.trace?.read), [[], [first.id]]);
   assert.deepEqual(t.messages.page(topic.id).filter((m) => m.from.id === ann.id).map((m) => m.id), [independent.id, live.messageId]);
   await t.close();
 });
@@ -955,7 +963,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
     const cards = host.runtime.get('cards');
     await wait(() => cards.pending({ topicId: after }).length === 1);
     cards.answer(live.messageId, 'owner', { ask: 'a1', rev: 0, picked: ['yes'] });
-    await wait(() => messages.get(live.messageId)?.read.includes(appended.id));
+    await wait(() => a2a.live(after)[0]?.delivered.includes(appended.id));
     const { readTurnTrace } = await import('./src/core/turn-traces.ts');
     const checkpoint = () => readTurnTrace(topics.get(after).dir, live.turnId) ?? [];
     const delta = (text) => host.runtime.emit('instance.event', {
@@ -1048,7 +1056,8 @@ test('an unexpected host exit resumes turns in place with their saved output and
       assert.equal(reply.parts.filter((part) => part.type === 'card' && part.state === 'answered').length, 1);
       assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.parts, reply.parts);
     }
-    assert.deepEqual(reply.read, reads[index]);
+    assert.deepEqual(reply.read, []);
+    assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.delivered, reads[index]);
     assert.equal(t.a2a.turns(topicId)[0]!.dispatchedAt !== null, index === 1);
   }
   const [interruptedRetry, firstAttempt] = t.a2a.turns(retrying);
