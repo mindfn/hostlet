@@ -6,15 +6,22 @@ import type { Caller, Card, Ctx, Home, Message, PreparedOp, Sender } from 'hostl
 export type ConsentStep = { op: string; args: unknown; targets?: string[]; subjects?: string[]; grant?: string | null };
 type Requester = Caller & { member: NonNullable<Caller['member']> };
 
-/** What the host itself saw the owner say: only a person's own console request records one. */
+/** What the host itself saw the owner say: a person's own console request, or the owner's own channel. */
 interface OwnerSaid {
   at: number;
   topicId: string;
-  /** The message the owner replied to directly, as sent. */
+  /** The message the owner replied to directly, as sent; for an unquoted channel reply, the one card it could answer. */
   answered?: string;
+  /** The owner's channel (a plugin member id), the binding it came through, its event id and the platform time. */
+  via?: string;
+  binding?: string;
+  event?: string;
+  platformAt?: number;
 }
 interface State {
   said: Record<string, OwnerSaid>;
+  /** The latest binding each owner channel has said words under: words under an earlier one no longer count. */
+  bindings?: Record<string, string>;
 }
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
@@ -40,10 +47,24 @@ export function consent(ctx: Ctx, home: Home, sender: Sender) {
     for (const [id, one] of Object.entries(state.said)) if (one.at < cutoff) delete state.said[id];
     if (!home.checkOnly) writeDocuments(home, [{ path: file, value: state }]);
   };
-  ctx.on('owner.said', ({ message, answered }) => {
-    state.said[message.id] = { at: message.createdAt, topicId: message.topicId, ...(answered ? { answered } : {}) };
+  ctx.on('owner.said', ({ message, answered, via, binding, event, at }) => {
+    // An unquoted short reply in the owner's private chat answers the one card waiting there when it arrives, if
+    // there is exactly one; otherwise it answers none. This is decided now, not when someone settles later.
+    const reply = answered ?? (via ? only(message) : undefined);
+    state.said[message.id] = {
+      at: message.createdAt, topicId: message.topicId, ...(reply ? { answered: reply } : {}),
+      ...(via ? { via } : {}), ...(binding ? { binding } : {}), ...(event ? { event } : {}), ...(at !== undefined ? { platformAt: at } : {}),
+    };
+    if (via && binding) state.bindings = { ...state.bindings, [via]: binding };
     save();
   });
+  const only = (message: Message) => {
+    const waiting = cards.pending({ topicId: message.topicId, from: sender }).filter((one) => {
+      const part = one.parts[0] as Card;
+      return part.rev === 0 && one.seq !== null && message.seq !== null && one.seq < message.seq;
+    });
+    return waiting.length === 1 ? waiting[0]!.id : undefined;
+  };
 
   const windowMs = () => Math.max(1, Number(config.get('settings', 'approval.consentWindow') ?? 30)) * 60_000;
   const ours = (id: string | undefined) => {
@@ -87,7 +108,8 @@ export function consent(ctx: Ctx, home: Home, sender: Sender) {
       if (!member) throw new HttpError(403, '由成员代为结算');
       const said = state.said[evidence];
       const message = messages.get(evidence);
-      if (!said || !message || message.from.id !== OWNER_ID) throw new HttpError(403, '这条消息不是宿主核实过的机主原话');
+      if (!said || !message || message.from.id !== (said.via ?? OWNER_ID)) throw new HttpError(403, '这条消息不是宿主核实过的机主原话');
+      if (said.via && said.binding !== state.bindings?.[said.via]) throw new HttpError(409, '这条原话来自已更换的渠道绑定，请机主在现在的会话里再确认一次');
       if (!visibleTo(message.visibility, member.id)) throw new HttpError(403, '这条机主原话你看不到');
       const card = ours(said.answered);
       if (!card) throw new HttpError(409, '这句原话不是直接回复某张审批卡的，凭原话只能结算机主直接回复的那张卡');

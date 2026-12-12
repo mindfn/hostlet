@@ -45,10 +45,21 @@ const demo: Plugin = {
   },
 };
 
+const channels: Record<string, import('../src/core/members.ts').PluginMember> = {};
+const im: Plugin = {
+  name: 'owner-im',
+  needs: ['members', 'a2a'],
+  start(ctx) {
+    const members = ctx.get('members');
+    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerChannel: true });
+    channels.group = members.register(ctx, { namespace: 'group', name: '群聊', handle: 'group-im' });
+  },
+};
+
 async function consentHost() {
   state.runs = [];
   state.version = 1;
-  const t = await testHost(undefined, [demo]);
+  const t = await testHost(undefined, [demo, im]);
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
   const topic = t.topics.create({ title: 't' });
@@ -231,4 +242,36 @@ test('members.save binds the member as it was: an unchanged member is updated, a
   t.members.save({ id: t.bob.id, options: { effort: 'newer' } });
   assert.match(await t.consent((await t.say('好', { replyTo: changed })).id), /对象已经变了/);
   assert.equal((t.members.get(t.bob.id)!.options as { effort?: string }).effort, 'newer');
+});
+
+test('the owner\'s own channel: marked words settle the card they reply to; unmarked words, other channels and old bindings do not', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const id = await t.ask('demo.flip', { what: 'a' });
+  const send = (content: string, extra: object = {}) => channels.mine!.send({ topicId: t.topic.id, content, targets: [], ...extra }).message.id;
+  assert.throws(() => channels.group!.send({ topicId: t.topic.id, content: '好', replyTo: id, targets: [], owner: true }), /机主本人渠道/);
+  assert.match(await t.consent(send('好', { replyTo: id })), /不是宿主核实过的机主原话/);
+  const old = send('好', { replyTo: id, owner: { binding: 'b1', event: 'e1', at: 123 } });
+  send('别的话', { owner: { binding: 'b2' } });
+  assert.match(await t.consent(old), /已更换的渠道绑定/);
+  const words = send('可以', { replyTo: id, owner: { binding: 'b2' } });
+  assert.match(await t.consent(words), /已按机主原话批准/);
+  assert.equal((await t.outcome(id)).ok, true);
+  assert.equal(t.card(id).answer?.evidence, words);
+  assert.deepEqual(state.runs, ['flip a']);
+});
+
+test('an unquoted short reply in the owner\'s chat answers the one card waiting when it arrives, and none when there are two', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const first = await t.ask('demo.flip', { what: 'a' });
+  const yes = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: true }).message.id;
+  // A second card asked after the words does not change what they answered.
+  const second = await t.ask('demo.flip', { what: 'b' });
+  const both = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: true }).message.id;
+  assert.match(await t.consent(yes), /已按机主原话批准/);
+  await t.outcome(first);
+  assert.match(await t.consent(both), /不是直接回复/);
+  assert.equal(t.card(second).state, 'pending');
+  assert.deepEqual(state.runs, ['flip a']);
 });
