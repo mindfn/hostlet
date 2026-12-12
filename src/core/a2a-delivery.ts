@@ -832,20 +832,22 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const liveScope = live ? kernel.visibilityOf(live) : undefined;
     const answered = returning?.source ?? (replyTo === undefined ? undefined
       : messages.forMember(from.id).get(replyTo)
-        ?? ((live?.delivered.includes(replyTo) || (live !== undefined && kernel.hasIndependentClaim(live, replyTo))) ? messages.stored(replyTo) : undefined));
+        ?? (!source && live && (live.delivered.includes(replyTo) || kernel.hasIndependentClaim(live, replyTo)) ? messages.stored(replyTo) : undefined));
     const hasCard = Boolean(parts?.some((part) => part.type === 'card'));
     const conversational = isConversationalSender(from);
     const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
-    if (replyTo !== undefined && answered?.topicId !== topicId) throw new Error(`这个主题里没有这条消息：${replyTo}`);
+    // The destination parent fixes placement. The floor root bounds both the message and its receipt.
+    const boundary = source && answered?.thread ? messages.storedRouting(answered.thread) : answered;
+    if (replyTo !== undefined && (answered?.topicId !== topicId || !boundary || (source && boundary.visibility === 'shadow'))) {
+      throw new Error(`这个主题里没有这条消息：${replyTo}`);
+    }
     const floor = !quote && answered ? answered.thread ?? answered.id : undefined;
     const citation: Part | undefined = quote && answered
       ? { type: 'reference', dir: 'in', address: address.message(topicId, answered.id), title: topic.title }
       : sameTopicSourceRef;
-    let visibility = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
-    const replyScope = plugin && Array.isArray(answered?.visibility) ? answered.visibility : undefined;
-    if (replyScope && requested !== undefined && requested !== 'shadow') {
-      visibility = replyScope.filter((id) => visibleTo(requested, id));
-    }
+    const audience = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
+    const replyScope = (source || plugin) && Array.isArray(boundary?.visibility) ? boundary.visibility : undefined;
+    const visibility = replyScope && audience !== 'shadow' ? replyScope.filter((id) => visibleTo(audience, id)) : audience;
     const person = sender?.kind === 'person';
     // Replies from an IM carry a parsed list, even when it is empty. A plugin can acknowledge a
     // delivery on the same floor by omitting the list.
@@ -857,11 +859,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const note = routingNote ?? (person && !to.length && given?.length !== 0 ? '没有可投递的成员。请先添加成员，或从 @ 菜单选择成员。' : undefined);
     // An unquoted message counts from the turn running in the topic the agent says it in.
     const relayDepth = agent || returning ? handOver(live, to, replyTo) : undefined;
-    const authority = relayDepth ? authorityFor(live, from.id, answered) : null;
+    const localReply = source ? undefined : answered;
+    const authority = relayDepth ? authorityFor(live, from.id, localReply) : null;
     if (relayDepth?.tooDeep) {
       const originThread = source ? fromThread ?? live?.thread : floor ?? live?.thread;
       const originMessage = input.sourceIds?.length === 1 ? input.sourceIds[0]
-        : source && fromThread && fromThread !== live?.thread ? fromThread : answered?.id ?? live?.replyTo ?? originThread;
+        : source && fromThread && fromThread !== live?.thread ? fromThread : localReply?.id ?? live?.replyTo ?? originThread;
       const id = handoffs.record({
         kind: source ? 'relay' : 'post', authority, from: from.id, sourceTopicId: source?.id ?? topicId,
         sourceMessageId: originMessage, sourceIds: input.sourceIds, sourceThread: originThread, topicId, thread: floor, replyTo, turnId: live?.turnId,

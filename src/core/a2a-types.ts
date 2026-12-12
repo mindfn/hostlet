@@ -201,7 +201,8 @@ export interface A2A extends HandoffConsumer {
    * The topic it was said from gets a brief receipt. `summary` supplies the words for that receipt. The receipt goes
    * on the floor `fromThread` heads there; without one, on the floor of the member's running turn, else the main line.
    *
-   * `replyTo`: the message this one answers. The reply joins that floor or starts a floor under that message.
+   * `replyTo`: a message visible to the sender in the destination topic. The reply joins its floor.
+   * On a hand-off, the root bounds the audience. Omit `replyTo` to start a new main-line message.
    * `quote` keeps a citation on the main line. `gather` asks for a single completion once all clients finish.
    *
    * `parts`: structured content such as a card or an external excerpt. Excerpts carry their own original text.

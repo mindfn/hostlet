@@ -356,8 +356,10 @@ export function blockedHandoffs(ctx: Ctx, ops: {
       const group = scopes.find(Array.isArray);
       const visibility = scopes.includes('shadow') ? 'shadow' : group?.filter((id) => scopes.every((scope) => visibleTo(scope, id))) ?? attempt.visibility;
       const input = { ...attempt, visibility };
+      // Two relays can answer different requests on one floor with the same text.
+      const destination = input.kind === 'relay' ? input.replyTo : input.thread;
       const id = 'handoff_' + digest([input.authority, input.kind, input.from, input.sourceTopicId, input.sourceMessageId,
-        input.sourceThread, input.topicId, input.thread, [...input.blocked].sort(), input.visibility, input.content]);
+        input.sourceThread, input.topicId, destination, [...input.blocked].sort(), input.visibility, input.content]);
       insert.run(id, input.sourceTopicId, input.topicId, JSON.stringify({ ...input, createdAt: Date.now() }), JSON.stringify(input.blocked));
       schedule();
       return id;

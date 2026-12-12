@@ -135,6 +135,30 @@ test('a forward uses the destination default or names in the new note and keeps 
   await t.close();
 });
 
+test('a targeted relay intersects the delivery audience with the destination root before picking recipients', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const cat = t.members.save({ name: 'Cat', handle: 'cat', adapter: 'echo' });
+  const source = t.topics.create({ title: 'From' });
+  const target = t.topics.create({ title: 'To', defaultMember: cat.id });
+  const head = t.messages.publish({ topicId: target.id, from: owner, content: 'limited', visibility: [ann.id, bob.id, owner.id] });
+  const child = t.messages.publish({ topicId: target.id, from: owner, content: 'child', replyTo: head.id });
+  const input = { from: { kind: 'member' as const, id: ann.id }, fromTopic: source.id, topicId: target.id,
+    replyTo: child.id, content: 'reply', visibility: [ann.id, bob.id, cat.id] };
+  assert.throws(() => t.a2a.send({ ...input, targets: [cat.id] }), /没有可见/);
+  assert.deepEqual([t.messages.lastSeq(source.id), t.messages.lastSeq(target.id)], [0, 2]);
+  const { message, targets } = t.a2a.send(input);
+  assert.deepEqual(targets, [ann.id], 'the default member is outside the destination floor');
+  assert.deepEqual(message.visibility, [ann.id, bob.id]);
+  const receipt = t.messages.forMember(bob.id).page(source.id)[0]!;
+  assert.deepEqual(receipt.visibility, message.visibility);
+  assert.equal(t.messages.forMember(cat.id).get(message.id), undefined);
+  assert.equal(t.messages.forMember(owner.id).get(receipt.id), undefined);
+});
+
 test('cross-topic hand-offs and forwards select an eligible default or sender and reject an empty delivery', async () => {
   const t = await testHost();
   t.a2a.hold(true);

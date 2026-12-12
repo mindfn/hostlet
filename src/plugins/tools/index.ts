@@ -447,11 +447,12 @@ export function toolsPlugin(home: Home): Plugin {
       });
       ctx.effect(entry.op({
         name: 'channel.relay',
-        about: '把工作发到对应主题，正文直接写任务和必要背景。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
+        about: '把工作发到对应主题，正文直接写任务和必要背景。开新任务时省略 replyTo。交回结果或继续已有讨论时，填目标主题里那条消息的编号。行首用 @名字 指定收件人，自己跨主题接手时单独一行写自己的 @handle，收到后直接办理，无需回复确认。普通交办和附原消息的转发未点名时，依次找目标主题默认成员、全局默认成员、能在目标主题接手的发送成员。无人可接会退回。完整正文保存在目标主题，当前主题留下回执。成员间投递计入接力深度（默认不限），发给人的消息不受此限制。',
         http: ['POST', '/api/topics/:topicId/relay'], agent: true, topic: 'fromTopic',
         tool: { server: 'hostlet', name: 'post_to_topic', plugin: 'tools', eager: true },
         input: object({
           topicId: { type: 'string', description: '发到哪个主题（主题编号 top_…，topic_tree 里有）' },
+          replyTo: { type: 'string', description: '要回复的目标主题消息编号（msg_…），须对发送者可见。省略时在目标主题主线开新楼' },
           fromTopic: { type: 'string', description: '投递的来源主题' },
           fromThread: { type: 'string', description: '回执落在来源主题的哪栋楼（楼主消息编号）。成员在回合里投递不用填，回执随本轮回复' },
           content: { type: 'string', description: '交接正文。转发原消息时可填写说明，行首 @ 可选收件人。说明留空或未点名时按跨主题默认规则投递。' },
@@ -459,7 +460,7 @@ export function toolsPlugin(home: Home): Plugin {
           summary: { type: 'string', description: '目标主题要处理的事，留在当前主题的回执中，最多保留 120 字，省略时取正文首句摘录' },
           outsideSource: { type: 'boolean', description: '要求目标在来源主题的子树以外。交接后会归档来源时填 true' },
         }, ['topicId', 'fromTopic', 'content']),
-        run({ topicId, fromTopic, fromThread, content, messageIds, summary, outsideSource }, caller) {
+        run({ topicId, replyTo, fromTopic, fromThread, content, messageIds, summary, outsideSource }, caller) {
           if (!topicId) throw new Error('要说发到哪个主题（topicId）');
           if (topicId === fromTopic) throw new Error('这就是你所在的主题：在这里发用 post_message，或直接写在回复里。');
           requireTopic(topics, fromTopic);
@@ -491,7 +492,7 @@ export function toolsPlugin(home: Home): Plugin {
             content = [content.trim(), ...forwarded].filter(Boolean).join('\n\n');
             summary ??= `转发 ${selected.length} 条消息`;
           }
-          const sent = a2a.send({ topicId, from: { kind: 'member', id: memberId }, content, targets, fromTopic, fromThread, summary, sourceIds: messageIds });
+          const sent = a2a.send({ topicId, from: { kind: 'member', id: memberId }, content, targets, replyTo, fromTopic, fromThread, summary, sourceIds: messageIds });
           return { ...sent, open: address.message(topicId, sent.message.id) };
         },
         approval: ({ topicId, summary }) => ({ title: '投递交接', target: topics.get(topicId)?.title ?? topicId, impact: summary }),

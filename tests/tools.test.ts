@@ -1348,6 +1348,7 @@ test('members are told how things are addressed, and are given the numbers an ad
     .find((part) => part.includes('平台说明'))!;
   const basePlatform = await platform();
   assert.match(basePlatform, /#chat-<主题编号>\/<消息编号>/, 'the rule is part of what every member is told');
+  assert.match(basePlatform, /post_to_topic.*新任务.*replyTo.*目标主题/);
   assert.match(basePlatform, /res:topic\/<主题编号>\/<路径>/);
   assert.match(basePlatform, /res:ref\/<引用编号>\/<路径>/);
   assert.match(basePlatform, /res:work\/<主题编号>\/<产物编号>/);
@@ -1457,6 +1458,7 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   const backlink = `chat-${here.id}/${receipt.id}`;
   assert.deepEqual(handed!.to, [ann.id]);
   assert.equal(handed!.content, 'build the thing');
+  assert.deepEqual([handed!.replyTo, handed!.thread], [null, null], 'a new task opens a root');
   assert.deepEqual(handed!.parts, [{ type: 'reference', dir: 'in', address: backlink, title: 'here' }]);
   assert.equal(referenceMark(handed!), ` ↙ [here](#${backlink})`);
   assert.match(t.history(there.id)[1]!, /^ann: Ann 收到：/);
@@ -1486,6 +1488,41 @@ test('post_to_topic hands the work over to another topic: naming nobody means th
   assert.equal(unlimited.isError, false, '0 disables the relay depth cap');
   t.a2a.stop(here.id, ann.id);
   await t.close();
+});
+
+test('post_to_topic replies to a destination child and keeps the two floor addresses independent', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const here = t.topics.create({ title: 'From' }), there = t.topics.create({ title: 'To' });
+  const client = await mcp(t, here.id, ann.id);
+  const owner = { kind: 'member' as const, id: 'owner' };
+  const origin = t.messages.publish({ topicId: here.id, from: owner, content: 'source floor' });
+  const head = t.messages.publish({ topicId: there.id, from: owner, content: 'existing floor' });
+  const question = t.messages.publish({ topicId: there.id, from: owner, content: 'where is the result?', replyTo: head.id });
+  const hidden = t.messages.publish({ topicId: there.id, from: owner, content: 'private', visibility: [owner.id] });
+  const deleted = t.messages.publish({ topicId: there.id, from: owner, content: 'removed' });
+  t.messages.remove(deleted.id, owner.id);
+  const post = (replyTo: string) => client.tool('hostlet', 'post_to_topic', {
+    topicId: there.id, replyTo, fromThread: origin.id, content: '@me result',
+  });
+  const before = () => [t.messages.lastSeq(here.id), t.messages.lastSeq(there.id), t.a2a.unread(there.id)];
+  const original = before();
+  for (const id of [origin.id, hidden.id, deleted.id, 'msg_missing']) {
+    const failed = await post(id);
+    assert.ok(failed.isError, failed.text);
+    assert.deepEqual(before(), original, 'a rejected reply leaves neither a receipt nor a delivery');
+  }
+  const sent = await post(question.id);
+  assert.equal(sent.isError, false, sent.text);
+  const receipt = t.messages.page(here.id).at(-1)!;
+  const reply = t.messages.page(there.id).at(-1)!;
+  assert.deepEqual([reply.replyTo, reply.thread], [question.id, head.id]);
+  assert.deepEqual([receipt.replyTo, receipt.thread], [origin.id, origin.id]);
+  assert.deepEqual(reply.parts, [{ type: 'reference', dir: 'in', address: `chat-${here.id}/${receipt.id}`, title: here.title }]);
+  assert.deepEqual(receipt.parts, [{ type: 'reference', dir: 'out', address: `chat-${there.id}/${reply.id}`,
+    title: there.title, recipients: [t.members.owner().name], summary: 'result' }]);
 });
 
 test('post_to_topic keeps a bounded one-line receipt in the source channel and the full content in the destination', async () => {
@@ -1894,9 +1931,13 @@ test('post_to_topic inside a running turn records an inline relay part on that r
   test.after(resume);
   const original = t.say(here.id, `${mention('ann')} 交给另一主题\n!tool\n!say NO_REPLY`).message;
   const live = t.a2a.live(here.id)[0]!;
-  const result = await client.tool('hostlet', 'post_to_topic', { topicId: there.id, content: '@me 已转达' });
+  const dest = t.messages.publish({ topicId: there.id, from: original.from, content: 'destination request' });
+  const post = (replyTo: string) => client.tool('hostlet', 'post_to_topic', { topicId: there.id, replyTo, content: '@me 已转达' });
+  assert.ok((await post(original.id)).isError);
+  assert.deepEqual(t.a2a.live(here.id)[0]!.parts, [], 'no inline receipt for a rejected reply');
+  const result = await post(dest.id);
   assert.equal(result.isError, false, result.text);
-  const delivered = t.messages.page(there.id)[0]!;
+  const delivered = t.messages.page(there.id).at(-1)!;
   const backlink = `chat-${here.id}/${live.messageId}`;
   assert.deepEqual(delivered.parts, [{ type: 'reference', dir: 'in', address: backlink, title: 'From' }]);
   assert.equal(referenceMark(delivered), ` ↙ [From](#${backlink})`);
@@ -1904,7 +1945,7 @@ test('post_to_topic inside a running turn records an inline relay part on that r
   assert.equal(t.messages.page(here.id).length, 1, 'no separate receipt message is published while the turn runs');
   const ref = { type: 'reference' as const, dir: 'out' as const, address: `chat-${there.id}/${delivered.id}`, title: 'To', recipients: [t.members.owner().name], summary: '已转达' };
   assert.deepEqual(t.a2a.live(here.id)[0]!.parts, [ref]);
-  assert.equal(delivered.thread, null);
+  assert.deepEqual([delivered.replyTo, delivered.thread], [dest.id, dest.id]);
   resume();
   await until(() => t.a2a.live(here.id).length === 0, 'hand-over turn to finish');
   const settled = t.messages.get(live.messageId)!;
@@ -1918,7 +1959,7 @@ test('post_to_topic inside a running turn records an inline relay part on that r
   assert.deepEqual(settled.steps, { count: 1, tools: 1, failed: 0 });
   assert.ok(t.a2a.turns(here.id)[0]!.trace?.parts.some((p) => p.type === 'tool' && p.name === 'echo.tool' && p.status === 'done'));
   assert.equal(t.messages.page(here.id).length, 2);
-  assert.deepEqual(t.messages.page(there.id), [delivered]);
+  assert.deepEqual(t.messages.page(there.id), [dest, delivered]);
   await t.close();
 });
 

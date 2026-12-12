@@ -53,6 +53,29 @@ test('a blocked floor reply records each audience and commits one workflow deliv
   assert.deepEqual(facts()[0]?.remaining, []);
 });
 
+test('blocked relays distinguish two destination replies without treating either as a source', async (ctx) => {
+  const t = await testHost(undefined, [workflow]);
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  t.config.set('settings', 'a2a.maxDepth', 1);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const source = t.topics.create({ title: 'Source' });
+  const topicId = t.topics.create({ title: 'Destination' }).id;
+  const head = t.messages.publish({ topicId, from: actor('owner'), content: 'requests' });
+  const requests = ['first', 'second'].map((content) => t.a2a.send({
+    topicId, from: actor(ann.id), replyTo: head.id, targets: [bob.id], content,
+  }).message.id);
+  for (const replyTo of [...requests, requests[0]!]) {
+    assert.throws(() => t.a2a.send({ fromTopic: source.id, topicId, replyTo, from: actor(bob.id),
+      targets: [ann.id], content: 'done' }), /接力深度/);
+  }
+  const facts = t.a2a.blockedHandoffs(source.id, bob.id);
+  assert.deepEqual(facts.map((h) => h.replyTo).sort(), requests.sort());
+  assert.ok(facts.every((h) => h.thread === head.id && !h.sourceMessageId && !h.authority));
+  assert.deepEqual([t.messages.lastSeq(source.id), t.messages.lastSeq(topicId)], [0, 3]);
+});
+
 test('explicit sends preserve the originating authority, restricted audience and actual handling', async (ctx) => {
   const t = await testHost(undefined, [workflow]);
   ctx.after(() => t.close());
