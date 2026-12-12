@@ -130,7 +130,7 @@ export interface Messages extends MessageReader {
   move(id: string, thread: string | null, by: string): Message;
   deletedIds(ids: Iterable<string>): Set<string>;
   /** Subset of `ids` in `topicId` that have any visible positioned reply (`reply_to`, `thread`, or `read_ids`), including failed/canceled replies. */
-  claimedIds(topicId: string, ids: readonly string[], scope: string | { memberId: string; visibility: Message['visibility'] }): Set<string>;
+  claimedIds(topicId: string, ids: readonly string[], viewerId: string): Set<string>;
   /** The latest published reply that accounts for this message on its `read` list. */
   readBy(id: string): Message | undefined;
   /** Context after `seq`, through `cutoff`, that `memberId` did not write. `floor` and `visibility` scope it; `latest` keeps only the last N matches. */
@@ -755,19 +755,9 @@ export const messagesPlugin: Plugin = {
         const rows = db.prepare('SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NOT NULL').all(JSON.stringify(list)) as { id: string }[];
         return new Set(rows.map((row) => row.id));
       },
-      claimedIds(topicId, ids, scope) {
-        if (!ids.length) return new Set();
-        const reader = typeof scope === 'string'
-          ? scope
-          : (scope.visibility === undefined || scope.visibility === 'all' ? null : scope.memberId);
-        const rows = claimedByIds.all(JSON.stringify(ids), topicId, reader) as { id: string; to_members: string }[];
-        const claimed = new Set<string>();
-        for (const row of rows) {
-          if (typeof scope === 'string' || visibleInTurn(routing(row.to_members).visibility, scope.memberId, scope.visibility)) {
-            claimed.add(row.id);
-          }
-        }
-        return claimed;
+      claimedIds(topicId, ids, viewerId) {
+        const rows = claimedByIds.all(JSON.stringify(ids), topicId, viewerId) as { id: string }[];
+        return new Set(rows.map(({ id }) => id));
       },
       readBy(id) {
         const message = stored(id);

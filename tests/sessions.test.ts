@@ -427,7 +427,9 @@ test('agy retries a startup diagnostic in the live session, while Kimi can reply
   assert.notEqual(replayed!.sessionId, lost!.sessionId);
   assert.equal(replayed!.replyId, lost!.replyId);
   assert.match(replayed!.inputText, /\[你所在的主题\][\s\S]*\n---\n\n\[系统\] 上一轮未能完成[\s\S]*LOST SESSION REQUEST/);
-  assert.deepEqual(t.messages.get(replayed!.replyId)!.read, [original.id]);
+  assert.deepEqual(replayed!.trace?.delivered, [original.id]);
+  assert.deepEqual(t.messages.get(replayed!.replyId)!.read, []);
+  assert.ok(t.a2a.pending({ topicId: one.id, memberId: agy.id }).some(({ messageId }) => messageId === original.id));
   assert.deepEqual(t.instances.sessionEnds(one.id).filter((end) => end.sessionId === lost!.sessionId).map((end) => end.reason), ['gone']);
   await t.close();
 });
@@ -907,9 +909,9 @@ test('a session made outside the host is taken into a topic: it remembers, and i
   assert.equal(outside.kept().terminal!.cwd, t.topics.get(topic.id)!.dir, 'it now works in the topic\'s folder');
   assert.equal(t.instances.opening(topic.id, dev.id), false);
 
-  t.say(topic.id, `${mention('dev')} and again`);
+  const followup = t.say(topic.id, `${mention('dev')} and again`).message;
   await until(() => outside.kept().terminal!.heard.length === 3, 'the second turn');
-  assert.equal(outside.kept().terminal!.heard[2], '@dev and again', 'told once: later turns carry only what is new');
+  assert.equal(outside.kept().terminal!.heard[2], `用户 在主线找你。（${followup.id}）\n\n@dev and again`, 'told once: later turns carry only what is new');
 
   // A pair's session is its own: not taken twice, not by another topic.
   assert.match(((await (await post('adopt', { memberId: dev.id, sessionId: 'terminal' })).json()) as { error: string }).error, /已经是这个会话/);

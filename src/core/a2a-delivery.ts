@@ -13,7 +13,7 @@ import { HttpError } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
-import { relayBrief, visibleTo, withDeletedRefs } from './messages.ts';
+import { relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, withExcerpts } from './parts.ts';
 import type { Member, Message, Part, Sender, SessionRefresh, Topic } from './types.ts';
 import { errorText, log, newId } from './util.ts';
@@ -170,7 +170,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   /** A running turn is handed these too; `read` are the ones its default reply takes. */
-  const handTo = (live: RunningTurn, ids: string[], read: readonly string[] = ids) => {
+  const handTo = (live: RunningTurn, ids: string[], read: readonly string[]) => {
     kernel.recordDelivered(live, ids, read, ids.map((id) => depthOf(id)));
   };
 
@@ -268,39 +268,53 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   /** A prompt assembled before a deletion may still be waiting for a hook or for the client to start. */
   const prepareInput = (init: Omit<TurnInit, 'addressed'>, addressed: Message[]) => {
     const ids = new Set(addressed.map((m) => m.id));
-    for (const m of [...init.messages, ...(init.recent ?? [])]) {
+    for (const m of init.messages) {
       ids.add(m.id);
       if (m.replyTo) ids.add(m.replyTo);
       if (m.thread) ids.add(m.thread);
     }
     if (init.reply?.thread) ids.add(init.reply.thread);
-    let version = -1, deletedCount = -1;
+    const peers = () => {
+      const running: NonNullable<TurnInit['running']> = [];
+      const allowed = (id: string) => {
+        const m = messages.stored(id);
+        return m && visibleInTurn(m.visibility, init.member.id, init.reply?.visibility);
+      };
+      for (const live of kernel.runningValues()) {
+        if (live.topicId !== init.topicId || live.memberId === init.member.id || live.stopping) continue;
+        if (live.origin === 'host' && live.dispatchedAt === undefined) continue;
+        if (!visibleInTurn(kernel.visibilityOf(live), init.member.id, init.reply?.visibility)) continue;
+        if ((live.thread && !allowed(live.thread)) || (live.replyTo && !allowed(live.replyTo))) continue;
+        running.push({ memberId: live.memberId, replyTo: live.replyTo });
+      }
+      return running;
+    };
+    let version = -1, roster = '';
     let input: PreparedInput | undefined;
     return async (refreshed?: SessionRefresh) => {
-      if (refreshed) {
-        version = -1;
-        deletedCount = -1;
-      }
-      while (version !== deletionVersion) {
+      if (refreshed) version = -1;
+      // A peer can finish while a hook is awaiting I/O or while the client starts.
+      for (;;) {
+        const running = peers();
+        const current = JSON.stringify(running);
+        if (version === deletionVersion && roster === current) return input;
         version = deletionVersion;
+        roster = current;
         const deleted = messages.deletedIds(ids);
-        if (deleted.size === deletedCount) continue;
-        deletedCount = deleted.size;
         const visible = (m: Message) => !deleted.has(m.id);
         const delivered = addressed.filter(visible);
         const trigger = delivered[0];
         if (!trigger && !init.note) {
           input = undefined;
-          break;
+          return;
         }
         const text = await compose({
-          ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible),
+          ...init, running, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible),
           addressed: delivered.map((m) => m.id),
         });
         const attachmentPaths = delivered.filter((m) => deliveryVisible(m, init.member.id)).flatMap((m) => m.attachments);
         input = { text, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
       }
-      return input;
     };
   };
 
@@ -395,24 +409,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     SELECT DISTINCT message_id AS id FROM a2a_addressed
     WHERE topic_id = ? AND read_at IS NULL AND message_id IN (SELECT value FROM json_each(?))
   `);
-  const unreadForMemberInTopic = db.prepare(`
-    SELECT DISTINCT message_id AS id FROM a2a_addressed
-    WHERE topic_id = ? AND member_id = ? AND read_at IS NULL AND message_id IN (SELECT value FROM json_each(?))
-  `);
-  /**
-   * Single generic rule shared by message output (`silentHandled`) and `openingContext`.
-   * A main-line, non-conversational, non-card notice can fold when its relevant recipients have read
-   * it, no running turn is handling it, and no visible positioned reply claims it.
-   */
-  const silentlyHandledIds = (
-    items: readonly Message[],
-    scope: string | { memberId: string; visibility: Message['visibility'] },
-  ): Set<string> => {
+  /** A non-conversational notice folds only after all recipients finish and nobody replies visibly. */
+  const silentlyHandledIds = (items: readonly Message[], viewerId: string): Set<string> => {
     const byTopic = new Map<string, string[]>();
-    const recipientId = typeof scope === 'object' ? scope.memberId : undefined;
     for (const m of items) {
       if (m.seq === null || m.deletedAt !== undefined || m.thread !== null || !m.to.length) continue;
-      if (recipientId !== undefined && !m.to.includes(recipientId)) continue;
       if (!isOperationalNotice(m) || m.parts.some((part) => part.type === 'card')) continue;
       let ids = byTopic.get(m.topicId);
       if (!ids) {
@@ -424,25 +425,17 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const result = new Set<string>();
     for (const [topicId, ids] of byTopic) {
       const active = new Set<string>();
-      if (recipientId !== undefined) {
-        const live = kernel.liveSlot(topicId, recipientId);
-        if (live) for (const id of live.unclaimed) active.add(id);
-      } else {
-        for (const live of kernel.runningValues()) {
-          if (live.topicId !== topicId) continue;
-          for (const id of live.unclaimed) active.add(id);
-        }
+      for (const live of kernel.runningValues()) {
+        if (live.topicId === topicId) for (const id of live.unclaimed) active.add(id);
       }
       const remaining = ids.filter((id) => !active.has(id));
       if (!remaining.length) continue;
       const json = JSON.stringify(remaining);
-      const unreadRows = (recipientId !== undefined
-        ? unreadForMemberInTopic.all(topicId, recipientId, json)
-        : unreadInTopic.all(topicId, json)) as { id: string }[];
+      const unreadRows = unreadInTopic.all(topicId, json) as { id: string }[];
       const unread = new Set(unreadRows.map((row) => row.id));
       const readOnly = remaining.filter((id) => !unread.has(id));
       if (!readOnly.length) continue;
-      const claimed = messages.claimedIds(topicId, readOnly, scope);
+      const claimed = messages.claimedIds(topicId, readOnly, viewerId);
       for (const id of readOnly) {
         if (!claimed.has(id)) result.add(id);
       }
@@ -464,15 +457,22 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     && m.parts.some((part) => part.type === 'reference' && part.dir === 'out')
     && !m.parts.some((part) => part.type === 'card' || part.type === 'excerpt'
       || (part.type === 'reference' && part.dir !== 'out') || (part.type === 'text' && part.text.trim()));
-  const isFilteredBystander = (m: Message, memberId: string, { includeConversationInputs = false } = {}) =>
-    !m.to.includes(memberId) && (isPureOutgoingReceipt(m) || (m.to.length > 0 && isOperationalNotice(m)
-      && !(includeConversationInputs && m.from.kind === 'member' && members.get(m.from.id)?.needsHandling)));
-
-  // Freeze the public background independently of receipts. A queued address can be older than the cursor.
+  // Freeze the public background independently of receipts. Do the audience check before counting omissions.
   const background = (topicId: string, memberId: string, cutoff: number) => {
     const start = cursorOf(topicId, memberId);
-    const candidates = messages.after(topicId, start, memberId, cutoff).filter((m) =>
-      !m.to.includes(memberId) && !isFilteredBystander(m, memberId, { includeConversationInputs: true }));
+    const publicRefs = new Map<string, boolean>();
+    const isPublic = (id: string) => {
+      if (!publicRefs.has(id)) {
+        const ref = messages.storedRouting(id);
+        publicRefs.set(id, !!ref && visibleTo(ref.visibility));
+      }
+      return publicRefs.get(id)!;
+    };
+    const candidates = messages.after(topicId, start, memberId, cutoff).filter((m) => {
+      if (m.to.includes(memberId) || isPureOutgoingReceipt(m)) return false;
+      if ((m.thread && !isPublic(m.thread)) || (m.replyTo && !isPublic(m.replyTo))) return false;
+      return !m.to.length || !isOperationalNotice(m) || (m.from.kind === 'member' && members.get(m.from.id)?.needsHandling);
+    });
     const omitted = Math.max(0, candidates.length - config.get<number>('settings', 'a2a.recent'));
     return {
       messages: candidates.slice(omitted),
@@ -485,12 +485,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
    * line counts as one, as a batch does) and those in the floor the reply goes to, in the reply's visibility.
    */
   const atDefault = (replyTo: string | undefined, thread: string | undefined, visibility: Message['visibility']) => {
-    const anchor = replyTo ? messages.stored(replyTo) : undefined;
     return (id: string) => {
       const m = messages.stored(id);
       if (!m || !sameVisibility(m.visibility, visibility)) return false;
       if (m.id === replyTo || (thread !== undefined && floorOf(m) === thread)) return true;
-      return !!anchor && m.thread === anchor.thread && !(anchor.thread === null && !opensFloor(anchor) && opensFloor(m));
+      // The destination was frozen at admission, even if somebody moves the trigger before an append.
+      return !!replyTo && m.thread === null && (thread === replyTo || (thread === undefined && !opensFloor(m)));
     };
   };
 
@@ -621,10 +621,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return { live, mode };
   };
 
-  const appendInput = (live: RunningTurn, batch: Message[], input: PreparedInput | undefined) =>
+  const appendInput = (live: RunningTurn, batch: Message[], input: PreparedInput | undefined, addressedTurnId?: string) =>
     kernel.appendToTurn(live, input, (committed) => {
       const ids = batch.map((m) => m.id);
-      handTo(committed, ids, ids.filter(atDefault(committed.replyTo, committed.thread, kernel.visibilityOf(committed))));
+      // A steer addressed to this exact attempt belongs to it regardless of where the control message is displayed.
+      handTo(committed, ids, addressedTurnId === committed.turnId ? ids
+        : ids.filter(atDefault(committed.replyTo, committed.thread, kernel.visibilityOf(committed))));
     });
 
   const appendTo = async (live: RunningTurn, member: Member, addressed: Message[]): Promise<boolean> => {
@@ -1170,7 +1172,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const prepare = prepareInput({ topicId, turnId, member, messages: batch, append: true }, batch);
     void prepare().then(async (input) => {
       if (held && pending({ topicId, memberId }).some(({ messageId }) => messageId === message.id)
-        && await appendInput(live, batch, input)) channelUpdated(topicId);
+        && await appendInput(live, batch, input, turnId)) channelUpdated(topicId);
     }).catch((error) => log('a2a', `append to ${member.name} failed`, errorText(error)));
     return message;
   },
@@ -1232,14 +1234,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (messageId === undefined && isPerson(memberId)) setCursor(topicId, memberId, messages.lastSeq(topicId));
       if (live) {
         const visibility = kernel.visibilityOf(live);
-        const sameFloor: string[] = [];
         for (const id of taken) {
           const m = messages.stored(id);
-          if (!m || !sameVisibility(m.visibility, visibility)) continue;
-          if (floorOf(m) === live.thread) sameFloor.push(id);
-          else kernel.recordOutsideRead(live, id);
+          if (m && sameVisibility(m.visibility, visibility)) kernel.recordOutsideRead(live, id);
         }
-        handTo(live, sameFloor);
       }
     });
     channelUpdated(topicId, silentHandledForOwner(taken));

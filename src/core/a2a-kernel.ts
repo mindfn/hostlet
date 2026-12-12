@@ -965,7 +965,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       withdraw(live, id);
       saveInputs(live);
     },
-    recordOutsideRead: (live: RunningTurn, id: string) => { live[independent].outsideRead.add(id); },
+    recordOutsideRead: (live: RunningTurn, id: string) => {
+      live[independent].outsideRead.add(id);
+      live[deferred].delete(id);
+      withdraw(live, id);
+    },
     recordDeferred: (live: RunningTurn, id: string) => {
       live[deferred].add(id);
       withdraw(live, id);

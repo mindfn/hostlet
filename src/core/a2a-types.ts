@@ -289,17 +289,15 @@ export interface TurnInit {
   trigger?: Message;
   /** Where the turn's default reply will appear. */
   reply?: Pick<LiveTurn, 'replyTo' | 'thread'> & { visibility?: Message['visibility'] };
-  /** Everything in the topic the member has not been given yet, oldest first. */
+  /** Addressed inputs in channel order followed by the selected public background. */
   messages: Message[];
   /**
    * The ids among `messages` that this batch hands to the member: what it is to deal with now. The rest is context.
    * `Message.to` is not the same thing: a revision can add recipients to a message that was said before.
    */
   addressed: string[];
-  /** For the first turn a session has here only (a new one, or one made outside the host and taken in): what was said just before, so the member knows where the channel stands. */
-  recent?: Message[];
-  /** How many older messages were left out (they are in the topic's channel file). */
-  earlier?: number;
+  /** Other members actually executing in this topic, with only anchors the turn is allowed to cite. */
+  running?: Pick<LiveTurn, 'memberId' | 'replyTo'>[];
   /** Messages since the member was last given the channel that are not handed over now: not addressed to it, and before the last few. */
   skipped?: { count: number; from: number; to: number };
   /** Some addressed item in this delivery needs an independent reply away from the default position. */

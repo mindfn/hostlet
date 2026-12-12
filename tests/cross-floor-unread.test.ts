@@ -3,11 +3,11 @@ import { test } from 'node:test';
 import { setImmediate as nextTick } from 'node:timers/promises';
 import type { Adapter, InstanceEvent, Message, TurnInput } from '../src/core/types.ts';
 import type { Plugin } from '../src/runtime/runtime.ts';
-import { pauseTurnInput, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
+import { pauseTurnInput, testDirectory, testHost, until } from './helpers.ts';
 
 const owner = { kind: 'member', id: 'owner' } as const;
 const system = { kind: 'system', id: 'fixture' } as const;
-const block = (text: string) => text.split('\n\n').find((part) => part.startsWith('[同主题其他楼')) ?? '';
+const block = (text: string) => text.split('\n\n').find((part) => part.startsWith('[旁观背景')) ?? '';
 
 type Attempt = TurnInput & { finish(outcome?: Extract<InstanceEvent, { type: 'turn_end' }>['outcome']): void };
 
@@ -51,8 +51,8 @@ async function fixture(home = testDirectory('cross-floor-')) {
     await until(() => attempts.length >= number, `turn ${number} to reach the client`);
     return attempts[number - 1]!;
   };
-  const cutoff = (turnId: string) => (runtime.get('store').db.prepare("SELECT json_extract(trace, '$.cutoff') AS cutoff FROM a2a_turns WHERE id = ?")
-    .get(turnId) as { cutoff: number | null }).cutoff;
+  const cutoff = () => (runtime.get('store').db.prepare('SELECT seq FROM a2a_cursors WHERE topic_id = ? AND member_id = ?')
+    .get(topic.id, member.id) as { seq: number } | undefined)?.seq;
   const turns = () => lab.a2a.turns(topic.id, { memberId: member.id });
   return { lab, topic, member, send, say, pad, next, cutoff, turns, appended, attempts };
 }
@@ -75,23 +75,22 @@ test('an append through #110 cannot advance the ordinary scan past other-floor #
   await until(() => f.lab.a2a.live(f.topic.id)[0]?.read.includes(tail.id) === true, 'append to be accounted for');
   assert.equal(f.appended.length, 1);
   assert.equal(block(f.appended[0]!.text), '');
-  assert.equal(f.cutoff(first.turnId), null);
+  assert.equal(f.cutoff(), undefined);
   first.finish();
-  assert.equal(f.cutoff(first.turnId), 103);
+  assert.equal(f.cutoff(), 103);
   const trigger = f.say('regular turn after the append', current);
   const second = await f.next(2);
-  assert.match(block(second.text), /新增动态/);
-  assert.ok(block(second.text).includes(`1 条可见 · #105 · topic_read(thread="${other.id}", after=104)`));
-  assert.ok(!second.text.includes(activity.content));
+  assert.ok(block(second.text).includes(`#105 · ${other.id}`));
+  assert.ok(block(second.text).includes(activity.content));
   const live = f.lab.a2a.live(f.topic.id)[0]!;
   assert.equal(live.thread, current.id);
   assert.deepEqual(live.read, [trigger.id]);
-  assert.deepEqual(f.lab.a2a.pending({ topicId: f.topic.id, memberId: f.member.id }), []);
+  assert.deepEqual(f.lab.a2a.pending({ topicId: f.topic.id, memberId: f.member.id }).map(({ messageId }) => messageId), [trigger.id]);
   second.finish();
-  assert.equal(f.cutoff(second.turnId), trigger.seq);
+  assert.equal(f.cutoff(), trigger.seq);
 });
 
-test('the next different-floor batch freezes the upper bound before later public activity', async (t) => {
+test('one mixed batch freezes the upper bound before later public activity', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
   const current = f.send('current floor');
@@ -109,11 +108,12 @@ test('the next different-floor batch freezes the upper bound before later public
   const turn = await f.next(1);
   assert.ok(!block(turn.text).includes(`#${later.seq}`));
   assert.deepEqual(f.lab.a2a.live(f.topic.id)[0]?.read, [first.id]);
-  assert.deepEqual(f.lab.a2a.pending({ topicId: f.topic.id, memberId: f.member.id }).map(({ messageId }) => messageId), [next.id]);
+  assert.deepEqual(f.lab.a2a.pending({ topicId: f.topic.id, memberId: f.member.id }).map(({ messageId }) => messageId), [first.id, next.id]);
+  assert.deepEqual(f.lab.a2a.live(f.topic.id)[0]!.delivered, [first.id, next.id]);
   turn.finish();
-  assert.equal(f.cutoff(turn.turnId), next.seq! - 1);
+  assert.equal(f.cutoff(), next.seq);
   const following = await f.next(2);
-  assert.ok(block(following.text).includes(`#${later.seq} · topic_read(thread="${background.id}", after=${later.seq! - 1})`));
+  assert.ok(block(following.text).includes(`#${later.seq} · ${background.id}`));
   assert.equal(f.lab.a2a.live(f.topic.id)[0]?.thread, other.id);
   following.finish();
 });
@@ -126,47 +126,47 @@ test('only an ordinary success confirms the scan, and launch reuses it across re
   const alreadySeen = f.send('before confirmed waterline', { replyTo: other.id });
   const base = f.say('establish waterline', current);
   const first = await f.next(1);
-  assert.match(block(first.text), /近期动态/);
+  assert.ok(block(first.text).includes(alreadySeen.id));
   first.finish();
-  assert.equal(f.cutoff(first.turnId), base.seq);
+  assert.equal(f.cutoff(), base.seq);
 
   const activity = f.send('since the waterline', { replyTo: other.id });
   f.say('ordinary turn will fail', current);
   const failed = await f.next(2);
-  assert.ok(block(failed.text).includes(`after=${activity.seq! - 1}`));
+  assert.ok(block(failed.text).includes(activity.id));
   failed.finish('failed');
   const previous = f.turns()[0]!;
-  assert.equal(f.cutoff(failed.turnId), null);
+  assert.equal(f.cutoff(), base.seq);
   assert.equal(f.lab.a2a.retry(f.topic.id, previous.replyId, previous.id).mode, 'continue');
   const retry = await f.next(3);
   assert.equal(block(retry.text), '');
   retry.finish();
-  assert.equal(f.cutoff(retry.turnId), null);
+  assert.equal(f.cutoff(), base.seq);
 
   f.say('ordinary turn will be canceled', current);
   const canceled = await f.next(4);
-  assert.ok(block(canceled.text).includes(`after=${activity.seq! - 1}`));
+  assert.ok(block(canceled.text).includes(activity.id));
   canceled.finish('canceled');
-  assert.equal(f.cutoff(canceled.turnId), null);
-  assert.equal(f.cutoff(first.turnId), base.seq);
+  assert.equal(f.cutoff(), base.seq);
+  assert.equal(f.cutoff(), base.seq);
   await f.lab.close(true);
   const restarted = await fixture(f.lab.home);
   t.after(() => restarted.lab.close());
   const wake = restarted.say('wake after restart', current);
   const resumed = await restarted.next(1);
   const directory = block(resumed.text);
-  assert.match(directory, /新增动态/);
-  assert.ok(directory.includes(`1 条可见 · #${activity.seq} · topic_read(thread="${other.id}", after=${activity.seq! - 1})`));
-  assert.ok(!directory.includes(`after=${alreadySeen.seq! - 1}`));
+  assert.ok(directory.includes(`#${activity.seq} · ${other.id}`));
+  assert.ok(!directory.includes(alreadySeen.id));
+  assert.deepEqual(restarted.turns()[0]!.trace?.delivered, [wake.id], 'canceled inputs await manual retry across restarts');
   resumed.finish();
-  assert.equal(restarted.cutoff(resumed.turnId), wake.seq);
+  assert.equal(restarted.cutoff(), wake.seq);
   restarted.say('nothing changed outside this floor', current);
   const unchanged = await restarted.next(2);
   assert.equal(block(unchanged.text), '');
   unchanged.finish();
 });
 
-test('only public floors enter the three-row directory, including conversation reminders', async (t) => {
+test('only public anchors count toward the configured tail, including conversation reminders', async (t) => {
   const f = await fixture();
   t.after(() => f.lab.close());
   const current = f.send('current floor');
@@ -177,6 +177,7 @@ test('only public floors enter the three-row directory, including conversation r
   f.say('establish waterline', current);
   const first = await f.next(1);
   first.finish();
+  f.lab.config.set('settings', 'a2a.recent', 4);
   const earliest = f.send('omitted entry', { replyTo: oldest.id });
   const middleActivity = f.send('one visible message', { replyTo: middle.id });
   f.send('private reply in a public floor', { thread: middle.id, visibility: [owner.id] });
@@ -196,11 +197,10 @@ test('only public floors enter the three-row directory, including conversation r
   const wake = f.say('same floor wake-up', current);
   const second = await f.next(2);
   const directory = block(second.text);
-  assert.equal(directory.split('\n').filter((line) => line.startsWith('- ')).length, 3);
-  assert.ok(directory.includes(`主线 · ${f.lab.members.owner().name}、定时提醒 · 2 条可见 · #${main.seq}–#${reminder.seq} · topic_read(after=${main.seq! - 1})`));
-  assert.ok(directory.includes(`#${recent.seq} (${recent.id}) · ${f.lab.members.owner().name} · 1 条可见 · #${recentActivity.seq}`));
-  assert.ok(directory.includes(`1 条可见 · #${middleActivity.seq} · topic_read(thread="${middle.id}", after=${middleActivity.seq! - 1})`));
-  assert.ok(directory.includes(`另有 1 处活动省略，最早 #${earliest.seq}。全题可用 topic_read(after=${earliest.seq! - 1}) 回查。`));
+  assert.equal(directory.split('\n').filter((line) => line.startsWith('↳')).length, 4);
+  for (const m of [middleActivity, main, recentActivity, reminder]) assert.ok(directory.includes(`${m.id} · #${m.seq}`), directory);
+  assert.ok(directory.includes('定时提醒') && directory.includes('public reminder'));
+  assert.ok(directory.includes(`另有 1 条旁观消息省略，序号 ${earliest.seq}–${earliest.seq}，用 topic_read(after=${earliest.seq! - 1})`));
   assert.ok(!directory.includes(secret.id));
   assert.ok(!directory.includes(`#${hidden.seq}`));
   assert.ok(!directory.includes(`#${noise.seq}`));
@@ -209,10 +209,10 @@ test('only public floors enter the three-row directory, including conversation r
   second.finish();
 });
 
-test('disabling the directory leaves the single-message prompt and its stored cutoff alone', async (t) => {
+test('zero anchors still reports an omission and confirms only the completed scan', async (t) => {
   const home = testDirectory('cross-floor-off-');
-  writePluginSettings(home, 'prompt', { crossFloorLimit: 0 });
   const f = await fixture(home);
+  f.lab.config.set('settings', 'a2a.recent', 0);
   t.after(() => f.lab.close());
   const other = f.send('other floor');
   f.say('start session');
@@ -221,8 +221,68 @@ test('disabling the directory leaves the single-message prompt and its stored cu
   f.send('elsewhere while disabled', { replyTo: other.id });
   f.say('just this sentence');
   const second = await f.next(2);
-  assert.equal(second.text, 'just this sentence');
+  assert.match(second.text, /just this sentence/);
+  assert.doesNotMatch(second.text, /elsewhere while disabled|↳/);
+  assert.match(second.text, /另有 1 条旁观消息省略/);
+  assert.equal(f.cutoff(), 2);
   second.finish();
-  assert.equal(f.cutoff(first.turnId), null);
-  assert.equal(f.cutoff(second.turnId), null);
+  assert.equal(f.cutoff(), 4);
+});
+
+test('the default public tail has six 60-code-point anchors and exactly counts omissions across directed gaps', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  f.lab.a2a.hold(true);
+  const oldest = f.send('omit one');
+  const body = '🧭'.repeat(121) + ' full instruction';
+  const first = f.say(body);
+  const lastOmitted = f.send('omit two');
+  const anchors = Array.from({ length: 6 }, (_, i) => f.send(String(i) + '🙂'.repeat(80)));
+  f.lab.a2a.hold(false);
+  const attempt = await f.next(1);
+  assert.ok(attempt.text.includes(body));
+  const bg = block(attempt.text);
+  assert.ok(bg.includes(`另有 2 条旁观消息省略，序号 ${oldest.seq}–${lastOmitted.seq}，用 topic_read(after=0)`), bg);
+  assert.ok(!bg.includes(first.id) && !bg.includes('omit'));
+  const lines = bg.split('\n').filter((line) => line.startsWith('↳'));
+  assert.equal(lines.length, 6);
+  for (const [index, m] of anchors.entries()) {
+    const line = lines[index]!;
+    assert.ok(line.includes(`${m.id} · #${m.seq}`));
+    const excerpt = line.slice(line.lastIndexOf(') ') + 2);
+    assert.equal([...excerpt].length, 60);
+    assert.equal(excerpt, String(index) + '🙂'.repeat(58) + '…');
+  }
+  assert.doesNotMatch(attempt.text, /defer_message|同主题其他楼|处理中：/);
+  attempt.finish();
+  f.lab.config.set('settings', 'a2a.recent', 10);
+  for (let i = 0; i < 11; i++) f.send(`new background ${i}`);
+  f.say('second ordinary batch');
+  const second = await f.next(2);
+  assert.equal(block(second.text).match(/^↳/gm)?.length, 10);
+  assert.match(block(second.text), /另有 1 条旁观消息省略/);
+  second.finish();
+});
+
+test('running peers are current, on-topic and visible to the whole receiving audience', async (t) => {
+  const f = await fixture();
+  t.after(() => f.lab.close());
+  const peer = (name: string) => f.lab.members.save({ name, handle: name.toLowerCase(), adapter: 'cross-floor-fixture' });
+  const ben = peer('Ben'), cy = peer('Cy');
+  const visible = f.send('public work', { targets: [ben.id] });
+  const working = await f.next(1);
+  const hidden = f.send('limited work', { targets: [cy.id], visibility: [cy.id, f.member.id] });
+  const privateTurn = await f.next(2);
+  f.say('public turn');
+  const publicTurn = await f.next(3);
+  const state = publicTurn.text.split('\n').filter((line) => line.startsWith('处理中：'));
+  assert.deepEqual(state, [`处理中：Ben 回复 ${visible.id}`]);
+  assert.ok(!publicTurn.text.includes(hidden.id) && !publicTurn.text.includes(hidden.content));
+  working.finish();
+  publicTurn.finish();
+  f.say('check again');
+  const next = await f.next(4);
+  assert.doesNotMatch(next.text, /处理中：/);
+  next.finish();
+  privateTurn.finish();
 });

@@ -232,7 +232,8 @@ test('before dispatch, retry replays all the original read messages in order', a
   assert.equal(t.a2a.retry(topic.id, failed!.replyId, failed!.id).mode, 'replay');
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'completed', 'the replay to finish');
   const [replayed] = t.a2a.turns(topic.id);
-  assert.match(replayed!.inputText, /\n---\n\n\[系统\] 上一轮未能完成（原因：failed before the instance was called）[\s\S]*FIRST REQUEST[\s\S]*SECOND REQUEST[\s\S]*\[旁观背景：只需知道，不用回\][\s\S]*EARLIER CONTEXT/);
+  assert.match(replayed!.inputText, /\n---\n\n\[系统\] 上一轮未能完成（原因：failed before the instance was called）[\s\S]*FIRST REQUEST[\s\S]*SECOND REQUEST/);
+  assert.doesNotMatch(replayed!.inputText, /EARLIER CONTEXT/, 'a replay does not project an ordinary background window');
   assert.equal(replayed!.inputText.match(/FIRST REQUEST/g)?.length, 1);
   assert.equal(replayed!.inputText.match(/SECOND REQUEST/g)?.length, 1);
   assert.equal(replayed!.replyId, failed!.replyId);

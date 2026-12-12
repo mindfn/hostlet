@@ -1075,7 +1075,8 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     const later = t.a2a.send({ topicId, from: { kind: 'member', id: 'owner' }, content: '@pat 再读一条', targets: [member.id], replyTo: original.id }).message;
     assert.equal((await tool('message_get', { ids: [later.id] })).isError, false);
     assert.ok(t.a2a.pending({ topicId, memberId: member.id }).some(({ messageId }) => messageId === later.id), 'reading it does not claim it');
-    t.a2a.markRead(topicId, member.id, later.id);
+    assert.equal(t.a2a.markRead(topicId, member.id, later.id), 1);
+    assert.deepEqual(live.delivered, [original.id], 'a direct receipt is not an accepted append');
     const channel = join(topic.dir, 'channel.jsonl');
     const before = readFileSync(channel, 'utf8');
     const ended: unknown[] = [];
@@ -1089,7 +1090,9 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
 
     const reply = t.messages.get(live.messageId)!;
     assert.deepEqual(t.messages.get(posted.id), posted, 'the independent post keeps its own content and read receipt');
-    assert.deepEqual([reply.content, reply.status, reply.turnId, reply.read], ['', 'completed', turn.id, [later.id]]);
+    assert.deepEqual([reply.content, reply.status, reply.turnId, reply.read], ['', 'completed', turn.id, []]);
+    assert.deepEqual(turn.trace?.read, [original.id]);
+    assert.deepEqual(turn.trace?.delivered, [original.id]);
     assert.deepEqual(reply.parts.map((part) => part.type), ['card']);
     assert.deepEqual(reply.steps, { count: 1, tools: 1, failed: 0 });
     assert.deepEqual(turn.trace?.parts.map((part) => part.type), ['card', 'tool']);
@@ -1099,7 +1102,8 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
     assert.deepEqual(ended, [[reply.id, reply.id, undefined]]);
     assert.deepEqual([turn.replyId, turn.status, turn.usage?.outputTokens], [reply.id, 'completed', tail.length]);
     assert.ok(turn.endedAt && turn.sessionId);
-    assert.equal(t.messages.readBy(later.id)?.id, reply.id);
+    assert.equal(t.messages.readBy(later.id), undefined);
+    assert.equal(t.messages.readBy(original.id)?.id, posted.id);
     const revised = readFileSync(channel, 'utf8').slice(before.length).trim().split('\n').map((line) => JSON.parse(line) as Message);
     assert.deepEqual(revised.map((m) => [m.id, m.seq]), [[reply.id, null], [reply.id, reply.seq]]);
     assert.ok(before.includes(reply.id));
@@ -1128,7 +1132,8 @@ test('a durable permission card keeps its source with an empty or NO_REPLY tail 
   for (const { topicId, posted, reply, inputId, turnId } of completed) {
     assert.deepEqual(restored.messages.get(posted.id), posted);
     assert.deepEqual(restored.messages.get(reply.id), reply);
-    assert.equal(restored.messages.readBy(inputId)?.id, reply.id);
+    assert.equal(restored.messages.readBy(inputId), undefined);
+    assert.equal(restored.messages.readBy(posted.read[0]!)?.id, posted.id);
     assert.equal(restored.a2a.turns(topicId).find((turn) => turn.id === turnId)?.replyId, reply.id);
   }
   await restored.close();

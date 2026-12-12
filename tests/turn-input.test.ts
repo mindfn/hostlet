@@ -15,12 +15,12 @@ async function scene() {
   let turnN = 0;
   const turn = async (init: {
     messages: Message[]; addressed: Message[]; trigger?: Message; append?: boolean; reply?: { replyTo?: string; thread?: string };
-    opening?: boolean; recent?: Message[]; earlier?: number; skipped?: { count: number; from: number; to: number };
+    opening?: boolean; skipped?: { count: number; from: number; to: number };
   }) =>
     (await t.host.runtime.serial('turn.init', {
       topicId: topic.id, turnId: `turn-input-${++turnN}`, member: ann, trigger: init.trigger ?? init.addressed[0], messages: init.messages,
-      addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening, recent: init.recent,
-      earlier: init.earlier, skipped: init.skipped, ...(init.reply ? { reply: init.reply } : {}),
+      addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening,
+      skipped: init.skipped, ...(init.reply ? { reply: init.reply } : {}),
     })).join('\n\n');
   // These cases compose ordinary turns of an established session; confirm an empty opening first
   // so the reference baseline does not add noise to message-format assertions.
@@ -201,12 +201,12 @@ test('opening recent messages join the no-reply background instead of a separate
   const oldTwo = say({ from: owner, content: '早前第二件事' });
   const one = say({ from: owner, to: [ann.id], content: '现在第一件事' });
   const two = say({ from: owner, to: [ann.id], content: '现在第二件事' });
-  const text = await turn({ messages: [one, two], addressed: [one, two], opening: true, recent: [oldOne, oldTwo], earlier: 5 });
+  const text = await turn({ messages: [one, two, oldOne, oldTwo], addressed: [one, two], opening: true, skipped: { count: 5, from: 1, to: 5 } });
   assert.ok(text.indexOf('[本批 2 条给你]') < text.indexOf('[你所在的主题]'), text);
-  assert.ok(text.indexOf('[你所在的主题]') < text.indexOf('[给你的消息 · 主线]'), text);
-  assert.ok(text.indexOf('[给你的消息 · 主线]') < text.indexOf('[旁观背景：只需知道，不用回]'), text);
+  assert.ok(text.indexOf('[你所在的主题]') < text.indexOf('[给你的消息]'), text);
+  assert.ok(text.indexOf('[给你的消息]') < text.indexOf('[旁观背景：只需知道，不用回]'), text);
   const background = text.split('[旁观背景：只需知道，不用回]')[1]!;
-  assert.ok(background.startsWith('（更早 5 条可用 topic_read 查阅）'), background);
+  assert.ok(background.includes('另有 5 条旁观消息省略，序号 1–5，用 topic_read(after=0)'), background);
   assert.ok(background.includes('早前第一件事') && background.includes('早前第二件事'), background);
   assert.doesNotMatch(text, /最近聊了什么/);
   await t.close();
@@ -214,8 +214,8 @@ test('opening recent messages join the no-reply background instead of a separate
   const singleScene = await scene();
   const singleOld = singleScene.say({ from: singleScene.owner, content: '单条前的背景' });
   const single = singleScene.say({ from: singleScene.owner, to: [singleScene.ann.id], content: '主线上一句 directly' });
-  const singleText = await singleScene.turn({ messages: [single], addressed: [single], opening: true, recent: [singleOld], earlier: 5 });
-  assert.match(singleText, /^用户 在主线找你。\n\n\[你所在的主题\]/, singleText);
+  const singleText = await singleScene.turn({ messages: [single, singleOld], addressed: [single], opening: true });
+  assert.match(singleText, /^\[本批 1 条给你\].*\n\n\[你所在的主题\]/, singleText);
   assert.ok(singleText.includes('主线上一句 directly\n\n[旁观背景：只需知道，不用回]'), singleText);
   assert.ok(singleText.includes('单条前的背景'), singleText);
   assert.doesNotMatch(singleText, /最近聊了什么/);
@@ -230,7 +230,7 @@ test('only addressed items carry full bodies; references and recent messages can
   const aside = say({ from: owner, to: [bob.id], content: longText + '旁观尾部' });
   const recent = say({ from: owner, content: longText + '首轮尾部' });
   const ask = say({ from: owner, to: [ann.id], thread: head.id, replyTo: mine.id, content: '@ann 请确认\n' + '完整正文'.repeat(90) + '本条末尾' });
-  const text = await turn({ messages: [mine, aside, ask], addressed: [ask], recent: [recent, aside], opening: true, reply: { thread: head.id } });
+  const text = await turn({ messages: [ask, mine, aside, recent], addressed: [ask], opening: true, reply: { thread: head.id } });
   assert.ok(text.includes(ask.content));
   assert.equal(text.split('@ann 请确认').length - 1, 1);
   assert.doesNotMatch(text, /只在查原文时出现|原话：|单独回复用|\uFFFD/);
@@ -238,7 +238,7 @@ test('only addressed items carry full bodies; references and recent messages can
     const lines = text.split('\n').filter((line) => line.startsWith('↳') && line.includes(m.id));
     assert.equal(lines.length, 1, m.id);
     assert.ok(lines[0]!.endsWith('…'));
-    assert.ok([...lines[0]!.slice(lines[0]!.lastIndexOf(') ') + 2)].length <= 61);
+    assert.ok([...lines[0]!.slice(lines[0]!.lastIndexOf(') ') + 2)].length <= 60);
     assert.equal(t.messages.forMember(ann.id).get(m.id)?.content, m.content);
   }
   assert.match(text, /message_get/);

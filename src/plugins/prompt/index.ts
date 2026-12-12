@@ -164,10 +164,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.hook('session.init', ({ topicId, member }) =>
         parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'));
-      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply, crossFloor }) => {
+      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, running = [], skipped, append, note, reply, crossFloor }) => {
         const lang = currentLang();
         const en = lang === 'en';
-        const isOpening = opening === true || recent !== undefined;
+        const isOpening = opening === true;
         // A reply that failed says so in place of what it did not get to say: whoever asked for it is woken to read it.
         const said = (m: Message) => {
           const reason = m.terminal?.reason?.slice(0, 300);
@@ -178,7 +178,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const byPerson = (m: Message) => m.from.kind === 'member' && members.get(m.from.id)?.kind === 'person';
         // Each message handed over carries its id, the floor it is in and the message it answers. A message that is
         // not among those handed over now is named with a few of its words: the member may no longer have it.
-        const given = new Set([...messages, ...(recent ?? [])].map((m) => m.id));
+        const given = new Set(messages.map((m) => m.id));
         const expanded = new Set<string>();
         const reader = history.forMember(member.id);
         const turnVisibility = reply?.visibility ?? trigger?.visibility;
@@ -187,15 +187,15 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return m?.topicId === topicId && visibleInTurn(m.visibility, member.id, turnVisibility) ? m : undefined;
         };
         const preview = (m: Message) => {
-          const ref = m.parts.find((part) => part.type === 'reference');
-          const gist = messageGist(m) || ref?.summary || ref?.title;
-          const words = (gist || (m.parts.some((p) => p.type === 'excerpt') ? EXCERPT_MARK : '')).replace(/\s+/g, ' ').trim();
+          const type = m.parts.find((p) => p.type !== 'text')?.type;
+          const words = messageGist(m).replace(/\s+/g, ' ').trim() ||
+            (type === 'excerpt' ? EXCERPT_MARK : type ? `[${type}]` : m.attachments.length ? '[attachment]' : '');
           const chars = [...words];
-          return chars.length > 60 ? chars.slice(0, 60).join('') + '…' : words;
+          return chars.length > 60 ? chars.slice(0, 59).join('') + '…' : words;
         };
         const named = (id: string) => {
           const m = referenceMessage(id);
-          if (!m) return id;
+          if (!m) return en ? '(unavailable)' : '（不可见）';
           if (m.deletedAt !== undefined) return en ? `${id} (deleted)` : `${id}（已删除）`;
           const excerpt = given.has(id) || expanded.has(id) ? '' : preview(m);
           if (excerpt) expanded.add(id);
@@ -237,38 +237,40 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         }
         const before = scene + (refresh ? `${refresh}\n\n` : '') + (note ? `${note}\n\n` : '');
         // ① What this batch is and where the reply goes comes first; on an opening turn the scene follows it.
-        const lead = (first: string) => scene ? `${first}\n\n${before}` : `${before}${first}\n\n`;
+        const state = () => {
+          if (!running.length) return '';
+          const shown = running.slice(0, 6).map(({ memberId, replyTo }) => {
+            const name = (members.get(memberId)?.name ?? memberId).replace(/\s+/g, ' ');
+            return replyTo ? (en ? `${name} replying to ${replyTo}` : `${name} 回复 ${replyTo}`) : name;
+          });
+          const rest = running.length - shown.length;
+          if (rest) shown.push(en ? `${rest} more (channel.state)` : `另有 ${rest} 位，可查 channel.state`);
+          return (en ? 'In progress: ' : '处理中：') + shown.join(en ? ', ' : '、');
+        };
+        const lead = (first: string) => {
+          const header = [first, state()].filter(Boolean).join('\n');
+          return scene ? `${header}\n\n${before}` : `${before}${header}\n\n`;
+        };
         const lookup = en ? 'Read originals by ID with message_get.' : '按编号用 message_get 查原文。';
         const anchor = (m: Message) => {
           const recipients = m.to.map((id) => members.get(id)?.name ?? id);
-          const location = [m.id, m.thread ?? (en ? 'main line' : '主线')];
-          if (m.replyTo && m.replyTo !== m.thread) location.push(`↩ ${m.replyTo}`);
+          const location = [m.id, `#${m.seq}`, m.thread ?? (en ? 'main line' : '主线')];
+          if (m.replyTo) location.push(`↩ ${m.replyTo}`);
           const gist = m.deletedAt === undefined ? preview(m) : (en ? '(deleted)' : '（已删除）');
           const who = `${recipients.length ? '→' + recipients.join(en ? ', ' : '、') + ' ' : ''}${nameOf(m, lang)}`.replace(/\s+/g, ' ');
           return `↳ ${who} (${location.join(' · ')})${gist ? ' ' + gist : ''}`;
         };
-        const earlierHint = earlier
-          ? (en ? ` (${earlier} earlier messages in topic_read)` : `（更早 ${earlier} 条可用 topic_read 查阅）`)
-          : '';
         const left = skipped
           ? (en
             ? `\n(${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use topic_read(after=${skipped.from - 1}).)`
             : `\n（另有 ${skipped.count} 条旁观消息省略，序号 ${skipped.from}–${skipped.to}，用 topic_read(after=${skipped.from - 1}) 回查。）`)
           : '';
-        const backgroundBlock = (bg: Message[]) => {
-          const seen = new Set<string>();
-          const unique: Message[] = [];
-          for (const m of bg) {
-            if (seen.has(m.id)) continue;
-            seen.add(m.id);
-            unique.push(m);
-          }
-          return `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${earlierHint}${left}${unique.length ? ` ${lookup}\n${unique.map(anchor).join('\n')}` : ''}`;
-        };
+        const backgroundBlock = (bg: Message[]) =>
+          `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${left}${bg.length ? ` ${lookup}\n${bg.map(anchor).join('\n')}` : ''}`;
         if (!messages.length) {
           const base = trigger ? lead(en ? `${nameOf(trigger, lang)} asked you to check the latest updates in this topic.` : `${nameOf(trigger, lang)} 叫你看一下主题里的最新情况。`).trimEnd() : note ? before.trimEnd() : undefined;
           if (!base) return undefined;
-          return recent?.length || earlier ? `${base}\n\n${backgroundBlock(recent ?? [])}` : base;
+          return base;
         }
         const deferHint = crossFloor ? (en
           ? 'For other floors, use post_message(replyTo) to claim each item. Use defer_message for non-trigger items to handle later.'
@@ -277,12 +279,11 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
           const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (${only.id})` : `${nameOf(only, lang)} 在主线找你。（${only.id}）`) + said(only);
-          const background = recent?.filter((m) => m.id !== only.id) ?? [];
-          return [base, background.length || earlier ? backgroundBlock(background) : ''].filter(Boolean).join('\n\n');
+          return base;
         }
         if (only && byPerson(only) && append) {
           const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${said(only)}`;
-          return [text, deferHint, expanded.size ? lookup : ''].filter(Boolean).join('\n\n');
+          return [text, state(), deferHint, expanded.size ? lookup : ''].filter(Boolean).join('\n\n');
         }
         // Keep the channel order, including A1, B1, A2. A floor labels a message, never a delivery group.
         const mine = new Set(addressed);
@@ -340,8 +341,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         };
         const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${items.map(item).join('\n\n')}`];
         if (deferHint) blocks.push(deferHint);
-        const bg = [...(recent ?? []), ...rest];
-        if (bg.length || left || earlierHint) blocks.push(backgroundBlock(bg));
+        const bg = rest;
+        if (bg.length || left) blocks.push(backgroundBlock(bg));
         if (!bg.length && expanded.size) blocks.push(lookup);
         const head = append
           ? (en ? `[Appended for you: ${items.length}]` : `[追加给你 ${items.length} 条]`)

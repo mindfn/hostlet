@@ -231,19 +231,20 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
 
   const instructions = () => t.messages.forMember(owner.id).page(topic.id).filter(({ content }) => content.startsWith('宿主要重启'));
   const records = () => t.a2a.turns(topic.id);
-  const read = ({ trace, silent }: ReturnType<typeof records>[number]) => (trace ?? silent)?.read ?? [];
+  const delivered = ({ trace, silent }: ReturnType<typeof records>[number]) => (trace ?? silent)?.delivered ?? [];
   await until(() => {
     const notices = instructions();
-    return notices.length === 2 && notices.every(({ id, to }) => records().some((attempt) => attempt.memberId === to[0] && read(attempt).includes(id)));
+    return notices.length === 2 && notices.every(({ id, to }) => records().some((attempt) => attempt.memberId === to[0] && delivered(attempt).includes(id)));
   }, 'both steers to be acknowledged in their own attempt', 8000);
   const notices = instructions();
   for (const { id, to, content } of notices) {
     assert.equal(to.length, 1);
     const attempt = records().find(({ id }) => id === running.get(to[0]!))!;
-    assert.ok(read(attempt).includes(id));
+    assert.ok(delivered(attempt).includes(id));
+    assert.deepEqual(attempt.trace?.read, []);
     assert.match(attempt.inputText, /— 追加 —/);
     assert.ok(attempt.inputText.includes(content.split('\n')[0]!));
-    assert.ok(notices.filter((notice) => notice.id !== id).every(({ id }) => !read(attempt).includes(id)));
+    assert.ok(notices.filter((notice) => notice.id !== id).every(({ id }) => !delivered(attempt).includes(id)));
   }
   assert.equal(notices.find(({ to }) => to[0] === ann.id)?.thread, null);
   const floorNotice = notices.find(({ to }) => to[0] === bob.id)!;

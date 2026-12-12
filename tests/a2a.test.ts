@@ -118,9 +118,9 @@ test('no mention follows the latest conversation or the configured default in a 
   assert.equal(t.history(topic.id).at(-1), 'bob: Bob 收到：now?');
   t.say(topic.id, `${mention('ann')} you`);
   await until(idle, 'ann to reply');
-  t.say(topic.id, 'and again');
+  const again = t.say(topic.id, 'and again').message;
   await until(idle, 'last addressed to reply');
-  assert.equal(t.history(topic.id).at(-1), 'ann: Ann 收到：and again');
+  assert.equal(t.history(topic.id).at(-1), `ann: Ann 收到：用户 在主线找你。（${again.id}）  and again`);
   await t.close();
 });
 
@@ -1252,7 +1252,8 @@ test('a member new to a topic, or back after a handoff, is given what was said l
   assert.match(first, /另有 \d+ 条/, 'and how many were left out');
   t.say(topic.id, `${mention('bob')} 再补一句`);
   await until(idle, 'bob again');
-  assert.equal(input(b.id)[1], '@bob 再补一句', 'a session that goes on gets only what is new');
+  assert.match(input(b.id)[1]!, /@bob 再补一句/);
+  assert.doesNotMatch(input(b.id)[1]!, /第四件事/);
 
   await t.instances.seal(topic.id, a.id);
   t.say(topic.id, `${mention('ann')} 交接之后接着来`);
@@ -1313,7 +1314,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   assert.deepEqual([inFloor.thread, inFloor.to], [asked.id, [b.id]], 'woken in the floor, ann answers in the floor');
   assert.equal(reply(inFloor.id).thread, asked.id, 'and so does bob, whom her answer there woke');
   const told = t.a2a.turns(topic.id).find((turn) => turn.replyId === inFloor.id)!.inputText;
-  assert.match(told, new RegExp(`\\[给你的消息 · .* 的 ${asked.id} 那一楼\\]\\n↳ Ann \\(${first.id} · ${asked.id}\\) [^\\n]+\\n\\n① [^\\n]*回复了你的消息（${under.message.id}，回复 Ann 的 ${first.id}`));
+  assert.match(told, new RegExp(`\\[给你的消息\\]\\n① [^\\n]*回复了你的消息（${under.message.id}，在 .* 的 ${asked.id} 那一楼里，回复 Ann 的 ${first.id}`));
 
   // A floor is flat: under a message that is in one is in the same one.
   assert.equal(t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 再问`, replyTo: inFloor.id }).message.thread, asked.id);
@@ -1381,10 +1382,10 @@ test('a turn says which messages it read, while it runs and on its reply once it
   assert.deepEqual(t.a2a.unread(topic.id), [], 'the receipt itself is still settled');
   const sameFloor = t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: a.id }, content: '@pat same floor', replyTo: patStart.id }).message;
   t.a2a.markRead(topic.id, p.id, sameFloor.id);
-  assert.equal(t.a2a.live(topic.id)[0]!.read.filter((id) => id === sameFloor.id).length, 1, 'a same-floor direct read does merge');
+  assert.deepEqual(t.a2a.live(topic.id)[0]!.delivered, [patStart.id], 'a receipt alone cannot manufacture an accepted append');
   await until(idle, 'pat to finish');
   const patReply = t.messages.page(topic.id).filter((m) => m.from.id === p.id).at(-1)!;
-  assert.ok(patReply.read.includes(sameFloor.id));
+  assert.ok(!patReply.read.includes(sameFloor.id));
   assert.ok(!patReply.read.includes(later.id));
   await t.close();
 });
