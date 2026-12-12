@@ -1001,8 +1001,8 @@ export interface MemoryEngineScope {
 }
 
 export interface MemoryEngineCapabilities {
-  /** A native PDL view contributed by this engine. */
-  panel?: string;
+  /** Mounted under the provider's plugin ID only while active. The view receives { engine, busy, sync }. */
+  panel?: { view: string; fragment: ConsoleFragment };
   /** Absolute directory containing the engine's bundled Skill folders. */
   skillsDir?: string;
   register?(scope: MemoryEngineScope): void;
@@ -1018,16 +1018,8 @@ export interface MemoryEngineToggle {
   on: boolean;
   busy?: boolean;
   label: string;
-  enable: Action | 'configure';
+  enable: Action;
   disable: Action;
-}
-
-export interface MemoryEngineConfigure {
-  label: string;
-  title?: string;
-  submitLabel?: string;
-  previewPath: string;
-  applyPath: string;
 }
 
 export interface MemoryEngineStatus {
@@ -1036,7 +1028,6 @@ export interface MemoryEngineStatus {
   tone?: 'ok' | 'warn' | 'danger';
   rows?: { label: string; value: string }[];
   toggle?: MemoryEngineToggle;
-  configure?: MemoryEngineConfigure;
   whenDisabled?: Action[];
   actions?: Action[];
   log?: string[];

@@ -137,6 +137,8 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }
       const notes = new NoteStore((topicId) => join(topicId ? home.topicsPath(topicId) : dir, 'notes.jsonl'));
       const corpus = createCorpus(ctx, notes, submit);
+      let candidates: Promise<Map<string, MemoryEngine>> | undefined;
+      let owners = new Set<string>();
       const capabilities = engineCapabilities(ctx, (engine, run) => withEngine(async () => {
         if (engine !== active || sync.state !== 'ready') throw new HttpError(409, '记忆引擎已切换或尚未就绪');
         await flush(engine);
@@ -153,14 +155,23 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       }));
       const tree = registerFtsTree(ctx, corpus, capabilities.registerEngine);
 
-      async function registry(): Promise<Map<string, MemoryEngine>> {
-        const found = new Map<string, MemoryEngine>();
-        for (const engine of await ctx.runtime.serial('memory.engines', {})) {
-          if (!/^[a-z0-9][a-z0-9_-]*$/.test(engine.id)) throw new Error(`无效的记忆引擎 ID：${engine.id}`);
-          if (found.has(engine.id)) throw new Error(`记忆引擎 ID 重复：${engine.id}`);
-          found.set(engine.id, engine);
-        }
-        return found;
+      // The hook belongs to the provider plugin, whose name can differ from every engine it supplies.
+      function registry(): Promise<Map<string, MemoryEngine>> {
+        if (candidates) return candidates;
+        const scan: Promise<Map<string, MemoryEngine>> = ctx.runtime.serialBy('memory.engines', {}).then(entries => {
+          if (scan !== candidates) return registry(); // A provider changed while the hooks were running.
+          owners = new Set(entries.map(({ plugin }) => plugin));
+          const found = new Map<string, MemoryEngine>();
+          for (const { value: engine } of entries) {
+            if (!/^[a-z0-9][a-z0-9_-]*$/.test(engine.id)) throw new Error(`无效的记忆引擎 ID：${engine.id}`);
+            if (found.has(engine.id)) throw new Error(`记忆引擎 ID 重复：${engine.id}`);
+            found.set(engine.id, engine);
+          }
+          return found;
+        });
+        candidates = scan;
+        void scan.catch(() => { if (candidates === scan) candidates = undefined; });
+        return scan;
       }
       async function engineOf(id: string): Promise<MemoryEngine> {
         const engine = (await registry()).get(id);
@@ -306,7 +317,11 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
 
       const service: MemoryService = {
         where: whereOf, resolveSource,
-        registerEngine: capabilities.registerEngine,
+        registerEngine(owner, engine, caps) {
+          owner.effect(() => { candidates = undefined; });
+          capabilities.registerEngine(owner, engine, caps);
+          candidates = undefined;
+        },
         async search(query, opts = {}) {
           const q = query.trim();
           const limit = Math.min(20, Math.max(1, opts.limit ?? LIMIT));
@@ -392,8 +407,16 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       };
       ctx.provide('memory', service);
-      ctx.on('plugin.changed', () => {
-        inBackground(async () => { await ensureActive(); changed(); });
+      ctx.on('plugin.changed', ({ name, kind }) => {
+        if (kind === 'configured' || (!owners.has(name) && !ctx.runtime.hasHook('memory.engines', name))) return;
+        candidates = undefined;
+        inBackground(async () => {
+          const previous = active;
+          if (await ensureActive() === previous) changed(); // A switch already publishes its own sync status.
+        });
+      });
+      ctx.on('config.changed', ({ scope, key }) => {
+        if (scope === 'plugin:' + ext.id && key === 'engine') changed();
       });
 
       function register<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {

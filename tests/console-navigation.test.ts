@@ -8458,17 +8458,16 @@ test('memory renders an independent engine by its capabilities and reruns a sear
   `);
   nav.run(readPlugin('memory/console/view.mjs').replace('export default', 'globalThis.mountMemory ='));
   nav.run(`
-    let running = false, installed = false, opened, busy = false;
+    let running = false, opened, busy = false;
     const calls = [];
     const action = (label, path) => ({label, call: {method: 'POST', path}});
     const engineStatus = () => ({
-      engineId: 'other', engines: [{id: 'other', title: 'Independent engine'}],
+      panel: 'independent.controls', engineId: 'other', engines: [{id: 'other', title: 'Independent engine'}],
       sync: {state: 'ready', syncedAt: 1735740000000, rebuiltAt: 1735736400000}, notes: [],
       modes: (running ? ['hybrid', 'semantic', 'lexical'] : ['lexical']).map(id => ({id, label: id})),
       engine: {
         rows: [{ label: 'Index', value: '42 docs' }],
-        toggle: {label: 'Model', on: running, busy, enable: installed ? action('Start', '/fixture/start') : 'configure', disable: action('Stop', '/fixture/stop')},
-        configure: {label: 'Configure', previewPath: '/fixture/preview', applyPath: '/fixture/apply'},
+        toggle: {label: 'Indexing', on: running, busy, enable: action('Start', '/fixture/start'), disable: action('Stop', '/fixture/stop')},
         whenDisabled: [{...action('Uninstall', '/fixture/uninstall'), danger: true, icon: 'delete'}],
         log: ['startup', 'latest log']
       },
@@ -8491,18 +8490,12 @@ test('memory renders an independent engine by its capabilities and reruns a sear
         model: typeof cfModel === 'function' ? cfModel : () => null,
         values: typeof cfValues === 'function' ? cfValues : () => ({}),
         runAction: typeof hlRunAction === 'function' ? hlRunAction : () => {},
-        modelInstallDialog: typeof modelInstallDialog === 'function' ? modelInstallDialog : () => {},
       },
       val,
       async request(method, path, body) {
         calls.push({method, path, body});
         if (path === '/api/memory') return engineStatus();
-        if (path === '/fixture/preview') return {
-          model: 'fixture/model', customHint: 'Custom help', environment: {os: 'linux', arch: 'x64', memoryGB: 16, diskGB: 20, uv: true},
-          models: [{id: 'fixture/model', current: true, recommended: true, sizeGB: 0.2, dimensions: 384, contextTokens: 512, memoryGB: 2, diskGB: 1}],
-        };
-        if (path === '/fixture/apply' || path === '/fixture/start') {
-          installed = true;
+        if (path === '/fixture/start') {
           running = true;
         } else if (path === '/fixture/stop') running = false;
         else if (path.startsWith('/api/memory/search?')) {
@@ -8521,19 +8514,15 @@ test('memory renders an independent engine by its capabilities and reruns a sear
   assert.equal(vm().hasModes, false);
   assert.ok(vm().syncedAt && vm().syncedAt !== '—');
   assert.ok(vm().rebuiltAt && vm().rebuiltAt !== '—');
-  assert.deepEqual(vm().engineRows.map((row: { label: string; value?: string; ctls?: unknown[] }) => [row.label, row.value ?? row.ctls?.length]), [['Model', 3], ['Index', '42 docs']]);
-  assert.deepEqual(toggleControls().map((part) => part.icon ?? part.type), ['switch', 'gear', 'delete']);
+  assert.deepEqual(vm().engineRows.map((row: { label: string; value?: string; ctls?: unknown[] }) => [row.label, row.value ?? row.ctls?.length]), [['Indexing', 2], ['Index', '42 docs']]);
+  assert.deepEqual(toggleControls().map((part) => part.icon ?? part.type), ['switch', 'delete']);
   assert.equal(vm().logLast, 'latest log');
   await toggle();
-  const dialog = JSON.parse(nav.run('JSON.stringify(opened)'));
-  assert.equal(dialog.wide, undefined);
-  assert.equal(dialog.text.data.environment, 'Linux · x64 · 16 GB 内存 · 可用磁盘 20 GB · uv');
-  assert.equal(dialog.fields.length, 1);
-  assert.equal(dialog.fields[0].label, undefined);
-  assert.equal(dialog.fields[0].opts.cur, 'fixture/model');
-  assert.equal(dialog.fields[0].opts.items[1].sub, 'Custom help');
-  await nav.run('opened.on()');
-  assert.match(nav.run('JSON.stringify(calls)'), /"path":"\/fixture\/apply","body":\{"model":"fixture\/model","install":true\}/);
+  assert.equal(vm().enginePanel, 'independent.controls');
+  assert.equal(vm().panelInput.engine.toggle.on, true);
+  assert.equal(vm().panelInput.busy, false);
+  assert.equal(vm().panelInput.sync.state, 'ready');
+  assert.equal(nav.run('calls.some(call => call.path === "/fixture/start")'), true);
   assert.equal(vm().mode, 'hybrid');
   assert.equal(vm().hasModes, true);
   assert.equal(toggleControls().length, 1);
