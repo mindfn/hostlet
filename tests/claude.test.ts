@@ -130,8 +130,9 @@ test('a Claude process is given the topic\'s referenced directories and the host
 
   const gate = 'Bash(HOSTLET_REVIEW_TOKEN=* /repo/scripts/merge-loop.sh --apply *)';
   const owned = claudeArgs({ cwd: '/work', sessionId: '', options: { allowedCommands: [` ${gate} `, '', 7, '--dangerously-skip-permissions'] }, mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp' }] });
-  assert.deepEqual(JSON.parse(owned[owned.indexOf('--settings') + 1]), { permissions: { allow: [gate, '--dangerously-skip-permissions'] } },
-    'the owner\'s rules are settings, trimmed, with their spaces and punctuation as written');
+  assert.deepEqual(owned.filter((arg) => arg.startsWith('--allowedTools=')), [`--allowedTools=${gate}`, '--allowedTools=--dangerously-skip-permissions'],
+    'the owner\'s rules are attached to their option, trimmed, with their spaces and punctuation as written');
+  assert.ok(!owned.includes('--settings'), 'the member\'s own settings are left alone');
   assert.ok(!owned.includes('--dangerously-skip-permissions'), 'a rule that looks like an option never becomes one');
   assert.deepEqual(owned.slice(owned.indexOf('--allowedTools') + 1, owned.indexOf('--allowedTools') + 2), ['mcp__hostlet']);
   const bare = claudeArgs({ cwd: '/work', sessionId: '', options: {}, mcpServers: [] });
