@@ -306,7 +306,7 @@ test('ask_choice follows its floor turn by default and allows replyTo null/empty
   const [message] = cards.pending({ topicId: topic.id });
   assert.deepEqual([sent.isError, sent.text], [false, `卡发出去了（${message!.id}）。答了之后这张卡会带着答复交回给你，不用等。`]);
   assert.deepEqual([message!.from, message!.to, card(message).kind, card(message).multi, card(message).options], [{ kind: 'member', id: a.id }, ['owner'], 'choice', true, [{ label: 'A', detail: '快', id: '1' }, { label: 'B', id: '2' }]]);
-  assert.deepEqual([message!.thread, message!.replyTo, message!.threadable], [root.id, null, true]);
+  assert.deepEqual([message!.thread, message!.replyTo, message!.threadable], [root.id, root.id, true]);
   // Explicit replyTo: null forces main line and keeps a source-floor capsule.
   const mainSent = await tool('ask_choice', { title: '另一个主线决定', options: [{ label: 'X' }, { label: 'Y' }], replyTo: null });
   assert.equal(mainSent.isError, false);

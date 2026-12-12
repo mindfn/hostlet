@@ -74,7 +74,6 @@ export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
 export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility' | 'threadable'> & {
   targets?: string[];
   replyTo?: string;
-  thread?: string;
   fromThread?: string;
   attachments?: readonly PluginMemberAttachment[];
   parts?: Message['parts'];
@@ -406,8 +405,8 @@ export function membersPlugin(home: Home): Plugin {
         ctx.runtime.emit('members.changed', { id });
         return Object.freeze<PluginMember>({
           id, sender,
-          send({ topicId, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable }) {
-            return plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, thread, fromThread, visibility, attachments, parts, threadable });
+          send({ topicId, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable }) {
+            return plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable });
           },
           reply({ credential, content, targets, attachments }) {
             return plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);

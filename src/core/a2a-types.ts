@@ -176,10 +176,9 @@ export const floorExcerpt = (message?: Message) => {
 export type SendInput = Pick<Message, 'visibility' | 'threadable'> & {
   topicId: string; from: Sender; content: string; targets?: string[]; replyTo?: string;
   requireRecipient?: boolean;
-  quote?: boolean; thread?: string; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
+  quote?: boolean; gather?: boolean; attachments?: readonly (string | PluginMemberAttachment)[]; sourceIds?: string[]; fromTopic?: string; fromThread?: string; summary?: string; parts?: Part[];
 };
 export type SendOptions = { recordChange?: (message: Message) => void };
-export type WakeGate = (topicId: string, memberId: string, waiting: readonly Message[]) => readonly string[];
 export type NewTopicSend = Pick<SendInput, 'from' | 'fromTopic' | 'content' | 'targets' | 'visibility' | 'requireRecipient'>;
 export type RecipientTopic = Pick<Topic, 'members' | 'defaultMember'>;
 export type MessageReceiver = NonNullable<PluginMemberRegistration['receive']>;
@@ -198,8 +197,7 @@ export interface A2A extends HandoffConsumer {
    * on the floor `fromThread` heads there; without one, on the floor of the member's running turn, else the main line.
    *
    * `replyTo`: the message this one answers. The reply joins that floor or starts a floor under that message.
-   * `quote` keeps a citation on the main line. Without an answer or citation, `thread` lets a plugin put a
-   * message under an existing floor head.
+   * `quote` keeps a citation on the main line. `gather` asks for a single completion once all clients finish.
    *
    * `parts`: structured content such as a card or an external excerpt. Excerpts carry their own original text.
    * Plugin members use explicit targets. Identities declared as conversation input share the
@@ -231,12 +229,6 @@ export interface A2A extends HandoffConsumer {
   turnModel(turnId: string): string | null;
   /** All unsettled addressed receipts, including in-flight, failed, canceled and currently ineligible inputs. */
   pending(filter: { topicId?: string; memberId?: string }): Pick<Unread, 'messageId' | 'memberId'>[];
-  /** Keep the returned message IDs unread until they are eligible for automatic turn delivery. */
-  registerWakeGate(gate: WakeGate): () => void;
-  /** Ask the ordinary delivery scheduler to check this topic again. */
-  wake(topicId: string): Promise<void>;
-  /** Close these pending receipts without adding input to a running turn. May join a send transaction. */
-  settle(memberId: string, messageIds: readonly string[]): number;
   /**
    * While held, normal delivery pauses. New messages are stored unread until delivery resumes.
    */

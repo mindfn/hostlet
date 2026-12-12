@@ -117,7 +117,7 @@ test('main-line operational notices become silentHandled only after all recipien
     targets: [ann.id],
     content: '!fail\n失败巡检',
   });
-  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && m.replyTo === nFailed.id && !m.read.length), 'failed reply to nFailed');
+  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && !m.read.length && t.a2a.turns(topic.id).some((turn) => turn.replyId === m.id && turn.trace?.delivered.includes(nFailed.id))), 'failed reply to nFailed');
   assert.equal((await fetchDetail(nFailed.id)).silentHandled, undefined, 'failed reply never collapses notice');
 
   // 4. Cards, conversational senders (owner, external IM connector) and in-floor notices never collapse.
@@ -145,7 +145,7 @@ test('main-line operational notices become silentHandled only after all recipien
     topicId: topic.id,
     from: fixtures.notifier().sender,
     to: [ann.id],
-    thread: mOwner.id,
+    replyTo: mOwner.id,
     content: '!say NO_REPLY\n历史楼内通知',
   });
   const specialIds = [nCard.id, mOwner.id, mBridge.id, nInFloor.id];
@@ -251,7 +251,7 @@ test('a new session keeps the single background position and separates failed no
     targets: [ann.id],
     content: '!fail\n异常巡检 GAMMA',
   });
-  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && m.replyTo === failedNotice.id && !m.read.length), 'failed notice turn');
+  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && !m.read.length && t.a2a.turns(topic.id).some((turn) => turn.replyId === m.id && turn.trace?.delivered.includes(failedNotice.id))), 'failed notice turn');
 
   assert.ok(seenInits.some((init) => init.addressed.includes(bridgeMsg.id) && init.messages.some(({ id }) => id === earlyOwner.id)));
   assert.ok(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).some(({ messageId }) => messageId === failedNotice.id));

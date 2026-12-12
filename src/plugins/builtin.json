@@ -32,7 +32,6 @@
     {"id": "ops", "version": null, "source": {"kind": "builtin", "path": "./ops"}, "installedAt": 0, "updatedAt": 0},
     {"id": "restart", "version": null, "source": {"kind": "builtin", "path": "./restart"}, "installedAt": 0, "updatedAt": 0},
     {"id": "recovery", "version": null, "source": {"kind": "builtin", "path": "./recovery"}, "installedAt": 0, "updatedAt": 0},
-    {"id": "gather", "version": null, "source": {"kind": "builtin", "path": "./gather"}, "installedAt": 0, "updatedAt": 0},
     {"id": "turn-budget", "version": null, "source": {"kind": "builtin", "path": "./turn-budget"}, "installedAt": 0, "updatedAt": 0},
     {"id": "member-health", "version": null, "source": {"kind": "builtin", "path": "./member-health"}, "installedAt": 0, "updatedAt": 0},
     {"id": "model-profiles", "version": null, "source": {"kind": "builtin", "path": "./model-profiles"}, "installedAt": 0, "updatedAt": 0}

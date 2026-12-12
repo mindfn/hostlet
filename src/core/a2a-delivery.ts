@@ -1,10 +1,11 @@
 /** Delivery: who is woken, what they are given, where replies go. Owns the addressed queue, cursors, depth,
- * wake gates, retry queue, prompt composition and the send path. Turn execution lives in a2a-kernel.ts; this
+ * result waits, retry queue, prompt composition and the send path. Turn execution lives in a2a-kernel.ts; this
  * module never touches turn tables or instance dispatch primitives. */
 import { randomBytes } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Ctx } from '../runtime/runtime.ts';
+import { deliveryWaits } from './a2a-waits.ts';
 import { address } from './address.ts';
 import { MAX_ATTACHMENT_BYTES } from './attachments.ts';
 import { blockedHandoffs } from './blocked-handoffs.ts';
@@ -21,7 +22,7 @@ import type { TurnKernel } from './a2a-kernel.ts';
 import type {
   A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
   PreparedInput, PriorAttempt, QueuedRetry, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
-  TurnInit, TurnKernelHooks, TurnRecord, Unread, WakeGate,
+  TurnInit, TurnKernelHooks, TurnRecord, Unread,
 } from './a2a-types.ts';
 import { floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
 
@@ -303,13 +304,15 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         const deleted = messages.deletedIds(ids);
         const visible = (m: Message) => !deleted.has(m.id);
         const delivered = addressed.filter(visible);
-        const trigger = delivered[0];
+        const own = new Set(delivered.map((m) => m.id));
+        const render = (m: Message) => own.has(m.id) ? waits.input(m, init.member.id) : m;
+        const trigger = delivered[0] && render(delivered[0]);
         if (!trigger && !init.note) {
           input = undefined;
           return;
         }
         const text = await compose({
-          ...init, running, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible),
+          ...init, running, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible).map(render),
           addressed: delivered.map((m) => m.id),
         });
         const attachmentPaths = delivered.filter((m) => deliveryVisible(m, init.member.id)).flatMap((m) => m.attachments);
@@ -322,6 +325,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   const handAgain = db.prepare('INSERT INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?) ON CONFLICT (message_id, member_id) DO UPDATE SET read_at = NULL');
   const redeliver = (message: Message, to: string[]) => {
     for (const memberId of to) {
+      if (waits.isResult(message, memberId)) continue;
       handAgain.run(message.topicId, message.id, memberId, message.seq ?? 0);
       stalled.get(key(message.topicId, memberId))?.delete(message.id);
     }
@@ -335,7 +339,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const waiting = (topicId: string, memberId: string) => pending({ topicId, memberId })
     .map(({ messageId }) => messages.stored(messageId)).filter((m): m is Message => !!m);
-  const wakeGates = new Set<WakeGate>();
   // Rebuild only for pairs with outstanding receipts. This cache never decides whether an item was settled.
   const stalled = new Map<string, Set<string>>();
   const awaitingDelivery = (topicId: string, memberId: string) => {
@@ -344,14 +347,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   /** The channel position through which an ordinary batch scanned the member's background. */
   const scanned = new WeakMap<RunningTurn, number>();
-  const dispatchable = (topicId: string, memberId: string, batch = awaitingDelivery(topicId, memberId)) => {
-    if (!wakeGates.size || !batch.length) return batch;
-    const heldIds = new Set<string>();
-    for (const gate of wakeGates) {
-      for (const id of gate(topicId, memberId, batch)) heldIds.add(id);
-    }
-    return batch.filter((message) => !heldIds.has(message.id));
-  };
   /** Marks them read; gives back the ones that were unread until now. */
   const read = (memberId: string, ids: readonly string[]) => {
     const mark = db.prepare('UPDATE a2a_addressed SET read_at = ? WHERE member_id = ? AND message_id = ? AND read_at IS NULL');
@@ -459,7 +454,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     && !m.parts.some((part) => part.type === 'card' || part.type === 'excerpt'
       || (part.type === 'reference' && part.dir !== 'out') || (part.type === 'text' && part.text.trim()));
   // Freeze the public background independently of receipts. Do the audience check before counting omissions.
-  const background = (topicId: string, memberId: string, cutoff: number) => {
+  const background = (topicId: string, memberId: string, cutoff: number, batch: Message[]) => {
+    const floors = new Set(batch.map((m) => m.thread ?? m.id));
     const start = cursorOf(topicId, memberId);
     const publicRefs = new Map<string, boolean>();
     const isPublic = (id: string) => {
@@ -474,10 +470,22 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if ((m.thread && !isPublic(m.thread)) || (m.replyTo && !isPublic(m.replyTo))) return false;
       return !m.to.length || !isOperationalNotice(m) || (m.from.kind === 'member' && members.get(m.from.id)?.needsHandling);
     });
-    const omitted = Math.max(0, candidates.length - config.get<number>('settings', 'a2a.recent'));
+    // Anchor a few recent roots, then fit the newest related nodes in the same public window.
+    const limit = config.get<number>('settings', 'a2a.recent');
+    const selected = new Set<string>();
+    const roots = limit ? candidates.filter((m) => !m.thread).slice(-Math.min(3, Math.ceil(limit / 2))) : [];
+    for (const m of roots) {
+      floors.add(m.id);
+      selected.add(m.id);
+    }
+    for (let i = candidates.length - 1; i >= 0 && selected.size < limit; i--) {
+      const m = candidates[i]!;
+      if (!m.thread || floors.has(m.thread)) selected.add(m.id);
+    }
+    const omitted = candidates.filter((m) => !selected.has(m.id));
     return {
-      messages: candidates.slice(omitted),
-      skipped: omitted ? { count: omitted, from: candidates[0]!.seq!, to: candidates[omitted - 1]!.seq! } : undefined,
+      messages: candidates.filter((m) => selected.has(m.id)),
+      skipped: omitted.length ? { count: omitted.length, from: omitted[0]!.seq!, to: omitted.at(-1)!.seq! } : undefined,
     };
   };
 
@@ -563,13 +571,13 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       batch = again.filter((id) => !postponed.has(id) && isUnreadAddressed.get(topicId, member.id, id))
         .map((id) => messages.stored(id)).filter((m): m is Message => !!m);
       options = {
-        replyTo: reply.replyTo ?? undefined, thread: reply.thread ?? undefined, visibility: reply.visibility, previous: input,
+        replyTo: reply.replyTo ?? sources[0], thread: reply.thread ?? undefined, visibility: reply.visibility, previous: input,
       };
       depth = turn.depth;
     }
     const ids = batch.map((m) => m.id);
     const own = ids.filter(atDefault(options.replyTo, options.thread, options.visibility));
-    const context = cutoff === undefined ? undefined : background(topicId, member.id, cutoff);
+    const context = cutoff === undefined ? undefined : background(topicId, member.id, cutoff, batch);
     const previous = options.previous?.turn;
     const mode: RetryMode = previous && previous.dispatchedAt !== null && previous.sessionId && previous.sessionId === sessionId
       && !opening && kernel.latestTurnId(topicId, member.id) === previous.id
@@ -651,7 +659,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       reply: { replyTo: live.replyTo, thread: live.thread, visibility },
     }, batch);
     const input = await prepare();
-    const eligible = new Set(dispatchable(live.topicId, member.id).map(({ id }) => id));
+    const eligible = new Set(awaitingDelivery(live.topicId, member.id).map(({ id }) => id));
     if (batch.some(({ id }) => !eligible.has(id) || live.delivered.includes(id))) return false;
     return appendInput(live, batch, input);
   };
@@ -671,14 +679,14 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         deliver(topicId, member, retry);
         return;
       }
-      const addressed = dispatchable(topicId, member.id);
+      const addressed = awaitingDelivery(topicId, member.id);
       const postponed = readingNow.get(pair);
       readingNow.delete(pair);
       const batch = postponed?.size ? addressed.filter(({ id }) => !postponed.has(id)) : addressed;
       if (batch.length) deliver(topicId, member, batch, postponed ?? undefined);
       else if (addressed.length) deliver(topicId, member, addressed);
     } else if (!live.followUpOf && !retryQueue.has(pair) && instances.canAppend(topicId, member.id)) {
-      const addressed = dispatchable(topicId, member.id).filter((m) => !live.delivered.includes(m.id) && !returned.get(live)?.has(m.id));
+      const addressed = awaitingDelivery(topicId, member.id).filter((m) => !live.delivered.includes(m.id) && !returned.get(live)?.has(m.id));
       if (addressed.length) return appendTo(live, member, addressed);
     }
   };
@@ -769,11 +777,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     for (const id of affected) void wake(id);
   };
 
+  const waits = deliveryWaits(ctx, kernel, {
+    available: (topic, id) => !!members.get(id)?.adapter && usable(id) && worksIn(topic)(id),
+    retrying: (topic, member, reply) => !!retryQueue.get(key(topic, member))?.some((r) => r.replyId === reply),
+    wake,
+  });
 
   const send = (input: SendInput, { returning, recordChange }: SendOptions & {
     returning?: { source: Message; replyId: string };
   } = {}): { message: Message; targets: string[] } => {
-    const { topicId, from, replyTo, quote, thread, attachments, fromTopic, fromThread, summary, visibility: requested } = input;
+    const { topicId, from, replyTo, quote, attachments, fromTopic, fromThread, summary, visibility: requested } = input;
     const given = resolveTargets(input.targets);
     const sender = from.kind === 'member' ? members.get(from.id) : undefined;
     const plugin = sender?.kind === 'plugin';
@@ -820,12 +833,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const conversational = isConversationalSender(from);
     const threadable = input.threadable ?? (conversational || hasCard ? undefined : false);
     if (replyTo !== undefined && answered?.topicId !== topicId) throw new Error(`这个主题里没有这条消息：${replyTo}`);
-    const floor = quote ? undefined : answered ? floorOf(answered) : thread;
-    if (floor !== undefined && !answered) {
-      // An already scheduled message keeps its floor even when the head has since been deleted.
-      const head = messages.stored(floor, { includeDeleted: true });
-      if (head?.topicId !== topicId || head.thread !== null) throw new Error(`这个主题里没有这栋楼：${floor}`);
-    }
+    const floor = !quote && answered ? answered.thread ?? answered.id : undefined;
+    const citation: Part | undefined = quote && answered
+      ? { type: 'reference', dir: 'in', address: address.message(topicId, answered.id), title: topic.title }
+      : sameTopicSourceRef;
     let visibility = returning ? returning.source.visibility : requested ?? (visibleTo(liveScope) ? answered?.visibility ?? liveScope : liveScope);
     const replyScope = plugin && Array.isArray(answered?.visibility) ? answered.visibility : undefined;
     if (replyScope && requested !== undefined && requested !== 'shadow') {
@@ -875,6 +886,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         handoffs.inherit(published.id, authority);
       }
       if (settleUnread) read(from.id, [replyTo!]);
+      if (input.gather) waits.register(published);
+      if (claim) waits.recordClaim(published);
       recordChange?.(published);
       if (current && claim) kernel.recordIndependentClaim(current, claim);
     };
@@ -893,11 +906,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       message = messages.publish({
         ...(returning && { id: returning.replyId }),
         topicId, from, content: person ? stripMentionMarks(content) : content, to, visibility,
-        ...(replyTo ? { replyTo } : {}), ...(floor ? { thread: floor } : {}),
+        replyTo: quote ? undefined : replyTo,
         ...(threadable !== undefined ? { threadable } : {}), ...(storedAttachments ? { attachments: storedAttachments } : {}),
         parts: relay ? [...(parts ?? []), {
           type: 'reference', dir: 'in', address: address.message(relay.topic.id, relay.receiptId), title: relay.topic.title,
-        }] : sameTopicSourceRef ? [...(parts ?? []), sameTopicSourceRef] : parts,
+        }] : citation ? [...(parts ?? []), citation] : parts,
         ...(note ? { note } : {}), ...(returning ? { read: [returning.source.id] } : claim ? { read: [claim] } : {}),
       }, publishChange);
     } catch (error) {
@@ -914,7 +927,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref]);
       } else {
         local = messages.publish({
-          id: relay.receiptId, topicId: relay.topic.id, from, visibility, thread: relay.thread, content: '', parts: [ref],
+          id: relay.receiptId, topicId: relay.topic.id, from, visibility, replyTo: relay.thread, content: '', parts: [ref],
         });
       }
     }
@@ -967,6 +980,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     silentHandledForOwner,
     onTurnIdle: (topicId) => { void wake(topicId); },
     onTurnSettled(live, outcome, settled) {
+      waits.settled(live);
       read(live.memberId, settled);
       const through = scanned.get(live);
       if (outcome === 'completed' && live.dispatchedAt !== undefined && through !== undefined) setCursor(live.topicId, live.memberId, through);
@@ -1031,7 +1045,8 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     ctx.on('message.appended', ({ message }) => {
       const { topicId, from } = message;
       const add = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
-      for (const memberId of message.to) add.run(topicId, message.id, memberId, message.seq!);
+      waits.recordClaim(message);
+      for (const memberId of message.to) if (!waits.isResult(message, memberId)) add.run(topicId, message.id, memberId, message.seq!);
       if (from.kind === 'member' && isPerson(from.id) && message.replyTo) read(from.id, [message.replyTo]);
       if (from.kind === 'member' && from.id === OWNER_ID) setCursor(topicId, OWNER_ID, message.seq!);
       else seedCursor.run(topicId, OWNER_ID, 0); // The first message in a new topic establishes its unread baseline.
@@ -1042,6 +1057,10 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     // back to whoever sent it) waits for them unread, as if it had just been said to them. That is a person's or a
     // plugin's doing, so no hand-over from member to member led to it.
     ctx.on('message.changed', ({ message, tell }) => {
+      if (message.status === 'processing') {
+        const live = kernel.liveSlot(message.topicId, message.from.id);
+        if (live?.messageId === message.id) live.thread = message.thread ?? undefined;
+      }
       if (!tell.length) return;
       redeliver(message, tell);
       db.prepare('DELETE FROM a2a_sent WHERE message_id = ?').run(message.id);
@@ -1294,12 +1313,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     recentContacts,
     withSilentHandled,
     pending,
-    wake,
-    registerWakeGate(gate: WakeGate) {
-      wakeGates.add(gate);
-      return () => { wakeGates.delete(gate); };
-    },
-    settle: (memberId: string, messageIds: readonly string[]) => read(memberId, messageIds).length,
     advanceOwnerCursor(topicId: string) {
       const seq = messages.lastSeq(topicId);
       if (seq > cursorOf(topicId, OWNER_ID)) {

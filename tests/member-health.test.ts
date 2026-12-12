@@ -437,9 +437,9 @@ test('handoff with pause leaves no pause message on handed work and routes the r
   assert.equal(pauseMessage.threadable, false);
   assert.ok(pauseMessage.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${remainingTopic.id}/${remainingFloor.id}`));
   assert.match(pauseMessage.content, /plan_set/);
-  // Replying to a member-health notice stays on the main line rather than opening a floor under it.
+  // An explicit reply always follows the selected notice.
   const followUp = t.a2a.send({ topicId: remainingTopic.id, from: { kind: 'member', id: next.id }, content: '我来接手', replyTo: pauseMessage.id }).message;
-  assert.equal(followUp.thread, null);
+  assert.equal(followUp.thread, pauseMessage.id);
 });
 
 test('a stale handoff with pause cannot disable the member or cancel a queued retry', async (ctx) => {

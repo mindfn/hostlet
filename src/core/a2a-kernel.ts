@@ -409,7 +409,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const live = store.tx((): RunningTurn => {
       const { delivered, read } = opts.inputs ?? { delivered: [], read: [] };
       const reply = previous ? messages.reopenReply(previous.reply.id, turnId)
-        : messages.openReply({ topicId, memberId, turnId, replyTo, thread, visibility: opts.visibility });
+        : messages.openReply({ topicId, memberId, turnId, replyTo: thread ? replyTo : undefined, visibility: opts.visibility });
       const attempt: RunningTurn = {
         turnId, topicId, memberId, messageId: reply.id, origin, depth, parts: [], startedAt, replyTo, thread,
         delivered, read: [...read], unclaimed: [...delivered],
@@ -536,8 +536,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
         to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to, read: outcome === 'completed' ? live.read : [], reason: error,
       }, (message) => {
-        hooks.onReplyClosed(live, message, relay);
         closeTurn(message.id, traceOf(live, finalTurnParts, outcome === 'completed'));
+        hooks.onReplyClosed(live, message, relay);
       });
     }
     const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
@@ -570,7 +570,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       const input = nextInput;
       settling.delete(k);
       const next = openTurn(topicId, memberId, 'host', live.depth, {
-        replyTo: turn.replyId, thread: live.thread, visibility, followUpOf: turnId,
+        replyTo: turn.replyId, thread: message?.thread ?? message?.id, visibility, followUpOf: turnId,
       });
       sendTurn(next, async () => ({ text: input }));
     }

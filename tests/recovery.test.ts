@@ -778,13 +778,13 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   failTurn(first.call, 'account', 'quota exhausted', Date.now() + 60_000);
   await until(() => (t.host.runtime.get('recovery').waiting(first.messageId, first.turnId)), 'first cooldown');
   t.a2a.send({ topicId: topic.id, from: owner, content: 'another floor', threadable: true });
-  t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'test' }, content: 'system note', thread: first.root.id });
-  t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'test' }, targets: [bob.id], content: 'bob tries in the floor', thread: first.root.id, visibility: [bob.id, owner.id] });
+  t.messages.publish({ topicId: topic.id, from: { kind: 'system', id: 'test' }, content: 'system note', replyTo: first.root.id });
+  t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'test' }, targets: [bob.id], content: 'bob tries in the floor', replyTo: first.root.id, visibility: [bob.id, owner.id] });
   await until(() => t.a2a.live(topic.id).some((item) => item.memberId === bob.id), 'bob failure turn to start');
   const failedBobTurn = t.a2a.live(topic.id).find((item) => item.memberId === bob.id)!;
   failTurn(calls.find((call) => call.input.turnId === failedBobTurn.turnId)!, 'account', 'bob quota');
   assert.equal((await status(t)).cooldowns.length, 1);
-  t.messages.publish({ topicId: topic.id, from: owner, content: 'human progress', thread: first.root.id });
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'human progress', replyTo: first.root.id });
   await untilStatus(t, (value) => value.cooldowns.length === 0, 'human progress in the floor to cancel cooldown');
 
   // A completed member reply in the same floor also cancels the cooldown.
@@ -792,7 +792,7 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   const second = await startInThread(t, calls, completedTopic.id, ann);
   failTurn(second.call, 'account', 'quota exhausted', Date.now() + 60_000);
   await until(() => (t.host.runtime.get('recovery').waiting(second.messageId, second.turnId)), 'second cooldown');
-  t.a2a.send({ topicId: completedTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol please answer', thread: second.root.id, visibility: [carol.id, owner.id] });
+  t.a2a.send({ topicId: completedTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol please answer', replyTo: second.root.id, visibility: [carol.id, owner.id] });
   await until(() => t.a2a.live(completedTopic.id).some((item) => item.memberId === carol.id), 'carol completion turn to start');
   const bobTurn = t.a2a.live(completedTopic.id).find((item) => item.memberId === carol.id)!;
   await until(() => calls.some((call) => call.input.turnId === bobTurn.turnId), 'carol turn to reach the client');
@@ -805,7 +805,7 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   const network = await startInThread(t, calls, networkTopic.id, ann);
   finish(network.call, 'failed');
   await untilStatus(t, (value) => value.items.some((item) => item.replyId === network.messageId), 'network failure to enter outage recovery');
-  t.messages.publish({ topicId: networkTopic.id, from: owner, content: 'handled in the floor', thread: network.root.id });
+  t.messages.publish({ topicId: networkTopic.id, from: owner, content: 'handled in the floor', replyTo: network.root.id });
   await untilStatus(t, (value) => value.items.length === 0, 'floor progress to prune outage pending');
   assert.equal(t.host.runtime.get('recovery').gaveUp(network.messageId, network.turnId), true);
   reachable = true;
@@ -902,7 +902,7 @@ test('a same-floor owner reply after 200 system notes cancels the cooldown', asy
   failTurn(first.call, 'account', 'Quota exhausted', retryAt);
   await until(() => t.host.runtime.get('recovery').waiting(first.messageId, first.turnId), 'quota cooldown is scheduled');
   for (let index = 0; index < 200; index++) {
-    t.messages.publish({ topicId: topic.id, thread: first.root.id, from: { kind: 'system', id: 'review' }, content: `System note ${index + 1}` });
+    t.messages.publish({ topicId: topic.id, replyTo: first.root.id, from: { kind: 'system', id: 'review' }, content: `System note ${index + 1}` });
   }
 
   const progress = t.a2a.send({ topicId: topic.id, from: owner, targets: [], replyTo: first.root.id, content: 'Already handled in this floor' }).message;
@@ -1025,7 +1025,7 @@ test('an outage item that is both expired and floor-advanced is dropped without 
   finish(second.call, 'failed');
   await untilStatus(t, (value) => value.items.length === 2, 'both network failures to enter outage recovery');
 
-  t.a2a.send({ topicId: secondTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol tries in the floor', thread: second.root.id, visibility: [carol.id, owner.id] });
+  t.a2a.send({ topicId: secondTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol tries in the floor', replyTo: second.root.id, visibility: [carol.id, owner.id] });
   await until(() => t.a2a.live(secondTopic.id).some((item) => item.memberId === carol.id), 'carol failure turn to start');
   const carolTurn = t.a2a.live(secondTopic.id).find((item) => item.memberId === carol.id)!;
   await until(() => calls.some((call) => call.input.turnId === carolTurn.turnId), 'carol turn to reach the client');
@@ -1051,7 +1051,7 @@ test('afterSeq ignores floor messages predating an in-place second failure', asy
   const topic = t.topics.create({ title: 'Reused sequence' });
   const first = await startInThread(t, calls, topic.id, ann);
   failTurn(first.call, 'account', 'first quota failure');
-  t.a2a.send({ topicId: topic.id, from: owner, content: 'context before the second attempt', thread: first.root.id });
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'context before the second attempt', replyTo: first.root.id });
   t.a2a.retry(topic.id, first.messageId, first.turnId);
   await until(() => calls.length === 2, 'the in-place retry to start');
   const secondTurnId = calls[1]!.input.turnId;

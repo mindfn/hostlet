@@ -99,7 +99,7 @@ for (const mode of ['ordinary', 'restart', 'retry', 'read now'] as const) {
     const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
     const topicId = lab.topics.create({ title: 'defer then fail' }).id;
     const send = (content: string, thread?: string) => lab.a2a.send({
-      topicId, from: owner, content, thread, targets: thread ? [member.id] : [],
+      topicId, from: owner, content, replyTo: thread, targets: thread ? [member.id] : [],
     }).message;
     lab.a2a.hold(true);
     const a = send('work A', send('head A').id);

@@ -71,7 +71,7 @@ async function consentHost() {
     return found.id;
   };
   /** The owner says something in the console, replying to a message. */
-  const say = async (content: string, place: { replyTo?: string; quote?: string; thread?: string; targets?: string[] } = {}) => {
+  const say = async (content: string, place: { replyTo?: string; quote?: string; targets?: string[] } = {}) => {
     const res = await fetch(`${t.host.url}/api/topics/${topic.id}/messages`, {
       method: 'POST', headers: { 'content-type': 'application/json', origin: t.host.url },
       body: JSON.stringify({ content, targets: [], ...place }),
@@ -129,7 +129,8 @@ test('only the owner\'s direct reply to the unchanged card, by its requester, co
   assert.match(await t.consent(id), /不是宿主核实过的机主原话/);
   // A main-line quote, or words merely put in the card's floor, are not a reply to it.
   assert.match(await t.consent((await t.say('好', { quote: id })).id), /不是直接回复/);
-  assert.match(await t.consent((await t.say('好', { thread: id })).id), /不是直接回复/);
+  const sibling = await t.say('补充', { replyTo: id });
+  assert.match(await t.consent((await t.say('好', { replyTo: sibling.id })).id), /不是直接回复/);
   const words = (await t.say('好', { replyTo: id })).id;
   assert.match(await t.consent(words, t.bob), /提请成员/);
   state.version = 2;

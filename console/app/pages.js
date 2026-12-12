@@ -2317,7 +2317,7 @@ A.hlMoveTo = function (d) {
   if (!p || t?.id !== p.topic || p.pending) return;
   const [id, ...ids] = p.ids;
   p.pending = true;
-  return hlFetch('POST', '/api/messages/' + id + '/move', { thread: d.thread || null, ids }).then(function (moved) {
+  return hlFetch('POST', '/api/messages/' + id + '/move', { replyTo: d.thread || null, ids }).then(function (moved) {
     if (HL.topic !== t) return;
     moved.forEach((message) => hlUpdateMessage(t, message));
     hlSyncChanged(t); hlStreamMarkDirty();

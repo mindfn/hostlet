@@ -443,8 +443,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
               ? targetReply.id : undefined;
             const { message } = reminder.send({
               topicId: id, content, targets,
-              ...(task.replyThread ? { thread: task.replyThread } : {}),
-              ...(replyTo ? { replyTo } : {}),
+              replyTo: replyTo ?? task.replyThread,
             });
             const single = { open: address.message(id, message.id) };
             finished.open = single.open;

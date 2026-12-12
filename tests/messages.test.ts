@@ -32,11 +32,13 @@ test('thread pages paginate with clamped limits and floor progress survives dele
   const t = await testHost();
   const topic = t.topics.create({ title: 'thread pages' });
   const head = t.messages.publish({ topicId: topic.id, from: owner, content: 'head' });
-  const one = t.messages.publish({ topicId: topic.id, from: owner, content: 'one', replyTo: head.id, thread: head.id });
-  const two = t.messages.publish({ topicId: topic.id, from: owner, content: 'two', replyTo: one.id, thread: head.id });
-  const three = t.messages.publish({ topicId: topic.id, from: owner, content: 'three', replyTo: two.id, thread: head.id });
+  const one = t.messages.publish({ topicId: topic.id, from: owner, content: 'one', replyTo: head.id });
+  const two = t.messages.publish({ topicId: topic.id, from: owner, content: 'two', replyTo: one.id });
+  const three = t.messages.publish({ topicId: topic.id, from: owner, content: 'three', replyTo: two.id });
   const ids = (page: Message[]) => page.map((m) => m.id);
   assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id })), [head.id, one.id, two.id, three.id]);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: two.id })), [head.id, one.id, two.id, three.id]);
+  assert.deepEqual(ids(t.messages.page(topic.id, { thread: three.id, limit: 2 })), [two.id, three.id]);
   assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, limit: 2 })), [two.id, three.id]);
   assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, after: one.seq!, limit: 2 })), [two.id, three.id]);
   assert.deepEqual(ids(t.messages.page(topic.id, { thread: head.id, before: three.seq!, limit: 1 })), [two.id]);
@@ -46,7 +48,7 @@ test('thread pages paginate with clamped limits and floor progress survives dele
 
   let tail = three;
   for (let i = 4; i <= 55; i++) {
-    tail = t.messages.publish({ topicId: topic.id, from: owner, content: `reply ${i}`, replyTo: tail.id, thread: head.id });
+    tail = t.messages.publish({ topicId: topic.id, from: owner, content: `reply ${i}`, replyTo: tail.id });
   }
   const unpaginated = t.messages.page(topic.id, { thread: head.id });
   assert.equal(unpaginated.length, 56, 'an unpaginated floor page returns the head and all 55 replies');
@@ -60,16 +62,16 @@ test('thread pages paginate with clamped limits and floor progress survives dele
 test('a batch move validates every selected message before revising the channel', async () => {
   const t = await testHost();
   const topic = t.topics.create({ title: '批量移动' });
-  const publish = (content: string, thread?: string) => t.messages.publish({ topicId: topic.id, from: owner, content, thread });
+  const publish = (content: string, thread?: string) => t.messages.publish({ topicId: topic.id, from: owner, content, replyTo: thread });
   const source = publish('Source'), destination = publish('Destination');
   const first = publish('First reply', source.id), second = publish('Second reply', source.id);
   const path = `/api/messages/${first.id}/move`;
   const move = (ids: string[]) => fetch(t.host.url + path, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ thread: destination.id, ids }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ replyTo: destination.id, ids }),
   });
   const channel = join(topic.dir, 'channel.jsonl');
   const before = readFileSync(channel, 'utf8');
-  assert.equal((await move([second.id, source.id])).status, 400);
+  assert.equal((await move([second.id, destination.id])).status, 400);
   assert.equal(readFileSync(channel, 'utf8'), before);
   assert.equal(t.messages.get(first.id)?.thread, source.id);
   const response = await move([second.id]);
@@ -88,7 +90,7 @@ test('a forward uses the destination default or names in the new note and keeps 
   const source = t.topics.create({ title: '来源' });
   const target = t.topics.create({ title: '去向', defaultMember: bob.id });
   const first = t.messages.publish({ topicId: source.id, from: owner, content: '@ann original first' });
-  const second = t.messages.publish({ topicId: source.id, from: owner, content: 'original second', thread: first.id });
+  const second = t.messages.publish({ topicId: source.id, from: owner, content: 'original second', replyTo: first.id });
   const hidden = t.messages.publish({ topicId: source.id, from: owner, content: 'hidden', visibility: [ann.id] });
   t.a2a.hold(true);
   const path = `/api/topics/${target.id}/relay`;
@@ -292,8 +294,8 @@ test('a fixed message address reports its position, floor and visibility even af
   const other = t.topics.create({ title: 'Another topic' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const head = t.messages.publish({ topicId: topic.id, from: owner, content: 'Open a floor' });
-  const child = t.messages.publish({ topicId: topic.id, from: owner, content: 'Inside the floor', thread: head.id });
-  const live = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_locate', thread: head.id });
+  const child = t.messages.publish({ topicId: topic.id, from: owner, content: 'Inside the floor', replyTo: head.id });
+  const live = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_locate', replyTo: head.id });
   const locate = (mid: string, id = topic.id) => json<MessageLocation>(t, `/api/topics/${id}/messages/${mid}/locate`);
 
   assert.deepEqual(await locate(head.id), { status: 'ok', id: head.id, seq: head.seq, thread: null, threadSeq: null, floorSeq: child.seq });
@@ -320,24 +322,28 @@ test('a person moves a message that went to the wrong place: out to the main lin
   const a = t.messages.publish({ topicId: topic.id, from: owner, content: 'Floor A' });
   const b = t.messages.publish({ topicId: topic.id, from: owner, content: 'Floor B' });
   const stray = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, to: [owner.id],
-    content: 'About B, posted in A', parts: [{ type: 'text', text: 'About B, posted in A' }], replyTo: a.id, thread: a.id, read: [a.id] });
-  const kept = t.messages.publish({ topicId: topic.id, from: owner, content: 'Really about A', thread: a.id });
+    content: 'About B, posted in A', parts: [{ type: 'text', text: 'About B, posted in A' }], replyTo: a.id, read: [a.id] });
+  const kept = t.messages.publish({ topicId: topic.id, from: owner, content: 'Really about A', replyTo: a.id });
   const elsewhere = t.messages.publish({ topicId: other.id, from: owner, content: 'Another topic' });
-  const live = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_move', thread: a.id });
+  const live = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_move', replyTo: a.id });
   const unpositioned = t.messages.openReply({ topicId: topic.id, memberId: ann.id, turnId: 'turn_main' });
   const hidden = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, visibility: [ann.id], content: 'Private' });
   const move = (id: string, thread: string | null) => fetch(`${t.host.url}/api/messages/${id}/move`, {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ thread }),
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ replyTo: thread }),
   });
   const locate = (id: string) => json<MessageLocation>(t, `/api/topics/${topic.id}/messages/${id}/locate`);
   const changed: Events['message.changed'][] = [];
   t.watchPush('message.changed', (event) => changed.push(event as Events['message.changed']));
   const waiting = t.a2a.unread(topic.id);
 
+  const legacy = await fetch(t.host.url + '/api/messages/' + stray.id + '/move', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ thread: b.id }),
+  });
+  assert.equal(legacy.status, 400, 'a request cannot change only the projected floor');
   const into = await move(stray.id, b.id);
   assert.equal(into.status, 200);
   assert.equal((await into.json() as Message).thread, b.id);
-  assert.deepEqual(t.messages.get(stray.id), { ...stray, thread: b.id });
+  assert.deepEqual(t.messages.get(stray.id), { ...stray, replyTo: b.id, thread: b.id });
   assert.deepEqual(await locate(stray.id), { status: 'ok', id: stray.id, seq: stray.seq, thread: b.id, threadSeq: b.seq, floorSeq: stray.seq });
   assert.deepEqual(t.messages.page(topic.id, { thread: a.id }).map(({ id }) => id), [a.id, kept.id]);
   assert.deepEqual(t.messages.page(topic.id, { thread: b.id }).map(({ id }) => id), [b.id, stray.id]);
@@ -347,34 +353,44 @@ test('a person moves a message that went to the wrong place: out to the main lin
   assert.deepEqual(changed.map(({ message, tell }) => [message.id, message.thread, tell]), [[stray.id, b.id, []], [stray.id, null, []]]);
   assert.deepEqual(t.a2a.unread(topic.id), waiting, 'a move does not redeliver the message');
   const lines = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line));
-  assert.deepEqual(lines.filter((line) => line.id === stray.id).map((line) => line.thread), [a.id, b.id, null], 'each move is one more line under the same id');
+  assert.ok(lines.every((line) => !('thread' in line) && !('root' in line)), 'only the reply edge is persisted');
+  assert.deepEqual(lines.filter((line) => line.id === stray.id).map((line) => line.replyTo), [a.id, b.id, null], 'each move is one more line under the same id');
 
   const refused = async (id: string, thread: string | null, pattern: RegExp) => {
     const response = await move(id, thread);
     assert.equal(response.status, 400);
     assert.match(((await response.json()) as { error: string }).error, pattern);
   };
-  await refused(a.id, b.id, /楼中楼/);
-  await refused(stray.id, kept.id, /主线上没有这条消息/);
-  await refused(stray.id, elsewhere.id, /主线上没有这条消息/);
-  await refused(stray.id, unpositioned.id, /主线上没有这条消息/);
-  await refused(stray.id, hidden.id, /主线上没有这条消息/);
-  await refused(stray.id, stray.id, /主线上没有这条消息/);
+  await refused(a.id, kept.id, /成环/);
+  assert.equal((await move(stray.id, kept.id)).status, 200);
+  assert.equal(t.messages.get(stray.id)?.thread, a.id);
+  assert.equal(t.messages.get(stray.id)?.replyTo, kept.id);
+  assert.equal((await move(kept.id, b.id)).status, 200);
+  assert.equal(t.messages.get(stray.id)?.thread, b.id);
+  assert.equal(t.messages.get(stray.id)?.replyTo, kept.id);
+  await refused(b.id, stray.id, /成环/);
+  assert.equal((await move(kept.id, null)).status, 200);
+  assert.equal(t.messages.get(stray.id)?.thread, kept.id);
+  assert.equal((await move(stray.id, null)).status, 200);
+  await refused(stray.id, elsewhere.id, /没有可回复的目标消息/);
+  await refused(stray.id, unpositioned.id, /没有可回复的目标消息/);
+  await refused(stray.id, hidden.id, /没有可回复的目标消息/);
+  await refused(stray.id, stray.id, /成环/);
   await refused(live.id, null, /还在进行中/);
   const tool = await memberTool(t, topic.id, ann);
-  assert.deepEqual(await tool('host_invoke', { name: 'messages.move', args: { id: stray.id, thread: b.id } }), {
+  assert.deepEqual(await tool('host_invoke', { name: 'messages.move', args: { id: stray.id, replyTo: b.id } }), {
     text: 'messages.move 不给成员：请人在控制台里做', isError: true,
   });
   t.topics.archive(topic.id);
   assert.equal((await move(stray.id, b.id)).status, 409);
-  assert.equal(changed.length, 2);
+  assert.equal(changed.length, 8);
   await t.close(true);
 
   const db = new DatabaseSync(join(t.home, 'hostlet.db'));
   db.exec('DROP TABLE messages');
   db.close();
   const restored = await testHost(t.home);
-  assert.deepEqual(restored.messages.get(stray.id), { ...stray, thread: null });
+  assert.deepEqual(restored.messages.get(stray.id), { ...stray, thread: null, replyTo: null });
   await restored.close();
 });
 
@@ -394,13 +410,13 @@ test('floor view paginates by latest floor activity without missing heads, dupli
   const s5 = pub('Main 5');
   const s6 = pub('Main 6');
   const s7 = pub('Main 7');
-  const replyA2 = pub('Floor A reply 1', { thread: headA.id, replyTo: headA.id }); // seq 8
+  const replyA2 = pub('Floor A reply 1', { replyTo: headA.id }); // seq 8
   const s9 = pub('Main 9');
   const s10 = pub('Main 10');
   const s11 = pub('Main 11');
   const s12 = pub('Main 12');
   const s13 = pub('Main 13');
-  const replyA3 = pub('Floor A reply 2', { thread: headA.id, replyTo: replyA2.id }); // seq 14
+  const replyA3 = pub('Floor A reply 2', { replyTo: replyA2.id }); // seq 14
 
   const get = (query: string) => json<Message[]>(t, `/api/topics/${topic.id}/messages?${query}`);
   const locate = (mid: string) => json<MessageLocation>(t, `/api/topics/${topic.id}/messages/${mid}/locate`);
@@ -437,7 +453,7 @@ test('floor view paginates by latest floor activity without missing heads, dupli
   assert.deepEqual((await get('view=floors&before=9&limit=5')).map((m) => m.seq), [1, 5, 6, 7, 8]);
 
   // Visibility-scoped reply only bumps the floor for readers who can see it.
-  const privateReply = pub('Only Ann sees this', { thread: headA.id, replyTo: replyA2.id, visibility: [ann.id] }); // seq 15
+  const privateReply = pub('Only Ann sees this', { replyTo: replyA2.id, visibility: [ann.id] }); // seq 15
   assert.equal(t.messages.forMember(ann.id).locate(topic.id, headA.id).status, 'ok');
   assert.equal((t.messages.forMember(ann.id).locate(topic.id, headA.id) as { floorSeq: number }).floorSeq, privateReply.seq);
   assert.equal((t.messages.forMember(bob.id).locate(topic.id, headA.id) as { floorSeq: number }).floorSeq, 8);
@@ -552,7 +568,7 @@ test('conversation search pages full visible history and uses authors and persis
   const publish = (content: string, extra: Partial<Parameters<Messages['publish']>[0]> = {}) =>
     t.messages.publish({ topicId: first.id, from: ann, content, ...extra });
   const root = publish('Floor root', { from: owner });
-  const ping = publish('Before Needle+[x] after', { thread: root.id, to: ['owner'] });
+  const ping = publish('Before Needle+[x] after', { replyTo: root.id, to: ['owner'] });
   t.a2a.markRead(first.id, owner.id, ping.id);
   assert.equal(t.a2a.unread(first.id).some((row) => row.messageId === ping.id), false);
   const mentionText = publish('@me needle+[x] without delivery');
@@ -636,8 +652,8 @@ test('conversation search keeps literal matching and yields before scanning an o
   const original = t.messages.publish({ topicId: topic.id, from: owner, content: '海边的消息检索 Kelvin\t teſt "quoted"' });
   const store = t.host.runtime.get('store');
   const insert = store.db.prepare(`
-    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at)
-    VALUES (?, ?, ?, 'member', 'owner', 'repeat filler', ?)
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at, root)
+    VALUES (?, ?, ?, 'member', 'owner', 'repeat filler', ?, ?1)
   `);
   store.tx(() => {
     for (let i = 0; i < 300; i++) {
@@ -757,7 +773,9 @@ test('shadow is handed only to its target and its full turn is read through expl
   assert.deepEqual((await json<Message[]>(t, `${url}/messages`)).map((message) => message.content).sort(),
     [publicMessage.message.content, 'public-output', 'public-output'].sort());
   const review = await json<(TurnRecord & { reply?: Message })[]>(t, `${url}/turns?detail=true`);
-  const turn = review.find((item) => item.reply?.replyTo === hidden.message.id)!;
+  const turn = review.find((item) => item.trace?.delivered.includes(hidden.message.id))!;
+  assert.equal(turn.reply?.replyTo, null);
+  assert.deepEqual(turn.reply?.read, [hidden.message.id]);
   assert.deepEqual([turn.memberId, turn.status, turn.reply?.content], [ann.id, 'completed', 'shadow-output']);
   assert.match(turn.inputText, /shadow-private/);
   assert.equal(turn.trace?.parts.some(({ type }) => type === 'tool'), true);
@@ -1247,15 +1265,17 @@ test('history pages and live replies identify deleted references without returni
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Floors' });
-  const publish = (content: string, refs?: { replyTo?: string; thread?: string }) => t.messages.publish({ topicId: topic.id, from: owner, content, ...refs });
+  const publish = (content: string, refs?: { replyTo?: string }) => t.messages.publish({ topicId: topic.id, from: owner, content, ...refs });
   const head = publish('removed floor title');
-  const inside = publish('floor reply', { replyTo: head.id, thread: head.id });
-  const quote = publish('main line quote', { replyTo: head.id });
+  const inside = publish('floor reply', { replyTo: head.id });
+  const quote = t.a2a.send({ topicId: topic.id, from: owner, targets: [], content: 'main line quote', replyTo: head.id, quote: true }).message;
+  assert.equal(quote.replyTo, null);
+  assert.ok(quote.parts.some((p) => p.type === 'reference' && p.address.endsWith(head.id)));
   const plain = publish('another subject');
   await remove(t, head.id);
 
   const path = `/api/topics/${topic.id}/messages`;
-  assert.deepEqual(await json<WithRefs<Message>[]>(t, `${path}?limit=2`), [{ ...out(quote), replyToDeleted: true }, out(plain)]);
+  assert.deepEqual(await json<WithRefs<Message>[]>(t, `${path}?limit=2`), [out(quote), out(plain)]);
   assert.deepEqual(await json<WithRefs<Message>[]>(t, `${path}?before=${quote.seq}`), [{ ...out(inside), replyToDeleted: true, threadDeleted: true }]);
 
   const wake = t.a2a.send({ topicId: topic.id, from: owner, targets: [ann.id], content: 'read the floor\n!slow 500\n!say done', replyTo: inside.id }).message;
@@ -1346,7 +1366,7 @@ test('message tools, prompt references, plans and memory hide the body and attac
   mkdirSync(join(topic.dir, 'attachments'));
   writeFileSync(join(topic.dir, attachment), 'kept file');
   const hidden = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: ann.id }, content: 'obsolete clue [附件1]', attachments: [attachment], to: [ann.id] });
-  const survivor = t.messages.publish({ topicId: topic.id, from: owner, content: 'visible reply', replyTo: hidden.id, thread: hidden.id });
+  const survivor = t.messages.publish({ topicId: topic.id, from: owner, content: 'visible reply', replyTo: hidden.id });
   const tool = await memberTool(t, topic.id, ann);
   const entry = t.host.runtime.get('entry');
   await entry.invoke('plans.note', { topic: planHome.id, title: 'A future task', message: hidden.id });
@@ -1614,8 +1634,8 @@ test('withPart and cards.pending keep insertion order for same-millisecond write
   const sameMs = 1_700_000_000_000;
   const parts = JSON.stringify([{ type: 'card', kind: 'choice', title: 'Tie', options: [{ id: '1', label: 'A' }], rev: 0, state: 'pending' }]);
   const insert = db.prepare(`
-    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, attachments, content, parts, read_ids, created_at)
-    VALUES (?, ?, ?, 'system', 'tester', '[]', '[]', 'Tie', ?, '[]', ?)
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, to_members, attachments, content, parts, read_ids, created_at, root)
+    VALUES (?, ?, ?, 'system', 'tester', '[]', '[]', 'Tie', ?, '[]', ?, ?1)
   `);
   insert.run('msg_z_first', topic.id, 1, parts, sameMs);
   insert.run('msg_a_second', topic.id, 2, parts, sameMs);

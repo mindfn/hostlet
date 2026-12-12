@@ -240,7 +240,7 @@ const timer = setInterval(() => {
   assert.match(result!.content, /后台任务结束.*退出码 0/);
   assert.match(result!.content, /输出（末尾部分）：\n```\njob-output/);
   assert.match(result!.content, /然后汇报/);
-  assert.deepEqual([result!.thread, result!.to, reply!.thread, reply!.replyTo], [null, [ann.id], null, result!.id]);
+  assert.deepEqual([result!.thread, result!.to, reply!.thread, reply!.replyTo, reply!.read], [null, [ann.id], null, null, [result!.id]]);
   await t.close();
 });
 
@@ -2024,13 +2024,13 @@ test('a main-line turn triggered by a system or plugin message does not absorb l
 
   const replies = t.messages.page(topic.id).filter((m) => m.from.id === ann.id);
   assert.equal(replies.length, 2);
-  assert.deepEqual([replies[0]!.thread, replies[0]!.replyTo, replies[0]!.read], [null, sysMsg.id, [sysMsg.id]], 'reply to main-line system/plugin notice stays on main line without opening a floor under it');
+  assert.deepEqual([replies[0]!.thread, replies[0]!.replyTo, replies[0]!.read], [null, null, [sysMsg.id]], 'reply to main-line system/plugin notice stays on main line without opening a floor under it');
   assert.deepEqual([replies[1]!.thread, replies[1]!.replyTo, replies[1]!.read], [ownerMsg.id, ownerMsg.id, [ownerMsg.id]]);
 
   // An in-floor plugin notice still keeps replies inside its existing floor.
   t.config.set('settings', 'a2a.autoAllow', true);
   const inFloorNotice = notice.send({
-    topicId: topic.id, targets: [ann.id], thread: ownerMsg.id,
+    topicId: topic.id, targets: [ann.id], replyTo: ownerMsg.id,
     content: '楼内后台任务完成\n!say 楼内跟进',
   }).message;
   await until(() => t.a2a.turns(topic.id).length === 3 && idle(), 'in-floor plugin notice reply');

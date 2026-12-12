@@ -192,7 +192,7 @@ test('wake_later lands on main line with source floor link by default, breaks ch
   assert.ok(reminder?.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));
   await until(() => restarted.a2a.live(topic.id).length === 0, 'the reminder turn to finish');
   const reply = restarted.messages.page(topic.id).at(-1)!;
-  assert.deepEqual([reply.thread, reply.replyTo], [null, reminder!.id]);
+  assert.deepEqual([reply.thread, reply.replyTo, reply.read], [null, null, [reminder!.id]]);
 
   // Re-scheduling from a main-line reminder turn does NOT inherit any source floor.
   const resumeSecond = pauseTurnInput(restarted);

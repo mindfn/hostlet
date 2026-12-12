@@ -175,9 +175,9 @@ for (const via of ['current floor', 'floor head', 'main line', 'reworded on the 
     const fact = () => t.a2a.blockedHandoffs(topic.id, 'owner')[0]!;
     const id = fact().id;
     const tellPat = { topicId: topic.id, from: actor('owner'), targets: [pat.id] };
-    t.a2a.send({ ...tellPat, thread: root.id, visibility: ['owner', pat.id], content: 'a private aside' });
+    t.a2a.send({ ...tellPat, replyTo: root.id, visibility: ['owner', pat.id], content: 'a private aside' });
     assert.ok(fact().canResume && !fact().contacts?.[pat.id], 'a private aside does not suppress public work');
-    const place = via === 'current floor' ? { thread: root.id } : via === 'floor head' ? { replyTo: root.id } : {};
+    const place = via === 'current floor' ? { replyTo: hop.id } : via === 'floor head' ? { replyTo: root.id } : {};
     const text = via === 'reworded on the main line' ? '@pat 麻烦看一下 11c272f 这版' : '@pat please review 11c272f';
     const manual = t.a2a.send({ ...tellPat, ...place, content: text }).message;
     if (via === 'current floor' || via === 'floor head') {
@@ -224,7 +224,7 @@ test('two outstanding handoffs to the same member in one floor settle only on an
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo' });
   const topic = t.topics.create({ title: 'Two reviews' });
   const first = t.say(topic.id, mention('lead') + ' prepare first').message;
-  const second = t.a2a.send({ topicId: topic.id, from: actor('owner'), thread: first.id,
+  const second = t.a2a.send({ topicId: topic.id, from: actor('owner'), replyTo: first.id,
     targets: [lead.id], content: 'prepare second' }).message;
   const firstHop = t.a2a.send({ topicId: topic.id, from: actor(lead.id), replyTo: first.id, targets: [author.id], content: 'assign first' }).message;
   const secondHop = t.a2a.send({ topicId: topic.id, from: actor(lead.id), replyTo: second.id, targets: [author.id], content: 'assign second' }).message;

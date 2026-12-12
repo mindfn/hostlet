@@ -909,7 +909,7 @@ test('a dispatch acknowledgment does not hand the plan back, and a new work turn
   const resume = pauseTurnInput(t);
   ctx.after(resume);
   t.a2a.send({ topicId: work.id, from: { kind: 'system', id: 'resume' }, targets: [ann.id],
-    thread: handoff, content: 'Continue work\n!say NO_REPLY' });
+    replyTo: handoff, content: 'Continue work\n!say NO_REPLY' });
   await until(() => t.a2a.live(work.id).some((turn) => turn.memberId === ann.id), 'the follow-up turn to start');
   const running = await read();
   assert.deepEqual([running.activity, running.waitingOn], [{ kind: 'advancing', reason: 'turn' }, undefined]);
@@ -985,9 +985,9 @@ test('a reply that hands the plan to someone waits for them, and a plan marked a
   assert.deepEqual([(await read(review)).activity, (await read(review)).waitingOn], [{ kind: 'waiting', reason: 'reply' }, 'owner']);
   const late = await read(review, minutes(61));
   assert.deepEqual([late.activity, late.waitingOn], [{ kind: 'stalled', reason: 'reply' }, 'owner']);
-  t.messages.publish({ topicId: work.id, from: { kind: 'system', id: 'restart' }, content: '宿主要重启', thread: handoff });
+  t.messages.publish({ topicId: work.id, from: { kind: 'system', id: 'restart' }, content: '宿主要重启', replyTo: handoff });
   assert.equal((await read(review, minutes(61))).waitingOn, 'owner', 'a host notice on the floor is not an answer');
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'plans' }, content: '规划提醒', thread: handoff });
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'plans' }, content: '规划提醒', replyTo: handoff });
   assert.equal((await read(review, minutes(61))).waitingOn, 'owner', 'nor is a plugin member posting there');
 
   const ask = t.messages.publish({ topicId: work.id, from: owner, content: 'Tidy up later' });
@@ -1012,7 +1012,7 @@ test('a reply that hands the plan to someone waits for them, and a plan marked a
   assert.deepEqual((await read(handed, minutes(31))).activity, { kind: 'stalled', reason: 'reply' },
     'an old unread review does not count as work in progress');
 
-  t.messages.publish({ topicId: work.id, from: owner, content: '验收意见', replyTo: delivered.id, thread: handoff, to: [ann.id] });
+  t.messages.publish({ topicId: work.id, from: owner, content: '验收意见', replyTo: delivered.id, to: [ann.id] });
   t.a2a.send({ topicId: work.id, from: owner, targets: [ann.id], content: '请改一下', replyTo: delivered.id });
   const answered = await read(review, minutes(61));
   assert.equal(answered.waitingOn, undefined, 'an answer on the plan ends the wait');
@@ -1048,7 +1048,7 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   const readAt = (elapsed: number) => planProgress(t.host.runtime, [oldAssignment], 60_000, first.since + elapsed)(oldAssignment);
   assert.equal(readAt(60_000).alert, undefined, 'an old assignment does not age a new declared wait');
   assert.equal(readAt(86_400_000).alert, 'waiting');
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Reading along', thread: root });
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Reading along', replyTo: root });
   mock.timers.tick(59_999);
   await list();
   assert.equal(nudges().length, 0);
@@ -1082,7 +1082,7 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   await list();
   assert.equal(nudges().length, 2, 'a new reason starts its own wait');
   const answered = t.messages.publish({
-    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核通过', thread: root, replyTo: nudges().at(-1)!.id,
+    topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核通过', replyTo: nudges().at(-1)!.id,
   });
   const replied = await list();
   assert.equal(replied.waiting, undefined, 'the awaited member answered in the original floor');
@@ -1124,7 +1124,7 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   const rootReminder = nudges().find((m) => m.content.includes('待再次复核'));
   assert.ok(rootReminder);
   const { message: context } = t.a2a.send({
-    topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '补充复核说明', targets: [], thread: rootReminder.id,
+    topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '补充复核说明', targets: [], replyTo: rootReminder.id,
   });
   const { message: threadedReply } = t.a2a.send({
     topicId: work.id, from: { kind: 'member', id: pat.id }, content: '复核已完成', replyTo: context.id,
@@ -1149,7 +1149,7 @@ test('declared review reminders stay with the actual request and its audience, i
   const { body: plan } = await api(t, 'POST', '/api/topics/' + work.id + '/plans', { title: 'Candidate review', doc: summaryDoc(work) });
   const started = (await api(t, 'POST', '/api/plans/' + plan.id + '/start', { topic: work.id, member: ann.id })).body.jump.url.split('/')[1];
   const floor = t.messages.publish({ topicId: review.id, from, content: 'Release candidate' });
-  const request = t.messages.publish({ topicId: review.id, thread: floor.id, from, visibility, content: 'Review candidate 11c272f' });
+  const request = t.messages.publish({ topicId: review.id, replyTo: floor.id, from, visibility, content: 'Review candidate 11c272f' });
   const where = address.message(review.id, request.id);
   const seen = (id: string) => t.messages.forMember(id).page(review.id).filter((m) => m.from.id === 'plans');
   const book = () => kept(t, work.id)[0]!;
@@ -1157,7 +1157,7 @@ test('declared review reminders stay with the actual request and its audience, i
     id: plan.id, where: request.id, waiting: { on, why: 'Review candidate 11c272f' },
   });
   const speak = (topicId: string, thread: string, content: string) => t.messages.publish({
-    topicId, thread, from: { kind: 'member', id: pat.id }, visibility, content,
+    topicId, replyTo: thread, from: { kind: 'member', id: pat.id }, visibility, content,
   });
   speak(review.id, floor.id, 'Feedback on an older candidate');
   await declare('@pat');
@@ -1606,7 +1606,7 @@ test('a member working in the plan topic can say it waits for the owner; the row
   const get = async () => (await api(t, 'GET', '/api/plans')).body.find((p: Plan) => p.id === noted.id);
   assert.deepEqual([(await get()).responsible, (await get()).jump.kind], [ann.id, 'handoff']);
 
-  const progress = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '接口通了 #plans/' + noted.id, thread: root });
+  const progress = t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '接口通了 #plans/' + noted.id, replyTo: root });
   t.messages.publish({ topicId: elsewhere.id, from: { kind: 'member', id: ann.id }, content: '顺带提一句 #plans/' + noted.id });
   assert.deepEqual((await get()).jump, { kind: 'current', url: address.message(work.id, progress.id) }, 'a word in another topic does not move the jump');
 
@@ -1615,10 +1615,10 @@ test('a member working in the plan topic can say it waits for the owner; the row
   const plan = await get();
   assert.deepEqual([plan.responsible, plan.waiting.on], ['owner', 'owner']);
   assert.deepEqual(plan.jump, { kind: 'current', url: address.message(work.id, question.id) }, 'the jump goes where the wait was asked');
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '先做别的 #plans/' + noted.id, thread: root });
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: ann.id }, content: '先做别的 #plans/' + noted.id, replyTo: root });
   assert.equal((await get()).jump.url, address.message(work.id, question.id), 'a later word in passing does not move it');
 
-  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '用本地的', replyTo: question.id, thread: question.id });
+  t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: '用本地的', replyTo: question.id });
   for (let i = 0; i < 40 && (await get()).waiting; i++) await new Promise((resolve) => setTimeout(resolve, 50));
   assert.equal((await get()).waiting, undefined, 'answering where it was asked ends the wait, outside the handoff floor too');
 });
@@ -1955,7 +1955,8 @@ test('a failed reply to an idle reminder marks the plan blocked and never infers
   const reminderId = afterReminderFail.reminder.split('/')[1];
   const failedTurn = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
   const failedReply = t.messages.get(failedTurn.replyId)!;
-  assert.equal(failedReply.replyTo, reminderId, 'failed turn directly answered the reminder');
+  assert.equal(failedReply.replyTo, null);
+  assert.equal(failedTurn.trace?.delivered[0], reminderId, 'failed turn was triggered by the reminder');
   assert.equal(afterReminderFail.activity.kind, 'blocked', 'failed reminder turn must not be skipped');
   assert.equal(afterReminderFail.activity.reason, 'failure');
   assert.equal(afterReminderFail.activity.detail, 'model rate limit');
@@ -1973,7 +1974,7 @@ test('a failed reply to an idle reminder marks the plan blocked and never infers
 
   // A failed reply from a declared waiter must not clear plan.waiting either.
   await api(t, 'PATCH', '/api/plans/' + noted.id, { waiting: { on: pat.id, why: '待复核' } });
-  const failedWait = t.messages.openReply({ topicId: topic.id, memberId: pat.id, replyTo: reminderId, thread: floor, turnId: 'turn_pat_fail' });
+  const failedWait = t.messages.openReply({ topicId: topic.id, memberId: pat.id, replyTo: reminderId, turnId: 'turn_pat_fail' });
   t.messages.closeReply(failedWait.id, { content: '部分输出', parts: [], status: 'failed', reason: 'rate limit' });
   const stillWaiting = await read();
   assert.equal(stillWaiting.waiting?.on, pat.id, 'a failed reply must not resolve a declared wait');

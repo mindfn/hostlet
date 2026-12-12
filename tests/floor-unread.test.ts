@@ -125,12 +125,12 @@ test('all floors scan a single background window even when the next input is on 
   const topicId = topic.id;
   t.a2a.hold(true);
   const a1 = t.a2a.send({ topicId, from: owner, content: '@ann A1\n!say floor-a-response', targets: [ann.id] }).message;
-  t.messages.publish({ topicId, from: owner, content: 'A middle context', replyTo: a1.id, thread: a1.id });
+  t.messages.publish({ topicId, from: owner, content: 'A middle context', replyTo: a1.id });
   t.a2a.hold(false);
   await waitIdle(t, topicId, 'floor A first reply');
 
   // The next ordinary turn scans this note, wherever its default reply goes.
-  t.messages.publish({ topicId, from: owner, content: 'A postscript after the first answer', replyTo: a1.id, thread: a1.id });
+  t.messages.publish({ topicId, from: owner, content: 'A postscript after the first answer', replyTo: a1.id });
   t.a2a.send({ topicId, from: owner, content: '@ann B1\n!say floor-b-response', targets: [ann.id] });
   await waitIdle(t, topicId, 'floor B reply');
   t.messages.publish({ topicId, from: owner, content: 'mainline during in-floor work' });
@@ -140,7 +140,7 @@ test('all floors scan a single background window even when the next input is on 
   const a2Input = inputOf(t, topicId, ann.id);
   assert.match(a2Input, /A2/);
   assert.match(inputOf(t, topicId, ann.id, 0), /A middle context/);
-  assert.match(inputOf(t, topicId, ann.id, 1), /A postscript after the first answer/);
+  assert.doesNotMatch(inputOf(t, topicId, ann.id, 1), /A postscript after the first answer/, "the old unrelated floor has no unread root");
   assert.doesNotMatch(a2Input, /A postscript after the first answer|A middle context/);
   assert.match(a2Input, /mainline during in-floor work/);
   assert.doesNotMatch(a2Input, /floor-b-response/, 'own replies stay out of the window');
@@ -159,35 +159,35 @@ test('all floors scan a single background window even when the next input is on 
   await t.close();
 });
 
-test('first visit to an old floor gets its head, direct target and newest same-floor background within the budget', async () => {
+test('first visit to an old floor gets the unread head, related nodes and bounded parent excerpts', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'old floor' });
   const topicId = topic.id;
   t.config.set('settings', 'a2a.recent', 3);
   const head = t.messages.publish({ topicId, from: owner, content: 'old floor head' });
-  const x1 = t.messages.publish({ topicId, from: owner, content: 'floor background one', replyTo: head.id, thread: head.id });
-  const x2 = t.messages.publish({ topicId, from: owner, content: 'floor background two', replyTo: x1.id, thread: head.id });
-  const x3 = t.messages.publish({ topicId, from: owner, content: 'floor background three', replyTo: x2.id, thread: head.id });
-  const x4 = t.messages.publish({ topicId, from: owner, content: 'floor background four', replyTo: x3.id, thread: head.id });
-  t.messages.publish({ topicId, from: owner, content: 'scoped floor secret', replyTo: x4.id, thread: head.id, visibility: [ann.id] });
-  const x5 = t.messages.publish({ topicId, from: owner, content: 'directly answered background', replyTo: x4.id, thread: head.id });
+  const x1 = t.messages.publish({ topicId, from: owner, content: 'floor background one', replyTo: head.id });
+  const x2 = t.messages.publish({ topicId, from: owner, content: 'floor background two', replyTo: x1.id });
+  const x3 = t.messages.publish({ topicId, from: owner, content: 'floor background three', replyTo: x2.id });
+  const x4 = t.messages.publish({ topicId, from: owner, content: 'floor background four', replyTo: x3.id });
+  t.messages.publish({ topicId, from: owner, content: 'scoped floor secret', replyTo: x4.id, visibility: [ann.id] });
+  const x5 = t.messages.publish({ topicId, from: owner, content: 'directly answered background', replyTo: x4.id });
   const direct = t.a2a.send({ topicId, from: owner, content: '@ann please answer the floor', targets: [ann.id], replyTo: x5.id }).message;
   await waitIdle(t, topicId, 'first floor visit');
 
   const input = inputOf(t, topicId, ann.id);
-  for (const text of ['old floor head', 'floor background three', 'floor background four', 'directly answered background', 'please answer the floor']) assert.match(input, new RegExp(text));
-  assert.doesNotMatch(input, /: floor background one|: floor background two/, 'oldest background is omitted first');
+  for (const text of ['old floor head', 'floor background four', 'directly answered background', 'please answer the floor']) assert.match(input, new RegExp(text));
+  assert.doesNotMatch(input, /floor background one|floor background two/, 'oldest background is omitted first');
   assert.doesNotMatch(input, /scoped floor secret/, 'a public turn does not receive scoped floor messages');
-  assert.match(input, /另有 3 条旁观消息省略/);
-  assert.ok(input.includes(`topic_read(after=${head.seq! - 1})`));
+  assert.match(input, /3 条旁观消息省略/);
+  assert.ok(input.includes(`topic_read(thread=${direct.id})`));
   assert.equal((input.match(/directly answered background/g) ?? []).length, 1, 'a direct target is deduplicated');
 
   const again = t.a2a.send({ topicId, from: owner, content: '@ann incremental follow-up', targets: [ann.id], replyTo: direct.id }).message;
   await waitIdle(t, topicId, 'incremental floor revisit');
   const next = inputOf(t, topicId, ann.id);
   assert.match(next, /incremental follow-up/);
-  assert.doesNotMatch(next, /: old floor head|: floor background three|: floor background four/, 'a revisit in the same session is incremental');
+  assert.doesNotMatch(next, /old floor head|floor background three|floor background four/, 'a revisit reaches up only two levels');
   assert.ok(again.seq);
   await t.close();
 });
@@ -200,9 +200,9 @@ test('a long background item costs just one clipped anchor beside a full directe
   t.config.set('settings', 'a2a.recent', 8);
   const head = t.messages.publish({ topicId, from: owner, content: 'budget floor head' });
   const hugeText = `huge-${'好'.repeat(6200)}`;
-  t.messages.publish({ topicId, from: owner, content: hugeText, replyTo: head.id, thread: head.id });
-  const target = t.messages.publish({ topicId, from: owner, content: 'small direct target', replyTo: head.id, thread: head.id });
-  t.messages.publish({ topicId, from: owner, content: 'small newest background', replyTo: target.id, thread: head.id });
+  t.messages.publish({ topicId, from: owner, content: hugeText });
+  const target = t.messages.publish({ topicId, from: owner, content: 'small direct target', replyTo: head.id });
+  t.messages.publish({ topicId, from: owner, content: 'small newest background', replyTo: target.id });
   t.a2a.send({ topicId, from: owner, content: '@ann budget question', targets: [ann.id], replyTo: target.id });
   await waitIdle(t, topicId, 'budget floor turn');
   const input = inputOf(t, topicId, ann.id);
@@ -221,14 +221,14 @@ test('an oversized floor head has a short anchor while the directed item stays i
   t.config.set('settings', 'a2a.recent', 5);
   const tail = 'OVERSIZED_HEAD_TAIL';
   const head = t.messages.publish({ topicId, from: owner, content: `${'🙂'.repeat(6100)}${tail}` });
-  const target = t.messages.publish({ topicId, from: owner, content: 'small direct target under an oversized head', replyTo: head.id, thread: head.id });
-  t.messages.publish({ topicId, from: owner, content: 'small newest background under an oversized head', replyTo: target.id, thread: head.id });
+  const target = t.messages.publish({ topicId, from: owner, content: 'small direct target under an oversized head', replyTo: head.id });
+  t.messages.publish({ topicId, from: owner, content: 'small newest background under an oversized head', replyTo: target.id });
   t.a2a.send({ topicId, from: owner, content: '@ann answer under the oversized head', targets: [ann.id], replyTo: target.id });
   await waitIdle(t, topicId, 'oversized-head floor turn');
   const input = inputOf(t, topicId, ann.id);
   assert.match(input, /small direct target under an oversized head/, 'the direct target is exempt from the background budget');
   assert.match(input, /answer under the oversized head/, 'the batch is exempt from the background budget');
-  assert.match(input, /small newest background under an oversized head/, 'small newer background still fits');
+  assert.match(input, /small newest background under an oversized head/, 'an unread sibling is a short anchor');
   assert.doesNotMatch(input, new RegExp(tail), 'the oversized floor head itself is omitted');
   assert.ok(input.includes(head.id) && input.includes('message_get'));
   assert.ok(input.includes('🙂'.repeat(59) + '…'));
@@ -368,6 +368,7 @@ test('a floor reference excerpt uses sixty Unicode characters and expands only o
   const topicId = topic.id;
   const head = t.a2a.send({ topicId, from: owner, content: `${'🙂'.repeat(70)}`, targets: [ann.id] }).message;
   await waitIdle(t, topicId, 'initial floor turn');
+  await t.instances.seal(topicId, ann.id);
   t.a2a.hold(true);
   t.a2a.send({ topicId, from: owner, content: '@ann second in floor', targets: [ann.id], replyTo: head.id });
   t.a2a.send({ topicId, from: owner, content: '@ann third in floor', targets: [ann.id], replyTo: head.id });
@@ -391,12 +392,12 @@ test('topic_read paginates floors and cross-floor reads do not settle or merge i
   const live = t.a2a.live(topicId)[0]!;
 
   const bHead = t.messages.publish({ topicId, from: owner, content: 'B head' });
-  const b1 = t.messages.publish({ topicId, from: owner, content: 'B one', replyTo: bHead.id, thread: bHead.id });
-  const b2 = t.messages.publish({ topicId, from: owner, content: 'B two', replyTo: b1.id, thread: bHead.id });
+  const b1 = t.messages.publish({ topicId, from: owner, content: 'B one', replyTo: bHead.id });
+  const b2 = t.messages.publish({ topicId, from: owner, content: 'B two', replyTo: b1.id });
   const bTask = t.a2a.send({ topicId, from: owner, content: '@ann B task', targets: [ann.id], replyTo: b2.id }).message;
   const client = await mcp(t, topicId, ann.id);
 
-  const tail = await client.tool('hostlet', 'topic_read', { thread: bHead.id, limit: 1 });
+  const tail = await client.tool('hostlet', 'topic_read', { thread: bTask.id, limit: 1 });
   assert.equal(tail.isError, false);
   assert.match(tail.text, new RegExp(`#${bTask.seq}[\\s\\S]*B task`));
   assert.doesNotMatch(tail.text, /B one|B two/, 'a tail read of limit 1 returns only the tail');
@@ -433,7 +434,7 @@ test('a reopened session receives intervening public background from all floors'
   const a1 = t.a2a.send({ topicId, from: owner, content: '@ann floor A opening\n!say floor-a-done', targets: [ann.id] }).message;
   await waitIdle(t, topicId, 'floor A before sealing');
   const bHead = t.messages.publish({ topicId, from: owner, content: 'floor B head' });
-  t.messages.publish({ topicId, from: owner, content: 'floor B detail', replyTo: bHead.id, thread: bHead.id });
+  t.messages.publish({ topicId, from: owner, content: 'floor B detail', replyTo: bHead.id });
   await t.instances.seal(topicId, ann.id);
   t.a2a.send({ topicId, from: owner, content: '@ann floor A continuation', targets: [ann.id], replyTo: a1.id });
   await waitIdle(t, topicId, 'reopened floor A session');
@@ -449,12 +450,12 @@ test('sealed replay carries the direct anchor without scanning any background', 
   const topic = t.topics.create({ title: 'replay floor history' });
   const topicId = topic.id;
   const head = t.messages.publish({ topicId, from: owner, content: 'replay floor head' });
-  t.messages.publish({ topicId, from: owner, content: 'prior floor context', replyTo: head.id, thread: head.id });
+  t.messages.publish({ topicId, from: owner, content: 'prior floor context', replyTo: head.id });
   t.a2a.send({ topicId, from: owner, content: '@ann retry me\n!fail', targets: [ann.id], replyTo: head.id });
   await until(() => t.a2a.turns(topicId)[0]?.status === 'failed', 'the original floor turn to fail');
   const [failed] = t.a2a.turns(topicId);
   const otherHead = t.messages.publish({ topicId, from: owner, content: 'another floor head' });
-  t.messages.publish({ topicId, from: owner, content: 'LATER IN ANOTHER FLOOR', replyTo: otherHead.id, thread: otherHead.id });
+  t.messages.publish({ topicId, from: owner, content: 'LATER IN ANOTHER FLOOR', replyTo: otherHead.id });
   await t.instances.seal(topicId, ann.id);
   assert.equal(t.a2a.retry(topicId, failed!.replyId, failed!.id).mode, 'replay');
   await until(() => t.a2a.turns(topicId).length === 2 && t.a2a.turns(topicId)[0]?.status === 'failed', 'the replayed floor turn to fail again');
@@ -749,9 +750,9 @@ test('a missing public cursor starts a bounded window without changing delivery 
   const topicId = t.topics.create({ title: 'legacy floor revisit' }).id;
   t.config.set('settings', 'a2a.recent', 3);
   const head = t.messages.publish({ topicId, from: owner, content: 'legacy floor head' });
-  t.messages.publish({ topicId, from: owner, content: 'legacy background one', replyTo: head.id, thread: head.id });
-  const x2 = t.messages.publish({ topicId, from: owner, content: 'legacy background two', replyTo: head.id, thread: head.id });
-  t.messages.publish({ topicId, from: owner, content: 'legacy background three', replyTo: x2.id, thread: head.id });
+  t.messages.publish({ topicId, from: owner, content: 'legacy background one', replyTo: head.id });
+  const x2 = t.messages.publish({ topicId, from: owner, content: 'legacy background two', replyTo: head.id });
+  t.messages.publish({ topicId, from: owner, content: 'legacy background three', replyTo: x2.id });
   const direct = t.a2a.send({ topicId, from: owner, content: '@ann legacy first visit', targets: [ann.id], replyTo: x2.id }).message;
   await waitIdle(t, topicId, 'the legacy first visit');
 
@@ -966,7 +967,7 @@ test('an omission notice lets coverage pass over the omitted background', async 
   send('Latest agenda note', { targets: [], replyTo: head.id });
   send('Read this agenda\n!say ready', { replyTo: head.id });
   await until(() => turns().length === 1 && idleIn(t, topicId), 'the first turn to finish');
-  assert.match(turns()[0]!.inputText, /另有 2 条旁观消息省略，序号 1–2/, 'the public head and the older note are outside the tail');
+  assert.match(turns()[0]!.inputText, /另有 2 条旁观消息省略，序号 2–3/, 'the head anchors the tree and the sibling notes exceed the budget');
   send('Proceed with the agenda\n!say done', { replyTo: head.id });
   await until(() => turns().length === 2 && idleIn(t, topicId), 'the follow-up to finish');
   assert.doesNotMatch(turns()[1]!.inputText, /First agenda note/, 'the omitted note counts as covered and is not repeated');
@@ -1001,4 +1002,68 @@ test('a turn resumed after a restart can read a later same-floor message without
   await until(() => !pending(t, late.id) && idleIn(t, topicId), 'the late message to be delivered after the recovery turn', 15_000);
   assert.ok(turns(t).at(-1)!.inputText.includes(late.id), 'it arrives in a turn of its own');
   await t.close();
+});
+
+test('fifty unread nodes: directed trees come first and only two old parent excerpts survive', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicId = t.topics.create({ title: 'bounded trees' }).id;
+  const note = (content: string, replyTo?: string) => t.messages.publish({ topicId, from: owner, content, replyTo });
+  const head = note('OLD_ROOT_SECRET');
+  const prior = note('OLD_GRAND', head.id);
+  const parent = note('OLD_PARENT ' + 'x'.repeat(80) + 'UNCLIPPED', prior.id);
+  const ask = (content: string, replyTo?: string) => t.a2a.send({ topicId, from: owner, targets: [ann.id], content, replyTo }).message;
+  ask('start scan\n!say started');
+  await waitIdle(t, topicId);
+  t.a2a.hold(true);
+  const a = ask('QUESTION_A\n!say answer A', parent.id);
+  for (let i = 0; i < 15; i++) {
+    const root = note('FLOOR_' + i);
+    const child = note('NODE_' + i, root.id);
+    note('DETAIL_' + i, child.id);
+  }
+  note('LATEST_A', head.id);
+  const b = note('HEAD_B');
+  note('LATEST_B', b.id);
+  const other = ask('QUESTION_B\n!say answer B', b.id);
+  assert.equal(other.seq! - a.seq! + 1, 50);
+  t.a2a.hold(false);
+  await waitIdle(t, topicId);
+  const turns = t.a2a.turns(topicId).reverse().slice(1);
+  const input = turns[0]!.inputText;
+  assert.deepEqual(turns.map((turn) => turn.trace!.delivered), [[a.id, other.id], [other.id]]);
+  assert.deepEqual(turns.map((turn) => turn.trace!.read), [[a.id], [other.id]]);
+  for (const id of [a.id, other.id, b.id, parent.id, prior.id]) assert.ok(input.includes(id));
+  assert.match(input, /OLD_GRAND[\s\S]*OLD_PARENT[\s\S]*QUESTION_A[\s\S]*QUESTION_B[\s\S]*旁观背景[\s\S]*HEAD_B[\s\S]*LATEST_B/);
+  assert.match(input, /LATEST_A/);
+  assert.doesNotMatch(input, /OLD_ROOT_SECRET|UNCLIPPED|DETAIL_0\b/);
+  assert.match(input, /条旁观消息省略/);
+  assert.equal(input.split('OLD_PARENT').length, 2);
+});
+
+test('one hundred reply edges cost a fixed number of short anchors and any child opens the same floor', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicId = t.topics.create({ title: 'deep links' }).id;
+  const head = t.messages.publish({ topicId, from: owner, content: 'ROOT_NODE' });
+  let last = head;
+  for (let depth = 1; depth <= 100; depth++) {
+    last = t.messages.publish({ topicId, from: owner, replyTo: last.id, content: 'DEPTH_' + depth + ' ' + 'y'.repeat(300) });
+  }
+  const ask = t.a2a.send({ topicId, from: owner, targets: [ann.id], replyTo: last.id, content: 'BOTTOM\n!say done' }).message;
+  await waitIdle(t, topicId);
+  const text = inputOf(t, topicId, ann.id);
+  assert.match(text, /BOTTOM/);
+  assert.ok(text.includes('topic_read(thread=' + ask.id + ')'));
+  assert.match(text, /DEPTH_99/);
+  assert.match(text, /DEPTH_100/);
+  assert.doesNotMatch(text, /DEPTH_50|y{61}/);
+  assert.ok((text.match(/DEPTH_/g) ?? []).length <= 6);
+  const reader = t.messages.forMember(ann.id);
+  assert.deepEqual(reader.page(topicId, { thread: last.id }), reader.page(topicId, { thread: head.id }));
+  assert.equal(reader.page(topicId, { thread: ask.id }).length, 103);
+  const plan = t.host.runtime.get('store').db.prepare('EXPLAIN QUERY PLAN SELECT id FROM messages WHERE topic_id = ? AND root = ? ORDER BY seq');
+  assert.match(JSON.stringify(plan.all(topicId, head.id)), /messages_topic_root_seq/);
 });

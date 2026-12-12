@@ -426,11 +426,11 @@ test('fts-tree expands exactly one explicit hop and maintains all four edge type
   const floor = t.topics.create({ title: 'Conversation' });
   const from = { topicId: floor.id, from: owner };
   const root = t.messages.publish({ ...from, content: 'Opening message' });
-  const secondHop = t.messages.publish({ ...from, content: 'Unrelated sibling reply', thread: root.id, replyTo: root.id });
+  const secondHop = t.messages.publish({ ...from, content: 'Unrelated sibling reply', replyTo: root.id });
   const linked = t.messages.publish({ topicId: other.id, from: owner, content: 'Also see the external post' });
   const seed = t.messages.publish({
     ...from, content: `edgetrigger #chat-${other.id}/${linked.id} and #chat-${other.id}`,
-    thread: root.id, replyTo: root.id,
+    replyTo: root.id,
   });
   await selectMemory(t, 'fts-tree');
   const counts = { parent: baselineParents + 1, topic_ref: 1, thread: 2, chat_link: 2 };
@@ -698,12 +698,12 @@ test('memory MCP results are bounded and link to current sources without advanci
   const child = t.topics.create({ title: 'Child', parentId: root.id });
   const other = t.topics.create({ title: 'Elsewhere' });
   const thread = t.messages.publish({ topicId: child.id, from: owner, content: 'Floor opening' });
-  const before = t.messages.publish({ topicId: child.id, from: owner, content: 'Before in this floor', thread: thread.id });
+  const before = t.messages.publish({ topicId: child.id, from: owner, content: 'Before in this floor', replyTo: thread.id });
   const long = '找得到 ' + '证'.repeat(400);
   const asked = t.a2a.send({ topicId: child.id, from: owner, content: long, replyTo: before.id, targets: [ann.id] }).message;
   assert.equal(asked.thread, thread.id);
   t.messages.publish({ topicId: child.id, from: owner, content: 'Interleaving main line' });
-  const after = t.messages.publish({ topicId: child.id, from: owner, content: 'After in this floor', thread: thread.id });
+  const after = t.messages.publish({ topicId: child.id, from: owner, content: 'After in this floor', replyTo: thread.id });
   t.messages.publish({ topicId: other.id, from: owner, content: '找得到 elsewhere' });
   writeFileSync(join(child.dir, 'artifacts', '案卷.md'), 'line\n'.repeat(110) + 'latekeyword');
   const plan = await t.host.runtime.get('entry').invoke('plans.note', {
@@ -883,7 +883,7 @@ test('member author and topic filters apply before ranking, including an explici
   const bob = t.members.save({ name: 'Same Name', handle: 'bob', adapter: 'echo' });
   const from = (id: string) => ({ kind: 'member' as const, id });
   const own = t.messages.publish({ topicId: child.id, from: from(ann.id), content: 'Needle author history' });
-  const reply = t.messages.publish({ topicId: child.id, from: from(bob.id), thread: own.id, replyTo: own.id, content: 'Only a graph neighbor' });
+  const reply = t.messages.publish({ topicId: child.id, from: from(bob.id), replyTo: own.id, content: 'Only a graph neighbor' });
   const outside = t.messages.publish({ topicId: root.id, from: from(ann.id), content: 'Needle elsewhere' });
   for (let i = 0; i < 25; i++) {
     t.messages.publish({ topicId: child.id, from: from(bob.id), content: `Needle Needle mentions @ann ${i}` });
@@ -928,7 +928,7 @@ test('a broad tree recall falls back before graph ranking and finds an old liter
   }
   for (let i = 0; i < 4; i++) {
     const seed = t.messages.publish({ topicId: topic.id, from: owner, content: 'graphbudget graphbudget graphbudget' });
-    t.messages.publish({ topicId: topic.id, from: owner, replyTo: seed.id, thread: seed.id, content: 'Linked evidence' });
+    t.messages.publish({ topicId: topic.id, from: owner, replyTo: seed.id, content: 'Linked evidence' });
   }
   const lexical = await search(t, 'graphbudget', { topicId: topic.id, kinds: 'message', mode: 'lexical' });
   assert.equal(lexical.total, 511);

@@ -179,6 +179,8 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         // Each message handed over carries its id, the floor it is in and the message it answers. A message that is
         // not among those handed over now is named with a few of its words: the member may no longer have it.
         const given = new Set(messages.map((m) => m.id));
+        // A floor id is a coordinate, never a reason to expand a remote ancestor.
+        const roots = new Set(messages.flatMap((m) => m.thread ? [m.thread] : []));
         const expanded = new Set<string>();
         const reader = history.forMember(member.id);
         const turnVisibility = reply?.visibility ?? trigger?.visibility;
@@ -193,11 +195,11 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const chars = [...words];
           return chars.length > 60 ? chars.slice(0, 59).join('') + '…' : words;
         };
-        const named = (id: string) => {
+        const named = (id: string, parent = false) => {
           const m = referenceMessage(id);
           if (!m) return en ? '(unavailable)' : '（不可见）';
           if (m.deletedAt !== undefined) return en ? `${id} (deleted)` : `${id}（已删除）`;
-          const excerpt = given.has(id) || expanded.has(id) ? '' : preview(m);
+          const excerpt = given.has(id) || expanded.has(id) || (!parent && roots.has(id)) ? '' : preview(m);
           if (excerpt) expanded.add(id);
           return en
             ? `${nameOf(m, lang)}'s ${id}${excerpt ? ` "${excerpt}"` : ''}`
@@ -265,8 +267,32 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             ? `\n(${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use topic_read(after=${skipped.from - 1}).)`
             : `\n（另有 ${skipped.count} 条旁观消息省略，序号 ${skipped.from}–${skipped.to}，用 topic_read(after=${skipped.from - 1}) 回查。）`)
           : '';
+        const byFloor = (nodes: Message[], render: (m: Message) => string) => {
+          const groups = new Map<string, Message[]>();
+          for (const m of nodes) {
+            const root = m.thread ?? m.id;
+            if (!groups.has(root)) groups.set(root, []);
+            groups.get(root)!.push(m);
+          }
+          const lines: string[] = [];
+          for (const [root, group] of groups) {
+            const visible = referenceMessage(root);
+            if (group.length > 1 || group[0]!.thread) {
+              const id = visible ? root : group[0]!.id;
+              lines.push((en ? 'Floor ' : '楼 ') + id + ' · topic_read(thread=' + group[0]!.id + ')');
+            }
+            // Indent only visible edges between selected nodes. No traversal of the intervening history.
+            const levels = new Map<string, number>();
+            for (const m of group) {
+              const depth = m.replyTo ? Math.min(3, 1 + (levels.get(m.replyTo) ?? 0)) : 0;
+              levels.set(m.id, depth);
+              lines.push('  '.repeat(depth) + render(m));
+            }
+          }
+          return lines;
+        };
         const backgroundBlock = (bg: Message[]) =>
-          `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${left}${bg.length ? ` ${lookup}\n${bg.map(anchor).join('\n')}` : ''}`;
+          `[${en ? 'Background: only to know, no reply needed' : '旁观背景：只需知道，不用回'}]${left}${bg.length ? ` ${lookup}\n${byFloor(bg, anchor).join('\n')}` : ''}`;
         if (!messages.length) {
           const base = trigger ? lead(en ? `${nameOf(trigger, lang)} asked you to check the latest updates in this topic.` : `${nameOf(trigger, lang)} 叫你看一下主题里的最新情况。`).trimEnd() : note ? before.trimEnd() : undefined;
           if (!base) return undefined;
@@ -275,6 +301,18 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const deferHint = crossFloor ? (en
           ? 'For other floors, use post_message(replyTo) to claim each item. Use defer_message for non-trigger items to handle later.'
           : '别楼事项逐条用 post_message(replyTo) 认领。非触发消息可用 defer_message 留到后续回合。') : '';
+        // Only these two edges may add context outside the public window. Never traverse a hidden link.
+        const contextFor = (m: Message) => {
+          const lines: string[] = [];
+          let id = m.replyTo;
+          for (let depth = 0; id && depth < 2; depth++) {
+            const parent = referenceMessage(id);
+            if (!parent || parent.deletedAt !== undefined) break;
+            if (!given.has(id) && !expanded.has(id)) lines.unshift('↳ ' + named(id, true));
+            id = parent.replyTo;
+          }
+          return lines.join('\n');
+        };
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
         if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
@@ -282,10 +320,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           return base;
         }
         if (only && byPerson(only) && append) {
-          const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${said(only)}`;
+          const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${[contextFor(only), said(only)].filter(Boolean).join('\n')}`;
           return [text, state(), deferHint, expanded.size ? lookup : ''].filter(Boolean).join('\n\n');
         }
-        // Keep the channel order, including A1, B1, A2. A floor labels a message, never a delivery group.
+        // Group for presentation only. The first addressed id still decides the default reply.
         const mine = new Set(addressed);
         const items = messages.filter((m) => mine.has(m.id));
         const rest = messages.filter((m) => !mine.has(m.id));
@@ -336,10 +374,11 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const hints = [];
           if (items.length > 1 || crossFloor) hints.push(en ? `Reply separately: post_message(replyTo: ${m.id})` : `单独回复用 post_message(replyTo: ${m.id})`);
           if (pointed.length) hints.push(en ? `Referenced: ${pointed.join(', ')}` : `原文提到 ${pointed.join('、')}`);
+          const chain = contextFor(m);
           const label = `${mark} ${relation(m)}${where(m)}${referenceMark(m)}`;
-          return [label, ...hints, said(m)].join('\n');
+          return [label, ...hints, chain, said(m)].filter(Boolean).join('\n');
         };
-        const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${items.map(item).join('\n\n')}`];
+        const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${byFloor(items, item).join('\n\n')}`];
         if (deferHint) blocks.push(deferHint);
         const bg = rest;
         if (bg.length || left) blocks.push(backgroundBlock(bg));
@@ -355,9 +394,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (append || !reply?.thread || opensFloor) return '';
           const threshold = Number(ext.config.get('floorWarnAt') ?? DEFAULT_FLOOR_WARN_AT);
           if (!(threshold > 0)) return '';
-          const count = reader.page(topicId, { thread: reply.thread })
-            .filter((m) => m.thread === reply.thread && visibleInTurn(m.visibility, member.id, turnVisibility))
-            .length;
+          const count = reader.floorCount(topicId, reply.thread, turnVisibility);
           if (count < threshold) return '';
           const custom = String(ext.config.get('floorWarnText') ?? '').trim();
           return (custom || DEFAULT_FLOOR_WARN[lang]).replaceAll('{count}', String(count));
@@ -377,7 +414,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按频道序号列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '按楼分组列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。父消息最多上溯两层，未读旁观消息只给短锚点，可按楼内任一编号查询整楼。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',

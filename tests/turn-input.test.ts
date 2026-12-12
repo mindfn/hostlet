@@ -38,15 +38,15 @@ test('the batch for a member comes first, in sequence, with how to answer each; 
   const { t, bob, topic, owner, say, turn } = await scene();
   const me = t.members.owner().name;
   const head = say({ from: owner, content: '楼主：要不要换方案' });
-  const forBob = say({ from: owner, content: '给 Bob 的一句', to: [bob.id], thread: head.id, replyTo: head.id });
+  const forBob = say({ from: owner, content: '给 Bob 的一句', to: [bob.id], replyTo: head.id });
   const side = say({ from: owner, content: '主线上另一件事' });
-  const before = say({ from: owner, content: '同楼更早的闲话', thread: head.id, replyTo: head.id });
+  const before = say({ from: owner, content: '同楼更早的闲话', replyTo: head.id });
   const ask = say({
-    from: { kind: 'member', id: bob.id }, to: [t.members.list().find((m) => m.handle === 'ann')!.id], thread: head.id, replyTo: forBob.id,
+    from: { kind: 'member', id: bob.id }, to: [t.members.list().find((m) => m.handle === 'ann')!.id], replyTo: forBob.id,
     content: `前面是背景\n@ann 请复核，结果回到 #chat-${topic.id}/${side.id} 那条\n后面还有一句`,
   });
   const later = say({ from: { kind: 'member', id: bob.id }, content: '别处的进展' });
-  const after = say({ from: owner, content: '同楼之后的进展', thread: head.id, replyTo: ask.id });
+  const after = say({ from: owner, content: '同楼之后的进展', replyTo: ask.id });
   const text = await turn({ messages: [head, forBob, side, ask, later], addressed: [ask], reply: { replyTo: ask.id, thread: head.id } });
   const withFloor = await turn({ messages: [head, forBob, side, ask, later, before, after].sort((x, y) => x.seq! - y.seq!), addressed: [ask], reply: { replyTo: ask.id, thread: head.id } });
   const [floorPart, rest] = withFloor.split('[旁观背景：只需知道，不用回]');
@@ -82,7 +82,7 @@ test('the relation shown is what the structure says: a hand-over from another to
   const me = t.members.owner().name;
   assert.ok(text.includes(`① ${me} 从「来源主题」交给你（${handed.id}）`), text);
   assert.ok(text.includes(`② ${me} 找你（${sameTopic.id}）`), 'a reference inside this topic is not a hand-over');
-  assert.ok(text.includes(`③ ${me} 回复了你的消息（${answer.id}，回复 Ann 的 ${mine.id}）`));
+  assert.ok(text.includes(`③ ${me} 回复了你的消息（${answer.id}，在 Ann 的 ${mine.id} 那一楼里）`));
   assert.match(text, /\[本批 3 条给你\] 默认回复落在主线。/);
   for (const m of [handed, sameTopic, answer]) assert.ok(text.includes(`post_message(replyTo: ${m.id})`));
   assert.equal(text.match(/NO_REPLY/g)?.length, 1);
@@ -142,9 +142,9 @@ test('the default reply destination distinguishes an existing floor, a new floor
   assert.ok(opening.startsWith(`[本批 2 条给你] 默认回复会在${me} 的 ${head.id} 下开楼。`), opening);
   assert.equal(opening.match(/下开楼/g)?.length, 1);
 
-  const reply = say({ from: owner, content: '楼里已有的一句', thread: head.id, replyTo: head.id });
-  const ask = say({ from: owner, to: [ann.id], content: '楼里继续', thread: head.id, replyTo: reply.id });
-  const askTwo = say({ from: owner, to: [ann.id], content: '楼里再问', thread: head.id, replyTo: ask.id });
+  const reply = say({ from: owner, content: '楼里已有的一句', replyTo: head.id });
+  const ask = say({ from: owner, to: [ann.id], content: '楼里继续', replyTo: reply.id });
+  const askTwo = say({ from: owner, to: [ann.id], content: '楼里再问', replyTo: ask.id });
   const existing = await turn({ messages: [head, reply, ask, askTwo, aside], addressed: [ask, askTwo], reply: { replyTo: askTwo.id, thread: head.id } });
   assert.ok(existing.startsWith(`[本批 2 条给你] 默认回复落在${me} 的 ${head.id} 那一楼。`), existing);
   assert.equal(existing.match(/默认回复/g)?.length, 1);
@@ -169,8 +169,8 @@ test('the default reply destination distinguishes an existing floor, a new floor
 test('an out-of-batch message expands its excerpt at most once in a turn', async () => {
   const { t, ann, owner, say, turn } = await scene();
   const head = say({ from: owner, content: '楼主独特内容' });
-  const ask = say({ from: owner, to: [ann.id], content: '楼里请处理', thread: head.id, replyTo: head.id });
-  const askTwo = say({ from: owner, to: [ann.id], content: '楼里还有一件', thread: head.id, replyTo: ask.id });
+  const ask = say({ from: owner, to: [ann.id], content: '楼里请处理', replyTo: head.id });
+  const askTwo = say({ from: owner, to: [ann.id], content: '楼里还有一件', replyTo: ask.id });
   const text = await turn({ messages: [ask, askTwo], addressed: [ask, askTwo], reply: { replyTo: askTwo.id, thread: head.id } });
   assert.ok(text.includes('message_get'));
   assert.equal(text.split('「楼主独特内容」').length - 1, 1, text);
@@ -226,16 +226,16 @@ test('only addressed items carry full bodies; references and recent messages can
   const { t, ann, bob, owner, say, turn } = await scene();
   const longText = '第一行\n' + '📷'.repeat(90) + '只在查原文时出现';
   const head = say({ from: owner, content: '楼主' });
-  const mine = say({ from: { kind: 'member', id: ann.id }, content: longText, thread: head.id });
+  const mine = say({ from: { kind: 'member', id: ann.id }, content: longText, replyTo: head.id });
   const aside = say({ from: owner, to: [bob.id], content: longText + '旁观尾部' });
   const recent = say({ from: owner, content: longText + '首轮尾部' });
-  const ask = say({ from: owner, to: [ann.id], thread: head.id, replyTo: mine.id, content: '@ann 请确认\n' + '完整正文'.repeat(90) + '本条末尾' });
+  const ask = say({ from: owner, to: [ann.id], replyTo: mine.id, content: '@ann 请确认\n' + '完整正文'.repeat(90) + '本条末尾' });
   const text = await turn({ messages: [ask, mine, aside, recent], addressed: [ask], opening: true, reply: { thread: head.id } });
   assert.ok(text.includes(ask.content));
   assert.equal(text.split('@ann 请确认').length - 1, 1);
   assert.doesNotMatch(text, /只在查原文时出现|原话：|单独回复用|\uFFFD/);
   for (const m of [mine, aside, recent]) {
-    const lines = text.split('\n').filter((line) => line.startsWith('↳') && line.includes(m.id));
+    const lines = text.split('\n').filter((line) => line.trimStart().startsWith('↳') && line.includes(m.id));
     assert.equal(lines.length, 1, m.id);
     assert.ok(lines[0]!.endsWith('…'));
     assert.ok([...lines[0]!.slice(lines[0]!.lastIndexOf(') ') + 2)].length <= 60);
@@ -282,7 +282,7 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
   const head = say({ from: owner, content: '长楼测试楼主' });
   let last = head;
   for (let i = 1; i <= 24; i++) {
-    last = say({ from: owner, to: [ann.id], content: `第 ${i} 条回复`, thread: head.id, replyTo: last.id });
+    last = say({ from: owner, to: [ann.id], content: `第 ${i} 条回复`, replyTo: last.id });
   }
   // Scoped shadow reply inside the floor must not count toward a public turn's floor reply total
   t.messages.publish({
@@ -290,7 +290,6 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
     from: { kind: 'member', id: bob.id },
     to: [ann.id],
     content: '私密侧带消息',
-    thread: head.id,
     replyTo: last.id,
     visibility: 'shadow',
   });
@@ -298,7 +297,7 @@ test('turn.init dynamically injects configurable long-floor split reminder only 
   assert.doesNotMatch(under, /\[长楼提醒\]/);
 
   // 2. Reaching default threshold (25 published public replies): dynamic zh reminder injected right after head
-  const twentyFifth = say({ from: owner, to: [ann.id], content: '第 25 条回复', thread: head.id, replyTo: last.id });
+  const twentyFifth = say({ from: owner, to: [ann.id], content: '第 25 条回复', replyTo: last.id });
   const atThreshold = await turn({ messages: [twentyFifth], addressed: [twentyFifth], reply: { replyTo: twentyFifth.id, thread: head.id } });
   const lines = atThreshold.split('\n');
   assert.match(lines[0]!, /^\[本批 1 条给你\] 默认回复落在.*那一楼。$/);

@@ -394,7 +394,7 @@ test('the public SDK operations describe their actual successful JSON responses'
   t.a2a.hold(true);
   const posted = await call<{ message: { id: string } }>('channel.send', topic + '/messages', { content: 'First message' });
   const followup = await call<{ message: { id: string } }>('channel.send', topic + '/messages', {
-    content: `${mention(ann.handle)} Follow-up for the contract test\n!slow 450`, quote: posted.message.id,
+    content: `${mention(ann.handle)} Follow-up for the contract test\n!slow 450`, replyTo: posted.message.id,
   });
   t.messages.remove(posted.message.id, 'owner');
   const history = await call<{ id: string; replyToDeleted?: boolean }[]>('channel.messages', topic + '/messages');

@@ -10347,7 +10347,7 @@ test('the conversation selects a visible range and moves the selected messages i
     A.hlMoveTo({ thread: 'S' });
   `);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify([calls, jumped, HL.topic.messages.filter(m => m.thread === "S").map(m => m.id)])')),
-    [[['POST', '/api/messages/R/move', { thread: 'S', ids: ['R2'] }]], ['R'], ['R', 'R2']]);
+    [[['POST', '/api/messages/R/move', { replyTo: 'S', ids: ['R2'] }]], ['R'], ['R', 'R2']]);
   assert.equal(nav.run('VM.hlStream().selection'), null);
 });
 

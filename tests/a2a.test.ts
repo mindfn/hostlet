@@ -636,7 +636,8 @@ test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own 
     [secondFloor.id, other.id, [other.id]],
   ]);
   const text = turns[0]!.inputText;
-  const offsets = ordered.map((m) => text.indexOf(m.content));
+  // The projection groups by first floor occurrence without reordering delivered or read.
+  const offsets = [first, next, last, main, more, other].map((m) => text.indexOf(m.content));
   assert.ok(offsets.every((value, index) => value >= 0 && (!index || value > offsets[index - 1]!)), text);
   assert.match(text, /主线未读之前的旁观消息[\s\S]*主线待处理期间的旁观消息/);
   assert.equal(text.match(/defer_message/g)?.length, 1);
@@ -1321,7 +1322,8 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   await until(idle, 'ann to answer again');
   // Quoting is not the same thing: the person says it on the main line, whatever it quotes.
   const quoted = t.a2a.send({ topicId: topic.id, from: owner, content: `${mention('ann')} 单说这句`, replyTo: inFloor.id, quote: true }).message;
-  assert.deepEqual([quoted.thread, quoted.replyTo], [null, inFloor.id]);
+  assert.deepEqual([quoted.thread, quoted.replyTo], [null, null]);
+  assert.ok(quoted.parts.some((p) => p.type === 'reference' && p.dir === 'in' && p.address.endsWith('/' + inFloor.id)));
   await until(idle, 'ann to answer the quote');
   assert.equal(reply(quoted.id).thread, quoted.id, 'the citation can start its own floor');
 
@@ -1344,7 +1346,7 @@ test('replies start or join a floor and a citation stays on the main line', asyn
   const below = (await post({ content: '在它下面', replyTo: asked.id })).message!;
   assert.deepEqual([below.thread, below.replyTo], [asked.id, asked.id]);
   const cited = (await post({ content: '只是引用', quote: under.message.id })).message!;
-  assert.deepEqual([cited.thread, cited.replyTo], [null, under.message.id]);
+  assert.deepEqual([cited.thread, cited.replyTo], [null, null]);
   assert.equal((await post({ content: '没有的', replyTo: 'msg_nope' })).status, 400);
   await t.close();
 });
@@ -1579,6 +1581,6 @@ test('external human connectors with receive open floors while non-receiving mec
   const replyToMech = t.a2a.send({
     topicId: topic.id, from: { kind: 'member', id: ann.id }, content: '主线汇报', replyTo: fromMech.id, targets: [],
   }).message;
-  assert.equal(replyToMech.thread, null);
+  assert.deepEqual([replyToMech.replyTo, replyToMech.thread], [fromMech.id, fromMech.id]);
   await t.close();
 });

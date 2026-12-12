@@ -86,9 +86,6 @@ export const a2aPlugin: Plugin = {
       worksIn: (topicId, memberId) => delivery.worksIn(topicId, memberId),
       recentContacts: delivery.recentContacts,
       pending: delivery.pending,
-      wake: delivery.wake,
-      registerWakeGate: (gate) => delivery.registerWakeGate(gate),
-      settle: delivery.settle,
       turnSummaries: kernel.turnSummaries,
       settledUsage: kernel.settledUsage,
       lastModel: kernel.lastModel,
@@ -164,7 +161,6 @@ export const a2aPlugin: Plugin = {
         attachments: { type: 'array', items: { type: 'string' }, description: '当前主题已上传或登记原件的附件路径' },
         replyTo: { type: 'string', description: '要在楼内回复的消息编号' },
         quote: { type: 'string', description: '要在主线上引用的消息编号' },
-        thread: { type: 'string', description: '所属楼的楼主编号' },
         targets: { type: 'array', items: { type: 'string', member: true }, description: '显式指定的收件成员' },
         draftRevision: { type: 'integer', minimum: 0, description: '本次发送对应的频道草稿修订号' },
       }, ['id']),
@@ -173,12 +169,12 @@ export const a2aPlugin: Plugin = {
         draft: draftSchema,
       }, ['message', 'targets']), sdk: true,
       http: ['POST', '/api/topics/:id/messages'],
-      run({ id, content: words = '', attachments = [], replyTo, quote, thread, targets, draftRevision }) {
+      run({ id, content: words = '', attachments = [], replyTo, quote, targets, draftRevision }) {
         const content = words.trim();
         const found = requireTopic(topics, id);
         if (!content && !attachments.length) throw new Error('消息不能为空');
         if (targets) a2a.checkTargets(id, targets);
-        const place = replyTo !== undefined ? { replyTo } : quote !== undefined ? { replyTo: quote, quote: true } : { thread };
+        const place = replyTo !== undefined ? { replyTo } : quote !== undefined ? { replyTo: quote, quote: true } : {};
         let draft: Draft | undefined, notifyDraft: (() => void) | undefined;
         const recordChange = draftRevision === undefined ? undefined : () => {
           const saved = topics.saveDraft(id, draftRevision, '', { afterCommit: (notify) => { notifyDraft = notify; } });

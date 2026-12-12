@@ -437,12 +437,6 @@ declare module '../runtime/runtime.ts' {
   }
 }
 
-declare module '../runtime/runtime.ts' {
-  interface Services {
-    gather: { register(source: Message): void };
-  }
-}
-
 // External MCP sources.
 export type McpChange =
   | { name: string; topicId?: string; kind: 'added' | 'updated' | 'removed' }

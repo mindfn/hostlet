@@ -180,10 +180,10 @@ test('only public anchors count toward the configured tail, including conversati
   f.lab.config.set('settings', 'a2a.recent', 4);
   const earliest = f.send('omitted entry', { replyTo: oldest.id });
   const middleActivity = f.send('one visible message', { replyTo: middle.id });
-  f.send('private reply in a public floor', { thread: middle.id, visibility: [owner.id] });
+  f.send('private reply in a public floor', { replyTo: middle.id, visibility: [owner.id] });
   const main = f.send('ordinary activity on the main line');
   const recentActivity = f.send('recent visible reply', { replyTo: recent.id });
-  const noise = f.lab.messages.publish({ topicId: f.topic.id, from: system, content: 'addressed operational noise', to: [owner.id], thread: middle.id });
+  const noise = f.lab.messages.publish({ topicId: f.topic.id, from: system, content: 'addressed operational noise', to: [owner.id], replyTo: middle.id });
   const response = await fetch(`${f.lab.host.url}/api/schedule/remind`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ id: f.topic.id, content: 'public reminder', fromThread: recent.id, targets: [owner.id] }),
@@ -191,7 +191,7 @@ test('only public anchors count toward the configured tail, including conversati
   assert.equal(response.status, 200);
   const reminder = f.lab.messages.forMember(f.member.id).page(f.topic.id).find((m) => m.content === 'public reminder')!;
   assert.equal(reminder.thread, null);
-  const hidden = f.send('public message under an invisible head', { thread: secret.id });
+  const hidden = f.send('public message under an invisible head', { replyTo: secret.id });
   await nextTick();
   assert.equal(f.attempts.length, 1, 'cross-floor activity is not a wake-up');
   const wake = f.say('same floor wake-up', current);

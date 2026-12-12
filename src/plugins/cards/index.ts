@@ -362,7 +362,8 @@ const cardsPlugin: Plugin = {
       send({ topicId, from, card, to = [OWNER_ID], replyTo, fromThread, inbox }) {
         if (!to.length || !to.every(isPerson)) throw new Error('卡是发给人的');
         const asker = askerOf(from, card.by);
-        const liveThread = asker ? a2a.live(topicId).find((turn) => turn.memberId === asker)?.thread : undefined;
+        const live = asker ? a2a.live(topicId).find((turn) => turn.memberId === asker) : undefined;
+        const liveThread = live?.thread;
         const explicitMain = replyTo === null || (typeof replyTo === 'string' && !replyTo.trim());
         const explicitReply = typeof replyTo === 'string' && replyTo.trim() ? replyTo.trim() : undefined;
         const thread = !explicitMain && !explicitReply ? liveThread : undefined;
@@ -376,7 +377,7 @@ const cardsPlugin: Plugin = {
         const parts: Part[] = [{ type: 'card', ...made }];
         return a2a.send({
           topicId, from, content: cardText(made, name), targets: [...(inbox === false ? [] : to), ...invited], parts,
-          ...(explicitReply ? { replyTo: explicitReply } : thread ? { thread } : sourceThread ? { fromThread: sourceThread } : {}),
+          ...(explicitReply ? { replyTo: explicitReply } : thread ? { replyTo: live?.replyTo ?? thread } : sourceThread ? { fromThread: sourceThread } : {}),
           threadable: true,
         }).message;
       },

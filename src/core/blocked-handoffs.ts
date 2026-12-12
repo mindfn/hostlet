@@ -49,7 +49,7 @@ type Attempt = Omit<BlockedHandoff, 'id' | 'createdAt' | 'state' | 'receipt' | '
 type Row = { id: string; data: string; state: State; receipt: string | null; remaining: string };
 type Delivery = {
   from: Sender; topicId: string; content: string; targets: string[]; visibility?: Visibility;
-  thread?: string; fromThread?: string; replyTo?: string; parts?: Part[]; requireRecipient: true;
+  fromThread?: string; replyTo?: string; parts?: Part[]; requireRecipient: true;
 };
 export interface HandoffConsumer {
   blockedHandoffs(topicId: string, viewerId: string): BlockedHandoff[];
@@ -185,7 +185,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
     const source = h.sourceTopicId !== h.topicId && h.sourceMessageId && messages.forMember(memberId).get(h.sourceMessageId);
     const body = !content || content === h.content ? h.content : h.kind === 'reply' && replyTo ? content : content + '\n\n' + h.content;
     const msg = ops.send({ from, topicId: h.topicId, content: body, targets: [memberId], requireRecipient: true,
-      visibility, ...(replyTo ? { replyTo } : { thread: h.thread }),
+      visibility, replyTo: replyTo ?? h.thread,
       ...(source ? { parts: [{ type: 'reference', dir: 'in', address: address.message(source.topicId, source.id),
         title: topics.get(source.topicId)!.title }] } : {}),
     }, (m) => recordDelivery(h, 'resume', 'resumed', m));

@@ -223,7 +223,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
   t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'fixture' }, content: 'Continue after the previous restart.', targets: [ann.id], threadable: false });
   const floor = t.a2a.send({ topicId: topic.id, from: owner, content: 'A different floor', targets: [], threadable: true }).message;
   const visibility = [owner.id, bob.id];
-  t.a2a.send({ topicId: topic.id, from: owner, content: 'A private turn in this floor', thread: floor.id, targets: [bob.id], visibility });
+  t.a2a.send({ topicId: topic.id, from: owner, content: 'A private turn in this floor', replyTo: floor.id, targets: [bob.id], visibility });
   await until(() => t.a2a.live(topic.id).filter(({ parts }) => parts.some(({ type }) => type === 'tool')).length === 2, 'both Codex clients to start their native turn');
   const running = new Map(t.a2a.live(topic.id).map(({ memberId, turnId }) => [memberId, turnId]));
   assert.equal((await call('POST', { check: false })).body.now, false);
@@ -254,7 +254,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
 
   const held = await call('GET');
   assert.equal(held.body.waiting.holding, true);
-  const ordinary = t.a2a.send({ topicId: topic.id, from: owner, targets: [bob.id], thread: floor.id, content: 'Ordinary follow-up while held', visibility }).message;
+  const ordinary = t.a2a.send({ topicId: topic.id, from: owner, targets: [bob.id], replyTo: floor.id, content: 'Ordinary follow-up while held', visibility }).message;
   assert.ok(t.a2a.unread(topic.id).some(({ messageId }) => messageId === ordinary.id));
   assert.ok(records().every(({ inputText }) => !inputText.includes(ordinary.content)));
   assert.equal(t.a2a.live(topic.id).length, 2);
