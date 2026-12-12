@@ -37,7 +37,8 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
 }) {
   const current = new AsyncLocalStorage<string>();
   const streams = new Map<string, Set<ServerResponse>>();
-  const assets = join(packageRoot('hostlet/sdk', import.meta.url), 'console');
+  // An override lives outside the host package. Resolve the SDK through the plugin loader first.
+  const assets = join(packageRoot('hostlet/sdk', import.meta.resolve('hostlet/sdk')), 'console');
   let origin: string | undefined;
   function disconnect(id: string) {
     for (const res of streams.get(id) ?? []) res.end();

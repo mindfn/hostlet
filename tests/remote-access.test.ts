@@ -328,6 +328,25 @@ test('native requests verify the device before the key and renew only after both
   assert.deepEqual(gateway.devices.list(), []);
 });
 
+test('a gateway override serves the same bundled PWA manifest outside the host package', integration, async t => {
+  const { f, local, phone } = await started(t);
+  t.after(() => f.close());
+  const entry = f.host.runtime.get('entry');
+  const manifest = () => phone.read('/manifest.webmanifest');
+  const original = await manifest();
+  assert.equal(original.status, 200);
+  const source = { kind: 'local-directory', path: join(import.meta.dirname, '../src/plugins/remote-access') };
+  await entry.invoke('host.plugin_install', { source, replace: true }, {});
+  const plugin = async () => (await local.read('/api/plugins/remote-access')).json();
+  const installed = await plugin();
+  assert.equal(installed.overrides, 'builtin');
+  assert.equal(installed.state, 'started', installed.error);
+  assert.equal((await manifest()).text, original.text);
+  await entry.invoke('host.plugin_uninstall', { name: 'remote-access' }, {});
+  assert.equal((await plugin()).overrides, undefined);
+  assert.equal((await manifest()).text, original.text);
+});
+
 test('the gateway owns its port, rebinds only after a successful listen and restores its own settings', integration, async t => {
   const { api, home, dir, url } = await fixture(t);
   mkdirSync(join(home, 'secrets'), { recursive: true });
