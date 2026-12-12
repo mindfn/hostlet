@@ -341,6 +341,10 @@ function openingText(systemPrompt: string | undefined, mcpServers: McpServer[]):
  * What one `claude` process is started with. The topic's referenced directories are handed over with `--add-dir`,
  * since Claude Code otherwise only looks in its working directory. The host's own MCP servers are pre-approved, so
  * that a tool call is not a permission prompt nobody can answer; servers the owner added are left to the mode.
+ * The owner can name more calls a member runs without being asked (`allowedCommands`, Claude Code's own permission
+ * rules), such as a step a review gate has already authorized. Each is attached to its option (`--allowedTools=rule`),
+ * never an argument of its own, so a rule is only ever read as a rule, whatever it looks like; and the member's own
+ * `--settings`, if its command has one, stays in force.
  *
  * The host's opening is handed over on every turn, with a line naming the tools a session loads first. A CLI that
  * records the opening once (`freshPrompt`, see `takesFreshPrompt`) is told to render the one it is given; the
@@ -353,6 +357,8 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
   const servers = Object.fromEntries(mcpServers.map((s) => [s.name, s.url ? { type: 'http', url: s.url, headers: s.headers ?? {} } : { command: s.command, args: s.args ?? [], env: s.env ?? {} }]));
   const allowed = [...new Set(dirs ?? [])].filter((dir) => dir !== cwd && existsSync(dir));
   const mayUse = mcpServers.filter((s) => !s.external).map((s) => `mcp__${s.name}`);
+  const ownerRules = (Array.isArray(options.allowedCommands) ? options.allowedCommands : [])
+    .filter((rule): rule is string => typeof rule === 'string').map((rule) => rule.trim()).filter(Boolean);
   const opening = openingText(systemPrompt, mcpServers);
   return [
     '-p', '--output-format', 'stream-json', '--include-partial-messages', '--verbose',
@@ -363,6 +369,7 @@ export function claudeArgs(input: { cwd: string; sessionId: string; options: Rec
     ...(mayUse.length ? ['--allowedTools', ...mayUse] : []),
     ...(opening && freshPrompt ? ['--system-prompt-snapshot', 'off'] : []),
     ...(opening ? ['--append-system-prompt', opening] : []),
+    ...ownerRules.map((rule) => `--allowedTools=${rule}`),
     ...(Object.keys(servers).length ? ['--mcp-config', JSON.stringify({ mcpServers: servers })] : []),
   ];
 }
@@ -553,6 +560,8 @@ export const claudeAdapter: Adapter = {
         { value: 'acceptEdits', label: '自动接受文件修改，其他需要确认的会被拒绝' }, { value: 'bypassPermissions', label: '全部放行' },
         { value: 'plan', label: '只做计划' }, { value: 'default', label: 'Claude Code 的默认' },
       ] },
+      { key: 'allowedCommands', label: '直接执行的命令', kind: 'list' as const, default: [],
+        description: 'Claude Code 的权限规则，每行一条，例如 Bash(scripts/release.sh:*)。命中的调用直接执行，不再询问。' },
     ];
   },
   quota: claudeQuota,

@@ -128,8 +128,15 @@ test('a Claude process is given the topic\'s referenced directories and the host
   assert.equal(args[args.indexOf('--resume') + 1], 's-1', 'a continued session is started the same way');
   assert.equal(JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.github.url, 'https://example.test/mcp');
 
+  const gate = 'Bash(HOSTLET_REVIEW_TOKEN=* /repo/scripts/merge-loop.sh --apply *)';
+  const owned = claudeArgs({ cwd: '/work', sessionId: '', options: { allowedCommands: [` ${gate} `, '', 7, '--dangerously-skip-permissions'] }, mcpServers: [{ name: 'hostlet', url: 'http://127.0.0.1:4170/mcp' }] });
+  assert.deepEqual(owned.filter((arg) => arg.startsWith('--allowedTools=')), [`--allowedTools=${gate}`, '--allowedTools=--dangerously-skip-permissions'],
+    'the owner\'s rules are attached to their option, trimmed, with their spaces and punctuation as written');
+  assert.ok(!owned.includes('--settings'), 'the member\'s own settings are left alone');
+  assert.ok(!owned.includes('--dangerously-skip-permissions'), 'a rule that looks like an option never becomes one');
+  assert.deepEqual(owned.slice(owned.indexOf('--allowedTools') + 1, owned.indexOf('--allowedTools') + 2), ['mcp__hostlet']);
   const bare = claudeArgs({ cwd: '/work', sessionId: '', options: {}, mcpServers: [] });
-  assert.ok(!bare.includes('--add-dir') && !bare.includes('--allowedTools') && !bare.includes('--resume'));
+  assert.ok(!bare.includes('--add-dir') && !bare.includes('--allowedTools') && !bare.includes('--resume') && !bare.includes('--settings'));
   assert.ok(!bare.includes('--system-prompt-snapshot'), 'without a host opening the CLI keeps its own prompt as recorded');
 });
 
