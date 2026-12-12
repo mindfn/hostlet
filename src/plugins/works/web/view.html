@@ -802,6 +802,25 @@ async function showPdf(content) {
 }
 
 let mediaReady, sourceReady = false;
+/* A side-by-side page can drive this media to follow the other side. Commands that arrive
+   before the media element exists wait for it, so the first click on sync always counts. */
+const mediaWaiting = [];
+function mediaControl(command) {
+  if (!media) { mediaWaiting.push(command); return; }
+  if (command.report) {
+    mediaReady.then(() => mediaChanged('report', { report: command.report }));
+    return;
+  }
+  if (typeof command.muted === 'boolean') media.muted = command.muted;
+  (Number.isFinite(command.time) ? seek(command.time) : Promise.resolve()).then(() => mediaAct(command.event))
+    .catch((error) => { $('notice').textContent = error.message; });
+}
+if (!standalone) window.addEventListener('message', (event) => {
+  const command = event.data;
+  if (event.source !== window.parent || event.origin !== location.origin ||
+      command?.channel !== 'hostlet-frame/v1' || command.type !== 'media.control' || command.resource !== resource) return;
+  mediaControl(command);
+});
 async function renderViewer({ content, open: { renderer }, ...view }) {
   mdArticleState = null;
   $('title').textContent = view.title;
@@ -862,6 +881,7 @@ async function renderViewer({ content, open: { renderer }, ...view }) {
       });
     }
     mediaReady.then((ready) => { if (ready) mediaChanged('ready'); });
+    for (const command of mediaWaiting.splice(0)) mediaControl(command);
   } else if (renderer === 'pdf') {
     await showPdf(content);
   } else if (renderer === 'docx') {
@@ -1249,19 +1269,6 @@ if (sourceReady || (resource && annotationId)) {
     if (event.source !== window.parent || event.origin !== location.origin ||
         command?.channel !== 'hostlet-frame/v1' || command.type !== 'document.goto' || command.resource !== resource) return;
     restoreLocator(command.locator ?? {}).catch((error) => { $('notice').textContent = error.message; });
-  });
-  /* A side-by-side page can drive this media to follow the other side. */
-  if (!standalone) window.addEventListener('message', (event) => {
-    const command = event.data;
-    if (event.source !== window.parent || event.origin !== location.origin || !media ||
-        command?.channel !== 'hostlet-frame/v1' || command.type !== 'media.control' || command.resource !== resource) return;
-    if (command.report) {
-      mediaReady.then(() => mediaChanged('report', { report: command.report }));
-      return;
-    }
-    if (typeof command.muted === 'boolean') media.muted = command.muted;
-    (Number.isFinite(command.time) ? seek(command.time) : Promise.resolve()).then(() => mediaAct(command.event))
-      .catch((error) => { $('notice').textContent = error.message; });
   });
   window.addEventListener('pagehide', () => {
     documentTools?.dispose();

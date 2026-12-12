@@ -3317,6 +3317,10 @@ test('Files shows a second document side by side, opens into the side last used 
   assert.deepEqual(state(`[${files}.file.key, ${files}.file.canGoBack]`), ['0:artifacts/d.md', true], 'a single side keeps its browsing order');
   nav.run("A['plugin:works/hlFileBack']({ side: 'left' })");
   assert.deepEqual(state(`[${files}.file.key, ${files}.file.canGoBack]`), ['0:artifacts/a.mp4', false]);
+
+  nav.run("A['plugin:works/hlFileTreeAction']({ op: 'compare', k: '0:artifacts/b.mp4' }); post('a', { type: 'document.source', resource: 'res:topic/top_here/artifacts/a.mp4' })");
+  nav.run("A['plugin:works/hlFileOpen']({ p: '0:artifacts/d.md', here: true })");
+  assert.deepEqual(sides(), ['0:artifacts/a.mp4', '0:artifacts/d.md'], 'a viewer reporting itself on load does not choose the side');
 });
 
 test('file links and work rows follow Files and can return to the previous document', async () => {

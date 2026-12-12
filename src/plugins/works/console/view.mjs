@@ -666,7 +666,8 @@ export default function (ui) {
     if (event.origin !== location.origin || data?.channel !== 'hostlet-frame/v1' || !filesState.compare) return;
     const side = sideOfWindow(event.source);
     if (!side) return;
-    if (data.type !== 'media.changed') { filesState.side = side; return; }
+    if (data.type === 'nav.open') filesState.side = side;
+    if (data.type !== 'media.changed') return;
     if (data.event === 'report') {
       if (data.report === mediaAsk) mediaReports.get(side)?.(data);
       return;
