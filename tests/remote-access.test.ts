@@ -1,17 +1,55 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
-import { networkInterfaces } from 'node:os';
-import { join } from 'node:path';
-import { test } from 'node:test';
-import { testDirectory, testHost } from './helpers.ts';
+import { createServer } from 'node:net';
+import { delimiter, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { setTimeout as wait } from 'node:timers/promises';
+import { testDirectory, testHost, writePluginSettings } from './helpers.ts';
 
 const remote = 'https://pair.test';
-const other = 'https://second.test:8443';
-function fixture() {
-  const dir = testDirectory('devices-');
-  writeFileSync(join(dir, '.env'), `HOSTLET_ORIGINS=${remote}, ${other}/\n`);
-  return dir;
+const uuid = '22222222-3333-4444-8555-666666666666';
+const adopt = { mode: 'adopt', id: uuid, hostname: 'pair.test' };
+const channel = '/api/remote/start';
+const stop = '/api/remote/stop';
+
+// The CLI double uses an executable script. Never contact a Cloudflare account.
+const integration = { skip: process.platform === 'win32', timeout: 30000 };
+async function fixture(t: TestContext) {
+  const home = testDirectory('gw-');
+  const dir = join(home, 'data', 'remote-access');
+  const previous = process.env.PATH;
+  const bin = testDirectory('cf-');
+  writeFileSync(join(bin, 'cloudflared'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync('calls', args.join(' ') + '\\n');
+if (args.includes('create')) console.log(JSON.stringify({id: '${uuid}'}));
+else if (args.includes('route')) process.exitCode = fs.existsSync('fail-dns') ? 1 : 0;
+else {
+  if (args.includes('--url')) console.error(' | https://temporary.trycloudflare.com |');
+  setInterval(() => {}, 10000);
+}
+`, { mode: 0o755 });
+  process.env.PATH = bin + delimiter + previous;
+  t.after(() => { process.env.PATH = previous; });
+  const server = createServer();
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const port = address.port;
+  await new Promise<void>(resolve => server.close(() => resolve()));
+  writePluginSettings(home, 'remote-access', { port });
+  return { home, dir, url: 'http://127.0.0.1:' + port };
+}
+
+async function started(t: TestContext) {
+  const lab = await fixture(t);
+  const f = await testHost(lab.home);
+  const local = client(f.host.url, f.host.url);
+  const result = await local.read(channel, 'POST', adopt);
+  assert.equal(result.status, 200, result.text);
+  return { ...lab, f, local, phone: client(lab.url) };
 }
 
 // Exercise the actual entry over HTTP. The TCP destination of a proxy is different from its Host.
@@ -31,96 +69,100 @@ function client(url: string, origin = remote, cookie = '') {
     for await (const chunk of res) text += chunk;
     return { status: res.statusCode, cookie: res.headers['set-cookie']?.[0], text, json: () => JSON.parse(text) };
   }
-  async function start(target = remote) {
-    const res = await client(url, url).read('/api/devices/pair-start', 'POST', { origin: target });
+  async function start() {
+    const res = await read('/api/devices/pair-start', 'POST', {});
     assert.equal(res.status, 200, res.text);
     return res.json();
   }
-  const pair = (code: string) => read('/api/pair', 'POST', { code, name: 'Phone' });
+  const pair = (code: string, key?: string) => read('/api/pair', 'POST', { code, key, name: 'Phone' });
   return { open, read, start, pair };
 }
 
-test('only a local page or a paired device reaches private routes and mounts', async t => {
-  const f = await testHost(fixture());
+test('core only accepts its local transport, gateway dispatches a paired device as owner', integration, async t => {
+  const { f, url, local, phone, dir } = await started(t);
   t.after(() => f.close());
-  const url = f.host.url, local = client(url, url), phone = client(url);
+  assert.equal((await client(f.host.url).read('/api/devices')).status, 403);
+  assert.equal((await local.pair('UNUSED')).status, 404);
   const entry = f.host.runtime.get('entry');
   writeFileSync(join(f.home, 'sample.txt'), 'private');
   entry.files('/content/', f.home, { userContent: true });
   entry.files('/plugin/', f.home);
   assert.equal((await local.read('/api/devices')).status, 200);
   for (const header of ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'cf-connecting-ip', 'tailscale-user-login']) {
-    assert.equal((await local.read('/api/devices', 'GET', undefined, { [header]: '' })).status, 401, header);
+    assert.equal((await local.read('/api/devices', 'GET', undefined, { [header]: '' })).status, 403, header);
   }
   for (const path of ['/api/events', '/api/topics', '/mcp/hostlet', '/content/sample.txt', '/plugin/sample.txt', '/p/topic/0/']) {
     const res = await phone.read(path);
     assert.equal(res.status, 401, path);
-    assert.equal(res.json().pair, true);
+    assert.equal(res.json().redirect, '/');
   }
   assert.match((await phone.read('/pair')).text, /id="code"/);
-  for (const path of ['/', '/manifest.webmanifest', '/icon-192.png', '/app/pair.js', '/app/api.js', '/favicon.svg']) assert.equal((await phone.read(path)).status, 200, path);
+  for (const path of ['/index.html', '/manifest.webmanifest', '/icon-192.png', '/pair.js', '/favicon.svg']) assert.equal((await phone.read(path)).status, 200, path);
   assert.equal((await phone.read('/api/devices', 'GET', undefined, { host: 'wrong.test' })).status, 403);
   assert.equal((await phone.read('/api/devices', 'GET', undefined, { host: 'pair.test:443' })).status, 401);
-  for (const origin of ['http://pair.test', other, 'null', 'https://wrong.test']) {
+  for (const origin of ['http://pair.test', 'https://second.test', 'null', 'https://wrong.test']) {
     assert.equal((await phone.read('/api/pair', 'POST', {}, { origin })).status, 403);
   }
-  assert.equal((await local.read('/api/devices/pair-start', 'POST', { origin: url })).status, 400);
-  assert.equal((await local.read('/api/devices/pair-start', 'POST', { origin: remote }, { origin: remote })).status, 403);
+  assert.equal((await phone.read('/')).status, 302);
+  assert.equal((await phone.read('/app/api.js')).status, 401);
+  assert.equal((await phone.read('/api/devices/pair-start', 'POST', {})).status, 401);
+  assert.equal((await local.read('/api/devices/pair-start', 'POST', {}, { origin: remote })).status, 403);
   assert.equal((await phone.read('/mcp/hostlet', 'POST', {}, { authorization: 'Bearer fixture' })).status, 403);
   const member = f.members.save({ name: 'Member', handle: 'member', adapter: 'echo' });
-  await assert.rejects(entry.invoke('devices.pair_start', { origin: remote }, { member, topicId: f.topics.create({ title: 'Test' }).id }), { status: 403 });
+  await assert.rejects(entry.invoke('devices.pair_start', {}, { member, topicId: f.topics.create({ title: 'Test' }).id }), { status: 403 });
 
-  const { code, expiresAt, url: link } = await phone.start();
+  const { code, expiresAt, url: link, qr } = await local.start();
+  assert.match(qr, /^data:image\/svg\+xml,/);
   assert.match(code, /^[A-HJ-NP-Z2-9]{8}$/);
   assert.equal(link, remote + '/pair#' + code);
   assert.ok(expiresAt > Date.now());
-  assert.equal((await client(url, other).pair(code)).status, 400);
   const res = await phone.pair(code);
   assert.equal(res.status, 200, res.text);
-  assert.match(res.cookie!, /^hostlet_session=[\w-]{43}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=7776000; Secure$/);
+  assert.match(res.cookie!, /^hostlet_session=device_\w+\.[\w-]{43}; HttpOnly; SameSite=Strict; Secure; Path=\/; Max-Age=7776000$/);
   assert.equal((await phone.pair(code)).status, 400);
   const cookie = res.cookie!.split(';')[0];
   const paired = client(url, remote, cookie);
   assert.equal((await paired.read('/content/sample.txt')).text, 'private');
   assert.equal((await paired.read('/api/topics', 'POST', { title: 'Paired' })).status, 200);
-  assert.equal((await paired.read('/api/devices/pair-start', 'POST', { origin: remote })).status, 403);
-  assert.equal((await paired.read('/api/topics/example/terminal/stream', 'POST', {})).status, 403);
+  assert.equal((await paired.read('/api/devices/pair-start', 'POST', {}, { origin: 'null' })).status, 403);
+  assert.equal((await paired.read('/api/remote/login', 'POST', {})).status, 200);
+  assert.equal((await phone.pair((await paired.start()).code)).status, 200);
+  assert.equal((await local.read('/api/devices')).json().devices.length, 2);
   assert.equal((await paired.read('/mcp/hostlet', 'POST', {}, { authorization: 'Bearer fixture' })).status, 403);
-  assert.equal((await client(url, other, cookie).read('/api/devices')).status, 401);
   const list = (await paired.read('/api/devices')).json();
   assert.equal(list.current, list.devices[0].id);
   assert.equal(list.devices[0].name, 'Phone');
-  assert.equal(list.devices[0].lastOrigin, remote);
+  assert.equal(list.devices[0].origin, remote);
   assert.ok(!('hash' in list.devices[0]) && !('origins' in list));
-  const saved = readFileSync(join(f.home, 'devices.json'), 'utf8');
+  const saved = readFileSync(join(dir, 'devices.json'), 'utf8');
   assert.match(JSON.parse(saved)[0].hash, /^[a-f0-9]{64}$/);
-  assert.ok(!saved.includes(cookie.split('=')[1]) && !saved.includes(code));
+  assert.ok(!saved.includes(cookie!.split('.')[1]!) && !saved.includes(code));
 });
 
-test('replacement, five errors, timeout, sliding expiry, and a restart', async t => {
-  const home = fixture();
-  let f = await testHost(home);
+test('replacement, five errors, timeout, sliding expiry, and a restart', integration, async t => {
+  const lab = await started(t);
+  const { home, phone, local, url } = lab;
+  let f = lab.f;
   t.after(() => f.close());
-  const phone = client(f.host.url);
-  const first = await phone.start(), next = await phone.start();
+  const first = await local.start(), next = await local.start();
   assert.equal((await phone.pair(first.code)).status, 400);
   for (let i = 0; i < 4; i++) assert.equal((await phone.pair('INVALID!')).status, 400);
   assert.equal((await phone.pair(next.code)).status, 400);
-  const expired = await phone.start();
+  const expired = await local.start();
   let now = expired.expiresAt;
   const clock = t.mock.method(Date, 'now', () => now);
   assert.equal((await phone.pair(expired.code)).status, 400);
-  const pending = await phone.start();
+  const pending = await local.start();
   for (let i = 0; i < 4; i++) await phone.pair('INVALID!');
   const cookie = (await phone.pair(pending.code)).cookie!.split(';')[0];
   const day = 86_400_000;
   now += 80 * day;
-  const renewed = await client(f.host.url, remote, cookie).read('/api/devices');
-  assert.match(renewed.cookie!, /Max-Age=7776000; Secure/);
+  const renewed = await client(url, remote, cookie).read('/api/devices');
+  assert.match(renewed.cookie!, /Max-Age=7776000/);
   assert.equal(renewed.json().devices[0].lastSeenAt, now);
   await f.close(true);
   f = await testHost(home);
-  const reopened = client(f.host.url, remote, cookie);
+  const reopened = client(url, remote, cookie);
   now += 20 * day;
   assert.equal((await reopened.read('/api/devices')).status, 200);
   now += 90 * day;
@@ -128,14 +170,14 @@ test('replacement, five errors, timeout, sliding expiry, and a restart', async t
   clock.mock.restore();
 });
 
-test('revocation ends only the selected device streams and persists', { timeout: 15000 }, async t => {
-  const home = fixture();
-  let f = await testHost(home);
+test('revocation ends only the selected device streams and persists', integration, async t => {
+  const lab = await started(t);
+  const { home, phone, local, url } = lab;
+  let f = lab.f;
   t.after(() => f.close());
   async function connect() {
-    const phone = client(f.host.url);
-    const cookie = (await phone.pair((await phone.start()).code)).cookie!.split(';')[0];
-    const paired = client(f.host.url, remote, cookie);
+    const cookie = (await phone.pair((await local.start()).code)).cookie!.split(';')[0];
+    const paired = client(url, remote, cookie);
     const id = (await paired.read('/api/devices')).json().current;
     const events = await paired.open('/api/events');
     assert.equal(events.statusCode, 200);
@@ -152,48 +194,87 @@ test('revocation ends only the selected device streams and persists', { timeout:
   two.events.destroy();
   await f.close(true);
   f = await testHost(home);
-  assert.equal((await client(f.host.url, remote, one.cookie).read('/api/hooks')).status, 401);
+  assert.equal((await client(url, remote, one.cookie).read('/api/hooks')).status, 401);
 });
 
-test('wildcard bind exposes the LAN console shell and keeps the host tools on loopback', async t => {
-  const home = fixture();
-  writeFileSync(join(home, '.env'), 'HOSTLET_HOST=0.0.0.0\n');
+test('the optional key supplements pairing and native device credentials', integration, async t => {
+  const { f, local, phone, url } = await started(t);
+  t.after(() => f.close());
+  const accessKey = 'test-only';
+  const updated = await local.read('/api/config', 'PUT', { scope: 'plugin:remote-access', updates: { accessKey } });
+  assert.equal(updated.status, 200, updated.text);
+  assert.match((await phone.read('/pair')).text, /data-key="true"/);
+  assert.ok(!(await local.read('/api/remote')).text.includes(accessKey));
+  const { code } = await local.start();
+  assert.equal((await phone.pair(code)).status, 400);
+  assert.equal((await phone.pair(code, 'wrong')).status, 400);
+  const paired = await phone.pair(code, accessKey);
+  assert.equal(paired.status, 200);
+  const cookie = paired.cookie!.split(';')[0]!;
+  const auth = { 'x-hostlet-device': cookie.slice(cookie.indexOf('=') + 1) };
+  const key = { 'x-hostlet-access-key': accessKey };
+  const devices = (headers: Record<string, string>) => phone.read('/api/devices', 'GET', undefined, headers);
+  assert.equal((await devices({ cookie })).status, 200);
+  assert.equal((await devices(key)).status, 401);
+  assert.equal((await devices(auth)).status, 401);
+  assert.equal((await devices({ ...auth, ...key })).json().current, paired.json().deviceId);
+  const second = await phone.read('/api/pair', 'POST', { code: (await local.start()).code }, key);
+  assert.equal(second.status, 200);
+  const mismatched = second.json().deviceId + '.' + auth['x-hostlet-device'].split('.')[1];
+  assert.equal((await devices({ ...key, 'x-hostlet-device': mismatched })).status, 401);
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+  assert.equal((await local.read(channel, 'POST', { ...adopt, hostname: 'second.test' })).status, 200);
+  assert.equal((await client(url, 'https://second.test', cookie).read('/api/devices')).status, 401);
+});
+
+test('DNS retry reuses the created tunnel, quick uses its own domain and stops cleanly', integration, async t => {
+  const { home, dir, url } = await fixture(t);
   const f = await testHost(home);
   t.after(() => f.close());
-  const url = f.host.url;
-  assert.equal(new URL(url).hostname, '127.0.0.1');
-  const origins: string[] = (await client(url, url).read('/api/devices')).json().origins;
-  const lan = Object.values(networkInterfaces()).flat().find(a => a?.family === 'IPv4' && !a.internal);
-  const origin = lan ? `http://${lan.address}:${new URL(url).port}` : origins[0];
-  assert.ok(origins.includes(origin));
-  if (lan) assert.equal((await client(origin, url).read('/api/devices')).status, 401, 'a non-loopback peer with a loopback Host is remote');
-  const phone = client(lan ? origin : url, origin);
-  assert.equal((await phone.read('/api/devices')).status, 401);
-  const res = await phone.pair((await client(url).start(origin)).code);
-  assert.equal(res.status, 200);
-  assert.ok(!res.cookie!.includes('Secure'));
-  assert.equal((await client(url, origin, res.cookie!.split(';')[0]).read('/api/devices')).status, 200);
+  const local = client(f.host.url, f.host.url);
+  const status = async () => (await local.read('/api/remote')).json();
+  assert.equal((await status()).active, false);
+  assert.equal((await local.read('/api/devices/pair-start', 'POST', {})).status, 409);
+  assert.equal((await local.read(channel, 'POST', { ...adopt, hostname: 'https://pair.test' })).status, 400);
+  writeFileSync(join(dir, 'fail-dns'), '');
+  const create = { mode: 'create', hostname: 'pair.test', name: 'lab' };
+  assert.equal((await local.read(channel, 'POST', create)).status, 502);
+  assert.equal((await status()).channel.needsDns, true);
+  unlinkSync(join(dir, 'fail-dns'));
+  assert.equal((await local.read(channel, 'POST', { mode: 'resume' })).status, 200);
+  const ingress = JSON.parse(readFileSync(join(dir, 'ingress.yml'), 'utf8'));
+  assert.equal(ingress.tunnel, uuid);
+  assert.deepEqual(ingress.ingress, [{ hostname: 'pair.test', service: url }, { service: 'http_status:404' }]);
+  assert.equal((await local.read(channel, 'POST', create)).status, 409);
+  const calls = readFileSync(join(dir, 'calls'), 'utf8');
+  assert.equal(calls.match(/create --output json lab/g)?.length, 1);
+  assert.equal(calls.split('route dns ' + uuid + ' pair.test').length, 3);
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+  assert.equal((await local.read(channel, 'POST', { mode: 'quick' })).status, 200);
+  for (let n = 0; n < 100 && !(await status()).origin; n++) await wait(50);
+  assert.equal((await status()).origin, 'https://temporary.trycloudflare.com');
+  assert.equal((await client(url).read('/api/devices')).status, 403);
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+  assert.equal((await status()).origin, undefined);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'channel.json'), 'utf8')).enabled, false);
 });
 
-test('binding one interface also gives the local console and member tools a loopback endpoint', async t => {
-  const lan = Object.values(networkInterfaces()).flat().find(a => a?.family === 'IPv4' && !a.internal);
-  if (!lan) return t.skip('no non-loopback IPv4 interface');
-  const home = fixture();
-  writeFileSync(join(home, '.env'), `HOSTLET_HOST=${lan.address}\n`);
+test('a socket-only core serves the gateway in process', integration, async t => {
+  const { home, url } = await fixture(t);
+  const previous = process.env.HOSTLET_LISTEN;
+  process.env.HOSTLET_LISTEN = join(home, 'h.sock');
+  t.after(() => {
+    if (previous === undefined) delete process.env.HOSTLET_LISTEN;
+    else process.env.HOSTLET_LISTEN = previous;
+  });
   const f = await testHost(home);
   t.after(() => f.close());
-  const url = f.host.url;
-  const origin = `http://${lan.address}:${new URL(url).port}`;
-  assert.equal(new URL(url).hostname, '127.0.0.1');
-  assert.deepEqual((await client(url, url).read('/api/devices')).json().origins, [origin]);
-  assert.equal((await client(origin, origin).read('/api/hooks')).status, 401);
-  assert.equal((await client(url).start(origin)).url.startsWith(origin + '/pair#'), true);
-});
-
-test('only complete external HTTPS origins are accepted at startup', async () => {
-  for (const value of ['http://pair.test', 'https://x.test/pair', 'https://*.test', 'https://a@b.test', 'https://localhost', 'no-scheme']) {
-    const home = fixture();
-    writeFileSync(join(home, '.env'), 'HOSTLET_ORIGINS=' + value + '\n');
-    await assert.rejects(testHost(home), /HOSTLET_ORIGINS/);
-  }
+  const entry = f.host.runtime.get('entry');
+  assert.equal(entry.url, 'hostlet://app');
+  await entry.invoke('remote.start', adopt, {});
+  const { code } = await entry.invoke('devices.pair_start', {}, {}) as { code: string };
+  const res = await client(url).pair(code);
+  const paired = client(url, remote, res.cookie!.split(';')[0]);
+  assert.equal((await paired.read('/api/devices')).json().current, res.json().deviceId);
+  assert.equal((await paired.read('/api/topics', 'POST', { title: 'Same host' })).status, 200);
 });

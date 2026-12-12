@@ -3626,43 +3626,17 @@ test('member breadcrumbs use the actual opening conversation and a declared pare
 
 test('the settings sidebar keeps hook injection in the prompt fragment after appearance, extensions after it, and About last', () => {
   const nav = consoleNav(true);
-  nav.run('render = () => {};');
+  nav.run('PDL_VIEWS["nav.settings"] = pdl.views["nav.settings"]; render = () => {};');
   mountConsolePlugin(nav, 'keys');
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
-    'members', 'plugin:keys/settings', 'theme', 'ext', 'approvals', 'system', 'devices', 'about',
+    'members', 'plugin:keys/settings', 'theme', 'ext', 'approvals', 'system', 'about',
   ]);
   mountConsolePlugin(nav, 'prompt');
+  mountConsolePlugin(nav, 'remote-access');
+  assert.equal(nav.run("PDL_VIEWS['nav.settings'].blocks.length"), 1);
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(pdlKids("nav.settings"))') as string), [
-    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'devices', 'about',
+    'members', 'plugin:keys/settings', 'theme', 'plugin:prompt/rules', 'ext', 'approvals', 'system', 'plugin:remote-access/remote', 'about',
   ]);
-});
-
-test('Devices offers pairing only on the local console and shows revocation on a paired phone', async () => {
-  const nav = consoleNav(true);
-  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js', 'pdl/library/feedback.js',
-    'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
-  nav.run(`
-    PDL_VIEWS['page.devices'] = pdl.views['page.devices'];
-    render = () => {};
-    hlEnsure = () => {};
-    const phone = { id: 'device_1', name: 'Phone', lastSeenAt: Date.now(), lastOrigin: 'https://phone.test' };
-    let deviceList = { devices: [], origins: ['http://home.test:4170', 'https://phone.test'] };
-    hlFetch = async () => deviceList;
-  `);
-  nav.click("pdlOpenSpec({ page: 'devices', address: true })");
-  assert.deepEqual(nav.state(), ['settings', '#devices', ['devices']]);
-  const page = () => nav.run('PAGES.devices()') as string;
-  await nav.run("hlReload('devices')");
-  assert.match(page(), /hlPairStart/);
-  assert.match(page(), /此地址使用 HTTP/);
-  nav.run("CHANGES.hlDeviceOrigin({ target: { value: 'https://phone.test' } })");
-  assert.doesNotMatch(page(), /此地址使用 HTTP/);
-  await nav.run("deviceList = { devices: [phone], current: phone.id }; hlReload('devices')");
-  assert.doesNotMatch(page(), /hlPairStart|id="hl-origin"/);
-  assert.match(page(), /Phone（当前设备）/);
-  assert.match(page(), /hlDeviceRevoke/);
-  nav.run("S.lang = 'en'");
-  assert.match(page(), /Revoke/);
 });
 
 test('About opens in settings and uses the running host version and localized project links', async () => {

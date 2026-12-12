@@ -81,7 +81,7 @@ test('worker caches only the public preamble, leaving API, project and plugin re
     assert.equal(request(path, 'cors'), undefined, path);
   }
   assert.equal(request('/', 'navigate', 'POST'), undefined);
-  for (const path of ['/', '/pair']) {
+  for (const path of ['/', '/index.html']) {
     const html = await (await request(path))!.text();
     assert.match(html, /id="offline"/);
     assert.match(html, /app\/pwa.js/);

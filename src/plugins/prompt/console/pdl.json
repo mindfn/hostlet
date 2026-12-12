@@ -84,6 +84,7 @@
   {
    "id": "rules",
    "anchor": "nav.settings",
+   "part": "kids",
    "at": "inside",
    "after": "theme",
    "node": {

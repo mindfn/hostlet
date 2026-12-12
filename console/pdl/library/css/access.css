@@ -26,6 +26,8 @@ body:has(> .access) { margin: 0; }
 .access label { display: block; font-size: 14px; font-weight: 600; margin: 28px 0 8px; }
 .access input, .access button { box-sizing: border-box; width: 100%; border-radius: 12px; font: inherit; }
 .access input { letter-spacing: .22em; text-transform: uppercase; text-align: center; font: 600 22px/1.6 ui-monospace, monospace; padding: 12px; color: var(--ink); background: light-dark(#fefaf3, #252421); border: 1px solid color-mix(in srgb, currentColor 22%, transparent); }
+.access input[type="password"] { font: inherit; letter-spacing: normal; text-align: start; text-transform: none; }
+.access button.secondary { background: transparent; color: var(--accent); padding: 8px; }
 .access :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .access button { margin-top: 16px; padding: 13px; background: #965038; color: white; font-weight: 600; border: none; cursor: pointer; }
 .access button:disabled { opacity: .6; }

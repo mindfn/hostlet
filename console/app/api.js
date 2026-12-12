@@ -68,8 +68,8 @@ function hlRequest(method, path, request) {
       .then(function (res) {
         return res.json().catch(function () { return {}; }).then(function (data) {
           if (res.ok) return data;
-          if (res.status === 401 && data.pair) {
-            location.replace('/pair');
+          if (res.status === 401 && data.redirect === '/') {
+            location.replace('/');
             throw Object.assign(new Error(data.error), { status: 401 });
           }
           const msg = data.i18n && typeof tcText === 'function' ? tcText(data.i18n, data.error || res.statusText) : (data.error || res.statusText);
@@ -895,11 +895,6 @@ function hlConnect() {
   es.addEventListener('error', function () {
     // EventSource hides HTTP status. Check the session even if this page is otherwise idle.
     if (HL_EVENTS === es && navigator.onLine) hlFetch('GET', '/api/console/about').catch(function () {});
-  });
-  on('devices.changed', function (change) {
-    if (change.pairingEnded) HLP.pairing = null;
-    if (S.route === 'devices') hlReload('devices').catch(hlFail);
-    return false;
   });
   referenceLabelsListen(es);
   hlNavListen(es);

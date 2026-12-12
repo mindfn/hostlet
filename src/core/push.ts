@@ -12,8 +12,7 @@ export interface Push {
   /** Send to all consoles, or to one connection identified by push.connected. */
   send(event: string, payload: unknown, client?: string): void;
   forward(event: keyof Events & string): Disposer;
-  connect(res: ServerResponse, deviceId?: string): void;
-  disconnect(deviceId: string): void;
+  connect(res: ServerResponse): void;
   /** Associate work with a live browser connection. Replacing it or disconnecting releases it. */
   follow(client: string, key: string, acquire?: () => Disposer): boolean;
 }
@@ -31,15 +30,19 @@ export const pushPlugin: Plugin = {
   name: 'push',
   core: true,
   start(ctx) {
-    const clients = new Map<string, { res: ServerResponse; deviceId?: string; held: Map<string, Disposer> }>();
+    const clients = new Map<string, { res: ServerResponse; held: Map<string, Disposer> }>();
+    // A transport can end an event stream before Node delivers its close event.
+    const write = (res: ServerResponse | undefined, frame: string) => {
+      if (res && !res.writableEnded && !res.destroyed) res.write(frame);
+    };
     const send = (name: string, payload: unknown, client?: string) => {
       if (!clients.size) return;
       const frame = `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
       if (client !== undefined) {
-        clients.get(client)?.res.write(frame);
+        write(clients.get(client)?.res, frame);
         return;
       }
-      for (const { res } of clients.values()) res.write(frame);
+      for (const { res } of clients.values()) write(res, frame);
     };
     for (const name of FORWARDED) {
       ctx.on(name, (payload) => send(name, payload));
@@ -48,10 +51,10 @@ export const pushPlugin: Plugin = {
     const push: Push = {
       send,
       forward: (event) => ctx.runtime._listen(event, (payload) => push.send(event, payload)),
-      connect(res, deviceId) {
+      connect(res) {
         res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
         const id = newId('sse'), held = new Map<string, Disposer>();
-        clients.set(id, { res, deviceId, held });
+        clients.set(id, { res, held });
         res.once('close', () => {
           clients.delete(id);
           for (const release of held.values()) release();
@@ -59,13 +62,6 @@ export const pushPlugin: Plugin = {
         res.write(': connected\n\n');
         send('push.connected', { id }, id);
         ctx.runtime.emit('push.connected', { id });
-      },
-      disconnect(deviceId) {
-        for (const [id, client] of clients) {
-          if (client.deviceId !== deviceId) continue;
-          clients.delete(id);
-          client.res.end();
-        }
       },
       follow(client, key, acquire) {
         const held = clients.get(client)?.held;
@@ -78,7 +74,7 @@ export const pushPlugin: Plugin = {
       },
     };
     ctx.provide('push', push);
-    const beat = setInterval(() => clients.forEach(({ res }) => res.write(': beat\n\n')), 25_000);
+    const beat = setInterval(() => clients.forEach(({ res }) => write(res, ': beat\n\n')), 25_000);
     beat.unref();
     ctx.effect(() => {
       clearInterval(beat);

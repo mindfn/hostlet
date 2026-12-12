@@ -181,23 +181,17 @@ Want to build your own plugin? See [hostlet.dev](https://hostlet.dev) and [CONTR
 
 ## Access from a phone
 
-Edit `.env` in the data directory (normally `~/.hostlet/`) and restart Hostlet. Choose a connection that your phone can reach.
+1. Install [cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) on the host’s PATH. Open **Settings → Remote access**. The built-in plugin starts with the channel off. Its configurable gateway listens on `127.0.0.1:4180` when started. Keep tunnels away from the core listener on port 4170.
+2. Sign in to Cloudflare in the console terminal. Creating a named tunnel with a hostname also creates a DNS record. To adopt a locally managed tunnel that already has DNS, stop its previous service and supply the full UUID and hostname. For a trial without a domain, [Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) offer a temporary URL that changes and lacks SSE live updates.
+3. Optionally set an access passphrase, then generate a pairing code. Scan the QR code or visit `/pair` on the gateway site. The code expires after five minutes, five errors, first use or replacement. **On iPhone and iPad**, copy the code in Safari, choose Share → Add to Home Screen and leave Open as Web App on. Launch the new icon and paste or enter the same code to pair once. Browser-only pairing is also available.
+4. Revoke lost devices on the same page to end their event streams. Stopping the channel disconnects remote devices and preserves the tunnel and DNS. Start it again from the host.
 
-| Connection | Configuration on the computer |
-| --- | --- |
-| Trusted LAN or encrypted virtual network | Set `HOSTLET_HOST` to the interface IP. To listen on all IPv4 interfaces, set `HOSTLET_HOST=0.0.0.0`. |
-| Trusted HTTPS reverse proxy or tunnel | Keep the loopback listener. Forward the site to `http://127.0.0.1:4170`, preserve the original Host, include forwarding headers and support SSE. Set `HOSTLET_ORIGINS=https://host.example.com` using your actual origin. Separate multiple origins with commas. |
-
-1. Open the [local console](http://127.0.0.1:4170/) on the computer. Under **Settings → Devices**, select the address and choose **Pair a phone**.
-2. Scan the QR code or open `/pair` at that address and enter the eight-character code. Confirm pairing, then use your browser’s Add to Home Screen option. If the installed app has separate browser storage, pair again from that window.
-3. **Settings → Devices** shows activity and origin. Revoking a device ends its event streams and requires a new pairing.
-
-**A paired device acts as the host owner.** Pair only your own devices. Plain HTTP over an unencrypted network exposes the code and session to interception. Prefer an encrypted virtual network or HTTPS. The remote offline reconnect screen requires HTTPS. Topic content is unavailable offline.
+**A paired device has full owner permissions**, including terminal access, account login, pairing and revoking other devices. Pair only devices you own. The offline screen reconnects without storing topic content.
 
 ## Security & Control Boundaries
 
 - Hostlet listens on `127.0.0.1:4170` by default. Local loopback consoles need no pairing. Keep the host port off the public internet.
-- Remote access requires a device session. Pairing another device, opening a terminal and starting client logins remain local-only.
+- The built-in remote access plugin verifies device credentials. Use a dedicated HTTPS hostname and promptly revoke lost devices.
 - Every mutating `/api/` request enforces the host's own `Origin` header.
 - Sensitive host operations requested by members or agents require explicit human approval cards or cross-family verification.
 - External plugins run as trusted local Node.js code inside the host process (not an OS sandbox)—install only plugins you trust.

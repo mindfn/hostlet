@@ -582,6 +582,10 @@
     "pickDate": "选择日期"
    },
    "hl": {
+    "shell": {
+     "updated": "控制台有新版本，刷新后生效。",
+     "refresh": "刷新"
+    },
     "pdl": {
      "s001": " · 只读参考 · 原位置 ",
      "s002": " 暂不可用。",
@@ -875,7 +879,6 @@
      "topicsHelp": "存放所有主题、对话记录、附件与产物的目录。修改后将在下次重启启动前自动搬移现有数据（最长 1 分钟；失败不影响原目录启动并通知）。",
      "pickDir": "选择{0}",
      "pickDirLocked": "由环境变量 {0} 指定，无法在界面修改",
-     "pickDirLocalOnly": "仅可在本机浏览器选择目录",
      "dirSavedRestart": "{0}已设为下次重启时搬移并生效",
      "dirMoveCancelled": "已取消{0}的待迁移设置",
      "cancelDirMove": "取消{0}待迁移",
@@ -1558,28 +1561,6 @@
      "source": "源码",
      "invalidAddress": "请输入带端口的本机开发服务地址，例如 http://localhost:5173。",
      "quoteAddress": "引用当前地址"
-    },
-    "devices": {
-     "title": "设备",
-     "start": "配对新手机",
-     "replace": "重新生成配对码",
-     "address": "手机访问地址",
-     "setup": "目前仅限本机访问。使用可信 HTTPS 隧道时请在 .env 设置 HOSTLET_ORIGINS，或在可信网络上设置 HOSTLET_HOST=0.0.0.0，重启宿主后再来配对。",
-     "remote": "请在电脑的本机控制台上发起新配对。",
-     "plain": "此地址使用 HTTP。若没有加密网络保护，配对码和会话可能被他人读取。建议使用加密的虚拟局域网或 HTTPS 隧道。",
-     "scope": "配对设备拥有机主权限。只在自己的设备上扫码，不要分享二维码或配对码。",
-     "code": "一次性配对码",
-     "scan": "用手机扫码，或打开 {0} 输入配对码。有效至 {1}。",
-     "devices": "已配对设备",
-     "empty": "还没有已配对的设备。",
-     "current": "（当前设备）",
-     "active": "最近活跃 {0}",
-     "revoke": "吊销",
-     "confirm": "吊销「{0}」的访问权限？",
-     "disconnect": "这台设备会立即断开，需要重新配对才能访问。",
-     "installed": "配对成功。可在浏览器的分享或菜单中选择「添加到主屏幕」。",
-     "updated": "控制台有新版本，刷新后生效。",
-     "refresh": "刷新"
     }
    }
   },
@@ -2165,6 +2146,10 @@
     "pickDate": "Pick a date"
    },
    "hl": {
+    "shell": {
+     "updated": "An update is available. Refresh to use it.",
+     "refresh": "Refresh"
+    },
     "pdl": {
      "s001": " · Read-only reference · Original path ",
      "s002": " is currently unavailable.",
@@ -2458,7 +2443,6 @@
      "topicsHelp": "Directory for topics, conversations, attachments, and works. Existing data migrates automatically before the next restart (1 min timeout; failures keep the original directory and send a notice).",
      "pickDir": "Choose {0}",
      "pickDirLocked": "Controlled by environment variable {0}",
-     "pickDirLocalOnly": "Only available from a local browser",
      "dirSavedRestart": "{0} scheduled to migrate on next restart",
      "dirMoveCancelled": "Cancelled scheduled migration for {0}",
      "cancelDirMove": "Cancel scheduled migration for {0}",
@@ -3141,28 +3125,6 @@
      "source": "Source",
      "invalidAddress": "Enter a local development server address with a port, such as http://localhost:5173.",
      "quoteAddress": "Quote current address"
-    },
-    "devices": {
-     "title": "Devices",
-     "start": "Pair a phone",
-     "replace": "Generate a new code",
-     "address": "Phone address",
-     "setup": "Local access only. In .env, set HOSTLET_ORIGINS for your trusted HTTPS proxy or HOSTLET_HOST=0.0.0.0 on a trusted network, then restart Hostlet.",
-     "remote": "Start new pairings from the local console on your computer.",
-     "plain": "This address uses HTTP. Without an encrypted network, others may read the code and session. Use an encrypted VPN or HTTPS tunnel.",
-     "scope": "Paired devices act as the owner. Scan only on your own devices and keep the code private.",
-     "code": "One-time code",
-     "scan": "Scan with your phone or open {0} and enter this code by {1}.",
-     "devices": "Paired devices",
-     "empty": "No devices paired yet.",
-     "current": " (this device)",
-     "active": "Last active {0}",
-     "revoke": "Revoke",
-     "confirm": "Revoke access for “{0}”?",
-     "disconnect": "This device will be disconnected immediately and must pair again.",
-     "installed": "Paired. Choose Add to Home Screen in your browser’s Share menu.",
-     "updated": "A new version of Hostlet is available.",
-     "refresh": "Refresh"
     }
    }
   }
@@ -3602,9 +3564,6 @@
    },
    "about": {
     "label": "t:hl.about.title"
-   },
-   "devices": {
-    "label": "t:hl.devices.title"
    }
   },
   "layout": {
@@ -3859,14 +3818,6 @@
       "icon": "sliders",
       "open": {
        "page": "system"
-      }
-     },
-     {
-      "id": "devices",
-      "title": "t:hl.devices.title",
-      "icon": "phone",
-      "open": {
-       "page": "devices"
       }
      },
      {
@@ -8147,134 +8098,6 @@
         "busy": "$.busy",
         "disabled": "$.busy",
         "act": "hlStorageConfirmRun"
-       }
-      ]
-     }
-    ]
-   },
-   "page.devices": {
-    "vm": "hlDevices",
-    "page": true,
-    "blocks": [
-     {
-      "type": "head",
-      "title": "t:hl.devices.title"
-     },
-     {
-      "type": "notice",
-      "when": "$.setup",
-      "text": "t:hl.devices.setup"
-     },
-     {
-      "type": "notice",
-      "when": "$.remote",
-      "text": "t:hl.devices.remote"
-     },
-     {
-      "type": "section",
-      "title": "t:hl.devices.start",
-      "when": "$.canPair",
-      "blocks": [
-       {
-        "type": "text",
-        "variant": "para",
-        "text": "t:hl.devices.scope"
-       },
-       {
-        "type": "settings",
-        "rows": [
-         {
-          "kind": "field",
-          "label": "t:hl.devices.address",
-          "id": "hl-origin",
-          "control": {
-           "type": "select",
-           "id": "hl-origin",
-           "label": "t:hl.devices.address",
-           "from": "$.origins",
-           "value": "$.origin",
-           "change": "hlDeviceOrigin",
-           "disabled": "$.busy"
-          }
-         }
-        ]
-       },
-       {
-        "type": "notice",
-        "tone": "warn",
-        "text": "t:hl.devices.plain",
-        "when": "$.plain"
-       },
-       {
-        "type": "toolbar",
-        "items": [
-         {
-          "type": "button",
-          "primary": true,
-          "act": "hlPairStart",
-          "label": "$.action",
-          "disabled": "$.busy"
-         }
-        ]
-       },
-       {
-        "type": "picture",
-        "src": "$.qr",
-        "alt": "t:hl.devices.code",
-        "when": "$.qr"
-       },
-       {
-        "type": "settings",
-        "when": "$.pair",
-        "rows": [
-         {
-          "label": "t:hl.devices.code",
-          "value": "$.code"
-         }
-        ]
-       },
-       {
-        "type": "text",
-        "variant": "para",
-        "text": "$.instructions",
-        "when": "$.pair"
-       }
-      ]
-     },
-     {
-      "type": "section",
-      "title": "t:hl.devices.devices",
-      "blocks": [
-       {
-        "type": "text",
-        "variant": "para",
-        "text": "t:hl.devices.empty",
-        "when": "$.empty"
-       },
-       {
-        "type": "list",
-        "id": "hl-devices",
-        "from": "$.rows",
-        "optional": true,
-        "row": {
-         "layout": "two",
-         "key": "@id",
-         "title": "@name",
-         "sub": "@detail",
-         "cols": [
-          {
-           "control": {
-            "type": "button",
-            "act": "hlDeviceRevoke",
-            "args": {
-             "id": "@id"
-            },
-            "label": "t:hl.devices.revoke"
-           }
-          }
-         ],
-         "subLines": 2
-        }
        }
       ]
      }

@@ -27,6 +27,7 @@
     {"id": "adapter-agy", "version": null, "source": {"kind": "builtin", "path": "./adapter-agy"}, "installedAt": 0, "updatedAt": 0},
     {"id": "adapter-acp", "version": null, "source": {"kind": "builtin", "path": "./adapter-acp"}, "installedAt": 0, "updatedAt": 0},
     {"id": "terminal", "version": null, "source": {"kind": "builtin", "path": "./terminal"}, "installedAt": 0, "updatedAt": 0},
+    {"id": "remote-access", "version": null, "source": {"kind": "builtin", "path": "./remote-access"}, "installedAt": 0, "updatedAt": 0},
     {"id": "console", "version": null, "source": {"kind": "builtin", "path": "./console"}, "installedAt": 0, "updatedAt": 0},
     {"id": "ops", "version": null, "source": {"kind": "builtin", "path": "./ops"}, "installedAt": 0, "updatedAt": 0},
     {"id": "restart", "version": null, "source": {"kind": "builtin", "path": "./restart"}, "installedAt": 0, "updatedAt": 0},

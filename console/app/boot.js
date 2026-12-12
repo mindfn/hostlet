@@ -26,10 +26,6 @@ onStart('boot', function () {
   applyAssets();
   hlListen();
   if (typeof hlInstallShell === 'function') hlInstallShell().catch(hlFail);
-  if (location.search === '?paired') {
-    history.replaceState(null, '', '/' + location.hash);
-    toast(tc('hl.devices.installed'));
-  }
   openAddress(location.hash.slice(1), hlTakeViewerQuote());
 });
 /* Everything that can be referred to has an address, and it is what the address bar shows after `#`:

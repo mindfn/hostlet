@@ -11,14 +11,8 @@
       "anchor": "hl-lang-section",
       "at": "inside",
       "node": {
-        "type": "box",
-        "when": "plugin:console/local",
-        "blocks": [
-          {
-            "type": "view",
-            "id": "console.browserSetting"
-          }
-        ]
+        "type": "view",
+        "id": "console.browserSetting"
       }
     }
   ],

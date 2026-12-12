@@ -1159,12 +1159,6 @@ OWN.panes = function (live, next) {
   if (room) paneApplyRoom(live, room);   /* 缓存的视图 HTML 也沿用节点最新的列宽 */
 };
 
-/* uqr 0.1.3, MIT, https://registry.npmjs.org/uqr/-/uqr-0.1.3.tgz (see vendor/uqr.LICENSE). */
-async function qrImage(value) {
-  const { renderSVG } = await import('./vendor/uqr.mjs');
-  return 'data:image/svg+xml,' + encodeURIComponent(renderSVG(value, { border: 4 }));
-}
-
 Object.assign(PDL_BLOCKS, {
   picture: function (b, sc, root) {
     return '<img class="vw-picture" src="' + h(pv(b.src, sc, root)) + '" alt="' + h(pvText(b.alt, sc, root)) + '">';

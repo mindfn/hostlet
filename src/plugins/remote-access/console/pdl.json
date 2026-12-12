@@ -1,0 +1,404 @@
+{
+ "views": {
+  "remote.main": {
+   "vm": "plugin:remote-access/main",
+   "page": true,
+   "route": "remote-access",
+   "space": "settings",
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:remote-access.title",
+     "help": "t:remote-access.help"
+    },
+    {
+     "type": "section",
+     "title": "t:remote-access.channel",
+     "blocks": [
+      {
+       "type": "settings",
+       "rows": [
+        {
+         "label": "t:remote-access.status",
+         "value": "$.status"
+        },
+        {
+         "label": "t:remote-access.gateway",
+         "value": "$.gateway"
+        },
+        {
+         "label": "t:remote-access.address",
+         "value": "$.address",
+         "when": "$.address"
+        },
+        {
+         "label": "t:remote-access.id",
+         "value": "$.id",
+         "when": "$.id"
+        }
+       ]
+      },
+      {
+       "type": "notice",
+       "text": "$.error",
+       "tone": "warn",
+       "when": "$.error"
+      },
+      {
+       "type": "notice",
+       "text": "t:remote-access.needsDns",
+       "tone": "warn",
+       "when": "$.dns"
+      },
+      {
+       "type": "notice",
+       "text": "t:remote-access.temporary",
+       "tone": "warn",
+       "when": "$.quick"
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.login",
+         "act": "plugin:remote-access/login"
+        },
+        {
+         "type": "button",
+         "label": "t:remote-access.create",
+         "act": "plugin:remote-access/create",
+         "when": "$.canStart",
+         "primary": true
+        }
+       ],
+       "when": "$.ready"
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.adopt",
+         "act": "plugin:remote-access/adopt"
+        },
+        {
+         "type": "button",
+         "label": "t:remote-access.quick",
+         "act": "plugin:remote-access/quick"
+        }
+       ],
+       "when": "$.canStart"
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.resume",
+         "act": "plugin:remote-access/resume",
+         "primary": true
+        }
+       ],
+       "when": "$.saved"
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.stop",
+         "act": "plugin:remote-access/stop"
+        }
+       ],
+       "when": "$.active"
+      }
+     ],
+     "help": "t:remote-access.guide"
+    },
+    {
+     "type": "section",
+     "title": "t:remote-access.pair",
+     "blocks": [
+      {
+       "type": "notice",
+       "text": "t:remote-access.help",
+       "tone": "warn",
+       "when": "$.address"
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.pair",
+         "act": "plugin:remote-access/pair",
+         "primary": true,
+         "when": "!$.code"
+        },
+        {
+         "type": "button",
+         "label": "t:remote-access.replace",
+         "act": "plugin:remote-access/replace",
+         "when": "$.code"
+        }
+       ]
+      },
+      {
+       "type": "picture",
+       "src": "$.qr",
+       "alt": "t:remote-access.code",
+       "when": "$.qr"
+      },
+      {
+       "type": "settings",
+       "when": "$.code",
+       "rows": [
+        {
+         "label": "t:remote-access.code",
+         "value": "$.code"
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "variant": "para",
+       "text": "$.scan",
+       "when": "$.code"
+      }
+     ],
+     "when": "$.address"
+    },
+    {
+     "type": "section",
+     "title": "t:remote-access.extra",
+     "blocks": [
+      {
+       "type": "settings",
+       "rows": [
+        {
+         "label": "t:remote-access.key",
+         "value": "$.keyStatus"
+        }
+       ]
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.set",
+         "act": "plugin:remote-access/set",
+         "when": "!$.protected"
+        },
+        {
+         "type": "button",
+         "label": "t:remote-access.modify",
+         "act": "plugin:remote-access/modify",
+         "when": "$.protected"
+        },
+        {
+         "type": "button",
+         "label": "t:remote-access.clear",
+         "act": "plugin:remote-access/clear",
+         "when": "$.protected"
+        }
+       ]
+      }
+     ],
+     "help": "t:remote-access.keyInfo"
+    },
+    {
+     "type": "section",
+     "title": "t:remote-access.devices",
+     "blocks": [
+      {
+       "type": "text",
+       "variant": "para",
+       "text": "t:remote-access.none",
+       "when": "$.empty"
+      },
+      {
+       "type": "list",
+       "id": "hl-devices",
+       "from": "$.rows",
+       "optional": true,
+       "row": {
+        "layout": "two",
+        "key": "@id",
+        "title": "@name",
+        "sub": "@detail",
+        "cols": [
+         {
+          "control": {
+           "type": "button",
+           "act": "plugin:remote-access/revoke",
+           "args": {
+            "id": "@id"
+           },
+           "label": "t:remote-access.revoke"
+          }
+         }
+        ],
+        "subLines": 2
+       }
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.refresh",
+         "act": "plugin:remote-access/refresh"
+        }
+       ]
+      }
+     ]
+    }
+   ]
+  },
+  "remote.secret": {
+   "blocks": [
+    {
+     "type": "settings",
+     "rows": [
+      {
+       "kind": "field",
+       "label": "t:remote-access.key",
+       "control": {
+        "type": "input",
+        "id": "remote-key",
+        "value": "",
+        "secret": true,
+        "max": 512,
+        "label": "t:remote-access.key"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "inserts": [
+  {
+   "id": "remote",
+   "anchor": "nav.settings",
+   "part": "kids",
+   "at": "inside",
+   "after": "system",
+   "node": {
+    "title": "t:remote-access.title",
+    "icon": "phone",
+    "open": {
+     "page": "remote-access"
+    }
+   }
+  }
+ ],
+ "i18n": {
+  "zh": {
+   "title": "远程接入",
+   "help": "接入后的设备和本机控制台同权，可以使用终端、账号登录和配对其他设备。请只配对自己的设备。",
+   "channel": "Cloudflare 通道",
+   "guide": "有域名时，先登录 Cloudflare，再新建隧道并绑定域名。已有本机隧道可直接接管。",
+   "login": "登录 Cloudflare",
+   "create": "新建隧道",
+   "adopt": "接管已有隧道",
+   "quick": "临时地址",
+   "temporary": "临时地址会变化，不支持 SSE 实时更新。仅用于试用。",
+   "quickHint": "无需域名，会生成公开临时地址。停止后地址失效，实时更新不可用。",
+   "confirmCreate": "在 Cloudflare 创建隧道并为此域名添加 DNS 记录。停止通道不会删除云端资源。",
+   "confirmAdopt": "使用此电脑已有的隧道凭据。请先停掉原来托管它的服务。不会创建或更改 DNS。",
+   "name": "隧道名称",
+   "domain": "完整域名",
+   "id": "隧道 UUID",
+   "start": "启动",
+   "resume": "启动上次通道",
+   "stop": "停止通道",
+   "stopHint": "远程设备会断开。再次开启需要从本机操作。",
+   "starting": "正在获取临时地址…",
+   "busy": "正在更改通道…",
+   "gateway": "网关",
+   "status": "通道状态",
+   "off": "未启动",
+   "on": "进程已启动",
+   "address": "接入地址",
+   "extra": "额外认证",
+   "key": "接入口令或密钥",
+   "keyOn": "已设置",
+   "keyOff": "未设置",
+   "keyInfo": "开启后，配对时使用一次性码和口令。已有设备不受影响。密钥不会显示在二维码中。",
+   "set": "设置口令",
+   "modify": "更改口令",
+   "clear": "关闭额外认证",
+   "save": "保存",
+   "needKey": "请输入接入口令或密钥。",
+   "pair": "配对新设备",
+   "replace": "重新生成",
+   "code": "一次性配对码",
+   "scan": "扫码或打开 {0}/pair 输入配对码，有效至 {1}。",
+   "devices": "已配对设备",
+   "none": "还没有已配对的设备。",
+   "here": "（当前设备）",
+   "lastSeen": "最近活跃 {0}",
+   "revoke": "吊销",
+   "confirm": "吊销「{0}」的访问权限？",
+   "disconnect": "这台设备会立即断开，之后须重新配对。",
+   "refresh": "刷新",
+   "secretHelp": "不会显示现有口令。",
+   "needsDns": "已创建隧道，点击「启动上次通道」重试绑定 DNS。"
+  },
+  "en": {
+   "title": "Remote access",
+   "help": "Paired devices have full owner access, including terminal, account login and pairing other devices. Pair only your own devices.",
+   "channel": "Cloudflare tunnel",
+   "guide": "If you own a domain, sign in and create a tunnel with a DNS record. You can also use an existing local tunnel.",
+   "login": "Sign in to Cloudflare",
+   "create": "Create tunnel",
+   "adopt": "Use existing tunnel",
+   "quick": "Quick tunnel",
+   "temporary": "Temporary addresses change and lack live SSE updates. Use only for testing.",
+   "quickHint": "No domain required. Creates a public temporary address without live updates. The address expires when stopped.",
+   "confirmCreate": "Creates a tunnel and DNS record in Cloudflare. Stopping the tunnel leaves both in your account.",
+   "confirmAdopt": "Uses existing credentials on this computer. Stop the old service first. No DNS changes are made.",
+   "name": "Tunnel name",
+   "domain": "Hostname",
+   "id": "Tunnel UUID",
+   "start": "Start",
+   "resume": "Start saved tunnel",
+   "stop": "Stop tunnel",
+   "stopHint": "Disconnects remote devices. Restart from the computer.",
+   "starting": "Waiting for the temporary address…",
+   "busy": "Updating tunnel…",
+   "gateway": "Gateway",
+   "status": "Tunnel status",
+   "off": "Stopped",
+   "on": "Process started",
+   "address": "Address",
+   "extra": "Additional authentication",
+   "key": "Access passphrase or key",
+   "keyOn": "Enabled",
+   "keyOff": "Off",
+   "keyInfo": "Require the code and passphrase when pairing. Existing browser sessions stay valid. The QR code never includes the key.",
+   "set": "Set passphrase",
+   "modify": "Change passphrase",
+   "clear": "Turn off extra authentication",
+   "save": "Save",
+   "needKey": "Enter an access passphrase or key.",
+   "pair": "Pair a device",
+   "replace": "Generate new code",
+   "code": "One-time code",
+   "scan": "Scan or open {0}/pair and enter the code by {1}.",
+   "devices": "Paired devices",
+   "none": "No paired devices.",
+   "here": " (this device)",
+   "lastSeen": "Last active {0}",
+   "revoke": "Revoke",
+   "confirm": "Revoke access for {0}?",
+   "disconnect": "This device will disconnect and must pair again.",
+   "refresh": "Refresh",
+   "secretHelp": "The existing passphrase is never shown.",
+   "needsDns": "Tunnel created. Choose Start saved tunnel to retry DNS."
+  }
+ }
+}

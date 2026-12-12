@@ -13,7 +13,7 @@ document.addEventListener('DOMContentLoaded', function () {
     checking = true;
     try {
       const res = await fetch('/api/console/about', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-      if (res.status === 401) return location.replace('/pair');
+      if (res.status === 401) return location.replace('/');
       if (res.ok) {
         if (!document.querySelector('#app .app')) return location.reload();
         status.hidden = true;
@@ -33,7 +33,7 @@ async function hlInstallShell() {
   const sw = navigator.serviceWorker;
   let controlled = !!sw.controller;
   sw.addEventListener('controllerchange', function () {
-    if (controlled) toast(tc('hl.devices.updated'), { label: tc('hl.devices.refresh'), act: 'hlRefreshShell' });
+    if (controlled) toast(tc('hl.shell.updated'), { label: tc('hl.shell.refresh'), act: 'hlRefreshShell' });
     controlled = true;
   });
   const info = await hlFetch('GET', '/api/console/about');

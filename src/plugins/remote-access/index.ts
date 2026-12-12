@@ -1,0 +1,94 @@
+import { join } from 'node:path';
+import { HttpError, log, object, type CommandTerminal, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
+import { cloudflare } from './cloudflare.ts';
+import { createGateway } from './gateway.ts';
+
+export default (home: Home, ext: ExternalPluginContext): Plugin => ({
+  name: ext.id,
+  title: '远程接入',
+  about: '用 Cloudflare 通道配对手机。持有设备凭据的客户端具有完整机主权限。',
+  group: '界面',
+  needs: ['entry', 'push'],
+  async start(ctx) {
+    const entry = ctx.get('entry');
+    const dir = home.path('data', ext.id);
+    const changed = (pairingEnded?: string) => ctx.get('push').send('remote.changed', { pairingEnded });
+    const accessKey = () => ext.secrets.get('accessKey');
+    const gateway = createGateway(home, ext.dir, entry, {
+      accessKey, changed, deviceFile: join(dir, 'devices.json'),
+    });
+    const driver = cloudflare(home, dir, gateway, Number(ext.config.get('port') ?? 4180), changed);
+    const { devices } = gateway;
+    let login: CommandTerminal | undefined;
+    const flush = setInterval(() => {
+      try { devices.flush(); } catch (error) { log(ext.id, 'Cannot save device activity', error); }
+    }, 60_000);
+    flush.unref();
+    ctx.effect(async () => {
+      clearInterval(flush);
+      try { await Promise.all([login?.close(), driver.stop(true)]); }
+      finally { await gateway.close(); }
+    });
+    ctx.on('config.changed', ({ scope, key }) => {
+      if (scope !== 'plugin:' + ext.id) return;
+      if (key === 'port' || !key) ext.reload();
+      if (key === 'accessKey') { devices.cancel(); changed(); }
+    });
+
+    ctx.effect(entry.group('remote', '远程接入通道'));
+    ctx.effect(entry.group('devices', '远程设备与一次性配对码'));
+    ctx.effect(entry.op({
+      name: 'remote.status', about: '查看 Cloudflare 通道、入口和网关状态。',
+      http: ['GET', '/api/remote'],
+      run: () => ({ ...driver.status(), origin: gateway.origin(), protected: !!accessKey() }),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.login', about: '在工作台终端登录 Cloudflare。',
+      http: ['POST', '/api/remote/login'], localPage: true,
+      run() {
+        if (!ctx.runtime.has('terminal')) throw new HttpError(409, '请先启用工作台终端插件');
+        if (!login) {
+          const command = login = ctx.get('terminal').command(['cloudflared', 'tunnel', 'login'], home.root, {});
+          void command.exited.then(() => { if (login === command) login = undefined; });
+        }
+        return { path: login.path };
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.start', about: '创建和绑定域名、接管已有隧道、启用临时地址或重启上次的通道。',
+      input: object({
+        mode: { type: 'string', enum: ['create', 'adopt', 'quick', 'resume'] },
+        hostname: { type: 'string' }, name: { type: 'string' }, id: { type: 'string' },
+      }, ['mode']),
+      http: ['POST', '/api/remote/start'], localPage: true, workload: 'external',
+      run: args => driver.start(args),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.stop', about: '停止托管的 cloudflared 进程并关闭接入，不删除 DNS 和云端隧道。',
+      http: ['POST', '/api/remote/stop'], localPage: true,
+      run: () => driver.stop(),
+    }));
+    ctx.effect(entry.op({
+      name: 'devices.pair_start', about: '为正在使用的入口生成一次性配对码，替换上一枚。',
+      http: ['POST', '/api/devices/pair-start'], localPage: true,
+      run() {
+        const origin = gateway.origin();
+        if (!origin) throw new HttpError(409, '请先启动远程接入通道');
+        return devices.start(origin);
+      },
+    }));
+    ctx.effect(entry.op({
+      name: 'devices.list', about: '列出已配对设备和当前设备编号。',
+      http: ['GET', '/api/devices'],
+      run: () => ({ devices: devices.list(), current: gateway.current() }),
+    }));
+    ctx.effect(entry.op({
+      name: 'devices.revoke', about: '吊销指定设备，断开它的事件流。',
+      input: object({ id: { type: 'string' } }, ['id']),
+      http: ['DELETE', '/api/devices/:id'], localPage: true,
+      run: ({ id }) => devices.revoke(id),
+    }));
+    // Failure to restore a channel must leave its management page available.
+    try { await driver.restore(); } catch (error) { log(ext.id, 'Cannot restore channel', error); }
+  },
+});

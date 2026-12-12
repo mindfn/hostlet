@@ -58,7 +58,7 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
       },
     }));
     const dir = fileURLToPath(new URL('../../../console', import.meta.url));
-    if (existsSync(dir)) ctx.effect(entry.files('/', dir, { shell: true }));
+    if (existsSync(dir)) ctx.effect(entry.files('/', dir));
     registerTopicViews(ctx);
 
     const fragments = new Map<string, { revision: string; fragment: ConsoleFragment }>();

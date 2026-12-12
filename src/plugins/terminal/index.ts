@@ -74,7 +74,7 @@ function start(command: [string, ...string[]], cwd: string, env?: NodeJS.Process
 const terminal: Plugin = {
   name: 'terminal',
   title: '工作台终端',
-  about: '从本机控制台打开主题目录里的交互终端。',
+  about: '从控制台打开主题目录里的交互终端。',
   group: '界面',
   icon: 'terminal',
   needs: ['entry', 'topics'],

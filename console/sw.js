@@ -2,7 +2,7 @@
 const PREFIX = 'hostlet-shell-';
 const CACHE = PREFIX + new URL(self.location.href).searchParams.get('v');
 const ASSETS = ['/app/pwa.js', '/pdl/library/css/access.css', '/apple-touch-icon.png'];
-const PAGES = ['/', '/index.html', '/pair', '/pair/'];
+const PAGES = ['/', '/index.html'];
 
 self.addEventListener('install', event => event.waitUntil((async () => {
   const cache = await caches.open(CACHE);

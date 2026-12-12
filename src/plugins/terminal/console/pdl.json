@@ -11,7 +11,6 @@
     "main",
     "panel"
    ],
-   "localPage": true,
    "activeTopic": true
   }
  ],
@@ -84,7 +83,7 @@
    "exitCode": "已断开（退出码 {0}）",
    "signal": "已断开（信号 {0}）",
    "disconnected": "已断开",
-   "unavailable": "终端仅在本机控制台的活跃主题中启用",
+   "unavailable": "终端仅在活跃主题中启用",
    "open": "打开终端",
    "close": "结束终端",
    "attach": "重新连接",
@@ -103,7 +102,7 @@
    "exitCode": "Disconnected (exit code {0})",
    "signal": "Disconnected (signal {0})",
    "disconnected": "Disconnected",
-   "unavailable": "Terminal is only enabled for active topics on localhost",
+   "unavailable": "Terminal is only enabled for active topics",
    "open": "Open terminal",
    "close": "Close terminal",
    "attach": "Reconnect",

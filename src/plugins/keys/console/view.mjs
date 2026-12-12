@@ -484,7 +484,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     }).join(sep) || t('notUsed') });
     if (g.customCmd) kv.push({ k: t('kvCommand'), v: g.customCmd });
     const quotas = hasQuota ? hlKeyQuotaDetails(rep) : null;
-    const canManage = !readOnly && !!account && ui.isLocalConsole();
+    const canManage = !readOnly && !!account;
     const stateKey = isToken ? (status?.loggedIn ? 'tokenConfigured' : 'tokenMissing') : (status?.loggedIn ? 'signedIn' : 'signedOut');
     const stateText = statusPending ? t('statusChecking') : statusError ? '' : account ? t(stateKey) : '';
     const quotaFailure = rep ? quotaState(rep)?.failure?.message || '' : '';
@@ -535,7 +535,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     keyListId: prefix + '-keys',
     manageKeys: !readOnly,
     showKeys: !readOnly || keyItems.length > 0,
-    canAddAccount: !readOnly && ui.isLocalConsole(),
+    canAddAccount: !readOnly,
     keys: keyItems,
   };
 }
