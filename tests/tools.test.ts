@@ -1864,6 +1864,8 @@ test('independent replies claim the addressed message while the turn keeps its d
   assert.deepEqual(t.messages.get(live.messageId)?.read, []);
   assert.deepEqual(live.unclaimed, [shallow.id]);
   assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.read, [deep.id]);
+  const expected = replies.map(({ id, replyTo }) => ({ kind: 'post', messageId: id, replyTo }));
+  assert.deepEqual(t.a2a.turns(topicId)[0]!.trace?.replies, expected);
   assert.equal(live.depth, 1);
   const extra = await post('@bob 继续交接');
   assert.equal(extra.isError, true);
@@ -1878,6 +1880,7 @@ test('independent replies claim the addressed message while the turn keeps its d
   assert.deepEqual([tail.id, tail.content, tail.read, turn.depth], [live.messageId, '默认答复的正文', [shallow.id], 1]);
   assert.equal(t.messages.readBy(deep.id)?.id, replies[1]!.id);
   assert.equal(t.messages.readBy(shallow.id)?.id, tail.id);
+  assert.deepEqual(turn.trace?.replies, [...expected, { kind: 'default', messageId: tail.id, replyTo: shallow.id }]);
   await t.close();
 });
 

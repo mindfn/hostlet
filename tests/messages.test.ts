@@ -1727,6 +1727,7 @@ test('a fully claimed turn keeps the client narration in the trace and gives the
     'the narration never becomes a channel message of its own');
   assert.equal(turn!.replyId, posted.id, 'the independent post takes the turn address');
   assert.deepEqual([posted.turnId, posted.read], [turn!.id, [input.id]]);
+  assert.deepEqual(turn!.trace?.replies, [{ kind: 'post', messageId: posted.id, replyTo: input.id }], 'silent tail adds no second reply');
   assert.equal(host.messages.get(live.messageId), undefined);
   assert.ok(turn!.trace?.parts.some((part) => part.type === 'text' && part.text === NARRATION),
     'what the client said stays in the turn trace');

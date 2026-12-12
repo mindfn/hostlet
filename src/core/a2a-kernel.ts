@@ -131,6 +131,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       read: parsed.read,
       delivered: parsed.delivered,
       deferred: parsed.deferred,
+      replies: parsed.replies,
       ...(parsed.preview ? { preview: parsed.preview } : {}),
       ...(parsed.failure ? { failure: parsed.failure } : {}),
       ...(validRetryAt(parsed.retryAt) ? { retryAt: validRetryAt(parsed.retryAt) } : {}),
@@ -264,7 +265,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const effectiveParts = live?.turnId === row.id ? publishedParts(live) : parts;
     const reply = messages.storedRouting(row.reply_id as string);
     const silent = !reply;
-    const trace: TurnTrace = { parts: effectiveParts, read: meta.read, delivered: meta.delivered, deferred: meta.deferred };
+    const trace: TurnTrace = { parts: effectiveParts, read: meta.read, delivered: meta.delivered, deferred: meta.deferred, ...(meta.replies && { replies: meta.replies }) };
     const preview = compact
       ? {
           ...(live?.turnId === row.id
@@ -311,6 +312,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     read: settledBy(live, false),
     delivered: [...live.delivered],
     deferred: [...live[deferred]],
+    replies: live[independent].posted,
     preview: { content: textOf(parts).slice(0, 120), steps: stepSummary(parts) },
     ...(live.followUpOf ? { followUpOf: live.followUpOf } : {}),
     ...(live[priorReply] ? { prior: { parts: live[priorReply].parts.length, ...(live[priorReply].steps ? { steps: live[priorReply].steps } : {}) } } : {}),
@@ -376,6 +378,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           read: savedMeta.read,
           delivered: savedMeta.delivered,
           deferred: savedMeta.deferred,
+          replies: savedMeta.replies,
           preview,
           ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
           ...(savedMeta.followUpOf ? { followUpOf: savedMeta.followUpOf } : {}),
@@ -476,7 +479,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const text = textOf(spoken);
     const previous = live[priorReply];
     const visibility = live[replyVisibility];
-    const postedId = live[independent].posted.at(-1);
+    const postedId = live[independent].posted.at(-1)?.messageId;
     const quiet = outcome === 'completed' && !text;
     // A positioned reply and a reply with a durable card both keep their address.
     const durable = quiet && (previous || live[revisedReply]);
@@ -536,6 +539,9 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
         content, parts: replyParts(live, dialogueParts(spoken)), steps: addStepSummary(previous?.steps, stepSummary(spoken)), status: outcome,
         to: previous ? [...new Set([...previous.to, ...relay.to])] : relay.to, read: outcome === 'completed' ? live.read : [], reason: error,
       }, (message) => {
+        if (outcome === 'completed' && !quiet) {
+          live[independent].posted.push({ kind: 'default', messageId: message.id, replyTo: message.replyTo });
+        }
         closeTurn(message.id, traceOf(live, finalTurnParts, outcome === 'completed'));
         hooks.onReplyClosed(live, message, relay);
       });
@@ -964,7 +970,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     deferredOf: (live: RunningTurn): ReadonlySet<string> => live[deferred],
     hasIndependentClaim: (live: RunningTurn, id: string) => live[independent].claimed.has(id),
     hasOutsideRead: (live: RunningTurn, id: string) => live[independent].outsideRead.has(id),
-    recordIndependentPost: (live: RunningTurn, id: string) => { live[independent].posted.push(id); },
+    recordIndependentPost: (live: RunningTurn, message: Message, kind: 'post' | 'relay') => {
+      live[independent].posted.push({ kind, messageId: message.id, replyTo: message.replyTo });
+      db.prepare("UPDATE a2a_turns SET trace = json_set(trace, '$.replies', json(?)) WHERE id = ?")
+        .run(JSON.stringify(live[independent].posted), live.turnId);
+    },
     /** An exact independent reply of this turn settled `id`. */
     recordIndependentClaim: (live: RunningTurn, id: string) => {
       live[independent].claimed.add(id);

@@ -687,6 +687,8 @@ test('replay omits inputs settled by an independent reply before a failure', asy
   await until(() => t.a2a.turns(topic.id)[0]?.status === 'failed', 'replay fails too');
   assert.deepEqual(t.messages.get(live.messageId)!.read, []);
   assert.deepEqual(t.a2a.turns(topic.id).map((turn) => turn.trace?.read), [[], [first.id]]);
+  assert.deepEqual(t.a2a.turns(topic.id).map((turn) => turn.trace?.replies),
+    [[], [{ kind: 'post', messageId: independent.id, replyTo: first.id }]], 'only the successful post belongs to the failed attempt');
   assert.deepEqual(t.messages.page(topic.id).filter((m) => m.from.id === ann.id).map((m) => m.id), [independent.id, live.messageId]);
   await t.close();
 });

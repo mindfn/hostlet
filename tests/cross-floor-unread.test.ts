@@ -304,7 +304,11 @@ test('a fifty-message tail traces deep replies back to two different requests in
   assert.match(input.text, /A_END_21/, 'the two most recent descendants are supplied in full');
   assert.match(input.text, /A_NODE_12/, 'middle nodes retain short anchors');
   assert.doesNotMatch(input.text, /A_TOO_FAR|A_END_12/);
-  for (const item of [first, second]) assert.ok(input.text.includes('topic_read(thread=' + item.id + ')'));
+  for (const item of [first, second]) {
+    assert.ok(input.text.includes('topic_read(thread=' + item.id + ')'));
+    assert.ok(input.text.includes('replyTo=' + item.id));
+  }
+  assert.ok(!input.text.includes('replyTo=' + latestB.id), 'the reply entry names the addressed anchor, not the last descendant');
   input.finish();
   const next = await f.next(2);
   assert.deepEqual(f.lab.a2a.live(f.topic.id)[0]!.delivered, [second.id]);

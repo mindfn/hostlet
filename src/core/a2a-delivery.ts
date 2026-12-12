@@ -893,6 +893,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (input.gather) waits.register(published);
       if (claim) waits.recordClaim(published);
       recordChange?.(published);
+      if (current && !relay) kernel.recordIndependentPost(current, published, 'post');
       if (current && claim) kernel.recordIndependentClaim(current, claim);
     };
     const written: string[] = [];
@@ -921,7 +922,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       for (const path of written) rmSync(join(topic.dir, path), { force: true });
       throw error;
     }
-    let local: Message | undefined = relay ? undefined : message;
     if (relay) {
       const ref: Extract<Part, { type: 'reference' }> = {
         type: 'reference', dir: 'out', address: address.message(topicId, message.id), title: topic.title,
@@ -930,15 +930,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       if (carrier) {
         kernel.reviseReply(carrier.topicId, carrier.memberId, carrier.turnId, (parts) => [...parts, ref]);
       } else {
-        local = messages.publish({
+        messages.publish({
           id: relay.receiptId, topicId: relay.topic.id, from, visibility, replyTo: relay.thread, content: '', parts: [ref],
-        });
+        }, (receipt) => { if (current) kernel.recordIndependentPost(current, receipt, 'relay'); });
       }
     }
     if (settleUnread) channelUpdated(topicId);
-    if (current) {
-      if (local) kernel.recordIndependentPost(current, local.id);
-    }
     void wake(topicId);
     return { message, targets: to };
   };

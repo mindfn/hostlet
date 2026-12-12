@@ -120,7 +120,7 @@ test('no mention follows the latest conversation or the configured default in a 
   await until(idle, 'ann to reply');
   const again = t.say(topic.id, 'and again').message;
   await until(idle, 'last addressed to reply');
-  assert.equal(t.history(topic.id).at(-1), `ann: Ann 收到：用户 在主线找你。（${again.id}）  and again  未展开 0 条。`);
+  assert.equal(t.history(topic.id).at(-1), `ann: Ann 收到：用户 在主线找你。（replyTo=${again.id}）  and again  未展开 0 条。`);
   await t.close();
 });
 
@@ -641,7 +641,7 @@ test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own 
   assert.match(text, /主线待处理期间的旁观消息[\s\S]*主线未读之前的旁观消息/);
   assert.equal(text.match(/defer_message/g)?.length, 1);
   assert.equal(text.match(/NO_REPLY/g)?.length, 1);
-  for (const message of ordered) assert.ok(text.includes(`post_message(replyTo: ${message.id})`));
+  for (const message of ordered) assert.ok(text.includes(`post_message(replyTo=${message.id})`));
   assert.deepEqual(turns[1]!.trace?.delivered, [main.id, more.id, other.id]);
   assert.doesNotMatch(turns[1]!.inputText, /回到第一楼的问题|主线待处理期间的旁观消息/);
   assert.deepEqual(turns[2]!.trace?.delivered, [other.id]);

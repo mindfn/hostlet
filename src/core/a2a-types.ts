@@ -45,6 +45,9 @@ export interface LiveTurn {
   followUpOf?: string;
 }
 
+// Snapshot at publication. A later edit to a message's replyTo must not rewrite the turn.
+export type TurnReply = { kind: 'post' | 'default' | 'relay'; messageId: string; replyTo: string | null };
+
 export interface TurnTrace {
   parts: Part[];
   /** What this attempt actually settled: its successful default reply and its exact independent replies. */
@@ -53,6 +56,7 @@ export interface TurnTrace {
   delivered: string[];
   /** Given back to ordinary delivery even if this attempt failed or was canceled. */
   deferred: string[];
+  replies?: TurnReply[];
 }
 
 export type TurnPreview = { content: string; steps: StepSummary };
@@ -61,6 +65,7 @@ export type SavedTurnMeta = {
   read: string[];
   delivered: string[];
   deferred: string[];
+  replies?: TurnReply[];
   preview?: TurnPreview;
   failure?: TurnFailure;
   retryAt?: number;
@@ -352,7 +357,7 @@ export const deferred = Symbol('deferred messages');
 export const stopReason = Symbol('stop reason');
 export type TextMessage = { id: string | undefined; start: number; prefix?: string };
 export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
-  [independent]: { posted: string[]; claimed: Set<string>; outsideRead: Set<string> };
+  [independent]: { posted: TurnReply[]; claimed: Set<string>; outsideRead: Set<string> };
   [textMessage]?: TextMessage;
   [processMessages]: Set<string>;
   [configuredModel]?: string;

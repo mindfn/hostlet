@@ -84,7 +84,7 @@ test('the relation shown is what the structure says: a hand-over from another to
   assert.ok(text.includes(`② ${me} 找你（${sameTopic.id}）`), 'a reference inside this topic is not a hand-over');
   assert.ok(text.includes(`③ ${me} 回复了你的消息（${answer.id}，在 Ann 的 ${mine.id} 那一楼里）`));
   assert.match(text, /\[本批 3 条给你\] 默认回复落在主线。/);
-  for (const m of [handed, sameTopic, answer]) assert.ok(text.includes(`post_message(replyTo: ${m.id})`));
+  for (const m of [handed, sameTopic, answer]) assert.ok(text.includes(`post_message(replyTo=${m.id})`));
   assert.equal(text.match(/NO_REPLY/g)?.length, 1);
   await t.close();
 });
@@ -97,7 +97,7 @@ test('appended input lists only the new items, and English reads the same way', 
   const aside = say({ from: owner, to: [bob.id], content: 'for bob' });
   const appended = await turn({ messages: [one, two, aside], addressed: [one, two], append: true });
   assert.ok(appended.startsWith('[Appended for you: 2]'), appended);
-  assert.ok(appended.includes(`① ${t.members.owner().name} asks you (${one.id})\nReply separately: post_message(replyTo: ${one.id})`), appended);
+  assert.ok(appended.includes(`① ${t.members.owner().name} asks you (${one.id})\nReply separately: post_message(replyTo=${one.id})`), appended);
   assert.ok(appended.split('[Background: only to know, no reply needed]')[1]!.includes(`→Bob ${t.members.owner().name} (${aside.id}`), 'what neither item needs is background, with whom it was for');
   assert.doesNotMatch(appended, /answers this batch/, 'an append keeps the running turn’s reply');
   await t.close();

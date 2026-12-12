@@ -254,10 +254,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const mark = marks[n] ?? `(${n + 1})`;
           const pointed = pointedAt(m);
           const hints = [];
-          if (multi) hints.push(en ? `Reply separately: post_message(replyTo: ${m.id})` : `单独回复用 post_message(replyTo: ${m.id})`);
+          if (multi) hints.push(en ? `Reply separately: post_message(replyTo=${m.id})` : `单独回复用 post_message(replyTo=${m.id})`);
           if (pointed.length) hints.push(en ? `Referenced: ${pointed.join(', ')}` : `原文提到 ${pointed.join('、')}`);
           const label = `${mark} ${relation(m)}${where(m)}${referenceMark(m)}`;
-          return [label, ...hints, chain, said(m)].filter(Boolean).join('\n');
+          return [multi ? label : label + ' · replyTo=' + m.id, ...hints, chain, said(m)].filter(Boolean).join('\n');
         };
         return { said, byPerson, given, reader, expanded, referenceMessage, named, where, anchor, request };
       };
@@ -369,11 +369,11 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
         if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
-          const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (${only.id})` : `${nameOf(only, lang)} 在主线找你。（${only.id}）`) + said(only);
+          const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (replyTo=${only.id})` : `${nameOf(only, lang)} 在主线找你。（replyTo=${only.id}）`) + said(only);
           return base + '\n\n' + left;
         }
         if (only && byPerson(only) && append) {
-          const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${[contextFor(only), said(only)].filter(Boolean).join('\n')}`;
+          const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)} replyTo=${only.id}] ${[contextFor(only), said(only)].filter(Boolean).join('\n')}`;
           return [text, state(), deferHint, expanded.size ? lookup : '', left].filter(Boolean).join('\n\n');
         }
         // Group for presentation only. The first addressed id still decides the default reply.

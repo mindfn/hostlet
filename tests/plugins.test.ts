@@ -382,7 +382,7 @@ test('reloading an adapter lets a running turn finish, then retires the instance
   await t.host.runtime.reload('adapter-echo');
   assert.equal(t.instances.list().length, 1, 'the running instance is left alone while the adapter reloads');
   await until(() => t.messages.page(topic.id).at(-1)?.status === 'completed', 'the running turn to finish');
-  assert.match(t.messages.page(topic.id).at(-1)!.content, /Ann 收到：@ann slow work$/, 'the reply is complete, nothing of it lost');
+  assert.match(t.messages.page(topic.id).at(-1)!.content, /Ann 收到：@ann slow work  未展开 0 条。$/, 'the reply is complete, nothing of it lost');
   await until(() => t.instances.list().length === 0, 'the retired instance to stop once the turn ends');
   t.say(topic.id, '@ann again');
   await until(() => t.messages.page(topic.id).at(-1)!.content.startsWith('Ann 收到'), 'the reloaded adapter to answer');
