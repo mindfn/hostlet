@@ -1,8 +1,8 @@
 import { join } from 'node:path';
 import { acpClientPlugin, catalogOutput, windowTokens } from '@hostlet/adapter-kit';
 import * as sdk from 'hostlet/sdk';
-import { exhaustedUntil, kimiHome, watchKimiFailure } from './failure.ts';
-import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey } from './quota.ts';
+import { kimiHome, watchKimiFailure } from './failure.ts';
+import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey, kimiSpentUntil } from './quota.ts';
 
 /** Clears inherited Kimi auth variables for spawned child processes without touching host or system config. */
 const KIMI_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
@@ -54,9 +54,9 @@ export const kimiAdapterPlugin = acpClientPlugin(
     },
     prepare({ key, model, contextWindow, env, memberEnv, options }) {
       const home = kimiHome({ ...process.env, ...memberEnv, ...env });
-      // A spent account is retried once its exhausted windows reset.
-      const watchFailure = watchKimiFailure(home, async () =>
-        exhaustedUntil(await kimiQuota({ options, ...(key ? { key } : {}), ...(env ? { env } : {}), ...(memberEnv ? { memberEnv } : {}) })));
+      // A turn stopped by a usage limit is retried once the spent windows reset.
+      const watchFailure = watchKimiFailure(home, () =>
+        kimiSpentUntil({ options, ...(key ? { key } : {}), ...(env ? { env } : {}), ...(memberEnv ? { memberEnv } : {}) }));
       if (!key) return { watchFailure };
       return { model, watchFailure, env: {
         ...KIMI_CLEAN_AUTH_ENV,

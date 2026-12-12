@@ -2,7 +2,7 @@ import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, stat
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { upstreamStatus, type WatchedFailure, type WatchFailure } from '@hostlet/adapter-kit';
-import type { QuotaWindow, TurnFailure } from 'hostlet/sdk';
+import type { TurnFailure } from 'hostlet/sdk';
 
 /** How long a turn's own record may trail its `end_turn` before the turn is taken as it was reported. */
 const RECORD_WAIT_MS = 1000;
@@ -16,21 +16,18 @@ export function kimiHome(env: NodeJS.ProcessEnv): string {
 type KimiError = { code?: unknown; name?: unknown; message?: unknown; details?: { statusCode?: unknown }; cause?: KimiError };
 type TurnEnded = { type: 'turn.ended'; agentId?: unknown; reason?: unknown; error?: KimiError };
 
-/** A failed turn's record, as Kimi 2.8.1 writes it (`code`, `name`, `details.statusCode`, and the error it wraps in `cause`). */
-export function kimiFailure(error: KimiError | undefined): TurnFailure | undefined {
+/**
+ * A failed turn's record, as Kimi 2.8.1 writes it (`code`, `name`, `details.statusCode`, and the error it wraps in
+ * `cause`). `limited`: the chain itself shows a usage limit, so the account can go again once its spent windows reset.
+ */
+export function kimiFailure(error: KimiError | undefined): { failure: TurnFailure; limited?: true } | undefined {
   for (let at = error; at; at = at.cause) {
-    if (at.name === 'APIProviderQuotaExhaustedError' || at.details?.statusCode === 429 || at.code === 'provider.auth_error') return 'account';
-    if (at.code === 'provider.connection_error' || at.name === 'OAuthConnectionError') return 'network';
+    if (at.name === 'APIProviderQuotaExhaustedError' || at.details?.statusCode === 429) return { failure: 'account', limited: true };
+    if (at.code === 'provider.auth_error') return { failure: 'account' };
+    if (at.code === 'provider.connection_error' || at.name === 'OAuthConnectionError') return { failure: 'network' };
     const status = upstreamStatus(at.details?.statusCode);
-    if (status) return status;
+    if (status) return { failure: status };
   }
-}
-
-/** The latest reset among the windows that are used up. */
-export function exhaustedUntil(windows: readonly QuotaWindow[], now = Date.now()): number | undefined {
-  const resets = windows.flatMap((window) =>
-    (window.usedPercent ?? 0) >= 100 && window.resetsAt !== undefined && window.resetsAt > now ? [window.resetsAt] : []);
-  return resets.length ? Math.max(...resets) : undefined;
 }
 
 function wireOf(home: string, sessionId: string): string | undefined {
@@ -89,7 +86,7 @@ const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
  * Kimi 2.8.1 reports a turn that failed upstream (a spent quota among them) as a plain `end_turn` over ACP, with no
  * error and nothing on stderr. Its session record keeps the error: the turn's `turn.ended` in
- * `<home>/sessions/<workspace>/<session>/agents/main/wire.jsonl`. `resetAt` finds when a spent account can go again.
+ * `<home>/sessions/<workspace>/<session>/agents/main/wire.jsonl`. `resetAt` finds when a limited account can go again.
  */
 export function watchKimiFailure(home: string, resetAt: () => Promise<number | undefined>, wait = RECORD_WAIT_MS): WatchFailure {
   const wires = new Map<string, string>();
@@ -110,10 +107,10 @@ export function watchKimiFailure(home: string, resetAt: () => Promise<number | u
       }
       if (ended?.reason !== 'failed') return;
       const error = typeof ended.error?.message === 'string' && ended.error.message ? ended.error.message : 'Kimi 本轮执行失败';
-      const failure = kimiFailure(ended.error);
-      if (!failure) return error;
-      const retryAt = failure === 'account' ? await resetAt().catch(() => undefined) : undefined;
-      return { error, failure, ...(retryAt !== undefined ? { retryAt } : {}) };
+      const classified = kimiFailure(ended.error);
+      if (!classified) return error;
+      const retryAt = classified.limited ? await resetAt().catch(() => undefined) : undefined;
+      return { error, failure: classified.failure, ...(retryAt !== undefined ? { retryAt } : {}) };
     };
   };
 }

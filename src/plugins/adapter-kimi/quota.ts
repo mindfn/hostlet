@@ -28,7 +28,10 @@ function record(value: unknown): Record<string, unknown> | undefined {
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
 }
 
-function windowsOf(usages: unknown, keyFormat = false): QuotaWindow[] {
+/** A server window with its unrounded used ratio: shown rounded, judged spent only when the ratio itself reaches 1. */
+type ServerWindow = { window: QuotaWindow; ratio?: number };
+
+function windowsOf(usages: unknown, keyFormat = false): ServerWindow[] {
   return Object.entries(record(usages) ?? {}).flatMap(([name, raw]) => {
     const entry = record(raw);
     if (!entry) return [];
@@ -38,12 +41,11 @@ function windowsOf(usages: unknown, keyFormat = false): QuotaWindow[] {
     const reset = entry[keyFormat ? 'reset_time' : 'resetAt'];
     const resetsAt = typeof reset === 'string' ? Date.parse(reset) : NaN;
     const window: QuotaWindow = { label: kind?.label ?? name };
-    if (typeof usedRatio === 'number' && Number.isFinite(usedRatio)) {
-      window.usedPercent = Math.min(100, Math.max(0, Math.round(usedRatio * 100)));
-    }
+    const valid = typeof usedRatio === 'number' && Number.isFinite(usedRatio);
+    if (valid) window.usedPercent = Math.min(100, Math.max(0, Math.round(usedRatio * 100)));
     if (Number.isFinite(resetsAt)) window.resetsAt = resetsAt;
-    return [{ order: kind?.order ?? windowKinds.size, window }];
-  }).sort((a, b) => a.order - b.order).map(({ window }) => window);
+    return [{ order: kind?.order ?? windowKinds.size, window, ...(valid ? { ratio: usedRatio } : {}) }];
+  }).sort((a, b) => a.order - b.order).map(({ window, ratio }) => ({ window, ...(ratio !== undefined ? { ratio } : {}) }));
 }
 
 const headersFor = (token: string) => ({ authorization: `Bearer ${token}`, accept: 'application/json' });
@@ -56,7 +58,7 @@ function keyUsageUrl(endpoint: string | undefined): string | undefined {
   if (path === '/coding' || path === '/coding/v1') return `${url.origin}/coding/v1/usages`;
 }
 
-async function queryKey(url: string, token: string): Promise<QuotaWindow[]> {
+async function queryKey(url: string, token: string): Promise<ServerWindow[]> {
   const signal = AbortSignal.timeout(KEY_TIMEOUT_MS);
   let status: number | undefined;
   let raw: unknown;
@@ -93,7 +95,7 @@ async function webData(port: number, path: string, token: string, signal: AbortS
   return data;
 }
 
-async function queryOAuth(command: string, prefix: readonly string[], model: string, env?: NodeJS.ProcessEnv): Promise<QuotaWindow[]> {
+async function queryOAuth(command: string, prefix: readonly string[], model: string, env?: NodeJS.ProcessEnv): Promise<ServerWindow[]> {
   const signal = AbortSignal.timeout(WEB_TIMEOUT_MS);
   const ready = Promise.withResolvers<{ port: number; token: string }>();
   const timedOut = () => ready.reject(new Error('Kimi Web 服务启动超时'));
@@ -158,7 +160,7 @@ export function kimiQuotaOptionsKey(options: Record<string, unknown>): unknown {
   return { command: [command, ...prefix], model, valid };
 }
 
-export function kimiQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
+function serverWindows(ctx?: QuotaContext): Promise<ServerWindow[]> {
   if (ctx?.key) {
     const { endpoint, apiKey } = ctx.key;
     const url = keyUsageUrl(endpoint);
@@ -168,4 +170,15 @@ export function kimiQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
   if (!valid) return Promise.resolve([]);
   // A wrapper can select the account before handing off to the Kimi subcommand.
   return queryOAuth(command, prefix, model, quotaEnvironment(ctx));
+}
+
+export async function kimiQuota(ctx?: QuotaContext): Promise<QuotaWindow[]> {
+  return (await serverWindows(ctx)).map(({ window }) => window);
+}
+
+/** The latest upcoming reset among the windows whose used ratio has reached 1, from the same sources as `kimiQuota`. */
+export async function kimiSpentUntil(ctx?: QuotaContext, now = Date.now()): Promise<number | undefined> {
+  const resets = (await serverWindows(ctx)).flatMap(({ window, ratio }) =>
+    ratio !== undefined && ratio >= 1 && window.resetsAt !== undefined && window.resetsAt > now ? [window.resetsAt] : []);
+  return resets.length ? Math.max(...resets) : undefined;
 }

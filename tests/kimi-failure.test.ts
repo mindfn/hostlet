@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { exhaustedUntil, kimiFailure, kimiHome, watchKimiFailure } from '../src/plugins/adapter-kimi/failure.ts';
+import { kimiFailure, kimiHome, watchKimiFailure } from '../src/plugins/adapter-kimi/failure.ts';
 
 const sessionId = 'session_9cdec242-aaea-46a4-ba28-5c49709481b5';
 const quotaMessage = "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota";
@@ -59,14 +59,28 @@ test('Kimi: the turn record may land after end_turn; a missing reset time leaves
 });
 
 test('Kimi: failure records are classified by their code, name, status and wrapped cause', () => {
-  assert.equal(kimiFailure(quotaEnded.error), 'account');
-  assert.equal(kimiFailure({ code: 'compaction.failed', name: 'Error2', message: `APIProviderQuotaExhaustedError: ${quotaMessage}`,
-    cause: { code: 'provider.api_error', name: 'APIProviderQuotaExhaustedError', details: { statusCode: 429 } } }), 'account');
-  assert.equal(kimiFailure({ code: 'provider.auth_error', name: 'APIStatusError', details: { statusCode: 403 } }), 'account');
-  assert.equal(kimiFailure({ code: 'provider.connection_error', name: 'APIConnectionError' }), 'network');
-  assert.equal(kimiFailure({ code: 'internal', name: 'OAuthConnectionError' }), 'network');
-  assert.equal(kimiFailure({ code: 'provider.api_error', name: 'APIStatusError', details: { statusCode: 503 } }), 'provider');
+  const limited = { failure: 'account', limited: true };
+  assert.deepEqual(kimiFailure(quotaEnded.error), limited);
+  assert.deepEqual(kimiFailure({ code: 'compaction.failed', name: 'Error2', message: `APIProviderQuotaExhaustedError: ${quotaMessage}`,
+    cause: { code: 'provider.api_error', name: 'APIProviderQuotaExhaustedError', details: { statusCode: 429 } } }), limited);
+  assert.deepEqual(kimiFailure({ code: 'provider.api_error', name: 'APIStatusError', details: { statusCode: 429 } }), limited);
+  // An auth refusal stays an account failure, with no reset to wait for.
+  assert.deepEqual(kimiFailure({ code: 'provider.auth_error', name: 'APIStatusError', details: { statusCode: 403 } }), { failure: 'account' });
+  assert.deepEqual(kimiFailure({ code: 'provider.connection_error', name: 'APIConnectionError' }), { failure: 'network' });
+  assert.deepEqual(kimiFailure({ code: 'internal', name: 'OAuthConnectionError' }), { failure: 'network' });
+  assert.deepEqual(kimiFailure({ code: 'provider.api_error', name: 'APIStatusError', details: { statusCode: 503 } }), { failure: 'provider' });
   assert.equal(kimiFailure({ code: 'provider.api_error', name: 'ChatProviderError', message: 'Mixed JSON Schema enum or const types are not supported' }), undefined);
+});
+
+test('Kimi: only a turn stopped by a usage limit asks when the account resets', async (t) => {
+  const { home, wire } = kimiSession(t);
+  let asked = 0;
+  const check = watchKimiFailure(home, async () => (asked++, Date.now() + 3_600_000))(sessionId)!;
+  const message = '403 Forbidden';
+  appendFileSync(wire, line({ type: 'turn.ended', agentId: 'main', reason: 'failed',
+    error: { code: 'provider.auth_error', name: 'APIStatusError', message, details: { statusCode: 403 } } }));
+  assert.deepEqual(await check(), { error: message, failure: 'account' });
+  assert.equal(asked, 0);
 });
 
 test('Kimi: an unclassified failed turn still fails with its own message', async (t) => {
@@ -77,20 +91,7 @@ test('Kimi: an unclassified failed turn still fails with its own message', async
   assert.equal(await check(), message);
 });
 
-test('Kimi: the reset comes from the latest used-up window; the home follows KIMI_CODE_HOME', () => {
-  const now = Date.parse('2026-12-12T08:00:00Z');
-  const fiveHours = Date.parse('2026-12-12T10:40:00Z');
-  const week = Date.parse('2026-12-15T00:00:00Z');
-  assert.equal(exhaustedUntil([
-    { label: '7 天窗口', usedPercent: 63, resetsAt: week },
-    { label: '5 小时窗口', usedPercent: 100, resetsAt: fiveHours },
-  ], now), fiveHours);
-  assert.equal(exhaustedUntil([
-    { label: '7 天窗口', usedPercent: 100, resetsAt: week },
-    { label: '5 小时窗口', usedPercent: 100, resetsAt: fiveHours },
-  ], now), week);
-  assert.equal(exhaustedUntil([{ label: '5 小时窗口', usedPercent: 100, resetsAt: now - 1 }, { label: '月度总额度', usedPercent: 100 }], now), undefined);
-
+test('Kimi: the home follows KIMI_CODE_HOME, then the home directory', () => {
   assert.equal(kimiHome({ KIMI_CODE_HOME: '/accounts/a/.kimi-code', HOME: '/home/lang' }), '/accounts/a/.kimi-code');
   assert.equal(kimiHome({ HOME: '/home/lang' }), join('/home/lang', '.kimi-code'));
 });
