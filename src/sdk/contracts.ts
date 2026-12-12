@@ -886,7 +886,16 @@ export interface NoteSource {
   doc?: string;
 }
 
+/** Canonical target supplied by the corpus. A page can also address individual rows. */
+export interface MemoryOrigin extends NoteSource {
+  url: string;
+  resource?: ResourceRef;
+  range?: MemoryRange;
+  rowAddresses?: Record<string, string>;
+}
+
 export interface MemoryDoc {
+  origin: MemoryOrigin;
   id: string;
   kind: MemoryKind;
   topicId: string | null;
@@ -910,18 +919,23 @@ export interface MemoryDoc {
     replyTo?: string | null;
     read?: string[];
     source?: NoteSource;
-    relPath?: string;
     mtimeMs?: number;
     size?: number;
     sectionPlugin?: string;
     rowIds?: string[];
-    rowAddresses?: Record<string, string>;
     rowMessages?: string[];
   };
 }
 
+export interface MemoryRange {
+  line: number;
+  endLine: number;
+  heading?: string;
+}
+
 export interface MemoryWhere {
   url: string;
+  resource?: ResourceRef;
   label: string;
   topicId?: string;
   messageId?: string;
@@ -1109,6 +1123,10 @@ export interface MemoryStatus {
 }
 
 export interface MemoryService {
+  /** Point to the original, optionally at the passage matched by an engine. */
+  where(origin: MemoryOrigin, range?: MemoryRange): MemoryWhere;
+  /** Normalize an explicit citation. The caller must still match it against a live document in this topic. */
+  resolveSource(source: NoteSource): { id: string; origin: MemoryOrigin } | undefined;
   /** Advertise a candidate for the lifetime of its provider. Mount its capabilities only while selected. */
   registerEngine(owner: Ctx, engine: MemoryEngine, capabilities?: MemoryEngineCapabilities): void;
   search(query: string, opts?: MemorySearchOpts): Promise<MemorySearchResult>;

@@ -225,8 +225,7 @@
           "icon": "jump",
           "act": "plugin:memory/hlMemoryGo",
           "args": {
-           "url": "@url",
-           "file": "@file"
+           "url": "@url"
           },
           "when": "@url"
          }

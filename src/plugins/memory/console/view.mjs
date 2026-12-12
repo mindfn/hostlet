@@ -46,7 +46,7 @@ export default function (ui) {
       return { key: x.id, title: x.title || ui.line(x.text, 120), text: x.text,
         sub: [x.path, x.who === x.where.file ? '' : x.who, ui.formatTime(x.createdAt), x.where.label].filter(Boolean).join(' · '),
         score: x.score == null ? '' : Math.round(x.score * 100) + '%',
-        url: x.where.url === '#memory' ? '' : x.where.url, file: x.where.file || '' };
+        url: x.where.url === '#memory' ? '' : x.where.url };
     });
     const notes = m?.notes.filter(function (x) { return !x.topicId || ui.topicRef(x.topicId); }).map(function (x) {
       return { key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: !x.archived,
@@ -187,7 +187,7 @@ export default function (ui) {
   };
   actions.hlMemoryGo = function (d) {
     if (ui.route().panelWide) ui.setPanelWide(false);
-    return ui.go(d.url, d.file ? function () { ui.openFile('0:' + d.file); } : undefined);
+    return ui.go(d.url);
   };
   actions.hlMemoryNote = function (d = {}) {
     const note = d.id && state.status?.notes.find(function (x) { return x.id === d.id; });

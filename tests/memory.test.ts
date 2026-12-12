@@ -325,11 +325,28 @@ test('fts-tree segments mixed text and locates the matching Markdown section wit
   assert.equal(hit.id, id);
   assert.match(hit.text, /cloud_queue\.v2-run/);
   assert.ok(hit.text.length <= 300);
+  const resource = 'res:topic/' + topic.id + '/artifacts/' + encodeURIComponent('手册.md');
   assert.deepEqual(hit.where, {
-    url: '#chat-' + topic.id, label: 'artifacts/手册.md §回滚说明 L8–L11', topicId: topic.id,
+    url: '#chat-' + topic.id + '?source=' + encodeURIComponent(JSON.stringify({ resource, locator: { text: '回滚说明' } })),
+    resource, label: 'artifacts/手册.md §回滚说明 L8–L11', topicId: topic.id,
     file: 'artifacts/手册.md', heading: '回滚说明', line: 8, endLine: 11,
   });
-  assert.equal((await memory.get(id))?.text, file);
+  const original = await memory.get(id);
+  assert.equal(original?.text, file);
+  assert.equal(original?.origin.resource, resource);
+  assert.deepEqual((await memory.search(resource)).hits.map((hit) => hit.id), [id]);
+  assert.equal((await memory.search(resource, { kinds: ['message'] })).total, 0);
+  assert.equal((await memory.search(resource, { author: 'nobody' })).total, 0);
+  assert.deepEqual((await inspectTree(t, resource)).query?.seedIds, [id]);
+  const source = memory.resolveSource({ topicId: topic.id, doc: hit.where.label });
+  assert.equal(source?.id, id);
+  assert.equal(source?.origin.url, hit.where.url);
+  assert.equal(memory.resolveSource({ topicId: topic.id, doc: resource })?.id, id);
+  assert.equal(memory.resolveSource({ topicId: 'top_elsewhere', doc: resource }), undefined);
+  for (const doc of ['files/手册.md', 'missing.md', 'summary.md.bak', 'artifacts/../x.md', 'artifacts/手册.md L8–L2']) {
+    assert.equal(memory.resolveSource({ topicId: topic.id, doc }), undefined);
+  }
+  assert.equal(memory.resolveSource({ topicId: topic.id, doc: 'summary.md', messageId: unrelated.id }), undefined);
   assert.equal((await search(t, '围栏内假标题', { kinds: 'file', mode: 'lexical' })).hits[0]?.where.heading, '概况');
   assert.equal((await search(t, '校准 序列', { mode: 'lexical' })).hits[0]?.id, 'topic:' + titled.id);
   assert.deepEqual((await search(t, 'cloud_queue.v2-run', { mode: 'lexical' })).hits.map(({ id }) => id), [id]);
