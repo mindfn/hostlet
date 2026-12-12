@@ -604,9 +604,8 @@ test('several invokes for one member are covered by a single turn', async () => 
   await t.close();
 });
 
-test('waiting messages start consecutive batches on the main line and on each floor', async () => {
+test('waiting A1, B1, A2 arrive in sequence and unanswered floors get their own default turns', async () => {
   const t = await testHost();
-  // A member that can append may take later messages from the active floor while this test runs.
   const { p, topic, idle } = setup(t);
   const topicId = topic.id;
   const from = { kind: 'member', id: 'owner' } as const;
@@ -624,27 +623,33 @@ test('waiting messages start consecutive batches on the main line and on each fl
   const other = ask('第二楼的问题', secondFloor.id);
   const last = ask('回到第一楼的问题', firstFloor.id);
   t.a2a.hold(false);
-  assert.deepEqual(t.a2a.live(topicId)[0]!.read, [first.id, next.id]);
-  await until(idle, 'the queued batches to complete');
-
+  const live = t.a2a.live(topicId)[0]!;
+  const ordered = [first, next, main, more, other, last];
+  assert.deepEqual(live.delivered, ordered.map((m) => m.id));
+  assert.deepEqual(live.unclaimed, live.delivered);
+  assert.deepEqual(live.read, [first.id, next.id, last.id]);
+  await until(idle, 'the remaining floors to complete');
   const turns = t.a2a.turns(topicId).reverse();
   const replies = turns.map((turn) => t.messages.get(turn.replyId)!);
   assert.deepEqual(replies.map(({ thread, replyTo, read }) => [thread, replyTo, read]), [
-    [firstFloor.id, next.id, [first.id, next.id]], [main.id, main.id, [main.id, more.id]],
-    [secondFloor.id, other.id, [other.id]], [firstFloor.id, last.id, [last.id]],
+    [firstFloor.id, first.id, [first.id, next.id, last.id]], [main.id, main.id, [main.id, more.id]],
+    [secondFloor.id, other.id, [other.id]],
   ]);
-  assert.doesNotMatch(turns[0]!.inputText, /主线未读之前的旁观消息|主线的问题|主线待处理期间的旁观消息|第二楼的问题|回到第一楼的问题/, 'a floor turn stays inside its floor');
-  assert.match(turns[1]!.inputText, /主线未读之前的旁观消息/);
-  assert.match(turns[1]!.inputText, /主线待处理期间的旁观消息/);
-  assert.match(turns[1]!.inputText, new RegExp(`\\[本批 2 条给你\\] 默认回复会在.*${main.id} 下开楼。[\\s\\S]*① [^\\n]*找你[\\s\\S]*② [^\\n]*找你`));
-  for (const message of [main, more]) assert.ok(turns[1]!.inputText.includes(`post_message(replyTo: ${message.id})`));
-  assert.equal(turns[1]!.inputText.match(/NO_REPLY/g)?.length, 1);
-  assert.doesNotMatch(turns[1]!.inputText, /第二楼的问题|回到第一楼的问题/);
-  assert.doesNotMatch(turns[2]!.inputText, /回到第一楼的问题/);
+  const text = turns[0]!.inputText;
+  const offsets = ordered.map((m) => text.indexOf(m.content));
+  assert.ok(offsets.every((value, index) => value >= 0 && (!index || value > offsets[index - 1]!)), text);
+  assert.match(text, /主线未读之前的旁观消息[\s\S]*主线待处理期间的旁观消息/);
+  assert.equal(text.match(/defer_message/g)?.length, 1);
+  assert.equal(text.match(/NO_REPLY/g)?.length, 1);
+  for (const message of ordered) assert.ok(text.includes(`post_message(replyTo: ${message.id})`));
+  assert.deepEqual(turns[1]!.trace?.delivered, [main.id, more.id, other.id]);
+  assert.doesNotMatch(turns[1]!.inputText, /回到第一楼的问题|主线待处理期间的旁观消息/);
+  assert.deepEqual(turns[2]!.trace?.delivered, [other.id]);
+  assert.doesNotMatch(turns[2]!.inputText, /回到第一楼的问题|defer_message/);
   await t.close();
 });
 
-test('a running floor turn does not jump over an earlier main-line message to append a same-floor one', async () => {
+test('an append keeps the original reply position and delivers other floors in order', async () => {
   const t = await testHost();
   const { a, topic, idle } = setup(t);
   const topicId = topic.id;
@@ -659,26 +664,28 @@ test('a running floor turn does not jump over an earlier main-line message to ap
   const main = t.say(topicId, `${mention('ann')} 独立的主线问题`).message;
   t.messages.publish({ topicId, from, content: '主线问题之后的旁观消息' });
   const same = ask('楼里再补一句');
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  assert.deepEqual(live.read, [first.id], 'strict seq order: the different-floor main-line message blocks the same-floor one');
-  assert.deepEqual(t.a2a.unread(topicId).map(({ messageId }) => messageId), [main.id, same.id]);
+  await until(() => live.delivered.includes(same.id), 'A2 confirmed after B1');
+  assert.deepEqual(live.delivered, [first.id, main.id, same.id]);
+  assert.deepEqual(live.read, [first.id, same.id]);
+  assert.deepEqual(t.a2a.unread(topicId), []);
+  assert.deepEqual(t.a2a.pending({ topicId, memberId: a.id }).map(({ messageId }) => messageId), live.delivered);
 
   const [card] = cards.pending({ topicId })[0]!.parts;
   assert.ok(card?.type === 'card');
   cards.answer(live.messageId, 'owner', { ask: card.ask, rev: card.rev, picked: ['yes'] });
   await until(idle, 'the floor, main-line and queued floor turns to finish');
   const turns = t.a2a.turns(topicId).slice().reverse();
-  assert.equal(turns.length, 3);
-  const [firstTurn, mainTurn, sameTurn] = turns;
+  assert.equal(turns.length, 2);
+  const [firstTurn, mainTurn] = turns;
   const firstReply = t.messages.get(firstTurn!.replyId)!;
   const mainReply = t.messages.get(mainTurn!.replyId)!;
-  const sameReply = t.messages.get(sameTurn!.replyId)!;
-  assert.deepEqual([firstReply.thread, firstReply.replyTo, firstReply.read], [head.id, first.id, [first.id]]);
+  assert.deepEqual([firstReply.thread, firstReply.replyTo, firstReply.read], [head.id, first.id, [first.id, same.id]]);
   assert.deepEqual([mainReply.thread, mainReply.replyTo, mainReply.read], [main.id, main.id, [main.id]]);
-  assert.deepEqual([sameReply.thread, sameReply.replyTo, sameReply.read], [head.id, same.id, [same.id]]);
+  assert.match(firstTurn!.inputText, /独立的主线问题[\s\S]*楼里再补一句/);
+  assert.match(firstTurn!.inputText, /defer_message/);
+  assert.doesNotMatch(firstTurn!.inputText, /主线问题之后的旁观消息/);
   assert.match(mainTurn!.inputText, /主线问题之后的旁观消息/);
-  assert.doesNotMatch(mainTurn!.inputText, /楼里再补一句/);
-  assert.match(sameTurn!.inputText, /楼里再补一句/);
+  assert.doesNotMatch(mainTurn!.inputText, /楼里再补一句|defer_message/);
   await t.close();
 });
 

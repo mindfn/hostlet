@@ -1970,7 +1970,7 @@ test('defer_message postpones an appended message until after the current turn w
   assert.equal(bad.isError, true);
   assert.match(bad.text, /触发消息/);
 
-  // Defer m2: removed from live.read, marked deferred in unread (in memory; no deferred_turn DB column).
+  // Defer m2: removed from live.read, marked deferred in unread and persisted in the attempt only.
   const cols = (t.host.runtime.get('store').db.prepare('PRAGMA table_info(a2a_addressed)').all() as { name: string }[]).map((r) => r.name);
   assert.ok(!cols.includes('deferred_turn'), 'a2a_addressed does not carry a deferred_turn column');
   const deferred = await client.tool('hostlet', 'defer_message', { ids: [m2.id] });
@@ -2013,9 +2013,10 @@ test('a main-line turn triggered by a system or plugin message does not absorb l
   await until(() => cards.pending({ topicId: topic.id }).length === 1, 'ann waiting on restart turn');
 
   const ownerMsg = t.say(topic.id, `${mention('ann')} 规划工作台的新需求\n!say 规划答复`).message;
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.deepEqual(t.a2a.live(topic.id)[0]!.read, [sysMsg.id], 'owner main-line message is not absorbed into the restart turn');
-  assert.deepEqual(t.a2a.unread(topic.id).map((u) => u.messageId), [ownerMsg.id]);
+  await until(() => t.a2a.live(topic.id)[0]?.delivered.includes(ownerMsg.id) === true, 'owner input appended');
+  assert.deepEqual(t.a2a.live(topic.id)[0]!.read, [sysMsg.id], 'the system response cannot settle the owner request');
+  assert.deepEqual(t.a2a.unread(topic.id), []);
+  assert.deepEqual(t.a2a.pending({ topicId: topic.id, memberId: ann.id }).map((u) => u.messageId), [sysMsg.id, ownerMsg.id]);
 
   const ask = cards.pending({ topicId: topic.id })[0]!.parts[0] as { ask: string; rev: number };
   cards.answer(t.a2a.live(topic.id)[0]!.messageId, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });

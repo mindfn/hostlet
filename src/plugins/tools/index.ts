@@ -372,7 +372,7 @@ export function toolsPlugin(home: Home): Plugin {
 
       core({
         name: 'topic_read', eager: true,
-        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读取只用来查阅，不会认领发给你的待办；要处理其中某条，用 post_message(replyTo) 回复它，否则它会在之后的回合交给你。连续读完当前楼才算看过这段楼内背景。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
+        description: '读当前主题的消息，每条开头的 #数字 是它的序号，括号里标出编号、所在楼和回复对象。受限消息标出仅哪些成员可见。不带参数是最近 20 条；after 是从这个序号之后往后读，before 是这个序号之前的；thread 只读指定楼；topicId 只读别的主题（只读，不改变待读）。读取只用来查阅，不会认领发给你的待办；要处理其中某条，用 post_message(replyTo) 回复它，否则它会在之后的回合交给你。历史也在主题目录的 channel.jsonl 里，可以直接 grep。',
         input: object({
           limit: { type: 'number' }, after: { type: 'number', description: '从这个序号之后往后读' }, before: { type: 'number', description: '只要这个序号之前的' },
           thread: { type: 'string', description: '只读指定楼（楼主消息编号 msg_…）' },
@@ -393,7 +393,6 @@ export function toolsPlugin(home: Home): Plugin {
           });
           if (target === here) {
             a2a.markSeen(here, member.id, page.map(({ id }) => id));
-            if (thread !== undefined) a2a.markCovered(here, member.id, thread, page);
           }
           return page.map(line).join('\n\n') || '（没有消息）';
         },

@@ -13,19 +13,17 @@ import { HttpError } from './entry.ts';
 import { ljoin, ltext } from './i18n.ts';
 import { OWNER_ID } from './members.ts';
 import { findMentions, stripMentionMarks } from './mentions.ts';
-import { relayBrief, visibleInTurn, visibleTo, withDeletedRefs } from './messages.ts';
+import { relayBrief, visibleTo, withDeletedRefs } from './messages.ts';
 import { cleanExternalText, cleanIncomingParts, withExcerpts } from './parts.ts';
 import type { Member, Message, Part, Sender, SessionRefresh, Topic } from './types.ts';
 import { errorText, log, newId } from './util.ts';
 import type { TurnKernel } from './a2a-kernel.ts';
 import type {
-  A2A, DeliveryGrant, FloorActivity, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions, OtherFloorActivity,
+  A2A, DeliveryGrant, InterruptedTurn, LiveTurn, MessageReceiver, NewTopicSend, OpenTurnOptions,
   PreparedInput, PriorAttempt, QueuedRetry, RecipientTopic, RecoveryNotice, RetryMode, RetryRequest, Row, RunningTurn, SendInput, SendOptions,
   TurnInit, TurnKernelHooks, TurnRecord, Unread, WakeGate,
 } from './a2a-types.ts';
 import { floorExcerpt, floorOf, opensFloor, pairKey, sameVisibility } from './a2a-types.ts';
-
-const BACKGROUND_BUDGET = 6000;
 
 export type DeliveryModule = ReturnType<typeof createDeliveryModule>;
 
@@ -268,7 +266,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   let deletionVersion = 0;
   /** A prompt assembled before a deletion may still be waiting for a hook or for the client to start. */
-  const prepareInput = (init: Omit<TurnInit, 'addressed' | 'otherFloorActivity'>, addressed: Message[], scanThrough?: number) => {
+  const prepareInput = (init: Omit<TurnInit, 'addressed'>, addressed: Message[]) => {
     const ids = new Set(addressed.map((m) => m.id));
     for (const m of [...init.messages, ...(init.recent ?? [])]) {
       ids.add(m.id);
@@ -286,24 +284,21 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       while (version !== deletionVersion) {
         version = deletionVersion;
         const deleted = messages.deletedIds(ids);
-        if (deleted.size === deletedCount && init.recent === undefined && input?.cutoff === undefined) continue;
+        if (deleted.size === deletedCount) continue;
         deletedCount = deleted.size;
         const visible = (m: Message) => !deleted.has(m.id);
         const delivered = addressed.filter(visible);
-        const trigger = delivered.at(-1);
+        const trigger = delivered[0];
         if (!trigger && !init.note) {
           input = undefined;
           break;
         }
-        let cutoff: number | undefined;
-        const otherFloorActivity = trigger && scanThrough !== undefined ? (limit: number) => {
-          const activity = scanOtherFloors(init.topicId, init.member.id, trigger.thread, init.reply?.thread, scanThrough, limit);
-          if (activity) cutoff = scanThrough;
-          return activity;
-        } : undefined;
-        const text = await compose({ ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible), addressed: delivered.map((m) => m.id), ...(init.recent ? { recent: init.recent.filter(visible) } : {}), otherFloorActivity });
+        const text = await compose({
+          ...init, ...(refreshed ? { refreshed } : {}), trigger, messages: init.messages.filter(visible),
+          addressed: delivered.map((m) => m.id),
+        });
         const attachmentPaths = delivered.filter((m) => deliveryVisible(m, init.member.id)).flatMap((m) => m.attachments);
-        input = { text, cutoff, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
+        input = { text, ...(attachmentPaths.length ? { attachmentPaths } : {}) };
       }
       return input;
     };
@@ -473,181 +468,16 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     !m.to.includes(memberId) && (isPureOutgoingReceipt(m) || (m.to.length > 0 && isOperationalNotice(m)
       && !(includeConversationInputs && m.from.kind === 'member' && members.get(m.from.id)?.needsHandling)));
 
-  const scanOtherFloors = (topicId: string, memberId: string, inputThread: string | null, replyThread: string | undefined,
-    cutoff: number, limit: number): OtherFloorActivity | undefined => {
-    const previous = kernel.latestActivityCutoff(topicId, memberId);
-    if (previous !== undefined && previous >= cutoff) return;
-    // Without a confirmed scan, use one ordinary history page without claiming it is an exact delta.
-    const recent = previous === undefined;
-    const candidates = messages.after(topicId, previous ?? 0, memberId, cutoff, recent ? { latest: 50 } : undefined);
-    const groups = new Map<string | null, FloorActivity | null>();
-    for (const m of candidates) {
-      if (m.thread === inputThread || m.thread === replyThread || m.id === inputThread || m.id === replyThread
-        || m.to.includes(memberId) || isFilteredBystander(m, memberId, { includeConversationInputs: true })) continue;
-      const seq = m.seq!;
-      let group = groups.get(m.thread);
-      if (group === undefined) {
-        const head = m.thread ? messages.stored(m.thread) : undefined;
-        group = m.thread && (head?.seq == null || !visibleTo(head.visibility)) ? null
-          : { thread: m.thread, headSeq: head?.seq ?? undefined, authors: [], count: 0, from: seq, to: seq };
-        groups.set(m.thread, group);
-      }
-      if (!group) continue;
-      group.count++;
-      group.to = seq;
-      if (!group.authors.some(({ id, kind }) => id === m.from.id && kind === m.from.kind)) group.authors.push(m.from);
-    }
-    const ranked = [...groups.values()].filter((group) => group !== null).sort((a, b) => b.to - a.to);
-    const remaining = ranked.slice(limit);
-    const omitted = remaining.length ? { count: remaining.length, from: remaining.reduce((first, group) => Math.min(first, group.from), cutoff) } : undefined;
-    return { recent, floors: ranked.slice(0, limit), omitted };
-  };
-  const backgroundChars = (m: Message) => [...withExcerpts(m, m.content)].length;
-  const highestFloorSeq = (floor: string, given: readonly Message[]) => given.reduce((highest, m) =>
-    m.seq !== null && (m.id === floor || m.thread === floor) ? Math.max(highest, m.seq) : highest, 0);
-
-  /**
-   * How far `shown` carries a member's progress in one floor: walk the floor messages the member can see after
-   * `progress` through the highest shown one. What was neither shown nor left out with an omission notice (`omitted`)
-   * stops the walk — unless it is filtered bystander noise, or an addressed message with its own read receipt.
-   */
-  const coveredThrough = (topicId: string, memberId: string, floor: string, progress: number, shown: readonly Message[],
-    omitted: readonly Message[] = []): number => {
-    const top = highestFloorSeq(floor, shown);
-    if (top <= progress) return progress;
-    const ids = new Set(shown.map((m) => m.id));
-    for (const m of omitted) ids.add(m.id);
-    for (const m of messages.after(topicId, progress, memberId, top, { floor, visibility: [memberId] })) {
-      if (ids.has(m.id) || isFilteredBystander(m, memberId)) continue;
-      // A receipt covers this message once the preceding gap has been accounted for.
-      if (m.to.includes(memberId) && isReadAddressed.get(topicId, memberId, m.id)) continue;
-      return m.seq! - 1;
-    }
-    return top;
-  };
-
-  /**
-   * How far this member has got in one floor, from verifiable delivery evidence only: what a dispatched turn input
-   * or append handed it (`delivered` in the turn trace), or a continuous in-turn `topic_read` page of the floor
-   * that reached back past the standing progress. Reading one addressed message or writing in the floor proves
-   * neither. Without evidence this returns 0 and the first-visit path fills recent background instead.
-   */
-  const floorProgress = (topicId: string, memberId: string, floor: string): number => {
-    const live = kernel.liveSlot(topicId, memberId);
-    const liveDelivered = live ? kernel.deliveredSeqOf(live, floor) : 0;
-    return Math.max(liveDelivered, kernel.completedFloorSeq(topicId, memberId, floor) ?? 0);
-  };
-
-  const selectDirectTargets = (topicId: string, memberId: string, visibility: Message['visibility'], batch: readonly Message[], floor: string | null,
-    progressSeq: number, mode: { firstVisitFloor?: boolean; opening?: boolean; replay?: boolean }) => {
-    const batchIds = new Set(batch.map((m) => m.id));
-    const directTargets: Message[] = [];
-    const directIds = new Set<string>();
-    for (const m of batch) {
-      if (!m.replyTo || batchIds.has(m.replyTo) || directIds.has(m.replyTo)) continue;
-      const target = messages.stored(m.replyTo);
-      if (!target || target.topicId !== topicId || target.seq === null || !visibleInTurn(target.visibility, memberId, visibility)) continue;
-      if (mode.firstVisitFloor || mode.opening || mode.replay || (target.id !== floor && target.thread !== floor) || target.seq > progressSeq) {
-        directTargets.push(target);
-        directIds.add(target.id);
-      }
-    }
-    return { batchIds, directTargets, directIds };
-  };
-
-  const selectFloorHead = (topicId: string, memberId: string, visibility: Message['visibility'], floor: string | null,
-    batchIds: ReadonlySet<string>, directIds: ReadonlySet<string>, mode: { firstVisitFloor?: boolean; opening?: boolean }) => {
-    if (floor === null || !(mode.firstVisitFloor || mode.opening)) return undefined;
-    const head = messages.stored(floor);
-    return head && head.topicId === topicId && head.seq !== null && visibleInTurn(head.visibility, memberId, visibility)
-      && !batchIds.has(head.id) && !directIds.has(head.id) ? head : undefined;
-  };
-
-  /**
-   * What is handed to a member now: its addressed batch, the originals it directly answers, and the last few
-   * bystander messages of the same floor through the cutoff, within `a2a.recent` slots and the character budget.
-   * The floor head reserves background room before any general background; on an opening it is placed above the line.
-   */
-  const windowFor = (topicId: string, memberId: string, batch: Message[], cutoff: number, progressSeq: number, opening: boolean, before?: number)
-    : Pick<TurnInit, 'messages' | 'skipped'> & { omitted: Message[]; usedSlots: number; usedChars: number; openingHead?: Message } => {
-    const floor = batch[0]!.thread;
-    const visibility = batch[0]!.visibility;
-    const firstVisitFloor = floor !== null && progressSeq === 0;
-    const { batchIds, directTargets, directIds } = selectDirectTargets(topicId, memberId, visibility, batch, floor, progressSeq, { firstVisitFloor, opening });
-    const floorHead = selectFloorHead(topicId, memberId, visibility, floor, batchIds, directIds, { firstVisitFloor, opening });
-    const pool = messages.after(topicId, progressSeq, memberId, cutoff, { floor, visibility })
-      .filter((m) => !batchIds.has(m.id) && !directIds.has(m.id) && m.id !== floorHead?.id && !m.to.includes(memberId)
-        && visibleInTurn(m.visibility, memberId, visibility) && !isFilteredBystander(m, memberId));
-    const limit = config.get<number>('settings', 'a2a.recent');
-    const kept: Message[] = [];
-    const omitted: Message[] = [];
-    let usedSlots = 0;
-    let usedChars = 0;
-    let openingHead: Message | undefined;
-    const headAboveLine = floorHead !== undefined && opening && before !== undefined && floorHead.seq! < before;
-    if (floorHead) {
-      if (usedSlots < limit && backgroundChars(floorHead) <= BACKGROUND_BUDGET) {
-        usedSlots++;
-        usedChars += backgroundChars(floorHead);
-        if (headAboveLine) openingHead = floorHead;
-        else kept.push(floorHead);
-      } else if (!headAboveLine) omitted.push(floorHead);
-    }
-    const newestFirst = [...pool].reverse();
-    for (let i = 0; i < newestFirst.length; i++) {
-      const m = newestFirst[i]!;
-      if (usedSlots < limit && usedChars + backgroundChars(m) <= BACKGROUND_BUDGET) {
-        kept.push(m);
-        usedSlots++;
-        usedChars += backgroundChars(m);
-      } else {
-        omitted.push(...newestFirst.slice(i));
-        break;
-      }
-    }
-    omitted.sort((a, b) => a.seq! - b.seq!);
+  // Freeze the public background independently of receipts. A queued address can be older than the cursor.
+  const background = (topicId: string, memberId: string, cutoff: number) => {
+    const start = cursorOf(topicId, memberId);
+    const candidates = messages.after(topicId, start, memberId, cutoff).filter((m) =>
+      !m.to.includes(memberId) && !isFilteredBystander(m, memberId, { includeConversationInputs: true }));
+    const omitted = Math.max(0, candidates.length - config.get<number>('settings', 'a2a.recent'));
     return {
-      messages: [...batch, ...directTargets, ...kept].sort((x, y) => x.seq! - y.seq!),
-      omitted,
-      ...(omitted.length ? { skipped: { count: omitted.length, from: omitted[0]!.seq!, to: omitted.at(-1)!.seq! } } : {}),
-      usedSlots,
-      usedChars,
-      ...(openingHead ? { openingHead } : {}),
+      messages: candidates.slice(omitted),
+      skipped: omitted ? { count: omitted, from: candidates[0]!.seq!, to: candidates[omitted - 1]!.seq! } : undefined,
     };
-  };
-
-  const openingContext = (topicId: string, memberId: string, before: number, floor: string | null, visibility: Message['visibility'],
-    excludeIds: ReadonlySet<string>, usedSlots: number, usedChars: number, reservedHead?: Message): Pick<TurnInit, 'recent' | 'earlier'> & { omitted?: Message[] } => {
-    const visible = messages.floorBefore(topicId, before, memberId, floor, visibility)
-      .filter((m) => visibleInTurn(m.visibility, memberId, visibility) && !excludeIds.has(m.id) && !isFilteredBystander(m, memberId));
-    const silent = floor === null ? silentlyHandledIds(visible, { memberId, visibility }) : undefined;
-    const candidates = silent?.size ? visible.filter((m) => !silent.has(m.id)) : visible;
-    const slotRoom = Math.max(0, config.get<number>('settings', 'a2a.recent') - usedSlots);
-    const charRoom = Math.max(0, BACKGROUND_BUDGET - usedChars);
-    const recent: Message[] = [];
-    const chosen = new Set<string>();
-    if (reservedHead && candidates.some((m) => m.id === reservedHead.id)) {
-      recent.push(reservedHead);
-      chosen.add(reservedHead.id);
-    }
-    let slots = 0;
-    let chars = 0;
-    const pick = (m: Message) => {
-      if (slots >= slotRoom || chars + backgroundChars(m) > charRoom) return false;
-      recent.push(m);
-      slots++;
-      chars += backgroundChars(m);
-      chosen.add(m.id);
-      return true;
-    };
-    for (const m of [...candidates].reverse()) {
-      if (chosen.has(m.id)) continue;
-      if (!pick(m)) break;
-    }
-    recent.sort((a, b) => a.seq! - b.seq!);
-    const earlier = candidates.length - recent.length;
-    if (!recent.length && earlier === 0) return {};
-    return { recent, earlier, ...(earlier ? { omitted: candidates.filter((m) => !chosen.has(m.id)) } : {}) };
   };
 
   /**
@@ -712,77 +542,29 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const opening = instances.opening(topicId, member.id);
     let depth: number;
     let options: OpenTurnOptions;
-    let scanThrough: number | undefined;
-    let cursorThrough: number | undefined;
-    let window: (sceneNeeded: boolean) => Pick<TurnInit, 'messages' | 'skipped'> & {
-      batch: Message[]; before: number; floor: string | null; usedSlots: number; usedChars: number; openingHead?: Message; omitted?: Message[];
-    };
+    let cutoff: number | undefined;
+    let batch: Message[];
     if (Array.isArray(input)) {
       const first = input[0]!;
-      const split = input.findIndex((m) => m.thread !== first.thread || !sameVisibility(m.visibility, first.visibility)
-        || (first.thread === null && !opensFloor(first) && opensFloor(m)));
-      const batch = split < 0 ? input : input.slice(0, split);
-      const cutoff = split < 0 ? messages.lastSeq(topicId) : input[split]!.seq! - 1;
-      scanThrough = cutoff;
-      const floor = first.thread;
-      if (floor === null) cursorThrough = cutoff;
-      const progressSeq = floor === null ? cursorOf(topicId, member.id) : floorProgress(topicId, member.id, floor);
-      const before = Math.min(progressSeq + 1, first.seq!);
-      window = (sceneNeeded: boolean) => {
-        const { usedSlots, usedChars, ...given } = windowFor(topicId, member.id, batch, cutoff, progressSeq, sceneNeeded, before);
-        return { ...given, batch, before, floor, usedSlots, usedChars };
-      };
+      const split = input.findIndex((m) => !sameVisibility(m.visibility, first.visibility));
+      batch = split < 0 ? input : input.slice(0, split);
+      cutoff = messages.lastSeq(topicId);
       depth = Math.max(...batch.map((m) => depthOf(m.id)));
-      const ids = batch.map((m) => m.id);
-      options = {
-        replyTo: first.thread === null ? first.id : batch.at(-1)!.id, thread: floorOf(first), visibility: first.visibility,
-        inputs: () => ({ delivered: ids, read: ids }),
-      };
+      options = { replyTo: first.id, thread: floorOf(first), visibility: first.visibility };
     } else {
       const { turn, reply } = input;
-      // Hand again only what the attempt was given and nothing has settled since; with nothing left, what it answers.
       const sources = (turn.trace ?? turn.silent)!.delivered;
-      const again = (sources.length || !reply.replyTo ? sources : [reply.replyTo])
-        .filter((id) => isUnreadAddressed.get(topicId, member.id, id));
-      const own = atDefault(reply.replyTo ?? undefined, reply.thread ?? undefined, reply.visibility);
+      const again = sources.length || !reply.replyTo ? sources : [reply.replyTo];
+      batch = again.filter((id) => isUnreadAddressed.get(topicId, member.id, id))
+        .map((id) => messages.stored(id)).filter((m): m is Message => !!m);
       options = {
-        replyTo: reply.replyTo ?? undefined, thread: reply.thread ?? undefined, previous: input,
-        inputs: () => ({ delivered: again, read: again.filter(own) }),
+        replyTo: reply.replyTo ?? undefined, thread: reply.thread ?? undefined, visibility: reply.visibility, previous: input,
       };
       depth = turn.depth;
-      window = (sceneNeeded: boolean) => {
-        const batch = live.delivered.map((id) => messages.stored(id)).filter((m): m is Message => !!m).sort((a, b) => a.seq! - b.seq!);
-        const floor = batch[0]?.thread ?? (reply.thread && reply.thread !== batch[0]?.id ? reply.thread : null);
-        const before = batch[0]?.seq ?? messages.lastSeq(topicId) + 1;
-        if (!batch.length) return { batch, messages: batch, before, floor, usedSlots: 0, usedChars: 0 };
-        const progressSeq = floor === null ? cursorOf(topicId, member.id) : floorProgress(topicId, member.id, floor);
-        const visibility = kernel.visibilityOf(live);
-        const { batchIds, directTargets, directIds } = selectDirectTargets(topicId, member.id, visibility, batch, floor, progressSeq, { opening: sceneNeeded, replay: true });
-        const floorHead = selectFloorHead(topicId, member.id, visibility, floor, batchIds, directIds, { opening: sceneNeeded });
-        const below: Message[] = [];
-        let openingHead: Message | undefined;
-        let usedSlots = 0;
-        let usedChars = 0;
-        if (floorHead && sceneNeeded) {
-          const limit = config.get<number>('settings', 'a2a.recent');
-          if (usedSlots < limit && backgroundChars(floorHead) <= BACKGROUND_BUDGET) {
-            usedSlots++;
-            usedChars += backgroundChars(floorHead);
-            if (floorHead.seq! < before) openingHead = floorHead;
-            else below.push(floorHead);
-          }
-        }
-        return {
-          batch,
-          messages: [...batch, ...directTargets, ...below].sort((x, y) => x.seq! - y.seq!),
-          before,
-          floor,
-          usedSlots,
-          usedChars,
-          ...(openingHead ? { openingHead } : {}),
-        };
-      };
     }
+    const ids = batch.map((m) => m.id);
+    const own = ids.filter(atDefault(options.replyTo, options.thread, options.visibility));
+    const context = cutoff === undefined ? undefined : background(topicId, member.id, cutoff);
     const previous = options.previous?.turn;
     const mode: RetryMode = previous && previous.dispatchedAt !== null && previous.sessionId && previous.sessionId === sessionId
       && !opening && kernel.latestTurnId(topicId, member.id) === previous.id
@@ -793,11 +575,11 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const notice = resuming?.notice?.(resuming.turn);
     const prior = options.previous;
     const live = kernel.openTurn(topicId, member.id, 'host', depth, {
-      ...options,
+      ...options, inputs: { delivered: ids, read: own },
       ...(prior ? { onOpened: () => deleteRetryRow.run(prior.reply.id) } : {}),
     });
     for (const id of live.delivered) stalled.get(pair)?.delete(id);
-    if (cursorThrough !== undefined) scanned.set(live, cursorThrough);
+    if (cutoff !== undefined) scanned.set(live, cutoff);
     if (prior) consumeQueuedRetry(topicId, member.id, prior.reply.id);
     if (resuming) interrupted.delete(pair);
     const reason = previous?.error ? `（原因：${previous.error}）` : '';
@@ -815,17 +597,12 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }
       const sceneNeeded = opening || changed;
       if (!prepare || withScene !== sceneNeeded) {
-        const { batch, before, floor, usedSlots, usedChars, openingHead, omitted = [], ...given } = window(sceneNeeded);
-        const { omitted: earlierOmissions = [], ...scene } = sceneNeeded
-          ? openingContext(topicId, member.id, before, floor, kernel.visibilityOf(live), new Set(given.messages.map((m) => m.id)), usedSlots, usedChars, openingHead) : {};
-        if (live.thread) {
-          const progress = floorProgress(topicId, member.id, live.thread);
-          const seq = coveredThrough(topicId, member.id, live.thread, progress,
-            [...given.messages, ...(scene.recent ?? [])], [...omitted, ...earlierOmissions]);
-          if (seq > progress) kernel.setPreparedFloorDelivery(live, { floor: live.thread, seq });
-        }
-        prepare = prepareInput({ topicId, turnId: live.turnId, member, ...given, ...scene, opening: sceneNeeded, append: false, reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
-          ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}) }, batch, scanThrough);
+        prepare = prepareInput({
+          topicId, turnId: live.turnId, member, opening: sceneNeeded, append: false, crossFloor: own.length !== ids.length,
+          messages: [...batch, ...(context?.messages ?? [])], skipped: context?.skipped,
+          reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
+          ...(previous ? { note: instruction('。下面的消息请重新处理：') } : {}),
+        }, batch);
         withScene = sceneNeeded;
       }
       return prepare(refreshed);
@@ -844,42 +621,28 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     return { live, mode };
   };
 
-  /** Normal delivery takes messages from the same input scope and advances its context window. */
-  const appendInput = async (live: RunningTurn, batch: Message[], input: PreparedInput | undefined, cutoff?: number,
-    givenMessages: readonly Message[] = batch, omitted?: readonly Message[]): Promise<boolean> => {
-    return kernel.appendToTurn(live, input, (committed) => {
-      if (!batch.length) return;
+  const appendInput = (live: RunningTurn, batch: Message[], input: PreparedInput | undefined) =>
+    kernel.appendToTurn(live, input, (committed) => {
       const ids = batch.map((m) => m.id);
       handTo(committed, ids, ids.filter(atDefault(committed.replyTo, committed.thread, kernel.visibilityOf(committed))));
-      if (committed.thread) {
-        const progress = floorProgress(committed.topicId, committed.memberId, committed.thread);
-        const seq = coveredThrough(committed.topicId, committed.memberId, committed.thread, progress, givenMessages, omitted);
-        kernel.updateDeliveredFloor(committed, committed.thread, seq);
-      }
     });
-  };
 
   const appendTo = async (live: RunningTurn, member: Member, addressed: Message[]): Promise<boolean> => {
-    const fits = (m: Message) => floorOf(m) === live.thread && sameVisibility(m.visibility, kernel.visibilityOf(live));
-    const split = addressed.findIndex((m) => !fits(m));
+    const visibility = kernel.visibilityOf(live);
+    const split = addressed.findIndex((m) => !sameVisibility(m.visibility, visibility));
     const batch = split < 0 ? addressed : addressed.slice(0, split);
     if (!batch.length) return false;
-    const cutoff = split < 0 ? messages.lastSeq(live.topicId) : addressed[split]!.seq! - 1;
-    const floor = batch[0]!.thread;
-    const progressSeq = floor === null ? cursorOf(live.topicId, member.id) : floorProgress(live.topicId, member.id, floor);
-    const { messages: givenMessages, skipped, omitted } = windowFor(live.topicId, member.id, batch, cutoff, progressSeq, false);
+    const own = atDefault(live.replyTo, live.thread, visibility);
     const prepare = prepareInput({
-      topicId: live.topicId, turnId: live.turnId, member, messages: givenMessages, skipped, append: true,
-      reply: { replyTo: live.replyTo, thread: live.thread, visibility: kernel.visibilityOf(live) },
+      topicId: live.topicId, turnId: live.turnId, member, messages: batch, append: true,
+      crossFloor: batch.some(({ id }) => !own(id)),
+      reply: { replyTo: live.replyTo, thread: live.thread, visibility },
     }, batch);
     const input = await prepare();
-    {
-      const eligible = new Set(dispatchable(live.topicId, member.id).map(({ id }) => id));
-      if (batch.some(({ id }) => !eligible.has(id) || live.delivered.includes(id))) return false;
-    }
-    return appendInput(live, batch, input, floor === null ? cutoff : undefined, givenMessages, omitted);
+    const eligible = new Set(dispatchable(live.topicId, member.id).map(({ id }) => id));
+    if (batch.some(({ id }) => !eligible.has(id) || live.delivered.includes(id))) return false;
+    return appendInput(live, batch, input);
   };
-
 
   const readingNow = new Set<string>();
   const dispatchTurn = (topicId: string, member: Member) => {
@@ -1334,7 +1097,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
 
   const methods: Pick<A2A, 'checkNewTopicSend' | 'send' | 'checkTargets' | 'replyToDelivery' | 'unread' | 'unreadCount' | 'unreadCounts'
-    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'markSeen' | 'markCovered' | 'defer'> = {
+    | 'queuedRetries' | 'hold' | 'held' | 'appendDuringHold' | 'readNow' | 'retry' | 'claimInterrupted' | 'markRead' | 'markSeen' | 'defer'> = {
   checkNewTopicSend(input, defaultMember) {
     const { agent, source, live } = outgoingTurn(input.from, input.fromTopic);
     const { to } = sendRecipients({ defaultMember }, { ...input, targets: resolveTargets(input.targets) },
@@ -1491,13 +1254,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       return m && isUnreadAddressed.get(topicId, memberId, id) && floorOf(m) === live.thread && sameVisibility(m.visibility, visibility) ? [depthOf(id)] : [];
     });
     if (depths.length) kernel.raiseDepth(live, depths);
-  },
-  markCovered(topicId, memberId, floor, shown) {
-    const live = kernel.liveSlot(topicId, memberId);
-    if (!live || live.followUpOf || live.thread !== floor || live.dispatchedAt === undefined) return;
-    const progress = floorProgress(topicId, memberId, floor);
-    const seq = coveredThrough(topicId, memberId, floor, progress, shown);
-    kernel.updateDeliveredFloor(live, floor, seq);
   },
   defer(topicId, memberId, messageIds) {
     const live = kernel.liveSlot(topicId, memberId);

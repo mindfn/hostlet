@@ -14,7 +14,7 @@ import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInp
 import { errorText, log, newId } from './util.ts';
 import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
-  NO_REPLY, activityCutoff, configuredModel, deferred, deliveredFloor, independent, pairKey, priorReply,
+  NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage, validRetryAt,
 } from './a2a-types.ts';
 
@@ -72,7 +72,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
 
   const running = new Map<string, RunningTurn>();
   const settling = new Map<string, { turnId: string; registerFollowUp?: (text: string) => boolean }>();
-  const preparedFloorDelivery = new WeakMap<RunningTurn, { floor: string; seq: number }>();
+
   const idleWaiters = new Map<string, (() => void)[]>();
   const textMessageOf = new WeakMap<Part, string>();
   // Once the host is stopping nothing new is started: the store may already be closed.
@@ -130,7 +130,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       ...(parsed.failure ? { failure: parsed.failure } : {}),
       ...(validRetryAt(parsed.retryAt) ? { retryAt: validRetryAt(parsed.retryAt) } : {}),
       ...(parsed.modelMismatch ? { modelMismatch: parsed.modelMismatch } : {}),
-      ...(parsed.floor ? { floor: parsed.floor } : {}),
       ...(parsed.prior ? { prior: parsed.prior } : {}),
       ...(parsed.followUpOf ? { followUpOf: parsed.followUpOf } : {}),
     };
@@ -148,12 +147,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const replyTurns = db.prepare('SELECT id, topic_id, member_id, status, trace FROM a2a_turns WHERE reply_id = ? ORDER BY started_at ASC, rowid ASC');
   const turnInput = db.prepare('SELECT input_text FROM a2a_turns WHERE topic_id = ? AND id = ?');
   const latestTurn = db.prepare('SELECT id FROM a2a_turns WHERE topic_id = ? AND member_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1');
-  const latestActivityCutoff = db.prepare(`SELECT json_extract(trace, '$.cutoff') AS cutoff FROM a2a_turns
-    WHERE topic_id = ? AND member_id = ? AND status = 'completed' AND dispatched_at IS NOT NULL
-      AND json_extract(trace, '$.cutoff') IS NOT NULL ORDER BY started_at DESC, rowid DESC LIMIT 1`);
-  const completedFloorDelivery = db.prepare(`SELECT MAX(CAST(json_extract(trace, '$.floor.seq') AS INTEGER)) AS seq
-    FROM a2a_turns WHERE topic_id = ? AND member_id = ? AND status = 'completed' AND dispatched_at IS NOT NULL
-      AND json_extract(trace, '$.floor.floor') = ?`);
   const replyModels = db.prepare(`
     SELECT t.id, t.reply_id, COALESCE(t.model, json_extract(t.usage, '$.model')) AS model,
       json_extract(t.trace, '$.modelMismatch') AS model_mismatch
@@ -313,7 +306,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     read: settledBy(live, false),
     delivered: [...live.delivered],
     preview: { content: textOf(parts).slice(0, 120), steps: stepSummary(parts) },
-    ...(live[deliveredFloor] ? { floor: live[deliveredFloor] } : {}),
     ...(live.followUpOf ? { followUpOf: live.followUpOf } : {}),
     ...(live[priorReply] ? { prior: { parts: live[priorReply].parts.length, ...(live[priorReply].steps ? { steps: live[priorReply].steps } : {}) } } : {}),
     ...extra,
@@ -378,7 +370,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           read: savedMeta.read,
           delivered: savedMeta.delivered,
           preview,
-          ...(savedMeta.floor ? { floor: savedMeta.floor } : {}),
           ...(savedMeta.prior ? { prior: savedMeta.prior } : {}),
           ...(savedMeta.followUpOf ? { followUpOf: savedMeta.followUpOf } : {}),
         };
@@ -409,7 +400,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const startedAt = Date.now();
     const model = members.get(memberId)?.options.model;
     const live = store.tx((): RunningTurn => {
-      const { delivered, read } = opts.inputs?.() ?? { delivered: [], read: [] };
+      const { delivered, read } = opts.inputs ?? { delivered: [], read: [] };
       const reply = previous ? messages.reopenReply(previous.reply.id, turnId)
         : messages.openReply({ topicId, memberId, turnId, replyTo, thread, visibility: opts.visibility });
       const attempt: RunningTurn = {
@@ -499,7 +490,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           JSON.stringify(savedMetaOf(live, trace.parts, {
             read: trace.read,
             modelMismatch,
-            ...(outcome === 'completed' && live.dispatchedAt !== undefined ? { cutoff: live[activityCutoff] } : {}),
             ...(outcome === 'failed' && failure ? { failure } : {}),
             ...(outcome === 'failed' && validRetryAt(retryAt) ? { retryAt: validRetryAt(retryAt) } : {}),
           })), live.turnId);
@@ -591,13 +581,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const markDispatched = (live: RunningTurn) => {
     if (live.origin !== 'host' || live.dispatchedAt !== undefined) return;
     live.dispatchedAt = Date.now();
-    const prepared = preparedFloorDelivery.get(live);
-    if (live.thread && prepared?.floor === live.thread && prepared.seq > 0) {
-      live[deliveredFloor] = {
-        floor: live.thread,
-        seq: Math.max(live[deliveredFloor]?.seq ?? 0, prepared.seq),
-      };
-    }
     db.prepare('UPDATE a2a_turns SET dispatched_at = ?, session_id = ?, trace = ? WHERE id = ?')
       .run(live.dispatchedAt, instances.session(live.topicId, live.memberId) ?? null,
         JSON.stringify(savedMetaOf(live)), live.turnId);
@@ -622,7 +605,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       await instances.send(topicId, memberId, { turnId, text: input.text }, current, async (refreshed) => {
         const input = await ready(refreshed);
         if (!input) return;
-        live[activityCutoff] = input.cutoff;
         db.prepare('UPDATE a2a_turns SET input_text = ? WHERE id = ?').run(input.text, turnId);
         return adapterInput(live, input);
       }, adapter => { saveTurnClient.run(turnId, adapter); });
@@ -631,7 +613,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       if (current()) finalize(live, 'failed', errorText(error), error instanceof TurnFailureError ? error.failure : undefined, error instanceof TurnFailureError ? error.retryAt : undefined);
     });
   };
-
 
   const stream = (live: RunningTurn, index: number, delta?: string) => {
     const raw = live.parts[index]!;
@@ -815,12 +796,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     live.unclaimed = live.unclaimed.filter((one) => one !== id);
   };
 
-  const updateDeliveredFloor = (live: RunningTurn, floor: string, seq: number) => {
-    if (seq <= (live[deliveredFloor]?.seq ?? 0)) return;
-    live[deliveredFloor] = { floor, seq };
-    saveTrace.run(JSON.stringify(savedMetaOf(live)), live.turnId);
-  };
-
   const cancelIfAllDeleted = (topicId: string, messageId: string) => {
     for (const live of [...running.values()]) {
       if (live.topicId !== topicId || live.dispatchedAt !== undefined) continue;
@@ -962,8 +937,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     // Narrow reads and slot mutations for delivery.
     recordDelivered,
     raiseDepth,
-    updateDeliveredFloor,
-    setPreparedFloorDelivery: (live: RunningTurn, delivered: { floor: string; seq: number }) => { preparedFloorDelivery.set(live, delivered); },
     cancelIfAllDeleted,
     failedInputs,
     latestTurnId: (topicId: string, memberId: string) => latestTurn.get(topicId, memberId)?.id as string | undefined,
@@ -978,20 +951,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       `).all(topicId) as { member_id: string }[];
       return rows.map((row) => row.member_id);
     },
-    latestActivityCutoff: (topicId: string, memberId: string) => {
-      const row = latestActivityCutoff.get(topicId, memberId) as { cutoff: number | null } | undefined;
-      return row?.cutoff ?? undefined;
-    },
-    completedFloorSeq: (topicId: string, memberId: string, floor: string) => {
-      const row = completedFloorDelivery.get(topicId, memberId, floor) as { seq: number | null } | undefined;
-      return row?.seq ?? null;
-    },
     turnInputText: (topicId: string, turnId: string) => (turnInput.get(topicId, turnId) as { input_text: string } | undefined)?.input_text,
     firstSourceOf: (live: RunningTurn) => live.delivered[0],
     visibilityOf: (live: RunningTurn) => live[replyVisibility],
     deferredOf: (live: RunningTurn): ReadonlySet<string> => live[deferred],
-    deliveredSeqOf: (live: RunningTurn, floor: string) =>
-      live.dispatchedAt !== undefined && live[deliveredFloor]?.floor === floor ? live[deliveredFloor]!.seq : 0,
     hasIndependentClaim: (live: RunningTurn, id: string) => live[independent].claimed.has(id),
     hasOutsideRead: (live: RunningTurn, id: string) => live[independent].outsideRead.has(id),
     recordIndependentPost: (live: RunningTurn, id: string) => { live[independent].posted.push(id); },

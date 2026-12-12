@@ -233,7 +233,7 @@ test('an oversized floor head is omitted while direct targets and the batch stay
   await t.close();
 });
 
-test('a main-line floor opener appends same-floor input but queues a new main-line message', async () => {
+test('a main-line opener accepts both floor and main-line additions without moving', async () => {
   const t = await testHost();
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topic = t.topics.create({ title: 'main-line floor opener' });
@@ -248,16 +248,17 @@ test('a main-line floor opener appends same-floor input but queues a new main-li
   const a2 = t.a2a.send({ topicId, from: owner, content: '@ann A2', targets: [ann.id], replyTo: a1.id }).message;
   await until(() => live.read.includes(a2.id), 'same-floor A2 to append');
   const b1 = t.say(topicId, `${mention('ann')} B1`).message;
-  assert.deepEqual(live.read, [a1.id, a2.id], 'the new main-line message does not append to floor A');
-  assert.deepEqual(t.a2a.unread(topicId).map((u) => u.messageId), [b1.id], 'B1 waits for its own main-line turn');
+  await until(() => live.delivered.includes(b1.id), 'second main-line input to append');
+  assert.deepEqual(live.read, [a1.id, a2.id, b1.id]);
+  assert.deepEqual(t.a2a.unread(topicId), []);
+  assert.equal(live.replyTo, a1.id);
 
   const ask = cards.pending({ topicId })[0]!.parts[0] as { ask: string; rev: number };
   cards.answer(live.messageId, 'owner', { ask: ask.ask, rev: ask.rev, picked: ['yes'] });
-  await until(() => t.a2a.turns(topicId).length === 2 && idleIn(t, topicId), 'both turns to finish');
+  await waitIdle(t, topicId);
   const replies = t.messages.page(topicId, { limit: 200 }).filter((m) => m.from.id === ann.id);
-  assert.equal(replies.length, 2);
-  assert.deepEqual([replies[0]!.thread, replies[0]!.read], [a1.id, [a1.id, a2.id]]);
-  assert.deepEqual([replies[1]!.thread, replies[1]!.read], [b1.id, [b1.id]]);
+  assert.equal(replies.length, 1);
+  assert.deepEqual([replies[0]!.thread, replies[0]!.read], [a1.id, [a1.id, a2.id, b1.id]]);
   await t.close();
 });
 
@@ -275,6 +276,7 @@ test('a client refusing append leaves same-floor input unread for the next turn'
 
   const a2 = t.a2a.send({ topicId, from: owner, content: '@ann A2', targets: [ann.id], replyTo: a1.id }).message;
   await until(() => attempts.length === 1, 'the running client to refuse the append');
+  assert.deepEqual(live.delivered, [a1.id]);
   assert.deepEqual(live.read, [a1.id], 'a refused append is not merged into the running turn');
   assert.deepEqual(t.a2a.unread(topicId).map((u) => u.messageId), [a2.id], 'a refused append stays unread');
 
@@ -289,7 +291,7 @@ test('a client refusing append leaves same-floor input unread for the next turn'
   await t.close();
 });
 
-test('a client that cannot append keeps strict floor order and batches consecutive same-floor messages', async () => {
+test('without append, the next turn sees all pending floors, but only takes its own', async () => {
   const t = await testHost();
   const pat = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'plain' });
   const topic = t.topics.create({ title: 'strict order' });
@@ -311,6 +313,9 @@ test('a client that cannot append keeps strict floor order and batches consecuti
   await until(() => t.a2a.turns(topicId).length === 3 && idleIn(t, topicId), 'all queued turns to finish');
   const replies = t.messages.page(topicId, { limit: 200 }).filter((m) => m.from.id === pat.id);
   assert.equal(replies.length, 3);
+  const second = t.a2a.turns(topicId).reverse()[1]!;
+  assert.deepEqual(second.trace?.delivered, [b1.id, a2.id, a3.id]);
+  assert.deepEqual(second.trace?.read, [b1.id]);
   assert.deepEqual([replies[0]!.thread, replies[0]!.read], [a1.id, [a1.id]]);
   assert.deepEqual([replies[1]!.thread, replies[1]!.read], [b1.id, [b1.id]], 'B1 runs before the later floor-A messages');
   assert.deepEqual([replies[2]!.thread, replies[2]!.read], [a1.id, [a2.id, a3.id]], 'consecutive same-floor messages batch even without append');

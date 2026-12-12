@@ -33,7 +33,6 @@ const NO_REPLY_RULE: Record<Lang, string> = {
 };
 
 const DEFAULT_FLOOR_WARN_AT = 25;
-const DEFAULT_CROSS_FLOOR_LIMIT = 3;
 const DEFAULT_OPENING_BUDGET = 6000;
 const OPENING_HEADS: Record<Lang, Record<Section, string>> = {
   zh: { pickup: '[接手点：你在本主题还挂着的事]', topic: '[你所在的主题]', resume: '[续接：你在本主题的上一段会话]' },
@@ -165,7 +164,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       };
       ctx.hook('session.init', ({ topicId, member }) =>
         parts(topicId, member).map((p) => p.text).filter(Boolean).join('\n\n'));
-      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply, otherFloorActivity }) => {
+      ctx.hook('turn.init', async ({ topicId, turnId, member, opening, trigger, messages, addressed, recent, earlier = 0, skipped, append, note, reply, crossFloor }) => {
         const lang = currentLang();
         const en = lang === 'en';
         const isOpening = opening === true || recent !== undefined;
@@ -251,21 +250,10 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         const earlierHint = earlier
           ? (en ? ` (${earlier} earlier messages in topic_read)` : `（更早 ${earlier} 条可用 topic_read 查阅）`)
           : '';
-        const skippedFloor = trigger?.thread;
-        const floorHint = skipped && skippedFloor
-          ? {
-            address: `#${address.message(topicId, skippedFloor)}`,
-            read: `thread="${skippedFloor}", after=${skipped.from - 1}`,
-          }
-          : undefined;
         const left = skipped
           ? (en
-            ? floorHint
-              ? `\n(${skipped.count} other message(s) omitted in floor ${floorHint.address}: seq ${skipped.from}–${skipped.to}, not addressed to you. Use hostlet topic_read if needed, e.g. ${floorHint.read}.)`
-              : `\n(${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use hostlet topic_read if needed, e.g. after=${skipped.from - 1}.)`
-            : floorHint
-              ? `\n（另有 ${skipped.count} 条没有给你：${floorHint.address} 那一楼的序号 ${skipped.from}–${skipped.to}，都不是发给你的。需要时用 hostlet 的 topic_read 按楼读，比如 ${floorHint.read}。）`
-              : `\n（另有 ${skipped.count} 条没有给你：序号 ${skipped.from}–${skipped.to}，都不是发给你的。需要时用 hostlet 的 topic_read 按序号读，比如 after=${skipped.from - 1}。）`)
+            ? `\n(${skipped.count} other message(s) omitted: seq ${skipped.from}–${skipped.to}, not addressed to you. Use topic_read(after=${skipped.from - 1}).)`
+            : `\n（另有 ${skipped.count} 条旁观消息省略，序号 ${skipped.from}–${skipped.to}，用 topic_read(after=${skipped.from - 1}) 回查。）`)
           : '';
         const backgroundBlock = (bg: Message[]) => {
           const seen = new Set<string>();
@@ -282,56 +270,25 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (!base) return undefined;
           return recent?.length || earlier ? `${base}\n\n${backgroundBlock(recent ?? [])}` : base;
         }
-        const activityBlock = (() => {
-          const limit = Number(ext.config.get('crossFloorLimit') ?? DEFAULT_CROSS_FLOOR_LIMIT);
-          const activity = limit > 0 ? otherFloorActivity?.(limit) : undefined;
-          if (!activity?.floors.length) return '';
-          const title = en
-            ? `[${activity.recent ? 'Recent' : 'New'} activity elsewhere in this topic. It may affect this floor. Use topic_read as needed and reply only at the destination stated for this batch.]`
-            : `[同主题其他楼${activity.recent ? '近期动态' : '新增动态'} · 可能影响本楼工作，按需用 topic_read 查原文。回复仍按本批落点，不要跨楼回复。]`;
-          const rows = activity.floors.map(({ thread, headSeq, authors, count, from, to }) => {
-            const place = thread ? `#${headSeq} (${thread})` : en ? 'main line' : '主线';
-            const names = authors.map((sender) => nameOf({ from: sender }, lang).replace(/\s+/g, ' ')).join(en ? ', ' : '、');
-            const read = `topic_read(${thread ? `thread="${thread}", ` : ''}after=${from - 1})`;
-            const range = from === to ? `#${from}` : `#${from}–#${to}`;
-            return `- ${place} · ${names} · ${en ? `${count} visible` : `${count} 条可见`} · ${range} · ${read}`;
-          });
-          const omitted = activity.omitted;
-          if (omitted) rows.push(en
-            ? `Other locations omitted: ${omitted.count}, starting at #${omitted.from}. Search the whole topic with topic_read(after=${omitted.from - 1}).`
-            : `另有 ${omitted.count} 处活动省略，最早 #${omitted.from}。全题可用 topic_read(after=${omitted.from - 1}) 回查。`);
-          return [title, ...rows].join('\n');
-        })();
+        const deferHint = crossFloor ? (en
+          ? 'For other floors, use post_message(replyTo) to claim each item. Use defer_message for non-trigger items to handle later.'
+          : '别楼事项逐条用 post_message(replyTo) 认领。非触发消息可用 defer_message 留到后续回合。') : '';
         const only = messages.length === 1 && !skipped && addressed.includes(messages[0]!.id) ? messages[0] : undefined;
-        if (only && byPerson(only) && !append && !only.thread && !only.replyTo) {
+        if (only && byPerson(only) && !append && !crossFloor && !only.thread && !only.replyTo) {
           // Said on the main line to nothing in particular: just what was said (an opening says who is asking first).
-          const base = (scene ? lead(en ? `${nameOf(only, lang)} is asking you on the main line.` : `${nameOf(only, lang)} 在主线找你。`) : before) + said(only);
+          const base = lead(en ? `${nameOf(only, lang)} is asking you on the main line. (${only.id})` : `${nameOf(only, lang)} 在主线找你。（${only.id}）`) + said(only);
           const background = recent?.filter((m) => m.id !== only.id) ?? [];
-          return [base, background.length || earlier ? backgroundBlock(background) : '', activityBlock].filter(Boolean).join('\n\n');
+          return [base, background.length || earlier ? backgroundBlock(background) : ''].filter(Boolean).join('\n\n');
         }
         if (only && byPerson(only) && append) {
           const text = `${before}[${nameOf(only, lang)}${en ? ' appended' : ' 追加'}${where(only)}] ${said(only)}`;
-          return expanded.size ? `${text}\n\n${lookup}` : text;
+          return [text, deferHint, expanded.size ? lookup : ''].filter(Boolean).join('\n\n');
         }
-        // What this batch hands over comes first, grouped by floor (the main line is one), with only what it needs to be
-        // understood: the floor head, what it answers, and later replies in its floor. Everything else is background.
+        // Keep the channel order, including A1, B1, A2. A floor labels a message, never a delivery group.
         const mine = new Set(addressed);
         const items = messages.filter((m) => mine.has(m.id));
-        const floor = (m: Message) => m.thread ?? '';
-        const floors = [...new Set(items.map(floor))];
-        const placed = new Set<string>();
-        const groups = floors.map((key) => {
-          const own = items.filter((m) => floor(m) === key);
-          const answered = new Set(own.map((m) => m.replyTo).filter(Boolean));
-          const first = own[0]!.seq ?? 0;
-          const shown = messages.filter((m) => !placed.has(m.id) && (mine.has(m.id) ? floor(m) === key
-            : m.id === key || answered.has(m.id) || (key !== '' && floor(m) === key && (m.seq ?? 0) > first)));
-          for (const m of shown) placed.add(m.id);
-          return { key, shown };
-        });
-        const rest = messages.filter((m) => !placed.has(m.id));
+        const rest = messages.filter((m) => !mine.has(m.id));
         const sentByMe = (id: string) => referenceMessage(id)?.from.id === member.id;
-        const answering = (m: Message) => m.replyTo && m.replyTo !== m.thread ? (en ? `, replying to ${named(m.replyTo)}` : `，回复 ${named(m.replyTo)}`) : '';
         // Only what the structure of a message says about it and this member, never a guess from its words.
         const relation = (m: Message) => {
           const handed = m.parts.find((p): p is Extract<Part, { type: 'reference' }> => p.type === 'reference' && p.dir === 'in'
@@ -376,20 +333,16 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           n++;
           const pointed = pointedAt(m);
           const hints = [];
-          if (items.length > 1) hints.push(en ? `Reply separately: post_message(replyTo: ${m.id})` : `单独回复用 post_message(replyTo: ${m.id})`);
+          if (items.length > 1 || crossFloor) hints.push(en ? `Reply separately: post_message(replyTo: ${m.id})` : `单独回复用 post_message(replyTo: ${m.id})`);
           if (pointed.length) hints.push(en ? `Referenced: ${pointed.join(', ')}` : `原文提到 ${pointed.join('、')}`);
-          const label = `${mark} ${relation(m)}${en ? ` (${m.id}${answering(m)})` : `（${m.id}${answering(m)}）`}${referenceMark(m)}`;
+          const label = `${mark} ${relation(m)}${where(m)}${referenceMark(m)}`;
           return [label, ...hints, said(m)].join('\n');
         };
-        const blocks = groups.map(({ key, shown: list }) => {
-          const title = key ? (en ? `in the floor of ${named(key)}` : `${named(key)} 那一楼`) : (en ? 'main line' : '主线');
-          return `[${en ? `For you · ${title}` : `给你的消息 · ${title}`}]\n${list.map((m) => (mine.has(m.id) ? item(m) : anchor(m))).join('\n\n')}`;
-        });
-        const restIds = new Set(rest.map((m) => m.id));
-        const bg = [...(recent ?? []).filter((m) => !placed.has(m.id) && !restIds.has(m.id)), ...rest];
+        const blocks = [`[${en ? 'For you' : '给你的消息'}]\n${items.map(item).join('\n\n')}`];
+        if (deferHint) blocks.push(deferHint);
+        const bg = [...(recent ?? []), ...rest];
         if (bg.length || left || earlierHint) blocks.push(backgroundBlock(bg));
-        if (!bg.length && (messages.length > items.length || expanded.size)) blocks.push(lookup);
-        if (activityBlock) blocks.push(activityBlock);
+        if (!bg.length && expanded.size) blocks.push(lookup);
         const head = append
           ? (en ? `[Appended for you: ${items.length}]` : `[追加给你 ${items.length} 条]`)
           : !reply?.thread
@@ -423,7 +376,7 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           call: { method: 'PUT', path: '/api/prompts/file', body: { edit: 'rules' } },
         }],
       }));
-      ctx.note('turn.init', { title: '按楼列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
+      ctx.note('turn.init', { title: '按频道序号列出本批定向消息的全文与默认回复落点（长楼按配置动态附分流提醒）。引用、同楼上下文和旁观消息只给锚点，可按编号查询原文。新会话首轮在本批说明之后依次给接手点、主题说明（含本主题摘要与引用主题查阅入口）、续接，三节合计按 openingBudget 从续接、主题末尾、接手点依次裁剪；之后只提示摘要或引用目录的变化。', when: '每次叫到它时。条数是设置里的 a2a.recent。主题说明只在第一次进这个主题、或交接之后的第一轮给，取的是和主题页同一份数据。' });
       // The two files the owner writes: the rules every member shares, and one member's persona.
       ctx.effect(entry.op({
         name: 'members.persona', about: '查看一个成员的人设及其文件路径。',

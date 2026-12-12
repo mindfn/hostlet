@@ -53,7 +53,6 @@ export interface TurnTrace {
   delivered: string[];
 }
 
-export type DeliveredFloor = { floor: string; seq: number };
 export type TurnPreview = { content: string; steps: StepSummary };
 export type PriorBaseline = { parts: number; steps?: StepSummary };
 export type SavedTurnMeta = {
@@ -63,8 +62,6 @@ export type SavedTurnMeta = {
   failure?: TurnFailure;
   retryAt?: number;
   modelMismatch?: string;
-  floor?: DeliveredFloor;
-  cutoff?: number;
   prior?: PriorBaseline;
   followUpOf?: string;
 };
@@ -146,11 +143,11 @@ export interface QueuedRetry extends RetryRequest {
 }
 export type RetryResult = { turn: LiveTurn; mode: RetryMode } | { queued: QueuedRetry; mode: 'replay' };
 export type PriorAttempt = { turn: TurnRecord; reply: Message };
-export type PreparedInput = { text: string; attachmentPaths?: string[]; cutoff?: number };
+export type PreparedInput = { text: string; attachmentPaths?: string[] };
 export type OpenTurnOptions = Pick<LiveTurn, 'replyTo' | 'thread'> & Pick<Message, 'visibility'> & {
   turnId?: string; client?: string; previous?: PriorAttempt; followUpOf?: string;
-  /** Runs inside the opening transaction: what this attempt is handed, and which of it its default reply settles. */
-  inputs?: () => TurnInputs;
+  /** What this attempt is handed, and which of it its default reply can settle. */
+  inputs?: TurnInputs;
   /** Runs inside the opening transaction so delivery can clear the retried row in the same commit. */
   onOpened?: () => void;
 };
@@ -275,26 +272,9 @@ export interface A2A extends HandoffConsumer {
   /** The member looked these up in its running turn without answering them. Those still waiting for it, on the same floor
    * and in the turn's visibility, deepen the turn as a hand-over would; they stay waiting. Handled ones do not count. */
   markSeen(topicId: string, memberId: string, messageIds: readonly string[]): void;
-  /** A page of one floor the member read in its running turn. Moves the floor's delivered position to the page's end when the page reaches back to the first message past it. */
-  markCovered(topicId: string, memberId: string, floor: string, shown: readonly Message[]): void;
   /** Defer extra/appended messages in the current running turn until after this turn finishes. */
   defer(topicId: string, memberId: string, messageIds: string[]): { deferred: string[]; remaining: number };
 }
-
-export type FloorActivity = {
-  thread: string | null;
-  headSeq?: number;
-  authors: Sender[];
-  count: number;
-  from: number;
-  to: number;
-};
-
-export type OtherFloorActivity = {
-  recent: boolean;
-  floors: FloorActivity[];
-  omitted?: { count: number; from: number };
-};
 
 export interface TurnInit {
   topicId: string;
@@ -322,8 +302,8 @@ export interface TurnInit {
   earlier?: number;
   /** Messages since the member was last given the channel that are not handed over now: not addressed to it, and before the last few. */
   skipped?: { count: number; from: number; to: number };
-  /** Read-only public activity through this ordinary batch's frozen boundary. Call only when rendering it. */
-  otherFloorActivity?: (limit: number) => OtherFloorActivity | undefined;
+  /** Some addressed item in this delivery needs an independent reply away from the default position. */
+  crossFloor?: boolean;
   /** True when this input joins a turn that is already running. */
   append: boolean;
   /** System instruction before the messages being replayed. */
@@ -370,8 +350,6 @@ export const replyVisibility = Symbol('reply visibility');
 export const priorReply = Symbol('prior reply');
 export const revisedReply = Symbol('revised reply');
 export const deferred = Symbol('deferred messages');
-export const deliveredFloor = Symbol('delivered floor seq');
-export const activityCutoff = Symbol('activity scan cutoff');
 export const stopReason = Symbol('stop reason');
 export type TextMessage = { id: string | undefined; start: number; prefix?: string };
 export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
@@ -383,8 +361,6 @@ export type RunningTurn = Omit<LiveTurn, 'priorParts'> & {
   [priorReply]?: Message;
   [revisedReply]?: true;
   [deferred]: Set<string>;
-  [deliveredFloor]?: DeliveredFloor;
-  [activityCutoff]?: number;
   [stopReason]?: string;
 };
 

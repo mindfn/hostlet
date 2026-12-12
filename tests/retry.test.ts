@@ -44,6 +44,53 @@ function endTurn({ input, emit }: ControlledCall, outcome: 'completed' | 'cancel
   emit({ type: 'turn_end', turn: input.turnId, outcome, ...(outcome === 'completed' ? {} : { error: 'test interruption' }) });
 }
 
+test('a failed mixed batch retains both items and a partial replay never repeats the exact claim', async (t) => {
+  const calls: ControlledCall[] = [];
+  const lab = await testHost(undefined, [controlledTurns(calls)]);
+  t.after(() => lab.close());
+  const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'controlled' });
+  const topicId = lab.topics.create({ title: 'one timeline' }).id;
+  const { a2a, messages } = lab;
+  const pending = () => a2a.pending({ topicId, memberId: member.id }).map(({ messageId }) => messageId);
+  const ended: string[][] = [];
+  lab.host.runtime._listen('turn.ended', () => { ended.push(pending()); });
+  const send = (content: string, replyTo?: string) => a2a.send({ topicId, from: owner, content, replyTo, targets: replyTo ? [member.id] : [] }).message;
+  a2a.hold(true);
+  const a = send('floor A'), b = send('floor B');
+  const one = send('first instruction', a.id), two = send('second instruction', b.id);
+  a2a.hold(false);
+  await until(() => calls.length === 1, 'first delivery');
+  assert.deepEqual(pending(), [one.id, two.id]);
+  endTurn(calls[0]!, 'failed', 'failed before any claim');
+  const failed = a2a.turns(topicId)[0]!;
+  assert.deepEqual(messages.get(failed.replyId)!.read, []);
+  assert.deepEqual(ended, [[one.id, two.id]]);
+  assert.deepEqual(a2a.unread(topicId), []);
+  await lab.instances.seal(topicId, member.id);
+  a2a.retry(topicId, failed.replyId, failed.id);
+  await until(() => calls.length === 2, 'both inputs retried');
+  assert.match(calls[1]!.input.text, /first instruction[\s\S]*second instruction/);
+  const claim = a2a.send({ topicId, from: { kind: 'member', id: member.id }, replyTo: two.id, content: 'completed B', targets: [] }).message;
+  assert.deepEqual(claim.read, [two.id]);
+  assert.deepEqual(pending(), [one.id]);
+  const live = a2a.live(topicId)[0]!;
+  assert.deepEqual(live.delivered, [one.id, two.id]);
+  assert.deepEqual(live.unclaimed, [one.id]);
+  endTurn(calls[1]!, 'failed', 'failed on A');
+  assert.deepEqual(ended[1], [one.id]);
+  assert.deepEqual(a2a.turns(topicId)[0]!.trace?.read, [two.id]);
+  assert.deepEqual(messages.get(failed.replyId)!.read, []);
+  await lab.instances.seal(topicId, member.id);
+  a2a.retry(topicId, failed.replyId, live.turnId);
+  await until(() => calls.length === 3, 'only A retried');
+  assert.match(calls[2]!.input.text, /first instruction/);
+  assert.doesNotMatch(calls[2]!.input.text, /second instruction|defer_message/);
+  endTurn(calls[2]!, 'completed', 'finished');
+  assert.deepEqual(ended[2], []);
+  assert.deepEqual(messages.get(failed.replyId)!.read, [one.id]);
+  assert.equal(messages.readBy(two.id)?.id, claim.id);
+});
+
 test('Echo emits retry text in order when the event loop is delayed', async () => {
   const chunks: string[] = [];
   const finished = Promise.withResolvers<void>();

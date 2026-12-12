@@ -118,7 +118,6 @@ export const a2aPlugin: Plugin = {
       claimInterrupted: delivery.claimInterrupted,
       markRead: delivery.markRead,
       markSeen: delivery.markSeen,
-      markCovered: delivery.markCovered,
       defer: delivery.defer,
     };
     ctx.hook('topic.records', () => TRACE_DIR);

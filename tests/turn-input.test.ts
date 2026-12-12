@@ -18,7 +18,7 @@ async function scene() {
     opening?: boolean; recent?: Message[]; earlier?: number; skipped?: { count: number; from: number; to: number };
   }) =>
     (await t.host.runtime.serial('turn.init', {
-      topicId: topic.id, turnId: `turn-input-${++turnN}`, member: ann, trigger: init.trigger ?? init.addressed.at(-1), messages: init.messages,
+      topicId: topic.id, turnId: `turn-input-${++turnN}`, member: ann, trigger: init.trigger ?? init.addressed[0], messages: init.messages,
       addressed: init.addressed.map((m) => m.id), append: init.append ?? false, opening: init.opening, recent: init.recent,
       earlier: init.earlier, skipped: init.skipped, ...(init.reply ? { reply: init.reply } : {}),
     })).join('\n\n');
@@ -34,7 +34,7 @@ async function scene() {
   return { t, ann, bob, topic, owner, say, turn };
 }
 
-test('the batch for a member comes first, grouped by floor, with how to answer each; the rest is background', async () => {
+test('the batch for a member comes first, in sequence, with how to answer each; the rest is background', async () => {
   const { t, bob, topic, owner, say, turn } = await scene();
   const me = t.members.owner().name;
   const head = say({ from: owner, content: '楼主：要不要换方案' });
@@ -50,13 +50,12 @@ test('the batch for a member comes first, grouped by floor, with how to answer e
   const text = await turn({ messages: [head, forBob, side, ask, later], addressed: [ask], reply: { replyTo: ask.id, thread: head.id } });
   const withFloor = await turn({ messages: [head, forBob, side, ask, later, before, after].sort((x, y) => x.seq! - y.seq!), addressed: [ask], reply: { replyTo: ask.id, thread: head.id } });
   const [floorPart, rest] = withFloor.split('[旁观背景：只需知道，不用回]');
-  assert.ok(floorPart!.includes('同楼之后的进展') && rest!.includes('同楼更早的闲话'), 'a later reply in the floor stays with the item; earlier talk the item does not answer is background');
-
+  assert.ok(!floorPart!.includes('同楼之后的进展') && rest!.includes('同楼之后的进展') && rest!.includes('同楼更早的闲话'));
   assert.ok(text.startsWith(`[本批 1 条给你] 默认回复落在${me} 的 ${head.id} 那一楼。`), text);
   const [mine, background] = text.split('[旁观背景：只需知道，不用回]');
-  assert.ok(mine!.includes(`[给你的消息 · ${me} 的 ${head.id} 那一楼]\n↳ ${me} (${head.id} · 主线) 楼主：要不要换方案`));
-  assert.ok(mine!.includes(`↳ →Bob ${me} (${forBob.id} · ${head.id}) 给 Bob 的一句`), 'context identifies its recipients and floor');
-  assert.ok(mine!.includes(`① Bob 找你（${ask.id}，回复 ${me} 的 ${forBob.id}）`), mine);
+  assert.ok(background!.includes(head.id) && background!.includes('楼主：要不要换方案'));
+  assert.ok(background!.includes(`→Bob ${me}`) && background!.includes(forBob.id) && background!.includes('给 Bob 的一句'));
+  assert.ok(mine!.includes(`① Bob 找你（${ask.id}，在 ${me} 的 ${head.id} 那一楼里，回复 ${me} 的 ${forBob.id}）`), mine);
   assert.ok(mine!.includes(`原文提到 ${me} 的 ${side.id}`));
   assert.ok(mine!.includes(ask.content), 'the complete body, including a destination in the middle');
   assert.equal(mine!.split('@ann 请复核').length - 1, 1);
