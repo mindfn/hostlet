@@ -13,7 +13,8 @@ type AcpHost = Pick<typeof import('hostlet/sdk'), 'startChild' | 'firstLine' | '
 // ACP adapter creation.
 export type AcpCommand = ReturnType<typeof commandLine>;
 export type WatchedFailure = string | { error: string; failure?: TurnFailure; retryAt?: number };
-export type WatchFailure = (sessionId: string) => (() => WatchedFailure | undefined) | undefined;
+/** Armed before a turn's first prompt; asked once the client reports `end_turn`. The turn stays open while an answer is pending. */
+export type WatchFailure = (sessionId: string) => (() => WatchedFailure | undefined | Promise<WatchedFailure | undefined>) | undefined;
 export type AcpMeta = Record<string, unknown>;
 export type AcpRpcError = { code?: unknown; message?: string; data?: AcpMeta };
 type WireError = Omit<AcpRpcError, 'message'> & { message?: unknown };
@@ -64,8 +65,9 @@ export interface AcpClient {
    * What this client needs before its process starts, beyond ACP: launch flags, environment variables and files.
    * `system: true` says the client was given the member-level text here, so it is not put in front of the first turn.
    * `model` is the explicit selection passed to the client by this setup, when it sets one.
+   * `env` and `memberEnv` are the selected login's and the member's environment the process will also be given.
    */
-  prepare?(setup: { topicId: string; memberId: string; cwd: string; command: AcpCommand; systemPrompt?: string; key?: ApiKey; model?: string; contextWindow?: number; options: Record<string, unknown> }): {
+  prepare?(setup: { topicId: string; memberId: string; cwd: string; command: AcpCommand; systemPrompt?: string; key?: ApiKey; model?: string; contextWindow?: number; env?: NodeJS.ProcessEnv; memberEnv?: NodeJS.ProcessEnv; options: Record<string, unknown> }): {
     command?: AcpCommand;
     env?: NodeJS.ProcessEnv;
     system?: boolean;
@@ -451,18 +453,28 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
     }
     const reason = outcome.result?.stopReason;
     if (reason === 'end_turn') {
+      const judge = (observed: WatchedFailure | undefined) => {
+        if (observed) {
+          if (typeof observed === 'string') end('failed', observed);
+          else end('failed', observed.error, observed.failure, observed.retryAt);
+          return;
+        }
+        // Ended at once with nothing said and nothing spent: the client did not reach a model at all.
+        if (!current.said && !usage?.inputTokens && !usage?.outputTokens) {
+          end('failed', '客户端这一轮什么都没有输出，也没有用量——多半是它当前的模型用不了。到这个成员的「编辑」里换一个模型再试。');
+          return;
+        }
+        end('completed');
+      };
       const observed = current.checkFailure?.();
-      if (observed) {
-        if (typeof observed === 'string') end('failed', observed);
-        else end('failed', observed.error, observed.failure, observed.retryAt);
-        return;
-      }
-      // Ended at once with nothing said and nothing spent: the client did not reach a model at all.
-      if (!current.said && !usage?.inputTokens && !usage?.outputTokens) {
-        end('failed', '客户端这一轮什么都没有输出，也没有用量——多半是它当前的模型用不了。到这个成员的「编辑」里换一个模型再试。');
-        return;
-      }
-      end('completed');
+      if (!(observed instanceof Promise)) return judge(observed);
+      void observed.catch((error: unknown) => {
+        ctx.log(`failure check failed: ${host.errorText(error)}`);
+        return undefined;
+      }).then((found) => {
+        // stop() owns the outcome of a turn it ended while the check was pending.
+        if (turn === current && !stopping) judge(found);
+      });
     } else if (reason === 'cancelled') end('canceled');
     else {
       const error = reason === 'error' ? outcome.result?.error : undefined;
@@ -573,6 +585,7 @@ function open(host: AcpHost, client: AcpClient, ctx: InstanceContext): Instance 
       windowOverride = selected?.contextWindow;
       const prepared = client.prepare?.({
         topicId: ctx.topicId, memberId: ctx.member.id, cwd: input.cwd, command, options: input.options,
+        ...(input.env ? { env: input.env } : {}), ...(input.memberEnv ? { memberEnv: input.memberEnv } : {}),
         ...(input.key ? { key: input.key, ...selected } : {}),
         ...(input.systemPrompt ? { systemPrompt: input.systemPrompt } : {}),
       });

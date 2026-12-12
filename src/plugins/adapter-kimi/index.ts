@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 import { acpClientPlugin, catalogOutput, windowTokens } from '@hostlet/adapter-kit';
 import * as sdk from 'hostlet/sdk';
-import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey } from './quota.ts';
+import { kimiHome, watchKimiFailure } from './failure.ts';
+import { KIMI_COMMAND, kimiQuota, kimiQuotaOptionsKey, kimiSpentUntil } from './quota.ts';
 
 /** Clears inherited Kimi auth variables for spawned child processes without touching host or system config. */
 const KIMI_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
@@ -14,7 +15,10 @@ const KIMI_CLEAN_AUTH_ENV: NodeJS.ProcessEnv = {
   MOONSHOT_API_KEY: undefined,
 };
 
-/** Kimi over ACP. Measured: a prompt sent while a turn runs is refused (-32600), and turns it starts by itself for its own background tasks never appear over ACP. */
+/**
+ * Kimi over ACP. Measured: a prompt sent while a turn runs is refused (-32600), and turns it starts by itself for its own
+ * background tasks never appear over ACP. A turn that fails upstream (2.8.1) still answers `end_turn`; see failure.ts.
+ */
 export const kimiAdapterPlugin = acpClientPlugin(
   sdk,
   {
@@ -48,9 +52,13 @@ export const kimiAdapterPlugin = acpClientPlugin(
       };
       return new Map(Object.entries(listing.models).map(([alias, model]) => [alias, windowTokens(model.maxContextSize)]));
     },
-    prepare({ key, model, contextWindow }) {
-      if (!key) return {};
-      return { model, env: {
+    prepare({ key, model, contextWindow, env, memberEnv, options }) {
+      const home = kimiHome({ ...process.env, ...memberEnv, ...env });
+      // A turn stopped by a usage limit is retried once the spent windows reset.
+      const watchFailure = watchKimiFailure(home, () =>
+        kimiSpentUntil({ options, ...(key ? { key } : {}), ...(env ? { env } : {}), ...(memberEnv ? { memberEnv } : {}) }));
+      if (!key) return { watchFailure };
+      return { model, watchFailure, env: {
         ...KIMI_CLEAN_AUTH_ENV,
         KIMI_MODEL_NAME: model!, KIMI_MODEL_API_KEY: key.apiKey, KIMI_MODEL_PROVIDER_TYPE: key.protocol,
         ...(contextWindow === undefined ? {} : { KIMI_MODEL_MAX_CONTEXT_SIZE: String(contextWindow) }),
@@ -58,7 +66,7 @@ export const kimiAdapterPlugin = acpClientPlugin(
       } };
     },
   },
-  '通过 kimi acp 接 Kimi。实测：它在回合进行中不收新输入（直接拒绝），所以新消息由宿主排队；它自带的后台任务通知不经 ACP 发出来，要等结果用平台的后台任务。用密钥时按它文档里的 KIMI_MODEL_* 变量给，不改它自己的配置。',
+  '通过 kimi acp 接 Kimi。实测：它在回合进行中不收新输入（直接拒绝），所以新消息由宿主排队；它自带的后台任务通知不经 ACP 发出来，要等结果用平台的后台任务。用密钥时按它文档里的 KIMI_MODEL_* 变量给，不改它自己的配置。额度用尽等上游失败它在 ACP 上只报正常结束，适配器从它的会话记录读出原因；额度用尽归为账号失败，按额度窗口的重置时间排队重试。',
 );
 
 export default kimiAdapterPlugin;

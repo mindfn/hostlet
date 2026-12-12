@@ -434,23 +434,29 @@ test('agy retries a startup diagnostic in the live session, while Kimi can reply
 
 test('ACP reports the failure reason on the finished turn and reply', async () => {
   const reason = 'Client could not run';
-  let evidence: WatchedFailure | undefined;
+  const retryAt = Date.now() + 3_600_000;
+  type Evidence = WatchedFailure | undefined | (() => Promise<WatchedFailure | undefined>);
+  let evidence: Evidence;
   scene(() => ({}));
-  const t = await testHost(undefined, [fake(() => ({ watchFailure: () => () => evidence }))]);
+  const t = await testHost(undefined, [fake(() => ({ watchFailure: () => () => typeof evidence === 'function' ? evidence() : evidence }))]);
   const agent = t.members.save({ name: 'Fake', adapter: 'fake' });
   const topic = t.topics.create({ title: 'Turn outcome' }).id;
   const finished: Events['turn.ended'][] = [];
   const off = t.host.runtime._listen('turn.ended', (event) => finished.push(event as Events['turn.ended']));
-  const cases: readonly (readonly [string, WatchedFailure | undefined, 'completed' | 'failed' | 'canceled', string | null, sdk.TurnFailure | undefined])[] = [
+  const cases: readonly (readonly [string, Evidence, 'completed' | 'failed' | 'canceled', string | null, sdk.TurnFailure | undefined, number?])[] = [
     ['!acp-no-usage', reason, 'failed', reason, undefined],
     ['!acp-no-usage', { error: reason, failure: 'provider' }, 'failed', reason, 'provider'],
+    // A check that answers later holds the turn open until it does.
+    ['!acp-no-usage', async () => ({ error: reason, failure: 'account', retryAt }), 'failed', reason, 'account', retryAt],
+    ['!acp-no-usage', async () => undefined, 'completed', null, undefined],
+    ['!acp-no-usage', async () => { throw new Error('record unreadable'); }, 'completed', null, undefined],
     ['!acp-429', undefined, 'failed', 'Too many requests', undefined],
     ['!acp-no-usage', undefined, 'completed', null, undefined],
     ['!acp-canceled', reason, 'canceled', null, undefined],
     ['!slow', reason, 'canceled', reason, undefined],
   ];
   try {
-    for (const [input, observed, status, error, failure] of cases) {
+    for (const [input, observed, status, error, failure, expectedRetryAt] of cases) {
       const count = finished.length;
       evidence = observed;
       t.say(topic, `${mention(agent.handle)}\n${input}`);
@@ -463,6 +469,7 @@ test('ACP reports the failure reason on the finished turn and reply', async () =
       assert.equal(turn.status, status, input);
       assert.equal(turn.error, error, input);
       assert.equal(turn.failure, failure, input);
+      assert.equal(turn.retryAt, expectedRetryAt, input);
       assert.deepEqual(message?.terminal, status === 'completed' ? undefined : { status, reason: error }, input);
       assert.deepEqual(reported, {}, input);
     }

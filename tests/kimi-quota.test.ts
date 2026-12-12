@@ -8,7 +8,7 @@ import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { inspect } from 'node:util';
 import type { ApiKey } from '../src/core/types.ts';
-import { kimiQuota, kimiQuotaOptionsKey } from '../src/plugins/adapter-kimi/quota.ts';
+import { kimiQuota, kimiQuotaOptionsKey, kimiSpentUntil } from '../src/plugins/adapter-kimi/quota.ts';
 import { testHost, until } from './helpers.ts';
 
 const fixtureToken = 'fixture-kimi-web-token';
@@ -269,6 +269,31 @@ test('Kimi quota uses only the member Key and normalizes Kimi Code quota windows
     { url: 'https://api.kimi.com/coding/v1/usages', bearer: 'Bearer fixture-secondary' },
     { url: 'https://api.kimi.ai/coding/v1/usages', bearer: 'Bearer fixture-primary' },
   ]);
+  fake.stopped(0);
+});
+
+test('Kimi spent-until reads the unrounded ratio: a window shown as 100% is not spent until it is', async (t) => {
+  const fake = fakeKimi(t);
+  const now = Date.parse('2026-12-12T08:00:00Z');
+  const fiveHours = '2026-12-12T10:00:00Z';
+  const week = '2026-12-14T08:00:00Z';
+  let usages: Record<string, unknown> = {};
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ usages }));
+  const ctx = { key: { protocol: 'openai', endpoint: 'https://api.kimi.com/coding/v1', apiKey: 'fixture-primary' } as ApiKey, options: { command: fake.command } };
+  const cases: [Record<string, unknown>, number | undefined][] = [
+    [{ limit_5h: { used_ratio: 1, reset_time: fiveHours }, limit_7d: { used_ratio: 0.63, reset_time: week } }, Date.parse(fiveHours)],
+    [{ limit_5h: { used_ratio: 1, reset_time: fiveHours }, limit_7d: { used_ratio: '0.996', reset_time: week } }, Date.parse(fiveHours)],
+    [{ limit_5h: { used_ratio: 1, reset_time: fiveHours }, limit_7d: { used_ratio: 1, reset_time: week } }, Date.parse(week)],
+    [{ limit_5h: { used_ratio: 0.996, reset_time: fiveHours }, limit_7d: { used_ratio: 0.63, reset_time: week } }, undefined],
+    [{ limit_5h: { used_ratio: 1, reset_time: '2026-12-12T07:00:00Z' }, limit_month_total: { used_ratio: 1 } }, undefined],
+  ];
+  for (const [given, expected] of cases) {
+    usages = given;
+    assert.equal(await kimiSpentUntil(ctx, now), expected, JSON.stringify(given));
+  }
+  // Shown rounded as agreed.
+  usages = cases[1]![0];
+  assert.equal((await kimiQuota(ctx)).find((window) => window.label === '7 天窗口')?.usedPercent, 100);
   fake.stopped(0);
 });
 
