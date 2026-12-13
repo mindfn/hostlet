@@ -330,7 +330,8 @@ async function smoke() {
   const run = (command, args) => { try { return execFileSync(command, args, { encoding: 'utf8' }).trim(); } catch { return ''; } };
   const powershell = (script) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
   const children = WINDOWS
-    ? powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${host.pid}").ProcessId`)
+    // (Only node: Windows also gives a console child its own conhost.exe.)
+    ? powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${host.pid} AND Name='node.exe'").ProcessId`)
     : run('pgrep', ['-P', String(host.pid)]);
   const pids = [String(host.pid), ...children.split(/\r?\n/).map((one) => one.trim()).filter(Boolean)];
   result.hostProcesses = pids.length;
