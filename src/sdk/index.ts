@@ -1,6 +1,6 @@
 export {
   createFileLock, interactiveShell, isNativeFileName, linkDirectory, listBrowsers, openBrowser, openNoFollow,
-  pickDirectory, pickFiles, replaceFile, revealFile, writeExclusiveFile,
+  pickDirectory, pickFiles, protectPrivateDirectory, replaceFile, revealFile, writeExclusiveFile,
 } from '#platform';
 export type { Browser } from '#platform';
 export { address, addressLink, addressRules, topicLink } from '../core/address.ts';

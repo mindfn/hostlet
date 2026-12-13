@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import type { Member, QuotaWindow } from '../src/core/types.ts';
 import { openLoginLink } from '../src/plugins/keys/login-link.ts';
+import { assertPrivateDirectory, directoryPermissions } from './file-permissions.ts';
 import { mention, plainFetch, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
@@ -44,6 +45,7 @@ test('new accounts own their default or selected empty directory until removal',
   const account = await (await create(draft)).json();
   assert.equal(account.dir, draft.dir);
   assert.equal(account.managedDir, true);
+  assertPrivateDirectory(account.dir);
   assert.equal((await create(draft)).status, 409);
   assert.equal((await create({ dir: join(account.dir, 'nested') })).status, 409);
   assert.equal(existsSync(join(account.dir, 'nested')), false);
@@ -59,6 +61,7 @@ test('new accounts own their default or selected empty directory until removal',
   const custom = await (await create({ dir: external })).json();
   assert.equal(custom.dir, external);
   assert.equal(custom.managedDir, false);
+  assertPrivateDirectory(custom.dir);
   assert.equal((await create({ dir: external })).status, 409);
   assert.equal((await create({ dir: join(h.home, 'secrets', 'accounts') })).status, 409);
   assert.equal((await create({ dir: 'relative' })).status, 400);
@@ -292,23 +295,35 @@ test('an account whose client cannot initialize its directory is not reported cr
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
+  const initialized: string[] = [];
   t.after(h.instances.registerAdapter('bad-init', {
     ...echo, account: {
-      env: () => { throw new Error('cannot create the private database'); },
+      env: (dir) => {
+        initialized.push(dir);
+        writeFileSync(join(dir, 'partial'), 'incomplete');
+        throw new Error('cannot create the private database');
+      },
       methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
     },
   }));
   await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad' }), /初始化失败/);
+  assert.equal(initialized.length, 1);
+  assert.equal(existsSync(initialized[0]!), false);
   const listed = await (await fetch(h.host.url + '/api/keys')).json() as { adapter?: string }[];
   assert.equal(listed.some((item) => item.adapter === 'bad-init'), false);
 
-  // A directory the owner picked is kept, empty, with its original mode; only a directory this call created is removed.
+  // A directory the owner picked is kept, empty, with its original permissions; only a directory this call created is removed.
   const chosen = realpathSync(mkdtempSync(join(tmpdir(), 'hostlet-init-fail-')));
   t.after(() => rmSync(chosen, { recursive: true, force: true }));
-  chmodSync(chosen, 0o750);
+  if (process.platform !== 'win32') chmodSync(chosen, 0o750);
+  const before = directoryPermissions(chosen);
+  const inode = statSync(chosen, { bigint: true }).ino;
   await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad again', dir: chosen }), /初始化失败/);
+  assert.equal(initialized[1], chosen);
   assert.ok(existsSync(chosen), 'the pre-existing directory stays');
-  assert.equal(statSync(chosen).mode & 0o777, 0o750);
+  assert.equal(statSync(chosen, { bigint: true }).ino, inode);
+  if (process.platform === 'win32') assert.equal(directoryPermissions(chosen), before);
+  else assert.equal(statSync(chosen).mode & 0o777, 0o750);
   assert.deepEqual(readdirSync(chosen), []);
 });
 
