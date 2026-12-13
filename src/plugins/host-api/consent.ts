@@ -230,7 +230,9 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
         if (!sent || message.seq === null || sent.seq === null || message.seq <= sent.seq) throw new HttpError(409, '这句原话不在这份清单之后，不能凭它结算');
         return settleList(said.answered, answered, evidence, member, { ...requester, topicId: answered.topicId, why: '机主原话' });
       }
-      if (said.answered) throw new HttpError(409, '这句原话回复的是一张审批卡，请用 cards.answer 带 on 代机主作答');
+      // Only a reply to a card belongs on that card; a reply to an ordinary message is a new request like any other.
+      const repliedCard = said.answered ? cards.get(said.answered)?.parts.some((part) => part.type === 'card') : false;
+      if (repliedCard) throw new HttpError(409, '这句原话回复的是一张卡，请用 cards.answer 带 on 代机主作答');
       if (!items?.length) throw new ArgsError('列出要批准的操作（items）');
       if (said.topicId !== caller.topicId) throw new HttpError(403, '机主原话不在这个主题');
       const handed = state.handed?.[evidence];

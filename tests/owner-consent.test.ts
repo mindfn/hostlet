@@ -560,3 +560,15 @@ test('preapproved one-off survives restart before due and reports success on sou
   assert.match(after,/到点执行成功/);
   assert.match(before,/待执行|等待执行|等候执行/,'card should distinguish approval from execution');
 });
+
+test('said first as a reply to an ordinary message is a new request, not an answer to a card', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const note = await t.say('进度：在查日志', { targets: [] });
+  const words = await t.say('把 e 翻一下\n!slow 4000', { replyTo: note.id, targets: [t.ann.id] });
+  await until(() => t.a2a.live(t.topic.id).some((turn) => turn.memberId === t.ann.id && turn.dispatchedAt), 'Ann to be working on it');
+  const said = await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'e' } }], why: '按原话', consent: words.id });
+  assert.doesNotMatch(said, /回复的是一张卡/);
+  await until(() => state.runs.includes('flip e'), 'the step to run');
+  assert.deepEqual(state.runs.filter((one) => one === 'flip e'), ['flip e']);
+});
