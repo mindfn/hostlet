@@ -3,7 +3,6 @@ import { ArgsError, array, errorText, fillRequestSchema, HttpError, memberInput,
 import type {
   Answered, Caller, Card, CardAnswer, CardItem, CardResult, Entry, FromSchema, Home, InputValues, Message, Plugin, PreparedOp, Schema, Tool,
 } from 'hostlet/sdk';
-import { consent } from './consent.ts';
 import { signing } from './signing.ts';
 
 type Declared = ReturnType<Entry['ops']>['ops'][number];
@@ -139,36 +138,6 @@ export default function hostApiPlugin(home: Home): Plugin {
       }
       return receipt(sent.id);
     }));
-    // A task approved on one of these cards reports each run back to the card: made, then how its time went.
-    ctx.on('schedule.ran', ({ card: id, ok, error, manual, at, unconfirmed }) => {
-      const message = cards.get(id);
-      const part = message?.parts[0] as Card | undefined;
-      if (!message || !part || message.from.id !== sender.id || part.state !== 'answered') return;
-      const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
-      const how = manual ? '手动提前执行' : '到点执行';
-      if (unconfirmed) {
-        const text = `${when} ${how}期间宿主重启，结果待核实。请核对后再决定是否重新执行。`;
-        if (!part.outcome?.unconfirmed || part.outcome.text !== text) {
-          cards.report(id, { outcome: { ok: false, unconfirmed: true, text } });
-        }
-        return;
-      }
-      cards.report(id, { outcome: { ok, text: `定时任务已创建；${when} ${how}${ok ? '成功' : `未完成：${error ?? '原因未知'}`}` } });
-    });
-    // A task whose approval was withdrawn before its time no longer waits: the card says it will not run, and why.
-    ctx.on('schedule.revoked', ({ card: id, reason, at }) => {
-      const message = cards.get(id);
-      const part = message?.parts[0] as Card | undefined;
-      if (!message || !part || message.from.id !== sender.id || part.state !== 'answered' || !part.outcome?.pending) return;
-      const when = new Date(at).toLocaleString('zh-CN', { hour12: false });
-      cards.report(id, { outcome: { ok: false, text: `已批准，未执行：${when} ${reason}，批准随之撤销` } });
-    });
-    // The owner's own words as their answer to a card (RFC §十).
-    consent(ctx, home, sender, (request, extra) => {
-      const sent = sendApproval(request, extra);
-      if ('existing' in sent) throw new HttpError(409, `同一件事已经有一张待签卡（消息 ${sent.existing}），请在原卡处理`);
-      return sent;
-    });
     /** The owner hears what was answered on their words and by whom; what ran is on the card. */
     const consentNotice = (message: Message, answer: CardAnswer, relayer: string) => {
       const card = message.parts[0] as Card;
@@ -186,7 +155,7 @@ export default function hostApiPlugin(home: Home): Plugin {
     };
     const approvedCaller = (message: Message, answer: CardAnswer, member: NonNullable<Caller['member']>, step: Step): Caller => ({
       member, topicId: message.topicId, approved: answer.via === 'quorum' ? `card:${message.id}` : answer.by,
-      approvalCard: message.id, approvedTargets: step.targets, ...(step.grant === undefined ? {} : { grant: step.grant }),
+      approvedTargets: step.targets, ...(step.grant === undefined ? {} : { grant: step.grant }),
     });
     const submission = (item: CardItem, inputs?: InputValues) =>
       item.inputs?.length ? { fill: item.inputs, values: inputs?.[item.id] ?? {} } : undefined;
@@ -201,21 +170,15 @@ export default function hostApiPlugin(home: Home): Plugin {
         const item = items[i]!;
         const { id } = item;
         let result: CardResult;
-        let awaiting: string | undefined;
         try {
-          const value = await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
-          // An operation that accepted the work and finishes it later says so (`awaiting`): the card waits too.
-          const said = value && typeof value === 'object' ? (value as { awaiting?: unknown }).awaiting : undefined;
-          if (typeof said === 'string' && said) awaiting = said;
+          await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
           result = { ok: true };
         } catch (error) {
           result = { ok: false, text: errorText(error) };
         }
         const outcome = !result.ok
           ? (steps.length === 1 ? result : { ok: false, text: `第 ${i + 1} 步「${items[i]!.title ?? step.op}」失败：${result.text}` })
-          : i + 1 === steps.length
-            ? awaiting && steps.length === 1 ? { ok: true, pending: true, text: awaiting } : { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` }
-            : undefined;
+          : i + 1 === steps.length ? { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` } : undefined;
         if (result.ok && outcome && answer.remember && answer.by === OWNER_ID) {
           // Only the key shown on the card and checked just now is kept: nothing is worked out again afterwards.
           const standing = card.data!.standing as { key?: string; label: string } | undefined;
@@ -240,16 +203,14 @@ export default function hostApiPlugin(home: Home): Plugin {
     };
     ctx.on('card.answering', ({ message, answer, accept, acceptInputs, refuse }) => {
       if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
-      // The owner's words relayed by a member answer like a click, except where only the owner's own click will do:
-      // named signers, or an operation that says so (such as changing who approves).
+      // The owner's words relayed by a member answer like a click, except where named signers require an explicit card decision.
       if (answer.via === 'consent') {
         const card = message.parts[0] as Card;
         const steps = answer.approved ? selection(card, answer).steps : [
           ...(card.data?.steps as Step[] | undefined ?? []), ...Object.values(card.data?.options as Record<string, Step[]> | undefined ?? {}).flat()];
         for (const step of steps) {
           const op = entry.ops().ops.find((one) => one.name === step.op);
-          const reason = op?.signers ? `${op.name} 指定了签名人，不能凭原话作答` : op?.consent?.(step.args as never);
-          if (reason) { refuse?.(`${reason}，请机主在卡上处理`); return; }
+          if (op?.signers) { refuse?.(`${op.name} 指定了签名人，不能凭原话作答，请机主在卡上处理`); return; }
         }
         consentNotice(message, answer, members.get(answer.relayedBy ?? '')?.name ?? answer.relayedBy ?? '成员');
       }

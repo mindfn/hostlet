@@ -639,12 +639,6 @@ export function configPlugin(home: Home): Plugin {
         name: 'host.config_set', about: '批量修改一个配置组里的系统可见配置项，保存后立即生效；成员调用需要人批准。',
         input: object({ scope: { type: 'string' }, updates: { type: 'object', additionalProperties: true } }, ['scope', 'updates']),
         http: ['PUT', '/api/config'], agent: 'approve', loosen: 'owner',
-        // Approval rules and other owner-only settings decide who may approve what: they need the owner's own click.
-        consent({ scope, updates }) {
-          const group = declarationOf(scope);
-          const locked = Object.keys(updates ?? {}).filter((key) => group?.fields.find((field) => field.key === key)?.ownerOnly);
-          return locked.length ? `${locked.join('、')} 只能由机主在卡上确认` : undefined;
-        },
         fillField({ scope }, keys) {
           const group = declarationOf(scope);
           if (!group || keys.length !== 2 || keys[0] !== 'updates') return;

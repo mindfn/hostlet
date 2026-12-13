@@ -18,7 +18,7 @@ const pendingAsk = (part: Part): part is CardPart => part.type === 'card' && par
 const closedAsk = (part: Part): Part => pendingAsk(part)
   ? { ...part, state: 'closed', rev: part.rev + 1, note: '这一轮结束了' }
   : part;
-const done = (result: CardResult) => `${result.unconfirmed ? '执行结果待确认' : result.pending ? '已批准，等待执行' : result.ok ? '已完成' : '失败'}${result.text ? `：${result.text}` : ''}`;
+const done = (result: CardResult) => `${result.unconfirmed ? '执行结果待确认' : result.ok ? '已完成' : '失败'}${result.text ? `：${result.text}` : ''}`;
 const whenWords: Record<SignField['when'], string> = { approve: '赞成时', reject: '反对时', always: '每票' };
 const under = (text: string) => text.split('\n').map((line) => `   ${line}`).join('\n');
 
@@ -583,10 +583,10 @@ const cardsPlugin: Plugin = {
           // that recipient may answer it, is the answer's own check.
           const words = messages.get(on);
           const asked = cards.get(id);
-          if (!words || words.deletedAt) throw new HttpError(404, '没有这条消息');
-          if (!asked) throw new HttpError(404, '没有这张卡');
+          if (!words || words.deletedAt || !visibleTo(words.visibility, member.id)) throw new HttpError(404, '没有这条消息');
+          if (!asked || !visibleTo(asked.visibility, member.id)) throw new HttpError(404, '没有这张卡');
           if (words.replyTo !== id) throw new HttpError(409, '这条消息不是直接回复这张卡的');
-          const speaker = words.from.kind === 'member' && members.ownerAliases().includes(words.from.id) ? OWNER_ID : words.from.id;
+          const speaker = words.from.kind === 'member' && members.ownerAliases().includes(words.from.id) && members.get(words.from.id)?.enabled ? OWNER_ID : words.from.id;
           if (!(cardOf(asked)?.to ?? asked.to).includes(speaker)) throw new HttpError(403, '这条消息不是这张卡的收件人说的');
           return cards.answer(id, speaker, { ...answer, consent: { evidence: on, relayedBy: member.id } });
         }

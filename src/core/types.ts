@@ -143,8 +143,7 @@ export interface AskOption {
 }
 
 /** Whether something was done, and what is to be said about it. `unconfirmed`: it may or may not have been done. */
-/** `pending`: accepted, and finishing later (a task waiting for its time); the result replaces it when it is known. */
-const cardResultSchema = object({ ok: booleanValue, text: stringValue, unconfirmed: booleanValue, pending: booleanValue }, ['ok']);
+const cardResultSchema = object({ ok: booleanValue, text: stringValue, unconfirmed: booleanValue }, ['ok']);
 export type CardResult = FromSchema<typeof cardResultSchema>;
 
 /** An unfilled operation argument requested by a member, then described by the target declaration. */

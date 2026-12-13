@@ -69,8 +69,6 @@ export interface Caller {
   replyTo?: string | null;
   /** The person who approved this step. Set by the approval handler. */
   approved?: string;
-  /** The source card of the approved step, when it came from an approval card. */
-  approvalCard?: string;
   /** The affected topics the approver was shown, when the operation declares a dynamic scope. */
   approvedTargets?: readonly string[];
   /**
@@ -141,11 +139,6 @@ export interface Op<I extends Schema = Schema> extends RouteLimits {
    * Unlike `grant`, `bind` does not require a `key` on `free` overrides: standing exemptions still cover the operation.
    */
   bind?(args: OpInput<I>): string | undefined;
-  /**
-   * Why this call cannot be approved from the owner's own words and needs the card itself (it changes who may
-   * approve what). `undefined`: the owner's words may approve it like a click would.
-   */
-  consent?(args: OpInput<I>): string | undefined;
   /**
    * What a standing permission for this call covers: a key built from the arguments and the current state that
    * changes how it runs (the action, the installed package, the code it would load). `undefined`: this call cannot be
