@@ -2,7 +2,8 @@
 // console from hostlet://app through that socket, and opens external links in its own browser window when the owner
 // chose the built-in browser. Only Electron's standard APIs; nothing of the host is imported here.
 import { app, BaseWindow, BrowserWindow, dialog, ipcMain, Menu, nativeImage, protocol, session, shell, Tray, WebContentsView } from 'electron';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, rmSync, statSync } from 'node:fs';
 import { request } from 'node:http';
 import { connect } from 'node:net';
@@ -28,6 +29,9 @@ if (SMOKE && process.env.HOSTLET_DESKTOP_DATA) app.setPath('userData', process.e
 if (!app.requestSingleInstanceLock()) app.quit();
 
 let socket = '';
+/** A new key each start: every request to the host over its socket carries it (required on Windows, see below). */
+const KEY = randomBytes(32).toString('base64url');
+const WINDOWS = process.platform === 'win32';
 let host;
 let quitting = false;
 let mainWindow;
@@ -41,6 +45,9 @@ let tray;
 /** One private directory for the socket (the host refuses anything else). A socket left there by a run that did not
  * stop is cleared only when nothing answers on it; one that answers is a host still running, and stays. */
 async function prepareSocket() {
+  // Windows: a named pipe with a name nobody can guess. Node cannot close a pipe to other machines or set its access,
+  // so the host also requires the key, which only this process and what it starts know.
+  if (WINDOWS) return `\\\\.\\pipe\\hostlet-${randomBytes(16).toString('hex')}`;
   const dir = join(app.getPath('userData'), 'run');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
@@ -62,7 +69,7 @@ function answers(path) {
 }
 
 function startHost() {
-  const env = { ...process.env, HOSTLET_LISTEN: socket };
+  const env = { ...process.env, HOSTLET_LISTEN: socket, HOSTLET_LISTEN_KEY: KEY };
   // The shell keeps its own home (<userData>/home): ~/.hostlet may already be served by a host started from a terminal,
   // and the host does not refuse a second one on the same home yet (plan_mxgahqepa74ff68e). HOSTLET_HOME overrides it.
   if (!env.HOSTLET_HOME) env.HOSTLET_HOME = join(app.getPath('userData'), 'home');
@@ -109,6 +116,7 @@ async function forward(req) {
   if (url.host !== 'app') return new Response('not found', { status: 404 });
   const headers = Object.fromEntries(req.headers);
   headers.host = 'app';
+  headers['x-hostlet-key'] = KEY;
   // A request to a custom scheme carries no Origin, whoever sent it: a page in a preview frame could post to the host
   // as if it were the console. Electron says which origin issued it; the host keeps taking changes only from its own.
   delete headers.origin;
@@ -260,7 +268,12 @@ app.on('before-quit', (event) => {
   const running = host;
   const force = setTimeout(() => running.kill('SIGKILL'), 15_000);
   running.once('exit', () => { clearTimeout(force); app.quit(); });
-  running.kill('SIGTERM');
+  // Windows has no signal a Node process can catch, and ending bin/hostlet.js would leave the host it keeps running:
+  // end the whole tree (the host, its members' clients). SQLite keeps what was committed.
+  if (WINDOWS) {
+    try { execFileSync('taskkill', ['/pid', String(running.pid), '/T', '/F'], { stdio: 'ignore' }); }
+    catch { running.kill(); }
+  } else running.kill('SIGTERM');
 });
 // A smoke run reports through its exit code, once the host is gone.
 app.on('will-quit', () => { if (SMOKE) app.exit(process.exitCode ?? 0); });
@@ -314,17 +327,28 @@ async function smoke() {
   // The post from the other origin reached the host with that origin, and the host refused it.
   result.crossOrigin = forwarded.filter((one) => one.path === '/api/topics' && one.method === 'POST');
   // The host (bin/hostlet.js and the host it keeps) listens on no TCP port.
-  const { execFileSync } = await import('node:child_process');
   const run = (command, args) => { try { return execFileSync(command, args, { encoding: 'utf8' }).trim(); } catch { return ''; } };
-  const pids = [String(host.pid), ...run('pgrep', ['-P', String(host.pid)]).split('\n').filter(Boolean)];
+  const powershell = (script) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script]);
+  const children = WINDOWS
+    ? powershell(`(Get-CimInstance Win32_Process -Filter "ParentProcessId=${host.pid}").ProcessId`)
+    : run('pgrep', ['-P', String(host.pid)]);
+  const pids = [String(host.pid), ...children.split(/\r?\n/).map((one) => one.trim()).filter(Boolean)];
   result.hostProcesses = pids.length;
-  result.tcpListening = run('lsof', ['-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', pids.join(',')]);
+  result.tcpListening = WINDOWS
+    ? powershell(`Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { @(${pids.join(',')}) -contains $_.OwningProcess } | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort)" }`)
+    : run('lsof', ['-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', pids.join(',')]);
+  // The host refuses a request over its socket without the key.
+  result.withoutKey = await new Promise((resolve) => {
+    const req = request({ socketPath: socket, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
+    req.once('error', () => resolve('error'));
+    req.end();
+  });
   other.close();
   console.log(`[desktop] smoke ${JSON.stringify(result)}`);
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
-    && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.tcpListening === '';
+    && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.tcpListening === '' && result.withoutKey === 403;
   process.exitCode = ok ? 0 : 1;
   app.quit();
 }

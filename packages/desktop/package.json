@@ -10,7 +10,9 @@
     "start": "electron .",
     "smoke": "HOSTLET_DESKTOP_SMOKE=1 electron .",
     "stage": "node scripts/stage.mjs",
-    "dist": "electron-builder --mac dmg --arm64 --x64 -c.extraMetadata.version=$(cat stage/version)"
+    "stage:win": "node scripts/stage.mjs --win",
+    "dist": "node scripts/dist.mjs",
+    "dist:win": "node scripts/dist.mjs --win"
   },
   "devDependencies": {
     "electron": "45.6.2",
@@ -42,6 +44,17 @@
     "afterPack": "scripts/after-pack.cjs",
     "extraMetadata": {
       "productName": "Hostlet"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false
     }
   }
 }

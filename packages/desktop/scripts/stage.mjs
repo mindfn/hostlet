@@ -1,25 +1,32 @@
 // Stages what the packaged app carries next to the shell: the hostlet npm package with its production dependencies
-// (resources/hostlet) and Node 24 for each architecture (resources/node). Usage:
-//   node scripts/stage.mjs [hostlet.tgz]     a tarball from `npm pack` of the repository (packed here when omitted)
-// The Node version is pinned below and every download is checked against the release's SHASUMS256.txt.
+// (resources/hostlet) and Node 24 (resources/node), for each architecture of one system. Usage:
+//   node scripts/stage.mjs [--win] [hostlet.tgz]
+// macOS (default): arm64 and x64. Windows (--win): x64. The tarball comes from `npm pack` of the repository (packed
+// here when omitted). The Node version is pinned below and every download is checked against its SHASUMS256.txt.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+const args = process.argv.slice(2);
+const windows = args.includes('--win');
+const platform = windows ? 'win32' : 'darwin';
 const NODE_VERSION = process.env.HOSTLET_DESKTOP_NODE_VERSION ?? 'v24.15.0';
-const ARCHES = (process.env.HOSTLET_DESKTOP_ARCHES ?? 'arm64,x64').split(',');
+const ARCHES = (process.env.HOSTLET_DESKTOP_ARCHES ?? (windows ? 'x64' : 'arm64,x64')).split(',');
 const here = fileURLToPath(new URL('..', import.meta.url));
 const repo = resolve(here, '..', '..');
 const stage = join(here, 'stage');
-const run = (command, args, cwd) => execFileSync(command, args, { cwd, stdio: 'inherit' });
+// npm is npm.cmd on Windows; tar is the system's bsdtar there (it also reads zip).
+const run = (command, commandArgs, cwd) => execFileSync(command, commandArgs, { cwd, stdio: 'inherit', shell: process.platform === 'win32' && command === 'npm' });
+const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
 
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 
 // hostlet: exactly what `npm i -g hostlet` installs, from the same tarball.
-let tarball = process.argv[2] && resolve(process.argv[2]);
+let tarball = args.find((one) => !one.startsWith('--'));
+tarball &&= resolve(tarball);
 if (!tarball) {
   run('npm', ['pack', '--pack-destination', stage], repo);
   tarball = join(stage, readdirSync(stage).find((name) => /^hostlet-.*\.tgz$/.test(name)));
@@ -28,10 +35,10 @@ if (!tarball) {
 // One install per architecture: some optional dependencies are native (node-pty, pdf.js's canvas).
 let unpacked;
 for (const arch of ARCHES) {
-  const installed = join(stage, `hostlet-darwin-${arch}`);
+  const installed = join(stage, `hostlet-${platform}-${arch}`);
   mkdirSync(installed);
   writeFileSync(join(installed, 'package.json'), '{ "private": true }\n');
-  run('npm', ['install', tarball, '--omit=dev', '--os=darwin', `--cpu=${arch}`, '--no-audit', '--no-fund', '--no-package-lock',
+  run('npm', ['install', tarball, '--omit=dev', `--os=${platform}`, `--cpu=${arch}`, '--no-audit', '--no-fund', '--no-package-lock',
     '--registry=https://registry.npmjs.org'], installed);
   unpacked = join(installed, 'node_modules', 'hostlet');
 }
@@ -43,7 +50,7 @@ mkdirSync(downloads);
 const base = `https://nodejs.org/dist/${NODE_VERSION}`;
 const sums = await (await fetch(`${base}/SHASUMS256.txt`)).text();
 for (const arch of ARCHES) {
-  const name = `node-${NODE_VERSION}-darwin-${arch}.tar.gz`;
+  const name = windows ? `node-${NODE_VERSION}-win-${arch}.zip` : `node-${NODE_VERSION}-darwin-${arch}.tar.gz`;
   const expected = sums.split('\n').find((line) => line.endsWith(`  ${name}`))?.split(' ')[0];
   if (!expected) throw new Error(`${name} is not in ${base}/SHASUMS256.txt`);
   const response = await fetch(`${base}/${name}`);
@@ -54,13 +61,14 @@ for (const arch of ARCHES) {
   const archive = join(downloads, name);
   writeFileSync(archive, data);
   const extracted = mkdtempSync(join(downloads, 'x-'));
-  run('tar', ['-xzf', archive, '-C', extracted, '--strip-components=1']);
-  const target = join(stage, `node-darwin-${arch}`);
-  mkdirSync(join(target, 'bin'), { recursive: true });
-  cpSync(join(extracted, 'bin', 'node'), join(target, 'bin', 'node'));
+  run(tar, ['-xf', archive, '-C', extracted, '--strip-components=1']);
+  const target = join(stage, `node-${platform}-${arch}`);
+  const binary = windows ? 'node.exe' : join('bin', 'node');
+  mkdirSync(join(target, windows ? '' : 'bin'), { recursive: true });
+  cpSync(join(extracted, binary), join(target, binary));
   cpSync(join(extracted, 'LICENSE'), join(target, 'LICENSE'));
 }
 rmSync(downloads, { recursive: true, force: true });
 if (!existsSync(join(unpacked, 'bin', 'hostlet.js'))) throw new Error('the staged package has no bin/hostlet.js');
 writeFileSync(join(stage, 'version'), version);
-console.log(`staged hostlet ${version} with Node ${NODE_VERSION} for ${ARCHES.join(', ')}`);
+console.log(`staged hostlet ${version} with Node ${NODE_VERSION} for ${platform} ${ARCHES.join(', ')}`);

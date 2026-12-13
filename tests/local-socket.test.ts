@@ -153,3 +153,51 @@ test('the stdio bridge answers every request and flushes large answers before it
   assert.match(byId.get(2)?.error?.message ?? '', /empty answer/);
   assert.equal(byId.get(3)?.result?.big.length, big.length);
 });
+
+test('with a listen key, every request over the socket carries it; Windows takes only a keyed named pipe', async (suite) => {
+  const saved = { listen: process.env.HOSTLET_LISTEN, key: process.env.HOSTLET_LISTEN_KEY };
+  suite.after(() => {
+    for (const [name, value] of [['HOSTLET_LISTEN', saved.listen], ['HOSTLET_LISTEN_KEY', saved.key]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  });
+  const windows = process.platform === 'win32';
+  const socket = windows ? `\\\\.\\pipe\\hostlet-test-${process.pid}-${Date.now()}` : socketIn(testDirectory('sock-'));
+  if (windows) {
+    // A named pipe without a key, or anything but a named pipe, is refused.
+    process.env.HOSTLET_LISTEN = socket;
+    delete process.env.HOSTLET_LISTEN_KEY;
+    await assert.rejects(testHost(), /HOSTLET_LISTEN_KEY/);
+    process.env.HOSTLET_LISTEN = join(testDirectory('sock-'), 'h.sock');
+    process.env.HOSTLET_LISTEN_KEY = 'k';
+    await assert.rejects(testHost(), /named pipe/);
+  }
+  const key = 'k'.repeat(43);
+  process.env.HOSTLET_LISTEN = socket;
+  process.env.HOSTLET_LISTEN_KEY = key;
+  const t = await testHost();
+  suite.after(() => t.close().catch(() => {}));
+  // Read once and not passed on to what the host starts.
+  assert.equal(process.env.HOSTLET_LISTEN_KEY, undefined);
+
+  assert.equal((await overSocket(socket, 'GET', '/')).status, 403);
+  assert.equal((await overSocket(socket, 'GET', '/', { 'x-hostlet-key': 'k'.repeat(42) + 'x' })).status, 403);
+  assert.equal((await overSocket(socket, 'GET', '/', { 'x-hostlet-key': key })).status, 200);
+  const made = await overSocket(socket, 'POST', '/api/topics', { 'x-hostlet-key': key, origin: 'hostlet://app' }, JSON.stringify({ title: 'keyed' }));
+  assert.equal(made.status, 200, made.text);
+
+  // Members' bridge and the owner's probe carry the key too.
+  const topic = t.topics.create({ title: 'Keyed tools' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId: topic.id, member: ann })).flat() as McpServer[];
+  const hostlet = servers.find((one) => one.name === 'hostlet')!;
+  assert.equal(hostlet.env?.HOSTLET_LISTEN_KEY, key);
+  const bridge = spawn(hostlet.command!, hostlet.args!, { env: { ...process.env, ...hostlet.env }, stdio: ['pipe', 'pipe', 'inherit'] });
+  suite.after(() => { bridge.kill(); });
+  const answers = createInterface({ input: bridge.stdout! })[Symbol.asyncIterator]();
+  bridge.stdin!.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
+  const list = JSON.parse(String((await answers.next()).value)) as { result?: { tools?: unknown[] } };
+  assert.ok((list.result?.tools?.length ?? 0) > 0);
+  bridge.stdin!.end();
+  assert.ok((await t.host.runtime.get('tools').probe('hostlet')).length > 0);
+});

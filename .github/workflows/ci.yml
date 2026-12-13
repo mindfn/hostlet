@@ -108,3 +108,48 @@ jobs:
           name: hostlet-desktop-mac
           path: packages/desktop/dist/*.dmg
           if-no-files-found: error
+
+  # The Windows desktop app: the same tarball installed for x64 with Node 24, an NSIS installer (unsigned). The
+  # unpacked app is opened hidden and checked end to end (named pipe with its key, no TCP listener) before it is kept.
+  desktop-windows:
+    needs: pack
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: packages/desktop
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: packages/desktop/package-lock.json
+      - uses: actions/download-artifact@v8
+        with:
+          name: hostlet-package
+          path: artifacts
+      - run: npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+      - name: Stage the host and Node 24
+        run: npm run stage:win -- "$env:GITHUB_WORKSPACE\artifacts\hostlet.tgz"
+      - name: Build the installer
+        run: npm run dist:win
+      - name: Open the app hidden and check it end to end
+        run: |
+          $data = Join-Path $env:RUNNER_TEMP 'hostlet-desktop'
+          $env:HOSTLET_DESKTOP_SMOKE = '1'
+          $env:HOSTLET_DESKTOP_DATA = $data
+          $out = Join-Path $env:RUNNER_TEMP 'smoke.out'
+          $err = Join-Path $env:RUNNER_TEMP 'smoke.err'
+          $app = Start-Process -FilePath 'dist\win-unpacked\Hostlet.exe' -PassThru -NoNewWindow `
+            -RedirectStandardOutput $out -RedirectStandardError $err
+          if (-not $app.WaitForExit(300000)) { $app.Kill($true); Get-Content $out, $err; throw 'the smoke check did not finish' }
+          Get-Content $out, $err
+          if ($app.ExitCode -ne 0) { throw "the smoke check failed ($($app.ExitCode))" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hostlet-desktop-windows
+          path: packages/desktop/dist/*.exe
+          if-no-files-found: error

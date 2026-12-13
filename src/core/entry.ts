@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { chmodSync, createReadStream, existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { isIP } from 'node:net';
@@ -296,6 +297,8 @@ export interface Entry {
   readonly url: string;
   /** The local socket (Unix domain socket or Windows named pipe) the host listens on instead of a TCP port, if any. */
   readonly socket?: string;
+  /** The key every request over the socket carries (HOSTLET_LISTEN_KEY), for the host's own clients of it. */
+  readonly socketKey?: string;
 }
 
 type StaticTarget = { dir: string; path: string; append?: (file: string, mime: string) => string | undefined };
@@ -395,8 +398,19 @@ export function entryPlugin(home: Home): Plugin {
       const port = Number(process.env.HOSTLET_PORT ?? home.env.HOSTLET_PORT ?? 4170);
       // A desktop shell starts the host on a local socket: no TCP port at all, so no browser can reach it.
       const socket = (process.env.HOSTLET_LISTEN ?? home.env.HOSTLET_LISTEN) || undefined;
-      if (socket) checkSocketPath(socket);
+      // Who started the host on a socket may also name a key every request over it has to carry (the desktop shell does,
+      // and Windows requires it: a named pipe cannot be closed to other machines from Node, and its default access lets
+      // this user's network logons in). The key is read once and not passed on to what the host starts.
+      const key = socket ? process.env.HOSTLET_LISTEN_KEY || undefined : undefined;
+      delete process.env.HOSTLET_LISTEN_KEY;
+      if (socket) checkSocketPath(socket, !!key);
       else if (host !== requested) log('entry', 'Only loopback listeners are supported, using 127.0.0.1');
+      const keyBytes = key ? Buffer.from(key) : undefined;
+      const carriesKey = (value: string | string[] | undefined) => {
+        if (!keyBytes) return true;
+        const given = Buffer.from(typeof value === 'string' ? value : '');
+        return given.length === keyBytes.length && timingSafeEqual(given, keyBytes);
+      };
 
       const match = (method: string, path: string) => {
         const segments = path.split('/').filter(Boolean);
@@ -485,6 +499,7 @@ export function entryPlugin(home: Home): Plugin {
       server = createServer((raw, res) => {
         const expected = local.get(raw.headers.host?.toLowerCase() ?? '');
         if (!expected) return refuse(res, '只收本机控制台地址');
+        if (!carriesKey(raw.headers[LISTEN_KEY_HEADER])) return refuse(res, '经本机 socket 的请求要带启动时给的连接密钥');
         if (!socket) {
           const peer = raw.socket.remoteAddress?.replace(/^::ffff:/, '') ?? '';
           if (!(peer === '::1' || (isIP(peer) === 4 && peer.startsWith('127.'))) ||
@@ -518,7 +533,7 @@ export function entryPlugin(home: Home): Plugin {
       if (socket) {
         // Requests over the socket name the host `app`, as the shell's `hostlet://app` pages do.
         url = SOCKET_ORIGIN;
-        try { chmodSync(socket, 0o600); }
+        try { if (process.platform !== 'win32') chmodSync(socket, 0o600); }
         catch (error) {
           await new Promise<void>((resolve) => server!.close(() => resolve()));
           throw error;
@@ -867,6 +882,7 @@ export function entryPlugin(home: Home): Plugin {
         dispatch: (raw, res) => serve(raw, res, true),
         url,
         ...(socket ? { socket } : {}),
+        ...(key ? { socketKey: key } : {}),
         route,
         group(name, about) {
           if (groups.has(name)) throw new Error(`group already declared: ${name}`);
@@ -990,14 +1006,20 @@ const MAX_BODY = 100 * 1024 * 1024;
 /** How the host is named over a local socket: the Host header, and the origin of the shell's pages. */
 export const SOCKET_HOST = 'app';
 export const SOCKET_ORIGIN = 'hostlet://app';
+/** The header that carries HOSTLET_LISTEN_KEY on every request over the socket, when the host was given one. */
+export const LISTEN_KEY_HEADER = 'x-hostlet-key';
 
 /**
  * A local socket is private only inside a private directory: it has to be an absolute path in a directory that is this
  * user's own and closed to everyone else (0700) before the socket exists. Windows named pipes are not supported yet:
  * their default access is not limited to this machine and user.
  */
-function checkSocketPath(path: string): void {
-  if (process.platform === 'win32') throw new Error('HOSTLET_LISTEN is not supported on Windows yet. / Windows 暂不支持 HOSTLET_LISTEN。');
+function checkSocketPath(path: string, keyed: boolean): void {
+  if (process.platform === 'win32') {
+    if (!/^\\\\[.?]\\pipe\\[^\\]+$/i.test(path)) throw new Error(`HOSTLET_LISTEN must be a named pipe (\\\\.\\pipe\\<name>) on Windows: ${path} / Windows 上 HOSTLET_LISTEN 必须是命名管道。`);
+    if (!keyed) throw new Error('HOSTLET_LISTEN on Windows needs HOSTLET_LISTEN_KEY. / Windows 上使用 HOSTLET_LISTEN 必须同时给 HOSTLET_LISTEN_KEY。');
+    return;
+  }
   if (!isAbsolute(path)) throw new Error(`HOSTLET_LISTEN must be an absolute path: ${path} / HOSTLET_LISTEN 必须是绝对路径。`);
   const dir = dirname(path);
   const info = existsSync(dir) ? statSync(dir) : undefined;

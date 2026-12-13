@@ -3,7 +3,10 @@
 The Hostlet desktop shell (Electron). It is not part of the `hostlet` npm package and adds nothing to it.
 
 - **No TCP port.** The shell starts the host with `HOSTLET_LISTEN` on a socket in its own `0700` directory
-  (`<userData>/run/host.sock`); no browser can reach it. Members reach the host's tools through the stdio bridge
+  (`<userData>/run/host.sock`) on macOS, or on a named pipe with a random name (`\\.\pipe\hostlet-<random>`) on
+  Windows; no browser can reach it. Each start the shell also gives the host a new key (`HOSTLET_LISTEN_KEY`) that every
+  request over the socket has to carry: Node cannot close a named pipe to other machines or set its access, so on Windows
+  the key is what keeps everyone else out. Members reach the host's tools through the stdio bridge
   `bin/hostlet-mcp.js`, which the host hands out on its own.
 - **The console** is `hostlet://app/`, forwarded by the shell to the socket (server-sent events included). A request
   to a custom scheme carries no `Origin`, so the shell sets it from Electron's `request.initiatorOrigin` (the origin that
@@ -29,24 +32,30 @@ npm start          # its own home under the app's data directory unless HOSTLET_
 npm run smoke      # hidden end-to-end check; exit code 0 when everything works
 ```
 
-From source the host runs on the `node` that ran `npm start` (Node 24; `HOSTLET_NODE` overrides it). Windows is not
-supported yet: the host refuses a named pipe until its access is limited to this machine and user.
+From source the host runs on the `node` that ran `npm start` (Node 24; `HOSTLET_NODE` overrides it).
 
 For a smoke run that leaves nothing behind, point both places at a temporary directory:
 `HOSTLET_DESKTOP_DATA=$tmp HOSTLET_HOME=$tmp/home npm run smoke`.
 
-## macOS disk images
+## Installers
 
 ```sh
 npm run stage [-- <hostlet.tgz>]   # the hostlet package (packed from the repository when omitted) installed for each
                                    # architecture, and Node 24 for each, checked against nodejs.org's SHASUMS256.txt
 npm run dist                       # dist/Hostlet-<version>-arm64.dmg and dist/Hostlet-<version>-x64.dmg
+npm run stage:win [-- <hostlet.tgz>]   # the same for Windows x64
+npm run dist:win                   # dist/Hostlet-<version>-x64.exe (NSIS, installs for the current user)
 ```
+
+Windows installs are not code-signed: SmartScreen warns on first run (**More info → Run anyway**). Quitting stops the
+host and its members' clients at once (Windows has no signal a Node process can catch); SQLite keeps what was committed.
+The Windows installer is built and checked on CI's Windows runner (building it on macOS needs electron-builder's
+Windows tools from GitHub).
 
 The app carries `hostlet` installed as `npm i -g hostlet` lays it out (`Resources/hostlet`) and its own Node 24
 (`Resources/node`); electron-builder's `afterPack` copies both in, as it leaves `node_modules` out of extra resources.
-CI builds the images from the same tarball it tests and opens the Apple silicon app hidden to check it end to end;
-a version tag attaches them to the GitHub Release.
+CI builds the installers from the same tarball it tests and opens the Apple silicon and the Windows app hidden to check
+them end to end; a version tag attaches them to the GitHub Release.
 
 The app is ad-hoc signed, not notarized. The first time it is opened, macOS refuses it: open it once, then go to
 **System Settings → Privacy & Security** and choose **Open Anyway** (on macOS 14 and earlier, right-click the app →

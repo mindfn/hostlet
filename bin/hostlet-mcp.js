@@ -8,6 +8,8 @@ import { createInterface } from 'node:readline';
 const server = process.argv[2];
 const socketPath = process.env.HOSTLET_LISTEN;
 const token = process.env.HOSTLET_MCP_TOKEN;
+// The key the host was started with, when it has one (always on Windows): every request over its socket carries it.
+const key = process.env.HOSTLET_LISTEN_KEY;
 if (!server || !socketPath || !token) {
   console.error('Usage: HOSTLET_LISTEN=<socket> HOSTLET_MCP_TOKEN=<token> hostlet-mcp <server>');
   process.exit(2);
@@ -17,7 +19,7 @@ const post = (body) => new Promise((resolve, reject) => {
   const req = request({
     socketPath, method: 'POST', path: `/mcp/${encodeURIComponent(server)}`,
     headers: {
-      host: 'app', authorization: `Bearer ${token}`, 'content-type': 'application/json',
+      host: 'app', ...(key ? { 'x-hostlet-key': key } : {}), authorization: `Bearer ${token}`, 'content-type': 'application/json',
       accept: 'application/json, text/event-stream', 'content-length': Buffer.byteLength(body),
     },
   }, (res) => {

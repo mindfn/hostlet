@@ -1,6 +1,6 @@
 name: Release
 # A version tag (or a manual run) tests the package on three systems, creates the GitHub Release from that
-# tarball (with the macOS desktop images CI built from it), then publishes the same tarball to npm through trusted publishing (OIDC, no token).
+# tarball (with the macOS and Windows desktop installers CI built from it), then publishes the same tarball to npm through trusted publishing (OIDC, no token).
 # If npm publishing failed, re-run the npm job, or run this workflow with npm_retry_run set to the id of that
 # Release run: it publishes the tarball that run verified, provided it still matches its Release asset.
 run-name: ${{ inputs.npm_retry_run && format('npm retry of {0}', inputs.npm_retry_run) || '' }}
@@ -49,6 +49,10 @@ jobs:
         with:
           name: hostlet-desktop-mac
           path: artifacts
+      - uses: actions/download-artifact@v8
+        with:
+          name: hostlet-desktop-windows
+          path: artifacts
       - name: Publish the verified tarball and installers
         id: publish
         env:
@@ -65,7 +69,7 @@ jobs:
             exit 1
           fi
           gh release create "$tag" --target "$commit" --title "Hostlet $tag" --generate-notes \
-            artifacts/hostlet.tgz artifacts/*.dmg scripts/install.sh scripts/install.ps1
+            artifacts/hostlet.tgz artifacts/*.dmg artifacts/*.exe scripts/install.sh scripts/install.ps1
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
   # A Release created with GITHUB_TOKEN triggers no other workflow, so npm publishing follows in this run.

@@ -3,7 +3,7 @@ import { request } from 'node:http';
 import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, referenceMark, SOCKET_HOST,
+  address, ArgsError, check, HANDLED, HttpError, log, memberInput, object, operationErrorText, OWNER_ID, referenceMark, SOCKET_HOST, LISTEN_KEY_HEADER,
   findMentions, messageGist, requireTopic, withExcerpts, withFiles,
 } from 'hostlet/sdk';
 import type {
@@ -195,7 +195,7 @@ export function toolsPlugin(home: Home): Plugin {
             name: server,
             ...(entry.socket
               // A host on a local socket has no URL to give: the client starts the stdio bridge, which posts to the socket.
-              ? { command: process.execPath, args: [BRIDGE, server], env: { HOSTLET_LISTEN: entry.socket, HOSTLET_MCP_TOKEN: issued.token } }
+              ? { command: process.execPath, args: [BRIDGE, server], env: { HOSTLET_LISTEN: entry.socket, HOSTLET_MCP_TOKEN: issued.token, ...(entry.socketKey ? { HOSTLET_LISTEN_KEY: entry.socketKey } : {}) } }
               : { url: `${entry.url}/mcp/${server}`, headers: { Authorization: `Bearer ${issued.token}` } }),
             ...(eager === true || (Array.isArray(eager) && eager.length) ? { eager } : {}),
           };
@@ -539,7 +539,7 @@ export default toolsPlugin;
 const BRIDGE = fileURLToPath(new URL('../../../bin/hostlet-mcp.js', import.meta.url));
 
 /** Post one MCP message to the host's own `/mcp/<server>`, over TCP or the local socket it listens on. */
-async function postMcp(entry: { url: string; socket?: string }, server: string, token: string, body: string): Promise<{ status: number; text: string }> {
+async function postMcp(entry: { url: string; socket?: string; socketKey?: string }, server: string, token: string, body: string): Promise<{ status: number; text: string }> {
   const path = `/mcp/${encodeURIComponent(server)}`;
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${token}` };
   if (!entry.socket) {
@@ -549,7 +549,7 @@ async function postMcp(entry: { url: string; socket?: string }, server: string, 
   return new Promise((resolve, reject) => {
     const req = request({
       socketPath: entry.socket, path, method: 'POST', timeout: 10_000,
-      headers: { ...headers, host: SOCKET_HOST, 'content-length': Buffer.byteLength(body) },
+      headers: { ...headers, host: SOCKET_HOST, ...(entry.socketKey ? { [LISTEN_KEY_HEADER]: entry.socketKey } : {}), 'content-length': Buffer.byteLength(body) },
     }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (chunk: Buffer) => chunks.push(chunk));
