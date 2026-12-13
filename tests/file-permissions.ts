@@ -57,6 +57,22 @@ export function assertPrivateFile(path: string): void {
   assertPrivateAccess(path, false);
 }
 
+// The first Windows ACL write can set SE_DACL_AUTO_INHERITED. Seed a distinct explicit
+// rule before taking the snapshot, so restoring only the parent's rules cannot pass.
+export function setCustomDirectoryAccess(path: string): void {
+  execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference = 'Stop'
+$path = $env:HOSTLET_TEST_PRIVATE_FILE
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = [System.IO.Directory]::GetAccessControl($path, [System.Security.AccessControl.AccessControlSections]::Access)
+$acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($user,
+  [System.Security.AccessControl.FileSystemRights]::ReadAttributes, [System.Security.AccessControl.AccessControlType]::Allow))
+[System.IO.Directory]::SetAccessControl($path, $acl)
+`], {
+    env: { ...process.env, HOSTLET_TEST_PRIVATE_FILE: path }, windowsHide: true, timeout: 10_000,
+  });
+}
+
 export function directoryPermissions(path: string): string | number {
   if (process.platform !== 'win32') return statSync(path).mode & 0o777;
   const result = readWindowsAccess(path, true).sddl;

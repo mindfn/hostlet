@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import type { ConfigField } from '../src/core/config-schema.ts';
 import type { Member, QuotaWindow } from '../src/core/types.ts';
 import { openLoginLink } from '../src/plugins/keys/login-link.ts';
-import { assertPrivateDirectory, directoryPermissions } from './file-permissions.ts';
+import { assertPrivateDirectory, directoryPermissions, setCustomDirectoryAccess } from './file-permissions.ts';
 import { mention, plainFetch, testHost, until } from './helpers.ts';
 import { acpHooksAdapterPlugin } from './fixtures/acp-hooks-adapter.ts';
 
@@ -299,6 +299,7 @@ test('an account whose client cannot initialize its directory is not reported cr
   t.after(h.instances.registerAdapter('bad-init', {
     ...echo, account: {
       env: (dir) => {
+        assertPrivateDirectory(dir);
         initialized.push(dir);
         writeFileSync(join(dir, 'partial'), 'incomplete');
         throw new Error('cannot create the private database');
@@ -315,7 +316,8 @@ test('an account whose client cannot initialize its directory is not reported cr
   // A directory the owner picked is kept, empty, with its original permissions; only a directory this call created is removed.
   const chosen = realpathSync(mkdtempSync(join(tmpdir(), 'hostlet-init-fail-')));
   t.after(() => rmSync(chosen, { recursive: true, force: true }));
-  if (process.platform !== 'win32') chmodSync(chosen, 0o750);
+  if (process.platform === 'win32') setCustomDirectoryAccess(chosen);
+  else chmodSync(chosen, 0o750);
   const before = directoryPermissions(chosen);
   const inode = statSync(chosen, { bigint: true }).ino;
   await assert.rejects(entry.invoke('keys.account_add', { adapter: 'bad-init', name: 'Bad again', dir: chosen }), /初始化失败/);
