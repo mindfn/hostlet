@@ -121,8 +121,9 @@ export default function (ui) {
     let said = '';
     if (a && a.via === 'quorum') {
       said = ui.t(a.approved ? 'quorumApproved' : 'quorumRejected');
-    } else if (a && a.via === 'consent') {
-      said = ui.t('consentApproved', nameOf(a.by), a.relayedBy ? nameOf(a.relayedBy) : '');
+    } else if (a && a.via === 'consent' && approval) {
+      said = ui.t(a.approved ? 'consentApproved' : 'consentRejected', nameOf(a.by), a.relayedBy ? nameOf(a.relayedBy) : '')
+        + (a.approved && approvedOption ? ' · ' + approvedOption.label : '');
     } else if (a && decision) {
       const decisionText = ui.t(decision === 'approved' ? 'approved' : 'rejected');
       said = nameOf(a.by, permission) + decisionText
@@ -134,7 +135,8 @@ export default function (ui) {
         const label = options.find((x) => x.id === id)?.label ?? id;
         return ui.lang() === 'en' ? '"' + label + '"' : '「' + label + '」';
       }).join(list);
-      said = nameOf(a.by, permission) + (labels ? ui.t('picked') + labels : ui.t('answered'));
+      said = nameOf(a.by, permission) + (labels ? ui.t('picked') + labels : ui.t('answered'))
+        + (a.via === 'consent' ? ui.t('consentRelayed', a.relayedBy ? nameOf(a.relayedBy) : '') : '');
     }
     const canWrite = mine && (approval || c.other !== false);
     const q = c.quorum;

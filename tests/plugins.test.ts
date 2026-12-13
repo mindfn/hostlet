@@ -2295,7 +2295,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
       'owner.name', 'owner.handle',
       'storage.cacheIdleDays', 'storage.logKeepDays',
       'host.lang',
-      'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire', 'approval.consentWindow',
+      'approval.rules', 'approval.signMembers', 'approval.quiet', 'approval.cooldown', 'approval.expire',
     ]);
     const settingsFields = configRes.groups.find((group) => group.scope === 'settings')!.fields as {
       key: string; default?: unknown; minimum?: number; maximum?: number; integer?: boolean;

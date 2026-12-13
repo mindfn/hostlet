@@ -75,7 +75,7 @@ export function cardText(card: Card, name: (memberId: string) => string): string
   if (card.answer) {
     const { via, by, relayedBy, evidence } = card.answer;
     lines.push(via === 'quorum' ? `成员会签：${card.answer.approved ? '通过' : '未通过'}`
-      : via === 'consent' ? `${name(by)}：已按原话批准（${relayedBy ? `${name(relayedBy)} 代办，` : ''}原话 ${evidence}）`
+      : via === 'consent' ? `${name(by)}：已按原话${answerText(card).replace(/^已同意/, '批准').replace(/^已拒绝/, '拒绝')}（${relayedBy ? `${name(relayedBy)} 代办，` : ''}原话 ${evidence}）`
       : `${name(by)}：${answerText(card)}`);
   }
   const outcome = card.outcome ?? (items.length === 1 ? items[0]?.result : undefined);
@@ -282,6 +282,7 @@ const cardsPlugin: Plugin = {
       }
       if (form) {
         if (answer.by !== OWNER_ID || answer.via === 'quorum') throw new HttpError(403, '补填须由机主本人提交');
+        if (answer.via === 'consent') throw new HttpError(409, '这张卡需要机主补填，不能凭原话作答，请机主在卡上处理');
         const filled: Record<string, string[]> = {};
         for (const item of items) {
           const values = inputs?.[item.id] ?? {};
@@ -300,7 +301,7 @@ const cardsPlugin: Plugin = {
           ...(form && { acceptInputs(owner, bind) {
             if (members.ownsSender(owner, message.from.id)) prepare = bind;
           } }),
-          ...(answer.via === 'quorum' ? { refuse: (reason: string) => { refused ??= reason; } } : {}),
+          ...(answer.via === 'quorum' || answer.via === 'consent' ? { refuse: (reason: string) => { refused ??= reason; } } : {}),
         });
         if (refused !== undefined) return { refused };
         if (form) {
@@ -425,14 +426,19 @@ const cardsPlugin: Plugin = {
         if (rev !== card.rev) throw new HttpError(409, changed(card));
         if (signer) {
           if (inputs) throw new HttpError(403, '补填须由机主本人提交');
+          if (consent) throw new HttpError(403, '签名须由成员本人投票，不能按原话代答');
           return sign(message, card, by, said, values, turnId);
         }
         if (values !== undefined) throw new Error('values 是成员签名时填的');
-        if (consent && (by !== OWNER_ID || inputs || said.remember)) throw new HttpError(403, '凭原话只能结算机主本人的批准，不能补填或以后都允许');
+        if (consent && (!person || inputs || said.remember)) throw new HttpError(403, '按原话作答只能答收件人本人的答复，不能补填或以后都允许');
         const via = consent ? { via: 'consent' as const, evidence: consent.evidence, relayedBy: consent.relayedBy } : card.quorum ? { via: 'owner' as const } : {};
         const answer: CardAnswer = { by, at: Date.now(), ...given(card, said), ...via };
         const result = settle(message, card, answer, ask, inputs);
-        if ('refused' in result) throw new Error('人的答复不能被拒收');
+        if ('refused' in result) {
+          // The owner's words relayed by a member may be refused where only the owner's own click will do.
+          if (consent) throw new HttpError(409, result.refused);
+          throw new Error('人的答复不能被拒收');
+        }
         return result;
       },
       awaitingOutcome: ({ from } = {}) => messages.withPart({ type: 'card', state: 'answered' }).filter((message) => {
@@ -561,15 +567,29 @@ const cardsPlugin: Plugin = {
     }));
     ctx.effect(entry.op({
       name: 'cards.answer',
-      about: '答一张卡；被邀请签名的成员用它签名，每人一票并写理由。rev 是卡上的版本。选项卡用 picked 传选项 id，text 传自己写的话。审批卡用 approved 传是否批准，批准有多个方案的卡须用 picked 传一个方案 id；卡上有 remember 时，机主批准可带 remember: true，表示以后都允许。权限确认还要带上卡上的 ask，id 是进行中的回复编号。答过的不能再答。',
+      about: '答一张卡；被邀请签名的成员用它签名，每人一票并写理由。rev 是卡上的版本。选项卡用 picked 传选项 id，text 传自己写的话。审批卡用 approved 传是否批准，批准有多个方案的卡须用 picked 传一个方案 id；卡的收件人（如机主）直接回复了这张卡时，带 on（那条回复的消息编号）按原话的意思代其作答：批准、拒绝、选方案或选项都行；先确认原话的意思，有歧义先追问；卡上有 remember 时，机主批准可带 remember: true，表示以后都允许。权限确认还要带上卡上的 ask，id 是进行中的回复编号。答过的不能再答。',
       input: object({
         id: { type: 'string' }, rev: { type: 'integer' }, picked: { type: 'array', items: { type: 'string' } }, text: { type: 'string' },
         approved: { type: 'boolean' }, remember: { type: 'boolean' }, ask: { type: 'string' },
         values: { type: 'object', additionalProperties: { type: 'string' }, description: '成员签名时按卡上列出的字段填写' },
         inputs: { type: 'object', secret: true, additionalProperties: { type: 'object', additionalProperties: { type: 'string' } }, description: '机主补填，按卡上步骤 id 与字段路径提交' },
+        on: { type: 'string', description: '收件人直接回复这张卡的那条消息编号：据此代其按原话作答' },
       }, ['id', 'rev']),
       http: ['POST', '/api/cards/:id/answer'], agent: true,
-      async run({ id, ...answer }, { member, topicId }) {
+      async run({ id, on, ...answer }, { member, topicId }) {
+        if (member && on !== undefined) {
+          // A recipient's own words replying directly to this card are their answer; a member relays them. A plugin
+          // member declared as the owner's own chat speaks as the owner. Whether the card still waits, and whether
+          // that recipient may answer it, is the answer's own check.
+          const words = messages.get(on);
+          const asked = cards.get(id);
+          if (!words || words.deletedAt) throw new HttpError(404, '没有这条消息');
+          if (!asked) throw new HttpError(404, '没有这张卡');
+          if (words.replyTo !== id) throw new HttpError(409, '这条消息不是直接回复这张卡的');
+          const speaker = words.from.kind === 'member' && members.ownerAliases().includes(words.from.id) ? OWNER_ID : words.from.id;
+          if (!(cardOf(asked)?.to ?? asked.to).includes(speaker)) throw new HttpError(403, '这条消息不是这张卡的收件人说的');
+          return cards.answer(id, speaker, { ...answer, consent: { evidence: on, relayedBy: member.id } });
+        }
         if (member) {
           const turnId = topicId ? a2a.live(topicId).find((turn) => turn.memberId === member.id)?.turnId : undefined;
           return cards.answer(id, member.id, { ...answer, ...(turnId ? { turnId } : {}) });
@@ -579,7 +599,11 @@ const cardsPlugin: Plugin = {
         if (message && (card?.to ?? message.to).includes(OWNER_ID) && card?.state === 'pending') await ctx.runtime.serial('cards.refresh', message);
         return cards.answer(id, OWNER_ID, answer);
       },
-      text: (message: Message) => `已记下（消息 ${message.id}，rev ${cardOf(message)?.rev}）。`,
+      text: (message: Message) => {
+        const answer = cardOf(message)?.answer;
+        if (answer?.via === 'consent') return `已按${answer.by === OWNER_ID ? '机主' : ''}原话${answer.approved === false ? '拒绝' : answer.approved ? '批准' : '作答'}（消息 ${message.id}）。`;
+        return `已记下（消息 ${message.id}，rev ${cardOf(message)?.rev}）。`;
+      },
     }));
   },
 };

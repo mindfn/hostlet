@@ -71,25 +71,17 @@ export type PluginMemberRegistration = Omit<Identity, 'needsHandling'> & {
   /** Resolving acknowledges delivery. Keep the credential to reply after the receive call. */
   receive?: (delivery: PluginDelivery) => void | Promise<void>;
   /**
-   * This identity is the owner's own private chat: what it brings in may be marked as the owner's own words (`owner`
-   * on `send`/`reply`) once the plugin has checked the platform sender is the bound owner. A member cannot mark it.
+   * This identity is the owner's own private chat (the plugin is trusted in-process to say so): what it sends counts
+   * as the owner's own words, like the console. Declare it only for a chat bound to the owner themself.
    */
-  ownerChannel?: true;
+  ownerAlias?: true;
 };
-/**
- * What the channel checked about the owner's words: `true`, or the facts it can give. `binding` names the account
- * binding they came through (a new binding retires words said under the old one); `event` the platform event id;
- * `at` the platform's own time.
- */
-export type OwnerWords = true | { binding?: string; event?: string; at?: number };
 export type PluginMemberSend = Pick<Message, 'topicId' | 'content' | 'visibility' | 'threadable'> & {
   targets?: string[];
   replyTo?: string;
   fromThread?: string;
   attachments?: readonly PluginMemberAttachment[];
   parts?: Message['parts'];
-  /** The owner wrote this themself, in plain words (not a transcript): only for an `ownerChannel` identity. */
-  owner?: OwnerWords;
 };
 export type PluginMemberReply = {
   credential: string;
@@ -97,19 +89,12 @@ export type PluginMemberReply = {
   /** Supply the parsed recipients of an incoming reply, including an empty list when nobody was mentioned. */
   targets?: string[];
   attachments?: readonly PluginMemberAttachment[];
-  /** The owner wrote this themself, in plain words (not a transcript): only for an `ownerChannel` identity. */
-  owner?: OwnerWords;
 };
 export interface PluginMember {
   readonly id: string;
   readonly sender: { readonly kind: 'member'; readonly id: string };
   send(input: PluginMemberSend): { message: Message; targets: string[] };
   reply(input: PluginMemberReply): Message;
-  /**
-   * The platform confirmed it showed this message to the owner in their own chat (only for an `ownerChannel`
-   * identity): what an unquoted short reply there can answer. `binding` names the account binding it went through.
-   */
-  delivered(input: { message: string; binding?: string; rev?: number }): void;
 }
 
 const iconSuffix = /\.(?:png|svg|jpe?g|gif|webp|avif|ico)$/;
@@ -169,8 +154,8 @@ export interface Members {
   canReceive(id: string): boolean;
   receiver(id: string): PluginMemberRegistration['receive'];
   isRegisteredSender(sender: Sender): boolean;
-  /** The plugin members registered now as the owner's own channel (unbinding or rebinding retires the old one). */
-  ownerChannels(): string[];
+  /** The plugin members registered now as the owner's own private chat (`ownerAlias`). */
+  ownerAliases(): string[];
   /** The active plugin context which registered this channel identity may receive its private submission. */
   ownsSender(plugin: Ctx, id: string): boolean;
   register(ctx: Ctx, declaration: PluginMemberRegistration): PluginMember;
@@ -208,7 +193,7 @@ export function membersPlugin(home: Home): Plugin {
         withPicture({ ...member, kind: 'agent' }, avatarPng ? profilePicture(avatarPng) : undefined));
       let profiles = readAll();
       const find = (id: string) => profiles.find(({ member }) => member.id === id);
-      const registered = new Map<string, { plugin: Ctx; sender: PluginMember['sender']; receive?: PluginMemberRegistration['receive']; ownerChannel?: true }>();
+      const registered = new Map<string, { plugin: Ctx; sender: PluginMember['sender']; receive?: PluginMemberRegistration['receive']; ownerAlias?: true }>();
       const pluginProfile = (stored: StoredPluginMember, enabled = registered.has(stored.id)): PluginProfile => {
         const { avatarPng, ...override } = stored.override ?? {};
         const member: MemberProfile = {
@@ -391,9 +376,9 @@ export function membersPlugin(home: Home): Plugin {
       canReceive: (id) => plugins.has(id) ? registered.get(id)?.receive !== undefined : get(id)?.enabled === true,
       receiver: (id) => registered.get(id)?.receive,
       isRegisteredSender: (sender) => registered.get(sender.id)?.sender === sender,
-      ownerChannels: () => [...registered].filter(([, one]) => one.ownerChannel).map(([id]) => id),
+      ownerAliases: () => [...registered].filter(([, one]) => one.ownerAlias).map(([id]) => id),
       ownsSender: (plugin, id) => registered.get(id)?.plugin === plugin,
-      register(plugin, { namespace, receive, needsHandling, ownerChannel, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest }) {
+      register(plugin, { namespace, receive, needsHandling, ownerAlias, name, handle: declaredHandle, avatarPath: declaredAvatar, color, persona, icon, suggest }) {
         const owner = ctx.runtime.ownerOf(plugin);
         if (namespace !== undefined && !/^[\p{L}\p{N}._-]+$/u.test(namespace)) throw new Error('插件成员 namespace 需要使用字母、数字、点、下划线或连字符');
         const id = namespace === undefined ? owner.name : owner.name + ':' + namespace;
@@ -416,7 +401,7 @@ export function membersPlugin(home: Home): Plugin {
         if (!identity.name || !handle) throw new Error('名字和 @ 名都不能为空');
         const sender = Object.freeze({ kind: 'member' as const, id });
         // Each registration gets a fresh callback, even if plugin code reuses the same function after reload.
-        const active = { plugin, sender, receive: receive && ((input: PluginDelivery) => receive(input)), ...(ownerChannel === true ? { ownerChannel } : {}) };
+        const active = { plugin, sender, receive: receive && ((input: PluginDelivery) => receive(input)), ...(ownerAlias === true ? { ownerAlias } : {}) };
         writePlugin({ id, identity, receives: receive !== undefined, override: previous?.override }, true);
         registered.set(id, active);
         plugin.effect(() => {
@@ -426,42 +411,13 @@ export function membersPlugin(home: Home): Plugin {
           ctx.runtime.emit('members.changed', { id });
         });
         ctx.runtime.emit('members.changed', { id });
-        // Only a channel declared as the owner's own may say the owner wrote a message.
-        const checkOwner = (owner: unknown) => {
-          if (owner === undefined) return;
-          if (ownerChannel !== true) throw new HttpError(403, '只有声明为机主本人渠道的插件成员才能标记机主原话');
-          if (owner !== true && (typeof owner !== 'object' || owner === null)) throw new HttpError(400, 'owner 需要是 true 或渠道核对过的事实');
-        };
-        const ownerSaid = (owner: OwnerWords | undefined, message: Message) => {
-          if (!owner) return;
-          const facts = owner === true ? {} : owner;
-          ctx.runtime.emit('owner.said', {
-            message, via: id, ...(message.replyTo ? { answered: message.replyTo } : {}),
-            ...(typeof facts.binding === 'string' ? { binding: facts.binding } : {}),
-            ...(typeof facts.event === 'string' ? { event: facts.event } : {}),
-            ...(typeof facts.at === 'number' ? { at: facts.at } : {}),
-          });
-        };
         return Object.freeze<PluginMember>({
           id, sender,
-          send({ topicId, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable, owner }) {
-            checkOwner(owner);
-            const sent = plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable });
-            ownerSaid(owner, sent.message);
-            return sent;
+          send({ topicId, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable }) {
+            return plugin.get('a2a').send({ topicId, from: sender, content, targets, replyTo, fromThread, visibility, attachments, parts, threadable });
           },
-          delivered({ message, binding, rev }) {
-            if (ownerChannel !== true) throw new HttpError(403, '只有声明为机主本人渠道的插件成员才能登记送达');
-            if (typeof message !== 'string' || !message) throw new HttpError(400, '需要送达的消息编号');
-            ctx.runtime.emit('owner.delivered', {
-              via: id, message, at: Date.now(), ...(typeof binding === 'string' ? { binding } : {}), ...(typeof rev === 'number' ? { rev } : {}),
-            });
-          },
-          reply({ credential, content, targets, attachments, owner }) {
-            checkOwner(owner);
-            const message = plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
-            ownerSaid(owner, message);
-            return message;
+          reply({ credential, content, targets, attachments }) {
+            return plugin.get('a2a').replyToDelivery(sender, credential, content, targets, attachments);
           },
         });
       },

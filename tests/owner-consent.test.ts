@@ -54,7 +54,7 @@ const im: Plugin = {
   needs: ['members', 'a2a'],
   start(ctx) {
     const members = ctx.get('members');
-    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerChannel: true, receive: () => {} });
+    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerAlias: true, receive: () => {} });
     channels.group = members.register(ctx, { namespace: 'group', name: '群聊', handle: 'group-im' });
   },
 };
@@ -94,7 +94,12 @@ async function consentHost(home?: string) {
     assert.equal(res.status, 200, text);
     return (JSON.parse(text) as { message: { id: string; to: string[] } }).message;
   };
-  const consent = (id: string, member = ann) => call('host.approval_consent', { consent: id }, member);
+  /** A member relays the owner's words: a reply to a card answers it (`cards.answer` with `on`); a reply to a list settles it. */
+  const consent = (id: string, member = ann, extra: object = {}) => {
+    const target = t.host.runtime.get('messages').get(id)?.replyTo;
+    if (target && cards.get(target)) return call('cards.answer', { id: target, rev: card(target).rev, approved: true, on: id, ...extra }, member);
+    return call('host.approval_propose', { consent: id, why: '机主原话' }, member);
+  };
   const outcome = async (id: string) => { await until(() => !!card(id).outcome, `outcome of ${id}`); return card(id).outcome!; };
   return { ...t, ann, bob, topic, entry, cards, card, call, ask, say, consent, outcome };
 }
@@ -110,7 +115,7 @@ test('the owner replying yes to an approval card settles it on their words, and 
   assert.deepEqual({ by: answer.by, via: answer.via, evidence: answer.evidence, relayedBy: answer.relayedBy, approved: answer.approved },
     { by: 'owner', via: 'consent', evidence: words, relayedBy: t.ann.id, approved: true });
   assert.deepEqual(state.runs, ['flip a']);
-  assert.match(await t.consent(words), /已按这句原话结算过/);
+  assert.match(await t.consent(words), /已经答过了/);
   assert.deepEqual(state.runs, ['flip a']);
 });
 
@@ -136,62 +141,29 @@ test('an operation on the current topic, with the topic filled by the host, sett
   assert.deepEqual(state.runs, ['label reviewed']);
 });
 
-test('only the owner\'s direct reply to the unchanged card, by its requester, counts', async (suite) => {
+test('only a message by the owner, replying directly to the card, answers it; the snapshot is checked as for a click', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
   const id = await t.ask('demo.flip', { what: 'a' });
-  assert.match(await t.consent(id), /不是宿主核实过的机主原话/);
+  const answer = (on: string) => t.call('cards.answer', { id, rev: t.card(id).rev, approved: true, on });
+  assert.match(await answer(id), /不是直接回复这张卡/);
+  const own = t.a2a.send({ topicId: t.topic.id, from: { kind: 'member', id: t.ann.id }, content: '好', replyTo: id, targets: [] }).message;
+  assert.match(await answer(own.id), /不是这张卡的收件人说的/);
   // A main-line quote, or words merely put in the card's floor, are not a reply to it.
-  assert.match(await t.consent((await t.say('好', { quote: id })).id), /不是直接回复/);
+  assert.match(await answer((await t.say('好', { quote: id })).id), /不是直接回复这张卡/);
   const sibling = await t.say('补充', { replyTo: id });
-  assert.match(await t.consent((await t.say('好', { replyTo: sibling.id })).id), /不是直接回复/);
-  const words = (await t.say('好', { replyTo: id })).id;
-  assert.match(await t.consent(words, t.bob), /提请成员/);
-  state.version = 2;
-  assert.match(await t.consent(words), /对象已经变了/);
+  assert.match(await answer((await t.say('好', { replyTo: sibling.id })).id), /不是直接回复这张卡/);
   assert.equal(t.card(id).state, 'pending');
+  // The object changed: answered as the owner, then not run, exactly as after a click.
+  const words = (await t.say('好', { replyTo: id })).id;
+  state.version = 2;
+  assert.match(await answer(words), /已按机主原话批准/);
+  const result = await t.outcome(id);
+  assert.equal(result.ok, false);
   assert.deepEqual(state.runs, []);
 });
 
-test('a card changed since it was sent cannot be settled on words, even when replied to after the change', async (suite) => {
-  const t = await consentHost();
-  suite.after(() => t.close());
-  const id = await t.ask('demo.flip', { what: 'a' });
-  t.cards.update(id, { title: '改过的标题' });
-  assert.equal(t.card(id).rev, 1);
-  assert.match(await t.consent((await t.say('好', { replyTo: id })).id), /改过/);
-  assert.equal(t.card(id).state, 'pending');
-});
-
-test('an older card without a frozen snapshot stays pending and asks to be requested again', async (suite) => {
-  const t = await consentHost();
-  suite.after(() => t.close());
-  const id = await t.ask('demo.flip', { what: 'a' });
-  const message = t.cards.get(id)!;
-  const part = message.parts[0] as Card;
-  const steps = (part.data!.steps as { grant?: string }[]).map(({ grant: _grant, ...step }) => step);
-  t.host.runtime.get('messages').revise(message.id, { content: message.content, parts: [{ ...part, type: 'card', data: { ...part.data, steps } } as never] });
-  assert.match(await t.consent((await t.say('好', { replyTo: id })).id), /没有记下当时的对象快照/);
-  assert.equal(t.card(id).state, 'pending');
-  assert.equal(t.card(id).answer, undefined);
-});
-test('words past the consent window are refused', async (suite) => {
-  const t = await consentHost();
-  suite.after(() => t.close());
-  t.config.set('settings', 'approval.consentWindow', 1);
-  const id = await t.ask('demo.flip', { what: 'a' });
-  const words = (await t.say('好', { replyTo: id })).id;
-  const realNow = Date.now;
-  Date.now = () => realNow() + 2 * 60_000;
-  try {
-    assert.match(await t.consent(words), /超过 1 分钟时效/);
-  } finally {
-    Date.now = realNow;
-  }
-  assert.equal(t.card(id).state, 'pending');
-});
-
-test('cards that need a fill, change who approves, or have no snapshot stay for the owner\'s click', async (suite) => {
+test('cards that need a fill or change who approves stay for the owner\'s click', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
   const tryCard = async (id: string) => t.consent((await t.say('好', { replyTo: id })).id);
@@ -199,7 +171,6 @@ test('cards that need a fill, change who approves, or have no snapshot stay for 
   const secret = t.cards.pending({ topicId: t.topic.id }).find((one) => secretReply.includes(one.id))!.id;
   assert.match(await tryCard(secret), /补填/);
   assert.match(await tryCard(await t.ask('demo.rules', {})), /审批规则只能由机主在卡上确认/);
-  assert.match(await tryCard(await t.ask('demo.loose', { what: 'x' })), /没有记下当时的对象快照/);
   const config = t.entry.ops().ops.find((one) => one.name === 'host.config_set')!;
   assert.match(config.consent!({ scope: 'settings', updates: { 'approval.rules': [] } } as never)!, /approval\.rules/);
   assert.equal(config.consent!({ scope: 'settings', updates: { 'a2a.inputBudget': 5 } } as never), undefined);
@@ -218,6 +189,62 @@ test('the owner is told it was approved on their words, not that it ran, and a f
   assert.match(notice.text, /已按你的原话批准/);
   assert.doesNotMatch(notice.text, /执行了|撤回|回滚/);
   assert.equal(notice.open, `chat-${t.topic.id}/${id}`);
+});
+
+test('the owner\'s "no" replying to a card declines it on their words, and nothing runs', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const id = await t.ask('demo.flip', { what: 'a' });
+  const words = (await t.say('不行', { replyTo: id })).id;
+  assert.match(await t.consent(words, t.ann, { approved: false }), /已按机主原话拒绝/);
+  const answer = t.card(id).answer!;
+  assert.deepEqual({ approved: answer.approved, via: answer.via, evidence: answer.evidence }, { approved: false, via: 'consent', evidence: words });
+  assert.equal(t.card(id).state, 'answered');
+  await delay(200);
+  assert.deepEqual(state.runs, []);
+  assert.match(t.host.runtime.get('notices').list().find((one) => one.key === `approval.consent:${id}`)!.text, /已按你的原话拒绝/);
+  // Exclusions hold for a no as well: an operation that wants the owner's own click.
+  const rules = await t.ask('demo.rules', {});
+  assert.match(await t.consent((await t.say('不行', { replyTo: rules })).id, t.ann, { approved: false }), /审批规则只能由机主在卡上确认/);
+});
+
+test('the owner picking the second plan of a card in words runs that plan', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const servers = (await t.host.runtime.serial('session.mcp', { topicId: t.topic.id, member: t.ann })).flat();
+  const { url, headers } = servers.find((one) => one.name === 'hostlet')!;
+  const res = await fetch(url!, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'host_invoke', arguments: { title: '翻哪个', why: '二选一', options: [
+      { label: '翻 a', steps: [{ name: 'demo.flip', args: { what: 'a' } }] },
+      { label: '翻 b', steps: [{ name: 'demo.flip', args: { what: 'b' } }] },
+    ] } },
+  }) });
+  const text = ((await res.json()) as { result: { content: { text: string }[] } }).result.content[0]!.text;
+  const id = t.cards.pending({ topicId: t.topic.id }).find((one) => text.includes(one.id))!.id;
+  const words = (await t.say('第二个', { replyTo: id })).id;
+  assert.match(await t.consent(words), /选择一个方案/);
+  assert.equal(t.card(id).state, 'pending');
+  assert.match(await t.consent(words, t.ann, { picked: ['2'] }), /已按机主原话批准/);
+  assert.equal((await t.outcome(id)).ok, true);
+  assert.deepEqual(t.card(id).answer?.picked, ['2']);
+  assert.deepEqual(state.runs, ['flip b']);
+});
+
+test('an option card is answered on its recipient\'s reply, relayed by a member; others\' words do not answer it', async (suite) => {
+  const t = await consentHost();
+  suite.after(() => t.close());
+  const sent = t.cards.send({ topicId: t.topic.id, from: { kind: 'member', id: t.ann.id }, card: { kind: 'choice', title: '用哪个', options: [{ id: 'a', label: '甲' }, { id: 'b', label: '乙' }] } });
+  const answer = (on: string, member = t.ann) => t.call('cards.answer', { id: sent.id, rev: 0, picked: ['b'], on }, member);
+  // Bob's own words replying to it are not the recipient's.
+  const bobs = t.a2a.send({ topicId: t.topic.id, from: { kind: 'member', id: t.bob.id }, content: '乙', replyTo: sent.id, targets: [] }).message;
+  assert.match(await answer(bobs.id), /不是这张卡的收件人说的/);
+  const words = (await t.say('乙吧', { replyTo: sent.id })).id;
+  assert.match(await answer(words, t.bob), /已按机主原话作答/);
+  const answered = t.card(sent.id);
+  assert.deepEqual({ by: answered.answer!.by, picked: answered.answer!.picked, via: answered.answer!.via, relayedBy: answered.answer!.relayedBy },
+    { by: 'owner', picked: ['b'], via: 'consent', relayedBy: t.bob.id });
+  assert.match(t.cards.get(sent.id)!.content, /已按原话选了「乙」/);
+  assert.match(await answer(words), /已经答过了/);
 });
 
 test('a click and the owner\'s words on the same card run it once', async (suite) => {
@@ -244,53 +271,47 @@ test('members.save binds the member as it was: an unchanged member is updated, a
   assert.equal((t.members.get(t.bob.id)!.options as { effort?: string }).effort, 'high');
   const changed = await t.ask('members.save', { id: '@bob', options: { effort: 'medium' } });
   t.members.save({ id: t.bob.id, options: { effort: 'newer' } });
-  assert.match(await t.consent((await t.say('好', { replyTo: changed })).id), /对象已经变了/);
+  await t.consent((await t.say('好', { replyTo: changed })).id);
+  assert.equal((await t.outcome(changed)).ok, false);
   assert.equal((t.members.get(t.bob.id)!.options as { effort?: string }).effort, 'newer');
 });
 
-test('the owner\'s own channel: marked words settle the card they reply to; unmarked words, other channels and old bindings do not', async (suite) => {
+const chat = (t: DemoHost, content: string, replyTo?: string, from = channels.mine!) =>
+  from.send({ topicId: t.topic.id, content, targets: [], ...(replyTo ? { replyTo } : {}) }).message.id;
+
+test('a plugin member not declared as the owner\'s own chat settles nothing, even replying to the card', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
   const id = await t.ask('demo.flip', { what: 'a' });
-  const send = (content: string, extra: object = {}) => channels.mine!.send({ topicId: t.topic.id, content, targets: [], ...extra }).message.id;
-  assert.throws(() => channels.group!.send({ topicId: t.topic.id, content: '好', replyTo: id, targets: [], owner: true }), /机主本人渠道/);
-  assert.match(await t.consent(send('好', { replyTo: id })), /不是宿主核实过的机主原话/);
-  const old = send('好', { replyTo: id, owner: { binding: 'b1', event: 'e1', at: Date.now() } });
-  assert.match(await t.consent(send('好', { replyTo: id, owner: { binding: 'b1' } })), /原始时间/);
-  send('别的话', { owner: { binding: 'b2', at: Date.now() } });
-  assert.match(await t.consent(old), /已更换的渠道绑定/);
-  const words = send('可以', { replyTo: id, owner: { binding: 'b2', at: Date.now() } });
-  assert.match(await t.consent(words), /已按机主原话批准/);
-  assert.equal((await t.outcome(id)).ok, true);
-  assert.equal(t.card(id).answer?.evidence, words);
-  assert.deepEqual(state.runs, ['flip a']);
+  assert.match(await t.consent(chat(t, '好', id, channels.group!)), /不是这张卡的收件人说的/);
+  assert.equal(t.card(id).state, 'pending');
+  assert.deepEqual(state.runs, []);
 });
 
-test('an unquoted short reply in the owner\'s chat answers the one list delivered there; a console-only card or two lists, none', async (suite) => {
+test('the owner\'s own chat answers only what it replies to: a card or a list once; an ordinary message or no reply, nothing', async (suite) => {
   const t = await consentHost();
   suite.after(() => t.close());
-  const owner = () => ({ binding: 'b', at: Date.now() });
-  // A card shown only in the console was not delivered to the chat: an unquoted yes there does not answer it.
   const card = await t.ask('demo.flip', { what: 'x' });
-  assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
+  const answer = (on: string) => t.call('cards.answer', { id: card, rev: t.card(card).rev, approved: true, on });
+  // No reply: answers nothing.
+  assert.match(await answer(chat(t, '好')), /不是直接回复这张卡/);
+  // Replying to an ordinary message (the latest pushed): settles no card.
+  const note = await t.say('普通消息', { targets: [channels.mine!.id] });
+  assert.match(await answer(chat(t, '可以', note.id)), /不是直接回复这张卡/);
   assert.equal(t.card(card).state, 'pending');
+  // Replying to the card: settles it once.
+  const words = chat(t, '可以', card);
+  assert.match(await t.consent(words), /已按机主原话批准/);
+  await t.outcome(card);
+  assert.equal(t.card(card).answer?.evidence, words);
+  assert.match(await t.consent(words), /已经答过了/);
+  // A list replied to settles one card per item.
   const proposed = await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what: 'a' } }], why: '一项' });
   const list = proposed.match(/msg_[a-z0-9]+/)![0];
-  assert.ok(t.host.runtime.get('messages').get(list)!.to.includes(channels.mine!.id), 'the list goes to the owner\'s chat too');
-  // Addressed is not shown: until the channel confirms the platform showed it, an unquoted yes answers nothing.
-  assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
-  assert.throws(() => channels.group!.delivered({ message: list, binding: 'b' }), /机主本人渠道/);
-  channels.mine!.delivered({ message: list, binding: 'b' });
-  const yes = channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id;
-  const settled = await t.consent(yes);
+  const settled = await t.consent(chat(t, '好', list));
   assert.match(settled, /已按原话批准/);
   await t.outcome(settled.match(/msg_[a-z0-9]+/)![0]);
-  for (const [what, why] of [['b', '二'], ['c', '三']]) {
-    const sent = (await t.call('host.approval_propose', { items: [{ name: 'demo.flip', args: { what } }], why })).match(/msg_[a-z0-9]+/)![0];
-    channels.mine!.delivered({ message: sent, binding: 'b' });
-  }
-  assert.match(await t.consent(channels.mine!.send({ topicId: t.topic.id, content: '好', targets: [], owner: owner() }).message.id), /不是直接回复/);
-  assert.deepEqual(state.runs, ['flip a']);
+  assert.deepEqual(state.runs, ['flip x', 'flip a']);
 });
 test('said first, proposed after: only the member the words were delivered to, one card per item, continued after an interruption and a restart', async (suite) => {
   let t = await consentHost();
@@ -393,24 +414,16 @@ async function accept(t:DemoHost, id:string){
   assert.deepEqual(task.approval.grants,['a|v1']);
   return task;
 }
-test('IM: do not refresh platform words after 31 minutes of backlog',async suite=>{
+test('a direct reply has no time limit: it settles the card hours later',async suite=>{
   const t=await consentHost(); suite.after(()=>t.close());
   const id=await t.ask('demo.flip',{what:'a'});
+  const words=chat(t,'可以',id);
   const now=Date.now;
-  const platform=now()+1000;
   try {
-    Date.now=()=>platform+31*60000;
-    const words=channels.mine!.send({topicId:t.topic.id,content:'可以',targets:[],replyTo:id,owner:{binding:'mine',event:'m1',at:platform}}).message;
-    const result=await t.consent(words.id);
-    assert.equal(t.card(id).state,'pending');
+    Date.now=()=>now()+6*3600000;
+    assert.match(await t.consent(words),/已按机主原话批准/);
   } finally {Date.now=now}
-});
-test('IM: an undelivered console card is not a proposal sent to this chat',async suite=>{
-  const t=await consentHost(); suite.after(()=>t.close());
-  const id=await t.ask('demo.flip',{what:'a'});
-  const words=channels.mine!.send({topicId:t.topic.id,content:'好',targets:[],owner:{binding:'mine',event:'m2',at:Date.now()}}).message;
-  const result=await t.consent(words.id);
-  assert.equal(t.card(id).state,'pending');
+  assert.equal((await t.outcome(id)).ok,true);
 });
 test('proposal: one frozen list can be replied to before per-item cards are made',async suite=>{
   const t=await consentHost(); suite.after(()=>t.close());

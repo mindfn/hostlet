@@ -169,6 +169,16 @@ export default function hostApiPlugin(home: Home): Plugin {
       if ('existing' in sent) throw new HttpError(409, `同一件事已经有一张待签卡（消息 ${sent.existing}），请在原卡处理`);
       return sent;
     });
+    /** The owner hears what was answered on their words and by whom; what ran is on the card. */
+    const consentNotice = (message: Message, answer: CardAnswer, relayer: string) => {
+      const card = message.parts[0] as Card;
+      const plan = answer.approved && answer.picked?.[0] ? `的方案「${card.options?.find((one) => one.id === answer.picked![0])?.label ?? answer.picked[0]}」` : '';
+      notices.add({
+        key: `approval.consent:${message.id}`, from: sender, open: `chat-${message.topicId}/${message.id}`,
+        text: answer.approved ? `已按你的原话批准「${card.title}」${plan}（${relayer} 代办），执行结果见原卡。`
+          : `已按你的原话拒绝「${card.title}」（${relayer} 代办），未执行。`,
+      });
+    };
     const selection = (card: Card, answer: CardAnswer) => {
       const choice = answer.picked?.[0];
       const steps = choice === undefined ? card.data!.steps as Step[] : (card.data!.options as Record<string, Step[]>)[choice]!;
@@ -230,6 +240,19 @@ export default function hostApiPlugin(home: Home): Plugin {
     };
     ctx.on('card.answering', ({ message, answer, accept, acceptInputs, refuse }) => {
       if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
+      // The owner's words relayed by a member answer like a click, except where only the owner's own click will do:
+      // named signers, or an operation that says so (such as changing who approves).
+      if (answer.via === 'consent') {
+        const card = message.parts[0] as Card;
+        const steps = answer.approved ? selection(card, answer).steps : [
+          ...(card.data?.steps as Step[] | undefined ?? []), ...Object.values(card.data?.options as Record<string, Step[]> | undefined ?? {}).flat()];
+        for (const step of steps) {
+          const op = entry.ops().ops.find((one) => one.name === step.op);
+          const reason = op?.signers ? `${op.name} 指定了签名人，不能凭原话作答` : op?.consent?.(step.args as never);
+          if (reason) { refuse?.(`${reason}，请机主在卡上处理`); return; }
+        }
+        consentNotice(message, answer, members.get(answer.relayedBy ?? '')?.name ?? answer.relayedBy ?? '成员');
+      }
       if (acceptInputs) {
         acceptInputs(ctx, (inputs) => {
           const card = message.parts[0] as Card;

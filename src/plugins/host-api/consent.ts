@@ -6,17 +6,14 @@ import type { Caller, Card, Ctx, Home, Message, PreparedOp, Sender } from 'hostl
 export type ConsentStep = { op: string; args: unknown; targets?: string[]; subjects?: string[]; grant?: string | null };
 type Requester = Caller & { member: NonNullable<Caller['member']> };
 
-/** What the host itself saw the owner say: a person's own console request, or the owner's own channel. */
+/** What the host itself saw the owner say: a person's own console request, or a plugin member declared as the owner's own chat. */
 interface OwnerSaid {
   at: number;
   topicId: string;
-  /** The message the owner replied to directly, as sent; for an unquoted channel reply, the one card it could answer. */
+  /** The message the owner replied to directly, as sent. */
   answered?: string;
-  /** The owner's channel (a plugin member id), the binding it came through, its event id and the platform time. */
+  /** The owner-source member (`ownerAlias` at registration) it came through; the console when absent. */
   via?: string;
-  binding?: string;
-  event?: string;
-  platformAt?: number;
 }
 /** Owner words handed to a member's turn in its input (the delivery batch), and so entrusted to it. */
 interface Handed { member: string; topicId: string; turnId: string }
@@ -30,10 +27,6 @@ interface State {
   handed?: Record<string, Handed>;
   /** Lists by the message the owner answers (a proposal) or by the owner words they were made on. */
   lists?: Record<string, List>;
-  /** The latest binding each owner channel has said words under: words under an earlier one no longer count. */
-  bindings?: Record<string, string>;
-  /** What each owner channel confirmed the platform showed in the owner's chat, in order. */
-  delivered?: Record<string, { message: string; at: number; binding?: string; rev?: number }[]>;
 }
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000;
@@ -46,10 +39,8 @@ function shown(schema: { properties?: Record<string, unknown>; secret?: boolean 
 const sameSet = (a: readonly string[] = [], b: readonly string[] = []) => a.length === b.length && a.every((one) => b.includes(one));
 
 /**
- * The owner's own words count as the owner's answer to a card (RFC §十, phase 1a: replying to a card in the
- * console). The host checks only what it can know for itself: the owner said it, replying directly to that card,
- * after the card was sent and before it ever changed, within the window. Whether the words mean yes is the
- * requester's reading, recorded on the card with a link to the words.
+ * The owner's words for what has no card yet (RFC §十): a frozen list the owner replied to, or words said first and
+ * handed to a member's turn. A reply to a card is answered with `cards.answer` and `on` instead.
  */
 export function consent(ctx: Ctx, home: Home, sender: Sender,
   /** Send one approval card for this prepared step, keeping `data` on it, as the approver would. */
@@ -59,30 +50,34 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
   const messages = ctx.get('messages');
   const a2a = ctx.get('a2a');
   const members = ctx.get('members');
-  const config = ctx.get('config');
-  const notices = ctx.get('notices');
   const file = home.path('plugins', 'host-api', 'consent.json');
   const state: State = home.checkOnly ? { said: {} } : readJson<State>(file, { said: {} });
+  const waiting = (id: string | undefined) => {
+    if (!id) return false;
+    if (state.lists?.[id]?.cards.some((card) => card === null)) return true;
+    const part = cards.get(id)?.parts[0];
+    return part?.type === 'card' && (part as Card).state === 'pending';
+  };
   const save = () => {
-    // Kept at least as long as the configured window allows the words to be used.
-    const cutoff = Date.now() - Math.max(KEEP_MS, windowMs());
+    // Words have no time limit: a reply to a card still waiting is kept until the card is answered or closed.
+    const cutoff = Date.now() - KEEP_MS;
     for (const [id, one] of Object.entries(state.said)) {
-      if (one.at >= cutoff) continue;
+      if (one.at >= cutoff || waiting(one.answered)) continue;
       delete state.said[id];
       delete state.handed?.[id];
       delete state.lists?.[id];
     }
     if (!home.checkOnly) writeDocuments(home, [{ path: file, value: state }]);
   };
-  ctx.on('owner.said', ({ message, answered, via, binding, event, at }) => {
-    // An unquoted short reply in the owner's private chat answers the one card waiting there when it arrives, if
-    // there is exactly one; otherwise it answers none. This is decided now, not when someone settles later.
-    const reply = answered ?? (via ? only(message, via, binding) : undefined);
-    state.said[message.id] = {
-      at: message.createdAt, topicId: message.topicId, ...(reply ? { answered: reply } : {}),
-      ...(via ? { via } : {}), ...(binding ? { binding } : {}), ...(event ? { event } : {}), ...(at !== undefined ? { platformAt: at } : {}),
-    };
-    if (via && binding) state.bindings = { ...state.bindings, [via]: binding };
+  ctx.on('owner.said', ({ message, answered }) => {
+    state.said[message.id] = { at: message.createdAt, topicId: message.topicId, ...(answered ? { answered } : {}) };
+    save();
+  });
+  // Words from a plugin member declared as the owner's own chat are the owner's own; they answer what they reply to directly (a channel without
+  // native quoting replies to the latest message it pushed to that chat in this topic).
+  ctx.on('message.appended', ({ message }) => {
+    if (message.from.kind !== 'member' || message.from.id === OWNER_ID || !trusted(message.from.id)) return;
+    state.said[message.id] = { at: message.createdAt, topicId: message.topicId, via: message.from.id, ...(message.replyTo ? { answered: message.replyTo } : {}) };
     save();
   });
   // The batches each turn is handed: owner words in one are entrusted to that member, kept across a restart.
@@ -94,46 +89,9 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
     save();
     return undefined;
   });
-  /** Whether a delivered message is still something waiting for the owner: a pending card of ours, or an unsettled list. */
-  const stillWaiting = (id: string) => {
-    const card = ours(id);
-    if (card) return (card.parts[0] as Card).state === 'pending';
-    const list = state.lists?.[id];
-    return !!list && !list.words && list.cards.some((one) => !one);
-  };
-  // Only what waits for the owner is kept, for as long as it waits: ordinary chat never pushes a pending item out.
-  ctx.on('owner.delivered', ({ via, message, at, binding, rev }) => {
-    if (!stillWaiting(message)) return;
-    const kept = (state.delivered?.[via] ?? []).filter((one) => stillWaiting(one.message));
-    state.delivered = { ...state.delivered, [via]: [...kept, { message, at, ...(binding ? { binding } : {}), ...(rev !== undefined ? { rev } : {}) }] };
-    save();
-  });
-  /**
-   * What an unquoted reply in the owner's chat answers: the one thing still waiting that the channel confirmed the
-   * platform showed in that chat, under the same binding, before the words arrived (a card still at the version
-   * shown, or a list not yet settled); else nothing. Being on a recipient list is not being shown.
-   */
-  const only = (message: Message, via: string, binding: string | undefined) => {
-    const shownThere = (state.delivered?.[via] ?? []).filter((one) => one.at <= message.createdAt && one.binding === binding);
-    const waiting = new Set<string>();
-    for (const one of shownThere) {
-      const card = ours(one.message);
-      if (card) {
-        const part = card.parts[0] as Card;
-        if (card.topicId === message.topicId && part.state === 'pending' && part.rev === 0 && (one.rev ?? 0) === part.rev) waiting.add(card.id);
-        continue;
-      }
-      const list = state.lists?.[one.message];
-      if (list && !list.words && list.topicId === message.topicId && list.cards.some((id) => !id)) waiting.add(one.message);
-    }
-    return waiting.size === 1 ? [...waiting][0] : undefined;
-  };
-
-  const windowMs = () => Math.max(1, Number(config.get('settings', 'approval.consentWindow') ?? 30)) * 60_000;
-  const ours = (id: string | undefined) => {
-    const message = id ? cards.get(id) : undefined;
-    return message && message.from.kind === sender.kind && message.from.id === sender.id ? message : undefined;
-  };
+  /** The plugin members registered now as the owner's own chat, and enabled (unbinding or disabling retires them). */
+  const sources = () => members.ownerAliases().filter((id) => members.get(id)?.enabled);
+  const trusted = (id: string) => sources().includes(id);
 
   /**
    * Why one step cannot be settled on the owner's words. Checked as frozen, as the unapproved requester, against
@@ -166,30 +124,18 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
   const settle = (card: Message, evidence: string, member: Requester['member']) => {
     const part = card.parts[0] as Card;
     cards.answer(card.id, OWNER_ID, { rev: part.rev, approved: true, consent: { evidence, relayedBy: member.id } });
-    notices.add({
-      key: `approval.consent:${card.id}`, from: sender, open: `chat-${card.topicId}/${card.id}`,
-      text: `已按你的原话批准「${part.title}」（${member.name} 代办），执行结果见原卡。`,
-    });
   };
 
   /**
-   * The owner's words, checked: said by the owner (console, or a channel still bound to them as it was), visible to
-   * this member, within the window counted from when they were said on the platform — a backlog or a redelivery
-   * does not make old words new.
+   * The owner's words, checked: said by the owner (console, or a plugin member still declared as the owner's own chat)
+   * and visible to this member. A direct reply is the owner's answer, like a click: it has no time limit.
    */
   const words = (evidence: string, member: Requester['member']) => {
     const said = state.said[evidence];
     const message = messages.get(evidence);
     if (!said || !message || message.from.id !== (said.via ?? OWNER_ID)) throw new HttpError(403, '这条消息不是宿主核实过的机主原话');
-    if (said.via) {
-      if (!members.ownerChannels().includes(said.via)) throw new HttpError(409, '这条原话来自已解绑的渠道，请机主在现在的会话里再确认一次');
-      if (said.binding !== state.bindings?.[said.via]) throw new HttpError(409, '这条原话来自已更换的渠道绑定，请机主在现在的会话里再确认一次');
-      if (said.platformAt === undefined) throw new HttpError(409, '渠道没有给出这句话的原始时间，无法核对时效，请机主在卡上处理');
-    }
+    if (said.via && !trusted(said.via)) throw new HttpError(409, '这条原话的来源已不再是机主本人的会话，请机主在现在的会话里再确认一次');
     if (!visibleTo(message.visibility, member.id)) throw new HttpError(403, '这条机主原话你看不到');
-    const spoken = said.via ? said.platformAt! : said.at;
-    const first = Object.values(state.lists ?? {}).find((list) => list.words === evidence)?.at ?? Date.now();
-    if (first - spoken > windowMs()) throw new HttpError(409, `机主这句话已超过 ${windowMs() / 60_000} 分钟时效，请在原会话再确认一次`);
     return { said, message };
   };
 
@@ -238,65 +184,24 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
   };
 
   ctx.effect(entry.op({
-    name: 'host.approval_consent', about: '机主直接回复了你提请的审批卡或清单并表示同意时，凭这句原话结算（等同机主点了批准）。consent 是机主那条回复的消息编号。只有提请成员能用；要先确认原话确实是同意，有歧义先追问。',
-    input: { type: 'object', properties: { consent: { type: 'string', description: '机主原话的消息编号' } }, required: ['consent'], additionalProperties: false },
-    http: ['POST', '/api/approvals/consent'], agent: true,
-    run({ consent: evidence }: { consent: string }, caller: Caller) {
-      const member = caller.member;
-      if (!member) throw new HttpError(403, '由成员代为结算');
-      const { said, message } = words(evidence, member);
-      const list = said.answered ? state.lists?.[said.answered] : undefined;
-      if (list && said.answered) {
-        if (list.member !== member.id) throw new HttpError(403, '只有这份清单的提请成员能凭原话结算它');
-        const sent = messages.get(said.answered);
-        if (!sent || message.seq === null || sent.seq === null || message.seq <= sent.seq) throw new HttpError(409, '这句原话不在这份清单之后，不能凭它结算');
-        return settleList(said.answered, list, evidence, member, { ...caller, member, topicId: list.topicId, why: '机主原话' });
-      }
-      const card = ours(said.answered);
-      if (!card) throw new HttpError(409, '这句原话不是直接回复某张审批卡或清单的，凭原话只能结算机主直接回复的那一项');
-      const part = card.parts[0] as Card;
-      if (part.by !== member.id) throw new HttpError(403, '只有这张卡的提请成员能凭原话结算它');
-      if (part.state !== 'pending') {
-        if (part.answer?.evidence === evidence) return `审批卡 ${card.id} 已按这句原话结算过，结果见原卡。`;
-        throw new HttpError(409, part.state === 'answered' ? '这张卡已经答过了' : '这张卡已经关了');
-      }
-      // Only a card that never changed since it was sent: what the owner answered is what it says now.
-      if (part.rev !== 0) throw new HttpError(409, '这张卡发出后改过，不能凭原话结算；请机主在卡上处理，或重新提请');
-      if (message.topicId !== card.topicId || message.seq === null || card.seq === null || message.seq <= card.seq) {
-        throw new HttpError(409, '这句原话不在这张卡之后，不能凭它结算');
-      }
-      if (part.options?.length) throw new HttpError(409, '方案卡要机主选定方案，不能凭原话结算');
-      if (part.items?.some((item) => item.inputs?.length)) throw new HttpError(409, '这张卡需要机主补填，不能凭原话结算');
-      const steps = part.data?.steps as ConsentStep[] | undefined;
-      if (!steps?.length) throw new HttpError(409, '这张卡没有可执行的步骤');
-      const requester: Requester = { ...caller, member, topicId: card.topicId };
-      for (const step of steps) {
-        const problem = stepProblem(step, requester);
-        if (problem) throw new HttpError(409, problem);
-      }
-      settle(card, evidence, member);
-      return `已按机主原话批准审批卡 ${card.id}，宿主正在执行，结果会写回原卡。`;
-    },
-  }));
-
-  ctx.effect(entry.op({
-    name: 'host.approval_propose', about: '列出要机主批准的几项操作。不带 consent 时发一份冻结清单，机主整份回复同意后，再凭原话用 host.approval_consent 一项一卡结算；机主先说了要做什么、这句话是投递给你这一轮的，带上 consent（那条消息的编号）一次列齐，立即一项一卡按原话批准。中断后用同样的原话和清单重试，接着办，不会重复执行。',
+    name: 'host.approval_propose', about: '列出要机主批准的几项操作。不带 consent 时发一份冻结清单，机主直接回复整份清单表示同意后，再调用本操作带 consent（那条回复的编号，items 可省略）一项一卡结算；机主先说了要做什么、这句话是投递给你这一轮的，带上 consent（那条消息的编号）一次列齐，立即一项一卡按原话批准。中断后用同样的原话和清单重试，接着办，不会重复执行。',
     input: {
       type: 'object',
       properties: {
         items: { type: 'array', minItems: 1, items: { type: 'object', properties: { name: { type: 'string' }, args: { type: 'object' } }, required: ['name'], additionalProperties: false } },
         why: { type: 'string', description: '给机主看的理由' },
-        consent: { type: 'string', description: '机主原话的消息编号（先说后提时）' },
+        consent: { type: 'string', description: '机主原话的消息编号：先说后提时，或机主回复清单后结算时' },
       },
-      required: ['items', 'why'], additionalProperties: false,
+      required: ['why'], additionalProperties: false,
     },
     http: ['POST', '/api/approvals/propose'], agent: true,
-    run({ items, why, consent: evidence }: { items: { name: string; args?: object }[]; why: string; consent?: string }, caller: Caller) {
+    run({ items, why, consent: evidence }: { items?: { name: string; args?: object }[]; why: string; consent?: string }, caller: Caller) {
       const member = caller.member;
       if (!member || !caller.topicId) throw new HttpError(403, '由成员在主题里提请');
       if (!why.trim()) throw new ArgsError('写一句给机主看的理由（why）');
       const requester: Requester = { ...caller, member, why: why.trim() };
       if (!evidence) {
+        if (!items?.length) throw new ArgsError('列出要批准的操作（items）');
         // One frozen list the owner can answer as a whole; cards are made only when it is settled.
         const frozen = freeze(items, requester);
         const lines = frozen.map((item, i) => {
@@ -308,16 +213,25 @@ export function consent(ctx: Ctx, home: Home, sender: Sender,
         });
         const content = `${member.name} 请你批准以下 ${frozen.length} 项（理由：${why.trim()}）。直接回复这条消息表示同意即可：\n${lines.join('\n')}`;
         // Sent to the owner, and through the owner's own channels that work here, so a reply there can answer it.
-        const channels = members.ownerChannels().filter((id) => a2a.worksIn(caller.topicId!, id));
+        const channels = sources().filter((id) => a2a.worksIn(caller.topicId!, id));
         const { message } = a2a.send({
           topicId: caller.topicId, from: sender, content, targets: [OWNER_ID, ...channels],
           parts: [{ type: 'text', text: content, answerTo: member.id }],
         });
         keep(message.id, { at: Date.now(), member: member.id, topicId: caller.topicId, items: frozen, cards: frozen.map(() => null) });
-        return `已发出待批清单（消息 ${message.id}）。机主回复同意后，用 host.approval_consent 带上那条回复结算。`;
+        return `已发出待批清单（消息 ${message.id}）。机主回复同意后，再调用 host.approval_propose 带 consent（那条回复的编号）结算。`;
       }
-      const { said } = words(evidence, member);
-      if (said.answered) throw new HttpError(409, '这句原话回复的是一张审批卡或清单，请用 host.approval_consent');
+      const { said, message } = words(evidence, member);
+      // The owner replied to a list: settle exactly that frozen list, by its requester, one card per item.
+      const answered = said.answered ? state.lists?.[said.answered] : undefined;
+      if (answered && said.answered) {
+        if (answered.member !== member.id) throw new HttpError(403, '只有这份清单的提请成员能凭原话结算它');
+        const sent = messages.get(said.answered);
+        if (!sent || message.seq === null || sent.seq === null || message.seq <= sent.seq) throw new HttpError(409, '这句原话不在这份清单之后，不能凭它结算');
+        return settleList(said.answered, answered, evidence, member, { ...requester, topicId: answered.topicId, why: '机主原话' });
+      }
+      if (said.answered) throw new HttpError(409, '这句原话回复的是一张审批卡，请用 cards.answer 带 on 代机主作答');
+      if (!items?.length) throw new ArgsError('列出要批准的操作（items）');
       if (said.topicId !== caller.topicId) throw new HttpError(403, '机主原话不在这个主题');
       const handed = state.handed?.[evidence];
       if (!handed || handed.member !== member.id || handed.topicId !== caller.topicId) throw new HttpError(403, '这句原话不是投递给你的，不能代为提请');

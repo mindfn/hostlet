@@ -322,14 +322,10 @@ declare module '../runtime/runtime.ts' {
   interface Events {
     'channel.updated': { topicId: string; ownerUnread: number; silentHandled?: string[] };
     /**
-     * The owner said this: in the console (`channel.send`), a fact only a person's own request can produce, or through
-     * a plugin channel declared as the owner's own (`via`, its member id), which checked the platform sender.
-     * `answered` is the message it replies to directly, as sent (not a quote, not a floor it was put in). A channel
-     * may add the binding it came through, the platform event id and the platform's own time.
+     * The owner said this in the console (`channel.send`): a fact only a person's own request can produce. `answered`
+     * is the message it replies to directly, as sent (not a quote, not a floor it was put in).
      */
-    'owner.said': { message: Message; answered?: string; via?: string; binding?: string; event?: string; at?: number };
-    /** The owner's own channel confirmed the platform showed this message there (a card at version `rev`). */
-    'owner.delivered': { via: string; message: string; at: number; binding?: string; rev?: number };
+    'owner.said': { message: Message; answered?: string };
     /** A retry was accepted for a reply whose failed or canceled turn is still current. */
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };

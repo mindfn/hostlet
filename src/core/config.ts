@@ -541,10 +541,6 @@ export function configPlugin(home: Home): Plugin {
         key: 'approval.expire', kind: 'number', integer: true, minimum: 1, default: 24, ownerOnly: true, section: 'coSign',
         label: { default: '会签卡过期时长（小时）', translations: { zh: '会签卡过期时长（小时）', en: 'Co-sign expiry (hours)' } },
         description: { default: '会签卡发出后超过多少小时仍未结算就自动关闭。只能由机主修改。', translations: { zh: '会签卡发出后超过多少小时仍未结算就自动关闭。只能由机主修改。', en: 'Hours after sending before an unsettled co-sign card closes automatically. Owner only.' } },
-      }, {
-        key: 'approval.consentWindow', kind: 'number', integer: true, minimum: 1, default: 30, unit: 'minutes', ownerOnly: true, section: 'approvals',
-        label: { default: '口头同意时效', translations: { zh: '口头同意时效', en: 'Verbal consent window' } },
-        description: { default: '机主说同意之后，成员最晚多久内可以凭这句原话结算审批卡（从原话时间算到首次采用）。只能由机主修改。', translations: { zh: '机主说同意之后，成员最晚多久内可以凭这句原话结算审批卡（从原话时间算到首次采用）。只能由机主修改。', en: 'How long after the owner says yes a member may settle an approval card on those words. Owner only.' } },
       }] });
       ctx.effect(ctx.get('entry').policy({
         read: () => {

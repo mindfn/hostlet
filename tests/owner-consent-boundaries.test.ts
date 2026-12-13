@@ -29,7 +29,7 @@ test('a main-line quote of an approval card keeps its usual recipient; a direct 
   assert.deepEqual(result, { quote: ['Bob'], reply: ['Ann'], mention: ['Bob'] });
 });
 
-test('words stay usable for a configured window longer than the default retention', async (suite) => {
+test('a reply to a card answers it however long after, like a click', async (suite) => {
   const h = await testHost(undefined, [{
     name: 'consent-calendar', needs: ['entry'],
     start(ctx) {
@@ -46,7 +46,6 @@ test('words stay usable for a configured window longer than the default retentio
   const member = h.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const topicId = h.topics.create({ title: 'Calendar fixture' }).id;
   const cards = h.host.runtime.get('cards'), entry = h.host.runtime.get('entry');
-  h.config.set('settings', 'approval.consentWindow', 8 * 1440);
   const caller = { topicId, member, why: 'test' };
   await entry.say('calendar.label', { name: 'calendar' }, caller);
   const card = cards.pending({ topicId })[0]!;
@@ -61,7 +60,7 @@ test('words stay usable for a configured window longer than the default retentio
   const clock = suite.mock.method(Date, 'now', () => reply.createdAt + 7.5 * 86_400_000);
   try {
     await send({ content: '今天的安排' });
-    await entry.invoke('host.approval_consent', { consent: reply.id }, caller);
+    await entry.invoke('cards.answer', { id: card.id, rev: 0, approved: true, on: reply.id }, caller);
     assert.equal((cards.get(card.id)!.parts[0] as { state: string }).state, 'answered');
   } finally {
     clock.mock.restore();

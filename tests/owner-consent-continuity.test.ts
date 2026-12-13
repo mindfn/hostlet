@@ -54,7 +54,7 @@ const im: Plugin = {
   needs: ['members', 'a2a'],
   start(ctx) {
     const members = ctx.get('members');
-    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerChannel: true, receive: () => {} });
+    channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', receive: () => {} });
     channels.group = members.register(ctx, { namespace: 'group', name: '群聊', handle: 'group-im' });
   },
 };
@@ -94,7 +94,11 @@ async function consentHost(home?: string) {
     assert.equal(res.status, 200, text);
     return (JSON.parse(text) as { message: { id: string; to: string[] } }).message;
   };
-  const consent = (id: string, member = ann) => call('host.approval_consent', { consent: id }, member);
+  const consent = (id: string, member = ann) => {
+    const target = t.host.runtime.get('messages').get(id)?.replyTo;
+    if (target && cards.get(target)) return call('cards.answer', { id: target, rev: card(target).rev, approved: true, on: id }, member);
+    return call('host.approval_propose', { consent: id, why: '机主原话' }, member);
+  };
   const outcome = async (id: string) => { await until(() => !!card(id).outcome, `outcome of ${id}`); return card(id).outcome!; };
   return { ...t, ann, bob, topic, entry, cards, card, call, ask, say, consent, outcome };
 }
@@ -119,32 +123,6 @@ for (const method of ['PATCH','DELETE']) test('revocation is reflected on the so
   assert.deepEqual(state.runs,[]);
   assert.notEqual(outcome?.pending,true,'the task is no longer waiting for execution');
 });
-test('two confirmed pending proposals stay ambiguous after routine chat traffic',async suite=>{
-  const t=await consentHost();suite.after(()=>t.close());
-  const binding='mine-1';
-  const chat=channels.mine!;
-  const proposal=async(what:string)=>{
-    const result=await t.call('host.approval_propose',{items:[{name:'demo.flip',args:{what}}],why:'演示 '+what});
-    const id=result.match(/msg_[a-z0-9]+/)?.[0];assert.ok(id,result);
-    chat.delivered({message:id,binding});
-    return id;
-  };
-  const shortReply=()=>chat.send({topicId:t.topic.id,content:'好',targets:[],owner:{binding,at:Date.now()}}).message.id;
-  const first=await proposal('a');
-  const second=await proposal('b');
-  const before=await t.consent(shortReply());
-  assert.match(before,/不是直接回复/);
-  for(let i=0;i<199;i++){
-    const note=await t.say('例行消息 '+i,{targets:[chat.id]});
-    chat.delivered({message:note.id,binding});
-  }
-  const after=await t.consent(shortReply());
-  await delay(250);
-  console.log('BUSY',JSON.stringify({first,second,before,after,runs:state.runs}));
-  assert.deepEqual(state.runs,[]);
-  assert.match(after,/不是直接回复/);
-});
-
 for(const action of ['edit','clear','archive'])test('a waiting card shows the final state after '+action,async suite=>{
   const t=await consentHost();suite.after(()=>t.close());
   const id=await t.ask('schedule.create',{when:{kind:'once',at:Date.now()+3600000},op:'demo.flip',args:{what:'a'}});
