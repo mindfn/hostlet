@@ -398,9 +398,10 @@ export function entryPlugin(home: Home): Plugin {
       const port = Number(process.env.HOSTLET_PORT ?? home.env.HOSTLET_PORT ?? 4170);
       // A desktop shell starts the host on a local socket: no TCP port at all, so no browser can reach it.
       const socket = (process.env.HOSTLET_LISTEN ?? home.env.HOSTLET_LISTEN) || undefined;
-      // Who started the host on a socket may also name a key every request over it has to carry (the desktop shell does,
-      // and Windows requires it: a named pipe cannot be closed to other machines from Node, and its default access lets
-      // this user's network logons in). The key is read once and not passed on to what the host starts.
+      // Who started the host on a socket may also name a key every request over it has to carry (the desktop shell does).
+      // On Windows the key is the access boundary: Node can neither close a named pipe to other machines nor set who may
+      // open it, so anyone who finds the pipe can connect, and only a holder of the key gets an answer other than 403.
+      // The key is read once and not passed on to what the host starts.
       const key = socket ? process.env.HOSTLET_LISTEN_KEY || undefined : undefined;
       delete process.env.HOSTLET_LISTEN_KEY;
       if (socket) checkSocketPath(socket, !!key);
