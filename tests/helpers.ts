@@ -119,14 +119,16 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
     send(name, payload, client);
     for (const listener of listeners) if (listener.name === name) listener.read(payload);
   };
-  let closed = false;
-  const stop = async () => {
-    if (closed) return;
-    closed = true;
-    open.delete(stop);
-    await host.stop();
+  let stopping: Promise<void> | undefined;
+  const stop = () => {
+    if (!stopping) {
+      open.delete(stop);
+      stopping = host.stop();
+    }
+    return stopping;
   };
   open.add(stop);
+  let closing: Promise<void> | undefined;
   return {
     host,
     home,
@@ -152,9 +154,15 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
         return `${who}${m.status && m.status !== 'completed' ? `(${m.status})` : ''}: ${m.content}`;
       });
     },
-    async close(keepHome = false) {
-      await stop();
-      if (!keepHome) await rm(home, { recursive: true, force: true, maxRetries: 5 });
+    close(keepHome = false) {
+      // Once close(true) hands home off to a restarted host, later t.after(() => first.close()) hooks must not remove it.
+      if (!closing) {
+        closing = (async () => {
+          await stop();
+          if (!keepHome) await rm(home, { recursive: true, force: true, maxRetries: 5 });
+        })();
+      }
+      return closing;
     },
   };
 }
