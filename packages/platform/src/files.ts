@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, futimesSync, openSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const WINDOWS_REPLACE_DELAYS_MS = [10, 20, 40, 80, 150, 250, 400, 500];
@@ -83,19 +83,69 @@ foreach ($path in $env:HOSTLET_PRIVATE_DOCUMENTS.Split([char]10)) {
 }
 `;
 
+function runFileSecurity(script: string, env: NodeJS.ProcessEnv): string {
+  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  return execFileSync(powershell, [
+    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
+    Buffer.from(script, 'utf16le').toString('base64'),
+  ], {
+    env: { ...process.env, ...env },
+    // Include PowerShell engine startup, which can dominate under process contention.
+    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 30_000, encoding: 'utf8',
+  }).trim();
+}
+
 /** Reserve empty files with an exclusive DACL before the caller writes private bytes on Windows. */
 export function preparePrivateFiles(paths: readonly string[]): void {
   if (process.platform !== 'win32' || !paths.length) return;
-  const powershell = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  execFileSync(powershell, [
-    '-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand',
-    Buffer.from(WINDOWS_CREATE_PRIVATE_FILES, 'utf16le').toString('base64'),
-  ], {
-    // Windows paths cannot contain a line feed. Splitting them needs no PowerShell module.
-    env: { ...process.env, HOSTLET_PRIVATE_DOCUMENTS: paths.join('\n') },
-    // Include PowerShell engine startup, which can dominate under process contention.
-    stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: 30_000,
-  });
+  // Windows paths cannot contain a line feed. Splitting them needs no PowerShell module.
+  runFileSecurity(WINDOWS_CREATE_PRIVATE_FILES, { HOSTLET_PRIVATE_DOCUMENTS: paths.join('\n') });
+}
+
+const WINDOWS_DIRECTORY_ACCESS = `
+$ErrorActionPreference = 'Stop'
+$path = $env:HOSTLET_PRIVATE_DIRECTORY
+$sections = [System.Security.AccessControl.AccessControlSections]::Access
+function Set-DirectoryAccess([string]$sddl) {
+  $security = [System.Security.AccessControl.DirectorySecurity]::new()
+  $security.SetSecurityDescriptorSddlForm($sddl, $sections)
+  [System.IO.Directory]::SetAccessControl($path, $security)
+}
+if ($env:HOSTLET_RESTORE_DACL) {
+  Set-DirectoryAccess $env:HOSTLET_RESTORE_DACL
+  return
+}
+$original = [System.IO.Directory]::GetAccessControl($path, $sections).GetSecurityDescriptorSddlForm($sections)
+$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+try {
+  Set-DirectoryAccess "D:P(A;OICI;FA;;;$user)"
+  $actual = [System.IO.Directory]::GetAccessControl($path, $sections)
+  $rules = @($actual.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+  if (-not $actual.AreAccessRulesProtected -or $rules.Length -ne 1 -or
+      $rules[0].IdentityReference.Value -ne $user -or $rules[0].IsInherited -or
+      $rules[0].AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow -or
+      $rules[0].FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl -or
+      $rules[0].InheritanceFlags -ne [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' -or
+      $rules[0].PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) {
+    throw 'The filesystem did not apply the private directory ACL.'
+  }
+} catch {
+  Set-DirectoryAccess $original
+  throw
+}
+$original
+`;
+
+/** Restrict an empty directory before initialization. Restore its prior permissions on rollback. */
+export function protectPrivateDirectory(path: string): () => void {
+  if (process.platform !== 'win32') {
+    const mode = statSync(path).mode & 0o7777;
+    chmodSync(path, 0o700);
+    return () => chmodSync(path, mode);
+  }
+  const env = { HOSTLET_PRIVATE_DIRECTORY: path, HOSTLET_RESTORE_DACL: '' };
+  const original = runFileSecurity(WINDOWS_DIRECTORY_ACCESS, env);
+  return () => { runFileSecurity(WINDOWS_DIRECTORY_ACCESS, { ...env, HOSTLET_RESTORE_DACL: original }); };
 }
 
 /** Open with O_NOFOLLOW where the OS supports it. */
