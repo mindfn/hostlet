@@ -923,9 +923,25 @@ test('a broad tree recall falls back before graph ranking and finds an old liter
   test.after(() => t.close());
   const topic = t.topics.create({ title: 'Broad corpus' });
   const old = t.messages.publish({ topicId: topic.id, from: owner, content: 'common rarephrase' });
-  for (let i = 0; i < 515; i++) {
-    t.messages.publish({ topicId: topic.id, from: owner, content: `common only ${i} ${i < 507 ? 'graphbudget' : ''}` });
-  }
+  // Seed the 515 filler rows in one transaction (firing the message_search_fts trigger) instead of 515
+  // individual publish() calls, which trigger per-message fsyncs and side-effect file writes on Windows.
+  const store = t.host.runtime.get('store');
+  const insert = store.db.prepare(`
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at, root)
+    VALUES (?, ?, ?, 'member', 'owner', ?, ?, ?1)
+  `);
+  store.tx(() => {
+    for (let i = 0; i < 515; i++) {
+      insert.run(
+        `msg_broad_${String(i).padStart(3, '0')}`,
+        topic.id,
+        old.seq! + 1 + i,
+        `common only ${i} ${i < 507 ? 'graphbudget' : ''}`,
+        old.createdAt + 1,
+      );
+    }
+  });
+  await t.host.runtime.get('memory').rebuild();
   for (let i = 0; i < 4; i++) {
     const seed = t.messages.publish({ topicId: topic.id, from: owner, content: 'graphbudget graphbudget graphbudget' });
     t.messages.publish({ topicId: topic.id, from: owner, replyTo: seed.id, content: 'Linked evidence' });
