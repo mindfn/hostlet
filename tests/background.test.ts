@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -6,6 +7,7 @@ import { test } from 'node:test';
 import type { Events } from '../src/runtime/runtime.ts';
 import { JobHistory } from '../src/plugins/background/history.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
+import { liveProcess } from './fixtures/live-process.ts';
 import { mention, pauseTurnInput, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -862,7 +864,7 @@ test('a background job and its stop action settle even when a detached descendan
     "import { spawn } from 'node:child_process';",
     "import { writeFileSync } from 'node:fs';",
     'const [pidFile] = process.argv.slice(2);',
-    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', pidFile], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });",
     'writeFileSync(pidFile, String(child.pid));',
     'child.unref();',
     "console.log('leader-exited');",
@@ -873,6 +875,7 @@ test('a background job and its stop action settle even when a detached descendan
       if (!existsSync(file)) continue;
       const pid = Number(readFileSync(file, 'utf8'));
       if (!pid) continue;
+      if (process.platform !== 'win32' && !spawnSync('ps', ['-ww', '-p', String(pid), '-o', 'command='], { encoding: 'utf8' }).stdout?.includes(file)) continue;
       try { process.kill(pid, 'SIGKILL'); } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
       }
@@ -880,24 +883,41 @@ test('a background job and its stop action settle even when a detached descendan
   };
   try {
     const background = t.host.runtime.get('background');
+    const holderAtExit = async (id: string, file: string) => {
+      const { proc } = background.get(id)!.child!;
+      await once(proc, 'exit');
+      const pid = Number(readFileSync(file, 'utf8'));
+      assert.ok(pid > 0);
+      assert.doesNotThrow(() => process.kill(pid, 0));
+      assert.equal(proc.stdout!.readableEnded, false, 'the descendant still holds stdout at leader exit');
+      return pid;
+    };
+    const checkCleanup = async (pid: number) => {
+      // POSIX reaps marked descendants; Windows taskkill needs the root to still exist.
+      if (process.platform === 'win32') assert.doesNotThrow(() => process.kill(pid, 0));
+      else await until(() => !liveProcess(pid), 'the watchdog to reap the detached stdio holder');
+    };
     const autoPid = join(topic.dir, 'auto.pid');
     pidFiles.push(autoPid);
     const autoId = background.start({ topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" "${script}" "${autoPid}"` });
-    await until(() => !background.get(autoId), 'job with detached stdio holder to settle automatically', 3000);
+    const [autoHolder] = await Promise.all([
+      holderAtExit(autoId, autoPid),
+      until(() => !background.get(autoId), 'job with detached stdio holder to settle automatically', 3000),
+    ]);
     const autoRow = (await jobs(t, topic.id, true)).find(({ id }) => id === autoId)!;
     assert.equal(autoRow.status, 'completed');
     assert.equal(autoRow.code, 0);
-    assert.doesNotThrow(() => process.kill(Number(readFileSync(autoPid, 'utf8')), 0));
+    await checkCleanup(autoHolder);
 
     const stopPid = join(topic.dir, 'stop.pid');
     pidFiles.push(stopPid);
     const stopId = background.start({ topicId: topic.id, memberId: ann.id, command: `"${process.execPath}" "${script}" "${stopPid}"` });
-    await once(background.get(stopId)!.child!.proc, 'exit');
+    const stopHolder = await holderAtExit(stopId, stopPid);
     await t.host.runtime.get('entry').invoke('instances.job_stop', { id: stopId });
     await until(() => !background.get(stopId), 'stopped job with detached stdio holder to settle immediately', 1000);
     const stopRow = (await jobs(t, topic.id, true)).find(({ id }) => id === stopId)!;
     assert.equal(stopRow.status, 'canceled');
-    assert.doesNotThrow(() => process.kill(Number(readFileSync(stopPid, 'utf8')), 0));
+    await checkCleanup(stopHolder);
   } finally {
     reapAll();
     await t.close();
