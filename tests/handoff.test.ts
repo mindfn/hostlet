@@ -571,8 +571,10 @@ test('an interrupted offline withdrawal heals both channel.jsonl and SQLite on r
 });
 
 test('a background job from a discarded scoped turn stays hidden, and a vanished origin omits the command', async (tCtx) => {
-  const secretCmd = `sleep 30 # SECRET_SCOPED_CMD`;
-  const vanishedCmd = `sleep 30 # SECRET_VANISHED_CMD`;
+  // Keep both commands running across platforms: Windows cmd.exe has neither `sleep` nor `#` comments,
+  // and a job that exits at once reports completion in an extra turn the strict `idle(3)` below counts.
+  const secretCmd = `node -e "setTimeout(() => {}, 60000) // SECRET_SCOPED_CMD"`;
+  const vanishedCmd = `node -e "setTimeout(() => {}, 60000) // SECRET_VANISHED_CMD"`;
   const client = controlledPlugin('job-noreply');
   const t = await testHost(undefined, [client.plugin]);
   tCtx.after(() => t.close());
