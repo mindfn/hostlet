@@ -48,7 +48,8 @@ export class JobHistory {
     });
     if (file) {
       try {
-        for await (const line of file.readLines()) {
+        // Let finally await the native close before Windows can rename over the journal.
+        for await (const line of file.readLines({ autoClose: false })) {
           if (!line) continue;
           const row = JSON.parse(line) as JobRecord;
           rows.set(row.id, row);

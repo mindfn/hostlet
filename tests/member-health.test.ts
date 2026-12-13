@@ -75,45 +75,50 @@ test('a managed account whose adapter was unloaded reports the account remedy on
   assert.equal(healthCard(t, healthy), undefined, 'an unrelated healthy account is unaffected');
 });
 
-test('real adapter pipes report structured network, account and provider failures including before dispatch', async (ctx) => {
-  const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
-  ctx.after(() => t.close());
-  await noProbes(t);
-  const cases: [string, string, string, TurnFailure | undefined][] = [
-    ['codex', 'codex', 'network', 'network'], ['codex', 'codex', 'account', 'account'],
-    ['codex', 'codex', 'provider', 'provider'], ['codex', 'codex', 'startup-auth', 'account'],
-    ['codex', 'codex', 'unknown', undefined], ['codex', 'codex', 'canceled', undefined],
-    ['claude', 'claude', 'network', 'network'], ['claude', 'claude', 'network-timeout', 'network'], ['claude', 'claude', 'provider', 'provider'],
-    ['claude', 'claude', 'account', 'account'], ['claude', 'claude', 'startup-auth', 'account'],
-    ['claude', 'claude', 'unknown', undefined], ['claude', 'claude', 'success', undefined],
-    ['acp', 'kimi', 'network', 'network'], ['acp', 'opencode', 'provider', 'provider'],
-    ['acp', 'kimi', 'startup-auth', 'account'], ['acp', 'kimi', 'unknown', undefined],
-    ['acp', 'devin', 'devin-rate-limit', 'account'], ['acp', 'devin', 'devin-unavailable', 'provider'],
-    ['acp', 'devin', 'devin-permission', 'account'], ['acp', 'devin', 'devin-unknown', undefined],
-  ];
-  for (const [index, [protocol, adapter, scenario, category]] of cases.entries()) {
-    const member = save(t, 'Client ' + index, protocol, scenario, adapter);
-    const topic = t.topics.create({ title: 'Test ' + index });
-    say(t, topic, member);
-    const turn = await failure(t, topic, member, scenario === 'success' ? 'completed' : scenario === 'canceled' ? 'canceled' : 'failed');
-    assert.equal(turn.failure, category, protocol + '/' + scenario);
-    assert.equal(t.messages.get(turn.replyId)?.turnId, turn.id);
-    assert.equal(t.members.get(member.id)?.enabled, true);
-    if (scenario === 'startup-auth' && protocol !== 'claude') assert.equal(turn.dispatchedAt, null);
-    assert.equal(!!healthCard(t, member), category === 'account' || category === 'provider');
-    const recoveryCard = cards(t).find((card) => card.key === 'recovery.fail:' + turn.replyId);
-    assert.equal(!!recoveryCard, turn.status === 'failed' && category === undefined, protocol + '/' + scenario);
-    if (recoveryCard) {
-      assert.equal(recoveryCard.open, 'chat-' + topic.id + '/' + turn.replyId);
-      assert.deepEqual(recoveryCard.actions?.[0]?.body, { turnId: turn.id });
+const pipeCases: ['codex' | 'claude' | 'acp', string, string, TurnFailure | undefined][] = [
+  ['codex', 'codex', 'network', 'network'], ['codex', 'codex', 'account', 'account'],
+  ['codex', 'codex', 'provider', 'provider'], ['codex', 'codex', 'startup-auth', 'account'],
+  ['codex', 'codex', 'unknown', undefined], ['codex', 'codex', 'canceled', undefined],
+  ['claude', 'claude', 'network', 'network'], ['claude', 'claude', 'network-timeout', 'network'], ['claude', 'claude', 'provider', 'provider'],
+  ['claude', 'claude', 'account', 'account'], ['claude', 'claude', 'startup-auth', 'account'],
+  ['claude', 'claude', 'unknown', undefined], ['claude', 'claude', 'success', undefined],
+  ['acp', 'kimi', 'network', 'network'], ['acp', 'opencode', 'provider', 'provider'],
+  ['acp', 'kimi', 'startup-auth', 'account'], ['acp', 'kimi', 'unknown', undefined],
+  ['acp', 'devin', 'devin-rate-limit', 'account'], ['acp', 'devin', 'devin-unavailable', 'provider'],
+  ['acp', 'devin', 'devin-permission', 'account'], ['acp', 'devin', 'devin-unknown', undefined],
+];
+
+// Keep real pipes sequential, but don't charge every protocol to one test deadline.
+for (const [protocol, expectedRecoveries] of [['codex', 1], ['claude', 1], ['acp', 2]] as const) {
+  test(`real adapter pipes report structured network, account and provider failures including before dispatch: ${protocol}`, async (ctx) => {
+    const t = await testHost(undefined, [acpHooksAdapterPlugin()]);
+    ctx.after(() => t.close());
+    await noProbes(t);
+    for (const [index, [wire, adapter, scenario, category]] of pipeCases.entries()) {
+      if (wire !== protocol) continue;
+      const member = save(t, 'Client ' + index, protocol, scenario, adapter);
+      const topic = t.topics.create({ title: 'Test ' + index });
+      say(t, topic, member);
+      const turn = await failure(t, topic, member, scenario === 'success' ? 'completed' : scenario === 'canceled' ? 'canceled' : 'failed');
+      assert.equal(turn.failure, category, protocol + '/' + scenario);
+      assert.equal(t.messages.get(turn.replyId)?.turnId, turn.id);
+      assert.equal(t.members.get(member.id)?.enabled, true);
+      if (scenario === 'startup-auth' && protocol !== 'claude') assert.equal(turn.dispatchedAt, null);
+      assert.equal(!!healthCard(t, member), category === 'account' || category === 'provider');
+      const recoveryCard = cards(t).find((card) => card.key === 'recovery.fail:' + turn.replyId);
+      assert.equal(!!recoveryCard, turn.status === 'failed' && category === undefined, protocol + '/' + scenario);
+      if (recoveryCard) {
+        assert.equal(recoveryCard.open, 'chat-' + topic.id + '/' + turn.replyId);
+        assert.deepEqual(recoveryCard.actions?.[0]?.body, { turnId: turn.id });
+      }
     }
-  }
-  assert.equal(cards(t).some((card) => card.key === 'recovery.outage'), false);
-  assert.equal(cards(t).filter((card) => card.key?.startsWith('recovery.')).length, 4);
-  const hostLog = readFileSync(join(t.home, 'logs', 'host.log'), 'utf8');
-  assert.match(hostLog, /unclassified prompt rpc error \(code=-32603 data=\{"cognition\.ai\/errorKind":"unknown"\}\)/);
-  assert.doesNotMatch(hostLog, /unclassified prompt rpc error.*resource_exhausted/);
-});
+    assert.equal(cards(t).some((card) => card.key === 'recovery.outage'), false);
+    assert.equal(cards(t).filter((card) => card.key?.startsWith('recovery.')).length, expectedRecoveries);
+    const hostLog = readFileSync(join(t.home, 'logs', 'host.log'), 'utf8');
+    if (protocol === 'acp') assert.match(hostLog, /unclassified prompt rpc error \(code=-32603 data=\{"cognition\.ai\/errorKind":"unknown"\}\)/);
+    assert.doesNotMatch(hostLog, /unclassified prompt rpc error.*resource_exhausted/);
+  });
+}
 
 test('adapter rate-limit metadata reaches turn records end to end', async (ctx) => {
   const t = await testHost(undefined, [acpHooksAdapterPlugin()]);

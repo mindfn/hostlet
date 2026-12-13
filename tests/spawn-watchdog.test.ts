@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startChild } from '../src/core/spawn.ts';
+import { liveProcess } from './fixtures/live-process.ts';
 import { testDirectory, until } from './helpers.ts';
 
 const windows = process.platform === 'win32';
@@ -19,12 +20,6 @@ function groups(): Set<number> {
   assert.equal(ps.status, 0, ps.stderr);
   const pids = ps.stdout.trim().split('\n').map((line) => line.trim().split(/\s+/));
   return new Set(pids.filter(([, state]) => state && !state.startsWith('Z')).map(([id]) => Number(id)));
-}
-
-function liveProcess(pid: number): { parent: number; group: number } | undefined {
-  const { stdout } = spawnSync('ps', ['-p', String(pid), '-o', 'ppid=,pgid=,stat='], { encoding: 'utf8' });
-  const [parent, group, state] = stdout.trim().split(/\s+/);
-  if (state && !state.startsWith('Z')) return { parent: Number(parent), group: Number(group) };
 }
 
 async function detachedLeaf(record: string, parent: number): Promise<number> {
