@@ -17,8 +17,13 @@ const ARCHES = (process.env.HOSTLET_DESKTOP_ARCHES ?? (windows ? 'x64' : 'arm64,
 const here = fileURLToPath(new URL('..', import.meta.url));
 const repo = resolve(here, '..', '..');
 const stage = join(here, 'stage');
-// npm is npm.cmd on Windows; tar is the system's bsdtar there (it also reads zip).
-const run = (command, commandArgs, cwd) => execFileSync(command, commandArgs, { cwd, stdio: 'inherit', shell: process.platform === 'win32' && command === 'npm' });
+// npm runs as the npm that runs this script (npm_execpath, its JavaScript entry) on this Node, never through a shell, so
+// paths with spaces stay one argument; on Windows tar is the system's bsdtar (it also reads zip).
+const npmCli = process.env.npm_execpath;
+if (!npmCli || !/\.c?js$/.test(npmCli)) throw new Error('run this through npm (npm run stage / npm run stage:win)');
+const run = (command, commandArgs, cwd) => command === 'npm'
+  ? execFileSync(process.execPath, [npmCli, ...commandArgs], { cwd, stdio: 'inherit' })
+  : execFileSync(command, commandArgs, { cwd, stdio: 'inherit' });
 const tar = process.platform === 'win32' ? join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe') : 'tar';
 
 rmSync(stage, { recursive: true, force: true });

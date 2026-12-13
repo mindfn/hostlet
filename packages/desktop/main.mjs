@@ -10,6 +10,7 @@ import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { tcpListeners } from './listening.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ORIGIN = 'hostlet://app';
@@ -335,9 +336,11 @@ async function smoke() {
     : run('pgrep', ['-P', String(host.pid)]);
   const pids = [String(host.pid), ...children.split(/\r?\n/).map((one) => one.trim()).filter(Boolean)];
   result.hostProcesses = pids.length;
-  result.tcpListening = WINDOWS
-    ? powershell(`Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { @(${pids.join(',')}) -contains $_.OwningProcess } | ForEach-Object { "$($_.LocalAddress):$($_.LocalPort)" }`)
-    : run('lsof', ['-nP', '-a', '-iTCP', '-sTCP:LISTEN', '-p', pids.join(',')]);
+  const exec = (command, commandArgs) => execFileSync(command, commandArgs, { encoding: 'utf8' });
+  const listeners = (list) => { try { return tcpListeners(list, { exec }); } catch (error) { return { error: String(error.message ?? error) }; } };
+  // The query sees a listener that is known to be there (this process's test page), so "none" for the host is real.
+  result.shellListening = listeners([process.pid]);
+  result.tcpListening = listeners(pids);
   // The host refuses a request over its socket without the key.
   result.withoutKey = await new Promise((resolve) => {
     const req = request({ socketPath: socket, path: '/', headers: { host: 'app' } }, (res) => { res.resume(); resolve(res.statusCode); });
@@ -349,7 +352,9 @@ async function smoke() {
   const ok = result.about === 200 && result.change === 200 && result.open?.open === 'builtin' && result.events === 'open'
     && result.bridge === 'object' && result.local === true && result.crossOriginCreated === false
     && result.crossOrigin.length === 1 && result.crossOrigin[0].origin === new URL(otherUrl).origin && result.crossOrigin[0].status === 403 && result.builtinBrowser === otherUrl && result.permissions.console === 'granted' && result.permissions.site !== 'granted' && result.permissions.frame !== 'granted'
-    && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.tcpListening === '' && result.withoutKey === 403;
+    && result.otherHost === 404 && result.browserPagesDestroyed === true && result.hostProcesses === 2 && result.withoutKey === 403
+    && Array.isArray(result.shellListening) && result.shellListening.some((one) => one.endsWith(`:${new URL(otherUrl).port}`))
+    && Array.isArray(result.tcpListening) && result.tcpListening.length === 0;
   process.exitCode = ok ? 0 : 1;
   app.quit();
 }

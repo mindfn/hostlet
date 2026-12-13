@@ -9,5 +9,6 @@ import { fileURLToPath } from 'node:url';
 const here = fileURLToPath(new URL('..', import.meta.url));
 const version = readFileSync(join(here, 'stage', 'version'), 'utf8').trim();
 const target = process.argv.includes('--win') ? ['--win', 'nsis', '--x64'] : ['--mac', 'dmg', '--arm64', '--x64'];
-const builder = join(here, 'node_modules', '.bin', process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder');
-execFileSync(builder, [...target, `-c.extraMetadata.version=${version}`], { cwd: here, stdio: 'inherit', shell: process.platform === 'win32' });
+// electron-builder's own JavaScript entry on this Node: no shell, so every argument keeps its boundaries.
+const builder = join(here, 'node_modules', 'electron-builder', 'cli.js');
+execFileSync(process.execPath, [builder, ...target, `-c.extraMetadata.version=${version}`], { cwd: here, stdio: 'inherit' });
