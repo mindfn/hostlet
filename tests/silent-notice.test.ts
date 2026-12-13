@@ -121,6 +121,9 @@ test('main-line operational notices become silentHandled only after all recipien
   assert.equal((await fetchDetail(nFailed.id)).silentHandled, undefined, 'failed reply never collapses notice');
 
   // 4. Cards, conversational senders (owner, external IM connector) and in-floor notices never collapse.
+  // Queue all four before Ann wakes. Otherwise the first send opens a turn at once, and the rest are appended to it
+  // whenever it is dispatched before their append input is ready; the echo client then answers the append aloud.
+  t.a2a.hold(true);
   const { message: nCard } = t.a2a.send({
     topicId: topic.id,
     from: fixtures.notifier().sender,
@@ -149,6 +152,7 @@ test('main-line operational notices become silentHandled only after all recipien
     content: '!say NO_REPLY\n历史楼内通知',
   });
   const specialIds = [nCard.id, mOwner.id, mBridge.id, nInFloor.id];
+  t.a2a.hold(false);
   await until(() => t.a2a.unread(topic.id).length === 0 && t.a2a.live(topic.id).length === 0
     && specialIds.every((id) => endedEvents.some((e) => e.discardedReplyId != null && e.turn.silent?.read.includes(id))),
     'all four non-collapsible messages read silently');

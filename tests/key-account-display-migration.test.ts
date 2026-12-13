@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { migrateKeyAccountDisplay } from '../scripts/migrate-key-account-display.ts';
+import { assertPrivateFile } from './file-permissions.ts';
 
 test('account display migration previews and backs up metadata, preserving the selected method, keys, and custom directory', (t) => {
   const home = mkdtempSync(join(tmpdir(), 'hostlet-key-display-'));
@@ -32,7 +33,7 @@ test('account display migration previews and backs up metadata, preserving the s
   const result = migrateKeyAccountDisplay(home, catalog, true);
   assert.deepEqual(result.changes, changes);
   assert.equal(readFileSync(result.backup!, 'utf8'), before);
-  for (const path of [file, result.backup!]) assert.equal(statSync(path).mode & 0o777, 0o600);
+  for (const path of [file, result.backup!]) assertPrivateFile(path);
   assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), [
     items[0],
     { ...items[1], adapterTitle: 'Example client', methodName: 'Plan login', icon: '/clients/example.svg', color: 'blue' },

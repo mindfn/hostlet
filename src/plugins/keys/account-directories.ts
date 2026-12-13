@@ -1,7 +1,7 @@
-import { chmodSync, lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync } from 'node:fs';
+import { lstatSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { HttpError, newId } from 'hostlet/sdk';
+import { HttpError, newId, protectPrivateDirectory } from 'hostlet/sdk';
 import type { Home } from 'hostlet/sdk';
 
 /** The chosen login method id. Absent means the client's only method; a client with several methods requires choosing one. */
@@ -66,10 +66,10 @@ export function accountDirectories(home: Home) {
     },
     /**
      * Prepare the account directory but do not register anything yet: the caller initializes the client first and
-     * commits the registration only after that succeeds. Returns whether this call created the directory and, for a
-     * pre-existing empty directory, its original mode so a failed initialization can restore it.
+     * commits the registration only after that succeeds. Returns whether this call created the directory and a rollback
+     * that restores a pre-existing empty directory's permissions after failed initialization.
      */
-    create(account: Account, requested: string | undefined, accounts: Account[]): { created: boolean; mode?: number } {
+    create(account: Account, requested: string | undefined, accounts: Account[]): { created: boolean; restore: () => void } {
       const input = requested?.trim().replace(/^~(?=\/|$)/, () => homedir()) || path(account);
       if (!isAbsolute(input)) throw new HttpError(400, '请填写完整的账号目录路径');
       const dir = physical(resolve(input));
@@ -80,12 +80,16 @@ export function accountDirectories(home: Home) {
         const homePath = physical(home.root);
         account.dir = contains(homePath, dir) ? relative(homePath, dir) : dir;
       }
-      if (existing) chmodSync(dir, 0o700);
-      else {
+      if (!existing) {
         mkdirSync(dirname(dir), { recursive: true, mode: 0o700 });
         mkdirSync(dir, { mode: 0o700 });
       }
-      return { created: !existing, ...(existing ? { mode: existing.mode & 0o777 } : {}) };
+      try {
+        return { created: !existing, restore: protectPrivateDirectory(dir) };
+      } catch (error) {
+        if (!existing) rmdirSync(dir);
+        throw error;
+      }
     },
   };
 }

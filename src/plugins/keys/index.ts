@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -436,9 +436,9 @@ export default function keysPlugin(home: Home): Plugin {
             const rollback = () => {
               if (outcome.created) rmSync(dir(account), { recursive: true, force: true });
               else {
-                // A pre-existing empty directory stays: drop what initialization wrote and restore its original mode.
+                // A pre-existing empty directory stays: drop what initialization wrote and restore its original permissions.
                 for (const entry of readdirSync(dir(account))) rmSync(join(dir(account), entry), { recursive: true, force: true });
-                if (outcome.mode !== undefined) chmodSync(dir(account), outcome.mode);
+                outcome.restore();
               }
               clearSecret(account.id);
             };

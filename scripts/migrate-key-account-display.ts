@@ -1,7 +1,8 @@
 // One-time offline migration. See docs/host-design.md, "Member configuration".
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { preparePrivateFiles } from '../packages/platform/src/files.ts';
 
 type RecordData = Record<string, unknown>;
 type Change = { id: string; adapter: string; fallback: ('adapterTitle' | 'methodName')[] };
@@ -61,11 +62,11 @@ export function migrateKeyAccountDisplay(home: string, catalog: unknown, apply =
   mkdirSync(backups, { mode: 0o700, recursive: true });
   const backupDir = mkdtempSync(join(backups, 'key-account-display-'));
   const backup = join(backupDir, 'keys.json');
-  copyFileSync(file, backup);
-  chmodSync(backup, 0o600);
   const staging = mkdtempSync(join(dirname(file), '.key-account-display-'));
   try {
     const next = join(staging, 'keys.json');
+    preparePrivateFiles([backup, next]);
+    writeFileSync(backup, source, { mode: 0o600 });
     writeFileSync(next, `${JSON.stringify(items, null, 2)}\n`, { mode: 0o600 });
     renameSync(next, file);
   } finally {
