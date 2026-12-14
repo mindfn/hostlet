@@ -6205,10 +6205,10 @@ test('a standalone silent turn keeps its empty reply and the same step target fr
   assert.equal(run("chat().items.filter(x => x.mid === 'quiet').length"), 1);
   assert.equal(run('quiet().kind'), 'peer');
   assert.equal(run('quiet().steps'), '1 步');
-  assert.equal(run('quiet().segs[0].status.text'), '（无正文内容）');
+  assert.equal(run('quiet().segs[0].status.text'), '(No Text Content)');
   assert.equal(run('quiet().text'), '');
   assert.equal(run("chat().items.find(x => x.mid === 'asked').delivery[0].state"), 'read');
-  assert.equal(run('hlRunTurn(HL.topic, completed, posted).title'), '（无正文内容）');
+  assert.equal(run('hlRunTurn(HL.topic, completed, posted).title'), '(No Text Content)');
   assert.equal(run('hlRunTurn(HL.topic, completed, posted).go'), 'chat-here/quiet');
 
   await run(`
@@ -16489,7 +16489,7 @@ test('empty replies keep ordinary message actions, their address and a zero-step
     assert.match(run('rows()[0].segs[0].html'), /第二行详情/);
     assert.equal(run('rows()[1].kind'), 'peer');
     assert.equal(run('rows()[1].actx.mid'), 'ack');
-    assert.equal(run('rows()[1].segs[0].status.text'), '（无正文内容）');
+    assert.equal(run('rows()[1].segs[0].status.text'), '(No Text Content)');
     assert.equal(run('rows()[1].steps'), '0 步');
     assert.equal(run('rows()[1].turnId'), 'turn-ack');
     assert.equal(run("hlRunTurn(HL.topic, { id: 'turn-ack', replyId: 'ack', status: 'completed' }, reply).go"), 'chat-top_here/ack');
