@@ -160,8 +160,7 @@ export interface Topics {
   children(id: string | null): Topic[];
   hasActiveChildren(id: string): boolean;
   navigationCounts(): { total: number; archiveCount: number };
-  tags(): string[];
-  page(view: TopicPage, parentId: string, q: string, tag: string, after: TopicCursor | null, limit: number): Topic[];
+  page(view: TopicPage, parentId: string, q: string, after: TopicCursor | null, limit: number): Topic[];
   status: TopicStatus;
   treeVersion(): number;
   /** From the root down to the topic itself. */
@@ -701,8 +700,7 @@ export function topicsPlugin(home: Home): Plugin {
         children: (id) => index.children(id).map((child) => all.get(child)!),
         hasActiveChildren: index.hasChildren,
         navigationCounts: index.counts,
-        tags: index.tags,
-        page: (view, parentId, q, tag, after, limit) => index.page(view, parentId, q, tag, after, limit).map((id) => all.get(id)!),
+        page: (view, parentId, q, after, limit) => index.page(view, parentId, q, after, limit).map((id) => all.get(id)!),
         status,
         treeVersion: () => treeVersion,
         path: pathOf,
