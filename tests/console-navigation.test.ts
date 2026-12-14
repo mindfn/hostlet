@@ -4145,6 +4145,13 @@ test('a multiline hook action keeps the original line endings when the editor te
   assert.equal(nav.run(`editorValue = ${JSON.stringify(edited)}; saveRules(); sent`), edited);
 });
 
+test('a turn opens at the address the host gives it, falling back to its reply', () => {
+  const nav = consoleNav(true);
+  assert.equal(nav.run("hlTurnAddress({ id: 'top_x' }, { anchor: 'msg_read' }, 'msg_gone')"), 'chat-top_x/msg_read');
+  assert.equal(nav.run("hlTurnAddress({ id: 'top_x' }, { anchor: null }, 'msg_gone')"), '');
+  assert.equal(nav.run("hlTurnAddress({ id: 'top_x' }, { turnId: 'live' }, 'msg_reply')"), 'chat-top_x/msg_reply');
+});
+
 test('dialog textareas keep the original line endings until the text is edited', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js');

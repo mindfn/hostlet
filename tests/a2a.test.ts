@@ -167,6 +167,23 @@ test('no mention can go back to an earlier available member in the conversation'
   await t.close();
 });
 
+test('an empty reply does not make its member the next default recipient', async () => {
+  const t = await testHost();
+  const { a, b, p, topic, idle } = setup(t);
+  const from = { kind: 'member' as const, id: p.id };
+  t.a2a.send({ topicId: topic.id, from, content: '@ann first' });
+  await until(idle, 'ann to answer');
+  t.a2a.send({ topicId: topic.id, from, content: '@bob just read this\n!say NO_REPLY' });
+  await until(idle, 'bob to read without replying');
+  const quiet = t.messages.page(topic.id).at(-1)!;
+  assert.equal(quiet.from.id, b.id);
+  assert.equal(quiet.content, '');
+  assert.deepEqual(t.messages.repliers(topic.id), [a.id]);
+  assert.deepEqual(t.say(topic.id, 'follow up').targets, [a.id]);
+  await until(idle, 'ann to answer the follow-up');
+  await t.close();
+});
+
 test('historical reply recipients are ordered by their newest visible completed replies', async () => {
   const t = await testHost();
   const { a, b, p, topic, idle } = setup(t);

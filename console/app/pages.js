@@ -574,7 +574,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     const from = hlFrom(m.from), model = hlTurnModel(live || turn) || (!live ? hlTurnModel(m) : '');
     const started = turn?.startedAt ?? m.createdAt;
     const meta = [model, hlMsgTime(started), took ? tc('hl.msg.took', took) : '', stateKey === 'hl.common.done' ? '' : state].filter(Boolean).join(' · ');
-    return { id: id, mid: m.id, memberId: m.from.id, byOwner: byOwner, toOwner: m.to?.includes(HL.owner.id), who: from, meta: meta, title: [name(m.from), meta].filter(Boolean).join(' · '), keep: true, items: items,
+    return { id: id, mid: m.id, go: hlTurnAddress(t, turn, m.id), memberId: m.from.id, byOwner: byOwner, toOwner: m.to?.includes(HL.owner.id), who: from, meta: meta, title: [name(m.from), meta].filter(Boolean).join(' · '), keep: true, items: items,
       about: [[tc('hl.msg.kvMember'), name(m.from)], [tc('hl.msg.kvModel'), model], [tc('hl.msg.kvBy'), by.join(tc('hl.common.sepList'))], [tc('hl.msg.kvStart'), hlMsgTime(started)], [tc('hl.msg.kvTook'), took], [tc('hl.msg.kvState'), state + (reason ? tc('hl.common.colon') + reason : '')],
         [tc('hl.msg.kvUsage'), [us.input != null ? tc('hl.msg.inputTokens', hlK(us.input)) : '', us.hit != null ? tc('hl.msg.cacheHitShort', us.hit) : '', us.output != null ? tc('hl.msg.outputTokens', hlK(us.output)) : ''].filter(Boolean).join(' · ')],
         [tc('hl.msg.kvContext'), u.contextSize && u.contextUsed != null ? tc('hl.msg.contextDetail', Math.round(100 * u.contextUsed / u.contextSize), hlK(u.contextUsed), hlK(u.contextSize)) : '']] };
@@ -611,7 +611,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
   }
   const detail = !pick ? { none: true, kv: [], go: '' } : { none: false, title: pick.title, kv: of.about.filter(function (x) { return x[1]; }).map(function (x) { return { k: x[0], v: x[1] }; }),
     md: pick.kind === 'say' || pick.kind === 'think' ? pick.text : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'tool' ? '' : pick.text, input: pick.input, output: pick.output,
-    go: of.mid ? 'chat-' + t.id + '/' + of.mid : '' };
+    go: of.go };
   const focus = scope ? (shown.length ? tc('hl.msg.trajFocusTitle', shown[0].title) : tc('hl.msg.trajFocusEmpty')) : '';
   const stepCount = shown.reduce(function (sum, g) { return sum + g.items.length; }, 0);
   return { groups: shown, focus: focus, none: !scope && !shown.length, stepCount: stepCount, detail: detail };
@@ -4078,6 +4078,11 @@ function hlContextGauge(usage, mark) {
     badge: pct == null ? null : { num: pct, at: at, tip: tip, aria: tip },
   };
 }
+/* A turn opens at its reply. A turn that ended before replies were always stored opens at what it read. */
+function hlTurnAddress(topic, turn, mid) {
+  const at = turn && turn.anchor !== undefined ? turn.anchor : mid;
+  return at ? 'chat-' + topic.id + '/' + at : '';
+}
 function hlRunTurn(topic, turn, message) {
   const mid = turn.replyId || turn.messageId, status = turn.status || 'running';
   message ||= turn.reply;
@@ -4087,7 +4092,7 @@ function hlRunTurn(topic, turn, message) {
   const title = hlLine(text, 60) || (status === 'running' ? tc('hl.run.replying')
     : hlReadReceipt(message) ? tc('hl.msg.readOnly') : message ? tc('hl.msg.noOutput') : tc('hl.run.turnAt', hlMsgTime(turn.startedAt)));
   return {
-    key: hlTurnId(turn), turnId: hlTurnId(turn), mid: mid, go: mid ? 'chat-' + topic.id + '/' + mid : '', title: title, who: turn.memberId, tone: HL_RUN_TONES[status],
+    key: hlTurnId(turn), turnId: hlTurnId(turn), mid: mid, go: hlTurnAddress(topic, turn, mid), title: title, who: turn.memberId, tone: HL_RUN_TONES[status],
     tools: (steps?.tools ?? tools.length) || '', failed: (steps?.failed ?? tools.filter(function (part) { return part.status === 'failed'; }).length) || '',
     took: turn.endedAt != null ? hlTook(turn.endedAt - turn.startedAt) : tc('hl.run.startedAt', hm(turn.startedAt)),
   };

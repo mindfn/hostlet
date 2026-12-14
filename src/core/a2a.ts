@@ -140,15 +140,22 @@ export const a2aPlugin: Plugin = {
     ctx.on('instances.busy_changed', ({ topicId }) => statusRunning(topicId));
     ctx.provide('a2a', a2a);
 
+    // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
+    const anchorOf = (turn: TurnRecord) => messages.storedRouting(turn.replyId) ? {}
+      : { anchor: turn.trace?.read[0] ?? turn.trace?.delivered[0] ?? null };
+    const canSee = (id: string, memberId: string) => {
+      const routing = messages.storedRouting(id);
+      return !!routing && visibleTo(routing.visibility, memberId);
+    };
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => {
-        const reply = messages.storedRouting(turn.replyId);
-        return reply && visibleTo(reply.visibility, memberId);
-      })
+      .filter((turn) => messages.storedRouting(turn.replyId) ? canSee(turn.replyId, memberId)
+        : !!turn.trace && [...turn.trace.read, ...turn.trace.delivered].length > 0
+          && [...turn.trace.read, ...turn.trace.delivered].every((id) => canSee(id, memberId)))
       .map((turn) => {
-        if (summary) return turnPreview(turn);
+        const anchor = anchorOf(turn);
+        if (summary) return { ...turnPreview(turn), ...anchor };
         const { trace, ...record } = turn;
-        return record;
+        return { ...record, ...anchor };
       });
     const entry = ctx.get('entry');
     ctx.effect(entry.group('channel', '主题的消息、回合、草稿、收件箱和通知'));
@@ -231,7 +238,7 @@ export const a2aPlugin: Plugin = {
           return turns.map((turn) => {
             const running = live.get(turn.id);
             const reply = messages.stored(turn.replyId);
-            return { ...(summary ? turnPreview(turn, true) : turn),
+            return { ...(summary ? turnPreview(turn, true) : turn), ...anchorOf(turn),
               ...(reply?.turnId === turn.id ? { reply: summary ? messagePreview(reply) : reply } : {}),
               ...(running ? { live: running } : {}) };
           });

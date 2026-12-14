@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TurnInit } from '../src/core/a2a.ts';
 import type { Message } from '../src/core/types.ts';
@@ -95,6 +97,33 @@ test('notifications keep their body and get one empty reply per reading turn, wi
   const page = await getJson<Message[]>(url + '/messages?limit=1&from=1');
   assert.deepEqual(page.map((row) => row.id), [source.id]);
   assert.deepEqual(t.messages.page(topicId).map((m) => m.id), [source.id, ended[1]!.turn.replyId]);
+});
+
+test('a turn that ended without a stored reply stays listed and opens at the message it read', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicId = t.topics.create({ title: 'Older history' }).id;
+  const url = `${t.host.url}/api/topics/${topicId}`;
+  const { message: source } = t.a2a.send({ topicId, from: owner, targets: [ann.id], content: '!tool\n!say NO_REPLY\nplease look' });
+  await until(() => !t.a2a.live(topicId).length && t.messages.page(topicId).length === 2, 'ann to read without replying');
+  const reply = t.messages.page(topicId)[1]!;
+  // Before replies were always stored, a quiet turn left no message row behind.
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.prepare('DELETE FROM messages WHERE id = ?').run(reply.id);
+  db.close();
+  type Listed = { id: string; replyId: string; anchor: string | null };
+  for (const path of ['/turns?summary=true', `/turns?summary=true&memberId=${ann.id}&withoutSession=true`, `/turns?summary=true&memberId=${ann.id}`]) {
+    const listed = await getJson<Listed[]>(url + path);
+    const turn = listed.find((item) => item.replyId === reply.id);
+    if (path.includes('withoutSession') && !turn) continue;   // the echo client may report a session
+    assert.ok(turn, path + ' keeps the turn');
+    assert.equal(turn.anchor, source.id, path + ' opens at the message the turn read');
+  }
+  const detail = await getJson<Listed[]>(url + '/turns?detail=true&summary=true');
+  assert.equal(detail.find((item) => item.replyId === reply.id)?.anchor, source.id);
+  const state = await getJson<{ turns: Listed[] }>(url + '/state?from=1&summary=true');
+  assert.equal(state.turns.find((item) => item.replyId === reply.id)?.anchor, source.id);
 });
 
 test('a new session keeps the single background position and separates failed notices from silent receipts', async () => {

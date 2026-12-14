@@ -1,4 +1,4 @@
-import { address, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import { address, hasContent, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Ctx, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
 import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
@@ -444,7 +444,7 @@ export function planProgress(
         if (queued) return queued;
         return blocked('failure', turn.error ?? undefined);
       }
-      silent = !!anchor && !found.reply.content.trim() && found.reply.read.includes(anchor);
+      silent = !!anchor && found.turn.status === 'completed' && !hasContent(found.reply) && found.reply.read.includes(anchor);
     }
     const last = Math.max(since, resumed, signals.lastWorkAt ?? 0);
     const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked?.turn, reminderId) : undefined;

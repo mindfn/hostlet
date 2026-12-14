@@ -799,6 +799,22 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   finish(calls.find((call) => call.input.turnId === bobTurn.turnId)!, 'completed');
   await untilStatus(t, (value) => value.cooldowns.length === 0, 'completed member reply to cancel cooldown');
 
+  // A member that reads the floor and says nothing leaves an empty reply. That is not progress: the cooldown stays.
+  const quietTopic = t.topics.create({ title: 'Quiet floor guard' });
+  const quiet = await startInThread(t, calls, quietTopic.id, ann);
+  failTurn(quiet.call, 'account', 'quota exhausted', Date.now() + 60_000);
+  await until(() => (t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId)), 'quiet cooldown');
+  t.a2a.send({ topicId: quietTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol, only if needed', replyTo: quiet.root.id, visibility: [carol.id, owner.id] });
+  await until(() => t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to start');
+  const quietTurn = t.a2a.live(quietTopic.id).find((item) => item.memberId === carol.id)!;
+  await until(() => calls.some((call) => call.input.turnId === quietTurn.turnId), 'carol quiet turn to reach the client');
+  calls.find((call) => call.input.turnId === quietTurn.turnId)!.emit({ type: 'turn_end', turn: quietTurn.turnId, outcome: 'completed' });
+  await until(() => !t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to settle');
+  await sleep(40);
+  assert.equal(t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId), true, 'an empty reply does not cancel the cooldown');
+  t.messages.publish({ topicId: quietTopic.id, from: owner, content: 'handled', replyTo: quiet.root.id });
+  await untilStatus(t, (value) => value.cooldowns.length === 0, 'owner progress to cancel the quiet cooldown');
+
   // Network outage recovery is pruned by the same floor progress and does not retry when connectivity returns.
   const beforeNetwork = calls.length;
   const networkTopic = t.topics.create({ title: 'Network floor guard' });

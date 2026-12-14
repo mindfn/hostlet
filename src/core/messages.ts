@@ -231,6 +231,12 @@ export function messageGist(message: Pick<Message, 'content' | 'attachments' | '
   const gist = said.length > 1 ? said[said.length - 1]! : withoutLeadingAttachments(message);
   return [...gist.slice(0, GIST_LIMIT * 2)].slice(0, GIST_LIMIT).join('');
 }
+/** Whether a message says anything: text, structured parts or attachments. An empty reply only settles what it read. */
+export function hasContent(m: Pick<Message, 'content' | 'parts' | 'attachments'>): boolean {
+  return m.content !== '' || m.parts.length > 0 || m.attachments.length > 0;
+}
+const HAS_CONTENT = "(content != '' OR parts != '[]' OR attachments != '[]')";
+
 /** A message as it leaves the host: the state of its references and the words that stand for it. */
 export function messagesOut(messages: Messages, items: Message[]) {
   return withDeletedRefs(messages, items).map((message) => ({ ...message, gist: messageGist(message) }));
@@ -508,7 +514,7 @@ export const messagesPlugin: Plugin = {
       ((db.prepare('SELECT MAX(seq) AS seq FROM messages WHERE topic_id = ?').get(topicId) as Row).seq as number | null) ?? 0;
     // Only messages with something to read contribute to unread counts and background context.
     const fromOthers = `deleted_at IS NULL AND NOT (from_kind = 'member' AND from_id = $reader)
-      AND (content != '' OR parts != '[]' OR attachments != '[]')`;
+      AND ${HAS_CONTENT}`;
     const countUnread = fromOthers + ' AND message_visible(to_members, $reader)';
     const countAfter = db.prepare(`
       SELECT COUNT(*) AS count FROM messages WHERE topic_id = $topic AND seq > $seq AND ${countUnread}
@@ -910,7 +916,7 @@ export const messagesPlugin: Plugin = {
       },
       repliers(topicId) {
         return (db.prepare(`
-          SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL
+          SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND ${HAS_CONTENT}
           GROUP BY from_id ORDER BY MAX(seq) DESC
         `).all(topicId) as Row[]).map((row) => row.from_id as string);
       },
