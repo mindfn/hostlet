@@ -108,15 +108,14 @@ function accept(scan: Scan, current: ScanDir, entries: Dirent[]): Leaf[] {
   return leaves;
 }
 
-/** A queued directory can have been removed or swapped for a link since it was discovered; only a real
-    directory inside the real artifacts root is ever opened. Anything unreadable is skipped as a unit. */
+// Missing or non-real directories have no eligible children. Only a truncated read returns undefined.
 function readDirSync(scan: Scan, current: ScanDir): Dirent[] | undefined {
   let handle: Dir | undefined;
   try {
-    if (!lstatSync(current.dir).isDirectory()) return;
+    if (!lstatSync(current.dir).isDirectory()) return [];
     const real = realpathSync.native(current.dir);
     if (!current.rel) scan.realRoot = real;
-    else if (relativeFile(scan.realRoot, real) !== current.rel) return;
+    else if (relativeFile(scan.realRoot, real) !== current.rel) return [];
     handle = opendirSync(current.dir);
     const entries: Dirent[] = [];
     for (;;) {
@@ -125,7 +124,8 @@ function readDirSync(scan: Scan, current: ScanDir): Dirent[] | undefined {
       if (!take(scan, entries, entry)) return;
     }
   } catch (error) {
-    return missing(error);
+    missing(error);
+    return [];
   } finally {
     handle?.closeSync();
   }
@@ -134,10 +134,10 @@ function readDirSync(scan: Scan, current: ScanDir): Dirent[] | undefined {
 async function readDirAsync(scan: Scan, current: ScanDir): Promise<Dirent[] | undefined> {
   let handle: Dir | undefined;
   try {
-    if (!(await lstat(current.dir)).isDirectory()) return;
+    if (!(await lstat(current.dir)).isDirectory()) return [];
     const real = await realpath(current.dir);
     if (!current.rel) scan.realRoot = real;
-    else if (relativeFile(scan.realRoot, real) !== current.rel) return;
+    else if (relativeFile(scan.realRoot, real) !== current.rel) return [];
     handle = await opendir(current.dir);
     const entries: Dirent[] = [];
     for (;;) {
@@ -146,7 +146,8 @@ async function readDirAsync(scan: Scan, current: ScanDir): Promise<Dirent[] | un
       if (!take(scan, entries, entry)) return;
     }
   } catch (error) {
-    return missing(error);
+    missing(error);
+    return [];
   } finally {
     await handle?.close();
   }
@@ -208,7 +209,7 @@ function directFileSync(scan: Scan, rel: string): LocalFile | undefined {
   const path = join(scan.realRoot, rel);
   try {
     const info = lstatSync(path);
-    if (info.isFile() && relativeFile(scan.realRoot, realpathSync.native(path)) === rel) return localFile(path, info);
+    if (info.isFile() && relativeFile(scan.realRoot, realpathSync.native(path)) === rel) return localFile(join(scan.root, rel), info);
   } catch (error) {
     return missing(error);
   }
@@ -218,7 +219,7 @@ async function directFileAsync(scan: Scan, rel: string): Promise<LocalFile | und
   const info = await lstat(path).catch(missing);
   if (!info?.isFile()) return;
   const real = await realpath(path).catch(missing);
-  if (real && relativeFile(scan.realRoot, real) === rel) return localFile(path, info);
+  if (real && relativeFile(scan.realRoot, real) === rel) return localFile(join(scan.root, rel), info);
 }
 
 /* When the root directory itself overflowed, its standard documents are still picked up one at a time
@@ -240,7 +241,15 @@ export function localFiles(topic: Topic, linkFiles = false, explicit?: Iterable<
   const scan = scanOpen(topic, linkFiles);
   scanRunSync(scan);
   if (!scan.realRoot) return scan.files;
-  const names = scan.skipped.has(dirResource(topic.id, '')) ? readdirSync(scan.root) : [];
+  let names: string[] = [];
+  if (scan.skipped.has(dirResource(topic.id, ''))) {
+    try {
+      names = readdirSync(scan.root);
+    } catch (error) {
+      missing(error);
+      return scan.files;
+    }
+  }
   for (const rel of priorityPaths(topic, names, explicit)) {
     const resource = topicResource(topic.id, rel);
     if (!scan.files.has(resource)) {
@@ -256,8 +265,13 @@ export async function snapshotFiles(topic: Topic, explicit?: Iterable<ResourceRe
   const scan = scanOpen(topic, false);
   await scanRunAsync(scan);
   if (!scan.realRoot) return { files: scan.files, skipped: scan.skipped };
-  const names = scan.skipped.has(dirResource(topic.id, '')) ? await readdir(scan.root).catch(missing) : [];
-  const rels = priorityPaths(topic, names ?? [], explicit);
+  const root = dirResource(topic.id, '');
+  const names = scan.skipped.has(root) ? await readdir(scan.root).catch(missing) : [];
+  if (!names) {
+    scan.skipped.delete(root);
+    return { files: scan.files, skipped: scan.skipped };
+  }
+  const rels = priorityPaths(topic, names, explicit);
   for (let at = 0; at < rels.length; at += 16) {
     const batch = rels.slice(at, at + 16);
     const found = await Promise.all(batch.map((rel) =>

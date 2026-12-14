@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { join } from 'node:path';
-import { mention, testHost, until } from './helpers.ts';
+import { mention, testDirectory, testHost, until } from './helpers.ts';
 import { topicPathResource, topicResource } from '../src/core/resource.ts';
+import { localFiles, snapshotFiles } from '../src/plugins/works/files.ts';
 import type { Plugin, ResourceChange, Work, WorkOp } from 'hostlet/sdk';
 
 type T = Awaited<ReturnType<typeof testHost>>;
@@ -31,6 +32,37 @@ function observed() {
     } satisfies Plugin,
   };
 }
+
+test('an absent artifacts root allows first-turn authorship and removing it clears the file record', async (ctx) => {
+  const { changes, plugin } = observed();
+  const t = await testHost(undefined, [plugin]);
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'First artifact' });
+  const entry = t.host.runtime.get('entry');
+  const folder = join(topic.dir, 'artifacts');
+  const resource = topicResource(topic.id, 'a.md');
+  renameSync(folder, join(topic.dir, 'tmp', 'empty'));
+  assert.equal((await snapshotFiles(topic)).skipped.size, 0);
+  await cliTurn(t, topic.id, ann.id, 'ann', () => {
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'a.md'), 'first');
+  });
+  const works = await entry.invoke('works.list', { id: topic.id, scope: 'own' }) as Work[];
+  const first = works.find((w) => w.id === resource);
+  assert.deepEqual([first?.by, first?.byBasis], [ann.id, 'turn']);
+  assert.deepEqual(journal(topic.dir).filter((op) => op.resource === resource).map((op) => [op.event, op.by]), [['create', ann.id]]);
+  assert.deepEqual(changes, [{ topicId: topic.id, resource, kind: 'created' }]);
+  changes.length = 0;
+  await cliTurn(t, topic.id, ann.id, 'ann', () => renameSync(folder, join(topic.dir, 'tmp', 'removed')));
+  await entry.invoke('works.list', { id: topic.id, scope: 'own' });
+  const book = JSON.parse(readFileSync(join(topic.dir, 'works.json'), 'utf8'));
+  assert.equal(book.files?.[resource], undefined);
+  assert.deepEqual(changes, [{ topicId: topic.id, resource, kind: 'deleted' }]);
+  writeFileSync(folder, 'not a directory');
+  assert.equal((await snapshotFiles(topic)).skipped.size, 0);
+  assert.equal(localFiles(topic).size, 0);
+});
 
 test('a burst of CLI files is one root invalidation, one journal append and full per-file attribution', async () => {
   const { changes, plugin } = observed();
@@ -102,6 +134,13 @@ test('enumeration stays bounded under overflow, priority files survive and cover
   const report = second.find((w) => w.id === topicResource(topic.id, 'big/report.md'));
   assert.ok(report, 'an explicit write inside the skipped directory is still listed');
   assert.equal(report!.byBasis, 'write');
+  const alias = join(testDirectory('works-alias-'), 'topic');
+  symlinkSync(topic.dir, alias, 'junction');
+  const aliased = { ...topic, dir: alias };
+  const id = topicResource(topic.id, 'big/report.md');
+  const expected = join(alias, 'artifacts', 'big', 'report.md');
+  assert.equal(localFiles(aliased, false, [id]).get(id)?.path, expected);
+  assert.equal((await snapshotFiles(aliased, [id])).files.get(id)?.path, expected);
   assert.equal((await entry.invoke('works.list', { id: topic.id, scope: 'own' }) as Work[]).length, second.length, 'listings are stable');
 
   /* A no-change turn over an overflowing tree must not fabricate thousands of deletions or creations. */
