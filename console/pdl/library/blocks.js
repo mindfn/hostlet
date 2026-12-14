@@ -780,23 +780,19 @@ function pvRepeat(b, items, root, draw, { key = b.itemKey, part = '', cacheOnly 
 Object.assign(PV.units, { each: 1, settings: 1, kv: 1, stats: 1 });
 /* 分组列表和平铺列表同一个逐页规则：按行数（跨组累计）一次多显示一页，超出的组不画，尾行写还剩几条。
    服务端游标（next）和排序列表（order）不在本地截断。 */
-function listGroupsPage(b, gid, gs, sc, root, tpl) {
-  if (b.next || b.order) return { groups: gs, more: '' };
+function listGroupsPage(b, gid, gs, sc, root, tpl, nextTail) {
+  if (b.next || b.order) return { groups: gs, more: nextTail || '' };
   const key = gid || PV.viewId + ':' + (typeof b.groups === 'string' ? b.groups : '');
   const len = function (items) { const info = pdlKeyedListInfo(items); return info ? info.keys.length : items.length; };
   const total = gs.reduce(function (n, g) { return n + len(g.items); }, 0);
-  const open = listOpenKey(gid);
-  let openAt = -1;
-  if (open != null) {
-    let pos = 0;
-    for (const g of gs) {
-      const at = listOpenAt(gid, g.items, tpl, root);
-      if (at >= 0) { openAt = pos + at; break; }
-      pos += len(g.items);
-    }
+  let openAt = -1, pos = 0;
+  for (const g of gs) {
+    const at = listFocusAt(gid, g.items, tpl, root);
+    if (at >= 0) openAt = pos + at;
+    pos += len(g.items);
   }
   const cap = listMoreCap(key, b.pagination ? pv(b.pagination.resetOn, sc, root) : undefined, openAt);
-  if (total <= cap) return { groups: gs, more: '' };
+  if (total <= cap) return { groups: gs, more: nextTail || '' };
   const out = []; let left = cap;
   for (const g of gs) {
     if (left <= 0) break;
@@ -808,12 +804,12 @@ function listGroupsPage(b, gid, gs, sc, root, tpl) {
   }
   return { groups: out, more: listNextTail('page:' + key, { act: 'listMore', args: { list: key }, enabled: true, busy: false, remaining: total - cap }) };
 }
-function pvListBody(b, sc, root) {
+function pvListBody(b, sc, root, nextTail) {
   const tpl = pdlLoc(typeof b.row === 'string' ? PDL_ROWS[b.row] : b.row);
   const useUnits = typeof pdlUnits === 'function';
   if (b.groups) {   /* 分组：组标题和行在同一个列表底里，均接入行级单元 */
     const cls = 'group lr-list' + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : ''), gid = pv(b.id, sc, root);
-    const paged = listGroupsPage(b, gid, pvList(b.groups, sc, root).filter(function (g) { return g.items.length || g.keep; }), sc, root, tpl);   /* keep：没有行的组也画组标题（比如一段还没有运行的会话） */
+    const paged = listGroupsPage(b, gid, pvList(b.groups, sc, root).filter(function (g) { return g.items.length || g.keep; }), sc, root, tpl, nextTail);   /* keep：没有行的组也画组标题（比如一段还没有运行的会话） */
     const gs = paged.groups;
     if (!gs.length) return '<div class="' + cls + '">' + emptyState({ html: pvText(b.empty, sc, root) }) + '</div>';
     const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; return { title: pv(t.title, g, r), count: t.count != null ? pv(t.count, g, r) : null, act: pv(t.act, g, r), args: pvArgsObj(t.args, g, r), more: m, who: g.who, meta: g.meta, items: g.items }; };
@@ -895,7 +891,7 @@ function pvListBody(b, sc, root) {
           }
         });
         const sigs = uRes.metas.map(function (m) { return m && m.colSig; }).filter(Boolean);
-        return '<div class="' + cls + '"' + lrColsFromSigs(sigs) + ' data-own="units">' + uRes.html + '</div>' + paged.more;
+        return listWithTail('<div class="' + cls + '"' + lrColsFromSigs(sigs) + ' data-own="units">' + uRes.html + '</div>', paged.more);
       }
     }
     const rows = gs.map(function (g) {
@@ -907,9 +903,9 @@ function pvListBody(b, sc, root) {
         return r;
       });
     });
-    return '<div class="' + cls + '"' + lrCols([].concat.apply([], rows)) + '>' + gs.map(function (g, gi) {
+    return listWithTail('<div class="' + cls + '"' + lrCols([].concat.apply([], rows)) + '>' + gs.map(function (g, gi) {
       return drawHead(g, root) + rows[gi].map(lrow).join('');
-    }).join('') + '</div>' + paged.more;
+    }).join('') + '</div>', paged.more);
   }
   const id = pv(b.id, sc, root), all = pvList(b.from, sc, root), q = b.searchable ? (LIST_Q.get(id) || '') : '';
   const pageKey = id || PV.viewId + ':' + (typeof b.from === 'string' ? b.from : '');
@@ -918,18 +914,19 @@ function pvListBody(b, sc, root) {
   const ordered = b.reverse ? sequence.slice().reverse() : sequence;
   const found = keyed ? ordered : listFind(ordered, q);
   const query = (b.pagination && pv(b.pagination.resetOn, sc, root)) ?? q;
-  const openAt = listOpenAt(id, found, tpl, root, keyed);
+  const openAt = listFocusAt(id, keyed ? pdlKeyedList(found, source.read, { sig: source.sig }) : found, tpl, root);
   const page = b.pagination?.mode === 'pages' && listPageWindow(pageKey, found.length, query, openAt);
   const start = page ? page.start : 0;
   const limit = page ? start + LIST_PAGE_N : b.order || b.inline || b.next || b.rows ? Infinity : listMoreCap(pageKey, query, openAt);
   const slice = start || found.length > limit ? found.slice(start, limit) : found;
   const items = keyed ? (slice === source.keys ? all : pdlKeyedList(slice, source.read, { sig: source.sig })) : slice;
-  const more = page ? page.controls : items.length < found.length ? listNextTail('page:' + pageKey, { act: 'listMore', args: { list: pageKey }, enabled: true, busy: false, remaining: found.length - items.length }) : '';
+  const pager = page ? page.controls : '';
+  const tail = page ? '' : items.length < found.length ? listNextTail('page:' + pageKey, { act: 'listMore', args: { list: pageKey }, enabled: true, busy: false, remaining: found.length - items.length }) : (nextTail || '');
   const esc = b.searchable ? Object.assign({}, sc, { q: q }) : sc;
   const orderAct = b.order ? pv(b.order, sc, root) : null;
   if (!items.length) {
     if (b.inline) return emptyState({ text: pvText(b.empty, sc, root) || tc('list.empty') });
-    return lrList(id, [], { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + more;
+    return lrList(id, [], { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + tail + pager;
   }
   if (useUnits) {
     const rowListId = b.inline || (tpl && tpl.moreAfter) ? null : id;
@@ -951,20 +948,20 @@ function pvListBody(b, sc, root) {
     });
     const sigs = uRes.metas.map(function (m) { return m && m.colSig; }).filter(Boolean);
     const ownAttr = uRes.keyed ? ' data-own="units"' : '';
-    if (b.inline) return '<div class="lr-inline"' + lrColsFromSigs(sigs) + ownAttr + '>' + uRes.html + '</div>';
-    if (tpl && tpl.moreAfter) return '<div class="group lr-list"' + lrColsFromSigs(sigs) + ownAttr + '>' + uRes.html + '</div>' + more;
+    if (b.inline) return '<div class="lr-inline"' + lrColsFromSigs(sigs) + ownAttr + '>' + uRes.html + '</div>' + tail;
+    if (tpl && tpl.moreAfter) return listWithTail('<div class="group lr-list"' + lrColsFromSigs(sigs) + ownAttr + '>' + uRes.html + '</div>', tail) + pager;
     const compact = uRes.metas.length && uRes.metas.every(function (m) { return m && m.compact; });
     const tr = b.rows ? lrColTracksFromSigs(sigs) : '';
     const attrs = b.rows ? (tr ? ' data-cols' : '') + scrollRows(b.rows, compact ? '--row-h-sm' : '--row-h', tr || null) : lrColsFromSigs(sigs);
     const ord = orderAct ? ' data-ocontainer="list:' + h(id) + '" data-order-act="' + h(orderAct) + '"' : '';
-    return '<div class="group lr-list' + (b.rows ? ' scroll' : '') + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : '') + '"' + attrs + ord + ownAttr + '>' + uRes.html + '</div>' + more;
+    return listWithTail('<div class="group lr-list' + (b.rows ? ' scroll' : '') + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : '') + '"' + attrs + ord + ownAttr + '>' + uRes.html + '</div>', tail) + pager;
   }
   if (tpl && tpl.moreAfter) {
     const rows = items.map(function (it) { return pvRowHtml(b.row, it, root, null); }).join('');
-    return b.inline ? '<div class="lr-inline"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' : '<div class="group lr-list"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' + more;
+    return b.inline ? '<div class="lr-inline"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>' + tail : listWithTail('<div class="group lr-list"' + lrCols(items.map(function (it) { return pvRow(b.row, it, root, null); })) + '>' + rows + '</div>', tail) + pager;
   }
   if (b.inline) { const rs = items.map(function (it) { return pvRow(b.row, it, root, null); }); return '<div class="lr-inline"' + lrCols(rs) + '>' + rs.map(lrow).join('') + '</div>'; }
-  return lrList(id, items.map(function (it) { return pvRow(b.row, it, root, id); }), { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }) + more;
+  return listWithTail(lrList(id, items.map(function (it) { return pvRow(b.row, it, root, id); }), { empty: pvText(b.empty, esc, root), emptyActs: b.emptyAction ? pvControl(b.emptyAction, esc, root) : '', rows: b.rows || 0, many: b.expand === 'many', order: orderAct, cls: (pv(b.scroll, sc, root) ? 'vw-scroll scroll' : '') }), tail) + pager;
 }
 /* 按 pane 的 min / max / fill 分配宽度：先满足 min；只有一栏时铺满；有 fill 时剩余给 fill，
    否则按各栏 min 的比例分，每个不超过 max，封顶后的余量再分给还能变宽的那几栏。
@@ -1249,7 +1246,7 @@ Object.assign(PDL_BLOCKS, {
     const pt = pv(b.partial, sc, root), q = b.searchable && n ? listQField(pv(b.id, sc, root)) : '';
     const acts = b.actions ? pvControls(b.actions, sc, root) : '';
     const lab = b.label ? lrSection(pvText(b.label, sc, root), q + acts, { count: b.count != null ? pv(b.count, sc, root) : null }) : q || acts ? '<div class="lr-section-label">' + q + acts + '</div>' : '';   /* 筛选框和列表的操作在列表自己的头里：有组标签时在它的行尾，没有时单独一行头 */
-    return lab + (pt ? '<div class="lr-partial" data-tone="warn" role="status">' + icon('alert', 14) + h(pt) + '</div>' : '') + pvListBody(b, sc, root) + listNextHtml(b.next, sc, root);
+    return lab + (pt ? '<div class="lr-partial" data-tone="warn" role="status">' + icon('alert', 14) + h(pt) + '</div>' : '') + pvListBody(b, sc, root, listNextHtml(b.next, sc, root));
   },
   tree: function (b, sc, root) {
     const nodes = pv(b.nodes, sc, root) || {}, pending = pv(b.pending, sc, root) || {};

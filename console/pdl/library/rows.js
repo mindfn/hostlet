@@ -32,7 +32,7 @@ function listNextRead(el, near) {
   if (!d.enabled || d.busy || el._nextRead || !el.checkVisibility()) return;
   el._nextRead = true; actFn(d.act)(d.args, el);
 }
-nearView('[data-list-next]', listNextRead);
+nearView('[data-list-next]', listNextRead, 3);   /* 尾行进入可视区外 3 行内才加载，首屏不会连环加载 */
 /* 消息流的顶端（和列表的下一页同一个做法）：最早那条消息滚到附近就加载更早的（登记的 STREAM_OLDER；正在加载、已经没有更早的它会拒绝），
    加载完还在附近就接着加载。看的是流里的第一条，不另加节点（流是带间距的 flex，多一个节点就多一段间距） */
 function streamOlderRead(el, near) {
@@ -184,11 +184,26 @@ INPUTS.listQ = function (e) { LIST_Q.set(e.target.id.slice(3), e.target.value); 
 const LIST_PAGE = pdlKeyed('listPage'), LIST_PAGE_N = 20;
 A.listMore = function (d) { const s = LIST_PAGE.peek(d.list); LIST_PAGE.set(d.list, { n: (s ? s.n : LIST_PAGE_N) + LIST_PAGE_N, query: s ? s.query : undefined }); render(true); };
 function listOpenKey(id) { return id && typeof FOLD_ROW === 'string' ? S.folds[FOLD_ROW + id] ?? null : null; }
-function listOpenAt(id, items, tpl, root, isKeys) {
-  const open = listOpenKey(id); if (open == null) return -1;
-  const keys = isKeys ? items : pdlUnitKeys(items, pvListKeyOf(tpl, root));
-  return keys ? keys.indexOf(String(open)) : -1;
+/* 列表正对着的行：展开着的那行（ui.openRow）和行模板 cur 选中的那行，取靠后的一个，翻页和加载更多都要把它画出来。
+   只有行模板声明了 cur 时才逐项读一遍。 */
+function listFocusAt(id, items, tpl, root) {
+  const info = pdlKeyedListInfo(items), open = listOpenKey(id);
+  let at = -1;
+  if (open != null) {
+    const keys = info ? info.keys : pdlUnitKeys(items, pvListKeyOf(tpl, root));
+    at = keys ? keys.indexOf(String(open)) : -1;
+  }
+  if (tpl && tpl.cur != null) {
+    const n = info ? info.keys.length : items.length;
+    for (let i = n - 1; i > at; i--) {
+      const it = info ? info.read(info.keys[i]) : items[i];
+      if (it && pv(tpl.cur, it, root)) { at = i; break; }
+    }
+  }
+  return at;
 }
+/* 加载更多的尾行是列表的最后一行：放进列表容器里（滚动的列表在框内滚到底才靠近）；逐页翻的翻页条在列表下面。 */
+function listWithTail(html, tail) { return tail ? html.slice(0, html.lastIndexOf('</div>')) + tail + '</div>' : html; }
 function listMoreCap(list, query, openAt) {
   const saved = LIST_PAGE.get(list);
   let n = saved && saved.query === query ? saved.n : LIST_PAGE_N;

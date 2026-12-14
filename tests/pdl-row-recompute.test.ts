@@ -426,10 +426,13 @@ test('long lists load 20 more rows from one tail row, across groups, reset on a 
     S.folds = S.folds || {};
     const tc0 = tc; tc = (k, ...a) => a.length ? k + ':' + a.join(',') : tc0(k);
     const records = Array.from({ length: 45 }, (_, i) => ({ id: 'p' + i, title: 'plan-' + i }));
-    const lazy = rows => pdlKeyedList(rows.map(r => r.id), id => records[Number(id.slice(1))]);
+    globalThis.curAt = -1;
+    const row = { layout: 'line', key: '@id', title: '@title', cur: '@cur' };
+    const recs = () => records.map((r, i) => Object.assign({}, r, { cur: i === curAt }));
+    const lazy = rows => pdlKeyedList(rows.map(r => r.id), id => recs()[Number(id.slice(1))]);
     globalThis.drawMore = (grouped, query) => pvBlocks([grouped
-      ? { type: 'list', id: 'more-g', groups: '$.groups', pagination: { resetOn: '$.query' }, row: { layout: 'line', key: '@id', title: '@title' } }
-      : { type: 'list', id: 'more-f', from: '$.rows', pagination: { resetOn: '$.query' }, row: { layout: 'line', key: '@id', title: '@title' } }
+      ? { type: 'list', id: 'more-g', scroll: true, groups: '$.groups', pagination: { resetOn: '$.query' }, row }
+      : { type: 'list', id: 'more-f', scroll: true, from: '$.rows', pagination: { resetOn: '$.query' }, row }
     ], {}, { query, rows: lazy(records), groups: [
       { key: 'a', title: 'A', count: 25, items: lazy(records.slice(0, 25)) },
       { key: 'b', title: 'B', count: 20, items: lazy(records.slice(25)) }
@@ -443,6 +446,7 @@ test('long lists load 20 more rows from one tail row, across groups, reset on a 
     assert.deepEqual(names(first), range(0, 20));
     assert.match(first, /data-list-next="page:more-[fg]"[^>]*><button[^>]*data-act="listNextGo"[^>]*>.*list\.loadMoreN:25/);
     assert.doesNotMatch(first, /list-pagination/);
+    assert.match(first, /^<div class="group lr-list vw-scroll scroll"[^]*<div class="list-next"[^]*<\/button><\/div><\/div>$/, 'the tail is the last row inside the scrolling list');
     run(`A.listMore({ list: ${JSON.stringify(list)} })`);
     assert.deepEqual(names(draw()), range(0, 40));
     assert.match(draw(), /list\.loadMoreN:5/);
@@ -454,6 +458,9 @@ test('long lists load 20 more rows from one tail row, across groups, reset on a 
     run(`S.folds['row:' + ${JSON.stringify(list)}] = 'p43'`);
     assert.deepEqual(names(draw('new')), range(0, 45), 'the open row is always drawn');
     run(`delete S.folds['row:' + ${JSON.stringify(list)}]`);
+    run('curAt = 30');
+    assert.deepEqual(names(draw('cur')), range(0, 40), 'the row selected with cur is always drawn');
+    run('curAt = -1');
   }
 });
 
