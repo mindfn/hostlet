@@ -124,6 +124,16 @@ test('a turn that ended without a stored reply stays listed and opens at the mes
   assert.equal(detail.find((item) => item.replyId === reply.id)?.anchor, source.id);
   const state = await getJson<{ turns: Listed[] }>(url + '/state?from=1&summary=true');
   assert.equal(state.turns.find((item) => item.replyId === reply.id)?.anchor, source.id);
+  // With its only source deleted the turn is still listed, but nothing is left to open.
+  t.messages.remove(source.id, owner.id);
+  const sessionId = (await getJson<(Listed & { sessionId: string | null })[]>(url + '/turns?summary=true'))
+    .find((item) => item.replyId === reply.id)!.sessionId;
+  const session = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '&withoutSession=true';
+  for (const path of [`/turns?summary=true&memberId=${ann.id}${session}`, `/turns?detail=true&summary=true&memberId=${ann.id}${session}`]) {
+    const turn = (await getJson<Listed[]>(url + path)).find((item) => item.replyId === reply.id);
+    assert.ok(turn, path + ' keeps the turn');
+    assert.equal(turn.anchor, null, path + ' gives no address once the source is deleted');
+  }
 });
 
 test('a new session keeps the single background position and separates failed notices from silent receipts', async () => {

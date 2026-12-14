@@ -5883,6 +5883,33 @@ test('the trajectory starts with a list and closes an explicitly selected step b
   assert.equal(run('chat().trajDetail.none'), true);
 });
 
+test('a turn without a stored reply keeps its selection while its steps load and pages back for nothing', async () => {
+  const run = consoleTrajectory();
+  run(`
+    let resolveDetail;
+    const pages = [];
+    HL.topic.more = true;
+    HL.topic.turns.old = { id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first', inputPreview: '旧的一轮' };
+    hlFetch = (_method, url) => {
+      if (url.includes('detail=true')) return new Promise(done => { resolveDetail = done; });
+      if (url.includes('/messages')) pages.push(url);
+      return Promise.resolve([]);
+    };
+    hlEarlier = async () => { pages.push('earlier'); };
+  `);
+  await run("A.hlRunTurnOpen({ mid: 'gone', turnId: 'old' })");
+  const key = "hlSessKey('helper','session:s-one')";
+  assert.equal(run('HU.trajTarget[' + key + ']'), 'old');
+  assert.ok(JSON.parse(run('scope()')).includes('gone'), 'the turn is listed before its steps arrive');
+  assert.equal(run('HU.trajTarget[' + key + ']'), 'old', 'the selection survives a model pass without steps');
+  run(`resolveDetail([{ id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first',
+    trace: { parts: [{ type: 'thinking', text: '旧的想法' }], read: ['first'], delivered: ['first'] } }])`);
+  await run('Promise.resolve()');
+  assert.equal(run('HU.trajTarget[' + key + ']'), 'old');
+  assert.equal(run('JSON.stringify(pages)'), '[]', 'no page is fetched for a reply that was never stored');
+  assert.equal(run("chat().traj.find(g => g.mid === 'gone').go"), 'chat-here/first');
+});
+
 test('the execution entry opens a whole session, locates the chosen turn, and follows the topic', async () => {
   const run = consoleTrajectory();
   run("A.hlRunTurnOpen({ mid: 'first' })");

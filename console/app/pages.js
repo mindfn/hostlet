@@ -518,7 +518,8 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     if (HL_DELETED.has(turn.replyId)) continue;
     const x = byReply.get(turn.replyId), id = hlTurnId(turn);
     const live = turn.endedAt == null && (x?.turn && hlTurnId(x.turn) === id ? x.turn : turn.live);
-    const m = x?.m || turn.reply || (turn.trace ? {
+    // A turn whose reply row predates stored empty replies has an anchor instead; it is listed by its own ID.
+    const m = x?.m || turn.reply || (turn.trace || turn.anchor !== undefined ? {
       id: turn.replyId, from: { kind: 'member', id: turn.memberId }, createdAt: turn.startedAt,
     } : null);
     if (!m) continue;
@@ -697,7 +698,8 @@ function hlSessModel(key) {
   const participant = t.participants ? t.participants.find(function (x) { return x.memberId === p.memberId; }) : null;
   const traj = hlTrajectory(hlChatAllEntries(t).all, { memberId: p.memberId }, '', pick, info.sessionId, target, participant ? participant.sessionId : null);
   if (pick && traj.detail.none) hlTrajPickOf()[key] = '';
-  if (target && !traj.groups.some(function (g) { return g.id === target; })) HU.trajTarget[key] = '';
+  // Keep the selection while the selected turn is still known; its steps may not have arrived yet.
+  if (target && !traj.groups.some(function (g) { return g.id === target; }) && !hlTurnRecords(t)[target]) HU.trajTarget[key] = '';
   return { trajMid: key, traj: traj.groups, trajFocus: info.title, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty') };
 }
 /* The combined projection for tests and tools: a session tab, or the legacy per-turn view. */
@@ -776,7 +778,8 @@ A.hlRunTurnOpen = async function (d) {
   const selected = function () { return HL.topic === t && HU.runSessionKey === key && (HU.trajTarget || {})[key] === tid; };
   const needsReply = function () {
     const record = hlTurnRecords(t)[tid];
-    return t.more && !record?.trace && !record?.reply && !HL_DELETED.has(mid) && !t.live[mid]
+    // A turn with an anchor has no reply row to page back to.
+    return t.more && !record?.trace && !record?.reply && record?.anchor === undefined && !HL_DELETED.has(mid) && !t.live[mid]
       && !t.messages.some(function (m) { return m.id === mid; });
   };
   if (!needsReply()) { render(true); return; }

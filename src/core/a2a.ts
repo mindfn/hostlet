@@ -141,8 +141,9 @@ export const a2aPlugin: Plugin = {
     ctx.provide('a2a', a2a);
 
     // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
+    // Only a source that can still be opened is an address; a deleted one leaves the turn without one.
     const anchorOf = (turn: TurnRecord) => messages.storedRouting(turn.replyId) ? {}
-      : { anchor: turn.trace?.read[0] ?? turn.trace?.delivered[0] ?? null };
+      : { anchor: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []].find((id) => messages.stored(id)) ?? null };
     const canSee = (id: string, memberId: string) => {
       const routing = messages.storedRouting(id);
       return !!routing && visibleTo(routing.visibility, memberId);
