@@ -271,7 +271,7 @@ export function blockedHandoffs(ctx: Ctx, ops: {
   ctx.on('host.stopping', () => { stopped = true; });
   // A real human contact takes precedence over an automatic ping. Only a link to the work or
   // a unique handoff in its own floor can also settle the delivery. The wording is immaterial.
-  const delivered = (m: Message) => {
+  const matchDelivered = (m: Message): { byFact: Map<BlockedHandoff, { received: string[]; contacted: string[] }>; place: Place } | undefined => {
     if (!m.to.length || m.from.kind !== 'member') return;
     const open = (addressed.all(m.topicId) as Row[]).map(fact);
     if (!open.length) return;
@@ -302,23 +302,33 @@ export function blockedHandoffs(ctx: Ctx, ops: {
       }
     }
     if (!byFact.size) return;
-    const place = { topicId: m.topicId, messageId: m.id };
-    store.tx(() => {
-      for (const [h, { received, contacted }] of byFact) {
-        if (contacted.length) {
-          const contacts = { ...h.contacts };
-          for (const id of contacted) contacts[id] = place;
-          saveContacts.run(JSON.stringify(contacts), h.id);
-        }
-        if (received.length && !settle(h, received, place).length) {
-          clearReceipt(h);
-          state(h, 'handled', place);
-        }
+    return { byFact, place: { topicId: m.topicId, messageId: m.id } };
+  };
+  const applyDelivered = ({ byFact, place }: NonNullable<ReturnType<typeof matchDelivered>>) => {
+    for (const [h, { received, contacted }] of byFact) {
+      if (contacted.length) {
+        const contacts = { ...h.contacts };
+        for (const id of contacted) contacts[id] = place;
+        saveContacts.run(JSON.stringify(contacts), h.id);
       }
-    });
+      if (received.length && !settle(h, received, place).length) {
+        clearReceipt(h);
+        state(h, 'handled', place);
+      }
+    }
+  };
+  const delivered = (m: Message) => {
+    const matched = matchDelivered(m);
+    if (!matched) return;
+    store.tx(() => applyDelivered(matched));
     schedule();
   };
-  ctx.on('message.appended', ({ message }) => delivered(message));
+  // Appended messages record their delivery receipt in the append transaction itself.
+  ctx.effect(messages.onAppend((message) => {
+    const matched = matchDelivered(message);
+    if (matched) applyDelivered(matched);
+  }));
+  ctx.on('message.appended', schedule);
   ctx.on('message.changed', ({ message, tell }) => { if (tell.length) delivered({ ...message, to: tell }); });
   ctx.on('message.deleted', ({ id }) => {
     for (const row of refersTo.all(id, id, id) as Row[]) {

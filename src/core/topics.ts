@@ -193,6 +193,12 @@ export interface Topics {
   emptyTrash(): string[];
   purgeExpired(): void;
   touch(id: string): void;
+  /**
+   * Note activity that came from a message: advance the in-memory ordering and its index entry without rewriting
+   * topic.json or announcing topic.updated. The messages themselves are the durable record; activity is read back
+   * from them at startup, and any later topic save writes the current value to topic.json.
+   */
+  noteActivity(id: string, at: number): void;
   summary(id: string): string;
   setSummary(id: string, text: string, by?: string): void;
   log(limit?: number): TreeChange[];
@@ -824,6 +830,12 @@ export function topicsPlugin(home: Home): Plugin {
           topic.lastActiveAt = Date.now();
           save(topic);
           announce(topic);
+        },
+        noteActivity(id, at) {
+          const topic = all.get(id);
+          if (!topic || at <= topic.lastActiveAt) return;
+          topic.lastActiveAt = at;
+          index.write(topic);
         },
         summary(id) {
           const file = summaryFile(id);

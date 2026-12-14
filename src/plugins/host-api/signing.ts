@@ -19,7 +19,6 @@ export interface SignData {
 }
 
 interface State {
-  ownerActiveAt?: number;
   cooldowns: Record<string, number>;
 }
 
@@ -61,14 +60,13 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
 
   const file = home.path('plugins', 'host-api', 'signing.json');
   const started = Date.now();
-  const state: State = home.checkOnly ? { cooldowns: {} } : readJson<State>(file, { cooldowns: {} });
+  const loaded = home.checkOnly ? undefined : readJson<Partial<State>>(file, {});
+  const state: State = { cooldowns: loaded?.cooldowns ?? {} };
   const save = () => {
     if (!home.checkOnly) writeDocuments(home, [{ path: file, value: state }]);
   };
-  if (state.ownerActiveAt === undefined) {
-    state.ownerActiveAt = started;
-    save();
-  }
+  // When the owner was last active is derived at runtime from owner messages and answers: never a per-message file write.
+  let ownerActiveAt = started;
 
   const declared = (opName: string) => entry.ops().ops.find((op) => op.name === opName);
   const sharedFamilies = (a: readonly string[], b: readonly string[]) => a.filter((one) => b.includes(one));
@@ -229,7 +227,7 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     // The publicity period the rule in force now gives this call. If it is longer than the one recorded when the card
     // was sent, hand back that period so the next tick writes it down and waits it out.
     const opensAt = message.createdAt + live.rule.wait * 60_000;
-    const due = Math.max(opensAt, state.ownerActiveAt! + quietMs());
+    const due = Math.max(opensAt, ownerActiveAt + quietMs());
     if (due > now) return opensAt;
     const who = candidates(message.topicId, card.by!, data, live.subjects, live.rule.members);
     cards.update(message.id, {
@@ -242,7 +240,7 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     const card = cardOf(message);
     const data = signData(message);
     if (!data || card.quorum?.openedAt !== undefined || data.opensAt === undefined) return undefined;
-    return Math.max(data.opensAt, state.ownerActiveAt! + quietMs());
+    return Math.max(data.opensAt, ownerActiveAt + quietMs());
   };
   let timer: NodeJS.Timeout | undefined;
   const tick = () => {
@@ -330,16 +328,10 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
     if (scope === 'settings' && (key === undefined || key.startsWith('approval.'))) arm();
   });
   ctx.on('message.appended', ({ message }) => {
-    if (message.from.kind === 'member' && message.from.id === OWNER_ID) {
-      state.ownerActiveAt = message.createdAt;
-      save();
-    }
+    if (message.from.kind === 'member' && message.from.id === OWNER_ID) ownerActiveAt = Math.max(ownerActiveAt, message.createdAt);
   });
   ctx.on('card.answered', ({ message, answer }) => {
-    if (answer.by === OWNER_ID) {
-      state.ownerActiveAt = answer.at;
-      save();
-    }
+    if (answer.by === OWNER_ID) ownerActiveAt = Math.max(ownerActiveAt, answer.at);
     if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
     const data = signData(message);
     if (data && !answer.approved) {

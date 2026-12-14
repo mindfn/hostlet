@@ -78,6 +78,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     (ids ? selectSomeCursors.all(memberId, JSON.stringify([...ids])) : selectCursors.all(memberId)) as { topic_id: string; seq: number }[]);
   const unreadCounts = (memberId: string, ids?: ReadonlySet<string>) => messages.countsAfter(cursorsOf(memberId, ids), memberId, ids);
   const seedCursor = db.prepare('INSERT INTO a2a_cursors (topic_id, member_id, seq) VALUES (?, ?, ?) ON CONFLICT DO NOTHING');
+  const addAddressed = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
   const advanceCursor = db.prepare(`INSERT INTO a2a_cursors (topic_id, member_id, seq) VALUES (?, ?, ?)
     ON CONFLICT(topic_id, member_id) DO UPDATE SET seq = MAX(a2a_cursors.seq, excluded.seq)`);
   const setCursor = (topicId: string, memberId: string, seq: number) => {
@@ -994,18 +995,18 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       }
     });
     // The addressed receipts and the read position are independent. The position also marks what the owner
-    // has seen in the console, including messages addressed to nobody.
-    ctx.on('message.appended', ({ message }) => {
+    // has seen in the console, including messages addressed to nobody. Both are bookkeeping of the append itself,
+    // so they commit or roll back in the same transaction as the message row.
+    ctx.effect(messages.onAppend((message) => {
       const { topicId, from } = message;
-      const add = db.prepare('INSERT OR IGNORE INTO a2a_addressed (topic_id, message_id, member_id, seq) VALUES (?, ?, ?, ?)');
       waits.recordClaim(message);
-      for (const memberId of message.to) if (!waits.isResult(message, memberId)) add.run(topicId, message.id, memberId, message.seq!);
+      for (const memberId of message.to) if (!waits.isResult(message, memberId)) addAddressed.run(topicId, message.id, memberId, message.seq!);
       if (from.kind === 'member' && isPerson(from.id) && message.replyTo) read(from.id, [message.replyTo]);
       if (from.kind === 'member' && from.id === OWNER_ID) setCursor(topicId, OWNER_ID, message.seq!);
       else seedCursor.run(topicId, OWNER_ID, 0); // The first message in a new topic establishes its unread baseline.
-      if (canWake(topicId)) topics.touch(topicId);
-      channelUpdated(topicId);
-    });
+    }));
+    // After the append commits: tell the console the channel's unread count changed.
+    ctx.on('message.appended', ({ message }) => channelUpdated(message.topicId));
     // A message already in the channel that is handed to someone because it changed (a card that was answered goes
     // back to whoever sent it) waits for them unread, as if it had just been said to them. That is a person's or a
     // plugin's doing, so no hand-over from member to member led to it.

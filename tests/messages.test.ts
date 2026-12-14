@@ -12,7 +12,7 @@ import type { Member, Message, Part } from '../src/core/types.ts';
 import type { MemoryHit } from 'hostlet/sdk';
 import type { Events } from '../src/runtime/runtime.ts';
 import { topicPathResource } from '../src/core/resource.ts';
-import { consumeCards, mention, pauseTurnInput, testHost, until } from './helpers.ts';
+import { consumeCards, mention, pauseTurnInput, testDirectory, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
 type WithRefs<T> = T & { replyToDeleted?: true; threadDeleted?: true };
@@ -924,6 +924,64 @@ test('the owner sees all unread channel messages and advances the position only 
   assert.equal(await count(), 0, 'sending advances through previous messages without counting the owner post');
   assert.equal(events.at(-1), 0);
   assert.equal(Object.hasOwn(JSON.parse(readFileSync(join(topic.dir, 'topic.json'), 'utf8')), 'unreadCount'), false);
+  await t.close();
+});
+
+test('appending a message commits one transaction, leaves topic.json alone, and its activity survives restart', async () => {
+  const home = testDirectory('hostlet-append-tx-');
+  const t = await testHost(home);
+  t.a2a.hold(true);
+  const first = t.topics.create({ title: 'First' });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const second = t.topics.create({ title: 'Second' });
+  const order = () => t.topics.list().map((topic) => topic.id);
+  assert.ok(order().indexOf(second.id) < order().indexOf(first.id), 'newest activity first before the message');
+  const topicFile = join(first.dir, 'topic.json');
+  const diskBefore = readFileSync(topicFile, 'utf8');
+  const updated: string[] = [];
+  t.host.runtime._listen('topic.updated', (event) => { updated.push((event as Events['topic.updated']).topic.id); });
+  let transactions = 0;
+  const span = t.host.runtime.span.bind(t.host.runtime);
+  t.host.runtime.span = ((name, attrs, run, traceparent) => {
+    if (name === 'sqlite.transaction') transactions++;
+    return span(name, attrs, run, traceparent);
+  }) as typeof span;
+  const message = t.messages.publish({ topicId: first.id, from: owner, content: 'single transaction' });
+  assert.equal(transactions, 1, 'publish commits exactly one SQLite transaction');
+  assert.equal(readFileSync(topicFile, 'utf8'), diskBefore, 'message append does not rewrite topic.json');
+  assert.deepEqual(updated, [], 'message append emits no topic.updated');
+  assert.equal(t.topics.get(first.id)!.lastActiveAt, message.createdAt);
+  assert.ok(order().indexOf(first.id) < order().indexOf(second.id), 'activity reorders topics in memory');
+  await t.close(true);
+  assert.equal(JSON.parse(readFileSync(topicFile, 'utf8')).lastActiveAt < message.createdAt, true, 'old topic.json keeps the older activity');
+  const restarted = await testHost(home);
+  try {
+    restarted.a2a.hold(true);
+    assert.equal(restarted.topics.get(first.id)!.lastActiveAt, message.createdAt, 'activity is derived from messages on restart');
+    const restartedOrder = restarted.topics.list().map((topic) => topic.id);
+    assert.ok(restartedOrder.indexOf(first.id) < restartedOrder.indexOf(second.id), 'topic ordering survives restart');
+    assert.equal((await topicList(restarted)).find((row) => row.id === first.id)!.lastActiveAt, message.createdAt);
+  } finally {
+    await restarted.close();
+  }
+});
+
+test('a failing append hook rolls the whole message append back, channel record included', async () => {
+  const t = await testHost();
+  t.a2a.hold(true);
+  const topic = t.topics.create({ title: 'Rollback' });
+  const first = t.messages.publish({ topicId: topic.id, from: owner, content: 'kept' });
+  const channel = join(topic.dir, 'channel.jsonl');
+  const before = readFileSync(channel, 'utf8');
+  const off = t.messages.onAppend(() => { throw new Error('hook failed'); });
+  try {
+    assert.throws(() => t.messages.publish({ topicId: topic.id, from: owner, content: 'rolled back' }), /hook failed/);
+  } finally {
+    off();
+  }
+  assert.equal(readFileSync(channel, 'utf8'), before, 'the channel file gets no rolled-back line');
+  assert.deepEqual(t.messages.page(topic.id).map((message) => message.id), [first.id]);
+  assert.equal(t.topics.get(topic.id)!.lastActiveAt, first.createdAt);
   await t.close();
 });
 

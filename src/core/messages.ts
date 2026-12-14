@@ -103,6 +103,12 @@ export interface Messages extends MessageReader {
   /** Add a complete message, optionally recording related state in the same transaction. */
   publish(input: Pick<Message, 'visibility' | 'threadable'> & { id?: string; topicId: string; from: Sender; content: string; to?: string[]; replyTo?: string; attachments?: string[]; note?: string; parts?: Part[]; steps?: StepSummary; read?: string[] }, recordChange?: (message: Message) => void): Message;
   /**
+   * Register work that must be recorded in the same transaction as a newly appended message (a reply taking its
+   * position included). It runs after the message row and caller bookkeeping, before the channel file is appended;
+   * throwing rolls the whole append back. Undone when the caller's plugin unloads via ctx.effect.
+   */
+  onAppend(fn: (message: Message) => void): () => void;
+  /**
    * Say a message again as it is now (a card that was answered): one more line in the channel file under the same
    * id and position, and the index holds the last one. `tell`: these members are handed it to read, again if they
    * had read it; they become ones it is for.
@@ -463,6 +469,12 @@ export const messagesPlugin: Plugin = {
       recordMessageTurnStmt.run(messageId, topicId, order, turnId, order > 0 ? priorDialogueCount : 0);
     };
     const search = createMessageSearch(store, topics, members, (raw) => routing(raw).to);
+    // Last activity is derived from the messages themselves: refresh the in-memory topic ordering from the index.
+    store.tx(() => {
+      const rows = db.prepare('SELECT topic_id, MAX(created_at) AS at FROM messages WHERE seq IS NOT NULL GROUP BY topic_id')
+        .all() as { topic_id: string; at: number }[];
+      for (const row of rows) topics.noteActivity(row.topic_id, row.at);
+    });
     db.prepare('DELETE FROM messages WHERE topic_id NOT IN (SELECT value FROM json_each(?))').run(JSON.stringify(topics.all().map((topic) => topic.id)));
     const deleteTopics = db.prepare('DELETE FROM messages WHERE topic_id IN (SELECT value FROM json_each(?))');
     ctx.on('topic.purged', ({ topicIds }) => { deleteTopics.run(JSON.stringify(topicIds)); });
@@ -533,6 +545,11 @@ export const messagesPlugin: Plugin = {
       const inline = stepSummary(parts);
       const steps = normalizeSteps(explicitSteps ?? (inline.count ? inline : fallbackSteps));
       return { parts: JSON.stringify(clean), steps: steps ? JSON.stringify(steps) : null };
+    };
+    const appendHooks = new Set<(message: Message) => void>();
+    /** Record work that belongs to the same transaction as a newly appended message. */
+    const appended = (message: Message) => {
+      for (const hook of appendHooks) hook(message);
     };
     /** Append records to the topic's own channel. */
     const record = (topicId: string, ...lines: unknown[]) => {
@@ -745,6 +762,10 @@ export const messagesPlugin: Plugin = {
       ...publicHistory,
       forMember: view,
       stored,
+      onAppend(fn) {
+        appendHooks.add(fn);
+        return () => { appendHooks.delete(fn); };
+      },
       storedRouting(id) {
         const row = messageRouting.get(id) as { to_members: string } | undefined;
         return row && routing(row.to_members);
@@ -816,7 +837,9 @@ export const messagesPlugin: Plugin = {
             .run(id, topicId, lastSeq(topicId) + 1, from.kind, from.id, pack(to, visibility), replyTo ?? null, rootFor(topicId, id, replyTo), threadable === undefined ? null : Number(threadable), JSON.stringify(attachments), content, packed.parts, packed.steps, note ?? null, JSON.stringify(read), Date.now());
           const saved = stored(id)!;
           recordChange?.(saved);
+          appended(saved);
           record(topicId, saved);
+          topics.noteActivity(topicId, saved.createdAt);
           return saved;
         });
         return said(message);
@@ -872,7 +895,9 @@ export const messagesPlugin: Plugin = {
             .run(open.seq ?? lastSeq(open.topicId) + 1, pack(to ?? open.to, open.visibility), content, packed.parts, packed.steps, status, reason ?? null, JSON.stringify(read), publishedAt, id);
           const message = stored(id)!;
           settle?.(message);
+          if (open.seq === null) appended(message);
           record(message.topicId, message);
+          if (open.seq === null) topics.noteActivity(message.topicId, message.createdAt);
           return message;
         });
         return open.seq === null ? said(message) : revised(message);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Answered, ApprovalRequestedEvent, ApprovalSettledEvent, Caller, Plugin } from 'hostlet/sdk';
@@ -556,19 +556,24 @@ test('onReject: reject re-checks live policy and turn model family before settli
   assert.notEqual(third.id, second.id, 'no cooldown written when reject vote was refused');
 });
 
-test('expiry is enforced on answer, reuse and restart, and initial ownerActiveAt is persisted across restarts', async (test) => {
-  // 1. First start persists initial ownerActiveAt baseline even with no owner messages or card answers.
+test('expiry is enforced on answer, reuse and restart, and owner messages never rewrite signing.json', async (test) => {
+  // 1. The owner quiet baseline lives in memory only: a fresh start creates no state file, and owner messages never write one.
   const baseHome = testDirectory('hostlet-sign-base-');
   const firstBoot = await testHost(baseHome);
   const statePath = join(baseHome, 'plugins', 'host-api', 'signing.json');
-  const initial = JSON.parse(readFileSync(statePath, 'utf8')) as { ownerActiveAt?: number };
-  assert.equal(typeof initial.ownerActiveAt, 'number', 'initial baseline is persisted on first start');
+  const baseTopic = firstBoot.topics.create({ title: 'quiet' });
+  firstBoot.say(baseTopic.id, 'owner is here');
+  assert.equal(existsSync(statePath), false, 'owner activity does not persist a signing state file');
+  const topicFile = join(baseTopic.dir, 'topic.json');
+  const beforeRestart = readFileSync(topicFile, 'utf8');
   await firstBoot.close(true);
 
   await new Promise((resolve) => setTimeout(resolve, 25));
   const secondBoot = await testHost(baseHome);
-  const afterRestart = JSON.parse(readFileSync(statePath, 'utf8')) as { ownerActiveAt?: number };
-  assert.equal(afterRestart.ownerActiveAt, initial.ownerActiveAt, 'restart does not reset the persisted quiet baseline');
+  assert.equal(existsSync(statePath), false, 'restart does not create a signing state file');
+  assert.equal(JSON.parse(readFileSync(topicFile, 'utf8')).title, JSON.parse(beforeRestart).title);
+  secondBoot.say(baseTopic.id, 'owner is here after restart');
+  assert.equal(existsSync(statePath), false, 'later owner messages still do not persist signing state');
   await secondBoot.close();
 
   // 2. Live expiry checks at cards.answer and prepare() reuse before timer fires.
@@ -614,8 +619,6 @@ test('expiry is enforced on answer, reuse and restart, and initial ownerActiveAt
 
   // 3. Restart closes already-expired pending cards synchronously on startup (before any timer fires).
   expireNow(replacement.id);
-  // Also verify persisted quiet baseline works when backdated past quiet window on restart.
-  writeFileSync(join(home, 'plugins', 'host-api', 'signing.json'), JSON.stringify({ ownerActiveAt: Date.now() - 60 * 60_000, cooldowns: {} }));
   resume();
   await t.close(true);
 
