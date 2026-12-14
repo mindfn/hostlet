@@ -33,3 +33,12 @@ body:has(> .access) { margin: 0; }
 .access button:disabled { opacity: .6; }
 .access small { display: block; margin-top: 18px; font-size: 14px; opacity: .75; }
 .access [role="alert"] { color: light-dark(#9d3019, #ffb59f); margin-top: 12px; }
+/* Home Screen steps on the pairing page: each step shows the control the phone actually draws. */
+.access h2 { font-size: 17px; margin: 28px 0 10px; }
+.access ol.steps[hidden] { display: none; }
+.access ol.steps { list-style: none; counter-reset: step; padding: 0; margin: 0 0 8px; display: grid; gap: 12px; }
+.access ol.steps li { counter-increment: step; display: grid; grid-template-columns: 1.4em 34px 1fr; align-items: center; gap: 10px; }
+.access ol.steps li::before { content: counter(step); font-weight: 650; color: var(--accent); text-align: center; }
+.access .glyph { display: inline-grid; place-items: center; width: 34px; height: 34px; border-radius: 10px; background: color-mix(in srgb, currentColor 12%, transparent); }
+.access .glyph.app { background: none; }
+.access .glyph img { border-radius: 6px; }

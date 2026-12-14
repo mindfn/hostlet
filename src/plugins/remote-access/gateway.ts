@@ -33,7 +33,7 @@ async function input(raw: IncomingMessage) {
 }
 
 export function createGateway(home: Home, dir: string, entry: Entry, options: {
-  deviceFile: string; key: ReturnType<typeof accessKey>; changed(ended?: string): void;
+  deviceFile: string; key: ReturnType<typeof accessKey>; changed(ended?: string, paired?: string): void;
 }) {
   const current = new AsyncLocalStorage<string>();
   const streams = new Map<string, Set<ServerResponse>>();
