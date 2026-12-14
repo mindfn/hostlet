@@ -20,6 +20,7 @@
 .nav-pin:hover,
 .stream-message-actions .btn:not(.danger):hover,
 .msg-meta button:hover, .meta-btn:hover { background: none; color: var(--accent-fg); }
+.peer-bubble .meta-btn[data-act="hlRunTurnOpen"] { text-decoration: underline dotted; text-underline-offset: 0.2em; vertical-align: baseline; }
 .menu button.danger:hover { color: var(--danger); }
 
 .hl-part { margin: var(--sp-xs) 0; color: var(--fg-muted); }
@@ -59,8 +60,8 @@
 .hl-floor-activity { flex: 0 0 auto; max-inline-size: 50%; color: var(--fg-strong); }
 .msg-via[data-dir="floor"] > .ic { color: var(--accent-fg); opacity: .95; }
 .msg.user-msg > .author-row > .msg-via[data-dir="floor"] { order: -1; }
-.toolbar:has(> :is([data-act="hlRetryToggle"], [data-act="hlSilentToggle"])[aria-expanded="false"])::before { height: auto; }
-.meta-btn:is([data-act="hlRetryToggle"], [data-act="hlSilentToggle"])[aria-expanded="false"] { min-inline-size: 0; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
+.toolbar:has(> [data-act="hlRetryToggle"][aria-expanded="false"])::before { height: auto; }
+.meta-btn[data-act="hlRetryToggle"][aria-expanded="false"] { min-inline-size: 0; max-inline-size: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: start; }
 /* The capsule of who a message was for follows the turn that read it: one that failed or was canceled is marked. */
 .msg-deliv .scap.failed .avatar { box-shadow: 0 0 0 1.5px var(--danger); }
 .msg-deliv .scap.canceled .avatar { opacity: .5; }

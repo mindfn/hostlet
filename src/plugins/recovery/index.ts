@@ -1,5 +1,5 @@
 import { setTimeout as wait } from 'node:timers/promises';
-import { address, errorText, ljoin, log, ltext, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
+import { address, errorText, isReadReceipt, ljoin, log, ltext, OWNER_ID, readJson, writeDocuments } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Message, NoticeAction, Plugin, TurnFailure } from 'hostlet/sdk';
 import { networkReachable, parseEndpoints, type ProbeInput } from './probe.ts';
 
@@ -179,7 +179,7 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
       };
       const mayRetry = (replyId: string) => detects && (retryCounts.get(replyId) ?? 0) < maxRetries;
       const mayCooldown = (replyId: string) => settings.autoRetry === true && maxWaitMs > 0 && (retryCounts.get(replyId) ?? 0) < maxRetries;
-      const isFloorProgress = (message: Message) => message.from.kind === 'member'
+      const isFloorProgress = (message: Message) => message.from.kind === 'member' && !isReadReceipt(message)
         && message.status !== 'failed' && message.status !== 'canceled' && message.status !== 'processing';
       const someAfter = (topicId: string, query: { thread?: string }, since: number, predicate: (message: Message) => boolean): boolean => {
         let cursor = since;

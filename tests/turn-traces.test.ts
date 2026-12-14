@@ -136,7 +136,7 @@ test('offline migration script splits legacy channel.jsonl and a2a_turns.trace i
   assert.deepEqual(turns[0]?.trace?.parts, fullParts);
 
   const summaries = await json<Record<string, unknown>[]>(reopened, `/api/topics/${topic.id}/turns?summary=true`);
-  assert.deepEqual(summaries[0]?.preview, { content: 'Migrated answer', steps: { count: 2, tools: 1, failed: 0 }, silent: false });
+  assert.deepEqual(summaries[0]?.preview, { content: 'Migrated answer', steps: { count: 2, tools: 1, failed: 0 } });
 });
 
 test('messages.detail keeps latest card revision when hydrating a message with attached turn steps', async (ctx) => {
@@ -585,7 +585,7 @@ test('external and special turn IDs (e.g. codex:<id>) map safely without collisi
   assert.deepEqual(detail.parts, [visibleTool, visibleText]);
   const turns = reopened.a2a.turns(topicId);
   const silent = turns.find((item) => item.id === silentTurnId);
-  assert.deepEqual(silent?.silent?.parts, [silentTool]);
+  assert.deepEqual(silent?.trace?.parts, [silentTool]);
 });
 
 test('low-memory multi-line preflight recovers every retry slice from channel.jsonl when a2a_turns is empty', async (ctx) => {

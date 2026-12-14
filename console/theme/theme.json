@@ -1278,7 +1278,7 @@
      "subagentPrefix": "子代理 · ",
      "unfinished": "没完成",
      "retriedSummary": "{0} · {1}{2} · 已重试",
-     "silentSummary": "{0} · 已读无回复{1}",
+     "readOnly": "已读，无回复",
      "retryQueued": "{0} · 重试已排队，成员空闲或宿主恢复后自动开始",
      "retryWaitingOn": "查看进行中的回复",
      "received": "收到",
@@ -1297,7 +1297,6 @@
      "earlierQuote": "更早的一条消息",
      "sourceMessage": "触发原消息",
      "said": "说",
-     "silentEnd": "静默结束",
      "kvMember": "成员",
      "kvModel": "模型",
      "actualModel": "配置模型为 {0}，本轮实际使用 {1}",
@@ -2846,7 +2845,7 @@
      "subagentPrefix": "Subagent · ",
      "unfinished": "Incomplete",
      "retriedSummary": "{0} · {1}{2} · Retried",
-     "silentSummary": "{0} · Read, no reply{1}",
+     "readOnly": "Read, no reply",
      "retryQueued": "{0} · Retry queued. It starts when the member is free or the host resumes.",
      "retryWaitingOn": "View active reply",
      "received": "Input",
@@ -2865,7 +2864,6 @@
      "earlierQuote": "An earlier message",
      "sourceMessage": "Triggering message",
      "said": "Said",
-     "silentEnd": "Finished silently",
      "kvMember": "Member",
      "kvModel": "Model",
      "actualModel": "Configured model {0}, this turn used {1}",
@@ -8340,8 +8338,28 @@
      {
       "type": "text",
       "variant": "meta",
-      "text": "@foot",
-      "when": "@foot"
+      "parts": [
+       {
+        "parts": [
+         "@foot",
+         {
+          "control": {
+           "type": "button",
+           "variant": "meta",
+           "label": "@steps",
+           "act": "hlRunTurnOpen",
+           "when": "@steps",
+           "args": {
+            "mid": "@mid",
+            "turnId": "@turnId"
+           }
+          }
+         },
+         "@usage"
+        ],
+        "sep": " · "
+       }
+      ]
      }
     ],
     "below": [
@@ -8372,22 +8390,6 @@
         }
        }
       ]
-     },
-     {
-      "type": "toolbar",
-      "when": "@expandedSilent",
-      "items": [
-       {
-        "type": "button",
-        "variant": "meta",
-        "label": "t:hl.pdl.s120",
-        "expanded": true,
-        "act": "hlSilentToggle",
-        "args": {
-         "mid": "@mid"
-        }
-       }
-      ]
      }
     ],
     "quote": {
@@ -8399,6 +8401,7 @@
     },
     "acts": {
      "slot": "chat.msg",
+     "when": "@actx",
      "ctx": "@actx"
     },
     "delivery": "@delivery",
@@ -8446,27 +8449,6 @@
       "tone": "warn",
       "text": "@modelWarning",
       "when": "@modelWarning"
-     }
-    ]
-   },
-   "chat.node/silent": {
-    "frame": "plain",
-    "nested": "@inFloor",
-    "body": [
-     {
-      "type": "toolbar",
-      "items": [
-       {
-        "type": "button",
-        "variant": "meta",
-        "label": "@summary",
-        "expanded": false,
-        "act": "hlSilentToggle",
-        "args": {
-         "mid": "@mid"
-        }
-       }
-      ]
      }
     ]
    },
@@ -8657,8 +8639,28 @@
      {
       "type": "text",
       "variant": "meta",
-      "text": "@foot",
-      "when": "@foot"
+      "parts": [
+       {
+        "parts": [
+         "@foot",
+         {
+          "control": {
+           "type": "button",
+           "variant": "meta",
+           "label": "@steps",
+           "act": "hlRunTurnOpen",
+           "when": "@steps",
+           "args": {
+            "mid": "@mid",
+            "turnId": "@turnId"
+           }
+          }
+         },
+         "@usage"
+        ],
+        "sep": " · "
+       }
+      ]
      }
     ],
     "quote": {

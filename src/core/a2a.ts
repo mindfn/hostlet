@@ -65,7 +65,6 @@ export const a2aPlugin: Plugin = {
       onReplyClosed: (live, message, relay) => delivery.kernelHooks.onReplyClosed(live, message, relay),
       onReplyTooDeep: (live, visibility) => delivery.kernelHooks.onReplyTooDeep(live, visibility),
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
-      silentHandledForOwner: (ids) => delivery.kernelHooks.silentHandledForOwner(ids),
       onTurnIdle: (topicId) => delivery.kernelHooks.onTurnIdle(topicId),
       onTurnSettled: (live, outcome, settled) => delivery.kernelHooks.onTurnSettled(live, outcome, settled),
       isHeld: () => delivery.kernelHooks.isHeld(),
@@ -98,7 +97,7 @@ export const a2aPlugin: Plugin = {
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
       reviseReply: (topicId, memberId, turnId, revise) => kernel.reviseReply(topicId, memberId, turnId, revise),
       withReplyModels: kernel.withReplyModels,
-      withSilentHandled: delivery.withSilentHandled,
+      withReadReceipts: kernel.withReadReceipts,
       withReplyDetail: kernel.withReplyDetail,
       turns: kernel.turns,
       checkNewTopicSend: delivery.checkNewTopicSend,
@@ -122,7 +121,7 @@ export const a2aPlugin: Plugin = {
     ctx.hook('topic.records', () => TRACE_DIR);
     ctx.point('turn.init', { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30 });
     ctx.point('turn.dispatched', { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40 });
-    ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默结束的回合只带执行记录。', order: 50 });
+    ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默完成的回合同样带回复消息和执行记录。', order: 50 });
     ctx.effect(topics.status.source('unread', (ids) => delivery.unreadCounts(OWNER_ID, ids)));
     ctx.effect(topics.status.source('running', (ids) => {
       const active = new Map<string, Set<string>>();
@@ -143,10 +142,11 @@ export const a2aPlugin: Plugin = {
     ctx.provide('a2a', a2a);
 
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => (turn.silent ? [...turn.silent.delivered, ...turn.silent.read] : [turn.replyId]).every((id) => {
-        const audience = messages.storedRouting(id);
-        return audience && visibleTo(audience.visibility, memberId);
-      }))
+      .filter((turn) => {
+        const reply = messages.storedRouting(turn.replyId);
+        if (reply) return visibleTo(reply.visibility, memberId);
+        return kernel.canReadTrace(turn.trace!, memberId);
+      })
       .map((turn) => {
         if (summary) return turnPreview(turn);
         const { trace, ...record } = turn;
@@ -207,7 +207,7 @@ export const a2aPlugin: Plugin = {
           unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
-            messages: a2a.withSilentHandled(
+            messages: a2a.withReadReceipts(
               a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))), memberId,
             ).map((message) => summary ? messagePreview(message) : message),
             through: messages.lastSeq(topic.id),

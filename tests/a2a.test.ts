@@ -1030,7 +1030,11 @@ test('auto-allow answers directly and keeps only ordinary output with or without
   const silent = t.topics.create({ title: 'Silent auto-allow' });
   const input = t.say(silent.id, `${mention('ann')} do it quietly\n!ask\n!say NO_REPLY`).message;
   await until(() => t.a2a.turns(silent.id)[0]?.status === 'completed', 'silent turn to end');
-  assert.deepEqual(t.messages.page(silent.id).map((message) => message.id), [input.id]);
+  const turn = t.a2a.turns(silent.id)[0]!;
+  const page = t.messages.page(silent.id);
+  assert.deepEqual(page.map((message) => message.id), [input.id, turn.replyId]);
+  const receipt = page[1]!;
+  assert.deepEqual([receipt.status, receipt.content, receipt.parts, receipt.to, receipt.read], ['completed', '', [], [], [input.id]]);
   await t.close();
 });
 

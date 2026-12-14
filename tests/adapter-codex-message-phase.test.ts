@@ -55,11 +55,11 @@ test('Codex commentary and a standalone final NO_REPLY stay out of the live and 
     assert.deepEqual(textDeltas, [], scenario);
     assert.deepEqual(liveText, [], scenario);
     assert.equal(thinkingDeltas.join(''), narration, scenario);
-    assert.deepEqual(channel.map((message) => message.id), [input.id], scenario);
-    assert.equal(host.messages.get(turn.replyId), undefined);
-    assert.deepEqual(turn.silent?.read, [input.id]);
-    assert.deepEqual(turn.silent?.parts.map((part) => part.type === 'tool' ? part.name : part.type), ['thinking', ...tools]);
-    assert.deepEqual(turn.silent?.parts[0], { type: 'thinking', text: narration });
+    assert.deepEqual(channel.map((message) => message.id), [input.id, turn.replyId], scenario);
+    assert.equal(host.messages.get(turn.replyId)?.content, '');
+    assert.deepEqual(turn.trace?.read, [input.id]);
+    assert.deepEqual(turn.trace?.parts.map((part) => part.type === 'tool' ? part.name : part.type), ['thinking', ...tools]);
+    assert.deepEqual(turn.trace?.parts[0], { type: 'thinking', text: narration });
   }
 });
 

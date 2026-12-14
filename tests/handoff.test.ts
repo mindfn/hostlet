@@ -583,7 +583,7 @@ test('a background job from a discarded scoped turn stays hidden, and a vanished
   const entry = t.host.runtime.get('entry');
   const idle = (n: number) => until(() => !t.a2a.live(topic.id).length && t.a2a.turns(topic.id).length === n, `turn ${n}`);
 
-  // Turn 1: scoped turn launches a job via job_start and finishes NO_REPLY, discarding its placeholder reply message.
+  // Turn 1: scoped turn launches a job via job_start and finishes NO_REPLY, retaining the private reply.
   client.holdNext();
   t.a2a.send({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, targets: [ann.id], visibility: [ann.id, 'owner'], content: '@ann 秘密后台任务' });
   await until(() => !!client.waiting(), 'scoped turn running');
@@ -595,7 +595,8 @@ test('a background job from a discarded scoped turn stays hidden, and a vanished
   tCtx.after(() => entry.invoke('instances.job_stop', { id: scopedJobId }).catch(() => {}));
   client.releaseHold('NO_REPLY');
   await idle(1);
-  assert.equal(t.messages.stored(livePlaceholder, { includeDeleted: true }), undefined, 'NO_REPLY discards the placeholder reply');
+  assert.equal(t.messages.stored(livePlaceholder)?.content, '');
+  assert.equal(t.messages.get(livePlaceholder), undefined, 'the empty reply keeps its audience');
 
   // Also start a job whose startedMessageId does not resolve to any stored message (vanished/unknown origin).
   const vanishedJobId = t.host.runtime.get('background').start({

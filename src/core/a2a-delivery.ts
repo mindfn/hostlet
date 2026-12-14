@@ -84,12 +84,9 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     advanceCursor.run(topicId, memberId, seq);
   };
   const unreadCount = (topicId: string, memberId: string) => messages.countAfter(topicId, cursorOf(topicId, memberId), memberId);
-  const channelUpdated = (topicId: string, silentHandled?: string[]) => {
+  const channelUpdated = (topicId: string) => {
     const ownerUnread = unreadCount(topicId, OWNER_ID);
-    ctx.runtime.emit('channel.updated', {
-      topicId, ownerUnread,
-      ...(silentHandled?.length ? { silentHandled } : {}),
-    });
+    ctx.runtime.emit('channel.updated', { topicId, ownerUnread });
     topics.status.set('unread', topicId, ownerUnread);
   };
   const queuedRetry = (request: RetryRequest, viewerId: string): QueuedRetry => {
@@ -402,53 +399,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     const sender = members.get(m.from.id);
     return sender ? !isConversationalSender(m.from) : m.threadable === false;
   };
-  const unreadInTopic = db.prepare(`
-    SELECT DISTINCT message_id AS id FROM a2a_addressed
-    WHERE topic_id = ? AND read_at IS NULL AND message_id IN (SELECT value FROM json_each(?))
-  `);
-  /** A non-conversational notice folds only after all recipients finish and nobody replies visibly. */
-  const silentlyHandledIds = (items: readonly Message[], viewerId: string): Set<string> => {
-    const byTopic = new Map<string, string[]>();
-    for (const m of items) {
-      if (m.seq === null || m.deletedAt !== undefined || m.thread !== null || !m.to.length) continue;
-      if (!isOperationalNotice(m) || m.parts.some((part) => part.type === 'card')) continue;
-      let ids = byTopic.get(m.topicId);
-      if (!ids) {
-        ids = [];
-        byTopic.set(m.topicId, ids);
-      }
-      ids.push(m.id);
-    }
-    const result = new Set<string>();
-    for (const [topicId, ids] of byTopic) {
-      const active = new Set<string>();
-      for (const live of kernel.runningValues()) {
-        if (live.topicId === topicId) for (const id of live.unclaimed) active.add(id);
-      }
-      const remaining = ids.filter((id) => !active.has(id));
-      if (!remaining.length) continue;
-      const json = JSON.stringify(remaining);
-      const unreadRows = unreadInTopic.all(topicId, json) as { id: string }[];
-      const unread = new Set(unreadRows.map((row) => row.id));
-      const readOnly = remaining.filter((id) => !unread.has(id));
-      if (!readOnly.length) continue;
-      const claimed = messages.claimedIds(topicId, readOnly, viewerId);
-      for (const id of readOnly) {
-        if (!claimed.has(id)) result.add(id);
-      }
-    }
-    return result;
-  };
-  const silentHandledForOwner = (ids: readonly string[]) => {
-    const visible = ids.map((id) => messages.stored(id))
-      .filter((message): message is Message => !!message && visibleTo(message.visibility, OWNER_ID));
-    return [...silentlyHandledIds(visible, OWNER_ID)];
-  };
-  const withSilentHandled: A2A['withSilentHandled'] = (items, viewerId) => {
-    const silent = silentlyHandledIds(items, viewerId);
-    if (!silent.size) return items;
-    return items.map((message) => silent.has(message.id) ? { ...message, silentHandled: true as const } : message);
-  };
   /** An empty message whose only payload is outgoing cross-topic references. */
   const isPureOutgoingReceipt = (m: Message) => !m.content.trim() && !m.attachments.length
     && m.parts.some((part) => part.type === 'reference' && part.dir === 'out')
@@ -566,7 +516,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       options = { replyTo: first.id, thread: floorOf(first), visibility: first.visibility };
     } else {
       const { turn, reply } = input;
-      const attempt = (turn.trace ?? turn.silent)!;
+      const attempt = turn.trace!;
       const sources = attempt.delivered;
       postponed = new Set(attempt.deferred);
       const again = sources.length || !reply.replyTo ? sources : [reply.replyTo];
@@ -981,7 +931,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
       });
     },
     onChannelUpdated: (topicId) => channelUpdated(topicId),
-    silentHandledForOwner,
     onTurnIdle: (topicId) => { void wake(topicId); },
     onTurnSettled(live, outcome, settled) {
       waits.settled(live);
@@ -1280,7 +1229,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
         }
       }
     });
-    channelUpdated(topicId, silentHandledForOwner(taken));
+    channelUpdated(topicId);
     return taken.length;
   },
   markSeen(topicId, memberId, messageIds) {
@@ -1315,7 +1264,6 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
     startWatchers,
     worksIn: (topicId: string, memberId: string) => worksIn(topicId)(memberId),
     recentContacts,
-    withSilentHandled,
     pending,
     advanceOwnerCursor(topicId: string) {
       const seq = messages.lastSeq(topicId);

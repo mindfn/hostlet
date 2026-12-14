@@ -1,4 +1,4 @@
-import { address, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import { address, isReadReceipt, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Ctx, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
 import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
@@ -170,7 +170,7 @@ export function latestWork(
   plan: Plan,
   viewer: string,
   summariesOf?: (topicId: string) => Iterable<{ memberId: string; turn: TurnSummary }>,
-): { memberId: string; turn: TurnSummary; reply: Message | undefined; attempt: { read: string[] } | undefined } | undefined {
+): { memberId: string; turn: TurnSummary; reply: Message } | undefined {
   const a2a = runtime.get('a2a');
   const topicId = plan.at;
   if (!topicId) return undefined;
@@ -186,18 +186,19 @@ export function latestWork(
       if (assignee) break;   // A member has one turn at a time in this topic.
       continue;
     }
-    const reply = getMessage(turn.replyId);
-    const detail = !reply || turn.status === 'failed' ? a2a.turns(topicId, { turnId: turn.id })[0] : undefined;
-    const attempt = !reply ? detail?.silent : undefined;
-    const read = reply?.read ?? attempt?.read ?? [];
+    const stored = getMessage(turn.replyId);
+    const detail = !stored || turn.status === 'failed' ? a2a.turns(topicId, { turnId: turn.id, summary: true })[0] : undefined;
+    const reply = stored ?? detail?.reply;
+    if (!reply) continue;
+    if (!stored && (!reply.read.every(getMessage) || !detail?.trace?.delivered.every(getMessage))) continue;
+    const read = reply.read;
     const independent = read.some((id) => id !== reminderId && related(id));
-    if (reminderId && (reply?.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
+    if (reminderId && (reply.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
     // A failed flat answer has no settlement. Only its trigger identifies the failed reminder.
-    const failedReminder = turn.status === 'failed' && reminderId && (detail?.trace ?? detail?.silent)?.delivered[0] === reminderId;
-    if (!failedReminder && !related(turn.replyId) && !independent && !related(reply?.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
-    if (!reply && !attempt) continue;
-    if (turn.status === 'failed' && !history.get(turn.replyId) && !attempt) continue;
-    return { memberId, turn, reply, attempt };
+    const failedReminder = turn.status === 'failed' && reminderId && detail?.trace?.delivered[0] === reminderId;
+    if (!failedReminder && !related(turn.replyId) && !independent && !related(reply.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
+    if (turn.status === 'failed' && !history.get(turn.replyId)) continue;
+    return { memberId, turn, reply };
   }
   return undefined;
 }
@@ -446,7 +447,7 @@ export function planProgress(
         if (queued) return queued;
         return blocked('failure', turn.error ?? undefined);
       }
-      silent = turn.status === 'completed' && !!anchor && !!found.attempt?.read.includes(anchor);
+      silent = !!anchor && isReadReceipt(found.reply) && found.reply.read.includes(anchor);
     }
     const last = Math.max(since, resumed, signals.lastWorkAt ?? 0);
     const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked?.turn, reminderId) : undefined;

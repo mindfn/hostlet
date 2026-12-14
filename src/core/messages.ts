@@ -21,7 +21,7 @@ const stringValue = { type: 'string' } as const;
 const booleanValue = { type: 'boolean' } as const;
 export const deletedReferences = { replyToDeleted: booleanValue, threadDeleted: booleanValue };
 const countValue = { type: 'integer', minimum: 0 } as const;
-export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, gist: stringValue, model: stringValue, modelMismatch: stringValue, silentHandled: booleanValue } };
+export const messageOutput = { ...messageSchema, properties: { ...messageSchema.properties, ...deletedReferences, gist: stringValue, model: stringValue, modelMismatch: stringValue, receipts: array(messageSchema) } };
 
 export function messagePreview<T extends Message>(message: T): T & { steps?: StepSummary } {
   const inline = stepSummary(message.parts);
@@ -127,8 +127,6 @@ export interface Messages extends MessageReader {
   /** Reparent a message. Its descendants follow it, without changing delivery or sequence. */
   move(id: string, replyTo: string | null, by: string): Message;
   deletedIds(ids: Iterable<string>): Set<string>;
-  /** Subset of `ids` in `topicId` that have any visible positioned reply (`reply_to`, `thread`, or `read_ids`), including failed/canceled replies. */
-  claimedIds(topicId: string, ids: readonly string[], viewerId: string): Set<string>;
   /** The latest published reply that accounts for this message on its `read` list. */
   readBy(id: string): Message | undefined;
   /** Context after `seq`, through `cutoff`, that `memberId` did not write. `floor` and `visibility` scope it; `latest` keeps only the last N matches. */
@@ -233,6 +231,11 @@ export function messageGist(message: Pick<Message, 'content' | 'attachments' | '
   const gist = said.length > 1 ? said[said.length - 1]! : withoutLeadingAttachments(message);
   return [...gist.slice(0, GIST_LIMIT * 2)].slice(0, GIST_LIMIT).join('');
 }
+/** The positioned acknowledgement of a completed turn that said nothing. */
+export function isReadReceipt(m: Message): boolean {
+  return m.turnId !== null && m.status === 'completed' && !m.content && !m.parts.length && !m.attachments.length;
+}
+
 /** A message as it leaves the host: the state of its references and the words that stand for it. */
 export function messagesOut(messages: Messages, items: Message[]) {
   return withDeletedRefs(messages, items).map((message) => ({ ...message, gist: messageGist(message) }));
@@ -508,7 +511,9 @@ export const messagesPlugin: Plugin = {
     const messageRouting = db.prepare('SELECT to_members FROM messages WHERE id = ?');
     const lastSeq = (topicId: string) =>
       ((db.prepare('SELECT MAX(seq) AS seq FROM messages WHERE topic_id = ?').get(topicId) as Row).seq as number | null) ?? 0;
-    const countUnread = "deleted_at IS NULL AND NOT (from_kind = 'member' AND from_id = $reader) AND message_visible(to_members, $reader)";
+    // A completed turn with no dialogue is a read receipt. It has a position but no new information to deliver.
+    const hasOutput = "(turn_id IS NULL OR status IS NOT 'completed' OR content != '' OR parts != '[]' OR attachments != '[]')";
+    const countUnread = hasOutput + " AND deleted_at IS NULL AND NOT (from_kind = 'member' AND from_id = $reader) AND message_visible(to_members, $reader)";
     const countAfter = db.prepare(`
       SELECT COUNT(*) AS count FROM messages WHERE topic_id = $topic AND seq > $seq AND ${countUnread}
     `);
@@ -543,9 +548,7 @@ export const messagesPlugin: Plugin = {
       return message;
     };
     const revised = (message: Message, tell: string[] = []) => {
-      const out = messagesOut(messages, [message]);
-      const payload = !tell.length && ctx.runtime.has('a2a') ? ctx.get('a2a').withSilentHandled(out, OWNER_ID)[0]! : out[0]!;
-      const event = { message: payload, tell };
+      const event = { message: messagesOut(messages, [message])[0]!, tell };
       if (visibleTo(message.visibility, OWNER_ID)) push.send('message.changed', event);
       ctx.runtime.emit('message.changed', event);
       return message;
@@ -569,18 +572,6 @@ export const messagesPlugin: Plugin = {
       }
       return page;
     };
-    const claimedByIds = db.prepare(`
-      SELECT DISTINCT target.value AS id, m.to_members AS to_members
-      FROM messages AS m, json_each(?) AS target
-      WHERE m.topic_id = ? AND m.seq IS NOT NULL AND m.deleted_at IS NULL
-        AND (
-          m.reply_to = target.value
-          OR (m.root = target.value AND m.id != m.root)
-          OR (m.read_ids != '[]' AND instr(m.read_ids, target.value) > 0
-              AND EXISTS (SELECT 1 FROM json_each(m.read_ids) AS r WHERE r.value = target.value))
-        )
-        AND message_visible(m.to_members, ?)
-    `);
     const floorsBackward = db.prepare(`SELECT root AS floor_id, MAX(seq) AS last_seq, COUNT(*) AS count
       FROM messages WHERE ${visibleHistory} AND seq IS NOT NULL
       GROUP BY root HAVING MAX(seq) < ? ORDER BY last_seq DESC LIMIT ?`);
@@ -798,10 +789,6 @@ export const messagesPlugin: Plugin = {
         const rows = db.prepare('SELECT id FROM messages WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NOT NULL').all(JSON.stringify(list)) as { id: string }[];
         return new Set(rows.map((row) => row.id));
       },
-      claimedIds(topicId, ids, viewerId) {
-        const rows = claimedByIds.all(JSON.stringify(ids), topicId, viewerId) as { id: string }[];
-        return new Set(rows.map(({ id }) => id));
-      },
       readBy(id) {
         const message = stored(id);
         if (!message || message.deletedAt !== undefined) return undefined;
@@ -910,7 +897,7 @@ export const messagesPlugin: Plugin = {
         if (latest !== undefined) args.push(latest);
         const rows = db.prepare(
           `SELECT * FROM messages WHERE topic_id = ? AND seq > ? AND seq <= ? AND deleted_at IS NULL AND message_visible(to_members, ?)
-             AND (status IS NULL OR status = 'completed') AND NOT (from_kind = 'member' AND from_id = ?) ${scope}
+             AND (status IS NULL OR status = 'completed') AND ${hasOutput} AND NOT (from_kind = 'member' AND from_id = ?) ${scope}
              ORDER BY seq ${latest === undefined ? 'ASC' : 'DESC LIMIT ?'}`,
         ).all(...args) as Row[];
         if (latest !== undefined) rows.reverse();
@@ -922,12 +909,12 @@ export const messagesPlugin: Plugin = {
         const args: (string | number | null)[] = [topicId, before, reader];
         if (floor !== null) args.push(floor);
         const rows = db.prepare(`SELECT * FROM messages WHERE topic_id = ? AND seq IS NOT NULL AND seq < ? AND deleted_at IS NULL
-          AND (status IS NULL OR status = 'completed') AND message_visible(to_members, ?) ${scope} ORDER BY seq`).all(...args) as Row[];
+          AND (status IS NULL OR status = 'completed') AND ${hasOutput} AND message_visible(to_members, ?) ${scope} ORDER BY seq`).all(...args) as Row[];
         return rows.map(read);
       },
       repliers(topicId) {
         return (db.prepare(`
-          SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL
+          SELECT from_id FROM messages WHERE topic_id = ? AND from_kind = 'member' AND status = 'completed' AND deleted_at IS NULL AND ${hasOutput}
           GROUP BY from_id ORDER BY MAX(seq) DESC
         `).all(topicId) as Row[]).map((row) => row.from_id as string);
       },
@@ -950,7 +937,7 @@ export const messagesPlugin: Plugin = {
       const out = messagesOut(messages, items);
       if (!ctx.runtime.has('a2a')) return out;
       const a2a = ctx.get('a2a');
-      return a2a.withSilentHandled(a2a.withReplyModels(out), viewerId);
+      return a2a.withReadReceipts(a2a.withReplyModels(out), viewerId);
     };
     ctx.effect(entry.op({
       name: 'channel.messages', workload: 'local', about: '分页读一个主题的历史消息，可指定读取的条数、起点和视图。',

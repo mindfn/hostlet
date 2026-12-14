@@ -45,7 +45,7 @@ test('Kimi keeps tool preambles in the trace and ordinary ACP clients keep strea
   test.after(() => t.close());
   for (const [adapter, instruction, expected] of [
     ['kimi', '!work-before-answer', 'English answer.\n\n第二段。'],
-    ['kimi', '!work-before-silence', undefined],
+    ['kimi', '!work-before-silence', ''],
     ['fake', '!work-before-answer', 'Checking the source.\n\nEnglish answer.\n\n第二段。'],
   ] as const) {
     const member = t.members.save({ name: adapter + instruction, adapter, options: { command: devinMember.options.command } });
@@ -63,7 +63,7 @@ test('Kimi keeps tool preambles in the trace and ordinary ACP clients keep strea
     assert.equal(t.messages.get(turn.replyId)?.content, expected);
     if (adapter === 'kimi') {
       assert.ok(!emitted.join('').includes('Checking the source.'));
-      const first = (turn.trace ?? turn.silent)!.parts[0];
+      const first = turn.trace!.parts[0];
       assert.deepEqual(first, { type: 'thinking', text: 'Checking the source.' });
     }
   }
@@ -808,7 +808,7 @@ test('agy waits for the ACP prompt result and force-stopping a stuck instance ca
     t.say(topic.id, `${mention('gemini')} finish quietly\n!acp-no-reply`);
     await until(() => turns()[0]?.status === 'completed', 'NO_REPLY followed by an ACP stop reason');
     const [completed] = turns();
-    assert.ok(completed!.silent);
+    assert.equal(t.messages.stored(completed!.replyId)?.content, '');
 
     t.say(topic.id, `${mention('gemini')} leave the prompt outstanding\n!acp-no-terminal`);
     await until(() => turns().length === 2 && turns()[0]?.usage?.contextUsed === 1, 'stuck prompt streamed NO_REPLY without an ACP result');
