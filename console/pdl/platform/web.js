@@ -87,10 +87,13 @@ if (window.visualViewport) {
     if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches) {
       style.removeProperty('--visual-height');
       style.removeProperty('--visual-top');
+      style.removeProperty('--safe-bottom');
       return;
     }
     style.setProperty('--visual-height', viewport.height + 'px');
     style.setProperty('--visual-top', viewport.offsetTop + 'px');
+    if (window.innerHeight - viewport.height > 100) style.setProperty('--safe-bottom', '0px');
+    else style.removeProperty('--safe-bottom');
   }
   viewport.addEventListener('resize', fitViewport);
   viewport.addEventListener('scroll', fitViewport);

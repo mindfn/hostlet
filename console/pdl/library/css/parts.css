@@ -255,7 +255,8 @@ form.search { margin: 0; }
 .stream-tick.older { cursor: default; }
 .stream-tick.older::before { height: min(2px, 100%); background: repeating-linear-gradient(90deg, var(--line-strong) 0 4px, transparent 4px 7px); }
 /* from cafe.css */ .composer-wrap { padding: 0 var(--gutter-main) var(--sp-l); flex-shrink: 0; position: relative; }
-/* from cafe.css */ .stream-latest { position: relative; z-index: var(--z-raised); height: var(--ctl-s); padding: 0 var(--sp-m); border: 0; border-radius: var(--r-full); background: var(--surf-secondary); backdrop-filter: blur(var(--blur-soft)); -webkit-backdrop-filter: blur(var(--blur-soft)); box-shadow: var(--shadow-low); color: var(--fg-strong); font-size: var(--fs-s); display: inline-flex; align-items: center; gap: var(--sp-xs); cursor: pointer; flex: none; scale: var(--jump-scale, 0); animation: var(--jump-anim, jump-vis linear forwards);   /* forwards：滚到最顶（时间线 100%）时仍然露出——100% 正好是区间的终点 */ animation-timeline: --chat-stream; animation-range: 240px 100% }
+/* from cafe.css */ .stream-latest { position: relative; z-index: var(--z-raised); height: var(--ctl-s); padding: 0 var(--sp-m); border: 0; border-radius: var(--r-full); background: var(--surf-secondary); backdrop-filter: blur(var(--blur-soft)); -webkit-backdrop-filter: blur(var(--blur-soft)); box-shadow: var(--shadow-low); color: var(--fg-strong); font-size: var(--fs-s); display: inline-flex; align-items: center; gap: var(--sp-xs); cursor: pointer; flex: none; scale: var(--jump-scale, 0); transition: scale var(--dur-fast) ease; }
+[data-stream-far] .stream-latest { --jump-scale: 1; }
 /* from cafe.css */ .composer textarea[disabled], .composer .input-title[disabled] { opacity: var(--op-disabled); }
 /* from cafe.css */ .pdl-reader { background: var(--bg-group); border-radius: var(--r-l); padding: var(--sp-l) var(--sp-l); }
 /* from cafe.css */ @media (max-width: 1100px) { .pdl-two-pane { grid-template-columns: minmax(0, 1fr); } }

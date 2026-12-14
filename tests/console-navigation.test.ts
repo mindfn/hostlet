@@ -16688,3 +16688,88 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
   assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.toolbar:has\(> \.send\)\s*\{\s*display:\s*contents;\s*\}/);
   assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.lane\[data-attach="straddle"\]\s*\{\s*translate:\s*none;\s*\}/);
 });
+
+test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, tap blurs composer, and placeholder avoids iOS contact autofill words', () => {
+  const responsiveCss = read('pdl/library/css/responsive.css');
+  const partsCss = read('pdl/library/css/parts.css');
+  const webJs = read('pdl/platform/web.js');
+  const theme = JSON.parse(read('theme/theme.json'));
+
+  // 1. #app no longer clips .app with safe-area padding; inner chrome owns safe-area and web.js clears --safe-bottom while keyboard is open.
+  const coarseBlock = responsiveCss.slice(responsiveCss.indexOf('@media (pointer: coarse)'));
+  assert.doesNotMatch(coarseBlock.slice(0, coarseBlock.indexOf('}')), /padding:/, '#app stays full-bleed on coarse pointer');
+  assert.match(coarseBlock, /\.main-col,\s*\.main:not\(\.split-host\)\s*\{[^}]*var\(--safe-bottom,\s*env\(safe-area-inset-bottom,\s*0px\)\)/);
+  assert.match(webJs, /--safe-bottom/);
+
+  // 2. .stream-latest is driven by [data-stream-far] (scrollTop), avoiding WebKit column-reverse scroll-timeline mismatch.
+  assert.doesNotMatch(partsCss, /\.stream-latest[^}]*animation-timeline:/);
+  assert.match(partsCss, /\[data-stream-far\]\s+\.stream-latest\s*\{\s*--jump-scale:\s*1;\s*\}/);
+
+  // 4. Composer placeholder avoids iOS AutoFill Contact trigger words ("名字" / "name").
+  assert.doesNotMatch(theme.i18n.zh.hl.composer.placeholder, /名字|姓名/);
+  assert.doesNotMatch(theme.i18n.en.hl.composer.placeholder, /\bname\b/i);
+
+  // 2 & 3 behavioral checks on stream.js: scrollTop toggles data-stream-far and tapping stream blurs active composer input.
+  const snav = consoleNav(true);
+  snav.run(`
+    const _docListeners = {};
+    document.addEventListener = (type, fn) => { (_docListeners[type] ||= []).push(fn); };
+    const _bootStart = START.boot.length;
+    globalThis.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+    globalThis.ResizeObserver = undefined;
+    treeMatch = () => {};
+    treeDispose = () => {};
+    pdlUnitsOwn = () => () => {};
+    PV.units = {};
+    window.getSelection = () => ({ isCollapsed: true });
+    var _docL = _docListeners;
+    var _bs = _bootStart;
+  `);
+  snav.load('pdl/library/stream.js');
+  snav.run(`
+    START.boot.slice(_bs).forEach(fn => fn());
+    let far = false, chatFar = false;
+    const host = { toggleAttribute(k, v) { if (k === 'data-stream-far') far = !!v; } };
+    const innerChat = { toggleAttribute(k, v) { if (k === 'data-stream-far') chatFar = !!v; } };
+    const sListeners = {};
+    const stream = {
+      isConnected: true,
+      scrollTop: 0,
+      scrollHeight: 1200,
+      clientHeight: 500,
+      classList: { contains: c => c === 'stick-end' },
+      closest: sel => sel === '[data-view="page.topic"]' ? host : sel === '.chat' ? innerChat : null,
+      addEventListener: (t, fn) => { sListeners[t] = fn; },
+      removeEventListener: (t) => { delete sListeners[t]; },
+    };
+    tickVisRoot(stream);
+    var _farAtBottom = far;
+    stream.scrollTop = -300;
+    sListeners.scroll();
+    var _farScrolledUp = far;
+    stream.scrollTop = -120;
+    sListeners.scroll();
+    var _farBackNearBottom = far;
+
+    let blurs = 0;
+    const composerInput = { closest: sel => sel === '.composer' ? {} : null, blur() { blurs++; } };
+    document.activeElement = composerInput;
+    const blankMsg = { closest: sel => sel.includes('.stream') ? stream : null };
+    const linkInMsg = { closest: sel => sel.includes('.stream') ? stream : sel.includes('a,') ? {} : null };
+    const tap = (target, dx = 0, dy = 0) => {
+      _docL.touchstart.forEach(fn => fn({ target, touches: [{ clientX: 120, clientY: 200 }] }));
+      _docL.touchend.forEach(fn => fn({ target, touches: [], changedTouches: [{ clientX: 120 + dx, clientY: 200 + dy }] }));
+    };
+    // Tapping a link or scrolling > 10px does not blur; tapping blank stream blurs the composer input.
+    tap(linkInMsg, 0, 0);
+    tap(blankMsg, 0, 40);
+    var _blursBeforeTap = blurs;
+    tap(blankMsg, 2, 3);
+    var _blursAfterTap = blurs;
+  `);
+  assert.equal(snav.run('_farAtBottom'), false, 'hidden at bottom (scrollTop=0)');
+  assert.equal(snav.run('_farScrolledUp'), true, 'shown once scrolled >= 240px away from bottom');
+  assert.equal(snav.run('_farBackNearBottom'), false, 'hidden again near bottom');
+  assert.equal(snav.run('_blursBeforeTap'), 0, 'link tap and scroll drag do not blur');
+  assert.equal(snav.run('_blursAfterTap'), 1, 'clean tap on stream blurs active composer');
+});
