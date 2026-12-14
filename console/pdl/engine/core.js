@@ -551,9 +551,25 @@ function anchorKeepAll(scrolls, previous = function (sc) {
 function anchorKeep(sc) { anchorKeepAll([sc]); }
 /* 用户点了一个东西（展开、打开、收起……）就是用户在操作这个区：和用户滚动一样，贴底的区不再跟着往下走，被点的节点是锚点——它不动，变化往它下面长。
    锚点是它所在滚动区里它和它带身份的祖先（它没了就由祖先接着）；用户再滚动时重新按窗口取（滚回底部就又跟着往下） */
+/* 跟在 n 后面、看得见的第一个带身份的单位 */
+function anchorNextUnit(sc, n) {
+  for (let x = n.nextElementSibling; x; x = x.nextElementSibling) {
+    const unit = x.matches(KEYED_SEL) ? x : x.querySelector(KEYED_SEL);
+    if (unit && sc.contains(unit) && nodeId(unit) && unit.getBoundingClientRect().height) return unit;
+  }
+  return null;
+}
+/* 控件声明 data-anchor="next"（往上展开更早的内容，如「省略 N 条」）：锚点是紧跟在它所在单位后面的那个单位，新内容在上方长出来，
+   用户正看着的东西不动，要看就自己往上滚 */
 function anchorPin(el) {
+  const after = el.closest('[data-anchor]')?.dataset.anchor === 'next';
   for (let sc = el.closest('.scroll'); sc; sc = sc.parentElement && sc.parentElement.closest('.scroll')) {
-    const refs = []; for (let n = el.closest(KEYED_SEL); n && sc.contains(n) && n !== sc; n = n.parentElement && n.parentElement.closest(KEYED_SEL)) if (nodeId(n)) refs.push(anchorRef(sc, n));
+    const refs = []; for (let n = el.closest(KEYED_SEL); n && sc.contains(n) && n !== sc; n = n.parentElement && n.parentElement.closest(KEYED_SEL)) {
+      if (!nodeId(n)) continue;
+      const next = after && !refs.length ? anchorNextUnit(sc, n) : null;
+      if (next) refs.push(anchorRef(sc, next));
+      refs.push(anchorRef(sc, n));
+    }
     if (!refs.length) continue;
     const r = sc.getBoundingClientRect();
     refs.forEach(function (ref) { ref.y = ref.el.getBoundingClientRect().top - r.top; });

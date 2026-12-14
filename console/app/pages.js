@@ -843,10 +843,10 @@ function hlRevealTopic(id) {
   }
   if (changed) hlTopicFoldsSave();
 }
-function hlTopicFiltering() { return !!(HU.topicQ.trim() || HU.topicTag); }
+function hlTopicFiltering() { return !!HU.topicQ.trim(); }
 function hlCurrentNavTopic() { return S.route === 'chat' && HL.topic ? hlTopic(HL.topic.id) : null; }
 VM.hlNavTop = function () {
-  return { q: HU.topicQ, tagLabel: HU.topicTag ? '#' + HU.topicTag : '', filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
+  return { q: HU.topicQ, filtering: hlTopicFiltering(), locateDisabled: !hlCurrentNavTopic() };
 };
 HU.navCollapsed = store.get('navCollapsed', null);
 function hlNavCanHide() { return S.route === 'chat' || S.route === 'home'; }
@@ -889,7 +889,7 @@ VM.hlTrashNav = function () {
 A.hlTopicFoldAll = function (d) {
   if (hlTopicFiltering() && !d.id) return;
   if (d.v === 'expand') {
-    HU.topicQ = HU.topicTag = '';
+    HU.topicQ = '';
     hlNavSearch();
     if (d.id) {
       hlRevealTopic(d.id);
@@ -913,9 +913,8 @@ function hlQueueTopicLocate(id, kind) {
 A.hlTopicLocate = function () {
   const t = hlCurrentNavTopic();
   if (!t) return;
-  HU.topicQ = HU.topicTag = '';
+  HU.topicQ = '';
   hlNavSearch();
-  if (HU.pop?.kind === 'tags') HU.pop = null;
   hlRevealTopic(t.id);
   hlQueueTopicLocate(t.id, 'manual');
   render(true);
@@ -1045,29 +1044,6 @@ VM.hlNav = function () {
     showTree: showTree, empty: HL.ready && !HL_NAV.total };
 };
 INPUTS.hlTopicQ = function (e) { HU.topicQ = e.target.value; hlNavSearch(); render(true); };
-A.hlTopicTag = function (d) {
-  HU.topicTag = d.tag;
-  if (HU.pop?.kind === 'tags') HU.pop = null;
-  hlNavSearch();
-  render(true);
-};
-function hlOpenTopicTags(el) {
-  if (el.id !== 'hl-topic-q' || HU.pop?.kind === 'tags') return;
-  hlNavTags().then(function (tags) {
-    if (!tags.length || document.activeElement !== el || HU.pop?.kind === 'tags') return;
-    if (HU.pop) A.hlPopClose();
-    HU.pop = { kind: 'tags', tags: tags };
-    const from = ACT_FROM;
-    ACT_FROM = el;
-    try { popRefresh('hl.pop'); } finally { ACT_FROM = from; }
-  }, hlFail);
-}
-/* Keep a dismissed dropdown closed when a redraw restores search focus. */
-let hlRestoringTopicSearch = false;
-beforeRender(function () { hlRestoringTopicSearch = document.activeElement?.id === 'hl-topic-q'; });
-onRender(function () { hlRestoringTopicSearch = false; });
-document.addEventListener('focusin', function (e) { if (!hlRestoringTopicSearch) hlOpenTopicTags(e.target); });
-document.addEventListener('click', function (e) { hlOpenTopicTags(e.target); });
 /* A floor holds together under its head. A long one keeps its head and its newest replies in view; the replies
    between them are a run of omitted replies. A reply that waits for the person (unread, a pending card, a turn still
    working) is never hidden. How long is long and how many stay are settings.
@@ -1140,7 +1116,8 @@ function hlFloorHasExtraReveal(t, mid, replies) {
 }
 function hlFloorOmit(mid, count, run, start, end) {
   return { kind: 'floor', mid: 'floor:omit:' + mid + ':' + run,
-    floorSummary: { toggle: { act: 'hlFloorExpandRun', args: { mid: mid, start: start, end: end }, text: tc('hl.chat.floorOmit', count) } } };
+    // Earlier replies open above; what the person is reading below stays where it is.
+    floorSummary: { toggle: { act: 'hlFloorExpandRun', args: { mid: mid, start: start, end: end }, anchor: 'next', text: tc('hl.chat.floorOmit', count) } } };
 }
 /* A floor drawn open shows every reply. Folded, it says what it leaves out and keeps the newest saved ones — and anything
    that is waiting for the person, still working, triggering a live reply, or revealed in this visit — before and after each omitted run. */
@@ -4298,9 +4275,6 @@ function hlComposerCandidates(p) {
 }
 VM.hlPop = function () {
   const p = HU.pop;
-  if (p && p.kind === 'tags') return {
-    tags: true, label: tc('hl.chat.popTagsLabel'), items: p.tags.map(function (tag) { return { tag: tag, title: '#' + tag, cur: HU.topicTag === tag }; })
-  };
   if (!p) return { items: [] };
   const { items: choices, heading, empty } = hlComposerCandidates(p);
   const topic = p.kind === 'topic';

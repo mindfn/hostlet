@@ -34,7 +34,7 @@ function hlNavSyncSelected() {
 beforeRender(hlNavSyncSelected);
 const HL_NAV_DEPTH = [];
 const HL_NAV = { pages: new Map(), children: new Map(), total: 0, archiveCount: 0, treeVersion: -1, epoch: '',
-  requests: new Set(), state: hlTopicStatusIndex(), stateSeq: -1, pendingState: null, search: null, tags: null, expand: null };
+  requests: new Set(), state: hlTopicStatusIndex(), stateSeq: -1, pendingState: null, search: null, expand: null };
 const HL_NAV_BATCH = 32;
 const HL_NAV_EXPAND_LIMIT = 1000;
 
@@ -239,7 +239,6 @@ function hlNavTopicPatched(topic, tree) {
     state.archiveCount += tree.archiveDelta;
     hlNavArchiveChanged(prevArch);
   }
-  state.tags = null;
   if (hlTopic(topic.id)) {
     const prev = state.children.get(topic.id);
     state.children.set(topic.id, tree.hasChildren);
@@ -392,7 +391,7 @@ function hlNavFollow() {
 }
 onRender(hlNavFollow);
 
-function hlNavSearchKey() { return JSON.stringify([HU.topicQ.trim().toLowerCase(), HU.topicTag]); }
+function hlNavSearchKey() { return HU.topicQ.trim().toLowerCase(); }
 let HL_NAV_SEARCH_TIMER;
 function hlNavSearch(more) {
   clearTimeout(HL_NAV_SEARCH_TIMER);
@@ -403,9 +402,8 @@ function hlNavSearch(more) {
   if (more && (previous?.key !== key || !previous.next)) return;
   const search = HL_NAV.search = { key: key, ids: more ? previous.ids : [], next: more ? previous.next : null,
     loading: true, controller: new AbortController() };
-  const [q, tag] = JSON.parse(key);
   const read = function () {
-    hlNavQuery({ view: 'search', q: q, tag: tag, ...(search.next ? { cursor: search.next } : {}) }, search.controller.signal)
+    hlNavQuery({ view: 'search', q: key, ...(search.next ? { cursor: search.next } : {}) }, search.controller.signal)
       .then(function (data) {
         if (HL_NAV.search !== search) return;
         if (data.treeVersion < HL_NAV.treeVersion) { hlNavSearch(more); return; }
@@ -422,12 +420,6 @@ function hlNavSearch(more) {
       });
   };
   if (more) read(); else HL_NAV_SEARCH_TIMER = setTimeout(read, 120);
-}
-function hlNavTags() {
-  return HL_NAV.tags ??= hlNavQuery({ view: 'tags' }).then(function (data) { return data.tags; }, function (error) {
-    HL_NAV.tags = null;
-    throw error;
-  });
 }
 A.hlNavMore = function (d) {
   if (d.parent === 'search') { hlNavSearch(true); return; }
