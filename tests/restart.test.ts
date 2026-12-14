@@ -184,7 +184,7 @@ test('restart: choosing now pauses delivery, asks the running turn to end and wa
   const one = t.topics.create({ title: 'one' });
   const two = t.topics.create({ title: 'two' });
   t.say(one.id, `${mention('ann')} first\n!slow 500`);
-  await until(() => t.a2a.live(one.id).length === 1, 'ann at work');
+  await until(() => t.a2a.live(one.id)[0]?.dispatchedAt !== undefined, 'ann to receive the opening input');
   assert.equal((await call('POST', { check: false })).body.now, false);
   assert.equal((await choose('now')).status, 200);
   const closeNotice = () => t.messages.page(one.id).find(({ content }) => content.startsWith('宿主要重启（人发起的'));
@@ -869,7 +869,7 @@ test('restart: identical main-line wakeups in the same topic share one multi-tar
   const topic = t.topics.create({ title: 'shared' });
   t.say(topic.id, `${mention('ann')} first\n!say ok\n!slow 400`);
   t.say(topic.id, `${mention('bob')} second\n!say ok\n!slow 400`);
-  await until(() => t.a2a.live(topic.id).length === 2, 'ann and bob both running');
+  await until(() => t.a2a.live(topic.id).filter((turn) => turn.dispatchedAt !== undefined).length === 2, 'ann and bob to receive their opening inputs');
   assert.equal((await call('POST', { check: false })).body.now, false);
   await tool(t, topic.id, carol, 'carol verifies after restart');
   assert.equal((await choose('now')).status, 200);
@@ -902,7 +902,7 @@ test('restart: canceling merges identical lift and cancel notices per topic', as
   const topic = t.topics.create({ title: 'shared-cancel' });
   t.say(topic.id, `${mention('ann')} first\n!say ok\n!slow 500`);
   t.say(topic.id, `${mention('bob')} second\n!say ok\n!slow 500`);
-  await until(() => t.a2a.live(topic.id).length === 2, 'both running');
+  await until(() => t.a2a.live(topic.id).filter((turn) => turn.dispatchedAt !== undefined).length === 2, 'ann and bob to receive their opening inputs');
   assert.equal((await call('POST', { check: false })).body.now, false);
   await tool(t, topic.id, ann, 'ann note');
   await tool(t, topic.id, bob, 'bob note');
