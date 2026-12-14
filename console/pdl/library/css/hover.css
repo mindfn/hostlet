@@ -4,13 +4,14 @@
    操作卡（工具条、行操作、更多、图钉）：悬停停 --reveal-delay 才出现（指针只是划过、在对话之间点来点去时不闪）；离开后停 --reveal-hold 再淡出，停留期间仍然可以点。
    新画出来的节点已经在指针下面时也一样要等（@starting-style：从收着的样子开始过渡，不会一画出来就是露出的）。
    纯提示（只显示信息）：悬停约 0.5 秒后出现，离开立刻消失——用原生 title。 */
-.stream-message-actions, .lr-acts, .workspace-group-hover, .nav-pin {
+.stream-message-actions, .lr-acts, .lr-section-acts, .workspace-group-hover, .nav-pin {
   pointer-events: auto; visibility: hidden;
   transition: opacity var(--reveal-fade) ease var(--reveal-hold), visibility 0s linear calc(var(--reveal-hold) + var(--reveal-fade)), color var(--dur-fast), background var(--dur-fast);
 }
 .workspace-group-heading:hover .workspace-group-hover, .workspace-group-heading:focus-within .workspace-group-hover,
 .stream-message:hover .stream-message-actions, .stream-message:focus-within .stream-message-actions, .stream-message.tap-on .stream-message-actions,
 .nav-row:hover .nav-pin, .nav-pin:focus-visible, .nav-pin[aria-pressed="true"],
+.lr-section-label:hover > .lr-section-acts, .lr-section-acts:focus-within,
 .lr-head:hover > .lr-aside > .lr-acts, .lr-head:focus-visible > .lr-aside > .lr-acts, .lr-aside > .lr-acts:focus-within, .lr-aside > .lr-acts:has([aria-busy="true"]), .lr.tap-on > .lr-head > .lr-aside > .lr-acts,
 .lr-head:hover > .lr-end > .lr-acts, .lr-head:focus-visible > .lr-end > .lr-acts, .lr-head > .lr-end > .lr-acts:has(:focus-visible), .lr-head > .lr-end > .lr-acts:has([aria-busy="true"]), .lr.tap-on > .lr-head > .lr-end > .lr-acts {
   visibility: visible; opacity: 1;
@@ -21,7 +22,7 @@
 /* Touch keeps the focused row's actions visible through redraws. Tree actions are available before a tap opens another pane. */
 @media (hover: none) {
   .lr[data-layout="tree"] > .lr-head > .lr-end > .lr-acts,
-  .lr-head:focus-within > :is(.lr-aside, .lr-end) > .lr-acts { visibility: visible; opacity: 1; transition-delay: 0s; }
+  .lr-head:focus-within > :is(.lr-aside, .lr-end) > .lr-acts, .lr-section-label > .lr-section-acts { visibility: visible; opacity: 1; transition-delay: 0s; }
 }
 @starting-style {
   .workspace-group-heading:hover .workspace-group-hover, .stream-message:hover .stream-message-actions, .nav-row:hover .nav-pin, .lr-head:hover > .lr-end > .lr-acts, .lr-head:hover > .lr-aside > .lr-acts { visibility: hidden; opacity: 0; }

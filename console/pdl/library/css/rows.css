@@ -104,6 +104,8 @@
 .lr-section-label { display: flex; align-items: center; gap: var(--sp-xs); height: var(--ctl-s); margin: var(--sp-m) var(--sp-xs) var(--sp-xs); }
 .lr-section-label > .grow { min-width: 0; }
 .lr-section-label .btn-icon { margin-right: calc(-1 * var(--sp-xs)); }
+.lr-section-acts { display: flex; }   /* 组标题的悬停操作：和行操作同一套出现规则（见 hover.css） */
+.lr-section-label[aria-current="true"] { background: var(--accent-wash); border-radius: var(--r-s); }   /* 从别处定位过来的那一组 */
 .lr-section-label[data-v="nav"] { height: auto; margin: 0; padding: var(--sp-l) var(--sp-s) var(--sp-xs); }   /* 侧栏的分组：和下面的导航项同一条左边，上面隔开上一组 */
 .lr-section-label:has(> .lr-q) { height: auto; }   /* 列表的本地筛选框（searchable）在列表头的行尾；没有组标签时它就是整行头 */
 /* 选中：当前正在看的那一项 */

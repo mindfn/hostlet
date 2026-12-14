@@ -785,16 +785,22 @@ function pvListBody(b, sc, root) {
     const gs = pvList(b.groups, sc, root).filter(function (g) { return g.items.length || g.keep; });   /* keep：没有行的组也画组标题（比如一段还没有运行的会话） */
     const cls = 'group lr-list' + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : ''), gid = pv(b.id, sc, root);
     if (!gs.length) return '<div class="' + cls + '">' + emptyState({ html: pvText(b.empty, sc, root) }) + '</div>';
-    const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; return { title: pv(t.title, g, r), count: t.count != null ? pv(t.count, g, r) : null, act: pv(t.act, g, r), args: pvArgsObj(t.args, g, r), more: m, who: g.who, meta: g.meta, items: g.items }; };
+    /* acts：组标题的悬停操作（和行的悬停操作同一套），按组的数据求值；没写 title / count 时沿用组自己的 */
+    const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; const acts = (t.acts || []).filter(function (a) { return pvOk(a.when, g, r); }).map(function (a) { return { label: pvText(a.label, g, r), icon: a.icon, act: a.act, args: pvArgsObj(a.args, g, r) }; }); return { title: t.title != null ? pv(t.title, g, r) : g.title, count: t.count != null ? pv(t.count, g, r) : g.count, act: t.act != null ? pv(t.act, g, r) : g.act, args: t.args != null ? pvArgsObj(t.args, g, r) : g.args, more: m, acts: acts, cur: g.cur, who: g.who, meta: g.meta, items: g.items }; };
+    const headActs = function (g) {
+      const more = g.more ? btn(g.more.label, { sm: true, act: g.more.act, data: argAttrs(g.more.args) }) : '';
+      const acts = (g.acts || []).map(function (a) { return lrAct({ label: a.label, icon: a.icon, act: a.act, data: argAttrs(a.args) }); }).join('');
+      return more + (acts ? '<span class="lr-section-acts">' + acts + '</span>' : '');
+    };
     const drawHead = function (g0, r) {
       const g = gh(g0, r);
       if (g.who) {
         const w = whoInfo(g.who), col = w.color || 'var(--identity-fallback)';
         const labelHtml = '<span class="lr-who-g">' + whoAva(g.who, { size: 'xs', tip: false }) + '<b class="lr-who-n">' + h(w.name) + '</b>' + (g.meta ? '<span class="lr-who-m">· ' + h(g.meta) + '</span>' : '') + '</span>';
-        return lrSection(g.title || w.name, g.more ? btn(g.more.label, { sm: true, act: g.more.act, data: argAttrs(g.more.args) }) : '', { html: labelHtml, attrs: ' style="--c:' + h(col) + '"', count: g.count != null ? g.count : g.items.length });
+        return lrSection(g.title || w.name, headActs(g), { html: labelHtml, attrs: ' style="--c:' + h(col) + '"' + (g.cur ? ' aria-current="true"' : ''), count: g.count != null ? g.count : g.items.length });
       }
       if (g.title) {
-        return lrSection(g.title, g.more ? btn(g.more.label, { sm: true, act: g.more.act, data: argAttrs(g.more.args) }) : '', { html: g.act ? btn(g.title, { link: true, act: g.act, data: argAttrs(g.args) }) : null, count: g.count != null ? g.count : g.items.length });
+        return lrSection(g.title, headActs(g), { html: g.act ? btn(g.title, { link: true, act: g.act, data: argAttrs(g.args) }) : null, count: g.count != null ? g.count : g.items.length, attrs: g.cur ? ' aria-current="true"' : '' });
       }
       return '';
     };

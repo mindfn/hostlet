@@ -441,7 +441,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
       text: now ? tc('hl.msg.usingTool', hlLine(now.name, 160)) : tc(last?.type === 'thinking' ? 'hl.msg.thinking' : 'hl.msg.preparing') }
   });
   else if (!said && !card && !permissions.length && !via && !note && !(m.attachments && m.attachments.length) && m.from.id !== 'owner') {
-    segs.push({ key: m.id + ':e', status: { text: tc(receipt ? 'hl.msg.readOnly' : 'hl.msg.noOutput') } });
+    segs.push({ key: m.id + ':e', status: { text: tc(receipt ? 'hl.msg.noText' : 'hl.msg.noOutput') } });
   }
   if (x.retried && m.steps && !live) {
     const read = HL.topic.retryPartsReads?.get(m);
@@ -601,6 +601,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
   if (!key && locateTurn) {
     const target = shown.find(function (g) { return g.id === locateTurn; });
     if (target && target.items.length) key = target.items[0].key;
+    if (target) target.cur = true;   // The turn reached from a message is marked where it starts.
   }
   let of = null, pick = null;
   if (key) {
@@ -4093,7 +4094,7 @@ function hlRunTurn(topic, turn, message) {
   const tools = parts.filter(function (part) { return part.type === 'tool'; }), steps = turn.preview?.steps ?? output.steps;
   const text = turn.preview?.content || output.content || parts.filter(function (part) { return part.type === 'text'; }).map(function (part) { return part.text; }).join(' ');
   const title = hlLine(text, 60) || (status === 'running' ? tc('hl.run.replying')
-    : hlReadReceipt(message) ? tc('hl.msg.readOnly') : message ? tc('hl.msg.noOutput') : tc('hl.run.turnAt', hlMsgTime(turn.startedAt)));
+    : hlReadReceipt(message) ? tc('hl.msg.noText') : message ? tc('hl.msg.noOutput') : tc('hl.run.turnAt', hlMsgTime(turn.startedAt)));
   return {
     key: hlTurnId(turn), turnId: hlTurnId(turn), mid: mid, go: hlTurnAddress(topic, turn, mid), title: title, who: turn.memberId, tone: HL_RUN_TONES[status],
     tools: (steps?.tools ?? tools.length) || '', failed: (steps?.failed ?? tools.filter(function (part) { return part.status === 'failed'; }).length) || '',
