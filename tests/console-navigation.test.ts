@@ -16563,38 +16563,26 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   const readState = () => JSON.parse(nav.run(`JSON.stringify((() => {
     const vm = VM['plugin:plans/hlPlans']();
     return {
-      hasMore: vm.hasMore,
-      moreLabel: vm.moreLabel,
+      filterKey: vm.filterKey,
       shownIds: vm.groups.flatMap((g) => g.items.map((r) => r.id)),
       counts: vm.groups.map((g) => [g.key, g.count, g.items.length]),
       closedFilterCount: vm.filters.find((f) => f.v === 'closed')?.count,
     };
   })())`));
 
-  // Initial batch renders only 20 rows while preserving full group & filter counts.
+  // The model hands the whole grouped list to the shared list component, which pages it (20 rows, load-more tail, reset on filterKey).
   const page1 = readState();
-  assert.equal(page1.shownIds.length, 20);
-  assert.equal(page1.hasMore, true);
-  assert.equal(page1.moreLabel, '显示更多（还有 25 条）');
+  assert.equal(page1.shownIds.length, 45);
   assert.equal(page1.closedFilterCount, 45);
-  assert.deepEqual(page1.counts, [['top_a', 25, 20]]);
+  assert.deepEqual(page1.counts, [['top_a', 25, 25], ['top_b', 20, 20]]);
+  const plansPdl = JSON.parse(readFileSync(new URL('../src/plugins/plans/console/pdl.json', import.meta.url), 'utf8'));
+  const plansList = JSON.stringify(plansPdl);
+  assert.match(plansList, /"id":"hl-plans"[^}]*"pagination":\{"resetOn":"\$\.filterKey"\}/);
+  assert.doesNotMatch(plansList, /hlPlansMore|showMore|hasMore/);
 
-  // Clicking "show more" expands to 40, then 45.
-  nav.run("A['plugin:plans/hlPlansMore']();");
-  const page2 = readState();
-  assert.equal(page2.shownIds.length, 40);
-  assert.equal(page2.hasMore, true);
-  assert.equal(page2.moreLabel, '显示更多（还有 5 条）');
-  assert.deepEqual(page2.counts, [['top_a', 25, 25], ['top_b', 20, 15]]);
-
-  nav.run("A['plugin:plans/hlPlansMore']();");
-  const page3 = readState();
-  assert.equal(page3.shownIds.length, 45);
-  assert.equal(page3.hasMore, false);
-
-  // Switching filter resets batch limit back to 20.
+  // Switching filter changes the reset key.
   nav.run("A['plugin:plans/hlPlansState']({ v: 'all' });");
-  assert.equal(readState().shownIds.length, 20);
+  assert.notEqual(readState().filterKey, page1.filterKey);
 
   // Switching chat topic while fresh triggers ZERO extra GET /api/plans requests.
   nav.run("__fetches.length = 0; go('chat-top_b'); HL.topic = HL.topics.get('top_b'); S.panel = 'plans'; VM['plugin:plans/hlPlans']();");
@@ -16606,19 +16594,17 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), [], 'topics.touch must not refetch /api/plans');
 
-  // Deep-jumping to plan #43 (past the 20-row limit) via select() auto-expands limit without refetching the list,
-  // and lazy-loads only GET /api/plans/plan_43 for the expanded row!
+  // Deep-jumping to plan #43 opens its row (the shared list always draws its open row) and lazy-loads only its detail.
   nav.run("PLUG_INDEX.get('plans').ui.select('plans', { item: 'plan_43' });");
   const afterJump = readState();
-  assert.equal(afterJump.shownIds.includes('plan_43'), true, 'deep jump auto-expands pagination limit to include target row');
+  assert.equal(afterJump.shownIds.includes('plan_43'), true);
+  assert.equal(nav.run("S.folds['row:hl-plans']"), 'plan_43', 'deep jump opens the row the list reveals');
   await new Promise((resolve) => setTimeout(resolve, 30));
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans/plan_43']);
   const expandedRow = JSON.parse(nav.run(`JSON.stringify(VM['plugin:plans/hlPlans']().groups.flatMap((g) => g.items).find((r) => r.id === 'plan_43'))`));
   assert.equal(expandedRow.hasMentions, true, 'lazy-loaded full detail populates mentions on expanded row');
-
-  // Navigating away after a jump-inflated limit resets pagination back to 20 without refetching.
   nav.run("__fetches.length = 0; go('chat-top_a'); HL.topic = HL.topics.get('top_a'); S.panel = 'plans';");
-  assert.equal(readState().shownIds.length, 20, 'leaving deep-jumped view resets jump-inflated limit to 20');
+  readState();
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), []);
 
   // Opening edit on an unexpanded summary row lazy-loads GET /api/plans/:id and populates full description.

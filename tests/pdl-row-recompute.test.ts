@@ -396,7 +396,7 @@ test('paged lists replace their 20 rows, reset on a new filter and clamp after r
     const records = Array.from({ length: 43 }, (_, i) => ({ id: String(i), title: 'file-' + i }));
     const lazy = rows => pdlKeyedList(rows.map(r => r.id), id => records[Number(id)]);
     const drawPage = (rows, query, list) => pvBlocks([{
-      type: 'list', id: '$.list', from: '$.rows', pagination: { resetOn: '$.query' },
+      type: 'list', id: '$.list', from: '$.rows', pagination: { mode: 'pages', resetOn: '$.query' },
       row: { layout: 'line', key: '@id', title: '@title' }
     }], {}, { rows, query, list });
   `);
@@ -416,6 +416,44 @@ test('paged lists replace their 20 rows, reset on a new filter and clamp after r
     assert.match(draw(), /2 \/ 3/);
     assert.deepEqual(names(draw(source, 'new')), names(first));
     assert.deepEqual(names(draw()), names(first));
+  }
+});
+
+test('long lists load 20 more rows from one tail row, across groups, reset on a new filter and always draw the open row', () => {
+  const { run } = consoleRows();
+  run(`
+    render = () => {};
+    S.folds = S.folds || {};
+    const tc0 = tc; tc = (k, ...a) => a.length ? k + ':' + a.join(',') : tc0(k);
+    const records = Array.from({ length: 45 }, (_, i) => ({ id: 'p' + i, title: 'plan-' + i }));
+    const lazy = rows => pdlKeyedList(rows.map(r => r.id), id => records[Number(id.slice(1))]);
+    globalThis.drawMore = (grouped, query) => pvBlocks([grouped
+      ? { type: 'list', id: 'more-g', groups: '$.groups', pagination: { resetOn: '$.query' }, row: { layout: 'line', key: '@id', title: '@title' } }
+      : { type: 'list', id: 'more-f', from: '$.rows', pagination: { resetOn: '$.query' }, row: { layout: 'line', key: '@id', title: '@title' } }
+    ], {}, { query, rows: lazy(records), groups: [
+      { key: 'a', title: 'A', count: 25, items: lazy(records.slice(0, 25)) },
+      { key: 'b', title: 'B', count: 20, items: lazy(records.slice(25)) }
+    ] });
+  `);
+  const names = (html: string) => [...html.matchAll(/>plan-(\d+)</g)].map(hit => Number(hit[1]));
+  const range = (a: number, b: number) => Array.from({ length: b - a }, (_, i) => a + i);
+  for (const [grouped, list] of [[false, 'more-f'], [true, 'more-g']] as const) {
+    const draw = (query = '') => String(run(`drawMore(${grouped}, ${JSON.stringify(query)})`));
+    const first = draw();
+    assert.deepEqual(names(first), range(0, 20));
+    assert.match(first, /data-list-next="page:more-[fg]"[^>]*><button[^>]*data-act="listNextGo"[^>]*>.*list\.loadMoreN:25/);
+    assert.doesNotMatch(first, /list-pagination/);
+    run(`A.listMore({ list: ${JSON.stringify(list)} })`);
+    assert.deepEqual(names(draw()), range(0, 40));
+    assert.match(draw(), /list\.loadMoreN:5/);
+    run(`A.listMore({ list: ${JSON.stringify(list)} })`);
+    const all = draw();
+    assert.deepEqual(names(all), range(0, 45));
+    assert.doesNotMatch(all, /data-list-next/);
+    assert.deepEqual(names(draw('new')), range(0, 20), 'a new filter starts from the first 20 rows again');
+    run(`S.folds['row:' + ${JSON.stringify(list)}] = 'p43'`);
+    assert.deepEqual(names(draw('new')), range(0, 45), 'the open row is always drawn');
+    run(`delete S.folds['row:' + ${JSON.stringify(list)}]`);
   }
 });
 

@@ -130,7 +130,7 @@ Object.assign(PDL_SCHEMA, {
   kv: { actions: 1, from: 1, itemKey: 1, when: 1 },
   label: { action: 1, count: 1, help: 1, text: 1, tip: 1, when: 1 },
   lanes: { lanes: 1, when: 1 },   /* 每条道：{ share（不写 = 按内容定宽）, name, scroll, align: 'start' | 'center' | 'end', attach: 'above' | 'straddle', items } */
-  list: { actions: 1, count: 1, empty: 1, emptyAction: 1, expand: ['many'], from: 1, group: 1, groups: 1, id: 1, inline: 1, label: 1, next: 1, optional: ['true'], order: 1, pagination: 1, partial: 1, reverse: ['true'], row: 1, rows: 1, scroll: 1, searchable: ['true'], when: 1 },   /* pagination：本地列表逐页替换，可用 resetOn 在查询变化时回首页 */
+  list: { actions: 1, count: 1, empty: 1, emptyAction: 1, expand: ['many'], from: 1, group: 1, groups: 1, id: 1, inline: 1, label: 1, next: 1, optional: ['true'], order: 1, pagination: 1, partial: 1, reverse: ['true'], row: 1, rows: 1, scroll: 1, searchable: ['true'], when: 1 },   /* 长列表一页 20 行，pagination 选形态：默认尾行「加载更多」（点或滚到附近），{ mode: 'pages' } 逐页翻；resetOn 变了回第一页。服务端游标用 next，画同一个尾行（remaining 可写剩余条数） */
     /* 列表总是画出来（没有数据时是组件库的空状态，文字是 empty）；label / count = 列表自己的组标签；optional = 只在有项时才有的子组：没有项时连组标签一起不画 */
   markdown: { annotations: 1, clamp: 1, empty: 1, from: 1, more: 1, text: 1, when: 1 },
   more: { args: 1, items: 1, k: 1, label: 1, menu: 1, size: ['s', 'm'], variant: R('more'), when: 1 },   /* items：菜单项在这里声明（pvMenu）；menu：老的按名字登记的菜单 */
@@ -778,12 +778,43 @@ function pvRepeat(b, items, root, draw, { key = b.itemKey, part = '', cacheOnly 
   });
 }
 Object.assign(PV.units, { each: 1, settings: 1, kv: 1, stats: 1 });
+/* 分组列表和平铺列表同一个逐页规则：按行数（跨组累计）一次多显示一页，超出的组不画，尾行写还剩几条。
+   服务端游标（next）和排序列表（order）不在本地截断。 */
+function listGroupsPage(b, gid, gs, sc, root, tpl) {
+  if (b.next || b.order) return { groups: gs, more: '' };
+  const key = gid || PV.viewId + ':' + (typeof b.groups === 'string' ? b.groups : '');
+  const len = function (items) { const info = pdlKeyedListInfo(items); return info ? info.keys.length : items.length; };
+  const total = gs.reduce(function (n, g) { return n + len(g.items); }, 0);
+  const open = listOpenKey(gid);
+  let openAt = -1;
+  if (open != null) {
+    let pos = 0;
+    for (const g of gs) {
+      const at = listOpenAt(gid, g.items, tpl, root);
+      if (at >= 0) { openAt = pos + at; break; }
+      pos += len(g.items);
+    }
+  }
+  const cap = listMoreCap(key, b.pagination ? pv(b.pagination.resetOn, sc, root) : undefined, openAt);
+  if (total <= cap) return { groups: gs, more: '' };
+  const out = []; let left = cap;
+  for (const g of gs) {
+    if (left <= 0) break;
+    const n = len(g.items);
+    if (n <= left) { out.push(g); left -= n; continue; }
+    const info = pdlKeyedListInfo(g.items);
+    out.push(Object.assign({}, g, { items: info ? pdlKeyedList(info.keys.slice(0, left), info.read, { sig: info.sig }) : g.items.slice(0, left) }));
+    left = 0;
+  }
+  return { groups: out, more: listNextTail('page:' + key, { act: 'listMore', args: { list: key }, enabled: true, busy: false, remaining: total - cap }) };
+}
 function pvListBody(b, sc, root) {
   const tpl = pdlLoc(typeof b.row === 'string' ? PDL_ROWS[b.row] : b.row);
   const useUnits = typeof pdlUnits === 'function';
   if (b.groups) {   /* 分组：组标题和行在同一个列表底里，均接入行级单元 */
-    const gs = pvList(b.groups, sc, root).filter(function (g) { return g.items.length || g.keep; });   /* keep：没有行的组也画组标题（比如一段还没有运行的会话） */
     const cls = 'group lr-list' + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : ''), gid = pv(b.id, sc, root);
+    const paged = listGroupsPage(b, gid, pvList(b.groups, sc, root).filter(function (g) { return g.items.length || g.keep; }), sc, root, tpl);   /* keep：没有行的组也画组标题（比如一段还没有运行的会话） */
+    const gs = paged.groups;
     if (!gs.length) return '<div class="' + cls + '">' + emptyState({ html: pvText(b.empty, sc, root) }) + '</div>';
     const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; return { title: pv(t.title, g, r), count: t.count != null ? pv(t.count, g, r) : null, act: pv(t.act, g, r), args: pvArgsObj(t.args, g, r), more: m, who: g.who, meta: g.meta, items: g.items }; };
     const drawHead = function (g0, r) {
@@ -864,7 +895,7 @@ function pvListBody(b, sc, root) {
           }
         });
         const sigs = uRes.metas.map(function (m) { return m && m.colSig; }).filter(Boolean);
-        return '<div class="' + cls + '"' + lrColsFromSigs(sigs) + ' data-own="units">' + uRes.html + '</div>';
+        return '<div class="' + cls + '"' + lrColsFromSigs(sigs) + ' data-own="units">' + uRes.html + '</div>' + paged.more;
       }
     }
     const rows = gs.map(function (g) {
@@ -878,7 +909,7 @@ function pvListBody(b, sc, root) {
     });
     return '<div class="' + cls + '"' + lrCols([].concat.apply([], rows)) + '>' + gs.map(function (g, gi) {
       return drawHead(g, root) + rows[gi].map(lrow).join('');
-    }).join('') + '</div>';
+    }).join('') + '</div>' + paged.more;
   }
   const id = pv(b.id, sc, root), all = pvList(b.from, sc, root), q = b.searchable ? (LIST_Q.get(id) || '') : '';
   const pageKey = id || PV.viewId + ':' + (typeof b.from === 'string' ? b.from : '');
@@ -886,12 +917,14 @@ function pvListBody(b, sc, root) {
   const keyed = source && !q.trim(), sequence = keyed ? source.keys : all;
   const ordered = b.reverse ? sequence.slice().reverse() : sequence;
   const found = keyed ? ordered : listFind(ordered, q);
-  const page = b.pagination && listPageWindow(pageKey, found.length, pv(b.pagination.resetOn, sc, root) ?? q);
+  const query = (b.pagination && pv(b.pagination.resetOn, sc, root)) ?? q;
+  const openAt = listOpenAt(id, found, tpl, root, keyed);
+  const page = b.pagination?.mode === 'pages' && listPageWindow(pageKey, found.length, query, openAt);
   const start = page ? page.start : 0;
-  const limit = page ? start + LIST_PAGE_N : b.order || b.inline || b.next || b.rows ? Infinity : (LIST_PAGE.get(pageKey) || LIST_PAGE_N);
+  const limit = page ? start + LIST_PAGE_N : b.order || b.inline || b.next || b.rows ? Infinity : listMoreCap(pageKey, query, openAt);
   const slice = start || found.length > limit ? found.slice(start, limit) : found;
   const items = keyed ? (slice === source.keys ? all : pdlKeyedList(slice, source.read, { sig: source.sig })) : slice;
-  const more = page ? page.controls : items.length < found.length ? listNextTail('page:' + pageKey, { act: 'listMore', args: { list: pageKey }, enabled: true, busy: false }) : '';
+  const more = page ? page.controls : items.length < found.length ? listNextTail('page:' + pageKey, { act: 'listMore', args: { list: pageKey }, enabled: true, busy: false, remaining: found.length - items.length }) : '';
   const esc = b.searchable ? Object.assign({}, sc, { q: q }) : sc;
   const orderAct = b.order ? pv(b.order, sc, root) : null;
   if (!items.length) {

@@ -73,7 +73,8 @@
     "emptyFolder": "空文件夹",
     "emptyState": "这里还没有内容。",
     "filter": "筛选",
-    "loadMore": "查看更多",
+    "loadMore": "加载更多",
+    "loadMoreN": "加载更多 · 还有 {0} 条",
     "pagination": "分页",
     "previousPage": "上一页"
    },
@@ -1639,6 +1640,7 @@
     "emptyState": "Nothing here yet.",
     "filter": "Filter",
     "loadMore": "Load more",
+    "loadMoreN": "Load more · {0} remaining",
     "pagination": "Pagination",
     "previousPage": "Previous page"
    },

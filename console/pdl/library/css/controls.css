@@ -144,9 +144,9 @@ button.avatar { border: 0; padding: 0; cursor: pointer; }
 .menu button.danger:not(.btn-icon) { color: var(--danger); }
 .menu button:has(.menu-sub) { height: auto; min-height: var(--ctl-m); padding-block: var(--sp-xs); }   /* 带第二行说明的项（下拉选项的 sub）：两行，说明是次要文字 */
 .menu-t { display: flex; flex-direction: column; min-width: 0; }
-.list-next { display: flex; justify-content: center; }
+.list-next { display: flex; justify-content: center; align-items: center; min-height: var(--row-h-sm, var(--ctl-m)); color: var(--fg-muted); }   /* 列表的加载更多尾行：居中一行字，读的时候是加载中 */
 .list-pagination { display: flex; justify-content: center; align-items: center; gap: var(--sp-s); }
-.trow-draft { color: var(--accent-fg); }   /* 对话行的“草稿”：和时间同一格，主题色 */   /* 列表的续读尾标：还有下一批时居中一个 ⋯ */
+.trow-draft { color: var(--accent-fg); }   /* 对话行的“草稿”：和时间同一格，主题色 */
 .combo { display: flex; align-items: center; gap: var(--sp-xs); min-width: 0; }   /* 带候选的输入框：框 + 框尾的下拉按钮 */
 .combo > :is(.input, .date-field) { flex: 1; min-width: 0; }
 .menu-sub { color: var(--fg-muted); font-size: var(--fs-s); }   /* 危险的菜单项是危险色；项末尾的删除图标照图标按钮的规则：平时墨色，悬停危险色 */

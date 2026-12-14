@@ -60,6 +60,7 @@
          "id": "@id",
          "from": "@rows",
          "pagination": {
+          "mode": "pages",
           "resetOn": "$.query"
          },
          "row": {
