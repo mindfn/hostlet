@@ -415,6 +415,10 @@ export default function (ui) {
   }
 
   function fileFrameKey(p, topic) { return 'file:' + topic + ':' + p + ':' + (filesState.fileVer[p] || 0); }
+  function revealLabel(dir) {
+    if (navigator.platform.startsWith('Mac')) return dir ? t('revealDirMac') : ui.tc('hl.files.revealMac');
+    return ui.tc('hl.files.revealOther');
+  }
 
   function fileModel(p, topic, canGoBack = false, slot) {
     if (!p || topic !== ensureTopic()?.id) return null;
@@ -427,7 +431,7 @@ export default function (ui) {
     return {
       path, key: p, canGoBack, toolbar: canGoBack || !viewer || !!slot,
       side: slot?.side || 'left', canClose: !!slot, canLink: slot?.canLink, linkLabel: ui.tc(filesState.link ? 'hl.files.linkOff' : 'hl.files.linkOn'),
-      revealLabel: ui.tc(navigator.platform.startsWith('Mac') ? 'hl.files.revealMac' : 'hl.files.revealOther'),
+      revealLabel: revealLabel(false),
       problem: f.problem || (!viewer && f.kind === 'binary' ? ui.tc('hl.files.binaryNotice', ui.formatSize(f.size)) : f.loading ? ui.tc('hl.common.loading') : ''),
       text: f.text || '', mode, canPreview: html && !viewer, preview,
       previewTools: { frame: frameKey }, viewer, frameKey, canDocumentTools: text && f.capabilities?.annotatable,
@@ -475,6 +479,7 @@ export default function (ui) {
         const detail = [e.dir ? '' : ui.formatSize(e.size), retention?.protected && ui.tc('hl.files.retained')].filter(Boolean).join(' · ');
         return {
           name: e.name, path: e.path, editKey: 'file:' + e.path, selectStem: !e.dir, dir: e.dir, icon, size: detail,
+          revealLabel: revealLabel(!!e.dir),
           canRetain: writable && !!retention, retainLabel: ui.tc(retention?.retained ? 'hl.files.unretain' : 'hl.files.retain'),
           cur: !e.dir && [filesState.filesPick, filesState.compare].some(function (pick) { return pick && (e.path === pick || e.resource === pick); }),
           canCompare: !e.dir, hasActions: true, canEdit: writable && e.canEdit, canMkdir: writable && e.canMkdir,
@@ -763,6 +768,7 @@ export default function (ui) {
     const row = Array.isArray(list) && list.find(function (one) { return one.path === d.k; });
     if (!current || !row) return;
     if (d.op === 'copy') return ui.copyText(row.fullPath, el);
+    if (d.op === 'reveal') return actions.hlFileReveal({ p: row.path });
     if (d.op === 'compare') return openCompare(row.path);
     const base = '/api/topics/' + encodeURIComponent(current.id) + '/files', target = { root: parseKey(row.path).root, path: row.fullPath };
     if (d.op === 'retain') {

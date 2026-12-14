@@ -5537,10 +5537,70 @@ test('the rendered project tree exposes the actions granted to each row', () => 
       return JSON.stringify(menuItems(key).map(item => item.data.op));
     };
   `);
-  assert.equal(nav.run('ops({ dir: true, canEdit: true, canMkdir: true })'), '["copy","rename","mkdir","remove"]');
-  assert.equal(nav.run('ops({ canEdit: true })'), '["copy","rename","remove"]');
-  assert.equal(nav.run('ops({ dir: true, canMkdir: true })'), '["copy","mkdir"]');
-  assert.equal(nav.run('ops({})'), '["copy"]');
+  assert.equal(nav.run('ops({ dir: true, canEdit: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","rename","mkdir","remove"]');
+  assert.equal(nav.run('ops({ canEdit: true, revealLabel: "在访达中显示" })'), '["copy","reveal","rename","remove"]');
+  assert.equal(nav.run('ops({ dir: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","mkdir"]');
+  assert.equal(nav.run('ops({ revealLabel: "在访达中显示" })'), '["copy","reveal"]');
+});
+
+test('file tree rows expose platform-appropriate reveal labels and post to /reveal for roots, folders and files', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const topic = { id: 'top_rev', title: 't', archivedAt: null, view: null };
+    fixtureTopics([topic]);
+    HL.topic = { id: topic.id, text: '' };
+    globalThis.__reveals = [];
+    hlFetch = async (method, url, body) => {
+      if (method === 'POST' && url === '/api/topics/top_rev/reveal') {
+        globalThis.__reveals.push(body);
+        return {};
+      }
+      if (url.endsWith('/roots')) {
+        return [
+          { root: '0', name: '主题目录', dir: '/topics/top_rev' },
+          { root: 'ref_proj', name: '/proj', dir: '/proj' },
+        ];
+      }
+      if (url.includes('/files?')) {
+        const q = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+        if (q.get('root') === '0' && q.get('dir') === '') {
+          return [
+            { name: 'tmp', path: 'tmp', fullPath: '/topics/top_rev/tmp', dir: true },
+            { name: 'summary.md', path: 'summary.md', fullPath: '/topics/top_rev/summary.md', dir: false, size: 12 },
+          ];
+        }
+        return [];
+      }
+      return [];
+    };
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run("foldTreeEnsure('hl-files')['0:'] = true; VM['plugin:works/hlFiles']();");
+  await flushConsolePromises();
+
+  const macModel = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlFiles']().tree)") as string) as Record<string, Array<{ path: string; revealLabel: string }>>;
+  assert.equal(macModel[''].find((r) => r.path === '0:')?.revealLabel, '在访达中打开');
+  assert.equal(macModel[''].find((r) => r.path === 'ref_proj:')?.revealLabel, '在访达中打开');
+  assert.equal(macModel['0:'].find((r) => r.path === '0:tmp')?.revealLabel, '在访达中打开');
+  assert.equal(macModel['0:'].find((r) => r.path === '0:summary.md')?.revealLabel, '在访达中显示');
+
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: '0:' })");
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: 'ref_proj:' })");
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: '0:tmp' })");
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: '0:summary.md' })");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__reveals)') as string), [
+    { root: '0', path: '' },
+    { root: 'ref_proj', path: '' },
+    { root: '0', path: 'tmp' },
+    { root: '0', path: 'summary.md' },
+  ]);
+
+  // Non-Mac platforms use generic file manager wording for both folders and files.
+  nav.run("navigator.platform = 'Win32';");
+  const winModel = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlFiles']().tree)") as string) as Record<string, Array<{ path: string; revealLabel: string }>>;
+  assert.equal(winModel['0:'].find((r) => r.path === '0:tmp')?.revealLabel, '在文件系统中打开');
+  assert.equal(winModel['0:'].find((r) => r.path === '0:summary.md')?.revealLabel, '在文件系统中打开');
 });
 
 test('the finder rejects old responses, pages results and keeps them during fixed-address navigation', async () => {
