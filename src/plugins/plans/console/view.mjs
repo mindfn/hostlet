@@ -27,8 +27,7 @@ export default function (ui) {
   const models = {}, actions = {}, inputs = {}, changes = {};
   const t = ui.t;
   /* What the topics have put off, on its own page or beside a conversation. */
-  const HL_PLANS_PAGE_SIZE = 20;
-  const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'topic', lineage: false, seen: '', dirty: true, jump: null, limit: HL_PLANS_PAGE_SIZE, filterKey: '', revealId: '', expandedByJump: false };
+  const HL_PLANS = { items: null, section: 'items', state: 'later', groupBy: 'topic', lineage: false, seen: '', dirty: true, jump: null };
   const HL_PLAN_LIST = 'hl-plans';
   const HL_OVERVIEW_LIST = 'hl-sec-plans';
   const HL_OVERVIEW = { topicId: '', items: null, dirty: true, seq: 0, timer: null };
@@ -290,8 +289,7 @@ export default function (ui) {
     if (!hlPlanScope(ls, curRoute.route === 'chat' && ui.topic()).includes(plan)) {
       ls.conds = ls.conds.filter(function (c) { return c.type !== 'scope'; });
     }
-    ui.openRow(HL_PLAN_LIST, id);
-    HL_PLANS.revealId = id;
+    ui.openRow(HL_PLAN_LIST, id);   // 列表总把打开着的行画进当前页
     return jump;
   }
 
@@ -577,10 +575,6 @@ export default function (ui) {
     if (moved) {
       HL_PLANS.seen = seen;
       if (curRoute.route === 'plans' && HL_PLANS.jump?.id !== detail) HL_PLANS.jump = detail ? { id: detail } : null;
-      if (!HL_PLANS.jump && HL_PLANS.expandedByJump) {
-        HL_PLANS.limit = HL_PLANS_PAGE_SIZE;
-        HL_PLANS.expandedByJump = false;
-      }
     }
     const needRead = !hlPlansFresh() || HL_PLANS.dirty;
     if (needRead && (moved || HL_PLANS_TIMER === null)) {
@@ -613,36 +607,9 @@ export default function (ui) {
     });
     const scopeId = ls.conds.find(function (c) { return c.type === 'scope'; })?.id || 'all';
     const filterKey = [HL_PLANS.state, HL_PLANS.groupBy, q, scopeId, scope.limited && topic ? topic.id : ''].join('\0');
-    if (HL_PLANS.filterKey !== filterKey) {
-      HL_PLANS.filterKey = filterKey;
-      HL_PLANS.limit = HL_PLANS_PAGE_SIZE;
-      HL_PLANS.expandedByJump = false;
-    }
-    const groups = byDocument ? hlPlanDocumentGroups(plans, ordered) : hlPlanTopicGroups(ordered);
-    if (HL_PLANS.revealId) {
-      let pos = 0, foundPos = 0;
-      for (const g of groups) {
-        const idx = g.ids.indexOf(HL_PLANS.revealId);
-        if (idx >= 0) { foundPos = pos + idx + 1; break; }
-        pos += g.ids.length;
-      }
-      if (foundPos > HL_PLANS.limit) {
-        HL_PLANS.limit = Math.ceil(foundPos / HL_PLANS_PAGE_SIZE) * HL_PLANS_PAGE_SIZE;
-        HL_PLANS.expandedByJump = true;
-      }
-      HL_PLANS.revealId = '';
-    }
-    let shownCount = 0;
-    const pagedGroups = [];
-    for (const { ids, ...group } of groups) {
-      if (shownCount >= HL_PLANS.limit) break;
-      const remain = HL_PLANS.limit - shownCount;
-      const slice = ids.length > remain ? ids.slice(0, remain) : ids;
-      shownCount += slice.length;
-      const count = group.count != null ? group.count : ids.length;
-      pagedGroups.push({ ...group, count, items: ui.keyedList(slice, readPlanRow) });
-    }
-    const remaining = Math.max(0, ordered.length - shownCount);
+    const groups = (byDocument ? hlPlanDocumentGroups(plans, ordered) : hlPlanTopicGroups(ordered)).map(function ({ ids, ...group }) {
+      return { ...group, count: group.count != null ? group.count : ids.length, items: ui.keyedList(ids, readPlanRow) };
+    });
     const counts = { later: 0, doing: 0, closed: 0, all: plans.length };
     for (const p of plans) {
       if (p.state === 'later') counts.later++;
@@ -653,9 +620,7 @@ export default function (ui) {
     return {
       ...sections,
       search: { key: 'plans', inputId: 'hl-plans-q', placeholder: t('s05'), types: [], defaultScope: false },
-      state: HL_PLANS.state, groups: pagedGroups,
-      hasMore: !HL_PLANS.lineage && remaining > 0,
-      moreLabel: remaining > 0 ? t('showMore', remaining) : '',
+      state: HL_PLANS.state, groups, filterKey,
       attention: HL_PLANS.state === 'attention', groupBy: HL_PLANS.groupBy, groupByOptions: groupByOptions,
       list: !HL_PLANS.lineage, switchView: t(HL_PLANS.lineage ? 'listView' : 'lineageView'),
       graph: HL_PLANS.lineage ? hlPlanLineage(all, visible, !!q || scope.limited || HL_PLANS.state !== 'all') : null,
@@ -689,7 +654,6 @@ export default function (ui) {
   changes.hlPlansGroupBy = function (e) { HL_PLANS.groupBy = e.target.value; ui.render(); };
   actions.hlPlansState = function (d) { if (HL_PLANS.state !== d.v) HL_PLAN_ROW.touchAll(); HL_PLANS.state = d.v; ui.render(); };
   actions.hlPlansToggleView = function () { HL_PLANS.lineage = !HL_PLANS.lineage; ui.render(); };
-  actions.hlPlansMore = function () { HL_PLANS.limit += HL_PLANS_PAGE_SIZE; ui.render(); };
   actions.hlPlanOpenNode = function ({ id }) {
     const curRoute = ui.route();
     if (curRoute.route === 'plans' && curRoute.param === id) {

@@ -12,13 +12,18 @@
 /* list / cards 共用续读尾标（唯一一个）：服务端的下一页（声明的 next）和本地的下一页（渐进显示）都是它。
    还有下一批时末尾是一个 ⋯（悬停“查看更多”），点它就读下一批；滚到附近也会自动读（服务端的下一页、本地的下一页一样；节点重画不续读，离开附近再进入或向下滚轮才触发下一批） */
 const LIST_NEXT = {};
+/* 列表的「加载更多」只有这一种尾行：本地逐页和服务端游标都画它。点它加载下一页，滚到附近也自动加载；
+   知道还剩多少（remaining）时一起写出来，正在读时换成加载中。另一种形态是逐页翻（listPageWindow），由列表声明 pagination 选。 */
 function listNextHtml(decl, sc, root) {
   const d = pv(decl, sc, root); if (!d) return '';
-  return listNextTail(pv(d.key, sc, root), { act: pv(d.act, sc, root), args: pvArgsObj(d.args, sc, root), enabled: pvOk(d.when, sc, root), busy: !!pv(d.busy, sc, root) });
+  return listNextTail(pv(d.key, sc, root), { act: pv(d.act, sc, root), args: pvArgsObj(d.args, sc, root), enabled: pvOk(d.when, sc, root), busy: !!pv(d.busy, sc, root), remaining: pv(d.remaining, sc, root) });
 }
 function listNextTail(k, x) {
   LIST_NEXT[k] = x;
-  return '<div class="list-next" data-list-next="' + h(k) + '" data-island="list-next:' + h(k) + '">' + (x.enabled && !x.busy ? btn(tc('list.loadMore'), { iconOnly: true, sm: true, icon: 'more', act: 'listNextGo', data: ' data-k="' + h(k) + '"' }) : '') + '</div>';
+  const n = Number(x.remaining) > 0 ? Number(x.remaining) : 0;
+  const body = x.busy ? PDL_COMPONENTS.loadingStatus(tc('common.loading'))
+    : x.enabled ? btn(n ? tc('list.loadMoreN', n) : tc('list.loadMore'), { link: true, sm: true, act: 'listNextGo', data: ' data-k="' + h(k) + '"' }) : '';
+  return '<div class="list-next" data-list-next="' + h(k) + '" data-island="list-next:' + h(k) + '">' + body + '</div>';
 }
 A.listNextGo = function (d) { const x = LIST_NEXT[d.k]; if (x && x.enabled && !x.busy) actFn(x.act)(x.args); };
 function listNextRead(el, near) {
@@ -27,7 +32,7 @@ function listNextRead(el, near) {
   if (!d.enabled || d.busy || el._nextRead || !el.checkVisibility()) return;
   el._nextRead = true; actFn(d.act)(d.args, el);
 }
-nearView('[data-list-next]', listNextRead);
+nearView('[data-list-next]', listNextRead, 3);   /* 尾行进入可视区外 3 行内才加载，首屏不会连环加载 */
 /* 消息流的顶端（和列表的下一页同一个做法）：最早那条消息滚到附近就加载更早的（登记的 STREAM_OLDER；正在加载、已经没有更早的它会拒绝），
    加载完还在附近就接着加载。看的是流里的第一条，不另加节点（流是带间距的 flex，多一个节点就多一段间距） */
 function streamOlderRead(el, near) {
@@ -172,16 +177,47 @@ function listFind(items, q) {
   return items.filter(hit);
 }
 INPUTS.listQ = function (e) { LIST_Q.set(e.target.id.slice(3), e.target.value); render(true); };
-/* 列表的渐进显示：每个列表已经画了几行（按列表记，和筛选一样是列表自己的状态），一页 LIST_PAGE_N 行 */
+/* 列表一页 LIST_PAGE_N 行，两种形态共用同一套规则（列表声明 pagination: { mode, resetOn } 选形态）：
+   默认（加载更多）：每个列表已经画了几行是列表自己的状态，尾行点一下或滚到附近多画一页；
+   mode: 'pages'：逐页翻，每次替换当前页。
+   resetOn（没有时是列表的筛选词）变了回到第一页；列表里打开着的那一行（ui.openRow / 展开）总在画出来的范围里。 */
 const LIST_PAGE = pdlKeyed('listPage'), LIST_PAGE_N = 20;
-A.listMore = function (d) { LIST_PAGE.set(d.list, (LIST_PAGE.peek(d.list) || LIST_PAGE_N) + LIST_PAGE_N); render(true); };
-/* 显式分页每次替换当前页；同一列表换筛选条件回首页，删掉末页时退到最后一页。 */
+A.listMore = function (d) { const s = LIST_PAGE.peek(d.list); LIST_PAGE.set(d.list, { n: (s ? s.n : LIST_PAGE_N) + LIST_PAGE_N, query: s ? s.query : undefined }); render(true); };
+function listOpenKey(id) { return id && typeof FOLD_ROW === 'string' ? S.folds[FOLD_ROW + id] ?? null : null; }
+/* 列表正对着的行：展开着的那行（ui.openRow）和行模板 cur 选中的那行，取靠后的一个，翻页和加载更多都要把它画出来。
+   只有行模板声明了 cur 时才逐项读一遍。 */
+function listFocusAt(id, items, tpl, root) {
+  const info = pdlKeyedListInfo(items), open = listOpenKey(id);
+  let at = -1;
+  if (open != null) {
+    const keys = info ? info.keys : pdlUnitKeys(items, pvListKeyOf(tpl, root));
+    at = keys ? keys.indexOf(String(open)) : -1;
+  }
+  if (tpl && tpl.cur != null) {
+    const n = info ? info.keys.length : items.length;
+    for (let i = n - 1; i > at; i--) {
+      const it = info ? info.read(info.keys[i]) : items[i];
+      if (it && pv(tpl.cur, it, root)) { at = i; break; }
+    }
+  }
+  return at;
+}
+/* 加载更多的尾行是列表的最后一行：放进列表容器里（滚动的列表在框内滚到底才靠近）；逐页翻的翻页条在列表下面。 */
+function listWithTail(html, tail) { return tail ? html.slice(0, html.lastIndexOf('</div>')) + tail + '</div>' : html; }
+function listMoreCap(list, query, openAt) {
+  const saved = LIST_PAGE.get(list);
+  let n = saved && saved.query === query ? saved.n : LIST_PAGE_N;
+  if (openAt >= n) n = Math.ceil((openAt + 1) / LIST_PAGE_N) * LIST_PAGE_N;
+  if (!saved || saved.n !== n || saved.query !== query) LIST_PAGE.set(list, { n: n, query: query });
+  return n;
+}
 const LIST_PAGE_SELECTION = pdlKeyed('listPageSelection');
-function listPageWindow(list, count, query) {
+function listPageWindow(list, count, query, openAt) {
   const saved = LIST_PAGE_SELECTION.get(list);
   const pages = Math.max(1, Math.ceil(count / LIST_PAGE_N));
-  const page = saved?.query === query ? Math.min(saved.page, pages) : 1;
-  if (saved && (saved.page !== page || saved.query !== query)) LIST_PAGE_SELECTION.set(list, { page, query });
+  let page = saved?.query === query ? Math.min(saved.page, pages) : 1;
+  if (openAt >= 0 && openAt !== saved?.openAt) page = Math.floor(openAt / LIST_PAGE_N) + 1;
+  if (!saved || saved.page !== page || saved.query !== query || saved.openAt !== openAt) LIST_PAGE_SELECTION.set(list, { page, query, openAt });
   const start = (page - 1) * LIST_PAGE_N;
   if (pages === 1) return { start, controls: '' };
   function turn(target, label, icon) {
@@ -194,7 +230,8 @@ function listPageWindow(list, count, query) {
   return { start, controls };
 }
 A.listTurnPage = function (d) {
-  LIST_PAGE_SELECTION.set(d.list, { page: Number(d.page), query: d.query });
+  const saved = LIST_PAGE_SELECTION.peek(d.list);
+  LIST_PAGE_SELECTION.set(d.list, { page: Number(d.page), query: d.query, openAt: saved ? saved.openAt : -1 });
   render(true);
 };
 function lrText(html, tone) { return '<div class="lr-text' + (tone ? ' ' + tone : '') + '">' + html + '</div>'; }

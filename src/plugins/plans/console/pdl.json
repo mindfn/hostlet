@@ -288,6 +288,7 @@
      "when": "$.list",
      "scroll": true,
      "groups": "$.groups",
+     "pagination": { "resetOn": "$.filterKey" },
      "empty": "$.empty",
      "row": "plans.row"
     },
@@ -296,17 +297,6 @@
      "id": "config.group",
      "when": "$.settingsShown",
      "data": { "scope": "plugin:plans" }
-    },
-    {
-     "type": "toolbar",
-     "when": ["$.itemsShown", "$.hasMore"],
-     "items": [
-      {
-       "type": "button",
-       "label": "$.moreLabel",
-       "act": "plugin:plans/hlPlansMore"
-      }
-     ]
     }
    ]
   }
@@ -495,8 +485,7 @@
    "stepContinued": "结束等待",
    "stepReminded": "已提醒",
    "stepReminderFailed": "提醒投递失败",
-   "goReceipt": "跳转到验收回执",
-   "showMore": "显示更多（还有 {0} 条）"
+   "goReceipt": "跳转到验收回执"
   },
   "en": {
    "s01": "Plans",
@@ -663,8 +652,7 @@
    "stepContinued": "Wait ended",
    "stepReminded": "Sent a reminder",
    "stepReminderFailed": "Could not send the reminder",
-   "goReceipt": "Jump to acceptance receipt",
-   "showMore": "Show more ({0} remaining)"
+   "goReceipt": "Jump to acceptance receipt"
   }
  }
 }
