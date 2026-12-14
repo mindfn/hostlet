@@ -5925,14 +5925,27 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
   // The heading is brought into view once, the first time the list actually shows it.
   run(`
     globalThis.__scrolled = 0; globalThis.__shown = false;
-    const realQuery = document.querySelectorAll;
+    globalThis.realQuery = document.querySelectorAll;
     document.querySelectorAll = sel => sel.includes('|g:first') && __shown
       ? [{ closest: () => null, getClientRects: () => [1], scrollIntoView() { __scrolled++; } }] : realQuery.call(document, sel);
     RENDER_AFTER.forEach(fn => fn(true));
   `);
   assert.equal(run('__scrolled'), 0, 'nothing to scroll while the list is not shown');
-  run('__shown = true; RENDER_AFTER.forEach(fn => fn(true)); RENDER_AFTER.forEach(fn => fn(true));');
-  assert.equal(run('__scrolled'), 1, 'scrolled once, then the user scrolls freely');
+  // The first pass lands on a heading drawn before the panes measured their room; that node is replaced.
+  run(`
+    let heading = 0, inView = false;
+    const node = () => ({ id: heading, closest: sel => sel === '.scroll' ? { getBoundingClientRect: () => ({ top: 100, bottom: 800 }) } : null,
+      getClientRects: () => [1], getBoundingClientRect: () => ({ top: inView ? 120 : 4844 }), scrollIntoView() { __scrolled++; inView = true; } });
+    let current = node();
+    document.querySelectorAll = sel => sel.includes('|g:first') && __shown ? [current] : realQuery.call(document, sel);
+    __shown = true; RENDER_AFTER.forEach(fn => fn(true));
+    heading++; inView = false; current = node();   // the layout stacks a detail and draws the list again
+    RENDER_AFTER.forEach(fn => fn(true));
+    RENDER_AFTER.forEach(fn => fn(true));
+    RENDER_AFTER.forEach(fn => fn(true));
+  `);
+  assert.equal(run('__scrolled'), 2, 'a replaced heading is brought into view again, then the user scrolls freely');
+  assert.equal(run('HU.trajScroll'), null);
 
   run("A.hlRunTurnOpen({ mid: 'second' })");
   assert.equal(run('scope()'), '["second"]');

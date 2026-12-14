@@ -649,7 +649,13 @@ onRender(function () {
     if (turn?.inputPreview && rowOpen('hl-retry-trace-' + mid, mid + ':in')) hlTurnInputRead(topic, turn);
   }
 });
-/* Bring the marked turn's heading into view the first time the list shows it, then leave the scrolling to the user. */
+/* Bring the marked turn's heading into view when the list shows it. Layout can still settle (panes measuring their room,
+   a detail stacking over the list): if the scrolled heading is replaced before it is seen in place, scroll to the new one.
+   It is done once the heading is in view, and the user's own wheel, touch or keys end it at once. */
+function hlTrajScrollDone(head) {
+  const box = head.closest('.scroll')?.getBoundingClientRect(), r = head.getBoundingClientRect();
+  return !box || (r.top >= box.top - 1 && r.top < box.bottom);
+}
 onRender(function () {
   const want = HU.trajScroll;
   if (!want) return;
@@ -658,8 +664,12 @@ onRender(function () {
     return !el.closest('.layer-covered') && el.getClientRects().length;
   });
   if (!head) return;
-  HU.trajScroll = null;
+  if (want.el === head) { if (hlTrajScrollDone(head)) HU.trajScroll = null; return; }
+  want.el = head;
   head.scrollIntoView({ block: 'start' });
+});
+['wheel', 'touchmove', 'keydown'].forEach(function (type) {
+  document.addEventListener(type, function () { HU.trajScroll = null; }, { capture: true, passive: true });
 });
 A.hlTrajClose = function (d) {
   const key = hlTrajMid(d), of = hlTrajPickOf();
