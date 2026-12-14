@@ -98,12 +98,17 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       const domainLabel = (id: string) => topics.get(id)?.title ?? id;
       const normalizeModelKey = (key: string) => key.trim().toLowerCase();
       const verifiedTagsByModel = new Map<string, string[]>();
+      const knownModelKeys = new Set<string>();
       let resolverPreviewOverride: { key: string; tags: string[] | undefined } | null = null;
       const syncVerifiedTags = (records: readonly ProfileRecord[]) => {
         verifiedTagsByModel.clear();
+        knownModelKeys.clear();
         for (const record of records) {
-          if (record.kind === 'model' && Array.isArray(record.verifiedFamilies) && record.verifiedFamilies.length) {
-            verifiedTagsByModel.set(normalizeModelKey(record.key), [...record.verifiedFamilies]);
+          if (record.kind === 'model') {
+            knownModelKeys.add(record.key);
+            if (Array.isArray(record.verifiedFamilies) && record.verifiedFamilies.length) {
+              verifiedTagsByModel.set(normalizeModelKey(record.key), [...record.verifiedFamilies]);
+            }
           }
         }
       };
@@ -188,6 +193,9 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       };
 
       const saveAllMeasured = (now = Date.now()) => {
+        if (measuredFlushTimer) { clearTimeout(measuredFlushTimer); measuredFlushTimer = undefined; }
+        dirtyMeasuredModels.clear();
+        dirtyMeasuredClients.clear();
         const current = topics.get(pluginTopic.id);
         if (!current || current.deletedAt !== null || current.archivedAt !== null) return;
         const allObs = [...observations.values()];
@@ -244,9 +252,40 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         }, WAKEUP_SETTLE_MS);
         wakeupTimer.unref();
       };
+
+      const dirtyMeasuredModels = new Set<string>();
+      const dirtyMeasuredClients = new Set<string>();
+      let measuredFlushTimer: NodeJS.Timeout | undefined;
+      const MEASURED_FLUSH_MS = 60_000;
+      const flushDirtyMeasured = (now = Date.now()) => {
+        if (measuredFlushTimer) { clearTimeout(measuredFlushTimer); measuredFlushTimer = undefined; }
+        if (!dirtyMeasuredModels.size && !dirtyMeasuredClients.size) return;
+        const modelsToRefresh = new Set(dirtyMeasuredModels);
+        const clientsToRefresh = new Set(dirtyMeasuredClients);
+        dirtyMeasuredModels.clear();
+        dirtyMeasuredClients.clear();
+        refreshMeasuredFor({ models: modelsToRefresh, clients: clientsToRefresh }, now);
+      };
+      const scheduleMeasuredRefresh = (modelsSet: ReadonlySet<string>, clientsSet: ReadonlySet<string>) => {
+        for (const m of modelsSet) dirtyMeasuredModels.add(m);
+        for (const c of clientsSet) dirtyMeasuredClients.add(c);
+        if (!dirtyMeasuredModels.size && !dirtyMeasuredClients.size) return;
+        if (home.checkOnly || stopped || measuredFlushTimer) return;
+        measuredFlushTimer = setTimeout(() => {
+          measuredFlushTimer = undefined;
+          if (!stopped) flushDirtyMeasured();
+        }, MEASURED_FLUSH_MS);
+        measuredFlushTimer.unref();
+      };
+
       ctx.effect(() => {
         stopped = true;
         if (wakeupTimer) { clearTimeout(wakeupTimer); wakeupTimer = undefined; }
+        if (measuredFlushTimer) { clearTimeout(measuredFlushTimer); measuredFlushTimer = undefined; }
+        if (!home.checkOnly) {
+          try { flushDirtyMeasured(); } catch { /* ignore shutdown flush errors */ }
+        }
+        store.close();
       });
 
       const recordObservations = (input: Observation | Observation[]) => {
@@ -254,7 +293,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         if (!items.length) return;
         const touchedModels = new Set<string>();
         const touchedClients = new Set<string>();
-        let indexChanged = false;
+        const changedObs: Observation[] = [];
         let shouldWake = false;
 
         for (const obs of items) {
@@ -262,14 +301,14 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           const same = prev && JSON.stringify(prev) === JSON.stringify(obs);
           if (!same) {
             observations.set(obs.id, obs);
-            indexChanged = true;
+            changedObs.push(obs);
           }
           if (obs.source === 'turn' && obs.model) {
             const latest = latestTurnModelByMember.get(obs.member);
             if (!latest || obs.at >= latest.at) {
               latestTurnModelByMember.set(obs.member, { model: obs.model, at: obs.at });
             }
-            if (!findRecord('model', obs.model).record) {
+            if (!knownModelKeys.has(obs.model)) {
               const ms = wakeupState.models[obs.model] ?? (wakeupState.models[obs.model] = {});
               if (!ms.baselineRequested && !ms.pendingReason) {
                 ms.pendingReason = 'new_model';
@@ -279,16 +318,18 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
               }
             }
           }
-          if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
-          if (obs.client) touchedClients.add(obs.client);
+          if (!same) {
+            if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
+            if (obs.client) touchedClients.add(obs.client);
+          }
           if (sourceKinds.get(obs.source) === 'judgment' && obs.model && obs.sign !== '·' && obs.judge) {
             shouldWake = true;
           }
         }
 
-        if (indexChanged) {
-          store.saveObservationsIndex(observations);
-          refreshMeasuredFor({ models: touchedModels, clients: touchedClients });
+        if (changedObs.length) {
+          store.applyObservationDelta(changedObs);
+          scheduleMeasuredRefresh(touchedModels, touchedClients);
         }
         if (shouldWake) scheduleWakeup();
       };
@@ -297,14 +338,9 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         const touchedModels = new Set<string>();
         const touchedClients = new Set<string>();
         const nextIds = new Set<string>();
-        let indexChanged = false;
+        const changedObs: Observation[] = [];
+        const deletedIds: string[] = [];
         let shouldWake = false;
-
-        for (const obs of observations.values()) {
-          if (obs.source !== sourceId) continue;
-          if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
-          if (obs.client) touchedClients.add(obs.client);
-        }
 
         for (const obs of nextItems) {
           nextIds.add(obs.id);
@@ -312,25 +348,29 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           const same = prev && JSON.stringify(prev) === JSON.stringify(obs);
           if (!same) {
             observations.set(obs.id, obs);
-            indexChanged = true;
+            changedObs.push(obs);
+            if (prev?.model && prev.source !== 'mismatch') touchedModels.add(prev.model);
+            if (prev?.client) touchedClients.add(prev.client);
+            if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
+            if (obs.client) touchedClients.add(obs.client);
             if (sourceKinds.get(obs.source) === 'judgment' && obs.model && obs.sign !== '·' && obs.judge) {
               shouldWake = true;
             }
           }
-          if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
-          if (obs.client) touchedClients.add(obs.client);
         }
 
         for (const [id, obs] of observations) {
           if (obs.source === sourceId && !nextIds.has(id)) {
             observations.delete(id);
-            indexChanged = true;
+            deletedIds.push(id);
+            if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
+            if (obs.client) touchedClients.add(obs.client);
           }
         }
 
-        if (indexChanged) {
-          store.saveObservationsIndex(observations);
-          refreshMeasuredFor({ models: touchedModels, clients: touchedClients });
+        if (changedObs.length || deletedIds.length) {
+          store.applyObservationDelta(changedObs, deletedIds);
+          scheduleMeasuredRefresh(touchedModels, touchedClients);
         }
         if (shouldWake) scheduleWakeup();
       };
@@ -417,7 +457,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
             }
           }
         }
-        store.saveObservationsIndex(observations);
+        store.replaceAllObservations(observations);
         saveAllMeasured();
         return { count: observations.size, sources: sourcesAvailability() };
       };
@@ -507,14 +547,16 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         http: ['GET', '/api/plugins/model-profiles/get'],
         agent: true,
         run({ member: memberArg, model: modelArg }, caller) {
+          const now = Date.now();
           if (modelArg && !memberArg) {
             const key = modelArg.trim();
             const found = findRecord('model', key).record;
-            const measured = found?.measured ?? computeMeasured([...observations.values()], key, 'model', Date.now());
+            const measured = computeMeasured([...observations.values()], key, 'model', now);
+            const profile = found ? formatRecord({ ...found, families: models.familiesOf(key), measured }) : null;
             return {
               model: key,
               families: models.familiesOf(key),
-              profile: found ?? null,
+              profile,
               measured,
             };
           }
@@ -524,7 +566,6 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           const target = members.get(targetId);
           if (!target) throw new HttpError(404, `没有这个成员：${targetId}`);
 
-          const now = Date.now();
           const resolved = resolveMemberModel(target.id, now);
           const configuredRaw = typeof target.options?.model === 'string' && target.options.model.trim()
             ? target.options.model.trim()
@@ -532,7 +573,10 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           const client = target.adapter ?? null;
           const clientFound = client ? findRecord('client', client).record ?? null : null;
           const clientMeasured = client
-            ? (clientFound?.measured ?? computeMeasured([...observations.values()], client, 'client', now))
+            ? computeMeasured([...observations.values()], client, 'client', now)
+            : null;
+          const clientProfile = clientFound && clientMeasured
+            ? formatRecord({ ...clientFound, measured: clientMeasured })
             : null;
 
           if (!resolved.model) {
@@ -545,22 +589,25 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
               families: [] as string[],
               profile: null,
               client,
-              clientProfile: clientFound,
+              clientProfile,
               clientMeasured,
             };
           }
 
           const modelFound = findRecord('model', resolved.model).record ?? null;
-          const modelMeasured = modelFound?.measured ?? computeMeasured([...observations.values()], resolved.model, 'model', now);
+          const modelMeasured = computeMeasured([...observations.values()], resolved.model, 'model', now);
+          const modelProfile = modelFound
+            ? formatRecord({ ...modelFound, families: models.familiesOf(resolved.model), measured: modelMeasured })
+            : null;
           return {
             member: { id: target.id, name: target.name, handle: target.handle, adapter: client },
             model: resolved.model,
             modelSource: resolved.source,
             families: models.familiesOf(resolved.model),
-            profile: modelFound,
+            profile: modelProfile,
             measured: modelMeasured,
             client,
-            clientProfile: clientFound,
+            clientProfile,
             clientMeasured,
           };
         },
@@ -850,12 +897,16 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           book.sources = sourcesAvailability();
           store.saveBook(book, observations.size);
           if (kind === 'model') {
+            knownModelKeys.add(key);
+            dirtyMeasuredModels.delete(key);
             const norm = normalizeModelKey(key);
             if (familyTag?.verifiedFamilies?.length) {
               verifiedTagsByModel.set(norm, [...familyTag.verifiedFamilies]);
             } else {
               verifiedTagsByModel.delete(norm);
             }
+          } else {
+            dirtyMeasuredClients.delete(key);
           }
           store.appendHistory({
             key,
