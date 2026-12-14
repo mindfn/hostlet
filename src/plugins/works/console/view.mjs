@@ -5,35 +5,59 @@ export default function (ui) {
   const PREVIEW_CHANNEL = 'hostlet-frame/v1';
 
   /* ── Works overview ── */
-  const overviewState = { topicId: '', items: null, dirty: true, seq: 0 };
-
-  function loadOverview(topicId) {
-    if (!topicId) return;
-    if (overviewState.topicId !== topicId) overviewState.items = null;
-    overviewState.topicId = topicId;
-    overviewState.dirty = false;
-    const seq = ++overviewState.seq;
-    ui.request('GET', '/api/topics/' + encodeURIComponent(topicId) + '/works').then(function (items) {
-      if (seq !== overviewState.seq || ui.topic()?.id !== topicId) return;
-      overviewState.items = items;
-      ui.render();
-    }, ui.fail);
+  /* A change in this topic, its ancestors or its directly referenced topics can alter what the overview
+     and the topic description show; everything else is filtered out before any request is scheduled. */
+  function affects(id, current) {
+    return !!current && !!id && (id === current.id || ui.topicPath(current.id).some(function (t) { return t.id === id; }) ||
+      current.refs?.some(function (r) { return r.topicId === id; }));
   }
 
-  function markOverviewDirty() {
-    overviewState.dirty = true;
+  /* One gate for every overview read — initial loads, invalidations and removals alike: at most one
+     request in flight, invalidations coalesce on a trailing 80 ms edge, a hidden overview only stays
+     dirty until it is shown, and a topic switch or dispose drops everything stale. */
+  let overviewState;
+  function resetOverview(id) {
+    clearTimeout(overviewState?.timer);
+    overviewState = { topicId: id, items: null, dirty: true, pending: false, timer: 0 };
+  }
+  resetOverview('');
+  function flushOverview() {
     const id = ui.topic()?.id;
-    if (id && ui.shown('overview')) loadOverview(id);
+    if (!id || !ui.shown('overview')) return;
+    if (overviewState.topicId !== id) resetOverview(id);
+    const s = overviewState;
+    if (!s.dirty || s.timer || s.pending) return;
+    s.pending = true;
+    s.dirty = false;
+    ui.request('GET', '/api/topics/' + encodeURIComponent(id) + '/works').then(function (items) {
+      if (s !== overviewState || ui.topic()?.id !== id) return;
+      s.items = items;
+      ui.render();
+    }, ui.fail).finally(function () {
+      s.pending = false;
+      if (s === overviewState && s.dirty) markOverviewDirty();
+    });
+  }
+  function markOverviewDirty() {
+    const id = ui.topic()?.id;
+    if (!id) return;
+    if (overviewState.topicId !== id) resetOverview(id);
+    const s = overviewState;
+    s.dirty = true;
+    if (!ui.shown('overview') || s.pending) return;
+    clearTimeout(s.timer);
+    s.timer = setTimeout(function () {
+      s.timer = 0;
+      if (s === overviewState) flushOverview();
+    }, 80);
   }
 
   models.hlWorksOverview = function () {
     const current = ui.topic();
     const topic = current && ui.topicById(current.id);
     if (!topic) return {};
-    if (overviewState.topicId !== topic.id || (overviewState.dirty && ui.shown('overview'))) {
-      loadOverview(topic.id);
-    }
-    if (!overviewState.items) return {};
+    flushOverview();
+    if (overviewState.topicId !== topic.id || !overviewState.items) return {};
     const searchKey = 'works-overview-' + topic.id;
     const query = ui.search.value(searchKey, { defaultScope: false }).q.trim().toLowerCase();
     const items = query ? overviewState.items.filter(w => [w.title, w.path, w.url].some(value => value?.toLowerCase().includes(query))) : overviewState.items;
@@ -81,7 +105,7 @@ export default function (ui) {
     const topicId = ui.topic()?.id;
     if (!topicId || !d.id) return;
     return ui.request('DELETE', '/api/topics/' + encodeURIComponent(topicId) + '/works/' + encodeURIComponent(d.id))
-      .then(function () { loadOverview(topicId); }, ui.fail);
+      .then(function () { if (ui.topic()?.id === topicId) markOverviewDirty(); }, ui.fail);
   };
 
   actions.hlWorkRetain = function (d) {
@@ -272,6 +296,7 @@ export default function (ui) {
   };
 
   function resetTopic(topicId) {
+    if (overviewState.topicId !== topicId) resetOverview(topicId || '');
     cancelPreviewLocation();
     filesState.topic = topicId || null;
     filesState.roots = [];
@@ -820,7 +845,6 @@ export default function (ui) {
   function fileTreeChanged(change) {
     const current = ui.topic();
     if (!change?.entry || !current || ui.route().route !== 'chat') return false;
-    ui.refreshTopicAbout(current.id);
     if (filesState.topic !== current.id) return false;
     const dirs = filesState.dirs, open = ui.tree.folds('hl-files') || {}, loaded = ui.tree.loaded('hl-files') || {};
     const roots = filesState.roots.length
@@ -844,6 +868,9 @@ export default function (ui) {
       if (match) return match.next ? match.next + key.slice(match.key.length) : '';
     };
     if (!changed.length && !Object.keys(filesState.files).some((key) => relocate(key) !== undefined)) return false;
+    /* Only a change that actually touches a mounted root refreshes the description, and even then
+       through the console's coalesced path rather than one GET per event. */
+    ui.refreshTopicAbout(current.id, { defer: true });
     for (const key of Object.keys(dirs)) {
       if (parents.has(key) || relocate(key) !== undefined || (change.kind === 'retention' && affected(key))) {
         delete dirs[key];
@@ -892,7 +919,8 @@ export default function (ui) {
       ui.deleteView(tab);
     }
     ui.panel.setOpen(panelOpen);
-    ui.render();
+    if (change.kind === 'moved' || change.kind === 'deleted') ui.render();
+    else ui.drawSoon();
     return true;
   }
 
@@ -1111,7 +1139,7 @@ export default function (ui) {
     events: {
       'resource.changed': function (change) {
         if (change?.kind === 'moved') ui.moveDocumentDrafts(change);
-        markOverviewDirty();
+        if (affects(change?.topicId, ui.topic())) markOverviewDirty();
         fileTreeChanged(change);
       },
       'works.viewers': function () {
@@ -1121,15 +1149,20 @@ export default function (ui) {
           filesState.files = {};
           filesState.dirs = {};
           filesState.rootsPromise = null;
-          ui.refreshTopicAbout(current.id);
+          ui.refreshTopicAbout(current.id, { defer: true });
           fetchRoots(current.id).catch(function () {});
           ui.drawSoon();
         }
       },
-      'topic.updated': function () {
-        markOverviewDirty();
+      'topic.updated': function (d) {
         const current = ui.topic();
-        if (current && filesState.topic === current.id) {
+        if (!current || !affects(d?.topic?.id, current)) return;
+        markOverviewDirty();
+        /* Root listings change only with the structure of this topic or an ancestor: a reference swap
+           (refsBefore) or a reparenting tree change. Direct references and plain touches never storm roots. */
+        const lineage = d.topic.id === current.id || ui.topicPath(current.id).some(function (t) { return t.id === d.topic.id; });
+        const structural = !!d.refsBefore || (!!d.tree && d.tree.oldParent !== d.topic.parentId);
+        if (lineage && structural && filesState.topic === current.id) {
           filesState.rootsPromise = null;
           delete filesState.dirs[''];
           const loaded = ui.tree.loaded('hl-files');
@@ -1140,10 +1173,10 @@ export default function (ui) {
     },
     update() {
       for (const frame of previewPages.keys()) if (!frame.isConnected) previewDetach(frame);
-      const id = ui.topic()?.id || '';
-      if (id && ui.shown('overview') && (overviewState.topicId !== id || overviewState.dirty)) loadOverview(id);
+      flushOverview();
     },
     dispose() {
+      resetOverview('');
       cancelPreviewLocation();
       for (const frame of Array.from(previewPages.keys())) previewDetach(frame);
     },
