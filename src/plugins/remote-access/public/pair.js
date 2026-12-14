@@ -17,8 +17,11 @@
   const install = form.querySelector('#install'), redeem = form.querySelector('#redeem');
   const standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-  if (ios && !standalone) {
+  const android = /Android/.test(navigator.userAgent);
+  if ((ios || android) && !standalone) {
     install.hidden = false;
+    form.querySelector('#ios-steps').hidden = !ios;
+    form.querySelector('#android-steps').hidden = ios;
     redeem.hidden = true;
     input.disabled = key.disabled = true;
     form.querySelector('#browser').onclick = () => {

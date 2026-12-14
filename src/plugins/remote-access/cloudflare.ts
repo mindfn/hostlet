@@ -1,17 +1,14 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { HttpError, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
-import { checkZone, credentials, hostname, uuid } from './cloudflare-zone.ts';
+import { credentials, hostname, plan, tunnels, unroute, uuid, zones } from './cloudflare-zone.ts';
 
 type Named = { kind: 'named'; id: string; hostname: string; needsDns: boolean };
-type Channel = Named | { kind: 'quick' };
+type Channel = Named;
 type State = { port?: number; channel?: Channel; enabled: boolean };
 type Gateway = { listen(port: number, beforeSwitch?: () => void): Promise<string>; publish(origin?: string): void; unlisten(): void };
-type Selection = { mode: string; hostname?: string };
-function action(result: { id?: string; needsDns: boolean }) {
-  return !result.id ? 'create' : result.needsDns ? 'bind' : 'reuse';
-}
+type Selection = { hostname: string };
 
 export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: () => void) {
   const stateFile = join(dir, 'channel.json');
@@ -50,26 +47,17 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     }
   }
 
-  function inspect(domain: string) {
-    const saved = state.channel;
-    return checkZone(dir, domain, saved?.kind === 'named' && saved.hostname === domain ? saved.id : undefined);
-  }
-
-  async function check(input: string) {
-    const domain = hostname(input);
-    const result = await inspect(domain);
-    if (result.status !== 'ready') return { hostname: domain, status: result.status };
-    return { hostname: domain, status: 'ready', mode: action(result) };
+  async function overview() {
+    const found = await zones(dir);
+    if (found.status !== 'ready') return { status: found.status, zones: [], tunnels: [] };
+    return { status: 'ready', zones: found.zones.map(z => z.name), tunnels: await tunnels(dir, found.zones) };
   }
 
   async function select(input: Selection): Promise<Channel> {
-    if (input.mode === 'quick') return { kind: 'quick' };
-    const domain = hostname(input.hostname || '');
-    const result = await inspect(domain);
+    const domain = hostname(input.hostname);
+    const saved = state.channel;
+    const result = await plan(dir, domain, saved?.hostname === domain ? saved.id : undefined);
     assertActive();
-    if (result.status !== 'ready' || input.mode !== action(result)) {
-      throw new HttpError(409, '域名或授权状态已变化，请重新检查');
-    }
     let id = result.id;
     if (!id) {
       const name = domain.length <= 63 ? domain : 'hostlet-' + createHash('sha256').update(domain).digest('hex').slice(0, 24);
@@ -89,34 +77,40 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     return channel;
   }
 
+  // Remove a subdomain: its DNS record, and the tunnel itself once nothing else routes to it.
+  async function remove(input: Selection) {
+    const domain = hostname(input.hostname);
+    if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
+    if (running && state.channel?.hostname === domain) throw new HttpError(409, '这个子域正在使用，请先断开隧道');
+    busy = true;
+    try {
+      const { id, cert, shared } = await unroute(dir, domain);
+      if (state.channel?.hostname === domain) { state.channel = undefined; state.enabled = false; persist(); }
+      if (shared || (running && state.channel?.id === id)) return { tunnelDeleted: false };
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
+      await command('删除隧道', cert, ['delete', '-f', id]);
+      const file = credentials(dir, id);
+      if (file) rmSync(file, { force: true });
+      return { tunnelDeleted: true };
+    } finally { busy = false; changed(); }
+  }
+
   function launch(channel: Channel, target: string) {
     assertActive();
-    if (channel.kind === 'named') {
-      hostname(channel.hostname);
-      const file = credentials(dir, channel.id);
-      if (!file) throw new HttpError(409, '本机缺少该隧道的凭据文件');
-      // JSON is valid YAML. Use a private config, independent of any existing cloudflared service.
-      writeDocuments(home, [{ path: config, mode: 0o600, value: {
-        tunnel: channel.id, 'credentials-file': file,
-        ingress: [{ hostname: channel.hostname, service: target }, { service: 'http_status:404' }],
-      } }]);
-    }
-    const argv = channel.kind === 'named' ? [...args(config), 'run', channel.id] : [...args(empty), '--url', target];
-    let quickAddress = false;
-    const observe = (line: string) => {
-      if (running !== child || channel.kind !== 'quick') return;
-      const address = /https:\/\/[a-z0-9-]+\.trycloudflare\.com(?=[\s/|"]|$)/i.exec(line)?.[0];
-      if (address && !quickAddress) { quickAddress = true; gateway.publish(address.toLowerCase()); changed(); }
-    };
-    const child = running = startChild('cloudflared', argv, {
-      cwd: dir, onLine: observe, onStderrLine(line) { observe(line); return true; },
+    hostname(channel.hostname);
+    const file = credentials(dir, channel.id);
+    if (!file) throw new HttpError(409, '本机缺少该隧道的凭据文件');
+    // JSON is valid YAML. Use a private config, independent of any existing cloudflared service.
+    writeDocuments(home, [{ path: config, mode: 0o600, value: {
+      tunnel: channel.id, 'credentials-file': file,
+      ingress: [{ hostname: channel.hostname, service: target }, { service: 'http_status:404' }],
+    } }]);
+    const child = running = startChild('cloudflared', [...args(config), 'run', channel.id], {
+      cwd: dir, onLine: () => {}, onStderrLine: () => true,
     });
-    if (channel.kind === 'named') gateway.publish('https://' + channel.hostname);
-    const quickDeadline = channel.kind === 'quick' ? setTimeout(() => {
-      if (running === child && !quickAddress) child.kill();
-    }, 60_000) : undefined;
+    gateway.publish('https://' + channel.hostname);
     void child.exited.then(result => {
-      clearTimeout(quickDeadline);
       if (child !== running) return;
       running = undefined;
       gateway.unlisten();
@@ -196,7 +190,7 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     finally { busy = false; error = ''; if (!unload) changed(); }
   }
   return {
-    start, stop, check, configure,
+    start, stop, overview, configure, remove,
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
     status: () => ({ channel: state.channel, active: !!running, busy, error, port: port() }),
   };
