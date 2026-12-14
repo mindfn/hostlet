@@ -77,8 +77,7 @@ onStart('boot', function () {
   }
   function panelCloseButton(panel) {
     const closeAct = (typeof rtCfg === 'function' && rtCfg('panel')?.actions || []).find(function (a) { return a.icon === 'close'; })?.act;
-    return (closeAct && panel.querySelector('.ws-headacts button[data-act="' + CSS.escape(closeAct) + '"]')) ||
-      panel.querySelector('.ws-headacts > button:last-child');
+    return closeAct ? panel.querySelector('.ws-headacts button[data-act="' + CSS.escape(closeAct) + '"]') : null;
   }
   document.addEventListener('touchstart', function (e) {
     swipe = null;

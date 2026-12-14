@@ -16563,8 +16563,10 @@ test('narrow drawers close on reverse swipe, respecting horizontal scroll and op
     render = () => { navRenders++; };
     rtCfg = () => ({ actions: [{ icon: 'close', act: 'hlPanel' }] });
     const closeBtn = { isConnected: true, click() { closeClicks++; } };
+    let otherClicks = 0;
+    const otherBtn = { isConnected: true, click() { otherClicks++; } };
     const panel = {
-      querySelector: sel => sel.includes('hlPanel') ? closeBtn : null,
+      querySelector: sel => sel.includes('hlPanel') ? closeBtn : sel.includes('last-child') ? otherBtn : null,
       parentElement: null,
     };
     const scroller = { scrollWidth: 600, clientWidth: 300, scrollLeft: 40, parentElement: panel };
@@ -16599,6 +16601,9 @@ test('narrow drawers close on reverse swipe, respecting horizontal scroll and op
   // Once scrolled back to left edge (scrollLeft = 0) or on plain panel body, right swipe closes the workbench drawer.
   assert.equal(run('swipe(panelBody, 60, 120); closeClicks'), 1);
   assert.equal(run('scroller.scrollLeft = 0; swipe(scrolledChild, 60, 120); closeClicks'), 2);
+  // Without a declared close action, right swipe does not fall back to clicking another header button.
+  assert.equal(run("rtCfg = () => ({ actions: [{ icon: 'maximize', act: 'toggle' }] }); swipe(panelBody, 60, 120); closeClicks"), 2);
+  assert.equal(run('otherClicks'), 0);
   // Left swipe inside open .nav closes the navigation drawer.
   assert.equal(run('S.navOpen = true; swipe(navChild, 220, -100); S.navOpen'), false);
   assert.equal(run('navRenders'), 1);
@@ -16614,7 +16619,9 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
   mnav.run(`
     const _listeners = {};
     document.addEventListener = (type, fn) => { (_listeners[type] ||= []).push(fn); };
-    let _closedPop = null, _eaten = 0;
+    let _closedPop = null, _eaten = 0, _timers = [];
+    setTimeout = (fn, ms) => { const entry = { fn, ms, cleared: false }; _timers.push(entry); return entry; };
+    clearTimeout = entry => { if (entry) entry.cleared = true; };
     popClose = k => { _closedPop = k; };
     clickEat = () => { _eaten++; };
     treeMatch = () => {};
@@ -16625,7 +16632,7 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
     const stage = { style: {} };
     const img = { naturalWidth: 1000, naturalHeight: 2000 };
     const port = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }) };
-    const pop = { dataset: { pop: 'hlMedia' } };
+    const pop = { dataset: { pop: 'hlMedia' }, isConnected: true };
     const host = {
       dataset: {},
       isConnected: true,
@@ -16638,6 +16645,7 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
       closest: sel => sel === '.media-content[data-zoom]' ? host : sel === '.media-zoom-view' ? port : null,
     };
     const fire = (type, ev) => _listeners[type].forEach(fn => fn(ev));
+    const flushTimers = () => { const list = _timers.splice(0); list.forEach(t => { if (!t.cleared) t.fn(); }); };
     // Two-finger pinch zooms in and does NOT close lightbox on release.
     fire('pointerdown', { pointerType: 'touch', pointerId: 1, clientX: 150, clientY: 400, target });
     fire('pointerdown', { pointerType: 'touch', pointerId: 2, clientX: 250, clientY: 400, target });
@@ -16646,14 +16654,30 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
     fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 1, clientX: 150, clientY: 400, target });
     var _pinchedScale = img._zoom.scale;
     var _afterPinchClosed = _closedPop;
-    // Single tap closes lightbox immediately and eats synthetic click.
+    // Reset to fit, then double-tap within 250ms: zooms in to 100% and cancels close.
+    mediaZoomFit(host);
     fire('pointerdown', { pointerType: 'touch', pointerId: 3, clientX: 195, clientY: 422, target });
     fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 3, clientX: 195, clientY: 422, target });
+    var _immediateAfterFirstTap = _closedPop;
+    fire('pointerdown', { pointerType: 'touch', pointerId: 4, clientX: 198, clientY: 420, target });
+    fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 4, clientX: 198, clientY: 420, target });
+    flushTimers();
+    var _afterDoubleTapScale = img._zoom.scale;
+    var _afterDoubleTapClosed = _closedPop;
+    // Single tap closes lightbox once the ~250ms double-tap window expires.
+    fire('pointerdown', { pointerType: 'touch', pointerId: 5, clientX: 195, clientY: 422, target });
+    fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 5, clientX: 195, clientY: 422, target });
+    var _beforeDelayClosed = _closedPop;
+    flushTimers();
   `);
   assert.ok(mnav.run('_pinchedScale') > 0.7, 'two-finger pinch increased scale from ~0.39 fit');
   assert.equal(mnav.run('_afterPinchClosed'), null, 'pinch release does not close lightbox');
-  assert.equal(mnav.run('_closedPop'), 'hlMedia', 'single touch tap closes lightbox');
-  assert.ok(mnav.run('_eaten') >= 2);
+  assert.equal(mnav.run('_immediateAfterFirstTap'), null, 'first tap waits for potential double-tap');
+  assert.equal(mnav.run('_afterDoubleTapScale'), 1, 'touch double-tap toggles zoom to 100%');
+  assert.equal(mnav.run('_afterDoubleTapClosed'), null, 'double-tap cancels pending close');
+  assert.equal(mnav.run('_beforeDelayClosed'), null, 'single tap waits before closing');
+  assert.equal(mnav.run('_closedPop'), 'hlMedia', 'single touch tap closes lightbox after delay');
+  assert.ok(mnav.run('_eaten') >= 3);
 
   const dragCss = read('pdl/library/css/drag.css');
   const widgetsCss = read('pdl/library/css/widgets.css');

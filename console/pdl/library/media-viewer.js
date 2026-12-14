@@ -109,14 +109,21 @@ document.addEventListener('wheel', function (e) {
   mediaZoomTo(host, mediaZoomState(host).scale * factor, at[0], at[1]);
 }, { passive: false });
 document.addEventListener('dblclick', function (e) {
+  if (Date.now() - MEDIA_TOUCH_AT < 500) return;
   const host = e.target.closest && e.target.closest('.media-content[data-zoom]');
   if (!host || e.target.closest('.media-zoom-bar')) return;
   e.preventDefault();
   const at = mediaZoomPoint(host, e); mediaZoomToggle(host, at[0], at[1]);
 });
+const MEDIA_TAP_DELAY = 250;
 let MEDIA_PAN = null;
 const MEDIA_TOUCH_PTS = new Map();
-let MEDIA_TOUCH = null;
+let MEDIA_TOUCH = null, MEDIA_TAP = null, MEDIA_TOUCH_AT = 0;
+function mediaTapClear() {
+  if (!MEDIA_TAP) return;
+  clearTimeout(MEDIA_TAP.timer);
+  MEDIA_TAP = null;
+}
 function mediaTouchPinchInit(host) {
   const pts = Array.from(MEDIA_TOUCH_PTS.values());
   const m = mediaZoomApply(host);
@@ -147,6 +154,7 @@ document.addEventListener('pointerdown', function (e) {
     if (MEDIA_TOUCH_PTS.size === 1) {
       MEDIA_TOUCH = { id: e.pointerId, host: host, x0: e.clientX, y0: e.clientY, x: st.x, y: st.y, canPan: mediaZoomCanPan(st, m), moved: false, pinched: false, pinch: null };
     } else if (MEDIA_TOUCH && MEDIA_TOUCH.host === host) {
+      mediaTapClear();
       MEDIA_TOUCH.pinched = true;
       MEDIA_TOUCH.moved = true;
       MEDIA_TOUCH.pinch = mediaTouchPinchInit(host);
@@ -179,7 +187,7 @@ document.addEventListener('pointermove', function (e) {
     }
     if (e.pointerId !== touch.id) return;
     const dx = e.clientX - touch.x0, dy = e.clientY - touch.y0;
-    if (Math.hypot(dx, dy) > 8) touch.moved = true;
+    if (Math.hypot(dx, dy) > 8) { touch.moved = true; mediaTapClear(); }
     if (!touch.moved || !touch.canPan) return;
     const st = mediaZoomState(touch.host);
     st.x = touch.x + dx; st.y = touch.y + dy;
@@ -225,11 +233,25 @@ function mediaZoomPanEnd(e) {
     const ended = mediaTouchDrop();
     if (!ended) return;
     if (e.type === 'pointerup' && !ended.moved && !ended.pinched) {
-      const pop = ended.host.closest('.pop-host[data-pop]');
-      if (pop && ended.host.closest('.dialog-lightbox')) {
-        popClose(pop.dataset.pop);
-        clickEat();
+      MEDIA_TOUCH_AT = Date.now();
+      clickEat();
+      if (MEDIA_TAP && MEDIA_TAP.host === ended.host && Math.hypot(e.clientX - MEDIA_TAP.x, e.clientY - MEDIA_TAP.y) <= 36) {
+        mediaTapClear();
+        const at = mediaZoomPoint(ended.host, e);
+        mediaZoomToggle(ended.host, at[0], at[1]);
+        return;
       }
+      mediaTapClear();
+      const pop = ended.host.closest('.pop-host[data-pop]');
+      const lightbox = !!(pop && ended.host.closest('.dialog-lightbox'));
+      MEDIA_TAP = {
+        host: ended.host, x: e.clientX, y: e.clientY,
+        timer: setTimeout(function () {
+          const pending = MEDIA_TAP;
+          MEDIA_TAP = null;
+          if (lightbox && pending && pending.host.isConnected && pop.isConnected) popClose(pop.dataset.pop);
+        }, MEDIA_TAP_DELAY),
+      };
       return;
     }
     if (ended.pinched) {
@@ -251,6 +273,7 @@ document.addEventListener('pointercancel', mediaZoomPanEnd);
 onRender(function () {
   if (MEDIA_PAN && !MEDIA_PAN.host.isConnected) mediaZoomPanDrop();
   if (MEDIA_TOUCH && !MEDIA_TOUCH.host.isConnected) mediaTouchDrop();
+  if (MEDIA_TAP && !MEDIA_TAP.host.isConnected) mediaTapClear();
 });
 KEY_FNS.push(function (e) {
   if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || ['+', '=', '-', '0'].indexOf(e.key) < 0) return false;
