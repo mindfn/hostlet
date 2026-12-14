@@ -7,7 +7,7 @@ import type {
   Ctx, MemoryDoc, MemoryEngine, MemorySearchFilters, MemorySearchMode, MemorySearchResult, MemoryService, RankedDoc,
 } from 'hostlet/sdk';
 import { diversify, tfIdf } from './fts-tree-diversity.ts';
-import { entitiesOf, excerptNear, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
+import { entitiesOf, excerptNear, isStrongToken, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
 import type { Passage } from './fts-tree-text.ts';
 import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
@@ -100,6 +100,29 @@ function edgesOf(doc: MemoryDoc): Edge[] {
   return found;
 }
 
+// Clowder F200 HW-6: 3-level progressive FTS relaxation (AND-all -> Strong-AND + Weak-OR -> OR-all).
+function buildProgressiveFtsQueries(tokens: string[]): string[] {
+  const unique = [...new Set(tokens)];
+  if (!unique.length) return [];
+  if (unique.length === 1) return [ftsPhrase(unique[0]!)];
+  const escaped = unique.map(ftsPhrase);
+  const queries: string[] = [escaped.join(' AND ')];
+  if (unique.length > 3) {
+    const strong: string[] = [];
+    const weak: string[] = [];
+    for (let i = 0; i < unique.length; i++) {
+      if (isStrongToken(unique[i]!)) strong.push(escaped[i]!);
+      else weak.push(escaped[i]!);
+    }
+    if (strong.length > 0 && weak.length > 0) {
+      const weakPart = weak.length === 1 ? weak[0]! : `(${weak.join(' OR ')})`;
+      queries.push(`${strong.join(' AND ')} AND ${weakPart}`);
+    }
+  }
+  queries.push(escaped.join(' OR '));
+  return queries;
+}
+
 const indexText = (text: string) => tokenize(text, true).join(' ');
 const idf = (documents: number, frequency: number) => Math.log1p((documents - frequency + 0.5) / (frequency + 0.5));
 
@@ -151,7 +174,8 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
           linkEntity.run(doc.id, term);
         }
         for (const { source, target, kind } of edgesOf(doc)) putRef.run(source, target, kind);
-        const metadata = indexText([...doc.topicPath, ...doc.tags].join(' ')) + ' ' + entities.join(' ');
+        const pathMeta = doc.kind === 'file' && doc.origin.doc ? [doc.origin.doc] : [];
+        const metadata = indexText([...doc.topicPath, ...doc.tags, ...pathMeta].join(' ')) + ' ' + entities.join(' ');
         for (const { heading, line, endLine, body } of passagesOf(doc)) {
           const { lastInsertRowid } = putPassage.run(doc.id, heading, line, endLine, body);
           const title = indexText([doc.title, heading].filter(Boolean).join(' '));
@@ -248,9 +272,82 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     });
   }
 
+  function chunkPhraseMatch(query: string): string | undefined {
+    const parts = query.trim().split(/\s+/).filter(Boolean);
+    if (parts.length < 2) return undefined;
+    const phrases: string[] = [];
+    let hasCompound = false;
+    for (const part of parts) {
+      const partTokens = tokenize(part);
+      if (!partTokens.length) continue;
+      if (partTokens.length > 1) hasCompound = true;
+      phrases.push(ftsPhrase(partTokens.join(' ')));
+    }
+    return hasCompound && phrases.length > 1 ? phrases.join(' AND ') : undefined;
+  }
+
+  function rareTokens(unique: string[]): { rare: string[]; rarest?: string } {
+    const freqRows = db.prepare('SELECT term, doc FROM vocabulary WHERE term IN (SELECT value FROM json_each(?))')
+      .all(JSON.stringify(unique)) as { term: string; doc: number }[];
+    const freq = new Map(freqRows.map(({ term, doc }) => [term, doc]));
+    const present = unique
+      .filter((term) => (freq.get(term) ?? 0) > 0)
+      .sort((a, b) => freq.get(a)! - freq.get(b)!);
+    return {
+      rare: present.filter((term) => freq.get(term)! <= PASSAGE_BUDGET),
+      rarest: present[0],
+    };
+  }
+
   function queryIndex(query: string, scope: Filter, graph: boolean) {
     const tokens = tokenize(query).slice(0, QUERY_TERMS);
-    const rows = tokens.length ? lexical([...new Set(tokens)].map(ftsPhrase).join(' OR '), scope) : [];
+    const unique = [...new Set(tokens)];
+    let rows: LexicalRow[] | undefined = [];
+    if (unique.length) {
+      const levels = buildProgressiveFtsQueries(unique);
+      let sawBroad = false;
+      rows = [];
+      for (let i = 0; i < levels.length; i++) {
+        const found = lexical(levels[i]!, scope);
+        if (found === undefined) {
+          sawBroad = true;
+          if (i === 0) break;
+          continue;
+        }
+        if (found.length) {
+          rows = found;
+          sawBroad = false;
+          break;
+        }
+      }
+      if (sawBroad && !rows.length && unique.length > 1) {
+        const chunkMatch = chunkPhraseMatch(query);
+        if (chunkMatch) {
+          const found = lexical(chunkMatch, scope);
+          if (found?.length) {
+            rows = found;
+            sawBroad = false;
+          }
+        }
+      }
+      if (sawBroad && !rows.length && unique.length > 1) {
+        const { rare, rarest } = rareTokens(unique);
+        if (rare.length) {
+          const found = lexical(rare.map(ftsPhrase).join(' OR '), scope);
+          if (found !== undefined) {
+            rows = found;
+            sawBroad = false;
+          }
+        } else if (rarest && scope.args.length) {
+          const found = lexical(ftsPhrase(rarest), scope);
+          if (found !== undefined) {
+            rows = found;
+            sawBroad = false;
+          }
+        }
+      }
+      if (sawBroad && !rows.length) rows = undefined;
+    }
     const broad = rows === undefined;
     const best = rows?.length ? -rows[0]!.rank : 1;
     const candidates = (rows ?? []).map((row) => ({ id: row.id, score: -row.rank / best, passageId: row.passageId }));

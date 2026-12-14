@@ -1,18 +1,97 @@
 import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
 import { isDirRef, isTopicRef, parseResource, referenceMark, withExcerpts } from 'hostlet/sdk';
 import type {
   Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult,
   Message, ResourceChange, Topic,
 } from 'hostlet/sdk';
-import { artifact, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
+import { ARTIFACT_MAX_DEPTH, artifact, artifactDir, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
 import type { NoteStore } from './notes.ts';
 
 const BATCH = 200;
 const EXACT_WINDOW = 512;
+const EXACT_QUERY_TERMS = 16;
 const FILE_BYTES = 512 * 1024;
+const exactSegmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
+const exactStopwords = new Set((
+  'a an and are as at be by for from how i in is it me of on or that the this to was were what with you ' +
+  '的 了 与 和 及 在 把 为 是 有 用 请 我 你 它 这 那 这个 那个 什么 怎么 如何 是否 可以'
+).split(' '));
+const exactIdentifiers = /(?:[\w.-]+\/)+[^\s/\x60<>"#?[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
+
+function exactTerms(query: string): string[] {
+  const normalized = query.normalize('NFC').toLowerCase().trim();
+  if (!normalized) return [];
+  const terms: string[] = [];
+  let start = 0;
+  const pushWords = (slice: string) => {
+    for (const part of exactSegmenter.segment(slice)) {
+      if (part.isWordLike && !exactStopwords.has(part.segment)) terms.push(part.segment);
+    }
+  };
+  for (const match of normalized.matchAll(exactIdentifiers)) {
+    pushWords(normalized.slice(start, match.index));
+    terms.push(match[0]);
+    start = match.index + match[0].length;
+  }
+  pushWords(normalized.slice(start));
+  const unique = [...new Set(terms)].slice(0, EXACT_QUERY_TERMS);
+  return unique.length ? unique : [normalized];
+}
+
+// Clowder F200 HW-6: distinguish strong terms (IDs, CJK, >=4 chars) from weak terms for 3-level progressive fallback.
+function isStrongTerm(term: string): boolean {
+  if (/^(?:F|ADR|LL|KD|TD|AC|HW)-?\d+[a-zA-Z]?$/i.test(term)) return true;
+  if (/^(?:top|msg|plan|note)_[\w-]+$/i.test(term)) return true;
+  if (/^Phase[A-Z]$/i.test(term)) return true;
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(term)) return true;
+  return term.length >= 4;
+}
+
+type ExactPlan = { terms: string[]; strong: string[]; weak: string[]; hasTier2: boolean };
+function exactPlan(query: string): ExactPlan {
+  const terms = exactTerms(query);
+  const strong: string[] = [];
+  const weak: string[] = [];
+  if (terms.length > 3) {
+    for (const term of terms) {
+      if (isStrongTerm(term)) strong.push(term);
+      else weak.push(term);
+    }
+  }
+  return { terms, strong, weak, hasTier2: strong.length > 0 && weak.length > 0 };
+}
+
+type ScoredExact = { doc: MemoryDoc; tier: 1 | 2 | 3; matched: number };
+
+function scoreExactDoc(doc: MemoryDoc, plan: ExactPlan): ScoredExact | undefined {
+  const pathMeta = doc.kind === 'file' && doc.origin.doc ? [doc.origin.doc] : [];
+  const haystack = [doc.title, ...doc.topicPath, ...doc.tags, ...pathMeta, doc.text].join('\n').toLowerCase();
+  let matched = 0;
+  for (const term of plan.terms) {
+    if (haystack.includes(term)) matched++;
+  }
+  if (!matched) return undefined;
+  if (matched === plan.terms.length) return { doc, tier: 3, matched };
+  if (plan.hasTier2 && plan.strong.every((term) => haystack.includes(term)) && plan.weak.some((term) => haystack.includes(term))) {
+    return { doc, tier: 2, matched };
+  }
+  return { doc, tier: 1, matched };
+}
+
+function rankExact(entries: ScoredExact[], limit: number, partial: boolean): MemorySearchResult<MemoryDoc> {
+  if (!entries.length) return { by: 'exact', total: 0, ...(partial ? { partial: true } : {}), hits: [] };
+  const bestTier = entries.reduce((max, item) => Math.max(max, item.tier), 0);
+  const chosen = entries.filter((item) => item.tier === bestTier)
+    .sort((a, b) => b.matched - a.matched || b.doc.createdAt - a.doc.createdAt || a.doc.id.localeCompare(b.doc.id));
+  return {
+    by: 'exact', total: chosen.length,
+    ...(partial ? { partial: true } : {}),
+    hits: chosen.slice(0, limit).map(({ doc }) => doc),
+  };
+}
 type Place = Pick<MemoryDoc, 'topicId' | 'topicPath' | 'tags'>;
 type PageLinks = { topicId: string; plugin: string; keys: string[]; addressed?: MemoryDoc };
 type Stamp = Pick<MemoryDoc, 'kind' | 'fingerprint' | 'createdAt' | 'state'> & { authorId?: string; page?: PageLinks; file?: { mtimeMs: number; size: number } };
@@ -149,29 +228,71 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     }
   }
 
+  async function readArtifact(
+    topic: Topic, place: Place, root: string, relPath: string, keepCached?: (id: string) => void,
+  ): Promise<MemoryDoc | undefined> {
+    const parts = relPath.slice('artifacts/'.length).split('/');
+    let current = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      current = join(current, parts[i]!);
+      if (!(await missing(lstat(current)))?.isDirectory()) return undefined;
+    }
+    const name = parts.at(-1)!;
+    const path = join(current, name);
+    const stat = await missing(lstat(path));
+    if (!stat?.isFile() || stat.size > FILE_BYTES) return undefined;
+    const id = fileId(topic.id, relPath);
+    const previous = keepCached && known.get(topic.id)?.get(id)?.file;
+    if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) {
+      keepCached(id);
+      return undefined;
+    }
+    const text = await missing(readFile(path, 'utf8'));
+    if (text === undefined || Buffer.byteLength(text) > FILE_BYTES) return undefined;
+    return fingerprint({
+      ...place, origin: originOf({ topicId: topic.id, doc: relPath }), id, kind: 'file', title: name, who: relPath, text, state: 'active',
+      createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { mtimeMs: stat.mtimeMs, size: stat.size },
+    });
+  }
+
   async function* fileDocs(topic: Topic, place: Place, keepCached?: (id: string) => void, only?: string): AsyncIterable<MemoryDoc> {
     const root = join(topic.dir, 'artifacts');
     if (!(await missing(lstat(root)))?.isDirectory()) return;
-    const names = only ? [only] : (await missing(readdir(root))) ?? [];
-    for (const name of names) {
-      if (!documentFile(name)) continue;
-      const relPath = `artifacts/${name}`;
-      const path = join(root, name);
-      const stat = await missing(lstat(path));
-      if (!stat?.isFile() || stat.size > FILE_BYTES) continue;
-      const id = fileId(topic.id, relPath);
-      const previous = keepCached && known.get(topic.id)?.get(id)?.file;
-      if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) {
-        keepCached(id);
-        continue;
-      }
-      const text = await missing(readFile(path, 'utf8'));
-      if (text === undefined || Buffer.byteLength(text) > FILE_BYTES) continue;
-      yield fingerprint({
-        ...place, origin: originOf({ topicId: topic.id, doc: relPath }), id, kind: 'file', title: name, who: relPath, text, state: 'active',
-        createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { mtimeMs: stat.mtimeMs, size: stat.size },
-      });
+    if (only !== undefined) {
+      if (!artifact(only)) return;
+      const doc = await readArtifact(topic, place, root, only, keepCached);
+      if (doc) yield doc;
+      return;
     }
+    const walk = async function* (dir: string, prefix: string, depth: number): AsyncIterable<MemoryDoc> {
+      const names = (await missing(readdir(dir))) ?? [];
+      for (const name of names) {
+        const path = join(dir, name);
+        const stat = await missing(lstat(path));
+        if (!stat) continue;
+        if (stat.isDirectory()) {
+          if (depth < ARTIFACT_MAX_DEPTH && artifactDir(name)) {
+            yield* walk(path, prefix ? `${prefix}/${name}` : name, depth + 1);
+          }
+          continue;
+        }
+        if (!stat.isFile() || !documentFile(name) || stat.size > FILE_BYTES) continue;
+        const relPath = `artifacts/${prefix ? `${prefix}/${name}` : name}`;
+        const id = fileId(topic.id, relPath);
+        const previous = keepCached && known.get(topic.id)?.get(id)?.file;
+        if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) {
+          keepCached(id);
+          continue;
+        }
+        const text = await missing(readFile(path, 'utf8'));
+        if (text === undefined || Buffer.byteLength(text) > FILE_BYTES) continue;
+        yield fingerprint({
+          ...place, origin: originOf({ topicId: topic.id, doc: relPath }), id, kind: 'file', title: name, who: relPath, text, state: 'active',
+          createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { mtimeMs: stat.mtimeMs, size: stat.size },
+        });
+      }
+    };
+    yield* walk(root, '', 0);
   }
 
   async function* topicDocs(topic: Topic): AsyncIterable<MemoryDoc> {
@@ -307,7 +428,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     if (!topic) return;
     const id = fileId(topicId, relPath);
     let doc: MemoryDoc | undefined;
-    for await (const current of fileDocs(topic, placeOf(topic), undefined, basename(relPath))) {
+    for await (const current of fileDocs(topic, placeOf(topic), undefined, relPath)) {
       if (current.id === id) { doc = current; break; }
     }
     const was = known.get(topicId)?.get(id);
@@ -323,7 +444,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const parsed = parseResource(ref);
       if (parsed?.kind !== 'topic') continue;
       if (artifact(parsed.path)) files.push({ topicId: parsed.topicId, path: parsed.path });
-      else if (parsed.path === 'artifacts' || parsed.path === '') fullTopics.add(parsed.topicId);
+      else if (parsed.path === 'artifacts' || parsed.path === '' || parsed.path.startsWith('artifacts/')) fullTopics.add(parsed.topicId);
     }
     if (!files.length && !fullTopics.size) return;
     submit(async (engine) => {
@@ -484,42 +605,82 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     const file = match[3];
     if (match[1] === 'file' && (!file || !artifact(file))) return undefined;
     const owner = match[1] === 'page' ? known.get(topic.id)?.get(id)?.page?.plugin : undefined;
-    const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, basename(file!)) : pageDocs(topic, place, owner);
+    const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, file!) : pageDocs(topic, place, owner);
     for await (const doc of docs) {
       if (doc.id === id && live(topic.id)) return { ...doc, where: whereOf(doc.origin) };
     }
     return undefined;
   }
 
-  // Message search already indexes literal substrings and pages newest first. A rare literal
-  // can therefore reach an old message even when its individual words match thousands.
-  async function exactMessages(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>> {
-    const needle = query.toLowerCase();
-    const hits: MemoryDoc[] = [];
-    let before: Pick<Message, 'createdAt' | 'id'> | undefined = opts.until === undefined ? undefined : { createdAt: opts.until + 1, id: '' };
-    let scanned = 0;
-    while (scanned < EXACT_WINDOW) {
-      const page = await messages.search({ q: query, author: opts.authorId, topicIds: opts.topicIds, before,
-        limit: Math.min(opts.limit + 1, EXACT_WINDOW - scanned) });
-      for (const hit of page.hits) {
-        if (opts.since !== undefined && hit.createdAt < opts.since) return { by: 'exact', total: hits.length, hits };
-        const message = messages.get(hit.id);
-        const topic = message && live(message.topicId);
-        const doc = message && topic && messageDoc(message, placeOf(topic));
-        if (!doc || !doc.text.toLowerCase().includes(needle)) continue;
-        if (hits.length === opts.limit) return { by: 'exact', total: hits.length + 1, partial: true, hits };
-        hits.push(doc);
+  // Message search already indexes literal substrings and pages newest first. For multi-term
+  // fallback queries, probe each term within the shared window and apply progressive matching.
+  async function exactMessages(query: string, plan: ExactPlan, opts: MemorySearchFilters): Promise<{ entries: ScoredExact[]; partial: boolean }> {
+    if (plan.terms.length <= 1) {
+      const needle = (plan.terms[0] ?? query).toLowerCase();
+      const entries: ScoredExact[] = [];
+      let before: Pick<Message, 'createdAt' | 'id'> | undefined = opts.until === undefined ? undefined : { createdAt: opts.until + 1, id: '' };
+      let scanned = 0;
+      while (scanned < EXACT_WINDOW) {
+        const page = await messages.search({ q: query, author: opts.authorId, topicIds: opts.topicIds, before,
+          limit: Math.min(opts.limit + 1, EXACT_WINDOW - scanned) });
+        for (const hit of page.hits) {
+          if (opts.since !== undefined && hit.createdAt < opts.since) return { entries, partial: false };
+          const message = messages.get(hit.id);
+          const topic = message && live(message.topicId);
+          const doc = message && topic && messageDoc(message, placeOf(topic));
+          if (!doc || !doc.text.toLowerCase().includes(needle)) continue;
+          entries.push({ doc, tier: 3, matched: 1 });
+          if (entries.length > opts.limit) return { entries, partial: true };
+        }
+        if (!page.more) return { entries, partial: false };
+        scanned += page.hits.length;
+        before = page.hits.at(-1)!;
+        await setImmediate();
       }
-      if (!page.more) return { by: 'exact', total: hits.length, hits };
-      scanned += page.hits.length;
-      before = page.hits.at(-1)!;
-      await setImmediate();
+      return { entries, partial: true };
     }
-    return { by: 'exact', total: hits.length, partial: true, hits };
+
+    const ordered = [...plan.terms].sort((a, b) => b.length - a.length);
+    const perTerm = Math.max(opts.limit + 1, Math.floor(EXACT_WINDOW / ordered.length));
+    const seen = new Map<string, ScoredExact>();
+    let partial = false;
+    let totalScanned = 0;
+    for (const term of ordered) {
+      if (totalScanned >= EXACT_WINDOW) { partial = true; break; }
+      let before: Pick<Message, 'createdAt' | 'id'> | undefined = opts.until === undefined ? undefined : { createdAt: opts.until + 1, id: '' };
+      let scanned = 0;
+      let reachedSince = false;
+      let hasMore = false;
+      const cap = Math.min(perTerm, EXACT_WINDOW - totalScanned);
+      while (scanned < cap) {
+        const page = await messages.search({ q: term, author: opts.authorId, topicIds: opts.topicIds, before,
+          limit: Math.min(100, cap - scanned) });
+        for (const hit of page.hits) {
+          if (opts.since !== undefined && hit.createdAt < opts.since) { reachedSince = true; break; }
+          if (seen.has(hit.id)) continue;
+          const message = messages.get(hit.id);
+          const topic = message && live(message.topicId);
+          const doc = message && topic && messageDoc(message, placeOf(topic));
+          if (!doc) continue;
+          const scored = scoreExactDoc(doc, plan);
+          if (scored) seen.set(doc.id, scored);
+        }
+        scanned += page.hits.length;
+        totalScanned += page.hits.length;
+        if (reachedSince || !page.more) { hasMore = false; break; }
+        hasMore = true;
+        before = page.hits.at(-1)!;
+        await setImmediate();
+      }
+      if (hasMore) partial = true;
+    }
+    return { entries: [...seen.values()], partial };
   }
 
   // Keep only a bounded recent window of eligible sources. Direct identifiers skip the window.
-  async function exactSources(query: string, opts: MemorySearchFilters, key: ReturnType<typeof documentKey>): Promise<MemorySearchResult<MemoryDoc>> {
+  async function exactSources(
+    query: string, opts: MemorySearchFilters, key: ReturnType<typeof documentKey>, plan?: ExactPlan,
+  ): Promise<{ entries: ScoredExact[]; count: number; partial: boolean }> {
     const literal = !!query && !key;
     const eligible = (stamp: Stamp) => (!literal || stamp.kind !== 'message')
       && (!opts.kinds || opts.kinds.includes(stamp.kind))
@@ -558,28 +719,40 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     }
     window.sort(recent);
     if (window.length > keep) window.length = keep;
-    const needle = query.toLowerCase();
-    const hits: MemoryDoc[] = [];
+    const activePlan = literal ? (plan ?? exactPlan(query)) : undefined;
+    const entries: ScoredExact[] = [];
+    let fullMatches = 0;
     for (const [i, { id, stamp }] of window.entries()) {
       if (i % 16 === 0) await setImmediate();
       const note = stamp.kind === 'note' ? notes.get(id) : undefined;
       const doc = note ? noteDoc(note) : stamp.page?.addressed ?? await read(id, false);
-      if (!doc || (literal && ![doc.title, doc.text].some((value) => value.toLowerCase().includes(needle)))) continue;
-      if (hits.length === opts.limit) return { by: 'exact', total: hits.length + 1, partial: true, hits };
-      hits.push(doc);
+      if (!doc) continue;
+      if (!activePlan) {
+        entries.push({ doc, tier: 3, matched: 1 });
+        continue;
+      }
+      const scored = scoreExactDoc(doc, activePlan);
+      if (!scored) continue;
+      entries.push(scored);
+      if (scored.tier === 3 && ++fullMatches > opts.limit) return { entries, count, partial: true };
     }
-    if (!literal) return { by: 'exact', total: count, hits };
-    return { by: 'exact', total: hits.length, ...(count > window.length && { partial: true }), hits };
+    return { entries, count, partial: literal && count > window.length };
   }
 
   async function searchExact(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>> {
-    if (!query || (opts.kinds && !opts.kinds.includes('message'))) return exactSources(query, opts, undefined);
-    const messages = await exactMessages(query, opts);
-    if (opts.kinds?.length === 1) return messages;
-    const other = await exactSources(query, opts, undefined);
-    const hits = [...messages.hits, ...other.hits].sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
-    return { by: 'exact', total: messages.total + other.total, hits: hits.slice(0, opts.limit),
-      ...(messages.partial || other.partial ? { partial: true } : {}) };
+    if (!query) {
+      const other = await exactSources(query, opts, undefined);
+      return { by: 'exact', total: other.count, hits: other.entries.slice(0, opts.limit).map(({ doc }) => doc) };
+    }
+    const plan = exactPlan(query);
+    if (opts.kinds && !opts.kinds.includes('message')) {
+      const other = await exactSources(query, opts, undefined, plan);
+      return rankExact(other.entries, opts.limit, other.partial);
+    }
+    const msgs = await exactMessages(query, plan, opts);
+    if (opts.kinds?.length === 1) return rankExact(msgs.entries, opts.limit, msgs.partial);
+    const other = await exactSources(query, opts, undefined, plan);
+    return rankExact([...msgs.entries, ...other.entries], opts.limit, msgs.partial || other.partial);
   }
 
   return {
@@ -592,7 +765,9 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const pages = known.linked.get('item:' + query);
       if (!pages) {
         const key = documentKey(query);
-        return key && exactSources(query, opts, key);
+        return key && exactSources(query, opts, key).then(({ entries, count }) => ({
+          by: 'exact', total: count, hits: entries.slice(0, opts.limit).map(({ doc }) => doc),
+        }));
       }
       const matches = Array.from(pages, (page) => page.addressed!).filter((page) => (!opts.topicIds || opts.topicIds.includes(page.topicId!))
         && opts.authorId === undefined && (!opts.kinds || opts.kinds.includes('page'))
