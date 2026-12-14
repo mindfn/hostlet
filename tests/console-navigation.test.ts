@@ -11242,7 +11242,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 7, resetsAt: Date.now() + 1800_000 }] });
       }
       if (path === '/api/adapters/codex/quota/state?member=m_codex_env') {
-        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 63 }] });
+        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 63 }], failure: { message: 'Codex 暂时无法读取账号额度' } });
       }
       if (path === '/api/adapters/kimi/quota/state?member=m_kimi_key') {
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 25, resetsAt: Date.now() + 7200_000 }] });
@@ -11284,6 +11284,8 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.deepEqual(vm.accounts[1].quota.rings.map((r: any) => r.num), [7]);
   assert.match(vm.accounts[2].sub, /成员配置 · Dex Other Login 在用/);
   assert.deepEqual(vm.accounts[2].quota.rings.map((r: any) => r.num), [63]);
+  assert.equal(vm.accounts[2].quotaNote, '', 'a quota read failure stays on the ring instead of an inline note');
+  assert.match(vm.accounts[2].quota.rings[0].tip, /Codex 暂时无法读取账号额度/);
   assert.equal(vm.accounts[3].title, 'Claude');
   assert.equal(vm.accounts[3].supportsQuota, false);
   assert.equal(vm.accounts[3].quota, null);

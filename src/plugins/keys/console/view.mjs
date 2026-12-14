@@ -490,7 +490,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     const quotaFailure = rep ? quotaState(rep)?.failure?.message || '' : '';
     const unavailable = account ? rowError(account.id) : rowError(g.key);
     const note = unavailable || (statusError ? t('rowUnavailable', statusError) :
-      quotaFailure || (account && status?.quota === false ? t('noQuota') : localGroup && g.quota === false ? t('noQuota') : ''));
+      (hasQuota ? '' : quotaFailure) || (account && status?.quota === false ? t('noQuota') : localGroup && g.quota === false ? t('noQuota') : ''));   /* 有额度圆环时读取失败只画「—」，原因与重试时间在圆环的悬停提示里 */
     return {
       key: g.key, id: account?.id, title: account ? account.name : client,
       identity: { name: client, avatarPath: account?.icon || g.icon, color: account?.color || g.color },
@@ -518,12 +518,13 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
     const status = credentialStatus(k.id);
     const quotaRep = hlKeyQuotaRep(k.id);
     const quotas = quotaRep ? hlKeyQuotaDetails(quotaRep) : null;
-    const failure = rowError(k.id) || (status?.error ? t('rowUnavailable', status.error) : quotaRep ? quotaState(quotaRep)?.failure?.message || '' : '');
+    const rings = quotas ? hlKeyQuotaRings(quotaRep, quotas.groups) : null;
+    const failure = rowError(k.id) || (status?.error ? t('rowUnavailable', status.error) : quotaRep && !rings ? quotaState(quotaRep)?.failure?.message || '' : '');
     return {
       id: k.id,
       name: k.name,
       sub: k.protocol + ' · ' + (k.endpoint || t('defaultEndpoint')) + ' · ' + (users.length ? t('usedBy', users.map(function (m) { return m.name; }).join(sep)) : t('notUsed')),
-      quota: quotas ? hlKeyQuotaRings(quotaRep, quotas.groups) : null,
+      quota: rings,
       quotas: quotas, client: quotaRep?.adapter,
       quotaRefreshing: !!quotaRep && quotaLoading(quotaRep),
       quotaNote: failure,
