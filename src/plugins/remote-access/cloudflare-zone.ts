@@ -43,11 +43,11 @@ function certificates(dir: string) {
     .filter(path => statSync(path, { throwIfNoEntry: false })?.isFile());
 }
 
-type Zone = { name: string; cert: string; get(path: string): Promise<Response> };
-type Record = { type: string; name: string; content: string };
+type Zone = { name: string; cert: string; get(path: string, method?: string): Promise<Response> };
+type Record = { id: string; type: string; name: string; content: string };
 export type Zones = { status: 'install' | 'login' | 'unavailable' } | { status: 'ready'; zones: Zone[] };
 
-// Only issue read-only requests to the provider. Never return a certificate or token to the UI.
+// Reads are free. The only write is deleting a tunnel's own DNS record on request. Never return a certificate or token to the UI.
 export async function zones(dir: string): Promise<Zones> {
   if (!await onPath('cloudflared')) return { status: 'install' };
   const found = new Map<string, Zone>();
@@ -55,8 +55,8 @@ export async function zones(dir: string): Promise<Zones> {
   for (const cert of certificates(dir)) {
     const account = certificate(cert);
     if (!account || found.has(account.zoneID)) continue;
-    const get = (path: string) => fetch('https://api.cloudflare.com/client/v4/zones/' + account.zoneID + path, {
-      headers: { authorization: 'Bearer ' + account.apiToken }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+    const get = (path: string, method = 'GET') => fetch('https://api.cloudflare.com/client/v4/zones/' + account.zoneID + path, {
+      method, headers: { authorization: 'Bearer ' + account.apiToken }, redirect: 'error', signal: AbortSignal.timeout(10_000),
     });
     try {
       const res = await get('');
@@ -81,31 +81,50 @@ async function records(zone: Zone, query: string) {
 const tunnelOf = (record: Record) => record.type === 'CNAME'
   ? /^([a-f0-9-]+)\.cfargotunnel\.com\.?$/i.exec(record.content)?.[1]?.toLowerCase() : undefined;
 
-/** Hostnames in the authorized zones that already route to a tunnel whose credentials are on this machine. */
+/**
+ * Hostnames in the authorized zones that route to a Cloudflare tunnel. Only a subdomain whose tunnel credentials are on
+ * this computer can be connected; any of them can be removed.
+ */
 export async function tunnels(dir: string, list: Zone[]) {
   const all = await Promise.all(list.map(async zone =>
     (await records(zone, 'type=CNAME&per_page=500')).flatMap(record => {
       const id = tunnelOf(record);
       const name = record.name.toLowerCase();
-      // The zone apex is never offered: connecting it would take over the domain's own site.
-      return id && uuid.test(id) && name !== zone.name && credentials(dir, id) ? [{ hostname: name, id, zone: zone.name }] : [];
+      if (!id || !uuid.test(id)) return [];
+      // The zone apex is never connected: that would take over the domain's own site.
+      return [{ hostname: name, id, zone: zone.name, usable: name !== zone.name && !!credentials(dir, id) }];
     })));
   return all.flat().sort((a, b) => a.hostname.localeCompare(b.hostname));
 }
 
-export type Plan = { cert: string; id?: string; needsDns: boolean };
-/** What it takes to serve a hostname: an existing tunnel, a DNS route to add, or a new tunnel. Never replaces DNS. */
-export async function plan(dir: string, domain: string, savedId?: string): Promise<Plan> {
+async function zoneOf(dir: string, domain: string) {
   const found = await zones(dir);
   if (found.status !== 'ready') {
     if (found.status === 'unavailable') throw new HttpError(502, '暂时无法读取 Cloudflare，请稍后再试');
     throw new HttpError(409, found.status === 'install' ? '未找到 cloudflared，请先安装并加入 PATH' : '还没有授权任何 Cloudflare 域名，请先登录授权');
   }
-  const zone = found.zones.find(z => domain.endsWith('.' + z.name));
-  if (!zone) {
-    if (found.zones.some(z => z.name === domain)) throw new HttpError(400, '请使用子域名，例如 hostlet.' + domain + '，不要占用根域名');
-    throw new HttpError(409, domain + ' 不在已授权的域名下，请先授权它所在的域名');
-  }
+  return found.zones.find(z => domain === z.name || domain.endsWith('.' + z.name));
+}
+
+/** Delete the DNS record routing a hostname to a tunnel. Reports whether any other hostname still uses that tunnel. */
+export async function unroute(dir: string, domain: string) {
+  const zone = await zoneOf(dir, domain);
+  if (!zone) throw new HttpError(409, domain + ' 不在已授权的域名下');
+  const all = await records(zone, 'type=CNAME&per_page=500');
+  const record = all.find(r => r.name.toLowerCase() === domain && tunnelOf(r));
+  if (!record) throw new HttpError(404, domain + ' 没有指向隧道的记录');
+  const id = tunnelOf(record)!;
+  const res = await zone.get('/dns_records/' + encodeURIComponent(record.id), 'DELETE');
+  if (!res.ok) throw new HttpError(502, '删除 ' + domain + ' 的 DNS 记录失败，请检查授权后重试');
+  return { id, cert: zone.cert, shared: all.some(r => r !== record && tunnelOf(r) === id) };
+}
+
+export type Plan = { cert: string; id?: string; needsDns: boolean };
+/** What it takes to serve a hostname: an existing tunnel, a DNS route to add, or a new tunnel. Never replaces DNS. */
+export async function plan(dir: string, domain: string, savedId?: string): Promise<Plan> {
+  const zone = await zoneOf(dir, domain);
+  if (!zone) throw new HttpError(409, domain + ' 不在已授权的域名下，请先授权它所在的域名');
+  if (zone.name === domain) throw new HttpError(400, '请使用子域名，例如 hostlet.' + domain + '，不要占用根域名');
   const record = (await records(zone, 'name=' + encodeURIComponent(domain)))
     .find(r => r.name.toLowerCase() === domain && ['A', 'AAAA', 'CNAME'].includes(r.type));
   const id = record ? tunnelOf(record) : savedId;

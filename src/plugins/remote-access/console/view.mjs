@@ -90,7 +90,8 @@ export default function (ui) {
       login: idle && cloud?.status !== 'install' && !!cloud, loginLabel: t(ready ? 'grantMore' : 'signIn'),
       zones: ready ? cloud.zones.join(t('sep')) : '',
       zoneChoices: ready && cloud.zones.length > 1 ? cloud.zones.map(z => ({ v: z, label: z })) : null, zone,
-      tunnels: tunnels.map(x => ({ hostname: x.hostname, saved: status?.channel?.hostname === x.hostname })),
+      tunnels: tunnels.map(x => ({ hostname: x.hostname, usable: x.usable,
+        note: x.usable ? '' : t(x.hostname === x.zone ? 'apexNote' : 'foreignNote') })),
       hasTunnels: tunnels.length > 0,
       sub, subLabel: zone ? t('newSubIn', '.' + zone) : t('newSub'),
       status: t(!status || working || status.busy ? 'busy' : !active ? 'off' : 'on'),
@@ -129,6 +130,11 @@ export default function (ui) {
     connect(label + '.' + zone, true);
   }
   function cancelSub(_, input) { input.value = sub ?? ''; }
+  function remove({ hostname }) {
+    if (working || !hostname) return;
+    ui.dialog({ title: t('remove'), text: t('confirmRemove', hostname), ok: t('remove'), danger: true,
+      on: () => channel('remove', { hostname }) });
+  }
   async function login() {
     const result = await ui.request('POST', '/api/remote/login', {});
     if (!visible || ui.signal.aborted) return;
@@ -220,6 +226,7 @@ export default function (ui) {
       login, refresh, pair, newCode, revoke, savePort, setKey, createSub, cancelSub,
       cancelPort, cancelKey,
       use: ({ hostname }) => connect(hostname, false),
+      remove,
       zone: e => { zone = e.target?.value ?? e.v ?? zone; ui.drawSoon(); },
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
       method: refresh,

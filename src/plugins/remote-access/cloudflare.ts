@@ -1,8 +1,8 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { HttpError, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
-import { credentials, hostname, plan, tunnels, uuid, zones } from './cloudflare-zone.ts';
+import { credentials, hostname, plan, tunnels, unroute, uuid, zones } from './cloudflare-zone.ts';
 
 type Named = { kind: 'named'; id: string; hostname: string; needsDns: boolean };
 type Channel = Named;
@@ -75,6 +75,25 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
       channel.needsDns = false;
     }
     return channel;
+  }
+
+  // Remove a subdomain: its DNS record, and the tunnel itself once nothing else routes to it.
+  async function remove(input: Selection) {
+    const domain = hostname(input.hostname);
+    if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
+    if (running && state.channel?.hostname === domain) throw new HttpError(409, '这个子域正在使用，请先断开隧道');
+    busy = true;
+    try {
+      const { id, cert, shared } = await unroute(dir, domain);
+      if (state.channel?.hostname === domain) { state.channel = undefined; state.enabled = false; persist(); }
+      if (shared || (running && state.channel?.id === id)) return { tunnelDeleted: false };
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
+      await command('删除隧道', cert, ['delete', '-f', id]);
+      const file = credentials(dir, id);
+      if (file) rmSync(file, { force: true });
+      return { tunnelDeleted: true };
+    } finally { busy = false; changed(); }
   }
 
   function launch(channel: Channel, target: string) {
@@ -171,7 +190,7 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     finally { busy = false; error = ''; if (!unload) changed(); }
   }
   return {
-    start, stop, overview, configure,
+    start, stop, overview, configure, remove,
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
     status: () => ({ channel: state.channel, active: !!running, busy, error, port: port() }),
   };

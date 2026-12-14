@@ -34,17 +34,24 @@ async function fixture(t: TestContext) {
   const pem = '-----BEGIN ARGO TUNNEL TOKEN-----\n' + token + '\n-----END ARGO TUNNEL TOKEN-----';
   writeFileSync(join(cf, 'cert.pem'), pem);
   writeFileSync(join(cf, uuid + '.json'), '{}');
-  const api = { dns: uuid + '.cfargotunnel.com', zone: 'test', http: 200, reads: 0 };
+  const api = { dns: uuid + '.cfargotunnel.com', zone: 'test', http: 200, reads: 0, deleted: [] as string[] };
   const original = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
     if (!String(input).startsWith('https://api.cloudflare.com/')) return original(input, init);
     api.reads++;
+    if (init?.method === 'DELETE') {
+      // The only write: a tunnel's own DNS record, by record id.
+      assert.match(String(input), /\/dns_records\/rec-[a-z.]+$/);
+      api.deleted.push(String(input).split('/').pop()!);
+      api.dns = '';
+      return Response.json({ result: {} });
+    }
     assert.equal(init?.method ?? 'GET', 'GET');
     assert.equal(init?.redirect, 'error');
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-only');
     const url = new URL(input);
     const name = url.searchParams.get('name') ?? 'pair.test';
-    const result = !url.pathname.endsWith('/dns_records') ? { name: api.zone } : api.dns ? [{ name, type: 'CNAME', content: api.dns }] : [];
+    const result = !url.pathname.endsWith('/dns_records') ? { name: api.zone } : api.dns ? [{ id: 'rec-' + name, name, type: 'CNAME', content: api.dns }] : [];
     return Response.json({ result }, { status: api.http });
   });
   const bin = testDirectory('cf-');
@@ -54,6 +61,7 @@ const args = process.argv.slice(2);
 fs.appendFileSync('calls', args.join(' ') + '\\n');
 if (args.includes('create')) console.log(JSON.stringify({id: '${uuid}'}));
 else if (args.includes('route')) process.exitCode = fs.existsSync('fail-dns') ? 1 : 0;
+else if (args.includes('delete')) process.exitCode = 0;
 else {
   setInterval(() => {}, 10000);
 }
@@ -428,7 +436,7 @@ test('Cloudflare overview lists authorized zones and local tunnels, and starting
   api.http = 503;
   assert.equal((await overview()).status, 'unavailable');
   api.http = 200;
-  assert.deepEqual(await overview(), { status: 'ready', zones: ['test'], tunnels: [{ hostname: 'pair.test', id: uuid, zone: 'test' }] });
+  assert.deepEqual(await overview(), { status: 'ready', zones: ['test'], tunnels: [{ hostname: 'pair.test', id: uuid, zone: 'test', usable: true }] });
   api.zone = 'pair.test';
   assert.equal((await start('pair.test')).status, 400, 'the zone apex is never taken over');
   api.zone = 'test';
@@ -437,7 +445,7 @@ test('Cloudflare overview lists authorized zones and local tunnels, and starting
   assert.equal((await start('pair.test')).status, 409);
   api.dns = uuid + '.cfargotunnel.com';
   unlinkSync(join(cf, uuid + '.json'));
-  assert.deepEqual((await overview()).tunnels, []);
+  assert.deepEqual((await overview()).tunnels.map((x: { usable: boolean }) => x.usable), [false]);
   assert.equal((await start('pair.test')).status, 409);
   unlinkSync(join(cf, 'cert.pem'));
   assert.equal((await overview()).status, 'login');
@@ -507,4 +515,24 @@ test('a pairing reports the device it created, and an exhausted code reports non
   const second = devices.start(remote);
   for (let n = 0; n < 5; n++) await devices.pair(remote, 'WRONGCOD', 'Phone', async () => true);
   assert.deepEqual(events.at(-1), [second.id, undefined]);
+});
+
+test('removing a subdomain deletes only its record, then the unused tunnel, and never the one in use', integration, async t => {
+  const { api, home, dir, cf } = await fixture(t);
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const remove = () => local.read('/api/remote/remove', 'POST', { hostname: 'pair.test' });
+  assert.equal((await local.read(channel, 'POST', reuse)).status, 200);
+  assert.equal((await remove()).status, 409, 'the connected subdomain stays');
+  assert.deepEqual(api.deleted, []);
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+  const removed = await remove();
+  assert.equal(removed.status, 200, removed.text);
+  assert.deepEqual(removed.json(), { tunnelDeleted: true });
+  assert.deepEqual(api.deleted, ['rec-pair.test']);
+  assert.match(readFileSync(join(dir, 'calls'), 'utf8'), new RegExp('delete -f ' + uuid));
+  assert.equal(existsSync(join(cf, uuid + '.json')), false);
+  assert.equal(JSON.parse(readFileSync(join(dir, 'channel.json'), 'utf8')).channel, undefined);
+  assert.equal((await remove()).status, 404);
 });

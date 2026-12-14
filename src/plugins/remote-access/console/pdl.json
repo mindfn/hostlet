@@ -163,9 +163,10 @@
        "label": "t:remote-access.existing",
        "from": "$.tunnels",
        "row": {
-        "layout": "line",
+        "layout": "two",
         "key": "@hostname",
         "title": "@hostname",
+        "sub": "@note",
         "cols": [
          {
           "control": {
@@ -176,6 +177,20 @@
            },
            "label": "t:remote-access.connect",
            "icon": "link",
+           "iconOnly": true,
+           "disabled": "$.busy",
+           "when": "@usable"
+          }
+         },
+         {
+          "control": {
+           "type": "button",
+           "act": "plugin:remote-access/remove",
+           "args": {
+            "hostname": "@hostname"
+           },
+           "label": "t:remote-access.remove",
+           "icon": "trash",
            "iconOnly": true,
            "disabled": "$.busy"
           }
@@ -450,7 +465,7 @@
    "sep": "、",
    "grantMore": "授权其他域名",
    "newSub": "新建子域",
-   "existing": "已有子域",
+   "existing": "指向隧道的子域",
    "connect": "连接",
    "badSub": "子域名只能用小写字母、数字和连字符，不能以连字符开头或结尾。",
    "pairTitle": "接入新设备",
@@ -462,7 +477,11 @@
    "autoClose": "手机配对成功后，此窗口会自动关闭。",
    "paired": "手机已配对",
    "codeEnded": "配对码已失效",
-   "newSubIn": "新建子域（*{0}）"
+   "newSubIn": "新建子域（*{0}）",
+   "remove": "删除子域",
+   "confirmRemove": "删除 {0} 的 DNS 记录？没有其他子域再用这条隧道时，会一并删除 Cloudflare 上的隧道和本机凭据。",
+   "apexNote": "根域名不能用于接入，建议删除这条记录。",
+   "foreignNote": "本机没有这条隧道的凭据，不能连接。"
   },
   "en": {
    "title": "Remote access",
@@ -526,7 +545,7 @@
    "sep": ", ",
    "grantMore": "Authorize another domain",
    "newSub": "New subdomain",
-   "existing": "Existing subdomains",
+   "existing": "Subdomains routed to tunnels",
    "connect": "Connect",
    "badSub": "Use lowercase letters, digits and hyphens, not starting or ending with a hyphen.",
    "pairTitle": "Pair a new device",
@@ -538,7 +557,11 @@
    "autoClose": "This window closes once the phone is paired.",
    "paired": "Phone paired",
    "codeEnded": "Pairing code ended",
-   "newSubIn": "New subdomain (*{0})"
+   "newSubIn": "New subdomain (*{0})",
+   "remove": "Remove subdomain",
+   "confirmRemove": "Delete the DNS record for {0}? If no other subdomain uses its tunnel, the Cloudflare tunnel and its local credentials are deleted too.",
+   "apexNote": "The domain apex can't be used for access. Removing this record is recommended.",
+   "foreignNote": "This computer has no credentials for this tunnel, so it can't connect."
   }
  }
 }

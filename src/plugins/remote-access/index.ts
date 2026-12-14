@@ -108,6 +108,12 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: args => driver.start(args),
     }));
     ctx.effect(entry.op({
+      name: 'remote.remove', about: '删除一个指向 Cloudflare 隧道的子域：删 DNS 记录；没有别的子域再用这条隧道时一并删除隧道和本机凭据。正在使用的子域不能删。',
+      input: object({ hostname: { type: 'string' } }, ['hostname']),
+      http: ['POST', '/api/remote/remove'], localPage: true, workload: 'external',
+      run: args => driver.remove(args),
+    }));
+    ctx.effect(entry.op({
       name: 'remote.stop', about: '停止托管的 cloudflared 进程并关闭接入，不删除 DNS 和云端隧道。',
       http: ['POST', '/api/remote/stop'], localPage: true,
       run: () => driver.stop(),
