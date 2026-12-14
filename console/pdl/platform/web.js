@@ -79,23 +79,29 @@ platformProvide({
   window: function () { /* 网页里没有窗口控制 */ }
 });
 
-/* Mobile keyboards shrink the visual viewport without necessarily resizing the layout viewport. */
+/* Mobile keyboards shrink the visual viewport (and in iOS standalone PWA also innerHeight); track baseline height per orientation. */
 if (window.visualViewport) {
   const viewport = window.visualViewport;
+  let baseWidth = 0, baseHeight = 0;
   function fitViewport() {
     const style = document.documentElement.style;
     if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches) {
+      baseWidth = baseHeight = 0;
       style.removeProperty('--visual-height');
       style.removeProperty('--visual-top');
       style.removeProperty('--safe-bottom');
       return;
     }
+    const width = Math.round(viewport.width);
+    if (Math.abs(width - baseWidth) > 20) { baseWidth = width; baseHeight = 0; }
+    baseHeight = Math.max(baseHeight, window.innerHeight, viewport.height);
     style.setProperty('--visual-height', viewport.height + 'px');
     style.setProperty('--visual-top', viewport.offsetTop + 'px');
-    if (window.innerHeight - viewport.height > 100) style.setProperty('--safe-bottom', '0px');
+    if (baseHeight - viewport.height > 100) style.setProperty('--safe-bottom', '0px');
     else style.removeProperty('--safe-bottom');
   }
   viewport.addEventListener('resize', fitViewport);
   viewport.addEventListener('scroll', fitViewport);
+  window.addEventListener('resize', fitViewport);
   fitViewport();
 }
