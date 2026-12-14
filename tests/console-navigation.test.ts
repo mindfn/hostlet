@@ -16955,19 +16955,27 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
   assert.equal(snav.run('_blursBeforeTap'), 0, 'link tap and scroll drag do not blur');
   assert.equal(snav.run('_blursAfterTap'), 1, 'clean tap on stream blurs active composer');
 
-  // Behavioral check on web.js: tracks baseline height for iOS standalone PWA keyboards, clears --safe-bottom for focused accessory bars without false-triggering on Safari address bar resizes, skips redundant root style writes, and resets on orientation change.
+  // Behavioral check on web.js: tracks baseline height for iOS standalone PWA keyboards, clears --safe-bottom for focused accessory bars without false-triggering on Safari address bar resizes, reserves 68px clearance when iOS shows an external-keyboard accessory bar without shrinking visualViewport, skips redundant root style writes, and resets on orientation change.
   const wnav = consoleNav(true);
   wnav.run(`
-    const _vpListeners = {}, _winListeners = {};
+    const _vpListeners = {}, _winListeners = {}, _docListeners = {};
     const _props = new Map();
-    let _writes = 0;
+    const _timers = new Map();
+    let _writes = 0, _tid = 1;
     document.activeElement = null;
+    document.addEventListener = (t, fn) => { (_docListeners[t] ||= []).push(fn); };
     document.documentElement = {
       style: {
         setProperty(k, v) { _writes++; _props.set(k, v); },
         removeProperty(k) { _writes++; _props.delete(k); },
       },
     };
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15', maxTouchPoints: 5 },
+    });
+    globalThis.setTimeout = (fn) => { const id = _tid++; _timers.set(id, fn); return id; };
+    globalThis.clearTimeout = (id) => { _timers.delete(id); };
     window.matchMedia = q => ({ matches: q === '(pointer: coarse)' });
     window.innerHeight = 852;
     window.addEventListener = (t, fn) => { (_winListeners[t] ||= []).push(fn); };
@@ -16977,8 +16985,10 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
     };
     globalThis.PLATFORM = {};
     platformProvide = () => {};
-    var _vp = window.visualViewport, _vpL = _vpListeners, _winL = _winListeners, _cssProps = _props;
+    var _vp = window.visualViewport, _vpL = _vpListeners, _winL = _winListeners, _docL = _docListeners, _cssProps = _props;
     var _getWrites = () => _writes;
+    var _flushTimers = () => { const list = Array.from(_timers.entries()); _timers.clear(); list.forEach(([, fn]) => fn()); };
+    var _pendingTimers = () => _timers.size;
   `);
   wnav.load('pdl/platform/web.js');
   assert.equal(wnav.run("_cssProps.get('--visual-height')"), '852px');
@@ -16990,9 +17000,24 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
   // Safari address bar expanding (~80px) without an editable focus does not drop safe-bottom.
   wnav.run("window.innerHeight = 772; _vp.height = 772; _vpL.resize.forEach(fn => fn());");
   assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false, 'address bar shrink without input focus preserves safe-bottom');
-  // Focused textarea with 68px accessory bar (e.g. hardware keyboard) clears safe-bottom.
-  wnav.run("document.activeElement = { tagName: 'TEXTAREA' }; window.innerHeight = 784; _vp.height = 784; _vpL.resize.forEach(fn => fn());");
-  assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '0px', 'focused editable clears safe-bottom on accessory bar');
+  // Restore full height before focus scenarios.
+  wnav.run("window.innerHeight = 852; _vp.height = 852; _vpL.resize.forEach(fn => fn());");
+  // External Bluetooth keyboard on iOS standalone PWA: focusin without viewport shrink reserves 68px after debounce, then clears on focusout.
+  wnav.run("var _ta = { tagName: 'TEXTAREA' }; document.activeElement = _ta; _docL.focusin.forEach(fn => fn({ target: _ta }));");
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false, 'waits past software keyboard animation window before reserving 68px');
+  wnav.run("_flushTimers();");
+  assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '68px', 'reserves 68px clearance for floating iOS accessory bar when viewport stays unshrunk');
+  wnav.run("document.activeElement = null; _docL.focusout.forEach(fn => fn({}));");
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false, 'restores env(safe-area-inset-bottom) immediately on focusout');
+  // Focused textarea where iOS WKWebView DOES shrink visualViewport by 68px: cancels pending 68px fallback and sets 0px (no double-padding).
+  wnav.run("document.activeElement = _ta; _docL.focusin.forEach(fn => fn({ target: _ta }));");
+  wnav.run("window.innerHeight = 784; _vp.height = 784; _vpL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run('_pendingTimers()'), 0, 'viewport shrink cancels pending accessory fallback timer');
+  assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '0px', 'focused editable clears safe-bottom when system shrinks viewport by 68px');
+  // If keyboard collapses back to unshrunk while textarea stays focused, re-schedules 68px accessory clearance.
+  wnav.run("window.innerHeight = 852; _vp.height = 852; _vpL.resize.forEach(fn => fn()); _flushTimers();");
+  assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '68px', 're-reserves 68px if keyboard collapses while editable remains focused');
+  wnav.run("document.activeElement = null; _docL.focusout.forEach(fn => fn({}));");
   // Standalone PWA full software keyboard: both innerHeight and visualViewport.height shrink together (>120px).
   wnav.run("document.activeElement = null; window.innerHeight = 460; _vp.height = 460; _vpL.resize.forEach(fn => fn());");
   assert.equal(wnav.run("_cssProps.get('--visual-height')"), '460px');
@@ -17000,6 +17025,11 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
   // Keyboard closes: restores env(safe-area-inset-bottom).
   wnav.run("window.innerHeight = 852; _vp.height = 852; _vpL.resize.forEach(fn => fn());");
   assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
+  // Non-Apple touch device (Android): focus without viewport shrink does not reserve iOS 68px accessory bar.
+  wnav.run("Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Mozilla/5.0 (Linux; Android 15) Chrome/134.0', maxTouchPoints: 5 } });");
+  wnav.run("document.activeElement = _ta; _docL.focusin.forEach(fn => fn({ target: _ta })); _flushTimers();");
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false, 'non-iOS touch device does not add iOS accessory clearance');
+  wnav.run("document.activeElement = null; _docL.focusout.forEach(fn => fn({}));");
   // Rotate to landscape: width changes >20px, resets baseline so landscape height is not misread as an open keyboard.
   wnav.run("_vp.width = 852; window.innerHeight = 393; _vp.height = 393; _vpL.resize.forEach(fn => fn());");
   assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
