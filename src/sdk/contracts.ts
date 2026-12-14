@@ -414,8 +414,8 @@ export interface MemberHealthIssue extends MemberHealthReference {
 declare module '../runtime/runtime.ts' {
   interface Services {
     memberHealth: {
-      issue(topicId: string, replyId: string, turnId: string, viewerId: string): MemberHealthIssue | undefined;
-      memberIssue(memberId: string, viewerId: string): MemberHealthIssue | undefined;
+      /** Pending actionable failures visible to the viewer, newest first. `state`/`since` follow the most recent one. */
+      status(memberId: string, viewerId: string): { state: 'ok' | 'account' | 'provider'; since?: number; failures: MemberHealthIssue[] };
     };
   }
   interface Events {

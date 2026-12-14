@@ -318,8 +318,8 @@ export function planProgress(
       if (!on || on === OWNER_ID || !recipient?.enabled || !members.acceptsDelivery(on)) return { alert };
       const place = reminderPlace(runtime, plan, on);
       if (!place) return { alert };
-      const issue = health?.memberIssue(on, viewerId);
-      if (issue && (workedAt === undefined || issue.failedAt > workedAt)) return { alert };
+      const sinceFailure = health?.status(on, viewerId).since;
+      if (sinceFailure !== undefined && (workedAt === undefined || sinceFailure > workedAt)) return { alert };
       const escalateAt = since + day;
       const ownerReminder = escalateAt <= now ? { alert } : { nextAt: escalateAt };
       if (reminderAttempt && (workSince === undefined || workSince <= reminderAttempt.at)) {
@@ -435,7 +435,7 @@ export function planProgress(
           return { signals: { ...signals, activity: { kind: 'recovering', reason: 'recovery' } } };
         }
         if (facts.retries.some((retry) => retry.turnId === turn.id)) return advancing('retry');
-        const issue = health?.issue(topic.id, turn.replyId, turn.id, viewerId);
+        const issue = health?.status(found.memberId, viewerId).failures.find((one) => one.topicId === topic.id && one.replyId === turn.replyId && one.turnId === turn.id);
         if (issue) {
           const { signals: state } = blocked('failure', issue.reason ?? undefined);
           return { signals: state };
@@ -452,7 +452,7 @@ export function planProgress(
     const registrar = plan.trail.findLast(({ what }) => what === 'started')?.by;
     const unstarted = (!worked || worked.turn.startedAt < since && worked.memberId === registrar) && !waiting?.named;
     const inferred = !unstarted && waiting;
-    const memberIssue = !inferred && assignee ? health?.memberIssue(assignee, viewerId) : undefined;
+    const memberIssue = !inferred && assignee ? health?.status(assignee, viewerId).failures[0] : undefined;
     const blockedByMember = memberIssue && (!worked || worked.turn.endedAt === null || worked.turn.endedAt < memberIssue.failedAt)
       ? memberIssue : undefined;
     const queued = !blockedByMember || unreadAt > blockedByMember.failedAt ? pending(unreadAt) : undefined;

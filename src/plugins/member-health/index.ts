@@ -289,17 +289,15 @@ export default function memberHealthPlugin(home: Home): Plugin {
       }
 
       ctx.provide('memberHealth', {
-        issue(topicId, replyId, turnId, viewerId) {
-          const ref = pending.get(replyId);
-          if (ref?.topicId === topicId && ref.turnId === turnId) return actionable(ref, viewerId)?.issue;
-        },
-        memberIssue(memberId, viewerId) {
-          let latest: Issue | undefined;
+        status(memberId, viewerId) {
+          const failures: Issue[] = [];
           for (const ref of refsOf(memberId)) {
             const issue = actionable(ref, viewerId)?.issue;
-            if (issue && (!latest || issue.failedAt > latest.failedAt)) latest = issue;
+            if (issue) failures.push(issue);
           }
-          return latest;
+          failures.sort((a, b) => b.failedAt - a.failedAt);
+          const latest = failures[0];
+          return latest ? { state: latest.failure, since: latest.failedAt, failures } : { state: 'ok' as const, failures };
         },
       });
       ctx.effect(entry.group('member_health', '处理成员的账号和服务商异常'));
