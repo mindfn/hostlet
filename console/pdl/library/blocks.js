@@ -786,9 +786,9 @@ function pvListBody(b, sc, root) {
     const cls = 'group lr-list' + (pv(b.scroll, sc, root) ? ' vw-scroll scroll' : ''), gid = pv(b.id, sc, root);
     if (!gs.length) return '<div class="' + cls + '">' + emptyState({ html: pvText(b.empty, sc, root) }) + '</div>';
     /* acts：组标题的悬停操作（和行的悬停操作同一套），按组的数据求值；没写 title / count 时沿用组自己的 */
-    const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; const acts = (t.acts || []).filter(function (a) { return pvOk(a.when, g, r); }).map(function (a) { return { label: pvText(a.label, g, r), icon: a.icon, act: a.act, args: pvArgsObj(a.args, g, r) }; }); return { title: t.title != null ? pv(t.title, g, r) : g.title, count: t.count != null ? pv(t.count, g, r) : g.count, act: t.act != null ? pv(t.act, g, r) : g.act, args: t.args != null ? pvArgsObj(t.args, g, r) : g.args, more: m, acts: acts, cur: g.cur, who: g.who, meta: g.meta, items: g.items }; };
+    const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; const acts = (t.acts || []).filter(function (a) { return pvOk(a.when, g, r); }).map(function (a) { return { label: pvText(a.label, g, r), icon: a.icon, act: a.act, args: pvArgsObj(a.args, g, r) }; }); return { title: t.title != null ? pv(t.title, g, r) : g.title, count: t.count != null ? pv(t.count, g, r) : g.count, act: t.act != null ? pv(t.act, g, r) : g.act, args: t.args != null ? pvArgsObj(t.args, g, r) : g.args, more: m, acts: acts, who: g.who, meta: g.meta, items: g.items }; };
     /* 带悬停操作的组标题可以用键盘聚焦，聚焦后下一次 Tab 就到操作（和行一样） */
-    const headAttrs = function (g) { return (g.cur ? ' aria-current="true"' : '') + (g.acts && g.acts.length ? ' tabindex="0"' : ''); };
+    const headAttrs = function (g) { return g.acts && g.acts.length ? ' tabindex="0"' : ''; };
     const headActs = function (g) {
       const more = g.more ? btn(g.more.label, { sm: true, act: g.more.act, data: argAttrs(g.more.args) }) : '';
       const acts = (g.acts || []).map(function (a) { return lrAct({ label: a.label, icon: a.icon, act: a.act, data: argAttrs(a.args) }); }).join('');

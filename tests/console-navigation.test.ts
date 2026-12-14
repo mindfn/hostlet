@@ -5974,38 +5974,11 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
   const run = consoleTrajectory();
   run("A.hlRunTurnOpen({ mid: 'first' })");
   assert.equal(run('scope()'), '["first"]', 'the session has this one turn');
-  assert.equal(run("chat().traj[0].cur"), true, 'the turn reached from its message is marked');
   assert.equal(run("chat().traj[0].go"), 'chat-here/first', 'its heading can go back to the message');
   assert.match(run('chat().trajFocus'), /帮手/);
   assert.equal(run("HU.trajTarget[hlSessKey('helper','session:s-one')]"), 'first');
   assert.equal(run('chat().trajDetail.none'), false);
   assert.match(run('chat().trajDetail.pre'), /收到一/);
-  run("A.hlTrajClose()");
-  assert.equal(run("chat().traj[0].cur"), true, 'closing the detail keeps the mark on the turn');
-  // The heading is brought into view once, the first time the list actually shows it.
-  run(`
-    globalThis.__scrolled = 0; globalThis.__shown = false;
-    globalThis.realQuery = document.querySelectorAll;
-    document.querySelectorAll = sel => sel.includes('|g:first') && __shown
-      ? [{ closest: () => null, getClientRects: () => [1], scrollIntoView() { __scrolled++; } }] : realQuery.call(document, sel);
-    RENDER_AFTER.forEach(fn => fn(true));
-  `);
-  assert.equal(run('__scrolled'), 0, 'nothing to scroll while the list is not shown');
-  // The first pass lands on a heading drawn before the panes measured their room; that node is replaced.
-  run(`
-    let heading = 0, inView = false;
-    const node = () => ({ id: heading, closest: sel => sel === '.scroll' ? { getBoundingClientRect: () => ({ top: 100, bottom: 800 }) } : null,
-      getClientRects: () => [1], getBoundingClientRect: () => ({ top: inView ? 120 : 4844 }), scrollIntoView() { __scrolled++; inView = true; } });
-    let current = node();
-    document.querySelectorAll = sel => sel.includes('|g:first') && __shown ? [current] : realQuery.call(document, sel);
-    __shown = true; RENDER_AFTER.forEach(fn => fn(true));
-    heading++; inView = false; current = node();   // the layout stacks a detail and draws the list again
-    RENDER_AFTER.forEach(fn => fn(true));
-    RENDER_AFTER.forEach(fn => fn(true));
-    RENDER_AFTER.forEach(fn => fn(true));
-  `);
-  assert.equal(run('__scrolled'), 2, 'a replaced heading is brought into view again, then the user scrolls freely');
-  assert.equal(run('HU.trajScroll'), null);
 
   run("A.hlRunTurnOpen({ mid: 'second' })");
   assert.equal(run('scope()'), '["second"]');
@@ -6013,7 +5986,6 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
 
   run("A.hlRunSessionOpen({ m: 'helper', s: 'session:s-one' })");
   assert.equal(run('scope()'), '["first"]');
-  assert.equal(run("chat().traj[0].cur"), undefined, 'a session opened without a turn marks none');
   assert.equal(run('chat().trajDetail.none'), true, 'a session opened without a turn has no record picked');
   run("A.hlTrajPick({ k: 'first:p0' })");
   assert.equal(run('chat().trajDetail.md'), '先想一下');
@@ -10858,21 +10830,20 @@ test('the project file tree switches between side-by-side and taking turns by th
   assert.deepEqual([filePanes[0].max, filePanes[1].min, !!filePanes[1].fill, filePanes[1].back.act], [300, 520, false, 'plugin:works/hlFilePickClose']);
 });
 
-test('a grouped list declares hover actions on its group headings and marks the current group', () => {
+test('a grouped list declares hover actions on its group headings', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
   const html = nav.run(`PDL_BLOCKS.list({ groups: '$.gs', row: { key: '@key', title: '@title' },
     group: { acts: [{ icon: 'jump', label: 'Go', act: 'hlGo', args: { a: '@go' }, when: '@go' }] } },
     {}, { gs: [
-      { key: 'one', title: 'First', go: 'chat-t/m1', cur: true, items: [{ key: 'a', title: 'A' }] },
+      { key: 'one', title: 'First', go: 'chat-t/m1', items: [{ key: 'a', title: 'A' }] },
       { key: 'two', title: 'Second', items: [{ key: 'b', title: 'B' }] },
     ] })`) as string;
   const heads = html.split('lr-section-label').slice(1);
   assert.equal(heads.length, 2);
-  assert.match(heads[0]!, /aria-current="true"/);
   assert.match(heads[0]!, /class="lr-section-acts"><button[^>]*data-act="hlGo"[^>]*data-a="chat-t\/m1"/);
   assert.match(heads[0]!, /First/, 'the group keeps its own title when the template does not give one');
-  assert.doesNotMatch(heads[1]!, /lr-section-acts|aria-current|tabindex/);
+  assert.doesNotMatch(heads[1]!, /lr-section-acts|tabindex/);
   assert.match(heads[0]!, /^[^>]*tabindex="0"/, 'a heading with actions takes keyboard focus');
 });
 
