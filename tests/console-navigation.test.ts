@@ -5920,6 +5920,19 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
   assert.equal(run("HU.trajTarget[hlSessKey('helper','session:s-one')]"), 'first');
   assert.equal(run('chat().trajDetail.none'), false);
   assert.match(run('chat().trajDetail.pre'), /收到一/);
+  run("A.hlTrajClose()");
+  assert.equal(run("chat().traj[0].cur"), true, 'closing the detail keeps the mark on the turn');
+  // The heading is brought into view once, the first time the list actually shows it.
+  run(`
+    globalThis.__scrolled = 0; globalThis.__shown = false;
+    const realQuery = document.querySelectorAll;
+    document.querySelectorAll = sel => sel.includes('|g:first') && __shown
+      ? [{ closest: () => null, getClientRects: () => [1], scrollIntoView() { __scrolled++; } }] : realQuery.call(document, sel);
+    RENDER_AFTER.forEach(fn => fn(true));
+  `);
+  assert.equal(run('__scrolled'), 0, 'nothing to scroll while the list is not shown');
+  run('__shown = true; RENDER_AFTER.forEach(fn => fn(true)); RENDER_AFTER.forEach(fn => fn(true));');
+  assert.equal(run('__scrolled'), 1, 'scrolled once, then the user scrolls freely');
 
   run("A.hlRunTurnOpen({ mid: 'second' })");
   assert.equal(run('scope()'), '["second"]');
@@ -5927,6 +5940,7 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
 
   run("A.hlRunSessionOpen({ m: 'helper', s: 'session:s-one' })");
   assert.equal(run('scope()'), '["first"]');
+  assert.equal(run("chat().traj[0].cur"), undefined, 'a session opened without a turn marks none');
   assert.equal(run('chat().trajDetail.none'), true, 'a session opened without a turn has no record picked');
   run("A.hlTrajPick({ k: 'first:p0' })");
   assert.equal(run('chat().trajDetail.md'), '先想一下');
@@ -10785,7 +10799,8 @@ test('a grouped list declares hover actions on its group headings and marks the 
   assert.match(heads[0]!, /aria-current="true"/);
   assert.match(heads[0]!, /class="lr-section-acts"><button[^>]*data-act="hlGo"[^>]*data-a="chat-t\/m1"/);
   assert.match(heads[0]!, /First/, 'the group keeps its own title when the template does not give one');
-  assert.doesNotMatch(heads[1]!, /lr-section-acts|aria-current/);
+  assert.doesNotMatch(heads[1]!, /lr-section-acts|aria-current|tabindex/);
+  assert.match(heads[0]!, /^[^>]*tabindex="0"/, 'a heading with actions takes keyboard focus');
 });
 
 test('the panes block works out columns from the components and stacks a trail when the room runs out', () => {

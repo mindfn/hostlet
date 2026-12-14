@@ -601,7 +601,6 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
   if (!key && locateTurn) {
     const target = shown.find(function (g) { return g.id === locateTurn; });
     if (target && target.items.length) key = target.items[0].key;
-    if (target) target.cur = true;   // The turn reached from a message is marked where it starts.
   }
   let of = null, pick = null;
   if (key) {
@@ -649,6 +648,18 @@ onRender(function () {
     const turn = topic.turns[message?.turnId || mid];
     if (turn?.inputPreview && rowOpen('hl-retry-trace-' + mid, mid + ':in')) hlTurnInputRead(topic, turn);
   }
+});
+/* Bring the marked turn's heading into view the first time the list shows it, then leave the scrolling to the user. */
+onRender(function () {
+  const want = HU.trajScroll;
+  if (!want) return;
+  if (HU.runSessionKey !== want.key) { HU.trajScroll = null; return; }
+  const head = Array.prototype.find.call(document.querySelectorAll('[data-uk$="' + ('|g:' + want.tid).replace(/["\\]/g, '\\$&') + '"]'), function (el) {
+    return !el.closest('.layer-covered') && el.getClientRects().length;
+  });
+  if (!head) return;
+  HU.trajScroll = null;
+  head.scrollIntoView({ block: 'start' });
 });
 A.hlTrajClose = function (d) {
   const key = hlTrajMid(d), of = hlTrajPickOf();
@@ -701,7 +712,10 @@ function hlSessModel(key) {
   if (pick && traj.detail.none) hlTrajPickOf()[key] = '';
   // Keep the selection while the selected turn is still known; its steps may not have arrived yet.
   if (target && !traj.groups.some(function (g) { return g.id === target; }) && !hlTurnRecords(t)[target]) HU.trajTarget[key] = '';
-  return { trajMid: key, traj: traj.groups, trajFocus: info.title, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty') };
+  /* The turn reached from a message stays marked apart from the record picked in it: closing the detail keeps the mark. */
+  const mark = HU.trajMark?.[key] || '';
+  const groups = mark ? traj.groups.map(function (g) { return g.id === mark ? Object.assign({}, g, { cur: true }) : g; }) : traj.groups;
+  return { trajMid: key, traj: groups, trajFocus: info.title, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty') };
 }
 /* The combined projection for tests and tools: a session tab, or the legacy per-turn view. */
 VM.hlTraj = function () {
@@ -746,6 +760,7 @@ A.hlRunSessionOpen = function (d) {
   HU.runSessionKey = key; HU.runSessionTopic = HL.topic.id;
   HU.trajFocus = key; HU.trajPick = '';
   if (HU.trajTarget) HU.trajTarget[key] = '';
+  if (HU.trajMark) HU.trajMark[key] = '';
   hlTrajPickOf()[key] = '';
   hlTraceRead(HL.topic, key);
   hlRunShow();
@@ -773,6 +788,8 @@ A.hlRunTurnOpen = async function (d) {
   HU.runSessionKey = key; HU.runSessionTopic = t.id;
   HU.trajFocus = key; HU.trajPick = '';
   (HU.trajTarget || (HU.trajTarget = {}))[key] = tid;
+  (HU.trajMark || (HU.trajMark = {}))[key] = tid;
+  HU.trajScroll = { key: key, tid: tid };   // Brought into view once, when the list first shows it.
   hlTrajPickOf()[key] = '';
   hlTraceRead(t, key);
   hlRunShow();
@@ -6221,7 +6238,7 @@ function hlTopicVisitReset() {
   hlVisitTopic = t.id;
   HU.runSessionKey = ''; HU.runSessionTopic = '';
   VIEW_ENTRIES.forEach(function (view) { if (view.temporary) VIEW_ENTRIES.delete(view.id); });
-  HU.trajFocus = ''; HU.trajPick = ''; HU.trajPickOf = {}; HU.trajTarget = {};
+  HU.trajFocus = ''; HU.trajPick = ''; HU.trajPickOf = {}; HU.trajTarget = {}; HU.trajMark = {}; HU.trajScroll = null;
   hlResourceProvider()?.resetTopic?.(t.id);
   return t;
 }

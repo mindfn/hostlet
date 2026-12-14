@@ -787,6 +787,8 @@ function pvListBody(b, sc, root) {
     if (!gs.length) return '<div class="' + cls + '">' + emptyState({ html: pvText(b.empty, sc, root) }) + '</div>';
     /* acts：组标题的悬停操作（和行的悬停操作同一套），按组的数据求值；没写 title / count 时沿用组自己的 */
     const gh = function (g, r) { const t = b.group; if (!t) return g; const m = t.more && pvOk(t.more.when, g, r) ? { label: pv(t.more.label, g, r), act: t.more.act, args: pvArgsObj(t.more.args, g, r) } : null; const acts = (t.acts || []).filter(function (a) { return pvOk(a.when, g, r); }).map(function (a) { return { label: pvText(a.label, g, r), icon: a.icon, act: a.act, args: pvArgsObj(a.args, g, r) }; }); return { title: t.title != null ? pv(t.title, g, r) : g.title, count: t.count != null ? pv(t.count, g, r) : g.count, act: t.act != null ? pv(t.act, g, r) : g.act, args: t.args != null ? pvArgsObj(t.args, g, r) : g.args, more: m, acts: acts, cur: g.cur, who: g.who, meta: g.meta, items: g.items }; };
+    /* 带悬停操作的组标题可以用键盘聚焦，聚焦后下一次 Tab 就到操作（和行一样） */
+    const headAttrs = function (g) { return (g.cur ? ' aria-current="true"' : '') + (g.acts && g.acts.length ? ' tabindex="0"' : ''); };
     const headActs = function (g) {
       const more = g.more ? btn(g.more.label, { sm: true, act: g.more.act, data: argAttrs(g.more.args) }) : '';
       const acts = (g.acts || []).map(function (a) { return lrAct({ label: a.label, icon: a.icon, act: a.act, data: argAttrs(a.args) }); }).join('');
@@ -797,10 +799,10 @@ function pvListBody(b, sc, root) {
       if (g.who) {
         const w = whoInfo(g.who), col = w.color || 'var(--identity-fallback)';
         const labelHtml = '<span class="lr-who-g">' + whoAva(g.who, { size: 'xs', tip: false }) + '<b class="lr-who-n">' + h(w.name) + '</b>' + (g.meta ? '<span class="lr-who-m">· ' + h(g.meta) + '</span>' : '') + '</span>';
-        return lrSection(g.title || w.name, headActs(g), { html: labelHtml, attrs: ' style="--c:' + h(col) + '"' + (g.cur ? ' aria-current="true"' : ''), count: g.count != null ? g.count : g.items.length });
+        return lrSection(g.title || w.name, headActs(g), { html: labelHtml, attrs: ' style="--c:' + h(col) + '"' + headAttrs(g), count: g.count != null ? g.count : g.items.length });
       }
       if (g.title) {
-        return lrSection(g.title, headActs(g), { html: g.act ? btn(g.title, { link: true, act: g.act, data: argAttrs(g.args) }) : null, count: g.count != null ? g.count : g.items.length, attrs: g.cur ? ' aria-current="true"' : '' });
+        return lrSection(g.title, headActs(g), { html: g.act ? btn(g.title, { link: true, act: g.act, data: argAttrs(g.args) }) : null, count: g.count != null ? g.count : g.items.length, attrs: headAttrs(g) });
       }
       return '';
     };

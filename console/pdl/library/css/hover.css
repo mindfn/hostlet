@@ -11,14 +11,14 @@
 .workspace-group-heading:hover .workspace-group-hover, .workspace-group-heading:focus-within .workspace-group-hover,
 .stream-message:hover .stream-message-actions, .stream-message:focus-within .stream-message-actions, .stream-message.tap-on .stream-message-actions,
 .nav-row:hover .nav-pin, .nav-pin:focus-visible, .nav-pin[aria-pressed="true"],
-.lr-section-label:hover > .lr-section-acts, .lr-section-acts:focus-within,
+.lr-section-label:hover > .lr-section-acts, .lr-section-label:focus-visible > .lr-section-acts, .lr-section-acts:focus-within,
 .lr-head:hover > .lr-aside > .lr-acts, .lr-head:focus-visible > .lr-aside > .lr-acts, .lr-aside > .lr-acts:focus-within, .lr-aside > .lr-acts:has([aria-busy="true"]), .lr.tap-on > .lr-head > .lr-aside > .lr-acts,
 .lr-head:hover > .lr-end > .lr-acts, .lr-head:focus-visible > .lr-end > .lr-acts, .lr-head > .lr-end > .lr-acts:has(:focus-visible), .lr-head > .lr-end > .lr-acts:has([aria-busy="true"]), .lr.tap-on > .lr-head > .lr-end > .lr-acts {
   visibility: visible; opacity: 1;
   transition: opacity var(--dur-fast) ease var(--reveal-delay), visibility 0s linear var(--reveal-delay), color var(--dur-fast), background var(--dur-fast);
 }
-/* 键盘聚焦行后，下一次 Tab 就能到达行操作。 */
-.lr-head:focus-visible > :is(.lr-aside, .lr-end) > .lr-acts, .lr-head > :is(.lr-aside, .lr-end) > .lr-acts:has(:focus-visible) { transition-delay: 0s; }
+/* 键盘聚焦行（或带操作的组标题）后，下一次 Tab 就能到达它的操作。 */
+.lr-head:focus-visible > :is(.lr-aside, .lr-end) > .lr-acts, .lr-head > :is(.lr-aside, .lr-end) > .lr-acts:has(:focus-visible), .lr-section-label:focus-visible > .lr-section-acts, .lr-section-acts:focus-within { transition-delay: 0s; }
 /* Touch keeps the focused row's actions visible through redraws. Tree actions are available before a tap opens another pane. */
 @media (hover: none) {
   .lr[data-layout="tree"] > .lr-head > .lr-end > .lr-acts,
