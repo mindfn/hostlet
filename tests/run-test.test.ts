@@ -30,6 +30,7 @@ function makeDir(prefix = 'run-test-') {
 function cleanEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env.CI;
+  delete env.NODE_TEST_CONTEXT;
   delete env.HOSTLET_DEV_SLOT_SKIP;
   delete env.HOSTLET_DEV_PLUGIN;
   delete env.HOSTLET_HOME;
@@ -139,18 +140,35 @@ test('run-test.mjs imports installed dev-slot.mjs in-process and propagates argu
   }
 });
 
-test('run-test.mjs bypasses dev-slot.mjs under CI=1, HOSTLET_DEV_SLOT_SKIP=1, or missing plugin and runs tests directly', async () => {
+test('run-test.mjs bypasses dev-slot.mjs under CI=1, HOSTLET_DEV_SLOT_SKIP=1, or missing plugin and verifies execution, order, and failure propagation', async () => {
   const dir = makeDir();
   try {
     const fixtureRepo = join(dir, 'repo');
     mkdirSync(join(fixtureRepo, 'tests'), { recursive: true });
+    const runLog = join(dir, 'exec.log');
     writeFileSync(
       join(fixtureRepo, 'tests', 'sample.test.ts'),
-      "import { test } from 'node:test'; test('sample', () => {});\n",
+      `
+        import assert from 'node:assert/strict';
+        import { appendFileSync } from 'node:fs';
+        import { test } from 'node:test';
+        test('sample', () => {
+          appendFileSync(${JSON.stringify(runLog)}, 'host:' + (process.env.CASE_TAG || '') + '\\n');
+          if (process.env.FAIL_HOST === '1') assert.fail('forced host failure');
+        });
+      `,
     );
     writeFileSync(
       join(fixtureRepo, 'tests', 'sdk.test.ts'),
-      "import { test } from 'node:test'; test('sdk', () => {});\n",
+      `
+        import assert from 'node:assert/strict';
+        import { appendFileSync } from 'node:fs';
+        import { test } from 'node:test';
+        test('sdk', () => {
+          appendFileSync(${JSON.stringify(runLog)}, 'sdk:' + (process.env.CASE_TAG || '') + '\\n');
+          if (process.env.FAIL_SDK === '1') assert.fail('forced sdk failure');
+        });
+      `,
     );
 
     const poisonPlugin = join(dir, 'poison-plugin');
@@ -160,16 +178,56 @@ test('run-test.mjs bypasses dev-slot.mjs under CI=1, HOSTLET_DEV_SLOT_SKIP=1, or
       'export async function runWithSlot() { throw new Error("slot must not be invoked when bypassed"); }\n',
     );
 
-    const ciRes = await runProcess(process.execPath, [runTestScript, 'all'], fixtureRepo, cleanEnv({ CI: 'true', HOSTLET_DEV_PLUGIN: poisonPlugin }));
+    // 1. CI=true: executes host then sdk in order.
+    const ciRes = await runProcess(process.execPath, [runTestScript, 'all'], fixtureRepo, cleanEnv({
+      CI: 'true',
+      HOSTLET_DEV_PLUGIN: poisonPlugin,
+      CASE_TAG: 'ci',
+    }));
     assert.equal(ciRes.code, 0, ciRes.stderr);
 
-    const skipRes = await runProcess(process.execPath, [runTestScript, 'host'], fixtureRepo, cleanEnv({ HOSTLET_DEV_SLOT_SKIP: '1', HOSTLET_DEV_PLUGIN: poisonPlugin }));
+    // 2. HOSTLET_DEV_SLOT_SKIP=1: host mode executes only host.
+    const skipRes = await runProcess(process.execPath, [runTestScript, 'host'], fixtureRepo, cleanEnv({
+      HOSTLET_DEV_SLOT_SKIP: '1',
+      HOSTLET_DEV_PLUGIN: poisonPlugin,
+      CASE_TAG: 'skip',
+    }));
     assert.equal(skipRes.code, 0, skipRes.stderr);
 
+    // 3. Missing plugin: executes host then sdk in order.
     const emptyHome = join(dir, 'empty-home');
     mkdirSync(emptyHome);
-    const noPluginRes = await runProcess(process.execPath, [runTestScript, 'all'], fixtureRepo, cleanEnv({ HOSTLET_HOME: emptyHome }));
+    const noPluginRes = await runProcess(process.execPath, [runTestScript, 'all'], fixtureRepo, cleanEnv({
+      HOSTLET_HOME: emptyHome,
+      CASE_TAG: 'noplugin',
+    }));
     assert.equal(noPluginRes.code, 0, noPluginRes.stderr);
+
+    assert.deepEqual(
+      readFileSync(runLog, 'utf8').trim().split('\n'),
+      ['host:ci', 'sdk:ci', 'host:skip', 'host:noplugin', 'sdk:noplugin'],
+    );
+
+    // 4. Host failure must propagate non-zero exit and short-circuit sdk in all mode.
+    const hostFailRes = await runProcess(process.execPath, [runTestScript, 'all'], fixtureRepo, cleanEnv({
+      CI: 'true',
+      HOSTLET_DEV_PLUGIN: poisonPlugin,
+      CASE_TAG: 'hostfail',
+      FAIL_HOST: '1',
+    }));
+    assert.notEqual(hostFailRes.code, 0, 'host failure must propagate non-zero exit code');
+    assert.equal(readFileSync(runLog, 'utf8').includes('host:hostfail'), true);
+    assert.equal(readFileSync(runLog, 'utf8').includes('sdk:hostfail'), false, 'sdk must not run after host failure');
+
+    // 5. SDK failure must propagate non-zero exit after host runs.
+    const sdkFailRes = await runProcess(process.execPath, [runTestScript, 'all'], fixtureRepo, cleanEnv({
+      HOSTLET_HOME: emptyHome,
+      CASE_TAG: 'sdkfail',
+      FAIL_SDK: '1',
+    }));
+    assert.notEqual(sdkFailRes.code, 0, 'sdk failure must propagate non-zero exit code');
+    assert.equal(readFileSync(runLog, 'utf8').includes('host:sdkfail'), true);
+    assert.equal(readFileSync(runLog, 'utf8').includes('sdk:sdkfail'), true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
