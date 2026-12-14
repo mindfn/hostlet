@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { statSync, existsSync, mkdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs';
+import { statSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, unlinkSync } from 'node:fs';
 import { request, type IncomingMessage } from 'node:http';
 import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
@@ -604,15 +604,19 @@ test('an SSH command line is split into plain arguments and refuses shell syntax
 
 test('a blank server is deployed through the SSH command, then forwarded to the gateway and undeployed', integration, async t => {
   const { home, bin, dir } = await fixture(t);
-  const log = join(dir, 'ssh-calls');
+  // Control files and the call log live outside the plugin directory, which this test removes.
+  const ctl = testDirectory('ssh-ctl-');
+  const log = join(ctl, 'calls');
   writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (!fs.existsSync(process.cwd())) process.exit(97);
 if (args[0] === '-G') console.log('user root\\nhostname 203.0.113.9\\nport 22');
 else if (args.includes('-R')) setInterval(() => {}, 10000);
 else if (args.at(-1).includes('base64')) {
-  if (fs.existsSync(${JSON.stringify(join(dir, 'busy'))})) { console.log('HOSTLET_ERROR ports'); process.exitCode = 12; }
+  if (fs.existsSync(${JSON.stringify(join(ctl, 'slow'))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1500);
+  if (fs.existsSync(${JSON.stringify(join(ctl, 'busy'))})) { console.log('HOSTLET_ERROR ports'); process.exitCode = 12; }
   else console.log('HOSTLET_STEP install\\nHOSTLET_STEP certificate\\nHOSTLET_OK');
 }
 `, { mode: 0o755 });
@@ -629,12 +633,18 @@ else if (args.at(-1).includes('base64')) {
     return status();
   };
   assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box; id' })).status, 400);
-  writeFileSync(join(dir, 'busy'), '');
+  // A fresh install has no plugin data directory yet, and ssh runs there.
+  rmSync(dir, { recursive: true, force: true });
+  writeFileSync(join(ctl, 'busy'), '');
   assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
   assert.match((await settled()).deploying.error, /80 或 443/);
-  unlinkSync(join(dir, 'busy'));
+  unlinkSync(join(ctl, 'busy'));
+  writeFileSync(join(ctl, 'slow'), '');
   assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  assert.equal((await local.read(channel, 'POST', { kind: 'server' })).status, 409, 'no start while deploying');
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 409, 'one deployment at a time');
   const ready = await settled();
+  unlinkSync(join(ctl, 'slow'));
   assert.match(ready.server.hostname, /^h-[0-9a-f]{6}\.203-0-113-9\.sslip\.io$/);
   const remote = (await local.read(channel, 'POST', { kind: 'server' }));
   assert.equal(remote.status, 200, remote.text);
@@ -651,6 +661,18 @@ else if (args.at(-1).includes('base64')) {
   assert.equal((await local.read(stop, 'POST', {})).status, 200);
   assert.equal((await local.read('/api/remote/server', 'DELETE')).status, 200);
   assert.equal((await status()).server, undefined);
+});
+
+test('the server scripts are valid POSIX shell and check the certificate locally with a non-interactive apt', async () => {
+  const source = readFileSync('src/plugins/remote-access/server.ts', 'utf8');
+  for (const name of ['DEPLOY', 'UNDEPLOY']) {
+    const script = new RegExp('const ' + name + ' = String\\.raw`([\\s\\S]*?)`;').exec(source)?.[1];
+    assert.ok(script, name);
+    execFileSync('sh', ['-n'], { input: script });
+  }
+  assert.match(source, /--resolve "\$host:443:127\.0\.0\.1"/);
+  assert.match(source, /\$SUDO env DEBIAN_FRONTEND=noninteractive apt-get/);
+  assert.ok(source.indexOf('ERROR ports') < source.indexOf('STEP install'), 'ports are checked before installing');
 });
 
 test('a LAN channel serves plain HTTP on a local address and pairs without a Secure cookie', integration, async t => {

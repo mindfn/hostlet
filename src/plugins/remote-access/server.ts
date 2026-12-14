@@ -72,13 +72,14 @@ if [ -n "$others" ]; then say "ERROR ports"; echo "$others"; exit 12; fi
 if ! command -v caddy >/dev/null 2>&1; then
   say "STEP install"
   if command -v apt-get >/dev/null 2>&1; then
-    export DEBIAN_FRONTEND=noninteractive
-    $SUDO apt-get update -qq >/dev/null
-    $SUDO apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null
+    # sudo resets the environment, so pass the variable through env.
+    apt() { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get "$@"; }
+    apt update -qq >/dev/null
+    apt install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null
     curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | $SUDO gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
     curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt | $SUDO tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
-    $SUDO apt-get update -qq >/dev/null
-    $SUDO apt-get install -y -qq caddy >/dev/null
+    apt update -qq >/dev/null
+    apt install -y -qq caddy >/dev/null
   elif command -v dnf >/dev/null 2>&1; then
     $SUDO dnf install -y -q 'dnf-command(copr)' >/dev/null && $SUDO dnf copr enable -y @caddy/caddy >/dev/null && $SUDO dnf install -y -q caddy >/dev/null
   elif command -v apk >/dev/null 2>&1; then
@@ -101,7 +102,8 @@ else say "ERROR service"; exit 14; fi
 say "STEP certificate"
 i=0
 while [ $i -lt 45 ]; do
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "https://$host/" || true)
+  # Ask Caddy on this machine directly: many cloud networks cannot reach their own public address (no hairpin NAT).
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve "$host:443:127.0.0.1" "https://$host/" || true)
   [ "$code" != 000 ] && { say OK; exit 0; }
   i=$((i + 1)); sleep 2
 done

@@ -140,7 +140,8 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       // Nothing to run: the gateway itself listens on the LAN address.
       const idle: Running = { stop: async () => {}, exited: new Promise(() => {}) };
       running = idle;
-      gateway.publish('http://' + channel.address + ':' + port());
+      // The default port is not part of an origin; the gateway compares the exact origin a browser sends.
+      gateway.publish('http://' + channel.address + (port() === 80 ? '' : ':' + port()));
       return;
     }
     if (channel.kind === 'server') {
@@ -166,6 +167,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
 
   async function start(input?: Selection) {
     if (busy || running) throw new HttpError(409, '请先停止当前通道');
+    if (deployInProgress()) throw new HttpError(409, '公网服务器还在部署，请稍候');
     assertActive();
     busy = true;
     error = '';
@@ -224,10 +226,14 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     const args = server.sshCommand(line);
     if (busy || deploying && !deploying.error) throw new HttpError(409, '正在更改通道，请稍后再试');
     if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    assertActive();
+    // ssh runs in the plugin's data directory, which a fresh install has not created yet.
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
     deploying = { step: 'probe', error: '' };
     changed();
     void prepare(line, args);
   }
+  const deployInProgress = () => !!deploying && !deploying.error;
   async function prepare(line: string, args: string[]) {
     try {
       await server.probe(args, dir);
@@ -241,6 +247,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       persist();
       deploying = undefined;
     } catch (cause) {
+      if (disposed) return;
       deploying = { step: deploying?.step ?? 'probe', error: cause instanceof Error ? cause.message : '部署失败' };
     }
     changed();
@@ -248,13 +255,19 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   async function undeploy() {
     const saved = state.server;
     if (!saved) return;
+    if (busy || deployInProgress()) throw new HttpError(409, '正在更改通道，请稍后再试');
     if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
-    await server.undeploy(server.sshCommand(saved.command), dir);
-    state.server = undefined;
-    if (state.channel?.kind === 'server') { state.channel = undefined; state.enabled = false; }
-    persist();
-    deploying = undefined;
-    changed();
+    assertActive();
+    busy = true;
+    try {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      await server.undeploy(server.sshCommand(saved.command), dir);
+      assertActive();
+      state.server = undefined;
+      if (state.channel?.kind === 'server') { state.channel = undefined; state.enabled = false; }
+      persist();
+      deploying = undefined;
+    } finally { busy = false; changed(); }
   }
 
   async function stop(unload = false) {
