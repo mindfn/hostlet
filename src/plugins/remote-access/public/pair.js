@@ -30,15 +30,27 @@
       input.disabled = key.disabled = false;
     };
   }
+  function clientId() {
+    try {
+      const storageKey = 'hostlet.remote.clientId';
+      const saved = localStorage.getItem(storageKey);
+      if (saved && /^[a-z0-9_-]{8,64}$/i.test(saved)) return saved;
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      const next = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem(storageKey, next);
+      return next;
+    } catch { return ''; }
+  }
   form.addEventListener('submit', async function (event) {
     event.preventDefault();
     if (redeem.hidden || button.disabled) return;
     button.disabled = true;
     error.textContent = '';
     try {
+      const cid = clientId();
       const res = await fetch('/api/pair', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ code: input.value.trim().toUpperCase(), key: key.value }),
+        body: JSON.stringify({ code: input.value.trim().toUpperCase(), key: key.value, ...(cid ? { clientId: cid } : {}) }),
       });
       if (res.ok) {
         input.value = '';

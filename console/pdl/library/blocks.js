@@ -535,7 +535,7 @@ function pvControl(c, sc, root) {
         const ro = !!P(c.ro), inpAct = !ro && c.input ? P(c.input) : '';
         const edits = ro ? ' readonly' : data + (inpAct ? ' data-input="' + h(inpAct) + '"' : '') +
           (c.change ? ' data-change="' + c.change + '"' : '') + onAttrs(P(c.on));
-        return '<textarea class="input' + (P(c.mono) ? ' mono' : '') + '" id="' + h(P(c.id)) + '"' + edits +
+        return '<textarea class="input' + (P(c.mono) ? ' mono' : '') + '" id="' + h(P(c.id)) + '" autocomplete="off"' + edits +
           (c.grow ? ' data-grow rows="1"' : c.rows !== true ? ' rows="' + P(c.rows) + '"' : '') +
           (P(c.invalid) ? ' aria-invalid="true"' : '') + (c.label ? ' aria-label="' + pvText(c.label, sc, root) + '"' : '') +
           (c.code ? ' spellcheck="false"' : '') + (P(c.disabled) ? ' disabled' : '') +

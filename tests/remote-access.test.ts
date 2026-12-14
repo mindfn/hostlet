@@ -720,3 +720,39 @@ else if (args.at(-1).includes('base64')) {
   await wait(3500);
   assert.equal(existsSync(join(ctl, 'finished')), false, 'the deploy ssh was ended with the plugin');
 });
+
+test('re-pairing with the same clientId on the same origin replaces the previous device and disconnects its stream', integration, async t => {
+  const { f, url, local, phone } = await started(t);
+  t.after(() => f.close());
+
+  const first = await phone.read('/api/pair', 'POST', { code: (await local.start()).code, name: 'iPhone', clientId: 'phone-alpha-1234' });
+  assert.equal(first.status, 200, first.text);
+  const firstId = first.json().deviceId as string;
+  const firstCookie = first.cookie!.split(';')[0]!;
+
+  // Open an SSE stream with the first credential; re-pairing with the same clientId must close it.
+  const stream = await client(url, remote, firstCookie).open('/api/events');
+  assert.equal(stream.statusCode, 200);
+  stream.resume();
+  const closed = new Promise<void>(resolve => stream.once('end', resolve));
+
+  // A second distinct phone stays separate.
+  const other = await phone.read('/api/pair', 'POST', { code: (await local.start()).code, name: 'iPhone', clientId: 'phone-beta-5678' });
+  assert.equal(other.status, 200, other.text);
+  const otherId = other.json().deviceId as string;
+
+  // Re-pair the first phone on the same origin: old record is replaced, old credential rejected, stream ends.
+  const second = await phone.read('/api/pair', 'POST', { code: (await local.start()).code, name: 'iPhone', clientId: 'phone-alpha-1234' });
+  assert.equal(second.status, 200, second.text);
+  const secondId = second.json().deviceId as string;
+  assert.notEqual(secondId, firstId);
+  await closed;
+
+  assert.equal((await client(url, remote, firstCookie).read('/api/devices')).status, 401);
+  assert.equal((await client(url, remote, second.cookie!.split(';')[0]!).read('/api/devices')).status, 200);
+  assert.equal((await client(url, remote, other.cookie!.split(';')[0]!).read('/api/devices')).status, 200);
+
+  const listed = (await local.read('/api/devices')).json().devices as Array<Record<string, unknown>>;
+  assert.deepEqual(listed.map(d => d.id).sort(), [otherId, secondId].sort());
+  for (const item of listed) assert.equal('clientId' in item, false, 'internal clientId is not exposed in device list');
+});

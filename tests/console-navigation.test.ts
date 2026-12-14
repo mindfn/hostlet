@@ -16544,3 +16544,123 @@ test('a card asked on a member\'s behalf offers Reply even though its sender doe
   nav.run("A.hlReply({ mid: 'c1' })");
   assert.equal(nav.run('HU.floor.mid'), 'c1');
 });
+
+test('narrow drawers close on reverse swipe, respecting horizontal scroll and open popups', () => {
+  const nav = consoleNav(true);
+  nav.run('const shellBoot = START.boot.length');
+  nav.load('pdl/library/shell.js');
+  const { run } = nav;
+  run(`
+    const listeners = {};
+    document.addEventListener = (type, fn) => { listeners[type] = fn; };
+    START.boot.slice(shellBoot).forEach(fn => fn());
+    window.innerWidth = 390;
+    window.getSelection = () => ({ isCollapsed: true });
+    DRAWER_MEDIA.matches = true;
+    S.popOrder = [];
+    let panelOpen = true, closeClicks = 0, navRenders = 0;
+    CT_DRAW.panel.open = () => panelOpen;
+    render = () => { navRenders++; };
+    rtCfg = () => ({ actions: [{ icon: 'close', act: 'hlPanel' }] });
+    const closeBtn = { isConnected: true, click() { closeClicks++; } };
+    const panel = {
+      querySelector: sel => sel.includes('hlPanel') ? closeBtn : null,
+      parentElement: null,
+    };
+    const scroller = { scrollWidth: 600, clientWidth: 300, scrollLeft: 40, parentElement: panel };
+    const panelBody = {
+      scrollWidth: 300, clientWidth: 300, scrollLeft: 0, parentElement: panel,
+      closest: sel => sel === '.panel' ? panel : null,
+    };
+    const scrolledChild = {
+      scrollWidth: 300, clientWidth: 300, scrollLeft: 0, parentElement: scroller,
+      closest: sel => sel === '.panel' ? panel : null,
+    };
+    const navEl = { parentElement: null };
+    const navChild = {
+      scrollWidth: 260, clientWidth: 260, scrollLeft: 0, parentElement: navEl,
+      closest: sel => sel === '.nav' ? navEl : null,
+    };
+    getComputedStyle = el => ({ overflowX: el === scroller ? 'auto' : 'visible' });
+    function swipe(target, x, dx, dy = 0) {
+      listeners.touchstart({ target, touches: [{ clientX: x, clientY: 250 }] });
+      listeners.touchend({ touches: [], changedTouches: [{ clientX: x + dx, clientY: 250 + dy }] });
+    }
+    // Swiping right inside a scrolled child does not steal horizontal scroll.
+    swipe(scrolledChild, 60, 120);
+    // Swiping left inside .panel does not close it (wrong direction).
+    swipe(panelBody, 300, -120);
+    // Open popup suppresses drawer close swipe.
+    S.popOrder = ['dlg'];
+    swipe(panelBody, 60, 120);
+    S.popOrder = [];
+  `);
+  assert.equal(run('closeClicks'), 0);
+  // Once scrolled back to left edge (scrollLeft = 0) or on plain panel body, right swipe closes the workbench drawer.
+  assert.equal(run('swipe(panelBody, 60, 120); closeClicks'), 1);
+  assert.equal(run('scroller.scrollLeft = 0; swipe(scrolledChild, 60, 120); closeClicks'), 2);
+  // Left swipe inside open .nav closes the navigation drawer.
+  assert.equal(run('S.navOpen = true; swipe(navChild, 220, -100); S.navOpen'), false);
+  assert.equal(run('navRenders'), 1);
+});
+
+test('mobile composer textarea disables contact autofill and lightbox supports touch tap-to-close and pinch-zoom', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js');
+  const html = nav.run(`pvControl({ type: 'input', rows: true, grow: true, id: 'hl-input', value: '', placeholder: '' }, {}, {})`);
+  assert.match(html, /<textarea[^>]*\bautocomplete="off"/);
+
+  const mnav = consoleNav(true);
+  mnav.run(`
+    const _listeners = {};
+    document.addEventListener = (type, fn) => { (_listeners[type] ||= []).push(fn); };
+    let _closedPop = null, _eaten = 0;
+    popClose = k => { _closedPop = k; };
+    clickEat = () => { _eaten++; };
+    treeMatch = () => {};
+    onRender = () => {};
+  `);
+  mnav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/blocks.js', 'pdl/library/media-viewer.js');
+  mnav.run(`
+    const stage = { style: {} };
+    const img = { naturalWidth: 1000, naturalHeight: 2000 };
+    const port = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 390, height: 844 }) };
+    const pop = { dataset: { pop: 'hlMedia' } };
+    const host = {
+      dataset: {},
+      isConnected: true,
+      classList: { add() {}, remove() {} },
+      toggleAttribute() {},
+      querySelector: sel => sel === 'img' ? img : sel === '.media-zoom-view' ? port : sel === '.media-zoom-stage' ? stage : null,
+      closest: sel => sel === '.pop-host[data-pop]' ? pop : sel === '.dialog-lightbox' ? {} : sel === '.media-content[data-zoom]' ? host : null,
+    };
+    const target = {
+      closest: sel => sel === '.media-content[data-zoom]' ? host : sel === '.media-zoom-view' ? port : null,
+    };
+    const fire = (type, ev) => _listeners[type].forEach(fn => fn(ev));
+    // Two-finger pinch zooms in and does NOT close lightbox on release.
+    fire('pointerdown', { pointerType: 'touch', pointerId: 1, clientX: 150, clientY: 400, target });
+    fire('pointerdown', { pointerType: 'touch', pointerId: 2, clientX: 250, clientY: 400, target });
+    fire('pointermove', { pointerType: 'touch', pointerId: 2, clientX: 350, clientY: 400, target });
+    fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 2, clientX: 350, clientY: 400, target });
+    fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 1, clientX: 150, clientY: 400, target });
+    var _pinchedScale = img._zoom.scale;
+    var _afterPinchClosed = _closedPop;
+    // Single tap closes lightbox immediately and eats synthetic click.
+    fire('pointerdown', { pointerType: 'touch', pointerId: 3, clientX: 195, clientY: 422, target });
+    fire('pointerup', { type: 'pointerup', pointerType: 'touch', pointerId: 3, clientX: 195, clientY: 422, target });
+  `);
+  assert.ok(mnav.run('_pinchedScale') > 0.7, 'two-finger pinch increased scale from ~0.39 fit');
+  assert.equal(mnav.run('_afterPinchClosed'), null, 'pinch release does not close lightbox');
+  assert.equal(mnav.run('_closedPop'), 'hlMedia', 'single touch tap closes lightbox');
+  assert.ok(mnav.run('_eaten') >= 2);
+
+  const dragCss = read('pdl/library/css/drag.css');
+  const widgetsCss = read('pdl/library/css/widgets.css');
+  const streamCss = read('pdl/library/css/stream.css');
+  assert.match(dragCss, /@media \(pointer: coarse\)[\s\S]*#scrim\[data-lightbox\]\s*\{[^}]*var\(--shade\)/);
+  assert.match(widgetsCss, /\.media-zoom-view\s*\{[^}]*touch-action:\s*none;/);
+  assert.match(widgetsCss, /@media \(pointer: coarse\)[\s\S]*\.media-zoom-bar\s*\{\s*display:\s*none;\s*\}/);
+  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.toolbar:has\(> \.send\)\s*\{\s*display:\s*contents;\s*\}/);
+  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.lane\[data-attach="straddle"\]\s*\{\s*translate:\s*none;\s*\}/);
+});

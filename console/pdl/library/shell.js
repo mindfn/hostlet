@@ -62,28 +62,67 @@ PDL_COMPONENTS.navShell = function (p, sc, root) {
     body: (p.slot ? pdlSlot(P(p.slot)) : '') + (bar ? listBar({ key: bar.key, note: P(bar.note), items: bar.items.filter(function (x) { return pvOk(x.when, sc, root); }).map(function (x) { return { key: x.key, html: pvControl(x.control, sc, root), span: x.span || 's', anchor: x.anchor || 'start' }; }) }) : '') + (p.body ? listWrap(pvBlocks(p.body, sc, root)) : ''),
     foot: p.foot && pvOk(p.foot.when, sc, root) ? navItem(P(p.foot.to), P(p.foot.icon), P(p.foot.label), P(p.foot.trail), p.foot.key) : '' });
 };
-/* 右边缘向左滑与轻点拉手共用同一个动作。只观察触摸，不拦截滚动和缩放。 */
+/* 窄屏抽屉双向滑动：右边缘左滑开工作台，工作台内右滑收起，侧栏内左滑收起。只观察触摸，不拦截滚动和缩放。 */
 onStart('boot', function () {
   let swipe;
+  function hasHorizScroll(target, boundary, dir) {
+    for (let el = target; el && el !== boundary; el = el.parentElement) {
+      if (el.scrollWidth > el.clientWidth + 1 && /auto|scroll/.test(getComputedStyle(el).overflowX)) {
+        if (!dir) return true;
+        if (dir > 0 && el.scrollLeft > 0) return true;
+        if (dir < 0 && el.scrollLeft + el.clientWidth < el.scrollWidth - 1) return true;
+      }
+    }
+    return false;
+  }
+  function panelCloseButton(panel) {
+    const closeAct = (typeof rtCfg === 'function' && rtCfg('panel')?.actions || []).find(function (a) { return a.icon === 'close'; })?.act;
+    return (closeAct && panel.querySelector('.ws-headacts button[data-act="' + CSS.escape(closeAct) + '"]')) ||
+      panel.querySelector('.ws-headacts > button:last-child');
+  }
   document.addEventListener('touchstart', function (e) {
     swipe = null;
-    if (!DRAWER_MEDIA.matches || S.navOpen || e.touches.length !== 1) return;
+    if (!DRAWER_MEDIA.matches || e.touches.length !== 1 || (S.popOrder && S.popOrder.length)) return;
     const point = e.touches[0], target = e.target;
+    if (!target || !target.closest) return;
+    if (S.navOpen) {
+      const nav = target.closest('.nav');
+      if (!nav || target.closest('input, textarea, select, [contenteditable]')) return;
+      if (hasHorizScroll(target, nav, -1)) return;
+      swipe = { kind: 'nav-close', x: point.clientX, y: point.clientY };
+      return;
+    }
+    const panel = target.closest('.panel');
+    if (panel && CT_DRAW.panel.open()) {
+      if (target.closest('input, textarea, select, [contenteditable], .media-content[data-zoom], .media-content[data-pick], .g-scroll')) return;
+      if (hasHorizScroll(target, panel, 1)) return;
+      const closeBtn = panelCloseButton(panel);
+      if (!closeBtn) return;
+      swipe = { kind: 'panel-close', btn: closeBtn, x: point.clientX, y: point.clientY };
+      return;
+    }
     if (point.clientX < window.innerWidth - 48 || target.closest('input, textarea, select, [contenteditable], a, button:not(.edge-handle)')) return;
     const handle = target.closest('.main-col')?.querySelector('.edge-handle--end');
     if (!handle?.offsetWidth || !handle.parentElement.contains(target)) return;
-    for (let el = target; el !== handle.parentElement; el = el.parentElement) {
-      if (el.scrollWidth > el.clientWidth && /auto|scroll/.test(getComputedStyle(el).overflowX)) return;
-    }
-    swipe = { handle: handle, x: point.clientX, y: point.clientY };
+    if (hasHorizScroll(target, handle.parentElement, 0)) return;
+    swipe = { kind: 'panel-open', handle: handle, x: point.clientX, y: point.clientY };
   }, { passive: true });
   document.addEventListener('touchcancel', function () { swipe = null; }, { passive: true });
   document.addEventListener('touchend', function (e) {
     const start = swipe;
     swipe = null;
-    if (!start || e.touches.length || !DRAWER_MEDIA.matches || !start.handle.offsetWidth || window.getSelection()?.isCollapsed === false) return;
-    const end = e.changedTouches[0], dx = start.x - end.clientX;
-    if (dx >= 48 && dx > 2 * Math.abs(start.y - end.clientY)) start.handle.click();
+    if (!start || e.touches.length || !DRAWER_MEDIA.matches || (S.popOrder && S.popOrder.length) || window.getSelection()?.isCollapsed === false) return;
+    const end = e.changedTouches[0], dy = Math.abs(start.y - end.clientY);
+    if (start.kind === 'panel-open') {
+      const dx = start.x - end.clientX;
+      if (start.handle.offsetWidth && dx >= 48 && dx > 2 * dy) start.handle.click();
+    } else if (start.kind === 'panel-close') {
+      const dx = end.clientX - start.x;
+      if (start.btn.isConnected && dx >= 48 && dx > 2 * dy) start.btn.click();
+    } else if (start.kind === 'nav-close') {
+      const dx = start.x - end.clientX;
+      if (S.navOpen && dx >= 48 && dx > 2 * dy) { S.navOpen = false; render(true); }
+    }
   }, { passive: true });
 });
 /* 边缘把手：收起的一栏在内容边上留一个竖向小把手（左栏向左、工作台向右），点一下放回来。

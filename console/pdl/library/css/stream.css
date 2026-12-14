@@ -295,3 +295,25 @@ button.msg-via:hover > .msg-via-pill { background: var(--bg-hover); }
 .panel.ws [data-view="view.stream"] .bubble { max-width: 94%; }
 .panel.ws [data-view="view.stream"] .stream-message[data-nested] { margin-inline-start: var(--sp-m); padding-inline-start: var(--sp-s); }
 .panel.ws [data-view="view.stream"] .stream-ruler { display: none; }
+
+/* Compact single-row composer on mobile/narrow viewports: left actions, single-line growing input, right send; straddle lanes stay above. */
+@media (max-width: 640px) {
+  .vw-view[data-view="page.topic"] > .vw-view[data-view="view.composer"] { padding: 0 var(--gutter-main) var(--sp-s); }
+  .composer { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--sp-xs); padding: var(--sp-xs); margin-bottom: var(--sp-s); border-radius: calc(var(--ctl-m) / 2 + var(--sp-xs)); }
+  .composer > :not(.lanes) { order: 0; flex: 1 0 100%; min-width: 0; }
+  .composer > .toolbar:has(> textarea) { order: 2; flex: 1 1 0; min-width: 0; background: var(--bg-field); border-radius: var(--r-l); padding: 0 var(--sp-s); }
+  .composer > .toolbar:has(> textarea)::before { display: none; }
+  .composer > .toolbar:has(> .send) { display: contents; }
+  .composer > .toolbar:has(> .send)::before { display: none; }
+  .composer > .toolbar:has(> .send) > * { order: 1; flex: none; }
+  .composer > .toolbar:has(> .send) > .btn-icon { width: var(--ctl-m); height: var(--ctl-m); }
+  .composer > .toolbar:has(> .send) > .grow { display: none; }
+  .composer > .toolbar:has(> .send) > .grow ~ * { order: 3; }
+  .composer textarea { --ta-rows-min: 1; --ta-rows-max: 5; line-height: 1.4; min-height: 1lh; padding: max(var(--sp-xs), calc((var(--ctl-m) - 1lh) / 2)) 0; }
+  .composer textarea:placeholder-shown { height: 1lh; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .composer:has(.lane[data-attach="straddle"]) > :nth-child(1 of :not(.lanes)) textarea,
+  .composer > :not(.lanes) + .toolbar textarea { padding-top: max(var(--sp-xs), calc((var(--ctl-m) - 1lh) / 2)); }
+  .composer:has(> .lanes > .lane[data-attach="straddle"] > .lane-in > :is(:not(.vw-view, .vstack, [hidden]), .vw-view:not(:empty)))
+    > :nth-child(1 of :not(.lanes)).toolbar:has(> .chip) { padding-block-start: 0; }
+  .composer > .lanes > .lane[data-attach="straddle"] { translate: none; }
+}

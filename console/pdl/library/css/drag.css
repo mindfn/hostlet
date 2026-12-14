@@ -25,5 +25,10 @@ body.pdl-dragging .drop-after { box-shadow: 0 2px 0 0 var(--accent); }
 .dialog-lightbox > .dlg-head h3 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-m); }
 .dialog-lightbox > .dialog-body { position: absolute; inset: 0; display: block; margin: 0; padding: 0; max-height: none; overflow: hidden; }
 #scrim[data-lightbox] { background: color-mix(in srgb, var(--shade) 68%, transparent); }
+@media (pointer: coarse) {
+  #scrim[data-lightbox] { background: var(--shade); -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .dialog.dialog-lightbox { background: var(--shade); }
+  .dialog-lightbox:not(:has([data-markup-edit], [data-pick])) > .dlg-head { display: none; }
+}
 .pdl-inpanel .page { padding: 0; max-width: none; }
 .pdl-inpanel .page-head .nav-toggle { display: none; }

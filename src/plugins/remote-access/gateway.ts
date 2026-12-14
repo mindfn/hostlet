@@ -27,7 +27,7 @@ async function input(raw: IncomingMessage) {
   }
   try {
     const value = JSON.parse(Buffer.concat(chunks).toString());
-    if (typeof value?.code === 'string') return value as { code: string; name?: unknown; key?: unknown };
+    if (typeof value?.code === 'string') return value as { code: string; name?: unknown; key?: unknown; clientId?: unknown };
   } catch { /* Return the same error for all invalid form submissions. */ }
   throw new HttpError(400, '请填写配对码');
 }
@@ -82,7 +82,9 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       if (address !== origin) return json(res, 403, { error: '入口已变更' });
       const supplied = typeof key === 'string' ? key : typeof data.key === 'string' ? data.key : '';
       const name = typeof data.name === 'string' ? data.name : raw.headers['user-agent']?.match(/\(([^;)]+)/)?.[1] ?? '';
-      const paired = await devices.pair(address, data.code, name, () => options.key.matchesKey(supplied));
+      const rawClient = typeof data.clientId === 'string' ? data.clientId.trim() : '';
+      const clientId = /^[a-z0-9_-]{8,64}$/i.test(rawClient) ? rawClient : undefined;
+      const paired = await devices.pair(address, data.code, name, () => options.key.matchesKey(supplied), clientId);
       if (!paired) return json(res, 400, { error: '配对信息无效或已过期' });
       renewCookie(res, paired.credential, address.startsWith('https:'));
       return json(res, 200, { ok: true, deviceId: paired.id });

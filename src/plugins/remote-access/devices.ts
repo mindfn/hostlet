@@ -14,6 +14,7 @@ interface Device {
   lastSeenAt: number;
   origin: string;
   hash: string;
+  clientId?: string;
 }
 
 export function openDevices(home: Home, file: string, changed: (ended?: string, paired?: string) => void, disconnect: (id: string) => void) {
@@ -41,7 +42,7 @@ export function openDevices(home: Home, file: string, changed: (ended?: string, 
   }
   return {
     flush, cancel,
-    list: () => devices.filter(alive).map(({ hash, ...item }) => item),
+    list: () => devices.filter(alive).map(({ hash, clientId, ...item }) => item),
     start(origin: string) {
       const code = Array.from(randomBytes(8), byte => ALPHABET[byte & 31]).join('');
       const expiresAt = Date.now() + 5 * 60_000;
@@ -51,7 +52,7 @@ export function openDevices(home: Home, file: string, changed: (ended?: string, 
       pending = { id: newId('pair'), code, origin, expiresAt, remaining: 5 };
       return { id: pending.id, code, url, expiresAt, qr };
     },
-    async pair(origin: string, code: string, name: string, verify: () => Promise<boolean>) {
+    async pair(origin: string, code: string, name: string, verify: () => Promise<boolean>, clientId?: string) {
       const attempt = pending;
       if (!attempt || attempt.origin !== origin || Date.now() >= attempt.expiresAt) return;
       const valid = code.trim().toUpperCase() === attempt.code && await verify();
@@ -64,9 +65,12 @@ export function openDevices(home: Home, file: string, changed: (ended?: string, 
       }
       const token = randomBytes(32).toString('base64url');
       const id = newId('device');
-      const device = { id, name: name.trim().slice(0, 80) || 'Browser', createdAt: now, lastSeenAt: now,
-        origin, hash: digest(token).toString('hex') };
-      save([...devices, device]);
+      // Re-pairing from the same browser/PWA replaces its previous device record on this origin.
+      const replaced = clientId ? devices.filter(d => d.origin === origin && d.clientId === clientId) : [];
+      const device: Device = { id, name: name.trim().slice(0, 80) || 'Browser', createdAt: now, lastSeenAt: now,
+        origin, hash: digest(token).toString('hex'), ...(clientId ? { clientId } : {}) };
+      save([...devices.filter(d => !replaced.includes(d)), device]);
+      for (const old of replaced) disconnect(old.id);
       cancel(id);
       return { id, credential: id + '.' + token };
     },

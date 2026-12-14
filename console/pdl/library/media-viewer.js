@@ -115,15 +115,78 @@ document.addEventListener('dblclick', function (e) {
   const at = mediaZoomPoint(host, e); mediaZoomToggle(host, at[0], at[1]);
 });
 let MEDIA_PAN = null;
+const MEDIA_TOUCH_PTS = new Map();
+let MEDIA_TOUCH = null;
+function mediaTouchPinchInit(host) {
+  const pts = Array.from(MEDIA_TOUCH_PTS.values());
+  const m = mediaZoomApply(host);
+  if (pts.length < 2 || !m) return null;
+  const st = mediaZoomState(host), box = host.querySelector('.media-zoom-view').getBoundingClientRect();
+  const mx = (pts[0].x + pts[1].x) / 2 - box.left, my = (pts[0].y + pts[1].y) / 2 - box.top;
+  return {
+    d0: Math.max(1, Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y)),
+    scale0: st.scale,
+    ix: (mx - st.x) / st.scale,
+    iy: (my - st.y) / st.scale,
+  };
+}
+function mediaTouchDrop() {
+  const touch = MEDIA_TOUCH;
+  MEDIA_TOUCH = null;
+  MEDIA_TOUCH_PTS.clear();
+  if (touch) touch.host.classList.remove('media-zoom-dragging');
+  return touch;
+}
 document.addEventListener('pointerdown', function (e) {
   const host = e.target.closest && e.target.closest('.media-content[data-zoom]');
-  if (!host || e.button !== 0 || host.dataset.pick || host.dataset.markupEdit || e.target.closest('.media-zoom-bar') || !e.target.closest('.media-zoom-view')) return;
+  if (!host || host.dataset.pick || host.dataset.markupEdit || e.target.closest('.media-zoom-bar, button, a') || !e.target.closest('.media-zoom-view')) return;
+  if (e.pointerType === 'touch') {
+    const st = mediaZoomState(host), m = mediaZoomApply(host);
+    if (!m) return;
+    MEDIA_TOUCH_PTS.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (MEDIA_TOUCH_PTS.size === 1) {
+      MEDIA_TOUCH = { id: e.pointerId, host: host, x0: e.clientX, y0: e.clientY, x: st.x, y: st.y, canPan: mediaZoomCanPan(st, m), moved: false, pinched: false, pinch: null };
+    } else if (MEDIA_TOUCH && MEDIA_TOUCH.host === host) {
+      MEDIA_TOUCH.pinched = true;
+      MEDIA_TOUCH.moved = true;
+      MEDIA_TOUCH.pinch = mediaTouchPinchInit(host);
+    }
+    return;
+  }
+  if (e.button !== 0) return;
   const st = mediaZoomState(host), m = mediaZoomApply(host);
   if (!m || !mediaZoomCanPan(st, m)) return;
   e.preventDefault();
   MEDIA_PAN = { id: e.pointerId, host: host, x0: e.clientX, y0: e.clientY, x: st.x, y: st.y, moved: false };
 });
 document.addEventListener('pointermove', function (e) {
+  if (e.pointerType === 'touch' && MEDIA_TOUCH && MEDIA_TOUCH_PTS.has(e.pointerId)) {
+    MEDIA_TOUCH_PTS.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    const touch = MEDIA_TOUCH;
+    if (MEDIA_TOUCH_PTS.size >= 2) {
+      if (!touch.pinch) touch.pinch = mediaTouchPinchInit(touch.host);
+      const pinch = touch.pinch, m = mediaZoomMeasure(touch.host);
+      if (!pinch || !m) return;
+      const pts = Array.from(MEDIA_TOUCH_PTS.values());
+      const d = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const box = touch.host.querySelector('.media-zoom-view').getBoundingClientRect();
+      const mx = (pts[0].x + pts[1].x) / 2 - box.left, my = (pts[0].y + pts[1].y) / 2 - box.top;
+      const scale = Math.max(m.fit * 0.85, Math.min(Math.max(MEDIA_ZOOM_MAX, m.fit * 6), pinch.scale0 * (d / pinch.d0)));
+      const st = mediaZoomState(touch.host);
+      st.fit = false; st.scale = scale; st.x = mx - pinch.ix * scale; st.y = my - pinch.iy * scale;
+      mediaZoomApply(touch.host);
+      return;
+    }
+    if (e.pointerId !== touch.id) return;
+    const dx = e.clientX - touch.x0, dy = e.clientY - touch.y0;
+    if (Math.hypot(dx, dy) > 8) touch.moved = true;
+    if (!touch.moved || !touch.canPan) return;
+    const st = mediaZoomState(touch.host);
+    st.x = touch.x + dx; st.y = touch.y + dy;
+    touch.host.classList.add('media-zoom-dragging');
+    mediaZoomApply(touch.host);
+    return;
+  }
   const pan = MEDIA_PAN;
   if (!pan || e.pointerId !== pan.id) return;
   const dx = e.clientX - pan.x0, dy = e.clientY - pan.y0;
@@ -142,6 +205,42 @@ function mediaZoomPanDrop() {
   return pan;
 }
 function mediaZoomPanEnd(e) {
+  if (e.pointerType === 'touch' && MEDIA_TOUCH_PTS.has(e.pointerId)) {
+    MEDIA_TOUCH_PTS.delete(e.pointerId);
+    const touch = MEDIA_TOUCH;
+    if (!touch) return;
+    if (MEDIA_TOUCH_PTS.size === 1) {
+      // Keep panning smoothly with the remaining finger without triggering tap-close.
+      const [[id, pt]] = Array.from(MEDIA_TOUCH_PTS.entries());
+      const st = mediaZoomState(touch.host), m = mediaZoomApply(touch.host);
+      touch.id = id; touch.x0 = pt.x; touch.y0 = pt.y; touch.x = st.x; touch.y = st.y;
+      touch.canPan = !!(m && mediaZoomCanPan(st, m));
+      touch.pinch = null;
+      return;
+    }
+    if (MEDIA_TOUCH_PTS.size > 1) {
+      touch.pinch = mediaTouchPinchInit(touch.host);
+      return;
+    }
+    const ended = mediaTouchDrop();
+    if (!ended) return;
+    if (e.type === 'pointerup' && !ended.moved && !ended.pinched) {
+      const pop = ended.host.closest('.pop-host[data-pop]');
+      if (pop && ended.host.closest('.dialog-lightbox')) {
+        popClose(pop.dataset.pop);
+        clickEat();
+      }
+      return;
+    }
+    if (ended.pinched) {
+      const st = mediaZoomState(ended.host), m = mediaZoomMeasure(ended.host);
+      if (m && st.scale <= m.fit * 1.02) mediaZoomFit(ended.host);
+      clickEat();
+      return;
+    }
+    if (ended.moved) clickEat();
+    return;
+  }
   const pan = MEDIA_PAN;
   if (!pan || e.pointerId !== pan.id) return;
   const ended = mediaZoomPanDrop();
@@ -149,7 +248,10 @@ function mediaZoomPanEnd(e) {
 }
 document.addEventListener('pointerup', mediaZoomPanEnd);
 document.addEventListener('pointercancel', mediaZoomPanEnd);
-onRender(function () { if (MEDIA_PAN && !MEDIA_PAN.host.isConnected) mediaZoomPanDrop(); });
+onRender(function () {
+  if (MEDIA_PAN && !MEDIA_PAN.host.isConnected) mediaZoomPanDrop();
+  if (MEDIA_TOUCH && !MEDIA_TOUCH.host.isConnected) mediaTouchDrop();
+});
 KEY_FNS.push(function (e) {
   if (e.isComposing || e.metaKey || e.ctrlKey || e.altKey || ['+', '=', '-', '0'].indexOf(e.key) < 0) return false;
   const t = e.target;

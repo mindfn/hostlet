@@ -184,12 +184,15 @@
 
 /* A picture shown large is shown whole: as large as the window allows and no larger than it is. */
 .media-content[data-zoom] { height: 100%; overflow: hidden; touch-action: none; }
-.media-zoom-view { position: absolute; inset: 0; overflow: hidden; }
+.media-zoom-view { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
 .media-zoom-stage { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; }
 .media-zoom-stage > img { display: block; width: 100%; height: 100%; border-radius: 0; user-select: none; }
 .media-content[data-zoom][data-zoom-pan] .media-zoom-view { cursor: grab; }
 .media-content[data-zoom].media-zoom-dragging .media-zoom-view { cursor: grabbing; }
 .media-zoom-bar { position: absolute; z-index: 2; left: 50%; bottom: var(--sp-l); transform: translateX(-50%); line-height: normal; }
+@media (pointer: coarse) {
+  .dialog-lightbox:not(:has([data-markup-edit], [data-pick])) .media-zoom-bar { display: none; }
+}
 
 /* Terminal: the power button is green when it opens and red when it closes; a closed terminal is a grey dot. */
 .btn.term-open:hover, .btn.term-open:focus-visible { color: var(--ok); }
