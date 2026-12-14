@@ -9,45 +9,18 @@ import type {
 } from 'hostlet/sdk';
 import { ARTIFACT_MAX_DEPTH, artifact, artifactDir, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
 import type { NoteStore } from './notes.ts';
+import { isStrongToken, tokenize } from './text.ts';
 
 const BATCH = 200;
 const EXACT_WINDOW = 512;
 const EXACT_QUERY_TERMS = 16;
 const FILE_BYTES = 512 * 1024;
-const exactSegmenter = new Intl.Segmenter('zh-CN', { granularity: 'word' });
-const exactStopwords = new Set((
-  'a an and are as at be by for from how i in is it me of on or that the this to was were what with you ' +
-  '的 了 与 和 及 在 把 为 是 有 用 请 我 你 它 这 那 这个 那个 什么 怎么 如何 是否 可以'
-).split(' '));
-const exactIdentifiers = /(?:[\w.-]+\/)+[^\s/\x60<>"#?[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
 
 function exactTerms(query: string): string[] {
   const normalized = query.normalize('NFC').toLowerCase().trim();
   if (!normalized) return [];
-  const terms: string[] = [];
-  let start = 0;
-  const pushWords = (slice: string) => {
-    for (const part of exactSegmenter.segment(slice)) {
-      if (part.isWordLike && !exactStopwords.has(part.segment)) terms.push(part.segment);
-    }
-  };
-  for (const match of normalized.matchAll(exactIdentifiers)) {
-    pushWords(normalized.slice(start, match.index));
-    terms.push(match[0]);
-    start = match.index + match[0].length;
-  }
-  pushWords(normalized.slice(start));
-  const unique = [...new Set(terms)].slice(0, EXACT_QUERY_TERMS);
+  const unique = [...new Set(tokenize(normalized))].slice(0, EXACT_QUERY_TERMS);
   return unique.length ? unique : [normalized];
-}
-
-// Clowder F200 HW-6: distinguish strong terms (IDs, CJK, >=4 chars) from weak terms for 3-level progressive fallback.
-function isStrongTerm(term: string): boolean {
-  if (/^(?:F|ADR|LL|KD|TD|AC|HW)-?\d+[a-zA-Z]?$/i.test(term)) return true;
-  if (/^(?:top|msg|plan|note)_[\w-]+$/i.test(term)) return true;
-  if (/^Phase[A-Z]$/i.test(term)) return true;
-  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(term)) return true;
-  return term.length >= 4;
 }
 
 type ExactPlan = { terms: string[]; strong: string[]; weak: string[]; hasTier2: boolean };
@@ -57,7 +30,7 @@ function exactPlan(query: string): ExactPlan {
   const weak: string[] = [];
   if (terms.length > 3) {
     for (const term of terms) {
-      if (isStrongTerm(term)) strong.push(term);
+      if (isStrongToken(term)) strong.push(term);
       else weak.push(term);
     }
   }
@@ -67,8 +40,10 @@ function exactPlan(query: string): ExactPlan {
 type ScoredExact = { doc: MemoryDoc; tier: 1 | 2 | 3; matched: number };
 
 function scoreExactDoc(doc: MemoryDoc, plan: ExactPlan): ScoredExact | undefined {
-  const pathMeta = doc.kind === 'file' && doc.origin.doc ? [doc.origin.doc] : [];
-  const haystack = [doc.title, ...doc.topicPath, ...doc.tags, ...pathMeta, doc.text].join('\n').toLowerCase();
+  const fields = doc.kind === 'message'
+    ? [doc.text]
+    : [doc.title, ...doc.topicPath, ...doc.tags, ...(doc.kind === 'file' && doc.origin.doc ? [doc.origin.doc] : []), doc.text];
+  const haystack = fields.join('\n').toLowerCase();
   let matched = 0;
   for (const term of plan.terms) {
     if (haystack.includes(term)) matched++;
@@ -228,19 +203,10 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     }
   }
 
-  async function readArtifact(
-    topic: Topic, place: Place, root: string, relPath: string, keepCached?: (id: string) => void,
+  async function loadArtifactFile(
+    topic: Topic, place: Place, path: string, relPath: string, name: string, stat: { isFile(): boolean; mtimeMs: number; size: number }, keepCached?: (id: string) => void,
   ): Promise<MemoryDoc | undefined> {
-    const parts = relPath.slice('artifacts/'.length).split('/');
-    let current = root;
-    for (let i = 0; i < parts.length - 1; i++) {
-      current = join(current, parts[i]!);
-      if (!(await missing(lstat(current)))?.isDirectory()) return undefined;
-    }
-    const name = parts.at(-1)!;
-    const path = join(current, name);
-    const stat = await missing(lstat(path));
-    if (!stat?.isFile() || stat.size > FILE_BYTES) return undefined;
+    if (!stat.isFile() || stat.size > FILE_BYTES) return undefined;
     const id = fileId(topic.id, relPath);
     const previous = keepCached && known.get(topic.id)?.get(id)?.file;
     if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) {
@@ -253,6 +219,21 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       ...place, origin: originOf({ topicId: topic.id, doc: relPath }), id, kind: 'file', title: name, who: relPath, text, state: 'active',
       createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { mtimeMs: stat.mtimeMs, size: stat.size },
     });
+  }
+
+  async function readArtifact(
+    topic: Topic, place: Place, root: string, relPath: string, keepCached?: (id: string) => void,
+  ): Promise<MemoryDoc | undefined> {
+    const parts = relPath.slice('artifacts/'.length).split('/');
+    let current = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      current = join(current, parts[i]!);
+      if (!(await missing(lstat(current)))?.isDirectory()) return undefined;
+    }
+    const name = parts.at(-1)!;
+    const path = join(current, name);
+    const stat = await missing(lstat(path));
+    return stat ? loadArtifactFile(topic, place, path, relPath, name, stat, keepCached) : undefined;
   }
 
   async function* fileDocs(topic: Topic, place: Place, keepCached?: (id: string) => void, only?: string): AsyncIterable<MemoryDoc> {
@@ -276,20 +257,10 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
           }
           continue;
         }
-        if (!stat.isFile() || !documentFile(name) || stat.size > FILE_BYTES) continue;
+        if (!documentFile(name)) continue;
         const relPath = `artifacts/${prefix ? `${prefix}/${name}` : name}`;
-        const id = fileId(topic.id, relPath);
-        const previous = keepCached && known.get(topic.id)?.get(id)?.file;
-        if (previous && previous.mtimeMs === stat.mtimeMs && previous.size === stat.size) {
-          keepCached(id);
-          continue;
-        }
-        const text = await missing(readFile(path, 'utf8'));
-        if (text === undefined || Buffer.byteLength(text) > FILE_BYTES) continue;
-        yield fingerprint({
-          ...place, origin: originOf({ topicId: topic.id, doc: relPath }), id, kind: 'file', title: name, who: relPath, text, state: 'active',
-          createdAt: stat.mtimeMs, updatedAt: stat.mtimeMs, meta: { mtimeMs: stat.mtimeMs, size: stat.size },
-        });
+        const doc = await loadArtifactFile(topic, place, path, relPath, name, stat, keepCached);
+        if (doc) yield doc;
       }
     };
     yield* walk(root, '', 0);
@@ -439,16 +410,28 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     if (change.kind === 'retention') return;
     const refs = change.kind === 'moved' ? [change.resource, change.nextResource] : [change.resource];
     const files: { topicId: string; path: string }[] = [];
+    const dirs: { topicId: string; path: string }[] = [];
     const fullTopics = new Set<string>();
     for (const ref of refs) {
       const parsed = parseResource(ref);
       if (parsed?.kind !== 'topic') continue;
       if (artifact(parsed.path)) files.push({ topicId: parsed.topicId, path: parsed.path });
-      else if (parsed.path === 'artifacts' || parsed.path === '' || parsed.path.startsWith('artifacts/')) fullTopics.add(parsed.topicId);
+      else if (parsed.path === 'artifacts' || parsed.path === '') fullTopics.add(parsed.topicId);
+      else if (parsed.path.startsWith('artifacts/')) dirs.push({ topicId: parsed.topicId, path: parsed.path });
     }
-    if (!files.length && !fullTopics.size) return;
+    if (!files.length && !dirs.length && !fullTopics.size) return;
     submit(async (engine) => {
       for (const { topicId, path } of files) await syncFile(engine, topicId, path);
+      for (const { topicId, path } of dirs) {
+        if (fullTopics.has(topicId)) continue;
+        const topic = live(topicId);
+        if (!topic) continue;
+        const prefix = `file:${topicId}:${path}/`;
+        const hadNested = [...(known.get(topicId)?.keys() ?? [])].some((id) => id.startsWith(prefix));
+        if (hadNested || (await missing(lstat(join(topic.dir, ...path.split('/')))))?.isDirectory()) {
+          fullTopics.add(topicId);
+        }
+      }
       for (const topicId of fullTopics) {
         const topic = live(topicId);
         if (topic) await refresh(engine, topic, 'files');

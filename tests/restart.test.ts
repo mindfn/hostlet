@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { Member } from '../src/core/types.ts';
 import type { Task } from '../src/plugins/schedule/index.ts';
 import type { Events } from '../src/runtime/runtime.ts';
-import { mention, testHost, until, writePluginSettings } from './helpers.ts';
+import { mention, pauseTurnInput, testHost, until, writePluginSettings } from './helpers.ts';
 
 type T = Awaited<ReturnType<typeof testHost>>;
 
@@ -919,4 +919,107 @@ test('restart: canceling merges identical lift and cancel notices per topic', as
   assert.deepEqual([...cancelNotices[0]!.to].sort(), [ann.id, bob.id].sort());
   await until(() => t.a2a.live(topic.id).length === 0, 'turns settle', 8000);
   await t.close();
+});
+
+test('restart: choosing now sends wrap-up notices once turns dispatch later during hold, skipping non-appendable turns without duplicates', async (ctx) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { call, choose, asked, pending } = setup(t);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const dan = t.members.save({ name: 'Dan', handle: 'dan', adapter: 'echo' });
+  const carol = t.members.save({ name: 'Carol', handle: 'carol', adapter: 'plain' });
+  const one = t.topics.create({ title: 'one' });
+  const two = t.topics.create({ title: 'two' });
+  const three = t.topics.create({ title: 'three' });
+  const four = t.topics.create({ title: 'four' });
+
+  // Warm up Dan so instances.canAppend is already true before his second turn dispatches.
+  t.say(four.id, `${mention('dan')} warmup`);
+  await until(() => t.a2a.live(four.id).length === 0 && t.instances.canAppend(four.id, dan.id), 'dan warmed up');
+
+  t.say(one.id, `${mention('ann')} first\n!say ok\n!slow 800`);
+  await until(() => t.a2a.live(one.id).some((turn) => turn.dispatchedAt !== undefined), 'ann dispatched');
+
+  const resume = pauseTurnInput(t);
+  t.say(two.id, `${mention('bob')} second\n!say ok\n!slow 300`);
+  t.say(four.id, `${mention('dan')} warm-second\n!say ok\n!slow 300`);
+  t.say(three.id, `${mention('carol')} third\n!slow 300\n!say NO_REPLY`);
+  await until(() => t.a2a.live(two.id).length === 1 && t.a2a.live(four.id).length === 1 && t.a2a.live(three.id).length === 1, 'pending turns live');
+  assert.equal(t.a2a.live(two.id)[0]!.dispatchedAt, undefined);
+  assert.equal(t.a2a.live(four.id)[0]!.dispatchedAt, undefined);
+  assert.equal(t.a2a.live(three.id)[0]!.dispatchedAt, undefined);
+
+  assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('now')).status, 200);
+  await until(() => t.messages.page(one.id).some(({ content }) => content.startsWith('宿主要重启')), 'ann asked immediately');
+  assert.deepEqual((await call('GET')).body.waiting.asked, ['Ann 在「one」里']);
+  assert.equal(t.messages.page(two.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
+  assert.equal(t.messages.page(four.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0, 'warm instance waits for turn.dispatched');
+  assert.equal(t.messages.page(three.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
+
+  resume();
+  await until(() => (
+    t.messages.page(two.id).some(({ content }) => content.startsWith('宿主要重启'))
+    && t.messages.page(four.id).some(({ content }) => content.startsWith('宿主要重启'))
+    && t.host.runtime.get('notices').list().some((n) => n.key === 'restart.waiting' && n.text.includes('Bob') && n.text.includes('Dan'))
+  ), 'bob and dan asked once dispatched', 8000);
+  assert.deepEqual(
+    (await call('GET')).body.waiting.asked.slice().sort(),
+    ['Ann 在「one」里', 'Bob 在「two」里', 'Dan 在「four」里'].sort(),
+  );
+  await until(() => asked() === 1, 'host restarts once all turns finish', 10_000);
+
+  const annNotices = t.messages.page(one.id).filter(({ content }) => content.startsWith('宿主要重启'));
+  const bobNotices = t.messages.page(two.id).filter(({ content }) => content.startsWith('宿主要重启'));
+  const danNotices = t.messages.page(four.id).filter(({ content }) => content.startsWith('宿主要重启'));
+  const carolNotices = t.messages.page(three.id).filter(({ content }) => content.startsWith('宿主要重启'));
+  assert.equal(annNotices.length, 1, 'ann asked only once');
+  assert.equal(bobNotices.length, 1, 'cold undispatched bob asked once dispatched');
+  assert.equal(danNotices.length, 1, 'warm undispatched dan asked once dispatched');
+  assert.equal(carolNotices.length, 0, 'non-appendable carol never sent wrap-up notice');
+
+  const annTurn = t.a2a.turns(one.id)[0]!;
+  const bobTurn = t.a2a.turns(two.id)[0]!;
+  const danTurn = t.a2a.turns(four.id)[0]!;
+  assert.ok(annTurn.trace?.read.includes(annNotices[0]!.id));
+  assert.ok(bobTurn.trace?.read.includes(bobNotices[0]!.id));
+  assert.ok(danTurn.trace?.read.includes(danNotices[0]!.id));
+  assert.match(bobTurn.inputText, /— 追加 —[\s\S]*宿主要重启/);
+  assert.match(danTurn.inputText, /— 追加 —[\s\S]*宿主要重启/);
+
+  const saved = JSON.parse(readFileSync(pending, 'utf8')) as { stopped: Array<{ topicId: string; memberId: string; turnId?: string }> };
+  assert.deepEqual(
+    saved.stopped.map((s) => `${s.topicId}:${s.memberId}:${s.turnId}`).sort(),
+    [
+      `${one.id}:${ann.id}:${annTurn.id}`,
+      `${two.id}:${bob.id}:${bobTurn.id}`,
+      `${four.id}:${dan.id}:${danTurn.id}`,
+    ].sort(),
+  );
+});
+
+test('restart: canceling a hold before an undispatched turn dispatches never sends a wrap-up notice afterward', async (ctx) => {
+  process.env.HOSTLET_SUPERVISED = '1';
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const { call, choose } = setup(t);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topic = t.topics.create({ title: 'cancel-undispatched' });
+
+  const resume = pauseTurnInput(t);
+  t.say(topic.id, `${mention('ann')} work\n!say ok`);
+  await until(() => t.a2a.live(topic.id).length === 1, 'ann live before dispatch');
+  assert.equal(t.a2a.live(topic.id)[0]!.dispatchedAt, undefined);
+
+  assert.equal((await call('POST', { check: false })).body.now, false);
+  assert.equal((await choose('now')).status, 200);
+  assert.equal(t.messages.page(topic.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
+
+  assert.equal((await call('DELETE')).status, 200);
+  resume();
+  await until(() => t.a2a.live(topic.id).length === 0 && t.history(topic.id).some((line) => line.startsWith('ann: ')), 'ann completes after cancel', 8000);
+  assert.equal(t.messages.page(topic.id).filter(({ content }) => content.startsWith('宿主要重启')).length, 0);
+  assert.equal(t.messages.page(topic.id).filter(({ content }) => content.includes('刚才请你为重启结束那一轮')).length, 0);
 });
