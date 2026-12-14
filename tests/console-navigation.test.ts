@@ -21,7 +21,8 @@ const scriptPaths = ['pdl/engine/i18n.js', 'pdl/engine/core.js', 'pdl/engine/pro
 const scripts = scriptPaths.map((path) => new Script(read(path), { filename: path }));
 
 /** Run the console's navigation with its real page declarations, without mounting the views. */
-function consoleNav(withTopicViews = false, prefs = new Map<string, string>()) {
+/** `early`: library files the page loads before the console app (index.html order), for code that registers on load. */
+function consoleNav(withTopicViews = false, prefs = new Map<string, string>(), early: string[] = []) {
   const layers = new Map<string, object>();
   const location = { hash: '', origin: 'http://localhost:4170' };
   const context = createContext({
@@ -64,6 +65,7 @@ function consoleNav(withTopicViews = false, prefs = new Map<string, string>()) {
   run('Object.keys(themeI18n).forEach((l) => defineI18n(l, themeI18n[l]));');
   load('pdl/library/registry.js', 'pdl/library/fold.js');
   if (withTopicViews) {
+    load(...early);
     load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
     run('ENGINE_PARTS.md = mdLite');
     run('ENGINE_PARTS.openTab = () => {};');
@@ -2311,8 +2313,8 @@ test('plugin source refresh invalidates only the record with a changed value', a
   assert.deepEqual(result, { sameStructure: true, sameFirstItem: true, updated: 'Changed', affected: ['b'], verification: [] });
 });
 
-function topicNav(prefs = new Map<string, string>()) {
-  const nav = consoleNav(true, prefs);
+function topicNav(prefs = new Map<string, string>(), early: string[] = []) {
+  const nav = consoleNav(true, prefs, early);
   nav.load('pdl/engine/i18n.js');
   nav.run(`
     HL.ready = true;
@@ -2326,9 +2328,11 @@ function topicNav(prefs = new Map<string, string>()) {
     };
     const seedStatus = (id, values, group = 'tree') => HL_NAV.state.apply([{ type: 'set', path: hlNavPath(id), group, values }]);
     const seedSearch = (ids) => { HL_NAV.search = { key: hlNavSearchKey(), ids, controller: new AbortController() }; };
-    const branchRows = parent => parent && !treeFoldIsOpen('hl-tree', parent) ? [] : VM.hlNav().tree(parent).items;
-    const rowIn = (parent, id) => branchRows(parent).find(n => n.path === id);
-    const treeOrder = parent => branchRows(parent).map(n => n.path);
+    // Tree rows are keyed by their path; the helpers take topic ids and report them back as ids.
+    const treeKeyOf = id => !id || id === HL_ARCHIVE_NODE ? id : hlTopicKey(id);
+    const branchRows = parent => parent && !treeFoldIsOpen('hl-tree', treeKeyOf(parent)) ? [] : VM.hlNav().tree(treeKeyOf(parent)).items;
+    const rowIn = (parent, id) => branchRows(parent).find(n => (n.id ?? n.path) === id || n.path === id);
+    const treeOrder = parent => branchRows(parent).map(n => n.id ?? n.path);
   `);
   return { ...nav, value: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')')) };
 }
@@ -2553,11 +2557,11 @@ test('bulk folding leaves other views alone and locating reveals the current top
     S.folds['tree:elsewhere'] = { keep: true };
     A.hlTopicFoldAll({ v: 'expand' }); hlNavFollow();
   `);
-  assert.deepEqual(nav.value('opened()'), ['parent', 'quietRoot', 'root']);
+  assert.deepEqual(nav.value('opened()'), ['quietRoot', 'root', 'root/parent']);
   nav.run("hlTopicFolds().__archived__ = true; A.hlTopicFoldAll({ v: 'expand' }); hlNavFollow()");
-  assert.deepEqual(nav.value('opened()'), ['__archived__', 'parent', 'quietRoot', 'root']);
+  assert.deepEqual(nav.value('opened()'), ['__archived__', 'quietRoot', 'root', 'root/parent']);
   nav.run("HU.topicQ = '设计'; A.hlTopicFoldAll({ v: 'collapse' })");
-  assert.deepEqual(nav.value('opened()'), ['__archived__', 'parent', 'quietRoot', 'root']);
+  assert.deepEqual(nav.value('opened()'), ['__archived__', 'quietRoot', 'root', 'root/parent']);
   nav.run("HU.topicQ = ''; A.hlTopicFoldAll({ v: 'collapse' })");
   assert.deepEqual(nav.value('opened()'), []);
   assert.equal(nav.run('S.folds["tree:elsewhere"].keep'), true);
@@ -2575,7 +2579,7 @@ test('bulk folding leaves other views alone and locating reveals the current top
     A.hlTopicLocate();
   `);
   await nav.run('Promise.resolve()');
-  assert.deepEqual(nav.value('opened()'), ['parent', 'root']);
+  assert.deepEqual(nav.value('opened()'), ['root', 'root/parent']);
   assert.equal(nav.run('HU.topicQ'), '');
   assert.equal(nav.run('sidebar.scrollTop'), 185);
   assert.match(nav.run('sidebarSelectors[0]'), /data-id="leaf"/);
@@ -2675,7 +2679,7 @@ test('rendered tree arrows use the same collapsed hint for running and unread de
   const row = (id: string) => {
     const html = nav.run('treeHtml()') as string;
     const match = html.match(/<div class="lr-head"[^>]*>.*?<\/div>/g)
-      ?.find((line) => line.includes('data-id="' + id + '"') || line.includes('data-p="' + id + '"'));
+      ?.find((line) => line.includes('data-id="' + id + '"') || new RegExp('data-p="(?:[^"]*/)?' + id + '"').test(line));
     assert.ok(match, 'rendered row ' + id);
     return match;
   };
@@ -2707,7 +2711,7 @@ test('rendered tree arrows use the same collapsed hint for running and unread de
   assert.match(arrow('top_root'), /aria-expanded="true".*data-i="right"/);
   assert.doesNotMatch(arrow('top_root'), / data-tip=|data-i="doubleRight"/);
   assert.match(arrow('top_mid'), /data-tip="子主题正在运行 · 末端（子主题成员）.*data-i="doubleRight"/);
-  nav.run("hlTopicFolds().top_mid = hlTopicFolds().__archived__ = true");
+  nav.run("hlTopicFolds()[hlTopicKey('top_mid')] = hlTopicFolds().__archived__ = true");
   assert.doesNotMatch(arrow('top_leaf'), /data-i=|data-tip=/);
   assert.match(row('top_leaf'), /3 条未读消息[\s\S]*@actual-owner/);
   for (const id of ['top_mid', '__archived__']) {
@@ -5478,15 +5482,44 @@ test('topic tree fold state persists across reloads via store and restores on lo
     addTopic('leaf', { parentId: 'child' });
     A.hlTopicFoldAll({ v: 'expand' }); hlNavFollow();
   `);
-  assert.deepEqual(nav.value('Object.keys(hlTopicFoldsLoad()).sort()'), ['child', 'root']);
+  assert.deepEqual(nav.value('Object.keys(hlTopicFoldsLoad()).sort()'), ['root', 'root/child']);
   nav.run(`
-    foldTree({ l: 'hl-tree', p: 'child' }, null);
+    foldTree({ l: 'hl-tree', p: 'root/child' }, null);
   `);
   assert.deepEqual(nav.value('Object.keys(hlTopicFoldsLoad()).sort()'), ['root']);
   nav.run(`A.hlTopicFoldAll({ v: 'collapse' });`);
   assert.deepEqual(nav.value('Object.keys(hlTopicFoldsLoad())'), []);
   nav.run(`hlRevealTopic('leaf');`);
-  assert.deepEqual(nav.value('Object.keys(hlTopicFoldsLoad()).sort()'), ['child', 'root']);
+  assert.deepEqual(nav.value('Object.keys(hlTopicFoldsLoad()).sort()'), ['root', 'root/child']);
+});
+
+test('collapsing a topic forgets every open path beneath it, and a moved branch starts closed', () => {
+  const prefs = new Map<string, string>();
+  // rows.js loads before the console app, as in index.html, so the real fold callback is registered.
+  const nav = topicNav(prefs, ['pdl/library/rows.js']);
+  nav.run(`
+    addTopic('root'); addTopic('child', { parentId: 'root' }); addTopic('leaf', { parentId: 'child' });
+    addTopic('other'); addTopic('moved', { parentId: 'other' }); addTopic('deep', { parentId: 'moved' });
+    globalThis.openFolds = () => Object.keys(hlTopicFolds()).filter(k => hlTopicFolds()[k]).sort();
+    A.hlTopicFoldAll({ v: 'expand' }); hlNavFollow();
+  `);
+  const saved = () => Object.keys(JSON.parse(prefs.get('pdl:topicFolds') ?? '{}')).sort();
+  assert.deepEqual(nav.value('openFolds()'), ['other', 'other/moved', 'root', 'root/child']);
+  nav.run(`foldTree({ l: 'hl-tree', p: 'root' }, null);`);
+  assert.deepEqual(nav.value('openFolds()'), ['other', 'other/moved'], 'memory forgets the collapsed branch');
+  assert.deepEqual(saved(), ['other', 'other/moved'], 'storage forgets the collapsed branch');
+  nav.run(`foldTree({ l: 'hl-tree', p: 'root' }, null);`);
+  assert.deepEqual(nav.value('openFolds()'), ['other', 'other/moved', 'root'], 'reopening starts from the first level');
+  assert.equal(nav.value("treeFoldIsOpen('hl-tree', hlTopicKey('child'))"), false);
+
+  // Moving an open branch gives it new paths that were never opened.
+  nav.run(`foldTree({ l: 'hl-tree', p: 'root' }, null); hlRememberTopic(Object.assign({}, hlTopic('moved'), { parentId: 'root' }));`);
+  assert.equal(nav.value("hlTopicKey('moved')"), 'root/moved');
+  nav.run(`foldTree({ l: 'hl-tree', p: 'root' }, null);`);
+  assert.equal(nav.value("treeFoldIsOpen('hl-tree', hlTopicKey('moved'))"), false, 'the moved branch is closed under its new parent');
+  // What was remembered under its old path goes when that parent is collapsed.
+  nav.run(`foldTree({ l: 'hl-tree', p: 'other' }, null);`);
+  assert.deepEqual(nav.value('openFolds()'), ['root']);
 });
 
 test('a row action stays above its fading status when fully revealed', () => {

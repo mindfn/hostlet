@@ -377,18 +377,19 @@ function hlNavFollow() {
   };
   let count = 0, foldsChanged = false;
   const expand = HL_NAV.expand;
-  const visit = function (parent, depth, inside) {
-    const page = hlNavPageAt(parent, depth);
+  const visit = function (parentKey, depth, inside) {
+    const parent = hlTreeId(parentKey), page = hlNavPageAt(parent, depth);
     if (!page.loaded || page.stale) { demand(page, false); return; }
     for (const topic of hlNavRows(parent, extras)) {
+      const key = hlTreeKey(parentKey, topic.id);
       const scope = inside || expand?.root === topic.id;
       if (scope) count++;
       if (!hlNavChild(topic.id)) continue;
-      if (expand && scope && count < HL_NAV_EXPAND_LIMIT && !open[topic.id]) {
-        open[topic.id] = true;
+      if (expand && scope && count < HL_NAV_EXPAND_LIMIT && !open[key]) {
+        open[key] = true;
         foldsChanged = true;
       }
-      if (open[topic.id]) visit(topic.id, depth + 1, scope);
+      if (open[key]) visit(key, depth + 1, scope);
     }
     if (expand && inside && count < HL_NAV_EXPAND_LIMIT && page.next) demand(page, true);
   };
