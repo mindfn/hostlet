@@ -4,7 +4,7 @@ export default function (ui) {
   let expiry, revision = 0;
   let portDraft, keyDraft = '';
   // Cloudflare: authorized zones and existing tunnel hostnames, read only while the channel is idle.
-  let cloud, zone, sub, cloudRead = 0, pairClose;
+  let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -184,6 +184,8 @@ export default function (ui) {
   async function newCode() {
     if (working) return;
     working = true;
+    // The host ends the code being replaced before it answers. That event must not close the dialog.
+    replacing = pairing?.id;
     ui.drawSoon();
     try {
       const next = await ui.request('POST', '/api/devices/pair-start', {});
@@ -191,7 +193,7 @@ export default function (ui) {
       clearPair();
       pairing = next;
       expiry = setTimeout(() => { clearTimeout(expiry); ui.drawSoon(); }, Math.max(0, next.expiresAt - Date.now()));
-    } finally { working = false; ui.drawSoon(); }
+    } finally { working = false; replacing = undefined; ui.drawSoon(); }
   }
   async function pair() {
     if (working) return;
@@ -233,7 +235,7 @@ export default function (ui) {
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
     },
     events: { 'remote.changed': function (change) {
-      if (pairing && change.pairingEnded === pairing.id) {
+      if (pairing && change.pairingEnded === pairing.id && change.pairingEnded !== replacing) {
         // The phone finished pairing, or the code ran out of attempts.
         closePair();
         ui.toast(t(change.paired ? 'paired' : 'codeEnded'));

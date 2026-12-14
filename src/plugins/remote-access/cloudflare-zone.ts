@@ -97,32 +97,39 @@ export async function tunnels(dir: string, list: Zone[]) {
   return all.flat().sort((a, b) => a.hostname.localeCompare(b.hostname));
 }
 
-async function zoneOf(dir: string, domain: string) {
+async function ready(dir: string) {
   const found = await zones(dir);
   if (found.status !== 'ready') {
     if (found.status === 'unavailable') throw new HttpError(502, '暂时无法读取 Cloudflare，请稍后再试');
     throw new HttpError(409, found.status === 'install' ? '未找到 cloudflared，请先安装并加入 PATH' : '还没有授权任何 Cloudflare 域名，请先登录授权');
   }
-  return found.zones.find(z => domain === z.name || domain.endsWith('.' + z.name));
+  return found.zones;
 }
+const zoneFor = (list: Zone[], domain: string) => list.find(z => domain === z.name || domain.endsWith('.' + z.name));
 
-/** Delete the DNS record routing a hostname to a tunnel. Reports whether any other hostname still uses that tunnel. */
+/**
+ * Delete the DNS record routing a hostname to a tunnel. Reports whether a hostname in any authorized domain still
+ * uses that tunnel, in which case the tunnel itself must stay.
+ */
 export async function unroute(dir: string, domain: string) {
-  const zone = await zoneOf(dir, domain);
+  const list = await ready(dir);
+  const zone = zoneFor(list, domain);
   if (!zone) throw new HttpError(409, domain + ' 不在已授权的域名下');
-  const all = await records(zone, 'type=CNAME&per_page=500');
-  const record = all.find(r => r.name.toLowerCase() === domain && tunnelOf(r));
-  if (!record) throw new HttpError(404, domain + ' 没有指向隧道的记录');
-  const id = tunnelOf(record)!;
+  const record = (await records(zone, 'type=CNAME&per_page=500')).find(r => r.name.toLowerCase() === domain);
+  const id = record && tunnelOf(record);
+  if (!record || !id || !uuid.test(id)) throw new HttpError(404, domain + ' 没有指向隧道的记录');
+  // Read every domain before writing, so a failed read cannot leave the tunnel deleted under another hostname.
+  const others = (await Promise.all(list.map(z => records(z, 'type=CNAME&per_page=500')))).flat()
+    .filter(r => r.id !== record.id && tunnelOf(r) === id);
   const res = await zone.get('/dns_records/' + encodeURIComponent(record.id), 'DELETE');
   if (!res.ok) throw new HttpError(502, '删除 ' + domain + ' 的 DNS 记录失败，请检查授权后重试');
-  return { id, cert: zone.cert, shared: all.some(r => r !== record && tunnelOf(r) === id) };
+  return { id, cert: zone.cert, shared: others.length > 0 };
 }
 
 export type Plan = { cert: string; id?: string; needsDns: boolean };
 /** What it takes to serve a hostname: an existing tunnel, a DNS route to add, or a new tunnel. Never replaces DNS. */
 export async function plan(dir: string, domain: string, savedId?: string): Promise<Plan> {
-  const zone = await zoneOf(dir, domain);
+  const zone = zoneFor(await ready(dir), domain);
   if (!zone) throw new HttpError(409, domain + ' 不在已授权的域名下，请先授权它所在的域名');
   if (zone.name === domain) throw new HttpError(400, '请使用子域名，例如 hostlet.' + domain + '，不要占用根域名');
   const record = (await records(zone, 'name=' + encodeURIComponent(domain)))

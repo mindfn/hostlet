@@ -34,7 +34,9 @@ async function fixture(t: TestContext) {
   const pem = '-----BEGIN ARGO TUNNEL TOKEN-----\n' + token + '\n-----END ARGO TUNNEL TOKEN-----';
   writeFileSync(join(cf, 'cert.pem'), pem);
   writeFileSync(join(cf, uuid + '.json'), '{}');
-  const api = { dns: uuid + '.cfargotunnel.com', zone: 'test', http: 200, reads: 0, deleted: [] as string[] };
+  const api = { dns: uuid + '.cfargotunnel.com', zone: 'test', http: 200, reads: 0, deleted: [] as string[],
+    // Another authorized zone (zone id b…b) and extra CNAMEs listed in every zone.
+    other: 'other', extra: [] as { id: string; name: string; type: string; content: string }[] };
   const original = globalThis.fetch;
   t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
     if (!String(input).startsWith('https://api.cloudflare.com/')) return original(input, init);
@@ -42,16 +44,23 @@ async function fixture(t: TestContext) {
     if (init?.method === 'DELETE') {
       // The only write: a tunnel's own DNS record, by record id.
       assert.match(String(input), /\/dns_records\/rec-[a-z.]+$/);
-      api.deleted.push(String(input).split('/').pop()!);
-      api.dns = '';
+      const id = String(input).split('/').pop()!;
+      api.deleted.push(id);
+      if (id === 'rec-pair.test') api.dns = '';
+      api.extra = api.extra.filter(r => r.id !== id);
       return Response.json({ result: {} });
     }
     assert.equal(init?.method ?? 'GET', 'GET');
     assert.equal(init?.redirect, 'error');
     assert.equal(new Headers(init?.headers).get('authorization'), 'Bearer fixture-only');
     const url = new URL(input);
-    const name = url.searchParams.get('name') ?? 'pair.test';
-    const result = !url.pathname.endsWith('/dns_records') ? { name: api.zone } : api.dns ? [{ id: 'rec-' + name, name, type: 'CNAME', content: api.dns }] : [];
+    const zone = url.pathname.includes('/' + 'b'.repeat(32)) ? api.other : api.zone;
+    const name = url.searchParams.get('name');
+    const own = zone === api.zone && api.dns ? [{ id: 'rec-pair.test', name: 'pair.test', type: 'CNAME', content: api.dns }] : [];
+    const listed = [...own, ...api.extra.filter(r => r.name === zone || r.name.endsWith('.' + zone))];
+    const result = !url.pathname.endsWith('/dns_records') ? { name: zone }
+      : name ? (name === 'pair.test' && api.dns ? [{ id: 'rec-pair.test', name, type: 'CNAME', content: api.dns }] : listed.filter(r => r.name === name))
+      : listed;
     return Response.json({ result }, { status: api.http });
   });
   const bin = testDirectory('cf-');
@@ -535,4 +544,51 @@ test('removing a subdomain deletes only its record, then the unused tunnel, and 
   assert.equal(existsSync(join(cf, uuid + '.json')), false);
   assert.equal(JSON.parse(readFileSync(join(dir, 'channel.json'), 'utf8')).channel, undefined);
   assert.equal((await remove()).status, 404);
+});
+
+test('the offline quick-channel cleanup is explicit, idempotent and keeps the port', () => {
+  const home = testDirectory('old-quick-');
+  const dir = join(home, 'data', 'remote-access');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, 'channel.json');
+  const cleanup = (...args: string[]) => execFileSync(process.execPath, ['scripts/drop-remote-quick-channel.ts', home, ...args], { encoding: 'utf8' });
+  writeFileSync(path, '{"port":4288,"enabled":true,"channel":{"kind":"quick"}}');
+  cleanup();
+  assert.equal(JSON.parse(readFileSync(path, 'utf8')).channel.kind, 'quick');
+  cleanup('--apply');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { port: 4288, enabled: false });
+  cleanup('--apply');
+  const named = { port: 4180, enabled: true, channel: { kind: 'named', id: uuid, hostname: 'pair.test', needsDns: false } };
+  writeFileSync(path, JSON.stringify(named));
+  cleanup('--apply');
+  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), named);
+});
+
+test('a second domain keeps its own certificate, and a tunnel shared across domains outlives one removal', integration, async t => {
+  const { api, home, dir, cf } = await fixture(t);
+  const second = '33333333-4444-4555-8666-777777777777';
+  const token = Buffer.from(JSON.stringify({ zoneID: 'b'.repeat(32), apiToken: 'fixture-only' })).toString('base64');
+  mkdirSync(join(dir, 'certs'), { recursive: true });
+  writeFileSync(join(dir, 'certs', 'b'.repeat(32) + '.pem'), '-----BEGIN ARGO TUNNEL TOKEN-----\n' + token + '\n-----END ARGO TUNNEL TOKEN-----');
+  // A tunnel created with the second certificate keeps its credentials next to it.
+  writeFileSync(join(dir, 'certs', second + '.json'), '{}');
+  api.extra = [
+    { id: 'rec-a.other', name: 'a.other', type: 'CNAME', content: second + '.cfargotunnel.com' },
+    { id: 'rec-b.test', name: 'b.test', type: 'CNAME', content: second + '.cfargotunnel.com' },
+  ];
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const view = (await local.read('/api/remote/cloudflare')).json();
+  assert.deepEqual(view.zones, ['other', 'test']);
+  assert.deepEqual(view.tunnels.map((x: { hostname: string; usable: boolean }) => [x.hostname, x.usable]),
+    [['a.other', true], ['b.test', true], ['pair.test', true]]);
+  const remove = (hostname: string) => local.read('/api/remote/remove', 'POST', { hostname });
+  assert.deepEqual((await remove('a.other')).json(), { tunnelDeleted: false }, 'b.test in another domain still uses it');
+  assert.equal(existsSync(join(dir, 'certs', second + '.json')), true);
+  assert.deepEqual((await remove('b.test')).json(), { tunnelDeleted: true });
+  assert.equal(existsSync(join(dir, 'certs', second + '.json')), false);
+  assert.equal(readFileSync(join(dir, 'calls'), 'utf8').match(new RegExp('delete -f ' + second, 'g'))?.length, 1);
+  assert.deepEqual(api.deleted, ['rec-a.other', 'rec-b.test']);
+  assert.equal(existsSync(join(cf, uuid + '.json')), true, 'unrelated credentials stay');
 });
