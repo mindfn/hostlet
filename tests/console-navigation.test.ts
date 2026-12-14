@@ -5537,10 +5537,70 @@ test('the rendered project tree exposes the actions granted to each row', () => 
       return JSON.stringify(menuItems(key).map(item => item.data.op));
     };
   `);
-  assert.equal(nav.run('ops({ dir: true, canEdit: true, canMkdir: true })'), '["copy","rename","mkdir","remove"]');
-  assert.equal(nav.run('ops({ canEdit: true })'), '["copy","rename","remove"]');
-  assert.equal(nav.run('ops({ dir: true, canMkdir: true })'), '["copy","mkdir"]');
-  assert.equal(nav.run('ops({})'), '["copy"]');
+  assert.equal(nav.run('ops({ dir: true, canEdit: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","rename","mkdir","remove"]');
+  assert.equal(nav.run('ops({ canEdit: true, revealLabel: "在访达中显示" })'), '["copy","reveal","rename","remove"]');
+  assert.equal(nav.run('ops({ dir: true, canMkdir: true, revealLabel: "在访达中打开" })'), '["copy","reveal","mkdir"]');
+  assert.equal(nav.run('ops({ revealLabel: "在访达中显示" })'), '["copy","reveal"]');
+});
+
+test('file tree rows expose platform-appropriate reveal labels and post to /reveal for roots, folders and files', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    const topic = { id: 'top_rev', title: 't', archivedAt: null, view: null };
+    fixtureTopics([topic]);
+    HL.topic = { id: topic.id, text: '' };
+    globalThis.__reveals = [];
+    hlFetch = async (method, url, body) => {
+      if (method === 'POST' && url === '/api/topics/top_rev/reveal') {
+        globalThis.__reveals.push(body);
+        return {};
+      }
+      if (url.endsWith('/roots')) {
+        return [
+          { root: '0', name: '主题目录', dir: '/topics/top_rev' },
+          { root: 'ref_proj', name: '/proj', dir: '/proj' },
+        ];
+      }
+      if (url.includes('/files?')) {
+        const q = new URLSearchParams(url.slice(url.indexOf('?') + 1));
+        if (q.get('root') === '0' && q.get('dir') === '') {
+          return [
+            { name: 'tmp', path: 'tmp', fullPath: '/topics/top_rev/tmp', dir: true },
+            { name: 'summary.md', path: 'summary.md', fullPath: '/topics/top_rev/summary.md', dir: false, size: 12 },
+          ];
+        }
+        return [];
+      }
+      return [];
+    };
+    render = () => {};
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run("foldTreeEnsure('hl-files')['0:'] = true; VM['plugin:works/hlFiles']();");
+  await flushConsolePromises();
+
+  const macModel = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlFiles']().tree)") as string) as Record<string, Array<{ path: string; revealLabel: string }>>;
+  assert.equal(macModel[''].find((r) => r.path === '0:')?.revealLabel, '在访达中打开');
+  assert.equal(macModel[''].find((r) => r.path === 'ref_proj:')?.revealLabel, '在访达中打开');
+  assert.equal(macModel['0:'].find((r) => r.path === '0:tmp')?.revealLabel, '在访达中打开');
+  assert.equal(macModel['0:'].find((r) => r.path === '0:summary.md')?.revealLabel, '在访达中显示');
+
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: '0:' })");
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: 'ref_proj:' })");
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: '0:tmp' })");
+  await nav.run("A['plugin:works/hlFileTreeAction']({ op: 'reveal', k: '0:summary.md' })");
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalThis.__reveals)') as string), [
+    { root: '0', path: '' },
+    { root: 'ref_proj', path: '' },
+    { root: '0', path: 'tmp' },
+    { root: '0', path: 'summary.md' },
+  ]);
+
+  // Non-Mac platforms use generic file manager wording for both folders and files.
+  nav.run("navigator.platform = 'Win32';");
+  const winModel = JSON.parse(nav.run("JSON.stringify(VM['plugin:works/hlFiles']().tree)") as string) as Record<string, Array<{ path: string; revealLabel: string }>>;
+  assert.equal(winModel['0:'].find((r) => r.path === '0:tmp')?.revealLabel, '在文件系统中打开');
+  assert.equal(winModel['0:'].find((r) => r.path === '0:summary.md')?.revealLabel, '在文件系统中打开');
 });
 
 test('the finder rejects old responses, pages results and keeps them during fixed-address navigation', async () => {
@@ -16732,8 +16792,9 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
   assert.match(dragCss, /@media \(pointer: coarse\)[\s\S]*#scrim\[data-lightbox\]\s*\{[^}]*var\(--shade\)/);
   assert.match(widgetsCss, /\.media-zoom-view\s*\{[^}]*touch-action:\s*none;/);
   assert.match(widgetsCss, /@media \(pointer: coarse\)[\s\S]*\.media-zoom-bar\s*\{\s*display:\s*none;\s*\}/);
-  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.toolbar:has\(> \.send\)\s*\{\s*display:\s*contents;\s*\}/);
-  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.lane\[data-attach="straddle"\]\s*\{\s*translate:\s*none;\s*\}/);
+  assert.doesNotMatch(streamCss, /@media \(max-width: 640px\)[\s\S]*display:\s*contents/);
+  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*border-radius:\s*var\(--r-xl\)\s+var\(--r-xl\)\s+0\s+0;/);
+  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.main-col:has\(\.composer\)/);
 });
 
 test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, tap blurs composer, and placeholder avoids iOS contact autofill words', () => {
@@ -16819,4 +16880,40 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
   assert.equal(snav.run('_farBackNearBottom'), false, 'hidden again near bottom');
   assert.equal(snav.run('_blursBeforeTap'), 0, 'link tap and scroll drag do not blur');
   assert.equal(snav.run('_blursAfterTap'), 1, 'clean tap on stream blurs active composer');
+
+  // Behavioral check on web.js: tracks baseline height so --safe-bottom becomes 0px even when iOS standalone PWA shrinks window.innerHeight alongside visualViewport.height, and resets on orientation change.
+  const wnav = consoleNav(true);
+  wnav.run(`
+    const _vpListeners = {}, _winListeners = {};
+    const _props = new Map();
+    document.documentElement = {
+      style: {
+        setProperty(k, v) { _props.set(k, v); },
+        removeProperty(k) { _props.delete(k); },
+      },
+    };
+    window.matchMedia = q => ({ matches: q === '(pointer: coarse)' });
+    window.innerHeight = 852;
+    window.addEventListener = (t, fn) => { (_winListeners[t] ||= []).push(fn); };
+    window.visualViewport = {
+      width: 393, height: 852, offsetTop: 0, scale: 1,
+      addEventListener(t, fn) { (_vpListeners[t] ||= []).push(fn); },
+    };
+    globalThis.PLATFORM = {};
+    platformProvide = () => {};
+    var _vp = window.visualViewport, _vpL = _vpListeners, _cssProps = _props;
+  `);
+  wnav.load('pdl/platform/web.js');
+  assert.equal(wnav.run("_cssProps.get('--visual-height')"), '852px');
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
+  // Standalone PWA keyboard open: both innerHeight and visualViewport.height shrink together.
+  wnav.run("window.innerHeight = 460; _vp.height = 460; _vpL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run("_cssProps.get('--visual-height')"), '460px');
+  assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '0px');
+  // Keyboard closes: restores env(safe-area-inset-bottom).
+  wnav.run("window.innerHeight = 852; _vp.height = 852; _vpL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
+  // Rotate to landscape: width changes >20px, resets baseline so landscape height is not misread as an open keyboard.
+  wnav.run("_vp.width = 852; window.innerHeight = 393; _vp.height = 393; _vpL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
 });
