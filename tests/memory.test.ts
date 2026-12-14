@@ -1560,4 +1560,22 @@ test('progressive relaxation and cross-topic RSI case study hit draft and shared
   assert.equal(resT3.degraded, 'connection');
   assert.equal(resT3.by, 'exact');
   assert.deepEqual(resT3.hits.map((h) => h.id), [exactTier2.id, twoTerms.id, oneTermNewer.id, oneTermOlder.id]);
+
+  // Message exact fallback does not match topic title words that are absent from the message text.
+  const titleOnly = await memory.search('Exact Tiers nonexistentmarker', { topicId: exactTopic.id, kinds: ['message'] });
+  assert.equal(titleOnly.total, 0);
+
+  // Switch back to fts-tree: a single rare word in a long query (outside the time window) must not shadow
+  // broader matching words into 0 results; it degrades cleanly to searchExact and hits the recent RSI files.
+  await selectMemory(t, 'fts-tree');
+  const oldTopic = t.topics.create({ title: 'Old Training Notes' });
+  const oldRare = t.messages.publish({ topicId: oldTopic.id, from: owner, content: 'raretrainonlytoken' });
+  store.db.prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(baseTime - 60_000, oldRare.id);
+  await memory.rebuild();
+  const longWithOldRare = await memory.search('RSI 两 层 算 子 raretrainonlytoken', {
+    scope: 'all', since: new Date(baseTime - 1_000).toISOString(), limit: 10,
+  });
+  assert.equal(longWithOldRare.degraded, 'broad');
+  assert.equal(longWithOldRare.by, 'exact');
+  assert.ok(longWithOldRare.hits.some((h) => h.id === draftId), 'broad fallback hits recent draft instead of returning 0 from out-of-window rare token');
 });

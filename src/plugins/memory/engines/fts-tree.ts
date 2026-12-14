@@ -12,7 +12,7 @@ import type { Passage } from './fts-tree-text.ts';
 import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const INDEX_BATCH = 200;
 const PASSAGE_BUDGET = 512;
 const QUERY_TERMS = 16;
@@ -332,15 +332,15 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
       }
       if (sawBroad && !rows.length && unique.length > 1) {
         const { rare, rarest } = rareTokens(unique);
-        if (rare.length) {
+        if (rare.length && rare.length * 2 >= unique.length) {
           const found = lexical(rare.map(ftsPhrase).join(' OR '), scope);
-          if (found !== undefined) {
+          if (found?.length) {
             rows = found;
             sawBroad = false;
           }
-        } else if (rarest && scope.args.length) {
+        } else if (rarest && unique.length <= 2 && scope.args.length) {
           const found = lexical(ftsPhrase(rarest), scope);
-          if (found !== undefined) {
+          if (found?.length) {
             rows = found;
             sawBroad = false;
           }
