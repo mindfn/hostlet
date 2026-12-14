@@ -91,6 +91,7 @@ export function openDevices(home: Home, file: string, changed: (ended?: string, 
   };
 }
 
-export function renewCookie(res: ServerResponse, credential: string) {
-  res.setHeader('set-cookie', 'hostlet_session=' + credential + '; HttpOnly; SameSite=Strict; Secure; Path=/; Max-Age=' + MAX_AGE);
+// Browsers drop a Secure cookie on plain HTTP, so a LAN origin gets one without it.
+export function renewCookie(res: ServerResponse, credential: string, secure: boolean) {
+  res.setHeader('set-cookie', 'hostlet_session=' + credential + '; HttpOnly; SameSite=Strict;' + (secure ? ' Secure;' : '') + ' Path=/; Max-Age=' + MAX_AGE);
 }

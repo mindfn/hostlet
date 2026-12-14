@@ -1,0 +1,153 @@
+import { randomBytes } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { HttpError, startChild, type Child } from 'hostlet/sdk';
+
+/**
+ * A public server reached with the user's own SSH command line (for example `ssh my-server`). The plugin never runs a
+ * shell locally: the line is split into plain arguments, and only option-like tokens are accepted.
+ */
+export function sshCommand(line: unknown) {
+  if (typeof line !== 'string') throw new HttpError(400, '请填写一行 SSH 连接命令，例如 ssh my-server');
+  const argv = line.trim().split(/\s+/);
+  if (argv[0] !== 'ssh' || argv.length < 2) throw new HttpError(400, '连接命令要以 ssh 开头，例如 ssh my-server 或 ssh -p 2222 root@1.2.3.4');
+  if (!argv.slice(1).every(token => /^[\w@.:/=+,~%-]+$/.test(token))) {
+    throw new HttpError(400, '连接命令只能包含 ssh 的参数和目标主机，不能有引号、分号、管道等符号');
+  }
+  if (argv.some(token => /^-(?!o)[A-Za-z]*[NTRLDfWG]/.test(token))) throw new HttpError(400, '连接命令里不要带端口转发或后台参数，插件会自己加');
+  return argv.slice(1);
+}
+
+const options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3'];
+
+function run(argv: string[], cwd: string, timeout: number, onLine: (line: string) => void = () => {}) {
+  let output = '';
+  const child = startChild('ssh', [...options, ...argv], {
+    cwd, env: {}, onLine(line) { if (output.length < 65536) output += line + '\n'; onLine(line); },
+  });
+  const timer = setTimeout(() => child.kill(), timeout);
+  return child.exited.then(result => ({ ...result, output }), error => { throw error; }).finally(() => clearTimeout(timer));
+}
+
+/** Connect once without a terminal, so a password prompt or an unknown host key fails with ssh's own message. */
+export async function probe(args: string[], cwd: string) {
+  const result = await run([...args, 'true'], cwd, 30_000);
+  if (result.code !== 0) {
+    const reason = result.stderr.trim().split('\n').filter(Boolean).at(-1) ?? '未知错误';
+    throw new HttpError(409, '无法用这行命令登录服务器：' + reason + '。请先在终端里确认它能免密码登录。');
+  }
+}
+
+/** The address the SSH configuration resolves to, as the IPv4 address an sslip.io name can encode. */
+export async function publicAddress(args: string[], cwd: string) {
+  let host = '';
+  const child = startChild('ssh', ['-G', ...args], { cwd, env: {}, onLine(line) {
+    const match = /^hostname\s+(\S+)$/.exec(line.trim());
+    if (match) host = match[1]!;
+  } });
+  await child.exited;
+  if (!host) throw new HttpError(409, '无法从 SSH 配置读出服务器地址');
+  const ip = isIP(host) === 4 ? host : (await lookup(host, { family: 4 }).catch(() => undefined))?.address;
+  if (!ip || /^(10|127)\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\./.test(ip)) {
+    throw new HttpError(409, '服务器地址 ' + host + ' 不是公网 IPv4，无法自动生成 HTTPS 域名');
+  }
+  return ip;
+}
+
+export const sslipName = (ip: string) => 'h-' + randomBytes(3).toString('hex') + '.' + ip.replaceAll('.', '-') + '.sslip.io';
+export const remotePort = () => 20000 + randomBytes(2).readUInt16BE(0) % 10000;
+
+// POSIX shell, run on the server through the user's SSH command. Assumes nothing is installed: it installs Caddy, adds
+// one site file that reverse-proxies the hostname to a loopback port, and waits for the certificate.
+const DEPLOY = String.raw`set -eu
+host="$1"; port="$2"
+say() { echo "HOSTLET_$1"; }
+SUDO=""
+if [ "$(id -u)" != 0 ]; then
+  if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; else say "ERROR root"; exit 10; fi
+fi
+# Check the ports before installing anything, so a busy server is left as it was.
+others=$( { $SUDO ss -ltnpH 2>/dev/null || true; } | awk '$4 ~ /:(80|443)$/' | grep -v '"caddy"' || true)
+if [ -n "$others" ]; then say "ERROR ports"; echo "$others"; exit 12; fi
+if ! command -v caddy >/dev/null 2>&1; then
+  say "STEP install"
+  if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    $SUDO apt-get update -qq >/dev/null
+    $SUDO apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | $SUDO gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+    curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt | $SUDO tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+    $SUDO apt-get update -qq >/dev/null
+    $SUDO apt-get install -y -qq caddy >/dev/null
+  elif command -v dnf >/dev/null 2>&1; then
+    $SUDO dnf install -y -q 'dnf-command(copr)' >/dev/null && $SUDO dnf copr enable -y @caddy/caddy >/dev/null && $SUDO dnf install -y -q caddy >/dev/null
+  elif command -v apk >/dev/null 2>&1; then
+    $SUDO apk add -q caddy curl
+  else say "ERROR package"; exit 11; fi
+fi
+say "STEP configure"
+$SUDO mkdir -p /etc/caddy/hostlet.d
+printf '%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\tflush_interval -1\n\t}\n}\n' "$host" "$port" | $SUDO tee /etc/caddy/hostlet.d/hostlet.caddy >/dev/null
+[ -f /etc/caddy/Caddyfile ] || $SUDO touch /etc/caddy/Caddyfile
+grep -qF 'import /etc/caddy/hostlet.d/*' /etc/caddy/Caddyfile || printf '\nimport /etc/caddy/hostlet.d/*\n' | $SUDO tee -a /etc/caddy/Caddyfile >/dev/null
+$SUDO caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || { say "ERROR config"; exit 13; }
+if command -v systemctl >/dev/null 2>&1; then
+  $SUDO systemctl enable caddy >/dev/null 2>&1 || true
+  $SUDO systemctl reload-or-restart caddy
+elif command -v rc-service >/dev/null 2>&1; then
+  $SUDO rc-update add caddy >/dev/null 2>&1 || true
+  $SUDO rc-service caddy restart >/dev/null
+else say "ERROR service"; exit 14; fi
+say "STEP certificate"
+i=0
+while [ $i -lt 45 ]; do
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "https://$host/" || true)
+  [ "$code" != 000 ] && { say OK; exit 0; }
+  i=$((i + 1)); sleep 2
+done
+say "ERROR certificate"; exit 15
+`;
+
+const UNDEPLOY = String.raw`set -eu
+SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo -n"
+$SUDO rm -f /etc/caddy/hostlet.d/hostlet.caddy
+if command -v systemctl >/dev/null 2>&1; then $SUDO systemctl reload caddy 2>/dev/null || true
+elif command -v rc-service >/dev/null 2>&1; then $SUDO rc-service caddy reload 2>/dev/null || true; fi
+echo HOSTLET_OK
+`;
+
+// The script travels as base64 in the remote command, so no local or remote quoting is involved.
+const remote = (script: string, ...params: string[]) =>
+  ['printf', '%s', Buffer.from(script).toString('base64'), '|', 'base64', '-d', '|', 'sh', '-s', '--', ...params].join(' ');
+
+const REASONS: Record<string, string> = {
+  root: '登录用户不是 root，也不能免密码 sudo。请换成 root 或配置免密码 sudo。',
+  package: '服务器上没有 apt、dnf 或 apk，无法自动安装 Caddy。',
+  ports: '服务器的 80 或 443 端口已被其他程序占用。请换一台空服务器，或先停掉占用端口的程序。',
+  config: 'Caddy 配置校验失败。',
+  service: '服务器上没有 systemd 或 OpenRC，无法启动 Caddy。',
+  certificate: 'HTTPS 证书在 90 秒内没有签下来。请确认服务器的 80 和 443 端口对公网开放，再重试。',
+};
+
+export async function deploy(args: string[], cwd: string, host: string, port: number, step: (name: string) => void) {
+  let failure = '';
+  const result = await run([...args, remote(DEPLOY, host, String(port))], cwd, 10 * 60_000, line => {
+    const match = /^HOSTLET_(STEP|ERROR) (\w+)/.exec(line);
+    if (match?.[1] === 'STEP') step(match[2]!);
+    if (match?.[1] === 'ERROR') failure = match[2]!;
+  });
+  if (result.code === 0 && result.output.includes('HOSTLET_OK')) return;
+  throw new HttpError(409, REASONS[failure] ?? '部署脚本失败：' + (result.stderr.trim().split('\n').at(-1) || '退出码 ' + result.code));
+}
+
+export async function undeploy(args: string[], cwd: string) {
+  const result = await run([...args, remote(UNDEPLOY)], cwd, 60_000);
+  if (result.code !== 0) throw new HttpError(409, '没能清除服务器上的配置，请检查 SSH 连接后重试');
+}
+
+/** Keep a reverse forward from the server's loopback port to the local gateway. */
+export function forward(args: string[], cwd: string, port: number, target: string): Child {
+  const { hostname: host, port: local } = new URL(target);
+  return startChild('ssh', [...options, '-N', '-T', '-o', 'ExitOnForwardFailure=yes',
+    '-R', '127.0.0.1:' + port + ':' + host + ':' + local, ...args], { cwd, env: {}, onLine: () => {} });
+}

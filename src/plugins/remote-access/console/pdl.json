@@ -59,12 +59,18 @@
         "act": "plugin:remote-access/method",
         "label": "t:remote-access.method"
        }
+      },
+      {
+       "label": "t:remote-access.status",
+       "value": "$.status"
+      },
+      {
+       "label": "t:remote-access.address",
+       "value": "$.address",
+       "when": "$.address",
+       "mono": true
       }
-     ]
-    },
-    {
-     "type": "section",
-     "title": "Cloudflare",
+     ],
      "actions": [
       {
        "type": "button",
@@ -75,7 +81,17 @@
        "icon": "unlink",
        "iconOnly": true
       }
-     ],
+     ]
+    },
+    {
+     "type": "notice",
+     "text": "$.error",
+     "tone": "warn",
+     "when": "$.error"
+    },
+    {
+     "type": "section",
+     "title": "Cloudflare",
      "blocks": [
       {
        "type": "text",
@@ -139,16 +155,6 @@
           "icon": "plus",
           "cancel": "plugin:remote-access/cancelSub"
          }
-        },
-        {
-         "label": "t:remote-access.status",
-         "value": "$.status"
-        },
-        {
-         "label": "t:remote-access.address",
-         "value": "$.address",
-         "when": "$.address",
-         "mono": true
         }
        ]
       },
@@ -199,12 +205,142 @@
          }
         ]
        }
+      }
+     ],
+     "when": "$.cf"
+    },
+    {
+     "type": "section",
+     "title": "t:remote-access.lan",
+     "when": "$.lanShown",
+     "blocks": [
+      {
+       "type": "notice",
+       "text": "t:remote-access.lanWarn",
+       "tone": "warn"
+      },
+      {
+       "type": "text",
+       "variant": "para",
+       "text": "t:remote-access.checking",
+       "when": "$.lanReading"
+      },
+      {
+       "type": "text",
+       "variant": "para",
+       "text": "t:remote-access.lanNone",
+       "when": "$.lanEmpty"
+      },
+      {
+       "type": "list",
+       "id": "remote-lan",
+       "from": "$.lanRows",
+       "row": {
+        "layout": "two",
+        "key": "@address",
+        "title": "@address",
+        "sub": "@detail",
+        "cols": [
+         {
+          "control": {
+           "type": "button",
+           "act": "plugin:remote-access/useLan",
+           "args": {
+            "address": "@address"
+           },
+           "label": "t:remote-access.connect",
+           "icon": "link",
+           "iconOnly": true,
+           "disabled": "$.busy"
+          }
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "title": "t:remote-access.server",
+     "when": "$.serverShown",
+     "blocks": [
+      {
+       "type": "text",
+       "variant": "para",
+       "text": "t:remote-access.serverGuide",
+       "when": "$.canDeploy"
+      },
+      {
+       "type": "settings",
+       "rows": [
+        {
+         "label": "t:remote-access.sshCommand",
+         "when": "$.canDeploy",
+         "kind": "field",
+         "id": "remote-ssh",
+         "control": {
+          "type": "input",
+          "id": "remote-ssh",
+          "value": "$.ssh",
+          "input": "plugin:remote-access/ssh",
+          "label": "t:remote-access.sshCommand",
+          "placeholder": "ssh my-server",
+          "max": 512,
+          "mono": true,
+          "disabled": "$.busy",
+          "go": "plugin:remote-access/deploy",
+          "goLabel": "t:remote-access.deploy",
+          "cancel": "plugin:remote-access/cancelSsh"
+         }
+        },
+        {
+         "label": "t:remote-access.deploying",
+         "value": "$.deployStep",
+         "when": "$.deployStep"
+        },
+        {
+         "label": "t:remote-access.sshCommand",
+         "value": "$.serverCommand",
+         "mono": true,
+         "when": "$.deployed"
+        },
+        {
+         "label": "t:remote-access.serverHost",
+         "value": "$.serverHost",
+         "mono": true,
+         "when": "$.deployed"
+        },
+        {
+         "label": "t:remote-access.tunnelLabel",
+         "when": "$.deployed",
+         "control": {
+          "type": "button",
+          "label": "t:remote-access.connect",
+          "act": "plugin:remote-access/serverStart",
+          "primary": true,
+          "disabled": "$.busy",
+          "icon": "link"
+         }
+        },
+        {
+         "label": "t:remote-access.undeploy",
+         "when": "$.deployed",
+         "control": {
+          "type": "button",
+          "label": "t:remote-access.undeploy",
+          "act": "plugin:remote-access/undeploy",
+          "disabled": "$.busy",
+          "icon": "trash",
+          "iconOnly": true
+         }
+        }
+       ]
       },
       {
        "type": "notice",
-       "text": "$.error",
+       "text": "$.deployError",
        "tone": "warn",
-       "when": "$.error"
+       "when": "$.deployError"
       }
      ]
     },
@@ -413,7 +549,6 @@
    "provider": "通道",
    "lan": "局域网",
    "server": "公网服务器",
-   "later": "暂未开放",
    "guide": "① 安装 cloudflared　② 授权域名　③ 选择已有子域，或新建一个",
    "checking": "正在读取…",
    "account": "Cloudflare 账号",
@@ -434,7 +569,7 @@
    "on": "进程已启动",
    "address": "接入地址",
    "pair": "设备接入",
-   "connectFirst": "连接隧道后，可在这里生成二维码和配对码。",
+   "connectFirst": "连接通道后，可在这里生成二维码和配对码。",
    "generate": "生成接入二维码",
    "replace": "更换配对码",
    "code": "设备配对码",
@@ -481,7 +616,26 @@
    "remove": "删除子域",
    "confirmRemove": "删除 {0} 的 DNS 记录？没有其他子域再用这条隧道时，会一并删除 Cloudflare 上的隧道和本机凭据。",
    "apexNote": "根域名不能用于接入，建议删除这条记录。",
-   "foreignNote": "本机没有这条隧道的凭据，不能连接。"
+   "foreignNote": "本机没有这条隧道的凭据，不能连接。",
+   "lanWarn": "局域网走明文 HTTP：只在可信的家庭或办公网络用；手机上能添加到主屏幕，但不能离线打开，也收不到推送。",
+   "lanNone": "没找到可用的局域网地址，请确认电脑已连上 Wi-Fi 或有线网络。",
+   "lanConnect": "使用局域网",
+   "lanConfirm": "网关将监听 {0}，同一网络里的设备可以访问它（仍需配对）。继续？",
+   "serverGuide": "准备一台能 SSH 登录、80 和 443 端口对公网开放的空白 Linux 服务器。在下面填一行能免密码登录它的命令，插件会自动安装 Caddy、申请 HTTPS 证书，再把服务器接回这台电脑。",
+   "sshCommand": "SSH 连接命令",
+   "sshHint": "请填一行以 ssh 开头的连接命令，例如 ssh my-server。",
+   "deploy": "部署到服务器",
+   "deployConfirm": "用「{0}」登录服务器，安装 Caddy（已装则跳过），添加一个 sslip.io 域名的站点并申请证书。服务器的 80、443 端口不能被其他程序占用。继续？",
+   "deploying": "部署进度",
+   "serverHost": "接入域名",
+   "tunnelLabel": "通道",
+   "undeploy": "移除服务器配置",
+   "undeployConfirm": "删除服务器上为 {0} 添加的 Caddy 站点配置，并忘记这台服务器？Caddy 本身会保留。",
+   "step.probe": "正在登录服务器…",
+   "step.install": "正在安装 Caddy…",
+   "step.configure": "正在配置站点…",
+   "step.certificate": "正在申请 HTTPS 证书…",
+   "stopFirst": "请先断开当前通道"
   },
   "en": {
    "title": "Remote access",
@@ -491,7 +645,6 @@
    "provider": "Provider",
    "lan": "LAN",
    "server": "Public server",
-   "later": "Coming later",
    "guide": "① Install cloudflared　② Authorize a domain　③ Pick an existing subdomain or create one",
    "checking": "Reading…",
    "account": "Cloudflare account",
@@ -512,7 +665,7 @@
    "on": "Process started",
    "address": "Address",
    "pair": "Pair a device",
-   "connectFirst": "Connect a tunnel to generate a QR code and a pairing code.",
+   "connectFirst": "Connect a channel to generate a QR code and a pairing code.",
    "generate": "Generate QR code",
    "replace": "New pairing code",
    "code": "Pairing code",
@@ -559,7 +712,26 @@
    "remove": "Remove subdomain",
    "confirmRemove": "Delete the DNS record for {0}? If no other subdomain uses its tunnel, the Cloudflare tunnel and its local credentials are deleted too.",
    "apexNote": "The domain apex can't be used for access. Removing this record is recommended.",
-   "foreignNote": "This computer has no credentials for this tunnel, so it can't connect."
+   "foreignNote": "This computer has no credentials for this tunnel, so it can't connect.",
+   "lanWarn": "The LAN uses plain HTTP: use it only on a trusted home or office network. The phone can add it to the Home Screen, but it won't open offline or receive notifications.",
+   "lanNone": "No LAN address found. Check that this computer is on Wi-Fi or Ethernet.",
+   "lanConnect": "Use the LAN",
+   "lanConfirm": "The gateway will listen on {0}, reachable by devices on the same network (pairing is still required). Continue?",
+   "serverGuide": "Use a blank Linux server you can SSH into, with ports 80 and 443 open to the internet. Enter one command that logs in without a password; the plugin installs Caddy, gets an HTTPS certificate and connects the server back to this computer.",
+   "sshCommand": "SSH command",
+   "sshHint": "Enter one command starting with ssh, for example ssh my-server.",
+   "deploy": "Deploy to server",
+   "deployConfirm": "Log in with \"{0}\", install Caddy (skipped if present), add a site for an sslip.io name and get its certificate. Ports 80 and 443 on the server must be free. Continue?",
+   "deploying": "Progress",
+   "serverHost": "Hostname",
+   "tunnelLabel": "Channel",
+   "undeploy": "Remove server setup",
+   "undeployConfirm": "Delete the Caddy site added for {0} and forget this server? Caddy itself stays installed.",
+   "step.probe": "Logging in…",
+   "step.install": "Installing Caddy…",
+   "step.configure": "Configuring the site…",
+   "step.certificate": "Getting the HTTPS certificate…",
+   "stopFirst": "Disconnect the current channel first"
   }
  }
 }

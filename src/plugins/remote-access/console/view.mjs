@@ -5,6 +5,8 @@ export default function (ui) {
   let portDraft, keyDraft = '';
   // Cloudflare: authorized zones and existing tunnel hostnames, read only while the channel is idle.
   let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
+  // The method shown while idle; a running channel shows its own. LAN addresses are read when that method is shown.
+  let method, lan, sshDraft;
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -40,6 +42,7 @@ export default function (ui) {
       if (next.port !== status?.port) portDraft = undefined;
       const idle = !next.active && !next.busy;
       if (idle && (!status || status.active || !cloud)) void readCloud();
+      if (idle && (method ?? next.channel?.kind) === 'lan' && !lan) void readLan();
       status = next;
       list = devices;
       ui.render();
@@ -53,7 +56,7 @@ export default function (ui) {
   // goField handles submission and cancellation but doesn't forward native input options.
   function syncFields() {
     const busy = isBusy();
-    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-sub', 63]]) {
+    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-sub', 63], ['remote-ssh', 512]]) {
       const input = document.getElementById(id);
       if (!input) continue;
       if (id === 'remote-key') {
@@ -73,21 +76,30 @@ export default function (ui) {
     const busy = isBusy();
     const active = !!status?.active;
     const idle = !!status && !active;
-    const ready = idle && cloud?.status === 'ready';
+    const kind = { named: 'cloudflare', lan: 'lan', server: 'server' }[status?.channel?.kind];
+    const shown = active ? kind : method ?? kind ?? 'cloudflare';
+    const cf = idle && shown === 'cloudflare';
+    const ready = cf && cloud?.status === 'ready';
     const tunnels = ready ? cloud.tunnels : [];
+    const deploying = status?.deploying, deployed = status?.server;
     return {
-      method: 'cloudflare',
-      methods: [
-        { v: 'cloudflare', label: 'Cloudflare' },
-        { v: 'lan', label: t('lan'), why: t('later') },
-        { v: 'server', label: t('server'), why: t('later') },
-      ],
-      busy, active, idle,
+      method: shown,
+      methods: [['cloudflare', 'Cloudflare'], ['lan', t('lan')], ['server', t('server')]].map(([v, label]) =>
+        ({ v, label, why: (active || busy) && v !== shown ? t('stopFirst') : undefined })),
+      busy, active, idle, cf,
+      lanShown: idle && shown === 'lan', lanReading: idle && shown === 'lan' && !lan,
+      lanRows: (lan || []).map(a => ({ address: a.address, detail: a.name })), lanEmpty: !!lan && !lan.length,
+      serverShown: idle && shown === 'server',
+      canDeploy: idle && shown === 'server' && !deployed && !(deploying && !deploying.error),
+      ssh: sshDraft ?? '',
+      deployStep: deploying && !deploying.error ? t('step.' + deploying.step) : '',
+      deployError: idle && shown === 'server' ? deploying?.error || '' : '',
+      deployed: idle && shown === 'server' && !!deployed, serverCommand: deployed?.command, serverHost: deployed?.hostname,
       port: portDraft ?? status?.port,
       protected: status?.protected, keyLabel: t(status?.protected ? 'modify' : 'set'),
-      reading: idle && !cloud, ready,
-      problem: idle && cloud && cloud.status !== 'ready' ? t(cloud.status) : '',
-      login: idle && cloud?.status !== 'install' && !!cloud, loginLabel: t(ready ? 'grantMore' : 'signIn'),
+      reading: cf && !cloud, ready,
+      problem: cf && cloud && cloud.status !== 'ready' ? t(cloud.status) : '',
+      login: cf && cloud?.status !== 'install' && !!cloud, loginLabel: t(ready ? 'grantMore' : 'signIn'),
       zones: ready ? cloud.zones.join(t('sep')) : '',
       zoneChoices: ready && cloud.zones.length > 1 ? cloud.zones.map(z => ({ v: z, label: z })) : null, zone,
       tunnels: tunnels.map(x => ({ hostname: x.hostname, usable: x.usable,
@@ -110,11 +122,11 @@ export default function (ui) {
       expired: !code,
     };
   }
-  async function channel(action, body) {
+  async function channel(action, body, verb = 'POST') {
     if (working) return;
     working = true;
     ui.drawSoon();
-    try { await ui.request('POST', '/api/remote/' + action, body); }
+    try { await ui.request(verb, '/api/remote/' + action, body); }
     finally { working = false; cloud = undefined; await refresh(); }
   }
   function connect(hostname, created) {
@@ -130,6 +142,33 @@ export default function (ui) {
     connect(label + '.' + zone, true);
   }
   function cancelSub(_, input) { input.value = sub ?? ''; }
+  async function readLan() {
+    try { lan = (await ui.request('GET', '/api/remote/lan')).addresses; }
+    catch (error) { lan = []; ui.fail(error); }
+    ui.drawSoon();
+  }
+  function choose(e) {
+    method = e.v ?? e.target?.value;
+    if (method === 'lan') { lan = undefined; void readLan(); }
+    ui.drawSoon();
+  }
+  function useLan({ address }) {
+    if (working || !address) return;
+    ui.dialog({ title: t('lanConnect'), text: t('lanConfirm', address + ':' + status.port), ok: t('connect'),
+      on: () => channel('start', { kind: 'lan', address }) });
+  }
+  function deploy({ v }) {
+    const command = String(v).trim();
+    sshDraft = command;
+    if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
+    ui.dialog({ title: t('deploy'), text: t('deployConfirm', command), ok: t('deploy'),
+      on: () => ui.request('POST', '/api/remote/server', { command }).then(refresh) });
+  }
+  function cancelSsh(_, input) { input.value = sshDraft ?? ''; }
+  function undeploy() {
+    ui.dialog({ title: t('undeploy'), text: t('undeployConfirm', status?.server?.hostname), ok: t('undeploy'), danger: true,
+      on: () => channel('server', undefined, 'DELETE') });
+  }
   function remove({ hostname }) {
     if (working || !hostname) return;
     ui.dialog({ title: t('remove'), text: t('confirmRemove', hostname), ok: t('remove'), danger: true,
@@ -212,7 +251,7 @@ export default function (ui) {
     revision++;
     cloudRead++;
     cancelKey();
-    portDraft = cloud = undefined;
+    portDraft = cloud = lan = method = sshDraft = undefined;
     closePair();
     list = status = null;
   }
@@ -224,6 +263,7 @@ export default function (ui) {
     inputs: {
       port(e) { portDraft = e.target.value; },
       key(e) { keyDraft = e.target.value; },
+      ssh(e) { sshDraft = e.target.value; },
     },
     actions: {
       login, refresh, pair, newCode, revoke, savePort, setKey, createSub, cancelSub,
@@ -231,7 +271,8 @@ export default function (ui) {
       use: ({ hostname }) => connect(hostname, false),
       remove,
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
-      method: refresh,
+      method: choose, useLan, deploy, cancelSsh, undeploy,
+      serverStart: () => channel('start', { kind: 'server' }),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
     },
     events: { 'remote.changed': function (change) {

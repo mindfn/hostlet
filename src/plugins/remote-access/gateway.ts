@@ -55,7 +55,9 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
     res.setHeader('cache-control', 'no-store');
     const address = origin;
     const host = raw.headers.host?.toLowerCase();
-    if (!address || !host || (address !== 'https://' + host && address + ':443' !== 'https://' + host)) {
+    // The published origin names the scheme: HTTPS behind a tunnel, plain HTTP on a LAN address.
+    const scheme = address?.slice(0, address.indexOf('//') + 2);
+    if (!address || !host || !scheme || (address !== scheme + host && address + (scheme === 'https://' ? ':443' : ':80') !== scheme + host)) {
       return json(res, 403, { error: '未启用这个入口' });
     }
     const url = URL.parse(raw.url ?? '/', address);
@@ -82,7 +84,7 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       const name = typeof data.name === 'string' ? data.name : raw.headers['user-agent']?.match(/\(([^;)]+)/)?.[1] ?? '';
       const paired = await devices.pair(address, data.code, name, () => options.key.matchesKey(supplied));
       if (!paired) return json(res, 400, { error: '配对信息无效或已过期' });
-      renewCookie(res, paired.credential);
+      renewCookie(res, paired.credential, address.startsWith('https:'));
       return json(res, 200, { ok: true, deviceId: paired.id });
     }
     const header = raw.headers['x-hostlet-device'];
@@ -102,7 +104,7 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       }
       return json(res, 401, { error: '请先配对设备', redirect: '/' });
     }
-    if (header === undefined) renewCookie(res, credential);
+    if (header === undefined) renewCookie(res, credential, address.startsWith('https:'));
     // Transport credentials never become input to a downstream plugin.
     delete raw.headers['x-hostlet-access-key'];
     delete raw.headers['x-hostlet-device'];
@@ -131,7 +133,8 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
     devices, publish, unlisten,
     current: () => current.getStore(),
     origin: () => origin,
-    async listen(port: number, beforeSwitch?: () => void) {
+    /** Listen on loopback for a tunnel, or on one LAN address the phone reaches directly. */
+    async listen(port: number, beforeSwitch?: () => void, bind = '127.0.0.1') {
       const next = createServer((raw, res) => {
         if (server !== next) return json(res, 503, { error: '入口已变更' });
         void handle(raw, res).catch(error => {
@@ -143,14 +146,14 @@ export function createGateway(home: Home, dir: string, entry: Entry, options: {
       });
       await new Promise<void>((resolve, reject) => {
         next.once('error', reject);
-        next.listen(port, '127.0.0.1', () => { next.off('error', reject); resolve(); });
+        next.listen(port, bind, () => { next.off('error', reject); resolve(); });
       });
       // Keep the previous listener on bind or persistence failure.
       try { beforeSwitch?.(); }
       catch (error) { next.close(); throw error; }
       unlisten();
       server = next;
-      return 'http://127.0.0.1:' + port;
+      return 'http://' + bind + ':' + port;
     },
     async close() {
       publish();

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { HttpError, log, object, type CommandTerminal, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
 import { accessKey } from './access-key.ts';
 import { certDir, certificate } from './cloudflare-zone.ts';
-import { cloudflare } from './cloudflare.ts';
+import { channels } from './channels.ts';
 import { createGateway } from './gateway.ts';
 
 const portField = { type: 'integer', minimum: 1, maximum: 65535 } as const;
@@ -11,7 +11,7 @@ const portField = { type: 'integer', minimum: 1, maximum: 65535 } as const;
 export default (home: Home, ext: ExternalPluginContext): Plugin => ({
   name: ext.id,
   title: '远程接入',
-  about: '用 Cloudflare 通道配对手机。持有设备凭据的客户端具有完整机主权限。',
+  about: '经 Cloudflare、局域网或自己的公网服务器配对手机。持有设备凭据的客户端具有完整机主权限。',
   group: '界面',
   needs: ['entry', 'push'],
   async start(ctx) {
@@ -22,7 +22,7 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
     const gateway = createGateway(home, ext.dir, entry, {
       key, changed, deviceFile: join(dir, 'devices.json'),
     });
-    const driver = cloudflare(home, dir, gateway, changed);
+    const driver = channels(home, dir, gateway, changed);
     const { devices } = gateway;
     let login: CommandTerminal | undefined;
     const flush = setInterval(() => {
@@ -103,8 +103,10 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       },
     }));
     ctx.effect(entry.op({
-      name: 'remote.start', about: '用已授权域名下的子域连接：已有隧道就沿用，没有就新建隧道并添加 DNS。不改写已有 DNS。',
-      input: object({ hostname: { type: 'string' } }, ['hostname']),
+      name: 'remote.start', about: '启动接入通道：Cloudflare 子域（已有隧道就沿用，没有就新建并添加 DNS，不改写已有 DNS）、局域网地址，或已部署的公网服务器。',
+      input: object({
+        kind: { type: 'string', enum: ['named', 'lan', 'server'] }, hostname: { type: 'string' }, address: { type: 'string' },
+      }, []),
       http: ['POST', '/api/remote/start'], localPage: true, workload: 'external',
       run: args => driver.start(args),
     }));
@@ -113,6 +115,22 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       input: object({ hostname: { type: 'string' } }, ['hostname']),
       http: ['POST', '/api/remote/remove'], localPage: true, workload: 'external',
       run: args => driver.remove(args),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.lan', about: '列出这台电脑可供同一局域网设备访问的 IPv4 地址。',
+      http: ['GET', '/api/remote/lan'],
+      run: () => ({ addresses: driver.lan() }),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.server_deploy', about: '用一行 SSH 连接命令在空白 Linux 服务器上安装 Caddy、申请 HTTPS 证书并配置反向代理。后台运行，进度见 remote.status。',
+      input: object({ command: { type: 'string', maxLength: 512 } }, ['command']),
+      http: ['POST', '/api/remote/server'], localPage: true,
+      run: ({ command }) => driver.deploy(command),
+    }));
+    ctx.effect(entry.op({
+      name: 'remote.server_remove', about: '删除服务器上由插件添加的 Caddy 站点配置，并忘记这台服务器。Caddy 本身保留。',
+      http: ['DELETE', '/api/remote/server'], localPage: true, workload: 'external',
+      run: () => driver.undeploy(),
     }));
     ctx.effect(entry.op({
       name: 'remote.stop', about: '停止托管的 cloudflared 进程并关闭接入，不删除 DNS 和云端隧道。',

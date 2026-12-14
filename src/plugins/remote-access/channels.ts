@@ -1,16 +1,33 @@
 import { mkdirSync, rmSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { HttpError, onPath, readJson, startChild, writeDocuments, type Child, type Home } from 'hostlet/sdk';
 import { credentials, hostname, plan, tunnels, unroute, uuid, zones } from './cloudflare-zone.ts';
+import * as server from './server.ts';
 
 type Named = { kind: 'named'; id: string; hostname: string; needsDns: boolean };
-type Channel = Named;
-type State = { port?: number; channel?: Channel; enabled: boolean };
-type Gateway = { listen(port: number, beforeSwitch?: () => void): Promise<string>; publish(origin?: string): void; unlisten(): void };
-type Selection = { hostname: string };
+type Lan = { kind: 'lan'; address: string };
+// A server prepared by deploy(): the user's SSH command, the HTTPS name Caddy serves and its loopback port there.
+type Server = { kind: 'server'; command: string; hostname: string; remotePort: number };
+type Channel = Named | Lan | Server;
+type State = { port?: number; channel?: Channel; server?: Server; enabled: boolean };
+type Gateway = {
+  listen(port: number, beforeSwitch?: () => void, bind?: string): Promise<string>; publish(origin?: string): void; unlisten(): void;
+};
+type Selection = { kind?: 'named' | 'lan' | 'server'; hostname?: string; address?: string };
+// A channel without its own process (the LAN) still needs something to stop.
+type Running = Pick<Child, 'stop' | 'exited'>;
 
-export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: () => void) {
+/** IPv4 addresses of this computer that another device on the same network can reach. */
+export function lanAddresses() {
+  return Object.entries(networkInterfaces()).flatMap(([name, list]) => (list ?? [])
+    // Link-local addresses and the 198.18.0.0/15 range that proxy TUN adapters use are not reachable from a phone.
+    .filter(a => a.family === 'IPv4' && !a.internal && !/^(169\.254|198\.1[89])\./.test(a.address))
+    .map(a => ({ name, address: a.address })));
+}
+
+export function channels(home: Home, dir: string, gateway: Gateway, changed: () => void) {
   const stateFile = join(dir, 'channel.json');
   const config = join(dir, 'ingress.yml');
   const empty = join(dir, 'empty.yml');
@@ -19,7 +36,8 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
   const persist = () => writeDocuments(home, [{ path: stateFile, value: state, mode: 0o600 }]);
   const args = (file: string) => ['tunnel', '--config', file, '--no-autoupdate'];
   let task: Child | undefined;
-  let running: Child | undefined;
+  let running: Running | undefined;
+  let deploying: { step: string; error: string } | undefined;
   let busy = false;
   let disposed = false;
   let error = '';
@@ -54,8 +72,17 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
   }
 
   async function select(input: Selection): Promise<Channel> {
+    if (input.kind === 'lan') {
+      if (!lanAddresses().some(a => a.address === input.address)) throw new HttpError(409, '这台电脑上没有这个局域网地址，请刷新后重选');
+      return { kind: 'lan', address: input.address! };
+    }
+    if (input.kind === 'server') {
+      if (!state.server) throw new HttpError(409, '请先部署公网服务器');
+      return state.server;
+    }
+    if (!await onPath('cloudflared')) throw new HttpError(409, '未找到 cloudflared，请先安装并加入 PATH');
     const domain = hostname(input.hostname);
-    const saved = state.channel;
+    const saved = state.channel?.kind === 'named' ? state.channel : undefined;
     const result = await plan(dir, domain, saved?.hostname === domain ? saved.id : undefined);
     assertActive();
     let id = result.id;
@@ -80,13 +107,14 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
   // Remove a subdomain: its DNS record, and the tunnel itself once nothing else routes to it.
   async function remove(input: Selection) {
     const domain = hostname(input.hostname);
+    const named = () => state.channel?.kind === 'named' ? state.channel : undefined;
     if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
-    if (running && state.channel?.hostname === domain) throw new HttpError(409, '这个子域正在使用，请先断开隧道');
+    if (running && named()?.hostname === domain) throw new HttpError(409, '这个子域正在使用，请先断开隧道');
     busy = true;
     try {
       const { id, cert, shared } = await unroute(dir, domain);
-      if (state.channel?.hostname === domain) { state.channel = undefined; state.enabled = false; persist(); }
-      if (shared || (running && state.channel?.id === id)) return { tunnelDeleted: false };
+      if (named()?.hostname === domain) { state.channel = undefined; state.enabled = false; persist(); }
+      if (shared || (running && named()?.id === id)) return { tunnelDeleted: false };
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
       await command('删除隧道', cert, ['delete', '-f', id]);
@@ -96,8 +124,31 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     } finally { busy = false; changed(); }
   }
 
+  const bind = (channel?: Channel) => channel?.kind === 'lan' ? channel.address : '127.0.0.1';
+  function exitedWith(child: Running, reason: (code: number | string | null) => string) {
+    void child.exited.then(result => {
+      if (child !== running) return;
+      running = undefined;
+      gateway.unlisten();
+      error = reason(result.code ?? result.signal);
+      changed();
+    });
+  }
   function launch(channel: Channel, target: string) {
     assertActive();
+    if (channel.kind === 'lan') {
+      // Nothing to run: the gateway itself listens on the LAN address.
+      const idle: Running = { stop: async () => {}, exited: new Promise(() => {}) };
+      running = idle;
+      gateway.publish('http://' + channel.address + ':' + port());
+      return;
+    }
+    if (channel.kind === 'server') {
+      const child = running = server.forward(server.sshCommand(channel.command), dir, channel.remotePort, target);
+      gateway.publish('https://' + channel.hostname);
+      exitedWith(child, code => 'SSH 连接已断开（' + code + '），请检查网络或服务器后重新连接');
+      return;
+    }
     hostname(channel.hostname);
     const file = credentials(dir, channel.id);
     if (!file) throw new HttpError(409, '本机缺少该隧道的凭据文件');
@@ -110,13 +161,7 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
       cwd: dir, onLine: () => {}, onStderrLine: () => true,
     });
     gateway.publish('https://' + channel.hostname);
-    void child.exited.then(result => {
-      if (child !== running) return;
-      running = undefined;
-      gateway.unlisten();
-      error = 'cloudflared 已退出（' + (result.code ?? result.signal) + '），请检查隧道凭据与网络后重新启动';
-      changed();
-    });
+    exitedWith(child, code => 'cloudflared 已退出（' + code + '），请检查隧道凭据与网络后重新启动');
   }
 
   async function start(input?: Selection) {
@@ -125,15 +170,13 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     busy = true;
     error = '';
     try {
-      if (!await onPath('cloudflared')) throw new HttpError(409, '未找到 cloudflared，请先安装并加入 PATH');
-      assertActive();
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const target = await gateway.listen(port(), assertActive);
-      assertActive();
       writeDocuments(home, [{ path: empty, value: {}, mode: 0o600 }]);
-      // Restore from the known local credentials even when the management API is unavailable.
+      // Restore from the saved channel, and its local credentials, even when a provider API is unavailable.
       const channel = input ? await select(input) : state.channel;
       if (!channel) throw new HttpError(409, '没有可恢复的通道');
+      assertActive();
+      const target = await gateway.listen(port(), assertActive, bind(channel));
       assertActive();
       state.channel = channel;
       state.enabled = true;
@@ -160,7 +203,7 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
     if (!running || !state.channel) { save(); changed(); return; }
     busy = true;
     try {
-      const target = await gateway.listen(next, save);
+      const target = await gateway.listen(next, save, bind(state.channel));
       const previous = running;
       running = undefined;
       await previous?.stop();
@@ -173,6 +216,45 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
         ? '该网关端口已被占用，请换一个端口' : '未能切换网关端口，请检查通道状态';
       throw new HttpError(409, error);
     } finally { busy = false; changed(); }
+  }
+
+  // Prepare a blank Linux server through the user's SSH command: Caddy with an sslip.io certificate in front of a
+  // loopback port, which the reverse forward then connects to this gateway. Runs in the background with visible steps.
+  function deploy(line: string) {
+    const args = server.sshCommand(line);
+    if (busy || deploying && !deploying.error) throw new HttpError(409, '正在更改通道，请稍后再试');
+    if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    deploying = { step: 'probe', error: '' };
+    changed();
+    void prepare(line, args);
+  }
+  async function prepare(line: string, args: string[]) {
+    try {
+      await server.probe(args, dir);
+      const ip = await server.publicAddress(args, dir);
+      const previous = state.server?.command === line.trim() ? state.server : undefined;
+      const next: Server = { kind: 'server', command: line.trim(), hostname: previous?.hostname ?? server.sslipName(ip),
+        remotePort: previous?.remotePort ?? server.remotePort() };
+      await server.deploy(args, dir, next.hostname, next.remotePort, step => { deploying = { step, error: '' }; changed(); });
+      assertActive();
+      state.server = next;
+      persist();
+      deploying = undefined;
+    } catch (cause) {
+      deploying = { step: deploying?.step ?? 'probe', error: cause instanceof Error ? cause.message : '部署失败' };
+    }
+    changed();
+  }
+  async function undeploy() {
+    const saved = state.server;
+    if (!saved) return;
+    if (running && state.channel?.kind === 'server') throw new HttpError(409, '公网服务器正在使用，请先断开');
+    await server.undeploy(server.sshCommand(saved.command), dir);
+    state.server = undefined;
+    if (state.channel?.kind === 'server') { state.channel = undefined; state.enabled = false; }
+    persist();
+    deploying = undefined;
+    changed();
   }
 
   async function stop(unload = false) {
@@ -191,7 +273,11 @@ export function cloudflare(home: Home, dir: string, gateway: Gateway, changed: (
   }
   return {
     start, stop, overview, configure, remove,
+    deploy,
+    undeploy,
+    lan: () => lanAddresses(),
     restore: () => state.enabled && !home.checkOnly ? start() : Promise.resolve(),
-    status: () => ({ channel: state.channel, active: !!running, busy, error, port: port() }),
+    status: () => ({ channel: state.channel, active: !!running, busy, error, port: port(),
+      server: state.server && { command: state.server.command, hostname: state.server.hostname }, deploying }),
   };
 }

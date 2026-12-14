@@ -592,3 +592,84 @@ test('a second domain keeps its own certificate, and a tunnel shared across doma
   assert.deepEqual(api.deleted, ['rec-a.other', 'rec-b.test']);
   assert.equal(existsSync(join(cf, uuid + '.json')), true, 'unrelated credentials stay');
 });
+
+test('an SSH command line is split into plain arguments and refuses shell syntax and its own forwards', async () => {
+  const { sshCommand } = await import('../src/plugins/remote-access/server.ts');
+  assert.deepEqual(sshCommand(' ssh  -p 2222 root@203.0.113.9 '), ['-p', '2222', 'root@203.0.113.9']);
+  assert.deepEqual(sshCommand('ssh -oProxyJump=jump box'), ['-oProxyJump=jump', 'box']);
+  for (const bad of ['scp box', 'ssh', 'ssh box; rm -rf /', 'ssh box | cat', 'ssh "box"', 'ssh -R 1:2:3 box', 'ssh -fN box', 'ssh $(x)', 7]) {
+    assert.throws(() => sshCommand(bad), { status: 400 }, String(bad));
+  }
+});
+
+test('a blank server is deployed through the SSH command, then forwarded to the gateway and undeployed', integration, async t => {
+  const { home, bin, dir } = await fixture(t);
+  const log = join(dir, 'ssh-calls');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n');
+if (args[0] === '-G') console.log('user root\\nhostname 203.0.113.9\\nport 22');
+else if (args.includes('-R')) setInterval(() => {}, 10000);
+else if (args.at(-1).includes('base64')) {
+  if (fs.existsSync(${JSON.stringify(join(dir, 'busy'))})) { console.log('HOSTLET_ERROR ports'); process.exitCode = 12; }
+  else console.log('HOSTLET_STEP install\\nHOSTLET_STEP certificate\\nHOSTLET_OK');
+}
+`, { mode: 0o755 });
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  const status = async () => (await local.read('/api/remote')).json();
+  const settled = async () => {
+    for (let n = 0; n < 100; n++) {
+      const s = await status();
+      if (s.server || s.deploying?.error) return s;
+      await wait(50);
+    }
+    return status();
+  };
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box; id' })).status, 400);
+  writeFileSync(join(dir, 'busy'), '');
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  assert.match((await settled()).deploying.error, /80 或 443/);
+  unlinkSync(join(dir, 'busy'));
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  const ready = await settled();
+  assert.match(ready.server.hostname, /^h-[0-9a-f]{6}\.203-0-113-9\.sslip\.io$/);
+  const remote = (await local.read(channel, 'POST', { kind: 'server' }));
+  assert.equal(remote.status, 200, remote.text);
+  const running = await status();
+  assert.equal(running.origin, 'https://' + ready.server.hostname);
+  const forwarded = () => readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[])
+    .find(args => args.includes('-R'));
+  for (let n = 0; n < 100 && !forwarded(); n++) await wait(50);
+  const forward = forwarded()!;
+  assert.match(forward[forward.indexOf('-R') + 1]!, new RegExp('^127\\.0\\.0\\.1:\\d+:127\\.0\\.0\\.1:' + running.port + '$'));
+  assert.equal(forward.at(-1), 'box');
+  assert.ok(forward.includes('BatchMode=yes') && forward.includes('ExitOnForwardFailure=yes'));
+  assert.equal((await local.read('/api/remote/server', 'DELETE')).status, 409, 'the server in use stays');
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+  assert.equal((await local.read('/api/remote/server', 'DELETE')).status, 200);
+  assert.equal((await status()).server, undefined);
+});
+
+test('a LAN channel serves plain HTTP on a local address and pairs without a Secure cookie', integration, async t => {
+  const { lanAddresses } = await import('../src/plugins/remote-access/channels.ts');
+  const address = lanAddresses()[0]?.address;
+  if (!address) return t.skip('no LAN address on this machine');
+  const { home } = await fixture(t);
+  const f = await testHost(home);
+  t.after(() => f.close());
+  const local = client(f.host.url, f.host.url);
+  assert.equal((await local.read(channel, 'POST', { kind: 'lan', address: '198.51.100.7' })).status, 409);
+  assert.equal((await local.read(channel, 'POST', { kind: 'lan', address })).status, 200);
+  const origin = (await local.read('/api/remote')).json().origin as string;
+  assert.equal(origin, 'http://' + address + ':' + new URL(origin).port);
+  const phone = client(origin, origin);
+  const { code } = await local.start();
+  const paired = await phone.pair(code);
+  assert.equal(paired.status, 200, paired.text);
+  assert.doesNotMatch(paired.cookie!, /Secure/);
+  assert.equal((await client(origin, origin, paired.cookie!.split(';')[0]).read('/api/devices')).status, 200);
+  assert.equal((await local.read(stop, 'POST', {})).status, 200);
+});
