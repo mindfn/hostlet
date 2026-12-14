@@ -813,17 +813,34 @@ function hlTopicFoldsSave() {
 }
 S.folds[HL_TOPIC_FOLD] = hlTopicFoldsLoad();
 if (typeof onTreeFold === 'function') onTreeFold('hl-tree', function (_, id, opening) {
-  if (!opening) HL_NAV.expand = null;
-  if (typeof hlNavTouch === 'function') hlNavTouch(id);
+  if (!opening) { HL_NAV.expand = null; hlTopicFoldsForget(id); }
+  if (typeof hlNavTouch === 'function') hlNavTouch(hlTreeId(id));
   hlTopicFoldsSave();
   hlDrawSoon();
 });
 function hlTopicFolds() { return foldTreeEnsure('hl-tree'); }
+/* A tree row is keyed by its path from the top (ids joined by "/"; an archived topic sits directly under the archive node).
+   Open state is kept per path: collapsing a row forgets every path beneath it, and a moved branch has new paths that
+   were never opened. No topic metadata is needed to apply either rule. */
+function hlTreeKey(parentKey, id) { return parentKey ? parentKey + '/' + id : id; }
+function hlTreeId(key) { return key.slice(key.lastIndexOf('/') + 1); }
+function hlTopicKey(id) {
+  const ids = hlTopicPath(id).map(function (t) { return t.id; });
+  // The archive lists archived topics flat, each with its own ancestry shown beside it; what is under one follows it.
+  const at = hlTopicPath(id).findLastIndex(function (t) { return t.archivedAt != null; });
+  return at < 0 ? ids.join('/') : [HL_ARCHIVE_NODE].concat(ids.slice(at)).join('/');
+}
+function hlTopicFoldsForget(key) {
+  const open = hlTopicFolds(), prefix = key + '/';
+  Object.keys(open).forEach(function (k) { if (k.startsWith(prefix)) delete open[k]; });
+}
 function hlRevealTopic(id) {
-  const path = hlTopicPath(id), open = hlTopicFolds();
+  const key = hlTopicKey(id), open = hlTopicFolds(), parts = key.split('/');
   let changed = false;
-  if (path.at(-1)?.archivedAt != null) { if (!open[HL_ARCHIVE_NODE]) { open[HL_ARCHIVE_NODE] = true; changed = true; } }
-  else path.slice(0, -1).forEach(function (t) { if (!open[t.id]) { open[t.id] = true; changed = true; } });
+  for (let i = 1; i < parts.length; i++) {
+    const k = parts.slice(0, i).join('/');
+    if (!open[k]) { open[k] = true; changed = true; }
+  }
   if (changed) hlTopicFoldsSave();
 }
 function hlTopicFiltering() { return !!(HU.topicQ.trim() || HU.topicTag); }
@@ -876,7 +893,7 @@ A.hlTopicFoldAll = function (d) {
     hlNavSearch();
     if (d.id) {
       hlRevealTopic(d.id);
-      hlTopicFolds()[d.id] = true;
+      hlTopicFolds()[hlTopicKey(d.id)] = true;
     }
     HL_NAV.expand = { root: d.id };
   } else {
@@ -968,7 +985,7 @@ function hlCollapsedTopicTip(state, label, path, archive) {
   if (typeof hlTopicIndicatorTips === 'function') pending.push(...hlTopicIndicatorTips(state));
   return [running, pending.length ? tc('hl.chat.collapsedPending', label, pending.join(' · ')) : ''].filter(Boolean).join(' · ');
 }
-function hlNavTopicRow(t, isTree) {
+function hlNavTopicRow(t, isTree, key) {
   const path = hlNavPath(t.id), own = HL_NAV.state.own(path);
   const on = S.route === 'chat' && HL.topic?.id === t.id;
   const runners = (own.running || []).map(hlMember).filter(Boolean).map(function (m) { return { id: m.id, tip: tc('hl.chat.runnerTip', m.name) }; });
@@ -977,21 +994,23 @@ function hlNavTopicRow(t, isTree) {
   const archived = t.archivedAt != null;
   /* Flat results show the whole path. A branch row already has its ancestors on screen. */
   const above = !isTree || archived ? path.slice(0, -1).map(function (id) { return HL_TOPIC_LABEL.title(id); }).filter(Boolean).join(' › ') : '';
-  const item = { id: t.id, path: t.id, name: t.title, title: t.title, editKey: (isTree ? 'topic:' : 'topic-hit:') + t.id, sub: above || (archived ? tc('hl.nav.root') : ''), dir: hlNavChild(t.id),
+  key ??= t.id;
+  const item = { id: t.id, path: key, name: t.title, title: t.title, editKey: (isTree ? 'topic:' : 'topic-hit:') + t.id, sub: above || (archived ? tc('hl.nav.root') : ''), dir: hlNavChild(t.id),
     selectAct: 'hlTopic', runners: runners, pluginDots: pluginDots, archived: archived, canArchive: t.archivedAt === null, on: on,
     pinned: !archived && !!t.pinned, pinLabel: t.pinned ? tc('hl.nav.unpin') : tc('hl.nav.pin'), reminder: own.cards ? tc('hl.nav.hasCards') : '',
     unreadCount: unreadCount, mentionHandle: own.mentions ? '@' + HL.owner.handle : '',
     unreadTip: unreadCount ? tc('hl.nav.unreadTip', unreadCount) : '', draft: !on && !!own.drafts, time: t.lastActiveAt };
-  if (isTree && item.dir && !treeFoldIsOpen('hl-tree', t.id)) {
+  if (isTree && item.dir && !treeFoldIsOpen('hl-tree', key)) {
     item.collapsedTip = hlCollapsedTopicTip(HL_NAV.state.totals(path, 'tree', true), tc('hl.nav.subtopic'), path, false);
   }
   return item;
 }
-function hlNavTreeRow(parent, id) {
+function hlNavTreeRow(parentKey, id) {
   HL_NAV_ROW.get(id);
+  const parent = hlTreeId(parentKey);
   if (id.startsWith('@more:')) {
     const label = tc(HL_NAV.pages.get(parent)?.failed ? 'hl.nav.retry' : 'list.loadMore');
-    return { path: '@more:' + parent, parent: parent, name: label, title: label, virtual: true, selectAct: 'hlNavMore' };
+    return { path: '@more:' + parentKey, parent: parent, name: label, title: label, virtual: true, selectAct: 'hlNavMore' };
   }
   if (id === HL_ARCHIVE_NODE) {
     const archive = { path: HL_ARCHIVE_NODE, name: tc('hl.nav.archive'), dir: true, virtual: true, icon: 'archive',
@@ -1001,17 +1020,18 @@ function hlNavTreeRow(parent, id) {
     }
     return archive;
   }
-  const t = hlTopic(id);
-  return t ? hlNavTopicRow(t, true) : { id: id, path: id, name: id, title: id, dir: false };
+  const t = hlTopic(id), key = hlTreeKey(parentKey, id);
+  return t ? hlNavTopicRow(t, true, key) : { id: id, path: key, name: id, title: id, dir: false };
 }
-function hlNavTreeBranch(parent) {
+function hlNavTreeBranch(parentKey) {
+  const parent = hlTreeId(parentKey);
   HL_NAV_BRANCH.get(parent);
   const page = HL_NAV.pages.get(parent);
   if (parent && (!page?.loaded || page.stale) && !page?.failed) return { pending: true, items: [] };
   const keys = hlNavRows(parent).map(function (topic) { return topic.id; });
   if (page?.failed || page?.next) keys.push('@more:' + parent);
   if (!parent && HL_NAV.archiveCount) keys.push(HL_ARCHIVE_NODE);
-  return { items: pdlKeyedList(keys, function (id) { return hlNavTreeRow(parent, id); }) };
+  return { items: pdlKeyedList(keys, function (id) { return hlNavTreeRow(parentKey, id); }) };
 }
 VM.hlNav = function () {
   const filtering = hlTopicFiltering(), page = HL_NAV.pages.get('');
@@ -2304,7 +2324,7 @@ A.hlSubNew = function (d) {
   hlNewCreated = null;
   HL.topic = null; S.thread = null; S.panel = null; S.ws.pop = null; S.panelWide = false; HU.floor = null; HU.quote = '';
   HU.newParent = id; HU.newFrom = null;
-  hlTopicFolds()[id] = true; hlTopicFoldsSave();
+  hlTopicFolds()[hlTopicKey(id)] = true; hlTopicFoldsSave();
   go('chat', {}); render(true); focusField(HL_COMPOSE_INPUT);
 };
 /* A floor that grew into work of its own becomes a subtopic of this topic, started the same way: say what it is. */
