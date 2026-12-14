@@ -2333,6 +2333,25 @@ function topicNav(prefs = new Map<string, string>()) {
   return { ...nav, value: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')')) };
 }
 
+test('sidebar search sends a normalized title query and clears on whitespace', async () => {
+  const nav = topicNav();
+  nav.run(`
+    const queries = [];
+    hlFetch = async (_method, _path, body) => {
+      queries.push(body);
+      return { treeVersion: HL_NAV.treeVersion, ancestors: [], pages: [{ items: [], next: null }] };
+    };
+    render = () => {};
+    INPUTS.hlTopicQ({ target: { value: '  NeEdLe  ' } });
+  `);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 150))');
+  assert.deepEqual(nav.value('queries'), [{ view: 'search', q: 'needle' }]);
+  assert.equal(nav.run('VM.hlNav().noHits'), true);
+  nav.run("INPUTS.hlTopicQ({ target: { value: '   ' } })");
+  assert.equal(nav.run('VM.hlNavTop().filtering'), false);
+  assert.equal(nav.run('HL_NAV.search'), null);
+});
+
 test('pins are sorted within their siblings while search and the archive are ordered by activity', () => {
   const nav = topicNav();
   nav.run(`
@@ -2358,7 +2377,7 @@ test('pins are sorted within their siblings while search and the archive are ord
   assert.equal(nav.run('["", "parent", "other", "__archived__"].flatMap(branchRows).filter(n => n.id === "oldPin").length'), 1);
   assert.equal(pdl.views['nav.topics'].blocks.some((b: { id?: string }) => b.id === 'hl-topics-pinned'), false);
 
-  nav.run("HU.topicQ = '决策'; HU.topicTag = '设计'; seedSearch(['newArchive', 'first', 'oldPin', 'oldArchive']);");
+  nav.run("HU.topicQ = '决策'; seedSearch(['newArchive', 'first', 'oldPin', 'oldArchive']);");
   assert.deepEqual(nav.value('VM.hlNav().hits[0].items.map(n => [n.id, n.sub, n.pinned, n.archived])'), [
     ['newArchive', '另一项目', false, true], ['first', '项目', false, false],
     ['oldPin', '项目', true, false], ['oldArchive', '项目', false, true],
@@ -2373,7 +2392,7 @@ test('pins are sorted within their siblings while search and the archive are ord
       return Promise.resolve({});
     };
     A.hlPin({ id: 'oldPin' });
-    HU.topicQ = HU.topicTag = '';
+    HU.topicQ = '';
   `);
   assert.deepEqual(nav.value('patches'), [['PATCH', '/api/topics/oldPin', { pinned: false }]]);
   assert.deepEqual(nav.value('treeOrder("parent")'), ['newPin', 'first', 'oldPin']);
@@ -2412,9 +2431,9 @@ test('the tree toolbar keeps folding and locating in one menu, hidden while filt
     /role="menuitemcheckbox" aria-checked="true"[\s\S]*role="menuitemcheckbox" aria-checked="false"/,
   );
 
-  nav.run("HL.topic = addTopic('inside'); HU.topicQ = '找不到它'; HU.topicTag = '设计'");
+  nav.run("HL.topic = addTopic('inside'); HU.topicQ = '找不到它'");
   assert.doesNotMatch(nav.run('topicToolbar()') as string, /data-i="more"/);
-  nav.run("HU.topicQ = ''; HU.topicTag = ''; go('system')");
+  nav.run("HU.topicQ = ''; go('system')");
   assert.equal(nav.run('VM.hlNavTop().locateDisabled'), true);
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
 });
@@ -2466,11 +2485,11 @@ test('following a different topic defaults on via host settings, waits for its t
   assert.deepEqual(nav.value('jumped'), ['leaf', 'msg_here']);
   assert.equal(nav.run('sidebar.scrollTop'), 0);
 
-  nav.run("HU.topicQ = '别的标题'; HU.topicTag = '设计'");
+  nav.run("HU.topicQ = '别的标题'");
   await nav.run('A.hlTopic({ id: "start" })');
-  assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', '设计', null, 0]);
+  assert.deepEqual(nav.value('[HU.topicQ, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', null, 0]);
 
-  nav.run("HU.topicQ = ''; HU.topicTag = ''; setFollow(false); sidebar.scrollTop = 0; A.hlAttentionGo({ a: 'chat-leaf' })");
+  nav.run("HU.topicQ = ''; setFollow(false); sidebar.scrollTop = 0; A.hlAttentionGo({ a: 'chat-leaf' })");
   await nav.run('HL_TOPIC_OPEN.promise');
   assert.equal(nav.run('location.hash'), '#chat-leaf');
   assert.equal(nav.run('HL_NAV_LOCATE'), null);
@@ -2503,9 +2522,9 @@ test('bulk folding leaves other views alone and locating reveals the current top
   assert.deepEqual(nav.value('opened()'), ['parent', 'quietRoot', 'root']);
   nav.run("hlTopicFolds().__archived__ = true; A.hlTopicFoldAll({ v: 'expand' }); hlNavFollow()");
   assert.deepEqual(nav.value('opened()'), ['__archived__', 'parent', 'quietRoot', 'root']);
-  nav.run("HU.topicTag = '设计'; A.hlTopicFoldAll({ v: 'collapse' })");
+  nav.run("HU.topicQ = '设计'; A.hlTopicFoldAll({ v: 'collapse' })");
   assert.deepEqual(nav.value('opened()'), ['__archived__', 'parent', 'quietRoot', 'root']);
-  nav.run("HU.topicTag = ''; A.hlTopicFoldAll({ v: 'collapse' })");
+  nav.run("HU.topicQ = ''; A.hlTopicFoldAll({ v: 'collapse' })");
   assert.deepEqual(nav.value('opened()'), []);
   assert.equal(nav.run('S.folds["tree:elsewhere"].keep'), true);
 
@@ -2518,12 +2537,12 @@ test('bulk folding leaves other views alone and locating reveals the current top
     render = keep => RENDER_AFTER.forEach(fn => fn(keep));
     HL.topic = { id: 'leaf', text: '草稿', addressMid: 'msg_here' };
     navHash();
-    HU.topicQ = '别的标题'; HU.topicTag = '设计'; HU.pop = { kind: 'tags' };
+    HU.topicQ = '别的标题';
     A.hlTopicLocate();
   `);
   await nav.run('Promise.resolve()');
   assert.deepEqual(nav.value('opened()'), ['parent', 'root']);
-  assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HU.pop]'), ['', '', null]);
+  assert.equal(nav.run('HU.topicQ'), '');
   assert.equal(nav.run('sidebar.scrollTop'), 185);
   assert.match(nav.run('sidebarSelectors[0]'), /data-id="leaf"/);
   assert.equal(nav.run('location.hash'), '#chat-leaf/msg_here');

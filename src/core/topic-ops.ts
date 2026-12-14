@@ -212,16 +212,15 @@ export function topicOps(ctx: Ctx): void {
     topic, hasChildren: topic.archivedAt === null && topics.hasActiveChildren(topic.id),
   });
   op({
-    name: 'topics.navigation', about: '按父级读取有界的主题子级，或读取归档、查找结果、标签和指定主题的祖先。',
+    name: 'topics.navigation', about: '按父级读取有界的主题子级，或读取归档、标题查找结果和指定主题的祖先。',
     input: object({
-      view: { type: 'string', enum: ['tree', 'archive', 'search', 'recent', 'tags', 'lookup'] as const },
+      view: { type: 'string', enum: ['tree', 'archive', 'search', 'recent', 'lookup'] as const },
       parents: array(object({ id: stringValue, cursor: navigationCursor }, ['id'])),
-      cursor: navigationCursor, q: stringValue, tag: stringValue, ids: strings(),
+      cursor: navigationCursor, q: stringValue, ids: strings(),
     }),
     http: ['POST', '/api/topics/navigation'], maxBody: 64 * 1024,
-    run({ view = 'tree', parents, cursor, q = '', tag = '', ids = [] }) {
+    run({ view = 'tree', parents, cursor, q = '', ids = [] }) {
       const version = { ...topics.status.version(), treeVersion: topics.treeVersion() };
-      if (view === 'tags') return { ...version, tags: topics.tags() };
       if (view === 'lookup') {
         const found = new Map<string, Topic>();
         for (const id of new Set(ids)) for (const topic of topics.path(id)) found.set(topic.id, topic);
@@ -231,7 +230,7 @@ export function topicOps(ctx: Ctx): void {
       if (wanted.length > 64) throw new HttpError(400, '一次最多读取 64 个父级');
       const pages = wanted.map(({ id, cursor }) => {
         const key = cursor ? [cursor.rank, cursor.at, cursor.id] as const : null;
-        const page = topics.page(view, id, q.trim().toLowerCase(), tag, key && [...key], 81);
+        const page = topics.page(view, id, q.trim().toLowerCase(), key && [...key], 81);
         const items = page.slice(0, 80).map(navigationRow);
         const last = page.length > 80 && items.at(-1);
         const next = last ? topicOrder(last.topic, view) : null;

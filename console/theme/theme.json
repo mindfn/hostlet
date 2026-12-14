@@ -744,7 +744,6 @@
      "s164": "清掉全部通知",
      "s165": "清理",
      "s166": "清空垃圾桶",
-     "s167": "清除标签筛选",
      "s168": "清除筛选",
      "s169": "渲染",
      "s170": "源文件",
@@ -1379,7 +1378,6 @@
      "mentionsToMe": "@我的",
      "mentionsToMeSub": "看实际点名投递给你的消息",
      "mentionAllName": "本主题参与成员",
-     "popTagsLabel": "按标签筛选主题",
      "mentionAllSub": "{0} 位",
      "popPickMember": "选择成员",
      "popPickTopic": "引用主题",
@@ -2311,7 +2309,6 @@
      "s164": "Clear all notices",
      "s165": "Clean up",
      "s166": "Empty trash",
-     "s167": "Clear tag filter",
      "s168": "Clear filter",
      "s169": "Rendered",
      "s170": "Source",
@@ -2946,7 +2943,6 @@
      "mentionsToMe": "@mentions of me",
      "mentionsToMeSub": "Show messages addressed to you",
      "mentionAllName": "Topic participants",
-     "popTagsLabel": "Filter topics by tag",
      "mentionAllSub": "{0} members",
      "popPickMember": "Choose member",
      "popPickTopic": "Reference a topic",
@@ -4075,23 +4071,6 @@
         ]
        }
       ]
-     },
-     {
-      "type": "toolbar",
-      "when": "$.tagLabel",
-      "items": [
-       {
-        "type": "chip",
-        "label": "$.tagLabel",
-        "x": {
-         "act": "hlTopicTag",
-         "args": {
-          "tag": ""
-         },
-         "label": "t:hl.pdl.s167"
-        }
-       }
-      ]
      }
     ]
    },
@@ -4800,10 +4779,6 @@
       "type": "pop",
       "pos": [
        {
-        "when": "$.tags",
-        "span": 4
-       },
-       {
         "when": "$.down",
         "span": 7
        },
@@ -4851,24 +4826,6 @@
            "args": {
             "id": "@id",
             "from": "@from"
-           }
-          }
-         }
-        ],
-        "when": "!$.tags"
-       },
-       {
-        "type": "opts",
-        "when": "$.tags",
-        "from": [
-         {
-          "from": "$.items",
-          "item": {
-           "title": "@title",
-           "cur": "@cur",
-           "act": "hlTopicTag",
-           "args": {
-            "tag": "@tag"
            }
           }
          }

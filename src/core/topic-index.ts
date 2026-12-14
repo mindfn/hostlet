@@ -13,7 +13,7 @@ export function topicOrder(topic: Topic, view: TopicPage): TopicCursor {
 export function makeTopicIndex({ db, tx }: Store, initial: Iterable<Topic>) {
   db.exec(`
     CREATE TEMP TABLE topic_index (
-      id TEXT PRIMARY KEY, parent TEXT NOT NULL, title TEXT NOT NULL, tags TEXT NOT NULL,
+      id TEXT PRIMARY KEY, parent TEXT NOT NULL, title TEXT NOT NULL,
       deleted INTEGER NOT NULL, archived INTEGER NOT NULL, rank INTEGER NOT NULL, created INTEGER NOT NULL, activity INTEGER NOT NULL
     );
     CREATE INDEX temp.topic_parent ON topic_index (parent, deleted, archived, rank, created, id);
@@ -21,9 +21,9 @@ export function makeTopicIndex({ db, tx }: Store, initial: Iterable<Topic>) {
     CREATE INDEX temp.topic_recent ON topic_index (rank, activity, id) WHERE deleted = 0;
   `);
   db.function('topic_lower', { deterministic: true }, (value) => (value as string).toLowerCase());
-  const upsert = db.prepare('INSERT OR REPLACE INTO topic_index VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+  const upsert = db.prepare('INSERT OR REPLACE INTO topic_index VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
   const erase = db.prepare('DELETE FROM topic_index WHERE id = ?');
-  const write = (t: Topic) => upsert.run(t.id, t.parentId ?? '', t.title, JSON.stringify(t.tags), Number(t.deletedAt !== null),
+  const write = (t: Topic) => upsert.run(t.id, t.parentId ?? '', t.title, Number(t.deletedAt !== null),
     Number(t.archivedAt !== null), t.pinned ? -1 : 0, t.createdAt, -t.lastActiveAt);
   tx(() => { for (const topic of initial) write(topic); });
 
@@ -39,7 +39,6 @@ export function makeTopicIndex({ db, tx }: Store, initial: Iterable<Topic>) {
   `);
   const hasChildren = db.prepare('SELECT 1 FROM topic_index WHERE parent = ? AND deleted = 0 AND archived = 0 LIMIT 1');
   const counts = db.prepare('SELECT count(*) AS total, coalesce(sum(archived), 0) AS archiveCount FROM topic_index WHERE deleted = 0');
-  const tags = db.prepare("SELECT DISTINCT value FROM topic_index, json_each(tags) WHERE deleted = 0 AND value != '' ORDER BY value");
   const pages = {
     tree: db.prepare(`SELECT id FROM topic_index WHERE parent = $parent AND deleted = 0 AND archived = 0
       AND (rank, created, id) > ($rank, $at, $id) ORDER BY rank, created, id LIMIT $limit`),
@@ -49,9 +48,7 @@ export function makeTopicIndex({ db, tx }: Store, initial: Iterable<Topic>) {
       AND (rank, activity, id) > ($rank, $at, $id) ORDER BY rank, activity, id LIMIT $limit`),
     search: db.prepare(`SELECT id FROM topic_index WHERE deleted = 0
       AND (activity, id) > ($at, $id)
-      AND ($tag = '' OR EXISTS (SELECT 1 FROM json_each(tags) WHERE value = $tag))
-      AND ($q = '' OR instr(topic_lower(title), $q) > 0
-        OR EXISTS (SELECT 1 FROM json_each(tags) WHERE instr(topic_lower(value), $q) > 0))
+      AND instr(topic_lower(title), $q) > 0
       ORDER BY activity, id LIMIT $limit`),
   };
   return {
@@ -61,14 +58,13 @@ export function makeTopicIndex({ db, tx }: Store, initial: Iterable<Topic>) {
     descendants: (id: string, includeDeleted: boolean) => ids(descendants.all(id, +includeDeleted, +includeDeleted)),
     hasChildren: (id: string) => hasChildren.get(id) !== undefined,
     counts: () => counts.get() as { total: number; archiveCount: number },
-    tags: () => (tags.all() as { value: string }[]).map(({ value }) => value),
-    page(view: TopicPage, parentId: string, q: string, tag: string, after: TopicCursor | null, limit: number) {
+    page(view: TopicPage, parentId: string, q: string, after: TopicCursor | null, limit: number) {
       const [rank, at, id] = after ?? [-2, -Number.MAX_SAFE_INTEGER, ''];
       const cursor = { $at: at, $id: id, $limit: limit };
       if (view === 'tree') return ids(pages.tree.all({ ...cursor, $rank: rank, $parent: parentId }));
       if (view === 'archive') return ids(pages.archive.all(cursor));
       if (view === 'recent') return ids(pages.recent.all({ ...cursor, $rank: rank }));
-      return ids(pages.search.all({ ...cursor, $q: q, $tag: tag }));
+      return ids(pages.search.all({ ...cursor, $q: q }));
     },
   };
 }
