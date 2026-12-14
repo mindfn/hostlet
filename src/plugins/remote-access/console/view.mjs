@@ -4,7 +4,7 @@ export default function (ui) {
   let expiry, revision = 0;
   let portDraft, keyDraft = '';
   // Cloudflare: authorized zones and existing tunnel hostnames, read only while the channel is idle.
-  let cloud, zone, sub, cloudRead = 0, pairClose, replacing;
+  let cloud, zone, sub, cloudRead = 0, pairClose, replacing, relogin = false;
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -142,8 +142,8 @@ export default function (ui) {
     const command = { path: result.path, title, async onExit(frame) {
       if (frame.code !== 0 || frame.signal || ui.dialogState()?.commandTerminal !== command || ui.signal.aborted) return;
       ui.closeDialog();
-      cloud = undefined;
-      await readCloud();
+      // The plugin saves the new certificate after the command exits and then announces remote.changed.
+      relogin = true;
     } };
     ui.dialog({ title, layout: 'viewport', commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
   }
@@ -220,6 +220,9 @@ export default function (ui) {
   }
   return {
     models: { main, pairing: pairModel },
+    changes: {
+      zone(e) { zone = e.target.value; ui.drawSoon(); },
+    },
     inputs: {
       port(e) { portDraft = e.target.value; },
       key(e) { keyDraft = e.target.value; },
@@ -229,7 +232,6 @@ export default function (ui) {
       cancelPort, cancelKey,
       use: ({ hostname }) => connect(hostname, false),
       remove,
-      zone: e => { zone = e.target?.value ?? e.v ?? zone; ui.drawSoon(); },
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
       method: refresh,
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
@@ -240,6 +242,7 @@ export default function (ui) {
         closePair();
         ui.toast(t(change.paired ? 'paired' : 'codeEnded'));
       }
+      if (relogin) { relogin = false; cloud = undefined; }
       return refresh();
     } },
     update() {

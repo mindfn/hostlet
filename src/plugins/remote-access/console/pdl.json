@@ -111,11 +111,13 @@
          "label": "t:remote-access.zone",
          "when": "$.zoneChoices",
          "control": {
-          "type": "seg",
+          "type": "select",
+          "id": "remote-zone",
           "from": "$.zoneChoices",
           "value": "$.zone",
-          "act": "plugin:remote-access/zone",
-          "label": "t:remote-access.zone"
+          "change": "plugin:remote-access/zone",
+          "label": "t:remote-access.zone",
+          "disabled": "$.busy"
          }
         },
         {
@@ -419,12 +421,10 @@
    "login": "还没有授权任何 Cloudflare 域名。点「立即登录」，在浏览器里选择要用的域名。",
    "unavailable": "暂时无法读取 Cloudflare，请检查网络后刷新。",
    "signIn": "立即登录",
-   "grant": "立即授权",
    "loginTitle": "登录并授权 Cloudflare",
    "create": "新建隧道",
    "reuse": "连接隧道",
    "confirmCreate": "新建 Cloudflare 隧道，并把 {0} 指向它？不会改动该域名下已有的记录。",
-   "confirmDns": "为已有隧道添加 {0} 的 DNS 记录并连接？",
    "confirmReuse": "连接 {0} 的隧道？如果其他程序仍在运行这条隧道，请先停掉。",
    "stop": "断开隧道",
    "stopHint": "所有远程设备会断开，需在电脑上重新连接。Cloudflare 上的隧道和 DNS 记录会保留。",
@@ -499,12 +499,10 @@
    "login": "No Cloudflare domain is authorized yet. Sign in and pick the domain in your browser.",
    "unavailable": "Cloudflare could not be reached. Check your connection and refresh.",
    "signIn": "Sign in",
-   "grant": "Authorize",
    "loginTitle": "Sign in to Cloudflare",
    "create": "Create tunnel",
    "reuse": "Connect tunnel",
    "confirmCreate": "Create a Cloudflare tunnel and point {0} to it? Existing records in the domain stay unchanged.",
-   "confirmDns": "Add a DNS record for {0} and connect the existing tunnel?",
    "confirmReuse": "Connect the tunnel for {0}? Stop any other program running it first.",
    "stop": "Disconnect tunnel",
    "stopHint": "Remote devices will disconnect. Reconnect from the computer. Cloudflare keeps the tunnel and DNS records.",

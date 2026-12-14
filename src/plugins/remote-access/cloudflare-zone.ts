@@ -6,7 +6,8 @@ import { HttpError, onPath } from 'hostlet/sdk';
 
 export const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-export function hostname(value: string) {
+export function hostname(value: unknown) {
+  if (typeof value !== 'string') throw new HttpError(400, '请输入完整域名，不含协议、端口或路径');
   const host = value.trim().toLowerCase();
   if (host.length > 253 || !host.includes('.') || isIP(host) || !host.split('.').every(part => label.test(part))) {
     throw new HttpError(400, '请输入完整域名，不含协议、端口或路径');
@@ -78,8 +79,10 @@ async function records(zone: Zone, query: string) {
   if (!Array.isArray(result)) throw new HttpError(502, '暂时无法读取 ' + zone.name + ' 的 DNS 记录');
   return result;
 }
-const tunnelOf = (record: Record) => record.type === 'CNAME'
-  ? /^([a-f0-9-]+)\.cfargotunnel\.com\.?$/i.exec(record.content)?.[1]?.toLowerCase() : undefined;
+function tunnelOf(record: Record) {
+  const id = record.type === 'CNAME' ? /^([a-f0-9-]+)\.cfargotunnel\.com\.?$/i.exec(record.content)?.[1]?.toLowerCase() : undefined;
+  return id && uuid.test(id) ? id : undefined;
+}
 
 /**
  * Hostnames in the authorized zones that route to a Cloudflare tunnel. Only a subdomain whose tunnel credentials are on
@@ -90,7 +93,7 @@ export async function tunnels(dir: string, list: Zone[]) {
     (await records(zone, 'type=CNAME&per_page=500')).flatMap(record => {
       const id = tunnelOf(record);
       const name = record.name.toLowerCase();
-      if (!id || !uuid.test(id)) return [];
+      if (!id) return [];
       // The zone apex is never connected: that would take over the domain's own site.
       return [{ hostname: name, id, zone: zone.name, usable: name !== zone.name && !!credentials(dir, id) }];
     })));
@@ -117,7 +120,7 @@ export async function unroute(dir: string, domain: string) {
   if (!zone) throw new HttpError(409, domain + ' 不在已授权的域名下');
   const record = (await records(zone, 'type=CNAME&per_page=500')).find(r => r.name.toLowerCase() === domain);
   const id = record && tunnelOf(record);
-  if (!record || !id || !uuid.test(id)) throw new HttpError(404, domain + ' 没有指向隧道的记录');
+  if (!record || !id) throw new HttpError(404, domain + ' 没有指向隧道的记录');
   // Read every domain before writing, so a failed read cannot leave the tunnel deleted under another hostname.
   const others = (await Promise.all(list.map(z => records(z, 'type=CNAME&per_page=500')))).flat()
     .filter(r => r.id !== record.id && tunnelOf(r) === id);
@@ -135,7 +138,7 @@ export async function plan(dir: string, domain: string, savedId?: string): Promi
   const record = (await records(zone, 'name=' + encodeURIComponent(domain)))
     .find(r => r.name.toLowerCase() === domain && ['A', 'AAAA', 'CNAME'].includes(r.type));
   const id = record ? tunnelOf(record) : savedId;
-  if (record && (!id || !uuid.test(id))) throw new HttpError(409, domain + ' 已被其他服务使用，请换一个子域名');
+  if (record && !id) throw new HttpError(409, domain + ' 已被其他服务使用，请换一个子域名');
   if (id && !credentials(dir, id)) throw new HttpError(409, '本机缺少 ' + domain + ' 所用隧道的凭据，请换一个子域名');
   return { cert: zone.cert, id, needsDns: !record };
 }
