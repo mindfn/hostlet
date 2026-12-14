@@ -1861,6 +1861,34 @@ test('a progressive stream keeps its already drawn rows when view definitions ch
   assert.match(result.first, />after:existing-0</);
 });
 
+test('opening earlier replies above keeps the message below in place', () => {
+  const { run } = consoleNav();
+  const pin = (declared: boolean) => JSON.parse(run(`(() => {
+    globalThis.CSS = { escape: String };
+    let scrollTop = -400, inserted = 0;
+    const scroll = { isConnected: true, parentElement: null, dataset: { stream: 'chat' }, hasAttribute: name => name === 'data-stream', closest: () => null, classList: { contains: () => false },
+      get scrollTop() { return scrollTop; }, set scrollTop(v) { scrollTop = v; },
+      getBoundingClientRect: () => ({ top: 100, bottom: 700 }), contains: () => true };
+    const unit = (mid, top) => ({ dataset: { mid }, isConnected: true, parentElement: scroll, nextElementSibling: null,
+      matches: () => true, querySelector: () => null, getBoundingClientRect: () => ({ top: top(), bottom: top() + 80, height: 80 }) });
+    const omit = unit('floor:omit:m1:0', () => 200 - scrollTop - 400);
+    const below = unit('msg_b', () => 300 - scrollTop - 400 + inserted);
+    omit.nextElementSibling = below;
+    scroll.querySelectorAll = sel => sel.includes('floor:omit') ? [omit] : [below];
+    const button = { dataset: ${declared ? "{ anchor: 'next' }" : '{}'},
+      closest: sel => sel === '[data-anchor]' ? (${declared} ? button : null) : sel === '.scroll' ? scroll : omit };
+    anchorPin(button);
+    const first = ANCHOR.get(scroll).refs[0].id;
+    inserted = 240;   // the revealed replies push what follows them down
+    anchorKeep(scroll);
+    return JSON.stringify({ first, drift: below.getBoundingClientRect().top - 300 });
+  })()`) as string);
+  const kept = pin(true);
+  assert.equal(kept.first, 'm:chat|msg_b', 'the unit after the toggle is the anchor');
+  assert.equal(kept.drift, 0, 'the message being read does not move');
+  assert.equal(pin(false).first, 'm:chat|floor:omit:m1:0', 'other toggles keep themselves in place');
+});
+
 test('a long message covering the viewport keeps its reading position as output below grows', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
@@ -9513,6 +9541,7 @@ test('a floor folds from three replies by default, keeps two, and always shows w
   assert.deepEqual(mids(), ['m1', 'r1', 'r2'], 'a floor with only two replies stays open');
   nav.run('HL.topic.messages = floorMessages.slice(0, 4); hlStreamMarkDirty()');
   assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r2', 'r3'], 'a floor with three replies keeps the latest two');
+  assert.equal(nav.run("VM.hlStream().items.find(i => i.mid === 'floor:omit:m1:0').floorSummary.toggle.anchor"), 'next', 'opening omitted replies keeps the next message in place');
   nav.run(`
     HLP.config = { groups: [{ scope: 'settings', fields: [
       { key: 'chat.floorFoldAt', value: 1 },

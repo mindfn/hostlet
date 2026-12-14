@@ -1120,7 +1120,8 @@ function hlFloorHasExtraReveal(t, mid, replies) {
 }
 function hlFloorOmit(mid, count, run, start, end) {
   return { kind: 'floor', mid: 'floor:omit:' + mid + ':' + run,
-    floorSummary: { toggle: { act: 'hlFloorExpandRun', args: { mid: mid, start: start, end: end }, text: tc('hl.chat.floorOmit', count) } } };
+    // Earlier replies open above; what the person is reading below stays where it is.
+    floorSummary: { toggle: { act: 'hlFloorExpandRun', args: { mid: mid, start: start, end: end }, anchor: 'next', text: tc('hl.chat.floorOmit', count) } } };
 }
 /* A floor drawn open shows every reply. Folded, it says what it leaves out and keeps the newest saved ones — and anything
    that is waiting for the person, still working, triggering a live reply, or revealed in this visit — before and after each omitted run. */
