@@ -1,8 +1,17 @@
 import { address, parseResource, topicPathResource } from 'hostlet/sdk';
 import type { MemoryOrigin, MemoryRange, MemoryWhere, NoteSource, ResourceRef } from 'hostlet/sdk';
 
+export const ARTIFACT_MAX_DEPTH = 3;
+export const SKIPPED_ARTIFACT_DIRS = new Set(['__pycache__', 'node_modules']);
 export const documentFile = (name: string) => !name.startsWith('.') && /^[^/\\]+\.(md|txt)$/i.test(name);
-export const artifact = (path: string) => path.startsWith('artifacts/') && documentFile(path.slice('artifacts/'.length));
+export const artifactDir = (name: string) => !!name && !name.startsWith('.') && !/[/\\]/.test(name) && !SKIPPED_ARTIFACT_DIRS.has(name);
+export function artifact(path: string): boolean {
+  if (!path.startsWith('artifacts/')) return false;
+  const parts = path.slice('artifacts/'.length).split('/');
+  if (parts.length > ARTIFACT_MAX_DEPTH + 1) return false;
+  const file = parts.pop()!;
+  return documentFile(file) && parts.every(artifactDir);
+}
 
 /** Only the corpus assigns document IDs. An unqualified path can match several topics. */
 export function documentKey(query: string): { id: string } | { path: string } | undefined {

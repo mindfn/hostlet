@@ -918,11 +918,13 @@ test('member author and topic filters apply before ranking, including an explici
   assert.deepEqual((await search(t, 'origin', { author: '@renamed', kinds: 'note' })).hits.map(h => h.text), ['ann note origin']);
 });
 
-test('a broad tree recall falls back before graph ranking and finds an old literal among common words', async (test) => {
+test('a broad tree recall uses the rarest terms before degrading and falls back to word-level matching', async (test) => {
   const t = await testHost();
   test.after(() => t.close());
   const topic = t.topics.create({ title: 'Broad corpus' });
   const old = t.messages.publish({ topicId: topic.id, from: owner, content: 'common rarephrase' });
+  const rareA = t.messages.publish({ topicId: topic.id, from: owner, content: 'common sapphiretoken' });
+  const rareB = t.messages.publish({ topicId: topic.id, from: owner, content: 'common emeraldtoken' });
   // Seed the 515 filler rows in one transaction (firing the message_search_fts trigger) instead of 515
   // individual publish() calls, which trigger per-message fsyncs and side-effect file writes on Windows.
   const store = t.host.runtime.get('store');
@@ -935,7 +937,7 @@ test('a broad tree recall falls back before graph ranking and finds an old liter
       insert.run(
         `msg_broad_${String(i).padStart(3, '0')}`,
         topic.id,
-        old.seq! + 1 + i,
+        rareB.seq! + 1 + i,
         `common only ${i} ${i < 507 ? 'graphbudget' : ''}`,
         old.createdAt + 1,
       );
@@ -951,16 +953,34 @@ test('a broad tree recall falls back before graph ranking and finds an old liter
   const graph = await search(t, 'graphbudget', { topicId: topic.id, kinds: 'message', mode: 'graph' });
   assert.equal(graph.by, 'graph');
   assert.ok(graph.total > 512, 'ranked graph neighbors may take the total past the seed budget');
-  const result = await search(t, 'COMMON RAREPHRASE', { topicId: topic.id, kinds: 'message' });
-  assert.equal(result.degraded, 'broad');
-  assert.equal(result.by, 'exact');
-  assert.deepEqual(result.hits.map(h => h.id), [old.id]);
-  assert.equal(result.total, 1);
+
+  // A query with a rare term does not degrade to broad even when paired with a common term.
+  const narrowed = await search(t, 'COMMON RAREPHRASE', { topicId: topic.id, kinds: 'message' });
+  assert.equal(narrowed.degraded, undefined);
+  assert.equal(narrowed.by, 'graph');
+  assert.deepEqual(narrowed.hits.map(h => h.id), [old.id]);
+  assert.equal(narrowed.total, 1);
+
+  // Disjoint rare terms with a common word still stay indexed via rare-term OR without degrading.
+  const rarePair = await search(t, 'common sapphiretoken emeraldtoken', { topicId: topic.id, kinds: 'message', mode: 'lexical' });
+  assert.equal(rarePair.degraded, undefined);
+  assert.equal(rarePair.by, 'lexical');
+  assert.deepEqual(new Set(rarePair.hits.map(h => h.id)), new Set([rareA.id, rareB.id]));
+
+  // A single broad term still degrades before ranking with a lower-bound total.
   const broad = await search(t, 'common', { topicId: topic.id, limit: '2', mode: 'lexical' });
   assert.equal(broad.degraded, 'broad');
   assert.equal(broad.partial, true);
   assert.equal(broad.total, 3);
   assert.equal(broad.hits.length, 2);
+
+  // A multi-term broad query in reversed word order degrades to word-level matching (not literal substring 0 hits).
+  const reversed = await search(t, 'only common', { topicId: topic.id, limit: '3', mode: 'lexical' });
+  assert.equal(reversed.degraded, 'broad');
+  assert.equal(reversed.by, 'exact');
+  assert.equal(reversed.partial, true);
+  assert.equal(reversed.hits.length, 3);
+  assert.ok(reversed.hits.every((h) => h.text.includes('common only')));
 });
 
 test('legacy engines retain author and scope on exact fallback, queue pressure and socket errors', async (test) => {
@@ -1353,4 +1373,191 @@ test('a rejected page cannot overwrite or impersonate the original provider on r
   assert.equal((await memory.get(id))?.text, 'cinnamonsource');
   assert.equal((await memory.search('vanillashadow')).total, 0);
   assert.ok(errors.some((line) => line.includes('first') && line.includes('second') && line.includes('collision')));
+});
+
+test('artifacts subdirectories are indexed with depth and ignore limits, resolveSource support, and live updates', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const entry = t.host.runtime.get('entry');
+  const topic = t.topics.create({ title: 'Nested Artifacts' });
+
+  mkdirSync(join(topic.dir, 'artifacts', 'shared'), { recursive: true });
+  mkdirSync(join(topic.dir, 'artifacts', 'facts', '950dt', 'cards'), { recursive: true });
+  mkdirSync(join(topic.dir, 'artifacts', 'a', 'b', 'c', 'd'), { recursive: true });
+  mkdirSync(join(topic.dir, 'artifacts', '__pycache__'), { recursive: true });
+  mkdirSync(join(topic.dir, 'artifacts', 'node_modules'), { recursive: true });
+  mkdirSync(join(topic.dir, 'artifacts', '.hidden'), { recursive: true });
+
+  const skillPath = 'artifacts/shared/rsi-kernel-skill-v1.md';
+  const cardPath = 'artifacts/facts/950dt/cards/c01.md';
+  writeFileSync(join(topic.dir, skillPath), '# 算子 RSI 迭代方法论\n\n## 四条硬纪律\n先拆账再优化，避免踩坑。\n');
+  writeFileSync(join(topic.dir, cardPath), '# Card C01\ndepth_three_indexed_token\n');
+  writeFileSync(join(topic.dir, 'artifacts', 'a', 'b', 'c', 'd', 'too-deep.md'), 'depth_four_skipped_token\n');
+  writeFileSync(join(topic.dir, 'artifacts', '__pycache__', 'cache.txt'), 'pycache_skipped_token\n');
+  writeFileSync(join(topic.dir, 'artifacts', 'node_modules', 'pkg.md'), 'nodemodules_skipped_token\n');
+  writeFileSync(join(topic.dir, 'artifacts', '.hidden', 'dotdir.md'), 'dotdir_skipped_token\n');
+  writeFileSync(join(topic.dir, 'artifacts', 'shared', '.secret.md'), 'dotfile_skipped_token\n');
+  writeFileSync(join(topic.dir, 'artifacts', 'shared', 'oversize.txt'), 'x'.repeat(512 * 1024) + 'oversize_subdir_token');
+
+  await memory.rebuild();
+
+  const skillId = `file:${topic.id}:${skillPath}`;
+  const cardId = `file:${topic.id}:${cardPath}`;
+  const skillHit = (await memory.search('四条硬纪律', { kinds: ['file'], mode: 'lexical' })).hits[0];
+  assert.equal(skillHit?.id, skillId);
+  assert.equal(skillHit?.where.file, skillPath);
+  assert.equal(skillHit?.where.heading, '四条硬纪律');
+  assert.equal(skillHit?.where.resource, `res:topic/${topic.id}/${skillPath}`);
+  assert.equal((await memory.search(skillPath)).hits[0]?.id, skillId);
+  assert.equal((await memory.search(`res:topic/${topic.id}/${skillPath}`)).hits[0]?.id, skillId);
+  assert.equal((await memory.get(skillId))?.origin.doc, skillPath);
+  assert.equal((await memory.search('depth_three_indexed_token', { kinds: ['file'] })).hits[0]?.id, cardId);
+
+  // resolveSource supports nested artifact labels (with section/lines) and canonical resources, and rejects excluded paths.
+  const resolvedLabel = memory.resolveSource({ topicId: topic.id, doc: skillHit!.where.label });
+  assert.equal(resolvedLabel?.id, skillId);
+  assert.equal(resolvedLabel?.origin.url, skillHit!.where.url);
+  assert.equal(memory.resolveSource({ topicId: topic.id, doc: `res:topic/${topic.id}/${skillPath}` })?.id, skillId);
+  for (const rejected of [
+    'artifacts/a/b/c/d/too-deep.md',
+    'artifacts/__pycache__/cache.txt',
+    'artifacts/node_modules/pkg.md',
+    'artifacts/.hidden/dotdir.md',
+    'artifacts/shared/.secret.md',
+    'artifacts/shared/../rsi-kernel-skill-v1.md',
+  ]) {
+    assert.equal(memory.resolveSource({ topicId: topic.id, doc: rejected }), undefined, rejected);
+  }
+  for (const skipped of ['depth_four_skipped_token', 'pycache_skipped_token', 'nodemodules_skipped_token', 'dotdir_skipped_token', 'dotfile_skipped_token', 'oversize_subdir_token']) {
+    assert.equal((await memory.search(skipped)).total, 0, skipped);
+  }
+
+  // Live resource.changed updates nested file edits, file renames, directory renames, and deletes without a turn.
+  await entry.invoke('works.write', { id: topic.id, path: 'shared/live-note.md', content: '# Live\nlive_nested_v1_token\n' }, {});
+  assert.equal((await memory.search('live_nested_v1_token', { kinds: ['file'] })).hits[0]?.id, `file:${topic.id}:artifacts/shared/live-note.md`);
+  await entry.invoke('files.rename', { id: topic.id, path: join(topic.dir, 'artifacts', 'shared', 'live-note.md'), name: 'renamed-note.md' }, {});
+  assert.equal((await memory.search('live_nested_v1_token', { kinds: ['file'] })).hits[0]?.id, `file:${topic.id}:artifacts/shared/renamed-note.md`);
+  assert.equal(await memory.get(`file:${topic.id}:artifacts/shared/live-note.md`), undefined);
+  await entry.invoke('files.rename', { id: topic.id, path: join(topic.dir, 'artifacts', 'shared'), name: 'common' }, {});
+  assert.equal((await memory.search('live_nested_v1_token', { kinds: ['file'] })).hits[0]?.id, `file:${topic.id}:artifacts/common/renamed-note.md`);
+  assert.equal(await memory.get(`file:${topic.id}:artifacts/shared/renamed-note.md`), undefined);
+  await entry.invoke('files.remove', { id: topic.id, path: join(topic.dir, 'artifacts', 'common') }, {});
+  assert.equal((await memory.search('live_nested_v1_token', { kinds: ['file'] })).total, 0);
+});
+
+test('progressive relaxation and cross-topic RSI case study hit draft and shared subdirectory docs under broad noise', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const root = t.topics.create({ title: 'RSI 训推优化' });
+  const op = t.topics.create({ title: '算子优化', parentId: root.id, tags: ['cannbench', 'operator', '950dt'] });
+  const sibling = t.topics.create({ title: 'RSI 自进化与实验评估插件' });
+  const member = t.members.save({ name: 'Wasat', handle: 'wasat', adapter: 'echo' });
+
+  mkdirSync(join(op.dir, 'artifacts', 'shared'), { recursive: true });
+  writeFileSync(
+    join(op.dir, 'artifacts', 'rsi-two-layer-architecture-draft.md'),
+    '# 两层 RSI 优化知识体系收敛草案（Layer 1 轻量 Skill + Layer 2 硬件事实库）\n\n## 核心设计原则\n算子和推理优化先做单变量消融，记录反例避免重复踩坑。\n',
+  );
+  writeFileSync(
+    join(op.dir, 'artifacts', 'shared', 'rsi-kernel-skill-v1.md'),
+    '# 算子 RSI 迭代方法论（Layer 1 · 硬件无关轻量 Skill v1.0）\n\n## 四条硬纪律\n结合生成代码先拆账再优化，每次负结果交付四件套防止重复踩坑。\n',
+  );
+  writeFileSync(
+    join(op.dir, 'artifacts', 'shared', '950dt-fact-pack-v1.md'),
+    '# Ascend 950DT 实证事实包（Layer 2 · v1.0）\n\n## 快速症状索引\n层级 1–5 算子避坑与反例边界：USS R7 -1.92、Exp CLEAN -5.79、Q4MM V3 3/208。\n',
+  );
+
+  // Seed 520 broad messages so naive OR and token-level AND over common words exceed PASSAGE_BUDGET (512).
+  const store = t.host.runtime.get('store');
+  const insert = store.db.prepare(`
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at, root)
+    VALUES (?, ?, ?, 'member', 'owner', ?, ?, ?1)
+  `);
+  const baseTime = Date.now() - 10_000;
+  store.tx(() => {
+    for (let i = 0; i < 520; i++) {
+      insert.run(`msg_rsi_noise_${String(i).padStart(3, '0')}`, op.id, i + 1, `RSI 噪声记录 第 ${i} 轮 两 个 分 层 算子`, baseTime + i);
+    }
+  });
+  await memory.rebuild();
+
+  const draftId = `file:${op.id}:artifacts/rsi-two-layer-architecture-draft.md`;
+  const skillId = `file:${op.id}:artifacts/shared/rsi-kernel-skill-v1.md`;
+  const factId = `file:${op.id}:artifacts/shared/950dt-fact-pack-v1.md`;
+
+  const rpc = await mcp(t, sibling.id, member);
+  const tools = (await rpc('tools/list', {})).tools as { name: string; description?: string }[];
+  const searchTool = tools.find((tool) => tool.name === 'memory_search');
+  assert.match(searchTool?.description ?? '', /最近.*之前.*别的主题.*scope=all/);
+
+  // 1. Original case-study sentence from sibling topic (scope=all) hits all three docs.
+  const natural = await memory.search('结合我们最近的算子和训练推理的 RSI 坑', { scope: 'all', limit: 6 });
+  const naturalIds = new Set(natural.hits.map((h) => h.id));
+  assert.ok(naturalIds.has(draftId), 'expected draft doc in natural query hits');
+  assert.ok(naturalIds.has(skillId), 'expected shared skill doc in natural query hits');
+  assert.ok(naturalIds.has(factId), 'expected shared fact-pack doc in natural query hits');
+
+  // 2. Reversed word order "RSI 两层" hits "两层 RSI" draft in both graph and lexical modes.
+  for (const mode of ['graph', 'lexical'] as const) {
+    const twoLayer = await memory.search('RSI 两层', { scope: 'all', mode });
+    assert.ok(twoLayer.hits.some((h) => h.id === draftId), `mode=${mode} should hit draft for "RSI 两层"`);
+    const method = await memory.search('RSI 坑 方法论', { scope: 'all', mode });
+    assert.equal(method.hits[0]?.id, skillId, `mode=${mode} should rank shared skill first for "RSI 坑 方法论"`);
+  }
+
+  // 3. Even when degraded='broad' is forced on every token/phrase (>512), corpus.searchExact ranks by progressive levels & term count.
+  const broadTopic = t.topics.create({ title: 'Forced Broad Fallback' });
+  const olderWeak = t.messages.publish({ topicId: broadTopic.id, from: owner, content: 'alphaonlymarker' });
+  const tier2Doc = t.messages.publish({ topicId: broadTopic.id, from: owner, content: '长强词甲 长强词乙 长强词丙 foo' });
+  const tier1Multi = t.messages.publish({ topicId: broadTopic.id, from: owner, content: '长强词甲 长强词乙' });
+  store.tx(() => {
+    for (let i = 0; i < 520; i++) {
+      insert.run(`msg_force_${String(i).padStart(3, '0')}`, broadTopic.id, tier1Multi.seq! + 1 + i, `第 ${i} 条 两层 讨论 RSI`, baseTime + 500 + i);
+    }
+  });
+  await memory.rebuild();
+
+  const degradedTwoLayer = await memory.search('RSI 两层', { scope: 'all', limit: 6 });
+  assert.equal(degradedTwoLayer.degraded, 'broad');
+  assert.equal(degradedTwoLayer.by, 'exact');
+  assert.ok(degradedTwoLayer.hits.some((h) => h.id === draftId), 'degraded broad search still finds reversed-order draft');
+
+  // Strong-AND + Weak-OR (Level 2) wins over OR-only (Level 3) in fts-tree progressive relaxation.
+  const level2 = await memory.search('长强词甲 长强词乙 长强词丙 foo bar', { topicId: broadTopic.id, mode: 'lexical' });
+  assert.equal(level2.by, 'lexical');
+  assert.equal(level2.degraded, undefined);
+  assert.deepEqual(level2.hits.map((h) => h.id), [tier2Doc.id]);
+  assert.ok(!level2.hits.some((h) => h.id === olderWeak.id));
+
+  // Verify corpus.searchExact itself applies all 3 progressive levels (AND-all > Strong-AND+Weak-OR > OR-all by count & recency).
+  await t.host.runtime.load({
+    name: 'exact-probe-engine', needs: ['memory'],
+    start(ctx) {
+      ctx.get('memory').registerEngine(ctx, {
+        id: 'exact-probe', title: 'Exact Probe', about: 'Forces connection fallback',
+        open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+        async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+        modes: () => [{ id: 'probe', label: 'Probe' }], status: () => ({ state: 'ready', label: 'Ready' }),
+        async search() { throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }) }); },
+      });
+    },
+  });
+  await selectMemory(t, 'exact-probe');
+  const exactTopic = t.topics.create({ title: 'Exact Tiers' });
+  const oneTermOlder = t.messages.publish({ topicId: exactTopic.id, from: owner, content: '长强词甲' });
+  const twoTerms = t.messages.publish({ topicId: exactTopic.id, from: owner, content: '长强词甲 长强词乙' });
+  const oneTermNewer = t.messages.publish({ topicId: exactTopic.id, from: owner, content: '长强词丙' });
+  const exactTier2 = t.messages.publish({ topicId: exactTopic.id, from: owner, content: '长强词甲 长强词乙 长强词丙 foo' });
+  // Level 2 (Strong-AND + Weak-OR) beats Level 3 (OR-all).
+  const resT2 = await memory.search('长强词甲 长强词乙 长强词丙 foo bar', { topicId: exactTopic.id, kinds: ['message'] });
+  assert.equal(resT2.degraded, 'connection');
+  assert.equal(resT2.by, 'exact');
+  assert.deepEqual(resT2.hits.map((h) => h.id), [exactTier2.id]);
+  // When neither Level 1 nor Level 2 matches, Level 3 (OR-all) ranks by matched-term count DESC, then recency DESC.
+  const resT3 = await memory.search('长强词甲 长强词乙 长强词丙 缺失强词 foo', { topicId: exactTopic.id, kinds: ['message'] });
+  assert.equal(resT3.degraded, 'connection');
+  assert.equal(resT3.by, 'exact');
+  assert.deepEqual(resT3.hits.map((h) => h.id), [exactTier2.id, twoTerms.id, oneTermNewer.id, oneTermOlder.id]);
 });

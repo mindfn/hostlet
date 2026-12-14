@@ -9,7 +9,16 @@ KEY_FNS.push(function (e) {
 });
 /* 消息导航的当前位置（组件库）：消息在消息流的视口里时，导航里对应的那一格带 data-vis（高亮）。由视口观察驱动，不在滚动事件里逐帧量；
    观察器跟着消息流走：消息流、消息、刻度进了文档时由引擎的进树通知（treeMatch）接上。只改刻度上的一个属性，不重画 */
-const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set() };
+const TICK_VIS = new Set(), TICK_IO = { io: null, root: null, inter: new Set(), onScroll: null, ro: null };
+function streamJumpSync(s) {
+  if (!s || !s.isConnected) return;
+  const host = s.closest && (s.closest('[data-view="page.topic"]') || s.closest('.chat'));
+  if (!host) return;
+  const far = s.classList && s.classList.contains('stick-end')
+    ? Math.abs(s.scrollTop) >= 240
+    : (s.scrollHeight - s.clientHeight - s.scrollTop) >= 240;
+  host.toggleAttribute('data-stream-far', far);
+}
 function tickVisMark(mid) {
   const on = Array.from(TICK_IO.inter).some(function (m) { return m.isConnected && m.dataset.mid === mid; });
   if (on) TICK_VIS.add(mid); else TICK_VIS.delete(mid);
@@ -17,8 +26,10 @@ function tickVisMark(mid) {
 }
 function tickVisStop(s) {
   if (TICK_IO.root !== s) return;
+  if (TICK_IO.onScroll && s.removeEventListener) s.removeEventListener('scroll', TICK_IO.onScroll);
+  TICK_IO.ro?.disconnect();
   TICK_IO.io.disconnect();
-  TICK_IO.root = TICK_IO.io = null;
+  TICK_IO.root = TICK_IO.io = TICK_IO.onScroll = TICK_IO.ro = null;
   TICK_IO.inter.clear();
   TICK_VIS.clear();
 }
@@ -26,6 +37,13 @@ function tickVisRoot(s) {
   if (!s || TICK_IO.root === s) return;
   if (TICK_IO.root) tickVisStop(TICK_IO.root);
   TICK_IO.root = s;
+  TICK_IO.onScroll = function () { streamJumpSync(s); };
+  if (s.addEventListener) s.addEventListener('scroll', TICK_IO.onScroll, { passive: true });
+  if (typeof ResizeObserver === 'function') {
+    TICK_IO.ro = new ResizeObserver(function () { streamJumpSync(s); });
+    TICK_IO.ro.observe(s);
+  }
+  streamJumpSync(s);
   TICK_IO.io = new IntersectionObserver(function (es, io) {
     if (TICK_IO.io !== io) return;
     const mids = {};
@@ -36,7 +54,10 @@ function tickVisRoot(s) {
 }
 /* 重画之后按记下的可见消息重新标刻度：可见性只改这一个属性、不写进 HTML——写进去的话，切一个工作台标签让消息流变窄一格，
    视口里的消息就换了，下一次画出来的刻度 HTML 和上一次不同，整块主区跟着重画，滚一下就冒滚动条 */
-PAINT_SYNC.push(function () { document.querySelectorAll('.stream-tick[data-mid]').forEach(function (t) { t.toggleAttribute('data-vis', TICK_VIS.has(t.dataset.mid)); }); });
+PAINT_SYNC.push(function () {
+  document.querySelectorAll('.stream-tick[data-mid]').forEach(function (t) { t.toggleAttribute('data-vis', TICK_VIS.has(t.dataset.mid)); });
+  if (TICK_IO.root) streamJumpSync(TICK_IO.root);
+});
 treeMatch('#stream', tickVisRoot);
 function tickVisUnwatch(m) {
   TICK_IO.io?.unobserve(m);
@@ -72,3 +93,29 @@ PDL_COMPONENTS.hlEarlier = function (p) {
       : '<button type="button" class="hl-earlier-btn"' + actAttrs(p.act) + ' aria-label="' + h(loadLabel) + '" data-tip="' + h(loadLabel) + '">' + loadingGlyph('wait') + '</button>') +
     '</div>';
 };
+
+/* 触屏点消息区或标题栏空白处时收起输入栏软键盘；点到链接、按钮或选区时不收起。 */
+onStart('boot', function () {
+  let tap;
+  document.addEventListener('touchstart', function (e) {
+    tap = null;
+    if (e.touches.length !== 1) return;
+    const active = document.activeElement;
+    if (!active || !active.closest || !active.closest('.composer')) return;
+    const target = e.target;
+    if (!target || !target.closest || !target.closest('.stream, .chat-head')) return;
+    if (target.closest('a, button, input, textarea, select, [contenteditable], label, summary')) return;
+    const point = e.touches[0];
+    tap = { x: point.clientX, y: point.clientY };
+  }, { passive: true });
+  document.addEventListener('touchcancel', function () { tap = null; }, { passive: true });
+  document.addEventListener('touchend', function (e) {
+    const start = tap;
+    tap = null;
+    if (!start || e.touches.length || window.getSelection()?.isCollapsed === false) return;
+    const end = e.changedTouches[0];
+    if (Math.hypot(end.clientX - start.x, end.clientY - start.y) > 10) return;
+    const active = document.activeElement;
+    if (active && active.closest && active.closest('.composer') && typeof active.blur === 'function') active.blur();
+  }, { passive: true });
+});
