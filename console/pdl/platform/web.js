@@ -79,23 +79,42 @@ platformProvide({
   window: function () { /* 网页里没有窗口控制 */ }
 });
 
-/* Mobile keyboards shrink the visual viewport without necessarily resizing the layout viewport. */
+/* Mobile keyboards shrink the visual viewport (and in iOS standalone PWA also innerHeight); track baseline height per orientation and avoid redundant root writes. */
 if (window.visualViewport) {
   const viewport = window.visualViewport;
+  let baseWidth = 0, baseHeight = 0, lastH = '', lastT = '', lastB = '';
+  function setVar(style, name, value, prev) {
+    if (value === prev) return prev;
+    if (value) style.setProperty(name, value);
+    else style.removeProperty(name);
+    return value;
+  }
+  function isEditable(el) {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const tag = el.tagName;
+    return tag === 'TEXTAREA' || (tag === 'INPUT' && !/^(button|checkbox|file|hidden|image|radio|range|reset|submit)$/i.test(el.type || ''));
+  }
   function fitViewport() {
     const style = document.documentElement.style;
     if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches) {
-      style.removeProperty('--visual-height');
-      style.removeProperty('--visual-top');
-      style.removeProperty('--safe-bottom');
+      baseWidth = baseHeight = 0;
+      lastH = setVar(style, '--visual-height', '', lastH);
+      lastT = setVar(style, '--visual-top', '', lastT);
+      lastB = setVar(style, '--safe-bottom', '', lastB);
       return;
     }
-    style.setProperty('--visual-height', viewport.height + 'px');
-    style.setProperty('--visual-top', viewport.offsetTop + 'px');
-    if (window.innerHeight - viewport.height > 100) style.setProperty('--safe-bottom', '0px');
-    else style.removeProperty('--safe-bottom');
+    const width = Math.round(viewport.width);
+    if (Math.abs(width - baseWidth) > 20) { baseWidth = width; baseHeight = 0; }
+    baseHeight = Math.max(baseHeight, window.innerHeight, viewport.height);
+    lastH = setVar(style, '--visual-height', viewport.height + 'px', lastH);
+    lastT = setVar(style, '--visual-top', viewport.offsetTop + 'px', lastT);
+    const shrink = baseHeight - viewport.height;
+    const keyboardOpen = shrink > 120 || (shrink > 40 && isEditable(document.activeElement));
+    lastB = setVar(style, '--safe-bottom', keyboardOpen ? '0px' : '', lastB);
   }
   viewport.addEventListener('resize', fitViewport);
   viewport.addEventListener('scroll', fitViewport);
+  window.addEventListener('resize', fitViewport);
   fitViewport();
 }
