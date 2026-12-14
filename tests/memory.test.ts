@@ -1219,7 +1219,20 @@ test('modes declaring noExactFallback fail explicitly on busy, disconnect, and a
 });
 
 test('scopeIds preserves global notes and handles deleted topics, and multi-message turns inherit caller messageId', async (test) => {
-  const t = await testHost();
+  const t = await testHost(undefined, [{
+    name: 'caller-probe',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('probe', 'Caller contract probe'));
+      ctx.effect(entry.op({
+        name: 'probe.caller', about: 'Return caller topicId and messageId',
+        http: ['POST', '/api/probe/caller'], agent: true,
+        tool: { name: 'probe_caller', server: 'hostlet', plugin: 'caller-probe' },
+        run: (_args, caller) => ({ topicId: caller.topicId, messageId: caller.messageId }),
+      }));
+    },
+  }]);
   test.after(() => t.close());
   const memory = t.host.runtime.get('memory');
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
@@ -1245,6 +1258,10 @@ test('scopeIds preserves global notes and handles deleted topics, and multi-mess
   const expRes = await call('tools/call', { name: 'memory_note', arguments: { text: 'Explicit multi-msg note', message: second.id } });
   const expNote = await memory.get(expRes.content![0]!.text.match(/note_[\w-]+/)![0]);
   assert.deepEqual(expNote?.note?.source, { topicId: parent.id, messageId: second.id });
+  const viaHostInvoke = await call('tools/call', { name: 'host_invoke', arguments: { name: 'probe.caller' } });
+  assert.deepEqual(JSON.parse(viaHostInvoke.content![0]!.text), { topicId: parent.id, messageId: first.id });
+  const viaOpTool = await call('tools/call', { name: 'probe_caller', arguments: {} });
+  assert.deepEqual(JSON.parse(viaOpTool.content![0]!.text), { topicId: parent.id, messageId: first.id });
 });
 
 test('reads never repair a broken index, and an explicit rebuild restores service', async (test) => {
