@@ -93,7 +93,8 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
               chmodSync(file, 0o600);
               mkdirSync(certDir(dir), { recursive: true, mode: 0o700 });
               renameSync(file, join(certDir(dir), account.zoneID.toLowerCase() + '.pem'));
-              changed();
+              // Tell consoles to reread the authorized domains, whenever this arrives relative to the terminal exit.
+              ctx.get('push').send('remote.changed', { cloud: true });
             }
           }).finally(() => rmSync(staging, { recursive: true, force: true }))
             .catch(() => log(ext.id, 'Cloudflare 登录结果保存或清理失败'));
