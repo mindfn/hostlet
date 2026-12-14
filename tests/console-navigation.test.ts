@@ -6154,6 +6154,7 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
   const run = consoleTrajectory();
   run("A.hlRunTurnOpen({ mid: 'first' })");
   assert.equal(run('scope()'), '["first"]', 'the session has this one turn');
+  assert.equal(run("chat().traj[0].go"), 'chat-here/first', 'its heading can go back to the message');
   assert.match(run('chat().trajFocus'), /帮手/);
   assert.equal(run("HU.trajTarget[hlSessKey('helper','session:s-one')]"), 'first');
   assert.equal(run('chat().trajDetail.none'), false);
@@ -6443,10 +6444,10 @@ test('a standalone silent turn keeps its empty reply and the same step target fr
   assert.equal(run("chat().items.filter(x => x.mid === 'quiet').length"), 1);
   assert.equal(run('quiet().kind'), 'peer');
   assert.equal(run('quiet().steps'), '1 步');
-  assert.equal(run('quiet().segs[0].status.text'), '已读，无回复');
+  assert.equal(run('quiet().segs[0].status.text'), '(No Text Content)');
   assert.equal(run('quiet().text'), '');
   assert.equal(run("chat().items.find(x => x.mid === 'asked').delivery[0].state"), 'read');
-  assert.equal(run('hlRunTurn(HL.topic, completed, posted).title'), '已读，无回复');
+  assert.equal(run('hlRunTurn(HL.topic, completed, posted).title'), '(No Text Content)');
   assert.equal(run('hlRunTurn(HL.topic, completed, posted).go'), 'chat-here/quiet');
 
   await run(`
@@ -11008,6 +11009,23 @@ test('the project file tree switches between side-by-side and taking turns by th
   assert.equal(run('opened[1]'), 'file:0:artifacts/02.pdf', 'outside the files view a file still gets its tab');
   const filePanes = (worksPdl.views['ws.files'].blocks.find((b: { type: string }) => b.type === 'panes') as { panes: Array<any> }).panes;
   assert.deepEqual([filePanes[0].max, filePanes[1].min, !!filePanes[1].fill, filePanes[1].back.act], [300, 520, false, 'plugin:works/hlFilePickClose']);
+});
+
+test('a grouped list declares hover actions on its group headings', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
+  const html = nav.run(`PDL_BLOCKS.list({ groups: '$.gs', row: { key: '@key', title: '@title' },
+    group: { acts: [{ icon: 'jump', label: 'Go', act: 'hlGo', args: { a: '@go' }, when: '@go' }] } },
+    {}, { gs: [
+      { key: 'one', title: 'First', go: 'chat-t/m1', items: [{ key: 'a', title: 'A' }] },
+      { key: 'two', title: 'Second', items: [{ key: 'b', title: 'B' }] },
+    ] })`) as string;
+  const heads = html.split('lr-section-label').slice(1);
+  assert.equal(heads.length, 2);
+  assert.match(heads[0]!, /class="lr-section-acts"><button[^>]*data-act="hlGo"[^>]*data-a="chat-t\/m1"/);
+  assert.match(heads[0]!, /First/, 'the group keeps its own title when the template does not give one');
+  assert.doesNotMatch(heads[1]!, /lr-section-acts|tabindex/);
+  assert.match(heads[0]!, /^[^>]*tabindex="0"/, 'a heading with actions takes keyboard focus');
 });
 
 test('the panes block works out columns from the components and stacks a trail when the room runs out', () => {
@@ -16716,7 +16734,7 @@ test('empty replies keep ordinary message actions, their address and a zero-step
     assert.match(run('rows()[0].segs[0].html'), /第二行详情/);
     assert.equal(run('rows()[1].kind'), 'peer');
     assert.equal(run('rows()[1].actx.mid'), 'ack');
-    assert.equal(run('rows()[1].segs[0].status.text'), '已读，无回复');
+    assert.equal(run('rows()[1].segs[0].status.text'), '(No Text Content)');
     assert.equal(run('rows()[1].steps'), '0 步');
     assert.equal(run('rows()[1].turnId'), 'turn-ack');
     assert.equal(run("hlRunTurn(HL.topic, { id: 'turn-ack', replyId: 'ack', status: 'completed' }, reply).go"), 'chat-top_here/ack');

@@ -1277,7 +1277,7 @@
      "subagentPrefix": "子代理 · ",
      "unfinished": "没完成",
      "retriedSummary": "{0} · {1}{2} · 已重试",
-     "readOnly": "已读，无回复",
+     "noText": "(No Text Content)",
      "retryQueued": "{0} · 重试已排队，成员空闲或宿主恢复后自动开始",
      "retryWaitingOn": "查看进行中的回复",
      "received": "收到",
@@ -2842,7 +2842,7 @@
      "subagentPrefix": "Subagent · ",
      "unfinished": "Incomplete",
      "retriedSummary": "{0} · {1}{2} · Retried",
-     "readOnly": "Read, no reply",
+     "noText": "(No Text Content)",
      "retryQueued": "{0} · Retry queued. It starts when the member is free or the host resumes.",
      "retryWaitingOn": "View active reply",
      "received": "Input",
@@ -3331,6 +3331,19 @@
      "id": "hl-traj",
      "scroll": true,
      "groups": "$.traj",
+     "group": {
+      "acts": [
+       {
+        "icon": "jump",
+        "label": "t:hl.pdl.s077",
+        "act": "hlGo",
+        "args": {
+         "a": "@go"
+        },
+        "when": "@go"
+       }
+      ]
+     },
      "empty": "t:hl.pdl.s099",
      "row": {
       "layout": "record",
