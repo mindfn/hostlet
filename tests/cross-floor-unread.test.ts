@@ -214,18 +214,18 @@ test('a minimal budget still reports an omission and confirms only the completed
   f.lab.config.set('settings', 'a2a.inputBudget', 1);
   t.after(() => f.lab.close());
   const other = f.send('other floor');
-  f.say('start session');
+  const start = f.say('start session');
   const first = await f.next(1);
   first.finish();
   f.send('elsewhere while disabled', { replyTo: other.id });
-  f.say('just this sentence');
+  const wake = f.say('just this sentence');
   const second = await f.next(2);
   assert.match(second.text, /just this sentence/);
   assert.doesNotMatch(second.text, /elsewhere while disabled|↳/);
   assert.match(second.text, /共 1 条未读没有展开/);
-  assert.equal(f.cutoff(), 2);
+  assert.equal(f.cutoff(), start.seq);
   second.finish();
-  assert.equal(f.cutoff(), 4);
+  assert.equal(f.cutoff(), wake.seq);
 });
 
 test('public excerpts respect the shared budget and count Unicode code points', async (t) => {

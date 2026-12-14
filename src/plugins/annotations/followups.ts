@@ -52,7 +52,7 @@ export function annotationFollowups(ctx: Ctx, publish: (topicId?: string) => voi
   });
   ctx.on('turn.ended', ({ turn, message }) => {
     if (!deliveries.size) return;
-    const evidence = turn.trace ?? turn.silent;
+    const evidence = turn.trace;
     const settled = new Set([...(evidence?.read ?? []), ...(message?.read ?? [])]);
     const waiting = new Set(a2a.pending({ topicId: turn.topicId, memberId: turn.memberId }).map(({ messageId }) => messageId));
     // The card reports a failed attempt even when its addressed input is still outstanding.

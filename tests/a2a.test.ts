@@ -167,6 +167,23 @@ test('no mention can go back to an earlier available member in the conversation'
   await t.close();
 });
 
+test('an empty reply does not make its member the next default recipient', async () => {
+  const t = await testHost();
+  const { a, b, p, topic, idle } = setup(t);
+  const from = { kind: 'member' as const, id: p.id };
+  t.a2a.send({ topicId: topic.id, from, content: '@ann first' });
+  await until(idle, 'ann to answer');
+  t.a2a.send({ topicId: topic.id, from, content: '@bob just read this\n!say NO_REPLY' });
+  await until(idle, 'bob to read without replying');
+  const quiet = t.messages.page(topic.id).at(-1)!;
+  assert.equal(quiet.from.id, b.id);
+  assert.equal(quiet.content, '');
+  assert.deepEqual(t.messages.repliers(topic.id), [a.id]);
+  assert.deepEqual(t.say(topic.id, 'follow up').targets, [a.id]);
+  await until(idle, 'ann to answer the follow-up');
+  await t.close();
+});
+
 test('historical reply recipients are ordered by their newest visible completed replies', async () => {
   const t = await testHost();
   const { a, b, p, topic, idle } = setup(t);
@@ -1030,7 +1047,11 @@ test('auto-allow answers directly and keeps only ordinary output with or without
   const silent = t.topics.create({ title: 'Silent auto-allow' });
   const input = t.say(silent.id, `${mention('ann')} do it quietly\n!ask\n!say NO_REPLY`).message;
   await until(() => t.a2a.turns(silent.id)[0]?.status === 'completed', 'silent turn to end');
-  assert.deepEqual(t.messages.page(silent.id).map((message) => message.id), [input.id]);
+  const turn = t.a2a.turns(silent.id)[0]!;
+  const page = t.messages.page(silent.id);
+  assert.deepEqual(page.map((message) => message.id), [input.id, turn.replyId]);
+  const receipt = page[1]!;
+  assert.deepEqual([receipt.status, receipt.content, receipt.parts, receipt.to, receipt.read], ['completed', '', [], [], [input.id]]);
   await t.close();
 });
 
@@ -1487,10 +1508,10 @@ test('the turn fails when its instance stops between starting and receiving inpu
   await t.close();
 });
 
-test('a completed turn with no text, no actions and no NO_REPLY is finalized as failed with a reason', async () => {
+test('a successful client completion with no text or actions stores an ordinary empty reply', async () => {
   const t = await testHost();
-  t.instances.registerAdapter('silent-bug', {
-    title: 'Silent Bug',
+  t.instances.registerAdapter('empty-completion', {
+    title: 'Empty completion',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),
     open: (ctx) => ({
@@ -1503,16 +1524,21 @@ test('a completed turn with no text, no actions and no NO_REPLY is finalized as 
       stop: async () => {},
     }),
   });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'silent-bug' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'empty-completion' });
   const topic = t.topics.create({ title: 'empty completion' });
   t.say(topic.id, `${mention('ann')} hello`);
   await until(() => t.a2a.live(topic.id).length === 0, 'the empty turn to finish');
   const turn = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
   const reply = t.messages.page(topic.id).at(-1)!;
-  assert.equal(turn.status, 'failed');
-  assert.equal(reply.status, 'failed');
-  assert.equal(reply.terminal?.status, 'failed');
-  assert.equal(reply.terminal?.reason, '客户端这一轮没有产出任何内容');
+  assert.equal(turn.status, 'completed');
+  assert.equal(reply.status, 'completed');
+  assert.equal(reply.content, '');
+  assert.equal(reply.terminal, undefined);
+  assert.equal(reply.turnId, turn.id);
+  assert.deepEqual(reply.to, []);
+  assert.deepEqual(reply.read, [t.messages.page(topic.id)[0]!.id]);
+  assert.equal(t.a2a.unreadCount(topic.id, 'owner'), 0);
+  assert.deepEqual(t.inbox('owner'), []);
   await t.close();
 });
 

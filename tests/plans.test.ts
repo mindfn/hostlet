@@ -831,7 +831,7 @@ test('work is attributed to its assignment, with a new recipient and a hold reco
   const handoff = kickoff.jump.url.split('/')[1];
   assert.deepEqual([(await get()).assignee, (await get()).activity.kind, (await get()).activity.reason], [ann.id, 'advancing', 'unread']);
   t.a2a.hold(false);
-  await until(() => !!t.a2a.turns(work.id, 1)[0]?.silent, 'the first turn to close quietly');
+  await until(() => t.a2a.turns(work.id, 1)[0]?.status === 'completed', 'the first turn to close quietly');
   assert.deepEqual((await get()).activity, { kind: 'stalled', reason: 'silent' });
   assert.equal(attention(), undefined);
 

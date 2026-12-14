@@ -263,17 +263,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
   const buildTurnRecord = (row: Row, meta: SavedTurnMeta, parts: Part[], compact = false): TurnRecord => {
     const live = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
     const effectiveParts = live?.turnId === row.id ? publishedParts(live) : parts;
-    const reply = messages.storedRouting(row.reply_id as string);
-    const silent = !reply;
     const trace: TurnTrace = { parts: effectiveParts, read: meta.read, delivered: meta.delivered, deferred: meta.deferred, ...(meta.replies && { replies: meta.replies }) };
-    const preview = compact
-      ? {
-          ...(live?.turnId === row.id
-            ? { content: textOf(effectiveParts).slice(0, 120), steps: stepSummary(effectiveParts) }
-            : meta.preview ?? { content: '', steps: { count: 0, tools: 0, failed: 0 } }),
-          silent,
-        }
-      : undefined;
+    const preview = !compact ? undefined : live?.turnId === row.id
+      ? { content: textOf(effectiveParts).slice(0, 120), steps: stepSummary(effectiveParts) }
+      : meta.preview ?? { content: '', steps: { count: 0, tools: 0, failed: 0 } };
     return {
       ...readTurnSummary(row),
       ...(meta.failure ? { failure: meta.failure } : {}),
@@ -290,7 +283,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       depth: row.depth as number,
       dispatchedAt: row.dispatched_at as number | null,
       ...(preview ? { preview } : {}),
-      ...(silent ? { silent: trace } : { trace }),
+      trace,
     };
   };
   const readTurn = (row: Row, loadedParts?: Part[]): TurnRecord => {
@@ -484,12 +477,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     // A positioned reply and a reply with a durable card both keep their address.
     const durable = quiet && (previous || live[revisedReply]);
     const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
-    const empty = quiet && !durable && !postedId && !controlled && !spoken.some((part) => part.type !== 'thinking');
-    if (empty) {
-      outcome = 'failed';
-      error = '客户端这一轮没有产出任何内容';
-    }
-    const discard = !!target || (quiet && (!!controlled || narration.size > 0) && !durable);
     const expected = live[configuredModel];
     const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
     const closeTurn = (replyId: string, trace: TurnTrace) => {
@@ -504,22 +491,16 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
             ...(outcome === 'failed' && validRetryAt(retryAt) ? { retryAt: validRetryAt(retryAt) } : {}),
           })), live.turnId);
     };
-    let message: Message | undefined;
+    let message: Message;
     let tooDeep = false;
     let finalTurnParts: Part[] = parts;
-    if (discard) {
-      if (target) {
-        const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
-          ? [{ type: 'text' as const, text: target.content }, ...target.parts] : target.parts;
-        finalTurnParts = [...postedParts, ...parts];
-      }
+    if (target) {
+      const postedParts = target.content && !target.parts.some((part) => part.type === 'text')
+        ? [{ type: 'text' as const, text: target.content }, ...target.parts] : target.parts;
+      finalTurnParts = [...postedParts, ...parts];
       saveTurnParts(live.topicId, live.turnId, finalTurnParts);
       message = store.tx(() => {
         messages.discardReply(live.messageId);
-        if (!target) {
-          closeTurn(live.messageId, traceOf(live, finalTurnParts, true));
-          return;
-        }
         closeTurn(target.id, traceOf(live, finalTurnParts, true));
         return messages.attachTurn(target.id, {
           turnId: live.turnId,
@@ -548,12 +529,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     }
     const turn = readTurn(turnById.get(live.turnId) as Row, finalTurnParts);
     if (outcome === 'failed') logFailed(turn);
-    const silentHandled = discard && !target && live.read.length ? hooks.silentHandledForOwner(live.read) : [];
     const event = {
       turn,
-      ...(message ? { message: withReplyModels(messagesOut(messages, [message]))[0]! } : {}),
-      ...(discard ? { discardedReplyId: live.messageId } : {}),
-      ...(silentHandled.length ? { silentHandled } : {}),
+      message: withReplyModels(messagesOut(messages, [message]))[0]!,
+      ...(target ? { discardedReplyId: live.messageId } : {}),
     };
     pushTurn(live, 'turn.ended', event);
     const settlement = settling.get(k)!;

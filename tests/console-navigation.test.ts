@@ -4145,6 +4145,13 @@ test('a multiline hook action keeps the original line endings when the editor te
   assert.equal(nav.run(`editorValue = ${JSON.stringify(edited)}; saveRules(); sent`), edited);
 });
 
+test('a turn opens at the address the host gives it, falling back to its reply', () => {
+  const nav = consoleNav(true);
+  assert.equal(nav.run("hlTurnAddress({ id: 'top_x' }, { anchor: 'msg_read' }, 'msg_gone')"), 'chat-top_x/msg_read');
+  assert.equal(nav.run("hlTurnAddress({ id: 'top_x' }, { anchor: null }, 'msg_gone')"), '');
+  assert.equal(nav.run("hlTurnAddress({ id: 'top_x' }, { turnId: 'live' }, 'msg_reply')"), 'chat-top_x/msg_reply');
+});
+
 test('dialog textareas keep the original line endings until the text is edited', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/identity.js', 'pdl/library/page.js', 'pdl/library/rows.js', 'pdl/library/overlays.js');
@@ -5876,6 +5883,33 @@ test('the trajectory starts with a list and closes an explicitly selected step b
   assert.equal(run('chat().trajDetail.none'), true);
 });
 
+test('a turn without a stored reply keeps its selection while its steps load and pages back for nothing', async () => {
+  const run = consoleTrajectory();
+  run(`
+    let resolveDetail;
+    const pages = [];
+    HL.topic.more = true;
+    HL.topic.turns.old = { id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first', inputPreview: '旧的一轮' };
+    hlFetch = (_method, url) => {
+      if (url.includes('detail=true')) return new Promise(done => { resolveDetail = done; });
+      if (url.includes('/messages')) pages.push(url);
+      return Promise.resolve([]);
+    };
+    hlEarlier = async () => { pages.push('earlier'); };
+  `);
+  await run("A.hlRunTurnOpen({ mid: 'gone', turnId: 'old' })");
+  const key = "hlSessKey('helper','session:s-one')";
+  assert.equal(run('HU.trajTarget[' + key + ']'), 'old');
+  assert.ok(JSON.parse(run('scope()')).includes('gone'), 'the turn is listed before its steps arrive');
+  assert.equal(run('HU.trajTarget[' + key + ']'), 'old', 'the selection survives a model pass without steps');
+  run(`resolveDetail([{ id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first',
+    trace: { parts: [{ type: 'thinking', text: '旧的想法' }], read: ['first'], delivered: ['first'] } }])`);
+  await run('Promise.resolve()');
+  assert.equal(run('HU.trajTarget[' + key + ']'), 'old');
+  assert.equal(run('JSON.stringify(pages)'), '[]', 'no page is fetched for a reply that was never stored');
+  assert.equal(run("chat().traj.find(g => g.mid === 'gone').go"), 'chat-here/first');
+});
+
 test('the execution entry opens a whole session, locates the chosen turn, and follows the topic', async () => {
   const run = consoleTrajectory();
   run("A.hlRunTurnOpen({ mid: 'first' })");
@@ -6127,7 +6161,9 @@ test('settling a silent turn moves its trajectory and read receipt to the indepe
   run("");
   assert.equal(run("chat().items.find(x => x.mid === 'asked').delivery[0].open.args.mid"), 'posted');
   assert.match(run("chat().items.find(x => x.mid === 'posted').segs[0].html"), /独立答复正文/);
-  assert.match(run("chat().items.find(x => x.mid === 'posted').foot"), /测试模型.*用时.*2 步.*输入 11.*输出 2/);
+  assert.match(run("chat().items.find(x => x.mid === 'posted').foot"), /测试模型.*用时/);
+  assert.equal(run("chat().items.find(x => x.mid === 'posted').steps"), '2 步');
+  assert.match(run("chat().items.find(x => x.mid === 'posted').usage"), /输入 11.*输出 2/);
   assert.equal(run("chat().items.some(x => x.mid === 'live')"), false);
 
   await run(`
@@ -6139,32 +6175,44 @@ test('settling a silent turn moves its trajectory and read receipt to the indepe
   assert.equal(run('Object.keys(HL.topic.live).length'), 0, 'a state snapshot from before settlement does not restore the placeholder');
 });
 
-test('a standalone silent turn leaves chat and keeps a trace in execution history', async () => {
+test('a standalone silent turn keeps its empty reply and the same step target from streaming through settlement', async () => {
   const run = consoleTrajectory();
   listenForTurnEvents(run);
   run(`
     const original = { id: 'asked', topicId: 'here', from: { kind: 'member', id: 'owner' }, to: ['helper'], createdAt: 3, content: 'FYI', parts: [] };
     const live = { messageId: 'quiet', turnId: 'turn-quiet', topicId: 'here', memberId: 'helper', parts: [], read: ['asked'], startedAt: 4 };
     const completed = { id: live.turnId, replyId: live.messageId, topicId: 'here', memberId: 'helper', status: 'completed', startedAt: 4, endedAt: 1004,
-      inputText: 'FYI', usage: { outputTokens: 8 }, silent: { read: ['asked'], parts: [{ type: 'tool', name: 'topic_read', status: 'done' }] } };
+      inputText: 'FYI', usage: { outputTokens: 8 }, trace: { read: ['asked'], parts: [{ type: 'tool', name: 'topic_read', status: 'done' }] } };
     emit('message.appended', { message: original });
     emit('turn.started', { turn: live });
-    A.hlRunTurnOpen({ mid: 'quiet' });
-    emit('turn.ended', { turn: completed, discardedReplyId: 'quiet' });
+    const quiet = () => chat().items.find(x => x.mid === 'quiet');
+    HL.topic.live.quiet.parts = completed.trace.parts;
+    const typing = quiet();
+    A.hlRunTurnOpen({ mid: typing.mid, turnId: typing.turnId });
+    const posted = { id: 'quiet', topicId: 'here', seq: 2, from: first.from, createdAt: 1004, content: '', to: [],
+      read: ['asked'], status: 'completed', parts: [], steps: { count: 1 }, turnId: live.turnId };
+    emit('message.appended', { message: posted });
+    emit('turn.ended', { turn: completed, message: posted });
   `);
   assert.equal(run('HL.topic.live.quiet'), undefined);
   assert.equal(run("HL.topic.turns['turn-quiet'].status"), 'completed');
   assert.equal(run('HU.trajFocus'), run("hlSessKey('helper','unknown')"));
   assert.equal(run('chat().traj[0].items.map(x => x.kind).join()'), 'context,tool');
-  assert.equal(run("chat().items.some(x => x.mid === 'quiet')"), false);
+  assert.equal(run('typing.steps'), '1 步');
+  assert.equal(run('typing.turnId'), 'turn-quiet');
+  assert.equal(run("chat().items.filter(x => x.mid === 'quiet').length"), 1);
+  assert.equal(run('quiet().kind'), 'peer');
+  assert.equal(run('quiet().steps'), '1 步');
+  assert.equal(run('quiet().segs[0].status.text'), '已读，无回复');
+  assert.equal(run('quiet().text'), '');
   assert.equal(run("chat().items.find(x => x.mid === 'asked').delivery[0].state"), 'read');
-  assert.equal(run('hlRunTurn(HL.topic, completed).title'), '静默结束');
-  assert.equal(run('hlRunTurn(HL.topic, completed).go'), '');
+  assert.equal(run('hlRunTurn(HL.topic, completed, posted).title'), '已读，无回复');
+  assert.equal(run('hlRunTurn(HL.topic, completed, posted).go'), 'chat-here/quiet');
 
   await run(`
     HL.topic.more = true;
-    hlEarlier = () => { throw Error('a silent turn has no chat page to load'); };
-    A.hlRunTurnOpen({ mid: 'quiet' });
+    hlEarlier = () => { throw Error('the reply is already loaded'); };
+    A.hlRunTurnOpen({ mid: quiet().mid, turnId: quiet().turnId });
   `);
   assert.equal(run('chat().traj[0].mid'), 'quiet');
 });
@@ -6200,7 +6248,7 @@ test('stored references link receipts and incoming posts independently of their 
     const frame = id => {
       const p = post(id);
       return msgFrame({ frame: 'msg', mid: id, from: p.from, time: p.time, via: p.via,
-        body: p.segs.map(s => s.via ? '<div class="msg-via-block">' + msgVia(s.via) + '</div>' : (s.html || '')).join('') + (p.foot ? '<div>' + h(p.foot) + '</div>' : ''), acts: '<div class="stream-message-actions"></div>' });
+        body: p.segs.map(s => s.via ? '<div class="msg-via-block">' + msgVia(s.via) + '</div>' : (s.html || '')).join('') + '<div>' + h([p.foot, p.steps, p.usage].filter(Boolean).join(' · ')) + '</div>', acts: '<div class="stream-message-actions"></div>' });
     };
     let opened = '';
     hlOpen = address => { opened = address; };
@@ -10014,6 +10062,12 @@ test('inline relay parts render inside one reply and main-line cards link back t
   assert.deepEqual(stopKid?.open, { action: 'hlStopOne', args: { id: '@memberId' } });
   assert.equal(stopKid?.when, '@canStop');
   assert.deepEqual(pdl.nodes['chat.node/typing'].acts, { slot: 'chat.msg', ctx: '@actx' });
+  for (const name of ['peer', 'typing']) {
+    const block = pdl.nodes['chat.node/' + name].body.at(-1);
+    const html = nav.run(`pvControl(${JSON.stringify(block)}, { mid: 'R', turnId: 'turn_retry', foot: '模型', steps: '115 步', usage: '输入 2' }, {})`);
+    assert.match(html, /模型 · <button .*data-act="hlRunTurnOpen".*data-mid="R".*data-turn-id="turn_retry".*>115 步<\/button> · 输入 2/);
+    assert.doesNotMatch(nav.run(`pvControl(${JSON.stringify(block)}, { foot: '模型' }, {})`), /<button| · /);
+  }
   const liveCanShow = (kid: { when?: unknown }) => nav.run(`pdlWhen(${JSON.stringify(kid.when ?? null)}, ${JSON.stringify(liveReply.actx)})`);
   const settledCanShow = (kid: { when?: unknown }) => nav.run(`pdlWhen(${JSON.stringify(kid.when ?? null)}, ${JSON.stringify(settledMsg.actx)})`);
   const kids = pdl.slots['chat.msg'].kids as { id: string; when?: unknown }[];
@@ -16400,100 +16454,27 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
 });
 
-test('silentHandled notices fold into an expandable single line, auto-expand on explicit jump, and update live over SSE', async () => {
+test('empty replies keep ordinary message actions, their address and a zero-step link in both views', () => {
   const { run } = messageNavigation();
-  listenForTurnEvents(run);
   run(`
-    HL.members = [
-      { id: 'mem_ann', kind: 'agent', name: 'Ann', handle: 'ann', enabled: true, canReceive: true },
-      { id: 'plugin:schedule', kind: 'plugin', name: '定时提醒', handle: 'schedule', enabled: true, canReceive: false },
-    ];
-    hlParticipantsRead = () => {};
-    const notice = {
-      id: 'msg_notice', topicId: 'top_here', seq: 1,
-      from: { kind: 'member', id: 'plugin:schedule' }, to: ['mem_ann'],
-      thread: null, threadable: false,
-      content: '到你约定的时间了。当时的备注：每小时巡检\\n第二行详细内容',
-      gist: '到你约定的时间了。当时的备注：每小时巡检',
-      parts: [{ type: 'text', text: '到你约定的时间了。当时的备注：每小时巡检\\n第二行详细内容' }],
-      attachments: [], read: [], createdAt: 1000,
-      silentHandled: true,
-    };
-    const normal = {
-      id: 'msg_normal', topicId: 'top_here', seq: 2,
-      from: { kind: 'member', id: 'owner' }, to: ['mem_ann'],
-      thread: null, content: '正常对话消息', gist: '正常对话消息',
-      parts: [], attachments: [], read: [], createdAt: 2000,
-    };
-    const pendingNotice = {
-      id: 'msg_pending', topicId: 'top_here', seq: 3,
-      from: { kind: 'member', id: 'plugin:schedule' }, to: ['mem_ann'],
-      thread: null, threadable: false,
-      content: '刚到达的巡检提醒', gist: '刚到达的巡检提醒',
-      parts: [], attachments: [], read: [], createdAt: 3000,
-    };
-    HL.topic = channel('top_here', [notice, normal, pendingNotice]);
-    HL.topic.expandedSilent = new Set();
-    HL.topic.unread = [{ messageId: 'msg_pending', memberId: 'mem_ann' }];
-    hlStreamMarkDirty();
+    const notice = { id: 'notice', seq: 1, topicId: 'top_here', from: { kind: 'member', id: 'plugin:notify' },
+      content: 'PR #330 更新\\n第二行详情', to: ['helper'], parts: [], thread: null, threadable: false, createdAt: 10 };
+    const reply = { id: 'ack', topicId: 'top_here', seq: 2, status: 'completed', from: { kind: 'member', id: 'helper' },
+      content: '', parts: [], to: [], read: ['notice'], createdAt: 33, turnId: 'turn-ack' };
+    HL.topic = channel('top_here', [notice, reply]);
+    const rows = () => VM.hlStream().items;
   `);
-
-  // 1. Collapsed by default for silentHandled notice; normal and unread notices render as full peer bubbles.
-  const initial = JSON.parse(run('JSON.stringify(VM.hlStream().items.map(i => ({ mid: i.mid, kind: i.kind, summary: i.summary, expandedSilent: i.expandedSilent })))'));
-  assert.equal(initial[0].mid, 'msg_notice');
-  assert.equal(initial[0].kind, 'silent');
-  assert.match(initial[0].summary, /定时提醒 · 已读无回复 · 到你约定的时间了/);
-  assert.equal(initial[1].kind, 'peer');
-  assert.equal(initial[2].kind, 'peer');
-
-  // 2. Clicking hlSilentToggle expands in place with full bubble + collapse control, and clicking again folds it back.
-  run("A.hlSilentToggle({ mid: 'msg_notice' });");
-  const expanded = JSON.parse(run("JSON.stringify(VM.hlStream().items.find(i => i.mid === 'msg_notice'))"));
-  assert.equal(expanded.kind, 'peer');
-  assert.equal(expanded.expandedSilent, true);
-  assert.match(expanded.text, /第二行详细内容/);
-
-  run("A.hlSilentToggle({ mid: 'msg_notice' });");
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'silent');
-
-  // 3. Timeline view also folds silentHandled notices identically.
-  run("HL.topic.chatView = 'timeline'; hlStreamMarkDirty();");
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'silent');
-  run("HL.topic.chatView = 'floors'; hlStreamMarkDirty();");
-
-  // 4. Automatic reading-position restore (off != null) keeps it collapsed; explicit jump (off == null) expands it.
-  await run("hlJumpToMessage(HL.topic, 'msg_notice', { off: -12 })");
-  assert.equal(run("HL.topic.expandedSilent.has('msg_notice')"), false, 'automatic restore does not expand silent notice');
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'silent');
-
-  await run("hlJumpToMessage(HL.topic, 'msg_notice')");
-  assert.equal(run("HL.topic.expandedSilent.has('msg_notice')"), true, 'explicit jump expands silent notice');
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_notice').kind"), 'peer');
-
-  // 5. Live SSE turn.ended with silentHandled folds msg_pending immediately; a later reply un-folds it immediately.
-  run(`
-    HL.topic.unread = [];
-    emit('turn.ended', {
-      turn: { id: 'turn_silent', topicId: 'top_here', memberId: 'mem_ann', replyId: 'msg_discard', startedAt: 3100, endedAt: 3200, status: 'completed', silent: { read: ['msg_pending'] } },
-      discardedReplyId: 'msg_discard',
-      silentHandled: ['msg_pending'],
-    });
-  `);
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'silent', 'live silent turn.ended collapses notice');
-
-  run(`
-    emit('message.appended', {
-      message: {
-        id: 'msg_followup', topicId: 'top_here', seq: 4,
-        from: { kind: 'member', id: 'owner' }, to: ['mem_ann'],
-        replyTo: 'msg_pending', thread: null,
-        content: '跟进这条提醒', gist: '跟进这条提醒',
-        parts: [], attachments: [], read: [], createdAt: 4000,
-      }
-    });
-  `);
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').kind"), 'peer', 'a reply immediately unfolds a previously silent notice');
-  assert.equal(run("VM.hlStream().items.find(i => i.mid === 'msg_pending').expandedSilent"), false);
+  for (const mode of ['floors', 'timeline']) {
+    run(`HL.topic.chatView = '${mode}'; hlStreamMarkDirty();`);
+    assert.equal(run('rows().map(x => x.mid).join()'), 'notice,ack');
+    assert.match(run('rows()[0].segs[0].html'), /第二行详情/);
+    assert.equal(run('rows()[1].kind'), 'peer');
+    assert.equal(run('rows()[1].actx.mid'), 'ack');
+    assert.equal(run('rows()[1].segs[0].status.text'), '已读，无回复');
+    assert.equal(run('rows()[1].steps'), '0 步');
+    assert.equal(run('rows()[1].turnId'), 'turn-ack');
+    assert.equal(run("hlRunTurn(HL.topic, { id: 'turn-ack', replyId: 'ack', status: 'completed' }, reply).go"), 'chat-top_here/ack');
+  }
 });
 
 test('chat stream and composer widen to 13 grid columns while preserving non-chat grid and ruler clearance', () => {

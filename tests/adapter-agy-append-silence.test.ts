@@ -296,7 +296,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(reply1.content, 'Final public answer.');
   assert.deepEqual(reply1.read, [m1.id, m2.id, m3.id]);
 
-  // Case 2: NO_REPLY -> append(NO_REPLY) -> silent turn discarded
+  // Case 2: NO_REPLY -> append(NO_REPLY) -> one empty reply for both inputs
   const topic2 = host.topics.create({ title: 'Double NO_REPLY stays silent' }).id;
   const s1 = host.say(topic2, `${mention(member.handle)} first silent`).message;
   await until(() => !!host.a2a.turns(topic2)[0]?.trace?.parts.some((p) => p.type === 'thinking' && p.text.includes('Initial silent thought')), 'topic2 prompt 1 thought');
@@ -304,6 +304,6 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   await until(() => !!host.a2a.turns(topic2)[0]?.endedAt, 'topic2 turn to finish');
   const [turn2] = host.a2a.turns(topic2);
   assert.equal(turn2!.status, 'completed');
-  assert.equal(host.messages.get(turn2!.replyId), undefined);
-  assert.deepEqual(turn2!.silent?.read, [s1.id, s2.id]);
+  assert.equal(host.messages.get(turn2!.replyId)?.content, '');
+  assert.deepEqual(turn2!.trace?.read, [s1.id, s2.id]);
 });

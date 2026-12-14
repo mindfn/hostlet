@@ -84,7 +84,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
     if (turn.interrupted || live?.followUpOf === turn.id || live?.messageId === turn.replyId
       || ops.retrying(t.topic, t.member, turn.replyId)) return;
     if (turn.status === 'completed') {
-      const trace = turn.trace ?? turn.silent;
+      const trace = turn.trace;
       if (!trace?.read.includes(t.source)) return;
       const output = trace.parts.some((part) => part.type === 'text' ? !!part.text.trim() : part.type !== 'thinking' && part.type !== 'tool');
       const result = output && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;

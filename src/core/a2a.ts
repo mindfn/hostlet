@@ -65,7 +65,6 @@ export const a2aPlugin: Plugin = {
       onReplyClosed: (live, message, relay) => delivery.kernelHooks.onReplyClosed(live, message, relay),
       onReplyTooDeep: (live, visibility) => delivery.kernelHooks.onReplyTooDeep(live, visibility),
       onChannelUpdated: (topicId) => delivery.kernelHooks.onChannelUpdated(topicId),
-      silentHandledForOwner: (ids) => delivery.kernelHooks.silentHandledForOwner(ids),
       onTurnIdle: (topicId) => delivery.kernelHooks.onTurnIdle(topicId),
       onTurnSettled: (live, outcome, settled) => delivery.kernelHooks.onTurnSettled(live, outcome, settled),
       isHeld: () => delivery.kernelHooks.isHeld(),
@@ -98,7 +97,6 @@ export const a2aPlugin: Plugin = {
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
       reviseReply: (topicId, memberId, turnId, revise) => kernel.reviseReply(topicId, memberId, turnId, revise),
       withReplyModels: kernel.withReplyModels,
-      withSilentHandled: delivery.withSilentHandled,
       withReplyDetail: kernel.withReplyDetail,
       turns: kernel.turns,
       checkNewTopicSend: delivery.checkNewTopicSend,
@@ -122,7 +120,7 @@ export const a2aPlugin: Plugin = {
     ctx.hook('topic.records', () => TRACE_DIR);
     ctx.point('turn.init', { title: '组装这一轮的输入', group: '每一轮', about: '把同一位置的待读消息交给成员，带上下一批待读之前最近的旁观消息，组装成这一轮发给它的文字。', order: 30 });
     ctx.point('turn.dispatched', { title: '实际分发回合', group: '每一轮', about: '宿主首次记录本轮输入已交给当前实例时通知插件。', order: 40 });
-    ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默结束的回合只带执行记录。', order: 50 });
+    ctx.point('turn.ended', { title: '回合结束', group: '每一轮', about: '成员的一轮落定之后，插件可以在这里做后续的事。静默完成的回合同样带回复消息和执行记录。', order: 50 });
     ctx.effect(topics.status.source('unread', (ids) => delivery.unreadCounts(OWNER_ID, ids)));
     ctx.effect(topics.status.source('running', (ids) => {
       const active = new Map<string, Set<string>>();
@@ -142,15 +140,23 @@ export const a2aPlugin: Plugin = {
     ctx.on('instances.busy_changed', ({ topicId }) => statusRunning(topicId));
     ctx.provide('a2a', a2a);
 
+    // A turn opens at its reply. A turn that ended before replies were always stored opens at what it read.
+    // Only a source that can still be opened is an address; a deleted one leaves the turn without one.
+    const anchorOf = (turn: TurnRecord) => messages.storedRouting(turn.replyId) ? {}
+      : { anchor: [...turn.trace?.read ?? [], ...turn.trace?.delivered ?? []].find((id) => messages.stored(id)) ?? null };
+    const canSee = (id: string, memberId: string) => {
+      const routing = messages.storedRouting(id);
+      return !!routing && visibleTo(routing.visibility, memberId);
+    };
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
-      .filter((turn) => (turn.silent ? [...turn.silent.delivered, ...turn.silent.read] : [turn.replyId]).every((id) => {
-        const audience = messages.storedRouting(id);
-        return audience && visibleTo(audience.visibility, memberId);
-      }))
+      .filter((turn) => messages.storedRouting(turn.replyId) ? canSee(turn.replyId, memberId)
+        : !!turn.trace && [...turn.trace.read, ...turn.trace.delivered].length > 0
+          && [...turn.trace.read, ...turn.trace.delivered].every((id) => canSee(id, memberId)))
       .map((turn) => {
-        if (summary) return turnPreview(turn);
+        const anchor = anchorOf(turn);
+        if (summary) return { ...turnPreview(turn), ...anchor };
         const { trace, ...record } = turn;
-        return record;
+        return { ...record, ...anchor };
       });
     const entry = ctx.get('entry');
     ctx.effect(entry.group('channel', '主题的消息、回合、草稿、收件箱和通知'));
@@ -207,9 +213,8 @@ export const a2aPlugin: Plugin = {
           unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
-            messages: a2a.withSilentHandled(
-              a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))), memberId,
-            ).map((message) => summary ? messagePreview(message) : message),
+            messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode)))
+              .map((message) => summary ? messagePreview(message) : message),
             through: messages.lastSeq(topic.id),
             turns: visibleTurns(a2a.turns(topic.id, { summary }), memberId, summary),
           }),
@@ -234,7 +239,7 @@ export const a2aPlugin: Plugin = {
           return turns.map((turn) => {
             const running = live.get(turn.id);
             const reply = messages.stored(turn.replyId);
-            return { ...(summary ? turnPreview(turn, true) : turn),
+            return { ...(summary ? turnPreview(turn, true) : turn), ...anchorOf(turn),
               ...(reply?.turnId === turn.id ? { reply: summary ? messagePreview(reply) : reply } : {}),
               ...(running ? { live: running } : {}) };
           });

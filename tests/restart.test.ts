@@ -231,7 +231,7 @@ test('restart: exact Codex turns get their own steer during a hold even in diffe
 
   const instructions = () => t.messages.forMember(owner.id).page(topic.id).filter(({ content }) => content.startsWith('宿主要重启'));
   const records = () => t.a2a.turns(topic.id);
-  const delivered = ({ trace, silent }: ReturnType<typeof records>[number]) => (trace ?? silent)?.delivered ?? [];
+  const delivered = ({ trace }: ReturnType<typeof records>[number]) => trace?.delivered ?? [];
   await until(() => {
     const notices = instructions();
     return notices.length === 2 && notices.every(({ id, to }) => records().some((attempt) => attempt.memberId === to[0] && delivered(attempt).includes(id)));

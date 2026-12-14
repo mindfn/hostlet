@@ -370,6 +370,9 @@ function hlReceived(topic, turn, key) {
     sub: hlLine(input.replace(/^\[topic 里的新消息\]\s*/, ''), 110),
     text: turn.inputText ?? read?.text ?? tc(read?.failed ? 'hl.common.failed' : 'hl.common.loading') };
 }
+function hlReadReceipt(m) {
+  return m?.status === 'completed' && m.turnId && !m.content && !m.parts?.length && !m.attachments?.length;
+}
 /* Who read a message, and in which turn: a turn that runs says what it has read so far; one that ended left the list on its reply. */
 function hlReadBy(t, live) {
   const by = new Map(), put = function (mid, r) {
@@ -378,7 +381,7 @@ function hlReadBy(t, live) {
   };
   t.messages.forEach(function (m) {
     if (m.from.kind !== 'member' || t.live[m.id] || m.status === 'processing') return;
-    (m.read || []).forEach(function (mid) { put(mid, { memberId: m.from.id, reply: m.id, state: m.status === 'failed' ? 'failed' : m.status === 'canceled' ? 'canceled' : 'answered' }); });
+    (m.read || []).forEach(function (mid) { put(mid, { memberId: m.from.id, reply: m.id, state: m.status === 'failed' ? 'failed' : m.status === 'canceled' ? 'canceled' : hlReadReceipt(m) ? 'read' : 'answered' }); });
   });
   live.forEach(function (turn) { (turn.unclaimed || []).forEach(function (mid) { put(mid, { memberId: turn.memberId, reply: turn.messageId, state: 'working' }); }); });
   return by;
@@ -396,11 +399,6 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     const result = tc(m.terminal?.status === 'canceled' ? 'hl.common.canceled' : 'hl.msg.unfinished');
     const reason = m.terminal?.reason;
     return { mid: m.id, kind: 'retried', inFloor: x.inFloor, modelWarning, foot: model, summary: tc('hl.msg.retriedSummary', member?.name || m.from.id, result, reason ? tc('hl.common.colon') + hlLine(reason, 64) : '') };
-  }
-  if (x.silent && !HL.topic.expandedSilent?.has(m.id)) {
-    const senderName = m.from.kind === 'system' ? tc('hl.common.system') : (member?.name || m.from.id);
-    const excerpt = hlLine(m.gist || m.content, 64);
-    return { mid: m.id, kind: 'silent', inFloor: x.inFloor, summary: tc('hl.msg.silentSummary', senderName, excerpt ? ' · ' + excerpt : '') };
   }
   const parts = live ? live.parts : m.parts || [], u = turn && turn.usage, segs = [], trace = [];
   let hidden = live ? 0 : m.steps?.count || 0;
@@ -429,6 +427,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
   const waitingFor = live ? [] : HL.topic.unread.filter(function (u) { return u.messageId === m.id; });
   const said = segs.some(function (s) { return s.html || s.via || s.excerpt; });
   const terminal = !live && m.terminal, reason = terminal?.reason;
+  const receipt = !live && hlReadReceipt(m);
   const request = HL.topic.queuedRetries?.[m.id];
   const queued = terminal && request && request.turnId === m.turnId;
   const waitingOnMid = queued && request.waitingOnTurnId
@@ -442,7 +441,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
       text: now ? tc('hl.msg.usingTool', hlLine(now.name, 160)) : tc(last?.type === 'thinking' ? 'hl.msg.thinking' : 'hl.msg.preparing') }
   });
   else if (!said && !card && !permissions.length && !via && !note && !(m.attachments && m.attachments.length) && m.from.id !== 'owner') {
-    segs.push({ key: m.id + ':e', status: { text: tc('hl.msg.noOutput') } });
+    segs.push({ key: m.id + ':e', status: { text: tc(receipt ? 'hl.msg.readOnly' : 'hl.msg.noOutput') } });
   }
   if (x.retried && m.steps && !live) {
     const read = HL.topic.retryPartsReads?.get(m);
@@ -452,12 +451,15 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
   const from = hlFrom(m.from), foot = [];
   if (model) foot.push(model);
   if (turn && turn.endedAt && turn.startedAt) foot.push(tc('hl.msg.took', hlTook(turn.endedAt - turn.startedAt)));
-  if (hidden) foot.push(tc('hl.msg.steps', hidden));
+  const turnId = live?.turnId || m.turnId;
+  const steps = hidden || receipt ? tc('hl.msg.steps', hidden) : '';
+  if (steps && !turnId) foot.push(steps);
+  const usage = [];
   if (u) {
     const us = hlUsage(u);
-    if (us.input != null) foot.push(tc('hl.msg.inputTokens', hlK(us.input)) + (us.hit != null ? tc('hl.msg.cacheHit', us.hit) : ''));
-    if (us.output != null) foot.push(tc('hl.msg.outputTokens', hlK(us.output)));
-    if (u.contextSize && u.contextUsed != null) foot.push(tc('hl.msg.contextPct', Math.round(100 * u.contextUsed / u.contextSize)));
+    if (us.input != null) usage.push(tc('hl.msg.inputTokens', hlK(us.input)) + (us.hit != null ? tc('hl.msg.cacheHit', us.hit) : ''));
+    if (us.output != null) usage.push(tc('hl.msg.outputTokens', hlK(us.output)));
+    if (u.contextSize && u.contextUsed != null) usage.push(tc('hl.msg.contextPct', Math.round(100 * u.contextUsed / u.contextSize)));
   }
   return {
     mid: m.id, kind: live ? 'typing' : 'peer', card: card, from: from, who: from, time: hlMsgTime(m.createdAt), via: via,
@@ -482,12 +484,11 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
     noteTone: queued ? 'info' : 'warn',
     waitingOnMid: waitingOnMid,
     canRetry: !!terminal && !archived && !!member?.enabled && !x.retried && !queued && !!m.turnId,
-    turnId: m.turnId,
+    turnId: turnId,
     expandedRetry: !!x.retried,
-    expandedSilent: !!x.silent,
     permissions: permissions,
     modelWarning: modelWarning,
-    foot: foot.join(' · '),
+    foot: foot.join(' · '), steps: turnId ? steps : '', usage: usage.join(' · '),
     /* Who it was for: the small capsules under the message. Each follows the turn that read it — not read yet, being
        worked on (the avatar pulses as it does on the reply), answered, failed, canceled — and goes to that turn's reply.
        Read outside any turn (or before turns said what they read): read, and nowhere to go. */
@@ -505,7 +506,7 @@ function hlItem(x, readBy, archived, adjacent, savedById) {
    is scoped to one turn. */
 function hlTurnOutput(turn, live, m) {
   if (live) return { parts: live.parts.slice(live.priorParts || 0) };
-  if (turn?.silent || turn?.trace) return turn.silent || turn.trace;
+  if (turn?.trace) return turn.trace;
   // The summary omits the trace. The chat row only supplies output for its current attempt.
   return m && (!m.turnId || !turn?.id || turn.id === m.turnId) ? m : { parts: [] };
 }
@@ -517,7 +518,8 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     if (HL_DELETED.has(turn.replyId)) continue;
     const x = byReply.get(turn.replyId), id = hlTurnId(turn);
     const live = turn.endedAt == null && (x?.turn && hlTurnId(x.turn) === id ? x.turn : turn.live);
-    const m = x?.m || turn.reply || (turn.silent || turn.trace ? {
+    // A turn whose reply row predates stored empty replies has an anchor instead; it is listed by its own ID.
+    const m = x?.m || turn.reply || (turn.trace || turn.anchor !== undefined ? {
       id: turn.replyId, from: { kind: 'member', id: turn.memberId }, createdAt: turn.startedAt,
     } : null);
     if (!m) continue;
@@ -561,7 +563,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     }
     const u = (turn && turn.usage) || {}, us = hlUsage(u), took = turn && turn.endedAt ? hlTook(turn.endedAt - turn.startedAt) : '';
     const status = turn?.status || m.status, reason = turn ? turn.error : m.terminal?.reason;
-    const stateKey = live || status === 'running' ? 'hl.common.running' : turn?.silent ? 'hl.msg.silentEnd' : status === 'failed' ? 'hl.common.failed' : status === 'canceled' ? 'hl.common.canceled' : 'hl.common.done';
+    const stateKey = live || status === 'running' ? 'hl.common.running' : status === 'failed' ? 'hl.common.failed' : status === 'canceled' ? 'hl.common.canceled' : 'hl.common.done';
     const state = tc(stateKey);
     const by = [], readIds = (live ? live.read : output.read) || (m.replyTo ? [m.replyTo] : []);
     let byOwner = false;
@@ -573,7 +575,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     const from = hlFrom(m.from), model = hlTurnModel(live || turn) || (!live ? hlTurnModel(m) : '');
     const started = turn?.startedAt ?? m.createdAt;
     const meta = [model, hlMsgTime(started), took ? tc('hl.msg.took', took) : '', stateKey === 'hl.common.done' ? '' : state].filter(Boolean).join(' · ');
-    return { id: id, mid: m.id, silent: !!turn?.silent, memberId: m.from.id, byOwner: byOwner, toOwner: m.to?.includes(HL.owner.id), who: from, meta: meta, title: [name(m.from), meta].filter(Boolean).join(' · '), keep: true, items: items,
+    return { id: id, mid: m.id, go: hlTurnAddress(t, turn, m.id), memberId: m.from.id, byOwner: byOwner, toOwner: m.to?.includes(HL.owner.id), who: from, meta: meta, title: [name(m.from), meta].filter(Boolean).join(' · '), keep: true, items: items,
       about: [[tc('hl.msg.kvMember'), name(m.from)], [tc('hl.msg.kvModel'), model], [tc('hl.msg.kvBy'), by.join(tc('hl.common.sepList'))], [tc('hl.msg.kvStart'), hlMsgTime(started)], [tc('hl.msg.kvTook'), took], [tc('hl.msg.kvState'), state + (reason ? tc('hl.common.colon') + reason : '')],
         [tc('hl.msg.kvUsage'), [us.input != null ? tc('hl.msg.inputTokens', hlK(us.input)) : '', us.hit != null ? tc('hl.msg.cacheHitShort', us.hit) : '', us.output != null ? tc('hl.msg.outputTokens', hlK(us.output)) : ''].filter(Boolean).join(' · ')],
         [tc('hl.msg.kvContext'), u.contextSize && u.contextUsed != null ? tc('hl.msg.contextDetail', Math.round(100 * u.contextUsed / u.contextSize), hlK(u.contextUsed), hlK(u.contextSize)) : '']] };
@@ -610,7 +612,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
   }
   const detail = !pick ? { none: true, kv: [], go: '' } : { none: false, title: pick.title, kv: of.about.filter(function (x) { return x[1]; }).map(function (x) { return { k: x[0], v: x[1] }; }),
     md: pick.kind === 'say' || pick.kind === 'think' ? pick.text : '', pre: pick.kind === 'say' || pick.kind === 'think' || pick.kind === 'tool' ? '' : pick.text, input: pick.input, output: pick.output,
-    go: !of.silent && of.mid ? 'chat-' + t.id + '/' + of.mid : '' };
+    go: of.go };
   const focus = scope ? (shown.length ? tc('hl.msg.trajFocusTitle', shown[0].title) : tc('hl.msg.trajFocusEmpty')) : '';
   const stepCount = shown.reduce(function (sum, g) { return sum + g.items.length; }, 0);
   return { groups: shown, focus: focus, none: !scope && !shown.length, stepCount: stepCount, detail: detail };
@@ -696,7 +698,8 @@ function hlSessModel(key) {
   const participant = t.participants ? t.participants.find(function (x) { return x.memberId === p.memberId; }) : null;
   const traj = hlTrajectory(hlChatAllEntries(t).all, { memberId: p.memberId }, '', pick, info.sessionId, target, participant ? participant.sessionId : null);
   if (pick && traj.detail.none) hlTrajPickOf()[key] = '';
-  if (target && !traj.groups.some(function (g) { return g.id === target; })) HU.trajTarget[key] = '';
+  // Keep the selection while the selected turn is still known; its steps may not have arrived yet.
+  if (target && !traj.groups.some(function (g) { return g.id === target; }) && !hlTurnRecords(t)[target]) HU.trajTarget[key] = '';
   return { trajMid: key, traj: traj.groups, trajFocus: info.title, trajNone: traj.none, trajDetail: traj.detail, trajEmpty: tc('hl.chat.trajEmpty') };
 }
 /* The combined projection for tests and tools: a session tab, or the legacy per-turn view. */
@@ -761,6 +764,8 @@ A.hlRunTurnOpen = async function (d) {
   const tid = d.turnId || hlTurnId(live) || message?.turnId
     || hlTurnId(Object.values(records).find(function (turn) { return turn.replyId === mid; })) || mid;
   const turn = records[tid] || (hlTurnId(live) === tid ? live : null);
+  // The message page can reach further back than both the recent turns and the session's last 50.
+  if (d.turnId && !d.s && !live && !turn?.trace && !t.turns[tid]) return hlOpenTurnAddress(t, encodeURIComponent(tid));
   const s = d.m && d.s ? { memberId: d.m, sessionKey: d.s } : hlSessionOfTurn(t, mid, turn);
   if (!s) return;
   const key = hlSessKey(s.memberId, s.sessionKey);
@@ -773,7 +778,8 @@ A.hlRunTurnOpen = async function (d) {
   const selected = function () { return HL.topic === t && HU.runSessionKey === key && (HU.trajTarget || {})[key] === tid; };
   const needsReply = function () {
     const record = hlTurnRecords(t)[tid];
-    return t.more && !record?.silent && !record?.trace && !record?.reply && !HL_DELETED.has(mid) && !t.live[mid]
+    // A turn with an anchor has no reply row to page back to.
+    return t.more && !record?.trace && !record?.reply && record?.anchor === undefined && !HL_DELETED.has(mid) && !t.live[mid]
       && !t.messages.some(function (m) { return m.id === mid; });
   };
   if (!needsReply()) { render(true); return; }
@@ -1166,25 +1172,20 @@ function hlChatStreamPlan(t, all, live, archived, filtering) {
   const ordered = hlRetryOrder(all, byId);
   const mode = t.chatView || 'floors';
   /* A message read by a reply on another floor: it has no floor of its own, so the reply says where it was answered. */
-  const answered = new Set(), repliedTo = new Set(), readIn = new Map();
+  const answered = new Set(), readIn = new Map();
   for (const x of all) {
     const m = x.m;
-    if (m.replyTo) repliedTo.add(m.replyTo);
     if (m.from.kind !== 'member' || m.from.id === 'owner') continue;
     ((x.turn ? x.turn.read : m.read) || []).forEach(function (id) { if (id !== m.replyTo) readIn.set(id, x); });
     if (m.replyTo) answered.add(m.replyTo);
     if (m.thread && m.thread !== m.id) answered.add(m.thread);
   }
-  const readBy = hlReadBy(t, live), unreadIds = new Set((t.unread || []).map(function (u) { return u.messageId; })), entries = [], byMid = new Map(), keys = [];
+  const readBy = hlReadBy(t, live), entries = [], byMid = new Map(), keys = [];
   const pushEntry = function (e) { entries.push(e); byMid.set(e.mid, e); keys.push(e.mid); };
   const canCompose = hlTopicViewSpec(t.id)?.composer !== false;
   /* A message others reply under heads a floor, and a floor can become a subtopic. */
   const heads = new Set();
   for (const x of ordered) if (x.m.thread && x.m.thread !== x.m.id) heads.add(x.m.thread);
-  for (const x of ordered) {
-    const m = x.m;
-    x.silent = !filtering && !x.turn && !m.thread && !!m.silentHandled && !heads.has(m.id) && !repliedTo.has(m.id) && !readBy.get(m.id)?.size && !unreadIds.has(m.id);
-  }
   if (mode === 'timeline') {
     let mainLast = null;
     for (const x of ordered) {
@@ -1352,7 +1353,7 @@ function hlStreamEntryFp(t, plan, entry, unreadByMid, readBySig, liveByTurnId) {
     m.content?.length || 0, m.parts?.length || 0, m.note || '', m.terminal?.status || '', m.terminal?.reason || '',
     m.model || '', m.modelMismatch || '',
     hlObjId(turn), turn?.endedAt || 0, turn?.model || '', turn?.modelMismatch || '', turn?.usage?.outputTokens || 0,
-    !!x.inFloor, !!x.adjacent, !!x.retried, !!m.silentHandled, !!x.silent, !!t.expandedSilent?.has(m.id), hlObjId(queued), waitingOnMid,
+    !!x.inFloor, !!x.adjacent, !!x.retried, hlObjId(queued), waitingOnMid,
     waitingFor, rb, hlObjId(qMsg), qMsg?.content?.length || 0, recvSig, retrySig, floorSig, viaSig, liveSig, !!entry.head,
     !!t.selection, t.selection?.ids.has(m.id)
   ].join('\u0001');
@@ -1547,15 +1548,6 @@ A.hlRetryToggle = function (d) {
     if (topic.turnInputs?.get(message?.turnId)?.failed) topic.turnInputs.delete(message.turnId);
     expanded.add(d.mid);
   }
-  hlStreamMarkDirty();
-  render(true);
-};
-A.hlSilentToggle = function (d) {
-  const topic = HL.topic;
-  if (!topic) return;
-  const expanded = topic.expandedSilent || (topic.expandedSilent = new Set());
-  if (expanded.has(d.mid)) expanded.delete(d.mid);
-  else expanded.add(d.mid);
   hlStreamMarkDirty();
   render(true);
 };
@@ -3330,7 +3322,6 @@ async function hlJumpToMessage(t, mid, opts) {
       if (floorHead) { hlRevealFloorWindow(t, floorHead, mid); hlStreamMarkDirty(); }
       const retriesTarget = function (m) { return m.retryOf === mid; };
       if (t.messages.some(retriesTarget) || Object.values(t.live).some(retriesTarget)) t.expandedRetries.add(mid);
-      if (message.silentHandled) { (t.expandedSilent || (t.expandedSilent = new Set())).add(mid); hlStreamMarkDirty(); }
       if (S.panelWide) S.panelWide = false;
     } else {
       const target = hlVisibleRestoreTarget(t, mid, job.off);
@@ -4090,16 +4081,21 @@ function hlContextGauge(usage, mark) {
     badge: pct == null ? null : { num: pct, at: at, tip: tip, aria: tip },
   };
 }
+/* A turn opens at its reply. A turn that ended before replies were always stored opens at what it read. */
+function hlTurnAddress(topic, turn, mid) {
+  const at = turn && turn.anchor !== undefined ? turn.anchor : mid;
+  return at ? 'chat-' + topic.id + '/' + at : '';
+}
 function hlRunTurn(topic, turn, message) {
   const mid = turn.replyId || turn.messageId, status = turn.status || 'running';
   message ||= turn.reply;
   const output = hlTurnOutput(turn, turn.messageId ? turn : null, message), parts = output.parts || [];
   const tools = parts.filter(function (part) { return part.type === 'tool'; }), steps = turn.preview?.steps ?? output.steps;
   const text = turn.preview?.content || output.content || parts.filter(function (part) { return part.type === 'text'; }).map(function (part) { return part.text; }).join(' ');
-  const silent = turn.silent || turn.preview?.silent;
-  const title = silent ? tc('hl.msg.silentEnd') : hlLine(text, 60) || (status === 'running' ? tc('hl.run.replying') : message ? tc('hl.msg.noOutput') : tc('hl.run.turnAt', hlMsgTime(turn.startedAt)));
+  const title = hlLine(text, 60) || (status === 'running' ? tc('hl.run.replying')
+    : hlReadReceipt(message) ? tc('hl.msg.readOnly') : message ? tc('hl.msg.noOutput') : tc('hl.run.turnAt', hlMsgTime(turn.startedAt)));
   return {
-    key: hlTurnId(turn), turnId: hlTurnId(turn), mid: mid, go: mid && !silent ? 'chat-' + topic.id + '/' + mid : '', title: title, who: turn.memberId, tone: HL_RUN_TONES[status],
+    key: hlTurnId(turn), turnId: hlTurnId(turn), mid: mid, go: hlTurnAddress(topic, turn, mid), title: title, who: turn.memberId, tone: HL_RUN_TONES[status],
     tools: (steps?.tools ?? tools.length) || '', failed: (steps?.failed ?? tools.filter(function (part) { return part.status === 'failed'; }).length) || '',
     took: turn.endedAt != null ? hlTook(turn.endedAt - turn.startedAt) : tc('hl.run.startedAt', hm(turn.startedAt)),
   };

@@ -453,14 +453,14 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
     return { call: calls[start]!, messageId: live.messageId, turnId: live.turnId };
   };
 
-  // 1. Empty reply turns into an unclassified failure -> inbox notice with jump + retry, no probe.
+  // 1. An explicit unclassified failure -> inbox notice with jump + retry, no probe.
   const emptyTurn = await startTurn(topic.id, ann);
-  emptyTurn.call.emit({ type: 'turn_end', turn: emptyTurn.turnId, outcome: 'completed' });
+  emptyTurn.call.emit({ type: 'turn_end', turn: emptyTurn.turnId, outcome: 'failed', error: 'client stopped' });
   const emptyCard = notice(t, failKey(emptyTurn.messageId));
   assert.ok(emptyCard);
   assert.deepEqual(emptyCard.from, { kind: 'member', id: ann.id });
   assert.equal(emptyCard.open, 'chat-' + topic.id + '/' + emptyTurn.messageId);
-  assert.match(emptyCard.text, /客户端这一轮没有产出任何内容/);
+  assert.match(emptyCard.text, /client stopped/);
   assert.equal(emptyCard.actions?.length, 1);
   assert.equal(emptyCard.actions![0]!.method, 'POST');
   assert.equal(emptyCard.actions![0]!.path, '/api/topics/' + encodeURIComponent(topic.id) + '/turns/' + encodeURIComponent(emptyTurn.messageId) + '/retry');
@@ -798,6 +798,22 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   await until(() => calls.some((call) => call.input.turnId === bobTurn.turnId), 'carol turn to reach the client');
   finish(calls.find((call) => call.input.turnId === bobTurn.turnId)!, 'completed');
   await untilStatus(t, (value) => value.cooldowns.length === 0, 'completed member reply to cancel cooldown');
+
+  // A member that reads the floor and says nothing leaves an empty reply. That is not progress: the cooldown stays.
+  const quietTopic = t.topics.create({ title: 'Quiet floor guard' });
+  const quiet = await startInThread(t, calls, quietTopic.id, ann);
+  failTurn(quiet.call, 'account', 'quota exhausted', Date.now() + 60_000);
+  await until(() => (t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId)), 'quiet cooldown');
+  t.a2a.send({ topicId: quietTopic.id, from: { kind: 'system', id: 'test' }, targets: [carol.id], content: 'carol, only if needed', replyTo: quiet.root.id, visibility: [carol.id, owner.id] });
+  await until(() => t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to start');
+  const quietTurn = t.a2a.live(quietTopic.id).find((item) => item.memberId === carol.id)!;
+  await until(() => calls.some((call) => call.input.turnId === quietTurn.turnId), 'carol quiet turn to reach the client');
+  calls.find((call) => call.input.turnId === quietTurn.turnId)!.emit({ type: 'turn_end', turn: quietTurn.turnId, outcome: 'completed' });
+  await until(() => !t.a2a.live(quietTopic.id).some((item) => item.memberId === carol.id), 'carol quiet turn to settle');
+  await sleep(40);
+  assert.equal(t.host.runtime.get('recovery').waiting(quiet.messageId, quiet.turnId), true, 'an empty reply does not cancel the cooldown');
+  t.messages.publish({ topicId: quietTopic.id, from: owner, content: 'handled', replyTo: quiet.root.id });
+  await untilStatus(t, (value) => value.cooldowns.length === 0, 'owner progress to cancel the quiet cooldown');
 
   // Network outage recovery is pruned by the same floor progress and does not retry when connectivity returns.
   const beforeNetwork = calls.length;

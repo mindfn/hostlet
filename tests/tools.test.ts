@@ -232,8 +232,9 @@ const timer = setInterval(() => {
   resume();
   await until(() => t.a2a.live(topic.id).length === 0, 'the originating turn to finish while the job is running');
   writeFileSync(join(topic.dir, 'release-job'), '');
-  await until(() => t.history(topic.id).length === 3 && t.a2a.live(topic.id).length === 0, 'the result and the reply to it');
-  const [, result, reply] = t.messages.page(topic.id);
+  await until(() => t.history(topic.id).length === 4 && t.a2a.live(topic.id).length === 0, 'the result and the reply to it');
+  const [, result, receipt, reply] = t.messages.page(topic.id);
+  assert.deepEqual([receipt!.content, receipt!.read, receipt!.to, receipt!.replyTo], ['', [root.id], [], root.id]);
   assert.equal(result!.id, positioned.id);
   assert.equal(result!.replyTo, null);
   assert.ok(result!.parts.some((part) => part.type === 'reference' && part.dir === 'in' && part.address === `chat-${topic.id}/${root.id}`));

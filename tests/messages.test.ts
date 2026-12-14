@@ -846,7 +846,7 @@ test('the console history omits tool payloads and the full input until a detail 
     const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
     assert.equal(projected.inputText, turn.inputText.slice(0, 240));
     assert.deepEqual(projected.trace?.parts, []);
-    assert.deepEqual(projected.preview, { content: 'The visible reply', steps: { count: 1, tools: 1, failed: 0 }, silent: false });
+    assert.deepEqual(projected.preview, { content: 'The visible reply', steps: { count: 1, tools: 1, failed: 0 } });
     const reply = t.messages.get(turn.replyId)!;
     const url = `/api/topics/${topic.id}`;
     type PreviewMessage = Message & { steps?: { count: number; tools: number; failed: number } };
@@ -859,7 +859,7 @@ test('the console history omits tool payloads and the full input until a detail 
     assert.equal(compact[1]?.content, reply.content);
     assert.deepEqual(compact[1]?.parts, [{ type: 'text', text: 'The visible reply' }]);
     assert.deepEqual(compact[1]?.steps, { count: 1, tools: 1, failed: 0 });
-    assert.deepEqual(turns[0]?.preview, { content: 'The visible reply', steps: compact[1]?.steps, silent: false });
+    assert.deepEqual(turns[0]?.preview, { content: 'The visible reply', steps: compact[1]?.steps });
     assert.equal('inputText' in turns[0]!, false);
     assert.ok(String(turns[0]?.inputPreview).length <= 240);
     assert.deepEqual(reconnect.messages, compact);
@@ -1043,30 +1043,41 @@ test('a standalone NO_REPLY quietly records the completed turn and read receipts
 
   const { turn, message, discardedReplyId } = ended[0]!;
   assert.deepEqual(streamed, ['', ''], 'neither the streamed event nor the live snapshot exposes the control text');
-  assert.equal(message, undefined);
-  assert.equal(discardedReplyId, turn.replyId);
+  assert.equal(message?.id, turn.replyId);
+  assert.equal(discardedReplyId, undefined);
+  assert.equal(message?.replyTo, input.id);
+  assert.deepEqual(message?.to, []);
+  assert.equal(message?.content, '');
+  assert.deepEqual(message?.parts, []);
+  assert.deepEqual(message?.steps, { count: 1, tools: 1, failed: 0 });
   assert.deepEqual([turn.memberId, turn.status, turn.usage?.outputTokens], [reader.id, 'completed', 8]);
   assert.match(turn.inputText, /仅有知会或已全部答复时，只输出一行 NO_REPLY/);
-  assert.deepEqual(turn.silent?.read, [input.id]);
-  assert.deepEqual(turn.silent?.parts.map((part) => part.type), ['tool']);
+  assert.deepEqual(turn.trace?.read, [input.id]);
+  assert.deepEqual(turn.trace?.parts.map((part) => part.type), ['tool']);
   assert.deepEqual(t.a2a.live(topic.id), []);
   assert.deepEqual(t.a2a.unread(topic.id), []);
-  assert.equal(t.messages.get(turn.replyId), undefined);
-  assert.deepEqual(t.messages.page(topic.id).map((m) => m.id), [input.id]);
-  assert.equal(readFileSync(channel, 'utf8'), before);
-  assert.deepEqual(await json<TurnRecord[]>(t, `/api/topics/${topic.id}/turns`), [turn]);
+  const saved = t.messages.get(turn.replyId);
+  assert.equal(saved?.turnId, turn.id);
+  assert.deepEqual(saved?.read, [input.id]);
+  assert.deepEqual(t.messages.page(topic.id).map((m) => m.id), [input.id, turn.replyId]);
+  const added = JSON.parse(readFileSync(channel, 'utf8').slice(before.length));
+  assert.equal(added.content, '');
+  assert.equal(added.id, turn.replyId);
+  const { trace, ...record } = turn;
+  assert.deepEqual(await json<TurnRecord[]>(t, `/api/topics/${topic.id}/turns`), [record]);
+  assert.deepEqual((await json<TurnRecord[]>(t, `/api/topics/${topic.id}/turns?detail=true`))[0]?.trace, trace);
   const projected = t.a2a.turns(topic.id, { summary: true })[0]!;
-  assert.deepEqual(projected.silent?.read, [input.id]);
-  assert.deepEqual(projected.silent?.parts, []);
-  assert.deepEqual(projected.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 }, silent: true });
+  assert.deepEqual(projected.trace?.read, [input.id]);
+  assert.deepEqual(projected.trace?.parts, []);
+  assert.deepEqual(projected.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 } });
   const previews = await json<Record<string, unknown>[]>(t, `/api/topics/${topic.id}/turns?summary=true`);
-  assert.deepEqual(previews[0]?.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 }, silent: true });
+  assert.deepEqual(previews[0]?.preview, { content: '', steps: { count: 1, tools: 1, failed: 0 } });
   await t.close(true);
 
   const restored = await testHost(t.home);
   assert.deepEqual(restored.a2a.turns(topic.id), [turn]);
   assert.deepEqual(restored.a2a.unread(topic.id), []);
-  assert.equal(restored.messages.get(turn.replyId), undefined);
+  assert.deepEqual(restored.messages.get(turn.replyId), saved);
   await restored.close();
 });
 
@@ -1085,7 +1096,7 @@ test('NO_REPLY in ordinary text or a failed turn is preserved', async () => {
     });
     await until(() => t.a2a.turns(topic.id)[0]?.status === status, 'the visible reply to settle');
     const turn = t.a2a.turns(topic.id)[0]!;
-    assert.equal(turn.silent, undefined);
+    assert.ok(turn.trace);
     assert.equal(t.messages.get(turn.replyId)?.content, text);
   }
   await t.close();

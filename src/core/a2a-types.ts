@@ -106,9 +106,7 @@ export interface TurnRecord {
   interrupted?: true;
   followUpOf?: string;
   /** Compact summary populated by summary reads without loading disk traces. */
-  preview?: TurnPreview & { silent: boolean };
-  /** A turn with a trace and read receipts but no published reply. */
-  silent?: TurnTrace;
+  preview?: TurnPreview;
   /** What this attempt produced, independent of the reply's accumulated content. */
   trace?: TurnTrace;
 }
@@ -118,13 +116,12 @@ export type SettledUsage = Pick<TurnRecord, 'id' | 'topicId' | 'memberId' | 'ses
   endedAt: number; client: string | null;
 };
 
-export function turnPreview({ inputText, trace, silent, preview, ...turn }: TurnRecord, detail = false) {
-  const output = silent || trace;
-  const compact = preview ?? (output ? { content: textOf(output.parts).slice(0, 120), steps: stepSummary(output.parts), silent: !!silent } : undefined);
+export function turnPreview({ inputText, trace, preview, ...turn }: TurnRecord, detail = false) {
+  const compact = preview ?? (trace ? { content: textOf(trace.parts).slice(0, 120), steps: stepSummary(trace.parts) } : undefined);
   return {
     ...turn,
     inputPreview: inputText.slice(0, 240),
-    ...(detail ? { trace, silent } : compact ? { preview: compact } : {}),
+    ...(detail ? { trace } : compact ? { preview: compact } : {}),
   };
 }
 
@@ -260,8 +257,6 @@ export interface A2A extends HandoffConsumer {
   reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]): Message | undefined;
   turns(topicId: string, opts?: number | TurnFilters): TurnRecord[];
   withReplyModels<T extends Message>(messages: T[]): (T & { model?: string; modelMismatch?: string })[];
-  /** Mark main-line operational notices that every recipient has read without any visible saved reply. */
-  withSilentHandled<T extends Message>(messages: T[], viewerId: string): (T & { silentHandled?: true })[];
   /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
   withReplyDetail(message: Message): Message;
   /**
@@ -320,7 +315,7 @@ declare module '../runtime/runtime.ts' {
     a2a: A2A;
   }
   interface Events {
-    'channel.updated': { topicId: string; ownerUnread: number; silentHandled?: string[] };
+    'channel.updated': { topicId: string; ownerUnread: number };
     /** A retry was accepted for a reply whose failed or canceled turn is still current. */
     'turn.retryQueued': RetryRequest;
     'a2a.holdChanged': { held: boolean };
@@ -328,7 +323,7 @@ declare module '../runtime/runtime.ts' {
     'turn.dispatched': { topicId: string; memberId: string; turnId: string; dispatchedAt: number };
     /** The last synchronous changes to a processing reply before it is settled. */
     'turn.closing': { turn: LiveTurn };
-    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string; silentHandled?: string[] };
+    'turn.ended': { turn: TurnRecord; message?: Message; discardedReplyId?: string };
   }
   interface Hooks {
     /** Text for one turn's input; the pieces are joined in order. */
@@ -388,7 +383,6 @@ export interface TurnKernelHooks {
   onReplyClosed(live: RunningTurn, message: Message, relay: ReplyRelay): void;
   onReplyTooDeep(live: RunningTurn, visibility: Message['visibility']): void;
   onChannelUpdated(topicId: string): void;
-  silentHandledForOwner(read: readonly string[]): string[];
   onTurnIdle(topicId: string): void;
   /**
    * Runs inside the closing transaction, before `turn.ended`: write what the attempt settled. `settled` is the

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TurnInit } from '../src/core/a2a.ts';
 import type { Message } from '../src/core/types.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { testHost, until } from './helpers.ts';
 
-type WireMessage = Message & { silentHandled?: true };
 const owner = { kind: 'member', id: 'owner' } as const;
 
 async function getJson<T>(url: string): Promise<T> {
@@ -40,154 +41,99 @@ function testPlugins() {
   return { plugin, notifier: () => notifierMember, bridge: () => bridgeMember };
 }
 
-test('main-line operational notices become silentHandled only after all recipients finish without a visible reply, across pages and live events', async () => {
+test('notifications keep their body and get one empty reply per reading turn, with no additional unread or inbox items', async (ctx) => {
   const fixtures = testPlugins();
   const t = await testHost(undefined, [fixtures.plugin]);
+  ctx.after(() => t.close());
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
-  const topic = t.topics.create({ title: 'silent-notice' });
-
-  const endedEvents: Events['turn.ended'][] = [];
-  const updatedEvents: Events['channel.updated'][] = [];
-  const unwatchEnded = t.watchPush('turn.ended', (payload) => endedEvents.push(payload as Events['turn.ended']));
-  const unwatchUpdated = t.watchPush('channel.updated', (payload) => updatedEvents.push(payload as Events['channel.updated']));
-
-  const fetchList = (query = '') => getJson<WireMessage[]>(`${t.host.url}/api/topics/${topic.id}/messages${query}`);
-  const fetchDetail = (id: string) => getJson<WireMessage>(`${t.host.url}/api/topics/${topic.id}/messages/${id}`);
-  const fetchState = (from: number) => getJson<{ messages: WireMessage[] }>(`${t.host.url}/api/topics/${topic.id}/state?from=${from}`);
-
-  // 1. Unread -> running -> NO_REPLY lifecycle + turn.ended SSE signal.
+  const topicId = t.topics.create({ title: 'PR updates' }).id;
+  const url = `${t.host.url}/api/topics/${topicId}`;
+  const ended: Events['turn.ended'][] = [];
+  t.watchPush('turn.ended', (e) => ended.push(e as Events['turn.ended']));
   t.a2a.hold(true);
-  const { message: n1 } = t.a2a.send({
-    topicId: topic.id,
-    from: fixtures.notifier().sender,
-    targets: [ann.id],
-    content: '!slow 50\n!say NO_REPLY\n巡检 1：一切正常',
-  });
-  assert.equal((await fetchList()).find((m) => m.id === n1.id)?.silentHandled, undefined, 'unread notice is not silentHandled');
-  assert.equal((await fetchDetail(n1.id)).silentHandled, undefined);
-  assert.equal((await fetchState(1)).messages.find((m) => m.id === n1.id)?.silentHandled, undefined);
-
+  const content = '!tool\n!say NO_REPLY\nGitHub PR #330 更新\n第二行详情';
+  const { message: source } = t.a2a.send({ topicId, from: fixtures.notifier().sender, targets: [ann.id, bob.id, owner.id], content });
+  const counts = () => [owner.id, 'bystander'].map((id) => [
+    t.a2a.unreadCount(topicId, id), t.a2a.unreadCounts(id).get(topicId) ?? 0,
+    t.a2a.pending({ topicId, memberId: id }).map((u) => u.messageId),
+  ]);
+  const inbox = () => t.inbox(owner.id).map((m) => m.messageId);
+  const before = counts();
+  assert.deepEqual(inbox(), [source.id]);
+  assert.deepEqual(before[0], [1, 1, [source.id]]);
   t.a2a.hold(false);
-  await until(() => t.a2a.live(topic.id).some((live) => live.memberId === ann.id && live.read.includes(n1.id)), 'ann turn to start reading n1');
-  assert.equal((await fetchList()).find((m) => m.id === n1.id)?.silentHandled, undefined, 'notice being processed in a running turn is not silentHandled');
+  await until(() => ended.length === 2, 'two acknowledgements');
+  assert.deepEqual(counts(), before);
+  assert.deepEqual(inbox(), [source.id]);
+  assert.deepEqual(t.a2a.unread(topicId).map((u) => u.messageId), [source.id]);
+  for (const { turn, message, discardedReplyId } of ended) {
+    assert.equal(turn.status, 'completed');
+    assert.equal(message?.id, turn.replyId);
+    assert.equal(message?.turnId, turn.id);
+    assert.equal(discardedReplyId, undefined);
+    assert.equal(message?.thread, null, 'ordinary plugin notices keep their main-line destination');
+    assert.equal(message?.content, '');
+    assert.deepEqual(message?.read, [source.id]);
+    assert.deepEqual(message?.to, []);
+    assert.equal(message?.steps?.tools, 1);
+  }
+  for (const rows of [
+    await getJson<Message[]>(url + '/messages?summary=true'),
+    (await getJson<{ messages: Message[] }>(url + '/state?from=1&summary=true')).messages,
+  ]) {
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0]?.content, content);
+    assert.equal('receipts' in rows[0]!, false);
+    assert.equal('silentHandled' in rows[0]!, false);
+    assert.deepEqual(rows.slice(1).map((m) => m.content), ['', '']);
+  }
+  assert.ok(!t.messages.after(topicId, source.seq!, 'bystander').length);
+  assert.equal(t.a2a.markRead(topicId, owner.id), 1);
+  assert.deepEqual(counts()[0], [0, 0, []]);
+  assert.deepEqual(inbox(), []);
+  assert.equal(t.messages.page(topicId).length, 3, 'markRead alone never creates a reply');
+  t.messages.remove(ended[0]!.turn.replyId, owner.id);
+  const page = await getJson<Message[]>(url + '/messages?limit=1&from=1');
+  assert.deepEqual(page.map((row) => row.id), [source.id]);
+  assert.deepEqual(t.messages.page(topicId).map((m) => m.id), [source.id, ended[1]!.turn.replyId]);
+});
 
-  await until(() => endedEvents.some((e) => e.turn.memberId === ann.id && e.discardedReplyId != null), 'ann silent turn to end');
-  const firstEnd = endedEvents.find((e) => e.turn.memberId === ann.id && e.discardedReplyId != null)!;
-  assert.deepEqual(firstEnd.silentHandled, [n1.id], 'silent turn.ended carries newly silentHandled notice id');
-  assert.equal((await fetchList()).find((m) => m.id === n1.id)?.silentHandled, true, 'page marks silent notice');
-  assert.equal((await fetchDetail(n1.id)).silentHandled, true, 'detail marks silent notice');
-  assert.equal((await fetchState(1)).messages.find((m) => m.id === n1.id)?.silentHandled, true, 'state range marks silent notice');
-
-  // 2. System notice with recipient collapses after NO_REPLY; system broadcast with to=[] never collapses.
-  const { message: sysTargeted } = t.a2a.send({
-    topicId: topic.id,
-    from: { kind: 'system', id: 'ops' },
-    targets: [ann.id],
-    content: '!say NO_REPLY\n系统例行提示',
-  });
-  const { message: sysBroadcast } = t.a2a.send({
-    topicId: topic.id,
-    from: { kind: 'system', id: 'ops' },
-    targets: [],
-    content: '频道广播公告',
-  });
-  await until(() => endedEvents.some((e) => e.silentHandled?.includes(sysTargeted.id)), 'system targeted notice silent end');
-  const afterSys = await fetchList();
-  assert.equal(afterSys.find((m) => m.id === sysTargeted.id)?.silentHandled, true);
-  assert.equal(afterSys.find((m) => m.id === sysBroadcast.id)?.silentHandled, undefined);
-
-  // 3. Visible reply (even on a different page!) and failed reply never collapse the notice.
-  const { message: nReplied } = t.a2a.send({
-    topicId: topic.id,
-    from: fixtures.notifier().sender,
-    targets: [ann.id],
-    content: '!say 已处理完成\n需要汇报的巡检',
-  });
-  await until(() => t.messages.page(topic.id).some((m) => m.read.includes(nReplied.id)), 'visible reply to nReplied');
-  const replyMsg = t.messages.page(topic.id).find((m) => m.read.includes(nReplied.id))!;
-  const singleNoticePage = await fetchList(`?view=timeline&before=${replyMsg.seq!}&limit=1`);
-  assert.equal(singleNoticePage.length, 1);
-  assert.equal(singleNoticePage[0]!.id, nReplied.id);
-  assert.equal(singleNoticePage[0]!.silentHandled, undefined, 'cross-page visible reply prevents false silentHandled');
-
-  const { message: nFailed } = t.a2a.send({
-    topicId: topic.id,
-    from: fixtures.notifier().sender,
-    targets: [ann.id],
-    content: '!fail\n失败巡检',
-  });
-  await until(() => t.messages.page(topic.id).some((m) => m.status === 'failed' && !m.read.length && t.a2a.turns(topic.id).some((turn) => turn.replyId === m.id && turn.trace?.delivered.includes(nFailed.id))), 'failed reply to nFailed');
-  assert.equal((await fetchDetail(nFailed.id)).silentHandled, undefined, 'failed reply never collapses notice');
-
-  // 4. Cards, conversational senders (owner, external IM connector) and in-floor notices never collapse.
-  // Queue all four before Ann wakes. Otherwise the first send opens a turn at once, and the rest are appended to it
-  // whenever it is dispatched before their append input is ready; the echo client then answers the append aloud.
-  t.a2a.hold(true);
-  const { message: nCard } = t.a2a.send({
-    topicId: topic.id,
-    from: fixtures.notifier().sender,
-    targets: [ann.id],
-    content: '!say NO_REPLY\n一张卡片',
-    parts: [{ type: 'card', kind: 'demo', ask: 'card-1', title: '确认卡', rev: 1, state: 'pending' }],
-  });
-  const { message: mOwner } = t.a2a.send({
-    topicId: topic.id,
-    from: owner,
-    targets: [ann.id],
-    content: '!say NO_REPLY\n机主发的主线消息',
-  });
-  const { message: mBridge } = t.a2a.send({
-    topicId: topic.id,
-    from: fixtures.bridge().sender,
-    targets: [ann.id],
-    content: '!say NO_REPLY\n外部真人经连接器发来的消息',
-  });
-  // Historical in-floor operational notice (thread !== null).
-  const nInFloor = t.messages.publish({
-    topicId: topic.id,
-    from: fixtures.notifier().sender,
-    to: [ann.id],
-    replyTo: mOwner.id,
-    content: '!say NO_REPLY\n历史楼内通知',
-  });
-  const specialIds = [nCard.id, mOwner.id, mBridge.id, nInFloor.id];
-  t.a2a.hold(false);
-  await until(() => t.a2a.unread(topic.id).length === 0 && t.a2a.live(topic.id).length === 0
-    && specialIds.every((id) => endedEvents.some((e) => e.discardedReplyId != null && e.turn.silent?.read.includes(id))),
-    'all four non-collapsible messages read silently');
-  const afterSpecial = await fetchList();
-  assert.equal(afterSpecial.find((m) => m.id === nCard.id)?.silentHandled, undefined, 'cards never collapse');
-  assert.equal(afterSpecial.find((m) => m.id === mOwner.id)?.silentHandled, undefined, 'owner messages never collapse');
-  assert.equal(afterSpecial.find((m) => m.id === mBridge.id)?.silentHandled, undefined, 'external IM connector messages never collapse');
-  assert.equal(afterSpecial.find((m) => m.id === nInFloor.id)?.silentHandled, undefined, 'in-floor notices never collapse');
-
-  // 5. Multi-recipient notice collapses only once every recipient has read it without replying.
-  t.a2a.hold(true);
-  const { message: nMulti } = t.a2a.send({
-    topicId: topic.id,
-    from: fixtures.notifier().sender,
-    targets: [ann.id, bob.id],
-    content: '双收件人通知',
-  });
-  t.a2a.markRead(topic.id, ann.id, nMulti.id);
-  assert.equal((await fetchDetail(nMulti.id)).silentHandled, undefined, 'still unread by bob');
-  t.a2a.markRead(topic.id, bob.id, nMulti.id);
-  assert.equal((await fetchDetail(nMulti.id)).silentHandled, true, 'all recipients read without reply');
-  assert.ok(updatedEvents.some((e) => e.silentHandled?.includes(nMulti.id)), 'markRead pushes silentHandled on channel.updated');
-
-  // 6. A later reply referencing a previously silentHandled notice clears its silentHandled flag.
-  t.messages.publish({
-    topicId: topic.id,
-    from: owner,
-    replyTo: nMulti.id,
-    content: '补充跟进这条通知',
-  });
-  assert.equal((await fetchDetail(nMulti.id)).silentHandled, undefined, 'replying to a silent notice clears silentHandled');
-
-  unwatchEnded();
-  unwatchUpdated();
-  await t.close();
+test('a turn that ended without a stored reply stays listed and opens at the message it read', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const topicId = t.topics.create({ title: 'Older history' }).id;
+  const url = `${t.host.url}/api/topics/${topicId}`;
+  const { message: source } = t.a2a.send({ topicId, from: owner, targets: [ann.id], content: '!tool\n!say NO_REPLY\nplease look' });
+  await until(() => !t.a2a.live(topicId).length && t.messages.page(topicId).length === 2, 'ann to read without replying');
+  const reply = t.messages.page(topicId)[1]!;
+  // Before replies were always stored, a quiet turn left no message row behind.
+  const db = new DatabaseSync(join(t.home, 'hostlet.db'));
+  db.prepare('DELETE FROM messages WHERE id = ?').run(reply.id);
+  db.close();
+  type Listed = { id: string; replyId: string; anchor: string | null };
+  for (const path of ['/turns?summary=true', `/turns?summary=true&memberId=${ann.id}&withoutSession=true`, `/turns?summary=true&memberId=${ann.id}`]) {
+    const listed = await getJson<Listed[]>(url + path);
+    const turn = listed.find((item) => item.replyId === reply.id);
+    if (path.includes('withoutSession') && !turn) continue;   // the echo client may report a session
+    assert.ok(turn, path + ' keeps the turn');
+    assert.equal(turn.anchor, source.id, path + ' opens at the message the turn read');
+  }
+  const detail = await getJson<Listed[]>(url + '/turns?detail=true&summary=true');
+  assert.equal(detail.find((item) => item.replyId === reply.id)?.anchor, source.id);
+  const state = await getJson<{ turns: Listed[] }>(url + '/state?from=1&summary=true');
+  assert.equal(state.turns.find((item) => item.replyId === reply.id)?.anchor, source.id);
+  // With its only source deleted the turn is still listed, but nothing is left to open.
+  t.messages.remove(source.id, owner.id);
+  const sessionId = (await getJson<(Listed & { sessionId: string | null })[]>(url + '/turns?summary=true'))
+    .find((item) => item.replyId === reply.id)!.sessionId;
+  const session = sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '&withoutSession=true';
+  for (const path of [`/turns?summary=true&memberId=${ann.id}${session}`, `/turns?detail=true&summary=true&memberId=${ann.id}${session}`]) {
+    const turn = (await getJson<Listed[]>(url + path)).find((item) => item.replyId === reply.id);
+    assert.ok(turn, path + ' keeps the turn');
+    assert.equal(turn.anchor, null, path + ' gives no address once the source is deleted');
+  }
 });
 
 test('a new session keeps the single background position and separates failed notices from silent receipts', async () => {
@@ -221,7 +167,7 @@ test('a new session keeps the single background position and separates failed no
     targets: [ann.id],
     content: '!say NO_REPLY\n外部真人消息 BETA',
   });
-  await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.silent?.read.includes(bridgeMsg.id)), 'bridge silent turn');
+  await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.trace?.read.includes(bridgeMsg.id)), 'bridge silent turn');
 
   // 3. Four old operational notices to ann handled silently (must all be skipped in openingContext).
   const silentNoticeIds: string[] = [];
@@ -233,7 +179,7 @@ test('a new session keeps the single background position and separates failed no
       content: `!say NO_REPLY\n例行巡检 #${i}`,
     });
     silentNoticeIds.push(message.id);
-    await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.silent?.read.includes(message.id)), `silent notice #${i}`);
+    await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.trace?.read.includes(message.id)), `silent notice #${i}`);
   }
 
   // 4. Multi-recipient notice [ann, owner]: ann read silently, owner still unread -> skipped in ann's openingContext, NOT collapsed in owner's console.
@@ -243,9 +189,9 @@ test('a new session keeps the single background position and separates failed no
     targets: [ann.id, owner.id],
     content: '!say NO_REPLY\n同时抄送机主的巡检通知',
   });
-  await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.silent?.read.includes(multiWithOwner.id)), 'multi notice silent turn');
-  const ownerView = await getJson<WireMessage[]>(`${t.host.url}/api/topics/${topic.id}/messages`);
-  assert.equal(ownerView.find((m) => m.id === multiWithOwner.id)?.silentHandled, undefined, 'owner has not marked multiWithOwner read yet');
+  await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.trace?.read.includes(multiWithOwner.id)), 'multi notice silent turn');
+  const ownerView = await getJson<Message[]>(`${t.host.url}/api/topics/${topic.id}/messages`);
+  assert.equal(ownerView.find((m) => m.id === multiWithOwner.id)?.content, multiWithOwner.content);
 
   // A failed operational input stays unsettled without becoming background.
   const { message: failedNotice } = t.a2a.send({
