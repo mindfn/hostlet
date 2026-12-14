@@ -171,7 +171,8 @@ export default function hostApiPlugin(home: Home): Plugin {
         const { id } = item;
         let result: CardResult;
         try {
-          await entry.invoke(op, args, approvedCaller(message, answer, member, step), submission(item, inputs));
+          const caller = { ...approvedCaller(message, answer, member, step), approvalCard: message.id };
+          await entry.invoke(op, args, caller, submission(item, inputs));
           result = { ok: true };
         } catch (error) {
           result = { ok: false, text: errorText(error) };

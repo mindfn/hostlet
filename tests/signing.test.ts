@@ -2,15 +2,17 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import type { Answered, ApprovalRequestedEvent, ApprovalSettledEvent, Plugin } from 'hostlet/sdk';
+import type { Answered, ApprovalRequestedEvent, ApprovalSettledEvent, Caller, Plugin } from 'hostlet/sdk';
 import type { Card, Member, Message } from '../src/core/types.ts';
 import { mention, pauseTurnInput, testDirectory, testHost, until } from './helpers.ts';
+
+type Execution = { op: string; args: unknown } & Pick<Caller, 'approved' | 'approvalCard'>;
 
 /**
  * Operations used to exercise co-signing, tier overrides, caller-named signers, and stale targets.
  */
 function demo(
-  done: { op: string; args: unknown; approved?: string }[],
+  done: Execution[],
   target: { current: string },
   hold?: Promise<void>,
   liveSubjects?: { current: string[] },
@@ -32,7 +34,7 @@ function demo(
           stale: ({ turn }) => (turn === target.current ? undefined : '目标已换'),
           async run(args, caller) {
             await hold;
-            done.push({ op: name, args, approved: caller.approved });
+            done.push({ op: name, args, approved: caller.approved, approvalCard: caller.approvalCard });
           },
         }));
       }
@@ -120,7 +122,7 @@ function demo(
 }
 
 async function signingHost(settings: Record<string, unknown> = {}, hold?: Promise<void>, home = testDirectory('hostlet-sign-')) {
-  const done: { op: string; args: unknown; approved?: string }[] = [];
+  const done: Execution[] = [];
   const target = { current: 't1' };
   const liveSubjects = { current: [] as string[] };
   const t = await testHost(home, [demo(done, target, hold, liveSubjects)]);
@@ -204,7 +206,8 @@ test('members of other families co-sign once the owner is quiet; the card is the
   await until(() => !!t.card(sent.id).outcome, 'the approved step to be carried out');
   const settled = t.card(sent.id);
   assert.deepEqual([settled.answer!.via, settled.answer!.signs!.length, settled.outcome!.ok], ['quorum', 2, true]);
-  assert.deepEqual(t.done, [{ op: 'demo.poke', args: { memberId: t.bob.id, turn: 't1' }, approved: `card:${sent.id}` }], 'carried out once, on the card');
+  assert.deepEqual(t.done, [{ op: 'demo.poke', args: { memberId: t.bob.id, turn: 't1' },
+    approved: `card:${sent.id}`, approvalCard: sent.id }], 'carried out once, on the card');
   assert.match(t.cards.get(sent.id)!.content, /成员会签：通过/);
   assert.ok(t.host.runtime.get('notices').list().some((one) => one.key === `host-api:quorum:${sent.id}`), 'the owner hears of it');
   assert.equal(settledEvents.length, 1);
@@ -227,7 +230,7 @@ test('a dissent hands the card back to the owner, clears remaining unread signer
   assert.ok(t.host.runtime.get('notices').list().some((one) => one.key === `host-api:blocked:${first.id}`));
   t.cards.answer(first.id, 'owner', { rev: t.card(first.id).rev, approved: true });
   await until(() => !!t.card(first.id).outcome, 'the owner\'s approval to be carried out');
-  assert.deepEqual([t.card(first.id).answer!.via, t.done.at(-1)!.approved], ['owner', 'owner']);
+  assert.deepEqual([t.card(first.id).answer!.via, t.done.at(-1)!.approved, t.done.at(-1)!.approvalCard], ['owner', 'owner', first.id]);
 
   t.target.current = 't2';
   await t.ask(t.ann, 'demo.poke', { memberId: '@bob', turn: 't2' });

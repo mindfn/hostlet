@@ -2196,7 +2196,7 @@ test('owner inputs belong to one approved step, preserve its caller and cannot r
   const undo = entry.op({
     name: 'host.fill_test', about: 'Accept two texts', http: ['POST', '/api/fill-test'], agent: true,
     input: object({ name: { type: 'string' }, note: object({ text: { type: 'string', title: '说明' } }, ['text']) }, ['name', 'note']),
-    run: (args, caller) => { calls.push([args, caller.member?.id, caller.topicId, caller.approved]); },
+    run: (args, caller) => { calls.push([args, caller.member?.id, caller.topicId, caller.approved, caller.approvalCard]); },
   });
   test.after(undo);
   const fill = [{ path: '/note/text' }];
@@ -2220,7 +2220,7 @@ test('owner inputs belong to one approved step, preserve its caller and cannot r
   const simultaneous = await Promise.all([submit(id, { picked, inputs: values }), submit(id, { picked, inputs: values })]);
   assert.deepEqual(simultaneous.map((r) => r.status).sort(), [200, 409]);
   await t.receive(id);
-  assert.deepEqual(calls, ['b1', 'b2'].map((name, i) => [{ name, note: { text: ['first', 'second'][i] } }, t.ann.id, t.topic.id, 'owner']));
+  assert.deepEqual(calls, ['b1', 'b2'].map((name, i) => [{ name, note: { text: ['first', 'second'][i] } }, t.ann.id, t.topic.id, 'owner', id]));
   assert.deepEqual(t.card(id).answer?.filled, { [b1!.id]: ['/note/text'], [b2!.id]: ['/note/text'] });
   const rejected = await ask(step('reject'));
   assert.equal((await t.answer(rejected, false)).status, 200);
@@ -2232,6 +2232,9 @@ test('owner inputs belong to one approved step, preserve its caller and cannot r
   const invalid = await t.tool('host_invoke', { ...step('reviewed'), fill: [{ path: '/name' }], why: 'fill' });
   assert.equal(invalid.isError, true);
   assert.deepEqual(t.pending(), []);
+  const direct = { name: 'direct', note: { text: 'no approval' } };
+  assert.equal((await t.invoke('host.fill_test', direct)).isError, false);
+  assert.deepEqual(calls.at(-1), [direct, t.ann.id, t.topic.id, undefined, undefined]);
 });
 
 test('owner inputs reach their target once and stay out of card revisions, events, traces, logs and receipts on success and failure', async (test) => {

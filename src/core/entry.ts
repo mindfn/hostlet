@@ -68,8 +68,10 @@ export interface Caller {
   why?: string;
   /** Optional floor destination override passed by a member tool call (`""` or `null` means main line). */
   replyTo?: string | null;
-  /** The person who approved this step. Set by the approval handler. */
+  /** The approver's ID, or `card:<message ID>` for a quorum. Set by the approval handler. */
   approved?: string;
+  /** Source message ID for a step replayed from an approval card, not an authorization grant. */
+  approvalCard?: string;
   /** The affected topics the approver was shown, when the operation declares a dynamic scope. */
   approvedTargets?: readonly string[];
   /**

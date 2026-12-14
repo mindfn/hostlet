@@ -213,6 +213,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     const numeric: number = topic.id;
 
     declare const caller: Caller & { member: NonNullable<Caller['member']>; topicId: string; approved?: undefined };
+    const sourceCard: string | undefined = caller.approvalCard;
     const asMember = createClient({ invoke: () => null, caller });
     await asMember.topics.get();
     await asMember.plans.note({ title: 'Next', doc });
