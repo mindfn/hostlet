@@ -376,6 +376,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       });
       const viewKey = (q: Queue, still: Busy[]) => JSON.stringify([
         phaseOf(q), nextDeadline(q), q.askers, q.refused?.problem,
+        q.stage.phase === 'holding' ? (q.stage.asked ?? []).map((one) => `${one.turnId ?? ''}:${one.messageId}`) : undefined,
         still.map((b) => b.turn ? b.turn.turnId : b.text),
       ]);
       const publishQueue = (q: Queue, still: Busy[], reissue = false) => {
@@ -414,19 +415,27 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         q.stage = { phase: 'holding', since: Date.now() };
         a2a.hold(true);
       };
-      /** Ask each appendable running turn to stop at a safe point after delivery is paused. */
+      const isDispatched = (turn: LiveTurn) => turn.origin !== 'host' || turn.dispatchedAt !== undefined;
+      /** Ask each dispatched, appendable running turn not yet asked to stop at a safe point after delivery is paused. */
       const askToWrapUp = (q: Queue, still: Busy[]) => {
+        if (q.stage.phase !== 'holding') return false;
+        const asked = (q.stage.asked ??= []);
         const minutes = waitMinutes();
         const waited = Math.round((Date.now() - q.enqueuedAt) / 60_000);
-        return still.flatMap(({ turn }) => {
-          if (!turn) return [];
+        let added = false;
+        for (const { turn } of still) {
+          if (!turn || !isDispatched(turn) || asked.some((one) => one.turnId === turn.turnId)) continue;
+          if (!instances.canAppend(turn.topicId, turn.memberId)) continue;
           const messageId = say(turn.topicId, [turn.memberId], [
             `宿主要重启（${q.askers.map(by).join('、')}发起的：宿主的代码改了，重启后才生效），${waited ? `等了 ${waited} 分钟，一直` : '现在'}有回合在跑。`,
             '请在下一个可以停的地方结束这一轮：做完手上这一步，不要开始新的一步，说一句做到哪、接下来做什么。你在这一轮里起的命令和进程会随重启停掉，要留的结果先存下来。重启只要几秒，好了会在这里叫你接着做。',
             `宿主暂停开新回合，新消息仍会保存。${minutes} 分钟后还有工作没结束，控制台会标出在等的项目，由机主决定是否停止回合、立即重启或取消。`,
           ].join('\n'), turn);
-          return messageId ? [{ topicId: turn.topicId, memberId: turn.memberId, messageId }] : [];
-        });
+          if (!messageId) continue;
+          asked.push({ topicId: turn.topicId, memberId: turn.memberId, turnId: turn.turnId, messageId });
+          added = true;
+        }
+        return added;
       };
       /** Turns start again. Whoever was asked to end its turn and read that is told to go on; what nobody read is taken back. */
       const lift = (q: Queue, why: string) => {
@@ -514,7 +523,7 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
             return still;
           }
           if (stage.phase === 'holding') {
-            stage.asked ??= askToWrapUp(q, still);
+            askToWrapUp(q, still);
             if (now - stage.since >= limit()) stage.overdue = true;
           }
         }
@@ -525,6 +534,12 @@ export function restartPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       const refreshTurns = async () => { if (queue) await look(queue); };
       ctx.on('turn.started', refreshTurns);
       ctx.on('turn.ended', refreshTurns);
+      ctx.on('turn.dispatched', ({ topicId, memberId, turnId }) => {
+        const q = queue;
+        if (!q || q.going || q.refused || q.stage.phase !== 'holding' || !a2a.held()) return;
+        const turn = a2a.live(topicId).find((item) => item.turnId === turnId && item.memberId === memberId);
+        if (turn && askToWrapUp(q, [{ text: '', turn }])) return look(q);
+      });
 
       let polling = false;
       const poll = async () => {
