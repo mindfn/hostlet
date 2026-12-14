@@ -2406,6 +2406,40 @@ test('pins are sorted within their siblings while search and the archive are ord
   assert.equal(nav.run('VM.hlNav().empty'), false);
 });
 
+test('an appended message advances topic activity and reorders activity lists without topic.updated', () => {
+  const nav = topicNav();
+  nav.run(`
+    addTopic('top_a', { title: 'A', archivedAt: 1, lastActiveAt: 10 });
+    addTopic('top_b', { title: 'B', archivedAt: 1, lastActiveAt: 20 });
+    hlTopicFolds().__archived__ = true;
+    HL.topic = { id: 'top_elsewhere', messages: [], live: {} };
+    let draws = 0;
+    hlDrawSoon = () => { draws++; };
+    const listeners = new Map();
+    hlPushStream = () => ({
+      addEventListener(name, fn) { listeners.set(name, (listeners.get(name) || []).concat(fn)); },
+      removeEventListener() {}, close() {},
+    });
+    hlConnect();
+    const emit = (name, payload) => listeners.get(name).forEach(fn => fn({ data: JSON.stringify(payload) }));
+  `);
+  assert.deepEqual(nav.value('treeOrder("__archived__")'), ['top_b', 'top_a']);
+  nav.run(`
+    emit('message.appended', { message: { id: 'msg_new', topicId: 'top_a', seq: 1, createdAt: 30,
+      from: { kind: 'member', id: 'owner' }, content: 'new', parts: [] } });
+  `);
+  assert.equal(nav.run('HL.topics.get("top_a").lastActiveAt'), 30);
+  assert.deepEqual(nav.value('treeOrder("__archived__")'), ['top_a', 'top_b']);
+  assert.equal(nav.run('rowIn("__archived__", "top_a").time'), 30);
+  assert.equal(nav.run('draws'), 1, 'a message in a background topic redraws the navigation');
+  nav.run(`
+    emit('message.appended', { message: { id: 'msg_old', topicId: 'top_a', seq: 2, createdAt: 15,
+      from: { kind: 'member', id: 'owner' }, content: 'late arrival', parts: [] } });
+  `);
+  assert.equal(nav.run('HL.topics.get("top_a").lastActiveAt'), 30, 'activity never moves backward');
+  assert.deepEqual(nav.value('treeOrder("__archived__")'), ['top_a', 'top_b']);
+});
+
 test('the tree toolbar keeps folding and locating in one menu, hidden while filtering', () => {
   const nav = topicNav();
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/inputs.js',
@@ -5628,6 +5662,34 @@ test('signal tabs keep independent label searches and reuse the inbox read as co
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalRead.query)')), { topicId: 'top_inbox', scope: 'all', filter: 'all', q: '' });
   nav.run("S.plug.signals.top_inbox.tab = 'sources'; workbench()");
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(globalRead.query)')), { topicId: 'top_inbox', scope: 'all', filter: 'all', q: '', manage: true });
+});
+
+test('plugin reads without their own invalidation list also refresh on appended messages', async () => {
+  const nav = consoleNav();
+  nav.run(`
+    HL.topic = { id: 'top_here' };
+    PDL_PLUGIN_REQ.board = { tasks: { path: 'tasks' } };
+    let version = 0;
+    const requests = [];
+    hlFetch = async (_method, path) => { requests.push(path); return { version }; };
+    const model = () => VM.plugin('board', { board: 'tasks' }, {}).board;
+    model();
+    __paintPlugins();
+  `);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  const state = () => JSON.parse(nav.run(`JSON.stringify({
+    events: [...PLUG_CACHE.values()][0].events,
+    requests: requests.length,
+    dirty: [...PLUG_CACHE.values()][0].dirty,
+  })`));
+  assert.deepEqual(state(), { events: ['topic.updated', 'message.appended'], requests: 1, dirty: false });
+  nav.run("plugInvalidate('message.appended', { message: { topicId: 'top_other', id: 'm1' } })");
+  assert.equal(state().dirty, false, 'another topic\'s message does not invalidate this read');
+  nav.run("plugInvalidate('message.appended', { message: { topicId: 'top_here', id: 'm2' } })");
+  assert.equal(state().dirty, true);
+  nav.run('version = 1; __paintPlugins()');
+  await nav.run('new Promise(resolve => setTimeout(resolve, 20))');
+  assert.deepEqual(state(), { events: ['topic.updated', 'message.appended'], requests: 2, dirty: false });
 });
 
 test('the file tree carries no refresh button, roots caption or empty hint', () => {

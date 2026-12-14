@@ -224,6 +224,22 @@ function hlNavAcceptTopic(topic, change) {
   const page = HL_NAV.pages.get(archived ? HL_ARCHIVE_NODE : topic.parentId || '');
   return page?.loaded && (!page.next || hlNavCompare(hlNavOrder(topic, archived ? 'archive' : 'tree'), page.next) <= 0);
 }
+function hlNavTopicActivity(topicId, at) {
+  const topic = hlTopic(topicId);
+  if (!topic || !(at > topic.lastActiveAt)) return false;
+  hlRememberTopic({ ...topic, lastActiveAt: at });
+  const archive = HL_NAV.pages.get(HL_ARCHIVE_NODE);
+  const page = topic.archivedAt != null ? archive : HL_NAV.pages.get(topic.parentId || '');
+  if (page?.loaded && page.ids.includes(topicId)) {
+    const view = page === archive ? 'archive' : 'tree';
+    const ids = page.ids.slice().sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), view), hlNavOrder(hlTopic(b), view)); });
+    hlNavSetPageIds(page, ids);
+  }
+  if (HL_NAV.search?.ids.includes(topicId)) {
+    HL_NAV.search.ids = HL_NAV.search.ids.slice().sort(function (a, b) { return hlNavCompare(hlNavOrder(hlTopic(a), 'search'), hlNavOrder(hlTopic(b), 'search')); });
+  }
+  return true;
+}
 function hlNavTopicPatched(topic, tree) {
   HL_TOPIC_MISSING.delete(topic.id);
   if (HL_TOPIC_CATALOG) {

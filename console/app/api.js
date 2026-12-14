@@ -1073,8 +1073,9 @@ function hlConnect() {
   on('message.appended', function (d) {
     const m = d.message, t = HL.topic?.id === m.topicId ? HL.topic : null;
     if (HL_DELETED.has(m.id)) return false;
+    const activity = typeof hlNavTopicActivity === 'function' ? hlNavTopicActivity(m.topicId, m.createdAt) : false;
     const active = t?.live[m.id];
-    if (active && active.turnId !== m.turnId) return false;
+    if (active && active.turnId !== m.turnId) return activity;
     if (t) {
       if (active) {
         hlChatFindSettled(m);
@@ -1085,7 +1086,7 @@ function hlConnect() {
       hlStreamMarkDirty();
       if (m.thread && m.thread !== m.id && !m.threadDeleted) hlEnsureFloor(t, m.thread);
     }
-    return !!t;
+    return !!t || activity;
   });
   /* A structured part may update inside a live reply before the message has a position in the channel. */
   on('message.changed', function (d) {
