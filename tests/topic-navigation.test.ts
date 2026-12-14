@@ -32,9 +32,15 @@ test('topic navigation returns one level, searches unloaded topics, and pages by
   const second = (await request({ parents: [{ id: root.id, cursor: first.next }] })).pages[0];
   assert.equal(second.items.length, 4);
   assert.equal(new Set([...first.items, ...second.items].map((row: any) => row.topic.id)).size, 84);
-  const hit = await request({ view: 'search', q: '未加载', tag: 'Scope' });
+  const hit = await request({ view: 'search', q: '未加载' });
   assert.deepEqual(hit.pages[0].items.map((row: any) => row.topic.id), [tail.id]);
   assert.deepEqual(hit.ancestors.map((row: any) => row.topic.id), [root.id]);
+  assert.deepEqual(hit.pages[0].items[0].topic.tags, ['Scope']);
+  assert.deepEqual((await request({ view: 'search', q: 'scope' })).pages[0].items, []);
+  const byTitle = await request({ view: 'search', q: '  wOrKsPaCe cHiLd  ' });
+  assert.equal(byTitle.pages[0].items.length, 80);
+  const more = await request({ view: 'search', q: 'workspace child', cursor: byTitle.pages[0].next });
+  assert.equal(more.pages[0].items.length, 3);
   const lookup = await request({ view: 'lookup', ids: [tail.id] });
   assert.deepEqual(lookup.items.map((row: any) => row.topic.id), [root.id, tail.id]);
   await t.close();

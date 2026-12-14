@@ -27,7 +27,7 @@ PDL_COMPONENTS.messageExcerpt = function (quote) {
 PDL_COMPONENTS.floorSummary = function (summary) {
   const t = summary.toggle;
   const button = t ? '<button type="button" class="hl-floor-summary"' + actAttrs(t.act, t.args) +
-    (t.open === undefined ? '' : ' aria-expanded="' + t.open + '"') + '>' +
+    (t.open === undefined ? '' : ' aria-expanded="' + t.open + '"') + (t.anchor ? ' data-anchor="' + h(t.anchor) + '"' : '') + '>' +
     icon(t.open ? 'collapse' : 'expand', 14) + '<span>' + h(t.text) + '</span></button>' : '';
   return summary.text ? '<div class="hl-deleted-floor"><span>' + h(summary.text) + '</span>' + button + '</div>' : button;
 };

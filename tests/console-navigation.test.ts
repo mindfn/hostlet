@@ -1861,6 +1861,34 @@ test('a progressive stream keeps its already drawn rows when view definitions ch
   assert.match(result.first, />after:existing-0</);
 });
 
+test('opening earlier replies above keeps the message below in place', () => {
+  const { run } = consoleNav();
+  const pin = (declared: boolean) => JSON.parse(run(`(() => {
+    globalThis.CSS = { escape: String };
+    let scrollTop = -400, inserted = 0;
+    const scroll = { isConnected: true, parentElement: null, dataset: { stream: 'chat' }, hasAttribute: name => name === 'data-stream', closest: () => null, classList: { contains: () => false },
+      get scrollTop() { return scrollTop; }, set scrollTop(v) { scrollTop = v; },
+      getBoundingClientRect: () => ({ top: 100, bottom: 700 }), contains: () => true };
+    const unit = (mid, top) => ({ dataset: { mid }, isConnected: true, parentElement: scroll, nextElementSibling: null,
+      matches: () => true, querySelector: () => null, getBoundingClientRect: () => ({ top: top(), bottom: top() + 80, height: 80 }) });
+    const omit = unit('floor:omit:m1:0', () => 200 - scrollTop - 400);
+    const below = unit('msg_b', () => 300 - scrollTop - 400 + inserted);
+    omit.nextElementSibling = below;
+    scroll.querySelectorAll = sel => sel.includes('floor:omit') ? [omit] : [below];
+    const button = { dataset: ${declared ? "{ anchor: 'next' }" : '{}'},
+      closest: sel => sel === '[data-anchor]' ? (${declared} ? button : null) : sel === '.scroll' ? scroll : omit };
+    anchorPin(button);
+    const first = ANCHOR.get(scroll).refs[0].id;
+    inserted = 240;   // the revealed replies push what follows them down
+    anchorKeep(scroll);
+    return JSON.stringify({ first, drift: below.getBoundingClientRect().top - 300 });
+  })()`) as string);
+  const kept = pin(true);
+  assert.equal(kept.first, 'm:chat|msg_b', 'the unit after the toggle is the anchor');
+  assert.equal(kept.drift, 0, 'the message being read does not move');
+  assert.equal(pin(false).first, 'm:chat|floor:omit:m1:0', 'other toggles keep themselves in place');
+});
+
 test('a long message covering the viewport keeps its reading position as output below grows', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
@@ -2305,6 +2333,25 @@ function topicNav(prefs = new Map<string, string>()) {
   return { ...nav, value: (source: string) => JSON.parse(nav.run('JSON.stringify(' + source + ')')) };
 }
 
+test('sidebar search sends a normalized title query and clears on whitespace', async () => {
+  const nav = topicNav();
+  nav.run(`
+    const queries = [];
+    hlFetch = async (_method, _path, body) => {
+      queries.push(body);
+      return { treeVersion: HL_NAV.treeVersion, ancestors: [], pages: [{ items: [], next: null }] };
+    };
+    render = () => {};
+    INPUTS.hlTopicQ({ target: { value: '  NeEdLe  ' } });
+  `);
+  await nav.run('new Promise(resolve => setTimeout(resolve, 150))');
+  assert.deepEqual(nav.value('queries'), [{ view: 'search', q: 'needle' }]);
+  assert.equal(nav.run('VM.hlNav().noHits'), true);
+  nav.run("INPUTS.hlTopicQ({ target: { value: '   ' } })");
+  assert.equal(nav.run('VM.hlNavTop().filtering'), false);
+  assert.equal(nav.run('HL_NAV.search'), null);
+});
+
 test('pins are sorted within their siblings while search and the archive are ordered by activity', () => {
   const nav = topicNav();
   nav.run(`
@@ -2330,7 +2377,7 @@ test('pins are sorted within their siblings while search and the archive are ord
   assert.equal(nav.run('["", "parent", "other", "__archived__"].flatMap(branchRows).filter(n => n.id === "oldPin").length'), 1);
   assert.equal(pdl.views['nav.topics'].blocks.some((b: { id?: string }) => b.id === 'hl-topics-pinned'), false);
 
-  nav.run("HU.topicQ = '决策'; HU.topicTag = '设计'; seedSearch(['newArchive', 'first', 'oldPin', 'oldArchive']);");
+  nav.run("HU.topicQ = '决策'; seedSearch(['newArchive', 'first', 'oldPin', 'oldArchive']);");
   assert.deepEqual(nav.value('VM.hlNav().hits[0].items.map(n => [n.id, n.sub, n.pinned, n.archived])'), [
     ['newArchive', '另一项目', false, true], ['first', '项目', false, false],
     ['oldPin', '项目', true, false], ['oldArchive', '项目', false, true],
@@ -2345,7 +2392,7 @@ test('pins are sorted within their siblings while search and the archive are ord
       return Promise.resolve({});
     };
     A.hlPin({ id: 'oldPin' });
-    HU.topicQ = HU.topicTag = '';
+    HU.topicQ = '';
   `);
   assert.deepEqual(nav.value('patches'), [['PATCH', '/api/topics/oldPin', { pinned: false }]]);
   assert.deepEqual(nav.value('treeOrder("parent")'), ['newPin', 'first', 'oldPin']);
@@ -2384,9 +2431,9 @@ test('the tree toolbar keeps folding and locating in one menu, hidden while filt
     /role="menuitemcheckbox" aria-checked="true"[\s\S]*role="menuitemcheckbox" aria-checked="false"/,
   );
 
-  nav.run("HL.topic = addTopic('inside'); HU.topicQ = '找不到它'; HU.topicTag = '设计'");
+  nav.run("HL.topic = addTopic('inside'); HU.topicQ = '找不到它'");
   assert.doesNotMatch(nav.run('topicToolbar()') as string, /data-i="more"/);
-  nav.run("HU.topicQ = ''; HU.topicTag = ''; go('system')");
+  nav.run("HU.topicQ = ''; go('system')");
   assert.equal(nav.run('VM.hlNavTop().locateDisabled'), true);
   assert.match(nav.run('topicToolbar()') as string, /data-i="more"/);
 });
@@ -2438,11 +2485,11 @@ test('following a different topic defaults on via host settings, waits for its t
   assert.deepEqual(nav.value('jumped'), ['leaf', 'msg_here']);
   assert.equal(nav.run('sidebar.scrollTop'), 0);
 
-  nav.run("HU.topicQ = '别的标题'; HU.topicTag = '设计'");
+  nav.run("HU.topicQ = '别的标题'");
   await nav.run('A.hlTopic({ id: "start" })');
-  assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', '设计', null, 0]);
+  assert.deepEqual(nav.value('[HU.topicQ, HL_NAV_LOCATE, sidebar.scrollTop]'), ['别的标题', null, 0]);
 
-  nav.run("HU.topicQ = ''; HU.topicTag = ''; setFollow(false); sidebar.scrollTop = 0; A.hlAttentionGo({ a: 'chat-leaf' })");
+  nav.run("HU.topicQ = ''; setFollow(false); sidebar.scrollTop = 0; A.hlAttentionGo({ a: 'chat-leaf' })");
   await nav.run('HL_TOPIC_OPEN.promise');
   assert.equal(nav.run('location.hash'), '#chat-leaf');
   assert.equal(nav.run('HL_NAV_LOCATE'), null);
@@ -2475,9 +2522,9 @@ test('bulk folding leaves other views alone and locating reveals the current top
   assert.deepEqual(nav.value('opened()'), ['parent', 'quietRoot', 'root']);
   nav.run("hlTopicFolds().__archived__ = true; A.hlTopicFoldAll({ v: 'expand' }); hlNavFollow()");
   assert.deepEqual(nav.value('opened()'), ['__archived__', 'parent', 'quietRoot', 'root']);
-  nav.run("HU.topicTag = '设计'; A.hlTopicFoldAll({ v: 'collapse' })");
+  nav.run("HU.topicQ = '设计'; A.hlTopicFoldAll({ v: 'collapse' })");
   assert.deepEqual(nav.value('opened()'), ['__archived__', 'parent', 'quietRoot', 'root']);
-  nav.run("HU.topicTag = ''; A.hlTopicFoldAll({ v: 'collapse' })");
+  nav.run("HU.topicQ = ''; A.hlTopicFoldAll({ v: 'collapse' })");
   assert.deepEqual(nav.value('opened()'), []);
   assert.equal(nav.run('S.folds["tree:elsewhere"].keep'), true);
 
@@ -2490,12 +2537,12 @@ test('bulk folding leaves other views alone and locating reveals the current top
     render = keep => RENDER_AFTER.forEach(fn => fn(keep));
     HL.topic = { id: 'leaf', text: '草稿', addressMid: 'msg_here' };
     navHash();
-    HU.topicQ = '别的标题'; HU.topicTag = '设计'; HU.pop = { kind: 'tags' };
+    HU.topicQ = '别的标题';
     A.hlTopicLocate();
   `);
   await nav.run('Promise.resolve()');
   assert.deepEqual(nav.value('opened()'), ['parent', 'root']);
-  assert.deepEqual(nav.value('[HU.topicQ, HU.topicTag, HU.pop]'), ['', '', null]);
+  assert.equal(nav.run('HU.topicQ'), '');
   assert.equal(nav.run('sidebar.scrollTop'), 185);
   assert.match(nav.run('sidebarSelectors[0]'), /data-id="leaf"/);
   assert.equal(nav.run('location.hash'), '#chat-leaf/msg_here');
@@ -9644,6 +9691,7 @@ test('a floor folds from three replies by default, keeps two, and always shows w
   assert.deepEqual(mids(), ['m1', 'r1', 'r2'], 'a floor with only two replies stays open');
   nav.run('HL.topic.messages = floorMessages.slice(0, 4); hlStreamMarkDirty()');
   assert.deepEqual(mids(), ['m1', 'floor:omit:m1:0', 'r2', 'r3'], 'a floor with three replies keeps the latest two');
+  assert.equal(nav.run("VM.hlStream().items.find(i => i.mid === 'floor:omit:m1:0').floorSummary.toggle.anchor"), 'next', 'opening omitted replies keeps the next message in place');
   nav.run(`
     HLP.config = { groups: [{ scope: 'settings', fields: [
       { key: 'chat.floorFoldAt', value: 1 },
@@ -16824,6 +16872,8 @@ test('mobile composer textarea disables contact autofill and lightbox supports t
   assert.doesNotMatch(streamCss, /@media \(max-width: 640px\)[\s\S]*display:\s*contents/);
   assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*border-radius:\s*var\(--r-xl\)\s+var\(--r-xl\)\s+0\s+0;/);
   assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*\.main-col:has\(\.composer\)/);
+  assert.match(streamCss, /@media \(max-width: 640px\)[\s\S]*padding:\s*var\(--sp-xs\)\s+var\(--sp-m\)\s+max\(var\(--sp-s\),\s*var\(--safe-bottom,\s*env\(safe-area-inset-bottom,\s*0px\)\)\);/);
+  assert.doesNotMatch(streamCss, /calc\(var\(--sp-s\)\s*\+\s*var\(--safe-bottom/);
 });
 
 test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, tap blurs composer, and placeholder avoids iOS contact autofill words', () => {
@@ -16910,15 +16960,17 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
   assert.equal(snav.run('_blursBeforeTap'), 0, 'link tap and scroll drag do not blur');
   assert.equal(snav.run('_blursAfterTap'), 1, 'clean tap on stream blurs active composer');
 
-  // Behavioral check on web.js: tracks baseline height so --safe-bottom becomes 0px even when iOS standalone PWA shrinks window.innerHeight alongside visualViewport.height, and resets on orientation change.
+  // Behavioral check on web.js: tracks baseline height for iOS standalone PWA keyboards, clears --safe-bottom for focused accessory bars without false-triggering on Safari address bar resizes, skips redundant root style writes, and resets on orientation change.
   const wnav = consoleNav(true);
   wnav.run(`
     const _vpListeners = {}, _winListeners = {};
     const _props = new Map();
+    let _writes = 0;
+    document.activeElement = null;
     document.documentElement = {
       style: {
-        setProperty(k, v) { _props.set(k, v); },
-        removeProperty(k) { _props.delete(k); },
+        setProperty(k, v) { _writes++; _props.set(k, v); },
+        removeProperty(k) { _writes++; _props.delete(k); },
       },
     };
     window.matchMedia = q => ({ matches: q === '(pointer: coarse)' });
@@ -16930,13 +16982,24 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
     };
     globalThis.PLATFORM = {};
     platformProvide = () => {};
-    var _vp = window.visualViewport, _vpL = _vpListeners, _cssProps = _props;
+    var _vp = window.visualViewport, _vpL = _vpListeners, _winL = _winListeners, _cssProps = _props;
+    var _getWrites = () => _writes;
   `);
   wnav.load('pdl/platform/web.js');
   assert.equal(wnav.run("_cssProps.get('--visual-height')"), '852px');
   assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
-  // Standalone PWA keyboard open: both innerHeight and visualViewport.height shrink together.
-  wnav.run("window.innerHeight = 460; _vp.height = 460; _vpL.resize.forEach(fn => fn());");
+  const writesAfterInit = wnav.run('_getWrites()');
+  // Identical geometry events do not rewrite :root inline styles.
+  wnav.run("_vpL.resize.forEach(fn => fn()); _winL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run('_getWrites()'), writesAfterInit, 'skips redundant style writes');
+  // Safari address bar expanding (~80px) without an editable focus does not drop safe-bottom.
+  wnav.run("window.innerHeight = 772; _vp.height = 772; _vpL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false, 'address bar shrink without input focus preserves safe-bottom');
+  // Focused textarea with 68px accessory bar (e.g. hardware keyboard) clears safe-bottom.
+  wnav.run("document.activeElement = { tagName: 'TEXTAREA' }; window.innerHeight = 784; _vp.height = 784; _vpL.resize.forEach(fn => fn());");
+  assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '0px', 'focused editable clears safe-bottom on accessory bar');
+  // Standalone PWA full software keyboard: both innerHeight and visualViewport.height shrink together (>120px).
+  wnav.run("document.activeElement = null; window.innerHeight = 460; _vp.height = 460; _vpL.resize.forEach(fn => fn());");
   assert.equal(wnav.run("_cssProps.get('--visual-height')"), '460px');
   assert.equal(wnav.run("_cssProps.get('--safe-bottom')"), '0px');
   // Keyboard closes: restores env(safe-area-inset-bottom).
