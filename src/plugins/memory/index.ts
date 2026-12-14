@@ -454,7 +454,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       function register<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
         ctx.effect(tools.register('hostlet', { name, description, input, plugin: 'memory', run }));
       }
-      register('memory_search', '查找消息、资料和笔记。可只传 author 或 topicId 浏览最近记录。scope=topic/subtree 未指定 topicId 时从当前主题起查；用 memory_get 读全文。',
+      register('memory_search', '查找消息、资料和笔记。遇到涉及「最近」「之前」「别的主题」的设计或经验问题，先用 scope=all 搜一次。可只传 author 或 topicId 浏览最近记录。scope=topic/subtree 未指定 topicId 时从当前主题起查；用 memory_get 读全文。',
         object({ query: string, ...searchFields, kinds: { type: 'array', items: { type: 'string', enum: [...MEMORY_KINDS] } } }),
         async ({ query = '', ...opts }: MemorySearchOpts & { query?: string }, caller) => {
           const topicId = opts.topicId ?? (opts.scope === 'topic' || opts.scope === 'subtree' ? caller.topicId : undefined);

@@ -5,7 +5,7 @@ const stopwords = new Set((
   'a an and are as at be by for from how i in is it me of on or that the this to was were what with you ' +
   '的 了 与 和 及 在 把 为 是 有 用 请 我 你 它 这 那 这个 那个 什么 怎么 如何 是否 可以'
 ).split(' '));
-const identifiers = /[\w.-]+\/[^\s/\x60<>"#?[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
+const identifiers = /(?:[\w.-]+\/)+[^\s/\x60<>"#?[\]()]+\.(?:md|txt)(?![\p{L}\p{N}_.-])|[a-z0-9]+(?:[._-][a-z0-9]+)+/giu;
 
 function words(text: string): string[] {
   const result: string[] = [];
@@ -29,6 +29,14 @@ export function tokenize(text: string, expandIdentifiers = false): string[] {
     start = match.index + match[0].length;
   }
   return tokens.concat(words(text.slice(start)), aliases);
+}
+
+export function isStrongToken(token: string): boolean {
+  if (/^(?:F|ADR|LL|KD|TD|AC|HW)-?\d+[a-zA-Z]?$/i.test(token)) return true;
+  if (/^(?:top|msg|plan|note)_[\w-]+$/i.test(token)) return true;
+  if (/^Phase[A-Z]$/i.test(token)) return true;
+  if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(token)) return true;
+  return token.length >= 4;
 }
 
 export function entitiesOf(doc: MemoryDoc): string[] {
