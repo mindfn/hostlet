@@ -14199,6 +14199,7 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
   assert.ok(pdl.nodes['chat.node/peer'].body.some((b: { key?: string; type?: string }) => b.type === 'box' && b.key === 'chat.msg.body'));
   assert.ok(pdl.nodes['chat.node/typing'].body.some((b: { key?: string; type?: string }) => b.type === 'box' && b.key === 'chat.msg.body'));
 
+  assert.match(read('pdl/library/css/controls.css'), /\.list-next:empty\s*\{\s*display:\s*none;\s*\}/, 'an empty load-more anchor takes no row');
   const composerCss = read('pdl/library/css/composer-top.css');
   assert.match(composerCss, /\.lanes:not\(:has\([^\n]*\.vw-view:not\(:empty\)[^\n]*\)\)\s*\{\s*display:\s*none;\s*\}/);
 

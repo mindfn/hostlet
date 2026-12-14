@@ -454,6 +454,7 @@ test('long lists load 20 more rows from one tail row, across groups, reset on a 
     const all = draw();
     assert.deepEqual(names(all), range(0, 45));
     assert.doesNotMatch(all, /data-list-next/);
+    assert.equal(run(`listNextTail('k', { enabled: false, busy: false })`), '<div class="list-next" data-list-next="k" data-island="list-next:k"></div>', 'a finished cursor leaves an empty anchor');
     assert.deepEqual(names(draw('new')), range(0, 20), 'a new filter starts from the first 20 rows again');
     run(`S.folds['row:' + ${JSON.stringify(list)}] = 'p43'`);
     assert.deepEqual(names(draw('new')), range(0, 45), 'the open row is always drawn');

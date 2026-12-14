@@ -145,6 +145,7 @@ button.avatar { border: 0; padding: 0; cursor: pointer; }
 .menu button:has(.menu-sub) { height: auto; min-height: var(--ctl-m); padding-block: var(--sp-xs); }   /* 带第二行说明的项（下拉选项的 sub）：两行，说明是次要文字 */
 .menu-t { display: flex; flex-direction: column; min-width: 0; }
 .lr-list > .list-next { grid-column: 1 / -1; }
+.list-next:empty { display: none; }   /* 没有下一页也没在读：不占行（节点留着做局部刷新的锚） */
 .list-next { display: flex; justify-content: center; align-items: center; min-height: var(--row-h-sm, var(--ctl-m)); color: var(--fg-muted); }   /* 列表的加载更多尾行：居中一行字，读的时候是加载中 */
 .list-pagination { display: flex; justify-content: center; align-items: center; gap: var(--sp-s); }
 .trow-draft { color: var(--accent-fg); }   /* 对话行的“草稿”：和时间同一格，主题色 */
