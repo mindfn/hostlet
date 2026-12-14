@@ -8401,7 +8401,6 @@
     },
     "acts": {
      "slot": "chat.msg",
-     "when": "@actx",
      "ctx": "@actx"
     },
     "delivery": "@delivery",

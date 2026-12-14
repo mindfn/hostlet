@@ -120,8 +120,8 @@ test('Claude settles on the real result after a resumed session\'s empty notific
     const quietTopic = t.topics.create({ title: 'Claude notification only' }).id;
     const quiet = member(t, 'Quiet', 'claude', command('claude', 'notification-only'));
     const empty = await say(t, quietTopic, quiet);
-    assert.equal(empty.status, 'failed');
-    assert.match(empty.error ?? '', /没有产出任何内容/, 'an empty turn is still reported as one that produced nothing');
+    assert.equal(empty.status, 'completed');
+    assert.equal(t.messages.get(empty.replyId)?.content, '');
 
     // A message boundary alone (id with no text) is not an answer, so the replayed frame is still held.
     const namedTopic = t.topics.create({ title: 'Claude empty message' }).id;
@@ -144,8 +144,8 @@ test('Claude settles on the real result after a resumed session\'s empty notific
     const silentTopic = t.topics.create({ title: 'Claude silent answer' }).id;
     const silent = member(t, 'Silent', 'claude', command('claude', 'notification-empty-answer'));
     const silentTurn = await say(t, silentTopic, silent);
-    assert.equal(silentTurn.status, 'failed');
-    assert.match(silentTurn.error ?? '', /没有产出任何内容/);
+    assert.equal(silentTurn.status, 'completed');
+    assert.equal(t.messages.get(silentTurn.replyId)?.content, '');
     assert.deepEqual(silentTurn.usage && { inputTokens: silentTurn.usage.inputTokens, outputTokens: silentTurn.usage.outputTokens },
       { inputTokens: 24, outputTokens: 6 });
   } finally {

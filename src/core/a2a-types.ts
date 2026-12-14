@@ -105,8 +105,6 @@ export interface TurnRecord {
   /** The previous host stopped this attempt before settlement. */
   interrupted?: true;
   followUpOf?: string;
-  /** Read-only projection when the reply has no channel position of its own. */
-  reply?: Message;
   /** Compact summary populated by summary reads without loading disk traces. */
   preview?: TurnPreview;
   /** What this attempt produced, independent of the reply's accumulated content. */
@@ -259,8 +257,6 @@ export interface A2A extends HandoffConsumer {
   reviseReply(topicId: string, memberId: string, turnId: string, revise: (parts: readonly Part[]) => Part[]): Message | undefined;
   turns(topicId: string, opts?: number | TurnFilters): TurnRecord[];
   withReplyModels<T extends Message>(messages: T[]): (T & { model?: string; modelMismatch?: string })[];
-  /** Unpositioned read receipts travel with their visible source, outside the channel sequence. */
-  withReadReceipts<T extends Message>(messages: T[], viewerId: string): (T & { receipts?: Message[] })[];
   /** Hydrate a single visible message with full execution parts loaded on demand from turn traces. */
   withReplyDetail(message: Message): Message;
   /**

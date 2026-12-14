@@ -14,7 +14,7 @@ import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInp
 import { errorText, log, newId } from './util.ts';
 import type { A2A, LiveTurn, OpenTurnOptions, PreparedInput, Row, RunningTurn, SavedTurnMeta, TextMessage, TurnKernelHooks, TurnRecord, TurnSummary, TurnTrace } from './a2a-types.ts';
 import {
-  NO_REPLY, configuredModel, deferred, floorOf, independent, pairKey, priorReply,
+  NO_REPLY, configuredModel, deferred, independent, pairKey, priorReply,
   processMessages, replyVisibility, revisedReply, stopReason, textMessage, validRetryAt,
 } from './a2a-types.ts';
 
@@ -63,7 +63,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       started_at INTEGER NOT NULL, ended_at INTEGER, dispatched_at INTEGER, session_id TEXT, model TEXT, trace TEXT
     );
     CREATE INDEX IF NOT EXISTS a2a_turns_topic ON a2a_turns (topic_id, started_at);
-    CREATE INDEX IF NOT EXISTS a2a_turns_read_source ON a2a_turns (topic_id, json_extract(trace, '$.read[0]')) WHERE status = 'completed';
     CREATE INDEX IF NOT EXISTS a2a_turns_ended ON a2a_turns (ended_at) WHERE ended_at IS NOT NULL;
     ${turnClientsSchema}
   `);
@@ -127,11 +126,11 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     ORDER BY started_at DESC, rowid DESC LIMIT 1`);
   const modelOfTurn = db.prepare(`SELECT COALESCE(model, json_extract(usage, '$.model')) AS model FROM a2a_turns WHERE id = ?`);
   const readMeta = (row: Row): SavedTurnMeta => {
-    const parsed = JSON.parse((row.trace as string | null) ?? '{}') as Partial<SavedTurnMeta>;
+    const parsed = JSON.parse(row.trace as string) as SavedTurnMeta;
     return {
-      read: parsed.read ?? [],
-      delivered: parsed.delivered ?? [],
-      deferred: parsed.deferred ?? [],
+      read: parsed.read,
+      delivered: parsed.delivered,
+      deferred: parsed.deferred,
       replies: parsed.replies,
       ...(parsed.preview ? { preview: parsed.preview } : {}),
       ...(parsed.failure ? { failure: parsed.failure } : {}),
@@ -169,45 +168,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       if (!row || row.reply_id !== message.id || typeof row.model !== 'string' || !row.model) return message;
       return { ...message, model: row.model, ...(row.model_mismatch ? { modelMismatch: row.model_mismatch as string } : {}) };
     });
-  };
-  // A completed read can have a trace without a position in the channel. Attach it to exactly one
-  // visible input so that page cursors and counts still describe only stored messages.
-  const readsOf = db.prepare(`
-    SELECT id, member_id, reply_id, ended_at, trace FROM a2a_turns
-    WHERE topic_id = ? AND status = 'completed' AND json_extract(trace, '$.read[0]') IN (SELECT value FROM json_each(?))
-    ORDER BY ended_at, rowid
-  `);
-  const canReadTrace = (trace: Pick<TurnTrace, 'read' | 'delivered'>, viewerId: string) =>
-    [...new Set([...trace.read, ...trace.delivered])].every((id) => {
-      const routing = messages.storedRouting(id);
-      return routing && visibleTo(routing.visibility, viewerId);
-    });
-  const readReceipt = (row: Row, meta: SavedTurnMeta, source: Message): Message => {
-    const thread = floorOf(source) ?? null;
-    return {
-      id: row.reply_id as string, topicId: source.topicId, seq: null,
-      from: { kind: 'member', id: row.member_id as string }, to: [],
-      visibility: source.visibility, read: meta.read, thread, replyTo: thread ? source.id : null,
-      content: '', attachments: [], parts: [], steps: meta.preview?.steps, status: 'completed',
-      turnId: row.id as string, retryOf: null, note: null, createdAt: row.ended_at as number,
-    };
-  };
-  const withReadReceipts: A2A['withReadReceipts'] = (items, viewerId) => {
-    if (!items.length) return items;
-    const topicId = items[0]!.topicId;
-    const sources = new Map(items.map((m) => [m.id, m]));
-    const bySource = new Map<string, Message[]>();
-    for (const row of readsOf.iterate(topicId, JSON.stringify([...sources.keys()])) as Iterable<Row>) {
-      const id = row.reply_id as string;
-      if (messages.storedRouting(id)) continue; // includes tombstones and replies outside this page
-      const meta = readMeta(row);
-      const source = sources.get(meta.read[0]!)!;
-      if (!canReadTrace(meta, viewerId)) continue;
-      const receipts = bySource.get(source.id) ?? [];
-      receipts.push(readReceipt(row, meta, source));
-      bySource.set(source.id, receipts);
-    }
-    return bySource.size ? items.map((m) => bySource.has(m.id) ? { ...m, receipts: bySource.get(m.id) } : m) : items;
   };
   const sameDialoguePart = (a: Part, b: Part): boolean => {
     if (a.type !== b.type) return false;
@@ -304,8 +264,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const live = row.status === 'running' ? running.get(key(row.topic_id as string, row.member_id as string)) : undefined;
     const effectiveParts = live?.turnId === row.id ? publishedParts(live) : parts;
     const trace: TurnTrace = { parts: effectiveParts, read: meta.read, delivered: meta.delivered, deferred: meta.deferred, ...(meta.replies && { replies: meta.replies }) };
-    const source = row.status === 'completed' && meta.read[0] && !messages.storedRouting(row.reply_id as string)
-      ? messages.stored(meta.read[0]) : undefined;
     const preview = !compact ? undefined : live?.turnId === row.id
       ? { content: textOf(effectiveParts).slice(0, 120), steps: stepSummary(effectiveParts) }
       : meta.preview ?? { content: '', steps: { count: 0, tools: 0, failed: 0 } };
@@ -325,7 +283,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       depth: row.depth as number,
       dispatchedAt: row.dispatched_at as number | null,
       ...(preview ? { preview } : {}),
-      ...(source ? { reply: readReceipt(row, meta, source) } : {}),
       trace,
     };
   };
@@ -520,11 +477,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     // A positioned reply and a reply with a durable card both keep their address.
     const durable = quiet && (previous || live[revisedReply]);
     const target = quiet && !durable && postedId ? messages.stored(postedId) : undefined;
-    const empty = quiet && !durable && !postedId && !controlled && !spoken.some((part) => part.type !== 'thinking');
-    if (empty) {
-      outcome = 'failed';
-      error = '客户端这一轮没有产出任何内容';
-    }
     const expected = live[configuredModel];
     const modelMismatch = expected && live.model && live.model !== expected ? expected : undefined;
     const closeTurn = (replyId: string, trace: TurnTrace) => {
@@ -912,8 +864,6 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     whenIdle,
     reconcileInterrupted,
     withReplyModels,
-    withReadReceipts,
-    canReadTrace,
     withReplyDetail,
     async appendNote({ topicId, memberId, turnId }: { topicId: string; memberId: string; turnId: string }, text: string) {
       const live = running.get(key(topicId, memberId));

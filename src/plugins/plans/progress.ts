@@ -1,4 +1,4 @@
-import { address, isReadReceipt, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import { address, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Ctx, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
 import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
@@ -186,16 +186,13 @@ export function latestWork(
       if (assignee) break;   // A member has one turn at a time in this topic.
       continue;
     }
-    const stored = getMessage(turn.replyId);
-    const detail = !stored || turn.status === 'failed' ? a2a.turns(topicId, { turnId: turn.id, summary: true })[0] : undefined;
-    const reply = stored ?? detail?.reply;
+    const reply = getMessage(turn.replyId);
     if (!reply) continue;
-    if (!stored && (!reply.read.every(getMessage) || !detail?.trace?.delivered.every(getMessage))) continue;
     const read = reply.read;
     const independent = read.some((id) => id !== reminderId && related(id));
     if (reminderId && (reply.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
     // A failed flat answer has no settlement. Only its trigger identifies the failed reminder.
-    const failedReminder = turn.status === 'failed' && reminderId && detail?.trace?.delivered[0] === reminderId;
+    const failedReminder = turn.status === 'failed' && reminderId && a2a.turns(topicId, { turnId: turn.id, summary: true })[0]?.trace?.delivered[0] === reminderId;
     if (!failedReminder && !related(turn.replyId) && !independent && !related(reply.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
     if (turn.status === 'failed' && !history.get(turn.replyId)) continue;
     return { memberId, turn, reply };
@@ -447,7 +444,7 @@ export function planProgress(
         if (queued) return queued;
         return blocked('failure', turn.error ?? undefined);
       }
-      silent = !!anchor && isReadReceipt(found.reply) && found.reply.read.includes(anchor);
+      silent = !!anchor && !found.reply.content.trim() && found.reply.read.includes(anchor);
     }
     const last = Math.max(since, resumed, signals.lastWorkAt ?? 0);
     const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked?.turn, reminderId) : undefined;

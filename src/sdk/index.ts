@@ -64,7 +64,7 @@ export type { Condition, LeafCondition, PathSegment } from './condition.ts';
 
 export { fileMime, sandboxUserContent, SOCKET_HOST, LISTEN_KEY_HEADER } from '../core/entry.ts';
 export { findMentions } from '../core/mentions.ts';
-export { isReadReceipt, messageGist, relayBrief, visibleInTurn, visibleTo, withoutLeadingAttachments } from '../core/messages.ts';
+export { messageGist, relayBrief, visibleInTurn, visibleTo, withoutLeadingAttachments } from '../core/messages.ts';
 export { encodedPath } from '../core/resource.ts';
 export type { TurnSummary } from '../core/a2a.ts';
 export type { InstanceInfo } from '../core/instances.ts';

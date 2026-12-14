@@ -130,7 +130,6 @@ function hlUpdateMessage(t, m) {
   hlMarkDeletedRefs(m);
   if (at >= 0) {
     if (typeof hlPartAcceptUpdate === 'function' && !hlPartAcceptUpdate(t.messages[at], m)) return false;
-    if (t.messages[at].receipts && !m.receipts) m.receipts = t.messages[at].receipts;
     t.messages[at] = m;
   }
   else {

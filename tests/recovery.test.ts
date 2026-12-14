@@ -453,14 +453,14 @@ test('unclassified failures alert the inbox without probing and clear on retry, 
     return { call: calls[start]!, messageId: live.messageId, turnId: live.turnId };
   };
 
-  // 1. Empty reply turns into an unclassified failure -> inbox notice with jump + retry, no probe.
+  // 1. An explicit unclassified failure -> inbox notice with jump + retry, no probe.
   const emptyTurn = await startTurn(topic.id, ann);
-  emptyTurn.call.emit({ type: 'turn_end', turn: emptyTurn.turnId, outcome: 'completed' });
+  emptyTurn.call.emit({ type: 'turn_end', turn: emptyTurn.turnId, outcome: 'failed', error: 'client stopped' });
   const emptyCard = notice(t, failKey(emptyTurn.messageId));
   assert.ok(emptyCard);
   assert.deepEqual(emptyCard.from, { kind: 'member', id: ann.id });
   assert.equal(emptyCard.open, 'chat-' + topic.id + '/' + emptyTurn.messageId);
-  assert.match(emptyCard.text, /客户端这一轮没有产出任何内容/);
+  assert.match(emptyCard.text, /client stopped/);
   assert.equal(emptyCard.actions?.length, 1);
   assert.equal(emptyCard.actions![0]!.method, 'POST');
   assert.equal(emptyCard.actions![0]!.path, '/api/topics/' + encodeURIComponent(topic.id) + '/turns/' + encodeURIComponent(emptyTurn.messageId) + '/retry');

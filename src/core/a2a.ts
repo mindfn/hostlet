@@ -97,7 +97,6 @@ export const a2aPlugin: Plugin = {
       stop: (topicId, memberId, opts) => kernel.stop(topicId, memberId, opts),
       reviseReply: (topicId, memberId, turnId, revise) => kernel.reviseReply(topicId, memberId, turnId, revise),
       withReplyModels: kernel.withReplyModels,
-      withReadReceipts: kernel.withReadReceipts,
       withReplyDetail: kernel.withReplyDetail,
       turns: kernel.turns,
       checkNewTopicSend: delivery.checkNewTopicSend,
@@ -144,8 +143,7 @@ export const a2aPlugin: Plugin = {
     const visibleTurns = (turns: TurnRecord[], memberId: string, summary?: boolean) => turns
       .filter((turn) => {
         const reply = messages.storedRouting(turn.replyId);
-        if (reply) return visibleTo(reply.visibility, memberId);
-        return kernel.canReadTrace(turn.trace!, memberId);
+        return reply && visibleTo(reply.visibility, memberId);
       })
       .map((turn) => {
         if (summary) return turnPreview(turn);
@@ -207,9 +205,8 @@ export const a2aPlugin: Plugin = {
           unread: a2a.unread(id).filter(({ messageId }) => history.get(messageId)),
           queuedRetries: a2a.queuedRetries(topic.id, memberId),
           ...(from === undefined ? {} : {
-            messages: a2a.withReadReceipts(
-              a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode))), memberId,
-            ).map((message) => summary ? messagePreview(message) : message),
+            messages: a2a.withReplyModels(messagesOut(messages, history.range(topic.id, from, mode)))
+              .map((message) => summary ? messagePreview(message) : message),
             through: messages.lastSeq(topic.id),
             turns: visibleTurns(a2a.turns(topic.id, { summary }), memberId, summary),
           }),

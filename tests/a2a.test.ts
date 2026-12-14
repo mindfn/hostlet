@@ -1491,10 +1491,10 @@ test('the turn fails when its instance stops between starting and receiving inpu
   await t.close();
 });
 
-test('a completed turn with no text, no actions and no NO_REPLY is finalized as failed with a reason', async () => {
+test('a successful client completion with no text or actions stores an ordinary empty reply', async () => {
   const t = await testHost();
-  t.instances.registerAdapter('silent-bug', {
-    title: 'Silent Bug',
+  t.instances.registerAdapter('empty-completion', {
+    title: 'Empty completion',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),
     open: (ctx) => ({
@@ -1507,16 +1507,21 @@ test('a completed turn with no text, no actions and no NO_REPLY is finalized as 
       stop: async () => {},
     }),
   });
-  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'silent-bug' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'empty-completion' });
   const topic = t.topics.create({ title: 'empty completion' });
   t.say(topic.id, `${mention('ann')} hello`);
   await until(() => t.a2a.live(topic.id).length === 0, 'the empty turn to finish');
   const turn = t.a2a.turns(topic.id, { memberId: ann.id })[0]!;
   const reply = t.messages.page(topic.id).at(-1)!;
-  assert.equal(turn.status, 'failed');
-  assert.equal(reply.status, 'failed');
-  assert.equal(reply.terminal?.status, 'failed');
-  assert.equal(reply.terminal?.reason, '客户端这一轮没有产出任何内容');
+  assert.equal(turn.status, 'completed');
+  assert.equal(reply.status, 'completed');
+  assert.equal(reply.content, '');
+  assert.equal(reply.terminal, undefined);
+  assert.equal(reply.turnId, turn.id);
+  assert.deepEqual(reply.to, []);
+  assert.deepEqual(reply.read, [t.messages.page(topic.id)[0]!.id]);
+  assert.equal(t.a2a.unreadCount(topic.id, 'owner'), 0);
+  assert.deepEqual(t.inbox('owner'), []);
   await t.close();
 });
 

@@ -16411,36 +16411,27 @@ test('plans workbench paginates rows, lazy-loads detail on expand/edit, auto-exp
   assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__fetches)')), ['GET /api/plans?closed=true&summary=true']);
 });
 
-test('a historical read receipt is a regular read-only row beside the full notification in both views', () => {
+test('empty replies keep ordinary message actions, their address and a zero-step link in both views', () => {
   const { run } = messageNavigation();
   run(`
-    const receipt = { id: 'ack', topicId: 'top_here', seq: null, status: 'completed', from: { kind: 'member', id: 'helper' },
-      content: '', parts: [], to: [], read: ['notice'], createdAt: 33, turnId: 'turn-ack', steps: { count: 115 } };
     const notice = { id: 'notice', seq: 1, topicId: 'top_here', from: { kind: 'member', id: 'plugin:notify' },
-      content: 'PR #330 更新\\n第二行详情', to: ['helper'], parts: [], thread: null, threadable: false, createdAt: 10, receipts: [receipt] };
-    const later = { ...notice, id: 'later', seq: 2, receipts: [], content: '新消息' };
-    HL.topic = channel('top_here', [notice, later]);
+      content: 'PR #330 更新\\n第二行详情', to: ['helper'], parts: [], thread: null, threadable: false, createdAt: 10 };
+    const reply = { id: 'ack', topicId: 'top_here', seq: 2, status: 'completed', from: { kind: 'member', id: 'helper' },
+      content: '', parts: [], to: [], read: ['notice'], createdAt: 33, turnId: 'turn-ack' };
+    HL.topic = channel('top_here', [notice, reply]);
     const rows = () => VM.hlStream().items;
   `);
   for (const mode of ['floors', 'timeline']) {
     run(`HL.topic.chatView = '${mode}'; hlStreamMarkDirty();`);
-    assert.equal(run('rows().map(x => x.mid).join()'), 'notice,ack,later');
+    assert.equal(run('rows().map(x => x.mid).join()'), 'notice,ack');
     assert.match(run('rows()[0].segs[0].html'), /第二行详情/);
     assert.equal(run('rows()[1].kind'), 'peer');
-    assert.equal(run('rows()[1].actx'), null);
+    assert.equal(run('rows()[1].actx.mid'), 'ack');
     assert.equal(run('rows()[1].segs[0].status.text'), '已读，无回复');
-    assert.equal(run('rows()[1].steps'), '115 步');
+    assert.equal(run('rows()[1].steps'), '0 步');
     assert.equal(run('rows()[1].turnId'), 'turn-ack');
-    assert.equal(run("hlRunTurn(HL.topic, { id: 'turn-ack', replyId: 'ack', reply: receipt, status: 'completed' }).go"), 'chat-top_here/notice');
-    assert.equal(run('HL.topic.messages.length'), 2);
+    assert.equal(run("hlRunTurn(HL.topic, { id: 'turn-ack', replyId: 'ack', status: 'completed' }, reply).go"), 'chat-top_here/ack');
   }
-  run(`
-    receipt.steps.count = 0;
-    HL.topic.live.pending = { messageId: 'pending', turnId: 'turn-pending', memberId: 'helper', seq: 3, parts: [] };
-    hlStreamMarkDirty();
-  `);
-  assert.equal(run('rows().map(x => x.mid).join()'), 'notice,ack,later,pending');
-  assert.equal(run('rows()[1].steps'), '0 步');
 });
 
 test('chat stream and composer widen to 13 grid columns while preserving non-chat grid and ruler clearance', () => {

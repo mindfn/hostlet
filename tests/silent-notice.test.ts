@@ -5,7 +5,6 @@ import type { Message } from '../src/core/types.ts';
 import type { Events, Plugin } from '../src/runtime/runtime.ts';
 import { testHost, until } from './helpers.ts';
 
-type WireMessage = Message & { receipts?: Message[] };
 const owner = { kind: 'member', id: 'owner' } as const;
 
 async function getJson<T>(url: string): Promise<T> {
@@ -78,12 +77,12 @@ test('notifications keep their body and get one empty reply per reading turn, wi
     assert.equal(message?.steps?.tools, 1);
   }
   for (const rows of [
-    await getJson<WireMessage[]>(url + '/messages?summary=true'),
-    (await getJson<{ messages: WireMessage[] }>(url + '/state?from=1&summary=true')).messages,
+    await getJson<Message[]>(url + '/messages?summary=true'),
+    (await getJson<{ messages: Message[] }>(url + '/state?from=1&summary=true')).messages,
   ]) {
     assert.equal(rows.length, 3);
     assert.equal(rows[0]?.content, content);
-    assert.equal(rows[0]?.receipts, undefined);
+    assert.equal('receipts' in rows[0]!, false);
     assert.equal('silentHandled' in rows[0]!, false);
     assert.deepEqual(rows.slice(1).map((m) => m.content), ['', '']);
   }
@@ -93,50 +92,9 @@ test('notifications keep their body and get one empty reply per reading turn, wi
   assert.deepEqual(inbox(), []);
   assert.equal(t.messages.page(topicId).length, 3, 'markRead alone never creates a reply');
   t.messages.remove(ended[0]!.turn.replyId, owner.id);
-  const page = await getJson<WireMessage[]>(url + '/messages?limit=1&from=1');
-  assert.equal(page[0]?.receipts, undefined, 'neither a tombstone nor an off-page reply generates a second receipt');
-});
-
-test('unpositioned reads use the visible source page and the original trace without writing to history', async (ctx) => {
-  const t = await testHost();
-  ctx.after(() => t.close());
-  const topicId = t.topics.create({ title: 'historical reads' }).id;
-  const input = t.messages.publish({ topicId, from: owner, content: 'FYI' });
-  const privateInput = t.messages.publish({ topicId, from: owner, content: 'scoped', visibility: ['private'] });
-  const db = t.host.runtime.get('store').db;
-  const insert = db.prepare(`INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, started_at, ended_at, trace)
-    VALUES (?, ?, 'helper', 'completed', 'host', ?, 10, 20, ?)`);
-  for (const read of [[input.id], [input.id, privateInput.id]]) {
-    insert.run('turn_' + read.length, topicId, 'msg_' + read.length, JSON.stringify({
-      read, delivered: read, deferred: [], preview: { content: '', steps: { count: 115, tools: 85, failed: 0 } },
-    }));
-  }
-  const url = `${t.host.url}/api/topics/${topicId}`;
-  for (const rows of [
-    await getJson<WireMessage[]>(url + '/messages?view=floors&limit=1&summary=true'),
-    (await getJson<{ messages: WireMessage[] }>(url + '/state?from=1&summary=true')).messages,
-  ]) {
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0]?.receipts?.length, 1);
-    const receipt = rows[0]!.receipts![0]!;
-    assert.equal(receipt.content, '');
-    assert.equal(receipt.turnId, 'turn_1');
-    assert.equal(receipt.id, 'msg_1');
-    assert.equal(receipt.steps?.count, 115);
-    assert.equal(receipt.thread, input.id);
-    assert.deepEqual(receipt.read, [input.id]);
-    assert.equal(receipt.seq, null);
-  }
-  const turns = await getJson<{ reply?: Message }[]>(url + '/turns?summary=true');
-  assert.equal(turns.length, 1);
-  assert.equal(turns[0]?.reply?.read[0], input.id);
-  assert.equal(turns[0]?.reply?.id, 'msg_1');
-  assert.equal(t.messages.lastSeq(topicId), 2);
-  assert.equal(t.messages.stored('msg_1'), undefined);
-  insert.run('turn_unlinked', topicId, 'msg_unlinked', '{}');
-  const unlinked = t.a2a.turns(topicId, { turnId: 'turn_unlinked', summary: true })[0]!;
-  assert.equal(unlinked.reply, undefined, 'no receipt without a recorded input');
-  assert.deepEqual(unlinked.trace?.read, []);
+  const page = await getJson<Message[]>(url + '/messages?limit=1&from=1');
+  assert.deepEqual(page.map((row) => row.id), [source.id]);
+  assert.deepEqual(t.messages.page(topicId).map((m) => m.id), [source.id, ended[1]!.turn.replyId]);
 });
 
 test('a new session keeps the single background position and separates failed notices from silent receipts', async () => {
@@ -193,7 +151,7 @@ test('a new session keeps the single background position and separates failed no
     content: '!say NO_REPLY\n同时抄送机主的巡检通知',
   });
   await until(() => t.a2a.turns(topic.id).some((turn) => turn.endedAt != null && turn.trace?.read.includes(multiWithOwner.id)), 'multi notice silent turn');
-  const ownerView = await getJson<WireMessage[]>(`${t.host.url}/api/topics/${topic.id}/messages`);
+  const ownerView = await getJson<Message[]>(`${t.host.url}/api/topics/${topic.id}/messages`);
   assert.equal(ownerView.find((m) => m.id === multiWithOwner.id)?.content, multiWithOwner.content);
 
   // A failed operational input stays unsettled without becoming background.
