@@ -79,10 +79,13 @@ platformProvide({
   window: function () { /* 网页里没有窗口控制 */ }
 });
 
-/* Mobile keyboards shrink the visual viewport (and in iOS standalone PWA also innerHeight); track baseline height per orientation and avoid redundant root writes. */
+/* Mobile keyboards shrink the visual viewport (and in iOS standalone PWA also innerHeight); track baseline height per orientation, avoid redundant root writes, and reserve clearance when iOS shows a floating accessory bar without shrinking the viewport (e.g. external Bluetooth keyboard). */
 if (window.visualViewport) {
   const viewport = window.visualViewport;
+  const ACCESSORY_BAR_HEIGHT = '68px';
+  const ACCESSORY_DELAY_MS = 350;
   let baseWidth = 0, baseHeight = 0, lastH = '', lastT = '', lastB = '';
+  let accessoryTimer = 0, accessoryBar = false, wasShrunk = false;
   function setVar(style, name, value, prev) {
     if (value === prev) return prev;
     if (value) style.setProperty(name, value);
@@ -95,9 +98,20 @@ if (window.visualViewport) {
     const tag = el.tagName;
     return tag === 'TEXTAREA' || (tag === 'INPUT' && !/^(button|checkbox|file|hidden|image|radio|range|reset|submit)$/i.test(el.type || ''));
   }
+  function isAppleTouch() {
+    const nav = typeof navigator !== 'undefined' ? navigator : null;
+    const ua = (nav && nav.userAgent) || '';
+    return /iPhone|iPad|iPod/i.test(ua) || (/Macintosh/i.test(ua) && ((nav && nav.maxTouchPoints) || 0) > 1);
+  }
+  function clearAccessory() {
+    if (accessoryTimer) { clearTimeout(accessoryTimer); accessoryTimer = 0; }
+    accessoryBar = false;
+  }
   function fitViewport() {
     const style = document.documentElement.style;
     if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches) {
+      clearAccessory();
+      wasShrunk = false;
       baseWidth = baseHeight = 0;
       lastH = setVar(style, '--visual-height', '', lastH);
       lastT = setVar(style, '--visual-top', '', lastT);
@@ -110,11 +124,48 @@ if (window.visualViewport) {
     lastH = setVar(style, '--visual-height', viewport.height + 'px', lastH);
     lastT = setVar(style, '--visual-top', viewport.offsetTop + 'px', lastT);
     const shrink = baseHeight - viewport.height;
-    const keyboardOpen = shrink > 120 || (shrink > 40 && isEditable(document.activeElement));
-    lastB = setVar(style, '--safe-bottom', keyboardOpen ? '0px' : '', lastB);
+    const focused = isEditable(document.activeElement);
+    const viewportShrunk = shrink > 120 || (shrink > 40 && focused);
+    if (viewportShrunk) {
+      wasShrunk = true;
+      clearAccessory();
+      lastB = setVar(style, '--safe-bottom', '0px', lastB);
+    } else {
+      if (wasShrunk) {
+        wasShrunk = false;
+        if (focused) scheduleAccessory();
+      }
+      if (accessoryBar && focused) {
+        lastB = setVar(style, '--safe-bottom', ACCESSORY_BAR_HEIGHT, lastB);
+      } else {
+        accessoryBar = false;
+        lastB = setVar(style, '--safe-bottom', '', lastB);
+      }
+    }
+  }
+  function scheduleAccessory() {
+    clearAccessory();
+    if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches || !isAppleTouch()) return;
+    accessoryTimer = setTimeout(function () {
+      accessoryTimer = 0;
+      if (viewport.scale !== 1 || !window.matchMedia('(pointer: coarse)').matches) return;
+      if (isEditable(document.activeElement) && baseHeight - viewport.height <= 40) {
+        accessoryBar = true;
+        fitViewport();
+      }
+    }, ACCESSORY_DELAY_MS);
   }
   viewport.addEventListener('resize', fitViewport);
   viewport.addEventListener('scroll', fitViewport);
   window.addEventListener('resize', fitViewport);
+  if (document.addEventListener) {
+    document.addEventListener('focusin', function (e) {
+      if (isEditable(e && e.target)) scheduleAccessory();
+    });
+    document.addEventListener('focusout', function () {
+      clearAccessory();
+      fitViewport();
+    });
+  }
   fitViewport();
 }
