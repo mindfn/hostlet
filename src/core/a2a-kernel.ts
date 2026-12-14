@@ -8,7 +8,7 @@ import { OWNER_ID } from './members.ts';
 import { messagesOut, visibleTo, withDeletedRefs } from './messages.ts';
 import { addStepSummary, dialogueParts, foldEvent, isStepPart, stepSummary, textOf } from './parts.ts';
 import { turnClientsSchema } from './turn-clients.ts';
-import { readTurnTrace, writeTurnTrace } from './turn-traces.ts';
+import { appendTurnTrace, readTurnTrace, startTurnTrace, writeTurnTrace } from './turn-traces.ts';
 import { TurnFailureError } from './types.ts';
 import type { InstanceEvent, Message, Part, SessionRefresh, TurnFailure, TurnInput, Usage } from './types.ts';
 import { errorText, log, newId } from './util.ts';
@@ -144,6 +144,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     const topic = topics.get(topicId);
     if (topic) writeTurnTrace(topic.dir, turnId, parts);
   };
+  const appendTurnParts = (topicId: string, turnId: string, parts: readonly Part[]) => {
+    const topic = topics.get(topicId);
+    if (topic) appendTurnTrace(topic.dir, turnId, parts);
+  };
   const loadTurnParts = (topicId: string, turnId: string): Part[] | undefined => {
     const topic = topics.get(topicId);
     return topic ? readTurnTrace(topic.dir, turnId) : undefined;
@@ -232,6 +236,22 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
           authIndex = floor;
         }
       }
+      if (source.active) {
+        // Sampling a running attempt no longer checkpoints its dialogue into message.parts, so live parts are
+        // authoritative for this attempt; keep any already revised parts from message.parts and append newer live ones.
+        for (const part of attempt) {
+          if (isStepPart(part)) {
+            merged.push(part);
+            continue;
+          }
+          if (authIndex < authoritative.length && sameDialoguePart(authoritative[authIndex]!, part)) {
+            merged.push(authoritative[authIndex++]!);
+          } else {
+            merged.push(part);
+          }
+        }
+        continue;
+      }
       const aligned = alignDialogue(authoritative, authIndex, dialogueParts(attempt));
       if (aligned > authIndex) {
         merged.push(...authoritative.slice(authIndex, aligned));
@@ -315,11 +335,10 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
     live[priorReply] ? [...live[priorReply].parts, ...parts] : parts;
   // Save the accumulated public reply together with the raw output of this attempt.
   const checkpoint = (live: RunningTurn, parts = live.parts) => {
-    saveTurnParts(live.topicId, live.turnId, parts);
-    const publicParts = replyParts(live, dialogueParts(publishedParts(live, parts)));
+    appendTurnParts(live.topicId, live.turnId, parts);
     const publicSteps = addStepSummary(live[priorReply]?.steps, stepSummary(parts));
     store.tx(() => {
-      messages.checkpointReply(live.messageId, publicParts, publicSteps);
+      messages.checkpointReply(live.messageId, publicSteps);
       saveTrace.run(JSON.stringify(savedMetaOf(live, parts)), live.turnId);
     });
   };
@@ -424,6 +443,8 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       return attempt;
     });
     running.set(key(topicId, memberId), live);
+    const topic = topics.get(topicId);
+    if (topic) startTurnTrace(topic.dir, turnId);
     const event = { turn: withDeletedRefs(messages, [liveView(live)])[0]! };
     pushTurn(live, 'turn.started', event);
     ctx.runtime.emit('turn.started', event);
@@ -879,7 +900,7 @@ export const createTurnKernel = (ctx: Ctx, hooks: TurnKernelHooks) => {
       if (!live || live.turnId !== turnId) return;
       live.parts = revise(live.parts);
       live[revisedReply] = true;
-      saveTurnParts(live.topicId, live.turnId, live.parts);
+      appendTurnParts(live.topicId, live.turnId, live.parts);
       const snapshot = replyParts(live, dialogueParts(publishedParts(live)));
       const steps = addStepSummary(live[priorReply]?.steps, stepSummary(live.parts));
       return messages.revise(live.messageId, { content: textOf(snapshot), parts: snapshot, steps },

@@ -238,7 +238,9 @@ export const a2aPlugin: Plugin = {
           const live = new Map(a2a.live(id).map((item) => [item.turnId, item]));
           return turns.map((turn) => {
             const running = live.get(turn.id);
-            const reply = messages.stored(turn.replyId);
+            const stored = messages.stored(turn.replyId);
+            // A running reply's parts are only in the live turn and its trace until the turn settles.
+            const reply = stored && running?.turnId === turn.id ? kernel.withReplyDetail(stored) : stored;
             return { ...(summary ? turnPreview(turn, true) : turn), ...anchorOf(turn),
               ...(reply?.turnId === turn.id ? { reply: summary ? messagePreview(reply) : reply } : {}),
               ...(running ? { live: running } : {}) };
