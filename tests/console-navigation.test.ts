@@ -8687,6 +8687,7 @@ test('memory renders an independent engine by its capabilities and reruns a sear
         log: ['startup', 'latest log']
       },
     });
+    let searchOverride = null;
     render = () => {};
     const memory = mountMemory({
       shown: () => true, key: id => id, dialog: spec => { opened = spec; }, fail: error => { throw error; },
@@ -8714,6 +8715,7 @@ test('memory renders an independent engine by its capabilities and reruns a sear
           running = true;
         } else if (path === '/fixture/stop') running = false;
         else if (path.startsWith('/api/memory/search?')) {
+          if (searchOverride) return searchOverride;
           const mode = new URLSearchParams(path.split('?')[1]).get('mode');
           return {by: mode || engineStatus().modes[0].id, total: 0, hits: []};
         }
@@ -8770,6 +8772,11 @@ test('memory renders an independent engine by its capabilities and reruns a sear
   const filters = new URL(nav.run('calls.at(-1).path'), 'http://fixture').searchParams;
   assert.equal(filters.get('kinds'), 'note,file');
   assert.equal(filters.get('since'), '2025-01-01');
+  nav.run("searchOverride = { by: 'exact', degraded: 'busy', partial: true, total: 9, hits: [] }");
+  await nav.run('memory.actions.hlMemorySearch()');
+  assert.match(vm().by, /exact（已降级：并发检索较多，可稍后重试）.*至少 9 条/);
+  nav.run("S.lang = 'en'");
+  assert.match(vm().by, /exact \(fallback: busy, try again later\).*at least 9 found/);
 });
 
 test('returning to a new topic closes the workbench consistently without disabling it for the next topic', () => {

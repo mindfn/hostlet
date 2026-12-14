@@ -563,6 +563,8 @@ declare module '../runtime/runtime.ts' {
 export interface ToolCaller {
   topicId: string;
   member: Member;
+  /** Default source message ID of the caller's live turn (if called during a member turn). */
+  messageId?: string;
 }
 
 export interface ToolSource {
@@ -1014,6 +1016,8 @@ export interface MemorySearchMode {
   id: string;
   label: string;
   about?: string;
+  /** Mode-specific queries that have no literal exact-search equivalent (`true` for the whole mode, or specific tokens like `['*']`). */
+  noExactFallback?: true | readonly string[];
 }
 
 export interface MemoryEngineToggle {

@@ -1028,3 +1028,329 @@ test('legacy engines retain author and scope on exact fallback, queue pressure a
   }
   assert.equal((await memory.search('again')).by, 'remote');
 });
+
+test('default fts-tree engine exposes memory_fts_tree operations once active', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  await t.host.runtime.get('memory').search('');
+  const { groups, ops } = t.host.runtime.get('entry').ops();
+  assert.ok(groups.some(({ name }) => name === 'memory_fts_tree'));
+  assert.deepEqual(ops.filter(({ name }) => name.startsWith('memory_fts_tree.')).map(({ name }) => name), ['memory_fts_tree.inspect']);
+});
+
+test('ctx.on supports early unsubscribe with owner tracking and provider reload handles each event once', async (test) => {
+  let reads = 0;
+  let version = 1;
+  let calls = 0;
+  const sourcePlugin = (): Plugin => ({
+    name: 'custom-board',
+    start(ctx) {
+      const off = ctx.on('plans.changed', () => { calls++; });
+      off();
+      ctx.hook('memory.sources', () => ({
+        event: 'plans.changed' as const,
+        docs(topicId) {
+          reads++;
+          return [{ id: 'board', title: 'Board', text: `board_v${version}_token in ${topicId}`, updatedAt: version * 1000 }];
+        },
+      }));
+    },
+  });
+  const t = await testHost(undefined, [sourcePlugin()]);
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: 'Reload Board' });
+  await memory.search('board_v1_token');
+  assert.equal(calls, 0, 'early unsubscribed listener must not run');
+  const beforeReload = await memory.search('board_v1_token', { topicId: topic.id });
+  assert.equal(beforeReload.hits.length, 1);
+
+  await json(t, '/api/plugins/custom-board/reload', 'POST', {});
+  await memory.search('board_v1_token', { topicId: topic.id });
+  reads = 0;
+  version = 2;
+  t.host.runtime.emit('plans.changed', { topicIds: [topic.id] });
+  const afterReload = await memory.search('board_v2_token', { topicId: topic.id });
+  assert.equal(afterReload.hits.length, 1);
+  assert.equal(reads, 1, 'reloaded provider must refresh the topic only once per event');
+});
+
+test('resource.changed updates artifact content and works page without a turn while turn.ended catches direct writes', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const entry = t.host.runtime.get('entry');
+  const topic = t.topics.create({ title: 'No Turn Files' });
+  await memory.search('');
+
+  await entry.invoke('works.write', { id: topic.id, path: 'alpha.md', content: '# Alpha\nno_turn_alpha_token\n' }, {});
+  assert.equal((await memory.search('no_turn_alpha_token', { topicId: topic.id, kinds: ['file'] })).hits.length, 1);
+  assert.equal((await memory.search('alpha.md', { topicId: topic.id, kinds: ['page'] })).hits.length, 1);
+
+  await entry.invoke('files.rename', { id: topic.id, path: join(topic.dir, 'artifacts', 'alpha.md'), name: 'beta.md' }, {});
+  assert.equal((await memory.search('no_turn_alpha_token', { topicId: topic.id, kinds: ['file'] })).hits[0]?.id, `file:${topic.id}:artifacts/beta.md`);
+  assert.equal(await memory.get(`file:${topic.id}:artifacts/alpha.md`), undefined);
+  assert.equal((await memory.search('beta.md', { topicId: topic.id, kinds: ['page'] })).hits.length, 1);
+
+  await entry.invoke('files.remove', { id: topic.id, path: join(topic.dir, 'artifacts', 'beta.md') }, {});
+  assert.equal((await memory.search('no_turn_alpha_token', { topicId: topic.id, kinds: ['file'] })).hits.length, 0);
+  assert.equal((await memory.search('beta.md', { topicId: topic.id, kinds: ['page'] })).hits.length, 0);
+
+  // Direct disk write outside works/files is still reconciled on turn.ended.
+  writeFileSync(join(topic.dir, 'artifacts', 'direct.md'), '# Direct\ndirect_disk_fallback_token\n');
+  t.host.runtime.emit('turn.ended', {
+    turn: { id: 'turn_x', topicId: topic.id, memberId: 'mem_x', startedAt: Date.now(), endedAt: Date.now(), status: 'completed', content: '', parts: [], steps: [] } as never,
+  });
+  assert.equal((await memory.search('direct_disk_fallback_token', { topicId: topic.id, kinds: ['file'] })).hits.length, 1);
+});
+
+test('page ID conflicts and invalid or duplicate engine candidates are reported and isolated', async (test) => {
+  const errors: { where: string; message: string }[] = [];
+  const baseEngine = (id: string): MemoryEngine => ({
+    id, title: id, about: 'fixture', open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {}, modes: () => [{ id: 'm', label: 'M', about: '' }],
+    status: () => ({ state: 'ready', label: 'Ready' }), async search() { return { by: 'm', total: 0, hits: [] }; },
+  });
+  const t = await testHost();
+  test.after(() => t.close());
+  const prevOnError = t.host.runtime.onError;
+  t.host.runtime.onError = (where, error) => {
+    errors.push({ where, message: error instanceof Error ? error.message : String(error) });
+    prevOnError(where, error);
+  };
+  await t.host.runtime.load({
+    name: 'page-alpha',
+    start(ctx) {
+      ctx.hook('memory.sources', () => ({
+        docs: () => [{ id: 'shared', title: 'Alpha Shared', text: 'alpha_owner_token', updatedAt: 1000 }],
+      }));
+    },
+  });
+  await t.host.runtime.load({
+    name: 'page-beta',
+    start(ctx) {
+      ctx.hook('memory.sources', () => ({
+        docs: () => [
+          { id: 'shared', title: 'Beta Conflict', text: 'beta_conflict_token', updatedAt: 2000 },
+          { id: 'summary', title: 'Reserved Summary', text: 'beta_summary_clash', updatedAt: 2000 },
+        ],
+      }));
+    },
+  });
+  await t.host.runtime.load({
+    name: 'bad-engines',
+    needs: ['memory'],
+    start(ctx) {
+      ctx.get('memory').registerEngine(ctx, baseEngine('Invalid Engine!'));
+      ctx.get('memory').registerEngine(ctx, baseEngine('fts-tree'));
+    },
+  });
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: 'Isolation Topic', summary: 'real summary body' });
+  await memory.rebuild();
+
+  const status = await memory.status();
+  assert.equal(status.engineId, 'fts-tree');
+  assert.deepEqual(status.engines.map((e) => e.id), ['fts-tree']);
+  assert.ok(errors.some((e) => /无效的记忆引擎 ID/.test(e.message) && /bad-engines/.test(e.where)));
+  assert.ok(errors.some((e) => /记忆引擎 ID 重复.*fts-tree/.test(e.message) && /memory/.test(e.message) && /bad-engines/.test(e.message)));
+
+  const ownerHit = await memory.search('alpha_owner_token', { topicId: topic.id });
+  assert.equal(ownerHit.hits.length, 1);
+  assert.equal((await memory.search('beta_conflict_token', { topicId: topic.id })).hits.length, 0);
+  assert.equal((await memory.search('beta_summary_clash', { topicId: topic.id })).hits.length, 0);
+  assert.match((await memory.get(`page:${topic.id}:shared`))?.text ?? '', /alpha_owner_token/);
+  assert.match((await memory.get(`page:${topic.id}:summary`))?.text ?? '', /real summary body/);
+  assert.ok(errors.some((e) => /page-alpha/.test(e.message) && /page-beta/.test(e.message) && /shared/.test(e.message)));
+  assert.ok(errors.some((e) => /summary/.test(e.message) && /page-beta/.test(e.message)));
+});
+
+test('modes declaring noExactFallback fail explicitly on busy, disconnect, and author fallback without engine-name checks', async (test) => {
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const engine: MemoryEngine = {
+    id: 'strict-mode', title: 'Strict', about: 'Strict mode fixture', open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
+    async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
+    modes: () => [
+      { id: 'timeline', label: 'Timeline', about: '', noExactFallback: ['*'] },
+      { id: 'exclusive', label: 'Exclusive', about: '', noExactFallback: true },
+    ],
+    status: () => ({ state: 'ready', label: 'Ready' }),
+    async search(q, opts) {
+      if (q === 'hold') { entered.resolve(); await release.promise; return { by: 'timeline', total: 0, hits: [] }; }
+      if (opts.mode === 'exclusive' && q === 'drop') {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }) });
+      }
+      return { by: opts.mode ?? 'timeline', total: 0, hits: [] };
+    },
+  };
+  const t = await testHost(undefined, [{ name: 'strict-fixture', needs: ['memory'], start(ctx) { ctx.get('memory').registerEngine(ctx, engine); } }]);
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: 'Strict Topic' });
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'normal_timeline_word' });
+  await json(t, '/api/memory/engine', 'POST', { id: 'strict-mode' });
+
+  // Author filter blocks '*' in timeline, but degrades normal word in timeline.
+  assert.equal((await request(t, `/api/memory/search?q=*&mode=timeline&author=owner&topicId=${topic.id}`)).status, 400);
+  const normalAuthor = await memory.search('normal_timeline_word', { mode: 'timeline', author: 'owner', topicId: topic.id });
+  assert.equal(normalAuthor.degraded, 'author');
+  assert.equal(normalAuthor.hits.length, 1);
+
+  // Connection drop blocks noExactFallback: true mode with 503.
+  assert.equal((await request(t, `/api/memory/search?q=drop&mode=exclusive&topicId=${topic.id}`)).status, 503);
+
+  // Busy queue (> RANKED_SEARCHES) blocks '*' with retryable 429 while regular query degrades to busy.
+  const hold1 = memory.search('hold', { mode: 'timeline' });
+  try {
+    await entered.promise;
+    const hold2 = memory.search('hold', { mode: 'timeline' });
+    const busyStrictP = memory.search('*', { mode: 'timeline', topicId: topic.id });
+    const busyRegularP = memory.search('normal_timeline_word', { mode: 'timeline', topicId: topic.id });
+    release.resolve();
+    await assert.rejects(busyStrictP, (err: { status?: number; message?: string }) => err.status === 429 && /重试/.test(err.message ?? ''));
+    const [, busyRegular] = await Promise.all([hold2, busyRegularP]);
+    assert.equal(busyRegular.degraded, 'busy');
+    assert.equal(busyRegular.hits.length, 1);
+  } finally {
+    release.resolve();
+    await hold1;
+  }
+});
+
+test('scopeIds preserves global notes and handles deleted topics, and multi-message turns inherit caller messageId', async (test) => {
+  const t = await testHost(undefined, [{
+    name: 'caller-probe',
+    needs: ['entry'],
+    start(ctx) {
+      const entry = ctx.get('entry');
+      ctx.effect(entry.group('probe', 'Caller contract probe'));
+      ctx.effect(entry.op({
+        name: 'probe.caller', about: 'Return caller topicId and messageId',
+        http: ['POST', '/api/probe/caller'], agent: true,
+        tool: { name: 'probe_caller', server: 'hostlet', plugin: 'caller-probe' },
+        run: (_args, caller) => ({ topicId: caller.topicId, messageId: caller.messageId }),
+      }));
+    },
+  }]);
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const parent = t.topics.create({ title: 'Scope Parent' });
+  const child = t.topics.create({ title: 'Scope Child', parentId: parent.id });
+  await memory.saveNote({ text: 'global_scope_note', topicId: null, who: 'Owner' });
+  await memory.saveNote({ text: 'child_scope_note', topicId: child.id, who: 'Owner' });
+  assert.equal(memory.listNotes({ scope: 'all' }).length, 2);
+  assert.equal(memory.listNotes({ scope: 'subtree', topicId: parent.id }).length, 1);
+  t.topics.remove(child.id);
+  assert.deepEqual(memory.listNotes({ scope: 'topic', topicId: child.id }), []);
+  assert.equal((await memory.search('child_scope_note', { scope: 'topic', topicId: child.id })).total, 0);
+
+  const call = await mcp(t, parent.id, ann);
+  t.a2a.hold(true);
+  const first = t.say(parent.id, `${mention('ann')} 第一条\n!slow 300`).message;
+  const second = t.say(parent.id, `${mention('ann')} 第二条\n!slow 300`).message;
+  t.a2a.hold(false);
+  await until(() => t.a2a.live(parent.id).some((turn) => turn.read.includes(first.id)), 'multi-message turn started');
+  const defRes = await call('tools/call', { name: 'memory_note', arguments: { text: 'Default multi-msg note' } });
+  const defNote = await memory.get(defRes.content![0]!.text.match(/note_[\w-]+/)![0]);
+  assert.deepEqual(defNote?.note?.source, { topicId: parent.id, messageId: first.id });
+  const expRes = await call('tools/call', { name: 'memory_note', arguments: { text: 'Explicit multi-msg note', message: second.id } });
+  const expNote = await memory.get(expRes.content![0]!.text.match(/note_[\w-]+/)![0]);
+  assert.deepEqual(expNote?.note?.source, { topicId: parent.id, messageId: second.id });
+  const viaHostInvoke = await call('tools/call', { name: 'host_invoke', arguments: { name: 'probe.caller' } });
+  assert.deepEqual(JSON.parse(viaHostInvoke.content![0]!.text), { topicId: parent.id, messageId: first.id });
+  const viaOpTool = await call('tools/call', { name: 'probe_caller', arguments: {} });
+  assert.deepEqual(JSON.parse(viaOpTool.content![0]!.text), { topicId: parent.id, messageId: first.id });
+});
+
+test('reads never repair a broken index, and an explicit rebuild restores service', async (test) => {
+  const writes: string[] = [];
+  let broken = false;
+  const engine: MemoryEngine = {
+    id: 'instrumented', title: 'Read boundary', about: 'Read boundary', open() {},
+    needsRebuild: () => true, fingerprints: () => new Map(),
+    async rebuild(stream) {
+      writes.push('rebuild');
+      if (broken) throw new Error('fixture: failed index');
+      for await (const _doc of stream) { /* consume the corpus */ }
+    },
+    upsert() { writes.push('upsert'); }, remove() { writes.push('remove'); }, removeTopic() { writes.push('removeTopic'); },
+    modes: () => [{ id: 'fixture', label: 'Fixture', about: '' }],
+    status: () => ({ state: 'ready', label: 'Ready' }),
+    async search() { return { by: 'fixture', total: 0, hits: [] }; },
+  };
+  const t = await testHost(undefined, [{
+    name: 'index-probe', needs: ['memory'],
+    start(ctx) { ctx.get('memory').registerEngine(ctx, engine); },
+  }]);
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  await json(t, '/api/memory/engine', 'POST', { id: engine.id });
+  broken = true;
+  await assert.rejects(memory.rebuild(), /fixture: failed index/);
+  broken = false;
+  const before = writes.slice();
+  const check = await request(t, '/api/memory/search?q=read');
+  const status = await memory.status();
+  assert.deepEqual(writes, before, 'a search or status read must never trigger another rebuild');
+  assert.equal(check.status, 503);
+  assert.equal(status.sync.state, 'error');
+  await memory.rebuild();
+  assert.equal((await memory.search('read')).by, 'fixture');
+  assert.deepEqual(writes, [...before, 'rebuild']);
+});
+
+test('one throwing engine provider cannot break discovery or withdraw the active tree', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const rt = t.host.runtime;
+  const memory = rt.get('memory');
+  const topic = t.topics.create({ title: 'Isolated' });
+  const item = t.messages.publish({ topicId: topic.id, from: owner, content: 'stable_provider_lookup' });
+  await memory.search('');
+  const before = (await memory.status()).sync.rebuiltAt;
+  const errors: string[] = [];
+  const prevOnError = rt.onError;
+  rt.onError = (where, error) => { errors.push(where + ' ' + String(error)); prevOnError(where, error); };
+  await rt.load({
+    name: 'throwing-candidate', needs: ['memory'],
+    start(ctx) { ctx.hook('memory.engines', () => { throw new Error('broken provider'); }); },
+  });
+  rt.emit('plugin.changed', { name: 'throwing-candidate', kind: 'installed' });
+  assert.equal((await memory.search('stable_provider_lookup')).hits[0]?.id, item.id);
+  const state = await memory.status();
+  assert.equal(state.engineId, 'fts-tree');
+  assert.equal(state.sync.state, 'ready');
+  assert.equal(state.sync.rebuiltAt, before);
+  assert.ok(errors.some((line) => line.includes('throwing-candidate') && line.includes('broken provider')));
+});
+
+test('a rejected page cannot overwrite or impersonate the original provider on refresh', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const rt = t.host.runtime;
+  const memory = rt.get('memory');
+  const topic = t.topics.create({ title: 'Collision probe' });
+  const errors: string[] = [];
+  const prevOnError = rt.onError;
+  rt.onError = (where, error) => { errors.push(where + ' ' + String(error)); prevOnError(where, error); };
+  for (const name of ['first', 'second']) {
+    await rt.load({
+      name,
+      start(ctx) {
+        ctx.hook('memory.sources', () => ({
+          event: 'plans.changed' as const,
+          docs: () => [{ id: 'collision', title: 'Collision', text: name === 'first' ? 'cinnamonsource' : 'vanillashadow', updatedAt: 1 }],
+        }));
+      },
+    });
+  }
+  const id = 'page:' + topic.id + ':collision';
+  await memory.rebuild();
+  rt.emit('plans.changed', { topicIds: [topic.id] });
+  assert.equal((await memory.search(id)).hits[0]?.text, 'cinnamonsource');
+  assert.equal((await memory.get(id))?.text, 'cinnamonsource');
+  assert.equal((await memory.search('vanillashadow')).total, 0);
+  assert.ok(errors.some((line) => line.includes('first') && line.includes('second') && line.includes('collision')));
+});

@@ -123,9 +123,18 @@ export class Ctx {
     return this.runtime._getFor(name, this.entry);
   }
 
-  /** Observe an event. The runtime reports rejections from returned promises. */
-  on<K extends keyof Events & string>(event: K, fn: (payload: Events[K]) => unknown): void {
-    this.effect(this.runtime._listen(event, fn as (payload: unknown) => unknown, this.entry));
+  /** Observe an event. Returns a disposer for early unsubscription; still undone automatically on unload. */
+  on<K extends keyof Events & string>(event: K, fn: (payload: Events[K]) => unknown): Disposer;
+  on(event: string, fn: (payload: unknown) => unknown): Disposer;
+  on(event: string, fn: (payload: any) => unknown): Disposer {
+    const off = this.runtime._listen(event, fn as (payload: unknown) => unknown, this.entry);
+    const dispose: Disposer = () => {
+      off();
+      const at = this.entry.disposers.indexOf(dispose);
+      if (at >= 0) this.entry.disposers.splice(at, 1);
+    };
+    this.effect(dispose);
+    return dispose;
   }
 
   /** Describe a hook or event this plugin owns as a point of the session's life, so what is added there can be shown. */
@@ -293,7 +302,7 @@ export class Runtime {
   }
 
   emit<K extends keyof Events & string>(event: K, payload: Events[K]): void {
-    for (const fn of this.listeners.get(event) ?? []) {
+    for (const fn of [...(this.listeners.get(event) ?? [])]) {
       try {
         const result = this.span('event.dispatch', { event, plugin: this.hookOwners.get(fn)?.plugin.name ?? 'host' }, () => fn(payload));
         if (result instanceof Promise) void result.catch((error) => this.onError(`listener of ${event}`, error));
@@ -314,13 +323,23 @@ export class Runtime {
   }
 
   /** The same, with the plugin each answer came from. A named read visits only that contributor. */
-  async serialBy<K extends keyof Hooks & string>(name: K, input: HookIn<K>, plugin?: string): Promise<{ plugin: string; title: string; value: HookOut<K> }[]> {
+  async serialBy<K extends keyof Hooks & string>(
+    name: K,
+    input: HookIn<K>,
+    plugin?: string,
+    opts?: { isolate?: boolean },
+  ): Promise<{ plugin: string; title: string; value: HookOut<K> }[]> {
     const out: { plugin: string; title: string; value: HookOut<K> }[] = [];
-    for (const fn of this.listeners.get(`hook:${name}`) ?? []) {
+    for (const fn of [...(this.listeners.get(`hook:${name}`) ?? [])]) {
       const owner = this.hookOwners.get(fn)?.plugin;
       if (plugin !== undefined && owner?.name !== plugin) continue;
-      const result = (await this.span('hook.dispatch', { hook: name, plugin: owner?.name ?? 'host' }, () => fn(input))) as HookOut<K> | undefined;
-      if (result !== undefined) out.push({ plugin: owner?.name ?? '', title: owner?.title ?? owner?.name ?? '', value: result });
+      try {
+        const result = (await this.span('hook.dispatch', { hook: name, plugin: owner?.name ?? 'host' }, () => fn(input))) as HookOut<K> | undefined;
+        if (result !== undefined) out.push({ plugin: owner?.name ?? '', title: owner?.title ?? owner?.name ?? '', value: result });
+      } catch (error) {
+        if (!opts?.isolate) throw error;
+        this.onError(`hook ${name} in ${owner?.name ?? 'host'}`, error);
+      }
     }
     return out;
   }
@@ -394,6 +413,7 @@ export class Runtime {
     return () => {
       const at = list.indexOf(fn);
       if (at >= 0) list.splice(at, 1);
+      if (owner) this.hookOwners.delete(fn);
     };
   }
 
@@ -439,14 +459,13 @@ export class Runtime {
 
   private async undo(entry: Entry): Promise<void> {
     delete entry.ctx;
-    for (const dispose of entry.disposers.reverse()) {
+    for (const dispose of entry.disposers.splice(0).reverse()) {
       try {
         await dispose();
       } catch (error) {
         this.onError(`dispose in ${entry.plugin.name}`, error);
       }
     }
-    entry.disposers = [];
     for (const name of entry.provides) this.services.delete(name);
     entry.provides = [];
   }
