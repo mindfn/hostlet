@@ -181,6 +181,14 @@
               }
              },
              {
+              "label": "@revealLabel",
+              "act": "plugin:works/hlFileTreeAction",
+              "args": {
+               "op": "reveal"
+              },
+              "when": "@revealLabel"
+             },
+             {
               "label": "t:hl.files.compareOpen",
               "act": "plugin:works/hlFileTreeAction",
               "args": {
@@ -558,7 +566,8 @@
    "shared": "共享素材",
    "remove": "从这里移除",
    "search": "按名称或路径搜索产物和素材",
-   "noMatches": "没有匹配的产物或素材。"
+   "noMatches": "没有匹配的产物或素材。",
+   "revealDirMac": "在访达中打开"
   },
   "en": {
    "works": "Works",
@@ -567,7 +576,8 @@
    "shared": "Shared materials",
    "remove": "Remove from here",
    "search": "Search works and materials by name or path",
-   "noMatches": "No matching works or materials."
+   "noMatches": "No matching works or materials.",
+   "revealDirMac": "Open in Finder"
   }
  }
 }
