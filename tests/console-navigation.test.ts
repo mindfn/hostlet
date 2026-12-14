@@ -14263,6 +14263,11 @@ test('PDL control containers support plugin view inserts, keyed capsule stacks, 
 
   const composerCss = read('pdl/library/css/composer-top.css');
   assert.match(composerCss, /\.lanes:not\(:has\([^\n]*\.vw-view:not\(:empty\)[^\n]*\)\)\s*\{\s*display:\s*none;\s*\}/);
+  // 道浮在消息流上方：所有道（不只骑线道）和透明包装都让指针穿透，只有道里的实际控件接收点击；编辑布局时有内容的道才整道接收。
+  assert.match(composerCss, /\.lanes > \.lane:not\(\[data-edit\]\)\s*\{\s*pointer-events:\s*none;\s*\}/);
+  assert.match(composerCss, /\.lanes > \.lane\[data-edit\]:has\([^\n]*\)\s*\{\s*pointer-events:\s*auto;\s*\}/);
+  assert.match(composerCss, /:where\([^\n]*\.composer > \.lanes > \.lane > \.lane-in > :is\(\.vw-view, \.vstack\) > :not\(\.vw-view, \.vstack, \[hidden\]\)[^\n]*\)\s*\{\s*pointer-events:\s*auto;\s*\}/);
+  assert.doesNotMatch(composerCss, /^\.lanes > \.lane\s*\{\s*pointer-events:\s*auto;/m);
 
   // 2. Keyed capStack & non-island lanes + pvControl view inserts into composer.run and chat.msg.body
   const nav = consoleNav(true);
