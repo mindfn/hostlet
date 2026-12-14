@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,8 @@ import type { ReviewRecord, ReviewService } from '../src/sdk/contracts.ts';
 import { listAllReviews } from '../src/plugins/model-profiles/review-source.ts';
 import { actionableEvidenceForModel, computeMeasured, demoteExpiredLines, validateFamilyTagUpdate, validateProfileWrite } from '../src/plugins/model-profiles/rules.ts';
 import type { Observation, ProfileRecord, ProfilesBook } from '../src/plugins/model-profiles/types.ts';
-import { renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfilePending } from '../src/plugins/model-profiles/storage.ts';
+import { ProfilesStore, renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfilePending } from '../src/plugins/model-profiles/storage.ts';
+import { migrateObservationsIndex } from '../scripts/migrate-model-profiles-observations.ts';
 import { mention, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -253,11 +254,20 @@ test('model-profiles works without a review provider, and rebuild matches live t
       id: plan.id, state: 'dropped', why: '不再需要',
     }, { member: dev, topicId: leafTopic.id });
 
+    const readDiskObservations = (): Observation[] => {
+      const reader = new ProfilesStore(profileTopic.dir, join(t.home, 'data', 'model-profiles'));
+      try {
+        return [...reader.readObservationsIndex().values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+      } finally {
+        reader.close();
+      }
+    };
+
     // Wait for plans.changed async listener to record.
     await until(() => {
-      const idxPath = join(t.home, 'data', 'model-profiles', 'observations.json');
+      const idxPath = join(t.home, 'data', 'model-profiles', 'observations.sqlite');
       if (!existsSync(idxPath)) return false;
-      const list = JSON.parse(readFileSync(idxPath, 'utf8')) as Observation[];
+      const list = readDiskObservations();
       return list.some((o) => o.source === 'plan' && o.kind === 'dropped');
     }, 'plan observations to be recorded');
 
@@ -285,8 +295,8 @@ test('model-profiles works without a review provider, and rebuild matches live t
     assert.ok(beforeRevPlan.observations.some((o) => o.kind === 'wait-merge' && o.role === '复核'));
 
     // Ensure owner wait was NOT recorded anywhere.
-    const allOwnerCheck = readFileSync(join(t.home, 'data', 'model-profiles', 'observations.json'), 'utf8');
-    assert.equal(allOwnerCheck.includes('"member": "owner"'), false);
+    const allDiskBefore = readDiskObservations();
+    assert.equal(allDiskBefore.some((o) => o.member === 'owner'), false);
 
     // Check mismatch was recorded under client 'codex' and reflected in client measured stats, not model stats.
     const devProfile = await entry.invoke('profiles.get', { member: dev.id }) as {
@@ -298,13 +308,14 @@ test('model-profiles works without a review provider, and rebuild matches live t
     assert.equal(devProfile.clientMeasured.turns?.modelMismatches, 1);
 
     // Delete derived observations index and rebuild -> turn, mismatch, plan, member must match!
-    const indexFile = join(t.home, 'data', 'model-profiles', 'observations.json');
-    const snapshotBefore = JSON.parse(readFileSync(indexFile, 'utf8')) as Observation[];
+    const indexFile = join(t.home, 'data', 'model-profiles', 'observations.sqlite');
+    const snapshotBefore = readDiskObservations();
     unlinkSync(indexFile);
     assert.equal(existsSync(indexFile), false);
 
     await entry.invoke('profiles.rebuild', { since: now - DAY });
-    const snapshotAfter = JSON.parse(readFileSync(indexFile, 'utf8')) as Observation[];
+    assert.equal(existsSync(indexFile), true);
+    const snapshotAfter = readDiskObservations();
     assert.deepEqual(snapshotAfter, snapshotBefore);
 
     assert.ok(profileTopic.id);
@@ -1775,4 +1786,161 @@ test('the page row shows evidence counts and folds 待复核 into its own expand
     { text: 'OpenAI GPT-6.2，定位日常编程（自述）' },
   ]);
   assert.match(renderProfileDetail({ ...record, updatedBy: 'm' }, label), /review:a、review:b、review:c/);
+});
+
+test('ProfilesStore incremental SQLite observation writes avoid full rewrites and support delta deletes', () => {
+  const dir = testDirectory('mp-sqlite-store-');
+  const topicDir = join(dir, 'topic');
+  const dataDir = join(dir, 'data');
+  const store = new ProfilesStore(topicDir, dataDir);
+  const now = Date.now();
+  try {
+    // Seed 1,500 existing observations via replaceAllObservations.
+    const initial = new Map<string, Observation>();
+    for (let i = 0; i < 1500; i++) {
+      const obs: Observation = {
+        id: `turn:seed_${i}`, source: 'turn', at: now - (1500 - i) * 1000,
+        member: 'm_dev', model: 'gpt-6.2-sol', client: 'codex', role: '执行', kind: 'completed',
+        sign: '·', domain: 'top_d', link: `#chat-top_d/msg_${i}`, workId: null,
+        meta: { durationMs: 1200, replyId: `msg_${i}`, status: 'completed' },
+      };
+      initial.set(obs.id, obs);
+    }
+    store.replaceAllObservations(initial);
+    const dbSizeAfterSeed = statSync(store.observationsPath).size;
+    assert.ok(dbSizeAfterSeed > 200_000, 'seeded DB should be > 200KB');
+    const dbMtimeBefore = statSync(store.observationsPath).mtimeMs;
+
+    // Incremental single-row upsert should write only a tiny WAL delta, NOT rewrite the main DB file!
+    const added: Observation = {
+      id: 'turn:inc_1', source: 'turn', at: now,
+      member: 'm_dev', model: 'gpt-6.2-sol', client: 'codex', role: '执行', kind: 'completed',
+      sign: '·', domain: 'top_d', link: '#chat-top_d/msg_inc_1', workId: null,
+      meta: { durationMs: 900, replyId: 'msg_inc_1', status: 'completed' },
+    };
+    const updated: Observation = { ...initial.get('turn:seed_0')!, note: 'updated' };
+    store.applyObservationDelta([added, updated], ['turn:seed_1']);
+
+    const walPath = `${store.observationsPath}-wal`;
+    const walBytes = existsSync(walPath) ? statSync(walPath).size : 0;
+    assert.ok(walBytes < 64_000, `incremental delta WAL should stay small, got ${walBytes} bytes`);
+    assert.equal(statSync(store.observationsPath).mtimeMs, dbMtimeBefore, 'main SQLite file must not be rewritten on small delta');
+    assert.equal(existsSync(join(dataDir, 'observations.json')), false, 'no legacy observations.json created');
+  } finally {
+    store.close();
+  }
+
+  // Reopen fresh store and verify exact persisted state.
+  const reopened = new ProfilesStore(topicDir, dataDir);
+  try {
+    const loaded = reopened.readObservationsIndex();
+    assert.equal(loaded.size, 1500);
+    assert.equal(loaded.has('turn:inc_1'), true);
+    assert.equal(loaded.has('turn:seed_1'), false);
+    assert.equal(loaded.get('turn:seed_0')?.note, 'updated');
+  } finally {
+    reopened.close();
+  }
+});
+
+test('profiles.get computes fresh measured stats on demand without rewriting profiles.json on every turn', async () => {
+  const t = await testHost();
+  try {
+    const entry = t.host.runtime.get('entry');
+    const profileTopic = t.topics.all().find((topic) => topic.plugin === 'model-profiles')!;
+    const workTopic = t.topics.create({ title: 'OnDemand' });
+    const dev = t.members.save({ name: 'Dev', handle: 'dev', adapter: 'echo' });
+
+    await entry.invoke('profiles.write', {
+      model: 'gpt-6.2-sol',
+      baseVersion: 0,
+      families: ['openai'],
+      lines: { strengths: [], cautions: [], review: [{ text: '基线', evidence: [] }] },
+    });
+    const profilesFile = join(profileTopic.dir, 'data', 'profiles.json');
+    const beforeRaw = readFileSync(profilesFile, 'utf8');
+
+    const now = Date.now();
+    t.host.runtime.emit('turn.ended', {
+      turn: {
+        id: 't_ondemand_1', topicId: workTopic.id, memberId: dev.id, replyId: 'r_od_1',
+        model: 'gpt-6.2-sol', status: 'completed', startedAt: now - 3000, endedAt: now - 1000,
+      },
+    } as never);
+
+    // profiles.json must NOT be synchronously rewritten on every single turn!
+    assert.equal(readFileSync(profilesFile, 'utf8'), beforeRaw, 'profiles.json should be throttled rather than rewritten per turn');
+
+    // Yet profiles.get (both by model and by member) MUST return up-to-date measured stats immediately!
+    const byModel = await entry.invoke('profiles.get', { model: 'gpt-6.2-sol' }) as {
+      measured: { turns?: { total: number; completed: number } };
+      profile: ProfileRecord;
+    };
+    assert.equal(byModel.measured.turns?.total, 1);
+    assert.equal(byModel.measured.turns?.completed, 1);
+    assert.equal(byModel.profile.measured.turns?.total, 1);
+    assert.match(byModel.profile.detail, /完成 1/);
+
+    const byMember = await entry.invoke('profiles.get', { member: dev.id }) as {
+      measured: { turns?: { total: number } };
+      clientMeasured: { turns?: { total: number } };
+      profile: ProfileRecord;
+    };
+    assert.equal(byMember.measured.turns?.total, 1);
+    assert.equal(byMember.clientMeasured.turns?.total, 1);
+    assert.equal(byMember.profile.measured.turns?.total, 1);
+  } finally {
+    await t.close();
+  }
+});
+
+test('migrate-model-profiles-observations converts legacy observations.json into observations.sqlite cleanly', () => {
+  const home = testDirectory('mp-obs-migrate-');
+  const dataDir = join(home, 'data', 'model-profiles');
+  mkdirSync(dataDir, { recursive: true });
+  const now = Date.now();
+  const legacy: Observation[] = [
+    {
+      id: 'turn:a', source: 'turn', at: now - 2000, member: 'm1', model: 'gpt-6.2-sol', client: 'codex',
+      role: '执行', kind: 'completed', sign: '·', domain: 'top_1', link: '#chat-top_1/m1', workId: null,
+    },
+    {
+      id: 'turn:a', source: 'turn', at: now - 1000, member: 'm1', model: 'gpt-6.2-sol', client: 'codex',
+      role: '执行', kind: 'completed', sign: '·', domain: 'top_1', link: '#chat-top_1/m1', note: 'latest', workId: null,
+    },
+    {
+      id: 'review:c1:highlight:m2', source: 'review', at: now - 500, member: 'm1', model: 'gpt-6.2-sol', client: 'codex',
+      role: '实现', kind: '亮点', sign: '+', domain: 'top_1', link: '#chat-top_1/c1', note: '清晰', workId: 'c1',
+      judge: { member: 'm2', model: 'claude-opus-5-5' },
+    },
+  ];
+  const legacyPath = join(dataDir, 'observations.json');
+  writeFileSync(legacyPath, `${JSON.stringify(legacy, null, 2)}\n`);
+
+  // Preview mode touches nothing.
+  const preview = migrateObservationsIndex(home, { apply: false, now });
+  assert.equal(preview.sourceExists, true);
+  assert.equal(preview.rawRows, 3);
+  assert.equal(preview.uniqueRows, 2);
+  assert.equal(preview.applied, false);
+  assert.equal(existsSync(join(dataDir, 'observations.sqlite')), false);
+
+  // Apply mode creates backup + SQLite DB and removes legacy file when requested.
+  const applied = migrateObservationsIndex(home, { apply: true, removeSource: true, now });
+  assert.equal(applied.applied, true);
+  assert.equal(applied.uniqueRows, 2);
+  assert.equal(applied.removedSource, true);
+  assert.equal(existsSync(legacyPath), false);
+  assert.ok(applied.backupPath && existsSync(applied.backupPath));
+  assert.equal(existsSync(applied.targetPath), true);
+
+  const store = new ProfilesStore(join(home, 'topic'), dataDir);
+  try {
+    const loaded = store.readObservationsIndex();
+    assert.equal(loaded.size, 2);
+    assert.equal(loaded.get('turn:a')?.note, 'latest');
+    assert.equal(loaded.get('review:c1:highlight:m2')?.note, '清晰');
+  } finally {
+    store.close();
+  }
 });

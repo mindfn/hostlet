@@ -1,7 +1,30 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { StatementSync } from 'node:sqlite';
 import { independentConfirmationCount } from './rules.ts';
 import type { HistoryEntry, MeasuredStats, Observation, ProfileLine, ProfileRecord, ProfilesBook, WakeupState } from './types.ts';
+
+export const OBSERVATIONS_SCHEMA = `
+  CREATE TABLE IF NOT EXISTS observations (
+    id TEXT PRIMARY KEY,
+    source TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    model TEXT,
+    client TEXT,
+    data TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS observations_source ON observations(source);
+  CREATE INDEX IF NOT EXISTS observations_at ON observations(at);
+`;
+
+export function openObservationsDb(path: string): DatabaseSync {
+  mkdirSync(dirname(path), { recursive: true });
+  const db = new DatabaseSync(path);
+  db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;');
+  db.exec(OBSERVATIONS_SCHEMA);
+  return db;
+}
 
 export function atomicWrite(path: string, content: string): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -262,14 +285,53 @@ export class ProfilesStore {
   readonly viewPath: string;
   readonly observationsPath: string;
   readonly wakeupPath: string;
+  private obsDb: DatabaseSync | null = null;
+  private upsertObsStmt: StatementSync | null = null;
+  private deleteObsStmt: StatementSync | null = null;
 
   constructor(topicDir: string, dataDir: string) {
     this.profilesPath = join(topicDir, 'data', 'profiles.json');
     this.historyPath = join(topicDir, 'data', 'profiles.history.jsonl');
     this.memberObsPath = join(topicDir, 'data', 'member-observations.jsonl');
     this.viewPath = join(topicDir, 'view.json');
-    this.observationsPath = join(dataDir, 'observations.json');
+    this.observationsPath = join(dataDir, 'observations.sqlite');
     this.wakeupPath = join(dataDir, 'wakeup.json');
+  }
+
+  private ensureObsDb(): DatabaseSync {
+    if (this.obsDb) {
+      if (existsSync(this.observationsPath)) return this.obsDb;
+      this.close();
+      for (const suffix of ['-wal', '-shm']) {
+        const sidecar = `${this.observationsPath}${suffix}`;
+        if (existsSync(sidecar)) {
+          try { unlinkSync(sidecar); } catch { /* ignore */ }
+        }
+      }
+    }
+    const db = openObservationsDb(this.observationsPath);
+    this.obsDb = db;
+    this.upsertObsStmt = db.prepare(`
+      INSERT INTO observations (id, source, at, model, client, data)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        source = excluded.source,
+        at = excluded.at,
+        model = excluded.model,
+        client = excluded.client,
+        data = excluded.data
+    `);
+    this.deleteObsStmt = db.prepare('DELETE FROM observations WHERE id = ?');
+    return db;
+  }
+
+  close(): void {
+    this.upsertObsStmt = null;
+    this.deleteObsStmt = null;
+    if (this.obsDb) {
+      try { this.obsDb.close(); }
+      finally { this.obsDb = null; }
+    }
   }
 
   ensureView(): void {
@@ -336,16 +398,56 @@ export class ProfilesStore {
   readObservationsIndex(): Map<string, Observation> {
     if (!existsSync(this.observationsPath)) return new Map();
     try {
-      const parsed = JSON.parse(readFileSync(this.observationsPath, 'utf8')) as Observation[];
-      return new Map((Array.isArray(parsed) ? parsed : []).map((obs) => [obs.id, obs]));
+      const db = this.ensureObsDb();
+      const rows = db.prepare('SELECT data FROM observations ORDER BY at ASC, id ASC').all() as { data: string }[];
+      const map = new Map<string, Observation>();
+      for (const row of rows) {
+        try {
+          const obs = JSON.parse(row.data) as Observation;
+          if (obs && typeof obs.id === 'string') map.set(obs.id, obs);
+        } catch {
+          /* skip corrupted row */
+        }
+      }
+      return map;
     } catch {
       return new Map();
     }
   }
 
-  saveObservationsIndex(map: ReadonlyMap<string, Observation>): void {
+  applyObservationDelta(upserts: readonly Observation[], deletes: readonly string[] = []): void {
+    if (!upserts.length && !deletes.length) return;
+    const db = this.ensureObsDb();
+    db.exec('BEGIN');
+    try {
+      for (const obs of upserts) {
+        this.upsertObsStmt!.run(obs.id, obs.source, obs.at, obs.model ?? null, obs.client ?? null, JSON.stringify(obs));
+      }
+      for (const id of deletes) {
+        this.deleteObsStmt!.run(id);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  replaceAllObservations(map: ReadonlyMap<string, Observation>): void {
+    const db = this.ensureObsDb();
     const sorted = [...map.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
-    atomicWrite(this.observationsPath, `${JSON.stringify(sorted, null, 2)}\n`);
+    db.exec('BEGIN');
+    try {
+      db.exec('DELETE FROM observations');
+      for (const obs of sorted) {
+        this.upsertObsStmt!.run(obs.id, obs.source, obs.at, obs.model ?? null, obs.client ?? null, JSON.stringify(obs));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
   }
 
   readWakeupState(): WakeupState {

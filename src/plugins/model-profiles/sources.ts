@@ -323,11 +323,42 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
     available: (ctx) => ctx.runtime.has('plans'),
     start(ctx, record) {
       let active = true;
-      ctx.on('plans.changed', async () => {
+      let queued = false;
+      let running = false;
+      let rerun = false;
+
+      const sync = async () => {
         if (!active || !ctx.runtime.has('plans') || !ctx.runtime.has('a2a')) return;
-        const obs = await extractPlanObservations(ctx, 0);
-        if (active && obs.length) record(obs);
-      });
+        if (running) {
+          rerun = true;
+          return;
+        }
+        running = true;
+        try {
+          do {
+            rerun = false;
+            if (!active || !ctx.runtime.has('plans') || !ctx.runtime.has('a2a')) break;
+            const obs = await extractPlanObservations(ctx, 0);
+            if (active && obs.length) record(obs);
+          } while (rerun && active);
+        } catch (error) {
+          if (active) ctx.runtime.onError('model-profiles plan sync', error);
+        } finally {
+          running = false;
+        }
+      };
+
+      const scheduleSync = () => {
+        if (!active || queued || !ctx.runtime.has('plans') || !ctx.runtime.has('a2a')) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          void sync();
+        });
+      };
+
+      ctx.on('host.stopping', () => { active = false; });
+      ctx.on('plans.changed', () => { scheduleSync(); });
       return () => { active = false; };
     },
     rebuild: (ctx, since) => extractPlanObservations(ctx, since),
