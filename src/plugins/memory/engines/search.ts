@@ -1,9 +1,6 @@
 import type { SQLInputValue } from 'node:sqlite';
 import type { MemorySearchFilters } from 'hostlet/sdk';
 
-// Maximum passages to rank or original documents to open for a literal fallback.
-export const CANDIDATE_LIMIT = 512;
-
 export type Filter = { sql: string; args: SQLInputValue[] };
 
 export function filters(opts: MemorySearchFilters): Filter {

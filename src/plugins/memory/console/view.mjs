@@ -62,6 +62,8 @@ export default function (ui) {
     ];
     const syncedAt = m && (ui.formatTime(m.sync.syncedAt) || '—');
     const rebuiltAt = m && (ui.formatTime(m.sync.rebuiltAt) || '—');
+    const degradedKeys = { broad: 'degradedBroad', busy: 'degradedBusy', connection: 'degradedConnection', author: 'degradedAuthor' };
+    const byLabel = f && (f.degraded ? t('byDegraded', f.by, degradedKeys[f.degraded] ? t(degradedKeys[f.degraded]) : f.degraded) : f.by);
     return {
       loaded: !!m, engineId: unavailable ? '' : selected?.id || '', activeEngine: m?.engineId,
       chooseEngine: m?.engines.length > 1, singleEngine: m?.engines.length === 1, engineForm: engineForm,
@@ -91,7 +93,7 @@ export default function (ui) {
         ],
         enter: ui.key('hlMemorySearch'), change: ui.key('hlMemorySearch'),
       },
-      q: state.q || '', searched: !!f, by: f && t(f.partial ? 'searchPartial' : 'searchStats', f.by, f.total, hits.length), hits: hits || [], notes: notes || []
+      q: state.q || '', searched: !!f, by: f && t(f.partial ? 'searchPartial' : 'searchStats', byLabel, f.total, hits.length), hits: hits || [], notes: notes || []
     };
   };
 

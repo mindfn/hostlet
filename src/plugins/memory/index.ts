@@ -5,7 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { errorText, HttpError, object, OWNER_ID } from 'hostlet/sdk';
 import type {
   ExternalPluginContext, Home, MemoryDoc, MemoryEngine, MemoryHit, MemoryKind, MemoryNote, MemoryScope,
-  MemorySearchFilters, MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NoteInput, NotePatch, NoteQuery,
+  MemorySearchFilters, MemorySearchMode, MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NoteInput, NotePatch, NoteQuery,
   Plugin, RankedDoc, Schema, ToolCaller as Caller,
 } from 'hostlet/sdk';
 import { createCorpus } from './corpus.ts';
@@ -80,7 +80,7 @@ function connectionError(error: unknown): boolean {
 }
 
 const exactReasons = {
-  broad: '候选过多', busy: '并发检索较多', connection: '引擎连接中断', author: '按原文作者过滤',
+  broad: '候选过多', busy: '并发检索较多，可稍后重试', connection: '引擎连接中断', author: '按原文作者过滤',
 } as const;
 
 function searchText(result: MemorySearchResult): string {
@@ -103,13 +103,12 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     about: '跨主题查找消息、主题资料和笔记。索引可以切换引擎或从原文重建。',
     group: '给成员的工具',
     icon: 'memory',
-    needs: ['entry', 'tools', 'members', 'topics', 'messages', 'a2a', 'push'],
+    needs: ['entry', 'tools', 'members', 'topics', 'messages', 'push'],
     start(ctx) {
       ctx.hook('topic.records', () => 'notes.jsonl');
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');
-      const a2a = ctx.get('a2a');
       const tools = ctx.get('tools');
       const dir = home.path('plugins', 'memory');
       mkdirSync(dir, { recursive: true });
@@ -153,18 +152,28 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         active = undefined;
         await engine?.close?.();
       }));
-      const tree = registerFtsTree(ctx, corpus, capabilities.registerEngine);
+      const tree = registerFtsTree(ctx, { direct: corpus.direct, searchExact: corpus.searchExact }, capabilities.registerEngine);
 
       // The hook belongs to the provider plugin, whose name can differ from every engine it supplies.
       function registry(): Promise<Map<string, MemoryEngine>> {
         if (candidates) return candidates;
-        const scan: Promise<Map<string, MemoryEngine>> = ctx.runtime.serialBy('memory.engines', {}).then(entries => {
+        const scan: Promise<Map<string, MemoryEngine>> = ctx.runtime.serialBy('memory.engines', {}, undefined, { isolate: true }).then(entries => {
           if (scan !== candidates) return registry(); // A provider changed while the hooks were running.
           owners = new Set(entries.map(({ plugin }) => plugin));
           const found = new Map<string, MemoryEngine>();
-          for (const { value: engine } of entries) {
-            if (!/^[a-z0-9][a-z0-9_-]*$/.test(engine.id)) throw new Error(`无效的记忆引擎 ID：${engine.id}`);
-            if (found.has(engine.id)) throw new Error(`记忆引擎 ID 重复：${engine.id}`);
+          const sources = new Map<string, string>();
+          for (const { plugin, value: engine } of entries) {
+            const owner = plugin || 'unknown';
+            if (!engine || typeof engine.id !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/.test(engine.id)) {
+              ctx.runtime.onError(`memory engine candidate (${owner})`, new Error(`无效的记忆引擎 ID：${String(engine?.id)}`));
+              continue;
+            }
+            const first = sources.get(engine.id);
+            if (first !== undefined) {
+              ctx.runtime.onError(`memory engine candidate (${owner})`, new Error(`记忆引擎 ID 重复：${engine.id}（已由 ${first} 登记，忽略 ${owner}）`));
+              continue;
+            }
+            sources.set(engine.id, owner);
             found.set(engine.id, engine);
           }
           return found;
@@ -218,7 +227,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           scheduled = false;
           if (!active || sync.state !== 'ready' || !pending.length) return;
           try {
-            await flush(await ensureActive());
+            await flush(active);
           } catch (error) {
             ctx.runtime.onError('memory corpus update', error);
           }
@@ -276,8 +285,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       function scopeIds(which: MemoryScope = 'all', topicId?: string): string[] | undefined {
         if (which === 'all') return undefined;
         if (!topicId) throw new HttpError(400, '请指定搜索或浏览的主题');
-        if (which === 'topic') return [topicId];
-        return topics.list().filter((t) => topics.path(t.id).some((parent) => parent.id === topicId)).map((t) => t.id);
+        return topics.scopeIds(topicId, which);
       }
 
       function findNote(id: string): MemoryNote | undefined {
@@ -298,13 +306,31 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
       }
 
+      function blocksFallback(mode: MemorySearchMode | undefined, query: string): boolean {
+        if (!mode?.noExactFallback) return false;
+        return mode.noExactFallback === true || mode.noExactFallback.includes(query);
+      }
+
       let searches = 0;
-      async function searchIndex(engine: MemoryEngine, query: string, filters: MemorySearchFilters, busy: boolean): Promise<MemorySearchResult<RankedDoc>> {
+      async function searchIndex(
+        engine: MemoryEngine,
+        query: string,
+        filters: MemorySearchFilters,
+        modeSpec: MemorySearchMode | undefined,
+        busy: boolean,
+      ): Promise<MemorySearchResult<RankedDoc>> {
         const row = await corpus.direct(query, filters);
         if (row) return row;
         if (!query) return corpus.searchExact(query, filters);
-        const fallback = async (reason: NonNullable<MemorySearchResult['degraded']>) =>
-          ({ ...await corpus.searchExact(query, filters), degraded: reason });
+        const strict = blocksFallback(modeSpec, query);
+        const fallback = async (reason: NonNullable<MemorySearchResult['degraded']>) => {
+          if (strict) {
+            if (reason === 'busy') throw new HttpError(429, '记忆检索繁忙，当前模式查询无法降级，请稍后重试');
+            if (reason === 'connection') throw new HttpError(503, '记忆引擎连接中断，当前模式查询无法降级，请稍后重试');
+            throw new HttpError(400, '当前模式查询无法按原文作者过滤降级，请省略关键词或切换模式');
+          }
+          return { ...await corpus.searchExact(query, filters), degraded: reason };
+        };
         if (busy) return fallback('busy');
         if (filters.authorId !== undefined && !engine.supportsAuthor) return fallback('author');
         try {
@@ -328,13 +354,20 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (searches >= MAX_SEARCHES) throw new HttpError(429, '记忆检索繁忙，请稍后重试');
           const busy = ++searches > RANKED_SEARCHES;
           return withEngine(async () => {
-            const engine = await ensureActive();
+            if (sync.state === 'error') {
+              throw new HttpError(503, `记忆索引同步失败：${sync.error ?? '未知错误'}，请重建索引后再试`);
+            }
+            if (!active || sync.state !== 'ready') {
+              throw new HttpError(503, '记忆索引尚未就绪，请稍后重试');
+            }
+            const engine = active;
             await flush(engine);
             const modes = engine.modes();
             if (opts.mode !== undefined && !modes.some(({ id }) => id === opts.mode)) {
               throw new HttpError(400, `当前引擎不支持检索模式「${opts.mode}」。可用模式：${modes.map(({ id }) => id).join('、') || '无'}`);
             }
-            const mode = opts.mode ?? modes[0]?.id;
+            const modeSpec = opts.mode !== undefined ? modes.find(({ id }) => id === opts.mode) : modes[0];
+            const mode = modeSpec?.id;
             if (!q && opts.author === undefined && opts.topicId === undefined) return { by: mode ?? engine.id, total: 0, hits: [] };
             const author = opts.author?.trim();
             if (author === '') throw new HttpError(400, '请填写作者的 @句柄或成员编号');
@@ -344,7 +377,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
               topicIds: scopeIds(scope, opts.topicId), kinds: opts.kinds, since: dateBound(opts.since, false),
               until: dateBound(opts.until, true), includeRetired: opts.includeRetired, limit,
             };
-            const result = await searchIndex(engine, q, filters, busy);
+            const result = await searchIndex(engine, q, filters, modeSpec, busy);
             return { ...result, hits: result.hits.slice(0, limit).map((doc) => hitOf(doc, q)) };
           }).finally(() => { searches--; });
         },
@@ -394,7 +427,6 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const id = selectedId();
           const engine = availableEngine(engines, id);
           const current = active === engine;
-          if (!current && sync.state !== 'error') inBackground(ensureActive);
           return {
             engineId: engine.id,
             panel: capabilities.panel(engine),
@@ -438,12 +470,11 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         });
       register('memory_note', '记下以后用得上的决定、约定或踩过的坑。global 为 true 时存为全局笔记。message 可指定本主题的出处消息编号，省略时取本轮触发消息。',
         object({ ...noteFields, global: boolean, message: string }, ['text']),
-        async ({ global, message, ...input }: NoteInput & { global?: boolean; message?: string }, { topicId, member }) => {
-          const turn = a2a.live(topicId).find((turn) => turn.memberId === member.id);
+        async ({ global, message, ...input }: NoteInput & { global?: boolean; message?: string }, { topicId, member, messageId: defaultMessageId }) => {
           if (message !== undefined && ctx.get('messages').forMember(member.id).get(message)?.topicId !== topicId) {
             throw new Error('本主题没有这条可见的出处消息');
           }
-          const messageId = message ?? turn?.replyTo;
+          const messageId = message ?? defaultMessageId;
           const note = await service.saveNote({ ...input, topicId: global ? null : topicId, who: member.name, authorId: member.id, source: { topicId, messageId } });
           return `记下了（${note.id}，v${note.version}）`;
         });

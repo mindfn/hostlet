@@ -2,16 +2,16 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { isDirRef, isTopicRef, referenceMark, withExcerpts } from 'hostlet/sdk';
+import { isDirRef, isTopicRef, parseResource, referenceMark, withExcerpts } from 'hostlet/sdk';
 import type {
   Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult,
-  Message, Topic,
+  Message, ResourceChange, Topic,
 } from 'hostlet/sdk';
-import { CANDIDATE_LIMIT } from './engines/search.ts';
 import { artifact, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
 import type { NoteStore } from './notes.ts';
 
 const BATCH = 200;
+const EXACT_WINDOW = 512;
 const FILE_BYTES = 512 * 1024;
 type Place = Pick<MemoryDoc, 'topicId' | 'topicPath' | 'tags'>;
 type PageLinks = { topicId: string; plugin: string; keys: string[]; addressed?: MemoryDoc };
@@ -103,12 +103,23 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     tags: note.tags, title: note.title ?? '', who: note.who, text: note.text, state: note.state, version: note.version,
     createdAt: note.at, updatedAt: note.updatedAt, meta: { authorId: note.authorId, source: note.source },
   });
+  const reportedConflicts = new Set<string>();
+  const reportPageConflict = (id: string, existing: string, incoming: string) => {
+    const key = `${id}\0${existing}\0${incoming}`;
+    if (reportedConflicts.has(key)) return;
+    reportedConflicts.add(key);
+    ctx.runtime.onError('memory source page conflict', new Error(`记忆栏目编号冲突（${id}）：${existing} 与 ${incoming}，已忽略 ${incoming} 的冲突条目`));
+  };
+
   async function* pageDocs(topic: Topic, place: Place, plugin?: string): AsyncIterable<MemoryDoc> {
+    const seen = new Map<string, string>();
+    const summary = summaryId(topic.id);
     if (!plugin || plugin === 'topics') {
-      const summary = topics.summary(topic.id).trim();
-      if (summary) {
+      const text = topics.summary(topic.id).trim();
+      if (text) {
+        seen.set(summary, 'topics');
         yield fingerprint({
-          ...place, origin: originOf({ topicId: topic.id, doc: 'summary.md' }), id: summaryId(topic.id), kind: 'page', title: '摘要', who: '摘要', text: summary, state: 'active',
+          ...place, origin: originOf({ topicId: topic.id, doc: 'summary.md' }), id: summary, kind: 'page', title: '摘要', who: '摘要', text, state: 'active',
           createdAt: topic.createdAt, updatedAt: topic.createdAt, meta: { sectionPlugin: 'topics' },
         });
       }
@@ -117,10 +128,17 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       for (const item of await source.docs(topic.id)) {
         const text = item.text.trim();
         if (!text) continue;
+        const id = `page:${topic.id}:${item.id}`;
+        const existing = seen.get(id) ?? (id === summary ? 'topics' : plugin ? known.get(topic.id)?.get(id)?.page?.plugin : undefined);
+        if (existing && (existing !== owner || seen.has(id))) {
+          reportPageConflict(id, existing, owner);
+          continue;
+        }
+        seen.set(id, owner);
         const addresses = item.rowAddresses && Object.keys(item.rowAddresses).length ? item.rowAddresses : undefined;
         const messages = item.rowMessages?.length ? [...new Set(item.rowMessages)] : undefined;
         yield fingerprint({
-          ...place, origin: originOf({ topicId: topic.id }, addresses), id: `page:${topic.id}:${item.id}`, kind: 'page', title: item.title, who: item.title, text, state: 'active',
+          ...place, origin: originOf({ topicId: topic.id }, addresses), id, kind: 'page', title: item.title, who: item.title, text, state: 'active',
           createdAt: topic.createdAt, updatedAt: topic.createdAt, meta: {
             sectionPlugin: owner,
             ...(item.rowIds ? { rowIds: item.rowIds } : {}),
@@ -190,6 +208,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
   }
 
   async function reconcile(engine: MemoryEngine, force: boolean): Promise<boolean> {
+    reportedConflicts.clear();
     await bindSources();
     const next = new Catalogue();
     const rebuilt = force || engine.needsRebuild();
@@ -283,6 +302,39 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
   };
   const messageChanged = ({ message }: { message: Message }) => submit((engine) => syncMessage(engine, message.id, message.topicId));
   ctx.on('message.appended', messageChanged);
+  const syncFile = async (engine: MemoryEngine, topicId: string, relPath: string) => {
+    const topic = live(topicId);
+    if (!topic) return;
+    const id = fileId(topicId, relPath);
+    let doc: MemoryDoc | undefined;
+    for await (const current of fileDocs(topic, placeOf(topic), undefined, basename(relPath))) {
+      if (current.id === id) { doc = current; break; }
+    }
+    const was = known.get(topicId)?.get(id);
+    if (doc && was?.fingerprint !== doc.fingerprint) await put(engine, [doc]);
+    if (!doc && was) await drop(engine, topicId, [id]);
+  };
+  ctx.on('resource.changed', (change: ResourceChange) => {
+    if (change.kind === 'retention') return;
+    const refs = change.kind === 'moved' ? [change.resource, change.nextResource] : [change.resource];
+    const files: { topicId: string; path: string }[] = [];
+    const fullTopics = new Set<string>();
+    for (const ref of refs) {
+      const parsed = parseResource(ref);
+      if (parsed?.kind !== 'topic') continue;
+      if (artifact(parsed.path)) files.push({ topicId: parsed.topicId, path: parsed.path });
+      else if (parsed.path === 'artifacts' || parsed.path === '') fullTopics.add(parsed.topicId);
+    }
+    if (!files.length && !fullTopics.size) return;
+    submit(async (engine) => {
+      for (const { topicId, path } of files) await syncFile(engine, topicId, path);
+      for (const topicId of fullTopics) {
+        const topic = live(topicId);
+        if (topic) await refresh(engine, topic, 'files');
+      }
+    });
+  });
+
   const refreshPages = async (engine: MemoryEngine, ids: Iterable<string>, plugin: string) => {
     for (const id of ids) {
       const topic = live(id);
@@ -294,6 +346,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
   async function bindSources(name?: string): Promise<Set<string>> {
     const affected = new Set(Array.from(known.linked.get('plugin:' + name) ?? [], (page) => page.topicId));
     if (name) {
+      reportedConflicts.clear();
       for (const release of listeners.get(name) ?? []) await release();
       listeners.delete(name);
       scoped.delete(name);
@@ -306,7 +359,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       }
       if (!source.event || bound.has(plugin)) continue;
       const subscriptions = listeners.get(plugin) ?? [];
-      subscriptions.push(ctx.runtime._listen(source.event, (payload) => {
+      subscriptions.push(ctx.on(source.event, (payload) => {
         const change = payload as { topicIds: string[] } | { topicId: string };
         const ids = 'topicIds' in change ? change.topicIds : source.topics ? source.topics(change.topicId) : [change.topicId];
         submit((engine) => refreshPages(engine, ids, plugin));
@@ -352,8 +405,10 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       if (moved || !known.get(id)?.has(`topic:${id}`)) {
         await refresh(engine, topic, 'all');
         if (moved) {
-          for (const child of topics.list()) {
-            if (child.id !== id && topics.path(child.id).some((ancestor) => ancestor.id === id)) await refresh(engine, child, 'all');
+          for (const childId of topics.scopeIds(id, 'subtree')) {
+            if (childId === id) continue;
+            const child = live(childId);
+            if (child) await refresh(engine, child, 'all');
           }
         }
         return;
@@ -428,7 +483,8 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     const place = placeOf(topic);
     const file = match[3];
     if (match[1] === 'file' && (!file || !artifact(file))) return undefined;
-    const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, basename(file!)) : pageDocs(topic, place);
+    const owner = match[1] === 'page' ? known.get(topic.id)?.get(id)?.page?.plugin : undefined;
+    const docs = match[1] === 'file' ? fileDocs(topic, place, undefined, basename(file!)) : pageDocs(topic, place, owner);
     for await (const doc of docs) {
       if (doc.id === id && live(topic.id)) return { ...doc, where: whereOf(doc.origin) };
     }
@@ -442,9 +498,9 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     const hits: MemoryDoc[] = [];
     let before: Pick<Message, 'createdAt' | 'id'> | undefined = opts.until === undefined ? undefined : { createdAt: opts.until + 1, id: '' };
     let scanned = 0;
-    while (scanned < CANDIDATE_LIMIT) {
+    while (scanned < EXACT_WINDOW) {
       const page = await messages.search({ q: query, author: opts.authorId, topicIds: opts.topicIds, before,
-        limit: Math.min(opts.limit + 1, CANDIDATE_LIMIT - scanned) });
+        limit: Math.min(opts.limit + 1, EXACT_WINDOW - scanned) });
       for (const hit of page.hits) {
         if (opts.since !== undefined && hit.createdAt < opts.since) return { by: 'exact', total: hits.length, hits };
         const message = messages.get(hit.id);
@@ -474,7 +530,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     type Candidate = { id: string; stamp: Stamp };
     const recent = (a: Candidate, b: Candidate) => b.stamp.createdAt - a.stamp.createdAt || a.id.localeCompare(b.id);
     const window: Candidate[] = [];
-    const keep = literal ? CANDIDATE_LIMIT : opts.limit;
+    const keep = literal ? EXACT_WINDOW : opts.limit;
     let count = 0, visited = 0;
     function consider(id: string, stamp: Stamp) {
       if (!eligible(stamp)) return;
