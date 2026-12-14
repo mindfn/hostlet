@@ -64,6 +64,8 @@ export const operationErrorCause = (error: unknown): unknown =>
 export interface Caller {
   member?: Member;
   topicId?: string;
+  /** Default source message ID of the caller's live turn (if called during a member turn). */
+  messageId?: string;
   /** Why this member is asking for the operation. */
   why?: string;
   /** Optional floor destination override passed by a member tool call (`""` or `null` means main line). */

@@ -8708,6 +8708,7 @@ test('memory renders an independent engine by its capabilities and reruns a sear
         log: ['startup', 'latest log']
       },
     });
+    let searchOverride = null;
     render = () => {};
     const memory = mountMemory({
       shown: () => true, key: id => id, dialog: spec => { opened = spec; }, fail: error => { throw error; },
@@ -8735,6 +8736,7 @@ test('memory renders an independent engine by its capabilities and reruns a sear
           running = true;
         } else if (path === '/fixture/stop') running = false;
         else if (path.startsWith('/api/memory/search?')) {
+          if (searchOverride) return searchOverride;
           const mode = new URLSearchParams(path.split('?')[1]).get('mode');
           return {by: mode || engineStatus().modes[0].id, total: 0, hits: []};
         }
@@ -8791,6 +8793,11 @@ test('memory renders an independent engine by its capabilities and reruns a sear
   const filters = new URL(nav.run('calls.at(-1).path'), 'http://fixture').searchParams;
   assert.equal(filters.get('kinds'), 'note,file');
   assert.equal(filters.get('since'), '2025-01-01');
+  nav.run("searchOverride = { by: 'exact', degraded: 'busy', partial: true, total: 9, hits: [] }");
+  await nav.run('memory.actions.hlMemorySearch()');
+  assert.match(vm().by, /exact（已降级：并发检索较多，可稍后重试）.*至少 9 条/);
+  nav.run("S.lang = 'en'");
+  assert.match(vm().by, /exact \(fallback: busy, try again later\).*at least 9 found/);
 });
 
 test('returning to a new topic closes the workbench consistently without disabling it for the next topic', () => {
@@ -11269,7 +11276,7 @@ test('keys page shows local defaults and managed accounts together with deduplic
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 7, resetsAt: Date.now() + 1800_000 }] });
       }
       if (path === '/api/adapters/codex/quota/state?member=m_codex_env') {
-        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 63 }] });
+        return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 63 }], failure: { message: 'Codex 暂时无法读取账号额度' } });
       }
       if (path === '/api/adapters/kimi/quota/state?member=m_kimi_key') {
         return Promise.resolve({ windows: [{ label: '5 小时窗口', usedPercent: 25, resetsAt: Date.now() + 7200_000 }] });
@@ -11311,6 +11318,8 @@ test('keys page shows local defaults and managed accounts together with deduplic
   assert.deepEqual(vm.accounts[1].quota.rings.map((r: any) => r.num), [7]);
   assert.match(vm.accounts[2].sub, /成员配置 · Dex Other Login 在用/);
   assert.deepEqual(vm.accounts[2].quota.rings.map((r: any) => r.num), [63]);
+  assert.equal(vm.accounts[2].quotaNote, '', 'a quota read failure stays on the ring instead of an inline note');
+  assert.match(vm.accounts[2].quota.rings[0].tip, /Codex 暂时无法读取账号额度/);
   assert.equal(vm.accounts[3].title, 'Claude');
   assert.equal(vm.accounts[3].supportsQuota, false);
   assert.equal(vm.accounts[3].quota, null);

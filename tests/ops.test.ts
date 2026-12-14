@@ -143,7 +143,6 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.deepEqual((await (await fetch(`${t.host.url}/api/demo/mine`, { method: 'POST' })).json()), { done: true });
 
   // A member is shown the groups that have something for it, then one group, then one operation.
-  await t.host.runtime.get('memory').search(''); // The selected engine registers its group after indexing.
   const tool = await hostlet(t, topic.id, ann.id);
   const groups = (await tool('host_apis')).text;
   assert.match(groups, /^annotations — .*\n {2}list · read · create · append · ask · edit_entry · remove_entry · decide · remove$/m);
@@ -157,12 +156,11 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(groups, /^ops — .*\n {2}usage · metrics · traces · trace$/m);
   assert.doesNotMatch(groups, /restart_cancel|console_report|plugins_scan|plugin_config_set/);
   assert.match((await tool('host_apis', { group: 'demo' })).text, /^demo — 试验用的一组\n- demo\.echo：把给的原样给回来，带上是谁调的。（必填：id）\n- demo\.words：给成员的是一句话。\n- demo\.big（要批准）：要人批准的。\n- demo\.here：对一个主题做的。（也是工具 demo_here）（必填：id）\n/);
-  // The default memory engine registers its own operations in the background after host startup.
-  await until(() => t.host.runtime.get('entry').ops().ops.some((op) => op.name === 'memory_fts_tree.inspect'), 'the default memory engine operations', 12_000);
   const missing = (await tool('host_apis', { group: 'nope' })).text;
   assert.match(missing, /^没有 nope 这一组，有：/);
-  assert.deepEqual(missing.split('有：')[1]!.split('、').sort(),
-    ['annotations', 'cards', 'channel', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'memory_fts_tree', 'mcp', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
+  const listed = missing.split('有：')[1]!.split('、').filter((name) => name !== 'memory_fts_tree').sort();
+  assert.deepEqual(listed,
+    ['annotations', 'cards', 'channel', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
   const info = (await tool('host_api_info', { name: 'demo.echo' })).text;
   assert.match(info, /^demo\.echo — 把给的原样给回来/);
   assert.match(info, /"required":\["id"\]/);

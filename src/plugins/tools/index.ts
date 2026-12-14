@@ -277,7 +277,9 @@ export function toolsPlugin(home: Home): Plugin {
         };
         if (handler) {
           const version = raw.headers['mcp-protocol-version'];
-          const response = await handler.handle(body, who && { topicId: who.topicId, member: member! },
+          const activeTurn = who && a2a.live(who.topicId).find((turn) => turn.memberId === who.memberId);
+          const messageId = activeTurn?.replyTo ?? activeTurn?.read.at(-1);
+          const response = await handler.handle(body, who && { topicId: who.topicId, member: member!, ...(messageId ? { messageId } : {}) },
             typeof version === 'string' ? { protocolVersion: version } : {});
           const notification = typeof body?.method === 'string' && body.id === undefined;
           return notification || response === undefined ? accept() : response;
@@ -301,8 +303,10 @@ export function toolsPlugin(home: Home): Plugin {
             }
             const { tool, local } = registered;
             const { topicId, memberId } = who!;
-            const currentTurn = () => a2a.live(topicId).find((turn) => turn.memberId === memberId)?.turnId;
-            const turnId = ctx.runtime.hasHook('tools.result') ? currentTurn() : undefined;
+            const currentTurn = () => a2a.live(topicId).find((turn) => turn.memberId === memberId);
+            const activeTurn = currentTurn();
+            const turnId = ctx.runtime.hasHook('tools.result') ? activeTurn?.turnId : undefined;
+            const messageId = activeTurn?.replyTo ?? activeTurn?.read.at(-1);
             let result: { isError?: true; content: { type: 'text'; text: string }[] };
             try {
               const args = body.params?.arguments === undefined ? {} : body.params.arguments;
@@ -310,15 +314,15 @@ export function toolsPlugin(home: Home): Plugin {
                 const problem = check(tool.input as Schema, args, '', true);
                 if (problem) throw new ArgsError(tool.description ? `${problem}\n${tool.description}` : problem);
               }
-              const value = await tool.run(args, { topicId, member: member! });
+              const value = await tool.run(args, { topicId, member: member!, ...(messageId ? { messageId } : {}) });
               result = { content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }] };
             } catch (error) {
               result = { isError: true, content: [{ type: 'text', text: operationErrorText(error) }] };
             }
-            if (turnId && currentTurn() === turnId) {
+            if (turnId && currentTurn()?.turnId === turnId) {
               try {
                 const notes = await ctx.runtime.serial('tools.result', { topicId, memberId, turnId });
-                if (currentTurn() === turnId && !res.destroyed) {
+                if (currentTurn()?.turnId === turnId && !res.destroyed) {
                   const active = notes.filter((note) => {
                     try { return note.active?.() ?? true; }
                     catch (error) { ctx.runtime.onError('tools.result active', error); return false; }
@@ -329,7 +333,7 @@ export function toolsPlugin(home: Home): Plugin {
                     const finish = (written: boolean) => {
                       if (done) return;
                       done = true;
-                      const sent = written && currentTurn() === turnId;
+                      const sent = written && currentTurn()?.turnId === turnId;
                       for (const note of active) {
                         try { note.finished?.(sent); }
                         catch (error) { ctx.runtime.onError('tools.result finished', error); }

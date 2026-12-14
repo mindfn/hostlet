@@ -1,19 +1,20 @@
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { setImmediate } from 'node:timers/promises';
 import { object } from 'hostlet/sdk';
 import type {
-  Ctx, MemoryDoc, MemoryEngine, MemorySearchFilters, MemorySearchMode, MemoryService, RankedDoc,
+  Ctx, MemoryDoc, MemoryEngine, MemorySearchFilters, MemorySearchMode, MemorySearchResult, MemoryService, RankedDoc,
 } from 'hostlet/sdk';
 import { diversify, tfIdf } from './fts-tree-diversity.ts';
 import { entitiesOf, excerptNear, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
 import type { Passage } from './fts-tree-text.ts';
-import type { createCorpus } from '../corpus.ts';
-import { CANDIDATE_LIMIT, filters, ftsPhrase } from './search.ts';
+import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 
 const SCHEMA_VERSION = 1;
 const INDEX_BATCH = 200;
+const PASSAGE_BUDGET = 512;
 const QUERY_TERMS = 16;
 const SEED_LIMIT = 12;
 const EDGES_PER_SEED = 8;
@@ -35,6 +36,10 @@ type BridgeTrace = Entity & { seedId: string; id: string; score: number };
 type LexicalRow = { id: string; passageId: number; rank: number };
 type Candidate = { id: string; score: number; passageId?: number; terms?: string[] };
 type Indexed = { id: string; doc: string };
+export type TreeFallback = {
+  direct: (query: string, opts: MemorySearchFilters) => Promise<MemorySearchResult<RankedDoc> | undefined> | MemorySearchResult<RankedDoc> | undefined;
+  searchExact: (query: string, opts: MemorySearchFilters) => Promise<MemorySearchResult<RankedDoc>>;
+};
 
 // Keep unresolved references so a later insert or an undo restores incoming edges.
 // The edges table only contains relations between indexed documents.
@@ -98,7 +103,7 @@ function edgesOf(doc: MemoryDoc): Edge[] {
 const indexText = (text: string) => tokenize(text, true).join(' ');
 const idf = (documents: number, frequency: number) => Math.log1p((documents - frequency + 0.5) / (frequency + 0.5));
 
-export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createCorpus>, 'direct' | 'searchExact'>, register: MemoryService['registerEngine']): MemoryEngine {
+export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: MemoryService['registerEngine']): MemoryEngine {
   let db: DatabaseSync;
   let filename: string;
 
@@ -164,12 +169,12 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
     });
   }
 
-  function lexical(match: string, scope: Filter, limit = CANDIDATE_LIMIT, exclude: string[] = []): LexicalRow[] | undefined {
+  function lexical(match: string, scope: Filter, limit = PASSAGE_BUDGET, exclude: string[] = []): LexicalRow[] | undefined {
     const from = `FROM words JOIN passages p ON p.id = words.rowid JOIN docs m ON m.id = p.doc_id
       WHERE words MATCH ? AND m.id NOT IN (SELECT value FROM json_each(?))${scope.sql}`;
     const args = [match, JSON.stringify(exclude), ...scope.args];
     // Probe without BM25 or a sort, including when considering a common graph bridge.
-    if (db.prepare('SELECT 1 ' + from + ' LIMIT 1 OFFSET ?').get(...args, CANDIDATE_LIMIT)) return undefined;
+    if (db.prepare('SELECT 1 ' + from + ' LIMIT 1 OFFSET ?').get(...args, PASSAGE_BUDGET)) return undefined;
     const rows = db.prepare(`
       SELECT m.id, p.id AS passageId, bm25(words, 3.0, 2.0, 1.5, 1.0) AS rank
       ${from} ORDER BY rank, m.created_at DESC, m.id, p.start_line
@@ -296,7 +301,7 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
     const summary = stats();
     if (!q.trim()) return summary;
     const scope = filters({ limit: SEED_LIMIT });
-    const exactDocs = await corpus.direct(q.trim(), { limit: SEED_LIMIT });
+    const exactDocs = await fallback.direct(q.trim(), { limit: SEED_LIMIT });
     const query = exactDocs ? { tokens: tokenize(q), candidates: [], edges: [], bridges: [] } : queryIndex(q, scope, true);
     const seedIds = exactDocs ? exactDocs.hits.map(({ id }) => id)
       : query.candidates.slice(0, SEED_LIMIT).map(({ id }) => id);
@@ -331,6 +336,7 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
         if (batch.length === INDEX_BATCH) {
           upsert(batch);
           batch = [];
+          await setImmediate();
         }
       }
       upsert(batch);
@@ -355,7 +361,7 @@ export function registerFtsTree(ctx: Ctx, corpus: Pick<ReturnType<typeof createC
       const mode = opts.mode ?? MODES[0]!.id;
       const graph = mode === 'graph';
       const { tokens, candidates, edges, bridges, broad } = queryIndex(query, scope, graph);
-      if (broad) return { ...await corpus.searchExact(query, opts), degraded: 'broad' };
+      if (broad) return { ...await fallback.searchExact(query, opts), degraded: 'broad' };
       if (!graph) return { by: mode, total: candidates.length, hits: hitsOf(candidates, tokens, opts.limit, false) };
       const ranked = new Map<string, Candidate>(candidates.map((candidate) => [candidate.id, candidate]));
       for (const { id, score } of edges) {
