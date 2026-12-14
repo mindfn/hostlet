@@ -345,18 +345,34 @@ function hlTopicViewAvailability(id) {
   const views = hlViewEntries('panel', id).map(function (view) { return view.id; });
   return JSON.stringify([main, hlTopicViewSpec(id)?.panel, views]);
 }
+function hlAboutReadSoon(id) {
+  const topic = HL.topic;
+  if (topic?.id !== id) return;
+  clearTimeout(topic.aboutTimer);
+  topic.aboutTimer = setTimeout(function () {
+    if (HL.topic === topic) hlAboutRead(id);
+  }, 80);
+}
 function hlAboutRead(id) {
   const topic = HL.topic;
   if (topic?.id !== id) return Promise.resolve();
-  const reading = topic.aboutReading = {};
-  return Promise.all([hlFetch('GET', '/api/topics/' + id + '/about'), hlFetch('GET', '/api/topics/' + id + '/caps')])
+  clearTimeout(topic.aboutTimer);
+  // Direct callers (including initial navigation) and debounced events share one trailing read.
+  const reading = topic.aboutReading ||= {};
+  if (reading.pending) {
+    return reading.next ||= reading.pending.then(function () {
+      reading.next = null;
+      if (HL.topic === topic) return hlAboutRead(id);
+    });
+  }
+  return reading.pending = Promise.all([hlFetch('GET', '/api/topics/' + id + '/about'), hlFetch('GET', '/api/topics/' + id + '/caps')])
     .then(function (r) {
       if (HL.topic !== topic || topic.aboutReading !== reading) return;
       const views = hlTopicViewAvailability(id);
       HL.about = { id: id, about: r[0], caps: r[1] };
       if (S.route === 'chat' && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
       render(true);
-    }, function () {});
+    }, function () {}).finally(function () { reading.pending = null; });
 }
 function hlParticipantsRead(topic) {
   const reading = topic.participantsReading = {};
@@ -934,7 +950,8 @@ function hlConnect() {
       hlParticipantsRead(HL.topic);
     }
     if (views !== null && views !== hlTopicViewAvailability(id)) hlPanelApplyTopic(id);
-    if (here || upstream) hlAboutRead(id);
+    if (upstream || (here && (d.capsChanged?.length || d.refsBefore || d.tree))) hlAboutRead(id);
+    else if (here) hlAboutReadSoon(id);
   });
   on('topic.purged', function (d) {
     const gone = new Set(d.topicIds);

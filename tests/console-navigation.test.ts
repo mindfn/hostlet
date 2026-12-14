@@ -3414,6 +3414,77 @@ test('Files links the scroll of two documents of the same kind and nothing betwe
   assert.deepEqual(state(`[${files}.file.key, ${files}.compare.key, ${files}.file.canLink, sent.map(([name, m]) => [name, m.muted])]`),
     ['0:artifacts/d.md', '0:artifacts/w.mp4', false, [['w.mp4', false]]], 'when the link ends, the video it muted gets its sound back');
 });
+test('works console filters sources and coalesces visible overview and about requests', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    fixtureTopics([
+      { id: 'top_parent', title: 'parent', dir: '/p' },
+      { id: 'top_ref', title: 'ref', dir: '/r' },
+      { id: 'top_here', title: 'here', parentId: 'top_parent', refs: [{ topicId: 'top_ref' }], dir: '/h' },
+      { id: 'top_elsewhere', title: 'elsewhere', dir: '/e' },
+    ]);
+    HL.topic = hlTopic('top_here');
+    S.route = 'chat';
+    let visible = true, hold;
+    const gets = [], timers = new Set();
+    setTimeout = fn => { timers.add(fn); return fn; };
+    clearTimeout = fn => timers.delete(fn);
+    hlViewShown = id => id === 'overview' && visible;
+    render = () => {};
+    hlFetch = async (method, url) => {
+      gets.push(url.split('/').pop());
+      if (url.endsWith('/roots')) return [{ root: '0', dir: '/h' }];
+      if (hold) await hold.promise;
+      return url.endsWith('/works') ? [] : {};
+    };
+    const burst = (topicId, count, path) => {
+      const change = { topicId, kind: 'updated', resource: 'res:topic/' + topicId + '/artifacts',
+        entry: path && { path } };
+      for (let i = 0; i < count; i++) PLUG_INDEX.get('works').ui.events['resource.changed'](change);
+    };
+  `);
+  mountConsolePlugin(nav, 'works');
+  nav.run(`const worksUI = PLUG_INDEX.get('works').ui; worksUI.update()`);
+  const requests = async () => {
+    await flushConsolePromises();
+    nav.run('for (const fn of [...timers]) { timers.delete(fn); fn(); }');
+    await flushConsolePromises();
+    return JSON.parse(nav.run('JSON.stringify(gets.splice(0).sort())'));
+  };
+  assert.deepEqual(await requests(), ['roots', 'works']);
+  nav.run(`burst('top_elsewhere', 50, '/elsewhere/a'); worksUI.events['topic.updated']({topic:{id:'top_elsewhere'}})`);
+  assert.deepEqual(await requests(), []);
+  for (const id of ['top_here', 'top_parent', 'top_ref']) {
+    nav.run(`burst('${id}', 10000); worksUI.update()`);
+    assert.equal(nav.run('gets.length'), 0, 'even a render before the timer must not bypass debounce');
+    assert.deepEqual(await requests(), ['works'], id);
+  }
+
+  const mounted = `burst('top_here', 10, '/h/artifacts/a.txt')`;
+  nav.run(`hold = Promise.withResolvers(); ${mounted}`);
+  assert.deepEqual(await requests(), ['about', 'caps', 'works']);
+  nav.run(mounted);
+  assert.deepEqual(await requests(), [], 'both reads are single-flight');
+  nav.run('hold.resolve(); hold = null;');
+  assert.deepEqual(await requests(), ['about', 'caps', 'works'], 'one trailing refresh each');
+
+  nav.run(`visible = false; burst('top_here', 10); worksUI.update()`);
+  assert.deepEqual(await requests(), []);
+  nav.run('visible = true; worksUI.update()');
+  assert.deepEqual(await requests(), ['works']);
+  nav.run(`worksUI.events['topic.updated']({topic:hlTopic('top_here')})`);
+  assert.deepEqual(await requests(), ['works'], 'ordinary touches do not refetch roots');
+  nav.run(`worksUI.events['topic.updated']({topic:hlTopic('top_parent'), refsBefore:[]})`);
+  assert.deepEqual(await requests(), ['roots', 'works']);
+  nav.run(`hold = Promise.withResolvers(); ${mounted}`);
+  assert.deepEqual(await requests(), ['about', 'caps', 'works']);
+  nav.run(`HL.topic = hlTopic('top_elsewhere'); HL.about = null; hold.resolve(); hold = null; worksUI.update()`);
+  assert.deepEqual(await requests(), ['works']);
+  assert.equal(nav.run('HL.about'), null, 'old about response cannot land after navigation');
+  nav.run(`burst('top_elsewhere', 10); worksUI.dispose()`);
+  assert.deepEqual(await requests(), []);
+});
+
 test('file links and work rows follow Files and can return to the previous document', async () => {
   const nav = consoleNav(true);
   nav.run(`
@@ -3445,7 +3516,7 @@ test('file links and work rows follow Files and can return to the previous docum
     ['0:artifacts/demo.html', '/p/top_here/0/artifacts/demo.html', 'chat', []]);
   nav.run("A['plugin:works/hlFileMode']({ p: file, v: 'source' })");
   assert.deepEqual(state('[hlResourceProvider().fileModel(file, "top_here").preview, hlResourceProvider().fileModel(file, "top_here").showText]'), ['', true]);
-  nav.run("A['plugin:works/hlFileBack'](); VM['plugin:works/hlWorksOverview']();");
+  nav.run("A['plugin:works/hlFileBack'](); S.panel = 'overview'; ENGINE_PARTS.tabVisible = () => [S.panel]; VM['plugin:works/hlWorksOverview'](); S.panel = 'chat';");
   assert.equal(nav.run("VM['plugin:works/hlFiles']().file.key"), '0:artifacts/guide.md');
   await flushConsolePromises();
   await nav.run("A['plugin:works/hlWorkOpen']({ id: shared })");

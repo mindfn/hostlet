@@ -1196,9 +1196,10 @@ test('annotation subscriptions follow source and topic lifecycle by their origin
     ...anchor, id: topic.id, event: 'annotate', payload: { body: 'Observed before the rename' },
   }) as WorkOp;
   t.say(parent.id, `${mention('reviewer')} rename while working\n!ask`);
-  await until(() => t.a2a.live(parent.id).length === 1, 'the first artifact snapshot');
+  await until(() => t.a2a.live(parent.id)[0]?.dispatchedAt !== undefined, 'the first artifact snapshot');
   renameSync(join(parent.dir, 'artifacts', 'before.md'), join(parent.dir, 'artifacts', 'after.md'));
   await t.a2a.stop(parent.id, reviewer.id, { force: true });
+  await entry.invoke('works.list', { id: parent.id, scope: 'own' });
   assert.equal((await read(ref)).resource, newFile);
   assert.equal((await read(ref)).id, ref.annotationId);
   assert.deepEqual((await read(ref)).locator, anchor.locator);
@@ -1369,7 +1370,9 @@ test('CLI file changes use turn boundaries, keep explicit writes and leave overl
   symlinkSync(external, path('elsewhere.txt'));
   const open = async (handle: string, id: string) => {
     t.say(topic.id, `${mention(handle)} edit files\n!ask`);
-    await until(() => t.a2a.live(topic.id).some((turn) => turn.memberId === id), `${handle}'s turn to start`);
+    /* The opening file snapshot is part of the first turn's input assembly: once the turn is actually
+       dispatched to its echo instance, the baseline exists and CLI writes belong to the turn. */
+    await until(() => t.a2a.live(topic.id).some((turn) => turn.memberId === id && turn.dispatchedAt !== undefined), `${handle}'s turn to start`);
   };
   await open('ann', ann.id);
   writeFileSync(path('cli.txt'), 'Created during Ann’s turn');
@@ -1442,11 +1445,13 @@ test('resource.changed reports registration, writes, removal, cleanup and a rena
   const revision = report.topics.find((row) => row.id === topic.id)!.categories.file.revision;
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.say(topic.id, `${mention('ann')} edit files\n!ask`);
-  await until(() => t.a2a.live(topic.id).length === 1, 'the host to take the opening file snapshot');
+  await until(() => t.a2a.live(topic.id)[0]?.dispatchedAt !== undefined, 'the host to take the opening file snapshot');
   await entry.invoke('host.storage_clean', { topics: [{ topicId: topic.id, category: 'file', revision }] });
   renameSync(file('before.txt'), file('after.txt'));
   unlinkSync(file('gone.txt'));
   await t.a2a.stop(topic.id, ann.id, { force: true });
+  /* The closing capture is asynchronous: listing through the operation waits for the queued boundary. */
+  await entry.invoke('works.list', { id: topic.id });
   assert.deepEqual(changes.sort((a, b) => a.resource.localeCompare(b.resource)), [
     { topicId: topic.id, resource: resource('before.txt'), kind: 'moved', nextResource: resource('after.txt') },
     { topicId: topic.id, resource: resource('gone.txt'), kind: 'deleted' },
