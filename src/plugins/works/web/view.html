@@ -1277,7 +1277,8 @@ function connectViewer() {
   });
   stream.addEventListener('resource.changed', (event) => {
     const change = JSON.parse(event.data);
-    if (change.kind === 'updated' && change.resource === resource) fileEditor?.changed();
+    const aggregate = change.kind === 'updated' && change.resource === 'res:topic/' + change.topicId + '/artifacts' && resource?.startsWith(change.resource + '/');
+    if (change.kind === 'updated' && (change.resource === resource || aggregate)) fileEditor?.changed();
     if (change.kind === 'moved') {
       // Embedded viewers share the console's store, which already handles this event.
       if (draftOwner === window) documentDraftStore(draftOwner).move(change);

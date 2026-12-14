@@ -15,6 +15,10 @@ fi
 if [ "${1:-}" = --prepare ]; then shift; fi
 repo=$(cd -- "${HOSTLET_REPO:-$script_dir/..}" && pwd -P)
 candidate=$(git -C "$repo" rev-parse --verify --end-of-options "${1:?给出候选提交号}^{commit}")
+slot_script="$plugin_dir/scripts/dev-slot.mjs"
+if [ -z "${HOSTLET_MERGE_LOOP_SLOTTED:-}" ] && [ -f "$slot_script" ]; then
+  HOSTLET_MERGE_LOOP_SLOTTED=1 exec node "$slot_script" --label "merge-loop:${candidate:0:8}" -- bash "$0" --prepare "$candidate"
+fi
 git -C "$repo" fetch --quiet origin main
 if ! git -C "$repo" merge-base --is-ancestor refs/remotes/origin/main refs/heads/main; then
   echo '请先同步 origin/main 再验证候选提交' >&2

@@ -1,19 +1,20 @@
 import { execFileSync } from 'node:child_process';
 import { hash } from 'node:crypto';
 import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, realpathSync, rmSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve, sep, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   array, check, createFileLock, errorText, fileMime, HANDLED, HttpError, inTopicArtifacts, isDirRef, locatorField, log, newId,
   object, packageRoot, parseResource, refResource, replaceFile, resourceField, resourceWithin, sandboxUserContent,
-  sendUserFile, topicResource, validateLocator, workResource, writeExclusiveFile,
+  sendUserFile, topicPathResource, topicResource, validateLocator, workResource, writeExclusiveFile,
 } from 'hostlet/sdk';
 import type {
   Caller, ContextBlock, FileBasis, Home, Locator, Plugin, ResolvedResource, ResourceChange,
   ResourceRef, Topic, TopicCleanupEntry, Work, WorkEvent, WorkOp, WorkReceiver, WorkSource,
 } from 'hostlet/sdk';
 import { EVENT_SIZE, eventFields, publicEvent, recentEvents } from './events.ts';
-import { fileVersion, localFile, localFiles, sameVersion } from './files.ts';
+import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, sameVersion, snapshotFiles } from './files.ts';
 import type { FileAttribution, FileAuthor, FileVersion, LocalFile } from './files.ts';
 import { registerProjectFiles } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
@@ -74,8 +75,19 @@ export default function worksPlugin(home: Home): Plugin {
       }));
       const actorOf = (caller: Caller) => caller.member?.id ?? members.people()[0]!.id;
       const entry = ctx.get('entry');
-      type FileTurns = { files: Map<ResourceRef, LocalFile>; active: Map<string, string> };
+      type FileTurns = { files: Map<ResourceRef, LocalFile>; skipped: Set<ResourceRef>; active: Map<string, string>; uncertain?: boolean };
       const fileTurns = new Map<string, FileTurns>();
+      /* Every synchronous write of a topic's works.json bumps this revision, so an async capture
+         that read the book earlier notices the overlap before replacing it. */
+      const revisions = new Map<string, number>();
+      const bumpRevision = (id: string) => revisions.set(id, (revisions.get(id) ?? 0) + 1);
+      const tails = new Map<string, Promise<void>>();
+      const enqueue = (id: string, fn: () => Promise<void>) => {
+        const next = (tails.get(id) ?? Promise.resolve()).then(fn).catch((error) => ctx.runtime.onError('works: file snapshot', error));
+        tails.set(id, next);
+        void next.then(() => { if (tails.get(id) === next) tails.delete(id); });
+      };
+      ctx.effect(async () => { await Promise.allSettled([...tails.values()]); fileTurns.clear(); tails.clear(); });
       const changed = (change: ResourceChange) => queueMicrotask(() => {
         ctx.runtime.emit('resource.changed', change);
         if (change.resource.startsWith('res:work/')) ctx.runtime.emit('address.changed', { addresses: [change.resource] });
@@ -100,8 +112,11 @@ export default function worksPlugin(home: Home): Plugin {
         for (const refId of before.keys()) changed({ topicId: topic.id, kind: 'deleted', resource: refResource(refId, '') });
       });
       ctx.on('topic.purged', ({ topicIds }) => {
-        if (!linkIndex) return;
-        for (const id of topicIds) linkIndex.delete(id);
+        for (const id of topicIds) {
+          linkIndex?.delete(id);
+          fileTurns.delete(id);
+          revisions.delete(id);
+        }
       });
       ctx.effect(entry.group('works', '一个主题的产物、工作台观测和查看器操作'));
       ctx.hook('address.labels', ({ addresses }) => {
@@ -138,10 +153,58 @@ export default function worksPlugin(home: Home): Plugin {
         files?: Record<string, FileAttribution>;
       };
       const bookOf = (topic: Topic): Book => ({ items: [], pinned: [], heads: {}, ...(existsSync(join(topic.dir, 'works.json')) ? JSON.parse(readFileSync(join(topic.dir, 'works.json'), 'utf8')) as Partial<Book> : {}) });
+      const bookFile = (topic: Topic) => join(topic.dir, 'works.json');
       const save = (topic: Topic, book: Book) => {
-        writeFileSync(join(topic.dir, 'works.json'), `${JSON.stringify(book, null, 2)}\n`);
+        writeFileSync(bookFile(topic), `${JSON.stringify(book, null, 2)}\n`);
+        bumpRevision(topic.id);
         if (linkIndex && !topic.deletedAt) linkIndex.set(topic.id, linksIn(book));
         topics.touch(topic.id);
+      };
+      const readBookAsync = async (topic: Topic): Promise<Book> => {
+        try {
+          return { items: [], pinned: [], heads: {}, ...JSON.parse(await readFile(bookFile(topic), 'utf8')) as Partial<Book> };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { items: [], pinned: [], heads: {} };
+          throw error;
+        }
+      };
+      const conflictError = () => Object.assign(new Error('works.json 在盘点期间被改写'), { conflict: true });
+      /* Stage the new book next to works.json, then replace it only while no synchronous write has
+         landed since `revision` was read; the check and the rename happen without a yield. */
+      const saveAsync = async (topic: Topic, book: Book, revision: number) => {
+        const file = bookFile(topic);
+        const temp = join(topic.dir, '.' + newId('works'));
+        let staged = false, moved = false;
+        try {
+          await writeFile(temp, `${JSON.stringify(book, null, 2)}\n`, { flag: 'wx' });
+          staged = true;
+          await replaceFile(temp, file, () => {
+            /* The check and the rename happen without a yield: the topic must still be alive and no
+               synchronous write may have landed since this revision was read. */
+            const current = topics.get(topic.id);
+            if (!current || current.archivedAt !== null || current.deletedAt !== null ||
+                (revisions.get(topic.id) ?? 0) !== revision) throw conflictError();
+            return true;
+          });
+          moved = true;
+        } finally {
+          /* Only ever remove a temp file this write staged itself; a colliding name is never ours. */
+          if (staged && !moved) await rm(temp, { force: true }).catch(() => { /* best-effort cleanup of the staged book */ });
+        }
+        bumpRevision(topic.id);
+        if (linkIndex && !topic.deletedAt) linkIndex.set(topic.id, linksIn(book));
+        topics.touch(topic.id);
+      };
+      /* Files worth a direct lookup even when their directory stayed outside the enumeration budget:
+         registered file items, pinned entries and explicitly written files — not historic auto rows. */
+      const explicitIds = (topic: Topic, book: Book) => {
+        const ids = new Set<ResourceRef>();
+        for (const item of book.items) if (item.kind === 'file') ids.add(item.id);
+        for (const id of book.pinned) ids.add(id as ResourceRef);
+        for (const [id, attribution] of Object.entries(book.files ?? {})) {
+          if (attribution.created?.basis === 'write' || attribution.updated?.basis === 'write') ids.add(id as ResourceRef);
+        }
+        return new Set([...ids].filter((id) => inTopicArtifacts(topic.id, id)));
       };
       const rewriteFileRecords = (book: Book, rewrite: (id: string) => string | undefined) => {
         let dirty = false;
@@ -193,6 +256,8 @@ export default function worksPlugin(home: Home): Plugin {
             }
           }
         } finally {
+          /* Snapshot moves and deletes shift coverage even when no book write happened. */
+          if (change.kind === 'moved' || change.kind === 'deleted') bumpRevision(change.topicId);
           changed(change);
         }
       };
@@ -210,7 +275,7 @@ export default function worksPlugin(home: Home): Plugin {
       };
       const ownList = (topic: Topic): Work[] => {
         const book = bookOf(topic);
-        const local = localFiles(topic, true);
+        const local = localFiles(topic, true, explicitIds(topic, book));
         const rows = new Map([...local].map(([id, file]) => [id, madeFile(id, file)]));
         const pinned = new Set(book.pinned);
         let roots: ReturnType<typeof rootsOf> | undefined;
@@ -603,7 +668,9 @@ export default function worksPlugin(home: Home): Plugin {
           if (!removed.length) return removed;
           const gone = removed.map(({ resource }) => resource);
           try {
-            if (rewriteFileRecords(book, (res) => gone.some((root) => resourceWithin(res, root)) ? undefined : res)) save(topic, book);
+            /* The removals were awaited: the book read before them is stale, rewrite the current one. */
+            const latest = bookOf(topic);
+            if (rewriteFileRecords(latest, (res) => gone.some((root) => resourceWithin(res, root)) ? undefined : res)) save(topic, latest);
             else topics.touch(topic.id);
           } finally {
             const base = existsSync(topic.dir) ? realpathSync.native(topic.dir) : topic.dir;
@@ -714,73 +781,190 @@ export default function worksPlugin(home: Home): Plugin {
       };
 
       // ── file authorship: compare at each turn boundary ─────────────────────────
-      const fileChanged = (book: Book, id: ResourceRef, version: FileVersion, created: boolean, author?: FileAuthor): WorkOp => {
-        book.files ??= {};
-        const original = created ? author : book.files[id]?.created;
-        book.files[id] = { version, ...(original ? { created: original } : {}), ...(author ? { updated: author } : {}) };
+      const fileChanged = (book: Book | undefined, id: ResourceRef, version: FileVersion, created: boolean, author?: FileAuthor): WorkOp => {
+        if (book) {
+          book.files ??= {};
+          const original = created ? author : book.files[id]?.created;
+          book.files[id] = { version, ...(original ? { created: original } : {}), ...(author ? { updated: author } : {}) };
+        }
         return {
           resource: id, event: created ? 'create' : 'update', by: author?.by ?? '',
           at: Date.now(), payload: { basis: author?.basis ?? 'unknown' },
         };
       };
-      const captureFiles = (topic: Topic, state: FileTurns, files: Map<ResourceRef, LocalFile>) => {
-        const book = bookOf(topic);
-        const changedFile = (kind: 'created' | 'updated' | 'deleted', resource: ResourceRef): ResourceChange => ({ topicId: topic.id, resource, kind });
-        const appeared = new Map([...files].filter(([id, file]) => file.identity && !state.files.has(id)).map(([id, file]) => [file.identity!, id]));
-        const moved = new Map<ResourceRef, LocalFile>();
-        const pending: ResourceChange[] = [];
-        let metadataChanged = false;
-        for (const [resource, prior] of state.files) {
-          if (files.has(resource)) continue;
-          const nextResource = prior.identity && appeared.get(prior.identity);
-          if (nextResource) {
-            updateFileRecords(book, resource, nextResource);
-            metadataChanged = true;
-            moved.set(nextResource, prior);
-            pending.push({ topicId: topic.id, resource, kind: 'moved', nextResource });
-          } else {
-            if (book.files?.[resource]) {
-              delete book.files[resource];
-              metadataChanged = true;
-            }
-            pending.push(changedFile('deleted', resource));
+      /* A directory whose contents stayed outside the enumeration budget covers everything beneath it:
+         nothing there may be treated as deleted or created, because the scan never saw it. Ancestors are
+         tested by walking the resource up, never by scanning the skipped set per entry. */
+      const coveredBy = (resource: ResourceRef, skipped: Set<ResourceRef>) => {
+        let at: string = resource;
+        for (;;) {
+          if (skipped.has(at as ResourceRef)) return true;
+          const slash = at.lastIndexOf('/');
+          if (slash < 0) return false;
+          at = at.slice(0, slash);
+        }
+      };
+      const artifactsRoot = (topic: Topic) => topicPathResource(topic.id, 'artifacts');
+      /* Compare one asynchronous snapshot with the state of the active turns. Pure bookkeeping happens on the
+         book copy; the capture writes it back atomically and appends the observations in one write. */
+      const captureAsync = async (topic: Topic, state: FileTurns) => {
+        for (let attempt = 0; ; attempt++) {
+          const live = topics.get(topic.id);
+          if (!live || live.deletedAt !== null || live.archivedAt !== null) return; // a trashed or archived topic discards the stale capture
+          if (attempt >= 5) throw new Error('works.json 在盘点期间持续被改写');
+          const revision = revisions.get(topic.id) ?? 0;
+          const baseFiles = new Map(state.files);
+          const baseSkipped = new Set(state.skipped);
+          let book: Book;
+          try {
+            book = await readBookAsync(live);
+          } catch (error) {
+            /* A synchronous write landing inside the read can corrupt the parse; retry against the new revision. */
+            if ((revisions.get(topic.id) ?? 0) !== revision) continue;
+            throw error;
           }
+          const explicit = explicitIds(live, book);
+          const snap = await snapshotFiles(live, explicit);
+          if ((revisions.get(topic.id) ?? 0) !== revision) continue;
+          const changedFile = (kind: 'created' | 'updated' | 'deleted', resource: ResourceRef): ResourceChange => ({ topicId: topic.id, resource, kind });
+          const appeared = new Map([...snap.files].filter(([id, file]) => file.identity && !baseFiles.has(id)).map(([id, file]) => [file.identity!, id]));
+          const movedPairs: [ResourceRef, ResourceRef][] = [];
+          const moved = new Map<ResourceRef, LocalFile>();
+          const deleted: ResourceRef[] = [];
+          let metadataChanged = false;
+          for (const [resource, prior] of baseFiles) {
+            if (snap.files.has(resource)) continue;
+            if (coveredBy(resource, snap.skipped)) continue; // unknown coverage, never a delete
+            const nextResource = prior.identity && appeared.get(prior.identity) as ResourceRef | undefined;
+            if (nextResource && !coveredBy(nextResource, baseSkipped)) {
+              movedPairs.push([resource, nextResource]);
+              moved.set(nextResource, prior);
+            } else {
+              if (book.files?.[resource]) {
+                delete book.files[resource];
+                metadataChanged = true;
+              }
+              deleted.push(resource);
+            }
+          }
+          if (movedPairs.length) {
+            /* Exact file pairs in one pass over the records — never collapse them into a directory move,
+               two unrelated files leaving the same parent must not relocate everything beneath it. */
+            const lookup = new Map(movedPairs);
+            if (rewriteFileRecords(book, (id) => lookup.get(id as ResourceRef) ?? id)) metadataChanged = true;
+          }
+          const by = !state.uncertain && state.active.size === 1 ? state.active.values().next().value : undefined;
+          const author: FileAuthor | undefined = by ? { by, basis: 'turn' } : undefined;
+          /* New automatic attribution rows stay inside the enumeration budget: explicit, pinned and
+             already written rows never wait for a slot, but the book does not grow without bound as
+             coverage rotates. Events go out regardless. */
+          let slots = ARTIFACT_LIMIT - Object.keys(book.files ?? {}).filter((id) =>
+            inTopicArtifacts(topic.id, id as ResourceRef) && !explicit.has(id as ResourceRef)).length;
+          const observations: WorkOp[] = [];
+          const createdUpdated: ResourceChange[] = [];
+          for (const [resource, file] of snap.files) {
+            const prior = baseFiles.get(resource) ?? moved.get(resource);
+            if (!prior && coveredBy(resource, baseSkipped)) continue; // newly visible coverage is not a creation
+            if (sameVersion(prior?.version, file.version) || sameVersion(book.files?.[resource]?.version, file.version)) continue;
+            const existed = !!prior || !!book.files?.[resource];
+            const recordable = book.files?.[resource] || explicit.has(resource) || slots-- > 0;
+            observations.push(fileChanged(recordable ? book : undefined, resource, file.version, !existed, author));
+            if (!moved.has(resource)) createdUpdated.push(changedFile(existed ? 'updated' : 'created', resource));
+          }
+          const dirty = observations.length || metadataChanged;
+          if (dirty) {
+            try {
+              await saveAsync(live, book, revision);
+            } catch (error) {
+              if ((error as { conflict?: boolean }).conflict) continue; // rescan against the latest book
+              throw error;
+            }
+            if (observations.length) {
+              await appendFile(opsFile(live), observations.map((op) => JSON.stringify(op) + '\n').join(''));
+            }
+          }
+          // A successful replace advances our own revision. Never retry a committed journal batch.
+          const current = topics.get(topic.id);
+          if (!current || current.deletedAt !== null || current.archivedAt !== null) return;
+          /* Reconcile with the live state after the awaits: entries an explicit write, cleanup or move
+             touched concurrently keep their newer value instead of the capture's stale one. */
+          const nextFiles = snap.files;
+          for (const [resource, entry] of state.files) {
+            if (baseFiles.get(resource) !== entry) nextFiles.set(resource, entry); // concurrently updated by authoredWrite or a move
+          }
+          for (const resource of baseFiles.keys()) {
+            if (!state.files.has(resource)) nextFiles.delete(resource); // concurrently removed by cleanup or a move
+          }
+          state.files = nextFiles;
+          state.skipped = snap.skipped;
+          state.uncertain = false;
+          /* Batch the invalidations: several creations, updates or deletes — or any coverage shift — are one
+             root updated event; a single precise change keeps its exact address. */
+          const coverageChanged = baseSkipped.size !== snap.skipped.size || [...baseSkipped].some((key) => !snap.skipped.has(key));
+          const aggregate = coverageChanged || createdUpdated.length > 1 || deleted.length > 1;
+          if (aggregate) changed({ topicId: topic.id, resource: artifactsRoot(topic), kind: 'updated' });
+          else if (createdUpdated.length) changed(createdUpdated[0]!);
+          if (deleted.length === 1) changed(changedFile('deleted', deleted[0]!));
+          let moveCount = 0;
+          for (const [from, to] of movedPairs) {
+            changed({ topicId: topic.id, resource: from, kind: 'moved', nextResource: to });
+            if (++moveCount % 16 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          return;
         }
-        const by = state.active.size === 1 ? state.active.values().next().value : undefined;
-        const author: FileAuthor | undefined = by ? { by, basis: 'turn' } : undefined;
-        const observations: WorkOp[] = [];
-        for (const [resource, file] of files) {
-          const prior = state.files.get(resource) ?? moved.get(resource);
-          if (sameVersion(prior?.version, file.version) || sameVersion(book.files?.[resource]?.version, file.version)) continue;
-          observations.push(fileChanged(book, resource, file.version, !prior, author));
-          if (!moved.has(resource)) pending.push(changedFile(prior ? 'updated' : 'created', resource));
+      };
+      const scanBaseline = async (topic: Topic): Promise<FileTurns> => {
+        const book = await readBookAsync(topic);
+        const snap = await snapshotFiles(topic, explicitIds(topic, book));
+        return { files: snap.files, skipped: snap.skipped, active: new Map() };
+      };
+      /* A failed capture leaves coverage uncertain: later boundaries must not guess authorship. */
+      const captureGuarded = async (topic: Topic, state: FileTurns) => {
+        try {
+          await captureAsync(topic, state);
+        } catch (error) {
+          state.uncertain = true;
+          throw error;
         }
-        if (observations.length || metadataChanged) {
-          save(topic, book);
-          for (const observation of observations) record(topic, observation);
-        }
-        state.files = files;
-        for (const change of pending) changed(change);
       };
       ctx.on('turn.started', ({ turn }) => {
         const topic = topics.get(turn.topicId);
         if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
-        const state = fileTurns.get(topic.id);
-        if (state) {
-          try { captureFiles(topic, state, localFiles(topic)); }
-          finally { state.active.set(turn.turnId, turn.memberId); }
-        } else fileTurns.set(topic.id, { files: localFiles(topic), active: new Map([[turn.turnId, turn.memberId]]) });
+        enqueue(topic.id, async () => {
+          const live = topics.get(turn.topicId);
+          if (!live || live.deletedAt !== null || live.archivedAt !== null) return;
+          const state = fileTurns.get(live.id);
+          if (!state) {
+            const baseline = await scanBaseline(live);
+            baseline.active.set(turn.turnId, turn.memberId);
+            fileTurns.set(live.id, baseline);
+            return;
+          }
+          try {
+            await captureGuarded(live, state);
+          } finally {
+            state.active.set(turn.turnId, turn.memberId);
+          }
+        });
       });
       ctx.on('turn.ended', ({ turn }) => {
-        const state = fileTurns.get(turn.topicId);
-        if (!state?.active.has(turn.id)) return;
-        try {
-          const topic = topics.get(turn.topicId);
-          if (topic && topic.deletedAt === null && topic.archivedAt === null) captureFiles(topic, state, localFiles(topic));
-        } finally {
-          state.active.delete(turn.id);
-          if (!state.active.size) fileTurns.delete(turn.topicId);
-        }
+        enqueue(turn.topicId, async () => {
+          const state = fileTurns.get(turn.topicId);
+          if (!state?.active.has(turn.id)) return;
+          try {
+            const topic = topics.get(turn.topicId);
+            if (topic && topic.deletedAt === null && topic.archivedAt === null) await captureGuarded(topic, state);
+          } finally {
+            state.active.delete(turn.id);
+            if (!state.active.size) fileTurns.delete(turn.topicId);
+          }
+        });
+      });
+      /* A CLI must not write before its opening baseline exists: the first turn of a burst waits for the
+         queued opening snapshot, without adding anything to its prompt. */
+      ctx.hook('turn.init', async ({ topicId, append }) => {
+        if (!append) await tails.get(topicId);
+        return undefined;
       });
 
       // ── commits: what was committed during this topic's turns, in the repositories it references ──
@@ -805,9 +989,11 @@ export default function worksPlugin(home: Home): Plugin {
       ctx.on('turn.started', ({ turn }) => {
         const topic = topics.get(turn.topicId);
         if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
+        const repos = reposOf(topic.id);
+        if (!repos.length) return;
         const book = bookOf(topic);
         let changedHead = false;
-        for (const { refId, path } of reposOf(topic.id)) {
+        for (const { refId, path } of repos) {
           const old = book.heads[refId];
           const head = headOf(path);
           // A replacement clone can have no common objects with the repository that supplied the last checkpoint.
@@ -817,17 +1003,19 @@ export default function worksPlugin(home: Home): Plugin {
             changedHead = true;
           }
         }
-        if (changedHead) writeFileSync(join(topic.dir, 'works.json'), `${JSON.stringify(book, null, 2)}\n`);
+        if (changedHead) { writeFileSync(bookFile(topic), `${JSON.stringify(book, null, 2)}\n`); bumpRevision(topic.id); }
       });
       ctx.on('turn.ended', ({ turn }) => {
         const topic = topics.get(turn.topicId);
         if (!topic || topic.deletedAt !== null || topic.archivedAt !== null) return;
+        const repos = reposOf(topic.id);
+        if (!repos.length) return;
         const book = bookOf(topic);
         const claimed = new Set<string>(existsSync(claimedFile) ? JSON.parse(readFileSync(claimedFile, 'utf8')) as string[] : []);
         const hashes = new Set([...claimed].map((claim) => claim.slice(claim.indexOf(':') + 1)));
         const found: Stored[] = [];
         let advanced = false;
-        for (const { refId, path } of reposOf(topic.id)) {
+        for (const { refId, path } of repos) {
           const head = headOf(path);
           const old = book.heads[refId];
           if (old === undefined || head === old) continue;
@@ -880,8 +1068,11 @@ export default function worksPlugin(home: Home): Plugin {
           target: { type: 'string', description: '按资源地址查一项' },
         }, ['id']),
         http: ['GET', '/api/topics/:id/works'], topic: 'id', agent: true,
-        run({ id, scope, target }) {
+        async run({ id, scope, target }) {
           const topic = need(id);
+          /* Listing through the operation waits for queued turn-boundary captures, so a caller right
+             after a turn sees the attribution that boundary produced. The plain service stays synchronous. */
+          await tails.get(topic.id);
           const available = scope === 'own' ? ownList(topic) : scope === 'shared' ? sharedList(topic) : list(topic);
           const selected = target ? available.filter((work) => work.resource === target) : available;
           const retentionOf = retentionFor(topic);

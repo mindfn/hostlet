@@ -641,7 +641,7 @@ test('manually deleting recovery outage notice survives polls, plugin reload, an
 
   reachable = true;
   await api(t, 'POST', '/api/recovery/probe');
-  await until(() => t.a2a.live(topic.id).length === 1, 'recovery to start retrying');
+  await until(() => calls.length === 2 && t.a2a.live(topic.id).some((turn) => turn.turnId === calls[1]!.input.turnId), 'the first retry to reach the client');
   finish(calls[1]!, 'completed');
   await until(() => calls.length === 3, 'queued second reply to start');
   finish(calls[2]!, 'completed');
@@ -782,6 +782,7 @@ test('new floor progress cancels cooldown and outage recovery, while unrelated o
   t.a2a.send({ topicId: topic.id, from: { kind: 'system', id: 'test' }, targets: [bob.id], content: 'bob tries in the floor', replyTo: first.root.id, visibility: [bob.id, owner.id] });
   await until(() => t.a2a.live(topic.id).some((item) => item.memberId === bob.id), 'bob failure turn to start');
   const failedBobTurn = t.a2a.live(topic.id).find((item) => item.memberId === bob.id)!;
+  await until(() => calls.some((call) => call.input.turnId === failedBobTurn.turnId), 'bob turn to reach the client');
   failTurn(calls.find((call) => call.input.turnId === failedBobTurn.turnId)!, 'account', 'bob quota');
   assert.equal((await status(t)).cooldowns.length, 1);
   t.messages.publish({ topicId: topic.id, from: owner, content: 'human progress', replyTo: first.root.id });

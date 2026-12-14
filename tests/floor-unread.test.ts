@@ -977,17 +977,18 @@ test('a turn resumed after a restart can read a later same-floor message without
     host.a2a.send({ topicId, from: owner, targets: [ann.id], content, ...args }).message;
   const turns = (host: typeof t) => host.a2a.turns(topicId).filter((turn) => turn.memberId === ann.id).sort((a, b) => a.startedAt - b.startedAt);
   const pending = (host: typeof t, id: string) => host.a2a.pending({ topicId, memberId: ann.id }).some((item) => item.messageId === id);
+  const dispatched = () => t.a2a.live(topicId).some((turn) => turn.memberId === ann.id && turn.dispatchedAt !== undefined);
 
   const root = send(t, 'Floor root', { targets: [] });
   send(t, 'Work through the release\n!slow 3000', { replyTo: root.id });
-  await until(() => t.a2a.live(topicId).length === 1, 'the turn to be running before the restart');
+  await until(dispatched, 'the original turn to reach the client before the restart');
   const home = t.home;
   await t.close(true);
   t = await testHost(home);
   // Recovery of the cut turn is the host's: it may already have started by the time the host is back.
   const interrupted = turns(t)[0]!;
   if (!t.a2a.live(topicId).length && turns(t).length === 1) t.a2a.retry(topicId, interrupted.replyId, interrupted.id);
-  await until(() => t.a2a.live(topicId).length === 1, 'the recovery turn to run');
+  await until(dispatched, 'the recovery turn to reach the client');
   const late = send(t, 'One more thing in this floor', { replyTo: root.id });
   const client = await mcp(t, topicId, ann.id);
   const read = await client.tool('hostlet', 'topic_read', { thread: late.id, limit: 1 });
