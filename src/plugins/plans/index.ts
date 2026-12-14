@@ -1813,7 +1813,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         autoFailed.delete(plan.id);   // its hour is up and the scheduler has looked at it
       }
       if (!member || member.kind !== 'agent' || !member.enabled) return { hold: { reason: 'unavailable', ...(memberId ? { member: memberId } : {}) } };
-      if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').memberIssue(member.id, OWNER_ID)) return { hold: { reason: 'memberIssue', member: member.id } };
+      if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').status(member.id, OWNER_ID).state !== 'ok') return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
       const open = ledger.openEntries();
       const working = open.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
@@ -1879,7 +1879,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const deliveryPlace = (plan: Plan, memberId: string) => {
       if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
       const health = ctx.runtime.has('memberHealth') ? ctx.runtime.get('memberHealth') : undefined;
-      if (!health?.memberIssue(memberId, OWNER_ID)) return reminderPlace(ctx.runtime, plan, memberId);
+      if (!health || health.status(memberId, OWNER_ID).state === 'ok') return reminderPlace(ctx.runtime, plan, memberId);
     };
     const blockedWaits = blockedPlanWaits(ctx, everywhere);
     function returnUndelivered(planId: string, { fact, step }: BlockedWait) {

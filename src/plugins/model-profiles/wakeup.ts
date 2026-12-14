@@ -52,7 +52,7 @@ function isBusy(ctx: Ctx, topicId: string, memberId: string): boolean {
 }
 
 function isUnhealthy(ctx: Ctx, memberId: string): boolean {
-  return ctx.runtime.has('memberHealth') && !!ctx.get('memberHealth').memberIssue(memberId, OWNER_ID);
+  return ctx.runtime.has('memberHealth') && ctx.get('memberHealth').status(memberId, OWNER_ID).state !== 'ok';
 }
 
 function formatEvidenceLines(

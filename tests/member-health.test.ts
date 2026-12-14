@@ -178,8 +178,15 @@ test('member cards, the real plan board and batch handoff share the settled atte
   assert.doesNotMatch(both.text, /Hidden from the owner/);
   assert.match(healthCard(t, third)!.text, /Local fixture model unavailable/);
   const health = t.host.runtime.get('memberHealth');
-  assert.equal(health.issue(b.id, second.replyId, second.id, excluded.id), undefined);
-  assert.equal(health.issue(secret.id, invisible.replyId, invisible.id, owner.id), undefined);
+  assert.deepEqual(health.status(pat.id, owner.id), { state: 'ok', failures: [] }, 'no pending failures is a plain ok status');
+  const annStatus = health.status(ann.id, owner.id);
+  assert.deepEqual(annStatus.failures.map((one) => one.replyId), [second.replyId, first.replyId], 'failures are newest first');
+  assert.equal(annStatus.state, annStatus.failures[0]!.failure, 'state follows the most recent visible failure');
+  assert.equal(annStatus.since, annStatus.failures[0]!.failedAt, 'since is the most recent visible failure time');
+  assert.equal(health.status(ann.id, excluded.id).failures.find((one) => one.replyId === second.replyId), undefined,
+    'a viewer outside the topic does not see its failure');
+  assert.equal(health.status(ann.id, owner.id).failures.find((one) => one.replyId === invisible.replyId), undefined,
+    'even the owner does not see a failure on a reply hidden from them');
   assert.deepEqual(both.actions!.map(({ label }) => label), ['暂停这个成员', '换成员接手', '再试一次']);
   assert.equal(both.actions!.some((action) => action.open?.startsWith('member-')), false);
   const handoffAction = both.actions![1]!;
@@ -296,7 +303,8 @@ for (const restart of [false, true]) {
     assert.deepEqual(changes, [{ memberId: ann.id }]);
     assert.deepEqual(t.a2a.queuedRetries(a.id, owner.id).map(({ replyId, turnId }) => ({ replyId, turnId })), [attempt]);
     assert.equal(t.messages.get(first.replyId)?.terminal?.status, 'failed');
-    assert.equal(t.host.runtime.get('memberHealth').issue(a.id, first.replyId, first.id, owner.id), undefined);
+    assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).failures.find((one) => one.replyId === first.replyId && one.turnId === first.id), undefined,
+      'a queued retry clears the pending reference');
     assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
     assert.deepEqual(actionBody(healthCard(t, ann)!, 2), { attempts: [otherAttempt] });
     assert.deepEqual((await board()).activity, { kind: 'advancing', reason: 'retry' });
@@ -622,8 +630,8 @@ test('a member health issue blocks the member\'s other idle plans, suppresses re
   await new Promise((resolve) => setTimeout(resolve, 150));
 
   const health = t.host.runtime.get('memberHealth');
-  assert.equal(health.memberIssue(ann.id, owner.id)?.failure, 'account');
-  assert.equal(health.memberIssue(ann.id, excluded.id)?.topicId, topicA.id);
+  assert.equal(health.status(ann.id, owner.id).state, 'account');
+  assert.equal(health.status(ann.id, excluded.id).failures[0]?.topicId, topicA.id);
 
   const board = await api<(Plan & { state: string; reminder?: string })[]>(t, 'GET', '/api/plans');
   const entryC = board.find((entry) => entry.id === planC.id)!;
@@ -669,8 +677,9 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(healthCard(t, ann), undefined);
 
   // Dismissing the inbox notice must NOT clear the underlying health fact or let due plans auto-start on a failing member.
-  assert.equal(t.host.runtime.get('memberHealth').memberIssue(ann.id, owner.id)?.failure, 'provider');
-  assert.equal(t.host.runtime.get('memberHealth').issue(topic.id, first.replyId, first.id, owner.id)?.failure, 'provider');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).failures.find((one) => one.topicId === topic.id && one.replyId === first.replyId && one.turnId === first.id)?.failure, 'provider',
+    'dismissing the notice keeps the failure blocking');
   await api(t, 'PATCH', '/api/plans/' + duePlan.id, { title: 'Due auto-start edited' });
   await new Promise((resolve) => setTimeout(resolve, 150));
   const boardAfterEdit = await api<(Plan & { state: string })[]>(t, 'GET', '/api/plans');
@@ -685,13 +694,13 @@ test('manually deleting or clearing a member-health notice hides the card withou
 
   await api(t, 'POST', '/api/plugins/member-health/reload');
   assert.equal(healthCard(t, ann), undefined);
-  assert.equal(t.host.runtime.get('memberHealth').memberIssue(ann.id, owner.id)?.failure, 'provider');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider');
 
   const home = t.home;
   await t.close(true);
   t = await testHost(home);
   assert.equal(healthCard(t, ann), undefined);
-  assert.equal(t.host.runtime.get('memberHealth').memberIssue(ann.id, owner.id)?.failure, 'provider');
+  assert.equal(t.host.runtime.get('memberHealth').status(ann.id, owner.id).state, 'provider');
   await api(t, 'PATCH', '/api/plans/' + duePlan.id, { title: 'Due auto-start after restart' });
   await new Promise((resolve) => setTimeout(resolve, 150));
   assert.equal((await api<(Plan & { state: string })[]>(t, 'GET', '/api/plans')).find((entry) => entry.id === duePlan.id)?.state, 'later');
@@ -712,7 +721,7 @@ test('manually deleting or clearing a member-health notice hides the card withou
   assert.equal(clear.status, 200);
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(healthCard(t, bob), undefined);
-  assert.equal(t.host.runtime.get('memberHealth').memberIssue(bob.id, owner.id)?.failure, 'account');
+  assert.equal(t.host.runtime.get('memberHealth').status(bob.id, owner.id).state, 'account');
   t.topics.update(topic.id, { title: 'After clear all' });
   assert.equal(healthCard(t, ann), undefined);
   assert.equal(healthCard(t, bob), undefined);
