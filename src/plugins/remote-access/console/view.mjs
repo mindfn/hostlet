@@ -85,7 +85,7 @@ export default function (ui) {
     return {
       method: shown,
       methods: [['cloudflare', 'Cloudflare'], ['lan', t('lan')], ['server', t('server')]].map(([v, label]) =>
-        ({ v, label, why: (active || busy) && v !== shown ? t('stopFirst') : undefined })),
+        ({ v, label, why: (active || busy || deploying && !deploying.error) && v !== shown ? t('stopFirst') : undefined })),
       busy, active, idle, cf,
       lanShown: idle && shown === 'lan', lanReading: idle && shown === 'lan' && !lan,
       lanRows: (lan || []).map(a => ({ address: a.address, detail: a.name })), lanEmpty: !!lan && !lan.length,

@@ -38,6 +38,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
   let task: Child | undefined;
   let running: Running | undefined;
   let deploying: { step: string; error: string } | undefined;
+  let deployAbort: AbortController | undefined;
   let busy = false;
   let disposed = false;
   let error = '';
@@ -141,7 +142,7 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       const idle: Running = { stop: async () => {}, exited: new Promise(() => {}) };
       running = idle;
       // The default port is not part of an origin; the gateway compares the exact origin a browser sends.
-      gateway.publish('http://' + channel.address + (port() === 80 ? '' : ':' + port()));
+      gateway.publish(new URL('http://' + channel.address + ':' + port()).origin);
       return;
     }
     if (channel.kind === 'server') {
@@ -230,24 +231,25 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
     // ssh runs in the plugin's data directory, which a fresh install has not created yet.
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     deploying = { step: 'probe', error: '' };
+    deployAbort = new AbortController();
     changed();
-    void prepare(line, args);
+    void prepare(line, args, deployAbort.signal);
   }
   const deployInProgress = () => !!deploying && !deploying.error;
-  async function prepare(line: string, args: string[]) {
+  async function prepare(line: string, args: string[], signal: AbortSignal) {
     try {
-      await server.probe(args, dir);
+      await server.probe(args, dir, signal);
       const ip = await server.publicAddress(args, dir);
       const previous = state.server?.command === line.trim() ? state.server : undefined;
       const next: Server = { kind: 'server', command: line.trim(), hostname: previous?.hostname ?? server.sslipName(ip),
         remotePort: previous?.remotePort ?? server.remotePort() };
-      await server.deploy(args, dir, next.hostname, next.remotePort, step => { deploying = { step, error: '' }; changed(); });
+      await server.deploy(args, dir, next.hostname, next.remotePort, step => { deploying = { step, error: '' }; changed(); }, signal);
       assertActive();
       state.server = next;
       persist();
       deploying = undefined;
     } catch (cause) {
-      if (disposed) return;
+      if (disposed || signal.aborted) return;
       deploying = { step: deploying?.step ?? 'probe', error: cause instanceof Error ? cause.message : '部署失败' };
     }
     changed();
@@ -275,7 +277,10 @@ export function channels(home: Home, dir: string, gateway: Gateway, changed: () 
       if (busy) throw new HttpError(409, '正在更改通道，请稍后再试');
       state.enabled = false;
       persist();
-    } else disposed = true;
+    } else {
+      disposed = true;
+      deployAbort?.abort();
+    }
     busy = true;
     const process = running;
     running = undefined;

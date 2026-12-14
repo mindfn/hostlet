@@ -597,7 +597,8 @@ test('an SSH command line is split into plain arguments and refuses shell syntax
   const { sshCommand } = await import('../src/plugins/remote-access/server.ts');
   assert.deepEqual(sshCommand(' ssh  -p 2222 root@203.0.113.9 '), ['-p', '2222', 'root@203.0.113.9']);
   assert.deepEqual(sshCommand('ssh -oProxyJump=jump box'), ['-oProxyJump=jump', 'box']);
-  for (const bad of ['scp box', 'ssh', 'ssh box; rm -rf /', 'ssh box | cat', 'ssh "box"', 'ssh -R 1:2:3 box', 'ssh -fN box', 'ssh $(x)', 7]) {
+  assert.deepEqual(sshCommand('ssh -lfrank -JGateway box'), ['-lfrank', '-JGateway', 'box'], 'attached option values are fine');
+  for (const bad of ['scp box', 'ssh', 'ssh box; rm -rf /', 'ssh box | cat', 'ssh "box"', 'ssh -R 1:2:3 box', 'ssh -L8080:x:80 box', 'ssh -fN box', 'ssh -G box', 'ssh $(x)', 7]) {
     assert.throws(() => sshCommand(bad), { status: 400 }, String(bad));
   }
 });
@@ -672,6 +673,8 @@ test('the server scripts are valid POSIX shell and check the certificate locally
   }
   assert.match(source, /--resolve "\$host:443:127\.0\.0\.1"/);
   assert.match(source, /\$SUDO env DEBIAN_FRONTEND=noninteractive apt-get/);
+  assert.match(source, /command -v ss >\/dev\/null 2>&1 \|\| \{ say "ERROR ss"/, 'a missing ss is not read as free ports');
+  assert.match(source, /\$SUDO grep -qF 'import/);
   assert.ok(source.indexOf('ERROR ports') < source.indexOf('STEP install'), 'ports are checked before installing');
 });
 
@@ -694,4 +697,26 @@ test('a LAN channel serves plain HTTP on a local address and pairs without a Sec
   assert.doesNotMatch(paired.cookie!, /Secure/);
   assert.equal((await client(origin, origin, paired.cookie!.split(';')[0]).read('/api/devices')).status, 200);
   assert.equal((await local.read(stop, 'POST', {})).status, 200);
+});
+
+test('stopping the plugin cancels a deployment in progress', integration, async t => {
+  const { home, bin } = await fixture(t);
+  const ctl = testDirectory('ssh-stop-');
+  writeFileSync(join(bin, 'ssh'), `#!/usr/bin/env node
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+if (args[0] === '-G') console.log('hostname 203.0.113.9');
+else if (args.at(-1).includes('base64')) {
+  fs.writeFileSync(${JSON.stringify(join(ctl, 'started'))}, '');
+  setTimeout(() => fs.writeFileSync(${JSON.stringify(join(ctl, 'finished'))}, ''), 3000);
+}
+`, { mode: 0o755 });
+  const f = await testHost(home);
+  const local = client(f.host.url, f.host.url);
+  assert.equal((await local.read('/api/remote/server', 'POST', { command: 'ssh box' })).status, 200);
+  for (let n = 0; n < 100 && !existsSync(join(ctl, 'started')); n++) await wait(50);
+  assert.ok(existsSync(join(ctl, 'started')));
+  await f.close();
+  await wait(3500);
+  assert.equal(existsSync(join(ctl, 'finished')), false, 'the deploy ssh was ended with the plugin');
 });

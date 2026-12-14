@@ -14,24 +14,34 @@ export function sshCommand(line: unknown) {
   if (!argv.slice(1).every(token => /^[\w@.:/=+,~%-]+$/.test(token))) {
     throw new HttpError(400, '连接命令只能包含 ssh 的参数和目标主机，不能有引号、分号、管道等符号');
   }
-  if (argv.some(token => /^-(?!o)[A-Za-z]*[NTRLDfWG]/.test(token))) throw new HttpError(400, '连接命令里不要带端口转发或后台参数，插件会自己加');
+  // Forwards (-R/-L/-D with their value) and bare flag clusters that background, skip the command or print config.
+  // Options that take a value attached, like -lfrank or -JGateway, are not flag clusters.
+  const forbidden = (token: string) => /^-[RLD]/.test(token) || /^-[46AaCfGgKkMNnqsTtVvXxYy]*[NTfGW][46AaCfGgKkMNnqsTtVvXxYy]*$/.test(token);
+  if (argv.some(forbidden)) throw new HttpError(400, '连接命令里不要带端口转发或后台参数，插件会自己加');
   return argv.slice(1);
 }
 
 const options = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3'];
 
-function run(argv: string[], cwd: string, timeout: number, onLine: (line: string) => void = () => {}) {
+// A deployment is cancelled with its signal when the plugin stops, so no ssh outlives it.
+function run(argv: string[], cwd: string, timeout: number, signal?: AbortSignal, onLine: (line: string) => void = () => {}) {
+  signal?.throwIfAborted();
   let output = '';
   const child = startChild('ssh', [...options, ...argv], {
     cwd, env: {}, onLine(line) { if (output.length < 65536) output += line + '\n'; onLine(line); },
   });
-  const timer = setTimeout(() => child.kill(), timeout);
-  return child.exited.then(result => ({ ...result, output }), error => { throw error; }).finally(() => clearTimeout(timer));
+  const kill = () => child.kill();
+  const timer = setTimeout(kill, timeout);
+  signal?.addEventListener('abort', kill, { once: true });
+  return child.exited.then(result => {
+    signal?.throwIfAborted();
+    return { ...result, output };
+  }).finally(() => { clearTimeout(timer); signal?.removeEventListener('abort', kill); });
 }
 
 /** Connect once without a terminal, so a password prompt or an unknown host key fails with ssh's own message. */
-export async function probe(args: string[], cwd: string) {
-  const result = await run([...args, 'true'], cwd, 30_000);
+export async function probe(args: string[], cwd: string, signal?: AbortSignal) {
+  const result = await run([...args, 'true'], cwd, 30_000, signal);
   if (result.code !== 0) {
     const reason = result.stderr.trim().split('\n').filter(Boolean).at(-1) ?? '未知错误';
     throw new HttpError(409, '无法用这行命令登录服务器：' + reason + '。请先在终端里确认它能免密码登录。');
@@ -67,7 +77,8 @@ if [ "$(id -u)" != 0 ]; then
   if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then SUDO="sudo -n"; else say "ERROR root"; exit 10; fi
 fi
 # Check the ports before installing anything, so a busy server is left as it was.
-others=$( { $SUDO ss -ltnpH 2>/dev/null || true; } | awk '$4 ~ /:(80|443)$/' | grep -v '"caddy"' || true)
+command -v ss >/dev/null 2>&1 || { say "ERROR ss"; exit 16; }
+others=$($SUDO ss -ltnp | awk '$4 ~ /:(80|443)$/' | grep -v '"caddy"' || true)
 if [ -n "$others" ]; then say "ERROR ports"; echo "$others"; exit 12; fi
 if ! command -v caddy >/dev/null 2>&1; then
   say "STEP install"
@@ -90,7 +101,7 @@ say "STEP configure"
 $SUDO mkdir -p /etc/caddy/hostlet.d
 printf '%s {\n\treverse_proxy 127.0.0.1:%s {\n\t\tflush_interval -1\n\t}\n}\n' "$host" "$port" | $SUDO tee /etc/caddy/hostlet.d/hostlet.caddy >/dev/null
 [ -f /etc/caddy/Caddyfile ] || $SUDO touch /etc/caddy/Caddyfile
-grep -qF 'import /etc/caddy/hostlet.d/*' /etc/caddy/Caddyfile || printf '\nimport /etc/caddy/hostlet.d/*\n' | $SUDO tee -a /etc/caddy/Caddyfile >/dev/null
+$SUDO grep -qF 'import /etc/caddy/hostlet.d/*' /etc/caddy/Caddyfile || printf '\nimport /etc/caddy/hostlet.d/*\n' | $SUDO tee -a /etc/caddy/Caddyfile >/dev/null
 $SUDO caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1 || { say "ERROR config"; exit 13; }
 if command -v systemctl >/dev/null 2>&1; then
   $SUDO systemctl enable caddy >/dev/null 2>&1 || true
@@ -128,12 +139,13 @@ const REASONS: Record<string, string> = {
   ports: '服务器的 80 或 443 端口已被其他程序占用。请换一台空服务器，或先停掉占用端口的程序。',
   config: 'Caddy 配置校验失败。',
   service: '服务器上没有 systemd 或 OpenRC，无法启动 Caddy。',
+  ss: '服务器上没有 ss 命令（iproute2），无法检查 80、443 端口是否被占用。',
   certificate: 'HTTPS 证书在 90 秒内没有签下来。请确认服务器的 80 和 443 端口对公网开放，再重试。',
 };
 
-export async function deploy(args: string[], cwd: string, host: string, port: number, step: (name: string) => void) {
+export async function deploy(args: string[], cwd: string, host: string, port: number, step: (name: string) => void, signal?: AbortSignal) {
   let failure = '';
-  const result = await run([...args, remote(DEPLOY, host, String(port))], cwd, 10 * 60_000, line => {
+  const result = await run([...args, remote(DEPLOY, host, String(port))], cwd, 10 * 60_000, signal, line => {
     const match = /^HOSTLET_(STEP|ERROR) (\w+)/.exec(line);
     if (match?.[1] === 'STEP') step(match[2]!);
     if (match?.[1] === 'ERROR') failure = match[2]!;

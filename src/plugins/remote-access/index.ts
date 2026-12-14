@@ -43,7 +43,7 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
     ctx.effect(entry.group('remote', '远程接入通道'));
     ctx.effect(entry.group('devices', '远程设备与一次性配对码'));
     ctx.effect(entry.op({
-      name: 'remote.status', about: '查看 Cloudflare 通道、入口和网关状态。',
+      name: 'remote.status', about: '查看接入通道（Cloudflare、局域网或公网服务器）、入口、网关和服务器部署进度。',
       http: ['GET', '/api/remote'],
       run: () => ({ ...driver.status(), origin: gateway.origin(), protected: key.enabled() }),
     }));
@@ -133,7 +133,7 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: () => driver.undeploy(),
     }));
     ctx.effect(entry.op({
-      name: 'remote.stop', about: '停止托管的 cloudflared 进程并关闭接入，不删除 DNS 和云端隧道。',
+      name: 'remote.stop', about: '断开当前通道并关闭接入。Cloudflare 隧道与 DNS、服务器上的配置都保留。',
       http: ['POST', '/api/remote/stop'], localPage: true,
       run: () => driver.stop(),
     }));

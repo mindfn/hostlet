@@ -561,8 +561,8 @@
    "reuse": "连接隧道",
    "confirmCreate": "新建 Cloudflare 隧道，并把 {0} 指向它？不会改动该域名下已有的记录。",
    "confirmReuse": "连接 {0} 的隧道？如果其他程序仍在运行这条隧道，请先停掉。",
-   "stop": "断开隧道",
-   "stopHint": "所有远程设备会断开，需在电脑上重新连接。Cloudflare 上的隧道和 DNS 记录会保留。",
+   "stop": "断开通道",
+   "stopHint": "所有远程设备会断开，需在电脑上重新连接。Cloudflare 隧道与 DNS、公网服务器上的配置都会保留。",
    "busy": "正在更新…",
    "status": "通道状态",
    "off": "未连接",
@@ -635,7 +635,7 @@
    "step.install": "正在安装 Caddy…",
    "step.configure": "正在配置站点…",
    "step.certificate": "正在申请 HTTPS 证书…",
-   "stopFirst": "请先断开当前通道"
+   "stopFirst": "请先断开当前通道，或等部署完成"
   },
   "en": {
    "title": "Remote access",
@@ -657,8 +657,8 @@
    "reuse": "Connect tunnel",
    "confirmCreate": "Create a Cloudflare tunnel and point {0} to it? Existing records in the domain stay unchanged.",
    "confirmReuse": "Connect the tunnel for {0}? Stop any other program running it first.",
-   "stop": "Disconnect tunnel",
-   "stopHint": "Remote devices will disconnect. Reconnect from the computer. Cloudflare keeps the tunnel and DNS records.",
+   "stop": "Disconnect channel",
+   "stopHint": "Remote devices will disconnect; reconnect from this computer. Cloudflare tunnels and DNS, and the server setup, are kept.",
    "busy": "Updating…",
    "status": "Tunnel status",
    "off": "Disconnected",
@@ -731,7 +731,7 @@
    "step.install": "Installing Caddy…",
    "step.configure": "Configuring the site…",
    "step.certificate": "Getting the HTTPS certificate…",
-   "stopFirst": "Disconnect the current channel first"
+   "stopFirst": "Disconnect the current channel or wait for the deployment first"
   }
  }
 }
