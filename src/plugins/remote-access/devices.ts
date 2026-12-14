@@ -16,7 +16,7 @@ interface Device {
   hash: string;
 }
 
-export function openDevices(home: Home, file: string, changed: (ended?: string) => void, disconnect: (id: string) => void) {
+export function openDevices(home: Home, file: string, changed: (ended?: string, paired?: string) => void, disconnect: (id: string) => void) {
   let pending: { id: string; code: string; origin: string; expiresAt: number; remaining: number } | undefined;
   let devices = readJson<Device[]>(file, []);
   let dirty = false;
@@ -26,11 +26,11 @@ export function openDevices(home: Home, file: string, changed: (ended?: string) 
     devices = next;
     dirty = false;
   }
-  function cancel() {
+  function cancel(paired?: string) {
     if (!pending) return;
     const { id } = pending;
     pending = undefined;
-    changed(id);
+    changed(id, paired);
   }
   function flush() {
     if (pending && Date.now() >= pending.expiresAt) cancel();
@@ -67,7 +67,7 @@ export function openDevices(home: Home, file: string, changed: (ended?: string) 
       const device = { id, name: name.trim().slice(0, 80) || 'Browser', createdAt: now, lastSeenAt: now,
         origin, hash: digest(token).toString('hex') };
       save([...devices, device]);
-      cancel();
+      cancel(id);
       return { id, credential: id + '.' + token };
     },
     async authenticate(origin: string, credential: string, verifyKey?: () => Promise<boolean>) {

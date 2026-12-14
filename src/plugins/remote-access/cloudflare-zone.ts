@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -14,13 +14,15 @@ export function hostname(value: string) {
   return host;
 }
 
-// A new login is scoped to this plugin. Existing cloudflared installations continue to work.
+// A login through the plugin keeps one certificate per zone. Existing cloudflared installations continue to work.
+export const certDir = (dir: string) => join(dir, 'certs');
 function locations(dir: string) {
   return [join(dir, '.cloudflared'), join(homedir(), '.cloudflared')];
 }
+// cloudflared writes new tunnel credentials next to the origin certificate it was given.
 export function credentials(dir: string, id: string) {
   if (!uuid.test(id)) throw new HttpError(400, '无效的隧道编号');
-  return locations(dir).map(base => join(base, id + '.json')).find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
+  return [certDir(dir), ...locations(dir)].map(base => join(base, id + '.json')).find(path => statSync(path, { throwIfNoEntry: false })?.isFile());
 }
 
 export function certificate(path: string) {
@@ -35,40 +37,79 @@ export function certificate(path: string) {
   } catch { /* A malformed certificate needs a new login. */ }
 }
 
-type Check = { status: 'install' | 'login' | 'authorize' | 'missingCredentials' | 'conflict' | 'unavailable' }
-  | { status: 'ready'; cert: string; id?: string; needsDns: boolean };
+function certificates(dir: string) {
+  const own = existsSync(certDir(dir)) ? readdirSync(certDir(dir)).filter(name => name.endsWith('.pem')).map(name => join(certDir(dir), name)) : [];
+  return [...own, ...locations(dir).map(base => join(base, 'cert.pem'))]
+    .filter(path => statSync(path, { throwIfNoEntry: false })?.isFile());
+}
 
-export async function checkZone(dir: string, domain: string, savedId?: string): Promise<Check> {
+type Zone = { name: string; cert: string; get(path: string): Promise<Response> };
+type Record = { type: string; name: string; content: string };
+export type Zones = { status: 'install' | 'login' | 'unavailable' } | { status: 'ready'; zones: Zone[] };
+
+// Only issue read-only requests to the provider. Never return a certificate or token to the UI.
+export async function zones(dir: string): Promise<Zones> {
   if (!await onPath('cloudflared')) return { status: 'install' };
-  let status: 'login' | 'authorize' = 'login';
-  for (const base of locations(dir)) {
-    const cert = join(base, 'cert.pem');
-    if (!existsSync(cert)) continue;
+  const found = new Map<string, Zone>();
+  let unavailable = false;
+  for (const cert of certificates(dir)) {
+    const account = certificate(cert);
+    if (!account || found.has(account.zoneID)) continue;
+    const get = (path: string) => fetch('https://api.cloudflare.com/client/v4/zones/' + account.zoneID + path, {
+      headers: { authorization: 'Bearer ' + account.apiToken }, redirect: 'error', signal: AbortSignal.timeout(10_000),
+    });
     try {
-      const account = certificate(cert);
-      if (!account) continue;
-      // Only issue read-only requests to the provider. Never return the certificate or token to the UI.
-      const get = (path: string) => fetch('https://api.cloudflare.com/client/v4/zones/' + account.zoneID + path, {
-        headers: { authorization: 'Bearer ' + account.apiToken }, redirect: 'error', signal: AbortSignal.timeout(10_000),
-      });
-      const zone = await get('');
-      if ([401, 403, 404].includes(zone.status)) { status = 'authorize'; continue; }
-      if (!zone.ok) return { status: 'unavailable' };
-      const { result } = await zone.json() as { result?: { name?: string } };
-      const suffix = result?.name?.toLowerCase();
-      if (!suffix) return { status: 'unavailable' };
-      if (domain !== suffix && !domain.endsWith('.' + suffix)) { status = 'authorize'; continue; }
-      const dns = await get('/dns_records?name=' + encodeURIComponent(domain));
-      if ([401, 403].includes(dns.status)) { status = 'authorize'; continue; }
-      if (!dns.ok) return { status: 'unavailable' };
-      const records = (await dns.json() as { result?: { type: string; name: string; content: string }[] }).result;
-      if (!Array.isArray(records)) return { status: 'unavailable' };
-      const record = records.find(r => r.name.toLowerCase() === domain && ['A', 'AAAA', 'CNAME'].includes(r.type));
-      const id = record ? /^([a-f0-9-]+)\.cfargotunnel\.com\.?$/i.exec(record.content)?.[1]?.toLowerCase() : savedId;
-      if (record && (record.type !== 'CNAME' || !id || !uuid.test(id))) return { status: 'conflict' };
-      if (id && !credentials(dir, id)) return { status: 'missingCredentials' };
-      return { status: 'ready', cert, id, needsDns: !record };
-    } catch { return { status: 'unavailable' }; }
+      const res = await get('');
+      if ([401, 403, 404].includes(res.status)) continue;
+      if (!res.ok) { unavailable = true; continue; }
+      const name = (await res.json() as { result?: { name?: string } }).result?.name?.toLowerCase();
+      if (name) found.set(account.zoneID, { name, cert, get });
+      else unavailable = true;
+    } catch { unavailable = true; }
   }
-  return { status };
+  if (found.size) return { status: 'ready', zones: [...found.values()].sort((a, b) => a.name.localeCompare(b.name)) };
+  return { status: unavailable ? 'unavailable' : 'login' };
+}
+
+async function records(zone: Zone, query: string) {
+  const res = await zone.get('/dns_records?' + query);
+  if (!res.ok) throw new HttpError(502, '暂时无法读取 ' + zone.name + ' 的 DNS 记录');
+  const result = (await res.json() as { result?: Record[] }).result;
+  if (!Array.isArray(result)) throw new HttpError(502, '暂时无法读取 ' + zone.name + ' 的 DNS 记录');
+  return result;
+}
+const tunnelOf = (record: Record) => record.type === 'CNAME'
+  ? /^([a-f0-9-]+)\.cfargotunnel\.com\.?$/i.exec(record.content)?.[1]?.toLowerCase() : undefined;
+
+/** Hostnames in the authorized zones that already route to a tunnel whose credentials are on this machine. */
+export async function tunnels(dir: string, list: Zone[]) {
+  const all = await Promise.all(list.map(async zone =>
+    (await records(zone, 'type=CNAME&per_page=500')).flatMap(record => {
+      const id = tunnelOf(record);
+      const name = record.name.toLowerCase();
+      // The zone apex is never offered: connecting it would take over the domain's own site.
+      return id && uuid.test(id) && name !== zone.name && credentials(dir, id) ? [{ hostname: name, id, zone: zone.name }] : [];
+    })));
+  return all.flat().sort((a, b) => a.hostname.localeCompare(b.hostname));
+}
+
+export type Plan = { cert: string; id?: string; needsDns: boolean };
+/** What it takes to serve a hostname: an existing tunnel, a DNS route to add, or a new tunnel. Never replaces DNS. */
+export async function plan(dir: string, domain: string, savedId?: string): Promise<Plan> {
+  const found = await zones(dir);
+  if (found.status !== 'ready') {
+    if (found.status === 'unavailable') throw new HttpError(502, '暂时无法读取 Cloudflare，请稍后再试');
+    throw new HttpError(409, found.status === 'install' ? '未找到 cloudflared，请先安装并加入 PATH' : '还没有授权任何 Cloudflare 域名，请先登录授权');
+  }
+  const zone = found.zones.find(z => domain.endsWith('.' + z.name));
+  if (!zone) {
+    if (found.zones.some(z => z.name === domain)) throw new HttpError(400, '请使用子域名，例如 hostlet.' + domain + '，不要占用根域名');
+    throw new HttpError(409, domain + ' 不在已授权的域名下，请先授权它所在的域名');
+  }
+  const record = (await records(zone, 'name=' + encodeURIComponent(domain)))
+    .find(r => r.name.toLowerCase() === domain && ['A', 'AAAA', 'CNAME'].includes(r.type));
+  const id = record ? tunnelOf(record) : savedId;
+  if (record && (!id || !uuid.test(id))) throw new HttpError(409, domain + ' 已被其他服务使用，请换一个子域名');
+  if (id && !credentials(dir, id)) throw new HttpError(409, '本机缺少 ' + domain + ' 所用隧道的凭据，请换一个子域名');
+  return { cert: zone.cert, id, needsDns: !record };
 }

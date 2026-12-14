@@ -2,7 +2,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } fro
 import { join } from 'node:path';
 import { HttpError, log, object, type CommandTerminal, type ExternalPluginContext, type Home, type Plugin } from 'hostlet/sdk';
 import { accessKey } from './access-key.ts';
-import { certificate } from './cloudflare-zone.ts';
+import { certDir, certificate } from './cloudflare-zone.ts';
 import { cloudflare } from './cloudflare.ts';
 import { createGateway } from './gateway.ts';
 
@@ -17,7 +17,7 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
   async start(ctx) {
     const entry = ctx.get('entry');
     const dir = home.path('data', ext.id);
-    const changed = (pairingEnded?: string) => ctx.get('push').send('remote.changed', { pairingEnded });
+    const changed = (pairingEnded?: string, paired?: string) => ctx.get('push').send('remote.changed', { pairingEnded, paired });
     const key = accessKey(home, join(dir, 'access-key.json'));
     const gateway = createGateway(home, ext.dir, entry, {
       key, changed, deviceFile: join(dir, 'devices.json'),
@@ -69,10 +69,9 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       run: () => changeKey(),
     }));
     ctx.effect(entry.op({
-      name: 'remote.check', about: '检查本机 cloudflared 和接入域名的授权、DNS 与本机隧道凭据。',
-      input: object({ hostname: { type: 'string' } }, ['hostname']),
-      http: ['POST', '/api/remote/check'], localPage: true, workload: 'external',
-      run: ({ hostname }) => driver.check(hostname),
+      name: 'remote.cloudflare', about: '列出已授权的 Cloudflare 域名，以及本机可直接沿用的隧道子域。只读。',
+      http: ['GET', '/api/remote/cloudflare'], workload: 'external',
+      run: () => driver.overview(),
     }));
     ctx.effect(entry.op({
       name: 'remote.login', about: '在工作台终端登录 Cloudflare。',
@@ -88,10 +87,13 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
           void command.exited.then(() => {
             if (login === command) login = undefined;
             const file = join(staging, '.cloudflared', 'cert.pem');
-            if (existsSync(file) && certificate(file)) {
+            const account = existsSync(file) && certificate(file);
+            if (account) {
+              // One certificate per zone, so authorizing another domain keeps the earlier ones.
               chmodSync(file, 0o600);
-              mkdirSync(join(dir, '.cloudflared'), { recursive: true, mode: 0o700 });
-              renameSync(file, join(dir, '.cloudflared', 'cert.pem'));
+              mkdirSync(certDir(dir), { recursive: true, mode: 0o700 });
+              renameSync(file, join(certDir(dir), account.zoneID.toLowerCase() + '.pem'));
+              changed();
             }
           }).finally(() => rmSync(staging, { recursive: true, force: true }))
             .catch(() => log(ext.id, 'Cloudflare 登录结果保存或清理失败'));
@@ -100,11 +102,8 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       },
     }));
     ctx.effect(entry.op({
-      name: 'remote.start', about: '根据已检查的域名创建或沿用隧道，或启动临时地址。',
-      input: object({
-        mode: { type: 'string', enum: ['create', 'reuse', 'bind', 'quick'] },
-        hostname: { type: 'string' },
-      }, ['mode']),
+      name: 'remote.start', about: '用已授权域名下的子域连接：已有隧道就沿用，没有就新建隧道并添加 DNS。不改写已有 DNS。',
+      input: object({ hostname: { type: 'string' } }, ['hostname']),
       http: ['POST', '/api/remote/start'], localPage: true, workload: 'external',
       run: args => driver.start(args),
     }));

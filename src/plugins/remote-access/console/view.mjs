@@ -1,46 +1,59 @@
 export default function (ui) {
   const t = ui.t;
   let status, list, pairing, visible = false, working = false;
-  let expiry, poll, revision = 0;
-  let portDraft, domainDraft, keyDraft = '';
-  let domain, checked, checking = false, attempt = 0;
-  function resetCheck() {
-    attempt++;
-    checking = false;
-    checked = null;
-  }
+  let expiry, revision = 0;
+  let portDraft, keyDraft = '';
+  // Cloudflare: authorized zones and existing tunnel hostnames, read only while the channel is idle.
+  let cloud, zone, sub, cloudRead = 0, pairClose;
+  const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
     clearTimeout(expiry);
     pairing = null;
   }
+  function closePair() {
+    const close = pairClose;
+    pairClose = undefined;
+    clearPair();
+    close?.();
+  }
+  async function readCloud() {
+    const reading = ++cloudRead;
+    try {
+      const next = await ui.request('GET', '/api/remote/cloudflare');
+      if (reading !== cloudRead || ui.signal.aborted) return;
+      cloud = next;
+      if (!next.zones.includes(zone)) zone = next.zones[0];
+      sub ??= randomSub();
+    } catch (error) {
+      if (reading === cloudRead && !ui.signal.aborted) { cloud = { status: 'unavailable', zones: [], tunnels: [] }; ui.fail(error); }
+    }
+    ui.drawSoon();
+  }
   async function refresh() {
     if (ui.signal.aborted || !ui.shown('remote-access')) return;
-    clearTimeout(poll);
     const reading = ++revision;
     try {
       const [next, devices] = await Promise.all([ui.request('GET', '/api/remote'), ui.request('GET', '/api/devices')]);
       if (reading !== revision || ui.signal.aborted) return;
-      if (next.origin !== status?.origin || (list && devices.devices.some(d => !list.devices.some(old => old.id === d.id)))) clearPair();
+      if (next.origin !== status?.origin) closePair();
       if (next.port !== status?.port) portDraft = undefined;
-      if (domain == null) domain = next.channel?.hostname || '';
-      if (next.active) { domainDraft = undefined; resetCheck(); }
+      const idle = !next.active && !next.busy;
+      if (idle && (!status || status.active || !cloud)) void readCloud();
       status = next;
       list = devices;
       ui.render();
     } catch (error) {
       if (!ui.signal.aborted && reading === revision) ui.fail(error);
-    } finally {
-      if (reading === revision && status?.channel?.kind === 'quick' && status.active) poll = setTimeout(refresh, 4000);
     }
   }
   function isBusy() {
-    return !status || working || checking || status.busy;
+    return !status || working || status.busy;
   }
   // goField handles submission and cancellation but doesn't forward native input options.
   function syncFields() {
     const busy = isBusy();
-    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-host', 253]]) {
+    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-sub', 63]]) {
       const input = document.getElementById(id);
       if (!input) continue;
       if (id === 'remote-key') {
@@ -59,12 +72,9 @@ export default function (ui) {
   function main() {
     const busy = isBusy();
     const active = !!status?.active;
-    const canCheck = !!status && !active;
-    const code = pairing?.expiresAt > Date.now() ? pairing : null;
-    const result = domainDraft == null ? checked : null;
-    const ready = result?.status === 'ready';
-    const login = result?.status === 'login' || result?.status === 'authorize';
-    const hint = ready ? ({ create: 'newTunnel', bind: 'retryDns', reuse: 'found' })[result.mode] : result?.status;
+    const idle = !!status && !active;
+    const ready = idle && cloud?.status === 'ready';
+    const tunnels = ready ? cloud.tunnels : [];
     return {
       method: 'cloudflare',
       methods: [
@@ -72,62 +82,53 @@ export default function (ui) {
         { v: 'lan', label: t('lan'), why: t('later') },
         { v: 'server', label: t('server'), why: t('later') },
       ],
-      busy, active, canCheck, domain: domainDraft ?? domain, ready, login,
+      busy, active, idle,
       port: portDraft ?? status?.port,
       protected: status?.protected, keyLabel: t(status?.protected ? 'modify' : 'set'),
-      loginLabel: t(result?.status === 'authorize' ? 'grant' : 'signIn'),
-      startLabel: t(result?.mode === 'create' ? 'create' : 'reuse'),
-      hint: checking ? t('checking') : hint && t(hint),
-      status: t(!status || working || status.busy ? 'busy' : !active ? 'off' : status.origin ? 'on' : 'starting'),
-      quick: active && status.channel?.kind === 'quick', address: status?.origin,
-      error: status?.error,
-      code: code?.code, qr: code?.qr, pairLabel: t(code ? 'replace' : 'generate'),
-      scan: code && t('scan', code.url, new Date(code.expiresAt).toLocaleTimeString()),
+      reading: idle && !cloud, ready,
+      problem: idle && cloud && cloud.status !== 'ready' ? t(cloud.status) : '',
+      login: idle && cloud?.status !== 'install' && !!cloud, loginLabel: t(ready ? 'grantMore' : 'signIn'),
+      zones: ready ? cloud.zones.join(t('sep')) : '',
+      zoneChoices: ready && cloud.zones.length > 1 ? cloud.zones.map(z => ({ v: z, label: z })) : null, zone,
+      tunnels: tunnels.map(x => ({ hostname: x.hostname, saved: status?.channel?.hostname === x.hostname })),
+      hasTunnels: tunnels.length > 0,
+      sub, subLabel: zone ? t('newSubIn', '.' + zone) : t('newSub'),
+      status: t(!status || working || status.busy ? 'busy' : !active ? 'off' : 'on'),
+      address: status?.origin, error: status?.error,
       rows: (list?.devices || []).map(d => ({
         id: d.id, name: d.name + (list.current === d.id ? t('here') : ''),
         detail: t('lastSeen', new Date(d.lastSeenAt).toLocaleString()) + ' · ' + d.origin,
       })),
     };
   }
+  function pairModel() {
+    const code = pairing?.expiresAt > Date.now() ? pairing : null;
+    return {
+      code: code?.code, qr: code?.qr, url: code?.url, busy: working,
+      expires: code && t('expires', new Date(code.expiresAt).toLocaleTimeString()),
+      expired: !code,
+    };
+  }
   async function channel(action, body) {
     if (working) return;
-    resetCheck();
     working = true;
     ui.drawSoon();
     try { await ui.request('POST', '/api/remote/' + action, body); }
-    finally { working = false; await refresh(); }
+    finally { working = false; cloud = undefined; await refresh(); }
   }
-  async function check({ v = domain } = {}) {
-    if (checking || working || status?.active) return;
-    domain = v;
-    domainDraft = undefined;
-    const current = ++attempt;
-    checked = null;
-    checking = true;
-    ui.drawSoon();
-    try {
-      const result = await ui.request('POST', '/api/remote/check', { hostname: domain.trim() });
-      if (current !== attempt || ui.signal.aborted) return;
-      checked = result;
-      domain = result.hostname;
-    } catch (error) {
-      if (current === attempt) ui.fail(error);
-    } finally {
-      if (current === attempt) { checking = false; ui.drawSoon(); }
-    }
+  function connect(hostname, created) {
+    if (working || !hostname) return;
+    const title = t(created ? 'create' : 'reuse');
+    ui.dialog({ title, text: t(created ? 'confirmCreate' : 'confirmReuse', hostname), ok: title,
+      on: () => channel('start', { hostname }) });
   }
-  function start() {
-    if (checked?.status !== 'ready' || working) return;
-    const result = checked;
-    const title = t(result.mode === 'create' ? 'create' : 'reuse');
-    const prompt = { create: 'confirmCreate', bind: 'confirmDns', reuse: 'confirmReuse' }[result.mode];
-    ui.dialog({
-      title, text: t(prompt, result.hostname),
-      ok: title, on() {
-        if (result === checked) return channel('start', { mode: result.mode, hostname: result.hostname });
-      },
-    });
+  function createSub({ v }) {
+    const label = String(v).trim().toLowerCase();
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return ui.fail(t('badSub'));
+    sub = label;
+    connect(label + '.' + zone, true);
   }
+  function cancelSub(_, input) { input.value = sub ?? ''; }
   async function login() {
     const result = await ui.request('POST', '/api/remote/login', {});
     if (!visible || ui.signal.aborted) return;
@@ -135,7 +136,8 @@ export default function (ui) {
     const command = { path: result.path, title, async onExit(frame) {
       if (frame.code !== 0 || frame.signal || ui.dialogState()?.commandTerminal !== command || ui.signal.aborted) return;
       ui.closeDialog();
-      await check();
+      cloud = undefined;
+      await readCloud();
     } };
     ui.dialog({ title, layout: 'viewport', commandTerminal: command, body: { type: 'view', id: 'ws.terminal' } });
   }
@@ -164,11 +166,6 @@ export default function (ui) {
     cancelPort();
     ui.dialog({ title: t('port'), text: t('changePort'), ok: t('save'), on });
   }
-  function cancelDomain(_, input) {
-    domainDraft = undefined;
-    input.value = domain ?? '';
-    if (checked) ui.drawSoon();
-  }
   function cancelKey() {
     keyDraft = '';
     const input = document.getElementById('remote-key');
@@ -178,16 +175,23 @@ export default function (ui) {
     cancelKey();
     return configure('PUT', 'key', { key: v }).catch(ui.fail);
   }
-  async function pair() {
+  async function newCode() {
     if (working) return;
     working = true;
-    clearPair();
+    ui.drawSoon();
     try {
       const next = await ui.request('POST', '/api/devices/pair-start', {});
       if (!visible || ui.signal.aborted) return;
+      clearPair();
       pairing = next;
-      expiry = setTimeout(() => { clearPair(); ui.drawSoon(); }, Math.max(0, next.expiresAt - Date.now()));
+      expiry = setTimeout(() => { clearTimeout(expiry); ui.drawSoon(); }, Math.max(0, next.expiresAt - Date.now()));
     } finally { working = false; ui.drawSoon(); }
+  }
+  async function pair() {
+    if (working) return;
+    await newCode();
+    if (!pairing) return;
+    pairClose = ui.dialog({ title: t('pairTitle'), wide: true, body: { type: 'view', id: 'remote.pairing' } });
   }
   function revoke(d) {
     const device = list?.devices.find(one => one.id === d.id);
@@ -200,32 +204,35 @@ export default function (ui) {
   }
   function leave() {
     revision++;
-    resetCheck();
+    cloudRead++;
     cancelKey();
-    domain = domainDraft = portDraft = undefined;
-    clearTimeout(poll);
-    clearPair();
+    portDraft = cloud = undefined;
+    closePair();
     list = status = null;
   }
   return {
-    models: { main },
+    models: { main, pairing: pairModel },
     inputs: {
       port(e) { portDraft = e.target.value; },
       key(e) { keyDraft = e.target.value; },
-      domain(e) {
-        domainDraft = e.target.value;
-        if (checked) ui.drawSoon();
-      },
     },
     actions: {
-      login, refresh, pair, revoke, check, start, savePort, setKey,
-      cancelPort, cancelDomain, cancelKey,
+      login, refresh, pair, newCode, revoke, savePort, setKey, createSub, cancelSub,
+      cancelPort, cancelKey,
+      use: ({ hostname }) => connect(hostname, false),
+      zone: e => { zone = e.target?.value ?? e.v ?? zone; ui.drawSoon(); },
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
       method: refresh,
-      quick: () => ui.dialog({ title: t('quick'), text: t('quickHint'), ok: t('start'), on: () => channel('start', { mode: 'quick' }) }),
       stop: () => ui.dialog({ title: t('stop'), text: t('stopHint'), ok: t('stop'), danger: true, on: () => channel('stop', {}) }),
     },
-    events: { 'remote.changed': function (change) { if (pairing && change.pairingEnded === pairing.id) clearPair(); return refresh(); } },
+    events: { 'remote.changed': function (change) {
+      if (pairing && change.pairingEnded === pairing.id) {
+        // The phone finished pairing, or the code ran out of attempts.
+        closePair();
+        ui.toast(t(change.paired ? 'paired' : 'codeEnded'));
+      }
+      return refresh();
+    } },
     update() {
       const shown = ui.shown('remote-access');
       if (shown) syncFields();

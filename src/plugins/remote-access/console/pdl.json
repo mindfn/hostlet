@@ -81,35 +81,16 @@
        "type": "text",
        "variant": "para",
        "text": "t:remote-access.guide",
-       "when": "$.canCheck"
+       "when": "$.idle"
       },
       {
        "type": "settings",
        "rows": [
         {
-         "label": "t:remote-access.domain",
-         "when": "$.canCheck",
-         "kind": "field",
-         "id": "remote-host",
-         "control": {
-          "type": "input",
-          "id": "remote-host",
-          "input": "plugin:remote-access/domain",
-          "label": "t:remote-access.domain",
-          "value": "$.domain",
-          "placeholder": "host.example.com",
-          "max": 253,
-          "mono": true,
-          "disabled": "$.busy",
-          "go": "plugin:remote-access/check",
-          "goLabel": "t:remote-access.check",
-          "cancel": "plugin:remote-access/cancelDomain"
-         }
-        },
-        {
-         "label": "t:remote-access.result",
-         "when": "$.hint",
-         "value": "$.hint"
+         "label": "t:remote-access.zones",
+         "when": "$.ready",
+         "value": "$.zones",
+         "mono": true
         },
         {
          "label": "t:remote-access.account",
@@ -118,29 +99,43 @@
           "type": "button",
           "label": "$.loginLabel",
           "act": "plugin:remote-access/login",
-          "primary": true,
           "disabled": "$.busy"
          }
         },
         {
-         "label": "t:remote-access.tunnel",
+         "label": "t:remote-access.reading",
+         "when": "$.reading",
+         "value": "t:remote-access.checking"
+        },
+        {
+         "label": "t:remote-access.zone",
+         "when": "$.zoneChoices",
+         "control": {
+          "type": "seg",
+          "from": "$.zoneChoices",
+          "value": "$.zone",
+          "act": "plugin:remote-access/zone",
+          "label": "t:remote-access.zone"
+         }
+        },
+        {
+         "label": "$.subLabel",
          "when": "$.ready",
+         "kind": "field",
+         "id": "remote-sub",
          "control": {
-          "type": "button",
-          "label": "$.startLabel",
-          "act": "plugin:remote-access/start",
-          "primary": true,
-          "disabled": "$.busy"
-         }
-        },
-        {
-         "label": "t:remote-access.trial",
-         "when": "$.canCheck",
-         "control": {
-          "type": "button",
-          "label": "t:remote-access.quick",
-          "act": "plugin:remote-access/quick",
-          "disabled": "$.busy"
+          "type": "input",
+          "id": "remote-sub",
+          "value": "$.sub",
+          "label": "t:remote-access.newSub",
+          "placeholder": "hostlet",
+          "max": 63,
+          "mono": true,
+          "disabled": "$.busy",
+          "go": "plugin:remote-access/createSub",
+          "goLabel": "t:remote-access.create",
+          "icon": "plus",
+          "cancel": "plugin:remote-access/cancelSub"
          }
         },
         {
@@ -157,15 +152,42 @@
       },
       {
        "type": "notice",
-       "text": "$.error",
+       "text": "$.problem",
        "tone": "warn",
-       "when": "$.error"
+       "when": "$.problem"
+      },
+      {
+       "type": "list",
+       "id": "remote-tunnels",
+       "when": "$.hasTunnels",
+       "label": "t:remote-access.existing",
+       "from": "$.tunnels",
+       "row": {
+        "layout": "line",
+        "key": "@hostname",
+        "title": "@hostname",
+        "cols": [
+         {
+          "control": {
+           "type": "button",
+           "act": "plugin:remote-access/use",
+           "args": {
+            "hostname": "@hostname"
+           },
+           "label": "t:remote-access.connect",
+           "icon": "link",
+           "iconOnly": true,
+           "disabled": "$.busy"
+          }
+         }
+        ]
+       }
       },
       {
        "type": "notice",
-       "text": "t:remote-access.temporary",
+       "text": "$.error",
        "tone": "warn",
-       "when": "$.quick"
+       "when": "$.error"
       }
      ]
     },
@@ -175,10 +197,11 @@
      "actions": [
       {
        "type": "button",
-       "label": "$.pairLabel",
+       "label": "t:remote-access.generate",
        "act": "plugin:remote-access/pair",
        "when": "$.address",
-       "disabled": "$.busy"
+       "disabled": "$.busy",
+       "icon": "plus"
       }
      ],
      "blocks": [
@@ -193,29 +216,6 @@
        "variant": "para",
        "text": "t:remote-access.instruction",
        "when": "$.address"
-      },
-      {
-       "type": "picture",
-       "src": "$.qr",
-       "alt": "t:remote-access.generate",
-       "when": "$.qr"
-      },
-      {
-       "type": "settings",
-       "rows": [
-        {
-         "label": "t:remote-access.code",
-         "value": "$.code",
-         "mono": true,
-         "when": "$.code"
-        }
-       ]
-      },
-      {
-       "type": "text",
-       "variant": "para",
-       "text": "$.scan",
-       "when": "$.code"
       }
      ]
     },
@@ -295,6 +295,80 @@
      ]
     }
    ]
+  },
+  "remote.pairing": {
+   "vm": "plugin:remote-access/pairing",
+   "blocks": [
+    {
+     "type": "split",
+     "variant": "compare",
+     "left": [
+      {
+       "type": "text",
+       "variant": "title",
+       "text": "t:remote-access.step1"
+      },
+      {
+       "type": "picture",
+       "src": "$.qr",
+       "alt": "t:remote-access.step1",
+       "when": "$.qr"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.url",
+       "when": "$.url"
+      }
+     ],
+     "right": [
+      {
+       "type": "text",
+       "variant": "title",
+       "text": "t:remote-access.step2"
+      },
+      {
+       "type": "settings",
+       "rows": [
+        {
+         "label": "t:remote-access.code",
+         "value": "$.code",
+         "mono": true,
+         "when": "$.code"
+        },
+        {
+         "label": "t:remote-access.validity",
+         "value": "$.expires",
+         "when": "$.expires"
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "variant": "para",
+       "text": "t:remote-access.expired",
+       "when": "$.expired"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "t:remote-access.autoClose"
+      },
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "button",
+         "label": "t:remote-access.replace",
+         "act": "plugin:remote-access/newCode",
+         "disabled": "$.busy",
+         "icon": "refresh"
+        }
+       ]
+      }
+     ]
+    }
+   ]
   }
  },
  "inserts": [
@@ -323,38 +397,22 @@
    "lan": "局域网",
    "server": "公网服务器",
    "later": "暂未开放",
-   "guide": "① 安装 cloudflared　② 登录授权　③ 检查域名　④ 连接隧道",
-   "domain": "接入域名",
-   "check": "检查域名",
-   "result": "检查结果",
-   "checking": "正在检查…",
+   "guide": "① 安装 cloudflared　② 授权域名　③ 选择已有子域，或新建一个",
+   "checking": "正在读取…",
    "account": "Cloudflare 账号",
-   "tunnel": "命名隧道",
-   "install": "请在电脑上安装 cloudflared，确保在终端运行 cloudflared --version 能看到版本号，再重新检查。",
-   "login": "请登录 Cloudflare，选择此域名所属的站点。",
-   "authorize": "此站点尚未授权。请在 Cloudflare 选择对应站点并授权。",
-   "unavailable": "无法查询 Cloudflare。请检查网络连接，稍后重试。",
-   "missingCredentials": "此域名已关联隧道，但电脑上缺少对应凭据。请恢复原隧道的凭据文件。",
-   "conflict": "此域名已指向其他服务。请选择另一个子域名。",
-   "found": "已找到本机隧道，可以直接连接。",
-   "newTunnel": "域名可用，可以创建隧道。",
-   "retryDns": "已找到本机隧道，连接时将补上 DNS 记录。",
+   "install": "请在电脑上安装 cloudflared（运行 cloudflared --version 能看到版本号），再刷新此页。",
+   "login": "还没有授权任何 Cloudflare 域名。点「立即登录」，在浏览器里选择要用的域名。",
+   "unavailable": "暂时无法读取 Cloudflare，请检查网络后刷新。",
    "signIn": "立即登录",
    "grant": "立即授权",
    "loginTitle": "登录并授权 Cloudflare",
-   "create": "创建隧道",
-   "reuse": "连接已有隧道",
-   "confirmCreate": "为 {0} 创建 Cloudflare 隧道并添加 DNS 记录？",
+   "create": "新建隧道",
+   "reuse": "连接隧道",
+   "confirmCreate": "新建 Cloudflare 隧道，并把 {0} 指向它？不会改动该域名下已有的记录。",
    "confirmDns": "为已有隧道添加 {0} 的 DNS 记录并连接？",
-   "confirmReuse": "连接 {0} 已有的隧道？如果其他服务仍在运行这条隧道，请先停掉它。",
-   "trial": "没有域名",
-   "quick": "试用临时地址",
-   "quickHint": "无需域名，会生成公开临时地址。停止后地址失效，实时更新不可用。",
-   "temporary": "临时地址会变化，不支持 SSE 实时更新。仅用于试用。",
-   "start": "启动",
+   "confirmReuse": "连接 {0} 的隧道？如果其他程序仍在运行这条隧道，请先停掉。",
    "stop": "断开隧道",
    "stopHint": "所有远程设备会断开，需在电脑上重新连接。Cloudflare 上的隧道和 DNS 记录会保留。",
-   "starting": "正在获取临时地址…",
    "busy": "正在更新…",
    "status": "通道状态",
    "off": "未连接",
@@ -365,8 +423,7 @@
    "generate": "生成接入二维码",
    "replace": "更换配对码",
    "code": "设备配对码",
-   "instruction": "用手机扫码打开配对页，再手输电脑上的 8 位码。iPhone 请先添加到主屏幕，从主屏幕图标打开后输入。",
-   "scan": "也可打开 {0}。配对码一次有效，{1} 到期。",
+   "instruction": "点「生成接入二维码」，用手机扫码打开配对页，再输入弹窗里的 8 位配对码。",
    "devices": "已配对设备",
    "none": "还没有已配对的设备。",
    "here": "（当前设备）",
@@ -380,13 +437,32 @@
    "save": "保存",
    "saved": "已保存",
    "badPort": "请输入 1 到 65535 之间的整数。",
-   "changePort": "切换端口会重新连接隧道，当前配对码将失效。临时地址会改变。",
+   "changePort": "切换端口会重新连接隧道，当前配对码将失效。",
    "set": "设置口令",
    "modify": "更改口令",
    "clear": "清除口令",
    "keyHelp": "配对时需同时输入配对码和口令。使用设备凭据头的客户端每次请求都需提供口令。更改后当前配对码失效。",
    "clearHint": "清除后只需输入配对码，当前配对码会失效。",
-   "savePort": "保存端口"
+   "savePort": "保存端口",
+   "zones": "已授权域名",
+   "zone": "使用域名",
+   "reading": "Cloudflare",
+   "sep": "、",
+   "grantMore": "授权其他域名",
+   "newSub": "新建子域",
+   "existing": "已有子域",
+   "connect": "连接",
+   "badSub": "子域名只能用小写字母、数字和连字符，不能以连字符开头或结尾。",
+   "pairTitle": "接入新设备",
+   "step1": "① 用手机扫码",
+   "step2": "② 在手机上输入配对码",
+   "validity": "有效期至",
+   "expires": "{0}",
+   "expired": "配对码已失效，请更换配对码。",
+   "autoClose": "手机配对成功后，此窗口会自动关闭。",
+   "paired": "手机已配对",
+   "codeEnded": "配对码已失效",
+   "newSubIn": "新建子域（*{0}）"
   },
   "en": {
    "title": "Remote access",
@@ -397,38 +473,22 @@
    "lan": "LAN",
    "server": "Public server",
    "later": "Coming later",
-   "guide": "① Install cloudflared　② Authorize　③ Check hostname　④ Connect tunnel",
-   "domain": "Hostname",
-   "check": "Check hostname",
-   "result": "Result",
-   "checking": "Checking…",
+   "guide": "① Install cloudflared　② Authorize a domain　③ Pick an existing subdomain or create one",
+   "checking": "Reading…",
    "account": "Cloudflare account",
-   "tunnel": "Named tunnel",
-   "install": "Install cloudflared on your computer. Once cloudflared --version shows a version, check again.",
-   "login": "Sign in to Cloudflare and select the zone for this hostname.",
-   "authorize": "Authorize the matching zone in Cloudflare.",
-   "unavailable": "Cloudflare could not be reached. Check your connection and try again.",
-   "missingCredentials": "This tunnel has no local credentials. Restore its credentials file on this computer.",
-   "conflict": "This hostname already points to another service. Choose a different subdomain.",
-   "found": "An existing tunnel is ready to connect.",
-   "newTunnel": "This hostname is available for a new tunnel.",
-   "retryDns": "The existing tunnel needs a DNS record. Connecting will add it.",
+   "install": "Install cloudflared on this computer (cloudflared --version should print a version), then refresh.",
+   "login": "No Cloudflare domain is authorized yet. Sign in and pick the domain in your browser.",
+   "unavailable": "Cloudflare could not be reached. Check your connection and refresh.",
    "signIn": "Sign in",
    "grant": "Authorize",
    "loginTitle": "Sign in to Cloudflare",
    "create": "Create tunnel",
-   "reuse": "Connect existing tunnel",
-   "confirmCreate": "Create a Cloudflare tunnel and DNS record for {0}?",
+   "reuse": "Connect tunnel",
+   "confirmCreate": "Create a Cloudflare tunnel and point {0} to it? Existing records in the domain stay unchanged.",
    "confirmDns": "Add a DNS record for {0} and connect the existing tunnel?",
-   "confirmReuse": "Connect the existing tunnel for {0}? Stop any other service running it first.",
-   "trial": "No domain",
-   "quick": "Try a quick tunnel",
-   "quickHint": "No domain required. Creates a public temporary address without live updates. The address expires when stopped.",
-   "temporary": "Temporary addresses change and lack live SSE updates. Use only for testing.",
-   "start": "Start",
+   "confirmReuse": "Connect the tunnel for {0}? Stop any other program running it first.",
    "stop": "Disconnect tunnel",
    "stopHint": "Remote devices will disconnect. Reconnect from the computer. Cloudflare keeps the tunnel and DNS records.",
-   "starting": "Waiting for the temporary address…",
    "busy": "Updating…",
    "status": "Tunnel status",
    "off": "Disconnected",
@@ -439,8 +499,7 @@
    "generate": "Generate QR code",
    "replace": "New pairing code",
    "code": "Pairing code",
-   "instruction": "Scan the QR code, then enter the eight characters shown here. On iPhone, add to the Home Screen and open the app before entering the code.",
-   "scan": "You can also open {0}. The single-use code expires at {1}.",
+   "instruction": "Generate a QR code, scan it with your phone, then enter the 8-character code shown in the dialog.",
    "devices": "Paired devices",
    "none": "No paired devices.",
    "here": " (this device)",
@@ -454,13 +513,32 @@
    "save": "Save",
    "saved": "Saved",
    "badPort": "Enter a whole number from 1 to 65535.",
-   "changePort": "Switching ports reconnects the tunnel and cancels the current code. Quick tunnels will get a new address.",
+   "changePort": "Switching ports reconnects the tunnel and cancels the current code.",
    "set": "Set passphrase",
    "modify": "Change passphrase",
    "clear": "Clear passphrase",
    "keyHelp": "Pairing requires both the code and the passphrase. Clients using device headers must send the passphrase with each request. Changes cancel the current pairing code.",
    "clearHint": "New devices will only need a pairing code. The current code will expire.",
-   "savePort": "Save port"
+   "savePort": "Save port",
+   "zones": "Authorized domains",
+   "zone": "Domain",
+   "reading": "Cloudflare",
+   "sep": ", ",
+   "grantMore": "Authorize another domain",
+   "newSub": "New subdomain",
+   "existing": "Existing subdomains",
+   "connect": "Connect",
+   "badSub": "Use lowercase letters, digits and hyphens, not starting or ending with a hyphen.",
+   "pairTitle": "Pair a new device",
+   "step1": "① Scan with your phone",
+   "step2": "② Enter the code on your phone",
+   "validity": "Valid until",
+   "expires": "{0}",
+   "expired": "This code has expired. Get a new one.",
+   "autoClose": "This window closes once the phone is paired.",
+   "paired": "Phone paired",
+   "codeEnded": "Pairing code ended",
+   "newSubIn": "New subdomain (*{0})"
   }
  }
 }
