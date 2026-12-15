@@ -12,6 +12,7 @@ import type { Member, Message, Part } from '../src/core/types.ts';
 import type { MemoryHit } from 'hostlet/sdk';
 import type { Events } from '../src/runtime/runtime.ts';
 import { topicPathResource } from '../src/core/resource.ts';
+import { writeTurnTrace } from '../src/core/turn-traces.ts';
 import { consumeCards, mention, pauseTurnInput, testDirectory, testHost, until } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -729,7 +730,9 @@ test('the message search index follows revisions and deletions and backfills wit
   const deleted = t.messages.publish({ topicId: topic.id, from: owner, content: 'obsolete phrase' });
   await remove(t, deleted.id);
   const open = t.messages.openReply({ topicId: topic.id, memberId: owner.id, turnId: 'turn_search_checkpoint' });
-  t.messages.checkpointReply(open.id, [{ type: 'text', text: 'durable checkpoint' }]);
+  const { db } = t.host.runtime.get('store');
+  // A processing reply's checkpointed parts live only in its unpositioned SQLite row here; the search index does not include them yet.
+  db.prepare('UPDATE messages SET parts = ? WHERE id = ?').run(JSON.stringify([{ type: 'text', text: 'durable checkpoint' }]), open.id);
 
   const ids = async (host: typeof t, q: string) => (await host.messages.search({ q })).hits.map(({ id }) => id);
   assert.deepEqual(await ids(t, 'initial phrase'), []);
@@ -1551,6 +1554,7 @@ test('withPart maintains message_parts via SQLite triggers, uses the covering in
   const topicA = t.topics.create({ title: 'Parts A' });
   const topicB = t.topics.create({ title: 'Parts B' });
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const { db } = t.host.runtime.get('store');
 
   const pendingCard = t.messages.publish({
     topicId: topicA.id,
@@ -1567,10 +1571,10 @@ test('withPart maintains message_parts via SQLite triggers, uses the covering in
 
   // Processing reply with two card parts in different states must not duplicate rows when state is omitted.
   const open = t.messages.openReply({ topicId: topicA.id, memberId: ann.id, turnId: 'turn_parts' });
-  t.messages.checkpointReply(open.id, [
+  db.prepare('UPDATE messages SET parts = ? WHERE id = ?').run(JSON.stringify([
     { type: 'card', kind: 'choice.ask', ask: 'a1', title: 'Done ask', options: [{ id: '1', label: 'Allow' }], rev: 1, state: 'answered' },
     { type: 'card', kind: 'choice.ask', ask: 'a2', title: 'Pending ask', options: [{ id: '1', label: 'Allow' }], rev: 0, state: 'pending' },
-  ]);
+  ]), open.id);
   assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending' }).map((m) => m.id), [pendingCard.id, otherCard.id, open.id]);
   assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [pendingCard.id, open.id]);
   assert.deepEqual(t.messages.withPart({ type: 'card', topicId: topicA.id }).map((m) => m.id), [pendingCard.id, open.id]);
@@ -1584,9 +1588,9 @@ test('withPart maintains message_parts via SQLite triggers, uses the covering in
   assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending' }).map((m) => m.id), [pendingCard.id, otherCard.id]);
 
   const discarded = t.messages.openReply({ topicId: topicA.id, memberId: ann.id, turnId: 'turn_discard' });
-  t.messages.checkpointReply(discarded.id, [
+  db.prepare('UPDATE messages SET parts = ? WHERE id = ?').run(JSON.stringify([
     { type: 'card', kind: 'choice.ask', ask: 'a3', title: 'Temp ask', options: [{ id: '1', label: 'Allow' }], rev: 0, state: 'pending' },
-  ]);
+  ]), discarded.id);
   assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [pendingCard.id, discarded.id]);
   t.messages.discardReply(discarded.id);
   assert.deepEqual(t.messages.withPart({ type: 'card', state: 'pending', topicId: topicA.id }).map((m) => m.id), [pendingCard.id]);
@@ -1601,7 +1605,6 @@ test('withPart maintains message_parts via SQLite triggers, uses the covering in
   t.messages.remove(pendingCard.id, owner.id);
   assert.deepEqual(t.messages.withPart({ type: 'card', state: 'answered', topicId: topicA.id }), []);
 
-  const { db } = t.host.runtime.get('store');
   const plan = db.prepare(`
     EXPLAIN QUERY PLAN
     SELECT * FROM messages
@@ -1675,6 +1678,7 @@ test('first rebuild on an older database preserves in-progress replies and check
   const topic = first.topics.create({ title: 'Upgrade recovery' });
   const reopenTopic = first.topics.create({ title: 'Reopened checkpoint' });
   const ann = first.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const fixture = first.members.save({ name: 'Fixture', handle: 'fixture', adapter: 'echo', enabled: false });
 
   // Running turn that checkpoints a tool part before stopping, while the reply is not yet in channel.jsonl.
   first.say(topic.id, `${mention('ann')} slow\n!tool\n!slow 500`);
@@ -1686,15 +1690,19 @@ test('first rebuild on an older database preserves in-progress replies and check
   const priorReplyId = live.messageId;
   const priorTurnId = live.turnId;
 
-  // Positioned failed reply reopened for a new attempt with a SQLite-only checkpoint.
-  const positioned = first.messages.openReply({ topicId: reopenTopic.id, memberId: ann.id, turnId: 'turn_old' });
+  // Positioned failed reply reopened for a new attempt whose checkpointed output lives in the turn trace.
+  const positioned = first.messages.openReply({ topicId: reopenTopic.id, memberId: fixture.id, turnId: 'turn_old' });
   first.messages.closeReply(positioned.id, { content: 'first try', parts: [{ type: 'text', text: 'first try' }], status: 'failed', reason: 'boom' });
   first.messages.reopenReply(positioned.id, 'turn_reopened');
-  const reopenedParts: Part[] = [
-    { type: 'text', text: 'first try' },
-    { type: 'text', text: 'second attempt checkpoint' },
-  ];
-  first.messages.checkpointReply(positioned.id, reopenedParts);
+  const priorPart: Part = { type: 'text', text: 'first try' };
+  const reopenedParts: Part[] = [priorPart, { type: 'text', text: 'second attempt checkpoint' }];
+  writeTurnTrace(reopenTopic.dir, 'turn_reopened', reopenedParts.slice(1));
+  first.messages.checkpointReply(positioned.id, { count: 0, tools: 0, failed: 0 });
+  first.host.runtime.get('store').db.prepare(`
+    INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, depth, started_at, trace)
+    VALUES (?, ?, ?, 'running', 'host', ?, 0, ?, ?)
+  `).run('turn_reopened', reopenTopic.id, fixture.id, positioned.id, Date.now(),
+    JSON.stringify({ read: [], delivered: [], deferred: [], prior: { parts: 1 } }));
   await first.close(true);
 
   const channelRaw = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8');
@@ -1725,7 +1733,7 @@ test('first rebuild on an older database preserves in-progress replies and check
   assert.equal(finished.steps?.tools, 1);
   assert.ok(reopened.a2a.withReplyDetail(finished).parts.some((p) => p.type === 'tool'));
 
-  // Reopened positioned reply also kept its SQLite-only checkpoint and new turn id instead of reverting to channel.jsonl.
+  // Positioned reopened reply kept its new turn id and closed from the trace instead of reverting to channel.jsonl.
   const reopenedAfter = reopened.messages.get(positioned.id)!;
   assert.equal(reopenedAfter.seq, 1);
   assert.equal(reopenedAfter.turnId, 'turn_reopened');

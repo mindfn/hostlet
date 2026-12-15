@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
+import { convertTraceFormat } from '../scripts/convert-trace-format.ts';
 import { migrateHome } from '../scripts/split-traces.ts';
 import type { TurnRecord } from '../src/core/a2a.ts';
-import { readTurnTrace, traceFileName, traceFilePath, writeTurnTrace } from '../src/core/turn-traces.ts';
+import { appendTurnTrace, readTurnTrace, startTurnTrace, traceFileName, traceFilePath, writeTurnTrace } from '../src/core/turn-traces.ts';
 import type { Message, Part } from '../src/core/types.ts';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
 
@@ -29,7 +30,8 @@ test('execution traces live under topic traces/, stay out of channel.jsonl and S
 
   const [turn] = t.a2a.turns(topic.id);
   assert.ok(turn);
-  const traceFile = join(topic.dir, 'traces', `${turn.id}.json`);
+  const traceFile = traceFilePath(topic.dir, turn.id)!;
+  assert.ok(traceFile.endsWith(`/${turn.id}.jsonl`), 'standard turn ids map to readable JSONL trace names');
   assert.ok(existsSync(traceFile), 'per-turn trace file is written under topic traces/');
 
   const channelRaw = readFileSync(join(topic.dir, 'channel.jsonl'), 'utf8');
@@ -83,7 +85,7 @@ test('offline migration script splits legacy channel.jsonl and a2a_turns.trace i
   await t.close(true);
 
   // Rewrite topic channel.jsonl and SQLite into the legacy pre-decoupling format.
-  const traceFile = join(topic.dir, 'traces', `${turn!.id}.json`);
+  const traceFile = traceFilePath(topic.dir, turn!.id)!;
   if (existsSync(traceFile)) unlinkSync(traceFile);
   const channelPath = join(topic.dir, 'channel.jsonl');
   const legacyLines = readFileSync(channelPath, 'utf8').trimEnd().split('\n').map((raw) => {
@@ -112,7 +114,7 @@ test('offline migration script splits legacy channel.jsonl and a2a_turns.trace i
   assert.equal(applied.turnsMigrated, 1);
   assert.equal(applied.traceFilesWritten, 1);
   assert.equal(applied.linesRewritten, 1);
-  assert.ok(existsSync(traceFile), 'trace file is extracted to traces/<turnId>.json');
+  assert.ok(existsSync(traceFile), 'trace file is extracted to traces/<turnId>.jsonl');
   assert.ok(!readFileSync(channelPath, 'utf8').includes('"type":"tool"'));
   assert.ok(!readFileSync(channelPath, 'utf8').includes('"type":"thinking"'));
 
@@ -180,7 +182,40 @@ test('messages.detail keeps latest card revision when hydrating a message with a
   assert.equal(detail.parts[1]?.type, 'tool');
 });
 
-test('startup recovery preserves checkpointed dialogue and steps when an interrupted trace file is missing', async (ctx) => {
+test('startup recovery restores checkpointed dialogue and steps from the turn trace and fails unfinished tools', async (ctx) => {
+  const initial = await testHost();
+  let reopened: Awaited<ReturnType<typeof testHost>> | undefined;
+  ctx.after(async () => {
+    await reopened?.close();
+    await initial.close();
+  });
+
+  const topic = initial.topics.create({ title: 'Interrupted trace recovery' });
+  const member = initial.members.save({ name: 'Fixture', handle: 'fixture', adapter: 'echo', enabled: false });
+  const turnId = 'turn_interrupted_restore';
+  const reply = initial.messages.openReply({ topicId: topic.id, memberId: member.id, turnId });
+  const checkpoint: Part = { type: 'text', text: 'Durable conversation text' };
+  const savedSteps = { count: 1, tools: 1, failed: 0 };
+  initial.messages.checkpointReply(reply.id, savedSteps);
+  writeTurnTrace(topic.dir, turnId, [checkpoint, { type: 'tool', id: 't1', name: 'shell', status: 'running' }]);
+  initial.host.runtime.get('store').db.prepare(`
+    INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, started_at, trace)
+    VALUES (?, ?, ?, 'running', 'host', ?, ?, ?)
+  `).run(turnId, topic.id, member.id, reply.id, Date.now(), JSON.stringify({
+    read: [],
+    preview: { content: checkpoint.text, steps: savedSteps },
+  }));
+  await initial.close(true);
+
+  reopened = await testHost(initial.home);
+  const recovered = reopened.messages.stored(reply.id)!;
+  assert.equal(recovered.status, 'failed');
+  assert.equal(recovered.content, checkpoint.text);
+  assert.deepEqual(recovered.parts, [checkpoint]);
+  assert.deepEqual(recovered.steps, { count: 1, tools: 1, failed: 1 });
+});
+
+test('startup recovery still closes an interrupted reply whose trace file is missing without resurrecting lost parts', async (ctx) => {
   const initial = await testHost();
   let reopened: Awaited<ReturnType<typeof testHost>> | undefined;
   ctx.after(async () => {
@@ -194,7 +229,7 @@ test('startup recovery preserves checkpointed dialogue and steps when an interru
   const reply = initial.messages.openReply({ topicId: topic.id, memberId: member.id, turnId });
   const checkpoint: Part = { type: 'text', text: 'Durable conversation text' };
   const savedSteps = { count: 1, tools: 1, failed: 0 };
-  initial.messages.checkpointReply(reply.id, [checkpoint], savedSteps);
+  initial.messages.checkpointReply(reply.id, savedSteps);
   writeTurnTrace(topic.dir, turnId, [checkpoint, { type: 'tool', id: 't1', name: 'shell', status: 'running' }]);
   initial.host.runtime.get('store').db.prepare(`
     INSERT INTO a2a_turns (id, topic_id, member_id, status, origin, reply_id, started_at, trace)
@@ -204,13 +239,13 @@ test('startup recovery preserves checkpointed dialogue and steps when an interru
     preview: { content: checkpoint.text, steps: savedSteps },
   }));
   await initial.close(true);
-  unlinkSync(join(topic.dir, 'traces', `${turnId}.json`));
+  unlinkSync(traceFilePath(topic.dir, turnId)!);
 
   reopened = await testHost(initial.home);
   const recovered = reopened.messages.stored(reply.id)!;
   assert.equal(recovered.status, 'failed');
-  assert.equal(recovered.content, checkpoint.text);
-  assert.deepEqual(recovered.parts, [checkpoint]);
+  assert.equal(recovered.content, '');
+  assert.deepEqual(recovered.parts, []);
   assert.deepEqual(recovered.steps, savedSteps);
 });
 
@@ -308,7 +343,7 @@ test('offline migration preflight rejects in-progress replies or running turns b
       legacyTrace,
       `${mode}: a2a_turns.trace stays untouched`,
     );
-    assert.equal(existsSync(join(topicDir, 'traces', 'turn_legacy.json')), false, `${mode}: no trace file written`);
+    assert.equal(existsSync(join(topicDir, 'traces', 'turn_legacy.jsonl')), false, `${mode}: no trace file written`);
     verifyDb.close();
   }
 });
@@ -393,7 +428,7 @@ test('messages.detail places a tool-only retry after earlier dialogue using pers
 });
 
 test('offline migration recovers channel-only tool payloads when a2a_turns is empty and refuses unrecoverable entries before writing', async (ctx) => {
-  // 1. Channel-only legacy message WITH turnId: recovered to traces/<turnId>.json and readable after rebuild.
+  // 1. Channel-only legacy message WITH turnId: recovered to traces/<turnId>.jsonl and readable after rebuild.
   const seed = await testHost();
   const topic = seed.topics.create({ title: 'Channel only' });
   const topicId = topic.id;
@@ -419,7 +454,7 @@ test('offline migration recovers channel-only tool payloads when a2a_turns is em
   const migrated = await migrateHome({ home, dryRun: false });
   assert.equal(migrated.traceFilesWritten, 1);
   assert.equal(migrated.linesRewritten, 1);
-  assert.ok(existsSync(join(topicDir, 'traces', 'turn_channel_only.json')));
+  assert.ok(existsSync(join(topicDir, 'traces', 'turn_channel_only.jsonl')));
   assert.ok(!readFileSync(join(topicDir, 'channel.jsonl'), 'utf8').includes('"type":"tool"'));
 
   const reopened = await testHost(home);
@@ -467,7 +502,7 @@ test('offline migration repairs corrupt or incomplete pre-existing trace files f
     };
     writeFileSync(join(topicDir, 'channel.jsonl'), `${JSON.stringify(legacyMessage)}\n`);
     mkdirSync(join(topicDir, 'traces'), { recursive: true });
-    writeFileSync(join(topicDir, 'traces', 'turn_repair.json'), brokenContent);
+    writeFileSync(join(topicDir, 'traces', 'turn_repair.jsonl'), brokenContent);
     const db = new DatabaseSync(join(home, 'hostlet.db'));
     db.exec('PRAGMA user_version = 1;');
     db.close();
@@ -525,10 +560,10 @@ test('channel rebuild reconstructs full ordered retry attempts in message_turns 
 
 test('external and special turn IDs (e.g. codex:<id>) map safely without collisions across runtime and migration', async (ctx) => {
   assert.equal(traceFileName(''), undefined);
-  assert.equal(traceFileName('turn_abc123'), 'turn_abc123.json');
+  assert.equal(traceFileName('turn_abc123'), 'turn_abc123.jsonl');
   const codexId = 'codex:fixture-external-turn';
   const codexFile = traceFileName(codexId);
-  assert.ok(codexFile && codexFile.includes('~') && codexFile.endsWith('.json') && !codexFile.includes(':'));
+  assert.ok(codexFile && codexFile.includes('~') && codexFile.endsWith('.jsonl') && !codexFile.includes(':'));
   assert.notEqual(traceFileName('codex:Abc'), traceFileName('codex:abc'));
   assert.notEqual(traceFileName('turn_A'), traceFileName('turn_a'));
   assert.ok(!traceFileName('../escape')?.includes('/'));
@@ -786,4 +821,149 @@ test('migration keeps a complete on-disk trace over shorter legacy SQLite and re
     assert.equal(migrated.traceFilesWritten, 1);
     assert.equal(migrated.linesRewritten, 1);
   }
+});
+
+test('append trace writes only changed parts in place, compacts on settle, and keeps an already compact trace untouched', () => {
+  const topicDir = testDirectory('trace-append-');
+  const turnId = 'turn_append_case';
+  const target = traceFilePath(topicDir, turnId)!;
+  const thinking: Part = { type: 'thinking', text: 'first thought' };
+  const toolRunning: Part = { type: 'tool', id: 't1', name: 'shell', status: 'running', input: 'ls' };
+  const toolDone: Part = { ...toolRunning, status: 'done', output: 'ok' };
+  const answer: Part = { type: 'text', text: 'answer' };
+
+  startTurnTrace(topicDir, turnId);
+  appendTurnTrace(topicDir, turnId, [thinking]);
+  assert.deepEqual(readTurnTrace(topicDir, turnId), [thinking]);
+  const one = statSync(target);
+  assert.equal(readFileSync(target, 'utf8').trimEnd().split('\n').length, 1);
+
+  appendTurnTrace(topicDir, turnId, [thinking]);
+  assert.equal(statSync(target).ino, one.ino);
+  assert.equal(statSync(target).size, one.size);
+
+  appendTurnTrace(topicDir, turnId, [thinking, toolRunning]);
+  const two = statSync(target);
+  assert.equal(two.ino, one.ino, 'appending keeps the same file inode');
+  assert.ok(two.size > one.size);
+  assert.deepEqual(readTurnTrace(topicDir, turnId), [thinking, toolRunning]);
+  assert.equal(readFileSync(target, 'utf8').trimEnd().split('\n').length, 2);
+
+  // Already compact and unchanged: settling does not rewrite the file.
+  writeTurnTrace(topicDir, turnId, [thinking, toolRunning]);
+  const compactNoop = statSync(target);
+  assert.equal(compactNoop.ino, two.ino);
+  assert.equal(compactNoop.mtimeMs, two.mtimeMs);
+
+  // Replacing a completed tool appends in place (seeding the journal from the compact file).
+  appendTurnTrace(topicDir, turnId, [thinking, toolDone]);
+  const replaced = statSync(target);
+  assert.equal(replaced.ino, two.ino);
+  assert.ok(replaced.size > two.size);
+  assert.deepEqual(readTurnTrace(topicDir, turnId), [thinking, toolDone]);
+
+  // Truncating an unfinished tail appends a small truncation record instead of rewriting.
+  appendTurnTrace(topicDir, turnId, [thinking]);
+  assert.equal(statSync(target).ino, two.ino);
+  assert.deepEqual(readTurnTrace(topicDir, turnId), [thinking]);
+
+  // Settling compacts a journal that contains updates or truncations into one line per part.
+  writeTurnTrace(topicDir, turnId, [thinking, toolDone]);
+  const compacted = statSync(target);
+  assert.notEqual(compacted.ino, two.ino, 'settling compacts a journal with updates');
+  assert.deepEqual(readTurnTrace(topicDir, turnId), [thinking, toolDone]);
+  assert.deepEqual(readFileSync(target, 'utf8').trimEnd().split('\n').map((line) => JSON.parse(line)), [
+    { index: 0, part: thinking },
+    { index: 1, part: toolDone },
+  ]);
+
+  // Regrowing from a compact file appends only the new tail; settle with identical parts is a no-op.
+  appendTurnTrace(topicDir, turnId, [thinking, toolDone, answer]);
+  const grown = statSync(target);
+  assert.equal(grown.ino, compacted.ino);
+  assert.deepEqual(readTurnTrace(topicDir, turnId), [thinking, toolDone, answer]);
+  assert.equal(readFileSync(target, 'utf8').trimEnd().split('\n').length, 3);
+  writeTurnTrace(topicDir, turnId, [thinking, toolDone, answer]);
+  const unchanged = statSync(target);
+  assert.equal(unchanged.ino, grown.ino);
+  assert.equal(unchanged.mtimeMs, grown.mtimeMs);
+
+  // Starting a new attempt under the same turn id drops the stale trace.
+  startTurnTrace(topicDir, turnId);
+  assert.equal(existsSync(target), false);
+  assert.equal(readTurnTrace(topicDir, turnId), undefined);
+});
+
+test('trace reader tolerates an unfinished final line, rejects malformed records, and ignores legacy JSON snapshots', () => {
+  const topicDir = testDirectory('trace-read-');
+  const parts: Part[] = [{ type: 'text', text: 'one' }, { type: 'tool', id: 't1', name: 'shell', status: 'done', output: 'ok' }];
+
+  writeTurnTrace(topicDir, 'turn_partial', parts);
+  appendFileSync(traceFilePath(topicDir, 'turn_partial')!, '{"index":2,"part":{"type":"text"');
+  assert.deepEqual(readTurnTrace(topicDir, 'turn_partial'), parts, 'an interrupted final line is ignored');
+  const resumedPart: Part = { type: 'text', text: 'two' };
+  appendTurnTrace(topicDir, 'turn_partial', [...parts, resumedPart]);
+  assert.deepEqual(readTurnTrace(topicDir, 'turn_partial'), [...parts, resumedPart], 'appending after a crash replaces the unfinished tail cleanly');
+  assert.equal(existsSync(traceFilePath(topicDir, 'turn_partial')!), true);
+
+  writeTurnTrace(topicDir, 'turn_malformed', parts);
+  appendFileSync(traceFilePath(topicDir, 'turn_malformed')!, 'not-json\n');
+  assert.equal(readTurnTrace(topicDir, 'turn_malformed'), undefined);
+
+  writeTurnTrace(topicDir, 'turn_skip', parts);
+  appendFileSync(traceFilePath(topicDir, 'turn_skip')!, '{"index":9,"part":{"type":"text","text":"gap"}}\n');
+  assert.equal(readTurnTrace(topicDir, 'turn_skip'), undefined, 'records may not skip positions');
+
+  const legacyTarget = traceFilePath(topicDir, 'turn_legacy_snapshot')!.replace(/\.jsonl$/, '.json');
+  writeFileSync(legacyTarget, JSON.stringify({ turnId: 'turn_legacy_snapshot', parts }));
+  assert.equal(readTurnTrace(topicDir, 'turn_legacy_snapshot'), undefined, 'the reader only accepts the JSONL journal format');
+});
+
+test('one-off trace converter rewrites legacy JSON snapshots into JSONL journals and is idempotent', () => {
+  const home = testDirectory('trace-convert-');
+  const topicDir = join(home, 'topics', 'top_convert');
+  mkdirSync(join(topicDir, 'traces'), { recursive: true });
+  const simple: Part[] = [{ type: 'text', text: 'hello' }, { type: 'tool', id: 't1', name: 'shell', status: 'done', output: 'ok' }];
+  const codexId = 'codex:External-Turn';
+  const codexParts: Part[] = [{ type: 'thinking', text: 'external thought' }];
+  const cleanupParts: Part[] = [{ type: 'text', text: 'already converted' }];
+  const legacyPath = (dir: string, turnId: string) => traceFilePath(dir, turnId)!.replace(/\.jsonl$/, '.json');
+
+  writeFileSync(legacyPath(topicDir, 'turn_one'), `${JSON.stringify({ turnId: 'turn_one', parts: simple })}\n`);
+  writeFileSync(legacyPath(topicDir, codexId), JSON.stringify({ turnId: codexId, parts: codexParts }));
+  // An existing identical target only needs its legacy snapshot removed.
+  writeTurnTrace(topicDir, 'turn_clean', cleanupParts);
+  writeFileSync(legacyPath(topicDir, 'turn_clean'), JSON.stringify({ turnId: 'turn_clean', parts: cleanupParts }));
+
+  // A conflicting pre-existing target fails preflight before anything is changed.
+  const conflictDir = join(home, 'topics', 'top_conflict');
+  mkdirSync(join(conflictDir, 'traces'), { recursive: true });
+  writeFileSync(legacyPath(conflictDir, 'turn_conflict'), JSON.stringify({ turnId: 'turn_conflict', parts: simple }));
+  writeTurnTrace(conflictDir, 'turn_conflict', cleanupParts);
+  assert.throws(() => convertTraceFormat(home), /already exists with different content/);
+  assert.ok(existsSync(legacyPath(conflictDir, 'turn_conflict')));
+  assert.equal(existsSync(traceFilePath(topicDir, 'turn_one')!), false, 'failed preflight converts nothing');
+  unlinkSync(legacyPath(conflictDir, 'turn_conflict'));
+
+  const expected = { converted: 2, cleaned: 1, parts: simple.length + codexParts.length + cleanupParts.length };
+  const dry = convertTraceFormat(home, { dryRun: true });
+  assert.deepEqual(dry, expected);
+  assert.ok(existsSync(legacyPath(topicDir, 'turn_one')));
+  assert.equal(existsSync(traceFilePath(topicDir, 'turn_one')!), false);
+
+  const applied = convertTraceFormat(home);
+  assert.deepEqual(applied, expected);
+  for (const turnId of ['turn_one', codexId, 'turn_clean']) {
+    assert.equal(existsSync(legacyPath(topicDir, turnId)), false);
+  }
+  assert.deepEqual(readTurnTrace(topicDir, 'turn_one'), simple);
+  assert.deepEqual(readTurnTrace(topicDir, codexId), codexParts);
+  assert.deepEqual(readTurnTrace(topicDir, 'turn_clean'), cleanupParts);
+
+  assert.deepEqual(convertTraceFormat(home), { converted: 0, cleaned: 0, parts: 0 });
+
+  // A legacy snapshot whose content points at another turn id is refused.
+  writeFileSync(legacyPath(conflictDir, 'turn_conflict'), JSON.stringify({ turnId: 'turn_other', parts: simple }));
+  assert.throws(() => convertTraceFormat(home), /does not match turn_conflict\.json|does not match/);
+  assert.ok(existsSync(legacyPath(conflictDir, 'turn_conflict')));
 });

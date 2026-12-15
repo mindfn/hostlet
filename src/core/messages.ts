@@ -86,7 +86,8 @@ interface MessageReader {
  *
  * Reopening a reply keeps its position. Every message that gets a position is also appended, as one JSON line, to `channel.jsonl` in its topic's
  * folder: the raw record people and agents can read and grep. The host only ever appends to it. A revision
- * (such as a card answer) or a deletion adds a line under the same id. A processing reply can also have durable parts before it gets a position. The tables index that record.
+ * (such as a card answer) or a deletion adds a line under the same id. Until a reply gets a position, its parts live
+ * only in its turn trace; its message row keeps the step count. The tables index that record.
  */
 export type MessageTurnRef = { turnId: string; priorParts: number };
 
@@ -120,8 +121,8 @@ export interface Messages extends MessageReader {
   openReply(input: Pick<Message, 'visibility'> & { topicId: string; memberId: string; turnId: string; replyTo?: string }): Message;
   /** Start a new attempt on a positioned reply, keeping its existing content and address. */
   reopenReply(id: string, turnId: string): Message;
-  /** Save the accumulated reply at an output boundary without publishing a message revision. */
-  checkpointReply(id: string, parts: Part[], steps?: StepSummary): void;
+  /** Save the accumulated step count of a reply still being written; its parts live in the turn trace until closeReply. */
+  checkpointReply(id: string, steps?: StepSummary): void;
   /** Close a reply: store what was produced and give it its position. */
   closeReply(id: string, result: { content: string; parts: Part[]; steps?: StepSummary; status: Exclude<MessageStatus, 'processing'>; to?: string[]; reason?: string; read?: string[] }, settle?: (message: Message) => void): Message;
   /** Remove an unfinished reply that never had a channel position. */
@@ -377,7 +378,7 @@ export const messagesPlugin: Plugin = {
     const rebuild = () => {
       let count = 0;
       store.tx(() => {
-        // In-progress replies and their checkpoints live only in SQLite until closeReply appends them to channel.jsonl.
+        // In-progress replies live only in SQLite (their parts also in the turn trace) until closeReply appends them to channel.jsonl.
         const openRows = sameMessages
           ? (db.prepare(`SELECT ${COLUMNS.join(', ')} FROM messages WHERE status = 'processing' AND deleted_at IS NULL ORDER BY rowid`).all() as Row[])
           : [];
@@ -539,7 +540,7 @@ export const messagesPlugin: Plugin = {
     `);
     const allCounts = grouped('');
     const selectedCounts = grouped('AND topic_id IN (SELECT value FROM json_each($ids))');
-    const saveReplyParts = db.prepare("UPDATE messages SET parts = ?, steps = ? WHERE id = ? AND status = 'processing'");
+    const saveReplySteps = db.prepare("UPDATE messages SET steps = ? WHERE id = ? AND status = 'processing'");
     const packParts = (parts: readonly Part[], explicitSteps?: StepSummary, fallbackSteps?: StepSummary) => {
       const clean = dialogueParts(parts);
       const inline = stepSummary(parts);
@@ -881,9 +882,9 @@ export const messagesPlugin: Plugin = {
         recordMessageTurn(id, reply.topicId, turnId, reply.parts.length);
         return stored(id)!;
       },
-      checkpointReply(id, parts, steps) {
-        const packed = packParts(parts, steps);
-        saveReplyParts.run(packed.parts, packed.steps, id);
+      checkpointReply(id, steps) {
+        const normalized = normalizeSteps(steps);
+        saveReplySteps.run(normalized ? JSON.stringify(normalized) : null, id);
       },
       closeReply(id, { content, parts, steps, status, to, reason, read = [] }, settle) {
         const open = stored(id);
