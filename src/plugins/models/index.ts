@@ -1,4 +1,4 @@
-import type { ModelFamilyResolver, ModelsService, Plugin } from 'hostlet/sdk';
+import type { ModelsService, Plugin } from 'hostlet/sdk';
 
 const FAMILY_TAG_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
 
@@ -22,14 +22,12 @@ export default function modelsPlugin(): Plugin {
     start(ctx) {
       const a2a = ctx.get('a2a');
       const members = ctx.get('members');
-      const resolvers = new Set<ModelFamilyResolver>();
-      ctx.effect(() => resolvers.clear());
 
       const familiesOf = (model: string | null | undefined): string[] => {
         const normalized = normalizeModel(model);
         if (!normalized) return [];
         const found = new Set<string>();
-        for (const resolver of resolvers) {
+        for (const { value: resolver } of ctx.runtime.implementations('model-family')) {
           const extra = resolver(normalized);
           if (!extra) continue;
           for (const item of extra) {
@@ -52,10 +50,6 @@ export default function modelsPlugin(): Plugin {
           if (configured) return configured;
           const recent = service.memberModel(memberId)?.model?.trim();
           return recent || null;
-        },
-        registerFamilyResolver: (resolver) => {
-          resolvers.add(resolver);
-          return () => { resolvers.delete(resolver); };
         },
       };
       ctx.provide('models', service);

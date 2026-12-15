@@ -37,6 +37,8 @@
 | 扩展型内置插件 | 信号、定时任务、后台任务、记忆、各适配器等随包插件，可以在全局插件页启停 |
 | 外部插件 | 从本地目录或压缩包安装，可以在全局插件页管理。入口、显示信息和配置由 `plugin.yaml` 声明 |
 
+SDK 通过 `CAPABILITY_GROUPS` 声明全部 5 个能力组及其基数：`adapter`（`multiple`）、`memory`（`unique`）、`permission-prompt`（`unique`）、`model-family`（`multiple`）、`viewer`（`multiple`）。插件在 `plugin.yaml` 中通过 `implements` 声明实现的能力组，由插件管理自动登记并在列表/详情中投影；运行时统一经 `ctx.implement(group, value)` 注册实现（自动随插件停用/卸载撤回，磁盘加载的包强制校验与 `plugin.yaml` 的 `implements` 一致，`unique` 组同时在运行时强制唯一），消费方统一经 `runtime.implementations(group)` / `runtime.implementation(group)`、`ctx.guardCapability(group, validate)` 与 `'capability.changed'` 事件读取（已移除 `instances.registerAdapter`、`instances.registerPermissionPrompt`、`models.registerFamilyResolver` 与 `works.registerViewer`；`memory` 组机制已就绪，真实记忆插件迁移与移除 `memory.registerEngine` 留至第 3 单切换）。Skill、MCP、工具、操作与 PDL 的注册和撤回直接跟随该插件的启停生命周期，不另设并行开关。`unique` 组在存在可用实现时任一时刻恰好启用一个实现，冲突决策与回退优先级统一按「当前启用 > 内置 > 其他（同档按插件 ID 升序）」计算，不按插件名或 `foundation` 写特判（与「内置插件不能卸载」保持为两个独立机制）：全新安装同组插件时若已有现役实现则默认以停用态落地；启用另一实现或停用当前实现需经 `host.plugin_switch` 确认（未传 `confirm: true` 返回 409 直接点名受影响或接替的插件，控制台弹窗提示继续或取消；成员审批卡直接展示联动影响并在批准后生效；切换启动失败自动回滚原实现）；停用组内唯一可用实现返回 400 拒绝；卸载活跃外部实现后自动按优先级启用替补；宿主启动时先预读清单、仅依据 `plugins.disabled` 完成同组收敛（多启用收敛、全停用激活、首选启动失败顺延替补）。
+
 进核心的标准：别的东西的数据模型依赖它，卸了宿主就不成立。
 
 核心各模块的职责和数据：
@@ -741,7 +743,7 @@ manager.stop(scope, { force })
 
 回合落定时，宿主比较开轮时的显式配置与回合报告，两者均已知且标识相异才保存偏差。适配器可以附加独立解析的 `configuredModel` 来统一别名和标识。回复显示实际模型和偏差提示，这只是提示，不需要机主处理：成员异常插件只为账号和服务商失败发成员级通知，模型画像插件把偏差记进对应客户端的画像。
 
-`models` 通过 `familiesOf` 返回模型所属系列列表（复合模型可返回多个系列），数据完全来自 `model-profiles` 通过 `registerFamilyResolver` 提供的已核实画像标签，代码内不硬编码模型前缀规则；缺少模型 ID 或尚无已核实标签时返回空列表。`memberModel` 与 `turnModel` 严格读取回合记录，客户端名称和成员配置的别名不能代替回合记录，供模型画像使用。`effectiveModel(memberId, turnId?)` 供会签与代码复核统一解析校验模型，按「当前回合已上报实测模型 → 成员配置的 `options.model` → 该成员最近回合上报模型」依次回退。会签与代码复核在双方系列均非空时严格要求集合互不相交，任一方暂时拿不到系列时降级为不同成员即放行（仍禁止自签与被操作对象签名）。成员在画像初始化或修订时可经 `profiles.write` 传入 `families` 打标：机主提交立即生效；非机主提交须经两位彼此不同系列且不与目标系列重叠的已核实成员确认后生效（全新宿主尚未产生两个互不重叠的已核实系列前，冷启动阶段允许两位使用不同模型的其他成员确认首批模型）。
+`models` 通过 `familiesOf` 返回模型所属系列列表（复合模型可返回多个系列），数据完全来自 `model-family` 能力组（内置 `model-profiles` 通过 `ctx.implement('model-family', ...)` 登记的已核实画像标签），代码内不硬编码模型前缀规则；缺少模型 ID 或尚无已核实标签时返回空列表。`memberModel` 与 `turnModel` 严格读取回合记录，客户端名称和成员配置的别名不能代替回合记录，供模型画像使用。`effectiveModel(memberId, turnId?)` 供会签与代码复核统一解析校验模型，按「当前回合已上报实测模型 → 成员配置的 `options.model` → 该成员最近回合上报模型」依次回退。会签与代码复核在双方系列均非空时严格要求集合互不相交，任一方暂时拿不到系列时降级为不同成员即放行（仍禁止自签与被操作对象签名）。成员在画像初始化或修订时可经 `profiles.write` 传入 `families` 打标：机主提交立即生效；非机主提交须经两位彼此不同系列且不与目标系列重叠的已核实成员确认后生效（全新宿主尚未产生两个互不重叠的已核实系列前，冷启动阶段允许两位使用不同模型的其他成员确认首批模型）。
 
 `Usage.inputTokens` 是同一份报告中的总输入，包含缓存读取和写入；`Usage.outputTokens` 是同一份报告中的总输出，包含思考/推理 token。ACP 客户端可在自己的声明、`adapter-acp` 的 `clients` 配置或通用 ACP 成员选项中设 `inputExcludesCache: true` / `outputExcludesThought: true`，由适配器合并同轮原始快照后分别加上缓存读写或 `thoughtTokens`（默认均按已包含口径处理，不重复累加）。按含缓存口径上报的输入若小于任一缓存分项，适配器保留分项并清空总输入，等有效快照再恢复。命中率用已知的 `cachedReadTokens` 除以大于零的总输入。`totalTokens` 沿用 CLI 的统计范围，`contextUsed` 和 `contextSize` 单独描述上下文。
 

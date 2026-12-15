@@ -96,15 +96,13 @@ export const agyAdapterPlugin = (home: Home): Plugin => {
     ...plugin,
     start(ctx) {
       const instances = ctx.get('instances');
-      ctx.effect(
-        instances.registerAdapter(
-          client.id,
-          withAgyExecutorRecovery(
-            withAgyAppendSilence(adapter),
-            (scope, reason) => instances.stop(scope, { force: false, reason }),
-          ),
+      ctx.implement('adapter', {
+        name: client.id,
+        adapter: withAgyExecutorRecovery(
+          withAgyAppendSilence(adapter),
+          (scope, reason) => instances.stop(scope, { force: false, reason }),
         ),
-      );
+      });
     },
   };
 };

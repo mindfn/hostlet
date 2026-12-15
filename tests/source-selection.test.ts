@@ -743,13 +743,13 @@ const recorder = () => {
   const plugin: Plugin = {
     name: 'adapter-recording-sources', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('recording-sources', {
+      ctx.implement('adapter', { name: 'recording-sources', adapter: {
         ...echoAdapter,
         open(channel) {
           const client = echoAdapter.open(channel);
           return { ...client, start(input) { inputs.set(channel.topicId, input); return client.start(input); } };
         },
-      }));
+      } });
     },
   };
   return { plugin, servers: (topic: Topic) => inputs.get(topic.id)!.mcpServers };

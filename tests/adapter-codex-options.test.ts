@@ -160,7 +160,7 @@ test('upgrading Codex refreshes an existing thread whose fingerprint already con
   await runtime.unload(codexAdapterPlugin.name);
   await runtime.load({
     ...codexAdapterPlugin,
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('codex', codexAdapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'codex', adapter: codexAdapter }); },
   });
   const prompt = (await runtime.serial('session.init', { topicId: topic.id, member })).join('\n\n');
   const session = await sendTurn(host, topic.id, member);
