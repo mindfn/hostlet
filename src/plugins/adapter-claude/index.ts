@@ -531,7 +531,7 @@ export const claudeAdapterPlugin: Plugin = {
   icon: claudeAdapter.icon,
   caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
   start(ctx) {
-    ctx.effect(ctx.get('instances').registerAdapter('claude', claudeAdapter));
+    ctx.implement('adapter', { name: 'claude', adapter: claudeAdapter });
   },
 };
 

@@ -34,7 +34,7 @@ async function setup(t: TestContext) {
   await config.stop?.({ force: true });
   const a2a = runtime.get('a2a');
   return {
-    a2a, topics: runtime.get('topics'), members: runtime.get('members'),
+    runtime, a2a, topics: runtime.get('topics'), members: runtime.get('members'),
     messages: runtime.get('messages'), instances: runtime.get('instances'),
     say: (topicId: string, content: string) => a2a.send({ topicId, content, from: { kind: 'member', id: 'owner' } }).message,
   };
@@ -91,29 +91,34 @@ test('deleting during adapter startup cancels that turn and closes the instance 
   let first = true;
   let oldAlive = false;
   let oldSends = 0;
-  t.instances.registerAdapter('slow-echo', {
-    ...echoAdapter,
-    open(ctx) {
-      const instance = echoAdapter.open(ctx);
-      if (!first) return instance;
-      first = false;
-      return {
-        ...instance,
-        async start(input) {
-          starting.resolve();
-          await finishStart.promise;
-          oldAlive = true;
-          return instance.start(input);
+  await t.runtime.load({
+    name: 'adapter-slow-echo',
+    start(pctx) {
+      pctx.implement('adapter', { name: 'slow-echo', adapter: {
+        ...echoAdapter,
+        open(ctx) {
+          const instance = echoAdapter.open(ctx);
+          if (!first) return instance;
+          first = false;
+          return {
+            ...instance,
+            async start(input) {
+              starting.resolve();
+              await finishStart.promise;
+              oldAlive = true;
+              return instance.start(input);
+            },
+            send(input) {
+              oldSends++;
+              instance.send(input);
+            },
+            async stop(options) {
+              oldAlive = false;
+              await instance.stop(options);
+            },
+          };
         },
-        send(input) {
-          oldSends++;
-          instance.send(input);
-        },
-        async stop(options) {
-          oldAlive = false;
-          await instance.stop(options);
-        },
-      };
+      } });
     },
   });
   t.members.save({ name: 'Ann', handle: 'ann', adapter: 'slow-echo' });

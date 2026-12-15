@@ -35,7 +35,7 @@ async function fixture(home = testDirectory('cross-floor-')) {
   };
   const plugin: Plugin = {
     name: 'cross-floor-fixture',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('cross-floor-fixture', adapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'cross-floor-fixture', adapter: adapter }); },
   };
   const lab = await testHost(home, [plugin]);
   const { runtime } = lab.host;

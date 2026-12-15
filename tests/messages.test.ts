@@ -1771,7 +1771,7 @@ const NARRATION = "I've checked the progress on each item and am confirming the 
 function narratingAdapter(t: Host, closing = '', order: 'text-first' | 'tool-first' = 'text-first') {
   const ready = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<'completed' | 'failed'>();
-  t.instances.registerAdapter('narrating', {
+  t.registerAdapter('narrating', {
     title: 'Narrating',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),

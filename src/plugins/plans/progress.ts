@@ -202,19 +202,20 @@ export function latestWork(
 
 /** One live read of the board. Reuse topic facts within this read, never store a derived condition in the book. */
 export function planProgress(
-  runtime: Ctx['runtime'],
+  ctx: Ctx,
   plans: readonly Plan[],
   attentionMs: number,
   now = Date.now(),
   viewer?: string,
   opts?: { doneIds?: ReadonlySet<string> },
 ): (plan: Plan) => Observation {
+  const { runtime } = ctx;
   const viewerId = viewer ?? OWNER_ID;
   const a2a = runtime.get('a2a'), topics = runtime.get('topics'), members = runtime.get('members');
   const history = runtime.get('messages').forMember(viewerId);
-  const recovery = runtime.has('recovery') ? runtime.get('recovery') : undefined;
-  const health = runtime.has('memberHealth') ? runtime.get('memberHealth') : undefined;
-  const background = runtime.has('background') ? runtime.get('background') : undefined;
+  const recovery = ctx.when('recovery');
+  const health = ctx.when('memberHealth');
+  const background = ctx.when('background');
   const i18n = runtime.get('i18n');
   const done = opts?.doneIds ?? new Set(plans.filter((plan) => plan.state === 'done').map((plan) => plan.id));
   const messages = new Map<string, Message | undefined>();
@@ -592,7 +593,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     });
 
     if (toEval.length) {
-      const read = planProgress(ctx.runtime, toEval.map(({ plan }) => plan), attentionMs, now, undefined, { doneIds: books.doneIds() });
+      const read = planProgress(ctx, toEval.map(({ plan }) => plan), attentionMs, now, undefined, { doneIds: books.doneIds() });
       for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan) });
       const syncTopics = evalAll ? workTopics : topicsChanged;
       for (const id of syncTopics) {

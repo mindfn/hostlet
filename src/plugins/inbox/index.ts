@@ -1,12 +1,13 @@
 import { address, findMentions, ljoin, ltext, OWNER_ID, stripMentionMarks } from 'hostlet/sdk';
-import type { LText, Plugin, Runtime } from 'hostlet/sdk';
+import type { LText, Plugin, Ctx } from 'hostlet/sdk';
 
-export function inboxFor(runtime: Runtime, memberId: string, topicId?: string) {
+export function inboxFor(ctx: Ctx, memberId: string, topicId?: string) {
+  const { runtime } = ctx;
   const members = runtime.get('members');
   const topics = runtime.get('topics');
   const handles = [...members.list(), ...members.people()].map((m) => ({ memberId: m.id, handle: m.handle.toLowerCase() }));
   const history = runtime.get('messages').forMember(memberId);
-  const cardsActive = runtime.has('cards');
+  const cardsActive = !!ctx.when('cards');
   const unread = runtime.get('a2a').pending({ memberId, topicId }).flatMap(({ messageId }) => {
     const message = history.get(messageId);
     if (!message) return [];
@@ -43,7 +44,7 @@ const inboxPlugin: Plugin = {
     let active = true;
     let scheduled = false;
     let last: string | undefined;
-    const snapshot = () => inboxFor(ctx.runtime, OWNER_ID);
+    const snapshot = () => inboxFor(ctx, OWNER_ID);
     const sendNow = (client?: string) => {
       const current = snapshot();
       if (client !== undefined) {
@@ -87,7 +88,7 @@ const inboxPlugin: Plugin = {
     }
 
     ctx.effect(topics.status.source('mentions', (ids) => {
-      const hits = inboxFor(ctx.runtime, OWNER_ID, ids?.size === 1 ? ids.values().next().value : undefined);
+      const hits = inboxFor(ctx, OWNER_ID, ids?.size === 1 ? ids.values().next().value : undefined);
       const grouped = new Map<string, number>();
       for (const { topicId, mentioned } of hits) if (mentioned && (!ids || ids.has(topicId))) {
         grouped.set(topicId, (grouped.get(topicId) ?? 0) + 1);
@@ -99,7 +100,7 @@ const inboxPlugin: Plugin = {
 
     ctx.effect(ctx.get('entry').op({ name: 'channel.inbox', about: '查看宿主所属人在收件箱里还没读的消息。', http: ['GET', '/api/inbox'], agent: true,
       run: (_, caller) => {
-        const inbox = inboxFor(ctx.runtime, OWNER_ID);
+        const inbox = inboxFor(ctx, OWNER_ID);
         if (!caller.member) return inbox;
         const history = ctx.get('messages').forMember(caller.member.id);
         return inbox.filter(({ messageId }) => history.get(messageId));
@@ -112,7 +113,7 @@ const inboxPlugin: Plugin = {
         // A pending card stays in the channel until it is answered; its receipt is not an unread message.
         const waitingCards = new Set(ctx.when('cards')?.pending().map((message) => message.id) ?? []);
         const byTopic = new Map<string, string[]>();
-        for (const { topicId, messageId } of inboxFor(ctx.runtime, OWNER_ID)) {
+        for (const { topicId, messageId } of inboxFor(ctx, OWNER_ID)) {
           if (waitingCards.has(messageId)) continue;
           const ids = byTopic.get(topicId);
           if (ids) ids.push(messageId);

@@ -211,9 +211,6 @@ export function readPluginPackage(
           if (!group) throw new Error(`implements 引用了未声明的能力组：${groupId}`);
           if (seen.has(groupId)) throw new Error(`implements 重复声明了能力组：${groupId}`);
           seen.add(groupId);
-          if (group.cardinality === 'unique' && manifest.foundation) {
-            throw new Error(`声明了 unique 能力组「${groupId}」的插件不能设为 foundation`);
-          }
         }
       }
       if (manifest.topicSwitch && typeof manifest.topicSwitch === 'object') {

@@ -647,7 +647,7 @@ test('account directories offer cache, logs and sessions their client declares, 
   };
   const t = await testHost(undefined, [{
     name: 'adapter-stored',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('stored', adapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'stored', adapter: adapter }); },
   }]);
   const entry = t.host.runtime.get('entry');
   const outside = testDirectory('hostlet-account-outside-');

@@ -1361,7 +1361,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const openPlans = filtered
             .filter(({ topic: home, plan }) => OPEN.includes(plan.state) && !planArchived(topics, home, plan))
             .map(({ plan }) => plan);
-          read = planProgress(ctx.runtime, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
+          read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
         }
         const opts = summary ? { summary: true } : undefined;
         return filtered.map(({ topic: home, plan }) => view(home, plan, signalsForView(home, plan, viewer, read), viewer, opts));
@@ -1410,7 +1410,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (useTracker && progressTracker!.initialized()) {
             signals = progressTracker!.signalsFor(plan);
           } else if (OPEN.includes(plan.state)) {
-            signals = planProgress(ctx.runtime, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() })(plan).signals;
+            signals = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() })(plan).signals;
           }
         }
         return view(home, plan, signals, viewer);
@@ -2016,7 +2016,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           } else {
             const place = deliveryPlace(plan, on);
             if (place) {
-              if (evidence && planProgress(ctx.runtime, [plan], attentionMs, Date.now(), on, { doneIds: ledger.doneIds() })(plan).answered) {
+              if (evidence && planProgress(ctx, [plan], attentionMs, Date.now(), on, { doneIds: ledger.doneIds() })(plan).answered) {
                 blockedWaits.resolve(evidence);
                 return;
               }
@@ -2270,7 +2270,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           return false;
         }
       }
-      if (planProgress(ctx.runtime, [plan], attentionMs, Date.now(), on)(plan).answered) {
+      if (planProgress(ctx, [plan], attentionMs, Date.now(), on)(plan).answered) {
         blockedWaits.resolve(match);
         return false;
       }

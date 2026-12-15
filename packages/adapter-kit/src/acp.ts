@@ -913,7 +913,7 @@ export function acpClientPlugin(host: AcpHost, client: AcpClient, about: string)
     ...(client.icon ? { icon: client.icon } : {}),
     caution: ACP_CAUTION,
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter(client.id, acpAdapter(host, client)));
+      ctx.implement('adapter', { name: client.id, adapter: acpAdapter(host, client) });
     },
   };
 }

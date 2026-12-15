@@ -94,6 +94,7 @@ function contentDigest(dir: string): string {
 
 /** Owns the registry of shipped and installed packages. Mutations use the host's plugin change queue. */
 export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Record<string, CapabilityGroup>> = CAPABILITY_GROUPS) {
+  runtime.setCapabilityGroups(groups);
   const bundled = new Map<string, Installation>();
   const registered = new Map<string, Installation>();
   const config = () => configOwnership(runtime.get('config'));
@@ -388,6 +389,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const icon = declaredIcon ?? (defaultViewIcon && (fragment?.icons?.[defaultViewIcon] ? `plugin:${id}/${defaultViewIcon}` : defaultViewIcon));
       return {
         ...plugin,
+        implements: manifest?.implements ?? [],
         topicSwitch: manifest?.topicSwitch ?? !bundled.has(id),
         icon,
         stop: plugin.stop?.bind(plugin),
@@ -838,8 +840,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       return `启用「${pluginLabel(name)}」将同时停用${details}，确认后继续。`;
     }
     if (action === 'disable' && plan.enable.length) {
-      const details = plan.enable.map((e) => `「${e.groupTitle}」将自动启用「${e.pluginTitle}」`).join('；');
-      return `停用「${pluginLabel(name)}」后，${details}，确认后继续。`;
+      const details = plan.enable.map((e) => `「${e.pluginTitle}」（${e.groupTitle}）`).join('、');
+      return `停用「${pluginLabel(name)}」后，会改为启用${details}，确认后继续。`;
     }
     return '';
   }

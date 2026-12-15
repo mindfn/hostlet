@@ -26,7 +26,7 @@ function controlledTurns(calls: ControlledCall[], appended: TurnInput[] = []): P
   return {
     name: 'controlled-retry-adapter',
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('controlled', {
+      ctx.implement('adapter', { name: 'controlled', adapter: {
         ...echoAdapter,
         open(ctx) {
           return {
@@ -35,7 +35,7 @@ function controlledTurns(calls: ControlledCall[], appended: TurnInput[] = []): P
             async append(input) { appended.push(input); },
           };
         },
-      }));
+      } });
     },
   };
 }

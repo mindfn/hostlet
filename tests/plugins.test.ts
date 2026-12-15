@@ -318,7 +318,7 @@ test('the last registration of an adapter takes over, and unloading it restores 
   const replacement = (name: string, words: string): Plugin => ({
     name,
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('echo', {
+      ctx.implement('adapter', { name: 'echo', adapter: {
         ...builtin, title: words,
         open(context) {
           const instance = builtin.open(context);
@@ -331,7 +331,7 @@ test('the last registration of an adapter takes over, and unloading it restores 
             },
           };
         },
-      }));
+      } });
     },
   });
   const ask = async (words: string, reply: RegExp) => {
@@ -437,7 +437,7 @@ test('a dispatch in the window of an adapter reload waits for it and is answered
   const { runtime } = t.host;
   const provider: Plugin = {
     name: 'gated-provider',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('gated', echoAdapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'gated', adapter: echoAdapter }); },
   };
   const gate = gatedReload(runtime, provider);
   try {
@@ -466,7 +466,7 @@ test('a dispatch that looked up the adapter before the reload still waits for it
   const { runtime } = t.host;
   const provider: Plugin = {
     name: 'prepared-provider',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('prepared', echoAdapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'prepared', adapter: echoAdapter }); },
   };
   const gate = gatedReload(runtime, provider);
   const preparing = Promise.withResolvers<void>();
@@ -513,7 +513,7 @@ test('a turn waiting out a reload applies the new registration\'s session policy
   const { runtime } = t.host;
   const provider: Plugin = {
     name: 'policy-provider',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('policy', echoAdapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'policy', adapter: echoAdapter }); },
   };
   const gate = gatedReload(runtime, provider);
   try {
@@ -523,10 +523,10 @@ test('a turn waiting out a reload applies the new registration\'s session policy
         async start(ctx) {
           gate.entered.resolve();
           await gate.release.promise;
-          ctx.effect(ctx.get('instances').registerAdapter('policy', {
+          ctx.implement('adapter', { name: 'policy', adapter: {
             ...echoAdapter,
             applies: { ...echoAdapter.applies, model: 'new-session' },
-          }));
+          } });
         },
       }),
     });
@@ -558,7 +558,7 @@ test('a registration withdrawn while it judged a change does not end the session
   const provider: Plugin = {
     name: 'polarity-provider',
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('polarity', { ...echoAdapter, applies: { ...echoAdapter.applies, model: 'new-session' } }));
+      ctx.implement('adapter', { name: 'polarity', adapter: { ...echoAdapter, applies: { ...echoAdapter.applies, model: 'new-session' } } });
     },
   };
   const gate = gatedReload(runtime, provider);
@@ -571,7 +571,7 @@ test('a registration withdrawn while it judged a change does not end the session
         async start(ctx) {
           gate.entered.resolve();
           await gate.release.promise;
-          ctx.effect(ctx.get('instances').registerAdapter('polarity', echoAdapter));
+          ctx.implement('adapter', { name: 'polarity', adapter: echoAdapter });
         },
       }),
     });
@@ -618,20 +618,20 @@ test('a delivery withdrawn while waiting out a reload does not open an instance 
   const { runtime } = t.host;
   const provider: Plugin = {
     name: 'withdrawn-provider',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('withdrawn', echoAdapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'withdrawn', adapter: echoAdapter }); },
   };
   const gate = gatedReload(runtime, provider);
   let openedCount = 0;
   const counting: Plugin = {
     ...provider,
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('withdrawn', {
+      ctx.implement('adapter', { name: 'withdrawn', adapter: {
         ...echoAdapter,
         open(adapterCtx) {
           openedCount++;
           return echoAdapter.open(adapterCtx);
         },
-      }));
+      } });
     },
   };
   try {
@@ -671,7 +671,7 @@ for (const completes of [true, false]) {
     let stopped = 0;
     const provider = (name: string, adapter: Adapter): Plugin => ({
       name,
-      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('sync-end', adapter)); },
+      start(ctx) { ctx.implement('adapter', { name: 'sync-end', adapter }); },
     });
     await t.host.runtime.load(provider('sync-end-old', {
       ...echoAdapter,
@@ -722,7 +722,7 @@ test('a draining instance keeps the append capability of the registration it sta
   const t = await testHost();
   const provider = (name: string, adapter: Adapter): Plugin => ({
     name,
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('capped', adapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'capped', adapter }); },
   });
   await t.host.runtime.load(provider('capped-append', echoAdapter));
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'capped' });
@@ -2764,7 +2764,12 @@ export default function (_home, ext) {
 }
 
 test('plugin.yaml validates capability group implements declarations', () => {
+  assert.deepEqual(Object.keys(CAPABILITY_GROUPS).sort(), ['adapter', 'memory', 'model-family', 'permission-prompt', 'viewer']);
   assert.equal(CAPABILITY_GROUPS.memory.cardinality, 'unique');
+  assert.equal(CAPABILITY_GROUPS['permission-prompt'].cardinality, 'unique');
+  assert.equal(CAPABILITY_GROUPS.adapter.cardinality, 'multiple');
+  assert.equal(CAPABILITY_GROUPS['model-family'].cardinality, 'multiple');
+  assert.equal(CAPABILITY_GROUPS.viewer.cardinality, 'multiple');
   assert.equal(capabilityGroup('memory'), CAPABILITY_GROUPS.memory);
   assert.equal(capabilityGroup('unknown-group'), undefined);
 
@@ -2774,6 +2779,9 @@ test('plugin.yaml validates capability group implements declarations', () => {
   writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: [memory]\n');
   assert.deepEqual(readPluginPackage(dir).manifest?.implements, ['memory']);
 
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nfoundation: true\nimplements: [permission-prompt]\n');
+  assert.deepEqual(readPluginPackage(dir).manifest?.implements, ['permission-prompt']);
+
   writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: [unknown]\n');
   assert.throws(() => readPluginPackage(dir), /未声明的能力组/);
 
@@ -2782,9 +2790,6 @@ test('plugin.yaml validates capability group implements declarations', () => {
 
   writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: memory\n');
   assert.throws(() => readPluginPackage(dir), /plugin\.yaml/);
-
-  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nfoundation: true\nimplements: [memory]\n');
-  assert.throws(() => readPluginPackage(dir), /不能设为 foundation/);
 
   const customGroups: Record<string, CapabilityGroup> = {
     multi: { id: 'multi', cardinality: 'multiple', title: '多实现组' },
@@ -2925,7 +2930,7 @@ test('unique capability group enforces conflict confirmation, automatic registra
     body: JSON.stringify({ action: 'disable' }),
   });
   assert.equal(disableA.status, 409);
-  assert.match((await disableA.json() as { error: string }).error, /自动启用「Fake Mem B」/);
+  assert.match((await disableA.json() as { error: string }).error, /会改为启用「Fake Mem B」/);
   const disableAConfirm = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'disable', confirm: true }),
@@ -2980,7 +2985,7 @@ test('unique capability group enforces priority (enabled > built-in > other), un
     body: JSON.stringify({ action: 'disable' }),
   });
   assert.equal(disableB.status, 409);
-  assert.match((await disableB.json() as { error: string }).error, /自动启用「Built-in Mem」/);
+  assert.match((await disableB.json() as { error: string }).error, /会改为启用「Built-in Mem」/);
 
   // Uninstalling the active external B falls back automatically to built-in (built-in > other).
   const uninstallB = await fetch(`${host.url}/api/plugins/mem-ext-b`, { method: 'DELETE' });
@@ -3057,4 +3062,76 @@ test('multiple capability group allows concurrent implementations without confli
   await host.stop();
   host = await boot();
   assert.deepEqual(states(), { 'multi-a': 'stopped', 'multi-b': 'stopped' });
+});
+
+test('ctx.implement enforces plugin.yaml implements and unique cardinality across built-in groups', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const url = t.host.url;
+
+  // Built-in plugins implement their declared capability groups via ctx.implement.
+  assert.equal(t.host.runtime.implementation('permission-prompt')?.plugin, 'cards');
+  assert.ok(t.host.runtime.implementations('model-family').some((e) => e.plugin === 'model-profiles'));
+  assert.ok(t.host.runtime.implementations('viewer').some((e) => e.plugin === 'works'));
+  assert.ok(t.host.runtime.implementations('adapter').some((e) => e.plugin === 'adapter-codex'));
+
+  // A disk-loaded package calling ctx.implement without declaring implements in plugin.yaml fails to start.
+  const undeclaredDir = testDirectory('cap-undeclared-');
+  writeFileSync(join(undeclaredDir, 'plugin.yaml'), 'pluginId: undeclared-adapter\nname: Undeclared Adapter\n');
+  writeFileSync(join(undeclaredDir, 'index.mjs'), `export default {
+    name: 'undeclared-adapter',
+    start(ctx) {
+      ctx.implement('adapter', { name: 'undeclared', adapter: { title: 'x', applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' }, open() { throw new Error('unused'); } } });
+    },
+  };\n`);
+  const undeclaredRes = await fetch(`${url}/api/plugins/install`, directoryInstall(undeclaredDir));
+  assert.equal(undeclaredRes.status, 200);
+  const undeclaredInfo = await undeclaredRes.json() as { state: string; error?: string };
+  assert.equal(undeclaredInfo.state, 'failed');
+  assert.match(undeclaredInfo.error ?? '', /未在 plugin\.yaml 中声明 implements: \[adapter\]/);
+
+  // A second plugin attempting to implement an already-active unique group fails at runtime.
+  await t.host.runtime.load({
+    name: 'dup-permission-prompt',
+    start(pctx) {
+      pctx.implement('permission-prompt', () => true);
+    },
+  });
+  const dupInfo = t.host.runtime.list().find((p) => p.name === 'dup-permission-prompt');
+  assert.equal(dupInfo?.state, 'failed');
+  assert.match(dupInfo?.error ?? '', /能力组「permission-prompt」同一时刻只能有一个实现.*cards/);
+
+  // Installing an external permission-prompt plugin stays stopped until confirmed, then swaps with foundation cards cleanly.
+  const extPromptDir = testDirectory('ext-perm-prompt-');
+  writeFileSync(join(extPromptDir, 'plugin.yaml'), 'pluginId: ext-perm-prompt\nname: Ext Perm Prompt\nimplements: [permission-prompt]\n');
+  writeFileSync(join(extPromptDir, 'index.mjs'), `export default {
+    name: 'ext-perm-prompt',
+    start(ctx) {
+      ctx.implement('permission-prompt', () => true);
+    },
+  };\n`);
+  const installExt = await fetch(`${url}/api/plugins/install`, directoryInstall(extPromptDir));
+  assert.equal(installExt.status, 200);
+  assert.equal((await installExt.json() as { state: string }).state, 'stopped');
+  assert.equal(t.host.runtime.implementation('permission-prompt')?.plugin, 'cards');
+
+  const conflictPrompt = await fetch(`${url}/api/plugins/ext-perm-prompt/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable' }),
+  });
+  assert.equal(conflictPrompt.status, 409);
+
+  const enableExt = await fetch(`${url}/api/plugins/ext-perm-prompt/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable', confirm: true }),
+  });
+  assert.equal(enableExt.status, 200);
+  assert.equal(t.host.runtime.implementation('permission-prompt')?.plugin, 'ext-perm-prompt');
+
+  const disableExt = await fetch(`${url}/api/plugins/ext-perm-prompt/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable', confirm: true }),
+  });
+  assert.equal(disableExt.status, 200);
+  assert.equal(t.host.runtime.implementation('permission-prompt')?.plugin, 'cards');
 });

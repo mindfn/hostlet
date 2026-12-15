@@ -74,7 +74,7 @@ function probePlugin(state: {
   };
   return {
     name: 'adapter-env-probe',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('env-probe', adapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'env-probe', adapter: adapter }); },
   } satisfies Plugin;
 }
 
@@ -349,7 +349,7 @@ test('turn trajectory redacts member env secrets across split chunks, thinking, 
   };
   const trajPlugin: Plugin = {
     name: 'adapter-traj-probe',
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('traj-probe', trajAdapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'traj-probe', adapter: trajAdapter }); },
   };
   const host = await testHost(undefined, [trajPlugin]);
   t.after(() => host.close());

@@ -466,7 +466,7 @@ const cardsPlugin: Plugin = {
       recordAnswer(asking, card, { by: message.from.id, at: message.createdAt, picked: [], text: message.content.trim() });
     });
 
-    const withdrawPermissionPrompt = instances.registerPermissionPrompt((topicId, memberId, event) => {
+    const withdrawPermissionPrompt = ctx.implement('permission-prompt', (topicId, memberId, event) => {
       const replyId = a2a.live(topicId).find((turn) => turn.turnId === event.turn)?.messageId;
       const previous = replyId ? cardOf(messages.stored(replyId), event.askId) : undefined;
       const card: CardPart = {

@@ -199,7 +199,7 @@ test('sessions older than 15 days open a fresh session with handoff context on n
     };
     const plugin: Plugin = {
       name: 'adapter-age-recorder',
-      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('age-recorder', adapter)); },
+      start(ctx) { ctx.implement('adapter', { name: 'age-recorder', adapter: adapter }); },
     };
     return { starts, plugin };
   };

@@ -243,7 +243,7 @@ test('a retry projects its own model even when the earlier reply and model are s
   const t = await testHost(undefined, [{
     name: 'model-attempts',
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('model-attempts', {
+      ctx.implement('adapter', { name: 'model-attempts', adapter: {
         title: 'Model attempts',
         applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
         detect: async () => ({ installed: true }),
@@ -268,7 +268,7 @@ test('a retry projects its own model even when the earlier reply and model are s
             async stop() {},
           };
         },
-      }));
+      } });
     },
   }]);
   try {

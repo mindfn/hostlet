@@ -101,7 +101,7 @@ function refusingAppendPlugin(attempts: unknown[]): Plugin {
   return {
     name: 'test-refusing-append-adapter',
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('refusing-append', {
+      ctx.implement('adapter', { name: 'refusing-append', adapter: {
         ...echoAdapter,
         open(instanceCtx) {
           const instance = echoAdapter.open(instanceCtx);
@@ -113,7 +113,7 @@ function refusingAppendPlugin(attempts: unknown[]): Plugin {
             },
           };
         },
-      }));
+      } });
     },
   };
 }

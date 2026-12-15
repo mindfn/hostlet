@@ -18,7 +18,7 @@ const quotaAdapter = {
 };
 const quotaAdapterPlugin: Plugin = {
   name: 'adapter-quota-echo',
-  start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('quota-echo', quotaAdapter)); },
+  start(ctx) { ctx.implement('adapter', { name: 'quota-echo', adapter: quotaAdapter }); },
 };
 
 async function hostletTool(t: T, topicId: string, memberId: string) {

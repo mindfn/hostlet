@@ -199,6 +199,11 @@ export interface StopScope {
   adapter?: string;
 }
 
+export interface AdapterImplementation {
+  name: string;
+  adapter: Adapter;
+}
+
 type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<InstanceEvent, { type: 'ask' }>) => boolean;
 
 /**
@@ -206,9 +211,6 @@ type PermissionPrompt = (topicId: string, memberId: string, ask: Extract<Instanc
  * nowhere else. The session id of each pair is kept so a later instance can continue it.
  */
 export interface Instances {
-  registerAdapter(name: string, adapter: Adapter): Disposer;
-  /** Register the presenter of an instance request that needs a person. A request without a presenter ends its turn. */
-  registerPermissionPrompt(prompt: PermissionPrompt): Disposer;
   adapters(): { name: string; adapter: Adapter }[];
   /** The opaque identity and launch command of a member's unregistered client login. */
   localQuotaAccount(memberId: string): { key: string; customCmd: string; configured: boolean } | undefined;
@@ -268,6 +270,10 @@ export interface Instances {
 declare module '../runtime/runtime.ts' {
   interface Services {
     instances: Instances;
+  }
+  interface Capabilities {
+    adapter: AdapterImplementation;
+    'permission-prompt': PermissionPrompt;
   }
   interface Events {
     'instances.busy_changed': { topicId: string };
@@ -387,8 +393,19 @@ export const instancesPlugin = (home: Home): Plugin => ({
       { key: 'instances.max', kind: 'number' as const, default: 8, minimum: 1, maximum: 64, unit: 'count' as const, presets: [1, 2, 4, 6, 8, 12, 16, 24, 32], section: 'runtime', label: { default: '最大并发实例数', translations: { zh: '最大并发实例数', en: 'Max active instances' } }, description: { default: '最多同时保留的实例数；超出时回收最久没用的空闲实例。', translations: { zh: '最多同时保留的实例数；超出时回收最久没用的空闲实例。', en: 'Maximum active instances kept at once; least-recently-used idle instances are recycled first.' } } },
     ]) ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [declaration] }));
 
-    const adapters = new Map<string, { adapter: Adapter }[]>();
+    const adapters = new Map<string, AdapterImplementation[]>();
     const adapterOf = (name: string) => adapters.get(name)?.at(-1)?.adapter;
+    ctx.guardCapability('adapter', ({ name, adapter }) => {
+      if (adapter.account) {
+        const problem = adapterAccountProblem(adapter.account);
+        if (problem) throw new Error(`${adapter.title ?? name} 的账号声明不合契约：${problem}`);
+      }
+    });
+    for (const { value } of ctx.runtime.implementations('adapter')) {
+      const stack = adapters.get(value.name) ?? [];
+      stack.push(value);
+      adapters.set(value.name, stack);
+    }
     const quotaKeyFile = home.path('secrets', 'quota-account-ids.key');
     let quotaKey: Buffer | undefined;
     const configuredQuotaKey = (identity: unknown) => {
@@ -422,7 +439,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
     const metricsByPair = new Map<string, StartInputMetrics>();
     const metricsByPlugin = new Map<string, SessionInitPluginMetric & { at: number }>();
     let latestMetrics: StartInputMetrics | undefined;
-    let promptPermission: PermissionPrompt | undefined;
     const starting = new Map<string, Promise<Handle | undefined>>();
     // A ready instance still needs protection from reclamation until its awaited send can take it.
     const delivering = new Map<string, string>();
@@ -548,6 +564,7 @@ export const instancesPlugin = (home: Home): Plugin => ({
           handle.instance.answer(event.askId, allow.id);
           return;
         }
+        const promptPermission = ctx.runtime.implementation('permission-prompt')?.value;
         if (!promptPermission?.(handle.topicId, handle.memberId, event)) {
           void stopHandle(handle, true, '客户端需要人工确认，但没有权限确认入口').then(changed);
           return;
@@ -1103,11 +1120,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.effect(() => clearInterval(timer));
 
     const instances: Instances = {
-      registerPermissionPrompt(prompt) {
-        if (promptPermission) throw new Error('已有权限确认入口');
-        promptPermission = prompt;
-        return () => { promptPermission = undefined; };
-      },
       localQuotaAccount(memberId) {
         const member = members.get(memberId);
         if (member?.kind !== 'agent' || member.key) return;
@@ -1128,30 +1140,6 @@ export const instancesPlugin = (home: Home): Plugin => ({
         const target = quotaTarget({ name: member.adapter, member: memberId });
         const { value: windows, updatedAt } = quotaReads.peek<QuotaWindow[]>(quotaCacheKey(member.adapter, target));
         if (windows?.length) return { windows, updatedAt };
-      },
-      registerAdapter(name, adapter) {
-        if (adapter.account) {
-          const problem = adapterAccountProblem(adapter.account);
-          if (problem) throw new Error(`${adapter.title ?? name} 的账号声明不合契约：${problem}`);
-        }
-        const stack = adapters.get(name) ?? [];
-        const replacing = stack.length > 0;
-        const registration = { adapter };
-        stack.push(registration);
-        adapters.set(name, stack);
-        ctx.runtime.emit('adapter.changed', { name });
-        if (replacing) void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器已替换' });
-        return async () => {
-          const index = stack.indexOf(registration);
-          if (index === -1) return;
-          const active = index === stack.length - 1;
-          stack.splice(index, 1);
-          if (!stack.length) adapters.delete(name);
-          if (active) {
-            ctx.runtime.emit('adapter.changed', { name });
-            void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器被卸载' });
-          }
-        };
       },
       adapters: () => [...adapters.entries()].map(([name, stack]) => ({ name, adapter: stack.at(-1)!.adapter })),
       async send(topicId, memberId, input, current, prepare, onDispatch) {
@@ -1353,6 +1341,32 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.point('session.input', { title: '启动静态指纹', group: '一段会话', about: '非文本静态输入（如客户端自读 Skill 链接、原生 MCP 配置）的只读指纹，参与四维刷新比对。', order: 22 });
     ctx.point('session.prepare', { title: '启动前准备', group: '一段会话', about: '仅在真正拉起或重启实例前执行的准备工作（如同步工作目录软链、对账来源提示），变更检查阶段不触碰磁盘。', order: 25 });
     ctx.point('session.ended', { title: '会话结束', group: '一段会话', about: '某主题的成员客户端会话因封存、切换客户端或账号、失效或过期结束时触发。', order: 30 });
+    ctx.on('capability.changed', ({ group, kind, value }) => {
+      if (group !== 'adapter') return;
+      const registration = value as AdapterImplementation;
+      const { name } = registration;
+      if (kind === 'added') {
+        const stack = adapters.get(name) ?? [];
+        const replacing = stack.length > 0;
+        stack.push(registration);
+        adapters.set(name, stack);
+        ctx.runtime.emit('adapter.changed', { name });
+        if (replacing) void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器已替换' });
+        return;
+      }
+      const stack = adapters.get(name);
+      if (!stack) return;
+      const index = stack.indexOf(registration);
+      if (index === -1) return;
+      const active = index === stack.length - 1;
+      stack.splice(index, 1);
+      if (!stack.length) adapters.delete(name);
+      if (active) {
+        ctx.runtime.emit('adapter.changed', { name });
+        void instances.stop({ adapter: name }, { force: false, retire: true, reason: '适配器被卸载' });
+      }
+    });
+
     ctx.provide('instances', instances);
 
     const entry = ctx.get('entry');

@@ -80,6 +80,7 @@ test('an expired start cannot revive registrations or overwrite a new activation
     ctx.effect(() => { disposed = true; });
     ctx.on('probeEvent', () => { leaked = true; });
     assert.throws(() => ctx.provide('probeValue', 1), /no longer active/);
+    assert.throws(() => ctx.implement('model-family', () => []), /no longer active/);
     finished.resolve();
   } });
   assert.equal(runtime.list()[0]?.state, 'failed');
@@ -120,6 +121,30 @@ test('when follows disable, enable, reload and consumer removal without restarti
   assert.equal(starts, 1);
   assert.deepEqual(seen, [10, -1, 20, -2, 30, -3]);
   await runtime.shutdown();
+});
+
+test('an asynchronous service binding cannot leak into a replacement provider', async () => {
+  const runtime = new Runtime();
+  const resume = Promise.withResolvers<void>();
+  const completed = Promise.withResolvers<void>();
+  const seen: number[] = [];
+  let version = 0;
+  await runtime.load({ name: 'user', start(ctx) {
+    ctx.when('probeValue', async (value) => {
+      if (value === 1) await resume.promise;
+      ctx.on('probeEvent', () => seen.push(value));
+      if (value === 1) completed.resolve();
+      return () => { seen.push(-value); };
+    });
+  } });
+  await runtime.load({ name: 'source', start(ctx) { ctx.provide('probeValue', ++version); } });
+  await runtime.reload('source');
+  resume.resolve();
+  await completed.promise;
+  await Promise.resolve();
+  runtime.emit('probeEvent', 0);
+  await runtime.shutdown();
+  assert.deepEqual(seen, [-1, 2, -2]);
 });
 
 test('restart migration preflights all files, preserves ops settings and consumes each source once', () => {

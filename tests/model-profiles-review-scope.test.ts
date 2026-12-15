@@ -14,11 +14,11 @@ const empty = {strengths: [], cautions: [], review: []};
 const quietAdapter: any = {
   name: 'review-fixture-adapter',
   start(ctx: any) {
-    ctx.effect(ctx.get('instances').registerAdapter('review-fixture', {
+    ctx.implement('adapter', { name: 'review-fixture', adapter: {
       title:'review fixture', append:false, applies:{prompt:'restart',tools:'restart',model:'restart',options:'restart'},
       async quota(){return [{label:'unit',usedPercent:0}]},
       open(){return {start:async()=>'fixture',send:async()=>{},interrupt:async()=>{},answer(){},stop:async()=>{},onEvent:()=>()=>{}}}
-    }));
+    } });
   }
 };
 

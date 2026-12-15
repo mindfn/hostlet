@@ -64,21 +64,19 @@ test('registered viewers win by priority and unload to the same basic preview on
   const t = await testHost(undefined, [{
     name: 'custom-viewer',
     start(ctx) {
-      ctx.when('works', (works) => {
-        ctx.effect(works.registerViewer({
-          id: 'mock', match: { exts: ['mockdoc'], kinds: ['file'] }, priority: 10,
-          capabilities: { annotatable: true, actions: ['open', 'goto'] },
-          open(r, { locator }) {
-            return {
-              url: '/custom-viewer?resource=' + encodeURIComponent(r.resource), frame: true,
-              ...(locator ? { initialUrl: '/custom-viewer?page=' + locator.page } : {}),
-            };
-          },
-        }));
-        ctx.effect(works.registerViewer({
-          id: 'other-mock', match: { exts: ['mockdoc'] }, priority: 2, capabilities: {},
-          open: () => ({ url: '/other-viewer', frame: true }),
-        }));
+      ctx.implement('viewer', {
+        id: 'mock', match: { exts: ['mockdoc'], kinds: ['file'] }, priority: 10,
+        capabilities: { annotatable: true, actions: ['open', 'goto'] },
+        open(r, { locator }) {
+          return {
+            url: '/custom-viewer?resource=' + encodeURIComponent(r.resource), frame: true,
+            ...(locator ? { initialUrl: '/custom-viewer?page=' + locator.page } : {}),
+          };
+        },
+      });
+      ctx.implement('viewer', {
+        id: 'other-mock', match: { exts: ['mockdoc'] }, priority: 2, capabilities: {},
+        open: () => ({ url: '/other-viewer', frame: true }),
       });
     },
   }]);

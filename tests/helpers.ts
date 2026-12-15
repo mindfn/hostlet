@@ -5,7 +5,8 @@ import { after } from 'node:test';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import type { Events, Hooks, Plugin, Runtime } from '../src/runtime/runtime.ts';
+import type { Ctx, Events, Hooks, Plugin, Runtime } from '../src/runtime/runtime.ts';
+import type { ModelFamilyResolver } from '../src/sdk/contracts.ts';
 import { blockText, contextBlocks } from '../src/sdk/topic-text.ts';
 import type { Adapter } from '../src/core/types.ts';
 import type { TurnRecord } from '../src/core/a2a.ts';
@@ -90,13 +91,6 @@ const plainAdapter: Adapter = {
   },
 };
 
-const plainPlugin: Plugin = {
-  name: 'adapter-plain',
-  start(ctx) {
-    ctx.effect(ctx.get('instances').registerAdapter('plain', plainAdapter));
-  },
-};
-
 // A test that fails before its own close() would leave its host open and the run would never end.
 const open = new Set<() => Promise<void>>();
 after(async () => {
@@ -109,6 +103,14 @@ after(async () => {
 });
 
 export async function testHost(home = testDirectory('hostlet-test-'), extra: Plugin[] = []) {
+  let plainCtx: Ctx | undefined;
+  const plainPlugin: Plugin = {
+    name: 'adapter-plain',
+    start(ctx) {
+      plainCtx = ctx;
+      ctx.implement('adapter', { name: 'plain', adapter: plainAdapter });
+    },
+  };
   const host = await startHost(['--home', home], [echoAdapterPlugin, plainPlugin, ...extra]);
   const get = host.runtime.get.bind(host.runtime);
   const listeners = new Set<{ name: string; read: (payload: unknown) => void }>();
@@ -135,9 +137,12 @@ export async function testHost(home = testDirectory('hostlet-test-'), extra: Plu
     topics: get('topics'),
     messages: get('messages'),
     a2a: get('a2a'),
-    inbox: (memberId: string) => inboxFor(host.runtime, memberId),
+    inbox: (memberId: string) => inboxFor(plainCtx!, memberId),
     participants: (topicId: string) => topicParticipants(host.runtime, topicId),
     instances: get('instances'),
+    pluginContext: plainCtx!,
+    registerAdapter: (name: string, adapter: Adapter) => plainCtx!.implement('adapter', { name, adapter }),
+    registerFamilyResolver: (resolver: ModelFamilyResolver) => plainCtx!.implement('model-family', resolver),
     config: configOwnership(get('config')),
     watchPush(name: string, read: (payload: unknown) => void) {
       const listener = { name, read };

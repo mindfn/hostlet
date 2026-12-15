@@ -147,7 +147,7 @@ async function signingHost(settings: Record<string, unknown> = {}, hold?: Promis
     'claude-x': ['anthropic'], 'claude-y': ['anthropic'], 'claude-z': ['anthropic'],
     'gpt-x': ['openai'], 'gpt-y': ['openai'], 'gemini-z': ['google'],
   };
-  models.registerFamilyResolver((model) => familyTag[model]);
+  t.registerFamilyResolver((model) => familyTag[model]);
   Object.assign(models, {
     memberModel: (id: string) => (families[id] ? { model: families[id], turnId: 'seen', at: Date.now() } : null),
     turnModel: (turnId: string) => families[memberOfTurn(turnId) ?? ''] ?? null,

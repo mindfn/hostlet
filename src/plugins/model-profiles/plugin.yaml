@@ -1,4 +1,5 @@
 pluginId: model-profiles
+implements: [model-family]
 console: console/
 name: 模型画像
 description:

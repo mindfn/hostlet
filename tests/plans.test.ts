@@ -924,7 +924,7 @@ test('an in-place retry can name a reviewer in the original reply', async (ctx) 
   const t = await testHost(undefined, [{
     name: 'plans-retry-fixture',
     start(plugin) {
-      plugin.effect(plugin.get('instances').registerAdapter('plans-retry-fixture', {
+      plugin.implement('adapter', { name: 'plans-retry-fixture', adapter: {
         ...echoAdapter,
         open(context) {
           const echo = echoAdapter.open(context);
@@ -936,7 +936,7 @@ test('an in-place retry can name a reviewer in the original reply', async (ctx) 
             },
           };
         },
-      }));
+      } });
     },
   }]);
   ctx.after(() => t.close());
@@ -971,7 +971,7 @@ test('a reply that hands the plan to someone waits for them, and a plan marked a
   const list = async () => (await api(t, 'GET', '/api/plans')).body as Plan[];
   const read = async (id: string, later = 0) => {
     const plans = await list();
-    return planProgress(runtime, plans, 30 * 60_000, Date.now() + later)(plans.find((plan) => plan.id === id)!).signals;
+    return planProgress(t.pluginContext, plans, 30 * 60_000, Date.now() + later)(plans.find((plan) => plan.id === id)!).signals;
   };
   const minutes = (n: number) => n * 60 * 1000;
 
@@ -1045,7 +1045,7 @@ test('an assignee can declare the wait, and only one reminder reaches that membe
   assert.deepEqual((await list()).activity, { kind: 'waiting', reason: 'declared' });
   const oldAssignment = structuredClone(kept(t, home.id)[0]!);
   oldAssignment.trail.find((s) => s.what === 'started')!.at -= 2 * 86_400_000;
-  const readAt = (elapsed: number) => planProgress(t.host.runtime, [oldAssignment], 60_000, first.since + elapsed)(oldAssignment);
+  const readAt = (elapsed: number) => planProgress(t.pluginContext, [oldAssignment], 60_000, first.since + elapsed)(oldAssignment);
   assert.equal(readAt(60_000).alert, undefined, 'an old assignment does not age a new declared wait');
   assert.equal(readAt(86_400_000).alert, 'waiting');
   t.messages.publish({ topicId: work.id, from: { kind: 'member', id: 'owner' }, content: 'Reading along', replyTo: root });
@@ -1269,9 +1269,9 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   let used = 93;
   const t = await testHost(undefined, [{
     name: 'test-review-quota', start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('review-quota', {
+      ctx.implement('adapter', { name: 'review-quota', adapter: {
         ...echoAdapter, quota: async () => [{ label: 'week', usedPercent: used, resetsAt: resetAt }],
-      }));
+      } });
     },
   }]);
   ctx.after(() => t.close());
@@ -1436,7 +1436,7 @@ test('a declared wait shows the named reviewer working on its floor', async (ctx
       assert.equal(body[0].activity.kind, kind);
       if (kind === 'advancing') {
         const plans = kept(t, topic.id);
-        const overdue = planProgress(t.host.runtime, plans, 1, Date.now() + 1_000)(plans[0]!);
+        const overdue = planProgress(t.pluginContext, plans, 1, Date.now() + 1_000)(plans[0]!);
         assert.deepEqual(overdue.signals.activity, { kind: 'advancing', reason: 'turn' });
         assert.equal(overdue.reminder, undefined, 'the running review postpones an overdue nudge');
       }
@@ -1918,7 +1918,7 @@ test('a failed reply to an idle reminder marks the plan blocked and never infers
   const t = await testHost();
   ctx.after(() => t.close());
   let failNext = false;
-  t.instances.registerAdapter('flaky-nudge', {
+  t.registerAdapter('flaky-nudge', {
     title: 'Flaky Nudge',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),
@@ -2271,10 +2271,10 @@ test('auto-start holds only at the quota threshold, ignores measured pace, and s
   const t = await testHost(undefined, [{
     name: 'adapter-threshold-fixture',
     start(plugin) {
-      plugin.effect(plugin.get('instances').registerAdapter('threshold', {
+      plugin.implement('adapter', { name: 'threshold', adapter: {
         ...echoAdapter, command: 'threshold',
         async quota(context) { return accounts[context?.options?.command as string]!.windows; },
-      }));
+      } });
     },
   }]);
   ctx.after(() => t.close());

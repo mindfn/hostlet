@@ -54,6 +54,7 @@ description: 用规划工具记录以后要做的事。
   const skillFile = join(skillDir, 'SKILL.md');
   writeFileSync(skillFile, skill);
 
+  writeFileSync(join(baseEcho.dir, 'plugin.yaml'), `pluginId: ${baseEcho.name}\nimplements: [adapter]\n`);
   writeFileSync(baseEcho.entry, `import { configuredContextWindow } from 'hostlet/adapter-kit';
 import { newId, type Adapter, type Plugin } from 'hostlet/sdk';
 
@@ -81,11 +82,12 @@ const adapter: Adapter = {
 export default {
   name: '${baseEcho.name}',
   start(ctx) {
-    ctx.effect(ctx.get('instances').registerAdapter('echo', adapter));
+    ctx.implement('adapter', { name: 'echo', adapter });
   },
 } satisfies Plugin;
 `);
 
+  writeFileSync(join(echo.dir, 'plugin.yaml'), `pluginId: ${echo.name}\nimplements: [adapter]\n`);
   writeFileSync(echo.entry, `import { writeFileSync } from 'node:fs';
 import { quotaEnvironment } from 'hostlet/adapter-kit';
 import { newId, type Adapter, type Plugin } from 'hostlet/sdk';
@@ -111,7 +113,7 @@ const adapter: Adapter = {
 export default {
   name: '${echo.name}',
   start(ctx) {
-    ctx.effect(ctx.get('instances').registerAdapter('echo', adapter));
+    ctx.implement('adapter', { name: 'echo', adapter });
   },
 } satisfies Plugin;
 `);

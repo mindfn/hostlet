@@ -1,5 +1,6 @@
 pluginId: works
 foundation: true
+implements: [viewer]
 console: console/
 name: 文件与产物
 description:

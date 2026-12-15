@@ -976,14 +976,14 @@ test('sessions found cache scopes in-flight lookups and adoption cleanup to the 
   const t = await testHost(undefined, [{
     name: 'overlap-sessions-adapter',
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('overlap-sessions', {
+      ctx.implement('adapter', { name: 'overlap-sessions', adapter: {
         ...echoAdapter,
         async sessions(cwd) {
           const gate = deferred.get(cwd);
           if (gate) { gate.started.resolve(); await gate.response.promise; }
           return [{ id: basename(cwd), cwd, title: basename(cwd) }];
         },
-      }));
+      } });
     },
   }]);
   const a = t.members.save({ name: 'A', handle: 'overlap-a', adapter: 'overlap-sessions' }).id;

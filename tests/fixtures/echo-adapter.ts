@@ -106,7 +106,7 @@ export const echoAdapterPlugin: Plugin = {
   group: '客户端',
   caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
   start(ctx) {
-    ctx.effect(ctx.get('instances').registerAdapter('echo', echoAdapter));
+    ctx.implement('adapter', { name: 'echo', adapter: echoAdapter });
   },
 };
 

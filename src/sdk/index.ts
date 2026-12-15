@@ -45,7 +45,7 @@ export type * from '../core/config-schema.ts';
 export type { Caller, Entry, Op, PolicyEntry, PolicySource, PreparedOp, ResolvedSign, Sign, TopicErrorDetail } from '../core/entry.ts';
 export type { Home } from '../core/home.ts';
 export type { Lang, LText } from '../core/i18n.ts';
-export type { ApplyDimension, Instances, PromptMetricsSummary, SessionEndInfo, SessionEndReason, SessionInitPluginMetric, StartFingerprints, StartInputMetrics } from '../core/instances.ts';
+export type { AdapterImplementation, ApplyDimension, Instances, PromptMetricsSummary, SessionEndInfo, SessionEndReason, SessionInitPluginMetric, StartFingerprints, StartInputMetrics } from '../core/instances.ts';
 export type { Members, PluginDelivery, PluginMember, PluginMemberAttachment, PluginMemberRegistration, PluginMemberSend, PluginMemberReply } from '../core/members.ts';
 export type { Messages, SavedAttachment } from '../core/messages.ts';
 export { mentions } from '../../console/sdk-browser/mentions.mjs';
@@ -63,7 +63,7 @@ export type {
   InstanceEvent, McpServer, Member, MemberQuotaSummary, MemberQuotaWindow, Message, Part, Quorum, QuotaContext, QuotaWindow, Sender, SessionRefresh, SignField, Signature,
   StartInput, Topic, TurnAttachment, TurnFailure, TurnInput, Usage,
 } from '../core/types.ts';
-export type { Action, Ctx, Disposer, Events, Hooks, Plugin, Services, Span, SpanAttributes } from '../runtime/runtime.ts';
+export type { Action, Capabilities, CapabilityEntry, Ctx, Disposer, Events, Hooks, Plugin, Services, Span, SpanAttributes } from '../runtime/runtime.ts';
 export type * from './contracts.ts';
 export type { SourceConflict, SourceDecision, SourceDecisions, SourceState } from './source-choice.ts';
 export type { Condition, LeafCondition, PathSegment } from './condition.ts';
