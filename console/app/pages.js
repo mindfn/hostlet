@@ -1869,7 +1869,8 @@ function hlChatFindModel() {
   const ordered = byId.size === history.length ? history : Array.from(byId.values()).sort(function (a, b) {
     return b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
   });
-  const hits = ordered.filter(function (hit) { return !HL_DELETED.has(hit.id) && hlTopic(hit.topicId); });
+  /* Hits from subtopics or other topics may not be in the navigation cache yet; hlTopicRef fetches them and repaints. */
+  const hits = ordered.filter(function (hit) { return !HL_DELETED.has(hit.id) && hlTopicRef(hit.topicId); });
   return { hits: hits, loading: !job || job.loading, more: job?.more, failed: job?.failed };
 }
 function hlLiveMessage(turn) {

@@ -5952,6 +5952,44 @@ test('current conversation finder adds a visible streaming reply and keeps one h
   assert.equal(run('ids()'), 'msg_old');
 });
 
+test('conversation finder shows subtopic hits whose topic is not cached yet and opens them', async () => {
+  const { run, load, state } = messageNavigation();
+  load('pdl/library/label-search.js');
+  run(`
+    const reads = [], drawn = [];
+    hlDrawSoon = () => drawn.push(1);
+    const deep = { id: 'top_deep', title: '孙主题', parentId: 'top_here', archivedAt: null, pinned: false, tags: [] };
+    hlFetch = async (method, path, body) => {
+      if (path === '/api/topics/navigation') { reads.push(body); return { treeVersion: HL_NAV.treeVersion, items: [{ topic: deep, hasChildren: false }] }; }
+      if (path.startsWith('/api/messages/search?')) {
+        reads.push(Object.fromEntries(new URLSearchParams(path.slice(path.indexOf('?') + 1))));
+        return { hits: [{ id: 'msg_deep', topicId: 'top_deep', createdAt: 5, from: { kind: 'member', id: 'owner' }, excerpt: { before: '', match: 'needle', after: '' } }], more: false };
+      }
+      if (path.endsWith('/messages?view=floors&summary=true')) return [historyMessage(5, { id: 'msg_deep', content: 'deep needle' })];
+      if (path.endsWith('/state')) return { unread: [], live: [] };
+      if (path.endsWith('/draft')) return { text: '' };
+      return [];
+    };
+    const find = () => { clearTimeout(HL_CHAT_FIND.timer); return hlChatFindRead(HL_CHAT_FIND); };
+    const ids = () => hlChatFindModel().hits.map(hit => hit.id).join(',');
+    A.hlChatSearchToggle();
+    A.labelSearchPick({ key: 'chat', type: 'scope', id: 'subtree' });
+    INPUTS.hlLabelSearch({ target: { dataset: { key: 'chat' }, value: 'needle' } });
+  `);
+  await run('find()');
+  assert.equal(run('reads[0].scope'), 'subtree');
+  assert.equal(run('hlTopic("top_deep")'), undefined, 'the subtopic is not cached before the hit asks for it');
+  assert.equal(run('ids()'), '', 'an uncached topic waits for its lookup');
+  await run('new Promise(r => setTimeout(r, 0))');
+  assert.deepEqual(JSON.parse(run('JSON.stringify(reads[1])')), { view: 'lookup', ids: ['top_deep'] });
+  assert.ok(run('drawn.length') > 0, 'the finder repaints once the topic arrives');
+  assert.equal(run('ids()'), 'msg_deep');
+  run(`A.hlChatFindGo({ tid: 'top_deep', mid: 'msg_deep' })`);
+  await run('HL_TOPIC_OPEN.promise');
+  assert.deepEqual(state(), ['workspace', '#chat-top_deep/msg_deep', ['chat']]);
+  assert.equal(run('HL.topic.id'), 'top_deep');
+});
+
 test('earlier messages expose idle and loading states and deduplicate concurrent reads', async () => {
   const nav = consoleNav(true);
   nav.run(`
