@@ -121,6 +121,13 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   };
   const isLiveInGroup = (groupId: string, id: string): boolean =>
     runtimeState(id) === 'started' && hasLiveImplementation(groupId, id);
+  /** Verify a plugin is started and actually registered every obligated unique group as well as its current manifest's unique groups. */
+  const satisfiesUniqueGroups = (pluginId: string, requiredGroups: Iterable<string>): boolean => {
+    if (!isStarted(pluginId)) return false;
+    for (const groupId of requiredGroups) if (!hasLiveImplementation(groupId, pluginId)) return false;
+    for (const groupId of uniqueGroupsOf(manifestOf(pluginId))) if (!hasLiveImplementation(groupId, pluginId)) return false;
+    return true;
+  };
   const failedPlugins = (): Set<string> =>
     new Set(runtime.list().filter((info) => info.state === 'failed').map((info) => info.name));
   /** Priority for a unique capability group: currently live > non-failed > built-in > other (deterministic by id). */
@@ -597,8 +604,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           }
           if (runtime.list().some((info) => info.name === candidate)) await runtime.enable(candidate);
           else await loadPackage(item, { pkg: item.package, stopped: false, boot: true });
-          const candidateGroups = uniqueGroupsOf(manifestOf(candidate));
-          if (isLiveInGroup(groupId, candidate) && candidateGroups.every((og) => hasLiveImplementation(og, candidate))) {
+          if (satisfiesUniqueGroups(candidate, [groupId])) {
             for (const broken of failedWinners) disabled.add(broken);
             disabled.delete(candidate);
             activated.add(candidate);
@@ -911,10 +917,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   interface SwitchPlan {
     disable: SwitchEffect[];
     enable: SwitchEffect[];
+    /** Exact unique-group handover obligations recorded before per-plugin deduplication: groupId -> expected live pluginId. */
+    obligations: Map<string, string>;
   }
 
   function planSwitch(name: string, action: 'enable' | 'disable'): SwitchPlan {
-    const plan: SwitchPlan = { disable: [], enable: [] };
+    const plan: SwitchPlan = { disable: [], enable: [], obligations: new Map() };
     const item = registered.get(name);
     const running = runtime.list().find((info) => info.name === name);
     if (!item && !running) throw new HttpError(404, `没有这个插件：${name}`);
@@ -928,13 +936,14 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const seen = new Set<string>();
       const displaced = new Set<string>();
       for (const groupId of uniqueGroups) {
+        plan.obligations.set(groupId, name);
         const liveOthers = uniqueMembers(groupId)
           .filter((other) => other !== name && isLiveInGroup(groupId, other))
           .sort(compareGroupMember(new Set(uniqueMembers(groupId).filter((id) => isLiveInGroup(groupId, id))), failedNow));
         for (const other of liveOthers) {
+          displaced.add(other);
           if (seen.has(other)) continue;
           seen.add(other);
-          displaced.add(other);
           plan.disable.push({ group: groupId, groupTitle: groupTitle(groupId), plugin: other, pluginTitle: pluginLabel(other) });
         }
       }
@@ -951,7 +960,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
             throw new HttpError(400, `停用「${pluginLabel(other)}」会导致能力组「${groupTitle(vacatedGroup)}」没有可用替补，不能启用「${pluginLabel(name)}」`);
           }
           const chosen = candidates[0]!;
-          for (const og of uniqueGroupsOf(manifestOf(chosen))) claimed.add(og);
+          for (const og of uniqueGroupsOf(manifestOf(chosen))) {
+            claimed.add(og);
+            plan.obligations.set(og, chosen);
+          }
           plan.enable.push({ group: vacatedGroup, groupTitle: groupTitle(vacatedGroup), plugin: chosen, pluginTitle: pluginLabel(chosen) });
         }
       }
@@ -972,7 +984,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         throw new HttpError(400, `「${pluginLabel(name)}」是能力组「${groupTitle(groupId)}」当前唯一可用的实现，不能停用`);
       }
       const chosen = candidates[0]!;
-      for (const og of uniqueGroupsOf(manifestOf(chosen))) claimed.add(og);
+      for (const og of uniqueGroupsOf(manifestOf(chosen))) {
+        claimed.add(og);
+        plan.obligations.set(og, chosen);
+      }
       plan.enable.push({ group: groupId, groupTitle: groupTitle(groupId), plugin: chosen, pluginTitle: pluginLabel(chosen) });
     }
     return plan;
@@ -1038,13 +1053,14 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
             }
           }
           await enableOne(candidate);
-          const groupsOfCandidate = uniqueGroupsOf(manifestOf(candidate));
-          if (isStarted(candidate) && groupsOfCandidate.every((og) => hasLiveImplementation(og, candidate))) {
+          if (satisfiesUniqueGroups(candidate, [groupId])) {
             disabledNow.delete(candidate);
             activated.push(candidate);
             chosen = candidate;
             break;
           }
+          // If the candidate changed on disk while stopped and started without registering the required group, stop it before trying the next candidate.
+          if (isStarted(candidate)) await disableOne(candidate).catch(() => {});
         } catch (error) {
           log('host', `恢复能力组「${groupTitle(groupId)}」替补 ${candidate} 失败`, errorText(error));
         }
@@ -1070,8 +1086,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const disabledTargets: string[] = [];
     const enabledTargets: string[] = [];
     const enableEffects = plan.enable.filter((effect, idx, arr) => arr.findIndex((other) => other.plugin === effect.plugin) === idx);
-    const requiredGroupsFor = (pluginId: string): string[] =>
-      plan.enable.filter((effect) => effect.plugin === pluginId).map((effect) => effect.group);
+    const obligationsFor = (pluginId: string): string[] =>
+      [...plan.obligations.entries()].filter(([, owner]) => owner === pluginId).map(([groupId]) => groupId);
 
     if (disabling) {
       await disableOne(name);
@@ -1080,21 +1096,18 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         let fallbackError: string | undefined;
         for (const effect of enableEffects) {
           const candidate = effect.plugin;
-          const required = requiredGroupsFor(candidate);
+          const required = obligationsFor(candidate);
           try {
             await enableOne(candidate);
             const state = runtime.list().find((info) => info.name === candidate);
-            const declared = uniqueGroupsOf(manifestOf(candidate));
-            const registeredAll = required.every((g) => hasLiveImplementation(g, candidate))
-              && declared.every((g) => hasLiveImplementation(g, candidate));
-            if (state?.state === 'started' && registeredAll) {
+            if (satisfiesUniqueGroups(candidate, required)) {
               activated.push(candidate);
               continue;
             }
             if (state?.state === 'started') {
-              // The standby changed on disk while stopped and no longer implements the group it was confirmed to take over.
               await disableOne(candidate).catch(() => {});
-              fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未登记该能力组，已保留「${pluginLabel(name)}」`;
+              const missingTitles = required.filter((g) => !hasLiveImplementation(g, candidate)).map(groupTitle).join('、') || effect.groupTitle;
+              fallbackError = `能力组「${missingTitles}」的替补实现「${effect.pluginTitle}」未登记该能力组，已保留「${pluginLabel(name)}」`;
             } else {
               const errMsg = state?.error ?? `状态为 ${state?.state ?? 'missing'}`;
               fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errMsg}），已保留「${pluginLabel(name)}」`;
@@ -1103,6 +1116,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           } catch (error) {
             fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errorText(error)}），已保留「${pluginLabel(name)}」`;
             break;
+          }
+        }
+        if (!fallbackError) {
+          const missing = [...plan.obligations.entries()].filter(([g, owner]) => !hasLiveImplementation(g, owner));
+          if (missing.length) {
+            fallbackError = `能力组「${missing.map(([g]) => groupTitle(g)).join('、')}」未能完成接替登记，已保留「${pluginLabel(name)}」`;
           }
         }
         if (fallbackError) {
@@ -1127,34 +1146,39 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           }
         }
       }
-      const requiredForName = [...new Set(plan.disable.map((effect) => effect.group))];
+      const requiredForName = obligationsFor(name);
       const activatedReplacements: string[] = [];
       try {
         await enableOne(name);
         if (disabledTargets.length || enableEffects.length) {
           const started = runtime.list().find((info) => info.name === name);
-          const ok = started?.state === 'started'
-            && requiredForName.every((g) => hasLiveImplementation(g, name))
-            && uniqueGroupsOf(manifestOf(name)).every((g) => hasLiveImplementation(g, name));
-          if (!ok) {
-            throw new HttpError(400, started?.error ?? `插件 ${name} 未能登记所需能力组`);
+          if (!satisfiesUniqueGroups(name, requiredForName)) {
+            const missingTitles = requiredForName.filter((g) => !hasLiveImplementation(g, name)).map(groupTitle).join('、');
+            throw new HttpError(400, started?.error ?? (missingTitles
+              ? `插件 ${name} 未登记能力组「${missingTitles}」，已保留原组合`
+              : `插件 ${name} 未能登记所需能力组`));
           }
         }
         for (const effect of enableEffects) {
           const candidate = effect.plugin;
-          const required = requiredGroupsFor(candidate);
+          const required = obligationsFor(candidate);
           await enableOne(candidate);
           const state = runtime.list().find((info) => info.name === candidate);
-          const registeredAll = required.every((g) => hasLiveImplementation(g, candidate))
-            && uniqueGroupsOf(manifestOf(candidate)).every((g) => hasLiveImplementation(g, candidate));
-          if (state?.state !== 'started' || !registeredAll) {
+          if (!satisfiesUniqueGroups(candidate, required)) {
             if (state?.state === 'started') await disableOne(candidate).catch(() => {});
+            const missingTitles = required.filter((g) => !hasLiveImplementation(g, candidate)).map(groupTitle).join('、') || effect.groupTitle;
             const errMsg = state?.state === 'started'
-              ? '未登记该能力组'
+              ? `未登记能力组「${missingTitles}」`
               : (state?.error ?? `状态为 ${state?.state ?? 'missing'}`);
-            throw new HttpError(400, `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errMsg}），已保留原组合`);
+            throw new HttpError(400, `能力组「${missingTitles}」的替补实现「${effect.pluginTitle}」未能启动（${errMsg}），已保留原组合`);
           }
           activatedReplacements.push(candidate);
+        }
+        if (disabledTargets.length || enableEffects.length) {
+          const missing = [...plan.obligations.entries()].filter(([g, owner]) => !hasLiveImplementation(g, owner));
+          if (missing.length) {
+            throw new HttpError(400, `能力组「${missing.map(([g]) => groupTitle(g)).join('、')}」未能完成接替登记，已保留原组合`);
+          }
         }
         enabledTargets.push(...activatedReplacements);
       } catch (error) {

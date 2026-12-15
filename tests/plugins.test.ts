@@ -3377,4 +3377,57 @@ test('unique capability group preserves live registrations across dual-group swi
       renameSync(savedIndex, indexPath);
     }
   }
+
+  // 12. Automatic recovery skips a stopped standby whose disk manifest dropped the required group and promotes the next healthy candidate.
+  {
+    const updateOnDisk = (home: string, id: string, groups: string[]) => {
+      const dir = join(home, 'plugins', id);
+      writeFileSync(join(dir, 'plugin.yaml'), `pluginId: ${id}\nname: ${id}\n${groups.length ? `implements: [${groups.join(', ')}]\n` : ''}`);
+      const stmts = groups.map((g) => `ctx.implement(${JSON.stringify(g)}, ${g === 'permission-prompt' ? '() => true' : `{ id: ${JSON.stringify(id)} }`});`).join('\n');
+      writeFileSync(join(dir, 'index.mjs'), `export default { name: ${JSON.stringify(id)}, start(ctx) { ${stmts} } };\n`);
+    };
+
+    for (const action of ['uninstall', 'reload', 'replace', 'restore'] as const) {
+      const t = await testHost();
+      ctx.after(() => t.close());
+      const url = t.host.url;
+      const provider = action === 'restore' ? 'cards' : 'cap-ob-a';
+      if (action === 'restore') {
+        assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ob-cards-'), 'cards', { implements: ['permission-prompt', 'memory'] }), true))).status, 200);
+      } else {
+        assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ob-a-'), 'cap-ob-a', { implements: ['memory'] })))).status, 200);
+      }
+      assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ob-b-'), 'cap-ob-b', { implements: ['memory'] })))).status, 200);
+      assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ob-c-'), 'cap-ob-c', { implements: ['memory'] })))).status, 200);
+      updateOnDisk(t.home, 'cap-ob-b', []);
+      if (action === 'uninstall' || action === 'restore') {
+        assert.equal((await fetch(`${url}/api/plugins/${provider}`, { method: 'DELETE' })).status, 200);
+      } else if (action === 'reload') {
+        writeFileSync(join(t.home, 'plugins', 'cap-ob-a', 'index.mjs'), "export default { name: 'cap-ob-a', start() { throw new Error('reload fail'); } };\n");
+        assert.equal((await fetch(`${url}/api/plugins/cap-ob-a/reload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status, 200);
+      } else {
+        assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ob-a2-'), 'cap-ob-a', { implements: [] }), true))).status, 200);
+      }
+      assert.deepEqual(providers(t, 'memory'), ['cap-ob-c']);
+      assert.notEqual(t.host.runtime.list().find((p) => p.name === 'cap-ob-b')?.state, 'started');
+    }
+
+    // 13. Overlapping dual-group pair: if stopped B drops permission-prompt on disk, both enable B and disable A roll back to preserve both groups on A.
+    for (const action of ['enable', 'disable'] as const) {
+      const t = await testHost();
+      ctx.after(() => t.close());
+      const url = t.host.url;
+      assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ov-a-'), 'cap-ov-a', { implements: ['memory', 'permission-prompt'] })))).status, 200);
+      assert.equal((await fetch(`${url}/api/plugins/cap-ov-a/switch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable', confirm: true }) })).status, 200);
+      assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ov-b-'), 'cap-ov-b', { implements: ['memory', 'permission-prompt'] })))).status, 200);
+      updateOnDisk(t.home, 'cap-ov-b', ['memory']);
+      const target = action === 'enable' ? 'cap-ov-b' : 'cap-ov-a';
+      const switchRes = await fetch(`${url}/api/plugins/${target}/switch`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, confirm: true }),
+      });
+      assert.equal(switchRes.status, 400);
+      assert.deepEqual(providers(t, 'memory'), ['cap-ov-a']);
+      assert.deepEqual(providers(t, 'permission-prompt'), ['cap-ov-a']);
+    }
+  }
 });
