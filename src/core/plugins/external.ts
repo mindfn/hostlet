@@ -48,7 +48,7 @@ interface Installation {
   configDisposer?: Disposer;
 }
 
-type PluginSummary = PluginInfo & Partial<Omit<InstalledPlugin, 'id' | 'codeDir'>> & { external?: true; overrides?: 'builtin'; hasConfig?: boolean; foundation?: true; implements?: string[];
+type PluginSummary = PluginInfo & Partial<Omit<InstalledPlugin, 'id' | 'codeDir'>> & { external?: true; overrides?: 'builtin'; hasConfig?: boolean; foundation?: true; implements?: string[]; enabled: boolean;
   /** For a built-in plugin: the commit of the code it was last read from. */
   code?: string };
 
@@ -332,11 +332,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return undefined;
   };
 
-  function summary(name: string, running?: PluginInfo): PluginSummary {
+  function summary(name: string, running?: PluginInfo, disabledSet: ReadonlySet<string> = new Set(off())): PluginSummary {
     const item = registered.get(name);
     if (!item && !running) throw new HttpError(404, `没有这个插件：${name}`);
+    const enabled = !disabledSet.has(name);
     const info: PluginInfo = running ?? {
-      name, core: false, state: item && stoppedByDefault(item) ? 'stopped' : 'failed',
+      name, core: false, state: item && !enabled ? 'stopped' : 'failed',
       provides: [], error: item?.readError,
     };
     const manifest = manifestOf(name);
@@ -350,12 +351,12 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     if (!icon) delete baseInfo.icon;
     if (!item || item.record.source.kind === 'builtin') {
       const code = loadedCode.has(name) ? loadedCode.get(name) : home.codeCommit;
-      return { ...applyManifest({ ...baseInfo, ...(code ? { code } : {}) }, manifest), hasConfig: config().hasVisibleConfig(`plugin:${name}`) };
+      return { ...applyManifest({ ...baseInfo, enabled, ...(code ? { code } : {}) }, manifest), hasConfig: config().hasVisibleConfig(`plugin:${name}`) };
     }
     const { version, source, installedAt, updatedAt } = item.record;
     const fallback = bundled.get(name);
     return {
-      ...applyManifest({ ...baseInfo, version, source, installedAt, updatedAt, external: true }, manifest),
+      ...applyManifest({ ...baseInfo, enabled, version, source, installedAt, updatedAt, external: true }, manifest),
       ...(source.kind === 'npm' ? { version } : {}),
       ...(fallback ? { overrides: 'builtin' as const } : {}),
       ...(fallback?.package?.manifest?.foundation ? { foundation: true as const } : {}),
@@ -365,7 +366,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
   function list() {
     const entries = new Map(runtime.list().map((info) => [info.name, info]));
-    return Array.from(new Set([...entries.keys(), ...registered.keys()]), (name) => summary(name, entries.get(name)));
+    const disabledSet = new Set(off());
+    return Array.from(new Set([...entries.keys(), ...registered.keys()]), (name) => summary(name, entries.get(name), disabledSet));
   }
 
   function detail(name: string) {
@@ -944,24 +946,14 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return `${name}@${installStamp(name)}|${action}|off:${disable}|on:${enable}|own:${obligations}`;
   }
 
-  function issueSwitchPlan(name: string, action: 'enable' | 'disable', plan: SwitchPlan): {
-    plan: string;
-    switchPlan: { disable: string[]; enable: string[]; obligations: Record<string, string> };
-  } {
+  function issueSwitchPlan(name: string, action: 'enable' | 'disable', plan: SwitchPlan): { plan: string } {
     const token = `sp_${++switchPlanSeq}_${randomBytes(6).toString('hex')}`;
     pendingSwitchPlans.set(token, { name, action, key: switchPlanKey(name, action, plan), used: false });
     if (pendingSwitchPlans.size > 128) {
       const oldest = pendingSwitchPlans.keys().next().value;
       if (oldest) pendingSwitchPlans.delete(oldest);
     }
-    return {
-      plan: token,
-      switchPlan: {
-        disable: plan.disable.map((e) => e.plugin),
-        enable: plan.enable.map((e) => e.plugin),
-        obligations: Object.fromEntries(plan.obligations),
-      },
-    };
+    return { plan: token };
   }
 
   function planSwitch(name: string, action: 'enable' | 'disable'): SwitchPlan {
@@ -1117,19 +1109,25 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return { activated, disabled: disabledList, uncovered };
   }
 
-  async function switchPlugin(name: string, action: 'enable' | 'disable', confirm = false, expectedPlan?: string) {
+  async function switchPlugin(
+    name: string,
+    action: 'enable' | 'disable',
+    opts: { approved?: boolean; confirm?: boolean; plan?: string } = {},
+  ) {
     const plan = planSwitch(name, action);
     const hasEffects = plan.disable.length > 0 || plan.enable.length > 0;
-    if (expectedPlan !== undefined) {
-      const issued = pendingSwitchPlans.get(expectedPlan);
-      const currentKey = switchPlanKey(name, action, plan);
-      if (!confirm || !issued || issued.used || issued.name !== name || issued.action !== action || issued.key !== currentKey) {
-        const message = hasEffects ? switchNotice(name, action, plan) : '受影响的插件组合已变化，请重新确认';
-        throw new HttpError(409, message, undefined, undefined, issueSwitchPlan(name, action, plan));
+    if (!opts.approved) {
+      if (opts.plan !== undefined) {
+        const issued = pendingSwitchPlans.get(opts.plan);
+        const currentKey = switchPlanKey(name, action, plan);
+        if (opts.confirm === false || !issued || issued.used || issued.name !== name || issued.action !== action || issued.key !== currentKey) {
+          const message = hasEffects ? switchNotice(name, action, plan) : '受影响的插件组合已变化，请重新确认';
+          throw new HttpError(409, message, undefined, undefined, issueSwitchPlan(name, action, plan));
+        }
+        issued.used = true;
+      } else if (hasEffects) {
+        throw new HttpError(409, switchNotice(name, action, plan), undefined, undefined, issueSwitchPlan(name, action, plan));
       }
-      issued.used = true;
-    } else if (hasEffects && !confirm) {
-      throw new HttpError(409, switchNotice(name, action, plan), undefined, undefined, issueSwitchPlan(name, action, plan));
     }
     const overrides = new Set(off());
     const beforeStates = new Map(runtime.list().map((info) => [info.name, info.state]));
@@ -1531,7 +1529,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         },
       }));
       ctx.effect(entry.op({
-        name: 'host.plugin_switch', about: '停用或启用一个插件：立刻生效，下次启动也照这样。启用时重新读它自己的代码。涉及 unique 能力组联动停用或回退时，未传 confirm: true 返回 409 提示受影响插件并附带计划令牌 plan；传 plan 二次确认时在变更队列内核对启停对象与各组接手者，计划变化或令牌已消费时保持原组合并返回新的 409。核心的停不了。',
+        name: 'host.plugin_switch', about: '停用或启用一个插件：立刻生效，下次启动也照这样。启用时重新读它自己的代码。涉及 unique 能力组联动停用或回退时，未带有效计划令牌 plan 返回 409 提示受影响插件并签发一次性 plan；带 plan 确认时在变更队列内核对启停对象与各组接手者，计划变化或令牌已消费时保持原组合并返回新的 409。成员审批沿用 grant 核对。核心的停不了。',
         input: object({
           name: { type: 'string' },
           action: { type: 'string', enum: ['enable', 'disable'] },
@@ -1554,9 +1552,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
               : notice ? { risk: notice } : {}),
           };
         },
-        run: ({ name, action, confirm = false, plan }, caller) => changePlugin(() => {
+        run: ({ name, action, confirm, plan }, caller) => changePlugin(() => {
           heldTo(caller, switchGrant(name, action));
-          return switchPlugin(name, action, Boolean(confirm || caller.approved), plan);
+          return switchPlugin(name, action, { approved: Boolean(caller.approved), confirm, plan });
         }),
       }));
       ctx.effect(entry.op({

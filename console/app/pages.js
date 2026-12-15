@@ -4790,7 +4790,7 @@ function hlExtItems() {
     const source = p.source?.kind === 'local-directory' ? tc('hl.ext.srcLocalDir', p.source.path) :
       p.source?.kind === 'npm' ? tc('hl.ext.srcNpm', p.source.package) : p.source ? tc('hl.ext.srcArchive', p.source.filename) : '';
     const overrideNote = p.overrides === 'builtin' ? tc('hl.ext.overrideBuiltin') : '';
-    return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', icon: p.icon || '', category: p.group || (p.external ? tc('hl.ext.grpExternal') : ''), group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: p.state !== 'stopped', foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
+    return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', icon: p.icon || '', category: p.group || (p.external ? tc('hl.ext.grpExternal') : ''), group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: !!p.enabled, foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
       tone: p.state === 'failed' ? 'danger' : p.state === 'starting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'starting' ? tc('hl.ext.stStarting') : p.state === 'stopped' ? tc('hl.ext.stStopped') : '',
       external: p.external, canUpdate: p.source?.kind === 'local-directory', canCheckUpdate: p.source?.kind === 'npm',
       canReload: p.external && p.state === 'started',
@@ -6129,7 +6129,7 @@ A.hlInstanceStop = function (d) {
 A.hlPluginToggle = function (d, el) {
   const p = HLP.plugins.find(function (x) { return x.name === d.name; });
   if (!p || p.core || p.foundation) return;
-  const off = p.state === 'stopped';
+  const off = !p.enabled;
   const send = function (confirm, plan) {
     const body = { action: off ? 'enable' : 'disable' };
     if (confirm) body.confirm = true;

@@ -17345,8 +17345,8 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
   const nav = consoleNav(true);
   nav.run(`
     HLP.plugins = [
-      { name: 'fake-mem-a', title: 'Fake Mem A', state: 'started', core: false, foundation: false },
-      { name: 'fake-mem-b', title: 'Fake Mem B', state: 'stopped', core: false, foundation: false },
+      { name: 'fake-mem-a', title: 'Fake Mem A', state: 'started', enabled: true, core: false, foundation: false },
+      { name: 'fake-mem-b', title: 'Fake Mem B', state: 'stopped', enabled: false, core: false, foundation: false },
     ];
     globalThis._calls = [];
     globalThis._toasts = [];
@@ -17396,7 +17396,7 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
   // 3. Caution dialog hands off to 409 replacement dialog via dialogSubmit(), and stale plan retry replaces dialog on 409.
   nav.run(`
     HLP.plugins = [
-      { name: 'fake-mem-caution', title: 'Fake Caution', state: 'started', core: false, foundation: false, caution: '停用前请确认' },
+      { name: 'fake-mem-caution', title: 'Fake Caution', state: 'started', enabled: true, core: false, foundation: false, caution: '停用前请确认' },
     ];
     globalThis._calls2 = [];
     let attempt = 0;
@@ -17441,5 +17441,29 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
     { action: 'disable', confirm: true, plan: 'sp_plan_b' },
     { action: 'disable', confirm: true, plan: 'sp_plan_b' },
     { action: 'disable', confirm: true, plan: 'sp_plan_c' },
+  ]);
+
+  // 4. Failed plugins project saved enabled switch state independently of runtime error display.
+  nav.run(`
+    HLP.plugins = [
+      { name: 'failed-off', title: 'Failed Off', state: 'failed', enabled: false, error: 'boom off', core: false, foundation: false, provides: [], needs: [] },
+      { name: 'failed-on', title: 'Failed On', state: 'failed', enabled: true, error: 'boom on', core: false, foundation: false, provides: [], needs: [] },
+    ];
+    globalThis._sentToggle = [];
+    hlFetch = (method, path, body) => { globalThis._sentToggle.push({ method, path, body }); return Promise.resolve([]); };
+  `);
+  const items = JSON.parse(nav.run('JSON.stringify(hlExtItems().map(i => ({ name: i.name, on: i.on, state: i.state, error: i.error })))') as string) as { name: string; on: boolean; state: string; error: string }[];
+  assert.deepEqual(items, [
+    { name: 'failed-off', on: false, state: '启动失败', error: 'boom off' },
+    { name: 'failed-on', on: true, state: '启动失败', error: 'boom on' },
+  ]);
+  nav.run(`
+    A.hlExtToggle({ k: 'p:failed-off' }, { setAttribute() {} });
+    A.hlExtToggle({ k: 'p:failed-on' }, { setAttribute() {} });
+  `);
+  const sentToggle = JSON.parse(nav.run('JSON.stringify(globalThis._sentToggle)') as string) as { path: string; body: { action: string } }[];
+  assert.deepEqual(sentToggle.map((s) => [s.path, s.body.action]), [
+    ['/api/plugins/failed-off/switch', 'enable'],
+    ['/api/plugins/failed-on/switch', 'disable'],
   ]);
 });
