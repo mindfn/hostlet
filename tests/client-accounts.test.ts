@@ -109,7 +109,7 @@ test('removal refuses overlapping or redirected account directories before touch
   assert.equal(readFileSync(join(moved, 'history'), 'utf8'), 'own data');
 });
 
-test('account removal runs scoped logout before erasing data, keeps failed attempts retryable and rechecks member use', async (t) => {
+test('account removal decouples from members and still cleans local data when logout fails or the adapter is unloaded', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
@@ -119,15 +119,12 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
   const program = `
     const fs = require('node:fs');
     const [control, trace, metadata] = process.argv.slice(1);
-    if (process.cwd() !== process.env.PROFILE || !JSON.parse(fs.readFileSync(metadata)).some(k => k.name === 'Removal')) process.exit(2);
+    if (process.cwd() !== process.env.PROFILE || !JSON.parse(fs.readFileSync(metadata)).some(k => k.name.startsWith('Removal'))) process.exit(2);
     fs.appendFileSync(trace, JSON.stringify([fs.existsSync('history'), process.env.PROFILE_TOKEN === 'fixture']) + '\\n');
     if (fs.existsSync(control) && fs.readFileSync(control, 'utf8') === 'fail') process.exit(3);
-    if (fs.existsSync(control)) {
-      const wait = setInterval(() => { if (!fs.existsSync(control)) clearInterval(wait); }, 10);
-    }
   `;
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  t.after(h.instances.registerAdapter('removal-test', {
+  const unregister = h.instances.registerAdapter('removal-test', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
       methods: [
@@ -135,48 +132,57 @@ test('account removal runs scoped logout before erasing data, keeps failed attem
         { id: 'token', name: 'Token', token: { label: 'Token', env: (dir, token) => ({ PROFILE: dir, PROFILE_TOKEN: token }) }, logout: [process.execPath, '-e', program, control, trace, metadata] },
       ],
     },
-  }));
-  const account = await entry.invoke('keys.account_add', {
-    adapter: 'removal-test', name: 'Removal', method: 'token', token: 'fixture',
-  }) as { id: string; dir: string };
-  const remove = () => entry.invoke('keys.remove', { id: account.id });
-  const secret = () => JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8'))[account.id];
-  const history = join(account.dir, 'history');
-  writeFileSync(history, 'session');
-  const bind = () => h.members.save({ name: 'Bound', adapter: 'removal-test', key: account.id, enabled: false });
-  const first = bind();
-  await assert.rejects(remove, /Bound/);
-  assert.equal(existsSync(trace), false);
-  h.members.remove(first.id);
+  });
+  t.after(() => unregister());
+  const secrets = () => JSON.parse(readFileSync(join(h.home, 'secrets', 'keys.json'), 'utf8')) as Record<string, string>;
 
+  // 1. Failing native logout and an existing member reference never block deleting local data or registration.
+  const failing = await entry.invoke('keys.account_add', {
+    adapter: 'removal-test', name: 'Removal Fail', method: 'token', token: 'fixture',
+  }) as { id: string; dir: string };
+  writeFileSync(join(failing.dir, 'history'), 'session');
+  const bound = h.members.save({ name: 'Bound', adapter: 'removal-test', key: failing.id, enabled: false });
   writeFileSync(control, 'fail');
-  await assert.rejects(remove, /注销失败/);
-  assert.equal(readFileSync(history, 'utf8'), 'session');
-  assert.equal(secret(), 'fixture');
+  const failRes = await entry.invoke('keys.remove', { id: failing.id }) as { warning?: string };
+  assert.match(failRes.warning || '', /注销未成功/);
+  assert.equal(existsSync(failing.dir), false);
+  assert.equal(secrets()[failing.id], undefined);
+  assert.equal(h.members.get(bound.id)?.key, failing.id, 'member configuration stays untouched as a dangling reference');
   assert.equal(readFileSync(trace, 'utf8'), '[true,true]\n');
 
-  writeFileSync(control, 'wait');
-  const pending = remove();
-  await until(() => readFileSync(trace, 'utf8').trim().split('\n').length === 2, 'logout started');
-  const late = bind();
+  // 2. Normal signed-in removal runs scoped logout and succeeds with no warning.
   rmSync(control);
-  await assert.rejects(pending, /Bound/);
-  assert.equal(readFileSync(history, 'utf8'), 'session');
-  assert.equal(secret(), 'fixture');
-  h.members.remove(late.id);
-  await remove();
-  assert.equal(existsSync(account.dir), false);
-  assert.equal(secret(), undefined);
-  assert.equal(JSON.parse(readFileSync(metadata, 'utf8')).length, 0);
+  const ok = await entry.invoke('keys.account_add', {
+    adapter: 'removal-test', name: 'Removal Ok', method: 'token', token: 'fixture',
+  }) as { id: string; dir: string };
+  writeFileSync(join(ok.dir, 'history'), 'session');
+  const okRes = await entry.invoke('keys.remove', { id: ok.id }) as { warning?: string };
+  assert.equal(okRes.warning, undefined);
+  assert.equal(existsSync(ok.dir), false);
+  assert.equal(secrets()[ok.id], undefined);
+  assert.equal(readFileSync(trace, 'utf8').trim().split('\n').length, 2);
 
-  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal', method: 'login' }) as { id: string; dir: string };
+  // 3. Confirmed signed-out profile is removed without running logout.
+  const empty = await entry.invoke('keys.account_add', { adapter: 'removal-test', name: 'Removal Empty', method: 'login' }) as { id: string; dir: string };
   rmSync(empty.dir, { recursive: true });
   await entry.invoke('keys.remove', { id: empty.id });
   assert.equal(existsSync(empty.dir), false);
-  assert.ok(!readFileSync(trace, 'utf8').includes('[false,false]'), 'a confirmed signed-out profile is removed without a logout');
+  assert.equal(readFileSync(trace, 'utf8').trim().split('\n').length, 2, 'a confirmed signed-out profile is removed without a logout');
+
+  // 4. Unloaded adapter still allows cleaning local directory and registration with a warning.
+  const unloaded = await entry.invoke('keys.account_add', {
+    adapter: 'removal-test', name: 'Removal Unloaded', method: 'token', token: 'fixture',
+  }) as { id: string; dir: string };
+  writeFileSync(join(unloaded.dir, 'history'), 'session');
+  unregister();
+  const unloadedRes = await entry.invoke('keys.remove', { id: unloaded.id }) as { warning?: string };
+  assert.match(unloadedRes.warning || '', /未加载/);
+  assert.equal(existsSync(unloaded.dir), false);
+  assert.equal(secrets()[unloaded.id], undefined);
+  assert.equal(JSON.parse(readFileSync(metadata, 'utf8')).length, 0);
 });
 
-test('a confirmed signed-out account is removed without logout, and an unknown state is reported', async (t) => {
+test('logout falls back to deleting local credential files on failure, and unknown state still allows account removal', async (t) => {
   const h = await testHost();
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
@@ -197,14 +203,39 @@ test('a confirmed signed-out account is removed without logout, and an unknown s
       }],
     },
   }));
-  const unknown = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'Unknown' }) as { id: string };
+  t.after(h.instances.registerAdapter('file-logout-fail', {
+    ...echo, account: {
+      env: (dir) => ({ PROFILE: dir }),
+      methods: [{
+        id: 'login', name: 'Login', login: [process.execPath],
+        credentialFile: (dir) => join(dir, 'auth.json'),
+        logout: [process.execPath, '-e', 'process.exit(2)'],
+      }],
+    },
+  }));
+
+  // 1. Client with local credentialFile: failing native logout still clears the file on disk and returns a warning.
+  const fileAcc = await entry.invoke('keys.account_add', { adapter: 'file-logout-fail', name: 'FileFallback' }) as { id: string; dir: string };
+  const credFile = join(fileAcc.dir, 'auth.json');
+  writeFileSync(credFile, '{"token":"local"}');
+  const logoutFallback = await entry.invoke('keys.account_logout', { id: fileAcc.id }) as { loggedIn: boolean; warning?: string };
+  assert.equal(logoutFallback.loggedIn, false);
+  assert.match(logoutFallback.warning || '', /注销未成功/);
+  assert.equal(existsSync(credFile), false, 'local credential file is removed even when native logout fails');
+
+  // 2. Client without credentialFile and unknown checkLogin: logout reports the error, while remove cleans up with a warning.
+  const unknown = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'Unknown' }) as { id: string; dir: string };
   writeFileSync(control, 'throw');
-  await assert.rejects(entry.invoke('keys.account_logout', { id: unknown.id }), /无法确认/);
-  await assert.rejects(entry.invoke('keys.remove', { id: unknown.id }), /无法确认/);
+  await assert.rejects(entry.invoke('keys.account_logout', { id: unknown.id }), /无法确认.*删除账号/);
+  assert.equal(existsSync(trace), false);
+  const removedUnknown = await entry.invoke('keys.remove', { id: unknown.id }) as { warning?: string };
+  assert.match(removedUnknown.warning || '', /无法确认/);
+  assert.equal(existsSync(unknown.dir), false);
   assert.equal(existsSync(trace), false);
 
+  const signedOut = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'SignedOut' }) as { id: string };
   writeFileSync(control, 'false');
-  await entry.invoke('keys.remove', { id: unknown.id });
+  await entry.invoke('keys.remove', { id: signedOut.id });
   assert.equal(existsSync(trace), false, 'a confirmed signed-out profile needs no logout');
 
   const signedIn = await entry.invoke('keys.account_add', { adapter: 'flaky-login', name: 'SignedIn' }) as { id: string };
@@ -669,7 +700,6 @@ test('native logins stay separate through terminal login, model discovery, turns
       assert.deepEqual(a, [{ label: one.name + ' · 5 小时', usedPercent: 1 }]);
       assert.deepEqual(b, [{ label: two.name + ' · 5 小时', usedPercent: 1 }]);
     }
-    assert.notEqual((await request('/api/keys/' + one.id, 'DELETE')).status, 200);
     assert.equal((await json<Account>(`/api/keys/${one.id}/logout`, {})).loggedIn, false);
     assert.equal(h.members.get(members[0].id)?.key, one.id);
     const failed = await ask(members[0], 'failed');
@@ -681,6 +711,13 @@ test('native logins stay separate through terminal login, model discovery, turns
     await login(one);
     assert.equal((await ask(members[0], 'completed')).memberId, members[0].id);
     if (adapter === 'devin') assert.equal(h.instances.session(topic.id, members[0].id), 'old-' + one.id);
+    assert.equal((await request('/api/keys/' + one.id, 'DELETE')).status, 200);
+    assert.equal(existsSync(one.dir), false);
+    assert.equal(h.members.get(members[0].id)?.key, one.id);
+    const removedFailure = await ask(members[0], 'failed');
+    assert.equal(removedFailure.failure, 'account');
+    assert.match(removedFailure.error!, /所选密钥或账号不在了/);
+    assert.equal((await ask(members[1], 'completed')).memberId, members[1].id);
   }
 });
 
