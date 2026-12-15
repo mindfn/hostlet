@@ -16,7 +16,7 @@ test('a quota snapshot is local through a slow probe, a failure and a credential
   t.after(() => h.close());
   let calls = 0;
   let gate = Promise.withResolvers<QuotaWindow[]>();
-  h.instances.registerAdapter('snapshot-test', {
+  h.registerAdapter('snapshot-test', {
     title: 'Snapshot fixture', protocols: ['openai'],
     applies: { prompt: 'restart', tools: 'restart', model: 'restart', options: 'restart' },
     quota: () => { calls++; return gate.promise; },

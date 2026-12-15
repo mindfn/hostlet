@@ -113,6 +113,9 @@ test('the source export uses the same classes as the source host', () => {
     assert.deepEqual(sdk.parseResource(sdk.topicResource('top_demo', 'a b.md')), {
       kind: 'topic', topicId: 'top_demo', path: 'artifacts/a b.md',
     });
+    assert.equal(sdk.CAPABILITY_GROUPS.memory.cardinality, 'unique');
+    assert.equal(sdk.capabilityGroup('memory'), sdk.CAPABILITY_GROUPS.memory);
+    assert.equal(sdk.capabilityGroup('missing'), undefined);
   `], { cwd: project });
 });
 

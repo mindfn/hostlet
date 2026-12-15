@@ -225,7 +225,7 @@ test('handoff inherits the selected client template, with a fixed fallback and a
   assert.equal((await threshold()).label, 'Auto-seal session threshold');
   host.config.set('settings', 'host.lang', 'zh');
   const echo = host.instances.adapters().find((client) => client.name === 'echo')!.adapter;
-  const setTemplate = (value: number) => host.instances.registerAdapter('template-client', {
+  const setTemplate = (value: number) => host.registerAdapter('template-client', {
     ...echo, memberTemplate: { name: 'Template client', options: { handoffAt: value } },
   });
   const release = setTemplate(0.5);
@@ -279,7 +279,7 @@ test('adapter options cache per credential, deduplicate in-flight probes, skip e
         if (id === 'acct_a') return { adapter: 'cache-probe', env: { ACCOUNT: 'alpha' } };
         if (id === 'acct_b') return { adapter: 'cache-probe', env: { ACCOUNT: 'beta' } };
       });
-      ctx.effect(ctx.get('instances').registerAdapter('cache-probe', {
+      ctx.implement('adapter', { name: 'cache-probe', adapter: {
         title: 'Cache Probe',
         protocols: ['openai'],
         account: {
@@ -304,7 +304,7 @@ test('adapter options cache per credential, deduplicate in-flight probes, skip e
           }];
         },
         open() { throw new Error('unused'); },
-      }));
+      } });
     },
   };
   const host = await testHost(undefined, [probePlugin]);
@@ -380,7 +380,7 @@ test('concurrent cold reads for two different accounts share the same adapter ca
       ctx.hook('key.resolve', ({ id }) => {
         if (id === 'cold_a' || id === 'cold_b') return { adapter: 'cold-probe', env: { ACCOUNT: id } };
       });
-      ctx.effect(ctx.get('instances').registerAdapter('cold-probe', {
+      ctx.implement('adapter', { name: 'cold-probe', adapter: {
         title: 'Cold Probe',
         account: { env: (dir) => ({ ACCOUNT: dir }), methods: [{ id: 'login', name: 'Login', login: ['true'] }] },
         applies: { tools: 'restart', prompt: 'restart', model: 'restart', options: 'restart' },
@@ -399,7 +399,7 @@ test('concurrent cold reads for two different accounts share the same adapter ca
           }];
         },
         open() { throw new Error('unused'); },
-      }));
+      } });
     },
   };
   const host = await testHost(undefined, [probePlugin]);

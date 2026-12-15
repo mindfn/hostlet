@@ -67,7 +67,7 @@ test('client detection shares in-flight probes and lets topic drafts be read', {
 
     let lists = 0;
     const echo = t.instances.adapters().find(({ name }) => name === 'echo')!.adapter;
-    t.instances.registerAdapter('list-observer', {
+    t.registerAdapter('list-observer', {
       ...echo,
       async detect() {
         lists++;

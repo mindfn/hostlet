@@ -124,7 +124,7 @@ test('account removal decouples from members and still cleans local data when lo
     if (fs.existsSync(control) && fs.readFileSync(control, 'utf8') === 'fail') process.exit(3);
   `;
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  const unregister = h.instances.registerAdapter('removal-test', {
+  const unregister = h.registerAdapter('removal-test', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
       methods: [
@@ -189,7 +189,7 @@ test('logout falls back to deleting local credential files on failure, and unkno
   const control = join(h.home, 'login-state');
   const trace = join(h.home, 'logout-unknown-trace');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  t.after(h.instances.registerAdapter('flaky-login', {
+  t.after(h.registerAdapter('flaky-login', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
       methods: [{
@@ -203,7 +203,7 @@ test('logout falls back to deleting local credential files on failure, and unkno
       }],
     },
   }));
-  t.after(h.instances.registerAdapter('file-logout-fail', {
+  t.after(h.registerAdapter('file-logout-fail', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
       methods: [{
@@ -249,7 +249,7 @@ test('an account whose method the client dropped is unavailable, refuses operati
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  const two = h.instances.registerAdapter('shrink-method', {
+  const two = h.registerAdapter('shrink-method', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
       methods: [
@@ -260,7 +260,7 @@ test('an account whose method the client dropped is unavailable, refuses operati
   });
   const account = await entry.invoke('keys.account_add', { adapter: 'shrink-method', name: 'Shrink', method: 'token', token: 'secret' }) as { id: string };
   two();
-  h.instances.registerAdapter('shrink-method', { ...echo, account: { env: (dir) => ({ PROFILE: dir }), methods: [{ id: 'login', name: 'Login', login: [process.execPath] }] } });
+  h.registerAdapter('shrink-method', { ...echo, account: { env: (dir) => ({ PROFILE: dir }), methods: [{ id: 'login', name: 'Login', login: [process.execPath] }] } });
   const url = h.host.url;
   const list = await (await fetch(url + '/api/keys')).json() as { id: string; loggedIn?: unknown; adapterTitle?: string; methodName?: string }[];
   const listed = list.find((item) => item.id === account.id);
@@ -280,11 +280,11 @@ test('an account without a stored method uses the client\'s only method, and sta
   const h = await testHost();
   t.after(() => h.close());
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  h.instances.registerAdapter('single-method', { ...echo, account: {
+  h.registerAdapter('single-method', { ...echo, account: {
     env: (dir) => ({ PROFILE: dir }),
     methods: [{ id: 'login', name: 'Login', credentialFile: (dir) => join(dir, 'credential') }],
   } });
-  h.instances.registerAdapter('two-methods', { ...echo, account: {
+  h.registerAdapter('two-methods', { ...echo, account: {
     env: (dir) => ({ PROFILE: dir }),
     methods: [
       { id: 'login', name: 'Login', credentialFile: (dir) => join(dir, 'credential') },
@@ -327,7 +327,7 @@ test('an account whose client cannot initialize its directory is not reported cr
   const entry = h.host.runtime.get('entry');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
   const initialized: string[] = [];
-  t.after(h.instances.registerAdapter('bad-init', {
+  t.after(h.registerAdapter('bad-init', {
     ...echo, account: {
       env: (dir) => {
         assertPrivateDirectory(dir);
@@ -365,7 +365,7 @@ test('concurrent account creation keeps both registrations', async (t) => {
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  t.after(h.instances.registerAdapter('slow-init', {
+  t.after(h.registerAdapter('slow-init', {
     ...echo, account: {
       env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
       methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
@@ -386,7 +386,7 @@ test('a conflicting concurrent create is rejected without touching the successfu
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  t.after(h.instances.registerAdapter('slow-init', {
+  t.after(h.registerAdapter('slow-init', {
     ...echo, account: {
       env: async () => { await new Promise((resolve) => setTimeout(resolve, 50)); return {}; },
       methods: [
@@ -418,7 +418,7 @@ test('reloading the keys plugin waits for an accepted account creation', async (
   t.after(() => h.close());
   const entry = h.host.runtime.get('entry');
   const echo = h.instances.adapters().find((a) => a.name === 'echo')!.adapter;
-  t.after(h.instances.registerAdapter('slow-init', {
+  t.after(h.registerAdapter('slow-init', {
     ...echo, account: {
       env: async () => { await new Promise((resolve) => setTimeout(resolve, 400)); return {}; },
       methods: [{ id: 'login', name: 'Login', login: [process.execPath] }],
@@ -447,7 +447,7 @@ test('logout reports the status it decided, not a later re-read', async (t) => {
   // signed in before, signed out after the logout, and a later re-read would claim signed in again.
   const outcomes = ['true', 'false', 'true'];
   let queries = 0;
-  t.after(h.instances.registerAdapter('racy-login', {
+  t.after(h.registerAdapter('racy-login', {
     ...echo, account: {
       env: (dir) => ({ PROFILE: dir }),
       methods: [{
@@ -470,7 +470,7 @@ test('credential status is row-local while the static account list keeps its reg
   let releaseBroken: (value: boolean) => void = () => {};
   let brokenChecks = 0;
   let brokenMode: 'hang' | 'throw' = 'hang';
-  const unregisterSnapshot = h.instances.registerAdapter('snapshot-check', {
+  const unregisterSnapshot = h.registerAdapter('snapshot-check', {
     ...echo,
     title: 'Snapshot Client',
     icon: '/clients/snapshot.svg',
@@ -488,7 +488,7 @@ test('credential status is row-local while the static account list keeps its reg
       }],
     },
   });
-  t.after(h.instances.registerAdapter('healthy-check', {
+  t.after(h.registerAdapter('healthy-check', {
     ...echo,
     title: 'Healthy Client',
     quota: async () => [],
@@ -552,9 +552,9 @@ test('account client catalog isolates unhealthy adapters and projects only publi
       { id: 'token', name: 'Token', token: { label: 'Token label', placeholder: 'tok…', help: 'safe help', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) } },
     ],
   };
-  t.after(h.instances.registerAdapter('catalog-healthy', { ...echo, title: 'Catalog Healthy', account, detect: async () => ({ installed: true }) }));
-  t.after(h.instances.registerAdapter('catalog-not-installed', { ...echo, title: 'Catalog Missing', account, detect: async () => ({ installed: false }) }));
-  t.after(h.instances.registerAdapter('catalog-throws', { ...echo, title: 'Catalog Throws', account, detect: async () => { throw new Error('raw detect detail'); } }));
+  t.after(h.registerAdapter('catalog-healthy', { ...echo, title: 'Catalog Healthy', account, detect: async () => ({ installed: true }) }));
+  t.after(h.registerAdapter('catalog-not-installed', { ...echo, title: 'Catalog Missing', account, detect: async () => ({ installed: false }) }));
+  t.after(h.registerAdapter('catalog-throws', { ...echo, title: 'Catalog Throws', account, detect: async () => { throw new Error('raw detect detail'); } }));
   const rows = await (await fetch(h.host.url + '/api/keys/accounts/clients')).json() as any[];
   const row = rows.find((item) => item.name === 'catalog-healthy');
   assert.ok(row, 'the healthy adapter is listed');
@@ -988,26 +988,26 @@ test('an adapter whose account declaration breaks the contract is rejected at re
   t.after(() => h.close());
   const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
   assert.throws(
-    () => h.instances.registerAdapter('legacy-account', {
+    () => h.registerAdapter('legacy-account', {
       ...echoAdapter, account: { env: () => ({}), credentialFile: () => '', login: ['true'] },
     } as never),
     /旧的单登录写法/,
   );
   assert.throws(
-    () => h.instances.registerAdapter('empty-methods', {
+    () => h.registerAdapter('empty-methods', {
       ...echoAdapter, account: { env: () => ({}), methods: [] },
     }),
     /非空数组/,
   );
   assert.throws(
-    () => h.instances.registerAdapter('duplicate-methods', {
+    () => h.registerAdapter('duplicate-methods', {
       ...echoAdapter,
       account: { env: () => ({}), methods: [{ id: 'login', name: 'A', login: ['true'] }, { id: 'login', name: 'B', login: ['true'] }] },
     }),
     /id 重复：login/,
   );
   assert.ok(!h.instances.adapters().some(({ name }) => ['legacy-account', 'empty-methods', 'duplicate-methods'].includes(name)));
-  const dispose = h.instances.registerAdapter('valid-account', {
+  const dispose = h.registerAdapter('valid-account', {
     ...echoAdapter, account: { env: () => ({}), methods: [{ id: 'login', name: 'Login', login: ['true'] }] },
   });
   assert.ok(h.instances.adapters().some(({ name }) => name === 'valid-account'));
@@ -1021,9 +1021,9 @@ test('a plugin that declares an account outside the contract fails to start with
   await h.host.runtime.load({
     name: 'legacy-account-plugin', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('legacy-account', {
+      ctx.implement('adapter', { name: 'legacy-account', adapter: {
         ...echoAdapter, account: { env: () => ({}), credentialFile: () => '' },
-      } as never));
+      } as never });
     },
   });
   const info = h.host.runtime.list().find(({ name }) => name === 'legacy-account-plugin');
