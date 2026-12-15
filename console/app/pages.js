@@ -533,7 +533,6 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     entries.push({ m: x.m, live: x.turn, turn: records[id || x.m.id] || x.turn, id: id || x.m.id });
   }
   entries.sort(function (a, b) { return (a.turn?.startedAt ?? a.m.createdAt) - (b.turn?.startedAt ?? b.m.createdAt); });
-  let key = pickKey;
   let n = 0;
   const rec = function (r) { n++; return Object.assign({ state: '', tone: '', input: '', output: '', text: '' }, r, { title: n + ' · ' + r.title }); };
   const groups = entries.filter(function (x) { return x.m.from.kind === 'member' && x.m.from.id !== 'owner'; }).map(function (x) {
@@ -575,7 +574,7 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
     const from = hlFrom(m.from), model = hlTurnModel(live || turn) || (!live ? hlTurnModel(m) : '');
     const started = turn?.startedAt ?? m.createdAt;
     const meta = [model, hlMsgTime(started), took ? tc('hl.msg.took', took) : '', stateKey === 'hl.common.done' ? '' : state].filter(Boolean).join(' · ');
-    return { id: id, mid: m.id, go: hlTurnAddress(t, turn, m.id), memberId: m.from.id, byOwner: byOwner, toOwner: m.to?.includes(HL.owner.id), who: from, meta: meta, title: [name(m.from), meta].filter(Boolean).join(' · '), keep: true, items: items,
+    return { id: id, cur: id === locateTurn, mid: m.id, go: hlTurnAddress(t, turn, m.id), memberId: m.from.id, byOwner: byOwner, toOwner: m.to?.includes(HL.owner.id), who: from, meta: meta, title: [name(m.from), meta].filter(Boolean).join(' · '), keep: true, items: items,
       about: [[tc('hl.msg.kvMember'), name(m.from)], [tc('hl.msg.kvModel'), model], [tc('hl.msg.kvBy'), by.join(tc('hl.common.sepList'))], [tc('hl.msg.kvStart'), hlMsgTime(started)], [tc('hl.msg.kvTook'), took], [tc('hl.msg.kvState'), state + (reason ? tc('hl.common.colon') + reason : '')],
         [tc('hl.msg.kvUsage'), [us.input != null ? tc('hl.msg.inputTokens', hlK(us.input)) : '', us.hit != null ? tc('hl.msg.cacheHitShort', us.hit) : '', us.output != null ? tc('hl.msg.outputTokens', hlK(us.output)) : ''].filter(Boolean).join(' · ')],
         [tc('hl.msg.kvContext'), u.contextSize && u.contextUsed != null ? tc('hl.msg.contextDetail', Math.round(100 * u.contextUsed / u.contextSize), hlK(u.contextUsed), hlK(u.contextSize)) : '']] };
@@ -597,15 +596,10 @@ function hlTrajectory(all, filter, scope, pickKey, sessionId, locateTurn, curren
       return matched.length ? Object.assign({}, g, { items: matched }) : null;
     }).filter(Boolean);
   }
-  /* Coming from a turn, the session opens located at that turn: its first record is chosen. */
-  if (!key && locateTurn) {
-    const target = shown.find(function (g) { return g.id === locateTurn; });
-    if (target && target.items.length) key = target.items[0].key;
-  }
   let of = null, pick = null;
-  if (key) {
+  if (pickKey) {
     for (const group of shown) {
-      pick = group.items.find(function (item) { return item.key === key; });
+      pick = group.items.find(function (item) { return item.key === pickKey; });
       if (pick) { of = group; break; }
     }
     if (pick) pick.cur = true;
@@ -637,10 +631,6 @@ A.hlTrajPick = function (d) {
 onRender(function () {
   const topic = HL.topic;
   if (!topic || S.route !== 'chat') return;
-  if (hlViewShown(HL_EXECUTION.id) && HU.runSessionTopic === topic.id && HU.runSessionKey) {
-    const key = HU.runSessionKey, id = HU.trajTarget?.[key];
-    if (id) hlTurnInputRead(topic, hlTurnRecords(topic)[id]);
-  }
   if (!hlStreamPlace(topic.id)) return;
   for (const mid of topic.expandedRetries || []) {
     const message = topic.messages.find(function (item) { return item.id === mid; });
@@ -773,7 +763,7 @@ A.hlRunTurnOpen = async function (d) {
   HU.trajFocus = key; HU.trajPick = '';
   (HU.trajTarget || (HU.trajTarget = {}))[key] = tid;
   hlTrajPickOf()[key] = '';
-  hlTraceRead(t, key);
+  const trace = hlTraceRead(t, key);
   hlRunShow();
   const selected = function () { return HL.topic === t && HU.runSessionKey === key && (HU.trajTarget || {})[key] === tid; };
   const needsReply = function () {
@@ -782,14 +772,21 @@ A.hlRunTurnOpen = async function (d) {
     return t.more && !record?.trace && !record?.reply && record?.anchor === undefined && !HL_DELETED.has(mid) && !t.live[mid]
       && !t.messages.some(function (m) { return m.id === mid; });
   };
-  if (!needsReply()) { render(true); return; }
   try {
     while (selected() && needsReply()) await hlEarlier(t);
   } catch (e) {
     if (selected()) hlFail(e);
     return;
   }
-  if (selected()) render(true);
+  if (!selected()) return;
+  render(true);
+  // Session steps can move the heading past the initial page. Locate once, after that paint.
+  await trace;
+  if (!selected()) return;
+  if (d.step) { A.hlTrajPick({ mid: key, k: tid + ':' + d.step }); return; }
+  requestAnimationFrame(function () {
+    if (selected()) locateNode('list-current', 'hl-traj', { at: 'start', ring: false });
+  });
 };
 /* The side list: search and the topic tree, with pins sorted among siblings. */
 const HL_TOPIC_FOLD = FOLD_TREE + 'hl-tree';

@@ -31,7 +31,7 @@ onStart('boot', function () {
 /* Everything that can be referred to has an address, and it is what the address bar shows after `#`:
      chat-<topic>              a topic
      chat-<topic>/<message>    a message in it
-     chat-<topic>?turn=<id>    an execution trace in it
+     chat-<topic>?turn=<id>    a turn heading, optionally &step=in, p<index> or c for a record
      chat-<topic>?preview=<url>  a local development service or mounted file
      member-<id>               a member's details
      <route>/<item>            an item in a plugin page that declares one
@@ -42,8 +42,9 @@ onStart('boot', function () {
 let HL_TOPIC_QUERY_SEQ = 0;
 function hlOpen(address, after) {
   const t = String(address || '').replace(/^[^#]*#/, '');
-  const chat = /^chat-([^/?]+)(?:\/([^?]+))?(?:\?([a-zA-Z][\w-]*)=([\w.%~-]+))?$/.exec(t);
+  const chat = /^chat-([^/?]+)(?:\/([^?]+))?(?:\?([a-zA-Z][\w-]*)=([\w.%~-]+)(?:&step=(in|p\d+|c))?)?$/.exec(t);
   if (chat) {
+    if (chat[5] && chat[3] !== 'turn') return false;
     if (chat[3] === 'source') {
       const source = hlSelectionFromAddress(chat[4]);
       if (!source) { toast(tc('hl.boot.linkCannotOpen')); return false; }
@@ -55,7 +56,7 @@ function hlOpen(address, after) {
     let querySeq = 0;
     if (chat[3] === 'turn') {
       HL_TOPIC_QUERY_SEQ++;
-      opened = function () { hlOpenTurnAddress(HL.topic, chat[4], after); };
+      opened = function () { hlOpenTurnAddress(HL.topic, chat[4], after, chat[5]); };
     } else if (chat[3] === 'tab') {
       let tabId;
       try { tabId = decodeURIComponent(chat[4]); } catch (e) { return false; }
@@ -151,14 +152,14 @@ function hlOpen(address, after) {
   return true;
 }
 
-async function hlOpenTurnAddress(topic, encoded, after) {
+async function hlOpenTurnAddress(topic, encoded, after, step) {
   try {
     const turnId = decodeURIComponent(encoded);
     const [turn] = await hlFetch('GET', '/api/topics/' + topic.id + '/turns?detail=true&summary=true&turnId=' + encodeURIComponent(turnId));
     if (HL.topic !== topic) return;
     if (!turn) { toast(tc('hl.run.sessNoneShown')); return; }
     (topic.runTurns ??= {})[turn.id] = turn;
-    A.hlRunTurnOpen({ mid: turn.replyId, turnId: turn.id, m: turn.memberId, s: hlRunSessionKey(turn.sessionId) });
+    A.hlRunTurnOpen({ mid: turn.replyId, turnId: turn.id, step: step, m: turn.memberId, s: hlRunSessionKey(turn.sessionId) });
     after?.();
   } catch (error) { if (HL.topic === topic) hlFail(error); }
 }
