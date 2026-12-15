@@ -82,7 +82,7 @@ test('model families come solely from verified runtime profile tags with no hard
     assert.match(await retired.text(), /没有声明配置项 plugin:models\.families/);
 
     // Registering a resolver (or tagging via profiles.write) populates familiesOf cleanly and disposes on remove.
-    const dispose = models.registerFamilyResolver((m) => (m === 'sample-v2' ? ['sample-maker'] : undefined));
+    const dispose = t.registerFamilyResolver((m) => (m === 'sample-v2' ? ['sample-maker'] : undefined));
     assert.deepEqual(models.familiesOf('sample-v2'), ['sample-maker']);
     dispose();
     assert.deepEqual(models.familiesOf('sample-v2'), []);
@@ -840,9 +840,8 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
     name: 'test-quota-adapters',
     needs: ['instances'],
     start(ctx) {
-      const inst = ctx.get('instances');
-      ctx.effect(inst.registerAdapter('q-ok', makeQuotaAdapter('q-ok', () => (lowQuota ? 95 : 20))));
-      ctx.effect(inst.registerAdapter('q-unknown', makeQuotaAdapter('q-unknown', () => null)));
+      ctx.implement('adapter', { name: 'q-ok', adapter: makeQuotaAdapter('q-ok', () => (lowQuota ? 95 : 20)) });
+      ctx.implement('adapter', { name: 'q-unknown', adapter: makeQuotaAdapter('q-unknown', () => null) });
     },
   };
 

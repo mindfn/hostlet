@@ -842,6 +842,7 @@
      "noDescPlain": "没有说明",
      "noneWord": "无",
      "enabled": "启用",
+     "continue": "继续",
      "disabledOpt": "不启用",
      "disabled": "已停用",
      "stopped": "已停止",
@@ -1544,6 +1545,7 @@
      "restoreBuiltin": "切回随包版",
      "restoreBuiltinTitle": "将「{0}」切回随包版？",
      "restoreBuiltinText": "移除覆盖代码并加载随包版本，保留配置、密钥和主题。",
+     "enablePluginTitle": "启用「{0}」？",
      "disablePluginTitle": "关掉「{0}」？"
     },
     "keys": {
@@ -2402,6 +2404,7 @@
      "noDescPlain": "No description",
      "noneWord": "None",
      "enabled": "Enabled",
+     "continue": "Continue",
      "disabledOpt": "Disabled",
      "disabled": "Disabled",
      "stopped": "Stopped",
@@ -3104,6 +3107,7 @@
      "restoreBuiltin": "Switch to bundled version",
      "restoreBuiltinTitle": "Switch \"{0}\" to the bundled version?",
      "restoreBuiltinText": "Remove the override and load the bundled version. Settings, secrets, and topics are kept.",
+     "enablePluginTitle": "Enable \"{0}\"?",
      "disablePluginTitle": "Disable \"{0}\"?"
     },
     "keys": {

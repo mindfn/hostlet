@@ -56,14 +56,14 @@ const binary = builtin('binary', 'binary');
 const fallbackText: ViewerRegistration = { id: 'text', match: {}, capabilities: reading, editor: textEditor, open: text };
 const fallbackBinary: ViewerRegistration = { id: 'binary', match: {}, capabilities: opening, open: binary };
 
-export function viewers() {
-  const registrations = new Map(formats.map((viewer) => [viewer.id, viewer]));
+export const BUILTIN_VIEWERS: readonly ViewerRegistration[] = formats;
 
+export function viewers(registered: () => readonly ViewerRegistration[]) {
   const match = (kind: ResolvedResource['kind'], path?: string) => {
     const ext = path && extname(path).slice(1).toLowerCase();
     const mime = path && fileMime(path).split(';', 1)[0];
     let best: ViewerRegistration | undefined;
-    for (const candidate of registrations.values()) {
+    for (const candidate of registered()) {
       const { kinds, exts, mime: types } = candidate.match;
       if (kinds && !kinds.includes(kind)) continue;
       if (exts && (!ext || !exts.includes(ext))) continue;
@@ -78,11 +78,6 @@ export function viewers() {
   return {
     match,
     editor: (r: ResolvedResource) => choose(r).editor,
-    register(viewer: ViewerRegistration) {
-      if (registrations.has(viewer.id)) throw new Error('已有查看器：' + viewer.id);
-      registrations.set(viewer.id, viewer);
-      return () => void registrations.delete(viewer.id);
-    },
     open(r: ResolvedResource, ctx: { topicId: string; locator?: Locator; canEdit?: boolean }): ResourceView {
       const viewer = choose(r);
       return {
