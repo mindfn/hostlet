@@ -2714,6 +2714,7 @@ function makeCapabilityPackage(
     name?: string;
     implements?: string[];
     failStart?: boolean;
+    omitImplement?: boolean;
     withArtifacts?: boolean;
   } = {},
 ): string {
@@ -2722,7 +2723,7 @@ function makeCapabilityPackage(
     `pluginId: ${id}`,
     `name: ${opts.name ?? id}`,
   ];
-  if (opts.implements) lines.push(`implements: [${opts.implements.join(', ')}]`);
+  if (opts.implements?.length) lines.push(`implements: [${opts.implements.join(', ')}]`);
   if (opts.withArtifacts) {
     lines.push('console: console/');
     mkdirSync(join(dir, 'console'), { recursive: true });
@@ -2736,6 +2737,11 @@ function makeCapabilityPackage(
   writeFileSync(join(dir, 'plugin.yaml'), `${lines.join('\n')}\n`);
   const opName = `${id.replace(/-/g, '_')}.ping`;
   const toolName = `${id.replace(/-/g, '_')}_ping`;
+  const implementLines = opts.omitImplement
+    ? ''
+    : (opts.implements ?? [])
+      .map((g) => `      ctx.implement(${JSON.stringify(g)}, ${g === 'permission-prompt' ? '() => true' : `{ id: ${JSON.stringify(id)} }`});`)
+      .join('\n');
   if (opts.failStart) {
     writeFileSync(join(dir, 'index.mjs'), `export default { name: ${JSON.stringify(id)}, start() { throw new Error('boom from ${id}'); } };\n`);
   } else if (opts.withArtifacts) {
@@ -2744,6 +2750,7 @@ export default function (_home, ext) {
   return {
     name: ${JSON.stringify(id)},
     start(ctx) {
+${implementLines}
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
       ctx.effect(ctx.get('entry').op({
         name: ${JSON.stringify(opName)},
@@ -2758,7 +2765,7 @@ export default function (_home, ext) {
 }
 `);
   } else {
-    writeFileSync(join(dir, 'index.mjs'), `export default { name: ${JSON.stringify(id)}, start() {} };\n`);
+    writeFileSync(join(dir, 'index.mjs'), `export default { name: ${JSON.stringify(id)}, start(ctx) {\n${implementLines}\n} };\n`);
   }
   return dir;
 }
@@ -3140,4 +3147,142 @@ test('ctx.implement enforces plugin.yaml implements and unique cardinality acros
   });
   assert.equal(disableExt.status, 200);
   assert.equal(t.host.runtime.implementation('permission-prompt')?.plugin, 'cards');
+});
+
+test('unique capability group preserves live registrations across dual-group switch, failed-first install, empty provider, replace, reload failure, and standby confirmation', async (ctx) => {
+  const providers = (t: Awaited<ReturnType<typeof testHost>>, group: 'memory' | 'permission-prompt') =>
+    t.host.runtime.implementations(group).map((entry) => entry.plugin);
+
+  // 1. Dual-group plugin displaced by a single-group plugin must restore the vacated permission-prompt group (cards) and name both effects in 409 & grant.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const dualPkg = makeCapabilityPackage(testDirectory('cap-dual-'), 'cap-dual', { name: 'Dual', implements: ['permission-prompt', 'memory'] });
+    const memBPkg = makeCapabilityPackage(testDirectory('cap-memb-'), 'cap-memb', { name: 'Mem B', implements: ['memory'] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(dualPkg))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/cap-dual/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable', confirm: true }),
+    })).status, 200);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cap-dual']);
+    assert.deepEqual(providers(t, 'memory'), ['cap-dual']);
+
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(memBPkg))).status, 200);
+    const preview = await fetch(`${url}/api/plugins/cap-memb/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable' }),
+    });
+    assert.equal(preview.status, 409);
+    const previewErr = (await preview.json() as { error: string }).error;
+    assert.match(previewErr, /Dual/);
+    assert.match(previewErr, /卡片/);
+    const op = t.host.runtime.get('entry').ops().ops.find((item) => item.name === 'host.plugin_switch')!;
+    const grant = op.grant!({ name: 'cap-memb', action: 'enable' });
+    assert.match(grant?.label ?? '', /cap-dual/);
+    assert.match(grant?.label ?? '', /cards/);
+
+    assert.equal((await fetch(`${url}/api/plugins/cap-memb/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable', confirm: true }),
+    })).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-memb']);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
+  }
+
+  // 2. Installing a healthy plugin when the first plugin failed to start activates the healthy plugin instead of keeping it stopped.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const brokenA = makeCapabilityPackage(testDirectory('cap-ff-a-'), 'cap-ff-a', { implements: ['memory'], failStart: true });
+    const goodB = makeCapabilityPackage(testDirectory('cap-ff-b-'), 'cap-ff-b', { implements: ['memory'] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(brokenA))).status, 200);
+    assert.deepEqual(providers(t, 'memory'), []);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(goodB))).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-ff-b']);
+    assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('cap-ff-a'));
+  }
+
+  // 3. A plugin that declares a unique group in plugin.yaml without calling ctx.implement fails to start and rolls back to cards.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const emptyPkg = makeCapabilityPackage(testDirectory('cap-empty-'), 'cap-empty', { implements: ['permission-prompt'], omitImplement: true });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(emptyPkg))).status, 200);
+    const switchRes = await fetch(`${url}/api/plugins/cap-empty/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable', confirm: true }),
+    });
+    assert.equal(switchRes.status, 400);
+    assert.match((await switchRes.json() as { error: string }).error, /启动时未登记实现/);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
+  }
+
+  // 4. Overwriting an active unique-group provider with a version that removes the group activates the standby peer.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const pkgA = makeCapabilityPackage(testDirectory('cap-rep-a-'), 'cap-rep-a', { implements: ['memory'] });
+    const pkgB = makeCapabilityPackage(testDirectory('cap-rep-b-'), 'cap-rep-b', { implements: ['memory'] });
+    const pkgAPlain = makeCapabilityPackage(testDirectory('cap-rep-a2-'), 'cap-rep-a', { implements: [] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-rep-a']);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgAPlain, true))).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-rep-b']);
+  }
+
+  // 5. Reloading an active unique-group provider that fails to start activates a healthy standby peer so the group is never left empty.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const pkgA = makeCapabilityPackage(testDirectory('cap-rld-a-'), 'cap-rld-a', { implements: ['memory'] });
+    const pkgB = makeCapabilityPackage(testDirectory('cap-rld-b-'), 'cap-rld-b', { implements: ['memory'] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
+    writeFileSync(join(t.home, 'plugins', 'cap-rld-a', 'index.mjs'), "export default { name: 'cap-rld-a', start() { throw new Error('reload boom'); } };\n");
+    const reloadRes = await fetch(`${url}/api/plugins/cap-rld-a/reload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(reloadRes.status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-rld-b']);
+  }
+
+  // 6. Disabling A when announced standby B fails must roll back to A instead of silently enabling C; next preview proposes C for explicit confirmation.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const pkgA = makeCapabilityPackage(testDirectory('cap-sb-a-'), 'cap-sb-a', { name: 'Standby A', implements: ['memory'] });
+    const pkgB = makeCapabilityPackage(testDirectory('cap-sb-b-'), 'cap-sb-b', { name: 'Standby B', implements: ['memory'], failStart: true });
+    const pkgC = makeCapabilityPackage(testDirectory('cap-sb-c-'), 'cap-sb-c', { name: 'Standby C', implements: ['memory'] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgC))).status, 200);
+
+    const preview1 = await fetch(`${url}/api/plugins/cap-sb-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
+    });
+    assert.equal(preview1.status, 409);
+    assert.match((await preview1.json() as { error: string }).error, /Standby B/);
+
+    // Confirming B fails and keeps A active rather than silently activating C.
+    const confirm1 = await fetch(`${url}/api/plugins/cap-sb-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true }),
+    });
+    assert.equal(confirm1.status, 400);
+    assert.match((await confirm1.json() as { error: string }).error, /Standby B.*boom from cap-sb-b.*Standby A/);
+    assert.deepEqual(providers(t, 'memory'), ['cap-sb-a']);
+
+    // Now that B is known failed, the next disable preview names C and confirming switches cleanly to C.
+    const preview2 = await fetch(`${url}/api/plugins/cap-sb-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
+    });
+    assert.equal(preview2.status, 409);
+    assert.match((await preview2.json() as { error: string }).error, /Standby C/);
+
+    const confirm2 = await fetch(`${url}/api/plugins/cap-sb-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true }),
+    });
+    assert.equal(confirm2.status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-sb-c']);
+  }
 });
