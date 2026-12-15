@@ -3561,4 +3561,99 @@ test('unique capability group preserves live registrations across dual-group swi
     assert.deepEqual(states, { 'cap-boot-a': 'started', 'cap-boot-b': 'stopped', cards: 'stopped' });
     assert.ok(rebooted.config.get<string[]>('settings', 'plugins.disabled').includes('cap-boot-b'));
   }
+
+  // 13. Uninstall verifies standby handover and config persistence before removing the original package.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-un-a-'), 'cap-un-a', { implements: ['memory'] })))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-un-b-'), 'cap-un-b', { implements: ['memory'], failStart: true })))).status, 200);
+    // Sole standby B fails -> uninstall A returns 400 and restores A on disk and in runtime while keeping B failed.
+    const failedUninstall = await fetch(`${url}/api/plugins/cap-un-a`, { method: 'DELETE' });
+    assert.equal(failedUninstall.status, 400);
+    assert.deepEqual(providers(t, 'memory'), ['cap-un-a']);
+    assert.ok(existsSync(join(t.home, 'plugins', 'cap-un-a', 'index.mjs')));
+    const bInfo = await (await fetch(`${url}/api/plugins/cap-un-b`)).json() as { state: string; enabled: boolean; error?: string };
+    assert.equal(bInfo.state, 'failed');
+    assert.equal(bInfo.enabled, false);
+    assert.match(bInfo.error ?? '', /boom from cap-un-b/);
+
+    // Healthy C added, but saving plugins.disabled fails -> uninstall rolls back C and restores A.
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-un-c-'), 'cap-un-c', { implements: ['memory'] })))).status, 200);
+    const origSet = t.config.set;
+    let blocked = false;
+    t.config.set = ((scope: string, key: string, value: unknown, ...rest: unknown[]) => {
+      if (scope === 'settings' && key === 'plugins.disabled' && !blocked) {
+        blocked = true;
+        throw new Error('simulated plugins.disabled save error');
+      }
+      return (origSet as (...a: unknown[]) => unknown).call(t.config, scope, key, value, ...rest);
+    }) as typeof t.config.set;
+    try {
+      const saveErrUninstall = await fetch(`${url}/api/plugins/cap-un-a`, { method: 'DELETE' });
+      assert.ok(saveErrUninstall.status >= 400);
+    } finally {
+      t.config.set = origSet;
+    }
+    assert.deepEqual(providers(t, 'memory'), ['cap-un-a']);
+    assert.ok(existsSync(join(t.home, 'plugins', 'cap-un-a', 'index.mjs')));
+    assert.equal((await (await fetch(`${url}/api/plugins/cap-un-c`)).json() as { state: string }).state, 'stopped');
+  }
+
+  // 14. Manual dual-group switch, replace, and restoreBundled roll back cleanly if saving settings.json fails.
+  for (const action of ['enable', 'disable'] as const) {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-sw-a-'), 'cap-sw-a', { implements: ['memory', 'permission-prompt'] })))).status, 200);
+    assert.equal((await confirmSwitch(url, 'cap-sw-a', 'enable')).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-sw-b-'), 'cap-sw-b', { implements: ['memory'] })))).status, 200);
+    const target = action === 'enable' ? 'cap-sw-b' : 'cap-sw-a';
+    const preview = await fetch(`${url}/api/plugins/${target}/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action }),
+    });
+    assert.equal(preview.status, 409);
+    const { plan } = await preview.json() as { plan: string };
+    const origSet = t.config.set;
+    let writes = 0;
+    t.config.set = ((scope: string, key: string, value: unknown, ...rest: unknown[]) => {
+      if (scope === 'settings' && key === 'plugins.disabled' && writes++ === 0) throw new Error('simulated save failure');
+      return (origSet as (...a: unknown[]) => unknown).call(t.config, scope, key, value, ...rest);
+    }) as typeof t.config.set;
+    try {
+      const res = await fetch(`${url}/api/plugins/${target}/switch`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action, confirm: true, plan }),
+      });
+      assert.ok(res.status >= 400);
+    } finally {
+      t.config.set = origSet;
+    }
+    assert.deepEqual(providers(t, 'memory'), ['cap-sw-a']);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cap-sw-a']);
+    assert.equal((await (await fetch(`${url}/api/plugins/cap-sw-b`)).json() as { state: string }).state, 'stopped');
+    assert.equal((await (await fetch(`${url}/api/plugins/cards`)).json() as { state: string }).state, 'stopped');
+  }
+  {
+    // Replace & restoreBundled must not abort old-package recovery by re-writing unchanged plugins.disabled when initial config.set fails.
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ro-cards-'), 'cards', { implements: ['permission-prompt', 'memory'] }), true))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ro-b-'), 'cap-ro-b', { implements: ['memory'] })))).status, 200);
+    const origSet = t.config.set;
+    t.config.set = ((scope: string, key: string, value: unknown, ...rest: unknown[]) => {
+      if (scope === 'settings' && key === 'plugins.disabled') throw new Error('EACCES settings.json');
+      return (origSet as (...a: unknown[]) => unknown).call(t.config, scope, key, value, ...rest);
+    }) as typeof t.config.set;
+    try {
+      const restoreFail = await fetch(`${url}/api/plugins/cards`, { method: 'DELETE' });
+      assert.ok(restoreFail.status >= 400);
+    } finally {
+      t.config.set = origSet;
+    }
+    assert.deepEqual(providers(t, 'memory'), ['cards']);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
+    assert.equal((await (await fetch(`${url}/api/plugins/cap-ro-b`)).json() as { state: string }).state, 'stopped');
+  }
 });
