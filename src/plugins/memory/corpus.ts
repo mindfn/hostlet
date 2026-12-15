@@ -9,7 +9,7 @@ import type {
 } from 'hostlet/sdk';
 import { ARTIFACT_MAX_DEPTH, artifact, artifactDir, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
 import type { NoteStore } from './notes.ts';
-import { isStrongToken, tokenize } from './text.ts';
+import { isStrongToken, strongNoteMatch, tokenize } from './text.ts';
 
 const BATCH = 200;
 const EXACT_WINDOW = 512;
@@ -38,6 +38,7 @@ function exactPlan(query: string): ExactPlan {
 }
 
 type ScoredExact = { doc: MemoryDoc; tier: 1 | 2 | 3; matched: number };
+type ExactRescue = { plan: ExactPlan; archived: (topicId: string) => boolean };
 
 function scoreExactDoc(doc: MemoryDoc, plan: ExactPlan): ScoredExact | undefined {
   const fields = doc.kind === 'message'
@@ -56,15 +57,37 @@ function scoreExactDoc(doc: MemoryDoc, plan: ExactPlan): ScoredExact | undefined
   return { doc, tier: 1, matched };
 }
 
-function rankExact(entries: ScoredExact[], limit: number, partial: boolean): MemorySearchResult<MemoryDoc> {
+function rankExact(entries: ScoredExact[], limit: number, partial: boolean, rescue?: ExactRescue): MemorySearchResult<MemoryDoc> {
   if (!entries.length) return { by: 'exact', total: 0, ...(partial ? { partial: true } : {}), hits: [] };
   const bestTier = entries.reduce((max, item) => Math.max(max, item.tier), 0);
   const chosen = entries.filter((item) => item.tier === bestTier)
     .sort((a, b) => b.matched - a.matched || b.doc.createdAt - a.doc.createdAt || a.doc.id.localeCompare(b.doc.id));
+  let total = chosen.length;
+  let hits = chosen;
+  if (rescue) {
+    const eligible = entries.map((item) => {
+      if (item.doc.kind !== 'note' || item.doc.state !== 'active') return undefined;
+      if (item.doc.topicId && rescue.archived(item.doc.topicId)) return undefined;
+      const tokens = new Set(tokenize(item.doc.title + ' ' + item.doc.text, true));
+      const matched = rescue.plan.terms.filter((term) => tokens.has(term));
+      return strongNoteMatch(rescue.plan.terms, matched) ? { item, matched: matched.length } : undefined;
+    }).filter((item): item is { item: ScoredExact; matched: number } => item !== undefined)
+      .sort((a, b) => b.matched - a.matched || b.item.doc.updatedAt - a.item.doc.updatedAt)
+      .slice(0, 2)
+      .map(({ item }) => item);
+    if (eligible.length) {
+      total += eligible.filter((item) => !chosen.includes(item)).length;
+      const rest = chosen.filter((item) => !eligible.includes(item));
+      hits = rest.slice();
+      const firstAt = rest[0]?.tier === 3 ? 1 : 0;
+      hits.splice(firstAt, 0, eligible[0]!);
+      if (eligible[1]) hits.splice(firstAt + 2, 0, eligible[1]);
+    }
+  }
   return {
-    by: 'exact', total: chosen.length,
+    by: 'exact', total,
     ...(partial ? { partial: true } : {}),
-    hits: chosen.slice(0, limit).map(({ doc }) => doc),
+    hits: hits.slice(0, limit).map(({ doc }) => doc),
   };
 }
 type Place = Pick<MemoryDoc, 'topicId' | 'topicPath' | 'tags'>;
@@ -735,7 +758,8 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     const msgs = await exactMessages(query, plan, opts);
     if (opts.kinds?.length === 1) return rankExact(msgs.entries, opts.limit, msgs.partial);
     const other = await exactSources(query, opts, undefined, plan);
-    return rankExact([...msgs.entries, ...other.entries], opts.limit, msgs.partial || other.partial);
+    const rescue = opts.kinds ? undefined : { plan, archived: (topicId: string) => topics.isArchived(topicId) };
+    return rankExact([...msgs.entries, ...other.entries], opts.limit, msgs.partial || other.partial, rescue);
   }
 
   return {

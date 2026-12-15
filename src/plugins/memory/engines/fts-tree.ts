@@ -9,6 +9,7 @@ import type {
 import { diversify, tfIdf } from './fts-tree-diversity.ts';
 import { entitiesOf, excerptNear, isStrongToken, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
 import type { Passage } from './fts-tree-text.ts';
+import { strongNoteMatch } from '../text.ts';
 import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 
@@ -33,7 +34,8 @@ type Edge = { source: string; target: string; kind: EdgeKind };
 type EdgeTrace = Edge & { seedId: string; id: string; score: number };
 type Entity = { term: string; documents: number };
 type BridgeTrace = Entity & { seedId: string; id: string; score: number };
-type LexicalRow = { id: string; passageId: number; rank: number };
+type RankFields = Pick<MemoryDoc, 'kind' | 'createdAt' | 'topicId' | 'state'>;
+type LexicalRow = { id: string; passageId: number; rank: number } & RankFields;
 type Candidate = { id: string; score: number; passageId?: number; terms?: string[] };
 type Indexed = { id: string; doc: string };
 export type TreeFallback = {
@@ -129,6 +131,13 @@ const idf = (documents: number, frequency: number) => Math.log1p((documents - fr
 export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: MemoryService['registerEngine']): MemoryEngine {
   let db: DatabaseSync;
   let filename: string;
+  const topics = ctx.get('topics');
+
+  function rankWeight(row: RankFields, opts: MemorySearchFilters, now: number): number {
+    if (row.kind === 'message') return 14 / (14 + Math.max(0, now - row.createdAt) / 86_400_000);
+    if (!opts.kinds && row.kind === 'note' && (row.state !== 'active' || (row.topicId !== null && topics.isArchived(row.topicId)))) return 0.25;
+    return 1;
+  }
 
   function transaction(write: () => void): void {
     ctx.runtime.span('sqlite.transaction', { database: 'fts-tree' }, () => {
@@ -200,7 +209,8 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     // Probe without BM25 or a sort, including when considering a common graph bridge.
     if (db.prepare('SELECT 1 ' + from + ' LIMIT 1 OFFSET ?').get(...args, PASSAGE_BUDGET)) return undefined;
     const rows = db.prepare(`
-      SELECT m.id, p.id AS passageId, bm25(words, 3.0, 2.0, 1.5, 1.0) AS rank
+      SELECT m.id, p.id AS passageId, bm25(words, 3.0, 2.0, 1.5, 1.0) AS rank,
+        m.kind, m.created_at AS createdAt, m.state, m.topic_id AS topicId
       ${from} ORDER BY rank, m.created_at DESC, m.id, p.start_line
     `).iterate(...args);
     const hits = new Map<string, LexicalRow>();
@@ -216,18 +226,22 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     return db.prepare('SELECT heading, start_line AS line, end_line AS endLine, body FROM passages WHERE id = ?').get(id) as Passage;
   }
 
-  function linked(seeds: Candidate[], scope: Filter): EdgeTrace[] {
+  function linked(seeds: Candidate[], scope: Filter, weight: (row: RankFields) => number): EdgeTrace[] {
     const neighbors = db.prepare(`
-      SELECT e.source, e.target, e.kind, m.id
+      SELECT e.source, e.target, e.kind AS edgeKind, m.id, m.kind, m.created_at AS createdAt, m.state, m.topic_id AS topicId
       FROM (
         SELECT source, target, kind, target AS neighbor FROM edges WHERE source = ?
         UNION ALL SELECT source, target, kind, source AS neighbor FROM edges WHERE target = ?
       ) e JOIN docs m ON m.id = e.neighbor
       WHERE 1${scope.sql} ORDER BY m.created_at DESC, m.id, e.kind LIMIT ?
     `);
+    type Row = RankFields & { id: string; source: string; target: string; edgeKind: EdgeKind };
     return seeds.flatMap((seed) => {
-      const rows = neighbors.all(seed.id, seed.id, ...scope.args, EDGES_PER_SEED) as (Edge & { id: string })[];
-      return rows.map((edge) => ({ ...edge, seedId: seed.id, score: seed.score * EDGE_WEIGHTS[edge.kind] }));
+      const rows = neighbors.all(seed.id, seed.id, ...scope.args, EDGES_PER_SEED) as Row[];
+      return rows.map((row) => ({
+        source: row.source, target: row.target, kind: row.edgeKind, id: row.id, seedId: seed.id,
+        score: seed.score * EDGE_WEIGHTS[row.edgeKind] * weight(row),
+      }));
     }).sort((a, b) => b.score - a.score).slice(0, EDGE_LIMIT);
   }
 
@@ -242,7 +256,7 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     return rows.filter(({ term }) => sentences.some((sentence) => sentence.includes(' ' + term + ' ')));
   }
 
-  function bridge(seeds: Candidate[], query: string[], scope: Filter) {
+  function bridge(seeds: Candidate[], query: string[], scope: Filter, weight: (row: RankFields) => number) {
     const { n: documents } = db.prepare('SELECT count(*) AS n FROM docs').get() as { n: number };
     const queryTerms = new Set(query);
     const terms = new Map<string, Entity & { seedId: string; score: number; rarity: number }>();
@@ -268,7 +282,10 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     const exclude = seeds.map(({ id }) => id);
     return chosen.flatMap(({ term, documents, seedId, score }) => {
       const targets = lexical(ftsPhrase(term), scope, BRIDGE_TARGETS, exclude) ?? [];
-      return targets.map(({ id, passageId }) => ({ term, documents, seedId, id, passageId, score: 0.55 * score / maximumIdf }));
+      return targets.map((row) => ({
+        term, documents, seedId, id: row.id, passageId: row.passageId,
+        score: 0.55 * score / maximumIdf * weight(row),
+      }));
     });
   }
 
@@ -299,7 +316,40 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     };
   }
 
-  function queryIndex(query: string, scope: Filter, graph: boolean) {
+  function placeNotes<T extends { score: number }>(rest: T[], pinned: T[]): T[] {
+    if (!pinned.length) return rest;
+    const result = rest.slice();
+    const firstAt = rest.length && rest[0]!.score > pinned[0]!.score ? 1 : 0;
+    result.splice(firstAt, 0, pinned[0]!);
+    if (pinned[1]) result.splice(firstAt + 2, 0, pinned[1]);
+    return result;
+  }
+
+  function rescuedNotes(unique: string[], opts: MemorySearchFilters): Candidate[] {
+    const strong = unique.filter(isStrongToken);
+    if (opts.kinds || !strong.length) return [];
+    const match = `{title body} : (${strong.map(ftsPhrase).join(' OR ')})`;
+    const rows = lexical(match, filters({ ...opts, kinds: ['note'], includeRetired: false }));
+    if (!rows?.length) return [];
+    const readTokens = db.prepare('SELECT title, body FROM words WHERE rowid = ?');
+    const eligible: { row: LexicalRow; matched: string[] }[] = [];
+    for (const row of rows) {
+      if (row.topicId !== null && topics.isArchived(row.topicId)) continue;
+      const indexed = readTokens.get(row.passageId) as { title: string; body: string };
+      const indexedTokens = new Set((indexed.title + ' ' + indexed.body).split(/\s+/).filter(Boolean));
+      const matched = unique.filter((term) => indexedTokens.has(term));
+      if (strongNoteMatch(unique, matched)) eligible.push({ row, matched });
+    }
+    const chosen = eligible.sort((a, b) => b.matched.length - a.matched.length || a.row.rank - b.row.rank).slice(0, 2);
+    const bestNote = Math.max(...chosen.map(({ row }) => -row.rank));
+    return chosen.map(({ row, matched }) => ({
+      id: row.id, passageId: row.passageId,
+      score: 0.5 * (matched.length / unique.length) + 0.5 * (-row.rank / bestNote),
+    }));
+  }
+
+  function queryIndex(query: string, opts: MemorySearchFilters, graph: boolean) {
+    const scope = filters(opts);
     const tokens = tokenize(query).slice(0, QUERY_TERMS);
     const unique = [...new Set(tokens)];
     let rows: LexicalRow[] | undefined = [];
@@ -349,27 +399,42 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
       if (sawBroad && !rows.length) rows = undefined;
     }
     const broad = rows === undefined;
+    const now = Math.min(opts.until ?? Infinity, Date.now());
+    const weight = (row: RankFields) => rankWeight(row, opts, now);
     const best = rows?.length ? -rows[0]!.rank : 1;
-    const candidates = (rows ?? []).map((row) => ({ id: row.id, score: -row.rank / best, passageId: row.passageId }));
+    const merged = new Map<string, Candidate>();
+    for (const row of rows ?? []) {
+      merged.set(row.id, { id: row.id, score: -row.rank / best * weight(row), passageId: row.passageId });
+    }
+    const preferred: Candidate[] = broad ? [] : rescuedNotes(unique, opts);
+    const pinned = preferred.map((note) => {
+      const previous = merged.get(note.id);
+      merged.delete(note.id);
+      return previous && previous.score > note.score ? previous : note;
+    });
+    const candidates = placeNotes([...merged.values()].sort((a, b) => b.score - a.score), pinned);
     const seeds = graph ? candidates.slice(0, SEED_LIMIT) : [];
-    const edges = seeds.length ? linked(seeds, scope) : [];
-    const bridges = seeds.length ? bridge(seeds, tokens, scope) : [];
-    return { tokens, candidates, edges, bridges, broad };
+    const edges = seeds.length ? linked(seeds, scope, weight) : [];
+    const bridges = seeds.length ? bridge(seeds, tokens, scope, weight) : [];
+    return { tokens, candidates, preferred: pinned, edges, bridges, broad };
   }
 
-  function hitsOf(candidates: Candidate[], tokens: string[], limit: number, graph: boolean): RankedDoc[] {
+  function hitsOf(candidates: Candidate[], tokens: string[], limit: number, graph: boolean, preferred: Candidate[] = []): RankedDoc[] {
     const get = db.prepare('SELECT doc FROM docs WHERE id = ?');
-    const pool = candidates.slice(0, graph ? DIVERSITY_POOL : limit).map((candidate) => {
+    const materialize = (candidate: Candidate) => {
       const doc = JSON.parse((get.get(candidate.id) as Indexed).doc) as MemoryDoc;
       const passage = candidate.passageId === undefined ? undefined : readPassage(candidate.passageId);
       const text = passage ? excerptNear(passage.body, candidate.terms ?? tokens) : doc.text;
       return { score: candidate.score, doc, passage, text };
-    });
-    const ranked = graph ? diverse(pool, limit) : pool;
-    return ranked.map(({ score, doc, passage, text }) => ({
+    };
+    const finish = ({ score, doc, passage, text }: ReturnType<typeof materialize>): RankedDoc => ({
       ...doc, score,
       ...(passage && doc.kind === 'file' ? { match: { text, heading: passage.heading || undefined, line: passage.line, endLine: passage.endLine } } : {}),
-    }));
+    });
+    if (!graph) return candidates.slice(0, limit).map(materialize).map(finish);
+
+    const pool = candidates.filter((candidate) => !preferred.some((note) => note.id === candidate.id)).slice(0, DIVERSITY_POOL).map(materialize);
+    return placeNotes(diverse(pool, limit), preferred.map(materialize)).slice(0, limit).map(finish);
   }
 
   function diverse<T extends { score: number; text: string }>(pool: T[], limit: number): T[] {
@@ -397,9 +462,8 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
   async function inspect(q = '') {
     const summary = stats();
     if (!q.trim()) return summary;
-    const scope = filters({ limit: SEED_LIMIT });
     const exactDocs = await fallback.direct(q.trim(), { limit: SEED_LIMIT });
-    const query = exactDocs ? { tokens: tokenize(q), candidates: [], edges: [], bridges: [] } : queryIndex(q, scope, true);
+    const query = exactDocs ? { tokens: tokenize(q), candidates: [], edges: [], bridges: [] } : queryIndex(q, { limit: SEED_LIMIT }, true);
     const seedIds = exactDocs ? exactDocs.hits.map(({ id }) => id)
       : query.candidates.slice(0, SEED_LIMIT).map(({ id }) => id);
     return {
@@ -454,10 +518,9 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     },
     modes: () => MODES,
     async search(query, opts: MemorySearchFilters) {
-      const scope = filters(opts);
       const mode = opts.mode ?? MODES[0]!.id;
       const graph = mode === 'graph';
-      const { tokens, candidates, edges, bridges, broad } = queryIndex(query, scope, graph);
+      const { tokens, candidates, preferred, edges, bridges, broad } = queryIndex(query, opts, graph);
       if (broad) return { ...await fallback.searchExact(query, opts), degraded: 'broad' };
       if (!graph) return { by: mode, total: candidates.length, hits: hitsOf(candidates, tokens, opts.limit, false) };
       const ranked = new Map<string, Candidate>(candidates.map((candidate) => [candidate.id, candidate]));
@@ -472,7 +535,8 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
         }
       }
       const order = [...ranked.values()].sort((a, b) => b.score - a.score);
-      return { by: mode, total: ranked.size, hits: hitsOf(order, tokens, opts.limit, true) };
+      const pinned = preferred.map((note) => ranked.get(note.id) ?? note);
+      return { by: mode, total: ranked.size, hits: hitsOf(order, tokens, opts.limit, true, pinned) };
     },
     status() {
       const { documents, passages, entities, edges, indexBytes } = stats();

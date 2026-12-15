@@ -35,3 +35,9 @@ export function isStrongToken(token: string): boolean {
   if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(token)) return true;
   return token.length >= 4;
 }
+
+/** High-confidence note coverage: exact coverage, or one miss in a longer query with a strong hit. */
+export function strongNoteMatch(terms: string[], matched: string[]): boolean {
+  return matched.some(isStrongToken)
+    && (matched.length === terms.length || (terms.length >= 4 && matched.length === terms.length - 1));
+}

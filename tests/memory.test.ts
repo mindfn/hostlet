@@ -513,7 +513,7 @@ test('fts-tree uses same-sentence entities as bounded cross-topic bridges and di
   await t.close();
 });
 
-test('switching back reconciles old cards, deletions, direct file writes and notes before queries see the index', async () => {
+test('switching back reconciles old cards, deletions, direct file writes and notes before queries see the index', async (test) => {
   const index = new Map<string, MemoryDoc>();
   const observed: { turn: TurnRecord; message?: Message }[] = [];
   const secondary: MemoryEngine = {
@@ -611,6 +611,9 @@ test('switching back reconciles old cards, deletions, direct file writes and not
     await memory.updateNote(note.id, { text: 'wireduring', baseVersion: 2 });
     ended(t, edited, root.id);
     ended(t, edited);
+    // Freeze the ranking clock so the queued query, rebuild and reopen compare identical results.
+    const rankingNow = Date.now();
+    test.mock.method(Date, 'now', () => rankingNow);
   } finally {
     resume.resolve();
   }
@@ -981,6 +984,137 @@ test('a broad tree recall uses the rarest terms before degrading and falls back 
   assert.equal(reversed.partial, true);
   assert.equal(reversed.hits.length, 3);
   assert.ok(reversed.hits.every((h) => h.text.includes('common only')));
+});
+
+test('mixed search rescues active notes with strong near matches without weakening filters', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: '950DT ranking noise' });
+  const q = '950dt L2 cache NOTALLOC_CLEAN 200 209';
+  const near = '950DT L2 NOTALLOC_CLEAN a5_16_200 a5_16_209';
+  mkdirSync(join(topic.dir, 'artifacts'), { recursive: true });
+  writeFileSync(join(topic.dir, 'artifacts', '950dt-exact.md'), `# Exact fact\n\n${q}\n`);
+  const negative = t.messages.publish({ topicId: topic.id, from: owner, content: '950dt Transpose NDDMA full matching chat' });
+
+  const store = t.host.runtime.get('store');
+  const insert = store.db.prepare(`
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at, root)
+    VALUES (?, ?, ?, 'member', 'owner', ?, ?, ?1)
+  `);
+  const baseTime = Date.now() - 3 * 86_400_000;
+  store.tx(() => {
+    for (let i = 0; i < 600; i++) {
+      insert.run(
+        `msg_note_rank_${String(i).padStart(3, '0')}`,
+        topic.id,
+        negative.seq! + 1 + i,
+        `crowdmarker ${i < 80 ? q : 'ordinary filler'} record ${i}`,
+        baseTime + i,
+      );
+    }
+  });
+  await memory.rebuild();
+
+  const note = await memory.saveNote({ topicId: null, who: 'Tester', authorId: 'owner', text: near });
+  const weak = await memory.saveNote({ topicId: null, who: 'Tester', authorId: 'owner', text: '200' });
+  const archivedTopic = t.topics.create({ title: 'Archived note scope' });
+  const archived = await memory.saveNote({ topicId: archivedTopic.id, who: 'Tester', authorId: 'owner', text: `${q} crowdmarker` });
+  t.topics.archive(archivedTopic.id);
+  let retired = await memory.saveNote({ topicId: null, who: 'Tester', authorId: 'owner', text: `${q} crowdmarker` });
+  retired = (await memory.updateNote(retired.id, { state: 'retired', reason: 'superseded explicitly' })).note;
+  const untilBeforeNotes = new Date(note.at - 1).toISOString();
+
+  const totals = new Map<string, number>();
+  for (const mode of ['graph', 'lexical'] as const) {
+    const result = await memory.search(q, { mode, limit: 10 });
+    assert.equal(result.by, mode);
+    assert.ok(result.hits.slice(0, 2).some((hit) => hit.id === note.id), `${mode} keeps the near-match note in the first two hits`);
+    assert.equal(result.hits.filter((hit) => hit.id === note.id).length, 1);
+    const noteAt = result.hits.findIndex((hit) => hit.id === note.id);
+    const firstChatAt = result.hits.findIndex((hit) => hit.kind === 'message');
+    assert.ok(noteAt !== -1 && firstChatAt > noteAt, `${mode} keeps old chat below the note`);
+    for (const excluded of [retired.id, weak.id, archived.id]) {
+      assert.ok(!result.hits.some((hit) => hit.id === excluded), `${mode} must not promote ${excluded}`);
+    }
+    totals.set(mode, result.total);
+
+    assert.ok(!(await memory.search(q, { mode, kinds: ['message'], limit: 10 })).hits.some((hit) => hit.id === note.id));
+    assert.ok(!(await memory.search(q, { mode, topicId: topic.id, limit: 10 })).hits.some((hit) => hit.id === note.id));
+    assert.ok(!(await memory.search(q, { mode, author: '@missing', limit: 10 })).hits.some((hit) => hit.id === note.id));
+    assert.ok(!(await memory.search(q, { mode, until: untilBeforeNotes, limit: 10 })).hits.some((hit) => hit.id === note.id));
+    const bounded = await memory.search(q, { mode, until: new Date(Date.now() + 60_000).toISOString(), limit: 10 });
+    assert.ok(bounded.hits.slice(0, 2).some((hit) => hit.id === note.id), `${mode} still rescues a note passing an explicit upper bound`);
+    const boundedNoteAt = bounded.hits.findIndex((hit) => hit.id === note.id);
+    const boundedFirstChatAt = bounded.hits.findIndex((hit) => hit.kind === 'message');
+    assert.ok(boundedNoteAt !== -1 && boundedFirstChatAt > boundedNoteAt, `${mode} keeps cutoff-weighted old chat below the note`);
+    assert.equal((await memory.search(q, { mode, limit: 1 })).hits.length, 1);
+  }
+
+  for (const mode of ['graph', 'lexical'] as const) {
+    const negativeResult = await memory.search('950dt Transpose NDDMA', { mode, limit: 5 });
+    assert.equal(negativeResult.hits[0]?.id, negative.id);
+    assert.ok(!negativeResult.hits.some((hit) => hit.id === note.id), 'a one-term note cannot displace a full matching chat');
+  }
+
+  assert.equal((await memory.search(note.id)).hits[0]?.id, note.id);
+  assert.equal((await memory.search(retired.id)).total, 0);
+  assert.equal((await memory.search(retired.id, { includeRetired: true })).hits[0]?.id, retired.id);
+
+  const second = await memory.saveNote({ topicId: null, who: 'Tester', authorId: 'owner', text: `${q} crowdmarker` });
+  const broadControl = await memory.saveNote({ topicId: null, who: 'Tester', authorId: 'owner', text: 'crowdmarker control note' });
+  const substringOnly = await memory.saveNote({ topicId: null, who: 'Tester', authorId: 'owner', text: 'crowdmarkerxx substring only' });
+  t.messages.publish({ topicId: topic.id, from: owner, content: 'crowdmarker fresh control' });
+
+  const broad = await memory.search('crowdmarker', { mode: 'lexical', limit: 10 });
+  assert.equal(broad.by, 'exact');
+  assert.equal(broad.degraded, 'broad');
+  assert.equal(broad.partial, true);
+  for (const id of [second.id, broadControl.id]) {
+    assert.ok(broad.hits.slice(0, 4).some((hit) => hit.id === id), 'exact fallback reserves front slots for two eligible notes');
+  }
+  assert.notEqual(broad.hits[1]?.id, substringOnly.id, 'a substring-only note is not promoted as an exact token match');
+
+  for (const mode of ['graph', 'lexical'] as const) {
+    const result = await memory.search(q, { mode, limit: 10 });
+    for (const id of [note.id, second.id]) {
+      assert.equal(result.hits.filter((hit) => hit.id === id).length, 1, `${mode} keeps ${id} exactly once`);
+      assert.ok(result.hits.slice(0, 4).some((hit) => hit.id === id), `${mode} reserves a front slot for ${id}`);
+    }
+    if (mode === 'lexical') assert.equal(result.total, totals.get(mode)! + 1, 'a rescued note already in lexical recall is counted once');
+  }
+});
+
+test('message recency uses the query cutoff and keeps old evidence searchable', async (test) => {
+  const t = await testHost();
+  test.after(() => t.close());
+  const memory = t.host.runtime.get('memory');
+  const topic = t.topics.create({ title: 'Recency order' });
+  const store = t.host.runtime.get('store');
+  const insert = store.db.prepare(`
+    INSERT INTO messages (id, topic_id, seq, from_kind, from_id, content, created_at, root)
+    VALUES (?, ?, ?, 'member', 'owner', ?, ?, ?1)
+  `);
+  const now = Date.now();
+  const oldAt = now - 14 * 86_400_000;
+  store.tx(() => {
+    insert.run('msg_recency_old', topic.id, 1, 'recencytoken recencytoken', oldAt);
+    insert.run('msg_recency_new', topic.id, 2, 'recencytoken recencytoken neutralpad', now);
+  });
+  await memory.rebuild();
+
+  const bounded = await memory.search('recencytoken', {
+    mode: 'lexical', kinds: ['message'], topicId: topic.id,
+    since: new Date(oldAt - 1_000).toISOString(), until: new Date(now + 1_000).toISOString(),
+  });
+  assert.equal(bounded.hits[0]?.id, 'msg_recency_new', 'a bounded query spanning both uses recency like ordinary recall');
+  const ordinary = await memory.search('recencytoken', { mode: 'lexical', kinds: ['message'], topicId: topic.id });
+  assert.equal(ordinary.hits[0]?.id, 'msg_recency_new', 'ordinary recall favors the fresh message');
+  const historical = await memory.search('recencytoken', {
+    mode: 'lexical', kinds: ['message'], topicId: topic.id, until: new Date(now - 1).toISOString(),
+  });
+  assert.deepEqual(historical.hits.map((hit) => hit.id), ['msg_recency_old'], 'a cutoff before the fresh message still returns the old evidence');
+  assert.ok(Math.abs((historical.hits[0]?.score ?? 0) - 0.5) < 0.001, 'the 14-day-old message has half weight at the query cutoff');
 });
 
 test('legacy engines retain author and scope on exact fallback, queue pressure and socket errors', async (test) => {
