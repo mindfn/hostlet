@@ -275,6 +275,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       consoleWatcher?.close();
       consoleWatcher = undefined;
     };
+    /** Only an open plan with a console acceptance target needs the served assets' version; until then nothing is hashed or watched. */
+    const consoleNeeded = () => ledger.hasOpenConsoleTarget();
     const refreshConsoleAssetsAsync = async () => {
       if (cardsStopped || !consoleStarted) return;
       if (consoleDigestRunning) {
@@ -348,26 +350,34 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
         running.plugins = plugins;
         if (cleanTips.size) void Promise.all([...cleanTips].map(prewarmAncestors));
-        if (consoleStarted && (becameStarted || consoleReloaded || !running.plugins[CONSOLE_PLUGIN])) {
-          if (becameStarted || consoleReloaded) {
-            consoleServerHash = await directoryDigestAsync(localConsoleServerDir, 8);
-            if (cardsStopped || !consoleStarted) return;
-          }
+        if (consoleStarted && (becameStarted || consoleReloaded)) {
+          // The server side is a handful of files and is read as loaded; the served assets are hashed when a target needs them.
+          consoleServerHash = await directoryDigestAsync(localConsoleServerDir, 8);
+          if (cardsStopped || !consoleStarted) return;
+          delete running.plugins[CONSOLE_PLUGIN];
+        }
+        if (!consoleNeeded()) {
+          // A version is only kept while it is watched: drop both until a console target asks again.
+          stopConsoleWatcher();
+          delete running.plugins[CONSOLE_PLUGIN];
+        } else if (consoleStarted && !running.plugins[CONSOLE_PLUGIN]) {
           const assetsHash = await directoryDigestAsync(localConsoleAssetsDir, 12);
           if (cardsStopped || !consoleStarted) return;
           const live = consoleVersion(assetsHash, consoleServerHash) ?? consoleVersion(await fetchConsoleAssetsDigest(entry.url));
           if (cardsStopped || !consoleStarted) return;
           running.plugins[CONSOLE_PLUGIN] = live ?? (consoleInfo?.code ? `host@${consoleInfo.code}` : undefined);
         }
-        if (consoleStarted) ensureConsoleWatcher();
+        if (consoleStarted && consoleNeeded()) ensureConsoleWatcher();
       } catch (error) {
         ctx.runtime.onError('plans running versions', error);
       }
     };
     const hasConsoleTarget = (items?: readonly { target?: { plugin?: string } }[]) =>
       !!items?.some((item) => item.target?.plugin === CONSOLE_PLUGIN);
-    const syncConsoleVersion = (): boolean => {
-      if (!consoleStarted) return false;
+    /** Read the served console version now. `force` when the caller is about to add a console target the ledger does not hold yet. */
+    const syncConsoleVersion = (force = false): boolean => {
+      if (!consoleStarted || (!force && !consoleNeeded())) return false;
+      ensureConsoleWatcher();
       const live = readLocalConsoleVersion();
       if (!live || live === running.plugins[CONSOLE_PLUGIN]) return false;
       running.plugins[CONSOLE_PLUGIN] = live;
@@ -831,6 +841,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const { waiting, acceptance, description, ...savedBase } = plan;
       const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
       const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
+      // A closed plan's console item is judged on the served version too, read once when such a plan is first shown.
+      if (exposeAcceptance && consoleStarted && !running.plugins[CONSOLE_PLUGIN] && hasConsoleTarget(acceptance)) {
+        const live = readLocalConsoleVersion();
+        if (live) {
+          running.plugins[CONSOLE_PLUGIN] = live;
+          ensureConsoleWatcher();
+        }
+      }
       const visibleEvidence = (value: string) => {
         // Text and external links inherit their check's audience. Hostlet references also require access to the original.
         let target = /^\[[^\]]*\]\(<?([^>]+?)>?\)$/.exec(value)?.[1] ?? value;
@@ -1261,7 +1279,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const title = args.title.trim();
         if (!title) throw new Error('要有一句话的标题');
         const plan: Plan = { id: newId('plan'), title, from: sourceOf(args, caller), state: 'later', trail: [{ at: Date.now(), by: who(caller), what: 'noted' }] };
-        if (hasConsoleTarget(args.acceptance)) syncConsoleVersion();
+        if (hasConsoleTarget(args.acceptance)) syncConsoleVersion(true);
         if (args.acceptance?.length) plan.acceptance = withAcceptance([], args.acceptance, () => newId('acc'), running).items;
         if (args.doc?.resource) evictDocResource(args.doc.resource);
         if (args.statement?.trim()) {
@@ -1395,7 +1413,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       run(args: Details & { id: string; state?: Plan['state']; at?: string; member?: string; why?: string; where?: string; title?: string; pinned?: boolean; topic?: string; message?: string; doc?: DocumentSource | null; dispatch?: Dispatch; waiting?: { on: string; why: string; until?: string } | null;
         acceptance?: Pick<Acceptance, 'entry' | 'action' | 'result' | 'by' | 'target'>[] | null; check?: { id: string; state: Acceptance['state']; evidence?: string[]; note?: string; on?: AcceptanceEnv }; statement?: string }, caller) {
         let found = find(args.id);
-        if ((hasConsoleTarget(args.acceptance ?? undefined) || hasConsoleTarget(found.plan.acceptance)) && syncConsoleVersion()) {
+        if ((hasConsoleTarget(args.acceptance ?? undefined) || hasConsoleTarget(found.plan.acceptance)) && syncConsoleVersion(true)) {
           found = find(args.id);
         }
         const { topic: home, plan } = found;
