@@ -981,7 +981,7 @@ test('several permissions keep separate revisions at the same reply and answer t
     name: 'two-permissions',
     needs: ['instances', 'cards'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('two-permissions', {
+      ctx.implement('adapter', { name: 'two-permissions', adapter: {
         title: 'Two permissions',
         applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
         detect: async () => ({ installed: true }),
@@ -1004,7 +1004,7 @@ test('several permissions keep separate revisions at the same reply and answer t
             async stop() {},
           };
         },
-      }));
+      } });
     },
   }]);
   const topic = t.topics.create({ title: 'Two requests' });
@@ -1510,7 +1510,7 @@ test('the turn fails when its instance stops between starting and receiving inpu
 
 test('a successful client completion with no text or actions stores an ordinary empty reply', async () => {
   const t = await testHost();
-  t.instances.registerAdapter('empty-completion', {
+  t.registerAdapter('empty-completion', {
     title: 'Empty completion',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),
@@ -1545,7 +1545,7 @@ test('a successful client completion with no text or actions stores an ordinary 
 test('turn_end retryAt is validated once when the host persists the failed turn', async () => {
   const retryAts = [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1200];
   const t = await testHost();
-  t.instances.registerAdapter('retry-at-probe', {
+  t.registerAdapter('retry-at-probe', {
     title: 'Retry At Probe',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),

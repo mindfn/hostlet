@@ -44,7 +44,7 @@ async function fixture(home = testDirectory('gather-')) {
   const plugin: Plugin = {
     name: 'gather-fixture', needs: ['instances', 'members'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('gather-fixture', adapter));
+      ctx.implement('adapter', { name: 'gather-fixture', adapter: adapter });
       connector = ctx.get('members').register(ctx, { name: 'Connector', handle: 'connector', receive: ({ message }) => { deliveries.push(message.id); } }).id;
     },
   };

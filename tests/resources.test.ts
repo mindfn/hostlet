@@ -64,8 +64,7 @@ test('registered viewers win by priority and unload to the same basic preview on
   const t = await testHost(undefined, [{
     name: 'custom-viewer', needs: ['works'],
     start(ctx) {
-      const works = ctx.get('works');
-      ctx.effect(works.registerViewer({
+      ctx.implement('viewer', {
         id: 'mock', match: { exts: ['mockdoc'], kinds: ['file'] }, priority: 10,
         capabilities: { annotatable: true, actions: ['open', 'goto'] },
         open(r, { locator }) {
@@ -74,11 +73,11 @@ test('registered viewers win by priority and unload to the same basic preview on
             ...(locator ? { initialUrl: '/custom-viewer?page=' + locator.page } : {}),
           };
         },
-      }));
-      ctx.effect(works.registerViewer({
+      });
+      ctx.implement('viewer', {
         id: 'other-mock', match: { exts: ['mockdoc'] }, priority: 2, capabilities: {},
         open: () => ({ url: '/other-viewer', frame: true }),
-      }));
+      });
     },
   }]);
   try {

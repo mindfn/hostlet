@@ -61,7 +61,7 @@ function sessionClient() {
   };
   const plugin: Plugin = {
     name: 'adapter-participant-test', needs: ['instances'],
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('participant-test', adapter)); },
+    start(ctx) { ctx.implement('adapter', { name: 'participant-test', adapter: adapter }); },
   };
   return {
     plugin, clients,
