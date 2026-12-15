@@ -206,6 +206,44 @@ test('ready failure promotes an actual standby before settling, without retrying
   assert.equal(runtime.get('notices').list().filter((n) => n.key?.startsWith('plugin.failed:test-')).length, 2);
 });
 
+test('ready failure of a dual provider restores both groups before settling in either install order', async (t) => {
+  for (const ids of [['test-a', 'test-b'], ['test-b', 'test-a']]) {
+    const home = testDirectory('dual-ready-');
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['cards'] }));
+    const installed = ids.map((id) => {
+      const path = join(home, 'plugins', id);
+      mkdirSync(path, { recursive: true });
+      const dual = id === 'test-a';
+      const groups = dual ? 'memory, permission-prompt' : 'memory';
+      writeFileSync(join(path, 'plugin.yaml'), `pluginId: ${id}\nimplements: [${groups}]\n`);
+      const prompt = dual ? `
+        ctx.implement('permission-prompt', () => true);
+        ctx.hook('host.ready', () => { throw new Error('ready of A'); });` : '';
+      writeFileSync(join(path, 'index.mjs'), `export default { name: '${id}', start(ctx) {
+        ctx.implement('memory', {});
+        ${prompt}
+      }};`);
+      return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
+    });
+    writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed }));
+    const snapshots: (Events['plugins.settled'] & { memory?: string; prompt?: string })[] = [];
+    const h = await testHost(home, [{ name: 'observer', start(ctx) {
+      ctx.on('plugins.settled', ({ failed }) => snapshots.push({
+        memory: ctx.runtime.implementation('memory')?.plugin,
+        prompt: ctx.runtime.implementation('permission-prompt')?.plugin,
+        failed,
+      }));
+    } }]);
+    t.after(() => h.close());
+    assert.deepEqual(snapshots, [{
+      memory: 'test-b', prompt: 'cards', failed: [{ name: 'test-a', error: 'ready of A' }],
+    }]);
+    assert.deepEqual(h.config.get('settings', 'plugins.disabled'), ['test-a']);
+    const notices = h.host.runtime.get('notices').list().filter((n) => n.key?.startsWith('plugin.failed:'));
+    assert.deepEqual(notices.map((n) => n.key), ['plugin.failed:test-a']);
+  }
+});
+
 test('restart migration preflights all files, preserves ops settings and consumes each source once', () => {
   const home = testDirectory('ops-migration-');
   const from = join(home, 'plugins', 'restart'), to = join(home, 'plugins', 'ops');

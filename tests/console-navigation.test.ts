@@ -17392,4 +17392,54 @@ test('hlPluginToggle confirms 409 capability group conflict/fallback and restore
   assert.equal(nav.run('globalThis._el2.checked'), 'true');
   assert.equal(nav.run('S.dialog'), null);
   assert.match(String(nav.run('globalThis._toasts[0]')), /唯一可用的实现/);
+
+  // 3. Caution dialog hands off to 409 replacement dialog via dialogSubmit(), and stale plan retry replaces dialog on 409.
+  nav.run(`
+    HLP.plugins = [
+      { name: 'fake-mem-caution', title: 'Fake Caution', state: 'started', core: false, foundation: false, caution: '停用前请确认' },
+    ];
+    globalThis._calls2 = [];
+    let attempt = 0;
+    hlFetch = (method, path, body) => {
+      globalThis._calls2.push({ method, path, body });
+      if (!body.confirm) {
+        return Promise.reject(Object.assign(new Error('停用「Fake Caution」后，会改为启用「Fake B」，确认后继续。'), { status: 409, data: { plan: 'sp_plan_b' } }));
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.reject(Object.assign(new Error('Fake B 启动失败'), { status: 400 }));
+      }
+      if (body.plan === 'sp_plan_b') {
+        return Promise.reject(Object.assign(new Error('停用「Fake Caution」后，会改为启用「Fake C」，确认后继续。'), { status: 409, data: { plan: 'sp_plan_c' } }));
+      }
+      return Promise.resolve([]);
+    };
+    A.hlPluginToggle({ name: 'fake-mem-caution' }, { setAttribute() {} });
+  `);
+  assert.match(String(nav.run('S.dialog?.text')), /停用前请确认/);
+  await nav.run('dialogSubmit()');
+  // Caution dialog handed off cleanly to the 409 dialog naming Fake B (not cleared!).
+  assert.match(String(nav.run('S.dialog?.text')), /Fake B/);
+  assert.equal(nav.run('S.dialog?.ok'), '继续');
+
+  // First continue fails (400) -> keeps dialog open with error.
+  await nav.run('dialogSubmit()');
+  assert.match(String(nav.run('S.dialog?.text')), /Fake B/);
+  assert.match(String(nav.run('S.dialog?.error')), /Fake B 启动失败/);
+
+  // Clicking continue again sends stale sp_plan_b -> 409 replaces dialog with Fake C.
+  await nav.run('dialogSubmit()');
+  assert.match(String(nav.run('S.dialog?.text')), /Fake C/);
+  assert.ok(!nav.run('S.dialog?.error'));
+
+  // Confirming Fake C sends sp_plan_c -> succeeds and closes dialog.
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null);
+  const calls2 = JSON.parse(nav.run('JSON.stringify(globalThis._calls2)') as string) as { body: { action: string; confirm?: boolean; plan?: string } }[];
+  assert.deepEqual(calls2.map((c) => c.body), [
+    { action: 'disable' },
+    { action: 'disable', confirm: true, plan: 'sp_plan_b' },
+    { action: 'disable', confirm: true, plan: 'sp_plan_b' },
+    { action: 'disable', confirm: true, plan: 'sp_plan_c' },
+  ]);
 });

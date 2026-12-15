@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync } from 'node:fs';
 import { cp } from 'node:fs/promises';
 import { basename, isAbsolute, join, resolve, sep } from 'node:path';
@@ -527,30 +527,28 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
     let disabledChanged = false;
     const enabledBefore = new Set(ordered.filter((item) => !item.readError && !disabled.has(item.record.id)).map((item) => item.record.id));
+    // Converge all unique capability groups in global priority order (enabled > built-in > deterministic id)
+    // so multi-group winners disable competitors across every group they own regardless of install order.
     const claimedAtBoot = new Set<string>();
-    const disabledAtBoot = new Set<string>();
-    for (const [groupId, members] of uniqueByGroup) {
-      if (claimedAtBoot.has(groupId)) continue;
-      const eligible = members.filter((id) => !disabledAtBoot.has(id) && uniqueGroupsOf(manifestOf(id)).every((og) => !claimedAtBoot.has(og)));
-      if (!eligible.length) {
-        log('host', `能力组「${groupTitle(groupId)}」启动收敛：无不与已选组冲突的可用候选，保持冲突插件停用`);
-        continue;
-      }
-      const sorted = [...eligible].sort(compareGroupMember(enabledBefore));
-      const winner = sorted[0]!;
-      for (const og of uniqueGroupsOf(manifestOf(winner))) claimedAtBoot.add(og);
-      if (disabled.delete(winner)) {
-        disabledChanged = true;
-        log('host', `能力组「${groupTitle(groupId)}」启动收敛：自动启用 ${winner}`);
-      }
-      for (const other of members) {
-        if (other === winner) continue;
-        disabledAtBoot.add(other);
-        if (!disabled.has(other)) {
-          disabled.add(other);
+    const chosenAtBoot = new Set<string>();
+    const allUniquePlugins = [...new Set([...uniqueByGroup.values()].flat())].sort(compareGroupMember(enabledBefore));
+    for (const id of allUniquePlugins) {
+      const pluginGroups = uniqueGroupsOf(manifestOf(id));
+      if (pluginGroups.some((og) => claimedAtBoot.has(og))) continue;
+      chosenAtBoot.add(id);
+      for (const og of pluginGroups) claimedAtBoot.add(og);
+    }
+    for (const id of allUniquePlugins) {
+      const groupTitles = uniqueGroupsOf(manifestOf(id)).map(groupTitle).join('、');
+      if (chosenAtBoot.has(id)) {
+        if (disabled.delete(id)) {
           disabledChanged = true;
-          log('host', `能力组「${groupTitle(groupId)}」启动收敛：保留 ${winner}，停用 ${other}`);
+          log('host', `能力组「${groupTitles}」启动收敛：自动启用 ${id}`);
         }
+      } else if (!disabled.has(id)) {
+        disabled.add(id);
+        disabledChanged = true;
+        log('host', `能力组「${groupTitles}」启动收敛：与已选实现冲突，停用 ${id}`);
       }
     }
     if (disabledChanged) config().set('settings', 'plugins.disabled', [...disabled]);
@@ -588,7 +586,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   // Both start and ready failures release the same registrations. Each provider gets one attempt per boot.
   async function startStandbys(uniqueByGroup: ReadonlyMap<string, string[]>, disabled: Set<string>) {
     const activated = new Set<string>();
-    for (const [groupId, members] of uniqueByGroup) {
+    for (const groupId of [...uniqueByGroup.keys()].sort((a, b) => a.localeCompare(b))) {
+      const members = uniqueByGroup.get(groupId) ?? [];
       if (hasLiveImplementation(groupId)) continue;
       const failedWinners = members.filter((id) => !disabled.has(id));
       const candidates = members
@@ -756,9 +755,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
               for (const other of uniqueMembers(groupId)) {
                 if (other === id) continue;
                 if (runtimeState(other) === 'failed') {
-                  await disableOne(other).catch(() => {});
-                  nextDisabled.add(other);
-                  cleanedFailed.push(other);
+                  if (!nextDisabled.has(other)) {
+                    nextDisabled.add(other);
+                    cleanedFailed.push(other);
+                  }
                 } else if (!nextDisabled.has(other) && !isLiveInGroup(groupId, other)) {
                   nextDisabled.add(other);
                 }
@@ -920,6 +920,49 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     /** Exact unique-group handover obligations recorded before per-plugin deduplication: groupId -> expected live pluginId. */
     obligations: Map<string, string>;
   }
+  interface IssuedSwitchPlan {
+    name: string;
+    action: 'enable' | 'disable';
+    key: string;
+    used: boolean;
+  }
+  const pendingSwitchPlans = new Map<string, IssuedSwitchPlan>();
+  let switchPlanSeq = 0;
+
+  const installStamp = (id: string): string => {
+    const it = registered.get(id);
+    return it ? `${it.record.source.kind}:${it.record.installedAt}:${it.record.updatedAt}` : '';
+  };
+
+  function switchPlanKey(name: string, action: 'enable' | 'disable', plan: SwitchPlan): string {
+    const disable = plan.disable.map((e) => `${e.plugin}@${installStamp(e.plugin)}`).sort().join(',');
+    const enable = plan.enable.map((e) => `${e.plugin}@${installStamp(e.plugin)}`).sort().join(',');
+    const obligations = [...plan.obligations.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([g, owner]) => `${g}=${owner}@${installStamp(owner)}`)
+      .join(',');
+    return `${name}@${installStamp(name)}|${action}|off:${disable}|on:${enable}|own:${obligations}`;
+  }
+
+  function issueSwitchPlan(name: string, action: 'enable' | 'disable', plan: SwitchPlan): {
+    plan: string;
+    switchPlan: { disable: string[]; enable: string[]; obligations: Record<string, string> };
+  } {
+    const token = `sp_${++switchPlanSeq}_${randomBytes(6).toString('hex')}`;
+    pendingSwitchPlans.set(token, { name, action, key: switchPlanKey(name, action, plan), used: false });
+    if (pendingSwitchPlans.size > 128) {
+      const oldest = pendingSwitchPlans.keys().next().value;
+      if (oldest) pendingSwitchPlans.delete(oldest);
+    }
+    return {
+      plan: token,
+      switchPlan: {
+        disable: plan.disable.map((e) => e.plugin),
+        enable: plan.enable.map((e) => e.plugin),
+        obligations: Object.fromEntries(plan.obligations),
+      },
+    };
+  }
 
   function planSwitch(name: string, action: 'enable' | 'disable'): SwitchPlan {
     const plan: SwitchPlan = { disable: [], enable: [], obligations: new Map() };
@@ -1041,25 +1084,24 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       let chosen: string | undefined;
       for (const candidate of candidates) {
         try {
-          for (const og of uniqueGroupsOf(manifestOf(candidate))) {
-            for (const peer of uniqueMembers(og)) {
-              if (peer !== candidate && !exclude.has(peer) && runtimeState(peer) === 'failed') {
-                await disableOne(peer).catch(() => {});
-                if (!disabledNow.has(peer)) {
+          await enableOne(candidate);
+          if (satisfiesUniqueGroups(candidate, [groupId])) {
+            disabledNow.delete(candidate);
+            // Exclude non-live/failed peers from next boot without overwriting their runtime `failed` state and error reason.
+            for (const og of uniqueGroupsOf(manifestOf(candidate))) {
+              for (const peer of uniqueMembers(og)) {
+                if (peer !== candidate && !exclude.has(peer) && !disabledNow.has(peer) && !isLiveInGroup(og, peer)) {
                   disabledNow.add(peer);
                   disabledList.push(peer);
                 }
               }
             }
-          }
-          await enableOne(candidate);
-          if (satisfiesUniqueGroups(candidate, [groupId])) {
-            disabledNow.delete(candidate);
             activated.push(candidate);
             chosen = candidate;
             break;
           }
           // If the candidate changed on disk while stopped and started without registering the required group, stop it before trying the next candidate.
+          // If it failed to start, preserve its `failed` state and error text so subsequent selection ranks healthy candidates ahead of it.
           if (isStarted(candidate)) await disableOne(candidate).catch(() => {});
         } catch (error) {
           log('host', `恢复能力组「${groupTitle(groupId)}」替补 ${candidate} 失败`, errorText(error));
@@ -1075,10 +1117,19 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     return { activated, disabled: disabledList, uncovered };
   }
 
-  async function switchPlugin(name: string, action: 'enable' | 'disable', confirm = false) {
+  async function switchPlugin(name: string, action: 'enable' | 'disable', confirm = false, expectedPlan?: string) {
     const plan = planSwitch(name, action);
-    if ((plan.disable.length || plan.enable.length) && !confirm) {
-      throw new HttpError(409, switchNotice(name, action, plan));
+    const hasEffects = plan.disable.length > 0 || plan.enable.length > 0;
+    if (expectedPlan !== undefined) {
+      const issued = pendingSwitchPlans.get(expectedPlan);
+      const currentKey = switchPlanKey(name, action, plan);
+      if (!confirm || !issued || issued.used || issued.name !== name || issued.action !== action || issued.key !== currentKey) {
+        const message = hasEffects ? switchNotice(name, action, plan) : '受影响的插件组合已变化，请重新确认';
+        throw new HttpError(409, message, undefined, undefined, issueSwitchPlan(name, action, plan));
+      }
+      issued.used = true;
+    } else if (hasEffects && !confirm) {
+      throw new HttpError(409, switchNotice(name, action, plan), undefined, undefined, issueSwitchPlan(name, action, plan));
     }
     const overrides = new Set(off());
     const beforeStates = new Map(runtime.list().map((info) => [info.name, info.state]));
@@ -1136,12 +1187,11 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         await disableOne(effect.plugin);
         disabledTargets.push(effect.plugin);
       }
-      // Clean up stale failed peers in the same unique groups before enabling `name`.
+      // Record stale failed peers in the same unique groups in plugins.disabled without erasing their failed state/reason.
       for (const groupId of uniqueGroupsOf(manifestOf(name))) {
         for (const peer of uniqueMembers(groupId)) {
           if (peer === name || disabledTargets.includes(peer)) continue;
           if (runtimeState(peer) === 'failed') {
-            await disableOne(peer).catch(() => {});
             disabledTargets.push(peer);
           }
         }
@@ -1183,7 +1233,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         enabledTargets.push(...activatedReplacements);
       } catch (error) {
         if (disabledTargets.length || enableEffects.length) {
-          await disableOne(name).catch(() => {});
+          if (isStarted(name)) await disableOne(name).catch(() => {});
           for (const id of activatedReplacements) await disableOne(id).catch(() => {});
           for (const effect of plan.disable) await enableOne(effect.plugin).catch(() => {});
         }
@@ -1390,6 +1440,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
             const other = registered.get(e.plugin);
             return `on:${e.plugin}:${other ? `${installation(other)}:${contentDigest(other.dir)}` : ''}`;
           }),
+          ...[...plan.obligations.entries()]
+            .sort(([a], [b]) => a.localeCompare(b))
+            .map(([g, owner]) => `own:${g}=${owner}`),
         ];
         // Enabling loads code from a directory that can change under the loader: bound to what was shown, but asked every
         // time until the loader can take a checked snapshot of the package.
@@ -1478,8 +1531,13 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         },
       }));
       ctx.effect(entry.op({
-        name: 'host.plugin_switch', about: '停用或启用一个插件：立刻生效，下次启动也照这样。启用时重新读它自己的代码。涉及 unique 能力组联动停用或回退时，未传 confirm: true 返回 409 提示受影响插件。核心的停不了。',
-        input: object({ name: { type: 'string' }, action: { type: 'string', enum: ['enable', 'disable'] }, confirm: booleanValue }, ['name', 'action']),
+        name: 'host.plugin_switch', about: '停用或启用一个插件：立刻生效，下次启动也照这样。启用时重新读它自己的代码。涉及 unique 能力组联动停用或回退时，未传 confirm: true 返回 409 提示受影响插件并附带计划令牌 plan；传 plan 二次确认时在变更队列内核对启停对象与各组接手者，计划变化或令牌已消费时保持原组合并返回新的 409。核心的停不了。',
+        input: object({
+          name: { type: 'string' },
+          action: { type: 'string', enum: ['enable', 'disable'] },
+          confirm: booleanValue,
+          plan: stringValue,
+        }, ['name', 'action']),
         http: ['POST', '/api/plugins/:name/switch'], agent: 'approve',
         validate: ({ name, action }) => { planSwitch(name, action); },
         // The same package doing the same thing; enabling also reads its code again, so the code is part of it.
@@ -1496,9 +1554,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
               : notice ? { risk: notice } : {}),
           };
         },
-        run: ({ name, action, confirm = false }, caller) => changePlugin(() => {
+        run: ({ name, action, confirm = false, plan }, caller) => changePlugin(() => {
           heldTo(caller, switchGrant(name, action));
-          return switchPlugin(name, action, Boolean(confirm || caller.approved));
+          return switchPlugin(name, action, Boolean(confirm || caller.approved), plan);
         }),
       }));
       ctx.effect(entry.op({

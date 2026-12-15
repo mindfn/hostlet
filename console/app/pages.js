@@ -6130,27 +6130,43 @@ A.hlPluginToggle = function (d, el) {
   const p = HLP.plugins.find(function (x) { return x.name === d.name; });
   if (!p || p.core || p.foundation) return;
   const off = p.state === 'stopped';
-  const send = function (confirm) {
-    return hlFetch('POST', hlPluginPath(p.name) + '/switch', confirm ? { action: off ? 'enable' : 'disable', confirm: true } : { action: off ? 'enable' : 'disable' });
+  const send = function (confirm, plan) {
+    const body = { action: off ? 'enable' : 'disable' };
+    if (confirm) body.confirm = true;
+    if (plan) body.plan = plan;
+    return hlFetch('POST', hlPluginPath(p.name) + '/switch', body);
   };
   const restore = function () { if (el) el.setAttribute('aria-checked', off ? 'false' : 'true'); };
+  const askSwitch = function (error) {
+    const plan = error.data && error.data.plan;
+    dialog({
+      title: tc(off ? 'hl.ext.enablePluginTitle' : 'hl.ext.disablePluginTitle', p.title || p.name),
+      text: h(error.message),
+      ok: tc('hl.common.continue'),
+      danger: false,
+      on: function () {
+        return send(true, plan).catch(function (err) {
+          restore();
+          if (err.status === 409) {
+            askSwitch(err);
+            return;
+          }
+          throw err;
+        });
+      },
+    });
+  };
   const run = function () {
     return send(false).catch(function (error) {
       restore();
       if (error.status !== 409) throw error;
-      dialog({
-        title: tc(off ? 'hl.ext.enablePluginTitle' : 'hl.ext.disablePluginTitle', p.title || p.name),
-        text: h(error.message),
-        ok: tc('hl.common.continue'),
-        danger: false,
-        on: function () { return hlSave(send(true)); },
-      });
+      askSwitch(error);
     });
   };
   /* The switch flips itself when pressed; while the question is open nothing has changed yet, so it is put back until the answer is yes. */
   if (!off && p.caution) {
     restore();
-    dialog({ title: tc('hl.ext.disablePluginTitle', p.title || p.name), text: p.caution, ok: tc('hl.common.close'), on: function () { return hlSave(run()); } });
+    dialog({ title: tc('hl.ext.disablePluginTitle', p.title || p.name), text: p.caution, ok: tc('hl.common.close'), on: function () { return run(); } });
   } else {
     run().catch(hlFail);
   }

@@ -2915,7 +2915,9 @@ test('unique capability group enforces conflict confirmation, automatic registra
   assert.equal(brokenSwitch.status, 400);
   assert.match((await brokenSwitch.json() as { error: string }).error, /boom from fake-mem-broken/);
   assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'started');
-  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-broken`)).json() as { state: string }).state, 'stopped');
+  const brokenDetail = await (await fetch(`${url}/api/plugins/fake-mem-broken`)).json() as { state: string; error?: string };
+  assert.equal(brokenDetail.state, 'failed');
+  assert.match(brokenDetail.error ?? '', /boom from fake-mem-broken/);
 
   // Member approval flow surfaces the displaced plugin on the card and executes directly once approved.
   const entry = t.host.runtime.get('entry');
@@ -3429,5 +3431,94 @@ test('unique capability group preserves live registrations across dual-group swi
       assert.deepEqual(providers(t, 'memory'), ['cap-ov-a']);
       assert.deepEqual(providers(t, 'permission-prompt'), ['cap-ov-a']);
     }
+  }
+
+  // 10. Server-issued plan tokens prevent stale confirmations from silently executing a different switch plan.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-tok-a-'), 'cap-tok-a', { implements: ['memory'] })))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-tok-b-'), 'cap-tok-b', { implements: ['memory'], failStart: true })))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-tok-c-'), 'cap-tok-c', { implements: ['memory'] })))).status, 200);
+
+    const preview1 = await fetch(`${url}/api/plugins/cap-tok-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
+    });
+    assert.equal(preview1.status, 409);
+    const p1 = await preview1.json() as { error: string; plan?: string };
+    assert.match(p1.error, /cap-tok-b/);
+    assert.ok(p1.plan);
+
+    // First confirm fails on B -> rolls back to A and consumes p1.plan.
+    const fail1 = await fetch(`${url}/api/plugins/cap-tok-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true, plan: p1.plan }),
+    });
+    assert.equal(fail1.status, 400);
+    assert.deepEqual(providers(t, 'memory'), ['cap-tok-a']);
+
+    // Reusing the same stale plan token MUST NOT silently promote C; it returns 409 naming C with a fresh token.
+    const retryStale = await fetch(`${url}/api/plugins/cap-tok-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true, plan: p1.plan }),
+    });
+    assert.equal(retryStale.status, 409);
+    const p2 = await retryStale.json() as { error: string; plan?: string };
+    assert.match(p2.error, /cap-tok-c/);
+    assert.ok(p2.plan && p2.plan !== p1.plan);
+    assert.deepEqual(providers(t, 'memory'), ['cap-tok-a']);
+
+    // Confirming with the fresh plan token succeeds and switches to C.
+    const ok2 = await fetch(`${url}/api/plugins/cap-tok-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true, plan: p2.plan }),
+    });
+    assert.equal(ok2.status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-tok-c']);
+  }
+
+  // 11. Auto-recovery preserves failed standby state & error text so healthy D outranks failed B on next switch.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-fb-a-'), 'cap-fb-a', { implements: ['memory'] })))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-fb-b-'), 'cap-fb-b', { implements: ['memory'], failStart: true })))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-fb-c-'), 'cap-fb-c', { implements: ['memory'] })))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-fb-d-'), 'cap-fb-d', { implements: ['memory'] })))).status, 200);
+
+    assert.equal((await fetch(`${url}/api/plugins/cap-fb-a`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-fb-c']);
+    const failedB = t.host.runtime.list().find((p) => p.name === 'cap-fb-b');
+    assert.equal(failedB?.state, 'failed');
+    assert.match(failedB?.error ?? '', /boom from cap-fb-b/);
+
+    const nextDisable = await fetch(`${url}/api/plugins/cap-fb-c/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
+    });
+    assert.equal(nextDisable.status, 409);
+    assert.match((await nextDisable.json() as { error: string }).error, /cap-fb-d/);
+  }
+
+  // 12. Dual-group startup convergence disables competitors across every owned group regardless of install order.
+  for (const order of [['cap-boot-a', 'cap-boot-b'], ['cap-boot-b', 'cap-boot-a']] as const) {
+    const t = await testHost();
+    const url = t.host.url;
+    for (const id of order) {
+      const groups = id === 'cap-boot-a' ? ['memory', 'permission-prompt'] : ['memory'];
+      assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory(`${id}-`), id, { implements: groups })))).status, 200);
+    }
+    assert.equal((await fetch(`${url}/api/plugins/cap-boot-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'enable', confirm: true }),
+    })).status, 200);
+    await t.close(true);
+    writeFileSync(join(t.home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['cards'] }));
+    const rebooted = await testHost(t.home);
+    ctx.after(() => rebooted.close());
+    assert.deepEqual(providers(rebooted, 'memory'), ['cap-boot-a']);
+    assert.deepEqual(providers(rebooted, 'permission-prompt'), ['cap-boot-a']);
+    const states = Object.fromEntries(rebooted.host.runtime.list()
+      .filter((p) => ['cards', 'cap-boot-a', 'cap-boot-b'].includes(p.name))
+      .map((p) => [p.name, p.state]));
+    assert.deepEqual(states, { 'cap-boot-a': 'started', 'cap-boot-b': 'stopped', cards: 'stopped' });
+    assert.ok(rebooted.config.get<string[]>('settings', 'plugins.disabled').includes('cap-boot-b'));
   }
 });

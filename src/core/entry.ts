@@ -32,11 +32,13 @@ export class HttpError extends Error {
   readonly status: number;
   readonly detail?: TopicErrorDetail;
   readonly i18n?: LText;
-  constructor(status: number, message: string, detail?: TopicErrorDetail, i18n?: LText) {
+  readonly data?: Record<string, unknown>;
+  constructor(status: number, message: string, detail?: TopicErrorDetail, i18n?: LText, data?: Record<string, unknown>) {
     super(message);
     this.status = status;
     this.detail = detail;
     this.i18n = i18n;
+    this.data = data;
   }
 }
 
@@ -490,7 +492,7 @@ export function entryPlugin(home: Home): Plugin {
             const status = error instanceof HttpError ? error.status : 500;
             if (status === 500) log('entry', `${raw.method} ${url.pathname} failed`, error);
             if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
-            const payload: Record<string, unknown> = { error: errorText(error) };
+            const payload: Record<string, unknown> = { ...(error instanceof HttpError && error.data ? error.data : {}), error: errorText(error) };
             if (error instanceof HttpError && error.i18n) payload.i18n = error.i18n;
             res.end(JSON.stringify(payload));
           } finally {
@@ -869,7 +871,7 @@ export function entryPlugin(home: Home): Plugin {
               const status = error instanceof HttpError ? error.status : 500;
               const message = `${errorText(error)}\n${await op.errorSuffix(error)}`;
               throw new HttpError(status, message, error instanceof HttpError ? error.detail : undefined,
-                error instanceof HttpError ? error.i18n : undefined);
+                error instanceof HttpError ? error.i18n : undefined, error instanceof HttpError ? error.data : undefined);
             }
             throw said(error) ? new HttpError(400, error.message) : error;
           }
