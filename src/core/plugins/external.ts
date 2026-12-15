@@ -546,8 +546,9 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         const item = registered.get(candidate);
         if (!item) continue;
         try {
+          // Failed activations already rolled back. Keep the cause visible to plugins.settled.
           for (const broken of failedWinners) {
-            if (runtime.list().some((info) => info.name === broken)) await runtime.disable(broken);
+            if (runtime.list().some((info) => info.name === broken && info.state === 'started')) await runtime.disable(broken);
           }
           if (runtime.list().some((info) => info.name === candidate)) await runtime.enable(candidate);
           else await loadPackage(item, { pkg: item.package, stopped: false, boot: true });
@@ -558,7 +559,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
             log('host', `能力组「${groupTitle(groupId)}」首选实现启动失败，已按优先级回退至 ${candidate}`);
             break;
           }
-          if (runtime.list().some((info) => info.name === candidate)) await runtime.disable(candidate);
+          if (runtime.list().some((info) => info.name === candidate && info.state === 'started')) await runtime.disable(candidate);
         } catch (error) {
           log('host', `能力组「${groupTitle(groupId)}」替补 ${candidate} 启动失败`, errorText(error));
         }

@@ -3017,8 +3017,14 @@ test('unique capability group enforces priority (enabled > built-in > other), un
   writeFileSync(join(homeDir, 'plugins', 'mem-ext-a', 'index.mjs'), 'export default { name: "mem-ext-a", start() { throw new Error("boot boom"); } };\n');
   writeFileSync(join(homeDir, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['mem-builtin'] }));
   host = await boot();
-  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped' });
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'failed' });
   assert.deepEqual(host.runtime.get('config').get<string[]>('settings', 'plugins.disabled'), ['mem-ext-a']);
+  assert.equal(host.runtime.list().find((p) => p.name === 'mem-ext-a')?.error, 'boot boom');
+
+  // This boot reports the failure. The persisted fallback keeps A off at the next boot.
+  await host.stop();
+  host = await boot();
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped' });
 });
 
 test('multiple capability group allows concurrent implementations without conflict prompts or forced fallback', async (ctx) => {

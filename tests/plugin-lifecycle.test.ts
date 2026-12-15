@@ -147,6 +147,27 @@ test('an asynchronous service binding cannot leak into a replacement provider', 
   assert.deepEqual(seen, [-1, 2, -2]);
 });
 
+test('falling back to a working implementation preserves the failed boot record and its notice', async (t) => {
+  const home = testDirectory('boot-fallback-');
+  const installed = ['test-a', 'test-b'].map((id) => {
+    const path = join(home, 'plugins', id);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'plugin.yaml'), 'pluginId: ' + id + '\nimplements: [memory]\n');
+    const body = id === 'test-a' ? "throw new Error('primary failed')" : "ctx.implement('memory', {})";
+    writeFileSync(join(path, 'index.mjs'), 'export default {name: ' + JSON.stringify(id) + ', start(ctx) {' + body + '}};');
+    return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
+  });
+  writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed }));
+  const h = await testHost(home);
+  t.after(() => h.close());
+  const { runtime } = h.host;
+  assert.equal(runtime.implementation('memory')?.plugin, 'test-b');
+  assert.equal(runtime.list().find((p) => p.name === 'test-a')?.state, 'failed');
+  const notices = runtime.get('notices').list().filter((n) => n.key === 'plugin.failed:test-a');
+  assert.equal(notices.length, 1);
+  assert.match(notices[0]!.text, /primary failed/);
+});
+
 test('restart migration preflights all files, preserves ops settings and consumes each source once', () => {
   const home = testDirectory('ops-migration-');
   const from = join(home, 'plugins', 'restart'), to = join(home, 'plugins', 'ops');
