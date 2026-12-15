@@ -40,6 +40,8 @@ export interface PluginManifest {
   name?: string;
   /** Keep this core capability out of the console's default plugin list and its enable/disable controls. */
   foundation?: boolean;
+  /** Capability group IDs implemented by this plugin (declared in CAPABILITY_GROUPS). */
+  implements?: string[];
   /** Offer a switch per topic. Built-in packages default to false, external packages to true. Object form also sets its default and short discovery labels. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   /** Image path inside the package. Used for member identities without their own image. */

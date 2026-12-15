@@ -12,6 +12,7 @@ import { pluginPackages } from '../src/core/plugins/external.ts';
 import type { Adapter } from '../src/core/types.ts';
 import { echoAdapter } from './fixtures/echo-adapter.ts';
 import { readPluginPackage } from '../src/core/plugins/plugin-manifest.ts';
+import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../src/sdk/capability-groups.ts';
 import { topicOwnership } from '../src/core/topics.ts';
 import { Runtime, type Events, type Plugin } from '../src/runtime/runtime.ts';
 import { assertPrivateFile } from './file-permissions.ts';
@@ -2708,4 +2709,357 @@ test('plugin icons unify manifest, topicViews, member avatars, and HTTP icon ser
   assert.ok(inherited?.avatarPath, 'member omitting icon should inherit plugin image icon as avatarPath');
   assert.equal(overridden?.icon, 'bell', 'member explicitly setting icon should override plugin image icon');
   assert.equal(overridden?.avatarPath, undefined, 'member explicitly setting icon should not inherit plugin avatarPath');
+});
+
+function makeCapabilityPackage(
+  dir: string,
+  id: string,
+  opts: {
+    name?: string;
+    implements?: string[];
+    failStart?: boolean;
+    withArtifacts?: boolean;
+  } = {},
+): string {
+  mkdirSync(dir, { recursive: true });
+  const lines = [
+    `pluginId: ${id}`,
+    `name: ${opts.name ?? id}`,
+  ];
+  if (opts.implements) lines.push(`implements: [${opts.implements.join(', ')}]`);
+  if (opts.withArtifacts) {
+    lines.push('console: console/');
+    mkdirSync(join(dir, 'console'), { recursive: true });
+    writeFileSync(join(dir, 'console', 'pdl.json'), JSON.stringify({
+      topicViews: [{ id: `${id}-tab`, view: `${id}.main`, title: `${opts.name ?? id} Tab`, places: ['panel'] }],
+      views: { [`${id}.main`]: { blocks: [{ type: 'empty', text: id }] } },
+    }));
+    mkdirSync(join(dir, 'skills', `${id}-skill`), { recursive: true });
+    writeFileSync(join(dir, 'skills', `${id}-skill`, 'SKILL.md'), `---\nname: ${id}-skill\ndescription: Skill from ${id}\n---\nBody for ${id}\n`);
+  }
+  writeFileSync(join(dir, 'plugin.yaml'), `${lines.join('\n')}\n`);
+  const opName = `${id.replace(/-/g, '_')}.ping`;
+  const toolName = `${id.replace(/-/g, '_')}_ping`;
+  if (opts.failStart) {
+    writeFileSync(join(dir, 'index.mjs'), `export default { name: ${JSON.stringify(id)}, start() { throw new Error('boom from ${id}'); } };\n`);
+  } else if (opts.withArtifacts) {
+    writeFileSync(join(dir, 'index.mjs'), `import { join } from 'node:path';
+export default function (_home, ext) {
+  return {
+    name: ${JSON.stringify(id)},
+    needs: ['entry'],
+    start(ctx) {
+      ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
+      ctx.effect(ctx.get('entry').op({
+        name: ${JSON.stringify(opName)},
+        about: 'Ping from ${id}',
+        http: ['GET', '/api/plugins/${id}/ping'],
+        agent: true,
+        tool: { server: 'hostlet', name: ${JSON.stringify(toolName)}, plugin: ${JSON.stringify(id)} },
+        run: () => ({ ok: true, id: ${JSON.stringify(id)} }),
+      }));
+    },
+  };
+}
+`);
+  } else {
+    writeFileSync(join(dir, 'index.mjs'), `export default { name: ${JSON.stringify(id)}, start() {} };\n`);
+  }
+  return dir;
+}
+
+test('plugin.yaml validates capability group implements declarations', () => {
+  assert.equal(CAPABILITY_GROUPS.memory.cardinality, 'unique');
+  assert.equal(capabilityGroup('memory'), CAPABILITY_GROUPS.memory);
+  assert.equal(capabilityGroup('unknown-group'), undefined);
+
+  const dir = testDirectory('cap-manifest-');
+  writeFileSync(join(dir, 'index.mjs'), 'export default { name: "cap-demo", start() {} };\n');
+
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: [memory]\n');
+  assert.deepEqual(readPluginPackage(dir).manifest?.implements, ['memory']);
+
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: [unknown]\n');
+  assert.throws(() => readPluginPackage(dir), /未声明的能力组/);
+
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: [memory, memory]\n');
+  assert.throws(() => readPluginPackage(dir), /重复声明了能力组/);
+
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: memory\n');
+  assert.throws(() => readPluginPackage(dir), /plugin\.yaml/);
+
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nfoundation: true\nimplements: [memory]\n');
+  assert.throws(() => readPluginPackage(dir), /不能设为 foundation/);
+
+  const customGroups: Record<string, CapabilityGroup> = {
+    multi: { id: 'multi', cardinality: 'multiple', title: '多实现组' },
+  };
+  writeFileSync(join(dir, 'plugin.yaml'), 'pluginId: cap-demo\nimplements: [multi]\n');
+  assert.deepEqual(readPluginPackage(dir, customGroups).manifest?.implements, ['multi']);
+});
+
+test('unique capability group enforces conflict confirmation, automatic registration/withdrawal of skills, MCP, ops and PDL, rollback on failure, and approval integration', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const url = t.host.url;
+  const topic = t.topics.create({ title: 'Capability group checks' });
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+
+  const pkgA = makeCapabilityPackage(testDirectory('fake-mem-a-'), 'fake-mem-a', {
+    name: 'Fake Mem A', implements: ['memory'], withArtifacts: true,
+  });
+  const pkgB = makeCapabilityPackage(testDirectory('fake-mem-b-'), 'fake-mem-b', {
+    name: 'Fake Mem B', implements: ['memory'], withArtifacts: true,
+  });
+  const pkgBroken = makeCapabilityPackage(testDirectory('fake-mem-broken-'), 'fake-mem-broken', {
+    name: 'Fake Mem Broken', implements: ['memory'], failStart: true,
+  });
+
+  // Installing the first implementation in an empty unique group starts it immediately.
+  const resA = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA));
+  assert.equal(resA.status, 200);
+  const detailA = await resA.json() as { state: string; implements?: string[] };
+  assert.equal(detailA.state, 'started');
+  assert.deepEqual(detailA.implements, ['memory']);
+
+  const readSurface = async () => {
+    const [pdlRes, skillsRes, opsRes, pingA, pingB] = await Promise.all([
+      fetch(`${url}/api/console/pdl`).then((r) => r.json() as Promise<Record<string, unknown>>),
+      fetch(`${url}/api/skills?topicId=${encodeURIComponent(topic.id)}`).then((r) => r.json() as Promise<{ skills: { name: string }[] }>),
+      fetch(`${url}/api/openapi.json`).then((r) => r.json() as Promise<{ paths: Record<string, unknown> }>),
+      fetch(`${url}/api/plugins/fake-mem-a/ping`),
+      fetch(`${url}/api/plugins/fake-mem-b/ping`),
+    ]);
+    const toolNames = t.host.runtime.get('entry').ops().ops
+      .filter((op) => op.tool?.name)
+      .map((op) => op.tool!.name);
+    return {
+      pdl: Object.keys(pdlRes),
+      skills: skillsRes.skills.map((s) => s.name),
+      paths: Object.keys(opsRes.paths),
+      tools: toolNames,
+      pingA: pingA.status,
+      pingB: pingB.status,
+    };
+  };
+
+  let surface = await readSurface();
+  assert.ok(surface.pdl.includes('fake-mem-a'));
+  assert.ok(surface.skills.includes('fake-mem-a-skill'));
+  assert.ok(surface.tools.includes('fake_mem_a_ping'));
+  assert.equal(surface.pingA, 200);
+
+  // Disabling the sole implementation of a unique group is refused (400) even with confirm: true.
+  const onlyDisable = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable', confirm: true }),
+  });
+  assert.equal(onlyDisable.status, 400);
+  assert.match((await onlyDisable.json() as { error: string }).error, /唯一可用的实现/);
+
+  // Member requesting disable of the sole implementation is rejected before sending an approval card.
+  await assert.rejects(
+    t.host.runtime.get('entry').invoke('host.plugin_switch', { name: 'fake-mem-a', action: 'disable' }, {
+      member: ann, topicId: topic.id, why: 'Try disabling sole memory impl',
+    }),
+    /唯一可用的实现/,
+  );
+
+  // Installing a second implementation of the same unique group keeps it stopped without silently displacing A.
+  const resB = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB));
+  assert.equal(resB.status, 200);
+  const detailB = await resB.json() as { state: string; implements?: string[] };
+  assert.equal(detailB.state, 'stopped');
+  assert.deepEqual(detailB.implements, ['memory']);
+  assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('fake-mem-b'));
+
+  // Enabling B without confirm returns 409 naming the active A and leaves both plugins untouched.
+  const conflictRes = await fetch(`${url}/api/plugins/fake-mem-b/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable' }),
+  });
+  assert.equal(conflictRes.status, 409);
+  assert.match((await conflictRes.json() as { error: string }).error, /Fake Mem B.*Fake Mem A/);
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-a`)).json() as { state: string }).state, 'started');
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'stopped');
+
+  // Confirming enable switches B on and A off; skills, MCP tools, ops and PDL automatically swap.
+  const enableB = await fetch(`${url}/api/plugins/fake-mem-b/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable', confirm: true }),
+  });
+  assert.equal(enableB.status, 200);
+  surface = await readSurface();
+  assert.ok(!surface.pdl.includes('fake-mem-a'));
+  assert.ok(surface.pdl.includes('fake-mem-b'));
+  assert.ok(!surface.skills.includes('fake-mem-a-skill'));
+  assert.ok(surface.skills.includes('fake-mem-b-skill'));
+  assert.ok(!surface.tools.includes('fake_mem_a_ping'));
+  assert.ok(surface.tools.includes('fake_mem_b_ping'));
+  assert.equal(surface.pingA, 404);
+  assert.equal(surface.pingB, 200);
+
+  // Switching to a broken implementation rolls back to the previously active B.
+  assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgBroken))).status, 200);
+  const brokenSwitch = await fetch(`${url}/api/plugins/fake-mem-broken/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable', confirm: true }),
+  });
+  assert.equal(brokenSwitch.status, 400);
+  assert.match((await brokenSwitch.json() as { error: string }).error, /boom from fake-mem-broken/);
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'started');
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-broken`)).json() as { state: string }).state, 'stopped');
+
+  // Member approval flow surfaces the displaced plugin on the card and executes directly once approved.
+  const entry = t.host.runtime.get('entry');
+  const op = entry.ops().ops.find((item) => item.name === 'host.plugin_switch')!;
+  const summary = op.approval!({ name: 'fake-mem-a', action: 'enable' }, {}, { member: ann, topicId: topic.id });
+  assert.match(summary.risk ?? '', /Fake Mem B/);
+  assert.match(summary.impact ?? '', /Fake Mem B/);
+  const grant = op.grant!({ name: 'fake-mem-a', action: 'enable' });
+  assert.equal(grant?.once, true);
+  await entry.invoke('host.plugin_switch', { name: 'fake-mem-a', action: 'enable' }, {
+    member: ann, topicId: topic.id, approved: 'owner', grant: grant!.key,
+  });
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-a`)).json() as { state: string }).state, 'started');
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'stopped');
+
+  // Disabling A when B is available returns 409 naming B as the fallback; confirming performs the fallback.
+  const disableA = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable' }),
+  });
+  assert.equal(disableA.status, 409);
+  assert.match((await disableA.json() as { error: string }).error, /自动启用「Fake Mem B」/);
+  const disableAConfirm = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable', confirm: true }),
+  });
+  assert.equal(disableAConfirm.status, 200);
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-a`)).json() as { state: string }).state, 'stopped');
+  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'started');
+});
+
+test('unique capability group enforces priority (enabled > built-in > other), uninstall fallback, and startup convergence', async (ctx) => {
+  const builtinRoot = testDirectory('cap-builtins-');
+  makeCapabilityPackage(join(builtinRoot, 'mem-builtin'), 'mem-builtin', { name: 'Built-in Mem', implements: ['memory'] });
+  writeFileSync(join(builtinRoot, 'builtin.json'), JSON.stringify({
+    installed: [{
+      id: 'mem-builtin', version: '1.0.0', source: { kind: 'builtin', path: 'mem-builtin' }, installedAt: 0, updatedAt: 0,
+    }],
+  }));
+
+  const extASrc = makeCapabilityPackage(testDirectory('mem-ext-a-'), 'mem-ext-a', { name: 'Ext Mem A', implements: ['memory'] });
+  const extBSrc = makeCapabilityPackage(testDirectory('mem-ext-b-'), 'mem-ext-b', { name: 'Ext Mem B', implements: ['memory'] });
+
+  const homeDir = testDirectory('cap-priority-home-');
+  const boot = async (groups?: Record<string, CapabilityGroup>) => {
+    const home = openHome(['--home', homeDir]);
+    const runtime = new Runtime();
+    const packages = pluginPackages(home, runtime, groups);
+    for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
+    const problems = await packages.load([], builtinRoot);
+    await runtime.finishStart();
+    return { home, runtime, problems, url: runtime.get('entry').url, stop: () => runtime.shutdown(true) };
+  };
+
+  let host = await boot();
+  ctx.after(async () => { await host.stop().catch(() => {}); });
+  const states = () => Object.fromEntries(host.runtime.list().filter((p) => p.name.startsWith('mem-')).map((p) => [p.name, p.state]));
+  assert.deepEqual(states(), { 'mem-builtin': 'started' });
+
+  // Install two external implementations: both start stopped while built-in stays active.
+  assert.equal((await fetch(`${host.url}/api/plugins/install`, directoryInstall(extASrc))).status, 200);
+  assert.equal((await fetch(`${host.url}/api/plugins/install`, directoryInstall(extBSrc))).status, 200);
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped', 'mem-ext-b': 'stopped' });
+
+  // Switch to external B, then ask to disable B: prompt must choose built-in over external A (built-in > other).
+  assert.equal((await fetch(`${host.url}/api/plugins/mem-ext-b/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable', confirm: true }),
+  })).status, 200);
+  assert.deepEqual(states(), { 'mem-builtin': 'stopped', 'mem-ext-a': 'stopped', 'mem-ext-b': 'started' });
+
+  const disableB = await fetch(`${host.url}/api/plugins/mem-ext-b/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable' }),
+  });
+  assert.equal(disableB.status, 409);
+  assert.match((await disableB.json() as { error: string }).error, /自动启用「Built-in Mem」/);
+
+  // Uninstalling the active external B falls back automatically to built-in (built-in > other).
+  const uninstallB = await fetch(`${host.url}/api/plugins/mem-ext-b`, { method: 'DELETE' });
+  assert.equal(uninstallB.status, 200);
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped' });
+
+  // Startup convergence A: both built-in and external A enabled in settings.json -> converges to built-in.
+  await host.stop();
+  writeFileSync(join(homeDir, 'settings.json'), JSON.stringify({ 'plugins.disabled': [] }));
+  host = await boot();
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped' });
+  assert.ok(host.runtime.get('config').get<string[]>('settings', 'plugins.disabled').includes('mem-ext-a'));
+
+  // Startup convergence B: only external A enabled -> respects enabled > built-in.
+  await host.stop();
+  writeFileSync(join(homeDir, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['mem-builtin'] }));
+  host = await boot();
+  assert.deepEqual(states(), { 'mem-builtin': 'stopped', 'mem-ext-a': 'started' });
+
+  // Startup convergence C: all disabled -> automatically activates built-in (built-in > other).
+  await host.stop();
+  writeFileSync(join(homeDir, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['mem-builtin', 'mem-ext-a'] }));
+  host = await boot();
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped' });
+  assert.deepEqual(host.runtime.get('config').get<string[]>('settings', 'plugins.disabled'), ['mem-ext-a']);
+
+  // Startup convergence D: selected winner fails to start -> falls back to next candidate in priority order.
+  await host.stop();
+  writeFileSync(join(homeDir, 'plugins', 'mem-ext-a', 'index.mjs'), 'export default { name: "mem-ext-a", start() { throw new Error("boot boom"); } };\n');
+  writeFileSync(join(homeDir, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['mem-builtin'] }));
+  host = await boot();
+  assert.deepEqual(states(), { 'mem-builtin': 'started', 'mem-ext-a': 'stopped' });
+  assert.deepEqual(host.runtime.get('config').get<string[]>('settings', 'plugins.disabled'), ['mem-ext-a']);
+});
+
+test('multiple capability group allows concurrent implementations without conflict prompts or forced fallback', async (ctx) => {
+  const customGroups: Record<string, CapabilityGroup> = {
+    connectors: { id: 'connectors', cardinality: 'multiple', title: '连接器' },
+  };
+  const builtinRoot = testDirectory('multi-builtins-');
+  writeFileSync(join(builtinRoot, 'builtin.json'), JSON.stringify({ installed: [] }));
+  const srcA = makeCapabilityPackage(testDirectory('multi-a-'), 'multi-a', { name: 'Multi A', implements: ['connectors'] });
+  const srcB = makeCapabilityPackage(testDirectory('multi-b-'), 'multi-b', { name: 'Multi B', implements: ['connectors'] });
+
+  const homeDir = testDirectory('multi-home-');
+  const boot = async () => {
+    const home = openHome(['--home', homeDir]);
+    const runtime = new Runtime();
+    const packages = pluginPackages(home, runtime, customGroups);
+    for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
+    await packages.load([], builtinRoot);
+    await runtime.finishStart();
+    return { runtime, url: runtime.get('entry').url, stop: () => runtime.shutdown(true) };
+  };
+
+  let host = await boot();
+  ctx.after(async () => { await host.stop().catch(() => {}); });
+  const states = () => Object.fromEntries(host.runtime.list().filter((p) => p.name.startsWith('multi-')).map((p) => [p.name, p.state]));
+
+  assert.equal((await fetch(`${host.url}/api/plugins/install`, directoryInstall(srcA))).status, 200);
+  assert.equal((await fetch(`${host.url}/api/plugins/install`, directoryInstall(srcB))).status, 200);
+  assert.deepEqual(states(), { 'multi-a': 'started', 'multi-b': 'started' });
+
+  // Disabling one or both succeeds directly with 200 (no 409 conflict and no forced fallback).
+  assert.equal((await fetch(`${host.url}/api/plugins/multi-a/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
+  })).status, 200);
+  assert.equal((await fetch(`${host.url}/api/plugins/multi-b/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable' }),
+  })).status, 200);
+  assert.deepEqual(states(), { 'multi-a': 'stopped', 'multi-b': 'stopped' });
+
+  // Restart preserves both disabled (no forced convergence for multiple groups).
+  await host.stop();
+  host = await boot();
+  assert.deepEqual(states(), { 'multi-a': 'stopped', 'multi-b': 'stopped' });
 });

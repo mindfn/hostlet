@@ -28,6 +28,8 @@ export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../cor
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
 export { blockText, contextBlocks, topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
+export { CAPABILITY_GROUPS, capabilityGroup } from './capability-groups.ts';
+export type { CapabilityCardinality, CapabilityGroup, CapabilityGroupId } from './capability-groups.ts';
 export {
   conditionSchema, describeCondition, evaluateCondition, parseConditionPath, readCondition, readConditionPath,
 } from './condition.ts';

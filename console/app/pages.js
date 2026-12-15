@@ -6130,10 +6130,30 @@ A.hlPluginToggle = function (d, el) {
   const p = HLP.plugins.find(function (x) { return x.name === d.name; });
   if (!p || p.core || p.foundation) return;
   const off = p.state === 'stopped';
-  const run = function () { return hlFetch('POST', '/api/plugins/' + p.name + '/switch', { action: off ? 'enable' : 'disable' }); };
+  const send = function (confirm) {
+    return hlFetch('POST', hlPluginPath(p.name) + '/switch', confirm ? { action: off ? 'enable' : 'disable', confirm: true } : { action: off ? 'enable' : 'disable' });
+  };
+  const restore = function () { if (el) el.setAttribute('aria-checked', off ? 'false' : 'true'); };
+  const run = function () {
+    return send(false).catch(function (error) {
+      restore();
+      if (error.status !== 409) throw error;
+      dialog({
+        title: tc(off ? 'hl.ext.enablePluginTitle' : 'hl.ext.disablePluginTitle', p.title || p.name),
+        text: h(error.message),
+        ok: tc('hl.common.continue'),
+        danger: false,
+        on: function () { return hlSave(send(true)); },
+      });
+    });
+  };
   /* The switch flips itself when pressed; while the question is open nothing has changed yet, so it is put back until the answer is yes. */
-  if (!off && p.caution && el) el.setAttribute('aria-checked', 'true');
-  if (!off && p.caution) dialog({ title: tc('hl.ext.disablePluginTitle', p.title || p.name), text: p.caution, ok: tc('hl.common.close'), on: function () { return hlSave(run()); } }); else run().catch(hlFail);
+  if (!off && p.caution) {
+    restore();
+    dialog({ title: tc('hl.ext.disablePluginTitle', p.title || p.name), text: p.caution, ok: tc('hl.common.close'), on: function () { return hlSave(run()); } });
+  } else {
+    run().catch(hlFail);
+  }
 };
 
 /* ── the workbench beside a conversation: files, embedded views, and web preview ── */
