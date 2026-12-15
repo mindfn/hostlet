@@ -75,6 +75,37 @@ test('a managed account whose adapter was unloaded reports the account remedy on
   assert.equal(healthCard(t, healthy), undefined, 'an unrelated healthy account is unaffected');
 });
 
+test('deleting a credential still referenced by a member reports an account failure on the member health card', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const entry = t.host.runtime.get('entry');
+  const echo = t.instances.adapters().find((adapter) => adapter.name === 'echo')!.adapter;
+  const account = {
+    env: (dir: string) => ({ PROFILE: dir }),
+    methods: [{
+      id: 'token', name: 'Token',
+      token: { label: 'Token', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) },
+    }],
+  };
+  t.instances.registerAdapter('removed-credential-client', { ...echo, title: 'Removed credential client', account });
+  const created = await entry.invoke('keys.account_add', {
+    adapter: 'removed-credential-client', name: 'Ephemeral account', method: 'token', token: 'secret',
+  }) as { id: string };
+  const user = t.members.save({ name: 'Dangling', adapter: 'removed-credential-client', key: created.id });
+  const topic = t.topics.create({ title: 'Removed credential health' });
+
+  await entry.invoke('keys.remove', { id: created.id });
+  assert.equal(t.members.get(user.id)?.key, created.id, 'deleting the credential leaves the member config intact');
+
+  say(t, topic, user);
+  const failedTurn = await failure(t, topic, user);
+  assert.equal(failedTurn.failure, 'account');
+  assert.match(failedTurn.error || '', /所选密钥或账号不在了/);
+  const card = healthCard(t, user);
+  assert.ok(card, 'the dangling credential failure creates a member health card');
+  assert.match(card!.text, /所选密钥或账号不在了/);
+});
+
 const pipeCases: ['codex' | 'claude' | 'acp', string, string, TurnFailure | undefined][] = [
   ['codex', 'codex', 'network', 'network'], ['codex', 'codex', 'account', 'account'],
   ['codex', 'codex', 'provider', 'provider'], ['codex', 'codex', 'startup-auth', 'account'],

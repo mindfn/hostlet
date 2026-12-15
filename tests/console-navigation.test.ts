@@ -11933,13 +11933,16 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
     S.route = 'keys';
     HL.members = [
       { id: 'm_qiniu', name: 'Qiniu', handle: 'qiniu', kind: 'agent', adapter: 'qiniu', key: 'key_qiniu', enabled: true, options: {} },
+      { id: 'm_good', name: 'Bound', handle: 'bound', kind: 'agent', adapter: 'codex', key: 'account_good', enabled: false, options: {} },
     ];
+    globalThis.__toasts = [];
+    globalThis.toast = (text) => __toasts.push(text);
     globalThis.render = () => {};
     globalThis.hlDrawSoon = () => {};
     globalThis.webLocalConsole = () => true;
     globalThis.__requests = [];
-    let releaseGood;
-    globalThis.__releaseGood = () => releaseGood && releaseGood();
+    let releaseGood, goodReleased = false;
+    globalThis.__releaseGood = () => { goodReleased = true; releaseGood && releaseGood(); };
     const keys = [
       { id: 'account_good', name: 'Healthy', adapter: 'codex', adapterTitle: 'Codex', method: 'login', methodName: '浏览器登录', dir: '/tmp/good', icon: '/clients/codex.svg', color: '#123C34', tier: 'Pro' },
       { id: 'account_bad', name: 'Broken', adapter: 'broken', adapterTitle: 'Broken client', method: 'login', methodName: '登录', dir: '/tmp/bad' },
@@ -11951,11 +11954,22 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
       if (path === '/api/keys') return Promise.resolve(keys.slice());
       if (path === '/api/keys/accounts/local') return Promise.resolve([]);
       if (path === '/api/keys/tiers') return Promise.resolve({ account_good: 'Pro' });
-      if (path === '/api/keys/account_good/status') return new Promise((resolve) => { releaseGood = () => resolve({ loggedIn: true, quota: true, canLogin: true }); });
+      if (path === '/api/keys/account_good/status') {
+        if (goodReleased) return Promise.resolve({ loggedIn: true, quota: true, canLogin: true });
+        return new Promise((resolve) => { releaseGood = () => resolve({ loggedIn: true, quota: true, canLogin: true }); });
+      }
       if (path === '/api/keys/account_bad/status') return Promise.reject(new Error('bad probe'));
       if (path === '/api/keys/key_qiniu/status') return Promise.resolve({ quotaMember: 'm_qiniu' });
       if (path === '/api/keys/key_qiniu/models') return Promise.reject(new Error('try failed'));
       if (method === 'DELETE' && path === '/api/keys/account_bad') return Promise.reject(new Error('directory deletion blocked'));
+      if (method === 'DELETE' && path === '/api/keys/account_good') {
+        const at = keys.findIndex((k) => k.id === 'account_good');
+        if (at >= 0) keys.splice(at, 1);
+        return Promise.resolve({ warning: '客户端注销未成功，已直接清理本地目录与登记' });
+      }
+      if (method === 'POST' && path === '/api/keys/account_good/logout') {
+        return Promise.resolve({ loggedIn: false, warning: '客户端注销未成功，已直接清理本地凭据文件' });
+      }
       if (path === '/api/keys/accounts/clients') return Promise.resolve([{ name: 'codex', title: 'Codex', methods: [{ id: 'login', name: '浏览器登录' }] }]);
       if (path === '/api/keys/accounts/draft') return Promise.resolve({ id: 'account_new', dir: '/tmp/account_new' });
       if (path === '/api/adapters/qiniu/quota/state?member=m_qiniu') return Promise.resolve({ windows: [] });
@@ -11981,6 +11995,7 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   const ready = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
   assert.match(ready.accounts[0].sub, /已保存登录/);
   assert.equal(ready.accounts[0].login, false);
+  assert.equal(ready.accounts[0].remove, true, 'managed accounts keep the delete button even when members reference them');
   assert.equal(ready.accounts[1].quotaNote, '这一行暂不可用：bad probe');
   assert.match(ready.accounts[0].sub, /Pro/);
   nav.run(`PLUG_INDEX.get('keys').ui.events['keys.tiers_changed']({ key: 'account_good', tier: '' })`);
@@ -12003,6 +12018,21 @@ test('keys page keeps static rows independent of aggregate adapters and scopes s
   assert.equal(afterRemove.accounts[1].quotaNote, 'directory deletion blocked');
   assert.match(afterRemove.accounts[0].sub, /已保存登录/);
   assert.equal(afterRemove.keys[0].quotaNote, 'try failed');
+
+  // Deleting a referenced managed account warns which members use it and surfaces a non-blocking logout warning toast.
+  nav.run("A['plugin:keys/hlAccountLogout']({ id: 'account_good' })");
+  await nav.run('S.dialog.on()');
+  nav.run("A['plugin:keys/hlKeyRemove']({ id: 'account_good' })");
+  assert.equal(nav.run('S.dialog.danger'), true);
+  assert.match(nav.run('S.dialog.text') as string, /Bound/);
+  assert.match(nav.run('S.dialog.text') as string, /仍在引用/);
+  await nav.run('S.dialog.on()');
+  assert.deepEqual(JSON.parse(nav.run('JSON.stringify(__toasts)') as string), [
+    '客户端注销未成功，已直接清理本地凭据文件',
+    '客户端注销未成功，已直接清理本地目录与登记',
+  ]);
+  const afterGoodDelete = JSON.parse(nav.run("JSON.stringify(VM['plugin:keys/page']())") as string);
+  assert.deepEqual(afterGoodDelete.accounts.map((row: any) => row.key), ['account_bad']);
 
   const gated = JSON.parse(nav.run(`(() => {
     const normal = VM['plugin:keys/page']();

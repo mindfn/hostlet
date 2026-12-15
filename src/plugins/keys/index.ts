@@ -67,10 +67,6 @@ export default function keysPlugin(home: Home): Plugin {
         return apiKey ? { protocol: key.protocol, ...(key.endpoint ? { endpoint: key.endpoint } : {}), apiKey } : undefined;
       };
       const users = (id: string) => members.list().filter((m) => m.key === id);
-      function checkUnused(id: string, status: number) {
-        const using = users(id);
-        if (using.length) throw new HttpError(status, `${using.map((m) => m.name).join('、')} 还在用它：先在成员的「编辑」里换掉`);
-      }
       /** An instance keeps the key it started with: idle ones of the members using it are stopped so the next turn starts with the new one. */
       const restart = (id: string) => {
         ctx.runtime.emit('key.changed', { id });
@@ -80,7 +76,6 @@ export default function keysPlugin(home: Home): Plugin {
       const directories = accountDirectories(home);
       const dir = directories.path;
       function removalDirectory(account: Account, expected?: string) {
-        checkUnused(account.id, 409);
         return directories.forRemoval(account, list().filter((item) => 'adapter' in item), expected);
       }
       function unregister(id: string) {
@@ -511,7 +506,7 @@ export default function keysPlugin(home: Home): Plugin {
         }),
       }));
       ctx.effect(entry.op({
-        name: 'keys.account_logout', about: '注销这个账号并停止使用它的实例，成员仍保留账号选择。',
+        name: 'keys.account_logout', about: '注销这个账号并停止使用它的实例，成员仍保留账号选择；客户端注销失败时尽力清理本地凭据文件。',
         input: object({ id }, ['id']), http: ['POST', '/api/keys/:id/logout'], localPage: true,
         run: ({ id }) => change(id, async () => {
           const account = getAccount(id);
@@ -528,21 +523,40 @@ export default function keysPlugin(home: Home): Plugin {
             push.send('keys.login_changed', { id });
             return accountState(account, false);
           }
-          const env = await client.env(directory);
-          const currentlySignedIn = await accountSignedIn(account, client, directory, env);
-          if (currentlySignedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
-          if (method.logout && currentlySignedIn) {
-            await runLogout(method.logout, directory, env);
-          } else if (method.credentialFile) {
-            rmSync(method.credentialFile(directory), { force: true });
+          let warning: string | undefined;
+          let env: NodeJS.ProcessEnv | undefined;
+          try {
+            env = await client.env(directory);
+          } catch {
+            // If this login method has a local credential file, we can still clear it below.
           }
-          const after = await accountSignedIn(account, client, directory, env);
-          if (after === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
-          if (after) throw new HttpError(409, '客户端仍保存着这个账号的登录凭据');
+          const currentlySignedIn = env ? await accountSignedIn(account, client, directory, env) : null;
+          if (method.logout && env && (currentlySignedIn === true || (currentlySignedIn === null && !!method.credentialFile))) {
+            try {
+              await runLogout(method.logout, directory, env);
+            } catch (error) {
+              if (!method.credentialFile) {
+                throw new HttpError(409, `${errorText(error)}；该登录方式无独立本地凭据文件，可直接删除账号清理整个目录`);
+              }
+              warning = '客户端注销未成功，已直接清理本地凭据文件';
+            }
+          }
+          if (method.credentialFile) {
+            rmSync(method.credentialFile(directory), { force: true });
+          } else if (currentlySignedIn === null) {
+            throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端后重试，或直接删除账号清理整个目录');
+          }
+          const after = env ? await accountSignedIn(account, client, directory, env) : (method.credentialFile ? false : null);
+          if (after === null) {
+            if (!method.credentialFile) throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端后重试，或直接删除账号清理整个目录');
+            warning ??= '已清理本地凭据文件，但无法确认客户端登录状态';
+          } else if (after) {
+            throw new HttpError(409, '客户端仍保存着这个账号的登录凭据，请检查客户端或直接删除账号');
+          }
           ctx.runtime.emit('key.changed', { id });
           push.send('keys.login_changed', { id });
           // The status decided here is the response's status; do not query the client again for the returned item.
-          return accountState(account, false);
+          return warning ? { ...accountState(account, false), warning } : accountState(account, false);
         }),
       }));
       ctx.effect(entry.op({
@@ -581,34 +595,59 @@ export default function keysPlugin(home: Home): Plugin {
         },
       }));
       ctx.effect(entry.op({
-        name: 'keys.remove', about: '删除未被成员引用的凭据。客户端账号先按声明注销，再删除其独立目录和登记。',
+        name: 'keys.remove', about: '删除凭据并停止在用实例，不改写成员引用。客户端账号尽力执行原生注销后删除其独立目录与登记。',
         input: object({ id }, ['id']), http: ['DELETE', '/api/keys/:id'],
         async run({ id }: { id: string }) {
           const item = list().find((key) => key.id === id);
           if (item && 'adapter' in item) {
             return change(id, async () => {
               const directory = removalDirectory(item);
-              const client = clientOf(item);
-              const method = methodOf(item, client);
+              ctx.runtime.emit('key.changed', { id });
               await terminals.get(id)?.close();
-              // An account whose method the client no longer offers has nothing to sign out of; it can still be removed.
-              if (method) {
-                const signedIn = await accountSignedIn(item, client, directory);
-                if (signedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请稍后重试');
-                if (method.logout && signedIn) {
-                  const token = method.token ? secrets()[id] : undefined;
-                  const env = method.token && token ? await method.token.env(directory, token) : await client.env(directory);
-                  removalDirectory(item, directory);
-                  mkdirSync(directory, { recursive: true, mode: 0o700 });
-                  await runLogout(method.logout, directory, env);
+              await Promise.all(users(id).map((member) => instances.stop({ memberId: member.id }, { force: true, reason: `账号「${item.name}」已删除` })));
+              let warning: string | undefined;
+              const client = capability(item.adapter);
+              const method = client ? methodOf(item, client) : undefined;
+              if (client && method) {
+                let signedIn: boolean | null = null;
+                try {
+                  signedIn = await accountSignedIn(item, client, directory);
+                } catch {
+                  signedIn = null;
                 }
+                if (signedIn === null) {
+                  warning = '无法确认客户端登录状态，已跳过客户端注销并直接清理本地目录与登记';
+                } else if (method.logout && signedIn) {
+                  let env: NodeJS.ProcessEnv | undefined;
+                  try {
+                    const token = method.token ? secrets()[id] : undefined;
+                    env = method.token && token ? await method.token.env(directory, token) : await client.env(directory);
+                  } catch {
+                    warning = '客户端注销未成功，已直接清理本地目录与登记';
+                  }
+                  if (env) {
+                    removalDirectory(item, directory);
+                    mkdirSync(directory, { recursive: true, mode: 0o700 });
+                    try {
+                      await runLogout(method.logout, directory, env);
+                    } catch {
+                      warning = '客户端注销未成功，已直接清理本地目录与登记';
+                    }
+                  }
+                }
+              } else if (!client) {
+                warning = `客户端「${item.adapterTitle || item.adapter}」当前未加载，已跳过客户端注销并直接清理本地目录与登记`;
               }
               rmSync(removalDirectory(item, directory), { recursive: true, force: true });
               unregister(id);
+              return warning ? { warning } : {};
             });
           }
-          checkUnused(id, 400);
+          if (item) {
+            await Promise.all(users(id).map((member) => instances.stop({ memberId: member.id }, { force: true, reason: `密钥「${item.name}」已删除` })));
+          }
           unregister(id);
+          return {};
         },
       }));
       ctx.effect(entry.op({

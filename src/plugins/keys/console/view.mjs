@@ -509,7 +509,7 @@ function hlKeysView({ prefix = 'hl', readOnly = false } = {}) {
       updateToken: canManage && !statusPending && !statusError && isToken && !!status?.token && !!status?.loggedIn,
       logout: canManage && !statusPending && !statusError && !isToken && !!status?.loggedIn,
       clearToken: canManage && !statusPending && !statusError && isToken && !!status?.loggedIn,
-      remove: canManage && !g.members.length,
+      remove: canManage,
       canEditTier: !readOnly,
     };
   });
@@ -698,14 +698,16 @@ actions.hlAccountLogin = function (d) {
 };
 actions.hlAccountLogout = function (d) {
   const account = keys.find(function (k) { return k.id === d.id; });
+  if (!account) return;
   const isToken = !!credentialStatusPeek(account?.id)?.token;
   ui.dialog({ title: t(isToken ? 'tokenClearTitle' : 'logoutTitle', account.name),
     text: t(isToken ? 'tokenClearText' : 'logoutText'),
     ok: t(isToken ? 'tokenClear' : 'logout'), danger: true,
     on: function () {
       return rowAction(account.id, async function () {
-        await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
+        const result = await ui.request('POST', '/api/keys/' + account.id + '/logout', {});
         await requestCredentialStatus(account.id, true);
+        if (result?.warning) ui.toast(result.warning);
       });
     } });
 };
@@ -755,12 +757,21 @@ actions.hlKeyTry = function (d) {
 };
 actions.hlKeyRemove = function (d) {
   const k = keys.find(function (x) { return x.id === d.id; });
-  const text = k.adapter ? t('delAccount', k.dir) : t('delText');
-  ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'),
+  if (!k) return;
+  const sep = ui.tc('hl.common.sepList');
+  const using = ui.members().filter(function (m) { return m.key === d.id; });
+  const baseText = k.adapter ? t('delAccount', k.dir) : t('delText');
+  const text = using.length
+    ? baseText + '\n' + t('delInUse', using.map(function (m) { return m.name + (m.enabled ? '' : ui.tc('hl.members.disabledTag')); }).join(sep))
+    : baseText;
+  ui.dialog({ title: t('delTitle', k.name), text: text, ok: ui.tc('hl.common.delete'), danger: true,
     on: function () {
       return rowAction(d.id, async function () {
-        await ui.request('DELETE', '/api/keys/' + d.id);
+        const result = await ui.request('DELETE', '/api/keys/' + d.id);
+        clearQuota(d.id);
+        ui.members().forEach(function (member) { if (member.key === d.id) clearQuota(member.id); });
         await readKeys();
+        if (result?.warning) ui.toast(result.warning);
       });
     } });
 };

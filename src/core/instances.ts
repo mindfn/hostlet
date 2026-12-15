@@ -7,7 +7,7 @@ import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
-import { SessionGoneError } from './types.ts';
+import { SessionGoneError, TurnFailureError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
 
@@ -734,7 +734,10 @@ export const instancesPlugin = (home: Home): Plugin => ({
       const pieces = await ctx.runtime.serialBy('session.init', { topicId, member });
       const servers = await ctx.runtime.serialBy('session.mcp', { topicId, member });
       const extras = await ctx.runtime.serialBy('session.input', { topicId, member });
-      const keyInput = await keyOf(member.adapter, member.key);
+      const keyInput = await keyOf(member.adapter, member.key).catch((error) => {
+        if (error instanceof HttpError && error.status === 404) throw new TurnFailureError('account', error);
+        throw error;
+      });
       const resolvedMemberEnv = config.resolveMemberEnv(member.env ?? {});
       const memberEnv = resolvedMemberEnv.env;
       const redactions = [...new Set(resolvedMemberEnv.redactions)];

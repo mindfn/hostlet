@@ -2134,10 +2134,13 @@ test('an API key is a protocol, an endpoint and the key, kept once; a member nam
   await until(() => t.messages.page(topic.id).at(-1)!.status === 'failed', 'a member whose adapter takes no key not to be started with one');
   assert.match(t.messages.page(topic.id).at(-1)!.terminal!.reason!, /不支持用密钥/);
   t.members.save({ ...t.members.list().find((m) => m.handle === 'pat')!, key: '' });
-  assert.equal((await json('DELETE', `/api/keys/${made.id}`)).status, 400, 'a key a member still uses is not deleted');
-  t.members.save({ ...ann, key: '' });
+  // Deleting a key while a member still references it succeeds, clears the secret and stops instances without mutating the member.
   assert.equal((await json('DELETE', `/api/keys/${made.id}`)).status, 200);
   assert.doesNotMatch(readFileSync(join(t.home, 'secrets', 'keys.json'), 'utf8'), /sk-secret/);
+  assert.equal(t.members.get(ann.id)?.key, made.id);
+  t.say(topic.id, `${mention('ann')} 再看看`);
+  await until(() => t.messages.page(topic.id).at(-1)!.status === 'failed', 'member with deleted key fails on next turn');
+  assert.match(t.messages.page(topic.id).at(-1)!.terminal!.reason!, /所选密钥或账号不在了/);
   vendor.closeAllConnections();
   vendor.close();
   await t.close();
