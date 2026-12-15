@@ -465,6 +465,13 @@ test('long lists load 20 more rows from one tail row, across groups, reset on a 
   }
 });
 
+test('search fields opt out of the browser form history', () => {
+  const { run } = consoleRows();
+  const plain = String(run(`search('q1', '找主题', '', 'hlTopicQ')`));
+  const wide = String(run(`pvBlocks([{ type: 'toolbar', items: [{ type: 'search', id: 'q2', placeholder: 'x', input: 'k', wide: true }] }], {}, {})`));
+  for (const html of [plain, wide]) assert.match(html, /<input[^>]*autocomplete="off"/);
+});
+
 test('progressive units hold leading items, batch fill via keyed signal, and support fill-all and forget', () => {
   const { run, value } = consoleRows();
   run(`

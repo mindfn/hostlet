@@ -519,7 +519,7 @@ function pvControl(c, sc, root) {
     }
     case 'search': {
       if (!c.form && !c.wide && !c.note && !c.label && !c.on) return search(c.id, c.placeholder, P(c.value), c.input);
-      const inp = searchGo() + '<input class="input" id="' + c.id + '" placeholder="' + h(c.placeholder) + '"' + (c.label ? ' aria-label="' + h(c.label) + '"' : '') + ' value="' + h(P(c.value) || '') + '" data-input="' + c.input + '"' + onAttrs(c.on) + '>';
+      const inp = searchGo() + '<input class="input" id="' + c.id + '" placeholder="' + h(c.placeholder) + '"' + (c.label ? ' aria-label="' + h(c.label) + '"' : '') + ' value="' + h(P(c.value) || '') + '" data-input="' + c.input + '"' + onAttrs(c.on) + ' autocomplete="off" spellcheck="false">';
       return c.form ? '<form class="search" data-form="' + c.form + '"' + pvNote(c.note) + '>' + inp + '</form>' : '<div class="search' + (c.wide ? ' vw-search' : '') + '">' + inp + '</div>';
     }
     case 'input': {
