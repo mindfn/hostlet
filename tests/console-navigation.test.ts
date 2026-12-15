@@ -6231,6 +6231,48 @@ test('the trajectory starts with a list and closes an explicitly selected step b
   assert.equal(run('chat().trajDetail.none'), true);
 });
 
+test('a late trace read only locates the most recently requested turn and never overrides a user selection', async () => {
+  const run = consoleTrajectory();
+  run(`
+    const trace = Promise.withResolvers(), frames = [], hits = [];
+    HL.topic.turns.second.sessionId = 's-one';
+    hlFetch = () => trace.promise;
+    requestAnimationFrame = fn => frames.push(fn);
+    locateNode = (attr, id, options) => hits.push([attr, id, options.at]);
+  `);
+  const first = run("A.hlRunTurnOpen({ mid: 'first' })");
+  const second = run("A.hlRunTurnOpen({ mid: 'second' })");
+  run('trace.resolve([])');
+  await Promise.all([first, second]);
+  assert.equal(run('chat().traj.find(g => g.cur).id'), 'second');
+  run('frames.splice(0).forEach(f => f())');
+  assert.equal(run('JSON.stringify(hits)'), '[["list-current","hl-traj","start"]]');
+  await run("A.hlRunTurnOpen({ mid: 'first' })");
+  run("A.hlTrajPick({ k: 'first:p0' }); frames.splice(0).forEach(f => f())");
+  assert.equal(run('hits.length'), 1);
+  assert.equal(run('chat().trajDetail.md'), '先想一下');
+});
+
+test('a turn address opens the list and only an explicit step address opens the corresponding detail', async () => {
+  const run = consoleTrajectory();
+  run(`
+    A.hlTopic = ({ after }) => after();
+    const turn = { ...HL.topic.turns.first, id: 'first' };
+    hlFetch = async () => [turn];
+    hlOpen('chat-here?turn=first');
+  `);
+  await settlePanel();
+  assert.equal(run('chat().traj[0].cur'), true);
+  assert.equal(run('chat().trajDetail.none'), true);
+  run("hlOpen('chat-here?turn=first&step=p1')");
+  await settlePanel();
+  assert.equal(run('selection()'), '["first:p1"]');
+  assert.equal(run('chat().trajDetail.output'), '输出');
+  run("hlOpen('chat-here?turn=first&step=in')");
+  await settlePanel();
+  assert.equal(run('chat().trajDetail.pre'), '收到一');
+});
+
 test('a turn without a stored reply keeps its selection while its steps load and pages back for nothing', async () => {
   const run = consoleTrajectory();
   run(`
@@ -6245,15 +6287,17 @@ test('a turn without a stored reply keeps its selection while its steps load and
     };
     hlEarlier = async () => { pages.push('earlier'); };
   `);
-  await run("A.hlRunTurnOpen({ mid: 'gone', turnId: 'old' })");
+  const opening = run("A.hlRunTurnOpen({ mid: 'gone', turnId: 'old' })");
   const key = "hlSessKey('helper','session:s-one')";
   assert.equal(run('HU.trajTarget[' + key + ']'), 'old');
   assert.ok(JSON.parse(run('scope()')).includes('gone'), 'the turn is listed before its steps arrive');
   assert.equal(run('HU.trajTarget[' + key + ']'), 'old', 'the selection survives a model pass without steps');
   run(`resolveDetail([{ id: 'old', replyId: 'gone', memberId: 'helper', sessionId: 's-one', startedAt: 0, endedAt: 1, status: 'completed', anchor: 'first',
     trace: { parts: [{ type: 'thinking', text: '旧的想法' }], read: ['first'], delivered: ['first'] } }])`);
-  await run('Promise.resolve()');
+  await opening;
   assert.equal(run('HU.trajTarget[' + key + ']'), 'old');
+  assert.equal(run('chat().traj.find(g => g.cur).id'), 'old');
+  assert.equal(run('chat().trajDetail.none'), true);
   assert.equal(run('JSON.stringify(pages)'), '[]', 'no page is fetched for a reply that was never stored');
   assert.equal(run("chat().traj.find(g => g.mid === 'gone').go"), 'chat-here/first');
 });
@@ -6265,15 +6309,22 @@ test('the execution entry opens a whole session, locates the chosen turn, and fo
   assert.equal(run("chat().traj[0].go"), 'chat-here/first', 'its heading can go back to the message');
   assert.match(run('chat().trajFocus'), /帮手/);
   assert.equal(run("HU.trajTarget[hlSessKey('helper','session:s-one')]"), 'first');
-  assert.equal(run('chat().trajDetail.none'), false);
+  assert.equal(run('chat().traj[0].cur'), true);
+  assert.equal(run('chat().trajDetail.none'), true);
+  assert.equal(run('selection()'), '[]');
+  run("A.hlTrajPick({ k: 'first:in' })");
   assert.match(run('chat().trajDetail.pre'), /收到一/);
+  run("A.hlRunTurnOpen({ mid: 'first' })");
+  assert.equal(run('chat().trajDetail.none'), true, 'opening the same turn again closes the detail');
 
   run("A.hlRunTurnOpen({ mid: 'second' })");
   assert.equal(run('scope()'), '["second"]');
-  assert.match(run('chat().trajDetail.pre'), /收到二/);
+  assert.equal(run('chat().traj[0].cur'), true);
+  assert.equal(run('chat().trajDetail.none'), true);
 
   run("A.hlRunSessionOpen({ m: 'helper', s: 'session:s-one' })");
   assert.equal(run('scope()'), '["first"]');
+  assert.equal(run('chat().traj[0].cur'), false);
   assert.equal(run('chat().trajDetail.none'), true, 'a session opened without a turn has no record picked');
   run("A.hlTrajPick({ k: 'first:p0' })");
   assert.equal(run('chat().trajDetail.md'), '先想一下');
@@ -6547,6 +6598,8 @@ test('a standalone silent turn keeps its empty reply and the same step target fr
   assert.equal(run("HL.topic.turns['turn-quiet'].status"), 'completed');
   assert.equal(run('HU.trajFocus'), run("hlSessKey('helper','unknown')"));
   assert.equal(run('chat().traj[0].items.map(x => x.kind).join()'), 'context,tool');
+  assert.equal(run('chat().traj[0].cur'), true);
+  assert.equal(run('chat().trajDetail.none'), true);
   assert.equal(run('typing.steps'), '1 步');
   assert.equal(run('typing.turnId'), 'turn-quiet');
   assert.equal(run("chat().items.filter(x => x.mid === 'quiet').length"), 1);
@@ -6790,8 +6843,10 @@ test('opening a session reads its steps and choosing the input row reads just th
   `);
   await settlePanel();
   assert.equal(run('requested(tracePath) + requested(input)'), 0);
-  run("A.hlRunSessionOpen({ m: 'a', s: 'session:s' })");
+  run("A.hlRunTurnOpen({ mid: body.id, turnId: turn.id })");
   await settlePanel();
+  assert.equal(run('VM.hlRun().hasTrajDetail'), false);
+  assert.equal(run('VM.hlRun().traj.find(g => g.cur).id'), 'turn-one');
   assert.equal(run('requested(tracePath)'), 1);
   assert.equal(run('requested(input)'), 0);
   run("A.hlTrajPick({ mid: sessionKey, k: 'turn-one:p0' })");
@@ -11119,6 +11174,28 @@ test('the project file tree switches between side-by-side and taking turns by th
   assert.deepEqual([filePanes[0].max, filePanes[1].min, !!filePanes[1].fill, filePanes[1].back.act], [300, 520, false, 'plugin:works/hlFilePickClose']);
 });
 
+test('a current trajectory group beyond the page boundary includes its heading and rows without selecting a step', () => {
+  const nav = consoleNav(true);
+  nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
+  const group = pdl.frags.trajList[1].group;
+  const render = (count: number) => nav.run(`
+    PDL_BLOCKS.list({ id: 'trace-' + ${count}, groups: '$.gs', row: { key: '@key', title: '@title', cur: '@cur' }, group: ${JSON.stringify(group)} },
+      {}, { gs: [
+        { id: 'before', title: 'Earlier', items: Array.from({ length: 20 }, (_, i) => ({ key: 'a' + i, title: 'A' + i })) },
+        { id: 'chosen', title: 'Chosen', keep: true, cur: true, go: 'chat-t/m1',
+          items: Array.from({ length: ${count} }, (_, i) => ({ key: 'b' + i, title: 'Step-' + i })) },
+        { id: 'after', title: 'Later', items: Array.from({ length: 40 }, (_, i) => ({ key: 'c' + i, title: 'C' + i })) }
+      ] })`) as string;
+  for (const n of [0, 27]) {
+    const html = render(n);
+    assert.match(html, /lr-section-label[^>]*aria-current="true"[^>]*>.*?Chosen/);
+    assert.equal(html.match(/aria-current="true"/g)?.length, 1);
+    assert.match(html, /data-act="hlGo"[^>]*data-a="chat-t\/m1"/);
+    if (n) assert.match(html, /Step-26/);
+    assert.doesNotMatch(html, /C39/);
+  }
+});
+
 test('a grouped list declares hover actions on its group headings', () => {
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/rows.js', 'pdl/library/blocks.js');
@@ -11286,9 +11363,11 @@ test('same-message attempts keep one chat row and late events leave the current 
   assert.equal(run("hlRunTurn(HL.topic, oldTurn, done).key"), 'turn-old');
   assert.equal(run("hlRunTurn(HL.topic, completion, done).go"), 'chat-here/first');
   run("A.hlRunTurnOpen({ mid: 'first', turnId: 'turn-old' })");
-  assert.equal(run('chat().trajDetail.md'), 'partial');
+  assert.equal(run('chat().traj.find(g => g.cur).id'), 'turn-old');
+  assert.equal(run('chat().trajDetail.none'), true);
   run("A.hlRunTurnOpen({ mid: 'first', turnId: 'turn-new' })");
-  assert.equal(run('chat().trajDetail.md'), 'resumed work');
+  assert.equal(run('chat().traj.find(g => g.cur).id'), 'turn-new');
+  assert.equal(run('chat().trajDetail.none'), true);
 });
 
 test('reconnect refreshes the settled attempt of an already loaded older reply', async () => {

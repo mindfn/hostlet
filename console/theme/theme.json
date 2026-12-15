@@ -3322,6 +3322,7 @@
      "scroll": true,
      "groups": "$.traj",
      "group": {
+      "cur": "@cur",
       "acts": [
        {
         "icon": "jump",

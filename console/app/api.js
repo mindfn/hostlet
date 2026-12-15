@@ -446,11 +446,10 @@ function hlRunSessionTurnsRead(topic, memberId, session, known) {
 }
 function hlTraceRead(topic, key) {
   const reads = topic.traceReads ??= new Map();
-  if (reads.has(key)) return;
-  const reading = {}, session = hlSessParts(key);
-  reads.set(key, reading);
+  if (reads.has(key)) return reads.get(key);
+  const session = hlSessParts(key);
   const path = hlTurnSessionPath(topic, session.memberId, hlSessId(session.sessionKey));
-  return hlFetch('GET', path + '&detail=true').then(function (turns) {
+  const reading = hlFetch('GET', path + '&detail=true').then(function (turns) {
     if (HL.topic !== topic || reads.get(key) !== reading) return;
     const records = topic.traceTurns ??= {};
     for (const turn of turns) {
@@ -463,6 +462,8 @@ function hlTraceRead(topic, key) {
     reads.delete(key);
     if (HL.topic === topic) hlFail(error);
   });
+  reads.set(key, reading);
+  return reading;
 }
 function hlTurnInputRead(topic, turn) {
   if (!turn?.inputPreview || turn.inputText !== undefined) return;

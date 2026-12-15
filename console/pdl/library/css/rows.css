@@ -102,6 +102,13 @@
 /* 小标题：固定高度，可以带操作 */
 /* 小组标题：一种字号、一种颜色（弱），各处只管自己的间距 */
 .lr-section-label { display: flex; align-items: center; gap: var(--sp-xs); height: var(--ctl-s); margin: var(--sp-m) var(--sp-xs) var(--sp-xs); }
+.lr-section-label[aria-current="true"] { background: var(--bg-selected); color: var(--fg-strong); border-radius: var(--r-s); }
+/* Reserve at most one viewport from the current heading, so a short final group can also reach the top. */
+@media (min-height: 540px) {
+  .lr-list.vw-scroll:has(> .lr-section-label[aria-current="true"]) { container-type: size; flex: 1 1 auto; }
+  .lr-list.vw-scroll > .lr-section-label[aria-current="true"] { position: relative; }
+  .lr-list.vw-scroll > .lr-section-label[aria-current="true"]::after { content: ""; position: absolute; top: 0; height: calc(100cqh + 2 * var(--sp-xs)); width: 1px; pointer-events: none; }
+}
 .lr-section-label > .grow { min-width: 0; }
 .lr-section-label .btn-icon { margin-right: calc(-1 * var(--sp-xs)); }
 .lr-section-acts { display: flex; }   /* 组标题的悬停操作：和行操作同一套出现规则（见 hover.css） */

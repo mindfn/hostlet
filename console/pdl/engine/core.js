@@ -660,7 +660,8 @@ function land(el, key, cls) {
 /* 定位一个节点：滚进视口，落点强调（行用 emph-ring）。app 只给属性名和值（data-<attr>="<value>"），不碰页面；at = 'center'（默认）| 'start'，ring: false 只滚不闪 */
 function locateNode(attr, value, o) {
   o = o || {};
-  const el = document.querySelector('[data-' + attr + '="' + CSS.escape(String(value)) + '"]'); if (!el) return false;
+  const el = document.querySelector('[data-' + attr + '="' + CSS.escape(String(value)) + '"]:not(.layer-covered *, [inert] *)');
+  if (!el) return false;
   if (ENGINE_PARTS.reveal) ENGINE_PARTS.reveal(el);
   el.scrollIntoView({ block: o.at || 'center' });
   if (o.ring !== false) land(el, attr + ':' + value, 'emph-ring');
