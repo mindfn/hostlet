@@ -4707,8 +4707,8 @@ VM.hlClients = function () {
     return {
       name: a.name,
       title: a.title,
-      identity: { name: a.title, avatarPath: a.icon, color: a.memberTemplate?.color },
-      sub: a.detected.version || a.detected.note || (missing ? tc('hl.members.clientMissing') : ''),
+      identity: { name: a.icon ? a.title : (a.memberTemplate?.name || a.title), avatarPath: a.icon, color: a.memberTemplate?.color },
+      meta: a.detected.version || a.detected.note || (missing ? tc('hl.members.clientMissing') : ''),
     };
   }) };
 };

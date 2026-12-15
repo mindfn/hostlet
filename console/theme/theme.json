@@ -4689,7 +4689,7 @@
       "from": "$.clients",
       "empty": "$.empty",
       "row": {
-       "layout": "two",
+       "layout": "line",
        "key": "@name",
        "lead": [
         {
@@ -4698,7 +4698,14 @@
         }
        ],
        "title": "@title",
-       "sub": "@sub",
+       "inline": [
+        {
+         "text": "@meta",
+         "variant": "meta",
+         "tip": "@meta",
+         "when": "@meta"
+        }
+       ],
        "cols": [
         {
          "control": {
