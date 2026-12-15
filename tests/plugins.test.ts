@@ -3285,4 +3285,96 @@ test('unique capability group preserves live registrations across dual-group swi
     assert.equal(confirm2.status, 200);
     assert.deepEqual(providers(t, 'memory'), ['cap-sb-c']);
   }
+
+  // 7. Overwriting the sole provider (external or built-in cards) with a broken package rolls back and preserves the working implementation.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const pkgA = makeCapabilityPackage(testDirectory('cap-sole-a-'), 'cap-sole-a', { implements: ['memory'] });
+    const pkgABroken = makeCapabilityPackage(testDirectory('cap-sole-a-bad-'), 'cap-sole-a', { implements: ['memory'], failStart: true });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cap-sole-a']);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgABroken, true))).status, 400);
+    assert.deepEqual(providers(t, 'memory'), ['cap-sole-a']);
+
+    const badCards = makeCapabilityPackage(testDirectory('cap-bad-cards-'), 'cards', { implements: ['permission-prompt'], failStart: true });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(badCards, true))).status, 400);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
+  }
+
+  // 8. Restoring a multi-group built-in override promotes available standbys for groups dropped by the bundled version.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const dualCards = makeCapabilityPackage(testDirectory('cap-dual-cards-'), 'cards', { implements: ['permission-prompt', 'memory'] });
+    const memB = makeCapabilityPackage(testDirectory('cap-restore-b-'), 'cap-restore-b', { implements: ['memory'] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(dualCards, true))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(memB))).status, 200);
+    assert.deepEqual(providers(t, 'memory'), ['cards']);
+    assert.equal((await fetch(`${url}/api/plugins/cards`, { method: 'DELETE' })).status, 200);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
+    assert.deepEqual(providers(t, 'memory'), ['cap-restore-b']);
+  }
+
+  // 9. Rebooting while a conflicting multi-group plugin is stopped keeps it stopped instead of colliding with cards.
+  {
+    const t = await testHost();
+    const home = t.home;
+    const dualPkg = makeCapabilityPackage(testDirectory('cap-reboot-dual-'), 'cap-reboot-dual', { implements: ['memory', 'permission-prompt'] });
+    assert.equal((await fetch(`${t.host.url}/api/plugins/install`, directoryInstall(dualPkg))).status, 200);
+    assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-reboot-dual')?.state, 'stopped');
+    await t.close(true);
+    const rebooted = await testHost(home);
+    ctx.after(() => rebooted.close());
+    assert.equal(rebooted.host.runtime.list().find((p) => p.name === 'cap-reboot-dual')?.state, 'stopped');
+    assert.deepEqual(providers(rebooted, 'permission-prompt'), ['cards']);
+  }
+
+  // 10. A stopped standby whose manifest drops the group on disk cannot take over; the active provider stays live.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const pkgA = makeCapabilityPackage(testDirectory('cap-drift-a-'), 'cap-drift-a', { implements: ['memory'] });
+    const pkgB = makeCapabilityPackage(testDirectory('cap-drift-b-'), 'cap-drift-b', { implements: ['memory'] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
+    writeFileSync(join(t.home, 'plugins', 'cap-drift-b', 'plugin.yaml'), 'pluginId: cap-drift-b\nname: cap-drift-b\n');
+    writeFileSync(join(t.home, 'plugins', 'cap-drift-b', 'index.mjs'), "export default { name: 'cap-drift-b', start() {} };\n");
+    const confirmRes = await fetch(`${url}/api/plugins/cap-drift-a/switch`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true }),
+    });
+    assert.equal(confirmRes.status, 400);
+    assert.deepEqual(providers(t, 'memory'), ['cap-drift-a']);
+    assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-drift-b')?.state, 'stopped');
+  }
+
+  // 11. If persisting plugins.json fails after promoting a standby on replace, rollback stops the promoted standby before restoring the original provider.
+  {
+    const t = await testHost();
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const pkgA = makeCapabilityPackage(testDirectory('cap-idx-a-'), 'cap-idx-a', { implements: ['memory'] });
+    const pkgB = makeCapabilityPackage(testDirectory('cap-idx-b-'), 'cap-idx-b', { implements: ['memory'] });
+    const pkgAPlain = makeCapabilityPackage(testDirectory('cap-idx-a2-'), 'cap-idx-a', { implements: [] });
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
+    const indexPath = join(t.home, 'plugins.json');
+    const savedIndex = `${indexPath}.saved`;
+    renameSync(indexPath, savedIndex);
+    mkdirSync(indexPath);
+    try {
+      const failRes = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgAPlain, true));
+      assert.equal(failRes.status, 500);
+      assert.deepEqual(providers(t, 'memory'), ['cap-idx-a']);
+      assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-idx-a')?.state, 'started');
+      assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-idx-b')?.state, 'stopped');
+      assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('cap-idx-b'));
+    } finally {
+      rmSync(indexPath, { recursive: true, force: true });
+      renameSync(savedIndex, indexPath);
+    }
+  }
 });

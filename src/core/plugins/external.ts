@@ -525,8 +525,11 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     for (const [groupId, members] of uniqueByGroup) {
       if (claimedAtBoot.has(groupId)) continue;
       const eligible = members.filter((id) => !disabledAtBoot.has(id) && uniqueGroupsOf(manifestOf(id)).every((og) => !claimedAtBoot.has(og)));
-      const pool = eligible.length ? eligible : members;
-      const sorted = [...pool].sort(compareGroupMember(enabledBefore));
+      if (!eligible.length) {
+        log('host', `能力组「${groupTitle(groupId)}」启动收敛：无不与已选组冲突的可用候选，保持冲突插件停用`);
+        continue;
+      }
+      const sorted = [...eligible].sort(compareGroupMember(enabledBefore));
       const winner = sorted[0]!;
       for (const og of uniqueGroupsOf(manifestOf(winner))) claimedAtBoot.add(og);
       if (disabled.delete(winner)) {
@@ -671,6 +674,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       const uniqueConflictOnInstall = liveConflictGroup !== undefined;
       const installStopped = disabledSet.has(id) || uniqueConflictOnInstall;
       let changedOff = false;
+      const promotedStandbys: string[] = [];
 
       await runtime.unload(id);
       before?.configDisposer?.();
@@ -692,22 +696,25 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           const active = runtime.list().find((row) => row.name === id);
           if (active?.state !== 'started') throw new HttpError(400, active?.error ?? '新版插件未能启动');
         }
-        // Check whether replacing an active unique-group provider left any previously served unique group empty while other candidates exist.
-        const vacatedGroups = wasLiveUniqueGroups.filter((groupId) => !hasLiveImplementation(groupId, id));
-        const vacatedWithPeers = vacatedGroups.filter((groupId) => uniqueMembers(groupId).some((other) => other !== id));
-        if (before && vacatedWithPeers.length) {
-          const recovery = await recoverUniqueGroups(vacatedWithPeers, { exclude: new Set([id]), persist: false });
+        // If replacing a live unique-group provider that still declares the group failed to start or register it, roll back to the working previous version.
+        const lostDeclared = wasLiveUniqueGroups.filter((groupId) => afterUniqueGroups.includes(groupId) && !hasLiveImplementation(groupId, id));
+        if (before && !installStopped && lostDeclared.length) {
+          const active = runtime.list().find((row) => row.name === id);
+          throw new HttpError(400, active?.error ?? `更新「${pluginLabel(id)}」后未能登记能力组「${lostDeclared.map(groupTitle).join('、')}」，已恢复原版本`);
+        }
+        // If replacing a live unique-group provider intentionally dropped a group that has other candidates, promote a standby (or roll back if none can start).
+        const droppedWithPeers = wasLiveUniqueGroups.filter((groupId) =>
+          !afterUniqueGroups.includes(groupId) && !hasLiveImplementation(groupId, id) && uniqueMembers(groupId).some((other) => other !== id),
+        );
+        if (before && droppedWithPeers.length) {
+          const recovery = await recoverUniqueGroups(droppedWithPeers, { exclude: new Set([id]), persist: false });
+          promotedStandbys.push(...recovery.activated);
           if (recovery.uncovered.length) {
-            for (const enabledId of recovery.activated) await disableOne(enabledId).catch(() => {});
             const missingTitles = recovery.uncovered.map(groupTitle).join('、');
             throw new HttpError(400, `更新「${pluginLabel(id)}」后能力组「${missingTitles}」无可用替补，已恢复原版本`);
           }
-          const nextDisabled = new Set(off());
+          const nextDisabled = new Set(previousOff);
           if (installStopped) nextDisabled.add(id);
-          // If the updated plugin still declares a recovered unique group and failed to start, keep it in plugins.disabled.
-          if (recovery.activated.length && !isStarted(id) && afterUniqueGroups.some((g) => vacatedWithPeers.includes(g))) {
-            nextDisabled.add(id);
-          }
           for (const enabledId of recovery.activated) nextDisabled.delete(enabledId);
           for (const disabledId of recovery.disabled) nextDisabled.add(disabledId);
           const nextList = [...nextDisabled];
@@ -751,6 +758,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       } catch (error) {
         attempted?.configDisposer?.();
         await runtime.unload(id);
+        for (const standby of promotedStandbys) await disableOne(standby).catch(() => {});
         if (changedOff) config().set('settings', 'plugins.disabled', previousOff);
         if (!existsSync(candidate)) renameSync(dest, candidate);
         if (existsSync(backup)) renameSync(backup, dest);
@@ -1049,6 +1057,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const disabledTargets: string[] = [];
     const enabledTargets: string[] = [];
     const enableEffects = plan.enable.filter((effect, idx, arr) => arr.findIndex((other) => other.plugin === effect.plugin) === idx);
+    const requiredGroupsFor = (pluginId: string): string[] =>
+      plan.enable.filter((effect) => effect.plugin === pluginId).map((effect) => effect.group);
 
     if (disabling) {
       await disableOne(name);
@@ -1057,16 +1067,25 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         let fallbackError: string | undefined;
         for (const effect of enableEffects) {
           const candidate = effect.plugin;
+          const required = requiredGroupsFor(candidate);
           try {
             await enableOne(candidate);
             const state = runtime.list().find((info) => info.name === candidate);
-            const ok = state?.state === 'started' && uniqueGroupsOf(manifestOf(candidate)).every((g) => hasLiveImplementation(g, candidate));
-            if (ok) {
+            const declared = uniqueGroupsOf(manifestOf(candidate));
+            const registeredAll = required.every((g) => hasLiveImplementation(g, candidate))
+              && declared.every((g) => hasLiveImplementation(g, candidate));
+            if (state?.state === 'started' && registeredAll) {
               activated.push(candidate);
               continue;
             }
-            const errMsg = state?.error ?? `状态为 ${state?.state ?? 'missing'}`;
-            fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errMsg}），已保留「${pluginLabel(name)}」`;
+            if (state?.state === 'started') {
+              // The standby changed on disk while stopped and no longer implements the group it was confirmed to take over.
+              await disableOne(candidate).catch(() => {});
+              fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未登记该能力组，已保留「${pluginLabel(name)}」`;
+            } else {
+              const errMsg = state?.error ?? `状态为 ${state?.state ?? 'missing'}`;
+              fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errMsg}），已保留「${pluginLabel(name)}」`;
+            }
             break;
           } catch (error) {
             fallbackError = `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errorText(error)}），已保留「${pluginLabel(name)}」`;
@@ -1095,23 +1114,31 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           }
         }
       }
+      const requiredForName = [...new Set(plan.disable.map((effect) => effect.group))];
       const activatedReplacements: string[] = [];
       try {
         await enableOne(name);
         if (disabledTargets.length || enableEffects.length) {
           const started = runtime.list().find((info) => info.name === name);
-          const ok = started?.state === 'started' && uniqueGroupsOf(manifestOf(name)).every((g) => hasLiveImplementation(g, name));
+          const ok = started?.state === 'started'
+            && requiredForName.every((g) => hasLiveImplementation(g, name))
+            && uniqueGroupsOf(manifestOf(name)).every((g) => hasLiveImplementation(g, name));
           if (!ok) {
-            throw new HttpError(400, started?.error ?? `插件 ${name} 未能启动`);
+            throw new HttpError(400, started?.error ?? `插件 ${name} 未能登记所需能力组`);
           }
         }
         for (const effect of enableEffects) {
           const candidate = effect.plugin;
+          const required = requiredGroupsFor(candidate);
           await enableOne(candidate);
           const state = runtime.list().find((info) => info.name === candidate);
-          const ok = state?.state === 'started' && uniqueGroupsOf(manifestOf(candidate)).every((g) => hasLiveImplementation(g, candidate));
-          if (!ok) {
-            const errMsg = state?.error ?? `状态为 ${state?.state ?? 'missing'}`;
+          const registeredAll = required.every((g) => hasLiveImplementation(g, candidate))
+            && uniqueGroupsOf(manifestOf(candidate)).every((g) => hasLiveImplementation(g, candidate));
+          if (state?.state !== 'started' || !registeredAll) {
+            if (state?.state === 'started') await disableOne(candidate).catch(() => {});
+            const errMsg = state?.state === 'started'
+              ? '未登记该能力组'
+              : (state?.error ?? `状态为 ${state?.state ?? 'missing'}`);
             throw new HttpError(400, `能力组「${effect.groupTitle}」的替补实现「${effect.pluginTitle}」未能启动（${errMsg}），已保留原组合`);
           }
           activatedReplacements.push(candidate);
@@ -1156,9 +1183,14 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     } catch (error) {
       throw new HttpError(400, `插件 ${name} 的随包版本读不进来：${errorText(error)}`);
     }
+    const previousOff = off();
+    const wasLiveUniqueGroups = uniqueGroupsOf(item.package?.manifest).filter((groupId) => isLiveInGroup(groupId, name));
     const stage = home.storage.temporary('plugin-restore-builtin');
     const backup = join(stage.path, 'package');
     let committed = false;
+    let changedOff = false;
+    const promotedStandbys: string[] = [];
+    const disabledStandbys: string[] = [];
     try {
       await runtime.unload(name);
       item.configDisposer?.();
@@ -1171,6 +1203,25 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         await loadPackage(fallback, { pkg });
         const running = runtime.list().find((info) => info.name === name);
         if (running?.state === 'failed') throw new Error(running.error ?? '随包版本启动失败');
+        const droppedWithPeers = wasLiveUniqueGroups.filter((groupId) =>
+          !hasLiveImplementation(groupId, name) && uniqueMembers(groupId).some((other) => other !== name),
+        );
+        if (droppedWithPeers.length) {
+          const recovery = await recoverUniqueGroups(droppedWithPeers, { exclude: new Set([name]), persist: false });
+          promotedStandbys.push(...recovery.activated);
+          disabledStandbys.push(...recovery.disabled);
+          if (recovery.uncovered.length) {
+            throw new Error(`切回随包版后能力组「${recovery.uncovered.map(groupTitle).join('、')}」无可用替补`);
+          }
+          const nextDisabled = new Set(previousOff);
+          for (const enabledId of recovery.activated) nextDisabled.delete(enabledId);
+          for (const disabledId of recovery.disabled) nextDisabled.add(disabledId);
+          const nextList = [...nextDisabled];
+          if (nextList.length !== previousOff.length || nextList.some((x, i) => x !== previousOff[i])) {
+            changedOff = true;
+            config().set('settings', 'plugins.disabled', nextList);
+          }
+        }
         saveIndex(recordList().filter((record) => record.id !== name));
         registered.set(name, fallback);
         committed = true;
@@ -1178,6 +1229,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         await runtime.unload(name);
         fallback.configDisposer?.();
         delete fallback.configDisposer;
+        for (const standby of promotedStandbys) await disableOne(standby).catch(() => {});
+        if (changedOff) config().set('settings', 'plugins.disabled', previousOff);
         if (existsSync(backup)) {
           if (existsSync(item.dir)) renameSync(item.dir, join(stage.path, 'discarded'));
           renameSync(backup, item.dir);
@@ -1188,6 +1241,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     } finally {
       if (committed || !existsSync(backup)) stage.release();
     }
+    for (const enabledId of promotedStandbys) runtime.emit('plugin.changed', { name: enabledId, kind: 'enabled' });
+    for (const disabledId of disabledStandbys) runtime.emit('plugin.changed', { name: disabledId, kind: 'disabled' });
     runtime.emit('plugin.changed', { name, kind: 'updated' });
     return { name };
   }
