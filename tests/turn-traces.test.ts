@@ -3,7 +3,6 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, statSync, 
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
-import { convertTraceFormat } from '../scripts/convert-trace-format.ts';
 import { migrateHome } from '../scripts/split-traces.ts';
 import type { TurnRecord } from '../src/core/a2a.ts';
 import { appendTurnTrace, readTurnTrace, startTurnTrace, traceFileName, traceFilePath, writeTurnTrace } from '../src/core/turn-traces.ts';
@@ -894,7 +893,7 @@ test('append trace writes only changed parts in place, compacts on settle, and k
   assert.equal(readTurnTrace(topicDir, turnId), undefined);
 });
 
-test('trace reader tolerates an unfinished final line, rejects malformed records, and ignores legacy JSON snapshots', () => {
+test('trace reader tolerates an unfinished final line, rejects malformed records, and still reads snapshots written before journals', () => {
   const topicDir = testDirectory('trace-read-');
   const parts: Part[] = [{ type: 'text', text: 'one' }, { type: 'tool', id: 't1', name: 'shell', status: 'done', output: 'ok' }];
 
@@ -916,54 +915,10 @@ test('trace reader tolerates an unfinished final line, rejects malformed records
 
   const legacyTarget = traceFilePath(topicDir, 'turn_legacy_snapshot')!.replace(/\.jsonl$/, '.json');
   writeFileSync(legacyTarget, JSON.stringify({ turnId: 'turn_legacy_snapshot', parts }));
-  assert.equal(readTurnTrace(topicDir, 'turn_legacy_snapshot'), undefined, 'the reader only accepts the JSONL journal format');
-});
-
-test('one-off trace converter rewrites legacy JSON snapshots into JSONL journals and is idempotent', () => {
-  const home = testDirectory('trace-convert-');
-  const topicDir = join(home, 'topics', 'top_convert');
-  mkdirSync(join(topicDir, 'traces'), { recursive: true });
-  const simple: Part[] = [{ type: 'text', text: 'hello' }, { type: 'tool', id: 't1', name: 'shell', status: 'done', output: 'ok' }];
-  const codexId = 'codex:External-Turn';
-  const codexParts: Part[] = [{ type: 'thinking', text: 'external thought' }];
-  const cleanupParts: Part[] = [{ type: 'text', text: 'already converted' }];
-  const legacyPath = (dir: string, turnId: string) => traceFilePath(dir, turnId)!.replace(/\.jsonl$/, '.json');
-
-  writeFileSync(legacyPath(topicDir, 'turn_one'), `${JSON.stringify({ turnId: 'turn_one', parts: simple })}\n`);
-  writeFileSync(legacyPath(topicDir, codexId), JSON.stringify({ turnId: codexId, parts: codexParts }));
-  // An existing identical target only needs its legacy snapshot removed.
-  writeTurnTrace(topicDir, 'turn_clean', cleanupParts);
-  writeFileSync(legacyPath(topicDir, 'turn_clean'), JSON.stringify({ turnId: 'turn_clean', parts: cleanupParts }));
-
-  // A conflicting pre-existing target fails preflight before anything is changed.
-  const conflictDir = join(home, 'topics', 'top_conflict');
-  mkdirSync(join(conflictDir, 'traces'), { recursive: true });
-  writeFileSync(legacyPath(conflictDir, 'turn_conflict'), JSON.stringify({ turnId: 'turn_conflict', parts: simple }));
-  writeTurnTrace(conflictDir, 'turn_conflict', cleanupParts);
-  assert.throws(() => convertTraceFormat(home), /already exists with different content/);
-  assert.ok(existsSync(legacyPath(conflictDir, 'turn_conflict')));
-  assert.equal(existsSync(traceFilePath(topicDir, 'turn_one')!), false, 'failed preflight converts nothing');
-  unlinkSync(legacyPath(conflictDir, 'turn_conflict'));
-
-  const expected = { converted: 2, cleaned: 1, parts: simple.length + codexParts.length + cleanupParts.length };
-  const dry = convertTraceFormat(home, { dryRun: true });
-  assert.deepEqual(dry, expected);
-  assert.ok(existsSync(legacyPath(topicDir, 'turn_one')));
-  assert.equal(existsSync(traceFilePath(topicDir, 'turn_one')!), false);
-
-  const applied = convertTraceFormat(home);
-  assert.deepEqual(applied, expected);
-  for (const turnId of ['turn_one', codexId, 'turn_clean']) {
-    assert.equal(existsSync(legacyPath(topicDir, turnId)), false);
-  }
-  assert.deepEqual(readTurnTrace(topicDir, 'turn_one'), simple);
-  assert.deepEqual(readTurnTrace(topicDir, codexId), codexParts);
-  assert.deepEqual(readTurnTrace(topicDir, 'turn_clean'), cleanupParts);
-
-  assert.deepEqual(convertTraceFormat(home), { converted: 0, cleaned: 0, parts: 0 });
-
-  // A legacy snapshot whose content points at another turn id is refused.
-  writeFileSync(legacyPath(conflictDir, 'turn_conflict'), JSON.stringify({ turnId: 'turn_other', parts: simple }));
-  assert.throws(() => convertTraceFormat(home), /does not match turn_conflict\.json|does not match/);
-  assert.ok(existsSync(legacyPath(conflictDir, 'turn_conflict')));
+  assert.deepEqual(readTurnTrace(topicDir, 'turn_legacy_snapshot'), parts, 'a snapshot from before journals is read as is');
+  writeFileSync(legacyTarget, JSON.stringify({ turnId: 'turn_other', parts }));
+  assert.equal(readTurnTrace(topicDir, 'turn_legacy_snapshot'), undefined, 'a snapshot naming another turn is refused');
+  const settled: Part[] = [...parts, { type: 'text', text: 'settled' }];
+  writeTurnTrace(topicDir, 'turn_legacy_snapshot', settled);
+  assert.deepEqual(readTurnTrace(topicDir, 'turn_legacy_snapshot'), settled, 'once the turn has a journal, the journal is what is read');
 });
