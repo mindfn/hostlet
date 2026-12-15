@@ -275,8 +275,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       consoleWatcher?.close();
       consoleWatcher = undefined;
     };
-    /** Only an open plan with a console acceptance target needs the served assets' version; until then nothing is hashed or watched. */
-    const consoleNeeded = () => ledger.hasOpenConsoleTarget();
+    /**
+     * Only an open plan with a console acceptance target needs the served assets' version; until then nothing is hashed or
+     * watched. A plans install without the console folder beside it reads the version over HTTP when the plugin starts, as before.
+     */
+    const localConsoleAssets = existsSync(localConsoleAssetsDir);
+    const consoleNeeded = () => !localConsoleAssets || ledger.hasOpenConsoleTarget();
     const refreshConsoleAssetsAsync = async () => {
       if (cardsStopped || !consoleStarted) return;
       if (consoleDigestRunning) {

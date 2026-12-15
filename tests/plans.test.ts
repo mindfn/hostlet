@@ -2343,6 +2343,40 @@ test('console acceptance hashes static files without git and decouples passes fr
   assert.equal(unmet(passed, { host: 'h', commit: 'aaa', plugins: { console: consoleVersion(first, '99887766') } }).length, 1);
 });
 
+test('a plans install without the console folder beside it reads the served console version over HTTP for its first target', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const entry = t.host.runtime.get('entry');
+  const path = join(import.meta.dirname, '..', 'src', 'plugins', 'plans');
+  const installed = await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path }, replace: true }) as { overrides?: string; state: string };
+  assert.deepEqual([installed.overrides, installed.state], ['builtin', 'started']);
+  const book = t.topics.create({ title: 'External console target' });
+  const target = { host: entry.url, plugin: 'console' };
+  const acceptance = [{ entry: 'Console', action: 'Refresh', result: 'Ready', by: 'self', target }];
+  const request = async (method: string, url: string, body?: object) => {
+    const response = await fetch(entry.url + url, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    return { status: response.status, body: await response.json() };
+  };
+  // As before the change, the version is read over HTTP once the reinstalled plugin starts.
+  let created = await request('POST', `/api/topics/${book.id}/plans`, { title: 'First target', doc: summaryDoc(book), acceptance });
+  for (let i = 0; i < 100 && created.status !== 200; i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    created = await request('POST', `/api/topics/${book.id}/plans`, { title: 'First target', doc: summaryDoc(book), acceptance });
+  }
+  assert.equal(created.status, 200, created.body.error);
+  const plain = await request('POST', `/api/topics/${book.id}/plans`, { title: 'Edited to add one', doc: summaryDoc(book) });
+  const edited = await request('PATCH', `/api/plans/${plain.body.id}`, { acceptance });
+  assert.equal(edited.status, 200, edited.body.error);
+  const checked = await request('PATCH', `/api/plans/${created.body.id}`, { check: { id: created.body.acceptance[0].id, state: 'passed' } });
+  // Read over HTTP: the served assets alone, not the local `console@<server>+<assets>` form.
+  assert.match(checked.body.acceptance[0].checked.plugin, /^assets@[0-9a-f]{12}$/);
+  assert.equal(checked.body.acceptance[0].effective, 'passed');
+  for (const id of [created.body.id, plain.body.id]) assert.equal((await request('PATCH', `/api/plans/${id}`, { state: 'done' })).status, 200);
+  const closed = (await request('GET', `/api/plans/${created.body.id}`)).body;
+  assert.equal(closed.acceptance[0].effective, 'passed', 'with no open console target left, the closed pass still holds');
+});
+
 test('a console target tracks live served static assets without host restart and blocks done if console changes or stops', async (ctx) => {
   const { fetchConsoleAssetsDigest } = await import('../src/plugins/plans/acceptance.ts');
   const t = await testHost();
