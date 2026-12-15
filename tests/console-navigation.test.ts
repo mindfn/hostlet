@@ -1784,26 +1784,43 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
   assert.deepEqual(clients[0], {
     name: 'agent', title: 'Client',
     identity: { name: 'Client', avatarPath: '/clients/codex.svg', color: { primary: '#123C34' } },
-    sub: 'codex-cli 0.177.1',
-  }, 'client picker shows client icon and detected version without member preview, capabilities, or status column');
+    meta: 'codex-cli 0.177.1',
+  }, 'client picker shows client icon and inline detected version without member preview, capabilities, or status column');
   assert.deepEqual(clients[1], {
     name: 'acp', title: '通用 ACP',
-    identity: { name: '通用 ACP' },
-    sub: '',
-  }, 'client without icon or version falls back cleanly');
+    identity: { name: 'ACP' },
+    meta: '',
+  }, 'generic ACP without an icon uses its template name (A) rather than the Chinese title initial');
   assert.deepEqual(clients[3], {
     name: 'missing-cli', title: 'Missing CLI',
     identity: { name: 'Missing CLI', avatarPath: '/clients/kimi.svg' },
-    sub: '没有找到 kimi 命令',
-  }, 'missing client with a detection note keeps one subtitle without duplicating a status badge');
+    meta: '没有找到 kimi 命令',
+  }, 'missing client with a detection note keeps one inline hint without duplicating a status badge');
   assert.deepEqual(clients[4], {
     name: 'missing-bare', title: 'Missing Bare',
     identity: { name: 'Missing Bare', avatarPath: '/clients/claude.svg' },
-    sub: '未检测到默认命令',
-  }, 'missing client without a detection note falls back to the missing-command hint in sub');
+    meta: '未检测到默认命令',
+  }, 'missing client without a detection note falls back to the missing-command hint inline');
   const clientRow = pdl.views['dlg.hlClients'].blocks[0].row;
-  assert.equal(clientRow.inline, undefined, 'dlg.hlClients drops redundant inline member preview');
+  assert.equal(clientRow.layout, 'line', 'dlg.hlClients renders client name and version on one line');
+  assert.equal(clientRow.sub, undefined, 'dlg.hlClients omits the second subtitle line');
+  assert.deepEqual(clientRow.inline, [{ text: '@meta', variant: 'meta', tip: '@meta', when: '@meta' }], 'dlg.hlClients renders detected version or missing note inline');
   assert.equal(clientRow.aside, undefined, 'dlg.hlClients omits shared aside column so narrow viewports keep versions readable');
+  assert.match(
+    read('pdl/library/css/rows.css'),
+    /\.lr\[data-layout="line"\]\s*>\s*\.lr-head\s*>\s*\.lr-main\s*>\s*\.lr-line\s*>\s*\.vw-meta\s*\{\s*flex:\s*1\s+1\s+0;\s*min-width:\s*0;\s*max-width:\s*max-content;\s*\}/,
+    'single-line rows adaptively truncate inline meta without squeezing client titles or action buttons',
+  );
+  const renderNav = consoleNav(true);
+  renderNav.load('pdl/engine/pdl-doc.js', 'pdl/library/registry.js', 'pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js',
+    'pdl/library/page.js', 'pdl/library/identity.js', 'pdl/library/blocks.js', 'pdl/library/rows.js');
+  renderNav.run('PDL_WHO.member = { palette: [] }; IO.port = { file: (p) => p };');
+  const clientRowsHtml = renderNav.run(`
+    ${JSON.stringify(clients.slice(0, 2))}.map((item) => pvRowHtml(${JSON.stringify(clientRow)}, item, {}, 'hl-clients')).join('')
+  `) as string;
+  assert.match(clientRowsHtml, /<span class="lr-line"><span class="lr-title">Client<\/span><span class="vw-meta"[^>]*data-tip="codex-cli 0\.177\.1"[^>]*>codex-cli 0\.177\.1<\/span><\/span>/);
+  assert.match(clientRowsHtml, /aria-label="ACP"[^>]*>A<\/span>/);
+  assert.doesNotMatch(clientRowsHtml, />通<\/span>/);
   run("hlQuickMember(HLP.adapters[0]).options.env.LANG = 'en'");
   assert.equal(run('HLP.adapters[0].memberTemplate.options.env.LANG'), 'zh');
 
