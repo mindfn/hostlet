@@ -53,7 +53,7 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   }
   const problems = await packages.load(extra);
   runtime.get('topics').purgeExpired();
-  await runtime.finishStart();
+  await runtime.finishStart(packages.recoverReadyFailures);
   const failed = runtime.list().filter((p) => p.state === 'failed');
   for (const plugin of failed) {
     log('host', `plugin ${plugin.name} is ${plugin.state}`, plugin.error);

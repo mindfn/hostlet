@@ -271,12 +271,24 @@ export class Runtime {
 
   get ready(): boolean { return this.started; }
 
-  async finishStart(): Promise<void> {
+  async finishStart(recover?: (failed: ReadonlySet<string>) => Promise<ReadonlySet<string>>): Promise<void> {
     if (this.started) return;
     this.started = true;
+    let failed = await this.runReady();
+    // Only newly activated standbys need their own ready hooks. Never replay healthy plugins.
+    while (failed.size && recover) {
+      const activated = await recover(failed);
+      if (!activated.size) break;
+      failed = await this.runReady(activated);
+    }
+    this.emit('host.started', {});
+  }
+
+  private async runReady(only?: ReadonlySet<string>) {
+    const failed = new Set<string>();
     await Promise.all([...(this.listeners.get('hook:host.ready') ?? [])].map(async (fn) => {
       const entry = this.hookOwners.get(fn);
-      if (!entry) return;
+      if (!entry || (only && !only.has(entry.plugin.name))) return;
       const ctx = entry.ctx;
       if (!ctx) return;
       try {
@@ -284,10 +296,13 @@ export class Runtime {
           this.span('hook.dispatch', { hook: 'host.ready', plugin: ctx.name }, () => fn({})));
       } catch (error) {
         if (entry.plugin.core) this.onError(`host.ready in ${ctx.name}`, error);
-        else await this.fail(entry, ctx, 'host.ready', error);
+        else if (entry.ctx === ctx) {
+          failed.add(ctx.name);
+          await this.fail(entry, ctx, 'host.ready', error);
+        }
       }
     }));
-    this.emit('host.started', {});
+    return failed;
   }
 
   /** Each load owns only this plugin's start. */

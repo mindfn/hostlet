@@ -566,14 +566,27 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     });
     await Promise.all([...starts, ...extra.map((plugin) => runtime.load(plugin, { stopped: disabled.has(plugin.name) }))]);
 
-    // If the selected winner for a unique group failed to start or register, fall back in priority order.
-    let fallbackChanged = false;
+    await startStandbys(uniqueByGroup, disabled);
+    return problems;
+  }
+
+  function recoverReadyFailures(failed: ReadonlySet<string>) {
+    const affected = new Map<string, string[]>();
+    for (const id of failed) {
+      for (const group of uniqueGroupsOf(manifestOf(id))) affected.set(group, uniqueMembers(group));
+    }
+    return startStandbys(affected, new Set(off()));
+  }
+
+  // Both start and ready failures release the same registrations. Each provider gets one attempt per boot.
+  async function startStandbys(uniqueByGroup: ReadonlyMap<string, string[]>, disabled: Set<string>) {
+    const activated = new Set<string>();
     for (const [groupId, members] of uniqueByGroup) {
       if (hasLiveImplementation(groupId)) continue;
       const failedWinners = members.filter((id) => !disabled.has(id));
       const candidates = members
-        .filter((id) => disabled.has(id) && canTakeOverUnique(id, new Set(), new Set(failedWinners)))
-        .sort(compareGroupMember(new Set(), failedPlugins()));
+        .filter((id) => disabled.has(id) && runtimeState(id) !== 'failed' && canTakeOverUnique(id, new Set(), new Set(failedWinners)))
+        .sort(compareGroupMember(new Set()));
       for (const candidate of candidates) {
         const item = registered.get(candidate);
         if (!item) continue;
@@ -585,10 +598,10 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
           if (runtime.list().some((info) => info.name === candidate)) await runtime.enable(candidate);
           else await loadPackage(item, { pkg: item.package, stopped: false, boot: true });
           const candidateGroups = uniqueGroupsOf(manifestOf(candidate));
-          if (isStarted(candidate) && candidateGroups.every((og) => hasLiveImplementation(og, candidate))) {
+          if (isLiveInGroup(groupId, candidate) && candidateGroups.every((og) => hasLiveImplementation(og, candidate))) {
             for (const broken of failedWinners) disabled.add(broken);
             disabled.delete(candidate);
-            fallbackChanged = true;
+            activated.add(candidate);
             log('host', `能力组「${groupTitle(groupId)}」首选实现启动失败，已按优先级回退至 ${candidate}`);
             break;
           }
@@ -598,8 +611,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         }
       }
     }
-    if (fallbackChanged) config().set('settings', 'plugins.disabled', [...disabled]);
-    return problems;
+    if (activated.size) config().set('settings', 'plugins.disabled', [...disabled]);
+    return activated;
   }
 
   async function discoverId(pkg: PluginPackage, dir: string, source: Source): Promise<string> {
@@ -1534,5 +1547,5 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       }));
     },
   };
-  return { plugin, load };
+  return { plugin, load, recoverReadyFailures };
 }

@@ -168,6 +168,44 @@ test('falling back to a working implementation preserves the failed boot record 
   assert.match(notices[0]!.text, /primary failed/);
 });
 
+test('ready failure promotes an actual standby before settling, without retrying failed providers', async (t) => {
+  const home = testDirectory('ready-fallback-');
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.startTimeoutMs': 500 }));
+  const steps = {
+    'test-a': "throw new Error('ready failed')",
+    'test-b': 'return new Promise(() => {})',
+    'test-c': "ctx.provide('probeValue', 3)",
+  };
+  const installed = Object.entries(steps).map(([id, ready]) => {
+    const path = join(home, 'plugins', id);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, 'plugin.yaml'), 'pluginId: ' + id + '\nimplements: [memory]\n');
+    writeFileSync(join(path, 'index.mjs'), `export default { name: '${id}', start(ctx) {
+      ctx.implement('memory', {});
+      ctx.hook('host.ready', () => { ${ready}; });
+    }};`);
+    return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
+  });
+  writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed }));
+  const settled: string[][] = [];
+  let readyCount = 0;
+  const h = await testHost(home, [{ name: 'observer', start(ctx) {
+    ctx.hook('host.ready', () => { readyCount++; });
+    ctx.on('plugins.settled', ({ failed }) => {
+      settled.push([ctx.when('probeValue')?.toString() ?? 'absent', ...failed.map((p) => p.name)]);
+    });
+  } }]);
+  t.after(() => h.close());
+  const { runtime } = h.host;
+  assert.equal(runtime.implementation('memory')?.plugin, 'test-c');
+  assert.deepEqual(settled, [['3', 'test-a', 'test-b']]);
+  assert.equal(readyCount, 1);
+  assert.equal(runtime.list().find((p) => p.name === 'test-a')?.error, 'ready failed');
+  assert.equal(runtime.list().find((p) => p.name === 'test-b')?.error, 'host.ready timed out after 500 ms');
+  assert.deepEqual(h.config.get<string[]>('settings', 'plugins.disabled').toSorted(), ['test-a', 'test-b']);
+  assert.equal(runtime.get('notices').list().filter((n) => n.key?.startsWith('plugin.failed:test-')).length, 2);
+});
+
 test('restart migration preflights all files, preserves ops settings and consumes each source once', () => {
   const home = testDirectory('ops-migration-');
   const from = join(home, 'plugins', 'restart'), to = join(home, 'plugins', 'ops');

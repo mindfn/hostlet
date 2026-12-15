@@ -1047,7 +1047,7 @@ test('bundled packages share configuration, persistence and reloading with insta
   t.after(() => runtime.shutdown(true));
   for (const plugin of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(plugin);
   assert.deepEqual(await packages.load([], root), []);
-  await runtime.finishStart();
+  await runtime.finishStart(packages.recoverReadyFailures);
   assert.ok(!runtime.list().some(({ name }) => name === 'unlisted'), 'only the shipped index registers packages');
 
   const path = runtime.get('entry').url + '/api/plugins';
@@ -2966,7 +2966,7 @@ test('unique capability group enforces priority (enabled > built-in > other), un
     const packages = pluginPackages(home, runtime, groups);
     for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
     const problems = await packages.load([], builtinRoot);
-    await runtime.finishStart();
+    await runtime.finishStart(packages.recoverReadyFailures);
     return { home, runtime, problems, url: runtime.get('entry').url, stop: () => runtime.shutdown(true) };
   };
 
@@ -3050,7 +3050,7 @@ test('multiple capability group allows concurrent implementations without confli
     const packages = pluginPackages(home, runtime, customGroups);
     for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
     await packages.load([], builtinRoot);
-    await runtime.finishStart();
+    await runtime.finishStart(packages.recoverReadyFailures);
     return { runtime, url: runtime.get('entry').url, stop: () => runtime.shutdown(true) };
   };
 
