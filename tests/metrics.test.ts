@@ -42,7 +42,9 @@ test('metrics are off by default, start without reloading, and retain history wh
   };
   const readSettings = async () => {
     const projected = await invoke('host.config', { scope: 'plugin:ops' }) as { groups: { fields: { key: string; value: unknown }[] }[] };
-    return Object.fromEntries(projected.groups[0]!.fields.map((field) => [field.key, field.value]));
+    return Object.fromEntries(projected.groups[0]!.fields
+      .filter(({ key }) => ['metrics', 'trace', 'otlpEndpoint'].includes(key))
+      .map((field) => [field.key, field.value]));
   };
   const summary = async () => (await fetch(url + '/api/ops/metrics?kind=http&window=100')).json();
   assert.deepEqual(await readSettings(), { metrics: false, trace: false, otlpEndpoint: null });

@@ -11,7 +11,7 @@ A small local host where people and agent CLIs (Codex, Kimi, Devin, Claude…) w
 
 ## Layout
 
-- `src/runtime/` — plugin runtime: services by name, start order from `needs`, registrations undone on unload, events
+- `src/runtime/` — plugin runtime: concurrent plugin startup, optional service bindings via `ctx.when`, registration cleanup, events
 - `src/core/` — the parts that cannot be unloaded: store, config, topics, messages, a2a, instances, push, entry
 - `src/plugins/` — everything else, each a plugin: adapters, prompt, members…
 - `packages/adapter-kit/` — the local npm library for adapter and RPC clients. The host build compiles it and the npm package bundles it.

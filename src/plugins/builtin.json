@@ -1,8 +1,8 @@
 {
   "installed": [
     {"id": "prompt", "version": null, "source": {"kind": "builtin", "path": "./prompt"}, "installedAt": 0, "updatedAt": 0},
-    {"id": "tools", "version": null, "source": {"kind": "builtin", "path": "./tools"}, "installedAt": 0, "updatedAt": 0},
     {"id": "cards", "version": null, "source": {"kind": "builtin", "path": "./cards"}, "installedAt": 0, "updatedAt": 0},
+    {"id": "tools", "version": null, "source": {"kind": "builtin", "path": "./tools"}, "installedAt": 0, "updatedAt": 0},
     {"id": "ask-choice", "version": null, "source": {"kind": "builtin", "path": "./ask-choice"}, "installedAt": 0, "updatedAt": 0},
     {"id": "models", "version": null, "source": {"kind": "builtin", "path": "./models"}, "installedAt": 0, "updatedAt": 0},
     {"id": "host-api", "version": null, "source": {"kind": "builtin", "path": "./host-api"}, "installedAt": 0, "updatedAt": 0},

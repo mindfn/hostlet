@@ -943,7 +943,8 @@ function sourceChoiceFixture(read: (topic: Topic) => unknown) {
   };
   const ctx = {
     runtime: { ready: true, onError: () => undefined },
-    get: (name: string) => name === 'cards' ? cards : { get: () => topic },
+    get: () => ({ get: () => topic }),
+    when: (name: string, use?: (value: typeof cards) => unknown) => name === 'cards' ? (use ? use(cards) : cards) : undefined,
     hook: () => undefined,
     on: (event: string, listener: (arg: { message: Message; accept: (consume: typeof answering) => void }) => void) => {
       if (event === 'card.answering') answeringListener = listener;

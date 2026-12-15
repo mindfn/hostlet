@@ -45,7 +45,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明能力组及其基数（`unique` 或 `multi
 
 | 模块 | 只管什么 | 自己的数据 |
 |---|---|---|
-| 插件运行时 | 服务登记、依赖顺序、可撤销注册、事件分发、插件装卸 | 已装插件清单 |
+| 插件运行时 | 独立并发启动、服务绑定、可撤销注册、事件分发、插件装卸 | 已装插件清单 |
 | 存储 | 提供嵌入式数据库和事务；表归各模块自己 | 无 |
 | 配置 | 配置项声明、分作用域读写、变更事件；密钥分开存 | 配置、密钥 |
 | 主题 | 树、属性、引用目录、摘要、草稿 | 主题树、草稿 |
@@ -157,7 +157,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明能力组及其基数（`unique` 或 `multi
 ### 4.1 四个机制
 
 1. **服务按名字登记。** 插件按名字取服务，不引用具体实现。
-2. **声明依赖，由依赖决定启动顺序。** 插件声明自己需要哪些服务，这些服务就绪后才启动；停止顺序相反。没有手写的启动序列。
+2. **核心先就位，插件并发启动。** 核心模块按顺序启动。管理器完成清单校验和能力组选择后，并发准备插件包，按清单顺序发起全部启用项的启动。每次启动与每个 `host.ready` 钩子独立限时，`plugins.startTimeoutMs` 默认 30000 毫秒。插件失败或超时则撤回注册，状态记为 `failed` 并保存原因。同步代码阻塞事件循环时，定时器也会延迟。Dex (@codex)
 3. **注册可撤销。** 插件注册的每样东西都绑在这个插件上，卸载时全部撤掉。包括：服务、事件监听、成员工具、接口路由、配置声明、适配器、定时任务、PDL 片段。
 4. **带类型的事件。** 三种分发方式：只观察、按序且可返回内容、可包装改写。
 
@@ -165,7 +165,8 @@ SDK 通过 `CAPABILITY_GROUPS` 声明能力组及其基数（`unique` 或 `multi
 
 `runtime.emit` 调用由 `ctx.on` 注册的观察者，并将回调抛错或返回的 Promise 拒绝交给 `runtime.onError`。发布方保留同步回调的时序，异步回调返回后继续执行。`resource.changed` 在资源变更后用微任务发布。
 
-- `plugin.changed` 带 `{ name, kind }`。插件管理在安装、更新、卸载、启停写入生效或热重载完成后发布。热重载完成后，目标与实际级联重启的插件分别发布一条 `reloaded`，让订阅方在依赖就绪后按实际提供者重建注册。控制台订阅以更新插件清单。Dex (@codex)
+- `plugin.changed` 带 `{ name, kind }`。热重载只为被重载的插件发一次 `reloaded`。管理器的 `starting`、`started`、`failed` 和 `stopped` 状态用于插件清单。并发就绪回调结束后，管理器一次性发布 `plugins.settled`，载荷为 `{ failed: [{ name, error }] }`，包含包读取失败。运维插件按失败项写通知。Dex (@codex)
+- 从 `ctx.get` 取核心服务。用 `ctx.when(name, use)` 绑定其他插件的服务。提供者启动成功后运行回调，回调返回的撤销函数以及经上下文登记的副作用在任一方停用时撤回，服务回来后自动重新登记。只需在操作中读取一次时，用 `ctx.when(name)` 获取当前服务，缺席时返回 `undefined`。缺少服务只影响相关功能。Dex (@codex)
 - `skills.changed` 与 `mcp.changed` 带名称、变更类型及适用的主题编号。主题编号省略时适用于全局来源。默认开关用 `switched` 携带 `on`，主题开关用 `overridden` 携带 `on`，其中 `null` 表示恢复继承。来源选择用 `selected` 携带 `choice`，Skill 还携带 `place`，清除选择时 `choice` 为 `null`。Skill 安装或覆盖成功时发布 `installed`。外部 MCP 管理发布 `added`、`updated`、`removed`。控制台订阅以更新扩展清单及受影响主题的配置。Skill 文件及继承来源在读取时解析，空闲实例接下一轮时核对。三类事件均通过 `hostlet/sdk` 的 `Events` 导出。
 
 ### 4.2 一个插件的形状
@@ -173,18 +174,14 @@ SDK 通过 `CAPABILITY_GROUPS` 声明能力组及其基数（`unique` 或 `multi
 ```ts
 export default {
   name: 'inbox',
-  needs: ['store', 'config', 'messages'],
   start(ctx) {
-    ctx.provide('inbox', service)        // 提供服务
-    ctx.on('turn.ended', handler)        // 监听事件
-    ctx.tool({ name, input, run })       // 给成员的工具，汇成这个插件的 MCP 服务（`6.6）
-    ctx.mcp({ name, command, args })     // 声明一个外部 MCP 服务
-    ctx.hook('skills.dirs', () => dir)   // 自带的 skill：插件目录下的 skills/（`6.6）
-    ctx.get('members').register(ctx, { name, handle })   // 登记插件成员身份，需在 needs 声明 members（`5.3）
-    entry.op({ name, about, input, http, agent, topic, tool, run })   // 宿主能被要求做的一件事，声明一次（`9.2）
-    ctx.route('GET', '/api/inbox', fn)   // 不是操作的路由（流、上传）
-    ctx.config({ key, type, default })   // 配置声明
-    ctx.console(fragment)                // PDL 片段
+    const entry = ctx.get('entry')
+    ctx.provide('inbox', service)
+    ctx.on('turn.ended', handler)
+    ctx.hook('skills.dirs', () => dir)
+    ctx.get('members').register(ctx, { name, handle })
+    ctx.effect(entry.op({ name, about, input, http, agent, topic, tool, run }))
+    ctx.when('schedule', schedule => schedule.register(task, actor))
   },
   stop({ force }) {}                     // 可选；注册的撤销由运行时做
 }
@@ -792,6 +789,8 @@ manager.stop(scope, { force })
 
 ### 9.1 从里面重启宿主
 
+运维（`ops`）承接受控重启、插件启动失败通知、用量和诊断，保留原重启操作、HTTP 地址和控制台入口。`recovery` 独立处理回合恢复。升级时在旧宿主退出后、新宿主启动前运行 `node scripts/migrate-restart-to-ops.ts HOME --apply`，把重启设置和待发回执迁到 `plugins/ops/`。不带 `--apply` 可预览。脚本先检查冲突，在 `HOME/backups/` 保存原件。Dex (@codex)
+
 宿主核心、运行时、SDK 和共享代码经整机重启重新加载。运行中的非核心插件用 `host.plugin_reload` 读取包内代码，控制台静态文件随页面刷新生效。成员的热载成功或失败回执都追加一行核心状态：进程启动提交、当前磁盘提交、重启是否已排队（未生效）；未排队且确有核心差异时也明确标出尚未生效。安装包读取自身 `package.json` 版本，不读外层项目的 Git。核心通过 `host.restart_pending` 钩子读取 `{ queued, coreChanged }`，队列和按实际加载范围判定核心差异都仍由重启能力提供方拥有。失败回执先保留成员原有的参数 Schema、路由与 `topic_reach` 指引，再按操作声明的 `errorSuffix` 追加状态，直接 `invoke` 仍抛原异常，HTTP 沿用原状态码；启动时有未提交改动而无法确认新增核心差异时，不追加告警。Umbra (@kimi)
 
 - 源码的 `npm start` 和全局安装的 `hostlet` 共用 `bin/hostlet.js`。这个父进程启动宿主，子进程以 75 退出时重新拉起。只有经此父进程启动的宿主接受自重启。发行包使用 `dist/main.js`。重启回执在源码仓库标识 Git 修订，在安装目录读取 `package.json` 的版本。
@@ -804,10 +803,10 @@ manager.stop(scope, { force })
 - **到收尾时限后继续等待**。`waitMinutes`（默认 10 分钟）控制标记收尾超时的时间。`a2a.hold` 保持暂停，新消息照常保存。等待清单标明超时回合及不能中途追加的成员。只有机主能从清单停止指定回合、确认不等收尾直接重启（`force: true`）或取消重启（`DELETE`）。取消或试启失败时恢复投递。
 - **走之前代码变过就再试**：`src/` 下的文件自上次试过之后变了（路径、大小、修改时间），退出前再试一次。没过就不退出，告诉每个发起者，请求留着，代码再变时自动再试。
 - **起来之后**：每个发起的成员在对应主题收到重启回执，包含运行版本、插件状态和发起备注。入队与完成回执都和热载回执一样并列显示运行中核心提交、磁盘核心提交与重启排队状态；完成回执的排队状态取发送时当前队列，并另保留进程启动时的重启前版本。为重启完成收尾的成员会被唤醒继续工作。发往主题主线的成员通知（重启完成唤醒、撤回收尾、复检失败和取消通知）按同主题、同正文合并为单条多目标消息发出，带独立备注或耗时的发起人保持各自消息。被 `force` 打断的回合按 `7.5 续在原回复上，重启回执随恢复提示交付。发起人从收件箱收到通知。未读消息照常投递。
-- `--check` 保留重启回执记录。真实启动投递成员唤醒消息并保存机主完成通知后，才消费 `plugins/restart/pending.json`。投递前退出时，下次启动继续处理。
+- `--check` 保留重启回执记录。真实启动投递成员唤醒消息并保存机主完成通知后，才消费 `plugins/ops/pending.json`。投递前退出时，下次启动继续处理。
 - **从输入区的「待重启」打开等待清单**，查看主题引用、回合运行时长和试启报错，执行机主操作。收件箱通知、`GET /api/host/restart` 和 `restart.changed` 使用同一份状态快照。清除收件箱通知后仍可从输入区打开清单。按钮、清单弹窗和投递提示由 `restart` 插件经 PDL 插入。片段挂载时读一次状态，之后只按事件更新。首次连接或重连事件流时，插件把当前状态推给该连接。`waiting.next` 给出下一次将来的阶段截止点，缺省为 `null`。「稍后提醒」状态仍可读取，`waiting.detail` 此时为 `null`。取消、完成或停用插件时清除等待状态，机主结果回执独立保留。
 - **后台任务和运行中的日程逐项列出**。后台任务行显示成员、所属主题和命令摘要。日程行显示任务说明或操作名，并在有归属主题时显示主题。点击主题名可打开对应主题。
-- **收尾期间发消息**，主线和楼内的消息照常保存。重启暂停开新回合时，当前主题没有运行中的回合，且机主发出的消息仍有可投递成员未读，`restart` 插件插入消息流的提示显示「消息已保存，宿主正在为重启收尾，恢复后会自动投递」。恢复开回合、开始处理或相关未读清空后，提示收起。
+- **收尾期间发消息**，主线和楼内的消息照常保存。重启暂停开新回合时，当前主题没有运行中的回合，且机主发出的消息仍有可投递成员未读，运维插件插入消息流的提示显示「消息已保存，宿主正在为重启收尾，恢复后会自动投递」。恢复开回合、开始处理或相关未读清空后，提示收起。
 
 ### 9.2 宿主的接口：声明一次
 
