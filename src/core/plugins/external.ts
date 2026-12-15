@@ -836,22 +836,35 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     const vacated = wasLiveUniqueGroups.filter((groupId) => !hasLiveImplementation(groupId, name));
     if (vacated.length) {
       const previousOff = off();
-      const recovery = await recoverUniqueGroups(vacated, { exclude: new Set([name]) });
-      const nextDisabled = new Set(previousOff);
-      for (const enabledId of recovery.activated) nextDisabled.delete(enabledId);
-      for (const disabledId of recovery.disabled) nextDisabled.add(disabledId);
-      if (recovery.activated.length && !isStarted(name)) nextDisabled.add(name);
-      const nextList = [...nextDisabled];
-      if (nextList.length !== previousOff.length || nextList.some((x, i) => x !== previousOff[i])) {
-        try {
-          config().set('settings', 'plugins.disabled', nextList);
-        } catch (error) {
-          for (const standby of recovery.activated) await disableOne(standby).catch(() => {});
-          throw error;
+      const activated: string[] = [];
+      const disabledPeers: string[] = [];
+      let changedOff = false;
+      try {
+        const recovery = await recoverUniqueGroups(vacated, { exclude: new Set([name]) });
+        activated.push(...recovery.activated);
+        disabledPeers.push(...recovery.disabled);
+        if (recovery.uncovered.length) {
+          throw new HttpError(400, `热重载「${pluginLabel(name)}」后能力组「${recovery.uncovered.map(groupTitle).join('、')}」无可用替补`);
         }
+        const nextDisabled = new Set(previousOff);
+        for (const enabledId of activated) nextDisabled.delete(enabledId);
+        for (const disabledId of disabledPeers) nextDisabled.add(disabledId);
+        if (activated.length && !isStarted(name)) nextDisabled.add(name);
+        const nextList = [...nextDisabled];
+        if (nextList.length !== previousOff.length || nextList.some((x, i) => x !== previousOff[i])) {
+          config().set('settings', 'plugins.disabled', nextList);
+          changedOff = true;
+        }
+      } catch (error) {
+        for (const standby of activated) await disableOne(standby).catch(() => {});
+        if (changedOff) {
+          try { config().set('settings', 'plugins.disabled', previousOff); } catch (rollbackError) { log('host', `插件 ${name} 热重载回滚停用名单失败`, rollbackError); }
+        }
+        if (!isStarted(name)) await enableOne(name).catch(() => {});
+        throw error;
       }
-      for (const id of recovery.disabled) runtime.emit('plugin.changed', { name: id, kind: 'disabled' });
-      for (const id of recovery.activated) runtime.emit('plugin.changed', { name: id, kind: 'enabled' });
+      for (const id of disabledPeers) runtime.emit('plugin.changed', { name: id, kind: 'disabled' });
+      for (const id of activated) runtime.emit('plugin.changed', { name: id, kind: 'enabled' });
     }
     runtime.emit('plugin.changed', { name, kind: 'reloaded' });
     return runtime.list().filter((plugin) => plugin.name === name);

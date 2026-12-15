@@ -3656,4 +3656,51 @@ test('unique capability group preserves live registrations across dual-group swi
     assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
     assert.equal((await (await fetch(`${url}/api/plugins/cap-ro-b`)).json() as { state: string }).state, 'stopped');
   }
+
+  // 15. Reload failure on a dual-group provider rolls back partial standbys and restores A when handover is uncovered or config save fails.
+  for (const mode of ['broken', 'save-fail'] as const) {
+    const changes: [string, string][] = [];
+    const t = await testHost(undefined, [{
+      name: 'cap-reload-observer',
+      start(c) { c.on('plugin.changed', (p) => changes.push([p.name, p.kind])); },
+    }]);
+    ctx.after(() => t.close());
+    const url = t.host.url;
+    const flag = join(testDirectory('cap-rld-flag-'), 'fail-once');
+    const dirA = testDirectory('cap-rld-tx-a-');
+    writeFileSync(join(dirA, 'plugin.yaml'), 'pluginId: cap-rld-tx-a\nname: cap-rld-tx-a\nimplements: [memory, permission-prompt]\n');
+    writeFileSync(join(dirA, 'index.mjs'), [
+      "import { existsSync, unlinkSync } from 'node:fs';",
+      `const flag = ${JSON.stringify(flag)};`,
+      "export default { name: 'cap-rld-tx-a', start(c) {",
+      "  if (existsSync(flag)) { unlinkSync(flag); throw new Error('one-shot reload fail'); }",
+      "  c.implement('memory', { name: 'cap-rld-tx-a' });",
+      "  c.implement('permission-prompt', () => true);",
+      '} };',
+    ].join('\n'));
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(dirA))).status, 200);
+    assert.equal((await confirmSwitch(url, 'cap-rld-tx-a', 'enable')).status, 200);
+    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(
+      testDirectory('cap-rld-tx-b-'), 'cap-rld-tx-b', { implements: ['memory'], failStart: mode === 'broken' },
+    )))).status, 200);
+    changes.length = 0;
+    writeFileSync(flag, '1');
+    const origSet = t.config.set;
+    if (mode === 'save-fail') {
+      t.config.set = ((scope: string, key: string, value: unknown, ...rest: unknown[]) => {
+        if (scope === 'settings' && key === 'plugins.disabled') throw new Error('simulated reload save error');
+        return (origSet as (...a: unknown[]) => unknown).call(t.config, scope, key, value, ...rest);
+      }) as typeof t.config.set;
+    }
+    try {
+      const res = await fetch(`${url}/api/plugins/cap-rld-tx-a/reload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      assert.ok(res.status >= 400);
+    } finally {
+      t.config.set = origSet;
+    }
+    assert.deepEqual(providers(t, 'memory'), ['cap-rld-tx-a']);
+    assert.deepEqual(providers(t, 'permission-prompt'), ['cap-rld-tx-a']);
+    assert.equal((await (await fetch(`${url}/api/plugins/cards`)).json() as { state: string }).state, 'stopped');
+    assert.deepEqual(changes, []);
+  }
 });
