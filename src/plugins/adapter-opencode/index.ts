@@ -1,33 +1,13 @@
 import { existsSync, writeFileSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import semver from 'semver';
 import { acpClientPlugin, windowTokens, upstreamCode } from '@hostlet/adapter-kit';
 import type { Home } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 
 const runOpencode = promisify(execFile);
-
-// OpenCode 2.5.0 required an experimental flag. 2.5.1 ships Google AI Ultra in every build.
-// Asking auth login for a fictitious method starts a server and downloads the model catalog.
-function versionProbe() {
-  let cached: { key: string; result: Promise<string | undefined> } | undefined;
-  return async (command: string, args: readonly string[]) => {
-    const path = await sdk.commandPath(command);
-    const file = path && await stat(path).catch(() => undefined);
-    if (!file) return undefined;
-    const key = JSON.stringify([path, sdk.fileVersion(file), args]);
-    if (cached?.key === key) return cached.result;
-    const result = sdk.firstLine(command, args);
-    cached = { key, result };
-    const version = await result;
-    if (!version && cached?.result === result) cached = undefined;
-    return version;
-  };
-}
 
 /**
  * Validate the official `auth list --format json` shape and return the plan credential. Status and logout share this
@@ -88,9 +68,8 @@ export function planLogout(stdout: string): [string, ...string[]] | undefined {
  * picks another. Appending during a turn has not been measured, so it is not declared.
  */
 export function opencodeAdapterPlugin(home: Home) {
-  const firstLine = versionProbe();
   return acpClientPlugin(
-    { ...sdk, firstLine },
+    sdk,
     {
       id: 'opencode', title: 'opencode', command: 'opencode', args: ['acp'],
       memberTemplate: { name: 'Tilde', color: { primary: '#3DD6D0' }, avatarPath: '/avatars/opencode.svg', options: { handoffAt: 0.85 } },
@@ -126,11 +105,6 @@ export function opencodeAdapterPlugin(home: Home) {
       // service, so it never reads the owner's login, legacy auth.json or another account's; HOME and XDG_CONFIG_HOME
       // stay untouched so the member's tools keep their usual git/gh environment.
       account: {
-        async available() {
-          const line = await firstLine('opencode', ['--version']);
-          const version = line && semver.parse(line.replace(/^opencode\s+/i, ''));
-          return !!version && semver.gte(version, '2.5.1');
-        },
         // The account directory holds only the client database. Prime it once with an isolated data dir so v2's
         // legacy credential import reads nothing from the owner's data; after that the member runs with its real
         // HOME/XDG and this database, so its tools keep their usual git/gh environment.

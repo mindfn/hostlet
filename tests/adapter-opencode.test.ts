@@ -59,7 +59,7 @@ test('OpenCode factory and testHost start without launching OpenCode or connecti
   assertIdle();
 });
 
-test('OpenCode account discovery and creation share one version read per executable', { skip: process.platform === 'win32' }, async (t) => {
+test('OpenCode exposes its account method statically and skips model downloads on account operations', { skip: process.platform === 'win32' }, async (t) => {
   isolatePath(t);
   const cli = fakeOpencode();
   const h = await testHost();
@@ -76,36 +76,27 @@ test('OpenCode account discovery and creation share one version read per executa
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ adapter: 'opencode', name: 'Plan', method: 'google-ai-plan' }),
   });
-  const clients = '/api/keys/accounts/clients';
+
+  // Listing keys stays completely offline; account client discovery only runs standard detect (--version).
   assert.equal((await fetch(h.host.url + '/api/keys')).status, 200);
   assert.deepEqual(cli.calls(), []);
-  cli.install('opencode v2.5.0');
-  assert.equal((await add()).status, 409);
-  assert.equal(await find(clients), undefined);
-  assert.equal((await find('/api/adapters')).capabilities.account, false);
+  const catalog = await find('/api/keys/accounts/clients');
+  assert.equal(catalog.methods[0].id, 'google-ai-plan');
   assert.deepEqual(cli.calls(), ['--version']);
 
-  cli.install('2.5.1');
-  const [catalog, adapter] = await Promise.all([find(clients), find('/api/adapters')]);
-  assert.equal(catalog.methods[0].id, 'google-ai-plan');
+  // Adapter discovery exposes account statically and only runs detect (--version), never standalone auth probes.
+  const adapter = await find('/api/adapters');
+  assert.equal(adapter.capabilities.account, true);
   assert.deepEqual(adapter.capabilities.accountMethods, catalog.methods);
-  assert.equal(adapter.detected.version, '2.5.1');
+  assert.equal(adapter.detected.version, 'opencode v2.5.1');
   assert.deepEqual(cli.calls(), ['--version', '--version']);
+
+  // Only explicit creation primes the account database and checks its sign-in state, both with model downloads disabled.
   const created = await add();
   assert.equal(created.status, 200);
   assert.equal((await created.json()).loggedIn, false);
-  // Only explicit creation primes the account database and then checks its sign-in state.
   const list = '--standalone auth list --format json';
   assert.deepEqual(cli.calls(), ['--version', '--version', list, list]);
-
-  const other = fakeOpencode();
-  other.install('1.17.3');
-  assert.equal((await add()).status, 409);
-  other.install('not-a-version');
-  assert.equal(await find(clients), undefined);
-  other.install('opencode v2.5.1');
-  assert.equal((await find(clients)).methods[0].id, 'google-ai-plan');
-  assert.deepEqual(other.calls(), ['--version', '--version', '--version']);
 });
 
 test('the plan sign-in reads only a well-formed auth list', () => {

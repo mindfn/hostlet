@@ -65,8 +65,6 @@ export interface ClientLoginMethod {
 
 /** A client-owned login. Only the adapter knows how to place its native credentials in this directory. */
 export interface ClientAccount {
-  /** Optional check for an installed client that only supports accounts in some builds. Never run at registration. */
-  available?(): Promise<boolean>;
   env(dir: string): NodeJS.ProcessEnv | Promise<NodeJS.ProcessEnv>;
   /** The ways this client can sign in. One account uses one of them. */
   methods: ClientLoginMethod[];
@@ -76,12 +74,6 @@ export interface ClientAccount {
    * Never credentials, configuration or skills.
    */
   storage?(dir: string): ClientAccountStorage[];
-}
-
-/** Keep the static declaration available to registration and storage, even for an unavailable client. */
-export async function availableAccount(account: ClientAccount | undefined): Promise<ClientAccount | undefined> {
-  if (account?.available && !await account.available()) return undefined;
-  return account;
 }
 
 /** One path inside a client account directory that Storage may offer for cleanup. */
