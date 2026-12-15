@@ -16,6 +16,7 @@
     {"id": "schedule", "version": null, "source": {"kind": "builtin", "path": "./schedule"}, "installedAt": 0, "updatedAt": 0},
     {"id": "skills", "version": null, "source": {"kind": "builtin", "path": "./skills"}, "installedAt": 0, "updatedAt": 0},
     {"id": "mcp", "version": null, "source": {"kind": "builtin", "path": "./mcp"}, "installedAt": 0, "updatedAt": 0},
+    {"id": "notes", "version": null, "source": {"kind": "builtin", "path": "./notes"}, "installedAt": 0, "updatedAt": 0},
     {"id": "memory", "version": null, "source": {"kind": "builtin", "path": "./memory"}, "installedAt": 0, "updatedAt": 0},
     {"id": "handoff", "version": null, "source": {"kind": "builtin", "path": "./handoff"}, "installedAt": 0, "updatedAt": 0},
     {"id": "keys", "version": null, "source": {"kind": "builtin", "path": "./keys"}, "installedAt": 0, "updatedAt": 0},

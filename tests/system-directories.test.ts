@@ -17,7 +17,7 @@ test('prepareHome migrates topics on next startup, preserves data, skips --check
     const topic = t1.topics.create({ title: 'Migrated Topic' });
     topicId = topic.id;
     writeFileSync(join(topic.dir, 'artifacts', 'guide.md'), '# Keep me\n', 'utf8');
-    await t1.host.runtime.get('entry').invoke('memory.note_add', { topicId, text: 'Note survives migration' }, {});
+    await t1.host.runtime.get('entry').invoke('notes.add', { topicId, text: 'Note survives migration' }, {});
 
     const origin = t1.host.url;
     const putRes = await plainFetch(origin + '/api/host/paths', {

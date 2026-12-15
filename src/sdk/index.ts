@@ -31,6 +31,10 @@ export { sourceChoiceOf, sourceChoices } from './source-choice.ts';
 export {
   conditionSchema, describeCondition, evaluateCondition, parseConditionPath, readCondition, readConditionPath,
 } from './condition.ts';
+export {
+  isMemoryArtifact, isMemoryArtifactDir, isMemoryDocumentFile, MEMORY_ARTIFACT_MAX_DEPTH,
+  memoryDocumentKey, memoryFileId, memorySummaryId, originOf, resolveSource, whereOf,
+} from './memory-origin.ts';
 
 export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';

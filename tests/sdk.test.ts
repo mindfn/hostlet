@@ -532,7 +532,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
     assert.doesNotMatch(await opening(topic.id), /`#memory`/, 'plugin page addresses stay out of static session.init');
 
     await disable(memory.name);
-    assert.deepEqual(await memoryTools(), []);
+    assert.deepEqual(await memoryTools(), ['memory_note', 'memory_update']);
     assert.equal((await request('/api/memory')).status, 404);
     assert.equal((await pdl())[memory.name], undefined);
     assert.doesNotMatch(await opening(topic.id), /`#memory`/);

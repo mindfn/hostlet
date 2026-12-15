@@ -1068,6 +1068,13 @@ export interface NoteInput {
   tags?: string[];
 }
 
+export interface NoteSaveInput extends NoteInput {
+  topicId: string | null;
+  who: string;
+  authorId?: string;
+  source?: NoteSource;
+}
+
 export interface MemoryNote extends NoteInput {
   authorId?: string;
   id: string;
@@ -1083,12 +1090,32 @@ export interface MemoryNote extends NoteInput {
   replacedBy?: string;
 }
 
+export type NoteItem = MemoryNote & { where: MemoryWhere; path: string; archived: boolean };
+export type NoteRead = NoteItem & { history?: MemoryNote[] };
+
 export type NotePatch = Partial<NoteInput & Pick<MemoryNote, 'state' | 'reason' | 'replacedBy'>> & { baseVersion?: number };
 export interface NoteQuery {
   scope?: MemoryScope;
   topicId?: string;
   state?: NoteState;
   limit?: number;
+}
+
+export interface NotesService {
+  /** Read a live note by ID (excluding soft-deleted topics). */
+  get(id: string): MemoryNote | undefined;
+  /** Read a live note with display location and optional version history. */
+  read(id: string, opts?: { history?: boolean }): NoteRead | undefined;
+  /** Raw notes stored for one live topic (`null` for global notes). */
+  forTopic(topicId: string | null): MemoryNote[];
+  /** List notes across `all`, `topic`, or `subtree`, newest updated first. */
+  list(opts?: NoteQuery): NoteItem[];
+  /** Append a new active note (v1) and emit `note.changed`. */
+  add(input: NoteSaveInput): MemoryNote;
+  /** Incrementally update or retire a note; emits `note.changed` when version advances. */
+  update(id: string, patch: NotePatch): { conflict: boolean; note: MemoryNote };
+  /** Permanently remove a note and its archived history; emits `note.removed` when found. */
+  remove(id: string): boolean;
 }
 
 export type MemoryRead = MemoryDoc & {
@@ -1108,7 +1135,7 @@ export interface MemoryStatus {
   engine?: MemoryEngineStatus;
   counts: Record<MemoryKind, number>;
   sync: { state: 'syncing' | 'ready' | 'error'; error?: string; syncedAt?: number; rebuiltAt?: number };
-  notes: (MemoryNote & { where: MemoryWhere; path: string; archived: boolean })[];
+  notes: NoteItem[];
 }
 
 export interface MemoryService {
@@ -1120,8 +1147,8 @@ export interface MemoryService {
   registerEngine(owner: Ctx, engine: MemoryEngine, capabilities?: MemoryEngineCapabilities): void;
   search(query: string, opts?: MemorySearchOpts): Promise<MemorySearchResult>;
   get(id: string, opts?: { context?: boolean; history?: boolean }): Promise<MemoryRead | undefined>;
-  listNotes(opts?: NoteQuery): MemoryStatus['notes'];
-  saveNote(input: NoteInput & { topicId: string | null; who: string; authorId?: string; source?: NoteSource }): Promise<MemoryNote>;
+  listNotes(opts?: NoteQuery): NoteItem[];
+  saveNote(input: NoteSaveInput): Promise<MemoryNote>;
   updateNote(id: string, patch: NotePatch): Promise<{ conflict: boolean; note: MemoryNote }>;
   forgetNote(id: string): Promise<void>;
   rebuild(engineId?: string): Promise<void>;
@@ -1152,7 +1179,12 @@ declare module '../runtime/runtime.ts' {
     'memory.sources': [Record<string, never>, MemorySource];
   }
   interface Services {
+    notes: NotesService;
     memory: MemoryService;
+  }
+  interface Events {
+    'note.changed': { note: MemoryNote };
+    'note.removed': { note: MemoryNote };
   }
 }
 

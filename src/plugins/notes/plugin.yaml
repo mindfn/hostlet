@@ -1,0 +1,8 @@
+pluginId: notes
+foundation: true
+name: 笔记
+description:
+  default: 主题与全局版本化笔记的读、写、改、删与按主题列出。
+  translations:
+    zh: 主题与全局版本化笔记的读、写、改、删与按主题列出。
+    en: Read, write, update, delete, and list versioned topic and global notes.

@@ -3,7 +3,7 @@ import { appendFileSync, copyFileSync, existsSync, readFileSync, readdirSync, re
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { HttpError, log, newId } from 'hostlet/sdk';
-import type { MemoryNote, MemoryService, NotePatch } from 'hostlet/sdk';
+import type { MemoryNote, NotePatch, NoteSaveInput } from 'hostlet/sdk';
 
 const ROLL_BYTES = 4 * 1024 * 1024;
 type NoteLine = Omit<MemoryNote, 'topicId'>;
@@ -101,7 +101,7 @@ export class NoteStore {
     return [...versions.values()].sort((a, b) => a.version - b.version);
   }
 
-  add(input: Parameters<MemoryService['saveNote']>[0]): MemoryNote {
+  add(input: NoteSaveInput): MemoryNote {
     const now = Date.now();
     const note: MemoryNote = { ...input, text: noteText(input.text), id: newId('note'), at: now, updatedAt: now, version: 1, state: 'active', tags: input.tags ?? [] };
     this.append(note);
@@ -136,7 +136,7 @@ export class NoteStore {
       file.bytes = file.snapshotBytes;
     } catch (error) {
       // The note was already committed. The next append can retry the compaction.
-      log('memory', `could not roll ${file.path}`, error);
+      log('notes', `could not roll ${file.path}`, error);
     }
   }
 
