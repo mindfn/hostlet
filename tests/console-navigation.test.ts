@@ -5571,8 +5571,10 @@ test('chat header keeps search and the trajectory keeps every turn', () => {
   assert.equal(pdl.views['ws.run'].blocks.some((b: { text?: string }) => b.text === '参与成员'), false);
 
   assert.equal(nav.run("labelSearchValue('chat').conds[0].id"), 'topic', 'the search starts on the current topic');
-  nav.run("A.labelSearchPick({ key: 'chat', type: 'scope', id: 'lineage' }); labelSearchValue('chat').q = 'needle'");
-  assert.equal(nav.run('hlChatFindKey()'), 'topicId=top_1&scope=lineage&q=needle');
+  assert.deepEqual(JSON.parse(nav.run("JSON.stringify(VM.hlSearch().searchBar.labelSearch.scopes)")), ['topic', 'subtree', 'all'], 'the finder offers subtopics, not parents');
+  nav.run("A.labelSearchPick({ key: 'chat', type: 'scope', id: 'subtree' }); labelSearchValue('chat').q = 'needle'");
+  assert.equal(nav.run("labelSearchScopeLabel('subtree')"), '当前主题及子主题');
+  assert.equal(nav.run('hlChatFindKey()'), 'topicId=top_1&scope=subtree&q=needle');
   nav.run("A.labelSearchPick({ key: 'chat', type: 'scope', id: 'topic' }); labelSearchValue('chat').q = ''");
   assert.ok(nav.run("VM.hlSearch().searchBar.labelSearch.types[0].values.some(v => v.id === 'agy')"), 'members are condition values');
   const shown = () => JSON.parse(nav.run('JSON.stringify(VM.hlChat().items.map(m => m.mid))'));

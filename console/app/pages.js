@@ -1801,7 +1801,7 @@ function hlChatFindKey() {
   if (!q && !id) return '';
   const query = new URLSearchParams();
   if (scope === 'topic') query.set('topicId', HL.topic.id);
-  else if (scope === 'lineage') { query.set('topicId', HL.topic.id); query.set('scope', 'lineage'); }
+  else if (scope === 'subtree') { query.set('topicId', HL.topic.id); query.set('scope', 'subtree'); }
   if (q) query.set('q', q);
   if (id === HL_CHAT_TO_ME) query.set('toMe', 'true');
   else if (id) query.set('author', id);
@@ -1980,7 +1980,7 @@ VM.hlSearch = function () {
     };
   });
   return { searchBar: {
-    labelSearch: { key: 'chat', inputId: 'hl-chat-search', placeholder: tc('hl.chat.searchMsgPh'),
+    labelSearch: { key: 'chat', inputId: 'hl-chat-search', placeholder: tc('hl.chat.searchMsgPh'), scopes: ['topic', 'subtree', 'all'],
       types: [{ id: 'member', label: tc('hl.chat.addMember'), icon: 'users', values: members }] },
     scope: scope, results: results && { ...results, hits: hits },
     labels: { results: tc('hl.chat.findResults'), loading: tc('hl.common.loadingShort'), empty: tc('hl.chat.findEmpty'),
