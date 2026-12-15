@@ -2352,7 +2352,9 @@ test('a built-in plans host watches the console assets only while a saved open p
   const original = fs.watch;
   ctx.mock.method(fs, 'watch', (...args: Parameters<typeof fs.watch>) => {
     const watcher = original(...args);
-    if (realpathSync(String(args[0])) !== consoleDir) return watcher;
+    // Only plans' own recursive watch of the folder: a platform's recursive implementation may watch more paths inside.
+    const options = args[1] as { recursive?: boolean } | string | undefined;
+    if (typeof options !== 'object' || !options.recursive || realpathSync(String(args[0])) !== consoleDir) return watcher;
     open++;
     const close = watcher.close.bind(watcher);
     watcher.close = () => { open--; close(); };
@@ -2372,6 +2374,11 @@ test('a built-in plans host watches the console assets only while a saved open p
   assert.equal(invalid.status, 400);
   assert.equal(kept(t, book.id).length, 0);
   assert.equal(open, 0, 'a rejected first target starts no watcher');
+  const plain = await api(t, 'POST', `/api/topics/${book.id}/plans`, { title: 'No target yet', doc: summaryDoc(book) });
+  const invalidEdit = await api(t, 'PATCH', `/api/plans/${plain.body.id}`, { acceptance: [{ ...target('console')[0], result: ' ' }] });
+  assert.equal(invalidEdit.status, 400);
+  assert.equal(kept(t, book.id).find((p) => p.id === plain.body.id)?.acceptance, undefined);
+  assert.equal(open, 0, 'a rejected edit starts no watcher either');
   // The target is saved trimmed, and is recognized the same way when it arrives.
   const created = await api(t, 'POST', `/api/topics/${book.id}/plans`, { title: 'Spaced target', doc: summaryDoc(book), acceptance: target(' console ') });
   assert.equal(created.status, 200, created.body.error);
