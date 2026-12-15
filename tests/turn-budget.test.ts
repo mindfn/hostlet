@@ -73,7 +73,7 @@ async function fixture(options: {
   const fixturePlugin: Plugin = {
     name: 'budget-fixture', needs: ['instances', 'tools'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('budget-fixture', adapter));
+      ctx.implement('adapter', { name: 'budget-fixture', adapter: adapter });
       ctx.effect(ctx.get('tools').register('hostlet', {
         name: 'budget_fixture',
         description: 'Return a result whose text is checked alongside MCP notes.',

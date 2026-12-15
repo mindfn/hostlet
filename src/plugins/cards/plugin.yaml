@@ -1,3 +1,4 @@
 pluginId: cards
 foundation: true
+implements: [permission-prompt]
 console: console/

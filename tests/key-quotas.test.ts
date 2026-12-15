@@ -16,7 +16,7 @@ function quotaFixture(state: QuotaState): Plugin {
     name: 'adapter-quota-fixture',
     needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('quota-fixture', {
+      ctx.implement('adapter', { name: 'quota-fixture', adapter: {
         ...echoAdapter,
         title: 'Quota Fixture',
         command: 'quota-fixture',
@@ -40,7 +40,7 @@ function quotaFixture(state: QuotaState): Plugin {
           }
           return [{ label: '本机窗口', usedPercent: 10, resetsAt: Date.now() + 3_600_000 }];
         },
-      }));
+      } });
     },
   };
 }
