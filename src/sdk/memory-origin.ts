@@ -1,20 +1,22 @@
-import { address, parseResource, topicPathResource } from 'hostlet/sdk';
-import type { MemoryOrigin, MemoryRange, MemoryWhere, NoteSource, ResourceRef } from 'hostlet/sdk';
+import { address } from '../core/address.ts';
+import { parseResource, topicPathResource } from '../core/resource.ts';
+import type { ResourceRef } from '../core/resource.ts';
+import type { MemoryOrigin, MemoryRange, MemoryWhere, NoteSource } from './contracts.ts';
 
-export const ARTIFACT_MAX_DEPTH = 3;
-export const SKIPPED_ARTIFACT_DIRS = new Set(['__pycache__', 'node_modules']);
-export const documentFile = (name: string) => !name.startsWith('.') && /^[^/\\]+\.(md|txt)$/i.test(name);
-export const artifactDir = (name: string) => !!name && !name.startsWith('.') && !/[/\\]/.test(name) && !SKIPPED_ARTIFACT_DIRS.has(name);
-export function artifact(path: string): boolean {
+export const MEMORY_ARTIFACT_MAX_DEPTH = 3;
+export const MEMORY_SKIPPED_ARTIFACT_DIRS = new Set(['__pycache__', 'node_modules']);
+export const isMemoryDocumentFile = (name: string) => !name.startsWith('.') && /^[^/\\]+\.(md|txt)$/i.test(name);
+export const isMemoryArtifactDir = (name: string) => !!name && !name.startsWith('.') && !/[/\\]/.test(name) && !MEMORY_SKIPPED_ARTIFACT_DIRS.has(name);
+export function isMemoryArtifact(path: string): boolean {
   if (!path.startsWith('artifacts/')) return false;
   const parts = path.slice('artifacts/'.length).split('/');
-  if (parts.length > ARTIFACT_MAX_DEPTH + 1) return false;
+  if (parts.length > MEMORY_ARTIFACT_MAX_DEPTH + 1) return false;
   const file = parts.pop()!;
-  return documentFile(file) && parts.every(artifactDir);
+  return isMemoryDocumentFile(file) && parts.every(isMemoryArtifactDir);
 }
 
 /** Only the corpus assigns document IDs. An unqualified path can match several topics. */
-export function documentKey(query: string): { id: string } | { path: string } | undefined {
+export function memoryDocumentKey(query: string): { id: string } | { path: string } | undefined {
   if (/^top_[\w-]+$/.test(query)) return { id: 'topic:' + query };
   if (/^(msg|note)_[\w-]+$/.test(query) || /^(topic|page|file):/.test(query)) return { id: query };
   if (query.startsWith('res:')) {
@@ -24,15 +26,15 @@ export function documentKey(query: string): { id: string } | { path: string } | 
     return id ? { id } : undefined;
   }
   const path = query.replace(/^\.\//, '');
-  if (artifact(path)) return { path };
+  if (isMemoryArtifact(path)) return { path };
 }
 
-export const fileId = (topicId: string, path: string) => 'file:' + topicId + ':' + path;
-export const summaryId = (topicId: string) => 'page:' + topicId + ':summary';
+export const memoryFileId = (topicId: string, path: string) => 'file:' + topicId + ':' + path;
+export const memorySummaryId = (topicId: string) => 'page:' + topicId + ':summary';
 
 function resourceId(topicId: string, path: string) {
-  if (path === 'summary.md') return summaryId(topicId);
-  return artifact(path) ? fileId(topicId, path) : undefined;
+  if (path === 'summary.md') return memorySummaryId(topicId);
+  return isMemoryArtifact(path) ? memoryFileId(topicId, path) : undefined;
 }
 
 function resourceUrl(topicId: string, resource: ResourceRef, heading?: string) {

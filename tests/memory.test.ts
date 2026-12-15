@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TurnRecord } from '../src/core/a2a.ts';
 import type { Member, Message } from '../src/core/types.ts';
-import { NoteStore } from '../src/plugins/memory/notes.ts';
+import { NoteStore } from '../src/plugins/notes/store.ts';
 import type { MemoryDoc, MemoryEngine, MemoryNote, MemoryRead, MemorySearchResult, MemoryStatus } from 'hostlet/sdk';
 import type { Plugin } from '../src/runtime/runtime.ts';
 import { consumeCards, mention, readPluginSettings, registerTestNotifier, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
@@ -678,15 +678,15 @@ test('the corpus follows topic moves, formal references, archive, soft delete an
   t.topics.archive(child.id);
   assert.equal((await memory.search('LifeCycleMarker', options)).total, beforeArchive.total);
   assert.ok((await memory.get('topic:' + child.id))?.meta?.archivedAt);
-  assert.equal((await request(t, '/api/memory/notes/' + note.id, 'PATCH', { text: 'read-only' })).status, 409);
-  assert.equal((await request(t, '/api/memory/notes/' + note.id, 'DELETE')).status, 409);
+  assert.equal((await request(t, '/api/notes/' + note.id, 'PATCH', { text: 'read-only' })).status, 409);
+  assert.equal((await request(t, '/api/notes/' + note.id, 'DELETE')).status, 409);
   t.topics.unarchive(child.id);
 
   t.topics.remove(child.id);
   assert.deepEqual((await memory.search('LifeCycleMarker')).hits.filter((hit) => hit.topicId === child.id), []);
   assert.equal(await memory.get(message.id), undefined);
   assert.equal(await memory.get(note.id), undefined);
-  assert.equal((await json<MemoryNote[]>(t, '/api/memory/notes')).some((one) => one.id === note.id), false);
+  assert.equal((await json<MemoryNote[]>(t, '/api/notes')).some((one) => one.id === note.id), false);
   t.topics.undo(t.topics.log()[0]!.id);
   assert.equal((await memory.search('LifeCycleMarker', options)).total, beforeArchive.total);
   assert.equal((await memory.get(message.id))?.text, 'LifeCycleMarker message');
@@ -767,7 +767,7 @@ test('memory MCP results are bounded and link to current sources without advanci
   assert.match(await call('memory_search', { query: 'correctedterm', includeRetired: true }), /共 1 条/);
   const history = JSON.parse(await call('memory_get', { id, history: true })) as MemoryNote & { history: MemoryNote[] };
   assert.deepEqual(history.history.map((one) => one.text), ['longterm', 'correctedterm', 'correctedterm']);
-  const listed = JSON.parse(await call('host_invoke', { name: 'memory.list', args: { state: 'retired' } })) as MemoryNote[];
+  const listed = JSON.parse(await call('host_invoke', { name: 'notes.list', args: { state: 'retired' } })) as MemoryNote[];
   assert.deepEqual(listed.map((one) => one.id), [id]);
 
   const inChild = await mcp(t, child.id, ann);
@@ -911,7 +911,7 @@ test('member author and topic filters apply before ranking, including an explici
   assert.equal((await search(t, child.id, { author: '@ann' })).total, 0);
   assert.equal((await search(t, 'Needle', { author: '@missing' })).total, 0);
 
-  const note = await json<MemoryNote>(t, '/api/memory/notes', 'POST', { text: 'owner note origin' });
+  const note = await json<MemoryNote>(t, '/api/notes', 'POST', { text: 'owner note origin' });
   assert.deepEqual((await search(t, note.id, { author: 'owner' })).hits.map(h => h.id), [note.id]);
   assert.equal((await search(t, note.id, { author: '@ann' })).total, 0);
   const legacy = await t.host.runtime.get('memory').saveNote({ topicId: child.id, text: 'legacy origin', who: 'Same Name' });

@@ -2,18 +2,16 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { errorText, HttpError, object, OWNER_ID } from 'hostlet/sdk';
+import { errorText, HttpError, object, resolveSource, whereOf } from 'hostlet/sdk';
 import type {
-  ExternalPluginContext, Home, MemoryDoc, MemoryEngine, MemoryHit, MemoryKind, MemoryNote, MemoryScope,
-  MemorySearchFilters, MemorySearchMode, MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus, NoteInput, NotePatch, NoteQuery,
+  ExternalPluginContext, Home, MemoryEngine, MemoryHit, MemoryKind, MemoryScope,
+  MemorySearchFilters, MemorySearchMode, MemorySearchOpts, MemorySearchResult, MemoryService, MemoryStatus,
   Plugin, RankedDoc, Schema, ToolCaller as Caller,
 } from 'hostlet/sdk';
 import { createCorpus } from './corpus.ts';
-import { resolveSource, whereOf } from './origin.ts';
 import { engineCapabilities } from './capabilities.ts';
 import type { CorpusChange } from './corpus.ts';
 import { registerFtsTree } from './engines/fts-tree.ts';
-import { NoteStore } from './notes.ts';
 
 const MEMORY_KINDS = ['topic', 'message', 'note', 'page', 'file'] as const satisfies readonly MemoryKind[];
 const LIMIT = 6;
@@ -24,9 +22,6 @@ const DEFAULT_ENGINE = 'fts-tree';
 const string = { type: 'string' } as const;
 const boolean = { type: 'boolean' } as const;
 const scope = { type: 'string', enum: ['all', 'topic', 'subtree'] } as const satisfies Schema;
-const noteState = { type: 'string', enum: ['active', 'retired'] } as const satisfies Schema;
-const noteFields = { text: string, title: string, tags: { type: 'array', items: string } } satisfies Record<string, Schema>;
-const editFields = { ...noteFields, state: noteState, reason: string, replacedBy: string, baseVersion: { type: 'integer' } } satisfies Record<string, Schema>;
 type SyncTimes = Pick<MemoryStatus['sync'], 'syncedAt' | 'rebuiltAt'>;
 const searchFields = {
   mode: { type: 'string', description: '检索模式，省略时用当前引擎的默认模式。可用模式见 memory.status。' },
@@ -104,7 +99,6 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     group: '给成员的工具',
     icon: 'memory',
     start(ctx) {
-      ctx.hook('topic.records', () => 'notes.jsonl');
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');
@@ -132,8 +126,15 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       function withEngine<T>(work: () => Promise<T>): Promise<T> {
         return operation.getStore()?.running ? work() : serial(work);
       }
-      const notes = new NoteStore((topicId) => join(topicId ? home.topicsPath(topicId) : dir, 'notes.jsonl'));
-      const corpus = createCorpus(ctx, notes, submit);
+      const corpus = createCorpus(ctx, submit);
+      const writableNotes = () => {
+        const notes = ctx.when('notes');
+        if (!notes) throw new HttpError(409, '请先启用笔记插件');
+        return notes;
+      };
+      const notifyUnready = () => { if (!active || sync.state !== 'ready') changed(); };
+      ctx.on('note.changed', notifyUnready);
+      ctx.on('note.removed', notifyUnready);
       let candidates: Promise<Map<string, MemoryEngine>> | undefined;
       let owners = new Set<string>();
       const capabilities = engineCapabilities(ctx, (engine, run) => withEngine(async () => {
@@ -286,24 +287,6 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         return topics.scopeIds(topicId, which);
       }
 
-      function findNote(id: string): MemoryNote | undefined {
-        let found = notes.get(id);
-        if (!found) {
-          for (const topicId of [null, ...topics.list().map((topic) => topic.id)]) {
-            notes.forTopic(topicId);
-            found = notes.get(id);
-            if (found) break;
-          }
-        }
-        return found && (!found.topicId || topics.get(found.topicId)?.deletedAt === null) ? found : undefined;
-      }
-      function editTopic(topicId: string | null): void {
-        if (!topicId) return;
-        const topic = topics.get(topicId);
-        if (!topic || topic.deletedAt !== null) throw new HttpError(404, '没有这个主题');
-        if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
-      }
-
       function blocksFallback(mode: MemorySearchMode | undefined, query: string): boolean {
         if (!mode?.noExactFallback) return false;
         return mode.noExactFallback === true || mode.noExactFallback.includes(query);
@@ -381,42 +364,25 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
         async get(id, { context = false, history = false } = {}) {
           if (!id.startsWith('note_')) return corpus.read(id, context);
-          const note = findNote(id);
-          if (!note) return undefined;
+          const notes = ctx.when('notes');
+          if (!notes) return undefined;
+          const note = notes.get(id);
+          const read = note && notes.read(id, { history });
+          if (!note || !read) return undefined;
           const doc = corpus.noteDoc(note);
-          return { ...doc, note, where: whereOf(doc.origin), ...(history ? { history: notes.history(note) } : {}) };
+          return { ...doc, note, where: read.where, ...(read.history ? { history: read.history } : {}) };
         },
         listNotes(opts = {}) {
-          const ids = scopeIds(opts.scope, opts.topicId) ?? [null, ...topics.list().map((topic) => topic.id)];
-          return ids.flatMap((id) => id === null || topics.get(id)?.deletedAt === null ? [...notes.forTopic(id)] : [])
-            .filter((note) => !opts.state || note.state === opts.state)
-            .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
-            .slice(0, Math.max(0, opts.limit ?? 100))
-            .map((note) => {
-              const doc = corpus.noteDoc(note);
-              return { ...note, where: whereOf(doc.origin), path: doc.topicPath.join(' › '), archived: !!note.topicId && topics.isArchived(note.topicId) };
-            });
+          return ctx.when('notes')?.list(opts) ?? [];
         },
         async saveNote(input) {
-          editTopic(input.topicId);
-          const note = notes.add(input);
-          corpus.noteChanged(note);
-          return note;
+          return writableNotes().add(input);
         },
         async updateNote(id, patch) {
-          const current = findNote(id);
-          if (!current) throw new HttpError(404, '没有这条笔记');
-          editTopic(current.topicId);
-          const edit = notes.update(current, patch);
-          if (!edit.conflict && edit.note.version !== current.version) corpus.noteChanged(edit.note);
-          return edit;
+          return writableNotes().update(id, patch);
         },
         async forgetNote(id) {
-          const note = findNote(id);
-          if (!note) return;
-          editTopic(note.topicId);
-          notes.forget(note);
-          corpus.noteRemoved(note);
+          if (!writableNotes().remove(id)) return;
           await withEngine(async () => active && sync.state === 'ready' ? flush(active) : changed());
         },
         rebuild: (engineId) => withEngine(async () => { await ensureActive(true, engineId); }),
@@ -466,19 +432,6 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           const { fingerprint: _fingerprint, note, history, ...doc } = result;
           return note ? { ...note, where: doc.where, history } : doc;
         });
-      register('memory_note', '记下以后用得上的决定、约定或踩过的坑。global 为 true 时存为全局笔记。message 可指定本主题的出处消息编号，省略时取本轮触发消息。',
-        object({ ...noteFields, global: boolean, message: string }, ['text']),
-        async ({ global, message, ...input }: NoteInput & { global?: boolean; message?: string }, { topicId, member, messageId: defaultMessageId }) => {
-          if (message !== undefined && ctx.get('messages').forMember(member.id).get(message)?.topicId !== topicId) {
-            throw new Error('本主题没有这条可见的出处消息');
-          }
-          const messageId = message ?? defaultMessageId;
-          const note = await service.saveNote({ ...input, topicId: global ? null : topicId, who: member.name, authorId: member.id, source: { topicId, messageId } });
-          return `记下了（${note.id}，v${note.version}）`;
-        });
-      register('memory_update', '增量修改或退役一条笔记（省略的字段保留原值，无变更不升版本）。传入 baseVersion 时，若版本已变化会返回最新笔记。',
-        object({ id: string, ...editFields }, ['id']),
-        ({ id, ...patch }: NotePatch & { id: string }) => service.updateNote(id, patch));
       ctx.note('turn.ended', { title: '异步同步主题产物文件', when: '成员完成一轮后' });
 
       ctx.effect(entry.group('memory', '跨主题记忆、索引和笔记'));
@@ -515,26 +468,6 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
           if (values?.some((kind) => !MEMORY_KINDS.includes(kind as MemoryKind))) throw new HttpError(400, 'kinds 包含未知的文档类型');
           return service.search(q, { ...opts, kinds: values as MemoryKind[] | undefined });
         },
-      }));
-      ctx.effect(entry.op({
-        name: 'memory.list', about: '浏览记忆笔记。', agent: true, http: ['GET', '/api/memory/notes'],
-        input: object({ scope, topicId: string, state: noteState, limit: { type: 'integer' } }),
-        run: (opts: NoteQuery, caller) => service.listNotes({ ...opts, topicId: opts.topicId ?? caller.topicId }),
-      }));
-      ctx.effect(entry.op({
-        name: 'memory.note_add', about: '记一条可跨主题查找的笔记。',
-        input: object({ ...noteFields, topicId: string, doc: string }, ['text']),
-        http: ['POST', '/api/memory/notes'],
-        run: ({ topicId = null, doc, ...input }: NoteInput & { topicId?: string | null; doc?: string }) =>
-          service.saveNote({ ...input, who: members.owner().name, authorId: OWNER_ID, topicId, source: { topicId, doc } }),
-      }));
-      ctx.effect(entry.op({
-        name: 'memory.note_update', about: '按编号增量修改或退役笔记（省略的字段保留原值，无变更不升版本）。', input: object({ id: string, ...editFields }, ['id']),
-        http: ['PATCH', '/api/memory/notes/:id'], run: ({ id, ...patch }: NotePatch & { id: string }) => service.updateNote(id, patch),
-      }));
-      ctx.effect(entry.op({
-        name: 'memory.note_remove', about: '彻底删除一条笔记及其历史。', input: object({ id: string }, ['id']),
-        http: ['DELETE', '/api/memory/notes/:id'], run: ({ id }: { id: string }) => service.forgetNote(id),
       }));
 
       const startIndex = () => inBackground(ensureActive);

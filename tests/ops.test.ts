@@ -159,7 +159,7 @@ test('an operation is declared once: the console\'s route, what a member is show
   assert.match(missing, /^没有 nope 这一组，有：/);
   const listed = missing.split('有：')[1]!.split('、').filter((name) => name !== 'memory_fts_tree').sort();
   assert.deepEqual(listed,
-    ['annotations', 'cards', 'channel', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
+    ['annotations', 'cards', 'channel', 'demo', 'files', 'host', 'instances', 'keys', 'members', 'memory', 'mcp', 'notes', 'ops', 'plans', 'profiles', 'recovery', 'schedule', 'signals', 'skills', 'topics', 'works'].sort());
   const info = (await tool('host_api_info', { name: 'demo.echo' })).text;
   assert.match(info, /^demo\.echo — 把给的原样给回来/);
   assert.match(info, /"required":\["id"\]/);
@@ -471,10 +471,11 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'POST /api/memory/rebuild': ['memory.rebuild', null],
     'GET /api/memory/engines/fts-tree/inspect': ['memory_fts_tree.inspect', true],
     'GET /api/memory/search': ['memory.search', null],
-    'GET /api/memory/notes': ['memory.list', true],
-    'POST /api/memory/notes': ['memory.note_add', null],
-    'PATCH /api/memory/notes/{id}': ['memory.note_update', null],
-    'DELETE /api/memory/notes/{id}': ['memory.note_remove', null],
+    'GET /api/notes': ['notes.list', true],
+    'GET /api/notes/{id}': ['notes.get', true],
+    'POST /api/notes': ['notes.add', null],
+    'PATCH /api/notes/{id}': ['notes.update', null],
+    'DELETE /api/notes/{id}': ['notes.remove', null],
   } as const;
   type Operation = { operationId: string; 'x-agent'?: true | 'approve' };
   const doc = await (await fetch(`${t.host.url}/api/openapi.json`)).json() as { paths: Record<string, Record<string, Operation>> };

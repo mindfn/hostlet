@@ -178,7 +178,7 @@ export default function (ui) {
       const body = { text: text, title: ui.val('hl-mem-title'), tags: ui.val('hl-mem-tags').split(/[，,]/).map(function (s) { return s.trim(); }).filter(Boolean) };
       if (note) { body.state = ui.val('hl-mem-state'); body.baseVersion = note.version; }
       else if (ui.val('hl-mem-scope')) body.topicId = ui.val('hl-mem-scope');
-      return ui.request(note ? 'PATCH' : 'POST', '/api/memory/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then(function (r) {
+      return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then(function (r) {
         return readMemory().then(function () {
           if (r.conflict) throw new Error(t('noteConflict', r.note.version));
         });
@@ -187,7 +187,7 @@ export default function (ui) {
   };
   actions.hlMemoryForget = function (d) {
     ui.dialog({ title: t('noteDeleteTitle'), text: t('noteDeleteText'), ok: t('delete'), danger: true, on: function () {
-      return ui.request('DELETE', '/api/memory/notes/' + encodeURIComponent(d.id)).then(function () { return readMemory(); });
+      return ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)).then(function () { return readMemory(); });
     } });
   };
 

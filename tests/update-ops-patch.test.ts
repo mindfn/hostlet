@@ -389,7 +389,7 @@ test('members.prompt_set, host.plugin_install and topics.ref_add reject incomple
   assert.deepEqual(host.host.runtime.get('cards').pending({ topicId: topic.id }), []);
 });
 
-test('topics.update, memory.note_update, schedule.update and schedule.event_update support null clears and empty-PATCH no-op', async (t) => {
+test('topics.update, notes.update, schedule.update and schedule.event_update support null clears and empty-PATCH no-op', async (t) => {
   const host = await testHost();
   t.after(() => host.close());
 
@@ -410,11 +410,11 @@ test('topics.update, memory.note_update, schedule.update and schedule.event_upda
   assert.deepEqual(clearedTopic.body.members, []);
   assert.equal(clearedTopic.body.defaultMember, '');
 
-  // memory.note_update: empty PATCH is no-op without bumping version.
-  const createdNote = await req(host, 'POST', '/api/memory/notes', { text: 'Initial note', topicId: child.id });
+  // notes.update: empty PATCH is no-op without bumping version.
+  const createdNote = await req(host, 'POST', '/api/notes', { text: 'Initial note', topicId: child.id });
   assert.equal(createdNote.status, 200);
   const noteId = createdNote.body.id as string;
-  const emptyNote = await req(host, 'PATCH', `/api/memory/notes/${noteId}`, {});
+  const emptyNote = await req(host, 'PATCH', `/api/notes/${noteId}`, {});
   assert.equal(emptyNote.status, 200);
   assert.equal(emptyNote.body.conflict, false);
   assert.equal(emptyNote.body.note.version, 1);

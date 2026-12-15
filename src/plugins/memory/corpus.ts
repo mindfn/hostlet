@@ -2,13 +2,15 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import { isDirRef, isTopicRef, parseResource, referenceMark, withExcerpts } from 'hostlet/sdk';
+import {
+  isDirRef, isMemoryArtifact as artifact, isMemoryArtifactDir as artifactDir, isMemoryDocumentFile as documentFile, isTopicRef,
+  MEMORY_ARTIFACT_MAX_DEPTH as ARTIFACT_MAX_DEPTH, memoryDocumentKey as documentKey, memoryFileId as fileId, memorySummaryId as summaryId,
+  originOf, parseResource, referenceMark, resolveSource, whereOf, withExcerpts,
+} from 'hostlet/sdk';
 import type {
   Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult,
   Message, ResourceChange, Topic,
 } from 'hostlet/sdk';
-import { ARTIFACT_MAX_DEPTH, artifact, artifactDir, documentFile, documentKey, fileId, originOf, resolveSource, summaryId, whereOf } from './origin.ts';
-import type { NoteStore } from './notes.ts';
 import { isStrongToken, strongNoteMatch, tokenize } from './text.ts';
 
 const BATCH = 200;
@@ -148,7 +150,7 @@ async function missing<T>(read: Promise<T>): Promise<T | undefined> {
   }
 }
 
-export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: CorpusChange) => void) {
+export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
   const topics = ctx.get('topics');
   const messages = ctx.get('messages');
   const members = ctx.get('members');
@@ -302,7 +304,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       after = batch.at(-1)!.seq!;
       await setImmediate();
     }
-    for (const note of notes.forTopic(topic.id)) yield noteDoc(note);
+    for (const note of ctx.when('notes')?.forTopic(topic.id) ?? []) yield noteDoc(note);
     yield* pageDocs(topic, place);
     yield* fileDocs(topic, place);
   }
@@ -315,7 +317,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
         yield doc;
       }
     }
-    for (const note of notes.forTopic(null)) {
+    for (const note of ctx.when('notes')?.forTopic(null) ?? []) {
       const doc = noteDoc(note);
       next.remember(doc);
       yield doc;
@@ -545,12 +547,21 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     });
     later(id);
   });
+  ctx.when('notes', (notes) => {
+    if (ctx.runtime.ready) submit(async (engine) => { await reconcile(engine, false); });
+    ctx.on('note.changed', ({ note }) => submit(async (engine) => {
+      const current = notes.get(note.id);
+      if (!current || (current.topicId && !live(current.topicId))) return;
+      const doc = noteDoc(current);
+      if (known.get(current.topicId)?.get(current.id)?.fingerprint !== doc.fingerprint) await put(engine, [doc]);
+    }));
+    ctx.on('note.removed', ({ note }) => submit((engine) => drop(engine, note.topicId, [note.id])));
+  });
   ctx.on('topic.purged', ({ topicIds }) => {
     for (const id of topicIds) {
       clearTimeout(pages.get(id));
       pages.delete(id);
       tree.delete(id);
-      notes.dropTopic(id);
     }
     submit(async (engine) => {
       for (const id of topicIds) {
@@ -730,7 +741,7 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
     let fullMatches = 0;
     for (const [i, { id, stamp }] of window.entries()) {
       if (i % 16 === 0) await setImmediate();
-      const note = stamp.kind === 'note' ? notes.get(id) : undefined;
+      const note = stamp.kind === 'note' ? ctx.when('notes')?.get(id) : undefined;
       const doc = note ? noteDoc(note) : stamp.page?.addressed ?? await read(id, false);
       if (!doc) continue;
       if (!activePlan) {
@@ -788,17 +799,6 @@ export function createCorpus(ctx: Ctx, notes: NoteStore, submit: (change: Corpus
       const counts = { topic: 0, message: 0, note: 0, page: 0, file: 0 };
       for (const entries of known.values()) for (const { kind } of entries.values()) counts[kind]++;
       return counts;
-    },
-    noteChanged(note: MemoryNote) {
-      submit(async (engine) => {
-        const current = notes.get(note.id);
-        if (!current || (current.topicId && !live(current.topicId))) return;
-        const doc = noteDoc(current);
-        if (known.get(note.topicId)?.get(note.id)?.fingerprint !== doc.fingerprint) await put(engine, [doc]);
-      });
-    },
-    noteRemoved(note: MemoryNote) {
-      submit((engine) => drop(engine, note.topicId, [note.id]));
     },
     read,
   };

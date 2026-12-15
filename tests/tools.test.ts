@@ -41,7 +41,7 @@ test('each group of tools is its own MCP server; a call is attributed to the mem
     'topic_tree', 'topic_create', 'topic_update', 'topic_about', 'topic_summary', 'post_to_topic',
     'job_start', 'topic_read', 'message_get', 'post_message', 'defer_message', 'ask_choice',
     'host_apis', 'host_api_info', 'host_invoke',
-    'wake_later', 'skill_read', 'memory_search', 'memory_get', 'memory_note', 'memory_update', 'handoff_now',
+    'wake_later', 'skill_read', 'memory_note', 'memory_update', 'memory_search', 'memory_get', 'handoff_now',
   ]);
 
   // What the host is like now is an operation of the host: a member is told about itself, a person only where things are.
