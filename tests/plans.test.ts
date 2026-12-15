@@ -924,7 +924,7 @@ test('an in-place retry can name a reviewer in the original reply', async (ctx) 
   const t = await testHost(undefined, [{
     name: 'plans-retry-fixture', needs: ['instances'],
     start(plugin) {
-      plugin.effect(plugin.get('instances').registerAdapter('plans-retry-fixture', {
+      plugin.implement('adapter', { name: 'plans-retry-fixture', adapter: {
         ...echoAdapter,
         open(context) {
           const echo = echoAdapter.open(context);
@@ -936,7 +936,7 @@ test('an in-place retry can name a reviewer in the original reply', async (ctx) 
             },
           };
         },
-      }));
+      } });
     },
   }]);
   ctx.after(() => t.close());
@@ -1269,9 +1269,9 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   let used = 93;
   const t = await testHost(undefined, [{
     name: 'test-review-quota', needs: ['instances'], start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('review-quota', {
+      ctx.implement('adapter', { name: 'review-quota', adapter: {
         ...echoAdapter, quota: async () => [{ label: 'week', usedPercent: used, resetsAt: resetAt }],
-      }));
+      } });
     },
   }]);
   ctx.after(() => t.close());
@@ -1918,7 +1918,7 @@ test('a failed reply to an idle reminder marks the plan blocked and never infers
   const t = await testHost();
   ctx.after(() => t.close());
   let failNext = false;
-  t.instances.registerAdapter('flaky-nudge', {
+  t.registerAdapter('flaky-nudge', {
     title: 'Flaky Nudge',
     applies: { tools: 'live', prompt: 'live', model: 'live', options: 'live' },
     detect: async () => ({ installed: true }),
@@ -2271,10 +2271,10 @@ test('auto-start holds only at the quota threshold, ignores measured pace, and s
   const t = await testHost(undefined, [{
     name: 'adapter-threshold-fixture', needs: ['instances'],
     start(plugin) {
-      plugin.effect(plugin.get('instances').registerAdapter('threshold', {
+      plugin.implement('adapter', { name: 'threshold', adapter: {
         ...echoAdapter, command: 'threshold',
         async quota(context) { return accounts[context?.options?.command as string]!.windows; },
-      }));
+      } });
     },
   }]);
   ctx.after(() => t.close());

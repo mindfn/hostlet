@@ -18,7 +18,7 @@ import { ARTIFACT_LIMIT, fileVersion, localFile, localFiles, sameVersion, snapsh
 import type { FileAttribution, FileAuthor, FileVersion, LocalFile } from './files.ts';
 import { registerProjectFiles } from './project.ts';
 import { fileResource, locateFile, previewFile, projectWriteAccess, relativeFile, resourceFile, TOPIC_ROOT, topicFileRoots } from './resource.ts';
-import { viewers } from './viewers.ts';
+import { BUILTIN_VIEWERS, viewers } from './viewers.ts';
 import { documentWords } from './document-words.ts';
 import { cleanupCandidates, coreRecords, inventoryEntry, managedResource, removeVerifiedTarget, resourceMarks, resourceProtection, resourceRetention, storageZone } from './retention.ts';
 
@@ -93,7 +93,16 @@ export default function worksPlugin(home: Home): Plugin {
         if (change.resource.startsWith('res:work/')) ctx.runtime.emit('address.changed', { addresses: [change.resource] });
       });
       ctx.effect(ctx.get('push').forward('resource.changed'));
-      const registry = viewers();
+      ctx.guardCapability('viewer', (viewer) => {
+        if (ctx.runtime.implementations('viewer').some((entry) => entry.value.id === viewer.id)) {
+          throw new Error('已有查看器：' + viewer.id);
+        }
+      });
+      for (const viewer of BUILTIN_VIEWERS) ctx.implement('viewer', viewer);
+      ctx.on('capability.changed', ({ group }) => {
+        if (group === 'viewer') ctx.get('push').send('works.viewers', {});
+      });
+      const registry = viewers(() => ctx.runtime.implementations('viewer').map((entry) => entry.value));
       let linkIndex: Map<string, string[]> | undefined;
       const linksIn = (book: Book) => book.items.flatMap((item) => item.kind === 'link' && item.url ? [item.url] : []);
       const ensureLinkIndex = () => linkIndex ??= new Map(topics.list().map((topic) => [topic.id, linksIn(bookOf(topic))]));
@@ -731,12 +740,6 @@ export default function worksPlugin(home: Home): Plugin {
           const target = writable(topic.id);
           if (bookOf(target).items.some((item) => item.kind === 'link' && item.url === input.url)) return;
           add(target, input, by);
-        },
-        registerViewer(viewer) {
-          const dispose = registry.register(viewer);
-          const push = ctx.get('push');
-          push.send('works.viewers', {});
-          return () => { dispose(); push.send('works.viewers', {}); };
         },
         register(receiver) {
           const key = receiverKey(receiver.surface, receiver.target);

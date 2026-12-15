@@ -1,4 +1,5 @@
 pluginId: adapter-acp
+implements: [adapter]
 name: 其他 ACP 客户端
 description:
   default: 你在设置里自己加的 ACP 客户端。随宿主来的 Kimi、opencode、Gemini 各是一个插件。

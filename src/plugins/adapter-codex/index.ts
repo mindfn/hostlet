@@ -809,7 +809,7 @@ export const codexAdapterPlugin: Plugin = {
   caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
   needs: ['instances'],
   start(ctx) {
-    ctx.effect(ctx.get('instances').registerAdapter('codex', codexAdapter));
+    ctx.implement('adapter', { name: 'codex', adapter: codexAdapter });
     // An older adapter may have fingerprinted the current text without ever delivering it on resume.
     ctx.note('session.input', { title: 'Codex 续接时写入宿主说明的方式', when: '投递方式变化时，在原会话补发当前说明' });
     ctx.hook('session.input', ({ member }) => member.adapter === 'codex' ? { prompt: RESUME_INSTRUCTIONS_METHOD } : undefined);

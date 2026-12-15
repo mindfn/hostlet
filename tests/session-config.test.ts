@@ -26,7 +26,7 @@ async function fixture(skillsDir?: string) {
   };
   const t = await testHost(undefined, [{
     name: 'adapter-recording', needs: ['instances'],
-    start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('recording', recording)); },
+    start(ctx) { ctx.implement('adapter', { name: 'recording', adapter: recording }); },
   }]);
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recording' });
   const parent = t.topics.create({ title: 'project' });
@@ -173,7 +173,7 @@ for (const scenario of ['new-session', 'expired-session', 'failed-start-then-rev
     };
     const lab = await testHost(undefined, [{
       name: 'fixture-mcp-adapter', needs: ['instances'],
-      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp', adapter)); },
+      start(ctx) { ctx.implement('adapter', { name: 'fixture-mcp', adapter: adapter }); },
     }]);
     testing.after(() => lab.close());
     const member = lab.members.save({ name: 'Ann', handle: 'ann', adapter: 'fixture-mcp' });
@@ -237,7 +237,7 @@ test('external MCP notices use the actual StartInput collected after preparation
   const lab = await testHost(undefined, [{
     name: 'fixture-mcp-race', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp-race', adapter));
+      ctx.implement('adapter', { name: 'fixture-mcp-race', adapter: adapter });
       ctx.hook('session.prepare', async () => {
         prepareRuns++;
         if (prepareRuns === 2) {
@@ -285,7 +285,7 @@ test('external MCP notices and baselines follow same-session retries', async (te
   const lab = await testHost(undefined, [{
     name: 'fixture-mcp-retry', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp-retry', {
+      ctx.implement('adapter', { name: 'fixture-mcp-retry', adapter: {
         ...echoAdapter,
         open(context) {
           const instance = echoAdapter.open(context);
@@ -301,7 +301,7 @@ test('external MCP notices and baselines follow same-session retries', async (te
             },
           };
         },
-      }));
+      } });
     },
   }]);
   testing.after(() => lab.close());
@@ -649,7 +649,7 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
     };
     const plugin: Plugin = {
       name: `adapter-test-${name}`, needs: ['instances'],
-      start(ctx) { ctx.effect(ctx.get('instances').registerAdapter(name, adapter)); },
+      start(ctx) { ctx.implement('adapter', { name: name, adapter: adapter }); },
     };
     return { starts, plugin };
   };
@@ -771,13 +771,13 @@ test('StartInput measures per-plugin sizes via instances.start_input without dro
   const recorder: Plugin = {
     name: 'adapter-metrics-rec', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('metrics-rec', {
+      ctx.implement('adapter', { name: 'metrics-rec', adapter: {
         ...echoAdapter,
         open(channel) {
           const inner = echoAdapter.open(channel);
           return { ...inner, start(input) { starts.push(input); return inner.start(input); } };
         },
-      }));
+      } });
     },
   };
   const t = await testHost(undefined, [recorder, ...plugins]);
