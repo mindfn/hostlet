@@ -119,7 +119,6 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     title: 'Skill',
     about: '每个带 SKILL.md 的文件夹是一个 skill：数据目录 skills/ 下的和插件自带的每个主题都有，某个主题目录 skills/ 下的只有它和它下面的主题有。成员的客户端自己会找的，链接进主题目录；不会找的，会话开头给一份清单，需要时用工具读全文。',
     group: '给成员的工具',
-    needs: ['entry', 'tools', 'topics', 'members', 'instances', 'cards', 'push'],
     async start(ctx) {
       const { sender } = ctx.get('members').register(ctx, { name: 'Skill', handle: 'skills', icon: 'layers', color: { primary: '#8e62a2' } });
       ctx.hook('skills.dirs', () => fileURLToPath(new URL('./skills', import.meta.url)));
@@ -388,7 +387,7 @@ export function skillsPlugin(home: Home, ext: ExternalPluginContext): Plugin {
         await sources.refresh(topic);
         return undefined;
       });
-      ctx.effect(ctx.get('tools').register('hostlet', {
+      ctx.when('tools', (tools) => tools.register('hostlet', {
         name: 'skill_read',
         plugin: 'skills',
         description: '读一个 skill 的全文。名字用开场清单里的，或先用 skills.list 查看。',

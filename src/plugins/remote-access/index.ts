@@ -13,7 +13,6 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
   title: '远程接入',
   about: '经 Cloudflare、局域网或自己的公网服务器配对手机。持有设备凭据的客户端具有完整机主权限。',
   group: '界面',
-  needs: ['entry', 'push'],
   async start(ctx) {
     const entry = ctx.get('entry');
     const dir = home.path('data', ext.id);
@@ -77,12 +76,13 @@ export default (home: Home, ext: ExternalPluginContext): Plugin => ({
       name: 'remote.login', about: '在工作台终端登录 Cloudflare。',
       http: ['POST', '/api/remote/login'], localPage: true,
       run() {
-        if (!ctx.runtime.has('terminal')) throw new HttpError(409, '请先启用工作台终端插件');
+        const service = ctx.when('terminal');
+        if (!service) throw new HttpError(409, '请先启用工作台终端插件');
         if (!login) {
           // cloudflared login refuses to overwrite a cert. Keep the user's default account untouched.
           mkdirSync(dir, { recursive: true, mode: 0o700 });
           const staging = mkdtempSync(join(dir, 'login-'));
-          const command = login = ctx.get('terminal').command(['cloudflared', 'tunnel', 'login'], staging,
+          const command = login = service.command(['cloudflared', 'tunnel', 'login'], staging,
             { HOME: staging, USERPROFILE: staging, TUNNEL_ORIGIN_CERT: undefined });
           void command.exited.then(() => {
             if (login === command) login = undefined;

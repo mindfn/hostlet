@@ -94,7 +94,6 @@ function controlledPlugin(name = 'handoff-controlled') {
   };
   const plugin: Plugin = {
     name,
-    needs: ['instances'],
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter(name, adapter));
     },

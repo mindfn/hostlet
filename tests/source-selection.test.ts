@@ -741,7 +741,7 @@ test('MCP source versions include nonempty eagerTools', async () => {
 const recorder = () => {
   const inputs = new Map<string, StartInput>();
   const plugin: Plugin = {
-    name: 'adapter-recording-sources', needs: ['instances'],
+    name: 'adapter-recording-sources',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('recording-sources', {
         ...echoAdapter,

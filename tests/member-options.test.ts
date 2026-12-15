@@ -273,7 +273,6 @@ test('adapter options cache per credential, deduplicate in-flight probes, skip e
   let releaseProbe: (() => void) | undefined;
   const probePlugin: sdk.Plugin = {
     name: 'fixture-options-cache',
-    needs: ['instances'],
     start(ctx) {
       ctx.hook('key.resolve', ({ id }) => {
         if (id === 'acct_a') return { adapter: 'cache-probe', env: { ACCOUNT: 'alpha' } };
@@ -375,7 +374,6 @@ test('concurrent cold reads for two different accounts share the same adapter ca
   const waiting: (() => void)[] = [];
   const probePlugin: sdk.Plugin = {
     name: 'fixture-options-concurrent-cold',
-    needs: ['instances'],
     start(ctx) {
       ctx.hook('key.resolve', ({ id }) => {
         if (id === 'cold_a' || id === 'cold_b') return { adapter: 'cold-probe', env: { ACCOUNT: id } };

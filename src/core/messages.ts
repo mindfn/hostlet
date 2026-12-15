@@ -311,7 +311,6 @@ function referenceExcerpt(content: string): string {
 export const messagesPlugin: Plugin = {
   name: 'messages',
   core: true,
-  needs: ['store', 'topics', 'push', 'members', 'entry'],
   start(ctx) {
     const store = ctx.get('store');
     const topics = ctx.get('topics');

@@ -186,7 +186,6 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
   title: '规划',
   about: '记录待做和当轮接下的改动，保留出处、承接主题与交付回执。各主题的规划可一起查看和安排。',
   group: '给成员的工具',
-  needs: ['topics', 'members', 'messages', 'a2a', 'entry', 'i18n', 'notices', 'push', 'works'],
   start(ctx) {
     ctx.hook('topic.records', () => 'plans.json');
     const { sender } = ctx.get('members').register(ctx, { name: '规划', handle: 'plans', icon: 'bookmark', color: { primary: '#3b7caf' } });
@@ -195,7 +194,11 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const messages = ctx.get('messages');
     const a2a = ctx.get('a2a');
     const entry = ctx.get('entry');
-    const works = ctx.get('works');
+    const works = () => {
+      const service = ctx.when('works');
+      if (!service) throw new HttpError(409, '请先启用素材插件');
+      return service;
+    };
     const i18n = ctx.get('i18n');
     const attentionMs = Number(ext.config.get('stallMinutes')) * 60_000;
     ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:plans' && key === 'stallMinutes') ext.reload(); });
@@ -330,7 +333,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const list = await entry.invoke('host.plugins', {}) as { name: string; state: string; version?: string | null; external?: boolean; code?: string }[];
         if (cardsStopped) return;
         // While plans itself is starting during a hot reload, runtime still reports its state as 'waiting' until start() settles.
-        const started = list.filter((one) => one.state === 'started' || (one.name === 'plans' && one.state === 'waiting'));
+        const started = list.filter((one) => one.state === 'started' || (one.name === 'plans' && one.state === 'starting'));
         const consoleInfo = started.find((one) => one.name === CONSOLE_PLUGIN);
         const becameStarted = !!consoleInfo && !consoleStarted;
         consoleStarted = !!consoleInfo;
@@ -445,7 +448,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const evictDocResource = (resource?: string) => {
       if (!resource) return;
       for (const [key, entry] of docSourceCache) {
-        if (entry.resource === resource || works.resourceWithin(entry.resource, resource as Parameters<typeof works.resourceWithin>[1])) docSourceCache.delete(key);
+        if (entry.resource === resource || ctx.when('works')?.resourceWithin(entry.resource, resource as Parameters<ReturnType<typeof works>['resourceWithin']>[1])) docSourceCache.delete(key);
       }
     };
     ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
@@ -631,21 +634,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const liveOf = (caller: Caller) => (caller.member && caller.topicId ? a2a.live(caller.topicId).find((turn) => turn.memberId === caller.member!.id) : undefined);
     /** Where a plan comes from: what was given; else, for a member, the message its turn answers. */
     const checkedDoc = ({ resource, section }: DocumentSource): DocumentSource => {
-      if (works.parseResource(resource)?.kind !== 'topic') throw new HttpError(400, '文档出处要填写规范的主题资源地址');
+      if (ctx.when('works')?.parseResource(resource)?.kind !== 'topic') throw new HttpError(400, '文档出处要填写规范的主题资源地址');
       const text = section?.trim();
       return { resource, ...(text ? { section: text } : {}) };
     };
     const canonicalResource = (resource: string) => {
       const value = resource.trim();
       // A path written as it reads (with spaces or Chinese) is taken in its canonical, encoded form.
-      if (works.parseResource(value)) return value;
+      if (ctx.when('works')?.parseResource(value)) return value;
       const [prefix, owner, ...rest] = value.split('/');
       try { return [prefix, owner, ...rest.map(encodeURIComponent)].join('/'); }
       catch { return value; }
     };
     const checkedStatement = (resource: string) => {
       const value = canonicalResource(resource);
-      if (works.parseResource(value)?.kind !== 'topic') throw new HttpError(400, '验收声明要填写主题文件的资源地址，如 res:topic/top_…/tmp/验收声明.md');
+      if (ctx.when('works')?.parseResource(value)?.kind !== 'topic') throw new HttpError(400, '验收声明要填写主题文件的资源地址，如 res:topic/top_…/tmp/验收声明.md');
       return value;
     };
     const sourceOf = (args: { message?: string; doc?: DocumentSource }, caller: Caller): Plan['from'] => {
@@ -705,7 +708,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return `${meta.from.kind === 'member' ? nameOf(meta.from.id) : meta.from.id}：「${meta.excerpt}」`;
     };
     const documentSource = ({ resource, section }: DocumentSource) => {
-      const ref = works.parseResource(resource);
+      const ref = ctx.when('works')?.parseResource(resource);
       const topic = ref?.kind === 'topic' ? topics.get(ref.topicId) : undefined;
       const place = ref?.kind === 'topic' ? `${topic?.title ?? ref.topicId} › ${ref.path}` : resource;
       const label = place + (section ? `「${section}」` : '');
@@ -714,7 +717,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const cacheKey = `${resource}\0${section ?? ''}`;
       let cached = docSourceCache.get(cacheKey);
       if (!cached || cached.topicId !== topic.id) {
-        const valid = !!works.open(topic, resource, locator);
+        const valid = !!works().open(topic, resource, locator);
         if (docSourceCache.size >= 5_000) docSourceCache.clear();
         cached = { resource, topicId: topic.id, valid };
         docSourceCache.set(cacheKey, cached);
@@ -832,7 +835,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (stored.waiting && (!viewer || !reminderPlace(ctx.runtime, stored, viewer))) delete plan.waiting;
       if (plan.reminder && !permits(plan.reminder)) delete plan.reminder;
       const visibleResource = (resource: string) => {
-        const ref = works.parseResource(resource);
+        const ref = ctx.when('works')?.parseResource(resource);
         if (!ref) return false;
         if (ref.kind !== 'ref') return readableTopic(ref.topicId, viewer);
         return [topic.id, plan.at].some((id) => id && readableTopic(id, viewer) && topics.refsOf(id).some((dir) => dir.refId === ref.refId));
@@ -998,8 +1001,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return acceptanceResult(answer.approved);
     };
     const syncAcceptanceCard = (home: Topic, plan: Plan) => {
-      if (!ctx.runtime.has('cards')) return;
-      const cards = ctx.get('cards');
+      const cards = ctx.when('cards');
+      if (!cards) return;
       const wanted = acceptanceCard(home, plan);
       const previous = cards.get(acceptancePlace(plan)?.split('/')[1] ?? '');
       const card = previous && fromPlans(previous) ? acceptancePart(previous) : undefined;
@@ -1035,7 +1038,8 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       if (!fromPlans(message) || !card) return;
       await reading;
       syncConsoleVersion();
-      const cards = ctx.get('cards');
+      const cards = ctx.when('cards');
+      if (!cards) return;
       if (acceptancePart(cards.get(message.id))?.state !== 'pending') return;
       const located = cardPlan(card);
       if (located && acceptancePlace(located.plan) === address.message(message.topicId, message.id)) syncAcceptanceCard(located.topic, located.plan);
@@ -1047,7 +1051,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const cardBooks = new Set<string>();
     let cardsQueued = false, cardsStopped = false, versionsRead = false;
     const queueAcceptanceCards = (ids: Iterable<string>) => {
-      if (!versionsRead || cardsStopped || !ctx.runtime.has('cards')) return;
+      if (!versionsRead || cardsStopped || !ctx.when('cards')) return;
       for (const id of ids) cardBooks.add(id);
       if (cardsQueued) return;
       cardsQueued = true;
@@ -1142,7 +1146,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         let moved = false;
         const nextItems = items.map((plan) => {
           const doc = plan.from.doc;
-          if (!doc || !works.resourceWithin(doc.resource, change.resource)) return plan;
+          if (!doc || !ctx.when('works')?.resourceWithin(doc.resource, change.resource)) return plan;
           affected.add(topic.id);
           if (plan.at) affected.add(plan.at);
           if (change.kind === 'moved') {
@@ -1853,7 +1857,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         autoFailed.delete(plan.id);   // its hour is up and the scheduler has looked at it
       }
       if (!member || member.kind !== 'agent' || !member.enabled) return { hold: { reason: 'unavailable', ...(memberId ? { member: memberId } : {}) } };
-      if (ctx.runtime.has('memberHealth') && ctx.runtime.get('memberHealth').status(member.id, OWNER_ID).state !== 'ok') return { hold: { reason: 'memberIssue', member: member.id } };
+      if ((ctx.when('memberHealth')?.status(member.id, OWNER_ID).state ?? 'ok') !== 'ok') return { hold: { reason: 'memberIssue', member: member.id } };
       // Work already handed to the member counts, recorded or still in a receipt.
       const open = ledger.openEntries();
       const working = open.filter((item) => !planArchived(topics, item.topic, item.plan) && item.plan.state === 'doing' && !item.plan.suspended && assigneeOf(ctx.runtime, item.plan) === member.id).length
@@ -1918,7 +1922,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     }
     const deliveryPlace = (plan: Plan, memberId: string) => {
       if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
-      const health = ctx.runtime.has('memberHealth') ? ctx.runtime.get('memberHealth') : undefined;
+      const health = ctx.when('memberHealth');
       if (!health || health.status(memberId, OWNER_ID).state === 'ok') return reminderPlace(ctx.runtime, plan, memberId);
     };
     const blockedWaits = blockedPlanWaits(ctx, everywhere);

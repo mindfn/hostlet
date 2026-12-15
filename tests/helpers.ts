@@ -92,7 +92,6 @@ const plainAdapter: Adapter = {
 
 const plainPlugin: Plugin = {
   name: 'adapter-plain',
-  needs: ['instances'],
   start(ctx) {
     ctx.effect(ctx.get('instances').registerAdapter('plain', plainAdapter));
   },
@@ -177,7 +176,7 @@ export function consumeCards(t: Awaited<ReturnType<typeof testHost>>, sender: st
 export async function registerTestNotifier(t: Awaited<ReturnType<typeof testHost>>, id: string) {
   let member!: PluginMember;
   await t.host.runtime.load({
-    name: id, needs: ['members', 'a2a'],
+    name: id,
     start(ctx) { member = ctx.get('members').register(ctx, { name: id, handle: id }); },
   });
   return member;

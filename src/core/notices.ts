@@ -109,7 +109,6 @@ export function noticesPlugin(home: Home): Plugin {
   return {
     name: 'notices',
     core: true,
-    needs: ['push', 'entry'],
     start(ctx) {
       const file = home.path('plugins', 'notices', 'notices.json');
       const mutedFile = home.path('plugins', 'notices', 'muted.json');

@@ -151,7 +151,7 @@ function modelAtTime(timeline: ReadonlyMap<string, { at: number; model: string }
 }
 
 async function extractPlanObservations(ctx: Ctx, since: number): Promise<Observation[]> {
-  if (!ctx.runtime.has('plans')) return [];
+  if (!ctx.when('plans')) return [];
   const entry = ctx.get('entry');
   const topics = ctx.get('topics');
   const members = ctx.get('members');
@@ -320,7 +320,7 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
   const planSource: SourceModule = {
     id: 'plan',
     kind: 'fact',
-    available: (ctx) => ctx.runtime.has('plans'),
+    available: (ctx) => !!ctx.when('plans'),
     start(ctx, record) {
       let active = true;
       let queued = false;
@@ -328,7 +328,7 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
       let rerun = false;
 
       const sync = async () => {
-        if (!active || !ctx.runtime.has('plans') || !ctx.runtime.has('a2a')) return;
+        if (!active || !ctx.when('plans') || !ctx.runtime.has('a2a')) return;
         if (running) {
           rerun = true;
           return;
@@ -337,7 +337,7 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
         try {
           do {
             rerun = false;
-            if (!active || !ctx.runtime.has('plans') || !ctx.runtime.has('a2a')) break;
+            if (!active || !ctx.when('plans') || !ctx.runtime.has('a2a')) break;
             const obs = await extractPlanObservations(ctx, 0);
             if (active && obs.length) record(obs);
           } while (rerun && active);
@@ -349,7 +349,7 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
       };
 
       const scheduleSync = () => {
-        if (!active || queued || !ctx.runtime.has('plans') || !ctx.runtime.has('a2a')) return;
+        if (!active || queued || !ctx.when('plans') || !ctx.runtime.has('a2a')) return;
         queued = true;
         queueMicrotask(() => {
           queued = false;
@@ -358,7 +358,10 @@ export function createSources(store: ProfilesStore, opts: { checkOnly?: boolean 
       };
 
       ctx.on('host.stopping', () => { active = false; });
-      ctx.on('plans.changed', () => { scheduleSync(); });
+      ctx.when('plans', () => {
+        ctx.on('plans.changed', scheduleSync);
+        if (ctx.runtime.ready) scheduleSync();
+      });
       return () => { active = false; };
     },
     rebuild: (ctx, since) => extractPlanObservations(ctx, since),
@@ -421,7 +424,7 @@ export async function resolveHostLink(
   const planMatch = /^plans\/([a-zA-Z0-9_-]+)$/.exec(withoutHash);
   if (planMatch) {
     const planId = decodeURIComponent(planMatch[1]!);
-    if (deps.ctx.runtime.has('plans')) {
+    if (deps.ctx.when('plans')) {
       const plans = await deps.entry.invoke('plans.list', { closed: true }) as PlanViewLike[];
       const found = plans.find((p) => p.id === planId);
       if (!found) throw new ArgsError(`link 指向的规划不存在：${planId}`);
@@ -432,8 +435,9 @@ export async function resolveHostLink(
 
   // res:topic/<topicId>/... | res:ref/... | res:work/...
   if (trimmed.startsWith('res:')) {
-    if (deps.ctx.runtime.has('works')) {
-      const ref = deps.ctx.get('works').parseResource(trimmed);
+    const works = deps.ctx.when('works');
+    if (works) {
+      const ref = works.parseResource(trimmed);
       if (!ref) throw new ArgsError(`link 资源地址格式无效：${trimmed}`);
       if (ref.kind === 'topic') {
         const topic = deps.topics.get(ref.topicId);

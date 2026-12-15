@@ -83,7 +83,6 @@ export default function memberHealthPlugin(home: Home): Plugin {
     title: '成员异常',
     about: '按成员汇总账号、服务商与模型偏差，提示机主处理。',
     group: '成员',
-    needs: ['a2a', 'entry', 'i18n', 'members', 'messages', 'notices', 'push', 'topics'],
     start(ctx) {
       const a2a = ctx.get('a2a'), members = ctx.get('members'), messages = ctx.get('messages'), topics = ctx.get('topics');
       const notifier = members.register(ctx, { name: '成员异常', handle: 'member-health', icon: 'alert', color: { primary: '#b55a4a' }, needsHandling: true, suggest: false });
@@ -118,7 +117,7 @@ export default function memberHealthPlugin(home: Home): Plugin {
         if (attempt && !hasQueuedRetry(ref)) return attempt;
       };
       const refsOf = (memberId: string) => [...pending.values()].filter((ref) => ref.memberId === memberId);
-      const related = ({ turn, reply }: Active) => ctx.runtime.has('plans') ? ctx.get('plans').affectedWork(turn, reply) : undefined;
+      const related = ({ turn, reply }: Active) => ctx.when('plans')?.affectedWork(turn, reply);
       const forAttempt = (memberId: string, attempt: Attempt) => {
         const ref = pending.get(attempt.replyId);
         if (ref?.memberId === memberId && ref.turnId === attempt.turnId) return actionable(ref);

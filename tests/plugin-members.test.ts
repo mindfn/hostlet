@@ -186,7 +186,7 @@ test('an installed package receives scoped channel messages and can return one r
   const records = JSON.parse(readFileSync(host.host.home.path('data', notifier, 'deliveries.json'), 'utf8'));
   const credential = records.find((row: { account: string }) => row.account === 'east').credential as string;
   let other!: PluginMember;
-  await host.host.runtime.load({ name: 'other-fixture', needs: ['members'], start(ctx) {
+  await host.host.runtime.load({ name: 'other-fixture', start(ctx) {
     const registration = { id: east, kind: 'person', adapter: 'echo', name: 'Other account', handle: 'other-account', receive() {} };
     other = ctx.get('members').register(ctx, registration);
   } });

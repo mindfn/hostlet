@@ -18,7 +18,6 @@ export default function modelsPlugin(): Plugin {
     title: '模型系列',
     about: '查询回合上报、成员配置与最近回合模型，并通过已注册的运行时画像标签识别所属系列。',
     group: '成员',
-    needs: ['a2a', 'members'],
     start(ctx) {
       const a2a = ctx.get('a2a');
       const members = ctx.get('members');

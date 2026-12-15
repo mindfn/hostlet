@@ -101,7 +101,6 @@ test('the token that says which member is calling goes in a header, not in the a
 /** A plugin with a group of its own: one operation for members, one for people only, one to be approved. */
 const demo: Plugin = {
   name: 'demo',
-  needs: ['entry'],
   start(ctx) {
     const entry = ctx.get('entry');
     ctx.effect(entry.group('demo', '试验用的一组'));
@@ -245,7 +244,7 @@ test('ops configuration uses the unified registry, validates OTLP endpoints, car
     groups: { approvalRisk?: string; fields: { key: string; kind: string; label: string; approvalRisk?: string }[] }[];
   };
   const group = projected.groups[0]!;
-  assert.equal(group.fields.length, 3);
+  assert.equal(group.fields.length, 6);
   assert.equal(group.fields.find((field) => field.key === 'metrics')?.kind, 'boolean');
   assert.equal(group.fields.find((field) => field.key === 'trace')?.kind, 'boolean');
   assert.equal(group.fields.find((field) => field.key === 'otlpEndpoint')?.kind, 'url');
@@ -1262,9 +1261,8 @@ test('workbench actions dispatch only to their exact registered receiver while i
   const surface = 'plugin:board/tasks';
   const board: Plugin = {
     name: 'test-board',
-    needs: ['works'],
     start(ctx) {
-      ctx.effect(ctx.get('works').register({
+      ctx.when('works', (works) => works.register({
         surface, target: 'task-17', events: ['goto'],
         receive(topicId, op) { delivered.push({ topicId, op }); },
       }));
@@ -2133,7 +2131,9 @@ test('an approved operation keeps its authority and audit entry when it switches
   assert.deepEqual(t.card(id).outcome, { ok: true, text: '已执行' });
   assert.deepEqual(t.config.get('settings', 'plugins.disabled'), ['tools']);
   const entry = t.host.runtime.get('entry');
-  await assert.rejects(entry.invoke('host.plugin_switch', { name: 'tools', action: 'enable' }, { member: t.ann, topicId: t.topic.id, why: 'Ask again' }), /要人批准/);
+  const asked = await entry.invoke('host.plugin_switch', { name: 'tools', action: 'enable' }, { member: t.ann, topicId: t.topic.id, why: 'Ask again' });
+  assert.match(String(asked), /已提请审批/);
+  assert.equal(t.host.runtime.has('tools'), false, 'approval is still required with the tool server down');
   assert.equal((await t.post('/api/plugins/tools/switch', { action: 'enable' })).status, 200);
   const events = await (await fetch(`${t.host.url}/api/host/events`)).json() as { type: string; summary: string }[];
   assert.deepEqual(events.filter((event) => event.type === 'approval').map((event) => event.summary), [
@@ -2245,7 +2245,7 @@ test('owner inputs reach their target once and stay out of card revisions, event
   test.after(() => t.close());
   await t.config.patch('plugin:ops', { trace: true }, { owner: 'ops' });
   const events: string[] = [], received: string[] = [];
-  await t.host.runtime.load({ name: 'input-observer', needs: ['entry'], start(ctx) {
+  await t.host.runtime.load({ name: 'input-observer', start(ctx) {
     for (const key of ['card.answering', 'card.answered', 'approval.requested', 'approval.settled'] as const) {
       ctx.on(key, (event) => { events.push(JSON.stringify(event)); });
     }
@@ -2350,7 +2350,6 @@ test('members can reload a running plugin directly, and core or stopped plugins 
   let failure: Error | undefined;
   const plugin: Plugin = {
     name: 'reload-demo',
-    needs: ['entry'],
     start(ctx) {
       starts++;
       ctx.effect(ctx.get('entry').route('GET', '/api/reload-demo', () => ({ starts })));
@@ -2777,7 +2776,7 @@ test('what is done to a topic a member does to the one it is in: the declaration
 test('the tree of topics is the same operations for the console and for members; a member changes its own topic and those under it, and may put a topic anywhere', async () => {
   const firstSummaries = new Map<string, string>();
   const t = await testHost(undefined, [{
-    name: 'first-topic-summary', needs: ['topics'],
+    name: 'first-topic-summary',
     start(ctx) {
       const topics = ctx.get('topics');
       ctx.on('topic.updated', ({ topic }) => {

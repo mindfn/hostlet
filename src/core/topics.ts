@@ -299,7 +299,6 @@ export function topicsPlugin(home: Home): Plugin {
   return {
     name: 'topics',
     core: true,
-    needs: ['store', 'config', 'push', 'entry'],
     start(ctx) {
       const store = ctx.get('store');
       const { db } = store;

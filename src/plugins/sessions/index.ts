@@ -21,7 +21,6 @@ export const sessionsPlugin: Plugin = {
   title: '接上已有会话',
   about: '把成员的客户端在 Hostlet 外面已有的会话接进一个主题。之后在这个主题里叫它，就会在原会话里接着说。适配器需支持按目录列举和续接已有会话。',
   group: '主题页',
-  needs: ['instances', 'members', 'topics', 'messages', 'entry', 'a2a'],
   start(ctx) {
     const instances = ctx.get('instances');
     const members = ctx.get('members');

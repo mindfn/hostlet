@@ -10,7 +10,6 @@ const state = { runs: [] as string[], version: 1 };
 
 const demo: Plugin = {
   name: 'consent-demo',
-  needs: ['entry'],
   start(ctx) {
     const entry = ctx.get('entry');
     const what = object({ what: { type: 'string' } }, ['what']);
@@ -47,7 +46,6 @@ const demo: Plugin = {
 const channels: Record<string, import('../src/core/members.ts').PluginMember> = {};
 const im: Plugin = {
   name: 'owner-im',
-  needs: ['members', 'a2a'],
   start(ctx) {
     const members = ctx.get('members');
     channels.mine = members.register(ctx, { namespace: 'mine', name: '我的私聊', handle: 'mine-im', ownerAlias: true, receive: () => {} });

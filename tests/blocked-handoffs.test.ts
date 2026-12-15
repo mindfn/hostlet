@@ -4,7 +4,7 @@ import type { Plugin } from 'hostlet/sdk';
 import { mention, registerTestNotifier, testHost, until } from './helpers.ts';
 
 const workflow: Plugin = {
-  name: 'test-handoff-workflow', needs: ['a2a'],
+  name: 'test-handoff-workflow',
   start(ctx) { ctx.on('a2a.handoffBlocked', (event) => event.hold()); },
 };
 const actor = (id: string) => ({ kind: 'member' as const, id });

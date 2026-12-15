@@ -838,7 +838,6 @@ test('wakeup enforces threshold, 24h cooldown, cross-family deferral, busy/quota
 
   const quotaPlugin: Plugin = {
     name: 'test-quota-adapters',
-    needs: ['instances'],
     start(ctx) {
       const inst = ctx.get('instances');
       ctx.effect(inst.registerAdapter('q-ok', makeQuotaAdapter('q-ok', () => (lowQuota ? 95 : 20))));

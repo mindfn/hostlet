@@ -32,7 +32,6 @@ const deadlineMs = 5_000;
 export default {
   name: 'external-stdio-bridge',
   title: 'stdio 桥接样本',
-  needs: ['entry', 'tools'],
   async start(ctx) {
     const directory = new URL('./child/', import.meta.url);
     const manifestText = readFileSync(new URL('manifest.json', directory), 'utf8');
@@ -148,18 +147,14 @@ export default {
       delay(deadlineMs, undefined, { ref: false }).then(() => { throw new Error('Bridge handshake timed out'); }),
     ]);
 
-    let unregister: (() => void) | undefined;
-    const show = () => { unregister = ctx.get('console').register(ctx.name, fragment); };
-    ctx.on('console.ready', show);
-    ctx.effect(() => unregister?.());
-    if (ctx.runtime.has('console')) show();
+    ctx.when('console', (ui) => ui.register(ctx.name, fragment));
     for (const contribution of manifest.contributions) {
       if (contribution.type === 'skill') {
         const skills = dirname(fileURLToPath(new URL(contribution.path, directory)));
         ctx.hook('skills.dirs', () => skills);
       } else {
         const { name, description, inputSchema, action } = contribution;
-        ctx.effect(ctx.get('tools').register(ctx.name, {
+        ctx.when('tools', (tools) => tools.register(ctx.name, {
           name, description, input: inputSchema, plugin: ctx.name,
           run(args, { topicId }) {
             const problem = check(inputSchema, args);

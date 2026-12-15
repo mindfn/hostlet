@@ -100,7 +100,7 @@ function controlledSessions() {
   const controlled = make('controlled session client');
   const other = make('other controlled session client');
   const plugin: Plugin = {
-    name: 'adapter-continuity-controlled', needs: ['instances'],
+    name: 'adapter-continuity-controlled',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('continuity-controlled', controlled));
       ctx.effect(ctx.get('instances').registerAdapter('continuity-other', other));

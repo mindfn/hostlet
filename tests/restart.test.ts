@@ -21,7 +21,7 @@ function setup(t: T) {
     return { status: res.status, body: (await res.json()) as any };
   };
   const choose = (choice: string) => call('POST', { choice }, '/choose');
-  return { call, choose, asked: () => asked, pending: join(t.home, 'plugins', 'restart', 'pending.json') };
+  return { call, choose, asked: () => asked, pending: join(t.home, 'plugins', 'ops', 'pending.json') };
 }
 
 async function memberOp(t: T, topicId: string, member: Member, name: string, args: Record<string, unknown>) {
@@ -107,19 +107,19 @@ test('restart: choosing idle leaves work running; requests join the same queue a
   const early = await testHost(t.home);
   assert.equal(readFileSync(pending, 'utf8'), saved, 'a real start leaves the record until it sends the receipts');
   assert.equal(early.host.runtime.get('notices').list().some((notice) => /宿主重启好了/.test(notice.text)), false);
-  assert.ok(!early.history(one.id).some((line) => /^restart: 宿主重启好了/.test(line)));
+  assert.ok(!early.history(one.id).some((line) => /^ops: 宿主重启好了/.test(line)));
   await early.close(true);
   assert.equal(readFileSync(pending, 'utf8'), saved, 'stopping before delivery is recoverable');
 
   const back = await testHost(t.home);
-  await until(() => back.history(one.id).some((line) => /^restart: 宿主重启好了。重启等待耗时：[^，]+，实际重启耗时：[^。]+。[\s\S]*ann runs the tests/.test(line)), 'ann is told in its topic, with its note', 6000);
-  await until(() => back.history(two.id).some((line) => /^restart: 宿主重启好了。重启等待耗时：[^，]+，实际重启耗时：[^。]+。[\s\S]*bob looks at the page/.test(line)), 'bob in its topic, with its note', 6000);
+  await until(() => back.history(one.id).some((line) => /^ops: 宿主重启好了。重启等待耗时：[^，]+，实际重启耗时：[^。]+。[\s\S]*ann runs the tests/.test(line)), 'ann is told in its topic, with its note', 6000);
+  await until(() => back.history(two.id).some((line) => /^ops: 宿主重启好了。重启等待耗时：[^，]+，实际重启耗时：[^。]+。[\s\S]*bob looks at the page/.test(line)), 'bob in its topic, with its note', 6000);
   assert.ok(!back.history(one.id).some((line) => /bob looks/.test(line)));
   await until(() => back.history(one.id).filter((line) => line.startsWith('ann: ')).length === 2, 'ann is woken by it', 12_000);
   await until(() => back.history(two.id).filter((line) => line.startsWith('bob: ')).length === 2, 'bob is woken by it', 12_000);
   await until(() => back.host.runtime.get('notices').list().some((n) => /宿主重启好了。重启等待耗时：[^，]+，实际重启耗时：[^。]+。/.test(n.text) && /core changed/.test(n.text)), 'the person is told how it went', 6000);
   assert.match(back.host.runtime.get('notices').list().find((n) => n.text.includes('core changed'))!.text, /核心提交：运行中 [^；]+；磁盘 [^；]+；重启未排队(?:；磁盘核心改动尚未生效)?。/);
-  assert.equal(back.history(one.id).filter((line) => /^restart: 宿主重启好了/.test(line)).length, 1);
+  assert.equal(back.history(one.id).filter((line) => /^ops: 宿主重启好了/.test(line)).length, 1);
   assert.ok(!existsSync(pending));
   await back.close();
 });
@@ -203,7 +203,7 @@ test('restart: choosing now pauses delivery, asks the running turn to end and wa
   await t.close(true);
 
   const back = await testHost(t.home);
-  await until(() => back.history(one.id).some((line) => /^restart: 宿主重启好了[\s\S]*你上一轮是为这次重启停下的/.test(line)), 'ann is told to go on', 6000);
+  await until(() => back.history(one.id).some((line) => /^ops: 宿主重启好了[\s\S]*你上一轮是为这次重启停下的/.test(line)), 'ann is told to go on', 6000);
   await until(() => back.history(one.id).filter((line) => line.startsWith('ann: ')).length === 2, 'and is woken by it', 12_000);
   await until(() => back.history(two.id).some((line) => line.startsWith('bob: ')), 'bob reads what was said meanwhile', 12_000);
   await back.close();
@@ -281,9 +281,9 @@ test('restart: a stalled hold saves new messages, exposes the exact blockers and
   assert.ok(queued.next > Date.now());
   assert.match(queued.detail.text, /Pollux[^\n]+已运行 51 分钟[^\n]+不能中途追加/);
 
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  writePluginSettings(t.home, 'ops', { waitMinutes: 0.005 });
   assert.equal((await choose('now')).status, 200);
-  await until(() => t.history(one.id).some((line) => /^restart: 宿主要重启/.test(line)), 'ann is asked to end its turn');
+  await until(() => t.history(one.id).some((line) => /^ops: 宿主要重启/.test(line)), 'ann is asked to end its turn');
   assert.ok(!t.history(three.id).some((line) => line.startsWith('plugin')), 'the client that cannot append is not asked');
   const notices = t.host.runtime.get('notices');
   await until(() => notices.list().some((n) => n.text.includes('仍暂停开新回合')), 'the hold has timed out');
@@ -335,7 +335,7 @@ test('restart: a person can say not to wait, also for a request that is waiting;
   assert.equal(back.a2a.turns(topic.id).find((turn) => turn.id === live.turnId)?.status, 'failed', 'the cut turn is closed as failed and left for the restart plugin to claim');
   // The restart plugin may already be resuming it in place by now, which clears the reply's terminal state.
   assert.match(back.messages.get(live.messageId)!.content, /^first-/);
-  await until(() => back.history(topic.id).some((line) => /^restart: 宿主重启好了[\s\S]*被打断了/.test(line)), 'ann is told its turn was cut off', 6000);
+  await until(() => back.history(topic.id).some((line) => /^ops: 宿主重启好了[\s\S]*被打断了/.test(line)), 'ann is told its turn was cut off', 6000);
   await until(() => back.a2a.turns(topic.id).some((turn) => turn.memberId === ann.id && turn.status === 'completed'), 'and is woken by it', 12_000);
   const attempts = back.a2a.turns(topic.id);
   assert.deepEqual(attempts.map((turn) => [turn.status, turn.replyId]), [['completed', live.messageId], ['failed', live.messageId]]);
@@ -363,7 +363,7 @@ test('restart: a person can take the request back; everyone who asked is told', 
   assert.equal((await call('DELETE')).status, 200);
   assert.equal((await call('GET')).body.waiting, null);
   assert.equal((await call('DELETE')).status, 409);
-  await until(() => t.history(two.id).some((line) => /^restart: 重启被取消了/.test(line)) && t.history(two.id).some((line) => line.startsWith('bob: ')), 'bob is told');
+  await until(() => t.history(two.id).some((line) => /^ops: 重启被取消了/.test(line)) && t.history(two.id).some((line) => line.startsWith('bob: ')), 'bob is told');
   assert.ok(t.host.runtime.get('notices').list().some((n) => /重启被取消了/.test(n.text)));
   await until(() => t.a2a.live(one.id).length === 0, 'ann ends');
   await new Promise((resolve) => setTimeout(resolve, 700));
@@ -389,7 +389,7 @@ test('restart: asking, holding, timing out and canceling each publish the new st
   assert.equal(changes[0]!.waiting?.holding, false);
 
   assert.equal((await choose('now')).status, 200);
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  writePluginSettings(t.home, 'ops', { waitMinutes: 0.005 });
   await until(() => changes.length >= 3, 'holding and timing out are announced');
   assert.equal(changes[1]!.waiting?.holding, true);
   assert.deepEqual(changes[2], (await call('GET')).body);
@@ -408,7 +408,6 @@ test('restart: each running background job and scheduled operation counts and li
   let invoked = 0;
   const t = await testHost(undefined, [{
     name: 'restart-busy-fixture',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('busy_fixture', 'restart fixture'));
@@ -515,7 +514,7 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
 
   assert.equal((await choose('now')).status, 200);
   assert.equal((await first())?.waiting?.phase, 'holding');
-  writePluginSettings(t.home, 'restart', { waitMinutes: 0.005 });
+  writePluginSettings(t.home, 'ops', { waitMinutes: 0.005 });
   assert.equal((await first())?.waiting?.phase, 'stalled');
   const second = await connect();
   assert.deepEqual(await second(), (await call('GET')).body);
@@ -528,7 +527,7 @@ test('restart: SSE connections get their own snapshot and disabling the plugin c
   t.say(topic.id, `${mention('ann')} after holding`);
   assert.equal(t.a2a.live(topic.id).length, 0);
   assert.equal(t.a2a.unread(topic.id)[0]?.memberId, ann.id);
-  await runtime.disable('restart');
+  await runtime.disable('ops');
   assert.equal((await first())?.waiting, null);
   assert.equal((await second())?.waiting, null);
   await until(() => t.history(topic.id).some((line) => line.startsWith('ann: ')), 'delivery resumes');
@@ -697,7 +696,7 @@ test('restart: the unattended deadline waits for idle without a choice, and zero
   ctx.mock.timers.enable({ apis: ['Date'], now: start });
   ctx.after(async () => { ctx.mock.timers.reset(); await t.close(); });
   const { call, asked } = setup(t);
-  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 0, waitMinutes: 0 });
+  writePluginSettings(t.home, 'ops', { autoRestartMinutes: 0, waitMinutes: 0 });
   assert.equal((await call('POST', { check: false })).status, 200);
   inspected = Promise.withResolvers<void>();
   ctx.mock.timers.setTime(start + 3 * 60 * minute);
@@ -710,7 +709,7 @@ test('restart: the unattended deadline waits for idle without a choice, and zero
   assert.equal((await call('DELETE')).status, 200);
 
   busy = true;
-  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 1, waitMinutes: 10 });
+  writePluginSettings(t.home, 'ops', { autoRestartMinutes: 1, waitMinutes: 10 });
   assert.equal((await call('POST', { check: false })).status, 200);
   const deadline = (await call('GET')).body.waiting.next;
   assert.equal(deadline, start + 181 * minute, 'the canceled queue does not count against the new deadline');
@@ -738,7 +737,7 @@ test('restart: if already idle at the unattended deadline, the host goes without
   const { call, asked, pending } = setup(t);
   const restarted = Promise.withResolvers<void>();
   t.host.runtime._listen('host.restart', () => restarted.resolve());
-  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 60 });
+  writePluginSettings(t.home, 'ops', { autoRestartMinutes: 60 });
   assert.equal((await call('POST', { check: false })).body.now, false);
   ctx.mock.timers.setTime((await call('GET')).body.waiting.next);
   await restarted.promise;
@@ -762,7 +761,7 @@ test('restart: dismissing the card preserves the deadline and each reminder poin
   assert.ok((await fetch(`${t.host.url}/api/notices/${initial.id}`, { method: 'DELETE' })).ok);
   assert.equal(notices().length, 0);
 
-  writePluginSettings(t.home, 'restart', { autoRestartMinutes: 60 });
+  writePluginSettings(t.home, 'ops', { autoRestartMinutes: 60 });
   ctx.mock.timers.setTime(start + 59 * minute);
   assert.equal((await call('POST', { check: false, note: 'same queue' })).status, 200);
   assert.equal(notices().length, 0, 'joining does not restore a dismissed notice before the next reminder point');
@@ -807,7 +806,7 @@ test('restart: code that changed since it was tried is tried again before the ho
   const { call, choose } = setup(t);
   assert.equal((await call('POST', { check: false })).body.now, false);
   assert.equal((await choose('idle')).status, 200);
-  const source = fileURLToPath(new URL('../src/plugins/restart/index.ts', import.meta.url));
+  const source = fileURLToPath(new URL('../src/plugins/ops/restart.ts', import.meta.url));
   utimesSync(source, new Date(), new Date());
   busy = false;
   await restarted.promise;
@@ -854,7 +853,7 @@ test('restart: asked for by a member with its tool, the code is tried first; the
   }]);
   await woke.promise;
   const history = back.history(topic.id);
-  assert.ok(history.some((line) => /^restart: 宿主重启好了[\s\S]*look at the new page/.test(line)), 'said in the topic it was asked from');
+  assert.ok(history.some((line) => /^ops: 宿主重启好了[\s\S]*look at the new page/.test(line)), 'said in the topic it was asked from');
   assert.ok(history.some((line) => line.startsWith('ann: ')), 'ann is woken by it');
   await back.close();
 });

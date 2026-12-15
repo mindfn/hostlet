@@ -14,7 +14,6 @@ interface QuotaState {
 function quotaFixture(state: QuotaState): Plugin {
   return {
     name: 'adapter-quota-fixture',
-    needs: ['instances'],
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('quota-fixture', {
         ...echoAdapter,
@@ -195,9 +194,8 @@ test('adapter quota cache shares stable account identities and invalidates on me
   t.after(off);
 
   await entry.invoke('host.plugin_reload', { name: 'tools' });
-  assert.notEqual(runtime.get('schedule'), previousSchedule, 'a tools reload restarts schedule');
-  assert.equal(reloaded[0], 'tools');
-  assert.equal(reloaded.filter((name) => name === 'schedule').length, 1);
+  assert.equal(runtime.get('schedule'), previousSchedule, 'a tools reload keeps schedule running');
+  assert.deepEqual(reloaded, ['tools']);
   assert.equal(reloaded.includes('keys'), false, 'the credential resolver stays loaded');
   const tasks = await entry.invoke('schedule.tasks', {}) as { key?: string }[];
   assert.equal(tasks.some((task) => task.key === 'keys.quota_sample'), false);

@@ -25,7 +25,7 @@ async function fixture(skillsDir?: string) {
     },
   };
   const t = await testHost(undefined, [{
-    name: 'adapter-recording', needs: ['instances'],
+    name: 'adapter-recording',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('recording', recording)); },
   }]);
   const member = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'recording' });
@@ -172,7 +172,7 @@ for (const scenario of ['new-session', 'expired-session', 'failed-start-then-rev
       },
     };
     const lab = await testHost(undefined, [{
-      name: 'fixture-mcp-adapter', needs: ['instances'],
+      name: 'fixture-mcp-adapter',
       start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp', adapter)); },
     }]);
     testing.after(() => lab.close());
@@ -235,7 +235,7 @@ test('external MCP notices use the actual StartInput collected after preparation
     },
   };
   const lab = await testHost(undefined, [{
-    name: 'fixture-mcp-race', needs: ['instances'],
+    name: 'fixture-mcp-race',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp-race', adapter));
       ctx.hook('session.prepare', async () => {
@@ -283,7 +283,7 @@ test('external MCP notices use the actual StartInput collected after preparation
 test('external MCP notices and baselines follow same-session retries', async (testing) => {
   const starts: { continued: boolean; servers: Record<string, string | undefined> }[] = [];
   const lab = await testHost(undefined, [{
-    name: 'fixture-mcp-retry', needs: ['instances'],
+    name: 'fixture-mcp-retry',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('fixture-mcp-retry', {
         ...echoAdapter,
@@ -402,7 +402,7 @@ test('MCP loading declarations stay selective for platform and mounted groups', 
   ]);
   assert.deepEqual(byName(initial, 'plans')?.eager, ['plan_list', 'plan_note', 'plan_set', 'plan_start']);
   const declarations = (criticalEager: boolean): Plugin => ({
-    name: 'fixture-eager-declarations', needs: ['tools', 'entry'],
+    name: 'fixture-eager-declarations',
     start(ctx) {
       ctx.effect(ctx.get('entry').op({
         name: 'fixture_eager.critical', about: 'Critical fixture tool', http: ['GET', '/api/fixture-eager/critical'],
@@ -412,9 +412,9 @@ test('MCP loading declarations stay selective for platform and mounted groups', 
         name: 'fixture_eager.lazy', about: 'Lazy fixture tool', http: ['GET', '/api/fixture-eager/lazy'],
         agent: true, tool: { server: 'fixture-eager', name: 'lazy' }, run: () => 'ok',
       }));
-      ctx.effect(ctx.get('tools').mount('fixture-mounted', { eager: ['mounted_core'], async handle() {} }));
-      ctx.effect(ctx.get('tools').mount('fixture-mounted-all', { eager: true, async handle() {} }));
-      ctx.effect(ctx.get('tools').mount('fixture-lazy', { async handle() {} }));
+      ctx.when('tools', (tools) => tools.mount('fixture-mounted', { eager: ['mounted_core'], async handle() {} }));
+      ctx.when('tools', (tools) => tools.mount('fixture-mounted-all', { eager: true, async handle() {} }));
+      ctx.when('tools', (tools) => tools.mount('fixture-lazy', { async handle() {} }));
     },
   });
   await t.host.runtime.load(declarations(true));
@@ -648,7 +648,7 @@ test('four-dimension StartInput fingerprints follow adapter.applies across idle 
       },
     };
     const plugin: Plugin = {
-      name: `adapter-test-${name}`, needs: ['instances'],
+      name: `adapter-test-${name}`,
       start(ctx) { ctx.effect(ctx.get('instances').registerAdapter(name, adapter)); },
     };
     return { starts, plugin };
@@ -769,7 +769,7 @@ test('StartInput measures per-plugin sizes via instances.start_input without dro
   ];
   const starts: StartInput[] = [];
   const recorder: Plugin = {
-    name: 'adapter-metrics-rec', needs: ['instances'],
+    name: 'adapter-metrics-rec',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('metrics-rec', {
         ...echoAdapter,
@@ -854,8 +854,8 @@ test('topic context lists every formal artifact and gives counts for the other t
 test('the background plugin tells every member that client background tasks do not report back to the topic', async () => {
   // Another tool group may carry a tool of the same name; only the host's own job_start counts.
   const t = await testHost(undefined, [{
-    name: 'same-name-tool', needs: ['tools'],
-    start(ctx) { ctx.effect(ctx.get('tools').register('other-jobs', { name: 'job_start', description: 'Not the host one', input: { type: 'object' }, run: () => null })); },
+    name: 'same-name-tool',
+    start(ctx) { ctx.when('tools', (tools) => tools.register('other-jobs', { name: 'job_start', description: 'Not the host one', input: { type: 'object' }, run: () => null })); },
   }]);
   try {
     const topic = t.topics.create({ title: 'Background line' });

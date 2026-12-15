@@ -31,7 +31,7 @@ test('a main-line quote of an approval card keeps its usual recipient; a direct 
 
 test('a reply to a card answers it however long after, like a click', async (suite) => {
   const h = await testHost(undefined, [{
-    name: 'consent-calendar', needs: ['entry'],
+    name: 'consent-calendar',
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('calendar', 'consent window fixture'));

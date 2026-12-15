@@ -76,7 +76,6 @@ export function recoveryPlugin(home: Home, plugin: ExternalPluginContext, {
     title: '异常恢复',
     about: '提醒机主回复失败，网络恢复后在原回复重试。',
     group: '宿主',
-    needs: ['a2a', 'entry', 'i18n', 'members', 'messages', 'notices', 'push', 'store', 'topics'],
     start(ctx) {
       ctx.effect(plugin.config.declare([
         {

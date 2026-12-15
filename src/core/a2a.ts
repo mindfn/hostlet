@@ -40,7 +40,6 @@ const channelStateOutput = object({
 export const a2aPlugin: Plugin = {
   name: 'a2a',
   core: true,
-  needs: ['store', 'config', 'members', 'topics', 'messages', 'instances', 'notices', 'push', 'entry'],
   start(ctx) {
     const config = configOwnership(ctx.get('config'));
     const members = ctx.get('members');

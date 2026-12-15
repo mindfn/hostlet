@@ -43,7 +43,6 @@ export default function turnBudgetPlugin(home: Home, plugin: ExternalPluginConte
     title: '回合预算',
     about: '回合达到软预算后提醒成员收尾，可为继续启动操作的回合启用分级中断。',
     group: '宿主',
-    needs: ['a2a', 'instances', 'members', 'topics', 'tools'],
     start(ctx) {
       ctx.effect(plugin.config.declare([
         {

@@ -47,10 +47,14 @@ const annotations: Plugin = {
   title: '批注',
   about: '在产物和项目文件的选区上与成员共同补充，在主题中回看批注。',
   group: '主题页',
-  needs: ['entry', 'topics', 'members', 'works', 'push', 'config', 'a2a'],
   start(ctx) {
     ctx.hook('topic.records', () => 'annotations.json');
-    const entry = ctx.get('entry'), topics = ctx.get('topics'), members = ctx.get('members'), works = ctx.get('works'), push = ctx.get('push');
+    const works = () => {
+      const service = ctx.when('works');
+      if (!service) throw new HttpError(409, '请先启用素材插件');
+      return service;
+    };
+    const entry = ctx.get('entry'), topics = ctx.get('topics'), members = ctx.get('members'), push = ctx.get('push');
     ctx.effect(entry.files('/annotations/ui/', fileURLToPath(new URL('./console', import.meta.url))));
     const books = new Map<string, Map<string, Card>>();
     const structures = new Map<string, string>();
@@ -140,7 +144,7 @@ const annotations: Plugin = {
       return at;
     };
     const present = (topic: Topic, card: Card, candidates = followups.candidates(topic)) => {
-      const view = works.open(topic, card.resource);
+      const view = works().open(topic, card.resource);
       const address = !view ? parseResource(card.resource) : undefined;
       const delivery = followups.present(topic.id, card.id);
       return {
@@ -174,7 +178,7 @@ const annotations: Plugin = {
       http: ['GET', '/api/annotations'], topic: 'topicId', agent: true, text: ({ cards }) => json(cards),
       run({ topicId, scope = 'topic', resource }: ListQuery) {
         const topic = need(topicId);
-        const view = resource === undefined ? undefined : works.open(topic, resource);
+        const view = resource === undefined ? undefined : works().open(topic, resource);
         const document = view && { id: view.resource, label: view.title };
         const cards = topics.scopeIds(topicId, scope).flatMap((id) => {
           const records = books.get(id);
@@ -207,7 +211,7 @@ const annotations: Plugin = {
         const anchor = locator && Object.keys(locator).length ? locator : undefined;
         validateLocator(anchor);
         if (kind === 'review' && !anchor) throw new HttpError(400, '审阅意见要有原文定位');
-        const view = works.open(topic, resource);
+        const view = works().open(topic, resource);
         if (!view) throw new HttpError(404, '找不到这份产物或文件');
         if (anchor && !view.capabilities.annotatable) throw new HttpError(400, '当前查看器未声明批注能力');
         const actor = caller.member ?? members.people()[0]!;

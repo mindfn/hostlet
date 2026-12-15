@@ -31,9 +31,8 @@ test('topic capability declarations drive default-off discovery, inheritance and
   await lab.host.runtime.load({
     name: 'travel', title: '旅行与地图规划', about: '真实地图与气象行程规划',
     topicSwitch: { default: false, labels: ['行程', '地图', '天气'] },
-    needs: ['tools', 'entry'],
     start(ctx) {
-      ctx.effect(ctx.get('tools').register('travel', {
+      ctx.when('tools', (tools) => tools.register('travel', {
         name: 'travel_plan', description: 'Plan a trip', input: object(), run: () => 'ok',
       }));
       ctx.hook('skills.dirs', () => skillDir);

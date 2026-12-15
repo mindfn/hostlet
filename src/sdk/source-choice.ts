@@ -62,7 +62,6 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
   refresh(topic: Topic): Promise<SourceState<C>>;
   choose(topic: Topic, key: string, choice: SourceChoice | null, upstreamVersion?: string): Promise<C>;
 } {
-  const cards = ctx.get('cards');
   const topics = ctx.get('topics');
   const labels = {
     'keep-local': ltext('host.notice.source.keepLocal'),
@@ -86,11 +85,14 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
   };
 
   const closePending = (topic: Topic, note: string) => {
+    const cards = ctx.when('cards');
+    if (!cards) return;
     for (const message of cards.pending({ topicId: topic.id, from: spec.sender })) cards.close(message.id, note);
   };
 
   const syncCards = (topic: Topic, state: SourceState<C>) => {
-    if (!ctx.runtime.ready) return;
+    const cards = ctx.when('cards');
+    if (!cards || !ctx.runtime.ready) return;
     if (topic.deletedAt || topic.archivedAt !== null) {
       closePending(topic, topic.deletedAt ? '主题已删除' : '主题已归档');
       return;
@@ -237,6 +239,8 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
   });
 
   const restore = async () => {
+    const cards = ctx.when('cards');
+    if (!cards) return;
     const waiting = new Set(cards.pending({ from: spec.sender }).map((message) => message.topicId));
     for (const topicId of waiting) {
       const topic = topics.get(topicId);
@@ -244,8 +248,10 @@ export function sourceChoices<C extends SourceConflict>(ctx: Ctx, spec: {
     }
   };
   // On a cold start, wait for the plugins that supply upstream sources.
-  if (ctx.runtime.ready) restore().catch((problem) => ctx.runtime.onError('source choices: restoring cards', problem));
-  else ctx.hook('host.ready', restore);
+  ctx.when('cards', () => {
+    if (ctx.runtime.ready) return restore();
+    ctx.hook('host.ready', restore);
+  });
 
   return { refresh, choose };
 }

@@ -7,8 +7,7 @@ type WhileActive = <T>(engine: MemoryEngine, run: () => T) => Promise<T>;
 export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
   const entry = ctx.get('entry');
   const declarations = new WeakMap<MemoryEngine, MemoryEngineCapabilities & { owner: string }>();
-  let mounted: { engine: MemoryEngine; skillsDir?: string; disposers: Disposer[]; mountPanel?: () => void } | undefined;
-  ctx.on('console.ready', () => mounted?.mountPanel?.());
+  let mounted: { engine: MemoryEngine; skillsDir?: string; disposers: Disposer[] } | undefined;
   let releasing: Promise<void> | undefined;
 
   async function dispose(disposers: Disposer[]): Promise<void> {
@@ -55,14 +54,7 @@ export function engineCapabilities(ctx: Ctx, whileActive: WhileActive) {
         }) })),
       });
       const panel = caps.panel;
-      if (panel) {
-        let unmount: Disposer | undefined;
-        activation.mountPanel = () => {
-          unmount = ctx.get('console').register(caps.owner, panel.fragment);
-        };
-        effect(() => unmount?.());
-        if (ctx.runtime.has('console')) activation.mountPanel();
-      }
+      if (panel) effect(ctx.when('console', (ui) => ui.register(caps.owner, panel.fragment)));
       mounted = activation;
       if (caps.skillsDir) ctx.runtime.emit('skills.changed', { kind: 'sources' });
     } catch (error) {

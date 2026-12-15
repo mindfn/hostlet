@@ -975,7 +975,6 @@ test('sessions found cache scopes in-flight lookups and adoption cleanup to the 
   const root = testDirectory('hostlet-sessions-overlap-');
   const t = await testHost(undefined, [{
     name: 'overlap-sessions-adapter',
-    needs: ['instances'],
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('overlap-sessions', {
         ...echoAdapter,

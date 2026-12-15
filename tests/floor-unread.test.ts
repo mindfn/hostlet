@@ -99,7 +99,7 @@ for(const limit of [0,1]) for(const tool of ['topic_read','message_get']) {
 
 function refusingAppendPlugin(attempts: unknown[]): Plugin {
   return {
-    name: 'test-refusing-append-adapter', needs: ['instances'],
+    name: 'test-refusing-append-adapter',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('refusing-append', {
         ...echoAdapter,
@@ -597,7 +597,6 @@ test('ordinary input from a connected conversation identity stays in floor backg
   };
   await t.host.runtime.load({
     name: 'test-conversation-connector',
-    needs: ['members', 'a2a'],
     start(ctx) {
       connector = ctx.get('members').register(ctx, { name: 'Connected chat', handle: 'connectedchat', needsHandling: true, receive() {} });
     },

@@ -160,7 +160,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     const launch = (): Child => startChild(process.execPath, ['--version'], { cwd: process.cwd(), onLine() {} });
     void launch;
     const plugin: Plugin = {
-      name: 'sdk-fixture', needs: ['a2a', 'members'],
+      name: 'sdk-fixture',
       start(ctx: Ctx) {
         const declaration: PluginMemberRegistration = {
           namespace: 'example', name: 'Example', handle: 'example', needsHandling: true,
@@ -179,15 +179,14 @@ test('the built SDK serves its public contract over HTTP and in process, with us
           return member.send({ topicId, content: text, targets: parsed.targets, attachments: [attachment] });
         };
         void forward;
-        const memory: MemoryService = ctx.get('memory');
-        memory.registerEngine(ctx, engine, {
+        ctx.when('memory', (memory: MemoryService) => memory.registerEngine(ctx, engine, {
           panel: { view: 'example.panel', fragment: { views: { 'example.panel': { blocks: [] } } } },
           register(scope) {
             scope.group('example', 'External memory engine');
             scope.op({ name: 'example.inspect', about: 'Inspect the active index', http: ['GET', '/api/example/inspect'],
               agent: true, tool: { server: 'example', name: 'example_inspect' }, run: () => engine.status() });
           },
-        });
+        }));
         ctx.on('resource.changed', async (change: Events['resource.changed']) => {
           const changedWork: string = change.kind === 'moved' ? change.nextResource : change.resource;
           await Promise.resolve(changedWork);
@@ -376,15 +375,13 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
 
     const plugin: Plugin = {
       name: 'schedule-consumer',
-      needs: ['schedule'],
       start(ctx) {
-        const unregister: ReturnType<Services['schedule']['register']> = ctx.get('schedule').register({
+        ctx.when('schedule', (schedule: Services['schedule']) => schedule.register({
           key: 'plugin:schedule-consumer:refresh',
           when: { kind: 'every', minutes: 15 },
           op: 'topics.list',
           args: {},
-        }, 'owner');
-        ctx.effect(unregister);
+        }, 'owner'));
       },
     };
     export default plugin;

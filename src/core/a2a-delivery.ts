@@ -425,8 +425,7 @@ export const createDeliveryModule = (ctx: Ctx, kernel: TurnKernel) => {
   };
   const project = (topicId: string, memberId: string, batch: Message[], candidates: Message[], start: number) => {
     const scope = batch[0]!.visibility;
-    const measure = ctx.runtime.has('turnBlocks')
-      ? ctx.get('turnBlocks')(topicId, members.get(memberId)!, scope, batch.length) : undefined;
+    const measure = ctx.when('turnBlocks')?.(topicId, members.get(memberId)!, scope, batch.length);
     const reader = messages.forMember(memberId);
     return deliveryWindow(batch, candidates, start, config.get<number>('settings', 'a2a.inputBudget'),
       (m, kind, lookup) => {

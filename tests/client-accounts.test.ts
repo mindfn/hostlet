@@ -1019,7 +1019,7 @@ test('a plugin that declares an account outside the contract fails to start with
   t.after(() => h.close());
   const { echoAdapter } = await import('./fixtures/echo-adapter.ts');
   await h.host.runtime.load({
-    name: 'legacy-account-plugin', needs: ['instances'],
+    name: 'legacy-account-plugin',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('legacy-account', {
         ...echoAdapter, account: { env: () => ({}), credentialFile: () => '' },

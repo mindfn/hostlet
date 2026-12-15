@@ -25,7 +25,7 @@ ${includeVersion ? `version: ${version}\n` : ''}configuration:
   - { key: token, kind: secret }
 `],
     ['package/index.mjs', `export default (home, ext) => ({
-      name: '${manifestId}', needs: ['entry'], start(ctx) {
+      name: '${manifestId}', start(ctx) {
         ${throws ? "throw new Error('fixture start failed');" : ''}
         ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${manifestId}/state', () =>
           ({ version: '${version}', note: ext.config.get('note'), hasToken: !!ext.secrets.get('token') })));
@@ -275,7 +275,7 @@ configuration:
   - { key: token, kind: secret }
 `);
     writeFileSync(join(dir, 'index.mjs'), `export default (home, ext) => ({
-      name: '${pluginId}', needs: ['entry'], start(ctx) {
+      name: '${pluginId}', start(ctx) {
         ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${pluginId}/state', () =>
           ({ version: '${version}', note: ext.config.get('note'), hasToken: !!ext.secrets.get('token') })));
       }

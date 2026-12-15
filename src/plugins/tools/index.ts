@@ -22,7 +22,6 @@ export function toolsPlugin(home: Home): Plugin {
     title: '成员工具',
     about: '通过 MCP 给成员的工具：读和发消息、查平台现状和发生过什么。每个插件的工具是它自己的一组。',
     group: '给成员的工具',
-    needs: ['entry', 'store', 'members', 'topics', 'messages', 'instances', 'a2a'],
     start(ctx) {
       const entry = ctx.get('entry');
       const { db } = ctx.get('store');

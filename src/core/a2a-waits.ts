@@ -90,7 +90,7 @@ export function deliveryWaits(ctx: Ctx, kernel: TurnKernel, ops: {
       const result = output && messages.stored(turn.replyId)?.seq != null ? turn.replyId : null;
       return { state: result ? 'replied' as const : 'silent' as const, result };
     }
-    const recovery = ctx.runtime.has('recovery') ? ctx.get('recovery') : undefined;
+    const recovery = ctx.when('recovery');
     if (recovery?.waiting(turn.replyId, turn.id) && !recovery.gaveUp(turn.replyId, turn.id)) return;
     return { state: 'aborted' as const, result: null };
   }

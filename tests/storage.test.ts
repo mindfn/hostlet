@@ -646,7 +646,7 @@ test('account directories offer cache, logs and sessions their client declares, 
     },
   };
   const t = await testHost(undefined, [{
-    name: 'adapter-stored', needs: ['instances'],
+    name: 'adapter-stored',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('stored', adapter)); },
   }]);
   const entry = t.host.runtime.get('entry');

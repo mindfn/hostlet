@@ -145,7 +145,7 @@ const finish = ({ input, emit }: Call, outcome: 'failed' | 'canceled' | 'complet
 };
 function controlled(calls: Call[]): Plugin {
   return {
-    name: 'recovery-test-adapter', needs: ['instances'],
+    name: 'recovery-test-adapter',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('recovery-test', {
         ...echoAdapter, append: false,

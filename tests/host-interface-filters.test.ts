@@ -18,7 +18,6 @@ const quotaAdapter = {
 };
 const quotaAdapterPlugin: Plugin = {
   name: 'adapter-quota-echo',
-  needs: ['instances'],
   start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('quota-echo', quotaAdapter)); },
 };
 

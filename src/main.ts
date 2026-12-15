@@ -24,12 +24,12 @@ export interface Host {
   runtime: Runtime;
   home: Home;
   url: string;
-  /** What did not come up: plugin files that could not be read, plugins that failed or still wait. */
+  /** What did not come up: plugin files that could not be read, plugins that failed. */
   problems: string[];
   stop(): Promise<void>;
 }
 
-/** Start the host: the core first, then the selected plugin packages. Dependencies decide the actual start order. */
+/** Start the host: the core first, then the selected plugin packages. Enabled plugins start together. */
 export async function startHost(argv: readonly string[] = process.argv.slice(2), extra: Plugin[] = [], migrationOptions?: MigrationOptions): Promise<Host> {
   const home = await prepareHome(argv, migrationOptions);
   const stopLogging = setLogWriter(home.storage.writeLog);
@@ -54,10 +54,10 @@ export async function startHost(argv: readonly string[] = process.argv.slice(2),
   const problems = await packages.load(extra);
   runtime.get('topics').purgeExpired();
   await runtime.finishStart();
-  const failed = runtime.list().filter((p) => p.state === 'failed' || p.state === 'waiting');
+  const failed = runtime.list().filter((p) => p.state === 'failed');
   for (const plugin of failed) {
-    log('host', `plugin ${plugin.name} is ${plugin.state}`, plugin.error ?? `waiting for ${plugin.waitingFor.join(', ')}`);
-    problems.push(`插件 ${plugin.name} 没起来：${plugin.error ?? `在等 ${plugin.waitingFor.join('、')}`}`);
+    log('host', `plugin ${plugin.name} is ${plugin.state}`, plugin.error);
+    problems.push(`插件 ${plugin.name} 没起来：${plugin.error ?? '启动失败'}`);
   }
   return { runtime, home, url: runtime.get('entry').url, problems, stop: () => runtime.shutdown(true).finally(stopLogging) };
 }

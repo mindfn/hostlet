@@ -18,7 +18,7 @@ function demo(
   liveSubjects?: { current: string[] },
 ): Plugin {
   return {
-    name: 'demo-sign', needs: ['entry'],
+    name: 'demo-sign',
     start(ctx) {
       const entry = ctx.get('entry');
       const targetInput = {

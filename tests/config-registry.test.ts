@@ -30,7 +30,7 @@ test('static and dynamic declarations share one registry; dynamic fields disappe
   const id = 'registry-dynamic';
   const source = packageSource(id, `configuration:
   - { key: endpoint, kind: url, label: Endpoint, required: true }
-`, `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+`, `export default (_home, ext) => ({ name: ext.id, start(ctx) {
     ext.config.declare([{ key: 'runtimeNote', kind: 'string', label: 'Runtime note', default: 'runtime' }]);
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/' + ext.id + '/state', () => ({
       endpoint: ext.config.get('endpoint'), runtimeNote: ext.config.get('runtimeNote'), all: ext.config.all(),
@@ -80,7 +80,7 @@ test('mixed registrations validate their own required fields and update the runn
   const source = packageSource(id, `configuration:
   - { key: account, kind: string, required: true }
   - { key: service, kind: string }
-`, `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+`, `export default (_home, ext) => ({ name: ext.id, start(ctx) {
     let undo;
     ctx.effect(ctx.get('entry').route('POST', '/api/plugins/' + ext.id + '/register', () => {
       undo = ext.config.declare([{key:'note', kind:'string'}]); return {};
@@ -141,7 +141,7 @@ test('field visibility, secret projection and template resolution follow ownersh
   - { key: publicName, kind: string, default: public-default }
   - { key: token, kind: secret }
   - { key: privateNote, kind: string, visibility: private, default: private-default }
-`, `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+`, `export default (_home, ext) => ({ name: ext.id, start(ctx) {
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/' + ext.id + '/state', () => ({
       privateNote: ext.config.get('privateNote'), tokenByConfig: ext.config.get('token'), tokenBySecrets: ext.secrets.get('token'),
     })));
@@ -254,7 +254,7 @@ test('plugin self-write rotates secrets without reload; applyOperation writes hi
     target: [account, token, targetPublic]
     actions: [{ id: start, label: Connect, render: button, action: { method: self_write_fixture.connect } }]
 `, `globalThis.selfWriteStarts = (globalThis.selfWriteStarts || 0) + 1;
-export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+export default (_home, ext) => ({ name: ext.id, start(ctx) {
     const entry = ctx.get('entry');
     ctx.effect(entry.route('POST', '/api/plugins/' + ext.id + '/rotate', () => {
       ext.config.set('token', 'rotated-secret');
@@ -333,7 +333,7 @@ test('saving configuration never restarts the plugin; a plugin reloads itself by
   const source = packageSource(id, `configuration:
   - { key: note, kind: string, default: '' }
   - { key: other, kind: string, default: '' }
-`, `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+`, `export default (_home, ext) => ({ name: ext.id, start(ctx) {
     const seen = ext.config.get('note');
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/' + ext.id + '/state', () => ({ seen })));
     ctx.on('config.changed', ({ scope, key }) => { if (scope === 'plugin:' + ext.id && key === 'note') ext.reload(); });
@@ -441,7 +441,7 @@ test('review contracts: HTTP 400, dotted template ids, owner operations, and rec
 test('built-in plugin manifests load as unified localized schemas; managed fields reject generic writes', async () => {
   const t = await testHost();
   const expectedScopes = [
-    'adapter-acp', 'background', 'console', 'memory', 'ops', 'plans', 'recovery', 'restart', 'schedule', 'signals', 'skills',
+    'adapter-acp', 'background', 'console', 'memory', 'ops', 'plans', 'recovery', 'schedule', 'signals', 'skills',
   ].map((id) => `plugin:${id}`);
   const projection = async (scope?: string) => (await (await fetch(`${t.host.url}/api/config${scope ? `?scope=${scope}` : ''}`)).json()) as {
     groups: { scope: string; fields: Record<string, any>[] }[];
@@ -458,12 +458,12 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.equal(field('plugin:plans', 'stallMinutes')?.unit, 'minutes');
   assert.equal(field('plugin:recovery', 'probeTimeoutSeconds')?.unit, 'seconds');
   assert.equal(field('plugin:recovery', 'maxAutoRetries')?.unit, 'count');
-  assert.equal(field('plugin:restart', 'waitMinutes')?.unit, 'minutes');
+  assert.equal(field('plugin:ops', 'waitMinutes')?.unit, 'minutes');
   assert.equal(all.groups.find((group) => group.scope === 'plugin:handoff'), undefined);
   for (const id of ['ops', 'schedule', 'plans', 'memory', 'skills', 'signals']) {
     assert.ok(all.groups.find((group) => group.scope === 'plugin:' + id)!.fields.every((field) => field.registration === 'manifest'));
   }
-  for (const id of ['restart', 'background', 'recovery']) {
+  for (const id of ['background', 'recovery']) {
     assert.ok(all.groups.find((group) => group.scope === 'plugin:' + id)!.fields.every((field) => field.registration === 'runtime'));
   }
   assert.equal(field('settings', 'topics.trashKeepDays')?.section, 'trash');
@@ -498,7 +498,7 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.equal(field('settings', 'storage.cacheIdleDays')?.section, 'storage');
   assert.equal(field('settings', 'storage.logKeepDays')?.section, 'storage');
 
-  for (const id of ['background', 'signals', 'schedule', 'plans', 'recovery', 'restart', 'handoff', 'works', 'memory', 'skills', 'console', 'adapter-acp', 'ops']) {
+  for (const id of ['background', 'signals', 'schedule', 'plans', 'recovery', 'handoff', 'works', 'memory', 'skills', 'console', 'adapter-acp', 'ops']) {
     const source = readFileSync(new URL(`../src/plugins/${id}/plugin.yaml`, import.meta.url), 'utf8');
     assert.doesNotMatch(source, /^\s*t:/m, `${id} has no stale t: translation key`);
   }
@@ -534,7 +534,7 @@ configuration:
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(ownerDir, 'index.mjs'), `export default (_h, ext) => ({
-    name: 'owner-a', needs: ['config', 'entry'],
+    name: 'owner-a',
     start(ctx) {
       ext.config.set('secretVal', 'top-secret-a');
       ctx.effect(ctx.get('entry').op({
@@ -565,7 +565,7 @@ configuration:
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(probeDir, 'index.mjs'), `export default () => ({
-    name: 'probe-b', needs: ['config', 'entry'],
+    name: 'probe-b',
     start(ctx) {
       const cfg = ctx.get('config');
       const raw = ctx.runtime.get('config');

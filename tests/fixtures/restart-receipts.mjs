@@ -113,7 +113,7 @@ try {
     writeFileSync(path, JSON.stringify({ ...installed, version: '0.1.0-review.6' }, null, 2) + '\n');
     await api('POST', '', { check: false, note: 'previous-installed-version' });
     await api('POST', '/choose', { choice: 'idle' });
-    assert.ok(existsSync(join(host.home.root, 'plugins', 'restart', 'pending.json')));
+    assert.ok(existsSync(join(host.home.root, 'plugins', 'ops', 'pending.json')));
   } else if (scenario === 'install-return') {
     const previous = readFileSync(join(root, '.receipt-previous-version'), 'utf8');
     const receipt = await completion('previous-installed-version');

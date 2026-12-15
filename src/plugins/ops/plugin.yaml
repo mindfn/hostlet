@@ -1,12 +1,12 @@
 pluginId: ops
 foundation: true
 console: console/
-name: 运维看板
+name: 运维
 description:
-  default: 用量、额度、近期性能指标与详细追踪。
+  default: 受控重启、插件失败通知、用量、额度、近期性能指标与详细追踪。
   translations:
-    zh: 用量、额度、近期性能指标与详细追踪。
-    en: Usage, quotas, recent performance metrics, and detailed tracing.
+    zh: 受控重启、插件失败通知、用量、额度、近期性能指标与详细追踪。
+    en: Controlled restarts, plugin failure notices, usage, quotas, recent performance metrics, and detailed tracing.
 approvalRisk:
   default: 详细追踪会记录宿主与页面的性能诊断数据，配置端点后还会向外导出。
   translations:
@@ -61,3 +61,44 @@ configuration:
       translations:
         zh: 配置端点后，详细追踪诊断数据会持续发送到该外部地址。
         en: When configured, detailed diagnostic traces are continuously sent to this external endpoint.
+  - key: waitMinutes
+    kind: number
+    label:
+      default: 收尾时限
+      translations:
+        en: Wrap-up timeout
+    description:
+      default: 进入收尾后，达到此时限仍在跑的工作会在等待清单里标为超时。暂停投递会持续到重启或取消。
+      translations:
+        en: After wrap-up begins, flag work still running at this deadline. Delivery stays paused until restart or cancellation.
+    default: 10
+    minimum: 0
+    unit: minutes
+    integer: true
+    presets: [0, 5, 10, 15, 30]
+  - key: snoozeMinutes
+    kind: number
+    label:
+      default: 稍后提醒间隔
+      translations:
+        en: Reminder snooze
+    default: 30
+    minimum: 1
+    unit: minutes
+    integer: true
+    presets: [10, 15, 30, 60]
+  - key: autoRestartMinutes
+    kind: number
+    label:
+      default: 自动等空闲重启
+      translations:
+        en: Automatic restart when idle
+    description:
+      default: 从第一条请求入队开始计时，到点后等空闲重启。稍后提醒不改变时间。设为 0 关闭。
+      translations:
+        en: Schedule a restart when idle this long after the first request. Snoozing keeps the deadline. Set to 0 to disable.
+    default: 120
+    minimum: 0
+    unit: minutes
+    integer: true
+    presets: [0, 60, 120]

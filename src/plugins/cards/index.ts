@@ -203,7 +203,6 @@ const cardsPlugin: Plugin = {
   title: '卡片',
   about: '选项、审批和回合权限确认。每张卡在原消息上作答，收件箱引用同一条消息。',
   group: '沟通',
-  needs: ['entry', 'members', 'topics', 'messages', 'a2a', 'instances', 'push'],
   start(ctx) {
     const entry = ctx.get('entry');
     const members = ctx.get('members');

@@ -173,7 +173,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
 
   // Dynamic declarations are valid only while the plugin is running; the wrapper in loadPackage owns their disposal.
   const dynamicConfig = new Map<string, Disposer[]>();
-  function pluginContext(id: string, manifest: PluginManifest | undefined, dir: string): ExternalPluginContext {
+  function pluginContext(id: string, manifest: PluginManifest | undefined, dir: string, disposers: Disposer[]): ExternalPluginContext {
     const scope = `plugin:${id}`;
     const dynamicFields: ConfigField[] = [];
     let schemaRefresh = false;
@@ -193,7 +193,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         set: (key, value) => config().set(scope, key, value, { owner: id }),
         declare: (fields: ConfigField[]) => {
           const active = dynamicConfig.get(id);
-          if (!active) throw new Error(`插件 ${id} 只能在运行中声明动态配置`);
+          if (active !== disposers) throw new Error(`插件 ${id} 只能在运行中声明动态配置`);
           validateConfigFields(fields, [...manifest?.configuration ?? [], ...dynamicFields, ...fields]);
           const dispose = config().declare({ scope, owner: id, fields });
           dynamicFields.push(...fields);
@@ -314,7 +314,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     if (!item && !running) throw new HttpError(404, `没有这个插件：${name}`);
     const info: PluginInfo = running ?? {
       name, core: false, state: item && stoppedByDefault(item) ? 'stopped' : 'failed',
-      needs: [], provides: [], waitingFor: [], error: item?.readError,
+      provides: [], error: item?.readError,
     };
     const manifest = manifestOf(name);
     const fallbackManifestIcon = manifest?.icon !== undefined
@@ -356,8 +356,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     throw new HttpError(404, `没有这个插件：${name}`);
   }
 
-  async function loadPackage(item: Installation, { pkg: initial, stopped = stoppedByDefault(item), boot = false }:
-    { pkg?: PluginPackage; stopped?: boolean; boot?: boolean } = {}): Promise<void> {
+  async function preparePackage(item: Installation, { pkg: initial, stopped = stoppedByDefault(item), boot = false }:
+    { pkg?: PluginPackage; stopped?: boolean; boot?: boolean } = {}) {
     const { dir, record: { id, source } } = item;
     let reads = 0;
     const read = async (pkg = readPluginPackage(dir, groups)): Promise<Plugin> => {
@@ -367,7 +367,7 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       if (source.kind !== 'builtin') return plugin;
       return { ...plugin, stop: plugin.stop?.bind(plugin), async start(ctx) {
         await plugin.start.call(plugin, ctx);
-        loadedCode.set(id, code);
+        if (ctx.active) loadedCode.set(id, code);
       } };
     };
     const readOnce = async (pkg: PluginPackage): Promise<Plugin> => {
@@ -375,7 +375,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
       if (manifest && manifest.pluginId !== id) throw new Error(`plugin.yaml 的 pluginId 应为 ${id}`);
       item.package = pkg;
       declareStaticConfig(item, pkg);
-      const ext = pluginContext(id, manifest, dir);
+      const disposers: Disposer[] = [];
+      const ext = pluginContext(id, manifest, dir, disposers);
       const plugin = await readPlugin(join(dir, pkg.entrypoint), home, ext);
       if (plugin.name !== id) throw new Error(`插件必须以 ${id} 为名`);
       if (source.kind !== 'builtin' && plugin.core) throw new Error(`外部插件必须可卸载：${id}`);
@@ -391,30 +392,26 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         icon,
         stop: plugin.stop?.bind(plugin),
         async start(ctx) {
-          const disposers: Disposer[] = [];
           dynamicConfig.set(id, disposers);
-          try {
-            await plugin.start(ctx);
-          } catch (error) {
-            dynamicConfig.delete(id);
-            while (disposers.length) disposers.pop()!();
-            throw error;
-          }
           ctx.effect(() => {
-            dynamicConfig.delete(id);
+            if (dynamicConfig.get(id) === disposers) dynamicConfig.delete(id);
             while (disposers.length) disposers.pop()!();
           });
-          if (!fragment) return;
-          let unregister: Disposer | undefined;
-          const register = () => { unregister = ctx.get('console').register(ctx.name, fragment); };
-          ctx.on('console.ready', register);
-          ctx.effect(() => unregister?.());
-          if (ctx.runtime.has('console')) register();
+          await plugin.start(ctx);
+          if (fragment) ctx.when('console', (ui) => ui.register(ctx.name, fragment));
         },
       };
     };
-    await runtime.load(await read(initial), { stopped, source: read });
-    delete item.readError;
+    const plugin = await read(initial);
+    return async () => {
+      await runtime.load(plugin, { stopped, source: read });
+      delete item.readError;
+    };
+  }
+
+  async function loadPackage(item: Installation, options: Parameters<typeof preparePackage>[1]) {
+    const start = await preparePackage(item, options);
+    await start();
   }
 
   async function restoreItem(item: Installation, boot = false, pkg?: PluginPackage): Promise<string | undefined> {
@@ -518,12 +515,23 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     }
     if (disabledChanged) config().set('settings', 'plugins.disabled', [...disabled]);
 
-    for (const item of ordered) {
-      if (item.readError) continue;
-      const problem = await restoreItem(item, true, item.package);
-      if (problem) problems.push(problem);
-    }
-    for (const plugin of extra) await runtime.load(plugin, { stopped: disabled.has(plugin.name) });
+    // Prepare concurrently, then invoke every start in manifest order. No start
+    // waits for another, and synchronous hooks retain deterministic ordering.
+    const queue = await Promise.allSettled(ordered.map((item) =>
+      item.readError ? undefined : preparePackage(item, { boot: true, pkg: item.package })));
+    const starts = queue.map(async (prepared, index) => {
+      const item = ordered[index]!;
+      try {
+        if (prepared.status === 'rejected') throw prepared.reason;
+        await prepared.value?.();
+      } catch (error) {
+        item.readError = errorText(error);
+        const problem = `插件 ${item.record.id} 读不进来：${item.readError}`;
+        problems.push(problem);
+        log('host', problem);
+      }
+    });
+    await Promise.all([...starts, ...extra.map((plugin) => runtime.load(plugin, { stopped: disabled.has(plugin.name) }))]);
 
     // If the selected winner for a unique group failed to start, fall back in priority order.
     let fallbackChanged = false;
@@ -698,9 +706,8 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
     if (!before) throw new HttpError(404, `没有这个插件：${name}`);
     if (before.core) throw new HttpError(400, `core plugin cannot be switched off: ${name}`);
     if (before.state !== 'started') throw new HttpError(400, `${name} 现在没在运行（${before.state}），重新读不了：要启用它用 host.plugin_switch`);
-    const restarted = await runtime.reload(name);
+    await runtime.reload(name);
     runtime.emit('plugin.changed', { name, kind: 'reloaded' });
-    for (const dependent of restarted) runtime.emit('plugin.changed', { name: dependent, kind: 'reloaded' });
     return runtime.list().filter((plugin) => plugin.name === name);
   }
 
@@ -1057,7 +1064,6 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
   const plugin: Plugin = {
     name: 'plugins',
     core: true,
-    needs: ['entry', 'config'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.hook('topic.caps', async ({ query }) => {
@@ -1077,11 +1083,23 @@ export function pluginPackages(home: Home, runtime: Runtime, groups: Readonly<Re
         }));
       });
       ctx.effect(config().declare({ scope: 'settings', owner: 'core', fields: [
+        { key: 'plugins.startTimeoutMs', kind: 'number', minimum: 1, maximum: 2_147_483_647, integer: true, default: 30_000, section: 'runtime',
+          label: { default: '插件启动超时（毫秒）', translations: { en: 'Plugin startup timeout (ms)' } },
+          description: { default: '每个插件的启动和就绪回调各自使用该时限。', translations: { en: 'Applies independently to each plugin start and ready hook.' } } },
         { key: 'plugins.disabled', kind: 'list', default: [], managedBy: 'host.plugin_switch', description: { default: '被停用的插件。', translations: { zh: '被停用的插件。', en: 'Plugins switched off.' } } },
         { key: 'plugins.registries', kind: 'list', default: ['https://hostlet.dev/plugins.json'],
           label: { default: '插件目录源', translations: { en: 'Plugin catalogs' } },
           description: { default: '能力扩展中浏览的 JSON 目录地址。清空后关闭目录发现。', translations: { en: 'JSON catalog URLs browsed under Extensions. Clear the list to disable discovery.' } } },
       ] }));
+      const updateTimeout = () => { runtime.startTimeoutMs = config().get<number>('settings', 'plugins.startTimeoutMs'); };
+      updateTimeout();
+      ctx.on('config.changed', ({ scope, key }) => {
+        if (scope === 'settings' && key === 'plugins.startTimeoutMs') updateTimeout();
+      });
+      ctx.on('host.started', () => {
+        const failed = list().filter((p) => p.state === 'failed').map(({ name, error }) => ({ name, error: error ?? '启动失败' }));
+        runtime.emit('plugins.settled', { failed });
+      });
       config().setPluginLifecycle({
         isOperationAvailable: (pluginId) => runtime.list().some((plugin) => plugin.name === pluginId && plugin.state === 'started'),
       });

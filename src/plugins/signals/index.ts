@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { address, errorText, newId, object, topicPathResource } from 'hostlet/sdk';
+import { address, errorText, HttpError, newId, object, topicPathResource } from 'hostlet/sdk';
 import type { ExternalPluginContext, Home, Plugin, Topic } from 'hostlet/sdk';
 import { fetchArticle, mediaOf, readFeed, webUrl } from './content.ts';
 import type { FeedEntry } from './content.ts';
@@ -71,12 +71,11 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
   about: '集中管理 RSS / Atom 信号源，按所属主题整理、阅读和讨论讯息。',
   group: '主题页',
   icon: 'inbox',
-  needs: ['topics', 'members', 'entry', 'a2a', 'push', 'notices', 'schedule', 'works'],
   start(ctx) {
     ctx.hook('topic.records', () => ['signals.json', 'signals']);
     const topics = ctx.get('topics'), members = ctx.get('members');
     const entry = ctx.get('entry'), a2a = ctx.get('a2a'), push = ctx.get('push');
-    const notices = ctx.get('notices'), works = ctx.get('works');
+    const notices = ctx.get('notices');
     const by = 'plugin:' + ctx.name;
     const notifier = members.register(ctx, { name: '信号', handle: 'signals', icon: 'inbox', color: { primary: '#268b79' } });
     const inboxTopic = ext.topic();
@@ -152,7 +151,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
     const prune = (book: Book) => {
       if (book.items.length <= KEEP) return;
       const sourceById = sourceMap(book);
-      const links = new Set(works.links(sourcePrefix).map(({ url }) => url));
+      const links = new Set((ctx.when('works')?.links(sourcePrefix) ?? []).map(({ url }) => url));
       const ordinary = new Map<string, number>();
       book.items = book.items.filter((item) => {
         if (item.state === 'marked' || item.topicId || item.doc ||
@@ -223,6 +222,8 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
 
     const link = (item: Item, target: Topic, actor: string) => {
       if (target.id === inboxId) throw new Error('请选择另一个主题');
+      const works = ctx.when('works');
+      if (!works) throw new HttpError(409, '请先启用素材插件');
       works.link(target, { title: item.title, url: itemLink(item.id) }, actor);
     };
     const discuss = (group: string, ref: string, actor: string) => {
@@ -334,7 +335,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
           if (visible) items.push(row);
           if (row.selected) {
             const url = itemLink(item.id);
-            const related = new Set(works.links(url).filter((link) => link.url === url).map((link) => link.topicId));
+            const related = new Set((ctx.when('works')?.links(url) ?? []).filter((link) => link.url === url).map((link) => link.topicId));
             if (row.discussing) related.add(item.topicId!);
             const editable = active(center) && active(owner);
             const directTopicId = editable && group !== inboxId ? group : undefined;
@@ -350,8 +351,8 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         }
         const management = manage ? {
           defaultMember: defaultMember(),
-          task: (await entry.invoke('schedule.tasks', {}) as { key?: string; rule: string; enabled: boolean; next: number }[])
-            .find(({ key }) => key === REFRESH_KEY),
+          task: ctx.when('schedule') ? (await entry.invoke('schedule.tasks', {}) as { key?: string; rule: string; enabled: boolean; next: number }[])
+            .find(({ key }) => key === REFRESH_KEY) : undefined,
         } : undefined;
         return { inboxId, editable: active(center) && active(current), sourceGroups, sourceOptions, items, selected, detail, management };
       },
@@ -581,7 +582,7 @@ export default function signalsPlugin(home: Home, ext: ExternalPluginContext): P
         return item.aiSummary;
       },
     }));
-    ctx.effect(ctx.get('schedule').register({
+    ctx.when('schedule', (schedule) => schedule.register({
       key: REFRESH_KEY, when: { kind: 'daily', time: '09:00' },
       op: 'signals.refresh', args: {}, about: '定时刷新信号源', ref: address.topic(inboxId),
     }, by));

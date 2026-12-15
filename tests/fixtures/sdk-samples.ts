@@ -80,7 +80,6 @@ const adapter: Adapter = {
 
 export default {
   name: '${baseEcho.name}',
-  needs: ['instances'],
   start(ctx) {
     ctx.effect(ctx.get('instances').registerAdapter('echo', adapter));
   },
@@ -111,7 +110,6 @@ const adapter: Adapter = {
 
 export default {
   name: '${echo.name}',
-  needs: ['instances'],
   start(ctx) {
     ctx.effect(ctx.get('instances').registerAdapter('echo', adapter));
   },

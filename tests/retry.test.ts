@@ -24,7 +24,7 @@ const postRetry = (t: Host, topicId: string, replyId: string, turnId = t.message
 type ControlledCall = { input: TurnInput; emit: InstanceContext['emit'] };
 function controlledTurns(calls: ControlledCall[], appended: TurnInput[] = []): Plugin {
   return {
-    name: 'controlled-retry-adapter', needs: ['instances'],
+    name: 'controlled-retry-adapter',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('controlled', {
         ...echoAdapter,
@@ -251,7 +251,7 @@ test('a dispatched failure continues the same session and leaves its retry in th
 test('before dispatch, retry replays all the original read messages in order', async () => {
   let fail = true;
   const t = await testHost(undefined, [{
-    name: 'fail-once-before-dispatch', needs: ['a2a'],
+    name: 'fail-once-before-dispatch',
     start(ctx) {
       ctx.hook('turn.init', () => {
         if (!fail) return undefined;
@@ -965,7 +965,7 @@ test('startup recovery leaves an interrupted turn claimable through the last hos
 
   let claimed: string[] = [];
   const slowRestore: Plugin = {
-    name: 'test-slow-restore', needs: ['a2a'],
+    name: 'test-slow-restore',
     start(ctx) {
       ctx.hook('host.ready', async () => {
         // Model an asynchronous restore lasting longer than the catch-up delay.
@@ -1035,7 +1035,7 @@ test('an unexpected host exit resumes turns in place with their saved output and
     import assert from 'node:assert/strict';
     const annMention = ${JSON.stringify(mention('ann'))};
     const host = await startHost(['--home', process.argv[1]], [echoAdapterPlugin, {
-      name: 'pause-before-dispatch', needs: ['a2a'],
+      name: 'pause-before-dispatch',
       start(ctx) {
         ctx.hook('turn.init', ({ messages }) =>
           messages.some((m) => m.content === '@ann UNSENT REQUEST') ? new Promise(() => {}) : undefined);

@@ -93,17 +93,18 @@ test('topic plugin switches are inherited and apply to all registered contributi
   const ping = (name: string) => ({ name, description: 'A fixture tool', input: object(), run: () => name });
   let handled = 0;
   await runtime.load({
-    name: 'fixture-tools', topicSwitch: true, needs: ['tools', 'entry'],
+    name: 'fixture-tools', topicSwitch: true,
     start(ctx) {
-      const tools = ctx.get('tools');
-      ctx.effect(tools.register('shared-fixtures', ping('optional_ping')));
-      ctx.effect(tools.register('optional-fixtures', ping('sole_ping')));
-      ctx.effect(tools.mount('fixture-mount', {
-        async handle(body) {
-          handled += 1;
-          return { jsonrpc: '2.0', id: (body as { id: number }).id, result: { tools: [] } };
-        },
-      }));
+      ctx.when('tools', (tools) => {
+        ctx.effect(tools.register('shared-fixtures', ping('optional_ping')));
+        ctx.effect(tools.register('optional-fixtures', ping('sole_ping')));
+        ctx.effect(tools.mount('fixture-mount', {
+          async handle(body) {
+            handled += 1;
+            return { jsonrpc: '2.0', id: (body as { id: number }).id, result: { tools: [] } };
+          },
+        }));
+      });
       ctx.effect(ctx.get('entry').op({
         name: 'fixture_tools.check', about: 'A declared tool', http: ['GET', '/api/fixture-tools/check'],
         agent: true, tool: { server: 'shared-fixtures', name: 'declared_ping' }, run: () => 'declared_ping',
@@ -111,19 +112,19 @@ test('topic plugin switches are inherited and apply to all registered contributi
     },
   });
   await runtime.load({
-    name: 'fixture-provider', topicSwitch: true, needs: ['tools'],
+    name: 'fixture-provider', topicSwitch: true,
     start(ctx) {
       ctx.provide('fixture-plugin-service', true);
-      ctx.effect(ctx.get('tools').register('shared-fixtures', ping('provider_ping')));
+      ctx.when('tools', (tools) => tools.register('shared-fixtures', ping('provider_ping')));
     },
   });
   await runtime.load({
-    name: 'fixture-core', core: true, topicSwitch: true, needs: ['tools'],
-    start(ctx) { ctx.effect(ctx.get('tools').register('shared-fixtures', ping('core_ping'))); },
+    name: 'fixture-core', core: true, topicSwitch: true,
+    start(ctx) { ctx.when('tools', (tools) => tools.register('shared-fixtures', ping('core_ping'))); },
   });
   await runtime.load({ name: 'fixture-empty', topicSwitch: true, start() {} });
   await runtime.load({
-    name: 'fixture-api', topicSwitch: true, needs: ['entry'],
+    name: 'fixture-api', topicSwitch: true,
     start(ctx) {
       const api = ctx.get('entry');
       ctx.effect(api.group('fixture_api', 'A fixture API'));
@@ -138,9 +139,9 @@ test('topic plugin switches are inherited and apply to all registered contributi
     start(ctx) { ctx.hook('skills.dirs', () => skillDir); },
   });
   await runtime.load({
-    name: 'fixture-view', topicSwitch: true, needs: ['console'],
+    name: 'fixture-view', topicSwitch: true,
     start(ctx) {
-      ctx.effect(ctx.get('console').register(ctx.name, {
+      ctx.when('console', (console) => console.register(ctx.name, {
         topicViews: [{ id: 'fixture-view.panel', title: 'Fixture', places: ['main', 'panel'], cap: 'fixture:view' }],
         views: { 'fixture-view.panel': {} },
       }));

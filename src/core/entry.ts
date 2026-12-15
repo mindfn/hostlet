@@ -393,7 +393,6 @@ export function entryPlugin(home: Home): Plugin {
   return {
     name: 'entry',
     core: true,
-    needs: ['push'],
     async start(ctx) {
       const routes: Route[] = [];
       const mounts: { prefix: string; source: StaticSource; userContent?: true }[] = [];

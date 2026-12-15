@@ -80,13 +80,12 @@ export default function backgroundPlugin(home: Home, ext: ExternalPluginContext)
     about: '成员用它启动耗时命令，命令由宿主管，结束时在主题里叫醒它。',
     group: '给成员的工具',
     icon: 'bolt',
-    needs: ['topics', 'messages', 'members', 'a2a', 'entry', 'push', 'i18n'],
     async start(ctx) {
       ctx.hook('topic.records', () => 'background.jsonl');
       // Every client may have background tools of its own; what they start belongs to that client, not to the topic.
       ctx.note('session.init', { title: '耗时命令走 job_start，客户端自带的后台任务结果不回主题', when: '每段会话开头' });
       // Only when the member can actually call job_start here: the tool group may be switched off for this topic or above it.
-      const jobStartHere = (topicId: string) => ctx.runtime.has('tools') && ctx.get('tools').servers(topicId)
+      const jobStartHere = (topicId: string) => !!ctx.when('tools')?.servers(topicId)
         .some(({ server, tools }) => server === JOB_SERVER && ctx.get('topics').uses(topicId, `tools:${server}`, true) && tools.some((tool) => tool.name === 'job_start'));
       ctx.hook('session.init', ({ topicId }) => !jobStartHere(topicId) ? undefined : ctx.get('i18n').lang() === 'en'
         ? '- Run long commands with job_start; the topic is told when they end. Background tasks of your client itself may be ended by a restart, and their results do not come back to the topic.'

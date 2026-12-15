@@ -912,7 +912,6 @@ export function acpClientPlugin(host: AcpHost, client: AcpClient, about: string)
     group: '客户端',
     ...(client.icon ? { icon: client.icon } : {}),
     caution: ACP_CAUTION,
-    needs: ['instances'],
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter(client.id, acpAdapter(host, client)));
     },

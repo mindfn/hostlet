@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { migrateRestartToOps } from '../scripts/migrate-restart-to-ops.ts';
+import { Runtime, type Events } from '../src/runtime/runtime.ts';
+import { testDirectory, testHost } from './helpers.ts';
+
+declare module '../src/runtime/runtime.ts' {
+  interface Services { probeValue: number }
+  interface Events { probeEvent: number }
+}
+
+test('start and ready are independent, time out individually, and settle once through plugin management', async (t) => {
+  const home = testDirectory('independent-start-');
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.startTimeoutMs': 500 }));
+  const stopped: string[] = [], starts: string[] = [], hooks: string[] = [];
+  const snapshots: Events['plugins.settled'][] = [];
+  const hung = () => new Promise<void>(() => {});
+  const h = await testHost(home, [
+    { name: 'stalled', start(ctx) {
+      starts.push('stalled');
+      ctx.provide('probeValue', 1);
+      ctx.effect(() => { stopped.push('start'); });
+      return hung();
+    } },
+    { name: 'bad-ready', start(ctx) {
+      ctx.hook('host.ready', () => {
+        hooks.push('stalled');
+        ctx.effect(() => { stopped.push('ready'); });
+        return hung();
+      });
+    } },
+    { name: 'bad-start', start(ctx) {
+      ctx.on('probeEvent', () => stopped.push('leak'));
+      throw new Error('broken fixture');
+    } },
+    { name: 'healthy', start(ctx) {
+      starts.push(ctx.runtime.list().find((p) => p.name === 'stalled')!.state);
+      ctx.when('probeValue', () => { stopped.push('partial'); });
+      ctx.on('plugins.settled', (snapshot) => snapshots.push(snapshot));
+      ctx.hook('host.ready', () => { hooks.push(stopped.join(',')); });
+    } },
+  ]);
+  t.after(() => h.close());
+  const { runtime } = h.host;
+  assert.deepEqual(starts, ['stalled', 'starting']);
+  assert.deepEqual(hooks, ['stalled', 'start']);
+  runtime.emit('probeEvent', 3);
+  assert.deepEqual(stopped, ['start', 'ready']);
+  assert.equal(runtime.has('probeValue'), false);
+  assert.equal(runtime.list().find((p) => p.name === 'healthy')?.state, 'started');
+  assert.equal(runtime.list().find((p) => p.name === 'ops')?.title, '运维');
+  assert.equal(runtime.list().some((p) => p.name === 'restart'), false);
+  await runtime.finishStart();
+  assert.deepEqual(snapshots, [{ failed: [
+    { name: 'stalled', error: 'start timed out after 500 ms' },
+    { name: 'bad-ready', error: 'host.ready timed out after 500 ms' },
+    { name: 'bad-start', error: 'broken fixture' },
+  ] }]);
+  const notices = runtime.get('notices').list().filter((n) => n.key?.startsWith('plugin.failed:'));
+  assert.equal(notices.length, 3);
+  for (const { name, error } of snapshots[0]!.failed) {
+    const notice = notices.find((n) => n.key === 'plugin.failed:' + name)!;
+    assert.equal(notice.from.id, 'ops');
+    assert.ok(notice.text.includes(error));
+  }
+});
+
+test('an expired start cannot revive registrations or overwrite a new activation', async () => {
+  const runtime = new Runtime();
+  runtime.startTimeoutMs = 30;
+  runtime.onError = () => {};
+  const late = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  let generation = 0, leaked = false, disposed = false;
+  await runtime.load({ name: 'delayed', async start(ctx) {
+    if (++generation === 2) { ctx.provide('probeValue', 2); return; }
+    await late.promise;
+    ctx.effect(() => { disposed = true; });
+    ctx.on('probeEvent', () => { leaked = true; });
+    assert.throws(() => ctx.provide('probeValue', 1), /no longer active/);
+    finished.resolve();
+  } });
+  assert.equal(runtime.list()[0]?.state, 'failed');
+  await runtime.enable('delayed');
+  late.resolve();
+  await finished.promise;
+  runtime.emit('probeEvent', 3);
+  assert.equal(disposed, true);
+  assert.equal(leaked, false);
+  assert.equal(runtime.get('probeValue'), 2);
+  await runtime.shutdown();
+});
+
+test('when follows disable, enable, reload and consumer removal without restarting the consumer', async () => {
+  const runtime = new Runtime();
+  let starts = 0, provides = 0;
+  const seen: number[] = [];
+  await runtime.load({ name: 'supplier', start(ctx) { ctx.provide('probeValue', ++provides); } });
+  await runtime.load({ name: 'consumer', start(ctx) {
+    starts++;
+    assert.throws(() => ctx.get('probeValue'), /ctx.when/);
+    ctx.when('probeValue', (value) => {
+      ctx.on('probeEvent', (n) => seen.push(value * n));
+      return () => { seen.push(-value); };
+    });
+  } });
+  runtime.emit('probeEvent', 10);
+  await runtime.disable('supplier');
+  assert.equal(runtime.list().find((p) => p.name === 'consumer')!.state, 'started');
+  runtime.emit('probeEvent', 10);
+  await runtime.enable('supplier');
+  runtime.emit('probeEvent', 10);
+  await runtime.reload('supplier');
+  runtime.emit('probeEvent', 10);
+  await runtime.unload('consumer');
+  await runtime.reload('supplier');
+  runtime.emit('probeEvent', 10);
+  assert.equal(starts, 1);
+  assert.deepEqual(seen, [10, -1, 20, -2, 30, -3]);
+  await runtime.shutdown();
+});
+
+test('restart migration preflights all files, preserves ops settings and consumes each source once', () => {
+  const home = testDirectory('ops-migration-');
+  const from = join(home, 'plugins', 'restart'), to = join(home, 'plugins', 'ops');
+  for (const path of [from, to]) mkdirSync(path, { recursive: true });
+  const receipt = JSON.stringify({ stoppedAt: 1, askers: [{ note: 'resume' }], stopped: [] });
+  writeFileSync(join(from, 'pending.json'), receipt);
+  writeFileSync(join(from, 'settings.json'), '{"waitMinutes":4,"autoRestartMinutes":0}');
+  writeFileSync(join(to, 'settings.json'), '{"metrics":true,"trace":false}');
+  assert.deepEqual(migrateRestartToOps(home).files, ['settings.json', 'pending.json']);
+  assert.equal(existsSync(join(to, 'pending.json')), false);
+  writeFileSync(join(to, 'pending.json'), '{}');
+  assert.throws(() => migrateRestartToOps(home, true), /Conflicting pending/);
+  assert.equal(readFileSync(join(to, 'settings.json'), 'utf8'), '{"metrics":true,"trace":false}');
+  assert.equal(readFileSync(join(from, 'pending.json'), 'utf8'), receipt);
+  rmSync(join(to, 'pending.json'));
+  const { backup } = migrateRestartToOps(home, true);
+  assert.equal(readFileSync(join(backup!, 'restart-pending.json'), 'utf8'), receipt);
+  assert.equal(readFileSync(join(backup!, 'ops-settings.json'), 'utf8'), '{"metrics":true,"trace":false}');
+  assert.equal(readFileSync(join(to, 'pending.json'), 'utf8'), receipt);
+  assert.deepEqual(JSON.parse(readFileSync(join(to, 'settings.json'), 'utf8')), {
+    metrics: true, trace: false, waitMinutes: 4, autoRestartMinutes: 0,
+  });
+  assert.deepEqual(migrateRestartToOps(home, true), { files: [] });
+});

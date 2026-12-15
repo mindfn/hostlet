@@ -43,9 +43,8 @@ const clock = (at: number) => new Date(at).toLocaleString('zh-CN', { hour12: fal
 export function signing(ctx: Ctx, home: Home, sender: Sender) {
   const entry = ctx.get('entry');
   const config = ctx.get('config');
-  const cards = ctx.get('cards');
+  const cards = ctx.when('cards')!;
   const members = ctx.get('members');
-  const models = ctx.get('models');
   const a2a = ctx.get('a2a');
   const instances = ctx.get('instances');
   const notices = ctx.get('notices');
@@ -70,7 +69,11 @@ export function signing(ctx: Ctx, home: Home, sender: Sender) {
 
   const declared = (opName: string) => entry.ops().ops.find((op) => op.name === opName);
   const sharedFamilies = (a: readonly string[], b: readonly string[]) => a.filter((one) => b.includes(one));
-  const familiesOf = (memberId: string, turnId?: string) => models.familiesOf(models.effectiveModel(memberId, turnId));
+  const familiesOf = (memberId: string, turnId?: string) => {
+    const models = ctx.when('models');
+    if (!models) throw new Error('模型服务未启用，无法核对会签成员');
+    return models.familiesOf(models.effectiveModel(memberId, turnId));
+  };
   const turnOf = (topicId: string | undefined, memberId: string) => (topicId ? a2a.live(topicId).find((turn) => turn.memberId === memberId)?.turnId : undefined);
   const ours = () => cards.pending({ from: sender }).filter((message) => signData(message));
   const keyOf = ({ op, args, subjects, targets }: PreparedOp) => {

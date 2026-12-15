@@ -77,7 +77,6 @@ const terminal: Plugin = {
   about: '从控制台打开主题目录里的交互终端。',
   group: '界面',
   icon: 'terminal',
-  needs: ['entry', 'topics'],
   start(ctx) {
     const entry = ctx.get('entry');
     const topics = ctx.get('topics');

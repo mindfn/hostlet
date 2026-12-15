@@ -14,7 +14,6 @@ const state = { runs: [] as string[], version: 1 };
 
 const demo: Plugin = {
   name: 'tiers-demo',
-  needs: ['entry'],
   start(ctx) {
     const entry = ctx.get('entry');
     const what = object({ what: { type: 'string' } }, ['what']);

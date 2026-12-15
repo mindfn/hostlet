@@ -308,7 +308,6 @@ export function storagePlugin(home: Home): Plugin {
   return {
     name: 'storage',
     core: true,
-    needs: ['config', 'entry', 'instances', 'topics', 'notices'],
     start(ctx) {
       const config = configOwnership(ctx.get('config'));
       const entry = ctx.get('entry');
@@ -411,8 +410,8 @@ export function storagePlugin(home: Home): Plugin {
           return { ...updated, paths: currentPaths() };
         },
       }));
-      const topicResources = () => ctx.runtime.has('storage.topicResources') ? ctx.get('storage.topicResources') : undefined;
-      const accountStorage = () => ctx.runtime.has('storage.accounts') ? ctx.get('storage.accounts') : undefined;
+      const topicResources = () => ctx.when('storage.topicResources');
+      const accountStorage = () => ctx.when('storage.accounts');
       let scanning: Promise<Awaited<ReturnType<typeof storageInventory>>> | undefined;
       ctx.effect(entry.op({
         name: 'host.storage', about: '按需只读盘点宿主占用：磁盘占比、缓存与暂存、主题数据（按主题和目录列出可清理量）、备份快照、成员账号目录（按账号列出可清理的缓存、日志和会话历史）、插件数据、数据库和其他数据。',

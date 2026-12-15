@@ -459,7 +459,6 @@ export const defaultI18n = createI18n(() => 'zh', () => {});
 export const i18nPlugin: Plugin = {
   name: 'i18n',
   core: true,
-  needs: ['config', 'entry'],
   start(ctx) {
     const config = configOwnership(ctx.get('config'));
     ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{

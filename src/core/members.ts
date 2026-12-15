@@ -182,7 +182,6 @@ export function membersPlugin(home: Home): Plugin {
   return {
     name: 'members',
     core: true,
-    needs: ['config', 'entry'],
     start(ctx) {
       const config = configOwnership(ctx.get('config'));
       const membersFile = home.path('members.json');

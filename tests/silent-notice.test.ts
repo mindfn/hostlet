@@ -20,7 +20,6 @@ function testPlugins() {
   let bridgeMember!: ReturnType<import('../src/core/members.ts').Members['register']>;
   const plugin: Plugin = {
     name: 'silent-notice-fixtures',
-    needs: ['members'],
     start(ctx) {
       const members = ctx.get('members');
       notifierMember = members.register(ctx, {

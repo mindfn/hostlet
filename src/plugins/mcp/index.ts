@@ -72,12 +72,10 @@ export function mcpPlugin(home: Home): Plugin {
     title: '外部 MCP 服务',
     about: '你加进来的 MCP 服务，实例启动时交给成员的 CLI 去连。',
     group: '给成员的工具',
-    needs: ['entry', 'tools', 'topics', 'members', 'cards', 'push'],
     start(ctx) {
       ctx.hook('topic.records', () => '.mcp.json');
       const { sender } = ctx.get('members').register(ctx, { name: '外部 MCP 服务', handle: 'mcp', icon: 'net', color: { primary: '#687889' } });
       const entry = ctx.get('entry');
-      const tools = ctx.get('tools');
       const topics = ctx.get('topics');
       ctx.effect(ctx.get('push').forward('mcp.changed'));
       const changed = (change: McpChange) => ctx.runtime.emit('mcp.changed', change);
@@ -117,7 +115,7 @@ export function mcpPlugin(home: Home): Plugin {
       const activeTopics = new Set(topics.list().map((topic) => topic.id));
       dropSecrets((key) => key.startsWith('topic:') && !activeTopics.has(key.split(':')[1]!));
       // Reserve the distributed service names even when their registrars are switched off.
-      const platformNames = () => new Set(['hostlet', 'plans', ...tools.servers().map((s) => s.server)]);
+      const platformNames = () => new Set(['hostlet', 'plans', ...(ctx.when('tools')?.servers() ?? []).map((s) => s.server)]);
       const managed = (server: Saved, topic: Topic | undefined, kind: ManagedSource['kind']): ManagedSource =>
         ({ kind, path: doc(topic), topicId: topic?.id, server });
       const choiceDoc = (topic: Topic) => doc(topic, 'mcp-sources.json');
@@ -437,7 +435,7 @@ export function mcpPlugin(home: Home): Plugin {
           const kept = secrets();
           const platform = platformNames();
           return {
-            host: tools.servers(caller.member ? caller.topicId : undefined).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
+            host: (ctx.when('tools')?.servers(caller.member ? caller.topicId : undefined) ?? []).map((s) => ({ ...s, sources: sourcesOf(s.tools), topics: topicsOf('tools', s.server) })),
             external: list().filter((s) => !platform.has(s.name)).map((s) => ({ ...s, target: targetOf(s), tools: cachedTools(s, kept[s.name] ?? {}).read(), topics: topicsOf('mcp', s.name) })),
           };
         },
@@ -455,7 +453,8 @@ export function mcpPlugin(home: Home): Plugin {
               throw new HttpError(400, `没连上：${errorText(problem)}`);
             }
           }
-          if (tools.servers().some((s) => s.server === name)) {
+          const tools = ctx.when('tools');
+          if (tools?.servers().some((s) => s.server === name)) {
             try {
               return { tools: await tools.probe(name) };
             } catch (problem) {

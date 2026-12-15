@@ -3,7 +3,6 @@ import { mentions } from 'hostlet/sdk';
 
 export default (home, ext) => ({
   name: ext.id,
-  needs: ['members', 'a2a', 'entry', 'notices'],
   start(ctx) {
     const directory = home.path('data', ext.id);
     const file = home.path('data', ext.id, 'deliveries.json');

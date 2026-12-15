@@ -217,7 +217,6 @@ config:
 
 export default (): Plugin =&gt; ({
   name: 'hello-workbench',
-  needs: ['entry'],
   start(ctx) {
     ctx.effect(ctx.get('entry').op({
       name: 'hello.ping',

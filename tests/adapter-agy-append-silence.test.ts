@@ -66,7 +66,7 @@ test('agyAdapterPlugin preserves acpClientPlugin metadata including icon', () =>
   assert.equal(plugin.icon, '/clients/agy.svg');
   assert.equal(plugin.group, '客户端');
   assert.ok(plugin.caution);
-  assert.deepEqual(plugin.needs, ['instances']);
+  assert.equal(typeof plugin.start, 'function');
 });
 
 test('drops newline-less NO_REPLY across append boundaries while keeping inline prose continuations', async () => {

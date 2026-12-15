@@ -94,7 +94,7 @@ test('a mounted MCP handler shares the platform route, caller authentication, pr
   const undeclare = declare();
   assert.throws(() => tools.mount(server, handler), /already registered/);
   undeclare();
-  await t.host.runtime.load({ name: 'fixture-images', title: 'Image fixture', needs: ['tools'],
+  await t.host.runtime.load({ name: 'fixture-images', title: 'Image fixture',
     start(ctx) { ctx.effect(tools.mount(server, handler)); } });
   assert.throws(() => tools.mount(server, handler), /already registered/);
   assert.throws(register, /already mounted/);
@@ -1373,7 +1373,7 @@ test('external messages clean excerpts once and deliver only to the selected mem
   const topic = t.topics.create({ title: 'Incoming excerpts', defaultMember: bob.id });
   let source!: PluginMember;
   await t.host.runtime.load({
-    name: 'excerpt-fixture', needs: ['members', 'a2a'],
+    name: 'excerpt-fixture',
     start(ctx) { source = ctx.get('members').register(ctx, { name: 'External source', handle: 'excerpt-source' }); },
   });
   t.a2a.hold(true);
@@ -1642,7 +1642,7 @@ test('a topic says who works in it and who it falls to: only they are woken ther
 test('post_message sends its original text to the explicit, permitted recipients', async () => {
   const received: Message[] = [];
   const t = await testHost(undefined, [{
-    name: 'connector-fixture', needs: ['members'],
+    name: 'connector-fixture',
     start(ctx) {
       ctx.get('members').register(ctx, {
         name: 'Connector', handle: 'connector', suggest: false,
@@ -1720,10 +1720,10 @@ test('registered MCP tools validate arguments against their schema instead of co
     run() { return this.name; }
   }
   const t = await testHost(undefined, [{
-    name: 'sdk-tool-fixture', needs: ['tools'],
+    name: 'sdk-tool-fixture',
     start(ctx) {
-      ctx.effect(ctx.get('tools').register('sdk-fixture', new LabelTool()));
-      ctx.effect(ctx.get('tools').register('sdk-fixture', new GetterNameTool()));
+      ctx.when('tools', (tools) => tools.register('sdk-fixture', new LabelTool()));
+      ctx.when('tools', (tools) => tools.register('sdk-fixture', new GetterNameTool()));
     },
   }]);
   t.a2a.hold(true);
@@ -2272,7 +2272,7 @@ test('topic_read and message_get surface terminal failure and cancellation reaso
 });
 
 test('both rejected MCP tools retain their destinations and share one original continuation across topics', async (ctx) => {
-  const t = await testHost(undefined, [{ name: 'test-handoff-wait', needs: ['a2a'], start(ctx) {
+  const t = await testHost(undefined, [{ name: 'test-handoff-wait', start(ctx) {
     ctx.on('a2a.handoffBlocked', (event) => event.hold());
   } }]);
   ctx.after(() => t.close());

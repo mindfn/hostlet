@@ -3,7 +3,6 @@ import { revision } from './revision.mjs';
 export default function (_home, ext) {
   return {
     name: ext.id,
-    needs: ['entry'],
     start(ctx) {
       const state = {
         dir: ext.dir,

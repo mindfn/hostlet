@@ -42,7 +42,6 @@ export default function keysPlugin(home: Home): Plugin {
     title: '密钥',
     about: '集中管理 API 密钥和客户端登录账号。成员选择凭据，适配器负责接入、模型和额度。',
     group: '客户端',
-    needs: ['entry', 'members', 'instances', 'push'],
     start(ctx) {
       const entry = ctx.get('entry');
       const members = ctx.get('members');
@@ -490,12 +489,13 @@ export default function keysPlugin(home: Home): Plugin {
           if (!method.login) throw new HttpError(409, '这种登录方式没有终端登录');
           const prior = terminals.get(id);
           if (prior) return { path: prior.path };
-          if (!ctx.runtime.has('terminal')) throw new HttpError(409, '请先启用工作台终端插件');
+          const service = ctx.when('terminal');
+          if (!service) throw new HttpError(409, '请先启用工作台终端插件');
           const env = await client.env(dir(account));
           const browser = method.loginBrowser;
           const open = browser && openLoginLink(browser.endpoint, (url) => entry.invoke('console.open_browser', { url }));
           const login = typeof method.login === 'function' ? method.login(env) : method.login;
-          const terminal = ctx.get('terminal').command(login, dir(account), { ...env, ...browser?.env }, open);
+          const terminal = service.command(login, dir(account), { ...env, ...browser?.env }, open);
           terminals.set(id, terminal);
           void terminal.exited.then(() => {
             terminals.delete(id);

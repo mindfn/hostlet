@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { restartAlternatives } from '../src/plugins/restart/scope.ts';
+import { restartAlternatives } from '../src/plugins/ops/scope.ts';
 import { testDirectory } from './helpers.ts';
 
 test('restart scope uses the actual package roots and both committed and working-tree differences', () => {

@@ -74,7 +74,6 @@ function probePlugin(state: {
   };
   return {
     name: 'adapter-env-probe',
-    needs: ['instances'],
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('env-probe', adapter)); },
   } satisfies Plugin;
 }
@@ -155,7 +154,7 @@ test('member env resolves registry and process secrets, restarts idle live clien
   await host.config.patch('plugin:envtest', { privateToken: 'private-secret' }, { owner: 'envtest' });
   const dynamicPackage = testDirectory('member-env-dynamic-');
   writeFileSync(join(dynamicPackage, 'plugin.yaml'), 'pluginId: env-dynamic\n');
-  writeFileSync(join(dynamicPackage, 'index.mjs'), `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+  writeFileSync(join(dynamicPackage, 'index.mjs'), `export default (_home, ext) => ({ name: ext.id, start(ctx) {
     ext.config.declare([{ key: 'token', kind: 'secret', visibility: 'system', label: 'Token' }]);
     ext.config.set('token', 'registry-secret-one');
     ctx.effect(ctx.get('entry').route('POST', '/api/plugins/env-dynamic/rotate', () => {
@@ -350,7 +349,6 @@ test('turn trajectory redacts member env secrets across split chunks, thinking, 
   };
   const trajPlugin: Plugin = {
     name: 'adapter-traj-probe',
-    needs: ['instances'],
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('traj-probe', trajAdapter)); },
   };
   const host = await testHost(undefined, [trajPlugin]);

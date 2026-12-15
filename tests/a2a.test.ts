@@ -979,7 +979,6 @@ test('several permissions keep separate revisions at the same reply and answer t
   const delivered: string[][] = [];
   const t = await testHost(undefined, [{
     name: 'two-permissions',
-    needs: ['instances', 'cards'],
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('two-permissions', {
         title: 'Two permissions',
@@ -1577,7 +1576,6 @@ test('external human connectors with receive open floors while non-receiving mec
   let notifier!: ReturnType<import('../src/core/members.ts').Members['register']>;
   const plugin: import('../src/runtime/runtime.ts').Plugin = {
     name: 'connector-vs-notifier',
-    needs: ['members'],
     start(ctx) {
       connector = ctx.get('members').register(ctx, {
         namespace: 'bridge', name: '飞书桥', handle: 'feishu-bridge', needsHandling: true,

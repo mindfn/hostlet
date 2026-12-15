@@ -26,7 +26,6 @@ const consolePlugin = (home: Home, ext: ExternalPluginContext): Plugin => ({
   about: '这个网页界面。关掉后只剩接口。',
   group: '界面',
   caution: '关掉后这个界面就打不开了。要再打开，把数据目录 settings.json 的 plugins.disabled 里的 console 删掉，然后重启。',
-  needs: ['entry', 'push', 'topics', 'i18n'],
   start(ctx) {
     const entry = ctx.get('entry');
     const topics = ctx.get('topics');

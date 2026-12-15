@@ -40,7 +40,6 @@ export default function handoffPlugin(): Plugin {
     title: '会话续接',
     about: '封存成员在主题里的客户端会话（手动或上下文到阈值），并在下一段会话开场给出上一段会话的结束原因、回查方式和成员留的笔记。',
     group: '提示词',
-    needs: ['instances', 'members', 'topics', 'tools', 'entry', 'i18n'],
     start(ctx) {
       ctx.hook('topic.records', () => 'handoff');
       const instances = ctx.get('instances');
@@ -103,7 +102,7 @@ export default function handoffPlugin(): Plugin {
         };
       });
 
-      ctx.effect(ctx.get('tools').register('hostlet', {
+      ctx.when('tools', (tools) => tools.register('hostlet', {
         name: 'handoff_now',
         plugin: 'handoff',
         description: '用 notes 留下本主题的目标、进度、下一步和关键决定。本轮结束后封存当前客户端会话，下一段会话开场带上这份笔记。',

@@ -242,7 +242,6 @@ test('a retry projects its own model even when the earlier reply and model are s
   let finish: (() => void) | undefined;
   const t = await testHost(undefined, [{
     name: 'model-attempts',
-    needs: ['instances'],
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('model-attempts', {
         title: 'Model attempts',

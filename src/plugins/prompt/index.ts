@@ -60,7 +60,6 @@ export function promptPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     title: '提示词',
     about: '组装每一轮发给成员的内容：身份、环境锚点与协作规则、这一轮的新消息。每轮实际发了什么都记下来。',
     group: '提示词',
-    needs: ['config', 'members', 'topics', 'messages', 'instances', 'entry'],
     start(ctx) {
       const members = ctx.get('members');
       const topics = ctx.get('topics');

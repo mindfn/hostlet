@@ -12,7 +12,7 @@ const key = 'model-tested';
 const empty = {strengths: [], cautions: [], review: []};
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const quietAdapter: any = {
-  name: 'review-fixture-adapter', needs: ['instances'],
+  name: 'review-fixture-adapter',
   start(ctx: any) {
     ctx.effect(ctx.get('instances').registerAdapter('review-fixture', {
       title:'review fixture', append:false, applies:{prompt:'restart',tools:'restart',model:'restart',options:'restart'},

@@ -218,7 +218,7 @@ test('wake_later lands on main line with source floor link by default, breaks ch
 test('a member-owned task uses the member operation permissions when an owner edits its binding', async () => {
   const calls: unknown[] = [];
   const fixture: Plugin = {
-    name: 'scheduled-member-identity', needs: ['entry'],
+    name: 'scheduled-member-identity',
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('identity_fixture', 'schedule test'));
@@ -249,7 +249,7 @@ test('an asynchronous operation records its start and completion, keeps its next
   let finish!: (result: { open: string }) => void;
   const work = new Promise<{ open: string }>((resolve) => { finish = resolve; });
   const fixture: Plugin = {
-    name: 'scheduled-async-operation', needs: ['entry'],
+    name: 'scheduled-async-operation',
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('async_fixture', 'schedule test'));
@@ -322,6 +322,8 @@ test('automatic failure disables the task and notifies the owner, while manual f
 test('archiving a subtree cancels its pending work immediately and preserves calendar and run history', async (suite) => {
   const t = await testHost();
   suite.after(() => t.close());
+  // Advancing across 09:00 must not run the unrelated daily feed sync in this fixture.
+  await t.host.runtime.disable('signals');
   const parent = t.topics.create({ title: 'Closing project' });
   const child = t.topics.create({ title: 'Child', parentId: parent.id });
   const elsewhere = t.topics.create({ title: 'Other project' });
@@ -567,9 +569,8 @@ test('a registered operation hangs off its plugin and keeps the saved schedule t
   const { runtime } = t.host;
   await runtime.disable('schedule');
   const signals = runtime.list().find(({ name }) => name === 'signals')!;
-  assert.equal(signals.state, 'waiting');
-  assert.deepEqual(signals.waitingFor, ['schedule']);
-  assert.equal(runtime.get('entry').ops().ops.some(({ name }) => name === 'signals.refresh'), false);
+  assert.equal(signals.state, 'started');
+  assert.equal(runtime.get('entry').ops().ops.some(({ name }) => name === 'signals.refresh'), true);
   await runtime.enable('schedule');
   assert.equal(runtime.list().find(({ name }) => name === 'signals')!.state, 'started');
   assert.equal(runtime.get('entry').ops().ops.some(({ name }) => name === 'signals.refresh'), true);
@@ -919,7 +920,7 @@ test('schedule approval cards bind task meaning and resolved recipients via bind
 test('ordinary downstream ops with member: true fields bind resolved member IDs in grant, stored args, and execution while keeping live permission checks', async (suite) => {
   const calls: { id: string; target: string; cc?: string[]; note?: string; by?: string; topicId?: string }[] = [];
   const fixture: Plugin = {
-    name: 'scheduled-member-arg', needs: ['entry'],
+    name: 'scheduled-member-arg',
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('member_op_fixture', 'schedule member arg test'));
@@ -1027,7 +1028,7 @@ test('ordinary downstream ops with member: true fields bind resolved member IDs 
 test('owner edits normalize new member args to stable IDs while stored args, stale aliases and deleted targets never rebind across restarts', async (suite) => {
   const calls: { id: string; target: string; cc?: string[]; note?: string; by?: string; topicId?: string }[] = [];
   const makeFixture = (): Plugin => ({
-    name: 'scheduled-member-arg-no-rebind', needs: ['entry'],
+    name: 'scheduled-member-arg-no-rebind',
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('member_op_fixture', 'schedule member arg test'));
@@ -1634,7 +1635,6 @@ test('conditional notify stays silent when unmatched and delivers topic message 
   let shouldThrow = false;
   const pollFixture: Plugin = {
     name: 'poll_fixture',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('poll_fixture', '轮询测试'));
@@ -1736,7 +1736,6 @@ test('conditional notify stays silent when unmatched and delivers topic message 
 test('conditional notify enforces G1 boundaries, PATCH/null-clear semantics, approval summaries, and bind snapshots', async (suite) => {
   const checkFixture: Plugin = {
     name: 'check_fixture',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('check_fixture', '检查测试'));
@@ -1954,7 +1953,6 @@ test('multi-step schedule tasks compose multiple ops sequentially, evaluate cros
   let step3Calls = 0;
   const stepsFixture: Plugin = {
     name: 'steps_fixture',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('steps_fixture', '多步组合测试'));
@@ -2139,7 +2137,6 @@ test('recurring tasks tolerate transient auto-run failures, clear notice on reco
   let behavior: 'ok' | 'network' | 'mcp400' = 'network';
   const flakyFixture: Plugin = {
     name: 'flaky_fixture',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('flaky_fixture', '抖动测试'));
@@ -2262,7 +2259,6 @@ test('permanent configuration or permission errors disable immediately while tem
   let registerOp: (() => void) | undefined;
   const permFixture: Plugin = {
     name: 'perm_fixture',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('perm_fixture', '永久错误测试'));
@@ -2358,7 +2354,6 @@ test('migrateScheduleFromThread converts legacy args.thread and notify.thread of
   const { migrateScheduleFromThread } = await import('../scripts/migrate-schedule-from-thread.ts');
   const probe: Plugin = {
     name: 'migrate_probe',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('migrate_probe', '迁移测试'));

@@ -103,13 +103,11 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
     about: '跨主题查找消息、主题资料和笔记。索引可以切换引擎或从原文重建。',
     group: '给成员的工具',
     icon: 'memory',
-    needs: ['entry', 'tools', 'members', 'topics', 'messages', 'push'],
     start(ctx) {
       ctx.hook('topic.records', () => 'notes.jsonl');
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
       const members = ctx.get('members');
-      const tools = ctx.get('tools');
       const dir = home.path('plugins', 'memory');
       mkdirSync(dir, { recursive: true });
       const selectedId = () => String(ext.config.get('engine') || DEFAULT_ENGINE);
@@ -452,7 +450,7 @@ export function memoryPlugin(home: Home, ext: ExternalPluginContext): Plugin {
       });
 
       function register<T>(name: string, description: string, input: Schema, run: (args: T, caller: Caller) => unknown) {
-        ctx.effect(tools.register('hostlet', { name, description, input, plugin: 'memory', run }));
+        ctx.when('tools', (tools) => tools.register('hostlet', { name, description, input, plugin: 'memory', run }));
       }
       register('memory_search', '查找消息、资料和笔记。遇到涉及「最近」「之前」「别的主题」的设计或经验问题，先用 scope=all 搜一次。可只传 author 或 topicId 浏览最近记录。scope=topic/subtree 未指定 topicId 时从当前主题起查；用 memory_get 读全文。',
         object({ query: string, ...searchFields, kinds: { type: 'array', items: { type: 'string', enum: [...MEMORY_KINDS] } } }),

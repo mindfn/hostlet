@@ -217,22 +217,23 @@ test('switching publishes and revokes an engine’s operations, member tools and
   let entered = 0;
   let disposed = 0;
   const t = await testHost(undefined, [{
-    name: 'dedicated', needs: ['memory'],
+    name: 'dedicated',
     start(ctx) {
-      const memory = ctx.get('memory');
-      memory.registerEngine(ctx, fixture, { panel: { view: 'alternate.view', fragment: { views: { 'alternate.view': { blocks: [] } } } }, skillsDir: source, register(scope) {
-        scope.group('alternate', 'Alternate engine');
-        scope.op({ name: 'alternate.inspect', about: 'Inspect using the shared service', http: ['GET', route],
-          agent: true, tool: { server: 'dedicated', name: 'alternate_inspect', plugin: 'dedicated' },
-          async run() { entered++; return (await memory.search('')).by; },
-        });
-      } });
-      memory.registerEngine(ctx, { ...fixture, id: 'broken' }, { register(scope) {
-        scope.group('broken', 'Incomplete activation');
-        scope.op({ name: 'broken.first', about: 'Partial declaration', http: ['GET', '/api/broken/first'], run() {} });
-        scope.effect(() => { disposed++; });
-        throw new Error('fixture activation failed');
-      } });
+      ctx.when('memory', (memory) => {
+        memory.registerEngine(ctx, fixture, { panel: { view: 'alternate.view', fragment: { views: { 'alternate.view': { blocks: [] } } } }, skillsDir: source, register(scope) {
+          scope.group('alternate', 'Alternate engine');
+          scope.op({ name: 'alternate.inspect', about: 'Inspect using the shared service', http: ['GET', route],
+            agent: true, tool: { server: 'dedicated', name: 'alternate_inspect', plugin: 'dedicated' },
+            async run() { entered++; return (await memory.search('')).by; },
+          });
+        } });
+        memory.registerEngine(ctx, { ...fixture, id: 'broken' }, { register(scope) {
+          scope.group('broken', 'Incomplete activation');
+          scope.op({ name: 'broken.first', about: 'Partial declaration', http: ['GET', '/api/broken/first'], run() {} });
+          scope.effect(() => { disposed++; });
+          throw new Error('fixture activation failed');
+        } });
+      });
     },
   }]);
   test.after(() => t.close());
@@ -306,7 +307,7 @@ test('switching publishes and revokes an engine’s operations, member tools and
 test('memory discovers candidate owners on changes, ignoring unrelated plugins and configuration writes', async (test) => {
   let reads = 0;
   const t = await testHost(undefined, [{
-    name: 'engine-provider', needs: ['memory'],
+    name: 'engine-provider',
     start(ctx) {
       ctx.hook('memory.engines', () => {
         reads++;
@@ -1135,7 +1136,7 @@ test('legacy engines retain author and scope on exact fallback, queue pressure a
       return { by: 'remote', total: 0, hits: [] };
     },
   };
-  const t = await testHost(undefined, [{ name: 'remote-fixture', needs: ['memory'], start(ctx) { ctx.get('memory').registerEngine(ctx, engine); } }]);
+  const t = await testHost(undefined, [{ name: 'remote-fixture', start(ctx) { ctx.when('memory', (memory) => { memory.registerEngine(ctx, engine); }); } }]);
   test.after(() => t.close());
   const memory = t.host.runtime.get('memory');
   const topic = t.topics.create({ title: 'Inside' });
@@ -1293,10 +1294,11 @@ test('page ID conflicts and invalid or duplicate engine candidates are reported 
   });
   await t.host.runtime.load({
     name: 'bad-engines',
-    needs: ['memory'],
     start(ctx) {
-      ctx.get('memory').registerEngine(ctx, baseEngine('Invalid Engine!'));
-      ctx.get('memory').registerEngine(ctx, baseEngine('fts-tree'));
+      ctx.when('memory', (memory) => {
+        memory.registerEngine(ctx, baseEngine('Invalid Engine!'));
+        memory.registerEngine(ctx, baseEngine('fts-tree'));
+      });
     },
   });
   const memory = t.host.runtime.get('memory');
@@ -1338,7 +1340,7 @@ test('modes declaring noExactFallback fail explicitly on busy, disconnect, and a
       return { by: opts.mode ?? 'timeline', total: 0, hits: [] };
     },
   };
-  const t = await testHost(undefined, [{ name: 'strict-fixture', needs: ['memory'], start(ctx) { ctx.get('memory').registerEngine(ctx, engine); } }]);
+  const t = await testHost(undefined, [{ name: 'strict-fixture', start(ctx) { ctx.when('memory', (memory) => { memory.registerEngine(ctx, engine); }); } }]);
   test.after(() => t.close());
   const memory = t.host.runtime.get('memory');
   const topic = t.topics.create({ title: 'Strict Topic' });
@@ -1375,7 +1377,6 @@ test('modes declaring noExactFallback fail explicitly on busy, disconnect, and a
 test('scopeIds preserves global notes and handles deleted topics, and multi-message turns inherit caller messageId', async (test) => {
   const t = await testHost(undefined, [{
     name: 'caller-probe',
-    needs: ['entry'],
     start(ctx) {
       const entry = ctx.get('entry');
       ctx.effect(entry.group('probe', 'Caller contract probe'));
@@ -1435,8 +1436,8 @@ test('reads never repair a broken index, and an explicit rebuild restores servic
     async search() { return { by: 'fixture', total: 0, hits: [] }; },
   };
   const t = await testHost(undefined, [{
-    name: 'index-probe', needs: ['memory'],
-    start(ctx) { ctx.get('memory').registerEngine(ctx, engine); },
+    name: 'index-probe',
+    start(ctx) { ctx.when('memory', (memory) => { memory.registerEngine(ctx, engine); }); },
   }]);
   test.after(() => t.close());
   const memory = t.host.runtime.get('memory');
@@ -1468,7 +1469,7 @@ test('one throwing engine provider cannot break discovery or withdraw the active
   const prevOnError = rt.onError;
   rt.onError = (where, error) => { errors.push(where + ' ' + String(error)); prevOnError(where, error); };
   await rt.load({
-    name: 'throwing-candidate', needs: ['memory'],
+    name: 'throwing-candidate',
     start(ctx) { ctx.hook('memory.engines', () => { throw new Error('broken provider'); }); },
   });
   rt.emit('plugin.changed', { name: 'throwing-candidate', kind: 'installed' });
@@ -1667,15 +1668,15 @@ test('progressive relaxation and cross-topic RSI case study hit draft and shared
 
   // Verify corpus.searchExact itself applies all 3 progressive levels (AND-all > Strong-AND+Weak-OR > OR-all by count & recency).
   await t.host.runtime.load({
-    name: 'exact-probe-engine', needs: ['memory'],
+    name: 'exact-probe-engine',
     start(ctx) {
-      ctx.get('memory').registerEngine(ctx, {
+      ctx.when('memory', (memory) => { memory.registerEngine(ctx, {
         id: 'exact-probe', title: 'Exact Probe', about: 'Forces connection fallback',
         open() {}, needsRebuild: () => false, fingerprints: () => new Map(),
         async rebuild() {}, upsert() {}, remove() {}, removeTopic() {},
         modes: () => [{ id: 'probe', label: 'Probe' }], status: () => ({ state: 'ready', label: 'Ready' }),
         async search() { throw new TypeError('fetch failed', { cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }) }); },
-      });
+      }); });
     },
   });
   await selectMemory(t, 'exact-probe');

@@ -52,7 +52,7 @@ function isBusy(ctx: Ctx, topicId: string, memberId: string): boolean {
 }
 
 function isUnhealthy(ctx: Ctx, memberId: string): boolean {
-  return ctx.runtime.has('memberHealth') && ctx.get('memberHealth').status(memberId, OWNER_ID).state !== 'ok';
+  return (ctx.when('memberHealth')?.status(memberId, OWNER_ID).state ?? 'ok') !== 'ok';
 }
 
 function formatEvidenceLines(
@@ -82,7 +82,8 @@ export async function runWakeupCheck(deps: WakeupDeps, now = Date.now()): Promis
 
   const members = ctx.get('members');
   const a2a = ctx.get('a2a');
-  const models = ctx.get('models');
+  const models = ctx.when('models');
+  if (!models) return { woke: [], deferred: [] };
   const allObs = [...observations().values()];
   const woke: WakeupResult['woke'] = [];
   const deferred: string[] = [];

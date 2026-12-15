@@ -57,14 +57,13 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
     about: '收集各模型的实测观察与跨系列判断，维护模型和客户端画像，辅助成员派活与挑选复核人。',
     group: '成员',
     icon: 'chart',
-    needs: ['a2a', 'entry', 'instances', 'members', 'messages', 'models', 'topics'],
     start(ctx) {
       ctx.hook('topic.records', () => 'data');   // profiles live in their topic's data/
       const a2a = ctx.get('a2a');
       const entry = ctx.get('entry');
       const members = ctx.get('members');
       const messages = ctx.get('messages');
-      const models = ctx.get('models');
+      const familiesOf = (model: string | null | undefined) => ctx.when('models')?.familiesOf(model) ?? [];
       const topics = ctx.get('topics');
 
       const pluginTopic = ext.topic();
@@ -145,7 +144,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel),
       ): ProfileRecord => formatRecord({
         ...record,
-        ...(record.kind === 'model' ? { families: models.familiesOf(record.key) } : {}),
+        ...(record.kind === 'model' ? { families: familiesOf(record.key) } : {}),
         measured: computeMeasured(allObs, record.key, record.kind, now),
       }, bootstrapped);
 
@@ -208,7 +207,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       } => {
         const cached = latestTurnModelByMember.get(memberId);
         if (cached?.model) return { model: cached.model, source: 'latest_turn' };
-        const reported = models.memberModel(memberId);
+        const reported = ctx.when('models')?.memberModel(memberId);
         if (reported?.model && now - reported.at <= RECENT_MODEL_MS) {
           return { model: reported.model, source: 'recent_7d' };
         }
@@ -219,7 +218,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         if (!caller.member) return null;
         if (caller.topicId) {
           const live = a2a.live(caller.topicId).find((turn) => turn.memberId === caller.member!.id);
-          if (live) return live.model ?? models.turnModel(live.turnId) ?? null;
+          if (live) return live.model ?? ctx.when('models')?.turnModel(live.turnId) ?? null;
         }
         return null;
       };
@@ -404,7 +403,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
 
       // Hydrate verified model family tags and register them with the shared models service.
       syncVerifiedTags(readBook().models);
-      ctx.effect(models.registerFamilyResolver((model) => (
+      ctx.when('models', (models) => models.registerFamilyResolver((model) => (
         resolverPreviewOverride && resolverPreviewOverride.key === model
           ? resolverPreviewOverride.tags
           : verifiedTagsByModel.get(model)
@@ -421,14 +420,12 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       }
 
       // Optional sources follow their services, whichever plugin provides them. A reload or a new provider replaces the instance.
-      const optional = ['review', 'plans'] as const;
-      const instanceOf = (name: (typeof optional)[number]) => ctx.runtime.has(name) ? ctx.get(name) : undefined;
-      let providers = optional.map(instanceOf);
-      ctx.on('plugin.changed', () => {
-        const next = optional.map(instanceOf);
-        if (next.some((one, i) => one !== providers[i])) emitChanged();
-        providers = next;
-      });
+      for (const service of ['review', 'plans'] as const) {
+        ctx.when(service, () => {
+          emitChanged();
+          return () => { if (ctx.active) emitChanged(); };
+        });
+      }
 
       // Hourly expiry and deferred wakeup check (never triggers model turns by itself unless threshold met).
       if (!home.checkOnly) {
@@ -492,10 +489,10 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
             const key = modelArg.trim();
             const found = findRecord('model', key).record;
             const measured = computeMeasured([...observations.values()], key, 'model', now);
-            const profile = found ? formatRecord({ ...found, families: models.familiesOf(key), measured }) : null;
+            const profile = found ? formatRecord({ ...found, families: familiesOf(key), measured }) : null;
             return {
               model: key,
-              families: models.familiesOf(key),
+              families: familiesOf(key),
               profile,
               measured,
             };
@@ -537,13 +534,13 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           const modelFound = findRecord('model', resolved.model).record ?? null;
           const modelMeasured = computeMeasured([...observations.values()], resolved.model, 'model', now);
           const modelProfile = modelFound
-            ? formatRecord({ ...modelFound, families: models.familiesOf(resolved.model), measured: modelMeasured })
+            ? formatRecord({ ...modelFound, families: familiesOf(resolved.model), measured: modelMeasured })
             : null;
           return {
             member: { id: target.id, name: target.name, handle: target.handle, adapter: client },
             model: resolved.model,
             modelSource: resolved.source,
-            families: models.familiesOf(resolved.model),
+            families: familiesOf(resolved.model),
             profile: modelProfile,
             measured: modelMeasured,
             client,
@@ -647,7 +644,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           let planTopicId: string | undefined;
           if (args.plan !== undefined && args.plan.trim()) {
             const planId = args.plan.trim();
-            if (!ctx.runtime.has('plans')) throw new ArgsError('规划插件未启用，无法核对 plan');
+            if (!ctx.when('plans')) throw new ArgsError('规划插件未启用，无法核对 plan');
             const allPlans = await entry.invoke('plans.list', { closed: true }) as { id: string; topicId: string; at?: string }[];
             const foundPlan = allPlans.find((p) => p.id === planId);
             if (!foundPlan) throw new ArgsError(`没有这条规划：${planId}`);
@@ -748,8 +745,8 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
             // Anyone eligible to judge this model may answer a notice, so handed-over work can be settled; the
             // recipient stays the delivery record and the write is attributed to whoever actually wrote it.
             if (callerId !== OWNER_ID) {
-              const targetFamilies = models.familiesOf(key);
-              const callerFamilies = models.familiesOf(callerModel);
+              const targetFamilies = familiesOf(key);
+              const callerFamilies = familiesOf(callerModel);
               const self = !!callerModel && callerModel.trim().toLowerCase() === key.trim().toLowerCase();
               if (self || !callerFamilies.length || !targetFamilies.length || familiesOverlap(callerFamilies, targetFamilies)) {
                 throw new ArgsError(`回应通知 ${noticeId} 需要调用者当前模型与 ${key} 的系列都已核实且互不重叠`);
@@ -774,7 +771,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
             current,
             observations,
             sourceKinds,
-            familiesOf: (m) => models.familiesOf(m),
+            familiesOf: (m) => familiesOf(m),
             callerId,
             callerModel,
             now,
@@ -787,7 +784,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
               inputFamilies: families,
               current,
               bootstrapped: hasVerifiedFamilyBootstrap(verifiedTagsByModel),
-              familiesOf: (m) => models.familiesOf(m),
+              familiesOf: (m) => familiesOf(m),
               callerId,
               callerModel,
               now,
@@ -806,7 +803,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
             nextBootstrapped = hasVerifiedFamilyBootstrap(nextVerifiedMap);
             resolverPreviewOverride = { key: norm, tags: nextTags };
             try {
-              effectiveFamilies = models.familiesOf(key);
+              effectiveFamilies = familiesOf(key);
             } finally {
               resolverPreviewOverride = null;
             }
@@ -863,8 +860,8 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           if (kind === 'model') {
             const ms = wakeupState.models[key] ?? (wakeupState.models[key] = {});
             if (lines !== undefined) {
-              const targetFamilies = effectiveFamilies ?? models.familiesOf(key);
-              const callerFamilies = models.familiesOf(callerModel);
+              const targetFamilies = effectiveFamilies ?? familiesOf(key);
+              const callerFamilies = familiesOf(callerModel);
               const isSelfModel = !!callerModel && callerModel.trim().toLowerCase() === key.trim().toLowerCase();
               const isCrossFamilyOrOwner = callerId === OWNER_ID || (
                 !isSelfModel
@@ -886,7 +883,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
                   .filter((obs) => seen.has(obs.id) && isQualifyingCrossFamilyObservation(obs, {
                     model: key,
                     targetFamilies,
-                    familiesOf: (m) => models.familiesOf(m),
+                    familiesOf: (m) => familiesOf(m),
                     sourceKinds,
                     cutoff,
                   }))

@@ -7079,14 +7079,14 @@ test('topic plugin switches hide registered views and keep blocked skill control
 });
 
 test('the restart plugin declares its waiting inserts and the shell stays generic', () => {
-  const fragment = JSON.parse(readPlugin('restart/console/pdl.json'));
-  assert.deepEqual(fragment.inserts.map((insert: { id: string; anchor: string; at: string }) => [insert.id, insert.anchor, insert.at]), [
+  const fragment = JSON.parse(readPlugin('ops/console/pdl.json'));
+  assert.deepEqual(fragment.inserts.slice(-2).map((insert: { id: string; anchor: string; at: string }) => [insert.id, insert.anchor, insert.at]), [
     ['composer-waiting', 'composer.lanes', 'after'],
     ['delivery-notice', 'main.chat', 'inside'],
   ]);
   assert.equal(fragment.popups['restart.waiting'].at, 'center');
-  assert.equal(fragment.views['restart.waiting'].blocks[0].title, 't:restartUi.waitList');
-  assert.ok(readPlugin('restart/plugin.yaml').includes('console: console/'));
+  assert.equal(fragment.views['restart.waiting'].blocks[0].title, 't:ops.waitList');
+  assert.ok(readPlugin('ops/plugin.yaml').includes('console: console/'));
 
   const pages = read('app/pages.js');
   const api = read('app/api.js');
@@ -7103,15 +7103,15 @@ test('the restart plugin declares its waiting inserts and the shell stays generi
 
 test('the restart console fragment reads its status once and waits on restart events', async () => {
   const { run } = runPanel();
-  run(readPlugin('restart/console/view.mjs').replace('export default function', 'function mountRestart'));
+  run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst mountRestart = restartView;');
   await run(`
     globalThis.fetch = async () => ({ status: 404 });
     const restartReads = () => requests.filter(r => r.method === 'GET' && r.path === '/api/host/restart').length;
-    const restartFragment = ${readPlugin('restart/console/pdl.json')};
-    defineI18nPack('restartUi', restartFragment.i18n);
+    const restartFragment = ${readPlugin('ops/console/pdl.json')};
+    defineI18nPack('ops', restartFragment.i18n);
     const restartMember = (id, extra) => Object.assign({ id, name: id, handle: id, adapter: 'echo', options: {}, enabled: true, canReceive: true, kind: 'agent' }, extra);
     const restart = mountRestart({
-      key(name) { return 'plugin:restart/' + name; },
+      key(name) { return 'plugin:ops/' + name; },
       request: hlFetch,
       io: hlIo,
       signal: new AbortController().signal,
@@ -7128,14 +7128,14 @@ test('the restart console fragment reads its status once and waits on restart ev
       toast: toast,
       closePop: popClose,
     });
-    for (const [id, model] of Object.entries(restart.models)) VM['plugin:restart/' + id] = model;
-    for (const [id, act] of Object.entries(restart.actions)) A['plugin:restart/' + id] = act;
+    for (const [id, model] of Object.entries(restart.models)) VM['plugin:ops/' + id] = model;
+    for (const [id, act] of Object.entries(restart.actions)) A['plugin:ops/' + id] = act;
     for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
     const path = topicPath('first', 'state');
     const pending = { messageId: 'older-owner-message', memberId: 'agy', from: { kind: 'member', id: 'owner' } };
     const memberMessage = { messageId: 'member-message', memberId: 'agy', from: { kind: 'member', id: 'astra' } };
     const saved = [pending, memberMessage];
-    const shows = () => !!VM['plugin:restart/delivery']()?.show;
+    const shows = () => !!VM['plugin:ops/delivery']()?.show;
     HL.members = [restartMember('agy')];
     reply('/api/host/restart', { supervised: true, checking: false, waiting: null });
     reply(path, { live: [], unread: saved });
@@ -7148,13 +7148,13 @@ test('the restart console fragment reads its status once and waits on restart ev
   run("emit('restart.changed', { waiting: { holding: false } })");
   await settlePanel();
   assert.equal(run('shows()'), false, 'waiting for an idle moment does not pause delivery');
-  assert.equal(run("!!VM['plugin:restart/composer']()"), false);
+  assert.equal(run("!!VM['plugin:ops/composer']()"), false);
   assert.equal(run('restartReads()'), 1);
 
   run("emit('restart.changed', { waiting: { holding: true, detail: { text: '等成员停下', actions: [] } } })");
   await settlePanel();
   assert.equal(run('shows()'), true, 'the unread sender is known even when the message is outside the loaded history');
-  assert.equal(run("!!VM['plugin:restart/composer']()"), true);
+  assert.equal(run("!!VM['plugin:ops/composer']()"), true);
   run("hlTopic('first').members = ['someone-else']");
   assert.equal(run('shows()'), false, 'a recipient outside the topic list cannot take the message');
   run("hlTopic('first').members = []; HL.members[0].enabled = HL.members[0].canReceive = false");
@@ -7182,20 +7182,20 @@ test('the restart console fragment reads its status once and waits on restart ev
   assert.equal(run('restartReads()'), 1);
   run("emit('restart.changed', { waiting: null })");
   assert.equal(run('shows()'), false, 'clearing the status removes the hold');
-  assert.equal(run("!!VM['plugin:restart/composer']()"), false);
+  assert.equal(run("!!VM['plugin:ops/composer']()"), false);
 });
 
 async function restartRacePanel() {
   const panel = runPanel();
   const { run } = panel;
-  run(readPlugin('restart/console/view.mjs').replace('export default function', 'function mountRestart'));
+  run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst mountRestart = restartView;');
   await run(`
     globalThis.fetch = async () => ({ status: 404 });
-    const restartFragment = ${readPlugin('restart/console/pdl.json')};
-    defineI18nPack('restartUi', restartFragment.i18n);
+    const restartFragment = ${readPlugin('ops/console/pdl.json')};
+    defineI18nPack('ops', restartFragment.i18n);
     const restartGet = Promise.withResolvers();
     const restart = mountRestart({
-      key(name) { return 'plugin:restart/' + name; },
+      key(name) { return 'plugin:ops/' + name; },
       request: hlFetch,
       io: hlIo,
       signal: new AbortController().signal,
@@ -7212,14 +7212,14 @@ async function restartRacePanel() {
       toast: toast,
       closePop: popClose,
     });
-    for (const [id, model] of Object.entries(restart.models)) VM['plugin:restart/' + id] = model;
+    for (const [id, model] of Object.entries(restart.models)) VM['plugin:ops/' + id] = model;
     for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
     const path = topicPath('first', 'state');
     const pending = { messageId: 'owner-message', memberId: 'agy', from: { kind: 'member', id: 'owner' } };
     const saved = [pending];
     const raceMember = { id: 'agy', name: 'agy', handle: 'agy', adapter: 'echo', options: {}, enabled: true, canReceive: true, kind: 'agent' };
-    const shows = () => !!VM['plugin:restart/delivery']()?.show;
-    const button = () => !!VM['plugin:restart/composer']();
+    const shows = () => !!VM['plugin:ops/delivery']()?.show;
+    const button = () => !!VM['plugin:ops/composer']();
     HL.members = [raceMember];
     replies.set('/api/host/restart', () => restartGet.promise);
     reply(path, { live: [], unread: saved });
@@ -7258,14 +7258,14 @@ test('a restart clear delivered before the initial status read is not overwritte
 
 test('the restart waiting dialog follows the waiting detail and its actions call the restart operation', async () => {
   const { run } = runPanel();
-  run(readPlugin('restart/console/view.mjs').replace('export default function', 'function mountRestart'));
+  run(readPlugin('ops/console/view.mjs').split('export default function')[0] + '\nconst mountRestart = restartView;');
   await run(`
-    const restartFragment = ${readPlugin('restart/console/pdl.json')};
-    defineI18nPack('restartUi', restartFragment.i18n);
+    const restartFragment = ${readPlugin('ops/console/pdl.json')};
+    defineI18nPack('ops', restartFragment.i18n);
     const restartClosed = [];
     popClose = key => restartClosed.push(key);
     const restart = mountRestart({
-      key(name) { return 'plugin:restart/' + name; },
+      key(name) { return 'plugin:ops/' + name; },
       request: hlFetch,
       io: hlIo,
       signal: new AbortController().signal,
@@ -7282,8 +7282,8 @@ test('the restart waiting dialog follows the waiting detail and its actions call
       toast: toast,
       closePop: popClose,
     });
-    for (const [id, model] of Object.entries(restart.models)) VM['plugin:restart/' + id] = model;
-    for (const [id, act] of Object.entries(restart.actions)) A['plugin:restart/' + id] = act;
+    for (const [id, model] of Object.entries(restart.models)) VM['plugin:ops/' + id] = model;
+    for (const [id, act] of Object.entries(restart.actions)) A['plugin:ops/' + id] = act;
     for (const [event, listen] of Object.entries(restart.events)) plugEvents.addEventListener(event, e => listen(JSON.parse(e.data)));
     reply('/api/host/restart', { supervised: true, checking: false, waiting: null });
     reply('DELETE /api/host/restart', { ok: true });
@@ -7294,14 +7294,14 @@ test('the restart waiting dialog follows the waiting detail and its actions call
     emit('restart.changed', { waiting: { phase: 'pending', holding: false, detail: {
       text: '待重启', actions: [{ label: '稍后', method: 'POST', path: '/api/host/restart/choose', body: { choice: 'later' } }],
     } } });
-    const laterAction = VM['plugin:restart/waiting']().actions[0];
-    A['plugin:restart/act'](laterAction);
+    const laterAction = VM['plugin:ops/waiting']().actions[0];
+    A['plugin:ops/act'](laterAction);
   `);
   await settlePanel();
   assert.equal(run("requests.some(r => r.method === 'POST' && r.path === '/api/host/restart/choose')"), true);
   run("emit('restart.changed', { waiting: { phase: 'snoozed', holding: false, detail: null } })");
-  assert.equal(run("VM['plugin:restart/composer']()"), null, 'snoozing hides the composer entry');
-  assert.equal(run("VM['plugin:restart/waiting']()"), null, 'snoozing clears the wait list');
+  assert.equal(run("VM['plugin:ops/composer']()"), null, 'snoozing hides the composer entry');
+  assert.equal(run("VM['plugin:ops/waiting']()"), null, 'snoozing clears the wait list');
   assert.deepEqual(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting']));
   run(`
     emit('restart.changed', { waiting: { holding: false, detail: {
@@ -7313,12 +7313,12 @@ test('the restart waiting dialog follows the waiting detail and its actions call
       ],
     } } })
   `);
-  assert.equal(run("VM['plugin:restart/waiting']().text"), '**成员都停下后会重启**\n\n- ann 在「one」里的回合\n- 人 · 改好了');
-  assert.equal(run("JSON.stringify(VM['plugin:restart/waiting']().actions.map(action => [action.label, action.danger]))"), JSON.stringify([['取消', false], ['不等，现在重启', true]]));
-  run("A['plugin:restart/act'](VM['plugin:restart/waiting']().actions[0])");
+  assert.equal(run("VM['plugin:ops/waiting']().text"), '**成员都停下后会重启**\n\n- ann 在「one」里的回合\n- 人 · 改好了');
+  assert.equal(run("JSON.stringify(VM['plugin:ops/waiting']().actions.map(action => [action.label, action.danger]))"), JSON.stringify([['取消', false], ['不等，现在重启', true]]));
+  run("A['plugin:ops/act'](VM['plugin:ops/waiting']().actions[0])");
   await settlePanel();
   assert.equal(run("requests.some(r => r.method === 'DELETE' && r.path === '/api/host/restart')"), true);
-  run("A['plugin:restart/act'](VM['plugin:restart/waiting']().actions[1])");
+  run("A['plugin:ops/act'](VM['plugin:ops/waiting']().actions[1])");
   assert.equal(run("JSON.stringify([S.dialog.title, S.dialog.ok, S.dialog.danger])"), JSON.stringify(['不等，现在重启？', '现在重启', true]), 'dangerous choices ask first');
   run("emit('restart.changed', { waiting: null })");
   assert.equal(run('JSON.stringify(restartClosed)'), JSON.stringify(['restart.waiting', 'restart.waiting']), 'clearing the restart closes the waiting dialog');
@@ -12612,7 +12612,7 @@ test('a plugin card links to its settings page without a manifest configuration 
   nav.load('app/config-form.js');
   mountConsolePlugin(nav, 'remote-access');
   nav.run(`
-    HLP.plugins = [{name:'remote-access',title:'Remote',state:'started',needs:[],provides:[]}];
+    HLP.plugins = [{name:'remote-access',title:'Remote',state:'started',provides:[]}];
     HLP.config = {env:{},groups:[]};
     HLP.hooks = []; hlEnsure = () => {}; HU.extSel.plugins = 'p:remote-access';
   `);
@@ -12628,7 +12628,7 @@ test('plugin details and system settings show their registered fields independen
   nav.load('app/config-form.js');
   nav.run(`
     const fixtures = [['mixed','external',['manifest','runtime']], ['ops','builtin',['manifest']], ['background','builtin',['runtime']]];
-    HLP.plugins = fixtures.map(([name, source]) => ({name, title:name, external:source === 'external', foundation:name === 'ops', state:'started', needs:[], provides:[]}));
+    HLP.plugins = fixtures.map(([name, source]) => ({name, title:name, external:source === 'external', foundation:name === 'ops', state:'started',  provides:[]}));
     HLP.config = {env:{}, groups:fixtures.map(([id,source,fields]) => ({scope:'plugin:'+id,owner:id,source,fields:fields.map(registration => ({key:registration,kind:'string',registration}))}))};
     HLP.hooks = []; hlEnsure = () => {};
   `);
@@ -14187,9 +14187,9 @@ test('extensions page inlines installed and recommended catalog disclosures with
     HLP.hooks = [];
     HLP.config = { env: {}, groups: [] };
     HLP.plugins = [
-      { name: 'github', title: 'GitHub 协作', icon: '/api/plugins/github/icon?v=1', external: true, source: { kind: 'npm', package: '@hostlet-plugins/github' }, state: 'started', version: '0.5.0', needs: [], provides: [] },
-      { name: 'feishu', title: '飞书 / Lark', external: true, source: { kind: 'local-directory', path: '/tmp/feishu' }, state: 'started', version: '0.1.0', needs: [], provides: [] },
-      { name: 'signals', title: '信号', icon: 'inbox', external: false, group: '主题页', state: 'started', needs: [], provides: [] },
+      { name: 'github', title: 'GitHub 协作', icon: '/api/plugins/github/icon?v=1', external: true, source: { kind: 'npm', package: '@hostlet-plugins/github' }, state: 'started', version: '0.5.0', provides: [] },
+      { name: 'feishu', title: '飞书 / Lark', external: true, source: { kind: 'local-directory', path: '/tmp/feishu' }, state: 'started', version: '0.1.0', provides: [] },
+      { name: 'signals', title: '信号', icon: 'inbox', external: false, group: '主题页', state: 'started', provides: [] },
     ];
     const catalogPlugins = [
       { id: 'github', package: '@hostlet-plugins/github', name: 'GitHub 协作', description: 'Track PRs and issues' },
@@ -14375,8 +14375,8 @@ test('plugin topicViews inherit plugin default named and image icons when omitte
     try {
       hlPluginIndexApply(
         [
-          { name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] },
-          { name: 'beta', icon: '/api/plugins/beta/icon?v=1', state: 'started', needs: [], provides: [] },
+          { name: 'alpha', icon: 'terminal', state: 'started', provides: [] },
+          { name: 'beta', icon: '/api/plugins/beta/icon?v=1', state: 'started', provides: [] },
         ],
         {
           alpha: {
@@ -14409,8 +14409,8 @@ test('plugin topicViews inherit plugin default named and image icons when omitte
       // Updating the plugin icon URL refreshes inherited topicView icon even when fragment revision is unchanged.
       hlPluginIndexApply(
         [
-          { name: 'alpha', icon: 'terminal', state: 'started', needs: [], provides: [] },
-          { name: 'beta', icon: '/api/plugins/beta/icon?v=2', state: 'started', needs: [], provides: [] },
+          { name: 'alpha', icon: 'terminal', state: 'started', provides: [] },
+          { name: 'beta', icon: '/api/plugins/beta/icon?v=2', state: 'started', provides: [] },
         ],
         {
           alpha: {

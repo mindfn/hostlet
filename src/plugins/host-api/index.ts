@@ -64,14 +64,11 @@ export default function hostApiPlugin(home: Home): Plugin {
   title: '宿主接口',
   about: '成员查和改宿主本身的入口：host_apis 看有哪些接口，host_api_info 看一个接口的参数，host_invoke 调。接口和控制台用的是同一份声明。',
   group: '给成员的工具',
-  needs: ['entry', 'config', 'tools', 'cards', 'members', 'messages', 'models', 'a2a', 'instances', 'notices'],
   start(ctx) {
     const { sender } = ctx.get('members').register(ctx, { name: '审批', handle: 'approval', icon: 'shieldCheck', color: { primary: '#626f9c' } });
     const entry = ctx.get('entry');
-    const cards = ctx.get('cards');
     const members = ctx.get('members');
-    const tools = ctx.get('tools');
-    const tool = (decl: Tool) => ctx.effect(tools.register('hostlet', { ...decl, plugin: 'host-api' }));
+    const tool = (decl: Tool) => ctx.when('tools', (tools) => tools.register('hostlet', { ...decl, plugin: 'host-api' }));
 
     // Overrides in the host settings that do not take effect as written are said once, and again when they change.
     const notices = ctx.get('notices');
@@ -91,146 +88,150 @@ export default function hostApiPlugin(home: Home): Plugin {
     };
     const withdrawHint = '要发新卡取代自己之前还没答的卡时，先用 host_invoke 调 cards.withdraw 撤回旧卡。';
     const receipt = (id: string) => `已提请审批（消息 ${id}）。批准后宿主会自动执行。无论批准还是不批准，都会把审批卡结果交回给你。可以接着做别的。${withdrawHint}`;
-    const signer = signing(ctx, home, sender);
-    /** One approval card for one prepared step (`data` is kept on it as well); an equal card waiting to be signed instead. */
-    const sendApproval = (request: PreparedOp & { caller: Caller }, extra?: Record<string, unknown>): Message | { existing: string } => {
-      const { op, caller } = request;
-      const member = caller.member!;
-      const topicId = caller.topicId!;
-      const step = approvalStep(request);
-      const why = reason(caller);
-      const signed = signer.prepare(request);
-      if (signed && 'existing' in signed) return { existing: signed.existing! };
-      const { title, ...item } = approvalItem(request, caller, why);
-      const { fields } = item;
-      if (signed) fields.push({ label: '会签', value: signed.note });
-      const standing = request.standing;
-      const turnId = signed?.sign.turnId ?? signer.turnOf(topicId, member.id);
-      const message = cards.send({
-        topicId, from: sender,
-        card: {
-          kind: 'approval', title, by: member.id,
-          items: [item],
-          approve: '批准并执行', reject: '不批准',
-          ...(standing ? { remember: `以后都允许：${standing.label}` } : {}),
-          data: {
-            steps: [step],
-            ...(standing ? { standing: { ...(standing.key === undefined ? {} : { key: standing.key }), label: standing.label } } : {}),
-            ...(signed ? { sign: signed.sign } : {}),
-            ...(turnId ? { turnId } : {}),
-            ...extra,
+    ctx.when('cards', (cards) => {
+      const signer = signing(ctx, home, sender);
+      /** One approval card for one prepared step (`data` is kept on it as well); an equal card waiting to be signed instead. */
+      const sendApproval = (request: PreparedOp & { caller: Caller }, extra?: Record<string, unknown>): Message | { existing: string } => {
+        const { op, caller } = request;
+        const member = caller.member!;
+        const topicId = caller.topicId!;
+        const step = approvalStep(request);
+        const why = reason(caller);
+        const signed = signer.prepare(request);
+        if (signed && 'existing' in signed) return { existing: signed.existing! };
+        const { title, ...item } = approvalItem(request, caller, why);
+        const { fields } = item;
+        if (signed) fields.push({ label: '会签', value: signed.note });
+        const standing = request.standing;
+        const turnId = signed?.sign.turnId ?? signer.turnOf(topicId, member.id);
+        const message = cards.send({
+          topicId, from: sender,
+          card: {
+            kind: 'approval', title, by: member.id,
+            items: [item],
+            approve: '批准并执行', reject: '不批准',
+            ...(standing ? { remember: `以后都允许：${standing.label}` } : {}),
+            data: {
+              steps: [step],
+              ...(standing ? { standing: { ...(standing.key === undefined ? {} : { key: standing.key }), label: standing.label } } : {}),
+              ...(signed ? { sign: signed.sign } : {}),
+              ...(turnId ? { turnId } : {}),
+              ...extra,
+            },
+            ...(signed ? { quorum: signed.quorum, expiresAt: signed.expiresAt } : {}),
           },
-          ...(signed ? { quorum: signed.quorum, expiresAt: signed.expiresAt } : {}),
-        },
-        ...(caller.replyTo !== undefined ? { replyTo: caller.replyTo } : {}),
-        ...(signed?.inbox === false ? { inbox: false as const } : {}),
-      });
-      if (signed) signer.arm();
-      ctx.runtime.emit('approval.requested', {
-        card: message.id, topicId, op: op.name, args: step.args, by: member.id, ...(turnId ? { turnId } : {}),
-      });
-      return message;
-    };
-    ctx.effect(entry.approver((request) => {
-      const sent = sendApproval(request);
-      if ('existing' in sent) {
-        return `同一件事已经有一张待签卡（消息 ${sent.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
-      }
-      return receipt(sent.id);
-    }));
-    /** The owner hears what was answered on their words and by whom; what ran is on the card. */
-    const consentNotice = (message: Message, answer: CardAnswer, relayer: string) => {
-      const card = message.parts[0] as Card;
-      const plan = answer.approved && answer.picked?.[0] ? `的方案「${card.options?.find((one) => one.id === answer.picked![0])?.label ?? answer.picked[0]}」` : '';
-      notices.add({
-        key: `approval.consent:${message.id}`, from: sender, open: `chat-${message.topicId}/${message.id}`,
-        text: answer.approved ? `已按你的原话批准「${card.title}」${plan}（${relayer} 代办），执行结果见原卡。`
-          : `已按你的原话拒绝「${card.title}」（${relayer} 代办），未执行。`,
-      });
-    };
-    const selection = (card: Card, answer: CardAnswer) => {
-      const choice = answer.picked?.[0];
-      const steps = choice === undefined ? card.data!.steps as Step[] : (card.data!.options as Record<string, Step[]>)[choice]!;
-      return { steps, items: card.items!.filter((item) => item.option === choice) };
-    };
-    const approvedCaller = (message: Message, answer: CardAnswer, member: NonNullable<Caller['member']>, step: Step): Caller => ({
-      member, topicId: message.topicId, approved: answer.via === 'quorum' ? `card:${message.id}` : answer.by,
-      approvedTargets: step.targets, ...(step.grant === undefined ? {} : { grant: step.grant }),
-    });
-    const submission = (item: CardItem, inputs?: InputValues) =>
-      item.inputs?.length ? { fill: item.inputs, values: inputs?.[item.id] ?? {} } : undefined;
-    const completeApproval = async ({ message, card, answer }: Answered, inputs?: InputValues) => {
-      if (!answer.approved) return;
-      const { steps, items } = selection(card, answer);
-      if (!steps.length) return { ok: true, text: '未执行任何操作' };
-      const member = members.get(card.by!);
-      if (!member) return { ok: false, text: '提请的成员已经被移除' };
-      for (const [i, step] of steps.entries()) {
-        const { op, args } = step;
-        const item = items[i]!;
-        const { id } = item;
-        let result: CardResult;
-        try {
-          const caller = { ...approvedCaller(message, answer, member, step), approvalCard: message.id };
-          await entry.invoke(op, args, caller, submission(item, inputs));
-          result = { ok: true };
-        } catch (error) {
-          result = { ok: false, text: errorText(error) };
+          ...(caller.replyTo !== undefined ? { replyTo: caller.replyTo } : {}),
+          ...(signed?.inbox === false ? { inbox: false as const } : {}),
+        });
+        if (signed) signer.arm();
+        ctx.runtime.emit('approval.requested', {
+          card: message.id, topicId, op: op.name, args: step.args, by: member.id, ...(turnId ? { turnId } : {}),
+        });
+        return message;
+      };
+      ctx.effect(entry.approver((request) => {
+        const sent = sendApproval(request);
+        if ('existing' in sent) {
+          return `同一件事已经有一张待签卡（消息 ${sent.existing}），不另发。要换内容，先用 host_invoke 调 cards.withdraw 撤回它再提请。`;
         }
-        const outcome = !result.ok
-          ? (steps.length === 1 ? result : { ok: false, text: `第 ${i + 1} 步「${items[i]!.title ?? step.op}」失败：${result.text}` })
-          : i + 1 === steps.length ? { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` } : undefined;
-        if (result.ok && outcome && answer.remember && answer.by === OWNER_ID) {
-          // Only the key shown on the card and checked just now is kept: nothing is worked out again afterwards.
-          const standing = card.data!.standing as { key?: string; label: string } | undefined;
-          if (standing) {
-            // The step ran either way; failing to keep the permission is said next to its result, not instead of it.
-            try {
-              entry.remember({ op, ...(standing.key === undefined ? {} : { key: standing.key }), label: standing.label, card: message.id });
-              outcome.text = `${outcome.text}，以后${standing.label}不再需要批准（可在宿主设置的「审批例外」里撤回）`;
-            } catch (error) {
-              outcome.text = `${outcome.text}。以后都允许没有保存：${errorText(error)}，下次仍需批准`;
+        return receipt(sent.id);
+      }));
+      /** The owner hears what was answered on their words and by whom; what ran is on the card. */
+      const consentNotice = (message: Message, answer: CardAnswer, relayer: string) => {
+        const card = message.parts[0] as Card;
+        const plan = answer.approved && answer.picked?.[0] ? `的方案「${card.options?.find((one) => one.id === answer.picked![0])?.label ?? answer.picked[0]}」` : '';
+        notices.add({
+          key: `approval.consent:${message.id}`, from: sender, open: `chat-${message.topicId}/${message.id}`,
+          text: answer.approved ? `已按你的原话批准「${card.title}」${plan}（${relayer} 代办），执行结果见原卡。`
+            : `已按你的原话拒绝「${card.title}」（${relayer} 代办），未执行。`,
+        });
+      };
+      const selection = (card: Card, answer: CardAnswer) => {
+        const choice = answer.picked?.[0];
+        const steps = choice === undefined ? card.data!.steps as Step[] : (card.data!.options as Record<string, Step[]>)[choice]!;
+        return { steps, items: card.items!.filter((item) => item.option === choice) };
+      };
+      const approvedCaller = (message: Message, answer: CardAnswer, member: NonNullable<Caller['member']>, step: Step): Caller => ({
+        member, topicId: message.topicId, approved: answer.via === 'quorum' ? `card:${message.id}` : answer.by,
+        approvedTargets: step.targets, ...(step.grant === undefined ? {} : { grant: step.grant }),
+      });
+      const submission = (item: CardItem, inputs?: InputValues) =>
+        item.inputs?.length ? { fill: item.inputs, values: inputs?.[item.id] ?? {} } : undefined;
+      const completeApproval = async ({ message, card, answer }: Answered, inputs?: InputValues) => {
+        if (!answer.approved) return;
+        const { steps, items } = selection(card, answer);
+        if (!steps.length) return { ok: true, text: '未执行任何操作' };
+        const member = members.get(card.by!);
+        if (!member) return { ok: false, text: '提请的成员已经被移除' };
+        for (const [i, step] of steps.entries()) {
+          const { op, args } = step;
+          // This very operation may switch off the tool server. Retain its journal for the receipt.
+          const journal = ctx.when('tools');
+          const item = items[i]!;
+          const { id } = item;
+          let result: CardResult;
+          try {
+            const caller = { ...approvedCaller(message, answer, member, step), approvalCard: message.id };
+            await entry.invoke(op, args, caller, submission(item, inputs));
+            result = { ok: true };
+          } catch (error) {
+            result = { ok: false, text: errorText(error) };
+          }
+          const outcome = !result.ok
+            ? (steps.length === 1 ? result : { ok: false, text: `第 ${i + 1} 步「${items[i]!.title ?? step.op}」失败：${result.text}` })
+            : i + 1 === steps.length ? { ok: true, text: steps.length === 1 ? '已执行' : `已完成全部 ${steps.length} 步` } : undefined;
+          if (result.ok && outcome && answer.remember && answer.by === OWNER_ID) {
+            // Only the key shown on the card and checked just now is kept: nothing is worked out again afterwards.
+            const standing = card.data!.standing as { key?: string; label: string } | undefined;
+            if (standing) {
+              // The step ran either way; failing to keep the permission is said next to its result, not instead of it.
+              try {
+                entry.remember({ op, ...(standing.key === undefined ? {} : { key: standing.key }), label: standing.label, card: message.id });
+                outcome.text = `${outcome.text}，以后${standing.label}不再需要批准（可在宿主设置的「审批例外」里撤回）`;
+              } catch (error) {
+                outcome.text = `${outcome.text}。以后都允许没有保存：${errorText(error)}，下次仍需批准`;
+              }
             }
           }
+          const written = cards.report(message.id, { results: { [id]: result }, outcome });
+          if (outcome) signer.settled(written, outcome.ok ? outcome.text ?? '已执行' : `失败：${outcome.text}`);
+          if (!result.ok) break;
+          const how = answer.via === 'quorum'
+            ? `经 ${(answer.signs ?? []).filter((one) => one.approved).map((one) => members.get(one.by)?.name ?? one.by).join('、')} 会签`
+            : '经批准';
+          journal?.recordEvent('approval', `${member.name} 提请的 ${op} ${how}执行了（审批卡 ${message.id}）`);
         }
-        const written = cards.report(message.id, { results: { [id]: result }, outcome });
-        if (outcome) signer.settled(written, outcome.ok ? outcome.text ?? '已执行' : `失败：${outcome.text}`);
-        if (!result.ok) break;
-        const how = answer.via === 'quorum'
-          ? `经 ${(answer.signs ?? []).filter((one) => one.approved).map((one) => members.get(one.by)?.name ?? one.by).join('、')} 会签`
-          : '经批准';
-        tools.recordEvent('approval', `${member.name} 提请的 ${op} ${how}执行了（审批卡 ${message.id}）`);
-      }
-    };
-    ctx.on('card.answering', ({ message, answer, accept, acceptInputs, refuse }) => {
-      if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
-      // The owner's words relayed by a member answer like a click, except where named signers require an explicit card decision.
-      if (answer.via === 'consent') {
-        const card = message.parts[0] as Card;
-        const steps = answer.approved ? selection(card, answer).steps : [
-          ...(card.data?.steps as Step[] | undefined ?? []), ...Object.values(card.data?.options as Record<string, Step[]> | undefined ?? {}).flat()];
-        for (const step of steps) {
-          const op = entry.ops().ops.find((one) => one.name === step.op);
-          if (op?.signers) { refuse?.(`${op.name} 指定了签名人，不能凭原话作答，请机主在卡上处理`); return; }
-        }
-        consentNotice(message, answer, members.get(answer.relayedBy ?? '')?.name ?? answer.relayedBy ?? '成员');
-      }
-      if (acceptInputs) {
-        acceptInputs(ctx, (inputs) => {
+      };
+      ctx.on('card.answering', ({ message, answer, accept, acceptInputs, refuse }) => {
+        if (message.from.kind !== sender.kind || message.from.id !== sender.id) return;
+        // The owner's words relayed by a member answer like a click, except where named signers require an explicit card decision.
+        if (answer.via === 'consent') {
           const card = message.parts[0] as Card;
-          const member = members.get(card.by!);
-          if (!member?.enabled) throw new HttpError(409, '提请的成员已停用或移除');
-          const { steps, items } = selection(card, answer);
-          for (const [i, step] of steps.entries()) {
-            entry.prepare(step.op, step.args, approvedCaller(message, answer, member, step), submission(items[i]!, inputs));
+          const steps = answer.approved ? selection(card, answer).steps : [
+            ...(card.data?.steps as Step[] | undefined ?? []), ...Object.values(card.data?.options as Record<string, Step[]> | undefined ?? {}).flat()];
+          for (const step of steps) {
+            const op = entry.ops().ops.find((one) => one.name === step.op);
+            if (op?.signers) { refuse?.(`${op.name} 指定了签名人，不能凭原话作答，请机主在卡上处理`); return; }
           }
-          return (answered) => completeApproval(answered, inputs);
-        });
-        return;
-      }
-      const refused = answer.via === 'quorum' ? signer.refusal(message, answer) : undefined;
-      if (refused && refuse) refuse(refused);
-      else accept(completeApproval);
+          consentNotice(message, answer, members.get(answer.relayedBy ?? '')?.name ?? answer.relayedBy ?? '成员');
+        }
+        if (acceptInputs) {
+          acceptInputs(ctx, (inputs) => {
+            const card = message.parts[0] as Card;
+            const member = members.get(card.by!);
+            if (!member?.enabled) throw new HttpError(409, '提请的成员已停用或移除');
+            const { steps, items } = selection(card, answer);
+            for (const [i, step] of steps.entries()) {
+              entry.prepare(step.op, step.args, approvedCaller(message, answer, member, step), submission(items[i]!, inputs));
+            }
+            return (answered) => completeApproval(answered, inputs);
+          });
+          return;
+        }
+        const refused = answer.via === 'quorum' ? signer.refusal(message, answer) : undefined;
+        if (refused && refuse) refuse(refused);
+        else accept(completeApproval);
+      });
     });
 
     /** What a member can call, by group, in the order declared. */
@@ -314,6 +315,8 @@ export default function hostApiPlugin(home: Home): Plugin {
             return { id, label, detail, open: steps.length ? open : undefined };
           });
           if (!items.length) throw new ArgsError('至少一个选项需要有操作');
+          const cards = ctx.when('cards');
+          if (!cards) throw new ArgsError('请先启用卡片插件');
           const message = cards.send({
             topicId: caller.topicId, from: sender,
             card: { kind: 'approval', title, by: caller.member.id, body, options: offered, items, data: { options: stepsByOption } },

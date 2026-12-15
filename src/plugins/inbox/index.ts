@@ -31,7 +31,6 @@ const inboxPlugin: Plugin = {
   title: '收件箱',
   about: '汇集等待机主阅读的消息。成员整理主题树时，提醒中带有改动及撤销编号。',
   group: '沟通',
-  needs: ['topics', 'members', 'notices', 'i18n', 'a2a', 'messages', 'entry', 'push'],
   start(ctx) {
     const topics = ctx.get('topics');
     const members = ctx.get('members');
@@ -111,7 +110,7 @@ const inboxPlugin: Plugin = {
       run: () => {
         const a2a = ctx.get('a2a');
         // A pending card stays in the channel until it is answered; its receipt is not an unread message.
-        const waitingCards = new Set(ctx.runtime.has('cards') ? ctx.get('cards').pending().map((message) => message.id) : []);
+        const waitingCards = new Set(ctx.when('cards')?.pending().map((message) => message.id) ?? []);
         const byTopic = new Map<string, string[]>();
         for (const { topicId, messageId } of inboxFor(ctx.runtime, OWNER_ID)) {
           if (waitingCards.has(messageId)) continue;

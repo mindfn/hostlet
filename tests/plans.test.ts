@@ -922,7 +922,7 @@ test('a dispatch acknowledgment does not hand the plan back, and a new work turn
 test('an in-place retry can name a reviewer in the original reply', async (ctx) => {
   let attempts = 0;
   const t = await testHost(undefined, [{
-    name: 'plans-retry-fixture', needs: ['instances'],
+    name: 'plans-retry-fixture',
     start(plugin) {
       plugin.effect(plugin.get('instances').registerAdapter('plans-retry-fixture', {
         ...echoAdapter,
@@ -1268,7 +1268,7 @@ test('a held cross-topic handoff follows its existing wait and records the real 
   const realNow = Date.now.bind(Date), resetAt = realNow() + 86_400_000;
   let used = 93;
   const t = await testHost(undefined, [{
-    name: 'test-review-quota', needs: ['instances'], start(ctx) {
+    name: 'test-review-quota', start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('review-quota', {
         ...echoAdapter, quota: async () => [{ label: 'week', usedPercent: used, resetsAt: resetAt }],
       }));
@@ -2269,7 +2269,7 @@ test('auto-start holds only at the quota threshold, ignores measured pace, and s
     'over without reset': { windows: [{ label: '7d', usedPercent: 92 }] },
   };
   const t = await testHost(undefined, [{
-    name: 'adapter-threshold-fixture', needs: ['instances'],
+    name: 'adapter-threshold-fixture',
     start(plugin) {
       plugin.effect(plugin.get('instances').registerAdapter('threshold', {
         ...echoAdapter, command: 'threshold',

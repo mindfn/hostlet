@@ -105,7 +105,6 @@ export const echoAdapterPlugin: Plugin = {
   about: '不调用模型的成员，原样回话，用来试用和测试。',
   group: '客户端',
   caution: '关掉后，用它的成员正在跑的回合会跑完再结束实例，空闲实例立即结束；这些成员也收不到新消息了。',
-  needs: ['instances'],
   start(ctx) {
     ctx.effect(ctx.get('instances').registerAdapter('echo', echoAdapter));
   },

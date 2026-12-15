@@ -4791,12 +4791,12 @@ function hlExtItems() {
       p.source?.kind === 'npm' ? tc('hl.ext.srcNpm', p.source.package) : p.source ? tc('hl.ext.srcArchive', p.source.filename) : '';
     const overrideNote = p.overrides === 'builtin' ? tc('hl.ext.overrideBuiltin') : '';
     return { key: 'p:' + p.name, name: p.name, package: p.source?.kind === 'npm' ? p.source.package : '', icon: p.icon || '', category: p.group || (p.external ? tc('hl.ext.grpExternal') : ''), group: p.external ? tc('hl.ext.grpExternal') : p.group || tc('hl.ext.grpOther'), title: p.title || p.name, sub: p.about || (p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''), on: p.state !== 'stopped', foundation: p.foundation, canToggle: !p.foundation, switchLabel: tc('hl.common.enabled'),
-      tone: p.state === 'failed' ? 'danger' : p.state === 'waiting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'waiting' ? tc('hl.ext.stWaiting', p.waitingFor.join(sep)) : p.state === 'stopped' ? tc('hl.ext.stStopped') : '',
+      tone: p.state === 'failed' ? 'danger' : p.state === 'starting' ? 'warn' : '', state: p.state === 'failed' ? tc('hl.ext.stFailed') : p.state === 'starting' ? tc('hl.ext.stStarting') : p.state === 'stopped' ? tc('hl.ext.stStopped') : '',
       external: p.external, canUpdate: p.source?.kind === 'local-directory', canCheckUpdate: p.source?.kind === 'npm',
       canReload: p.external && p.state === 'started',
       overrideNote: overrideNote, removeLabel: tc(overrideNote ? 'hl.ext.restoreBuiltin' : 'hl.common.uninstall'),
       hasConfig: p.hasConfig, updatedAt: p.updatedAt, installInfo: [overrideNote, p.version && tc('hl.ext.version', p.version), source].filter(Boolean).join(' · '),
-      about: p.about || '', error: p.state === 'failed' ? p.error : '', note: [p.name, p.needs.length ? tc('hl.ext.needs', p.needs.join(sep)) : '', p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''].filter(Boolean).join(' · '),
+      about: p.about || '', error: p.state === 'failed' ? p.error : '', note: [p.name, p.provides.length ? tc('hl.ext.provides', p.provides.join(sep)) : ''].filter(Boolean).join(' · '),
       parts: !on.length ? [] : [{ title: tc('hl.ext.secHooks'), rows: on.map(function (h) { const x = h.by.find(function (y) { return y.plugin === p.name; }); return { key: h.name, title: h.title, sub: (x.title || tc('hl.common.noDesc')) + (x.when ? ' — ' + x.when : '') }; }) }] };
   });
 }

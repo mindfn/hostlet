@@ -275,12 +275,13 @@ function settledTimestamp(row: ReviewRecord): number {
 }
 
 export async function extractReviewObservations(ctx: Ctx, since: number): Promise<Observation[]> {
-  if (!ctx.runtime.has('review')) return [];
-  const review = ctx.get('review');
+  const review = ctx.when('review');
+  if (!review) return [];
   const topics = ctx.get('topics');
   const members = ctx.get('members');
   const messages = ctx.get('messages');
-  const models = ctx.get('models');
+  const models = ctx.when('models');
+  if (!models) return [];
   const a2a = ctx.get('a2a');
   const entry = ctx.get('entry');
 
@@ -288,7 +289,7 @@ export async function extractReviewObservations(ctx: Ctx, since: number): Promis
   if (!records.length) return [];
 
   const plansById = new Map<string, PlanViewLike>();
-  if (ctx.runtime.has('plans')) {
+  if (ctx.when('plans')) {
     const allPlans = await entry.invoke('plans.list', { closed: true }) as PlanViewLike[];
     if (Array.isArray(allPlans)) {
       for (const plan of allPlans) plansById.set(plan.id, plan);
@@ -625,7 +626,7 @@ export function createReviewSource(opts: { checkOnly?: boolean } = {}): SourceMo
   return {
     id: 'review',
     kind: 'judgment',
-    available: (ctx) => ctx.runtime.has('review'),
+    available: (ctx) => !!ctx.when('review'),
     start(ctx, _record, replace) {
       let active = true;
       let queued = false;
@@ -633,7 +634,7 @@ export function createReviewSource(opts: { checkOnly?: boolean } = {}): SourceMo
       let rerun = false;
 
       const sync = async () => {
-        if (!active || !ctx.runtime.has('review')) return;
+        if (!active || !ctx.when('review')) return;
         if (running) {
           rerun = true;
           return;
@@ -642,7 +643,7 @@ export function createReviewSource(opts: { checkOnly?: boolean } = {}): SourceMo
         try {
           do {
             rerun = false;
-            if (!active || !ctx.runtime.has('review')) break;
+            if (!active || !ctx.when('review')) break;
             const list = await extractReviewObservations(ctx, 0);
             if (!active) break;
             replace('review', list);
@@ -655,7 +656,7 @@ export function createReviewSource(opts: { checkOnly?: boolean } = {}): SourceMo
       };
 
       const scheduleSync = () => {
-        if (!active || !ctx.runtime.has('review') || queued) return;
+        if (!active || !ctx.when('review') || queued) return;
         queued = true;
         queueMicrotask(() => {
           queued = false;
@@ -670,18 +671,10 @@ export function createReviewSource(opts: { checkOnly?: boolean } = {}): SourceMo
       ctx.on('review.merged', () => scheduleSync());
       ctx.on('review.revoked', () => scheduleSync());
       // Follow the review service rather than a plugin name: resync when it appears or its provider restarts.
-      let provider = ctx.runtime.has('review') ? ctx.get('review') : undefined;
-      ctx.on('plugin.changed', () => {
-        const next = ctx.runtime.has('review') ? ctx.get('review') : undefined;
-        if (next && next !== provider) scheduleSync();
-        provider = next;
-      });
-
-      // Sync once on startup/reload so reviews settled while disabled or reloading are picked up without manual rebuild.
-      if (!opts.checkOnly) {
+      if (!opts.checkOnly) ctx.when('review', () => ctx.when('models', () => {
         if (ctx.runtime.ready) scheduleSync();
         else ctx.hook('host.ready', () => { scheduleSync(); });
-      }
+      }));
 
       return () => { active = false; };
     },

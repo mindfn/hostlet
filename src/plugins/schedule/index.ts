@@ -132,7 +132,6 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
     about: '到点调用宿主操作。人在「日程」页定任务，成员也能给自己约叫醒。',
     group: '给成员的工具',
     icon: 'clock',
-    needs: ['tools', 'members', 'topics', 'messages', 'a2a', 'entry', 'push', 'notices'],
     start(ctx) {
       const members = ctx.get('members');
       const { sender } = members.register(ctx, { name: '日程', handle: 'schedule', icon: 'clock', color: { primary: '#b58242' } });
@@ -620,7 +619,7 @@ export function schedulePlugin(home: Home, ext: ExternalPluginContext): Plugin {
         },
       }));
 
-      ctx.effect(ctx.get('tools').register('hostlet', {
+      ctx.when('tools', (tools) => tools.register('hostlet', {
         name: 'wake_later',
         plugin: 'schedule',
         description: '过一段时间后叫醒你自己：到时间平台会在当前主题里发消息给你。用于“过会儿再来看结果”。replyTo 决定放在哪个楼，省略时按默认（落主线，楼内发起时挂来源楼胶囊）。',

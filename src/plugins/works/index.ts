@@ -64,7 +64,6 @@ export default function worksPlugin(home: Home): Plugin {
     title: '文件与产物',
     about: '浏览主题文件和引用目录，管理文件、链接、结论和代码提交，并查看原件与操作记录。',
     group: '主题页',
-    needs: ['topics', 'members', 'entry', 'push', 'i18n', 'a2a', 'messages'],
     start(ctx) {
       const topics = ctx.get('topics');
       const messages = ctx.get('messages');
@@ -625,7 +624,7 @@ export default function worksPlugin(home: Home): Plugin {
       /** What sits at a topic's root and belongs to someone: the host's records and what plugins declare. */
       const records = async () => new Set([...coreRecords, ...(await ctx.runtime.serial('topic.records', {})).flat()]);
       const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
-        (ctx.runtime.has('background') && !!ctx.get('background').running(topicId).length);
+        (!!ctx.when('background')?.running(topicId).length);
       ctx.provide('storage.topicResources', {
         async candidates(topicIds) {
           const mounted = mountedRoots(), kept = await records();

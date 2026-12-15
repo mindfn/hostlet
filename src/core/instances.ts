@@ -349,7 +349,6 @@ type FingerprintRow = {
 export const instancesPlugin = (home: Home): Plugin => ({
   name: 'instances',
   core: true,
-  needs: ['store', 'config', 'members', 'topics', 'push', 'entry'],
   start(ctx) {
     const { db } = ctx.get('store');
     const config = configOwnership(ctx.get('config'));

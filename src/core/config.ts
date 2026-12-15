@@ -170,7 +170,6 @@ export function configPlugin(home: Home): Plugin {
   return {
     name: 'config',
     core: true,
-    needs: ['entry'],
     start(ctx) {
       const groups = new Map<string, GroupState>();
       const lastWrite = new Map<string, string>();

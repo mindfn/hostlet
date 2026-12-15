@@ -60,7 +60,7 @@ function sessionClient() {
     },
   };
   const plugin: Plugin = {
-    name: 'adapter-participant-test', needs: ['instances'],
+    name: 'adapter-participant-test',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('participant-test', adapter)); },
   };
   return {
@@ -431,7 +431,6 @@ test('preparing turns align with session counts across sessionId and withoutSess
   const gate = new Promise<void>((resolve) => { paused = resolve; });
   const blocker: Plugin = {
     name: 'pause-turn-init-test',
-    needs: ['a2a'],
     start(ctx) {
       ctx.hook('turn.init', async () => {
         if (!holdNext) return '';

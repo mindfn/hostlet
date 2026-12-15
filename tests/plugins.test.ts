@@ -36,24 +36,26 @@ declare module '../src/runtime/runtime.ts' {
   }
 }
 
-test('runtime: needs decide the order; unloading undoes registrations and parks dependents until the service returns', async () => {
+test('runtime: when binds while the service is live without stopping consumers', async () => {
   const runtime = new Runtime();
   const seen: string[] = [];
   const greeter = (word: string): Plugin => ({ name: 'greeter', start: (ctx) => ctx.provide('greeter', { hello: () => word }) });
   const user: Plugin = {
     name: 'user',
-    needs: ['greeter'],
     start(ctx) {
-      seen.push(`start:${ctx.get('greeter').hello()}`);
-      ctx.on('ping', ({ n }) => seen.push(`ping:${n}`));
-      ctx.effect(() => void seen.push('undone'));
+      ctx.when('greeter', (greeter) => {
+        seen.push(`start:${greeter.hello()}`);
+        ctx.on('ping', ({ n }) => seen.push(`ping:${n}`));
+        return () => void seen.push('undone');
+      });
     },
   };
   await runtime.load(user);
-  assert.equal(runtime.list()[0]!.state, 'waiting');
+  assert.equal(runtime.list()[0]!.state, 'started');
   await runtime.load(greeter('hi'));
   runtime.emit('ping', { n: 1 });
   await runtime.unload('greeter');
+  assert.equal(runtime.list()[0]!.state, 'started');
   runtime.emit('ping', { n: 2 });
   assert.equal(runtime.has('greeter'), false);
   await runtime.load(greeter('hey'));
@@ -180,10 +182,10 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
   let starts = 0;
   try {
     await runtime.load({
-      name: pk, needs: ['console', 'entry'],
+      name: pk,
       start(ctx) {
         starts++;
-        ctx.effect(ctx.get('console').register(ctx.name, {
+        ctx.when('console', (console) => console.register(ctx.name, {
           topicViews: [{ id: 'demo.list', title: 'Demo', places: ['main'] }],
           views: { 'demo.list': { title: 'Demo', blocks: [{ type: 'text', text: `start ${starts}` }] } },
           rows: { 'demo.row': { title: '@title' } },
@@ -226,20 +228,20 @@ test('the console publishes PDL indexes and lazy subtrees for the lifetime of a 
   }
 });
 
-test('the restart console fragment is published only while the restart plugin runs', async () => {
+test('the restart console fragment is published only while ops runs', async () => {
   const t = await testHost();
   const { url, runtime } = t.host;
   const index = async () => (await (await fetch(url + '/api/console/pdl')).json()) as Record<string, { inserts?: { id: string }[] }>;
-  assert.deepEqual((await index()).restart?.inserts?.map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
+  assert.deepEqual((await index()).ops?.inserts?.slice(-2).map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
   assert.equal((await fetch(url + '/api/host/restart')).status, 200);
 
-  await runtime.disable('restart');
-  assert.equal((await index()).restart, undefined);
-  assert.equal((await fetch(url + '/api/console/pdl/restart')).status, 404);
+  await runtime.disable('ops');
+  assert.equal((await index()).ops, undefined);
+  assert.equal((await fetch(url + '/api/console/pdl/ops')).status, 404);
   assert.equal((await fetch(url + '/api/host/restart')).status, 404);
 
-  await runtime.enable('restart');
-  assert.deepEqual((await index()).restart?.inserts?.map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
+  await runtime.enable('ops');
+  assert.deepEqual((await index()).ops?.inserts?.slice(-2).map((insert) => insert.id), ['composer-waiting', 'delivery-notice']);
   assert.equal((await fetch(url + '/api/host/restart')).status, 200);
   await t.close();
 });
@@ -260,7 +262,7 @@ test('a package declares its console views independently of the console plugin',
   mkdirSync(dir);
   writeFileSync(join(dir, 'pdl.json'), pdl('first'));
   writeFileSync(join(dir, 'view.mjs'), view);
-  writeFileSync(join(source, 'index.mjs'), `export default { name: '${id}', needs: ['entry'], start(ctx) {
+  writeFileSync(join(source, 'index.mjs'), `export default { name: '${id}', start(ctx) {
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${id}/live', () => ({ live: true })));
   } };`);
   await runtime.disable('console');
@@ -314,7 +316,7 @@ test('the last registration of an adapter takes over, and unloading it restores 
   assert.ok(builtin);
   const stopped: string[] = [];
   const replacement = (name: string, words: string): Plugin => ({
-    name, needs: ['instances'],
+    name,
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('echo', {
         ...builtin, title: words,
@@ -434,7 +436,7 @@ test('a dispatch in the window of an adapter reload waits for it and is answered
   const t = await testHost();
   const { runtime } = t.host;
   const provider: Plugin = {
-    name: 'gated-provider', needs: ['instances'],
+    name: 'gated-provider',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('gated', echoAdapter)); },
   };
   const gate = gatedReload(runtime, provider);
@@ -463,7 +465,7 @@ test('a dispatch that looked up the adapter before the reload still waits for it
   const t = await testHost();
   const { runtime } = t.host;
   const provider: Plugin = {
-    name: 'prepared-provider', needs: ['instances'],
+    name: 'prepared-provider',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('prepared', echoAdapter)); },
   };
   const gate = gatedReload(runtime, provider);
@@ -510,7 +512,7 @@ test('a turn waiting out a reload applies the new registration\'s session policy
   const t = await testHost();
   const { runtime } = t.host;
   const provider: Plugin = {
-    name: 'policy-provider', needs: ['instances'],
+    name: 'policy-provider',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('policy', echoAdapter)); },
   };
   const gate = gatedReload(runtime, provider);
@@ -554,7 +556,7 @@ test('a registration withdrawn while it judged a change does not end the session
   const t = await testHost();
   const { runtime } = t.host;
   const provider: Plugin = {
-    name: 'polarity-provider', needs: ['instances'],
+    name: 'polarity-provider',
     start(ctx) {
       ctx.effect(ctx.get('instances').registerAdapter('polarity', { ...echoAdapter, applies: { ...echoAdapter.applies, model: 'new-session' } }));
     },
@@ -615,7 +617,7 @@ test('a delivery withdrawn while waiting out a reload does not open an instance 
   const t = await testHost();
   const { runtime } = t.host;
   const provider: Plugin = {
-    name: 'withdrawn-provider', needs: ['instances'],
+    name: 'withdrawn-provider',
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('withdrawn', echoAdapter)); },
   };
   const gate = gatedReload(runtime, provider);
@@ -668,7 +670,7 @@ for (const completes of [true, false]) {
     const t = await testHost();
     let stopped = 0;
     const provider = (name: string, adapter: Adapter): Plugin => ({
-      name, needs: ['instances'],
+      name,
       start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('sync-end', adapter)); },
     });
     await t.host.runtime.load(provider('sync-end-old', {
@@ -719,7 +721,7 @@ for (const completes of [true, false]) {
 test('a draining instance keeps the append capability of the registration it started with', async () => {
   const t = await testHost();
   const provider = (name: string, adapter: Adapter): Plugin => ({
-    name, needs: ['instances'],
+    name,
     start(ctx) { ctx.effect(ctx.get('instances').registerAdapter('capped', adapter)); },
   });
   await t.host.runtime.load(provider('capped-append', echoAdapter));
@@ -751,7 +753,7 @@ test('the host loads an installed plugin at start', async () => {
   const home = testDirectory('installed-plugin-');
   mkdirSync(join(home, 'plugins', 'hello'), { recursive: true });
   writeFileSync(join(home, 'plugins', 'hello', 'index.js'),
-    "export default { name: 'hello', needs: ['entry'], start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/hello', () => ({ hello: 'world' }))); } };\n");
+    "export default { name: 'hello', start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/hello', () => ({ hello: 'world' }))); } };\n");
   writeFileSync(join(home, 'plugins.json'), JSON.stringify({
     installed: [{ id: 'hello', version: null, source: { kind: 'local-archive', filename: 'hello.tgz' }, installedAt: 1, updatedAt: 1 }],
   }));
@@ -866,7 +868,7 @@ configuration:
     target: []
     actions: [{ id: start, label: Other, render: button, action: { method: host.plugin_config_set } }]
 `;
-  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({ name: ext.id, needs: ['entry'], start(ctx) {
+  writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({ name: ext.id, start(ctx) {
     const entry = ctx.get('entry'), ready = ext.secrets.get('token') === 'fixture-secret';
     ctx.effect(entry.group('step_fixture', 'Fixture'));
     const op = (name, run) => ctx.effect(entry.op({ name: 'step_fixture.' + name, about: name, http: ['POST', '/api/plugins/' + ext.id + '/' + name], run }));
@@ -947,7 +949,7 @@ configuration:
       - { id: move, label: Move, render: button, action: { method: config_args.move } }
 `);
   writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
-    name: ext.id, needs: ['entry'], start(ctx) {
+    name: ext.id, start(ctx) {
       const entry = ctx.get('entry');
       const topicId = { type: 'string', description: 'Topic' };
       const register = (name, properties, required = []) => ctx.effect(entry.op({
@@ -995,7 +997,7 @@ configuration:
 test('an installed manifest-free plugin rereads its entry when switched back on; a bare directory stays invisible', async () => {
   const source = testDirectory('hello-source-');
   const write = (dir: string, word: string) => writeFileSync(join(dir, 'index.js'),
-    `export default (home, { id }) => ({ name: 'hello', needs: ['entry'], start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/hello', () => ({ hello: '${word}', id }))); } });\n`);
+    `export default (home, { id }) => ({ name: 'hello', start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/hello', () => ({ hello: '${word}', id }))); } });\n`);
   write(source, 'world');
   const t = await testHost();
   const installed = join(t.home, 'plugins', 'hello');
@@ -1020,7 +1022,7 @@ test('an installed manifest-free plugin rereads its entry when switched back on;
   assert.ok(t.host.runtime.get('tools').servers().find((s) => s.server === 'hostlet')!.tools.some((x) => x.name === 'job_start'));
 
   mkdirSync(join(t.home, 'plugins', 'later'));
-  writeFileSync(join(t.home, 'plugins', 'later', 'index.js'), "export default { name: 'later', needs: ['entry'], start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/later', () => ({ added: 'while running' }))); } };\n");
+  writeFileSync(join(t.home, 'plugins', 'later', 'index.js'), "export default { name: 'later', start(ctx) { ctx.effect(ctx.get('entry').route('GET', '/api/later', () => ({ added: 'while running' }))); } };\n");
   assert.equal((await fetch(`${t.host.url}/api/later`)).status, 404);
   assert.equal((await fetch(`${t.host.url}/api/plugins/scan`, { method: 'POST' })).status, 404);
   await t.close(true);
@@ -1153,7 +1155,7 @@ configuration:
 `;
   const code = (revision: number) => `import assert from 'node:assert/strict';
   import { isNativeFileName } from 'hostlet/sdk';
-  export default (home, ext) => ({ name: '${id}', needs: ['entry', 'topics'], start(ctx) {
+  export default (home, ext) => ({ name: '${id}', start(ctx) {
     assert.equal(isNativeFileName('override-fixture'), true);
     const topic = ext.topic();
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${id}/override-fixture', () => ({
@@ -1303,10 +1305,10 @@ runtime: { entrypoint: src/index.mjs }
 `;
 const PLUGIN_CODE = `import { version } from './version.mjs';
 export default function (home, ext) {
-  return { name: 'fixture', needs: ['entry', 'tools'], start(ctx) {
+  return { name: 'fixture', start(ctx) {
     const settings = ext.config.all(), configured = !!ext.secrets.get('token');
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/fixture/state', () => ({ id: ext.id, dir: ext.dir, version, settings, configured })));
-    ctx.effect(ctx.get('tools').register('fixture', { name: 'fixture_read', description: 'A fixture tool', input: { type: 'object' }, run: () => ({ version }) }));
+    ctx.when('tools', (tools) => tools.register('fixture', { name: 'fixture_read', description: 'A fixture tool', input: { type: 'object' }, run: () => ({ version }) }));
     ctx.on('config.changed', ({ scope }) => { if (scope === 'plugin:fixture') ext.reload(); });
   } };
 }`;
@@ -1476,7 +1478,7 @@ topic:
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
-  name: 'topicfix', needs: ['entry', 'topics'], start(ctx) {
+  name: 'topicfix', start(ctx) {
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/topicfix/topic', () => ext.topic()));
   }
 });
@@ -1565,7 +1567,7 @@ test('the public topics service ignores ownership fields passed by an external p
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(source, 'index.mjs'), `export default () => ({
-  name: 'ownershipprobe', needs: ['topics'], start(ctx) {
+  name: 'ownershipprobe', start(ctx) {
     const topics = ctx.get('topics');
     const topic = topics.create({ title: 'public service probe', plugin: 'ownershipprobe', system: true });
     topics.update(topic.id, { plugin: 'ownershipprobe', system: true });
@@ -1591,7 +1593,7 @@ topic: { title: Readonly Hub, summary: Owned by the fixture. }
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
-  name: 'ownerreturn', needs: ['entry', 'topics'], start(ctx) {
+  name: 'ownerreturn', start(ctx) {
     const topics = ctx.get('topics');
     const boundId = ext.topic().id;
     const plainId = topics.create({ title: 'unowned readonly probe' }).id;
@@ -1654,7 +1656,7 @@ topic: { title: Retry Hub, summary: Owned by the fixture. }
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
-  name: 'trashretry', needs: ['entry'], start(ctx) {
+  name: 'trashretry', start(ctx) {
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/trashretry/topic', () => ext.topic()));
   }
 });
@@ -1692,7 +1694,7 @@ topic:
 runtime: { entrypoint: index.mjs }
 `);
     writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
-  name: '${id}', needs: ['entry', 'topics'], start(ctx) {
+  name: '${id}', start(ctx) {
     ctx.effect(ctx.get('entry').route('GET', '/api/plugins/${id}/topic', () => ext.topic()));
   }
 });
@@ -1822,7 +1824,7 @@ topic:
 runtime: { entrypoint: index.mjs }
 `);
   writeFileSync(join(source, 'index.mjs'), `export default (_home, ext) => ({
-  name: 'topicfix', needs: ['entry', 'topics'], version: '${version}', start(ctx) { ext.topic(); }
+  name: 'topicfix', version: '${version}', start(ctx) { ext.topic(); }
 });
 `);
   return source;
@@ -2248,9 +2250,6 @@ test('config owns only declared settings; plugin and module documents persist in
   assert.equal('writeDoc' in configObj, false);
 
   const info = (name: string) => t.host.runtime.list().find((p) => p.name === name)!;
-  assert.equal(info('keys').needs.includes('config'), false);
-  assert.equal(info('mcp').needs.includes('config'), false);
-  assert.equal(info('notices').needs.includes('config'), false);
 
   const changedScopes: string[] = [];
   t.host.runtime._listen('config.changed', (event) => {
@@ -2292,7 +2291,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
   try {
     const configRes = (await (await fetch(`${t.host.url}/api/config`)).json()) as { groups: { scope: string; fields: { key: string }[] }[] };
     const coreKeys = new Set([
-      'plugins.disabled', 'plugins.registries',
+      'plugins.disabled', 'plugins.registries', 'plugins.startTimeoutMs',
       'a2a.inputBudget', 'a2a.maxDepth', 'a2a.defaultMember', 'chat.floorFoldAt', 'chat.floorTail',
       'a2a.autoAllow', 'instances.keepAlive', 'instances.idleMinutes', 'instances.max',
       'topics.maxDepth', 'topics.trashKeepDays', 'topics.summaryMaxChars', 'topics.locateFollow',
@@ -2329,12 +2328,11 @@ test('core settings and installed plugin settings keep separate scopes and valid
       body: JSON.stringify({ scope: 'settings', updates: { 'a2a.maxDepth': 0 } }),
     })).status, 200);
 
-    const migrated = ['restart', 'schedule', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
-    const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean; needs: string[] }[];
+    const migrated = ['ops', 'schedule', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
+    const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean }[];
     for (const id of migrated) {
       const info = allPlugins.find((p) => p.name === id)!;
       assert.equal(info.hasConfig, true, `${id} has configuration visible to the user`);
-      assert.equal(info.needs.includes('config'), false, `${id} no longer depends on core config`);
       const detail = (await (await fetch(`${t.host.url}/api/config?scope=plugin:${id}`)).json()) as { groups: { fields: { key: string }[] }[] };
       assert.ok((detail.groups[0]?.fields.length ?? 0) > 0, `${id} config projection includes fields`);
     }
@@ -2345,9 +2343,9 @@ test('core settings and installed plugin settings keep separate scopes and valid
       });
     assert.equal((await postConfig('handoff', { autoAt: '0.5' })).status, 400, 'handoff thresholds belong to members');
     assert.equal((await postConfig('works', { keep: '5' })).status, 400);
-    assert.equal((await postConfig('restart', { waitMinutes: '-2' })).status, 400);
-    assert.equal((await postConfig('restart', { waitMinutes: '5' })).status, 200);
-    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'plugins', 'restart', 'settings.json'), 'utf8')), { waitMinutes: 5 });
+    assert.equal((await postConfig('ops', { waitMinutes: '-2' })).status, 400);
+    assert.equal((await postConfig('ops', { waitMinutes: '5' })).status, 200);
+    assert.deepEqual(JSON.parse(readFileSync(join(t.home, 'plugins', 'ops', 'settings.json'), 'utf8')), { waitMinutes: 5 });
   } finally {
     await t.close();
   }
@@ -2362,7 +2360,6 @@ test('push.forward automatically withdraws when its plugin is disabled and resum
   const push = runtime.get('push');
   await runtime.load({
     name: 'forward-fixture',
-    needs: ['push'],
     start(pluginCtx) {
       pluginCtx.effect(pluginCtx.get('push').forward('ping'));
     },
@@ -2657,7 +2654,6 @@ test('plugin icons unify manifest, topicViews, member avatars, and HTTP icon ser
   writeFileSync(join(imgSrc, 'plugin.yaml'), 'pluginId: img-icon\nname: Image Icon Plugin\nicon: icon.svg\n');
   writeFileSync(join(imgSrc, 'index.mjs'), `export default {
     name: 'img-icon',
-    needs: ['members'],
     start(ctx) {
       ctx.get('members').register(ctx, { name: 'Inherited Member', handle: 'img-inherited' });
       ctx.get('members').register(ctx, { namespace: 'custom', name: 'Override Member', handle: 'img-override', icon: 'bell' });
@@ -2747,7 +2743,6 @@ function makeCapabilityPackage(
 export default function (_home, ext) {
   return {
     name: ${JSON.stringify(id)},
-    needs: ['entry'],
     start(ctx) {
       ctx.hook('skills.dirs', () => join(ext.dir, 'skills'));
       ctx.effect(ctx.get('entry').op({
