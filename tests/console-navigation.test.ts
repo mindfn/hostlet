@@ -17340,3 +17340,106 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
   wnav.run("_vp.width = 852; window.innerHeight = 393; _vp.height = 393; _vpL.resize.forEach(fn => fn());");
   assert.equal(wnav.run("_cssProps.has('--safe-bottom')"), false);
 });
+
+test('hlPluginToggle confirms 409 capability group conflict/fallback and restores switch on cancel or 400', async () => {
+  const nav = consoleNav(true);
+  nav.run(`
+    HLP.plugins = [
+      { name: 'fake-mem-a', title: 'Fake Mem A', state: 'started', core: false, foundation: false },
+      { name: 'fake-mem-b', title: 'Fake Mem B', state: 'stopped', core: false, foundation: false },
+    ];
+    globalThis._calls = [];
+    globalThis._toasts = [];
+    toast = (msg) => { globalThis._toasts.push(msg); };
+    hlFetch = (method, path, body) => {
+      globalThis._calls.push({ method, path, body });
+      if (path === '/api/plugins/fake-mem-b/switch' && !body.confirm) {
+        return Promise.reject(Object.assign(new Error('启用「Fake Mem B」将同时停用「记忆引擎」当前的「Fake Mem A」，确认后继续。'), { status: 409 }));
+      }
+      if (path === '/api/plugins/fake-mem-a/switch' && !body.confirm) {
+        return Promise.reject(Object.assign(new Error('「Fake Mem A」是能力组「记忆引擎」当前唯一可用的实现，不能停用'), { status: 400 }));
+      }
+      return Promise.resolve([]);
+    };
+  `);
+
+  // 1. Enable B hits 409 -> switch reverts to false, dialog opens with server text and Continue button.
+  nav.run(`
+    globalThis._el = { checked: 'true', setAttribute(k, v) { if (k === 'aria-checked') this.checked = v; } };
+    A.hlPluginToggle({ name: 'fake-mem-b' }, globalThis._el);
+  `);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(nav.run('globalThis._el.checked'), 'false');
+  assert.equal(nav.run('S.dialog?.title'), '启用「Fake Mem B」？');
+  assert.match(String(nav.run('S.dialog?.text')), /Fake Mem A/);
+  assert.equal(nav.run('S.dialog?.ok'), '继续');
+  assert.equal(nav.run('globalThis._calls.length'), 1);
+
+  // Confirming sends confirm: true.
+  nav.run('S.dialog.on();');
+  await new Promise((r) => setTimeout(r, 10));
+  const calls = JSON.parse(nav.run('JSON.stringify(globalThis._calls)') as string) as { path: string; body: { action: string; confirm?: boolean } }[];
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1]?.body, { action: 'enable', confirm: true });
+
+  // 2. Disabling sole unique implementation hits 400 -> switch reverts to true and shows error toast (no confirm dialog).
+  nav.run(`
+    S.dialog = null;
+    globalThis._el2 = { checked: 'false', setAttribute(k, v) { if (k === 'aria-checked') this.checked = v; } };
+    A.hlPluginToggle({ name: 'fake-mem-a' }, globalThis._el2);
+  `);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(nav.run('globalThis._el2.checked'), 'true');
+  assert.equal(nav.run('S.dialog'), null);
+  assert.match(String(nav.run('globalThis._toasts[0]')), /唯一可用的实现/);
+
+  // 3. Caution dialog hands off to 409 replacement dialog via dialogSubmit(), and stale plan retry replaces dialog on 409.
+  nav.run(`
+    HLP.plugins = [
+      { name: 'fake-mem-caution', title: 'Fake Caution', state: 'started', core: false, foundation: false, caution: '停用前请确认' },
+    ];
+    globalThis._calls2 = [];
+    let attempt = 0;
+    hlFetch = (method, path, body) => {
+      globalThis._calls2.push({ method, path, body });
+      if (!body.confirm) {
+        return Promise.reject(Object.assign(new Error('停用「Fake Caution」后，会改为启用「Fake B」，确认后继续。'), { status: 409, data: { plan: 'sp_plan_b' } }));
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        return Promise.reject(Object.assign(new Error('Fake B 启动失败'), { status: 400 }));
+      }
+      if (body.plan === 'sp_plan_b') {
+        return Promise.reject(Object.assign(new Error('停用「Fake Caution」后，会改为启用「Fake C」，确认后继续。'), { status: 409, data: { plan: 'sp_plan_c' } }));
+      }
+      return Promise.resolve([]);
+    };
+    A.hlPluginToggle({ name: 'fake-mem-caution' }, { setAttribute() {} });
+  `);
+  assert.match(String(nav.run('S.dialog?.text')), /停用前请确认/);
+  await nav.run('dialogSubmit()');
+  // Caution dialog handed off cleanly to the 409 dialog naming Fake B (not cleared!).
+  assert.match(String(nav.run('S.dialog?.text')), /Fake B/);
+  assert.equal(nav.run('S.dialog?.ok'), '继续');
+
+  // First continue fails (400) -> keeps dialog open with error.
+  await nav.run('dialogSubmit()');
+  assert.match(String(nav.run('S.dialog?.text')), /Fake B/);
+  assert.match(String(nav.run('S.dialog?.error')), /Fake B 启动失败/);
+
+  // Clicking continue again sends stale sp_plan_b -> 409 replaces dialog with Fake C.
+  await nav.run('dialogSubmit()');
+  assert.match(String(nav.run('S.dialog?.text')), /Fake C/);
+  assert.ok(!nav.run('S.dialog?.error'));
+
+  // Confirming Fake C sends sp_plan_c -> succeeds and closes dialog.
+  await nav.run('dialogSubmit()');
+  assert.equal(nav.run('S.dialog'), null);
+  const calls2 = JSON.parse(nav.run('JSON.stringify(globalThis._calls2)') as string) as { body: { action: string; confirm?: boolean; plan?: string } }[];
+  assert.deepEqual(calls2.map((c) => c.body), [
+    { action: 'disable' },
+    { action: 'disable', confirm: true, plan: 'sp_plan_b' },
+    { action: 'disable', confirm: true, plan: 'sp_plan_b' },
+    { action: 'disable', confirm: true, plan: 'sp_plan_c' },
+  ]);
+});

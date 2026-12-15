@@ -102,8 +102,8 @@ function controlledSessions() {
   const plugin: Plugin = {
     name: 'adapter-continuity-controlled', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('continuity-controlled', controlled));
-      ctx.effect(ctx.get('instances').registerAdapter('continuity-other', other));
+      ctx.implement('adapter', { name: 'continuity-controlled', adapter: controlled });
+      ctx.implement('adapter', { name: 'continuity-other', adapter: other });
     },
   };
   return {

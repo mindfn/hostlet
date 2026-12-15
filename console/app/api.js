@@ -74,7 +74,7 @@ function hlRequest(method, path, request) {
           }
           const msg = data.i18n && typeof tcText === 'function' ? tcText(data.i18n, data.error || res.statusText) : (data.error || res.statusText);
           hlReport('request', method + ' ' + path + ' → ' + res.status + ' ' + (data.error || res.statusText));
-          throw Object.assign(new Error(msg), { status: res.status, i18n: data.i18n });
+          throw Object.assign(new Error(msg), { status: res.status, i18n: data.i18n, data: data });
         });
       },
         function (e) { if (!request.signal?.aborted) hlReport('request', method + ' ' + path + ' → ' + tc('hl.common.networkFail', (e && e.message) || e)); throw e; });

@@ -52,13 +52,13 @@ export default function acpAdapterPlugin(home: Home, ext: ExternalPluginContext)
       const clients = (ext.config.get('clients') as AcpClient[] | undefined) ?? [];
       const memberAdapters = ctx.get('members').list().map((member) => member.adapter);
       const genericId = resolveGenericAcpId(home, ext.id, clients, memberAdapters);
-      ctx.effect(ctx.get('instances').registerAdapter(genericId, acpAdapter(sdk, { ...GENERIC_ACP_BASE, id: genericId })));
+      ctx.implement('adapter', { name: genericId, adapter: acpAdapter(sdk, { ...GENERIC_ACP_BASE, id: genericId }) });
       for (const client of clients) {
         if (client.id === genericId) {
           sdk.log(ext.id, `Custom client "${client.id}" uses the ID of an existing generic ACP member. Choose another client ID to register it.`);
           continue;
         }
-        ctx.effect(ctx.get('instances').registerAdapter(client.id, acpAdapter(sdk, { ...client, args: client.args ?? [] })));
+        ctx.implement('adapter', { name: client.id, adapter: acpAdapter(sdk, { ...client, args: client.args ?? [] }) });
       }
       ctx.on('config.changed', ({ scope }) => { if (scope === 'plugin:adapter-acp') ext.reload(); });
     },

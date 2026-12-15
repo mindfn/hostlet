@@ -10,6 +10,7 @@ import type {
 } from '../config-schema.ts';
 import { array, check, object } from '../ops.ts';
 import type { Schema } from '../ops.ts';
+import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../../sdk/capability-groups.ts';
 import { errorText } from '../util.ts';
 
 export interface PluginPackage {
@@ -68,7 +69,7 @@ const pluginTopicView = object({
 }, ['main']);
 const manifestSchema: Schema = { ...object({
   pluginId: str, version: str, name: str, icon: str, console: str,
-  foundation: bool, topicSwitch,
+  foundation: bool, implements: array(str), topicSwitch,
   description: localizedTextSchema, title: localizedTextSchema,
   steps: array(localizedStep),
   configuration: array(configField), configurationVariants: variants,
@@ -189,7 +190,10 @@ export function pluginEntry(dir: string, entrypoint: string, field = 'runtime.en
   return path;
 }
 
-export function readPluginPackage(dir: string): PluginPackage {
+export function readPluginPackage(
+  dir: string,
+  groups: Readonly<Record<string, CapabilityGroup>> = CAPABILITY_GROUPS,
+): PluginPackage {
   const file = resolve(dir, 'plugin.yaml');
   let manifest: PluginManifest | undefined;
   let fragment: ConsoleFragment | undefined;
@@ -200,6 +204,15 @@ export function readPluginPackage(dir: string): PluginPackage {
       if (problem) throw new Error(problem);
       manifest = raw as PluginManifest;
       if (!PLUGIN_ID.test(manifest.pluginId)) throw new Error('pluginId 需要使用小写字母、数字、点、下划线或连字符');
+      if (manifest.implements !== undefined) {
+        const seen = new Set<string>();
+        for (const groupId of manifest.implements) {
+          const group = capabilityGroup(groupId, groups);
+          if (!group) throw new Error(`implements 引用了未声明的能力组：${groupId}`);
+          if (seen.has(groupId)) throw new Error(`implements 重复声明了能力组：${groupId}`);
+          seen.add(groupId);
+        }
+      }
       if (manifest.topicSwitch && typeof manifest.topicSwitch === 'object') {
         const labels = manifest.topicSwitch.labels;
         if (labels && (labels.length < 2 || labels.length > 3 || labels.some((label) => !label.trim() || label.trim() !== label))) {

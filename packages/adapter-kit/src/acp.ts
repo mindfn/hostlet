@@ -914,7 +914,7 @@ export function acpClientPlugin(host: AcpHost, client: AcpClient, about: string)
     caution: ACP_CAUTION,
     needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter(client.id, acpAdapter(host, client)));
+      ctx.implement('adapter', { name: client.id, adapter: acpAdapter(host, client) });
     },
   };
 }
