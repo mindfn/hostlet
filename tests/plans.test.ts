@@ -2343,24 +2343,44 @@ test('console acceptance hashes static files without git and decouples passes fr
   assert.equal(unmet(passed, { host: 'h', commit: 'aaa', plugins: { console: consoleVersion(first, '99887766') } }).length, 1);
 });
 
-test('a built-in plans host watches the console assets only while an open plan has a console target', async (ctx) => {
+test('a built-in plans host watches the console assets only while a saved open plan has a console target', async (ctx) => {
+  // Count the console folder's watcher directly: how many handles a recursive watch uses differs by platform.
+  const fs = (await import('node:fs')).default;
+  const { syncBuiltinESMExports } = await import('node:module');
+  const consoleDir = realpathSync(join(import.meta.dirname, '..', 'console'));
+  let open = 0;
+  const original = fs.watch;
+  ctx.mock.method(fs, 'watch', (...args: Parameters<typeof fs.watch>) => {
+    const watcher = original(...args);
+    if (realpathSync(String(args[0])) !== consoleDir) return watcher;
+    open++;
+    const close = watcher.close.bind(watcher);
+    watcher.close = () => { open--; close(); };
+    return watcher;
+  });
+  syncBuiltinESMExports();
+  ctx.after(() => { ctx.mock.restoreAll(); syncBuiltinESMExports(); });
   const t = await testHost();
   ctx.after(() => t.close());
   t.a2a.hold(true);
   const entry = t.host.runtime.get('entry');
-  const watchers = () => process.getActiveResourcesInfo().filter((kind) => kind === 'FSEventWrap').length;
-  const idle = watchers();
   const book = t.topics.create({ title: 'Console watch' });
+  const target = (plugin: string) => [{ entry: 'Console', action: 'Refresh', result: 'Ready', by: 'self', target: { host: entry.url, plugin } }];
+  assert.equal(open, 0, 'an empty host does not watch the console folder');
+  // A write that fails validation saves nothing and leaves nothing watching.
+  const invalid = await api(t, 'POST', `/api/topics/${book.id}/plans`, { title: 'Blank result', doc: summaryDoc(book), acceptance: [{ ...target('console')[0], result: ' ' }] });
+  assert.equal(invalid.status, 400);
+  assert.equal(kept(t, book.id).length, 0);
+  assert.equal(open, 0, 'a rejected first target starts no watcher');
   // The target is saved trimmed, and is recognized the same way when it arrives.
-  const acceptance = [{ entry: 'Console', action: 'Refresh', result: 'Ready', by: 'self', target: { host: entry.url, plugin: ' console ' } }];
-  const created = await api(t, 'POST', `/api/topics/${book.id}/plans`, { title: 'Spaced target', doc: summaryDoc(book), acceptance });
+  const created = await api(t, 'POST', `/api/topics/${book.id}/plans`, { title: 'Spaced target', doc: summaryDoc(book), acceptance: target(' console ') });
   assert.equal(created.status, 200, created.body.error);
   assert.equal(created.body.acceptance[0].target.plugin, 'console');
   const checked = await api(t, 'PATCH', `/api/plans/${created.body.id}`, { check: { id: created.body.acceptance[0].id, state: 'passed' } });
   assert.match(checked.body.acceptance[0].checked.plugin, /^console@/);
-  assert.equal(watchers(), idle + 1, 'an open console target is watched');
+  assert.equal(open, 1, 'a saved open console target is watched');
   assert.equal((await api(t, 'PATCH', `/api/plans/${created.body.id}`, { acceptance: null })).status, 200);
-  assert.equal(watchers(), idle, 'removing the last open target stops watching at once');
+  assert.equal(open, 0, 'removing the last open target stops watching at once');
 });
 
 test('a plans install without the console folder beside it reads the served console version over HTTP for its first target', async (ctx) => {

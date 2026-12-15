@@ -376,12 +376,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         ctx.runtime.onError('plans running versions', error);
       }
     };
+    let consoleSnapshot: string | undefined;
+    const unwatchedConsoleVersion = () => {
+      if (consoleSnapshot === undefined) {
+        consoleSnapshot = readLocalConsoleVersion() ?? '';
+        queueMicrotask(() => { consoleSnapshot = undefined; });
+      }
+      return consoleSnapshot || undefined;
+    };
     const hasConsoleTarget = (items?: readonly { target?: { plugin?: string } }[]) =>
       !!items?.some((item) => item.target?.plugin?.trim() === CONSOLE_PLUGIN);   // the same trim as the saved target
     /** Read the served console version now. `force` when the caller is about to add a console target the ledger does not hold yet. */
     const syncConsoleVersion = (force = false): boolean => {
       if (!consoleStarted || (!force && !consoleNeeded())) return false;
-      ensureConsoleWatcher();
+      // The watcher follows saved targets (see plans.changed): a write that fails validation leaves nothing running.
+      if (consoleNeeded()) ensureConsoleWatcher();
       const live = readLocalConsoleVersion();
       if (!live || live === running.plugins[CONSOLE_PLUGIN]) return false;
       running.plugins[CONSOLE_PLUGIN] = live;
@@ -845,13 +854,12 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const { waiting, acceptance, description, ...savedBase } = plan;
       const exposedTrail = summary ? compactTrail(plan.trail, plan.state) : plan.trail;
       const exposeAcceptance = acceptance && (!summary || OPEN.includes(plan.state));
-      // A closed plan's console item is judged on the served version too, read once when such a plan is first shown.
-      if (exposeAcceptance && consoleStarted && !running.plugins[CONSOLE_PLUGIN] && hasConsoleTarget(acceptance)) {
-        const live = readLocalConsoleVersion();
-        if (live) {
-          running.plugins[CONSOLE_PLUGIN] = live;
-          ensureConsoleWatcher();
-        }
+      // A closed plan's console item is judged on the served version too. Without an open target nothing watches the
+      // assets, so the version is read for this read (one listing shares one reading).
+      if (exposeAcceptance && consoleStarted && localConsoleAssets && !consoleNeeded() && hasConsoleTarget(acceptance)) {
+        const live = unwatchedConsoleVersion();
+        if (live) running.plugins[CONSOLE_PLUGIN] = live;
+        else delete running.plugins[CONSOLE_PLUGIN];
       }
       const visibleEvidence = (value: string) => {
         // Text and external links inherit their check's audience. Hostlet references also require access to the original.
@@ -1063,10 +1071,13 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       stopConsoleWatcher();
     });
     ctx.on('plans.changed', ({ topicIds }) => {
-      // The last open console target is gone: stop watching now rather than at the next plugin change.
+      // The watcher lives exactly as long as a saved open console target: start it with the first, stop it with the last.
       if (consoleWatcher && !consoleNeeded()) {
         stopConsoleWatcher();
         delete running.plugins[CONSOLE_PLUGIN];
+      } else if (!consoleWatcher && consoleStarted && localConsoleAssets && consoleNeeded()) {
+        ensureConsoleWatcher();
+        void refreshConsoleAssetsAsync();
       }
       queueAcceptanceCards(topicIds);
     });
