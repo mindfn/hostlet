@@ -377,7 +377,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       }
     };
     const hasConsoleTarget = (items?: readonly { target?: { plugin?: string } }[]) =>
-      !!items?.some((item) => item.target?.plugin === CONSOLE_PLUGIN);
+      !!items?.some((item) => item.target?.plugin?.trim() === CONSOLE_PLUGIN);   // the same trim as the saved target
     /** Read the served console version now. `force` when the caller is about to add a console target the ledger does not hold yet. */
     const syncConsoleVersion = (force = false): boolean => {
       if (!consoleStarted || (!force && !consoleNeeded())) return false;
@@ -1062,7 +1062,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       cardsStopped = true;
       stopConsoleWatcher();
     });
-    ctx.on('plans.changed', ({ topicIds }) => queueAcceptanceCards(topicIds));
+    ctx.on('plans.changed', ({ topicIds }) => {
+      // The last open console target is gone: stop watching now rather than at the next plugin change.
+      if (consoleWatcher && !consoleNeeded()) {
+        stopConsoleWatcher();
+        delete running.plugins[CONSOLE_PLUGIN];
+      }
+      queueAcceptanceCards(topicIds);
+    });
     ctx.on('topic.updated', ({ topic, tree, trashChanged }) => {
       if (!tree?.archiveDelta && !trashChanged?.length) return;
       const changed = trashChanged ?? [topic.id];

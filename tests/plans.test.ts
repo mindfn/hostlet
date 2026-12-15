@@ -2343,6 +2343,26 @@ test('console acceptance hashes static files without git and decouples passes fr
   assert.equal(unmet(passed, { host: 'h', commit: 'aaa', plugins: { console: consoleVersion(first, '99887766') } }).length, 1);
 });
 
+test('a built-in plans host watches the console assets only while an open plan has a console target', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const entry = t.host.runtime.get('entry');
+  const watchers = () => process.getActiveResourcesInfo().filter((kind) => kind === 'FSEventWrap').length;
+  const idle = watchers();
+  const book = t.topics.create({ title: 'Console watch' });
+  // The target is saved trimmed, and is recognized the same way when it arrives.
+  const acceptance = [{ entry: 'Console', action: 'Refresh', result: 'Ready', by: 'self', target: { host: entry.url, plugin: ' console ' } }];
+  const created = await api(t, 'POST', `/api/topics/${book.id}/plans`, { title: 'Spaced target', doc: summaryDoc(book), acceptance });
+  assert.equal(created.status, 200, created.body.error);
+  assert.equal(created.body.acceptance[0].target.plugin, 'console');
+  const checked = await api(t, 'PATCH', `/api/plans/${created.body.id}`, { check: { id: created.body.acceptance[0].id, state: 'passed' } });
+  assert.match(checked.body.acceptance[0].checked.plugin, /^console@/);
+  assert.equal(watchers(), idle + 1, 'an open console target is watched');
+  assert.equal((await api(t, 'PATCH', `/api/plans/${created.body.id}`, { acceptance: null })).status, 200);
+  assert.equal(watchers(), idle, 'removing the last open target stops watching at once');
+});
+
 test('a plans install without the console folder beside it reads the served console version over HTTP for its first target', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
