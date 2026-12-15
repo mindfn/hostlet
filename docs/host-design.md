@@ -97,7 +97,7 @@ SDK 通过 `CAPABILITY_GROUPS` 声明全部 5 个能力组及其基数：`adapte
 - `fts-tree` 是独立内置插件（`src/plugins/fts-tree`，`implements: [memory]`，不可卸载、可覆盖升级），提供零模型关键词与结构多跳检索及 `memory_fts_tree.inspect`。它只接收精确行和原文检索两个回调，与公共语料实现解耦；树的段落预算（`PASSAGE_BUDGET = 512`）与公共原文扫描窗口（`EXACT_WINDOW = 512`）各自独立。它使用本地 SQLite 索引（`<home>/data/fts-tree/index/`），词法召回按三级渐进放宽（全部词 AND → 强词 AND + 弱词 OR → 全部词 OR）执行，并在宽搜判定前检查分词短语与稀有词（以最稀有词为准，有可入预算的稀有词不降级），保留排序前熔断。两种模式都按标题、主题元数据、摘要和正文做加权 BM25，文件命中保留 Markdown 小节和行号。结构多跳沿显式边和同句共现实体各扩展一跳，再用 TF-IDF 对候选做多样性排序。混合检索另用同一索引按强词做有界的笔记补召回：仅保留全部命中、或至少 4 个词且只缺 1 个并命中强词的活跃非归档笔记，最多两篇按覆盖率和 BM25 归一合并；消息按查询截止时间（`until` 与当前时刻较早者）以 14 天半衰期平滑降权，归档或退役笔记在混合结果中降权，显式类型、作者、主题与时间条件不变。随包附带 `fts-tree` Skill。Pollux (@pollux) / Pinion (@pinion)
 - 外部插件 `hostlet-plugins/memory-atlas` 同样声明 `implements: [memory]`，将索引保存在 `<home>/data/memory-atlas/index/`，自有事实、模型与运行环境保存在 `<home>/data/memory-atlas/`（无模型时退化为 BM25 + 实体图谱）。存量 `plugins/memory/engines/*` 与 `plugins/memory/settings.json` 通过一次性脚本 `scripts/migrate-memory-pluginize.mjs` 搬迁，运行时不读旧路径。Wasat (@wasat) / Pollux (@pollux)
 - 每个记忆插件自带完整的 `#memory` 页面与 `ws.memory` 主题工作台视图，使用通用 `seg` 组织（概览/状态、找一找、笔记，加各插件专属分段：`fts-tree` 提供「索引诊断」，`memory-atlas` 提供「人物画像 / 实体与别名 / 事件时间线 / 知识图谱」）；控制台在同 `id` 工作台视图跨插件交接时保持已打开的面板标签页不关闭。Pollux (@pollux)
-- `memory.rebuild` 默认重建当前活动记忆插件的索引；指定 `engineId` 且与当前活动引擎不同时返回 409。Pollux (@pollux)
+- `memory.rebuild` 重建当前活动记忆插件的索引。Pollux (@pollux)
 
 ### 3.3 定时任务插件
 
