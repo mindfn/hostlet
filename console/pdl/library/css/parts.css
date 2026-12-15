@@ -284,8 +284,8 @@ form.search { margin: 0; }
 .float-head > .ws-dhead > .ws-acts { flex: none; }
 /* from workspace.css */ .ws-dhead > .grow { flex: 1; min-width: calc(45 * var(--unit)); display: flex; flex-direction: column; gap: var(--sp-xs); }
 /* from workspace.css */ .ws-fold-h .ic { color: var(--fg-muted); flex-shrink: 0; }
-/* from workspace.css */ 
-.ws-fold-s { min-width: 0; overflow: clip; white-space: nowrap; text-overflow: ellipsis; }   /* 标题后面的一行补充（当前值），长了省略 */
+/* from workspace.css */
+.ws-fold-s { flex: 1 1 0; max-width: max-content; min-width: 0; overflow: clip; white-space: nowrap; text-overflow: ellipsis; }   /* 标题后面的一行补充（当前值），按需占余宽、长了省略，不挤标题 */
 /* from workspace.css */ .ws-fold-h .grow { flex: 1; }
 /* from workspace.css */ .ws-prog.warn i { background: var(--warn); }
 /* from workspace.css */ .ws-prog.danger i { background: var(--danger); }
