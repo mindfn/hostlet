@@ -195,7 +195,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
         ctx.on('plugin.changed', (change: Events['plugin.changed']) => change.kind === 'updated' && change.name);
         ctx.on('skills.changed', (change: Events['skills.changed']) => change.kind === 'selected' && change.place);
         ctx.on('mcp.changed', (change: Events['mcp.changed']) => change.kind === 'overridden' && change.on);
-        void memory.search('SDK fixture');
+        void ctx.when('memory')?.search('SDK fixture');
       },
     };
     const http = createClient({ url: 'http://127.0.0.1:4170' });
