@@ -1014,9 +1014,9 @@ export const messagesPlugin: Plugin = {
       return labels;
     });
     ctx.effect(entry.op({
-      name: 'messages.search', workload: 'local', about: '在指定范围（当前主题、主题线索或全部）的可见历史里查找，按作者或实际收件人筛选。',
+      name: 'messages.search', workload: 'local', about: '在指定范围（当前主题、当前主题及子主题或全部）的可见历史里查找，按作者或实际收件人筛选。',
       input: object({
-        topicId, scope: { type: 'string', enum: ['topic', 'lineage', 'all'], description: 'topic：当前主题；lineage：当前主题及父主题；all：全部主题。' }, q: stringValue, author: memberKey, toMe: booleanValue,
+        topicId, scope: { type: 'string', enum: ['topic', 'subtree', 'all'], description: 'topic：当前主题；subtree：当前主题及各级子主题；all：全部主题。' }, q: stringValue, author: memberKey, toMe: booleanValue,
         beforeAt: { type: 'integer' }, beforeId: stringValue, limit: { type: 'integer' },
       }),
       http: ['GET', '/api/messages/search'],

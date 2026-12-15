@@ -1,5 +1,6 @@
 /* 通用标签搜索：输入框 + 可叠加、可删除的条件标签。使用方给 key、placeholder 和 types；
-   范围（当前主题 / 当前主题与父主题 / 全部主题）是自带的，默认带「当前主题」，删掉就是全部。
+   范围（默认 当前主题 / 当前主题与父主题 / 全部主题，使用方可用 scopes 换成别的组合，如带「当前主题及子主题」）是自带的，
+   默认带「当前主题」，删掉就是全部。
    条件类型可以 multiple（同类型可多选）或 date（今天 / 昨天 / 近 7 天 / 近 30 天，再加自选日期）。
    分层条件给 picker 视图模型（接收 q、parent、values），可另外给根层 shortcuts。
    状态按 key 记在 S.labelSearch 里，使用方用 labelSearchValue(key) 读 q 和条件，不各写一套搜索框。 */
@@ -10,8 +11,10 @@ let labelSearchPicker = null;
 const LABEL_SEARCH_SCOPE = [
   { id: 'topic', label: 'labelSearch.current' },
   { id: 'lineage', label: 'labelSearch.parents' },
+  { id: 'subtree', label: 'labelSearch.subtree' },
   { id: 'all', label: 'labelSearch.all' }
 ];
+const LABEL_SEARCH_SCOPES = ['topic', 'lineage', 'all'];
 function labelSearchState(key, defaultScope) {
   return S.labelSearch[key] || (S.labelSearch[key] = { q: '', type: '', parent: '',
     conds: defaultScope === false ? [] : [{ type: 'scope', id: defaultScope || 'topic' }] });
@@ -28,7 +31,7 @@ function labelSearchScopeLabel(id) {
 function labelSearchTypes(p) {
   const types = (p.types || []).slice();
   if (p.scope !== false) types.unshift({ id: 'scope', label: tc('labelSearch.scope'), icon: 'layers',
-    values: LABEL_SEARCH_SCOPE.map(function (x) { return { id: x.id, label: tc(x.label) }; }) });
+    values: (p.scopes || LABEL_SEARCH_SCOPES).map(function (id) { return { id: id, label: labelSearchScopeLabel(id) }; }) });
   return types;
 }
 function labelSearchYmd(date) {
@@ -184,7 +187,7 @@ PDL_COMPONENTS.labelSearch = function (p, sc, root) {
   const key = P(p.key) || 'search', inputId = P(p.inputId) || 'label-search-' + key;
   const scope = P(p.scope);
   const st = labelSearchState(key, scope === false ? false : P(p.defaultScope)); st.key = key; st.change = P(p.change) || '';
-  const types = labelSearchTypes({ types: P(p.types), scope: scope });
+  const types = labelSearchTypes({ types: P(p.types), scope: scope, scopes: P(p.scopes) });
   st.menu = types.length ? function () { return labelSearchMenu(st, types); } : null;
   const placeholder = P(p.placeholder) || tc('labelSearch.placeholder');
   const enter = P(p.enter) ? ' data-on-enter="' + h(P(p.enter)) + '"' : '';

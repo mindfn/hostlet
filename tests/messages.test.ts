@@ -1501,27 +1501,29 @@ test('message tools, prompt references, plans and memory hide the body and attac
   await t.close();
 });
 
-test('conversation search can include the topic and its ancestors', async (ctx) => {
+test('conversation search can include the topic and its subtopics', async (ctx) => {
   const t = await testHost();
   ctx.after(() => t.close());
   const existing = t.topics.list().map(({ id }) => id);
   const parent = t.topics.create({ title: 'Parent' });
   const child = t.topics.create({ title: 'Child', parentId: parent.id });
+  const grandchild = t.topics.create({ title: 'Grandchild', parentId: child.id });
   const other = t.topics.create({ title: 'Other' });
   t.messages.publish({ topicId: parent.id, from: owner, content: 'ancestor needle' });
   t.messages.publish({ topicId: child.id, from: owner, content: 'child needle' });
+  t.messages.publish({ topicId: grandchild.id, from: owner, content: 'grandchild needle' });
   t.messages.publish({ topicId: other.id, from: owner, content: 'other needle' });
   const find = (params: Record<string, string>) =>
     json<Awaited<ReturnType<Messages['search']>>>(t, '/api/messages/search?' + new URLSearchParams({ q: 'needle', ...params }));
   const own = await find({ topicId: child.id });
   assert.deepEqual(new Set(own.hits.map((hit) => hit.topicId)), new Set([child.id]));
-  const chain = await find({ topicId: child.id, scope: 'lineage' });
-  assert.deepEqual(new Set(chain.hits.map((hit) => hit.topicId)), new Set([parent.id, child.id]));
+  const below = await find({ topicId: child.id, scope: 'subtree' });
+  assert.deepEqual(new Set(below.hits.map((hit) => hit.topicId)), new Set([child.id, grandchild.id]));
   const all = await find({});
-  assert.deepEqual(new Set(all.hits.map((hit) => hit.topicId)), new Set([parent.id, child.id, other.id]));
+  assert.deepEqual(new Set(all.hits.map((hit) => hit.topicId)), new Set([parent.id, child.id, grandchild.id, other.id]));
   assert.deepEqual(t.topics.scopeIds(child.id, 'topic'), [child.id]);
   assert.deepEqual(new Set(t.topics.scopeIds(child.id, 'lineage')), new Set([parent.id, child.id]));
-  assert.deepEqual(new Set(t.topics.scopeIds(child.id, 'all')), new Set([...existing, parent.id, child.id, other.id]));
+  assert.deepEqual(new Set(t.topics.scopeIds(child.id, 'all')), new Set([...existing, parent.id, child.id, grandchild.id, other.id]));
 });
 
 test('closeReply advances createdAt to publish time and search indexes relay parts', async (ctx) => {

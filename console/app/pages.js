@@ -1801,7 +1801,7 @@ function hlChatFindKey() {
   if (!q && !id) return '';
   const query = new URLSearchParams();
   if (scope === 'topic') query.set('topicId', HL.topic.id);
-  else if (scope === 'lineage') { query.set('topicId', HL.topic.id); query.set('scope', 'lineage'); }
+  else if (scope === 'subtree') { query.set('topicId', HL.topic.id); query.set('scope', 'subtree'); }
   if (q) query.set('q', q);
   if (id === HL_CHAT_TO_ME) query.set('toMe', 'true');
   else if (id) query.set('author', id);
@@ -1869,7 +1869,8 @@ function hlChatFindModel() {
   const ordered = byId.size === history.length ? history : Array.from(byId.values()).sort(function (a, b) {
     return b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
   });
-  const hits = ordered.filter(function (hit) { return !HL_DELETED.has(hit.id) && hlTopic(hit.topicId); });
+  /* Hits from subtopics or other topics may not be in the navigation cache yet; hlTopicRef fetches them and repaints. */
+  const hits = ordered.filter(function (hit) { return !HL_DELETED.has(hit.id) && hlTopicRef(hit.topicId); });
   return { hits: hits, loading: !job || job.loading, more: job?.more, failed: job?.failed };
 }
 function hlLiveMessage(turn) {
@@ -1980,7 +1981,7 @@ VM.hlSearch = function () {
     };
   });
   return { searchBar: {
-    labelSearch: { key: 'chat', inputId: 'hl-chat-search', placeholder: tc('hl.chat.searchMsgPh'),
+    labelSearch: { key: 'chat', inputId: 'hl-chat-search', placeholder: tc('hl.chat.searchMsgPh'), scopes: ['topic', 'subtree', 'all'],
       types: [{ id: 'member', label: tc('hl.chat.addMember'), icon: 'users', values: members }] },
     scope: scope, results: results && { ...results, hits: hits },
     labels: { results: tc('hl.chat.findResults'), loading: tc('hl.common.loadingShort'), empty: tc('hl.chat.findEmpty'),

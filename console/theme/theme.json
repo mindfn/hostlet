@@ -567,6 +567,7 @@
    "labelSearch": {
     "current": "当前主题",
     "parents": "当前主题与父主题",
+    "subtree": "当前主题及子主题",
     "all": "全部主题",
     "scope": "范围",
     "back": "返回条件类型",
@@ -2126,6 +2127,7 @@
    "labelSearch": {
     "current": "Current topic",
     "parents": "Current topic and parents",
+    "subtree": "Current topic and subtopics",
     "all": "All topics",
     "scope": "Scope",
     "back": "Back to condition types",
