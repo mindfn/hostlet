@@ -211,12 +211,25 @@ function replayTrace(text: string): ReplayedTrace | undefined {
   return records ? { parts, compact } : undefined;
 }
 
-/** Read and replay one turn's trace on demand; returns undefined when absent, corrupt, or malformed. */
+/** A trace written before journals were appended: one `{turnId, parts}` snapshot in `<name>.json`. Read as is, never rewritten. */
+function readSnapshot(target: string, turnId: string): Part[] | undefined {
+  const parsed = JSON.parse(readFileSync(target.replace(/\.jsonl$/, '.json'), 'utf8')) as { turnId?: unknown; parts?: unknown };
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.parts) || !parsed.parts.every(isValidPart)) return undefined;
+  if (parsed.turnId !== undefined && parsed.turnId !== turnId) return undefined;
+  return parsed.parts;
+}
+
+/** Read and replay one turn's trace on demand, falling back to its snapshot; returns undefined when absent, corrupt, or malformed. */
 export function readTurnTrace(topicDir: string, turnId: string): Part[] | undefined {
   const target = traceFilePath(topicDir, turnId);
   if (!target) return undefined;
   try {
-    return replayTrace(readFileSync(target, 'utf8'))?.parts;
+    try {
+      return replayTrace(readFileSync(target, 'utf8'))?.parts;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return readSnapshot(target, turnId);
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
     log('a2a', `failed to read turn trace ${turnId}: ${errorText(error)}`);
