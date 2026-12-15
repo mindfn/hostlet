@@ -1,7 +1,8 @@
 import { execFile, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { statSync } from 'node:fs';
-import { join } from 'node:path';
+import { constants, statSync } from 'node:fs';
+import { access, stat } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -140,9 +141,7 @@ function envValue(env: NodeJS.ProcessEnv, name: string): string | undefined {
   }
 }
 
-function resolveWindowsNative(command: string, env: NodeJS.ProcessEnv): string | undefined {
-  if (WINDOWS_NATIVE.test(command)) return command;
-  if (WINDOWS_SHIM.test(command)) return undefined;
+function windowsCommandPath(command: string, env: NodeJS.ProcessEnv): string | undefined {
   const exts = (envValue(env, 'PATHEXT') ?? '.COM;.EXE;.BAT;.CMD')
     .split(';')
     .map((ext) => ext.trim())
@@ -159,10 +158,17 @@ function resolveWindowsNative(command: string, env: NodeJS.ProcessEnv): string |
       } catch {
         continue;
       }
-      return WINDOWS_NATIVE.test(candidate) ? candidate : undefined;
+      return candidate;
     }
   }
   return undefined;
+}
+
+function resolveWindowsNative(command: string, env: NodeJS.ProcessEnv): string | undefined {
+  if (WINDOWS_NATIVE.test(command)) return command;
+  if (WINDOWS_SHIM.test(command)) return undefined;
+  const candidate = windowsCommandPath(command, env);
+  return candidate && WINDOWS_NATIVE.test(candidate) ? candidate : undefined;
 }
 
 /**
@@ -345,6 +351,21 @@ export function startChild(command: string, args: readonly string[], opts: Child
       await closed;
     },
   };
+}
+
+/** Resolve a bare command name without starting it. Used to invalidate per-installation caches. */
+export async function commandPath(command: string): Promise<string | undefined> {
+  if (process.platform === 'win32') return windowsCommandPath(command, process.env);
+  for (const dir of (process.env.PATH ?? '').split(':')) {
+    const path = resolve(dir, command);
+    try {
+      await access(path, constants.X_OK);
+      if ((await stat(path)).isFile()) return path;
+    } catch {
+      // Not executable here. Continue with the next PATH entry.
+    }
+  }
+  return undefined;
 }
 
 /** Whether `command` can be started from PATH. */

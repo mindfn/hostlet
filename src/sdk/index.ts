@@ -1,5 +1,5 @@
 export {
-  createFileLock, interactiveShell, isNativeFileName, linkDirectory, listBrowsers, openBrowser, openNoFollow,
+  commandPath, createFileLock, interactiveShell, isNativeFileName, linkDirectory, listBrowsers, openBrowser, openNoFollow,
   pickDirectory, pickFiles, protectPrivateDirectory, replaceFile, revealFile, writeExclusiveFile,
 } from '#platform';
 export type { Browser } from '#platform';
@@ -24,7 +24,7 @@ export {
 } from '../core/resource.ts';
 export { firstLine, firstLineSync, onPath, startChild } from '../core/spawn.ts';
 export { requireTopic } from '../core/topics.ts';
-export { SessionGoneError, TurnFailureError, isDirRef, isTopicRef } from '../core/types.ts';
+export { SessionGoneError, TurnFailureError, availableAccount, isDirRef, isTopicRef } from '../core/types.ts';
 export { errorText, log, newId, readJson, writeJson } from '../core/util.ts';
 export { blockText, contextBlocks, topicRefEntry, topicRefsText, topicText } from './topic-text.ts';
 export { sourceChoiceOf, sourceChoices } from './source-choice.ts';

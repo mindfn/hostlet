@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { listModels } from '@hostlet/adapter-kit';
-import { address, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
+import { address, availableAccount, errorText, HttpError, newId, object, readJson, TurnFailureError, writeDocuments, writeJson } from 'hostlet/sdk';
 import type { ApiKey, ClientAccount, ClientAccountToken, ClientLoginMethod, ClientLogoutCommand, CommandTerminal, Home, Member, MemberQuotaSummary, Plugin } from 'hostlet/sdk';
 import { openLoginLink } from './login-link.ts';
 import { accountDirectories, type Account } from './account-directories.ts';
@@ -105,8 +105,8 @@ export default function keysPlugin(home: Home): Plugin {
         if (!found || !('adapter' in found)) throw new HttpError(404, '没有这个客户端账号');
         return found;
       };
-      const clientOf = (account: Account) => {
-        const client = capability(account.adapter);
+      const clientOf = async (account: Account) => {
+        const client = await availableAccount(capability(account.adapter));
         if (!client) throw new HttpError(409, `${account.adapter} 的账号管理不可用`);
         return client;
       };
@@ -189,7 +189,7 @@ export default function keysPlugin(home: Home): Plugin {
         const item = list().find((k) => k.id === id);
         if (!item) return;
         if (!('adapter' in item)) return apiKeyOf(item);
-        const client = capability(item.adapter);
+        const client = await availableAccount(capability(item.adapter));
         if (!client) throw new TurnFailureError('account', new Error(`账号「${item.name}」的客户端「${item.adapterTitle || item.adapter}」未加载账号支持，请启用适配器或到成员设置换用账号`));
         const directory = dir(item);
         const method = methodOf(item, client);
@@ -334,19 +334,20 @@ export default function keysPlugin(home: Home): Plugin {
             return target ? { quotaMember: target.rep.id } : {};
           }
           const adapter = adapterEntry(item.adapter);
-          if (!adapter?.account) throw new HttpError(409, `客户端「${item.adapterTitle || item.adapter}」当前不可用，请检查客户端适配器后重试`);
-          const method = methodOf(item, adapter.account);
-          if (!method) throw new HttpError(409, `该账号${methodProblem(item, adapter.account)}`);
+          const client = await availableAccount(adapter?.account);
+          if (!client) throw new HttpError(409, `客户端「${item.adapterTitle || item.adapter}」当前不可用，请检查客户端适配器后重试`);
+          const method = methodOf(item, client);
+          if (!method) throw new HttpError(409, `该账号${methodProblem(item, client)}`);
           let loggedIn: boolean | null;
           try {
-            loggedIn = await accountSignedIn(item, adapter.account, dir(item));
+            loggedIn = await accountSignedIn(item, client, dir(item));
           } catch {
             throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端安装或账号目录权限');
           }
           if (loggedIn === null) throw new HttpError(409, '无法确认客户端的登录状态，请检查客户端安装或账号目录权限');
           return {
             loggedIn,
-            quota: !!adapter.quota,
+            quota: !!adapter?.quota,
             canLogin: !!method.login,
             ...(method.token ? { token: publicToken(method.token) } : {}),
           };
@@ -374,7 +375,7 @@ export default function keysPlugin(home: Home): Plugin {
         http: ['GET', '/api/keys/accounts/clients'], workload: 'external',
         run: async () => {
           const rows = await Promise.allSettled(instances.adapters().map(async ({ name, adapter }) => {
-            const account = adapter.account;
+            const account = await withTimeout(availableAccount(adapter.account), 10_000);
             if (!account || typeof account.env !== 'function') return null;
             const methods = account.methods.filter(validCatalogMethod).map((method) => ({
               id: method.id,
@@ -406,8 +407,8 @@ export default function keysPlugin(home: Home): Plugin {
         async run({ name, adapter, id = newId('account'), dir: requested, method: methodId, token }) {
           return serialCreation(async () => {
             const adapterInfo = adapterEntry(adapter);
-            const client = adapterInfo?.account;
-            if (!client) throw new HttpError(409, `${adapter} 的账号管理不可用`);
+            const client = await availableAccount(adapterInfo?.account);
+            if (!adapterInfo || !client) throw new HttpError(409, `${adapter} 的账号管理不可用`);
             const methods = client.methods;
             if (!methods.length) throw new HttpError(409, `${adapter} 没有可用的登录方式`);
             const method = methodId ? methods.find((item) => item.id === methodId) : (methods.length === 1 ? methods[0] : undefined);
@@ -470,7 +471,7 @@ export default function keysPlugin(home: Home): Plugin {
         http: ['POST', '/api/keys/:id/token'], localPage: true,
         run: ({ id, token }) => change(id, async () => {
           const account = getAccount(id);
-          const client = clientOf(account);
+          const client = await clientOf(account);
           const method = methodOf(account, client);
           if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           if (!method.token) throw new HttpError(409, '该账号不使用订阅 Token，请打开登录终端操作');
@@ -488,7 +489,7 @@ export default function keysPlugin(home: Home): Plugin {
         input: object({ id }, ['id']), http: ['POST', '/api/keys/:id/login'], localPage: true,
         run: ({ id }) => change(id, async () => {
           const account = getAccount(id);
-          const client = clientOf(account);
+          const client = await clientOf(account);
           const method = methodOf(account, client);
           if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           if (method.token) throw new HttpError(409, '该账号使用订阅 Token，请在密钥页直接更新 Token');
@@ -515,7 +516,7 @@ export default function keysPlugin(home: Home): Plugin {
         input: object({ id }, ['id']), http: ['POST', '/api/keys/:id/logout'], localPage: true,
         run: ({ id }) => change(id, async () => {
           const account = getAccount(id);
-          const client = clientOf(account);
+          const client = await clientOf(account);
           const method = methodOf(account, client);
           if (!method) throw new HttpError(409, `该账号${methodProblem(account, client)}`);
           const directory = dir(account);
@@ -588,7 +589,7 @@ export default function keysPlugin(home: Home): Plugin {
           if (item && 'adapter' in item) {
             return change(id, async () => {
               const directory = removalDirectory(item);
-              const client = clientOf(item);
+              const client = await clientOf(item);
               const method = methodOf(item, client);
               await terminals.get(id)?.close();
               // An account whose method the client no longer offers has nothing to sign out of; it can still be removed.
