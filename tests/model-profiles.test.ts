@@ -12,6 +12,7 @@ import { actionableEvidenceForModel, computeMeasured, demoteExpiredLines, valida
 import type { Observation, ProfileRecord, ProfilesBook } from '../src/plugins/model-profiles/types.ts';
 import { ProfilesStore, renderProfileCaption, renderProfileCard, renderProfileDetail, renderProfilePending } from '../src/plugins/model-profiles/storage.ts';
 import { migrateObservationsIndex } from '../scripts/migrate-model-profiles-observations.ts';
+import { migrateProfilesBook } from '../scripts/migrate-model-profiles-book.ts';
 import { mention, testDirectory, testHost, until, writePluginSettings } from './helpers.ts';
 
 type Host = Awaited<ReturnType<typeof testHost>>;
@@ -139,23 +140,39 @@ test('model families come solely from verified runtime profile tags with no hard
   }
 });
 
-test('model-profiles auto-creates plugin topic with valid view.json, exposes skill, and indexes into memory.sources', async () => {
+test('model-profiles auto-creates plugin topic with board view, exposes skill, serves live book, and indexes into memory.sources', async () => {
   const t = await testHost();
   try {
     const profileTopic = t.topics.all().find((topic) => topic.plugin === 'model-profiles');
     assert.ok(profileTopic, 'model-profiles plugin topic should be created on empty home');
     assert.equal(profileTopic.title, '模型画像');
-    assert.deepEqual(profileTopic.view, { main: 'topic:local', panel: 'chat' });
-    assert.equal(existsSync(join(profileTopic.dir, 'view.json')), true);
-    assert.equal(existsSync(join(profileTopic.dir, 'data', 'profiles.json')), true);
+    assert.deepEqual(profileTopic.view, { main: 'model-profiles.board', panel: 'chat' });
+    assert.equal(existsSync(join(profileTopic.dir, 'view.json')), false, 'no legacy topic-local view.json should be written');
+    assert.equal(existsSync(join(profileTopic.dir, 'data', 'profiles.json')), false, 'startup must not write empty profiles.json');
 
-    // Verify /api/topics/:id/view parses view.json and data/profiles.json with no error.
-    const viewRes = await fetch(`${t.host.url}/api/topics/${profileTopic.id}/view`);
-    assert.equal(viewRes.status, 200);
-    const viewBody = await viewRes.json() as { exists: boolean; error?: unknown; data?: { profiles?: { schemaVersion: number } } };
-    assert.equal(viewBody.exists, true);
-    assert.equal(viewBody.error, undefined);
-    assert.equal(viewBody.data?.profiles?.schemaVersion, 1);
+    // Verify plugin PDL console index & fragment register model-profiles.board and book request.
+    const pdlIndexRes = await fetch(`${t.host.url}/api/console/pdl`);
+    assert.equal(pdlIndexRes.status, 200);
+    const pdlIndex = await pdlIndexRes.json() as Record<string, { topicViews?: { id: string }[] }>;
+    assert.equal(pdlIndex['model-profiles']?.topicViews?.[0]?.id, 'model-profiles.board');
+
+    const pdlRes = await fetch(`${t.host.url}/api/console/pdl/model-profiles`);
+    assert.equal(pdlRes.status, 200);
+    const pdlBody = await pdlRes.json() as {
+      requests?: { book?: { path: string } };
+      views?: Record<string, { sources?: { profiles?: string } }>;
+    };
+    assert.equal(pdlBody.requests?.book?.path, 'book');
+    assert.equal(pdlBody.views?.['model-profiles.board']?.sources?.profiles, 'book');
+
+    // Verify GET /api/plugins/model-profiles/book computes stats and sources on read.
+    const bookRes = await fetch(`${t.host.url}/api/plugins/model-profiles/book`);
+    assert.equal(bookRes.status, 200);
+    const bookBody = await bookRes.json() as ProfilesBook;
+    assert.equal(bookBody.schemaVersion, 1);
+    assert.equal(bookBody.noModels, true);
+    assert.equal(bookBody.noClients, true);
+    assert.equal(bookBody.stats.find((s) => s.l === '模型画像')?.v, 0);
 
     // Skill model-profile is discoverable.
     const { skills } = await t.host.runtime.get('entry').invoke('skills.list', {}) as {
@@ -183,19 +200,30 @@ test('model-profiles auto-creates plugin topic with valid view.json, exposes ski
     const hit = await t.host.runtime.get('memory').search('复杂架构分析', { scope: 'all' });
     assert.ok(hit.hits.some((item) => item.where.topicId === profileTopic.id && item.id.includes('claude-opus-5-5')));
 
+    // Verify persisted profiles.json stores ONLY durable fields (no stats, updatedAt, measured, or rendered strings).
     const path = join(profileTopic.dir, 'data', 'profiles.json');
-    const saved = JSON.parse(readFileSync(path, 'utf8')) as ProfilesBook;
-    const original = saved.models.find((record) => record.key === 'claude-opus-5-5')!;
-    original.families = ['retired-local-classification'];
-    original.summary = original.detail = 'retired-local-classification';
-    writeFileSync(path, JSON.stringify(saved));
+    const persisted = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>;
+    assert.deepEqual(Object.keys(persisted).sort(), ['clients', 'models', 'schemaVersion']);
+    const savedModel = (persisted.models as Record<string, unknown>[]).find((record) => record.key === 'claude-opus-5-5')!;
+    for (const derived of ['families', 'measured', 'meta', 'summary', 'detail', 'caption', 'card', 'pending']) {
+      assert.equal(derived in savedModel, false, `profiles.json must not persist derived field ${derived}`);
+    }
+
+    // Reloading plugin must not rewrite profiles.json, and live book/get compute fresh families & rendered fields on read.
+    const staleRaw = JSON.stringify({
+      ...persisted,
+      models: [{ ...savedModel, families: ['retired-local-classification'], summary: 'retired-local-classification', detail: 'retired-local-classification' }],
+    });
+    writeFileSync(path, staleRaw);
+    const inoBeforeReload = statSync(path).ino;
     await entry.invoke('host.plugin_reload', { name: 'model-profiles' });
-    const refreshed = (JSON.parse(readFileSync(path, 'utf8')) as ProfilesBook).models.find((record) => record.key === original.key)!;
+    assert.equal(statSync(path).ino, inoBeforeReload, 'plugin reload must not rewrite profiles.json');
+    const liveBook = await entry.invoke('profiles.book', {}) as ProfilesBook;
+    const refreshed = liveBook.models.find((record) => record.key === 'claude-opus-5-5')!;
     assert.deepEqual(refreshed.families, ['anthropic']);
     assert.match(refreshed.summary, /anthropic/);
     assert.doesNotMatch(refreshed.detail, /retired-local-classification/);
-    assert.equal(refreshed.version, original.version);
-    assert.deepEqual(refreshed.lines, original.lines);
+    assert.equal(refreshed.version, 1);
   } finally {
     await t.close();
   }
@@ -1744,19 +1772,21 @@ test('model-profiles follows the review service across providers and reloads, no
   try {
     const entry = t.host.runtime.get('entry');
     const profileTopic = t.topics.all().find((topic) => topic.plugin === 'model-profiles')!;
-    const saved = () => (JSON.parse(readFileSync(join(profileTopic.dir, 'data', 'profiles.json'), 'utf8')) as ProfilesBook).sources?.review;
-    assert.equal(saved(), false, 'the host ships no review provider');
+    const reviewAvailable = async () => ((await entry.invoke('profiles.book', {})) as ProfilesBook).sources.review;
+    assert.equal(await reviewAvailable(), false, 'the host ships no review provider');
 
     await entry.invoke('host.plugin_install', { source: { kind: 'local-directory', path: source } });
-    await until(() => saved() === true && reads() > 0, 'a differently named provider to be saved and read');
+    await until(() => reads() > 0, 'a differently named provider to be read');
+    assert.equal(await reviewAvailable(), true, 'a differently named provider should be reported available');
 
     const before = reads();
     await entry.invoke('host.plugin_reload', { name: 'review-provider' });
     await until(() => reads() > before, 'the reloaded provider instance to be read again');
-    assert.equal(saved(), true);
+    assert.equal(await reviewAvailable(), true);
 
     await entry.invoke('host.plugin_switch', { name: 'review-provider', action: 'disable' });
-    await until(() => saved() === false, 'review source saved as unavailable after the provider stops');
+    assert.equal(await reviewAvailable(), false, 'review source reported as unavailable after the provider stops');
+    assert.equal(existsSync(join(profileTopic.dir, 'data', 'profiles.json')), false, 'plugin changes must not write profiles.json');
   } finally {
     await t.close();
   }
@@ -1843,7 +1873,7 @@ test('ProfilesStore incremental SQLite observation writes avoid full rewrites an
   }
 });
 
-test('profiles.get computes fresh measured stats on demand without rewriting profiles.json on every turn', async () => {
+test('profiles.get and profiles.book compute stats on read without ever rewriting profiles.json on observations or rebuild', async () => {
   const t = await testHost();
   try {
     const entry = t.host.runtime.get('entry');
@@ -1858,6 +1888,7 @@ test('profiles.get computes fresh measured stats on demand without rewriting pro
       lines: { strengths: [], cautions: [], review: [{ text: '基线', evidence: [] }] },
     });
     const profilesFile = join(profileTopic.dir, 'data', 'profiles.json');
+    const beforeStat = statSync(profilesFile);
     const beforeRaw = readFileSync(profilesFile, 'utf8');
 
     const now = Date.now();
@@ -1868,10 +1899,11 @@ test('profiles.get computes fresh measured stats on demand without rewriting pro
       },
     } as never);
 
-    // profiles.json must NOT be synchronously rewritten on every single turn!
-    assert.equal(readFileSync(profilesFile, 'utf8'), beforeRaw, 'profiles.json should be throttled rather than rewritten per turn');
+    // profiles.json inode and content must NEVER change on observations!
+    assert.equal(statSync(profilesFile).ino, beforeStat.ino, 'profiles.json inode must not change on turn.ended');
+    assert.equal(readFileSync(profilesFile, 'utf8'), beforeRaw);
 
-    // Yet profiles.get (both by model and by member) MUST return up-to-date measured stats immediately!
+    // Yet profiles.get and profiles.book MUST return up-to-date measured stats and observation counts immediately!
     const byModel = await entry.invoke('profiles.get', { model: 'gpt-6.2-sol' }) as {
       measured: { turns?: { total: number; completed: number } };
       profile: ProfileRecord;
@@ -1881,6 +1913,11 @@ test('profiles.get computes fresh measured stats on demand without rewriting pro
     assert.equal(byModel.profile.measured.turns?.total, 1);
     assert.match(byModel.profile.detail, /完成 1/);
 
+    const liveBook = await entry.invoke('profiles.book', {}) as ProfilesBook;
+    assert.equal(liveBook.stats.find((s) => s.l === '观察索引')?.v, 1);
+    assert.equal(liveBook.models[0]?.measured.turns?.completed, 1);
+    assert.match(liveBook.models[0]!.card, /完成 1/);
+
     const byMember = await entry.invoke('profiles.get', { member: dev.id }) as {
       measured: { turns?: { total: number } };
       clientMeasured: { turns?: { total: number } };
@@ -1889,9 +1926,93 @@ test('profiles.get computes fresh measured stats on demand without rewriting pro
     assert.equal(byMember.measured.turns?.total, 1);
     assert.equal(byMember.clientMeasured.turns?.total, 1);
     assert.equal(byMember.profile.measured.turns?.total, 1);
+
+    // profiles.rebuild and plugin_reload also must NEVER rewrite profiles.json!
+    await entry.invoke('profiles.rebuild', {});
+    assert.equal(statSync(profilesFile).ino, beforeStat.ino, 'profiles.rebuild must not rewrite profiles.json');
+    await entry.invoke('host.plugin_reload', { name: 'model-profiles' });
+    assert.equal(statSync(profilesFile).ino, beforeStat.ino, 'plugin reload must not rewrite profiles.json');
+    assert.equal(readFileSync(profilesFile, 'utf8'), beforeRaw);
   } finally {
     await t.close();
   }
+});
+
+test('migrate-model-profiles-book strips derived fields, removes legacy view.json, and updates topic.json when requested', () => {
+  const home = testDirectory('mp-book-migrate-');
+  const topicDir = join(home, 'topics', 'top_profiles_legacy');
+  const dataDir = join(topicDir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const now = Date.now();
+
+  const legacyBook = {
+    schemaVersion: 1,
+    updatedAt: now - 5000,
+    sources: { turn: true, mismatch: true, plan: true, member: true, review: true },
+    stats: [{ l: '模型画像', v: 1 }, { l: '观察索引', v: 999 }],
+    noModels: false,
+    noClients: true,
+    models: [
+      {
+        key: 'claude-opus-5-5',
+        kind: 'model',
+        families: ['anthropic'],
+        verifiedFamilies: ['anthropic'],
+        version: 4,
+        updatedAt: now - 10_000,
+        updatedBy: 'owner',
+        updatedByModel: null,
+        measured: { windowDays: 14, computedAt: now - 5000, turns: { total: 10, completed: 10, failed: 0, canceled: 0, failuresByClass: {}, inPlaceRetries: 0, avgDurationMs: 1000 } },
+        lines: { strengths: [], cautions: [], review: [{ text: '基线', evidence: [], selfDescribed: true }] },
+        meta: 'v4',
+        summary: 'anthropic',
+        detail: 'old detail',
+        caption: 'old caption',
+        card: 'old card',
+        pending: [{ text: '基线（自述）' }],
+      },
+    ],
+    clients: [],
+  };
+  const profilesPath = join(dataDir, 'profiles.json');
+  const viewPath = join(topicDir, 'view.json');
+  const topicJsonPath = join(topicDir, 'topic.json');
+  writeFileSync(profilesPath, `${JSON.stringify(legacyBook, null, 2)}\n`);
+  writeFileSync(viewPath, `${JSON.stringify({ version: 1, data: { profiles: { file: 'data/profiles.json' } }, blocks: [] }, null, 2)}\n`);
+  writeFileSync(topicJsonPath, `${JSON.stringify({ id: 'top_profiles_legacy', plugin: 'model-profiles', view: { main: 'topic:local', panel: 'chat' } }, null, 2)}\n`);
+
+  // Preview touches nothing.
+  const preview = migrateProfilesBook(home, { apply: false, offlineTopicView: true, now });
+  assert.equal(preview.applied, false);
+  assert.equal(preview.topics.length, 1);
+  assert.equal(preview.topics[0]!.profilesChanged, true);
+  assert.equal(preview.topics[0]!.removedViewJson, true);
+  assert.equal(preview.topics[0]!.updatedTopicView, true);
+  assert.equal(existsSync(viewPath), true);
+
+  // Apply strips derived fields, backs up originals, removes legacy view.json, and updates topic.json.
+  const applied = migrateProfilesBook(home, { apply: true, offlineTopicView: true, now });
+  assert.equal(applied.applied, true);
+  assert.ok(applied.backupDir && existsSync(join(applied.backupDir, 'topics', 'top_profiles_legacy', 'data', 'profiles.json')));
+  assert.ok(existsSync(join(applied.backupDir!, 'topics', 'top_profiles_legacy', 'view.json')));
+  assert.equal(existsSync(viewPath), false);
+
+  const migratedBook = JSON.parse(readFileSync(profilesPath, 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(Object.keys(migratedBook).sort(), ['clients', 'models', 'schemaVersion']);
+  const model = (migratedBook.models as Record<string, unknown>[])[0]!;
+  assert.equal(model.key, 'claude-opus-5-5');
+  assert.deepEqual(model.verifiedFamilies, ['anthropic']);
+  assert.equal(model.version, 4);
+  for (const derived of ['families', 'measured', 'meta', 'summary', 'detail', 'caption', 'card', 'pending']) {
+    assert.equal(derived in model, false);
+  }
+  const migratedTopic = JSON.parse(readFileSync(topicJsonPath, 'utf8')) as { view: { main: string; panel: string } };
+  assert.deepEqual(migratedTopic.view, { main: 'model-profiles.board', panel: 'chat' });
+
+  // Second run is a clean no-op.
+  const again = migrateProfilesBook(home, { apply: true, offlineTopicView: true, now });
+  assert.equal(again.applied, false);
+  assert.equal(again.topics.length, 0);
 });
 
 test('migrate-model-profiles-observations converts legacy observations.json into observations.sqlite cleanly', () => {

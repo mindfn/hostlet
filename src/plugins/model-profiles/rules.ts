@@ -2,7 +2,7 @@ import { ArgsError, HttpError, OWNER_ID } from 'hostlet/sdk';
 import {
   MAX_BODY_CHARS, MAX_LINES, MAX_WAKEUP_EVIDENCE, ROLES, WAKEUP_THRESHOLD, WINDOW_DAYS, WINDOW_MS,
   type FamilyConfirmer, type MeasuredStats, type Observation, type PendingFamilies,
-  type ProfileLine, type ProfileLines, type ProfileRecord, type ProfileRole, type SourceKind,
+  type ProfileLine, type ProfileLines, type ProfileRole, type SourceKind, type StoredProfileRecord,
 } from './types.ts';
 
 const ROLE_SET = new Set<string>(ROLES);
@@ -100,7 +100,7 @@ export function independentConfirmationCount(
 export interface FamilyTagValidationContext {
   key: string;
   inputFamilies: readonly string[] | undefined;
-  current: ProfileRecord | undefined;
+  current: StoredProfileRecord | undefined;
   bootstrapped: boolean;
   familiesOf: (model: string | null | undefined) => string[];
   callerId: string;
@@ -483,7 +483,7 @@ export interface WriteValidationContext {
   key: string;
   lines: ProfileLines;
   baseVersion: number;
-  current: ProfileRecord | undefined;
+  current: StoredProfileRecord | undefined;
   observations: ReadonlyMap<string, Observation>;
   sourceKinds: ReadonlyMap<string, SourceKind>;
   familiesOf: (model: string | null | undefined) => string[];
@@ -784,7 +784,7 @@ export function actionableEvidenceForModel(params: {
   targetFamilies: readonly string[];
   familiesOf: (model: string | null | undefined) => string[];
   sourceKinds: ReadonlyMap<string, SourceKind>;
-  existing: ProfileRecord | undefined;
+  existing: StoredProfileRecord | undefined;
   reviewedEvidenceIds?: readonly string[];
   now: number;
   displayLimit?: number;

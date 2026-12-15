@@ -3,7 +3,10 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { StatementSync } from 'node:sqlite';
 import { independentConfirmationCount } from './rules.ts';
-import type { HistoryEntry, MeasuredStats, Observation, ProfileLine, ProfileRecord, ProfilesBook, WakeupState } from './types.ts';
+import type {
+  HistoryEntry, MeasuredStats, Observation, ProfileLine, ProfileRecord,
+  StoredProfileRecord, StoredProfilesBook, WakeupState,
+} from './types.ts';
 
 export const OBSERVATIONS_SCHEMA = `
   CREATE TABLE IF NOT EXISTS observations (
@@ -208,81 +211,24 @@ export function renderProfileMeta(record: Pick<ProfileRecord, 'version' | 'updat
   return `v${record.version} · ${new Date(record.updatedAt).toLocaleDateString()}`;
 }
 
-export const DEFAULT_VIEW_JSON = {
-  version: 1,
-  title: '模型画像',
-  panel: 'chat',
-  data: {
-    profiles: { file: 'data/profiles.json' },
-  },
-  blocks: [
-    {
-      type: 'text',
-      variant: 'meta',
-      text: '按实际模型 ID 与客户端分别维护，结论基于跨系列判断证据并自动过期',
-    },
-    {
-      type: 'stats',
-      from: '$.data.profiles.stats',
-    },
-    {
-      type: 'section',
-      id: 'models',
-      title: '模型画像',
-      blocks: [
-        {
-          type: 'empty',
-          when: '$.data.profiles.noModels',
-          text: '还没有模型画像。随着回合与跨系列观察积累，画像会自动生成。',
-        },
-        {
-          type: 'list',
-          id: 'modelsRows',
-          from: '$.data.profiles.models',
-          expand: 'many',
-          row: {
-            layout: 'two',
-            key: '@key',
-            title: '@caption',
-            more: [{ type: 'markdown', text: '@card' }],
-            expand: [{ type: 'each', from: '@pending', itemKey: '@text', blocks: [{ type: 'markdown', text: '@text' }] }],
-          },
-        },
-      ],
-    },
-    {
-      type: 'section',
-      id: 'clients',
-      title: '客户端画像',
-      blocks: [
-        {
-          type: 'empty',
-          when: '$.data.profiles.noClients',
-          text: '还没有客户端画像。',
-        },
-        {
-          type: 'list',
-          id: 'clientsRows',
-          from: '$.data.profiles.clients',
-          expand: 'many',
-          row: {
-            layout: 'two',
-            key: '@key',
-            title: '@caption',
-            more: [{ type: 'markdown', text: '@card' }],
-            expand: [{ type: 'each', from: '@pending', itemKey: '@text', blocks: [{ type: 'markdown', text: '@text' }] }],
-          },
-        },
-      ],
-    },
-  ],
-};
+export function toStoredProfileRecord(record: StoredProfileRecord): StoredProfileRecord {
+  return {
+    key: record.key,
+    kind: record.kind,
+    ...(record.kind === 'model' && record.verifiedFamilies?.length ? { verifiedFamilies: [...record.verifiedFamilies] } : {}),
+    ...(record.kind === 'model' && record.pendingFamilies ? { pendingFamilies: record.pendingFamilies } : {}),
+    version: record.version,
+    updatedAt: record.updatedAt,
+    updatedBy: record.updatedBy,
+    updatedByModel: record.updatedByModel,
+    lines: record.lines,
+  };
+}
 
 export class ProfilesStore {
   readonly profilesPath: string;
   readonly historyPath: string;
   readonly memberObsPath: string;
-  readonly viewPath: string;
   readonly observationsPath: string;
   readonly wakeupPath: string;
   private obsDb: DatabaseSync | null = null;
@@ -293,7 +239,6 @@ export class ProfilesStore {
     this.profilesPath = join(topicDir, 'data', 'profiles.json');
     this.historyPath = join(topicDir, 'data', 'profiles.history.jsonl');
     this.memberObsPath = join(topicDir, 'data', 'member-observations.jsonl');
-    this.viewPath = join(topicDir, 'view.json');
     this.observationsPath = join(dataDir, 'observations.sqlite');
     this.wakeupPath = join(dataDir, 'wakeup.json');
   }
@@ -334,49 +279,27 @@ export class ProfilesStore {
     }
   }
 
-  ensureView(): void {
-    if (!existsSync(this.viewPath)) {
-      atomicWrite(this.viewPath, `${JSON.stringify(DEFAULT_VIEW_JSON, null, 2)}\n`);
-    }
-  }
-
-  readBook(sources: Record<string, boolean>): ProfilesBook {
+  readBook(): StoredProfilesBook {
     if (existsSync(this.profilesPath)) {
       try {
-        const parsed = JSON.parse(readFileSync(this.profilesPath, 'utf8')) as Partial<ProfilesBook>;
-        const models = Array.isArray(parsed.models) ? parsed.models : [];
-        const clients = Array.isArray(parsed.clients) ? parsed.clients : [];
-        return {
-          schemaVersion: 1,
-          updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
-          sources: { ...sources, ...(parsed.sources ?? {}) },
-          stats: Array.isArray(parsed.stats) ? parsed.stats : [],
-          noModels: models.length === 0,
-          noClients: clients.length === 0,
-          models,
-          clients,
-        };
+        const parsed = JSON.parse(readFileSync(this.profilesPath, 'utf8')) as Partial<StoredProfilesBook>;
+        const models = Array.isArray(parsed.models) ? parsed.models.map(toStoredProfileRecord) : [];
+        const clients = Array.isArray(parsed.clients) ? parsed.clients.map(toStoredProfileRecord) : [];
+        return { schemaVersion: 1, models, clients };
       } catch {
         // Fall through to fresh book if unreadable.
       }
     }
-    return { schemaVersion: 1, updatedAt: Date.now(), sources, stats: [], noModels: true, noClients: true, models: [], clients: [] };
+    return { schemaVersion: 1, models: [], clients: [] };
   }
 
-  saveBook(book: ProfilesBook, observationCount: number): void {
-    const activeSources = Object.entries(book.sources).filter(([, on]) => on).map(([name]) => name);
-    book.updatedAt = Date.now();
-    book.noModels = book.models.length === 0;
-    book.noClients = book.clients.length === 0;
-    book.stats = [
-      { l: '模型画像', v: book.models.length },
-      { l: '客户端画像', v: book.clients.length },
-      { l: '观察索引', v: observationCount },
-      { l: '可用来源', v: `${activeSources.length}/${Object.keys(book.sources).length}` },
-    ];
-    book.models.sort((a, b) => a.key.localeCompare(b.key));
-    book.clients.sort((a, b) => a.key.localeCompare(b.key));
-    atomicWrite(this.profilesPath, `${JSON.stringify(book, null, 2)}\n`);
+  saveBook(book: StoredProfilesBook): void {
+    const clean: StoredProfilesBook = {
+      schemaVersion: 1,
+      models: book.models.map(toStoredProfileRecord).sort((a, b) => a.key.localeCompare(b.key)),
+      clients: book.clients.map(toStoredProfileRecord).sort((a, b) => a.key.localeCompare(b.key)),
+    };
+    atomicWrite(this.profilesPath, `${JSON.stringify(clean, null, 2)}\n`);
   }
 
   appendHistory(entry: HistoryEntry): void {

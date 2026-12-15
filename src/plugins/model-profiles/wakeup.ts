@@ -3,7 +3,7 @@ import type { Ctx, Member, PluginMember, Topic } from 'hostlet/sdk';
 import { actionableEvidenceForModel, familiesOverlap, independentConfirmationCount } from './rules.ts';
 import {
   MAX_WAKEUP_EVIDENCE, QUOTA_HIGH_PERCENT, WAKEUP_COOLDOWN_MS, WINDOW_MS,
-  type Observation, type ProfileRecord, type SourceKind, type WakeupState,
+  type Observation, type SourceKind, type StoredProfileRecord, type WakeupState,
 } from './types.ts';
 
 type QuotaStatus = 'ok' | 'low' | 'unknown';
@@ -21,8 +21,8 @@ export interface WakeupDeps {
   saveState: () => void;
   observations: () => ReadonlyMap<string, Observation>;
   sourceKinds: ReadonlyMap<string, SourceKind>;
-  modelProfile: (model: string) => ProfileRecord | undefined;
-  allModelProfiles: () => ProfileRecord[];
+  modelProfile: (model: string) => StoredProfileRecord | undefined;
+  allModelProfiles: () => StoredProfileRecord[];
   isFamilyBootstrapped: () => boolean;
   resolveMemberModel: (memberId: string, now: number) => { model: string | null };
   preferredBaselineMember?: ReadonlyMap<string, string>;
@@ -215,7 +215,7 @@ export async function runWakeupCheck(deps: WakeupDeps, now = Date.now()): Promis
       continue;
     }
 
-    const existingFamilies = record.families ?? [];
+    const existingFamilies = models.familiesOf(model);
     const ranked: { member: Member; quota: QuotaStatus; lastWoke: number }[] = [];
     for (const m of eligibleAgents) {
       if (stopped()) break;

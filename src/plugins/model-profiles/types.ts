@@ -106,11 +106,9 @@ export interface PendingFamilies {
   confirmers: FamilyConfirmer[];
 }
 
-export interface ProfileRecord {
+export interface StoredProfileRecord {
   key: string;
   kind: 'model' | 'client';
-  /** Effective verified families resolved across registered family resolvers (including verifiedFamilies). Model profiles only. */
-  families?: string[];
   /** Explicitly verified family tags persisted in profiles.json and fed into the models service. */
   verifiedFamilies?: string[];
   /** Proposed family tags waiting for independent cross-family confirmation (or owner approval). */
@@ -119,11 +117,22 @@ export interface ProfileRecord {
   updatedAt: number;
   updatedBy: string;
   updatedByModel: string | null;
-  measured: MeasuredStats;
   lines: ProfileLines;
-  /** Compact metadata shown on the list row in view.json. */
+}
+
+export interface StoredProfilesBook {
+  schemaVersion: 1;
+  models: StoredProfileRecord[];
+  clients: StoredProfileRecord[];
+}
+
+export interface ProfileRecord extends StoredProfileRecord {
+  /** Effective verified families resolved across registered family resolvers (including verifiedFamilies). Model profiles only. */
+  families?: string[];
+  measured: MeasuredStats;
+  /** Compact metadata rendered on read. */
   meta: string;
-  /** One-line summary shown on the list row in view.json. */
+  /** One-line summary rendered on read. */
   summary: string;
   /** Full Markdown with evidence IDs, returned to members by profiles.get. */
   detail: string;

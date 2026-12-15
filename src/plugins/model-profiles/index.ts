@@ -3,7 +3,7 @@ import { address, ArgsError, array, HttpError, newId, object, OWNER_ID } from 'h
 import type { Caller, ExternalPluginContext, Home, Plugin } from 'hostlet/sdk';
 import {
   computeMeasured, demoteExpiredLines, emptyLines, familiesOverlap, hasVerifiedFamilyBootstrap,
-  independentConfirmationCount, isQualifyingCrossFamilyObservation, sameStringArray,
+  independentConfirmationCount, isQualifyingCrossFamilyObservation,
   validateFamilyTagUpdate, validateProfileWrite,
 } from './rules.ts';
 import { createSources, domainOfTopic, resolveHostLink } from './sources.ts';
@@ -13,7 +13,8 @@ import {
 import {
   EXPIRY_CHECK_MS, RECENT_MODEL_MS, ROLES, SIGNS, WINDOW_DAYS, WINDOW_MS,
   type MemberLatestModel, type Observation, type ProfileLine, type ProfileLines,
-  type ProfileRecord, type ProfileRole, type ObservationSign, type SourceKind,
+  type ProfileRecord, type ProfilesBook, type ProfileRole, type ObservationSign,
+  type SourceKind, type StoredProfileRecord,
 } from './types.ts';
 import { runWakeupCheck } from './wakeup.ts';
 
@@ -100,7 +101,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       const verifiedTagsByModel = new Map<string, string[]>();
       const knownModelKeys = new Set<string>();
       let resolverPreviewOverride: { key: string; tags: string[] | undefined } | null = null;
-      const syncVerifiedTags = (records: readonly ProfileRecord[]) => {
+      const syncVerifiedTags = (records: readonly StoredProfileRecord[]) => {
         verifiedTagsByModel.clear();
         knownModelKeys.clear();
         for (const record of records) {
@@ -137,7 +138,47 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         return { ...clean, meta, summary, detail, caption: renderProfileCaption(clean), card, pending: renderProfilePending(clean, domainLabel) };
       };
 
-      const readBook = () => store.readBook(sourcesAvailability());
+      const hydrateRecord = (
+        record: StoredProfileRecord,
+        allObs: readonly Observation[],
+        now: number,
+        bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel),
+      ): ProfileRecord => formatRecord({
+        ...record,
+        ...(record.kind === 'model' ? { families: models.familiesOf(record.key) } : {}),
+        measured: computeMeasured(allObs, record.key, record.kind, now),
+      }, bootstrapped);
+
+      const readBook = () => store.readBook();
+
+      const buildBook = (now = Date.now()): ProfilesBook => {
+        const stored = readBook();
+        const allObs = [...observations.values()];
+        const avail = sourcesAvailability();
+        const activeSources = Object.entries(avail).filter(([, on]) => on).length;
+        const bootstrapped = hasVerifiedFamilyBootstrap(verifiedTagsByModel);
+        const hydratedModels = stored.models
+          .map((item) => hydrateRecord(item, allObs, now, bootstrapped))
+          .sort((a, b) => a.key.localeCompare(b.key));
+        const hydratedClients = stored.clients
+          .map((item) => hydrateRecord(item, allObs, now, bootstrapped))
+          .sort((a, b) => a.key.localeCompare(b.key));
+        return {
+          schemaVersion: 1,
+          updatedAt: now,
+          sources: avail,
+          stats: [
+            { l: '模型画像', v: hydratedModels.length },
+            { l: '客户端画像', v: hydratedClients.length },
+            { l: '观察索引', v: observations.size },
+            { l: '可用来源', v: `${activeSources}/${Object.keys(avail).length}` },
+          ],
+          noModels: hydratedModels.length === 0,
+          noClients: hydratedClients.length === 0,
+          models: hydratedModels,
+          clients: hydratedClients,
+        };
+      };
 
       const findRecord = (kind: 'model' | 'client', key: string) => {
         const book = readBook();
@@ -158,60 +199,6 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           ...(key ? { key } : {}),
           ...(kind ? { kind } : {}),
         });
-      };
-
-      const refreshMeasuredFor = (keys: { models: Set<string>; clients: Set<string> }, now = Date.now()) => {
-        const current = topics.get(pluginTopic.id);
-        if (!current || current.deletedAt !== null || current.archivedAt !== null) return;
-        const allObs = [...observations.values()];
-        const book = readBook();
-        book.sources = sourcesAvailability();
-        let changed = false;
-
-        for (const modelKey of keys.models) {
-          const measured = computeMeasured(allObs, modelKey, 'model', now);
-          const idx = book.models.findIndex((item) => item.key === modelKey);
-          if (idx >= 0) {
-            const existing = book.models[idx]!;
-            book.models[idx] = formatRecord({ ...existing, families: models.familiesOf(modelKey), measured });
-            changed = true;
-          }
-        }
-        for (const clientKey of keys.clients) {
-          const measured = computeMeasured(allObs, clientKey, 'client', now);
-          const idx = book.clients.findIndex((item) => item.key === clientKey);
-          if (idx >= 0) {
-            const existing = book.clients[idx]!;
-            book.clients[idx] = formatRecord({ ...existing, measured });
-            changed = true;
-          }
-        }
-        if (changed) {
-          store.saveBook(book, observations.size);
-          emitChanged();
-        }
-      };
-
-      const saveAllMeasured = (now = Date.now()) => {
-        if (measuredFlushTimer) { clearTimeout(measuredFlushTimer); measuredFlushTimer = undefined; }
-        dirtyMeasuredModels.clear();
-        dirtyMeasuredClients.clear();
-        const current = topics.get(pluginTopic.id);
-        if (!current || current.deletedAt !== null || current.archivedAt !== null) return;
-        const allObs = [...observations.values()];
-        const book = readBook();
-        book.sources = sourcesAvailability();
-        book.models = book.models.map((item) => formatRecord({
-          ...item,
-          families: models.familiesOf(item.key),
-          measured: computeMeasured(allObs, item.key, 'model', now),
-        }));
-        book.clients = book.clients.map((item) => formatRecord({
-          ...item,
-          measured: computeMeasured(allObs, item.key, 'client', now),
-        }));
-        store.saveBook(book, observations.size);
-        emitChanged();
       };
 
       // Resolve a member's actual model following the 2-level rule (never falls back to configured alias).
@@ -253,46 +240,15 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         wakeupTimer.unref();
       };
 
-      const dirtyMeasuredModels = new Set<string>();
-      const dirtyMeasuredClients = new Set<string>();
-      let measuredFlushTimer: NodeJS.Timeout | undefined;
-      const MEASURED_FLUSH_MS = 60_000;
-      const flushDirtyMeasured = (now = Date.now()) => {
-        if (measuredFlushTimer) { clearTimeout(measuredFlushTimer); measuredFlushTimer = undefined; }
-        if (!dirtyMeasuredModels.size && !dirtyMeasuredClients.size) return;
-        const modelsToRefresh = new Set(dirtyMeasuredModels);
-        const clientsToRefresh = new Set(dirtyMeasuredClients);
-        dirtyMeasuredModels.clear();
-        dirtyMeasuredClients.clear();
-        refreshMeasuredFor({ models: modelsToRefresh, clients: clientsToRefresh }, now);
-      };
-      const scheduleMeasuredRefresh = (modelsSet: ReadonlySet<string>, clientsSet: ReadonlySet<string>) => {
-        for (const m of modelsSet) dirtyMeasuredModels.add(m);
-        for (const c of clientsSet) dirtyMeasuredClients.add(c);
-        if (!dirtyMeasuredModels.size && !dirtyMeasuredClients.size) return;
-        if (home.checkOnly || stopped || measuredFlushTimer) return;
-        measuredFlushTimer = setTimeout(() => {
-          measuredFlushTimer = undefined;
-          if (!stopped) flushDirtyMeasured();
-        }, MEASURED_FLUSH_MS);
-        measuredFlushTimer.unref();
-      };
-
       ctx.effect(() => {
         stopped = true;
         if (wakeupTimer) { clearTimeout(wakeupTimer); wakeupTimer = undefined; }
-        if (measuredFlushTimer) { clearTimeout(measuredFlushTimer); measuredFlushTimer = undefined; }
-        if (!home.checkOnly) {
-          try { flushDirtyMeasured(); } catch { /* ignore shutdown flush errors */ }
-        }
         store.close();
       });
 
       const recordObservations = (input: Observation | Observation[]) => {
         const items = Array.isArray(input) ? input : [input];
         if (!items.length) return;
-        const touchedModels = new Set<string>();
-        const touchedClients = new Set<string>();
         const changedObs: Observation[] = [];
         let shouldWake = false;
 
@@ -318,10 +274,6 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
               }
             }
           }
-          if (!same) {
-            if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
-            if (obs.client) touchedClients.add(obs.client);
-          }
           if (sourceKinds.get(obs.source) === 'judgment' && obs.model && obs.sign !== '·' && obs.judge) {
             shouldWake = true;
           }
@@ -329,14 +281,11 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
 
         if (changedObs.length) {
           store.applyObservationDelta(changedObs);
-          scheduleMeasuredRefresh(touchedModels, touchedClients);
         }
         if (shouldWake) scheduleWakeup();
       };
 
       const replaceSourceObservations = (sourceId: string, nextItems: Observation[]) => {
-        const touchedModels = new Set<string>();
-        const touchedClients = new Set<string>();
         const nextIds = new Set<string>();
         const changedObs: Observation[] = [];
         const deletedIds: string[] = [];
@@ -349,10 +298,6 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           if (!same) {
             observations.set(obs.id, obs);
             changedObs.push(obs);
-            if (prev?.model && prev.source !== 'mismatch') touchedModels.add(prev.model);
-            if (prev?.client) touchedClients.add(prev.client);
-            if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
-            if (obs.client) touchedClients.add(obs.client);
             if (sourceKinds.get(obs.source) === 'judgment' && obs.model && obs.sign !== '·' && obs.judge) {
               shouldWake = true;
             }
@@ -363,14 +308,11 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           if (obs.source === sourceId && !nextIds.has(id)) {
             observations.delete(id);
             deletedIds.push(id);
-            if (obs.model && obs.source !== 'mismatch') touchedModels.add(obs.model);
-            if (obs.client) touchedClients.add(obs.client);
           }
         }
 
         if (changedObs.length || deletedIds.length) {
           store.applyObservationDelta(changedObs, deletedIds);
-          scheduleMeasuredRefresh(touchedModels, touchedClients);
         }
         if (shouldWake) scheduleWakeup();
       };
@@ -381,21 +323,20 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         const book = readBook();
         const demoted: { key: string; kind: 'model' | 'client'; count: number }[] = [];
 
-        const processList = (list: ProfileRecord[], kind: 'model' | 'client') => {
+        const processList = (list: StoredProfileRecord[], kind: 'model' | 'client') => {
           for (let i = 0; i < list.length; i++) {
             const item = list[i]!;
             const result = demoteExpiredLines(item.lines, observations, now);
             if (!result.demoted) continue;
             const nextVersion = item.version + 1;
-            const updated = formatRecord({
+            list[i] = {
               ...item,
               version: nextVersion,
               updatedAt: now,
               updatedBy: 'plugin:model-profiles',
               updatedByModel: null,
               lines: result.next,
-            });
-            list[i] = updated;
+            };
             store.appendHistory({
               key: item.key,
               kind,
@@ -417,8 +358,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         processList(book.clients, 'client');
 
         if (demoted.length) {
-          book.sources = sourcesAvailability();
-          store.saveBook(book, observations.size);
+          store.saveBook(book);
           store.saveWakeupState(wakeupState);
           emitChanged();
         }
@@ -458,28 +398,20 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           }
         }
         store.replaceAllObservations(observations);
-        saveAllMeasured();
+        emitChanged();
         return { count: observations.size, sources: sourcesAvailability() };
       };
 
       // Hydrate verified model family tags and register them with the shared models service.
-      const initialBook = readBook();
-      syncVerifiedTags(initialBook.models);
+      syncVerifiedTags(readBook().models);
       ctx.effect(models.registerFamilyResolver((model) => (
         resolverPreviewOverride && resolverPreviewOverride.key === model
           ? resolverPreviewOverride.tags
           : verifiedTagsByModel.get(model)
       )));
 
-      // Initialize view.json and initial profiles.json for the plugin topic.
-      if (topics.get(pluginTopic.id)?.archivedAt === null) {
-        store.ensureView();
-        initialBook.models = initialBook.models.map((record) => {
-          const families = models.familiesOf(record.key);
-          return sameStringArray(record.families, families) ? record : formatRecord({ ...record, families });
-        });
-        initialBook.sources = sourcesAvailability();
-        store.saveBook(initialBook, observations.size);
+      if (ctx.runtime.has('push')) {
+        ctx.effect(ctx.get('push').forward('profiles.changed'));
       }
 
       // Start all sources.
@@ -494,7 +426,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
       let providers = optional.map(instanceOf);
       ctx.on('plugin.changed', () => {
         const next = optional.map(instanceOf);
-        if (next.some((one, i) => one !== providers[i])) saveAllMeasured();
+        if (next.some((one, i) => one !== providers[i])) emitChanged();
         providers = next;
       });
 
@@ -516,7 +448,7 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         topics: () => [pluginTopic.id],
         docs(topicId: string) {
           if (topicId !== pluginTopic.id) return [];
-          const book = readBook();
+          const book = buildBook();
           return [
             ...book.models.map((item) => ({
               id: `model:${item.key}`,
@@ -534,8 +466,16 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
 
       ctx.provide('modelProfiles', { rebuild, checkExpiry, checkWakeup });
 
-      // ── Operations (profiles group, agent: true) ──────────────────────────
+      // ── Operations (profiles group) ────────────────────────────────────────
       ctx.effect(entry.group('profiles', '模型画像与客户端画像：查画像、查证据、记观察、写画像与重建索引'));
+
+      ctx.effect(entry.op({
+        name: 'profiles.book',
+        about: '读取完整的模型与客户端画像视图数据（实时计算实测统计与来源状态）。',
+        input: object({}),
+        http: ['GET', '/api/plugins/model-profiles/book'],
+        run: () => buildBook(),
+      }));
 
       ctx.effect(entry.op({
         name: 'profiles.get',
@@ -873,40 +813,37 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
           }
 
           const nextVersion = (current?.version ?? 0) + 1;
-          const measured = computeMeasured([...observations.values()], key, kind, now);
-          const nextRecord = formatRecord({
+          const storedRecord: StoredProfileRecord = {
             key,
             kind,
-            ...(kind === 'model' ? {
-              families: effectiveFamilies,
-              verifiedFamilies: familyTag?.verifiedFamilies,
-              pendingFamilies: familyTag?.pendingFamilies,
-            } : {}),
+            ...(kind === 'model' && familyTag?.verifiedFamilies?.length ? { verifiedFamilies: familyTag.verifiedFamilies } : {}),
+            ...(kind === 'model' && familyTag?.pendingFamilies ? { pendingFamilies: familyTag.pendingFamilies } : {}),
             version: nextVersion,
             updatedAt: now,
             updatedBy: callerId,
             updatedByModel: callerModel,
-            measured,
             lines: validated,
+          };
+          const measured = computeMeasured([...observations.values()], key, kind, now);
+          const nextRecord = formatRecord({
+            ...storedRecord,
+            ...(kind === 'model' ? { families: effectiveFamilies } : {}),
+            measured,
           }, nextBootstrapped);
 
           const idx = list.findIndex((item) => item.key === key);
-          if (idx >= 0) list[idx] = nextRecord;
-          else list.push(nextRecord);
+          if (idx >= 0) list[idx] = storedRecord;
+          else list.push(storedRecord);
 
-          book.sources = sourcesAvailability();
-          store.saveBook(book, observations.size);
+          store.saveBook(book);
           if (kind === 'model') {
             knownModelKeys.add(key);
-            dirtyMeasuredModels.delete(key);
             const norm = normalizeModelKey(key);
             if (familyTag?.verifiedFamilies?.length) {
               verifiedTagsByModel.set(norm, [...familyTag.verifiedFamilies]);
             } else {
               verifiedTagsByModel.delete(norm);
             }
-          } else {
-            dirtyMeasuredClients.delete(key);
           }
           store.appendHistory({
             key,

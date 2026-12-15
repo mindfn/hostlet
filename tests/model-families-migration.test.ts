@@ -174,6 +174,7 @@ test('migrated profiles.json boots host directly into bootstrapped steady-state 
   await t1.close(true);
 
   // Overwrite with legacy profiles.json (4 disjoint families + 1 untagged fusion model).
+  mkdirSync(join(home, 'topics', pluginTopic.id, 'data'), { recursive: true });
   writeFileSync(profilesFile, JSON.stringify({
     schemaVersion: 1,
     updatedAt: 1796218410071,

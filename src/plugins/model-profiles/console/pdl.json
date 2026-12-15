@@ -1,0 +1,141 @@
+{
+  "ns": "modelProfiles",
+  "i18n": {
+    "zh": {
+      "title": "模型画像",
+      "about": "按实际模型 ID 与客户端分别维护，结论基于跨系列判断证据并自动过期",
+      "modelsTitle": "模型画像",
+      "noModels": "还没有模型画像。随着回合与跨系列观察积累，画像会自动生成。",
+      "clientsTitle": "客户端画像",
+      "noClients": "还没有客户端画像。"
+    },
+    "en": {
+      "title": "Model Profiles",
+      "about": "Maintained by actual model ID and client adapter with cross-family evidence and automatic expiry",
+      "modelsTitle": "Model Profiles",
+      "noModels": "No model profiles yet. Profiles will appear as turns and cross-family observations accumulate.",
+      "clientsTitle": "Client Profiles",
+      "noClients": "No client profiles yet."
+    }
+  },
+  "topicViews": [
+    {
+      "id": "model-profiles.board",
+      "title": "t:modelProfiles.title",
+      "icon": "chart",
+      "about": "t:modelProfiles.about",
+      "places": [
+        "main",
+        "panel"
+      ],
+      "defaultPanel": "chat"
+    }
+  ],
+  "requests": {
+    "book": {
+      "path": "book",
+      "invalidateOn": [
+        "profiles.changed",
+        "plugin.changed"
+      ]
+    }
+  },
+  "views": {
+    "model-profiles.board": {
+      "sources": {
+        "profiles": "book"
+      },
+      "blocks": [
+        {
+          "type": "stats",
+          "from": "$.profiles.stats"
+        },
+        {
+          "type": "section",
+          "id": "models",
+          "title": "t:modelProfiles.modelsTitle",
+          "help": "t:modelProfiles.about",
+          "blocks": [
+            {
+              "type": "empty",
+              "when": "$.profiles.noModels",
+              "text": "t:modelProfiles.noModels"
+            },
+            {
+              "type": "list",
+              "id": "modelsRows",
+              "from": "$.profiles.models",
+              "expand": "many",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "title": "@caption",
+                "more": [
+                  {
+                    "type": "markdown",
+                    "text": "@card"
+                  }
+                ],
+                "expand": [
+                  {
+                    "type": "each",
+                    "from": "@pending",
+                    "itemKey": "@text",
+                    "blocks": [
+                      {
+                        "type": "markdown",
+                        "text": "@text"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "type": "section",
+          "id": "clients",
+          "title": "t:modelProfiles.clientsTitle",
+          "blocks": [
+            {
+              "type": "empty",
+              "when": "$.profiles.noClients",
+              "text": "t:modelProfiles.noClients"
+            },
+            {
+              "type": "list",
+              "id": "clientsRows",
+              "from": "$.profiles.clients",
+              "expand": "many",
+              "row": {
+                "layout": "two",
+                "key": "@key",
+                "title": "@caption",
+                "more": [
+                  {
+                    "type": "markdown",
+                    "text": "@card"
+                  }
+                ],
+                "expand": [
+                  {
+                    "type": "each",
+                    "from": "@pending",
+                    "itemKey": "@text",
+                    "blocks": [
+                      {
+                        "type": "markdown",
+                        "text": "@text"
+                      }
+                    ]
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
