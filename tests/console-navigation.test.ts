@@ -1707,7 +1707,9 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
     HL.owner.handle = 'agent2';
     HLP.adapters = [
       {
-        name: 'agent', title: 'Client', detected: { installed: true }, capabilities: { keys: [], command: 'agent-cli' },
+        name: 'agent', title: 'Client', icon: '/clients/codex.svg',
+        detected: { installed: true, version: 'codex-cli 0.177.1' },
+        capabilities: { detect: true, append: true, keys: ['openai-responses'], command: 'agent-cli' },
         memberTemplate: {
           name: 'Dex', avatarPath: '/avatars/codex.svg', color: { primary: '#123C34' },
           options: { handoffAt: 0.8, env: { LANG: 'zh' } },
@@ -1720,6 +1722,18 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
       {
         name: 'custom-acp', title: 'Custom ACP', detected: { installed: true }, capabilities: { detect: true, options: true, keys: [], command: 'custom-acp --stdio', requiresCommand: false },
         memberTemplate: { name: 'Custom', options: { handoffAt: 0.7 } },
+      },
+      {
+        name: 'missing-cli', title: 'Missing CLI', icon: '/clients/kimi.svg',
+        detected: { installed: false, note: '没有找到 kimi 命令' },
+        capabilities: { detect: true, append: false, keys: ['openai'], command: 'kimi' },
+        memberTemplate: { name: 'Umbra', avatarPath: '/avatars/kimi.svg' },
+      },
+      {
+        name: 'missing-bare', title: 'Missing Bare', icon: '/clients/claude.svg',
+        detected: { installed: false },
+        capabilities: { detect: true, append: false, keys: ['anthropic'], command: 'missing' },
+        memberTemplate: { name: 'Clay', avatarPath: '/avatars/claude.svg' },
       },
     ];
     globalThis.__saved = [];
@@ -1766,9 +1780,30 @@ test('adding a client opens a pre-filled new member form, creates only on save, 
     render = () => {};
   `);
 
-  const preview = JSON.parse(run('JSON.stringify(VM.hlClients().clients[0])'));
-  assert.equal(preview.memberLabel, 'Dex 3 · @agent3');
-  assert.deepEqual(preview.identity, { name: 'Dex 3', avatarPath: '/avatars/codex.svg' });
+  const clients = JSON.parse(run('JSON.stringify(VM.hlClients().clients)'));
+  assert.deepEqual(clients[0], {
+    name: 'agent', title: 'Client',
+    identity: { name: 'Client', avatarPath: '/clients/codex.svg', color: { primary: '#123C34' } },
+    sub: 'codex-cli 0.177.1',
+  }, 'client picker shows client icon and detected version without member preview, capabilities, or status column');
+  assert.deepEqual(clients[1], {
+    name: 'acp', title: '通用 ACP',
+    identity: { name: '通用 ACP' },
+    sub: '',
+  }, 'client without icon or version falls back cleanly');
+  assert.deepEqual(clients[3], {
+    name: 'missing-cli', title: 'Missing CLI',
+    identity: { name: 'Missing CLI', avatarPath: '/clients/kimi.svg' },
+    sub: '没有找到 kimi 命令',
+  }, 'missing client with a detection note keeps one subtitle without duplicating a status badge');
+  assert.deepEqual(clients[4], {
+    name: 'missing-bare', title: 'Missing Bare',
+    identity: { name: 'Missing Bare', avatarPath: '/clients/claude.svg' },
+    sub: '未检测到默认命令',
+  }, 'missing client without a detection note falls back to the missing-command hint in sub');
+  const clientRow = pdl.views['dlg.hlClients'].blocks[0].row;
+  assert.equal(clientRow.inline, undefined, 'dlg.hlClients drops redundant inline member preview');
+  assert.equal(clientRow.aside, undefined, 'dlg.hlClients omits shared aside column so narrow viewports keep versions readable');
   run("hlQuickMember(HLP.adapters[0]).options.env.LANG = 'en'");
   assert.equal(run('HLP.adapters[0].memberTemplate.options.env.LANG'), 'zh');
 

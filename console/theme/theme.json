@@ -1133,15 +1133,8 @@
      "sec": "{0} 秒",
      "min": "{0} 分钟",
      "hour": "{0} 小时",
-     "clientRegistered": "已注册",
-     "clientDetected": "已检测到默认命令",
      "clientMissing": "未检测到默认命令",
      "noClients": "没有已注册的客户端。",
-     "clientUsedBy": "已有 {0} 个成员使用",
-     "clientAppendYes": "回合进行中能收新消息",
-     "clientAppendNo": "回合进行中不收新消息",
-     "clientKeysYes": "可用密钥（{0}）",
-     "clientKeysNo": "只用它自己的登录",
      "pickImage": "选择图片",
      "removeAvatar": "移除头像",
      "avatarLabel": "头像",
@@ -2699,15 +2692,8 @@
      "sec": "{0}s",
      "min": "{0}m",
      "hour": "{0}h",
-     "clientRegistered": "Registered",
-     "clientDetected": "Default command detected",
      "clientMissing": "Default command not detected",
      "noClients": "No registered clients.",
-     "clientUsedBy": "Used by {0} members",
-     "clientAppendYes": "accepts follow-ups mid-turn",
-     "clientAppendNo": "no follow-ups mid-turn",
-     "clientKeysYes": "API keys ({0})",
-     "clientKeysNo": "uses its own sign-in only",
      "pickImage": "Choose image",
      "removeAvatar": "Remove avatar",
      "avatarLabel": "Avatar",
@@ -4710,24 +4696,6 @@
         }
        ],
        "title": "@title",
-       "inline": [
-        {
-         "text": "@memberLabel",
-         "variant": "meta"
-        }
-       ],
-       "aside": [
-        [
-         {
-          "dot": "@tone",
-          "tip": "@state"
-         },
-         {
-          "text": "@state",
-          "variant": "meta"
-         }
-        ]
-       ],
        "sub": "@sub",
        "cols": [
         {

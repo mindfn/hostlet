@@ -4688,7 +4688,7 @@ VM.hlMembers = function () {
     })
   };
 };
-/* A client's preview and its Add button use the same defaults and the same next free @ name. */
+/* Adding a client starts a member draft from its template with the next free @ name. */
 function hlQuickMember(adapter) {
   const template = adapter.memberTemplate || {}, base = template.name || adapter.title.split('（')[0];
   const identities = hlIdentities();
@@ -4702,14 +4702,13 @@ function hlQuickMember(adapter) {
 }
 VM.hlClients = function () {
   return { empty: tc(HLP.adapters ? 'hl.members.noClients' : 'hl.pdl.s147'), clients: (HLP.adapters || []).map(function (a) {
-    const has = HL.members.filter(function (m) { return m.adapter === a.name; }).length;
-    const state = !a.capabilities.detect ? 'clientRegistered' : a.detected.installed ? 'clientDetected' : 'clientMissing';
-    const draft = hlQuickMember(a);
-    return { name: a.name, title: a.title, identity: { name: draft.name, avatarPath: draft.avatarPath },
-      memberLabel: draft.name + ' · @' + draft.handle, tone: a.detected.installed ? 'ok' : 'off', state: tc('hl.members.' + state),
-      sub: [a.detected.version || a.detected.note, has && tc('hl.members.clientUsedBy', has),
-        tc(a.capabilities.append ? 'hl.members.clientAppendYes' : 'hl.members.clientAppendNo'),
-        a.capabilities.keys.length ? tc('hl.members.clientKeysYes', a.capabilities.keys.join(tc('hl.common.sepList'))) : tc('hl.members.clientKeysNo')].filter(Boolean).join(' · ') };
+    const missing = a.capabilities.detect && !a.detected.installed;
+    return {
+      name: a.name,
+      title: a.title,
+      identity: { name: a.title, avatarPath: a.icon, color: a.memberTemplate?.color },
+      sub: a.detected.version || a.detected.note || (missing ? tc('hl.members.clientMissing') : ''),
+    };
   }) };
 };
 CHANGES.hlDefault = function (e) { hlFetch('PUT', '/api/config', { scope: 'settings', updates: { 'a2a.defaultMember': e.target.value } }).then(function () { return hlReload('members'); }).catch(hlFail); };
