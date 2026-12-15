@@ -1,44 +1,32 @@
 import { existsSync, writeFileSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
+import semver from 'semver';
 import { acpClientPlugin, windowTokens, upstreamCode } from '@hostlet/adapter-kit';
 import type { Home } from 'hostlet/sdk';
 import * as sdk from 'hostlet/sdk';
 
 const runOpencode = promisify(execFile);
 
-/**
- * Whether this opencode exposes the Google AI Ultra plan sign-in. It is a v2 integration (`google-ai-plan`) that also
- * shipped disabled behind a flag in an earlier v2 patch, so the version alone is not enough: ask the client itself,
- * non-interactively, which methods the integration offers. Runs in its own data dir so the probe never creates a
- * database in the owner's opencode data. Detected once at load, so an in-place upgrade is picked up on plugin reload.
- */
-function supportsPlanSignIn(home: Home): boolean {
-  try {
-    const out = execFileSync('opencode', ['--version'], { encoding: 'utf8', timeout: 5_000 });
-    const major = Number(/(\d+)\./.exec(out)?.[1]);
-    if (!Number.isFinite(major) || major < 2) return false; // v1 has no such integration; skip the probe.
-  } catch {
-    return false;
-  }
-  const temp = home.storage.temporary('opencode-plan-probe');
-  try {
-    const probe = spawnSync('opencode', ['--standalone', 'auth', 'login', 'google-ai-plan', '--method', '__hostlet_probe'], {
-      encoding: 'utf8', timeout: 10_000, input: '',
-      env: {
-        ...process.env,
-        OPENCODE_CONFIG: undefined, OPENCODE_DB: undefined, OPENCODE_CONFIG_DIR: undefined,
-        XDG_DATA_HOME: join(temp.path, 'data'), XDG_CONFIG_HOME: join(temp.path, 'config'), XDG_CACHE_HOME: join(temp.path, 'cache'),
-      },
-    });
-    return /Available:\s*google\b/.test(`${probe.stdout ?? ''}\n${probe.stderr ?? ''}`);
-  } catch {
-    return false;
-  } finally {
-    temp.release();
-  }
+// OpenCode 2.5.0 required an experimental flag. 2.5.1 ships Google AI Ultra in every build.
+// Asking auth login for a fictitious method starts a server and downloads the model catalog.
+function versionProbe() {
+  let cached: { key: string; result: Promise<string | undefined> } | undefined;
+  return async (command: string, args: readonly string[]) => {
+    const path = await sdk.commandPath(command);
+    const file = path && await stat(path).catch(() => undefined);
+    if (!file) return undefined;
+    const key = JSON.stringify([path, sdk.fileVersion(file), args]);
+    if (cached?.key === key) return cached.result;
+    const result = sdk.firstLine(command, args);
+    cached = { key, result };
+    const version = await result;
+    if (!version && cached?.result === result) cached = undefined;
+    return version;
+  };
 }
 
 /**
@@ -100,9 +88,9 @@ export function planLogout(stdout: string): [string, ...string[]] | undefined {
  * picks another. Appending during a turn has not been measured, so it is not declared.
  */
 export function opencodeAdapterPlugin(home: Home) {
-  const planSignIn = supportsPlanSignIn(home);
+  const firstLine = versionProbe();
   return acpClientPlugin(
-    sdk,
+    { ...sdk, firstLine },
     {
       id: 'opencode', title: 'opencode', command: 'opencode', args: ['acp'],
       memberTemplate: { name: 'Tilde', color: { primary: '#3DD6D0' }, avatarPath: '/avatars/opencode.svg', options: { handoffAt: 0.85 } },
@@ -137,49 +125,53 @@ export function opencodeAdapterPlugin(home: Home) {
       // The account directory isolates the data dir, database and config, and each account gets its own private
       // service, so it never reads the owner's login, legacy auth.json or another account's; HOME and XDG_CONFIG_HOME
       // stay untouched so the member's tools keep their usual git/gh environment.
-      ...(planSignIn ? {
-        account: {
-          // The account directory holds only the client database. Prime it once with an isolated data dir so v2's
-          // legacy credential import reads nothing from the owner's data; after that the member runs with its real
-          // HOME/XDG and this database, so its tools keep their usual git/gh environment.
-          async env(dir) {
-            const db = join(dir, 'opencode.db');
-            if (!existsSync(db)) {
-              await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], {
-                cwd: dir, timeout: 30_000, encoding: 'utf8',
-                env: {
-                  ...process.env,
-                  OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_DB: db,
-                  XDG_DATA_HOME: join(dir, 'prime', 'data'), XDG_CONFIG_HOME: join(dir, 'prime', 'config'), XDG_CACHE_HOME: join(dir, 'prime', 'cache'),
-                },
-              });
-            }
-            return { OPENCODE_DB: db };
-          },
-          methods: [{
-            id: 'google-ai-plan', name: 'Google AI Ultra',
-            async checkLogin(dir, env) {
-              const db = join(dir, 'opencode.db');
-              if (!existsSync(db)) return false;
-              // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
-              const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
-                { cwd: dir, env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' });
-              return planSignedIn(stdout);
-            },
-            login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
-            // v2 needs the credential id or label when no terminal is attached; decide from the list at execution time.
-            logout: (env) => {
-              const credentials = { cwd: tmpdir(), env: { ...process.env, ...env }, timeout: 15_000, encoding: 'utf8' as const };
-              try {
-                return planLogout(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials)));
-              } catch (error) {
-                throw new sdk.HttpError(409, error instanceof Error ? error.message : '无法确定要注销的凭据');
-              }
-            },
-            loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },
-          }],
+      account: {
+        async available() {
+          const line = await firstLine('opencode', ['--version']);
+          const version = line && semver.parse(line.replace(/^opencode\s+/i, ''));
+          return !!version && semver.gte(version, '2.5.1');
         },
-      } : {}),
+        // The account directory holds only the client database. Prime it once with an isolated data dir so v2's
+        // legacy credential import reads nothing from the owner's data; after that the member runs with its real
+        // HOME/XDG and this database, so its tools keep their usual git/gh environment.
+        async env(dir) {
+          const db = join(dir, 'opencode.db');
+          if (!existsSync(db)) {
+            await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], {
+              cwd: dir, timeout: 30_000, encoding: 'utf8',
+              env: {
+                ...process.env,
+                OPENCODE_CONFIG: undefined, OPENCODE_CONFIG_DIR: undefined, OPENCODE_DB: db,
+                OPENCODE_DISABLE_MODELS_FETCH: '1',
+                XDG_DATA_HOME: join(dir, 'prime', 'data'), XDG_CONFIG_HOME: join(dir, 'prime', 'config'), XDG_CACHE_HOME: join(dir, 'prime', 'cache'),
+              },
+            });
+          }
+          return { OPENCODE_DB: db };
+        },
+        methods: [{
+          id: 'google-ai-plan', name: 'Google AI Ultra',
+          async checkLogin(dir, env) {
+            const db = join(dir, 'opencode.db');
+            if (!existsSync(db)) return false;
+            // A failed or unparseable list is an unknown state, not a confirmed sign-out: let both throw.
+            const { stdout } = await runOpencode('opencode', ['--standalone', 'auth', 'list', '--format', 'json'],
+              { cwd: dir, env: { ...process.env, ...env, OPENCODE_DISABLE_MODELS_FETCH: '1' }, timeout: 15_000, encoding: 'utf8' });
+            return planSignedIn(stdout);
+          },
+          login: ['opencode', '--standalone', 'auth', 'login', 'google-ai-plan'],
+          // v2 needs the credential id or label when no terminal is attached; decide from the list at execution time.
+          logout: (env) => {
+            const credentials = { cwd: tmpdir(), env: { ...process.env, ...env, OPENCODE_DISABLE_MODELS_FETCH: '1' }, timeout: 15_000, encoding: 'utf8' as const };
+            try {
+              return planLogout(String(execFileSync('opencode', ['--standalone', 'auth', 'list', '--format', 'json'], credentials)));
+            } catch (error) {
+              throw new sdk.HttpError(409, error instanceof Error ? error.message : '无法确定要注销的凭据');
+            }
+          },
+          loginBrowser: { endpoint: 'https://accounts.google.com/o/oauth2/v2/auth', env: { BROWSER: 'none' } },
+        }],
+      },
       // With an API key: a provider of its own in the config file (which SDK adapter speaks the key's protocol, the
       // address, the key), holding the one model the member chose. Its model option then takes `hostlet/<model>`.
       keys: { protocols: ['openai', 'openai-responses', 'anthropic', 'gemini'], value: (id) => `hostlet/${id}` },

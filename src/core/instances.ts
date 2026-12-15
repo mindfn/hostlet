@@ -7,7 +7,7 @@ import { object, type FromSchema } from './ops.ts';
 import { configOwnership } from './config.ts';
 import { localizeText, type ConfigField } from './config-schema.ts';
 import type { Home } from './home.ts';
-import { SessionGoneError } from './types.ts';
+import { availableAccount, SessionGoneError } from './types.ts';
 import type { Adapter, ApplyDimension, ApplyMode, ClientSession, Instance, InstanceEvent, McpServer, Member, QuotaContext, QuotaWindow, ResolvedKey, SessionRefresh, StartInput, TurnInput } from './types.ts';
 import { errorText, log } from './util.ts';
 
@@ -1360,33 +1360,39 @@ export const instancesPlugin = (home: Home): Plugin => ({
     ctx.effect(entry.op({
       name: 'members.adapters', about: '列出宿主支持的客户端、安装情况和适配器能力。',
       http: ['GET', '/api/adapters'], agent: true,
-      run: () => Promise.all(instances.adapters().map(async ({ name, adapter }) => ({
-        name,
-        title: adapter.title,
-        memberTemplate: adapter.memberTemplate,
-        icon: adapter.icon,
-        applies: adapter.applies,
-        // What this client can do, as its adapter declares it. The console shows it; the host acts on the same declarations.
-        capabilities: {
-          detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
-          keys: adapter.protocols ?? [], account: !!adapter.account,
-          ...(adapter.account ? {
-            accountMethods: adapter.account.methods.map((method) => ({
-              id: method.id,
-              name: method.name,
-              ...(method.token ? {
-                token: {
-                  label: method.token.label,
-                  ...(method.token.placeholder ? { placeholder: method.token.placeholder } : {}),
-                  ...(method.token.help ? { help: method.token.help } : {}),
-                },
-              } : {}),
-            })),
-          } : {}),
-          command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
-        },
-        detected: adapter.detect ? await adapter.detect().catch((error) => ({ installed: false, note: String(error) })) : { installed: true },
-      }))),
+      run: () => Promise.all(instances.adapters().map(async ({ name, adapter }) => {
+        const [account, detected] = await Promise.all([
+          availableAccount(adapter.account).catch(() => undefined),
+          adapter.detect ? adapter.detect().catch((error) => ({ installed: false, note: String(error) })) : { installed: true },
+        ]);
+        return {
+          name,
+          title: adapter.title,
+          memberTemplate: adapter.memberTemplate,
+          icon: adapter.icon,
+          applies: adapter.applies,
+          // What this client can do, as its adapter declares it. The console shows it; the host acts on the same declarations.
+          capabilities: {
+            detect: !!adapter.detect, options: !!adapter.options, quota: !!adapter.quota, append: adapter.append === true,
+            keys: adapter.protocols ?? [], account: !!account,
+            ...(account ? {
+              accountMethods: account.methods.map((method) => ({
+                id: method.id,
+                name: method.name,
+                ...(method.token ? {
+                  token: {
+                    label: method.token.label,
+                    ...(method.token.placeholder ? { placeholder: method.token.placeholder } : {}),
+                    ...(method.token.help ? { help: method.token.help } : {}),
+                  },
+                } : {}),
+              })),
+            } : {}),
+            command: adapter.command ?? '', requiresCommand: adapter.requiresCommand === true, sessions: !!adapter.sessions,
+          },
+          detected,
+        };
+      })),
     }));
     const OPTIONS_CACHE_TTL_MS = 600_000;
     const OPTIONS_CACHE_MAX = 32;
