@@ -11,7 +11,7 @@ function packageDir(home: string, name: string) {
 
 function useSdk(source: string) {
   return source
-    .replace(/^(import .* from ')(?:\.\.\/)+(?:core|runtime)\/[^'\n]+';$/gm, "$1hostlet/sdk';")
+    .replace(/^(import .* from ')(?:\.\.\/)+(?:core|runtime|sdk)\/[^'\n]+';$/gm, "$1hostlet/sdk';")
     .replace("declare module '../../runtime/runtime.ts'", "declare module 'hostlet/sdk'");
 }
 
@@ -120,22 +120,23 @@ export default {
   return { plans: { ...plans, skill, skillFile }, baseEcho, echo };
 }
 
-/** Keep memory's own modules and assets together while replacing its imports of host modules. */
+/** Keep fts-tree's own modules and assets together while replacing its imports of host modules. */
 export function installSdkMemoryAndBridge(home: string) {
   const memory = packageDir(home, 'external-memory');
-  const memorySource = fileURLToPath(new URL('../../src/plugins/memory/', import.meta.url));
+  const memorySource = fileURLToPath(new URL('../../src/plugins/fts-tree/', import.meta.url));
   cpSync(memorySource, memory.dir, { recursive: true });
   for (const file of readdirSync(memory.dir, { recursive: true, encoding: 'utf8' }).filter((name) => name.endsWith('.ts'))) {
     const path = join(memory.dir, file);
     writeFileSync(path, useSdk(readFileSync(path, 'utf8')));
   }
   const entry = readFileSync(memory.entry, 'utf8')
-    .replace("name: 'memory',", `name: '${memory.name}',`)
-    .replace("plugin: 'memory'", 'plugin: ctx.name');
+    .replace("name: 'fts-tree',", `name: '${memory.name}',`)
+    .replace("plugin: 'fts-tree'", 'plugin: ctx.name')
+    .replace(/id: 'fts-tree'/g, `id: '${memory.name}'`);
   writeFileSync(memory.entry, entry);
   const manifestPath = join(memory.dir, 'plugin.yaml');
-  writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replace(/^pluginId: memory$/m, `pluginId: ${memory.name}`));
-  consoleNamespace(memory.dir, 'memory', memory.name);
+  writeFileSync(manifestPath, readFileSync(manifestPath, 'utf8').replace(/^pluginId: fts-tree$/m, `pluginId: ${memory.name}`));
+  consoleNamespace(memory.dir, 'fts-tree', memory.name);
 
   const bridge = packageDir(home, 'external-stdio-bridge');
   const bridgeSource = fileURLToPath(new URL('./sdk-stdio-bridge/', import.meta.url));

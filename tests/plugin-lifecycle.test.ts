@@ -149,19 +149,18 @@ test('an asynchronous service binding cannot leak into a replacement provider', 
 
 test('falling back to a working implementation preserves the failed boot record and its notice', async (t) => {
   const home = testDirectory('boot-fallback-');
-  const installed = ['test-a', 'test-b'].map((id) => {
-    const path = join(home, 'plugins', id);
-    mkdirSync(path, { recursive: true });
-    writeFileSync(join(path, 'plugin.yaml'), 'pluginId: ' + id + '\nimplements: [memory]\n');
-    const body = id === 'test-a' ? "throw new Error('primary failed')" : "ctx.implement('memory', {})";
-    writeFileSync(join(path, 'index.mjs'), 'export default {name: ' + JSON.stringify(id) + ', start(ctx) {' + body + '}};');
-    return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
-  });
-  writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed }));
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['fts-tree'] }));
+  const path = join(home, 'plugins', 'test-a');
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, 'plugin.yaml'), 'pluginId: test-a\nimplements: [memory]\n');
+  writeFileSync(join(path, 'index.mjs'), 'export default {name: "test-a", start() {throw new Error("primary failed")}};');
+  writeFileSync(join(home, 'plugins.json'), JSON.stringify({
+    installed: [{ id: 'test-a', version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 }],
+  }));
   const h = await testHost(home);
   t.after(() => h.close());
   const { runtime } = h.host;
-  assert.equal(runtime.implementation('memory')?.plugin, 'test-b');
+  assert.equal(runtime.implementation('memory')?.plugin, 'fts-tree');
   assert.equal(runtime.list().find((p) => p.name === 'test-a')?.state, 'failed');
   const notices = runtime.get('notices').list().filter((n) => n.key === 'plugin.failed:test-a');
   assert.equal(notices.length, 1);
@@ -171,21 +170,28 @@ test('falling back to a working implementation preserves the failed boot record 
 test('ready failure promotes an actual standby before settling, without retrying failed providers', async (t) => {
   const home = testDirectory('ready-fallback-');
   writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.startTimeoutMs': 500 }));
+  const noopFts = join(home, 'plugins', 'fts-tree');
+  mkdirSync(noopFts, { recursive: true });
+  writeFileSync(join(noopFts, 'plugin.yaml'), 'pluginId: fts-tree\n');
+  writeFileSync(join(noopFts, 'index.mjs'), "export default { name: 'fts-tree', start() {} };");
   const steps = {
     'test-a': "throw new Error('ready failed')",
     'test-b': 'return new Promise(() => {})',
     'test-c': "ctx.provide('probeValue', 3)",
   };
-  const installed = Object.entries(steps).map(([id, ready]) => {
-    const path = join(home, 'plugins', id);
-    mkdirSync(path, { recursive: true });
-    writeFileSync(join(path, 'plugin.yaml'), 'pluginId: ' + id + '\nimplements: [memory]\n');
-    writeFileSync(join(path, 'index.mjs'), `export default { name: '${id}', start(ctx) {
-      ctx.implement('memory', {});
-      ctx.hook('host.ready', () => { ${ready}; });
-    }};`);
-    return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
-  });
+  const installed = [
+    { id: 'fts-tree', version: null, source: { kind: 'local-directory', path: noopFts }, installedAt: 0, updatedAt: 0 },
+    ...Object.entries(steps).map(([id, ready]) => {
+      const path = join(home, 'plugins', id);
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, 'plugin.yaml'), 'pluginId: ' + id + '\nimplements: [memory]\n');
+      writeFileSync(join(path, 'index.mjs'), `export default { name: '${id}', start(ctx) {
+        ctx.implement('memory', {});
+        ctx.hook('host.ready', () => { ${ready}; });
+      }};`);
+      return { id, version: null, source: { kind: 'local-directory', path }, installedAt: 0, updatedAt: 0 };
+    }),
+  ];
   writeFileSync(join(home, 'plugins.json'), JSON.stringify({ installed }));
   const settled: string[][] = [];
   let readyCount = 0;
@@ -209,7 +215,7 @@ test('ready failure promotes an actual standby before settling, without retrying
 test('ready failure of a dual provider restores both groups before settling in either install order', async (t) => {
   for (const ids of [['test-a', 'test-b'], ['test-b', 'test-a']]) {
     const home = testDirectory('dual-ready-');
-    writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['cards'] }));
+    writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['cards', 'fts-tree'] }));
     const installed = ids.map((id) => {
       const path = join(home, 'plugins', id);
       mkdirSync(path, { recursive: true });
@@ -236,9 +242,9 @@ test('ready failure of a dual provider restores both groups before settling in e
     } }]);
     t.after(() => h.close());
     assert.deepEqual(snapshots, [{
-      memory: 'test-b', prompt: 'cards', failed: [{ name: 'test-a', error: 'ready of A' }],
+      memory: 'fts-tree', prompt: 'cards', failed: [{ name: 'test-a', error: 'ready of A' }],
     }]);
-    assert.deepEqual(h.config.get('settings', 'plugins.disabled'), ['test-a']);
+    assert.deepEqual(h.config.get<string[]>('settings', 'plugins.disabled').toSorted(), ['test-a', 'test-b']);
     const notices = h.host.runtime.get('notices').list().filter((n) => n.key?.startsWith('plugin.failed:'));
     assert.deepEqual(notices.map((n) => n.key), ['plugin.failed:test-a']);
   }

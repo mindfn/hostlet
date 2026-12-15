@@ -126,13 +126,18 @@ test('the built SDK serves its public contract over HTTP and in process, with us
     import {
       createClient, address, object, array, HttpError, ArgsError, HANDLED, packageRoot, mentions, SessionGoneError, startChild,
       conditionSchema, readCondition, evaluateCondition, describeCondition, readConditionPath,
+      createMemoryCorpus, mountMemoryPlugin, tokenize,
       type Child, type Condition, type Ctx, type Events, type Plugin, type Disposer, type Adapter, type Instance, type InstanceContext,
       type InstanceEvent, type TurnAttachment, type TurnInput, type Op, type Caller, type Schema,
       type ConsoleFragment, type Sender, type Topic, type Message, type Member, type MentionParse,
       type TopicsCreateOutput, type TopicsAboutOutput, type PlansNoteInput,
       type PluginDelivery, type PluginMember, type PluginMemberAttachment, type PluginMemberRegistration, type SavedAttachment,
-      type MemoryDoc, type MemoryEngine, type MemoryService,
+      type MemoryCorpus, type MemoryDoc, type MemoryEngine, type MemoryService,
     } from 'hostlet/sdk';
+    void createMemoryCorpus;
+    void tokenize;
+    type _CorpusCheck = MemoryCorpus;
+    type _ServiceCheck = MemoryService;
     import { acpClientPlugin, quotaEnvironment, contextWindowOption } from 'hostlet/adapter-kit';
     void acpClientPlugin;
     void quotaEnvironment;
@@ -179,14 +184,8 @@ test('the built SDK serves its public contract over HTTP and in process, with us
           return member.send({ topicId, content: text, targets: parsed.targets, attachments: [attachment] });
         };
         void forward;
-        ctx.when('memory', (memory: MemoryService) => memory.registerEngine(ctx, engine, {
-          panel: { view: 'example.panel', fragment: { views: { 'example.panel': { blocks: [] } } } },
-          register(scope) {
-            scope.group('example', 'External memory engine');
-            scope.op({ name: 'example.inspect', about: 'Inspect the active index', http: ['GET', '/api/example/inspect'],
-              agent: true, tool: { server: 'example', name: 'example_inspect' }, run: () => engine.status() });
-          },
-        }));
+        const mounted = mountMemoryPlugin(ctx, { dir: '/tmp/sdk-fixture-index', engine });
+        void mounted.service.search('SDK fixture');
         ctx.on('resource.changed', async (change: Events['resource.changed']) => {
           const changedWork: string = change.kind === 'moved' ? change.nextResource : change.resource;
           await Promise.resolve(changedWork);
@@ -195,7 +194,7 @@ test('the built SDK serves its public contract over HTTP and in process, with us
         ctx.on('plugin.changed', (change: Events['plugin.changed']) => change.kind === 'updated' && change.name);
         ctx.on('skills.changed', (change: Events['skills.changed']) => change.kind === 'selected' && change.place);
         ctx.on('mcp.changed', (change: Events['mcp.changed']) => change.kind === 'overridden' && change.on);
-        void ctx.when('memory')?.search('SDK fixture');
+        void ctx.runtime.implementations('memory')[0]?.value.search('SDK fixture');
       },
     };
     const http = createClient({ url: 'http://127.0.0.1:4170' });
@@ -368,7 +367,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
       id: name, version: null, source: { kind: 'local-archive', filename: `${name}.tgz` }, installedAt: 1, updatedAt: 1,
     })),
   }));
-  writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['plans', 'memory'] }));
+  writeFileSync(join(home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['plans', 'fts-tree'] }));
   const scheduleConsumer = join(install, 'schedule-consumer.mts');
   writeFileSync(scheduleConsumer, `
     import type { Plugin, Services } from 'hostlet/sdk';
@@ -417,7 +416,7 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
   assert.equal(plugins.get('adapter-devin'), undefined);
   assert.equal(plugins.get(baseEcho.name), 'started');
   assert.equal(plugins.get(echo.name), 'started');
-  assert.equal(plugins.get('memory'), 'stopped');
+  assert.equal(plugins.get('fts-tree'), 'stopped');
   assert.equal(plugins.get(memory.name), 'started');
   assert.equal(plugins.get(bridge.name), 'started');
   const member = host.runtime.get('members').save({ name: 'Tester', handle: 'tester', adapter: 'echo' });
@@ -528,14 +527,20 @@ test('an installed host loads independent plugins through the SDK', async (t) =>
 
     const page = (await pdl())[memory.name]?.views['page.memory'];
     assert.equal(page?.route, 'memory');
-    assert.equal(page?.vm, `plugin:${memory.name}/hlMemory`);
-    assert.doesNotMatch(await opening(topic.id), /`#memory`/, 'plugin page addresses stay out of static session.init');
+    assert.equal(page?.vm, `plugin:${memory.name}/view`);
+    const promptText = await opening(topic.id);
+    assert.doesNotMatch(promptText, /`#memory`/, 'plugin page addresses stay out of static session.init');
+    assert.match(promptText, /memory_search/, 'active memory plugin supplies the concise session hint');
 
-    await disable(memory.name);
-    assert.deepEqual(await memoryTools(), ['memory_note', 'memory_update']);
-    assert.equal((await request('/api/memory')).status, 404);
+    const disablePreview = await request(`/api/plugins/${memory.name}/switch`, 'POST', { action: 'disable' });
+    assert.equal(disablePreview.status, 409);
+    const { plan } = await disablePreview.json() as { plan: string };
+    const switched = await json<PluginState[]>(`/api/plugins/${memory.name}/switch`, 'POST', { action: 'disable', confirm: true, plan });
+    assert.equal(switched.find((plugin) => plugin.name === memory.name)?.state, 'stopped');
+    assert.equal(switched.find((plugin) => plugin.name === 'fts-tree')?.state, 'started');
+    assert.deepEqual(await memoryTools(), ['memory_get', 'memory_note', 'memory_search', 'memory_update']);
     assert.equal((await pdl())[memory.name], undefined);
-    assert.doesNotMatch(await opening(topic.id), /`#memory`/);
+    assert.ok((await pdl())['fts-tree']?.views['page.memory'], 'built-in fts-tree takes over the memory page');
   });
 
   await t.test('a stdio child exchanges messages through the SDK and exits when disabled', async () => {

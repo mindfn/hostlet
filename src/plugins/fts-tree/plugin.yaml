@@ -1,0 +1,9 @@
+pluginId: fts-tree
+implements: [memory]
+console: console/
+name: 树结构检索
+description:
+  default: 零模型内置记忆插件。按关键词、主题关系和专名索引并查找消息、主题资料与笔记。
+  translations:
+    zh: 零模型内置记忆插件。按关键词、主题关系和专名索引并查找消息、主题资料与笔记。
+    en: Zero-model built-in memory plugin. Indexes and searches messages, topic materials, and notes using keywords, topic relations, and named entities.

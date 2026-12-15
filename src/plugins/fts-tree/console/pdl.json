@@ -1,0 +1,546 @@
+{
+ "topicViews": [
+  {
+   "id": "memory",
+   "view": "ws.memory",
+   "title": "t:ftsMemory.title",
+   "icon": "memory",
+   "group": "code",
+   "about": "t:ftsMemory.about",
+   "places": [
+    "main",
+    "panel"
+   ]
+  }
+ ],
+ "views": {
+  "page.memory": {
+   "vm": "plugin:fts-tree/view",
+   "page": true,
+   "blocks": [
+    {
+     "type": "head",
+     "title": "t:ftsMemory.title"
+    },
+    {
+     "type": "view",
+     "id": "fts.memory",
+     "data": "@"
+    }
+   ],
+   "route": "memory",
+   "space": "workspace"
+  },
+  "ws.memory": {
+   "vm": "plugin:fts-tree/view",
+   "blocks": [
+    {
+     "type": "view",
+     "id": "fts.memory",
+     "data": "@"
+    }
+   ]
+  },
+  "fts.memory": {
+   "blocks": [
+    {
+     "type": "toolbar",
+     "items": [
+      {
+       "type": "seg",
+       "label": "t:ftsMemory.title",
+       "value": "$.tab",
+       "options": "$.tabs",
+       "act": "plugin:fts-tree/tab"
+      }
+     ]
+    },
+    {
+     "type": "view",
+     "id": "fts.overview",
+     "data": "@",
+     "when": "$.showOverview"
+    },
+    {
+     "type": "view",
+     "id": "fts.search",
+     "data": "@",
+     "when": "$.showSearch"
+    },
+    {
+     "type": "view",
+     "id": "fts.notes",
+     "data": "@",
+     "when": "$.showNotes"
+    },
+    {
+     "type": "view",
+     "id": "fts.inspect",
+     "data": "@",
+     "when": "$.showInspect"
+    }
+   ]
+  },
+  "fts.overview": {
+   "bare": true,
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ftsMemory.indexSection",
+     "help": "$.engineAbout",
+     "actions": [
+      {
+       "type": "status",
+       "text": "$.engineState",
+       "tone": "$.engineTone",
+       "when": "$.engineState"
+      },
+      {
+       "type": "button",
+       "label": "t:ftsMemory.rebuild",
+       "act": "plugin:fts-tree/rebuild",
+       "when": "$.loaded",
+       "disabled": "$.busy"
+      }
+     ],
+     "blocks": [
+      {
+       "type": "settings",
+       "rows": [
+        {
+         "label": "t:ftsMemory.engineLabel",
+         "when": "$.engineTitle",
+         "control": {
+          "type": "status",
+          "text": "$.engineTitle"
+         }
+        },
+        {
+         "label": "t:ftsMemory.statusLabel",
+         "control": {
+          "type": "status",
+          "text": "$.sync",
+          "tone": "$.syncTone"
+         }
+        },
+        {
+         "label": "t:ftsMemory.corpus",
+         "when": "$.counts",
+         "value": "$.counts"
+        },
+        {
+         "label": "t:ftsMemory.lastSynced",
+         "when": "$.loaded",
+         "value": "$.syncedAt"
+        },
+        {
+         "label": "t:ftsMemory.lastRebuilt",
+         "when": "$.loaded",
+         "value": "$.rebuiltAt"
+        }
+       ]
+      },
+      {
+       "type": "notice",
+       "tone": "danger",
+       "text": "$.syncError",
+       "when": "$.syncError"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "title": "t:ftsMemory.statsSection",
+     "when": "$.engineRows",
+     "blocks": [
+      {
+       "type": "settings",
+       "from": "$.engineRows"
+      }
+     ]
+    }
+   ]
+  },
+  "fts.search": {
+   "bare": true,
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ftsMemory.tabSearch",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "component",
+         "use": "labelSearch",
+         "props": "$.search"
+        },
+        {
+         "type": "select",
+         "id": "hl-mem-mode",
+         "label": "t:ftsMemory.searchMode",
+         "options": "$.modes",
+         "value": "$.mode",
+         "change": "plugin:fts-tree/mode",
+         "disabled": "$.busy",
+         "when": "$.hasModes"
+        }
+       ]
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "$.by",
+       "when": "$.searched"
+      },
+      {
+       "type": "list",
+       "id": "hl-mem-hits",
+       "expand": "many",
+       "when": "$.searched",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cols": [
+         {
+          "v": "@score",
+          "w": "num",
+          "when": "@score"
+         }
+        ],
+        "acts": [
+         {
+          "label": "t:ftsMemory.openSource",
+          "icon": "jump",
+          "act": "plugin:fts-tree/go",
+          "args": {
+           "url": "@url"
+          },
+          "when": "@url"
+         }
+        ],
+        "expand": [
+         {
+          "type": "markdown",
+          "text": "@text"
+         }
+        ]
+       },
+       "from": "$.hits",
+       "empty": "t:ftsMemory.noHits"
+      }
+     ]
+    }
+   ]
+  },
+  "fts.notes": {
+   "bare": true,
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ftsMemory.tabNotes",
+     "actions": [
+      {
+       "type": "button",
+       "icon": "plus",
+       "label": "t:ftsMemory.addNote",
+       "act": "plugin:fts-tree/note"
+      }
+     ],
+     "blocks": [
+      {
+       "type": "list",
+       "id": "hl-mem-notes",
+       "expand": "many",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "acts": [
+         {
+          "label": "t:ftsMemory.editNote",
+          "icon": "edit",
+          "act": "plugin:fts-tree/note",
+          "args": {
+           "id": "@key"
+          },
+          "when": "@editable"
+         },
+         {
+          "label": "t:ftsMemory.deleteNote",
+          "icon": "delete",
+          "act": "plugin:fts-tree/forget",
+          "args": {
+           "id": "@key"
+          },
+          "when": "@editable"
+         }
+        ],
+        "expand": [
+         {
+          "type": "markdown",
+          "text": "@text"
+         }
+        ]
+       },
+       "from": "$.notes",
+       "empty": "t:ftsMemory.noNotes"
+      }
+     ]
+    }
+   ]
+  },
+  "fts.inspect": {
+   "bare": true,
+   "blocks": [
+    {
+     "type": "section",
+     "title": "t:ftsMemory.tabInspect",
+     "blocks": [
+      {
+       "type": "toolbar",
+       "items": [
+        {
+         "type": "component",
+         "use": "labelSearch",
+         "props": "$.inspectSearch"
+        }
+       ]
+      },
+      {
+       "type": "notice",
+       "tone": "danger",
+       "text": "$.inspectError",
+       "when": "$.inspectError"
+      },
+      {
+       "type": "text",
+       "variant": "meta",
+       "text": "t:ftsMemory.loading",
+       "when": "$.inspectLoading"
+      },
+      {
+       "type": "kv",
+       "from": "$.inspectMetrics",
+       "when": "$.inspectMetrics"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "title": "t:ftsMemory.inspectEdges",
+     "when": "$.inspectEdges",
+     "blocks": [
+      {
+       "type": "kv",
+       "from": "$.inspectEdges"
+      }
+     ]
+    },
+    {
+     "type": "section",
+     "title": "t:ftsMemory.inspectTrace",
+     "when": "$.inspectTrace",
+     "blocks": [
+      {
+       "type": "kv",
+       "from": "$.inspectTrace"
+      },
+      {
+       "type": "list",
+       "id": "fts-inspect-rows",
+       "row": {
+        "layout": "two",
+        "key": "@key",
+        "title": "@title",
+        "sub": "@sub",
+        "cols": [
+         {
+          "v": "@score",
+          "w": "num",
+          "when": "@score"
+         }
+        ]
+       },
+       "from": "$.inspectRows",
+       "empty": "t:ftsMemory.inspectNoTrace"
+      }
+     ]
+    }
+   ]
+  }
+ },
+ "ns": "ftsMemory",
+ "i18n": {
+  "zh": {
+   "title": "记忆",
+   "about": "跨主题检索、管理树结构记忆索引和笔记",
+   "tabOverview": "概览",
+   "tabSearch": "找一找",
+   "tabNotes": "笔记",
+   "tabInspect": "索引诊断",
+   "indexSection": "索引与状态",
+   "statsSection": "树结构指标",
+   "rebuild": "重建索引",
+   "engineLabel": "记忆插件",
+   "statusLabel": "状态",
+   "searchPlaceholder": "消息、文件或笔记",
+   "searchMode": "检索模式",
+   "sinceLabel": "起始时间",
+   "noHits": "没有找到。",
+   "openSource": "打开出处",
+   "addNote": "记一条",
+   "editNote": "编辑笔记",
+   "deleteNote": "彻底删除",
+   "noNotes": "还没有笔记。",
+   "kindLabel": "类型",
+   "kindTopic": "主题",
+   "kindMessage": "消息",
+   "kindNote": "笔记",
+   "kindPage": "页面小节",
+   "kindFile": "文件",
+   "syncSyncing": "正在同步索引…",
+   "syncReady": "索引已同步",
+   "syncError": "同步失败",
+   "loading": "正在读取…",
+   "cntTopic": "{0} 个主题",
+   "cntMessage": "{0} 条消息",
+   "cntNote": "{0} 条笔记",
+   "cntPage": "{0} 个页面小节",
+   "cntFile": "{0} 份文件",
+   "corpus": "语料",
+   "lastSynced": "上次同步",
+   "lastRebuilt": "上次重建",
+   "global": "全局",
+   "retired": "已退役",
+   "searchPartial": "{0} · 至少 {1} 条，显示 {2} 条，可收窄查询",
+   "searchStats": "{0} · 共 {1} 条，显示 {2} 条",
+   "degradedBroad": "候选过多",
+   "degradedBusy": "并发检索较多，可稍后重试",
+   "degradedConnection": "引擎连接中断",
+   "degradedAuthor": "按原文作者过滤",
+   "byDegraded": "{0}（已降级：{1}）",
+   "save": "保存",
+   "noteTitle": "标题",
+   "noteContent": "内容",
+   "noteTags": "标签",
+   "noteTagsPh": "以逗号分隔",
+   "noteState": "状态",
+   "noteActive": "有效",
+   "noteScope": "范围",
+   "noteEdit": "编辑笔记",
+   "noteNew": "记一条笔记",
+   "noteSaveNew": "记下",
+   "noteConflict": "笔记已更新到 v{0}。请重新打开笔记后编辑。",
+   "noteDeleteTitle": "彻底删除笔记？",
+   "noteDeleteText": "会同时删除这条笔记的所有历史版本。",
+   "delete": "删除",
+   "inspectPlaceholder": "输入查询词查看分词、实体和关系召回轨迹（留空只看统计）",
+   "inspectEdges": "关系边分布",
+   "inspectTrace": "查询召回轨迹",
+   "inspectNoTrace": "此查询未触发显式边或实体桥接扩展。",
+   "inspectTokens": "分词",
+   "inspectEntities": "命中实体",
+   "inspectSeeds": "种子文档",
+   "inspectBroad": "宽搜降级",
+   "inspectDocs": "文档",
+   "inspectPassages": "段落块",
+   "inspectEntityCount": "专名实体",
+   "inspectEdgeTotal": "显式边总数",
+   "inspectSize": "索引体积",
+   "edgeParent": "父子主题",
+   "edgeTopicRef": "主题引用",
+   "edgeThread": "同楼回复",
+   "edgeChatLink": "文内链接",
+   "traceEdge": "显式边 · {0}",
+   "traceBridge": "实体桥接 · {0}"
+  },
+  "en": {
+   "title": "Memory",
+   "about": "Search across topics and manage fts-tree index and notes",
+   "tabOverview": "Overview",
+   "tabSearch": "Search",
+   "tabNotes": "Notes",
+   "tabInspect": "Diagnostics",
+   "indexSection": "Index & status",
+   "statsSection": "Tree index metrics",
+   "rebuild": "Rebuild index",
+   "engineLabel": "Memory plugin",
+   "statusLabel": "Status",
+   "searchPlaceholder": "Messages, files, or notes",
+   "searchMode": "Search mode",
+   "sinceLabel": "Since",
+   "noHits": "No matches found.",
+   "openSource": "Open source",
+   "addNote": "Add note",
+   "editNote": "Edit note",
+   "deleteNote": "Delete permanently",
+   "noNotes": "No notes yet.",
+   "kindLabel": "Type",
+   "kindTopic": "Topic",
+   "kindMessage": "Message",
+   "kindNote": "Note",
+   "kindPage": "Page section",
+   "kindFile": "File",
+   "syncSyncing": "Syncing index…",
+   "syncReady": "Index synced",
+   "syncError": "Sync failed",
+   "loading": "Loading…",
+   "cntTopic": "{0} topics",
+   "cntMessage": "{0} messages",
+   "cntNote": "{0} notes",
+   "cntPage": "{0} page sections",
+   "cntFile": "{0} files",
+   "corpus": "Corpus",
+   "lastSynced": "Last synced",
+   "lastRebuilt": "Last rebuilt",
+   "global": "Global",
+   "retired": "Retired",
+   "searchPartial": "{0} · at least {1} found, showing {2}. Narrow the search for more.",
+   "searchStats": "{0} · {1} total, showing {2}",
+   "degradedBroad": "too many candidates",
+   "degradedBusy": "busy, try again later",
+   "degradedConnection": "engine disconnected",
+   "degradedAuthor": "filtered by original author",
+   "byDegraded": "{0} (fallback: {1})",
+   "save": "Save",
+   "noteTitle": "Title",
+   "noteContent": "Content",
+   "noteTags": "Tags",
+   "noteTagsPh": "Comma-separated",
+   "noteState": "State",
+   "noteActive": "Active",
+   "noteScope": "Scope",
+   "noteEdit": "Edit note",
+   "noteNew": "Add note",
+   "noteSaveNew": "Save",
+   "noteConflict": "This note was updated to v{0}. Reopen it before editing.",
+   "noteDeleteTitle": "Delete note permanently?",
+   "noteDeleteText": "This will also delete all version history of this note.",
+   "delete": "Delete",
+   "inspectPlaceholder": "Enter query to inspect tokens, entities, and graph trace (empty for summary)",
+   "inspectEdges": "Edge distribution",
+   "inspectTrace": "Query recall trace",
+   "inspectNoTrace": "No explicit edges or entity bridges expanded for this query.",
+   "inspectTokens": "Tokens",
+   "inspectEntities": "Matched entities",
+   "inspectSeeds": "Seed docs",
+   "inspectBroad": "Broad fallback",
+   "inspectDocs": "Documents",
+   "inspectPassages": "Passages",
+   "inspectEntityCount": "Entities",
+   "inspectEdgeTotal": "Edges",
+   "inspectSize": "Index size",
+   "edgeParent": "Parent topic",
+   "edgeTopicRef": "Topic reference",
+   "edgeThread": "Thread reply",
+   "edgeChatLink": "Chat link",
+   "traceEdge": "Edge · {0}",
+   "traceBridge": "Bridge · {0}"
+  }
+ }
+}

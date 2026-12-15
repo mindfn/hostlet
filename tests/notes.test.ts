@@ -143,8 +143,8 @@ test('notes keeps working while memory plugin is disabled and memory reconciles 
   const topic = h.topics.create({ title: 'Standalone Notes' });
 
   // Disable memory plugin completely.
-  await h.host.runtime.disable('memory');
-  assert.equal(h.host.runtime.has('memory'), false);
+  await h.host.runtime.disable('fts-tree');
+  assert.equal(h.host.runtime.implementations('memory').length, 0);
   assert.equal(h.host.runtime.has('notes'), true);
 
   // Member can still write, update, read, and list notes through the standalone notes module.
@@ -165,8 +165,8 @@ test('notes keeps working while memory plugin is disabled and memory reconciles 
   assert.deepEqual((JSON.parse(listed.text) as NoteRead[]).map((n) => n.id), [id]);
 
   // Re-enable memory plugin: it reconciles the offline note and tracks live note.changed / note.removed events.
-  await h.host.runtime.enable('memory');
-  const memory = h.host.runtime.get('memory');
+  await h.host.runtime.enable('fts-tree');
+  const memory = h.host.runtime.implementations('memory')[0]!.value;
   await waitReady(memory);
   assert.equal((await memory.search('offline_note_marker_v2')).hits[0]?.id, id);
 
@@ -234,7 +234,7 @@ test('runtime does not read legacy plugins/memory/notes.jsonl; migration script 
   const read = after.host.runtime.get('notes').read('note_legacy1', { history: true });
   assert.equal(read?.text, 'migrated global note');
   assert.deepEqual(read?.history?.map((n) => n.version), [1, 2]);
-  const memory = after.host.runtime.get('memory');
+  const memory = after.host.runtime.implementations('memory')[0]!.value;
   await waitReady(memory);
   assert.equal((await memory.search('migrated global note')).hits[0]?.id, 'note_legacy1');
 });

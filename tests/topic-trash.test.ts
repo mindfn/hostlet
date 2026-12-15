@@ -112,8 +112,8 @@ test('purge is restricted to the trash and clears topic files, messages, drafts,
     await entry.invoke('schedule.run', { id: task.id });
   }
   const msg = t.messages.publish({ topicId: root.id, from: { kind: 'member', id: 'owner' }, content: `${mention(member.handle)} 一条旧消息` });
-  const memory = t.host.runtime.get('memory');
-  const note = await memory.saveNote({ topicId: child.id, who: '我', text: '需要清理的笔记' });
+  const memory = t.host.runtime.implementations('memory')[0]!.value;
+  const note = t.host.runtime.get('notes').add({ topicId: child.id, who: '我', text: '需要清理的笔记' });
   assert.ok((await memory.search('需要清理的笔记')).hits.some((hit) => hit.id === note.id));
   t.topics.saveDraft(root.id, 0, '楼内草稿', { replyTo: msg.id });
   writeFileSync(join(keep.dir, 'artifacts', 'keep.txt'), 'keep');

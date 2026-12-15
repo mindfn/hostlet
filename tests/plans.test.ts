@@ -449,7 +449,7 @@ test('a corrected message and a locatable document remain references without cha
   await api(t, 'DELETE', '/api/messages/' + original.id);
   const [listed] = (await api(t, 'GET', '/api/plans')).body;
   assert.deepEqual([listed.sourceDeleted, listed.messageSource, listed.documentSource], [true, { label: '（原消息已删除）' }, plan.documentSource]);
-  const hit = await t.host.runtime.get('memory').search(id, { kinds: ['page'], scope: 'topic', topicId: moved.id });
+  const hit = await t.host.runtime.implementations('memory')[0]!.value.search(id, { kinds: ['page'], scope: 'topic', topicId: moved.id });
   assert.equal(hit.hits[0]?.where.url, '#' + address.item('plans', id));
   assert.match(hit.hits[0]?.text ?? '', /原消息已删除/);
   assert.equal((await api(t, 'PATCH', path, { when: '' })).body.when, undefined);
@@ -641,7 +641,7 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
   const path = '/api/plans/' + id;
   const first = kept(t, home!.id)[0]!;
   assert.deepEqual([first.state, first.at, first.trigger, first.from.message], ['doing', home!.id, 'approved', address.message(home!.id, original.id)]);
-  const pages = async () => (await t.host.runtime.get('memory').search('EvidenceQuasar', { kinds: ['page'] })).hits.filter((hit) => /:plans(?:-closed)?$/.test(hit.id) && hit.text.includes('EvidenceQuasar')).map((hit) => hit.id).sort();
+  const pages = async () => (await t.host.runtime.implementations('memory')[0]!.value.search('EvidenceQuasar', { kinds: ['page'] })).hits.filter((hit) => /:plans(?:-closed)?$/.test(hit.id) && hit.text.includes('EvidenceQuasar')).map((hit) => hit.id).sort();
   assert.deepEqual(await pages(), ['page:' + home!.id + ':plans']);
   const edited = await api(t, 'PATCH', path, { at: work!.id, topic: moved!.id, description: 'Details', dependencies: 'CI', when: 'Friday', suspended: true, why: 'waiting' });
   assert.equal(edited.status, 200);
@@ -659,7 +659,7 @@ test('an accepted request opens and closes on the same plan with a receipt; edit
     [[id, address.message(home!.id, original.id), address.message(work!.id, receipt.id)]]);
   assert.deepEqual(await pages(), [work, moved].map((topic) => 'page:' + topic!.id + ':plans-closed').sort());
   changes.length = 0;
-  const memory = t.host.runtime.get('memory');
+  const memory = t.host.runtime.implementations('memory')[0]!.value;
   const inPages = (q: string) => memory.search(q, { kinds: ['page'], mode: 'lexical' });
   t.messages.revise(original.id, { content: 'CorrectedSource', parts: [] });
   assert.deepEqual((await inPages('CorrectedSource')).hits.map((hit) => hit.topicId).sort(), [moved!.id, work!.id].sort());

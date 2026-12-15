@@ -8914,7 +8914,7 @@ test('plugins register workspace pages, workbench tabs, and a message action wit
 
   const nav = consoleNav(true);
   nav.load('pdl/engine/pdl-doc.js');
-  const index: Record<string, unknown> = Object.fromEntries(['works', 'schedule', 'plans', 'memory', 'ops'].map((id) => {
+  const index: Record<string, unknown> = Object.fromEntries(['works', 'schedule', 'plans', 'fts-tree', 'ops'].map((id) => {
     const fragment = JSON.parse(readPlugin(id + '/console/pdl.json'));
     return [id, {
       ...fragment,
@@ -8961,7 +8961,7 @@ test('plugins register workspace pages, workbench tabs, and a message action wit
   assert.equal(nav.run("pdlSlotOf('plugin:fixture/msg.fixture')"), 'chat.msg');
   assert.equal(nav.run("pdlSlotOf('plugin:plans/panel.plans')"), 'panel.tools');
   assert.equal(nav.run("pdlPluginRejects({ vm: 'plugin:plans/hlPlans' }, 'plans').length"), 0);
-  assert.equal(nav.run("pdlPluginRejects({ vm: 'plugin:plans/hlPlans' }, 'memory').length"), 1);
+  assert.equal(nav.run("pdlPluginRejects({ vm: 'plugin:plans/hlPlans' }, 'fts-tree').length"), 1);
 
   nav.click("hlOpen('#schedule')");
   assert.deepEqual(nav.state(), ['workspace', '#schedule', ['schedule']]);
@@ -9121,46 +9121,38 @@ test('usage search scopes only from its topic condition and ignores a response f
   assert.equal(nav.run('usage.models.summary().table.rows[1].label'), model);
 });
 
-test('memory renders an independent engine by its capabilities and reruns a search when its mode disappears', async () => {
-  const fragment = JSON.parse(readPlugin('memory/console/pdl.json'));
-  const slot = fragment.views['hl.memory'].blocks.find((b: { id?: string }) => b.id === 'memory.engine.slot');
-  const log = slot.blocks.find((b: { type: string }) => b.type === 'disclosure');
-  assert.equal(log.open, undefined);
-  assert.deepEqual([log.count, log.sub, log.blocks[0].text], ['$.logCount', '$.logLast', '$.log']);
-  const search = fragment.views['hl.memory'].blocks.find((b: { title?: string }) => b.title === 't:wsMemory.s10' || b.title === '找一找');
-  const [labelSearch, select] = search.blocks[0].items;
-  assert.equal(search.blocks[0].items.length, 2);
+test('fts-tree memory tab uses generic seg for overview, search, notes, and inspect, and keeps panel tab open across unique-group switch', async () => {
+  const fragment = JSON.parse(readPlugin('fts-tree/console/pdl.json'));
+  const seg = fragment.views['fts.memory'].blocks[0].items[0];
+  assert.deepEqual([seg.type, seg.value, seg.options, seg.act], ['seg', '$.tab', '$.tabs', 'plugin:fts-tree/tab']);
+  const searchSection = fragment.views['fts.search'].blocks[0];
+  const [labelSearch, select] = searchSection.blocks[0].items;
+  assert.equal(searchSection.blocks[0].items.length, 2);
   assert.deepEqual([labelSearch.type, labelSearch.use, labelSearch.props], ['component', 'labelSearch', '$.search']);
-  assert.deepEqual([select.type, select.options, select.change, select.when], ['select', '$.modes', 'plugin:memory/hlMemoryMode', '$.hasModes']);
-  assert.equal(search.blocks.some((b: { type: string }) => b.type === 'disclosure'), false, 'the separate kind and date filter panel is gone');
+  assert.deepEqual([select.type, select.options, select.change, select.when], ['select', '$.modes', 'plugin:fts-tree/mode', '$.hasModes']);
 
   const nav = consoleNav(true);
   nav.load('pdl/library/icons.js', 'pdl/library/buttons.js', 'pdl/library/feedback.js', 'pdl/library/page.js', 'pdl/library/overlays.js');
   nav.run(`
-    const memFrag = ${readPlugin('memory/console/pdl.json')};
-    defineI18nPack(memFrag.ns || 'memory', memFrag.i18n);
+    const memFrag = ${readPlugin('fts-tree/console/pdl.json')};
+    defineI18nPack(memFrag.ns || 'ftsMemory', memFrag.i18n);
   `);
-  nav.run(readPlugin('memory/console/view.mjs').replace('export default', 'globalThis.mountMemory ='));
+  nav.run(readPlugin('fts-tree/console/view.mjs').replace('export default', 'globalThis.mountFtsTree ='));
   nav.run(`
-    let running = false, opened, busy = false;
+    let multiMode = true;
     const calls = [];
-    const action = (label, path) => ({label, call: {method: 'POST', path}});
     const engineStatus = () => ({
-      panel: 'independent.controls', engineId: 'other', engines: [{id: 'other', title: 'Independent engine'}],
-      sync: {state: 'ready', syncedAt: 1735740000000, rebuiltAt: 1735736400000}, notes: [],
-      modes: (running ? ['hybrid', 'semantic', 'lexical'] : ['lexical']).map(id => ({id, label: id})),
-      engine: {
-        rows: [{ label: 'Index', value: '42 docs' }],
-        toggle: {label: 'Indexing', on: running, busy, enable: action('Start', '/fixture/start'), disable: action('Stop', '/fixture/stop')},
-        whenDisabled: [{...action('Uninstall', '/fixture/uninstall'), danger: true, icon: 'delete'}],
-        log: ['startup', 'latest log']
-      },
+      plugin: 'fts-tree', engineId: 'fts-tree', title: '树结构检索', about: '零模型',
+      sync: { state: 'ready', syncedAt: 1735740000000, rebuiltAt: 1735736400000 },
+      counts: { topic: 2, message: 10, note: 1, page: 3, file: 1 },
+      modes: (multiMode ? ['graph', 'lexical'] : ['lexical']).map(id => ({ id, label: id })),
+      engine: { state: 'ready', label: '零模型', tone: 'ok', rows: [{ label: '文档数', value: '17' }] },
     });
     let searchOverride = null;
     render = () => {};
-    const memory = mountMemory({
-      shown: () => true, key: id => id, dialog: spec => { opened = spec; }, fail: error => { throw error; },
-      t: (k, ...a) => tc('wsMemory.' + k, ...a), tText: tcText, lang: () => S.lang,
+    const memory = mountFtsTree({
+      shown: () => true, key: id => id, dialog: () => {}, fail: error => { throw error; },
+      t: (k, ...a) => tc('ftsMemory.' + k, ...a), tText: tcText, lang: () => S.lang,
       render: () => render(true),
       route: () => ({ route: S.route, tab: S.panel || null, topicId: HL.topic?.id || null, param: S.param ?? null, navSeq: NAV.seq, panelWide: !!S.panelWide }),
       isMessageDeleted: id => HL_DELETED.has(id),
@@ -9168,84 +9160,88 @@ test('memory renders an independent engine by its capabilities and reruns a sear
       line: hlLine,
       formatTime: hlMsgTime,
       search: { value: labelSearchValue, clear: labelSearchClear, pick: A.labelSearchPick },
-      config: {
-        group: typeof hlConfigGroup === 'function' ? hlConfigGroup : () => null,
-        field: typeof hlConfigField === 'function' ? hlConfigField : () => null,
-        refresh: typeof hlConfigRefresh === 'function' ? hlConfigRefresh : () => null,
-        model: typeof cfModel === 'function' ? cfModel : () => null,
-        values: typeof cfValues === 'function' ? cfValues : () => ({}),
-        runAction: typeof hlRunAction === 'function' ? hlRunAction : () => {},
-      },
       val,
       async request(method, path, body) {
-        calls.push({method, path, body});
+        calls.push({ method, path, body });
         if (path === '/api/memory') return engineStatus();
-        if (path === '/fixture/start') {
-          running = true;
-        } else if (path === '/fixture/stop') running = false;
-        else if (path.startsWith('/api/memory/search?')) {
+        if (path.startsWith('/api/notes')) return [{ id: 'note_1', title: 'Rule', text: 'Keep it clean', tags: [], who: 'Owner', version: 1, state: 'active', updatedAt: 1735740000000, archived: false, path: '' }];
+        if (path.startsWith('/api/memory/engines/fts-tree/inspect')) {
+          return { documents: 17, passages: 20, entities: 5, indexBytes: 4096, edges: { total: 3, byKind: { parent: 1, topic_ref: 0, thread: 2, chat_link: 0 } } };
+        }
+        if (path.startsWith('/api/memory/search?')) {
           if (searchOverride) return searchOverride;
           const mode = new URLSearchParams(path.split('?')[1]).get('mode');
-          return {by: mode || engineStatus().modes[0].id, total: 0, hits: []};
+          return { by: mode || engineStatus().modes[0].id, total: 0, hits: [] };
         }
         return {};
       },
     });
   `);
-  const vm = () => JSON.parse(nav.run('JSON.stringify(memory.models.hlMemory())'));
-  const toggleControls = () => vm().engineRows[0].ctls as { type: string; icon?: string; disabled?: boolean }[];
+  const vm = () => JSON.parse(nav.run('JSON.stringify(memory.models.view())'));
   const tick = () => nav.run('memory.events["memory.changed"]()');
-  const toggle = () => nav.run('memory.actions.hlMemoryToggle({engine: "other"})');
   await tick();
-  assert.equal(vm().hasModes, false);
+  assert.deepEqual(vm().tabs.map((x: { v: string }) => x.v), ['overview', 'search', 'notes', 'inspect']);
+  assert.equal(vm().tab, 'overview');
+  assert.equal(vm().showOverview, true);
   assert.ok(vm().syncedAt && vm().syncedAt !== '—');
   assert.ok(vm().rebuiltAt && vm().rebuiltAt !== '—');
-  assert.deepEqual(vm().engineRows.map((row: { label: string; value?: string; ctls?: unknown[] }) => [row.label, row.value ?? row.ctls?.length]), [['Indexing', 2], ['Index', '42 docs']]);
-  assert.deepEqual(toggleControls().map((part) => part.icon ?? part.type), ['switch', 'delete']);
-  assert.equal(vm().logLast, 'latest log');
-  await toggle();
-  assert.equal(vm().enginePanel, 'independent.controls');
-  assert.equal(vm().panelInput.engine.toggle.on, true);
-  assert.equal(vm().panelInput.busy, false);
-  assert.equal(vm().panelInput.sync.state, 'ready');
-  assert.equal(nav.run('calls.some(call => call.path === "/fixture/start")'), true);
-  assert.equal(vm().mode, 'hybrid');
+  assert.equal(vm().engineRows[0].value, '17');
+
+  await nav.run('memory.actions.tab({ v: "search" })');
+  assert.equal(vm().showSearch, true);
+  assert.equal(vm().mode, 'graph');
   assert.equal(vm().hasModes, true);
-  assert.equal(toggleControls().length, 1);
   nav.run("labelSearchValue('memory').q = 'first query'");
-  await nav.run('memory.actions.hlMemorySearch()');
-  await nav.run('memory.changes.hlMemoryMode({target: {value: "semantic"}})');
-  assert.match(nav.run('calls.at(-1).path'), /q=first\+query&mode=semantic$/);
-  nav.run("labelSearchValue('memory').q = 'unsent draft'");
-  await toggle();
-  assert.equal(vm().mode, 'lexical');
-  assert.equal(vm().hasModes, false);
-  assert.match(vm().by, /^lexical/);
-  assert.match(nav.run('calls.at(-1).path'), /q=first\+query$/);
-  nav.run('busy = true');
-  await tick();
-  assert.equal(toggleControls().length, 1);
-  assert.equal(toggleControls()[0]!.disabled, true);
-  nav.run('busy = false; opened = null');
-  await tick();
-  await nav.run('memory.actions.hlMemoryAct({engine: "other", group: "whenDisabled", i: 0})');
-  assert.equal(nav.run('opened.danger'), true);
-  assert.equal(nav.run('calls.some(call => call.path === "/fixture/uninstall")'), false);
-  await nav.run('opened.on()');
-  assert.equal(nav.run('calls.some(call => call.path === "/fixture/uninstall")'), true);
-  await toggle();
-  assert.equal(vm().mode, 'hybrid');
-  assert.match(vm().by, /^hybrid/);
+  await nav.run('memory.actions.search()');
+  await nav.run('memory.changes.mode({ target: { value: "lexical" } })');
+  assert.match(nav.run('calls.at(-1).path'), /q=first\+query&mode=lexical$/);
   nav.run("labelSearchValue('memory').conds = [{type:'kind',id:'note'},{type:'kind',id:'file'},{type:'since',id:'2025-01-01',since:'2025-01-01'}]");
-  await nav.run('memory.actions.hlMemorySearch()');
+  await nav.run('memory.actions.search()');
   const filters = new URL(nav.run('calls.at(-1).path'), 'http://fixture').searchParams;
   assert.equal(filters.get('kinds'), 'note,file');
   assert.equal(filters.get('since'), '2025-01-01');
   nav.run("searchOverride = { by: 'exact', degraded: 'busy', partial: true, total: 9, hits: [] }");
-  await nav.run('memory.actions.hlMemorySearch()');
+  await nav.run('memory.actions.search()');
   assert.match(vm().by, /exact（已降级：并发检索较多，可稍后重试）.*至少 9 条/);
   nav.run("S.lang = 'en'");
   assert.match(vm().by, /exact \(fallback: busy, try again later\).*at least 9 found/);
+  nav.run("S.lang = 'zh'");
+
+  await nav.run('memory.actions.tab({ v: "notes" })');
+  assert.equal(vm().showNotes, true);
+  assert.equal(vm().notes.length, 1);
+  assert.equal(vm().notes[0].title, 'Rule');
+
+  await nav.run('memory.actions.tab({ v: "inspect" })');
+  assert.equal(vm().showInspect, true);
+  assert.equal(vm().inspectMetrics[0].value, '17');
+
+  // Unique-group plugin swap (fts-tree -> memory-atlas) keeps an open topic memory panel tab alive.
+  const navSwap = consoleNav(true);
+  navSwap.load('pdl/engine/pdl-doc.js', 'pdl/library/tabs.js');
+  const ftsPdl = JSON.parse(readPlugin('fts-tree/console/pdl.json'));
+  const altPdl = {
+    topicViews: [{ id: 'memory', view: 'ws.memory', title: 'Atlas', icon: 'memory', group: 'code', places: ['main', 'panel'] }],
+    views: { 'page.memory': { page: true, route: 'memory', space: 'workspace', blocks: [] }, 'ws.memory': { blocks: [] } },
+  };
+  navSwap.run(`
+    ENGINE_PARTS.pluginLoad = () => Promise.resolve({});
+    PDL_SLOTS['panel.tools'] = { ...pdl.slots['panel.tools'], kids: [] };
+    pdlBaseTake();
+    hlPluginIndexApply([{ name: 'fts-tree', state: 'started' }], { 'fts-tree': ${JSON.stringify({ ...ftsPdl, revision: 'fts1' })} });
+    fixtureTopics([{ id: 'top_swap', title: 'Swap', archivedAt: null }]);
+    HL.topic = { id: 'top_swap', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set() };
+    S.thread = 'top_swap';
+    go('chat', { p: 'top_swap' });
+    hlPanelApplyTopic('top_swap');
+    ENGINE_PARTS.openTab('panel', 'memory');
+  `);
+  assert.equal(navSwap.run('S.panel'), 'memory');
+  navSwap.run(`
+    hlPluginIndexApply([{ name: 'memory-atlas', state: 'started' }], { 'memory-atlas': ${JSON.stringify({ ...altPdl, revision: 'atlas1' })} });
+  `);
+  assert.equal(navSwap.run('S.panel'), 'memory', 'swapping unique-group memory plugins preserves the open memory panel tab');
+  assert.equal(navSwap.run("VIEW_ENTRIES.get('memory')?.plugin"), 'memory-atlas');
 });
 
 test('returning to a new topic closes the workbench consistently without disabling it for the next topic', () => {
@@ -10548,14 +10544,14 @@ test('opening a plugin route resolves through its canonical panel.tools entry an
   const nav = consoleNav(true);
   mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/tabs.js');
-  const memoryPdl = JSON.parse(readPlugin('memory/console/pdl.json'));
+  const memoryPdl = JSON.parse(readPlugin('fts-tree/console/pdl.json'));
   nav.run(`
     const selected = [];
     ENGINE_PARTS.pluginLoad = () => Promise.resolve({});
     PDL_SLOTS['panel.tools'] = { ...pdl.slots['panel.tools'], kids: [] };
     pdlBaseTake();
-    hlPluginIndexApply([{ name: 'memory', state: 'started' }, { name: 'inbox', state: 'started' }], { memory: ${JSON.stringify({ ...memoryPdl, revision: 'memory' })}, inbox: PDL_PLUGIN_FRAGS.inbox });
-    PLUG_INDEX.get('memory').ui = { select: id => selected.push(id) };
+    hlPluginIndexApply([{ name: 'fts-tree', state: 'started' }, { name: 'inbox', state: 'started' }], { 'fts-tree': ${JSON.stringify({ ...memoryPdl, revision: 'fts-tree' })}, inbox: PDL_PLUGIN_FRAGS.inbox });
+    PLUG_INDEX.get('fts-tree').ui = { select: id => selected.push(id) };
     fixtureTopics([{ id: 'top_here', title: '当前主题', archivedAt: null }]);
     HL.topic = { id: 'top_here', messages: [], live: {}, turns: {}, unread: [], attach: [], text: '', openFloors: new Set(), expandedRetries: new Set() };
     S.thread = 'top_here';
@@ -10564,8 +10560,8 @@ test('opening a plugin route resolves through its canonical panel.tools entry an
     hlPanelApplyTopic(HL.topic.id);
     S.panel = null; hlPanelRemember();
   `);
-  assert.equal(nav.run("pdlPageDecl('memory')"), 'plugin:memory/panel.memory');
-  assert.equal(nav.run("pdlOpenOf('plugin:memory/panel.memory').target"), 'panel');
+  assert.equal(nav.run("pdlPageDecl('memory')"), 'plugin:fts-tree/panel.memory');
+  assert.equal(nav.run("pdlOpenOf('plugin:fts-tree/panel.memory').target"), 'panel');
 
   nav.run("A['plugin:inbox/go']({ a: 'memory' });");
   assert.deepEqual(nav.state(), ['workspace', '#chat-top_here', ['chat']]);
@@ -11505,13 +11501,13 @@ test('switching host.lang re-renders historical notices, inbox, composer, and pl
   const nav = consoleNav(true);
   mountConsolePlugin(nav, 'inbox');
   nav.load('pdl/engine/pdl-doc.js', 'pdl/library/tabs.js');
-  const memoryPdl = JSON.parse(readPlugin('memory/console/pdl.json'));
+  const memoryPdl = JSON.parse(readPlugin('fts-tree/console/pdl.json'));
   nav.run(`
     defineI18n('zh', { host: { system: '系统', notice: { defaultMember: { changedTo: '已切换为「{name}」。' } } } });
     defineI18n('en', { host: { system: 'System', notice: { defaultMember: { changedTo: 'Switched to "{name}".' } } } });
     PDL_SLOTS['panel.tools'] = { ...pdl.slots['panel.tools'], kids: [] };
     pdlBaseTake();
-    hlPluginIndexApply([{ name: 'memory', state: 'started' }, { name: 'inbox', state: 'started' }], { memory: ${JSON.stringify({ ...memoryPdl, revision: 'memory' })}, inbox: PDL_PLUGIN_FRAGS.inbox });
+    hlPluginIndexApply([{ name: 'fts-tree', state: 'started' }, { name: 'inbox', state: 'started' }], { 'fts-tree': ${JSON.stringify({ ...memoryPdl, revision: 'fts-tree' })}, inbox: PDL_PLUGIN_FRAGS.inbox });
     globalThis.__langNotice = {
       id: 'ntc_1', from: { kind: 'system', id: 'members' }, at: Date.now(),
       text: '已切换为「Sample」。',

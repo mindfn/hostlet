@@ -62,7 +62,7 @@ function hlPluginClosePanel(id) {
   rtClose('panel', id);
   navTabs('panel').open = wasOpen;
 }
-function hlPluginRemove(pk, replacing) {
+function hlPluginRemove(pk, keepPanelIds) {
   const registration = PLUG_INDEX.get(pk);
   PLUG_INDEX.delete(pk);
   registration.dispose?.();
@@ -72,7 +72,7 @@ function hlPluginRemove(pk, replacing) {
   VIEW_ENTRIES.forEach(function (view, id) {
     if (view.plugin !== pk) return;
     VIEW_ENTRIES.delete(id);
-    if (view.places.includes('panel') && !replacing) hlPluginClosePanel(id);
+    if (view.places.includes('panel') && !(keepPanelIds === true || keepPanelIds?.has?.(id))) hlPluginClosePanel(id);
   });
   registration.routes.forEach(function (route) { PLUG_ROUTES.delete(route); delete PAGES[route]; });
   PLUG_CACHE.forEach(function (read, key) {
@@ -96,13 +96,22 @@ function hlPluginIndexApply(plugins, index) {
   const pluginIconOf = function (pk) {
     return (HLP.plugins || []).find(function (p) { return p.name === pk; })?.icon || '';
   };
+  const nextPanelViews = new Set();
+  Object.values(index).forEach(function (frag) {
+    (frag.topicViews || []).forEach(function (view) {
+      if (view.places?.includes('panel')) nextPanelViews.add(view.id);
+    });
+  });
   PLUG_INDEX.forEach(function (registration, pk) {
     if (index[pk]?.revision === registration.revision && pluginIconOf(pk) === registration.icon) return;
-    const replacing = !!index[pk];
-    if (replacing) VIEW_ENTRIES.forEach(function (view, id) {
-      if (view.plugin === pk && view.places.includes('panel') && rtHas('panel', id)) replacedPanel.push(id);
+    const keepPanels = new Set();
+    VIEW_ENTRIES.forEach(function (view, id) {
+      if (view.plugin === pk && view.places.includes('panel') && (index[pk] || nextPanelViews.has(id))) {
+        keepPanels.add(id);
+        if (rtHas('panel', id)) replacedPanel.push(id);
+      }
     });
-    hlPluginRemove(pk, replacing);
+    hlPluginRemove(pk, keepPanels);
   });
   Object.entries(index).forEach(function ([pk, frag]) {
     if (PLUG_INDEX.has(pk)) return;

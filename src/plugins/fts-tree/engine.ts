@@ -2,14 +2,13 @@ import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setImmediate } from 'node:timers/promises';
-import { object } from 'hostlet/sdk';
+import { strongNoteMatch } from 'hostlet/sdk';
 import type {
-  Ctx, MemoryDoc, MemoryEngine, MemorySearchFilters, MemorySearchMode, MemorySearchResult, MemoryService, RankedDoc,
+  Ctx, MemoryDoc, MemoryEngine, MemorySearchFilters, MemorySearchMode, MemorySearchResult, RankedDoc,
 } from 'hostlet/sdk';
-import { diversify, tfIdf } from './fts-tree-diversity.ts';
-import { entitiesOf, excerptNear, isStrongToken, passagesOf, sentences, tokenize } from './fts-tree-text.ts';
-import type { Passage } from './fts-tree-text.ts';
-import { strongNoteMatch } from '../text.ts';
+import { diversify, tfIdf } from './diversity.ts';
+import { entitiesOf, excerptNear, isStrongToken, passagesOf, sentences, tokenize } from './text.ts';
+import type { Passage } from './text.ts';
 import { filters, ftsPhrase } from './search.ts';
 import type { Filter } from './search.ts';
 
@@ -38,13 +37,12 @@ type RankFields = Pick<MemoryDoc, 'kind' | 'createdAt' | 'topicId' | 'state'>;
 type LexicalRow = { id: string; passageId: number; rank: number } & RankFields;
 type Candidate = { id: string; score: number; passageId?: number; terms?: string[] };
 type Indexed = { id: string; doc: string };
+
 export type TreeFallback = {
   direct: (query: string, opts: MemorySearchFilters) => Promise<MemorySearchResult<RankedDoc> | undefined> | MemorySearchResult<RankedDoc> | undefined;
   searchExact: (query: string, opts: MemorySearchFilters) => Promise<MemorySearchResult<RankedDoc>>;
 };
 
-// Keep unresolved references so a later insert or an undo restores incoming edges.
-// The edges table only contains relations between indexed documents.
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS docs (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, topic_id TEXT, state TEXT NOT NULL,
@@ -102,7 +100,6 @@ function edgesOf(doc: MemoryDoc): Edge[] {
   return found;
 }
 
-// Clowder F200 HW-6: 3-level progressive FTS relaxation (AND-all -> Strong-AND + Weak-OR -> OR-all).
 function buildProgressiveFtsQueries(tokens: string[]): string[] {
   const unique = [...new Set(tokens)];
   if (!unique.length) return [];
@@ -128,7 +125,7 @@ function buildProgressiveFtsQueries(tokens: string[]): string[] {
 const indexText = (text: string) => tokenize(text, true).join(' ');
 const idf = (documents: number, frequency: number) => Math.log1p((documents - frequency + 0.5) / (frequency + 0.5));
 
-export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: MemoryService['registerEngine']): MemoryEngine {
+export function createFtsTreeEngine(ctx: Ctx, fallback: TreeFallback) {
   let db: DatabaseSync;
   let filename: string;
   const topics = ctx.get('topics');
@@ -206,7 +203,6 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     const from = `FROM words JOIN passages p ON p.id = words.rowid JOIN docs m ON m.id = p.doc_id
       WHERE words MATCH ? AND m.id NOT IN (SELECT value FROM json_each(?))${scope.sql}`;
     const args = [match, JSON.stringify(exclude), ...scope.args];
-    // Probe without BM25 or a sort, including when considering a common graph bridge.
     if (db.prepare('SELECT 1 ' + from + ' LIMIT 1 OFFSET ?').get(...args, PASSAGE_BUDGET)) return undefined;
     const rows = db.prepare(`
       SELECT m.id, p.id AS passageId, bm25(words, 3.0, 2.0, 1.5, 1.0) AS rank,
@@ -252,8 +248,8 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
       SELECT e.term, count(de.doc_id) AS documents FROM entities e JOIN doc_entities de ON de.term = e.term
       WHERE e.first IN (SELECT value FROM json_each(?)) GROUP BY e.term ORDER BY documents, e.term
     `).all(JSON.stringify(first)) as Entity[];
-    const sentences = phrases.map((tokens) => ' ' + tokens.join(' ') + ' ');
-    return rows.filter(({ term }) => sentences.some((sentence) => sentence.includes(' ' + term + ' ')));
+    const sentencesList = phrases.map((tokens) => ' ' + tokens.join(' ') + ' ');
+    return rows.filter(({ term }) => sentencesList.some((sentence) => sentence.includes(' ' + term + ' ')));
   }
 
   function bridge(seeds: Candidate[], query: string[], scope: Filter, weight: (row: RankFields) => number) {
@@ -266,7 +262,6 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
         const tokens = tokenize(sentence);
         const at = tokens.findIndex((token) => queryTerms.has(token));
         if (at < 0) continue;
-        // Only entities in this sentence can bridge; sample near the original terms in long lines.
         phrases.push(tokens.slice(Math.max(0, at - 48), at + 49));
         if (phrases.length === 8) break;
       }
@@ -467,8 +462,12 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
     const seedIds = exactDocs ? exactDocs.hits.map(({ id }) => id)
       : query.candidates.slice(0, SEED_LIMIT).map(({ id }) => id);
     return {
-      ...summary, query: { tokens: query.tokens, seedIds, ...('broad' in query && query.broad ? { broad: true, entities: [] } : { entities: matchingEntities([query.tokens]) }),
-        edges: query.edges, bridges: query.bridges.map(({ id, seedId, term, documents, score }): BridgeTrace => ({ id, seedId, term, documents, score })) },
+      ...summary, query: {
+        tokens: query.tokens, seedIds,
+        ...('broad' in query && query.broad ? { broad: true, entities: [] } : { entities: matchingEntities([query.tokens]) }),
+        edges: query.edges,
+        bridges: query.bridges.map(({ id, seedId, term, documents, score }): BridgeTrace => ({ id, seedId, term, documents, score })),
+      },
     };
   }
 
@@ -550,15 +549,6 @@ export function registerFtsTree(ctx: Ctx, fallback: TreeFallback, register: Memo
       };
     },
   };
-  register(ctx, engine, {
-    register(scope) {
-      scope.group('memory_fts_tree', '零模型树结构检索引擎');
-      scope.op({
-        name: 'memory_fts_tree.inspect', about: '查看树结构索引的实体与关系。传 q 可查看分词和召回轨迹。',
-        input: object({ q: { type: 'string' } }), agent: true, http: ['GET', '/api/memory/engines/fts-tree/inspect'],
-        run: ({ q }: { q?: string }) => inspect(q),
-      });
-    },
-  });
-  return engine;
+
+  return { engine, inspect };
 }

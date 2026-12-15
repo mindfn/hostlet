@@ -37,6 +37,11 @@ export {
   isMemoryArtifact, isMemoryArtifactDir, isMemoryDocumentFile, MEMORY_ARTIFACT_MAX_DEPTH,
   memoryDocumentKey, memoryFileId, memorySummaryId, originOf, resolveSource, whereOf,
 } from './memory-origin.ts';
+export { isStrongToken, strongNoteMatch, tokenize } from './memory-text.ts';
+export { createMemoryCorpus } from './memory-corpus.ts';
+export type { MemoryCorpus, MemoryCorpusChange, MemoryCorpusTarget } from './memory-corpus.ts';
+export { MEMORY_SESSION_HINT, mountMemoryPlugin } from './memory-plugin.ts';
+export type { MemoryPluginHandle, MemoryPluginOptions } from './memory-plugin.ts';
 
 export type { A2A, LiveTurn, SettledUsage, TurnRecord } from '../core/a2a.ts';
 export type { BlockedHandoff } from '../core/blocked-handoffs.ts';

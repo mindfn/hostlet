@@ -1,0 +1,280 @@
+export default function (ui) {
+  const actions = {}, changes = {}, state = { tab: 'overview' };
+  const t = ui.t;
+  const kindKeys = [['topic', 'kindTopic'], ['message', 'kindMessage'], ['note', 'kindNote'], ['page', 'kindPage'], ['file', 'kindFile']];
+  const edgeKeys = { parent: 'edgeParent', topic_ref: 'edgeTopicRef', thread: 'edgeThread', chat_link: 'edgeChatLink' };
+  const tabKeys = [['overview', 'tabOverview'], ['search', 'tabSearch'], ['notes', 'tabNotes'], ['inspect', 'tabInspect']];
+  const modeOf = () => state.mode ?? state.status?.modes[0]?.id;
+
+  function view() {
+    const m = state.status, f = state.found, e = m?.engine;
+    const busy = !!state.busy || m?.sync.state === 'syncing';
+    const counts = m?.counts, states = { syncing: t('syncSyncing'), ready: t('syncReady'), error: t('syncError') };
+    const countsText = counts && [
+      t('cntTopic', counts.topic), t('cntMessage', counts.message), t('cntNote', counts.note),
+      t('cntPage', counts.page), t('cntFile', counts.file),
+    ].join(' · ');
+    const hits = f?.hits.filter((x) => !ui.isMessageDeleted(x.id) && (!x.topicId || ui.topicRef(x.topicId))).map((x) => ({
+      key: x.id, title: x.title || ui.line(x.text, 120), text: x.text,
+      sub: [x.path, x.who === x.where.file ? '' : x.who, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.createdAt), x.where.label].filter(Boolean).join(' · '),
+      score: x.score == null ? '' : Math.round(x.score * 100) + '%',
+      url: x.where.url === '#memory' ? '' : x.where.url,
+    }));
+    const notes = (state.notes || []).filter((x) => !x.topicId || ui.topicRef(x.topicId)).map((x) => ({
+      key: x.id, title: x.title || ui.line(x.text, 120), text: x.text, editable: !x.archived,
+      sub: [x.path || t('global'), x.who, 'v' + x.version, x.state === 'retired' ? t('retired') : '', ui.formatTime(x.updatedAt)].filter(Boolean).join(' · '),
+    }));
+    const engineRows = (e?.rows || []).map((row) => Object.assign({ key: 'row:' + row.label }, row));
+    const degradedKeys = { broad: 'degradedBroad', busy: 'degradedBusy', connection: 'degradedConnection', author: 'degradedAuthor' };
+    const byLabel = f && (f.degraded ? t('byDegraded', f.by, degradedKeys[f.degraded] ? t(degradedKeys[f.degraded]) : f.degraded) : f.by);
+    const ins = state.inspectData;
+    const inspectMetrics = ins ? [
+      { label: t('inspectDocs'), value: String(ins.documents) },
+      { label: t('inspectPassages'), value: String(ins.passages) },
+      { label: t('inspectEntityCount'), value: String(ins.entities) },
+      { label: t('inspectEdgeTotal'), value: String(ins.edges.total) },
+      { label: t('inspectSize'), value: (ins.indexBytes / 1024).toFixed(0) + ' KB' },
+    ] : null;
+    const inspectEdges = ins ? Object.entries(ins.edges.byKind).map(([kind, value]) => ({
+      label: edgeKeys[kind] ? t(edgeKeys[kind]) : kind, value: String(value),
+    })) : null;
+    const iq = ins?.query;
+    const inspectTrace = iq ? [
+      { label: t('inspectTokens'), value: iq.tokens.join(', ') || '—' },
+      { label: t('inspectEntities'), value: iq.entities.map((ent) => `${ent.term} (${ent.documents})`).join(' · ') || '—' },
+      { label: t('inspectSeeds'), value: String(iq.seedIds.length) },
+      ...(iq.broad ? [{ label: t('inspectBroad'), value: 'true' }] : []),
+    ] : null;
+    const inspectRows = iq ? [
+      ...iq.edges.map((edge, i) => ({
+        key: 'edge:' + i + ':' + edge.id,
+        title: edge.id,
+        sub: t('traceEdge', edgeKeys[edge.kind] ? t(edgeKeys[edge.kind]) : edge.kind) + ' · ' + edge.seedId + ' → ' + edge.target,
+        score: Math.round(edge.score * 100) + '%',
+      })),
+      ...iq.bridges.map((b, i) => ({
+        key: 'bridge:' + i + ':' + b.id,
+        title: b.id,
+        sub: t('traceBridge', b.term) + ' · ' + b.seedId + ' (' + b.documents + ')',
+        score: Math.round(b.score * 100) + '%',
+      })),
+    ] : [];
+
+    return {
+      tab: state.tab,
+      tabs: tabKeys.map(([v, key]) => ({ v, label: t(key) })),
+      showOverview: state.tab === 'overview',
+      showSearch: state.tab === 'search',
+      showNotes: state.tab === 'notes',
+      showInspect: state.tab === 'inspect',
+      loaded: !!m,
+      counts: countsText,
+      sync: m ? states[m.sync.state] : t('loading'),
+      syncTone: m?.sync.state === 'error' ? 'danger' : m?.sync.state === 'syncing' ? 'warn' : '',
+      syncedAt: m && (ui.formatTime(m.sync.syncedAt) || '—'),
+      rebuiltAt: m && (ui.formatTime(m.sync.rebuiltAt) || '—'),
+      syncError: m?.sync.error,
+      busy,
+      engineTitle: m?.title,
+      engineAbout: m?.about,
+      engineState: e?.label,
+      engineTone: e?.tone,
+      engineRows: engineRows.length ? engineRows : null,
+      mode: modeOf(),
+      hasModes: (m?.modes.length || 0) > 1,
+      modes: m?.modes.map((x) => ({ v: x.id, label: x.label, sub: x.about })) || [],
+      search: {
+        key: 'memory', inputId: 'hl-mem-q', placeholder: t('searchPlaceholder'), scope: false, defaultScope: false,
+        types: [
+          { id: 'kind', label: t('kindLabel'), icon: 'tag', multiple: true,
+            values: kindKeys.map(([id, key]) => ({ id, label: t(key) })) },
+          { id: 'since', label: t('sinceLabel'), icon: 'clock', date: true,
+            values: [
+              { id: 'today', label: t('labelSearch.today'), days: 0 },
+              { id: 'yesterday', label: t('labelSearch.yesterday'), days: 1, untilDays: 1 },
+              { id: 'week', label: t('labelSearch.week'), days: 6 },
+              { id: 'month', label: t('labelSearch.month'), days: 29 },
+            ] },
+        ],
+        enter: ui.key('search'), change: ui.key('search'),
+      },
+      searched: !!f,
+      by: f && t(f.partial ? 'searchPartial' : 'searchStats', byLabel, f.total, hits.length),
+      hits: hits || [],
+      notes,
+      inspectSearch: {
+        key: 'fts-inspect', placeholder: t('inspectPlaceholder'), scope: false, defaultScope: false, types: [],
+        enter: ui.key('inspect'), change: ui.key('inspect'),
+      },
+      inspectLoading: !!state.inspectLoading,
+      inspectError: state.inspectError,
+      inspectMetrics,
+      inspectEdges,
+      inspectTrace,
+      inspectRows,
+    };
+  }
+
+  let visible = false, statusRead = 0, notesRead = 0, inspectRead = 0;
+
+  function readNotes() {
+    const read = ++notesRead;
+    return ui.request('GET', '/api/notes?scope=all').then((items) => {
+      if (read !== notesRead) return;
+      state.notes = items;
+      ui.render();
+    });
+  }
+
+  function readInspect(q) {
+    const read = ++inspectRead;
+    state.inspectLoading = true;
+    state.inspectError = undefined;
+    ui.render();
+    const qs = q ? '?q=' + encodeURIComponent(q) : '';
+    return ui.request('GET', '/api/memory/engines/fts-tree/inspect' + qs).then((data) => {
+      if (read !== inspectRead) return;
+      state.inspectData = data;
+      state.inspectLoading = false;
+      ui.render();
+    }, (error) => {
+      if (read !== inspectRead) return;
+      state.inspectError = error.message;
+      state.inspectLoading = false;
+      ui.render();
+    });
+  }
+
+  function find(q) {
+    state.submitted = q;
+    if (!q) { state.search = null; state.found = null; ui.render(); return Promise.resolve(); }
+    const params = new URLSearchParams({ q });
+    if (state.mode) params.set('mode', state.mode);
+    const ls = ui.search.value('memory', { defaultScope: false }), conds = ls.conds || [];
+    const kinds = conds.filter((c) => c.type === 'kind').map((c) => c.id);
+    const since = conds.find((c) => c.type === 'since') || {};
+    if (kinds.length) params.set('kinds', kinds.join(','));
+    if (since.since) params.set('since', since.since);
+    if (since.until) params.set('until', since.until);
+    const request = state.search = ui.request('GET', '/api/memory/search?' + params);
+    return request.then((r) => {
+      if (state.search === request) { state.found = r; ui.render(); }
+    }, (error) => {
+      if (state.search === request) throw error;
+    });
+  }
+
+  function readMemory() {
+    const read = ++statusRead;
+    return ui.request('GET', '/api/memory').then((value) => {
+      if (read !== statusRead) return;
+      const previous = state.status, oldMode = modeOf();
+      state.status = value;
+      if (value.sync.state === 'ready' && state.mode && !value.modes.some((entry) => entry.id === state.mode)) state.mode = undefined;
+      ui.render();
+      if (state.tab === 'notes') void readNotes().catch(ui.fail);
+      if (state.tab === 'inspect' && value.sync.state === 'ready') {
+        const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
+        void readInspect(q);
+      }
+      if (value.sync.state !== 'ready') return;
+      const refresh = state.refresh || oldMode !== modeOf() || previous?.sync.syncedAt !== value.sync.syncedAt;
+      state.refresh = false;
+      if (refresh && state.submitted) return find(state.submitted);
+    });
+  }
+
+  actions.tab = ({ v }) => {
+    if (!tabKeys.some(([id]) => id === v)) return;
+    state.tab = v;
+    ui.render();
+    if (v === 'notes') return readNotes().catch(ui.fail);
+    if (v === 'inspect') {
+      const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
+      return readInspect(q);
+    }
+  };
+
+  actions.rebuild = () => {
+    state.busy = true; ui.render();
+    return ui.request('POST', '/api/memory/rebuild').then(() => {
+      state.refresh = true;
+      return readMemory();
+    }).catch(ui.fail).finally(() => { state.busy = false; ui.render(); });
+  };
+
+  changes.mode = (e) => {
+    const id = e.target.value;
+    state.mode = id === state.status?.modes[0]?.id ? undefined : id;
+    if (state.submitted) return find(state.submitted).catch(ui.fail);
+    ui.render();
+  };
+
+  actions.search = () => {
+    if (state.busy || state.status?.sync.state !== 'ready') return;
+    const ls = ui.search.value('memory', { defaultScope: false });
+    state.q = (ls.q || '').trim();
+    return find(state.q).catch(ui.fail);
+  };
+
+  actions.inspect = () => {
+    const q = (ui.search.value('fts-inspect', { defaultScope: false }).q || '').trim();
+    return readInspect(q);
+  };
+
+  actions.go = (d) => {
+    if (ui.route().panelWide) ui.setPanelWide(false);
+    return ui.go(d.url);
+  };
+
+  actions.note = (d = {}) => {
+    const note = d.id && (state.notes || []).find((x) => x.id === d.id);
+    const topic = ui.route().route === 'chat' && ui.topicById(ui.topic()?.id);
+    const fields = [
+      { id: 'hl-mem-title', label: t('noteTitle'), value: note?.title || '' },
+      { id: 'hl-mem-note', label: t('noteContent'), value: note?.text || '', area: true, rows: 5, req: true },
+      { id: 'hl-mem-tags', label: t('noteTags'), value: note?.tags.join(', ') || '', placeholder: t('noteTagsPh') },
+    ];
+    if (note) fields.push({ id: 'hl-mem-state', label: t('noteState'), value: note.state, options: [['active', t('noteActive')], ['retired', t('retired')]] });
+    else if (topic && topic.archivedAt == null) fields.push({ id: 'hl-mem-scope', label: t('noteScope'), value: '', options: [['', t('global')], [topic.id, topic.title]] });
+    ui.dialog({
+      title: note ? t('noteEdit') : t('noteNew'), ok: note ? t('save') : t('noteSaveNew'), fields,
+      on() {
+        const text = ui.val('hl-mem-note');
+        if (!text) return false;
+        const body = { text, title: ui.val('hl-mem-title'), tags: ui.val('hl-mem-tags').split(/[，,]/).map((s) => s.trim()).filter(Boolean) };
+        if (note) { body.state = ui.val('hl-mem-state'); body.baseVersion = note.version; }
+        else if (ui.val('hl-mem-scope')) body.topicId = ui.val('hl-mem-scope');
+        return ui.request(note ? 'PATCH' : 'POST', '/api/notes' + (note ? '/' + encodeURIComponent(note.id) : ''), body).then((r) =>
+          Promise.all([readNotes(), readMemory()]).then(() => {
+            if (r.conflict) throw new Error(t('noteConflict', r.note.version));
+          }));
+      },
+    });
+  };
+
+  actions.forget = (d) => {
+    ui.dialog({
+      title: t('noteDeleteTitle'), text: t('noteDeleteText'), ok: t('delete'), danger: true,
+      on: () => ui.request('DELETE', '/api/notes/' + encodeURIComponent(d.id)).then(() => Promise.all([readNotes(), readMemory()])),
+    });
+  };
+
+  function changed(event) {
+    if (event?.indexed) state.refresh = true;
+    if (ui.shown('memory')) return readMemory().catch(ui.fail);
+  }
+
+  return {
+    models: { view }, actions, changes,
+    events: { 'memory.changed': changed },
+    dispose() {
+      ui.search.clear('fts-inspect');
+    },
+    update() {
+      const shown = ui.shown('memory');
+      if (shown && !visible) changed();
+      visible = shown;
+    },
+  };
+}

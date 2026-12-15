@@ -1026,7 +1026,7 @@ test('deleting twice appends one tombstone and preserves the last sequence throu
   const saved = t.messages.publish({ topicId: topic.id, from: owner, content: 'outdated draft' });
   t.messages.revise(saved.id, { content: 'outdated revision', parts: [] });
   assert.deepEqual((await search(t, 'outdated')).hits.map((hit) => hit.id), [saved.id]);
-  await t.host.runtime.disable('memory');
+  await t.host.runtime.disable('fts-tree');
 
   const file = join(topic.dir, 'channel.jsonl');
   const before = readFileSync(file, 'utf8');
@@ -1480,7 +1480,7 @@ test('message tools, prompt references, plans and memory hide the body and attac
   const tool = await memberTool(t, topic.id, ann);
   const entry = t.host.runtime.get('entry');
   await entry.invoke('plans.note', { topic: planHome.id, title: 'A future task', message: hidden.id });
-  await t.host.runtime.get('memory').rebuild();
+  await t.host.runtime.implementations('memory')[0]!.value.rebuild();
   const before = await search(t, 'obsolete clue');
   assert.ok(before.hits.some((hit) => hit.id === hidden.id));
   assert.ok(before.hits.some((hit) => hit.id === `page:${planHome.id}:plans`), 'memory indexed the source preview too');

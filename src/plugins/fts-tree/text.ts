@@ -1,5 +1,5 @@
+import { isStrongToken, tokenize } from 'hostlet/sdk';
 import type { MemoryDoc } from 'hostlet/sdk';
-import { isStrongToken, tokenize } from '../text.ts';
 
 export { isStrongToken, tokenize };
 

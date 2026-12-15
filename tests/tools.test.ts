@@ -419,7 +419,7 @@ test('memory keeps what is said and what members note, across topics; without th
   const base = t.host.runtime.get('entry').url;
   const status = await (await fetch(`${base}/api/memory`)).json() as MemoryStatus;
   assert.equal(status.engineId, 'fts-tree', 'a fresh home uses the zero-model engine');
-  assert.equal(status.notes.length, 1);
+  assert.equal(status.counts.note, 1);
   assert.ok(status.counts.message > 0 && status.counts.page > 0);
   await t.close();
 });

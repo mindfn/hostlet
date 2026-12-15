@@ -441,7 +441,7 @@ test('review contracts: HTTP 400, dotted template ids, owner operations, and rec
 test('built-in plugin manifests load as unified localized schemas; managed fields reject generic writes', async () => {
   const t = await testHost();
   const expectedScopes = [
-    'adapter-acp', 'background', 'console', 'memory', 'ops', 'plans', 'recovery', 'schedule', 'signals', 'skills',
+    'adapter-acp', 'background', 'console', 'ops', 'plans', 'recovery', 'schedule', 'signals', 'skills',
   ].map((id) => `plugin:${id}`);
   const projection = async (scope?: string) => (await (await fetch(`${t.host.url}/api/config${scope ? `?scope=${scope}` : ''}`)).json()) as {
     groups: { scope: string; fields: Record<string, any>[] }[];
@@ -460,7 +460,7 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.equal(field('plugin:recovery', 'maxAutoRetries')?.unit, 'count');
   assert.equal(field('plugin:ops', 'waitMinutes')?.unit, 'minutes');
   assert.equal(all.groups.find((group) => group.scope === 'plugin:handoff'), undefined);
-  for (const id of ['ops', 'schedule', 'plans', 'memory', 'skills', 'signals']) {
+  for (const id of ['ops', 'schedule', 'plans', 'skills', 'signals']) {
     assert.ok(all.groups.find((group) => group.scope === 'plugin:' + id)!.fields.every((field) => field.registration === 'manifest'));
   }
   for (const id of ['background', 'recovery']) {
@@ -473,8 +473,6 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   }
   assert.equal(field('plugin:works', 'keep'), undefined);
   assert.equal(field('plugin:works', 'cleanAfterDays'), undefined);
-  assert.equal(field('plugin:memory', 'engine')?.managedBy, 'memory.engine_select');
-  assert.deepEqual(field('plugin:memory', 'engine')?.managedCall, { method: 'POST', path: '/api/memory/engine', key: 'id' });
   assert.deepEqual(field('plugin:skills', 'disabled')?.managedCall, { method: 'PUT', path: '/api/skills/defaults', key: 'disabled', inputType: 'list' });
   assert.equal(field('plugin:console', 'browser')?.kind, 'select');
   assert.equal(field('plugin:console', 'browser')?.hidden, true);
@@ -498,11 +496,10 @@ test('built-in plugin manifests load as unified localized schemas; managed field
   assert.equal(field('settings', 'storage.cacheIdleDays')?.section, 'storage');
   assert.equal(field('settings', 'storage.logKeepDays')?.section, 'storage');
 
-  for (const id of ['background', 'signals', 'schedule', 'plans', 'recovery', 'handoff', 'works', 'memory', 'skills', 'console', 'adapter-acp', 'ops']) {
+  for (const id of ['background', 'signals', 'schedule', 'plans', 'recovery', 'handoff', 'works', 'fts-tree', 'skills', 'console', 'adapter-acp', 'ops']) {
     const source = readFileSync(new URL(`../src/plugins/${id}/plugin.yaml`, import.meta.url), 'utf8');
     assert.doesNotMatch(source, /^\s*t:/m, `${id} has no stale t: translation key`);
   }
-  assert.equal((await putConfig(t, 'plugin:memory', { engine: 'fts-tree' })).status, 400);
   assert.equal((await putConfig(t, 'plugin:skills', { disabled: [] })).status, 400);
   assert.equal((await putConfig(t, 'plugin:console', { browser: 'system' })).status, 400);
 
@@ -553,9 +550,9 @@ runtime: { entrypoint: index.mjs }
   const probeDir = testDirectory('cfg-probe-b-');
   writeFileSync(join(probeDir, 'plugin.yaml'), `pluginId: probe-b
 configuration:
-  - key: foreignMemory
+  - key: foreignSkills
     kind: string
-    managedBy: memory.engine_select
+    managedBy: skills.defaults_set
   - key: foreignConsole
     kind: string
     managedBy: console.browser_set
@@ -611,7 +608,7 @@ runtime: { entrypoint: index.mjs }
 
   const projected = await fetch(`${t.host.url}/api/config?scope=plugin:probe-b`).then((r) => r.json());
   const byKey = Object.fromEntries(projected.groups[0].fields.map((f: { key: string }) => [f.key, f]));
-  assert.equal(byKey.foreignMemory.managedCall, undefined, 'cannot bind managedCall to another plugin op');
+  assert.equal(byKey.foreignSkills.managedCall, undefined, 'cannot bind managedCall to another plugin op');
   assert.equal(byKey.foreignConsole.managedCall, undefined, 'cannot bind managedCall to console op');
   assert.deepEqual(byKey.ownManaged.managedCall, { method: 'POST', path: '/api/plugins/probe-b/own', key: 'value' });
   await t.close();

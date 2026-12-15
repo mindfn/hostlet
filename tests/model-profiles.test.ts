@@ -196,8 +196,9 @@ test('model-profiles auto-creates plugin topic with board view, exposes skill, s
       },
     });
 
-    await t.host.runtime.get('memory').rebuild();
-    const hit = await t.host.runtime.get('memory').search('复杂架构分析', { scope: 'all' });
+    const memory = t.host.runtime.implementations('memory')[0]!.value;
+    await memory.rebuild();
+    const hit = await memory.search('复杂架构分析', { scope: 'all' });
     assert.ok(hit.hits.some((item) => item.where.topicId === profileTopic.id && item.id.includes('claude-opus-5-5')));
 
     // Verify persisted profiles.json stores ONLY durable fields (no stats, updatedAt, measured, or rendered strings).

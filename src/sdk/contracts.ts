@@ -977,6 +977,7 @@ export type RankedDoc = MemoryDoc & {
 export interface MemoryHit {
   id: string;
   kind: MemoryKind;
+  state: NoteState;
   topicId: string | null;
   path: string;
   who: string;
@@ -1001,21 +1002,6 @@ export interface MemoryEngineContext {
   changed(): void;
 }
 
-/** Registrations owned by one activation. Operations run in order with engine switches. */
-export interface MemoryEngineScope {
-  group(name: string, about: string): void;
-  op(declaration: Op): void;
-  effect(dispose: Disposer): void;
-}
-
-export interface MemoryEngineCapabilities {
-  /** Mounted under the provider's plugin ID only while active. The view receives { engine, busy, sync }. */
-  panel?: { view: string; fragment: ConsoleFragment };
-  /** Absolute directory containing the engine's bundled Skill folders. */
-  skillsDir?: string;
-  register?(scope: MemoryEngineScope): void;
-}
-
 export interface MemorySearchMode {
   id: string;
   label: string;
@@ -1024,22 +1010,11 @@ export interface MemorySearchMode {
   noExactFallback?: true | readonly string[];
 }
 
-export interface MemoryEngineToggle {
-  on: boolean;
-  busy?: boolean;
-  label: string;
-  enable: Action;
-  disable: Action;
-}
-
 export interface MemoryEngineStatus {
   state: string;
   label: string;
   tone?: 'ok' | 'warn' | 'danger';
   rows?: { label: string; value: string }[];
-  toggle?: MemoryEngineToggle;
-  whenDisabled?: Action[];
-  actions?: Action[];
   log?: string[];
   error?: string;
 }
@@ -1048,7 +1023,6 @@ export interface MemoryEngine {
   readonly id: string;
   readonly title: string;
   readonly about: string;
-  readonly manageUrl?: string;
   open(ctx: MemoryEngineContext): Promise<void> | void;
   close?(): Promise<void> | void;
   needsRebuild(): boolean;
@@ -1059,7 +1033,7 @@ export interface MemoryEngine {
   removeTopic(topicId: string): Promise<void> | void;
   /** The first available mode is the default. */
   modes(): MemorySearchMode[];
-  /** Apply authorId before ranking and graph expansion. Otherwise the shell uses exact search for author queries. */
+  /** Apply authorId before ranking and graph expansion. Otherwise the runtime uses exact search for author queries. */
   readonly supportsAuthor?: boolean;
   search(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<RankedDoc>>;
   status(): MemoryEngineStatus;
@@ -1130,32 +1104,20 @@ export type MemoryRead = MemoryDoc & {
 };
 
 export interface MemoryStatus {
+  plugin: string;
   engineId: string;
-  /** Only published while the active engine's capabilities are mounted. */
-  panel?: string;
-  unavailableEngineId?: string;
-  engines: Pick<MemoryEngine, 'id' | 'title' | 'about' | 'manageUrl'>[];
+  title: string;
+  about: string;
   modes: MemorySearchMode[];
   engine?: MemoryEngineStatus;
   counts: Record<MemoryKind, number>;
   sync: { state: 'syncing' | 'ready' | 'error'; error?: string; syncedAt?: number; rebuiltAt?: number };
-  notes: NoteItem[];
 }
 
 export interface MemoryService {
-  /** Point to the original, optionally at the passage matched by an engine. */
-  where(origin: MemoryOrigin, range?: MemoryRange): MemoryWhere;
-  /** Normalize an explicit citation. The caller must still match it against a live document in this topic. */
-  resolveSource(source: NoteSource): { id: string; origin: MemoryOrigin } | undefined;
-  /** Advertise a candidate for the lifetime of its provider. Mount its capabilities only while selected. */
-  registerEngine(owner: Ctx, engine: MemoryEngine, capabilities?: MemoryEngineCapabilities): void;
   search(query: string, opts?: MemorySearchOpts): Promise<MemorySearchResult>;
   get(id: string, opts?: { context?: boolean; history?: boolean }): Promise<MemoryRead | undefined>;
-  listNotes(opts?: NoteQuery): NoteItem[];
-  saveNote(input: NoteSaveInput): Promise<MemoryNote>;
-  updateNote(id: string, patch: NotePatch): Promise<{ conflict: boolean; note: MemoryNote }>;
-  forgetNote(id: string): Promise<void>;
-  rebuild(engineId?: string): Promise<void>;
+  rebuild(): Promise<void>;
   status(): Promise<MemoryStatus>;
 }
 
@@ -1179,19 +1141,17 @@ export interface MemorySource {
 
 declare module '../runtime/runtime.ts' {
   interface Hooks {
-    'memory.engines': [Record<string, never>, MemoryEngine];
     'memory.sources': [Record<string, never>, MemorySource];
   }
   interface Services {
     notes: NotesService;
-    memory: MemoryService;
   }
   interface Events {
     'note.changed': { note: MemoryNote };
     'note.removed': { note: MemoryNote };
   }
   interface Capabilities {
-    memory: unknown;
+    memory: MemoryService;
   }
 }
 

@@ -421,7 +421,7 @@ test('the public SDK operations describe their actual successful JSON responses'
 test('members, keys, skills, MCP and memory share declared routes and member access', async () => {
   const t = await testHost();
   // Engine-specific routes appear after the initial index has reconciled.
-  await t.host.runtime.get('memory').search('');
+  await t.host.runtime.implementations('memory')[0]!.value.search('');
   const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
   t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo', enabled: false });
   const topic = t.topics.create({ title: 't' });
@@ -467,7 +467,6 @@ test('members, keys, skills, MCP and memory share declared routes and member acc
     'POST /api/topics/{id}/mcp/conflict': ['mcp.conflict', null],
     'GET /api/topics/{id}/mcp/sources': ['mcp.topic_sources', true],
     'GET /api/memory': ['memory.status', true],
-    'POST /api/memory/engine': ['memory.engine_select', null],
     'POST /api/memory/rebuild': ['memory.rebuild', null],
     'GET /api/memory/engines/fts-tree/inspect': ['memory_fts_tree.inspect', true],
     'GET /api/memory/search': ['memory.search', null],
@@ -2963,6 +2962,7 @@ test('skills that ship with the host come with the plugin they explain, are ther
   const prepare = () => t.host.runtime.serial('session.prepare', { topicId: topic.id, member: pat });
 
   assert.deepEqual((await listed()).map((s) => [s.name, s.plugin, s.enabled]), [
+    ['fts-tree', 'fts-tree', true],
     ['host-ops', 'host-api', true], ['host-self-sense', 'host-api', true], ['hostlet-plugin-dev', 'host-api', true],
     ['model-profile', 'model-profiles', true], ['signal-sources', 'signals', true],
     ['skill-ops', 'skills', true], ['topic-tidy', 'topic-tools', true], ['works-ops', 'works', true],
@@ -2984,7 +2984,7 @@ test('skills that ship with the host come with the plugin they explain, are ther
 
   // The skill that explains a plugin's tools is not there without the plugin.
   await t.host.runtime.disable('host-api');
-  assert.deepEqual((await listed()).map((s) => s.name), ['model-profile', 'signal-sources', 'skill-ops', 'topic-tidy', 'works-ops']);
+  assert.deepEqual((await listed()).map((s) => s.name), ['fts-tree', 'model-profile', 'signal-sources', 'skill-ops', 'topic-tidy', 'works-ops']);
   await prepare();
   assert.ok(!lstatSync(at('host-ops'), { throwIfNoEntry: false }), 'and its link is taken away');
   assert.ok(!lstatSync(at('host-self-sense'), { throwIfNoEntry: false }), 'and the self-sense skill link is taken away');

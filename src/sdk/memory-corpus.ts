@@ -2,21 +2,53 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setImmediate } from 'node:timers/promises';
-import {
-  isDirRef, isMemoryArtifact as artifact, isMemoryArtifactDir as artifactDir, isMemoryDocumentFile as documentFile, isTopicRef,
-  MEMORY_ARTIFACT_MAX_DEPTH as ARTIFACT_MAX_DEPTH, memoryDocumentKey as documentKey, memoryFileId as fileId, memorySummaryId as summaryId,
-  originOf, parseResource, referenceMark, resolveSource, whereOf, withExcerpts,
-} from 'hostlet/sdk';
+import type { TurnRecord } from '../core/a2a.ts';
+import { referenceMark } from '../core/messages.ts';
+import { withExcerpts } from '../core/parts.ts';
+import { parseResource } from '../core/resource.ts';
+import type { ResourceChange } from '../core/resource.ts';
+import { isDirRef, isTopicRef } from '../core/types.ts';
+import type { Message, Topic } from '../core/types.ts';
+import type { Ctx, Disposer } from '../runtime/runtime.ts';
 import type {
-  Ctx, Disposer, MemoryDoc, MemoryEngine, MemoryKind, MemoryNote, MemorySearchFilters, MemorySearchResult,
-  Message, ResourceChange, Topic,
-} from 'hostlet/sdk';
-import { isStrongToken, strongNoteMatch, tokenize } from './text.ts';
+  MemoryDoc, MemoryKind, MemoryNote, MemoryRead, MemorySearchFilters, MemorySearchResult,
+} from './contracts.ts';
+import {
+  isMemoryArtifact as artifact, isMemoryArtifactDir as artifactDir, isMemoryDocumentFile as documentFile,
+  MEMORY_ARTIFACT_MAX_DEPTH as ARTIFACT_MAX_DEPTH, memoryDocumentKey as documentKey, memoryFileId as fileId,
+  memorySummaryId as summaryId, originOf, resolveSource, whereOf,
+} from './memory-origin.ts';
+import { isStrongToken, strongNoteMatch, tokenize } from './memory-text.ts';
 
 const BATCH = 200;
 const EXACT_WINDOW = 512;
 const EXACT_QUERY_TERMS = 16;
 const FILE_BYTES = 512 * 1024;
+
+export interface MemoryCorpusTarget {
+  readonly id?: string;
+  needsRebuild(): boolean;
+  fingerprints(): Promise<Map<string, string>> | Map<string, string>;
+  rebuild(docs: AsyncIterable<MemoryDoc>): Promise<void>;
+  upsert(docs: MemoryDoc[]): Promise<void> | void;
+  remove(ids: string[]): Promise<void> | void;
+  removeTopic(topicId: string): Promise<void> | void;
+  onTurnEnded?(payload: { turn: TurnRecord; message?: Message }): Promise<void> | void;
+}
+
+export type MemoryCorpusChange = (target: MemoryCorpusTarget) => Promise<void>;
+
+export interface MemoryCorpus {
+  reconcile(target: MemoryCorpusTarget, force?: boolean): Promise<boolean>;
+  flushPages(target: MemoryCorpusTarget): Promise<void>;
+  noteDoc(note: MemoryNote): MemoryDoc;
+  read(id: string, opts?: { context?: boolean; history?: boolean }): Promise<MemoryRead | undefined>;
+  direct(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc> | undefined> | MemorySearchResult<MemoryDoc> | undefined;
+  searchExact(query: string, opts: MemorySearchFilters): Promise<MemorySearchResult<MemoryDoc>>;
+  counts(): Record<MemoryKind, number>;
+  readonly pagesPending: boolean;
+  close(): Promise<void>;
+}
 
 function exactTerms(query: string): string[] {
   const normalized = query.normalize('NFC').toLowerCase().trim();
@@ -92,10 +124,10 @@ function rankExact(entries: ScoredExact[], limit: number, partial: boolean, resc
     hits: hits.slice(0, limit).map(({ doc }) => doc),
   };
 }
+
 type Place = Pick<MemoryDoc, 'topicId' | 'topicPath' | 'tags'>;
 type PageLinks = { topicId: string; plugin: string; keys: string[]; addressed?: MemoryDoc };
 type Stamp = Pick<MemoryDoc, 'kind' | 'fingerprint' | 'createdAt' | 'state'> & { authorId?: string; page?: PageLinks; file?: { mtimeMs: number; size: number } };
-export type CorpusChange = (engine: MemoryEngine) => Promise<void>;
 
 function fingerprint(doc: Omit<MemoryDoc, 'fingerprint'>, revision?: unknown): MemoryDoc {
   return { ...doc, fingerprint: createHash('sha256').update(JSON.stringify([doc, revision])).digest('hex') };
@@ -150,7 +182,8 @@ async function missing<T>(read: Promise<T>): Promise<T | undefined> {
   }
 }
 
-export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
+/** Shared corpus reader, fingerprinter, incremental event subscriber, and exact-search fallback for memory plugins. */
+export function createMemoryCorpus(ctx: Ctx, submit: (change: MemoryCorpusChange) => void): MemoryCorpus {
   const topics = ctx.get('topics');
   const messages = ctx.get('messages');
   const members = ctx.get('members');
@@ -324,7 +357,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     }
   }
 
-  async function reconcile(engine: MemoryEngine, force: boolean): Promise<boolean> {
+  async function reconcile(engine: MemoryCorpusTarget, force = false): Promise<boolean> {
     reportedConflicts.clear();
     await bindSources();
     const next = new Catalogue();
@@ -349,19 +382,19 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     return rebuilt;
   }
 
-  async function put(engine: MemoryEngine, docs: MemoryDoc[]): Promise<void> {
+  async function put(engine: MemoryCorpusTarget, docs: MemoryDoc[]): Promise<void> {
     if (!docs.length) return;
     await engine.upsert(docs);
     for (const doc of docs) known.remember(doc);
   }
 
-  async function drop(engine: MemoryEngine, topicId: string | null, ids: string[]): Promise<void> {
+  async function drop(engine: MemoryCorpusTarget, topicId: string | null, ids: string[]): Promise<void> {
     if (!ids.length) return;
     await engine.remove(ids);
     for (const id of ids) known.forget(topicId, id);
   }
 
-  async function refresh(engine: MemoryEngine, topic: Topic, kind: 'all' | 'sections' | 'pages' | 'files', plugin?: string): Promise<void> {
+  async function refresh(engine: MemoryCorpusTarget, topic: Topic, kind: 'all' | 'sections' | 'pages' | 'files', plugin?: string): Promise<void> {
     const entries = known.get(topic.id);
     const stale = new Set<string>();
     for (const [id, stamp] of entries ?? []) {
@@ -399,7 +432,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
       });
     }, 300));
   }
-  async function flushPages(engine: MemoryEngine): Promise<void> {
+  async function flushPages(engine: MemoryCorpusTarget): Promise<void> {
     const ids = [...pages.keys()];
     for (const id of ids) clearTimeout(pages.get(id));
     pages.clear();
@@ -409,7 +442,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     }
   }
 
-  const syncMessage = async (engine: MemoryEngine, id: string, topicId: string) => {
+  const syncMessage = async (engine: MemoryCorpusTarget, id: string, topicId: string) => {
     const topic = live(topicId);
     const latest = topic && messages.get(id);
     const doc = latest && messageDoc(latest, placeOf(topic));
@@ -419,7 +452,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
   };
   const messageChanged = ({ message }: { message: Message }) => submit((engine) => syncMessage(engine, message.id, message.topicId));
   ctx.on('message.appended', messageChanged);
-  const syncFile = async (engine: MemoryEngine, topicId: string, relPath: string) => {
+  const syncFile = async (engine: MemoryCorpusTarget, topicId: string, relPath: string) => {
     const topic = live(topicId);
     if (!topic) return;
     const id = fileId(topicId, relPath);
@@ -464,7 +497,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     });
   });
 
-  const refreshPages = async (engine: MemoryEngine, ids: Iterable<string>, plugin: string) => {
+  const refreshPages = async (engine: MemoryCorpusTarget, ids: Iterable<string>, plugin: string) => {
     for (const id of ids) {
       const topic = live(id);
       if (topic) await refresh(engine, topic, 'pages', plugin);
@@ -547,8 +580,9 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     });
     later(id);
   });
+  let initializing = true;
   ctx.when('notes', (notes) => {
-    if (ctx.runtime.ready) submit(async (engine) => { await reconcile(engine, false); });
+    if (!initializing && ctx.runtime.ready) submit(async (engine) => { await reconcile(engine, false); });
     ctx.on('note.changed', ({ note }) => submit(async (engine) => {
       const current = notes.get(note.id);
       if (!current || (current.topicId && !live(current.topicId))) return;
@@ -557,6 +591,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     }));
     ctx.on('note.removed', ({ note }) => submit((engine) => drop(engine, note.topicId, [note.id])));
   });
+  initializing = false;
   ctx.on('topic.purged', ({ topicIds }) => {
     for (const id of topicIds) {
       clearTimeout(pages.get(id));
@@ -578,7 +613,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
       try {
         await engine.onTurnEnded({ turn, message });
       } catch (error) {
-        ctx.runtime.onError(`memory engine ${engine.id} onTurnEnded`, error);
+        ctx.runtime.onError(`memory engine ${engine.id ?? ctx.name} onTurnEnded`, error);
       }
     }
   }));
@@ -601,7 +636,16 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     }
   }
 
-  async function read(id: string, context: boolean) {
+  async function read(id: string, { context = false, history = false }: { context?: boolean; history?: boolean } = {}): Promise<MemoryRead | undefined> {
+    if (id.startsWith('note_')) {
+      const notes = ctx.when('notes');
+      if (!notes) return undefined;
+      const note = notes.get(id);
+      const readNote = note && notes.read(id, { history });
+      if (!note || !readNote) return undefined;
+      const doc = noteDoc(note);
+      return { ...doc, note, where: readNote.where, ...(readNote.history ? { history: readNote.history } : {}) };
+    }
     if (id.startsWith('msg_')) {
       const message = messages.get(id);
       const topic = message && live(message.topicId);
@@ -629,8 +673,6 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     return undefined;
   }
 
-  // Message search already indexes literal substrings and pages newest first. For multi-term
-  // fallback queries, probe each term within the shared window and apply progressive matching.
   async function exactMessages(query: string, plan: ExactPlan, opts: MemorySearchFilters): Promise<{ entries: ScoredExact[]; partial: boolean }> {
     if (plan.terms.length <= 1) {
       const needle = (plan.terms[0] ?? query).toLowerCase();
@@ -694,7 +736,6 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     return { entries: [...seen.values()], partial };
   }
 
-  // Keep only a bounded recent window of eligible sources. Direct identifiers skip the window.
   async function exactSources(
     query: string, opts: MemorySearchFilters, key: ReturnType<typeof documentKey>, plan?: ExactPlan,
   ): Promise<{ entries: ScoredExact[]; count: number; partial: boolean }> {
@@ -742,7 +783,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
     for (const [i, { id, stamp }] of window.entries()) {
       if (i % 16 === 0) await setImmediate();
       const note = stamp.kind === 'note' ? ctx.when('notes')?.get(id) : undefined;
-      const doc = note ? noteDoc(note) : stamp.page?.addressed ?? await read(id, false);
+      const doc = note ? noteDoc(note) : stamp.page?.addressed ?? await read(id);
       if (!doc) continue;
       if (!activePlan) {
         entries.push({ doc, tier: 3, matched: 1 });
@@ -774,7 +815,7 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
   }
 
   return {
-    reconcile, flushPages, noteDoc, searchExact,
+    reconcile, flushPages, noteDoc, read, searchExact,
     async close() {
       for (const subscriptions of listeners.values()) for (const release of subscriptions) await release();
       listeners.clear();
@@ -800,6 +841,5 @@ export function createCorpus(ctx: Ctx, submit: (change: CorpusChange) => void) {
       for (const entries of known.values()) for (const { kind } of entries.values()) counts[kind]++;
       return counts;
     },
-    read,
   };
 }

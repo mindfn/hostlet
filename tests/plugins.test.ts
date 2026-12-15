@@ -3,7 +3,7 @@ import { appendFileSync, chmodSync, cpSync, existsSync, mkdirSync, readFileSync,
 import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { configPlugin } from '../src/core/config.ts';
+import { configOwnership, configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
 import { openHome } from '../src/core/home.ts';
 import { pushPlugin } from '../src/core/push.ts';
@@ -2328,7 +2328,7 @@ test('core settings and installed plugin settings keep separate scopes and valid
       body: JSON.stringify({ scope: 'settings', updates: { 'a2a.maxDepth': 0 } }),
     })).status, 200);
 
-    const migrated = ['ops', 'schedule', 'signals', 'skills', 'memory', 'adapter-acp'] as const;
+    const migrated = ['ops', 'schedule', 'signals', 'skills', 'adapter-acp'] as const;
     const allPlugins = (await (await fetch(`${t.host.url}/api/plugins`)).json()) as { name: string; hasConfig?: boolean }[];
     for (const id of migrated) {
       const info = allPlugins.find((p) => p.name === id)!;
@@ -2822,12 +2822,44 @@ test('unique capability group enforces conflict confirmation, automatic registra
     name: 'Fake Mem Broken', implements: ['memory'], failStart: true,
   });
 
-  // Installing the first implementation in an empty unique group starts it immediately.
+  // Disabling the sole built-in implementation of a unique group is refused (400) even with confirm: true.
+  const onlyDisable = await fetch(`${url}/api/plugins/fts-tree/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'disable', confirm: true }),
+  });
+  assert.equal(onlyDisable.status, 400);
+  assert.match((await onlyDisable.json() as { error: string }).error, /唯一可用的实现/);
+
+  // Member requesting disable of the sole implementation is rejected before sending an approval card.
+  await assert.rejects(
+    t.host.runtime.get('entry').invoke('host.plugin_switch', { name: 'fts-tree', action: 'disable' }, {
+      member: ann, topicId: topic.id, why: 'Try disabling sole memory impl',
+    }),
+    /唯一可用的实现/,
+  );
+
+  // Installing an external implementation while built-in fts-tree is active keeps it stopped without displacing fts-tree.
   const resA = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA));
   assert.equal(resA.status, 200);
   const detailA = await resA.json() as { state: string; implements?: string[] };
-  assert.equal(detailA.state, 'started');
+  assert.equal(detailA.state, 'stopped');
   assert.deepEqual(detailA.implements, ['memory']);
+  assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('fake-mem-a'));
+
+  // Confirm switching from built-in fts-tree to fake-mem-a.
+  const previewA = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable' }),
+  });
+  assert.equal(previewA.status, 409);
+  const previewABody = await previewA.json() as { error: string; plan?: string };
+  assert.match(previewABody.error, /Fake Mem A.*树结构检索/);
+  assert.ok(previewABody.plan);
+  const enableA = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ action: 'enable', confirm: true, plan: previewABody.plan }),
+  });
+  assert.equal(enableA.status, 200);
 
   const readSurface = async () => {
     const [pdlRes, skillsRes, opsRes, pingA, pingB] = await Promise.all([
@@ -2855,22 +2887,6 @@ test('unique capability group enforces conflict confirmation, automatic registra
   assert.ok(surface.skills.includes('fake-mem-a-skill'));
   assert.ok(surface.tools.includes('fake_mem_a_ping'));
   assert.equal(surface.pingA, 200);
-
-  // Disabling the sole implementation of a unique group is refused (400) even with confirm: true.
-  const onlyDisable = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ action: 'disable', confirm: true }),
-  });
-  assert.equal(onlyDisable.status, 400);
-  assert.match((await onlyDisable.json() as { error: string }).error, /唯一可用的实现/);
-
-  // Member requesting disable of the sole implementation is rejected before sending an approval card.
-  await assert.rejects(
-    t.host.runtime.get('entry').invoke('host.plugin_switch', { name: 'fake-mem-a', action: 'disable' }, {
-      member: ann, topicId: topic.id, why: 'Try disabling sole memory impl',
-    }),
-    /唯一可用的实现/,
-  );
 
   // Installing a second implementation of the same unique group keeps it stopped without silently displacing A.
   const resB = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB));
@@ -2950,21 +2966,21 @@ test('unique capability group enforces conflict confirmation, automatic registra
   assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-a`)).json() as { state: string }).state, 'started');
   assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'stopped');
 
-  // Disabling A when B is available returns 409 naming B as the fallback; confirming with plan performs the fallback.
+  // Disabling A when built-in fts-tree and external B are available returns 409 naming built-in fts-tree as the fallback (built-in > other); confirming with plan performs the fallback.
   const disableA = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'disable' }),
   });
   assert.equal(disableA.status, 409);
   const disableABody = await disableA.json() as { error: string; plan: string };
-  assert.match(disableABody.error, /会改为启用「Fake Mem B」/);
+  assert.match(disableABody.error, /会改为启用「树结构检索」/);
   const disableAConfirm = await fetch(`${url}/api/plugins/fake-mem-a/switch`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ action: 'disable', confirm: true, plan: disableABody.plan }),
   });
   assert.equal(disableAConfirm.status, 200);
   assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-a`)).json() as { state: string }).state, 'stopped');
-  assert.equal((await (await fetch(`${url}/api/plugins/fake-mem-b`)).json() as { state: string }).state, 'started');
+  assert.equal((await (await fetch(`${url}/api/plugins/fts-tree`)).json() as { state: string }).state, 'started');
 });
 
 test('unique capability group enforces priority (enabled > built-in > other), uninstall fallback, and startup convergence', async (ctx) => {
@@ -3229,18 +3245,42 @@ test('unique capability group preserves live registrations across dual-group swi
     assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
   }
 
+  const bootEmptyMemory = async (opts?: { home?: string; withCards?: boolean; extra?: { name: string; start(ctx: never): void }[] }) => {
+    const builtinRoot = testDirectory('cap-empty-builtins-');
+    const installed: { id: string; version: string; source: { kind: 'builtin'; path: string }; installedAt: number; updatedAt: number }[] = [];
+    if (opts?.withCards) {
+      makeCapabilityPackage(join(builtinRoot, 'cards'), 'cards', { name: 'Cards', implements: ['permission-prompt'] });
+      installed.push({ id: 'cards', version: '1.0.0', source: { kind: 'builtin', path: 'cards' }, installedAt: 0, updatedAt: 0 });
+    }
+    writeFileSync(join(builtinRoot, 'builtin.json'), JSON.stringify({ installed }));
+    const homeDir = opts?.home ?? testDirectory('cap-empty-home-');
+    const home = openHome(['--home', homeDir]);
+    const runtime = new Runtime();
+    const packages = pluginPackages(home, runtime);
+    for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
+    for (const extra of opts?.extra ?? []) await runtime.load(extra as never);
+    await packages.load([], builtinRoot);
+    await runtime.finishStart(packages.recoverReadyFailures);
+    return {
+      home: homeDir,
+      config: configOwnership(runtime.get('config')),
+      host: { runtime, url: runtime.get('entry').url },
+      close: () => runtime.shutdown(true),
+    };
+  };
+
   // 2. Installing a healthy plugin when the first plugin failed to start activates the healthy plugin instead of keeping it stopped.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     const brokenA = makeCapabilityPackage(testDirectory('cap-ff-a-'), 'cap-ff-a', { implements: ['memory'], failStart: true });
     const goodB = makeCapabilityPackage(testDirectory('cap-ff-b-'), 'cap-ff-b', { implements: ['memory'] });
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(brokenA))).status, 200);
-    assert.deepEqual(providers(t, 'memory'), []);
+    assert.deepEqual(providers(t as never, 'memory'), []);
     assert.equal((await (await fetch(`${url}/api/plugins/cap-ff-a`)).json() as { enabled: boolean }).enabled, true);
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(goodB))).status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-ff-b']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-ff-b']);
     assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('cap-ff-a'));
     const failedA = await (await fetch(`${url}/api/plugins/cap-ff-a`)).json() as { state: string; enabled: boolean; error?: string };
     assert.equal(failedA.state, 'failed');
@@ -3263,7 +3303,7 @@ test('unique capability group preserves live registrations across dual-group swi
 
   // 4. Overwriting an active unique-group provider with a version that removes the group activates the standby peer.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     const pkgA = makeCapabilityPackage(testDirectory('cap-rep-a-'), 'cap-rep-a', { implements: ['memory'] });
@@ -3271,14 +3311,14 @@ test('unique capability group preserves live registrations across dual-group swi
     const pkgAPlain = makeCapabilityPackage(testDirectory('cap-rep-a2-'), 'cap-rep-a', { implements: [] });
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgB))).status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-rep-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-rep-a']);
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgAPlain, true))).status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-rep-b']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-rep-b']);
   }
 
   // 5. Reloading an active unique-group provider that fails to start activates a healthy standby peer so the group is never left empty.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     const pkgA = makeCapabilityPackage(testDirectory('cap-rld-a-'), 'cap-rld-a', { implements: ['memory'] });
@@ -3288,12 +3328,12 @@ test('unique capability group preserves live registrations across dual-group swi
     writeFileSync(join(t.home, 'plugins', 'cap-rld-a', 'index.mjs'), "export default { name: 'cap-rld-a', start() { throw new Error('reload boom'); } };\n");
     const reloadRes = await fetch(`${url}/api/plugins/cap-rld-a/reload`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(reloadRes.status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-rld-b']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-rld-b']);
   }
 
   // 6. Disabling A when announced standby B fails must roll back to A instead of silently enabling C; next preview proposes C for explicit confirmation.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     const pkgA = makeCapabilityPackage(testDirectory('cap-sb-a-'), 'cap-sb-a', { name: 'Standby A', implements: ['memory'] });
@@ -3316,7 +3356,7 @@ test('unique capability group preserves live registrations across dual-group swi
     });
     assert.equal(confirm1.status, 400);
     assert.match((await confirm1.json() as { error: string }).error, /Standby B.*boom from cap-sb-b.*Standby A/);
-    assert.deepEqual(providers(t, 'memory'), ['cap-sb-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-sb-a']);
 
     // Now that B is known failed, the next disable preview names C and confirming with its plan switches cleanly to C.
     const preview2 = await fetch(`${url}/api/plugins/cap-sb-a/switch`, {
@@ -3330,21 +3370,23 @@ test('unique capability group preserves live registrations across dual-group swi
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true, plan: p2Body.plan }),
     });
     assert.equal(confirm2.status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-sb-c']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-sb-c']);
   }
 
   // 7. Overwriting the sole provider (external or built-in cards) with a broken package rolls back and preserves the working implementation.
   {
+    const tEmpty = await bootEmptyMemory();
+    ctx.after(() => tEmpty.close());
+    const pkgA = makeCapabilityPackage(testDirectory('cap-sole-a-'), 'cap-sole-a', { implements: ['memory'] });
+    const pkgABroken = makeCapabilityPackage(testDirectory('cap-sole-a-bad-'), 'cap-sole-a', { implements: ['memory'], failStart: true });
+    assert.equal((await fetch(`${tEmpty.host.url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
+    assert.deepEqual(providers(tEmpty as never, 'memory'), ['cap-sole-a']);
+    assert.equal((await fetch(`${tEmpty.host.url}/api/plugins/install`, directoryInstall(pkgABroken, true))).status, 400);
+    assert.deepEqual(providers(tEmpty as never, 'memory'), ['cap-sole-a']);
+
     const t = await testHost();
     ctx.after(() => t.close());
     const url = t.host.url;
-    const pkgA = makeCapabilityPackage(testDirectory('cap-sole-a-'), 'cap-sole-a', { implements: ['memory'] });
-    const pkgABroken = makeCapabilityPackage(testDirectory('cap-sole-a-bad-'), 'cap-sole-a', { implements: ['memory'], failStart: true });
-    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgA))).status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-sole-a']);
-    assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(pkgABroken, true))).status, 400);
-    assert.deepEqual(providers(t, 'memory'), ['cap-sole-a']);
-
     const badCards = makeCapabilityPackage(testDirectory('cap-bad-cards-'), 'cards', { implements: ['permission-prompt'], failStart: true });
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(badCards, true))).status, 400);
     assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
@@ -3352,17 +3394,29 @@ test('unique capability group preserves live registrations across dual-group swi
 
   // 8. Restoring a multi-group built-in override promotes available standbys for groups dropped by the bundled version.
   {
-    const t = await testHost();
-    ctx.after(() => t.close());
-    const url = t.host.url;
+    const builtinRoot = testDirectory('cap-restore-builtins-');
+    makeCapabilityPackage(join(builtinRoot, 'cards'), 'cards', { name: 'Cards', implements: ['permission-prompt'] });
+    writeFileSync(join(builtinRoot, 'builtin.json'), JSON.stringify({
+      installed: [{ id: 'cards', version: '1.0.0', source: { kind: 'builtin', path: 'cards' }, installedAt: 0, updatedAt: 0 }],
+    }));
+    const homeDir = testDirectory('cap-restore-home-');
+    const home = openHome(['--home', homeDir]);
+    const runtime = new Runtime();
+    const packages = pluginPackages(home, runtime);
+    for (const core of [pushPlugin, entryPlugin(home), configPlugin(home), packages.plugin]) await runtime.load(core);
+    await packages.load([], builtinRoot);
+    await runtime.finishStart(packages.recoverReadyFailures);
+    ctx.after(() => runtime.shutdown(true));
+    const url = runtime.get('entry').url;
+    const t = { host: { runtime } };
     const dualCards = makeCapabilityPackage(testDirectory('cap-dual-cards-'), 'cards', { implements: ['permission-prompt', 'memory'] });
     const memB = makeCapabilityPackage(testDirectory('cap-restore-b-'), 'cap-restore-b', { implements: ['memory'] });
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(dualCards, true))).status, 200);
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(memB))).status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cards']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cards']);
     assert.equal((await fetch(`${url}/api/plugins/cards`, { method: 'DELETE' })).status, 200);
-    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
-    assert.deepEqual(providers(t, 'memory'), ['cap-restore-b']);
+    assert.deepEqual(providers(t as never, 'permission-prompt'), ['cards']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-restore-b']);
   }
 
   // 9. Rebooting while a conflicting multi-group plugin is stopped keeps it stopped instead of colliding with cards.
@@ -3381,7 +3435,7 @@ test('unique capability group preserves live registrations across dual-group swi
 
   // 10. A stopped standby whose manifest drops the group on disk cannot take over; the active provider stays live.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     const pkgA = makeCapabilityPackage(testDirectory('cap-drift-a-'), 'cap-drift-a', { implements: ['memory'] });
@@ -3392,13 +3446,13 @@ test('unique capability group preserves live registrations across dual-group swi
     writeFileSync(join(t.home, 'plugins', 'cap-drift-b', 'index.mjs'), "export default { name: 'cap-drift-b', start() {} };\n");
     const confirmRes = await confirmSwitch(url, 'cap-drift-a', 'disable');
     assert.equal(confirmRes.status, 400);
-    assert.deepEqual(providers(t, 'memory'), ['cap-drift-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-drift-a']);
     assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-drift-b')?.state, 'stopped');
   }
 
   // 11. If persisting plugins.json fails after promoting a standby on replace, rollback stops the promoted standby before restoring the original provider.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     const pkgA = makeCapabilityPackage(testDirectory('cap-idx-a-'), 'cap-idx-a', { implements: ['memory'] });
@@ -3413,7 +3467,7 @@ test('unique capability group preserves live registrations across dual-group swi
     try {
       const failRes = await fetch(`${url}/api/plugins/install`, directoryInstall(pkgAPlain, true));
       assert.equal(failRes.status, 500);
-      assert.deepEqual(providers(t, 'memory'), ['cap-idx-a']);
+      assert.deepEqual(providers(t as never, 'memory'), ['cap-idx-a']);
       assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-idx-a')?.state, 'started');
       assert.equal(t.host.runtime.list().find((p) => p.name === 'cap-idx-b')?.state, 'stopped');
       assert.ok(t.config.get<string[]>('settings', 'plugins.disabled').includes('cap-idx-b'));
@@ -3433,7 +3487,7 @@ test('unique capability group preserves live registrations across dual-group swi
     };
 
     for (const action of ['uninstall', 'reload', 'replace', 'restore'] as const) {
-      const t = await testHost();
+      const t = await bootEmptyMemory({ withCards: action === 'restore' });
       ctx.after(() => t.close());
       const url = t.host.url;
       const provider = action === 'restore' ? 'cards' : 'cap-ob-a';
@@ -3453,13 +3507,13 @@ test('unique capability group preserves live registrations across dual-group swi
       } else {
         assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ob-a2-'), 'cap-ob-a', { implements: [] }), true))).status, 200);
       }
-      assert.deepEqual(providers(t, 'memory'), ['cap-ob-c']);
+      assert.deepEqual(providers(t as never, 'memory'), ['cap-ob-c']);
       assert.notEqual(t.host.runtime.list().find((p) => p.name === 'cap-ob-b')?.state, 'started');
     }
 
     // 13. Overlapping dual-group pair: if stopped B drops permission-prompt on disk, both enable B and disable A roll back to preserve both groups on A.
     for (const action of ['enable', 'disable'] as const) {
-      const t = await testHost();
+      const t = await bootEmptyMemory({ withCards: true });
       ctx.after(() => t.close());
       const url = t.host.url;
       assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ov-a-'), 'cap-ov-a', { implements: ['memory', 'permission-prompt'] })))).status, 200);
@@ -3469,14 +3523,14 @@ test('unique capability group preserves live registrations across dual-group swi
       const target = action === 'enable' ? 'cap-ov-b' : 'cap-ov-a';
       const switchRes = await confirmSwitch(url, target, action);
       assert.equal(switchRes.status, 400);
-      assert.deepEqual(providers(t, 'memory'), ['cap-ov-a']);
-      assert.deepEqual(providers(t, 'permission-prompt'), ['cap-ov-a']);
+      assert.deepEqual(providers(t as never, 'memory'), ['cap-ov-a']);
+      assert.deepEqual(providers(t as never, 'permission-prompt'), ['cap-ov-a']);
     }
   }
 
   // 10. Server-issued plan tokens prevent stale confirmations from silently executing a different switch plan.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-tok-a-'), 'cap-tok-a', { implements: ['memory'] })))).status, 200);
@@ -3496,7 +3550,7 @@ test('unique capability group preserves live registrations across dual-group swi
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true, plan: p1.plan }),
     });
     assert.equal(fail1.status, 400);
-    assert.deepEqual(providers(t, 'memory'), ['cap-tok-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-tok-a']);
 
     // Reusing the same stale plan token MUST NOT silently promote C; it returns 409 naming C with a fresh token.
     const retryStale = await fetch(`${url}/api/plugins/cap-tok-a/switch`, {
@@ -3506,19 +3560,19 @@ test('unique capability group preserves live registrations across dual-group swi
     const p2 = await retryStale.json() as { error: string; plan?: string };
     assert.match(p2.error, /cap-tok-c/);
     assert.ok(p2.plan && p2.plan !== p1.plan);
-    assert.deepEqual(providers(t, 'memory'), ['cap-tok-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-tok-a']);
 
     // Confirming with the fresh plan token succeeds and switches to C.
     const ok2 = await fetch(`${url}/api/plugins/cap-tok-a/switch`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'disable', confirm: true, plan: p2.plan }),
     });
     assert.equal(ok2.status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-tok-c']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-tok-c']);
   }
 
   // 11. Auto-recovery preserves failed standby state & error text so healthy D outranks failed B on next switch.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-fb-a-'), 'cap-fb-a', { implements: ['memory'] })))).status, 200);
@@ -3527,7 +3581,7 @@ test('unique capability group preserves live registrations across dual-group swi
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-fb-d-'), 'cap-fb-d', { implements: ['memory'] })))).status, 200);
 
     assert.equal((await fetch(`${url}/api/plugins/cap-fb-a`, { method: 'DELETE' })).status, 200);
-    assert.deepEqual(providers(t, 'memory'), ['cap-fb-c']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-fb-c']);
     const failedB = await (await fetch(`${url}/api/plugins/cap-fb-b`)).json() as { state: string; error?: string; enabled: boolean };
     assert.equal(failedB.state, 'failed');
     assert.equal(failedB.enabled, false);
@@ -3542,19 +3596,19 @@ test('unique capability group preserves live registrations across dual-group swi
 
   // 12. Dual-group startup convergence disables competitors across every owned group regardless of install order.
   for (const order of [['cap-boot-a', 'cap-boot-b'], ['cap-boot-b', 'cap-boot-a']] as const) {
-    const t = await testHost();
+    const t = await bootEmptyMemory({ withCards: true });
     const url = t.host.url;
     for (const id of order) {
       const groups = id === 'cap-boot-a' ? ['memory', 'permission-prompt'] : ['memory'];
       assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory(`${id}-`), id, { implements: groups })))).status, 200);
     }
     assert.equal((await confirmSwitch(url, 'cap-boot-a', 'enable')).status, 200);
-    await t.close(true);
+    await t.close();
     writeFileSync(join(t.home, 'settings.json'), JSON.stringify({ 'plugins.disabled': ['cards'] }));
-    const rebooted = await testHost(t.home);
+    const rebooted = await bootEmptyMemory({ home: t.home, withCards: true });
     ctx.after(() => rebooted.close());
-    assert.deepEqual(providers(rebooted, 'memory'), ['cap-boot-a']);
-    assert.deepEqual(providers(rebooted, 'permission-prompt'), ['cap-boot-a']);
+    assert.deepEqual(providers(rebooted as never, 'memory'), ['cap-boot-a']);
+    assert.deepEqual(providers(rebooted as never, 'permission-prompt'), ['cap-boot-a']);
     const states = Object.fromEntries(rebooted.host.runtime.list()
       .filter((p) => ['cards', 'cap-boot-a', 'cap-boot-b'].includes(p.name))
       .map((p) => [p.name, p.state]));
@@ -3564,7 +3618,7 @@ test('unique capability group preserves live registrations across dual-group swi
 
   // 13. Uninstall verifies standby handover and config persistence before removing the original package.
   {
-    const t = await testHost();
+    const t = await bootEmptyMemory();
     ctx.after(() => t.close());
     const url = t.host.url;
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-un-a-'), 'cap-un-a', { implements: ['memory'] })))).status, 200);
@@ -3572,7 +3626,7 @@ test('unique capability group preserves live registrations across dual-group swi
     // Sole standby B fails -> uninstall A returns 400 and restores A on disk and in runtime while keeping B failed.
     const failedUninstall = await fetch(`${url}/api/plugins/cap-un-a`, { method: 'DELETE' });
     assert.equal(failedUninstall.status, 400);
-    assert.deepEqual(providers(t, 'memory'), ['cap-un-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-un-a']);
     assert.ok(existsSync(join(t.home, 'plugins', 'cap-un-a', 'index.mjs')));
     const bInfo = await (await fetch(`${url}/api/plugins/cap-un-b`)).json() as { state: string; enabled: boolean; error?: string };
     assert.equal(bInfo.state, 'failed');
@@ -3596,14 +3650,14 @@ test('unique capability group preserves live registrations across dual-group swi
     } finally {
       t.config.set = origSet;
     }
-    assert.deepEqual(providers(t, 'memory'), ['cap-un-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-un-a']);
     assert.ok(existsSync(join(t.home, 'plugins', 'cap-un-a', 'index.mjs')));
     assert.equal((await (await fetch(`${url}/api/plugins/cap-un-c`)).json() as { state: string }).state, 'stopped');
   }
 
   // 14. Manual dual-group switch, replace, and restoreBundled roll back cleanly if saving settings.json fails.
   for (const action of ['enable', 'disable'] as const) {
-    const t = await testHost();
+    const t = await bootEmptyMemory({ withCards: true });
     ctx.after(() => t.close());
     const url = t.host.url;
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-sw-a-'), 'cap-sw-a', { implements: ['memory', 'permission-prompt'] })))).status, 200);
@@ -3629,14 +3683,14 @@ test('unique capability group preserves live registrations across dual-group swi
     } finally {
       t.config.set = origSet;
     }
-    assert.deepEqual(providers(t, 'memory'), ['cap-sw-a']);
-    assert.deepEqual(providers(t, 'permission-prompt'), ['cap-sw-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-sw-a']);
+    assert.deepEqual(providers(t as never, 'permission-prompt'), ['cap-sw-a']);
     assert.equal((await (await fetch(`${url}/api/plugins/cap-sw-b`)).json() as { state: string }).state, 'stopped');
     assert.equal((await (await fetch(`${url}/api/plugins/cards`)).json() as { state: string }).state, 'stopped');
   }
   {
     // Replace & restoreBundled must not abort old-package recovery by re-writing unchanged plugins.disabled when initial config.set fails.
-    const t = await testHost();
+    const t = await bootEmptyMemory({ withCards: true });
     ctx.after(() => t.close());
     const url = t.host.url;
     assert.equal((await fetch(`${url}/api/plugins/install`, directoryInstall(makeCapabilityPackage(testDirectory('cap-ro-cards-'), 'cards', { implements: ['permission-prompt', 'memory'] }), true))).status, 200);
@@ -3652,18 +3706,23 @@ test('unique capability group preserves live registrations across dual-group swi
     } finally {
       t.config.set = origSet;
     }
-    assert.deepEqual(providers(t, 'memory'), ['cards']);
-    assert.deepEqual(providers(t, 'permission-prompt'), ['cards']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cards']);
+    assert.deepEqual(providers(t as never, 'permission-prompt'), ['cards']);
     assert.equal((await (await fetch(`${url}/api/plugins/cap-ro-b`)).json() as { state: string }).state, 'stopped');
   }
 
   // 15. Reload failure on a dual-group provider rolls back partial standbys and restores A when handover is uncovered or config save fails.
   for (const mode of ['broken', 'save-fail'] as const) {
     const changes: [string, string][] = [];
-    const t = await testHost(undefined, [{
-      name: 'cap-reload-observer',
-      start(c) { c.on('plugin.changed', (p) => changes.push([p.name, p.kind])); },
-    }]);
+    const t = await bootEmptyMemory({
+      withCards: true,
+      extra: [{
+        name: 'cap-reload-observer',
+        start(c: { on(event: string, fn: (p: { name: string; kind: string }) => void): void }) {
+          c.on('plugin.changed', (p) => changes.push([p.name, p.kind]));
+        },
+      }],
+    });
     ctx.after(() => t.close());
     const url = t.host.url;
     const flag = join(testDirectory('cap-rld-flag-'), 'fail-once');
@@ -3698,8 +3757,8 @@ test('unique capability group preserves live registrations across dual-group swi
     } finally {
       t.config.set = origSet;
     }
-    assert.deepEqual(providers(t, 'memory'), ['cap-rld-tx-a']);
-    assert.deepEqual(providers(t, 'permission-prompt'), ['cap-rld-tx-a']);
+    assert.deepEqual(providers(t as never, 'memory'), ['cap-rld-tx-a']);
+    assert.deepEqual(providers(t as never, 'permission-prompt'), ['cap-rld-tx-a']);
     assert.equal((await (await fetch(`${url}/api/plugins/cards`)).json() as { state: string }).state, 'stopped');
     assert.deepEqual(changes, []);
   }
