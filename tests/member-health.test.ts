@@ -50,8 +50,8 @@ test('a managed account whose adapter was unloaded reports the account remedy on
       token: { label: 'Token', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) },
     }],
   };
-  const unloadMissing = t.instances.registerAdapter('missing-credential-client', { ...echo, title: 'Missing credential client', account });
-  t.instances.registerAdapter('healthy-credential-client', { ...echo, title: 'Healthy credential client', account });
+  const unloadMissing = t.registerAdapter('missing-credential-client', { ...echo, title: 'Missing credential client', account });
+  t.registerAdapter('healthy-credential-client', { ...echo, title: 'Healthy credential client', account });
   const missingAccount = await entry.invoke('keys.account_add', { adapter: 'missing-credential-client', name: 'Missing account', method: 'token', token: 'secret' }) as { id: string };
   const healthyAccount = await entry.invoke('keys.account_add', { adapter: 'healthy-credential-client', name: 'Healthy account', method: 'token', token: 'secret' }) as { id: string };
   const missing = t.members.save({ name: 'Missing', adapter: 'missing-credential-client', key: missingAccount.id });
@@ -87,7 +87,7 @@ test('deleting a credential still referenced by a member reports an account fail
       token: { label: 'Token', env: (dir: string, token: string) => ({ PROFILE: dir, TOKEN: token }) },
     }],
   };
-  t.instances.registerAdapter('removed-credential-client', { ...echo, title: 'Removed credential client', account });
+  t.registerAdapter('removed-credential-client', { ...echo, title: 'Removed credential client', account });
   const created = await entry.invoke('keys.account_add', {
     adapter: 'removed-credential-client', name: 'Ephemeral account', method: 'token', token: 'secret',
   }) as { id: string };

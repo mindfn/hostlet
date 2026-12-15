@@ -1,3 +1,5 @@
+import { CAPABILITY_GROUPS, capabilityGroup, type CapabilityGroup } from '../sdk/capability-groups.ts';
+
 /**
  * Plugin runtime: services by name, start order from `needs`, registrations undone on unload, events.
  * Core modules and plugins are loaded the same way; a core plugin only differs in that it refuses to unload.
@@ -16,6 +18,14 @@ export interface Events {
   'host.started': Record<string, never>;
   /** The host is closing, before plugin teardown can stop their instances. */
   'host.stopping': Record<string, never>;
+  /** A plugin added or withdrew an implementation for a declared capability group. */
+  'capability.changed': { group: string; plugin: string; kind: 'added' | 'removed'; value: unknown };
+}
+/** Capability group name → implementation value type. Modules extend it by declaration merging. */
+export interface Capabilities {}
+export interface CapabilityEntry<K extends keyof Capabilities & string = keyof Capabilities & string> {
+  readonly plugin: string;
+  readonly value: Capabilities[K];
 }
 /** Serial hooks: name → [input, what one listener may return]. Listeners run in registration order. */
 export interface Hooks {
@@ -65,6 +75,8 @@ export interface Plugin {
   needs?: (keyof Services & string)[];
   /** Core plugins cannot be unloaded while the host runs. */
   core?: boolean;
+  /** Capability group IDs declared by this plugin (populated from `plugin.yaml` by the package loader). */
+  implements?: readonly string[];
   /** Per-topic switch resolved from the package declaration and its installation source. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   start(ctx: Ctx): void | Promise<void>;
@@ -79,6 +91,7 @@ export interface PluginInfo {
   icon?: string;
   caution?: string;
   core: boolean;
+  implements?: string[];
   topicSwitch?: true;
   topicCap?: { default?: boolean; labels?: string[] };
   state: 'waiting' | 'started' | 'failed' | 'stopped';
@@ -154,6 +167,23 @@ export class Ctx {
     this.effect(this.runtime._listen(`hook:${name}`, fn as (payload: unknown) => unknown, this.entry));
   }
 
+  /** Register an implementation for a declared capability group. Automatically withdrawn on unload or disable. */
+  implement<K extends keyof Capabilities & string>(group: K, value: Capabilities[K]): Disposer {
+    const off = this.runtime._implement(group, value, this.entry);
+    const dispose: Disposer = () => {
+      off();
+      const at = this.entry.disposers.indexOf(dispose);
+      if (at >= 0) this.entry.disposers.splice(at, 1);
+    };
+    this.effect(dispose);
+    return dispose;
+  }
+
+  /** Validate implementations added to a capability group before they enter the runtime registry. */
+  guardCapability<K extends keyof Capabilities & string>(group: K, validate: (value: Capabilities[K], plugin: string) => void): void {
+    this.effect(this.runtime._guardCapability(group, validate as (value: unknown, plugin: string) => void));
+  }
+
   /** Track a disposer returned by a service's register call (route, tool, adapter, console fragment …). */
   effect(dispose: Disposer): void {
     this.entry.disposers.push(dispose);
@@ -167,6 +197,9 @@ export class Runtime {
   private started = false;
   private readonly entries = new Map<string, Entry>();
   private readonly services = new Map<string, { value: unknown; owner: Entry; view?: (caller: { name: string; core: boolean }) => unknown }>();
+  private readonly capabilities = new Map<string, { plugin: string; value: unknown }[]>();
+  private readonly capabilityGuards = new Map<string, ((value: unknown, plugin: string) => void)[]>();
+  private capabilityGroups: Readonly<Record<string, CapabilityGroup>> = CAPABILITY_GROUPS;
   private readonly listeners = new Map<string, ((payload: unknown) => unknown)[]>();
   private readonly hookOwners = new WeakMap<(payload: unknown) => unknown, Entry>();
   private readonly points = new Map<string, PointInfo>();
@@ -293,6 +326,59 @@ export class Runtime {
     return this.services.has(name);
   }
 
+  setCapabilityGroups(groups: Readonly<Record<string, CapabilityGroup>>): void {
+    this.capabilityGroups = groups;
+  }
+
+  /** All active implementations registered for a capability group, in registration order. */
+  implementations<K extends keyof Capabilities & string>(group: K): readonly CapabilityEntry<K>[] {
+    return (this.capabilities.get(group) ?? []).slice() as CapabilityEntry<K>[];
+  }
+
+  /** The active implementation for a unique capability group (or the latest registered entry). */
+  implementation<K extends keyof Capabilities & string>(group: K): CapabilityEntry<K> | undefined {
+    const list = this.capabilities.get(group);
+    return list?.at(-1) as CapabilityEntry<K> | undefined;
+  }
+
+  _guardCapability(group: string, validate: (value: unknown, plugin: string) => void): Disposer {
+    const list = this.capabilityGuards.get(group) ?? [];
+    list.push(validate);
+    this.capabilityGuards.set(group, list);
+    return () => {
+      const at = list.indexOf(validate);
+      if (at >= 0) list.splice(at, 1);
+      if (!list.length) this.capabilityGuards.delete(group);
+    };
+  }
+
+  _implement(group: string, value: unknown, owner: Entry): Disposer {
+    const spec = capabilityGroup(group, this.capabilityGroups);
+    if (!spec) throw new Error(`未声明的能力组：${group}`);
+    if (owner.plugin.implements !== undefined && !owner.plugin.implements.includes(group)) {
+      throw new Error(`插件 ${owner.plugin.name} 未在 plugin.yaml 中声明 implements: [${group}]`);
+    }
+    const list = this.capabilities.get(group) ?? [];
+    if (spec.cardinality === 'unique' && list.length > 0) {
+      throw new Error(`能力组「${group}」同一时刻只能有一个实现（当前已有 ${list[0]!.plugin}）`);
+    }
+    for (const guard of this.capabilityGuards.get(group) ?? []) guard(value, owner.plugin.name);
+    const record = { plugin: owner.plugin.name, value };
+    list.push(record);
+    this.capabilities.set(group, list);
+    this.emit('capability.changed', { group, plugin: owner.plugin.name, kind: 'added', value });
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      const at = list.indexOf(record);
+      if (at < 0) return;
+      list.splice(at, 1);
+      if (!list.length) this.capabilities.delete(group);
+      this.emit('capability.changed', { group, plugin: owner.plugin.name, kind: 'removed', value });
+    };
+  }
+
   /** Resolve registration ownership from the live entry, including when the service is called directly. */
   ownerOf(ctx: Ctx): Pick<Plugin, 'name' | 'icon'> {
     const entry = this.entries.get(ctx.name);
@@ -383,6 +469,7 @@ export class Runtime {
       ...(entry.plugin.icon ? { icon: entry.plugin.icon } : {}),
       ...(entry.plugin.caution ? { caution: entry.plugin.caution } : {}),
       core: entry.plugin.core ?? false,
+      ...(entry.plugin.implements?.length ? { implements: [...entry.plugin.implements] } : {}),
       ...(!entry.plugin.core && entry.plugin.topicSwitch ? { topicSwitch: true } : {}),
       ...(!entry.plugin.core && typeof entry.plugin.topicSwitch === 'object' ? { topicCap: entry.plugin.topicSwitch } : {}),
       state: entry.state,

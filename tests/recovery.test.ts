@@ -147,12 +147,12 @@ function controlled(calls: Call[]): Plugin {
   return {
     name: 'recovery-test-adapter', needs: ['instances'],
     start(ctx) {
-      ctx.effect(ctx.get('instances').registerAdapter('recovery-test', {
+      ctx.implement('adapter', { name: 'recovery-test', adapter: {
         ...echoAdapter, append: false,
         open(ctx) {
           return { ...echoAdapter.open(ctx), send(input) { calls.push({ topicId: ctx.topicId, input, emit: ctx.emit }); } };
         },
-      }));
+      } });
     },
   };
 }

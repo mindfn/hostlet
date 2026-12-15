@@ -402,13 +402,13 @@ export default function modelProfilesPlugin(home: Home, ext: ExternalPluginConte
         return { count: observations.size, sources: sourcesAvailability() };
       };
 
-      // Hydrate verified model family tags and register them with the shared models service.
+      // Hydrate verified model family tags and register them as a model-family capability implementation.
       syncVerifiedTags(readBook().models);
-      ctx.effect(models.registerFamilyResolver((model) => (
+      ctx.implement('model-family', (model) => (
         resolverPreviewOverride && resolverPreviewOverride.key === model
           ? resolverPreviewOverride.tags
           : verifiedTagsByModel.get(model)
-      )));
+      ));
 
       if (ctx.runtime.has('push')) {
         ctx.effect(ctx.get('push').forward('profiles.changed'));

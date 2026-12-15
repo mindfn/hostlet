@@ -40,6 +40,8 @@ export interface PluginManifest {
   name?: string;
   /** Keep this core capability out of the console's default plugin list and its enable/disable controls. */
   foundation?: boolean;
+  /** Capability group IDs implemented by this plugin (declared in CAPABILITY_GROUPS). */
+  implements?: string[];
   /** Offer a switch per topic. Built-in packages default to false, external packages to true. Object form also sets its default and short discovery labels. */
   topicSwitch?: boolean | { default?: boolean; labels?: string[] };
   /** Image path inside the package. Used for member identities without their own image. */
@@ -860,7 +862,6 @@ declare module '../runtime/runtime.ts' {
       links(prefix: string): { topicId: string; url: string }[];
       link(topic: Topic, input: { title: string; url: string }, by: string): void;
       register(receiver: WorkReceiver): () => void;
-      registerViewer(viewer: ViewerRegistration): () => void;
       parseResource: typeof parseResource;
       resourceWithin: typeof resourceWithin;
       open(topic: Topic, resource: string, locator?: Locator): ResourceView | undefined;
@@ -868,6 +869,9 @@ declare module '../runtime/runtime.ts' {
   }
   interface Events {
     'resource.changed': ResourceChange;
+  }
+  interface Capabilities {
+    viewer: ViewerRegistration;
   }
 }
 
@@ -1186,6 +1190,9 @@ declare module '../runtime/runtime.ts' {
     'note.changed': { note: MemoryNote };
     'note.removed': { note: MemoryNote };
   }
+  interface Capabilities {
+    memory: unknown;
+  }
 }
 
 // Model families and reported turn models.
@@ -1203,7 +1210,6 @@ export interface ModelsService {
   turnModel(turnId: string): string | null;
   /** Resolve the model to check for co-signing/review: reported turn model > configured member model > latest reported turn model. */
   effectiveModel(memberId: string, turnId?: string): string | null;
-  registerFamilyResolver(resolver: ModelFamilyResolver): Disposer;
 }
 
 export interface ModelProfilesService {
@@ -1216,6 +1222,9 @@ declare module '../runtime/runtime.ts' {
   interface Services {
     models: ModelsService;
     modelProfiles: ModelProfilesService;
+  }
+  interface Capabilities {
+    'model-family': ModelFamilyResolver;
   }
   interface Events {
     'profiles.changed': { topicId: string; key?: string; kind?: 'model' | 'client' };
