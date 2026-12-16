@@ -468,6 +468,7 @@ test('archived claims keep their original addresses while a replacement reposito
   git(working, 'commit', '-qam', 'new change');
   const next = git(working, 'rev-parse', 'HEAD');
   await t.a2a.stop(source.id, member.id, { force: true });
+  await t.host.runtime.get('entry').invoke('works.list', { id: source.id, scope: 'own' });
   const book = JSON.parse(readFileSync(join(source.dir, 'works.json'), 'utf8'));
   assert.deepEqual(book.items.map((item: Work) => item.hash), [old, next]);
   assert.deepEqual(book.items[0], record);

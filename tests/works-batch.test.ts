@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { join } from 'node:path';
 import { mention, testDirectory, testHost, until } from './helpers.ts';
-import { topicPathResource, topicResource } from '../src/core/resource.ts';
-import { localFiles, snapshotFiles } from '../src/plugins/works/files.ts';
+import { topicPathResource, topicResource, workResource } from '../src/core/resource.ts';
+import { localFiles, localFilesAsync, snapshotFiles } from '../src/plugins/works/files.ts';
 import type { Plugin, ResourceChange, Work, WorkOp } from 'hostlet/sdk';
 
 type T = Awaited<ReturnType<typeof testHost>>;
@@ -267,4 +268,182 @@ test('consumers relocate exact moved pairs only, and one aggregated root update 
   assert.equal(otherAfter.resource, otherResource, 'an unrelated annotation is never relocated by sibling moves');
   off();
   await t.close();
+});
+
+test('localFilesAsync and snapshotFiles match sync localFiles across nested dirs, symlinks and overflow', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'Parallel scan parity' });
+  const folder = join(topic.dir, 'artifacts');
+  const outside = testDirectory('works-outside-');
+  mkdirSync(join(folder, 'a', 'nested'), { recursive: true });
+  mkdirSync(join(folder, 'b'), { recursive: true });
+  mkdirSync(join(folder, '.hidden'), { recursive: true });
+  writeFileSync(join(folder, 'rfc-design.md'), '# Design');
+  writeFileSync(join(folder, 'a', 'one.py'), 'print(1)');
+  writeFileSync(join(folder, 'a', 'nested', 'two.bin'), Buffer.from([0, 1, 2, 3]));
+  writeFileSync(join(folder, 'b', 'three.ts'), 'export const x = 1;');
+  writeFileSync(join(folder, '.hidden', 'secret.txt'), 'hidden');
+  writeFileSync(join(outside, 'escape.txt'), 'outside');
+  if (process.platform !== 'win32') {
+    symlinkSync(join(folder, 'a', 'one.py'), join(folder, 'b', 'link-in.py'));
+    symlinkSync(join(outside, 'escape.txt'), join(folder, 'b', 'link-out.txt'));
+  }
+
+  const syncLinked = localFiles(topic, true);
+  const asyncLinked = await localFilesAsync(topic, true);
+  assert.deepEqual([...asyncLinked.keys()].sort(), [...syncLinked.keys()].sort());
+  for (const [id, file] of syncLinked) {
+    assert.deepEqual(asyncLinked.get(id)?.version, file.version);
+    assert.equal(asyncLinked.get(id)?.path, file.path);
+  }
+
+  const syncPlain = localFiles(topic, false);
+  const snap = await snapshotFiles(topic);
+  assert.deepEqual([...snap.files.keys()].sort(), [...syncPlain.keys()].sort());
+  assert.equal(snap.skipped.size, 0);
+
+  // Add an overflowing directory and confirm identical bounded selection.
+  const big = join(folder, 'zzz-big');
+  mkdirSync(big, { recursive: true });
+  for (let i = 0; i < 2100; i++) writeFileSync(join(big, `p${String(i).padStart(4, '0')}.dat`), 'x');
+  const explicit = [topicResource(topic.id, 'zzz-big/p0000.dat')];
+  const syncOverflow = localFiles(topic, true, explicit);
+  const asyncOverflow = await localFilesAsync(topic, true, explicit);
+  assert.deepEqual([...asyncOverflow.keys()].sort(), [...syncOverflow.keys()].sort());
+  assert.ok(asyncOverflow.has(explicit[0]!));
+});
+
+test('works.list and topic.context do not read fallback file bytes while files.read classifies binary vs text', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const topic = t.topics.create({ title: 'No fallback sniff on list' });
+  const entry = t.host.runtime.get('entry');
+  const folder = join(topic.dir, 'artifacts');
+  mkdirSync(folder, { recursive: true });
+  const textFile = join(folder, 'script.py');
+  const binFile = join(folder, 'payload.dat');
+  writeFileSync(textFile, 'print("hello")\n');
+  writeFileSync(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x00, 0x01, 0x02]));
+
+  // An unreadable unknown-extension file proves listing and topic.context never open fallback files to sniff bytes.
+  const lockedFile = join(folder, 'opaque.customext');
+  writeFileSync(lockedFile, 'secret');
+  const lockable = process.platform !== 'win32' && process.getuid?.() !== 0;
+  if (lockable) {
+    chmodSync(lockedFile, 0o000);
+    ctx.after(() => { try { chmodSync(lockedFile, 0o644); } catch {} });
+  }
+
+  const listed = await entry.invoke('works.list', { id: topic.id, scope: 'own' }) as (Work & { open?: { url: string; frame?: boolean }; sub?: string })[];
+  const byId = new Map(listed.map((w) => [w.id, w]));
+  for (const name of ['script.py', 'payload.dat', 'opaque.customext']) {
+    const row = byId.get(topicResource(topic.id, name));
+    assert.ok(row?.open?.url.startsWith('/works/view.html?'), `${name} has viewer URL`);
+    assert.equal(row?.open?.frame, true, `${name} opens in viewer frame`);
+    assert.ok(row?.sub, `${name} has subtitle`);
+  }
+
+  const blocks = await t.host.runtime.serial('topic.context', { topicId: topic.id });
+  assert.ok(blocks.length > 0, 'topic.context succeeds asynchronously without reading fallback bytes');
+
+  const readTextRes = await entry.invoke('files.read', { id: topic.id, resource: topicResource(topic.id, 'script.py') }) as { kind: string; text?: string };
+  assert.equal(readTextRes.kind, 'text');
+  assert.equal(readTextRes.text, 'print("hello")\n');
+  const readBinRes = await entry.invoke('files.read', { id: topic.id, resource: topicResource(topic.id, 'payload.dat') }) as { kind: string };
+  assert.equal(readBinRes.kind, 'binary');
+});
+
+test('async git checkpoints and commit claims work across loose, packed-refs, detached HEAD, worktree, unborn repo and concurrent topics', async (ctx) => {
+  const t = await testHost();
+  ctx.after(() => t.close());
+  const root = testDirectory('works-git-modes-');
+  const git = (dir: string, ...args: string[]) => execFileSync('git',
+    ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args], { encoding: 'utf8' }).trim();
+
+  // 1. Main repo with packed-refs
+  const mainRepo = join(root, 'main');
+  mkdirSync(mainRepo);
+  git(mainRepo, 'init', '-q');
+  writeFileSync(join(mainRepo, 'a.txt'), 'v1\n');
+  git(mainRepo, 'add', '.');
+  git(mainRepo, 'commit', '-qm', 'initial');
+  git(mainRepo, 'pack-refs', '--all');
+
+  // 2. Linked worktree
+  const wtRepo = join(root, 'wt');
+  git(mainRepo, 'worktree', 'add', '-q', '-b', 'wt-branch', wtRepo);
+
+  // 3. Detached HEAD repo
+  const detachedRepo = join(root, 'detached');
+  mkdirSync(detachedRepo);
+  git(detachedRepo, 'init', '-q');
+  writeFileSync(join(detachedRepo, 'd.txt'), 'd1\n');
+  git(detachedRepo, 'add', '.');
+  git(detachedRepo, 'commit', '-qm', 'detached base');
+  git(detachedRepo, 'checkout', '-q', '--detach', 'HEAD');
+
+  // 4. Unborn empty repo (no commits yet)
+  const emptyRepo = join(root, 'empty');
+  mkdirSync(emptyRepo);
+  git(emptyRepo, 'init', '-q');
+
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const bob = t.members.save({ name: 'Bob', handle: 'bob', adapter: 'echo' });
+  const topicA = t.topics.create({
+    title: 'Git modes A',
+    refs: [{ path: mainRepo }, { path: wtRepo }, { path: detachedRepo }, { path: emptyRepo }],
+  });
+  const topicB = t.topics.create({ title: 'Git modes B', refs: [{ path: mainRepo }] });
+  const entry = t.host.runtime.get('entry');
+
+  // Start turns in both topics concurrently; both should checkpoint cleanly without blocking or failing on unborn repo.
+  t.say(topicA.id, `${mention('ann')} commit across repos\n!ask`);
+  t.say(topicB.id, `${mention('bob')} share main repo\n!ask`);
+  await until(() =>
+    t.a2a.live(topicA.id).some((turn) => turn.memberId === ann.id && turn.dispatchedAt !== undefined) &&
+    t.a2a.live(topicB.id).some((turn) => turn.memberId === bob.id && turn.dispatchedAt !== undefined),
+  'both turns dispatched with async git checkpoints');
+
+  writeFileSync(join(mainRepo, 'a.txt'), 'v2\n');
+  git(mainRepo, 'commit', '-qam', 'packed main edit');
+  const mainCommit = git(mainRepo, 'rev-parse', 'HEAD');
+
+  writeFileSync(join(wtRepo, 'w.txt'), 'w1\n');
+  git(wtRepo, 'add', '.');
+  git(wtRepo, 'commit', '-qm', 'worktree edit');
+  const wtCommit = git(wtRepo, 'rev-parse', 'HEAD');
+
+  writeFileSync(join(detachedRepo, 'd.txt'), 'd2\n');
+  git(detachedRepo, 'commit', '-qam', 'detached edit');
+  const detachedCommit = git(detachedRepo, 'rev-parse', 'HEAD');
+
+  writeFileSync(join(emptyRepo, 'e.txt'), 'first\n');
+  git(emptyRepo, 'add', '.');
+  git(emptyRepo, 'commit', '-qm', 'first commit in empty repo');
+  const emptyCommit = git(emptyRepo, 'rev-parse', 'HEAD');
+
+  await Promise.all([
+    t.a2a.stop(topicA.id, ann.id, { force: true }),
+    t.a2a.stop(topicB.id, bob.id, { force: true }),
+  ]);
+
+  const [worksA, worksB] = await Promise.all([
+    entry.invoke('works.list', { id: topicA.id, scope: 'own' }) as Promise<Work[]>,
+    entry.invoke('works.list', { id: topicB.id, scope: 'own' }) as Promise<Work[]>,
+  ]);
+  const commitsA = worksA.filter((w) => w.kind === 'commit').map((w) => w.hash);
+  const commitsB = worksB.filter((w) => w.kind === 'commit').map((w) => w.hash);
+
+  // Each commit in mainRepo is claimed by exactly one of the two concurrent topics.
+  const mainClaims = Number(commitsA.includes(mainCommit)) + Number(commitsB.includes(mainCommit));
+  assert.equal(mainClaims, 1, 'concurrent topics claim a shared repo commit exactly once');
+  assert.ok(commitsA.includes(wtCommit), 'linked worktree commit is claimed');
+  assert.ok(commitsA.includes(detachedCommit), 'detached HEAD commit is claimed');
+  assert.ok(commitsA.includes(emptyCommit), 'first commit in previously unborn repo is claimed');
+
+  // Viewing commit diff works asynchronously via GET /api/topics/:id/works/content.
+  const wtRes = await fetch(`${t.host.url}/api/topics/${topicA.id}/works/content?resource=${encodeURIComponent(workResource(topicA.id, 'commit:' + wtCommit.slice(0, 12)))}`);
+  assert.equal(wtRes.status, 200);
+  assert.match((await wtRes.json() as { text: string }).text, /worktree edit/);
 });
