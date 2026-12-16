@@ -122,7 +122,8 @@ function nearView(sel, fn, rows) {
   treeMatch(sel, watch);
   document.querySelectorAll(sel).forEach(watch);   /* 登记时已经在页面上的也看 */
 }
-/* 滚动区的锚点（规则见 core.js anchorTake）：滚动区里的内容进树或尺寸变了，按窗口的锚点还原——所有局部变化（一条消息重画、流式输出、展开收起、图片读完）走这一处 */
+/* 滚动区的锚点（规则见 core.js anchorTake）：stick-end 首次进树或容器变矮时自动贴底；滚动区里的内容进树或尺寸变了，按窗口的锚点还原——所有局部变化（一条消息重画、流式输出、展开收起、图片读完）走这一处 */
+treeMatches('.scroll.stick-end', stickEndSync, true);
 treeMatches('.scroll > *', function (els) { anchorKeepAll(new Set(els.map(function (el) { return el.parentElement; }))); }, true);
 /* 窄栏：入口来自页面描述的“窄栏上方 / 下方”插槽（见 pdl.js） */
 let RENDERING = false;
@@ -797,7 +798,12 @@ function renderAll(keep) {
   applyTheme();
   treeFlush();   /* 先让进树钩子（折叠的测量这类会改高度的）跑完：在还没收起的高度上还原，收起后内容就挪走了（先 treeFlush 再还原） */
   const short = [];   /* 还原时内容还不够高（被截短）的滚动区：画完后的钩子补齐内容（读数、测量）后再还原一次 */
-  scKeys().forEach(function (x) { const el = x[0], k = x[1]; if (JUMP_WAIT && JUMP_WAIT.stream === el) return; if (sc[k] != null) { el.scrollTop = sc[k]; if (el.scrollTop < sc[k] - 1) short.push([el, sc[k]]); } });   /* 新画出来的 stick-end 本来就在底部 */
+  scKeys().forEach(function (x) {
+    const el = x[0], k = x[1];
+    if (JUMP_WAIT && JUMP_WAIT.stream === el) return;
+    if (anchors[k]?.bottom) { el.scrollTop = scrollMax(el); ANCHOR_SELF.set(el, el.scrollTop); return; }
+    if (sc[k] != null) { el.scrollTop = sc[k]; if (el.scrollTop < sc[k] - 1) short.push([el, sc[k]]); }
+  });
   scKeys('.scroll-x').forEach(function (x) { const o = sx[x[1]]; if (!o || sxSel(x[0]) !== o.sel) return; x[0].scrollLeft = o.l; });
   back();   /* 新的层从头开始；重新露出来的层回到被盖住时的位置 */
   S.justAdded = null;
@@ -808,7 +814,7 @@ function renderAll(keep) {
   renderAfter(keep);
   short.forEach(function (x) { if (x[0].isConnected && !(JUMP_WAIT && JUMP_WAIT.stream === x[0])) x[0].scrollTop = x[1]; });
   const restored = new Map(scKeys());
-  anchorKeepAll(Array.from(restored.keys()), function (el) { return anchors[restored.get(el)]; });
+  anchorKeepAll(Array.from(restored.keys()), function (el) { return anchors[restored.get(el)] || (el.classList.contains('stick-end') ? ANCHOR.get(el) : undefined); });
 }
 
 /* ───────── 投影：按容器树画每个容器的栈顶 ─────────
@@ -1042,6 +1048,7 @@ function renderLocal(keep, changed) {
     if (!n || !patchEl(t.el, n)) { t.el.replaceWith(t.tpl.content); noteScrolls(parent); }
     else noteScrolls(t.el);
   });
+  rows.forEach(function (p) { noteScrolls(p.el); });
   renderRows(rows);
   RENDERING = false;
   if (!ov) pops.forEach(popRefresh);   /* 重画浮层时 popLayer 已更新所有弹窗 */
@@ -1155,13 +1162,23 @@ function navVisible() {
 function navLive() { const ids = {}; Object.keys(NAV.st).forEach(function (c) { NAV.st[c].forEach(function (l) { ids[l.id] = l; }); }); Object.keys(NAV.kept).forEach(function (c) { navKeptLayers(c).forEach(function (l) { ids[l.id] = l; }); }); return ids; }   /* 留着的兄弟（切走的栈）也活着 */
 /* 一层里的滚动区按键认（id + 类名 + 同键的第几个），不按下标：重画以后多一个少一个滚动区（折叠、代码块）不会对错位置 */
 function layerScrollKeys(el) { const n = {}; return Array.prototype.map.call(el.querySelectorAll('.scroll'), function (x) { const b = (x.id || x.dataset.covid || '') + '|' + x.className.split(' ')[0]; n[b] = (n[b] || 0) + 1; return [x, b + ':' + n[b]]; }); }
-function layerScroll(el) { const host = el.parentElement && el.parentElement.closest('.scroll'), inner = {}; layerScrollKeys(el).forEach(function (x) { inner[x[1]] = x[0].scrollTop; }); return { host: host ? host.scrollTop : 0, inner: inner, self: el.scrollTop }; }
+function layerScrollOf(x) { return x.classList?.contains('stick-end') && (ANCHOR.get(x)?.bottom || scrollAtBottom(x)) ? { bottom: true } : x.scrollTop; }
+function layerScrollPut(x, v) {
+  if (v && v.bottom) {
+    x.scrollTop = scrollMax(x);
+    ANCHOR_SELF.set(x, x.scrollTop);
+    ANCHOR.set(x, { bottom: true, st: x.scrollTop });
+    return;
+  }
+  x.scrollTop = v || 0;
+}
+function layerScroll(el) { const host = el.parentElement && el.parentElement.closest('.scroll'), inner = {}; layerScrollKeys(el).forEach(function (x) { inner[x[1]] = layerScrollOf(x[0]); }); return { host: host ? layerScrollOf(host) : 0, inner: inner, self: layerScrollOf(el) }; }
 function layerScrollSet(el, r) {
   if (!r) return;
   treeFlush();   /* 露出来的层也一样：进树钩子（量过的高度、折叠）先落定再还原 */
-  const host = el.parentElement && el.parentElement.closest('.scroll'); if (host) host.scrollTop = r.host;
-  el.scrollTop = r.self || 0;
-  layerScrollKeys(el).forEach(function (x) { if (r.inner[x[1]] != null) x[0].scrollTop = r.inner[x[1]]; });
+  const host = el.parentElement && el.parentElement.closest('.scroll'); if (host) layerScrollPut(host, r.host);
+  layerScrollPut(el, r.self);
+  layerScrollKeys(el).forEach(function (x) { if (r.inner[x[1]] != null) layerScrollPut(x[0], r.inner[x[1]]); });
 }
 /* 被盖住的层不占 id（文档里同一个 id 只属于看得见的那一层）：盖住时收起，露出来时放回 */
 function layerIds(el, on) {
@@ -1209,7 +1226,7 @@ function navPlace(isFresh) {
     ids.forEach(function (id) {
       const cache = LAYER_DOM[id], l = live[id];
       const ver = el.dataset.lc && navKeeps(el.dataset.lc) ? layerVer(el) : null;   /* 会被切走的层（页面容器的）：记下画出它时的版本 */
-      if (!cache || !l) { el._v = ver; if (isFresh(id)) later.push(function () { const host = el.parentElement && el.parentElement.closest('.scroll'); if (host && el.dataset.lc) host.scrollTop = 0; }); return; }
+      if (!cache || !l) { el._v = ver; if (isFresh(id)) later.push(function () { const host = el.parentElement && el.parentElement.closest('.scroll'); if (host && el.dataset.lc) host.scrollTop = host.classList.contains('stick-end') ? scrollMax(host) : 0; }); return; }
       const old = cache.find(function (c) { return c._covered && c !== el && (c.dataset.c || '') === (el.dataset.c || '') && c.dataset.layer === el.dataset.layer; });
       if (!old) { el._v = ver; return; }
       const stale = l.v !== DATA_VER || sig(old) !== sig(el) || (ver != null && old._v != null && old._v !== ver);   /* 切走时没重画就改了的界面状态（筛选、查询……）：版本不同也算过期 */

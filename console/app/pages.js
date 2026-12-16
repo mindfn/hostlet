@@ -2175,21 +2175,34 @@ function hlEarlierLoad(done) {
 }
 A.hlEarlier = function () { hlEarlierLoad(); };
 if (typeof STREAM_OLDER !== 'undefined') STREAM_OLDER.load = hlEarlierLoad;
+function hlEarlierReady(el) {
+  if (!el || !el.isConnected || !el.hasAttribute('data-auto') || el._busy || !el.checkVisibility?.()) return false;
+  if (HL.topic?.earlierPromise) return false;
+  const sc = el.closest?.('.scroll');
+  if (sc && sc.querySelector('[data-units-held]')) return false;
+  return true;
+}
+function hlEarlierRun(el) {
+  if (!hlEarlierReady(el)) return;
+  el._busy = true;
+  el._earlierRead = true;
+  if (hlEarlierLoad(function () { el._busy = false; }) === false) {
+    el._busy = false;
+    el._earlierRead = false;
+  }
+}
 if (typeof nearView === 'function') {
-  nearView('.hl-earlier[data-auto]', function (el, near) {
-    if (!near || el._busy || !el.checkVisibility?.()) return;
-    el._busy = true;
-    if (hlEarlierLoad(function () { el._busy = false; }) === false) el._busy = false;
+  nearView('.hl-earlier', function (el, near) {
+    if (!near) { el._earlierRead = false; return; }
+    if (el._earlierRead) return;
+    hlEarlierRun(el);
   });
 }
 document.addEventListener('wheel', function (e) {
   if (e.deltaY >= 0) return;
   const sc = e.target?.closest?.('#stream');
-  const el = sc && sc.querySelector('.hl-earlier[data-auto]');
-  if (el && el.__near && !el._busy && !HL.topic?.earlierPromise) {
-    el._busy = true;
-    if (hlEarlierLoad(function () { el._busy = false; }) === false) el._busy = false;
-  }
+  const el = sc && sc.querySelector('.hl-earlier');
+  if (el && el.__near) hlEarlierRun(el);
 }, { passive: true });
 function hlSelectableMessage(topic, message) {
   return message.seq != null && message.status !== 'processing' && !topic.live?.[message.id];

@@ -469,7 +469,7 @@ function reuseApply(old) {
 }
 /* 滚动区的锚点（唯一一份）：窗口是固定的，内容里有变化（一张卡片变长变短、插入、删除、流式输出、展开收起、图片读完）时，
    只有变了的那一块自己重画，其余的按窗口的锚点往能伸展的方向挪，不跳。锚点由窗口的状态决定（用户点的那一下例外，见 anchorPin）：
-   · 贴底的区（stick-end）停在底部：锚点是底，变化往上长（浏览器的反向排列本来就这样，不用补）；普通的区停在顶上：锚点是顶，变化往下长；
+   · 贴底的区（stick-end）停在底部：锚点是底，内容增长或容器变矮时由同一写入者把 scrollTop 推回最底；普通的区停在顶上：锚点是顶，变化往下长；
    · 否则：锚点是窗口里第一张完整可见的单位（带身份的最外层节点：消息、行……）的上沿，它不动，变化都往它下面长；
      它被删掉了，就由紧挨着它的下一张接到它原来的位置；
    · 窗口里没有完整可见的单位（一张卡比一屏还高）：用第一张部分可见的单位保持阅读位置。
@@ -499,9 +499,11 @@ function anchorUnits(sc, r, max, accept = nodeId) {
   return out.length || !clipped ? out : [clipped];
 }
 function anchorRef(sc, n) { const ref = { el: n, id: nodeId(n), key: treeKey(n), sel: keySel(n) }; ref.i = keyedIn(sc, ref).indexOf(n); return ref; }
+function scrollMax(sc) { return Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0)); }
+function scrollAtBottom(sc) { return scrollMax(sc) - sc.scrollTop <= 1.5; }
 function anchorTake(sc) {
   const st = sc.scrollTop;
-  if (sc.classList.contains('stick-end') && st >= -1) return { bottom: true, st: st };
+  if (sc.classList.contains('stick-end') && scrollAtBottom(sc)) return { bottom: true, st: st };
   if (!sc.classList.contains('stick-end') && st <= 1) return { top: true, st: st };   /* 普通的区停在顶上：锚点是顶，变化往下长 */
   const r = sc.getBoundingClientRect(), units = anchorUnits(sc, r, 3, sc.id === 'stream' ? streamRowId : nodeId);
   if (!units.length) return { window: true, st: st };
@@ -510,7 +512,12 @@ function anchorTake(sc) {
 /* 节点还在（只是挪了）就是它；被换成了新节点再按身份找 */
 function anchorFind(sc, ref) { return ref.el.isConnected && sc.contains(ref.el) ? ref.el : keyedIn(sc, ref)[ref.i] || null; }
 function anchorMeasure(sc, a) {
-  if (!a?.refs || !sc.isConnected) return null;
+  if (!a || !sc.isConnected) return null;
+  if (a.bottom) {
+    const top = sc.scrollTop, target = scrollMax(sc);
+    return { scroll: sc, anchor: a, top: top, delta: target - top };
+  }
+  if (!a.refs) return null;
   for (let i = 0; i < a.refs.length; i++) {
     const ref = a.refs[i], n = anchorFind(sc, ref), r = n?.getBoundingClientRect();
     if (!r?.height) continue;
@@ -552,6 +559,24 @@ function anchorKeepAll(scrolls, previous = function (sc) {
   anchorCommit(plans);
 }
 function anchorKeep(sc) { anchorKeepAll([sc]); }
+/* stick-end 首次挂载即落在底部并建立底部锚点；容器自身尺寸变化（如输入框变高）时沿同一锚点还原。 */
+function stickEndSync(els) {
+  const keep = [];
+  els.forEach(function (sc) {
+    if (!sc || !sc.isConnected || (JUMP_WAIT && JUMP_WAIT.stream === sc)) return;
+    if (!ANCHOR.has(sc)) {
+      const target = scrollMax(sc);
+      if (target > 0 && sc.scrollTop !== target) {
+        sc.scrollTop = target;
+        ANCHOR_SELF.set(sc, sc.scrollTop);
+      }
+      ANCHOR.set(sc, { bottom: true, st: sc.scrollTop });
+      return;
+    }
+    keep.push(sc);
+  });
+  if (keep.length) anchorKeepAll(keep);
+}
 /* 用户点了一个东西（展开、打开、收起……）就是用户在操作这个区：和用户滚动一样，贴底的区不再跟着往下走，被点的节点是锚点——它不动，变化往它下面长。
    锚点是它所在滚动区里它和它带身份的祖先（它没了就由祖先接着）；用户再滚动时重新按窗口取（滚回底部就又跟着往下） */
 /* 跟在 n 后面、看得见的第一个带身份的单位 */
@@ -582,7 +607,7 @@ function anchorPin(el) {
 /* 滚动后立刻重新取锚点（滚动事件每帧一次，在尺寸观察之前到）；引擎自己为了还原而改的那一下不算 */
 document.addEventListener('scroll', function (e) { const sc = e.target; if (!sc.classList || !sc.classList.contains('scroll')) return; const own = ANCHOR_SELF.get(sc); ANCHOR_SELF.delete(sc); if (own != null && Math.abs(sc.scrollTop - own) <= 1) return; ANCHOR.set(sc, anchorTake(sc)); }, true);
 /* 把消息流放到某个位置（null = 到底）：到最新、从查找返回、返回原处都走这里，和 scrollToMessage 一起是唯一主动改 #stream 位置的地方；之后的锚点由上面的规则重新取。
-   消息流是 stick-end：scrollTop ≤ 0，0 就是底 */
+   消息流是 stick-end：正向坐标 scrollTop ∈ [0, max]，scrollMax(s) 就是底 */
 function streamRoot() { return document.querySelector('#stream:not(:is([hidden], [inert], .layer-covered) *)'); }
 function streamMessage(s, mid) {
   const key = CSS.escape(mid);
@@ -615,7 +640,7 @@ function streamAnchorAt(s, el, y, restore) {
   ANCHOR_SELF.set(s, a.st);
   // A restored offset may be unreachable while surrounding rows still have placeholder heights.
   // Keep the requested row so the next layout can restore it as the scroll range grows.
-  ANCHOR.set(s, !restore && a.st >= -1 ? anchorTake(s) : a);
+  ANCHOR.set(s, !restore && s.classList.contains('stick-end') && scrollAtBottom(s) ? { bottom: true, st: a.st } : a);
 }
 function streamScrollTo(top) {
   /* top：数字 = scrollTop；null = 到底；{ mid, off } = 让这条消息离视口顶 off */
@@ -626,8 +651,10 @@ function streamScrollTo(top) {
     streamAnchorAt(s, el, top.off, true);
     return;
   }
-  s.scrollTop = top == null ? 0 : typeof top === 'object' ? top.top : top;
-  ANCHOR.set(s, anchorTake(s));
+  const atEnd = top == null && s.classList.contains('stick-end');
+  s.scrollTop = atEnd ? scrollMax(s) : top == null ? 0 : typeof top === 'object' ? top.top : top;
+  ANCHOR_SELF.set(s, s.scrollTop);
+  ANCHOR.set(s, atEnd ? { bottom: true, st: s.scrollTop } : anchorTake(s));
 }
 /* 跳到某条消息（跳到原文、点引用、补充消息的跳到原文、跨对话落点、查找命中……都走这一个）：
    附近的目标用浏览器原生的平滑滚动，远处直接落点，避免沿路排版。停下来之后（scrollend）才回调，强调从这时开始；
@@ -701,7 +728,7 @@ function scrollToMessage(mid, done, tries, opts) {
   /* 已经在位（或滚不动）时不会有 scrollend：读一下目标和当前的差（只读，不用来定位）。
      之前的滚动留下的 scrollend 可能晚一拍才到：到了还没在位、也还滚得动，就接着等下一个 */
   /* 居中算的是连同滚动外边距（scroll-margin）的那一块：浏览器就是这样居中的，不算的话带外边距的消息永远差几像素“不在位” */
-  const away = function () { const sr = s.getBoundingClientRect(), r = el.getBoundingClientRect(), d = r.top - sr.top - centerOffset(sr, r), room = d > 0 ? Math.max(0, -s.scrollTop) : Math.max(0, s.scrollHeight - s.clientHeight + s.scrollTop);   /* stick-end：往下（朝底）还能滚 -scrollTop，往上还能滚到 -(sh - ch) */ return Math.abs(d) >= 2 && room >= 2; };
+  const away = function () { const sr = s.getBoundingClientRect(), r = el.getBoundingClientRect(), d = r.top - sr.top - centerOffset(sr, r), room = d > 0 ? Math.max(0, scrollMax(s) - s.scrollTop) : Math.max(0, s.scrollTop);   /* 正向坐标：往下（朝底）还能滚 max - scrollTop，往上还能滚到 0 */ return Math.abs(d) >= 2 && room >= 2; };
   const frame = s.getBoundingClientRect(), target = el.getBoundingClientRect();
   const distant = target.bottom < frame.top - frame.height || target.top > frame.bottom + frame.height;
   if (opts?.instant || distant || !away() || motionOff()) { el.scrollIntoView({ block: 'center', behavior: 'instant' }); fin(); return; }

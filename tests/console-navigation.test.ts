@@ -1943,13 +1943,15 @@ test('opening earlier replies above keeps the message below in place', () => {
   assert.equal(pin(false).first, 'm:chat|floor:omit:m1:0', 'other toggles keep themselves in place');
 });
 
-test('a long message covering the viewport keeps its reading position as output below grows', () => {
+test('a long message covering the viewport keeps its reading position as output grows above or below', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
     globalThis.CSS = { escape: String };
-    let growth = 0, scrollTop = -500;
+    let aboveGrowth = 0, belowGrowth = 0, scrollTop = 500;
     const scroll = {
       id: 'stream', isConnected: true,
+      get scrollHeight() { return 2000 + aboveGrowth + belowGrowth; },
+      clientHeight: 400,
       get scrollTop() { return scrollTop; },
       set scrollTop(value) { scrollTop = Math.round(value); },
       classList: { contains: key => key === 'stick-end' },
@@ -1962,7 +1964,7 @@ test('a long message covering the viewport keeps its reading position as output 
       },
       matches: () => true,
       getBoundingClientRect() {
-        const top = -800 - scroll.scrollTop - growth;
+        const top = 200 + aboveGrowth - scroll.scrollTop;
         return { top, bottom: top + 1000, height: 1000 };
       },
     };
@@ -1970,25 +1972,28 @@ test('a long message covering the viewport keeps its reading position as output 
     ANCHOR.set(scroll, anchorTake(scroll));
     let drift = 0;
     for (let frame = 1; frame <= 12; frame++) {
-      growth = frame * 20.25;
+      aboveGrowth = frame * 20.25;
+      belowGrowth = frame * 30;
       anchorKeep(scroll);
       drift = Math.max(drift, Math.abs(message.getBoundingClientRect().top + 300));
     }
-    growth += 108;
+    belowGrowth += 108;
     JSON.stringify({ scroll: scroll.scrollTop, drift, saved: streamReadingPosition(scroll) });
   `));
-  assert.deepEqual(result, { scroll: -743, drift: 0.5, saved: { mid: 'msg_long', off: -400 } });
+  assert.deepEqual(result, { scroll: 743, drift: 0.5, saved: { mid: 'msg_long', off: -400 } });
 });
 
 test('a restored message stays anchored when the first scroll is clamped and the layout grows', () => {
   const { run } = consoleNav();
   const result = JSON.parse(run(`
     globalThis.CSS = { escape: String };
-    let targetGrowth = -1100, nextGrowth = 0, targetVisible = false, arriving = true, measured = false, scrollTop = 0;
+    let targetGrowth = 0, nextGrowth = 0, targetVisible = false, arriving = true, measured = false, scrollTop = 0;
     const scroll = {
       id: 'stream', isConnected: true,
-      get scrollTop() { return Math.min(targetVisible ? 1 : 0, scrollTop); },
-      set scrollTop(value) { scrollTop = Math.min(targetVisible ? 1 : 0, Math.round(value)); },
+      get scrollHeight() { return 900 + targetGrowth + nextGrowth; },
+      clientHeight: 400,
+      get scrollTop() { return Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, scrollTop)); },
+      set scrollTop(value) { scrollTop = Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, Math.round(value))); },
       classList: { contains: key => key === 'stick-end' },
       getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
       contains: node => node === target || node === next, querySelectorAll: () => [target, next],
@@ -1999,14 +2004,14 @@ test('a restored message stays anchored when the first scroll is clamped and the
       setAttribute() { targetVisible = true; }, removeAttribute() { targetVisible = false; }, matches: () => true,
       getBoundingClientRect() {
         measured ||= targetVisible;
-        const top = -1150 - scrollTop - targetGrowth + (arriving ? 4 : 0);
+        const top = 650 - scroll.scrollTop + (arriving ? 4 : 0);
         return { top, bottom: top + 800, height: 800 };
       },
     };
     const next = {
       id: 'next', dataset: {}, isConnected: true, parentElement: scroll, matches: () => true,
       getBoundingClientRect() {
-        const top = -330 - scrollTop - nextGrowth;
+        const top = 1470 - scroll.scrollTop + targetGrowth;
         return { top, bottom: top + 70, height: 70 };
       },
     };
@@ -2015,14 +2020,14 @@ test('a restored message stays anchored when the first scroll is clamped and the
     streamMessage = () => target;
     streamScrollTo({ mid: 'msg_target', off: -500 });
     const clamped = scroll.scrollTop;
-    targetGrowth = nextGrowth = 20; anchorKeep(scroll);
-    targetGrowth += 60; anchorKeep(scroll);
+    targetGrowth = nextGrowth = 400; anchorKeep(scroll);
+    targetGrowth += 200; anchorKeep(scroll);
     const offset = target.getBoundingClientRect().top - 100;
     streamScrollTo(null);
-    targetGrowth += 30; anchorKeep(scroll);
-    JSON.stringify({ clamped, offset, latest: scroll.scrollTop, measured, targetVisible, arriving });
+    targetGrowth += 120; anchorKeep(scroll);
+    JSON.stringify({ clamped, offset, latest: scroll.scrollTop, maxAtEnd: scroll.scrollHeight - scroll.clientHeight, measured, targetVisible, arriving });
   `));
-  assert.deepEqual(result, { clamped: 0, offset: -500, latest: 0, measured: true, targetVisible: false, arriving: false });
+  assert.deepEqual(result, { clamped: 500, offset: -500, latest: 1620, maxAtEnd: 1620, measured: true, targetVisible: false, arriving: false });
 });
 
 test('trash has a workspace address and shows one row per batch with the full topic count in the footer', () => {
@@ -17228,7 +17233,7 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
     const sListeners = {};
     const stream = {
       isConnected: true,
-      scrollTop: 0,
+      scrollTop: 700,
       scrollHeight: 1200,
       clientHeight: 500,
       classList: { contains: c => c === 'stick-end' },
@@ -17238,10 +17243,10 @@ test('mobile safe-area keeps #app full-bleed, stream-latest follows scrollTop, t
     };
     tickVisRoot(stream);
     var _farAtBottom = far;
-    stream.scrollTop = -300;
+    stream.scrollTop = 400;
     sListeners.scroll();
     var _farScrolledUp = far;
-    stream.scrollTop = -120;
+    stream.scrollTop = 580;
     sListeners.scroll();
     var _farBackNearBottom = far;
 
@@ -17592,4 +17597,135 @@ test('anchor-name falls back to --u-aname when typed attr() is unsupported (WebK
   assert.equal(nav.run('_closedAfterPick'), true);
   assert.equal(nav.run('_openAfterEmptyCompEnd'), 'mention', 'compositionend with empty data still checks composer value');
   assert.equal(nav.run('_closedOnOutsideFocusout'), true);
+});
+
+test('stick-end uses top-down flow with single-writer bottom anchor and stream pagination observes only .hl-earlier', () => {
+  const streamCss = read('pdl/library/css/stream.css');
+  const rowsJs = read('pdl/library/rows.js');
+  assert.doesNotMatch(streamCss, /\.scroll\.stick-end\s*\{[^}]*column-reverse/, '.scroll.stick-end avoids column-reverse compositor scroll_origin bug');
+  assert.match(streamCss, /\.scroll\.stick-end\s*>\s*\*\s*\{[^}]*margin-top:\s*auto;/, 'short stick-end content still pins to bottom via margin-top: auto');
+  assert.doesNotMatch(rowsJs, /\[data-own="stream"\]\s*>\s*:first-child/, 'legacy :first-child stream observer is removed');
+
+  // 1. Engine stickEndSync + anchorKeepAll: initial mount pins to bottom, content growth and viewport shrink stay at bottom,
+  //    scrolling up (including all the way to scrollTop = 0) locks onto the visible message unit and compensates top prepend.
+  const { run } = consoleNav();
+  const engineRes = JSON.parse(run(`(() => {
+    globalThis.CSS = { escape: String };
+    let scrollHeight = 2000, clientHeight = 500, scrollTop = 0, prepended = 0;
+    const sc = {
+      id: 'stream', isConnected: true,
+      get scrollHeight() { return scrollHeight + prepended; },
+      get clientHeight() { return clientHeight; },
+      get scrollTop() { return scrollTop; },
+      set scrollTop(v) { scrollTop = Math.min(Math.max(0, this.scrollHeight - this.clientHeight), Math.max(0, Math.round(v))); },
+      classList: { contains: k => k === 'stick-end' || k === 'scroll' },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight }),
+      contains: n => n === msgTop,
+      querySelectorAll: () => [msgTop],
+    };
+    const msgTop = {
+      dataset: { mid: 'msg_1' }, isConnected: true,
+      parentElement: { dataset: { stream: 'chat' }, hasAttribute: k => k === 'data-stream', parentElement: sc },
+      matches: () => true,
+      getBoundingClientRect() { const top = 20 + prepended - sc.scrollTop; return { top, bottom: top + 120, height: 120 }; },
+    };
+    sc.firstElementChild = msgTop;
+
+    // Initial mount pins to bottom (1500)
+    stickEndSync([sc]);
+    const afterMount = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+
+    // Content grows (+400) while at bottom -> stays at bottom (1900)
+    scrollHeight += 400;
+    anchorKeep(sc);
+    const afterGrow = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+
+    // Composer grows (clientHeight shrinks 500 -> 380) -> stickEndSync ResizeObserver keeps at bottom (2020)
+    clientHeight = 380;
+    stickEndSync([sc]);
+    const afterShrink = { st: sc.scrollTop, bottom: !!ANCHOR.get(sc)?.bottom };
+
+    // User scrolls all the way to top (scrollTop = 0): must anchor on msg_1, NOT { top: true }!
+    scrollTop = 0;
+    ANCHOR.set(sc, anchorTake(sc));
+    const atTopAnchor = { bottom: !!ANCHOR.get(sc)?.bottom, top: !!ANCHOR.get(sc)?.top, mid: ANCHOR.get(sc)?.refs?.[0]?.el?.dataset?.mid };
+
+    // Prepend +3000px above msg_1 -> scrollTop advances 0 -> 3000 so msg_1 stays at top=20
+    prepended = 3000;
+    anchorKeep(sc);
+    const afterPrepend = { st: sc.scrollTop, msgTopY: msgTop.getBoundingClientRect().top };
+
+    return JSON.stringify({ afterMount, afterGrow, afterShrink, atTopAnchor, afterPrepend });
+  })()`));
+  assert.deepEqual(engineRes, {
+    afterMount: { st: 1500, bottom: true },
+    afterGrow: { st: 1900, bottom: true },
+    afterShrink: { st: 2020, bottom: true },
+    atTopAnchor: { bottom: false, top: false, mid: 'msg_1' },
+    afterPrepend: { st: 3000, msgTopY: 20 },
+  });
+
+  // 2. .hl-earlier pagination observer: watches stable .hl-earlier, blocks while [data-units-held] exists,
+  //    fires once per entry into near zone, does not loop on settle, and re-arms on leaving near or upward wheel.
+  const nav = consoleNav(false);
+  nav.run(`
+    const _nearHandlers = [];
+    const _wheelHandlers = [];
+    nearView = (sel, fn) => { _nearHandlers.push({ sel, fn }); };
+    const origAdd = document.addEventListener;
+    document.addEventListener = (type, fn, opts) => {
+      if (type === 'wheel') _wheelHandlers.push(fn);
+      if (origAdd) origAdd.call(document, type, fn, opts);
+    };
+    var _nh = _nearHandlers, _wh = _wheelHandlers;
+  `);
+  nav.load('pdl/library/format.js', 'pdl/library/identity.js', 'pdl/library/markdown-text.js', 'pdl/library/markdown.js', 'pdl/library/charts.js', 'app/store.js', 'app/pages.js');
+  const pageRes = JSON.parse(nav.run(`(() => {
+    let calls = 0, held = true, auto = true, finish = null;
+    HL.topic = { id: 't1', more: true, earlierPromise: null, messages: [] };
+    hlEarlierLoad = (done) => { calls++; finish = done; return true; };
+    const earlierEl = {
+      isConnected: true,
+      __near: true,
+      hasAttribute: k => k === 'data-auto' && auto,
+      checkVisibility: () => true,
+      closest: sel => sel === '.scroll' || sel === '#stream' ? sc : null,
+    };
+    const sc = {
+      querySelector: sel => sel === '[data-units-held]' ? (held ? {} : null) : sel === '.hl-earlier' ? earlierEl : null,
+    };
+    const reg = _nh.find(x => x.sel === '.hl-earlier');
+    // Blocked while progressive units are still held
+    reg.fn(earlierEl, true);
+    const whileHeld = calls;
+    // Once progressive units finish painting, entering near triggers exactly once
+    held = false;
+    reg.fn(earlierEl, true);
+    const firstTrigger = calls;
+    finish();
+    // Staying near after load completes does NOT re-trigger automatically
+    reg.fn(earlierEl, true);
+    const whileStillNear = calls;
+    // Leaving near and re-entering triggers once more
+    reg.fn(earlierEl, false);
+    reg.fn(earlierEl, true);
+    const afterReenter = calls;
+    finish();
+    // Upward wheel while near (e.g. short page) triggers once more when ready, downward wheel does not
+    _wh.forEach(fn => fn({ deltaY: 120, target: earlierEl }));
+    const afterWheelDown = calls;
+    _wh.forEach(fn => fn({ deltaY: -120, target: earlierEl }));
+    const afterWheelUp = calls;
+    finish();
+    return JSON.stringify({ selector: reg?.sel, whileHeld, firstTrigger, whileStillNear, afterReenter, afterWheelDown, afterWheelUp });
+  })()`));
+  assert.deepEqual(pageRes, {
+    selector: '.hl-earlier',
+    whileHeld: 0,
+    firstTrigger: 1,
+    whileStillNear: 1,
+    afterReenter: 2,
+    afterWheelDown: 2,
+    afterWheelUp: 3,
+  });
 });

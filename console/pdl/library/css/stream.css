@@ -80,12 +80,12 @@
 @property --sf-b { syntax: '<length>'; inherits: false; initial-value: 0px; }
 .scroll { --sf-size: var(--sp-m); overflow-y: auto; overflow-anchor: none; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; -webkit-mask-image: linear-gradient(to bottom, transparent 0, black var(--sf-t), black calc(100% - var(--sf-b)), transparent 100%); mask-image: linear-gradient(to bottom, transparent 0, black var(--sf-t), black calc(100% - var(--sf-b)), transparent 100%); animation: scroll-fade linear both; animation-timeline: scroll(self); }   /* overflow-anchor: none —— 滚动位置只有一个写入者：窗口的锚点由引擎按同一条规则保持，浏览器不另挪 */
 @keyframes scroll-fade { 0% { --sf-t: 0px; --sf-b: var(--sf-size); } 3% { --sf-t: var(--sf-size); } 97% { --sf-b: var(--sf-size); } 100% { --sf-t: var(--sf-size); --sf-b: 0px; } }
-/* 停在底部（组件库，唯一一份）：.scroll.stick-end 反向排列，原点在底部——内容增长、容器变矮（输入框变高）都自然贴底，
-   往上翻时由引擎的滚动锚点保持阅读位置。坐标随之反过来：scrollTop ≤ 0（0 = 底），滚动时间线 0% = 底。里面只放一个子元素 */
-.scroll.stick-end { display: flex; flex-direction: column-reverse; animation-name: scroll-fade-end; }
-.scroll.stick-end > * { flex: none; width: 100%; }   /* 横向照常铺满（子元素自己的 max-width + 左右 auto 外边距仍然居中；flex 里 auto 外边距会让它缩成内容宽） */
+/* 停在底部（组件库，唯一一份）：.scroll.stick-end 沿用正向流与正向坐标（scrollTop ∈ [0, max]，原点在顶部），
+   内容不足一屏时靠唯一子项 margin-top: auto 自然贴底，溢出后由引擎唯一滚动锚点（core.js / frame.js）在底部态自动贴底、
+   上翻后保持阅读位置；不使用 flex-direction: column-reverse，避免 Chromium 顶部插 DOM 移动 scroll_origin 与合成器滚轮竞态。 */
+.scroll.stick-end { display: flex; flex-direction: column; }
+.scroll.stick-end > * { flex: none; width: 100%; margin-top: auto; }   /* 横向照常铺满（子元素自己的 max-width + 左右 auto 外边距仍然居中；flex 里 auto 外边距会让它缩成内容宽）；顶部 auto 边距在不足一屏时贴底，溢出后自然归零 */
 .vw-code-rows { max-height: calc(var(--rows) * 1.6 * var(--fs-xs) + 2 * var(--sp-s) + var(--sp-xs)); border-radius: var(--r-m); }   /* 限行的原样文字（日志）：行数 × 原样文字的行高（加上框的内边距） */
-@keyframes scroll-fade-end { 0% { --sf-b: 0px; --sf-t: var(--sf-size); } 3% { --sf-b: var(--sf-size); } 97% { --sf-t: var(--sf-size); } 100% { --sf-b: var(--sf-size); --sf-t: 0px; } }
 /* 渐隐高度：默认一小段（不限行数的滚动区：边缘的普通渐隐，和行无关）；限行数的列表（和折叠同一条规则）= k 整行 + 1 整行渐隐到透明；弹出层、启动面板、弹窗正文按一行的一半 */
 .scroll[data-rows] { --sf-size: var(--row-step); max-height: calc((var(--rows) + 1) * var(--row-step)); box-sizing: content-box; }   /* 高度量的是行（内容区），容器自己的内边距另算，切口才落在整行上 */
 .pop, .ws-pop, .inbox { --sf-size: calc(var(--ctl-m) * .5); }
