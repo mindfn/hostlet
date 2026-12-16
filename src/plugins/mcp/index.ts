@@ -73,7 +73,7 @@ export function mcpPlugin(home: Home): Plugin {
     about: '你加进来的 MCP 服务，实例启动时交给成员的 CLI 去连。',
     group: '给成员的工具',
     start(ctx) {
-      ctx.hook('topic.records', () => '.mcp.json');
+      ctx.hook('topic.records', () => ['mcp.json', 'mcp-sources.json', '.mcp.json']);
       const { sender } = ctx.get('members').register(ctx, { name: '外部 MCP 服务', handle: 'mcp', icon: 'net', color: { primary: '#687889' } });
       const entry = ctx.get('entry');
       const topics = ctx.get('topics');
@@ -195,16 +195,12 @@ export function mcpPlugin(home: Home): Plugin {
           const on = topics.uses(topic.id, `mcp:${name}`, effective.kind === 'native' ? upstream!.server.enabled : effective.server.enabled);
           sources.push({ name, local, upstream, upstreamVersion, effective, choice, on });
         }
-        return { sources, decisions, warning, own, kept };
+        return { sources, decisions, warning, kept };
       };
       const mcpConflictFor = (source: Sources) =>
         source.local && source.upstream && source.upstreamVersion
           ? mcpConflict(source.name, source.local, source.upstream, source.upstreamVersion)
           : undefined;
-      const cleanSecrets = (topic: Topic, { own, kept }: ReturnType<typeof sourcesFor>) => {
-        const scope = topicPrefix(topic.id);
-        return dropSecrets((key) => key.startsWith(scope) && !own.has(key.slice(scope.length)), kept);
-      };
       const readSources = (topic: Topic) => {
         const state = sourcesFor(topic);
         // An unreadable native file is not evidence that the owner moved it away.
@@ -267,11 +263,10 @@ export function mcpPlugin(home: Home): Plugin {
         const { files } = serversFor(topicId);
         return files ? { tools: files } : undefined;
       });
-      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡并清理失效密钥与选择', when: '仅在真正拉起或重启实例前执行' });
+      ctx.note('session.prepare', { title: '核对外部 MCP 同名来源卡并清理失效选择', when: '仅在真正拉起或重启实例前执行' });
       ctx.hook('session.prepare', async ({ topicId }) => {
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return;
-        cleanSecrets(topic, sourcesFor(topic));
         await sources.refresh(topic);
       });
       ctx.note('turn.init', { title: '提示实际生效的外部 MCP 刷新并核对同名版本卡', when: '启动成功后的本轮输入按真实续接结果列出变化服务；同一回合重复组装不重复提示' });
@@ -279,7 +274,6 @@ export function mcpPlugin(home: Home): Plugin {
         if (append) return undefined;
         const topic = topics.get(topicId);
         if (!topic || topic.deletedAt) return undefined;
-        cleanSecrets(topic, sourcesFor(topic));
         await sources.refresh(topic);
         if (!refreshed?.mcpChanged.length) return undefined;
         const session = refreshed.continued ? 'MCP 刷新会保留原会话续接' : '原会话未续接，本轮已开启新会话';
@@ -536,7 +530,6 @@ export function mcpPlugin(home: Home): Plugin {
           if (topic.archivedAt !== null) throw new HttpError(409, '主题已归档');
           if (removing) remove(input.name.trim(), topic);
           else save(input, topic);
-          cleanSecrets(topic, sourcesFor(topic));
           await sources.refresh(topic);
         },
       }));

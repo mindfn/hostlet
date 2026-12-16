@@ -1038,3 +1038,81 @@ test('an MCP source choice for the name __proto__ is saved as its own decision',
   assert.deepEqual(await mcpCards(t, topic), []);
   await t.close();
 });
+
+test('topic storage inventory and cleanup treat mcp.json, mcp-sources.json and .mcp.json as protected records', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'MCP record protection' });
+  const name = 'protected-mcp';
+  await request(t, '/api/mcp', 'POST', { name, target: 'https://upstream.example.test/mcp' });
+  await request(t, at(topic, 'mcp'), 'POST', { name, target: 'https://local.example.test/mcp', env: 'Authorization=Bearer keep-me' });
+  await request(t, at(topic, 'mcp/conflict'), 'POST', { name, choice: 'keep-local' });
+  writeFileSync(join(topic.dir, '.mcp.json'), JSON.stringify({ mcpServers: { nativeOnly: { url: 'https://native.example.test/mcp' } } }));
+  writeFileSync(join(topic.dir, 'scratch.txt'), 'disposable');
+
+  const report = await request<{
+    topics: { id: string; categories: Record<string, { revision?: string }>; items: { path: string }[] }[];
+  }>(t, '/api/host/storage');
+  const row = report.topics.find((entry) => entry.id === topic.id)!;
+  assert.deepEqual(row.items.map((item) => item.path), ['scratch.txt']);
+
+  await request(t, '/api/host/storage/clean', 'POST', {
+    topics: [{ topicId: topic.id, category: 'file', revision: row.categories.file!.revision }],
+  });
+  assert.equal(existsSync(join(topic.dir, 'scratch.txt')), false);
+  assert.equal(existsSync(join(topic.dir, 'mcp.json')), true);
+  assert.equal(existsSync(join(topic.dir, 'mcp-sources.json')), true);
+  assert.equal(existsSync(join(topic.dir, '.mcp.json')), true);
+  const kept = JSON.parse(readFileSync(join(t.home, 'secrets', 'mcp.json'), 'utf8')) as Record<string, unknown>;
+  assert.deepEqual(kept[`topic:${topic.id}:${name}`], { headers: { Authorization: 'Bearer keep-me' } });
+  await t.close();
+});
+
+test('missing topic mcp.json on session start does not wipe secrets/mcp.json until explicit removal or topic deletion', async () => {
+  const { plugin } = recorder();
+  const t = await testHost(undefined, [plugin]);
+  const member = t.members.save({ name: 'Echo', handle: 'echo', adapter: 'recording-sources' });
+  const topic = t.topics.create({ title: 'Secret resilience' });
+  const name = 'resilient-mcp';
+  await request(t, at(topic, 'mcp'), 'POST', { name, target: 'https://local.example.test/mcp', env: 'Authorization=Bearer preserve-me' });
+  const secretFile = join(t.home, 'secrets', 'mcp.json');
+  const secretKey = `topic:${topic.id}:${name}`;
+  const persisted = () => JSON.parse(readFileSync(secretFile, 'utf8')) as Record<string, unknown>;
+
+  unlinkSync(join(topic.dir, 'mcp.json'));
+  await turn(t, topic, member);
+  assert.deepEqual(persisted()[secretKey], { headers: { Authorization: 'Bearer preserve-me' } });
+
+  await request(t, at(topic, 'mcp'), 'POST', { name, remove: true });
+  assert.equal(Object.hasOwn(persisted(), secretKey), false);
+  await t.close();
+});
+
+test('saving or removing a topic MCP service with missing mcp.json only touches the target secret while topic deletion still sweeps the topic', async () => {
+  const t = await testHost();
+  const topic = t.topics.create({ title: 'Target-scoped topic MCP secrets' });
+  const key = (name: string) => `topic:${topic.id}:${name}`;
+  const secretFile = join(t.home, 'secrets', 'mcp.json');
+  const persisted = () => JSON.parse(readFileSync(secretFile, 'utf8')) as Record<string, unknown>;
+
+  await request(t, at(topic, 'mcp'), 'POST', { name: 'svc-one', target: 'https://one.example.test/mcp', env: 'Authorization=Bearer one-secret' });
+  await request(t, at(topic, 'mcp'), 'POST', { name: 'svc-two', target: 'https://two.example.test/mcp', env: 'Authorization=Bearer two-secret' });
+  unlinkSync(join(topic.dir, 'mcp.json'));
+
+  // Saving a third service while mcp.json is missing must keep the two earlier secrets intact.
+  await request(t, at(topic, 'mcp'), 'POST', { name: 'svc-three', target: 'https://three.example.test/mcp', env: 'Authorization=Bearer three-secret' });
+  assert.deepEqual(persisted()[key('svc-one')], { headers: { Authorization: 'Bearer one-secret' } });
+  assert.deepEqual(persisted()[key('svc-two')], { headers: { Authorization: 'Bearer two-secret' } });
+  assert.deepEqual(persisted()[key('svc-three')], { headers: { Authorization: 'Bearer three-secret' } });
+
+  // Removing only svc-one while mcp.json is still missing svc-two must remove only svc-one.
+  await request(t, at(topic, 'mcp'), 'POST', { name: 'svc-one', remove: true });
+  assert.equal(Object.hasOwn(persisted(), key('svc-one')), false);
+  assert.deepEqual(persisted()[key('svc-two')], { headers: { Authorization: 'Bearer two-secret' } });
+  assert.deepEqual(persisted()[key('svc-three')], { headers: { Authorization: 'Bearer three-secret' } });
+
+  // Deleting the topic still sweeps every remaining secret belonging to that topic.
+  await request(t, `/api/topics/${topic.id}`, 'DELETE');
+  assert.equal(Object.hasOwn(persisted(), key('svc-two')), false);
+  assert.equal(Object.hasOwn(persisted(), key('svc-three')), false);
+  await t.close();
+});
