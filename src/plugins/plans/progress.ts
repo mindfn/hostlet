@@ -1,13 +1,79 @@
-import { address, hasContent, ljoin, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
-import type { Ctx, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
+import { address, hasContent, ltext, OWNER_ID, visibleTo } from 'hostlet/sdk';
+import type { Ctx, LText, Message, Sender, Topic, TurnSummary } from 'hostlet/sdk';
 import type { Plan } from './index.ts';
 import { planRefs } from './dependencies.ts';
+import type { EscalationLevel, PatrolStore } from './patrol.ts';
 
 export const activityKinds = ['advancing', 'recovering', 'waiting', 'stalled', 'blocked'] as const;
-export const activityReasons = ['turn', 'unread', 'background', 'retry', 'recovery', 'silent', 'idle', 'reply', 'unstarted', 'declared', 'failure', 'unavailable'] as const;
-
+export const activityReasons = ['turn', 'unread', 'background', 'retry', 'recovery', 'silent', 'idle', 'unstarted', 'declared', 'failure', 'unavailable'] as const;
 export type LaterBucket = 'ready' | 'conditions' | 'parked';
 
+export interface PlanSignals {
+  assignee?: string;
+  handler?: string;
+  ready?: true;
+  due?: true;
+  laterBucket?: LaterBucket;
+  activity?: {
+    kind: typeof activityKinds[number];
+    reason: typeof activityReasons[number];
+    detail?: string;
+  };
+  lastWorkAt?: number;
+  escalation?: {
+    level: EscalationLevel;
+    lastAt: number;
+  };
+}
+
+export type ReminderPlace = { topicId: string; fromThread?: string; visibility?: Message['visibility'] };
+export type Reminder = ReminderPlace & { targets: string[]; content: string };
+
+export interface EscalationAction {
+  level: EscalationLevel;
+  target: string;
+  role: 'handler' | 'assignee' | 'creator' | 'owner';
+  roundKey: string;
+  isWaitNudge?: boolean;
+  reminder?: Reminder;
+}
+
+export interface OwnerNoticeSpec {
+  key: string;
+  text: string;
+  i18n: LText;
+  open: string;
+}
+
+interface Observation {
+  signals: PlanSignals;
+  nextAt?: number;
+  roundKey?: string;
+  escalate?: EscalationAction;
+  ownerNotice?: OwnerNoticeSpec;
+  answered?: PlanAnswer;
+  /** A declared wait whose expected recovery time has arrived. */
+  waitDue?: true;
+  /** True when the plan's latest turn ended in failure (the only state affected by recovery.changed). */
+  failedTurn?: true;
+}
+
+type MessageHead = Pick<Message, 'id' | 'seq' | 'from' | 'to' | 'replyTo' | 'thread' | 'content' | 'status' | 'createdAt'>;
+type PlanAnswer = Pick<Message, 'topicId' | 'id' | 'from' | 'createdAt'>;
+
+export const LEGACY_NOTICE_KEY = 'plans.attention';
+export const PLAN_NOTICE_PREFIX = 'plans.item:';
+export const planNoticeKey = (planId: string) => `${PLAN_NOTICE_PREFIX}${planId}`;
+
+const isoDateTime = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}|$)/;
+
+export function parseIsoTime(value?: string): number | undefined {
+  if (!value || !isoDateTime.test(value)) return undefined;
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? at : undefined;
+}
+
+/** Shared readiness judgment for both the "规划 (later)" board buckets and automatic start. */
 export function laterReadiness(
   plan: Pick<Plan, 'dependencies' | 'when' | 'trigger'>,
   doneIds: ReadonlySet<string>,
@@ -33,68 +99,50 @@ export function laterReadiness(
   return { bucket: 'parked' };
 }
 
-export interface PlanSignals {
-  assignee?: string;
-  handler?: string;
-  ready?: true;
-  due?: true;
-  laterBucket?: LaterBucket;
-  activity?: {
-    kind: typeof activityKinds[number];
-    reason: typeof activityReasons[number];
-    detail?: string;
-  };
-  lastWorkAt?: number;
-  /** Whom the assignee's latest reply on this plan waits for, while nobody has answered it. */
-  waitingOn?: string;
-}
-
-interface Observation {
-  signals: PlanSignals;
-  nextAt?: number;
-  alert?: 'due' | 'stalled' | 'blocked' | 'waiting';
-  reminder?: Reminder;
-  answered?: PlanAnswer;
-  /** A declared wait whose expected recovery time has arrived. */
-  waitDue?: true;
-  /** True when the plan's latest turn ended in failure (the only state affected by recovery.changed). */
-  failedTurn?: true;
-}
-
-type ReminderPlace = { topicId: string; fromThread?: string; visibility?: Message['visibility'] };
-export type Reminder = ReminderPlace & { targets: string[]; content: string };
-type MessageHead = Pick<Message, 'id' | 'seq' | 'from' | 'to' | 'replyTo' | 'thread' | 'content' | 'status' | 'createdAt'>;
-type PlanAnswer = Pick<Message, 'topicId' | 'id' | 'from' | 'createdAt'>;
-
-const noticeKey = 'plans.attention';
-const day = 24 * 60 * 60_000;
-const isoDateTime = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}|$)/;
-
-export function parseIsoTime(value?: string): number | undefined {
-  if (!value || !isoDateTime.test(value)) return undefined;
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? at : undefined;
-}
-
 const noticePacks = {
-  zh: { title: '{count} 条规划需要关注', due: '已到期', stalled: '停滞：无人推进', blocked: '受阻',
-    ownerWait: '等你处理：{why}', waiting: '等 {name}：{why}', nudge: '@{handle} 请跟进 {plan}。\n{why}',
-    idleNudge: '停滞：无人推进。请继续工作、声明卡点，或更新规划状态。', inferred: '推断：等 {name} 回应。',
-    request: '原交办', resumeDue: '@{handle} 已到预定恢复时间，暂挂已自动解除。请继续跟进 {plan}。',
-    waitReturn: '@{handle} 等 {name} 处理 {plan} 已到期（{why}），但对方当前仍不可用，已交还你继续推进或转派。' },
-  en: { title: '{count} plans need attention', due: 'Due', stalled: 'Stalled: no work in progress', blocked: 'Blocked',
-    ownerWait: 'Waiting for you: {why}', waiting: 'Waiting for {name}: {why}', nudge: '@{handle} Please follow up on {plan}.\n{why}',
-    idleNudge: 'Stalled: no work in progress. Resume work, declare a blocker, or update the plan status.', inferred: 'Inferred: waiting for {name}.',
-    request: 'Original handoff', resumeDue: '@{handle} Scheduled hold time reached; the hold has been lifted automatically. Please continue {plan}.',
-    waitReturn: '@{handle} The wait on {name} for {plan} is due ({why}), but they are still unavailable. Returned to you to continue or reassign.' },
+  zh: {
+    dueNotice: '规划「{title}」已到期，可安排开工或调整时间。',
+    ownerWaitNotice: '规划「{title}」等你处理（已等 {elapsed}）：{why}',
+    blockedNotice: '规划「{title}」受阻（{detail}），请查看或改派。',
+    escalatedNotice: '规划「{title}」已停滞 {elapsed}（当前卡在 {who}：{why}），请介入改派、退回规划或结项。',
+    nudge: '@{handle} 请跟进 {plan}。\n{why}',
+    idleNudge: '停滞：无人推进。请继续工作、声明卡点，或更新规划状态。',
+    escalateAssignee: '@{handle} 规划 {plan} 当前卡在 {who}（已过 {elapsed}{skip}）：{why}。请介入推进、改派或退回规划。',
+    escalateCreator: '@{handle} 你登记的规划 {plan} 当前卡在 {who}（已过 {elapsed}{skip}）：{why}。负责人暂未推进，请协助协调或改派。',
+    request: '原交办',
+    waitReturn: '@{handle} 等 {name} 处理 {plan} 已到期（{why}），但对方当前仍不可用，已交还你继续推进或转派。',
+  },
+  en: {
+    dueNotice: 'Plan "{title}" is due. Start it or reschedule.',
+    ownerWaitNotice: 'Plan "{title}" is waiting on you ({elapsed}): {why}',
+    blockedNotice: 'Plan "{title}" is blocked ({detail}). Review or reassign.',
+    escalatedNotice: 'Plan "{title}" stalled for {elapsed} (held by {who}: {why}). Reassign, return to planned, or close.',
+    nudge: '@{handle} Please follow up on {plan}.\n{why}',
+    idleNudge: 'Stalled: no work in progress. Resume work, declare a blocker, or update the plan status.',
+    escalateAssignee: '@{handle} Plan {plan} is stuck with {who} ({elapsed}{skip}): {why}. Please intervene, reassign, or move back to planned.',
+    escalateCreator: '@{handle} Plan {plan} (noted by you) is stuck with {who} ({elapsed}{skip}): {why}. Please help coordinate or reassign.',
+    request: 'Original handoff',
+    waitReturn: '@{handle} The wait on {name} for {plan} is due ({why}), but they are still unavailable. Returned to you to continue or reassign.',
+  },
 };
 
+function formatElapsed(ms: number): string {
+  const mins = Math.max(1, Math.round(ms / 60_000));
+  if (mins < 60) return `${mins} 分钟`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours} 小时`;
+  const days = Math.floor(hours / 24);
+  return `${days} 天`;
+}
+
 function assignmentMessageId(plan: Plan, where?: string): string | undefined {
-  const prefix = address.topic(plan.at!) + '/';
+  if (!plan.at) return undefined;
+  const prefix = address.topic(plan.at) + '/';
   return where?.startsWith(prefix) ? where.slice(prefix.length) : undefined;
 }
 
-export const waitRequest = (plan: Plan) => plan.waiting ? (plan.waiting.where ?? plan.trail.findLast((step) => step.what === 'waiting')?.where) : undefined;
+export const waitRequest = (plan: Plan) =>
+  plan.waiting ? (plan.waiting.where ?? plan.trail.findLast((step) => step.what === 'waiting')?.where) : undefined;
 
 export const requestTopic = (where?: string) => where?.split('/')[0]?.slice('chat-'.length);
 
@@ -118,48 +166,115 @@ export function sharedVisibility(scopes: Message['visibility'][]): Message['visi
   return scopes.find((scope): scope is string[] => Array.isArray(scope))?.filter((id) => scopes.every((scope) => visibleTo(scope, id)));
 }
 
-// A handoff can move from a room with named participants to a wider room.
 export function topicAudience(runtime: Ctx['runtime'], topicId: string): string[] | undefined {
   const only = runtime.get('topics').get(topicId)?.members;
   return only?.length ? [...new Set([...only, ...runtime.get('members').list().filter((m) => m.kind === 'person').map((m) => m.id)])] : undefined;
 }
 
-/** Locate the actual request with the recipient's access. A missing or private origin never becomes a public nudge. */
-export function reminderPlace(runtime: Ctx['runtime'], plan: Plan, recipient: string): ReminderPlace | undefined {
-  const topics = runtime.get('topics'), a2a = runtime.get('a2a');
-  const allowed = (id: string) => {
-    const topic = topics.get(id);
-    return topic?.archivedAt === null && topic.deletedAt === null && a2a.worksIn(id, recipient);
-  };
-  if (!plan.at || !allowed(plan.at)) return;
-  const started = plan.trail.findLast((step) => step.what === 'started')?.where;
-  const assignment = assignmentMessageId(plan, started) ? started : undefined;
-  const where = waitRequest(plan) ?? assignment;
-  if (!where) return { topicId: plan.at };
-  const history = runtime.get('messages').forMember(recipient);
-  const source = history.get(where.split('/')[1]!);
-  if (!source || where !== address.message(source.topicId, source.id) || !allowed(source.topicId)) return;
-  const head = source.thread ? history.get(source.thread) : source;
-  if (!head || head.topicId !== source.topicId) return;
-  const assignmentMessage = assignment && assignment !== where ? history.get(assignment.split('/')[1]!) : source;
-  if (!assignmentMessage) return;
-  // A public question may refer to a restricted assignment, or a restricted question may be inside a public floor.
-  const scopes = [assignmentMessage.visibility, head.visibility, source.visibility];
-  if (plan.at !== source.topicId) scopes.push(topicAudience(runtime, plan.at), topicAudience(runtime, source.topicId));
-  const visibility = sharedVisibility(scopes);
-  return { topicId: source.topicId, fromThread: head.id, ...(visibility && { visibility }) };
-}
-
-export function planNudge(runtime: Ctx['runtime'], plan: Plan, recipient: { id: string; handle: string }, why: string, place: ReminderPlace): Reminder {
-  const i18n = runtime.get('i18n'), request = waitRequest(plan);
-  const text = i18n.render(ltext('plansAttention.nudge', { handle: recipient.handle, plan: '#' + address.item('plans', plan.id), why }));
-  const content = request ? text + '\n[' + i18n.render(ltext('plansAttention.request')) + '](#' + request + ')' : text;
-  return { ...place, targets: [recipient.id], content };
-}
-
 export function assigneeOf(plan: Pick<Plan, 'state' | 'assignee' | 'trail'>): string | undefined {
   if (plan.state !== 'doing') return undefined;
   return plan.assignee ?? plan.trail.findLast(({ what }) => what === 'started')?.assignee;
+}
+
+export type DeliveryResolution = {
+  place?: ReminderPlace;
+  includeRequestLink: boolean;
+  redactWaitWhy: boolean;
+  privateOrigin?: boolean;
+};
+
+/**
+ * Determine a safe delivery place for nudging or escalating a plan without ever leaking private messages
+ * and without ever silencing the plan when a waiting or starting message is missing (404).
+ */
+export function resolveDeliveryPlace(
+  runtime: Ctx['runtime'],
+  plan: Plan,
+  recipient: string,
+  kind: 'wait' | 'escalate',
+  homeTopicId?: string,
+): DeliveryResolution {
+  const topics = runtime.get('topics'), a2a = runtime.get('a2a'), messages = runtime.get('messages');
+  const topicAllowed = (id: string | undefined) => {
+    if (!id) return false;
+    const topic = topics.get(id);
+    return topic?.archivedAt === null && topic.deletedAt === null && a2a.worksIn(id, recipient);
+  };
+
+  const where = waitRequest(plan);
+  let originKind: 'absent' | 'missing' | 'private' | 'visible' = 'absent';
+  let originPlace: ReminderPlace | undefined;
+  if (where) {
+    const [chat, msgId] = where.split('/');
+    const originTopicId = chat?.startsWith('chat-') ? chat.slice(5) : undefined;
+    const stored = msgId ? messages.stored(msgId, { includeDeleted: true }) : undefined;
+    if (!stored || !originTopicId || stored.topicId !== originTopicId || stored.deletedAt !== undefined) {
+      originKind = 'missing';
+    } else {
+      const history = messages.forMember(recipient);
+      const visible = history.get(msgId!);
+      if (!visible || !topicAllowed(stored.topicId)) {
+        originKind = 'private';
+      } else {
+        const head = visible.thread ? history.get(visible.thread) : visible;
+        if (!head || head.topicId !== visible.topicId) {
+          originKind = 'private';
+        } else {
+          const scopes: Message['visibility'][] = [head.visibility, visible.visibility];
+          if (plan.at && plan.at !== visible.topicId) {
+            scopes.push(topicAudience(runtime, plan.at), topicAudience(runtime, visible.topicId));
+          }
+          const visibility = sharedVisibility(scopes);
+          originKind = 'visible';
+          originPlace = { topicId: visible.topicId, fromThread: head.id, ...(visibility ? { visibility } : {}) };
+        }
+      }
+    }
+  }
+
+  if (kind === 'wait') {
+    if (originKind === 'visible' && originPlace) {
+      return { place: originPlace, includeRequestLink: true, redactWaitWhy: false };
+    }
+    if (originKind === 'private') {
+      // Real message exists outside recipient's audience: never fall back to a wider floor; let caller escalate.
+      return { place: undefined, includeRequestLink: false, redactWaitWhy: true, privateOrigin: true };
+    }
+    // Absent or missing/404 waiting message: send a fresh targeted todo directly in plan.at (never depends on started.where).
+    if (topicAllowed(plan.at)) {
+      return { place: { topicId: plan.at! }, includeRequestLink: false, redactWaitWhy: false };
+    }
+    return { place: undefined, includeRequestLink: false, redactWaitWhy: false };
+  }
+
+  // Escalation to assignee or creator: prefer plan.at, optionally falling back to home topic for creator.
+  const redact = originKind === 'private';
+  const targetTopic = topicAllowed(plan.at) ? plan.at : (homeTopicId && topicAllowed(homeTopicId) ? homeTopicId : undefined);
+  if (!targetTopic) return { place: undefined, includeRequestLink: false, redactWaitWhy: redact, privateOrigin: redact };
+  return {
+    place: { topicId: targetTopic },
+    includeRequestLink: originKind === 'visible',
+    redactWaitWhy: redact,
+  };
+}
+
+/** Backwards-compatible wrapper used by blocked-handoff delivery place resolution. */
+export function reminderPlace(runtime: Ctx['runtime'], plan: Plan, recipient: string): ReminderPlace | undefined {
+  return resolveDeliveryPlace(runtime, plan, recipient, plan.waiting ? 'wait' : 'escalate').place;
+}
+
+export function planNudge(
+  runtime: Ctx['runtime'],
+  plan: Plan,
+  recipient: { id: string; handle: string },
+  why: string,
+  place: ReminderPlace,
+  includeRequestLink = true,
+): Reminder {
+  const i18n = runtime.get('i18n'), request = includeRequestLink ? waitRequest(plan) : undefined;
+  const text = i18n.render(ltext('plansAttention.nudge', { handle: recipient.handle, plan: '#' + address.item('plans', plan.id), why }));
+  const content = request ? text + '\n[' + i18n.render(ltext('plansAttention.request')) + '](#' + request + ')' : text;
+  return { ...place, targets: [recipient.id], content };
 }
 
 /** The handoff's floor, explicit plan references, and the time of an assignment without a handoff message. */
@@ -182,11 +297,7 @@ export function assignmentContext(plan: Plan, assignee: string | undefined, getM
   };
 }
 
-/**
- * The latest finished turn in the plan's work topic that counts as work on this plan, read through the viewer's
- * messages — what the viewer cannot see does not count. The board and the handoff point at the same progress. For a
- * plan not currently doing, the last started step's assignee stands in for the assignee.
- */
+/** The latest finished turn in the plan's work topic that counts as work on this plan. */
 export function latestWork(
   runtime: Ctx['runtime'],
   plan: Plan,
@@ -205,7 +316,7 @@ export function latestWork(
   for (const { memberId, turn } of summariesOf ? summariesOf(topicId) : a2a.turnSummaries(topicId)) {
     if (!matchesMember(memberId) || turn.endedAt === null) continue;
     if (turn.endedAt < since) {
-      if (assignee) break;   // A member has one turn at a time in this topic.
+      if (assignee) break;
       continue;
     }
     const reply = getMessage(turn.replyId);
@@ -213,7 +324,6 @@ export function latestWork(
     const read = reply.read;
     const independent = read.some((id) => id !== reminderId && related(id));
     if (reminderId && (reply.replyTo === reminderId || read.includes(reminderId)) && !independent && turn.status !== 'failed') continue;
-    // A failed flat answer has no settlement. Only its trigger identifies the failed reminder.
     const failedReminder = turn.status === 'failed' && reminderId && a2a.turns(topicId, { turnId: turn.id, summary: true })[0]?.trace?.delivered[0] === reminderId;
     if (!failedReminder && !related(turn.replyId) && !independent && !related(reply.replyTo) && !unanchored(turn.startedAt, memberId)) continue;
     if (turn.status === 'failed' && !history.get(turn.replyId)) continue;
@@ -222,19 +332,23 @@ export function latestWork(
   return undefined;
 }
 
-export type PlanProgressReader = ((plan: Plan) => Observation) & {
+export type PlanProgressReader = ((plan: Plan, homeTopicId?: string) => Observation) & {
   /** Release any open SQLite turn iterators created during this read. */
   close(): void;
 };
 
-/** One live read of the board. Reuse topic facts within this read, never store a derived condition in the book. */
+/** One live read of the board. Reuse topic facts within this read, never store derived signals in the book. */
 export function planProgress(
   ctx: Ctx,
   plans: readonly Plan[],
   attentionMs: number,
   now = Date.now(),
   viewer?: string,
-  opts?: { doneIds?: ReadonlySet<string> },
+  opts?: {
+    doneIds?: ReadonlySet<string>;
+    patrol?: PatrolStore;
+    openTarget?: (plan: Plan) => string;
+  },
 ): PlanProgressReader {
   const { runtime } = ctx;
   const viewerId = viewer ?? OWNER_ID;
@@ -244,12 +358,15 @@ export function planProgress(
   const health = ctx.when('memberHealth');
   const background = ctx.when('background');
   const i18n = runtime.get('i18n');
+  const patrol = opts?.patrol;
+  const openTarget = opts?.openTarget ?? ((plan: Plan) => address.item('plans', plan.id));
   const done = opts?.doneIds ?? new Set(plans.filter((plan) => plan.state === 'done').map((plan) => plan.id));
   const messages = new Map<string, Message | undefined>();
   const getMessage = (id: string) => {
     if (!messages.has(id)) messages.set(id, history.get(id, { includeDeleted: true }));
     return messages.get(id);
   };
+
   type TurnEntry = { memberId: string; turn: TurnSummary };
   const turnStreams = new Map<string, { iter: Iterator<TurnEntry>; items: TurnEntry[]; done: boolean }>();
   let streamsClosed = false;
@@ -265,7 +382,6 @@ export function planProgress(
     }
     turnStreams.clear();
   };
-  /** Lazy cached prefix over `a2a.turnSummaries(topicId)`: stops scanning SQLite once `latestWork` finds a match or passes `since`. */
   const summariesOf = (topicId: string): Iterable<TurnEntry> => ({
     *[Symbol.iterator]() {
       if (streamsClosed) {
@@ -297,9 +413,8 @@ export function planProgress(
       }
     },
   });
-  const startedAt = (plan: Plan) => plan.trail.findLast(({ what }) => what === 'started')?.at ?? plan.trail[0]!.at;
+
   const floors = new Map<string, { since: number; heads: MessageHead[] }>();
-  /** Per-topic cached message heads from the tightest required timestamp, reused across plans in this read. */
   const headsOf = (topicId: string, minSince: number, reader = viewerId) => {
     const key = topicId + '/' + reader;
     const cached = floors.get(key);
@@ -308,30 +423,7 @@ export function planProgress(
     floors.set(key, { since: minSince, heads });
     return heads;
   };
-  /**
-   * The assignee spoke last on the plan and handed it to someone: the members it names, else the author of what it answers.
-   * Anything a member says on the plan afterwards ends the wait; host and plugin notices do not.
-   * New work supersedes an earlier wait, and an in-place retry can update a reply with an older timestamp.
-   */
-  const awaited = (topicId: string, assignee: string, since: number,
-    { anchor, on, unanchored }: ReturnType<typeof assignmentContext>, work: { turn: TurnSummary; reply: Message } | undefined, reminderId?: string) => {
-    // Plugin members (restart, background jobs, reminders) post as members too; only people and agents answer.
-    const speaker = (id: string) => id === OWNER_ID || (members.get(id)?.kind ?? 'plugin') !== 'plugin';
-    const known = (id: string) => id !== assignee && speaker(id);
-    const minHeadAt = Math.max(since, work ? Math.min(work.turn.startedAt, work.reply.createdAt) : 0);
-    const last = headsOf(topicId, minHeadAt).findLast((head) => head.createdAt >= since
-      && (!work || head.createdAt >= work.turn.startedAt || head.id === work.turn.replyId)
-      && head.from.kind === 'member' && speaker(head.from.id)
-      && head.status !== 'failed' && head.status !== 'canceled'
-      && (!reminderId || head.replyTo !== reminderId || head.to.some(known))
-      && (on(head) || (reminderId !== undefined && head.replyTo === reminderId) || unanchored(head.createdAt, head.from.id)));
-    if (!last || last.id === anchor || last.from.id !== assignee || !last.content.trim()) return undefined;
-    const named = last.to.find(known);
-    // A plain reply to the assignment records progress. An addressed reply can still pass the work on.
-    const answered = !named && last.replyTo && last.replyTo !== anchor ? getMessage(last.replyTo) : undefined;
-    const memberId = named ?? (answered?.from.kind === 'member' && known(answered.from.id) ? answered.from.id : undefined);
-    return memberId ? { memberId, since: last.createdAt, named: !!named, messageId: last.id } : undefined;
-  };
+
   const readTopic = (id: string) => ({
     live: a2a.live(id), unread: a2a.unread(id), jobs: background?.running(id) ?? [],
     retries: a2a.queuedRetries(id, viewerId),
@@ -342,128 +434,309 @@ export function planProgress(
     if (!facts) topicFacts.set(topicId, facts = readTopic(topicId));
     return facts;
   };
+  const nameOf = (id: string) => id === OWNER_ID ? (members.get(OWNER_ID)?.name ?? '机主') : (members.get(id)?.name ?? id);
 
-  const evaluate = (plan: Plan): Observation => {
+  const makeNotice = (plan: Plan, text: LText): OwnerNoticeSpec => ({
+    key: planNoticeKey(plan.id),
+    text: i18n.render(text),
+    i18n: text,
+    open: openTarget(plan),
+  });
+
+  const evaluate = (plan: Plan, homeTopicId?: string): Observation => {
     const assignee = assigneeOf(plan);
     const handler = plan.state === 'doing' ? (plan.waiting?.on ?? assignee) : undefined;
     const signals: PlanSignals = { ...(assignee ? { assignee } : {}), ...(handler ? { handler } : {}) };
     if (plan.at && topicArchived(topics.get(plan.at))) return { signals };
+
     if (plan.state === 'later') {
       const readiness = laterReadiness(plan, done, now);
       signals.laterBucket = readiness.bucket;
       if (readiness.ready) signals.ready = true;
       if (readiness.due) signals.due = true;
       if (readiness.nextAt !== undefined) return { signals, nextAt: readiness.nextAt };
-      return readiness.due ? { signals, alert: 'due' } : { signals };
+      if (readiness.due) {
+        return { signals, ownerNotice: makeNotice(plan, ltext('plansAttention.dueNotice', { title: plan.title })) };
+      }
+      return { signals };
     }
     if (plan.state !== 'doing') return { signals };
 
-    const blocked = (reason: 'unavailable' | 'failure', detail?: string): Observation => ({
-      signals: { ...signals, activity: { kind: 'blocked', reason, ...(detail ? { detail } : {}) } },
-      alert: 'blocked',
-    });
+    const blocked = (reason: 'unavailable' | 'failure', detail?: string, withNotice = true): Observation => {
+      const nextSignals: PlanSignals = { ...signals, activity: { kind: 'blocked', reason, ...(detail ? { detail } : {}) } };
+      return {
+        signals: nextSignals,
+        ...(withNotice ? {
+          ownerNotice: makeNotice(plan, ltext('plansAttention.blockedNotice', {
+            title: plan.title,
+            detail: detail ?? (reason === 'unavailable' ? '承接主题不可用' : '相关回合失败'),
+          })),
+        } : {}),
+      };
+    };
+
     const topic = plan.at ? topics.get(plan.at) : undefined;
     if (!topic || topic.deletedAt !== null) return blocked('unavailable');
     if (!a2a.worksIn(topic.id, viewerId)) return { signals };
+
     const assignment = assignmentContext(plan, assignee, getMessage);
-    const { since, anchor, floor, on, unanchored, related } = assignment;
-    const continued = plan.trail.findLast(({ what }) => what === 'continued')?.at ?? 0;
-    const resumed = Math.max(continued, plan.trail.findLast(({ what }) => what === 'resumed')?.at ?? 0);
+    const { since, anchor, related, unanchored } = assignment;
     const reminderId = assignmentMessageId(plan, plan.reminder ?? undefined);
-    const reminderAttempt = plan.reminder !== undefined && plan.trail.findLast(({ what }) => what === 'reminded');
-    const notify = (on: string | undefined, alert: 'waiting' | 'stalled', why: string, since: number, workSince?: number, workedAt?: number): Pick<Observation, 'alert' | 'reminder' | 'nextAt'> => {
-      const recipient = on ? members.get(on) : undefined;
-      if (!on || on === OWNER_ID || !recipient?.enabled || !members.acceptsDelivery(on)) return { alert };
-      const place = reminderPlace(runtime, plan, on);
-      if (!place) return { alert };
-      const sinceFailure = health?.status(on, viewerId).since;
-      if (sinceFailure !== undefined && (workedAt === undefined || sinceFailure > workedAt)) return { alert };
-      const escalateAt = since + day;
-      const ownerReminder = escalateAt <= now ? { alert } : { nextAt: escalateAt };
-      if (reminderAttempt && (workSince === undefined || workSince <= reminderAttempt.at)) {
-        return plan.reminder === null ? { alert } : ownerReminder;
-      }
-      return {
-        ...ownerReminder,
-        reminder: planNudge(runtime, plan, recipient, why, place),
-      };
-    };
     const facts = factsFor(topic.id);
     const advancing = (reason: 'turn' | 'background' | 'unread' | 'retry'): Observation => ({
       signals: { ...signals, activity: { kind: 'advancing', reason } },
     });
     const readsPlan = (turn: ReturnType<typeof a2a.live>[number], inScope = related) =>
       inScope(turn.messageId) || inScope(turn.thread) || inScope(turn.replyTo) || turn.delivered.some(inScope);
+
+    const createdBy = plan.trail[0]?.by;
+
+    /**
+     * Walk the unified 4-tier escalation chain (`handler -> assignee -> createdBy -> owner inbox`)
+     * starting strictly after `curLevel`, skipping duplicates and unavailable/undeliverable agents.
+     */
+    const resolveEscalation = (
+      roundKey: string,
+      curLevel: EscalationLevel,
+      displaySince: number,
+      waitWhy: string,
+      workedAt?: number,
+      skipMemberHealthOwner = false,
+    ): Pick<Observation, 'escalate' | 'ownerNotice' | 'nextAt'> => {
+      const elapsed = formatElapsed(Math.max(0, now - displaySince));
+      const handlerName = handler ? nameOf(handler) : '未指定成员';
+      const ownerNoticeSpec = (): OwnerNoticeSpec => {
+        if (plan.waiting?.on === OWNER_ID) {
+          return makeNotice(plan, ltext('plansAttention.ownerWaitNotice', {
+            title: plan.title, elapsed, why: plan.waiting.why,
+          }));
+        }
+        return makeNotice(plan, ltext('plansAttention.escalatedNotice', {
+          title: plan.title, elapsed, who: handlerName, why: waitWhy,
+        }));
+      };
+      if (curLevel >= 4) {
+        return skipMemberHealthOwner ? {} : { ownerNotice: ownerNoticeSpec() };
+      }
+      if (handler === OWNER_ID) {
+        return {
+          escalate: { level: 4, target: OWNER_ID, role: 'owner', roundKey },
+          ownerNotice: ownerNoticeSpec(),
+        };
+      }
+
+      const ladder: { level: EscalationLevel; target: string; role: EscalationAction['role'] }[] = [];
+      const seen = new Set<string>();
+      const pushTier = (level: EscalationLevel, target: string | undefined, role: EscalationAction['role']) => {
+        if (!target || seen.has(target)) return;
+        seen.add(target);
+        ladder.push({ level, target, role });
+      };
+      if (handler && handler !== OWNER_ID) pushTier(1, handler, 'handler');
+      if (assignee && assignee !== OWNER_ID) pushTier(2, assignee, 'assignee');
+      if (createdBy && createdBy !== OWNER_ID) pushTier(3, createdBy, 'creator');
+      ladder.push({ level: 4, target: OWNER_ID, role: 'owner' });
+
+      const skipped: string[] = [];
+      for (const tier of ladder) {
+        if (tier.level <= curLevel) continue;
+        if (tier.level === 4) {
+          if (skipMemberHealthOwner) return {};
+          return {
+            escalate: { level: 4, target: OWNER_ID, role: 'owner', roundKey },
+            ownerNotice: ownerNoticeSpec(),
+          };
+        }
+        const member = members.get(tier.target);
+        if (!member || !member.enabled || !members.acceptsDelivery(tier.target)) {
+          skipped.push(`${nameOf(tier.target)} 不可用`);
+          continue;
+        }
+        const sinceFailure = health?.status(tier.target, viewerId).since;
+        if (sinceFailure !== undefined && (workedAt === undefined || sinceFailure > workedAt)) {
+          skipped.push(`${member.name} 账号/服务商异常`);
+          continue;
+        }
+        const delivery = resolveDeliveryPlace(
+          runtime,
+          plan,
+          tier.target,
+          tier.level === 1 && plan.waiting ? 'wait' : 'escalate',
+          tier.role === 'creator' ? homeTopicId : undefined,
+        );
+        if (!delivery.place) {
+          skipped.push(`${member.name} 无法安全投递`);
+          continue;
+        }
+        const safeWhy = delivery.redactWaitWhy ? '存在受限可见的等待交办' : waitWhy;
+        let reminder: Reminder;
+        if (tier.level === 1) {
+          reminder = planNudge(runtime, plan, member, safeWhy, delivery.place, delivery.includeRequestLink);
+        } else {
+          const skipNote = skipped.length ? `，${skipped.join('、')}` : '';
+          const key = tier.role === 'assignee' ? 'plansAttention.escalateAssignee' : 'plansAttention.escalateCreator';
+          const text = i18n.render(ltext(key, {
+            handle: member.handle,
+            plan: '#' + address.item('plans', plan.id),
+            who: handlerName,
+            elapsed,
+            skip: skipNote,
+            why: safeWhy,
+          }));
+          const req = delivery.includeRequestLink ? waitRequest(plan) : undefined;
+          const content = req ? `${text}\n[${i18n.render(ltext('plansAttention.request'))}](#${req})` : text;
+          reminder = { ...delivery.place, targets: [member.id], content };
+        }
+        return {
+          escalate: {
+            level: tier.level,
+            target: tier.target,
+            role: tier.role,
+            roundKey,
+            isWaitNudge: tier.level === 1 && !!plan.waiting,
+            reminder,
+          },
+          nextAt: now + attentionMs,
+        };
+      }
+      return skipMemberHealthOwner ? {} : { ownerNotice: ownerNoticeSpec() };
+    };
+
+    // ── Branch 1: Explicit declared waiting ────────────────────────────────
     if (plan.waiting) {
       const waiting = plan.waiting;
+      const waitSeq = waiting.seq ?? 1;
+      const roundKey = `wait:${waitSeq}`;
+      const patrolEntry = patrol?.get(plan.id);
+      const sameRound = patrolEntry?.roundKey === roundKey;
+      const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
+      const curLastAt = sameRound ? patrolEntry.lastAt : (waiting.until ?? waiting.since);
+      const baselineAt = sameRound ? patrolEntry.baselineAt : undefined;
+      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: curLastAt };
+
+      // 1a. Explicit direct reply to THIS plan's own reminder message for THIS handoff seq.
+      // Plain messages in the topic NEVER clear waiting (prevents releasing sibling plans in the same topic).
+      const receipt = plan.reminder?.split('/')[1];
+      const reminderMatchesSeq = !!plan.reminder && (plan.reminderSeq === undefined || plan.reminderSeq === waitSeq);
+      if (receipt && reminderMatchesSeq) {
+        const reader = viewer ?? waiting.on;
+        const sent = runtime.get('messages').forMember(reader).get(receipt);
+        if (sent && sent.seq !== null && sent.to.includes(waiting.on) && a2a.worksIn(sent.topicId, reader)) {
+          const settled = (id: string) => !!runtime.get('messages').forMember(reader).get(id)?.read.includes(sent.id);
+          const answer = headsOf(sent.topicId, sent.createdAt, reader).find((head) => head.seq !== null
+            && head.seq > sent.seq!
+            && head.from.kind === 'member' && head.from.id === waiting.on
+            && head.status !== 'failed' && head.status !== 'canceled'
+            && head.content.trim()
+            && (head.replyTo === sent.id || head.thread === sent.id || settled(head.id)));
+          if (answer) return { signals, answered: { ...answer, topicId: sent.topicId }, roundKey };
+        }
+      }
+
+      // 1b. Check if the waited person is actively running a turn or job on this handoff -> pauses clock only.
       const request = waitRequest(plan);
       const askedId = request?.split('/')[1];
-      const reader = viewer ?? waiting.on;
-      const place = reminderPlace(runtime, plan, reader);
       const askedTopic = requestTopic(request) ?? topic.id;
-      const receipt = plan.reminder?.split('/')[1];
-      const settled = (id: string, source: string | undefined) =>
-        !!source && runtime.get('messages').forMember(reader).get(id)?.read.includes(source);
-      const inReminder = (message: Pick<MessageHead, 'replyTo' | 'thread'>) =>
-        receipt !== undefined && (message.replyTo === receipt || message.thread === receipt)
-        || askedId !== undefined && (message.replyTo === askedId || message.thread === place?.fromThread);
-      // Sequences belong to a topic. A declaration made elsewhere keeps that topic's watermark as well.
-      const answers = (head: MessageHead) => head.from.kind === 'member' && head.from.id === waiting.on
-        && head.status !== 'failed' && head.status !== 'canceled' && head.content.trim();
-      const waitSince = Math.max(startedAt(plan), waiting.since - 5_000);
-      const answered = place && headsOf(askedTopic, waitSince, reader).find((head) => head.seq !== null
-        && head.createdAt > waiting.since && answers(head)
-        && (inReminder(head) || settled(head.id, receipt) || settled(head.id, askedId) || !askedId && (floor ? head.thread === floor : on(head))));
-      if (answered) return { signals, answered: { ...answered, topicId: askedTopic } };
-      // A refused cross-topic tool send can have its addressed receipt in a different destination floor.
-      const sent = place && receipt ? runtime.get('messages').forMember(reader).get(receipt) : undefined;
-      if (sent && sent.seq !== null && sent.to.includes(waiting.on) && a2a.worksIn(sent.topicId, reader)
-        && (sent.topicId !== askedTopic || sent.thread !== place?.fromThread)) {
-        const answer = headsOf(sent.topicId, sent.createdAt, reader).find((head) => head.seq !== null && head.seq > sent.seq! && answers(head)
-          && (head.replyTo === sent.id || head.thread === sent.id || settled(head.id, sent.id) || !!sent.thread && head.thread === sent.thread && planRefs(head.content).includes(plan.id)));
-        if (answer) return { signals, answered: { ...answer, topicId: sent.topicId } };
-      }
+      const remTopic = requestTopic(plan.reminder ?? undefined);
+      const reader = viewer ?? waiting.on;
+      const deliveryInfo = resolveDeliveryPlace(runtime, plan, reader, 'wait');
       const reviewing = (id?: string | null) => {
-        if (!askedId && related(id) || (id && (id === receipt || id === askedId || id === place?.fromThread))) return true;
-        const message = id && (receipt || askedId) ? runtime.get('messages').forMember(reader).get(id) : undefined;
-        return !!message && inReminder(message);
+        if (!id) return false;
+        if (id === receipt || id === askedId || id === deliveryInfo.place?.fromThread) return true;
+        if (!askedId && related(id)) return true;
+        const msg = (receipt || askedId) ? runtime.get('messages').forMember(reader).get(id) : undefined;
+        return !!msg && (
+          (receipt !== undefined && (msg.replyTo === receipt || msg.thread === receipt))
+          || (askedId !== undefined && (msg.replyTo === askedId || (deliveryInfo.place?.fromThread !== undefined && msg.thread === deliveryInfo.place.fromThread)))
+        );
       };
-      if (place && factsFor(askedTopic).live.some((turn) => turn.memberId === waiting.on && readsPlan(turn, reviewing))) return advancing('turn');
-      const start = Math.max(waiting.since, resumed);
+      const checkTopics = new Set([askedTopic, topic.id, ...(remTopic ? [remTopic] : [])]);
+      for (const tid of checkTopics) {
+        if (factsFor(tid).live.some((turn) => turn.memberId === waiting.on && readsPlan(turn, reviewing))) {
+          return advancing('turn');
+        }
+        if (factsFor(tid).jobs.some((job) => job.memberId === waiting.on && job.startedAt >= waiting.since && reviewing(job.thread))) {
+          return advancing('background');
+        }
+      }
+
+      // 1c. Scheduled wait (`until`): stay quiet until `until` arrives.
       if (waiting.until !== undefined) {
         if (waiting.until > now) {
-          return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until };
+          return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: waiting.until, roundKey };
         }
         if (waiting.on === OWNER_ID) {
-          return { signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } }, alert: 'waiting' };
-        }
-        const escalateAt = waiting.until + day;
-        const ownerReminder = escalateAt <= now ? { alert: 'waiting' as const } : { nextAt: escalateAt };
-        if (reminderAttempt && reminderAttempt.at >= waiting.until) {
           return {
             signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-            ...(plan.reminder === null ? { alert: 'waiting' as const } : ownerReminder),
+            roundKey,
+            ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
+          };
+        }
+        if (curLevel === 0) {
+          return {
+            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
+            waitDue: true,
+            roundKey,
+          };
+        }
+        const nextEscalationAt = curLastAt + attentionMs;
+        if (nextEscalationAt > now) {
+          return {
+            signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
+            nextAt: nextEscalationAt,
+            roundKey,
           };
         }
         return {
           signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-          ...ownerReminder,
-          waitDue: true,
+          roundKey,
+          ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
         };
       }
-      const deadline = start + attentionMs;
-      if (deadline > now) return { signals: { ...signals, activity: { kind: 'waiting', reason: 'declared' } }, nextAt: deadline };
+
+      // 1d. Standard wait clock with unified `attentionMs` cadence.
+      const clockBase = curLevel === 0 ? Math.max(waiting.since, baselineAt ?? 0) : curLastAt;
+      const deadline = clockBase + attentionMs;
+      if (deadline > now) {
+        return {
+          signals: { ...signals, activity: { kind: curLevel >= 2 ? 'stalled' : 'waiting', reason: 'declared' } },
+          nextAt: deadline,
+          roundKey,
+        };
+      }
       return {
         signals: { ...signals, activity: { kind: 'stalled', reason: 'declared' } },
-        ...notify(waiting.on, 'waiting', waiting.why, start),
+        roundKey,
+        ...resolveEscalation(roundKey, curLevel, waiting.since, waiting.why),
       };
     }
+
+    // ── Branch 2: Assignee working directly (no declared waiting) ──────────
     if (assignee && !members.get(assignee)?.enabled) {
-      return blocked('unavailable', i18n.render(ltext('host.err.memberUnavailable')));
+      const detail = i18n.render(ltext('host.err.memberUnavailable'));
+      const roundKey = `work:${since}:unavail`;
+      const patrolEntry = patrol?.get(plan.id);
+      const curLevel: EscalationLevel = patrolEntry?.roundKey === roundKey ? patrolEntry.level : 0;
+      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: patrolEntry!.lastAt };
+      return {
+        signals: { ...signals, activity: { kind: 'blocked', reason: 'unavailable', detail } },
+        roundKey,
+        ...resolveEscalation(roundKey, curLevel, since, detail),
+      };
     }
     if (assignee && !a2a.worksIn(topic.id, assignee)) {
-      return blocked('unavailable', i18n.render(ltext('host.err.memberNotInTopic')));
+      const detail = i18n.render(ltext('host.err.memberNotInTopic'));
+      const roundKey = `work:${since}:notin`;
+      const patrolEntry = patrol?.get(plan.id);
+      const curLevel: EscalationLevel = patrolEntry?.roundKey === roundKey ? patrolEntry.level : 0;
+      if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: patrolEntry!.lastAt };
+      return {
+        signals: { ...signals, activity: { kind: 'blocked', reason: 'unavailable', detail } },
+        roundKey,
+        ...resolveEscalation(roundKey, curLevel, since, detail),
+      };
     }
+
     const matchesMember = (memberId: string) => !assignee || assignee === memberId;
     if (facts.live.some((turn) => matchesMember(turn.memberId) && (
       readsPlan(turn) || unanchored(turn.startedAt, turn.memberId)
@@ -478,9 +751,10 @@ export function planProgress(
       return related(messageId) || unanchored(at, memberId) ? Math.max(latest, at) : latest;
     }, 0);
     const pending = (from: number): Observation | undefined => {
-      const nextAt = Math.max(since, resumed, signals.lastWorkAt ?? 0, from) + attentionMs;
+      const nextAt = Math.max(since, signals.lastWorkAt ?? 0, from) + attentionMs;
       return from && nextAt > now ? { ...advancing('unread'), nextAt } : undefined;
     };
+
     let silent = false, worked: { memberId: string; turn: TurnSummary; reply: Message } | undefined;
     const found = latestWork(runtime, plan, viewerId, summariesOf);
     if (found) {
@@ -495,8 +769,25 @@ export function planProgress(
         if (facts.retries.some((retry) => retry.turnId === turn.id)) return { ...advancing('retry'), failedTurn: true };
         const issue = health?.status(found.memberId, viewerId).failures.find((one) => one.topicId === topic.id && one.replyId === turn.replyId && one.turnId === turn.id);
         if (issue) {
-          const { signals: state } = blocked('failure', issue.reason ?? undefined);
-          return { signals: state, failedTurn: true };
+          // Member-health owns the immediate account-fix card; only escalate for reassignment after attentionMs.
+          const roundKey = `work:${since}:${endedAt}`;
+          const patrolEntry = patrol?.get(plan.id);
+          const sameRound = patrolEntry?.roundKey === roundKey;
+          const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
+          const clockBase = curLevel === 0 ? Math.max(issue.failedAt, sameRound ? (patrolEntry?.baselineAt ?? 0) : 0) : patrolEntry!.lastAt;
+          const nextAt = clockBase + attentionMs;
+          const stateSignals: PlanSignals = {
+            ...signals,
+            activity: { kind: 'blocked', reason: 'failure', ...(issue.reason ? { detail: issue.reason } : {}) },
+            ...(curLevel > 0 ? { escalation: { level: curLevel, lastAt: patrolEntry!.lastAt } } : {}),
+          };
+          if (nextAt > now) return { signals: stateSignals, nextAt, roundKey, failedTurn: true };
+          return {
+            signals: stateSignals,
+            roundKey,
+            failedTurn: true,
+            ...resolveEscalation(roundKey, curLevel, issue.failedAt, issue.reason ?? '成员账号或服务商异常', endedAt),
+          };
         }
         const queued = unreadAt > endedAt ? pending(unreadAt) : undefined;
         if (queued) return { ...queued, failedTurn: true };
@@ -504,43 +795,62 @@ export function planProgress(
       }
       silent = !!anchor && found.turn.status === 'completed' && !hasContent(found.reply) && found.reply.read.includes(anchor);
     }
-    const last = Math.max(since, resumed, signals.lastWorkAt ?? 0);
-    const waiting = assignee ? awaited(topic.id, assignee, Math.max(since, continued), assignment, worked, reminderId) : undefined;
-    // The turn in which a member marked its own plan as started does not count as beginning it, unless it handed the plan to someone by name.
+
+    const last = Math.max(since, signals.lastWorkAt ?? 0);
     const registrar = plan.trail.findLast(({ what }) => what === 'started')?.by;
-    const unstarted = (!worked || worked.turn.startedAt < since && worked.memberId === registrar) && !waiting?.named;
-    const inferred = !unstarted && waiting;
-    const memberIssue = !inferred && assignee ? health?.status(assignee, viewerId).failures[0] : undefined;
+    const unstarted = !worked || (worked.turn.startedAt < since && worked.memberId === registrar);
+    const memberIssue = assignee ? health?.status(assignee, viewerId).failures[0] : undefined;
     const blockedByMember = memberIssue && (!worked || worked.turn.endedAt === null || worked.turn.endedAt < memberIssue.failedAt)
       ? memberIssue : undefined;
     const queued = !blockedByMember || unreadAt > blockedByMember.failedAt ? pending(unreadAt) : undefined;
     if (queued) return queued;
     if (blockedByMember) {
-      const { signals: state } = blocked('failure', blockedByMember.reason ?? undefined);
-      return { signals: state };
+      const roundKey = `work:${since}:${signals.lastWorkAt ?? 0}`;
+      const patrolEntry = patrol?.get(plan.id);
+      const sameRound = patrolEntry?.roundKey === roundKey;
+      const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
+      const clockBase = curLevel === 0 ? Math.max(blockedByMember.failedAt, sameRound ? (patrolEntry?.baselineAt ?? 0) : 0) : patrolEntry!.lastAt;
+      const nextAt = clockBase + attentionMs;
+      const stateSignals: PlanSignals = {
+        ...signals,
+        activity: { kind: 'blocked', reason: 'failure', ...(blockedByMember.reason ? { detail: blockedByMember.reason } : {}) },
+        ...(curLevel > 0 ? { escalation: { level: curLevel, lastAt: patrolEntry!.lastAt } } : {}),
+      };
+      if (nextAt > now) return { signals: stateSignals, nextAt, roundKey };
+      return {
+        signals: stateSignals,
+        roundKey,
+        ...resolveEscalation(roundKey, curLevel, blockedByMember.failedAt, blockedByMember.reason ?? '成员账号或服务商异常', worked?.turn.endedAt ?? undefined),
+      };
     }
-    if (inferred) {
-      const { memberId, messageId } = inferred;
-      if (facts.live.some((turn) => turn.memberId === memberId && (readsPlan(turn) || turn.replyTo === messageId || turn.delivered.includes(messageId)))) return advancing('turn');
-      if (facts.unread.some((item) => item.memberId === memberId && (related(item.messageId) || item.messageId === messageId))) {
-        const queued = pending(inferred.since);
-        if (queued) return queued;
-      }
-      signals.waitingOn = memberId;
-    }
-    const nextAt = Math.max(last, unreadAt, inferred ? inferred.since : 0) + attentionMs;
+
+    const roundKey = `work:${since}:${signals.lastWorkAt ?? 0}`;
+    const patrolEntry = patrol?.get(plan.id);
+    const sameRound = patrolEntry?.roundKey === roundKey;
+    const curLevel: EscalationLevel = sameRound ? patrolEntry.level : 0;
+    const curLastAt = sameRound ? patrolEntry.lastAt : last;
+    const baselineAt = sameRound ? patrolEntry.baselineAt : undefined;
+    if (curLevel > 0) signals.escalation = { level: curLevel, lastAt: curLastAt };
+
+    const roundStart = Math.max(last, unreadAt);
+    const clockBase = curLevel === 0 ? Math.max(roundStart, baselineAt ?? 0) : curLastAt;
+    const nextAt = clockBase + attentionMs;
     signals.lastWorkAt = last;
     if (nextAt <= now) {
-      const reason = unstarted ? 'unstarted' : inferred ? 'reply' : 'idle';
-      const why = i18n.render(ljoin([ltext('plansAttention.idleNudge'), ...(inferred ? [ltext('plansAttention.inferred', {
-        name: members.get(inferred.memberId)?.name ?? inferred.memberId,
-      })] : [])], '\n'));
-      return { signals: { ...signals, activity: { kind: 'stalled', reason } },
-        ...notify(assignee, 'stalled', why, nextAt, last, worked?.turn.endedAt ?? undefined) };
+      const reason = unstarted ? 'unstarted' : 'idle';
+      const why = i18n.render(ltext('plansAttention.idleNudge'));
+      return {
+        signals: { ...signals, activity: { kind: 'stalled', reason } },
+        roundKey,
+        ...resolveEscalation(roundKey, curLevel, roundStart, why, worked?.turn.endedAt ?? undefined),
+      };
     }
-    if (inferred) signals.activity = { kind: 'waiting', reason: 'reply' };
-    else if (!unstarted && silent && resumed <= since) signals.activity = { kind: 'stalled', reason: 'silent' };
-    return { signals, nextAt };
+    if (curLevel > 0) {
+      signals.activity = { kind: 'stalled', reason: unstarted ? 'unstarted' : 'idle' };
+    } else if (!unstarted && silent) {
+      signals.activity = { kind: 'stalled', reason: 'silent' };
+    }
+    return { signals, nextAt, roundKey };
   };
   return Object.assign(evaluate, { close: closeStreams });
 }
@@ -561,18 +871,28 @@ export interface ProgressTracker {
   initialized(): boolean;
 }
 
-/** The inbox receives only this plugin's keyed summary. Time wakes the same projection as an incoming change. */
-export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks, link: (plan: Plan) => string,
-  attentionMs: number, update: {
-    remind(home: Topic, plan: Plan, reminder: Reminder): void;
+/**
+ * Watches open plans, drives the unified 4-tier escalation chain, and maintains per-plan
+ * owner inbox notices (`plans.item:<id>`) that auto-withdraw when resolved.
+ */
+export function watchPlanProgress(
+  ctx: Ctx,
+  sender: Sender,
+  books: ProgressBooks,
+  patrol: PatrolStore,
+  openTarget: (home: Topic, plan: Plan) => string,
+  attentionMs: number,
+  update: {
+    escalate(home: Topic, plan: Plan, action: EscalationAction): void;
     answered(home: Topic, plan: Plan, reply: PlanAnswer): void;
     /** A declared wait whose expected recovery time has arrived. */
     waitDue?(home: Topic, plan: Plan): void;
     /** An acceptance card or a returned delivery already has its own recipient. */
     hasSeparateNotice?(plan: Plan): boolean;
-    /** Plans whose turn has come: noted, not held, with an arrangement, and ready or due. */
+    /** Plans whose turn has come: noted, with an arrangement, and ready/due. */
     ready?(plans: { topic: Topic; plan: Plan; rule: 'ready' | 'due' }[]): void;
-  }): ProgressTracker {
+  },
+): ProgressTracker {
   const notices = ctx.get('notices'), push = ctx.get('push'), i18n = ctx.get('i18n');
   const members = ctx.get('members'), topics = ctx.get('topics'), a2a = ctx.get('a2a');
   ctx.effect(i18n.register('plansAttention', noticePacks));
@@ -583,7 +903,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
   const topicChannelSig = new Map<string, string>();
   let clock: NodeJS.Timeout | undefined;
   let pendingImmediate: NodeJS.Immediate | undefined;
-  let lastSignals: string | undefined, lastNotice: string | undefined;
+  let lastSignals: string | undefined;
   let lastDoneVersion = -1;
   let dirtyAll = true;
   const dirtyTopics = new Set<string>();
@@ -606,12 +926,12 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     }
     memberSigsSeeded = true;
   };
-  const markMemberPlans = (memberId: string, includeInferred = true) => {
+  const markMemberPlans = (memberId: string) => {
     let hit = false;
     for (const [planId, { plan, obs }] of observations) {
       if (plan.state !== 'doing') continue;
       if (obs.signals.assignee === memberId || plan.waiting?.on === memberId
-        || (includeInferred && obs.signals.waitingOn === memberId) || !obs.signals.assignee) {
+        || plan.trail[0]?.by === memberId || !obs.signals.assignee) {
         dirtyPlans.add(planId);
         hit = true;
       }
@@ -636,6 +956,31 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     return ids;
   };
 
+  function syncPerPlanNotices(items: { topic: Topic; plan: Plan; ownerNotice?: OwnerNoticeSpec }[]) {
+    // Clean up legacy aggregate notice if still sitting in notices.json.
+    if (notices.list().some((n) => n.key === LEGACY_NOTICE_KEY)) {
+      notices.removeKey(LEGACY_NOTICE_KEY);
+    }
+    const desired = new Map<string, OwnerNoticeSpec>();
+    for (const { plan, ownerNotice } of items) {
+      if (!ownerNotice || update.hasSeparateNotice?.(plan)) continue;
+      desired.set(ownerNotice.key, ownerNotice);
+    }
+    const existing = new Map(
+      notices.list()
+        .filter((n) => n.key?.startsWith(PLAN_NOTICE_PREFIX))
+        .map((n) => [n.key!, n]),
+    );
+    for (const key of existing.keys()) {
+      if (!desired.has(key)) notices.removeKey(key);
+    }
+    for (const [key, spec] of desired) {
+      const prev = existing.get(key);
+      if (prev && prev.open === spec.open && JSON.stringify(prev.i18n) === JSON.stringify(spec.i18n)) continue;
+      notices.add({ key, from: sender, text: spec.text, i18n: spec.i18n, open: spec.open });
+    }
+  }
+
   function refresh(now = Date.now()) {
     const evalAll = dirtyAll || !hasInitialized;
     const topicsChanged = new Set(dirtyTopics);
@@ -651,7 +996,9 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     const active = books.openEntries().filter(({ topic, plan }) => !planArchived(topics, topic, plan))
       .sort((a, b) => a.plan.id.localeCompare(b.plan.id));
     const activeIds = new Set(active.map(({ plan }) => plan.id));
+    const doingIds = new Set(active.filter(({ plan }) => plan.state === 'doing').map(({ plan }) => plan.id));
     for (const id of observations.keys()) if (!activeIds.has(id)) observations.delete(id);
+    patrol.prune(doingIds);
 
     const nextWorkTopics = new Set<string>();
     for (const { plan } of active) {
@@ -684,9 +1031,17 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
     });
 
     if (toEval.length) {
-      const read = planProgress(ctx, toEval.map(({ plan }) => plan), attentionMs, now, undefined, { doneIds: books.doneIds() });
+      const homeById = new Map(toEval.map(({ topic, plan }) => [plan.id, topic]));
+      const read = planProgress(ctx, toEval.map(({ plan }) => plan), attentionMs, now, undefined, {
+        doneIds: books.doneIds(),
+        patrol,
+        openTarget: (plan) => {
+          const home = homeById.get(plan.id);
+          return home ? openTarget(home, plan) : address.item('plans', plan.id);
+        },
+      });
       try {
-        for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan) });
+        for (const { topic, plan } of toEval) observations.set(plan.id, { topic, plan, obs: read(plan, topic.id) });
       } finally {
         read.close();
       }
@@ -709,27 +1064,15 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
       && !dispatchTargetArchived(topics, topic, plan.dispatch) && signals.laterBucket === 'ready'
       ? [{ topic, plan, rule: signals.ready ? 'ready' as const : 'due' as const }] : []);
     if (ready.length) update.ready?.(ready);
-    const attention = items.filter(({ plan, alert }) => alert !== undefined && !update.hasSeparateNotice?.(plan)
-      && (!plan.waiting || reminderPlace(ctx.runtime, plan, OWNER_ID)));
-    const text = ljoin([ltext('plansAttention.title', { count: attention.length }),
-      ljoin(attention.map(({ plan, alert }) => ljoin(['- ', link(plan), ' · ', alert === 'waiting' && plan.waiting
-        ? ltext(plan.waiting.on === OWNER_ID ? 'plansAttention.ownerWait' : 'plansAttention.waiting',
-          { name: members.get(plan.waiting.on)?.name ?? plan.waiting.on, why: plan.waiting.why })
-        : ltext('plansAttention.' + alert)])), '\n'),
-    ], '\n\n');
-    const signature = attention.length ? JSON.stringify(text) : '';
-    if (signature !== lastNotice) {
-      lastNotice = signature;
-      if (!attention.length) notices.removeKey(noticeKey);
-      else if (JSON.stringify(notices.list().find(({ key }) => key === noticeKey)?.i18n) !== signature) {
-        notices.add({ key: noticeKey, from: sender, text: i18n.render(text), i18n: text, open: address.item('plans', 'attention') });
-      }
-    }
-    for (const { topic, plan, reminder, answered, waitDue } of items) {
+
+    syncPerPlanNotices(items);
+
+    for (const { topic, plan, escalate, answered, waitDue } of items) {
       if (answered) update.answered(topic, plan, answered);
       else if (waitDue) update.waitDue?.(topic, plan);
-      else if (reminder) update.remind(topic, plan, reminder);
+      else if (escalate) update.escalate(topic, plan, escalate);
     }
+
     clearTimeout(clock);
     const next = items.reduce((at, item) => Math.min(at, item.nextAt ?? Infinity), Infinity);
     if (Number.isFinite(next)) {
@@ -749,8 +1092,6 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
   function schedule() {
     if (stopped || pending || !ctx.runtime.ready) return;
     pending = true;
-    // Defer to the next check phase instead of the microtask queue so synchronous senders (e.g. channel.send)
-    // finish their HTTP response before progress recalculation runs; plans.list/get still call flush() on demand.
     pendingImmediate = setImmediate(() => {
       pendingImmediate = undefined;
       pending = false;
@@ -820,7 +1161,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
         }
         continue;
       }
-      if (markMemberPlans(id, true)) shouldSchedule = true;
+      if (markMemberPlans(id)) shouldSchedule = true;
     }
     if (shouldSchedule) schedule();
   });
@@ -848,7 +1189,7 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
       markAll();
       return;
     }
-    if (markMemberPlans(event.memberId, false)) schedule();
+    if (markMemberPlans(event.memberId)) schedule();
   });
   ctx.on('channel.updated', ({ topicId }) => {
     if (!workTopics.has(topicId)) return;
@@ -874,7 +1215,8 @@ export function watchPlanProgress(ctx: Ctx, sender: Sender, books: ProgressBooks
       pendingImmediate = undefined;
     }
     pending = false;
-    notices.removeKey(noticeKey);
+    // Preserve persisted per-plan notices across plugin hot-reloads & host restarts;
+    // the next refresh() reconciles and withdraws any resolved items.
   };
   ctx.on('host.stopping', stop);
   ctx.effect(stop);

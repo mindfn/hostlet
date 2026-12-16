@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
 import { address, array, errorText, HttpError, ltext, newId, object, OWNER_ID, visibleTo } from 'hostlet/sdk';
 import type { Answered, Caller, ExternalPluginContext, Home, Message, NewCard, Op, Plugin, QuotaWindow, Schema, Sender, Topic } from 'hostlet/sdk';
-import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, reminderPlace, requestTopic, sharedVisibility, topicAudience, watchPlanProgress, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
+import { activityKinds, activityReasons, assigneeOf, assignmentContext, dispatchTargetArchived, laterReadiness, parseIsoTime, planArchived, planNudge, planProgress, requestTopic, resolveDeliveryPlace, sharedVisibility, topicAudience, watchPlanProgress, type EscalationAction, type PlanSignals, type ProgressTracker, type Reminder } from './progress.ts';
+import { PatrolStore } from './patrol.ts';
 import { blockedPlanWaits, receivedHandoff, type BlockedWait } from './blocked.ts';
 import { planRefs, prerequisitePath, withPrerequisites } from './dependencies.ts';
 import { acceptanceInput, acceptanceLine, acceptanceOutput, checkAcceptance, checkInput, CONSOLE_PLUGIN, consoleVersion, directoryDigest, directoryDigestAsync, directoryDigestCached, effective, fetchConsoleAssetsDigest, guardOwnerItems, staleChecks, targetText, unmet, visibleAcceptance, withAcceptance, type Acceptance, type AcceptanceEnv, type CheckReceipt, type Running } from './acceptance.ts';
@@ -139,7 +140,8 @@ const planFields = {
   reminder: { type: ['string', 'null'] },
   acceptance: acceptanceOutput, statement: stringValue,
   statementSource: object({ label: stringValue, url: stringValue }, ['label']),
-  assignee: stringValue, ready: { type: 'boolean' }, due: { type: 'boolean' }, lastWorkAt: numberValue, waitingOn: stringValue,
+  assignee: stringValue, ready: { type: 'boolean' }, due: { type: 'boolean' }, lastWorkAt: numberValue,
+  escalation: object({ level: numberValue, lastAt: numberValue }, ['level', 'lastAt']),
   activity: object({
     kind: { type: 'string', enum: activityKinds }, reason: { type: 'string', enum: activityReasons }, detail: stringValue,
   }, ['kind', 'reason']),
@@ -431,6 +433,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       return dispatch;
     };
     const ledger = new PlanLedger(topics, hostHome.path('plugins', 'plans', 'starts.json'));
+    const patrol = new PatrolStore(hostHome.path('plugins', 'plans', 'patrol.json'));
     const bookOf = (topic: Topic) => ledger.bookOf(topic);
     const everywhere = () => ledger.all();
     const receipts = () => ledger.receipts();
@@ -659,6 +662,10 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       ctx.runtime.emit('plans.changed', { topicIds: [...affected] });
     };
     const replace = (home: Topic, before: Plan, next: Plan, target = home) => {
+      if (next.state !== 'doing' || before.assignee !== next.assignee || before.at !== next.at
+        || before.waiting?.seq !== next.waiting?.seq || !!before.waiting !== !!next.waiting) {
+        patrol.delete(next.id);
+      }
       const items = bookOf(home);
       const books: [Topic, Plan[]][] = target.id === home.id
         ? [[home, items.map((p) => p.id === next.id ? next : p)]]
@@ -1580,7 +1587,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           const openPlans = filtered
             .filter(({ topic: home, plan }) => OPEN.includes(plan.state) && !planArchived(topics, home, plan))
             .map(({ plan }) => plan);
-          if (openPlans.length) read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
+          if (openPlans.length) read = planProgress(ctx, openPlans, attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds(), patrol });
         }
         const opts = { ...(summary ? { summary: true } : {}), busyCache: new Map<string, boolean>() };
         try {
@@ -1633,7 +1640,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           if (useTracker && progressTracker!.initialized()) {
             signals = progressTracker!.signalsFor(plan);
           } else {
-            const read = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds() });
+            const read = planProgress(ctx, [plan], attentionMs, Date.now(), viewer, { doneIds: ledger.doneIds(), patrol });
             try {
               signals = read(plan).signals;
             } finally {
@@ -2218,7 +2225,9 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const deliveryPlace = (plan: Plan, memberId: string) => {
       if (!members.get(memberId)?.enabled || !members.acceptsDelivery(memberId)) return;
       const health = ctx.when('memberHealth');
-      if (!health || health.status(memberId, OWNER_ID).state === 'ok') return reminderPlace(ctx.runtime, plan, memberId);
+      if (!health || health.status(memberId, OWNER_ID).state === 'ok') {
+        return resolveDeliveryPlace(ctx.runtime, plan, memberId, plan.waiting?.on === memberId ? 'wait' : 'escalate').place;
+      }
     };
     const blockedWaits = blockedPlanWaits(ctx, everywhere);
     function returnUndelivered(planId: string, { fact, step }: BlockedWait) {
@@ -2230,15 +2239,16 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
       const returned = assignee && messages.forMember(assignee).get(receipt.messageId);
       if (!assignee || !returned || returned.topicId !== receipt.topicId || !returned.to.includes(assignee)) return;
       const { waiting, reminder, reminderSeq, ...next } = current.plan;
+      patrol.delete(planId);
       replace(current.topic, current.plan, { ...next, trail: [...next.trail, {
         what: 'continued', by: sender.id, at: Date.now(), where: address.message(returned.topicId, returned.id),
         why: '原交办尚未确认送达，已交还原跟进成员处理',
       }] });
     }
-    function sendReminder(home: Topic, plan: Plan, input: Reminder) {
+    function sendReminder(home: Topic, plan: Plan, input: Reminder, action?: EscalationAction) {
       if (planArchived(topics, home, plan)) return;
       const step: Step = { what: 'reminded', at: Date.now(), by: sender.id };
-      const blocked = blockedWaits.forWait(plan);
+      const blocked = action?.level === 1 || !action ? blockedWaits.forWait(plan) : undefined;
       if (blocked) {
         const { fact, step: declared } = blocked, recipient = declared.waitingOn!;
         let where = !fact.remaining.includes(recipient) ? receivedHandoff(ctx, fact, recipient) : undefined;
@@ -2270,10 +2280,31 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           ctx.runtime.onError('plans reminder ' + plan.id, error);
         }
       }
+      if (action) {
+        patrol.set(plan.id, {
+          roundKey: action.roundKey,
+          level: action.level,
+          // If delivery unexpectedly failed, let the next pass advance immediately to the next escalation tier.
+          lastAt: step.where ? Date.now() : Date.now() - attentionMs,
+          ...(step.where ? { where: step.where } : {}),
+        });
+      } else if (plan.waiting) {
+        patrol.set(plan.id, {
+          roundKey: `wait:${plan.waiting.seq ?? 1}`,
+          level: 1,
+          lastAt: step.where ? Date.now() : Date.now() - attentionMs,
+          ...(step.where ? { where: step.where } : {}),
+        });
+      }
       const recorded = step.where && plan.trail.some((s) => s.what === 'reminded' && s.where === step.where);
       const trail = recorded ? plan.trail : [...plan.trail, step];
       if (!recorded && step.at < plan.trail.at(-1)!.at) trail.sort((a, b) => a.at - b.at);
-      replace(home, plan, { ...plan, trail, reminder: step.where ?? null, ...(plan.waiting ? { reminderSeq: plan.waiting.seq ?? 1 } : {}) });
+      const keepReminder = !action || action.level === 1;
+      replace(home, plan, {
+        ...plan,
+        trail,
+        ...(keepReminder ? { reminder: step.where ?? null, ...(plan.waiting ? { reminderSeq: plan.waiting.seq ?? 1 } : {}) } : {}),
+      });
     }
     const handlingWait = new Set<string>();
     async function handleWaitingWake(planId: string, mode: 'due' | 'enabled' | 'blocked'): Promise<void> {
@@ -2366,6 +2397,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
           }
         }
         const step: Step = { what: 'reminded', at: Date.now(), by: sender.id, why: `等 ${nameOf(on)} 已到期，但对方与原跟进人均不可投递` };
+        patrol.set(plan.id, { roundKey: `wait:${plan.waiting.seq ?? 1}`, level: 4, lastAt: Date.now() });
         replace(home, plan, { ...plan, trail: [...plan.trail, step], reminder: null, reminderSeq: plan.waiting.seq ?? 1 });
       } finally {
         handlingWait.delete(planId);
@@ -2568,7 +2600,14 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         }
       });
     }
-    if (!hostHome.checkOnly) progressTracker = watchPlanProgress(ctx, sender, ledger, planLink, attentionMs, {
+    const openNoticeTarget = (home: Topic, plan: Plan): string => {
+      const working = plan.at ? topics.get(plan.at) : undefined;
+      const jump = jumpTo(home, plan, working, undefined, undefined, assigneeOf(plan), OWNER_ID);
+      if (jump.kind === 'acceptance') return jump.url;
+      if (plan.waiting && jump.kind === 'current') return jump.url;
+      return address.item('plans', plan.id);
+    };
+    if (!hostHome.checkOnly) progressTracker = watchPlanProgress(ctx, sender, ledger, patrol, openNoticeTarget, attentionMs, {
       ready() { void startReady(); },
       waitDue(_home, plan) { void handleWaitingWake(plan.id, 'due'); },
       hasSeparateNotice(plan) {
@@ -2576,13 +2615,21 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
         const state = blockedWaits.forWait(plan)?.fact.state;
         return state === 'escalated' || state === 'returned';
       },
-      remind(home, plan, input) {
-        if (blockedWaits.forWait(plan)) void handleWaitingWake(plan.id, 'blocked');
-        else sendReminder(home, plan, input);
+      escalate(home, plan, action) {
+        if (action.level === 4) {
+          patrol.set(plan.id, { roundKey: action.roundKey, level: 4, lastAt: Date.now() });
+          return;
+        }
+        if (action.isWaitNudge && blockedWaits.forWait(plan)) {
+          void handleWaitingWake(plan.id, 'blocked');
+          return;
+        }
+        if (action.reminder) sendReminder(home, plan, action.reminder, action);
       },
       answered(home, plan, reply) {
         const blocked = blockedWaits.forWait(plan);
         if (blocked) blockedWaits.resolve(blocked);
+        patrol.delete(plan.id);
         const next = { ...plan, trail: [...plan.trail, {
           what: 'continued' as const, at: reply.createdAt, by: reply.from.id, where: address.message(reply.topicId, reply.id),
         }] };
