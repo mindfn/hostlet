@@ -12995,12 +12995,17 @@ test('plans board renders disabled waiting targets, expected recovery times, and
     Object.assign(PDL_ROWS, pdl.rows);
     HL.owner = { id: 'owner', name: 'lang' };
     HL.members = [
-      { id: 'mem_ann', name: 'Ann', handle: 'ann', enabled: true, canReceive: true, adapter: 'echo' },
-      { id: 'mem_pat', name: 'Pat', handle: 'pat', enabled: false, canReceive: false, adapter: 'echo' },
+      { id: 'mem_ann', name: 'Ann', handle: 'ann', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' },
+      { id: 'mem_pat', name: 'Pat', handle: 'pat', kind: 'agent', enabled: false, canReceive: false, adapter: 'echo' },
+      { id: 'mem_bob', name: 'Bob', handle: 'bob', kind: 'agent', enabled: true, canReceive: true, adapter: 'echo' },
+      { id: 'host-api', name: '审批', handle: 'approval', kind: 'plugin', enabled: true, canReceive: false },
+      { id: 'plans', name: '规划', handle: 'plans', kind: 'plugin', enabled: true, canReceive: false },
+      { id: 'background', name: '后台任务', handle: 'background', kind: 'plugin', enabled: true, canReceive: false },
+      { id: 'weixin:demo', name: '微信', handle: 'weixin', kind: 'plugin', enabled: true, canReceive: true, suggest: false },
     ];
     fixtureTopics([
       { id: 'top_p', title: '规划工作台', tags: [], archivedAt: null, createdAt: 1 },
-      { id: 'top_delivery', title: '交付', tags: [], archivedAt: null, createdAt: 2 },
+      { id: 'top_delivery', title: '交付', tags: [], archivedAt: null, createdAt: 2, members: ['mem_ann'] },
     ]);
     globalThis.__patches = [];
     const source = { resource: 'res:topic/top_p/artifacts/rfc.md', section: '进度' };
@@ -13142,6 +13147,19 @@ test('plans board renders disabled waiting targets, expected recovery times, and
   // Edit dialog exposes plan-resume-at for open states, hides it on closed states, and saves changes while suspended.
   nav.run("A['plugin:plans/hlPlanEdit']({ id: 'plan_hold' });");
   assert.ok(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"));
+  // Preset dispatch member dropdown lists only enabled, receiving agent members (never plugin identities or non-receiving agents).
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
+    ['mem_ann', 'mem_bob'],
+    'new-topic dispatch member picker excludes plugin identities (approval/plans/background/weixin) and non-receiving members',
+  );
+  // Switching dispatch target to a member-restricted existing topic narrows to working agents only.
+  nav.run("__setVal('plan-dispatch-mode', 'existing'); __setVal('plan-dispatch-target', 'top_delivery'); CHANGES['plugin:plans/hlPlanDispatch']({ target: { id: 'plan-dispatch-target' } });");
+  assert.deepEqual(
+    JSON.parse(nav.run("JSON.stringify(S.dialog.fields.find((f) => f.id === 'plan-dispatch-member').members)")),
+    ['mem_ann'],
+    'existing-topic dispatch member picker respects topic roster and excludes plugin identities',
+  );
   nav.run("const el = { value: '' }; globalThis.document = { getElementById: () => el }; CHANGES['plugin:plans/hlPlanEditState']({ target: { value: 'done' } });");
   assert.equal(nav.run("S.dialog.fields.some((f) => f.id === 'plan-resume-at')"), false);
   nav.run("CHANGES['plugin:plans/hlPlanEditState']({ target: { value: 'later' } });");

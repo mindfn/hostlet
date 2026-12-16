@@ -3290,3 +3290,84 @@ test('scoped progress evaluation ignores unrelated topic read/touch churn and as
   assert.equal(await directoryDigestAsync(sampleDir, 12), directoryDigest(sampleDir, 12));
   assert.equal(await directoryDigestAsync(join(t.home, 'does-not-exist'), 12), undefined);
 });
+
+test('dispatch, start, and reassignment reject plugin identities and non-receiving or disabled members', async (ctx) => {
+  let receivingPluginId = '';
+  const bridgePlugin = {
+    name: 'plans-bridge-probe',
+    needs: ['members'],
+    start(pluginCtx: import('../src/runtime/runtime.ts').Ctx) {
+      const reg = pluginCtx.get('members').register(pluginCtx, {
+        namespace: 'bridge-probe',
+        name: '桥接插件',
+        handle: 'bridge-probe',
+        async receive() {},
+      });
+      receivingPluginId = reg.id;
+    },
+  };
+  const t = await testHost(undefined, [bridgePlugin]);
+  ctx.after(() => t.close());
+  t.a2a.hold(true);
+  const ann = t.members.save({ name: 'Ann', handle: 'ann', adapter: 'echo' });
+  const disabled = t.members.save({ name: 'Pat', handle: 'pat', adapter: 'echo', enabled: false });
+  const topic = t.topics.create({ title: '承接校验' });
+  const msg = t.messages.publish({ topicId: topic.id, from: { kind: 'member', id: 'owner' }, content: '测试承接成员校验' });
+
+  // Built-in plugin identities (e.g. plans, host-api/approval) have kind='plugin', canReceive=false.
+  const pluginIds = ['plans', 'host-api'].filter((id) => t.members.get(id)?.kind === 'plugin');
+  assert.ok(pluginIds.includes('plans'), 'plans plugin identity exists');
+
+  // Receiving plugin identity (like weixin/feishu bridge: kind='plugin', enabled=true, canReceive=true).
+  assert.equal(t.members.get(receivingPluginId)?.kind, 'plugin');
+  assert.equal(t.members.canReceive(receivingPluginId), true);
+
+  const rejected = [...pluginIds, receivingPluginId, disabled.id];
+
+  // 1. plans.note dispatch.member rejects plugin identities and disabled agents (both new and existing modes).
+  for (const member of rejected) {
+    const newRes = await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+      title: `拒绝预设 ${member}`,
+      message: msg.id,
+      dispatch: { mode: 'new', member },
+    });
+    assert.equal(newRes.status, 400, `note(new) should reject ${member}: ${JSON.stringify(newRes.body)}`);
+    assert.match(String(newRes.body.error ?? ''), /没有可承接的成员/);
+
+    const existingRes = await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+      title: `拒绝已有主题预设 ${member}`,
+      message: msg.id,
+      dispatch: { mode: 'existing', topic: topic.id, member },
+    });
+    assert.equal(existingRes.status, 400, `note(existing) should reject ${member}: ${JSON.stringify(existingRes.body)}`);
+    assert.match(String(existingRes.body.error ?? ''), /没有可承接的成员/);
+  }
+
+  // Valid enabled agent succeeds.
+  const created = await api(t, 'POST', `/api/topics/${topic.id}/plans`, {
+    title: '有效承接成员',
+    message: msg.id,
+    dispatch: { mode: 'existing', topic: topic.id, member: ann.id },
+  });
+  assert.equal(created.status, 200, JSON.stringify(created.body));
+  const planId = created.body.id as string;
+
+  // 2. plans.set dispatch.member and plans.start member reject plugin identities and disabled agents.
+  for (const member of rejected) {
+    const patchDispatch = await api(t, 'PATCH', `/api/plans/${planId}`, {
+      dispatch: { mode: 'existing', topic: topic.id, member },
+    });
+    assert.equal(patchDispatch.status, 400, `set(dispatch) should reject ${member}`);
+
+    const startRes = await api(t, 'POST', `/api/plans/${planId}/start`, { topic: topic.id, member });
+    assert.equal(startRes.status, 400, `start should reject ${member}`);
+  }
+
+  // 3. Start with valid agent, then verify reassignment rejects plugin identities.
+  const started = await api(t, 'POST', `/api/plans/${planId}/start`, { topic: topic.id, member: ann.id });
+  assert.equal(started.status, 200, JSON.stringify(started.body));
+  for (const member of rejected) {
+    const reassign = await api(t, 'PATCH', `/api/plans/${planId}`, { member });
+    assert.equal(reassign.status, 400, `reassign should reject ${member}`);
+  }
+});

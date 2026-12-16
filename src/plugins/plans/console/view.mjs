@@ -708,7 +708,7 @@ export default function (ui) {
   }
   function hlPlanDispatchMember(mode, target, member) {
     const members = ui.members().filter(function (m) {
-      return m.enabled && (mode === 'new' || ui.topicWorksHere(target, m));
+      return m.enabled && m.kind === 'agent' && m.canReceive && (mode === 'new' || ui.topicWorksHere(target, m));
     }).map(function (m) { return m.id; });
     return { id: 'plan-dispatch-member', label: t('dispatchMember'), members, none: t('topicRouting'), value: member, change: ui.key('hlPlanDispatch') };
   }

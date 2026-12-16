@@ -414,7 +414,7 @@ export const plansPlugin = (hostHome: Home, ext: ExternalPluginContext): Plugin 
     const checkAssignee = (id?: string, topic?: Topic) => {
       if (!id) return;
       const member = members.get(id);
-      if (!member || member.kind === 'person' || !member.enabled) throw new Error(`没有可承接的成员：${id}`);
+      if (!member || member.kind !== 'agent' || !member.enabled || !members.canReceive(id)) throw new Error(`没有可承接的成员：${id}`);
       if (topic && !a2a.worksIn(topic.id, id)) throw new Error(`成员 ${member.name} 不在主题「${topic.title}」的成员里`);
     };
     const checkedDispatch = (dispatch: Dispatch) => {
