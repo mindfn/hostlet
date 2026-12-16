@@ -303,7 +303,9 @@ const hostStatusOutput = object({
   topic: topicOutput,
 }, ['paths', 'retention']);
 
-export function storagePlugin(home: Home): Plugin {
+const DEFAULT_STORAGE_SCAN_TIMEOUT_MS = 120_000;
+
+export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }): Plugin {
   const { storage } = home;
   return {
     name: 'storage',
@@ -412,20 +414,84 @@ export function storagePlugin(home: Home): Plugin {
       }));
       const topicResources = () => ctx.when('storage.topicResources');
       const accountStorage = () => ctx.when('storage.accounts');
+      const scanTimeoutMs = options?.scanTimeoutMs ?? DEFAULT_STORAGE_SCAN_TIMEOUT_MS;
       let scanning: Promise<Awaited<ReturnType<typeof storageInventory>>> | undefined;
       ctx.effect(entry.op({
         name: 'host.storage', about: '按需只读盘点宿主占用：磁盘占比、缓存与暂存、主题数据（按主题和目录列出可清理量）、备份快照、成员账号目录（按账号列出可清理的缓存、日志和会话历史）、插件数据、数据库和其他数据。',
         http: ['GET', '/api/host/storage'], agent: true,
         async run() {
           if (scanning) return scanning;
-          const active = (async () => {
+          const controller = new AbortController();
+          const startedAt = Date.now();
+          const inProgress = new Set<string>();
+          const timings: Record<string, number> = {};
+          let failedPhase: string | undefined;
+          const phaseOrder = ['candidates', 'accounts', 'globalAreas', 'topics', 'disks', 'inventory'];
+          const formatTimings = () => {
+            const keys = Object.keys(timings).sort((a, b) => {
+              const ia = phaseOrder.indexOf(a), ib = phaseOrder.indexOf(b);
+              return (ia === -1 ? phaseOrder.length : ia) - (ib === -1 ? phaseOrder.length : ib) || a.localeCompare(b);
+            });
+            return keys.map((k) => `${k}=${timings[k]}ms`).join(', ') || 'none';
+          };
+          const trace = <T>(phase: string, fn: () => Promise<T>): Promise<T> =>
+            ctx.runtime.span(`storage.${phase}`, { 'storage.phase': phase }, async () => {
+              const t0 = Date.now();
+              inProgress.add(phase);
+              try {
+                return await fn();
+              } catch (error) {
+                failedPhase ??= phase;
+                throw error;
+              } finally {
+                inProgress.delete(phase);
+                timings[phase] = Date.now() - t0;
+              }
+            });
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let timedOut = false;
+          const scanWork = (async () => {
             const all = topics.all();
             const [candidates, accounts] = await Promise.all([
-              topicResources()?.candidates(all.map(({ id }) => id)) ?? [],
-              accountStorage()?.inventory() ?? [],
+              trace('candidates', async () => await topicResources()?.candidates(all.map(({ id }) => id), controller.signal) ?? []),
+              trace('accounts', async () => await accountStorage()?.inventory(controller.signal) ?? []),
             ]);
-            return storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts);
-          })().finally(() => {
+            controller.signal.throwIfAborted();
+            const report = await trace('inventory', () =>
+              storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace }),
+            );
+            if (!timedOut) {
+              const totalMs = Date.now() - startedAt;
+              log('storage', `存储盘点完成（${totalMs}ms，${report.usage.files} 文件，${formatTimings()}）`);
+            }
+            return report;
+          })();
+          scanWork.catch(() => {});
+          const active: Promise<Awaited<ReturnType<typeof storageInventory>>> = new Promise<Awaited<ReturnType<typeof storageInventory>>>((resolve, reject) => {
+            timer = setTimeout(() => {
+              timedOut = true;
+              const stuck = [...inProgress];
+              const elapsedMs = Date.now() - startedAt;
+              const phaseLabel = stuck.join(', ') || 'unknown';
+              const err = new HttpError(504, `存储盘点超时（${Math.round(elapsedMs / 1000)} 秒），卡在阶段：${phaseLabel}，请重试`);
+              controller.abort(err);
+              if (scanning === active) scanning = undefined;
+              log('storage', `存储盘点超时（${elapsedMs}ms），卡在阶段：${phaseLabel}，已完成：${formatTimings()}`);
+              reject(err);
+            }, scanTimeoutMs);
+            timer.unref();
+            scanWork.then(
+              (report) => { if (!timedOut) resolve(report); },
+              (error) => {
+                if (!timedOut) {
+                  const elapsedMs = Date.now() - startedAt;
+                  log('storage', `存储盘点失败（${elapsedMs}ms，阶段：${failedPhase ?? ([...inProgress].join(', ') || 'unknown')}，已完成：${formatTimings()}）`, errorText(error));
+                  reject(error);
+                }
+              },
+            );
+          }).finally(() => {
+            if (timer) clearTimeout(timer);
             if (scanning === active) scanning = undefined;
           });
           scanning = active;

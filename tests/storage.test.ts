@@ -8,7 +8,20 @@ import { test } from 'node:test';
 import { openHome } from '../src/core/home.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { startChild } from '../src/core/spawn.ts';
+import { storagePlugin } from '../src/core/storage.ts';
 import type { storageInventory } from '../src/core/storage-inventory.ts';
+import { configPlugin } from '../src/core/config.ts';
+import { entryPlugin } from '../src/core/entry.ts';
+import { i18nPlugin } from '../src/core/i18n.ts';
+import { instancesPlugin } from '../src/core/instances.ts';
+import { membersPlugin } from '../src/core/members.ts';
+import { messagesPlugin } from '../src/core/messages.ts';
+import { noticesPlugin } from '../src/core/notices.ts';
+import { pushPlugin } from '../src/core/push.ts';
+import { storePlugin } from '../src/core/store.ts';
+import { topicsPlugin } from '../src/core/topics.ts';
+import { setLogWriter } from '../src/core/util.ts';
+import { Runtime } from '../src/runtime/runtime.ts';
 import { testDirectory, testHost, until } from './helpers.ts';
 
 const DAY = 86_400_000;
@@ -716,5 +729,118 @@ test('account directories offer cache, logs and sessions their client declares, 
   const cleanAdopted = await clean(adopted.id, pick(adopted.id, 'Library/Caches', 'client/log'));
   assert.equal(cleanAdopted.status, 200);
   assert.ok(existsSync(join(adopted.dir, 'client', 'sessions', 's1.jsonl')) && !existsSync(join(adopted.dir, 'client', 'log')));
+  await t.close();
+});
+
+test('host.storage logs phase timings, emits spans, times out a stuck single-flight scan with abort, and recovers on retry', async () => {
+  const home = openHome(['--home', testDirectory('hostlet-scan-timeout-')]);
+  const stopLogging = setLogWriter(home.storage.writeLog);
+  const runtime = new Runtime();
+  const spans: string[] = [];
+  let hangCandidates = true;
+  let abortedCount = 0;
+  let candidateCalls = 0;
+  let releaseHung: (() => void) | undefined;
+
+  const core = [
+    storePlugin(home), pushPlugin, entryPlugin(home), configPlugin(home), i18nPlugin, noticesPlugin(home),
+    membersPlugin(home), topicsPlugin(home), messagesPlugin, instancesPlugin(home),
+    storagePlugin(home, { scanTimeoutMs: 80 }),
+  ];
+  for (const plugin of core) await runtime.load(plugin);
+  await runtime.load({
+    name: 'storage-scan-fixture',
+    start(ctx) {
+      ctx.provide('spans', (name, _attrs, run) => {
+        spans.push(name);
+        return run();
+      });
+      ctx.provide('storage.topicResources', {
+        async candidates(_topicIds, signal) {
+          candidateCalls += 1;
+          if (!hangCandidates) return [];
+          return await new Promise((resolve, reject) => {
+            const onAbort = () => {
+              abortedCount += 1;
+              reject(signal?.reason ?? new Error('aborted'));
+            };
+            signal?.addEventListener('abort', onAbort, { once: true });
+            releaseHung = () => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve([]);
+            };
+          });
+        },
+        async clean() { return []; },
+        async protection() { return undefined; },
+        marks() { return undefined; },
+      });
+      ctx.provide('storage.accounts', {
+        async inventory() { return []; },
+        async clean() { return undefined; },
+      });
+    },
+  });
+  await runtime.finishStart();
+  try {
+    const url = runtime.get('entry').url;
+    // Two concurrent requests join the same single-flight scan; when it times out, both get 504 and the scan is aborted & released.
+    const [first, second] = await Promise.all([
+      fetch(`${url}/api/host/storage`),
+      fetch(`${url}/api/host/storage`),
+    ]);
+    assert.equal(first.status, 504);
+    assert.equal(second.status, 504);
+    assert.equal(candidateCalls, 1, 'concurrent callers shared one single-flight scan');
+    assert.equal(abortedCount, 1, 'timed-out scan aborted its AbortSignal');
+    const body = await first.json() as { error?: string };
+    assert.match(body.error ?? '', /candidates/);
+
+    const logAfterTimeout = readFileSync(home.storage.paths.hostLog, 'utf8');
+    assert.match(logAfterTimeout, /存储盘点超时.*卡在阶段：.*candidates/);
+
+    // Next request must start a fresh scan and succeed, logging all phase timings and emitting spans.
+    hangCandidates = false;
+    spans.length = 0;
+    const report = await inventory(url);
+    assert.equal(candidateCalls, 2, 'single-flight slot was released after timeout');
+    assert.ok(report.checkedAt > 0);
+    for (const expected of ['storage.candidates', 'storage.accounts', 'storage.inventory', 'storage.globalAreas', 'storage.topics', 'storage.disks']) {
+      assert.ok(spans.includes(expected), `missing span ${expected}`);
+    }
+    const logAfterOk = readFileSync(home.storage.paths.hostLog, 'utf8');
+    assert.match(logAfterOk, /存储盘点完成（.*candidates=\d+ms.*accounts=\d+ms.*globalAreas=\d+ms.*topics=\d+ms.*disks=\d+ms.*inventory=\d+ms/);
+  } finally {
+    releaseHung?.();
+    await runtime.shutdown(true);
+    stopLogging();
+  }
+});
+
+test('multi-level nested Git checkouts split cleanly without losing sibling units, and globalAreas reuses account totals plus stray files', async () => {
+  const t = await testHost(testDirectory('hostlet-nested-git-'));
+  const topic = t.topics.create({ title: 'Nested git split' });
+  const put = (rel: string, body: string) => {
+    const file = join(topic.dir, rel);
+    mkdirSync(join(file, '..'), { recursive: true });
+    writeFileSync(file, body);
+  };
+  put('tmp/outer/mid/repo/.git/HEAD', 'ref: refs/heads/main\n');
+  put('tmp/outer/mid/repo/src/app.ts', 'tracked code');
+  put('tmp/outer/top-sibling.txt', 'hello');
+  put('tmp/outer/mid/mid-sibling/note.txt', 'world!');
+
+  const accountsRoot = t.host.home.path('secrets', 'accounts');
+  mkdirSync(accountsRoot, { recursive: true });
+  writeFileSync(join(accountsRoot, 'stray.txt'), 'stray123');
+
+  const report = await inventory(t.host.url);
+  const row = report.topics.find((item) => item.id === topic.id)!;
+  const paths = row.items.map((item) => [item.path, item.isDir, item.bytes]);
+  assert.deepEqual(paths, [
+    ['tmp/outer/mid/mid-sibling', true, 6],
+    ['tmp/outer/top-sibling.txt', false, 5],
+  ]);
+  assert.equal(report.categories.accounts.bytes, 8, 'stray files under secrets/accounts are still counted');
   await t.close();
 });

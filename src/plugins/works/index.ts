@@ -635,8 +635,10 @@ export default function worksPlugin(home: Home): Plugin {
       const activeTmp = (topicId: string) => !!a2a.live(topicId).length ||
         (!!ctx.when('background')?.running(topicId).length);
       ctx.provide('storage.topicResources', {
-        async candidates(topicIds) {
+        async candidates(topicIds, signal) {
+          signal?.throwIfAborted();
           const mounted = mountedRoots(), kept = await records();
+          signal?.throwIfAborted();
           const active: Topic[] = [];
           for (const id of topicIds) {
             const topic = topics.get(id);
@@ -646,11 +648,13 @@ export default function worksPlugin(home: Home): Plugin {
           let cursor = 0;
           const worker = async () => {
             while (cursor < active.length) {
+              signal?.throwIfAborted();
               const index = cursor++;
               const topic = active[index]!;
               const list = await cleanupCandidates(topic, {
                 marks: bookOf(topic), mounted, zones: ['attachments', 'tmp', 'other'], records: kept,
                 activeTmp: activeTmp(topic.id),
+                signal,
               });
               buckets[index] = list.map(inventoryEntry);
             }

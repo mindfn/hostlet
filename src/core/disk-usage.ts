@@ -11,6 +11,13 @@ export interface TreeUsage {
   marked?: string[];
 }
 
+export interface MeasureTreeOptions {
+  /** Stop the walk promptly when aborted (for example when a storage scan times out). */
+  signal?: AbortSignal;
+  /** When `marker` is seen in a directory, record it in `marked` and do not walk inside it. */
+  stopAtMarker?: boolean;
+}
+
 /** One cleanup unit as measured now: a regular file or a whole directory. */
 export interface MeasuredEntry extends TreeUsage {
   isDir: boolean;
@@ -27,6 +34,8 @@ async function entries(path: string): Promise<Dirent[]> {
   catch (error) { if (disappeared(error)) return []; throw error; }
 }
 const nextTick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const STAT_BATCH = 32;
+const YIELD_EVERY_MS = 4;
 
 /** File identity: replacing a file changes inode or ctime even when path, size and mtime match. */
 export function fileVersion(stat: Stats): string {
@@ -40,26 +49,51 @@ export function dirVersion(stat: Stats, files: number, bytes: number, newest: nu
 
 /**
  * Measure a directory tree asynchronously: never follows symbolic links, stats in small batches and yields the
- * event loop between them. `skip` holds absolute paths (inside the tree) left out of the count. With `marker`, the
+ * event loop periodically. `skip` holds absolute paths (inside the tree) left out of the count. With `marker`, the
  * same walk also reports which directories hold an entry of that name (of any kind, compared case-insensitively so a
  * case-insensitive volume's `.GIT` counts as `.git`).
  */
-export async function measureTree(dir: string, dirMtime: number, skip?: ReadonlySet<string>, marker?: string): Promise<TreeUsage> {
+export async function measureTree(
+  dir: string,
+  dirMtime: number,
+  skip?: ReadonlySet<string>,
+  marker?: string,
+  options?: MeasureTreeOptions,
+): Promise<TreeUsage> {
+  const signal = options?.signal;
+  const stopAtMarker = !!options?.stopAtMarker;
   let files = 0, bytes = 0, newest = dirMtime;
   const marked: string[] = [];
   const wanted = marker?.toLowerCase();
   const queue: string[] = [dir];
+  let lastYield = performance.now();
+  const maybeYield = async () => {
+    if (performance.now() - lastYield >= YIELD_EVERY_MS) {
+      await nextTick();
+      lastYield = performance.now();
+    }
+  };
   while (queue.length) {
+    signal?.throwIfAborted();
     const current = queue.pop()!;
+    const list = await entries(current);
+    signal?.throwIfAborted();
+    if (wanted && list.some((entry) => entry.name.toLowerCase() === wanted)) {
+      marked.push(current);
+      if (stopAtMarker) {
+        await maybeYield();
+        continue;
+      }
+    }
     const targets: string[] = [];
-    for (const entry of await entries(current)) {
-      if (wanted && entry.name.toLowerCase() === wanted && marked.at(-1) !== current) marked.push(current);
+    for (const entry of list) {
       if (entry.isSymbolicLink() || (!entry.isFile() && !entry.isDirectory())) continue;
       const child = join(current, entry.name);
       if (!skip?.has(child)) targets.push(child);
     }
-    for (let i = 0; i < targets.length; i += 8) {
-      const batch = targets.slice(i, i + 8);
+    for (let i = 0; i < targets.length; i += STAT_BATCH) {
+      signal?.throwIfAborted();
+      const batch = targets.slice(i, i + STAT_BATCH);
       const stats = await Promise.all(batch.map((child) => entryStat(child)));
       for (let j = 0; j < stats.length; j += 1) {
         const st = stats[j];
@@ -72,7 +106,7 @@ export async function measureTree(dir: string, dirMtime: number, skip?: Readonly
           queue.push(batch[j]!);
         }
       }
-      await nextTick();
+      await maybeYield();
     }
   }
   return marker ? { files, bytes, newest, marked } : { files, bytes, newest };
@@ -82,10 +116,11 @@ export async function measureTree(dir: string, dirMtime: number, skip?: Readonly
  * A regular file or directory measured whole, with the version a later cleanup compares against. Links and other
  * kinds of entries are not units (undefined), nor is an entry that is gone.
  */
-export async function measureEntry(path: string): Promise<MeasuredEntry | undefined> {
+export async function measureEntry(path: string, signal?: AbortSignal): Promise<MeasuredEntry | undefined> {
+  signal?.throwIfAborted();
   const stat = await entryStat(path);
   if (stat?.isFile()) return { isDir: false, files: 1, bytes: stat.size, newest: stat.mtimeMs, version: fileVersion(stat) };
   if (!stat?.isDirectory()) return;
-  const usage = await measureTree(path, stat.mtimeMs);
+  const usage = await measureTree(path, stat.mtimeMs, undefined, undefined, signal ? { signal } : undefined);
   return { isDir: true, ...usage, version: dirVersion(stat, usage.files, usage.bytes, usage.newest) };
 }
