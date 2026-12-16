@@ -4598,8 +4598,19 @@ function hlReload(what) {
       });
     },
     system: function () {
-      return Promise.all([hlConfigRefresh(), hlFetch('GET', '/api/host/status'), hlFetch('GET', '/api/host/paths')]).then(function (r) {
+      return Promise.all([
+        hlConfigRefresh(),
+        hlFetch('GET', '/api/host/status'),
+        hlFetch('GET', '/api/host/paths'),
+        hlFetch('GET', '/api/host/storage/clean')
+      ]).then(function (r) {
         HLP.storage = r[1]; HLP.hostPaths = r[2];
+        const fetched = r[3] && r[3].job ? r[3].job : null;
+        if (fetched && (!HLP.storageClean || HLP.storageClean.id !== fetched.id || hlStorageCleanActive(HLP.storageClean))) {
+          HLP.storageClean = fetched;
+        } else if (!fetched) {
+          HLP.storageClean = null;
+        }
       });
     },
     hooks: function () {
@@ -5141,6 +5152,7 @@ VM.hlSystem = function () {
     langOptions: [['zh', tc('hl.system.langZh')], ['en', tc('hl.system.langEn')]],
     hostedConfigGroups: pluginGroups.map(pluginGroup),
     storageRows: directoryRows,
+    storageCleanRows: hlStorageCleanRows(),
     storageBehavior: storage ? tc('hl.system.storageBehavior', storage.retention.orphanTempHours, storage.retention.logRotateBytes / 1048576) : '',
     env: HLP.config ? Object.keys(HLP.config.env).map(function (k) { return { key: k, title: k, value: HLP.config.env[k] }; }) : []
   };
@@ -5280,9 +5292,119 @@ if (typeof onRender === 'function') onRender(function () {
     HLP.storageScanAbort = null;
   }
 });
+function hlStorageCleanActive(job) {
+  return !!(job && (job.status === 'running' || job.status === 'cancelling'));
+}
+function hlStorageCleanNotes(job) {
+  const notes = [];
+  if (job.skippedTopics > 0) notes.push(tc('hl.system.storageCleanDoneSkippedTopics', job.skippedTopics));
+  if (job.skipped > 0) notes.push(tc('hl.system.storageCleanDoneSkippedItems', job.skipped));
+  if (job.failed > 0) notes.push(tc('hl.system.storageCleanDoneFailedItems', job.failed));
+  return notes;
+}
+function hlStorageCleanRows(onlyActive) {
+  const job = HLP.storageClean;
+  if (!job) return [];
+  const active = hlStorageCleanActive(job);
+  if (onlyActive && !active) return [];
+  if (!active && HLP.storageCleanDismissed === job.id) return [];
+  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  const doneBytes = hlStorageSize(job.done ? job.done.bytes : 0);
+  const doneFiles = job.done ? job.done.files : 0;
+  const remBytes = hlStorageSize(job.remaining ? job.remaining.bytes : 0);
+  const remFiles = job.remaining ? job.remaining.files : 0;
+  const notes = hlStorageCleanNotes(job);
+  let title = '', sub = '', dotTone = 'run', barTone = 'info', rowTone = 'run';
+  let act = 'hlStorageCleanCancel', actLabel = tc('hl.system.storageCleanStop'), danger = true, busy = false;
+  if (job.status === 'running') {
+    title = job.phase === 'verifying' && pct === 0
+      ? tc('hl.system.storageCleanVerifying')
+      : tc('hl.system.storageCleanRunning', pct);
+    sub = tc('hl.system.storageCleanProgressSub', doneBytes, doneFiles, remBytes, remFiles);
+    if (job.current) sub = tc('hl.system.storageCleanProgressCurrent', sub, job.current);
+    busy = !!HLP.storageCancelBusy;
+    if (busy) actLabel = tc('hl.system.storageCleanStopping');
+  } else if (job.status === 'cancelling') {
+    title = tc('hl.system.storageCleanCancelling', pct);
+    sub = tc('hl.system.storageCleanProgressSub', doneBytes, doneFiles, remBytes, remFiles);
+    if (job.current) sub = tc('hl.system.storageCleanProgressCurrent', sub, job.current);
+    barTone = 'warn';
+    actLabel = tc('hl.system.storageCleanStopping');
+    busy = true;
+  } else if (job.status === 'done') {
+    title = tc('hl.system.storageCleanDoneTitle');
+    sub = [tc('hl.system.storageCleanDoneSub', doneFiles, doneBytes)].concat(notes).join(' · ');
+    dotTone = 'ok';
+    barTone = 'ok';
+    rowTone = 'done';
+    act = 'hlStorageCleanDismiss';
+    actLabel = tc('hl.system.storageCleanDismiss');
+    danger = false;
+  } else if (job.status === 'cancelled') {
+    title = tc('hl.system.storageCleanCancelledTitle');
+    sub = [tc('hl.system.storageCleanCancelledSub', doneFiles, doneBytes, remFiles, remBytes)].concat(notes).join(' · ');
+    dotTone = 'warn';
+    barTone = 'warn';
+    rowTone = '';
+    act = 'hlStorageCleanDismiss';
+    actLabel = tc('hl.system.storageCleanDismiss');
+    danger = false;
+  } else {
+    title = tc('hl.system.storageCleanFailedTitle');
+    sub = job.error && job.error.status === 409 ? tc('hl.system.storageChanged') : (job.error && job.error.message) || '';
+    dotTone = job.error && job.error.status === 409 ? 'warn' : 'danger';
+    barTone = dotTone;
+    rowTone = '';
+    act = 'hlStorageCleanDismiss';
+    actLabel = tc('hl.system.storageCleanDismiss');
+    danger = false;
+  }
+  return [{
+    key: job.id, title: title, sub: sub, pct: pct,
+    dotTone: dotTone, barTone: barTone, rowTone: rowTone,
+    act: act, actLabel: actLabel, danger: danger, busy: busy
+  }];
+}
+function hlStorageCleanUpdated(job) {
+  if (!job) return false;
+  const prev = HLP.storageClean;
+  if (prev && prev.id === job.id && !hlStorageCleanActive(prev) && hlStorageCleanActive(job)) return false;
+  const wasActive = hlStorageCleanActive(prev) && prev.id === job.id;
+  const nowActive = hlStorageCleanActive(job);
+  HLP.storageClean = job;
+  if (nowActive) {
+    HLP.storageCleanDismissed = '';
+    if (job.status === 'cancelling') HLP.storageCancelBusy = false;
+  } else {
+    HLP.storageCancelBusy = false;
+    const shouldToast = HLP.storageCleanToasted !== job.id && (wasActive || HLP.storageCleanStartedId === job.id);
+    if (shouldToast) {
+      HLP.storageCleanToasted = job.id;
+      const doneFiles = job.done ? job.done.files : 0;
+      const doneBytes = hlStorageSize(job.done ? job.done.bytes : 0);
+      const notes = hlStorageCleanNotes(job);
+      if (job.status === 'done') {
+        toast([tc('hl.system.storageDone', doneFiles, doneBytes)].concat(notes).join(' · '));
+      } else if (job.status === 'cancelled') {
+        const remFiles = job.remaining ? job.remaining.files : 0;
+        const remBytes = hlStorageSize(job.remaining ? job.remaining.bytes : 0);
+        toast(tc('hl.system.storageCleanCancelledSub', doneFiles, doneBytes, remFiles, remBytes));
+      } else if (job.error && job.error.status === 409) {
+        toast(tc('hl.system.storageChanged'));
+      } else if (job.error && job.error.message) {
+        toast(job.error.message);
+      }
+      HLP.storageReport = null;
+      if (S.dialog && S.dialog.kind === 'hlStorage') A.hlStorageScan();
+    }
+  }
+  return S.route === 'system' || !!(S.dialog && (S.dialog.kind === 'hlStorage' || S.dialog.kind === 'hlStorageConfirm'));
+}
 VM.hlStorage = function () {
   const report = HLP.storageReport, ui = hlStorageState();
-  if (!report) return { loading: true };
+  const cleanRows = hlStorageCleanRows(true);
+  const cleanBusy = hlStorageCleanActive(HLP.storageClean) || !!HLP.storageBusy;
+  if (!report) return { loading: true, storageCleanRows: cleanRows };
   const c = report.categories;
   if (ui.view === 'overview') {
     const disk = report.disks[0], area = function (path) { return report.areas.find(function (a) { return a.path === path; }) || { files: 0, bytes: 0 }; };
@@ -5293,11 +5415,12 @@ VM.hlStorage = function () {
     const kinds = HL_STORAGE_KINDS.map(function (k) {
       const can = c.cache.kinds[k] || { files: 0, bytes: 0 };
       const name = 'storageKind' + k[0].toUpperCase() + k.slice(1);
-      return row(k, name, tc('hl.system.' + name + 'Sub', hlStorageSize(can.bytes)), area(k).bytes, 'hlStorageAskKind', 'storageClean', !can.revision || !!HLP.storageBusy);
+      return row(k, name, tc('hl.system.' + name + 'Sub', hlStorageSize(can.bytes)), area(k).bytes, 'hlStorageAskKind', 'storageClean', !can.revision || cleanBusy);
     });
     const topicsCan = c.topics.reclaimable;
     return {
       overview: true,
+      storageCleanRows: cleanRows,
       stats: [{ l: tc('hl.system.storageUsed'), v: hlStorageSize(report.usage.bytes), tone: 'ok' }].concat(disk ? [
         { l: tc('hl.system.storageDiskShare'), v: hlStorageShare(disk.hostlet, disk.total) },
         { l: tc('hl.system.storageDiskFree'), v: hlStorageSize(disk.free) }] : []),
@@ -5324,6 +5447,7 @@ VM.hlStorage = function () {
     const backups = hlStorageBackups(report, ui);
     return {
       subPage: true,
+      storageCleanRows: cleanRows,
       subTitle: tc('hl.system.storageBackups'),
       backupsEmpty: !backups.items.length,
       backupsList: backups.items.length > 0,
@@ -5335,7 +5459,7 @@ VM.hlStorage = function () {
       allOn: backups.items.length > 0 && backups.picked.length === backups.items.length,
       barText: tc('hl.system.storageBackupSelected', backups.picked.length, hlStorageSize(backups.bytes)),
       cleanLabel: tc('hl.system.storageCleanTopic'),
-      cleanOff: !backups.picked.length || !!HLP.storageBusy,
+      cleanOff: !backups.picked.length || cleanBusy,
       cleanAct: 'hlStorageAskBackups'
     };
   }
@@ -5343,6 +5467,7 @@ VM.hlStorage = function () {
     const chosen = hlStorageAccounts(report, ui);
     return {
       subPage: true,
+      storageCleanRows: cleanRows,
       subTitle: tc('hl.system.storageAccounts'),
       accountsEmpty: !chosen.accounts.length,
       accountsList: chosen.accounts.length > 0,
@@ -5367,7 +5492,7 @@ VM.hlStorage = function () {
       allOn: chosen.all.length > 0 && chosen.picked.length === chosen.all.length,
       barText: tc('hl.system.storageAccSelected', chosen.picked.length, hlStorageSize(chosen.bytes)),
       cleanLabel: tc('hl.system.storageCleanTopic'),
-      cleanOff: !chosen.picked.length || !!HLP.storageBusy,
+      cleanOff: !chosen.picked.length || cleanBusy,
       cleanAct: 'hlStorageAskAccounts'
     };
   }
@@ -5383,6 +5508,7 @@ VM.hlStorage = function () {
       const pickedBytes = pickedItems.reduce(function (n, item) { return n + item.bytes; }, 0);
       return {
         detail: true,
+        storageCleanRows: cleanRows,
         detailEmpty: !filtered.length,
         detailItems: filtered.length > 0,
         topicTitle: topic.title,
@@ -5404,7 +5530,7 @@ VM.hlStorage = function () {
         allOn: filtered.length > 0 && pickedItems.length === filtered.length,
         barText: tc('hl.system.storageTopicSummary', pickedItems.length, filtered.length, hlStorageSize(pickedBytes)),
         cleanLabel: tc('hl.system.storageCleanTopic'),
-        cleanOff: !pickedItems.length || !!HLP.storageBusy,
+        cleanOff: !pickedItems.length || cleanBusy,
         cleanAct: 'hlStorageAskTopic'
       };
     }
@@ -5428,6 +5554,7 @@ VM.hlStorage = function () {
   const chosen = hlStorageSelection(report, ui);
   return {
     manage: true,
+    storageCleanRows: cleanRows,
     manageEmpty: !tree.rows.length,
     manageTree: tree.rows.length > 0,
     tree: nodes,
@@ -5436,7 +5563,7 @@ VM.hlStorage = function () {
     allOn: tree.rows.length > 0 && tree.rows.every(function (row) { return ui.picked.has(row.id); }),
     barText: tc('hl.system.storageSelected', chosen.topics, hlStorageSize(chosen.bytes)),
     cleanLabel: tc('hl.system.storageClean'),
-    cleanOff: !chosen.units || !!HLP.storageBusy,
+    cleanOff: !chosen.units || cleanBusy,
     cleanAct: 'hlStorageAskTopics'
   };
 };
@@ -5555,34 +5682,32 @@ A.hlStorageTickAll = function () {
 };
 A.hlStorageAskKind = function (d) {
   const ui = hlStorageState(), report = HLP.storageReport;
-  if (!report || HLP.storageBusy) return;
+  if (!report || HLP.storageBusy || hlStorageCleanActive(HLP.storageClean)) return;
   const kind = d.key, info = report.categories.cache.kinds[kind];
   if (!info || !info.revision) return;
   const label = tc('hl.system.storageKind' + kind[0].toUpperCase() + kind.slice(1));
   ui.confirm = {
     mode: 'kind',
     body: { area: kind, revision: info.revision },
-    expectedBytes: info.bytes,
     text: tc('hl.system.storageConfirmKind', label, hlStorageSize(info.bytes))
   };
   dialog({ kind: 'hlStorageConfirm' });
 };
 A.hlStorageAskTopics = function () {
   const ui = hlStorageState(), report = HLP.storageReport;
-  if (!report || HLP.storageBusy) return;
+  if (!report || HLP.storageBusy || hlStorageCleanActive(HLP.storageClean)) return;
   const chosen = hlStorageSelection(report, ui);
   if (!chosen.sets.length) return;
   ui.confirm = {
     mode: 'topics',
     body: { topics: chosen.sets },
-    expectedBytes: chosen.bytes,
     text: tc('hl.system.storageConfirmTopics', chosen.topics, hlStorageSize(chosen.bytes), chosen.files)
   };
   dialog({ kind: 'hlStorageConfirm' });
 };
 A.hlStorageAskTopic = function () {
   const ui = hlStorageState(), report = HLP.storageReport;
-  if (!report || HLP.storageBusy) return;
+  if (!report || HLP.storageBusy || hlStorageCleanActive(HLP.storageClean)) return;
   const topic = hlStorageTopics(report).rows.find(function (r) { return r.id === ui.topicId; });
   if (!topic) return;
   const pickedItems = hlStorageTopicItems(topic, ui).filter(function (item) { return !ui.itemUnchecked.has(item.resource); });
@@ -5594,28 +5719,25 @@ A.hlStorageAskTopic = function () {
       topicId: topic.id,
       items: pickedItems.map(function (item) { return { resource: item.resource, version: item.version }; })
     },
-    expectedBytes: totalBytes,
     text: tc('hl.system.storageConfirmTopic', topic.title, hlStorageSize(totalBytes), pickedItems.length)
   };
   dialog({ kind: 'hlStorageConfirm' });
 };
 A.hlStorageAskBackups = function () {
   const ui = hlStorageState(), report = HLP.storageReport;
-  if (!report || HLP.storageBusy) return;
+  if (!report || HLP.storageBusy || hlStorageCleanActive(HLP.storageClean)) return;
   const backups = hlStorageBackups(report, ui);
   if (!backups.picked.length) return;
   ui.confirm = {
     mode: 'backups',
     body: { backups: backups.picked.map(function (item) { return { name: item.name, version: item.version }; }) },
-    expectedBytes: backups.bytes,
     text: tc('hl.system.storageConfirmBackups', backups.picked.length, hlStorageSize(backups.bytes))
   };
   dialog({ kind: 'hlStorageConfirm' });
 };
-/* The host cleans one account per request; the picked items go account by account. */
 A.hlStorageAskAccounts = function () {
   const ui = hlStorageState(), report = HLP.storageReport;
-  if (!report || HLP.storageBusy) return;
+  if (!report || HLP.storageBusy || hlStorageCleanActive(HLP.storageClean)) return;
   const chosen = hlStorageAccounts(report, ui);
   if (!chosen.picked.length) return;
   const byAccount = new Map();
@@ -5625,8 +5747,7 @@ A.hlStorageAskAccounts = function () {
   });
   ui.confirm = {
     mode: 'accounts',
-    bodies: Array.from(byAccount, function (entry) { return { accountId: entry[0], accountItems: entry[1] }; }),
-    expectedBytes: chosen.bytes,
+    body: { accounts: Array.from(byAccount, function (entry) { return { accountId: entry[0], items: entry[1] }; }) },
     text: tc('hl.system.storageConfirmAccounts', byAccount.size, chosen.picked.length, hlStorageSize(chosen.bytes))
   };
   dialog({ kind: 'hlStorageConfirm' });
@@ -5638,40 +5759,51 @@ A.hlStorageConfirmCancel = function () {
 };
 A.hlStorageConfirmRun = function () {
   const ui = hlStorageState(), confirm = ui.confirm;
-  if (!confirm || !(confirm.body || confirm.bodies) || HLP.storageBusy) return;
+  if (!confirm || !confirm.body || HLP.storageBusy || hlStorageCleanActive(HLP.storageClean)) return;
   HLP.storageBusy = true;
   render(true);
-  const total = { removed: 0, files: 0, bytes: 0, failed: 0 };
-  const run = confirm.bodies ? confirm.bodies.reduce(function (chain, body) {
-    return chain.then(function () {
-      return hlFetch('POST', '/api/host/storage/clean', body).then(function (one) {
-        ['removed', 'files', 'bytes', 'failed'].forEach(function (k) { total[k] += one[k] || 0; });
-      });
-    });
-  }, Promise.resolve()).then(function () { return total; }) : hlFetch('POST', '/api/host/storage/clean', confirm.body);
-  return run.then(function (result) {
-    const count = result.files != null ? result.files : result.removed;
-    const freed = hlStorageSize(result.bytes != null ? result.bytes : confirm.expectedBytes);
-    toast(result.failed ? tc('hl.system.storagePartial', result.removed, result.failed)
-      : result.skippedTopics ? tc('hl.system.storageDoneSkipped', count, freed, result.skippedTopics)
-      : tc('hl.system.storageDone', count, freed));
+  return hlFetch('POST', '/api/host/storage/clean', confirm.body).then(function (job) {
+    HLP.storageCleanStartedId = job.id;
+    if (!HLP.storageClean || HLP.storageClean.id !== job.id || hlStorageCleanActive(HLP.storageClean)) {
+      HLP.storageClean = job;
+    }
+    HLP.storageCleanDismissed = '';
     if (confirm.mode === 'topics') ui.picked.clear();
     if (confirm.mode === 'topic') ui.itemUnchecked.clear();
     if (confirm.mode === 'backups') ui.backupPicked.clear();
     if (confirm.mode === 'accounts') ui.accountPicked = null;
+    ui.confirm = null;
+    HLP.storageReport = null;
+    S.dialog = null;
+    if (hlStorageCleanActive(HLP.storageClean)) toast(tc('hl.system.storageCleanStarted'));
   }, function (error) {
-    /* The set changed after the scan: nothing was removed. Scan again and let the owner confirm what is there now. */
-    if (error && error.status === 409) { toast(tc('hl.system.storageChanged')); return; }
+    if (error && error.status === 409) {
+      toast(tc('hl.system.storageCleanBusy'));
+      return;
+    }
     hlFail(error);
   }).finally(function () {
     HLP.storageBusy = false;
-    ui.confirm = null;
-    HLP.storageReport = null;
-    if (S.dialog && S.dialog.kind === 'hlStorageConfirm') {
-      dialog({ kind: 'hlStorage' });
-      return A.hlStorageScan();
-    }
+    render(true);
   });
+};
+A.hlStorageCleanCancel = function () {
+  if (!hlStorageCleanActive(HLP.storageClean) || HLP.storageCancelBusy) return;
+  HLP.storageCancelBusy = true;
+  render(true);
+  return hlFetch('POST', '/api/host/storage/clean/cancel').then(function (res) {
+    const job = res && res.job;
+    if (job && (!HLP.storageClean || HLP.storageClean.id !== job.id || hlStorageCleanActive(HLP.storageClean))) {
+      HLP.storageClean = job;
+    }
+  }, hlFail).finally(function () {
+    HLP.storageCancelBusy = false;
+    render(true);
+  });
+};
+A.hlStorageCleanDismiss = function () {
+  if (HLP.storageClean) HLP.storageCleanDismissed = HLP.storageClean.id;
+  render(true);
 };
 A.hlMemberAdd = function (d) {
   const adapter = (HLP.adapters || []).find(function (a) { return a.name === d.name; });

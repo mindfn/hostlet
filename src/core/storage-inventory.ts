@@ -182,32 +182,53 @@ export async function backupSnapshots(home: Home, signal?: AbortSignal): Promise
  * Remove the confirmed snapshots after measuring each one again. Undefined (nothing removed) when any of them is
  * gone, became a link or changed in any way since the owner saw it.
  */
-export async function cleanBackups(home: Home, wanted: readonly { name: string; version: string }[]) {
+export async function cleanBackups(
+  home: Home,
+  wanted: readonly { name: string; version: string }[],
+  options?: {
+    signal?: AbortSignal;
+    onPlan?: (plan: { units: number; files: number; bytes: number }) => void;
+    onProgress?: (step: { outcome: 'removed' | 'failed'; snapshot: BackupSnapshot }) => void;
+  },
+) {
+  if (options?.signal?.aborted) return { removed: 0, files: 0, bytes: 0, failed: 0, cancelled: true };
   const root = home.path('backups');
   if (!wanted.length || new Set(wanted.map(({ name }) => name)).size !== wanted.length) return;
   if (wanted.some(({ name }) => !snapshotName(name))) return;
   if (!(await ifPresent(lstat(root)))?.isDirectory()) return;
   const current: (BackupSnapshot & { path: string })[] = [];
   for (const { name, version } of wanted) {
+    if (options?.signal?.aborted) return { removed: 0, files: 0, bytes: 0, failed: 0, cancelled: true };
     const path = join(root, name);
     if (path === home.topicsDir) return;
     const measured = await measureEntry(path);
     if (measured?.version !== version) return;
     current.push({ name, path, isDir: measured.isDir, files: measured.files, bytes: measured.bytes, modifiedAt: measured.newest, version });
   }
-  let removed = 0, files = 0, bytes = 0, failed = 0;
+  options?.onPlan?.({
+    units: current.length,
+    files: current.reduce((sum, snapshot) => sum + snapshot.files, 0),
+    bytes: current.reduce((sum, snapshot) => sum + snapshot.bytes, 0),
+  });
+  let removed = 0, files = 0, bytes = 0, failed = 0, cancelled = false;
   for (const snapshot of current) {
+    if (options?.signal?.aborted) {
+      cancelled = true;
+      break;
+    }
     try {
       if (snapshot.isDir) await rm(snapshot.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
       else await unlink(snapshot.path);
       removed += 1;
       files += snapshot.files;
       bytes += snapshot.bytes;
+      options?.onProgress?.({ outcome: 'removed', snapshot });
     } catch {
       failed += 1;
+      options?.onProgress?.({ outcome: 'failed', snapshot });
     }
   }
-  return { removed, files, bytes, failed };
+  return cancelled ? { removed, files, bytes, failed, cancelled: true } : { removed, files, bytes, failed };
 }
 
 const DATABASES: Record<string, string> = Object.fromEntries(['hostlet.db', 'data.db'].flatMap((db) => ['', '-wal', '-shm'].map((tail) => [db + tail, db])));

@@ -9,6 +9,7 @@ import { openHome } from '../src/core/home.ts';
 import { topicPathResource } from '../src/core/resource.ts';
 import { startChild } from '../src/core/spawn.ts';
 import { storagePlugin } from '../src/core/storage.ts';
+import type { StorageCleanJob } from '../src/core/storage-clean.ts';
 import type { storageInventory } from '../src/core/storage-inventory.ts';
 import { configPlugin } from '../src/core/config.ts';
 import { entryPlugin } from '../src/core/entry.ts';
@@ -36,6 +37,28 @@ async function inventory(url: string) {
   const res = await fetch(`${url}/api/host/storage`);
   assert.equal(res.status, 200);
   return await res.json() as Awaited<ReturnType<typeof storageInventory>>;
+}
+async function readCleanJob(url: string): Promise<StorageCleanJob | null> {
+  const res = await fetch(`${url}/api/host/storage/clean`);
+  assert.equal(res.status, 200);
+  return ((await res.json()) as { job: StorageCleanJob | null }).job;
+}
+async function waitClean(url: string, id: string): Promise<StorageCleanJob> {
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    const latest = await readCleanJob(url);
+    if (latest?.id === id && latest.status !== 'running' && latest.status !== 'cancelling') return latest;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error(`Timed out waiting for storage clean job ${id} to finish`);
+}
+async function runClean(url: string, body: unknown): Promise<{ status: number; job: StorageCleanJob | null }> {
+  const res = await fetch(`${url}/api/host/storage/clean`, json('POST', body));
+  if (res.status !== 200) return { status: res.status, job: null };
+  const initial = await res.json() as StorageCleanJob;
+  assert.ok(initial.id.startsWith('clean_'));
+  const job = await waitClean(url, initial.id);
+  return { status: job.status === 'failed' ? (job.error?.status ?? 500) : 200, job };
 }
 
 test('startup and later writes rotate host.log while preserving records and obeying live retention', async () => {
@@ -139,7 +162,7 @@ test('temporary inventory measures occupancy and only cleans the confirmed aged 
       assert.deepEqual([reclaimable.files, reclaimable.bytes], [1, 6]);
       assert.equal(readFileSync(join(aged, 'sample'), 'utf8'), 'orphan');
     }
-    const clean = (revision: string) => fetch(`${t.host.url}/api/host/storage/clean`, json('POST', { area: 'tmp', revision }));
+    const clean = (revision: string) => runClean(t.host.url, { area: 'tmp', revision });
     const before = (await tmpReport()).reclaimable.revision!;
     writeFileSync(join(aged, 'sample'), 'changed orphan');
     assert.equal((await clean(before)).status, 409);
@@ -148,7 +171,9 @@ test('temporary inventory measures occupancy and only cleans the confirmed aged 
     assert.notEqual(before, after);
     const removed = await clean(after);
     assert.equal(removed.status, 200);
-    assert.deepEqual(await removed.json(), { removed: 1, failed: 0 });
+    assert.equal(removed.job?.status, 'done');
+    assert.equal(removed.job?.done.units, 1);
+    assert.equal(removed.job?.failed, 0);
     assert.equal((await clean(after)).status, 409);
     const sweep = () => t.host.home.storage.maintain();
     sweep();
@@ -196,8 +221,10 @@ test('inventory separates the configured topics root and groups host data into c
   const report = await inventory(t.host.url);
   const logs = report.categories.cache.kinds.logs!;
   assert.deepEqual([logs.files, logs.bytes], [1, 13]);
-  const cleaned = await fetch(`${t.host.url}/api/host/storage/clean`, json('POST', { area: 'logs', revision: logs.revision }));
-  assert.deepEqual(await cleaned.json(), { removed: 1, failed: 0 });
+  const cleaned = await runClean(t.host.url, { area: 'logs', revision: logs.revision });
+  assert.equal(cleaned.status, 200);
+  assert.equal(cleaned.job?.done.units, 1);
+  assert.equal(cleaned.job?.failed, 0);
   assert.ok(!existsSync(rotated) && existsSync(join(home, 'logs', 'host.log')), 'the live log stays');
   const leaf = report.topics.find((row) => row.id === child.id)!;
   assert.deepEqual(leaf.path, ['Parent']);
@@ -285,7 +312,7 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   assert.equal(before.items.some((item) => item.path === 'attachments/kept.png'), false);
   assert.equal(before.items.some((item) => item.path === 'tmp/partial/keep.txt'), false);
 
-  const clean = (body: object) => fetch(url + '/api/host/storage/clean', json('POST', body));
+  const clean = (body: object) => runClean(url, body);
   const confirm = (scanned: Awaited<ReturnType<typeof scan>>, cats: ('image' | 'media' | 'file')[]) => clean({
     topics: cats.map((category) => ({ topicId: topic.id, category, revision: scanned.row.categories[category].revision })),
   });
@@ -319,19 +346,20 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   assert.equal((await clean({ topicId: topic.id, items: [{ resource: clipItem.resource, version: 'stale' }] })).status, 409);
   const mediaRes = await clean({ topicId: topic.id, items: [{ resource: clipItem.resource, version: clipItem.version }] });
   assert.equal(mediaRes.status, 200);
-  assert.deepEqual(await mediaRes.json(), { removed: 1, files: 1, bytes: 11, failed: 0 });
+  assert.deepEqual(mediaRes.job?.done, { units: 1, files: 1, bytes: 11 });
+  assert.equal(mediaRes.job?.failed, 0);
   assert.equal(existsSync(clip), false);
 
   // Batch clean of file category removes tmp/worktree whole (including a hidden folder, symlink, empty dir) and tmp/partial/drop.txt.
   shown = await scan();
   const fileRes = await confirm(shown, ['file']);
   assert.equal(fileRes.status, 200);
-  assert.deepEqual(await fileRes.json(), {
-    removed: 2,
+  assert.deepEqual(fileRes.job?.done, {
+    units: 2,
     files: 3,
     bytes: Buffer.byteLength('ref: refs/heads/main\n') + Buffer.byteLength('export const ok = 1;\n') + Buffer.byteLength('remove'),
-    failed: 0,
   });
+  assert.equal(fileRes.job?.failed, 0);
   assert.equal(existsSync(join(topic.dir, 'tmp/worktree')), false, 'whole directory including hidden folder/symlinks/empty-dir is gone');
   assert.equal(existsSync(partialDrop), false);
   assert.ok([partialKeep, img, img2, kept, rfc, artifactImg, archivedFile].every(existsSync));
@@ -340,7 +368,8 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
   shown = await scan();
   const imgRes = await confirm(shown, ['image']);
   assert.equal(imgRes.status, 200);
-  assert.deepEqual(await imgRes.json(), { removed: 2, files: 2, bytes: 18, failed: 0 });
+  assert.deepEqual(imgRes.job?.done, { units: 2, files: 2, bytes: 18 });
+  assert.equal(imgRes.job?.failed, 0);
   assert.ok(![img, img2, wtGit].some(existsSync));
   assert.ok([kept, partialKeep, rfc, artifactImg, archivedFile].every(existsSync));
 
@@ -374,9 +403,14 @@ test('topic cleanup groups by image/media/file, removes tmp directories whole (i
     ],
   });
   assert.equal(multiRes.status, 200);
-  assert.deepEqual(await multiRes.json(), { removed: 1, files: 1, bytes: 10, failed: 0, skippedTopics: 1 });
+  assert.deepEqual(multiRes.job?.done, { units: 1, files: 1, bytes: 10 });
+  assert.equal(multiRes.job?.failed, 0);
+  assert.equal(multiRes.job?.skippedTopics, 1);
   assert.equal(existsSync(parentImg), false, 'unchanged topic is cleaned');
   assert.ok(existsSync(childImg) && existsSync(childExtra), 'changed topic is skipped untouched');
+  const notices = t.host.runtime.get('notices').list();
+  const cleanNotice = notices.find((n) => n.key === 'storage:clean');
+  assert.ok(cleanNotice && /1 个文件/.test(cleanNotice.text) && /跳过 1 个已变化的主题/.test(cleanNotice.text), 'completion notice reports removed and skipped counts');
   await t.close();
 });
 
@@ -420,7 +454,7 @@ test('Git checkouts in a topic are never cleanup units, whole or by item, and pr
   assert.deepEqual(paths, ['tmp/plain', 'tmp/sub/scratch.log', 'tmp/sub/tracked/notes.txt'],
     'checkouts are not units; folders holding one are split down to what is not a checkout');
 
-  const clean = (body: object) => fetch(url + '/api/host/storage/clean', json('POST', body));
+  const clean = (body: object) => runClean(url, body);
   // Item by item: asking for the checkouts themselves (at any version) removes nothing.
   const resources = t.host.runtime.get('storage.topicResources');
   const forced = await resources.clean(topic.id, ['tmp/wt', 'tmp/sub/wt', 'tmp/sub', 'tmp/sub/tracked/inner', 'tmp/wt/a.txt']
@@ -428,7 +462,7 @@ test('Git checkouts in a topic are never cleanup units, whole or by item, and pr
   assert.deepEqual(forced, []);
   // The whole file category.
   const response = await clean({ topics: [{ topicId: topic.id, category: 'file', revision: row.categories.file.revision }] });
-  assert.equal(response.status, 200, await response.text());
+  assert.equal(response.status, 200);
   assert.ok([top, nested, vendored, join(top, '.git'), join(vendored, '.git')].every(existsSync));
   assert.equal(readFileSync(join(top, 'a.txt'), 'utf8'), 'unmerged change');
   assert.equal(registered(), before, 'the repository still knows both locked worktrees');
@@ -619,7 +653,7 @@ test('backup snapshots are listed whole, deleted only at the confirmed version a
     ['k-20261127-104639.tar', false, 1, 7],
   ], 'newest first; a linked snapshot is neither listed nor measured');
   assert.equal(report.categories.backups.bytes, 24);
-  const clean = (body: unknown) => fetch(`${t.host.url}/api/host/storage/clean`, json('POST', body));
+  const clean = (body: unknown) => runClean(t.host.url, body);
   const [dir, file] = items;
 
   writeFileSync(join(snapshot, 'nested', 'late'), 'x');
@@ -633,7 +667,8 @@ test('backup snapshots are listed whole, deleted only at the confirmed version a
   const fresh = report.categories.backups.items.find((item) => item.name === dir!.name)!;
   const res = await clean({ backups: [{ name: fresh.name, version: fresh.version }] });
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { removed: 1, files: 3, bytes: 18, failed: 0 });
+  assert.deepEqual(res.job?.done, { units: 1, files: 3, bytes: 18 });
+  assert.equal(res.job?.failed, 0);
   assert.ok(!existsSync(snapshot));
   assert.equal(readFileSync(join(outside, 'precious'), 'utf8'), 'outside data', 'a link inside a snapshot goes, its target stays');
   assert.ok(existsSync(join(backups, file!.name)) && lstatSync(join(backups, 'linked-snapshot')).isSymbolicLink(), 'unselected snapshots stay');
@@ -702,7 +737,7 @@ test('account directories offer cache, logs and sessions their client declares, 
   assert.equal(report.categories.accounts.bytes, find(free.id).bytes + find(adopted.id).bytes);
   assert.equal(report.categories.accounts.reclaimable.bytes, 7 + 3 + 11 + 2);
   const clean = (accountId: string, items: { path: string; version: string }[]) =>
-    fetch(`${t.host.url}/api/host/storage/clean`, json('POST', { accountId, accountItems: items }));
+    runClean(t.host.url, { accounts: [{ accountId, items }] });
   const pick = (id: string, ...paths: string[]) => find(id).items.filter((item) => paths.includes(item.path)).map(({ path, version }) => ({ path, version }));
   assert.equal((await clean(adopted.id, [{ path: 'Library/Caches', version: 'any' }])).status, 409);
 
@@ -718,16 +753,19 @@ test('account directories offer cache, logs and sessions their client declares, 
   assert.equal((await clean(free.id, wanted)).status, 409, 'a changed item fails the whole set');
   assert.ok(existsSync(join(free.dir, 'Library', 'Caches', 'app', 'blob')));
   ({ find } = await accounts());
-  const res = await clean(free.id, pick(free.id, 'Library/Caches', 'client/log', 'client/sessions', 'client/history.db'));
+  const res = await runClean(t.host.url, {
+    accounts: [
+      { accountId: free.id, items: pick(free.id, 'Library/Caches', 'client/log', 'client/sessions', 'client/history.db') },
+      { accountId: adopted.id, items: pick(adopted.id, 'Library/Caches', 'client/log') },
+    ],
+  });
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { removed: 4, files: 5, bytes: 7 + 3 + 5 + 11 + 2, failed: 0 });
+  assert.deepEqual(res.job?.done, { units: 6, files: 7, bytes: 7 + 3 + 5 + 11 + 2 + 7 + 3 });
+  assert.equal(res.job?.failed, 0);
   for (const gone of ['Library/Caches', 'client/log', 'client/sessions', 'client/history.db']) assert.ok(!existsSync(join(free.dir, gone)), gone);
   assert.equal(readFileSync(join(free.dir, 'auth', 'token'), 'utf8'), 'secret');
   assert.ok(existsSync(join(free.dir, 'Library', 'Application Support', 'app', 'state')) && existsSync(join(free.dir, 'client', 'config.toml')));
   assert.equal(readFileSync(join(outside, 'kept'), 'utf8'), 'outside');
-
-  const cleanAdopted = await clean(adopted.id, pick(adopted.id, 'Library/Caches', 'client/log'));
-  assert.equal(cleanAdopted.status, 200);
   assert.ok(existsSync(join(adopted.dir, 'client', 'sessions', 's1.jsonl')) && !existsSync(join(adopted.dir, 'client', 'log')));
   await t.close();
 });
@@ -842,5 +880,108 @@ test('multi-level nested Git checkouts split cleanly without losing sibling unit
     ['tmp/outer/top-sibling.txt', false, 5],
   ]);
   assert.equal(report.categories.accounts.bytes, 8, 'stray files under secrets/accounts are still counted');
+  await t.close();
+});
+
+test('background storage cleanup streams progress via SSE, rejects concurrent jobs, and stops cleanly on cancel', async () => {
+  let gateRelease: (() => void) | undefined;
+  let gateHit = false;
+  const t = await testHost();
+  const topicA = t.topics.create({ title: 'Batch A' });
+  const topicB = t.topics.create({ title: 'Batch B' });
+  mkdirSync(join(topicA.dir, 'attachments'), { recursive: true });
+  mkdirSync(join(topicB.dir, 'attachments'), { recursive: true });
+  const fileA1 = join(topicA.dir, 'attachments', 'a1.png');
+  const fileA2 = join(topicA.dir, 'attachments', 'a2.png');
+  const fileB1 = join(topicB.dir, 'attachments', 'b1.png');
+  writeFileSync(fileA1, 'aaaaaaaaaa');
+  writeFileSync(fileA2, 'bbbbbbbbbb');
+  writeFileSync(fileB1, 'cccccccccc');
+
+  const report = await inventory(t.host.url);
+  const revA = report.topics.find((row) => row.id === topicA.id)!.categories.image.revision!;
+  const revB = report.topics.find((row) => row.id === topicB.id)!.categories.image.revision!;
+
+  // Pause after the first unit is removed so we can assert single-flight 409, live progress and cancellation.
+  const resources = t.host.runtime.get('storage.topicResources');
+  const originalClean = resources.clean.bind(resources);
+  resources.clean = async (topicId, entries, options) => {
+    const out = [];
+    for (const entry of entries) {
+      if (options?.signal?.aborted) break;
+      const done = await originalClean(topicId, [entry], { signal: options?.signal, onProgress: options?.onProgress });
+      out.push(...done);
+      if (!gateHit) {
+        gateHit = true;
+        await new Promise<void>((resolve) => { gateRelease = resolve; });
+      }
+    }
+    return out;
+  };
+
+  const events: StorageCleanJob[] = [];
+  const off = t.host.runtime._listen('storage.clean.changed', (job) => events.push(job as StorageCleanJob));
+  try {
+    const started = await fetch(`${t.host.url}/api/host/storage/clean`, json('POST', {
+      topics: [
+        { topicId: topicA.id, category: 'image', revision: revA },
+        { topicId: topicB.id, category: 'image', revision: revB },
+      ],
+    }));
+    assert.equal(started.status, 200);
+    const initial = await started.json() as StorageCleanJob;
+    assert.equal(initial.status, 'running');
+    assert.deepEqual(initial.total, { units: 3, files: 3, bytes: 30 });
+    assert.deepEqual(initial.remaining, { units: 3, files: 3, bytes: 30 });
+
+    await until(() => gateHit, 'first unit to be deleted and pause');
+
+    // A freshly connected SSE client receives the in-progress cleanup snapshot immediately.
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${t.host.url}/api/events`, { signal: AbortSignal.any([sseController.signal, AbortSignal.timeout(5_000)]) });
+    const reader = sseRes.body!.getReader();
+    let sseBuf = '';
+    while (!sseBuf.includes('event: storage.clean.changed')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseBuf += Buffer.from(value).toString('utf8');
+    }
+    sseController.abort();
+    assert.match(sseBuf, /event: storage\.clean\.changed/);
+
+    // Second concurrent cleanup request is rejected with 409.
+    const second = await fetch(`${t.host.url}/api/host/storage/clean`, json('POST', {
+      topics: [{ topicId: topicB.id, category: 'image', revision: revB }],
+    }));
+    assert.equal(second.status, 409);
+
+    // Mid-flight status reports exact cleaned and remaining counts.
+    const mid = await readCleanJob(t.host.url);
+    assert.equal(mid?.id, initial.id);
+    assert.equal(mid?.status, 'running');
+    assert.deepEqual(mid?.done, { units: 1, files: 1, bytes: 10 });
+    assert.deepEqual(mid?.remaining, { units: 2, files: 2, bytes: 20 });
+
+    // Cancel while in progress: transitions to cancelling, finishes current unit, leaves remaining files untouched.
+    const cancelRes = await fetch(`${t.host.url}/api/host/storage/clean/cancel`, { method: 'POST' });
+    assert.equal(cancelRes.status, 200);
+    const cancelling = ((await cancelRes.json()) as { job: StorageCleanJob }).job;
+    assert.equal(cancelling.status, 'cancelling');
+    gateRelease?.();
+
+    const finalJob = await waitClean(t.host.url, initial.id);
+    assert.equal(finalJob.status, 'cancelled');
+    assert.deepEqual(finalJob.done, { units: 1, files: 1, bytes: 10 });
+    assert.deepEqual(finalJob.remaining, { units: 2, files: 2, bytes: 20 });
+    assert.equal(existsSync(fileA1), false, 'completed unit was removed');
+    assert.equal(existsSync(fileA2), true, 'remaining unit in same topic stays untouched after cancel');
+    assert.equal(existsSync(fileB1), true, 'later topic stays untouched after cancel');
+    assert.ok(events.some((e) => e.status === 'running') && events.some((e) => e.status === 'cancelling') && events.at(-1)?.status === 'cancelled');
+
+    const notice = t.host.runtime.get('notices').list().find((n) => n.key === 'storage:clean');
+    assert.ok(notice && /已中止存储清理/.test(notice.text) && /1 个文件/.test(notice.text) && /2 个文件/.test(notice.text));
+  } finally {
+    off();
+  }
   await t.close();
 });

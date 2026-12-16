@@ -841,14 +841,28 @@ declare module '../runtime/runtime.ts' {
        * Measure the listed items again and remove them all if every one is still offered at the same version;
        * undefined (nothing removed) when the account is busy or any item changed.
        */
-      clean(accountId: string, items: readonly { path: string; version: string }[]):
-        Promise<{ removed: AccountStorageItem[]; failed: number } | undefined>;
+      clean(
+        accountId: string,
+        items: readonly { path: string; version: string }[],
+        options?: {
+          signal?: AbortSignal;
+          onPlan?: (plan: { units: number; files: number; bytes: number }) => void;
+          onProgress?: (step: { outcome: 'removed' | 'failed'; path: string; item: AccountStorageItem }) => void;
+        },
+      ): Promise<{ removed: AccountStorageItem[]; failed: number; cancelled?: boolean } | undefined>;
     };
     'storage.topicResources': {
       /** Unprotected cleanup units in `tmp/`, `attachments/` and undeclared `other`. Never scans `artifacts/`. */
       candidates(topicIds: readonly string[], signal?: AbortSignal): Promise<TopicCleanupEntry[]>;
       /** Remove the listed units that are still unprotected candidates at the same version; returns what was removed. */
-      clean(topicId: string, entries: readonly { resource: string; version: string }[]): Promise<TopicCleanupEntry[]>;
+      clean(
+        topicId: string,
+        entries: readonly { resource: string; version: string }[],
+        options?: {
+          signal?: AbortSignal;
+          onProgress?: (step: { outcome: 'removed' | 'skipped' | 'failed'; resource: string; entry?: TopicCleanupEntry }) => void;
+        },
+      ): Promise<TopicCleanupEntry[]>;
       /** Why cleanup keeps (or splits) one topic resource, judged by the same rules cleanup uses. Undefined outside a live topic. */
       protection(topicId: string, resource: string): Promise<ResourceProtection | undefined>;
       /**

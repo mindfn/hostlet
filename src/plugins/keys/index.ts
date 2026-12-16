@@ -238,13 +238,14 @@ export default function keysPlugin(home: Home): Plugin {
           await Promise.all(Array.from({ length: workers }, worker));
           return out.filter((entry): entry is AccountStorageEntry => entry !== undefined);
         },
-        async clean(accountId, items) {
+        async clean(accountId, items, options) {
+          if (options?.signal?.aborted) return { removed: [], failed: 0, cancelled: true };
           const account = storageAccounts().find((item) => item.id === accountId);
           if (!account || !items.length || cleaning.has(accountId) || busyAccount(accountId)) return;
           let done!: () => void;
           cleaning.set(accountId, new Promise<void>((resolve) => { done = resolve; }));
           try {
-            return await cleanAccount(dir(account), capability(account.adapter), sessionsAllowed(accountId), items);
+            return await cleanAccount(dir(account), capability(account.adapter), sessionsAllowed(accountId), items, options);
           } finally {
             cleaning.delete(accountId);
             done();

@@ -1023,6 +1023,9 @@ function hlConnect() {
     hlBusy().then(function () { render(true); });
     if (HL.topic) hlParticipantsRead(HL.topic);
   });
+  on('storage.clean.changed', function (d) {
+    return typeof hlStorageCleanUpdated === 'function' ? hlStorageCleanUpdated(d) : false;
+  });
   on('turn.model', function (d) {
     const turn = HL.topic?.id === d.topicId && HL.topic.live[d.messageId]; if (!turn || turn.turnId !== d.turnId) return false;
     turn.model = d.model;

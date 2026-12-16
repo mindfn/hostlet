@@ -940,6 +940,19 @@ test('storage cleanup never scans artifacts even across shared topics, while ret
     body: JSON.stringify({ topics: [{ topicId: leaf.id, category: 'image', revision: leafRow.categories.image!.revision }] }),
   });
   assert.equal(clean.status, 200);
+  const cleanJob = await clean.json() as { id: string };
+  let cleanDone = false;
+  const offClean = t.host.runtime._listen('storage.clean.changed', (event) => {
+    const job = event as { id: string; status: string };
+    if (job.id === cleanJob.id && job.status === 'done') cleanDone = true;
+  });
+  try {
+    const current = await (await fetch(t.host.url + '/api/host/storage/clean')).json() as { job: { id: string; status: string } | null };
+    if (current.job?.id === cleanJob.id && current.job.status === 'done') cleanDone = true;
+    await until(() => cleanDone, 'background storage cleanup to finish');
+  } finally {
+    offClean();
+  }
   assert.equal(existsSync(dropAttachment), false);
   assert.ok([inherited, shared, localArtifact, keptAttachment].every(existsSync));
   await t.close();

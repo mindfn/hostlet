@@ -49,9 +49,13 @@
 .lr-acts > .btn-icon { width: var(--ctl-xs); }   /* 行的悬停操作是一排紧凑的小图标（删除、更多……），比一般图标按钮窄一档 */
 .lr-ctl { width: auto; overflow: visible; display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--sp-s); }   /* 列里的内容贴尾端：同一列的控件在每一行落在同一个 x */
 .lr-acts .lr-dis, .lr-acts .lr-dis:hover { color: var(--fg-faint); cursor: default; }
-.lr-bar { position: absolute; left: var(--lr-pad); right: var(--lr-pad); bottom: 2px; height: 2px; border-radius: var(--r-xs); background: var(--line); }
-.lr-bar::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--p); border-radius: var(--r-xs); background: var(--c, var(--identity-fallback)); opacity: var(--op-wash); }
+.lr-bar { position: absolute; left: var(--lr-pad); right: var(--lr-pad); bottom: 2px; height: 3px; border-radius: var(--r-xs); background: var(--line); }
+.lr-bar::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--p); border-radius: var(--r-xs); background: var(--c, var(--identity-fallback)); opacity: var(--op-wash); transition: width .18s ease; }
+:root[data-motion="reduce"] .lr-bar::after { transition: none; }
+.lr-bar.info::after { background: var(--accent); opacity: 1; }
+.lr-bar.ok::after { background: var(--ok); opacity: 1; }
 .lr-bar.warn::after { background: var(--warn); opacity: 1; }
+.lr-bar.danger::after { background: var(--danger); opacity: 1; }
 .lr-more { padding: var(--sp-xs) var(--lr-pad) var(--sp-s) calc(var(--lr-pad) + var(--lr-lead) + var(--lr-gap)); font-size: var(--fs-m); color: var(--fg-muted); }
 .lr-more.nolead { padding-left: var(--lr-pad); }
 .lr-more > .kvg + .group { margin-top: var(--sp-s); }

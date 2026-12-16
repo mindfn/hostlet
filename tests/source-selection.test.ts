@@ -1055,9 +1055,21 @@ test('topic storage inventory and cleanup treat mcp.json, mcp-sources.json and .
   const row = report.topics.find((entry) => entry.id === topic.id)!;
   assert.deepEqual(row.items.map((item) => item.path), ['scratch.txt']);
 
-  await request(t, '/api/host/storage/clean', 'POST', {
+  const cleanJob = await request<{ id: string }>(t, '/api/host/storage/clean', 'POST', {
     topics: [{ topicId: topic.id, category: 'file', revision: row.categories.file!.revision }],
   });
+  let cleanDone = false;
+  const offClean = t.host.runtime._listen('storage.clean.changed', (event) => {
+    const job = event as { id: string; status: string };
+    if (job.id === cleanJob.id && job.status === 'done') cleanDone = true;
+  });
+  try {
+    const current = await request<{ job: { id: string; status: string } | null }>(t, '/api/host/storage/clean');
+    if (current.job?.id === cleanJob.id && current.job.status === 'done') cleanDone = true;
+    await until(() => cleanDone, 'background storage cleanup to finish');
+  } finally {
+    offClean();
+  }
   assert.equal(existsSync(join(topic.dir, 'scratch.txt')), false);
   assert.equal(existsSync(join(topic.dir, 'mcp.json')), true);
   assert.equal(existsSync(join(topic.dir, 'mcp-sources.json')), true);

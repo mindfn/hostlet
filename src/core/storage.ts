@@ -10,7 +10,8 @@ import { validateMigrationTarget, type Home, type PathValidationError } from './
 import { ltext } from './i18n.ts';
 import { instanceOutput } from './instances.ts';
 import { object, type Schema } from './ops.ts';
-import { cleanBackups, cleanupPreview, storageCategories, storageInventory, topicCleanupPreview } from './storage-inventory.ts';
+import { createStorageCleanManager, type ManagedStorageKind, type StorageCleanTotals } from './storage-clean.ts';
+import { cleanupPreview, storageCategories, storageInventory } from './storage-inventory.ts';
 import { topicOutput } from './topic-ops.ts';
 import { applyModesSchema } from './types.ts';
 import { errorText, log } from './util.ts';
@@ -265,13 +266,32 @@ export function openStorage(root: string) {
     cleanupPreviews() {
       return new Map(managedKinds.map((kind) => [kind, cleanupPlan(kind).preview]));
     },
-    async clean(kind: Kind, revision: string) {
+    async clean(
+      kind: Kind,
+      revision: string,
+      options?: {
+        signal?: AbortSignal;
+        onPlan?: (plan: StorageCleanTotals) => void;
+        onProgress?: (step: { outcome: 'removed' | 'failed'; name: string; files: number; bytes: number }) => void;
+      },
+    ) {
+      if (options?.signal?.aborted) return { removed: [], failed: [], cancelled: true };
       const { items, preview } = cleanupPlan(kind);
       if (preview.revision !== revision) throw storageChanged();
+      options?.onPlan?.({ units: items.length, files: preview.files, bytes: preview.bytes });
       const removed: string[] = [];
       const failed: string[] = [];
-      for (const entry of items) ((await removeAsync(entry)) ? removed : failed).push(`${kind}/${entry.name}`);
-      return { removed, failed };
+      let cancelled = false;
+      for (const entry of items) {
+        if (options?.signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+        const ok = await removeAsync(entry);
+        (ok ? removed : failed).push(`${kind}/${entry.name}`);
+        options?.onProgress?.({ outcome: ok ? 'removed' : 'failed', name: `${kind}/${entry.name}`, files: entry.files, bytes: entry.bytes });
+      }
+      return cancelled ? { removed, failed, cancelled: true } : { removed, failed };
     },
   };
 }
@@ -316,6 +336,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       const instances = ctx.get('instances');
       const topics = ctx.get('topics');
       const notices = ctx.get('notices');
+      const push = ctx.get('push');
 
       const validationMessages: Record<PathValidationError, string> = {
         pathAbsolute: '目录路径必须是完整的绝对路径',
@@ -415,6 +436,21 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       const topicResources = () => ctx.when('storage.topicResources');
       const accountStorage = () => ctx.when('storage.accounts');
       const scanTimeoutMs = options?.scanTimeoutMs ?? DEFAULT_STORAGE_SCAN_TIMEOUT_MS;
+      const cleaner = createStorageCleanManager({
+        home,
+        topics,
+        notices,
+        topicResources,
+        accountStorage,
+        cleanArea: (kind, revision, cleanOptions) => storage.clean(kind, revision, cleanOptions),
+        emit: (job) => ctx.runtime.emit('storage.clean.changed', job),
+      });
+      ctx.effect(() => cleaner.dispose());
+      ctx.effect(push.forward('storage.clean.changed'));
+      ctx.on('push.connected', ({ id }) => {
+        const current = cleaner.status();
+        if (current) push.send('storage.clean.changed', current, id);
+      });
       let scanning: Promise<Awaited<ReturnType<typeof storageInventory>>> | undefined;
       ctx.effect(entry.op({
         name: 'host.storage', about: '按需只读盘点宿主占用：磁盘占比、缓存与暂存、主题数据（按主题和目录列出可清理量）、备份快照、成员账号目录（按账号列出可清理的缓存、日志和会话历史）、插件数据、数据库和其他数据。',
@@ -461,6 +497,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
               storageInventory(home, all, storage.cleanupPreviews(), candidates, accounts, { signal: controller.signal, trace }),
             );
             if (!timedOut) {
+              cleaner.rememberInventory(report);
               const totalMs = Date.now() - startedAt;
               log('storage', `存储盘点完成（${totalMs}ms，${report.usage.files} 文件，${formatTimings()}）`);
             }
@@ -500,7 +537,7 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
       }));
       ctx.effect(entry.op({
         name: 'host.storage_clean',
-        about: '执行机主在存储空间里确认的清理。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accountId + accountItems 清理一个成员账号目录里的缓存、日志或会话历史。均带盘点版本校验，变化时整批拒绝并要求重新盘点。',
+        about: '提交宿主后台存储清理任务并立即返回任务快照。area 清理宿主暂存、缓存或旧日志；topics 按图片/富媒体/文件整批清理所选主题；topicId + items 清理单个主题中的指定项；backups 删除所选备份快照；accounts 清理所选成员账号目录里的缓存、日志或会话历史。同一时间只运行一个清理任务，实际删除在后台逐单元复查版本后异步执行，进度经 SSE storage.clean.changed 推送。',
         input: object({
           area: { type: 'string', enum: [...managedKinds] },
           revision: { type: 'string' },
@@ -518,85 +555,38 @@ export function storagePlugin(home: Home, options?: { scanTimeoutMs?: number }):
             name: { type: 'string' },
             version: { type: 'string' },
           }, ['name', 'version']) },
-          accountId: { type: 'string' },
-          accountItems: { type: 'array', items: object({
-            path: { type: 'string' },
-            version: { type: 'string' },
-          }, ['path', 'version']) },
+          accounts: { type: 'array', items: object({
+            accountId: { type: 'string' },
+            items: { type: 'array', items: object({
+              path: { type: 'string' },
+              version: { type: 'string' },
+            }, ['path', 'version']) },
+          }, ['accountId', 'items']) },
         }),
         http: ['POST', '/api/host/storage/clean'],
-        async run({ area, revision, topics: picked, topicId, items, backups, accountId, accountItems }) {
-          if (backups !== undefined) {
-            if (!backups.length) throw new HttpError(400, '请指定要删除的备份。');
-            const done = await cleanBackups(home, backups);
-            if (!done) throw storageChanged();
-            return done;
-          }
-          if (accountId !== undefined) {
-            if (!accountItems?.length) throw new HttpError(400, '请指定要清理的账号目录项。');
-            const done = await accountStorage()?.clean(accountId, accountItems);
-            if (!done) throw storageChanged();
-            return {
-              removed: done.removed.length,
-              files: done.removed.reduce((sum, item) => sum + item.files, 0),
-              bytes: done.removed.reduce((sum, item) => sum + item.bytes, 0),
-              failed: done.failed,
-            };
-          }
-          if (area !== undefined) {
-            if (revision === undefined) throw new HttpError(400, '清理宿主目录需要本次盘点的 revision。');
-            const kind = managedKinds.find((kind) => kind === area)!;
-            const { removed, failed } = await storage.clean(kind, revision);
-            return { removed: removed.length, failed: failed.length };
-          }
-          const resources = topicResources();
-          if (!resources) throw storageChanged();
-          if (topicId !== undefined && items?.length) {
-            const current = new Map<string, string>((await resources.candidates([topicId])).map((entry) => [entry.resource, entry.version]));
-            for (const item of items) {
-              if (current.get(item.resource) !== item.version) throw storageChanged();
-            }
-            const done = await resources.clean(topicId, items);
-            if (!done.length) throw storageChanged();
-            return {
-              removed: done.length,
-              files: done.reduce((sum, entry) => sum + entry.files, 0),
-              bytes: done.reduce((sum, entry) => sum + entry.bytes, 0),
-              failed: items.length - done.length,
-            };
-          }
-          if (!picked?.length) throw new HttpError(400, '请指定要清理的宿主目录或主题范围。');
-          // Recheck revisions per topic so one active topic changing mid-flight does not abort cleaning other unchanged topics.
-          const listed = Map.groupBy(await resources.candidates([...new Set(picked.map(({ topicId: id }) => id))]), (entry) => entry.topicId);
-          const requestedByTopic = Map.groupBy(picked, ({ topicId: id }) => id);
-          const readyByTopic = new Map<string, { resource: string; version: string }[]>();
-          let skippedTopics = 0;
-          for (const [id, sets] of requestedByTopic) {
-            const entries = listed.get(id) ?? [];
-            const bucket: { resource: string; version: string }[] = [];
-            let stale = false;
-            for (const { category, revision: expected } of sets) {
-              const set = entries.filter((entry) => entry.category === category);
-              if (topicCleanupPreview(set).revision !== expected) {
-                stale = true;
-                break;
-              }
-              for (const { resource, version } of set) bucket.push({ resource, version });
-            }
-            if (stale) skippedTopics += 1;
-            else readyByTopic.set(id, bucket);
-          }
-          if (!readyByTopic.size) throw storageChanged();
-          let removed = 0, files = 0, bytes = 0, failed = 0;
-          for (const [id, wanted] of readyByTopic) {
-            const done = await resources.clean(id, wanted);
-            removed += done.length;
-            files += done.reduce((sum, entry) => sum + entry.files, 0);
-            bytes += done.reduce((sum, entry) => sum + entry.bytes, 0);
-            failed += wanted.length - done.length;
-          }
-          return skippedTopics ? { removed, files, bytes, failed, skippedTopics } : { removed, files, bytes, failed };
+        run({ area, revision, topics: picked, topicId, items, backups, accounts }) {
+          return cleaner.start({
+            area: area as ManagedStorageKind | undefined,
+            revision,
+            topics: picked,
+            topicId,
+            items,
+            backups,
+            accounts,
+          });
         },
+      }));
+      ctx.effect(entry.op({
+        name: 'host.storage_clean_status',
+        about: '查询当前或最近一次后台存储清理任务的状态、已清理与剩余量。',
+        http: ['GET', '/api/host/storage/clean'],
+        run: () => ({ job: cleaner.status() }),
+      }));
+      ctx.effect(entry.op({
+        name: 'host.storage_clean_cancel',
+        about: '请求中止当前进行中的后台存储清理任务（完成当前清理单元后停止）。',
+        http: ['POST', '/api/host/storage/clean/cancel'],
+        run: () => ({ job: cleaner.cancel() }),
       }));
 
       ctx.effect(config.declare({ scope: 'settings', owner: 'core', fields: [{

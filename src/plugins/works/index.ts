@@ -663,18 +663,26 @@ export default function worksPlugin(home: Home): Plugin {
           await Promise.all(Array.from({ length: workers }, worker));
           return buckets.flat();
         },
-        async clean(id, entries): Promise<TopicCleanupEntry[]> {
+        async clean(id, entries, options): Promise<TopicCleanupEntry[]> {
+          if (options?.signal?.aborted) return [];
           const kept = await records();
           const topic = writable(id);
           const book = bookOf(topic), mounted = mountedRoots();
           const policy = { marks: book, mounted, records: kept, activeTmp: activeTmp(topic.id) };
           const removed: TopicCleanupEntry[] = [];
           for (const target of entries) {
+            if (options?.signal?.aborted) break;
             try {
               const done = await removeVerifiedTarget(topic, target, policy);
-              if (done) removed.push(done);
+              if (done) {
+                removed.push(done);
+                options?.onProgress?.({ outcome: 'removed', resource: target.resource, entry: done });
+              } else {
+                options?.onProgress?.({ outcome: 'skipped', resource: target.resource });
+              }
             } catch (error) {
               ctx.runtime.onError(`works: removing ${target.resource}`, error);
+              options?.onProgress?.({ outcome: 'failed', resource: target.resource });
             }
           }
           if (!removed.length) return removed;

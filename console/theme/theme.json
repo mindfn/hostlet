@@ -991,8 +991,6 @@
      "storageConfirmTopic": "将永久删除「{0}」里选中的 {1}（共 {2} 项），无法撤销。确认继续？",
      "storageConfirm": "确认清理",
      "storageDone": "已清理 {0} 个文件，释放 {1}",
-     "storageDoneSkipped": "已清理 {0} 个文件（释放 {1}），另有 {2} 个主题盘点后有变化已跳过",
-     "storagePartial": "已清理 {0} 项，{1} 项未能删除",
      "storageDiskTopics": "主题目录所在磁盘",
      "storageChanged": "盘点后文件有变化，已重新盘点，请再确认一次。",
      "storageKindTmp": "暂存",
@@ -1023,7 +1021,25 @@
      "storageAccKept": "有接入的外部会话，会话历史保留",
      "storageAccSelected": "已选 {0} 项，将清理 {1}",
      "storageConfirmBackups": "将永久删除所选 {0} 份备份（{1}），之后无法再回滚到这些快照。确认继续？",
-     "storageConfirmAccounts": "将永久删除 {0} 个账号目录里选中的 {1} 项（{2}），无法撤销。确认继续？"
+     "storageConfirmAccounts": "将永久删除 {0} 个账号目录里选中的 {1} 项（{2}），无法撤销。确认继续？",
+     "storageCleanRunning": "正在清理存储空间 · {0}%",
+     "storageCleanVerifying": "正在核对清理项…",
+     "storageCleanCancelling": "正在中止清理… · {0}%",
+     "storageCleanDoneTitle": "存储清理完成",
+     "storageCleanCancelledTitle": "已中止存储清理",
+     "storageCleanFailedTitle": "存储清理未完成",
+     "storageCleanProgressSub": "已清理 {0}（{1} 个文件） · 剩余 {2}（{3} 个文件）",
+     "storageCleanProgressCurrent": "{0} · 当前：{1}",
+     "storageCleanDoneSub": "已删除 {0} 个文件，释放 {1}",
+     "storageCleanDoneSkippedTopics": "跳过 {0} 个已变化主题",
+     "storageCleanDoneSkippedItems": "跳过 {0} 项",
+     "storageCleanDoneFailedItems": "失败 {0} 项",
+     "storageCleanCancelledSub": "已删除 {0} 个文件（释放 {1}），剩余 {2} 个文件（{3}）未清理",
+     "storageCleanStop": "中止",
+     "storageCleanStopping": "中止中…",
+     "storageCleanDismiss": "关闭",
+     "storageCleanStarted": "已开始后台清理，可在「存储空间」下查看进度或中止。",
+     "storageCleanBusy": "已有存储清理任务正在进行中"
     },
     "boot": {
      "topicMissing": "这个地址指的主题已经不在了",
@@ -2552,8 +2568,6 @@
      "storageConfirmTopic": "Permanently delete {1} ({2} selected items) from “{0}”? This cannot be undone.",
      "storageConfirm": "Clean now",
      "storageDone": "Removed {0} files, freed {1}",
-     "storageDoneSkipped": "Removed {0} files (freed {1}); {2} topic(s) changed since scan and were skipped",
-     "storagePartial": "Removed {0} items; {1} could not be deleted",
      "storageDiskTopics": "Disk holding the topics folder",
      "storageChanged": "Files changed since the scan. Storage was scanned again; please confirm once more.",
      "storageKindTmp": "Scratch",
@@ -2584,7 +2598,25 @@
      "storageAccKept": "holds an adopted outside session; session history kept",
      "storageAccSelected": "{0} selected, {1} will be cleaned",
      "storageConfirmBackups": "Permanently delete {0} selected backup(s) ({1})? You can no longer roll back to them.",
-     "storageConfirmAccounts": "Permanently delete {1} selected item(s) ({2}) from {0} account folder(s)? This cannot be undone."
+     "storageConfirmAccounts": "Permanently delete {1} selected item(s) ({2}) from {0} account folder(s)? This cannot be undone.",
+     "storageCleanRunning": "Cleaning storage · {0}%",
+     "storageCleanVerifying": "Checking items to clean…",
+     "storageCleanCancelling": "Stopping cleanup… · {0}%",
+     "storageCleanDoneTitle": "Storage cleanup finished",
+     "storageCleanCancelledTitle": "Storage cleanup stopped",
+     "storageCleanFailedTitle": "Storage cleanup did not complete",
+     "storageCleanProgressSub": "Cleaned {0} ({1} files) · {2} ({3} files) left",
+     "storageCleanProgressCurrent": "{0} · Current: {1}",
+     "storageCleanDoneSub": "Removed {0} files, freed {1}",
+     "storageCleanDoneSkippedTopics": "{0} changed topic(s) skipped",
+     "storageCleanDoneSkippedItems": "{0} item(s) skipped",
+     "storageCleanDoneFailedItems": "{0} failed",
+     "storageCleanCancelledSub": "Removed {0} files ({1} freed); {2} files ({3}) left untouched",
+     "storageCleanStop": "Stop",
+     "storageCleanStopping": "Stopping…",
+     "storageCleanDismiss": "Dismiss",
+     "storageCleanStarted": "Cleanup started in the background. Track progress or stop it under Storage.",
+     "storageCleanBusy": "A storage cleanup is already running"
     },
     "boot": {
      "topicMissing": "The topic at this address no longer exists",
@@ -5057,6 +5089,41 @@
           "act": "hlStorageOpen"
          }
         ]
+       },
+       {
+        "type": "list",
+        "from": "$.storageCleanRows",
+        "when": "$.storageCleanRows.length",
+        "row": {
+         "layout": "two",
+         "key": "@key",
+         "title": "@title",
+         "sub": "@sub",
+         "tone": "@rowTone",
+         "lead": [
+          {
+           "dot": "@dotTone"
+          }
+         ],
+         "bar": {
+          "pct": "@pct",
+          "tone": "@barTone"
+         },
+         "cols": [
+          {
+           "control": {
+            "type": "button",
+            "label": "@actLabel",
+            "danger": "@danger",
+            "disabled": "@busy",
+            "busy": "@busy",
+            "act": "@act"
+           },
+           "when": "@act",
+           "w": "ctl"
+          }
+         ]
+        }
        }
       ]
      },
@@ -7689,6 +7756,41 @@
     "title": "t:hl.system.storageTitle",
     "wide": true,
     "blocks": [
+     {
+      "type": "list",
+      "from": "$.storageCleanRows",
+      "when": "$.storageCleanRows.length",
+      "row": {
+       "layout": "two",
+       "key": "@key",
+       "title": "@title",
+       "sub": "@sub",
+       "tone": "@rowTone",
+       "lead": [
+        {
+         "dot": "@dotTone"
+        }
+       ],
+       "bar": {
+        "pct": "@pct",
+        "tone": "@barTone"
+       },
+       "cols": [
+        {
+         "control": {
+          "type": "button",
+          "label": "@actLabel",
+          "danger": "@danger",
+          "disabled": "@busy",
+          "busy": "@busy",
+          "act": "@act"
+         },
+         "when": "@act",
+         "w": "ctl"
+        }
+       ]
+      }
+     },
      {
       "type": "component",
       "use": "loadingStatus",

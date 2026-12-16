@@ -88,25 +88,47 @@ export async function accountUsage(dir: string, client: ClientAccount | undefine
  * Undefined when anything changed: nothing is removed then.
  */
 export async function cleanAccount(
-  dir: string, client: ClientAccount | undefined, sessions: boolean, wanted: readonly { path: string; version: string }[],
+  dir: string,
+  client: ClientAccount | undefined,
+  sessions: boolean,
+  wanted: readonly { path: string; version: string }[],
+  options?: {
+    signal?: AbortSignal;
+    onPlan?: (plan: { units: number; files: number; bytes: number }) => void;
+    onProgress?: (step: { outcome: 'removed' | 'failed'; path: string; item: AccountStorageItem }) => void;
+  },
 ) {
+  if (options?.signal?.aborted) return { removed: [], failed: 0, cancelled: true };
   const offered = declared(dir, client, sessions).filter((item) => wanted.some((one) => one.path === item.path));
   if (offered.length !== new Set(wanted.map((one) => one.path)).size) return;
   const current = await measureItems(dir, offered);
+  if (options?.signal?.aborted) return { removed: [], failed: 0, cancelled: true };
   const byPath = new Map(current.map((item) => [item.path, item]));
   if (wanted.some((one) => byPath.get(one.path)?.version !== one.version)) return;
+  options?.onPlan?.({
+    units: current.length,
+    files: current.reduce((sum, item) => sum + item.files, 0),
+    bytes: current.reduce((sum, item) => sum + item.bytes, 0),
+  });
   const removed: AccountStorageItem[] = [];
   let failed = 0;
+  let cancelled = false;
   for (const item of current) {
+    if (options?.signal?.aborted) {
+      cancelled = true;
+      break;
+    }
     const file = join(dir, ...item.path.split('/'));
     try {
       if (item.isDir) await rm(file, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
       else await unlink(file);
       removed.push(item);
+      options?.onProgress?.({ outcome: 'removed', path: item.path, item });
     } catch (error) {
       failed += 1;
       log('keys', `清理账号目录失败：${file}`, errorText(error));
+      options?.onProgress?.({ outcome: 'failed', path: item.path, item });
     }
   }
-  return { removed, failed };
+  return cancelled ? { removed, failed, cancelled: true } : { removed, failed };
 }
