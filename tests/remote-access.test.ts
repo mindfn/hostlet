@@ -933,6 +933,8 @@ http {
     srv1: { listen: [':80'], routes: [{ handle: [{ handler: 'static_response' }] }] },
   } } } };
   assert.deepEqual(caddySites(caddy), [{ host: '59.110.94.180', port: 8443, upstream: 24180 }]);
+  caddy.apps.http.servers.srv0.listen = [':8443', '[::]:8443'];
+  assert.deepEqual(caddySites(caddy), [{ host: '59.110.94.180', port: 8443, upstream: 24180 }], 'one site per port, whatever the bind address');
   const read = readInspect(['HOSTLET_SECTION listen', '0.0.0.0:22', '[::]:443', '127.0.0.1:24190',
     'HOSTLET_SECTION nginx', nginx, 'HOSTLET_SECTION caddy', JSON.stringify(caddy), 'HOSTLET_SECTION caddy', '', 'HOSTLET_SECTION end'].join('\n'));
   assert.deepEqual([...read.listening].sort(), [22, 24190, 443]);

@@ -104,7 +104,7 @@ export default function (ui) {
       serverModes: idle && shown === 'server' && !deployed ? [{ v: 'deploy', label: t('modeDeploy') }, { v: 'attach', label: t('modeAttach') }] : null,
       serverMode, proxyHost: proxy.host, proxyPort: proxy.port,
       proxyNote: !(idle && shown === 'server' && !deployed && serverMode === 'attach') ? '' : proxyReading ? t('proxyReading') : proxyRead
-        ? t(proxyRead.detected ? 'proxyFound' : 'proxyMissing', proxyRead.hostname, proxyRead.remotePort) : '',
+        ? proxyText(proxyRead) : '',
       serverKind: deployed ? t(deployed.managed !== false ? 'modeDeploy' : 'modeAttach') : '',
       ssh: sshDraft ?? '',
       deployStep: deploying && !deploying.error ? t('step.' + deploying.step) : '',
@@ -199,6 +199,9 @@ export default function (ui) {
   function cancelSsh(_, input) { input.value = sshDraft ?? ''; }
   // An existing reverse proxy: checking the SSH command (✓) signs in, reads the proxy configuration (read only) and
   // fills the public address and a free loopback port, saying whether the proxy already forwards there.
+  // What the reading found: the matching proxy site, what to forward, or (no site and no public IP) what to fill in.
+  const proxyText = found => !found.hostname ? t('proxyNoHost', '', found.remotePort)
+    : t(found.detected ? 'proxyFound' : 'proxyMissing', found.hostname, found.remotePort);
   async function inspectProxy({ v }) {
     const command = String(v ?? '').trim();
     sshDraft = command;
@@ -210,8 +213,8 @@ export default function (ui) {
       const found = await ui.request('POST', '/api/remote/server/inspect', { command });
       if (sshDraft !== command) return;
       proxyRead = found;
-      proxy = { host: found.hostname, port: String(found.remotePort) };
-      ui.toast(t('proxyChecked') + t(found.detected ? 'proxyFound' : 'proxyMissing', found.hostname, found.remotePort));
+      proxy = { host: found.hostname || proxy.host, port: String(found.remotePort) };
+      ui.toast(t('proxyChecked') + proxyText(found));
     } catch (error) { ui.fail(error); }
     finally { proxyReading = false; ui.drawSoon(); }
   }
@@ -232,7 +235,7 @@ export default function (ui) {
         { command, ...(hostname ? { hostname } : {}), ...(raw ? { remotePort: port } : {}) });
       proxy = { host: saved.hostname, port: String(saved.remotePort) };
       // No site of the proxy forwards here yet: say exactly what to add before connecting.
-      if (!saved.detected) ui.dialog({ title: t('attach'), text: t('proxyMissing', saved.hostname, saved.remotePort), ok: t('connect'),
+      if (!saved.detected) ui.dialog({ title: t('attach'), text: switching(t('proxyMissing', saved.hostname, saved.remotePort)), ok: t('connect'),
         on: () => begin({ kind: 'server' }) });
     } catch (error) { ui.fail(error); }
     finally { working = false; cloud = undefined; await refresh(); }

@@ -750,7 +750,8 @@
    "proxyReading": "正在读取服务器上的反代配置…",
    "proxyFound": "已从反代配置读出：{0} → 127.0.0.1:{1}",
    "proxyMissing": "反代里还没有转到空闲回环端口的 HTTPS 站点。请在反代里把 {0} 转到 127.0.0.1:{1}（关闭响应缓冲），再点连接。",
-   "proxyChecked": "已登录服务器。"
+   "proxyChecked": "已登录服务器。",
+   "proxyNoHost": "反代里还没有转到空闲回环端口的 HTTPS 站点，也没能读出服务器的公网 IP。请手动填写对外地址，并在反代里把它转到 127.0.0.1:{1}（关闭响应缓冲）。"
   },
   "en": {
    "title": "Remote access",
@@ -861,7 +862,8 @@
    "proxyReading": "Reading the proxy configuration on the server…",
    "proxyFound": "Read from the proxy: {0} → 127.0.0.1:{1}",
    "proxyMissing": "No HTTPS site of the proxy forwards to a free loopback port yet. Have it forward {0} to 127.0.0.1:{1} (buffering off), then connect.",
-   "proxyChecked": "Signed in to the server. "
+   "proxyChecked": "Signed in to the server. ",
+   "proxyNoHost": "No HTTPS site of the proxy forwards to a free loopback port, and the server's public IP could not be read. Enter the public address yourself and have the proxy forward it to 127.0.0.1:{1} (buffering off)."
   }
  }
 }

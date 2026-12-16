@@ -284,7 +284,7 @@ export function caddySites(config: unknown): ProxySite[] {
     return out;
   };
   for (const s of Object.values(servers)) {
-    const ports = ((s?.listen ?? [':443']) as string[]).map(portOf).filter((p): p is number => !!p && p !== 80);
+    const ports = new Set(((s?.listen ?? [':443']) as string[]).map(portOf).filter((p): p is number => !!p && p !== 80));
     for (const route of (s?.routes ?? []) as { match?: { host?: string[] }[] }[]) {
       const host = (route.match ?? []).flatMap(m => m.host ?? []).find(h => !/[*{]/.test(h)) ?? '';
       for (const port of ports) for (const upstream of new Set(dials(route))) sites.push({ host, port, upstream });
