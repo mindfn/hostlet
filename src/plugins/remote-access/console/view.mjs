@@ -8,7 +8,7 @@ export default function (ui) {
   // The method shown while idle; a running channel shows its own. LAN addresses are read when that method is shown.
   let method, lan, sshDraft, serverMode = 'deploy', proxy = { host: '', port: '' };
   // What the attach form read from the server's own proxy (or the fallback it offers), for the line under the fields.
-  let proxyRead, proxyReading = false, proxyFor = '';
+  let proxyRead, proxyReading = false;
   const randomSub = () => 'h-' + Array.from(crypto.getRandomValues(new Uint8Array(3)), b => b.toString(16).padStart(2, '0')).join('');
 
   function clearPair() {
@@ -62,7 +62,7 @@ export default function (ui) {
   // goField handles submission and cancellation but doesn't forward native input options.
   function syncFields() {
     const busy = isBusy();
-    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-sub', 63], ['remote-ssh', 512]]) {
+    for (const [id, max] of [['remote-port', 5], ['remote-key', 512], ['remote-sub', 63], ['remote-ssh', 512], ['remote-attach-ssh', 512]]) {
       const input = document.getElementById(id);
       if (!input) continue;
       if (id === 'remote-key') {
@@ -197,20 +197,22 @@ export default function (ui) {
       on: () => ui.request('POST', '/api/remote/server', { command }).then(refresh) });
   }
   function cancelSsh(_, input) { input.value = sshDraft ?? ''; }
-  // An existing reverse proxy: once the SSH command is entered, read the proxy configuration (read only) and fill the
-  // address and loopback port the user has left blank.
-  async function inspectProxy() {
-    const command = (document.getElementById('remote-attach-ssh')?.value ?? sshDraft ?? '').trim();
+  // An existing reverse proxy: checking the SSH command (✓) signs in, reads the proxy configuration (read only) and
+  // fills the public address and a free loopback port, saying whether the proxy already forwards there.
+  async function inspectProxy({ v }) {
+    const command = String(v ?? '').trim();
     sshDraft = command;
-    if (!/^ssh\s+\S/.test(command) || command === proxyFor || proxyReading) return;
-    proxyReading = true; proxyFor = command; proxyRead = undefined;
+    if (!/^ssh\s+\S/.test(command)) return ui.fail(t('sshHint'));
+    if (proxyReading) return;
+    proxyReading = true; proxyRead = undefined;
     ui.drawSoon();
     try {
       const found = await ui.request('POST', '/api/remote/server/inspect', { command });
       if (sshDraft !== command) return;
       proxyRead = found;
-      proxy = { host: proxy.host.trim() || found.hostname, port: String(proxy.port).trim() || String(found.remotePort) };
-    } catch (error) { proxyFor = ''; ui.fail(error); }
+      proxy = { host: found.hostname, port: String(found.remotePort) };
+      ui.toast(t('proxyChecked') + t(found.detected ? 'proxyFound' : 'proxyMissing', found.hostname, found.remotePort));
+    } catch (error) { ui.fail(error); }
     finally { proxyReading = false; ui.drawSoon(); }
   }
   // Blank fields are filled on the server from the same reading.
@@ -324,7 +326,7 @@ export default function (ui) {
     portDraft = cloud = lan = method = sshDraft = undefined;
     serverMode = 'deploy';
     proxy = { host: '', port: '' };
-    proxyRead = undefined; proxyFor = '';
+    proxyRead = undefined;
     closePair();
     list = status = null;
   }
@@ -332,7 +334,6 @@ export default function (ui) {
     models: { main, pairing: pairModel },
     changes: {
       zone(e) { zone = e.target.value; ui.drawSoon(); },
-      attachSsh: () => inspectProxy(),
     },
     inputs: {
       port(e) { portDraft = e.target.value; },
@@ -347,7 +348,7 @@ export default function (ui) {
       use: ({ hostname }) => connect(hostname, false),
       remove,
       clearKey: () => ui.dialog({ title: t('clear'), text: t('clearHint'), ok: t('clear'), danger: true, on: () => configure('DELETE', 'key') }),
-      method: choose, useLan, deploy, cancelSsh, undeploy, attach,
+      method: choose, useLan, deploy, cancelSsh, undeploy, attach, inspectSsh: inspectProxy,
       serverMode: e => { serverMode = e.v ?? e.target?.value ?? serverMode; ui.drawSoon(); },
       serverStart: () => status?.active
         ? ui.dialog({ title: t('connect'), text: switching(''), ok: t('connect'), on: () => begin({ kind: 'server' }) })
